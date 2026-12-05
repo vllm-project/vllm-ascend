@@ -33,7 +33,7 @@ def golden_chunk_fwd_o(q, k, v, h_state, g, scale):
 
     Per chunk c (CS tokens starting at t0):
       attn = q[c] @ k[c].T                             [CS, CS]
-      gate[i,j] = exp(min(0, g[j] - g[i])) * (j<=i)   [CS, CS]
+      gate[i,j] = exp(min(0, g[i] - g[j])) * (j<=i)   [CS, CS]
       attn_masked = attn * gate
       h_work = q[c] @ h_state[c]                       [CS, Dv]
       v_work = attn_masked @ v[c]                       [CS, Dv]
@@ -60,7 +60,7 @@ def golden_chunk_fwd_o(q, k, v, h_state, g, scale):
                 attn = q_c @ k_c.T
                 g_row = g_c.unsqueeze(1)
                 g_col = g_c.unsqueeze(0)
-                gate = torch.exp(torch.clamp(g_col - g_row, max=0.0))
+                gate = torch.exp(torch.clamp(g_row - g_col, max=0.0))
                 causal = torch.tril(torch.ones(CS, CS))
                 attn_masked = attn * gate * causal
                 h_work = q_c @ h_c

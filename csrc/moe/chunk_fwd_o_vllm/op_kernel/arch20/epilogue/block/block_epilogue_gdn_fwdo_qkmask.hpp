@@ -19,6 +19,34 @@
 
 namespace Catlass::Epilogue::Block {
 
+CATLASS_DEVICE
+inline void ZeroCausalUpperTriangle(AscendC::LocalTensor<float> tensor, uint32_t rows,
+                                   uint32_t rowWidth, uint32_t firstRow)
+{
+    if (rows == 0 || rowWidth == 0) {
+        return;
+    }
+    constexpr uint32_t floatsPerRepeat = 64;
+    constexpr uint32_t floatsPerBlock = 8;
+    for (uint32_t row = 0; row < rows; ++row) {
+        const uint32_t validCols = firstRow + row + 1;
+        for (uint32_t col = (validCols / floatsPerRepeat) * floatsPerRepeat; col < rowWidth;
+             col += floatsPerRepeat) {
+            const uint32_t lanes = (rowWidth - col < floatsPerRepeat) ? rowWidth - col : floatsPerRepeat;
+            const uint32_t skip = (validCols > col) ? validCols - col : 0;
+            if (skip >= lanes) {
+                continue;
+            }
+            // Start at an aligned address and leave the valid columns untouched.
+            uint64_t mask[2] = {
+                (~uint64_t{0} >> (floatsPerRepeat - lanes)) & (~uint64_t{0} << skip), 0
+            };
+            AscendC::Duplicate<float>(tensor[row * rowWidth + col], 0.0f, mask, 1, 1,
+                                      floatsPerRepeat / floatsPerBlock);
+        }
+    }
+}
+
 template <
     class AOutputType_,
     class GInputType_,
@@ -355,23 +383,7 @@ public:
                 AscendC::PipeBarrier<PIPE_V>();
                 AscendC::Exp(gbrcUpUbTensor, gbrcUpUbTensor, mActualThisStage * alignedNActual);
                 AscendC::PipeBarrier<PIPE_V>();
-                // Causal mask: zero upper triangle row by row
-                // Use Duplicate for count >= 8, skip for count < 8
-                // (near-diagonal positions have negligible impact on the causal gate)
-                for (uint32_t row = 0; row < mActualThisStage; ++row) {
-                    uint32_t globalRow = gbrcStart + row;
-                    uint32_t validCols = globalRow + 1;
-                    if (validCols > alignedNActual) validCols = alignedNActual;
-                    uint32_t rowOff = row * alignedNActual;
-                    uint32_t zeroLen = alignedNActual - validCols;
-                    if (zeroLen >= 8) {
-                        AscendC::Duplicate<float>(gbrcUpUbTensor[rowOff + validCols], (float)0.0, zeroLen);
-                    } else if (zeroLen > 0) {
-                        for (uint32_t c = 0; c < zeroLen; ++c) {
-                            gbrcUpUbTensor.SetValue(rowOff + validCols + c, (float)0.0);
-                        }
-                    }
-                }
+                ZeroCausalUpperTriangle(gbrcUpUbTensor, mActualThisStage, alignedNActual, gbrcStart);
                 AscendC::PipeBarrier<PIPE_V>();
                 AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1 + pingpongFlag);
                 AscendC::Mul(outUbTensor, aUbTensor, gbrcUpUbTensor, mActualThisStage * alignedNActual);
