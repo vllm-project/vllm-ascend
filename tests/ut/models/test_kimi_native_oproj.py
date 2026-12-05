@@ -67,14 +67,17 @@ def layer():
 @pytest.mark.parametrize("a5", [False, True])
 @pytest.mark.parametrize("localtp", [False, True])
 @pytest.mark.parametrize("unquantized", [False, True])
-def test_kimi_o_proj_binds_only_one_hccl_group(monkeypatch, a5, localtp, unquantized):
+@pytest.mark.parametrize("group_size", [1, 2, 4, 8])
+def test_kimi_o_proj_binds_only_one_hccl_group(monkeypatch, a5, localtp, unquantized, group_size):
     projection = layer()
     projection.weight = torch.empty((7168, 1536), dtype=torch.bfloat16)
     if not unquantized:
         projection.quant_method = SimpleNamespace()
     backend = SimpleNamespace(get_hccl_comm_name=Mock(return_value="hccl"))
     group = SimpleNamespace(
-        world_size=4, rank_in_group=2, device_group=SimpleNamespace(_get_backend=Mock(return_value=backend))
+        world_size=group_size,
+        rank_in_group=group_size - 1,
+        device_group=SimpleNamespace(_get_backend=Mock(return_value=backend)),
     )
     get_tp = Mock(return_value=group)
     get_otp = Mock(return_value=group)
@@ -89,9 +92,14 @@ def test_kimi_o_proj_binds_only_one_hccl_group(monkeypatch, a5, localtp, unquant
     )
     o_proj_owns_sp_rs = kimi_k3.AscendKimiDecoderLayer._configure_o_proj(decoder)
 
-    enabled = a5 and unquantized
+    enabled = a5 and unquantized and group_size != 1
     assert o_proj_owns_sp_rs == (enabled and not localtp)
-    if not enabled:
+    if a5 and unquantized and group_size == 1:
+        assert projection.custom_op is None
+        group.device_group._get_backend.assert_not_called()
+        backend.get_hccl_comm_name.assert_not_called()
+        (get_otp if localtp else get_tp).assert_called_once()
+    elif not enabled:
         assert projection.custom_op is original
         backend.get_hccl_comm_name.assert_not_called()
         get_tp.assert_not_called()
@@ -101,23 +109,26 @@ def test_kimi_o_proj_binds_only_one_hccl_group(monkeypatch, a5, localtp, unquant
         assert projection.custom_op.comm_group is group
         assert projection.custom_op.hcom == "hccl"
         assert projection.custom_op.requires_input_exchange is localtp
-        backend.get_hccl_comm_name.assert_called_once_with(2)
+        backend.get_hccl_comm_name.assert_called_once_with(group_size - 1)
         (get_otp if localtp else get_tp).assert_called_once()
         (get_tp if localtp else get_otp).assert_not_called()
 
 
 @pytest.mark.parametrize("native", [True, False])
-def test_localtp_keeps_exchange_and_reduces_once(monkeypatch, native):
+@pytest.mark.parametrize("group_size", [2, 4, 8])
+def test_localtp_keeps_exchange_and_reduces_once(monkeypatch, native, group_size):
     projection = layer()
-    group = SimpleNamespace(world_size=8, rank_in_group=0, device_group=object(), reduce_scatter=Mock())
+    group = SimpleNamespace(world_size=group_size, rank_in_group=0, device_group=object(), reduce_scatter=Mock())
 
     def exchange(dst, src, *, group):
         dst.copy_(src)
 
     a2a = Mock(side_effect=exchange)
     monkeypatch.setattr(linear_op.dist, "all_to_all_single", a2a)
-    x = torch.arange(2 * 8 * 1536, dtype=torch.float32).view(2, -1)
-    expected = x.view(2, 8, 1536).transpose(0, 1).reshape(16, 1536)
+    width = 12288 // group_size
+    projection.input_size_per_partition = width
+    x = torch.arange(2 * 12288, dtype=torch.float32).view(2, -1)
+    expected = x.view(2, group_size, width).transpose(0, 1).reshape(2 * group_size, width)
 
     def dispatch(_layer, _hcom, pre_exchange, out, **_kwargs):
         torch.testing.assert_close(pre_exchange, expected)
@@ -127,7 +138,7 @@ def test_localtp_keeps_exchange_and_reduces_once(monkeypatch, native):
     route = Mock(side_effect=dispatch)
     monkeypatch.setattr(kimi_k3, "_kimi_o_proj", route)
     op = kimi_k3._KimiOProj(projection, group, "hccl", exchange_input=True)
-    projection.quant_method.apply.return_value = torch.empty(16, 7168)
+    projection.quant_method.apply.return_value = torch.empty(2 * group_size, 7168)
     group.reduce_scatter.return_value = torch.full((2, 7168), 3.0)
     output, bias = op.apply_impl(x)
 
@@ -141,10 +152,13 @@ def test_localtp_keeps_exchange_and_reduces_once(monkeypatch, native):
 
 @pytest.mark.parametrize("native", [True, False])
 @pytest.mark.parametrize("into", [True, False])
-def test_sp_returns_its_token_shard(monkeypatch, native, into):
+@pytest.mark.parametrize("group_size", [2, 4, 8])
+def test_sp_returns_its_token_shard(monkeypatch, native, into, group_size):
     projection = layer()
-    group = SimpleNamespace(world_size=8, rank_in_group=0, device_group=object())
-    x = torch.empty(16, 1536)
+    group = SimpleNamespace(world_size=group_size, rank_in_group=0, device_group=object())
+    width = 12288 // group_size
+    projection.input_size_per_partition = width
+    x = torch.empty(2 * group_size, width)
     out = torch.empty(2, 7168)
 
     shard = torch.full_like(out, 7)
@@ -157,7 +171,7 @@ def test_sp_returns_its_token_shard(monkeypatch, native, into):
     route = Mock(side_effect=dispatch)
     monkeypatch.setattr(kimi_k3, "_kimi_o_proj", route)
     op = kimi_k3._KimiOProj(projection, group, "hccl", exchange_input=False)
-    projection.quant_method.apply.return_value = torch.zeros(16, 7168)
+    projection.quant_method.apply.return_value = torch.zeros(2 * group_size, 7168)
     reduce_scatter = Mock(return_value=shard)
     monkeypatch.setattr(kimi_k3, "sp_reduce_scatter", reduce_scatter)
     if into:

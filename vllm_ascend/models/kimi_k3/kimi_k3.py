@@ -990,6 +990,11 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
                 return False
             group = get_tp_group()
 
+        if group.world_size == 1:
+            if localtp:
+                o_proj.custom_op = None
+            return False
+
         backend = group.device_group._get_backend(torch.device("npu"))
         hcom = backend.get_hccl_comm_name(group.rank_in_group)
         o_proj_owns_sp_rs = not localtp

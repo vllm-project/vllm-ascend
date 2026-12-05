@@ -42,11 +42,12 @@ struct HcclBootstrap {
     HcclComm comm;
     aclrtStream stream;
     uint32_t rank;
+    uint32_t rank_count;
     Tensor send;
     Tensor receive;
 
     template <typename T>
-    std::array<T, kKimiRankCount> gather(const T& value) const
+    std::vector<T> gather(const T& value) const
     {
         static_assert(std::is_trivially_copyable_v<T>);
         constexpr size_t wordCount = (sizeof(T) + sizeof(int32_t) - 1) / sizeof(int32_t);
@@ -63,12 +64,12 @@ struct HcclBootstrap {
         TORCH_CHECK(status == HCCL_SUCCESS, "Kimi Direct-UB setup all-gather failed, HCCL error ", status);
         TORCH_CHECK(aclrtSynchronizeStream(stream) == ACL_SUCCESS, "Kimi Direct-UB setup all-gather did not complete");
 
-        std::array<Record, kKimiRankCount> records{};
-        TORCH_CHECK(aclrtMemcpy(records.data(), sizeof(records), receiveAddress, sizeof(records), ACL_MEMCPY_DEVICE_TO_HOST)
-                        == ACL_SUCCESS,
+        std::vector<Record> records(rank_count);
+        const size_t bytes = rank_count * sizeof(Record);
+        TORCH_CHECK(aclrtMemcpy(records.data(), bytes, receiveAddress, bytes, ACL_MEMCPY_DEVICE_TO_HOST) == ACL_SUCCESS,
                     "Could not download the Kimi Direct-UB setup records");
-        std::array<T, kKimiRankCount> peers{};
-        for (uint32_t peer = 0; peer < kKimiRankCount; ++peer) {
+        std::vector<T> peers(rank_count);
+        for (uint32_t peer = 0; peer < rank_count; ++peer) {
             std::memcpy(&peers[peer], records[peer].data(), sizeof(T));
         }
         return peers;
@@ -76,8 +77,8 @@ struct HcclBootstrap {
 
     bool allReady(bool ready) const
     {
-        const auto peers = gather(static_cast<uint8_t>(ready));
-        return std::all_of(peers.begin(), peers.end(), [](uint8_t peer) { return peer != 0; });
+        const auto peers = gather(static_cast<int32_t>(ready));
+        return std::all_of(peers.begin(), peers.end(), [](int32_t peer) { return peer != 0; });
     }
 };
 
@@ -90,6 +91,8 @@ constexpr uint64_t kUbMultiPortPathAttrVal = 3ULL;
 struct KimiMMReduceScatterContext {
     int32_t device_id = 0;
     uint32_t rank = 0;
+    uint32_t rank_count = 0;
+    uint32_t input_size = 0;
     uint64_t slot_data_bytes = kKimiSlotBytes;
     uint64_t sym_total_bytes = 0;
     uint64_t ready_flag_off = 0;
@@ -138,9 +141,11 @@ struct KimiMMReduceScatterContext {
     }
 };
 
-bool exportContext(KimiMMReduceScatterContext& ctx, int rank)
+bool exportContext(KimiMMReduceScatterContext& ctx, const HcclBootstrap& bootstrap)
 {
-    ctx.rank = static_cast<uint32_t>(rank);
+    ctx.rank = bootstrap.rank;
+    ctx.rank_count = bootstrap.rank_count;
+    ctx.slot_data_bytes = kKimiSlotBytes * ctx.rank_count / kKimiMaxRankCount;
     ctx.ready_flag_off = kKimiSlotCount * ctx.slot_data_bytes;
     ctx.done_flag_off = ctx.ready_flag_off + 4096ULL;
     ctx.sym_total_bytes = ctx.ready_flag_off + kKimiFlagRegionBytes;
@@ -271,31 +276,38 @@ std::optional<uint32_t> weightVersion(const Tensor& weight)
     return weight.unsafeGetTensorImpl()->version_counter().current_version();
 }
 
-std::array<char, 36> eligibleNode(const Tensor& weight, c10::Device device)
-{
+struct ProjectionEligibility {
     std::array<char, 36> node{};
+    uint32_t input_size = 0;
+};
+
+ProjectionEligibility eligibleProjection(const Tensor& weight, c10::Device device, uint32_t rankCount)
+{
+    ProjectionEligibility eligible;
 #ifdef VLLM_ASCEND_ENABLE_KIMI_MM_REDUCESCATTER
-    if (weight.device() != device || weight.scalar_type() != at::kBFloat16 ||
-        weight.sizes() != at::IntArrayRef({kKimiHiddenSize, kKimiLocalInputSize})) {
-        return node;
+    if (weight.device() != device || weight.scalar_type() != at::kBFloat16 || weight.dim() != 2 ||
+        weight.size(0) != kKimiHiddenSize ||
+        (weight.size(1) != kKimiLocalInputSize && weight.size(1) != kKimiFullInputSize / rankCount)) {
+        return eligible;
     }
     std::ifstream boot("/proc/sys/kernel/random/boot_id");
-    if (!boot.read(node.data(), node.size())) {
-        node.fill(0);
+    if (boot.read(eligible.node.data(), eligible.node.size())) {
+        eligible.input_size = static_cast<uint32_t>(weight.size(1));
     }
 #else
     // Participate in the same rendezvous even when this build lacks Direct-UB.
     (void)weight;
     (void)device;
+    (void)rankCount;
 #endif
-    return node;
+    return eligible;
 }
 
 #ifdef VLLM_ASCEND_ENABLE_KIMI_MM_REDUCESCATTER
 bool connectPeers(KimiMMReduceScatterContext& ctx, const HcclBootstrap& bootstrap)
 {
     PeerExport local{};
-    if (exportContext(ctx, bootstrap.rank)) {
+    if (exportContext(ctx, bootstrap)) {
         std::copy_n(ctx.export_key, kIpcKeyBytes, local.key.begin());
         local.pid = ctx.pid;
     }
@@ -306,20 +318,20 @@ bool connectPeers(KimiMMReduceScatterContext& ctx, const HcclBootstrap& bootstra
 
     bool ready = true;
     if (ctx.need_pid_whitelist) {
-        std::array<int32_t, kKimiRankCount - 1> pids{};
+        std::array<int32_t, kKimiMaxRankCount - 1> pids{};
         size_t count = 0;
         for (uint32_t peer = 0; peer < peers.size(); ++peer) {
             if (peer != ctx.rank) {
                 pids[count++] = peers[peer].pid;
             }
         }
-        ready = aclrtIpcMemSetImportPid(ctx.export_key, pids.data(), pids.size()) == ACL_SUCCESS;
+        ready = aclrtIpcMemSetImportPid(ctx.export_key, pids.data(), count) == ACL_SUCCESS;
     }
     if (!bootstrap.allReady(ready)) {
         return false;
     }
 
-    ctx.imported_keys.reserve(kKimiRankCount - 1);
+    ctx.imported_keys.reserve(bootstrap.rank_count - 1);
     for (uint32_t peer = 0; peer < peers.size(); ++peer) {
         if (peer == ctx.rank) {
             continue;
@@ -355,7 +367,7 @@ std::shared_ptr<KimiMMReduceScatterContext> prepareContext(
     TORCH_CHECK(HcclGetRankSize(comm, &rankSize) == HCCL_SUCCESS &&
                     HcclGetRankId(comm, &rank) == HCCL_SUCCESS && rank < rankSize,
                 "Could not query the Kimi O-projection HCCL communicator");
-    if (rankSize != kKimiRankCount) {
+    if (rankSize != 2 && rankSize != 4 && rankSize != kKimiMaxRankCount) {
         return nullptr;
     }
 
@@ -364,17 +376,20 @@ std::shared_ptr<KimiMMReduceScatterContext> prepareContext(
     const auto device = stream.device();
     constexpr auto recordBytes = static_cast<int64_t>(sizeof(PeerExport));
     const auto options = at::TensorOptions().device(device).dtype(at::kByte);
-    const HcclBootstrap bootstrap{comm, stream.stream(), rank, at::empty({recordBytes}, options),
-                                  at::empty({kKimiRankCount * recordBytes}, options)};
-    const auto node = eligibleNode(weight, device);
-    const auto nodes = bootstrap.gather(node);
-    if (node[0] == 0 || std::any_of(nodes.begin(), nodes.end(), [&](const auto& peer) { return peer != node; })) {
+    const HcclBootstrap bootstrap{comm, stream.stream(), rank, rankSize, at::empty({recordBytes}, options),
+                                  at::empty({rankSize * recordBytes}, options)};
+    const auto eligible = eligibleProjection(weight, device, rankSize);
+    const auto peers = bootstrap.gather(eligible);
+    if (eligible.input_size == 0 || std::any_of(peers.begin(), peers.end(), [&](const auto& peer) {
+            return peer.node != eligible.node || peer.input_size != eligible.input_size;
+        })) {
         return nullptr;
     }
 
 #ifdef VLLM_ASCEND_ENABLE_KIMI_MM_REDUCESCATTER
     c10_npu::NPUGuard guard(device);
     auto ctx = std::make_shared<KimiMMReduceScatterContext>();
+    ctx->input_size = eligible.input_size;
     bool ready = connectPeers(*ctx, bootstrap);
     if (ready) {
         try {
@@ -446,24 +461,24 @@ std::optional<at::Tensor> kimi_mm_reducescatter(
         return std::nullopt;
     }
     const auto& input = *activation;
-    if (input.dim() != 2 || input.size(1) != kKimiLocalInputSize || input.scalar_type() != at::kBFloat16 ||
+    if (input.dim() != 2 || input.size(1) != ctx->input_size || input.scalar_type() != at::kBFloat16 ||
         input.device() != ctx->full_weight.device() || !input.is_contiguous() || input.size(0) <= 0 ||
-        input.size(0) % kKimiRankCount != 0) {
+        input.size(0) % ctx->rank_count != 0) {
         return std::nullopt;
     }
     const auto m = static_cast<uint64_t>(input.size(0));
     const auto plan = decodePlan(m);
     const bool fullWidth = plan.route == KimiMixRoute::FullDirectUb;
-    const bool usesLargePipeline = m > kKimiTileRows;
-    const uint64_t columns = usesLargePipeline ? kKimiPipelinePanelWidth
+    const bool usesPanelPipeline = ctx->rank_count != kKimiMaxRankCount || m > kKimiTileRows;
+    const uint64_t columns = usesPanelPipeline ? kKimiPipelinePanelWidth
         : (fullWidth ? kKimiHiddenSize : kKimiHiddenSize - plan.left_columns);
-    const uint64_t tileRows = usesLargePipeline
-        ? kKimiRankCount * kKimiPipelinePanelRowsPerRank
+    const uint64_t tileRows = usesPanelPipeline
+        ? ctx->rank_count * kKimiPipelinePanelRowsPerRank
         : m;
     TORCH_CHECK(tileRows * columns * sizeof(at::BFloat16) <= ctx->slot_data_bytes,
                 "The projection tile exceeds its Direct-UB slot");
 
-    const int64_t rows = m / kKimiRankCount;
+    const int64_t rows = m / ctx->rank_count;
     using GetFormat = int64_t(const Tensor&);
     static auto getFormat = c10::Dispatcher::singleton().findSchemaOrThrow("npu::get_npu_format", "").typed<GetFormat>();
     if (getFormat.call(input) != kNDFormat || reinterpret_cast<uintptr_t>(input.data_ptr()) % 32 != 0) {
@@ -484,7 +499,8 @@ std::optional<at::Tensor> kimi_mm_reducescatter(
         "kimi_mm_reducescatter", [stream, input, destination, ctx, m, outputRows, plan]() -> int {
             return launch_kimi_mm_reducescatter(
                 stream.stream(false), input.data_ptr(), ctx->full_weight.data_ptr(), ctx->local_sym, ctx->meta_dev,
-                destination.data_ptr(), m, outputRows, ctx->rank, ctx->slot_data_bytes, ctx->ready_flag_off,
+                destination.data_ptr(), m, outputRows, ctx->rank, ctx->rank_count, ctx->input_size,
+                ctx->slot_data_bytes, ctx->ready_flag_off,
                 ctx->done_flag_off, plan.route, plan.policy, plan.left_columns);
         });
     return out;

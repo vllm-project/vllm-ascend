@@ -3,7 +3,7 @@ entries:
   - category: performance
     text: >-
       Added a single-kernel BF16 output projection and ReduceScatter for Kimi K3
-      on Ascend 950 for decode with eight-rank LocalTP or sequence parallelism
-      and for pure prefill with eight-rank sequence parallelism.
+      on Ascend 950 for decode with 2-, 4-, or 8-rank LocalTP or sequence
+      parallelism and for pure prefill with sequence parallelism at those sizes.
     model: kimi-k3
     hardware: [A5]
