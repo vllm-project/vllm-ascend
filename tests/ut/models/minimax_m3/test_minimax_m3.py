@@ -27,6 +27,8 @@ from vllm_ascend.models.minimax_m3.minimax_m3 import (
     MiniMaxM3Model,
     MiniMaxM3SwiGLUOAI,
 )
+from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
+from vllm_ascend.utils import AscendDeviceType
 
 
 class _FakeQKVProj(nn.Module):
@@ -386,6 +388,205 @@ class TestMiniMaxM3Modeling(unittest.TestCase):
         self.assertTrue(dynamic_quant.call_args.kwargs["use_mxfp_quant"])
         self.assertIs(output, quantized)
         self.assertIs(actual_scale, output_scale)
+
+    def test_mxfp8_swiglu_uses_fused_op_on_aligned_bfloat16(self) -> None:
+        activation = MiniMaxM3SwiGLUOAI(
+            alpha=1.702,
+            beta=1.0,
+            limit=7.0,
+            use_mx_quant=True,
+            fused_mx_quant_scale_alg=0,
+        )
+        gate_up = torch.randn(4, 256, dtype=torch.bfloat16)
+        quantized = torch.zeros(4, 128, dtype=torch.float8_e4m3fn)
+        raw_scale_2d = torch.arange(16, dtype=torch.uint8).reshape(4, 4)
+        module = MiniMaxM3SwiGLUOAI.__module__
+
+        with (
+            patch(
+                f"{module}.torch_npu.npu_swiglu_mx_quant",
+                return_value=(quantized, raw_scale_2d),
+                create=True,
+            ) as fused_op,
+            patch.object(
+                DeviceOperator,
+                "npu_dynamic_quant",
+                side_effect=AssertionError("unexpected fallback to npu_dynamic_quant"),
+            ),
+        ):
+            output, actual_scale = activation(gate_up)
+
+        fused_op.assert_called_once_with(
+            gate_up,
+            activate_left=True,
+            swiglu_mode=2,
+            clamp_limit=7.0,
+            glu_alpha=1.702,
+            glu_bias=1.0,
+            dst_type=torch.float8_e4m3fn,
+            scale_alg=0,
+        )
+        self.assertIs(output, quantized)
+        self.assertEqual(actual_scale.shape, torch.Size([4, 2, 2]))
+        torch.testing.assert_close(actual_scale, raw_scale_2d.reshape(4, 2, 2))
+
+        raw_scale_3d = torch.arange(16, dtype=torch.uint8).reshape(4, 2, 2)
+        with patch(
+            f"{module}.torch_npu.npu_swiglu_mx_quant",
+            return_value=(quantized, raw_scale_3d),
+            create=True,
+        ):
+            _, actual_scale_3d = activation(gate_up)
+        self.assertIs(actual_scale_3d, raw_scale_3d)
+
+    def test_mxfp8_swiglu_fused_fallbacks_preserve_dynamic_quant(self) -> None:
+        module = MiniMaxM3SwiGLUOAI.__module__
+        cases = [
+            ("non_2d", torch.randn(1, 2, 256, dtype=torch.bfloat16), 1),
+            ("non_bfloat16", torch.randn(2, 256, dtype=torch.float16), 1),
+            ("unaligned_width", torch.randn(2, 130, dtype=torch.bfloat16), 1),
+            ("empty_tokens", torch.empty(0, 128, dtype=torch.bfloat16), 1),
+            ("zero_width", torch.empty(2, 0, dtype=torch.bfloat16), 1),
+            ("fusion_disallowed", torch.randn(2, 256, dtype=torch.bfloat16), None),
+        ]
+        for case_name, gate_up, scale_alg in cases:
+            with self.subTest(case=case_name):
+                activation = MiniMaxM3SwiGLUOAI(
+                    alpha=1.702,
+                    beta=1.0,
+                    limit=7.0,
+                    use_mx_quant=True,
+                    fused_mx_quant_scale_alg=scale_alg,
+                )
+                quantized = torch.zeros(gate_up.shape[:-1] + (gate_up.shape[-1] // 2,), dtype=torch.float8_e4m3fn)
+                scale = torch.ones(gate_up.shape[:-1] + (1, 2), dtype=torch.uint8)
+                with (
+                    patch(f"{module}.torch_npu.npu_swiglu_mx_quant", create=True) as fused_op,
+                    patch.object(
+                        DeviceOperator,
+                        "npu_dynamic_quant",
+                        return_value=(quantized, scale),
+                    ) as dynamic_quant,
+                ):
+                    output, actual_scale = activation(gate_up)
+                fused_op.assert_not_called()
+                dynamic_quant.assert_called_once()
+                self.assertIs(output, quantized)
+                self.assertIs(actual_scale, scale)
+
+    def test_mlp_pads_mxfp8_activation_before_down_proj_quantization(self) -> None:
+        model_module = MiniMaxM3MLP.__module__
+        scheme = AscendW8A8MXFP8DynamicLinearMethod.__new__(AscendW8A8MXFP8DynamicLinearMethod)
+        scheme.group_size = 32
+        scheme.dynamic_mx_quant_scale_alg = 1
+        quant_method = SimpleNamespace(quant_method=scheme)
+        gate_up = torch.randn(2, 96, dtype=torch.bfloat16)
+        gate_up_proj = Mock(return_value=(gate_up, None), quant_method=quant_method)
+        down_proj = Mock(
+            quant_method=quant_method,
+            input_size_per_partition=48,
+            mxfp8_tp_padding=(16, 0),
+            weight=torch.empty(64, 64, dtype=torch.float8_e4m3fn),
+            weight_scale=torch.empty(1, 64, 2, dtype=torch.uint8),
+        )
+        down_proj.side_effect = lambda x: (scheme.apply(down_proj, x), None)
+        config = PretrainedConfig(
+            hidden_size=64,
+            intermediate_size=96,
+            hidden_act="swigluoai",
+            swiglu_alpha=1.702,
+            swiglu_limit=7.0,
+        )
+        quantized_x = torch.empty(2, 64, dtype=torch.float8_e4m3fn)
+        scale = torch.empty(2, 1, 2, dtype=torch.uint8)
+        projected = torch.empty(2, 64, dtype=torch.bfloat16)
+
+        with (
+            patch(f"{model_module}.get_ascend_device_type", return_value=AscendDeviceType.A5),
+            patch(f"{model_module}.MergedColumnParallelLinear", return_value=gate_up_proj),
+            patch(f"{model_module}.RowParallelLinear", return_value=down_proj),
+            patch(f"{model_module}.torch_npu.npu_swiglu_mx_quant", create=True) as fused_op,
+            patch.object(DeviceOperator, "npu_dynamic_quant") as activation_quant,
+            patch(f"{scheme.__module__}.torch_npu") as down_npu,
+        ):
+            down_npu.npu_dynamic_mx_quant.return_value = (quantized_x, scale)
+            down_npu.npu_quant_matmul.return_value = projected
+            output = MiniMaxM3MLP(config)(torch.empty(2, 64, dtype=torch.bfloat16))
+
+        self.assertIs(output, projected)
+        fused_op.assert_not_called()
+        activation_quant.assert_not_called()
+        down_proj.assert_called_once()
+        activated = down_proj.call_args.args[0]
+        self.assertIsInstance(activated, torch.Tensor)
+        self.assertEqual(activated.shape, (2, 48))
+        self.assertEqual(activated.dtype, torch.bfloat16)
+        down_npu.npu_dynamic_mx_quant.assert_called_once()
+        padded = down_npu.npu_dynamic_mx_quant.call_args.args[0]
+        self.assertEqual(padded.shape, (2, 64))
+        torch.testing.assert_close(padded[:, :16], torch.zeros_like(padded[:, :16]))
+        torch.testing.assert_close(padded[:, 16:], activated)
+
+    def test_mlp_wires_mxfp8_swiglu_fusion_settings_from_down_proj(self) -> None:
+        module = MiniMaxM3MLP.__module__
+        scheme_cls = type("AscendW8A8MXFP8DynamicLinearMethod", (), {})
+
+        def make_scheme(group_size: int = 32, scale_alg: int = 1):
+            scheme = scheme_cls()
+            scheme.group_size = group_size
+            scheme.dynamic_mx_quant_scale_alg = scale_alg
+            return scheme
+
+        class _FakeMergedLinear(nn.Module):
+            def __init__(self, *args, **kwargs):
+                super().__init__()
+                self.quant_method = SimpleNamespace(quant_method=make_scheme())
+
+        class _FakeRowLinear(nn.Module):
+            pass
+
+        config = PretrainedConfig(
+            hidden_size=512,
+            intermediate_size=1536,
+            hidden_act="swigluoai",
+            swiglu_alpha=1.702,
+            swiglu_beta=1.0,
+            swiglu_limit=7.0,
+        )
+
+        for input_size_per_partition, tp_rank, group_size, expected_allow in [
+            (1536, 0, 32, True),
+            (48, 0, 32, False),
+            (1536, 0, 64, False),
+        ]:
+
+            def _init_row(
+                self_mod,
+                *args,
+                _sz=input_size_per_partition,
+                _rk=tp_rank,
+                _gs=group_size,
+                **kwargs,
+            ):
+                nn.Module.__init__(self_mod)
+                self_mod.input_size_per_partition = _sz
+                self_mod.tp_rank = _rk
+                self_mod.quant_method = SimpleNamespace(quant_method=make_scheme(group_size=_gs))
+
+            with (
+                self.subTest(
+                    input_size_per_partition=input_size_per_partition,
+                    tp_rank=tp_rank,
+                    group_size=group_size,
+                ),
+                patch(f"{module}.get_ascend_device_type", return_value=AscendDeviceType.A5),
+                patch(f"{module}.MergedColumnParallelLinear", _FakeMergedLinear),
+                patch(f"{module}.RowParallelLinear", _FakeRowLinear),
+                patch.object(_FakeRowLinear, "__init__", _init_row),
+            ):
+                mlp = MiniMaxM3MLP(config=config)
+                self.assertTrue(mlp.act_fn.use_mx_quant)
+                self.assertEqual(mlp.act_fn.fused_mx_quant_scale_alg, 1 if expected_allow else None)
 
     def test_moe_passes_swigluoai_config_during_construction(self) -> None:
         config = PretrainedConfig(

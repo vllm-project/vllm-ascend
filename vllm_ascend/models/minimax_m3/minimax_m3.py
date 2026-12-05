@@ -118,6 +118,7 @@ from vllm_ascend.models.minimax_m3.msa_m3 import (
     _register_m3_sparse_packed_modules,
     _use_fused_qkv_indexer,
 )
+from vllm_ascend.ops.fused_moe.moe_utils import maybe_normalize_mxfp_scale_layout
 from vllm_ascend.ops.mmrs import SequenceParallelMMReduceScatterOp
 from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type, vllm_version_is
 from vllm_ascend.worker.v2.pp_transport import (
@@ -129,6 +130,10 @@ if not vllm_version_is("0.34.0"):
 
 _FP8_E4M3_MAX = 448.0
 _MAX_FUSED_QKNORM_ROPE_CACHE_INSERT_TOKENS = 262144
+_SWIGLU_MX_GROUP_SIZE = 32
+# Enable the MiniMax fused path for packed [gate | up] widths divisible by 128.
+_SWIGLU_MX_INPUT_ALIGNMENT = 4 * _SWIGLU_MX_GROUP_SIZE
+_SWIGLU_OAI_MODE = 2
 # Prefill batches fuse the O-projection MM + ReduceScatter only inside this
 # token-count range; other batches stay on the plain MM + ReduceScatter path.
 _MMRS_MIN_TOKENS = 256
@@ -638,10 +643,12 @@ def _get_rope_parameters(config: PretrainedConfig) -> dict[str, Any] | None:
     return rope_parameters
 
 
-def _is_w8a8_mxfp8_linear(layer: nn.Module) -> bool:
+def _get_w8a8_mxfp8_linear_scheme(layer: nn.Module):
     quant_method = getattr(layer, "quant_method", None)
     quant_scheme = getattr(quant_method, "quant_method", quant_method)
-    return quant_scheme is not None and quant_scheme.__class__.__name__ == "AscendW8A8MXFP8DynamicLinearMethod"
+    if quant_scheme.__class__.__name__ == "AscendW8A8MXFP8DynamicLinearMethod":
+        return quant_scheme
+    return None
 
 
 class MiniMaxM3SwiGLUOAI(nn.Module):
@@ -653,27 +660,55 @@ class MiniMaxM3SwiGLUOAI(nn.Module):
         beta: float,
         limit: float,
         use_mx_quant: bool = False,
+        fused_mx_quant_scale_alg: int | None = None,
+        down_proj_needs_tp_padding: bool = False,
     ):
         super().__init__()
         self.alpha = float(alpha)
         self.beta = float(beta)
         self.limit = float(limit)
         self.use_mx_quant = use_mx_quant
+        self.down_proj_needs_tp_padding = down_proj_needs_tp_padding
+        self.fused_mx_quant_scale_alg = (
+            fused_mx_quant_scale_alg if use_mx_quant and not down_proj_needs_tp_padding else None
+        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        if self.use_mx_quant or get_ascend_device_type() == AscendDeviceType.A5:
+        scale_alg = self.fused_mx_quant_scale_alg
+        if (
+            scale_alg is not None
+            and x.ndim == 2
+            and x.dtype == torch.bfloat16
+            and x.numel() > 0
+            and x.shape[-1] % _SWIGLU_MX_INPUT_ALIGNMENT == 0
+            and hasattr(torch_npu, "npu_swiglu_mx_quant")
+        ):
+            quantized_x, scale = torch_npu.npu_swiglu_mx_quant(
+                x,
+                activate_left=True,
+                swiglu_mode=_SWIGLU_OAI_MODE,
+                clamp_limit=self.limit,
+                glu_alpha=self.alpha,
+                glu_bias=self.beta,
+                dst_type=torch.float8_e4m3fn,
+                scale_alg=scale_alg,
+            )
+            return quantized_x, maybe_normalize_mxfp_scale_layout(scale)
+
+        if self.use_mx_quant or self.down_proj_needs_tp_padding or get_ascend_device_type() == AscendDeviceType.A5:
             d = x.shape[-1] // 2
             gate = torch.clamp(x[..., :d], max=self.limit)
             up = torch.clamp(x[..., d:], min=-self.limit, max=self.limit)
             activated = gate * torch.sigmoid(self.alpha * gate) * (up + self.beta)
+            if self.down_proj_needs_tp_padding:
+                # A prequantized tuple bypasses the padding in down_proj.
+                return activated.to(torch.bfloat16)
             if self.use_mx_quant:
-                quantized_x, scale = DeviceOperator.npu_dynamic_quant(
+                return DeviceOperator.npu_dynamic_quant(
                     activated,
                     act_quant_type=torch.float8_e4m3fn,
                     use_mxfp_quant=True,
                 )
-                assert scale is not None
-                return quantized_x, scale
             return activated
         return torch.ops.npu.npu_clipped_swiglu(
             x,
@@ -720,16 +755,27 @@ class MiniMaxM3MLP(nn.Module):
         # Transformers uses silu for the pointwise fallback. The model's
         # gate/up projection still uses the SwiGLU-OAI clamp and scale.
         if hidden_act == "swigluoai" or (hidden_act == "silu" and getattr(config, "mlp_layer_types", None) is not None):
+            down_scheme = _get_w8a8_mxfp8_linear_scheme(self.down_proj)
             use_mx_quant = (
-                get_ascend_device_type() == AscendDeviceType.A5
-                and _is_w8a8_mxfp8_linear(self.gate_up_proj)
-                and _is_w8a8_mxfp8_linear(self.down_proj)
+                down_scheme is not None
+                and get_ascend_device_type() == AscendDeviceType.A5
+                and _get_w8a8_mxfp8_linear_scheme(self.gate_up_proj) is not None
             )
+            fused_mx_quant_scale_alg = None
+            down_proj_needs_tp_padding = False
+            if down_scheme is not None:
+                group_size = down_scheme.group_size
+                if group_size == _SWIGLU_MX_GROUP_SIZE:
+                    fused_mx_quant_scale_alg = down_scheme.dynamic_mx_quant_scale_alg
+                # Equal RowParallel shards align with global MX groups iff their width aligns.
+                down_proj_needs_tp_padding = self.down_proj.input_size_per_partition % group_size != 0
             self.act_fn = MiniMaxM3SwiGLUOAI(
                 alpha=config.swiglu_alpha,
                 beta=getattr(config, "swiglu_beta", 1.0),
                 limit=config.swiglu_limit,
                 use_mx_quant=use_mx_quant,
+                fused_mx_quant_scale_alg=fused_mx_quant_scale_alg,
+                down_proj_needs_tp_padding=down_proj_needs_tp_padding,
             )
         else:
             raise ValueError(f"Unsupported activation: {hidden_act}. Only swigluoai is supported.")

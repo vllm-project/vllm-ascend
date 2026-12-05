@@ -737,11 +737,16 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
                     glu_alpha=mlp_compute_input.swiglu_alpha,
                     glu_bias=mlp_compute_input.swiglu_beta,
                 )
+            group_list = mlp_compute_input.group_list
+            group_list_type = mlp_compute_input.group_list_type
+            # Last-axis quantization uses count mode only to limit the valid rows.
+            # The last prefix sum already gives that total.
+            group_index = group_list[-1:] if group_list_type == 0 else cumsum_group_list(group_list, group_list_type, 1)
             hidden_states, out_scale = torch_npu.npu_swiglu_mx_quant(
                 hidden_states,
-                # vLLM list type 1 and operator group_mode 0 both mean token counts.
-                group_index=cumsum_group_list(mlp_compute_input.group_list, mlp_compute_input.group_list_type, 1),
+                group_index=group_index,
                 group_mode=0,
+                axis=-1,
                 activate_left=True,
                 dst_type=self.act_quant_type,
                 scale_alg=self._dynamic_mx_quant_scale_alg,

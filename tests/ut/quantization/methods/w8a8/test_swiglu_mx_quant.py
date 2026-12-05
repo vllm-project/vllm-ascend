@@ -71,12 +71,13 @@ def test_activation_quantization_reuses_cached_scale_algorithm(scale_alg):
 @pytest.mark.parametrize("group_list_type", [0, 1])
 def test_mlp_dispatch_preserves_fallback_and_gmm2_scales(scale_alg, group_list_type):
     method = make_method(scale_alg)
-    packed = torch.randn(4, 128, dtype=torch.bfloat16)
-    quantized = torch.zeros(4, 64, dtype=torch.float8_e4m3fn)
-    scales = torch.ones(4, 1, 2, dtype=torch.uint8)
+    packed = torch.randn(6, 128, dtype=torch.bfloat16)
+    quantized = torch.zeros(6, 64, dtype=torch.float8_e4m3fn)
+    scales = torch.ones(6, 1, 2, dtype=torch.uint8)
     method.apply_gmm1 = Mock(return_value=packed)
     method.apply_act_quant = Mock(return_value=(quantized, scales))
     method.apply_gmm2 = Mock(return_value="result")
+    group_list = torch.tensor([1, 1, 4] if group_list_type == 0 else [1, 0, 3], dtype=torch.int64)
     inputs = SimpleNamespace(
         activation=MoEActivation.SWIGLUOAI_UNINTERLEAVE,
         quant=SimpleNamespace(is_quant=True),
@@ -84,7 +85,7 @@ def test_mlp_dispatch_preserves_fallback_and_gmm2_scales(scale_alg, group_list_t
         swiglu_limit=5.0,
         swiglu_alpha=1.5,
         swiglu_beta=0.5,
-        group_list=torch.tensor([1, 1, 4] if group_list_type == 0 else [1, 0, 3], dtype=torch.int64),
+        group_list=group_list,
         group_list_type=group_list_type,
     )
     with (
@@ -96,13 +97,19 @@ def test_mlp_dispatch_preserves_fallback_and_gmm2_scales(scale_alg, group_list_t
         assert apply_moe_mlp(inputs, method) == ("result", None)
     method.apply_gmm1.assert_called_once_with(inputs)
     method.apply_gmm2.assert_called_once_with(inputs, quantized, scales)
+    assert inputs.group_list is group_list
     if scale_alg == 1:
         group_index = fused.call_args.kwargs["group_index"]
-        torch.testing.assert_close(group_index, torch.tensor([1, 0, 3], dtype=torch.int64))
+        if group_list_type == 0:
+            torch.testing.assert_close(group_index, torch.tensor([4], dtype=torch.int64))
+            assert group_index.data_ptr() == group_list[-1:].data_ptr()
+        else:
+            assert group_index is group_list
         fused.assert_called_once_with(
             packed,
             group_index=group_index,
             group_mode=0,
+            axis=-1,
             activate_left=True,
             swiglu_mode=2,
             clamp_limit=5.0,
@@ -145,11 +152,13 @@ def test_swiglustep_mlp_dispatch(scale_alg, group_list_type, swiglu_limit):
         assert apply_moe_mlp(inputs, method) == ("result", None)
     fused.assert_called_once()
     group_index = fused.call_args.kwargs["group_index"]
-    torch.testing.assert_close(group_index, torch.tensor([1, 0, 3], dtype=torch.int64))
+    expected_counts = torch.tensor([4] if group_list_type == 0 else [1, 0, 3], dtype=torch.int64)
+    torch.testing.assert_close(group_index, expected_counts)
     fused.assert_called_once_with(
         packed,
         group_index=group_index,
         group_mode=0,
+        axis=-1,
         activate_left=True,
         swiglu_mode=3,
         clamp_limit=swiglu_limit,
