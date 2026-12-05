@@ -975,9 +975,7 @@ class AscendModelSlimConfig(QuantizationConfig):
                 # the checkpoint's fa_v.scale (per-head FP32) maps onto
                 # layer.v_cache_scale, or stays ones without those keys
                 # (uncalibrated fallback).
-                from ..methods.kv_cache.kv_c8 import AscendQFAKVCacheAttentionMethod
-
-                scheme = AscendQFAKVCacheAttentionMethod(self.quant_description, prefix)
+                scheme = create_scheme_for_layer(_QFA_INT8_LAYER_QUANT_TYPE, prefix, "attention")
             elif self.is_hif8_quant_layer(runtime_prefix):
                 scheme = create_scheme_for_layer(_HIF8_C8_LAYER_QUANT_TYPE, prefix, "attention")
             else:
@@ -1344,14 +1342,13 @@ class AscendModelSlimConfig(QuantizationConfig):
 
             validate_sparse_sfa_hif8(vllm_config, self.hif8_quant_layers)
         # Validate: --kv-cache-dtype int8 requires a supported scheme (QFA
-        # INT8-GQA, C8, or HIF8); reject the checkpoint when none matches.
+        # INT8-GQA or C8); reject the checkpoint when none matches.
         if vllm_config is not None and vllm_config.cache_config.cache_dtype == "int8":
-            if not (self.enable_qfa_int8_quant or self.enable_c8_quant or self.enable_hif8_c8_quant):
+            if not (self.enable_qfa_int8_quant or self.enable_c8_quant):
                 raise ValueError(
                     "--kv-cache-dtype int8 is set but the checkpoint does not declare "
                     "any supported INT8 KV quantization scheme. Expected one of: "
-                    "QK_INT8_DYNAMIC_V_INT8 (per-layer quant_type), C8 (kv_cache_type), "
-                    f"or {_HIF8_C8_LAYER_QUANT_TYPE} (per-layer quant_type)."
+                    "QK_INT8_DYNAMIC_V_INT8 (per-layer quant_type) or C8 (kv_cache_type)."
                 )
         # TODO: enable_fa_quant is currently tied to MLA C8. Refactor later so that
         #  C8 quantization is determined uniformly from `quant_type`.
