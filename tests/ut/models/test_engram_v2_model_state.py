@@ -68,6 +68,7 @@ def make_model():
     model.has_engram, model.engram_dp_shared_memory = True, True
     model._engram_overlap_enabled = True
     model._engram_input_buffers, model._engram_prepare_stream = None, None
+    model._engram_edp_buffer, model._engram_use_packed_wkv = None, False
     model._engram_capture_stream, model._engram_capture_events = None, None
     model._engram_graph_events = {}
     model._engram_max_tokens = 8
@@ -576,13 +577,16 @@ def test_graph_producer_capability_excludes_slot_cache_and_collectives(runtime, 
     monkeypatch.setattr(model_mod, "get_pp_group", lambda: group)
     for layer in model.layers:
         layer.engram.embed_tokens.dp_size = layer.engram.embed_tokens.tp_size = 1
+        layer.engram.embed_tokens.edp_row_sharded = False
     assert model.can_capture_engram_producer()
+    model._engram_overlap_enabled = False
+    assert not model.can_capture_engram_producer()
+    model._engram_overlap_enabled = True
     model._engram_remote_reader = object()
     assert not model.can_capture_engram_producer()
     model._engram_remote_reader = None
     for owner, field, disabled_value in (
         (model, "has_engram", False),
-        (model, "_engram_overlap_enabled", False),
         (model, "use_sequence_parallel", True),
         (model.engram_hash, "use_slot_cache", True),
         (group, "world_size", 2),
@@ -593,6 +597,108 @@ def test_graph_producer_capability_excludes_slot_cache_and_collectives(runtime, 
         setattr(owner, field, disabled_value)
         assert not model.can_capture_engram_producer(), field
         setattr(owner, field, old)
+    for layer in model.layers:
+        layer.engram.embed_tokens.dp_size, layer.engram.embed_tokens.edp_row_sharded = 16, True
+    assert not model.can_capture_engram_producer()
+    model._engram_edp_buffer = object()
+    model._engram_overlap_enabled = False
+    assert model.can_capture_engram_producer()
+
+
+def test_single_stream_hbm_engram_direct_packed_and_fused_hash(runtime, monkeypatch):
+    from vllm_ascend.models.deepseek_v41.engram.edp_buffer import EngramEpdBuffer
+    from vllm_ascend.models.deepseek_v41.engram.hash_state import AscendNgramHashState
+    from vllm_ascend.ops.triton import engram_hash as hash_mod
+
+    calls, _, _, _ = runtime
+    # 1) Direct-packed DeepEP fetch returns zero-copy MXFP8/E8M0 views.
+    buf = object.__new__(EngramEpdBuffer)
+    buf._closed, buf.tables, buf.max_tokens, buf.num_heads, buf.hidden = False, (None, None), 8, 2, 64
+    raw_v = [torch.zeros((4, 128), dtype=torch.float8_e4m3fn) for _ in range(2)]
+    raw_s = [torch.full((4, 2), 0x7F7F, dtype=torch.int16) for _ in range(2)]
+    buf.runtime = Mock()
+    buf.runtime.fetch.return_value = [(lambda v=v, s=s: (v, s)) for v, s in zip(raw_v, raw_s, strict=True)]
+    fake_ids = SimpleNamespace(
+        ndim=3, shape=(2, 4, 2), dtype=torch.int32, device=SimpleNamespace(type="npu"), is_contiguous=lambda: True
+    )
+    fetched = buf.fetch(fake_ids, direct_packed=True)
+    for slot, (v, s) in enumerate(fetched):
+        assert v.data_ptr() == raw_v[slot].data_ptr() and s.data_ptr() == raw_s[slot].data_ptr()
+        assert s.shape == (4, 2, 2) and s.dtype == torch.uint8
+
+    # 2) Single-stream in-graph capture runs on main stream, fused layer-first hash, zero staging buffers.
+    state = object.__new__(AscendNgramHashState)
+    torch.nn.Module.__init__(state)
+    state.use_slot_cache, state.lookback_depth, state.pad_id = False, 2, 2
+    state.swa_cache_module = SimpleNamespace(block_size=128)
+    state.multipliers = torch.ones((2, 4), dtype=torch.int64)
+    state.primes = torch.ones((2, 3, 2), dtype=torch.int64)
+    state.offsets = torch.zeros((2, 3, 2), dtype=torch.int64)
+    state.token_map = torch.arange(16, dtype=torch.int32)
+    state.ensure_cache = lambda: True
+
+    hash_launch = Mock()
+    monkeypatch.setattr(hash_mod, "_engram_req_index_kernel", MagicMock())
+    monkeypatch.setattr(hash_mod, "_hash_ids_kernel", MagicMock(__getitem__=lambda self, g: hash_launch))
+    monkeypatch.setattr(model_mod, "engram_dead_mask", Mock(side_effect=AssertionError("eager mask")))
+
+    model = make_model()
+    model._engram_overlap_enabled, model._engram_use_packed_wkv = False, True
+    model.engram_hash = state
+    model._engram_edp_buffer = Mock(fetch=Mock(return_value=fetched))
+    valid = torch.tensor([3], dtype=torch.int32)
+    with model.captured_engram_inputs(
+        torch.arange(4, dtype=torch.int32),
+        torch.arange(4),
+        torch.full((2, 2), -1, dtype=torch.int32),
+        torch.tensor([0, 3, 3], dtype=torch.int32),
+        valid,
+    ) as inputs:
+        assert set(inputs) == {"engram_lookups", "engram_mask"}
+    hkw = hash_launch.call_args.kwargs
+    assert hkw["FUSED_DEAD_MASK"] and hkw["HAS_VALID_COUNT"] and hkw["WRITE_MASK"] and hkw["LAYER_FIRST"]
+    assert hkw["BLOCKED_MASK"]
+    assert tuple(model._engram_edp_buffer.fetch.call_args.args[0].shape) == (2, 4, 6)
+    assert model._engram_edp_buffer.fetch.call_args.kwargs["direct_packed"] is True
+    assert model._engram_capture_stream is None and model._engram_input_buffers is None and calls == []
+
+    # 3) Idle eager rank skips one-sided row-sharded fetch.
+    model._engram_edp_buffer.fetch.reset_mock()
+    _, idle_mask = model.prepare_engram(torch.zeros(2, dtype=torch.int32), torch.zeros(2), force_dummy=True)
+    assert idle_mask.numel() == 0
+    model._engram_edp_buffer.fetch.assert_not_called()
+
+
+@pytest.mark.parametrize("dummy,ends", [(True, [0, 4]), (False, [0])])
+def test_noncollective_idle_rank_publishes_padded_hbm_gate_inputs(runtime, dummy, ends):
+    model = make_model()
+    model.engram_hash = Mock(use_slot_cache=False)
+    model._engram_overlap_enabled = False
+    model._engram_edp_buffer = Mock()
+    model._engram_use_packed_wkv = True
+    for layer in model.layers:
+        layer.engram.embed_tokens.dim = 64
+    buffers, mask = model._get_engram_input_buffers()
+    mask.zero_()
+    for values, scales in buffers.values():
+        values.view(torch.uint8).fill_(13)
+        scales.fill_(99)
+
+    result = model.prepare_engram_inputs(
+        torch.arange(4),
+        torch.arange(4),
+        4,
+        query_start_loc=torch.tensor(ends),
+        cg_mode=CUDAGraphMode.NONE,
+        force_dummy=dummy,
+    )
+
+    model._engram_edp_buffer.fetch.assert_not_called()
+    assert result["engram_mask"][:4].all() and not result["engram_mask"][4:].any()
+    for values, scales in result["engram_lookups"].values():
+        assert values.shape[0] >= 4 and scales.shape[0] >= 4
+        assert (values[:4].view(torch.uint8) == 0).all() and (scales[:4] == 127).all()
+        assert (values[4:].view(torch.uint8) == 13).all() and (scales[4:] == 99).all()
 
 
 def test_mask_wait_is_delayed_past_early_layer_compute(runtime):

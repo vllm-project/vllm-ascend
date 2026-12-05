@@ -86,6 +86,38 @@ def test_engram_gate_matches_unfused(tokens, dim, strided, rotated, dtype):
 
 @pytest.mark.skipif(INTERPRET, reason="ACL graphs require NPU execution")
 @torch.inference_mode()
+def test_engram_packed_fetch_masks_dead_heads_and_clears_replayed_padding():
+    from vllm_ascend.models.deepseek_v41.engram.edp_buffer import allocate_mxfp8_lookup, stage_mxfp8_lookup
+
+    capacity, heads, width = 4, 2, 64
+    out = allocate_mxfp8_lookup(capacity, heads, width, "npu")
+    for live in (4, 1, 3):
+        ids = torch.ones((live, heads), dtype=torch.int32)
+        ids[-1, 0] = -1
+        values = torch.full((live, heads * width), 17, dtype=torch.uint8)
+        scales = torch.full((live, heads), 0x7574, dtype=torch.int16)
+        stage_mxfp8_lookup(values.npu().view(torch.float8_e4m3fn), scales.npu(), ids.npu(), out, capacity)
+        expected = torch.zeros((capacity, heads, width), dtype=torch.uint8)
+        expected[:live] = (ids >= 0).unsqueeze(-1) * 17
+        expected_scales = torch.full((capacity, heads), 0x7F7F, dtype=torch.int16)
+        expected_scales[:live] = torch.where(ids >= 0, scales, 0x7F7F)
+        assert torch.equal(out[0].view(torch.uint8).cpu().reshape_as(expected), expected)
+        assert torch.equal(out[1].view(torch.int16).cpu().reshape_as(expected_scales), expected_scales)
+
+
+@pytest.mark.parametrize("strided", [False, True])
+@torch.inference_mode()
+def test_engram_packed_gate_updates_only_contiguous_storage(strided):
+    device = "cpu" if INTERPRET else "npu"
+    hidden, kv, q, k, mask, _ = _inputs(7, 96, torch.bfloat16, strided, device)
+    expected = fused_engram_gate(hidden, kv, q, k, mask, 1e-6)
+    actual = fused_engram_gate(hidden, kv, q, k, mask, 1e-6, inplace=True)
+    assert (actual.data_ptr() == hidden.data_ptr()) == (not strided)
+    assert torch.equal(actual.cpu(), expected.cpu())
+
+
+@pytest.mark.skipif(INTERPRET, reason="ACL graphs require NPU execution")
+@torch.inference_mode()
 def test_engram_gate_replay_reads_updated_inputs():
     hidden, kv, q, k, mask, rotation = _inputs(132, 5120, torch.bfloat16, False, "npu")
 
