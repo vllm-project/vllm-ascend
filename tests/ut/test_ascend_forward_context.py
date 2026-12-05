@@ -733,13 +733,21 @@ def test_decode_mc2_capacity_keeps_local_graph_and_request_budget(monkeypatch, p
         max_cudagraph_capture_size=257 if graph else 0,
     )
     config.parallel_config.prefill_context_parallel_size = pcp
+    config.speculative_config = SimpleNamespace(num_speculative_tokens=2)
     afc.set_mc2_tokens_capacity(config, 200, 3)
-    assert afc.get_mc2_tokens_capacity() == (264 if graph else 600)
+    if mega_moe:
+        # MegaMoe has no per-forward fallback, so its symmetric buffer must
+        # cover the scheduler-sized profile batch even on decode-only nodes.
+        # PCP>1 keeps the replicated-draft bound from get_pcp_profile_num_tokens.
+        expected = 16384 if pcp == 1 else 2976
+    else:
+        expected = 264 if graph else 600
+    assert afc.get_mc2_tokens_capacity() == expected
 
 
 @pytest.mark.parametrize("device_type", [AscendDeviceType.A3, AscendDeviceType.A5])
-@pytest.mark.parametrize("shared_fusion,expected", [(False, 432), (True, 512)])
-def test_shared_expert_megamoe_capacity_covers_decode_profiling(monkeypatch, device_type, shared_fusion, expected):
+@pytest.mark.parametrize("shared_fusion", [False, True])
+def test_shared_expert_megamoe_capacity_covers_decode_profiling(monkeypatch, device_type, shared_fusion):
     monkeypatch.setattr(
         afc,
         "get_ascend_config",
@@ -762,7 +770,51 @@ def test_shared_expert_megamoe_capacity_covers_decode_profiling(monkeypatch, dev
         kv_role="kv_consumer",
     )
     afc.set_mc2_tokens_capacity(config, 432, 1)
-    assert afc.get_mc2_tokens_capacity() == expected
+    # MegaMoe always sizes the symmetric buffer from the scheduler budget so
+    # it covers the scheduler-sized profile batch, with or without shared
+    # expert fusion.
+    assert afc.get_mc2_tokens_capacity() == 512
+
+
+@pytest.mark.parametrize("device_type", [AscendDeviceType.A3, AscendDeviceType.A5])
+def test_megamoe_decode_only_capacity_covers_scheduler_profile_batch(monkeypatch, device_type):
+    """A decode-only MegaMoe node must still cover the profile batch.
+
+    The profile run feeds ``max_num_batched_tokens`` tokens into the MoE
+    layer, while a decode-only node's steady-state batch is only
+    ``max_num_seqs * (spec_len + 1)``.  MegaMoe has no per-forward
+    fallback, so a decode-shaped buffer makes the profile run fail with
+    "MegaMoe received N tokens per rank, but its symmetric buffer was
+    allocated for at most M".
+    """
+    monkeypatch.setattr(
+        afc,
+        "get_ascend_config",
+        lambda: SimpleNamespace(
+            enable_prefill_mc2=False,
+            enable_fused_mc2=1,
+            megamoe_shared_expert_fusion=False,
+            scheduler_config=SimpleNamespace(recompute_scheduler_enable=True),
+        ),
+    )
+    monkeypatch.setattr(afc, "is_mega_moe_supported", lambda: True)
+    monkeypatch.setattr(afc, "is_moe_model", lambda _: True)
+    monkeypatch.setattr(afc, "get_ep_group", lambda: SimpleNamespace(world_size=16))
+    monkeypatch.setattr(afc, "get_current_hardware_profile", lambda: get_hardware_profile(device_type))
+    max_num_batched_tokens = 8192
+    max_num_seqs = 64
+    spec_len = 3
+    config = _make_vllm_config(
+        tensor_parallel_size=8,
+        max_num_batched_tokens=max_num_batched_tokens,
+        kv_role="kv_consumer",
+    )
+    afc.set_mc2_tokens_capacity(config, max_num_seqs, spec_len + 1)
+    capacity = afc.get_mc2_tokens_capacity()
+    # The profile batch is sized by the scheduler budget, not by the
+    # decode-shaped steady state.
+    assert capacity >= max_num_batched_tokens
+    assert capacity > max_num_seqs * (spec_len + 1)
 
 
 @pytest.mark.parametrize("fused,mega_moe,expected", [(0, False, 1024), (1, False, 1024), (1, True, 32768)])
