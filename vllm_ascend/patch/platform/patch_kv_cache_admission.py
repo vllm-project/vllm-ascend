@@ -84,8 +84,7 @@ _ORIGINAL_FREE = KVCacheManager.free
 @functools.wraps(_ORIGINAL_ALLOCATE_SLOTS)
 def _allocate_slots_with_checkpoint_pages(self, request, num_new_tokens, *args, **kwargs):
     step = mamba_checkpoint_step.get()
-    plan = None if step is None else step.plans.pop(request.request_id, None)
-    if plan is None:
+    if step is None or (plan := step.plans.pop(request.request_id, None)) is None:
         return _ORIGINAL_ALLOCATE_SLOTS(self, request, num_new_tokens, *args, **kwargs)
     if kwargs.get("num_new_computed_tokens") != plan.query_start or num_new_tokens != plan.query_end - plan.query_start:
         raise RuntimeError("Prefill checkpoint admission geometry changed")
