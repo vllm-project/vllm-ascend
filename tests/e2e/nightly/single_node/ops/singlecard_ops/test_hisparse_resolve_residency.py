@@ -1195,6 +1195,19 @@ def test_a3_device_resolver_replays_padding_and_request_fallback(queries):
     with torch.npu.graph(graph):
         state.resolve(ops, inputs, attention, plan, geometry, stats)
 
+    def assert_replay_matches_reference():
+        ref_attention, ref_plan, ref_stats = reference()
+        expected_stats.add_(ref_stats)
+        graph.replay()
+        for actual, expected in (
+            (attention, ref_attention),
+            (plan, ref_plan),
+            (stats, expected_stats),
+            (tags, expected_tags),
+            (order, expected_order),
+        ):
+            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
     try:
         # Padded rows must be safe even when a scalar gather fetches a masked lane.
         for active_requests, new_host, invalid_token in ((0, 0, 128), (2, 0, 128), (2, 1, -1), (2, 1, 128)):
@@ -1203,17 +1216,27 @@ def test_a3_device_resolver_replays_padding_and_request_fallback(queries):
             # The legacy fallback must install a new mapping that the next
             # fast replay observes as Hot.
             logical[queries, 1] = invalid_token
-            ref_attention, ref_plan, ref_stats = reference()
-            expected_stats.add_(ref_stats)
-            graph.replay()
-            for actual, expected in (
-                (attention, ref_attention),
-                (plan, ref_plan),
-                (stats, expected_stats),
-                (tags, expected_tags),
-                (order, expected_order),
-            ):
-                torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+            assert_replay_matches_reference()
+
+        live.fill_(queries)
+        live_logical = logical[:queries].view(-1)
+        miss_counts = (1024, 1025, 2048) if queries == 1 else (1024, 1025, 2048, 2049)
+        for logical_token, miss_count in enumerate(miss_counts, start=2):
+            # Each group refers repeatedly to one new Host row, so the gate
+            # must use raw references even though only one row is refilled.
+            live_logical.fill_(128)
+            live_logical[:miss_count].fill_(logical_token)
+            assert_replay_matches_reference()
+            assert state.miss_count[:queries].sum().item() == miss_count
+            if miss_count == 2049:
+                assert state.status[0, 0].item() == 3  # MissOverflow
+                assert state.fallback_status[0, :3].tolist() == [0, miss_count - 1, 1]
+            else:
+                assert state.status[0, :3].tolist() == [0, miss_count - 1, 1]
+
+            assert_replay_matches_reference()
+            assert state.miss_count[:queries].sum().item() == 0
+            assert state.status[0, :3].tolist() == [0, miss_count, 0]
     finally:
         torch.npu.synchronize()
         graph.reset()

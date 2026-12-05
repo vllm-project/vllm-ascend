@@ -12,6 +12,7 @@ constexpr int32_t kMaxQueries = 14;
 constexpr int32_t kPartitions = kMaxQueries * (kMaxTopK / kTile);
 constexpr int32_t kLruTile = 1024;
 constexpr int32_t kHotBlockRows = 128;
+constexpr int32_t kSmallHashSize = 2048;
 constexpr int32_t kWriter = 0x40000000;
 
 template <HardEvent event>
@@ -137,9 +138,12 @@ private:
         Sync<HardEvent::MTE3_S>(pipe);
     }
 
+    template <int32_t hashSize>
     __aicore__ inline int32_t Lookup(int32_t host)
     {
-        auto key = (uint32_t(host) * 2654435761U) >> 21;
+        static_assert(hashSize == 2048 || hashSize == 4096);
+        constexpr int32_t shift = hashSize == 2048 ? 21 : 20;
+        auto key = (uint32_t(host) * 2654435761U) >> shift;
         while (true) {
             int32_t i = lookup.GetValue(key);
             if (i < 0) {
@@ -148,7 +152,7 @@ private:
                 return misses++;
             }
             if (uniqueData.GetValue(i) == host) return i;
-            key = (key + 1) % kHashSize;
+            key = (key + 1) % hashSize;
         }
     }
 
@@ -170,7 +174,15 @@ private:
         if (total > kMissLimit) return MissOverflow;
         if (!total) return Complete;
 
-        Duplicate(lookup, int32_t(-1), kHashSize);
+        // Keep the original hash work for groups within the previous limit.
+        return total <= kSmallHashSize / 2 ? ReadPackedMisses<kSmallHashSize>(packetsPerRow)
+                                          : ReadPackedMisses<kHashSize>(packetsPerRow);
+    }
+
+    template <int32_t hashSize>
+    __aicore__ inline Status ReadPackedMisses(int32_t packetsPerRow)
+    {
+        Duplicate(lookup, int32_t(-1), hashSize);
         Sync<HardEvent::V_S>(pipe);
         static_assert(kTile == 128);
         const auto packed = Global<int32_t>(args[MissPackets]);
@@ -195,7 +207,7 @@ private:
                     if (word < 0 || host >= args[BankWidth] || col <= last) return InvalidPacket;
                     last = col;
                     const int32_t prior = misses;
-                    const int32_t index = Lookup(host);
+                    const int32_t index = Lookup<hashSize>(host);
                     refs.SetValue(references, index | (index == prior ? kWriter : 0));
                     refs.SetValue(kMissLimit + references, row * topk + col);
                     ++references;
