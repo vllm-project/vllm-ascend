@@ -354,15 +354,24 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
 
     def update_state_after_alloc(self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int):
         chosen_connector = self._requests_to_connector.get(request.request_id, -1)
-        empty_blocks = blocks.new_empty()
         for i, connector in enumerate(self._connectors):
-            needs_full_blocks = i == chosen_connector or bool(
+            # Every child connector observes the request's real blocks, which is
+            # the upstream MultiConnector contract (vllm-project/vllm#46865).
+            # The offloading scheduler needs them to notice the block IDs that
+            # another connector allocated and to flush the store jobs that
+            # still reference those blocks (vllm-project/vllm#47046).
+            #
+            # `requires_full_blocks_on_update_after_alloc` keeps its name, but
+            # only the external token count is Ascend-specific now: the
+            # producers that must observe the request's external tokens even
+            # when a sibling connector serves the request still need them.
+            needs_external_tokens = i == chosen_connector or bool(
                 getattr(connector, "requires_full_blocks_on_update_after_alloc", False)
             )
             connector.update_state_after_alloc(
                 request,
-                blocks if needs_full_blocks else empty_blocks,
-                num_external_tokens if needs_full_blocks else 0,
+                blocks,
+                num_external_tokens if needs_external_tokens else 0,
             )
 
     def get_num_new_matched_tokens(
