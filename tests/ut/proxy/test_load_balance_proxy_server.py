@@ -221,6 +221,7 @@ def _create_mock_backend_app():
 
     @app.post("/v1/chat/completions")
     @app.post("/v1/completions")
+    @app.post("/v1/responses")
     async def handle(req: Request):
         item = queue.pop()
         if item.kind == "json":
@@ -660,13 +661,15 @@ def test_recompute_detected_when_frame_split_across_chunks(proxy_server):
     assert body == _sse("done") + DONE
 
 
-@pytest.mark.parametrize("layout", ["coalesced", "split", "unicode", "crlf"])
+@pytest.mark.parametrize("layout", ["coalesced", "split", "unicode", "crlf", "cr"])
 def test_exact_stream_bytes(proxy_server, layout):
     wire = _sse("one") + _sse("two") + DONE
     if layout == "unicode":
         wire = b'data: {"choices":[{"delta":{"content":"' + "你好".encode() + b'"}}]}\n\n' + DONE
     if layout == "crlf":
         wire = wire.replace(b"\n", b"\r\n")
+    elif layout == "cr":
+        wire = wire.replace(b"\n", b"\r")
     chunks = [wire] if layout == "coalesced" else [bytes([b]) for b in wire]
     _set_script(MOCK_DECODE_PORT, [{"kind": "stream", "chunks": chunks}])
     st, body = _post(proxy_server, _chat_req(stream=True), stream=True)
@@ -721,3 +724,57 @@ def test_usage_rewrite_does_not_duplicate_coalesced_content(proxy_server):
     assert events[0] + b"\n\n" == _sse("hello")
     assert "cached_tokens" in json.loads(events[1][6:])["usage"]["prompt_tokens_details"]
     assert events[2] == b"data: [DONE]"
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_responses_validation_and_passthrough_over_http(proxy_server, streaming):
+    """Rejected requests must not consume backend scripts; the next valid request does."""
+    _set_script(
+        MOCK_PREFILL_PORT,
+        [
+            {
+                "kind": "json",
+                "body": {
+                    "kv_transfer_params": {"do_remote_decode": True},
+                    "usage": {"input_tokens_details": {"cached_tokens": 20}},
+                },
+            }
+        ],
+    )
+    result = {
+        "id": "resp_http",
+        "usage": {
+            "input_tokens": 160,
+            "output_tokens": 17,
+            "total_tokens": 177,
+            "input_tokens_details": {"cached_tokens": 114, "cached_tokens_per_turn": [100, 11, 3]},
+        },
+    }
+    raw = json.dumps({"type": "response.completed", "response": result} if streaming else result).encode()
+    if streaming:
+        raw = b"event: response.completed\ndata: " + raw + b"\n\n"
+    _set_script(MOCK_DECODE_PORT, [{"kind": "stream", "chunks": [raw[:19], raw[19:]]}])
+    with httpx.Client(timeout=15) as client:
+        for option, value in (("background", True), ("previous_response_id", "resp_other_instance")):
+            rejected = client.post(
+                f"{proxy_server}/v1/responses",
+                json={"model": MODEL, "input": "hi", "stream": streaming, option: value},
+            )
+            assert rejected.status_code == 400
+            assert f"does not support {option}" in rejected.json()["detail"]
+        accepted = client.post(
+            f"{proxy_server}/v1/responses",
+            json={"model": MODEL, "input": "hi", "stream": streaming, "background": False},
+        )
+    assert accepted.status_code == 200
+    if streaming:
+        assert accepted.content.startswith(b"event: response.completed\n")
+        actual = json.loads(accepted.content.split(b"data: ", 1)[1])["response"]
+    else:
+        actual = accepted.json()
+    assert actual["id"] == "resp_http"
+    assert actual["usage"]["input_tokens_details"] == {
+        "cached_tokens": 34,
+        "cached_tokens_per_turn": [20, 11, 3],
+    }
+    assert actual["usage"]["total_tokens"] == 177
