@@ -90,7 +90,6 @@ constexpr uint64_t kUbMultiPortPathAttrVal = 3ULL;
 struct KimiMMReduceScatterContext {
     int32_t device_id = 0;
     uint32_t rank = 0;
-    uint32_t core_pairs = 0;
     uint64_t slot_data_bytes = 6ULL * 1024 * 1024;
     uint64_t sym_total_bytes = 0;
     uint64_t ready_flag_off = 0;
@@ -150,8 +149,7 @@ bool exportContext(KimiMMReduceScatterContext& ctx, int rank)
     if (ret != ACL_SUCCESS) {
         return false;
     }
-    ctx.core_pairs = kimi_mm_reducescatter_core_pairs();
-    if (ctx.core_pairs == 0) {
+    if (!kimi_mm_reducescatter_has_required_cores()) {
         return false;
     }
     ret = aclrtMalloc(&ctx.local_sym, ctx.sym_total_bytes, ACL_MEM_MALLOC_HUGE_FIRST);
@@ -205,7 +203,6 @@ bool exportContext(KimiMMReduceScatterContext& ctx, int rank)
     return aclrtIpcMemSetAttr(ctx.export_key, ACL_RT_IPC_MEM_ATTR_ACCESS_LINK, kUbMultiPortPathAttrVal) == ACL_SUCCESS;
 }
 
-constexpr int64_t kMaxRows = 768;
 constexpr int64_t kNDFormat = 2;
 constexpr int64_t kNZFormat = 29;
 
@@ -213,34 +210,19 @@ struct DecodePlan {
     KimiMixRoute route;
     KimiCubePolicy policy;
     uint32_t left_columns;
-    bool use_32_pairs = false;
 };
 
-constexpr DecodePlan full{KimiMixRoute::FullDirectUb, KimiCubePolicy::Compact, 3584};
-constexpr DecodePlan evenPanels{KimiMixRoute::Pipe2, KimiCubePolicy::Compact, 3584};
-constexpr DecodePlan compact{KimiMixRoute::Pipe2, KimiCubePolicy::Compact, 3072};
-constexpr DecodePlan skewDeep{KimiMixRoute::Pipe2, KimiCubePolicy::SkewDeepRows, 3072};
-constexpr DecodePlan skew32{KimiMixRoute::Pipe2, KimiCubePolicy::SkewDeepRows, 3072, true};
-constexpr DecodePlan largeResident{KimiMixRoute::Pipe2, KimiCubePolicy::LargeL1Resident, 3072};
-constexpr DecodePlan largeResident32{KimiMixRoute::Pipe2, KimiCubePolicy::LargeL1Resident, 3072, true};
-constexpr DecodePlan largeDeep32{KimiMixRoute::Pipe2, KimiCubePolicy::LargeBothDeep, 3072, true};
-
-// One plan per physical M. All eight ranks select the same plan from the
-// input row count. The table is specific to A5, K=1536 and N=7168.
-constexpr std::array<DecodePlan, kMaxRows / kKimiRankCount> kDecodePlans{
-    full, full, full, full, full, full, full, full,  // M=8 to 64
-    full, full, full, full, full, full, full, full,  // M=72 to 128
-    skewDeep, skewDeep, compact, skewDeep, compact, skewDeep, skewDeep, skewDeep,  // M=136 to 192
-    compact, skewDeep, compact, compact, skewDeep, compact, evenPanels, compact,  // M=200 to 256
-    skewDeep, skewDeep, skewDeep, skewDeep, skewDeep, skewDeep, skewDeep, skewDeep,  // M=264 to 320
-    skewDeep, skewDeep, skewDeep, skewDeep, skewDeep, skewDeep, skewDeep, skewDeep,  // M=328 to 384
-    skew32, skew32, skewDeep, skew32, skew32, skewDeep, skew32, skew32,  // M=392 to 448
-    skewDeep, skew32, skewDeep, skew32, skew32, skew32, skewDeep, skew32,  // M=456 to 512
-    largeResident, largeResident, largeResident, largeResident32, largeResident, largeResident32, largeResident, largeResident,  // M=520 to 576
-    largeResident32, largeResident32, largeResident32, largeResident32, largeResident32, largeResident32, largeResident32, largeResident32,  // M=584 to 640
-    largeResident, largeResident32, largeResident32, largeResident32, largeResident32, largeResident32, largeResident32, largeResident32,  // M=648 to 704
-    largeResident32, largeResident, largeDeep32, largeDeep32, largeDeep32, largeDeep32, largeDeep32, largeDeep32,  // M=712 to 768
-};
+// Small and large shapes share the full-width GEMM followed by one reduction.
+constexpr DecodePlan decodePlan(uint32_t m)
+{
+    if (m <= 128 || m > 512) {
+        return {KimiMixRoute::FullDirectUb, KimiCubePolicy::Compact, kKimiHiddenSize};
+    }
+    if (m <= 384) {
+        return {KimiMixRoute::Pipe2, KimiCubePolicy::Compact, m == 248 ? kKimiHiddenSize / 2 : 3072U};
+    }
+    return {KimiMixRoute::Pipe2, KimiCubePolicy::SkewDeepRows, 3072};
+}
 
 Tensor formatCast(const Tensor& weight, int64_t format)
 {
@@ -466,13 +448,12 @@ std::optional<at::Tensor> kimi_mm_reducescatter(
     const auto& input = *activation;
     if (input.dim() != 2 || input.size(1) != kKimiLocalInputSize || input.scalar_type() != at::kBFloat16 ||
         input.device() != ctx->full_weight.device() || !input.is_contiguous() || input.size(0) <= 0 ||
-        input.size(0) > kMaxRows || input.size(0) % kKimiRankCount != 0) {
+        input.size(0) > kKimiMaxRows || input.size(0) % kKimiRankCount != 0) {
         return std::nullopt;
     }
     const auto m = static_cast<uint32_t>(input.size(0));
-    const auto plan = kDecodePlans[m / kKimiRankCount - 1];
+    const auto plan = decodePlan(m);
     const bool fullWidth = plan.route == KimiMixRoute::FullDirectUb;
-    const uint32_t corePairs = plan.use_32_pairs && ctx->core_pairs >= 32 ? 32 : ctx->core_pairs;
     const uint64_t columns = fullWidth ? kKimiHiddenSize : kKimiHiddenSize - plan.left_columns;
     const uint64_t capacity = fullWidth ? kKimiSlotCount * ctx->slot_data_bytes : ctx->slot_data_bytes;
     TORCH_CHECK(m * columns * sizeof(at::BFloat16) <= capacity, "The projection exceeds its Direct-UB slot");
@@ -495,10 +476,10 @@ std::optional<at::Tensor> kimi_mm_reducescatter(
     const Tensor destination = out;
     const auto outputRows = static_cast<uint32_t>(out.size(0));
     at_npu::native::OpCommand::RunOpApiV2(
-        "kimi_mm_reducescatter", [stream, input, destination, ctx, corePairs, m, outputRows, plan]() -> int {
+        "kimi_mm_reducescatter", [stream, input, destination, ctx, m, outputRows, plan]() -> int {
             return launch_kimi_mm_reducescatter(
                 stream.stream(false), input.data_ptr(), ctx->full_weight.data_ptr(), ctx->local_sym, ctx->meta_dev,
-                destination.data_ptr(), corePairs, m, outputRows, ctx->rank, ctx->slot_data_bytes, ctx->ready_flag_off,
+                destination.data_ptr(), m, outputRows, ctx->rank, ctx->slot_data_bytes, ctx->ready_flag_off,
                 ctx->done_flag_off, plan.route, plan.policy, plan.left_columns);
         });
     return out;
