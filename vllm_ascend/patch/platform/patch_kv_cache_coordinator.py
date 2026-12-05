@@ -256,6 +256,21 @@ class AscendHybridKVCacheCoordinator(HybridKVCacheCoordinator):
         # of typical ~2K prompts, pinning P-side prefix hits to 0.
         kv_transfer_config = getattr(kv_cache_config, "kv_transfer_config", None)
         self.skips_eagle_block_drop = _skips_eagle_block_drop(kv_transfer_config)
+        if (
+            kv_transfer_config is None
+            and self.enable_partial_hash_hits
+            and any(
+                isinstance(manager.kv_cache_spec, MambaSpec)
+                and manager.kv_cache_spec.mamba_type.name == "GDN_ATTN"
+                and manager.kv_cache_spec.num_prefill_checkpoint_blocks
+                for manager in self.single_type_managers
+            )
+        ):
+            # Standalone lookup already bypasses the EAGLE block drop.
+            # Full attention and GDN must publish the same resume boundary.
+            for manager in self.single_type_managers:
+                if isinstance(manager.kv_cache_spec, FullAttentionSpec):
+                    manager.use_eagle = False
         # Keep Mamba checkpoint writes on the same boundary as prefill split
         # and cache lookup. Only roles using EAGLE replay need the block drop.
         if use_eagle and not self.skips_eagle_block_drop:
