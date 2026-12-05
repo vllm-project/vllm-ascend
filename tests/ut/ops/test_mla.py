@@ -10,6 +10,7 @@ from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
 from tests.ut.base import TestBase
 from vllm_ascend.attention.indexer import (
+    AscendHiSparseIndexerBackend,
     AscendSFAIndexerBackend,
     AscendSFAIndexerMetadata,
 )
@@ -77,11 +78,10 @@ class TestAscendSFAIndexerBackend(TestBase):
         self.assertIsNone(mock_indexer.topk_indices_buffer)
         self.assertFalse(indexer.enable_sparse_li_c8)
         self.assertTrue(indexer.is_rope_neox_style)
-        self.assertFalse(indexer.use_torch_npu_lightning_indexer)
 
     @patch("vllm_ascend.attention.indexer.get_current_vllm_config")
     @patch("vllm_ascend.attention.indexer.get_ascend_config")
-    def test_glm_model_type_flags(self, mock_get_ascend_config, mock_get_vllm_config):
+    def test_glm_model_uses_interleaved_rope(self, mock_get_ascend_config, mock_get_vllm_config):
         mock_get_ascend_config.return_value.is_sparse_li_c8_layer.return_value = False
         mock_get_ascend_config.return_value.is_sparse_li_c4_layer.return_value = False
         mock_get_vllm_config.return_value.model_config.hf_config.model_type = "glm_moe_dsa"
@@ -93,7 +93,6 @@ class TestAscendSFAIndexerBackend(TestBase):
         indexer = AscendSFAIndexerBackend(self._make_vllm_indexer(), qk_rope_head_dim=64)
 
         self.assertFalse(indexer.is_rope_neox_style)
-        self.assertTrue(indexer.use_torch_npu_lightning_indexer)
 
     @patch("vllm_ascend.attention.indexer.get_current_vllm_config")
     @patch("vllm_ascend.attention.indexer.get_ascend_config")
@@ -123,6 +122,13 @@ class TestAscendSFAIndexerBackend(TestBase):
         indexer = AscendSFAIndexerBackend(self._make_vllm_indexer(), qk_rope_head_dim=64)
         self.assertEqual(indexer.c8_k_cache_dtype, torch.int8)
         self.assertEqual(indexer.c8_k_scale_cache_dtype, torch.float16)
+        self.assertTrue(indexer._use_fused_cache_store)
+        hisparse_indexer = AscendHiSparseIndexerBackend(self._make_vllm_indexer(), qk_rope_head_dim=64)
+        self.assertFalse(hisparse_indexer._use_fused_cache_store)
+
+        mock_get_vllm_config.return_value.attention_config.indexer_kv_dtype = "auto"
+        with self.assertRaisesRegex(ValueError, r"C8 lightning indexer requires .* got torch\.bfloat16"):
+            AscendSFAIndexerBackend(self._make_vllm_indexer(), qk_rope_head_dim=64)
 
     def test_num_cache_tensors(self):
         indexer = AscendSFAIndexerBackend.__new__(AscendSFAIndexerBackend)
@@ -144,7 +150,6 @@ class TestAscendSFAIndexerBackend(TestBase):
         indexer.is_rope_neox_style = True
         indexer.enable_sparse_li_c8 = False
         indexer.enable_sparse_li_c4 = False
-        indexer.use_torch_npu_lightning_indexer = False
         indexer._use_fused_cache_store = False
         indexer._sharded_dcp = False
         indexer._local_topk = False
@@ -166,8 +171,6 @@ class TestAscendSFAIndexerBackend(TestBase):
             cache_scatter_indices=MagicMock(name="cache_scatter_indices"),
             uses_pcp_sharded_layout=False,
             num_decode_tokens=0,
-            actual_seq_lengths_query=MagicMock(),
-            actual_seq_lengths_key=MagicMock(),
             cos=MagicMock(name="cos"),
             sin=MagicMock(name="sin"),
         )
@@ -187,16 +190,18 @@ class TestAscendSFAIndexerBackend(TestBase):
 
         indexer.forward_k = MagicMock(side_effect=_forward_k)
         indexer.write_cache = MagicMock(side_effect=lambda *args, **kwargs: calls.append("write_cache"))
-        expected_topk = torch.zeros(2, 2048, dtype=torch.int32)
+        indexer.topk_tokens = 1024
+        expected_topk = torch.zeros(2, indexer.topk_tokens, dtype=torch.int32)
 
         def _select(*args, topk):
             calls.append("select")
             self.assertEqual(topk, expected_topk.shape[-1])
+            self.assertIs(args[8], indexer_metadata.cum_query_lens)
+            self.assertIs(args[9], indexer_metadata.seq_lens)
             return expected_topk
 
         hidden_states = torch.zeros(2, 32)
         q_c = torch.zeros(2, 16)
-        k_hidden_states = torch.zeros(2, 32)
         with (
             patch("vllm_ascend.attention.indexer.HAS_TRITON", True),
             patch(
@@ -208,13 +213,13 @@ class TestAscendSFAIndexerBackend(TestBase):
                 side_effect=_select,
             ),
         ):
-            result = indexer.forward(hidden_states, q_c, k_hidden_states, indexer_metadata)
+            result = indexer.forward(hidden_states, q_c, indexer_metadata)
 
         self.assertIs(result, expected_topk)
         # The write completes before the selection kernel reads the cache.
         self.assertEqual(calls, ["forward_k", "write_cache", "select"])
         indexer.forward_k.assert_called_once_with(
-            k_hidden_states,
+            hidden_states,
             indexer_metadata.cos,
             indexer_metadata.sin,
         )
@@ -237,7 +242,6 @@ class TestAscendSFAIndexerBackend(TestBase):
             result = indexer.forward(
                 torch.zeros(2, 32),
                 None,
-                torch.zeros(2, 32),
                 indexer_metadata,
                 compute_topk=False,
             )
@@ -355,7 +359,7 @@ class TestAscendSFAIndexerBackend(TestBase):
 
 
 class TestIndexerWrapper(TestBase):
-    def test_prepare_pcp_hidden_leaves_ordinary_backend_inputs_unchanged(self):
+    def test_prepare_pcp_hidden_skips_ordinary_backend(self):
         backend = AscendSFAIndexerBackend.__new__(AscendSFAIndexerBackend)
         nn.Module.__init__(backend)
         wrapper = IndexerWrapper.__new__(IndexerWrapper)
@@ -363,7 +367,7 @@ class TestIndexerWrapper(TestBase):
         wrapper.impl = backend
         hidden = torch.ones(2, 3)
 
-        self.assertIs(wrapper.prepare_pcp_hidden(hidden, SimpleNamespace()), hidden)
+        self.assertIsNone(wrapper.prepare_pcp_hidden(hidden, SimpleNamespace()))
 
     def test_constructs_backend_and_delegates_sfa_interface(self):
         vllm_indexer = MagicMock(name="vllm_indexer")
@@ -375,8 +379,8 @@ class TestIndexerWrapper(TestBase):
         self.assertIs(wrapper.impl, mock_backend_cls.return_value)
         self.assertIs(wrapper.k_cache, wrapper.impl.k_cache)
 
-        wrapper("hidden", "q_c", "k_hidden", "meta", False)
-        wrapper.impl.assert_called_once_with("hidden", "q_c", "k_hidden", "meta", False)
+        wrapper("hidden", "q_c", "meta", False)
+        wrapper.impl.assert_called_once_with("hidden", "q_c", "meta", False)
 
         wrapper.process_weights_after_loading()
         wrapper.impl.process_weights_after_loading.assert_called_once_with()
