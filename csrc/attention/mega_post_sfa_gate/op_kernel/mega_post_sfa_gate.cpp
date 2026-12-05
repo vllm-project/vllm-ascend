@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "kernel_operator.h"
-#include "mega_post_sfa_gate.h"
+#include "mega_post_sfa_gate_tiling_data.h"
 #include <cstdint>
 
 namespace DsaMegaPostGate {
@@ -244,24 +244,19 @@ __aicore__ inline void RunMegaPostSfaGate(GM_ADDR attnOut, GM_ADDR gateRaw, GM_A
 #endif  // __NPU_ARCH__ == 3510
 }  // namespace DsaMegaPostGate
 
-extern "C" __global__ __aicore__ void mega_post_sfa_gate_kernel(GM_ADDR attnOut, GM_ADDR gateRaw, GM_ADDR sendBuf,
-                                                                uint32_t tLocal, uint32_t tpSize, uint32_t chunkSize,
-                                                                uint32_t gateCap, uint32_t oCap) {
+extern "C" __global__ __aicore__ void mega_post_sfa_gate(
+    GM_ADDR attnOut, GM_ADDR gateRaw, GM_ADDR sendBuf, GM_ADDR workspace, GM_ADDR tiling) {
   KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+  REGISTER_TILING_DEFAULT(MegaPostSfaGateTilingData);
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
-  DsaMegaPostGate::RunMegaPostSfaGate(attnOut, gateRaw, sendBuf, tLocal, tpSize, chunkSize, gateCap, oCap);
+  if (TILING_KEY_IS(1)) {
+    DsaMegaPostGate::RunMegaPostSfaGate(attnOut, gateRaw, sendBuf, 48, 8, 1536, 48, 48);
+  } else if (TILING_KEY_IS(2)) {
+    DsaMegaPostGate::RunMegaPostSfaGate(attnOut, gateRaw, sendBuf, 48, 1, 1536, 48, 48);
+  } else if (TILING_KEY_IS(0)) {
+    GET_TILING_DATA(data, tiling);
+    DsaMegaPostGate::RunMegaPostSfaGate(
+        attnOut, gateRaw, sendBuf, data.tLocal, data.tpSize, data.chunkSize, data.gateCap, data.oCap);
+  }
 #endif
 }
-
-#if !defined(__CCE_AICORE__)
-extern "C" int launch_mega_post_sfa_gate(void* stream, void* attnOut, void* gateRaw, void* sendBuf, uint32_t tLocal,
-                                         uint32_t tpSize, uint32_t chunkSize, uint32_t gateCap, uint32_t oCap) {
-  uint32_t totalRows = tpSize * oCap;
-  uint32_t blockDim = (totalRows < 64U) ? totalRows : 64U;
-  if (blockDim == 0U) return 0;
-  mega_post_sfa_gate_kernel<<<blockDim, nullptr, stream>>>(
-      reinterpret_cast<uint8_t*>(attnOut), reinterpret_cast<uint8_t*>(gateRaw), reinterpret_cast<uint8_t*>(sendBuf),
-      tLocal, tpSize, chunkSize, gateCap, oCap);
-  return 0;
-}
-#endif

@@ -211,7 +211,7 @@ set(VLLM_ASCEND_C_COMMON_LIBS
 )
 
 if(SOC_VERSION MATCHES "ascend950")
-  include(csrc/attention/dsa_mega_post_gate/kernels.cmake)
+  target_compile_definitions(vllm_ascend_C PRIVATE VLLM_ASCEND_ACLNN_DSA_GATE)
 endif()
 
 if(SOC_VERSION MATCHES "ascend310p.*|ascend950")

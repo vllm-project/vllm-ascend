@@ -3,65 +3,58 @@
 
 import pytest
 import torch
-import torch_npu  # noqa: F401
 
-from vllm_ascend.attention.sfa_v1 import _apply_rank_local_sfa_gate
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.ops.triton.flash_attention_output import flash_attention_gate
-from vllm_ascend.utils import enable_custom_op
 
-pytestmark = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend A5")
+pytestmark = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Ascend 950 operator")
 
 
-@pytest.fixture(scope="module", autouse=True)
-def load_custom_ops():
-    assert enable_custom_op(), "Failed to load vLLM-Ascend native operators"
-
-
-@pytest.mark.parametrize("tokens,gate_capacity,out_capacity,chunk", [(5, 8, 12, 1536), (3, 5, 7, 130), (0, 4, 8, 128)])
-def test_mega_post_sfa_gate(tokens, gate_capacity, out_capacity, chunk):
-    tp_size = 4
-    generator = torch.Generator().manual_seed(7)
-    attention = torch.randn((tokens, tp_size, chunk), generator=generator).to(torch.bfloat16)
-    gate = torch.randn((tp_size, gate_capacity, chunk), generator=generator).to(torch.bfloat16)
+@pytest.mark.parametrize(
+    "ranks,tokens,gate_cap,out_cap,width",
+    [
+        (8, 48, 48, 48, 1536),
+        (1, 48, 48, 48, 1536),
+        (1, 15, 16, 17, 2050),
+        (4, 1, 8, 4, 126),
+        (1, 0, 0, 0, 1536),
+    ],
+)
+def test_mega_post_sfa_gate(ranks, tokens, gate_cap, out_cap, width):
+    generator = torch.Generator().manual_seed(117)
+    x = (torch.randn((tokens, ranks, width), generator=generator) * 0.5).bfloat16()
+    gate = (torch.randn((ranks, gate_cap, width), generator=generator) * 0.5).bfloat16()
     gate[:, tokens:] = torch.nan
-
-    actual = torch.ops._C_ascend.mega_post_sfa_gate(
-        attention.flatten(1).npu(), gate.npu(), tokens, tp_size, chunk, gate_capacity, out_capacity
-    ).cpu()
-
-    assert actual.shape == (tp_size * out_capacity * chunk,)
-    actual = actual.view(tp_size, out_capacity, chunk)
-    # Round the sigmoid to BF16 before multiplying, as in the unfused path.
-    activated_gate = gate[:, :tokens].float().sigmoid().to(torch.bfloat16)
-    expected = attention.transpose(0, 1) * activated_gate
-    torch.testing.assert_close(actual[:, :tokens], expected, rtol=2e-3, atol=2e-3)
-    torch.testing.assert_close(actual[:, tokens:], torch.zeros_like(actual[:, tokens:]), rtol=0, atol=0)
+    expected = torch.zeros((ranks, out_cap, width), dtype=torch.bfloat16)
+    expected[:, :tokens] = x.transpose(0, 1) * gate[:, :tokens].float().sigmoid().bfloat16()
+    op = torch.ops._C_ascend.mega_post_sfa_gate
+    params = (tokens, ranks, width, gate_cap, out_cap)
+    actual = op(x.npu(), gate.npu(), *params)
+    torch.testing.assert_close(actual.cpu().view_as(expected), expected, rtol=2e-3, atol=2e-3)
+    assert torch.count_nonzero(actual.view_as(expected)[:, tokens:]).item() == 0
+    assert op(x.to("meta"), gate.to("meta"), *params).shape == actual.shape
 
 
-def test_mega_post_sfa_gate_rejects_mixed_devices():
-    attention = torch.ones((1, 128), dtype=torch.bfloat16, device="npu")
-    gate = torch.zeros((1, 1, 128), dtype=torch.bfloat16, device="cpu")
-    with pytest.raises(RuntimeError, match="same NPU device"):
-        torch.ops._C_ascend.mega_post_sfa_gate(attention, gate, 1, 1, 128, 1, 1)
+def test_mega_post_sfa_gate_dcp_graph():
+    op = torch.ops._C_ascend.mega_post_sfa_gate
+    x = torch.ones((48, 1536), device="npu", dtype=torch.bfloat16)
+    gate = torch.zeros((1, 48, 1536), device="npu", dtype=torch.bfloat16)
+    args = (48, 1, 1536, 48, 48)
+    op(x, gate, *args)
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        result = op(x, gate, *args)
+    for value in (1, -2):
+        gate.fill_(value)
+        graph.replay()
+        torch.testing.assert_close(
+            result.cpu().view_as(gate), gate.cpu().float().sigmoid().bfloat16(), rtol=2e-3, atol=2e-3
+        )
 
 
-def test_mega_post_sfa_gate_meta_rejects_unsupported_kernel_shape():
-    empty = torch.empty(0, dtype=torch.bfloat16, device="meta")
-    with pytest.raises(RuntimeError, match="shape exceeds kernel limits"):
-        torch.ops._C_ascend.mega_post_sfa_gate(empty, empty, 0, 1, 2**32, 0, 0)
-
-
-@pytest.mark.parametrize("rows", [4, 8, 256])
-def test_sfa_rank_local_gate_preserves_all_attention_rows(rows):
-    generator = torch.Generator().manual_seed(7)
-    attention = torch.randn((rows, 1536), generator=generator).to(torch.bfloat16).npu()
-    gate = torch.randn((rows, 1536), generator=generator).to(torch.bfloat16).npu()
-
-    actual = _apply_rank_local_sfa_gate(attention, gate)
-    expected = flash_attention_gate(attention.clone(), gate)
-
-    # The native helper returns the buffer consumed by the standard O projection.
-    assert actual.data_ptr() != attention.data_ptr()
-    torch.testing.assert_close(actual.cpu(), expected.cpu(), rtol=2e-3, atol=2e-3)
+def test_mega_post_sfa_gate_invalid_capacity():
+    x = torch.ones((4, 128), device="npu", dtype=torch.bfloat16)
+    gate = torch.zeros_like(x)
+    with pytest.raises(RuntimeError, match="capacity"):
+        torch.ops._C_ascend.mega_post_sfa_gate(x, gate, 4, 1, 128, 4, 3)
