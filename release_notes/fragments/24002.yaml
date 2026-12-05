@@ -1,7 +1,0 @@
-pr: 24002
-entries:
-  - category: bugfix
-    text: >-
-      Fixed an engine crash during multi-LoRA serving with DyntraLB, recompute
-      scheduling, or balance scheduling. Requests waiting for pipeline output
-      or multimodal encoder capacity now retain their slot under `--max-loras`.
