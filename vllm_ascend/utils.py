@@ -1563,6 +1563,7 @@ A5_C8_MXFP_KV_CACHE_BLOCK_SIZE = 512
 # present; it is not the switch.
 C8_MXFP_KV_CACHE_DTYPE = "mxfp8"
 
+
 def is_c8_mxfp_kv_quant(vllm_config: VllmConfig) -> bool:
     # Tolerate partially constructed configs (e.g. SimpleNamespace in tests):
     # a missing cache_config means the mxfp8 KV cache dtype is not enabled.
