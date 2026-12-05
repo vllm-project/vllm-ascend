@@ -1,0 +1,8 @@
+pr: 22548
+entries:
+  - category: performance
+    text: >-
+      Add opt-in TileLang-backed A3 RecoverSSM Verify (with fused gated RMSNorm),
+      Commit, and multilayer Compact operators for four-token Qwen decode batches
+      (requires tilelang).
+    hardware: [A3]
