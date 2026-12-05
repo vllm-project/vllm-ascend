@@ -18,7 +18,7 @@ from vllm.v1.worker.dp_utils import should_skip_dp_coordination
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.utils import AttentionGroup
 
-from vllm_ascend.ascend_forward_context import get_mc2_mask, get_mrv2_in_profile_run
+from vllm_ascend.ascend_forward_context import get_mc2_mask, get_mrv2_in_profile_run, override_mc2_mask
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41Metadata, AscendDSAV41MetadataBuilder
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
@@ -79,6 +79,7 @@ class DecoderReplayState:
         self.first_swa_builder: tuple[int, list[str], AscendDSAV41MetadataBuilder] | None = None
         self.metadata: dict[str, AscendDSAV41Metadata] = {}
         self.metadata_ready: torch.npu.Event | None = None
+        self._mc2_mask: torch.Tensor | None = None
         self.num_tokens = 0
         self.num_actual_tokens = 0
         self.dp_tokens: torch.Tensor | None = None
@@ -523,10 +524,14 @@ class DecoderReplayState:
             if self.layers.sequence_parallel:
                 tp = get_tp_group()
                 padding = padding.chunk(tp.world_size)[tp.rank_in_group]
-        mask = get_mc2_mask()
-        saved_mask = mask.clone() if mask is not None else None
-        try:
-            with set_forward_context(
+        reserved_mask = get_mc2_mask()
+        if reserved_mask is not None and self._mc2_mask is None:
+            # The platform fills the visible slice when it creates the nested
+            # context. Private storage keeps the outer routing mask intact.
+            self._mc2_mask = torch.empty_like(reserved_mask)
+        with (
+            override_mc2_mask(self._mc2_mask if reserved_mask is not None else None),
+            set_forward_context(
                 self.metadata if compact else outer.attn_metadata,
                 self.config,
                 num_tokens=self.num_tokens,
@@ -534,20 +539,18 @@ class DecoderReplayState:
                 cudagraph_runtime_mode=CUDAGraphMode.NONE,
                 slot_mapping=None if compact else outer.slot_mapping,
                 is_padding=padding,
-            ):
-                context = get_forward_context()
-                # The replay tail continues the outer forward's MoE dispatch order.
-                context.moe_layer_index = outer.moe_layer_index
-                replay_mask = context.additional_kwargs.get("mc2_mask")
-                if replay_mask is not None:
-                    replay_mask[self.num_actual_tokens :].fill_(False)
-                    # Preserve masked rows in untrimmed batches as well as the
-                    # new suffix padding. MC2 masks use the pre-SP layout.
-                    if self.layers.sequence_parallel and not compact and outer.is_padding is not None:
-                        full_padding = tensor_model_parallel_all_gather(padding, dim=0)
-                    assert full_padding is not None
-                    replay_mask[: self.num_tokens].logical_and_(~full_padding)
-                yield
-        finally:
-            if saved_mask is not None:
-                mask.copy_(saved_mask)
+            ),
+        ):
+            context = get_forward_context()
+            # The replay tail continues the outer forward's MoE dispatch order.
+            context.moe_layer_index = outer.moe_layer_index
+            replay_mask = context.additional_kwargs.get("mc2_mask")
+            if replay_mask is not None:
+                replay_mask[self.num_actual_tokens :].fill_(False)
+                # Preserve masked rows in untrimmed batches as well as the
+                # new suffix padding. MC2 masks use the pre-SP layout.
+                if self.layers.sequence_parallel and not compact and outer.is_padding is not None:
+                    full_padding = tensor_model_parallel_all_gather(padding, dim=0)
+                assert full_padding is not None
+                replay_mask[: self.num_tokens].logical_and_(~full_padding)
+            yield

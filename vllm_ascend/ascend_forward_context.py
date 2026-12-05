@@ -235,6 +235,7 @@ def set_ascend_forward_context(
 
 _mc2_tokens_capacity: int | None = None
 _reserved_mc2_mask: torch.Tensor | None = None
+_MC2_MASK_OVERRIDE: ContextVar[torch.Tensor | None] = ContextVar("_MC2_MASK_OVERRIDE", default=None)
 
 
 def set_mc2_tokens_capacity(vllm_config, max_num_reqs, uniform_decode_query_len):
@@ -315,8 +316,19 @@ def set_mc2_mask(vllm_config, device):
         _reserved_mc2_mask = None
 
 
+@contextmanager
+def override_mc2_mask(mask: torch.Tensor | None):
+    """Provide separate MC2 mask storage for a nested forward context."""
+    token = _MC2_MASK_OVERRIDE.set(mask)
+    try:
+        yield
+    finally:
+        _MC2_MASK_OVERRIDE.reset(token)
+
+
 def get_mc2_mask():
-    return _reserved_mc2_mask
+    mask = _MC2_MASK_OVERRIDE.get()
+    return _reserved_mc2_mask if mask is None else mask
 
 
 def _select_capacity_and_expert_density_moe_comm_method(

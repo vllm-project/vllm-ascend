@@ -1,0 +1,7 @@
+pr: 24280
+entries:
+  - category: performance
+    text: >-
+      DeepSeek V4.1 Flash with Model Runner V2 skips unused replay-floor uploads
+      and avoids copying the MoE routing mask around decoder bounded replay.
+    model: deepseek-v4.1
