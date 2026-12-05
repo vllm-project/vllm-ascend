@@ -598,6 +598,54 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
 
         self._soft_fail("check_before_sample", _run)
 
+    def check_before_verify_draft(self, *, draft_logits: Any, input_batch: Any) -> None:
+        """Verify-entry hook: launch the draft-row finite gate (spec decode).
+
+        Called from the rejection-sampling branch of the runner's sample
+        path. Extracts the per-request draft-row boundaries from
+        ``input_batch``; without usable boundaries the gate is skipped
+        (attribution never guesses).
+        """
+
+        def _run() -> None:
+            req_ids = [str(r) for r in (getattr(input_batch, "req_ids", None) or []) if r]
+            num_reqs = len(req_ids)
+            if num_reqs == 0:
+                return
+            cu = getattr(input_batch, "cu_num_logits_np", None)
+            if cu is None:
+                cu = getattr(input_batch, "cu_num_logits", None)
+            try:
+                if hasattr(cu, "detach"):  # device tensor: snapshot to host
+                    cu = cu[: num_reqs + 1].detach().cpu().tolist()
+                else:
+                    cu = list(cu[: num_reqs + 1]) if cu is not None else None
+            except Exception:
+                cu = None
+            if cu is None or len(cu) != num_reqs + 1:
+                logger.warning_once(
+                    "[runtime_guard] draft gate skipped: unusable cu_num_logits "
+                    "boundaries (never guessed)",
+                )
+                return
+            # Packed layout: per request one target row + ``draft_count``
+            # draft rows, so the draft-row blocks are the cumulative sums
+            # of the per-request draft counts.
+            draft_counts = [int(cu[i + 1]) - int(cu[i]) - 1 for i in range(num_reqs)]
+            cu_num_draft_tokens: list[int] = []
+            total = 0
+            for count in draft_counts:
+                total += max(0, count)
+                cu_num_draft_tokens.append(total)
+
+            self.detectors.check_before_verify_draft(
+                draft_logits=draft_logits,
+                req_ids=req_ids,
+                cu_num_draft_tokens=cu_num_draft_tokens,
+            )
+
+        self._soft_fail("check_before_verify_draft", _run)
+
     def check_after_sample(
         self,
         sampled_token_ids: Any,
