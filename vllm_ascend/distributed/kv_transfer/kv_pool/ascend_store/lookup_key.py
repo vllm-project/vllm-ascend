@@ -58,10 +58,14 @@ def get_zmq_rpc_path_lookup(vllm_config: VllmConfig) -> str:
     return f"ipc://{base_url}/lookup_rpc_port_{rpc_port}_dp_rank{dp_index}"
 
 
+LOOKUP_WITH_PROOF_MSG = b"ascend-store-lookup-proof-v1"
+
+
 class LookupKeyClient:
     def __init__(self, vllm_config: VllmConfig):
         self.encoder = MsgpackEncoder()
         self.decoder = MsgpackDecoder(tuple[int, tuple[TailKeyBoundary, ...]])
+        self.proof_decoder = MsgpackDecoder(tuple[int, tuple[TailKeyBoundary, ...], dict[int, bytes]])
         self.ctx = zmq.Context()  # type: ignore[attr-defined]
         socket_path = get_zmq_rpc_path_lookup(vllm_config)
         self.socket = make_zmq_socket(
@@ -79,6 +83,8 @@ class LookupKeyClient:
         block_hashes: list[BlockHash],
         kv_cache_group_ids: list[int] | None = None,
         hbm_hit_tokens: int = 0,
+        *,
+        draft_proofs: dict[int, dict[int, bytes]] | None = None,
     ) -> StoreLookupResult:
         """Return the recoverable prefix length and per-group tail-key boundaries."""
         if self._closed:
@@ -89,12 +95,14 @@ class LookupKeyClient:
         hash_frames = self.encoder.encode(hash_strs)
         kv_group_frames = self.encoder.encode(kv_cache_group_ids)
         all_frames = [
-            LOOKUP_MSG,
+            LOOKUP_WITH_PROOF_MSG if draft_proofs else LOOKUP_MSG,
             token_len.to_bytes(_LOOKUP_INT_BYTES_LEN, byteorder="big"),
             *kv_group_frames,
             hbm_hit_tokens.to_bytes(_LOOKUP_INT_BYTES_LEN, byteorder="big"),
             *hash_frames,
         ]
+        if draft_proofs:
+            all_frames[4:4] = self.encoder.encode(draft_proofs)
         try:
             self.socket.send_multipart(all_frames, copy=False)
             resp = self.socket.recv_multipart()
@@ -103,6 +111,11 @@ class LookupKeyClient:
             self.close()
             return StoreLookupResult(0)
 
+        if draft_proofs:
+            hit_length, boundaries, hashes = self.proof_decoder.decode(resp)
+            return StoreLookupResult(
+                hit_length, boundaries, {group: BlockHash(digest) for group, digest in hashes.items()} or None
+            )
         hit_length, boundaries = self.decoder.decode(resp)
         return StoreLookupResult(hit_length, boundaries)
 
@@ -168,17 +181,23 @@ class LookupKeyServer:
 
                     try:
                         msg_type = bytes(all_frames[0])
-                        if msg_type == LOOKUP_MSG:
+                        if msg_type in (LOOKUP_MSG, LOOKUP_WITH_PROOF_MSG):
                             token_len = int.from_bytes(all_frames[1], byteorder="big")
                             kv_group_ids = self.decoder.decode([all_frames[2]])
                             hbm_hit_tokens = int.from_bytes(all_frames[3], byteorder="big")
-                            hashes_str = self.decoder.decode(all_frames[4:])
+                            extra = {}
+                            hash_start = 4
+                            if msg_type == LOOKUP_WITH_PROOF_MSG:
+                                extra["draft_proofs"] = self.decoder.decode([all_frames[4]])
+                                hash_start = 5
+                            hashes_str = self.decoder.decode(all_frames[hash_start:])
                             result = self.pool_worker.lookup_scheduler(
                                 token_len,
                                 hashes_str,
                                 kv_group_ids,
                                 use_layerwise=False,
                                 hbm_hit_tokens=hbm_hit_tokens,
+                                **extra,
                             )
                             logger.debug(
                                 "KV pool lookup response token_len=%d groups=%s hit_tokens=%d",
@@ -186,7 +205,12 @@ class LookupKeyServer:
                                 kv_group_ids,
                                 result.hit_length,
                             )
-                            response = self.encoder.encode((result.hit_length, result.tail_key_boundaries))
+                            if msg_type == LOOKUP_WITH_PROOF_MSG:
+                                response = self.encoder.encode(
+                                    (result.hit_length, result.tail_key_boundaries, result.tail_key_hashes or {})
+                                )
+                            else:
+                                response = self.encoder.encode((result.hit_length, result.tail_key_boundaries))
                         elif msg_type == RESET_MSG:
                             self.pool_worker.reset_store()
                             logger.info("AscendStore reset via remove_all succeeded.")

@@ -1,0 +1,4 @@
+pr: 23768
+entries:
+  - category: bugfix
+    text: Enabled longer partial MTP prefix reuse in bulk AscendStore when the cached checkpoint and the draft input tokens match.
