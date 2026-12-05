@@ -28,6 +28,7 @@ from vllm_ascend.observability.runtime_guard.detector.base import (
     DetectorRegistry,
     resolve_batch_req_ids,
 )
+from vllm_ascend.observability.runtime_guard.detector.draft_logits_finite import DraftLogitsFiniteDetector
 from vllm_ascend.observability.runtime_guard.detector.logits_finite import LogitsFiniteDetector
 from vllm_ascend.observability.runtime_guard.detector.spec_acceptance import SpecAcceptanceDetector
 from vllm_ascend.observability.runtime_guard.detector.token_repeat import TokenRepeatDetector
@@ -80,11 +81,16 @@ class DetectorManager:
             runtime_config=runtime_config,
             runner=runner,
         )
+        self._draft_logits_det = DraftLogitsFiniteDetector(
+            runtime_config=runtime_config,
+            runner=runner,
+        )
         self._registry = DetectorRegistry()
         for det in (
             self._spec_det,
             self._token_repeat_det,
             self._logits_finite_det,
+            self._draft_logits_det,
         ):
             self._registry.register(det)
 
@@ -222,6 +228,7 @@ class DetectorManager:
 
         alerts: list[Incident] = []
         alerts.extend(self._logits_finite_det.check_deferred(skip_req_ids=skip))
+        alerts.extend(self._draft_logits_det.check_deferred(skip_req_ids=skip))
 
         # CPU snapshot only when there is something left to detect: no reqs,
         # CPU detectors off, or every req already stop-detected (max_per_req).
@@ -282,3 +289,27 @@ class DetectorManager:
             skip_req_ids=skip,
         )
         return []
+
+    def check_before_verify_draft(
+        self,
+        *,
+        draft_logits: Any,
+        req_ids: list[str],
+        cu_num_draft_tokens: Any,
+    ) -> None:
+        """Launch the draft-row finite gate at verify entry (spec decode).
+
+        Called from the rejection-sampling branch of the runner's sample
+        path, where ``speculator.draft_logits`` and the per-request draft
+        boundaries are in scope. Mirrors ``check_before_sample``: async
+        gate launch only; incidents drain on the after-sample hot path.
+        """
+        if self._gated("before_verify"):
+            return
+        skip = RequestGuardStore.get().stopped_req_ids()
+        self._draft_logits_det.check_all(
+            draft_logits=draft_logits,
+            req_ids=req_ids,
+            cu_num_draft_tokens=cu_num_draft_tokens,
+            skip_req_ids=skip,
+        )
