@@ -316,7 +316,7 @@ def runtime(monkeypatch):
 def draft_metadata_scope():
     """Execute the production draft-metadata helpers without importing the NPU runtime."""
     path = ROOT / "vllm_ascend/worker/v2/spec_decode/draft_metadata.py"
-    scope = {}
+    scope: dict[str, Any] = {}
     exec(compile(ast.parse(path.read_text(encoding="utf-8")), str(path), "exec"), scope)
     return scope
 
