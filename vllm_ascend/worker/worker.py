@@ -89,6 +89,7 @@ from vllm_ascend.core.kv_cache_compat import (
     KVCacheGroupSpec,
     SlidingWindowSpec,
     get_group_layer_layouts,
+    get_group_layout,
 )
 from vllm_ascend.core.kv_cache_placement import (
     KVPPPhysicalCachePlan,
@@ -779,11 +780,14 @@ class NPUWorker(GPUWorker):
             if get_ascend_config().enable_hisparse_device_resolver:
                 from vllm.v1.hisparse.layout import create_hisparse_layout, get_hisparse_host_pool_bytes
 
-                groups = get_kv_cache_groups(self.vllm_config, self.get_kv_cache_spec())
+                if vllm_version_is("0.34.0"):
+                    groups = get_kv_cache_groups(self.vllm_config, self.get_kv_cache_spec())
+                else:
+                    groups = get_kv_cache_groups(self.vllm_config, self.get_kv_cache_layer_configs())
                 layout = create_hisparse_layout(
                     self.vllm_config, groups, get_hisparse_host_pool_bytes(self.vllm_config)
                 )
-                device_resolver_host_rows = layout.host_num_blocks * layout.source_group.kv_cache_spec.block_size
+                device_resolver_host_rows = layout.host_num_blocks * get_group_layout(layout.source_group).block_size
             prepare_hisparse_workspaces(
                 self.vllm_config.compilation_config.static_forward_context,
                 device_resolver_host_rows=device_resolver_host_rows,
