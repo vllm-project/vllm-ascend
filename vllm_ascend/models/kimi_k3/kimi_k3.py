@@ -110,7 +110,14 @@ from vllm_ascend.quantization.configs.modelslim_config import AscendModelSlimCon
 from vllm_ascend.quantization.methods.base import PreparedLinearInput
 from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLinearMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
-from vllm_ascend.utils import get_rotation_path, is_950, npu_stream_switch, vllm_version_is
+from vllm_ascend.utils import (
+    get_rotation_path,
+    is_950,
+    is_internal_npu_format,
+    is_rl_weight_update_enabled,
+    npu_stream_switch,
+    vllm_version_is,
+)
 from vllm_ascend.worker.v2.pp_transport import (
     make_empty_intermediate_tensors as make_pp_empty_intermediate_tensors,
 )
@@ -197,8 +204,8 @@ def _kimi_o_proj(
     out: torch.Tensor | None,
     *,
     localtp: bool,
-    use_native: bool,
-    cann_tp_size: int | None = None,
+    group_size: int,
+    vllm_config: VllmConfig,
 ) -> torch.Tensor | None:
     decode = pure_prefill = False
     if is_forward_context_available():
@@ -220,10 +227,9 @@ def _kimi_o_proj(
             decode = has_decodes and not has_prefills
 
     if pure_prefill:
-        if cann_tp_size is None:
-            return None
-        return _kimi_cann_prefill(layer.weight, hcom, input_, out, cann_tp_size)
-    if not use_native:
+        return _kimi_cann_prefill(layer.weight, hcom, input_, out, group_size)
+    # The native context retains packed weights and IPC buffers across graph replay.
+    if vllm_config.model_config.enable_sleep_mode or is_rl_weight_update_enabled(vllm_config):
         return None
     op = getattr(torch.ops._C_ascend, "kimi_mm_reducescatter", None)
     if op is None:
@@ -240,22 +246,19 @@ _KIMI_CANN_SP_TP_SIZES = (2, 4, 8, 16, 32, 64)
 _KIMI_CANN_MAX_COMM_BYTES = 16 * 256 * 1024 * 1024
 
 
-def _supports_kimi_cann_prefill(weight: torch.Tensor, tp_size: int) -> bool:
-    return (
-        tp_size in _KIMI_CANN_SP_TP_SIZES
-        and callable(getattr(torch_npu, "npu_quant_mm_reduce_scatter", None))
-        and weight.ndim == 2
-        and weight.shape[0] > 0
-        and weight.dtype == torch.bfloat16
-        and 256 <= weight.shape[1] < 65535
-    )
-
-
 def _kimi_cann_prefill(
     weight: torch.Tensor, hcom: str, input_: torch.Tensor, out: torch.Tensor | None, tp_size: int
 ) -> torch.Tensor | None:
+    op = getattr(torch_npu, "npu_quant_mm_reduce_scatter", None)
     if (
-        input_.ndim != 2
+        not callable(op)
+        or tp_size not in _KIMI_CANN_SP_TP_SIZES
+        or weight.ndim != 2
+        or weight.shape[0] == 0
+        or weight.dtype != torch.bfloat16
+        or not 256 <= weight.shape[1] < 65535
+        or is_internal_npu_format(weight)
+        or input_.ndim != 2
         or input_.dtype != torch.bfloat16
         or input_.shape[1] != weight.shape[1]
         or not (weight.is_contiguous() or weight.t().is_contiguous())
@@ -268,9 +271,7 @@ def _kimi_cann_prefill(
     input_ = input_.contiguous()
     if pad:
         input_ = torch.nn.functional.pad(input_, (0, 0, 0, pad))
-    result, _ = torch_npu.npu_quant_mm_reduce_scatter(
-        input_, weight.t(), hcom, tp_size, reduce_op="sum", comm_mode="ai_cpu"
-    )
+    result, _ = op(input_, weight.t(), hcom, tp_size, reduce_op="sum", comm_mode="ai_cpu")
     return result if out is None else out.copy_(result[: out.shape[0]])
 
 
@@ -1051,20 +1052,6 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
                 return False
             group = get_tp_group()
 
-        ascend_config = get_ascend_config()
-        use_native = (
-            group.world_size == 8
-            and not vllm_config.model_config.enable_sleep_mode
-            and not ascend_config.rl_config.enabled
-        )
-        use_prefill = (
-            not localtp
-            and ascend_config.weight_nz_mode != 2
-            and _supports_kimi_cann_prefill(o_proj.weight, group.world_size)
-        )
-        if not (use_native or use_prefill):
-            return False
-
         backend = group.device_group._get_backend(torch.device("npu"))
         hcom = backend.get_hccl_comm_name(group.rank_in_group)
         project = partial(
@@ -1072,8 +1059,8 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
             o_proj,
             hcom,
             localtp=localtp,
-            use_native=use_native,
-            cann_tp_size=group.world_size if use_prefill else None,
+            group_size=group.world_size,
+            vllm_config=vllm_config,
         )
         o_proj_owns_sp_rs = not localtp
         o_proj.custom_op = _KimiOProj(o_proj, group, project, exchange_input=localtp, output_sp_shard=o_proj_owns_sp_rs)
