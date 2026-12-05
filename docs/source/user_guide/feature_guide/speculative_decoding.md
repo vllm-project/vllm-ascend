@@ -818,3 +818,61 @@ See [vLLM's Prometheus metrics for speculative decoding](https://docs.vllm.ai/en
 | `model` | `str` | `None` | When separate draft or assistant weights cannot be resolved automatically | Local path or checkpoint ID for the draft or assistant model. |
 | `num_speculative_tokens` | `int` | `None` | When the draft length cannot be inferred | Positive number of draft tokens to generate per step (`K`). Some checkpoints supply it through `n_predict`. |
 | `draft_tensor_parallel_size` | `int` | `None` | No | Tensor parallel size of the draft model. Set to `1` or the target TP size, subject to the drafter's requirements. |
+
+## DMTP (experimental)
+
+Requires vLLM [PR #71185](https://github.com/vllm-project/vllm/pull/71185).
+Apply that PR to the vLLM checkout before enabling DMTP. Ascend uses its upstream
+method registration, checkpoint configuration and DMTP draft model, including
+T1 conditioning and DFlash2 candidate scoring. Ascend supplies the NPU draft
+attention, vocabulary-parallel TopK and native MTP execution.
+
+The BF16 [Qwen3.6-27B DMTP draft](https://huggingface.co/Piggy12/Qwen3.6-27B-DMTP)
+uses the target's native MTP layer to predict the first candidate. DFlash2 receives
+the last emitted token, the MTP candidate and six masks. It scores six more
+candidates and the target verifies all seven together.
+
+The experimental path targets Ascend A3 with TP2 and text generation. Use
+standard tensor parallelism, synchronous scheduling, disabled
+prefix caching and a context within the draft model's limit (3,072 tokens for
+the tested Qwen3.6-27B DMTP checkpoint). Draft proposals are greedy. For
+requests with a positive temperature, the standard verifier accepts or
+resamples tokens using the target distribution. Each rank holds a copy of the
+native predictor and its private KV cache. Its KV storage is allocated for the configured request
+slots and context length, so bound `max-num-seqs` when sizing the engine.
+
+On supported A3 hardware, installing `flash_attn_npu_3` enables FA3 automatically
+for the target's full-attention layers and all five draft layers. This path uses
+device-side sequence lengths for speculative attention. Without `--enforce-eager`,
+FA3 is also required for the batched native MTP predictor. Its accepted-prefix
+lengths and KV write locations stay on device. Target verification, native MTP
+and DFlash2 use ACLGraph for supported decode batch sizes. Long prefill and
+mixed batches that do not fit a native decode graph use batched FA3 without graph
+replay. FA3 tiling runs before replay and reads device lengths.
+
+Set
+`--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'` to restrict graph
+execution to decode. `--enforce-eager` remains available for the original
+per-request native MTP path, including deployments without FA3. Async scheduling
+and prefix caching remain unsupported.
+
+The target verifies each proposed token. On A3 with BF16, the target can rank
+near-tied tokens differently when it processes the same prefix incrementally or
+in a single prefill. Greedy output can therefore diverge from a target-only run.
+
+```bash
+vllm serve Qwen/Qwen3.6-27B \
+  --tensor-parallel-size 2 --dtype bfloat16 --language-model-only \
+  --no-async-scheduling --no-enable-prefix-caching \
+  --max-model-len 3072 --max-num-seqs 4 \
+  --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+  --speculative-config '{"method":"dmtp","model":"Piggy12/Qwen3.6-27B-DMTP","num_speculative_tokens":7}'
+```
+
+To compare DMTP with target-only decoding, run the same requests on the same
+two NPUs with the same graph and scheduling settings, omitting
+`--speculative-config` for the baseline. After warmup, divide total generated
+tokens by wall time for each run. The pooled acceptance length is
+`1 + accepted_tokens / num_drafts`, using the differences in
+`vllm:spec_decode_num_accepted_tokens_total` and `vllm:spec_decode_num_drafts_total`
+from `/metrics` over the measured requests.

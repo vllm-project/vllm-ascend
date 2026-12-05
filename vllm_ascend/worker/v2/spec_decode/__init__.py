@@ -31,6 +31,9 @@ if TYPE_CHECKING:
 _NGRAM_SPECULATOR_QUALNAME = "vllm.v1.worker.gpu.spec_decode.ngram.speculator.NgramGPUSpeculator"
 
 _UPSTREAM_TO_ASCEND_SPECULATOR: dict[str, str] = {
+    "vllm.v1.worker.gpu.spec_decode.dmtp.speculator.DMTPSpeculator": (
+        "vllm_ascend.worker.v2.spec_decode.dmtp.speculator.AscendDMTPSpeculator"
+    ),
     _NGRAM_SPECULATOR_QUALNAME: _NGRAM_SPECULATOR_QUALNAME,
     "vllm.v1.worker.gpu.spec_decode.extract_hidden_states.ExtractHiddenStatesSpeculator": (
         "vllm.v1.worker.gpu.spec_decode.extract_hidden_states.ExtractHiddenStatesSpeculator"
