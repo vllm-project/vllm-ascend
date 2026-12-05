@@ -185,7 +185,6 @@ estimated_times:
   tests/e2e/pull_request/four_card/test_qwen_gdn_recoverssm.py: 890
   tests/e2e/pull_request/four_card/test_sparse_hccl_checkpoint.py: 220
   tests/e2e/pull_request/four_card/context_parallel/pool/test_deepseek_v4_pool.py: 970
-  tests/e2e/pull_request/sixteen_card/test_deepseek_v4_pd.py: 1500
   tests/e2e/pull_request/sixteen_card/test_deepseek_v4_pd_pool.py: 2400
   tests/e2e/pull_request/two_card/test_gemma4.py: 310
   tests/e2e/pull_request/four_card/test_minimax_m3.py: 380
