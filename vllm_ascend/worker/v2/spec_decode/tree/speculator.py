@@ -37,7 +37,6 @@ class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
         self.tree_shape = TreeShape(self.num_speculative_steps, self.budget)
         self.tree_graph_stats = TreeGraphStats()
         self.tree_builder: DFlash2MegaTreeBuilder
-        self.tree_commit = None
         # Persistent so FULL replay can update hidden without re-entering Python.
         self._draft_hidden_buf = torch.empty(
             self.max_num_reqs * self.num_query_per_req,
@@ -157,22 +156,6 @@ class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
                 "Tree speculation requires a fixed draft depth; dynamic speculative token counts are not supported."
             )
         self._draft_graph_used = False
-        acceptance = None if dummy_run else input_batch.tree_acceptance
-        if acceptance is not None:
-            tensors = [last_hidden_states]
-            if aux_hidden_states:
-                tensors.extend(aux_hidden_states)
-            # The fused commit+prep graph runs [KV-compact, state-postprocess,
-            # compact-queries] in one replay here; it returns False (after
-            # flushing any staged commit eagerly) when it cannot.
-            if not self.tree_commit.run_merged_prep(input_batch, tensors):
-                self.tree_commit.compact_queries(
-                    tensors,
-                    input_batch.query_start_loc,
-                    acceptance.path_node_ids,
-                    acceptance.active,
-                    input_batch.positions,
-                )
         tokens = super().propose(
             input_batch,
             attn_metadata,
@@ -251,27 +234,6 @@ class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
         self.tree_graph_stats.set_workspace_bytes(
             "draft", "hidden", self.tree_graph_stats.tensor_bytes((self._draft_hidden_buf,))
         )
-        if self.tree_commit is not None:
-            # Fuses [KV-compact, state-postprocess, compact-queries] into one
-            # graph per num_reqs, replayed at propose start. Runs after the
-            # target graphs exist (the query segment reads their output rows).
-            # Sizes whose capture fails keep running the phases eagerly.
-            self.tree_commit.capture_merged(self._draft_capture_num_reqs())
-
-    def _draft_capture_num_reqs(self) -> list[int]:
-        manager = self.query_cudagraph_manager
-        if manager is None:
-            return []
-        seen: set[int] = set()
-        qlen = max(int(self.num_query_per_req), 1)
-        for descs in manager._capture_descs.values():
-            for desc in descs:
-                n = desc.num_reqs
-                if not n:
-                    n = desc.num_tokens // qlen
-                if n:
-                    seen.add(int(n))
-        return sorted(seen)
 
     def _build_tree_from_draft_hidden_states(self, num_reqs: int) -> None:
         """Project the DFlash2 candidate lattice and build the next tree."""

@@ -31,30 +31,6 @@ def _gather_tree_cache_rows_kernel(
     tl.store(output_ptr + row * ROW_ELEMENTS + offsets, values, mask=offsets < ROW_ELEMENTS)
 
 
-@triton.jit
-def _scatter_tree_cache_rows_kernel(
-    cache_ptr,
-    indices_ptr,
-    source_ptr,
-    index_stride_row,
-    index_stride_axis,
-    CACHE_STRIDES: tl.constexpr,
-    CACHE_SIZES: tl.constexpr,
-    ROW_ELEMENTS: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
-):
-    row = tl.program_id(1)
-    offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    base = tl.full((), 0, tl.int64)
-    valid = tl.full((), True, tl.int1)
-    for axis in tl.static_range(len(CACHE_STRIDES)):
-        index = tl.load(indices_ptr + row * index_stride_row + axis * index_stride_axis).to(tl.int64)
-        valid = valid & (index >= 0) & (index < CACHE_SIZES[axis])
-        base += index * CACHE_STRIDES[axis]
-    values = tl.load(source_ptr + row * ROW_ELEMENTS + offsets, mask=offsets < ROW_ELEMENTS, other=0)
-    tl.store(cache_ptr + base + offsets, values, mask=valid & (offsets < ROW_ELEMENTS))
-
-
 def _validate_tree_cache_rows(cache, indices, rows):
     if indices.ndim != 2 or not 0 < indices.shape[1] < cache.ndim:
         raise ValueError("indices must have shape [rows, indexed cache dimensions]")
@@ -86,30 +62,6 @@ def gather_tree_cache_rows(cache: torch.Tensor, indices: torch.Tensor, out: torc
         cache,
         indices,
         out,
-        indices.stride(0),
-        indices.stride(1),
-        CACHE_STRIDES=tuple(cache.stride()[:dimensions]),
-        CACHE_SIZES=tuple(cache.shape[:dimensions]),
-        ROW_ELEMENTS=row_elements,
-        BLOCK_SIZE=block_size,
-        num_warps=8,
-    )
-
-
-def scatter_tree_cache_rows_(cache: torch.Tensor, indices: torch.Tensor, source: torch.Tensor) -> None:
-    """Write selected rows directly, leaving physical-page padding untouched.
-
-    Invalid destinations are skipped. Valid destinations must be unique; the
-    shared tree transport resolves duplicate ownership before calling this.
-    """
-    dimensions, row_elements = _validate_tree_cache_rows(cache, indices, source)
-    if indices.shape[0] == 0 or row_elements == 0:
-        return
-    block_size = 1024
-    _scatter_tree_cache_rows_kernel[(triton.cdiv(row_elements, block_size), indices.shape[0])](
-        cache,
-        indices,
-        source,
         indices.stride(0),
         indices.stride(1),
         CACHE_STRIDES=tuple(cache.stride()[:dimensions]),
