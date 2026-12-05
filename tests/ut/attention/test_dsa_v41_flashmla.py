@@ -336,9 +336,24 @@ def test_flashmla_prefill_batches_indices_and_reuses_long_kv(monkeypatch, budget
             ([8], [20] * 4 + [10] * 4, [[0, -1, 7, -1]]),
         ]
         assert [is_long for is_long, _ in gathers] == [False, True, False, True]
+        source_launches = launches.copy()
         gathers.clear()
         impl.role.is_kv_source = False
         call()
+        assert launches == source_launches[::-1]
+        assert [is_long for is_long, _ in gathers] == [False, False, True]
+        gathers.clear()
+        call()
+        assert launches == source_launches
+        assert [is_long for is_long, _ in gathers] == [False, False, True]
+        gathers.clear()
+        manager.get_simultaneous(((3, 64), torch.int32), ((budget_rows, 1), q.dtype))
+        call()
+        assert [is_long for is_long, _ in gathers] == [False, True, False, True]
+        gathers.clear()
+        state.reset()
+        call()
+        assert launches == source_launches
         assert [is_long for is_long, _ in gathers] == [False, True, False, True]
         return
     assert launches == [

@@ -406,7 +406,19 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
                 tuple((t.data_ptr(), t.shape, t.stride()) for t in (long_cache, long_table)),
             )
 
-        for group, total_rows in groups:
+        indexed_groups = list(enumerate(groups))
+        retained = shared.flashmla_prefill_last_group
+        if source is not None and not self.role.is_kv_source and retained is not None:
+            retained_source, retained_index, retained_geometry = retained
+            if (
+                retained_source == source
+                and 0 < retained_index < len(groups)
+                and retained_geometry == tuple(groups[retained_index][0])
+            ):
+                # Consume the previous layer's tail before another group takes it over.
+                indexed_groups.insert(0, indexed_groups.pop(retained_index))
+
+        for group_index, (group, total_rows) in indexed_groups:
             start, stop = group[0][1], group[-1][2]
             index_spec = ((stop - start, padded_width), torch.int32)
             kv_shape = (total_rows, q.shape[-1])
@@ -416,7 +428,8 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
             else:
                 # The manager tracks whether scratch at the head has overwritten the retained KV tail.
                 (indices,) = manager.get_simultaneous(index_spec)
-                gathered, intact = manager.get_retained((source, tuple(group)), kv_shape, q.dtype)
+                group_geometry = tuple(group)
+                gathered, intact = manager.get_retained((source, group_geometry), kv_shape, q.dtype)
                 reuse_long = intact and not self.role.is_kv_source
 
             indices[:, width:].fill_(-1)
@@ -446,6 +459,8 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
                 indices=indices.unsqueeze(1),
             )
             output[start:stop] = projector.wo_b(projector._wo_a_bmm(values, scale).flatten(1))
+            if source is not None:
+                shared.flashmla_prefill_last_group = (source, group_index, group_geometry)
 
     def forward(self, attn, positions, hidden_states, output=None):
         if output is None:

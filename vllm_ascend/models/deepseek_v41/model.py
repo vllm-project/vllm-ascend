@@ -602,11 +602,13 @@ class DeepseekV41SharedAttentionState:
         self.candidate_lengths = candidate_lengths
         self.topk_lengths = topk_lengths
         self.flashmla_prefill_epoch = object()
+        self.flashmla_prefill_last_group: tuple | None = None
         self.flashmla_prefill_segments: tuple[dict[tuple, tuple[torch.Tensor, torch.Tensor]], ...] = ({}, {})
         self.flashmla_decode_long_slots: tuple | None = None
 
     def reset(self):
         self.flashmla_prefill_epoch = object()
+        self.flashmla_prefill_last_group = None
         for segments in self.flashmla_prefill_segments:
             segments.clear()
         self.flashmla_decode_long_slots = None
