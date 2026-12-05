@@ -80,6 +80,11 @@ def runtime_moe_all_reduce(monkeypatch):
     monkeypatch.setattr(custom_ops, "get_forward_context", lambda: context)
     monkeypatch.setattr(
         custom_ops,
+        "get_tp_group",
+        lambda: SimpleNamespace(world_size=2, device_communicator=None),
+    )
+    monkeypatch.setattr(
+        custom_ops,
         "tensor_model_parallel_all_reduce",
         lambda states: fused_moe_module.tensor_model_parallel_all_reduce(states),
     )
@@ -393,10 +398,12 @@ def test_final_output_never_all_reduces_sequence_shards(
     )
 
     if should_reduce:
-        assert result is reduced_states
+        assert result is states
+        torch.testing.assert_close(result, reduced_states)
         all_reduce.assert_called_once_with(states)
     else:
         assert result is states
+        torch.testing.assert_close(result, torch.ones_like(states))
         all_reduce.assert_not_called()
 
 
@@ -439,10 +446,12 @@ def test_shared_output_reduction_depends_on_weight_layout(
     )
 
     if reduce_shared:
-        assert result is reduced_output
+        assert result is shared_output
+        torch.testing.assert_close(result, reduced_output)
         all_reduce.assert_called_once_with(shared_output)
     else:
         assert result is shared_output
+        torch.testing.assert_close(result, torch.ones_like(shared_output))
         all_reduce.assert_not_called()
 
 
@@ -485,7 +494,8 @@ def test_local_shared_expert_dp_reduces_partial_routed_output(
     )
 
     if reduce_routed:
-        assert result is reduced_output
+        assert result is routed_output
+        torch.testing.assert_close(result, reduced_output)
         assert result_is_reduced
         all_reduce.assert_called_once_with(routed_output)
     else:
