@@ -1101,7 +1101,7 @@ def test_mtp_fallback_is_local_through_reduction_and_next_mxfp8_layer(
         if context.moe_comm_type is not MoECommType.FUSED_MC2:
             context.moe_comm_method = fallback_method
         if context.moe_comm_type is MoECommType.ALLGATHER:
-            return hidden_states
+            return hidden_states.clone()
         return hidden_states * 2
 
     monkeypatch.setattr(AscendRoutedExperts, "_forward_with_moe_comm", run_experts)
@@ -1112,7 +1112,7 @@ def test_mtp_fallback_is_local_through_reduction_and_next_mxfp8_layer(
         runner = AscendMoERunner.__new__(AscendMoERunner)
         nn.Module.__init__(runner)
         runner.layer_name = name
-        runner.moe_config = SimpleNamespace(is_sequence_parallel=False)
+        runner.moe_config = SimpleNamespace(is_sequence_parallel=False, tp_group=SimpleNamespace(world_size=2))
         runner.routed_output_transform = None
         runner.ascend_shared_experts = None
         experts = AscendRoutedExperts.__new__(AscendRoutedExperts)
@@ -1135,7 +1135,7 @@ def test_mtp_fallback_is_local_through_reduction_and_next_mxfp8_layer(
 
     # The captured graph must use the replay batch's route for output reduction.
     context.max_tokens_across_dp = trace_tokens
-    graph = make_fx(reduce_output)(draft_out)
+    graph = make_fx(reduce_output)(draft_out.clone())
     context.max_tokens_across_dp = draft_tokens
     all_reduce.reset_mock()
     draft_out = graph(draft_out)
