@@ -37,7 +37,8 @@ set(_tilelang_install "${VLLM_ASCEND_PACKAGE_DIR}/include/flashmla_kv")
 install(FILES "${_tilelang_source}/common.py" "${_tilelang_source}/cache_common.py"
   "${deepinfer_SOURCE_DIR}/LICENSE" DESTINATION "${_tilelang_install}")
 install(FILES "${_tilelang_source}/asc/kv_quant.py" "${_tilelang_source}/asc/store_kv_cache.py"
-  "${_tilelang_source}/asc/load_paged_kv_cache.py" DESTINATION "${_tilelang_install}/asc")
+  "${_tilelang_source}/asc/load_paged_kv_cache.py" "${_tilelang_source}/asc/rstd_1ulp.py"
+  "${_tilelang_source}/asc/fused_transform.py" DESTINATION "${_tilelang_install}/asc")
 install(FILES "${flashmla_SOURCE_DIR}/LICENSE" DESTINATION "${_tilelang_install}" RENAME FLASHMLA-LICENSE)
 
 set(_flashmla_build "${CMAKE_CURRENT_BINARY_DIR}/flashmla_C")

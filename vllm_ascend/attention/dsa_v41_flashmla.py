@@ -112,18 +112,22 @@ def _logical_indices(indices, lengths):
     return indices
 
 
-def _gather_range(cache, pages, first, end, output):
+def _gather_range(cache, pages, first, end, output, workspace):
     from vllm_ascend.models.deepseek_v41.flashmla_kv.cache import gather
 
     if end <= first:
         return
     page_rows = cache.shape[1]
-    start_page = first // page_rows
-    end_page = triton.cdiv(end, page_rows)
-    offsets = torch.arange(start_page, end_page, device=pages.device, dtype=torch.int32) * page_rows
-    left = (first - offsets).clamp_min(0)
-    right = (end - offsets).clamp_max(page_rows)
-    segments = torch.stack((pages[start_page:end_page].to(torch.int32), left, right, offsets + left - first), 1)
+    key = (pages.data_ptr(), pages.shape, pages.stride(), page_rows, first, end)
+    if key not in workspace:
+        start_page, end_page = first // page_rows, triton.cdiv(end, page_rows)
+        offsets = torch.arange(start_page, end_page, device=pages.device, dtype=torch.int32) * page_rows
+        left = (first - offsets).clamp_min(0)
+        right = (end - offsets).clamp_max(page_rows)
+        segments = torch.stack((pages[start_page:end_page].to(torch.int32), left, right, offsets + left - first), 1)
+        workspace[key] = (pages, segments)
+    else:
+        segments = workspace[key][1]
     gather(cache, segments, output)
 
 
@@ -146,18 +150,46 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
         self.flashmla = flashmla
         self.kv_ops = cache
 
-    def _fused_qkv(self, attn, hidden_states, cos, sin, swa_metadata):
+    @staticmethod
+    def _pure_decode(swa):
+        return swa.num_prefills == 0 and swa.num_decodes >= (swa.num_actual_reqs or swa.num_reqs)
+
+    def _fused_qkv(self, attn, hidden_states, cos, sin, local_metadata):
         from vllm_ascend.models.deepseek_v41.input_projections import QKV_MAX_ROWS, project_decode_qkv
 
         if (
             0 < hidden_states.shape[0] <= QKV_MAX_ROWS
             and hidden_states.dtype == torch.bfloat16
             and getattr(attn, "decode_qkv_weight", None) is not None
-            and swa_metadata.num_prefills == 0
-            and swa_metadata.num_decodes >= swa_metadata.num_actual_reqs
+            and self._pure_decode(local_metadata.swa)
         ):
-            return project_decode_qkv(self, attn, hidden_states, cos, sin, swa_metadata)
+            return project_decode_qkv(self, attn, hidden_states, local_metadata.swa, local_metadata.positions)
         return None
+
+    def _use_fused_long_writer(self, local_metadata):
+        return self._pure_decode(local_metadata.swa) and not self.kv_ops.idle_dp_step()
+
+    def _store_normalized_long_kv(self, attn, metadata, latent, positions):
+        return self.kv_ops.fused_norm_rope_write(
+            attn.long_kv_cache.kv_cache,
+            metadata.flat_slot_mapping[: latent.shape[0]],
+            latent,
+            attn.compressor.norm,
+            positions,
+            attn.rotary_emb.flashmla_rope_table,
+            return_norm=True,
+        )
+
+    def _write_decode_swa(self, attn, metadata, latent, positions):
+        if not self.kv_ops.idle_dp_step():
+            self.kv_ops.fused_norm_rope_write(
+                attn.dsa_attn.swa_cache_layer.kv_cache,
+                metadata.flat_slot_mapping[: latent.shape[0]],
+                latent,
+                attn.kv_norm,
+                positions[: latent.shape[0]],
+                attn.rotary_emb.flashmla_rope_table,
+            )
 
     def _can_project_c2(self, compressor, hidden_states):
         from vllm_ascend.models.deepseek_v41.input_projections import C2_MAX_ROWS
@@ -218,21 +250,45 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
     def _decode(self, attn, q, positions, metadata, swa_cache, long_cache, selected, lengths):
         swa = metadata.swa
         requests = swa.num_actual_reqs or swa.num_reqs
-        swa_indices, swa_lengths = _resolve_window_indices(q, metadata, attn.window_size)
-        swa_slots = physical_slots(
-            swa_indices,
-            swa_lengths,
-            swa.block_table,
-            swa.query_start_loc,
-            requests,
-            swa_cache.shape[1],
+        rows = getattr(swa, "flashmla_decode_rows", None)
+        valid_rows = (
+            rows is not None
+            and rows[0].shape[0] >= q.shape[0]
+            and (long_cache is None or swa.flashmla_long_topk == selected.shape[-1])
         )
+        if valid_rows:
+            swa_slots = rows[0][: q.shape[0]]
+            positions = rows[1][: q.shape[0]]
+        else:
+            swa_indices, swa_lengths = _resolve_window_indices(q, metadata, attn.window_size)
+            swa_slots = physical_slots(
+                swa_indices, swa_lengths, swa.block_table, swa.query_start_loc, requests, swa_cache.shape[1]
+            )
         long_slots = None
         if long_cache is not None:
             long = metadata.attention
-            long_slots = physical_slots(
-                selected, lengths, long.block_table, long.query_start_loc, requests, long_cache.shape[1]
-            )
+            shared = getattr(attn, "shared_state", None)
+            key = None
+            if shared is not None:
+                key = (
+                    self.role.index_source_layer,
+                    self.long_kv_source_prefix,
+                    requests,
+                    long_cache.shape[1],
+                    tuple(
+                        None if t is None else (t.data_ptr(), t.shape, t.stride())
+                        for t in (selected, lengths, long.block_table, long.query_start_loc)
+                    ),
+                )
+            previous = None if shared is None else shared.flashmla_decode_long_slots
+            if previous is not None and not self.role.is_index_source and previous[0] == key:
+                long_slots = previous[1]
+            else:
+                long_slots = physical_slots(
+                    selected, lengths, long.block_table, long.query_start_loc, requests, long_cache.shape[1]
+                )
+                if shared is not None:
+                    shared.flashmla_decode_long_slots = (key, long_slots)
         return self._call_fused(
             self.flashmla.decode,
             attn,
@@ -242,6 +298,7 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
             indices_in_kvcache=swa_slots,
             extra_k_cache=long_cache,
             extra_indices_in_kvcache=long_slots,
+            **({"extra_topk_length": rows[3][: q.shape[0]]} if valid_rows and long_slots is not None else {}),
         )
 
     def _prefill(self, attn, q, positions, metadata, swa_cache, long_cache, selected, lengths, projector, output):
@@ -287,11 +344,20 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
         for req, start, stop, first, end, long_rows in geometry:
             long_base = base + end - first
             next_base = long_base + long_rows
-            _gather_range(swa_cache, swa.block_table[req], first, end, gathered[base:long_base])
+            _gather_range(
+                swa_cache, swa.block_table[req], first, end, gathered[base:long_base], shared.flashmla_prefill_segments
+            )
             indices = _rebase(swa_indices[start:stop], first, end, base)
             if long_indices is not None:
                 if not reuse_long:
-                    _gather_range(long_cache, long_table[req], 0, long_rows, gathered[long_base:next_base])
+                    _gather_range(
+                        long_cache,
+                        long_table[req],
+                        0,
+                        long_rows,
+                        gathered[long_base:next_base],
+                        shared.flashmla_prefill_segments,
+                    )
                 indices = torch.cat((indices, _rebase(long_indices[start:stop], 0, long_rows, long_base)), dim=-1)
             parts.append(indices)
             base = next_base
@@ -325,14 +391,15 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
                 if attn.shared_state.topk_lengths is not None:
                     lengths = attn.shared_state.topk_lengths[:num_tokens]
             projector = attn.dsa_attn.dsa_attn.impl
-            requests = metadata.swa.num_actual_reqs or metadata.swa.num_reqs
-            if context.cudagraph_runtime_mode is CUDAGraphMode.FULL or (
-                metadata.swa.num_prefills == 0 and metadata.swa.num_decodes >= requests
-            ):
+            native_draft = getattr(attn, "is_native_flashmla_draft", False)
+            if native_draft and (metadata.swa.causal or metadata.swa.ori_sparse_indices is None):
+                raise RuntimeError("FlashMLA DSpark requires noncausal SWA indices")
+            if native_draft or context.cudagraph_runtime_mode is CUDAGraphMode.FULL or self._pure_decode(metadata.swa):
                 values, scale = self._decode(attn, q, positions, metadata, swa_cache, long_cache, selected, lengths)
                 projected = output[:num_tokens]
-                try_project = getattr(self, "_try_project_output", None)
-                if try_project is None or not try_project(projector, values, projected, packed_scale=scale):
+                from vllm_ascend.attention.deepgemm_wo_projection import try_project_wo
+
+                if not try_project_wo(projector, values, projected, packed_scale=scale):
                     projected.copy_(projector.wo_b(projector._wo_a_bmm(values, scale).flatten(1)))
             else:
                 self._prefill(attn, q, positions, metadata, swa_cache, long_cache, selected, lengths, projector, output)

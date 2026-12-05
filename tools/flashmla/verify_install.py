@@ -15,6 +15,8 @@ REQUIRED_FILES = (
     "include/flashmla_kv/asc/kv_quant.py",
     "include/flashmla_kv/asc/store_kv_cache.py",
     "include/flashmla_kv/asc/load_paged_kv_cache.py",
+    "include/flashmla_kv/asc/rstd_1ulp.py",
+    "include/flashmla_kv/asc/fused_transform.py",
 )
 
 
@@ -28,7 +30,7 @@ def verify_wheel(wheel: Path, require_projection_cache: bool = False) -> None:
         if not any(name.startswith(f"{root}/deep_gemm/_C") and name.endswith(".so") for name in members):
             raise RuntimeError(f"Bundled DeepGEMM extension missing from {wheel}")
         if require_projection_cache:
-            for kernel in ("bf16_gemm", "fp8_gemm"):
+            for kernel in ("bf16_gemm", "fp8_gemm", "v41f_wv_o_proj"):
                 prefix = f"{root}/flashmla_projection_cache/cache/{kernel}."
                 if not any(name.startswith(prefix) and name.endswith("/.committed") for name in members):
                     raise RuntimeError(f"FlashMLA projection cache for {kernel} missing from {wheel}")

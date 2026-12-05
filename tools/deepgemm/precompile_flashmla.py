@@ -25,7 +25,7 @@ def scan(package_dir, cache_dir, *, verify):
     projections = Path(__file__).resolve().parents[2] / "vllm_ascend/models/deepseek_v41/input_projections.py"
     scan_kernels = runpy.run_path(str(projections))["scan_projection_kernels"]
     started = perf_counter()
-    scan_kernels(dg, torch.device("npu:0"), cache_only=verify)
+    scan_kernels(dg, torch.device("npu:0"), cache_only=verify, wo=True)
     print(f"FlashMLA projection {'verification' if verify else 'build'} took {perf_counter() - started:.2f}s")
 
 

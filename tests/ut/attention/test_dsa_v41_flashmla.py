@@ -139,6 +139,31 @@ def test_flashmla_decode_passes_pre_rope_q_and_separate_paged_kv(monkeypatch):
     assert calls == [(1, 128), (1, 64)]
 
 
+def test_flashmla_decode_consumes_prebuilt_swa_rows(monkeypatch):
+    impl = object.__new__(dsa_v41_flashmla.AscendDSAV41FlashMLAImpl)
+    impl.flashmla = SimpleNamespace(decode=object())
+    q = torch.zeros((2, 1, 1))
+    slots = torch.tensor([[129], [-1]], dtype=torch.int32)
+    positions = torch.tensor([1, 0], dtype=torch.int32)
+    rows = (slots, positions, torch.tensor([False, True]), torch.zeros(2, dtype=torch.int32))
+    metadata = SimpleNamespace(swa=SimpleNamespace(num_actual_reqs=1, num_reqs=2, flashmla_decode_rows=rows))
+    cache = torch.zeros((2, 128, 1, 528), dtype=torch.uint8)
+
+    def fused(kernel, _, query, token_positions, **kwargs):
+        assert kernel is impl.flashmla.decode and query is q
+        torch.testing.assert_close(token_positions, positions)
+        torch.testing.assert_close(kwargs["indices_in_kvcache"], slots)
+        assert kwargs["extra_k_cache"] is None
+        return query, None
+
+    def unexpected_mapping(*args):
+        pytest.fail("prebuilt FlashMLA slots must bypass logical-to-physical mapping")
+
+    monkeypatch.setattr(dsa_v41_flashmla, "physical_slots", unexpected_mapping)
+    impl._call_fused = fused
+    assert impl._decode(SimpleNamespace(), q, torch.tensor([1, -1]), metadata, cache, None, None, None) == (q, None)
+
+
 def test_flashmla_prefill_batches_indices_and_reuses_long_kv(monkeypatch):
     impl = object.__new__(dsa_v41_flashmla.AscendDSAV41FlashMLAImpl)
     impl.flashmla = SimpleNamespace(prefill=object())
@@ -165,7 +190,7 @@ def test_flashmla_prefill_batches_indices_and_reuses_long_kv(monkeypatch):
     gathers = []
     launches = []
 
-    def gather(cache, pages, first, end, out):
+    def gather(cache, pages, first, end, out, workspace):
         gathers.append((cache is long_cache, int(pages[0])))
         out.fill_(10 if cache is long_cache else 20)
 

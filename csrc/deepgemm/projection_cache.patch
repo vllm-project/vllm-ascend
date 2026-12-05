@@ -12,6 +12,19 @@ index 1153d33..0239fd7 100644
      m.def("get_num_sms", []() -> int {
          return runtime->get_num_sms();
      });
+diff --git a/csrc/experimental/v41f_wv_o_proj.hpp b/csrc/experimental/v41f_wv_o_proj.hpp
+index 46928a5..04e4bcc 100644
+--- a/csrc/experimental/v41f_wv_o_proj.hpp
++++ b/csrc/experimental/v41f_wv_o_proj.hpp
+@@ -51,7 +51,7 @@ static void __instantiate() {{
+ }}
+ )", block_m, m <= block_m);
+     if (runtime->get_dry_run()) {
+-        jit->compile_without_load("v41f_wv_o_proj", code);
++        jit->compile_without_load("v41f_wv_o_proj", code, {}, projection_cache_only);
+         return;
+     }
+     const auto kernel = jit->compile("v41f_wv_o_proj", code);
 diff --git a/csrc/jit/jit.hpp b/csrc/jit/jit.hpp
 index 30c5dcd..465ad61 100644
 --- a/csrc/jit/jit.hpp

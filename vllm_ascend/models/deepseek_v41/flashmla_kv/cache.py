@@ -2,10 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """FlashMLA KV read and write helpers for the shared paged allocator."""
 
+from functools import cache as memoize
+
 import torch
 
 from vllm_ascend.models.deepseek_v41.flashmla_kv.kernels import (
     cache_common,
+    fused_store_tl,
     load_paged_kv_cache_tl,
     store_kv_cache_tl,
 )
@@ -41,6 +44,53 @@ def write(cache, slots, values):
         cache[:, :, 0, :],
         slots.to(torch.int32).contiguous(),
     )
+
+
+@memoize
+def _norm_rope_writer(fmt, page_rows, eps, positions_dtype, return_norm):
+    return fused_store_tl(
+        1,
+        512,
+        do_norm=True,
+        norm_eps=eps,
+        do_rope=True,
+        rotary_dim=64,
+        rope_offset=448,
+        positions_dtype={torch.int32: "int32", torch.int64: "int64"}[positions_dtype],
+        is_neox=False,
+        conjugate=False,
+        do_hadamard=False,
+        hadamard_scale=1.0,
+        cast_fmt=fmt.quantized_dtype,
+        num_per_channels=fmt.elements_per_sf,
+        round_sf=fmt.sf_format != "e4m3",
+        sf_format=fmt.sf_format,
+        return_bf16=return_norm,
+        bf16_stage="norm" if return_norm else "transform",
+        return_quant=False,
+        cache_layout=fmt,
+        block_size=page_rows,
+    )
+
+
+def fused_norm_rope_write(cache, slots, values, norm, positions, rope_table, *, return_norm=False):
+    """Store packed cache rows and optionally retain the normalized pre-RoPE latent."""
+    fmt = layout(cache)
+    out = values.new_empty(values.shape) if return_norm else None
+    launch = _norm_rope_writer(fmt, cache.shape[1], norm.variance_epsilon, positions.dtype, return_norm)
+    launch(
+        values,
+        norm.weight,
+        positions.contiguous(),
+        rope_table,
+        None,
+        out,
+        None,
+        None,
+        cache[:, :, 0, :],
+        slots.to(torch.int32).contiguous(),
+    )
+    return out
 
 
 def gather(cache, segments, output):

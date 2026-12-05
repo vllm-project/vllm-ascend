@@ -5,7 +5,7 @@ listed in [flashmla.cmake](../../cmake/external_projects/flashmla.cmake). It use
 CANN `bisheng` compiler for the AscendC kernels and the CMake C++ compiler for
 the host dispatchers. They are linked into `vllm_ascend/_flashmla_C.so`, which
 registers `torch.ops.flash_mla.*`.
-CMake installs five pinned DeepInfer TileLang KV reader/writer sources under
+CMake installs the pinned DeepInfer TileLang KV reader/writer and fused transform sources under
 `vllm_ascend/include/flashmla_kv`. TileLang JIT-compiles those kernels as their
 cache layouts are first used. The wheel contains both components and their licenses.
 
@@ -36,12 +36,13 @@ python setup.py build_ext --precompile-flashmla-projections bdist_wheel
 python tools/flashmla/verify_install.py --wheel dist/<wheel>.whl --require-projection-cache
 ```
 
-The build compiles C2 BF16 score/KV for token rows 1–8192 and the FP8 Q-A/SWA KV
-GEMM for the padded Decode rows 32–1024 in steps of 32. It verifies the cache in a
+The build compiles C2 BF16 score/KV for token rows 1–8192, the FP8 Q-A/SWA KV
+GEMM for padded Decode rows 32–1024 in steps of 32, and fused Decode WoA/WoB
+for tile sizes 16–256 in steps of 16. It verifies the cache in a
 fresh process before packaging. A wheel built without an attached NPU can be
 installed into the intended release image and populated on the deployment-class
 builder by running `tools/deepgemm/precompile_flashmla.py /path/to/vllm_ascend`.
-Precompilation covers the two DeepGEMM projections. TileLang and Triton kernels
+Precompilation covers the DeepGEMM projections. TileLang and Triton kernels
 retain their own compilation paths.
 
 At startup the FlashMLA backend checks the cache with compilation disabled.
@@ -50,6 +51,11 @@ its runtime compiler/device configuration differs. Decode uses the fused
 Q-A/SWA KV projection, while C2 uses the fused score/KV projection in both
 Prefill and Decode. Inputs beyond the corresponding ranges use the standard
 projection.
+
+The native Prefill path gathers page ranges into a batch-wide buffer and calls
+FlashMLA once per layer. Within a forward, shared KV consumers can reuse the
+gathered long KV for matching cache pages and request geometry. The Decode
+path reads packed pages directly and supports the noncausal DSpark SWA window.
 
 Run `python tools/flashmla/verify_install.py --wheel path/to/a5.whl` to check a
 wheel's files or `python tools/flashmla/verify_install.py` to check the installed

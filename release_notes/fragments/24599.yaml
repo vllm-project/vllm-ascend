@@ -2,11 +2,12 @@ pr: 24599
 entries:
   - category: feature
     text: >-
-      DeepSeek V4.1 Flash on Ascend 950 can opt into native FlashMLA target attention with packed SWA and C1/C2
-      KV caches. Select `--attention-backend FLASHMLA_MEGA_ATTN_DSV41`. The A5 wheel includes the
+      DeepSeek V4.1 Flash on Ascend 950 can opt into native FlashMLA attention with packed SWA and C1/C2
+      KV caches, batch-wide sparse Prefill, and noncausal DSpark SWA. Select `--attention-backend
+      FLASHMLA_MEGA_ATTN_DSV41`. The A5 wheel includes the
       FlashMLA library and KV reader/writer sources. Standalone wheel users can install the `flashmla` extra
       for TileLang and install TileKernels as described in the FlashMLA build guide.
   - category: performance
     text: >-
-      The FlashMLA backend uses combined Q-A/SWA KV and C2 score/KV projections on Ascend 950 when the
+      The FlashMLA backend uses combined Q-A/SWA KV, C2 score/KV and Decode WoA/WoB projections on Ascend 950 when the
       corresponding DeepGEMM kernels were precompiled. A5 release builds on matching hardware can bundle those kernels.

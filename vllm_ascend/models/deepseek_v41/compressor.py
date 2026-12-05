@@ -76,7 +76,7 @@ class DeepseekV41Compressor(nn.Module):
         score, kv = c2_project(hidden_states, weight).split(self.width, dim=-1)
         return kv, score
 
-    def pool_projected(self, kv, scores, metadata, *, prev_rows, prev_row_indices):
+    def pool_projected(self, kv, scores, metadata, *, prev_rows, prev_row_indices, normalize=True):
         from vllm_ascend.ops.triton.compressor.compressor_triton import compressor_from_projected
 
         ring_state = cast(torch.Tensor, self.state_cache.kv_cache)
@@ -93,7 +93,7 @@ class DeepseekV41Compressor(nn.Module):
             prev_rows=prev_rows,
             prev_row_indices=prev_row_indices,
         )
-        return self.norm(pooled)
+        return self.norm(pooled) if normalize else pooled
 
     def forward(self, x):
         """Project an uncompressed source; ratio-2 uses ``pool_projected``."""

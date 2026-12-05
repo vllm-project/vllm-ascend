@@ -24,6 +24,8 @@ _PINNED = {
     "asc.kv_quant": "83c0f165834edb1c24d9fd0fe28cf3dca91f8d53d3d2e6b55e6ac6c70169c053",
     "asc.store_kv_cache": "6c862a60fdf432492f89e3cae49b686fd88289f518b7c295da0a45d03b7dca82",
     "asc.load_paged_kv_cache": "67f37aff91c824e51880dcc449b3f21f4c7718647bc81fc9305cf4ffd34bf9b4",
+    "asc.rstd_1ulp": "ffc954fe296c3de0757030084095a38173e75ee5e02047f6deb924ec40ea7df2",
+    "asc.fused_transform": "cf8517f24b91a700edd200760ae5addcfa3a934d87b7041fce17db5a87a13768",
 }  # generated from the pinned Git object database
 _PLATFORM = SimpleNamespace(PLATFORM=SimpleNamespace(is_npu=True, fp8_sf_type=torch.int16))
 
@@ -71,3 +73,5 @@ cache_common = _leaf("cache_common")
 _leaf("asc.kv_quant")
 store_kv_cache_tl = _leaf("asc.store_kv_cache").store_kv_cache_tl
 load_paged_kv_cache_tl = _leaf("asc.load_paged_kv_cache").load_paged_kv_cache_tl
+_leaf("asc.rstd_1ulp")
+fused_store_tl = _leaf("asc.fused_transform").fused_norm_rope_hadamard_cast_store_kvcache_tl

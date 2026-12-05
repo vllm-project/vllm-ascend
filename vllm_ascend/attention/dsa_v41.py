@@ -204,6 +204,8 @@ class AscendDSAV41Metadata(AttentionMetadata):
     storage_block_size: int
     is_compressor_state: bool
     flat_slot_mapping: torch.Tensor | None = None
+    flashmla_decode_rows: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+    flashmla_long_topk: int = 0
     cache_kind: str = "unknown"
     # MRV2 producer ownership follows this forward's metadata, including capture.
     device_metadata_executor: Any = None
@@ -446,8 +448,14 @@ class AscendDSAV41Impl:
     def _rotate_query(self, attn, query, cos, sin):
         self._apply_rotary(attn, query, cos, sin)
 
-    def _fused_qkv(self, attn, hidden_states, cos, sin, swa_metadata):
+    def _fused_qkv(self, attn, hidden_states, cos, sin, local_metadata):
         return None
+
+    def _use_fused_long_writer(self, local_metadata):
+        return False
+
+    def _store_normalized_long_kv(self, attn, metadata, latent, positions):
+        raise NotImplementedError
 
     def _can_project_c2(self, compressor, hidden_states):
         return False
@@ -464,7 +472,7 @@ class AscendDSAV41Impl:
             if hidden_states.shape[0]
             else (None, None)
         )
-        fused_qkv = self._fused_qkv(attn, hidden_states, cos, sin, local_metadata.swa)
+        fused_qkv = self._fused_qkv(attn, hidden_states, cos, sin, local_metadata)
         if fused_qkv is not None:
             q, qr = fused_qkv
         elif hidden_states.shape[0] and self.multistream_dsv4_dsa_overlap:
@@ -633,9 +641,13 @@ class AscendDSAV41Impl:
         compressor = attn.compressor
         compressor_metadata = local_metadata.compressor
         ratio = self.role.compress_ratio
+        fused_writer = self._use_fused_long_writer(local_metadata)
+        fused_positions = None
         if ratio == 1:
             self._quantize_indexer_query(attn, prepared_indexer, local_metadata)
-            latent = compressor(hidden_states)
+            latent = compressor.wkv(hidden_states) if fused_writer else compressor(hidden_states)
+            if fused_writer:
+                fused_positions = local_metadata.positions
             # C1 source positions are the current token positions. Reuse the
             # query RoPE selected by the SWA metadata builder instead of
             # indexing the global table a second time.
@@ -654,7 +666,13 @@ class AscendDSAV41Impl:
                 self._quantize_indexer_query(attn, prepared_indexer, local_metadata)
                 kv = compressor.wkv(hidden_states_fp32)
                 score = compressor.wgate(hidden_states_fp32)
-            latent = compressor.pool_projected(kv, score, state_metadata, prev_rows=None, prev_row_indices=None)
+            pool_kwargs = {"normalize": False} if fused_writer else {}
+            latent = compressor.pool_projected(
+                kv, score, state_metadata, prev_rows=None, prev_row_indices=None, **pool_kwargs
+            )
+            if fused_writer:
+                fused_positions = state_metadata.c2_source_positions
+                assert fused_positions is not None
             source_cos = state_metadata.c2_source_cos
             source_sin = state_metadata.c2_source_sin
             if source_cos is None or source_sin is None:
@@ -662,9 +680,14 @@ class AscendDSAV41Impl:
                 source_cos = fallback_cos[attn.rotary_emb.layername]
                 source_sin = fallback_sin[attn.rotary_emb.layername]
 
-        self._write_compressed_caches(attn, latent, source_cos, source_sin, global_metadata)
+        if fused_positions is None:
+            self._write_compressed_caches(attn, latent, source_cos, source_sin, global_metadata)
+        else:
+            self._write_compressed_caches(
+                attn, latent, source_cos, source_sin, global_metadata, fused_positions=fused_positions
+            )
 
-    def _write_compressed_caches(self, attn, latent, source_cos, source_sin, metadata):
+    def _write_compressed_caches(self, attn, latent, source_cos, source_sin, metadata, *, fused_positions=None):
         compressor_metadata = metadata.compressor
         indexer_metadata = metadata.indexer
         num_tokens = latent.shape[0]
@@ -672,12 +695,18 @@ class AscendDSAV41Impl:
         source_cos = source_cos[:num_tokens]
         source_sin = source_sin[:num_tokens]
         index_slots = indexer_metadata.cache.slot_mapping[:num_tokens]
+        if fused_positions is not None:
+            latent = self._store_normalized_long_kv(
+                attn, compressor_metadata.cache, latent, fused_positions[:num_tokens]
+            )
         attn.indexer.update_keys(
             latent,
             index_slots,
             source_cos,
             source_sin,
         )
+        if fused_positions is not None:
+            return
         latent = latent.view(-1, 1, attn.head_dim)
         AscendDSAV41Impl._apply_rotary(attn, latent, source_cos, source_sin)
         self._store_long_kv(attn, compressor_metadata.cache, latent.squeeze(1))
