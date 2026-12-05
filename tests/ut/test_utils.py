@@ -868,39 +868,58 @@ class TestIsRlWeightUpdateEnabled(TestBase):
             self.assertTrue(utils.is_rl_weight_update_enabled(self._vllm_config(SimpleNamespace(backend="npu_ipc"))))
 
 
-class TestRefreshBlockSizeC8MXFP(TestBase):
-    def _config(self, block_size, *, is_hybrid=False, user_specified=False):
-        return SimpleNamespace(
-            cache_config=SimpleNamespace(
-                block_size=block_size,
-                cache_dtype="mxfp8",
-                user_specified_block_size=user_specified,
-                mamba_page_size_padded=123456,
-                mamba_block_size=32768,
-            ),
-            model_config=SimpleNamespace(is_hybrid=is_hybrid),
-            scheduler_config=SimpleNamespace(),
-            speculative_config=None,
-        )
+_QFA = "vllm_ascend.attention.attention_c8_mxfp.AscendC8MXFPAttentionBackend"
+_QSA = "vllm_ascend.models.qwen4_exp.qsa.AscendQSABackend"
 
-    def test_default_block_size_becomes_kernel_size(self):
-        for hybrid in (False, True):
-            config = self._config(128, is_hybrid=hybrid)
-            utils.refresh_block_size(config)
-            self.assertEqual(config.cache_config.block_size, 512)
 
-    def test_scheduler_block_can_contain_multiple_kernel_blocks(self):
-        for size in (512, 1024, 4096):
-            config = self._config(size, is_hybrid=True, user_specified=True)
-            utils.refresh_block_size(config)
-            self.assertEqual(config.cache_config.block_size, size)
-            self.assertEqual(config.cache_config.mamba_page_size_padded, 123456)
-            self.assertEqual(config.cache_config.mamba_block_size, 32768)
+def _mxfp_config(size, *, explicit=False, hybrid=False):
+    return SimpleNamespace(
+        cache_config=SimpleNamespace(
+            block_size=size, cache_dtype="mxfp8", user_specified_block_size=explicit,
+            kv_cache_dtype_skip_layers=[], enable_prefix_caching=True,
+        ),
+        model_config=SimpleNamespace(is_hybrid=hybrid, hf_config=SimpleNamespace(model_type="test")),
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=True),
+        speculative_config=None, kv_transfer_config=None,
+    )
 
-    def test_invalid_explicit_block_size_is_rejected(self):
-        config = self._config(768, user_specified=True)
-        with self.assertRaisesRegex(ValueError, "multiple of 512"):
-            utils.refresh_block_size(config)
+
+def _resolve_mxfp_size(config, backend):
+    from contextlib import nullcontext
+
+    from vllm.utils.import_utils import resolve_obj_by_qualname
+
+    from vllm_ascend.platform import NPUPlatform
+
+    utils.refresh_block_size(config)
+    with (
+        mock.patch.object(NPUPlatform, "_find_non_ssm_backends", return_value=[resolve_obj_by_qualname(backend)]),
+        mock.patch("vllm.config.vllm.set_current_vllm_config", return_value=nullcontext()),
+    ):
+        NPUPlatform.update_block_size_for_backend(config)
+
+
+@pytest.mark.parametrize(("backend", "expected"), [(_QFA, 512), (_QSA, 128)])
+def test_mxfp_default_block_size(backend, expected):
+    from vllm.config.cache import CacheConfig
+
+    config = _mxfp_config(CacheConfig.DEFAULT_BLOCK_SIZE)
+    _resolve_mxfp_size(config, backend)
+    assert config.cache_config.block_size == expected
+
+
+@pytest.mark.parametrize(("backend", "size"), [(_QFA, 3072), (_QSA, 1792)])
+def test_mxfp_preserves_explicit_block_size(backend, size):
+    config = _mxfp_config(size, explicit=True)
+    _resolve_mxfp_size(config, backend)
+    assert config.cache_config.block_size == size
+
+
+@pytest.mark.parametrize(("backend", "size"), [(_QFA, 1792), (_QSA, 1793)])
+def test_mxfp_rejects_invalid_size_before_hybrid_alignment(backend, size):
+    config = _mxfp_config(size, explicit=True, hybrid=True)
+    with pytest.raises(ValueError, match=f"{backend.split('.')[-1]} does not support --block-size {size}"):
+        _resolve_mxfp_size(config, backend)
 
 
 @pytest.fixture

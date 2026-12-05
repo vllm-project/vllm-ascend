@@ -345,3 +345,27 @@ def test_qsa_request_page_table_graph_replay(query_width):
         # Eager dispatch uses the actual request boundaries, including uneven draft widths.
         meta = prepare([2, 4, 3], [199, 267, 130], eager=True)
         torch.testing.assert_close(dispatch(meta), reference(), rtol=0, atol=0)
+
+
+
+@torch.inference_mode()
+def test_mxfp8_store_interleaved_pages():
+    from vllm_ascend.ops.triton.qwen4_exp.qsa import try_store_qsa_mxfp8_kv
+
+    backing = torch.zeros((3, 2, 128, 1, 256), dtype=torch.uint8, device="npu")
+    scales = torch.zeros((3, 128, 1, 8), dtype=torch.uint8, device="npu")
+    slots = torch.tensor([127, 256, -1], device="npu")
+    keys = torch.full((3, 1, 256), 31, dtype=torch.uint8, device="npu")
+    values = torch.full_like(keys, 47)
+    updates = torch.full((3, 1, 8), 124, dtype=torch.uint8, device="npu")
+    assert try_store_qsa_mxfp8_kv(
+        keys, values, updates, backing[:, 0], backing[:, 1], scales, slots
+    )
+    expected = torch.zeros_like(backing, device="cpu")
+    expected_scales = torch.zeros_like(scales, device="cpu")
+    for page, offset in ((0, 127), (2, 0)):
+        expected[page, 0, offset] = 31
+        expected[page, 1, offset] = 47
+        expected_scales[page, offset] = 124
+    torch.testing.assert_close(backing.cpu(), expected)
+    torch.testing.assert_close(scales.cpu(), expected_scales)

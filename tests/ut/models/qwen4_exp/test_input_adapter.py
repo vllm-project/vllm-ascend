@@ -459,7 +459,8 @@ def test_graph_query_offsets_slice_oversized_buffer_and_include_mtp(monkeypatch)
     adapter_cls, calls = _load_adapter(monkeypatch)
     target = AscendQwen4ExpQSAAttention()
     mtp = AscendQwen4ExpQSAAttention()
-    mtp.layer_name = "mtp.layers.48.self_attn"
+    mtp.layer_name = "model.mtp.layers.48.self_attn"
+    mtp.is_mtp_qsa = True
     mtp.rotary_emb = _RotaryDelegate()
     mtp.indexer.raw_key_cache = SimpleNamespace(prefix="mtp_raw")
     mtp.indexer.compressed_key_cache = SimpleNamespace(prefix="mtp_compressed")
@@ -542,3 +543,38 @@ def test_prepare_gbsa_skips_empty_local_rank(monkeypatch):
 
     assert calls["gbsa"] == 0
     assert main.qsa_gbsa_metadata is None
+
+
+
+def test_mxfp8_packed_schedule_excludes_empty_graph_request(monkeypatch):
+    from vllm_ascend.ops.gbsa import GBSAQuantMode
+
+    adapter_cls, _ = _load_adapter(monkeypatch)
+    layer = AscendQwen4ExpQSAAttention()
+    layer.kv_cache_dtype = "mxfp8"
+    adapter = adapter_cls([layer])
+    captured = []
+
+    def record(indices, counts, *args, **kwargs):
+        captured.append(kwargs)
+        assert counts[0].tolist() == [511, 512, 512, 0, 0, 0]
+        return torch.zeros(1, dtype=torch.int32)
+
+    namespace = adapter_cls._prepare_gbsa.__globals__
+    monkeypatch.setitem(namespace, "generic_block_sparse_attention_metadata", record)
+    monkeypatch.setitem(namespace, "GBSAQuantMode", GBSAQuantMode)
+    main = SimpleNamespace(
+        num_actual_tokens=3, block_table=torch.zeros((2, 32), dtype=torch.int32),
+        qsa_graph_query_offsets=torch.tensor([0, 3, 6]), max_query_len=3,
+    )
+    raw = SimpleNamespace(
+        token_to_req=torch.tensor([0, 0, 0, 1, 1, 1]),
+        logical_positions=torch.tensor([2046, 2047, 2048, -1, -1, -1]),
+        seq_lens=torch.tensor([2049, 0], dtype=torch.int32),
+    )
+    step = {}
+    for _ in range(2):
+        adapter._prepare_gbsa(layer, main, raw, full_graph=True, prepared_this_step=step)
+    assert len(captured) == 1
+    assert captured[0]["cu_seqlens_q"].tolist() == [0, 3, 6]
+    assert captured[0]["seqused_q"].tolist() == [3, 0]

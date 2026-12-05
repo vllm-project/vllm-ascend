@@ -14,6 +14,7 @@
 
 """Ascend wrapper for Qwen3.8-Flash-Next MTP."""
 
+from collections.abc import Iterable
 from typing import Any
 
 import regex as re
@@ -247,6 +248,26 @@ upstream_mtp.Qwen4ExpMultiTokenPredictor = AscendQwen4ExpMultiTokenPredictor
 
 class AscendQwen4ExpMTP(upstream_mtp.Qwen4ExpMTP):
     """Qwen4Exp MTP model bound to the Ascend-patched decoder."""
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        cache_config = self.vllm_config.cache_config
+        if cache_config.cache_dtype == "mxfp8" and cache_config.kv_cache_dtype_skip_layers:
+            # The checkpoint numbers MTP layers locally. Use the constructed
+            # layer's dtype, which already accounts for global skip-layer IDs.
+            skipped_scales = {
+                f"model.layers.{idx}.self_attn.{suffix}"
+                for idx, layer in enumerate(self.model.layers)
+                if layer.self_attn.kv_cache_dtype == "auto"
+                for suffix in ("fa_v.scale", "attn.v_cache_scale")
+            }
+            if skipped_scales:
+                weights = (
+                    (name, tensor)
+                    for name, tensor in weights
+                    if not name.endswith((".fa_v.scale", ".attn.v_cache_scale"))
+                    or upstream_mtp._remap_mtp_weight_name(name) not in skipped_scales
+                )
+        return super().load_weights(weights)
 
     def process_weights_after_loading(self) -> None:
         from .hc_fused import prepare_model_textgr_weights
