@@ -142,17 +142,22 @@ def _schedule_with_checkpoint_pages(self: Scheduler, *args, **kwargs):
     ):
         return _original_schedule(self, *args, **kwargs)
     step = GDNPrefillCheckpointStep()
+    # Keep the original list for cleanup if handing off the drained targets fails.
+    reservations = step.reservations
     token = gdn_checkpoint_step.set(step)
     try:
         output = _original_schedule(self, *args, **kwargs)
         if step.reservations:
             pages = checkpoint_pages(self.kv_cache_manager)
-            pages.attach_to_output(output, step.reservations)
+            checkpoints, retained = pages.take_mamba_prefill_checkpoints(step, output.num_scheduled_tokens)
+            if retained:
+                output.mamba_prefill_checkpoints = checkpoints
+                pages.step_reservations[id(output)] = retained
         return output
     except BaseException:
-        if step.reservations:
+        if reservations:
             pages = checkpoint_pages(self.kv_cache_manager)
-            for reservation in step.reservations:
+            for reservation in reservations:
                 pages.discard(reservation.reservation_id)
         raise
     finally:

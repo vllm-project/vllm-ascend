@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
+from collections.abc import Collection
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
-from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.request import Request
 
 
@@ -81,22 +81,24 @@ class GDNPrefillCheckpointBlocks:
         self._pending[reservation_id] = reservation
         return reservation
 
-    def attach_to_output(self, output: SchedulerOutput, reservations: list[_Reservation]) -> None:
+    def take_mamba_prefill_checkpoints(
+        self, step: GDNPrefillCheckpointStep, scheduled_req_ids: Collection[str]
+    ) -> tuple[dict[int, dict[str, tuple[int, int]]], dict[int, str]]:
+        """Drain the step's export targets and return the reservations retained for completion."""
         mamba_prefill_checkpoints = {}
         step_reservations = {}
-        for reservation in reservations:
+        for reservation in step.reservations:
             plan = reservation.plan
             req_id = plan.request_id
-            if req_id not in output.num_scheduled_tokens:
+            if req_id not in scheduled_req_ids:
                 self.finish(reservation.reservation_id)
                 continue
             offset = plan.position - plan.query_start
             for group, block in zip(plan.groups, reservation.blocks, strict=True):
                 mamba_prefill_checkpoints.setdefault(group.group_id, {})[req_id] = (offset, block.block_id)
             step_reservations[reservation.reservation_id] = req_id
-        if step_reservations:
-            output.mamba_prefill_checkpoints = mamba_prefill_checkpoints
-            self.step_reservations[id(output)] = step_reservations
+        step.reservations = []
+        return mamba_prefill_checkpoints, step_reservations
 
     def discard(self, reservation_id: int) -> None:
         if reservation_id in self._pending:

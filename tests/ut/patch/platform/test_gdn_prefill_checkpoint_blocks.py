@@ -12,6 +12,7 @@ from vllm_ascend.core.gdn_prefill_checkpoint_blocks import (
     GDNPrefillCheckpointBlocks,
     GDNPrefillCheckpointGroup,
     GDNPrefillCheckpointPlan,
+    GDNPrefillCheckpointStep,
 )
 from vllm_ascend.worker.v2.input_batch import align_mamba_prefill_checkpoints
 
@@ -45,12 +46,14 @@ def test_prefill_checkpoint_is_serialized_and_published_only_after_completion():
 
     output = SchedulerOutput.make_empty()
     output.num_scheduled_tokens[request.request_id] = 768
-    pages.attach_to_output(output, [reservation])
+    step = GDNPrefillCheckpointStep(reservations=[reservation])
+    output.mamba_prefill_checkpoints, retained = pages.take_mamba_prefill_checkpoints(step, output.num_scheduled_tokens)
+    assert pages.take_mamba_prefill_checkpoints(step, output.num_scheduled_tokens) == ({}, {})
     wire = pickle.loads(pickle.dumps(output)).mamba_prefill_checkpoints
     aligned = align_mamba_prefill_checkpoints(wire, ["other", request.request_id])
     assert aligned == {gid: {1: (640, block.block_id)} for gid, block in zip(group_sizes, reservation.blocks)}
     assert align_mamba_prefill_checkpoints(wire, ["other"]) is None
-    assert pages.step_reservations.pop(id(output)) == {reservation.reservation_id: request.request_id}
+    assert retained == {reservation.reservation_id: request.request_id}
 
     pages.finish(reservation.reservation_id, request)
     cached = pool.get_cached_block(key, list(group_sizes))
