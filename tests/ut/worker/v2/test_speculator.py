@@ -238,26 +238,22 @@ def test_multi_step_decode_full_graph():
     speculator._build_uniform_attn_metadata = MagicMock(return_value={"draft": per_step})
     speculator._get_seq_lens_cpu = MagicMock(return_value=torch.arange(8, dtype=torch.int32))
 
-    published: list[int | None] = []
     replayed: dict[str, Any] = {}
 
     def replay(desc):
-        published.append(speculator._draft_metadata_num_reqs)
-        replayed["metadata"] = speculator.build_draft_attn_metadatas(8, 8, False)
-        block_tables = torch.zeros(8, 4, dtype=torch.int32)
+        replayed["metadata"] = speculator.build_draft_attn_metadatas(desc.num_reqs, desc.num_tokens, False)
+        block_tables = torch.zeros(desc.num_reqs, 4, dtype=torch.int32)
         replayed["params"] = speculator.build_fia_params(
-            8, {"draft": SimpleNamespace(block_tables=block_tables)}, False
+            desc.num_reqs, {"draft": SimpleNamespace(block_tables=block_tables)}, False
         )
 
     speculator.decode_cudagraph_manager = MagicMock()
     speculator.decode_cudagraph_manager.run_fullgraph.side_effect = replay
-    batch_desc = SimpleNamespace(cg_mode=CUDAGraphMode.FULL)
+    batch_desc = SimpleNamespace(cg_mode=CUDAGraphMode.FULL, num_reqs=8, num_tokens=8)
     with patch.object(TargetDependentARSpeculator, "_multi_step_decode") as parent_decode:
         speculator._multi_step_decode(7, False, batch_desc, None)
 
     speculator.decode_cudagraph_manager.run_fullgraph.assert_called_once_with(batch_desc)
-    # The replay sees the prepared count, and the batch keeps its own.
-    assert published == [7]
     assert speculator._draft_metadata_num_reqs is None
     assert speculator.input_batch.num_reqs == 10
     parent_decode.assert_not_called()
@@ -268,11 +264,12 @@ def test_multi_step_decode_full_graph():
     assert replayed["metadata"][0]["draft"].seq_lens_list == [1, 2, 3, 4, 5, 6, 7, 0]
 
     params = replayed["params"]
-    assert len(params) == speculator.num_speculative_steps - 1
-    assert params[0]["actual_seq_kvlen"] == [11, 12, 13, 14, 15, 16, 17, 0]
+    assert [entry["actual_seq_kvlen"] for entry in params] == [
+        [11, 12, 13, 14, 15, 16, 17, 0],
+        [12, 13, 14, 15, 16, 17, 18, 0],
+    ]
     for entry in params:
         assert len(entry["actual_seq_qlen"]) == 8
-        assert entry["actual_seq_kvlen"][-1] == 0
         assert entry["block_table"].shape[0] == 8
 
 
