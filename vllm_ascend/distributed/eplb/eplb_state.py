@@ -245,13 +245,19 @@ class AscendEplbLayerState(_eplb_state.EplbLayerState):
                 self.allgather_expert_replica_routing_table.copy_(common_table, non_blocking=True)
 
 
-def _lplb_placement_views(layer_state: "AscendEplbLayerState") -> tuple[torch.Tensor, torch.Tensor]:
-    """Derive the old-format placement views LPLB's table builder consumes.
+def _lplb_placement_views(
+    layer_state: "AscendEplbLayerState",
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
+    """Derive the placement views LPLB's table builder consumes.
 
-    Returns ``(global_expert_map, log2phy_static)``:
+    Returns ``(global_expert_map, log2phy_static, l2p_full, local_expert_count)``:
     ``global_expert_map``: [ep_size, n_logical] local slot of each logical
-    expert per rank (-1 = not placed) — the init_eplb_config-era contract;
-    ``log2phy_static``: [n_logical] int32 first-replica static binding.
+    expert per rank (-1 = not placed) — the init_eplb_config-era contract.
+    Single-valued: a rank hosting two slots of one expert keeps only the
+    last write (12-06: downstream replica CSR must use ``l2p_full`` instead);
+    ``log2phy_static``: [n_logical] int32 first-replica static binding;
+    ``l2p_full``: the raw ``logical_to_physical_map`` truth (-1 padded);
+    ``local_expert_count``: physical slots per rank (= the id stride).
     """
     l2p = layer_state.logical_to_physical_map
     if l2p is None:
@@ -267,16 +273,19 @@ def _lplb_placement_views(layer_state: "AscendEplbLayerState") -> tuple[torch.Te
     global_map = torch.full((ep_size, n_logical), -1, dtype=torch.int64, device=l2p.device)
     global_map[flat_r, flat_e] = flat_s
     log2phy_static = ids[:, 0].clamp_min(-1).to(torch.int32)
-    return global_map, log2phy_static
+    return global_map, log2phy_static, l2p, local_count
 
 
 class _LplbMainLayerView:
     """Old-API layer view fed to ``init_lplb_planner`` (log2phy/global_expert_map)."""
 
     def __init__(self, layer: Any) -> None:
-        global_map, log2phy_static = _lplb_placement_views(layer.eplb_state)
+        global_map, log2phy_static, l2p_full, local_count = _lplb_placement_views(layer.eplb_state)
         self.global_expert_map = global_map
         self.log2phy = log2phy_static
+        # 12-06：多副本真值 + 显式槽数（[R,E] 表表达不了同 rank 双槽）
+        self.lplb_l2p_full = l2p_full
+        self.lplb_slots_per_rank = local_count
 
     def get_log2phy_map(self) -> torch.Tensor:
         return self.log2phy
@@ -302,8 +311,11 @@ def refresh_model_routing_tables(
         for layer_id, layer in selected_layers:
             layer_state = layer.eplb_state
             if isinstance(layer_state, AscendEplbLayerState):
-                global_map, log2phy_static = _lplb_placement_views(layer_state)
-                planner.update_layer_tables(layer_id, global_map, log2phy_static, None, None)
+                global_map, log2phy_static, l2p_full, local_count = _lplb_placement_views(layer_state)
+                planner.update_layer_tables(
+                    layer_id, global_map, log2phy_static, None, None,
+                    l2p_full=l2p_full, slots_per_rank=local_count,
+                )
     if hasattr(model_state, "_allgather_physical_map"):
         current_map = model_state.physical_to_logical_map
         # Async layer refreshes follow changed-layer commits. Comparing the

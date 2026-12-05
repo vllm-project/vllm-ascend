@@ -100,6 +100,7 @@ def build_layer_tables(
     log2phy_static: torch.Tensor,
     slots_per_rank: int | None = None,
     relief_max_dup: int = 4,
+    l2p_full: torch.Tensor | None = None,
 ) -> LayerTables:
     """由逐层全局放置表构建边缘表。
 
@@ -115,10 +116,34 @@ def build_layer_tables(
         relief_max_dup: relief 臂出域口径的副本上限（env 集中定义，默认 4）；
             只影响 n_out_of_scope_relief 统计，CSR 始终记录放置真值（K>上限
             组的降级由 planner 在构 plan 时做，见 build_relief_plan_multi 契约）。
+        l2p_full: [n_logical, K_max] int 的 logical_to_physical_map 真值（-1 填充）。
+            多副本 CSR 的真值来源（12-06 修复）：[R,E] 放置表单值，表达不了
+            同 rank 双槽（139 main 窗实测：K=9 组被折叠成 K≤8、rank 0 行数槽
+            数 16/17≠18 → 物理 id 全错）。给出时 replica CSR / max_k / 组数 /
+            出域统计全部改由它构建；缺省回退旧口径（[R,E] 表去重视图）。
+            gj/LP 路径（边表/f_mat）始终走 [R,E] 表，零改动。
     """
     global_expert_map = global_expert_map.to(torch.int64).cpu()
     log2phy_static = log2phy_static.to(torch.int32).cpu()
     ep_size, n_logical = global_expert_map.shape
+    truth_pairs: list[list[tuple[int, int]]] | None = None
+    if l2p_full is not None:
+        # 必须显式给槽数：推断（数 rank 0 行）在有同 rank 重复时得 16/17≠18，
+        # 正是 139 main 窗物理 id 全错的根因——校验放在推断之前
+        if slots_per_rank is None:
+            raise ValueError(
+                "l2p_full requires explicit slots_per_rank "
+                "(inference under-counts when rank 0 hosts duplicate slots)"
+            )
+        l2p_cpu = l2p_full.to(torch.int64).cpu()
+        if l2p_cpu.ndim != 2 or l2p_cpu.shape[0] != n_logical:
+            raise ValueError(
+                f"l2p_full shape {tuple(l2p_cpu.shape)} incompatible with n_logical={n_logical}"
+            )
+        truth_pairs = []
+        for e in range(n_logical):
+            phys = sorted(int(v) for v in l2p_cpu[e].tolist() if v >= 0)
+            truth_pairs.append([(phy, phy // slots_per_rank) for phy in phys])
     if slots_per_rank is None:
         slots_per_rank = slots_per_rank_of(global_expert_map)
 
@@ -146,7 +171,13 @@ def build_layer_tables(
 
     for e in range(n_logical):
         n = int(ndup[e].item())
-        if n >= 1:
+        if truth_pairs is not None:
+            # 12-06：relief CSR 用 l2p 真值（含同 rank 双槽）；空组回退静态绑定
+            pairs = truth_pairs[e]
+            if not pairs:
+                static_phy = int(log2phy_static[e].item())
+                pairs = [(static_phy, static_phy // slots_per_rank)]
+        elif n >= 1:
             rs = placed[:, e].nonzero(as_tuple=True)[0]
             sl = global_expert_map[rs, e]
             pairs = sorted(

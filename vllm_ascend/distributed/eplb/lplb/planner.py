@@ -164,6 +164,7 @@ class LplbPlanner:
             from lplb_npu.relief_plan import load_relief
             load_relief()
         self._relief_calls = 0
+        self.pruned_replica_groups = 0  # K>max_dup 被子集选择的组数（12-06，替代降级静态）
         self._native_route_calls = 0
         self._generic_route_calls = 0
         self._generic_plans = {}
@@ -411,6 +412,7 @@ class LplbPlanner:
             "avail_fail_count": int(self.avail_fail_count.item()) if self.avail_fail_count is not None else 0,
             "out_of_scope_experts": self.out_of_scope_experts,
             "out_of_scope_relief_experts": self.out_of_scope_relief_experts,
+            "pruned_replica_groups": self.pruned_replica_groups,
             "relief_groups": self.replica_groups,
             "max_replica_k": self.max_replica_k,
             "relief_max_dup": self._relief_max_dup,
@@ -451,13 +453,50 @@ class LplbPlanner:
                 logger.warning("[lplb] layer %s has no global_expert_map, LPLB inactive", layer_id)
                 n_inactive += 1
                 continue
-            self.update_layer_tables(layer_id, global_map, layer.get_log2phy_map())
+            self.update_layer_tables(
+                layer_id, global_map, layer.get_log2phy_map(),
+                l2p_full=getattr(layer, "lplb_l2p_full", None),
+                slots_per_rank=getattr(layer, "lplb_slots_per_rank", None),
+            )
         logger.info(
             "[lplb] planner built: %s active / %s total layers, out_of_scope_experts=%s",
             len(self.tables) - n_inactive,
             len(moe_layers),
             self.out_of_scope_experts,
         )
+
+    def _prune_replicas(
+        self, phys: list[int], ranks: list[int], layer_id: int, e: int,
+    ) -> tuple[list[int], list[int]]:
+        """K>max_dup 组的子集选择（12-06，替代降级静态绑定）。
+
+        内核表格式硬顶 K≤4（[8,E]，routing+v5 band + solver 校验双重钉死），
+        超上限组不再整组降级静态，改选 max_dup 个副本入表——其余副本本层
+        零路由（合法：任意副本可服务任意该专家 token）。选择策略：先按 rank
+        去重（每 rank 保留最小物理 id，保证跨 rank 摊开），再以
+        (layer_id+e) 轮转起点等步长抽取，确定性且跨层分散热点专家的
+        承接 rank 组合。返回 (phys, ranks)。
+        """
+        pairs = sorted(zip(phys, ranks))
+        by_rank: dict[int, int] = {}
+        for phy, rk in pairs:
+            by_rank.setdefault(rk, phy)
+        uniq = sorted((phy, rk) for rk, phy in by_rank.items())
+        n, cap = len(uniq), self._relief_max_dup
+        if n <= cap:
+            sel = uniq
+        else:
+            start, step = (layer_id + e) % n, max(1, n // cap)
+            picked: list[tuple[int, int]] = []
+            i = start
+            while len(picked) < cap:
+                cand = uniq[i % n]
+                if cand not in picked:
+                    picked.append(cand)
+                i += step
+            sel = sorted(picked)
+        self.pruned_replica_groups += 1
+        return [p for p, _ in sel], [r for _, r in sel]
 
     def _prepare_native_route(self, layer_id, tables, view, map_view, local_slots=None):
         self._native_route_tables.pop(layer_id, None)
@@ -475,7 +514,6 @@ class LplbPlanner:
                     or local_slots is None):
                 return
             from lplb_npu.relief_plan import build_relief_plan_multi
-            static_phy = tables.log2phy_static.to(torch.int64)
             rank_lists: list[list[int]] = []
             phy_lists: list[list[int]] = []
             entries = 0
@@ -486,8 +524,7 @@ class LplbPlanner:
                 ranks = tables.replica_rank[lo:hi].tolist()
                 phys = tables.replica_phy[lo:hi].tolist()
                 if hi - lo > self._relief_max_dup:
-                    phy = int(static_phy[e])
-                    ranks, phys = [phy // local_slots], [phy]
+                    ranks, phys = self._prune_replicas(phys, ranks, layer_id, e)
                 entries += len(ranks)
                 moves += len(ranks) * (len(ranks) - 1) // 2
                 rank_lists.append(ranks)
@@ -527,6 +564,8 @@ class LplbPlanner:
         log2phy: torch.Tensor | None = None,
         heat: torch.Tensor | None = None,
         presolved: dict | None = None,
+        l2p_full: torch.Tensor | None = None,
+        slots_per_rank: int | None = None,
     ) -> None:
         """放置刷新时重建单层边缘表（host 侧构建后下发，分钟级事件）。
 
@@ -538,12 +577,33 @@ class LplbPlanner:
         LayerTables 与丢边计数）。有效时跳过本进程的 reduce/build/静态
         预解（CPU LP ~10ms/层，2026-11-16 定位的主进程表重建停顿主因）；
         None/无效则回退原有全量路径。
+        l2p_full / slots_per_rank：多副本真值与显式每卡槽数（12-06 修复，
+        139 main 窗教训：[R,E] 表单值表达不了同 rank 双槽 → K 折叠 +
+        槽数推断 16/17≠18 → 物理 id 全错 → balance 1.61）。relief 臂
+        必须给出，缺失当场抛错（fail-fast，禁静默腐坏路由表）。
         """
         _t_rebuild_start = time.perf_counter()
-        # Only the complete placement yields the physical stride when inactive replicas are dropped.
-        local_slots = slots_per_rank_of(global_expert_map) if self._route_solver == "relief" else None
+        if self._route_solver == "relief":
+            if l2p_full is None or slots_per_rank is None:
+                raise RuntimeError(
+                    "[lplb] relief solver requires l2p_full + slots_per_rank "
+                    f"(layer={layer_id}): the [R,E] placement map cannot express "
+                    "intra-rank duplicate slots (139 main-window corruption)"
+                )
+            local_slots = slots_per_rank
+        else:
+            # Only the complete placement yields the physical stride when inactive replicas are dropped.
+            local_slots = None
         self._rebuild_epoch += 1
         tables: "LayerTables" | None = None
+        if (
+            self._route_solver == "relief"
+            and isinstance(presolved, dict)
+            and isinstance(presolved.get("tables"), LayerTables)
+        ):
+            # 12-06：relief 预解成品尚未接 l2p 真值链路，一律弃用回全量路径
+            # （relief 全量路径无 CPU LP，重建代价本就低；正确性优先）
+            presolved = None
         if (
             isinstance(presolved, dict)
             and isinstance(presolved.get("tables"), LayerTables)
@@ -565,8 +625,13 @@ class LplbPlanner:
                         layer_id, n_dropped, n_total,
                     )
         if tables is None:
-            # 每卡槽数必须取自丢边前的表：丢边会抹掉 rank 0 的格子，丢后再数偏小
-            slots_per_rank = local_slots if local_slots is not None else slots_per_rank_of(global_expert_map)
+            # 每卡槽数必须取自丢边前的表：丢边会抹掉 rank 0 的格子，丢后再数偏小；
+            # relief 臂用显式真值（local_slots），gj 臂保持推断口径
+            stride = (
+                local_slots if local_slots is not None
+                else (slots_per_rank if slots_per_rank is not None
+                      else slots_per_rank_of(global_expert_map))
+            )
             # D2（12-01 多副本）：relief 臂不吃 gj 的可定向性抽取——丢边会灭掉
             # 分流候选（死副本语义），多副本 plan 直接由原始放置构建
             reduced_map, n_dropped, n_total = (
@@ -582,8 +647,9 @@ class LplbPlanner:
                 )
                 global_expert_map = reduced_map
             tables = build_layer_tables(
-                global_expert_map, log2phy, slots_per_rank,
+                global_expert_map, log2phy, stride,
                 relief_max_dup=self._relief_max_dup,
+                l2p_full=l2p_full,
             )
             # This installation serves live ratios only. LayerTables defaults ratio_static to None.
         if tables.n_edges == 0 and not (
