@@ -163,6 +163,8 @@ def test_rope_fake_uses_requested_output_dtype():
     assert key_out.shape == key.shape
     assert query_out.dtype == torch.float8_e4m3fn
     assert key_out.dtype == torch.float8_e4m3fn
+
+
 def test_single_rank_ep_collectives_return_fresh_outputs(monkeypatch):
     group = SimpleNamespace(
         world_size=1,
