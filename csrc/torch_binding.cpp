@@ -34,6 +34,9 @@
 #include "moe/add_rms_norm_bias/add_rms_norm_bias_torch_adpt.h"
 #include "moe/rms_norm_cast/rms_norm_cast_torch_adpt.h"
 #include "attention/qsa_union_inputs/qsa_union_inputs_torch_adpt.h"
+#ifdef VLLM_ASCEND_ACLNN_FAST_CONCAT
+#include "attention/fast_concat_qkv_beta/fast_concat_qkv_beta_torch_adpt.h"
+#endif
 #ifdef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS
 #include "mla_preprocess/mla_preprocess_torch_adpt.h"
 #endif
@@ -3352,6 +3355,10 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     );
     ops.impl("qsa_union_inputs", torch::kPrivateUse1,
              &vllm_ascend::npu_qsa_union_inputs);
+#ifdef VLLM_ASCEND_ACLNN_FAST_CONCAT
+    ops.def("fast_concat_qkv_beta(Tensor qkv, Tensor beta) -> Tensor");
+    ops.impl("fast_concat_qkv_beta", torch::kPrivateUse1, &vllm_ascend::fastConcatQkvBeta);
+#endif
 
 
     ops.def(

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fast_concat_qkv_beta.h"
+#include "fast_concat_qkv_beta_tiling_data.h"
 #include "kernel_operator.h"
 #include <cstdint>
 
@@ -8,12 +9,8 @@ using qkv_beta_concat::kRowsPerBatch;
 using qkv_beta_concat::kUbAlignElements;
 using qkv_beta_concat::kUbBytes;
 
-__global__ __aicore__ void fast_concat_qkv_beta_kernel(GM_ADDR qkv, GM_ADDR beta, GM_ADDR packed,
-                                                       int32_t numRows,    // 256 (T=8) or 128 (T=4)
-                                                       int32_t qkvWidth,   // 4608 (multiple of 16)
-                                                       int32_t betaWidth)  // 12 (multiple of 2)
-{
-  KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+static __aicore__ inline void RunFastConcatQkvBeta(
+    GM_ADDR qkv, GM_ADDR beta, GM_ADDR packed, int32_t numRows, int32_t qkvWidth, int32_t betaWidth) {
 
   const uint32_t blockIdx = GetBlockIdx();
   const uint32_t blockNum = GetBlockNum();
@@ -67,12 +64,14 @@ __global__ __aicore__ void fast_concat_qkv_beta_kernel(GM_ADDR qkv, GM_ADDR beta
   }
 }
 
-#ifndef __CCE_KT_TEST__
-extern "C" int launch_fast_concat_qkv_beta(void* stream, uint32_t blockDim, void* qkv, void* beta, void* packed,
-                                           int32_t numRows, int32_t qkvWidth, int32_t betaWidth) {
-  fast_concat_qkv_beta_kernel<<<blockDim, nullptr, stream>>>(
-      reinterpret_cast<uint8_t*>(qkv), reinterpret_cast<uint8_t*>(beta), reinterpret_cast<uint8_t*>(packed), numRows,
-      qkvWidth, betaWidth);
-  return 0;
+extern "C" __global__ __aicore__ void fast_concat_qkv_beta(
+    GM_ADDR qkv, GM_ADDR beta, GM_ADDR packed, GM_ADDR workspace, GM_ADDR tiling) {
+  KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+  REGISTER_TILING_DEFAULT(FastConcatQkvBetaTilingData);
+  if (TILING_KEY_IS(1)) {
+    RunFastConcatQkvBeta(qkv, beta, packed, 384, 4608, 12);
+  } else if (TILING_KEY_IS(0)) {
+    GET_TILING_DATA(data, tiling);
+    RunFastConcatQkvBeta(qkv, beta, packed, data.rows, data.qkvWidth, data.betaWidth);
+  }
 }
-#endif

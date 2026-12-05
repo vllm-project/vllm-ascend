@@ -3,60 +3,45 @@
 
 import pytest
 import torch
-import torch_npu  # noqa: F401
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.ops.kimi_kda import _pack_qkv_beta
-from vllm_ascend.utils import enable_custom_op
 
-pytestmark = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend A5")
+pytestmark = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Ascend 950 operator")
 
 
-@pytest.fixture(scope="module", autouse=True)
-def load_custom_ops():
-    assert enable_custom_op(), "Failed to load vLLM-Ascend native operators"
+@pytest.mark.parametrize("rows,q_width,b_width", [(0, 4608, 12), (17, 32, 14), (384, 4608, 12), (513, 7168, 512)])
+def test_fast_concat_qkv_beta(rows, q_width, b_width):
+    generator = torch.Generator().manual_seed(117)
+    qkv = torch.randint(-32768, 32768, (rows, q_width), dtype=torch.int16, generator=generator).view(torch.bfloat16)
+    beta = torch.randint(-32768, 32768, (rows, b_width * 2), dtype=torch.int16, generator=generator)
+    beta = beta.view(torch.bfloat16).npu()[:, ::2]
+    actual = torch.ops._C_ascend.fast_concat_qkv_beta(qkv.npu(), beta)
+    expected = torch.cat((qkv, beta.cpu()), dim=1)
+    assert torch.equal(actual.cpu().view(torch.int16), expected.view(torch.int16))
+    meta = torch.ops._C_ascend.fast_concat_qkv_beta(qkv.to("meta"), beta.to("meta"))
+    assert meta.shape == actual.shape and meta.is_contiguous()
 
 
-@pytest.mark.parametrize(
-    "rows,qkv_width,beta_width",
-    [(0, 4608, 12), (128, 4608, 12), (513, 4608, 12), (3, 16, 14), (449, 7168, 512)],
-)
-def test_fast_concat_qkv_beta(rows, qkv_width, beta_width):
-    generator = torch.Generator().manual_seed(7)
-    qkv = torch.randn((rows, qkv_width), generator=generator).to(torch.bfloat16)
-    beta = torch.randn((rows, beta_width), generator=generator).to(torch.bfloat16)
-
-    actual = torch.ops._C_ascend.fast_concat_qkv_beta(qkv.npu(), beta.npu())
-
-    torch.testing.assert_close(actual.cpu(), torch.cat((qkv, beta), dim=-1), rtol=0, atol=0)
-
-
-def test_fast_concat_qkv_beta_rejects_unsupported_width():
-    qkv = torch.zeros((1, 16), dtype=torch.bfloat16, device="npu")
-    beta = torch.zeros((1, 10), dtype=torch.bfloat16, device="npu")
-    with pytest.raises(RuntimeError, match="fast_concat_qkv_beta unsupported width"):
-        torch.ops._C_ascend.fast_concat_qkv_beta(qkv, beta)
-
-
-def test_fast_concat_qkv_beta_rejects_mixed_devices():
-    qkv = torch.zeros((1, 16), dtype=torch.bfloat16, device="npu")
-    beta = torch.zeros((1, 12), dtype=torch.bfloat16, device="cpu")
-    with pytest.raises(RuntimeError, match="same NPU device"):
-        torch.ops._C_ascend.fast_concat_qkv_beta(qkv, beta)
-
-
-@pytest.mark.parametrize("rows,qkv_width,beta_width", [(449, 7152, 528), (513, 16, 7664)])
-def test_fast_concat_qkv_beta_packs_wide_shapes_with_native_op(monkeypatch, rows, qkv_width, beta_width):
-    qkv = torch.ones((rows, qkv_width), dtype=torch.bfloat16, device="npu")
-    beta = torch.full((rows, beta_width), 2, dtype=torch.bfloat16, device="npu")
+def test_fast_concat_qkv_beta_graph():
     op = torch.ops._C_ascend.fast_concat_qkv_beta
-    calls = []
+    qkv = torch.ones((384, 4608), device="npu", dtype=torch.bfloat16)
+    beta = torch.zeros((384, 12), device="npu", dtype=torch.bfloat16)
+    op(qkv, beta)
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        result = op(qkv, beta)
+    for value in (2, -3):
+        beta.fill_(value)
+        graph.replay()
+        assert torch.equal(result.cpu(), torch.cat((qkv.cpu(), beta.cpu()), dim=1))
 
-    def record_native(qkv, beta):
-        calls.append(qkv.shape)
-        return op(qkv, beta)
 
-    monkeypatch.setattr(torch.ops._C_ascend, "fast_concat_qkv_beta", record_native)
-    torch.testing.assert_close(_pack_qkv_beta(qkv, beta), torch.cat((qkv, beta), dim=-1), rtol=0, atol=0)
-    assert calls == [qkv.shape]
+def test_fast_concat_qkv_beta_invalid_layout():
+    op = torch.ops._C_ascend.fast_concat_qkv_beta
+    qkv = torch.empty((2, 32), device="npu", dtype=torch.bfloat16)
+    with pytest.raises(RuntimeError, match="unsupported width"):
+        op(qkv, torch.empty((2, 13), device="npu", dtype=torch.bfloat16))
+    with pytest.raises(RuntimeError, match="same NPU"):
+        op(qkv, torch.empty((2, 12), dtype=torch.bfloat16))
