@@ -22,13 +22,29 @@ import torch
 import torch.distributed as dist
 from vllm.logger import logger
 
-from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.device.device_op import ACL_HOST_REG_MAPPED, DeviceOperator
 
 SCALE_GROUP = 32
 # A 384M row table overflows the 32 bit offset arithmetic a single Triton tile
 # can express, so the device address of every group of rows is published
 # separately.
 CHUNK_ROWS = 1 << 22
+
+
+def _register_host_range(lib, pointer, size: int) -> None:
+    """Register a host range, falling back to MAPPED when PINNED is rejected.
+
+    Some A3 runtimes reject the PINNED hint with ``rc=107000``; MAPPED alone still
+    publishes the address the gather kernel reads, so a host-offloaded table works
+    there without a hardware-specific flag choice.
+    """
+    flags = DeviceOperator.host_register_flags()
+    rc = lib.aclrtHostRegisterV2(pointer, size, flags)
+    if rc and flags != ACL_HOST_REG_MAPPED:
+        logger.warning("aclrtHostRegisterV2 rejected flags=%s (rc=%s); retrying with MAPPED only", flags, rc)
+        rc = lib.aclrtHostRegisterV2(pointer, size, ACL_HOST_REG_MAPPED)
+    if rc:
+        raise RuntimeError(f"aclrtHostRegisterV2 failed: rc={rc} size={size}")
 
 
 def _madvise_hugepage(shm: shared_memory.SharedMemory, size: int) -> None:
@@ -182,9 +198,7 @@ class HostUvaBuffer:
         try:
             self.buffer = (ctypes.c_char * size).from_address(self.pointer.value)
             self.tensor = torch.frombuffer(self.buffer, dtype=dtype).reshape(shape)
-            rc = self.lib.aclrtHostRegisterV2(self.pointer, size, DeviceOperator.host_register_flags())
-            if rc:
-                raise RuntimeError(f"aclrtHostRegisterV2 failed: rc={rc} size={size}")
+            _register_host_range(self.lib, self.pointer, size)
             self._registered = True
             address = ctypes.c_void_p()
             rc = self.lib.aclrtHostGetDevicePointer(self.pointer, ctypes.byref(address), 0)
@@ -351,6 +365,11 @@ class SharedUvaBuffer:
                 logger.info("Shared Engram registration start %s", registration)
                 started = monotonic()
             rc = self.lib.aclrtHostRegisterV2(address_of_mapping, size, flags)
+            if rc and flags != ACL_HOST_REG_MAPPED:
+                logger.warning(
+                    "aclrtHostRegisterV2 rejected flags=%s (rc=%s); retrying with MAPPED only", flags, rc
+                )
+                rc = self.lib.aclrtHostRegisterV2(address_of_mapping, size, ACL_HOST_REG_MAPPED)
             if not rc:
                 # Let close() unregister the range even if the end clock or logger raises.
                 self.pointer = address_of_mapping
