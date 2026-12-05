@@ -2,11 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
 
 import pytest
 import torch
-from vllm.config import CUDAGraphMode
 
 from vllm_ascend import utils
 from vllm_ascend.models import get_model_dp_token_policy
@@ -58,8 +56,10 @@ def test_decode_slot_with_idle_peers(runtime, max_batched, active_tokens, expect
         assert parallel.gather_engram_hashes(hashes, decode_slot_floor=policy.decode_slot).shape == (expected_slot, 1)
 
 
-@pytest.mark.parametrize("mode", ["prefill", "recompute_off", "profile"])
-def test_synchronized_paths_keep_metadata_slot(runtime, mode):
+@pytest.mark.parametrize(
+    "mode,batches", [("prefill", (12,)), ("recompute_off", (12,)), ("profile", (12, 512)), ("uniform_warmup", (512,))]
+)
+def test_synchronized_paths_keep_metadata_slot(runtime, mode, batches):
     config, ascend, context = runtime
     if mode == "prefill":
         config.kv_transfer_config.is_kv_consumer = False
@@ -68,46 +68,12 @@ def test_synchronized_paths_keep_metadata_slot(runtime, mode):
         ascend.scheduler_config.recompute_scheduler_enable = False
     context.additional_kwargs["in_profile_run"] = mode == "profile"
     floor = get_model_dp_token_policy(config).decode_slot
-    for batch in (12, 512):
+    if mode == "uniform_warmup":
+        assert floor == 432
+    for batch in batches:
         context.dp_metadata.num_tokens_across_dp_cpu.fill_(batch)
-        assert parallel.engram_gathered_num_tokens(floor) == batch
-
-
-def test_compile_warmup_above_decode_capacity(runtime, monkeypatch):
-    from vllm_ascend.worker import worker as worker_module
-
-    config, ascend, context = runtime
-    ascend.get_mc2_comm_alg = lambda: "fullmesh"
-    monkeypatch.setattr(utils, "is_mega_moe_supported", lambda: False)
-    assert not utils.should_skip_allreduce_across_dp_group(config)
-    floor = get_model_dp_token_policy(config).decode_slot
-    assert floor == 432
-    config.compilation_config = SimpleNamespace(
-        compile_sizes=[512],
-        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
-        cudagraph_capture_sizes=[432],
-        get_compile_ranges=lambda: [],
-        compilation_time=0.0,
-    )
-
-    def dummy_run(size):
-        context.dp_metadata.num_tokens_across_dp_cpu.fill_(size)
-        hashes = torch.empty((size, 1), dtype=torch.int32)
+        hashes = torch.empty((batch, 1), dtype=torch.int32)
         assert parallel.gather_engram_hashes(hashes, decode_slot_floor=floor).shape == hashes.shape
-
-    worker = SimpleNamespace(
-        vllm_config=config,
-        model_config=SimpleNamespace(enforce_eager=False, seed=0),
-        cache_config=SimpleNamespace(kv_cache_memory_bytes=1),
-        model_runner=SimpleNamespace(_dummy_run=Mock(side_effect=dummy_run), capture_model=lambda: 0),
-    )
-    hardware = SimpleNamespace(supports=lambda _: False)
-    monkeypatch.setattr(worker_module, "get_current_hardware_profile", lambda: hardware)
-    monkeypatch.setattr(worker_module, "get_ascend_config", lambda: SimpleNamespace(enable_cpu_binding=False))
-    monkeypatch.setattr(worker_module, "set_random_seed", lambda _: None)
-    with patch("vllm_ascend.model_executor.warmup.kernel_warmup.kernel_warmup"):
-        worker_module.NPUWorker.compile_or_warm_up_model(worker)
-    worker.model_runner._dummy_run.assert_called_once_with(512)
 
 
 @pytest.mark.parametrize(

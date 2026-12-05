@@ -298,8 +298,10 @@ class EngramModelState(AscendModelState):
             # FULL replay runs its own producers. No Python-side hash/lookup
             # and no ExternalEvent records may precede it on this route.
             return model_inputs
-        # TODO: Align breakable PIECEWISE capture and replay coordinates for
-        # models that capture the Engram producer inside the graph.
+        # TODO: Support breakable PIECEWISE by refreshing lookups under the
+        # forward context before replay, which bypasses the model pre-hook.
+        # Align capture bindings with that path so replay does not retain
+        # dummy graph-producer coordinates.
         # DP lookup needs the forward context, which is not established yet.
         self._engram_inputs = {
             "input_ids": batch.input_ids[: batch.num_tokens],
@@ -335,13 +337,8 @@ class EngramModelState(AscendModelState):
     def _prepare_engram_before_forward(self, model, args, kwargs) -> None:
         kwargs.update(self.prepare_engram())
 
-    def prepare_engram_for_piecewise_replay(self) -> None:
-        # Only graph-external producers bind lookup buffers during capture.
-        if self._engram_graph_inputs is None:
-            self.prepare_engram()
-
     def prepare_engram(self) -> dict[str, Any]:
-        """Fill the bound buffers once for this step under its forward context."""
+        """Refresh buffers once inside eager forward or before FULL replay."""
         if self._engram_inputs is None:
             return {}
         model_inputs = self.model.prepare_engram_inputs(**self._engram_inputs)

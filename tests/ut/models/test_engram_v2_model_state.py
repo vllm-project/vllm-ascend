@@ -363,7 +363,7 @@ def test_breakable_piecewise_replay_refreshes_bound_engram_rows(runtime, monkeyp
     state = make_state(model, monkeypatch)
     captured = state.prepare_engram_dummy_inputs(1, 2)["engram_lookups"][1][:2, 0]
     manager = object.__new__(ModelAclGraphManager)
-    manager.model_runner = SimpleNamespace(model_state=state)
+    manager.model_runner = SimpleNamespace(model=model, model_state=state)
     manager.use_breakable_cg = True
     # Replay reads the captured address without entering the model's pre-hook.
     manager.breakable_cg_runner = lambda **kwargs: captured.clone()
