@@ -2,6 +2,9 @@ from vllm import ModelRegistry
 
 
 def register_model():
+    ModelRegistry.register_model("Qwen2ForCausalLM", "vllm_ascend.models.qwen_sleep:AscendQwen2ForCausalLM")
+    ModelRegistry.register_model("Qwen3ForCausalLM", "vllm_ascend.models.qwen_sleep:AscendQwen3ForCausalLM")
+    ModelRegistry.register_model("Qwen3MoeForCausalLM", "vllm_ascend.models.qwen_sleep:AscendQwen3MoeForCausalLM")
     ModelRegistry.register_model(
         "Lfm2VlForConditionalGeneration",
         "vllm_ascend.models.lfm2_vl:AscendLfm2VLForConditionalGeneration",

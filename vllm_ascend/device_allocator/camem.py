@@ -19,7 +19,7 @@
 import atexit
 import gc
 import os
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterator
 from contextlib import contextmanager
 
 import torch
@@ -324,5 +324,17 @@ class CaMemAllocator(CuMemAllocator):
     def _trim(self, pool) -> None:
         raise NotImplementedError("CaMemAllocator._trim is not supported on Ascend.")
 
-    def cudagraph_pool(self):
-        raise NotImplementedError("CaMemAllocator.cudagraph_pool is not supported on Ascend.")
+    def _get_pluggable_allocator(self) -> torch.npu.memory.NPUPluggableAllocator:
+        return get_pluggable_allocator(self.python_malloc_callback, self.python_free_callback)
+
+    @contextmanager
+    def cudagraph_pool(self) -> Iterator[tuple[int, int]]:
+        """Use CuMem's capture context with an NPU MemPool."""
+        # The current upstream constructor uses torch.cuda.memory.MemPool.
+        # Seed its standard pool inventory here until it exposes a factory hook.
+        if "cudagraph" not in self.allocator_and_pools:
+            allocator = self._get_pluggable_allocator()
+            pool = torch.npu.memory.MemPool(allocator._allocator)
+            self.allocator_and_pools["cudagraph"] = [(pool, allocator)]
+        with super().cudagraph_pool() as pool_id:
+            yield pool_id
