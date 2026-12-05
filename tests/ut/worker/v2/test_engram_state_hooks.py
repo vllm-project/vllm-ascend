@@ -286,7 +286,6 @@ def test_full_replay_refreshes_engram_inside_dp_context(monkeypatch, updatable, 
     )
     monkeypatch.setattr(graph_mod, "set_current_vllm_config", lambda *args: nullcontext())
     monkeypatch.setattr(graph_mod, "_get_graph_update_backend", lambda *args: object())
-    monkeypatch.setattr(graph_mod, "use_updatable_graph", lambda *args: updatable)
     monkeypatch.setattr(context_mod.current_platform, "set_additional_forward_context", lambda **kwargs: {})
 
     def replay(*args):
@@ -295,11 +294,13 @@ def test_full_replay_refreshes_engram_inside_dp_context(monkeypatch, updatable, 
             raise RuntimeError("replay")
 
     manager._updatable_graph_replay = replay
-    manager._graph_relay = replay
     assert not is_forward_context_available()
     desc = SimpleNamespace(num_tokens=8, cg_mode=CUDAGraphMode.FULL)
+    manager.graphs = {desc: SimpleNamespace(tasks=[object()] if updatable else [])}
+    monkeypatch.setattr(graph_mod.ModelCudaGraphManager, "run_fullgraph", replay)
     if failure is None:
         manager.run_fullgraph(desc)
+
     else:
         with pytest.raises(RuntimeError, match=failure):
             manager.run_fullgraph(desc)

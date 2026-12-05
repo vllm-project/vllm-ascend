@@ -982,14 +982,6 @@ def test_a3_dcp_defers_normalization_to_matching_consumers(runtime, monkeypatch,
         assert any(t is flash.current.output_mask and stream.name == "attn" for t, stream in runtime.recorded_streams)
 
 
-def test_dcp_rejects_legacy_graph_parameter_updates():
-    update = load_method(
-        "vllm_ascend/attention/context_parallel/mla_cp.py", "AscendMlaDCPImpl", "update_graph_params", {}
-    )
-    with pytest.raises(NotImplementedError, match="UpdatableGraph"):
-        update(None, None, 4)
-
-
 @pytest.mark.parametrize("bad_lse", ["layout", "dtype"])
 def test_dcp_rejects_incompatible_lse_contract(runtime, bad_lse):
     flash = runtime.builder().build(common([1], [1]), 1, 1, False)

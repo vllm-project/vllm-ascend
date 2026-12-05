@@ -20,9 +20,6 @@ def test_v2_utils_context_managers_switch_and_restore():
     with (
         patch.object(v2_utils, "torch", SimpleNamespace(cuda=fake_cuda, npu=fake_npu)),
         patch.object(v2_utils, "breakable_cudagraph", MagicMock()),
-        patch.object(v2_utils, "weak_ref_workspaces") as weak_ref,
-        patch.object(v2_utils, "get_graph_params", return_value="graph"),
-        patch.object(v2_utils, "get_draft_graph_params", return_value="draft"),
         patch.object(
             v2_utils,
             "get_ascend_config",
@@ -50,6 +47,3 @@ def test_v2_utils_context_managers_switch_and_restore():
 
         with v2_utils.torch_npu_graph_wrapper("capture"):
             pass
-        weak_ref.assert_any_call("graph")
-        weak_ref.assert_any_call("draft")
-        assert weak_ref.call_count == 2

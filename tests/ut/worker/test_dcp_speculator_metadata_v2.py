@@ -476,8 +476,9 @@ def test_dspark_full_proposal_shares_prepared_lengths_with_replay(monkeypatch, f
     monkeypatch.setattr(upstream_dflash, "dispatch_cg_and_sync_dp", lambda *args, **kwargs: (desc, None))
     monkeypatch.setattr(spec, "_prepare_graph_replay", Mock())
     monkeypatch.setattr(spec, "_prepare_eplb_forward", Mock())
-    monkeypatch.setattr(dflash_graph, "use_updatable_graph", lambda backend: False)
-    monkeypatch.setattr(manager, "_graph_replay", replay)
+    manager.graphs = {desc: SimpleNamespace(tasks=[object()])}
+    monkeypatch.setattr(manager, "_updatable_graph_replay", lambda graph, batch_desc, metas: replay())
+
 
     # Stand in for the input preparation kernel, which corrects the device
     # lengths before upstream builds metadata and dispatches the captured graph.

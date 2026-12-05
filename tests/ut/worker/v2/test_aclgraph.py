@@ -115,6 +115,10 @@ def test_draft_decode_capture_respects_moe_comm_policy(
             "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.is_drafter_moe_model",
             return_value=draft_moe,
         ),
+        patch(
+            "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.select_moe_comm_method",
+            side_effect=lambda size, _: method if size <= limit else MoECommType.ALLTOALL,
+        ),
     ):
         AutoRegressiveAclGraphManager(
             _graph_config(),
