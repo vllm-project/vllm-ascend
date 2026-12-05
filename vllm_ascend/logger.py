@@ -187,6 +187,61 @@ def _set_logger_tree_level(prefix: str, level: int) -> None:
             logging.getLogger(name).setLevel(level)
 
 
+def _explicit_file_level() -> int | None:
+    """Return the file sink level when the user set one.
+
+    ``None`` means the file handler inherits the console handler. A level
+    that only lives on the handler does not admit records: the logger drops
+    them before any handler runs.
+    """
+    handler = _file_handler
+    if handler is None or not getattr(handler, "_keeps_own_level", False):
+        return None
+    return handler.level
+
+
+def _console_threshold(*loggers: logging.Logger) -> int:
+    """Lowest console-handler level, else an explicit logger level, else INFO."""
+    handler_levels: list[int] = []
+    logger_levels: list[int] = []
+    for logger in loggers:
+        if logger.level > logging.NOTSET:
+            logger_levels.append(logger.level)
+        for handler in logger.handlers:
+            if handler is _file_handler or getattr(handler, "_keeps_own_level", False):
+                continue
+            if handler.level > logging.NOTSET:
+                handler_levels.append(handler.level)
+    if handler_levels:
+        return min(handler_levels)
+    if logger_levels:
+        return min(logger_levels)
+    return logging.INFO
+
+
+def _set_logger_admission(level: int) -> None:
+    """Let ``vllm`` and ``vllm_ascend`` create records at ``level``.
+
+    Child loggers with their own level still reject anything below it, so
+    the whole tree has to move together. Console handlers are left alone.
+    """
+    logging.getLogger("vllm").setLevel(level)
+    logging.getLogger("vllm_ascend").setLevel(level)
+    for name in _iter_logger_names("vllm_ascend"):
+        logging.getLogger(name).setLevel(level)
+    for name in _iter_logger_names("vllm"):
+        if name != "vllm":
+            logging.getLogger(name).setLevel(level)
+
+
+def _set_console_handlers(logger: logging.Logger, level: int) -> None:
+    """Put console handlers back at the runtime level. The file sink is skipped."""
+    for handler in logger.handlers:
+        if handler is _file_handler or getattr(handler, "_keeps_own_level", False):
+            continue
+        handler.setLevel(level)
+
+
 def _merge_module_level_overrides(
     debug_modules: list[str] | None,
     module_levels: dict[str, str] | None,
@@ -236,30 +291,33 @@ def apply_ascend_log_level(
 
     logging.root.setLevel(default_level)
     ascend = logging.getLogger("vllm_ascend")
-    ascend.setLevel(default_level)
     ascend.propagate = False
-    for h in ascend.handlers:
-        if h.level > logging.DEBUG and not getattr(h, "_keeps_own_level", False):
-            h.setLevel(logging.DEBUG)
-
     vllm_logger = logging.getLogger("vllm")
-    vllm_logger.setLevel(default_level)
-    for name in _iter_logger_names("vllm_ascend"):
-        logging.getLogger(name).setLevel(default_level)
-    for name in _iter_logger_names("vllm"):
-        if name != "vllm":
-            logging.getLogger(name).setLevel(default_level)
+    # A file sink below the console level must open the logger gate, or the
+    # record is discarded before the file handler can accept it. Console
+    # handlers stay at the runtime level so the terminal does not follow.
+    file_level = _explicit_file_level()
+    file_is_more_verbose = file_level is not None and file_level < default_level
+    _set_logger_admission(file_level if file_is_more_verbose else default_level)
 
     for prefix, level_name in overrides.items():
         _set_logger_tree_level(prefix, _resolve_log_level(level_name))
 
-    if needs_debug:
-        for h in logging.root.handlers:
+    if file_is_more_verbose:
+        _set_console_handlers(ascend, default_level)
+        _set_console_handlers(vllm_logger, default_level)
+    else:
+        for h in ascend.handlers:
             if h.level > logging.DEBUG and not getattr(h, "_keeps_own_level", False):
                 h.setLevel(logging.DEBUG)
-        for h in vllm_logger.handlers:
-            if h.level > logging.DEBUG and not getattr(h, "_keeps_own_level", False):
-                h.setLevel(logging.DEBUG)
+
+        if needs_debug:
+            for h in logging.root.handlers:
+                if h.level > logging.DEBUG and not getattr(h, "_keeps_own_level", False):
+                    h.setLevel(logging.DEBUG)
+            for h in vllm_logger.handlers:
+                if h.level > logging.DEBUG and not getattr(h, "_keeps_own_level", False):
+                    h.setLevel(logging.DEBUG)
 
     _last_applied_ascend_log = (level_key, debug_key, modules_key)
     if announce:
@@ -630,6 +688,10 @@ def _setup_file_logging(log_dir: str | None = None, file_cfg: dict | FileLogSett
     ascend_logger.addHandler(file_handler)
     _file_handler = file_handler
     _file_logging_configured = True
+    if settings.level is not None:
+        console_level = _console_threshold(vllm_logger, ascend_logger)
+        if settings.level < console_level:
+            _set_logger_admission(settings.level)
 
 
 def configure_ascend_file_logging(log_dir: str | None, file_cfg: dict | None = None) -> None:
@@ -638,8 +700,10 @@ def configure_ascend_file_logging(log_dir: str | None, file_cfg: dict | None = N
     ``log_dir`` is ``additional_config.ascend_log_path`` (``None`` uses
     ``~/ascend/log/vllm_ascend``). ``file_cfg`` is ``additional_config``'s
     ``ascend_log.file``. ``enabled: false`` skips the sink before any directory
-    is created. An explicit ``file.level`` is kept when ``apply_ascend_log_level``
-    lowers other handlers to DEBUG; an omitted level still inherits the console
+    is created. An explicit ``file.level`` below the console level also lowers
+    the ``vllm`` and ``vllm_ascend`` logger gates, so those records are created.
+    Console handlers stay at the console level, including after
+    ``apply_ascend_log_level``. An omitted level still inherits the console
     handler. Segments are deleted only when ``enable_prune`` is true.
     """
     global _file_logging_configured
@@ -684,5 +748,10 @@ def configure_ascend_logging() -> None:
         handler.setFormatter(AscendFormatter(fmt=_FORMAT, datefmt=_DATE_FORMAT))
 
     ascend_logger.addHandler(handler)
-    ascend_logger.setLevel(envs.VLLM_LOGGING_LEVEL)
+    console_level = handler.level
+    file_level = _explicit_file_level()
+    if file_level is not None and file_level < console_level:
+        ascend_logger.setLevel(file_level)
+    else:
+        ascend_logger.setLevel(console_level)
     ascend_logger.propagate = False

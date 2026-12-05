@@ -288,6 +288,83 @@ class TestLoggerModule(TestBase):
             vllm_logger.setLevel(vllm_level)
             ascend_logger.setLevel(ascend_level)
 
+    def test_file_debug_reaches_file_while_console_stays_info(self):
+        import io
+        import tempfile
+        from pathlib import Path
+
+        import vllm_ascend.logger as logger_module
+        from vllm_ascend.logger import apply_ascend_log_level, configure_ascend_file_logging
+
+        vllm_logger = logging.getLogger("vllm")
+        ascend_logger = logging.getLogger("vllm_ascend")
+        root_level = logging.root.level
+        saved_levels = {
+            name: logging.getLogger(name).level
+            for name in set(logger_module._iter_logger_names("vllm"))
+            | set(logger_module._iter_logger_names("vllm_ascend"))
+            | {"vllm", "vllm_ascend"}
+        }
+        before_vllm = list(vllm_logger.handlers)
+        before_ascend = list(ascend_logger.handlers)
+        ascend_propagate = ascend_logger.propagate
+        previous_applied = logger_module._last_applied_ascend_log
+        logger_module._file_logging_configured = False
+        logger_module._file_handler = None
+        console = io.StringIO()
+        console_handler = logging.StreamHandler(console)
+        console_handler.setLevel(logging.INFO)
+        try:
+            vllm_logger.setLevel(logging.INFO)
+            ascend_logger.setLevel(logging.INFO)
+            ascend_logger.propagate = False
+            vllm_logger.addHandler(console_handler)
+            ascend_logger.addHandler(console_handler)
+            with tempfile.TemporaryDirectory() as tmpdir:
+                try:
+                    configure_ascend_file_logging(tmpdir, {"level": "DEBUG"})
+
+                    def emit_and_check(debug_name: str) -> None:
+                        vllm_logger.debug("%s", debug_name)
+                        vllm_logger.info("console-keeps-info")
+                        ascend_logger.debug("ascend-%s", debug_name)
+                        shown = console.getvalue()
+                        self.assertNotIn(debug_name, shown)
+                        self.assertIn("console-keeps-info", shown)
+                        logged = next(Path(tmpdir).glob("*.log")).read_text(encoding="utf-8")
+                        self.assertIn(debug_name, logged)
+                        self.assertIn(f"ascend-{debug_name}", logged)
+                        self.assertEqual(console_handler.level, logging.INFO)
+
+                    emit_and_check("file-only-debug")
+                    console.seek(0)
+                    console.truncate(0)
+                    apply_ascend_log_level("INFO")
+                    emit_and_check("after-apply-debug")
+                finally:
+                    if logger_module._file_handler is not None:
+                        logger_module._file_handler.close()
+                        logger_module._file_handler = None
+        finally:
+            logger_module._file_handler = None
+            logger_module._file_logging_configured = False
+            logger_module._last_applied_ascend_log = previous_applied
+            for handler in list(vllm_logger.handlers):
+                if handler not in before_vllm:
+                    vllm_logger.removeHandler(handler)
+            for handler in list(ascend_logger.handlers):
+                if handler not in before_ascend:
+                    ascend_logger.removeHandler(handler)
+            ascend_logger.propagate = ascend_propagate
+            logging.root.setLevel(root_level)
+            current_names = (
+                set(logger_module._iter_logger_names("vllm"))
+                | set(logger_module._iter_logger_names("vllm_ascend"))
+                | {"vllm", "vllm_ascend"}
+            )
+            for name in current_names:
+                logging.getLogger(name).setLevel(saved_levels.get(name, logging.NOTSET))
+
     def test_max_files_keeps_only_newest_segments(self):
         import os
         import tempfile
@@ -423,6 +500,7 @@ class TestLoggerModule(TestBase):
         other_pid = 424242
         peer_name = f"vllm_ascend_20000101_000000_{other_pid}_002.log"
         with tempfile.TemporaryDirectory() as tmpdir:
+
             def _live_after_open(self, directory):
                 real_fn = RotatingAscendFileHandler._live_active_pids.__func__
                 live_pids = real_fn(self, directory)
