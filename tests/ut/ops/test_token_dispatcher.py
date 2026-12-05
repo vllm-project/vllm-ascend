@@ -173,6 +173,28 @@ class TestTokenDispatcherWithMC2(TestBase):
         self.assertTrue(self.dispatcher.need_extra_args)
         self.assertEqual(self.dispatcher.global_bs, 0)
 
+    def test_draft_registration_preserves_target_mc2_mode_for_same_expert_layout(self):
+        from vllm_ascend.ascend_config import draft_config_context, is_draft_config_context
+        from vllm_ascend.ops.fused_moe import moe_comm_method as comms
+
+        # Both layers have the same expert layout; only the MC2 batch mode differs.
+        target, draft = (MagicMock(num_experts=384, num_local_experts=48, ep_size=8) for _ in range(2))
+        self.mock_skip_allreduce.side_effect = lambda _: is_draft_config_context()
+        with (
+            patch.dict(comms._MoECommMethods, clear=True),
+            patch.object(comms, "AllGatherCommImpl"),
+            patch.object(comms, "AlltoAllCommImpl"),
+            patch.object(comms, "PrepareAndFinalizeWithMC2"),
+            patch.object(comms, "get_ascend_config", return_value=SimpleNamespace(enable_fused_mc2=0)),
+        ):
+            comms.setup_moe_comm_method(target)
+            with draft_config_context():
+                comms.setup_moe_comm_method(draft)
+
+            for kind in (comms.MoECommType.MC2, comms.MoECommType.FUSED_MC2):
+                self.assertEqual(comms.get_moe_comm_method(kind, target).token_dispatcher.global_bs, 0)
+                self.assertEqual(comms.get_moe_comm_method(kind, draft).token_dispatcher.global_bs, 1024)
+
     def test_lmhead_sync_keeps_dispatch_and_combine_masks_paired(self):
         for lmhead in (False, True):
             for dcp in (1, 2):

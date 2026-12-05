@@ -26,7 +26,7 @@ import torch_npu
 
 from tests.ut.base import TestBase
 from vllm_ascend import ascend_forward_context, utils
-from vllm_ascend.ascend_config import FinegrainedTPConfig
+from vllm_ascend.ascend_config import FinegrainedTPConfig, draft_config_context
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.ops.fused_moe.moe_comm_method import MoECommType
@@ -999,6 +999,12 @@ def test_projection_tp_dp_coordination_for_moe_target_and_draft(monkeypatch, qkv
     monkeypatch.setattr(ascend_forward_context, "select_moe_comm_method", lambda *_: MoECommType.MC2)
     expect_skip = qkv_size == 1 and (is_draft or shared_size == 1)
     assert utils.should_skip_allreduce_across_dp_group(config, is_draft_model=is_draft) is expect_skip
+
+    # The target's extra collective must not change either draft entry point.
+    monkeypatch.setattr("vllm_ascend.models.get_model_dp_token_policy", lambda _: SimpleNamespace(requires_sync=True))
+    assert utils.should_skip_allreduce_across_dp_group(config, is_draft_model=is_draft) is (is_draft and expect_skip)
+    with draft_config_context():
+        assert utils.should_skip_allreduce_across_dp_group(config, is_draft_model=is_draft) is expect_skip
 
 
 @pytest.mark.parametrize("lmhead", [False, True])

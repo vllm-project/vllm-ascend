@@ -18,6 +18,7 @@
 #
 from collections.abc import Callable, Hashable, Mapping
 from contextlib import contextmanager
+from functools import cached_property
 from typing import Any
 
 import torch
@@ -122,6 +123,18 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         self.capture_sizes = collect_sorted_captured_token_sizes(self._capture_descs)
         if super().needs_capture():
             set_graph_params(self.capture_sizes)
+
+    @cached_property
+    def _prepare_piecewise_engram(self) -> Callable[[], Any] | None:
+        if self.use_breakable_cg and not getattr(self.model_runner.model, "supports_engram_graph_producer", False):
+            return getattr(self.model_runner.model_state, "prepare_engram", None)
+        return None
+
+    def run_pw_graph(self, model: nn.Module, model_inputs: dict[str, Any]) -> Any:
+        # Breakable replay bypasses the pre-hook that fills graph-external lookup buffers.
+        if self._prepare_piecewise_engram is not None:
+            self._prepare_piecewise_engram()
+        return super().run_pw_graph(model, model_inputs)
 
     def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """Override run_fullgraph to update full graph params in run_fullgraph."""

@@ -187,19 +187,17 @@
 # ** 6. File: platform/patch_engram_config.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.config.engram.EngramConfig.verify_parallel_config`
+#   2. `vllm.config.engram.EngramConfig.resolve_dp_shared_memory`
 #    Why:
 #       Upstream requires dp_shared_memory to run with DP > 1; Ascend Engram
 #       also supports host table sharing across PCP replicas (DP x PCP groups),
 #       which upstream validation rejects.
 #    How:
-#       Override verify_parallel_config to accept DP > 1 or PCP > 1 and keep
-#       the elastic-EP restrictions. Skip this patch when vLLM does not provide
-#       EngramConfig.
+#       Count PCP peers for upstream sharing resolution and validation when DP = 1.
 #    Related PR (if no, explain why):
-#       No, Ascend-specific PCP topology support.
+#       https://github.com/vllm-project/vllm/pull/61554 (opt-in PCP sharing).
 #    Future Plan:
-#       Remove this patch once upstream natively supports Engram PCP, including
-#       DP x PCP groups and parallel validation.
+#       Remove when supported vLLM versions resolve and validate dp_shared_memory for PCP on Ascend.
 #
 # ** 7. File: platform/patch_eplb.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

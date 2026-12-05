@@ -329,10 +329,14 @@ vLLM Ascend revision.
     - `VLLM_USE_V2_MODEL_RUNNER=1` explicitly selects model runner V2.
     - `--engram-config '{"cpu_offload":true,"dp_shared_memory":true}'` keeps the
         Engram table in host memory and lets local DP ranks share the host-memory
-        allocation. This is required on A3 because the model's 24 Engram heads
+        allocation. This A3 example requires sharing because the model's 24 Engram heads
         cannot be evenly divided across 16 logical devices. It also reduces
         duplicate host-memory copies. The A3 container example uses `--ipc=host` so
         all four local DP ranks share the host IPC namespace.
+        With the default CPU offload settings, Model Runner V2 enables sharing on
+        eligible DP or PCP topologies when `dp_shared_memory` is omitted. For private
+        tables, the head count must be divisible by TP times the node-local Engram
+        group size. Set `"dp_shared_memory":false` on both Prefill and Decode.
     - `--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'` captures the
         Decode path while Prefill remains outside the captured graph.
     - `--safetensors-load-strategy lazy` avoids eagerly materializing the whole
@@ -1698,12 +1702,9 @@ that includes that change to get the optimization with the same serving flags.
       and graph preparation.
     - `VLLM_USE_V2_MODEL_RUNNER=1` selects model runner V2 on both roles.
     - Both roles use `--engram-config '{"cpu_offload":true,"dp_shared_memory":true}'`.
-      The Engram table is kept in host memory and shared by the local DP
-      ranks of each server. With TP1, the model's 24 Engram heads are split
-      across the DP ranks (12 heads per Prefill rank and 3 heads per Decode
-      rank), and the host-memory table must still be shared across the node's
-      local DP ranks. That requires the container to run with `--ipc=host`
-      or a `/dev/shm` of at least 320 GiB.
+      With TP1, all eight local ranks on each server share one host table
+      containing all 24 Engram heads. Run the container with `--ipc=host`
+      or give the ranks a shared `/dev/shm` of at least 320 GiB.
     - Prefill uses `--kv-cache-memory-bytes 4900000000` (about 4.56 GiB) to
       fix the KV cache budget. A 1M-token request needs about 4.49 GiB per
       device, so the fixed budget keeps 1M support with about 1.5% headroom.
