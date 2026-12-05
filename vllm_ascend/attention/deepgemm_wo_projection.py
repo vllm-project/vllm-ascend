@@ -96,5 +96,10 @@ def try_project_wo(projector, x: torch.Tensor, out: torch.Tensor, *, packed_scal
         or packed_scale.stride(1) != 64 * packed_scale.stride(2)
     ):
         return False
-    load_deepgemm().experimental.v41f_wv_o_proj((x, packed_scale), wo_a, wo_b, out)
+    dg = load_deepgemm()
+    try:
+        dg.experimental.v41f_wv_o_proj((x, packed_scale), wo_a, wo_b, out)
+    except dg._C.ProjectionCacheMiss as exc:
+        logger.warning_once("FlashMLA WoA/WoB is using standard projections: %s", exc)
+        return False
     return True
