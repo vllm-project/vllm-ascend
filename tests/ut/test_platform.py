@@ -26,9 +26,11 @@ from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.platform import (
     NPUPlatform,
+    _compute_aclnn_cache_limit,
     _install_device_id_narrowing,
     _narrow_visible_devices_to_device_ids,
     _normalize_sleep_backend,
+    _set_aclnn_cache_limit_env,
     _setup_compile_backend,
     _validate_deepseek_v4_tp_config,
     _validate_deepseek_v41_adaptive_config,
@@ -3191,3 +3193,64 @@ class TestNarrowVisibleDevices(TestBase):
             args = parser.parse_args(["--device-ids", "1", "--data-parallel-backend", "ray"])
             self.assertEqual(os.environ["ASCEND_RT_VISIBLE_DEVICES"], "4,5")
         self.assertEqual(args.device_ids, [1])
+
+
+class TestAclnnCacheLimit(TestBase):
+    def test_compute_scales_with_layers_buckets_and_draft_model(self):
+        config = SimpleNamespace(
+            model_config=SimpleNamespace(hf_text_config=SimpleNamespace(num_hidden_layers=61)),
+            speculative_config=SimpleNamespace(
+                draft_model_config=SimpleNamespace(hf_config=SimpleNamespace(num_hidden_layers=3))
+            ),
+            compilation_config=SimpleNamespace(cudagraph_capture_sizes=[1, 2, 4, 8]),
+            scheduler_config=SimpleNamespace(max_num_batched_tokens=1024),
+        )
+        # (4 * 2 + 256) * (61 + 3) * 16 = 270,336
+        self.assertEqual(_compute_aclnn_cache_limit(config), 270_336)
+
+    def test_compute_clamps_to_default_floor_and_auto_cap(self):
+        tiny = SimpleNamespace(
+            model_config=SimpleNamespace(hf_config=SimpleNamespace(num_hidden_layers=2)),
+            speculative_config=None,
+            compilation_config=SimpleNamespace(cudagraph_capture_sizes=[]),
+            scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
+        )
+        self.assertEqual(_compute_aclnn_cache_limit(tiny), 10_000)
+
+        huge = SimpleNamespace(
+            model_config=SimpleNamespace(hf_text_config=SimpleNamespace(num_hidden_layers=200)),
+            speculative_config=None,
+            compilation_config=SimpleNamespace(cudagraph_capture_sizes=list(range(64))),
+            scheduler_config=SimpleNamespace(max_num_batched_tokens=4096),
+        )
+        self.assertEqual(_compute_aclnn_cache_limit(huge), 500_000)
+
+    def test_compute_handles_missing_subconfigs(self):
+        # Defaults: 32 layers, 0 capture shapes, 256 eager headroom -> 131,072
+        self.assertEqual(_compute_aclnn_cache_limit(SimpleNamespace()), 131_072)
+
+    def test_set_env_respects_user_value_and_overwrites_blank(self):
+        config = SimpleNamespace(
+            model_config=SimpleNamespace(hf_text_config=SimpleNamespace(num_hidden_layers=64)),
+            speculative_config=None,
+            compilation_config=SimpleNamespace(cudagraph_capture_sizes=[1, 2, 4]),
+            scheduler_config=SimpleNamespace(max_num_batched_tokens=512),
+        )
+        with patch.dict(os.environ, {"ACLNN_CACHE_LIMIT": "42000"}, clear=False):
+            _set_aclnn_cache_limit_env(config)
+            self.assertEqual(os.environ["ACLNN_CACHE_LIMIT"], "42000")
+
+        with patch.dict(os.environ, {"ACLNN_CACHE_LIMIT": "   "}, clear=False):
+            _set_aclnn_cache_limit_env(config)
+            self.assertEqual(os.environ["ACLNN_CACHE_LIMIT"], str(_compute_aclnn_cache_limit(config)))
+
+        tiny = SimpleNamespace(
+            model_config=SimpleNamespace(hf_config=SimpleNamespace(num_hidden_layers=2)),
+            speculative_config=None,
+            compilation_config=SimpleNamespace(cudagraph_capture_sizes=[]),
+            scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
+        )
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("ACLNN_CACHE_LIMIT", None)
+            _set_aclnn_cache_limit_env(tiny)
+            self.assertNotIn("ACLNN_CACHE_LIMIT", os.environ)
