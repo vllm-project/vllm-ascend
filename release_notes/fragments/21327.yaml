@@ -1,0 +1,8 @@
+pr: 21327
+entries:
+  - category: bugfix
+    text: >-
+      Fixed SISO Triton RoPE failures when rope_dim is omitted or set to -1
+      with separate cosine and sine tables or a packed cache and token positions.
+      Strided token positions now select the correct cache rows.
+      Invalid rotary dimensions, insufficient coefficient columns, and non-unit column strides raise ValueError.
