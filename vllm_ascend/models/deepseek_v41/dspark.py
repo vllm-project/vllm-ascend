@@ -328,9 +328,11 @@ class DeepseekV41DSparkModel(torch.nn.Module):
         rope=None,
     ) -> torch.Tensor:
         kv = attn.kv_norm(kv)
-        k_nope, k_pe = kv.split([attn.nope_head_dim, attn.rope_head_dim], dim=-1)
-        k_pe = _apply_dsv4_rope(attn.rotary_emb, positions, k_pe.unsqueeze(1), rope=rope).squeeze(1)
-        return torch.cat([k_nope, k_pe], dim=-1).view(-1, 1, attn.head_dim).contiguous()
+        # ComplexExpRotaryEmbedding.forward copies the rotated values back
+        # into its input view, so the normalized KV buffer can be reused.
+        k_pe = kv[:, attn.nope_head_dim :]
+        _apply_dsv4_rope(attn.rotary_emb, positions, k_pe.unsqueeze(1), rope=rope)
+        return kv.view(-1, 1, attn.head_dim)
 
     def precompute_and_store_context_kv(
         self,

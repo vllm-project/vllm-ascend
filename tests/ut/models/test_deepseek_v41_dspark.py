@@ -34,6 +34,7 @@ from vllm_ascend.models.deepseek_v41.model import (
     DeepseekV41Model,
 )
 from vllm_ascend.models.deepseek_v41.vl_model import AscendDeepseekV41ForCausalLM
+from vllm_ascend.ops.rope_dsv4 import ComplexExpRotaryEmbedding
 
 
 def test_draft_cache_uses_v41_backend_and_explicit_deepseek_v41_spec(monkeypatch):
@@ -623,3 +624,77 @@ def test_context_kv_uses_one_stacked_wkv_projection(monkeypatch):
     assert [call[3] for call in projected] == [rope, rope]
     assert stored[0][1] is slot_mappings[0]
     assert stored[1][1] is slot_mappings[2]
+
+
+@pytest.mark.parametrize("num_tokens", [1, 7])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("precomputed_rope", [False, True])
+def test_context_kv_reuses_normalized_storage(monkeypatch, num_tokens, dtype, precomputed_rope):
+    num_layers, head_dim, rope_head_dim = 3, 16, 8
+    nope_head_dim = head_dim - rope_head_dim
+    stacked_kv = torch.arange(num_tokens * num_layers * head_dim, dtype=torch.float32).to(dtype)
+    kv = stacked_kv.view(num_tokens, num_layers, head_dim).unbind(1)[1]
+    input_snapshot = kv.clone()
+    norm = torch.nn.RMSNorm(head_dim, eps=1e-6, dtype=dtype)
+    normalized = []
+
+    def kv_norm(values):
+        result = norm(values)
+        normalized.append((result, result.clone()))
+        return result
+
+    # Exercise the real write-back wrapper without building global RoPE tables.
+    # Only the device kernel is mocked for CPU unit tests.
+    rotary = ComplexExpRotaryEmbedding.__new__(ComplexExpRotaryEmbedding)
+    torch.nn.Module.__init__(rotary)
+    rotary.layername = "ut.v41.dspark.context_kv"
+    cos = torch.ones(num_tokens, 1, 1, rope_head_dim, dtype=dtype)
+    sin = torch.zeros_like(cos)
+    rope = ({rotary.layername: cos}, {rotary.layername: sin})
+    get_rope = MagicMock(return_value=rope)
+    monkeypatch.setattr(deepseek_v41_dspark_module, "get_cos_and_sin_dsa", get_rope)
+
+    def rotary_mul(values, cos_t, sin_t, rotary_mode):
+        assert cos_t is cos
+        assert sin_t is sin
+        assert rotary_mode == "interleave"
+        # Return a new tensor: the real wrapper must copy it back to the view.
+        return values * 2 + 1
+
+    monkeypatch.setattr("torch_npu.npu_rotary_mul", rotary_mul, raising=False)
+    attn = SimpleNamespace(
+        kv_norm=kv_norm,
+        rotary_emb=rotary,
+        head_dim=head_dim,
+        nope_head_dim=nope_head_dim,
+        rope_head_dim=rope_head_dim,
+    )
+    positions = torch.arange(num_tokens)
+    with torch.inference_mode():
+        # Keep the previous split -> RoPE -> cat implementation as the oracle.
+        reference_kv = norm(kv)
+        k_nope, k_pe = reference_kv.split([nope_head_dim, rope_head_dim], dim=-1)
+        k_pe = rotary(k_pe.unsqueeze(1), cos, sin).squeeze(1)
+        expected = torch.cat([k_nope, k_pe], dim=-1).view(-1, 1, head_dim).contiguous()
+        actual = DeepseekV41DSparkModel._project_shared_kv(
+            None, kv, positions, attn, rope=rope if precomputed_rope else None
+        )
+
+    if precomputed_rope:
+        get_rope.assert_not_called()
+    else:
+        get_rope.assert_called_once_with(positions)
+    assert len(normalized) == 1
+    normalized_kv, normalized_snapshot = normalized[0]
+    assert actual.shape == (num_tokens, 1, head_dim)
+    assert actual.dtype == dtype
+    assert actual.is_contiguous()
+    assert actual.untyped_storage().data_ptr() == normalized_kv.untyped_storage().data_ptr()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(kv, input_snapshot, rtol=0, atol=0)
+    torch.testing.assert_close(
+        normalized_kv[:, :nope_head_dim], normalized_snapshot[:, :nope_head_dim], rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        normalized_kv[:, nope_head_dim:], normalized_snapshot[:, nope_head_dim:] * 2 + 1, rtol=0, atol=0
+    )
