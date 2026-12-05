@@ -1,0 +1,78 @@
+{
+  "metric": "aggregate output tokens / measured wall-clock seconds",
+  "floor_output_tokens_per_second": 82.9855,
+  "historical_configuration": "non-PD TP1 PCP1 DP2 EP2 eager MTP3, C4, 8 warmups and 64 measured, actual 524 input /128 output, AISBench",
+  "scope": "Real nine-main-layer plus one-MTP-layer MXFP8 crop; serving throughput only, not full-model accuracy or production capacity.",
+  "historical_samples": [
+    {
+      "date": "2026-11-22",
+      "run": "glm53flash-real4-1122/attempt3",
+      "output_tokens_per_second": 82.9855,
+      "completed": 64,
+      "failed": 0,
+      "input_tokens": 33536,
+      "output_tokens": 8192,
+      "raw_result_sha256": "74b1daaf2b344151abcb9b066a482daa883cb81f2c619511df6202bac7aefdc0"
+    },
+    {
+      "date": "2026-11-22",
+      "run": "glm53flash-real4-1122",
+      "output_tokens_per_second": 82.9911,
+      "completed": 64,
+      "failed": 0,
+      "input_tokens": 33536,
+      "output_tokens": 8192,
+      "raw_result_sha256": "50a12d4726633c78b99117165db25aacaa17089074eb281b8080ebf8fc3dcd56"
+    },
+    {
+      "date": "2026-11-23",
+      "run": "glm53flash-real4-1123-host109/attempt2",
+      "output_tokens_per_second": 104.8498,
+      "completed": 64,
+      "failed": 0,
+      "input_tokens": 33536,
+      "output_tokens": 8192,
+      "raw_result_sha256": "d237b2e3e104931dfb2362607c57c9d1348a97a4e03e92266018ff179e476a7d"
+    },
+    {
+      "date": "2026-11-23",
+      "run": "glm53flash-real4-1123-host109/attempt3-back4",
+      "output_tokens_per_second": 102.035,
+      "completed": 64,
+      "failed": 0,
+      "input_tokens": 33536,
+      "output_tokens": 8192,
+      "raw_result_sha256": "e6a370e5cb2639f7cea8f7659f4a56202a48b0ada903c0866d8d3a3c40992f62"
+    },
+    {
+      "date": "2026-11-23",
+      "run": "glm53flash-real4-1123-host109",
+      "output_tokens_per_second": 103.8029,
+      "completed": 64,
+      "failed": 0,
+      "input_tokens": 33536,
+      "output_tokens": 8192,
+      "raw_result_sha256": "a1729bef5061bdeaee063afc1b0adca0908430e4011f521f873f5d937be526fb"
+    }
+  ],
+  "new_ci_configuration": {
+    "npu": "A5, four devices",
+    "parallel": "TP1 PCP2 DP2 EP4, colocated prefill/decode",
+    "mtp_tokens": 5,
+    "modes": [
+      "eager",
+      "FULL_DECODE_ONLY with prefix caching"
+    ],
+    "warmup_requests": 8,
+    "measured_requests": 64,
+    "concurrency": 4,
+    "input_tokens_per_request": 524,
+    "output_tokens_per_request": 128,
+    "client": "non-streaming HTTP completions with explicit token IDs; unique cache salt per request; no retries"
+  },
+  "comparison_limitations": [
+    "Historical samples used two devices, PCP1, MTP3, eager and AISBench streaming chat completions.",
+    "New CI uses four devices, PCP2, MTP5 and a different client/prompt representation; this floor is an initial acceptance threshold, not an equivalent performance regression baseline.",
+    "Host/driver/image revisions differ; passing does not establish PD correctness, accuracy, maximal throughput or MTP speedup."
+  ]
+}
