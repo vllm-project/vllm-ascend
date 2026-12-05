@@ -33,6 +33,26 @@ if TYPE_CHECKING:
     from vllm.v1.request import Request
 
 
+# vLLM appends a suffix of this length to every request ID inside EngineCore, so
+# the external ID the proxy knows is the request ID without that suffix.
+# sfa_pd_rd2h/protocol.py keeps an equivalent helper; consolidating the two is
+# left to a follow-up so the connector packages stay independent.
+ENGINE_CORE_REQUEST_ID_SUFFIX_LEN = 9
+
+
+def get_external_request_id(request_id: str) -> str:
+    """Return the proxy-facing external ID of a request.
+
+    The EngineCore suffix is appended inside EngineCore, so an ID shorter than or
+    equal to it cannot carry one. Return such malformed IDs unchanged instead of
+    an empty or truncated value: the proxy matches this external ID against the
+    request it forwarded, so a garbage value would corrupt that mapping.
+    """
+    if len(request_id) <= ENGINE_CORE_REQUEST_ID_SUFFIX_LEN:
+        return request_id
+    return request_id[:-ENGINE_CORE_REQUEST_ID_SUFFIX_LEN]
+
+
 class MooncakePushMetadataThread(MooncakeMetadataThread):
     """D metadata service with startup confirmation and engine validation."""
 
@@ -104,7 +124,7 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
                 # Health probes complete locally without dispatching P through the proxy.
                 return
             # The proxy matches external IDs; workers retain the full D ID.
-            external_request_id = request.request_id[:-9]
+            external_request_id = get_external_request_id(request.request_id)
             message = dict(
                 request_id=external_request_id,
                 remote_request_id=request.request_id,
