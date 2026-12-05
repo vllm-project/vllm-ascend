@@ -116,6 +116,7 @@ estimated_times:
   tests/e2e/pull_request/two_card/lora/test_qwen35_densemodel_lora_tp.py: 550
   tests/e2e/pull_request/two_card/lora/test_qwen35_4b_multi_lora_mtp_aclgraph.py: 600
   tests/e2e/pull_request/two_card/model_runner_v2/test_data_parallel.py: 460
+  tests/e2e/pull_request/two_card/model_runner_v2/test_flashcomm1_config.py: 550
   tests/e2e/pull_request/two_card/model_runner_v2/test_qwen3_5_eagle3.py: 350
   tests/e2e/pull_request/two_card/model_runner_v2/test_qwen3_6_dflash.py: 360
   tests/e2e/pull_request/two_card/model_runner_v2/test_qwen3_6_dspark.py: 510
