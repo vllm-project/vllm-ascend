@@ -391,6 +391,16 @@ class OProjRowParallelOp(CustomRowParallelOp):
         self,
         input_: torch.Tensor,
     ) -> torch.Tensor | tuple[torch.Tensor, Parameter | None]:
+        input_parallel = self._exchange_input(input_)
+        # Only fuse bias add for rank 0 to avoid duplicate bias addition in TP>1
+        bias_ = None if (self.tp_rank > 0 or self.skip_bias_add) else self.bias
+        output = self._project_and_reduce(input_parallel, bias_).view(input_.shape[0], self.layer.output_size)
+
+        # Handle bias return based on configuration
+        output_bias = self.bias if self.skip_bias_add else None
+        return output, output_bias
+
+    def _exchange_input(self, input_: torch.Tensor) -> torch.Tensor:
         input_parallel = self.get_input_parallel(input_)
 
         # Prepare tensors for all-to-all communication
@@ -407,15 +417,7 @@ class OProjRowParallelOp(CustomRowParallelOp):
 
         # Perform all-to-all communication
         dist.all_to_all_single(recv_buf, send_buf, group=self.comm_group.device_group)
-        input_parallel = recv_buf.view(total_batch_size, chunk_size)
-
-        # Only fuse bias add for rank 0 to avoid duplicate bias addition in TP>1
-        bias_ = None if (self.tp_rank > 0 or self.skip_bias_add) else self.bias
-        output = self._project_and_reduce(input_parallel, bias_).view(input_.shape[0], self.layer.output_size)
-
-        # Handle bias return based on configuration
-        output_bias = self.bias if self.skip_bias_add else None
-        return output, output_bias
+        return recv_buf.view(total_batch_size, chunk_size)
 
     def _project_and_reduce(self, input_parallel, bias):
         assert self.quant_method is not None

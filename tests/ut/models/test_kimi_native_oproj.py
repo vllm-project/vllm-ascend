@@ -132,44 +132,76 @@ def test_direct_ub_declines_on_all_ranks_when_a_peer_cannot_load(monkeypatch):
     gather.assert_called_once_with(("node", True), group)
 
 
-def test_dsa_localtp_writes_the_caller_output_after_padded_exchange(monkeypatch):
-    from vllm_ascend.attention import dsa_v1
+def _sfa_layer():
+    from vllm_ascend.ops.linear import AscendRowParallelLinear, AscendUnquantizedLinearMethod
 
-    group = SimpleNamespace(world_size=8, device_group=object())
-    monkeypatch.setattr(dsa_v1, "get_otp_group", lambda: group)
-    monkeypatch.setattr(dsa_v1, "oproj_tp_enable", lambda: True)
-    monkeypatch.setattr(dsa_v1, "get_potential_max_tokens", lambda: 4)
-    monkeypatch.setattr(dsa_v1.dist, "all_to_all_single", lambda dest, src, group: dest.copy_(src))
-    reduce_scatter = Mock()
-    monkeypatch.setattr(dsa_v1.dist, "reduce_scatter_tensor", reduce_scatter)
-    output = torch.zeros(2, 7168)
+    projection = AscendRowParallelLinear.__new__(AscendRowParallelLinear)
+    torch.nn.Module.__init__(projection)
+    for name, value in vars(layer()).items():
+        setattr(projection, name, value)
+    projection.quant_method = AscendUnquantizedLinearMethod()
+    projection.out_dtype = None
+    return projection
 
-    def project(x, out):
+
+@pytest.mark.parametrize("native", [True, False])
+def test_kimi_sfa_localtp_writes_the_caller_output(monkeypatch, native):
+    from vllm_ascend.attention import sfa_v1
+
+    projection = _sfa_layer()
+    group = SimpleNamespace(world_size=8, rank_in_group=0, device_group=object(), reduce_scatter=Mock())
+    monkeypatch.setattr(linear_op, "get_otp_group", lambda: group)
+    exchange = Mock(side_effect=lambda dest, src, group: dest.copy_(src))
+    monkeypatch.setattr(oproj.dist, "all_to_all_single", exchange)
+    monkeypatch.setattr(oproj, "_is_localtp_decode", lambda: True)
+    out = torch.zeros(2, 7168)
+    partial = torch.zeros(32, 7168)
+    group.reduce_scatter.return_value = torch.full((4, 7168), 3.0)
+    op = projection.custom_op = oproj.KimiDecodeLocalTPProjection(projection)
+    op.decode_op.prepare = Mock()
+    # The fallback still uses the same exchanged input.
+    op.quant_method = Mock()
+    op.quant_method.apply.return_value = partial
+
+    def project(x, output):
         assert x.shape == (32, 1536)
-        assert out is output
-        out.fill_(3)
+        assert output is out
+        assert torch.all(x.reshape(8, 4, 1536)[:, 2:] == 0)
+        if native:
+            output.fill_(3)
+        return native
+
+    op.decode_op.try_project = Mock(side_effect=project)
+    with torch.inference_mode():
+        sfa_v1.AscendSFAImpl._project_finegrained_o(SimpleNamespace(o_proj=projection), torch.ones(2, 8 * 1536), out, 4)
+    assert torch.all(out == 3)
+    exchange.assert_called_once()
+    op.decode_op.try_project.assert_called_once()
+    assert group.reduce_scatter.call_count == (0 if native else 1)
+
+
+def test_kimi_sfa_sp_uses_the_existing_output_shard(monkeypatch):
+    from vllm_ascend.attention import sfa_v1
+
+    projection = _sfa_layer()
+    group = SimpleNamespace(world_size=8, rank_in_group=0, device_group=object())
+    monkeypatch.setattr(linear_op, "get_tp_group", lambda: group)
+    monkeypatch.setattr(oproj, "_is_sp_decode", lambda: True)
+    op = projection.custom_op = oproj.KimiDecodeSPProjection(projection, None)
+    op.decode_op.prepare = Mock()
+    out = torch.zeros(2, 7168)
+
+    def project(x, output):
+        assert x.shape == (16, 1536)
+        assert output is out
+        output.fill_(7)
         return True
 
-    project_mock = Mock(side_effect=project)
-
-    class NativeProjection:
-        def try_project_localtp_into(self, x, out):
-            return project_mock(x, out)
-
-    layer = Mock()
-    layer.custom_op = NativeProjection()
-    exchange_shape = (8, 4, 1, 1536)
-    impl = SimpleNamespace(
-        n_local_groups=8,
-        _oproj_send_buf=torch.zeros(exchange_shape),
-        _oproj_recv_buf=torch.zeros(exchange_shape),
-        _wo_a_bmm=lambda x: x,
-        _can_bypass_module_call=lambda _: True,
-        wo_b=layer,
-    )
-    result = dsa_v1.AscendDSAImpl._forward_o_proj(impl, torch.ones(2, 8, 1536), output)
-    assert result is output
-    assert torch.all(output == 3)
-    project_mock.assert_called_once()
-    layer.assert_not_called()
-    reduce_scatter.assert_not_called()
+    op.decode_op.try_project = Mock(side_effect=project)
+    with torch.inference_mode():
+        result = sfa_v1.AscendSFAImpl._project_o_proj_full(
+            SimpleNamespace(o_proj=projection), torch.ones(16, 1536), out
+        )
+    assert result is out
+    assert torch.all(out == 7)
+    op.decode_op.try_project.assert_called_once()

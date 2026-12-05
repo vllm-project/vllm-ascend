@@ -216,15 +216,17 @@ class KimiDecodeSPProjection(CustomRowParallelOp):
         self.decode_op = KimiDecodeOProj(layer, self.comm_group)
         self.prefill_op = prefill_op
 
-    def apply_into(self, input_: torch.Tensor, output: torch.Tensor) -> torch.Tensor:
+    def try_kimi_decode_into(self, input_: torch.Tensor, output: torch.Tensor) -> bool:
         self.decode_op.prepare()
-        x = self.get_input_parallel(input_)
-        if _is_sp_decode() and self.decode_op.try_project(x, output):
+        return _is_sp_decode() and self.decode_op.try_project(self.get_input_parallel(input_), output)
+
+    def apply_into(self, input_: torch.Tensor, output: torch.Tensor) -> torch.Tensor:
+        if self.try_kimi_decode_into(input_, output):
             return output
         if self.prefill_op is not None:
             return self.prefill_op.apply_into(input_, output)
         assert self.quant_method is not None
-        partial = self.quant_method.apply(self.layer, x, None)
+        partial = self.quant_method.apply(self.layer, self.get_input_parallel(input_), None)
         if partial.shape[0] % self.tp_size:
             output.copy_(sp_reduce_scatter(partial))
         else:
@@ -254,9 +256,15 @@ class KimiDecodeLocalTPProjection(OProjRowParallelOp):
         self.update_attrs()
         self.decode_op = KimiDecodeOProj(layer, self.comm_group)
 
-    def try_project_localtp_into(self, input_parallel, out):
+    def try_kimi_decode_into(self, input_: torch.Tensor, out: torch.Tensor) -> bool:
         self.decode_op.prepare()
-        return _is_localtp_decode() and self.decode_op.try_project(input_parallel, out)
+        if not _is_localtp_decode():
+            return False
+        input_parallel = self._exchange_input(input_)
+        if not self.decode_op.try_project(input_parallel, out):
+            result = super()._project_and_reduce(input_parallel, None)
+            out.copy_(result[: out.shape[0]])
+        return True
 
     def _project_and_reduce(self, input_parallel, bias):
         self.decode_op.prepare()

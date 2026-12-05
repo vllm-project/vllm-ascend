@@ -417,7 +417,7 @@ class AscendRowParallelLinear(RowParallelLinear):
         return super().forward(input_)
 
     def try_forward_into(self, x: torch.Tensor, out: torch.Tensor) -> bool:
-        """Try to write a plain BF16 projection into a separate output buffer.
+        """Try to write a BF16 projection into a separate output buffer.
 
         Return False without writing if the caller needs the regular forward path.
         The caller selects a supported hardware path and supplies an output
@@ -426,9 +426,6 @@ class AscendRowParallelLinear(RowParallelLinear):
         if (
             type(self) is not AscendRowParallelLinear
             or type(self.quant_method) is not AscendUnquantizedLinearMethod
-            or self.custom_op is not None
-            or not self.input_is_parallel
-            or (self.reduce_results and self.tp_size > 1)
             or self.bias is not None
             or not self.return_bias
             or self.out_dtype is not None
@@ -450,6 +447,12 @@ class AscendRowParallelLinear(RowParallelLinear):
         ):
             return False
 
+        if self.custom_op is not None:
+            project = getattr(type(self.custom_op), "try_kimi_decode_into", None)
+            return project is not None and project(self.custom_op, x, out)
+
+        if not self.input_is_parallel or (self.reduce_results and self.tp_size > 1):
+            return False
         weight = self.weight
         if not (
             x.device.type == "npu"

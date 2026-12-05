@@ -2110,6 +2110,12 @@ class AscendSFAImpl(MLAAttentionImpl):
         return self._project_o_proj_full(attn_output, output)
 
     def _project_o_proj_full(self, attn_output: torch.Tensor, output: torch.Tensor) -> torch.Tensor:
+        if (
+            isinstance(self.o_proj, AscendRowParallelLinear)
+            and self.o_proj.custom_op is not None
+            and self.o_proj.try_forward_into(attn_output, output)
+        ):
+            return output
         output[...] = self.o_proj(attn_output)[0]
         return output
 
@@ -2118,6 +2124,12 @@ class AscendSFAImpl(MLAAttentionImpl):
         # different actual rows, and the graph bucket can exceed DP live rows.
         if attn_output.shape[0] < capacity:
             attn_output = nn.functional.pad(attn_output, (0, 0, 0, capacity - attn_output.shape[0]))
+        if (
+            isinstance(self.o_proj, AscendRowParallelLinear)
+            and self.o_proj.custom_op is not None
+            and self.o_proj.try_forward_into(attn_output, output)
+        ):
+            return
         output.copy_(self.o_proj(attn_output)[0][: output.shape[0]])
 
     def _forward_dummy(
