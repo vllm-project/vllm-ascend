@@ -10,6 +10,7 @@ import torch_npu
 from torch import nn
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
+from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.attention.dsa_v41 import (
     DeepseekV41CacheLayer,
@@ -17,6 +18,7 @@ from vllm_ascend.attention.dsa_v41 import (
 )
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.models.deepseek_v41.cache_config import (
+    INDEX_HEAD_DIM,
     make_folded_index_cache_spec,
     make_index_cache_spec,
     uses_a5_packed_cache,
@@ -27,6 +29,7 @@ from vllm_ascend.ops.triton.prepare_indexer_indices import (
     register_indexer_warmup,
 )
 from vllm_ascend.ops.triton.quantize_indexer_query import (
+    _FUSED_QUANTIZE_INDEXER_QUERY_AND_WEIGHTS_KERNEL,
     _QUANTIZE_INDEXER_QUERY_KERNEL,
     quantize_indexer_query,
 )
@@ -67,10 +70,12 @@ class DeepseekV41Indexer(nn.Module):
         self.width = int(config.index_head_dim)
         self.rope_width = int(config.qk_rope_head_dim)
         self.index_topk = int(config.index_topk)
-        # Declarative JIT warmup for both indexer kernels; the model runner
+        # Declarative JIT warmup for indexer kernels; the model runner
         # holds the registry window open during model construction.
         register_indexer_warmup(self.index_topk, compress_ratio, vllm_config)
         _QUANTIZE_INDEXER_QUERY_KERNEL.register_warmup(vllm_config)
+        if self.packed_cache_ops is None and self.width == INDEX_HEAD_DIM:
+            _FUSED_QUANTIZE_INDEXER_QUERY_AND_WEIGHTS_KERNEL.register_warmup(vllm_config)
         self.softmax_scale = self.width**-0.5
         self.weights_scale = self.softmax_scale * self.n_heads**-0.5
         self.wq_b = ReplicatedLinear(
@@ -228,8 +233,22 @@ class DeepseekV41Indexer(nn.Module):
     def apply_query_rope(self, query, cos, sin):
         DeviceOperator.apply_partial_rotary_inplace(query, cos, sin, start=self.width - self.rope_width, end=self.width)
 
+    def supports_fused_quant_and_weights(self, query: torch.Tensor, hidden_states: torch.Tensor) -> bool:
+        return (
+            HAS_TRITON
+            and self.packed_cache_ops is None
+            and query.device.type == "npu"
+            and query.ndim == 3
+            and query.shape[-1] == INDEX_HEAD_DIM
+            and query.shape[0] > 0
+            and hidden_states.shape[0] == query.shape[0]
+        )
+
+    def project_raw_weights(self, hidden_states):
+        return self._output(self.weights_proj, hidden_states)
+
     def project_weights(self, hidden_states):
-        return self._output(self.weights_proj, hidden_states).float() * self.weights_scale
+        return self.project_raw_weights(hidden_states).float() * self.weights_scale
 
     def quantize_query(self, query):
         if self.packed_cache_ops is not None:
