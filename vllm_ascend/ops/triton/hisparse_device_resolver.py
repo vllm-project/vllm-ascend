@@ -7,6 +7,7 @@ from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm_ascend.ops.triton.triton_utils import _resolve_triton_ascend_op
 
 TILE = 128
+_ADDRESS_TILE = 1024
 _sort = _resolve_triton_ascend_op("sort") if HAS_TRITON else None
 
 
@@ -304,8 +305,10 @@ def build_device_resolve_packets(inputs, reverse, owners, translated, outputs, g
     attention, hit_slots, miss_count, bad_count, miss_packets, plan, groups, row_owners = outputs
     rows, topk = logical.shape
     host_rows, hot_block, source_block, resident_block, null, stride, _, capacity = geometry
-    grid = (rows, triton.cdiv(topk, TILE))
-    _translate_addresses[grid](
+    # Reuse each dense page-table read across more Top-K entries. Keep the
+    # packing tile and the native miss-packet layout independent of this grid.
+    address_grid = (rows, triton.cdiv(topk, _ADDRESS_TILE))
+    _translate_addresses[address_grid](
         logical,
         requests,
         states,
@@ -318,7 +321,7 @@ def build_device_resolve_packets(inputs, reverse, owners, translated, outputs, g
         states.numel(),
         rows,
         topk,
-        TILE,
+        _ADDRESS_TILE,
         host_rows,
         source_block,
         resident_block,
@@ -328,11 +331,12 @@ def build_device_resolve_packets(inputs, reverse, owners, translated, outputs, g
         states.stride(0),
         *source.stride(),
         *resident.stride(),
-        max(TILE, triton.next_power_of_2(source.shape[1])),
-        max(TILE, triton.next_power_of_2(resident.shape[1])),
+        max(_ADDRESS_TILE, triton.next_power_of_2(source.shape[1])),
+        max(_ADDRESS_TILE, triton.next_power_of_2(resident.shape[1])),
         multibuffer=False,
     )
-    _pack_misses[grid](
+    packet_grid = (rows, triton.cdiv(topk, TILE))
+    _pack_misses[packet_grid](
         requests,
         states,
         owners,
