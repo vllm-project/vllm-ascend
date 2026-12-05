@@ -41,7 +41,8 @@ from vllm_ascend.triton_kernel_overrides import (
 # upstream syncs, and the thinking_budget entry absorbs the
 # device-function swap that used to be a manual lane (device functions
 # register as raw kernels -- swapped in directly, never wrapped).
-EXPECTED_OVERRIDE_COUNT = 23
+# MRV2 suffix decoding adds four launch adapters.
+EXPECTED_OVERRIDE_COUNT = 27
 
 
 def _resolve(key: str):

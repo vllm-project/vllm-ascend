@@ -96,6 +96,10 @@ from vllm_ascend.ops.triton.sample.thinking_budget import (
     _load_effective_token_ascend,
     _update_committed_marker_cache_kernel_ascend,
 )
+from vllm_ascend.ops.triton.spec_decode.suffix_corpus import launch_suffix_ingest
+from vllm_ascend.ops.triton.spec_decode.suffix_finalize import launch_suffix_finalize
+from vllm_ascend.ops.triton.spec_decode.suffix_local_scan import launch_suffix_local_scan
+from vllm_ascend.ops.triton.spec_decode.suffix_observe import launch_suffix_observe
 from vllm_ascend.worker.v2.sample.apply_top_k_top_p import apply_top_k_top_p
 from vllm_ascend.worker.v2.sample.bad_words import apply_bad_words
 from vllm_ascend.worker.v2.sample.gumbel import apply_temperature
@@ -183,6 +187,14 @@ TRITON_KERNEL_OVERRIDES: dict[str, Callable[..., Any]] = {
     # rejection_sampler module only from-imports it. One registration
     # covers both retired assignments.
     "vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils.rejection_sample": npu_rejection_sample,
+    # In the tested Ascend configurations, upstream local_scan and ingest fail to
+    # compile. Upstream finalize fails at runtime with shared-corpus decoding enabled.
+    "vllm.v1.worker.gpu.spec_decode.suffix.speculator._suffix_local_scan_kernel": launch_suffix_local_scan,
+    "vllm.v1.worker.gpu.spec_decode.suffix.speculator._suffix_finalize_kernel": launch_suffix_finalize,
+    "vllm.v1.worker.gpu.spec_decode.suffix.speculator._suffix_ingest_kernel": launch_suffix_ingest,
+    # Upstream observe runs correctly on Ascend. In the benchmark, bucket reduction
+    # was faster than upstream atomic adds, including the cost of clearing request markers.
+    "vllm.v1.worker.gpu.spec_decode.suffix.speculator._suffix_observe_kernel": launch_suffix_observe,
     # ---- other upstream modules --------------------------------------------
     # Defined in topk_topp_triton.py; topk_topp_sampler only from-imports
     # it. The identity sweep covers every copy site. The impl mirrors
