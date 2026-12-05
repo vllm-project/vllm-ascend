@@ -40,7 +40,8 @@ def _scatter_kv_payload_kernel(
 ):
     # One program moves one (token, head) payload: num_frags lanes of
     # _LANE_BYTES. Source bytes are contiguous; the destination breaks into
-    # num_frags fragments at frag_stride apart.
+    # num_frags fragments at frag_stride apart. num_warps=4 lets four warps
+    # cover the tile's loads/stores (head_dim bytes per program).
     pid = tl.program_id(0)
     token = pid // num_heads
     head = pid % num_heads
@@ -77,7 +78,7 @@ def _scatter_k_descale_kernel(
     pos_index_stride: tl.constexpr,
 ):
     # One program scatters one token's per-head FP32 descale row [N] into
-    # (blocks, N, Bs).
+    # (blocks, N, Bs); a single [num_heads] row fits one warp (num_warps=1).
     token = tl.program_id(0)
     head_offs = tl.arange(0, num_heads)
     block = tl.load(block_ids_ptr + token * block_index_stride).to(tl.int64)
