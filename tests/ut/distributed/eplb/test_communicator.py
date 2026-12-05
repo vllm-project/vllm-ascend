@@ -238,15 +238,73 @@ def test_the_cast_travels_from_the_quant_method_to_the_receive_buffers():
         assert communicator._destination_cast_kwargs(destination) == spec.cast_kwargs()
 
 
-def test_every_layer_must_agree_with_the_shared_receive_buffers():
-    """One buffer set serves every layer, so a layer cast differently cannot work."""
-    spec = NzCastSpec(customize_dtype=torch.float8_e4m3fn)
-    expert_buffer = [EplbExpertTensorList([MagicMock()], spec)]
-    divergent_layer = [EplbExpertTensorList([MagicMock()])]
+def test_a_layer_of_another_expert_layout_gets_its_own_receive_buffers():
+    """Only the layers sharing the first layer's expert layout can reuse its buffer.
 
-    with pytest.raises(ValueError, match="NZ cast layout has to match"):
+    A model mixing quantization formats exports views of other shapes, and a layer cast with other parameters also
+    needs its buffer to carry that cast.
+    """
+    spec = NzCastSpec(customize_dtype=torch.float8_e4m3fn)
+    packed_spec = NzCastSpec(customize_dtype=torch.bfloat16)
+    shared = [EplbExpertTensorList([torch.ones(2, 4, dtype=torch.int8) for _ in range(2)], spec)]
+    same_layout_layer = [EplbExpertTensorList([torch.ones(2, 4, dtype=torch.int8) for _ in range(2)], spec)]
+    # An int4-packed layer keeps per-channel scales and adds scale_bias views.
+    packed_layer = [
+        EplbExpertTensorList([torch.ones(2, 2, dtype=torch.int8) for _ in range(2)], packed_spec),
+        EplbExpertTensorList([torch.ones(4, 1) for _ in range(2)]),
+    ]
+
+    communicator = AscendGlooEplbCommunicator(
+        cpu_group=MagicMock(),
+        expert_buffer=shared,
+        all_expert_weights=[same_layout_layer, packed_layer],
+    )
+
+    assert communicator.expert_buffer_for_layer(0) is shared
+    packed = communicator.expert_buffer_for_layer(1)
+    assert packed is not shared
+    assert [tuple(tensor.shape) for tensor in packed[0]] == [(2, 2), (2, 2)]
+    assert packed[0].nz_cast_spec is packed_spec
+    assert communicator._destination_cast_kwargs(packed[0][1]) == packed_spec.cast_kwargs()
+
+
+def test_a_receive_buffer_whose_layout_differs_from_layer_zero_is_rejected():
+    """Binding a mismatched buffer blindly would move layer 0 through a wrong schema."""
+    packed_layer = [
+        EplbExpertTensorList([torch.ones(2, 2, dtype=torch.int8) for _ in range(2)]),
+        EplbExpertTensorList([torch.ones(4, 1) for _ in range(2)]),
+    ]
+    mismatched_buffer = [EplbExpertTensorList([torch.ones(2, 4, dtype=torch.int8) for _ in range(2)])]
+    with pytest.raises(ValueError, match="must match the first MoE layer"):
         AscendGlooEplbCommunicator(
             cpu_group=MagicMock(),
-            expert_buffer=expert_buffer,
-            all_expert_weights=[divergent_layer],
+            expert_buffer=mismatched_buffer,
+            all_expert_weights=[packed_layer],
         )
+
+
+def test_an_empty_receive_buffer_with_registered_layers_is_rejected():
+    """An empty buffer must fail at registration, not after flattening hides it."""
+    layer = [EplbExpertTensorList([torch.ones(2, 4, dtype=torch.int8) for _ in range(2)])]
+    with pytest.raises(ValueError, match="must be non-empty"):
+        AscendGlooEplbCommunicator(
+            cpu_group=MagicMock(),
+            expert_buffer=[],
+            all_expert_weights=[layer],
+        )
+
+
+def test_layers_whose_views_only_differ_in_stride_get_their_own_buffer():
+    """Strides and NPU storage format are layout identity: transposed views must not share."""
+    shared = [EplbExpertTensorList([torch.ones(2, 4, dtype=torch.int8) for _ in range(2)])]
+    same_layout_layer = [EplbExpertTensorList([torch.ones(2, 4, dtype=torch.int8) for _ in range(2)])]
+    transposed_layer = [EplbExpertTensorList([torch.ones(4, 2, dtype=torch.int8).t() for _ in range(2)])]
+
+    communicator = AscendGlooEplbCommunicator(
+        cpu_group=MagicMock(),
+        expert_buffer=shared,
+        all_expert_weights=[same_layout_layer, transposed_layer],
+    )
+
+    assert communicator.expert_buffer_for_layer(0) is shared
+    assert communicator.expert_buffer_for_layer(1) is not shared
