@@ -84,6 +84,16 @@ class UpdatableGraph(torch.npu.NPUGraph):
         self.capture_resources: dict[Hashable, Any] = {}
         self.capture_token: Token[UpdatableGraph | None] | None = None
 
+    def replay(self) -> None:
+        """Bring graph replay into the ``vllm_ascend`` namespace for hooks.
+
+        Without this override the symbol resolves to the upstream
+        ``torch.npu.NPUGraph`` definition, which the ms_service_metric
+        provider cannot hook (owned_symbol_prefixes only covers
+        ``vllm_ascend.``). Pure passthrough: behavior is unchanged.
+        """
+        super().replay()
+
     def capture_begin(self, pool=None, capture_error_mode: str = "global") -> None:
         super().capture_begin(pool=pool, capture_error_mode=capture_error_mode)
         assert self.capture_token is None
