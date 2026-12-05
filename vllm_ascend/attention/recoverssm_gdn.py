@@ -128,13 +128,39 @@ class GDNRecoverSSMCommitPlan:
     final_state_indices: torch.Tensor
     boundary_state_indices: torch.Tensor
     boundary_recovery_lens: torch.Tensor
-    storage: torch.Tensor = field(repr=False)
 
     @classmethod
     def allocate(cls, max_num_reqs: int, device: torch.device) -> "GDNRecoverSSMCommitPlan":
-        # Rows: accepted, ordinary/boundary lengths, final/boundary pages, boundary prefix.
+        # Allocate one reusable contiguous buffer for six per-request plan
+        # arrays: commit length, non-boundary/boundary commit lengths, final and
+        # boundary state indices, and boundary recovery length. The row slices
+        # below are views sharing this allocation. The plan kernel overwrites
+        # every row in [:batch] before use, so uninitialized capacity beyond the
+        # current batch is safe and avoids an unnecessary device-side fill.
+        #
+        #                                        request 0   request 1   request 2   request 3
+        #                                      ┌───────────┬───────────┬───────────┬───────────┐
+        # storage[0] commit_lens               │           │           │           │           │
+        #                                      ├───────────┼───────────┼───────────┼───────────┤
+        # storage[1] state_commit_lens         │           │           │           │           │
+        #                                      ├───────────┼───────────┼───────────┼───────────┤
+        # storage[2] boundary_commit_lens      │           │           │           │           │
+        #                                      ├───────────┼───────────┼───────────┼───────────┤
+        # storage[3] final_state_indices       │           │           │           │           │
+        #                                      ├───────────┼───────────┼───────────┼───────────┤
+        # storage[4] boundary_state_indices    │           │           │           │           │
+        #                                      ├───────────┼───────────┼───────────┼───────────┤
+        # storage[5] boundary_recovery_lens    │           │           │           │           │
+        #                                      └───────────┴───────────┴───────────┴───────────┘
         storage = torch.empty((6, max_num_reqs), dtype=torch.int32, device=device)
-        return cls(*storage.unbind(0), storage=storage)
+        return cls(
+            commit_lens=storage[0],
+            state_commit_lens=storage[1],
+            boundary_commit_lens=storage[2],
+            final_state_indices=storage[3],
+            boundary_state_indices=storage[4],
+            boundary_recovery_lens=storage[5],
+        )
 
     @property
     def capacity(self) -> int:
