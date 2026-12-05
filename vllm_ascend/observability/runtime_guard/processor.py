@@ -612,16 +612,20 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
             num_reqs = len(req_ids)
             if num_reqs == 0:
                 return
-            cu = getattr(input_batch, "cu_num_logits_np", None)
-            if cu is None:
-                cu = getattr(input_batch, "cu_num_logits", None)
-            try:
-                if hasattr(cu, "detach"):  # device tensor: snapshot to host
-                    cu = cu[: num_reqs + 1].detach().cpu().tolist()
-                else:
-                    cu = list(cu[: num_reqs + 1]) if cu is not None else None
-            except Exception:
-                cu = None
+            # ``Any`` annotation: getattr with a None default yields
+            # ``Any | None`` under mypy, and indexing that union errors.
+            raw_cu: Any = getattr(input_batch, "cu_num_logits_np", None)
+            if raw_cu is None:
+                raw_cu = getattr(input_batch, "cu_num_logits", None)
+            cu: list[int] | None = None
+            if raw_cu is not None:
+                try:
+                    if hasattr(raw_cu, "detach"):  # device tensor: snapshot to host
+                        cu = [int(x) for x in raw_cu[: num_reqs + 1].detach().cpu().tolist()]
+                    else:
+                        cu = [int(x) for x in list(raw_cu[: num_reqs + 1])]
+                except Exception:
+                    cu = None
             if cu is None or len(cu) != num_reqs + 1:
                 logger.warning_once(
                     "[runtime_guard] draft gate skipped: unusable cu_num_logits boundaries (never guessed)",
