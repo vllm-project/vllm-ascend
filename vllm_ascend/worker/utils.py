@@ -19,6 +19,7 @@ from vllm_ascend.core.kv_cache_compat import (
     EncoderOnlyAttentionSpec,
     UniformTypeKVCacheSpecs,
 )
+from vllm_ascend.models.deepseek_v41.cache_config import MAX_MAIN_BLOCK_SIZE, is_split_main_spec
 from vllm_ascend.utils import vllm_version_is
 
 
@@ -203,6 +204,9 @@ def prepare_ascend_kernel_block_sizes(
             kernel_block_sizes.append(manager_block_size)
             continue
         kernel_block_size = next(shared_block_sizes)
+        if is_split_main_spec(spec):
+            kernel_block_sizes.append(MAX_MAIN_BLOCK_SIZE)
+            continue
         strides = _group_tensor_strides(kv_cache_config, group.layer_names)
         block_outermost_packed = any(0 < layer_stride < block_stride for layer_stride, block_stride in strides)
         aliases_layers = any(layer_stride == 0 and block_stride > 0 for layer_stride, block_stride in strides)
