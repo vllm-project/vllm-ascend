@@ -28,7 +28,9 @@ from vllm_ascend.models.deepseek_v41.input_projections import (
     scan_projection_kernels,
 )
 from vllm_ascend.models.deepseek_v41.mixed_quant_attention import _resolve_window_indices
-from vllm_ascend.utils import is_pd_decode_recompute_scheduler_enabled
+from vllm_ascend.quantization.method_adapters import AscendLinearMethod
+from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DSDynamicLinearMethod
+from vllm_ascend.utils import ASCEND_QUANTIZATION_METHOD, is_pd_decode_recompute_scheduler_enabled
 
 _WO_CUBE_CORES = 32
 _WO_GROUPS = 8
@@ -92,6 +94,17 @@ def prepare_wo_weight(layer, block_size: int) -> None:
     scale = scale.contiguous().view(torch.int16).transpose(-1, -2).contiguous().transpose(-1, -2)
     layer.weight.data = weight
     layer.weight_scale.data = scale
+
+
+class _FlashMLAWoLinearMethod(AscendLinearMethod):
+    """Prepare the checkpoint layout for FlashMLA's fused Wo projection."""
+
+    def __init__(self, scheme: AscendW8A8MXFP8DSDynamicLinearMethod) -> None:
+        super().__init__(scheme)
+        self.block_size = scheme.group_size if scheme.quant_method == ASCEND_QUANTIZATION_METHOD else scheme.block_size
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        prepare_wo_weight(layer, self.block_size)
 
 
 def project_wo(projector, values: torch.Tensor, scale: torch.Tensor, out: torch.Tensor) -> None:
@@ -374,8 +387,14 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
         ):
             raise ValueError("DeepSeek V4.1 FlashMLA requires the eight-group MXFP8 WoA projection")
         if is_pd_decode_recompute_scheduler_enabled(vllm_config):
-            projector.wo_a._flashmla_fused_wo = True
-            projector.wo_b._flashmla_fused_wo = True
+            for layer in (projector.wo_a, projector.wo_b):
+                method = layer.quant_method
+                if not isinstance(method, AscendLinearMethod) or not isinstance(
+                    method.quant_method, AscendW8A8MXFP8DSDynamicLinearMethod
+                ):
+                    raise ValueError("FlashMLA fused Wo requires a DeepSeek MXFP8 linear method")
+                layer.quant_method = _FlashMLAWoLinearMethod(method.quant_method)
+                layer._flashmla_fused_wo = True
 
     def _rotate_query(self, attn, query, cos, sin):
         # The native kernel applies Q RoPE. The indexer's own Q RoPE stays in

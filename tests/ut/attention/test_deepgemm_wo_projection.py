@@ -11,6 +11,8 @@ from torch import nn
 
 from vllm_ascend.attention import dsa_v41_flashmla as wo
 from vllm_ascend.models.deepseek_v41.input_projections import scan_projection_kernels
+from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DSDynamicLinearMethod
+from vllm_ascend.utils import ASCEND_QUANTIZATION_METHOD
 
 
 def test_wo_build_and_lookup_use_the_same_single_tile_keys(monkeypatch):
@@ -55,10 +57,15 @@ def test_fused_wo_keeps_one_weight_storage(name, rows, cols, shape, scale_stride
         weight=nn.Parameter(torch.empty((rows, cols), dtype=torch.float8_e4m3fn), requires_grad=False),
         weight_scale=nn.Parameter(torch.full((scale_rows, cols // block_size), 2.0), requires_grad=False),
     )
+    scheme = object.__new__(AscendW8A8MXFP8DSDynamicLinearMethod)
+    scheme.group_size = 32
+    scheme.block_size = block_size
+    scheme.quant_method = ASCEND_QUANTIZATION_METHOD if rowwise else None
+    method = wo._FlashMLAWoLinearMethod(scheme)
     weight_ptr = layer.weight.data_ptr()
-    wo.prepare_wo_weight(layer, block_size)
+    method.process_weights_after_loading(layer)
     scale_ptr = layer.weight_scale.data_ptr()
-    wo.prepare_wo_weight(layer, block_size)
+    method.process_weights_after_loading(layer)
 
     assert layer.weight.shape == shape
     assert layer.weight.data_ptr() == weight_ptr

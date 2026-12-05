@@ -14,6 +14,8 @@ from vllm_ascend import utils
 from vllm_ascend.attention import dsa_v41, dsa_v41_flashmla
 from vllm_ascend.attention.context_parallel import dsa_v41_cp
 from vllm_ascend.models.deepseek_v41 import cache_config, input_projections, model
+from vllm_ascend.quantization.method_adapters import AscendLinearMethod
+from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DSDynamicLinearMethod
 from vllm_ascend.third_party import deepgemm
 
 
@@ -158,17 +160,24 @@ def test_flashmla_configures_single_wo_layout_only_on_recompute_decode(monkeypat
         "get_ascend_config",
         lambda: SimpleNamespace(scheduler_config=SimpleNamespace(recompute_scheduler_enable=recompute)),
     )
+    scheme = object.__new__(AscendW8A8MXFP8DSDynamicLinearMethod)
+    scheme.quant_method = None
+    scheme.block_size = 32
+    wo_a_method = AscendLinearMethod(scheme)
+    wo_b_method = AscendLinearMethod(scheme)
     projector = SimpleNamespace(
         support_fp8_attention=True,
-        wo_a=SimpleNamespace(weight_scale=object()),
-        wo_b=SimpleNamespace(),
+        wo_a=SimpleNamespace(weight_scale=object(), quant_method=wo_a_method),
+        wo_b=SimpleNamespace(quant_method=wo_b_method),
         n_local_groups=8,
     )
 
     dsa_v41_flashmla.AscendDSAV41FlashMLAImpl.configure_output_projection(projector, config)
 
-    assert getattr(projector.wo_a, "_flashmla_fused_wo", False) is fused
-    assert getattr(projector.wo_b, "_flashmla_fused_wo", False) is fused
+    for layer, original in ((projector.wo_a, wo_a_method), (projector.wo_b, wo_b_method)):
+        assert getattr(layer, "_flashmla_fused_wo", False) is fused
+        assert (layer.quant_method is not original) is fused
+        assert layer.quant_method.quant_method is original.quant_method
 
 
 @pytest.mark.parametrize(("fused", "num_prefills"), [(True, 0), (True, 1), (False, 0), (False, 1)])
