@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -180,9 +181,9 @@ def test_flashmla_prefill_batches_indices_and_reuses_long_kv(monkeypatch):
             num_reqs=3,
             query_start_loc_cpu=torch.tensor([0, 2, 2, 3]),
             seq_lens_cpu=torch.tensor([7, 3, 9]),
-            block_table=torch.tensor([[0], [1], [2]]),
+            block_table=torch.tensor([[3, 1, 0], [0, 0, 0], [3, 2, 0]]),
         ),
-        attention=SimpleNamespace(compress_ratio=2, block_table=torch.tensor([[0], [1], [2]])),
+        attention=SimpleNamespace(compress_ratio=2, block_table=torch.tensor([[2, 0], [0, 0], [1, 3]])),
     )
     swa_indices = torch.tensor([[2, 6], [3, -1], [5, 9]])
     monkeypatch.setattr(dsa_v41_flashmla, "_resolve_window_indices", lambda *_: (swa_indices, None))
@@ -190,19 +191,23 @@ def test_flashmla_prefill_batches_indices_and_reuses_long_kv(monkeypatch):
     gathers = []
     launches = []
 
-    def gather(cache, pages, first, end, out, workspace):
-        gathers.append((cache is long_cache, int(pages[0])))
-        out.fill_(10 if cache is long_cache else 20)
+    def gather(cache, segments, out):
+        gathers.append((cache is long_cache, segments))
+        for _, first, end, start in segments.tolist():
+            out[start : start + end - first].fill_(10 if cache is long_cache else 20)
 
     def fused(kernel, _, query, pos, **kwargs):
         assert kernel is impl.flashmla.prefill and query is q and pos is positions
         assert kwargs["kv"].shape == (16, 1, 1)
+        assert kwargs["kv"].flatten().tolist() == [20] * 5 + [10] * 3 + [20] * 4 + [10] * 4
         indices = kwargs["indices"][:, 0, :4]
         assert indices.tolist() == [[0, 4, 5, -1], [1, -1, 7, -1], [8, -1, 15, -1]]
         launches.append(1)
         return q, None
 
-    monkeypatch.setattr(dsa_v41_flashmla, "_gather_range", gather)
+    monkeypatch.setitem(
+        sys.modules, "vllm_ascend.models.deepseek_v41.flashmla_kv.cache", SimpleNamespace(gather=gather)
+    )
     impl._call_fused = fused
     projector = SimpleNamespace(_wo_a_bmm=lambda values, _: values, wo_b=lambda values: values)
     output = q.new_empty((3, 1))
@@ -211,14 +216,22 @@ def test_flashmla_prefill_batches_indices_and_reuses_long_kv(monkeypatch):
     def call():
         impl._prefill(attn, q, positions, metadata, swa_cache, long_cache, selected, None, projector, output)
 
-    all_gathers = [(False, 0), (True, 0), (False, 2), (True, 2)]
+    swa_gather = (False, [[3, 2, 4, 0], [1, 0, 3, 2], [2, 1, 4, 8], [0, 0, 1, 11]])
+    long_gather = (True, [[2, 0, 2, 5], [0, 0, 1, 7], [1, 0, 2, 12], [3, 0, 2, 14]])
+
+    def descriptors():
+        return [(is_long, segments.tolist()) for is_long, segments in gathers]
+
     call()
-    assert gathers == all_gathers and len(launches) == 1
+    assert descriptors() == [swa_gather, long_gather] and len(launches) == 1
+    swa_segments = gathers[0][1]
     gathers.clear()
     impl.role.is_kv_source = False
     call()
-    assert gathers == [(False, 0), (False, 2)] and len(launches) == 2
+    assert descriptors() == [swa_gather] and len(launches) == 2
+    assert gathers[0][1] is swa_segments
     gathers.clear()
     state.reset()
     call()
-    assert gathers == all_gathers and len(launches) == 3
+    assert descriptors() == [swa_gather, long_gather] and len(launches) == 3
+    assert gathers[0][1] is not swa_segments

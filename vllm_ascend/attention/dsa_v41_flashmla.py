@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """Own the complete native FlashMLA attention forward for Ascend 950."""
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from vllm.config import CUDAGraphMode
@@ -112,19 +113,30 @@ def _logical_indices(indices, lengths):
     return indices
 
 
-def _gather_range(cache, pages, first, end, output, workspace):
+def _gather_ranges(cache, pages, ranges, output, workspace):
     from vllm_ascend.models.deepseek_v41.flashmla_kv.cache import gather
 
-    if end <= first:
+    if not ranges:
         return
     page_rows = cache.shape[1]
-    key = (pages.data_ptr(), pages.shape, pages.stride(), page_rows, first, end)
+    key = (pages.data_ptr(), pages.shape, pages.stride(), page_rows, tuple(ranges))
     if key not in workspace:
-        start_page, end_page = first // page_rows, triton.cdiv(end, page_rows)
-        offsets = torch.arange(start_page, end_page, device=pages.device, dtype=torch.int32) * page_rows
-        left = (first - offsets).clamp_min(0)
-        right = (end - offsets).clamp_max(page_rows)
-        segments = torch.stack((pages[start_page:end_page].to(torch.int32), left, right, offsets + left - first), 1)
+        # Each page segment writes directly to its request's rows in the batch buffer.
+        page_ranges = [(first // page_rows, triton.cdiv(end, page_rows)) for _, first, end, _ in ranges]
+        descriptors = np.empty((sum(stop - start for start, stop in page_ranges), 4), dtype=np.int32)
+        cursor = 0
+        for (req, first, end, base), (start, stop) in zip(ranges, page_ranges):
+            block_ids = np.arange(start, stop, dtype=np.int32)
+            offsets = block_ids * page_rows
+            chunk = descriptors[cursor : cursor + len(block_ids)]
+            chunk[:, 0] = req * pages.shape[1] + block_ids
+            chunk[:, 1] = np.maximum(0, first - offsets)
+            chunk[:, 2] = np.minimum(page_rows, end - offsets)
+            chunk[:, 3] = base + np.maximum(first, offsets) - first
+            cursor += len(block_ids)
+        segments = torch.from_numpy(descriptors).to(pages.device, non_blocking=True)
+        physical = pages.reshape(-1).index_select(0, segments[:, 0].contiguous())
+        segments[:, 0].copy_(physical)
         workspace[key] = (pages, segments)
     else:
         segments = workspace[key][1]
@@ -340,26 +352,22 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
 
         base = 0
         parts = []
+        swa_ranges, long_ranges = [], []
         for req, start, stop, first, end, long_rows in geometry:
             long_base = base + end - first
             next_base = long_base + long_rows
-            _gather_range(
-                swa_cache, swa.block_table[req], first, end, gathered[base:long_base], shared.flashmla_prefill_segments
-            )
+            swa_ranges.append((req, first, end, base))
             indices = _rebase(swa_indices[start:stop], first, end, base)
             if long_indices is not None:
-                if not reuse_long:
-                    _gather_range(
-                        long_cache,
-                        long_table[req],
-                        0,
-                        long_rows,
-                        gathered[long_base:next_base],
-                        shared.flashmla_prefill_segments,
-                    )
+                if long_rows and not reuse_long:
+                    long_ranges.append((req, 0, long_rows, long_base))
                 indices = torch.cat((indices, _rebase(long_indices[start:stop], 0, long_rows, long_base)), dim=-1)
             parts.append(indices)
             base = next_base
+        workspace = shared.flashmla_prefill_segments
+        _gather_ranges(swa_cache, swa.block_table, swa_ranges, gathered, workspace)
+        if long_ranges:
+            _gather_ranges(long_cache, long_table, long_ranges, gathered, workspace)
         if key is not None:
             shared.flashmla_prefill_kv = (key, gathered, long_cache, long_table)
         indices = torch.cat(parts)
