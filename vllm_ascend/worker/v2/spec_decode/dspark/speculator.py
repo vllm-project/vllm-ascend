@@ -20,9 +20,10 @@ from typing import Any, cast
 
 import numpy as np
 import torch
+import torch.distributed as dist
 from vllm.config import VllmConfig, get_layers_from_vllm_config, set_current_vllm_config
 from vllm.config.compilation import CUDAGraphMode
-from vllm.distributed import get_dcp_group
+from vllm.distributed import get_dcp_group, get_tp_group
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
@@ -72,6 +73,30 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
     def supports_batch_sharded_draft_logits(self) -> bool:
         # NPU draft-logits kernels index the cache by request state.
         return False
+
+    def _sample_logits(
+        self,
+        logits: torch.Tensor,
+        idx_map: torch.Tensor,
+        sample_pos: torch.Tensor,
+        step: int,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Broadcast rank-0 sampled drafts when replicated across TP > 1.
+
+        Under replicated sequential drafting, floating-point reduction-order
+        differences across TP ranks can cause different ranks to sample
+        different draft tokens at step ``i``, feeding divergent ``prev`` tokens
+        into step ``i + 1`` and corrupting ``VocabParallelEmbedding`` on the
+        next verification step.
+        """
+        sampled = super()._sample_logits(logits, idx_map, sample_pos, step, bias)
+        if getattr(self, "_sharded_sequential_comm", None) is None and sampled.numel() > 0:
+            tp_group = get_tp_group()
+            if tp_group.world_size > 1 and getattr(tp_group, "device_group", None) is not None:
+                sampled = sampled.contiguous()
+                dist.broadcast(sampled, src=tp_group.ranks[0], group=tp_group.device_group)
+        return sampled
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         vllm_config = build_dspark_draft_config(vllm_config)
