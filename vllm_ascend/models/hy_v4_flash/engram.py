@@ -580,11 +580,7 @@ class FlashEmbedding(nn.Module):
             leaf = "scale"
         else:
             expected = (self.num_embeddings, self.dim) if is_weight else (self.num_embeddings,)
-            dtypes = (
-                (torch.bfloat16, torch.float8_e4m3fn, torch.int8)
-                if is_weight
-                else (torch.bfloat16,)
-            )
+            dtypes = (torch.bfloat16, torch.float8_e4m3fn, torch.int8) if is_weight else (torch.bfloat16,)
             storage_dtype = torch.uint8 if value.dtype == torch.float8_e4m3fn else value.dtype
             leaf = "weight" if is_weight else "weight_scale_inv"
         if tuple(value.shape) != expected or value.dtype not in dtypes:
@@ -632,6 +628,28 @@ class FlashEmbedding(nn.Module):
         return (codes * scales).flatten(-2)
 
     def _prefetch_int8(self, hashes):
+        if self.map_host_weight:
+            from vllm_ascend.models.deepseek_v41.engram.npu import HostUvaBuffer, SharedUvaBuffer
+            from vllm_ascend.ops.triton.engram_lookup import try_gather_flash_engram_int8_rows
+
+            weight = self._host_buffers.get("weight")
+            scale = self._host_buffers.get("scale")
+            mapped_types = (HostUvaBuffer, SharedUvaBuffer)
+            if isinstance(weight, mapped_types) and isinstance(scale, mapped_types):
+                rows = try_gather_flash_engram_int8_rows(
+                    hashes,
+                    weight.ptrs,
+                    scale.ptrs,
+                    self.head_start,
+                    self.head_end,
+                    self.vocab_start,
+                    self.vocab_end,
+                    codes=weight.tensor,
+                    scales=scale.tensor,
+                )
+                if rows is not None:
+                    logger.info_once("HYV4 Flash Engram uses mapped NPU INT8 groupwise lookup.")
+                    return rows
         local_hashes = hashes[:, self.head_start : self.head_end]
         rows, flat_local = self.gather_rows(hashes)
         rows = self._dequant_int8(rows, flat_local)
@@ -640,6 +658,9 @@ class FlashEmbedding(nn.Module):
         return rows.to(hashes.device)
 
     def prefetch_rows(self, hashes):
+        if self.int8:
+            return self._prefetch_int8(hashes)
+
         from vllm_ascend.models.deepseek_v41.engram.npu import CHUNK_ROWS, HostUvaBuffer, SharedUvaBuffer
         from vllm_ascend.ops.triton.engram_lookup import gather_flash_engram_rows
 

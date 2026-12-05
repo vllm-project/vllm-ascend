@@ -22,6 +22,7 @@ class FlashAttentionMetadata:
     decode_seq_lens: torch.Tensor | None = None
     prefill_reqs: tuple[bool, ...] = ()
     query_start_loc_device: torch.Tensor | None = None
+    expanded_window_plan: tuple | None = None
 
 
 def get_flash_attention_metadata(layer_name: str | None = None) -> FlashAttentionMetadata | None:

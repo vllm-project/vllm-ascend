@@ -256,11 +256,23 @@ class FlashIndexPool(nn.Module):
             return self.fp8_encoder(vectors)
         return indexpool_ops.indexpool_fp8(vectors)
 
-    def encode_queries(
-        self, hidden, q_c, positions, *, full_graph=False, shared_positions=None, output_dtype=torch.float32
-    ):
+    def project_queries(self, hidden, q_c):
         query = self.query_projection(q_c)[0].reshape(-1, self.num_heads, INDEX_DIM)
         weight = self.head_weight_projection(hidden)[0].float() * (self.num_heads * INDEX_DIM) ** -0.5
+        return query, weight
+
+    def encode_queries(
+        self,
+        hidden,
+        q_c,
+        positions,
+        *,
+        full_graph=False,
+        shared_positions=None,
+        output_dtype=torch.float32,
+        projected=None,
+    ):
+        query, weight = self.project_queries(hidden, q_c) if projected is None else projected
         rotated = self.rotate(
             query, positions, shared_positions=shared_positions, eager_prefill=shared_positions is not None
         )
@@ -395,6 +407,7 @@ def merge_group_rows(groups, sentinel, offsets, tail, ratio, *, consume_groups=F
 
 
 BATCH_ROWS = 4096
+C8_BATCH_ROWS = 8192
 SCORE_ROWS = 64
 WIDE_SCORE_ROWS = 512
 
@@ -532,6 +545,70 @@ def select_many(query, weights, pool_bf16, first_visible, *, tail, tp_shard=Fals
     # Each legal ID is smaller than its chunk's used_k, hence also smaller than the last used_k.
     group_ids = chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=0)
     return merge_group_rows(group_ids, used_k, offsets, tail, RATIO, consume_groups=True)
+
+
+def pack_c8_li_rows(rows):
+    """Recover E4M3 payload and per-row power-of-two scales from the HY4 IndexPool rows."""
+    maxima = rows.abs().amax(dim=-1).float().clamp_min(indexpool_ops._MIN_AMAX)
+    scales = torch.exp2(torch.ceil(torch.log2(maxima / indexpool_ops.FP8_MAX)))
+    encoded = (rows.float() / scales.unsqueeze(-1)).to(torch.float8_e4m3fn)
+    return encoded, scales
+
+
+@lru_cache(maxsize=2048)
+def c8_li_metadata(device, stream_handle, rows, used_k, residual):
+    from cann_ops_transformer.ops import quant_lightning_indexer_metadata
+
+    lens = torch.full((1,), used_k, dtype=torch.int32, device=device)
+    remainder = torch.full_like(lens, residual)
+    plan = quant_lightning_indexer_metadata(
+        HEADS,
+        1,
+        INDEX_DIM,
+        BUDGET,
+        1,
+        seqused_k=lens,
+        cmp_residual_k=remainder,
+        batch_size=1,
+        max_seqlen_q=rows,
+        max_seqlen_k=used_k,
+        layout_q=LAYOUT,
+        layout_k=LAYOUT,
+        mask_mode=3,
+        cmp_ratio=RATIO,
+    )
+    return lens, remainder, plan
+
+
+def select_many_c8(query, weights, packed_pool, first_visible, *, tail):
+    from cann_ops_transformer.ops import quant_lightning_indexer
+
+    rows = query.shape[0]
+    visible = first_visible + rows - 16
+    used_k, residual = divmod(visible - 1, RATIO)
+    stream = torch.npu.current_stream(query.device)
+    lens, remainder, plan = c8_li_metadata(query.device, stream.npu_stream, rows, used_k, residual)
+    query_c8, query_scales = pack_c8_li_rows(query.to(torch.bfloat16))
+    pool_c8, pool_scales = packed_pool
+    groups, _ = quant_lightning_indexer(
+        query_c8.unsqueeze(0),
+        pool_c8[:used_k].view(1, used_k, 1, INDEX_DIM),
+        weights.contiguous().unsqueeze(0),
+        query_scales.unsqueeze(0),
+        pool_scales[:used_k].view(1, used_k, 1),
+        BUDGET,
+        1,
+        seqused_k=lens,
+        cmp_residual_k=remainder,
+        metadata=plan,
+        max_seqlen_q=rows,
+        layout_q=LAYOUT,
+        layout_k=LAYOUT,
+        mask_mode=3,
+        cmp_ratio=RATIO,
+    )
+    offsets = offsets_for_stream(query.device, stream.npu_stream)
+    return merge_group_rows(groups.view(rows, BUDGET), used_k, offsets, tail, RATIO, consume_groups=True)
 
 
 def select(query, weights, pool_bf16, visible_len, *, tail):

@@ -329,11 +329,81 @@ def _should_reuse_mapped_rows(saved_reads, plans, min_saved_reads, PLAN_BLOCK: t
 
 
 @triton.jit
+def _read_groupwise_int8_row(
+    weight,
+    scale,
+    index,
+    vocab_start,
+    vocab_end,
+    first_column,
+    WIDTH: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    COLS: tl.constexpr,
+):
+    index = index.to(tl.int64)
+    owned = (index >= vocab_start) & (index < vocab_end)
+    local = tl.where(owned, index - vocab_start, 0)
+    columns = first_column + tl.arange(0, COLS)
+    mask = owned & (columns < WIDTH)
+    code = tl.load(weight + local * WIDTH + columns, mask, other=0).to(tl.float32)
+    groups: tl.constexpr = WIDTH // GROUP_SIZE
+    if COLS % GROUP_SIZE == 0:
+        # Read each contiguous scale once; broadcast its value only after the UVA load.
+        group_tile: tl.constexpr = COLS // GROUP_SIZE
+        group = first_column // GROUP_SIZE + tl.arange(0, group_tile)
+        values = tl.load(scale + local * groups + group, owned & (group < groups), other=0)
+        group_scale = tl.reshape(tl.broadcast_to(values[:, None], (group_tile, GROUP_SIZE)), (COLS,))
+    else:
+        group_scale = tl.load(scale + local * groups + columns // GROUP_SIZE, mask, other=0)
+    return code * group_scale
+
+
+@triton.jit
+def _read_batched_int8_rows(
+    hashes,
+    weight_ptrs,
+    scale_ptrs,
+    output,
+    vocab_start,
+    vocab_end,
+    count,
+    HASH_ROW_STRIDE: tl.constexpr,
+    HASH_HEAD_STRIDE: tl.constexpr,
+    HEAD_START: tl.constexpr,
+    HEADS: tl.constexpr,
+    WIDTH: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    COLS: tl.constexpr,
+    CORES: tl.constexpr,
+    ROWS: tl.constexpr,
+):
+    # Both UVA buffers are contiguous allocations; their first chunk is the table base.
+    weight = tl.load(weight_ptrs).to(tl.pointer_type(tl.int8))
+    scale = tl.load(scale_ptrs).to(tl.pointer_type(tl.float32))
+    col = tl.arange(0, COLS)
+    valid_col = col < WIDTH
+    tiles = tl.cdiv(count, ROWS)
+    span = tl.cdiv(tiles, CORES)
+    first_tile = tl.program_id(0) * span
+    for tile in range(first_tile, tl.minimum(first_tile + span, tiles)):
+        for lane in tl.static_range(ROWS):
+            row = tile * ROWS + lane
+            token = row // HEADS
+            head = HEAD_START + row % HEADS
+            index = tl.load(hashes + token * HASH_ROW_STRIDE + head * HASH_HEAD_STRIDE, row < count, other=-1).to(
+                tl.int64
+            )
+            values = _read_groupwise_int8_row(weight, scale, index, vocab_start, vocab_end, 0, WIDTH, GROUP_SIZE, COLS)
+            tl.store(output + row * WIDTH + col, values, (row < count) & valid_col)
+
+
+@triton.jit
 def _read_adaptive_mapped_rows(
     hashes,
     representatives,
     saved_reads,
     weight_ptrs,
+    scale_ptrs,
     output,
     vocab_start,
     vocab_end,
@@ -350,9 +420,14 @@ def _read_adaptive_mapped_rows(
     CORES: tl.constexpr,
     ROWS_PER_TILE: tl.constexpr,
     PLAN_BLOCK: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
 ):
     if _should_reuse_mapped_rows(saved_reads, plans, min_saved_reads, PLAN_BLOCK):
-        weight = tl.load(weight_ptrs).to(tl.pointer_type(tl.bfloat16))
+        if GROUP_SIZE > 0:
+            weight = tl.load(weight_ptrs).to(tl.pointer_type(tl.int8))
+            scale = tl.load(scale_ptrs).to(tl.pointer_type(tl.float32))
+        else:
+            weight = tl.load(weight_ptrs).to(tl.pointer_type(tl.bfloat16))
         columns = tl.arange(0, REUSE_COLS)
         span = tl.cdiv(tokens, CORES)
         start = tl.program_id(0) * span
@@ -364,18 +439,50 @@ def _read_adaptive_mapped_rows(
                         head = first_head + head_offset
                         if head < HEADS:
                             hash_id = tl.load(hashes + token * HASH_STRIDE + HEAD_START + head)
-                            local = tl.minimum(
-                                tl.maximum(hash_id.to(tl.int64) - vocab_start, 0), vocab_end - vocab_start - 1
-                            )
                             for first_column in range(0, WIDTH, REUSE_COLS):
                                 column = first_column + columns
-                                values = tl.load(
-                                    weight + local * WIDTH + column,
-                                    (hash_id >= 0) & (column < WIDTH),
-                                    other=0,
-                                )
+                                if GROUP_SIZE > 0:
+                                    values = _read_groupwise_int8_row(
+                                        weight,
+                                        scale,
+                                        hash_id,
+                                        vocab_start,
+                                        vocab_end,
+                                        first_column,
+                                        WIDTH,
+                                        GROUP_SIZE,
+                                        REUSE_COLS,
+                                    )
+                                else:
+                                    local = tl.minimum(
+                                        tl.maximum(hash_id.to(tl.int64) - vocab_start, 0), vocab_end - vocab_start - 1
+                                    )
+                                    values = tl.load(
+                                        weight + local * WIDTH + column,
+                                        (hash_id >= 0) & (column < WIDTH),
+                                        other=0,
+                                    )
                                 offset = (token * HEADS + head) * WIDTH + column
                                 tl.store(output + offset, values, column < WIDTH)
+    elif GROUP_SIZE > 0:
+        _read_batched_int8_rows(
+            hashes,
+            weight_ptrs,
+            scale_ptrs,
+            output,
+            vocab_start,
+            vocab_end,
+            tokens * HEADS,
+            HASH_STRIDE,
+            1,
+            HEAD_START,
+            HEADS,
+            WIDTH,
+            GROUP_SIZE,
+            DIRECT_COLS,
+            CORES,
+            ROWS_PER_TILE,
+        )
     else:
         _read_batched_bf16_rows(
             hashes,
@@ -465,6 +572,8 @@ def _gather_adaptive_mapped_rows(
     cores,
     rows_per_tile,
     vector_cores,
+    scale_ptrs=None,
+    group_size=0,
 ):
     tokens, local_heads, width = output.shape
     representatives, saved_reads = _plan_adaptive_mapped_rows(hashes, head_start, head_end)
@@ -476,6 +585,7 @@ def _gather_adaptive_mapped_rows(
         representatives,
         saved_reads,
         weight_ptrs,
+        weight_ptrs if scale_ptrs is None else scale_ptrs,
         output,
         vocab_start,
         vocab_end,
@@ -492,6 +602,7 @@ def _gather_adaptive_mapped_rows(
         cores,
         rows_per_tile,
         plan_block,
+        group_size,
     )
     expand_cores = min(tokens, vector_cores)
     _expand_mapped_reused_rows[(expand_cores,)](
@@ -505,6 +616,92 @@ def _gather_adaptive_mapped_rows(
         min(triton.next_power_of_2(local_heads * width), 4096),
         expand_cores,
         plan_block,
+    )
+    return output
+
+
+def try_gather_flash_engram_int8_rows(
+    hashes, weight_ptrs, scale_ptrs, head_start, head_end, vocab_start, vocab_end, *, codes, scales
+):
+    """Return FP32 HY4 rows from contiguous host mappings, or None for unsupported inputs.
+
+    The caller owns both host mappings and keeps them registered while queued
+    work uses their NPU pointers. Codes and scales supply the table metadata.
+    """
+    from vllm_ascend.device.device_config import is_950
+    from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
+
+    if hashes.device.type != "npu":
+        return None
+
+    if (
+        weight_ptrs is None
+        or scale_ptrs is None
+        or weight_ptrs.device != hashes.device
+        or scale_ptrs.device != hashes.device
+        or hashes.ndim != 2
+        or hashes.dtype not in (torch.int32, torch.int64)
+        or not 0 <= head_start <= head_end <= hashes.size(1)
+        or vocab_start < 0
+        or codes.dtype != torch.int8
+        or scales.dtype != torch.float32
+        or codes.ndim != 2
+        or scales.ndim != 2
+        or not codes.is_contiguous()
+        or not scales.is_contiguous()
+        or not codes.size(0) == scales.size(0) == vocab_end - vocab_start
+    ):
+        return None
+    width, groups = codes.size(1), scales.size(1)
+    if not width or not groups or width % groups:
+        return None
+
+    tokens, heads = hashes.size(0), head_end - head_start
+    output = torch.empty((tokens, heads, width), dtype=torch.float32, device=hashes.device)
+    if not output.numel():
+        return output
+    if vocab_end == vocab_start:
+        return None
+    init_device_properties_triton()
+    count = tokens * heads
+    rows_per_tile = 4
+    vector_cores = get_vectorcore_num()
+    cores = min(vector_cores, triton.cdiv(count, rows_per_tile))
+
+    if (tokens - 1) * heads >= _minimum_saved_mapped_reads(tokens, heads) and is_950():
+        if hashes.stride(1) != 1:
+            hashes = hashes.contiguous()
+        return _gather_adaptive_mapped_rows(
+            hashes,
+            weight_ptrs,
+            output,
+            vocab_start,
+            vocab_end,
+            head_start,
+            head_end,
+            cores,
+            rows_per_tile,
+            vector_cores,
+            scale_ptrs=scale_ptrs,
+            group_size=width // groups,
+        )
+    _read_batched_int8_rows[(cores,)](
+        hashes,
+        weight_ptrs,
+        scale_ptrs,
+        output,
+        vocab_start,
+        vocab_end,
+        count,
+        hashes.stride(0),
+        hashes.stride(1),
+        head_start,
+        heads,
+        width,
+        width // groups,
+        triton.next_power_of_2(width),
+        cores,
+        rows_per_tile,
     )
     return output
 
