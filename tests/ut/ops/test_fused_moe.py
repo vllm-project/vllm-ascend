@@ -1800,12 +1800,18 @@ def test_k3_w4a8_mxfp_multistream_schedule_on_a3_and_a5(monkeypatch, parallel_mo
         operation_order.append("shared_activation")
         return quantized_activation, activation_scale
 
-    def reduce_scatter(_states):
+    def reduce_scatter(states, *, dim):
+        assert stream_state["current"] is auxiliary_stream
+        assert states is shared_out
+        assert dim == 0
         operation_order.append("reduce_scatter")
         return reduced_out
 
     auxiliary_stream.wait_event.side_effect = lambda event: operation_order.append(f"wait_{event_names[event]}")
-    shared_experts._pad_and_reduce_scatter = MagicMock(side_effect=reduce_scatter)
+    shared_experts.moe_config = SimpleNamespace(tp_group=SimpleNamespace(world_size=2))
+    if parallel_mode is SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL:
+        shared_experts.finegrained_tp_group = SimpleNamespace(reduce_scatter=reduce_scatter)
+    monkeypatch.setattr(shared_experts_module, "tensor_model_parallel_reduce_scatter", reduce_scatter)
     monkeypatch.setattr(shared_experts_module, "has_lora", lambda _: False)
     if hasattr(shared_experts_module, "get_current_hardware_profile"):
         monkeypatch.setattr(
@@ -1918,11 +1924,10 @@ def test_local_shared_expert_dp_pads_splits_gathers_and_unpads(num_tokens):
     tp_group.all_gather.assert_called_once_with(local_hidden_states, dim=0)
 
 
-@pytest.mark.parametrize("num_tokens", [4, 5])
-def test_sequence_parallel_only_gathers_unpads_pads_and_reduce_scatters(monkeypatch, num_tokens):
+@pytest.mark.parametrize(("num_tokens", "tp_size"), [(4, 2), (5, 2), (32, 16), (40, 16)])
+def test_sequence_parallel_only_gathers_unpads_pads_and_reduce_scatters(monkeypatch, num_tokens, tp_size):
     """SP-only (TP-sharded weights): all-gather + unpad the shard up front,
     pad + reduce-scatter the full output back to the SP shard layout."""
-    tp_size = 2
     shard_size = (num_tokens + tp_size - 1) // tp_size
     shared_experts = AscendSharedExperts.__new__(AscendSharedExperts)
     shared_experts.moe_config = SimpleNamespace(
@@ -1932,26 +1937,33 @@ def test_sequence_parallel_only_gathers_unpads_pads_and_reduce_scatters(monkeypa
     gathered = torch.randn(shard_size * tp_size, 2)
     all_gather = MagicMock(return_value=gathered)
     reduce_scatter = MagicMock(return_value=torch.zeros(shard_size, 2))
+    pad_rows = MagicMock(wraps=shared_experts_module.pad_rows)
     monkeypatch.setattr(shared_experts_module, "tensor_model_parallel_all_gather", all_gather)
     monkeypatch.setattr(shared_experts_module, "tensor_model_parallel_reduce_scatter", reduce_scatter)
+    monkeypatch.setattr(shared_experts_module, "pad_rows", pad_rows)
     monkeypatch.setattr(shared_experts_module, "_EXTRA_CTX", SimpleNamespace(num_tokens=num_tokens))
 
     full_input = shared_experts._gather_sp_input(hidden_shard)
     all_gather.assert_called_once_with(hidden_shard, dim=0)
     torch.testing.assert_close(full_input, gathered[:num_tokens])
 
-    full_output = torch.randn(num_tokens, 2)
+    full_output = torch.randn(num_tokens, 2, dtype=torch.bfloat16)
     shared_experts._pad_and_reduce_scatter(full_output)
     reduce_scatter.assert_called_once()
     scattered = reduce_scatter.call_args.args[0]
     assert reduce_scatter.call_args.kwargs["dim"] == 0
     assert scattered.shape[0] == shard_size * tp_size
     torch.testing.assert_close(scattered[:num_tokens], full_output)
-    if num_tokens % tp_size:
+    pad_size = shard_size * tp_size - num_tokens
+    if pad_size:
+        pad_rows.assert_called_once_with(full_output, pad_size)
         torch.testing.assert_close(
             scattered[num_tokens:],
-            torch.zeros(tp_size - num_tokens % tp_size, 2),
+            full_output.new_zeros((pad_size, 2)),
         )
+    else:
+        pad_rows.assert_not_called()
+        assert scattered is full_output
 
 
 @pytest.mark.parametrize(
@@ -2280,12 +2292,18 @@ def test_runner_without_routed_output_transform_does_not_defer_shared_output_joi
 
 
 @pytest.mark.parametrize(
-    "parallel_mode",
-    [SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY, SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL],
+    ("parallel_mode", "num_tokens", "pad_size"),
+    [
+        (SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY, 32, 0),
+        (SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY, 40, 8),
+        (SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL, 40, 0),
+    ],
 )
-def test_sp_multistream_down_projection_overlaps_combine_and_reduce_scatter_waits_for_finalize(
+def test_multistream_reduce_scatter_schedule_after_down_projection(
     monkeypatch,
     parallel_mode,
+    num_tokens,
+    pad_size,
 ):
     shared_experts = AscendSharedExperts.__new__(AscendSharedExperts)
     shared_experts.layer = SimpleNamespace(
@@ -2296,29 +2314,47 @@ def test_sp_multistream_down_projection_overlaps_combine_and_reduce_scatter_wait
     shared_experts.quant_type = QuantType.NONE
     shared_experts.lora_context = None
     shared_experts.parallel_mode = MagicMock(return_value=parallel_mode)
-    hidden_states = torch.randn(4, 4)
-    part1_out = torch.randn(4, 8)
-    shared_out = torch.randn(4, 4)
-    shared_act = torch.randn(4, 4)
+    shared_experts.moe_config = SimpleNamespace(tp_group=SimpleNamespace(world_size=16))
+    hidden_states = torch.randn(num_tokens, 4)
+    part1_out = torch.randn(num_tokens, 8)
+    shared_out = torch.randn(num_tokens, 4)
+    shared_act = torch.randn(num_tokens, 4)
+    padded_out = torch.randn(num_tokens + pad_size, 4) if pad_size else shared_out
     reduced_out = torch.randn(2, 4)
     operation_order = []
     shared_experts.part1 = MagicMock(return_value=part1_out)
     shared_experts.apply_activation = MagicMock(return_value=shared_act)
+    default_stream = MagicMock()
+    auxiliary_stream = MagicMock()
+    stream_state = {"current": default_stream}
 
     def run_down_projection(*_args):
+        assert stream_state["current"] is auxiliary_stream
         operation_order.append("down_projection")
         return shared_out
 
-    def run_reduce_scatter(*_args):
+    def run_padding(states, rows):
+        assert stream_state["current"] is auxiliary_stream
+        assert states is shared_out
+        assert rows == pad_size
+        operation_order.append("pad_rows")
+        return padded_out
+
+    def run_reduce_scatter(states, *, dim):
+        assert stream_state["current"] is auxiliary_stream
+        assert states is padded_out
+        assert dim == 0
         operation_order.append("reduce_scatter")
         return reduced_out
 
     shared_experts.part2 = MagicMock(side_effect=run_down_projection)
     shared_experts._gather_sp_input = MagicMock()
-    shared_experts._pad_and_reduce_scatter = MagicMock(side_effect=run_reduce_scatter)
-    default_stream = MagicMock()
-    auxiliary_stream = MagicMock()
-    stream_state = {"current": default_stream}
+    if parallel_mode is SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL:
+        shared_experts.finegrained_tp_group = SimpleNamespace(reduce_scatter=run_reduce_scatter)
+        monkeypatch.setattr(shared_experts_module, "tensor_model_parallel_reduce_scatter", MagicMock())
+    else:
+        monkeypatch.setattr(shared_experts_module, "tensor_model_parallel_reduce_scatter", run_reduce_scatter)
+    monkeypatch.setattr(shared_experts_module, "pad_rows", run_padding)
     milestones = RoutedMoEMilestones(
         shared_input_ready=MagicMock(),
         router_output_ready=MagicMock(),
@@ -2359,12 +2395,10 @@ def test_sp_multistream_down_projection_overlaps_combine_and_reduce_scatter_wait
 
     assert result is reduced_out
     shared_experts._gather_sp_input.assert_not_called()
-    wait_calls = auxiliary_stream.wait_event.call_args_list
-    assert wait_calls[-2].args[0] is milestones.routed_combine_start
-    assert wait_calls[-1].args[0] is milestones.routed_finalize_done
     assert operation_order == [
         "wait_before_combine",
         "down_projection",
+        *(["pad_rows"] if pad_size else []),
         "wait_after_routed_finalize",
         "reduce_scatter",
     ]
@@ -2374,7 +2408,6 @@ def test_sp_multistream_down_projection_overlaps_combine_and_reduce_scatter_wait
     part2_hidden_states, part2_shared_act = shared_experts.part2.call_args.args
     torch.testing.assert_close(part2_hidden_states, hidden_states)
     assert part2_shared_act is shared_act
-    shared_experts._pad_and_reduce_scatter.assert_called_once_with(shared_out)
     default_stream.wait_stream.assert_not_called()
 
     shared_experts.wait_for_output()

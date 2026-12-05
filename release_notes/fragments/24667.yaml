@@ -1,0 +1,8 @@
+pr: 24667
+entries:
+  - category: performance
+    text: >-
+      Kimi K3.1 decode in Shared Expert sequence-parallel-only mode pads
+      unaligned outputs in one pass on supported Ascend NPUs. Set
+      `additional_config.multistream_overlap_shared_expert` to `true` to let
+      padding overlap routed expert finalization.
