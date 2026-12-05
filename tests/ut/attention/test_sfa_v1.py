@@ -39,6 +39,28 @@ from vllm_ascend.quantization.methods import (
     AscendW8A8LinearMethod,
     AscendW8A8MXFP8DynamicLinearMethod,
 )
+from vllm_ascend.quantization.methods.kv_cache.sfa_fp4 import update_fp4_sfa_norm_buffers
+
+
+def test_fp4_norm_weights_refresh_without_rebinding_graph_buffers():
+    norm = torch.nn.Module()
+    norm.weight = torch.nn.Parameter(torch.full((8,), 0.125, dtype=torch.bfloat16))
+    norm.bias = torch.nn.Parameter(torch.full((8,), 0.25, dtype=torch.bfloat16))
+    norm.bias_loaded = True
+
+    update_fp4_sfa_norm_buffers(norm, 8)
+    gamma = norm._fp4_kv_gamma
+    bias = norm._fp4_kv_bias
+    torch.testing.assert_close(gamma, torch.ones_like(gamma))
+    torch.testing.assert_close(bias, torch.full_like(bias, 2))
+
+    norm.weight = torch.nn.Parameter(torch.full((8,), 0.5, dtype=torch.bfloat16))
+    norm.bias_loaded = False
+    update_fp4_sfa_norm_buffers(norm, 1)
+    assert norm._fp4_kv_gamma is gamma
+    assert norm._fp4_kv_bias is bias
+    torch.testing.assert_close(gamma, torch.full_like(gamma, 0.5))
+    torch.testing.assert_close(bias, torch.zeros_like(bias))
 
 
 class TestAscendSFABackend(TestBase):
@@ -651,6 +673,86 @@ class TestAscendSFAKPathFusion(TestBase):
             self.assertIsNot(actual, converted)
             torch.testing.assert_close(actual, view.to(torch.int64))
 
+    def test_fp4_norm_does_not_allocate_an_unloaded_bias(self):
+        norm = torch.nn.Module()
+        norm.weight = torch.nn.Parameter(torch.ones(512))
+        norm.bias = torch.nn.Parameter(torch.zeros(512))
+        norm.bias_loaded = False
+
+        update_fp4_sfa_norm_buffers(norm, 2.0)
+
+        self.assertFalse(hasattr(norm, "_fp4_kv_bias"))
+        torch.testing.assert_close(norm._fp4_kv_gamma, torch.full((512,), 2.0))
+
+    @patch("vllm_ascend.attention.sfa_v1.torch_npu.npu_mla_prolog_v3", create=True)
+    def test_fp4_prolog_stages_bf16_without_writing_the_packed_cache(self, prolog):
+        impl = AscendSFAImpl.__new__(AscendSFAImpl)
+        impl.enable_sparse_sfa_fp4 = True
+        impl.enable_sparse_sfa_c8 = False
+        impl._quant_type = None
+        impl.q_lora_rank = 1536
+        impl.kv_lora_rank = 512
+        impl.qk_rope_head_dim = 64
+        impl.use_rope = True
+        impl.local_num_heads = 8
+        impl.num_kv_heads = 1
+        impl.has_indexer = False
+        impl._prolog_v3_op = prolog
+        impl.weight_dq = impl.weight_uq_qr = impl.W_UK_T = impl.weight_dkv_kr = None
+        impl.q_a_layernorm = SimpleNamespace(weight=torch.ones(1), variance_epsilon=1e-6)
+        impl.kv_a_layernorm = SimpleNamespace(
+            weight=torch.ones(1), _fp4_kv_gamma=torch.ones(512), variance_epsilon=1e-6
+        )
+        impl._store_packed_kv_cache = MagicMock()
+        hidden = torch.randn(4, 512, dtype=torch.bfloat16)
+        cos = sin = torch.randn(4, 1, 1, 64, dtype=torch.bfloat16)
+        packed = (torch.empty(3, 128, 1, 352, dtype=torch.uint8), torch.empty(0))
+        slots = torch.tensor([7, 155, -1, 200])
+        metadata = SimpleNamespace()
+        prolog.return_value = (torch.empty(4, 8, 512), torch.empty(4, 8, 64), None, None, None)
+
+        impl._sfa_preprocess_prolog_v3(hidden, packed, cos, sin, slots, attn_metadata=metadata)
+
+        kwargs = prolog.call_args.kwargs
+        self.assertEqual((kwargs["cache_mode"], kwargs["kv_cache_quant_mode"]), ("TND", 0))
+        self.assertIsNone(kwargs["cache_index"])
+        self.assertEqual(kwargs["kv_cache"].shape, (4, 1, 512))
+        self.assertEqual(kwargs["kr_cache"].shape, (4, 1, 64))
+        self.assertEqual(kwargs["kv_cache"].dtype, torch.bfloat16)
+        self.assertIs(kwargs["rmsnorm_gamma_ckv"], impl.kv_a_layernorm._fp4_kv_gamma)
+        k_pe, k_nope, scale, cache, slot_mapping, _ = impl._store_packed_kv_cache.call_args.args
+        self.assertEqual(k_pe.data_ptr(), kwargs["kr_cache"].data_ptr())
+        self.assertEqual(k_nope.data_ptr(), kwargs["kv_cache"].data_ptr())
+        self.assertIs(cache, packed)
+        self.assertIs(slot_mapping, slots)
+        self.assertIsNone(scale)
+
+    @patch("vllm_ascend.attention.sfa_v1.torch_npu.npu_interleave_rope", create=True)
+    @patch("vllm_ascend.attention.sfa_v1.torch_npu.npu_rms_norm", create=True)
+    def test_fp4_rms_norm_receives_the_native_kv_view(self, rms_norm, interleave_rope):
+        impl = AscendSFAImpl.__new__(AscendSFAImpl)
+        impl.enable_sparse_sfa_fp4 = True
+        impl.qk_rope_head_dim = 64
+        impl.use_rope = True
+        impl.pcp_enabled = False
+        impl.kv_lora_rank = 512
+        impl.num_kv_heads = 1
+        impl.kv_a_layernorm = SimpleNamespace(_fp4_kv_gamma=torch.ones(512), variance_epsilon=1e-6)
+        qkv = torch.ones(3, 2112, dtype=torch.bfloat16)
+        kv = qkv[:, -576:]
+        cos = sin = torch.ones(3, 1, 1, 64, dtype=torch.bfloat16)
+        rms_norm.side_effect = lambda x, *_args, **_kwargs: (x.contiguous(), None)
+        interleave_rope.side_effect = lambda x, *_args: x.contiguous()
+
+        rope, latent = impl.exec_kv(kv, cos, sin, (), torch.arange(3), SimpleNamespace())
+
+        rms_in = rms_norm.call_args.args[0]
+        self.assertEqual(rms_in.shape, (3, 1, 1, 512))
+        self.assertEqual(rms_in.data_ptr(), kv.data_ptr())
+        self.assertEqual(latent.shape, (3, 512))
+        self.assertTrue(latent.is_contiguous())
+        self.assertEqual(rope.shape, (3, 64))
+
     def test_int64_kv_slots_converts_and_caches_per_metadata(self):
         slots = torch.arange(4, dtype=torch.int32).view(-1, 1)
         metadata = SimpleNamespace()
@@ -1072,6 +1174,7 @@ class TestAscendSFAImpl(TestBase):
         mock_ascend_config = MagicMock()
         mock_ascend_config.enable_mlapo = False
         mock_ascend_config.enable_sparse_sfa_c8 = False
+        mock_ascend_config.enable_sparse_sfa_fp4 = False
         mock_ascend_config.enable_sparse_sfa_turboquant = False
         mock_ascend_config.enable_sparse_li_c8 = False
         mock_ascend_config.enable_shared_expert_dp = False
@@ -1135,7 +1238,7 @@ class TestAscendSFAImpl(TestBase):
             "layer_name": "model.layers.0",
         }
 
-        self.impl = AscendSFAImpl(
+        self.layer_args = dict(
             num_heads=num_heads,
             head_size=head_size,
             scale=0.1,
@@ -1148,6 +1251,42 @@ class TestAscendSFAImpl(TestBase):
             kv_sharing_target_layer_name=None,
             **kwargs,
         )
+        self.impl = AscendSFAImpl(**self.layer_args)
+
+    @patch("vllm_ascend.attention.sfa_v1.get_tensor_model_parallel_world_size", return_value=1)
+    def test_fp4_rejects_half_split_rope(self, _tp_size):
+        args = self.layer_args | dict(
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            kv_cache_dtype="fp4",
+            rotary_emb=SimpleNamespace(is_neox_style=True),
+        )
+        with (
+            patch("vllm_ascend.attention.sfa_v1.get_ascend_config", return_value=self.mock_ascend_config),
+            patch("vllm_ascend.attention.sfa_v1.get_current_vllm_config", return_value=self.impl.vllm_config),
+            patch.object(self.impl.vllm_config.cache_config, "cache_dtype", "fp4"),
+            self.assertRaisesRegex(ValueError, "FP4 sparse KV requires interleaved RoPE"),
+        ):
+            AscendSFAImpl(**args)
+
+    def test_fp4_prolog_accepts_a_bias_placeholder_after_weight_loading(self):
+        impl = self.impl
+        impl.enable_sparse_sfa_fp4 = True
+        impl.qk_rope_head_dim = 64
+        impl.qk_nope_head_dim = 192
+        impl.q_lora_rank = 2048
+        impl.q_proj._chunk_size = 0
+        impl.kv_a_layernorm = SimpleNamespace(bias=torch.zeros(512), bias_loaded=False)
+        quant = object.__new__(AscendW8A8MXFP8DynamicLinearMethod)
+        with patch.object(impl, "_get_layer_quant_method", return_value=quant):
+            self.assertIsNone(impl._fused_preprocess_type())
+            impl.kv_a_layernorm._fp4_kv_gamma = torch.ones(512)
+            self.assertIs(impl._fused_preprocess_type(), PreprocessType.PROLOG_V3)
+            impl.kv_a_layernorm.bias_loaded = True
+            self.assertIsNone(impl._fused_preprocess_type())
+            impl.kv_a_layernorm.bias_loaded = False
+            impl.rl_weight_update_enabled = True
+            self.assertIsNone(impl._fused_preprocess_type())
 
     def test_kvpp_waits_before_native_and_fused_cache_access(self):
         from vllm_ascend.attention import sfa_v1

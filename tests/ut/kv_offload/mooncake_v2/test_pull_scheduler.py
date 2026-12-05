@@ -125,6 +125,20 @@ def test_sending_thread_merges_tp_private_and_pp_common_metadata() -> None:
     assert tp_metadata[1].te_rpc_port == 9001
 
 
+def test_sending_thread_publishes_fp4_cache_identity() -> None:
+    first = make_transfer_metadata()
+    name = first.layer_names[0]
+    first = replace(first, fp4_cache_identities={name: ("fp4_352", "scale")})
+
+    thread = make_sending_thread({0: first, 1: first}, tp_size=2)
+    decoded = msgspec.msgpack.decode(thread.encoded_metadata, type=MooncakeTransferMetadataGroups)
+
+    assert decoded.metadata_by_pp_rank[0].fp4_cache_identities == first.fp4_cache_identities
+    second = replace(first, fp4_cache_identities={name: ("fp4_352", "other")})
+    with pytest.raises(ValueError, match="fp4_cache_identities"):
+        make_sending_thread({0: first, 1: second}, tp_size=2)
+
+
 def test_sending_thread_merges_layer_split_metadata_by_name() -> None:
     tp0 = make_transfer_metadata(
         layer_names=["layer.0", "layer.2"],

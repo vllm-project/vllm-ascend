@@ -941,3 +941,67 @@ def test_tnd_output_tail_zeroed():
     valid, tail = out[:actual].cpu().float(), out[actual:].cpu().float()
     assert torch.isfinite(valid).all(), "valid rows must stay finite"
     assert (tail == 0).all(), "capacity tail rows must be zeroed by the kernel"
+
+
+@pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Packed FP4 KV requires Ascend 950.")
+@pytest.mark.parametrize("rope_dim", [0, 64])
+@torch.inference_mode()
+def test_fp4_writer_and_paged_attention(rope_dim):
+    bootstrap_custom_op_env()
+    import_module("vllm_ascend.vllm_ascend_C")
+    page_size, latent_dim, heads = 128, 512, 8
+    row_bytes = 288 + rope_dim
+    codes = torch.tensor([1, 2, 3, 4, 5, 6, 7, 7, 9, 10, 11, 12, 13, 14, 15, 15], dtype=torch.uint8).repeat(32)
+    codes = torch.stack([codes, codes ^ 8])
+    levels = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1, -1.5, -2, -3, -4, -6], dtype=torch.bfloat16)
+    latent = levels[codes.long()]
+    rope = torch.tensor([[1], [-1]], dtype=torch.bfloat16).expand(2, rope_dim).contiguous()
+    cache = torch.full((2, page_size, 1, row_bytes), 0x5A, dtype=torch.uint8, device="npu")
+    slots = torch.tensor([135, 11], dtype=torch.int32)
+    torch.ops._C_ascend.npu_kv_fp4_352_quant_scatter_vllm(
+        cache, latent.npu(), rope.npu() if rope_dim else None, slots.npu()
+    )
+    expected = torch.full((2 * page_size, row_bytes), 0x5A, dtype=torch.uint8)
+    expected[slots.long()] = torch.cat(
+        [
+            codes[:, ::2] | (codes[:, 1::2] << 4),
+            torch.full((2, 32), 0x38, dtype=torch.uint8),
+            rope.to(torch.float8_e4m3fn).view(torch.uint8),
+        ],
+        dim=-1,
+    )
+    torch.testing.assert_close(cache.cpu().view_as(expected), expected, rtol=0, atol=0)
+
+    # A nonidentity block table visits both rows with unequal attention scores.
+    query = torch.zeros((1, heads, latent_dim + rope_dim), dtype=torch.bfloat16)
+    query[..., 1] = 0.5
+    if rope_dim:
+        query[..., latent_dim] = 0.5
+    indices = torch.full((1, 1, 256), -1, dtype=torch.int32)
+    indices[0, 0, :2] = torch.tensor([7, 139], dtype=torch.int32)
+    actual, maximum, total = torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm(
+        query=query.npu(),
+        key=cache,
+        value=cache,
+        sparse_indices=indices.npu(),
+        scale_value=1.0,
+        sparse_block_size=1,
+        block_table=torch.tensor([[1, 0]], dtype=torch.int32).npu(),
+        actual_seq_lengths_query=torch.tensor([1], dtype=torch.int32).npu(),
+        actual_seq_lengths_kv=torch.tensor([140], dtype=torch.int32).npu(),
+        layout_query="TND",
+        layout_kv="PA_BSND",
+        sparse_mode=3,
+        attention_mode=2,
+        quant_scale_repo_mode=1,
+        tile_size=16,
+        key_quant_mode=3,
+        value_quant_mode=3,
+        rope_head_dim=rope_dim,
+        return_softmax_lse=True,
+    )
+    logits = query.float() @ torch.cat((latent, rope), dim=-1).float().T
+    ref = logits.softmax(dim=-1) @ latent.float()
+    torch.testing.assert_close(actual.float().cpu(), ref, atol=BF16_ATOL, rtol=BF16_RTOL)
+    lse = logits.logsumexp(dim=-1)
+    torch.testing.assert_close((maximum + total.log()).cpu().reshape_as(lse), lse, atol=1e-5, rtol=1e-5)

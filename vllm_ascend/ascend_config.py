@@ -774,6 +774,7 @@ class AscendConfig:
     enable_sp_by_pass: bool = False
     enable_sparse_sfa_turboquant: bool = False
     enable_sparse_sfa_c8: bool = False
+    enable_sparse_sfa_fp4: bool = False
     enable_sparse_li_c8: bool = False
     enable_sparse_li_c4: bool = False
     pd_tp_ratio: int = 1
@@ -1023,6 +1024,16 @@ class AscendConfig:
         cache_dtype = getattr(cache_config, "cache_dtype", None)
         self.enable_sparse_sfa_turboquant = cache_dtype == "turboquant_4bit_nc" and use_sparse_sfa
         self.enable_sparse_sfa_c8 = vllm_config.cache_config.cache_dtype in ["fp8", "int8"] and use_sparse_sfa
+        self.enable_sparse_sfa_fp4 = cache_dtype == "fp4" and use_sparse_sfa
+        if cache_dtype == "fp4":
+            if not get_current_hardware_profile().supports(HardwareCapability.FP4_SPARSE_KV_CACHE):
+                raise ValueError("--kv-cache-dtype fp4 requires Ascend 950PR or 950DT.")
+            if not use_sparse_sfa:
+                raise ValueError("--kv-cache-dtype fp4 requires sparse MLA.")
+            if getattr(vc.attention_config, "hisparse_config", None) is not None:
+                raise ValueError("--kv-cache-dtype fp4 requires the paged sparse MLA cache without HiSparse.")
+            if getattr(cache_config, "kv_cache_dtype_skip_layers", None):
+                raise ValueError("--kv-cache-dtype fp4 requires all sparse MLA layers to use the packed cache.")
         self.enable_sparse_li_c8 = vllm_config.attention_config.indexer_kv_dtype in ["fp8", "int8"] and use_sparse
         self.enable_sparse_li_c4 = vllm_config.attention_config.indexer_kv_dtype == "mxfp4" and use_sparse
         if self.enable_sparse_li_c8 and self.enable_sparse_li_c4:
@@ -1106,7 +1117,9 @@ class AscendConfig:
     def uses_packed_sfa_main_cache(self) -> bool:
         """Whether SFA stores its main KV cache in one packed tensor."""
         return bool(
-            getattr(self, "enable_sparse_sfa_c8", False) or getattr(self, "enable_sparse_sfa_turboquant", False)
+            getattr(self, "enable_sparse_sfa_c8", False)
+            or getattr(self, "enable_sparse_sfa_fp4", False)
+            or getattr(self, "enable_sparse_sfa_turboquant", False)
         )
 
     def _validate_mc2_comm_alg(self, vllm_config: VllmConfig) -> None:

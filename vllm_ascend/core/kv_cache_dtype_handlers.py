@@ -85,3 +85,16 @@ class Hif8AscendHandler:
 
     def quant_mode(self):
         return KVQuantMode.CUSTOM
+
+
+@register_kv_cache_dtype("fp4")
+class Fp4AscendHandler:
+    """Packed sparse MLA cache for Ascend 950."""
+
+    name = "fp4"
+
+    def torch_dtype(self) -> torch.dtype:
+        return torch.uint8
+
+    def quant_mode(self) -> KVQuantMode:
+        return KVQuantMode.CUSTOM

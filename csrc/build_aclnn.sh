@@ -202,6 +202,7 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
         "inplace_partial_rotary_mul"
         "indexer_region_score"
         "kv_compress_epilog_v2"
+        "kv_fp4_352_quant_scatter_vllm"
         "compressor"
         "compressor_metadata"
         "quant_lightning_indexer_v2"

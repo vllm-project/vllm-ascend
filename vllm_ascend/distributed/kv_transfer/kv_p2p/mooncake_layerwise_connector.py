@@ -75,6 +75,7 @@ from vllm_ascend.distributed.kv_transfer.utils.utils import (
     validate_register_region_count,
 )
 from vllm_ascend.distributed.utils import get_decode_context_model_parallel_rank
+from vllm_ascend.quantization.methods.kv_cache.sfa_fp4 import fp4_sfa_cache_identity
 from vllm_ascend.utils import (
     get_kv_cache_tensor_layers,
     get_mamba_cache_mode,
@@ -93,6 +94,7 @@ if TYPE_CHECKING:
 DONE_SENDING_MSG = b"done_sending_msg"
 FAILED_SENDING_MSG = b"failed_sending_msg"
 LAYERWISE_REUSE_WAIT_LOG_INTERVAL_SECONDS = 10.0
+FP4_IDENTITY_MISMATCH = "Mooncake layerwise FP4 cache identity mismatch"
 
 
 @dataclass
@@ -101,11 +103,17 @@ class LayerMetadata:
     kv_caches_base_addr: list[int]
     block_len: list[int]
     block_size_scale: list[int]
+    fp4_cache_identity: tuple[str, str] | None = None
+
+
+def _fp4_cache_identities(layers: dict[str, LayerMetadata]) -> dict[str, tuple[str, str]]:
+    return {name: meta.fp4_cache_identity for name, meta in layers.items() if meta.fp4_cache_identity is not None}
 
 
 class MooncakeAgentMetadata(msgspec.Struct, omit_defaults=True, dict=True):
     te_rpc_port: int
     layer_metadata: dict[str, LayerMetadata]
+    fp4_error: str | None = None
 
 
 @dataclass
@@ -604,6 +612,16 @@ class KVCacheRecvingLayerThread(threading.Thread):
         self.task_tracker = dict[str, int]()
         self.ready_event = ready_event
         self.metadata = metadata
+        self.fp4_cache_identities = _fp4_cache_identities(metadata.layer_metadata)
+
+    def _metadata_for_peer(self, announced: Any) -> MooncakeAgentMetadata:
+        try:
+            producer = msgspec.convert(announced, type=dict[str, tuple[str, str]])
+        except msgspec.ValidationError:
+            return MooncakeAgentMetadata(te_rpc_port=0, layer_metadata={}, fp4_error=FP4_IDENTITY_MISMATCH)
+        if self.fp4_cache_identities != producer:
+            return MooncakeAgentMetadata(te_rpc_port=0, layer_metadata={}, fp4_error=FP4_IDENTITY_MISMATCH)
+        return self.metadata
 
     def get_and_clear_done_requests(self) -> set[str]:
         """
@@ -681,7 +699,9 @@ class KVCacheRecvingLayerThread(threading.Thread):
                     msg = decoder.decode(payload[0])
                     if msg[0] == GET_META_MSG:
                         logger.info("Got GET META INFO for request %s", msg[0])
-                        sock.send_multipart((identity, b"", encoded_data))
+                        peer_meta = self._metadata_for_peer(msg[2] if len(msg) > 2 else {})
+                        encoded_reply = encoded_data if peer_meta is self.metadata else encoder.encode(peer_meta)
+                        sock.send_multipart((identity, b"", encoded_reply))
                     elif msg[0] == DONE_SENDING_MSG:
                         logger.debug("Got DONE_RECVING_MSG for request %s", msg[1])
                         request_id = msg[1]
@@ -1267,7 +1287,7 @@ class MooncakeLayerwiseConnectorWorker:
         self.block_size: list[int] = [spec.block_size for spec in self.kv_cache_specs]
         self.kernel_block_size_scale: list[int] = [1 for _ in range(self.num_kv_cache_groups)]
         self.layer_metadata: dict[str, LayerMetadata] = {}
-        self.sparse_sfa_c8_layers: set[str] = set()
+        self.sparse_sfa_packed_layers: set[str] = set()
         self.attn_resharding_group_idx = set[int]()
 
         self.enable_kv_quant = (
@@ -1425,20 +1445,25 @@ class MooncakeLayerwiseConnectorWorker:
             # Read the layout flags directly: some Ascend versions expose the
             # cache spec flags without the corresponding utils helpers.
             is_mla = isinstance(layer_kv_cache_spec, MLAAttentionSpec)
-            sparse_sfa_c8 = is_mla and bool(getattr(layer_kv_cache_spec, "cache_sparse_sfa_c8", False))
+            sparse_sfa_fp4 = is_mla and bool(getattr(layer_kv_cache_spec, "cache_sparse_sfa_fp4", False))
+            sparse_sfa_packed = is_mla and (
+                getattr(layer_kv_cache_spec, "cache_sparse_sfa_c8", False) or sparse_sfa_fp4
+            )
             sparse_sfa_turboquant = is_mla and bool(getattr(layer_kv_cache_spec, "cache_sparse_sfa_turboquant", False))
             if sparse_sfa_turboquant:
                 raise NotImplementedError(
-                    "Mooncake layerwise connector does not support packed SFA main KV caches other than C8."
+                    "Mooncake layerwise connector does not support TurboQuant SFA main KV caches."
                 )
-            if sparse_sfa_c8:
-                # Attention already packs quantized NoPE, BF16 RoPE and scales
+            if sparse_sfa_packed:
+                # Attention already packs quantized NoPE, optional RoPE and scales
                 # into one byte tensor on both P and D. Transfer it unchanged.
                 if len(kv_cache_tuple) != 1 or not kv_cache_tuple[0].is_contiguous():
-                    raise NotImplementedError("SFA C8 layerwise transfer requires one contiguous packed cache tensor.")
-                self.sparse_sfa_c8_layers.add(layer_name)
+                    raise NotImplementedError(
+                        "Packed SFA layerwise transfer requires one contiguous packed cache tensor."
+                    )
+                self.sparse_sfa_packed_layers.add(layer_name)
             if (
-                not sparse_sfa_c8
+                not sparse_sfa_packed
                 and "indexer" not in layer_name.lower()
                 and (
                     (
@@ -1453,6 +1478,11 @@ class MooncakeLayerwiseConnectorWorker:
                 if kv_buffer is None:
                     kv_buffer = kv_cache_tuple
             single_layer_meta = LayerMetadata([], [], [], [])
+            if sparse_sfa_fp4:
+                layer = self.vllm_config.compilation_config.static_forward_context[layer_name]
+                single_layer_meta.fp4_cache_identity = fp4_sfa_cache_identity(
+                    layer_kv_cache_spec.head_size, layer.impl.fp4_latent_scale
+                )
             for single_kv_cache in kv_cache_tuple:
                 block_start_rank = 1
                 num_blocks = self.kv_cache_config.num_blocks
@@ -1923,7 +1953,7 @@ class MooncakeLayerwiseConnectorWorker:
             values = None
             quant_keys = None
             quant_values = None
-            if layer_name not in self.sparse_sfa_c8_layers and (
+            if layer_name not in self.sparse_sfa_packed_layers and (
                 (
                     self.pd_head_ratio != 1
                     and (isinstance(self.kv_cache_specs[layer_group_idx], (FullAttentionSpec, SlidingWindowSpec)))
@@ -2086,12 +2116,22 @@ class MooncakeLayerwiseConnectorWorker:
             or req_meta.remote_port not in self.remote_layer_metadata[req_meta.remote_engine_id]
         ):
             try:
-                encoded_data = self.encoder.encode((GET_META_MSG, req_id))
+                producer_ids = _fp4_cache_identities(self.layer_metadata)
+                message = (GET_META_MSG, req_id, producer_ids) if producer_ids else (GET_META_MSG, req_id)
+                encoded_data = self.encoder.encode(message)
                 sock = self._get_remote_socket(req_meta.remote_host, req_meta.remote_port)
                 path = f"{req_meta.remote_host}:{req_meta.remote_port}"
                 ensure_zmq_send(sock, encoded_data, path)
                 metadata_bytes = ensure_zmq_recv(sock, self.remote_poller, path)
                 agent_meta: MooncakeAgentMetadata = self.decoder.decode(metadata_bytes)
+                if agent_meta.fp4_error is not None:
+                    raise ValueError(agent_meta.fp4_error)
+                peer_ids = _fp4_cache_identities(agent_meta.layer_metadata)
+                if producer_ids != peer_ids:
+                    raise ValueError(FP4_IDENTITY_MISMATCH)
+                for name in producer_ids:
+                    if self.layer_metadata[name].block_len != agent_meta.layer_metadata[name].block_len:
+                        raise ValueError(f"Mooncake layerwise FP4 block byte length mismatch for layer {name!r}")
             except Exception as e:
                 logger.error(
                     "Query to port and kv base addr for request fail. req_id=%s, source=%s:%s, error=%s. ",
