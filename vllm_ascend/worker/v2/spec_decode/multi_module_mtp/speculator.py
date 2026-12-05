@@ -174,6 +174,9 @@ class AscendMultiModuleMTPSpeculator(MultiModuleMTPSpeculator):
         padded batch covers the whole graph -- no per-step copies needed.
         """
         assert self.input_batch is not None
+        num_reqs = getattr(self, "_draft_metadata_num_reqs", None)
+        if num_reqs is None:
+            num_reqs = self.input_batch.num_reqs
         batch_desc = BatchExecutionDescriptor(
             cg_mode=CUDAGraphMode.FULL,
             num_tokens=num_tokens_padded,
@@ -181,7 +184,7 @@ class AscendMultiModuleMTPSpeculator(MultiModuleMTPSpeculator):
         )
         with build_attn_metadata_wrapper():
             attn_metadata = self._build_attn_metadata(
-                num_reqs=self.input_batch.num_reqs,
+                num_reqs=num_reqs,
                 batch_desc=batch_desc,
                 query_start_loc_np=self.input_batch.query_start_loc_np,
                 seq_lens_cpu_upper_bound=self.input_batch.seq_lens_cpu_upper_bound,
