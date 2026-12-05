@@ -12,7 +12,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     SlidingWindowManager,
 )
 
-from vllm_ascend.core.mamba_prefill_checkpoint_blocks import (
+from vllm_ascend.core.kv_cache.mamba_prefill_checkpoint_manager import (
     checkpoint_pages,
     mamba_checkpoint_step,
 )

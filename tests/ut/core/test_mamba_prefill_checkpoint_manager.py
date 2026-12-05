@@ -8,7 +8,7 @@ from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointMe
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.sched.output import SchedulerOutput
 
-from vllm_ascend.core.mamba_prefill_checkpoint_blocks import (
+from vllm_ascend.core.kv_cache.mamba_prefill_checkpoint_manager import (
     MambaPrefillCheckpointGroup,
     MambaPrefillCheckpointManager,
     MambaPrefillCheckpointPlan,

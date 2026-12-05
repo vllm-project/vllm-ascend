@@ -42,7 +42,7 @@ from vllm.v1.kv_cache_interface import MambaSpec, get_mamba_prefill_checkpoint_p
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request
 
-from vllm_ascend.core.mamba_prefill_checkpoint_blocks import (
+from vllm_ascend.core.kv_cache.mamba_prefill_checkpoint_manager import (
     MambaPrefillCheckpointGroup,
     MambaPrefillCheckpointPlan,
     MambaPrefillCheckpointStep,
