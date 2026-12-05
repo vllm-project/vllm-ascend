@@ -227,8 +227,8 @@ endif()
 
 target_link_options(vllm_ascend_C PRIVATE "-Wl,-rpath,$ORIGIN:$ORIGIN/lib:$ORIGIN/_cann_ops_custom/vendors/custom_transformer/op_api/lib")
 
-# Build the Kimi MIX kernel into the A5 extension when CANN provides its Direct-UB API.
-if(SOC_VERSION MATCHES "ascend950" AND EXISTS "${ASCEND_HOME_PATH}/bin/bisheng")
+# Build HCCL setup and the optional Direct-UB kernel into the Ascend 950 extension.
+if(SOC_VERSION MATCHES "ascend950")
   include(csrc/ops/kimi_mm_reducescatter/kernels.cmake)
 endif()
 

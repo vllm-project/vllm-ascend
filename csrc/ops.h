@@ -25,9 +25,9 @@
 #include "torch_npu/csrc/aten/common/from_blob.h"
 
 namespace vllm_ascend {
-#ifdef VLLM_ASCEND_ENABLE_KIMI_MM_REDUCESCATTER
+#ifdef VLLM_ASCEND_ENABLE_KIMI_HCCL_BOOTSTRAP
 std::optional<at::Tensor> kimi_mm_reducescatter(
-    const at::Tensor& weight, const std::string& group_name,
+    const at::Tensor& weight, const std::string& hcom,
     const std::optional<at::Tensor>& activation, std::optional<at::Tensor> output);
 #endif
 

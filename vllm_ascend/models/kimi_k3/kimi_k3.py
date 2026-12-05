@@ -104,7 +104,7 @@ from vllm_ascend.ops.kimi_kda import (
     AscendKimiK3DeltaAttention as AscendKimiK3DeltaAttentionBase,
 )
 from vllm_ascend.ops.kimi_pixel_norm import build_kimi_pixel_norm
-from vllm_ascend.ops.linear_op import KimiOProjMMReduceScatterOp, OProjRowParallelOp, get_kimi_decode_op
+from vllm_ascend.ops.linear_op import KimiOProjMMReduceScatterOp, OProjRowParallelOp
 from vllm_ascend.quantization.configs.modelslim_config import AscendModelSlimConfig
 from vllm_ascend.quantization.methods.base import PreparedLinearInput
 from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLinearMethod
@@ -189,8 +189,8 @@ class AscendKimiK3DeltaAttention(AscendKimiK3DeltaAttentionBase):
         return AscendKimiK3RoutedLinear.apply_projection(self.in_proj_qkvgfab, qkv_input)
 
 
-def _kimi_decode_projection(layer, group, input_: torch.Tensor, out: torch.Tensor | None, *, localtp: bool):
-    op = get_kimi_decode_op(group.cpu_group)
+def _kimi_decode_projection(layer, hcom: str, input_: torch.Tensor, out: torch.Tensor | None, *, localtp: bool):
+    op = getattr(torch.ops._C_ascend, "kimi_mm_reducescatter", None)
     if op is None:
         return None
     decode = False
@@ -213,8 +213,8 @@ def _kimi_decode_projection(layer, group, input_: torch.Tensor, out: torch.Tenso
                 and any(entry.num_decodes > 0 for entry in counts)
             )
     if decode:
-        return op(layer.weight, group.cpu_group.group_name, input_, out)
-    return op(layer.weight, group.cpu_group.group_name)
+        return op(layer.weight, hcom, input_, out)
+    return op(layer.weight, hcom)
 
 
 _KIMI_NATIVE_TP_SIZE = 8
@@ -939,7 +939,9 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
         if isinstance(original_op, OProjRowParallelOp):
             group = original_op.comm_group
             if _supports_kimi_native_decode(o_proj, vllm_config, group):
-                original_op.kimi_decode = partial(_kimi_decode_projection, o_proj, group, localtp=True)
+                backend = group.device_group._get_backend(torch.device("npu"))
+                hcom = backend.get_hccl_comm_name(group.rank_in_group)
+                original_op.kimi_decode = partial(_kimi_decode_projection, o_proj, hcom, localtp=True)
 
     def _enable_o_proj_mm_reduce_scatter(self, vllm_config: VllmConfig) -> bool:
         if not self.use_sequence_parallel or not self.use_attn_residuals:
@@ -963,7 +965,11 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
             return False
         projection = KimiOProjMMReduceScatterOp(o_proj, enable_prefill_fusion=use_prefill)
         if use_native:
-            projection.kimi_decode = partial(_kimi_decode_projection, o_proj, group, localtp=False)
+            hcom = projection.hcom
+            if hcom is None:
+                backend = group.device_group._get_backend(torch.device("npu"))
+                hcom = backend.get_hccl_comm_name(group.rank_in_group)
+            projection.kimi_decode = partial(_kimi_decode_projection, o_proj, hcom, localtp=False)
         o_proj.custom_op = projection
         if isinstance(self.self_attn, AscendKimiMLAAttention):
             # The MLA custom op writes into a caller-owned output buffer. Its

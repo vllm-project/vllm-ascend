@@ -3,8 +3,8 @@
 #include <ATen/core/dispatch/Dispatcher.h>
 #include <acl/acl.h>
 #include <acl/acl_rt.h>
-#include <torch/csrc/distributed/c10d/GroupRegistry.hpp>
-#include <torch/library.h>
+#include <hccl/hccl.h>
+#include <hccl/hccl_comm.h>
 #include <torch_npu/csrc/core/npu/NPUGuard.h>
 #include <torch_npu/csrc/core/npu/NPUStream.h>
 #include <torch_npu/csrc/framework/OpCommand.h>
@@ -32,6 +32,58 @@ namespace {
 using at::Tensor;
 
 constexpr size_t kIpcKeyBytes = 256;
+
+struct PeerExport {
+    std::array<char, kIpcKeyBytes> key{};
+    int32_t pid = 0;
+};
+
+struct HcclBootstrap {
+    HcclComm comm;
+    aclrtStream stream;
+    uint32_t rank;
+    Tensor send;
+    Tensor receive;
+
+    template <typename T>
+    std::array<T, kKimiRankCount> gather(const T& value) const
+    {
+        static_assert(std::is_trivially_copyable_v<T>);
+        constexpr size_t wordCount = (sizeof(T) + sizeof(int32_t) - 1) / sizeof(int32_t);
+        using Record = std::array<int32_t, wordCount>;
+        static_assert(sizeof(Record) <= sizeof(PeerExport));
+        Record local{};
+        std::memcpy(local.data(), &value, sizeof(T));
+        auto* sendAddress = send.data_ptr<uint8_t>();
+        auto* receiveAddress = receive.data_ptr<uint8_t>();
+        TORCH_CHECK(aclrtMemcpy(sendAddress, sizeof(Record), local.data(), sizeof(Record), ACL_MEMCPY_HOST_TO_DEVICE)
+                        == ACL_SUCCESS,
+                    "Could not upload the Kimi Direct-UB setup record");
+        const auto status = HcclAllGather(sendAddress, receiveAddress, wordCount, HCCL_DATA_TYPE_INT32, comm, stream);
+        TORCH_CHECK(status == HCCL_SUCCESS, "Kimi Direct-UB setup all-gather failed, HCCL error ", status);
+        TORCH_CHECK(aclrtSynchronizeStream(stream) == ACL_SUCCESS, "Kimi Direct-UB setup all-gather did not complete");
+
+        std::array<Record, kKimiRankCount> records{};
+        TORCH_CHECK(aclrtMemcpy(records.data(), sizeof(records), receiveAddress, sizeof(records), ACL_MEMCPY_DEVICE_TO_HOST)
+                        == ACL_SUCCESS,
+                    "Could not download the Kimi Direct-UB setup records");
+        std::array<T, kKimiRankCount> peers{};
+        for (uint32_t peer = 0; peer < kKimiRankCount; ++peer) {
+            std::memcpy(&peers[peer], records[peer].data(), sizeof(T));
+        }
+        return peers;
+    }
+
+    bool allReady(bool ready) const
+    {
+        const auto peers = gather(static_cast<uint8_t>(ready));
+        return std::all_of(peers.begin(), peers.end(), [](uint8_t peer) { return peer != 0; });
+    }
+};
+
+struct KimiMMReduceScatterContext;
+
+#ifdef VLLM_ASCEND_ENABLE_KIMI_MM_REDUCESCATTER
 // CANN 9.3.0 ACL_RT_IPC_MEM_ATTR_ACCESS_LINK_UB_MULTI_PORT_PATH = 3
 constexpr uint64_t kUbMultiPortPathAttrVal = 3ULL;
 
@@ -197,6 +249,8 @@ Tensor formatCast(const Tensor& weight, int64_t format)
     return cast.call(weight, format, std::nullopt, std::nullopt);
 }
 
+#endif
+
 struct ContextKey {
     std::string group;
     const c10::TensorImpl* weight;
@@ -235,35 +289,11 @@ std::optional<uint32_t> weightVersion(const Tensor& weight)
     return weight.unsafeGetTensorImpl()->version_counter().current_version();
 }
 
-template <typename T>
-std::array<T, kKimiRankCount> gather(c10d::ProcessGroup& group, const T& value)
-{
-    static_assert(std::is_trivially_copyable_v<T>);
-    auto buffer = at::empty({static_cast<int64_t>(sizeof(T))}, at::TensorOptions().dtype(at::kByte).device(at::kCPU));
-    std::memcpy(buffer.data_ptr(), &value, sizeof(T));
-    std::vector<Tensor> input{buffer};
-    std::vector<std::vector<Tensor>> output(1);
-    for (uint32_t rank = 0; rank < kKimiRankCount; ++rank) {
-        output[0].push_back(at::empty_like(buffer));
-    }
-    TORCH_CHECK(group.allgather(output, input)->wait(), "Kimi Direct-UB setup timed out");
-    std::array<T, kKimiRankCount> peers{};
-    for (uint32_t rank = 0; rank < kKimiRankCount; ++rank) {
-        std::memcpy(&peers[rank], output[0][rank].const_data_ptr(), sizeof(T));
-    }
-    return peers;
-}
-
-bool allReady(c10d::ProcessGroup& group, bool ready)
-{
-    const auto peers = gather(group, static_cast<uint8_t>(ready));
-    return std::all_of(peers.begin(), peers.end(), [](uint8_t peer) { return peer != 0; });
-}
-
-std::array<char, 36> eligibleNode(const Tensor& weight)
+std::array<char, 36> eligibleNode(const Tensor& weight, c10::Device device)
 {
     std::array<char, 36> node{};
-    if (weight.device().type() != c10::DeviceType::PrivateUse1 || weight.scalar_type() != at::kBFloat16 ||
+#ifdef VLLM_ASCEND_ENABLE_KIMI_MM_REDUCESCATTER
+    if (weight.device() != device || weight.scalar_type() != at::kBFloat16 ||
         weight.sizes() != at::IntArrayRef({kKimiHiddenSize, kKimiLocalInputSize})) {
         return node;
     }
@@ -271,22 +301,23 @@ std::array<char, 36> eligibleNode(const Tensor& weight)
     if (!boot.read(node.data(), node.size())) {
         node.fill(0);
     }
+#else
+    // Participate in the same rendezvous even when this build lacks Direct-UB.
+    (void)weight;
+    (void)device;
+#endif
     return node;
 }
 
-struct PeerExport {
-    std::array<char, kIpcKeyBytes> key{};
-    int32_t pid = 0;
-};
-
-bool connectPeers(KimiMMReduceScatterContext& ctx, c10d::ProcessGroup& group)
+#ifdef VLLM_ASCEND_ENABLE_KIMI_MM_REDUCESCATTER
+bool connectPeers(KimiMMReduceScatterContext& ctx, const HcclBootstrap& bootstrap)
 {
     PeerExport local{};
-    if (exportContext(ctx, group.getRank())) {
+    if (exportContext(ctx, bootstrap.rank)) {
         std::copy_n(ctx.export_key, kIpcKeyBytes, local.key.begin());
         local.pid = ctx.pid;
     }
-    const auto peers = gather(group, local);
+    const auto peers = bootstrap.gather(local);
     if (std::any_of(peers.begin(), peers.end(), [](const PeerExport& peer) { return peer.pid <= 0; })) {
         return false;
     }
@@ -302,7 +333,7 @@ bool connectPeers(KimiMMReduceScatterContext& ctx, c10d::ProcessGroup& group)
         }
         ready = aclrtIpcMemSetImportPid(ctx.export_key, pids.data(), pids.size()) == ACL_SUCCESS;
     }
-    if (!allReady(group, ready)) {
+    if (!bootstrap.allReady(ready)) {
         return false;
     }
 
@@ -325,47 +356,69 @@ bool connectPeers(KimiMMReduceScatterContext& ctx, c10d::ProcessGroup& group)
         ready = aclrtMemcpy(ctx.meta_dev, sizeof(KimiMMReduceScatterComm), &ctx.meta_host, sizeof(KimiMMReduceScatterComm),
                             ACL_MEMCPY_HOST_TO_DEVICE) == ACL_SUCCESS;
     }
-    return allReady(group, ready);
+    return bootstrap.allReady(ready);
 }
 
-std::shared_ptr<KimiMMReduceScatterContext> prepareContext(const Tensor& weight, const std::string& group_name)
+#endif
+
+std::shared_ptr<KimiMMReduceScatterContext> prepareContext(
+    const Tensor& weight, const std::string& hcom, const c10_npu::NPUStream& stream)
 {
-    auto group = c10d::resolve_process_group(group_name);
-    if (group->getSize() != kKimiRankCount || group->getBackendName() != "gloo") {
+    HcclComm comm = nullptr;
+    const auto status = HcclCommGetHandleWithName(hcom.c_str(), &comm);
+    TORCH_CHECK(status == HCCL_SUCCESS && comm != nullptr,
+                "Could not resolve the Kimi O-projection HCCL communicator, HCCL error ", status);
+    uint32_t rankSize = 0;
+    uint32_t rank = 0;
+    TORCH_CHECK(HcclGetRankSize(comm, &rankSize) == HCCL_SUCCESS &&
+                    HcclGetRankId(comm, &rank) == HCCL_SUCCESS && rank < rankSize,
+                "Could not query the Kimi O-projection HCCL communicator");
+    if (rankSize != kKimiRankCount) {
         return nullptr;
     }
-    const auto node = eligibleNode(weight);
-    const auto nodes = gather(*group, node);
+
+    // Use the worker's current NPU even if its weight is ineligible. Such a rank
+    // still has to advertise its rejection to the rest of the HCCL group.
+    const auto device = stream.device();
+    constexpr auto recordBytes = static_cast<int64_t>(sizeof(PeerExport));
+    const auto options = at::TensorOptions().device(device).dtype(at::kByte);
+    const HcclBootstrap bootstrap{comm, stream.stream(), rank, at::empty({recordBytes}, options),
+                                  at::empty({kKimiRankCount * recordBytes}, options)};
+    const auto node = eligibleNode(weight, device);
+    const auto nodes = bootstrap.gather(node);
     if (node[0] == 0 || std::any_of(nodes.begin(), nodes.end(), [&](const auto& peer) { return peer != node; })) {
         return nullptr;
     }
 
-    c10_npu::NPUGuard guard(weight.device());
+#ifdef VLLM_ASCEND_ENABLE_KIMI_MM_REDUCESCATTER
+    c10_npu::NPUGuard guard(device);
     auto ctx = std::make_shared<KimiMMReduceScatterContext>();
-    bool ready = connectPeers(*ctx, *group);
+    bool ready = connectPeers(*ctx, bootstrap);
     if (ready) {
         try {
             ctx->full_weight = formatCast(formatCast(weight, kNDFormat).t().contiguous(), kNZFormat);
-            const auto stream = c10_npu::getCurrentNPUStream();
             ready = aclrtSynchronizeStream(stream.stream()) == ACL_SUCCESS;
         } catch (const c10::Error& error) {
             TORCH_WARN("Kimi O projection could not pack its weight: ", error.what_without_backtrace());
             ready = false;
         }
-        ready = allReady(*group, ready);
+        ready = bootstrap.allReady(ready);
     }
     if (!ready) {
-        // Finish closing imports before any peer releases its export.
+        // All imports are closed before any peer releases its export.
         ctx->closeImports();
-        TORCH_CHECK(group->barrier()->wait(), "Kimi Direct-UB cleanup timed out");
+        (void)bootstrap.allReady(true);
         return nullptr;
     }
     return ctx;
+#else
+    return nullptr;
+#endif
 }
 
-std::shared_ptr<KimiMMReduceScatterContext> contextFor(const Tensor& weight, const std::string& group_name)
+std::shared_ptr<KimiMMReduceScatterContext> contextFor(const Tensor& weight, const std::string& hcom)
 {
-    ContextKey key{group_name, weight.unsafeGetTensorImpl()};
+    ContextKey key{hcom, weight.unsafeGetTensorImpl()};
     std::shared_ptr<PreparedProjection> projection;
     {
         std::lock_guard<std::mutex> lock(g_projection_mutex);
@@ -379,17 +432,14 @@ std::shared_ptr<KimiMMReduceScatterContext> contextFor(const Tensor& weight, con
     }
     std::lock_guard<std::mutex> lock(projection->mutex);
     if (!projection->prepared) {
-        if (weight.device().type() == c10::DeviceType::PrivateUse1) {
-            c10_npu::NPUGuard guard(weight.device());
-            aclmdlRICaptureStatus status{};
-            aclmdlRI graph{};
-            const auto stream = c10_npu::getCurrentNPUStream();
-            if (aclmdlRICaptureGetInfo(stream.stream(false), &status, &graph) != ACL_SUCCESS ||
-                status != ACL_MODEL_RI_CAPTURE_STATUS_NONE) {
-                return nullptr;
-            }
+        aclmdlRICaptureStatus status{};
+        aclmdlRI graph{};
+        const auto stream = c10_npu::getCurrentNPUStream();
+        if (aclmdlRICaptureGetInfo(stream.stream(false), &status, &graph) != ACL_SUCCESS ||
+            status != ACL_MODEL_RI_CAPTURE_STATUS_NONE) {
+            return nullptr;
         }
-        projection->context = prepareContext(projection->source_weight, group_name);
+        projection->context = prepareContext(projection->source_weight, hcom, stream);
         projection->weight_version = weightVersion(projection->source_weight);
         projection->prepared = true;
     }
@@ -400,10 +450,16 @@ std::shared_ptr<KimiMMReduceScatterContext> contextFor(const Tensor& weight, con
 }  // namespace
 
 std::optional<at::Tensor> kimi_mm_reducescatter(
-    const at::Tensor& weight, const std::string& group_name,
+    const at::Tensor& weight, const std::string& hcom,
     const std::optional<at::Tensor>& activation, std::optional<at::Tensor> output)
 {
-    auto ctx = contextFor(weight, group_name);
+#ifndef VLLM_ASCEND_ENABLE_KIMI_MM_REDUCESCATTER
+    (void)activation;
+    (void)output;
+    (void)contextFor(weight, hcom);
+    return std::nullopt;
+#else
+    auto ctx = contextFor(weight, hcom);
     if (!ctx || !activation) {
         return std::nullopt;
     }
@@ -446,6 +502,7 @@ std::optional<at::Tensor> kimi_mm_reducescatter(
                 ctx->done_flag_off, plan.route, plan.policy, plan.left_columns);
         });
     return out;
+#endif
 }
 
 }  // namespace vllm_ascend

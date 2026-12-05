@@ -2904,11 +2904,16 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
 // Pybind on other platform
 TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
 {
-#ifdef VLLM_ASCEND_ENABLE_KIMI_MM_REDUCESCATTER
-    ops.def("kimi_mm_reducescatter(Tensor weight, str group_name, Tensor? input=None, Tensor(a!)? out=None) -> Tensor(a!)?");
+    ops.def("kimi_mm_reducescatter(Tensor weight, str hcom, Tensor? input=None, Tensor(a!)? out=None) -> Tensor(a!)?");
+#ifdef VLLM_ASCEND_ENABLE_KIMI_HCCL_BOOTSTRAP
     ops.impl("kimi_mm_reducescatter", torch::kPrivateUse1, &vllm_ascend::kimi_mm_reducescatter);
     // A rank with an ineligible CPU weight still joins the group eligibility handshake.
     ops.impl("kimi_mm_reducescatter", torch::kCPU, &vllm_ascend::kimi_mm_reducescatter);
+#else
+    const auto unavailable = [](const at::Tensor&, const std::string&, const std::optional<at::Tensor>&,
+                                std::optional<at::Tensor>) -> std::optional<at::Tensor> { return std::nullopt; };
+    ops.impl("kimi_mm_reducescatter", torch::kPrivateUse1, unavailable);
+    ops.impl("kimi_mm_reducescatter", torch::kCPU, unavailable);
 #endif
     ops.def("hisparse_resolve_residency(Tensor logical, Tensor hot_table, Tensor? requests, Tensor? states, Tensor? source, "
             "Tensor? resident, Tensor? valid_rows, Tensor(a!) dgi, Tensor(a!) lru, Tensor(a!) output, "

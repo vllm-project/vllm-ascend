@@ -9,21 +9,28 @@ import torch
 from vllm_ascend.ops import linear_op
 
 
-def test_kimi_native_extension_is_agreed_once_per_group_before_capture(monkeypatch):
-    cpu_group = object()
-    monkeypatch.setattr(linear_op, "_kimi_decode_group_ops", {})
-    capture = Mock(return_value=True)
-    op = object()
-    agree = Mock(side_effect=lambda available, **_: available.zero_())
-    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", capture)
-    monkeypatch.setattr(torch.ops._C_ascend, "kimi_mm_reducescatter", op, raising=False)
-    monkeypatch.setattr(linear_op.dist, "all_reduce", agree)
-    assert linear_op.get_kimi_decode_op(cpu_group) is None
-    agree.assert_not_called()
-    capture.return_value = False
-    assert linear_op.get_kimi_decode_op(cpu_group) is None
-    assert linear_op.get_kimi_decode_op(cpu_group) is None
-    agree.assert_called_once()
+@pytest.mark.parametrize("decode", [False, True])
+def test_kimi_projection_passes_hccl_name_without_python_collective(monkeypatch, decode):
+    from vllm_ascend.models.kimi_k3 import kimi_k3
+
+    weight, activation, out = (torch.empty(1) for _ in range(3))
+    projection = SimpleNamespace(weight=weight)
+    native = Mock(return_value=out if decode else None)
+    monkeypatch.setattr(torch.ops._C_ascend, "kimi_mm_reducescatter", native, raising=False)
+    monkeypatch.setattr(kimi_k3, "is_forward_context_available", lambda: decode)
+    metadata = SimpleNamespace(num_prefills=0, num_decodes=1)
+    monkeypatch.setattr(kimi_k3, "get_forward_context", lambda: SimpleNamespace(attn_metadata=metadata))
+    all_reduce = Mock(side_effect=AssertionError("Python must not perform the setup collective"))
+    monkeypatch.setattr(linear_op.dist, "all_reduce", all_reduce)
+
+    result = kimi_k3._kimi_decode_projection(projection, "otp-hccl-name", activation, out, localtp=False)
+
+    assert result is (out if decode else None)
+    if decode:
+        native.assert_called_once_with(weight, "otp-hccl-name", activation, out)
+    else:
+        native.assert_called_once_with(weight, "otp-hccl-name")
+    all_reduce.assert_not_called()
 
 
 def layer():

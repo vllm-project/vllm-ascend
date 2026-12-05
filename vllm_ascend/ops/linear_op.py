@@ -172,22 +172,6 @@ class CustomReplicatedOp(CustomLinearOp):
         return output, output_bias
 
 
-_kimi_decode_group_ops = {}
-
-
-def get_kimi_decode_op(cpu_group):
-    if cpu_group not in _kimi_decode_group_ops:
-        if torch.npu.is_current_stream_capturing():
-            return None
-        op = getattr(torch.ops._C_ascend, "kimi_mm_reducescatter", None)
-        # The standard extension registers this optional operator only on supported builds.
-        # Ranks must agree on its availability before the C++ IPC rendezvous.
-        available = torch.tensor(int(op is not None), dtype=torch.int32, device="cpu")
-        dist.all_reduce(available, op=dist.ReduceOp.MIN, group=cpu_group)
-        _kimi_decode_group_ops[cpu_group] = op if available.item() else None
-    return _kimi_decode_group_ops[cpu_group]
-
-
 class KimiOProjMMReduceScatterOp(CustomRowParallelOp):
     """Return the token shard of Kimi's BF16 TP output projection."""
 
