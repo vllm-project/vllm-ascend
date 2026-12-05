@@ -9,7 +9,6 @@ from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.sched.output import SchedulerOutput
 
 from vllm_ascend.core.kv_cache.mamba_prefill_checkpoint_manager import (
-    MambaPrefillCheckpointGroup,
     MambaPrefillCheckpointManager,
     MambaPrefillCheckpointPlan,
     MambaPrefillCheckpointStep,
@@ -23,7 +22,7 @@ def plan(request_id, group_ids, position, start=1280, end=2048):
         start,
         end,
         position,
-        tuple(MambaPrefillCheckpointGroup(group_id, 1152) for group_id in group_ids),
+        tuple(SimpleNamespace(kv_cache_group_id=group_id, block_size=1152) for group_id in group_ids),
     )
 
 
@@ -39,7 +38,7 @@ def test_prefill_checkpoint_is_serialized_and_published_only_after_completion():
     key = request.block_hashes[-1]
 
     reservation = pages.reserve(plan(request.request_id, group_sizes, 1920))
-    assert {group.group_id for group in reservation.plan.groups} == group_sizes.keys()
+    assert {group.kv_cache_group_id for group in reservation.plan.groups} == group_sizes.keys()
     assert len({block.block_id for block in reservation.blocks}) == len(group_sizes)
     assert pool.get_num_free_blocks() == initial_free - len(group_sizes)
     assert pool.get_cached_block(key, list(group_sizes)) is None
@@ -48,14 +47,14 @@ def test_prefill_checkpoint_is_serialized_and_published_only_after_completion():
     output.num_scheduled_tokens[request.request_id] = 768
     step = MambaPrefillCheckpointStep(reservations=[reservation])
     output.mamba_prefill_checkpoints, retained = pages.take_mamba_prefill_checkpoints(step, output.num_scheduled_tokens)
-    assert pages.take_mamba_prefill_checkpoints(step, output.num_scheduled_tokens) == ({}, {})
+    assert pages.take_mamba_prefill_checkpoints(step, output.num_scheduled_tokens) == ({}, [])
     wire = pickle.loads(pickle.dumps(output)).mamba_prefill_checkpoints
     aligned = align_mamba_prefill_checkpoints(wire, ["other", request.request_id])
     assert aligned == {gid: {1: (640, block.block_id)} for gid, block in zip(group_sizes, reservation.blocks)}
     assert align_mamba_prefill_checkpoints(wire, ["other"]) is None
-    assert retained == {reservation.reservation_id: request.request_id}
+    assert retained == [reservation]
 
-    pages.finish(reservation.reservation_id, request)
+    pages.finish(reservation, request)
     cached = pool.get_cached_block(key, list(group_sizes))
     assert cached is not None
     assert [block.block_id for block in cached] == [block.block_id for block in reservation.blocks]
@@ -76,7 +75,7 @@ def test_prefill_checkpoint_admission_is_all_or_nothing_and_cancellation_does_no
     assert pool.get_num_free_blocks() == initial_free
 
     reservation = pages.reserve(plan("prefill", (1, 2), 1792, 1152, 1800))
-    pages.finish(reservation.reservation_id)
+    pages.finish(reservation)
     for block in reservation.blocks:
         assert block.ref_cnt == 0
         assert block.block_hash is None
@@ -99,9 +98,9 @@ def test_failed_publication_rolls_back_every_group(monkeypatch):
 
     monkeypatch.setattr(pool, "cache_partial_block", fail_second)
     with pytest.raises(RuntimeError, match="test publication failure"):
-        pages.finish(reservation.reservation_id, request)
+        pages.finish(reservation, request)
     for group, block in zip(reservation.plan.groups, reservation.blocks):
-        assert pool.get_cached_block(key, [group.group_id]) is None
+        assert pool.get_cached_block(key, [group.kv_cache_group_id]) is None
         assert block.ref_cnt == 0
     assert pool.get_num_free_blocks() == free
 
@@ -139,7 +138,7 @@ def test_group_addresses_preserve_native_rows_and_do_not_gather_from_the_block_t
     assert dedicated.checkpoint_offsets.tolist() == [640, 0]
     with pytest.raises(RuntimeError, match="no reserved block"):
         gdn_attn_builder._bind_prefill_checkpoint_blocks(common, [0], None, {0: (640, 0)})
-    pages.finish(reservation.reservation_id)
+    pages.finish(reservation)
 
 
 def test_stale_completion_after_preemption_does_not_touch_new_reservation():
@@ -152,9 +151,9 @@ def test_stale_completion_after_preemption_does_not_touch_new_reservation():
     pages.cancel_request("req")
     new = pages.reserve(plan("req", (1,), 1920))
     assert old.blocks[0].block_id != new.blocks[0].block_id
-    assert not pages.finish(old.reservation_id, request)
+    assert not pages.finish(old, request)
     assert pool.get_cached_block(key, [1]) is None
     assert pool.blocks[new.blocks[0].block_id].ref_cnt == 1
-    assert pages.finish(new.reservation_id, request)
+    assert pages.finish(new, request)
     assert pool.get_cached_block(key, [1])[0].block_id == new.blocks[0].block_id
     assert pool.get_num_free_blocks() == free

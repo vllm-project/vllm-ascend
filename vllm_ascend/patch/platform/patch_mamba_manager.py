@@ -14,9 +14,19 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     KVCacheSpec,
     MambaManager,
 )
+from vllm.v1.kv_cache_interface import MambaSpec
 
 
 class AscendMambaManager(MambaManager):
+    def supports_gdn_prefill_checkpoint(self, alignment: int) -> bool:
+        spec = self.kv_cache_spec
+        return (
+            isinstance(spec, MambaSpec)
+            and spec.mamba_type.name == "GDN_ATTN"
+            and spec.num_prefill_checkpoint_blocks > 0
+            and spec.prefill_checkpoint_alignment == alignment
+        )
+
     @classmethod
     def find_longest_cache_hit(
         cls,

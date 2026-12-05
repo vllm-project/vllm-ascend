@@ -43,7 +43,6 @@ from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request
 
 from vllm_ascend.core.kv_cache.mamba_prefill_checkpoint_manager import (
-    MambaPrefillCheckpointGroup,
     MambaPrefillCheckpointPlan,
     MambaPrefillCheckpointStep,
     checkpoint_pages,
@@ -56,6 +55,7 @@ from vllm_ascend.patch.platform.patch_mamba_config import (
     _get_sparse_index_kpool,
     _using_kv_store,
 )
+from vllm_ascend.patch.platform.patch_mamba_manager import AscendMambaManager
 
 _EXPECTED_PARAMETERS = (
     "self",
@@ -68,17 +68,14 @@ _EXPECTED_PARAMETERS = (
 _original_mamba_block_aligned_split = Scheduler._mamba_block_aligned_split
 _original_schedule = Scheduler.schedule
 _original_update_from_output = Scheduler.update_from_output
-_CHECKPOINT_VALIDATOR_NAME = "is_mamba_prefill_checkpoint_valid"
-_original_is_mamba_prefill_checkpoint_valid = getattr(upstream_scheduler, _CHECKPOINT_VALIDATOR_NAME, None)
+_original_is_mamba_prefill_checkpoint_valid = getattr(upstream_scheduler, "is_mamba_prefill_checkpoint_valid", None)
 
 
-def _plan_gdn_checkpoint(
+def _select_gdn_prefill_checkpoint(
     scheduler: Scheduler, request: Request, start: int, end: int
 ) -> MambaPrefillCheckpointPlan | None:
     if (
-        _original_is_mamba_prefill_checkpoint_valid is None
-        or mamba_checkpoint_step.get() is None
-        or not scheduler.mamba_has_prefill_checkpoint_blocks
+        not scheduler.mamba_has_prefill_checkpoint_blocks
         or not scheduler.mamba_partial_cache_hit
         or scheduler.vllm_config.kv_transfer_config is not None
         or request.num_computed_tokens
@@ -94,7 +91,8 @@ def _plan_gdn_checkpoint(
     )
     block_size = scheduler.cache_config.block_size
     if (
-        not alignment
+        _original_is_mamba_prefill_checkpoint_valid is None
+        or not alignment
         or start % hash_size
         or not start + hash_size <= position < end
         or (position - start) % alignment
@@ -102,37 +100,14 @@ def _plan_gdn_checkpoint(
     ):
         return None
     groups = []
-    for group_id, group in enumerate(scheduler.kv_cache_config.kv_cache_groups):
-        spec = group.kv_cache_spec
-        if isinstance(spec, MambaSpec):
-            if (
-                spec.mamba_type.name != "GDN_ATTN"
-                or not spec.num_prefill_checkpoint_blocks
-                or spec.prefill_checkpoint_alignment != alignment
-            ):
+    for manager in scheduler.kv_cache_manager.coordinator.single_type_managers:
+        if isinstance(manager.kv_cache_spec, MambaSpec):
+            if not isinstance(manager, AscendMambaManager) or not manager.supports_gdn_prefill_checkpoint(alignment):
                 return None
-            groups.append(MambaPrefillCheckpointGroup(group_id, spec.block_size))
+            groups.append(manager)
     if not groups or scheduler.kv_cache_manager.block_pool.get_num_free_blocks() <= len(groups):
         return None
     return MambaPrefillCheckpointPlan(request.request_id, start, end, position, tuple(groups))
-
-
-def _ascend_is_mamba_prefill_checkpoint_valid(
-    query_start, query_end, checkpoint_position, hash_block_size, mamba_block_size, checkpoint_alignment
-):
-    # The hook is installed only when the upstream validator exists.
-    assert _original_is_mamba_prefill_checkpoint_valid is not None
-    step = mamba_checkpoint_step.get()
-    plan = step.candidate if step is not None else None
-    if plan is not None and (plan.query_start, plan.query_end, plan.position) == (
-        query_start,
-        query_end,
-        checkpoint_position,
-    ):
-        return True
-    return _original_is_mamba_prefill_checkpoint_valid(
-        query_start, query_end, checkpoint_position, hash_block_size, mamba_block_size, checkpoint_alignment
-    )
 
 
 @functools.wraps(_original_schedule)
@@ -159,7 +134,7 @@ def _schedule_with_checkpoint_pages(self: Scheduler, *args, **kwargs):
         if reservations:
             pages = checkpoint_pages(self.kv_cache_manager)
             for reservation in reservations:
-                pages.discard(reservation.reservation_id)
+                pages.discard(reservation)
         raise
     finally:
         mamba_checkpoint_step.reset(token)
@@ -172,7 +147,8 @@ def _update_with_checkpoint_pages(self: Scheduler, scheduler_output, model_runne
     pages = getattr(self.kv_cache_manager, "_ascend_mamba_prefill_checkpoint_manager", None)
     if pages is not None and (retained := pages.step_reservations.pop(id(scheduler_output), None)):
         completed = set(model_runner_output.req_ids)
-        for reservation_id, request_id in retained.items():
+        for reservation in retained:
+            request_id = reservation.plan.request_id
             request = self.requests.get(request_id)
             # Upstream may defer KVCacheManager.free after preemption. Its
             # stale-token counter still identifies the preempted step here.
@@ -183,7 +159,7 @@ def _update_with_checkpoint_pages(self: Scheduler, scheduler_output, model_runne
                 or getattr(request, "num_stale_output_tokens", 0) > 0
             ):
                 request = None
-            pages.finish(reservation_id, request)
+            pages.finish(reservation, request)
     return _original_update_from_output(self, scheduler_output, model_runner_output)
 
 
@@ -291,25 +267,19 @@ def _mamba_block_aligned_split(
     for name in drop_attrs:
         setattr(self, name, False)
     try:
-        plan = None
-        if not num_external_computed_tokens:
-            plan = _plan_gdn_checkpoint(
+        step = mamba_checkpoint_step.get()
+        if step is not None and not num_external_computed_tokens:
+            plan = _select_gdn_prefill_checkpoint(
                 self, request, num_new_local_computed_tokens, num_new_local_computed_tokens + num_new_tokens
             )
-        step = mamba_checkpoint_step.get()
-        previous = step.candidate if step is not None else None
-        if step is not None:
-            step.candidate = plan
-        try:
-            result = _original_mamba_block_aligned_split(
-                self, request, num_new_tokens, num_new_local_computed_tokens, num_external_computed_tokens
-            )
-        finally:
-            if step is not None:
-                step.candidate = previous
-        if plan is not None and result == num_new_tokens:
-            assert step is not None
-            step.plans[plan.request_id] = plan
+            if plan is not None:
+                # This final prompt chunk has no shared-prefix stop. Export its internal
+                # boundary into a detached page instead of ending the chunk there.
+                step.plans[request.request_id] = plan
+                return num_new_tokens
+        result = _original_mamba_block_aligned_split(
+            self, request, num_new_tokens, num_new_local_computed_tokens, num_external_computed_tokens
+        )
         # A resend must recompute its last input token for logits. When the
         # prompt ends exactly on a state-page boundary, its reusable state is
         # therefore one page earlier. Materialize that checkpoint before the
@@ -345,10 +315,5 @@ Scheduler._mamba_block_aligned_split = _mamba_block_aligned_split
 
 
 if _original_is_mamba_prefill_checkpoint_valid is not None:
-    setattr(
-        upstream_scheduler,
-        _CHECKPOINT_VALIDATOR_NAME,
-        functools.wraps(_original_is_mamba_prefill_checkpoint_valid)(_ascend_is_mamba_prefill_checkpoint_valid),
-    )
     Scheduler.schedule = _schedule_with_checkpoint_pages
     Scheduler.update_from_output = _update_with_checkpoint_pages

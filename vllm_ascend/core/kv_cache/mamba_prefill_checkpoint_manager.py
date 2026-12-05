@@ -5,13 +5,8 @@ from dataclasses import dataclass, field
 
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.request import Request
-
-
-@dataclass(frozen=True)
-class MambaPrefillCheckpointGroup:
-    group_id: int
-    block_size: int
 
 
 @dataclass(frozen=True)
@@ -20,7 +15,7 @@ class MambaPrefillCheckpointPlan:
     query_start: int
     query_end: int
     position: int
-    groups: tuple[MambaPrefillCheckpointGroup, ...]
+    groups: tuple[MambaManager, ...]
 
     @property
     def num_pages(self) -> int:
@@ -29,14 +24,12 @@ class MambaPrefillCheckpointPlan:
 
 @dataclass
 class MambaPrefillCheckpointStep:
-    candidate: MambaPrefillCheckpointPlan | None = None
     plans: dict[str, MambaPrefillCheckpointPlan] = field(default_factory=dict)
     reservations: list["_Reservation"] = field(default_factory=list)
 
 
-@dataclass
+@dataclass(eq=False)
 class _Reservation:
-    reservation_id: int
     plan: MambaPrefillCheckpointPlan
     blocks: tuple[KVCacheBlock, ...]
     cancelled: bool = False
@@ -47,10 +40,9 @@ class MambaPrefillCheckpointManager:
 
     def __init__(self, pool: BlockPool):
         self.pool = pool
-        self._pending: dict[int, _Reservation] = {}
-        self._next_reservation_id = 0
+        self._pending: set[_Reservation] = set()
         # EngineCore retains each SchedulerOutput until update_from_output.
-        self.step_reservations: dict[int, dict[int, str]] = {}
+        self.step_reservations: dict[int, list[_Reservation]] = {}
 
     def reserve(self, plan: MambaPrefillCheckpointPlan) -> _Reservation | None:
         hash_size = self.pool.hash_block_size
@@ -58,59 +50,58 @@ class MambaPrefillCheckpointManager:
             raise ValueError("Checkpoint position must be inside the query and hash aligned")
         if (
             not plan.groups
-            or len({group.group_id for group in plan.groups}) != plan.num_pages
+            or len({group.kv_cache_group_id for group in plan.groups}) != plan.num_pages
             or any(group.block_size <= 0 or group.block_size % hash_size for group in plan.groups)
         ):
             raise ValueError("Checkpoint groups must be unique with hash-aligned block sizes")
         if plan.num_pages > self.pool.get_num_free_blocks():
             return None
         blocks = tuple(self.pool.get_new_blocks(plan.num_pages))
-        reservation_id = self._next_reservation_id
-        self._next_reservation_id += 1
-        reservation = _Reservation(reservation_id, plan, blocks)
-        self._pending[reservation_id] = reservation
+        reservation = _Reservation(plan, blocks)
+        self._pending.add(reservation)
         return reservation
 
     def take_mamba_prefill_checkpoints(
         self, step: MambaPrefillCheckpointStep, scheduled_req_ids: Collection[str]
-    ) -> tuple[dict[int, dict[str, tuple[int, int]]], dict[int, str]]:
+    ) -> tuple[dict[int, dict[str, tuple[int, int]]], list[_Reservation]]:
         """Drain the step's export targets and return the reservations retained for completion."""
         mamba_prefill_checkpoints = {}
-        step_reservations = {}
+        step_reservations = []
         for reservation in step.reservations:
             plan = reservation.plan
             req_id = plan.request_id
             if req_id not in scheduled_req_ids:
-                self.finish(reservation.reservation_id)
+                self.finish(reservation)
                 continue
             offset = plan.position - plan.query_start
             for group, block in zip(plan.groups, reservation.blocks, strict=True):
-                mamba_prefill_checkpoints.setdefault(group.group_id, {})[req_id] = (offset, block.block_id)
-            step_reservations[reservation.reservation_id] = req_id
+                mamba_prefill_checkpoints.setdefault(group.kv_cache_group_id, {})[req_id] = (offset, block.block_id)
+            step_reservations.append(reservation)
         step.reservations = []
         return mamba_prefill_checkpoints, step_reservations
 
-    def discard(self, reservation_id: int) -> None:
-        if reservation_id in self._pending:
-            self.finish(reservation_id)
+    def discard(self, reservation: _Reservation) -> None:
+        if reservation in self._pending:
+            self.finish(reservation)
 
     def cancel_request(self, request_id: str) -> None:
-        for reservation in self._pending.values():
+        for reservation in self._pending:
             if reservation.plan.request_id == request_id:
                 reservation.cancelled = True
 
-    def finish(self, reservation_id: int, request: Request | None = None) -> bool:
+    def finish(self, reservation: _Reservation, request: Request | None = None) -> bool:
         """Publish a completed request's pages, or release unpublished pages."""
-        reservation = self._pending[reservation_id]
         if request is not None and reservation.plan.request_id != request.request_id:
             raise ValueError("Checkpoint completion belongs to another request")
-        del self._pending[reservation_id]
+        self._pending.remove(reservation)
         publish = request is not None and not reservation.cancelled
         plan, blocks = reservation.plan, reservation.blocks
         try:
             if request is not None and publish:
                 for group, block in zip(plan.groups, blocks, strict=True):
-                    self.pool.cache_partial_block(request, block, plan.position, group.group_id, group.block_size)
+                    self.pool.cache_partial_block(
+                        request, block, plan.position, group.kv_cache_group_id, group.block_size
+                    )
         except Exception:
             # The held pages belong exclusively to this reservation. Remove
             # any hashes published before a later group failed.
