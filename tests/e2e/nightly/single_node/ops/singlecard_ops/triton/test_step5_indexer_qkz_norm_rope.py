@@ -157,9 +157,10 @@ def test_fused_indexer_norm_rope_accuracy(num_tokens: int, num_q_heads: int, num
     q_len = num_q_heads * HEAD_DIM
     k_len = num_k_heads * HEAD_DIM
     x_cat = torch.randn(num_tokens, q_len + 2 * k_len, device=device, dtype=torch.bfloat16)
-    q_weight = torch.randn(HEAD_DIM, device=device, dtype=torch.bfloat16)
-    k_weight = torch.randn(HEAD_DIM, device=device, dtype=torch.bfloat16)
-    k_bias = torch.randn(HEAD_DIM, device=device, dtype=torch.bfloat16)
+    q_weight, k_weight, k_bias = (
+        torch.nn.Parameter(weight, requires_grad=False)
+        for weight in torch.randn(3, HEAD_DIM, device=device, dtype=torch.bfloat16)
+    )
     positions = torch.randint(0, max_pos, (num_tokens,), device=device, dtype=torch.int32)
     cos_sin_cache = _build_cos_sin_cache(max_pos, ROTARY_DIM // 2, THETA, device)
     cos, sin = cos_sin_cache.chunk(2, dim=-1)

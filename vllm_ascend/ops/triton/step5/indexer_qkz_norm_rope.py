@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """indexer_qkz_norm_rope -- Ascend release build (self-contained).
 
+BF16 uses CANNBot-DSL on Ascend 950 when Toolkit DSL 0.8.2 or newer is available.
+
 Independent publishable operator: the Step5 sparse-indexer Q/K norm + RoPE
 and the Z passthrough fused into one Triton kernel for Ascend (Triton-Ascend
 backend). It replaces the eager indexer chain in the DSA layers --
@@ -42,6 +44,8 @@ from __future__ import annotations
 
 import torch
 from vllm.triton_utils import HAS_TRITON, tl, triton
+
+from vllm_ascend.ops.cannbot_dsl.step5 import is_step5_dsl_available
 
 if HAS_TRITON:
     try:
@@ -529,6 +533,31 @@ def fused_indexer_qkz_norm_rope(
             f"index_k and index_z must have shape ({tokens}, {num_k_heads * head_dim}), "
             f"got {tuple(index_k.shape)} and {tuple(index_z.shape)}"
         )
+    if (
+        tokens
+        and index_q.device.type == "npu"
+        and index_q.dtype == index_k.dtype == index_z.dtype == torch.bfloat16
+        and is_step5_dsl_available()
+    ):
+        from vllm_ascend.ops.cannbot_dsl.step5.indexer_qkz_norm_rope import fused_indexer_qkz_norm_rope as dsl_impl
+
+        return dsl_impl(
+            index_q,
+            index_k,
+            index_z,
+            q_norm_weight,
+            k_norm_weight,
+            cos_sin_cache,
+            positions,
+            k_norm_bias,
+            head_dim=head_dim,
+            num_q_heads=num_q_heads,
+            num_k_heads=num_k_heads,
+            rotary_dim=rotary_dim,
+            eps=eps,
+            q_norm_weight_bias=q_norm_weight_bias,
+        )
+
     out_q = index_q.new_empty((tokens, num_q_heads * head_dim), dtype=torch.float8_e4m3fn)
     out_k = index_k.new_empty((tokens, num_k_heads * head_dim))
     out_z = index_z.new_empty((tokens, num_k_heads * head_dim))
