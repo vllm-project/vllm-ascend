@@ -1,0 +1,4 @@
+pr: 24547
+entries:
+  - category: bugfix
+    text: Fix W4A8 MXFP4 MoE inference failures on Ascend 950 when the input projection and activation run separately.
