@@ -79,9 +79,12 @@ def layer():
 
 @pytest.mark.parametrize("a5", [False, True])
 @pytest.mark.parametrize("localtp", [False, True])
-def test_kimi_o_proj_binds_only_one_hccl_group(monkeypatch, a5, localtp):
+@pytest.mark.parametrize("unquantized", [False, True])
+def test_kimi_o_proj_binds_only_one_hccl_group(monkeypatch, a5, localtp, unquantized):
     projection = layer()
-    projection.weight = torch.empty((16, 256), dtype=torch.bfloat16)
+    projection.weight = torch.empty((7168, 1536), dtype=torch.bfloat16)
+    if not unquantized:
+        projection.quant_method = SimpleNamespace()
     backend = SimpleNamespace(get_hccl_comm_name=Mock(return_value="hccl"))
     group = SimpleNamespace(
         world_size=8, rank_in_group=2, device_group=SimpleNamespace(_get_backend=Mock(return_value=backend))
@@ -103,14 +106,15 @@ def test_kimi_o_proj_binds_only_one_hccl_group(monkeypatch, a5, localtp):
     decoder = SimpleNamespace(
         self_attn=SimpleNamespace(o_proj=projection), use_sequence_parallel=True, use_attn_residuals=True
     )
-    config = SimpleNamespace(lora_config=None, model_config=SimpleNamespace(enable_sleep_mode=False))
+    config = SimpleNamespace(model_config=SimpleNamespace(enable_sleep_mode=False))
 
     route = Mock(return_value=None)
     monkeypatch.setattr(kimi_k3, "_kimi_o_proj", route)
     o_proj_owns_sp_rs = kimi_k3.AscendKimiDecoderLayer._configure_o_proj(decoder, config)
 
-    assert o_proj_owns_sp_rs == (a5 and not localtp)
-    if not a5:
+    enabled = a5 and unquantized
+    assert o_proj_owns_sp_rs == (enabled and not localtp)
+    if not enabled:
         assert projection.custom_op is original
         backend.get_hccl_comm_name.assert_not_called()
         get_tp.assert_not_called()

@@ -1035,10 +1035,11 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
 
     def _configure_o_proj(self, vllm_config: VllmConfig) -> bool:
         # The return value describes SP token sharding owned by O projection.
-        if not is_950() or vllm_config.lora_config is not None:
+        if not is_950():
             return False
         o_proj = self.self_attn.o_proj
-        if o_proj.bias is not None or not isinstance(o_proj.quant_method, UnquantizedLinearMethod):
+        # The fused paths bypass quant_method.apply().
+        if not isinstance(o_proj.quant_method, UnquantizedLinearMethod):
             return False
 
         original_op = getattr(o_proj, "custom_op", None)
