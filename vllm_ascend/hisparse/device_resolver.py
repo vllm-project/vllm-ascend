@@ -46,8 +46,7 @@ class DeviceResolverWorkspace:
         self.hit_slots = tensor(rows, topk, dtype=torch.int16)
         self.miss_count = tensor(rows, tiles)
         self.bad_count = tensor(rows, tiles)
-        self.miss_host = tensor(rows, tiles, TILE)
-        self.miss_col = tensor(rows, tiles, TILE)
+        self.miss_packets = tensor(rows, tiles, TILE)
         self.groups = tensor(rows, _GROUP_WORDS)
         self.row_owners = tensor(rows)
         self.flags = tensor(tags.numel() + rows * tiles)
@@ -98,8 +97,7 @@ class DeviceResolverWorkspace:
         hit_slots = self.hit_slots[:rows]
         miss_count = self.miss_count[:rows]
         bad_count = self.bad_count[:rows]
-        miss_host = self.miss_host[:rows]
-        miss_col = self.miss_col[:rows]
+        miss_packets = self.miss_packets[:rows]
         groups = self.groups[:rows]
         row_owners = self.row_owners[:rows]
         flags = self.flags[: tags.numel() + miss_count.numel()]
@@ -110,7 +108,7 @@ class DeviceResolverWorkspace:
             self.reverse,
             self.owners,
             self.translated[:rows],
-            (attention, hit_slots, miss_count, bad_count, miss_host, miss_col, plan, groups, row_owners),
+            (attention, hit_slots, miss_count, bad_count, miss_packets, plan, groups, row_owners),
             geometry,
         )
         native.hisparse_device_resolve_a3(
@@ -127,8 +125,7 @@ class DeviceResolverWorkspace:
                 row_owners,
                 miss_count,
                 bad_count,
-                miss_host,
-                miss_col,
+                miss_packets,
             ],
             [
                 attention,
@@ -143,7 +140,5 @@ class DeviceResolverWorkspace:
                 self.virtual[:rows],
             ],
             list(geometry),
+            stats,
         )
-        if stats is not None:
-            counts = torch.where(status[:, :1] != 0, fallback_status[:, 1:3], status[:, 1:3])
-            stats.add_(counts.sum(dim=0, dtype=torch.int64))

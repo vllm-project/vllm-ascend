@@ -11,6 +11,8 @@ using namespace hisparse_device;
 
 constexpr int32_t kLegacyPointers = 19;
 constexpr int32_t kLegacyGeometry = 26;
+constexpr int32_t kLegacyStats = 16;
+constexpr int32_t kMaxRows = 16;
 static_assert(sizeof(HiSparseArch22Descriptor) == (kLegacyPointers + kLegacyGeometry) * sizeof(uint64_t));
 
 enum Field : int32_t {
@@ -39,6 +41,52 @@ __aicore__ inline int32_t FailedLeader(const uint64_t (&args)[LegacyBase + kLega
     const auto status = View<int32_t>(args[FastStatus]);
     return status.GetValue(int64_t(first) * kStatusWords) == Complete ? -1 : first;
 }
+
+template <HardEvent event>
+__aicore__ inline void SyncStats(TPipe &pipe)
+{
+    const auto id = static_cast<event_t>(pipe.FetchEventID(event));
+    SetFlag<event>(id);
+    WaitFlag<event>(id);
+}
+
+__aicore__ inline void AccumulateStats(uint64_t statsAddress, uint64_t fastAddress, uint64_t fallbackAddress,
+                                     int32_t rows)
+{
+    TPipe pipe;
+    TBuf<TPosition::VECCALC> counterBuffer, statusBuffer;
+    pipe.InitBuffer(counterBuffer, 32);
+    pipe.InitBuffer(statusBuffer, kMaxRows * kStatusWords * sizeof(int32_t));
+    auto stats = View<int64_t>(statsAddress);
+    auto local = counterBuffer.Get<int64_t>();
+    const DataCopyExtParams copy{1, 2 * sizeof(int64_t), 0, 0, 0};
+    DataCopyPad(local, stats, copy, DataCopyPadExtParams<int64_t>{false, 0, 0, 0});
+    auto fast = statusBuffer.Get<int32_t>();
+    DataCopy(fast, View<int32_t>(fastAddress), rows * kStatusWords);
+    SyncStats<HardEvent::MTE2_S>(pipe);
+
+    const auto slow = View<int32_t>(fallbackAddress);
+    uint64_t hits = 0, misses = 0;
+    for (int32_t row = 0; row < rows; ++row) {
+        const int32_t offset = row * kStatusWords;
+        if (fast.GetValue(offset) == Complete) {
+            hits += fast.GetValue(offset + 1);
+            misses += fast.GetValue(offset + 2);
+        } else {
+            hits += slow.GetValue(offset + 1);
+            misses += slow.GetValue(offset + 2);
+        }
+    }
+    if (!hits && !misses) return;
+
+    // Unsigned addition preserves the wrapping int64 counter semantics.
+    auto words = local.ReinterpretCast<uint64_t>();
+    words.SetValue(0, words.GetValue(0) + hits);
+    words.SetValue(1, words.GetValue(1) + misses);
+    SyncStats<HardEvent::S_MTE3>(pipe);
+    DataCopyPad(stats, local, copy);
+    SyncStats<HardEvent::MTE3_S>(pipe);
+}
 } // namespace
 
 extern "C" __global__ __aicore__ void hisparse_device_fallback_kernel(
@@ -64,6 +112,7 @@ extern "C" __global__ __aicore__ void hisparse_device_fallback_kernel(
     for (int32_t n = 0; n < kLegacyPointers; ++n) {
         legacy.pointers[n] = args[LegacyBase + n];
     }
+    legacy.pointers[kLegacyStats] = 0;
     for (int32_t n = 0; n < kLegacyGeometry; ++n) {
         legacy.geometry[n] = args[LegacyBase + kLegacyPointers + n];
     }
@@ -84,8 +133,12 @@ extern "C" __global__ __aicore__ void hisparse_device_fallback_reverse_kernel(
     uint64_t maxUnion, uint64_t hashSize, uint64_t attentionCapacity, uint64_t missMaskBytes, uint64_t planMode)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
-    const uint64_t args[LegacyBase + kLegacyPointers + kLegacyGeometry] = {fastStatusAddress, groupsAddress, reverseAddress, reverseRows, reverseWidth, logicalAddress, requestsAddress, statesAddress, sourceAddress, residentAddress, hotTableAddress, tagsAddress, lruAddress, virtualAddress, attentionAddress, planAddress, countsAddress, swapAddresses, swapSlots, swapCountsAddress, missMaskAddress, statsAddress, fallbackStatusAddress, validRowsAddress, rows, topk, hot, hostRows, logicalStride, requestRows, stateRows, sourceRows, sourceCols, sourceStride, sourceBlock, residentRows, residentCols, residentStride, residentBlock, residentNull, hotBlock, tableStride, attentionRowStride, attentionBlockStride, countStride, maxUnion, hashSize, attentionCapacity, missMaskBytes, planMode};
     const int32_t row = GetBlockIdx();
+    if (row == rows) {
+        if (statsAddress) AccumulateStats(statsAddress, fastStatusAddress, fallbackStatusAddress, rows);
+        return;
+    }
+    const uint64_t args[LegacyBase + kLegacyPointers + kLegacyGeometry] = {fastStatusAddress, groupsAddress, reverseAddress, reverseRows, reverseWidth, logicalAddress, requestsAddress, statesAddress, sourceAddress, residentAddress, hotTableAddress, tagsAddress, lruAddress, virtualAddress, attentionAddress, planAddress, countsAddress, swapAddresses, swapSlots, swapCountsAddress, missMaskAddress, statsAddress, fallbackStatusAddress, validRowsAddress, rows, topk, hot, hostRows, logicalStride, requestRows, stateRows, sourceRows, sourceCols, sourceStride, sourceBlock, residentRows, residentCols, residentStride, residentBlock, residentNull, hotBlock, tableStride, attentionRowStride, attentionBlockStride, countStride, maxUnion, hashSize, attentionCapacity, missMaskBytes, planMode};
     const auto fast = View<int32_t>(args[FastStatus]);
     if (fast.GetValue(int64_t(row) * kStatusWords) == Complete) return;
 
@@ -126,7 +179,8 @@ extern "C" void hisparse_launch_device_fallback(uint32_t rows, void *stream, con
         descriptor[35], descriptor[36], descriptor[37], descriptor[38], descriptor[39],
         descriptor[40], descriptor[41], descriptor[42], descriptor[43], descriptor[44],
         descriptor[45], descriptor[46], descriptor[47], descriptor[48], descriptor[49]);
-    hisparse_device_fallback_reverse_kernel<<<rows, nullptr, stream>>>(
+    const uint32_t reverseRows = rows + (descriptor[LegacyBase + kLegacyStats] != 0);
+    hisparse_device_fallback_reverse_kernel<<<reverseRows, nullptr, stream>>>(
         descriptor[0], descriptor[1], descriptor[2], descriptor[3], descriptor[4],
         descriptor[5], descriptor[6], descriptor[7], descriptor[8], descriptor[9],
         descriptor[10], descriptor[11], descriptor[12], descriptor[13], descriptor[14],

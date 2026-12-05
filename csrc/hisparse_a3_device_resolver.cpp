@@ -6,6 +6,7 @@
 #include <ATen/ATen.h>
 #include <array>
 #include <limits>
+#include <optional>
 #include <torch/library.h>
 #include <torch_npu/csrc/core/npu/NPUGuard.h>
 #include <torch_npu/csrc/core/npu/NPUStream.h>
@@ -36,7 +37,7 @@ constexpr size_t kFallbackWords = 50;
 // caller-owned, including scratch that must be retained by an ACLGraph.
 enum Value : size_t {
     kLogical, kRequests, kStates, kSource, kResident, kHotTable, kValidRows,
-    kGroups, kHitSlots, kRowOwners, kMissCount, kBadCount, kMissHost, kMissCol, kValueCount,
+    kGroups, kHitSlots, kRowOwners, kMissCount, kBadCount, kMissPackets, kValueCount,
 };
 enum Scratch : size_t {
     kAttention, kPlan, kTags, kLru, kReverse, kFlags, kPlanes, kStatus, kFallbackStatus, kVirtual, kScratchCount,
@@ -82,7 +83,8 @@ uint64_t fallback_hash_size(int64_t hot, int64_t max_union)
     return resolver_arch22_hash_capacity(hot, max_union, budget);
 }
 
-void device_resolve_a3(at::TensorList values, at::TensorList scratch, at::IntArrayRef geometry)
+void device_resolve_a3(at::TensorList values, at::TensorList scratch, at::IntArrayRef geometry,
+                       const std::optional<at::Tensor>& stats)
 {
     TORCH_CHECK(values.size() == kValueCount && scratch.size() == kScratchCount && geometry.size() == kGeometryCount,
                 "HiSparse A3 resolver received an invalid number of arguments");
@@ -104,6 +106,10 @@ void device_resolve_a3(at::TensorList values, at::TensorList scratch, at::IntArr
     for (size_t i = 0; i < kScratchCount; ++i) {
         const bool is_short = i == kLru || i == kReverse || i == kPlanes;
         check_buffer(scratch[i], device, is_short ? at::kShort : at::kInt, true);
+    }
+    if (stats) {
+        check_buffer(*stats, device, at::kLong, true);
+        TORCH_CHECK(stats->numel() == 2, "HiSparse A3 resolver stats must contain two int64 counters");
     }
     for (const auto& tensor : {logical, source, resident, table}) {
         TORCH_CHECK(tensor.dim() == 2 && tensor.stride(1) == 1 && tensor.stride(0) >= tensor.size(1),
@@ -132,8 +138,7 @@ void device_resolve_a3(at::TensorList values, at::TensorList scratch, at::IntArr
                     values[kValidRows].numel() == 1 && values[kRowOwners].numel() == rows &&
                     matrix(values[kGroups], rows, kGroupWords) && matrix(values[kHitSlots], rows, topk) &&
                     matrix(values[kMissCount], rows, tiles) && matrix(values[kBadCount], rows, tiles) &&
-                    values[kMissHost].sizes() == at::IntArrayRef({rows, tiles, kTile}) &&
-                    values[kMissCol].sizes() == values[kMissHost].sizes() &&
+                    values[kMissPackets].sizes() == at::IntArrayRef({rows, tiles, kTile}) &&
                     matrix(scratch[kAttention], rows, topk) && matrix(scratch[kVirtual], rows, topk) &&
                     matrix(scratch[kPlan], rows, topk + kPlanSuffix) && matrix(scratch[kLru], owners, hot) &&
                     matrix(scratch[kStatus], rows, kStatusWords) && matrix(scratch[kFallbackStatus], rows, kStatusWords) &&
@@ -151,8 +156,7 @@ void device_resolve_a3(at::TensorList values, at::TensorList scratch, at::IntArr
     miss[HitSlots] = address(scratch[kFlags]);
     miss[MissCount] = address(values[kMissCount]);
     miss[BadCount] = address(values[kBadCount]);
-    miss[MissHost] = address(values[kMissHost]);
-    miss[MissCol] = address(values[kMissCol]);
+    miss[MissPackets] = address(values[kMissPackets]);
     miss[Plan] = address(scratch[kPlan]);
     miss[Tags] = address(tags);
     miss[Lru] = address(scratch[kLru]);
@@ -176,13 +180,13 @@ void device_resolve_a3(at::TensorList values, at::TensorList scratch, at::IntArr
     miss[PlanStride] = scratch[kPlan].stride(0);
 
     // Fallback header, followed by the old arch22 resolver pointer and geometry layouts.
-    // The optional compact-count, legacy swap, mask and stats outputs are unused by C8.
+    // The reverse fallback launch uses the stats slot for the combined counters.
     const auto u64 = [](int64_t value) { return static_cast<uint64_t>(value); };
     const std::array<uint64_t, kFallbackWords> fallback{
         miss[Result], miss[Groups], miss[Reverse], miss[OwnerRows], miss[BankWidth],
         address(logical), address(requests), address(states), address(source), address(resident),
         miss[HotTable], miss[Tags], miss[Lru], address(scratch[kVirtual]), miss[Attention], miss[Plan],
-        0, 0, 0, 0, 0, 0, address(scratch[kFallbackStatus]), address(values[kValidRows]),
+        0, 0, 0, 0, 0, stats ? address(*stats) : 0, address(scratch[kFallbackStatus]), address(values[kValidRows]),
         miss[Rows], miss[TopK], miss[Hot], u64(geometry[kHostRows]), u64(logical.stride(0)),
         u64(states.numel()), miss[StateRows], u64(source.size(0)), u64(source.size(1)), u64(source.stride(0)),
         u64(geometry[kSourceBlock]), u64(resident.size(0)), u64(resident.size(1)), u64(resident.stride(0)),
@@ -212,9 +216,11 @@ void device_resolve_a3(at::TensorList values, at::TensorList scratch, at::IntArr
 
 TORCH_LIBRARY_FRAGMENT(_C_ascend, ops)
 {
-    ops.def("hisparse_device_resolve_a3(Tensor[] values, Tensor(a!)[] scratch, int[] geometry) -> ()");
+    ops.def("hisparse_device_resolve_a3(Tensor[] values, Tensor(a!)[] scratch, int[] geometry, "
+            "Tensor(b!)? stats=None) -> ()");
     ops.impl("hisparse_device_resolve_a3", c10::DispatchKey::PrivateUse1, &vllm_ascend::hisparse::device_resolve_a3);
-    ops.impl("hisparse_device_resolve_a3", c10::DispatchKey::Meta, [](at::TensorList, at::TensorList, at::IntArrayRef) {});
+    ops.impl("hisparse_device_resolve_a3", c10::DispatchKey::Meta,
+             [](at::TensorList, at::TensorList, at::IntArrayRef, const std::optional<at::Tensor>&) {});
 }
 
 #endif  // VLLM_ASCEND_ENABLE_SPARSE_KV_OFFLOAD

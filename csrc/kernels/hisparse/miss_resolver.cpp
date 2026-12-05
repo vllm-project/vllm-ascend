@@ -11,6 +11,7 @@ namespace {
 constexpr int32_t kMaxQueries = 14;
 constexpr int32_t kPartitions = kMaxQueries * (kMaxTopK / kTile);
 constexpr int32_t kLruTile = 1024;
+constexpr int32_t kHotBlockRows = 128;
 constexpr int32_t kWriter = 0x40000000;
 
 template <HardEvent event>
@@ -63,9 +64,9 @@ public:
             int64_t(first) + queryRows > args[Rows] || state < 0 || state >= args[StateRows] ||
             owner < 0 || owner >= args[OwnerRows] || request < 0 || request >= args[RequestRows] ||
             topk <= 0 || topk > kMaxTopK || topk % kTile || hot <= 0 || hot > kMaxHot ||
-            args[TagStride] < hot || args[LruStride] < hot || args[PlanStride] < topk + kPlanSuffix ||
+            args[TagStride] < hot || args[LruStride] < hot || args[PlanStride] != topk + kPlanSuffix ||
             args[TableStride] < args[TableWidth] || !args[TableWidth] ||
-            !args[HotBlock] || !args[BankWidth] || !args[AttentionStride] || !args[AttentionCapacity]) {
+            args[HotBlock] != kHotBlockRows || !args[BankWidth] || !args[AttentionStride] || !args[AttentionCapacity]) {
             PublishStatus(Unsupported);
             return;
         }
@@ -171,30 +172,27 @@ private:
 
         Duplicate(lookup, int32_t(-1), kHashSize);
         Sync<HardEvent::V_S>(pipe);
-        const auto hosts = Global<int32_t>(args[MissHost]);
-        const auto columns = Global<int32_t>(args[MissCol]);
-        // The protection and old-LRU rows are still idle. Use their storage
-        // to load both packet planes once per query, including unused lanes.
-        const auto hostRow = protectedSlots.ReinterpretCast<int32_t>();
-        const auto columnRow = oldLru.ReinterpretCast<int32_t>();
+        static_assert(kTile == 128);
+        const auto packed = Global<int32_t>(args[MissPackets]);
+        // The protection row is idle until ProtectHits.
+        const auto packedRow = protectedSlots.ReinterpretCast<int32_t>();
         for (int32_t row = 0; row < queryRows; ++row) {
             int32_t rowReferences = 0;
             for (int32_t t = 0; t < packetsPerRow; ++t) rowReferences += packets.GetValue(row * packetsPerRow + t);
             if (!rowReferences) continue;
             const int64_t rowBase = int64_t(first + row) * topk;
             Sync<HardEvent::S_MTE2>(pipe);
-            Load(hostRow, hosts[rowBase], topk);
-            Load(columnRow, columns[rowBase], topk);
+            Load(packedRow, packed[rowBase], topk);
             Sync<HardEvent::MTE2_S>(pipe);
             for (int32_t t = 0; t < packetsPerRow; ++t) {
                 const int32_t count = packets.GetValue(row * packetsPerRow + t);
                 const int32_t start = t * kTile;
                 int32_t last = start - 1;
                 for (int32_t j = 0; j < count; ++j) {
-                    const int32_t host = hostRow.GetValue(start + j);
-                    const int32_t col = columnRow.GetValue(start + j);
-                    if (host < 0 || host > INT32_MAX - 2 || host >= args[BankWidth] || col <= last ||
-                        col >= start + kTile) return InvalidPacket;
+                    const int32_t word = packedRow.GetValue(start + j);
+                    const int32_t host = uint32_t(word) >> 7;
+                    const int32_t col = start + (word & (kTile - 1));
+                    if (word < 0 || host >= args[BankWidth] || col <= last) return InvalidPacket;
                     last = col;
                     const int32_t prior = misses;
                     const int32_t index = Lookup(host);
@@ -241,7 +239,7 @@ private:
     {
         if (!misses) return Complete;
         const auto table = Global<int32_t>(args[HotTable]);
-        const int32_t hotBlock = args[HotBlock];
+        constexpr int32_t hotBlock = kHotBlockRows;
         const int64_t tableBase = int64_t(request) * args[TableStride];
         const int32_t pages = 1 + (hot - 1) / hotBlock;
         auto localTable = hitInput.ReinterpretCast<int32_t>();
@@ -349,37 +347,51 @@ private:
 
     __aicore__ inline void PublishMisses()
     {
+        constexpr int32_t kPair = 2;
+        static_assert(kMaxHot * sizeof(int16_t) >= kPair * (kMaxTopK + kPlanSuffix) * sizeof(int32_t));
         auto attention = Global<int32_t>(args[Attention]);
         auto plan = Global<int32_t>(args[Plan]);
-        // LRU publication no longer needs the protection row. Reuse it to
-        // publish whole 32-byte-aligned plan records with MTE3. Two adjacent
-        // rows can otherwise share a scalar GM cache line across AIVs.
-        auto planRow = protectedSlots.ReinterpretCast<int32_t>();
+        // Cache state and LRU are already published. Reuse their UB buffers
+        // to publish adjacent query rows without scalar GM writes.
+        auto attentionRows = oldLru.ReinterpretCast<int32_t>();
+        auto planRows = protectedSlots.ReinterpretCast<int32_t>();
+        const int32_t width = topk + kPlanSuffix;
         int32_t i = 0;
-        for (int32_t row = 0; row < queryRows && i < references; ++row) {
-            if (refs.GetValue(kMissLimit + i) >= (row + 1) * topk) continue;
+        for (int32_t row = 0; row < queryRows && i < references; row += kPair) {
+            const int32_t n = queryRows - row < kPair ? queryRows - row : kPair;
+            if (refs.GetValue(kMissLimit + i) >= (row + n) * topk) continue;
             const int64_t attentionBase = int64_t(first + row) * topk;
             const int64_t planBase = int64_t(first + row) * args[PlanStride];
+            Sync<HardEvent::S_MTE2>(pipe);
+            Load(attentionRows, attention[attentionBase], n * topk);
             Sync<HardEvent::S_V>(pipe);
-            Duplicate(planRow, int32_t(-1), topk);
+            Duplicate(planRows, int32_t(-1), n * width);
             Sync<HardEvent::V_S>(pipe);
-            uint64_t bitmap = 0;
-            while (i < references && refs.GetValue(kMissLimit + i) < (row + 1) * topk) {
-                const int32_t col = refs.GetValue(kMissLimit + i) - row * topk;
-                const int32_t entry = refs.GetValue(i);
-                const int32_t id = entry & ~kWriter;
-                const int32_t host = uniqueData.GetValue(id);
-                attention.SetValue(attentionBase + col, uniqueData.GetValue(kMissLimit + id));
-                planRow.SetValue(col, entry & kWriter ? host : -host - 2);
-                bitmap |= uint64_t(1) << (col / kPlanGroup);
-                ++i;
+            Sync<HardEvent::MTE2_S>(pipe);
+            for (int32_t offset = 0; offset < n; ++offset) {
+                const int32_t firstCol = (row + offset) * topk;
+                auto attentionRow = attentionRows[offset * topk];
+                auto planRow = planRows[offset * width];
+                uint64_t bitmap = 0;
+                while (i < references && refs.GetValue(kMissLimit + i) < firstCol + topk) {
+                    const int32_t col = refs.GetValue(kMissLimit + i) - firstCol;
+                    const int32_t entry = refs.GetValue(i);
+                    const int32_t id = entry & ~kWriter;
+                    const int32_t host = uniqueData.GetValue(id);
+                    attentionRow.SetValue(col, uniqueData.GetValue(kMissLimit + id));
+                    planRow.SetValue(col, entry & kWriter ? host : -host - 2);
+                    bitmap |= uint64_t(1) << (col / kPlanGroup);
+                    ++i;
+                }
+                planRow.SetValue(topk, int32_t(bitmap));
+                planRow.SetValue(topk + 1, int32_t(bitmap >> 32));
+                for (int32_t lane = 2; lane < kPlanSuffix; ++lane) planRow.SetValue(topk + lane, 0);
             }
-            planRow.SetValue(topk, int32_t(bitmap));
-            planRow.SetValue(topk + 1, int32_t(bitmap >> 32));
-            for (int32_t lane = 2; lane < kPlanSuffix; ++lane) planRow.SetValue(topk + lane, 0);
             Sync<HardEvent::S_MTE3>(pipe);
-            DataCopyPad(plan[planBase], planRow,
-                        DataCopyExtParams{1, uint32_t((topk + kPlanSuffix) * sizeof(int32_t)), 0, 0, 0});
+            DataCopyPad(attention[attentionBase], attentionRows,
+                        DataCopyExtParams{1, uint32_t(n * topk * sizeof(int32_t)), 0, 0, 0});
+            DataCopyPad(plan[planBase], planRows,
+                        DataCopyExtParams{1, uint32_t(n * width * sizeof(int32_t)), 0, 0, 0});
             Sync<HardEvent::MTE3_S>(pipe);
         }
     }
@@ -397,7 +409,7 @@ private:
 
 extern "C" __global__ __aicore__ void hisparse_device_miss_kernel(
     uint64_t groupsAddress, uint64_t attentionAddress, uint64_t flagsAddress, uint64_t missCountAddress, uint64_t badCountAddress,
-    uint64_t missHostAddress, uint64_t missColAddress, uint64_t planAddress, uint64_t tagsAddress, uint64_t lruAddress,
+    uint64_t missPacketsAddress, uint64_t planAddress, uint64_t tagsAddress, uint64_t lruAddress,
     uint64_t reverseAddress, uint64_t hotTableAddress, uint64_t statusAddress, uint64_t rows, uint64_t topk,
     uint64_t groupCount, uint64_t stateRows, uint64_t ownerRows, uint64_t hot, uint64_t bankWidth,
     uint64_t requestRows, uint64_t tableWidth, uint64_t tableStride, uint64_t hotBlock, uint64_t attentionStride,
@@ -406,7 +418,10 @@ extern "C" __global__ __aicore__ void hisparse_device_miss_kernel(
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     TPipe pipe;
     MissResolver op(pipe);
-    const uint64_t args[DescriptorWords] = {groupsAddress, attentionAddress, flagsAddress, missCountAddress, badCountAddress, missHostAddress, missColAddress, planAddress, tagsAddress, lruAddress, reverseAddress, hotTableAddress, statusAddress, rows, topk, groupCount, stateRows, ownerRows, hot, bankWidth, requestRows, tableWidth, tableStride, hotBlock, attentionStride, attentionCapacity, maxUnion, tagStride, lruStride, planStride};
+    const uint64_t args[DescriptorWords] = {groupsAddress, attentionAddress, flagsAddress, missCountAddress,
+        badCountAddress, missPacketsAddress, planAddress, tagsAddress, lruAddress, reverseAddress, hotTableAddress,
+        statusAddress, rows, topk, groupCount, stateRows, ownerRows, hot, bankWidth, requestRows, tableWidth,
+        tableStride, hotBlock, attentionStride, attentionCapacity, maxUnion, tagStride, lruStride, planStride};
     op.Process(args);
 }
 
@@ -418,5 +433,5 @@ extern "C" void hisparse_launch_miss_resolver(uint32_t blocks, void *stream, con
         descriptor[10], descriptor[11], descriptor[12], descriptor[13], descriptor[14],
         descriptor[15], descriptor[16], descriptor[17], descriptor[18], descriptor[19],
         descriptor[20], descriptor[21], descriptor[22], descriptor[23], descriptor[24],
-        descriptor[25], descriptor[26], descriptor[27], descriptor[28], descriptor[29]);
+        descriptor[25], descriptor[26], descriptor[27], descriptor[28]);
 }

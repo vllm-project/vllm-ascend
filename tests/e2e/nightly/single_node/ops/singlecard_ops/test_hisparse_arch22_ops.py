@@ -48,7 +48,7 @@ def mapped_host_allocator(_require_arch22):
     return allocate_mapped_host
 
 
-@pytest.mark.parametrize("queries", [1, 4])
+@pytest.mark.parametrize("queries", [1, 3, 4])
 def test_a3_device_resolver_replays_padding_and_request_fallback(queries):
     if get_ascend_device_type() != AscendDeviceType.A3:
         pytest.skip("requires the Ascend A3 device resolver")
@@ -78,7 +78,8 @@ def test_a3_device_resolver_replays_padding_and_request_fallback(queries):
     expected_tags, expected_order = tags.clone(), order.clone()
     attention = torch.empty_like(logical)
     plan = torch.empty((rows, topk + 8), device=device, dtype=torch.int32)
-    stats = torch.zeros(2, device=device, dtype=torch.int64)
+    stats = torch.tensor([2**40, 2**41], device=device, dtype=torch.int64)
+    expected_stats = stats.clone()
     state = DeviceResolverWorkspace(tags, geometry[0], rows)
 
     def reference():
@@ -120,13 +121,13 @@ def test_a3_device_resolver_replays_padding_and_request_fallback(queries):
             # The legacy fallback must install a new mapping that the next
             # fast replay observes as Hot.
             logical[queries, 1] = invalid_token
-            stats.zero_()
             ref_attention, ref_plan, ref_stats = reference()
+            expected_stats.add_(ref_stats)
             graph.replay()
             for actual, expected in (
                 (attention, ref_attention),
                 (plan, ref_plan),
-                (stats, ref_stats),
+                (stats, expected_stats),
                 (tags, expected_tags),
                 (order, expected_order),
             ):

@@ -24,7 +24,7 @@ enum Status : int32_t { Complete = 0, Unsupported = 1, InvalidPositions = 2, Mis
 // All pointer and shape lanes are uint64 on the little-endian host and AIV.
 // The caller retains the pointed-to tensors for the lifetime of the captured graph.
 enum Operand : int32_t {
-    Groups, Attention, HitSlots, MissCount, BadCount, MissHost, MissCol, Plan, Tags, Lru, Reverse, HotTable, Result,
+    Groups, Attention, HitSlots, MissCount, BadCount, MissPackets, Plan, Tags, Lru, Reverse, HotTable, Result,
     Rows, TopK, GroupCount, StateRows, OwnerRows, Hot, BankWidth, RequestRows, TableWidth, TableStride,
     HotBlock, AttentionStride, AttentionCapacity, MaxUnion, TagStride, LruStride, PlanStride,
     DescriptorWords

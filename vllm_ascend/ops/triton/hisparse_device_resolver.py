@@ -11,6 +11,66 @@ _sort = _resolve_triton_ascend_op("sort") if HAS_TRITON else None
 
 
 @triton.jit
+def _gather_table_row(
+    table,
+    row,
+    column,
+    row_valid,
+    NUM_ROWS: tl.constexpr,
+    COLS: tl.constexpr,
+    PADDED: tl.constexpr,
+    ROW_STRIDE: tl.constexpr,
+    COL_STRIDE: tl.constexpr,
+    MISSING: tl.constexpr,
+):
+    # Use aligned vector reads for the dense row. Gather from UB afterward.
+    # Bound row and gather indices even when the caller will mask their lanes.
+    safe_row = tl.minimum(tl.maximum(row, 0), NUM_ROWS - 1)
+    dense_column = tl.arange(0, PADDED)
+    dense = tl.load(
+        table + safe_row * ROW_STRIDE + dense_column * COL_STRIDE,
+        row_valid & (dense_column < COLS),
+        other=MISSING,
+    )
+    safe_column = tl.minimum(tl.maximum(column, 0), COLS - 1)
+    # A3 tl.gather exposes FP32, not INT32. Bitcasts preserve exact page IDs.
+    return tl.gather(dense.to(tl.float32, bitcast=True), safe_column, 0).to(tl.int32, bitcast=True)
+
+
+@triton.jit
+def _read_page_table(
+    table,
+    row,
+    column,
+    row_valid,
+    valid,
+    NUM_ROWS: tl.constexpr,
+    COLS: tl.constexpr,
+    PADDED: tl.constexpr,
+    ROW_STRIDE: tl.constexpr,
+    COL_STRIDE: tl.constexpr,
+    MISSING: tl.constexpr,
+):
+    # Keep the page-table working set bounded for long-context deployments.
+    if PADDED <= 2048:
+        return _gather_table_row(
+            table,
+            row,
+            column,
+            row_valid,
+            NUM_ROWS,
+            COLS,
+            PADDED,
+            ROW_STRIDE,
+            COL_STRIDE,
+            MISSING,
+        )
+    safe_row = tl.minimum(tl.maximum(row, 0), NUM_ROWS - 1)
+    safe_column = tl.minimum(tl.maximum(column, 0), COLS - 1)
+    return tl.load(table + safe_row * ROW_STRIDE + safe_column * COL_STRIDE, valid, other=MISSING)
+
+
+@triton.jit
 def _translate_addresses(
     logical,
     requests,
@@ -39,6 +99,8 @@ def _translate_addresses(
     SOURCE_C: tl.constexpr,
     RESIDENT_R: tl.constexpr,
     RESIDENT_C: tl.constexpr,
+    SOURCE_PAD: tl.constexpr,
+    RESIDENT_PAD: tl.constexpr,
 ):
     row = tl.program_id(0)
     col = tl.program_id(1) * TILE + tl.arange(0, TILE)
@@ -49,14 +111,40 @@ def _translate_addresses(
     logical_id = tl.maximum(token, 0)
     resident_col = logical_id // RESIDENT_BLOCK
     resident_offset = logical_id % RESIDENT_BLOCK
-    resident_valid = (token >= 0) & (state < RESIDENT_ROWS) & (resident_col < RESIDENT_COLS)
-    resident_page = tl.load(resident + state * RESIDENT_R + resident_col * RESIDENT_C, resident_valid, other=-1)
+    resident_row_valid = (state >= 0) & (state < RESIDENT_ROWS)
+    resident_valid = (token >= 0) & resident_row_valid & (resident_col < RESIDENT_COLS)
+    resident_page = _read_page_table(
+        resident,
+        state,
+        resident_col,
+        resident_row_valid,
+        resident_valid,
+        RESIDENT_ROWS,
+        RESIDENT_COLS,
+        RESIDENT_PAD,
+        RESIDENT_R,
+        RESIDENT_C,
+        -1,
+    )
     hbm = resident_valid & (resident_page >= 0) & (resident_page != NULL_BLOCK)
     hbm &= resident_page <= (2147483647 - resident_offset) // RESIDENT_BLOCK
     source_col = logical_id // SOURCE_BLOCK
     source_offset = logical_id % SOURCE_BLOCK
-    source_valid = (token >= 0) & ~hbm & (request < SOURCE_ROWS) & (source_col < SOURCE_COLS)
-    source_page = tl.load(source + request * SOURCE_R + source_col * SOURCE_C, source_valid, other=0)
+    source_row_valid = (request >= 0) & (request < SOURCE_ROWS)
+    source_valid = (token >= 0) & ~hbm & source_row_valid & (source_col < SOURCE_COLS)
+    source_page = _read_page_table(
+        source,
+        request,
+        source_col,
+        source_row_valid,
+        source_valid,
+        SOURCE_ROWS,
+        SOURCE_COLS,
+        SOURCE_PAD,
+        SOURCE_R,
+        SOURCE_C,
+        0,
+    )
     source_valid &= (source_page > 0) & (source_page <= (HOST_ROWS - 1 - source_offset) // SOURCE_BLOCK)
     host = tl.where(source_valid, source_page, 0) * SOURCE_BLOCK + source_offset
     hbm_row = tl.where(hbm, resident_page, 0) * RESIDENT_BLOCK + resident_offset
@@ -78,8 +166,7 @@ def _pack_misses(
     hit_slots,
     miss_count,
     bad_count,
-    miss_host,
-    miss_col,
+    miss_packets,
     plan,
     groups,
     row_owners,
@@ -96,6 +183,7 @@ def _pack_misses(
     STATE_STRIDE: tl.constexpr,
     TAG_R: tl.constexpr,
     TAG_C: tl.constexpr,
+    TAG_PAD: tl.constexpr,
     TABLE_R: tl.constexpr,
     TABLE_C: tl.constexpr,
     PLAN_R: tl.constexpr,
@@ -132,7 +220,18 @@ def _pack_misses(
     slot_ok = source_valid & (slot >= 0) & (slot < HOT)
     safe_state = tl.minimum(tl.maximum(state, 0), TAG_ROWS - 1)
     safe_slot = tl.minimum(tl.maximum(slot, 0), HOT - 1)
-    tag = tl.load(tags + safe_state * TAG_R + safe_slot * TAG_C, slot_ok, other=-1)
+    tag = _gather_table_row(
+        tags,
+        safe_state,
+        safe_slot,
+        owner_ok,
+        TAG_ROWS,
+        HOT,
+        TAG_PAD,
+        TAG_R,
+        TAG_C,
+        -1,
+    )
     hit = slot_ok & (tag == host)
     block_column = safe_slot // HOT_BLOCK
     block_no = tl.arange(0, TABLE_PAD)
@@ -194,14 +293,15 @@ def _pack_misses(
         at = tl.minimum(order, TILE - 1).to(tl.int32)
         sorted_host = tl.gather(host.to(tl.float32), at, 0).to(tl.int32)
         position = packet * TILE + lane
-        tl.store(miss_host + position, sorted_host, lane < count)
-        tl.store(miss_col + position, tile * TILE + at, lane < count)
+        # The Host row fits in 24 bits. Attach the 7-bit tile lane after the FP32 gather.
+        packet_word = (sorted_host << 7) | at
+        tl.store(miss_packets + position, packet_word, lane < count)
 
 
 def build_device_resolve_packets(inputs, reverse, owners, translated, outputs, geometry):
     """Publish physical hits and Host miss packets in-place on the current stream."""
     logical, table, requests, states, source, resident, live, tags, _ = inputs
-    attention, hit_slots, miss_count, bad_count, miss_host, miss_col, plan, groups, row_owners = outputs
+    attention, hit_slots, miss_count, bad_count, miss_packets, plan, groups, row_owners = outputs
     rows, topk = logical.shape
     host_rows, hot_block, source_block, resident_block, null, stride, _, capacity = geometry
     grid = (rows, triton.cdiv(topk, TILE))
@@ -228,6 +328,8 @@ def build_device_resolve_packets(inputs, reverse, owners, translated, outputs, g
         states.stride(0),
         *source.stride(),
         *resident.stride(),
+        max(TILE, triton.next_power_of_2(source.shape[1])),
+        max(TILE, triton.next_power_of_2(resident.shape[1])),
         multibuffer=False,
     )
     _pack_misses[grid](
@@ -243,8 +345,7 @@ def build_device_resolve_packets(inputs, reverse, owners, translated, outputs, g
         hit_slots,
         miss_count,
         bad_count,
-        miss_host,
-        miss_col,
+        miss_packets,
         plan,
         groups,
         row_owners,
@@ -259,6 +360,7 @@ def build_device_resolve_packets(inputs, reverse, owners, translated, outputs, g
         requests.stride(0),
         states.stride(0),
         *tags.stride(),
+        triton.next_power_of_2(tags.shape[1]),
         *table.stride(),
         plan.stride(0),
         plan.size(1) - topk,
