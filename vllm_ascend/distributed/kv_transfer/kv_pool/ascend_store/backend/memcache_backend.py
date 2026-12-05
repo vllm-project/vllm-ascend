@@ -608,7 +608,12 @@ class MemcacheBackend(Backend):
             try:
                 size = int(key_info.size())
                 gvas = key_info.gva_list()
-                readable.append(size > 0 and bool(gvas) and int(gvas[0]) > 0)
+                # An SSD descriptor can precede a readable memory replica: once a
+                # key spills to the UBS IO tier, gva_list() comes back as
+                # [0, <readable GVA>, ...] and checking only the first address
+                # reports a prefix miss for data the worker can still load.
+                # Mirrors upstream #22770 (and the same line in #22783).
+                readable.append(size > 0 and bool(gvas) and any(int(gva) > 0 for gva in gvas))
             except (AttributeError, IndexError, TypeError, ValueError) as exc:
                 raise BatchResultShapeError("batch_get_key_info returned invalid key metadata") from exc
         return readable
