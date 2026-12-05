@@ -833,7 +833,8 @@ candidates and the target verifies all seven together.
 
 The experimental path targets Ascend A3 with TP2 and greedy text generation. Use
 standard tensor parallelism, synchronous scheduling, disabled
-prefix caching and a context of at most 3,072 tokens. Set `temperature=0` in
+prefix caching and a context within the draft model's limit (3,072 tokens for
+the tested Qwen3.6-27B DMTP checkpoint). Set `temperature=0` in
 each generation request. The native predictor and its private KV cache are
 replicated on each rank. Its KV storage is allocated for the configured request
 slots and context length, so bound `max-num-seqs` when sizing the engine.

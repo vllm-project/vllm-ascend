@@ -61,9 +61,16 @@ def test_loader_rejects_checkpoint_with_missing_t1_residual():
         model.load_weights(iter([("mtp_prefix_conditioner.down.weight", torch.zeros(2, 4))]))
 
 
-def test_upstream_norm_loading_preserves_zero_centered_context_weights():
+@pytest.mark.parametrize(
+    ("nested", "top_level", "centered"),
+    [(None, None, False), (False, None, False), (True, None, True), (None, True, True), (True, True, True)],
+)
+def test_loader_applies_checkpoint_hidden_norm_convention(nested, top_level, centered):
     model = _tiny_model().model
-    model.config.dflash_config["hidden_norm_zero_centered_gamma"] = True
+    if nested is not None:
+        model.config.dflash_config["hidden_norm_zero_centered_gamma"] = nested
+    if top_level is not None:
+        model.config.hidden_norm_zero_centered_gamma = top_level
     config = MagicMock()
     config.quant_config = None
     config.compilation_config.custom_ops = ["all"]
@@ -74,7 +81,7 @@ def test_upstream_norm_loading_preserves_zero_centered_context_weights():
     weights = [(name, gamma if name == "hidden_norm.weight" else tensor) for name, tensor in weights]
     model.load_weights(iter(weights))
     hidden = torch.tensor([[1.0, -2.0, 3.0, -4.0]])
-    expected = torch.nn.functional.rms_norm(hidden, (4,), eps=1e-6) * (1 + gamma)
+    expected = torch.nn.functional.rms_norm(hidden, (4,), eps=1e-6) * (1 + gamma if centered else gamma)
     torch.testing.assert_close(model.hidden_norm.forward_native(hidden), expected)
 
 

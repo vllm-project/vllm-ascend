@@ -56,9 +56,8 @@ def test_rejects_mismatched_proposal_count(count):
         DMTPSpeculatorConfig.apply_options(spec)
 
 
-def test_non_eager_requires_fa3_and_keeps_scheduling_guards(monkeypatch):
-    from vllm_ascend.worker.v2.spec_decode.dmtp import config as module
-
+@pytest.fixture
+def dmtp_config():
     parallel = SimpleNamespace(
         tensor_parallel_size=2,
         pipeline_parallel_size=1,
@@ -70,21 +69,21 @@ def test_non_eager_requires_fa3_and_keeps_scheduling_guards(monkeypatch):
         dtype=torch.bfloat16,
         quantization=None,
         hf_text_config=SimpleNamespace(
-            model_type="qwen3_5_text", mtp_num_hidden_layers=1, hidden_size=5120, num_hidden_layers=64
+            model_type="qwen3_5_text", mtp_num_hidden_layers=1, hidden_size=4096, num_hidden_layers=32, vocab_size=512
         ),
     )
     draft = SimpleNamespace(
+        max_model_len=3072,
+        dtype=torch.bfloat16,
         quantization=None,
         hf_config=SimpleNamespace(
-            dflash_config={
-                "mtp_prefix_rank": 256,
-                "target_layer_ids": [0, 15, 30, 45, 60],
-                "draft_layer_context_windows": [4096] * 5,
-                "hidden_norm_zero_centered_gamma": True,
-            }
+            hidden_size=4096,
+            num_hidden_layers=3,
+            vocab_size=512,
+            dflash_config={"mtp_prefix_rank": 64, "target_layer_ids": [0, 12, 25]},
         ),
     )
-    config = SimpleNamespace(
+    return SimpleNamespace(
         speculative_config=SimpleNamespace(
             custom_method="dmtp",
             draft_parallel_config=parallel,
@@ -96,13 +95,97 @@ def test_non_eager_requires_fa3_and_keeps_scheduling_guards(monkeypatch):
             kv_cache_dtype=None,
             num_speculative_tokens_per_batch_size=None,
         ),
-        model_config=SimpleNamespace(enforce_eager=False, max_model_len=3072, multimodal_config=None),
+        model_config=SimpleNamespace(enforce_eager=True, max_model_len=3072, multimodal_config=None),
         scheduler_config=SimpleNamespace(async_scheduling=False),
         cache_config=SimpleNamespace(cache_dtype="auto", enable_prefix_caching=False),
         parallel_config=parallel,
         kv_transfer_config=None,
         lora_config=None,
     )
+
+
+def test_accepts_compatible_dmtp_checkpoint(dmtp_config):
+    validate_dmtp_engine_config(dmtp_config)
+    draft = dmtp_config.speculative_config.draft_model_config.hf_config
+    draft.target_hidden_size = 4096
+    draft.num_target_layers = 32
+    draft.dflash_config.update(
+        native_hidden_layer=31, draft_layer_context_windows=[3072, 4096, 8192], hidden_norm_zero_centered_gamma=False
+    )
+    validate_dmtp_engine_config(dmtp_config)
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [("hidden_size", 2048), ("target_hidden_size", 2048), ("vocab_size", 1024), ("num_target_layers", 48)],
+)
+def test_rejects_incompatible_target_dimensions(dmtp_config, name, value):
+    setattr(dmtp_config.speculative_config.draft_model_config.hf_config, name, value)
+    with pytest.raises(ValueError):
+        validate_dmtp_engine_config(dmtp_config)
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("native_hidden_layer", 30),
+        ("mtp_prefix_rank", 0),
+        ("mtp_prefix_rank", 2.5),
+        ("target_layer_ids", [-1, 12]),
+        ("target_layer_ids", [0, 32]),
+        ("target_layer_ids", [12, 0]),
+        ("target_layer_ids", [0, 0]),
+        ("draft_layer_context_windows", [4096, 4096]),
+        ("draft_layer_context_windows", [4096, 3071, 4096]),
+    ],
+)
+def test_rejects_incompatible_draft_layout(dmtp_config, name, value):
+    layout = dmtp_config.speculative_config.draft_model_config.hf_config.dflash_config
+    layout[name] = value
+    with pytest.raises(ValueError):
+        validate_dmtp_engine_config(dmtp_config)
+
+
+def test_checks_the_capture_layers_selected_by_vllm(dmtp_config):
+    draft = dmtp_config.speculative_config.draft_model_config.hf_config
+    draft.dflash_config["target_layer_ids"] = [40]
+    draft.eagle_aux_hidden_state_layer_ids = [0, 13, 32]
+    validate_dmtp_engine_config(dmtp_config)
+    draft.dflash_config["target_layer_ids"] = [0, 12, 25]
+    draft.eagle_aux_hidden_state_layer_ids = [33]
+    with pytest.raises(ValueError):
+        validate_dmtp_engine_config(dmtp_config)
+
+
+def test_uses_default_target_captures_when_context_projection_fits(dmtp_config):
+    draft = dmtp_config.speculative_config.draft_model_config.hf_config
+    del draft.dflash_config["target_layer_ids"]
+    validate_dmtp_engine_config(dmtp_config)
+    draft.num_hidden_layers = 4
+    with pytest.raises(ValueError):
+        validate_dmtp_engine_config(dmtp_config)
+
+
+def test_uses_configured_draft_context_limit(dmtp_config):
+    draft = dmtp_config.speculative_config.draft_model_config
+    dmtp_config.model_config.max_model_len = 6144
+    with pytest.raises(ValueError, match="3072"):
+        validate_dmtp_engine_config(dmtp_config)
+    draft.max_model_len = 6144
+    validate_dmtp_engine_config(dmtp_config)
+
+
+def test_rejects_non_bf16_draft(dmtp_config):
+    dmtp_config.speculative_config.draft_model_config.dtype = torch.float16
+    with pytest.raises(ValueError):
+        validate_dmtp_engine_config(dmtp_config)
+
+
+def test_non_eager_requires_fa3_and_keeps_scheduling_guards(dmtp_config, monkeypatch):
+    from vllm_ascend.worker.v2.spec_decode.dmtp import config as module
+
+    config = dmtp_config
+    config.model_config.enforce_eager = False
     monkeypatch.setattr(module, "find_spec", lambda _: None)
     with pytest.raises(ValueError, match="requires flash_attn_npu_3"):
         validate_dmtp_engine_config(config)
@@ -120,12 +203,6 @@ def test_non_eager_requires_fa3_and_keeps_scheduling_guards(monkeypatch):
         validate_dmtp_engine_config(config)
     config.speculative_config.kv_cache_dtype = None
     validate_dmtp_engine_config(config)
-    for key in ("draft_layer_context_windows", "hidden_norm_zero_centered_gamma"):
-        layout = draft.hf_config.dflash_config
-        value = layout.pop(key)
-        with pytest.raises(ValueError, match=key):
-            validate_dmtp_engine_config(config)
-        layout[key] = value
     config.scheduler_config.async_scheduling = True
     with pytest.raises(ValueError, match="--no-async-scheduling"):
         validate_dmtp_engine_config(config)

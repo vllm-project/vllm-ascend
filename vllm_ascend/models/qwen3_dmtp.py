@@ -25,11 +25,14 @@ class Qwen3DMTPModel(DFlash2Qwen3Model):
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         source_names: set[str] = set()
+        zero_centered_gamma = self.config.dflash_config.get("hidden_norm_zero_centered_gamma", False) or getattr(
+            self.config, "hidden_norm_zero_centered_gamma", False
+        )
 
         def record_sources():
             for name, tensor in weights:
                 source_names.add(name)
-                if name == "hidden_norm.weight" and self.config.dflash_config.get("hidden_norm_zero_centered_gamma"):
+                if name == "hidden_norm.weight" and zero_centered_gamma:
                     # The checkpoint exports gamma as an offset. Both context
                     # projection paths read the same ordinary RMSNorm weight.
                     tensor = (tensor.float() + 1).to(tensor.dtype)
