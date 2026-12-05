@@ -37,5 +37,9 @@ class AscendEagleSpeculator(AscendTargetDependentARSpeculator, EagleSpeculator):
             draft_vllm_config.parallel_config,
             enable_expert_parallel=False,
             enable_eplb=False,
+            eplb_config=replace(
+                draft_vllm_config.parallel_config.eplb_config,
+                num_redundant_experts=0,
+            ),
         )
         return draft_vllm_config
