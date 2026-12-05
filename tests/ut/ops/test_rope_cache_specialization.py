@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import ast
+import math
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -17,8 +18,29 @@ def wrapper(request):
     functions: list[ast.stmt] = [
         node
         for node in tree.body
-        if isinstance(node, ast.FunctionDef) and node.name in ("_validate_rope_positions", f"triton_{name}")
+        if isinstance(node, ast.FunctionDef)
+        and node.name
+        in (
+            "_validate_rope_positions",
+            "_validate_scalars",
+            "_layout_valid",
+            "_get_ub_capacity",
+            "_t1_grouped_eligible",
+            "_select_tiling",
+            f"triton_{name}",
+        )
     ]
+    functions.extend(
+        node
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and any(
+            isinstance(target, ast.Name)
+            and target.id.startswith("_")
+            and isinstance(node.value, (ast.Constant, ast.BinOp))
+            for target in node.targets
+        )
+    )
     launches = []
 
     class RecordedKernel:
@@ -33,6 +55,11 @@ def wrapper(request):
 
     namespace = {
         "torch": torch,
+        "math": math,
+        "envs": SimpleNamespace(VLLM_ASCEND_SPLIT_QKV_RMSNORM_MROPE_BLOCK_M=2),
+        "get_ub_size_bytes": lambda: 192 * 1024,
+        "working_set": lambda *args: 1,
+        "_M2_KERNEL": RecordedKernel("split_m2"),
         "triton": SimpleNamespace(
             next_power_of_2=lambda n: 1 << (n - 1).bit_length(), cdiv=lambda n, d: (n + d - 1) // d
         ),
@@ -40,6 +67,9 @@ def wrapper(request):
         "_qsa_rmsnorm_mrope_kernel": RecordedKernel("qsa"),
         "split_qkv_rmsnorm_mrope_kernel": RecordedKernel("split"),
     }
+    model = path.parent / "ac_working_set.py"
+    if name == "split_qkv_rmsnorm_mrope":
+        exec(compile(model.read_text(), str(model), "exec"), namespace)
     exec(compile(ast.Module(body=functions, type_ignores=[]), str(path), "exec"), namespace)
 
     def invoke(rows, cache, positions=None, weight=None):
@@ -136,7 +166,7 @@ def test_dynamic_cache_metadata_uses_runtime_parameters_without_specialization(n
     assert metadata <= set(ast.literal_eval(controls))
     for parameter in metadata:
         assert arguments[parameter].annotation is None
-    for parameter in ("GATHER_CACHE", "ROPE_DIM"):
+    for parameter in ("GATHER_CACHE", "ROPE_DIM" if name == "qsa_rmsnorm_mrope" else "rope_dim"):
         annotation = arguments[parameter].annotation
         assert annotation is not None
         assert ast.unparse(annotation) == "tl.constexpr"
