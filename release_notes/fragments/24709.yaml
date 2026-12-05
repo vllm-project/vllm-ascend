@@ -1,7 +1,0 @@
-pr: 24709
-entries:
-  - category: performance
-    text: >-
-      Kimi K3 automatically overlaps more routing, shared-expert, and TP collective
-      work when shared-expert multistream is enabled with staged MC2 and compatible
-      latent projection quantization.
