@@ -206,135 +206,178 @@ def test_pull_reads_one_descriptor_per_packed_mla_page():
     assert _flatten_chunks(local, peer, sizes) == ([108, 124], [1020, 1050], [6, 6])
 
 
-@pytest.mark.parametrize("num_main_layers", [1, 3])
-@pytest.mark.parametrize("cached_tokens", [0, 128])
-def test_hisparse_pull_from_dcp_producer(cached_tokens, num_main_layers):
-    block_size = 128
-    prompt_tokens = 2 * block_size + 1
-    host_page_bytes = block_size * 3
-    indexer_page_bytes = block_size * 16
-    host_layers = [f"layer.{i}.main" for i in range(num_main_layers)]
-    host = [bytearray(4 * host_page_bytes) for _ in host_layers]
-    indexer = bytearray(7 * indexer_page_bytes)
+class TestHiSparseDCPPull:
+    BLOCK_SIZE = 128
+    NOPE_PAGE_BYTES = 2 * BLOCK_SIZE
+    ROPE_PAGE_BYTES = BLOCK_SIZE
+    HOST_PAGE_BYTES = NOPE_PAGE_BYTES + ROPE_PAGE_BYTES
+    INDEXER_PAGE_BYTES = 16 * BLOCK_SIZE
+    P_MAIN_BLOCK_IDS = (1, 2)
+    P_INDEXER_BLOCK_IDS = (3, 5)
 
-    # Each P rank has both logical page IDs, but owns different sequence stripes.
-    # Every P rank has the full Indexer sequence in its replicated layout.
-    def producer_pages(page_bytes, markers):
-        return b"".join(bytes([marker]) * page_bytes for marker in markers)
+    @pytest.mark.parametrize("dcp_size", [2, 3], ids=["dcp2", "dcp3"])
+    @pytest.mark.parametrize("num_main_layers", [1, 3])
+    @pytest.mark.parametrize("cached_pages", [0, 1])
+    def test_hisparse_pull_from_dcp_producer(self, dcp_size, num_main_layers, cached_pages):
+        # One full stripe per P rank, then a single token at the start of the next rank-0 page.
+        num_pages = dcp_size + 1
+        prompt_tokens = dcp_size * self.BLOCK_SIZE + 1
+        cached_tokens = cached_pages * self.BLOCK_SIZE
+        host_layers = [f"layer.{i}.main" for i in range(num_main_layers)]
+        local_blocks = (list(range(1, num_pages + 1)), list(range(num_pages + 1, 2 * num_pages + 1)))
+        host = [bytearray((num_pages + 1) * self.HOST_PAGE_BYTES) for _ in host_layers]
+        indexer = bytearray((2 * num_pages + 1) * self.INDEXER_PAGE_BYTES)
+        destinations = [*host, indexer]
 
-    # P publishes a different layer order. Distinct payloads detect mixing up
-    # layers even when they share a spec and have identical block IDs.
-    # P's Indexer scheduler blocks 3 and 5 expand to kernel pages 6, 7, 10, 11.
-    # Unused pages stay zero so a wrong block table cannot yield the same bytes.
-    indexer_markers = [0] * 12
-    indexer_markers[6], indexer_markers[7], indexer_markers[10] = 31, 32, 33
-    indexer_data = producer_pages(indexer_page_bytes, indexer_markers)
-    remote_buffers = []
-    for rank in range(2):
-        layers = [[ctypes.create_string_buffer(indexer_data)]]
-        for layer in reversed(range(num_main_layers)):
-            marker = 40 * layer + rank
-            nope_data = producer_pages(2 * block_size, [0, 11 + marker, 13 + marker])
-            rope_data = producer_pages(block_size, [0, 21 + marker, 23 + marker])
-            layers.append([ctypes.create_string_buffer(nope_data), ctypes.create_string_buffer(rope_data)])
-        remote_buffers.append(layers)
-    destinations = [*host, indexer]
-    thread, _ = pull_layout()
-    thread.tp_rank = thread.dcp_rank = 0
-    thread.dcp_size = 1
-    thread.layer_names = [*host_layers, "indexer"]
-    thread.group_indices = thread.spec_indices = [0] * num_main_layers + [1]
-    thread.layer_block_sizes = [block_size] * len(destinations)
-    thread.kv_cache_specs = [
-        MLAAttentionSpec(block_size=block_size, num_kv_heads=1, head_size=3, dtype=torch.uint8),
-        make_sfa_indexer_spec(block_size, replication_size=1),
-    ]
-    thread.kv_cache_config.kv_cache_groups.append(NS(host_resident=False))
-    thread.local_metadata = NS(local_ip="127.0.0.1")
-    thread.kv_caches_base_addr = [[ctypes.addressof(ctypes.c_char.from_buffer(buf))] for buf in destinations]
-    thread.block_lens = thread.block_strides = [[host_page_bytes]] * num_main_layers + [[indexer_page_bytes]]
-    thread.block_size_scales = [[1]] * len(destinations)
-
-    remote = replace(
-        make_pp_metadata(
-            layer_names=["indexer", *reversed(host_layers)],
-            layer_block_sizes=[2 * block_size] + [block_size] * num_main_layers,
-            block_size_scales=[[2]] + [[1, 1]] * num_main_layers,
-            block_lens=[[indexer_page_bytes]] + [[2 * block_size, block_size]] * num_main_layers,
-            block_strides=[[indexer_page_bytes]] + [[2 * block_size, block_size]] * num_main_layers,
-            tp_base_addrs={
-                rank: [list(map(ctypes.addressof, layer)) for layer in buffers]
-                for rank, buffers in enumerate(remote_buffers)
-            },
-        ),
-        group_indices=[1] + [0] * num_main_layers,
-        cp_kv_cache_interleave_size=block_size,
-        indexer_replication_sizes=[2] + [0] * num_main_layers,
-    )
-    handshake = replace(make_metadata_groups(tp_size=2, pp_metadata=remote), dcp_size=2)
-    rank_groups, layer_pairs = thread._build_remote_transfer_layout(handshake)
-    local_blocks = ([1, 2, 3], [4, 5, 6])
-    first_uncached = cached_tokens // block_size
-    request = ReqMeta(
-        local_block_ids=tuple(group[first_uncached:] for group in local_blocks),
-        local_num_prompt_tokens=prompt_tokens,
-        num_external_tokens=prompt_tokens - cached_tokens,
-        num_computed_tokens=cached_tokens,
-        remote_block_ids=([1, 2], [3, 5]),
-        remote_host=handshake.scheduler_host,
-        remote_port=handshake.scheduler_port,
-        remote_engine_id=handshake.engine_id,
-        remote_request_id="prefill",
-        remote_num_prompt_tokens=prompt_tokens,
-        local_full_block_ids=local_blocks,
-    )
-    buckets, _ = thread._build_transfer_block_buckets(
-        remote, layer_pairs[0], rank_groups[0], 1, 2, {"decode": request}, {}
-    )
-
-    local_ranges = [
-        (base, base + len(buf)) for (base,), buf in zip(thread.kv_caches_base_addr, destinations, strict=True)
-    ]
-    peers = remote.metadata_by_pcp_rank[0].metadata_by_tp_rank
-    remote_ranges = {
-        f"{peers[rank].local_ip}:{peers[rank].te_rpc_port}": [
-            (ctypes.addressof(buf), ctypes.addressof(buf) + len(buf) - 1) for layer in buffers for buf in layer
+        # Different Main markers expose page and layer swaps; all Indexer replicas are identical.
+        main_markers = [
+            [(11 + 40 * layer + page, 21 + 40 * layer + page) for page in range(num_pages)]
+            for layer in range(num_main_layers)
         ]
-        for rank, buffers in enumerate(remote_buffers)
-    }
-    indexer_start, indexer_end = local_ranges[-1]
-    main_read_sessions: set[str] = set()
-    indexer_bytes_by_session: dict[str, int] = {}
+        indexer_markers = list(range(31, 31 + num_pages))
+        handshake, remote_buffers = self._make_prefill(dcp_size, host_layers, main_markers, indexer_markers)
+        thread = self._make_decode_thread(host_layers, destinations)
+        request = ReqMeta(
+            local_block_ids=tuple(group[cached_pages:] for group in local_blocks),
+            local_num_prompt_tokens=prompt_tokens,
+            num_external_tokens=prompt_tokens - cached_tokens,
+            num_computed_tokens=cached_tokens,
+            remote_block_ids=(list(self.P_MAIN_BLOCK_IDS), list(self.P_INDEXER_BLOCK_IDS)),
+            remote_host=handshake.scheduler_host,
+            remote_port=handshake.scheduler_port,
+            remote_engine_id=handshake.engine_id,
+            remote_request_id="prefill",
+            remote_num_prompt_tokens=prompt_tokens,
+            local_full_block_ids=local_blocks,
+        )
 
-    def read(session, local_ptrs, remote_ptrs, lengths):
-        peer_ranges = remote_ranges[session]
-        for dst, src, length in zip(local_ptrs, remote_ptrs, lengths, strict=True):
-            assert any(start <= dst < dst + length <= end for start, end in local_ranges)
-            assert any(start <= src < src + length <= end for start, end in peer_ranges)
-            if indexer_start <= dst < indexer_end:
-                indexer_bytes_by_session[session] = indexer_bytes_by_session.get(session, 0) + length
-            else:
-                main_read_sessions.add(session)
-            ctypes.memmove(dst, src, length)
-        return 0
+        main_read_sessions, indexer_bytes_by_session = self._pull(
+            thread, handshake, request, remote_buffers, destinations
+        )
 
-    thread.engine = NS(batch_transfer_sync_read=read)
-    for (pcp_rank, tp_rank), bucket in buckets.items():
-        thread._execute_tp_transfer_bucket(0, pcp_rank, tp_rank, 1, 2, 2, remote, bucket)
+        for destination, markers in zip(host, main_markers, strict=True):
+            expected = b"".join(bytes((nope, nope, rope)) * self.BLOCK_SIZE for nope, rope in markers[cached_pages:])
+            assert destination == bytes((1 + cached_pages) * self.HOST_PAGE_BYTES) + expected
+        expected_indexer = self._pack_pages(self.INDEXER_PAGE_BYTES, indexer_markers[cached_pages:])
+        assert indexer == bytes((num_pages + 1 + cached_pages) * self.INDEXER_PAGE_BYTES) + expected_indexer
+        # Identical Indexer replicas would hide duplicate READs in the final bytes.
+        assert len(main_read_sessions) == dcp_size
+        assert len(indexer_bytes_by_session) == 1
+        assert sum(indexer_bytes_by_session.values()) == len(expected_indexer)
 
-    for layer, destination in enumerate(host):
-        offset = 40 * layer
-        expected_pages = [
-            bytes((nope + offset, nope + offset, rope + offset)) * block_size
-            for nope, rope in [(11, 21), (12, 22), (13, 23)]
+    @staticmethod
+    def _pack_pages(page_bytes, markers):
+        return b"".join(bytes((marker,)) * page_bytes for marker in markers)
+
+    def _make_prefill(self, dcp_size, host_layers, main_markers, indexer_markers):
+        block_size = self.BLOCK_SIZE
+        first_indexer_block, tail_indexer_block = self.P_INDEXER_BLOCK_IDS
+        # Each Indexer scheduler block expands to dcp_size physical pages on every P rank.
+        indexer_slots = [0] * ((tail_indexer_block + 1) * dcp_size)
+        indexer_slots[first_indexer_block * dcp_size : (first_indexer_block + 1) * dcp_size] = indexer_markers[:-1]
+        indexer_slots[tail_indexer_block * dcp_size] = indexer_markers[-1]
+        indexer_data = self._pack_pages(self.INDEXER_PAGE_BYTES, indexer_slots)
+
+        first_main_block, tail_main_block = self.P_MAIN_BLOCK_IDS
+        remote_buffers = []
+        for rank in range(dcp_size):
+            # P publishes the Indexer first and Main layers in reverse order.
+            layers = [[ctypes.create_string_buffer(indexer_data)]]
+            for markers in reversed(main_markers):
+                slots = [(0, 0)] * (tail_main_block + 1)
+                slots[first_main_block] = markers[rank]
+                if rank == 0:
+                    slots[tail_main_block] = markers[-1]
+                nope, rope = zip(*slots, strict=True)
+                layers.append(
+                    [
+                        ctypes.create_string_buffer(self._pack_pages(self.NOPE_PAGE_BYTES, nope)),
+                        ctypes.create_string_buffer(self._pack_pages(self.ROPE_PAGE_BYTES, rope)),
+                    ]
+                )
+            remote_buffers.append(layers)
+
+        num_layers = len(host_layers)
+        page_bytes = [[self.INDEXER_PAGE_BYTES]] + [[self.NOPE_PAGE_BYTES, self.ROPE_PAGE_BYTES]] * num_layers
+        remote = replace(
+            make_pp_metadata(
+                layer_names=["indexer", *reversed(host_layers)],
+                layer_block_sizes=[dcp_size * block_size] + [block_size] * num_layers,
+                block_size_scales=[[dcp_size]] + [[1, 1]] * num_layers,
+                block_lens=page_bytes,
+                block_strides=page_bytes,
+                tp_base_addrs={
+                    rank: [list(map(ctypes.addressof, layer)) for layer in buffers]
+                    for rank, buffers in enumerate(remote_buffers)
+                },
+            ),
+            block_size=block_size,
+            group_indices=[1] + [0] * num_layers,
+            cp_kv_cache_interleave_size=block_size,
+            indexer_replication_sizes=[dcp_size] + [0] * num_layers,
+        )
+        return replace(make_metadata_groups(tp_size=dcp_size, pp_metadata=remote), dcp_size=dcp_size), remote_buffers
+
+    def _make_decode_thread(self, host_layers, destinations):
+        block_size = self.BLOCK_SIZE
+        thread, _ = pull_layout()
+        thread.tp_rank = thread.dcp_rank = 0
+        thread.dcp_size = 1
+        thread.layer_names = [*host_layers, "indexer"]
+        thread.group_indices = thread.spec_indices = [0] * len(host_layers) + [1]
+        thread.layer_block_sizes = [block_size] * len(destinations)
+        thread.kv_cache_specs = [
+            MLAAttentionSpec(block_size=block_size, num_kv_heads=1, head_size=3, dtype=torch.uint8),
+            make_sfa_indexer_spec(block_size, replication_size=1),
         ]
-        assert destination == bytes(host_page_bytes * (1 + first_uncached)) + b"".join(expected_pages[first_uncached:])
-    expected_indexer = [bytes((marker,)) * indexer_page_bytes for marker in [31, 32, 33]]
-    # Identical Indexer replicas would hide duplicate READs in the final bytes.
-    assert main_read_sessions == set(remote_ranges)
-    assert len(indexer_bytes_by_session) == 1
-    assert sum(indexer_bytes_by_session.values()) == (len(expected_indexer) - first_uncached) * indexer_page_bytes
-    assert indexer == bytes(indexer_page_bytes * (4 + first_uncached)) + b"".join(expected_indexer[first_uncached:])
+        thread.kv_cache_config.kv_cache_groups.append(NS(host_resident=False))
+        thread.local_metadata = NS(local_ip="127.0.0.1")
+        thread.kv_caches_base_addr = [[ctypes.addressof(ctypes.c_char.from_buffer(buf))] for buf in destinations]
+        thread.block_lens = thread.block_strides = [[self.HOST_PAGE_BYTES]] * len(host_layers) + [
+            [self.INDEXER_PAGE_BYTES]
+        ]
+        thread.block_size_scales = [[1]] * len(destinations)
+        return thread
+
+    @staticmethod
+    def _pull(thread, handshake, request, remote_buffers, destinations):
+        remote = handshake.metadata_by_pp_rank[0]
+        rank_groups, layer_pairs = thread._build_remote_transfer_layout(handshake)
+        buckets, _ = thread._build_transfer_block_buckets(
+            remote, layer_pairs[0], rank_groups[0], handshake.pcp_size, handshake.dcp_size, {"decode": request}, {}
+        )
+        local_ranges = [
+            (base, base + len(buf)) for (base,), buf in zip(thread.kv_caches_base_addr, destinations, strict=True)
+        ]
+        peers = remote.metadata_by_pcp_rank[0].metadata_by_tp_rank
+        remote_ranges = {
+            f"{peers[rank].local_ip}:{peers[rank].te_rpc_port}": [
+                (ctypes.addressof(buf), ctypes.addressof(buf) + len(buf) - 1) for layer in buffers for buf in layer
+            ]
+            for rank, buffers in enumerate(remote_buffers)
+        }
+        indexer_start, indexer_end = local_ranges[-1]
+        main_read_sessions: set[str] = set()
+        indexer_bytes_by_session: dict[str, int] = {}
+
+        def read(session, local_ptrs, remote_ptrs, lengths):
+            peer_ranges = remote_ranges[session]
+            for dst, src, length in zip(local_ptrs, remote_ptrs, lengths, strict=True):
+                assert any(start <= dst < dst + length <= end for start, end in local_ranges)
+                assert any(start <= src < src + length <= end for start, end in peer_ranges)
+                if indexer_start <= dst < indexer_end:
+                    indexer_bytes_by_session[session] = indexer_bytes_by_session.get(session, 0) + length
+                else:
+                    main_read_sessions.add(session)
+                ctypes.memmove(dst, src, length)
+            return 0
+
+        thread.engine = NS(batch_transfer_sync_read=read)
+        for (pcp_rank, tp_rank), bucket in buckets.items():
+            thread._execute_tp_transfer_bucket(
+                0, pcp_rank, tp_rank, handshake.pcp_size, handshake.tp_size, handshake.dcp_size, remote, bucket
+            )
+        return main_read_sessions, indexer_bytes_by_session
 
 
 def test_dcp_pull_rejects_subpage_host_mapping():
