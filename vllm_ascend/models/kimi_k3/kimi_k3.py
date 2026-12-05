@@ -1047,12 +1047,7 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
         if localtp:
             group = original_op.comm_group
         else:
-            if (
-                not self.use_sequence_parallel
-                or not self.use_attn_residuals
-                or original_op is not None
-                or isinstance(o_proj, HeadParallelRowLinear)
-            ):
+            if not self.use_sequence_parallel or isinstance(o_proj, HeadParallelRowLinear):
                 return False
             group = get_tp_group()
 
