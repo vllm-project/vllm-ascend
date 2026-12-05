@@ -36,7 +36,9 @@ def bind_commit(ctx: Any, binder: Callable[..., Callable[..., None]]) -> Callabl
     )
 
 
-def bind_commit_with_plan(ctx: Any, *, compact: Callable[..., None], commit: Callable[..., None]) -> Callable[..., None]:
+def bind_commit_with_plan(
+    ctx: Any, *, compact: Callable[..., None], commit: Callable[..., None]
+) -> Callable[..., None]:
     """Bind A3 Compact + Commit onto the shared Triton Plan orchestration."""
 
     def commit_step(
