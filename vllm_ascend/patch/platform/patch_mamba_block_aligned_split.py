@@ -75,7 +75,8 @@ def _plan_gdn_checkpoint(
     scheduler: Scheduler, request: Request, start: int, end: int
 ) -> GDNPrefillCheckpointPlan | None:
     if (
-        gdn_checkpoint_step.get() is None
+        _original_checkpoint_valid is None
+        or gdn_checkpoint_step.get() is None
         or not scheduler.mamba_has_prefill_checkpoint_blocks
         or not scheduler.mamba_partial_cache_hit
         or scheduler.vllm_config.kv_transfer_config is not None
@@ -118,10 +119,10 @@ def _plan_gdn_checkpoint(
     return GDNPrefillCheckpointPlan(request.request_id, start, end, position, tuple(groups))
 
 
-@functools.wraps(_original_checkpoint_valid)
 def _checkpoint_valid(
     query_start, query_end, checkpoint_position, hash_block_size, mamba_block_size, checkpoint_alignment
 ):
+    assert _original_checkpoint_valid is not None  # The hook is installed only when the upstream validator exists.
     step = gdn_checkpoint_step.get()
     plan = step.candidate if step is not None else None
     if plan is not None and (plan.query_start, plan.query_end, plan.position) == (
@@ -344,6 +345,8 @@ Scheduler._mamba_block_aligned_split = _mamba_block_aligned_split
 
 
 if _original_checkpoint_valid is not None:
-    upstream_scheduler.is_mamba_prefill_checkpoint_valid = _checkpoint_valid
+    upstream_scheduler.is_mamba_prefill_checkpoint_valid = functools.wraps(_original_checkpoint_valid)(
+        _checkpoint_valid
+    )
     Scheduler.schedule = _schedule_with_checkpoint_pages
     Scheduler.update_from_output = _update_with_checkpoint_pages
