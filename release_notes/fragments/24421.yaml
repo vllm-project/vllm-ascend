@@ -1,0 +1,9 @@
+pr: 24421
+entries:
+  - category: feature
+    text: >-
+      A3 workers automatically select a matching installed ChunkGDN bundle for
+      pure prefill on Qwen3.6-35B-A3B, Qwen3.5-397B-A17B, Qwen3.8-27B and
+      Qwen3.8 Flash Next, including prefill on a piecewise-compiled model.
+      Offline bundles cover TP1, TP2, TP4 and TP8. A3 model qualification
+      is pending.

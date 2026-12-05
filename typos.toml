@@ -25,6 +25,8 @@ extend-ignore-words-re = ["CANN", "cann","ND","alog","nd","BA","datas","ful","ud
 extend-ignore-re = []
 
 [default.extend-identifiers]
+srcNdStride = "srcNdStride"
+dstNdStride = "dstNdStride"
 nd_to_nz_2d = "nd_to_nz_2d"
 bbc5b7ede = "bbc5b7ede"
 womens_doubles = "womens_doubles"
