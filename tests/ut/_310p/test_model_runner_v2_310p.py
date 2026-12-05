@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 import torch
 from vllm.config.compilation import CUDAGraphMode
-from vllm.sampling_params import SamplingParams
+from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.v1.worker.utils import AttentionGroup
 
 import vllm_ascend._310p.worker.v2.model_runner as model_runner_module
@@ -819,6 +819,112 @@ def test_sampler_logit_bias_can_change_argmax() -> None:
     logits = torch.tensor([[1.0, 5.0, 2.0, 0.0]], dtype=torch.float32)
     out = sampler(logits.clone(), _make_sampler_batch())
     assert int(out.sampled_token_ids.view(-1)[0].item()) == 0
+
+
+@pytest.mark.parametrize(("num_generated", "expected"), [(0, 3), (1, 3), (2, 1)])
+def test_sampler_min_tokens_masks_eos_and_stop_ids(num_generated, expected) -> None:
+    req_states = _make_penalty_req_states(prompt_tokens=[0] * 4, output_tokens=[], vocab_size=4)
+    sampler = Ascend310PSampler(1, "cpu", vocab_size=4, req_states=req_states)
+    params = SamplingParams(temperature=0, seed=1, min_tokens=2, stop_token_ids=[2])
+    params.update_from_generation_config({}, eos_token_id=1)
+    sampler.add_request(0, params)
+    sampler.apply_staged_writes()
+    batch = _make_sampler_batch()
+    # Prefix rows are not sampled; use the absolute position of the logits row.
+    batch.positions = torch.tensor([0, 1, 3 + num_generated])
+    batch.logits_indices = torch.tensor([2])
+    logits = torch.tensor([[0.0, 5.0, 4.0, 3.0]])
+    output = sampler(logits.clone(), batch)
+    assert output.sampled_token_ids.tolist() == [[expected]]
+    torch.testing.assert_close(logits, torch.tensor([[0.0, 5.0, 4.0, 3.0]]))
+
+
+def test_sampler_min_tokens_respects_slot_mapping_and_reuse() -> None:
+    req_states = SimpleNamespace(prompt_len=SimpleNamespace(np=np.array([4, 0, 8], dtype=np.int32)))
+    sampler = Ascend310PSampler(3, "cpu", vocab_size=4, req_states=req_states)
+    sampler.add_request(0, SamplingParams(temperature=0, seed=1, min_tokens=2, stop_token_ids=[1]))
+    sampler.add_request(2, SamplingParams(temperature=0, seed=2))
+    sampler.apply_staged_writes()
+    batch = SimpleNamespace(
+        expanded_idx_mapping=torch.tensor([2, 0]),
+        idx_mapping_np=np.array([2, 0], dtype=np.int32),
+        num_reqs=2,
+        seq_lens=torch.tensor([8, 4]),
+        positions=torch.tensor([7, 3]),
+        logits_indices=torch.tensor([0, 1]),
+    )
+    logits = torch.tensor([[0.0, 5.0, 4.0, 3.0]]).repeat(2, 1)
+    assert sampler(logits.clone(), batch).sampled_token_ids.tolist() == [[1], [2]]
+    # Reusing a slot must replace its stop IDs and invalidate staged buffers.
+    sampler.add_request(0, SamplingParams(temperature=0, seed=1, min_tokens=2, stop_token_ids=[2]))
+    sampler.apply_staged_writes()
+    assert sampler(logits.clone(), batch).sampled_token_ids.tolist() == [[1], [1]]
+    sampler.add_request(0, SamplingParams(temperature=0, seed=1))
+    sampler.apply_staged_writes()
+    with patch.object(sampler.logit_bias_state, "apply") as apply:
+        assert sampler(logits.clone(), batch).sampled_token_ids.tolist() == [[1], [1]]
+    apply.assert_not_called()
+
+
+def test_sampler_min_tokens_preserves_structured_stop_restore() -> None:
+    req_states = SimpleNamespace(prompt_len=SimpleNamespace(np=np.array([4], dtype=np.int32)))
+    sampler = Ascend310PSampler(1, "cpu", vocab_size=3, req_states=req_states)
+    params = SamplingParams(
+        temperature=0,
+        seed=1,
+        min_tokens=2,
+        stop_token_ids=[1],
+        structured_outputs=StructuredOutputsParams(choice=["stop"]),
+    )
+    sampler.add_request(0, params)
+    sampler.apply_staged_writes()
+    batch = _make_sampler_batch()
+    batch.positions = torch.tensor([3])
+    batch.logits_indices = torch.tensor([0])
+    # The grammar has left only a stop token; preserve upstream restoration.
+    output = sampler(torch.tensor([[-torch.inf, 5.0, -torch.inf]]), batch)
+    assert output.sampled_token_ids.tolist() == [[1]]
+
+
+@pytest.mark.parametrize("num_spec", [1, 2])
+@pytest.mark.parametrize("temperature", [0, 1])
+def test_mtp_min_tokens_crosses_boundary_per_logits_row(num_spec, temperature) -> None:
+    req_states = SimpleNamespace(prompt_len=SimpleNamespace(np=np.array([4], dtype=np.int32)))
+    sampler = Ascend310PSampler(1, "cpu", vocab_size=4, req_states=req_states)
+    sampler.add_request(0, SamplingParams(temperature=temperature, seed=1, min_tokens=2, stop_token_ids=[1, 2]))
+    sampler.apply_staged_writes()
+    rejection = RejectionSampler310V2.__new__(RejectionSampler310V2)
+    rejection.sampler = sampler
+    rejection.device = torch.device("cpu")
+    rejection.num_speculative_steps = num_spec
+    rejection.sampled_tokens_cpu = torch.empty((1, num_spec + 1), dtype=torch.int32)
+    rejection.num_sampled_cpu = torch.empty(1, dtype=torch.int32)
+    rejection.num_rejected_cpu = torch.empty(1, dtype=torch.int32)
+    _init_packed_copy_buffers(rejection, max_num_reqs=1, num_spec=num_spec)
+    rejection._copy_event = MagicMock()
+    ids = torch.tensor([0, 0, 0, 0] + [3] * num_spec, dtype=torch.int32)
+    batch = SimpleNamespace(
+        num_reqs=1,
+        idx_mapping_np=np.array([0], dtype=np.int32),
+        expanded_idx_mapping=torch.zeros(num_spec + 1, dtype=torch.int64),
+        expanded_local_pos=torch.arange(num_spec + 1),
+        input_ids=ids,
+        input_ids_cpu=ids,
+        positions=torch.arange(4 + num_spec),
+        logits_indices=torch.arange(3, 4 + num_spec),
+        logits_indices_np=np.arange(3, 4 + num_spec, dtype=np.int32),
+        cu_num_logits_np=np.array([0, num_spec + 1], dtype=np.int32),
+        cu_num_logits=torch.tensor([0, num_spec + 1], dtype=torch.int32),
+        seq_lens_np=np.array([4 + num_spec], dtype=np.int32),
+        prefill_len_np=np.array([4], dtype=np.int32),
+    )
+    logits = torch.tensor([[-torch.inf, 5.0, 4.0, 3.0]]).repeat(num_spec + 1, 1)
+    if num_spec == 2:
+        logits[-1] = torch.tensor([-torch.inf, 5.0, -torch.inf, -torch.inf])
+    output = rejection(logits, batch, draft_logits=None)
+    expected = [3, 3] if num_spec == 1 else [3, 3, 1]
+    assert output.sampled_token_ids.tolist() == [expected]
+    assert output.num_sampled.tolist() == [num_spec + 1]
 
 
 def test_sampler_bad_words_bans_token() -> None:
