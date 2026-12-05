@@ -919,7 +919,7 @@ class AscendW8A8MXFP8DSDynamicLinearMethod(AscendW8A8MXFP8DynamicLinearMethod):
         if not wo_a_3d:
             super().process_weights_after_loading(layer)
             return
-        if getattr(layer, "_mxfp8_transformed", False):
+        if getattr(layer, "_already_called_process_weights_after_loading", False):
             return
 
         n_dim, k_dim = layer.weight_scale.data.shape
@@ -930,10 +930,19 @@ class AscendW8A8MXFP8DSDynamicLinearMethod(AscendW8A8MXFP8DynamicLinearMethod):
             reshaped_scale = layer.weight_scale.data.reshape(n_dim, k_dim // 2, 2)
 
         n_local_groups = layer.weight.data.shape[0] // layer.o_lora_rank
-        layer.weight.data = (
+        weight = (
             layer.weight.data.reshape(n_local_groups, layer.o_lora_rank, -1).transpose(1, 2).contiguous()
         )
-        layer.weight_scale.data = (
+        scale = (
             reshaped_scale.reshape(n_local_groups, layer.o_lora_rank, -1, 2).transpose(1, 2).contiguous()
         )
-        layer._mxfp8_transformed = True
+        # Keep the grouped projection at the addresses captured by the decode graph.
+        if hasattr(layer, "_mxfp8_weight_buf"):
+            layer._mxfp8_weight_buf.copy_(weight)
+            layer._mxfp8_scale_buf.copy_(scale)
+        else:
+            layer._mxfp8_weight_buf = weight
+            layer._mxfp8_scale_buf = scale
+        layer.weight.data = layer._mxfp8_weight_buf
+        layer.weight_scale.data = layer._mxfp8_scale_buf
+        layer._already_called_process_weights_after_loading = True
