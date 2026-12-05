@@ -2,4 +2,4 @@ pr: 24276
 entries:
   - category: feature
     hardware: [A3]
-    text: Added an opt-in GLM ordinary RecoverSSM Verify route for FLA builds with a device-compatible GLM V2 operator.
+    text: Added opt-in FLA RecoverSSM Verify for GLM. Ordinary PD Decode with input-projection TP8 supports FULL_DECODE_ONLY when the installed FLA build provides npu_glm_kda_pd_verify.

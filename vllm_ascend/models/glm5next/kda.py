@@ -37,6 +37,7 @@ from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
 )
+from vllm_ascend.device import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import record_attention_compute_start
 from vllm_ascend.distributed.parallel_state import get_qkv_iproj_tp_group
 from vllm_ascend.models.glm5next.kda_input_projection_tp import KDAInputProjectionTP
@@ -530,12 +531,30 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         )
 
         compilation_config = get_current_vllm_config().compilation_config
+        self._pd_verify_op = None
+        self._pd_norm_weight = None
+        use_fla = (
+            self.use_recoverssm and get_ascend_config().kda_verify_backend == "fla" and vllm_config.lora_config is None
+        )
+        if (
+            use_fla
+            and self.projection_tp is not None
+            and self.projection_tp.size == 8
+            and self.pcp_size == self.tp_size == 1
+            and self.num_heads == 64
+            and self.num_spec == 5
+            and get_current_hardware_profile().supports(HardwareCapability.FLA_GLM_KDA_PD_VERIFY)
+        ):
+            try:
+                from fla_npu.ops.ascendc import npu_glm_kda_pd_verify
+            except ImportError as exc:
+                raise RuntimeError("GLM PD Verify requires an FLA build with npu_glm_kda_pd_verify") from exc
+
+            self._pd_verify_op = npu_glm_kda_pd_verify
         self._use_fla_verify = (
-            self.use_recoverssm
-            and get_ascend_config().kda_verify_backend == "fla"
+            use_fla
             and self.projection_tp is None
             and self.pcp_size == 1
-            and vllm_config.lora_config is None
             and not compilation_config.cudagraph_mode.has_full_cudagraphs()
         )
         if prefix in compilation_config.static_forward_context:
@@ -574,6 +593,12 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             self._merged_conv_weight = merged
         else:
             self._merged_conv_weight.copy_(merged)
+
+        if getattr(self, "_pd_verify_op", None) is not None:
+            if self._pd_norm_weight is None:
+                self._pd_norm_weight = self.o_norm.weight.float().contiguous()
+            else:
+                self._pd_norm_weight.copy_(self.o_norm.weight)
 
         if getattr(self, "_use_fla_verify", False):
             projections = (self.in_proj_qkvbfg_a, self.f_b_proj, self.g_b_proj, self.o_proj)
@@ -717,6 +742,13 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                     return torch.empty_like(hidden_states)
                 return None
             qkv, g1, beta, g2 = projections
+            gated = self._pd_verify(qkv, g1, beta, g2, attn_metadata) if self._pd_verify_op is not None else None
+            if gated is not None:
+                output = self.o_proj(gated.flatten(1))[0][:local_num_tokens]
+                if output_buffer is None:
+                    return output
+                output_buffer.copy_(output)
+                return None
             core_attn_out = hidden_states.new_zeros((1, qkv.shape[0], self.local_num_heads, self.head_dim))
         else:
             num_tokens = hidden_states.size(0)
@@ -790,6 +822,66 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             return output
         output_buffer.copy_(output)
         return None
+
+    def _pd_verify(
+        self,
+        qkv: torch.Tensor,
+        g1: torch.Tensor,
+        beta: torch.Tensor,
+        g2: torch.Tensor,
+        metadata: GDNAttentionMetadata | None,
+    ) -> torch.Tensor | None:
+        if metadata is None or metadata.num_spec_decodes == 0 or metadata.num_decodes or metadata.num_prefills:
+            return None
+        history, state = self.kv_cache
+        if self._conv_state_dim_first:
+            history = history.transpose(-1, -2)
+        # Keep the existing kernel for channel-major history and unsupported page layouts.
+        if history.shape[1:] != (8, 24576) or state.shape != (history.shape[0], 64, 128, 128):
+            return None
+        hp, hr, hc = history.stride()
+        sp, sh, sv, sk = state.stride()
+        if (
+            history.dtype != torch.bfloat16
+            or state.dtype != torch.bfloat16
+            or hc != 1
+            or hr < 24576
+            or hp < 7 * hr + 24576
+            or (sv, sk) != (128, 1)
+            or sh < 16384
+            or sp < 63 * sh + 16384
+            or any(stride % 16 for stride in (hp, hr, sp, sh))
+        ):
+            return None
+        conv = metadata.spec_decode_metadata.spec_causal_conv1d
+        records = self.recoverssm_records
+        if not history.size(0) or records.correction.size(0) < conv.cache_indices.numel():
+            return None
+        wait_for_kv_layer_from_connector(self.prefix)
+        record_attention_compute_start()
+        gated = self._pd_verify_op(
+            qkv,
+            g1,
+            beta,
+            g2,
+            self._merged_conv_weight,
+            history,
+            self.A_log.view(-1),
+            self.dt_bias,
+            self._pd_norm_weight,
+            state,
+            conv.query_start_loc,
+            conv.cache_indices,
+            conv.num_accepted_tokens,
+            records.correction,
+            records.key_gate,
+            records.decay_cache,
+            records.normalized_key_cache,
+            lower_bound=self.kda_lower_bound,
+            norm_eps=self.o_norm.eps,
+        )
+        maybe_save_kv_layer_to_connector(self.prefix, [])
+        return gated
 
     def _forward_core(
         self,

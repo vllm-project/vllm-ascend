@@ -1086,6 +1086,13 @@ For DP>1, the launcher executes the role script without filtering.
       Static Kernel, Super Kernel, FlashComm1 and shared-expert multistream
       overlap are disabled.
       QKV input-projection TP is 8 and output-projection TP is 1.
+      To select FLA for pure speculative Decode batches, install an A3 FLA
+      build that exports `fla_npu.ops.ascendc.npu_glm_kda_pd_verify` and add
+      `"kda_verify_backend": "fla"` to the top level of the Decode
+      `--additional-config`. Keep the BF16 SSM checkpoint and use the same
+      `SD` convolution history layout on both roles
+      (`VLLM_SSM_CONV_STATE_LAYOUT=SD`). The operator runs after the TP8
+      exchange inside the Decode graph. The default Verify backend is Triton.
       Recompute scheduling is enabled through
       `scheduler_config.recompute_scheduler_enable` in `--additional-config`.
     - Both roles allow up to seven images per prompt and disable video input.

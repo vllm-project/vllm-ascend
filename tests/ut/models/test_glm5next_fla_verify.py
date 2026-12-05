@@ -156,3 +156,96 @@ def test_legacy_mega_export_does_not_satisfy_glm_verify(monkeypatch):
     with pytest.raises(RuntimeError, match="requires npu_glm_kda_recover_ssm"):
         make_layer().process_weights_after_loading(torch.bfloat16)
     extension.npu_mega_recurrent_kda.assert_not_called()
+
+
+def make_pd_layer():
+    layer = make_layer()
+    layer._conv_state_dim_first = False
+    layer._use_fla_verify = False
+    layer._pd_verify_op = Mock()
+    layer._pd_norm_weight = None
+    layer.kv_cache = (
+        torch.empty(4, 8, 24576, dtype=torch.bfloat16),
+        torch.empty(4, 64, 128, 128, dtype=torch.bfloat16),
+    )
+    return layer
+
+
+@pytest.mark.parametrize("buffered", [False, True])
+def test_pd_verify_uses_post_tp_projections_and_returns_local_rows(monkeypatch, buffered):
+    layer, meta = make_pd_layer(), metadata()
+    hidden = torch.zeros(4, 4, dtype=torch.bfloat16)
+    output = torch.empty_like(hidden) if buffered else None
+    capacity = 6
+    projections = tuple(
+        torch.empty(shape, dtype=torch.bfloat16)
+        for shape in ((capacity, 24576), (1, capacity, 64, 128), (1, capacity, 64), (capacity, 64, 128))
+    )
+    events = []
+    layer.projection_tp = SimpleNamespace(project=Mock(return_value=projections))
+    layer.process_weights_after_loading(torch.bfloat16)
+    norm_weight = layer._pd_norm_weight
+    layer.o_norm.weight = torch.full((128,), 2.5, dtype=torch.bfloat16)
+    layer.process_weights_after_loading(torch.bfloat16)
+    assert layer._pd_norm_weight is norm_weight and norm_weight.dtype == torch.float32
+    torch.testing.assert_close(norm_weight, layer.o_norm.weight.float())
+    gated = torch.empty_like(projections[-1])
+    projected = torch.arange(capacity * 4, dtype=torch.bfloat16).reshape(capacity, 4)
+
+    def verify(*args, **kwargs):
+        events.append("verify")
+        conv = meta.spec_decode_metadata.spec_causal_conv1d
+        records = layer.recoverssm_records
+        expected = (
+            *projections,
+            layer._merged_conv_weight,
+            layer.kv_cache[0],
+            layer.dt_bias,
+            norm_weight,
+            layer.kv_cache[1],
+            conv.query_start_loc,
+            conv.cache_indices,
+            conv.num_accepted_tokens,
+            records.correction,
+            records.key_gate,
+            records.decay_cache,
+            records.normalized_key_cache,
+        )
+        assert args[6].data_ptr() == layer.A_log.data_ptr()
+        assert all(actual is want for actual, want in zip(args[:6] + args[7:], expected, strict=True))
+        assert kwargs == {"lower_bound": layer.kda_lower_bound, "norm_eps": layer.o_norm.eps}
+        return gated
+
+    layer._pd_verify_op.side_effect = verify
+    layer.o_proj.forward = Mock(return_value=(projected, None))
+    monkeypatch.setattr(model_kda, "get_forward_context", lambda: SimpleNamespace(attn_metadata={layer.prefix: meta}))
+    monkeypatch.setattr(model_kda, "wait_for_kv_layer_from_connector", lambda _: events.append("wait"))
+    monkeypatch.setattr(model_kda, "record_attention_compute_start", lambda: events.append("start"))
+    monkeypatch.setattr(model_kda, "maybe_save_kv_layer_to_connector", lambda *_: events.append("save"))
+    result = layer._forward(hidden, output)
+    layer.projection_tp.project.assert_called_once_with(layer, hidden)
+    assert events == ["wait", "start", "verify", "save"]
+    flattened = layer.o_proj.forward.call_args.args[0]
+    assert flattened.shape == (capacity, 8192) and flattened.data_ptr() == gated.data_ptr()
+    assert (result is None) == buffered
+    torch.testing.assert_close(output if buffered else result, projected[: hidden.size(0)])
+
+
+@pytest.mark.parametrize("reason", ["missing-metadata", "no-spec", "mixed-decode", "mixed-prefill", "DS", "FP32"])
+def test_pd_verify_falls_back_for_ineligible_batches_and_caches(reason):
+    layer, meta = make_pd_layer(), metadata()
+    history, checkpoint = layer.kv_cache
+    if reason == "DS":
+        layer._conv_state_dim_first = True
+        layer.kv_cache = (history.transpose(1, 2).contiguous(), checkpoint)
+    elif reason == "FP32":
+        layer.kv_cache = (history, checkpoint.float())
+    meta.num_spec_decodes = 0 if reason == "no-spec" else 2
+    meta.num_decodes = int(reason == "mixed-decode")
+    meta.num_prefills = int(reason == "mixed-prefill")
+    projection = torch.empty(0)
+    assert (
+        layer._pd_verify(projection, projection, projection, projection, None if reason == "missing-metadata" else meta)
+        is None
+    )
+    layer._pd_verify_op.assert_not_called()
