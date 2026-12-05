@@ -72,10 +72,16 @@ llm.wake_up(tags=["kv_cache"])
 
 With extra cleanup enabled, ACL graphs are recaptured only when `tags` is `None` or contains `"kv_cache"`. This avoids recapturing graphs before externally reloaded weights and KV-cache state are ready.
 
-Sleep-mode CPU backups are retained after wake-up and reused by later sleep
-cycles; they are released when the allocation is discarded or freed. In
-colocated RL deployments this increases host memory usage during active
-inference.
+Sleep-mode CPU backups share fixed 64 MiB pinned-memory slabs. This avoids
+rounding each weight allocation up independently, reducing excess host memory
+use when entering sleep in colocated RL deployments. No configuration change
+is required; the host still needs enough memory for the data being backed up.
+
+Backups are retained after wake-up and reused by later sleep cycles. Discarding
+or freeing a backup makes its space reusable; a slab is returned to PyTorch's
+host allocator when all backups using it have been released. PyTorch may cache
+released pinned memory. In colocated RL deployments, retained backups continue
+to consume host memory during active inference.
 
 ## Prepare model weights
 
