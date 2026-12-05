@@ -28,6 +28,7 @@ import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     backend_map,
     get_backend_class,
+    normalize_backend_name,
     resolve_backend,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import base as backend_base
@@ -193,10 +194,57 @@ class TestBackendRegistry(unittest.TestCase):
             with self.subTest(extra_config=extra_config):
                 self.assertEqual(resolve_backend(extra_config), expected)
 
-    def test_resolve_backend_preserves_rejection_of_unknown_and_padded_names(self):
-        for backend_name in ("unknown", " Mooncake "):
+    def test_resolve_backend_rejects_unknown_backend(self):
+        with self.assertRaises(ValueError) as raised:
+            resolve_backend({"backend": "unknown"})
+        message = str(raised.exception)
+        self.assertIn("'unknown'", message)
+        for backend_name in backend_map:
+            self.assertIn(backend_name, message)
+
+    def test_resolve_backend_normalizes_surrounding_whitespace(self):
+        # The connector, the scheduler and the worker read the same `backend`
+        # key, so padding must resolve here exactly as it does for them.
+        for extra_config, expected in (
+            ({"backend": " Mooncake "}, ("mooncake", MooncakeBackend)),
+            ({"backend": "\tmemcache\n"}, ("memcache", MemcacheBackend)),
+        ):
+            with self.subTest(extra_config=extra_config):
+                self.assertEqual(resolve_backend(extra_config), expected)
+
+    def test_normalize_backend_name_returns_canonical_registry_name(self):
+        for value, expected in (
+            ("mooncake", "mooncake"),
+            ("MemCache", "memcache"),
+            ("MEMCACHE", "memcache"),
+            (" memcache ", "memcache"),
+            ("\tMoonCake\n", "mooncake"),
+            ("YuanRong", "yuanrong"),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(normalize_backend_name(value), expected)
+
+    def test_every_registered_backend_round_trips_through_its_own_name(self):
+        for backend_name in backend_map:
             with self.subTest(backend=backend_name):
-                self.assertEqual(resolve_backend({"backend": backend_name}), (backend_name.lower(), None))
+                self.assertEqual(normalize_backend_name(backend_name), backend_name)
+
+    def test_normalize_backend_name_rejects_unknown_backend_with_supported_list(self):
+        with self.assertRaises(ValueError) as raised:
+            normalize_backend_name("nope")
+        message = str(raised.exception)
+        self.assertIn("'nope'", message)
+        supported = message.split("Supported backends: ")[1].rstrip(".")
+        self.assertEqual(supported, ", ".join(sorted(backend_map)))
+
+    def test_normalize_backend_name_rejects_non_string_values(self):
+        for value in (None, 0, 1.5, ["mooncake"], {"backend": "mooncake"}):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError) as raised:
+                    normalize_backend_name(value)
+                message = str(raised.exception)
+                self.assertIn("must be a string", message)
+                self.assertIn(type(value).__name__, message)
 
 
 def _make_mooncake_store_config(**overrides) -> MooncakeStoreConfig:
