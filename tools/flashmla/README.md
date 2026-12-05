@@ -46,10 +46,12 @@ Precompilation covers the DeepGEMM projections. TileLang and Triton kernels
 retain their own compilation paths.
 
 At startup the FlashMLA backend checks projection caches with compilation
-disabled. Decode uses the fused Q-A/SWA KV projection, while C2 uses the fused
-score/KV projection in both Prefill and Decode. These input projections use the
-standard path if their cache is incomplete, the configuration differs, or
-inputs exceed their precompiled ranges.
+disabled. Decode checks the combined Q-A/SWA KV projection through 1024 rows.
+Prefill checks it independently through 16384 rows and uses the same packed
+weights with its existing activation quantizer. C2 checks its combined score/KV
+projection through 16384 rows for both phases. These projections use the
+standard path if their cache is incomplete, the configuration differs, or the
+input exceeds the verified range.
 
 Fused WoA/WoB is required only on a PD-disaggregated D worker using
 `FLASHMLA_MEGA_ATTN_DSV41` with `scheduler_config.recompute_scheduler_enable`

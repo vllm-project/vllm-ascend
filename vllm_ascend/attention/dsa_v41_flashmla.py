@@ -220,15 +220,32 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
         return swa.num_prefills == 0 and swa.num_decodes >= (swa.num_actual_reqs or swa.num_reqs)
 
     def _fused_qkv(self, attn, hidden_states, cos, sin, local_metadata):
-        from vllm_ascend.models.deepseek_v41.input_projections import QKV_MAX_ROWS, project_decode_qkv
+        from vllm_ascend.models.deepseek_v41.input_projections import DECODE_QKV_MAX_ROWS, project_decode_qkv
 
         if (
-            0 < hidden_states.shape[0] <= QKV_MAX_ROWS
+            0 < hidden_states.shape[0] <= DECODE_QKV_MAX_ROWS
             and hidden_states.dtype == torch.bfloat16
-            and getattr(attn, "decode_qkv_weight", None) is not None
+            and getattr(attn, "flashmla_decode_qkv", False)
             and self._pure_decode(local_metadata.swa)
         ):
             return project_decode_qkv(self, attn, hidden_states, local_metadata.swa, local_metadata.positions)
+        return None
+
+    def _project_prefill_qkv(self, attn, hidden_states, local_metadata):
+        from vllm_ascend.models.deepseek_v41.input_projections import PREFILL_QKV_MAX_ROWS, project_qkv
+
+        if (
+            local_metadata.swa.num_prefills > 0
+            and 0 < hidden_states.shape[0] <= PREFILL_QKV_MAX_ROWS
+            and hidden_states.dtype == torch.bfloat16
+            and getattr(attn, "flashmla_prefill_qkv", False)
+        ):
+            return project_qkv(
+                hidden_states,
+                attn.packed_qkv_weight,
+                attn.packed_qkv_scale,
+                prefill_quantize=attn.dsa_attn.dsa_attn.impl.cv_wq_a.quantize,
+            )
         return None
 
     def _use_fused_long_writer(self, local_metadata):
@@ -257,12 +274,10 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
             )
 
     def _can_project_c2(self, compressor, hidden_states):
-        from vllm_ascend.models.deepseek_v41.input_projections import C2_MAX_ROWS
-
         return (
             compressor.c2_projection_weight is not None
             and hidden_states.dtype == torch.bfloat16
-            and 0 < hidden_states.shape[0] <= C2_MAX_ROWS
+            and 0 < hidden_states.shape[0] <= getattr(compressor, "flashmla_c2_rows", 0)
         )
 
     @staticmethod

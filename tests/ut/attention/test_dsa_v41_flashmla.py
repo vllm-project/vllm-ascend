@@ -13,7 +13,50 @@ from vllm.v1.worker.workspace import WorkspaceManager
 from vllm_ascend import utils
 from vllm_ascend.attention import dsa_v41, dsa_v41_flashmla
 from vllm_ascend.attention.context_parallel import dsa_v41_cp
-from vllm_ascend.models.deepseek_v41 import cache_config, model
+from vllm_ascend.models.deepseek_v41 import cache_config, input_projections, model
+from vllm_ascend.third_party import deepgemm
+
+
+def test_flashmla_projection_coverage_keeps_decode_on_prefill_cache_miss(monkeypatch):
+    class CacheMiss(RuntimeError):
+        pass
+
+    def scan(_, device, *, cache_only, c2_rows, qkv_rows):
+        assert device == "test-950" and cache_only
+        if c2_rows == 16384 or qkv_rows == 16384:
+            raise CacheMiss("large rows absent")
+
+    monkeypatch.setattr(deepgemm, "has_bundled_deepgemm", lambda: True)
+    monkeypatch.setattr(
+        input_projections, "load_deepgemm", lambda: SimpleNamespace(_C=SimpleNamespace(ProjectionCacheMiss=CacheMiss))
+    )
+    monkeypatch.setattr(input_projections, "scan_projection_kernels", scan)
+    check = input_projections.projection_cache_coverage.__wrapped__
+    assert check("test-950") == (8192, True, False)
+
+
+def test_flashmla_prefill_qkv_uses_the_prefill_quantizer(monkeypatch):
+    quantize = object()
+    weight, scale = object(), object()
+    attn = SimpleNamespace(
+        flashmla_prefill_qkv=True,
+        packed_qkv_weight=weight,
+        packed_qkv_scale=scale,
+        dsa_attn=SimpleNamespace(
+            dsa_attn=SimpleNamespace(impl=SimpleNamespace(cv_wq_a=SimpleNamespace(quantize=quantize)))
+        ),
+    )
+    impl = object.__new__(dsa_v41_flashmla.AscendDSAV41FlashMLAImpl)
+    rows = torch.empty((16384, 1), dtype=torch.bfloat16)
+    metadata = SimpleNamespace(swa=SimpleNamespace(num_prefills=2))
+    project = Mock(return_value=(object(), object()))
+    monkeypatch.setattr(input_projections, "project_qkv", project)
+    assert impl._project_prefill_qkv(attn, rows, metadata) is project.return_value
+    project.assert_called_once_with(rows, weight, scale, prefill_quantize=quantize)
+    project.reset_mock()
+    attn.flashmla_prefill_qkv = False
+    assert impl._project_prefill_qkv(attn, rows, metadata) is None
+    project.assert_not_called()
 
 
 @pytest.mark.parametrize(

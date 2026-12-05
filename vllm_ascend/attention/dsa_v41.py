@@ -429,7 +429,11 @@ class AscendDSAV41Impl:
 
     @classmethod
     def _project_kv(cls, attn, hidden_states, cos, sin):
-        kv = attn.kv_norm(attn.wkv(hidden_states)).view(-1, 1, attn.head_dim)
+        return cls._normalize_kv(attn, attn.wkv(hidden_states), cos, sin)
+
+    @classmethod
+    def _normalize_kv(cls, attn, projected_kv, cos, sin):
+        kv = attn.kv_norm(projected_kv).view(-1, 1, attn.head_dim)
         cls._apply_rotary(attn, kv, cos, sin)
         return kv.squeeze(1)
 
@@ -449,6 +453,9 @@ class AscendDSAV41Impl:
         self._apply_rotary(attn, query, cos, sin)
 
     def _fused_qkv(self, attn, hidden_states, cos, sin, local_metadata):
+        return None
+
+    def _project_prefill_qkv(self, attn, hidden_states, local_metadata):
         return None
 
     def _use_fused_long_writer(self, local_metadata):
@@ -473,20 +480,30 @@ class AscendDSAV41Impl:
             else (None, None)
         )
         fused_qkv = self._fused_qkv(attn, hidden_states, cos, sin, local_metadata)
+        prefill_qkv = (
+            self._project_prefill_qkv(attn, hidden_states, local_metadata)
+            if fused_qkv is None and hidden_states.shape[0]
+            else None
+        )
         if fused_qkv is not None:
             q, qr = fused_qkv
         elif hidden_states.shape[0] and self.multistream_dsv4_dsa_overlap:
-            q, qr = self._multistream_qkv(attn, hidden_states, cos, sin, local_metadata.swa)
+            q, qr = self._multistream_qkv(attn, hidden_states, cos, sin, local_metadata.swa, projected=prefill_qkv)
         else:
             if hidden_states.shape[0]:
-                qr = attn.q_norm(attn.wq_a(hidden_states))
+                q_a = attn.wq_a(hidden_states) if prefill_qkv is None else prefill_qkv[0]
+                qr = attn.q_norm(q_a)
                 if self.role.is_index_source and attn.indexer.fused_prologue_qw is not None:
                     projection = attn.dsa_attn.dsa_attn.impl.cv_wq_b
                     qr = projection.quantize(qr)
                     q = projection.matmul(*qr, bias=attn.wq_b.bias).unflatten(-1, (-1, attn.head_dim))
                 else:
                     q = attn.wq_b(qr).unflatten(-1, (-1, attn.head_dim))
-                kv = self._project_kv(attn, hidden_states, cos, sin)
+                kv = (
+                    self._project_kv(attn, hidden_states, cos, sin)
+                    if prefill_qkv is None
+                    else self._normalize_kv(attn, prefill_qkv[1], cos, sin)
+                )
             else:
                 q = qr = None
                 kv = hidden_states.new_empty((0, attn.head_dim))
@@ -574,7 +591,7 @@ class AscendDSAV41Impl:
         attn.dsa_attn.dsa_attn.impl._forward_o_proj(padded, projected)
         return projected
 
-    def _multistream_qkv(self, attn, hidden_states, cos, sin, swa_metadata):
+    def _multistream_qkv(self, attn, hidden_states, cos, sin, swa_metadata, *, projected=None):
         """Overlap Q Vector work with KV Cube work, then reverse their roles.
 
         Reuse V1's stream and projection wrappers. V4.1 keeps floating-point
@@ -586,31 +603,35 @@ class AscendDSAV41Impl:
         aux_stream = dsv4_dsa_overlap_stream()
         v1_impl = attn.dsa_attn.dsa_attn.impl
         wq_a, wkv, wq_b = v1_impl.cv_wq_a, v1_impl.cv_wkv, v1_impl.cv_wq_b
-        # ModelSlim wraps different quantization schemes in the same adapter.
-        q_scheme = getattr(wq_a._quant_method, "quant_method", wq_a._quant_method)
-        kv_scheme = getattr(wkv._quant_method, "quant_method", wkv._quant_method)
-        share_quant = type(q_scheme) is type(kv_scheme) and wq_a._has_communication == wkv._has_communication
-        # Part 1: Q_a matmul (Cube) overlaps independent KV quantization (Vector).
-        q_quant, q_scale = wq_a.quantize(hidden_states)
-        kv_quant_done = None
-        if share_quant:
-            kv_quant, kv_scale = q_quant, q_scale
-        else:
-            q_quant_done = main_stream.record_event()
-            with npu_stream_switch(aux_stream):
-                aux_stream.wait_event(q_quant_done)
-                kv_quant, kv_scale = wkv.quantize(hidden_states)
-                kv_quant_done = aux_stream.record_event()
-        q_a = wq_a.matmul(q_quant, q_scale, bias=attn.wq_a.bias)
+        kv_matmul_done = None
+        if projected is None:
+            # ModelSlim wraps different quantization schemes in the same adapter.
+            q_scheme = getattr(wq_a._quant_method, "quant_method", wq_a._quant_method)
+            kv_scheme = getattr(wkv._quant_method, "quant_method", wkv._quant_method)
+            share_quant = type(q_scheme) is type(kv_scheme) and wq_a._has_communication == wkv._has_communication
+            # Q_a matmul (Cube) overlaps independent KV quantization (Vector).
+            q_quant, q_scale = wq_a.quantize(hidden_states)
+            kv_quant_done = None
+            if share_quant:
+                kv_quant, kv_scale = q_quant, q_scale
+            else:
+                q_quant_done = main_stream.record_event()
+                with npu_stream_switch(aux_stream):
+                    aux_stream.wait_event(q_quant_done)
+                    kv_quant, kv_scale = wkv.quantize(hidden_states)
+                    kv_quant_done = aux_stream.record_event()
+            q_a = wq_a.matmul(q_quant, q_scale, bias=attn.wq_a.bias)
 
-        # Part 2: Q normalization/quantization (Vector) overlaps KV matmul (Cube).
-        part2_start = main_stream.record_event()
-        if kv_quant_done is not None:
-            main_stream.wait_event(kv_quant_done)
-        with npu_stream_switch(aux_stream):
-            aux_stream.wait_event(part2_start)
-            kv = wkv.matmul(kv_quant, kv_scale, bias=attn.wkv.bias)
-            kv_matmul_done = aux_stream.record_event()
+            # Q normalization/quantization (Vector) overlaps KV matmul (Cube).
+            part2_start = main_stream.record_event()
+            if kv_quant_done is not None:
+                main_stream.wait_event(kv_quant_done)
+            with npu_stream_switch(aux_stream):
+                aux_stream.wait_event(part2_start)
+                kv = wkv.matmul(kv_quant, kv_scale, bias=attn.wkv.bias)
+                kv_matmul_done = aux_stream.record_event()
+        else:
+            q_a, kv = projected
         qr = attn.q_norm(q_a)
         q_b_quant, q_b_scale = wq_b.quantize(qr)
 
@@ -618,7 +639,8 @@ class AscendDSAV41Impl:
         # A5 prefill/mixed cache publication follows the stream join below.
         write_cache_on_main = self._write_swa_cache_on_main_stream(attn, swa_metadata)
         part3_start = main_stream.record_event()
-        main_stream.wait_event(kv_matmul_done)
+        if kv_matmul_done is not None:
+            main_stream.wait_event(kv_matmul_done)
         with npu_stream_switch(aux_stream):
             aux_stream.wait_event(part3_start)
             kv = attn.kv_norm(kv).view(-1, 1, attn.head_dim)

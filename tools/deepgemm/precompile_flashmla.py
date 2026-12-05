@@ -23,9 +23,21 @@ def scan(package_dir, cache_dir, *, verify):
     torch.npu.set_device(0)
     dg = importlib.import_module("deep_gemm")
     projections = Path(__file__).resolve().parents[2] / "vllm_ascend/models/deepseek_v41/input_projections.py"
-    scan_kernels = runpy.run_path(str(projections))["scan_projection_kernels"]
+    projection = runpy.run_path(str(projections))
+    scan_kernels = projection["scan_projection_kernels"]
     started = perf_counter()
-    scan_kernels(dg, torch.device("npu:0"), cache_only=verify, wo=True)
+    device = torch.device("npu:0")
+    if verify:
+        for name, c2, qkv, wo in (
+            ("C2", projection["C2_MAX_ROWS"], 0, False),
+            ("Decode Q-A/SWA KV", 0, projection["DECODE_QKV_MAX_ROWS"], False),
+            ("Prefill Q-A/SWA KV", 0, projection["PREFILL_QKV_MAX_ROWS"], False),
+            ("Decode WoA/WoB", 0, 0, True),
+        ):
+            scan_kernels(dg, device, cache_only=True, c2_rows=c2, qkv_rows=qkv, wo=wo)
+            print(f"FlashMLA {name} cache-only verification passed (C2={c2}, QKV={qkv})", flush=True)
+    else:
+        scan_kernels(dg, device, cache_only=False, wo=True)
     print(f"FlashMLA projection {'verification' if verify else 'build'} took {perf_counter() - started:.2f}s")
 
 

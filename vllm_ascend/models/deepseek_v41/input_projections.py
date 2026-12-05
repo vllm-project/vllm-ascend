@@ -3,12 +3,15 @@
 """Packed input projections for DeepSeek V4.1 Flash on Ascend 950."""
 
 from functools import cache
+from typing import NamedTuple
 
 import torch
 import torch.nn.functional as F
 
-C2_MAX_ROWS = 8192
-QKV_MAX_ROWS = 1024
+C2_SMALL_MAX_ROWS = 8192
+C2_MAX_ROWS = 16384
+DECODE_QKV_MAX_ROWS = 1024
+PREFILL_QKV_MAX_ROWS = 16384
 QKV_INPUT_WIDTH = 5120
 Q_A_WIDTH = 1280
 SWA_KV_WIDTH = 512
@@ -44,7 +47,7 @@ def load_deepgemm():
     return load_bundled()
 
 
-def scan_projection_kernels(dg, device, *, cache_only, c2_rows=C2_MAX_ROWS, qkv_rows=QKV_MAX_ROWS, wo=False):
+def scan_projection_kernels(dg, device, *, cache_only, c2_rows=C2_MAX_ROWS, qkv_rows=PREFILL_QKV_MAX_ROWS, wo=False):
     """Resolve the same GEMM descriptors as forward without allocating NPU tensors."""
     with torch.npu.device(device), torch.device("meta"):
         previous = dg._C.get_dry_run()
@@ -74,6 +77,12 @@ def scan_projection_kernels(dg, device, *, cache_only, c2_rows=C2_MAX_ROWS, qkv_
             dg._C.set_dry_run(previous)
 
 
+class ProjectionCacheCoverage(NamedTuple):
+    c2_rows: int
+    decode_qkv: bool
+    prefill_qkv: bool
+
+
 @cache
 def projection_cache_coverage(device):
     """Check each projection once per worker before memory profiling and capture."""
@@ -83,18 +92,26 @@ def projection_cache_coverage(device):
 
     if not has_bundled_deepgemm():
         logger.warning("FlashMLA DeepGEMM projections are using standard projections: bundled DeepGEMM is missing.")
-        return False, False
+        return ProjectionCacheCoverage(0, False, False)
     dg = load_deepgemm()
-    covered = []
-    for name, c2, qkv in (("C2", C2_MAX_ROWS, 0), ("Q-A/SWA KV", 0, QKV_MAX_ROWS)):
+
+    def covers(name, *, c2=0, qkv=0):
         try:
             scan_projection_kernels(dg, device, cache_only=True, c2_rows=c2, qkv_rows=qkv)
         except dg._C.ProjectionCacheMiss as exc:
-            logger.warning("FlashMLA %s is using standard projections: %s", name, exc)
-            covered.append(False)
-        else:
-            covered.append(True)
-    return covered[0], covered[1]
+            logger.warning("FlashMLA %s cache coverage is incomplete: %s", name, exc)
+            return False
+        return True
+
+    if covers("C2", c2=C2_MAX_ROWS):
+        c2_rows = C2_MAX_ROWS
+    else:
+        c2_rows = C2_SMALL_MAX_ROWS if covers("C2 small batches", c2=C2_SMALL_MAX_ROWS) else 0
+    return ProjectionCacheCoverage(
+        c2_rows,
+        covers("Decode Q-A/SWA KV", qkv=DECODE_QKV_MAX_ROWS),
+        covers("Prefill Q-A/SWA KV", qkv=PREFILL_QKV_MAX_ROWS),
+    )
 
 
 @torch.library.custom_op("vllm_ascend::dsv41_c2_project", mutates_args=())
@@ -139,50 +156,72 @@ def prepare_flashmla_input_projections(layers):
         attn = layer.self_attn
         if attn.wq_a.weight.device.type != "npu" or attn.wq_a.weight.shape[-1] != QKV_INPUT_WIDTH:
             continue
-        use_c2, use_qkv = projection_cache_coverage(attn.wq_a.weight.device)
-        if use_c2 and (compressor := attn.compressor) is not None and compressor.ratio == 2:
-            compressor.refresh_c2_projection_weight()
-        if not use_qkv:
+        coverage = projection_cache_coverage(attn.wq_a.weight.device)
+        if (compressor := attn.compressor) is not None and compressor.ratio == 2:
+            compressor.flashmla_c2_rows = coverage.c2_rows
+            if coverage.c2_rows:
+                compressor.refresh_c2_projection_weight()
+        attn.flashmla_decode_qkv = coverage.decode_qkv
+        projections = attn.dsa_attn.dsa_attn.impl
+        qa, kv = projections.cv_wq_a, projections.cv_wkv
+        qa_scheme, kv_scheme = qa._mxfp8_quant_method, kv._mxfp8_quant_method
+        attn.flashmla_prefill_qkv = (
+            coverage.prefill_qkv
+            and not (qa._has_communication or kv._has_communication)
+            and qa_scheme is not None
+            and kv_scheme is not None
+            and qa_scheme.group_size == kv_scheme.group_size == MX_GROUP_SIZE
+            and qa_scheme.dynamic_mx_quant_scale_alg == kv_scheme.dynamic_mx_quant_scale_alg
+        )
+        if not (attn.flashmla_decode_qkv or attn.flashmla_prefill_qkv):
             continue
-        q_b = attn.dsa_attn.dsa_attn.impl.cv_wq_b
-        scheme = q_b._mxfp8_quant_method
-        if q_b._has_communication or scheme is None or scheme.group_size != MX_GROUP_SIZE:
-            raise ValueError("Combined DeepSeek V4.1 Q-A/KV requires an unsharded K32 MXFP8 Q-B")
+        if coverage.decode_qkv:
+            q_b = projections.cv_wq_b
+            scheme = q_b._mxfp8_quant_method
+            if q_b._has_communication or scheme is None or scheme.group_size != MX_GROUP_SIZE:
+                raise ValueError("Combined DeepSeek V4.1 Decode Q-A/KV requires an unsharded K32 MXFP8 Q-B")
         packed_weight, packed_scale = pack_qkv_weights(attn.wq_a, attn.wkv)
-        if hasattr(attn, "decode_qkv_weight"):
-            attn.decode_qkv_weight.copy_(packed_weight)
-            attn.decode_qkv_scale.copy_(packed_scale)
+        if hasattr(attn, "packed_qkv_weight"):
+            attn.packed_qkv_weight.copy_(packed_weight)
+            attn.packed_qkv_scale.copy_(packed_scale)
         else:
-            attn.register_buffer("decode_qkv_weight", packed_weight, persistent=False)
-            attn.register_buffer("decode_qkv_scale", packed_scale, persistent=False)
+            attn.register_buffer("packed_qkv_weight", packed_weight, persistent=False)
+            attn.register_buffer("packed_qkv_scale", packed_scale, persistent=False)
 
 
-def project_decode_qkv(impl, attn, hidden_states, swa_metadata, positions):
-    from tile_kernels.quant import (  # type: ignore[import-not-found]
-        norm_forward_and_per_token_cast,
-        per_token_cast,
-    )
-
-    from vllm_ascend.attention.dsa_v41 import dsv4_dsa_overlap_stream
-    from vllm_ascend.utils import npu_stream_switch
-
+def project_qkv(hidden_states, weight, weight_scale, *, prefill_quantize=None):
     # The kernel consumes an M-aligned packed input. Truncate back to live rows
     # before metadata-based writes and before the Q-B projection.
     rows = hidden_states.shape[0]
     source = F.pad(hidden_states, (0, 0, 0, -rows % MX_GROUP_SIZE)) if rows % MX_GROUP_SIZE else hidden_states
-    packed = per_token_cast(
-        source,
-        fmt="e4m3",
-        num_per_channels=MX_GROUP_SIZE,
-        round_sf=True,
-        use_packed_ue8m0=True,
-        use_tma_aligned_col_major_sf=True,
-    )
+    if prefill_quantize is None:
+        from tile_kernels.quant import per_token_cast  # type: ignore[import-not-found]
+
+        packed = per_token_cast(
+            source,
+            fmt="e4m3",
+            num_per_channels=MX_GROUP_SIZE,
+            round_sf=True,
+            use_packed_ue8m0=True,
+            use_tma_aligned_col_major_sf=True,
+        )
+    else:
+        # Preserve Prefill's CANN scale selection and repack only the scale layout for DeepGEMM.
+        quantized, scale = prefill_quantize(source)
+        scale = scale.contiguous().view(torch.uint8).flatten(1).view(torch.int16).T.contiguous().T
+        packed = (quantized, scale)
     combined = source.new_empty((source.shape[0], Q_A_WIDTH + SWA_KV_WIDTH))
-    load_deepgemm().fp8_fp4_gemm_nt(
-        packed, (attn.decode_qkv_weight, attn.decode_qkv_scale), combined, recipe=(1, 1, MX_GROUP_SIZE)
-    )
-    q_a, kv = combined[:rows].split((Q_A_WIDTH, SWA_KV_WIDTH), dim=-1)
+    load_deepgemm().fp8_fp4_gemm_nt(packed, (weight, weight_scale), combined, recipe=(1, 1, MX_GROUP_SIZE))
+    return combined[:rows].split((Q_A_WIDTH, SWA_KV_WIDTH), dim=-1)
+
+
+def project_decode_qkv(impl, attn, hidden_states, swa_metadata, positions):
+    from tile_kernels.quant import norm_forward_and_per_token_cast  # type: ignore[import-not-found]
+
+    from vllm_ascend.attention.dsa_v41 import dsv4_dsa_overlap_stream
+    from vllm_ascend.utils import npu_stream_switch
+
+    q_a, kv = project_qkv(hidden_states, attn.packed_qkv_weight, attn.packed_qkv_scale)
     aux_stream = dsv4_dsa_overlap_stream() if impl.multistream_dsv4_dsa_overlap else None
     if aux_stream is None:
         impl._write_decode_swa(attn, swa_metadata, kv, positions)
