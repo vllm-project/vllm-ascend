@@ -8,6 +8,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 from vllm.config import AttentionConfig, CUDAGraphMode
+from vllm.v1.worker.workspace import WorkspaceManager
 
 from vllm_ascend import utils
 from vllm_ascend.attention import dsa_v41, dsa_v41_flashmla
@@ -26,6 +27,8 @@ def test_v41_attention_config_selects_backend_and_cache_layout(monkeypatch, back
     vllm_config = SimpleNamespace(
         attention_config=AttentionConfig(backend=backend),
         cache_config=SimpleNamespace(block_size=128, cache_dtype="auto"),
+        model_config=SimpleNamespace(max_model_len=4096),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=512),
         compilation_config=SimpleNamespace(static_forward_context={}),
         parallel_config=SimpleNamespace(
             tensor_parallel_size=1,
@@ -48,6 +51,7 @@ def test_v41_attention_config_selects_backend_and_cache_layout(monkeypatch, back
         candidate_topk_blocks=32,
         candidate_block_size=128,
         index_topk=128,
+        sliding_window=128,
     )
     ascend_config = SimpleNamespace(
         finegrained_tp_config=SimpleNamespace(oproj_tensor_parallel_size=1),
@@ -248,13 +252,33 @@ def test_flashmla_decode_consumes_prebuilt_swa_rows(monkeypatch):
     assert impl._decode(SimpleNamespace(), q, torch.tensor([1, -1]), metadata, cache, None, None, None) == (q, None)
 
 
-def test_flashmla_prefill_batches_indices_and_reuses_long_kv(monkeypatch):
+def test_flashmla_prefill_workspace_covers_longest_request():
+    config = SimpleNamespace(sliding_window=128, compress_ratios=(0, 1, 2), num_hidden_layers=3, index_topk=512)
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=1024),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=2048),
+        attention_config=SimpleNamespace(sparse_mla_prefill_workspace_factor=2),
+    )
+    assert dsa_v41_flashmla._prefill_workspace_config(vllm_config, config) == (2048, 2048, 640)
+    vllm_config.attention_config.sparse_mla_prefill_workspace_factor = 1
+    with pytest.raises(ValueError, match="one request can need 2048"):
+        dsa_v41_flashmla._prefill_workspace_config(vllm_config, config)
+
+
+@pytest.mark.parametrize("budget_rows", [8, 16])
+def test_flashmla_prefill_batches_indices_and_reuses_long_kv(monkeypatch, budget_rows):
     impl = object.__new__(dsa_v41_flashmla.AscendDSAV41FlashMLAImpl)
     impl.flashmla = SimpleNamespace(prefill=object())
     impl.role = SimpleNamespace(is_kv_source=True)
     state = model.DeepseekV41SharedAttentionState(None, None)
-    attn = SimpleNamespace(window_size=4, shared_state=state)
-    q = torch.zeros((3, 1, 1))
+    budget = dsa_v41_flashmla.FlashMLAPrefillWorkspace(budget_rows, 3, 64)
+    manager = WorkspaceManager(torch.device("cpu"))
+    monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
+    monkeypatch.setattr(dsa_v41_flashmla, "current_workspace_manager", lambda: manager)
+    attn = SimpleNamespace(window_size=4, shared_state=state, flashmla_prefill_workspace=budget)
+    budget.reserve(1)
+    manager.lock()
+    q = torch.arange(3, dtype=torch.bfloat16).view(3, 1, 1)
     positions = torch.tensor([5, 6, 8])
     swa_cache = torch.empty((4, 4, 1, 1))
     long_cache = torch.empty((4, 2, 1, 1))
@@ -280,13 +304,11 @@ def test_flashmla_prefill_batches_indices_and_reuses_long_kv(monkeypatch):
             out[start : start + end - first].fill_(10 if cache is long_cache else 20)
 
     def fused(kernel, _, query, pos, **kwargs):
-        assert kernel is impl.flashmla.prefill and query is q and pos is positions
-        assert kwargs["kv"].shape == (16, 1, 1)
-        assert kwargs["kv"].flatten().tolist() == [20] * 5 + [10] * 3 + [20] * 4 + [10] * 4
-        indices = kwargs["indices"][:, 0, :4]
-        assert indices.tolist() == [[0, 4, 5, -1], [1, -1, 7, -1], [8, -1, 15, -1]]
-        launches.append(1)
-        return q, None
+        assert kernel is impl.flashmla.prefill
+        indices = kwargs["indices"][:, 0]
+        assert (indices[:, 4:] == -1).all()
+        launches.append((pos.tolist(), kwargs["kv"].flatten().tolist(), indices[:, :4].tolist()))
+        return query, None
 
     monkeypatch.setitem(
         sys.modules, "vllm_ascend.models.deepseek_v41.flashmla_kv.cache", SimpleNamespace(gather=gather)
@@ -297,7 +319,9 @@ def test_flashmla_prefill_batches_indices_and_reuses_long_kv(monkeypatch):
     selected = torch.tensor([[0, -1], [2, -1], [3, -1]])
 
     def call():
+        launches.clear()
         impl._prefill(attn, q, positions, metadata, swa_cache, long_cache, selected, None, projector, output)
+        torch.testing.assert_close(output, q[:, 0])
 
     swa_gather = (False, [[3, 2, 4, 0], [1, 0, 3, 2], [2, 1, 4, 8], [0, 0, 1, 11]])
     long_gather = (True, [[2, 0, 2, 5], [0, 0, 1, 7], [1, 0, 2, 12], [3, 0, 2, 14]])
@@ -306,15 +330,33 @@ def test_flashmla_prefill_batches_indices_and_reuses_long_kv(monkeypatch):
         return [(is_long, segments.tolist()) for is_long, segments in gathers]
 
     call()
-    assert descriptors() == [swa_gather, long_gather] and len(launches) == 1
+    if budget_rows == 8:
+        assert launches == [
+            ([5, 6], [20] * 5 + [10] * 3, [[0, 4, 5, -1], [1, -1, 7, -1]]),
+            ([8], [20] * 4 + [10] * 4, [[0, -1, 7, -1]]),
+        ]
+        assert [is_long for is_long, _ in gathers] == [False, True, False, True]
+        gathers.clear()
+        impl.role.is_kv_source = False
+        call()
+        assert [is_long for is_long, _ in gathers] == [False, True, False, True]
+        return
+    assert launches == [
+        ([5, 6, 8], [20] * 5 + [10] * 3 + [20] * 4 + [10] * 4, [[0, 4, 5, -1], [1, -1, 7, -1], [8, -1, 15, -1]])
+    ]
+    assert descriptors() == [swa_gather, long_gather]
     swa_segments = gathers[0][1]
     gathers.clear()
     impl.role.is_kv_source = False
     call()
-    assert descriptors() == [swa_gather] and len(launches) == 2
+    assert descriptors() == [swa_gather] and len(launches) == 1
     assert gathers[0][1] is swa_segments
     gathers.clear()
     state.reset()
     call()
-    assert descriptors() == [swa_gather, long_gather] and len(launches) == 3
+    assert descriptors() == [swa_gather, long_gather] and len(launches) == 1
     assert gathers[0][1] is not swa_segments
+    gathers.clear()
+    manager.get_simultaneous(((3, 64), torch.int32), ((budget_rows, 1), q.dtype))
+    call()
+    assert descriptors() == [swa_gather, long_gather]

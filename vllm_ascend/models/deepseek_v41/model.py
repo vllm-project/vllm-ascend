@@ -601,13 +601,14 @@ class DeepseekV41SharedAttentionState:
         self.candidates = candidates
         self.candidate_lengths = candidate_lengths
         self.topk_lengths = topk_lengths
-        self.flashmla_prefill_kv: tuple | None = None
-        self.flashmla_prefill_segments: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
+        self.flashmla_prefill_epoch = object()
+        self.flashmla_prefill_segments: tuple[dict[tuple, tuple[torch.Tensor, torch.Tensor]], ...] = ({}, {})
         self.flashmla_decode_long_slots: tuple | None = None
 
     def reset(self):
-        self.flashmla_prefill_kv = None
-        self.flashmla_prefill_segments.clear()
+        self.flashmla_prefill_epoch = object()
+        for segments in self.flashmla_prefill_segments:
+            segments.clear()
         self.flashmla_decode_long_slots = None
         # Source layers overwrite the active rows before any consumer reads
         # them. Keeping the storage intact avoids replay depending on Python
@@ -927,7 +928,7 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
         if use_flashmla:
             from vllm_ascend.attention.dsa_v41_flashmla import AscendDSAV41FlashMLAImpl, validate_flashmla_config
 
-            validate_flashmla_config(vllm_config, config)
+            prefill_workspace = validate_flashmla_config(vllm_config, config)
             impl_class = AscendDSAV41FlashMLAImpl
         else:
             from vllm_ascend.attention.context_parallel.dsa_v41_cp import get_v41_cp_classes
@@ -989,6 +990,7 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
         self.index_k_source_prefix = f"{source}.indexer.k_cache" if role.has_long_context else None
         self.index_source_layer = role.index_source_layer
         if use_flashmla:
+            self.flashmla_prefill_workspace = prefill_workspace
             impl_class.configure_output_projection(self.dsa_attn.dsa_attn.impl, vllm_config)
         self.v41_impl = impl_class(
             prefix=prefix,

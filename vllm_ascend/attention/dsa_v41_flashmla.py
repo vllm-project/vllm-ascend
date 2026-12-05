@@ -2,12 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """Own the complete native FlashMLA attention forward for Ascend 950."""
 
+from typing import NamedTuple
+
 import numpy as np
 import torch
-import torch.nn.functional as F
 from vllm.config import CUDAGraphMode
 from vllm.forward_context import get_forward_context
 from vllm.triton_utils import tl, triton
+from vllm.v1.worker.workspace import current_workspace_manager
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.deepgemm_wo_projection import project_wo
@@ -19,6 +21,37 @@ from vllm_ascend.attention.dsa_v41 import (
 from vllm_ascend.models.deepseek_v41.cache_config import uses_a5_packed_cache
 from vllm_ascend.models.deepseek_v41.mixed_quant_attention import _resolve_window_indices
 from vllm_ascend.utils import is_pd_decode_recompute_scheduler_enabled
+
+
+class FlashMLAPrefillWorkspace(NamedTuple):
+    kv_rows: int
+    query_rows: int
+    index_width: int
+
+    def reserve(self, head_dim):
+        current_workspace_manager().get_simultaneous(
+            ((self.query_rows, self.index_width), torch.int32),
+            ((self.kv_rows, head_dim), torch.bfloat16),
+        )
+
+
+def _prefill_workspace_config(vllm_config, config):
+    max_len = vllm_config.model_config.max_model_len
+    max_queries = vllm_config.scheduler_config.max_num_batched_tokens
+    window = config.sliding_window
+    ratio = min((r for r in config.compress_ratios[: config.num_hidden_layers] if r > 0), default=0)
+    factor = vllm_config.attention_config.sparse_mla_prefill_workspace_factor
+    if factor is None:
+        factor = 5 if max_len <= 256 * 1024 else 2
+    budget = factor * max_len
+    longest = min(max_len, max_queries + window - 1) + (max_len // ratio if ratio else 0)
+    if budget < longest:
+        raise ValueError(
+            f"FlashMLA Prefill workspace has {budget} KV rows but one request can need {longest}. "
+            "Increase sparse_mla_prefill_workspace_factor."
+        )
+    width = window + (config.index_topk if ratio else 0)
+    return FlashMLAPrefillWorkspace(budget, max_queries, triton.cdiv(width, 64) * 64)
 
 
 def validate_flashmla_config(vllm_config, config):
@@ -35,6 +68,23 @@ def validate_flashmla_config(vllm_config, config):
         or (config.num_attention_heads, config.head_dim, config.qk_rope_head_dim) != (64, 512, 64)
     ):
         raise ValueError("DeepSeek V4.1 FlashMLA requires Ascend 950, block size 128, and TP=PP=PCP=DCP=1 without SP")
+    return _prefill_workspace_config(vllm_config, config)
+
+
+def _prefill_groups(geometry, budget):
+    groups = []
+    start, rows = 0, 0
+    for i, (_, _, _, first, end, long_rows) in enumerate(geometry):
+        required = end - first + long_rows
+        if required > budget:
+            raise ValueError(f"FlashMLA Prefill request needs {required} KV rows, workspace holds {budget}")
+        if rows + required > budget:
+            groups.append((geometry[start:i], rows))
+            start, rows = i, 0
+        rows += required
+    if rows:
+        groups.append((geometry[start:], rows))
+    return groups
 
 
 @triton.jit
@@ -139,6 +189,7 @@ def _gather_ranges(cache, pages, ranges, output, workspace):
         segments = torch.from_numpy(descriptors).to(pages.device, non_blocking=True)
         physical = pages.reshape(-1).index_select(0, segments[:, 0].contiguous())
         segments[:, 0].copy_(physical)
+        workspace.clear()
         workspace[key] = (pages, segments)
     else:
         segments = workspace[key][1]
@@ -333,60 +384,77 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
             if start < stop:
                 geometry.append((req, start, stop, first, end, long_rows))
 
-        total_rows = sum(end - first + long_rows for _, _, _, first, end, long_rows in geometry)
+        budget = attn.flashmla_prefill_workspace
+        groups = _prefill_groups(geometry, budget.kv_rows)
+        if not groups:
+            return
+        swa_width = swa_indices.shape[-1]
+        width = swa_width + (long_indices.shape[-1] if long_indices is not None else 0)
+        padded_width = triton.cdiv(width, 64) * 64
+        if q.shape[0] > budget.query_rows or padded_width > budget.index_width:
+            raise ValueError("FlashMLA Prefill query or index shape exceeds its reserved workspace")
+
         shared = attn.shared_state
-        previous = shared.flashmla_prefill_kv
-        shared.flashmla_prefill_kv = None
-        key = None
+        manager = current_workspace_manager()
+        source = None
         if long_table is not None:
-            # Reuse only within this forward, for the same source pages and gather geometry.
-            key = (
+            source = (
+                shared.flashmla_prefill_epoch,
                 torch.npu.current_stream(q.device).npu_stream,
                 q.dtype,
                 q.shape[-1],
-                tuple(geometry),
                 tuple((t.data_ptr(), t.shape, t.stride()) for t in (long_cache, long_table)),
             )
-        if key is not None and not self.role.is_kv_source and previous is not None and previous[0] == key:
-            gathered = previous[1]
-            reuse_long = True
-        else:
-            del previous
-            gathered = q.new_empty((total_rows, q.shape[-1]))
-            reuse_long = False
 
-        base = 0
-        parts = []
-        swa_ranges, long_ranges = [], []
-        for req, start, stop, first, end, long_rows in geometry:
-            long_base = base + end - first
-            next_base = long_base + long_rows
-            swa_ranges.append((req, first, end, base))
-            indices = _rebase(swa_indices[start:stop], first, end, base)
-            if long_indices is not None:
-                if long_rows and not reuse_long:
-                    long_ranges.append((req, 0, long_rows, long_base))
-                indices = torch.cat((indices, _rebase(long_indices[start:stop], 0, long_rows, long_base)), dim=-1)
-            parts.append(indices)
-            base = next_base
-        workspace = shared.flashmla_prefill_segments
-        _gather_ranges(swa_cache, swa.block_table, swa_ranges, gathered, workspace)
-        if long_ranges:
-            _gather_ranges(long_cache, long_table, long_ranges, gathered, workspace)
-        if key is not None:
-            shared.flashmla_prefill_kv = (key, gathered, long_cache, long_table)
-        indices = torch.cat(parts)
-        indices = F.pad(indices, (0, -indices.shape[-1] % 64), value=-1).unsqueeze(1)
-        values, scale = self._call_fused(
-            self.flashmla.prefill, attn, q, positions, kv=gathered.unsqueeze(1), indices=indices
-        )
-        output[: q.shape[0]] = projector.wo_b(projector._wo_a_bmm(values, scale).flatten(1))
+        for group, total_rows in groups:
+            start, stop = group[0][1], group[-1][2]
+            index_spec = ((stop - start, padded_width), torch.int32)
+            kv_shape = (total_rows, q.shape[-1])
+            reuse_long = False
+            if source is None:
+                indices, gathered = manager.get_simultaneous(index_spec, (kv_shape, q.dtype))
+            else:
+                # The manager tracks whether scratch at the head has overwritten the retained KV tail.
+                (indices,) = manager.get_simultaneous(index_spec)
+                gathered, intact = manager.get_retained((source, tuple(group)), kv_shape, q.dtype)
+                reuse_long = intact and not self.role.is_kv_source
+
+            indices[:, width:].fill_(-1)
+            base = 0
+            swa_ranges, long_ranges = [], []
+            for req, row_start, row_end, first, end, long_rows in group:
+                long_base = base + end - first
+                swa_ranges.append((req, first, end, base))
+                target = indices[row_start - start : row_end - start]
+                target[:, :swa_width].copy_(_rebase(swa_indices[row_start:row_end], first, end, base))
+                if long_indices is not None:
+                    if long_rows and not reuse_long:
+                        long_ranges.append((req, 0, long_rows, long_base))
+                    target[:, swa_width:width].copy_(_rebase(long_indices[row_start:row_end], 0, long_rows, long_base))
+                base = long_base + long_rows
+
+            swa_segments, long_segments = shared.flashmla_prefill_segments
+            _gather_ranges(swa_cache, swa.block_table, swa_ranges, gathered, swa_segments)
+            if long_ranges:
+                _gather_ranges(long_cache, long_table, long_ranges, gathered, long_segments)
+            values, scale = self._call_fused(
+                self.flashmla.prefill,
+                attn,
+                q[start:stop],
+                positions[start:stop],
+                kv=gathered.unsqueeze(1),
+                indices=indices.unsqueeze(1),
+            )
+            output[start:stop] = projector.wo_b(projector._wo_a_bmm(values, scale).flatten(1))
 
     def forward(self, attn, positions, hidden_states, output=None):
         if output is None:
             output = torch.empty_like(hidden_states)
         context = get_forward_context()
         if context.attn_metadata is None:
+            workspace = getattr(attn, "flashmla_prefill_workspace", None)
+            if workspace is not None and not getattr(attn.dsa_attn.dsa_attn.impl.wo_a, "_flashmla_fused_wo", False):
+                workspace.reserve(attn.head_dim)
             return output.zero_()
 
         metadata = self._get_layer_metadata(context.attn_metadata)
