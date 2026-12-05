@@ -9,6 +9,7 @@
 #include <torch_npu/csrc/framework/OpCommand.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
@@ -267,6 +268,39 @@ constexpr int64_t kMaxRows = 768;
 constexpr int64_t kNDFormat = 2;
 constexpr int64_t kNZFormat = 29;
 
+struct DecodePlan {
+    KimiMixRoute route;
+    KimiCubePolicy policy;
+    uint32_t left_columns;
+    bool use_32_pairs = false;
+};
+
+constexpr DecodePlan full{KimiMixRoute::FullDirectUb, KimiCubePolicy::Compact, 3584};
+constexpr DecodePlan evenResident{KimiMixRoute::Pipe2, KimiCubePolicy::ResidentWeight, 3584};
+constexpr DecodePlan compact{KimiMixRoute::Pipe2, KimiCubePolicy::Compact, 3072};
+constexpr DecodePlan skewDeep{KimiMixRoute::Pipe2, KimiCubePolicy::SkewDeepRows, 3072};
+constexpr DecodePlan skew32{KimiMixRoute::Pipe2, KimiCubePolicy::SkewDeepRows, 3072, true};
+constexpr DecodePlan largeResident{KimiMixRoute::Pipe2, KimiCubePolicy::LargeL1Resident, 3072};
+constexpr DecodePlan largeResident32{KimiMixRoute::Pipe2, KimiCubePolicy::LargeL1Resident, 3072, true};
+constexpr DecodePlan largeDeep32{KimiMixRoute::Pipe2, KimiCubePolicy::LargeBothDeep, 3072, true};
+
+// One plan per physical M. All eight ranks select the same plan from the
+// input row count. The table is specific to A5, K=1536 and N=7168.
+constexpr std::array<DecodePlan, kMaxRows / UB_RS_MAX_RANKS> kDecodePlans{
+    full, full, full, full, full, full, full, full,  // M=8 to 64
+    full, full, full, full, full, full, full, full,  // M=72 to 128
+    skewDeep, skewDeep, compact, skewDeep, compact, skewDeep, skewDeep, skewDeep,  // M=136 to 192
+    compact, skewDeep, compact, compact, skewDeep, compact, evenResident, compact,  // M=200 to 256
+    skewDeep, skewDeep, skewDeep, skewDeep, skewDeep, skewDeep, skewDeep, skewDeep,  // M=264 to 320
+    skewDeep, skewDeep, skewDeep, skewDeep, skewDeep, skewDeep, skewDeep, skewDeep,  // M=328 to 384
+    skew32, skew32, skewDeep, skew32, skew32, skewDeep, skew32, skew32,  // M=392 to 448
+    skewDeep, skew32, skewDeep, skew32, skew32, skew32, skewDeep, skew32,  // M=456 to 512
+    largeResident, largeResident, largeResident, largeResident32, largeResident, largeResident32, largeResident, largeResident,  // M=520 to 576
+    largeResident32, largeResident32, largeResident32, largeResident32, largeResident32, largeResident32, largeResident32, largeResident32,  // M=584 to 640
+    largeResident, largeResident32, largeResident32, largeResident32, largeResident32, largeResident32, largeResident32, largeResident32,  // M=648 to 704
+    largeResident32, largeResident, largeDeep32, largeDeep32, largeDeep32, largeDeep32, largeDeep32, largeDeep32,  // M=712 to 768
+};
+
 Tensor formatCast(const Tensor& weight, int64_t format)
 {
     using FormatCast = Tensor(const Tensor&, int64_t, std::optional<int64_t>, std::optional<int64_t>);
@@ -290,8 +324,7 @@ void prepareWeight(const Tensor& weight, int64_t ctx_id)
 
 // Callers prepare and import a context once, then serialize its launches in the
 // same order and with the same physical shape and route on every participating rank.
-Tensor kimiMMReduceScatter(const Tensor& input, const Tensor& weight, Tensor& out, int64_t ctxId,
-                           int64_t routeCode, int64_t policyCode, int64_t leftColumns, bool use32Pairs)
+Tensor kimiMMReduceScatter(const Tensor& input, const Tensor& weight, Tensor& out, int64_t ctxId)
 {
     const auto ctx = getCtx(ctxId);
     TORCH_CHECK(ctx != nullptr && ctx->full_weight.defined() && ctx->source_weight.is_same(weight),
@@ -304,43 +337,19 @@ Tensor kimiMMReduceScatter(const Tensor& input, const Tensor& weight, Tensor& ou
                     input.device() == ctx->full_weight.device() && input.is_contiguous() &&
                     input.size(0) > 0 && input.size(0) <= kMaxRows && input.size(0) % UB_RS_MAX_RANKS == 0,
                 "Expected LocalTP8 BF16 input [M, 1536], with physical M in [8, 768] divisible by eight");
-    TORCH_CHECK((routeCode == static_cast<int64_t>(KimiMixRoute::Pipe2) ||
-                 routeCode == static_cast<int64_t>(KimiMixRoute::FullDirectUb)) &&
-                    policyCode >= 0 && policyCode <= static_cast<int64_t>(KimiCubePolicy::LargeL1Resident),
-                "Invalid Direct-UB route or Cube policy");
-
-    const auto route = static_cast<KimiMixRoute>(routeCode);
-    const auto policy = static_cast<KimiCubePolicy>(policyCode);
     const auto m = static_cast<uint32_t>(input.size(0));
-    const bool full = route == KimiMixRoute::FullDirectUb;
-    const bool skew = !full && leftColumns == 3072;
-    const bool m512Policy = policy >= KimiCubePolicy::M512ResidentDeep && policy <= KimiCubePolicy::M512DeferredDone;
-    const bool largePolicy = policy == KimiCubePolicy::LargeBothDeep || policy == KimiCubePolicy::LargeL1Resident;
-    const bool deepTwoGroups = (policy == KimiCubePolicy::SkewDeepRows ||
-                                policy == KimiCubePolicy::M512DeferredDone) && m > 384 && m <= 512;
-    if (full) {
-        TORCH_CHECK(leftColumns == kKimiHidden / 2 &&
-                        (policy == KimiCubePolicy::Compact || policy == KimiCubePolicy::FullDeepRows),
-                    "Invalid full-width Direct-UB configuration");
-    } else {
-        TORCH_CHECK(skew || leftColumns == kKimiHidden / 2, "Expected a 3072/4096 or equal-width split");
-        TORCH_CHECK(policy == KimiCubePolicy::Compact || policy == KimiCubePolicy::ResidentWeight ||
-                        (skew && (policy == KimiCubePolicy::SkewDeepRows ||
-                                  (m == 512 && m512Policy) || (m > 512 && largePolicy))),
-                    "Unsupported pipelined Direct-UB policy for this projection shape");
-    }
-
-    TORCH_CHECK(!use32Pairs || (ctx->core_pairs >= 32 && skew && (largePolicy || deepTwoGroups)),
-                "The 32-pair configuration requires a supported 3072/4096 tiling");
-    const uint32_t corePairs = use32Pairs ? 32 : ctx->core_pairs;
-    const uint64_t columns = full ? kKimiHidden : kKimiHidden - leftColumns;
-    const uint64_t capacity = full ? UB_RS_NUM_SLOTS * ctx->slot_data_bytes : ctx->slot_data_bytes;
+    const auto plan = kDecodePlans[m / UB_RS_MAX_RANKS - 1];
+    const bool fullWidth = plan.route == KimiMixRoute::FullDirectUb;
+    const uint32_t corePairs = plan.use_32_pairs && ctx->core_pairs >= 32 ? 32 : ctx->core_pairs;
+    const uint64_t columns = fullWidth ? kKimiHidden : kKimiHidden - plan.left_columns;
+    const uint64_t capacity = fullWidth ? UB_RS_NUM_SLOTS * ctx->slot_data_bytes : ctx->slot_data_bytes;
     TORCH_CHECK(m * columns * sizeof(at::BFloat16) <= capacity, "The projection exceeds its Direct-UB slot");
 
     const int64_t rows = m / UB_RS_MAX_RANKS;
     using GetFormat = int64_t(const Tensor&);
     static auto getFormat = c10::Dispatcher::singleton().findSchemaOrThrow("npu::get_npu_format", "").typed<GetFormat>();
-    TORCH_CHECK(out.sizes() == at::IntArrayRef({rows, kKimiHidden}) && out.device() == input.device() &&
+    TORCH_CHECK(out.dim() == 2 && out.size(0) <= rows && out.size(1) == kKimiHidden &&
+                    out.device() == input.device() &&
                     out.scalar_type() == input.scalar_type() && out.is_contiguous() &&
                     getFormat.call(input) == kNDFormat && getFormat.call(out) == kNDFormat &&
                     reinterpret_cast<uintptr_t>(input.data_ptr()) % 32 == 0 &&
@@ -351,17 +360,18 @@ Tensor kimiMMReduceScatter(const Tensor& input, const Tensor& weight, Tensor& ou
     c10_npu::NPUGuard guard(input.device());
     const auto stream = c10_npu::getCurrentNPUStream();
     const Tensor destination = out;
+    const auto outputRows = static_cast<uint32_t>(out.size(0));
     at_npu::native::OpCommand::RunOpApiV2(
-        "kimi_mm_reducescatter", [stream, input, destination, ctx, corePairs, m, route, policy, leftColumns]() -> int {
+        "kimi_mm_reducescatter", [stream, input, destination, ctx, corePairs, m, outputRows, plan]() -> int {
             return launch_kimi_single_mix(stream.stream(false), input.data_ptr(), ctx->full_weight.data_ptr(),
-                                          ctx->local_sym, ctx->meta_dev, destination.data_ptr(), corePairs, m,
+                                          ctx->local_sym, ctx->meta_dev, destination.data_ptr(), corePairs, m, outputRows,
                                           ctx->rank, ctx->slot_data_bytes, ctx->ready_flag_off, ctx->done_flag_off,
-                                          route, policy, static_cast<uint32_t>(leftColumns));
+                                          plan.route, plan.policy, plan.left_columns);
         });
     return out;
 }
 
-Tensor kimiMMReduceScatterMeta(const Tensor&, const Tensor&, Tensor& out, int64_t, int64_t, int64_t, int64_t, bool)
+Tensor kimiMMReduceScatterMeta(const Tensor&, const Tensor&, Tensor& out, int64_t)
 {
     return out;
 }
@@ -376,8 +386,7 @@ TORCH_LIBRARY_FRAGMENT(_C_ascend_kimi_mm_reducescatter, m)
     m.def("ub_rs_import_peer(int ctx_id, int peer_rank, Tensor key_u8) -> int");
     m.def("ub_rs_destroy_ctx(int ctx_id) -> int");
     m.def("prepare_weight(Tensor weight, int ctx_id) -> ()");
-    m.def("kimi_mm_reducescatter(Tensor input, Tensor weight, Tensor(a!) out, int ctx_id, "
-          "int route, int cube_policy, int left_columns, bool use_32_pairs=False) -> Tensor(a!)");
+    m.def("kimi_mm_reducescatter(Tensor input, Tensor weight, Tensor(a!) out, int ctx_id) -> Tensor(a!)");
 }
 
 TORCH_LIBRARY_IMPL(_C_ascend_kimi_mm_reducescatter, CatchAll, m)

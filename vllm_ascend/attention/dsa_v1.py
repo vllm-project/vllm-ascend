@@ -2415,6 +2415,14 @@ class AscendDSAImpl(AttentionImplBase[Any]):
             # Quantization stays after all-to-all; communication buffers keep their input dtype.
             o_proj_input = self._wo_a_bmm(o_proj_input)
             o_proj_input = o_proj_input.reshape(oproj_tp_size * exchange_num_tokens, -1)
+            custom_op = getattr(self.wo_b, "custom_op", None)
+            project_localtp = getattr(type(custom_op), "try_project_localtp_into", None)
+            if (
+                project_localtp is not None
+                and self._can_bypass_module_call(self.wo_b)
+                and project_localtp(custom_op, o_proj_input, output)
+            ):
+                return output
             o_proj_output = self.wo_b(o_proj_input)
             # reduce_scatter via a raw dist collective into an address-stable
             # static buffer. oproj_group.reduce_scatter is a list-based wrapper

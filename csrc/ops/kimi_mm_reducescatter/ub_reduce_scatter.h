@@ -26,5 +26,5 @@ enum class KimiCubePolicy : uint32_t {
 extern "C" uint32_t kimi_mix_core_pairs();
 extern "C" int launch_kimi_single_mix(
     void* stream, void* input, void* weight, void* symmetricData, void* meta, void* output,
-    uint32_t corePairs, uint32_t m, uint32_t rank, uint64_t slotBytes, uint64_t readyOff, uint64_t doneOff,
+    uint32_t corePairs, uint32_t m, uint32_t outputRows, uint32_t rank, uint64_t slotBytes, uint64_t readyOff, uint64_t doneOff,
     KimiMixRoute route, KimiCubePolicy policy, uint32_t leftWidth);
