@@ -48,11 +48,13 @@ from vllm_ascend.worker.v2.attn_utils import (
 from vllm_ascend.worker.v2.spec_decode.dflash.aclgraph import DFlashAclGraphManager
 from vllm_ascend.worker.v2.spec_decode.dflash.speculator import (
     detect_draft_attn_architecture,
-    draft_metadata_request_count,
     install_ascend_dflash_input_preparation,
     prepare_draft_fia_lengths,
 )
-from vllm_ascend.worker.v2.spec_decode.draft_metadata import active_draft_request_count
+from vllm_ascend.worker.v2.spec_decode.draft_metadata import (
+    active_draft_request_count,
+    draft_metadata_request_count,
+)
 from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSamplingMixin
 from vllm_ascend.worker.v2.spec_decode.pcp_utils import (
     build_dspark_draft_config,
