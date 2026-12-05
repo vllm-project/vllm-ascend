@@ -43,6 +43,8 @@ CHECK_IMPORTS = {
             "vllm_ascend/distributed/kv_transfer/kv_pool/cpu_offload/metadata.py",
             "vllm_ascend/distributed/weight_transfer/npu_ipc_engine.py",
             "tests/ut/distributed/test_hccl_weight_transfer.py",
+            # Round-trip a locally created case to verify IPC spawn serialization.
+            "tests/ut/distributed/weight_transfer/test_step5_weight_source.py",
         },
     ),
     "re": ForbiddenImport(
