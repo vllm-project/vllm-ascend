@@ -835,6 +835,12 @@ class BalanceScheduler(Scheduler):
             (self.kv_cache_manager.take_new_block_ids() or None) if self.needs_kv_cache_zeroing else None
         )
 
+        if not vllm_version_is("0.34.0"):
+            checkpoints, checkpoint_blocks = self.kv_cache_manager.take_mamba_prefill_checkpoints()
+            if checkpoint_blocks:
+                self._free_cow_retained_blocks(checkpoint_blocks, self.sched_step_seq + 1)
+            schedule_metadata["mamba_prefill_checkpoints"] = checkpoints or None
+
         # Dynamic speculative decoding: compute optimal K
         num_spec_tokens_to_schedule = self.num_spec_tokens
         if self.dynamic_sd_lookup is not None and len(num_scheduled_tokens) > 0:
