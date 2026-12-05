@@ -214,6 +214,69 @@ class TestAscendSFADeviceOperator(TestBase):
         self.assertIsNone(mock_sfa.call_args.kwargs["key_rope"])
         self.assertTrue(mock_sfa.call_args.kwargs["return_softmax_lse"])
 
+    def test_execute_sparse_flash_attention_c8_prefill_dispatch(self):
+        (
+            impl,
+            _,
+            _,
+            topk_indices,
+            attn_metadata,
+            actual_seq_lengths_query,
+            actual_seq_lengths_key,
+        ) = self._make_common_inputs()
+        impl.is_kimi_k31 = False
+        impl.qk_rope_head_dim = 64
+        ql_nope = torch.zeros(3, 4, 512, dtype=torch.bfloat16)
+        q_pe = torch.zeros(3, 4, 64, dtype=torch.bfloat16)
+        output = torch.zeros_like(ql_nope)
+        # Case, opt-in, local prefills, global PCP prefill, decode tokens, KV dtype, packed width, custom op.
+        cases = (
+            ("prefill", True, 1, False, 0, torch.int8, 656, True),
+            ("pcp_prefill", True, 0, True, 0, torch.int8, 656, True),
+            ("disabled", False, 1, False, 0, torch.int8, 656, False),
+            ("decode", True, 0, False, 3, torch.int8, 656, False),
+            ("mixed", True, 1, True, 1, torch.int8, 656, False),
+            ("fp8", True, 1, False, 0, torch.float8_e4m3fn, 656, False),
+            ("other_width", True, 1, False, 0, torch.int8, 528, False),
+        )
+        for name, enabled, prefills, pcp_prefill, decode_tokens, dtype, width, expect_custom in cases:
+            with (
+                self.subTest(case=name),
+                patch.object(
+                    torch.ops._C_ascend,
+                    "npu_kv_quant_sparse_flash_attention_vllm",
+                    create=True,
+                    return_value=(output, None, None),
+                ) as custom_qsfa,
+                patch(
+                    "vllm_ascend.device.device_op.torch_npu.npu_kv_quant_sparse_flash_attention",
+                    create=True,
+                    return_value=output,
+                ) as builtin_qsfa,
+            ):
+                impl.enable_custom_c8_prefill_qsfa = enabled
+                attn_metadata.num_prefills = prefills
+                attn_metadata.pcp_has_global_prefill = pcp_prefill
+                attn_metadata.num_decode_tokens = decode_tokens
+                result = DeviceOperator.execute_sparse_flash_attention_process(
+                    impl,
+                    ql_nope,
+                    q_pe,
+                    (torch.empty(4, 128, 1, width, dtype=dtype),),
+                    topk_indices,
+                    attn_metadata,
+                    actual_seq_lengths_query,
+                    actual_seq_lengths_key,
+                )
+                self.assertIs(result, output)
+                if expect_custom:
+                    custom_qsfa.assert_called_once()
+                    self.assertFalse(custom_qsfa.call_args.kwargs["return_softmax_lse"])
+                    builtin_qsfa.assert_not_called()
+                else:
+                    builtin_qsfa.assert_called_once()
+                    custom_qsfa.assert_not_called()
+
     def test_execute_sparse_flash_attention_c8_returns_softmax_components(self):
         (
             impl,
