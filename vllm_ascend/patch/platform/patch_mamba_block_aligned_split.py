@@ -67,15 +67,15 @@ _EXPECTED_PARAMETERS = (
 
 _original_mamba_block_aligned_split = Scheduler._mamba_block_aligned_split
 _original_schedule = Scheduler.schedule
-_original_update = Scheduler.update_from_output
-_original_checkpoint_valid = getattr(upstream_scheduler, "is_mamba_prefill_checkpoint_valid", None)
+_original_update_from_output = Scheduler.update_from_output
+_original_is_mamba_prefill_checkpoint_valid = getattr(upstream_scheduler, "is_mamba_prefill_checkpoint_valid", None)
 
 
 def _plan_gdn_checkpoint(
     scheduler: Scheduler, request: Request, start: int, end: int
 ) -> MambaPrefillCheckpointPlan | None:
     if (
-        _original_checkpoint_valid is None
+        _original_is_mamba_prefill_checkpoint_valid is None
         or mamba_checkpoint_step.get() is None
         or not scheduler.mamba_has_prefill_checkpoint_blocks
         or not scheduler.mamba_partial_cache_hit
@@ -100,7 +100,7 @@ def _plan_gdn_checkpoint(
         or start % hash_size
         or not start + hash_size <= position < end
         or (position - start) % alignment
-        or _original_checkpoint_valid(start, end, position, hash_size, block_size, alignment)
+        or _original_is_mamba_prefill_checkpoint_valid(start, end, position, hash_size, block_size, alignment)
     ):
         return None
     groups = []
@@ -119,10 +119,11 @@ def _plan_gdn_checkpoint(
     return MambaPrefillCheckpointPlan(request.request_id, start, end, position, tuple(groups))
 
 
-def _checkpoint_valid(
+def _ascend_is_mamba_prefill_checkpoint_valid(
     query_start, query_end, checkpoint_position, hash_block_size, mamba_block_size, checkpoint_alignment
 ):
-    assert _original_checkpoint_valid is not None  # The hook is installed only when the upstream validator exists.
+    # The hook is installed only when the upstream validator exists.
+    assert _original_is_mamba_prefill_checkpoint_valid is not None
     step = mamba_checkpoint_step.get()
     plan = step.candidate if step is not None else None
     if plan is not None and (plan.query_start, plan.query_end, plan.position) == (
@@ -131,7 +132,7 @@ def _checkpoint_valid(
         checkpoint_position,
     ):
         return True
-    return _original_checkpoint_valid(
+    return _original_is_mamba_prefill_checkpoint_valid(
         query_start, query_end, checkpoint_position, hash_block_size, mamba_block_size, checkpoint_alignment
     )
 
@@ -166,7 +167,7 @@ def _schedule_with_checkpoint_pages(self: Scheduler, *args, **kwargs):
         mamba_checkpoint_step.reset(token)
 
 
-@functools.wraps(_original_update)
+@functools.wraps(_original_update_from_output)
 def _update_with_checkpoint_pages(self: Scheduler, scheduler_output, model_runner_output: ModelRunnerOutput):
     # As for upstream deferred block free, the output confirms all writes
     # in this step have completed.
@@ -185,7 +186,7 @@ def _update_with_checkpoint_pages(self: Scheduler, scheduler_output, model_runne
             ):
                 request = None
             pages.finish(reservation_id, request)
-    return _original_update(self, scheduler_output, model_runner_output)
+    return _original_update_from_output(self, scheduler_output, model_runner_output)
 
 
 @functools.wraps(_original_mamba_block_aligned_split)
@@ -345,9 +346,9 @@ if current_parameters != _EXPECTED_PARAMETERS:
 Scheduler._mamba_block_aligned_split = _mamba_block_aligned_split
 
 
-if _original_checkpoint_valid is not None:
-    upstream_scheduler.is_mamba_prefill_checkpoint_valid = functools.wraps(_original_checkpoint_valid)(
-        _checkpoint_valid
+if _original_is_mamba_prefill_checkpoint_valid is not None:
+    upstream_scheduler.is_mamba_prefill_checkpoint_valid = functools.wraps(_original_is_mamba_prefill_checkpoint_valid)(
+        _ascend_is_mamba_prefill_checkpoint_valid
     )
     Scheduler.schedule = _schedule_with_checkpoint_pages
     Scheduler.update_from_output = _update_with_checkpoint_pages
