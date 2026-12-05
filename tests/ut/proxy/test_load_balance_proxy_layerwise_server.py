@@ -195,3 +195,125 @@ def test_json_response_retry_at_eof():
     chunks = asyncio.run(_run_proxy([[raw[:9], raw[9:]], [reply("second")]], stream=False))
     result = json.loads(b"".join(chunks))
     assert result["choices"][0]["message"]["content"] == "firstsecond"
+
+
+@pytest.mark.parametrize("token_prompt", [False, True])
+def test_recompute_redispatches_updated_prompt(monkeypatch, token_prompt):
+    state = proxy.ProxyState([("127.0.0.1", 1)], [("127.0.0.1", 2)])
+    monkeypatch.setattr(proxy, "proxy_state", state)
+    monkeypatch.setattr(
+        proxy,
+        "global_args",
+        proxy.argparse.Namespace(host="127.0.0.1", port=9000, max_retries=1, retry_delay=0),
+        raising=False,
+    )
+    prefill_prompts, decode_prompts = [], []
+
+    async def prefill(client, idx, api, data, parent, **kwargs):
+        prefill_prompts.append(data["prompt"])
+
+    async def decode(client, api, data, request_id, **kwargs):
+        decode_prompts.append(data["prompt"])
+        await proxy.metaserver(_FakeResponse({"request_id": f"cmpl-{request_id}-0"}))
+        first = len(decode_prompts) == 1
+        content = "ab" if first else "c"
+        ids = [101, 102] if first else [103]
+        for text, token_ids, stop in ((content, ids, None), ("", [], "recomputed" if first else "stop")):
+            choice = dict(index=0, text=text, token_ids=token_ids, stop_reason=stop)
+            yield b"data: " + json.dumps({"choices": [choice]}).encode() + b"\n\n"
+        yield DONE
+
+    monkeypatch.setattr(proxy, "send_request_to_service", prefill)
+    monkeypatch.setattr(proxy, "stream_service_response_with_retry", decode)
+    prompt = [11, 12] if token_prompt else "hi"
+
+    async def run():
+        req = _FakeResponse(dict(model="model", prompt=prompt, max_tokens=3, stream=True, return_token_ids=True))
+        response = await proxy._handle_completions("/completions", req)
+        return b"".join([part async for part in response.body_iterator])
+
+    result = asyncio.run(run())
+    expected = [prompt, [11, 12, 101, 102] if token_prompt else "hiab"]
+    assert decode_prompts == expected
+    assert prefill_prompts == expected
+    assert result.endswith(DONE)
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("return_ids", [True, False])
+def test_flat_token_replay_preserves_usage_and_multiple_attempts(monkeypatch, stream, return_ids):
+    state = proxy.ProxyState([("127.0.0.1", 1)], [("127.0.0.1", 2)])
+    monkeypatch.setattr(proxy, "proxy_state", state)
+    monkeypatch.setattr(
+        proxy,
+        "global_args",
+        proxy.argparse.Namespace(host="localhost", port=9000, max_retries=1, retry_delay=0),
+        raising=False,
+    )
+    p_requests, d_requests = [], []
+
+    async def send(client, idx, api, data, parent, **kwargs):
+        p_requests.append((parent, data["prompt"]))
+
+    async def decode(client, api, data, request_id, **kwargs):
+        step = len(d_requests)
+        d_requests.append((request_id, data["prompt"], data["max_tokens"], data["min_tokens"]))
+        assert data["return_token_ids"] == return_ids
+        await proxy.metaserver(_FakeResponse({"request_id": f"cmpl-{request_id}-0"}))
+        ids = [[13, 14], [], [15]][step]
+        text = ["ab", "", "c"][step]
+
+        def event(content, token_ids, stop=None):
+            choice = {"text": content, "index": 0, "finish_reason": "stop" if stop else None, "stop_reason": stop}
+            if return_ids:
+                choice.update(token_ids=token_ids, prompt_token_ids=data["prompt"])
+            payload = {"id": request_id, "choices": [choice]}
+            if stop == "recomputed":
+                payload["kv_transfer_params"] = {"recomputed_output_token_ids": ids}
+            return payload
+
+        usage = {
+            "prompt_tokens": len(data["prompt"]),
+            "completion_tokens": len(ids),
+            "total_tokens": len(data["prompt"]) + len(ids),
+        }
+        stop = "recomputed" if step < 2 else "stop"
+        if stream:
+            if ids:
+                yield proxy.encode_response(event(text, ids), True)
+            yield proxy.encode_response(event("", [], stop), True)
+            yield proxy.encode_response({"id": request_id, "choices": [], "usage": usage}, True)
+            yield DONE
+        else:
+            yield json.dumps(dict(**event(text, ids, stop), usage=usage)).encode()
+
+    monkeypatch.setattr(proxy, "send_request_to_service", send)
+    monkeypatch.setattr(proxy, "stream_service_response_with_retry", decode)
+
+    async def run():
+        req = _FakeResponse(
+            dict(model="m", prompt=[11, 12], max_tokens=3, min_tokens=3, stream=stream, return_token_ids=return_ids)
+        )
+        response = await proxy._handle_completions("/completions", req)
+        return [chunk async for chunk in response.body_iterator]
+
+    chunks = asyncio.run(run())
+    assert len(set(r[0] for r in d_requests)) == 3
+    assert [(r[1], r[2], r[3]) for r in d_requests] == [
+        ([11, 12], 3, 3),
+        ([11, 12, 13, 14], 1, 1),
+        ([11, 12, 13, 14], 1, 1),
+    ]
+    assert p_requests == [(key, prompt) for key, prompt, *_ in d_requests]
+    if stream:
+        assert chunks[-1] == DONE
+        payloads = [json.loads(x.removeprefix(b"data: ")) for x in chunks[:-1]]
+    else:
+        payloads = [json.loads(b"".join(chunks))]
+    assert {p["id"] for p in payloads} == {d_requests[0][0]}
+    choices = [c for p in payloads for c in p["choices"]]
+    assert "".join(c["text"] for c in choices) == "abc"
+    assert [t for c in choices for t in c.get("token_ids", [])] == ([13, 14, 15] if return_ids else [])
+    assert payloads[-1]["usage"] == dict(prompt_tokens=2, completion_tokens=3, total_tokens=5)
+    assert not state.req_data_dict
+    assert not state.metaserver_dispatch_tasks
