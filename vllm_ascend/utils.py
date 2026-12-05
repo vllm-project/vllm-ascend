@@ -201,6 +201,17 @@ def dsv4_skips_indexer_topk(config: Any, layer_idx: int, pp_start_layer: int | N
     return skip_topk
 
 
+def use_deepgemm_lmhead(vllm_config: VllmConfig | None) -> bool:
+    if (
+        vllm_config is None
+        or getattr(getattr(vllm_config, "kernel_config", None), "linear_backend", "auto") != "deep_gemm"
+    ):
+        return False
+    from vllm_ascend.third_party.deepgemm_support import is_deepgemm_available_on_a5
+
+    return is_deepgemm_available_on_a5()
+
+
 def is_deepseek_v41(hf_config: Any) -> bool:
     """Identify the released V4.1 config at the model boundary."""
     model_types = ("deepseek_v41", "deepseek_v41_text")
