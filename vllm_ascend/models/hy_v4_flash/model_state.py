@@ -1064,6 +1064,9 @@ class FlashModelState(AscendModelState):
                     history,
                     input_batch.query_start_loc_np[: input_batch.num_reqs + 1],
                     hashes,
+                    # Views of the executor's fixed _graph_hashes allocation;
+                    # dynamic model-forward outputs must not enter this cache.
+                    use_graph=True,
                 )
                 self._prepare_engram_rows(hashes, rows)
             return inputs
