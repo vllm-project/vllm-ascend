@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 
 import torch
 import torch_npu
-from vllm.config import CUDAGraphMode, LoadConfig, ModelConfig
+from vllm.config import LoadConfig, ModelConfig
 from vllm.distributed.eplb.eplb_state import EplbModelState
 from vllm.distributed.parallel_state import (
     get_dp_group,
@@ -301,14 +301,10 @@ class WorkerSentinel(GPUWorkerSentinel):
         if decision not in (b"normal", b"kv"):
             raise RuntimeError(f"HBM retry classification failed: {decision.decode()}")
         self._retry_hbm_detected = decision == b"kv"
-        self._graph_recovery_pending = self._retry_hbm_detected or (
-            not params.get("abort", False)
-            and parallel.fault_tolerance_config.request_failure_policy == "recompute"
-            and self.worker.model_runner.compilation_config.cudagraph_mode != CUDAGraphMode.NONE
-        )
+        self._graph_recovery_pending = self._retry_hbm_detected
 
     def retry(self, ft_request: FaultToleranceRequest):
-        """Restore worker and MC2 state, recapturing graphs only for HBM retry."""
+        """Restore worker state; rebuild MC2 and recapture graphs only for HBM retry."""
         logger.info(
             "[FT] Worker recovery received: request_id=%s instruction=%s rank=%s",
             ft_request.request_id,

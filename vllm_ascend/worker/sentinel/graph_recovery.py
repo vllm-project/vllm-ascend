@@ -16,9 +16,11 @@ from vllm_ascend.distributed.parallel_state import get_mc2_group
 
 @torch.inference_mode()
 def recover_acl_graphs(worker, request_id: str, *, hbm_detected: bool) -> None:
-    """Restore MC2 for retry; only HBM UCE discards and recaptures ACL graphs."""
+    """Rebuild MC2 and recapture ACL graphs only for HBM UCE retry."""
+    if not hbm_detected:
+        return
     runner = worker.model_runner
-    if not hbm_detected or runner.compilation_config.cudagraph_mode == CUDAGraphMode.NONE:
+    if runner.compilation_config.cudagraph_mode == CUDAGraphMode.NONE:
         with set_current_vllm_config(runner.vllm_config):
             _rebuild_mc2_after_recovery(worker, request_id)
         return

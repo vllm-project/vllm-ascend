@@ -1529,5 +1529,6 @@
 # successful forward or coordinated device recovery can release them safely.
 # platform/patch_engine_core.py selects the Ascend FT sentinel in EngineCoreProc
 # implemented in platform/patch_engine_core_sentinel.py to reset the affected DP
-# prefix cache before the distributed recovery vote. Remove this
+# prefix cache before the distributed recovery vote, releasing cancelled-step
+# deferred KV blocks after worker recovery and before prefix reset. Remove this
 # selection when upstream exposes a post-worker, pre-vote recovery callback.

@@ -138,7 +138,7 @@ def test_failed_recovery_keeps_worker_quarantined(hbm_detected):
 @pytest.mark.parametrize(
     "decision,abort,policy,mode,expected",
     [
-        (b"normal", False, "recompute", MODES.FULL, True),
+        (b"normal", False, "recompute", MODES.FULL, False),
         (b"normal", True, "recompute", MODES.FULL, False),
         (b"normal", False, "abort", MODES.FULL, False),
         (b"normal", False, "recompute", MODES.NONE, False),
@@ -190,13 +190,14 @@ def test_retry_selects_graph_recovery(decision, abort, policy, mode, expected):
 
 
 @pytest.mark.parametrize("mode", [MODES.NONE, MODES.FULL, MODES.PIECEWISE])
-def test_non_hbm_retry_preserves_graphs_and_only_rebuilds_mc2(recovery, mode):
+def test_non_hbm_retry_preserves_graphs_and_mc2(recovery, mode):
     ns, worker, events = recovery
     runner = worker.model_runner
     runner.compilation_config.cudagraph_mode = mode
     old_graphs = dict(runner.cudagraph_manager.graphs)
     ns["recover_acl_graphs"](worker, "round", hbm_detected=False)
-    assert events == ["mc2"]
+    assert events == []
+    ns["_rebuild_mc2_after_recovery"].assert_not_called()
     assert runner.cudagraph_manager.graphs == old_graphs
     runner.cudagraph_manager.release_graphs.assert_not_called()
     runner.capture_model.assert_not_called()
@@ -208,12 +209,11 @@ def test_eager_retry_only_rebuilds_mc2(recovery, hbm_detected):
     ns, worker, events = recovery
     worker.model_runner.compilation_config.cudagraph_mode = MODES.NONE
     ns["recover_acl_graphs"](worker, "round", hbm_detected=hbm_detected)
-    assert events == ["mc2"]
+    assert events == (["mc2"] if hbm_detected else [])
 
 
-@pytest.mark.parametrize("hbm_detected", [False, True])
-def test_mc2_failure_propagates(recovery, hbm_detected):
+def test_mc2_failure_propagates(recovery):
     ns, worker, _ = recovery
     ns["_rebuild_mc2_after_recovery"].side_effect = RuntimeError("MC2 restore failed")
     with pytest.raises(RuntimeError, match="MC2 restore failed"):
-        ns["recover_acl_graphs"](worker, "round", hbm_detected=hbm_detected)
+        ns["recover_acl_graphs"](worker, "round", hbm_detected=True)

@@ -8,7 +8,9 @@ entries:
       Enable fault tolerance to use recovery; unsupported faults fail recovery
       and require engine restart. HBM retry requires abort=true and clears all local cached prefixes on each DP rank with a KV fault.
       Other DP ranks retain their cached prefixes.
-      Retained-request recompute retries rebuild their MC2 communicator while retaining existing graphs.
+      MC2 communicator rebuilding and graph recapture run only for HBM UCE retry;
+      non-HBM recompute retries retain both. Before resetting an affected rank’s
+      prefix cache, HBM recovery releases KV blocks held by cancelled asynchronous batches.
       A failed graph recovery requires an engine restart.
       FT-enabled MoE decode ranks retain DP graph-mode coordination for all retry policies,
       including HBM recovery; this adds a per-step DP synchronization.
