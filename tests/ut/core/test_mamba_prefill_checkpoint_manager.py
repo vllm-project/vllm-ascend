@@ -166,7 +166,7 @@ def test_checkpoint_admission_uses_builder_capability(backend):
     from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
     from vllm.v1.kv_cache_interface import MambaSpec
 
-    from vllm_ascend.core.kv_cache_interface import with_mamba_checkpoint_targets
+    from vllm_ascend.core.kv_cache_interface import AscendMambaSpec, with_mamba_checkpoint_targets
     from vllm_ascend.patch.platform.patch_mamba_manager import AscendMambaManager
 
     class TargetBuilder:
@@ -185,6 +185,9 @@ def test_checkpoint_admission_uses_builder_capability(backend):
     assert manager.kv_cache_spec is spec
     assert not manager.supports_mamba_prefill_checkpoint(64)
     marked = with_mamba_checkpoint_targets(spec, TargetBuilder)
+    assert isinstance(marked, AscendMambaSpec)
+    manager.kv_cache_spec = with_mamba_checkpoint_targets(marked, object)
+    assert not manager.supports_mamba_prefill_checkpoint(64)
     manager.kv_cache_spec = pickle.loads(pickle.dumps(replace(marked, page_size_padded=4096)))
     assert manager.kv_cache_spec.mamba_type == spec.mamba_type
     assert manager.supports_mamba_prefill_checkpoint(64)

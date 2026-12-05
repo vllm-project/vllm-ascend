@@ -15,14 +15,15 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     MambaManager,
 )
 
-from vllm_ascend.core.kv_cache_interface import DetachedCheckpointMambaSpec
+from vllm_ascend.core.kv_cache_interface import AscendMambaSpec
 
 
 class AscendMambaManager(MambaManager):
     def supports_mamba_prefill_checkpoint(self, alignment: int) -> bool:
         spec = self.kv_cache_spec
         return (
-            isinstance(spec, DetachedCheckpointMambaSpec)
+            isinstance(spec, AscendMambaSpec)
+            and spec.supports_mamba_checkpoint_targets
             and spec.num_prefill_checkpoint_blocks > 0
             and spec.prefill_checkpoint_alignment == alignment
         )
