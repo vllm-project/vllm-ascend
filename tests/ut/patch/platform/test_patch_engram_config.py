@@ -88,13 +88,13 @@ def test_native_engram_resolution_on_npu(engram_config, draft, shared, dp, pcp):
     assert config.engram_config.dp_shared_memory == expected_dp_shared_memory
 
 
-def test_pcp_sharing_respects_elastic_ep(engram_config):
+def test_pcp_sharing_respects_elastic_ep(engram_config, monkeypatch):
     from vllm.config import VllmConfig
 
     engram_config.parallel_config.data_parallel_size = 1
     engram_config.parallel_config.prefill_context_parallel_size = 2
     engram_config.parallel_config.enable_elastic_ep = True
-    engram_config.engram_config = None
+    monkeypatch.setattr(engram_config, "engram_config", None)
     VllmConfig._resolve_and_verify_engram_config(engram_config)
     assert engram_config.engram_config.dp_shared_memory is False
     engram_config.engram_config.dp_shared_memory = True
