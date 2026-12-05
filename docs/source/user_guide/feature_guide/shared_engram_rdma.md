@@ -47,22 +47,17 @@ python -m vllm_ascend.shared_engram \
   --ready-file /path/to/owner-ready.json
 ```
 
-Wait for `POOL_READY` from this owner process. Enable consumers with `cpu_offload=true` and `dp_shared_memory=true` in `--engram-config`, and merge the following into their existing `--additional-config`:
+Wait for `POOL_READY` from this owner process. Enable consumers with `cpu_offload=true` and `dp_shared_memory=true` in `--engram-config`, and add the shared-table fields there:
 
-```json
-{
-  "shared_engram": {
-    "backend": "a2",
-    "endpoints": ["OWNER_IP:29500"],
-    "capacity": 65536,
-    "library_path": "/absolute/path/libengram_hixl.so"
-  }
-}
+```bash
+--engram-config '{"cpu_offload":true,"dp_shared_memory":true,"endpoints":["OWNER_IP:29500"],"capacity":65536,"library_path":"/absolute/path/libengram_hixl.so"}'
 ```
 
-For 950DT/950PR, use `--backend a5` for the owner and `"backend": "a5"` for consumers. Select the owner transport explicitly with `--fabric ub` or `--fabric roce` as appropriate.
+Merge these fields into any existing `--engram-config` object; do not replace other model settings. The consumer backend is selected from the installed Ascend device profile: 910C selects MemFabric BM, while 910B and 950DT/950PR select HIXL. `endpoints` selects placement: one endpoint attaches to a single owner, and two or more endpoints use the listed owners in order for static sharding.
 
-Owner `--listen-port` and `--local-comm-res` are mutually exclusive. Consumers may set `listen_port` or `local_comm_res` in `shared_engram`; these options are mutually exclusive and omitted by default. Rebuild the native adapter when updating this code.
+For 950DT/950PR, use `--backend a5` for the owner. Consumers detect the backend from the hardware; add the 950DT/950PR communication resources to the same `--engram-config` object. Select the owner transport explicitly with `--fabric ub` or `--fabric roce` as appropriate.
+
+Owner `--listen-port` and `--local-comm-res` are mutually exclusive. Consumers may set `listen_port` or `local_comm_res` in `--engram-config`; these options are mutually exclusive and omitted by default. Rebuild the native adapter when updating this code.
 
 `capacity` is a minimum number of selected rows in one lookup, not a token count. The consumer chooses the larger of 65536, configured capacity, and the maximum batch or graph size multiplied by the largest per-TP single-layer head count, then sends that capacity to the owner on attach. The supported limit is 262144 rows; configurations requiring more fail at startup. Two-layer batches may fall back to per-layer lookup. A single-layer lookup exceeding the negotiated capacity fails locally without retiring the reader and is not split automatically. The consumer allocates a bounded packed-row HBM buffer; the owner allocates a pinned stage of the same capacity per connected reader. Other Engram result/exchange buffers remain additional allocations.
 
@@ -94,11 +89,11 @@ co-located reader also binds its HIXL port + 1, so leave that port free and
 distinct from every configured endpoint. After every owner reports
 `POOL_READY`, pass their control endpoints in shard-index order:
 
-```json
-{"shared_engram":{"backend":"a2","endpoints":["OWNER0:29500","OWNER1:29500"]}}
+```bash
+--engram-config '{"cpu_offload":true,"dp_shared_memory":true,"endpoints":["OWNER0:29500","OWNER1:29500"]}'
 ```
 
-Use `"backend":"a5"` with the 950DT/950PR communication resources described above.
+Use `--backend a5` for 950DT/950PR owners, and include the communication resources described above in the consumer's `--engram-config`; the consumer backend is selected from the installed device profile.
 Consumers validate the checkpoint and shard layout, select rows from their
 owner and restore the original order. A worker uses one HIXL receive buffer
 and transport for the ordered owners. The capacity limit still applies to each
@@ -106,7 +101,7 @@ request. Stop consumers before owners. All owners are required for the life of
 the deployment; there is no automatic failover.
 
 For a single owner, pass a one-element `endpoints` list. The legacy
-`endpoint` string form is still accepted.
+`endpoint` string form is still accepted. Consumers do not set `backend`.
 
 The multi-owner 910B component test used a distinct physical NPU for each owner
 and consumer. In the tested environment, two owner processes sharing one NPU
