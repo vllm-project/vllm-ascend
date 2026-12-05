@@ -499,6 +499,9 @@ class AscendKimiMoE(nn.Module):
         hidden_states = hidden_states.view(-1, hidden_size)
         router_logits, _ = self.gate(hidden_states)
         runner = self.experts
+        # SP already returns rank-local rows. With global TP=1, EP and
+        # fine-grained TP restore those rows before the tail add, and the
+        # runner's final global TP reduction is a no-op.
         if (
             defer_shared_add
             and self.shared_experts is not None
@@ -506,7 +509,10 @@ class AscendKimiMoE(nn.Module):
             and runner.routed_output_transform is not None
             and not getattr(runner.routed_output_transform, "accumulates_residual", False)
             and runner._plain_tail_add
-            and runner.moe_config.is_sequence_parallel
+            and (
+                runner.moe_config.is_sequence_parallel
+                or (runner.moe_config.ep_size > 1 and get_tensor_model_parallel_world_size() == 1)
+            )
             and not runner._megamoe_shared_expert_fused
             and not isinstance(runner.router, ZeroExpertRouter)
         ):
@@ -518,7 +524,7 @@ class AscendKimiMoE(nn.Module):
     def _forward_with_deferred_add(
         runner: AscendMoERunner, hidden_states: torch.Tensor, router_logits: torch.Tensor
     ) -> PrefixDelta:
-        # Follow the runner's stages for SP latent MoE with a standalone tail add.
+        # Follow the runner's stages for latent MoE with a standalone tail add.
         # The runner owns expert execution, collectives, and projection stream waits.
         routed_input, shared_input = runner.apply_routed_input_transform(hidden_states)
         routed_input, dim_before_transform, dim_after_transform = runner._maybe_pad_hidden_states(
@@ -1434,8 +1440,7 @@ class AscendKimiLinearModel(UpstreamKimiLinearModel):
         residual = block_residual
 
         can_defer_shared_add = (
-            self.use_sequence_parallel
-            and hidden_states.device.type == "npu"
+            hidden_states.device.type == "npu"
             and hidden_states.dtype == torch.bfloat16
             and not get_ascend_config().ascend_compilation_config.enable_super_kernel
             and get_current_hardware_profile().supports(HardwareCapability.ATTN_RES_EXPERT_ADD)

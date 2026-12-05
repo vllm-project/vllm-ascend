@@ -278,6 +278,56 @@ def test_kimi_moe_leaves_routed_input_transform_to_runner():
     torch.testing.assert_close(result, output)
 
 
+@pytest.mark.parametrize(
+    ("global_tp_size", "is_sequence_parallel", "ep_size", "should_defer"),
+    [(1, False, 64, True), (16, True, 64, True), (8, False, 64, False), (1, False, 1, False)],
+    ids=["global-tp1-ep64", "sequence-parallel", "global-tp8-without-sp", "no-ep"],
+)
+def test_kimi_moe_defers_add_after_expert_outputs_are_local(
+    monkeypatch, global_tp_size, is_sequence_parallel, ep_size, should_defer
+):
+    moe = kimi_k3.AscendKimiMoE.__new__(kimi_k3.AscendKimiMoE)
+    nn.Module.__init__(moe)
+    hidden = torch.zeros(2, 8, dtype=torch.bfloat16)
+    shared = torch.ones_like(hidden)
+    routed_latent = torch.zeros(2, 4, dtype=hidden.dtype)
+    routed = torch.full_like(hidden, 2)
+    router_logits = torch.zeros(2, 16)
+    moe.gate = MagicMock(return_value=(router_logits, None))
+    moe.shared_experts = nn.Identity()
+    runner = MagicMock(spec=kimi_k3.AscendMoERunner, return_value=shared + routed)
+    moe.experts = runner
+    runner.moe_config = SimpleNamespace(is_sequence_parallel=is_sequence_parallel, ep_size=ep_size)
+    runner.routed_output_transform = nn.Identity()
+    runner.router = None
+    runner._plain_tail_add = True
+    runner._megamoe_shared_expert_fused = False
+    runner._fused_output_is_reduced = False
+    runner._quant_method = SimpleNamespace(has_unpadded_output=False)
+    runner.apply_routed_input_transform.return_value = (routed_latent, hidden)
+    runner._maybe_pad_hidden_states.return_value = (routed_latent, None, 8)
+    runner._forward_entry = MagicMock(return_value=(shared, routed_latent))
+    runner._maybe_reduce_routed_output_before_transform.return_value = (routed_latent, True)
+    runner._maybe_reduce_shared_expert_output.return_value = shared
+    runner._maybe_apply_routed_scale_to_output.return_value = (shared, routed_latent)
+    runner.apply_routed_output_transform.return_value = routed
+    monkeypatch.setattr(kimi_k3, "get_tensor_model_parallel_world_size", lambda: global_tp_size)
+
+    result = moe(hidden, defer_shared_add=True)
+
+    if should_defer:
+        assert isinstance(result, tuple)
+        assert result[0] is shared and result[1] is routed
+        runner._maybe_reduce_routed_output_before_transform.assert_called_once_with(routed_latent, False)
+        runner._maybe_reduce_shared_expert_output.assert_called_once_with(shared, True)
+        runner.apply_routed_output_transform.assert_called_once_with(routed_latent)
+        runner._maybe_reduce_final_output.assert_not_called()
+        runner.assert_not_called()
+    else:
+        runner.assert_called_once()
+        torch.testing.assert_close(result, shared + routed)
+
+
 def test_k3_dspark_reports_draft_attention_causality():
     model = AscendK3DSparkForCausalLM.__new__(AscendK3DSparkForCausalLM)
     nn.Module.__init__(model)
@@ -729,6 +779,53 @@ def test_kimi_model_allocates_attention_residual_after_sp_shard(monkeypatch):
 
     assert layer.residual_shape == torch.Size([2, 1, 2])
     assert output.shape == torch.Size([3, 2])
+
+
+def test_kimi_model_passes_deferred_add_to_next_layer_without_sp(monkeypatch):
+    class RecordingLayer(nn.Module):
+        def __init__(self, *, defer):
+            super().__init__()
+            self.defer = defer
+
+        def forward(self, *, positions, hidden_states, residual, prefix_delta, defer_shared_add):
+            assert defer_shared_add is self.defer
+            if self.defer:
+                assert prefix_delta is None
+                return hidden, residual, (shared, routed)
+            assert prefix_delta[0] is shared and prefix_delta[1] is routed
+            return hidden_states, residual, shared + routed
+
+    hidden = torch.zeros(2, 4, dtype=torch.bfloat16)
+    shared, routed = torch.ones_like(hidden), torch.full_like(hidden, 2)
+    npu_input = MagicMock(wraps=hidden, dtype=hidden.dtype, device=SimpleNamespace(type="npu"))
+    model = AscendKimiLinearModel.__new__(AscendKimiLinearModel)
+    nn.Module.__init__(model)
+    model.config = SimpleNamespace(attn_res_block_size=1)
+    model.start_layer = 0
+    model.end_layer = 2
+    model.layers = nn.ModuleList([RecordingLayer(defer=True), RecordingLayer(defer=False)])
+    model.use_sequence_parallel = False
+    model.aux_hidden_state_layers = set()
+    model.dspark_aux_capture_materialized = False
+    model.output_attn_res_proj = SimpleNamespace(weight=torch.ones(1, 4))
+    model.output_attn_res_norm = SimpleNamespace(weight=torch.ones(4), variance_epsilon=1e-5)
+    model._maybe_add_hidden_state = lambda states, *_args: states
+
+    monkeypatch.setattr(kimi_k3, "get_pp_group", lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True))
+    monkeypatch.setattr(
+        kimi_k3,
+        "get_ascend_config",
+        lambda: MagicMock(ascend_compilation_config=SimpleNamespace(enable_super_kernel=False)),
+    )
+    monkeypatch.setattr(kimi_k3, "get_current_hardware_profile", lambda: MagicMock(supports=lambda _: True))
+    monkeypatch.setattr(torch.ops._C_ascend, "attn_res_fwd_with_expert_add", MagicMock(), raising=False)
+    monkeypatch.setattr(
+        torch.ops._C_ascend, "attn_res_fwd", lambda prefix, delta, *_args: (prefix + delta, None, None), raising=False
+    )
+
+    output = model(input_ids=None, positions=torch.arange(2), intermediate_tensors=None, inputs_embeds=npu_input)
+
+    torch.testing.assert_close(output, hidden + (shared + routed), rtol=0, atol=0)
 
 
 def test_kimi_model_selects_materialized_or_raw_dspark_aux_stream(monkeypatch):
