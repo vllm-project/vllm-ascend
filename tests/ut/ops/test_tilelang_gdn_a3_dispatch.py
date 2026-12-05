@@ -81,12 +81,27 @@ def test_dispatcher_resolves_a3_fp32_and_rejects_unsupported(gdn_modules):
     assert a3_fp32.compact.keywords == {"platform": "A3"}
     assert a3_fp32.supports_fused_norm is False
 
-    with pytest.raises(ValueError, match="float32"):
+    a3_bf16 = resolve_tilelang_ops(
+        GDNRecoverSSMContract(
+            family=GDNRecoverSSMTileLangFamily.A3,
+            local_num_k_heads=8,
+            local_num_v_heads=24,
+            state_dtype="bfloat16",
+        )
+    )
+    assert a3_bf16.supports_fused_norm is True
+    assert a3_bf16.needs_exp_a_log is True
+    assert a3_bf16.needs_step_meta is True
+    assert a3_bf16.verify.keywords == {"platform": "A3"}
+    assert a3_bf16.wrap_commit.keywords == {"platform": "A3"}
+    assert a3_bf16.wrap_compact.keywords == {"platform": "A3"}
+
+    with pytest.raises(ValueError, match="HK/HV=8/24"):
         resolve_tilelang_ops(
             GDNRecoverSSMContract(
                 family=GDNRecoverSSMTileLangFamily.A3,
-                local_num_k_heads=8,
-                local_num_v_heads=24,
+                local_num_k_heads=4,
+                local_num_v_heads=16,
                 state_dtype="bfloat16",
             )
         )

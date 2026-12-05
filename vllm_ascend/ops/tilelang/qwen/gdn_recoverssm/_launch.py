@@ -27,9 +27,14 @@ def _ready_npu_stream(device: torch.device) -> int:
     return stream
 
 
+def is_npu_device(device: torch.device) -> bool:
+    """Return whether a tensor resides on an NPU device (no SoC detection)."""
+    return device.type == "npu"
+
+
 def launch_prebuilt(kernel, *args) -> None:
     """Execute a prebuilt AscendC TileLang kernel on the active NPU stream."""
     kernel.adapter._forward_from_prebuild_lib(*args, stream=_ready_npu_stream(args[0].device))
 
 
-__all__ = ["launch_prebuilt"]
+__all__ = ["is_npu_device", "launch_prebuilt"]

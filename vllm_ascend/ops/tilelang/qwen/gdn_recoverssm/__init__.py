@@ -31,8 +31,15 @@ def validate_geometry(
         raise ValueError("TileLang GDN requires K=V=128")
     if hk < 1 or hv < 1 or hv % hk or hv // hk > 16:
         raise ValueError("TileLang GDN requires integral GQA in [1, 16]")
-    if state_dtype != "float32" or window != 4 or hv > 32:
-        raise ValueError("FP32 TileLang GDN requires float32 state, window=4 and at most 32 value heads")
+    if state_dtype == "float32":
+        if window != 4 or hv > 32:
+            raise ValueError("FP32 TileLang GDN requires float32 state, window=4 and at most 32 value heads")
+        return
+    if state_dtype == "bfloat16":
+        if window != 4 or (hk, hv) != (8, 24):
+            raise ValueError("BF16 TileLang GDN requires bfloat16 state, window=4 and local HK/HV=8/24")
+        return
+    raise ValueError(f"Unsupported TileLang GDN state dtype: {state_dtype}")
 
 
 @dataclass(frozen=True)
@@ -84,11 +91,23 @@ def resolve_tilelang_ops(contract: GDNRecoverSSMContract) -> GDNRecoverSSMKernel
     except ImportError as exc:
         raise ImportError("TileLang GDN RecoverSSM requires tilelang.language") from exc
 
-    from .commit import commit_fp32
-    from .compact import compact_conv
+    from ._verify_bf16_model import prepare_verify_exp_a_log, prepare_verify_step_meta, verify_model
+    from .commit import commit_fp32, wrap_bf16_commit
+    from .compact import compact_conv, wrap_compact
     from .verify import verify_fp32
 
     platform = contract.family.name
+    if contract.state_dtype == "bfloat16":
+        return GDNRecoverSSMKernelSet(
+            verify=partial(verify_model, platform=platform),
+            wrap_commit=partial(wrap_bf16_commit, platform=platform),
+            wrap_compact=partial(wrap_compact, platform=platform),
+            supports_fused_norm=True,
+            needs_exp_a_log=True,
+            needs_step_meta=True,
+            prepare_exp_a_log=prepare_verify_exp_a_log,
+            prepare_step_meta=partial(prepare_verify_step_meta, platform=platform),
+        )
     return GDNRecoverSSMKernelSet(
         verify=partial(verify_fp32, platform=platform),
         commit=partial(commit_fp32, platform=platform),

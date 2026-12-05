@@ -9,7 +9,7 @@ import tilelang
 import torch
 from tilelang import language as T
 
-from ._launch import launch_prebuilt
+from ._launch import is_npu_device, launch_prebuilt
 
 _COMPACT_UB_LIMIT_BYTES = 184 * 1024
 _COMPACT_METADATA_BYTES = 3 * 64 * 8 + 256 * 4
@@ -188,7 +188,7 @@ def _match_compact_tile(
     contiguous = dim_stride == 1 or (dim_stride is None and layers == 1 and ref.stride(1) == 1)
     tile = select_compact_tile(ref.shape[1], conv_history_len, align_mode) if ref.ndim == 3 else None
     if (
-        (not check_device or ref.device.type == "npu")
+        (not check_device or is_npu_device(ref.device))
         and ref.ndim == 3
         and ref.dtype == torch.bfloat16
         and ref.shape[0] > 0
