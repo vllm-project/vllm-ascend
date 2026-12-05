@@ -9,4 +9,6 @@ entries:
   - category: performance
     text: >-
       The FlashMLA backend uses combined Q-A/SWA KV and C2 score/KV projections on Ascend 950 when the
-      corresponding DeepGEMM kernels were precompiled. A5 release builds on matching hardware can bundle those kernels.
+      corresponding DeepGEMM kernels were precompiled. The same backend uses fused WoA/WoB for both prefill and
+      decode on 32-Cube Ascend 950. It keeps one Wo weight layout and requires the matching precompiled Wo kernels
+      bundled by the A5 release build.

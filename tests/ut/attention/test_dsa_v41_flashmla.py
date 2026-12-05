@@ -70,7 +70,10 @@ def test_v41_attention_config_selects_backend_and_cache_layout(monkeypatch, back
             use_flashmla=use_flashmla,
         )
         projector = SimpleNamespace(
-            support_fp8_attention=True, wo_a=SimpleNamespace(weight_scale=torch.ones(1)), n_local_groups=8
+            support_fp8_attention=True,
+            wo_a=SimpleNamespace(weight_scale=torch.ones(1)),
+            wo_b=SimpleNamespace(),
+            n_local_groups=8,
         )
         self.dsa_attn = SimpleNamespace(dsa_attn=SimpleNamespace(impl=projector))
 

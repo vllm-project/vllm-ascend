@@ -41,12 +41,16 @@ GEMM for the padded Decode rows 32–1024 in steps of 32. It verifies the cache 
 fresh process before packaging. A wheel built without an attached NPU can be
 installed into the intended release image and populated on the deployment-class
 builder by running `tools/deepgemm/precompile_flashmla.py /path/to/vllm_ascend`.
-Precompilation covers the two DeepGEMM projections. TileLang and Triton kernels
-retain their own compilation paths.
+The same build precompiles the 16 single-tile fused WoA/WoB kernels for 1–256
+rows on a 32-Cube Ascend 950. Prefill and decode use these binaries with one
+weight layout. Longer inputs are split into chunks of at most 256 rows, with
+no runtime Wo compilation. A matching Wo cache is required when selecting
+this backend. TileLang and Triton kernels retain their own compilation paths.
 
 At startup the FlashMLA backend checks the cache with compilation disabled.
-Each projection falls back to the standard path if its cache is incomplete or
-its runtime compiler/device configuration differs. Decode uses the fused
+The input projections fall back to the standard path if their caches are
+incomplete or their runtime compiler/device configuration differs. A missing
+Wo cache stops model startup. Decode uses the fused
 Q-A/SWA KV projection, while C2 uses the fused score/KV projection in both
 Prefill and Decode. Inputs beyond the corresponding ranges use the standard
 projection.

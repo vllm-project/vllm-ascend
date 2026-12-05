@@ -63,8 +63,23 @@ index 801c646..ac3c0d9 100644
          return sf_dims == 2 ? output.squeeze(0) : output;
      }
      const auto kernel = jit->compile("transform_sf", code);
+diff --git a/csrc/experimental/v41f_wv_o_proj.hpp b/csrc/experimental/v41f_wv_o_proj.hpp
+--- a/csrc/experimental/v41f_wv_o_proj.hpp
++++ b/csrc/experimental/v41f_wv_o_proj.hpp
+@@ -51,10 +51,10 @@
+ }}
+ )", block_m, m <= block_m);
+     if (runtime->get_dry_run()) {
+-        jit->compile_without_load("v41f_wv_o_proj", code);
++        jit->compile_without_load("v41f_wv_o_proj", code, {}, projection_cache_only);
+         return;
+     }
+-    const auto kernel = jit->compile("v41f_wv_o_proj", code);
++    const auto kernel = jit->compile("v41f_wv_o_proj", code, {}, /*cache_only=*/true);
+     const auto mid = torch::empty({m, kNumGroups, kWvOutputDim}, x.first.options());
+     const auto mid_sf = torch::empty({aligned(m, FRAC_MN), kMidSFK}, x.second.options());
+     launch_replicated(kernel, {.num_blocks = kNumAICores}, WvOProjArgs{
 diff --git a/third-party/deep-jit/include/deep_jit/runtime/runtime.hpp b/third-party/deep-jit/include/deep_jit/runtime/runtime.hpp
-index 1c15175..a783406 100644
 --- a/third-party/deep-jit/include/deep_jit/runtime/runtime.hpp
 +++ b/third-party/deep-jit/include/deep_jit/runtime/runtime.hpp
 @@ -2,6 +2,7 @@
@@ -75,18 +90,29 @@ index 1c15175..a783406 100644
  #include <string>
  #include <utility>
 
-@@ -16,6 +17,10 @@
+@@ -15,6 +16,10 @@
+ #include <deep_jit/utils/parser.hpp>
 
  namespace deep_jit {
-
++
 +struct CacheMiss : std::runtime_error {
 +    using std::runtime_error::runtime_error;
 +};
-+
+
  template <typename Backend>
  class Runtime {
- public:
-@@ -61,9 +66,10 @@ public:
+@@ -53,17 +58,19 @@
+         hash_base.update(this->backend.compiler_info.get_hash());
+     }
+
+-    std::shared_ptr<Kernel> compile(const std::string& name, const std::string& source, const CompilerOptions& override_options = {}) {
++    std::shared_ptr<Kernel> compile(const std::string& name, const std::string& source, const CompilerOptions& override_options = {},
++                                    bool cache_only = false) {
+         const auto options = default_compiler_options.override_with(override_options);
+         const auto key = cache_key(source, options);
+         return mem_cache.get_or_create(key, [&] {
+-            return Backend::load(compile(name, source, key, options), env);
++            return Backend::load(compile(name, source, key, options, cache_only), env);
          });
      }
 
@@ -99,7 +125,7 @@ index 1c15175..a783406 100644
      }
 
      template <typename... Args>
-@@ -75,11 +81,14 @@ public:
+@@ -75,11 +82,14 @@
      std::filesystem::path compile(const std::string& name,
                                    const std::string& source,
                                    const std::string& key,

@@ -9,6 +9,7 @@ from vllm.forward_context import get_forward_context
 from vllm.triton_utils import tl, triton
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.attention.deepgemm_wo_projection import project_wo
 from vllm_ascend.attention.dsa_v41 import (
     AscendDSAV41Impl,
     maybe_save_kv_layer_to_connector,
@@ -176,6 +177,8 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
             or projector.n_local_groups != 8
         ):
             raise ValueError("DeepSeek V4.1 FlashMLA requires the eight-group MXFP8 WoA projection")
+        projector.wo_a._flashmla_fused_wo = True
+        projector.wo_b._flashmla_fused_wo = True
 
     def _rotate_query(self, attn, query, cos, sin):
         # The native kernel applies Q RoPE. The indexer's own Q RoPE stays in
@@ -272,7 +275,7 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
                 kv=gathered.unsqueeze(1),
                 indices=indices,
             )
-            output[start:stop] = projector.wo_b(projector._wo_a_bmm(values, scale).flatten(1))
+            project_wo(projector, values, scale, output[start:stop])
 
     def forward(self, attn, positions, hidden_states, output=None):
         if output is None:
@@ -300,10 +303,7 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
                 metadata.swa.num_prefills == 0 and metadata.swa.num_decodes >= requests
             ):
                 values, scale = self._decode(attn, q, positions, metadata, swa_cache, long_cache, selected, lengths)
-                projected = output[:num_tokens]
-                try_project = getattr(self, "_try_project_output", None)
-                if try_project is None or not try_project(projector, values, projected, packed_scale=scale):
-                    projected.copy_(projector.wo_b(projector._wo_a_bmm(values, scale).flatten(1)))
+                project_wo(projector, values, scale, output[:num_tokens])
             else:
                 self._prefill(attn, q, positions, metadata, swa_cache, long_cache, selected, lengths, projector, output)
             output[num_tokens:].zero_()
