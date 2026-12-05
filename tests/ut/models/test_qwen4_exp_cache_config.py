@@ -894,7 +894,7 @@ def _qsa_page_test_config(manager_block_size, *, user_specified_block_size=False
             is_mm_prefix_lm=False,
             rswa_window=None,
         ),
-        attention_config=SimpleNamespace(),
+        attention_config=SimpleNamespace(hisparse_config=None),
         kernel_config=SimpleNamespace(enable_jit_warmup=False),
         compilation_config=SimpleNamespace(
             static_forward_context={},
@@ -985,6 +985,17 @@ def test_qsa_raw_cache_binds_keys_and_rope_positions(monkeypatch):
     positions = torch.tensor([2**40, 2**40 + 1, 2**40 + 2], dtype=torch.int64)
     raw_layer.rope_position_cache[2, 7, 0] = positions
     torch.testing.assert_close(raw_layer.rope_position_cache[2, 7, 0], positions)
+
+
+@pytest.mark.parametrize("manager_block_size", [512, 1024])
+def test_qsa_hisparse_can_negotiate_source_pages_with_large_indexer_pages(manager_block_size):
+    from vllm.v1.worker.utils import select_common_block_size
+
+    from vllm_ascend.models.qwen4_exp import hisparse, qsa
+
+    backends = [hisparse.AscendQSAHiSparseBackend, qsa.AscendQSACompressedKeyBackend]
+    assert select_common_block_size(manager_block_size, backends) == qsa.GBSA_PAGE_SIZE
+    assert select_common_block_size(manager_block_size, backends[1:]) == qsa.QSA_INDEXER_KERNEL_BLOCK_SIZE
 
 
 @pytest.mark.parametrize(

@@ -16,9 +16,11 @@ import pytest
 import torch
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorTransferResults
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
-from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec, MLAAttentionSpec
 
+from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker, pull_worker
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_scheduler import MooncakeMetadataThread
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeConnectorMetadata,
     MooncakeTransferMetadataGroups,
@@ -38,6 +40,7 @@ from .helpers import (
     make_circular_spec,
     make_full_spec,
     make_kpool_tail_spec,
+    make_kv_cache_tensor,
     make_mamba_spec,
     make_metadata_groups,
     make_pp_metadata,
@@ -662,6 +665,61 @@ def test_qsa_compressed_pull_mapping_accepts_prefill_only_pcp(
 
     assert buckets[(0, 0)][0][(0, 0)] == [("request", [2, 3, 4, 5], [10, 11, 12, 13])]
     assert request_ids == {(0, 0): {"request"}}
+
+
+@pytest.mark.parametrize("decode_kernel_page", [512, 128])
+def test_qsa_hisparse_pull_uses_published_indexer_page_sizes(decode_kernel_page):
+    name = "model.layers.0.self_attn.indexer.compressed_key_cache"
+
+    def register_indexer(manager_page, kernel_page):
+        spec = MLAAttentionSpec(
+            block_size=manager_page, num_kv_heads=1, head_size=128, dtype=torch.bfloat16, tokens_per_state=4
+        )
+        cache = torch.empty((2 * (manager_page // kernel_page), kernel_page // 4, 1, 128), dtype=spec.dtype)
+        worker = base_worker.MooncakeBaseConnectorWorker.__new__(base_worker.MooncakeBaseConnectorWorker)
+        worker.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=16))
+        worker.ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=1))
+        worker.pcp_rank, worker.tp_rank, worker.tp_size = 0, 0, 4
+        worker.engine_id, worker.te_rpc_port = "engine", 9000
+        worker.block_size, worker.side_channel_host, worker.handshake_port = manager_page, "127.0.0.1", 5000
+        worker._register_transfer_buffers = MagicMock()
+        worker.kv_cache_config = KVCacheConfig(
+            num_blocks=2,
+            kv_cache_tensors=[
+                make_kv_cache_tensor(
+                    size=cache.nbytes, layers=[name], layer_stride=cache.nbytes, block_stride=cache[0].nbytes
+                )
+            ],
+            kv_cache_groups=[KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec)],
+        )
+        worker.register_kv_caches({name: cache})
+        return worker.xfer_handshake_metadata, spec
+
+    prefill, _ = register_indexer(1024, 512)
+    decode, spec = register_indexer(512, decode_kernel_page)
+    workers = dict.fromkeys(range(4), prefill)
+    handshake = MooncakeMetadataThread("127.0.0.1", 5000, "engine", workers, 4, 1, 1, 1, False, threading.Event())
+    metadata = msgspec.msgpack.decode(handshake.encoded_metadata, type=MooncakeTransferMetadataGroups)
+    remote = metadata.metadata_by_pp_rank[0]
+    thread = make_thread(
+        tp_size=4,
+        kv_cache_specs=[spec],
+        layer_block_sizes=decode.layer_block_sizes,
+        block_size_scales=decode.block_size_scales,
+    )
+    req = replace(
+        make_req_meta(local=([0, 1],), remote=([1],)),
+        local_num_prompt_tokens=513,
+        remote_num_prompt_tokens=513,
+        num_external_tokens=512,
+    )
+    args = (remote, [(0, 0)], {(0, 0): [[0]]}, 1, 1, {"request": req}, {})
+    if decode_kernel_page == 128:
+        with pytest.raises(AssertionError, match="different local and remote kernel block size"):
+            thread._build_transfer_block_buckets(*args)
+        return
+    buckets, _ = thread._build_transfer_block_buckets(*args)
+    assert buckets[(0, 0)][0][(0, 0)] == [("request", [0, 1], [2, 3])]
 
 
 def test_unsharded_fa_uses_tp_transfer_with_global_dcp() -> None:

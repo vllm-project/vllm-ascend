@@ -1,0 +1,4 @@
+pr: 23998
+entries:
+  - category: feature
+    text: Added a HiSparse Decode adapter for Qwen3.8-Flash-Next W4A8-MXFP Prefill-Decode disaggregation over Mooncake MemFabric Pull on Ascend 950DT (A5) with matching TP4 and BF16 KV.
