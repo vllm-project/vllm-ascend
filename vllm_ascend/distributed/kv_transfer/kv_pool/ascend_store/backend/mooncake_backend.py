@@ -40,6 +40,8 @@ from vllm_ascend.distributed.parallel_state import get_global_rank
 DEFAULT_GLOBAL_SEGMENT_SIZE = 1073741824  # 1.0 GiB
 DEFAULT_LOCAL_BUFFER_SIZE = 1073741824  # 1.0 GiB
 DEFAULT_TENANT_ID = "default"
+_MOONCAKE_INVALID_PARAMS = -600  # mooncake::ErrorCode::INVALID_PARAMS
+_MOONCAKE_LEASE_EXPIRED = -707  # mooncake::ErrorCode::LEASE_EXPIRED
 MOONCAKE_LAYERWISE_CLIENT_METHODS = (
     "batch_put_session_start",
     "batch_put_from_multi_buffer_ranges",
@@ -741,14 +743,44 @@ class MooncakeBackend(Backend):
         all_sizes: list[list[int]],
         all_src_offsets: list[list[int]],
     ) -> list[int]:
-        return self._call_layerwise_batch(
-            "batch_get_into_multi_buffer_ranges",
-            keys,
-            keys,
-            all_buffers,
-            all_sizes,
-            all_src_offsets,
+        operation = "batch_get_into_multi_buffer_ranges"
+        results = self._call_layerwise_batch(operation, keys, keys, all_buffers, all_sizes, all_src_offsets)
+        expired_keys = list(
+            dict.fromkeys(key for key, code in zip(keys, results, strict=True) if code == _MOONCAKE_LEASE_EXPIRED)
         )
+        if not expired_keys:
+            return results
+
+        # A prefill step can outlive the replica leases obtained at get_start.
+        # Reopen the expired keys to obtain fresh descriptors before rereading.
+        # Other requests may share these sessions, so leave get_end to the tracker.
+        logger.info("Renewing expired Mooncake read leases for %d keys", len(expired_keys))
+        renewed = dict(zip(expired_keys, self.batch_get_start(expired_keys), strict=True))
+        retry_indices = []
+        for i, (key, read_code) in enumerate(zip(keys, results, strict=True)):
+            # On expiry the SDK drops its cached descriptor. Later rows for the
+            # same key in this batch can therefore report INVALID_PARAMS.
+            if key not in renewed or read_code not in (_MOONCAKE_LEASE_EXPIRED, _MOONCAKE_INVALID_PARAMS):
+                continue
+            code = renewed[key]
+            if code == 0:
+                retry_indices.append(i)
+            elif code < 0:
+                results[i] = code
+
+        if retry_indices:
+            retry_keys = [keys[i] for i in retry_indices]
+            retried = self._call_layerwise_batch(
+                operation,
+                retry_keys,
+                retry_keys,
+                [all_buffers[i] for i in retry_indices],
+                [all_sizes[i] for i in retry_indices],
+                [all_src_offsets[i] for i in retry_indices],
+            )
+            for i, result in zip(retry_indices, retried, strict=True):
+                results[i] = result
+        return results
 
     def batch_get_end(self, keys: list[str]) -> int:
         self.ensure_initialized()
