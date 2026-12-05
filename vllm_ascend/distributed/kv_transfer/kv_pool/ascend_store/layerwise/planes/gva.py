@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import time
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -36,12 +35,8 @@ if TYPE_CHECKING:
 # multi-layer load time.
 LAYERWISE_READ_LEASE_TTL_MS = 5 * 60 * 1000
 MEMCACHE_SSD_HIT_GVA = (1 << 64) - 1
-
-# A partial snapshot can be visible to readers before the rank responsible for
-# saving it has published its final layer.
 MEMCACHE_UNMATCHED_STATE = -3101
-PARTIAL_LEASE_RETRY_COUNT = 10
-PARTIAL_LEASE_RETRY_INTERVAL_S = 0.001
+MEMCACHE_UNMATCHED_KEY = -3102
 
 
 @dataclass
@@ -417,7 +412,7 @@ class GvaDataPlane(LayerwiseDataPlane):
             private_gvas: dict[str, int] = {}
             if private_keys:
                 keys = list(private_keys)
-                addresses = self._lease_load_gvas(keys, retry_private=True)
+                addresses = self._lease_load_gvas(keys)
                 if addresses is not None:
                     private_gvas.update((key, gva) for key, gva in zip(keys, addresses, strict=True) if gva)
             if len(private_gvas) != len(private_keys):
@@ -428,66 +423,73 @@ class GvaDataPlane(LayerwiseDataPlane):
                 for group in groups
             ]
 
-    def _lease_load_gvas(
-        self, keys: list[str], *, retry_private: bool = False, missing_keys: set[str] | None = None
-    ) -> list[int] | None:
+    def _lease_load_gvas(self, keys: list[str], *, missing_keys: set[str] | None = None) -> list[int] | None:
+        if not keys:
+            return []
         worker = self._worker
-        infos = worker.m_store.batch_get_key_info(keys)
+        store = worker.m_store
+        step_load_keys = worker._step_load_keys
+
+        new_keys = [key for key in keys if key not in step_load_keys]
+        not_ready: set[str] = set()
+        if new_keys:
+            results = store.batch_add_lease(new_keys, LAYERWISE_READ_LEASE_TTL_MS)
+            if results is None or len(results) != len(new_keys):
+                return None
+
+            for key, status in zip(new_keys, results, strict=True):
+                if status == 0:
+                    step_load_keys.add(key)
+                elif status in (MEMCACHE_UNMATCHED_STATE, MEMCACHE_UNMATCHED_KEY):
+                    not_ready.add(key)
+                else:
+                    logger.warning("load_gvas: key=%s lease failed result=%d", key, status)
+
+        # The SDK's default Layerwise query also synchronously rewarms SSD hits.
+        infos = store.batch_get_key_info(keys)
         if infos is None or len(infos) != len(keys):
             logger.error("Memcache key-info response length mismatch")
             if missing_keys is not None:
                 missing_keys.update(keys)
             return None
-        readable_indices = []
-        for index, (key, info) in enumerate(zip(keys, infos, strict=True)):
-            size = info.size() if info is not None else 0
-            if size and size > 0 and any(address > 0 for address in info.gva_list()):
-                readable_indices.append(index)
-            else:
-                # A missing or empty public entry can still have a saved page
-                # under this request's private key.
-                if missing_keys is not None and size == 0:
-                    missing_keys.add(key)
-                logger.warning("load_gvas: key=%s has no readable GVA", key)
 
         gvas = [0] * len(keys)
-        readable_keys = [keys[index] for index in readable_indices]
-        new_keys = [key for key in readable_keys if key not in worker._step_load_keys]
-        results = worker.m_store.batch_add_lease(new_keys, LAYERWISE_READ_LEASE_TTL_MS) if new_keys else []
-        if results is None or len(results) != len(new_keys):
-            return None
-        result_by_key = dict(zip(new_keys, results, strict=True))
-        worker._step_load_keys.update(key for key, status in result_by_key.items() if status == 0)
-
-        leased_indices = []
-        for index, key in zip(readable_indices, readable_keys, strict=True):
-            if key in worker._step_load_keys:
-                leased_indices.append(index)
+        pending: list[tuple[int, str]] = []
+        for index, (key, info) in enumerate(zip(keys, infos, strict=True)):
+            size = info.size() if info is not None else 0
+            if info is None or size <= 0:
+                if size == 0 and missing_keys is not None:
+                    missing_keys.add(key)
                 continue
-            status = result_by_key[key]
-            if retry_private and status == MEMCACHE_UNMATCHED_STATE:
-                for _ in range(PARTIAL_LEASE_RETRY_COUNT):
-                    time.sleep(PARTIAL_LEASE_RETRY_INTERVAL_S)
-                    retry = worker.m_store.batch_add_lease([key], LAYERWISE_READ_LEASE_TTL_MS)
-                    if retry is None or len(retry) != 1:
-                        return None
-                    status = retry[0]
-                    if status != MEMCACHE_UNMATCHED_STATE:
-                        break
-                if status == 0:
-                    worker._step_load_keys.add(key)
-                    leased_indices.append(index)
-                    continue
-            logger.warning("load_gvas: key=%s lease failed result=%d", key, status)
 
-        # Refresh only after each lease pins the current allocation.
-        if leased_indices:
-            infos = worker.m_store.batch_get_key_info([keys[index] for index in leased_indices])
-            if infos is None or len(infos) != len(leased_indices):
-                return None
-            for index, info in zip(leased_indices, infos, strict=True):
-                if info is not None:
-                    gvas[index] = next((address for address in info.gva_list() if address > 0), 0)
+            gva = next((addr for addr in info.gva_list() if 0 < addr < MEMCACHE_SSD_HIT_GVA), 0)
+            if key in step_load_keys:
+                gvas[index] = gva
+            elif gva and key in not_ready:
+                pending.append((index, key))
+
+        if not pending:
+            return gvas
+
+        # A newly readable key needs a lease and a fresh address under that lease.
+        results = store.batch_add_lease([key for _, key in pending], LAYERWISE_READ_LEASE_TTL_MS)
+        if results is None or len(results) != len(pending):
+            return gvas
+
+        acquired: list[tuple[int, str]] = []
+        for (index, key), status in zip(pending, results, strict=True):
+            if status == 0:
+                step_load_keys.add(key)
+                acquired.append((index, key))
+            else:
+                logger.warning("load_gvas: key=%s lease failed after query result=%d", key, status)
+
+        if acquired:
+            infos = store.batch_get_key_info([key for _, key in acquired])
+            if infos is not None and len(infos) == len(acquired):
+                for (index, _), info in zip(acquired, infos, strict=True):
+                    if info is not None and info.size() > 0:
+                        gvas[index] = next((addr for addr in info.gva_list() if 0 < addr < MEMCACHE_SSD_HIT_GVA), 0)
         return gvas
 
     def _plan_load_gvas_for_request(self, request: ReqMeta) -> tuple[list[_LoadGroup], dict[str, None]] | None:
