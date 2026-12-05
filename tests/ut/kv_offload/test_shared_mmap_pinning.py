@@ -85,6 +85,32 @@ def test_registers_real_mmap_ranges_without_copy(pin_ops, slot_only):
         region.cleanup()
 
 
+def test_pinning_marks_process_for_process_wide_migration_skip(pin_ops, monkeypatch):
+    marked = []
+    monkeypatch.setattr(cpu_npu_mod, "register_pinned_host_memory", lambda: marked.append(True))
+    region = SimpleNamespace(base_tensor=torch.empty(8, dtype=torch.int8))
+    worker = _worker(region)
+
+    worker._pin_shared_region(True, False)
+
+    assert worker._mmap_pinned
+    assert marked == [True]
+    worker._unpin_shared_region()
+
+
+def test_failed_pinning_does_not_mark_migration_guard(pin_ops, monkeypatch):
+    marked = []
+    monkeypatch.setattr(cpu_npu_mod, "register_pinned_host_memory", lambda: marked.append(True))
+    pin_ops.register_pinned_host_mmap.side_effect = RuntimeError("registration limit")
+    region = SimpleNamespace(base_tensor=torch.empty(8, dtype=torch.int8))
+    worker = _worker(region)
+
+    worker._pin_shared_region(True, False)
+
+    assert not worker._mmap_pinned
+    assert marked == []
+
+
 @pytest.mark.parametrize("region,enabled", [(None, True), (object(), False)])
 def test_disabled_or_non_shared_worker_does_not_register(pin_ops, region, enabled):
     worker = _worker(region)
