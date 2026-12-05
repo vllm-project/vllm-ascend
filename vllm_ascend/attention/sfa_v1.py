@@ -1020,6 +1020,9 @@ class AscendSFAImpl(MLAAttentionImpl):
         self.kv_cache_dtype = self.vllm_config.cache_config.cache_dtype
         self.enable_sparse_sfa_turboquant = self.kv_cache_dtype == TURBOQUANT_CACHE_DTYPE
         self.enable_sparse_sfa_c8 = self.kv_cache_dtype in ("int8", "fp8")
+        self.use_custom_qsfa_packed_int8 = (
+            kwargs.get("supports_custom_qsfa_packed_int8", False) and DeviceOperator.is_custom_qsfa_available()
+        )
         if self.enable_sparse_sfa_c8:
             self.c8_cache_dtype = kv_cache_dtype_str_to_dtype(
                 self.vllm_config.cache_config.cache_dtype, self.vllm_config.model_config
