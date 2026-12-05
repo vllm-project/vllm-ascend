@@ -6,7 +6,8 @@ entries:
       Added experimental Qwen3.6-27B DMTP speculative decoding on Ascend A3
       (TP2) with the `Piggy12/Qwen3.6-27B-DMTP` draft model, `method: dmtp`,
       and `num_speculative_tokens: 7`.
-      Supported settings are BF16, greedy text generation, synchronous
-      scheduling, disabled prefix caching, and a context limit of 3,072 tokens.
+      Draft proposals are greedy. Requests support greedy or random sampling
+      with standard verification. The tested BF16 checkpoint supports a
+      3,072-token context with synchronous scheduling and prefix caching disabled.
       Non-eager execution requires a compatible `flash_attn_npu_3`
       installation; otherwise, specify `--enforce-eager`.

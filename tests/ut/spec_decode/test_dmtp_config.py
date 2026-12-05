@@ -19,8 +19,6 @@ from vllm_ascend.worker.v2.spec_decode.dmtp.config import validate_dmtp_engine_c
 
 
 def test_custom_method_registration_and_request_validation():
-    from vllm_ascend.patch.platform import patch_dmtp_sampling  # noqa: F401
-
     register_model()
     register_model()  # Plugin re-entry must not replace or duplicate upstream registration.
     assert get_custom_speculator_config_class("dmtp") is DMTPSpeculatorConfig
@@ -31,9 +29,7 @@ def test_custom_method_registration_and_request_validation():
     model = MagicMock(max_logprobs=5)
     model.get_vocab_size.return_value = 248320
     SamplingParams(temperature=0).verify(model, spec, None, None)
-    with pytest.raises(VLLMValidationError, match="temperature=0"):
-        SamplingParams(temperature=0.8).verify(model, spec, None, None)
-    SamplingParams(temperature=0.8).verify(model, None, None, None)
+    SamplingParams(temperature=0.8).verify(model, spec, None, None)
     with pytest.raises(VLLMValidationError, match="logprobs"):
         SamplingParams(temperature=0, logprobs=6).verify(model, spec, None, None)
 

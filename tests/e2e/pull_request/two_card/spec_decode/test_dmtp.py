@@ -125,3 +125,11 @@ def test_qwen36_dmtp_matches_target_greedy(target_reference, enforce_eager):
         if not enforce_eager:
             for counts in llm.model.collective_rpc("get_dmtp_graph_replays"):
                 assert all(count > 0 for count in counts.values()), counts
+
+        # A constrained random request exercises target sampling while its
+        # greedy neighbor continues to use the same DMTP proposal batch.
+        random_params = SamplingParams(temperature=0.8, seed=42, allowed_token_ids=[16, 17], max_tokens=16)
+        mixed = llm.model.generate(prompts, [random_params, sampling])
+        random_ids = mixed[0].outputs[0].token_ids
+        assert len(random_ids) == 16 and set(random_ids) <= {16, 17}
+        assert mixed[1].outputs[0].token_ids == reference[1]

@@ -823,20 +823,22 @@ See [vLLM's Prometheus metrics for speculative decoding](https://docs.vllm.ai/en
 
 Requires vLLM [PR #71185](https://github.com/vllm-project/vllm/pull/71185).
 Apply that PR to the vLLM checkout before enabling DMTP. Ascend uses its upstream
-method registration, checkpoint configuration and T1 residual model, with an
-NPU-specific proposer, native MTP attention and ACLGraph execution.
+method registration, checkpoint configuration and DMTP draft model, including
+T1 conditioning and DFlash2 candidate scoring. Ascend supplies the NPU draft
+attention, vocabulary-parallel TopK and native MTP execution.
 
 The BF16 [Qwen3.6-27B DMTP draft](https://huggingface.co/Piggy12/Qwen3.6-27B-DMTP)
 uses the target's native MTP layer to predict the first candidate. DFlash2 receives
 the last emitted token, the MTP candidate and six masks. It scores six more
 candidates and the target verifies all seven together.
 
-The experimental path targets Ascend A3 with TP2 and greedy text generation. Use
+The experimental path targets Ascend A3 with TP2 and text generation. Use
 standard tensor parallelism, synchronous scheduling, disabled
 prefix caching and a context within the draft model's limit (3,072 tokens for
-the tested Qwen3.6-27B DMTP checkpoint). Set `temperature=0` in
-each generation request. The native predictor and its private KV cache are
-replicated on each rank. Its KV storage is allocated for the configured request
+the tested Qwen3.6-27B DMTP checkpoint). Draft proposals are greedy. For
+requests with a positive temperature, the standard verifier accepts or
+resamples tokens using the target distribution. Each rank holds a copy of the
+native predictor and its private KV cache. Its KV storage is allocated for the configured request
 slots and context length, so bound `max-num-seqs` when sizing the engine.
 
 On supported A3 hardware, installing `flash_attn_npu_3` enables FA3 automatically

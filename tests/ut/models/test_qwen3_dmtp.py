@@ -9,7 +9,9 @@ import pytest
 import torch
 from torch import nn
 from vllm.config import set_current_vllm_config
+from vllm.distributed import parallel_state
 from vllm.model_executor.layers.layernorm import RMSNorm
+from vllm.model_executor.layers.linear import MergedColumnParallelLinear, QKVParallelLinear
 
 if find_spec("vllm.v1.worker.gpu.spec_decode.dmtp") is None:
     pytest.skip("Requires upstream DMTP support from vLLM #71185", allow_module_level=True)
@@ -37,11 +39,16 @@ def _tiny_model() -> Qwen3DMTPForCausalLM:
     return wrapper
 
 
-def test_t1_embedding_matches_checkpoint_reference_for_each_request():
+@pytest.mark.parametrize("separate_mask", [False, True])
+def test_t1_embedding_matches_checkpoint_reference_for_each_request(separate_mask):
     torch.manual_seed(47)
     wrapper = _tiny_model()
     model = wrapper.model
     model.input_embedding_scale = 0.5
+    model.has_separate_mask_embedding = separate_mask
+    model.mask_token_id = 7
+    if separate_mask:
+        model.mask_embedding = nn.Parameter(torch.randn(4, dtype=torch.bfloat16))
     down = torch.randn(2, 4, dtype=torch.bfloat16)
     up = torch.randn(4, 2, dtype=torch.bfloat16)
     model.load_weights(iter([("mtp_prefix_conditioner.down.weight", down), ("mtp_prefix_conditioner.up.weight", up)]))
@@ -49,6 +56,8 @@ def test_t1_embedding_matches_checkpoint_reference_for_each_request():
     predictor = torch.tensor([[5.0, 1.0, -1.0, -5.0], [3.0, -5.0, 0.0, 1.0]], dtype=torch.bfloat16)
     result = wrapper.embed_dmtp_inputs(tokens.flatten(), predictor).view(2, 8, 4)
     reference = model.embed_tokens(tokens) * model.input_embedding_scale
+    if separate_mask:
+        reference[:, 2:] = model.mask_embedding * model.input_embedding_scale
     for row, state in enumerate(predictor):
         normalized = torch.nn.functional.rms_norm(state.float(), (4,), eps=1e-6).bfloat16()
         reference[row, 1] += up @ torch.nn.functional.silu(down @ normalized)
@@ -85,27 +94,39 @@ def test_loader_applies_checkpoint_hidden_norm_convention(nested, top_level, cen
     torch.testing.assert_close(model.hidden_norm.forward_native(hidden), expected)
 
 
-def test_loader_rejects_qkv_with_k_and_v_but_no_q():
+@pytest.mark.parametrize("loader", ["weight_loader", "weight_loader_v2"])
+def test_loader_checks_packed_and_split_weights_on_each_load(monkeypatch, loader):
     model = _tiny_model().model
-    attn = nn.Module()
-    attn.qkv_proj = nn.Linear(4, 12, bias=False)
-    writes = []
-
-    def load_shard(param, tensor):
-        writes.append(tensor.shard_id)
-        param.data.chunk(3)["qkv".index(tensor.shard_id)].copy_(tensor)
-
-    attn.qkv_proj.weight.weight_loader = load_shard
     layer = nn.Module()
-    layer.self_attn = attn
+    monkeypatch.setattr(parallel_state, "_TP", SimpleNamespace(rank_in_group=0, world_size=1))
+    with set_current_vllm_config(MagicMock()):
+        layer.qkv_proj = QKVParallelLinear(4, 2, 2, bias=False, disable_tp=True)
+        layer.gate_up_proj = MergedColumnParallelLinear(4, [4, 4], bias=False, disable_tp=True)
+    for projection in (layer.qkv_proj, layer.gate_up_proj):
+        projection.weight.weight_loader = getattr(projection, loader)
     model.layers = nn.ModuleList([layer])
-    weights = [
+    residual = [
         (name, parameter.detach().clone())
         for name, parameter in model.named_parameters()
         if name.startswith("mtp_prefix_conditioner.")
     ]
-    for shard in ("k", "v"):
-        weights.append((f"layers.0.self_attn.{shard}_proj.weight", torch.randn(4, 4)))
-    with pytest.raises(ValueError, match=r"layers\.0\.self_attn\.q_proj\.weight"):
-        model.load_weights(iter(weights))
-    assert writes == ["k", "v"]
+    split = [(f"layers.0.{shard}_proj.weight", torch.randn(4, 4)) for shard in ("q", "k", "v", "gate", "up")]
+    qkv = torch.cat([tensor for _, tensor in split[:3]])
+    gate_up = torch.cat([tensor for _, tensor in split[3:]])
+    packed = [("layers.0.qkv_proj.weight", qkv), ("layers.0.gate_up_proj.weight", gate_up)]
+
+    for weights in (packed, split):
+        model.load_weights(iter(residual + weights))
+        torch.testing.assert_close(layer.qkv_proj.weight, qkv)
+        torch.testing.assert_close(layer.gate_up_proj.weight, gate_up)
+
+    def interrupted_checkpoint():
+        yield split[0]
+        raise OSError("interrupted checkpoint")
+
+    with pytest.raises(OSError, match="interrupted checkpoint"):
+        model.load_weights(interrupted_checkpoint())
+    with pytest.raises(ValueError) as exc:
+        model.load_weights(iter(residual + split[1:4]))
+    assert "layers.0.qkv_proj.weight.q" in str(exc.value)
+    assert "layers.0.gate_up_proj.weight.1" in str(exc.value)

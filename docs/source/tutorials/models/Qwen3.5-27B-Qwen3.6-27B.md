@@ -166,7 +166,7 @@ Single-node deployment completes both Prefill and Decode within the same node, s
 
 Both `Qwen3.5-27B` and `Qwen3.6-27B` share the same MTP head design, so the `qwen3_5_mtp` speculative decoding method can be used for both.
 
-For greedy text generation with BF16 Qwen3.6-27B on two A3 NPUs, [experimental DMTP](../../user_guide/feature_guide/speculative_decoding.md#dmtp-experimental) pairs the native MTP head with a separate DFlash2 draft checkpoint.
+For text generation with BF16 Qwen3.6-27B on two A3 NPUs, [experimental DMTP](../../user_guide/feature_guide/speculative_decoding.md#dmtp-experimental) pairs the native MTP head with a separate DFlash2 draft checkpoint.
 
 === "Atlas 800I A3 / Atlas 800I A2"
 
