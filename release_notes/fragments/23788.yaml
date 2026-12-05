@@ -1,0 +1,8 @@
+pr: 23788
+entries:
+  - category: bugfix
+    text: >-
+      Fixed silently wrong prefill outputs from the WY decomposition step of
+      GDN-style models when a caller passes non-contiguous k or v tensors to
+      recompute_w_u_fwd; inputs are now made contiguous at the wrapper entry,
+      with no effect on already-contiguous callers.
