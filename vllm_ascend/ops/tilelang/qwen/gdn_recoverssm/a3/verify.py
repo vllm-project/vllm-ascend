@@ -2,22 +2,20 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Ascend A3 FP32 Vector Verify dispatch."""
 
-import logging
 from functools import lru_cache
 
 import torch
 
+from vllm_ascend.device.hardware_profile import GDNRecoverSSMTileLangFamily
+
 from .. import validate_geometry
 from . import launch_a3
-
-LOG = logging.getLogger(__name__)
 
 
 @lru_cache(maxsize=256)
 def _fp32_verify_kernel(*signature):
     from ._verify_fp32_vec import build_window
 
-    LOG.warning("A3_TILELANG_FP32_VERIFY signature=%s", signature)
     return build_window(*signature)
 
 
@@ -47,7 +45,9 @@ def verify_fp32(
         raise ValueError("A3 Verify expects flattened [1, tokens, heads, dim] Q/K/V")
     rows, tokens, hk, dim = state_indices.numel(), q.shape[1], q.shape[2], q.shape[3]
     hv = v.shape[2]
-    validate_geometry("a3", hk, hv, dim, v.shape[-1], spec_query_len, str(h.dtype).removeprefix("torch."))
+    validate_geometry(
+        GDNRecoverSSMTileLangFamily.A3, hk, hv, dim, v.shape[-1], spec_query_len, str(h.dtype).removeprefix("torch.")
+    )
     if scale not in (None, 128**-0.5) or softplus_beta != 1.0 or softplus_threshold != 20.0:
         raise ValueError("A3 FP32 Verify requires default scale and softplus parameters")
     if h.dtype != torch.float32 or replay.dtype != torch.float32:

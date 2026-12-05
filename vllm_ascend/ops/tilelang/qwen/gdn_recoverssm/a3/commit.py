@@ -2,21 +2,17 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Ascend A3 FP32 forward Commit dispatch."""
 
-import logging
 from functools import lru_cache
 
 import torch
 
 from . import launch_a3
 
-LOG = logging.getLogger(__name__)
-
 
 @lru_cache(maxsize=128)
 def _fp32_commit_kernel(layers: int, rows: int, heads: int, stride: int, align: bool):
     from ._commit_fp32 import build
 
-    LOG.warning("A3_TILELANG_FP32_COMMIT L=%d B=%d HV=%d align=%s", layers, rows, heads, align)
     return build(layers, rows, heads, 1, tile=128, align=align, index_stride=stride, packed=True, wide=True)
 
 
