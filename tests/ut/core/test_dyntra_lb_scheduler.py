@@ -256,7 +256,9 @@ def test_dyntra_lb_prepare_moves_prefetched_request_to_kv_holding_waiting():
     assert request in scheduler.kv_holding_waiting
     assert request not in scheduler.waiting
     assert request not in candidates
-    assert request in scheduler._inflight_prefills
+    assert request in scheduler._parked_reservations
+    assert request not in scheduler._inflight_prefills
+    assert scheduler._inflight_prefill_reserved_blocks() == scheduler._request_remaining_blocks(request)
 
 
 def test_dyntra_lb_priority_drains_kv_holders_before_waiting():
@@ -403,27 +405,6 @@ def test_dyntra_lb_does_not_resume_deliverable_stale_output():
     assert request.request_id in resumed_output.num_scheduled_tokens
 
 
-def test_dyntra_lb_v026_waits_for_paused_in_flight_output():
-    scheduler = SimpleNamespace(_lb_paused_req_ids={"paused"})
-    paused_request = SimpleNamespace(
-        request_id="paused",
-        num_in_flight_tokens=1,
-    )
-    normally_preempted_request = SimpleNamespace(
-        request_id="other",
-        num_in_flight_tokens=1,
-    )
-
-    assert DyntraLBPolicyMixin._has_pending_deliverable_output(
-        scheduler,
-        paused_request,
-    )
-    assert not DyntraLBPolicyMixin._has_pending_deliverable_output(
-        scheduler,
-        normally_preempted_request,
-    )
-
-
 def test_dyntra_lb_reconciles_connector_hit_with_local_partial_tail(monkeypatch):
     block_size = 16
     vllm_config = make_dyntra_test_config(block_size=block_size)
@@ -443,9 +424,8 @@ def test_dyntra_lb_reconciles_connector_hit_with_local_partial_tail(monkeypatch)
 
     monkeypatch.setattr(
         scheduler.kv_cache_manager,
-        "get_computed_blocks_for_connector",
-        lambda request: (empty_blocks, 5, 0, False),
-        raising=False,
+        "get_computed_blocks",
+        lambda request, max_cache_hit_length=None: (empty_blocks, 5, 0),
     )
 
     def truncate_computed_blocks(blocks, num_tokens):
@@ -578,63 +558,6 @@ def test_dyntra_lb_reports_sync_kv_loads_for_mixed_batch(monkeypatch):
     assert scheduler_output.has_sync_kv_loads is True
 
 
-def test_dyntra_lb_v026_uses_release_connector_lookup(monkeypatch):
-    block_size = 16
-    vllm_config = make_dyntra_test_config(block_size=block_size)
-    scheduler = create_dyntra_lb_scheduler(
-        vllm_config,
-        scheduler_cls=DyntraLBScheduler,
-    )
-    request = create_request(
-        request_id=1,
-        num_tokens=block_size,
-        block_size=block_size,
-    )
-    scheduler.add_request(request)
-    empty_blocks = scheduler.kv_cache_manager.empty_kv_cache_blocks
-    connector_local_token_counts = []
-
-    monkeypatch.setattr(
-        scheduler.kv_cache_manager,
-        "get_computed_blocks_for_connector",
-        None,
-        raising=False,
-    )
-    monkeypatch.setattr(
-        scheduler.kv_cache_manager,
-        "truncate_computed_blocks",
-        None,
-        raising=False,
-    )
-    monkeypatch.setattr(
-        scheduler.kv_cache_manager,
-        "record_prefix_cache_stats",
-        None,
-        raising=False,
-    )
-    monkeypatch.setattr(
-        scheduler.kv_cache_manager,
-        "get_computed_blocks",
-        lambda request: (empty_blocks, 5, 0),
-    )
-
-    def get_num_new_matched_tokens(request, num_local_tokens):
-        connector_local_token_counts.append(num_local_tokens)
-        return 8, True
-
-    monkeypatch.setattr(
-        scheduler.connector,
-        "get_num_new_matched_tokens",
-        get_num_new_matched_tokens,
-    )
-
-    scheduler.schedule()
-
-    assert connector_local_token_counts == [5]
-    assert request.num_computed_tokens == 13
-    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
-
-
 def test_dyntra_lb_forwards_block_state_and_encoder_cache_metadata(monkeypatch):
     vllm_config = make_dyntra_test_config()
     scheduler = create_dyntra_lb_scheduler(
@@ -689,53 +612,6 @@ def test_dyntra_lb_forwards_block_state_and_encoder_cache_metadata(monkeypatch):
     assert scheduler_output.kv_connector_block_state is None
     assert scheduler_output.kv_connector_metadata is connector_metadata
     assert scheduler_output.ec_manager_metadata is encoder_cache_metadata
-
-
-def test_dyntra_lb_omits_unsupported_encoder_cache_metadata(monkeypatch):
-    vllm_config = make_dyntra_test_config()
-    scheduler = create_dyntra_lb_scheduler(
-        vllm_config,
-        scheduler_cls=DyntraLBScheduler,
-    )
-
-    class V026SchedulerOutput(SimpleNamespace):
-        __dataclass_fields__ = {}
-
-        def __init__(self, **kwargs):
-            assert "partial_tail_offloads" not in kwargs
-            assert "ec_manager_metadata" not in kwargs
-            super().__init__(**kwargs)
-
-    def unexpected_call():
-        raise AssertionError("unsupported v0.26 extension was called")
-
-    monkeypatch.setattr(
-        dyntra_lb_scheduler_module,
-        "SchedulerOutput",
-        V026SchedulerOutput,
-    )
-    monkeypatch.setattr(
-        scheduler.kv_cache_manager,
-        "take_partial_tail_offloads",
-        unexpected_call,
-        raising=False,
-    )
-    monkeypatch.setattr(
-        scheduler.encoder_cache_manager,
-        "get_manager_metadata",
-        unexpected_call,
-        raising=False,
-    )
-    monkeypatch.setattr(
-        scheduler,
-        "_build_kv_connector_meta",
-        lambda connector, scheduler_output: None,
-    )
-
-    scheduler_output = scheduler.schedule()
-
-    assert not hasattr(scheduler_output, "partial_tail_offloads")
-    assert not hasattr(scheduler_output, "ec_manager_metadata")
 
 
 def test_dyntra_lb_refreshes_blocked_waiting_requests(monkeypatch):
@@ -1239,6 +1115,7 @@ def test_print_scheduler_summary_includes_waiting_queues(monkeypatch):
                 5,
             )
         ],
+        async_kv_waiting=[],
         block_size=8,
         cache_config=SimpleNamespace(block_size=8),
     )
@@ -1257,6 +1134,31 @@ def test_print_scheduler_summary_includes_waiting_queues(monkeypatch):
     assert "block size [scheduler=8, dyntra_lb=8]" in output
     assert "running request |" not in output
     assert "waiting request |" not in output
+
+
+def test_print_scheduler_summary_includes_async_kv_waiting(monkeypatch):
+    messages = []
+    monkeypatch.setattr(
+        dyntra_lb_scheduler_module.logger,
+        "info",
+        lambda message, *args: messages.append(message % args if args else message),
+    )
+    scheduler = SimpleNamespace(
+        running=[_diagnostic_request("running", RequestStatus.RUNNING, 17)],
+        waiting=[_diagnostic_request("waiting", RequestStatus.WAITING, 9)],
+        kv_holding_waiting=[_diagnostic_request("remote", RequestStatus.WAITING_FOR_REMOTE_KVS, 5)],
+        async_kv_waiting=[_diagnostic_request("async_wait", RequestStatus.WAITING, 16)],
+        block_size=8,
+        cache_config=SimpleNamespace(block_size=8),
+    )
+    scheduler_output = SimpleNamespace(num_scheduled_tokens={"request-1": 1})
+
+    print_scheduler_summary(scheduler, scheduler_output)
+
+    output = "\n".join(messages)
+    assert "schedule() | scheduler req num: [1, 3, 2, 1, 0, 0]" in output
+    assert "blk num [3, 5, 4]" in output
+    assert "block size [scheduler=8, dyntra_lb=8]" in output
 
 
 def test_print_scheduler_summary_distinguishes_lb_pause_from_preemption(monkeypatch):
@@ -1286,6 +1188,7 @@ def test_print_scheduler_summary_distinguishes_lb_pause_from_preemption(monkeypa
             ),
         ],
         kv_holding_waiting=[],
+        async_kv_waiting=[],
         block_size=8,
         cache_config=SimpleNamespace(block_size=8),
         _lb_paused_req_ids={"lb-paused"},
@@ -1316,6 +1219,7 @@ def test_print_scheduler_summary_uses_effective_attention_block_size(monkeypatch
         ],
         waiting=[],
         kv_holding_waiting=[],
+        async_kv_waiting=[],
         block_size=14080000,
         cache_config=SimpleNamespace(block_size=2048),
     )
@@ -1394,6 +1298,7 @@ def test_print_scheduler_summary_counts_structured_output_waiting(monkeypatch):
             running=[],
             waiting=[],
             kv_holding_waiting=[_diagnostic_request("fsm", grammar_status, 9)],
+            async_kv_waiting=[],
             block_size=8,
             cache_config=SimpleNamespace(block_size=8),
         ),

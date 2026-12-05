@@ -1265,13 +1265,20 @@
 #       With sharded PCP decode, the dispatch token count is rank-local, but
 #       the runner still passes the global request count, so no uniform decode
 #       graph matches.
+#       Also, under `skip_dp_coordination()`, upstream clones rank-local
+#       `allow_skip_drafts` without cross-rank agreement, letting DP ranks
+#       diverge on drafter steps (K=0 vs K>0) and deadlock EP/MC2 collectives.
 #    How:
 #       When `parallel_config.pcp_shard_decode_requests` holds, derive the request
 #       count from the local tokens and the uniform query length.
+#       When `should_skip_dp_coordination()` holds, force `allow_skip_drafts=False`.
 #    Related PR (if no, explain why):
 #       No upstream PR yet; vLLM #52162 still passes the global request count.
+#       Upstream `sync_cudagraph_and_dp_padding()` still clones `allow_skip_drafts`
+#       when DP coordination is skipped.
 #    Future Plan:
 #       Remove once upstream dispatches sharded PCP decode with local counts.
+#       Drop the `allow_skip_drafts` guard once upstream clears it under skipped DP.
 #
 # ** 34. File: worker/patch_worker_profiler.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
