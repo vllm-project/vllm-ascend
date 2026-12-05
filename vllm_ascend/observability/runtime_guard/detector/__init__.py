@@ -25,6 +25,7 @@ __all__ = [
     "ConfigBackedDetector",
     "DetectorManager",
     "DetectorRegistry",
+    "DraftLogitsFiniteDetector",
     "LogitsFiniteDetector",
     "SpecAcceptanceDetector",
     "TokenRepeatDetector",
@@ -44,6 +45,12 @@ def __getattr__(name: str) -> Any:
         from vllm_ascend.observability.runtime_guard.detector.manager import DetectorManager
 
         return DetectorManager
+    if name == "DraftLogitsFiniteDetector":
+        from vllm_ascend.observability.runtime_guard.detector.draft_logits_finite import (
+            DraftLogitsFiniteDetector,
+        )
+
+        return DraftLogitsFiniteDetector
     if name == "LogitsFiniteDetector":
         from vllm_ascend.observability.runtime_guard.detector.logits_finite import LogitsFiniteDetector
 
