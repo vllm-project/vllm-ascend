@@ -189,3 +189,81 @@ Specialization controls:
 An `autotune` key selects tuning cases. Retuning and loading a persistent cache are distinct from recompiling a kernel.
 
 References: [Triton JIT API](https://triton-lang.org/main/python-api/generated/triton.jit.html), [autotune API](https://triton-lang.org/main/python-api/generated/triton.autotune.html), [triton-ascend JIT implementation](https://github.com/Ascend/triton-ascend/blob/main/python/triton/runtime/jit.py), [backend specialization](https://github.com/Ascend/triton-ascend/blob/main/python/triton/backends/compiler.py), [compilation cache](https://github.com/Ascend/triton-ascend/blob/main/python/triton/compiler/compiler.py).
+
+## Memory checking Triton kernels
+
+Use `tools/run_triton_memcheck.py` to check a single-process Python script or
+pytest invocation. Install the CANN environment, triton-ascend and MindStudio
+mssanitizer first. The runner requires a fresh output directory, enables Triton
+instrumentation before imports, and uses a separate compilation cache. The device
+argument is a physical device ID, which can differ from the card number shown by
+`npu-smi`.
+
+```bash
+python tools/run_triton_memcheck.py \
+  --device 0 --kernel-name memcheck_copy_control \
+  --output-dir /tmp/triton-memcheck-good \
+  -- tools/triton_memcheck_smoke.py
+```
+
+The runner disables the PyTorch NPU caching allocator **in the test child only**
+using the existing `PYTORCH_NO_NPU_MEMORY_CACHING` setting. This makes allocation
+lifetimes visible to the checker and avoids stale cross-launch ownership reports
+when cached allocations are reused. These settings are diagnostic process
+bootstrap controls; they add no vLLM configuration or environment variables.
+Do not use instrumented runs as performance measurements.
+
+Before accepting results for an operator, verify that the checker detects an
+intentional invalid access:
+
+```bash
+python tools/run_triton_memcheck.py \
+  --device 0 --kernel-name memcheck_copy_control \
+  --output-dir /tmp/triton-memcheck-bad \
+  -- tools/triton_memcheck_smoke.py --out-of-bounds
+```
+
+This command must exit nonzero and report an illegal 40-byte read. Run the control
+only on a device authorized for testing. A checker that passes both controls is
+not providing reliable memory validation. Then replace the target with your test,
+for example `-- -m pytest -q path/to/test.py`, and select its kernel name. Tests
+that spawn additional Python workers need separate checks for those workers;
+this runner records completion and synchronization of the direct child only.
+
+Read `summary.json`, `memcheck.log` and `target.log` together. A zero exit status
+from mssanitizer alone is insufficient: some versions return zero even when the
+target fails. The runner requires successful target completion, NPU
+synchronization and at least one completed kernel check. Memory diagnostics,
+unknown checker warnings and incomplete records fail the run. The specific
+`VECTOR_MASK_0/1 was not reset to default` register warnings remain in the full
+log and are counted separately as `passed_with_warnings`; this is a memory-check
+result, **not** a warning-free kernel certification. Investigate register-state
+warnings separately. Each run uses a new directory to prevent stale results from
+being accepted. Increase `--cache-size` if instrumentation exhausts its record
+buffer (the value is MB per block). This allocation scales with the kernel's
+blocks and instrumented core types. On a busy device, reduce the value if the
+checker cannot allocate its record area, then verify that the smaller buffer
+still records every check without overflow. An allocation failure is a failed
+run, not evidence of an operator memory-access bug.
+
+### Compatibility with the affected mssanitizer 26.2.0 build
+
+The mssanitizer build `ec8b9896111f569580115f7b435774f31cb3acff`, with msopscommon
+`892c3ca76b71c3167804977c12db9000abf0b9df`, appends a recording pointer to the
+host argument buffer. Triton launchers that already reserve a final `DTData`
+pointer consequently pass the recording pointer in the wrong slot. This can
+crash an instrumented tail-copy kernel or silently miss an invalid access.
+
+For this exact build, add `--legacy-host-args` to **both** control commands and
+the operator check. The opt-in adapter verifies the tool build and expected
+Triton source layout, then excludes the reserved final pointer from the argument
+size supplied to `aclrtLaunchKernelWithHostArgs`. The old checker appends its
+pointer into that slot. Only the generated launcher in the diagnostic child is
+adapted; installed libraries and production operator sources are not edited.
+Device printing is incompatible with sharing this slot and is rejected.
+
+The preferred long-term fix belongs in the checker's launcher interception.
+[Upstream msopcom handles an existing recording slot](https://github.com/Ascend/msopcom/blob/5088f790962332bbe9701abba817612a901e2a65/csrc/acl_rt_impl/HijackedFuncOfAclrtLaunchKernelWithHostArgsImpl.cpp).
+After upgrading to a tool build containing that fix, omit the legacy flag and
+rerun both controls. The adapter should be removed when this affected build no
+longer needs support; it must not be generalized to unverified checker ABIs.
