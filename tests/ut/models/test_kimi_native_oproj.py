@@ -174,12 +174,10 @@ def test_sp_returns_its_token_shard(monkeypatch, native, into, group_size):
     projection.quant_method.apply.return_value = torch.zeros(2 * group_size, 7168)
     reduce_scatter = Mock(return_value=shard)
     monkeypatch.setattr(kimi_k3, "sp_reduce_scatter", reduce_scatter)
+    result, bias = op.apply_impl(x, out if into else None)
+    assert bias is None
     if into:
-        assert op.try_project_into(x, out)
-        result = out
-    else:
-        result, bias = op.apply_impl(x)
-        assert bias is None
+        assert result is out
     route.assert_called_once_with(projection, "hccl", x, out if into else None, localtp=False)
     assert reduce_scatter.call_count == int(not native)
     torch.testing.assert_close(result, shard)
@@ -223,6 +221,15 @@ def _sfa_layer():
     projection.quant_method = AscendUnquantizedLinearMethod()
     projection.out_dtype = None
     return projection
+
+
+def test_row_parallel_direct_output_requires_adapter_support():
+    projection = _sfa_layer()
+    apply_impl = Mock()
+    projection.custom_op = SimpleNamespace(apply_impl=apply_impl)
+    with torch.inference_mode():
+        assert not projection.try_forward_into(torch.empty(1, 1536), torch.empty(1, 7168))
+    apply_impl.assert_not_called()
 
 
 @pytest.mark.parametrize("localtp", [False, True])

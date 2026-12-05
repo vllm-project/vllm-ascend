@@ -447,9 +447,13 @@ class AscendRowParallelLinear(RowParallelLinear):
         ):
             return False
 
-        if self.custom_op is not None:
-            project = getattr(type(self.custom_op), "try_project_into", None)
-            return project is not None and project(self.custom_op, x, out)
+        custom_op = self.custom_op
+        if custom_op is not None:
+            if not getattr(type(custom_op), "supports_output_buffer", False):
+                return False
+            # Opted-in adapters fill out even when their fused path falls back.
+            custom_op.apply_impl(x, out)
+            return True
 
         if not self.input_is_parallel or (self.reduce_results and self.tp_size > 1):
             return False

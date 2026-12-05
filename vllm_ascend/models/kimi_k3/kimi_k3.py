@@ -230,6 +230,8 @@ def _kimi_o_proj(
 
 
 class _KimiOProj(OProjRowParallelOp):
+    supports_output_buffer = True
+
     def __init__(
         self,
         layer,
@@ -247,11 +249,6 @@ class _KimiOProj(OProjRowParallelOp):
     @property
     def comm_group(self) -> GroupCoordinator:
         return self._comm_group
-
-    def try_project_into(self, input_: torch.Tensor, output: torch.Tensor) -> bool:
-        # Finish the fallback here so the caller never retries this projection.
-        self.apply_impl(input_, output)
-        return True
 
     def apply_impl(self, input_: torch.Tensor, output: torch.Tensor | None = None) -> tuple[torch.Tensor, None]:
         localtp = self.requires_input_exchange
