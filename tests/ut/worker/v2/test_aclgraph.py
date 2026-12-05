@@ -47,16 +47,36 @@ def _query_shape(query_len):
 
 
 @pytest.mark.parametrize(
-    ("dp_size", "skip_dp_sync", "lmhead_sync", "captures"),
-    [(1, False, False, True), (16, True, False, True), (16, False, False, False), (16, True, True, False)],
-    ids=["direct-dp1", "multi-connector-rank-local", "dp-sync-required", "lmhead-sync-required"],
+    ("cpu_lru", "device_resolver", "dp_size", "skip_dp_sync", "lmhead_sync", "captures"),
+    [
+        (True, False, 1, False, False, True),
+        (False, True, 1, False, False, True),
+        (False, False, 1, False, False, False),
+        (True, False, 16, True, False, True),
+        (True, False, 16, False, False, False),
+        (True, False, 16, True, True, False),
+    ],
+    ids=[
+        "cpu-lru-dp1",
+        "device-resolver-dp1",
+        "default-resolver-dp1",
+        "multi-connector-rank-local",
+        "dp-sync-required",
+        "lmhead-sync-required",
+    ],
 )
-def test_capture_resident_target_graph_respects_dp_policy(dp_size, skip_dp_sync, lmhead_sync, captures):
+def test_capture_resident_target_graph_respects_dp_policy(
+    cpu_lru, device_resolver, dp_size, skip_dp_sync, lmhead_sync, captures
+):
     manager = target_aclgraph.ModelAclGraphManager.__new__(target_aclgraph.ModelAclGraphManager)
     manager.vllm_config = SimpleNamespace(
         parallel_config=SimpleNamespace(data_parallel_size=dp_size, prefill_context_parallel_size=1)
     )
-    manager.model_runner = SimpleNamespace(ascend_config=SimpleNamespace(enable_hisparse_cpu_lru=True))
+    manager.model_runner = SimpleNamespace(
+        ascend_config=SimpleNamespace(
+            enable_hisparse_cpu_lru=cpu_lru, enable_hisparse_device_resolver=device_resolver
+        )
+    )
     manager.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
     manager.capture_stream = object()
     desc = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=4, num_reqs=1)

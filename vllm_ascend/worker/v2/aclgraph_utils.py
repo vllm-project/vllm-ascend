@@ -147,9 +147,9 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
             # attention changes between these two graphs.
             if worker._in_step and target.view is not None and target.all_context_pages_resident:
                 desc = resident_desc
-                logger.info_once("HiSparse Target ACLGraph selected the resident device resolver.")
+                logger.info_once("HiSparse Target ACLGraph selected the resident graph.")
             elif worker._in_step:
-                logger.info_once("HiSparse Target ACLGraph selected the CPU LRU.")
+                logger.info_once("HiSparse Target ACLGraph selected the normal graph.")
         num_tokens = desc.num_tokens
         assert self.update_stream is not None
         with set_current_vllm_config(self.vllm_config):
@@ -233,7 +233,7 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         config = getattr(self.model_runner, "ascend_config", None)
         if (
             config is None
-            or not config.enable_hisparse_cpu_lru
+            or not (config.enable_hisparse_cpu_lru or config.enable_hisparse_device_resolver)
             or parallel.prefill_context_parallel_size != 1
             or self.cudagraph_mode.mixed_mode() == CUDAGraphMode.FULL
         ):
