@@ -651,7 +651,9 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 raise ValueError(
                     "The current GQA‑related models adopt static quantization. "
                     "KV quantization is configured via `--kv‑cache‑dtype` upon service startup, "
-                    "and the corresponding quantized weights are required."
+                    "and the corresponding quantized weights are required. Expected one of: "
+                    "QK_INT8_DYNAMIC_V_INT8 (per-layer quant_type, QFA INT8) or C8 "
+                    "(kv_cache_type), or run with --kv-cache-dtype mxfp8."
                 )
         self._use_layer_aware_fia_graph_replay = needs_layer_aware_fia_graph_replay()
         self._use_max_workspace_for_fia_graph = self._use_layer_aware_fia_graph_replay
