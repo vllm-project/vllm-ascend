@@ -171,6 +171,10 @@ def resolve_recovery_contract(config, *, strict: bool | None = None):
         return None
 
     family = get_current_hardware_profile().gdn_recoverssm_tilelang_family
+    if family is not GDNRecoverSSMTileLangFamily.A3:
+        if strict:
+            raise ValueError(f"Unsupported TileLang GDN RecoverSSM family: {family.name}")
+        return None
     hf = config.model_config.hf_text_config
     tp = config.parallel_config.tensor_parallel_size
     if tp < 1 or hf.linear_num_key_heads % tp or hf.linear_num_value_heads % tp:
@@ -182,7 +186,7 @@ def resolve_recovery_contract(config, *, strict: bool | None = None):
     window = spec.num_speculative_tokens + 1
     state_dtype = str(gdn_mamba_state_dtype_from_config(config)[1]).removeprefix("torch.")
     try:
-        validate_geometry(family, hk, hv, hf.linear_key_head_dim, hf.linear_value_head_dim, window, state_dtype)
+        validate_geometry(hk, hv, hf.linear_key_head_dim, hf.linear_value_head_dim, window, state_dtype)
     except ValueError:
         if strict:
             raise
