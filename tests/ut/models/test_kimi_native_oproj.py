@@ -122,6 +122,16 @@ def test_sp_prefill_delegates_to_existing_path(monkeypatch):
     op.decode_op.try_project.assert_not_called()
 
 
+def test_direct_ub_declines_on_all_ranks_when_a_peer_cannot_load(monkeypatch):
+    monkeypatch.setattr(oproj.Path, "read_text", lambda _: "node")
+    monkeypatch.setattr(oproj, "_native_ops", lambda: object())
+    gather = Mock(return_value=[("node", True)] * 7 + [("node", False)])
+    monkeypatch.setattr(oproj, "_gather", gather)
+    group = object()
+    assert oproj._init_ub(torch.device("npu"), group, True) is None
+    gather.assert_called_once_with(("node", True), group)
+
+
 def test_dsa_localtp_writes_the_caller_output_after_padded_exchange(monkeypatch):
     from vllm_ascend.attention import dsa_v1
 

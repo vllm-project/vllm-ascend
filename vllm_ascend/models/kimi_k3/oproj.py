@@ -149,7 +149,6 @@ class KimiDecodeOProj:
             and layer.bias is None
             and tuple(layer.weight.shape) == (_HIDDEN, _LOCAL_K)
             and layer.weight.dtype == torch.bfloat16
-            and _native_ops() is not None
         )
 
     def prepare(self):
