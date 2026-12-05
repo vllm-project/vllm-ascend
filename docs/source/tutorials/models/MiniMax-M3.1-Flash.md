@@ -188,6 +188,8 @@ For text-only deployment, `--limit-mm-per-prompt` can be omitted. For multimodal
 
 ### 5.1 Single-Node Online Deployment
 
+Enable Indexer DCP on a Decode instance with TP2 or TP4 using `--attention-config '{"indexer_decode_cp":true}'` and `--block-size 128`. Leave the option at its default of `false` on a dedicated Prefill producer. Ordinary attention DCP and PCP both stay at 1. Decode allocates one `128 × TP`-token logical block for each run of TP pages. Each rank stores TP main KV pages and one owned Index K page per logical block. MooncakeConnectorV2 transfers the per-layer views of the shared table. See [PR #24194](https://github.com/vllm-project/vllm-ascend/pull/24194) for A3 validation and performance measurements.
+
 Single-node deployment runs Prefill and Decode on the same host. The A3 example uses W8A8 weights on all 16 NPUs, and the 950DT products example uses W8A8-MXFP8 weights on all eight NPUs. Both use [DSpark speculative decoding](../../user_guide/feature_guide/speculative_decoding.md#dspark), which generates draft tokens and verifies them with the target model.
 
 The examples enable graph execution for the target model on both platforms. A3 also enables DSpark draft graphs; 950DT products keep the draft eager. See [DSpark and KV Cache Configuration](#921-dspark-and-kv-cache-configuration) for the platform-specific settings.

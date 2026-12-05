@@ -41,7 +41,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import zmq_ctx
 from vllm_ascend.distributed.kv_transfer.utils.utils import truncate_block_hashes_fallback
-from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.utils import get_minimax_indexer_cp_size, vllm_version_is
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -408,7 +408,9 @@ class MooncakeBaseConnectorScheduler:
         self.pp_size = vllm_config.parallel_config.pipeline_parallel_size
         self.tp_size = vllm_config.parallel_config.tensor_parallel_size
         self.pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
-        self.dcp_size = vllm_config.parallel_config.decode_context_parallel_size
+        self.dcp_size = max(
+            vllm_config.parallel_config.decode_context_parallel_size, get_minimax_indexer_cp_size(vllm_config)
+        )
         self.max_device_id = (
             self.tp_size
             * vllm_config.parallel_config.data_parallel_size

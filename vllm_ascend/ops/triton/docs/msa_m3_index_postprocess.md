@@ -21,9 +21,63 @@
   identify the tested revision/device; importability does not establish validation.
   The interface supports single-token decode and uniform multi-token decode.
 
+## Indexer decode context parallelism
+
+With Indexer DCP enabled, the scheduler gives Index K a separate group and local block table.
+For interleave size `I` and token position `t`, the owner is `(t // I) % TP`.
+The standard group slot mapping supplies local write slots and `-1` for padding and nonowners.
+
+`build_local_index_pages(table, seq_lens, pages, logical, lengths, shards, rank, stripe)`
+reads the group's physical page IDs unchanged. Each local column `c` corresponds to global
+sparse page `((c // stripe) * shards + rank) * stripe + c % stripe`, where `stripe = I // 128`.
+It compacts complete nonnegative history pages in order into preallocated scoring buffers,
+with padding values zero for physical pages and `-1` for logical IDs.
+`test_sharded_metadata_matches_eager_on_replay` checks integer values and stable addresses
+at page boundaries, with strided inputs and on replay with changed tables.
+
+With MiniMax Indexer decode CP enabled, a CANN package exposing fused TopK
+can score and select up to `topk` owner-local pages with `return_choice=2`.
+The native result contains compact column IDs and corresponding FP32 scores.
+Newer CANN packages also return per-row counts. For ascending logical IDs,
+the native smaller-column tie break selects the smaller logical ID.
+`pack_native_index_candidates` maps each selected column to its global logical
+ID and masks forced or invisible pages per query in one kernel. Both forcing
+attributes on the native call are zero; the TP merge restores forced blocks.
+For a decode step of at most 128 queries per request, the latest compact page
+lies at or before its first query's forced current page. When a query has `F` forced pages, removing
+at most `F` of the `topk` native results still supplies the `topk - F` budget,
+or all eligible pages when fewer exist.
+
+For score-only CANN, unsupported TopK sizes, unsorted metadata or longer
+speculative steps, `local_index_candidates` selects up to
+`topk` complete historical pages from each TP rank. It masks the compact page
+table against each speculative query's absolute position. The metadata builder
+compacts owned pages in ascending logical ID order. For contiguous K=16
+inputs this permits a single stable FP32 score sort. Initial forced pages are
+skipped before sorting so valid negative-infinity scores precede padding.
+The general path first orders IDs, then stably sorts scores.
+Its int32 output stores the exact
+FP32 score bits and the logical ID, with a fixed shape of
+`[index_heads, query_tokens, topk, 2]` per rank.
+
+After TP AllGather, `merge_index_candidates` merges the candidates for the
+local main KV heads, restores the configured initial and recent pages once per
+query, and emits ascending IDs, valid counts and trailing `-1` padding.
+The current page must be part of the forced local window. For four index heads
+and K=16, each destination head merges 32 candidates at TP2 or 64 at TP4.
+One kernel orders candidates by score and logical ID, restores forced pages
+and emits the ID-sorted output and counts for the rank's main KV heads.
+The single-device
+`test_sharded_index_selection_matches_global_order` simulates two or four independent
+TP page allocations and checks exact IDs against a global CPU sort, including
+skewed page ownership, negative scores, score ties, empty shards, graph padding
+and speculative queries crossing pages. The dense-history scorer test also
+checks that the QKV callback executes before the candidate AllGather.
+
 ## Parameters
 
-All parameters are required except `init_blocks` and `local_blocks`, which default
+For `index_decode_topk_fused`, all parameters are required except
+`init_blocks` and `local_blocks`, which default
 to zero, and keyword-only `sort_indices`, which defaults to False.
 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |

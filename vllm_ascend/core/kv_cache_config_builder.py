@@ -100,7 +100,7 @@ from vllm_ascend.models.step5.cache_config import (
 )
 from vllm_ascend.platform import adjust_dcp_kv_cache_interleave_size
 from vllm_ascend.quantization.methods.kv_cache.turboquant import cache as tq_cache
-from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.utils import get_minimax_indexer_cp_size, vllm_version_is
 
 if not vllm_version_is("0.34.0"):
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
@@ -129,7 +129,19 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         mixed-page-size shared slots, then the Kimi-K3 DSpark mixed grouping,
         then vLLM's generic grouping.
         """
-        if vllm_version_is("0.34.0"):
+        release = vllm_version_is("0.34.0")
+        indexer_cp = get_minimax_indexer_cp_size(vllm_config)
+        if indexer_cp > 1:
+            # All layers share one full-history allocator. Only Index K stores
+            # fewer tokens behind each ID, as described by its layer spec.
+            kv_cache_spec = kv_cache_spec.copy()
+            block_size = vllm_config.cache_config.block_size * indexer_cp
+            for name, layer in kv_cache_spec.items():
+                spec = layer if release else layer.spec
+                spec = replace(spec, block_size=block_size, dcp_sharded=False)
+                kv_cache_spec[name] = spec if release else replace(layer, spec=spec)
+            unify_hybrid_kv_cache_specs(kv_cache_spec)
+        if release:
             groups = self._get_release_groups(vllm_config, kv_cache_spec)
         else:
             groups = self._get_native_groups(vllm_config, kv_cache_spec)

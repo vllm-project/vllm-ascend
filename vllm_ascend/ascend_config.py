@@ -971,10 +971,23 @@ class AscendConfig:
 
         # PD tp_ratio / head_ratio / num_head_replica derivation
         if vc.kv_transfer_config is not None and vc.model_config is not None and not vc.model_config.is_deepseek_mla:
+            from vllm_ascend.utils import is_minimax_m31_flash
+
             prefill_tp_size = vc.kv_transfer_config.get_from_extra_config("prefill", {"tp_size": 1})["tp_size"]
             decode_tp_size = vc.kv_transfer_config.get_from_extra_config("decode", {"tp_size": 1})["tp_size"]
-            assert prefill_tp_size % decode_tp_size == 0, "Prefill TP size must be divisible by Decode TP size."
-            self.pd_tp_ratio = prefill_tp_size // decode_tp_size
+            # V2 transfers overlapping head intervals, including D shards
+            # smaller than the source head shard. No legacy P all-to-all.
+            v2_smaller_prefill = (
+                0 < prefill_tp_size < decode_tp_size
+                and decode_tp_size % prefill_tp_size == 0
+                and vc.kv_transfer_config.kv_connector == "MooncakeConnectorV2"
+                and is_minimax_m31_flash(vc.model_config)
+            )
+            if v2_smaller_prefill:
+                self.pd_tp_ratio = 1
+            else:
+                assert prefill_tp_size % decode_tp_size == 0, "Prefill TP size must be divisible by Decode TP size."
+                self.pd_tp_ratio = prefill_tp_size // decode_tp_size
             if self.pd_tp_ratio > 1:
                 num_kv_head = vc.model_config.get_total_num_kv_heads()
                 if not num_kv_head or num_kv_head < 1:

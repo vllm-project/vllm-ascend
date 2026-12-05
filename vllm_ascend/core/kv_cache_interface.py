@@ -375,6 +375,8 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
     cache_sparse_li_c4: bool = False
     cache_dtype_str: str | None = None
     sfa_dcp_replicated_indexer_size: int = 1
+    # A logical Index K block spans this many TP-local storage pages.
+    indexer_cp_size: int = 1
 
     block_table_block_size: int | None = None
 
@@ -408,8 +410,12 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
         return self.real_page_size_bytes
 
     @property
+    def local_block_size(self) -> int:
+        return self.block_size // self.indexer_cp_size
+
+    @property
     def real_page_size_bytes(self) -> int:
-        num_heads_per_page = self.block_size * self.num_kv_heads
+        num_heads_per_page = self.local_block_size * self.num_kv_heads
         return num_heads_per_page * self.state_content_size_bytes
 
     @classmethod
@@ -422,7 +428,7 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
         cache_sparse_li_c8_set = set(spec.cache_sparse_li_c8 for spec in specs)
         cache_sparse_li_c4_set = set(spec.cache_sparse_li_c4 for spec in specs)
         sfa_dcp_replicated_indexer_size_set = set(spec.sfa_dcp_replicated_indexer_size for spec in specs)
-        assert len({spec.dcp_sharded for spec in specs}) == 1
+        assert len({(spec.dcp_sharded, spec.indexer_cp_size) for spec in specs}) == 1
         assert (
             len(scale_dim_set) == 1
             and len(scale_dtype_set) == 1
@@ -448,6 +454,7 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
             cache_sparse_li_c8=cache_sparse_li_c8_set.pop(),
             cache_sparse_li_c4=cache_sparse_li_c4_set.pop(),
             sfa_dcp_replicated_indexer_size=sfa_dcp_replicated_indexer_size_set.pop(),
+            indexer_cp_size=specs[0].indexer_cp_size,
         )
 
 

@@ -3,15 +3,22 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from functools import lru_cache
 from importlib import import_module
 from inspect import signature
 from typing import Any
 
 import torch
+from vllm.distributed import get_tp_group
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-from vllm_ascend.ops.triton.msa.msa_m3_index_postprocess import index_decode_topk_fused
+from vllm_ascend.ops.triton.msa.msa_m3_index_postprocess import (
+    index_decode_topk_fused,
+    local_index_candidates,
+    merge_index_candidates,
+    pack_native_index_candidates,
+)
 from vllm_ascend.utils import enable_custom_op
 
 # Existing mode for A5 FP8 KV-gather-Q prefill.
@@ -469,11 +476,12 @@ def _minimax_m3_index_score_topk(
     init_blocks: int = 0,
     local_blocks: int = 0,
     need_counts: bool = True,
+    return_values: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Run the CANN MsaIndexScore TopK fusion and return its block indices.
 
     Returns ``[num_index_heads, total_q, topk]`` int32 logical block IDs, already
-    ordered by the operator, plus the valid count per row when available.
+    ordered by the operator, plus the valid count or the selected FP32 scores.
     """
     from cann_ops_transformer.ops import msa_index_score
 
@@ -484,7 +492,7 @@ def _minimax_m3_index_score_topk(
         idx_q,
         index_kv_cache,
         start_loc,
-        return_choice=1,  # 1: only ``sparse_indices``; 0: the plain score
+        return_choice=2 if return_values else 1,
         topk=topk,
         block_table=block_table,
         atten_mask=causal_mask,
@@ -496,6 +504,9 @@ def _minimax_m3_index_score_topk(
         init_blocks=init_blocks,
         local_blocks=local_blocks,
     )
+    if return_values:
+        # Both CANN schemas return (indices, values); newer versions append counts.
+        return output[0], output[1]
     return _split_fused_index_score_output(output, need_counts=need_counts)
 
 
@@ -611,6 +622,98 @@ def minimax_m3_index_prefill(
         topk,
         init_blocks,
         local_blocks,
+    )
+
+
+@torch.no_grad()
+def minimax_m3_index_decode_sharded(
+    idx_q: torch.Tensor,
+    kv: torch.Tensor | tuple[torch.Tensor],
+    local_table: torch.Tensor,
+    logical_ids: torch.Tensor,
+    local_seq_lens: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    context_lens: torch.Tensor,
+    decode_query_len: int,
+    *,
+    topk: int,
+    init_blocks: int,
+    local_blocks: int,
+    before_gather: Callable[[], None] | None = None,
+    logical_ids_sorted: bool = False,
+    local_start_loc: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Score complete owner-local pages and exchange fixed-size candidates over TP."""
+    # Import after the model's toolchain probe; msa_m3 imports this module.
+    from vllm_ascend.models.minimax_m3.msa_m3 import _CANN_INDEX_SCORE_AVAILABLE
+
+    if not (init_blocks >= 0 and local_blocks >= 1 and init_blocks + local_blocks <= topk):
+        raise ValueError("Sharded Index K requires a forced current block and enough TopK slots for all forced blocks")
+    if decode_query_len <= 0 or idx_q.shape[0] != context_lens.numel() * decode_query_len:
+        raise ValueError("Sharded Index K requires uniform decode query lengths")
+    # With at most a page of queries, no compact column lies past the first
+    # query's current (forced) page. Of the K best, at most F are globally forced,
+    # so K raw candidates still cover the K-F historical slots after filtering.
+    native_topk = (
+        _CANN_INDEX_SCORE_AVAILABLE
+        and logical_ids_sorted
+        and decode_query_len <= _MSA_INDEX_BLOCK_SIZE
+        and logical_ids.is_contiguous()
+        and context_lens.is_contiguous()
+        and _can_use_index_score_topk_fusion(topk)
+    )
+    if _CANN_INDEX_SCORE_AVAILABLE and local_start_loc is None:
+        local_start_loc = torch.zeros_like(local_seq_lens)
+    if native_topk:
+        columns, values = _minimax_m3_index_score_topk(
+            idx_q,
+            kv,
+            local_table,
+            cu_seqlens_q,
+            local_seq_lens,
+            local_start_loc,
+            None,
+            topk=topk,
+            return_values=True,
+        )
+        candidates = pack_native_index_candidates(
+            columns, values, logical_ids, context_lens, decode_query_len, init_blocks, local_blocks
+        )
+    else:
+        if _CANN_INDEX_SCORE_AVAILABLE:
+            scores = _minimax_m3_index_score(
+                idx_q, kv, local_table, cu_seqlens_q, local_seq_lens, local_start_loc, None
+            )
+        else:
+            from vllm_ascend.models.minimax_m3.ops.msa_m3_triton import minimax_m3_index_score
+
+            scores = minimax_m3_index_score(
+                idx_q,
+                kv,
+                local_table,
+                cu_seqlens_q,
+                local_seq_lens,
+                local_seq_lens,
+                decode_query_len,
+                local_table.shape[1] * _MSA_INDEX_BLOCK_SIZE,
+                idx_q.shape[1],
+            )
+        candidates = local_index_candidates(
+            scores,
+            logical_ids,
+            context_lens,
+            decode_query_len,
+            topk,
+            init_blocks,
+            local_blocks,
+            logical_ids_sorted=logical_ids_sorted,
+        )
+    if before_gather is not None:
+        before_gather()
+    group = get_tp_group()
+    gathered = group.all_gather(candidates, dim=0)
+    return merge_index_candidates(
+        gathered, context_lens, decode_query_len, group.world_size, group.rank_in_group, init_blocks, local_blocks
     )
 
 
@@ -802,7 +905,26 @@ def minimax_m3_sparse_attn(
     total_kv_blocks: int = -1,
     max_kv_blocks: int = -1,
 ) -> None:
-    del prefix_lens
+    if num_kv_heads > 1:
+        key, value = _split_main_kv_cache(kv_cache)
+        if key.shape[1] == num_kv_heads:
+            # Older GBSA releases accept only token-major storage. The Triton
+            # attention reads a strided token-major view without copying cache.
+            from vllm_ascend.models.minimax_m3.ops.msa_m3_triton import minimax_m3_sparse_attn as strided_prefill
+
+            return strided_prefill(
+                q,
+                (key.transpose(1, 2), value.transpose(1, 2)),
+                topk_idx,
+                block_table,
+                cu_seqlens_q,
+                seq_lens,
+                prefix_lens,
+                max_query_len,
+                num_kv_heads,
+                sm_scale,
+                output,
+            )
     common_args = (
         q,
         kv_cache,
@@ -855,6 +977,20 @@ def minimax_m3_sparse_attn_decode(
         raise ValueError("Decode query tokens must equal request count times decode_query_len")
 
     key, value = _split_main_kv_cache(kv_cache)
+    if num_kv_heads > 1 and key.shape[1] == num_kv_heads:
+        from vllm_ascend.models.minimax_m3.ops.msa_m3_triton import minimax_m3_sparse_attn_decode as strided_decode
+
+        return strided_decode(
+            q,
+            (key.transpose(1, 2), value.transpose(1, 2)),
+            topk_idx,
+            block_table,
+            seq_lens,
+            num_kv_heads,
+            sm_scale,
+            output,
+            decode_query_len,
+        )
     # The model metadata builder prepares this immutable uniform prefix once
     # per query length, outside the per-layer attention/graph execution.
     # Keep the fallback for direct callers that do not supply model metadata.
