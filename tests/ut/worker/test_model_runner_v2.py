@@ -24,7 +24,7 @@ from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.model_runner import BatchReqState, ExecuteModelState, GPUModelRunner
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 
-from vllm_ascend.ascend_config import FinegrainedTPConfig
+from vllm_ascend.ascend_config import FinegrainedTPConfig, PivotConfig
 from vllm_ascend.ascend_forward_context import MoECommType
 from vllm_ascend.attention.attention_c8_mxfp import (
     AscendC8MXFPAttentionBackendImpl,
@@ -35,6 +35,7 @@ from vllm_ascend.attention.attention_c8_mxfp import (
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAImpl
+from vllm_ascend.attention.pivot_indexer import PivotDraftConfidence
 from vllm_ascend.model_executor.offloader import AscendPrefetchOffloader
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
@@ -1388,6 +1389,7 @@ def test_init_selects_prefetch_offloader(enforce_eager, offload_backend, use_asc
     )
     ascend_config = SimpleNamespace(
         finegrained_tp_config=FinegrainedTPConfig(),
+        pivot_config=PivotConfig(),
         dump_config_path=None,
     )
     copy_stream = object()
@@ -1458,7 +1460,9 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
         parallel_config=SimpleNamespace(enable_eplb=False, pipeline_parallel_size=2 if use_pp else 1),
         offload_config=OffloadConfig(),
     )
-    ascend_config = SimpleNamespace(eplb_config=SimpleNamespace(load_collection_phase="all"), dump_config_path=None)
+    ascend_config = SimpleNamespace(
+        eplb_config=SimpleNamespace(load_collection_phase="all"), dump_config_path=None, pivot_config=PivotConfig()
+    )
 
     # Complete the fake with the fields NPUModelRunner reads (mirrors FinegrainedTPConfig).
     ascend_config.finegrained_tp_config = FinegrainedTPConfig(
@@ -1557,7 +1561,9 @@ def test_init_spec_pp_full_graph_and_speculator(method):
         parallel_config=SimpleNamespace(enable_eplb=True, pipeline_parallel_size=2),
         offload_config=OffloadConfig(),
     )
-    ascend_config = SimpleNamespace(eplb_config=SimpleNamespace(load_collection_phase="decode"), dump_config_path=None)
+    ascend_config = SimpleNamespace(
+        eplb_config=SimpleNamespace(load_collection_phase="decode"), dump_config_path=None, pivot_config=PivotConfig()
+    )
 
     # Complete the fake with the fields NPUModelRunner reads (mirrors FinegrainedTPConfig).
     ascend_config.finegrained_tp_config = FinegrainedTPConfig(
@@ -1630,6 +1636,55 @@ def test_sample_tokens_leaves_draft_broadcast_to_upstream():
     with patch.object(GPUModelRunner, "sample_tokens", return_value="out"):
         assert runner.sample_tokens("g") == "out"
     runner.pp_handler.broadcast_drafts.assert_not_called()
+
+
+@pytest.mark.parametrize("last_stage", [False, True])
+def test_pivot_confidence_relay_uses_the_draft_source(last_stage):
+    runner = _make_runner()
+    runner.is_last_pp_rank = last_stage
+    runner.pp_handler = SimpleNamespace(broadcast_stream=Mock(), broadcast_group=object(), last_rank=2)
+    confidence = PivotDraftConfidence(4, 4, torch.device("cpu"))
+    runner.pivot_draft_confidence = confidence
+    slots = torch.tensor([3, 1])
+    batch = SimpleNamespace(num_reqs=2, req_ids=["a", "b"], idx_mapping=slots, idx_mapping_np=slots.numpy())
+    runner.pcp_manager = SimpleNamespace(global_batch=batch)
+    runner.execute_model_state = SimpleNamespace(input_batch=object(), num_spec_tokens_to_schedule=3)
+    pcp_source = torch.tensor([[1.0, 0.1, 0.2, 0.3], [1.0, 0.4, 0.5, 0.6]])
+    calls = []
+
+    def run_sample(*args):
+        if last_stage:
+            confidence.publish(torch.full((2, 3), 0.9))
+        return "out"
+
+    def broadcast_pcp(payload, src):
+        calls.append("pcp")
+        assert src == 0
+        payload.copy_(pcp_source)
+
+    def broadcast_pp(payload, src, group):
+        calls.append("pp")
+        assert src == runner.pp_handler.last_rank
+        assert group is runner.pp_handler.broadcast_group
+        if last_stage:
+            torch.testing.assert_close(payload, pcp_source)
+        payload.copy_(pcp_source)
+
+    with (
+        patch.object(GPUModelRunner, "sample_tokens", side_effect=run_sample),
+        patch("vllm_ascend.worker.v2.model_runner.lmhead_tp_enable", return_value=False),
+        patch("vllm_ascend.worker.v2.model_runner.d2h_record_source_ready"),
+        patch(
+            "vllm_ascend.worker.v2.model_runner.get_pcp_group", return_value=SimpleNamespace(broadcast=broadcast_pcp)
+        ),
+        patch.object(torch.npu, "current_stream", return_value=Mock()),
+        patch.object(torch.npu, "stream", return_value=nullcontext()),
+        patch.object(torch.distributed, "broadcast", side_effect=broadcast_pp),
+    ):
+        assert runner.sample_tokens(None) == "out"
+    assert calls == (["pcp", "pp"] if last_stage else ["pp"])
+    torch.testing.assert_close(confidence.pending[slots], pcp_source)
+    assert confidence.pending_requests == {3: "a", 1: "b"}
 
 
 @pytest.mark.parametrize("a5", [False, True])

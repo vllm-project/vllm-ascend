@@ -30,7 +30,7 @@ from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.utils import CpuGpuBuffer
 from vllm.v1.worker.utils import select_common_block_size
 
-from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.ascend_config import PivotConfig, get_ascend_config
 from vllm_ascend.attention.context_parallel.common_cp import (
     build_pcp_ordered_slot_mapping,
     get_cp_max_num_reqs,
@@ -47,6 +47,12 @@ from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
     get_sfa_pcp_global_metadata,
 )
 from vllm_ascend.attention.context_parallel.sharded_indexer import use_local_topk_output
+from vllm_ascend.attention.pivot_indexer import (
+    PivotDraftConfidence,
+    build_prefill_geometry,
+    get_pivot_draft_confidence,
+    pivot_topk_selector,
+)
 from vllm_ascend.attention.utils import (
     KVCacheRuntimeShapes,
     RuntimeComponentShape,
@@ -230,6 +236,12 @@ class AscendSFAIndexerMetadata:
     # The PCP cache-write gather splits the local prefill region on this
     # independently computed decode-token count.
     num_decode_tokens: int = 0
+    # PIVOT geometry for the decode requests and prefill tail.
+    num_decodes: int = 0
+    pivot_decode_g: int | None = None
+    pivot_prefill: Any | None = None
+    pivot_config: PivotConfig | None = None
+    pivot_draft_confidence: PivotDraftConfidence | None = None
     # Resolved by the builder; execution must not infer layout from tensor sizes.
     uses_pcp_sharded_layout: bool = False
     # Optional selection supplied by the owning attention implementation.
@@ -1348,6 +1360,10 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         device: torch.device,
     ):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        self.pivot_config = get_ascend_config().pivot_config
+        self.pivot_draft_confidence = (
+            get_pivot_draft_confidence(vllm_config) if self.pivot_config.use_draft_confidence else None
+        )
         # Match the logical block size selected for BlockTable.
         self.kernel_block_size = select_common_block_size(kv_cache_spec.block_size, [AscendSFAIndexerBackend])
         self.use_rope = getattr(vllm_config.model_config.hf_text_config, "index_rope_dim", None) != 0
@@ -1931,9 +1947,19 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             )
 
         num_decode_tokens = 0
-        if is_pcp_sharded or self.use_dcp:
-            # PCP's gather and native DCP's fused store need the decode boundary.
-            _, _, num_decode_tokens, _ = split_decodes_and_prefills(
+        num_decodes = 0
+        pivot_decode_g = None
+        pivot_prefill = None
+        pivot_enabled = (
+            self.pivot_config.enabled
+            and not self.use_sharded_dcp
+            and kv_gather_block_ids is None
+            and not is_pcp_sharded
+        )
+        if is_pcp_sharded or self.use_dcp or pivot_enabled:
+            # PCP's gather and native DCP's fused store need the decode boundary;
+            # PIVOT additionally needs the request-level split for its geometry.
+            num_decodes, _, num_decode_tokens, _ = split_decodes_and_prefills(
                 common_attn_metadata,
                 decode_threshold=self.decode_threshold,
                 treat_short_extends_as_decodes=(
@@ -1941,6 +1967,19 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
                     and is_pd_decode_recompute_scheduler_enabled(self.vllm_config)
                 ),
             )
+
+        if pivot_enabled:
+            # All layers share this geometry. Decode groups follow the MTP threshold.
+            if self.pivot_config.enable_decode and num_decodes > 0:
+                pivot_decode_g = self.decode_threshold
+            if self.pivot_config.prefill_group_size > 0 and common_attn_metadata.num_actual_tokens > num_decode_tokens:
+                pivot_prefill = build_prefill_geometry(
+                    cum_query_lens,
+                    seq_lens,
+                    block_table,
+                    num_decode_tokens,
+                    group_size=self.pivot_config.prefill_group_size,
+                )
 
         metadata = AscendSFAIndexerMetadata(
             num_actual_tokens=common_attn_metadata.num_actual_tokens,
@@ -1962,6 +2001,12 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             actual_seq_lengths_query=actual_seq_lengths_query,
             actual_seq_lengths_key=actual_seq_lengths_key,
             num_decode_tokens=num_decode_tokens,
+            num_decodes=num_decodes,
+            pivot_decode_g=pivot_decode_g,
+            pivot_prefill=pivot_prefill,
+            pivot_config=self.pivot_config if pivot_enabled else None,
+            pivot_draft_confidence=self.pivot_draft_confidence if pivot_enabled else None,
+            topk_selector=pivot_topk_selector if pivot_enabled else None,
             uses_pcp_sharded_layout=is_pcp_sharded,
             local_visible_lengths=local_visible,
             qli_dcp_args=qli_dcp_args,
@@ -2021,4 +2066,8 @@ class AscendHiSparseIndexerMetadataBuilder(AscendSFAIndexerMetadataBuilder):
         slots.copy_(torch.where(logical >= 0, physical, -1))
         metadata.block_table = table
         metadata.slot_mapping = slots
+        if metadata.pivot_prefill is not None:
+            # Prefill stores separate block tables for requests and groups.
+            metadata.pivot_prefill.request_block_table.mul_(stride)
+            metadata.pivot_prefill.group_bt.mul_(stride)
         return metadata

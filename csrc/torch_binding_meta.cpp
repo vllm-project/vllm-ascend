@@ -1760,6 +1760,64 @@ void npu_indexer_region_score_ids_out_meta(
     }
 }
 
+std::tuple<at::Tensor, at::Tensor> npu_indexer_coarse_screen_meta(
+    const at::Tensor& q_bar, const at::Tensor& w_bar, const at::Tensor& key,
+    const c10::optional<at::Tensor>& actual_seq_lengths_query,
+    const c10::optional<at::Tensor>& actual_seq_lengths_key,
+    const at::Tensor& block_table, int64_t coarse_count, int64_t has_window,
+    int64_t group_size, int64_t proxy_mode, bool is_modify_localwindow)
+{
+    TORCH_CHECK(actual_seq_lengths_query.has_value(), "actual_seq_lengths_query is required.");
+    TORCH_CHECK(actual_seq_lengths_key.has_value(), "actual_seq_lengths_key is required.");
+    TORCH_CHECK(coarse_count == 2048 || coarse_count == 4096, "coarse_count must be 2048 or 4096.");
+    TORCH_CHECK(has_window == 1, "has_window must be 1.");
+    TORCH_CHECK(group_size > 0 && group_size <= 16, "group_size must be in [1, 16].");
+    TORCH_CHECK(proxy_mode == 0 || proxy_mode == 1, "proxy_mode must be 0 or 1.");
+    TORCH_CHECK(!is_modify_localwindow || proxy_mode == 1,
+                "is_modify_localwindow requires raw queries (proxy_mode=1).");
+    const auto rows = is_modify_localwindow ? q_bar.sym_size(0) : actual_seq_lengths_query->sym_size(0);
+    const auto options = q_bar.options().dtype(at::kInt);
+    return {at::empty_symint({rows, c10::SymInt(coarse_count)}, options), at::empty_symint({rows}, options)};
+}
+
+at::Tensor npu_indexer_refine_meta(
+    const at::Tensor &query, const at::Tensor &key, const at::Tensor &weights,
+    const at::Tensor &candidates, const at::Tensor &sequence_lengths,
+    const c10::optional<at::Tensor> &actual_seq_lengths_query,
+    const c10::optional<at::Tensor> &actual_seq_lengths_key,
+    const c10::optional<at::Tensor> &block_table, c10::string_view layout_query,
+    c10::string_view layout_key, int64_t sparse_count, int64_t window_size)
+{
+    TORCH_CHECK(sequence_lengths.scalar_type() == at::kInt && sequence_lengths.dim() == 1 &&
+                sequence_lengths.size(0) == candidates.size(0),
+                "sequence_lengths must be an int32 vector with one value per candidate row.");
+    TORCH_CHECK(window_size >= 1 && window_size <= 16, "window_size must be in [1, 16].");
+
+    // npu tensor max size
+    constexpr int64_t SIZE = 8;
+    constexpr int64_t DIM_0 = 0;
+    constexpr int64_t DIM_2 = 2;
+
+    TORCH_CHECK(query.numel() > 0, "Query is empty.");
+    TORCH_CHECK(key.numel() > 0, "Key is empty.");
+    TORCH_CHECK(weights.numel() > 0, "Weights is empty.");
+    TORCH_CHECK(candidates.numel() > 0, "Candidates is empty.");
+    for (size_t i = 0; i < query.sizes().size(); i++) {
+        TORCH_CHECK(query.size(i) > 0, "All values within query's shape should be greater "
+                                       "than 0, but shape[", i, "] is ", query.size(i));
+    }
+    TORCH_CHECK(sparse_count > 0, "sparse count should be greater than 0, but now is ", sparse_count);
+    // refine 固定 TND query + PA_BSND key: out [T, key.shape[2](恒1), refineCount]
+    std::string query_layout_str = std::string(layout_query);
+    std::string key_layout_str = std::string(layout_key);
+    TORCH_CHECK(query_layout_str == "TND",
+                "layout_query only supported TND for refine, but got ", query_layout_str);
+    TORCH_CHECK(key_layout_str == "PA_BSND",
+                "layout_key only supported PA_BSND for refine, but got ", key_layout_str);
+    at::SmallVector<int64_t, SIZE> output_size = {query.size(DIM_0), key.size(DIM_2), sparse_count};
+    return at::empty(output_size, query.options().dtype(at::kInt));
+}
+
 } // namespace meta
 } // namespace vllm_ascend
 
@@ -1784,6 +1842,8 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
 // Pybind on other platform
 namespace {
 TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
+    ops.impl("npu_indexer_coarse_screen", &vllm_ascend::meta::npu_indexer_coarse_screen_meta);
+    ops.impl("npu_indexer_refine", &vllm_ascend::meta::npu_indexer_refine_meta);
     ops.impl("get_physical_device_id", &vllm_ascend::meta::get_physical_device_id_meta);
     //Gemma rmsnorm meta implementation
     ops.impl("npu_gemma_rms_norm", &vllm_ascend::meta::npu_gemma_rms_norm_meta);

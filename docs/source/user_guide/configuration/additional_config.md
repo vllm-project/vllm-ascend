@@ -74,6 +74,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `rejection_sampler_config`          | dict | `{}`    | Configures entropy verification for speculative decoding. |
 | `multistream_dsv4_dsa_overlap`      | bool | `True`  | Whether to enable DSA multi-stream overlap for DeepSeek V4. For PCP batches with global prefill, this option controls overlap of local Q projection with global cache preparation on nonempty query shards. Set it to `false` to run these operations serially.  |
 | `rl_config`                        | dict | `{}`    | One-click RL mode configuration. See <a href="#rl_config">rl_config</a> for all fields, the two deployment modes, usage examples, and the migration guide. |
+| `pivot_config`                     | dict | `{}`    | Opt-in PIVOT query-group indexing for BF16 sparse attention on Ascend 910B and 910C. See <a href="#pivot_config">pivot_config</a>. |
 | `combine_quant_mode`                | int  | `0`     | Controls communication quantization for the MC2 combine operation. The default (`0`) lets the runtime select the mode. Set `2`, `3`, or `4` to override the `comm_quant_mode` argument to `torch_npu.npu_moe_distribute_combine_v2`. |
 | `expert_offload_config` | dict | `{}` | Single-device MoE expert offload and optional lossy DSpark expert-pool routing. See <a href="#expert_offload_config">expert_offload_config</a>. |
 | `npu_op_timeout_seconds`            | int  | `60`    | NPU operator execution timeout in seconds. Must be at least `1`. Derives `HCCL_EXEC_TIMEOUT=T` and `HCCL_EVENT_TIMEOUT=T+1`; only applies with `--enable-fault-tolerance`. See the [HCCL_EVENT_TIMEOUT reference](https://www.hiascend.com/document/detail/zh/Pytorch/latest/apiref/ENV/docs/zh/api/environment_variable/collective_communication/HCCL_EVENT_TIMEOUT.md). |
@@ -350,6 +351,19 @@ llm = LLM(
 | `--attention-backend FLASH_ATTN` for FA3 consistency mode | `"rl_config": {"enabled": true, "enable_training_consistency": true}` |
 | top-level `"weight_nz_mode": 0` for RL | `"rl_config": {"enabled": true}` |
 | top-level `"enable_sleep_mode_extra_cleanup": true` | `"rl_config": {"enabled": true, "sleep_mode_extra_cleanup": true}` |
+
+<span id="pivot_config"></span>**pivot_config**
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `enabled` | bool | `false` | Enable PIVOT for eligible batches. |
+| `mode` | str | `"refine"` | Use `"reuse"` for shared Top-2048, `"refine"` for per-query reranking of 4,096 candidates, or `"mtp_weighted_reuse"` for Reuse with a confidence-weighted decode query. |
+| `enable_decode` | bool | `true` | Enable PIVOT for eligible grouped decode batches. |
+| `prefill_group_size` | int | `0` | Number of consecutive queries per prefill group. A value of 0 disables grouped prefill. Refine uses groups of 2–16, and Reuse uses groups of 1–16. |
+
+For example, pass `--additional-config '{"pivot_config":{"enabled":true,"mode":"refine","prefill_group_size":4}}'`.
+
+`mtp_weighted_reuse` requires DSpark with a trained, enabled confidence head. In each matching full-width verification group, the anchor has weight 1 and each draft query has its predicted acceptance probability as weight. Reuse takes the normalized weighted mean. PCP replicates the confidence from the draft-token source, and PP relays it from the last stage. Prefill and decode steps without matching confidence use ordinary Reuse. Layouts that require the native indexer, including PCP-sharded batches, keep that fallback.
 
 ### Example
 
