@@ -32,7 +32,7 @@ def _topk(scores, valid, output, *, sorted_index=False):
 
 
 def _make_candidates(scores, visible, candidates, block_size):
-    import candidate_blocks
+    from vllm_ascend.third_party import deepinfer_candidate_blocks as candidate_blocks
 
     rows, width = scores.shape
     blocks = (width + block_size - 1) // block_size
@@ -48,10 +48,10 @@ def _make_candidates(scores, visible, candidates, block_size):
 
 
 def _sparse_select(view, query, scale, weights, candidates, plan, block_size, output, lengths):
+    from vllm_ascend.third_party import deepinfer_candidate_blocks as candidate_blocks
     from vllm_ascend.third_party.deepgemm import load_deepgemm
 
     deep_gemm = load_deepgemm()
-    import candidate_blocks
 
     visible, owners, pages, compact, schedule = plan
     packed_scale = scale.view(torch.int16).view(-1, 2)

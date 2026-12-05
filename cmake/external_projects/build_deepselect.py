@@ -34,20 +34,14 @@ def build(source: Path, output: Path) -> None:
         work = Path(work)
         checkout = work / "source"
         shutil.copytree(source, checkout, ignore=shutil.ignore_patterns(".git", "build", "*.egg-info"))
+        patch = Path(__file__).with_name("deepselect_host_compat.patch").resolve()
+        subprocess.run(["git", "apply", str(patch)], cwd=checkout, check=True)
         wheelhouse = work / "wheels"
+        # This DeepSelect revision timestamps its version on every setup.py run.
+        # Build the wheel in one invocation so its filename and metadata agree.
         subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "pip",
-                "wheel",
-                "--no-build-isolation",
-                "--no-deps",
-                "--no-index",
-                "--wheel-dir",
-                str(wheelhouse),
-                str(checkout),
-            ],
+            [sys.executable, "setup.py", "bdist_wheel", "--dist-dir", str(wheelhouse)],
+            cwd=checkout,
             env=env,
             check=True,
         )

@@ -1,0 +1,26 @@
+diff --git a/csrc/api.cpp b/csrc/api.cpp
+--- a/csrc/api.cpp
++++ b/csrc/api.cpp
+@@ -1,2 +1,8 @@
++// Some Ascend device builds undefine concepts in the compiler environment.
++// Keep the C++20 libstdc++ declarations available in this host-only file.
++#if defined(DEEP_SELECT_IS_BUILD_ON_ASCEND) && !defined(__cpp_concepts)
++#define __cpp_concepts 201907L
++#endif
++
+ #include <cstdlib>
+ #include <limits>
+@@ -98,10 +104,9 @@
+         int64_t cur_stride = tensor.stride(0);
+         uint64_t itemsize = tensor.dtype().itemsize();
+         TORCH_CHECK(cur_stride * itemsize % alignment_requirement_bytes == 0,
+-            std::format("{}.stride(0) (currently {} numbers) must be a multiple of {} Bytes ({} numbers)",
+-                tensor_name, cur_stride,
+-                alignment_requirement_bytes, alignment_requirement_bytes / itemsize
+-            )
++            tensor_name, ".stride(0) (currently ", cur_stride,
++            " numbers) must be a multiple of ", alignment_requirement_bytes,
++            " Bytes (", alignment_requirement_bytes / itemsize, " numbers)"
+         );
+     };
+     check_dim0_stride("input", input, INPUT_STRIDE_ALIGNMENT_REQUIREMENT);

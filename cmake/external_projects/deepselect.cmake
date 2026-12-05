@@ -22,6 +22,7 @@ add_custom_command(
           "${PYTHON_EXECUTABLE}" "${_ds_builder}" "${deepselect_SOURCE_DIR}" "${_ds_build}"
   COMMAND "${CMAKE_COMMAND}" -E touch "${_ds_build}/.built"
   DEPENDS "${_ds_builder}" "${CMAKE_CURRENT_LIST_FILE}"
+          "${CMAKE_CURRENT_LIST_DIR}/deepselect_host_compat.patch"
           "${deepselect_SOURCE_DIR}/setup.py" "${deepselect_SOURCE_DIR}/LICENSE" ${_ds_inputs}
   COMMENT "Building the DeepSelect Ascend wheel"
   VERBATIM)

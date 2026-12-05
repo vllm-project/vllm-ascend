@@ -18,13 +18,16 @@ def test_build_stages_ascend_wheel_without_installing_it(tmp_path, monkeypatch):
     source.mkdir()
     (source / "LICENSE").write_text("license", encoding="utf-8")
 
-    def fake_build(command, *, env, check):
-        assert command[1:4] == ["-m", "pip", "wheel"]
-        assert "--no-build-isolation" in command and "--no-deps" in command
-        assert env["DEEP_SELECT_BUILD_TARGET_PLATFORM"] == "ASCEND"
-        assert Path(command[-1]) != source
+    def fake_build(command, *, cwd, check, env=None):
+        assert cwd != source
+        assert (cwd / "LICENSE").is_file()
         assert check
-        wheelhouse = Path(command[command.index("--wheel-dir") + 1])
+        if command[:2] == ["git", "apply"]:
+            assert Path(command[2]).name == "deepselect_host_compat.patch"
+            return
+        assert command[1:4] == ["setup.py", "bdist_wheel", "--dist-dir"]
+        assert env["DEEP_SELECT_BUILD_TARGET_PLATFORM"] == "ASCEND"
+        wheelhouse = Path(command[-1])
         wheelhouse.mkdir()
         with ZipFile(wheelhouse / "deep_select-1.0-cp312-cp312-linux_aarch64.whl", "w") as wheel:
             for filename in ("__init__.py", "__version__.py", "interface.py", "deep_select_npu.cpython-312.so"):
