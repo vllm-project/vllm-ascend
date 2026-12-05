@@ -43,7 +43,7 @@ presets:
     label: "Measured config - single-node TP2 + EP (MTP, BF16)"
     hardware: ascend_910b
     strategy: single_node_tp
-    variants: [default]
+    variants: [bf16]
     select:
       frontend: python
       features:
@@ -99,7 +99,7 @@ variants:
         docker_shm_size: "128g"
         install:
           pip: false
-  default:
+  bf16:
     # BF16 (unquantized) lane - measured on the same A2 deployment as ascend_w4a8
     # (same parameter set). No supported_hardware restriction: universal weights are
     # selectable on every hardware; the measured overrides are scoped to ascend_910b
