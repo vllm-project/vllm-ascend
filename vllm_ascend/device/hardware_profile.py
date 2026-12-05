@@ -355,9 +355,6 @@ class HardwareProfile:
     # First row count where the integrated Qwen4Exp HC gate-mix wrapper is
     # faster than the one-row kernel on this hardware family.
     qwen4exp_hc_gate_mix_row_block_min_rows: int = 2048
-    # Maximum value-dimension tile for the Triton GDN RecoverSSM commit kernel.
-    # A3 caps this at 32 to avoid CANN 9.3 vector-UB synchronization stalls at BV>=64.
-    gdn_recoverssm_commit_value_tile: int = 64
     # TileLang GDN RecoverSSM kernel family (A3 AscendC vs A5 SIMT/Cube).
     gdn_recoverssm_tilelang_family: GDNRecoverSSMTileLangFamily = GDNRecoverSSMTileLangFamily.NONE
 
@@ -468,7 +465,6 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
         ),
         AscendDeviceType.A3: HardwareProfile(
             _device_type=AscendDeviceType.A3,
-            gdn_recoverssm_commit_value_tile=32,
             gdn_recoverssm_tilelang_family=GDNRecoverSSMTileLangFamily.A3,
             flash_attn_npu_3_models=frozenset({FlashAttentionNpu3Model.MINIMAX, FlashAttentionNpu3Model.QWEN}),
             attention_backend_family=AttentionBackendFamily.STANDARD,
