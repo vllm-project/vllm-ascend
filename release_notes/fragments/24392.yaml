@@ -1,0 +1,7 @@
+pr: 24392
+entries:
+  - category: bugfix
+    text: >-
+      Fixed incorrect MLA outputs on static W8A8 quantized checkpoints with
+      quant_bias (such as QuaRot) by falling back from the PROLOG_V3 writer to
+      the legacy path.

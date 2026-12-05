@@ -2071,6 +2071,12 @@ class AscendMLAImpl(MLAAttentionImpl):
         q_quant_type = type(self._get_context_prolog_quant_method(self.q_proj))
         if fused_quant_type != q_quant_type:
             return False
+        if fused_quant_type is AscendW8A8LinearMethod and any(
+            getattr(proj, "quant_bias", None) is not None for proj in (self.fused_qkv_a_proj, self.q_proj)
+        ):
+            # Static W8A8 checkpoints (e.g. QuaRot) store per-channel quant_bias
+            # / input_offset compensation; PROLOG_V3 uses dynamic quant without bias.
+            return False
         return fused_quant_type in (
             type(None),
             AscendW8A8LinearMethod,
