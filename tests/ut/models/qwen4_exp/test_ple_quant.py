@@ -14,6 +14,7 @@ from vllm.models.qwen4_exp.common.ngram_embedding import (
 
 from vllm_ascend.models.qwen4_exp.ple_quant import (
     AscendPLEQuantizedEmbeddingMethod,
+    AscendPLEResidentFp8EmbeddingMethod,
     load_ple_quantized_weights,
     modelslim_ple_method,
     patch_modelslim_ple,
@@ -77,6 +78,17 @@ def test_e8m0_extremes_and_no_double_scaling():
     torch.testing.assert_close(
         layer.embedding_method.dequantize(layer, result, torch.bfloat16), expected, equal_nan=True
     )
+
+
+@pytest.mark.parametrize("shape", [(0,), (1,), (2, 3)])
+def test_resident_fp8_preserves_e4m3_values_and_the_global_scale(shape):
+    method = AscendPLEResidentFp8EmbeddingMethod()
+    codes = torch.arange(256, dtype=torch.int16).to(torch.uint8).reshape(4, 64)
+    layer = SimpleNamespace(weight=codes.view(torch.float8_e4m3fn), weight_scale=torch.tensor([0.75]))
+    ids = torch.arange(torch.Size(shape).numel(), dtype=torch.int32).reshape(shape).remainder(4)
+    result = method.dequantize(layer, method.embedding(layer, ids), torch.bfloat16)
+    expected = layer.weight.float()[ids].bfloat16() * layer.weight_scale.bfloat16()
+    torch.testing.assert_close(result, expected, rtol=0, atol=0, equal_nan=True)
 
 
 @pytest.mark.parametrize("mxfp8", [False, True])
@@ -180,6 +192,7 @@ def test_patch_is_idempotent_and_preserves_other_quantization():
     assert ple_layer.Qwen4ExpPLEPinnedHostEmbedding is host
     assert host is Qwen4ExpPLEPinnedHostEmbedding
     assert isinstance(selector(None, "other"), Qwen4ExpPLEUnquantizedEmbeddingMethod)
+    assert isinstance(selector(None, "ple", "float8_e4m3fn"), AscendPLEResidentFp8EmbeddingMethod)
     config = AscendModelSlimConfig({"ple.shard_0.quant_type": "INT8_SYM"})
     assert not selector(config, "ple").mxfp8
     layer = SimpleNamespace(ngram_embedding=SimpleNamespace(embedding_method=Qwen4ExpPLEUnquantizedEmbeddingMethod()))
