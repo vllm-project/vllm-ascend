@@ -364,6 +364,7 @@ class ScopeTest(unittest.TestCase):
             executor = NS(
                 _enable_moe_super_kernel_scopes=True,
                 multistream_overlap=overlap,
+                _megamoe_shared_weights_disposed=False,
                 parallel_mode=lambda mode=mode: mode,
                 _finish_shared_mlp=lambda *args: "output",
                 wait_for_output=lambda: None,
