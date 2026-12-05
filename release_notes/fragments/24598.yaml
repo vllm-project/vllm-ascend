@@ -1,0 +1,7 @@
+pr: 24598
+entries:
+  - category: performance
+    text: >-
+      DeepSeek V4.1 Flash on Ascend 950 can combine its target query and sliding-window KV projections during
+      Decode, and combine the C2 score and KV projections. Enable the two optimizations independently with
+      `enable_deepgemm_qkv_projection` and `enable_deepgemm_c2_projection`.

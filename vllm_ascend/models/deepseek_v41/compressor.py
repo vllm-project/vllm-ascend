@@ -20,6 +20,13 @@ class DeepseekV41Compressor(nn.Module):
     def __init__(self, config, ratio, vllm_config=None, prefix="compressor"):
         super().__init__()
         self.ratio = ratio
+        self.use_packed_c2 = False
+        self.c2_projection_rows: tuple[int, ...] = ()
+        self.register_buffer("c2_projection_weight", None, persistent=False)
+        if vllm_config is not None and ratio == 2 and config.head_dim == 512 and config.hidden_size == 5120:
+            from vllm_ascend.ascend_config import get_ascend_config
+
+            self.use_packed_c2 = uses_a5_packed_cache() and get_ascend_config().enable_deepgemm_c2_projection
         self.width = config.head_dim
         dim = config.hidden_size
         self.wkv = nn.Linear(dim, self.width, bias=False, dtype=torch.float32 if ratio == 2 else torch.bfloat16)
@@ -55,6 +62,29 @@ class DeepseekV41Compressor(nn.Module):
         from vllm_ascend.ops.triton.compressor.compressor_triton import _cube_core_num
 
         self._ring_num_cores = _cube_core_num()
+        if self.use_packed_c2 and self._ring_num_cores == 32:
+            from vllm_ascend.models.deepseek_v41.input_projections import warmup_c2_projection
+
+            self.c2_projection_rows = warmup_c2_projection(device, max_tokens)
+            if self.c2_projection_rows:
+                self.refresh_c2_projection_weight()
+
+    def refresh_c2_projection_weight(self):
+        if not self.c2_projection_rows:
+            return
+        with torch.no_grad():
+            if self.c2_projection_weight is None:
+                self.c2_projection_weight = self.wkv.weight.new_empty(
+                    (2 * self.width, self.wkv.in_features), dtype=torch.bfloat16
+                )
+            self.c2_projection_weight[: self.width].copy_(self.wgate.weight)
+            self.c2_projection_weight[self.width :].copy_(self.wkv.weight)
+
+    def project_c2(self, hidden_states):
+        from vllm_ascend.models.deepseek_v41.input_projections import c2_project
+
+        score, kv = c2_project(hidden_states, self.c2_projection_weight).split(self.width, dim=-1)
+        return kv, score
 
     def pool_projected(self, kv, scores, metadata, *, prev_rows, prev_row_indices):
         from vllm_ascend.ops.triton.compressor.compressor_triton import compressor_from_projected
