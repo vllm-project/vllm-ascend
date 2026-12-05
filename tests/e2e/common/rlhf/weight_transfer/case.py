@@ -50,6 +50,8 @@ class WeightUpdateModelCase:
     expert_intermediate_size: int | None = None
     trust_remote_code: bool = True
     extra_server_args: tuple[str, ...] = ()
+    # None preserves the existing single-file startup checkpoint.
+    checkpoint_shard_size_bytes: int | None = None
     prompts: tuple[str | tuple[int, ...], ...] = (
         "The capital of France is",
         "Explain why the sky is blue in one sentence:",
@@ -109,6 +111,66 @@ QWEN35_CASE = WeightUpdateModelCase(
 
 
 QWEN_CASES = (QWEN35_CASE,)
+
+
+def _qwen38_weight_source(case: WeightUpdateModelCase, device: torch.device) -> WeightSource:
+    """Payload source for Qwen3.8-Flash-Next with initialized PLE hash buffers."""
+    # Imported lazily: ``weight_source`` imports this module.
+    from tests.e2e.common.rlhf.weight_transfer.weight_source import Qwen38WeightSource
+
+    return Qwen38WeightSource(case, device)
+
+
+# Keep Qwen3.8-Flash-Next separate from ``QWEN_CASES``: it currently exercises
+# unpacked TP2 IPC only and is not part of the HCCL / direct-reload Qwen matrix.
+QWEN38_CASE = WeightUpdateModelCase(
+    id="qwen3.8-flash-next-4layers-small-ple-mrope-head128",
+    model="Qwen/Qwen3.8-Flash-Next",
+    hf_overrides={
+        "architectures": ["Qwen4ExpForConditionalGeneration"],
+        "language_model_only": False,
+        "text_config": {
+            "num_hidden_layers": 4,
+            # Overrides run after config normalization; use the runtime QSA name.
+            "layer_types": ["linear_attention"] * 3 + ["indexed_attention"],
+            "ple_layer_ids": [2],
+            "ngram_vocab_size_base": 4096,
+            "head_dim": 128,
+            "partial_rotary_factor": 0.5,
+            "rope_parameters": {
+                "rope_type": "default",
+                "rope_theta": 10000000,
+                "mrope_interleaved": True,
+                "mrope_section": [11, 11, 10],
+                "partial_rotary_factor": 0.5,
+            },
+            "mtp_num_hidden_layers": 0,
+            "mtp": {
+                "hybrid": True,
+                "layer_types": [],
+                "mtp_use_hidden_state_from_layer": None,
+                "num_hidden_layers": 0,
+                "rope_theta": 10000000,
+            },
+        },
+    },
+    # Enumerate the text model on meta while retaining the conditional-generation
+    # architecture/MRoPE in both inference servers.
+    meta_config_attribute="text_config",
+    checkpoint_model_prefix="model.language_model.",
+    checkpoint_shard_size_bytes=2 * 2**30,
+    weight_source_factory=_qwen38_weight_source,
+    extra_server_args=(
+        "--max-num-seqs",
+        "4",
+        "--limit-mm-per-prompt",
+        '{"image":0,"video":0}',
+        "--engram-config",
+        '{"cpu_offload":false}',
+        "--kv-cache-memory-bytes",
+        str(4 * 2**30),
+    ),
+)
 
 DEEPSEEK_V4_CASE = WeightUpdateModelCase(
     id="deepseek-v4-flash-bf16",
@@ -486,4 +548,15 @@ def pytest_qwen_reload_cases(backend: str) -> list[Any]:
         case, packed = parameter.values
         for mode in ("layerwise",) if packed else ("layerwise", "direct"):
             cases.append(pytest.param(case, packed, mode, marks=parameter.marks, id=f"{parameter.id}-{mode}"))
+    return cases
+
+
+def pytest_qwen38_flash_reload_cases(backend: str) -> list[Any]:
+    """Exercise layerwise unpacked reload for Qwen3.8-Flash-Next."""
+    import pytest
+
+    cases = []
+    for parameter in pytest_model_cases(backend, model_cases=(QWEN38_CASE,)):
+        case, packed = parameter.values
+        cases.append(pytest.param(case, packed, "layerwise", marks=parameter.marks, id=f"{parameter.id}-layerwise"))
     return cases

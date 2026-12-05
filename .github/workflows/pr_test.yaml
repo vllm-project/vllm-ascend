@@ -279,6 +279,7 @@ jobs:
               - '!**/*.md'
               # Comment-only patch catalog; editing it does not affect runtime code.
               - '!vllm_ascend/patch/__init__.py'
+              - '!tools/collect_contributors.py'
               # CI pipeline files: a PR that touches the test selection or
               # execution pipeline itself selects the full suite, with or
               # without a run-enabling label, because the precise-selection

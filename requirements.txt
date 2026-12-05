@@ -26,6 +26,7 @@ compressed_tensors>=0.11.0
 # Required for disaggregated prefill
 msgpack
 quart
+mindie-motor-coord==3.3.0.dev20261201
 
 # Required for N-gram speculative decoding
 numba

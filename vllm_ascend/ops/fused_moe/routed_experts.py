@@ -18,7 +18,7 @@ from collections.abc import Iterable
 
 import torch
 import torch_npu
-from vllm.config import get_current_vllm_config
+from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.distributed.utils import is_weak_contiguous
 from vllm.forward_context import get_forward_context
 from vllm.logger import logger
@@ -48,7 +48,12 @@ from vllm_ascend.ops.fused_moe.router.fused_topk_router import AscendFusedTopKRo
 from vllm_ascend.ops.fused_moe.router.grouped_topk_router import AscendGroupedTopKRouter
 from vllm_ascend.quantization.nz import NzCastSpec
 from vllm_ascend.quantization.quant_type import QuantType
-from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, _should_trans_nz, maybe_trans_nz
+from vllm_ascend.utils import (
+    ACL_FORMAT_FRACTAL_NZ,
+    _should_trans_nz,
+    maybe_trans_nz,
+    transpose_expert_weight_last_two_dims,
+)
 
 
 class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
@@ -108,7 +113,7 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
         # reuse storage in the same place that chooses the expert weight format.
         for name in ("w13_weight", "w2_weight"):
             weight = getattr(layer, name)
-            transposed = self._maybe_pad_weight(weight.data).transpose(1, 2).contiguous()
+            transposed = transpose_expert_weight_last_two_dims(self._maybe_pad_weight(weight.data))
             if weight.shape != transposed.shape and (enable_fused_mc2 or _should_trans_nz(transposed)):
                 # NZ packing reads the NPU storage's base shape. Reusing the
                 # pre-transpose storage here would pack a rectangular matrix
@@ -568,12 +573,16 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         if not self.needs_moe_comm_fallback(comm_type):
             return comm_type
         # MRV2 can enter the draft with the target's FUSED_MC2 context.
+        vllm_config = self._vllm_config or get_current_vllm_config_or_none()
+        if vllm_config is None:
+            # Ordinary AllGather can run without the configuration used to size MC2.
+            return MoECommType.ALLGATHER
         num_tokens = _EXTRA_CTX.max_tokens_across_dp
         if num_tokens is None:
             num_tokens = _EXTRA_CTX.num_tokens
         return select_moe_comm_method(
             num_tokens,
-            self._vllm_config,
+            vllm_config,
             is_draft_model=True,
             draft_moe_quant_type=self.quant_type,
         )

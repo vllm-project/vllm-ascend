@@ -14,7 +14,7 @@ from vllm.model_executor.layers.quantization.base_config import QuantizationConf
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     UnquantizedEmbeddingMethod,
 )
-from vllm.model_executor.models.qwen2 import Qwen2MLP
+from vllm.model_executor.models.qwen3 import Qwen3MLP
 from vllm.model_executor.models.qwen3_dflash import (
     DFlashQwen3DecoderLayer,
     DFlashQwen3ForCausalLM,
@@ -89,6 +89,10 @@ def _resolve_dflash_query_width(speculative_config: Any) -> int:
             "DFlash2Qwen3DecoderLayer requires a DFlashSpeculatorConfig (or subclass such as "
             f"DFlash2SpeculatorConfig / DSparkSpeculatorConfig), got {type(speculator_config).__name__}."
         )
+    num_spec = speculative_config.num_speculative_tokens
+    if isinstance(num_spec, bool) or not isinstance(num_spec, int) or num_spec <= 0:
+        raise ValueError(f"num_speculative_tokens must be a positive integer, got {num_spec!r}.")
+
     num_query_tokens = getattr(speculator_config, "num_query_tokens", None)
     if num_query_tokens is not None:
         if isinstance(num_query_tokens, bool) or not isinstance(num_query_tokens, int) or num_query_tokens <= 0:
@@ -99,9 +103,6 @@ def _resolve_dflash_query_width(speculative_config: Any) -> int:
     # Preserve the actual producer width: only DSpark packs K rows when
     # sample_from_anchor is enabled, whereas DFlash/DFlash2 pack 1 + K rows per
     # request (and ignore a top-level sample_from_anchor flag).
-    num_spec = speculative_config.num_speculative_tokens
-    if isinstance(num_spec, bool) or not isinstance(num_spec, int) or num_spec <= 0:
-        raise ValueError(f"num_speculative_tokens must be a positive integer, got {num_spec!r}.")
     draft_model_config = speculative_config.draft_model_config
     if (
         isinstance(speculator_config, DSparkSpeculatorConfig)
@@ -381,7 +382,7 @@ class DFlash2Qwen3MLADecoderLayer(DFlash2Qwen3DecoderLayer):
                 disable_mlapo=True,
             )
         self.self_attn.causal = causal
-        self.mlp = Qwen2MLP(
+        self.mlp = Qwen3MLP(
             hidden_size=config.hidden_size,
             intermediate_size=config.intermediate_size,
             hidden_act=config.hidden_act,

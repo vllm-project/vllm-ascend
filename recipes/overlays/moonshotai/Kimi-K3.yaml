@@ -51,6 +51,7 @@ variants:
   ascend_mxfp:
     # https://www.modelscope.cn/models/Eco-Tech/Kimi-K3-w4a8-mxfp-QuaRot
     model_id: Eco-Tech/Kimi-K3-w4a8-mxfp-QuaRot
+    hub: modelscope
     precision: mxfp4
     label: MXFP (Ascend)
     # Size from the checkpoint index: ceil(1519.133 GB of tensors x 1.2).
@@ -83,7 +84,6 @@ variants:
       - '--allowed-local-media-path'
       - /
     extra_env:
-      VLLM_USE_MODELSCOPE: 'True'
       VLLM_USE_V2_MODEL_RUNNER: '1'
       PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
       OMP_PROC_BIND: 'false'

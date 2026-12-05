@@ -34,6 +34,7 @@ from tests.e2e.pull_request.kv_pool_watch import (
     run_pool_ab,
     run_pool_hit_sequence,
 )
+from vllm_ascend.utils import vllm_version_is
 
 NUM_LAYERS = 9
 NUM_MTP_LAYERS = 1
@@ -217,7 +218,7 @@ def test_glm53flash_tp4(tmp_path, monkeypatch, enforce_eager, use_replayssm, pre
         block_size=128,
         enable_chunked_prefill=True,
         enable_prefix_caching=prefix_caching,
-        mamba_cache_mode="align" if prefix_caching else "none",
+        **({"mamba_cache_mode": "align" if prefix_caching else "none"} if vllm_version_is("0.34.0") else {}),
         gpu_memory_utilization=0.8,
         seed=1024,
         enforce_eager=enforce_eager,
@@ -289,7 +290,7 @@ def _pool_leg(use_pool: bool, case_name: str, model):
             enable_chunked_prefill=True,
             # Hybrid keeps the local prefix cache on in both legs (align requires it).
             enable_prefix_caching=True,
-            mamba_cache_mode="align",
+            **({"mamba_cache_mode": "align"} if vllm_version_is("0.34.0") else {}),
             use_replayssm=False,  # RecoverSSM conflicts with align + prefix caching
             disable_log_stats=False,
             gpu_memory_utilization=0.9,

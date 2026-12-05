@@ -16,12 +16,17 @@ from __future__ import annotations
 from collections import deque
 from unittest.mock import MagicMock, PropertyMock, patch
 
+import pytest
 from vllm.v1.request import Request
 
 from tests.ut.base import TestBase
+from tests.ut.core.test_dyntra_lb_scheduler import create_dyntra_lb_scheduler, make_dyntra_test_config
+from tests.ut.kv_offload.utils import create_request
 from vllm_ascend.ascend_config import BatchJobSchedConfig
 from vllm_ascend.core.batch_job_aware_scheduler import (
+    BatchJobAwareAsyncScheduler,
     BatchJobAwareRequestQueue,
+    BatchJobAwareScheduler,
     JobDecodeEstimator,
     JobNameParser,
     RequestBucket,
@@ -820,3 +825,30 @@ class TestBatchJobAwareRequestQueue(TestBase):
         with self.assertRaises(RuntimeError) as ctx:
             queue.add_request(self._make_request("r2#job_name[job2]#"))
         self.assertIn("Maximum number of jobs", str(ctx.exception))
+
+
+@pytest.mark.parametrize("scheduler_cls", [BatchJobAwareScheduler, BatchJobAwareAsyncScheduler])
+@pytest.mark.parametrize("free_blocks", [1, 2, 3])
+def test_admits_first_request_without_idle_reserve(scheduler_cls, free_blocks):
+    config = make_dyntra_test_config()
+    config.additional_config = {
+        "scheduler_config": {"batch_job_sched_config": {"enabled": True, "reserve_margin_blocks": 2}}
+    }
+    # vLLM reserves one null block.
+    scheduler = create_dyntra_lb_scheduler(config, scheduler_cls=scheduler_cls, num_blocks=free_blocks + 1)
+    request = create_request(request_id=1, num_tokens=8, max_tokens=1, block_size=scheduler.block_size)
+    assert not scheduler.running
+    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == free_blocks
+    assert scheduler.waiting._admission_budget() == free_blocks * scheduler.block_size
+
+    scheduler.add_request(request)
+    output = scheduler.schedule()
+
+    assert output.num_scheduled_tokens == {request.request_id: 8}
+    assert request in scheduler.running
+    assert request not in list(scheduler.waiting)
+
+    # Once a request is running, keep the existing reserve for it.
+    second_request = create_request(request_id=2, num_tokens=8, max_tokens=1, block_size=scheduler.block_size)
+    scheduler.add_request(second_request)
+    assert not scheduler.waiting

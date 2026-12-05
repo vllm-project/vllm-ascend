@@ -13,7 +13,19 @@
 #   Until such an entry exists, the /.github owner is the fallback owner.
 #
 # Collect every domain with a matching glob. A file can match multiple domains.
+# Specialized domains (model-tutorial, feature-guide) add their checklist on
+# top of the coarse doc-quality domain; they do not replace it.
 domains:
+  - name: model-tutorial
+    description: model deployment tutorials under docs/source/tutorials/models/
+      that must follow the fixed chapter template
+    paths:
+      - "docs/source/tutorials/models/*.md"
+  - name: feature-guide
+    description: inference feature guides under docs/source/user_guide/feature_guide/
+      that must follow the fixed chapter template
+    paths:
+      - "docs/source/user_guide/feature_guide/*.md"
   - name: doc-quality
     description: documentation accuracy, completeness, readability and Chinese translations
     paths:

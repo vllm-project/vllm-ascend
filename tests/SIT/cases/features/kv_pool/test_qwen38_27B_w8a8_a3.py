@@ -1,0 +1,218 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
+"""Qwen3.8-27B W8A8 A3 KV pool case: layerwise memcache, no MTP."""
+
+from __future__ import annotations
+
+import os
+from contextlib import ExitStack, contextmanager
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+from transformers import AutoTokenizer
+from vllm import SamplingParams
+from vllm.utils.network_utils import get_open_port
+
+from tests.e2e.common.kv_pool.config import MemcacheKVPoolConfig
+from tests.e2e.common.single_node.kv_pool_runtime import SingleNodeMemcacheManager
+from tests.e2e.conftest import VllmRunner, wait_until_npu_memory_free
+from tests.e2e.pull_request.kv_pool_watch import (
+    POOL_SECRET,
+    build_pool_accuracy_prompt,
+    expected_hit_token_count,
+    expected_pool_hit_tokens,
+    extract_pool_answer,
+    resolve_model_path,
+    run_pool_ab,
+    run_pool_hit_sequence,
+)
+
+QWEN38_MODEL = os.environ.get("QWEN38_DENSE_MODEL", "Eco-Tech/Qwen3.8-27B-w8a8")
+
+# Measured on A3: kv cache groups are 896-token blocks and that is the reuse
+# granularity, so only whole 896-token blocks are transferable.
+QWEN_POOL_LCM_BLOCK_SIZE = 896
+# Accuracy/hit input: 64K tokens (73 whole blocks plus a tail).
+QWEN_POOL_PROMPT_TOKENS = 64 * 1024 + 4
+# Perf input is also 64K tokens total (65,536), separate from the accuracy
+# prompt: 66 whole blocks are shared (59,136 = 90.2%) and every request keeps a
+# unique 6,400-token tail (7 blocks + 128) that always recomputes. A 64K prompt
+# spans 73.14 blocks, so 90% of it lands on 66 shared blocks.
+QWEN_POOL_PERF_SHARED_TOKENS = 66 * QWEN_POOL_LCM_BLOCK_SIZE  # 59,136
+QWEN_POOL_PERF_PROMPT_TOKENS = 64 * 1024  # 65,536
+QWEN_POOL_MAX_MODEL_LEN = max(QWEN_POOL_PROMPT_TOKENS, QWEN_POOL_PERF_PROMPT_TOKENS) + 256
+QWEN_TP_SIZE = 2
+QWEN_REPLICAS = 1
+SECRET_ACC_MAX_TOKENS = 32
+
+MEMCACHE_ENV = {
+    "meta": {"ock.mmc.log_level": "error"},
+    "local": {
+        "ock.mmc.log_level": "error",
+        "ock.mmc.local_service.world_size": 256,
+        "ock.mmc.local_service.protocol": "device_sdma",
+        "ock.mmc.local_service.dram.size": "15GB",
+    },
+}
+
+
+def _build_memcache_config() -> MemcacheKVPoolConfig:
+    return MemcacheKVPoolConfig(
+        meta_service_port=get_open_port(),
+        config_store_port=get_open_port(),
+        config=MEMCACHE_ENV,
+    )
+
+
+@contextmanager
+def _qwen_leg(use_pool: bool, case_name: str):
+    with ExitStack() as stack:
+        kwargs: dict[str, Any] = dict(
+            tensor_parallel_size=QWEN_TP_SIZE,
+            dtype="bfloat16",
+            distributed_executor_backend="mp",
+            max_model_len=QWEN_POOL_MAX_MODEL_LEN,
+            max_num_seqs=32,
+            max_num_batched_tokens=4096,
+            gpu_memory_utilization=0.9,
+            quantization="ascend",
+            enable_prefix_caching=True,
+            mamba_cache_mode="align",
+            disable_log_stats=False,
+            enable_chunked_prefill=True,
+            async_scheduling=True,
+            seed=1024,
+            compilation_config={"cudagraph_mode": "FULL_DECODE_ONLY"},
+        )
+        if use_pool:
+            manager = stack.enter_context(SingleNodeMemcacheManager(_build_memcache_config(), case_name))
+            stack.enter_context(patch.dict(os.environ, manager.server_envs))
+            kwargs["kv_transfer_config"] = {
+                "kv_connector": "AscendStoreConnector",
+                "kv_role": "kv_both",
+                "kv_connector_extra_config": {
+                    "backend": "memcache",
+                    "lookup_rpc_port": "1",
+                    "use_layerwise": True,
+                },
+            }
+        yield stack.enter_context(VllmRunner(QWEN38_MODEL, **kwargs))
+
+
+@pytest.mark.e2e_model(QWEN38_MODEL)
+@pytest.mark.e2e_coverage(
+    arch="dense",
+    feature="aclgraph,prefix_caching,chunked_prefill,long_sequence",
+    parallel="TP",
+    deploy="pd_mix",
+    hardware="A3",
+    quantization="W8A8",
+    graph_mode="piecewise",
+)
+@patch.dict(
+    os.environ,
+    {
+        "VLLM_USE_V2_MODEL_RUNNER": "1",
+        "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
+        "HCCL_BUFFSIZE": "1024",
+        "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
+    },
+)
+@wait_until_npu_memory_free(target_free_percentage=0.8)
+def test_qwen38_27B_w8a8_memcache_align() -> None:
+    tokenizer = AutoTokenizer.from_pretrained(resolve_model_path(QWEN38_MODEL), trust_remote_code=True)
+    prompt_ids = build_pool_accuracy_prompt(tokenizer, QWEN_POOL_PROMPT_TOKENS, QWEN_POOL_MAX_MODEL_LEN)
+    state: dict[str, int] = {}
+
+    def accuracy(runner: Any) -> None:
+        block_size = runner.model.llm_engine.vllm_config.cache_config.block_size
+        state["block_size"] = block_size
+        tokenizer = runner.model.get_tokenizer()
+        prompts, params = [], []
+        for index in range(8):
+            tokens = tokenizer.encode(
+                f"Request {index}: continue counting 1, 2, 3, 4. ",
+                add_special_tokens=False,
+            )
+            prompt_len = block_size - 16 - index
+            output_len = 64 + 8 * index
+            assert prompt_len > 0
+            assert prompt_len + output_len < QWEN_POOL_MAX_MODEL_LEN
+            prompts.append({"prompt_token_ids": (tokens * (prompt_len // len(tokens) + 1))[:prompt_len]})
+            params.append(
+                SamplingParams(
+                    temperature=0,
+                    max_tokens=output_len,
+                    ignore_eos=True,
+                    detokenize=False,
+                )
+            )
+
+        for _ in range(2):
+            outputs = runner.model.generate(prompts, params, use_tqdm=False)
+            assert len(outputs) == len(prompts)
+            for output, sampling in zip(outputs, params, strict=True):
+                assert output.finished
+                assert len(output.outputs[0].token_ids) == sampling.max_tokens
+
+        prompt = tokenizer.apply_chat_template(
+            [{"role": "user", "content": "What is 4242 + 1717? Reply with only the integer."}],
+            tokenize=False,
+            add_generation_prompt=True,
+            enable_thinking=False,
+        )
+        answer = runner.model.generate([prompt], SamplingParams(temperature=0, max_tokens=32), use_tqdm=False)
+        assert answer[0].outputs[0].text.strip() == "5959", answer
+
+        secret_outputs = runner.generate_greedy([prompt_ids], max_tokens=SECRET_ACC_MAX_TOKENS)
+        secret_answer = extract_pool_answer(secret_outputs[0][1])
+        assert secret_answer == POOL_SECRET, secret_answer
+        print(f"[kv_pool_acc] secret answer={secret_answer}", flush=True)
+
+    def hit(runner: Any) -> dict[str, Any]:
+        summary = run_pool_hit_sequence(
+            runner,
+            block_size=state["block_size"],
+            prompt_tokens=QWEN_POOL_PROMPT_TOKENS,
+            prompt_ids=prompt_ids,
+            replicas=QWEN_REPLICAS,
+            lcm_block_size=QWEN_POOL_LCM_BLOCK_SIZE,
+            min_hit_tokens=expected_pool_hit_tokens(QWEN_POOL_PROMPT_TOKENS, QWEN_POOL_LCM_BLOCK_SIZE),
+            reset_local_cache=True,
+            answer_secret=POOL_SECRET,
+            tag="nightly-qwen38-27B-w8a8-align",
+        )
+        pool_hit = int(summary["r3"])
+        local_hit = expected_hit_token_count(
+            QWEN_POOL_PROMPT_TOKENS,
+            state["block_size"],
+            QWEN_POOL_LCM_BLOCK_SIZE,
+        )
+        print(
+            f"[kv_pool_gap] nightly-qwen38-27B-w8a8-align pool={pool_hit} local={local_hit}",
+            flush=True,
+        )
+        summary["hit_outputs"] = summary["hit_outputs"][:1]
+        return summary
+
+    run_pool_ab(
+        case_name="nightly_qwen38_27B_w8a8_memcache_align",
+        pool_first=True,
+        build_leg=_qwen_leg,
+        accuracy=accuracy,
+        hit=hit,
+        prompt_ids=prompt_ids,
+        token_identity=False,
+        # Perf: 64K tokens per request, both legs reuse the 66-block shared
+        # prefix (59,136 = 90.2%) and recompute the same unique 6,400-token
+        # tail. The seed request ends one block after the prefix so the hybrid
+        # checkpoint lands at the shared boundary; the probe asserts both legs
+        # report the same per-request hit count before timing is compared.
+        perf_prompt_tokens=QWEN_POOL_PERF_PROMPT_TOKENS,
+        perf_shared_tokens=QWEN_POOL_PERF_SHARED_TOKENS,
+        perf_seed_block_tokens=QWEN_POOL_LCM_BLOCK_SIZE,
+        perf_reset_local=True,
+        perf_seed_concurrency=True,
+        perf_assert_equal_hits=True,
+    )

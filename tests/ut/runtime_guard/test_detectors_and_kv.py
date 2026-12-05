@@ -65,6 +65,7 @@ def _dump_ctx(
     if quota is None:
         quota = MagicMock()
         quota.try_consume.return_value = True
+        quota.try_consume_reason.return_value = (True, None)
     if runner is None:
         guard = MagicMock()
         guard.queue_kv_dump.side_effect = lambda job: True
@@ -523,6 +524,9 @@ def test_repeat_dump_keeps_request_tokens_and_kv_together_after_batch_reorders(t
     proc.action_executor._kv_reader = reader
     proc.action_executor.submit_heavy = None
     proc.quota = MagicMock()
+    # try_consume_reason returns (consumed, reject_reason) — a bare MagicMock
+    # iterates empty and fails the 2-tuple unpack in DumpKvAction.
+    proc.quota.try_consume_reason.return_value = (True, None)
     proc._handle_alert(alert, arm_wave=7)
     detail = proc.action_executor.handle.call_args.kwargs["detail"]
     DumpKvAction().run(
@@ -667,6 +671,137 @@ def test_dump_skips_layer_missing_from_group_map(tmp_path: Path):
     assert snaps[0].payload["kv_cache_group"] == 0
     assert snaps[0].payload["block_ids"] == [1]
     assert torch.equal(snaps[0].payload["tensor"][0], g0[1])
+
+
+def test_group_for_layer_matches_attn_suffix_and_multimodal_prefix():
+    """forward_context ``…self_attn.attn`` must resolve config ``…self_attn``."""
+    from vllm_ascend.observability.runtime_guard.dump import _group_for_layer
+
+    layer_to_group = {
+        "language_model.model.layers.0.self_attn": 0,
+        "mtp.0.self_attn": 1,
+    }
+    assert (
+        _group_for_layer(
+            "language_model.model.layers.0.self_attn.attn",
+            layer_to_group,
+        )
+        == 0
+    )
+    assert _group_for_layer("mtp.0.self_attn.attn", layer_to_group) == 1
+    assert _group_for_layer("vision.blocks.0.attn", layer_to_group) is None
+
+
+def test_group_for_layer_rejects_suffix_only_draft_layer_names():
+    """Draft layer names that are strict suffixes of target keys stay unresolved.
+
+    Free-form suffix matching would map a speculator layer
+    ``model.layers.0.self_attn`` onto the target key
+    ``language_model.model.layers.0.self_attn`` and silently expand the wrong
+    group's page list (cross-model mismatch; wrong dump data that looks OK).
+    """
+    from vllm_ascend.observability.runtime_guard.dump import _group_for_layer, _names_compatible
+
+    layer_to_group = {
+        "language_model.model.layers.0.self_attn": 0,
+        "mtp.0.self_attn": 1,
+    }
+    assert (
+        _names_compatible(
+            "model.layers.0.self_attn",
+            "language_model.model.layers.0.self_attn",
+        )
+        is False
+    )
+    assert _group_for_layer("model.layers.0.self_attn", layer_to_group) is None
+    # Wrapper alias equivalence remains the only fuzzy matching path.
+    assert _group_for_layer("language_model.model.layers.0.self_attn.attn", layer_to_group) == 0
+
+
+def test_layer_name_to_kv_cache_group_warns_on_duplicate_layer_names(monkeypatch):
+    """Duplicate layer names across groups: last group wins + one warning."""
+    from vllm_ascend.observability.runtime_guard import dump as dump_mod
+
+    warned: list[tuple] = []
+    monkeypatch.setattr(dump_mod, "logger", SimpleNamespace(warning_once=lambda *a, **k: warned.append(a)))
+    runner = SimpleNamespace(
+        kv_cache_config=SimpleNamespace(
+            kv_cache_groups=[
+                SimpleNamespace(layer_names=["a.self_attn", "shared.self_attn"]),
+                SimpleNamespace(layer_names=["shared.self_attn"]),
+            ]
+        )
+    )
+    m = dump_mod._layer_name_to_kv_cache_group(runner)
+    assert m == {"a.self_attn": 0, "shared.self_attn": 1}
+    assert len(warned) == 1
+    assert "shared.self_attn" in warned[0][1]
+
+    # No duplicates: no warning.
+    warned.clear()
+    runner2 = SimpleNamespace(
+        kv_cache_config=SimpleNamespace(
+            kv_cache_groups=[
+                SimpleNamespace(layer_names=["a.self_attn"]),
+                SimpleNamespace(layer_names=["mtp.0.self_attn"]),
+            ]
+        )
+    )
+    assert dump_mod._layer_name_to_kv_cache_group(runner2) == {
+        "a.self_attn": 0,
+        "mtp.0.self_attn": 1,
+    }
+    assert warned == []
+
+
+def test_derive_ratio_uses_get_num_kernel_states_when_logical_kernel_too_large():
+    """storage=64 with logical kernel=128: physical kernel rows unlock R."""
+    from vllm_ascend.observability.runtime_guard.dump import _blocks_per_kv_block_for_group
+
+    spec = SimpleNamespace(
+        block_size=128,
+        num_states=64,
+        indexes_kv_by_block_stride=False,
+        get_num_kernel_states=lambda kbs: 64 if int(kbs) == 128 else int(kbs),
+    )
+    runner = SimpleNamespace(
+        block_tables=SimpleNamespace(),
+        kernel_block_sizes=[128],
+        kv_cache_config=SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)]),
+        attn_groups=None,
+    )
+    assert _blocks_per_kv_block_for_group(runner, 0) == (1, False)
+
+
+def test_derive_ratio_applies_kernel_state_mapping_at_most_once():
+    """stride=True: kbs is already physical rows; never re-apply the mapping.
+
+    get_num_kernel_states is not guaranteed idempotent (128→64→32 layouts);
+    a second application would shrink R twice (96//32=3 instead of the
+    correct underivable fallback R=1).
+    """
+    from vllm_ascend.observability.runtime_guard.dump import _blocks_per_kv_block_for_group
+
+    calls: list[int] = []
+
+    def kernel_states(raw: int) -> int:
+        calls.append(int(raw))
+        return 64 if int(raw) == 128 else 32
+
+    spec = SimpleNamespace(
+        block_size=128,
+        num_states=96,  # not divisible by the already-physical 64 rows
+        indexes_kv_by_block_stride=True,
+        get_num_kernel_states=kernel_states,
+    )
+    runner = SimpleNamespace(
+        block_tables=SimpleNamespace(),
+        kernel_block_sizes=[128],
+        kv_cache_config=SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)]),
+        attn_groups=None,
+    )
+    assert _blocks_per_kv_block_for_group(runner, 0) == (1, True)
+    assert calls == [128]
 
 
 def test_explicit_group0_layer_still_dumps(tmp_path: Path):
@@ -1095,6 +1230,34 @@ def test_dump_kv_skips_when_free_below_payload_plus_headroom(tmp_path, monkeypat
     )
     DumpKvAction().run(ctx)
     quota.try_consume.assert_not_called()
+    assert not (tmp_path / "token_repeat" / "r1").exists()
+    assert ctx.detail.get("dump_skip_reason") == "insufficient_free_space"
+
+
+def test_dump_kv_quota_block_does_not_create_dump_tree(tmp_path, monkeypatch):
+    """Pre-arm quota/cooldown skip must not mkdir chatcmpl trees."""
+    from vllm_ascend.observability.runtime_guard.action.actions import DumpKvAction
+
+    monkeypatch.setattr(
+        "vllm_ascend.observability.runtime_guard.action.actions.request_manager_blocks",
+        lambda *_a, **_k: [[0]],
+    )
+    monkeypatch.setattr(
+        "vllm_ascend.observability.runtime_guard.action.actions.runner_tp_world_size",
+        lambda _runner: 1,
+    )
+    quota = MagicMock()
+    quota.try_consume_reason.return_value = (False, "quota_exceeded")
+    ctx = _dump_ctx(
+        tmp_path=tmp_path,
+        incident=Incident(incident_type="token_repeat", req_id="chatcmpl-x", block_ids=[0], wave=7),
+        quota=quota,
+        rank_tag="dp0_tp0_pp0_pcp0_dcp0",
+    )
+    DumpKvAction().run(ctx)
+    assert ctx.detail.get("dump_skip_reason") == "quota_exceeded"
+    assert not (tmp_path / "token_repeat").exists()
+    assert list(tmp_path.rglob("dump_skipped.json")) == []
 
 
 def test_dump_kv_arms_when_request_finished_stamps_flag(tmp_path):
@@ -1169,12 +1332,11 @@ def test_dump_kv_skips_when_request_reaped(tmp_path):
         )
         DumpKvAction().run(ctx)
         quota.try_consume.assert_not_called()
+        # Arm-time skip (#24116): no directory tree, no dump_skipped.json
+        # marker; the warning log line and report detail carry the evidence.
         markers = list(tmp_path.glob("**/dump_skipped.json"))
-        assert len(markers) == 1
-        data = json.loads(markers[0].read_text(encoding="utf-8"))
-        assert data["reason"] == "reaped"
-        assert data["stage"] == "arm"
-        assert data["req_id"] == "r1"
+        assert markers == []
+        assert ctx.detail["dump_skip_reason"] == "reaped"
     finally:
         RequestGuardStore.reset_for_tests()
 
@@ -1265,7 +1427,7 @@ def test_write_kv_dump_skipped_arm_reasons(tmp_path):
     assert data["detail"]["scope"] == "all_requests"
 
 
-def test_dump_kv_writes_skipped_when_no_targets(tmp_path, monkeypatch):
+def test_dump_kv_no_targets_skips_without_marker(tmp_path, monkeypatch):
     from vllm_ascend.observability.runtime_guard.action.actions import DumpKvAction
     from vllm_ascend.observability.runtime_guard.state import MANUAL_TRIGGER_TYPE, RequestGuardStore
 
@@ -1286,11 +1448,11 @@ def test_dump_kv_writes_skipped_when_no_targets(tmp_path, monkeypatch):
             action_overrides={"dump_kv": {"scope": "all_requests"}},
         )
         DumpKvAction().run(ctx)
+        # Arm-time skip (#24116): no directory tree, no dump_skipped.json
+        # marker; the warning log line and report detail carry the evidence.
         markers = list(tmp_path.glob("**/dump_skipped.json"))
-        assert len(markers) == 1
-        marker = markers[0]
-        assert "wave_9" in str(marker)
-        assert json.loads(marker.read_text(encoding="utf-8"))["reason"] == "no_dump_targets"
+        assert markers == []
+        assert ctx.detail["dump_skip_reason"] == "no_dump_targets"
     finally:
         RequestGuardStore.reset_for_tests()
 
