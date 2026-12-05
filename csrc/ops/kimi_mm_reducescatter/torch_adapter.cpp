@@ -213,7 +213,7 @@ struct DecodePlan {
 };
 
 // Small and large shapes share the full-width GEMM followed by one reduction.
-constexpr DecodePlan decodePlan(uint32_t m)
+constexpr DecodePlan decodePlan(uint64_t m)
 {
     if (m <= 128 || m > 512) {
         return {KimiMixRoute::FullDirectUb, KimiCubePolicy::Compact, kKimiHiddenSize};
@@ -448,15 +448,16 @@ std::optional<at::Tensor> kimi_mm_reducescatter(
     const auto& input = *activation;
     if (input.dim() != 2 || input.size(1) != kKimiLocalInputSize || input.scalar_type() != at::kBFloat16 ||
         input.device() != ctx->full_weight.device() || !input.is_contiguous() || input.size(0) <= 0 ||
-        input.size(0) > kKimiMaxRows || input.size(0) % kKimiRankCount != 0) {
+        input.size(0) % kKimiRankCount != 0) {
         return std::nullopt;
     }
-    const auto m = static_cast<uint32_t>(input.size(0));
+    const auto m = static_cast<uint64_t>(input.size(0));
     const auto plan = decodePlan(m);
     const bool fullWidth = plan.route == KimiMixRoute::FullDirectUb;
     const uint64_t columns = fullWidth ? kKimiHiddenSize : kKimiHiddenSize - plan.left_columns;
     const uint64_t capacity = fullWidth ? kKimiSlotCount * ctx->slot_data_bytes : ctx->slot_data_bytes;
-    TORCH_CHECK(m * columns * sizeof(at::BFloat16) <= capacity, "The projection exceeds its Direct-UB slot");
+    const uint64_t tileRows = std::min<uint64_t>(m, kKimiTileRows);
+    TORCH_CHECK(tileRows * columns * sizeof(at::BFloat16) <= capacity, "The projection tile exceeds its Direct-UB slot");
 
     const int64_t rows = m / kKimiRankCount;
     using GetFormat = int64_t(const Tensor&);
@@ -474,7 +475,7 @@ std::optional<at::Tensor> kimi_mm_reducescatter(
     c10_npu::NPUGuard guard(input.device());
     const auto stream = c10_npu::getCurrentNPUStream();
     const Tensor destination = out;
-    const auto outputRows = static_cast<uint32_t>(out.size(0));
+    const auto outputRows = static_cast<uint64_t>(out.size(0));
     at_npu::native::OpCommand::RunOpApiV2(
         "kimi_mm_reducescatter", [stream, input, destination, ctx, m, outputRows, plan]() -> int {
             return launch_kimi_mm_reducescatter(

@@ -4,9 +4,9 @@
 
 static constexpr uint32_t kKimiLocalInputSize = 1536;
 static constexpr uint32_t kKimiHiddenSize = 7168;
-static constexpr uint32_t kKimiMaxRows = 768;
-
 static constexpr uint32_t kKimiRankCount = 8;
+static constexpr uint32_t kKimiTileRowsPerRank = 96;
+static constexpr uint32_t kKimiTileRows = kKimiRankCount * kKimiTileRowsPerRank;
 static constexpr uint32_t kKimiCubeCores = 32;
 static constexpr uint32_t kKimiVectorCores = 64;
 static constexpr uint32_t kKimiSlotCount = 2;
@@ -26,5 +26,5 @@ enum class KimiCubePolicy : uint32_t {
 extern "C" bool kimi_mm_reducescatter_has_required_cores();
 extern "C" int launch_kimi_mm_reducescatter(
     void* stream, void* input, void* weight, void* symmetricData, void* meta, void* output,
-    uint32_t m, uint32_t outputRows, uint32_t rank, uint64_t slotBytes, uint64_t readyOff, uint64_t doneOff,
+    uint64_t m, uint64_t outputRows, uint32_t rank, uint64_t slotBytes, uint64_t readyOff, uint64_t doneOff,
     KimiMixRoute route, KimiCubePolicy policy, uint32_t leftWidth);
