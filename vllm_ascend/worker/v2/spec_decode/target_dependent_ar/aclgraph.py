@@ -27,6 +27,7 @@ from vllm_ascend.compilation.acl_graph import (
     update_full_graph_params,
 )
 from vllm_ascend.compilation.updatable_graph import UpdatableGraph
+from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import is_drafter_moe_model, use_updatable_graph
 from vllm_ascend.worker.v2.aclgraph_utils import (
     AscendGraphManagerMixin,
@@ -76,15 +77,18 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
             and cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
             and is_drafter_moe_model(vllm_config)
         ):
-            # Upstream expands this independent draft grid beyond the target
-            # capture bound (#63406). ALLTOALL preprocess synchronizes
-            # dynamic token counts on the host and cannot run in FULL.
-            # Native dispatch keeps larger batches eager, with all their
-            # requests/tokens, when they have no compatible capture size.
+            # The draft can fall back from the target's FUSED_MC2 route to
+            # ALLTOALL, whose host token-count synchronization cannot run in
+            # FULL. Native dispatch keeps batches without a capture size eager.
+            draft_model_config = vllm_config.speculative_config.draft_model_config
+            draft_moe_quant_type = getattr(draft_model_config, "draft_moe_quant_type", QuantType.NONE)
             decode_request_sizes = [
                 size
                 for size in decode_request_sizes
-                if select_moe_comm_method(size, vllm_config) != MoECommType.ALLTOALL
+                if select_moe_comm_method(
+                    size, vllm_config, is_draft_model=True, draft_moe_quant_type=draft_moe_quant_type
+                )
+                != MoECommType.ALLTOALL
             ]
         if decode_query_len > 1:
             cudagraph_mode = get_draft_prefill_cudagraph_mode(vllm_config, cudagraph_mode)
