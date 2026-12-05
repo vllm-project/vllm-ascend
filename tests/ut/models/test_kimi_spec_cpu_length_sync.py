@@ -53,6 +53,7 @@ def runner():
         ),
     )
     runner._can_skip_spec_cpu_length_sync = lambda: NPUModelRunner._can_skip_spec_cpu_length_sync(runner)
+    runner._sync_num_computed_tokens = lambda: NPUModelRunner._sync_num_computed_tokens(runner)
     return runner
 
 
