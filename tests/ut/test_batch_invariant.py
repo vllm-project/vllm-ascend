@@ -24,6 +24,17 @@ import torch
 import vllm_ascend.batch_invariant as batch_invariant
 
 
+@pytest.mark.parametrize(("keepdim", "expected_shape"), [(False, (2, 4)), (True, (2, 4, 1))])
+def test_batch_invariant_reduce_sum_meta_shape(keepdim, expected_shape):
+    pytest.importorskip("batch_invariant_ops")
+    x = torch.empty((2, 4, 5120), dtype=torch.bfloat16, device="meta")
+
+    out = torch.ops.batch_invariant_ops.npu_reduce_sum_batch_invariant(x, -1, keepdim)
+
+    assert out.shape == expected_shape
+    assert out.dtype == x.dtype
+
+
 class TestBatchInvariant:
     """Complete test suite for batch_invariant.py"""
 

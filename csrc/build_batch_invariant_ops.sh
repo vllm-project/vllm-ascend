@@ -6,6 +6,7 @@ set -euo pipefail
 # $1: SOC_ARG (ascend910b, ascend910_93, ascend950)
 
 SOC_ARG="${1:-}"
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 
 log() {
     echo "[install_batch_invariant] $*"
@@ -81,6 +82,8 @@ if curl --max-time 5 -sS -k -O "${BATCH_INVARIANT_WHL_URL}" >/dev/null 2>&1 && [
     if python -m zipfile -e "${BATCH_INVARIANT_WHL_FILE}" . >/dev/null 2>&1; then
         if [[ -d "torch_ops_extension/batch_invariant_ops" ]]; then
             cd torch_ops_extension/batch_invariant_ops
+            # The 2.0.0 extension returns the input shape for reduce_sum on Meta.
+            git apply --no-index "${SCRIPT_DIR}/patches/batch-invariant-reduce-sum-meta.patch"
             log "Building and installing batch_invariant whl package..."
             if bash build_and_install.sh; then
                 log "batch_invariant whl package installed successfully"
