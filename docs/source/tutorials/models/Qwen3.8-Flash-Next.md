@@ -1081,16 +1081,15 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
 
     Start all four ranks in the same Decode container so they share the host memory namespace. Keep this terminal open while the ranks run.
 
-    | DP rank | Visible devices | API port |
-    | --- | --- | --- |
-    | 0 | 0,1 | 25569 |
-    | 1 | 2,3 | 25579 |
-    | 2 | 4,5 | 25589 |
-    | 3 | 6,7 | 25599 |
+    | DP rank | Visible devices | API port | HCCL NPU socket ports |
+    | --- | --- | --- | --- |
+    | 0 | 0,1 | 25569 | 61500-61599 |
+    | 1 | 2,3 | 25579 | 61600-61699 |
+    | 2 | 4,5 | 25589 | 61700-61799 |
+    | 3 | 6,7 | 25599 | 61800-61899 |
 
     ```bash
     unset VLLM_PP_LAYER_PARTITION
-    export HCCL_NPU_SOCKET_PORT_RANGE=61500-61599
     export HCCL_BUFFSIZE=512
     export HCCL_OP_EXPANSION_MODE=AIV
 
@@ -1100,6 +1099,7 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
         kv_port=$((32700 + rank * 20))
 
         ASCEND_RT_VISIBLE_DEVICES="${first_device},$((first_device + 1))" \
+        HCCL_NPU_SOCKET_PORT_RANGE="$((61500 + rank * 100))-$((61599 + rank * 100))" \
         vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8 \
             --host 0.0.0.0 \
             --port "${api_port}" \
@@ -1168,6 +1168,7 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
 
     - Prefill uses a `24,24` layer partition. `--mm-encoder-tp-mode data` distributes complete images across the TP ranks for the vision encoder. The language model uses TP4 × PP2.
     - Decode enables static kernels and uses an API endpoint per DP rank.
+    - Each Decode DP rank gets a disjoint `HCCL_NPU_SOCKET_PORT_RANGE` (`61500-61599` plus `100 * rank`). Multiple Decode engines on one host must not share this range, or HCCL socket ports can collide and block startup.
     - This case disables prefix caching on both roles. The Prefill/Decode batch token limits are 8192/4096, and both roles use `--max-model-len 262144`.
 
 === "A3 series"
@@ -1234,16 +1235,15 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
 
     Start all four ranks in the same container so they share the host memory namespace. Keep this terminal open while the ranks run.
 
-    | DP rank | Visible devices | API port |
-    | --- | --- | --- |
-    | 0 | 8,9 | 25569 |
-    | 1 | 10,11 | 25579 |
-    | 2 | 12,13 | 25589 |
-    | 3 | 14,15 | 25599 |
+    | DP rank | Visible devices | API port | HCCL NPU socket ports |
+    | --- | --- | --- | --- |
+    | 0 | 8,9 | 25569 | 61500-61599 |
+    | 1 | 10,11 | 25579 | 61600-61699 |
+    | 2 | 12,13 | 25589 | 61700-61799 |
+    | 3 | 14,15 | 25599 | 61800-61899 |
 
     ```bash
     unset VLLM_PP_LAYER_PARTITION
-    export HCCL_NPU_SOCKET_PORT_RANGE=61500-61599
     export HCCL_BUFFSIZE=512
     export HCCL_OP_EXPANSION_MODE=AIV
 
@@ -1253,6 +1253,7 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
         kv_port=$((32700 + rank * 20))
 
         ASCEND_RT_VISIBLE_DEVICES="${first_device},$((first_device + 1))" \
+        HCCL_NPU_SOCKET_PORT_RANGE="$((61500 + rank * 100))-$((61599 + rank * 100))" \
         vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8 \
             --host 0.0.0.0 \
             --port "${api_port}" \
@@ -1319,6 +1320,7 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
 
     - Prefill uses a `24,24` layer partition. `--mm-encoder-tp-mode data` distributes complete images across the TP ranks for the vision encoder. The language model uses TP4 × PP2.
     - Decode enables static kernels and uses an API endpoint per DP rank. The 32-way concurrency in the MMMU-Pro benchmark is a client-side setting.
+    - Each Decode DP rank gets a disjoint `HCCL_NPU_SOCKET_PORT_RANGE` (`61500-61599` plus `100 * rank`). Multiple Decode engines on one host must not share this range, or HCCL socket ports can collide and block startup.
     - This case disables prefix caching on both roles. The Prefill/Decode batch token limits are 8192/4096, and both roles use `--max-model-len 262144`.
 
 === "950DT products"

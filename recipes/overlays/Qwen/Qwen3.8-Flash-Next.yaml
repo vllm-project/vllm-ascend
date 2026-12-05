@@ -563,7 +563,8 @@ presets:
         label: Image and text (10K) / Decode
         description: >-
           This command runs one Decode rank. Run the four-rank loop in the A3 image-and-text 10K launch scripts
-          above the command to set the device pair, API port and Mooncake configuration for each rank.
+          above the command to set the device pair, API port, Mooncake configuration, and a disjoint
+          HCCL_NPU_SOCKET_PORT_RANGE (61500-61599 plus 100 * rank) for each rank.
         tp: 2
         args:
           - '--data-parallel-size'
@@ -599,7 +600,7 @@ presets:
             enforce_eager: ~
         env:
           ASCEND_RT_VISIBLE_DEVICES: $DECODE_DEVICES
-          HCCL_NPU_SOCKET_PORT_RANGE: 61500-61599
+          HCCL_NPU_SOCKET_PORT_RANGE: $DECODE_HCCL_NPU_SOCKET_PORT_RANGE
           HCCL_BUFFSIZE: '512'
           VLLM_SERVER_DEV_MODE: '1'
           VLLM_ENGINE_READY_TIMEOUT_S: '2400'
@@ -970,7 +971,6 @@ notes:
 
       ```bash
       unset VLLM_PP_LAYER_PARTITION
-      export HCCL_NPU_SOCKET_PORT_RANGE=61500-61599
       export HCCL_BUFFSIZE=512
 
       for DECODE_RANK in 0 1 2 3; do
@@ -979,9 +979,11 @@ notes:
           kv_port=$((32700 + DECODE_RANK * 20))
 
           DECODE_DEVICES="${first_device},$((first_device + 1))"
+          DECODE_HCCL_NPU_SOCKET_PORT_RANGE="$((61500 + DECODE_RANK * 100))-$((61599 + DECODE_RANK * 100))"
           DECODE_KV_CONFIG='{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":"'"$kv_port"'","kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":4,"pp_size":2,"pp_layer_partition":"24,24"},"decode":{"dp_size":4,"tp_size":2}}}'
 
           ASCEND_RT_VISIBLE_DEVICES="${DECODE_DEVICES}" \
+          HCCL_NPU_SOCKET_PORT_RANGE="${DECODE_HCCL_NPU_SOCKET_PORT_RANGE}" \
           vllm serve Eco-Tech/Qwen3.8-Flash-Next-w4a8 \
               --host 0.0.0.0 \
               --port "${DECODE_HTTP_PORT}" \
