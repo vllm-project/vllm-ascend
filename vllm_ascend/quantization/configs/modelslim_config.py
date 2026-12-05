@@ -1341,15 +1341,6 @@ class AscendModelSlimConfig(QuantizationConfig):
             from ..methods.kv_cache.hif8_c8 import validate_sparse_sfa_hif8
 
             validate_sparse_sfa_hif8(vllm_config, self.hif8_quant_layers)
-        # Validate: --kv-cache-dtype int8 requires a supported scheme (QFA
-        # INT8-GQA or C8); reject the checkpoint when none matches.
-        if vllm_config is not None and vllm_config.cache_config.cache_dtype == "int8":
-            if not (self.enable_qfa_int8_quant or self.enable_c8_quant):
-                raise ValueError(
-                    "--kv-cache-dtype int8 is set but the checkpoint does not declare "
-                    "any supported INT8 KV quantization scheme. Expected one of: "
-                    "QK_INT8_DYNAMIC_V_INT8 (per-layer quant_type) or C8 (kv_cache_type)."
-                )
         # TODO: enable_fa_quant is currently tied to MLA C8. Refactor later so that
         #  C8 quantization is determined uniformly from `quant_type`.
         if self.hif8_quant_layers and self.enable_fa_quant:
