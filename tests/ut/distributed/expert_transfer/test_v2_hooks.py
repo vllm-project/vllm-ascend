@@ -333,9 +333,38 @@ def test_quantized_execution_uses_slot_weights_ids_and_comm(load_hook_class):
         Parent,
         {"_EXTRA_CTX": context},
     )
-    binding = Mock()
+    binding = Mock(cpu_execution=None)
     binding.prepare.return_value = view, physical, execution_weights, slot_comm
     layer = SimpleNamespace(_expert_offload_binding=binding)
     assert cls().apply(layer, x, logical_weights, logical) is x
     binding.prepare.assert_called_once_with(layer, logical, logical_weights)
     assert context.moe_comm_method is original_comm
+
+
+def test_cpu_runtime_registers_the_initial_resident_slots(monkeypatch):
+    from vllm_ascend.distributed.expert_transfer import cpu_moe
+
+    runtime = Mock()
+    backend = ModuleType("cpu_moe_compute.runtime")
+    backend.CpuMoeRuntime = Mock(return_value=runtime)
+    monkeypatch.setitem(sys.modules, "cpu_moe_compute.runtime", backend)
+    monkeypatch.setattr(cpu_moe, "physical_device", lambda device: 3)
+    layer = torch.nn.Module()
+    layer.moe_config = SimpleNamespace(hidden_dim=64, intermediate_size_per_partition=128)
+    mapping = expert_offload.ExpertMapBuffer(4, torch.device("cpu"))
+    binding = SimpleNamespace(
+        resident={},
+        host_store=SimpleNamespace(prepared={}),
+        num_experts=4,
+        num_slots=2,
+        slot_to_expert=(2, 1),
+        top_k=1,
+        mapping=mapping,
+    )
+    layer._expert_offload_binding = binding
+    manager = ExpertOffloadManager()
+    config = SimpleNamespace(prefetch_enabled=False)
+    cpu_moe.initialize_cpu_experts(layer, manager, config, torch.device("cpu"))
+    assert runtime.add_layer.call_args.kwargs["mapping"].tolist() == [-1, 1, 0, -1]
+    assert binding.cpu_execution is runtime.add_layer.return_value
+    runtime.link_prefetch.assert_not_called()

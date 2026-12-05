@@ -93,6 +93,36 @@ and context parallelism are not supported by this offload path.
 | `num_device_experts` | int or null | `null` | Required when enabled. Resident expert slots per layer; must satisfy `top_k <= num_device_experts < num_experts`. |
 | `protected_positions` | int or null | `null` | Leading protected verification positions, including the anchor. Range: `1` through `num_speculative_tokens + 1`. Set together with `suffix_experts` to enable expert-pool routing. |
 | `suffix_experts` | int or null | `null` | Candidates contributed by each restricted verification row, from `0` through the supported router's TopK. Each row still selects TopK experts from the shared pool. |
+| `cpu_moe` | object | `{}` | Opt in to native CPU expert execution on single-device DeepSeek V4 W4A8 MXFP4 with SwiGLU clamp 10. |
+
+With CPU execution enabled, the target model passes the selected expert IDs and weights
+to the native dispatcher. DSpark draft execution and optional target-side expert-pool
+routing keep their usual MRV2 behavior. Prefill and decode batches larger than
+`max_num_tokens` use the full NPU expert pool. Graph capture uses padded token counts.
+
+| CPU option | Type | Default | Behavior |
+| --- | --- | --- | --- |
+| `enabled` | bool | `false` | Enable CPU execution within enabled expert offload. |
+| `max_num_tokens` | int | `1` | Capacity in token rows, including verification and padding. |
+| `cpuinfer_threads` | int or null | `null` | CPU compute threads. Automatic placement uses eligible physical cores after reserving service cores. |
+| `numa_nodes` | array or null | `null` | One NUMA node for compute. Automatic placement considers NPU locality. |
+| `threadpool_count` | int | `1` | One worker-local compute pool. |
+| `host_weight_numa_node` | int or null | `null` | Preferred node for shared pinned NZ bytes and compute. |
+| `native_dispatch_dma_cpu` | int or null | `null` | Optional logical CPU for the native DMA thread. |
+| `balance_max_transfers` | int | `32` | Maximum expert loads admitted per layer per step. |
+| `balance_npu_fixed_us` | float | `0.0` | Fixed NPU cost added to the measured CPU and copy cost model, in microseconds. |
+| `lrc_enabled` | bool | `false` | Use actual per-layer routing history when choosing an eviction victim. |
+| `prefetch_enabled` | bool | `false` | Use the next gate and router to predict transfers during the preceding layer. |
+| `prefetch_max_transfers` | int | `1` | Maximum speculative uploads per target layer per step. |
+| `diagnostics_enabled` | bool | `false` | Record native CPU and DMA timings. |
+| `diagnostics_dir` | string | `"cpu_moe_diagnostics"` | Directory for worker-local trace files. |
+
+Install the [Ascend-enabled CPU backend wheel](https://github.com/yxk-fdu/cpu_moe_compute/tree/3cdbbbb3c52e26e2503fa701c41a20aa4b0f5273/cpu_moe/backend)
+in the worker environment. V2 registers expert layers through `cpu_moe_compute.runtime.CpuMoeRuntime`.
+The backend supplies the dispatcher, policy and native operators.
+
+For one request with seven draft tokens, an example serving configuration is
+`{"expert_offload_config":{"enabled":true,"num_device_experts":84,"cpu_moe":{"enabled":true,"max_num_tokens":8}}}`.
 
 The optional DSpark expert pool is a **lossy optimization**: restricting expert
 choices can change generated text and model accuracy. Both routing fields must be

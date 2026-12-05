@@ -31,6 +31,16 @@ def validate_expert_offload_config(
         raise ValueError(
             "expert_offload_config.protected_positions and expert_offload_config.suffix_experts must be set together"
         )
+    cpu = expert_offload_config.cpu_moe
+    if cpu.enabled:
+        if not expert_offload_config.enabled:
+            raise ValueError("cpu_moe.enabled requires expert_offload_config.enabled")
+        if getattr(vllm_config.model_config.hf_text_config, "model_type", None) != "deepseek_v4":
+            raise ValueError("CPU MoE requires DeepSeek V4")
+        if cpu.numa_nodes is not None and (len(cpu.numa_nodes) != 1 or cpu.numa_nodes[0] < 0):
+            raise ValueError("CPU MoE requires one nonnegative NUMA node")
+        if cpu.numa_nodes and cpu.host_weight_numa_node not in (None, cpu.numa_nodes[0]):
+            raise ValueError("CPU MoE shared weights and compute must use the same NUMA node")
     pool_enabled = protected_positions is not None
     if pool_enabled and not expert_offload_config.enabled:
         raise ValueError("DSpark expert-pool routing requires enabled expert offload")

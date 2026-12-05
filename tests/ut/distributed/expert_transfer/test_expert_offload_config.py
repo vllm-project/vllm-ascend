@@ -190,3 +190,16 @@ def test_pool_validation_runs_during_config_derivation():
     _, vc, ac = make_pool_configs(protected=0)
     with pytest.raises(ValueError, match="protected_positions"):
         AscendConfig.derive_and_validate(ac, vc)
+
+
+def test_cpu_moe_requires_enabled_offload_and_deepseek_v4():
+    vc, ac = make_configs()
+    options = {"enabled": False, "num_device_experts": 8, "cpu_moe": {"enabled": True, "max_num_tokens": 8}}
+    with pytest.raises(ValueError, match="requires expert_offload_config.enabled"):
+        validate_expert_offload_config(TypeAdapter(ExpertOffloadConfig).validate_python(options), vc, ac)
+    options["enabled"] = True
+    cpu = TypeAdapter(ExpertOffloadConfig).validate_python(options)
+    with pytest.raises(ValueError, match="requires DeepSeek V4"):
+        validate_expert_offload_config(cpu, vc, ac)
+    vc.model_config.hf_text_config.model_type = "deepseek_v4"
+    validate_expert_offload_config(cpu, vc, ac)
