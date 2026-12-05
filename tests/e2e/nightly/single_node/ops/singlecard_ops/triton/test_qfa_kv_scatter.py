@@ -25,8 +25,8 @@ BLOCK_SIZE = 128
 DIM = 256
 FRAGS = DIM // 32
 ASCEND_ONLY = pytest.mark.skipif(
-    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
-    reason="Requires Ascend A2/A3/A5",
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3),
+    reason="The QFA INT8 KV cache targets A2/A3; A5 serves KV quantization through the mxfp8 path",
 )
 
 

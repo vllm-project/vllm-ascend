@@ -26,7 +26,7 @@
     3. Launch one Triton program per (token, head) pair: the grid is `T * H` and exact, so no tail masking is needed.
     4. Each program reads its token's block/pos indices (honoring their strides), then moves the head's `num_frags` rows of 32 bytes from the contiguous source to the destination computed from the supplied strides.
     5. Promote address coordinates to int64 and store the source bytes unchanged. No cache-wide temporary view or writeback is created.
-- **Supported modes**: Ascend NPU eager execution and ACL graph capture/replay with Triton-Ascend. Hardware validation was performed on Atlas A3 (Ascend 910_93) with CANN 9.2.0. Other platform validation is N/A; this document does not establish additional hardware support.
+- **Supported modes**: Ascend NPU eager execution and ACL graph capture/replay with Triton-Ascend. Hardware validation was performed on Atlas A3 (Ascend 910_93) with CANN 9.2.0, plus a one-time full-suite pass on A5 (the kernels are byte-level and architecture-independent). Production use targets A2/A3 only — A5 serves its KV quantization through the mxfp8 path — so the nightly gate runs on A2/A3.
 
 ## Parameters
 
