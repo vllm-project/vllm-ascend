@@ -1121,8 +1121,8 @@ class DeepseekV41DecoderLayer(nn.Module):
 
     def write_kv(self, hidden_states, pre_mix, positions, input_ids=None):
         """Project the attention input and write this layer's cache only."""
-        assert not self.use_sequence_parallel and self.prefill_context_parallel_size == 1
-        del positions, input_ids
+        del input_ids
+        assert self.prefill_context_parallel_size == 1
         x, _, _, _ = self.hc_pre(
             hidden_states,
             self.hc_attn_fn,
@@ -1131,6 +1131,8 @@ class DeepseekV41DecoderLayer(nn.Module):
             pre_mix,
         )
         x = self.input_layernorm(x)
+        if self.use_sequence_parallel:
+            x = sp_all_gather(x)[: positions.shape[0]]
         self.self_attn.write_kv(x)
 
     def forward(

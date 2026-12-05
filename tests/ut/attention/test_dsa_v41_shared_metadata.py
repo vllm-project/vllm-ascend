@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Consumer-specific V4.1 metadata and shared-buffer regressions."""
 
-from dataclasses import fields
+from dataclasses import fields, replace
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
@@ -15,6 +15,8 @@ from tests.ut.attention.test_dsa_v41_cp import builders as pcp_builders
 from vllm_ascend.attention import dsa_v41
 from vllm_ascend.attention.context_parallel import dsa_cp, dsa_v41_cp
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
+from vllm_ascend.models.deepseek_v41 import decoder_replay_state as replay_mod
+from vllm_ascend.models.deepseek_v41.decoder_replay_layers import AscendDecoderReplayLayers
 
 builders = pcp_builders
 
@@ -467,3 +469,234 @@ class TestSharedPCPMetadata:
         for scenario in ("prefill", "decode", "dummy", "empty"):
             _build_planes(owners, _batch(2, 0, scenario))
         forbidden.assert_not_called()
+
+
+def test_pcp_builder_can_skip_unconsumed_c2(builders, monkeypatch):
+    owner = builders(2, 0, specialized=True)["swa"]
+    batch = _batch(2, 0, "prefill")
+    common = batch.local.replace(pcp_context=batch.context, pcp_cache_group_idx=0)
+    normal = owner.build(0, common, common_v41_metadata={}, common_v41_batch_metadata={})
+    assert normal.c2_metadata is not None
+    monkeypatch.setattr(dsa_v41_cp, "build_v41_pcp_c2_metadata", Mock(side_effect=AssertionError))
+    compact = owner.build(0, common, build_pcp_c2=False)
+    assert compact.c2_metadata is None
+    torch.testing.assert_close(compact.slot_mapping, normal.slot_mapping)
+    torch.testing.assert_close(compact.block_table, normal.block_table)
+
+
+def test_compact_pcp_registers_and_builds_swa_slots(builders, monkeypatch):
+    template = builders(2, 0, specialized=True)["swa"]
+
+    class DeviceSWABuilder(dsa_v41_cp.AscendDSAV41PCPSWAMetadataBuilder):
+        def __init__(self, *args):
+            super().__init__(*args)
+            self._supports_device_ops = True
+
+    config = template.vllm_config
+    config.model_config.max_model_len = 128
+    layers = AscendDecoderReplayLayers(4, Mock(), [])
+    layers.smla_compress_ratios = (0,)
+    layers.pcp_tail_cache_names = set(template.layer_names)
+    state = replay_mod.DecoderReplayState(config, layers, torch.device("cpu"))
+    batch = _batch(2, 0, "prefill")
+    common = batch.local
+    local_batch = SimpleNamespace(
+        num_reqs=common.num_reqs,
+        num_scheduled_tokens=common.query_start_loc_cpu.diff().numpy(),
+        seq_lens=common.seq_lens,
+        seq_lens_np=common.seq_lens.numpy(),
+        is_prefilling_np=common.is_prefilling.numpy(),
+        max_query_len=common.max_query_len,
+        attn_state=common.attn_state,
+    )
+    monkeypatch.setattr(dsa_v41.DeepseekV41SWABackend, "get_builder_cls", lambda: DeviceSWABuilder)
+    groups = [
+        [
+            SimpleNamespace(
+                kv_cache_spec=template.kv_cache_spec, layer_names=names, backend=dsa_v41.DeepseekV41SWABackend
+            )
+        ]
+        for names in (["early.swa_cache"], template.layer_names)
+    ]
+    # Compact replay has no global padding, while local PCP lanes can be padded.
+    kept = sum(batch.lengths)
+    global_batch = batch.context.global_batch
+    global_batch.num_tokens_after_padding = kept
+    global_batch.positions = global_batch.positions[:kept]
+    slots = batch.context.global_slot_mappings[:, :kept]
+    context = replace(
+        batch.context, global_slot_mappings=slots, hidden_restore_idx=batch.context.hidden_restore_idx[:kept]
+    )
+    inputs = replay_mod.DecoderReplayInputs(
+        local_batch, (common.block_table_tensor,) * 2, slots, groups, common.query_start_loc.new_zeros(common.num_reqs)
+    )
+    monkeypatch.setattr(state, "_gather", Mock())
+    fused = Mock()
+    monkeypatch.setattr(replay_mod, "build_replay_swa_slots", fused)
+    state._initialize(inputs)
+    warm_slots, specs = fused.call_args.args
+    assert fused.call_args.kwargs == {"warmup": True}
+    assert warm_slots.shape == (2, 1)
+    assert specs.tolist() == [[1, template.kv_cache_spec.block_size]]
+    assert len(state.builders) == 1
+    _, names, owner = state.builders[0]
+    assert isinstance(owner, dsa_v41_cp.AscendDSAV41PCPSWAMetadataBuilder)
+    monkeypatch.setattr(
+        torch.ops._C_ascend,
+        "npu_sparse_flash_mla_metadata",
+        Mock(return_value=torch.ones(dsa_v41.V41_METADATA_BUFFER_SIZE, dtype=torch.int32)),
+        raising=False,
+    )
+    reference = owner.build(0, common.replace(pcp_context=context, pcp_cache_group_idx=1))
+    coords = reference.global_metadata.slot_mapping.clone().unsqueeze(0)
+    flat = reference.global_metadata.flat_slot_mapping.clone().unsqueeze(0)
+    fused.return_value = (coords, flat)
+    monkeypatch.setattr(owner._global_builder, "_build_cache_slots", Mock(side_effect=AssertionError))
+    state.num_tokens = common.num_input_tokens
+    state.num_actual_tokens = common.num_actual_tokens
+    state.replay_pcp_context = context
+    state.offsets[: common.num_reqs + 1].copy_(common.query_start_loc)
+    state.positions[: state.num_tokens].copy_(common.positions)
+    metadata = state._build_metadata(
+        inputs, common.query_start_loc_cpu.numpy(), gathered_slots=common.slot_mapping.expand(2, -1)
+    )[names[0]]
+    fused.assert_called_with(slots, specs)
+    assert coords.shape[1] == flat.shape[1] == sum(batch.lengths)
+    assert metadata.global_metadata.slot_mapping.data_ptr() == coords.data_ptr()
+    assert metadata.global_metadata.flat_slot_mapping.data_ptr() == flat.data_ptr()
+
+
+@pytest.mark.parametrize(
+    ("scenario", "ratios", "index_queries", "defer", "packed"),
+    [
+        ("mixed", (2,), {2}, False, False),
+        ("mixed", (2,), {2}, True, True),
+        ("mixed", (0, 2), set(), True, False),
+        ("empty", (0, 2), {2}, True, False),
+    ],
+)
+def test_compact_pcp_tail_shares_only_query_fields(
+    builders, monkeypatch, scenario, ratios, index_queries, defer, packed
+):
+    """Check per-cache slots and shared query metadata against independent builder results."""
+    rank = 1
+    owners = builders(2, rank, specialized=True)
+    second_swa = builders(2, rank, specialized=True)["swa"]
+    batch = _batch(2, rank, scenario)
+    common = batch.local
+    g = batch.context.global_batch
+    n = g.num_tokens
+    g.num_tokens_after_padding = n
+    slots = batch.context.global_slot_mappings[:, :n]
+    context = replace(
+        batch.context, global_slot_mappings=slots, hidden_restore_idx=batch.context.hidden_restore_idx[:n]
+    )
+    physical = [
+        (0, ["swa0"], owners["swa"]),
+        (1, ["swa1", "alias"], second_swa),
+        (1, ["long"], owners["long_kv"]),
+        (1, ["index"], owners["index_k"]),
+    ]
+    layers = AscendDecoderReplayLayers(4, Mock(), [])
+    layers.smla_compress_ratios = ratios
+    layers.indexer_compress_ratios = index_queries
+    config = owners["swa"].vllm_config
+    config.model_config.max_model_len = common.max_seq_len
+    config.model_config.hf_text_config.index_n_heads = 2
+    config.model_config.hf_text_config.index_head_dim = 2
+    state = replay_mod.DecoderReplayState(config, layers, torch.device("cpu"))
+    state.builders = physical
+    state.replay_pcp_context = context
+    state.num_tokens, state.num_actual_tokens = common.num_input_tokens, common.num_actual_tokens
+    state.offsets[: common.num_reqs + 1].copy_(common.query_start_loc)
+    state.positions[: state.num_tokens].copy_(common.positions)
+    state.replay_start[: common.num_reqs].copy_((common.seq_lens - common.query_start_loc.diff()).clamp_min(0))
+    floor = state.replay_start[: common.num_reqs]
+    state.slots = slots
+    specs = torch.tensor([[i, owner.kv_cache_spec.block_size] for i, _, owner in physical[:2]])
+    query_owners = {
+        (kind, owner.kv_cache_spec.tokens_per_state): owner
+        for kind, owner in owners.items()
+        if kind != "compressor_state"
+    }
+    state.pcp_tail = replay_mod._PCPTailCaches({0, 1}, query_owners, [0, 1], specs, (PREFIXES["swa"],))
+    local_batch = SimpleNamespace(
+        num_reqs=common.num_reqs,
+        num_scheduled_tokens=common.query_start_loc_cpu.diff().numpy(),
+        seq_lens=common.seq_lens,
+        seq_lens_np=common.seq_lens_cpu.numpy(),
+        is_prefilling_np=common.is_prefilling.numpy(),
+        max_query_len=common.max_query_len,
+        attn_state=common.attn_state,
+    )
+    tables = (common.block_table_tensor, common.block_table_tensor + 16)
+    inputs = replay_mod.DecoderReplayInputs(local_batch, tables, slots, [], floor)
+    op_output = torch.arange(dsa_v41.V41_METADATA_BUFFER_SIZE, dtype=torch.int32)
+    mla, qli = Mock(return_value=op_output), Mock(return_value=op_output + 1)
+    monkeypatch.setattr(torch.ops._C_ascend, "npu_sparse_flash_mla_metadata", mla, raising=False)
+    monkeypatch.setattr(torch.ops._C_ascend, "npu_quant_lightning_indexer_v2_metadata", qli, raising=False)
+
+    expected = {}
+    for group, names, owner in physical:
+        owner._supports_device_ops = True
+        local_common = common.replace(
+            block_table_tensor=tables[group], pcp_context=context, pcp_cache_group_idx=group, replay_start=floor
+        )
+        expected[names[0]] = owner.build(0, local_common)
+        monkeypatch.setattr(owner, "build", Mock(side_effect=AssertionError("per-group PCP build")))
+        monkeypatch.setattr(owner._global_builder, "build", Mock(side_effect=AssertionError("per-group global build")))
+        owner._device_metadata_enabled = defer
+    coord = torch.stack([expected[name].global_metadata.slot_mapping for name in ("swa0", "swa1")])
+    flat = torch.stack([expected[name].global_metadata.flat_slot_mapping for name in ("swa0", "swa1")])
+    monkeypatch.setattr(replay_mod, "build_replay_swa_slots", Mock(return_value=(coord, flat)))
+    if packed:
+        backend = SimpleNamespace(mixed_quant_sparse_flash_mla_metadata=mla, quant_lightning_indexer_metadata=qli)
+        for owner in query_owners.values():
+            owner._uses_a5_packed_cache = True
+            owner._device_backend = backend
+        swa = owners["swa"]
+        swa._a5_smla_metadata = torch.empty_like(op_output)
+        swa._a5_smla_length_rows = torch.empty(state.num_tokens, 1, dtype=torch.int32)
+    mla.reset_mock()
+    qli.reset_mock()
+    visible = Mock(wraps=dsa_v41.build_replay_swa_visible_lens)
+    monkeypatch.setattr(dsa_v41, "build_replay_swa_visible_lens", visible)
+    tasks = [] if defer else None
+    out = state._build_metadata(inputs, common.query_start_loc_cpu.numpy(), tasks=tasks)
+    if defer:
+        assert mla.call_count == qli.call_count == 0
+        for task in tasks:
+            task.run()
+    has_queries = bool(common.num_actual_tokens)
+    assert visible.call_count == int(has_queries)
+    assert mla.call_count == len(ratios) * has_queries
+    assert qli.call_count == int(bool(index_queries) and has_queries)
+    assert out["alias"] is out["swa1"]
+    for group, names, _ in physical:
+        m, ref = out[names[0]], expected[names[0]]
+        assert m.block_table.data_ptr() == tables[group].data_ptr()
+        assert m.hidden_restore_idx is context.hidden_restore_idx
+        assert m.seq_lens.data_ptr() == out["swa0"].seq_lens.data_ptr()
+        for field in ("query_start_loc", "seq_lens", "cache_seq_lens"):
+            torch.testing.assert_close(getattr(m, field), getattr(ref, field))
+        if names[0].startswith("swa"):
+            torch.testing.assert_close(m.global_metadata.slot_mapping, ref.global_metadata.slot_mapping)
+            torch.testing.assert_close(m.global_metadata.flat_slot_mapping, ref.global_metadata.flat_slot_mapping)
+            assert m.global_metadata.num_prefills == ref.global_metadata.num_prefills
+            if has_queries:
+                assert m.ori_topk_length is out["swa0"].ori_topk_length
+                torch.testing.assert_close(m.ori_topk_length, ref.ori_topk_length)
+                torch.testing.assert_close(m.cos[LAYER], ref.cos[LAYER])
+        else:
+            assert m.global_metadata is None
+    if has_queries:
+        assert out["long"].cache_seq_lens is out["index"].cache_seq_lens
+        assert out["long"].cmp_residual is out["index"].cmp_residual
+        if packed:
+            assert out["long"].smla_metadata is None
+            assert set(out["swa0"].a5_smla_plans) == set(ratios)
+            assert out["swa0"].a5_smla_plans is out["swa1"].a5_smla_plans
+        else:
+            torch.testing.assert_close(out["long"].smla_metadata, expected["long"].smla_metadata)
+        assert (out["swa0"].smla_metadata is not None) == (0 in ratios)
+        assert (out["index"].qli_metadata is not None) == bool(index_queries)

@@ -234,16 +234,16 @@ class AscendDSAV41PCPMetadata(AscendDSAV41Metadata):
     local_num_tokens_after_padding: int
     # Maps scheduler token order to the rank-major gathered layout.
     hidden_restore_idx: torch.Tensor
-    c2_metadata: V41PCPC2Metadata
+    c2_metadata: V41PCPC2Metadata | None
 
     @classmethod
     def from_local_metadata(
         cls,
         local: AscendDSAV41Metadata,
-        global_metadata: AscendDSAV41Metadata,
+        global_metadata: AscendDSAV41Metadata | None,
         local_num_tokens_after_padding: int,
         hidden_restore_idx: torch.Tensor,
-        c2_metadata: V41PCPC2Metadata,
+        c2_metadata: V41PCPC2Metadata | None,
     ) -> "AscendDSAV41PCPMetadata":
         values = {field.name: getattr(local, field.name) for field in fields(AscendDSAV41Metadata)}
         values["global_metadata"] = global_metadata
@@ -465,6 +465,8 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
         common_attn_metadata: AscendCommonAttentionMetadata,
         fast_build=False,
         num_actual_reqs: int | None = None,
+        *,
+        build_pcp_c2: bool = True,
         **kwargs: Any,
     ) -> AscendDSAV41Metadata:
         pcp_context = common_attn_metadata.pcp_context
@@ -590,7 +592,7 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
         if not needs_global_metadata:
             return local_metadata
         c2_metadata = shared.get("c2_metadata")
-        if c2_metadata is None:
+        if build_pcp_c2 and c2_metadata is None:
             batch = pcp_context.global_batch
             c2_metadata = build_v41_pcp_c2_metadata(
                 batch,
@@ -671,6 +673,7 @@ class AscendDSAV41PCPImpl(_ReplicatedCacheImpl):
         from vllm_ascend.ops.triton.compressor.compressor_triton import write_pcp_ring_rows
 
         c2_metadata = local_metadata.swa.c2_metadata
+        assert c2_metadata is not None
         compressor = attn.compressor
         hidden_states_fp32 = hidden_states.float()
         kv, scores = compressor.wkv(hidden_states_fp32), compressor.wgate(hidden_states_fp32)

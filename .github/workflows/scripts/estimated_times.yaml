@@ -161,6 +161,7 @@ estimated_times:
   tests/e2e/pull_request/four_card/_310p/test_moe_model_310p.py: 400
   tests/e2e/pull_request/four_card/context_parallel/test_accuracy_v2.py: 1410
   tests/e2e/pull_request/four_card/context_parallel/test_deepseek_v4.py: 810
+  tests/e2e/pull_request/four_card/context_parallel/test_deepseek_v41_replay.py: 30
   tests/e2e/pull_request/four_card/context_parallel/test_prefix_caching_cp.py: 210
   tests/e2e/pull_request/four_card/model_runner_v2/test_deepseek_v4.py: 1630
   tests/e2e/pull_request/four_card/model_runner_v2/test_qwen35_pp_mtp.py: 340
