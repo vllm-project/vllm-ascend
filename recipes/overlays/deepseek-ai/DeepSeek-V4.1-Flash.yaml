@@ -16,12 +16,23 @@ hardware_notes:
       and the A2 W4A8 two-node preset selected: Simple KV Offload does not compose
       with this PD lane, and the Baseline command has no Ascend PD wiring.
 
-      The rendered `docker run` pins 512g of shared memory. Host IPC has to
-      coexist with it, but the renderer emits only one of the two flags, so add
-      the IPC flag yourself:
+      The rendered `docker run` covers the NPU device nodes and the driver,
+      DCMI and `npu-smi` mounts. A validated A2 host also needs the entries
+      below, which the renderer does not emit.
 
       **Both nodes**
-      - add `--ipc=host` to the Docker command
+      - add `--ipc=host`; the command pins 512g of shared memory for the Engram
+        CPU offload and the local DP shared memory, and the renderer emits only
+        one of the two IPC flags
+      - add `--device /dev/devmm_svm`
+      - add `-v /usr/local/sbin/npu-smi:/usr/local/sbin/npu-smi`
+      - add `-v /etc/hccn.conf:/etc/hccn.conf` so HCCL can read the RoCE
+        configuration
+      - add `-v /var/log/npu:/var/log/npu`
+      - mount the checkpoint directory read-only at the same path on both
+        nodes, and serve that path instead of the repository id
+      - do not `pkill vllm` inside the container; restart it with `docker
+        restart` so the NPU processes exit with their parent
     link:
       label: vLLM Ascend DeepSeek-V4.1-Flash tutorial
       href: https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/DeepSeek-V4.1-Flash.html
@@ -92,13 +103,13 @@ variants:
       A2 uses eight devices per node and A3 uses sixteen.
     supported_hardware: [ascend_910b, ascend_910c]
     supported_features: [tool_calling, reasoning, spec_decoding]
-    min_vllm_version: '0.32.0'
+    min_vllm_version: '0.34.0'
     install:
       pip: false
       docker:
         command: 'docker pull "quay.io/ascend/vllm-ascend:${ASCEND_IMAGE_TAG:?Set ASCEND_IMAGE_TAG for your hardware}"'
         note: >-
-          Set ASCEND_IMAGE_TAG=v0.32.0rc1 for A2 or
+          Set ASCEND_IMAGE_TAG=v0.34.0rc1 for A2 or
           ASCEND_IMAGE_TAG=v0.34.0rc1-a3 for A3 before running the pull command.
     tp:
       ascend_910b: 1
@@ -125,14 +136,16 @@ variants:
       VLLM_USE_V2_MODEL_RUNNER: '1'
     hardware_overrides:
       ascend_910b:
-        docker_image: quay.io/ascend/vllm-ascend:v0.32.0rc1
+        docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1
         docker_shm_size: "512g"
         docker_serve_command: vllm serve
         install:
           pip: false
           docker:
-            note: Run `export ASCEND_IMAGE_TAG=v0.32.0rc1` before pulling the A2 image.
-            vllm_version: '0.32.0'
+            note: >-
+              Run `export ASCEND_IMAGE_TAG=v0.34.0rc1`
+              before pulling the A2 image.
+            vllm_version: '0.34.0'
         extra_args:
           - '--gpu-memory-utilization'
           - '0.97'
@@ -147,11 +160,9 @@ variants:
         extra_env:
           HCCL_OP_EXPANSION_MODE: AIV
           HCCL_CONNECT_TIMEOUT: '1200'
-          VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '30000'
-          VLLM_ENGINE_READY_TIMEOUT_S: '360000'
-          OMP_NUM_THREADS: '1'
-          TASK_QUEUE_ENABLE: '1'
-          PYTHONHASHSEED: '0'
+          HCCL_INTRA_ROCE_ENABLE: '1'
+          VLLM_ENGINE_READY_TIMEOUT_S: '36000'
+          PYTHONUNBUFFERED: '1'
       ascend_910c:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a3
         docker_ipc: host
@@ -221,10 +232,10 @@ presets:
     # opt-in through this preset, so selecting ascend_910b + pd_cluster lands
     # here instead of the Baseline command, which has no Ascend PD wiring.
     default: true
-    # The tutorial places the proxy on the prefill node, where the builder's
-    # client-facing default (30000) collides with the prefill Mooncake
-    # handshake port. Pin the tutorial's 2999 instead.
-    router_port: 2999
+    # The proxy runs on the prefill node, where the builder's client-facing
+    # default (30000) collides with the prefill Mooncake handshake port. Pin
+    # the validated 9050 instead.
+    router_port: 9050
     select:
       pd_router: ascend
       pd_connector: mooncake_ascend
@@ -239,30 +250,43 @@ presets:
       label: vLLM Ascend DeepSeek-V4.1-Flash tutorial
       href: https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/DeepSeek-V4.1-Flash.html
       key: dsv41-a2-w4a8-pd
-      revision: '2026-11-13'
+      revision: '2026-12-03'
+    # Both roles pull KV from their peer with MooncakeConnectorV2 in batch
+    # mode; KV ports are the validated 30000/30100. The edit targets the
+    # catalog connector by name so a composed KV-offload tier stays intact
+    # when one is enabled.
+    json_args:
+      '--kv-transfer-config':
+        MooncakeConnectorV2:
+          kv_connector_extra_config:
+            pull_transfer_mode: batch
+    # The base recipe's pd_cluster env sets VLLM_DEEP_GEMM_WARMUP=skip for the
+    # NVIDIA lane; DeepGEMM is not built on Ascend, so restate vLLM's default.
+    env:
+      VLLM_DEEP_GEMM_WARMUP: relax
     runbook: |
       ## Topology
 
       One prefill node and one decode node, eight Ascend 910B4 (64 GB) each,
       fronted by the Ascend proxy. Validated lane: prefill DP2 x TP1 x PCP4,
-      decode DP8 x TP1, KV transfer over MooncakeHybridConnector, DSpark
-      drafts five tokens. The rendered commands carry this layout directly:
-      prefill starts two HTTP servers on ports 8001-8002, decode one on 8002,
-      and the DP RPC ports are taken from `$PREFILL_DP_RPC_PORT` and
-      `$DECODE_DP_RPC_PORT`, which must be reachable between the two nodes and
-      must not collide with the HTTP ports.
+      decode DP8 x TP1, KV transfer over MooncakeConnectorV2 with
+      `pull_transfer_mode: batch`, DSpark drafts five tokens.
 
-      The preset pins the Ascend proxy to port 2999, the port the tutorial
-      uses. That matters when the proxy runs on the prefill node: the builder's
-      client-facing default is 30000, which is also the prefill pool's Mooncake
-      handshake port, so the two would collide.
+      The rendered commands launch each local DP rank from vLLM's multi-port
+      supervisor, which assigns `TP x PCP` devices per rank: prefill starts two
+      HTTP servers from `--port` (17100-17101), decode eight (17100-17107).
+      Both pools use the rendered DP RPC port 19321. Each pool coordinates on
+      its own node, so the port only has to be free there. The Ascend proxy
+      lists all ten endpoints and binds port 9050 for clients.
 
       ## Environment
 
-      Set the node IP and NIC per host. The Docker commands expose the NPU mask
-      and pin 512g of shared memory; add `--ipc host` on both nodes so host IPC
-      and that shared-memory size coexist, then give each DP rank its own device
-      slice.
+      Set `$PREFILL_NODE_1`, `$DECODE_NODE_1` and `$IFACE_NAME` per host.
+      Both nodes run HCCL over the data network with
+      `HCCL_INTRA_ROCE_ENABLE=1`; prefill uses `HCCL_BUFFSIZE` 1024 and decode
+      1800. The hardware note above lists the Docker flags and mounts to add
+      on top of the rendered command, and the checkpoint mount both nodes
+      share.
     roles:
       prefill:
         nodes: 1
@@ -276,6 +300,12 @@ presets:
         # vram_minimum_gb (529) > one node (8 x 64 GB) sizes two nodes per pool.
         pp: 1
         args:
+          # Base HTTP port; the multi-port supervisor binds one per local DP
+          # rank, so prefill serves 17100-17101.
+          - '--port'
+          - '17100'
+          - '--data-parallel-rpc-port'
+          - '19321'
           - '--max-num-batched-tokens'
           - '4096'
           - '--max-num-seqs'
@@ -283,6 +313,8 @@ presets:
           - '--enforce-eager'
           - '--swa-bounded-replay'
           - '--enable-prefix-caching'
+          - '--kv-cache-memory-bytes'
+          - '4900000000'
           - '--additional-config'
           - '{"enable_cpu_binding":true,"enable_fused_mc2":2,"enable_flashcomm1":false,"enable_shared_expert_dp":true}'
         env:
@@ -293,25 +325,25 @@ presets:
           GLOO_SOCKET_IFNAME: $IFACE_NAME
           TP_SOCKET_IFNAME: $IFACE_NAME
         json_args:
-          --kv-transfer-config:
-            kv_connector: MooncakeHybridConnector
-            kv_role: kv_producer
+          '--kv-transfer-config':
             kv_port: '30000'
-            kv_connector_extra_config:
-              # Drop any KV-offload tier the catalogue composes: the validated
-              # lane runs the transfer connector alone.
-              connectors: null
-              prefill: { dp_size: 2, tp_size: 1, pcp_size: 4 }
-              decode: { dp_size: 8, tp_size: 1 }
       decode:
         nodes: 1
         parallelism: dep
-        data_parallel_lb: internal
+        # One HTTP endpoint per local DP rank, matching the proxy's eight
+        # decode endpoints in the validated lane.
+        data_parallel_lb: external
         tp: 1
         # Same reason as prefill: opt into the authored node count so the
         # 529 GB estimate does not size two decode nodes.
         pp: 1
         args:
+          # Decode serves 17100-17107, one endpoint per local DP rank. The
+          # pools share a port range because they run on separate hosts.
+          - '--port'
+          - '17100'
+          - '--data-parallel-rpc-port'
+          - '19321'
           - '--prefill-context-parallel-size'
           - '1'
           - '--max-num-batched-tokens'
@@ -333,17 +365,12 @@ presets:
           GLOO_SOCKET_IFNAME: $IFACE_NAME
           TP_SOCKET_IFNAME: $IFACE_NAME
         json_args:
-          --speculative-config:
-            enforce_eager: false
-          --compilation-config:
+          '--speculative-config':
+            enforce_eager: true
+          '--compilation-config':
             cudagraph_mode: FULL_DECODE_ONLY
-          --kv-transfer-config:
-            kv_connector: MooncakeHybridConnector
-            kv_role: kv_consumer
+          '--kv-transfer-config':
             kv_port: '30100'
-            kv_connector_extra_config:
-              prefill: { dp_size: 2, tp_size: 1, pcp_size: 4 }
-              decode: { dp_size: 8, tp_size: 1 }
   ascend_a3_w4a8_pd:
     label: Ascend A3 W4A8 1P1D (DP4/PCP4 + DP16)
     hardware: ascend_910c
