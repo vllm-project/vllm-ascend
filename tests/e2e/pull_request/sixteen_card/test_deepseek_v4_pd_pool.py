@@ -127,7 +127,7 @@ def _pool_config(contribute: bool = True, master_port: int | None = None) -> Moo
         metrics_port=get_open_port(),
         # Official DeepSeek-V PD pooling master flag: keep slow-compiling
         # workers registered during the multi-minute engine startup.
-        master_extra_args=["--client_ttl=120"],
+        master_extra_args=("--client_ttl=120",),
     )
 
 
