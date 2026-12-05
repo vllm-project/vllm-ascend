@@ -1,0 +1,8 @@
+pr: 24742
+entries:
+  - category: performance
+    text: >
+      For Ascend 950 MXFP8 inference with weight_nz_mode enabled, eligible
+      shared-expert gate/up projections can use a Cube-only matmul path to
+      reduce vector-core contention with MoE dispatch. No additional
+      configuration is required.
