@@ -1,0 +1,164 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Eager pure-prefill integration; unsupported inputs retain the FLA path."""
+
+import math
+
+import torch
+from vllm.logger import logger
+
+from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+
+from .compiler import load_specification
+from .runtime import get_runtime
+from .specification import Specification, validate_boundaries
+
+
+def prepare_fused_prefill_workspace(device):
+    """Account persistent buffers during the model's memory profiling forward.
+
+    Use the execution stream and the configured bundle; core/Norm share the pool.
+    All GDN layers share this pool; no kernel or per-layer workspace is created.
+    """
+    config = get_ascend_config().gdn_prefill_config
+    if config.backend != "tilelang_fused":
+        return
+    import torch
+
+    runtime = get_runtime(config.fuse_norm, config.artifact_dir)
+    stream = torch.npu.current_stream(device).stream_id
+    before = torch.npu.memory_allocated(device)
+    runtime.prepare_workspace(device, stream)
+
+    logger.info(
+        "Fused ChunkGDN profile workspace: stream=%s added_bytes=%s",
+        stream,
+        torch.npu.memory_allocated(device) - before,
+    )
+
+
+def try_fused_prefill(layer, q, k, v, g, beta, initial, meta, output, z):
+    config = get_ascend_config().gdn_prefill_config
+    spec = load_specification(config.artifact_dir)
+    scale = k.shape[-1] ** -0.5
+    is_a3 = get_current_hardware_profile().supports(HardwareCapability.TILELANG_FUSED_GDN_PREFILL)
+    eager = layer.model_config.enforce_eager
+    supported, reason = is_supported(q, k, v, g, beta, initial, scale, meta, is_a3=is_a3, eager=eager, spec=spec)
+    if not supported:
+        logger.warning_once("Fused ChunkGDN falls back to FLA: %s", reason)
+        return None
+    norm = layer.norm
+    fuse_norm = (
+        config.fuse_norm
+        and norm.eps == 1e-6
+        and norm.norm_before_gate
+        and norm.group_size is None
+        and (norm.activation == spec.activation or (spec.activation == "silu" and norm.activation == "swish"))
+    )
+    if fuse_norm:
+        fuse_norm, _ = is_supported(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            initial,
+            scale,
+            meta,
+            is_a3=is_a3,
+            eager=eager,
+            post_norm=True,
+            z=z,
+            weight=norm.weight,
+            spec=spec,
+        )
+    result, state = get_runtime(fuse_norm, config.artifact_dir)(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        initial,
+        scale,
+        meta,
+        output=output,
+        z=z if fuse_norm else None,
+        weight=norm.weight if fuse_norm else None,
+        # QKV/Z projections, gates, gathered initial state and the destination
+        # are produced on this execution stream. Weights/arena outlive the call.
+        stream_ordered=True,
+    )
+    return result, state, fuse_norm
+
+
+HEAD_DIM = 128
+
+
+def is_supported(
+    q, k, v, g, beta, initial_state, scale, meta, *, is_a3, eager, post_norm=False, z=None, weight=None, spec=None
+):
+    spec = spec or Specification()
+    key_heads, value_heads = spec.key_heads, spec.value_heads
+    if not is_a3 or not eager:
+        return False, "requires_A3_eager"
+    if q.device.type != "npu" or any(t.device != q.device for t in [k, v, g, beta, initial_state]):
+        return False, "device"
+    if any(t.dtype != torch.bfloat16 for t in [q, k, v, beta]) or g.dtype != torch.float32:
+        return False, "input_dtype"
+    if meta is None or getattr(meta, "head_sharded_pcp", False):
+        return False, "metadata_or_PCP"
+    cu = getattr(meta, "cu_seqlens_host", None)
+    if not isinstance(cu, (tuple, list)) or len(cu) < 2:
+        return False, "host_boundaries"
+    if cu[0] != 0 or any(a > b for a, b in zip(cu, cu[1:])):
+        return False, "invalid_boundaries"
+    sequences, tokens = len(cu) - 1, int(cu[-1])
+    try:
+        validate_boundaries(cu, spec)
+    except ValueError:
+        return False, "capacity"
+    if not isinstance(scale, (int, float)) or not math.isclose(scale, HEAD_DIM**-0.5, rel_tol=1e-7):
+        return False, "scale"
+    for tensor, heads, dimension in [
+        (q, key_heads, HEAD_DIM),
+        (k, key_heads, HEAD_DIM),
+        (v, value_heads, HEAD_DIM),
+        (g, value_heads, None),
+        (beta, value_heads, None),
+    ]:
+        shape = tuple(tensor.shape)
+        rank = 3 if dimension else 2
+        if len(shape) == rank + 1 and shape[0] == 1:
+            shape = shape[1:]
+        expected = (tokens, heads, dimension) if dimension else (tokens, heads)
+        if shape != expected:
+            return False, "heads_or_shape"
+        strides = tuple(tensor.stride())[-rank:]
+        span = 1 + sum((n - 1) * stride for n, stride in zip(shape, strides))
+        if any(stride <= 0 or stride >= 2**31 for stride in strides):
+            return False, "stride"
+        if dimension and strides[-1] != 1:
+            return False, "last_stride"
+        if tokens and not 0 < span < 2**31:
+            return False, "span"
+    if (
+        initial_state.dtype != torch.float32
+        or not initial_state.is_contiguous()
+        or tuple(initial_state.shape) != (sequences, value_heads, HEAD_DIM, HEAD_DIM)
+    ):
+        return False, "state_contract"
+    if post_norm:
+        if z is None or weight is None or z.device != q.device or weight.device != q.device:
+            return False, "norm_inputs"
+        if z.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16:
+            return False, "norm_dtype"
+        shape = tuple(z.shape)
+        if len(shape) == 4 and shape[0] == 1:
+            shape = shape[1:]
+        if shape != (tokens, value_heads, HEAD_DIM) or tuple(weight.shape) != (HEAD_DIM,) or not weight.is_contiguous():
+            return False, "norm_shape"
+        strides = tuple(z.stride())[-3:]
+        span = 1 + sum((n - 1) * s for n, s in zip(shape, strides))
+        if strides[-1] != 1 or any(s <= 0 or s >= 2**31 for s in strides) or (tokens and not 0 < span < 2**31):
+            return False, "norm_stride"
+    return True, "supported"
