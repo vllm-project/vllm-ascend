@@ -121,6 +121,19 @@ Install the [Ascend-enabled CPU backend wheel](https://github.com/yxk-fdu/cpu_mo
 in the worker environment. V2 registers expert layers through `cpu_moe_compute.runtime.CpuMoeRuntime`.
 The backend supplies the dispatcher, policy and native operators.
 
+On an Ascend 950 worker with the matching wheel installed, run the following
+from the vllm-ascend checkout to verify one MoE layer against a full-NPU
+reference. The test uses small packed expert weights and exercises both eager
+execution and repeated ACL Graph replay with changing routes.
+
+```bash
+python -c "import torch_npu; from cpu_moe_compute import _kernels, _dispatch, _stream_wait"
+python -m pytest -q -rs tests/e2e/pull_request/one_card/test_expert_offload_a5.py::test_cpu_moe_matches_full_npu
+```
+
+A passing result verifies the layer on that worker. A skip indicates that a
+hardware or package prerequisite is missing.
+
 For one request with seven draft tokens, an example serving configuration is
 `{"expert_offload_config":{"enabled":true,"num_device_experts":84,"cpu_moe":{"enabled":true,"max_num_tokens":8}}}`.
 

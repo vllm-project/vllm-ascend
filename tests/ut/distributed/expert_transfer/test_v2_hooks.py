@@ -340,6 +340,68 @@ def test_quantized_execution_uses_slot_weights_ids_and_comm(load_hook_class):
     assert context.moe_comm_method is original_comm
 
 
+@pytest.mark.parametrize("failure", [None, "npu", "wait", "combine"])
+def test_cpu_expert_apply_joins_routed_output_and_restores_comm(load_hook_class, failure):
+    original_comm, slot_comm, view = object(), object(), object()
+    context = SimpleNamespace(moe_comm_method=original_comm)
+    logical_ids = torch.tensor([[4, 5]])
+    physical_ids = torch.tensor([[1, 0]])
+    logical_weights = torch.tensor([[0.75, 0.25]])
+    npu_weights = torch.tensor([[0.75, 0.0]])
+    x = torch.tensor([[2.0, 4.0]])
+    npu_output = x * 0.75
+    cpu_output = x * -0.25
+    shared_experts = Mock()
+    shared_input = x + 10
+    result = SimpleNamespace(routed_out=npu_output)
+    events = []
+
+    def record(stage):
+        events.append(stage)
+        if failure == stage:
+            raise RuntimeError(stage)
+
+    class Parent:
+        def apply(self, **kwargs):
+            assert context.moe_comm_method is slot_comm
+            assert kwargs["layer"] is view and kwargs["x"] is x
+            assert kwargs["topk_ids"] is physical_ids and kwargs["topk_weights"] is npu_weights
+            assert kwargs["shared_experts"] is shared_experts and kwargs["shared_experts_input"] is shared_input
+            record("npu")
+            return result
+
+    def wait():
+        record("wait")
+        return cpu_output
+
+    def combine(device, host):
+        assert device is npu_output and host is cpu_output
+        record("combine")
+        return device + host
+
+    method = load_hook_class(
+        "vllm_ascend/distributed/expert_transfer/expert_offload_method.py",
+        "ExpertOffloadMoEMethod",
+        {"apply"},
+        Parent,
+        {"_EXTRA_CTX": context},
+    )()
+    binding = Mock(cpu_execution=object())
+    task = SimpleNamespace(wait=wait, combine=combine)
+    binding.prepare_cpu.return_value = view, physical_ids, npu_weights, slot_comm, task
+    layer = SimpleNamespace(_expert_offload_binding=binding)
+
+    with pytest.raises(RuntimeError, match=f"^{failure}$") if failure else nullcontext():
+        output = method.apply(layer, x, logical_weights, logical_ids, shared_experts, shared_input)
+        assert output is result
+        torch.testing.assert_close(output.routed_out, torch.tensor([[1.0, 2.0]]))
+
+    assert events == (["npu", "wait"] if failure in ("npu", "wait") else ["npu", "wait", "combine"])
+    assert context.moe_comm_method is original_comm
+    binding.prepare_cpu.assert_called_once_with(layer, x, logical_ids, logical_weights)
+    shared_experts.assert_not_called()
+
+
 def test_cpu_runtime_registers_the_initial_resident_slots(monkeypatch):
     from vllm_ascend.distributed.expert_transfer import cpu_moe
 
