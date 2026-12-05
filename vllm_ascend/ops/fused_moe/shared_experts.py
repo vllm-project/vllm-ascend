@@ -1309,6 +1309,7 @@ class AscendSharedExperts:
         milestones: RoutedMoEMilestones,
         defer_output_wait: bool = False,
         submitted_gate_up: SubmittedSharedExpertGateUp | None = None,
+        early_reduce_scatter: bool = False,
     ) -> torch.Tensor:
         mode = self.parallel_mode()
         if submitted_gate_up is None:
@@ -1336,10 +1337,11 @@ class AscendSharedExperts:
                 SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY,
                 SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL,
             ):
-                self._wait_for_milestone(
-                    milestones.routed_finalize_done,
-                    "routed_finalize_done",
-                )
+                if not early_reduce_scatter:
+                    self._wait_for_milestone(
+                        milestones.routed_finalize_done,
+                        "routed_finalize_done",
+                    )
                 shared_out = self._pad_and_reduce_scatter(shared_out)
 
         if self.multistream_overlap and (

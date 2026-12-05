@@ -53,6 +53,148 @@ from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import vllm_version_is
 
 
+@pytest.mark.parametrize("has_capture_callback", [False, True])
+def test_latent_moe_topk_stream_waits_for_down_quant(monkeypatch, has_capture_callback):
+    routed = AscendRoutedExperts.__new__(AscendRoutedExperts)
+    nn.Module.__init__(routed)
+    router = AscendFusedTopKRouter(top_k=2, global_num_experts=16)
+    if has_capture_callback:
+        router.capture_fn = MagicMock()
+    routed.router = router
+    order = MagicMock()
+    routed._select_experts = order.select
+    main, auxiliary, logits = order.main, order.auxiliary, order.logits
+    weights, ids = order.weights, order.ids
+    order.select.return_value = (weights, ids)
+    latent, quant_done = torch.empty(3, 8), object()
+    monkeypatch.setattr(torch.npu, "current_stream", lambda: main)
+    monkeypatch.setattr(routed_experts_module, "_latent_moe_routing_stream", lambda: auxiliary)
+    monkeypatch.setattr(routed_experts_module, "npu_stream_switch", lambda _stream: nullcontext())
+
+    selected = routed._select_experts_with_overlap(latent, logits, False, quant_done)
+
+    if has_capture_callback:
+        assert selected == (weights, ids, main.record_event.return_value)
+        assert order.mock_calls == [call.select(latent, logits, False), call.main.record_event()]
+    else:
+        assert selected == (weights, ids, auxiliary.record_event.return_value)
+        assert order.mock_calls == [
+            call.auxiliary.wait_event(quant_done),
+            call.logits.record_stream(auxiliary),
+            call.select(latent, logits, False),
+            call.auxiliary.record_event(),
+            call.main.wait_event(auxiliary.record_event.return_value),
+            call.weights.record_stream(main),
+            call.ids.record_stream(main),
+        ]
+
+
+@pytest.mark.parametrize("separate_communicators", [False, True])
+def test_latent_moe_sets_shared_expert_milestones(monkeypatch, separate_communicators):
+    runner = AscendMoERunner.__new__(AscendMoERunner)
+    nn.Module.__init__(runner)
+    order = MagicMock()
+    x, logits = torch.empty(3, 8), torch.empty(3, 16)
+    latent, shared = torch.empty(3, 4), torch.empty(24, 8)
+    projection = SimpleNamespace(prepare_moe_overlap_input=order.quant, apply_projection=order.project)
+    runner.routed_input_transform = projection
+    runner.ascend_shared_experts = SimpleNamespace(prepare_input_async=order.gather, forward=order.shared)
+    runner.routed_experts = SimpleNamespace(forward_impl=order.route)
+    tp_group = SimpleNamespace(world_size=8, device_group=object())
+    mc2_group = SimpleNamespace(device_group=object() if separate_communicators else tp_group.device_group)
+    runner.moe_config = SimpleNamespace(tp_group=tp_group, mc2_group=mc2_group)
+    runner._maybe_pad_hidden_states = lambda _shared, routed: (routed, None, None)
+    ag_done, quant_done, topk_done, dispatch, final = (object() for _ in range(5))
+    milestones = RoutedMoEMilestones(topk_done=topk_done, routed_dispatch_start=dispatch)
+    gathered = PreparedSharedExpertInput(shared, is_gathered=True, ready_event=ag_done)
+    order.gather.return_value = gathered
+    order.project.return_value = latent
+    order.main.record_event.side_effect = [quant_done, final]
+    order.route.return_value = (latent, milestones)
+    order.shared.return_value = x
+    monkeypatch.setattr(torch.npu, "current_stream", lambda: order.main)
+    monkeypatch.setattr(
+        fused_moe_module, "_EXTRA_CTX", SimpleNamespace(moe_comm_type=MoECommType.MC2, padded_num_tokens=24)
+    )
+
+    assert runner._try_forward_latent_moe_overlap(x, logits, None) == (x, latent)
+
+    expected = [
+        call.gather(x),
+        call.quant(x),
+        call.main.record_event(),
+        call.project(projection, order.quant.return_value),
+        call.main.wait_event(ag_done),
+        call.route(hidden_states=latent, router_logits=logits, topk_after=quant_done),
+    ]
+    if not separate_communicators:
+        expected.append(call.main.record_event())
+    expected.append(
+        call.shared(gathered, milestones, defer_output_wait=True, early_reduce_scatter=separate_communicators)
+    )
+    assert order.mock_calls == expected
+    assert milestones.shared_input_ready is topk_done
+    assert milestones.router_output_ready is dispatch
+    assert milestones.routed_finalize_done is (None if separate_communicators else final)
+
+
+@pytest.mark.parametrize(("comm_type", "padded_rows"), [(MoECommType.ALLTOALL, 24), (MoECommType.MC2, 32)])
+def test_latent_moe_uses_standard_schedule_when_prepare_changes_rows(monkeypatch, comm_type, padded_rows):
+    runner = AscendMoERunner.__new__(AscendMoERunner)
+    nn.Module.__init__(runner)
+    runner.routed_input_transform = MagicMock()
+    runner.ascend_shared_experts = MagicMock()
+    runner.routed_experts = SimpleNamespace()
+    runner.moe_config = SimpleNamespace(tp_group=SimpleNamespace(world_size=8))
+    monkeypatch.setattr(
+        fused_moe_module, "_EXTRA_CTX", SimpleNamespace(moe_comm_type=comm_type, padded_num_tokens=padded_rows)
+    )
+
+    assert runner._try_forward_latent_moe_overlap(torch.empty(3, 8), torch.empty(3, 16), None) is None
+    runner.ascend_shared_experts.prepare_input_async.assert_not_called()
+
+
+@pytest.mark.parametrize("early", [False, True])
+def test_latent_moe_shared_reduce_scatter_keeps_padding_and_result(monkeypatch, early):
+    executor = AscendSharedExperts.__new__(AscendSharedExperts)
+    executor.multistream_overlap = True
+    executor.moe_config = SimpleNamespace(tp_group=SimpleNamespace(world_size=8))
+    executor.parallel_mode = lambda: SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY
+    states = torch.arange(42, dtype=torch.float32).view(21, 2)
+    order = MagicMock()
+    executor._finish_shared_mlp = order.down
+    order.down.return_value = states
+    executor._wait_for_milestone = order.wait
+    finalize = MagicMock()
+    milestones = RoutedMoEMilestones(routed_finalize_done=finalize)
+    submitted = SimpleNamespace(local_dp_metadata=None)
+
+    def reduce_scatter(x, *, dim):
+        order.reduce_scatter()
+        assert dim == 0 and x.shape == (24, 2)
+        torch.testing.assert_close(x[:21], states)
+        assert x[21:].count_nonzero().item() == 0
+        return x[:3]
+
+    monkeypatch.setattr(shared_experts_module, "npu_stream_switch", lambda *_args, **_kwargs: nullcontext())
+    monkeypatch.setattr(shared_experts_module, "shared_experts_calculation_stream", lambda: None)
+    monkeypatch.setattr(shared_experts_module, "tensor_model_parallel_reduce_scatter", reduce_scatter)
+
+    result = executor.forward(
+        PreparedSharedExpertInput(states, is_gathered=True),
+        milestones,
+        defer_output_wait=True,
+        submitted_gate_up=submitted,
+        early_reduce_scatter=early,
+    )
+
+    torch.testing.assert_close(result, states[:3])
+    expected = [call.down(submitted, milestones)]
+    if not early:
+        expected.append(call.wait(finalize, "routed_finalize_done"))
+    assert order.mock_calls == [*expected, call.reduce_scatter()]
+
+
 def test_prepared_linear_input_import_does_not_cycle_through_moe():
     """Both modules must use the leaf contract, even when imports are cached."""
     leaf_module = "vllm_ascend.quantization.prepared_linear_input"
