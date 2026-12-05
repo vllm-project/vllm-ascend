@@ -202,8 +202,12 @@ class AscendQFAKVCacheAttentionMethod(AscendAttentionScheme):
     """
 
     def create_weights(self, layer: torch.nn.Module) -> None:
+        # FP32 regardless of the model dtype: the scale is consumed as FP32 by
+        # the backend, and creating it in the model dtype (e.g. BF16) would
+        # round the FP32 calibration values on load (0.1 -> 0.10009765625)
+        # with no way to recover the bits.
         weight_param = torch.nn.Parameter(
-            torch.ones(layer.num_kv_heads, dtype=torch.get_default_dtype()),
+            torch.ones(layer.num_kv_heads, dtype=torch.float32),
             requires_grad=False,
         )
         layer.register_parameter("v_cache_scale", weight_param)

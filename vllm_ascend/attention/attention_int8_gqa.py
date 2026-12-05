@@ -33,6 +33,8 @@ from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackendImpl,
     AscendMetadata,
 )
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.utils import logger
 
 if TYPE_CHECKING:
@@ -43,6 +45,9 @@ QFA_INT8_SCALE_LEVEL = 127.0
 QFA_MASK_NO_MASK = 0
 QFA_MASK_CAUSAL = 3
 QFA_INT8_NZ_DIM_FRAG = 32
+# The paged INT8 operator contract caps one quant_flash_attn call at this
+# many sequences; the scheduler limit must not exceed it.
+QFA_INT8_MAX_SEQS_PER_CALL = 256
 
 
 def qfa_int8_packet_section_sizes(num_kv_heads: int, block_size: int, head_dim: int) -> tuple[int, int, int]:
@@ -180,6 +185,7 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
+        self._validate_supported_config()
         if not AscendQFA3Int8Impl._logged:
             logger.info(
                 "A3 QFA INT8 KV cache attention enabled (--kv-cache-dtype "
@@ -194,6 +200,37 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         # host->device copy (aclrtMemcpy is rejected in GLOBAL capture).
         self._p_scale = None
         self._ones_v_scale = None
+
+    def _validate_supported_config(self) -> None:
+        """Reject unsupported combinations up front (review findings).
+
+        Each check turns a combination the packed path cannot serve into an
+        actionable startup error instead of a cryptic operator or numerics
+        failure later in the serve path.
+        """
+        if self.vllm_config.parallel_config.prefill_context_parallel_size > 1:
+            raise NotImplementedError(
+                "A3 QFA INT8 does not support prefill context parallelism: the "
+                "packed write path scatters only the local rank's K/V, while the "
+                "regular GQA path gathers the other ranks' K/V first."
+            )
+        if self.vllm_config.cache_config.kv_cache_dtype_skip_layers:
+            raise NotImplementedError(
+                "A3 QFA INT8 does not support --kv-cache-dtype-skip-layers: cache "
+                "planning, backend selection, and scale loading all follow the "
+                "global scheme, so a skipped layer would still be rewritten as INT8."
+            )
+        if get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3):
+            raise NotImplementedError(
+                "A3 QFA INT8 requires A2/A3 hardware: the quant_flash_attn INT8 "
+                "paged operator (quant_mode=12) has no kernel for this device."
+            )
+        if self.vllm_config.scheduler_config.max_num_seqs > QFA_INT8_MAX_SEQS_PER_CALL:
+            raise ValueError(
+                f"A3 QFA INT8 supports at most {QFA_INT8_MAX_SEQS_PER_CALL} sequences "
+                f"per operator call (the paged INT8 contract), but --max-num-seqs is "
+                f"{self.vllm_config.scheduler_config.max_num_seqs}."
+            )
 
     def _capture_safe_constants(self, device):
         """p_scale, built once per device."""
