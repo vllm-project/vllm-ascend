@@ -1,0 +1,102 @@
+# Source: https://github.com/vllm-project/vllm/blob/ced30cf1d3a4d60a51f687a62614e0d345b44972/recipes/models/Qwen/Qwen4-35B-A3B.yaml
+# Ascend lane extracted from a measured vLLM-Ascend deployment (hardware-scoped overrides only).
+# Source: https://github.com/vllm-project/vllm/blob/main/recipes/models/Qwen/Qwen4-35B-A3B.yaml
+meta:
+  hardware:
+    ascend_910b: verified
+hardware_overrides:
+  ascend_910b:
+    extra_args:
+      - '--enable-expert-parallel'
+      - '--max-num-seqs'
+      - '32'
+      - '--max-model-len'
+      - '1048576'
+      - '--max-num-batched-tokens'
+      - '4096'
+      - '--trust-remote-code'
+      - '--gpu-memory-utilization'
+      - '0.90'
+      - '--enable-prefix-caching'
+      - '--compilation-config'
+      - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+      - '--additional-config'
+      - '{"enable_cpu_binding":true,"multistream_overlap_shared_expert":true,"enable_shared_expert_dp":true}'
+    extra_env:
+      PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
+      HCCL_BUFFSIZE: '1024'
+      HCCL_OP_EXPANSION_MODE: AIV
+      OMP_PROC_BIND: 'false'
+      TASK_QUEUE_ENABLE: '1'
+      OMP_NUM_THREADS: '1'
+hardware_notes:
+  ascend_910b:
+    title: vLLM Ascend A2 image required
+    body: |-
+      Pin quay.io/ascend/vllm-ascend:v0.34.0rc1 - the NVIDIA pip wheel cannot run on Ascend NPU.
+      Served on Ascend NPU with TP2.
+      Set HCCL_BUFFSIZE=1024 before launch.
+features:
+  reasoning:
+    hardware_overrides:
+      ascend_910b:
+        args:
+          - '--reasoning-parser'
+          - qwen4
+  tool_calling:
+    hardware_overrides:
+      ascend_910b:
+        args:
+          - '--enable-auto-tool-choice'
+          - '--tool-call-parser'
+          - qwen4
+hardware_opt_in_features:
+  ascend_910b:
+    - reasoning
+    - tool_calling
+presets:
+  ascend_910b_measured:
+    label: "Measured config - single-node TP2 + EP (MTP)"
+    hardware: ascend_910b
+    default: true
+    variants: [default]
+variants:
+  default:
+    supported_hardware: [ascend_910b]
+    hardware_overrides:
+      ascend_910b:
+        docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1
+        docker_serve_command: vllm serve
+        install:
+          pip: false
+guide_sections:
+  ascend: |-
+    ### Huawei Atlas 800I A2 (Ascend 910B) (vLLM Ascend)
+
+    Verified with `quay.io/ascend/vllm-ascend:v0.34.0rc1` on Atlas 800I A2 (Ascend 910B), TP2, A2 platform.
+
+    ```bash
+    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+    export HCCL_BUFFSIZE=1024
+    export HCCL_OP_EXPANSION_MODE=AIV
+    export OMP_PROC_BIND=false
+    export TASK_QUEUE_ENABLE=1
+    export OMP_NUM_THREADS=1
+    vllm serve Qwen/Qwen4-35B-A3B \
+      --enable-auto-tool-choice \
+      --tool-call-parser qwen4 \
+      --reasoning-parser qwen4 \
+      --data-parallel-size 1 \
+      --tensor-parallel-size 2 \
+      --enable-expert-parallel \
+      --served-model-name qwen4-35B \
+      --max-num-seqs 32 \
+      --max-model-len 1048576 \
+      --max-num-batched-tokens 4096 \
+      --trust-remote-code \
+      --gpu-memory-utilization 0.90 \
+      --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
+      --enable-prefix-caching \
+      --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
+      --additional-config '{"enable_cpu_binding": true, "multistream_overlap_shared_expert": true, "enable_shared_expert_dp": true}'
+    ```
