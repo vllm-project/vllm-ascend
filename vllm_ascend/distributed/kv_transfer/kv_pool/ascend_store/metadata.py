@@ -802,12 +802,29 @@ class ChunkedTokenDatabase:
         new_size = []
 
         group_num_layers = self.group_num_layers.get(cache_role, {}).get(kv_cache_group_id, 0)
+        # A single KV group covering all transformer layers has exact descriptor
+        # boundaries. GLM attention and indexer layers have different widths.
+        offsets = self.group_layer_cache_entry_offsets.get(kv_cache_group_id)
+        full_layer_group = (
+            cache_role == "kv"
+            and len(self.group_num_layers.get("kv", {})) == 1
+            and offsets is not None
+            and len(offsets) == group_num_layers + 1
+            and group_num_layers >= sum(self.partitions)
+        )
         for i, (addr_list, size_list) in enumerate(zip(addr, size)):
             caches_per_layer = len(addr_list) // group_num_layers if group_num_layers else 2
             caches_per_layer = max(caches_per_layer, 1)
             start = 0
+            layer_end = 0
             for j, part in enumerate(self.partitions):
-                end = len(addr_list) if j == len(self.partitions) - 1 else start + part * caches_per_layer
+                layer_end += part
+                if j == len(self.partitions) - 1:
+                    end = len(addr_list)
+                elif addr_list and full_layer_group and offsets[-1] == len(addr_list):
+                    end = offsets[layer_end]
+                else:
+                    end = start + part * caches_per_layer
                 new_str = key[i].replace(  # type: ignore[attr-defined]
                     "@pp_rank:0", f"@pp_rank:{j}", 1
                 )
