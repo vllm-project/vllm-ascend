@@ -167,12 +167,13 @@ def _make_forward_layer(layer_type: str = "full_attention", use_sp: bool = True,
     def _input_norm(hidden, residual=None):
         return (hidden, hidden) if residual is None else (hidden, residual)
 
+    _input_norm.forward_fused = lambda hidden, residual, *args: (hidden, residual)  # type: ignore[attr-defined]
     layer = _ForwardLayer(
         layer_type=layer_type,
         use_attn_reduce_scatter_for_moe=use_sp,
         layer_scale=False,
         input_layernorm=_input_norm,
-        post_attention_layernorm=lambda hidden, residual: (hidden, residual),
+        post_attention_layernorm=_input_norm,
     )
     if layer_type == "linear_attention":
         layer.linear_attn = MagicMock(return_value=torch.full((4, 2), 3.0))
@@ -292,6 +293,7 @@ class TestSpDecoderLayerForward:
             mlp_calls.append(x)
             return torch.full((4, 2), 5.0)
 
+        _mlp.gate_up_proj = lambda x: (x, None)  # type: ignore[attr-defined]
         layer = _make_forward_layer("full_attention", use_sp=False, mlp=_mlp)
 
         with (
