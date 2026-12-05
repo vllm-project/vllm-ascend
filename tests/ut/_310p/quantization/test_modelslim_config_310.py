@@ -26,7 +26,9 @@ from tests.ut.base import TestBase
 from vllm_ascend._310p.fused_moe.fused_moe import AscendUnquantizedFusedMoEMethod310
 from vllm_ascend._310p.quantization.methods.w8a8_dynamic import AscendW8A8DynamicFusedMoEMethod310
 from vllm_ascend._310p.quantization.modelslim_config import AscendModelSlimConfig310
+from vllm_ascend.ops.fused_moe.routed_experts import AscendUnquantizedFusedMoEMethod
 from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
+from vllm_ascend.quantization.configs.modelslim_config import AscendModelSlimConfig
 from vllm_ascend.quantization.method_adapters import AscendFusedMoEMethod
 
 
@@ -182,21 +184,27 @@ def test_get_quant_method_resolves_moe_checkpoint_prefix_310(model_type, runtime
     assert isinstance(method.quant_method, AscendW8A8DynamicFusedMoEMethod310)
 
 
+@pytest.mark.parametrize("config_cls", [AscendModelSlimConfig, AscendModelSlimConfig310])
 @pytest.mark.parametrize("case", ["float", "packed-float", "incomplete", "mixed", "non-minimax"])
-def test_get_quant_method_preserves_runtime_moe_metadata_310(case):
+@pytest.mark.parametrize("namespace", ["mlp", "block_sparse_moe"])
+def test_get_quant_method_preserves_selected_moe_metadata(config_cls, case, namespace):
     runtime_prefix = "model.layers.0.mlp.experts"
     alias_prefix = "model.layers.0.block_sparse_moe.experts"
+    selected_prefix = runtime_prefix if namespace == "mlp" else alias_prefix
     quant_description = {f"{alias_prefix}.0.{proj}.weight": "W8A8_DYNAMIC" for proj in ("w1", "w2", "w3")}
+    if namespace == "block_sparse_moe":
+        quant_description = {}
     if case in ("float", "mixed"):
-        quant_description.update({f"{runtime_prefix}.0.{proj}.weight": "FLOAT" for proj in ("w1", "w2", "w3")})
+        quant_description.update({f"{selected_prefix}.0.{proj}.weight": "FLOAT" for proj in ("w1", "w2", "w3")})
     if case == "mixed":
-        quant_description[f"{runtime_prefix}.0.w1.weight"] = "W8A8_DYNAMIC"
+        quant_description[f"{selected_prefix}.0.w1.weight"] = "W8A8_DYNAMIC"
     if case == "incomplete":
-        quant_description[f"{runtime_prefix}.0.w1.weight"] = "W8A8_DYNAMIC"
+        quant_description[f"{selected_prefix}.0.w1.weight"] = "W8A8_DYNAMIC"
     if case == "packed-float":
-        quant_description[f"{runtime_prefix}.weight"] = "FLOAT"
+        quant_description[f"{selected_prefix}.weight"] = "FLOAT"
 
-    config = AscendModelSlimConfig310(quant_description)
+    config = config_cls(quant_description)
+    config.packed_modules_mapping = {"experts": ["experts.0.w1", "experts.0.w2", "experts.0.w3"]}
     mock_config = MagicMock()
     mock_config.model_config.hf_config.model_type = "qwen3_moe" if case == "non-minimax" else "minimax_m2"
     mock_config.compilation_config.custom_ops = ["all"]
@@ -207,10 +215,16 @@ def test_get_quant_method_preserves_runtime_moe_metadata_310(case):
     with (
         patch("vllm.config.vllm.get_current_vllm_config", return_value=mock_config),
         patch("vllm_ascend._310p.quantization.modelslim_config.get_current_vllm_config", return_value=mock_config),
+        patch("vllm_ascend.quantization.configs.modelslim_config.get_current_vllm_config", return_value=mock_config),
     ):
         if case in ("float", "packed-float"):
             method = config.get_quant_method(layer, runtime_prefix)
-            assert isinstance(method, AscendUnquantizedFusedMoEMethod310)
+            expected_cls = (
+                AscendUnquantizedFusedMoEMethod310
+                if config_cls is AscendModelSlimConfig310
+                else AscendUnquantizedFusedMoEMethod
+            )
+            assert isinstance(method, expected_cls)
         elif case == "mixed":
             with pytest.raises(ValueError, match="Not all shards"):
                 config.get_quant_method(layer, runtime_prefix)
@@ -218,4 +232,5 @@ def test_get_quant_method_preserves_runtime_moe_metadata_310(case):
             with pytest.raises(KeyError) as exc_info:
                 config.get_quant_method(layer, runtime_prefix)
             missing_shard = "w2" if case == "incomplete" else "w1"
-            assert exc_info.value.args == (f"{runtime_prefix}.0.{missing_shard}.weight",)
+            error_prefix = runtime_prefix if case == "non-minimax" else selected_prefix
+            assert exc_info.value.args == (f"{error_prefix}.0.{missing_shard}.weight",)
