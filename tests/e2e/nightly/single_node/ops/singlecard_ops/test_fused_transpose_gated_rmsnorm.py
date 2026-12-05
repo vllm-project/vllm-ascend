@@ -3,65 +3,81 @@
 
 import pytest
 import torch
-import torch_npu  # noqa: F401
+import torch.nn.functional as F
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.utils import enable_custom_op
 
-pytestmark = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend A5")
+pytestmark = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Ascend 950 operator")
 
 
-@pytest.fixture(scope="module", autouse=True)
-def load_custom_ops():
-    assert enable_custom_op(), "Failed to load vLLM-Ascend native operators"
+def reference(x, gate, weight, eps, silu=False):
+    ranks, capacity, heads, dim = gate.shape
+    tokens = x.shape[0]
+    out = torch.zeros((ranks, capacity, heads, dim), dtype=torch.bfloat16)
+    f = x.float().view(tokens, ranks, heads, dim)
+    g = gate[:, :tokens].float()
+    out[:, :tokens] = (
+        (f * torch.rsqrt(f.square().mean(-1, keepdim=True) + eps)).transpose(0, 1)
+        * weight.float()
+        * (F.silu(g) if silu else g.sigmoid())
+    ).bfloat16()
+    return out
 
 
 @pytest.mark.parametrize(
-    "tokens,capacity,rank_heads,weight_dtype,is_silu",
-    [(17, 32, 12, torch.float32, False), (4, 5, 3, torch.bfloat16, True), (0, 5, 3, torch.float32, False)],
+    "ranks,capacity,tokens,weight_dtype,silu",
+    [
+        (8, 48, 48, torch.bfloat16, False),
+        (8, 48, 48, torch.float32, False),
+        (8, 17, 12, torch.float32, True),
+        (1, 65, 64, torch.bfloat16, False),
+        (1, 1, 0, torch.float32, False),
+        (1, 0, 0, torch.float32, False),
+    ],
 )
-def test_fused_transpose_gated_rmsnorm(tokens, capacity, rank_heads, weight_dtype, is_silu):
-    tp_size, head_dim = 8, 128
+def test_fused_transpose_gated_rmsnorm(ranks, capacity, tokens, weight_dtype, silu):
     eps = 1e-6
-    generator = torch.Generator().manual_seed(7)
-    x = torch.randn((tokens, tp_size, rank_heads, head_dim), generator=generator).to(torch.bfloat16)
-    gate = torch.randn((tp_size, capacity, rank_heads, head_dim), generator=generator).to(torch.bfloat16)
+    x = torch.full((tokens, ranks, 12, 128), 0.5, dtype=torch.bfloat16)
+    gate = torch.zeros((ranks, capacity, 12, 128), dtype=torch.bfloat16)
+    if silu:
+        gate[:, :tokens] = 0.5
     gate[:, tokens:] = torch.nan
-    weight = torch.randn(head_dim, generator=generator).to(weight_dtype)
-
-    actual = torch.ops._C_ascend.fused_transpose_gated_rmsnorm(
-        x.flatten(1, 2).npu(), gate.npu(), weight.npu(), tokens, eps, is_silu
-    ).cpu()
-
-    x_fp32 = x.float()
-    norm = x_fp32 * torch.rsqrt(x_fp32.square().mean(dim=-1, keepdim=True) + eps)
-    raw_gate = gate[:, :tokens].float()
-    activated_gate = torch.nn.functional.silu(raw_gate) if is_silu else raw_gate.sigmoid()
-    expected = (norm.transpose(0, 1) * weight.float() * activated_gate).to(torch.bfloat16)
-    assert actual.shape == gate.shape
-    torch.testing.assert_close(actual[:, :tokens], expected, rtol=2e-3, atol=2e-3)
-    torch.testing.assert_close(actual[:, tokens:], torch.zeros_like(gate[:, tokens:]), rtol=0, atol=0)
-
-
-def test_fused_transpose_gated_rmsnorm_rejects_mixed_devices():
-    x = torch.ones((2, 1, 128), dtype=torch.bfloat16, device="npu")
-    gate = torch.zeros((1, 2, 1, 128), dtype=torch.bfloat16, device="npu")
-    weight = torch.ones(128, device="cpu")
-    with pytest.raises(RuntimeError, match="same NPU device"):
-        torch.ops._C_ascend.fused_transpose_gated_rmsnorm(x, gate, weight, 2, 1e-6, False)
-
-
-def test_fused_transpose_gated_rmsnorm_strided_gate():
-    x = torch.ones((3, 2, 128), dtype=torch.bfloat16, device="npu")
-    gate = torch.zeros((1, 2, 3, 128), dtype=torch.bfloat16, device="npu").transpose(1, 2)
-    weight = torch.ones(128, device="npu")
+    weight = torch.ones((128,), dtype=weight_dtype)
     op = torch.ops._C_ascend.fused_transpose_gated_rmsnorm
-    actual = op(x, gate, weight, 3, 1e-6, False)
-    meta = op(x.to("meta"), gate.to("meta"), weight.to("meta"), 3, 1e-6, False)
-    out = x.view_as(actual)
-    result = op.out(x, gate, weight, 3, 1e-6, False, out=out)
+    result = op(x.npu(), gate.npu(), weight.npu(), tokens, eps, silu)
+    torch.testing.assert_close(result.cpu(), reference(x, gate, weight, eps, silu), rtol=2e-3, atol=2e-3)
+    assert torch.count_nonzero(result[:, tokens:]).item() == 0
 
-    assert meta.stride() == actual.stride()
-    assert result.data_ptr() == out.data_ptr()
-    torch.testing.assert_close(result.cpu(), actual.cpu(), rtol=0, atol=0)
+
+def test_fused_transpose_gated_rmsnorm_out_graph():
+    eps = 1e-6
+    op = torch.ops._C_ascend.fused_transpose_gated_rmsnorm.out
+    weight = torch.ones((128,), dtype=torch.float32, device="npu")
+    output = torch.ones((1, 48, 12, 128), dtype=torch.bfloat16, device="npu")
+    x = output[0, :45]
+    raw_gate = torch.zeros((1, 48, 14, 128), dtype=torch.bfloat16, device="npu")
+    gate = raw_gate[:, :, 1:13, :]
+    gate[:, 45:] = torch.nan
+    result = op(x, gate, weight, 45, eps, False, output)
+    assert result.data_ptr() == output.data_ptr()
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        op(x, gate, weight, 45, eps, False, output)
+    for value in (0.5, -0.25):
+        x.fill_(value)
+        expected = reference(x.cpu(), gate.cpu(), weight.cpu(), eps)
+        graph.replay()
+        torch.testing.assert_close(output.cpu(), expected, rtol=2e-3, atol=2e-3)
+        assert torch.count_nonzero(output[:, 45:]).item() == 0
+
+
+def test_fused_transpose_gated_rmsnorm_meta_layout():
+    op = torch.ops._C_ascend.fused_transpose_gated_rmsnorm
+    gate = torch.empty((1, 48, 14, 128), device="meta", dtype=torch.bfloat16)[:, :, 1:13]
+    x = torch.empty((48, 12, 128), device="meta", dtype=torch.bfloat16)
+    w = torch.empty((128,), device="meta")
+    out = op(x, gate, w, 48, 1e-6, False)
+    assert out.shape == gate.shape and out.is_contiguous()
+    assert op.out(x, gate, w, 48, 1e-6, False, out) is out

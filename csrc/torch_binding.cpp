@@ -34,6 +34,9 @@
 #include "moe/add_rms_norm_bias/add_rms_norm_bias_torch_adpt.h"
 #include "moe/rms_norm_cast/rms_norm_cast_torch_adpt.h"
 #include "attention/qsa_union_inputs/qsa_union_inputs_torch_adpt.h"
+#ifdef VLLM_ASCEND_ACLNN_FUSED_TRANSPOSE_GATED_RMSNORM
+#include "attention/fused_transpose_gated_rmsnorm/fused_transpose_gated_rmsnorm_torch_adpt.h"
+#endif
 #ifdef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS
 #include "mla_preprocess/mla_preprocess_torch_adpt.h"
 #endif
@@ -3352,6 +3355,14 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     );
     ops.impl("qsa_union_inputs", torch::kPrivateUse1,
              &vllm_ascend::npu_qsa_union_inputs);
+#ifdef VLLM_ASCEND_ACLNN_FUSED_TRANSPOSE_GATED_RMSNORM
+    ops.def("fused_transpose_gated_rmsnorm(Tensor x, Tensor received_gate, Tensor weight, "
+            "int num_actual_tokens, float eps, bool is_silu) -> Tensor");
+    ops.def("fused_transpose_gated_rmsnorm.out(Tensor x, Tensor received_gate, Tensor weight, "
+            "int num_actual_tokens, float eps, bool is_silu, Tensor(a!) out) -> Tensor(a!)");
+    ops.impl("fused_transpose_gated_rmsnorm.out", torch::kPrivateUse1, &vllm_ascend::fusedTransposeGatedRmsnormImpl);
+    ops.impl("fused_transpose_gated_rmsnorm", torch::kPrivateUse1, &vllm_ascend::fusedTransposeGatedRmsnorm);
+#endif
 
 
     ops.def(

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-#include "fused_transpose_gated_rmsnorm.h"
+#include "fused_transpose_gated_rmsnorm_tiling_data.h"
 #include "kernel_operator.h"
 #include <cstdint>
 
@@ -209,17 +209,16 @@ __aicore__ inline void ComputeGatedRmsNorm128Regbase(__ubuf__ bfloat16_t* xAddr,
 // Safety:
 //   Explicitly writes exact 0.0 for all padded tokens `tok >= num_actual_tokens` (ACLGraph poisoned-NaN buffer safe!).
 // Sharding:
-//   64 AIVs across (rank in 0..7, token chunks):
+//   AIVs partition the work by rank and token chunk:
 //     T=8 (cap=32): 8 ranks * 8 chunks = 64 blocks, 4 tokens/core (48 heads = 12KB contiguous gate/out!)
 //     T=4 (cap=16): 8 ranks * 8 chunks = 64 blocks, 2 tokens/core (24 heads = 6KB contiguous gate/out!)
 // =========================================================================
 template <bool kIsSilu, bool kWeightFp32>
-__global__ __aicore__ void fused_transpose_gated_rmsnorm_kernel(GM_ADDR x, GM_ADDR receivedGate, GM_ADDR weight,
+static __aicore__ inline void fused_transpose_gated_rmsnorm_kernel(GM_ADDR x, GM_ADDR receivedGate, GM_ADDR weight,
                                                                 GM_ADDR sendBuf, int32_t tpSize, int32_t capacity,
                                                                 int32_t numActualTokens, int32_t rankHeads,
                                                                 int32_t chunksPerRank, int32_t tokPerChunk, float eps,
                                                                 int32_t gateStride) {
-  KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
 
   const uint32_t blockIdx = GetBlockIdx();
   const uint32_t blockNum = GetBlockNum();
@@ -274,12 +273,12 @@ __global__ __aicore__ void fused_transpose_gated_rmsnorm_kernel(GM_ADDR x, GM_AD
     if (tokStart >= capacity) {
       continue;
     }
-    const int32_t totalTok = (tokStart + tokPerChunk <= capacity) ? tokPerChunk : (capacity - tokStart);
+    const int32_t totalTok = (tokPerChunk <= capacity - tokStart) ? tokPerChunk : (capacity - tokStart);
 
     // Process in sub-chunks of <= kMaxChunkTok tokens
-    for (int32_t tOff = 0; tOff < totalTok; tOff += kMaxChunkTok) {
+    for (int64_t tOff = 0; tOff < totalTok; tOff += kMaxChunkTok) {
       const int32_t t0 = tokStart + tOff;
-      const int32_t nTok = (tOff + kMaxChunkTok <= totalTok) ? kMaxChunkTok : (totalTok - tOff);
+      const int32_t nTok = (kMaxChunkTok <= totalTok - tOff) ? kMaxChunkTok : static_cast<int32_t>(totalTok - tOff);
       const int32_t validTok =
           (t0 >= numActualTokens) ? 0 : ((t0 + nTok <= numActualTokens) ? nTok : (numActualTokens - t0));
       const int32_t padTok = nTok - validTok;
@@ -326,7 +325,7 @@ __global__ __aicore__ void fused_transpose_gated_rmsnorm_kernel(GM_ADDR x, GM_AD
 
       // 3. Write send_buf[rank, t0..t0+nTok-1, :] via ONE contiguous DataCopy!
       DataCopy(yGm[gOutBase], yUb, nTok * chunkWidth);
-      if (tOff + kMaxChunkTok < totalTok || task + blockNum < totalTasks) {
+      if (kMaxChunkTok < totalTok - tOff || task + blockNum < totalTasks) {
         SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
         WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
         SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
@@ -337,9 +336,8 @@ __global__ __aicore__ void fused_transpose_gated_rmsnorm_kernel(GM_ADDR x, GM_AD
 }
 
 // The full BS12 production layout assigns six adjacent tokens of one rank to each AIV.
-__global__ __aicore__ void fused_transpose_gated_rmsnorm_kernel_bs12(GM_ADDR x, GM_ADDR receivedGate, GM_ADDR weight,
+static __aicore__ inline void fused_transpose_gated_rmsnorm_kernel_bs12(GM_ADDR x, GM_ADDR receivedGate, GM_ADDR weight,
                                                                      GM_ADDR sendBuf, float eps) {
-  KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
   constexpr int32_t kRanks = 8;
   constexpr int32_t kCapacity = 48;
@@ -383,40 +381,24 @@ __global__ __aicore__ void fused_transpose_gated_rmsnorm_kernel_bs12(GM_ADDR x, 
 #endif
 }
 
-#ifndef __CCE_KT_TEST__
-extern "C" int launch_fused_transpose_gated_rmsnorm(void* stream, uint32_t blockDim, void* x, void* receivedGate,
-                                                    void* weight, void* sendBuf, int32_t tpSize, int32_t capacity,
-                                                    int32_t numActualTokens, int32_t rankHeads, int32_t chunksPerRank,
-                                                    int32_t tokPerChunk, float eps, int32_t isSilu,
-                                                    int32_t weightIsFp32, int32_t gateStride) {
-  uint8_t* xP = reinterpret_cast<uint8_t*>(x);
-  uint8_t* gP = reinterpret_cast<uint8_t*>(receivedGate);
-  uint8_t* wP = reinterpret_cast<uint8_t*>(weight);
-  uint8_t* yP = reinterpret_cast<uint8_t*>(sendBuf);
-
-  if (!isSilu && tpSize == 8 && capacity == 48 && numActualTokens == 48 && rankHeads == 12 &&
-      chunksPerRank == 8 && tokPerChunk == 6 && blockDim == 64 && gateStride == 1536) {
-    if (!weightIsFp32) {
-      return launch_fused_transpose_gated_rmsnorm_legacy_bs12(stream, blockDim, x, receivedGate, weight, sendBuf, tpSize,
-                                                            capacity, numActualTokens, rankHeads, chunksPerRank,
-                                                            tokPerChunk, eps, isSilu, weightIsFp32);
-    }
-    fused_transpose_gated_rmsnorm_kernel_bs12<<<blockDim, nullptr, stream>>>(xP, gP, wP, yP, eps);
-    return 0;
+extern "C" __global__ __aicore__ void fused_transpose_gated_rmsnorm(
+    GM_ADDR x, GM_ADDR gate, GM_ADDR weight, GM_ADDR output, GM_ADDR workspace, GM_ADDR tiling) {
+  KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+  REGISTER_TILING_DEFAULT(FusedTransposeGatedRmsnormTilingData);
+  GET_TILING_DATA(data, tiling);
+  if (TILING_KEY_IS(4)) {
+    fused_transpose_gated_rmsnorm_kernel_bs12(x, gate, weight, output, data.eps);
+  } else if (TILING_KEY_IS(0)) {
+    fused_transpose_gated_rmsnorm_kernel<false, false>(x, gate, weight, output, data.tpSize, data.capacity,
+        data.tokens, data.rankHeads, data.chunksPerRank, data.tokensPerChunk, data.eps, data.gateStride);
+  } else if (TILING_KEY_IS(1)) {
+    fused_transpose_gated_rmsnorm_kernel<false, true>(x, gate, weight, output, data.tpSize, data.capacity,
+        data.tokens, data.rankHeads, data.chunksPerRank, data.tokensPerChunk, data.eps, data.gateStride);
+  } else if (TILING_KEY_IS(2)) {
+    fused_transpose_gated_rmsnorm_kernel<true, false>(x, gate, weight, output, data.tpSize, data.capacity,
+        data.tokens, data.rankHeads, data.chunksPerRank, data.tokensPerChunk, data.eps, data.gateStride);
+  } else if (TILING_KEY_IS(3)) {
+    fused_transpose_gated_rmsnorm_kernel<true, true>(x, gate, weight, output, data.tpSize, data.capacity,
+        data.tokens, data.rankHeads, data.chunksPerRank, data.tokensPerChunk, data.eps, data.gateStride);
   }
-  if (!isSilu && weightIsFp32) {
-    fused_transpose_gated_rmsnorm_kernel<false, true><<<blockDim, nullptr, stream>>>(
-        xP, gP, wP, yP, tpSize, capacity, numActualTokens, rankHeads, chunksPerRank, tokPerChunk, eps, gateStride);
-  } else if (!isSilu && !weightIsFp32) {
-    fused_transpose_gated_rmsnorm_kernel<false, false><<<blockDim, nullptr, stream>>>(
-        xP, gP, wP, yP, tpSize, capacity, numActualTokens, rankHeads, chunksPerRank, tokPerChunk, eps, gateStride);
-  } else if (isSilu && weightIsFp32) {
-    fused_transpose_gated_rmsnorm_kernel<true, true><<<blockDim, nullptr, stream>>>(
-        xP, gP, wP, yP, tpSize, capacity, numActualTokens, rankHeads, chunksPerRank, tokPerChunk, eps, gateStride);
-  } else {
-    fused_transpose_gated_rmsnorm_kernel<true, false><<<blockDim, nullptr, stream>>>(
-        xP, gP, wP, yP, tpSize, capacity, numActualTokens, rankHeads, chunksPerRank, tokPerChunk, eps, gateStride);
-  }
-  return 0;
 }
-#endif

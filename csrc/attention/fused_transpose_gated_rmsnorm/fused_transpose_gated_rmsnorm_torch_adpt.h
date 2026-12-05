@@ -1,18 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
-#include <ATen/ATen.h>
-#include <torch/library.h>
+#pragma once
+
+#include "../../aclnn_torch_adapter/op_api_common.h"
+#include "../aiv_resource.h"
+#include "kda_partition.h"
 #include <torch_npu/csrc/core/npu/NPUGuard.h>
 #include <torch_npu/csrc/core/npu/NPUStream.h>
 #include <torch_npu/csrc/framework/OpCommand.h>
 #include <algorithm>
 #include <cstdint>
 #include <limits>
-#include "../op_kernel/fused_transpose_gated_rmsnorm.h"
+#define launch_fused_transpose_gated_rmsnorm launch_fused_transpose_gated_rmsnorm_legacy_bs12
+#include "../kda_gated_norm/fused_transpose_gated_rmsnorm.h"
+#undef launch_fused_transpose_gated_rmsnorm
 
-namespace {
+namespace vllm_ascend {
 using at::Tensor;
 
-Tensor fusedTransposeGatedRmsnormImpl(const Tensor& x, const Tensor& receivedGate, const Tensor& weight,
+inline Tensor fusedTransposeGatedRmsnormImpl(const Tensor& x, const Tensor& receivedGate, const Tensor& weight,
                                       int64_t numActualTokens, double eps, bool isSilu, const Tensor& out) {
   TORCH_CHECK(receivedGate.dim() == 4 && receivedGate.scalar_type() == at::kBFloat16,
               "fused_transpose_gated_rmsnorm expects 4D bfloat16 received_gate [tp, cap, rank_heads, 128]");
@@ -27,7 +32,7 @@ Tensor fusedTransposeGatedRmsnormImpl(const Tensor& x, const Tensor& receivedGat
               "fused_transpose_gated_rmsnorm expects x, received_gate and weight on the same NPU device");
   // Device token partitioning uses int32, and the 2D x copy stores its stride in 32-byte blocks.
   const int64_t width = rankHeads * headDim;
-  TORCH_CHECK(capacity <= std::numeric_limits<int32_t>::max() - 64 &&
+  TORCH_CHECK(capacity <= std::numeric_limits<int32_t>::max() &&
                   tpSize - 1 <= std::numeric_limits<uint16_t>::max() / (width / 16),
               "fused_transpose_gated_rmsnorm gate shape exceeds kernel limits");
   TORCH_CHECK(x.scalar_type() == at::kBFloat16, "fused_transpose_gated_rmsnorm expects bfloat16 x");
@@ -60,60 +65,47 @@ Tensor fusedTransposeGatedRmsnormImpl(const Tensor& x, const Tensor& receivedGat
     TORCH_CHECK(!out.is_alias_of(xContig) || out.data_ptr() == xContig.data_ptr(),
                 "fused_transpose_gated_rmsnorm.out input may only alias the output prefix");
   }
-  Tensor sendBuf = out.defined() ? out : at::empty_like(gateTensor);
+  Tensor sendBuf = out.defined() ? out : at::empty(receivedGate.sizes(), receivedGate.options());
   if (capacity == 0) {
     return sendBuf;
   }
 
-  int64_t chunksPerRank = std::min<int64_t>(capacity, std::max<int64_t>(1, 64 / tpSize));
-  const int64_t tokPerChunk = (capacity + chunksPerRank - 1) / chunksPerRank;
-  chunksPerRank = (capacity + tokPerChunk - 1) / tokPerChunk;
-  const uint32_t blockDim = static_cast<uint32_t>(std::min<int64_t>(64, tpSize * chunksPerRank));
-
-  auto stream = c10_npu::getCurrentNPUStream();
-
-  const int32_t tpI = static_cast<int32_t>(tpSize);
-  const int32_t capI = static_cast<int32_t>(capacity);
-  const int32_t nActI = static_cast<int32_t>(numActualTokens);
-  const int32_t rhI = static_cast<int32_t>(rankHeads);
-  const int32_t cprI = static_cast<int32_t>(chunksPerRank);
-  const int32_t tpcI = static_cast<int32_t>(tokPerChunk);
+  const int64_t availableAiv = getAvailableAivCores();
+  const auto partition = partitionKdaTokens(capacity, tpSize, availableAiv);
   const float epsF = static_cast<float>(eps);
-  const int32_t siluI = isSilu ? 1 : 0;
-  const int32_t wFp32I = (wContig.scalar_type() == at::kFloat) ? 1 : 0;
-
-  at_npu::native::OpCommand::RunOpApiV2("FusedTransposeGatedRmsNorm", [=]() -> int {
-    return launch_fused_transpose_gated_rmsnorm(stream.stream(false), blockDim, xContig.data_ptr(),
-                                                gateTensor.data_ptr(), wContig.data_ptr(), sendBuf.data_ptr(), tpI,
-                                                capI, nActI, rhI, cprI, tpcI, epsF, siluI, wFp32I, gateStride);
-  });
+  const bool weightFp32 = wContig.scalar_type() == at::kFloat;
+  if (!weightFp32 && !isSilu && numActualTokens == capacity && gateStride == width &&
+      isKdaBs12Layout(tpSize, capacity, rankHeads, partition)) {
+    auto stream = c10_npu::getCurrentNPUStream();
+    at_npu::native::OpCommand::RunOpApiV2("FusedTransposeGatedRmsNorm", [=]() -> int {
+      return launch_fused_transpose_gated_rmsnorm_legacy_bs12(
+          stream.stream(false), partition.blocks, xContig.data_ptr(), gateTensor.data_ptr(), wContig.data_ptr(),
+          sendBuf.data_ptr(), tpSize, capacity, numActualTokens, rankHeads, partition.chunksPerRank,
+          partition.tokensPerChunk, epsF, isSilu, weightFp32);
+    });
+  } else {
+    // Expose the strided single-rank gate as one contiguous storage view to ACLNN.
+    const int64_t span = directlyStrided ? (capacity - 1) * gateStride + width : gateTensor.numel();
+    const auto gateStorage = gateTensor.as_strided({span}, {1});
+    const int64_t siluFlag = isSilu ? 1 : 0;
+    EXEC_NPU_CMD(aclnnFusedTransposeGatedRmsnorm, xContig, gateStorage, wContig, numActualTokens, tpSize, capacity,
+                 rankHeads, gateStride, eps, siluFlag, availableAiv, sendBuf);
+  }
   return sendBuf;
 }
 
-Tensor fusedTransposeGatedRmsnorm(const Tensor& x, const Tensor& gate, const Tensor& weight, int64_t tokens, double eps,
+inline Tensor fusedTransposeGatedRmsnorm(const Tensor& x, const Tensor& gate, const Tensor& weight, int64_t tokens, double eps,
                                   bool isSilu) {
   return fusedTransposeGatedRmsnormImpl(x, gate, weight, tokens, eps, isSilu, Tensor());
 }
 
-}  // namespace
-
-TORCH_LIBRARY_FRAGMENT(_C_ascend, m) {
-  m.def(
-      "fused_transpose_gated_rmsnorm.out(Tensor x, Tensor received_gate, Tensor weight, "
-      "int num_actual_tokens, float eps, bool is_silu, Tensor(a!) out) -> Tensor(a!)");
-  m.def(
-      "fused_transpose_gated_rmsnorm("
-      "Tensor x, Tensor received_gate, Tensor weight, int num_actual_tokens, float eps, bool is_silu) -> Tensor");
+inline Tensor fusedTransposeGatedRmsnormMeta(const Tensor&, const Tensor& gate, const Tensor&, int64_t, double,
+                                              bool) {
+  return at::empty(gate.sizes(), gate.options());
 }
 
-TORCH_LIBRARY_IMPL(_C_ascend, PrivateUse1, m) {
-  m.impl("fused_transpose_gated_rmsnorm", &fusedTransposeGatedRmsnorm);
-  m.impl("fused_transpose_gated_rmsnorm.out", &fusedTransposeGatedRmsnormImpl);
+inline Tensor fusedTransposeGatedRmsnormOutMeta(const Tensor&, const Tensor&, const Tensor&, int64_t, double, bool,
+                                                 const Tensor& out) {
+  return out;
 }
-
-TORCH_LIBRARY_IMPL(_C_ascend, Meta, m) {
-  m.impl("fused_transpose_gated_rmsnorm.out",
-         [](const Tensor&, const Tensor&, const Tensor&, int64_t, double, bool, const Tensor& out) { return out; });
-  m.impl("fused_transpose_gated_rmsnorm", [](const Tensor&, const Tensor& receivedGate, const Tensor&, int64_t, double,
-                                             bool) { return at::empty(receivedGate.sizes(), receivedGate.options()); });
-}
+}  // namespace vllm_ascend

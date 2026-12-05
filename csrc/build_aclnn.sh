@@ -197,6 +197,7 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
         "sparse_flash_attention_vllm"
         "chunk_gated_delta_rule_fwd_h_vllm"
         "scatter_nd_update_sk"
+        "fused_transpose_gated_rmsnorm"
         "add_rms_norm_bias"
         "moe_gating_top_k_hash"
         "inplace_partial_rotary_mul"
