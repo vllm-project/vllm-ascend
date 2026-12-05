@@ -17,7 +17,7 @@ from collections import deque
 from unittest.mock import MagicMock, PropertyMock, patch
 
 import pytest
-from vllm.v1.request import Request
+from vllm.v1.request import Request, RequestStatus
 
 from tests.ut.base import TestBase
 from tests.ut.core.test_dyntra_lb_scheduler import create_dyntra_lb_scheduler, make_dyntra_test_config
@@ -189,17 +189,27 @@ class TestJobDecodeEstimator(TestBase):
         result = estimator.predict("job1")
         self.assertEqual(result, 100)
 
-    def test_observe_max_jobs_exceeded_raises(self):
+    def test_observe_max_jobs_exceeded_skips_new_job(self):
         cfg = BatchJobSchedConfig(**{"max_jobs": 2})
         estimator = JobDecodeEstimator(cfg)
+
         estimator.observe("job1", 100)
-        estimator.observe("job2", 100)
-        with self.assertRaises(RuntimeError) as ctx:
-            estimator.observe("job3", 100)
-        self.assertIn("Maximum number of jobs", str(ctx.exception))
+        estimator.observe("job2", 200)
+
+        # A new job beyond the limit should be silently skipped.
+        estimator.observe("job3", 300)
+
+        self.assertEqual(len(estimator._job_stats), 2)
+        self.assertIn("job1", estimator._job_stats)
+        self.assertIn("job2", estimator._job_stats)
+        self.assertNotIn("job3", estimator._job_stats)
+
+        # Existing job statistics should continue to be updated.
+        estimator.observe("job1", 200)
+        self.assertEqual(estimator._job_stats["job1"].sample_count, 2)
 
     def test_observe_max_jobs_zero_allows_unlimited(self):
-        cfg = BatchJobSchedConfig(**{"max_jobs": 51})
+        cfg = BatchJobSchedConfig(**{"max_jobs": 0})
         estimator = JobDecodeEstimator(cfg)
         for i in range(50):
             estimator.observe(f"job{i}", 100)
@@ -852,3 +862,44 @@ def test_admits_first_request_without_idle_reserve(scheduler_cls, free_blocks):
     second_request = create_request(request_id=2, num_tokens=8, max_tokens=1, block_size=scheduler.block_size)
     scheduler.add_request(second_request)
     assert not scheduler.waiting
+
+
+# ===================================================================
+# BatchJobAwareScheduler
+# ===================================================================
+
+
+class TestBatchJobAwareScheduler(TestBase):
+    """BatchJobAwareScheduler lifecycle regression tests."""
+
+    def test_free_request_continues_when_estimator_limit_reached(self):
+        config = BatchJobSchedConfig(**{"max_jobs": 1})
+        estimator = JobDecodeEstimator(config)
+        estimator.observe("job1", 100)
+
+        parser = JobNameParser()
+
+        request = MagicMock(spec=Request)
+        request.request_id = "req1#job_name[job2]#"
+        request.status = RequestStatus.FINISHED_STOPPED
+        request.num_output_tokens = 200
+
+        scheduler = object.__new__(BatchJobAwareScheduler)
+        scheduler._job_decode_estimator = estimator
+        scheduler._job_name_parser = parser
+
+        # Mock the parent cleanup method to verify that it is reached.
+        with patch(
+            "vllm_ascend.core.batch_job_aware_scheduler.Scheduler._free_request",
+            return_value=None,
+        ) as mock_free_request:
+            scheduler._free_request(request)
+
+        mock_free_request.assert_called_once_with(request, False)
+
+        # The request ID cache must also be cleaned up.
+        self.assertNotIn(request.request_id, parser._cache)
+
+        # The existing estimator statistics must remain unchanged.
+        self.assertEqual(len(estimator._job_stats), 1)
+        self.assertNotIn("job2", estimator._job_stats)
