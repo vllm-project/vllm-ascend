@@ -132,7 +132,6 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self._snapshot_keys: dict[str, dict[int, dict[int, str]]] = {}
         self._snapshot_batch_id: str | None = None
         self._block_key_snapshots: dict[str, dict[int, dict[int, BlockKeySnapshot]]] = {}
-        self._offload_pending_pages: dict[tuple[str, int], tuple[int, dict[int, str]]] = {}
         super()._init_kv_transfer_config(vllm_config, extra_config, use_layerwise, kv_cache_config)
         self.block_key_hybrid = self.use_block_key_layerwise and self.use_hybrid
         self._dspark_draft_layer_names = set(getattr(kv_cache_config, "dspark_draft_layer_names", ()))
@@ -918,10 +917,6 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
     def _release_layerwise_requests_terminal(self, req_ids: set[str]) -> None:
         with self._load_session_lock:
             self._end_layerwise_load_keys(self._layerwise_session_tracker.release_terminal(req_ids))
-        for name in ("_offload_active_pages", "_offload_pending_pages"):
-            checkpoints = getattr(self, name, {})
-            for identity in [identity for identity in checkpoints if identity[0] in req_ids]:
-                del checkpoints[identity]
 
     def _release_failed_layerwise_get_attempts(self, request_ids_by_key: dict[str, set[str]]) -> None:
         with self._load_session_lock:
@@ -1894,9 +1889,3 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             self._check_hybrid_load_errors()
         for event in save_finished_events[:num_local]:
             event.clear()
-        pending = getattr(self, "_offload_pending_pages", None)
-        if pending:
-            if not hasattr(self, "_offload_active_pages"):
-                self._offload_active_pages = {}
-            self._offload_active_pages.update(pending)
-            pending.clear()

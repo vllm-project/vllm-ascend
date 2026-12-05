@@ -85,8 +85,6 @@ def test_window_continuation_keeps_public_key_after_conflict(put_worker):
     worker.m_store.batch_put_start.assert_called_once_with(["61"], [128])
     assert groups[0][0].save_block_keys == []
     assert worker._block_key_snapshots == {"r": {0: {}}}
-    assert worker._offload_pending_pages == {("r", 0): (128, {0: "61"})}
-    worker._offload_active_pages = worker._offload_pending_pages
 
     request.target_token_len = 256
     request.load_spec = NS(can_load=True, layerwise_previous_step=True, kvpool_cached_tokens=128)

@@ -90,12 +90,10 @@ def _load_entries(worker, request, group, hashes, mask):
 
     live_window = running and _num_retained_tokens(worker, group) is not None
     window = _continuation_window(worker, group, tokens, size, request) if live_window else None
-    checkpoint = getattr(worker, "_offload_active_pages", {}).get((request.req_id, group)) if live_window else None
-    saved_pages = checkpoint[1] if checkpoint is not None else snapshots
     entries = []
     for index in range(window.start if window is not None else 0, end):
         if live_window:
-            if mask is not None and index < len(mask) and not mask[index] and index not in saved_pages:
+            if mask is not None and index < len(mask) and not mask[index] and index not in snapshots:
                 continue
         elif index not in snapshots and not selected(mask, index):
             continue
@@ -103,12 +101,6 @@ def _load_entries(worker, request, group, hashes, mask):
             if live_window:
                 continue
             raise ValueError("Mooncake offload restore selected a null block")
-        if checkpoint is not None:
-            endpoint, pages = checkpoint
-            if endpoint != tokens or index not in pages:
-                raise ValueError("Mooncake offload has no committed version for a live continuation page")
-            entries.append((pages[index], index))
-            continue
         snapshot = snapshots.get(index)
         if snapshot is None:
             if index >= min(tokens // size, len(hashes)):
@@ -187,7 +179,7 @@ def _save_entries(worker, request, view, group, hashes, snapshots, snapshot_scop
     if partial is not None:
         snapshot = snapshots[partial] = _make_snapshot(worker, group, partial, tokens, snapshot_scope)
         entries.append((snapshot.key, None))
-    return entries
+    return entries if worker._is_layerwise_save_owner(group) else []
 
 
 def _open_puts(worker, slots):
@@ -237,7 +229,6 @@ def prepare_offload_sessions(
     groups: dict[int, list[ReqMeta]] = {group: [] for group in worker.cacheable_group_ids}
     get_slots = []
     put_slots: list[tuple[ReqMeta, str, int | None, int]] = []
-    pending = {}
     next_snapshots: dict[str, dict[int, dict[int, BlockKeySnapshot]]] = {}
     for request_index, request in enumerate(requests):
         assert snapshot_batch_id is not None
@@ -271,35 +262,12 @@ def prepare_offload_sessions(
                 get_slots.append((view, key, request.block_ids_by_group[group][index], index))
             group_snapshots = snapshots.setdefault(group, previous.get(group, {}).copy())
             saves = _save_entries(worker, request, view, group, hashes, group_snapshots, snapshot_scope)
-            # Replicas track the same logical checkpoint even when only the owner writes.
-            if (
-                has_live_window
-                and not worker.group_uses_align_state[group]
-                and request.can_save
-                and not request.is_last_chunk
-            ):
-                pages = {index: key for key, index in entries}
-                for key, slot in saves:
-                    index = view.partial_block_index if slot is None else view.save_key_block_offset + slot
-                    pages[index] = key
-                ids = request.block_ids_by_group[group]
-                window = _continuation_window(
-                    worker, group, request.target_token_len, worker.grouped_block_size[group], request
-                )
-                first = window.start if window is not None else 0
-                checkpoint_pages = {
-                    index: key for index, key in pages.items() if first <= index < len(ids) and ids[index]
-                }
-                pending[(request.req_id, group)] = (request.target_token_len, checkpoint_pages)
-            if saves and worker._is_layerwise_save_owner(group):
-                size_bytes = sum(worker.group_block_len[group])
-                put_slots.extend((view, key, slot, size_bytes) for key, slot in saves)
+            put_slots.extend((view, key, slot, sum(worker.group_block_len[group])) for key, slot in saves)
             groups[group].append(view)
     try:
         worker._open_layerwise_get_sessions(get_slots)
         worker._check_hybrid_load_errors()
         _open_puts(worker, put_slots)
-        worker._offload_pending_pages = pending
         for views in groups.values():
             for view in views:
                 if not any(view.save_block_keys):

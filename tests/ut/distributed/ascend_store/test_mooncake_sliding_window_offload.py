@@ -180,16 +180,14 @@ def test_window_continuation_restores_live_pages_only():
     )
     entries = block_key_offload._load_entries(worker, request, 0, [b"evicted", b"live"], [True, False])
     assert entries == []
-    worker._offload_active_pages = {("request", 0): (256, {1: "committed-private-page"})}
+    snapshot = block_key_offload.BlockKeySnapshot("committed-private-page", 128)
+    worker._block_key_snapshots = {"request": {0: {1: snapshot}}}
     assert block_key_offload._load_entries(worker, request, 0, [], None) == [("committed-private-page", 1)]
-    worker._offload_active_pages[("request", 0)] = (128, {1: "stale"})
-    with pytest.raises(ValueError, match="no committed version"):
-        block_key_offload._load_entries(worker, request, 0, [], None)
 
 
-def test_window_continuation_rejects_missing_committed_page_with_hash():
+
+def test_window_continuation_derives_public_keys_from_hashes():
     worker = make_shared_window_worker(32, window=64)
-    worker._offload_active_pages = {("request", 0): (64, {0: "committed-page"})}
     request = NS(
         req_id="request",
         target_token_len=96,
@@ -198,8 +196,9 @@ def test_window_continuation_rejects_missing_committed_page_with_hash():
         load_spec=NS(can_load=True, layerwise_previous_step=True, kvpool_cached_tokens=64),
     )
 
-    with pytest.raises(ValueError, match="no committed version"):
-        block_key_offload._load_entries(worker, request, 0, [b"first", b"second"], [True, True])
+    assert block_key_offload._load_entries(worker, request, 0, [b"first", b"second"], [True, True]) == [
+        (b"first".hex(), 0), (b"second".hex(), 1)
+    ]
 
 
 def test_window_continuation_reuses_committed_private_key_across_three_chunks(monkeypatch):
@@ -243,7 +242,7 @@ def test_window_continuation_reuses_committed_private_key_across_three_chunks(mo
     request.load_spec = NS(can_load=True, layerwise_previous_step=True, kvpool_cached_tokens=64)
     block_key_offload.prepare_offload_sessions(worker, [request], "second")
     assert [key for _, key, _, _ in open_puts.call_args.args[1]] == [b"third".hex()]
-    assert worker._offload_active_pages[("request", 0)][0] == 64
+    assert worker._block_key_snapshots["request"][0][1].key == old_private_key
     pool_worker.LayerwiseKVPoolWorker._wait_for_final_layer_save(worker, 1)
 
     request.target_token_len = 128
@@ -258,7 +257,7 @@ def test_window_continuation_reuses_committed_private_key_across_three_chunks(mo
     ]
 
 
-def test_pcp_replica_plans_same_checkpoint_without_puts(monkeypatch):
+def test_pcp_replica_tracks_same_private_snapshot_without_puts(monkeypatch):
     open_puts = MagicMock()
     monkeypatch.setattr(block_key_offload, "_open_puts", open_puts)
 
@@ -288,9 +287,9 @@ def test_pcp_replica_plans_same_checkpoint_without_puts(monkeypatch):
         put_slots = open_puts.call_args.args[1]
         assert len(put_slots) == (2 if owner else 0)
         pages = {0: "offload_v1:batch:0:64:0", 1: b"second".hex()}
-        assert worker._offload_pending_pages == {("request", 0): (64, pages)}
-
-        worker._offload_active_pages = worker._offload_pending_pages.copy()
+        assert worker._block_key_snapshots == {
+            "request": {0: {0: block_key_offload.BlockKeySnapshot(pages[0], 64)}}
+        }
         request.target_token_len = 96
         request.is_last_chunk = True
         request.can_save = False
@@ -343,7 +342,7 @@ def test_aligned_prefill_saves_live_window_outside_public_store_mask():
     assert set(snapshots) == {252, 253, 254}
     assert saved == [*((snapshots[index].key, index) for index in range(252, 255)), (hashes[255].hex(), 255)]
 
-    worker._offload_active_pages = {("request", 0): (8192, {index: key for key, index in saved})}
+    worker._block_key_snapshots = {"request": {0: snapshots}}
     request.target_token_len = 16384
     request.load_spec = NS(can_load=True, layerwise_previous_step=True, kvpool_cached_tokens=8192)
     assert block_key_offload._load_entries(worker, request, 0, hashes, [False] * 252 + [True] * 4) == saved
@@ -389,9 +388,7 @@ def test_window_save_bounds_private_suffix_at_clamp_and_final_chunk(last_chunk):
     ] + [(snapshots[complete_pages].key, None)]
 
     if not last_chunk:
-        worker._offload_active_pages = {
-            ("request", 0): (endpoint, {index: snapshot.key for index, snapshot in snapshots.items()})
-        }
+        worker._block_key_snapshots = {"request": {0: snapshots}}
         request.target_token_len = request.num_prompt_tokens
         request.load_spec = NS(can_load=True, layerwise_previous_step=True, kvpool_cached_tokens=endpoint)
         assert block_key_offload._load_entries(worker, request, 0, hashes, request.store_masks[0]) == [
