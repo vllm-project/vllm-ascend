@@ -5,6 +5,7 @@
 from functools import lru_cache
 
 import torch
+from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd
 
 from vllm_ascend.device.hardware_profile import GDNRecoverSSMTileLangFamily
 
@@ -66,8 +67,6 @@ def verify_fp32(
         raise ValueError("Request metadata ABI mismatch")
     if use_qk_l2norm_in_kernel:
         # Match Off's BF16 normalization boundary; do not retain higher precision only on On.
-        from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd
-
         q, k = l2norm_fwd(q.contiguous()), l2norm_fwd(k.contiguous())
     if not q.is_contiguous() or not k.is_contiguous() or v.stride()[2:] != (128, 1):
         raise ValueError("Q/K/V inner stride mismatch")
