@@ -1,0 +1,4 @@
+pr: 17908
+entries:
+  - category: dependency
+    text: Isolated source builds use the same TorchVision version as the runtime dependencies.

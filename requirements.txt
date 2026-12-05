@@ -1,4 +1,4 @@
-# Should be mirrored in pyproject.toml
+# Runtime dependencies installed with vLLM Ascend.
 cmake>=3.26
 decorator
 einops
