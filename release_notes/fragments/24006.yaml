@@ -1,0 +1,4 @@
+pr: 24006
+entries:
+  - category: bugfix
+    text: With native KV cache CPU offloading, a recoverable NPU transfer error no longer stops the engine during a store or asynchronous load. Failed stores are discarded, and failed asynchronous loads follow the configured request failure policy.
