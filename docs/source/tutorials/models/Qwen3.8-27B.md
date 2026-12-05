@@ -854,6 +854,46 @@ Expected Result: The service returns HTTP 200 OK. The JSON response contains the
 }
 ```
 
+### 6.1 Function Calling
+
+`tool_choice: "auto"` needs both `--enable-auto-tool-choice` and `--tool-call-parser`, and a launch command above that does not already include them returns HTTP 400 for such a request. To enable it, append the following options to the `vllm serve` command. For PD deployment, add them to both the Prefill and Decode commands and restart both services.
+
+```bash
+--enable-auto-tool-choice --tool-call-parser qwen3_coder
+```
+
+`--enable-auto-tool-choice` allows the model to select a tool, and `--tool-call-parser qwen3_coder` parses the tool calls. `qwen3_coder` is the default parser in the [vLLM recipe for Qwen3.8-27B](https://github.com/vllm-project/recipes/blob/main/models/Qwen/Qwen3.8-27B.yaml).
+
+Send a chat request with a tool definition to the service endpoint. For PD deployment, use the proxy endpoint.
+
+```bash
+curl http://127.0.0.1:8000/v1/chat/completions \
+    -H "Content-Type: application/json" \
+    -d '{
+        "model": "qwen3.8",
+        "messages": [
+            {"role": "user", "content": "Use get_weather to check the current weather in Beijing."}
+        ],
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Get the current weather for a city.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                    "required": ["city"]
+                }
+            }
+        }],
+        "tool_choice": "auto",
+        "max_completion_tokens": 2048,
+        "temperature": 0
+    }'
+```
+
+When the model selects the tool, `choices[0].message.tool_calls` contains the function name `get_weather` and a JSON argument string with `city` set to `Beijing`. The client must execute the function and send the result back in a `role: "tool"` message with the matching `tool_call_id`; the serving process parses tool calls but does not execute them.
+
 ## 7 Accuracy Evaluation
 
 Here is an accuracy evaluation method.
