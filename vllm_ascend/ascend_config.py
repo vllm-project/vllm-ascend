@@ -1114,13 +1114,16 @@ class AscendConfig:
         )
 
     def _validate_input_embedding_host_vmm(self, vllm_config: VllmConfig) -> None:
+        # Keep model registry imports out of platform discovery.
+        from vllm_ascend.models import supports_input_embedding_host_vmm
+
         model = vllm_config.model_config
         if (
             not vllm_config.use_v2_model_runner
             or not get_current_hardware_profile().supports(HardwareCapability.ENGRAM_LOCAL_HOST_VMM)
-            or model.hf_text_config.model_type not in ("deepseek_v41", "deepseek_v41_text")
+            or not supports_input_embedding_host_vmm(model)
         ):
-            raise ValueError("input_embedding_host_vmm requires DeepSeek V4.1 on A3 with Model Runner V2")
+            raise ValueError("input_embedding_host_vmm requires a supported model on A3 with Model Runner V2")
         spec = vllm_config.speculative_config
         if spec is not None and not (spec.use_dspark() or spec.use_ngram()):
             raise ValueError("input_embedding_host_vmm supports DSpark and n-gram speculative decoding")
