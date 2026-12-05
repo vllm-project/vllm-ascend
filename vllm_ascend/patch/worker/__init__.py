@@ -15,10 +15,9 @@
 # limitations under the License.
 #
 
-from vllm.triton_utils import HAS_TRITON
-
 import vllm_ascend.patch.worker.patch_worker_profiler  # noqa
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.utils import supports_triton
 
 # patch_ascend_ops rebinds causal_conv1d to the AscendC wrappers; the NPU
 # Triton kernel overrides are installed through the official vLLM Triton
@@ -26,7 +25,7 @@ from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_
 # by the platform hook. patch_triton shrank to the one swap the dispatcher
 # cannot express: the triton.next_power_of_2 host-helper shim, consumed
 # at kernel-compile time.
-if HAS_TRITON:
+if supports_triton():
     import vllm_ascend.patch.worker.patch_ascend_ops  # noqa
     import vllm_ascend.patch.worker.patch_triton  # noqa
 
