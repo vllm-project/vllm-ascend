@@ -95,7 +95,7 @@ def _patch_select_moe_comm_method_deps(
     is_moe: bool = True,
 ):
     monkeypatch.setattr(afc, "is_moe_model", lambda _: is_moe)
-    monkeypatch.setattr(afc, "get_mc2_tokens_capacity", lambda: capacity)
+    monkeypatch.setattr(afc, "_mc2_tokens_capacity", capacity)
     monkeypatch.setattr(afc, "get_current_hardware_profile", lambda: get_hardware_profile(device_type))
     monkeypatch.setattr(afc, "get_ep_group", lambda: SimpleNamespace(world_size=ep_world_size))
     monkeypatch.setattr(
@@ -585,6 +585,28 @@ def test_select_moe_comm_method_a5_preserves_draft_quant_guard(monkeypatch, num_
         expected = MoECommType.MC2 if num_tokens <= 128 else MoECommType.ALLTOALL
     assert (
         afc.select_moe_comm_method(num_tokens, vllm_config, is_draft_model=True, draft_moe_quant_type=draft_quant)
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("num_tokens", "expected"),
+    [(2048, MoECommType.MC2), (2049, MoECommType.ALLGATHER), (4096, MoECommType.ALLGATHER)],
+)
+def test_select_moe_comm_method_a5_unquantized_draft_four_cards_topk_ten(monkeypatch, num_tokens, expected):
+    _patch_select_moe_comm_method_deps(
+        monkeypatch,
+        device_type=AscendDeviceType.A5,
+        capacity=4096,
+        enable_fused_mc2=1,
+    )
+    monkeypatch.setattr(afc, "is_mega_moe_supported", lambda: True)
+    vllm_config = _make_vllm_config(world_size=4, tensor_parallel_size=4, top_k_experts=10)
+
+    assert afc.get_mc2_tokens_capacity() == 4096
+    assert afc.get_mc2_tokens_capacity(standard_mc2_tp_size=4) == 2048
+    assert (
+        afc.select_moe_comm_method(num_tokens, vllm_config, is_draft_model=True, draft_moe_quant_type=QuantType.NONE)
         == expected
     )
 
