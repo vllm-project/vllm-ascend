@@ -1438,6 +1438,17 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
             self.decoder_replay_layers = make_decoder_replay(self, vllm_config)
             self.decoder_replay_layer_name: str | None = None
             if self.decoder_replay_layers is not None:
+                parallel = vllm_config.parallel_config
+                kv_transfer = vllm_config.kv_transfer_config
+                self.decoder_replay_layers.compact_final_norm = (
+                    vllm_config.model_config.enforce_eager
+                    and kv_transfer is not None
+                    and kv_transfer.kv_role == "kv_producer"
+                    and parallel.prefill_context_parallel_size == 1
+                    and parallel.pipeline_parallel_size == 1
+                    and self._mtp_hidden_buffer is None
+                    and get_current_hardware_profile().supports(HardwareCapability.DSV41_COMPACT_REPLAY_FINAL_NORM)
+                )
                 self.decoder_replay_layer_name = f"{prefix}.decoder_replay" if prefix else "decoder_replay"
                 static_forward_context = vllm_config.compilation_config.static_forward_context
                 if self.decoder_replay_layer_name in static_forward_context:
@@ -2009,8 +2020,25 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
             pre_mix[:, 0] = 1.0
         last_layer = None
         aux_hidden_states = get_pp_transport_tensors(intermediate_tensors, PPTransportDataType.AUX_HIDDEN_STATES)
+        replay = self.decoder_replay_layers
         for layer in islice(self.layers, self.start_layer, self.end_layer):
-            if self.decoder_replay_layers is not None and layer.layer_idx == self.decoder_replay_start:
+            if replay is not None and layer.layer_idx == self.decoder_replay_start:
+                last_layer = self.layers[self.end_layer - 1]
+                if (
+                    replay.compact_final_norm
+                    and replay.rows is not None
+                    and 0 < replay.num_actual_rows < full_num_tokens
+                    and not getattr(self.norm, "bias_loaded", False)
+                ):
+                    hidden_states, *late_aux = replay(
+                        hidden_states,
+                        pre_mix,
+                        positions,
+                        input_ids,
+                        finalize=self._finalize_replay_hidden_states,
+                    )
+                    aux_hidden_states.extend(late_aux)
+                    return (hidden_states, aux_hidden_states) if aux_hidden_states else hidden_states
                 assert self.decoder_replay_layer_name is not None
                 num_late_aux = sum(
                     self.decoder_replay_start <= layer_idx < self.end_layer
@@ -2026,7 +2054,6 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                 )
                 hidden_states, pre_mix, *late_aux = replay_outputs
                 aux_hidden_states.extend(late_aux)
-                last_layer = self.layers[self.end_layer - 1]
                 break
             last_layer = layer
             # Checkpoint IDs are zero-based. Capture the residual entering
@@ -2092,6 +2119,9 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
         if aux_hidden_states:
             return hidden_states, aux_hidden_states
         return hidden_states
+
+    def _finalize_replay_hidden_states(self, hidden_states, pre_mix):
+        return self.norm(self.layers[self.end_layer - 1].hc_collapse(hidden_states, pre_mix))
 
     def _run_replay_layers(self, hidden_states, pre_mix, positions, input_ids):
         aux = []
