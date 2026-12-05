@@ -1342,3 +1342,33 @@ class TestTokenDispatcherWithAll2AllV(TestBase):
         self.assertIsNotNone(result.group_list)
         self.assertIsNotNone(result.dynamic_scale)
         self.assertEqual(result.group_list_type, 1)
+
+
+@pytest.mark.parametrize("prequantized", [False, True])
+def test_allgather_w4a8_reuses_activation_scale(prequantized):
+    dispatcher = TokenDispatcherWithAllGather(top_k=2, num_experts=2, num_local_experts=2)
+    hidden = torch.ones(3, 8, dtype=torch.int8 if prequantized else torch.bfloat16)
+    scales = torch.tensor([0.1, 0.2, 0.3]) if prequantized else None
+    weights = torch.tensor([[0.7, 0.3]] * 3)
+    ids = torch.tensor([[0, 1]] * 3, dtype=torch.int32)
+    inputs = build_token_dispatch_input_fixture(
+        hidden_states=hidden,
+        topk_weights=weights,
+        topk_ids=ids,
+        pertoken_scale=scales,
+        quant_type=QuantType.W4A8,
+    )
+    # Model routing's permutation/duplication of both rows and scales.
+    order = torch.tensor([0, 1, 2, 0, 1, 2])
+    routed_scale = scales[order] if prequantized else torch.ones(6)
+    with patch(
+        "vllm_ascend.ops.fused_moe.token_dispatcher.DeviceOperator.npu_moe_init_routing",
+        return_value=(hidden[order], order.int(), torch.tensor([3, 3]), routed_scale),
+    ) as routing:
+        output = dispatcher.token_dispatch(inputs)
+    assert routing.call_args.args[0] is hidden
+    assert routing.call_args.kwargs["scale"] is scales
+    assert routing.call_args.kwargs["quant_mode"] == (-1 if prequantized else 1)
+    assert output.dynamic_scale is routed_scale
+    assert output.combine_metadata.topk_weights.dtype == torch.float32
+    torch.testing.assert_close(output.hidden_states, hidden[order])

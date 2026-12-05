@@ -193,6 +193,9 @@ class HardwareCapability(Enum):
     RMS_NORM_CAST = auto()
     # Fused RMSNorm and dynamic per-token INT8 quantization on A3.
     RMS_NORM_DYNAMIC_QUANT = auto()
+    # Route pre-quantized INT8 W4A8 activations after EP sequence-parallel gather.
+    # Keep other devices on fused routing quantization pending native validation.
+    W4A8_PRE_GATHER_QUANT = auto()
     # Import and register the compiled vLLM-Ascend custom-op library at runtime.
     # This is independent of whether custom ops are enabled by default.
     RUNTIME_CUSTOM_OPS = auto()
@@ -441,6 +444,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             | {
                 HardwareCapability.FLASH_ATTN_NPU_3,
                 HardwareCapability.MM_REDUCE_SCATTER_BF16,
+                HardwareCapability.W4A8_PRE_GATHER_QUANT,
                 HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
                 HardwareCapability.RMS_NORM_CAST,
                 HardwareCapability.NPU_TOP_K_TOP_P,

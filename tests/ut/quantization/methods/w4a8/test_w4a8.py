@@ -405,3 +405,14 @@ class TestAscendW4A8DynamicLinearMethod(unittest.TestCase):
                 output = self.method.apply(layer, prepared, bias=torch.ones(64, dtype=torch.bfloat16))
                 torch.testing.assert_close(output, torch.full((2, 64), 2.0, dtype=torch.bfloat16))
                 torch.testing.assert_close(prepared.quantized, original)
+
+
+def test_w4a8_gmm_input_reuses_routed_scale():
+    method = AscendW4A8DynamicFusedMoEMethod.__new__(AscendW4A8DynamicFusedMoEMethod)
+    hidden = torch.ones(6, 8, dtype=torch.int8)
+    scale = torch.ones(6, dtype=torch.float32)
+    with patch("vllm_ascend.quantization.methods.base.torch_npu.npu_dynamic_quant") as quant:
+        result, result_scale = method._quant_hidden_states(hidden, scale)
+    assert result is hidden
+    assert result_scale is scale
+    quant.assert_not_called()

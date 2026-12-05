@@ -2,13 +2,16 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 import torch
 
 import vllm_ascend.ops.fused_moe.routed_experts as routed_experts_module
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts, EplbExpertTensorList
+from vllm_ascend.ops.fused_moe.router.fused_topk_router import AscendFusedTopKRouter
 from vllm_ascend.quantization.nz import NzCastSpec
+from vllm_ascend.quantization.quant_type import QuantType
 
 
 class _FakeNpuTensor:
@@ -297,3 +300,60 @@ def test_ascend_expert_map_uses_upstream_placement():
     object.__setattr__(routed_experts, "_expert_map", upstream_map)
 
     assert routed_experts.ascend_expert_map is upstream_map
+
+
+@pytest.mark.parametrize("fallback", [None, "lora", "weight", "custom", "subclass", "softmax"])
+def test_w4a8_prepare_keeps_float_for_unsupported_routing(monkeypatch, fallback):
+    class CustomRouter(AscendFusedTopKRouter):
+        pass
+
+    router_cls = CustomRouter if fallback == "subclass" else AscendFusedTopKRouter
+    router = router_cls.__new__(router_cls)
+    router.scoring_func = "softmax" if fallback == "softmax" else "sqrtsoftplus"
+    router.is_fused_supported = lambda hidden_states: True
+    router.custom_routing_function = (lambda *args: None) if fallback == "custom" else None
+    layer = SimpleNamespace(
+        enable_npugraph_ex_static_kernel=False,
+        quant_type=QuantType.W4A8,
+        moe_config=SimpleNamespace(is_sequence_parallel=True),
+        router=router,
+        apply_router_weight_on_input=fallback == "weight",
+        quant_method=MagicMock(),
+    )
+    comm = routed_experts_module.AllGatherCommImpl.__new__(routed_experts_module.AllGatherCommImpl)
+    comm.prepare = MagicMock()
+    # Stop after prepare so this test isolates the fallback decision.
+    comm.prepare.side_effect = RuntimeError("prepare boundary")
+    monkeypatch.setattr(routed_experts_module, "get_moe_comm_method", lambda *args: comm)
+    monkeypatch.setattr(routed_experts_module, "get_forward_context", lambda: SimpleNamespace())
+    monkeypatch.setattr(
+        routed_experts_module,
+        "get_current_vllm_config",
+        lambda: SimpleNamespace(lora_config=object() if fallback == "lora" else None),
+    )
+    with pytest.raises(RuntimeError, match="prepare boundary"):
+        AscendRoutedExperts.forward_impl(layer, hidden_states=torch.ones(2, 4), router_logits=torch.ones(2, 3))
+    assert comm.prepare.call_args.kwargs["quant_type"] == (QuantType.W4A8 if fallback is None else QuantType.NONE)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.int8])
+def test_w4a8_sqrtsoftplus_routing_weights_remain_float(monkeypatch, dtype):
+    router = AscendFusedTopKRouter.__new__(AscendFusedTopKRouter)
+    router.top_k = 2
+    router.topk_group = router.num_expert_group = None
+    router._use_gating_top_k_with_map = False
+    router.bias_vl = router.tid2eid = router.e_score_correction_bias = None
+    router.scoring_func = "sqrtsoftplus"
+    router.renormalize = True
+    router.routed_scaling_factor = 1.0
+    router.image_sentinel_lo = 0
+    router._get_gating_map_table = lambda: None
+    weights, ids = torch.tensor([[0.7, 0.3]]), torch.tensor([[0, 1]], dtype=torch.int32)
+    gating = MagicMock(return_value=(weights, ids, None))
+    monkeypatch.setattr(torch.ops._C_ascend, "moe_gating_top_k_hash", gating, raising=False)
+    logits = torch.tensor([[1.0, 2.0, 3.0, 4.0]])
+    actual_weights, actual_ids = router._compute_native_routing(torch.ones(1, 8, dtype=dtype), logits, None)
+    assert gating.call_args.kwargs["x"] is logits
+    assert actual_weights.dtype == torch.float32
+    torch.testing.assert_close(actual_weights, weights)
+    torch.testing.assert_close(actual_ids, ids)
