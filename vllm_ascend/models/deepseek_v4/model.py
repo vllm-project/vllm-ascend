@@ -770,16 +770,26 @@ class DeepseekV4DecoderLayer(nn.Module):
         self.hc_ffn_scale = nn.Parameter(torch.empty(3, dtype=torch.float32))
 
     def hc_pre(self, x: torch.Tensor, hc_fn: torch.Tensor, hc_scale: torch.Tensor, hc_base: torch.Tensor):
-        y = torch.ops._C_ascend.npu_hc_pre_v2(
-            x, hc_fn, hc_scale, hc_base, self.hc_mult, self.hc_sinkhorn_iters, self.norm_eps, self.hc_eps
-        )
-        return y
+        import cann_ops_transformer  # noqa: F401
+
+        hin, h_post, h_res = torch.ops.cann_ops_transformer.mhc_pre_sinkhorn(
+            x,
+            hc_fn,
+            hc_scale,
+            hc_base,
+            self.hc_mult,
+            self.hc_sinkhorn_iters,
+            self.hc_eps,
+            self.norm_eps,
+            False,
+            None,
+        )[:3]
+        return hin, h_post, h_res.unflatten(-1, (self.hc_mult, self.hc_mult))
 
     def hc_post(self, x: torch.Tensor, residual: torch.Tensor, post: torch.Tensor, comb: torch.Tensor):
-        y = torch.ops._C_ascend.npu_hc_post(
-            x.unsqueeze(dim=0), residual.unsqueeze(dim=0), post.unsqueeze(dim=0), comb.unsqueeze(dim=0)
-        )
-        return y.squeeze(dim=0)
+        import cann_ops_transformer  # noqa: F401
+
+        return torch.ops.cann_ops_transformer.mhc_post(residual, comb, x, post)
 
     def forward(
         self,

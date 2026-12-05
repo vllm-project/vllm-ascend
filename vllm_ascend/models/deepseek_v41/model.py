@@ -1099,25 +1099,27 @@ class DeepseekV41DecoderLayer(nn.Module):
         return (pre_mix.unsqueeze(-1) * x.float()).sum(-2).to(x.dtype)
 
     def hc_pre(self, x, hc_fn, hc_scale, hc_base, pre_mix=None):
-        return torch.ops._C_ascend.npu_hc_pre_v3(
+        import cann_ops_transformer  # noqa: F401
+
+        # CANN needs outFlag to return h_pre when no external pre_mix is supplied.
+        hin, h_post, h_res, h_pre = torch.ops.cann_ops_transformer.mhc_pre_sinkhorn(
             x,
             hc_fn,
             hc_scale,
             hc_base,
+            self.hc_mult,
+            self.hc_sinkhorn_iters,
+            self.hc_eps,
+            self.norm_eps,
+            pre_mix is None,
             pre_mix,
-            hc_mult=self.hc_mult,
-            hc_sinkhorn_iters=self.hc_sinkhorn_iters,
-            norm_eps=self.norm_eps,
-            hc_eps=self.hc_eps,
-        )
+        )[:4]
+        return hin, h_post, h_res.unflatten(-1, (self.hc_mult, self.hc_mult)), h_pre
 
     def hc_post(self, x, residual, post, comb):
-        return torch.ops._C_ascend.npu_hc_post(
-            x.unsqueeze(0),
-            residual.unsqueeze(0),
-            post.unsqueeze(0),
-            comb.unsqueeze(0),
-        ).squeeze(0)
+        import cann_ops_transformer  # noqa: F401
+
+        return torch.ops.cann_ops_transformer.mhc_post(residual, comb, x, post)
 
     def write_kv(self, hidden_states, pre_mix, positions, input_ids=None):
         """Project the attention input and write this layer's cache only."""

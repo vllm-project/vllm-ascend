@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import sys
+from types import ModuleType
+
 import pytest
 import torch
 import torch_npu
@@ -34,17 +37,20 @@ def test_mhc_native_ops_preserve_deferred_mixing_and_input_norm(monkeypatch, pos
     weight = torch.linspace(0.5, 1.5, 8).bfloat16() if with_norm else None
     norm_eps = 1e-5
 
-    def native_pre(x, fn, scale, base, hc_mult, iters, rms_eps, hc_eps):
+    def native_pre(x, fn, scale, base, hc_mult, iters, hc_eps, norm_eps, out_flag, pre_mix):
         assert hc_mult == 4
-        post, comb, y = mhc_pre_torch(x, fn, scale, base, rms_eps, hc_eps, hc_eps, 2.0, iters)
-        return y, post.squeeze(-1), comb
+        assert not out_flag and pre_mix is None
+        post, comb, y = mhc_pre_torch(x, fn, scale, base, norm_eps, hc_eps, hc_eps, 2.0, iters)
+        empty = torch.empty(0, dtype=torch.float32)
+        return y, post.squeeze(-1), comb.flatten(-2), empty, empty, empty, empty, empty
 
-    def native_post(x, residual, post, comb):
-        assert post.ndim == 3 and residual.ndim == 4
+    def native_post(residual, comb, x, post):
+        assert post.ndim == 2 and residual.ndim == 3
         return mhc_post_torch(x, residual, post.unsqueeze(-1), comb)
 
-    monkeypatch.setattr(torch.ops._C_ascend, "npu_hc_pre_v2", native_pre, raising=False)
-    monkeypatch.setattr(torch.ops._C_ascend, "npu_hc_post", native_post, raising=False)
+    monkeypatch.setitem(sys.modules, "cann_ops_transformer", ModuleType("cann_ops_transformer"))
+    monkeypatch.setattr(torch.ops.cann_ops_transformer, "mhc_pre_sinkhorn", native_pre, raising=False)
+    monkeypatch.setattr(torch.ops.cann_ops_transformer, "mhc_post", native_post, raising=False)
     monkeypatch.setattr(torch_npu, "npu_rms_norm", lambda x, weight, epsilon: (_rms_norm(x, weight, epsilon), None))
 
     expected_post, expected_comb, expected_y = mhc_pre_torch(
