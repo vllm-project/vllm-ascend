@@ -12,8 +12,7 @@ from __future__ import annotations
 from copy import copy
 from typing import TYPE_CHECKING, NamedTuple
 
-from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
-
+from vllm_ascend.core.kv_cache_compat import UniformTypeKVCacheSpecs
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import require_aligned_batch_results
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
     get_partial_block_index,

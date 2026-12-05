@@ -40,7 +40,8 @@ class Uniform(NS):
 
 @pytest.fixture
 def make_plan(monkeypatch):
-    monkeypatch.setattr(cache_planner, "resolve_obj_by_qualname", lambda _: {Spec: True})
+    policy = layerwise_cache_layout.CacheReusePolicy(spec_reuse_rules={Spec: True}, supported_backends=("mooncake",))
+    monkeypatch.setattr(cache_planner, "resolve_obj_by_qualname", lambda _: policy)
     monkeypatch.setattr(layerwise_cache_layout, "UniformTypeKVCacheSpecs", Uniform)
     monkeypatch.setattr(layerwise_cache_layout, "get_dtype_size", lambda dtype: 2)
     monkeypatch.setattr(cache_planner, "round_up", lambda size, alignment: -(-size // alignment) * alignment)
@@ -114,7 +115,10 @@ def groups():
         if ratio == 4:
             full[prefix + ".indexer.k_cache"] = Spec(128, head_size=4)
             auxiliary[prefix + ".indexer.compressor.state_cache"] = Spec(2, tokens_per_state=1, sliding_window=2)
-    return [NS(layer_names=list(specs), kv_cache_spec=Uniform(kv_cache_specs=specs)) for specs in (full, auxiliary)]
+    return [
+        NS(layer_names=list(specs), kv_cache_spec=Uniform(kv_cache_specs=specs), prefix_cacheable=True)
+        for specs in (full, auxiliary)
+    ]
 
 
 def test_component_slots_and_physical_capacity(make_plan):
@@ -305,6 +309,7 @@ def test_prefill_uses_same_window_for_save_and_continuation(method):
     worker.vllm_config.speculative_config = NS(method=method) if method else None
     group = worker.kv_cache_config.kv_cache_groups[0]
     group.layer_names = ["swa"]
+    group.kv_cache_spec.dcp_sharded = False
     group.kv_cache_spec = block_key_offload.UniformTypeKVCacheSpecs(
         block_size=2, kv_cache_specs={"swa": group.kv_cache_spec}
     )
