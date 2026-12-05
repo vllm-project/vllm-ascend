@@ -1867,7 +1867,9 @@ __aicore__ inline void QSFAVectorService<QSFAT>::MergeKvOptimized(const RunInfo&
     bool qsfaNeedWaitMte3ToMte2 = true;
     SetFlag<AscendC::HardEvent::MTE3_MTE2>(0);
     SetFlag<AscendC::HardEvent::MTE3_MTE2>(1);
-    SetFlag<AscendC::HardEvent::MTE3_MTE2>(2);
+    if (!vec2Resident_) {
+        SetFlag<AscendC::HardEvent::MTE3_MTE2>(2);
+    }
     int64_t qsfaS2GmStartOffset = GetSubBlockIdx() == 0 ? 0 : CeilDiv(s2Pair, 2L) * 2 * constInfo.sparseBlockSize;
     int64_t qsfaS2GmLimit =
         GetSubBlockIdx() == 0 ? CeilDiv(s2Pair, 2L) * 2 * constInfo.sparseBlockSize : s2ProcessSize;
@@ -2060,7 +2062,9 @@ __aicore__ inline void QSFAVectorService<QSFAT>::MergeKvOptimized(const RunInfo&
     }
     WaitFlag<AscendC::HardEvent::MTE3_MTE2>(0);
     WaitFlag<AscendC::HardEvent::MTE3_MTE2>(1);
-    WaitFlag<AscendC::HardEvent::MTE3_MTE2>(2);
+    if (!vec2Resident_) {
+        WaitFlag<AscendC::HardEvent::MTE3_MTE2>(2);
+    }
     v0ValidSizeUb_.SetValue(kvVecRunInfo.loop % MERGE_CACHE_GM_BUF_NUM, qsfaMte2Size);
     SetFlag<AscendC::HardEvent::S_MTE3>(1);
     WaitFlag<AscendC::HardEvent::S_MTE3>(1);
