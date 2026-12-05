@@ -152,7 +152,8 @@ def _schedule_with_checkpoint_pages(self: Scheduler, *args, **kwargs):
             pages = checkpoint_pages(self.kv_cache_manager)
             checkpoints, retained = pages.take_mamba_prefill_checkpoints(step, output.num_scheduled_tokens)
             if retained:
-                output.mamba_prefill_checkpoints = checkpoints
+                # This vLLM release carries Ascend checkpoint metadata as a dynamic attribute.
+                setattr(output, "mamba_prefill_checkpoints", checkpoints)  # noqa: B010
                 pages.step_reservations[id(output)] = retained
         return output
     except BaseException:
