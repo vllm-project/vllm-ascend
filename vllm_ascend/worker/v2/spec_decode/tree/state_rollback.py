@@ -116,25 +116,6 @@ def tree_conv_width(
     return width
 
 
-def tree_row_mask(
-    num_sampled: torch.Tensor,
-    num_rejected: torch.Tensor,
-) -> torch.Tensor:
-    """Rows of the batch whose step ran the tree op, in batch order, as a bool.
-
-    ``num_sampled`` alone cannot tell the two rows apart that both report ``1``
-    with an all ``-1`` path: a tree step that accepted the root only, and a row
-    the scheduler gave no draft token (which the linear operator commits). They
-    differ in how many tokens were verified: the tree op handles every row that
-    checked more than its own token, while a single-token row keeps the
-    committed short-conv history the linear operator left in place. The samplers
-    set ``num_rejected = num_logits - num_sampled``
-    (see ``spec_decode/tree/rejection_sampler.py``), so the sum is exactly the
-    number of verified tokens and needs no extra tensor from the sampler.
-    """
-    return (num_sampled + num_rejected) > 1
-
-
 def compute_tree_init_state_indices(
     state_indices: torch.Tensor,
     resume_state_cursor: torch.Tensor,
