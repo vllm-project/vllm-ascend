@@ -2,6 +2,7 @@
 # This file is a part of the vllm-ascend project.
 # SPDX-License-Identifier: Apache-2.0
 
+import ctypes
 from collections import deque
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -9,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 import vllm.distributed.ec_transfer.ec_connector.cpu.worker as upstream_worker_mod
+from vllm.distributed.ec_transfer.ec_connector.cpu.common import ECCPUConnectorMetadata
 from vllm.distributed.ec_transfer.ec_connector.cpu.worker import (
     ECCPUTransferDirection,
     Transfer,
@@ -27,6 +29,8 @@ class FakeStream:
     def __init__(self, order=None):
         self.order = order
         self.synchronize_calls = 0
+        self.waited_events = []
+        self.waited_streams = []
 
     def synchronize(self):
         self.synchronize_calls += 1
@@ -34,7 +38,10 @@ class FakeStream:
             self.order.append("stream_synchronize")
 
     def wait_stream(self, stream):
-        del stream
+        self.waited_streams.append(stream)
+
+    def wait_event(self, event):
+        self.waited_events.append(event)
 
 
 class FakeEvent:
@@ -343,3 +350,87 @@ def test_unregister_failure_preserves_registration_for_retry(monkeypatch):
     assert calls == 2
     assert fake_npu.synchronize_calls == 2
     assert worker._mmap_pinned is False
+
+
+def test_ascend_roundtrip_retains_buffers_and_acks_until_events_complete(monkeypatch):
+    """Exercise inherited copy/stream plumbing using CPU pointers, not NPU DMA."""
+    region, platform, npu, _ = patch_init_dependencies(monkeypatch)
+    worker = AscendECCPUWorker(SimpleNamespace(model_config=SimpleNamespace(dtype=torch.float32)))
+    registered_streams = []
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda tensor, stream: registered_streams.append(stream))
+    directions = []
+
+    def copy_batch(src, dst, sizes, direction):
+        directions.append(direction)
+        for source, target, size in zip(src.tolist(), dst.tolist(), sizes.tolist()):
+            ctypes.memmove(target, source, size)
+
+    monkeypatch.setattr(worker_mod, "_swap_blocks_batch", copy_batch)
+    region.blocks.fill_(42)
+    source = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+    metadata = ECCPUConnectorMetadata()
+    metadata.saves = {"image": [2, 4]}
+    worker.save_caches({"image": source}, "image", metadata)
+    save_stream = worker._save_stream
+    worker.flush_saves()
+    save = worker._inflight_saves[0]
+    assert save_stream.waited_streams == [platform.compute_stream]
+    assert registered_streams == [save_stream]
+    assert save.start_event.recorded_stream is save_stream
+    assert save.end_event.recorded_stream is save_stream
+    assert worker.build_connector_worker_meta() is None
+    assert worker._buf_pool._pool == []
+    save.end_event.completed = True
+    assert worker.build_connector_worker_meta().completed_saves == ["image"]
+    # Only logical tensor bytes were saved; FS must still store both full blocks.
+    assert torch.all(region.blocks[4, 8:] == 42)
+
+    metadata = ECCPUConnectorMetadata()
+    metadata.loads = {"image": (17, [2, 4], (2, 3))}
+    loaded = {}
+    worker.start_load_caches(loaded, metadata)
+    load = worker._inflight_loads[0]
+    assert directions == [worker_mod._DIRECTION_D2H, worker_mod._DIRECTION_H2D]
+    assert load.num_bytes == 32
+    assert torch.equal(loaded["image"], source)
+    assert registered_streams[-1] is platform.compute_stream
+    assert platform.compute_stream.waited_events == []
+    assert platform.compute_stream.waited_streams == [load.stream]
+    assert load.start_event.recorded_stream is load.stream
+    assert load.end_event.recorded_stream is load.stream
+    assert worker.build_connector_worker_meta() is None
+    assert worker._buf_pool._pool == []
+    assert load.stream not in worker._stream_pool
+    load.end_event.completed = True
+    report = worker.build_connector_worker_meta()
+    assert report.completed_loads == [17]
+    assert worker.build_connector_worker_meta() is None
+    assert worker._buf_pool._pool == [load.bufs]
+    assert npu.synchronize_calls == 0
+    assert all(event.synchronize_calls == 0 for event in npu.events)
+    monkeypatch.setattr(worker_mod, "_unregister_pinned_host_mmap", lambda blocks: None)
+    worker.shutdown()
+    assert region.cleanup_calls == 1
+
+
+@pytest.mark.parametrize("tp_rank,pcp_rank", [(1, 0), (0, 1), (1, 1)])
+def test_non_save_ranks_still_report_every_load(monkeypatch, tp_rank, pcp_rank):
+    _, _, _, _ = patch_init_dependencies(monkeypatch)
+    monkeypatch.setattr(upstream_worker_mod, "get_tensor_model_parallel_rank", lambda: tp_rank)
+    monkeypatch.setattr(upstream_worker_mod, "get_pcp_group", lambda: SimpleNamespace(rank_in_group=pcp_rank))
+    worker = AscendECCPUWorker(SimpleNamespace(model_config=SimpleNamespace(dtype=torch.float32)))
+    metadata = ECCPUConnectorMetadata()
+    metadata.saves = {"image": [0]}
+    worker.save_caches({}, "image", metadata)
+    assert worker._save_count == 0
+    assert worker._is_save_rank is False
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda tensor, stream: None)
+    monkeypatch.setattr(worker_mod, "_swap_blocks_batch", lambda *args: None)
+    metadata.loads = {"image": (31, [0], (1, 4))}
+    worker.start_load_caches({}, metadata)
+    assert worker.build_connector_worker_meta() is None
+    worker._inflight_loads[0].end_event.completed = True
+    assert worker.build_connector_worker_meta().completed_loads == [31]
+    assert worker.build_connector_worker_meta() is None
+    monkeypatch.setattr(worker_mod, "_unregister_pinned_host_mmap", lambda blocks: None)
+    worker.shutdown()
