@@ -1421,16 +1421,26 @@ class AscendConnectorMetadata(KVConnectorMetadata):
 class AscendStoreKVConnectorWorkerMetadata(KVConnectorWorkerMetadata):
     completed_events: dict[int, int] = field(default_factory=dict)
     """key: event_id, value: completed worker count"""
+    store_unavailable: bool = False
+    """A rank settled a failed PUT and disabled further saves (HBM fallback)."""
+
+    def __post_init__(self) -> None:
+        # ``None`` is the "nothing to report" signal from the sending thread.
+        # Normalise it here as well so a caller that forwards it verbatim cannot
+        # crash the scheduler (``completed_events.items()``).
+        if self.completed_events is None:
+            self.completed_events = {}
 
     def aggregate(self, other: KVConnectorWorkerMetadata) -> KVConnectorWorkerMetadata:
         assert isinstance(other, AscendStoreKVConnectorWorkerMetadata), (
             "aggregate worker metadata must be type of AscendStoreKVConnectorWorkerMetadata"
         )
 
-        merged: dict[int, int] = dict(self.completed_events)
-        for event_id in other.completed_events:
+        merged: dict[int, int] = dict(self.completed_events or {})
+        other_events = other.completed_events or {}
+        for event_id in other_events:
             if event_id not in merged:
-                merged[event_id] = other.completed_events[event_id]
+                merged[event_id] = other_events[event_id]
             else:
-                merged[event_id] = merged[event_id] + other.completed_events[event_id]
-        return AscendStoreKVConnectorWorkerMetadata(merged)
+                merged[event_id] = merged[event_id] + other_events[event_id]
+        return AscendStoreKVConnectorWorkerMetadata(merged, self.store_unavailable or other.store_unavailable)

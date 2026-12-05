@@ -1,0 +1,13 @@
+pr: 24167
+entries:
+  - category: config
+    text: >-
+      Non-layerwise AscendStore configurations with matching tensor parallelism now
+      default to store_failure_policy=hbm_only: after a settled PUT failure, the
+      instance stops external pool reads and writes and computes KV locally until
+      restart. Set store_failure_policy=preserve in kv_connector_extra_config to
+      retain previous behavior; layerwise and mismatched-TP configurations keep
+      preserve by default, and failures with unknown transfer ownership still
+      retain source blocks and propagate an error.
+      Failed per-key statuses, including Mooncake timeouts, do not permit source
+      reuse without explicit backend confirmation that every source read ended.
