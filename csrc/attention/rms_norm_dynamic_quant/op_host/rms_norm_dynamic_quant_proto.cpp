@@ -63,7 +63,7 @@ namespace ge {
 *                  Support dtype: float32, support format: ND.
 */
 
-REG_OP(RmsNormDynamicQuant)
+REG_OP(VllmAscendRmsNormDynamicQuant)
     .INPUT(x, TensorType({DT_FLOAT16, DT_BF16}))
     .INPUT(gamma, TensorType({DT_FLOAT16, DT_BF16}))
     .OPTIONAL_INPUT(smooth_scale1, TensorType({DT_FLOAT16, DT_BF16}))
@@ -76,7 +76,7 @@ REG_OP(RmsNormDynamicQuant)
     .ATTR(epsilon, Float, 1e-6)
     .ATTR(output_mask, ListBool, {})
     .ATTR(dst_type, Int, DT_INT8)
-    .OP_END_FACTORY_REG(RmsNormDynamicQuant)
+    .OP_END_FACTORY_REG(VllmAscendRmsNormDynamicQuant)
 } // namespace ge
 
 #endif // OPS_RMS_NORM_DYNAMIC_QUANT_PROTO_H_

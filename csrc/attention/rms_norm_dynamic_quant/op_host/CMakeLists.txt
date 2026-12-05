@@ -8,7 +8,7 @@
 # ======================================================================================================================
 
 # add_ops_compile_options(
-#         OP_NAME RmsNormDynamicQuant
+#         OP_NAME VllmAscendRmsNormDynamicQuant
 #         OPTIONS --cce-auto-sync=off
 #                 -Wno-deprecated-declarations
 #                 -Werror
@@ -17,7 +17,7 @@
 # )
 
 # target_sources(op_host_aclnn PRIVATE
-#         op_host/rms_norm_dynamic_quant_def.cpp
+#         op_host/vllm_ascend_rms_norm_dynamic_quant_def.cpp
 # )
 
 # target_sources(optiling PRIVATE
@@ -42,12 +42,12 @@ add_op_to_compiled_list()
 
 if (BUILD_OPEN_PROJECT)
     target_sources(op_host_aclnn PRIVATE
-        rms_norm_dynamic_quant_def.cpp
+        vllm_ascend_rms_norm_dynamic_quant_def.cpp
     )
 endif()
 
 add_ops_compile_options(
-        OP_NAME RmsNormDynamicQuant
+        OP_NAME VllmAscendRmsNormDynamicQuant
         OPTIONS --cce-auto-sync=off
                 -Wno-deprecated-declarations
                 -mllvm -cce-aicore-hoist-movemask=false
