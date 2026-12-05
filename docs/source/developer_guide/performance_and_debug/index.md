@@ -6,3 +6,4 @@ This section provides guides for benchmarking, performance tuning, profiling, an
 - **[Optimization and Tuning](optimization_and_tuning.md)** — Performance optimization
 - **[Service Profiling Guide](service_profiling_guide.md)** — Service profiling
 - **[msprobe Guide](msprobe_guide.md)** — Debugging with msprobe
+- **[KV Cache Pool Troubleshooting](../../user_guide/feature_guide/kv_cache_pool_troubleshooting.md)** — Fault isolation, error codes, and performance checks for KV Cache Pool and PD disaggregation

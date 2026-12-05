@@ -233,6 +233,10 @@ TITLES = {
         "en": "KV Cache Pool (Ascend Store)",
         "zh": "KV 缓存池（昇腾存储）",
     },
+    "user_guide/feature_guide/kv_cache_pool_troubleshooting.md": {
+        "en": "KV Cache Pool Troubleshooting",
+        "zh": "KV 缓存池故障定位指南",
+    },
     "user_guide/feature_guide/mooncake_layerwise_adaptation_and_optimization.md": {
         "en": "Mooncake Layerwise Adaptation and Optimization",
         "zh": "Mooncake Layerwise 适配与优化",

@@ -1484,6 +1484,8 @@ curl http://192.0.0.1:1999/v1/completions \
 
 ## 10. FAQ
 
+For fault isolation, timeout ordering, error codes, and profiling across KV Cache Pool and PD connectors, see [KV Cache Pool Troubleshooting](../../user_guide/feature_guide/kv_cache_pool_troubleshooting.md).
+
 ### 10.1. Prefiller nodes need to warmup
 
 Since the computation of some NPU operators requires several rounds of warm-up to achieve best performance, we recommend preheating the service with some requests before conducting performance tests to achieve the best end-to-end throughput.

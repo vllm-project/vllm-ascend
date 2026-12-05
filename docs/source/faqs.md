@@ -130,6 +130,8 @@ is included in the `v0.3.12` source. Retrying remains disabled until the minimum
 supported dependency includes the fix and repeated-failure cleanup is validated
 on Ascend. Installing a newer Mooncake package alone does not disable this guard.
 
+For KV Cache Pool (`MemCache` and `MemFabric`, or `Mooncake` and `HIXL`) and PD disaggregation troubleshooting, see [KV Cache Pool Troubleshooting](user_guide/feature_guide/kv_cache_pool_troubleshooting.md).
+
 ### 9. Does vllm-ascend support quantization method?
 
 Currently, w8a8, w4a8, and w4a4 quantization methods are already supported by vllm-ascend.
