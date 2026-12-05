@@ -1934,6 +1934,40 @@ def test_abort_after_deferred_load_is_released_before_worker_dispatch(_):
     assert not next_meta.cancelled_load_req_ids
 
 
+def test_worker_transfer_failure_disables_future_pool_access():
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
+        AscendStoreKVConnectorWorkerMetadata,
+    )
+
+    config = make_config()
+    config.kv_transfer_config.kv_connector_extra_config["load_async"] = True
+    cache = make_resolved_cache_config(config)
+    cache.hisparse_host_num_blocks = 8
+    scheduler = KVPoolScheduler(config, use_layerwise=False, kv_cache_config=cache)
+    scheduler.client = MagicMock(closed=False)
+    scheduler.client.lookup.return_value = StoreLookupResult(256)
+    first = SimpleNamespace(
+        request_id="first", num_tokens=512, prompt_token_ids=list(range(512)), block_hashes=[b"key"] * 32
+    )
+    assert scheduler.get_num_new_matched_tokens(first, 0) == (256, True)
+    healthy = AscendStoreKVConnectorWorkerMetadata({1: 1})
+    failed = AscendStoreKVConnectorWorkerMetadata({1: 1}, transfers_disabled=True)
+    combined = healthy.aggregate(failed)
+    assert combined.completed_events == {1: 2}
+    assert combined.transfers_disabled
+    scheduler.update_connector_output(KVConnectorOutput(kv_connector_worker_meta=combined))
+    scheduler.update_connector_output(KVConnectorOutput(kv_connector_worker_meta=healthy))
+    save = SimpleNamespace(can_save=True)
+    scheduler.retain_blocks_for_save(save)
+    assert not save.can_save
+    for request_id in ("first", "same-prefix-retry", "new-prefix"):
+        request = SimpleNamespace(**vars(first))
+        request.request_id = request_id
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
+        assert request_id not in scheduler.load_specs
+    scheduler.client.lookup.assert_called_once()
+
+
 class TestKVPoolSchedulerUpdateConnectorOutput(unittest.TestCase):
     """Test update_connector_output."""
 

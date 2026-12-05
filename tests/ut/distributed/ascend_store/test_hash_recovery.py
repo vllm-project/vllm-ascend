@@ -264,6 +264,7 @@ def test_partial_tail_non_mamba_puts_follow_upstream_eagle_drop(blocks, expected
 @pytest.fixture
 def finishing_tail():
     scheduler = object.__new__(KVPoolScheduler)
+    scheduler._store_transfers_disabled = False
     scheduler.can_put = True
     scheduler.enable_partial_hash_hits = True
     scheduler.cache_coordinator = SimpleNamespace(
