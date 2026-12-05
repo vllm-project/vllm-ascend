@@ -11,11 +11,11 @@ import math
 from bisect import bisect_left
 from collections.abc import Callable, Iterable, Sequence
 from copy import copy
-from functools import partial
 from typing import Any, ClassVar, Literal, TypeVar, cast
 
 import torch
 import torch.distributed as dist
+import torch_npu
 import vllm.envs as envs
 from torch import nn
 from vllm.config import CacheConfig, CUDAGraphMode, VllmConfig, get_current_vllm_config
@@ -104,7 +104,7 @@ from vllm_ascend.ops.kimi_kda import (
     AscendKimiK3DeltaAttention as AscendKimiK3DeltaAttentionBase,
 )
 from vllm_ascend.ops.kimi_pixel_norm import build_kimi_pixel_norm
-from vllm_ascend.ops.linear_op import KimiOProjMMReduceScatterOp, OProjRowParallelOp
+from vllm_ascend.ops.linear_op import CustomRowParallelOp, OProjRowParallelOp
 from vllm_ascend.quantization.configs.modelslim_config import AscendModelSlimConfig
 from vllm_ascend.quantization.methods.base import PreparedLinearInput
 from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLinearMethod
@@ -189,47 +189,144 @@ class AscendKimiK3DeltaAttention(AscendKimiK3DeltaAttentionBase):
         return AscendKimiK3RoutedLinear.apply_projection(self.in_proj_qkvgfab, qkv_input)
 
 
-def _kimi_decode_projection(layer, hcom: str, input_: torch.Tensor, out: torch.Tensor | None, *, localtp: bool):
-    op = getattr(torch.ops._C_ascend, "kimi_mm_reducescatter", None)
-    if op is None:
-        return None
-    decode = False
+def _kimi_o_proj(
+    layer,
+    hcom: str,
+    input_: torch.Tensor,
+    out: torch.Tensor | None,
+    *,
+    localtp: bool,
+    use_native: bool,
+    cann_prefill: Callable[[torch.Tensor, torch.Tensor | None], torch.Tensor | None] | None = None,
+) -> torch.Tensor | None:
+    decode = pure_prefill = False
     if is_forward_context_available():
         context = get_forward_context()
         if localtp:
-            # The OTP group spans DP ranks. Its graph mode is synchronized
-            # across the group, unlike a rank's local request metadata.
-            graph_mode = get_current_vllm_config().compilation_config.cudagraph_mode
-            decode = graph_mode in (CUDAGraphMode.FULL_DECODE_ONLY, CUDAGraphMode.FULL_AND_PIECEWISE) and (
-                context.cudagraph_runtime_mode == CUDAGraphMode.FULL
+            # OTP spans DP ranks. Its full-decode graph mode is synchronized.
+            mode = get_current_vllm_config().compilation_config.cudagraph_mode
+            decode = context.cudagraph_runtime_mode == CUDAGraphMode.FULL and mode in (
+                CUDAGraphMode.FULL_DECODE_ONLY,
+                CUDAGraphMode.FULL_AND_PIECEWISE,
             )
         else:
             metadata = context.attn_metadata
             entries = metadata.values() if isinstance(metadata, dict) else (metadata,)
             counts = [entry for entry in entries if hasattr(entry, "num_prefills") and hasattr(entry, "num_decodes")]
-            decode = (
-                bool(counts)
-                and all(entry.num_prefills == 0 for entry in counts)
-                and any(entry.num_decodes > 0 for entry in counts)
-            )
+            has_prefills = any(entry.num_prefills for entry in counts)
+            has_decodes = any(entry.num_decodes for entry in counts)
+            pure_prefill = has_prefills and not has_decodes
+            decode = has_decodes and not has_prefills
+
+    if pure_prefill:
+        return None if cann_prefill is None else cann_prefill(input_, out)
+    if not use_native:
+        return None
+    op = getattr(torch.ops._C_ascend, "kimi_mm_reducescatter", None)
+    if op is None:
+        return None
     if decode:
         return op(layer.weight, hcom, input_, out)
-    return op(layer.weight, hcom)
+    # Let eager warmup prepare the native context. C++ guards cold graph capture.
+    op(layer.weight, hcom)
+    return None
 
 
-_KIMI_NATIVE_TP_SIZE = 8
+class _KimiLocalTPOProj(OProjRowParallelOp):
+    def __init__(self, layer, hcom: str):
+        super().__init__(layer)
+        self.update_attrs()
+        self.hcom = hcom
+
+    def _project_and_reduce(self, input_parallel, bias, output=None):
+        result = _kimi_o_proj(self.layer, self.hcom, input_parallel, output, localtp=True, use_native=True)
+        if result is not None:
+            return result
+        return super()._project_and_reduce(input_parallel, bias, output)
+
+    def try_project_into(self, input_: torch.Tensor, output: torch.Tensor) -> bool:
+        self._project_and_reduce(self._exchange_input(input_), None, output)
+        return True
 
 
-def _supports_kimi_native_decode(layer, vllm_config, group) -> bool:
-    return (
-        is_950()
-        and group.world_size == _KIMI_NATIVE_TP_SIZE
-        and vllm_config.lora_config is None
-        and not vllm_config.model_config.enable_sleep_mode
-        and not get_ascend_config().rl_config.enabled
-        and layer.bias is None
-        and isinstance(layer.quant_method, UnquantizedLinearMethod)
-    )
+class _KimiSPOProj(CustomRowParallelOp):
+    SUPPORTED_TP_SIZES = (2, 4, 8, 16, 32, 64)
+    MIN_K = 256
+    MAX_K = 65535
+    MAX_COMM_BYTES = 16 * 256 * 1024 * 1024
+
+    def __init__(self, layer, hcom: str, *, use_native: bool, use_prefill: bool):
+        super().__init__(layer)
+        self.update_attrs()
+        self.hcom = hcom
+        self.use_native = use_native
+        self.use_prefill = use_prefill
+
+    @classmethod
+    def supports_prefill(cls, layer, tp_size: int) -> bool:
+        weight = layer.weight
+        return (
+            tp_size in cls.SUPPORTED_TP_SIZES
+            and callable(getattr(torch_npu, "npu_quant_mm_reduce_scatter", None))
+            and weight.ndim == 2
+            and weight.shape[0] > 0
+            and weight.dtype == torch.bfloat16
+            and cls.MIN_K <= weight.shape[1] < cls.MAX_K
+        )
+
+    def _cann_prefill(self, input_: torch.Tensor, out: torch.Tensor | None) -> torch.Tensor | None:
+        weight = self.layer.weight
+        if (
+            input_.ndim != 2
+            or input_.dtype != torch.bfloat16
+            or input_.shape[1] != weight.shape[1]
+            or not (weight.is_contiguous() or weight.t().is_contiguous())
+            or input_.shape[0] == 0
+        ):
+            return None
+        pad = (-input_.shape[0]) % self.tp_size
+        if (input_.shape[0] + pad) * weight.shape[0] * weight.element_size() >= self.MAX_COMM_BYTES:
+            return None
+        input_ = input_.contiguous()
+        if pad:
+            input_ = torch.nn.functional.pad(input_, (0, 0, 0, pad))
+        result, _ = torch_npu.npu_quant_mm_reduce_scatter(
+            input_, weight.t(), self.hcom, self.tp_size, reduce_op="sum", comm_mode="ai_cpu"
+        )
+        return result if out is None else out.copy_(result[: out.shape[0]])
+
+    def _project(self, input_parallel: torch.Tensor, out: torch.Tensor | None) -> torch.Tensor | None:
+        return _kimi_o_proj(
+            self.layer,
+            self.hcom,
+            input_parallel,
+            out,
+            localtp=False,
+            use_native=self.use_native,
+            cann_prefill=self._cann_prefill if self.use_prefill else None,
+        )
+
+    def try_project_into(self, input_: torch.Tensor, output: torch.Tensor) -> bool:
+        return self._project(self.get_input_parallel(input_), output) is not None
+
+    def apply_impl(self, input_: torch.Tensor) -> tuple[torch.Tensor, None]:
+        input_parallel = self.get_input_parallel(input_)
+        result = self._project(input_parallel, None)
+        if result is None:
+            assert self.quant_method is not None
+            result = sp_reduce_scatter(self.quant_method.apply(self.layer, input_parallel, None))
+        return result, None
+
+    def apply_into(self, input_: torch.Tensor, output: torch.Tensor) -> torch.Tensor:
+        input_parallel = self.get_input_parallel(input_)
+        if self._project(input_parallel, output) is None:
+            assert self.quant_method is not None
+            partial = self.quant_method.apply(self.layer, input_parallel, None)
+            if partial.shape[0] % self.tp_size:
+                output.copy_(sp_reduce_scatter(partial)[: output.shape[0]])
+            else:
+                dist.reduce_scatter_tensor(output, partial, group=self.comm_group.device_group)
+        return output
 
 
 def _use_attn_res_prefill_cache() -> bool:
@@ -934,43 +1031,49 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
 
         self.fuse_o_proj_mm_reduce_scatter = self._enable_o_proj_mm_reduce_scatter(vllm_config)
 
-        o_proj = self.self_attn.o_proj
-        original_op = getattr(o_proj, "custom_op", None)
-        if isinstance(original_op, OProjRowParallelOp):
-            group = original_op.comm_group
-            if _supports_kimi_native_decode(o_proj, vllm_config, group):
-                backend = group.device_group._get_backend(torch.device("npu"))
-                hcom = backend.get_hccl_comm_name(group.rank_in_group)
-                original_op.kimi_decode = partial(_kimi_decode_projection, o_proj, hcom, localtp=True)
-
     def _enable_o_proj_mm_reduce_scatter(self, vllm_config: VllmConfig) -> bool:
-        if not self.use_sequence_parallel or not self.use_attn_residuals:
-            return False
-        # Fusion uses each PP stage's existing TP group and returns the same
-        # SP token shard as the separate projection and ReduceScatter.
-        if not get_current_hardware_profile().supports(HardwareCapability.MM_REDUCE_SCATTER_AI_CPU_INFERENCE):
-            return False
-        if vllm_config.lora_config is not None:
+        # The return value describes SP token sharding owned by O projection.
+        if not is_950() or vllm_config.lora_config is not None:
             return False
         o_proj = self.self_attn.o_proj
-        # PCP and LocalTP already own their projection and token reduction.
-        if isinstance(o_proj, HeadParallelRowLinear) or isinstance(o_proj.custom_op, OProjRowParallelOp):
+        if o_proj.bias is not None or not isinstance(o_proj.quant_method, UnquantizedLinearMethod):
             return False
-        use_prefill = (
-            get_ascend_config().weight_nz_mode != 2 and KimiOProjMMReduceScatterOp.unsupported_reason(o_proj) is None
+
+        original_op = getattr(o_proj, "custom_op", None)
+        localtp = isinstance(original_op, OProjRowParallelOp)
+        if localtp:
+            group = original_op.comm_group
+        else:
+            if (
+                not self.use_sequence_parallel
+                or not self.use_attn_residuals
+                or original_op is not None
+                or isinstance(o_proj, HeadParallelRowLinear)
+            ):
+                return False
+            group = get_tp_group()
+
+        ascend_config = get_ascend_config()
+        use_native = (
+            group.world_size == 8
+            and not vllm_config.model_config.enable_sleep_mode
+            and not ascend_config.rl_config.enabled
         )
-        group = get_tp_group()
-        use_native = o_proj.custom_op is None and _supports_kimi_native_decode(o_proj, vllm_config, group)
-        if not use_prefill and not use_native:
+        use_prefill = (
+            not localtp
+            and ascend_config.weight_nz_mode != 2
+            and _KimiSPOProj.supports_prefill(o_proj, group.world_size)
+        )
+        if not (use_native or use_prefill):
             return False
-        projection = KimiOProjMMReduceScatterOp(o_proj, enable_prefill_fusion=use_prefill)
-        if use_native:
-            hcom = projection.hcom
-            if hcom is None:
-                backend = group.device_group._get_backend(torch.device("npu"))
-                hcom = backend.get_hccl_comm_name(group.rank_in_group)
-            projection.kimi_decode = partial(_kimi_decode_projection, o_proj, hcom, localtp=False)
-        o_proj.custom_op = projection
+
+        backend = group.device_group._get_backend(torch.device("npu"))
+        hcom = backend.get_hccl_comm_name(group.rank_in_group)
+        if localtp:
+            o_proj.custom_op = _KimiLocalTPOProj(o_proj, hcom)
+            return False
+
+        o_proj.custom_op = _KimiSPOProj(o_proj, hcom, use_native=use_native, use_prefill=use_prefill)
         if isinstance(self.self_attn, AscendKimiMLAAttention):
             # The MLA custom op writes into a caller-owned output buffer. Its
             # token dimension must match the fused projection's TP shard.

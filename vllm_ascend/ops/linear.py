@@ -448,7 +448,7 @@ class AscendRowParallelLinear(RowParallelLinear):
             return False
 
         if self.custom_op is not None:
-            project = getattr(type(self.custom_op), "try_kimi_decode_into", None)
+            project = getattr(type(self.custom_op), "try_project_into", None)
             return project is not None and project(self.custom_op, x, out)
 
         if not self.input_is_parallel or (self.reduce_results and self.tp_size > 1):
