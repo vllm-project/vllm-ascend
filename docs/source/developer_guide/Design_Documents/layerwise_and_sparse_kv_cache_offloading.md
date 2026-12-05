@@ -75,9 +75,9 @@ The MemFabric data path is selected at launch through
 `kv_connector_extra_config["memfabric_transfer_protocol"]` instead of hardware
 detection: `sdma` (default) and `device_rdma` target A3 series nodes, while
 `device_urma` is the connector protocol for 950PR&950DT Products nodes. Connector
-protocol availability does not imply Sparse Decode Offload support: sparse
-Decode offload rejects 950PR&950DT Products. Prefill and Decode must use the same
-protocol.
+protocol availability does not imply support for every offload KV format. A5
+sparse Decode offload requires BF16 main/indexer KV and LIM + Copy-SFA. Prefill
+and Decode must use the same protocol.
 
 ### Transfer granularity
 
@@ -300,15 +300,17 @@ sender thread remains alive, Prefill may continue waiting.
 
 ## 8. Current Boundaries
 
-- Sparse Decode Offload is not supported on 950PR&950DT Products, including the
-  keep-device-cache and overlap paths. Config validation checks the installed
-  build's device metadata before offload allocation; it does not require NPU
-  initialization or a runtime SoC query.
+- Sparse Decode Offload supports Atlas A3/A5 with BF16 main KV. The initial A5
+  (950 DT/950PR) integration requires a BF16 indexer and LIM + Copy-SFA;
+  fused-overlap and quantized indexers are rejected. A5 requires matching
+  operators and a compatible MemFabric runtime; hardware validation is pending.
+  Config validation checks the installed build's device metadata before offload
+  allocation; it does not require NPU initialization or a runtime SoC query.
 - Layerwise Prefill Offload requires the Memcache backend and eager mode.
 - Sparse Decode Offload supports an SFA/MLA
   sparse-attention model. The main KV cache must use BF16; packed main caches
-  (C8 or TQ4) are rejected. LIC8 quantization is supported separately for the
-  device-resident indexer cache.
+  (C8 or TQ4) are rejected. On A3, LIC8 quantization is supported separately for
+  the device-resident indexer cache.
 - Hybrid KV cache layouts are not supported.
 - Sparse Decode Offload supports DP and TP; CP and PP are not supported.
 - Joint deployment requires Prefill TP to be greater than or equal to, and
