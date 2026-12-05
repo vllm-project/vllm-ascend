@@ -214,7 +214,6 @@ def test_run_fullgraph_uses_updatable_graph():
     draft_vllm_config = object()
     draft_attn_metadatas = [{"draft": object()}]
     manager.speculator = SimpleNamespace(
-        _resident_draft_graph_active=False,
         attn_backend=backend,
         draft_vllm_config=draft_vllm_config,
         build_draft_attn_metadatas=MagicMock(return_value=draft_attn_metadatas),
@@ -245,7 +244,6 @@ def test_run_fullgraph_uses_legacy_graph():
     draft_vllm_config = object()
     draft_attn_metadatas = [{"draft": object()}]
     manager.speculator = SimpleNamespace(
-        _resident_draft_graph_active=False,
         attn_backend=backend,
         draft_vllm_config=draft_vllm_config,
         build_draft_attn_metadatas=MagicMock(return_value=draft_attn_metadatas),
@@ -274,7 +272,7 @@ def test_run_fullgraph_uses_legacy_graph():
 def test_capture_draft_prefill_prepares_pcp_inputs_and_runs_forward(warmup):
     """Draft prefill capture stages PCP metadata before invoking its forward."""
     manager = AutoRegressiveAclGraphManager.__new__(AutoRegressiveAclGraphManager)
-    manager.speculator = SimpleNamespace(_enable_hisparse_draft_paged=False)
+    manager.speculator = object()
     manager.is_draft_model_prefill = True
     manager.max_num_reqs = 4
     manager.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(data_parallel_size=1))
@@ -328,7 +326,7 @@ def test_capture_draft_prefill_prepares_pcp_inputs_and_runs_forward(warmup):
 def test_capture_draft_decode_prepares_inputs_and_runs_forward():
     """Verify draft decode capture prepares inputs and invokes the forward path."""
     manager = AutoRegressiveAclGraphManager.__new__(AutoRegressiveAclGraphManager)
-    manager.speculator = SimpleNamespace(num_speculative_steps=3, _enable_hisparse_draft_paged=False)
+    manager.speculator = SimpleNamespace(num_speculative_steps=3)
     manager.is_draft_model_prefill = False
     manager.max_num_reqs = 3
     # vLLM #53934 turned `dp_size` into a read-only property backed by

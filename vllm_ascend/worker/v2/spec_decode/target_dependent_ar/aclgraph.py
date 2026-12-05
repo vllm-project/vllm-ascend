@@ -190,7 +190,7 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
 
             # Record an additional variant for exact small-batch shapes. The
             # normal graph remains addressable for cold and page-crossing batches.
-            if not self.speculator._enable_hisparse_draft_paged:
+            if not getattr(self.speculator, "_enable_hisparse_draft_paged", False):
                 CudaGraphManager.capture(self, create_forward_fn, progress_bar_desc=progress_bar_desc)
                 return
 
@@ -232,7 +232,10 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
 
     def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """Replay the draft ACL graph and update its attention parameters."""
-        if self.speculator._resident_draft_graph_active and desc.num_reqs == self.speculator.input_batch.num_reqs:
+        if (
+            getattr(self.speculator, "_resident_draft_graph_active", False)
+            and desc.num_reqs == self.speculator.input_batch.num_reqs
+        ):
             resident = _ResidentDraftDescriptor(**vars(desc))
             if resident in self.graphs:
                 desc = resident

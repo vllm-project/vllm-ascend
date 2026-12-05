@@ -181,6 +181,14 @@ def _tensor_model_parallel_all_reduce_inplace(tensor: torch.Tensor) -> None:
         if reduced is not tensor:
             tensor.copy_(reduced)
         return
+    uses_fp32 = getattr(comm, "uses_fp32_all_reduce", None)
+    if uses_fp32 is not None and uses_fp32(tensor):
+        # This MoE custom op bypasses the out-of-place communicator reduction.
+        # Sum in FP32 and write back once to keep its in-place contract.
+        partial = tensor.float()
+        torch.distributed.all_reduce(partial, group=tp_group.device_group)
+        tensor.copy_(partial)
+        return
     torch.distributed.all_reduce(tensor, group=tp_group.device_group)
 
 

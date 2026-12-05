@@ -15,16 +15,24 @@
 # This file is a part of the vllm-ascend project.
 #
 
+import os
+
 import torch
 import torch.distributed as dist
+from vllm.config import get_current_vllm_config_or_none
 from vllm.distributed.device_communicators.base_device_communicator import DeviceCommunicatorBase
+from vllm.distributed.parallel_state import get_node_count
 from vllm.logger import logger
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.device_communicators.int8_all_reduce import (
     QuantizedAllReduce,
 )
 from vllm_ascend.distributed.device_communicators.mxfp8_all_reduce import Mxfp8AllReduce
+
+# The A3 small-message BF16 reduction can round differently with rank arrival order.
+_AIV_BF16_ALL_REDUCE_MAX_BYTES = 16 * 1024**2
 
 
 class _NpuAll2AllManager:
@@ -163,6 +171,24 @@ class NPUCommunicator(DeviceCommunicatorBase):
             use_all2all=use_all2all,
         )
         self.device = torch.npu.current_device()
+        config = get_current_vllm_config_or_none()
+        text_config = getattr(getattr(config, "model_config", None), "hf_text_config", None)
+        self._fp32_small_aiv_tp = (
+            self.unique_name.partition(":")[0] == "tp"
+            and self.world_size == 16
+            and os.environ.get("HCCL_OP_EXPANSION_MODE") == "AIV"
+            and os.environ.get("HCCL_DETERMINISTIC", "false").lower() == "false"
+            and config is not None
+            and getattr(text_config, "model_type", None) == "glm5_next_text"
+            and getattr(text_config, "index_kpool", None) == 4
+            and getattr(text_config, "qk_rope_head_dim", None) == 0
+            and config.cache_config.cache_dtype == "int8"
+            and config.parallel_config.world_size_across_dp == self.world_size
+            and config.parallel_config.decode_context_parallel_size == 1
+            and config.parallel_config.distributed_executor_backend == "mp"
+            and get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE)
+            and get_node_count() == 1
+        )
         self.ca_comm = None
         # vLLM #53576 reads this CUDA-only communicator during graph capture.
         # Keep the shared coordinator protocol available without enabling the
@@ -201,10 +227,20 @@ class NPUCommunicator(DeviceCommunicatorBase):
                         self.quantized_ar.min_numel,
                     )
 
+    def uses_fp32_all_reduce(self, input_: torch.Tensor) -> bool:
+        return (
+            self._fp32_small_aiv_tp
+            and input_.dtype == torch.bfloat16
+            and 0 < input_.numel() * input_.element_size() <= _AIV_BF16_ALL_REDUCE_MAX_BYTES
+        )
+
     def all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
         if self.world_size == 1:
             return input_
         if self.quantized_ar is not None and self.world_size > 1:
             return self.quantized_ar.all_reduce(input_)
+        if self.uses_fp32_all_reduce(input_):
+            # Round once after the FP32 sum; float() gives the backend its own buffer.
+            return super().all_reduce(input_.float()).to(input_.dtype)
         # vLLM registers all_reduce as an out-of-place custom op.
         return super().all_reduce(input_.clone())
