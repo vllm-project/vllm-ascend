@@ -1273,6 +1273,14 @@ this example. Keep these unauthenticated example endpoints on a trusted network.
 
 ## 7. Example Proxy for Deployment
 
+The layerwise proxy runs independently of vLLM. Copy
+`load_balance_proxy_layerwise_server_example.py` and install `fastapi`, `httpx`,
+`regex`, and `uvicorn` on the proxy host.
+
+With the Mooncake layerwise push connector, send one prompt per HTTP request;
+multi-prompt requests can hang waiting for KV transfer. Concurrent requests are
+supported with any worker count.
+
 Run a proxy server on the same node where your prefiller service instance is deployed. You can find the proxy implementation in the repository's examples directory.
 
 We provide two different proxy implementations with distinct request routing behaviors:
@@ -1403,6 +1411,7 @@ Both proxies share the following backend options.
 | --- | --- | --- | --- | --- |
 | `--port` | Both | `8000` | `1999` | Proxy listen port. Must be free, reachable, and between `1` and `65535`. |
 | `--host` | Both | `localhost` | `192.0.0.1` | Proxy listen address. Layerwise mode requires a non-wildcard address reachable by D nodes. |
+| `--workers` | Both | `4` | `4` | Number of request-handling worker processes. Set to `1` for single-worker mode. |
 | `--prefiller-hosts` | Both | `localhost` | `192.0.0.1 192.0.0.1 192.0.0.2 192.0.0.2` | P-instance hosts. Count must equal the number of `--prefiller-ports`. |
 | `--prefiller-ports` | Both | `8001` | `7100 7101 7100 7101` | P-instance ports. Each host-port pair must be unique and reachable. |
 | `--decoder-hosts` | Both | `localhost` | Sixteen `192.0.0.3`, then sixteen `192.0.0.4` | D-instance hosts. Count must equal the number of `--decoder-ports`. |
