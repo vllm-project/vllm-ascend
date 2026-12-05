@@ -196,13 +196,13 @@ def _kimi_o_proj(
     *,
     localtp: bool,
 ) -> torch.Tensor | None:
-    decode = False
+    run_fused = False
     if is_forward_context_available():
         context = get_forward_context()
         if localtp:
             # OTP spans DP ranks. Its full-decode graph mode is synchronized.
             mode = get_current_vllm_config().compilation_config.cudagraph_mode
-            decode = context.cudagraph_runtime_mode == CUDAGraphMode.FULL and mode in (
+            run_fused = context.cudagraph_runtime_mode == CUDAGraphMode.FULL and mode in (
                 CUDAGraphMode.FULL_DECODE_ONLY,
                 CUDAGraphMode.FULL_AND_PIECEWISE,
             )
@@ -212,14 +212,12 @@ def _kimi_o_proj(
             counts = [entry for entry in entries if hasattr(entry, "num_prefills") and hasattr(entry, "num_decodes")]
             has_prefills = any(entry.num_prefills for entry in counts)
             has_decodes = any(entry.num_decodes for entry in counts)
-            if has_prefills and not has_decodes:
-                return None
-            decode = has_decodes and not has_prefills
+            run_fused = has_prefills != has_decodes
 
     op = getattr(torch.ops._C_ascend, "kimi_mm_reducescatter", None)
     if op is None:
         return None
-    if decode:
+    if run_fused:
         return op(layer.weight, hcom, input_, out)
     # Let eager warmup prepare the native context. C++ guards cold graph capture.
     op(layer.weight, hcom)
