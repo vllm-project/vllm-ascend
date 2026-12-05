@@ -243,6 +243,8 @@ class AscendMetadata:
     slot_mapping: torch.Tensor = None
     causal: bool = True
     diffusion_causal: torch.Tensor | None = None
+    # Provided by the model state for eager BNSD attention.
+    diffusion_bnsd_positions: torch.Tensor | None = None
     # runner_type in model_config.
     model_runner_type: str = ""
     # prefill reshape_and_cache event
@@ -1379,6 +1381,45 @@ class AscendAttentionBackendImpl(AttentionImpl):
 
         return query, cache_key, cache_value, output
 
+    def _forward_diffusion_bnsd(self, query, metadata, output):
+        # Keep the original KV head count: FIA performs grouped-query attention.
+        key_cache, value_cache = self.key_cache, self.value_cache
+        if self.use_bnsd_kv_cache:
+            key_cache = key_cache.transpose(1, 2)
+            value_cache = value_cache.transpose(1, 2)
+        block_size = key_cache.shape[1]
+        start = 0
+        for row, (end, kv_len) in enumerate(zip(metadata.actual_seq_lengths_q, metadata.seq_lens_list)):
+            if end == start:
+                continue
+            q_len = end - start
+            blocks = metadata.block_tables[row, : (kv_len + block_size - 1) // block_size].long()
+            key = key_cache.index_select(0, blocks).flatten(0, 1)[:kv_len]
+            value = value_cache.index_select(0, blocks).flatten(0, 1)[:kv_len]
+
+            # Canvas queries occupy the suffix of this request's KV sequence.
+            # A denoising token can look ahead within its window; a commit token cannot.
+            positions = metadata.diffusion_bnsd_positions
+            q_pos = positions[kv_len - q_len : kv_len, None]
+            distance = q_pos - positions[:kv_len]
+            mask = (distance < 0) & metadata.diffusion_causal[start:end, None]
+            if self.sliding_window is not None:
+                mask = mask | (distance.abs() >= self.sliding_window)
+            context, _ = torch_npu.npu_fused_infer_attention_score_v2(
+                query[start:end].transpose(0, 1).unsqueeze(0).contiguous(),
+                key.transpose(0, 1).unsqueeze(0).contiguous(),
+                value.transpose(0, 1).unsqueeze(0).contiguous(),
+                num_query_heads=self.num_heads,
+                num_key_value_heads=self.num_kv_heads,
+                input_layout="BNSD",
+                softmax_scale=self.scale,
+                atten_mask=mask,
+                sparse_mode=0,
+            )
+            output[start:end].copy_(context.squeeze(0).transpose(0, 1).reshape_as(output[start:end]))
+            start = end
+        return output
+
     def forward_impl(
         self,
         query: torch.Tensor,
@@ -1394,6 +1435,8 @@ class AscendAttentionBackendImpl(AttentionImpl):
 
             diffusion_causal = getattr(attn_metadata, "diffusion_causal", None)
             if isinstance(diffusion_causal, torch.Tensor):
+                if attn_metadata.diffusion_bnsd_positions is not None:
+                    return self._forward_diffusion_bnsd(query, attn_metadata, output)
                 # KV has already been written once by forward(). Both calls
                 # read the same cache; each has a fixed FIA mask mode even
                 # when request phases change between graph replays.
