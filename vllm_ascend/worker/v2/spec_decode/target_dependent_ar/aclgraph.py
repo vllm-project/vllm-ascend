@@ -20,14 +20,19 @@ from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.spec_decode.autoregressive.cudagraph_utils import SpeculatorCudaGraphManager
 from vllm.v1.worker.utils import AttentionGroup
 
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType, select_moe_comm_method
+from vllm_ascend.ascend_forward_context import (
+    _EXTRA_CTX,
+    MoECommType,
+    get_mrv2_draft_routing_config,
+    mrv2_draft_routing_context,
+    select_moe_comm_method,
+)
 from vllm_ascend.compilation.acl_graph import (
     set_draft_graph_params,
     set_draft_graph_prefill_params,
     update_full_graph_params,
 )
 from vllm_ascend.compilation.updatable_graph import UpdatableGraph
-from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import is_drafter_moe_model, use_updatable_graph
 from vllm_ascend.worker.v2.aclgraph_utils import (
     AscendGraphManagerMixin,
@@ -80,15 +85,11 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
             # The draft can fall back from the target's FUSED_MC2 route to
             # ALLTOALL, whose host token-count synchronization cannot run in
             # FULL. Native dispatch keeps batches without a capture size eager.
-            draft_model_config = vllm_config.speculative_config.draft_model_config
-            draft_moe_quant_type = getattr(draft_model_config, "draft_moe_quant_type", QuantType.NONE)
+            draft_routing_config = get_mrv2_draft_routing_config() or vllm_config
             decode_request_sizes = [
                 size
                 for size in decode_request_sizes
-                if select_moe_comm_method(
-                    size, vllm_config, is_draft_model=True, draft_moe_quant_type=draft_moe_quant_type
-                )
-                != MoECommType.ALLTOALL
+                if select_moe_comm_method(size, draft_routing_config, is_draft_model=True) != MoECommType.ALLTOALL
             ]
         if decode_query_len > 1:
             cudagraph_mode = get_draft_prefill_cudagraph_mode(vllm_config, cudagraph_mode)
@@ -222,6 +223,7 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
         # passes VllmConfig directly through the graph-update interfaces.
         with (
             set_current_vllm_config(draft_vllm_config),
+            mrv2_draft_routing_context(draft_vllm_config),
             set_forward_context(
                 attn_metadata,
                 draft_vllm_config,

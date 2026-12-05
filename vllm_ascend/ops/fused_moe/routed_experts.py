@@ -28,7 +28,7 @@ from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import Un
 from vllm.model_executor.utils import replace_parameter
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType, select_moe_comm_method, use_cann_megamoe
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.expert_transfer.expert_offload_utils import expert_offload_weights
 from vllm_ascend.lora.fused_moe import sync_lora_context
@@ -420,7 +420,6 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         self.router: FusedMoERouter | None = None
         ascend_config = get_ascend_config()
         vllm_config = get_current_vllm_config()
-        self._vllm_config = vllm_config
         self.n_shared_experts = n_shared_experts
         self.mix_placement = getattr(ascend_config, "mix_placement", False)
         self.enable_npugraph_ex_static_kernel = ascend_config.ascend_compilation_config.enable_static_kernel
@@ -561,55 +560,12 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
 
         return topk_weights, topk_ids
 
-    def needs_moe_comm_fallback(self, comm_type: MoECommType | None) -> bool:
-        return (
-            comm_type == MoECommType.FUSED_MC2
-            and bool(_EXTRA_CTX.use_mega_moe)
-            and self.quant_type == QuantType.NONE
-            and get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE_MXFP)
-        )
-
-    def resolve_moe_comm_type(self, comm_type: MoECommType | None) -> MoECommType | None:
-        if not self.needs_moe_comm_fallback(comm_type):
-            return comm_type
-        # MRV2 can enter the draft with the target's FUSED_MC2 context.
-        num_tokens = _EXTRA_CTX.max_tokens_across_dp
-        if num_tokens is None:
-            num_tokens = _EXTRA_CTX.num_tokens
-        return select_moe_comm_method(
-            num_tokens,
-            self._vllm_config,
-            is_draft_model=True,
-            draft_moe_quant_type=self.quant_type,
-        )
-
     def forward_impl(
         self,
         *,
         hidden_states: torch.Tensor,
         router_logits: torch.Tensor,
         input_ids: torch.Tensor | None = None,
-    ):
-        inherited_type = _EXTRA_CTX.moe_comm_type
-        comm_type = self.resolve_moe_comm_type(inherited_type)
-        if comm_type == inherited_type:
-            return self._forward_with_moe_comm(hidden_states, router_logits, input_ids)
-
-        inherited_method = _EXTRA_CTX.moe_comm_method
-        _EXTRA_CTX.moe_comm_type = comm_type
-        try:
-            return self._forward_with_moe_comm(hidden_states, router_logits, input_ids)
-        finally:
-            # Output reduction is a separate custom op that resolves the route
-            # for this layer at runtime. Keep the shared context intact.
-            _EXTRA_CTX.moe_comm_type = inherited_type
-            _EXTRA_CTX.moe_comm_method = inherited_method
-
-    def _forward_with_moe_comm(
-        self,
-        hidden_states: torch.Tensor,
-        router_logits: torch.Tensor,
-        input_ids: torch.Tensor | None,
     ):
         forward_context = get_forward_context()
         # When static kernels are enabled, the forward pass runs twice

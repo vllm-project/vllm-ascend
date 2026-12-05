@@ -20,6 +20,7 @@ from vllm_ascend.quantization.quant_type import A5_SUPPORT_MEGA_MOE_QUANT_TYPES,
 from vllm_ascend.utils import (
     get_pcp_profile_num_tokens,
     has_layer_idx,
+    is_drafter_moe_model,
     is_moe_model,
 )
 
@@ -32,6 +33,7 @@ class MoECommType(Enum):
 
 
 _MRV2_IN_PROFILE_RUN: ContextVar[bool] = ContextVar("_MRV2_IN_PROFILE_RUN", default=False)
+_MRV2_DRAFT_ROUTING_CONFIG: ContextVar[VllmConfig | None] = ContextVar("_MRV2_DRAFT_ROUTING_CONFIG", default=None)
 
 
 _MEGA_MOE_TOKENS_PER_RANK_LIMIT = 16384
@@ -82,6 +84,20 @@ def override_mrv2_in_profile_run(enabled: bool):
 
 def get_mrv2_in_profile_run() -> bool:
     return _MRV2_IN_PROFILE_RUN.get()
+
+
+@contextmanager
+def mrv2_draft_routing_context(draft_vllm_config: VllmConfig):
+    """Give the platform hook the draft config before upstream builds the forward context."""
+    token = _MRV2_DRAFT_ROUTING_CONFIG.set(draft_vllm_config)
+    try:
+        yield
+    finally:
+        _MRV2_DRAFT_ROUTING_CONFIG.reset(token)
+
+
+def get_mrv2_draft_routing_config() -> VllmConfig | None:
+    return _MRV2_DRAFT_ROUTING_CONFIG.get()
 
 
 def use_cann_megamoe(vllm_config: VllmConfig) -> bool:
@@ -386,10 +402,13 @@ def _select_capacity_and_world_size_moe_comm_method(
         and (not is_draft_model or draft_moe_quant_type in A5_SUPPORT_MEGA_MOE_QUANT_TYPES)
     ):
         return MoECommType.FUSED_MC2
+    draft_config = getattr(getattr(vllm_config, "speculative_config", None), "draft_model_config", None)
+    model_config = draft_config if is_draft_model and draft_config is not None else vllm_config.model_config
+    text_config = model_config.hf_text_config
     num_experts_per_tok = getattr(
-        vllm_config.model_config.hf_text_config,
+        text_config,
         "num_experts_per_tok",
-        getattr(vllm_config.model_config.hf_text_config, "top_k_experts", 1),
+        getattr(text_config, "top_k_experts", 1),
     )
     # The EP group spans DP x PCP x TP ranks and never includes PP (each PP
     # stage owns different layers), so divide out pipeline_parallel_size to get
@@ -415,7 +434,7 @@ def select_moe_comm_method(
     num_tokens: int,
     vllm_config: VllmConfig,
     is_draft_model: bool = False,
-    draft_moe_quant_type: QuantType = QuantType.NONE,
+    draft_moe_quant_type: QuantType | None = None,
 ) -> MoECommType | None:
     """Select the MoE communication method from the active hardware policy,
     parallel settings, and token count.
@@ -424,13 +443,21 @@ def select_moe_comm_method(
         num_tokens (int): The number of tokens in the current batch.
         vllm_config (VllmConfig): Runtime configuration for the model.
         is_draft_model (bool): Whether the model runs in MTP mode.
-        draft_moe_quant_type (QuantType): The draft model's MoE quantization
-            type, used on A5 to decide whether the draft can use mega moe.
+        draft_moe_quant_type (QuantType | None): Optional override of the
+            quantization type recorded when the draft experts are loaded.
     Returns:
         MoECommType | None: The selected MoE communication method.
     """
-    if not is_moe_model(vllm_config):
+    speculative_config = getattr(vllm_config, "speculative_config", None) if is_draft_model else None
+    draft_config = getattr(speculative_config, "draft_model_config", None)
+    if draft_config is not None:
+        is_moe = is_drafter_moe_model(vllm_config)
+    else:
+        is_moe = is_moe_model(vllm_config)
+    if not is_moe:
         return None
+    if draft_moe_quant_type is None:
+        draft_moe_quant_type = getattr(draft_config, "draft_moe_quant_type", QuantType.NONE)
 
     mc2_tokens_capacity = get_mc2_tokens_capacity(
         standard_mc2_tp_size=vllm_config.parallel_config.tensor_parallel_size,

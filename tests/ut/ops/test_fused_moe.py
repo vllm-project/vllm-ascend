@@ -74,7 +74,7 @@ def test_prepared_linear_input_import_does_not_cycle_through_moe():
 
 @pytest.fixture
 def runtime_moe_all_reduce(monkeypatch):
-    context = SimpleNamespace(moe_comm_type=MoECommType.ALLGATHER, use_mega_moe=False, no_compile_layers={})
+    context = SimpleNamespace(moe_comm_type=MoECommType.ALLGATHER, no_compile_layers={})
     monkeypatch.setattr(fused_moe_module, "_EXTRA_CTX", context)
     monkeypatch.setattr(custom_ops, "_EXTRA_CTX", context)
     monkeypatch.setattr(custom_ops, "get_forward_context", lambda: context)
@@ -891,19 +891,7 @@ def test_hash_router_chunks_unaligned_input_ids_for_sequence_parallel(monkeypatc
 @pytest.mark.parametrize("return_with_event", [False, True])
 @pytest.mark.parametrize("v2_eplb", [False, True])
 @pytest.mark.parametrize("is_sequence_parallel", [False, True])
-@pytest.mark.parametrize(
-    ("comm_type", "quant_type", "a5", "dp_tokens", "fallback"),
-    [
-        (MoECommType.MC2, QuantType.NONE, True, 128, None),
-        (MoECommType.FUSED_MC2, QuantType.NONE, True, 128, MoECommType.MC2),
-        (MoECommType.FUSED_MC2, QuantType.NONE, True, None, MoECommType.ALLGATHER),
-        (MoECommType.FUSED_MC2, QuantType.NONE, False, 128, None),
-        (MoECommType.FUSED_MC2, QuantType.W8A8MXFP, True, 128, None),
-    ],
-)
-def test_routed_experts_forward_impl_runs_current_flow(
-    monkeypatch, return_with_event, v2_eplb, is_sequence_parallel, comm_type, quant_type, a5, dp_tokens, fallback
-):
+def test_routed_experts_forward_impl_runs_current_flow(monkeypatch, return_with_event, v2_eplb, is_sequence_parallel):
     """Verify routed-expert forward preserves the current dispatch flow."""
     _disable_force_eplb(monkeypatch)
     routed_experts = AscendRoutedExperts.__new__(AscendRoutedExperts)
@@ -916,7 +904,6 @@ def test_routed_experts_forward_impl_runs_current_flow(
     finalized = torch.randn(2, 4)
     expert_load = torch.zeros(4, dtype=torch.int32)
     quant_method = AscendUnquantizedFusedMoEMethod.__new__(AscendUnquantizedFusedMoEMethod)
-    quant_method.quant_method = SimpleNamespace(quant_type=quant_type)
     quant_method.apply = MagicMock(
         return_value=SimpleNamespace(
             routed_out=routed_out,
@@ -972,30 +959,17 @@ def test_routed_experts_forward_impl_runs_current_flow(
         pertoken_scale=None,
     )
     moe_comm_method.finalize.return_value = finalized
-    vllm_config = SimpleNamespace()
-    routed_experts._vllm_config = vllm_config
     monkeypatch.setattr(
         routed_experts_module,
         "_EXTRA_CTX",
         SimpleNamespace(
             in_profile_run=False,
-            moe_comm_type=comm_type,
+            moe_comm_type=MoECommType.MC2,
             moe_comm_method=moe_comm_method,
-            use_mega_moe=comm_type == MoECommType.FUSED_MC2,
-            max_tokens_across_dp=dp_tokens,
-            num_tokens=129,
         ),
     )
     monkeypatch.setattr(routed_experts_module, "get_forward_context", lambda: SimpleNamespace(all_moe_layers=None))
-    get_moe_comm_method = MagicMock(return_value=moe_comm_method)
-    select_moe_comm_method = MagicMock(return_value=fallback)
-    monkeypatch.setattr(routed_experts_module, "get_moe_comm_method", get_moe_comm_method)
-    monkeypatch.setattr(routed_experts_module, "select_moe_comm_method", select_moe_comm_method)
-    monkeypatch.setattr(
-        routed_experts_module,
-        "get_current_hardware_profile",
-        lambda: SimpleNamespace(supports=lambda _: a5),
-    )
+    monkeypatch.setattr(routed_experts_module, "get_moe_comm_method", lambda *_: moe_comm_method)
     monkeypatch.setattr(routed_experts_module, "get_current_vllm_config", lambda: None)
     monkeypatch.setattr(routed_experts_module, "get_moe_num_logical_experts", lambda *args, **kwargs: 3)
     monkeypatch.setattr(routed_experts_module, "get_ascend_config", lambda: SimpleNamespace(enable_force_eplb=False))
@@ -1022,23 +996,11 @@ def test_routed_experts_forward_impl_runs_current_flow(
         assert not fused_moe_events.has_fine_grained_stage_events
     else:
         assert result is finalized
-    expected = comm_type if fallback is None else fallback
-    get_moe_comm_method.assert_called_once_with(expected, routed_experts.moe_config)
-    assert routed_experts_module._EXTRA_CTX.moe_comm_type == comm_type
-    if fallback is None:
-        select_moe_comm_method.assert_not_called()
-    else:
-        select_moe_comm_method.assert_called_once_with(
-            129 if dp_tokens is None else dp_tokens,
-            vllm_config,
-            is_draft_model=True,
-            draft_moe_quant_type=quant_type,
-        )
     moe_comm_method.prepare.assert_called_once_with(
         hidden_states=hidden_states,
         router_logits=router_logits,
         replace_allreduce=is_sequence_parallel,
-        quant_type=quant_type,
+        quant_type=QuantType.NONE,
     )
     quant_method.apply.assert_called_once()
     assert quant_method.apply.call_args.kwargs["layer"] is routed_experts
@@ -1061,92 +1023,6 @@ def test_routed_experts_forward_impl_runs_current_flow(
         reduce_results=False,
         padded_hidden_states_shape=torch.Size([2, 4]),
     )
-
-
-@pytest.mark.parametrize(
-    ("fallback", "draft_tokens", "trace_tokens"),
-    [(MoECommType.MC2, 2048, 2049), (MoECommType.ALLGATHER, 2049, 2048)],
-)
-def test_mtp_fallback_is_local_through_reduction_and_next_mxfp8_layer(
-    monkeypatch,
-    runtime_moe_all_reduce,
-    fallback,
-    draft_tokens,
-    trace_tokens,
-):
-    from torch.fx.experimental.proxy_tensor import make_fx
-
-    context = runtime_moe_all_reduce
-    megamoe_method = object()
-    context.moe_comm_type = MoECommType.FUSED_MC2
-    context.moe_comm_method = megamoe_method
-    context.use_mega_moe = True
-    context.max_tokens_across_dp = draft_tokens
-    context.num_tokens = 1
-    monkeypatch.setattr(routed_experts_module, "_EXTRA_CTX", context)
-    monkeypatch.setattr(
-        routed_experts_module, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5)
-    )
-    monkeypatch.setattr(
-        routed_experts_module,
-        "select_moe_comm_method",
-        lambda tokens, *args, **kwargs: MoECommType.MC2 if tokens <= 2048 else MoECommType.ALLGATHER,
-    )
-
-    dispatches = []
-    fallback_method = object()
-
-    def run_experts(experts, hidden_states, router_logits, input_ids):
-        dispatches.append((experts.quant_type, context.moe_comm_type))
-        if context.moe_comm_type is not MoECommType.FUSED_MC2:
-            context.moe_comm_method = fallback_method
-        if context.moe_comm_type is MoECommType.ALLGATHER:
-            return hidden_states.clone()
-        return hidden_states * 2
-
-    monkeypatch.setattr(AscendRoutedExperts, "_forward_with_moe_comm", run_experts)
-    all_reduce = MagicMock(side_effect=lambda states: states * 2)
-    monkeypatch.setattr(fused_moe_module, "tensor_model_parallel_all_reduce", all_reduce)
-
-    def make_runner(name, quant_type):
-        runner = AscendMoERunner.__new__(AscendMoERunner)
-        nn.Module.__init__(runner)
-        runner.layer_name = name
-        runner.moe_config = SimpleNamespace(is_sequence_parallel=False, tp_group=SimpleNamespace(world_size=2))
-        runner.routed_output_transform = None
-        runner.ascend_shared_experts = None
-        experts = AscendRoutedExperts.__new__(AscendRoutedExperts)
-        nn.Module.__init__(experts)
-        experts.quant_method = SimpleNamespace(quant_method=SimpleNamespace(quant_type=quant_type))
-        experts._vllm_config = SimpleNamespace()
-        runner.routed_experts = experts
-        context.no_compile_layers[name] = runner
-        return runner
-
-    draft = make_runner("draft", QuantType.NONE)
-    target = make_runner("target", QuantType.W8A8MXFP)
-    states = torch.ones(2, 4)
-    draft_out = draft.routed_experts.forward_impl(hidden_states=states, router_logits=states)
-    assert context.moe_comm_type is MoECommType.FUSED_MC2
-    assert context.moe_comm_method is megamoe_method
-
-    def reduce_output(x):
-        return draft._maybe_reduce_final_output(x, trunc_size=None)
-
-    # The captured graph must use the replay batch's route for output reduction.
-    context.max_tokens_across_dp = trace_tokens
-    graph = make_fx(reduce_output)(draft_out.clone())
-    context.max_tokens_across_dp = draft_tokens
-    all_reduce.reset_mock()
-    draft_out = graph(draft_out)
-    assert all_reduce.call_count == int(fallback is MoECommType.ALLGATHER)
-    torch.testing.assert_close(draft_out, states * 2)
-
-    target_out = target.routed_experts.forward_impl(hidden_states=draft_out, router_logits=states)
-    target_out = target._maybe_reduce_final_output(target_out, trunc_size=None)
-    assert all_reduce.call_count == int(fallback is MoECommType.ALLGATHER)
-    assert dispatches == [(QuantType.NONE, fallback), (QuantType.W8A8MXFP, MoECommType.FUSED_MC2)]
-    torch.testing.assert_close(target_out, states * 4)
 
 
 class _Projection(nn.Module):

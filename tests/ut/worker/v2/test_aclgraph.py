@@ -226,9 +226,12 @@ def test_a5_draft_full_graph_uses_draft_route_at_mc2_token_limit(monkeypatch, dr
     config.parallel_config.tensor_parallel_size = 1
     config.parallel_config.world_size_across_dp = 8
     config.parallel_config.pipeline_parallel_size = 1
-    config.model_config = SimpleNamespace(hf_text_config=SimpleNamespace(num_experts_per_tok=4))
-    config.speculative_config.draft_model_config.draft_moe_quant_type = draft_quant_type
+    config.model_config = SimpleNamespace(hf_text_config=SimpleNamespace(num_experts_per_tok=10))
+    draft_config = config.speculative_config.draft_model_config
+    draft_config.draft_moe_quant_type = draft_quant_type
+    draft_config.hf_text_config = SimpleNamespace(num_experts_per_tok=4)
     monkeypatch.setattr(afc, "is_moe_model", lambda _: True)
+    monkeypatch.setattr(afc, "is_drafter_moe_model", lambda _: True)
     monkeypatch.setattr(afc, "get_ep_group", lambda: SimpleNamespace(world_size=8))
     monkeypatch.setattr(afc, "get_ascend_config", lambda: SimpleNamespace(enable_fused_mc2=1))
     monkeypatch.setattr(afc, "is_mega_moe_supported", lambda: True)
