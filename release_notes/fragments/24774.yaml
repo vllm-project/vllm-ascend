@@ -1,0 +1,10 @@
+pr: 24774
+entries:
+  - category: feature
+    text: >-
+      Added A3 FP32 TileLang RecoverSSM support for Qwen3.5-397B-A17B with
+      three-token MTP. Enable it with --use-replayssm and
+      --mamba-ssm-cache-dtype float32; P/D deployments can keep RecoverSSM
+      disabled on P while enabling it on D.
+    model: Qwen3.5-397B-A17B
+    hardware: [A3]
