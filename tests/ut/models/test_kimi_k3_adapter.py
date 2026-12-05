@@ -41,8 +41,7 @@ def test_kimi_kda_marks_only_mixed_qkv_for_gmm_layout(uses_mixed_projection):
 
 
 @pytest.mark.parametrize("use_latent_moe", [False, True])
-@pytest.mark.parametrize("enable_overlap", [False, True])
-def test_kimi_moe_constructs_routed_gmm_projections(monkeypatch, use_latent_moe, enable_overlap):
+def test_kimi_moe_constructs_routed_gmm_projections(monkeypatch, use_latent_moe):
     def init_linear(layer, input_size, output_size, **kwargs):
         nn.Module.__init__(layer)
         layer.input_size = input_size
@@ -77,18 +76,6 @@ def test_kimi_moe_constructs_routed_gmm_projections(monkeypatch, use_latent_moe,
     )
     monkeypatch.setattr(kimi_k3, "FusedMoEFactory", factory)
     monkeypatch.setattr(kimi_k3, "AscendKimiRoutedOutputTransform", output_transform)
-    monkeypatch.setattr(
-        kimi_k3,
-        "get_ascend_config",
-        lambda: SimpleNamespace(
-            multistream_overlap_latent_moe=enable_overlap,
-            multistream_overlap_shared_expert=True,
-            ascend_compilation_config=SimpleNamespace(enable_static_kernel=False),
-        ),
-    )
-    monkeypatch.setattr(
-        kimi_k3, "get_current_hardware_profile", lambda: pytest.fail("MoE overlap should not query a hardware profile")
-    )
 
     moe = kimi_k3.AscendKimiMoE(
         config=config,
@@ -98,8 +85,6 @@ def test_kimi_moe_constructs_routed_gmm_projections(monkeypatch, use_latent_moe,
 
     if use_latent_moe:
         down, up = moe.routed_expert_down_proj, moe.routed_expert_up_proj
-        assert down.enable_moe_overlap is enable_overlap
-        assert not up.enable_moe_overlap
         for projection in (down, up):
             assert isinstance(projection, kimi_k3.AscendKimiK3RoutedLinear)
             assert projection._single_group_gmm_nz is True

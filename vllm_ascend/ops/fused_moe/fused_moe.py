@@ -374,13 +374,14 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
 
     def _use_latent_moe_overlap(self) -> bool:
         projection = getattr(self, "routed_input_transform", None)
-        if getattr(projection, "enable_moe_overlap", False) is not True:
+        if getattr(type(projection), "prepare_moe_overlap_input", None) is None:
             return False
         shared = self.ascend_shared_experts
         return (
             shared is not None
             and shared.multistream_overlap
             and shared.parallel_mode() is SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY
+            and not self.routed_experts.enable_npugraph_ex_static_kernel
             and self.routed_output_transform is not None
             and not self.is_internal_router
         )

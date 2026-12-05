@@ -53,6 +53,32 @@ from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import vllm_version_is
 
 
+@pytest.mark.parametrize(
+    ("multistream_overlap", "static_kernel", "expected"),
+    [(True, False, True), (False, False, False), (True, True, False)],
+)
+def test_latent_moe_uses_existing_shared_multistream_setting(monkeypatch, multistream_overlap, static_kernel, expected):
+    class SplitProjection(nn.Module):
+        def prepare_moe_overlap_input(self, hidden_states):
+            return hidden_states
+
+    runner = AscendMoERunner.__new__(AscendMoERunner)
+    nn.Module.__init__(runner)
+    runner.routed_input_transform = SplitProjection()
+    runner.routed_output_transform = nn.Identity()
+    runner.gate = None
+    runner.routed_experts = SimpleNamespace(enable_npugraph_ex_static_kernel=static_kernel)
+    runner.ascend_shared_experts = SimpleNamespace(
+        multistream_overlap=multistream_overlap,
+        parallel_mode=lambda: SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY,
+    )
+    monkeypatch.setattr(
+        fused_moe_module, "get_ascend_config", lambda: pytest.fail("The schedule should use existing runner state")
+    )
+
+    assert runner._use_latent_moe_overlap() is expected
+
+
 @pytest.mark.parametrize("has_capture_callback", [False, True])
 def test_latent_moe_topk_stream_waits_for_down_quant(monkeypatch, has_capture_callback):
     routed = AscendRoutedExperts.__new__(AscendRoutedExperts)

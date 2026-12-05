@@ -115,9 +115,8 @@ from vllm_ascend.worker.v2.pp_transport import (
 class AscendKimiK3RoutedLinear(ReplicatedLinear):
     """Dispatch eager Kimi K3 MXFP8 projections through single-group GMM."""
 
-    def __init__(self, *args, enable_moe_overlap: bool = False, **kwargs):
+    def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.enable_moe_overlap = enable_moe_overlap
         # MXFP8 NZ weights need a leading single-group dimension before the
         # format cast so GroupedMatmulWeightNz receives its 5-D contract.
         self._single_group_gmm_nz = True
@@ -433,18 +432,12 @@ class AscendKimiMoE(nn.Module):
         self.routed_expert_up_proj: ReplicatedLinear | None
         self.routed_output_transform: KimiRoutedOutputTransform | None
         if self.use_latent_moe:
-            ascend_config = get_ascend_config()
             self.routed_expert_down_proj = AscendKimiK3RoutedLinear(
                 hidden_size,
                 self.moe_hidden_size,
                 bias=False,
                 quant_config=latent_quant_config,
                 prefix=f"{prefix}.routed_expert_down_proj",
-                enable_moe_overlap=(
-                    ascend_config.multistream_overlap_latent_moe
-                    and ascend_config.multistream_overlap_shared_expert
-                    and not ascend_config.ascend_compilation_config.enable_static_kernel
-                ),
             )
             self.routed_expert_norm = (
                 RMSNorm(self.moe_hidden_size, eps=config.rms_norm_eps) if self.latent_moe_use_norm else None
