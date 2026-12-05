@@ -17,6 +17,7 @@ import torch
 import torch.distributed as dist
 import vllm.envs as envs
 from torch import nn
+from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, CUDAGraphMode, VllmConfig, get_current_vllm_config
 from vllm.distributed import (
     get_pp_group,
@@ -56,12 +57,6 @@ from vllm.model_executor.models.utils import (
     spec_decode_needs_target_embed,
 )
 from vllm.model_executor.models.vision import is_vit_use_data_parallel
-from vllm.models.common.ops.sequence_parallel import (
-    sp_all_gather,
-    sp_padding_mask,
-    sp_reduce_scatter,
-    sp_shard,
-)
 from vllm.models.kimi_k3.amd.linear import (
     KimiDecoderLayer as UpstreamKimiDecoderLayer,
 )
@@ -89,12 +84,19 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv
+from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.utils import mark_fused_preprocess_weights
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_gproj_tp_group
 from vllm_ascend.distributed.utils import all_gather_async
+from vllm_ascend.models.common.ops.sequence_parallel import (
+    sp_all_gather,
+    sp_padding_mask,
+    sp_reduce_scatter,
+    sp_shard,
+)
 from vllm_ascend.models.glm5next.kda_input_projection_tp import KDAInputProjectionTPLayout
 from vllm_ascend.ops.head_parallel import HeadParallelColumnLinear, HeadParallelRowLinear, get_head_sharded_state_shape
 from vllm_ascend.ops.kimi_kda import (
@@ -109,6 +111,338 @@ from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8Dyna
 from vllm_ascend.utils import get_rotation_path, is_950, npu_stream_switch, vllm_version_is
 from vllm_ascend.worker.v2.pp_transport import (
     make_empty_intermediate_tensors as make_pp_empty_intermediate_tensors,
+)
+
+
+def _ascend_kimi_attn_res_fwd(
+    prefix_sum: torch.Tensor,
+    block_residual: torch.Tensor,
+    proj_weight: torch.Tensor,
+    norm_weight: torch.Tensor,
+    norm_eps: float,
+    num_valid_blocks: int,
+    output_norm_weight: torch.Tensor | None,
+    output_norm_eps: float,
+    mix: bool,
+    optimize_prefill: bool,
+) -> torch.Tensor:
+    """Alias-free read-only compiled wrapper for _C_ascend::attn_res_fwd (block_write_idx=-1)."""
+    return torch.ops._C_ascend.attn_res_fwd(
+        prefix_sum,
+        None,
+        block_residual,
+        proj_weight,
+        norm_weight,
+        norm_eps,
+        num_valid_blocks,
+        output_norm_weight,
+        output_norm_eps,
+        -1,
+        False,
+        mix,
+        optimize_prefill,
+    )[0]
+
+
+def _ascend_kimi_attn_res_fwd_fake(
+    prefix_sum: torch.Tensor,
+    block_residual: torch.Tensor,
+    proj_weight: torch.Tensor,
+    norm_weight: torch.Tensor,
+    norm_eps: float,
+    num_valid_blocks: int,
+    output_norm_weight: torch.Tensor | None,
+    output_norm_eps: float,
+    mix: bool,
+    optimize_prefill: bool,
+) -> torch.Tensor:
+    del (
+        block_residual,
+        proj_weight,
+        norm_weight,
+        norm_eps,
+        num_valid_blocks,
+        output_norm_weight,
+        output_norm_eps,
+        mix,
+        optimize_prefill,
+    )
+    return torch.empty_like(prefix_sum)
+
+
+# _C_ascend::attn_res_fwd declares output alias annotations `(Tensor(c), Tensor(b), Tensor(c))`
+# because it returns `prefix_sum` when `addend is None` and `output` when
+# `return_materialized=False`. AOTAutograd/FunctionalTensor rejects any custom op with
+# output alias annotations during compiled subgraph lowering. Splitting the compiled
+# entrypoints by return arity AND bank-writeback mutability returns only freshly allocated
+# tensors with zero extra copies and avoids auto_functionalized_v2 whole-bank clones on
+# the ~94% of calls where `block_write_idx == -1`.
+direct_register_custom_op(
+    op_name="ascend_kimi_attn_res_fwd",
+    op_func=_ascend_kimi_attn_res_fwd,
+    mutates_args=[],
+    fake_impl=_ascend_kimi_attn_res_fwd_fake,
+    tags=(torch.Tag.needs_fixed_stride_order,),
+)
+
+
+def _ascend_kimi_attn_res_fwd_write(
+    prefix_sum: torch.Tensor,
+    block_residual: torch.Tensor,
+    proj_weight: torch.Tensor,
+    norm_weight: torch.Tensor,
+    norm_eps: float,
+    num_valid_blocks: int,
+    output_norm_weight: torch.Tensor | None,
+    output_norm_eps: float,
+    block_write_idx: int,
+    mix: bool,
+    optimize_prefill: bool,
+) -> torch.Tensor:
+    """Alias-free compiled wrapper for _C_ascend::attn_res_fwd with bank writeback (addend is None)."""
+    if block_write_idx < 0:
+        raise ValueError(f"ascend_kimi_attn_res_fwd_write requires block_write_idx >= 0, got {block_write_idx}")
+    return torch.ops._C_ascend.attn_res_fwd(
+        prefix_sum,
+        None,
+        block_residual,
+        proj_weight,
+        norm_weight,
+        norm_eps,
+        num_valid_blocks,
+        output_norm_weight,
+        output_norm_eps,
+        block_write_idx,
+        False,
+        mix,
+        optimize_prefill,
+    )[0]
+
+
+def _ascend_kimi_attn_res_fwd_write_fake(
+    prefix_sum: torch.Tensor,
+    block_residual: torch.Tensor,
+    proj_weight: torch.Tensor,
+    norm_weight: torch.Tensor,
+    norm_eps: float,
+    num_valid_blocks: int,
+    output_norm_weight: torch.Tensor | None,
+    output_norm_eps: float,
+    block_write_idx: int,
+    mix: bool,
+    optimize_prefill: bool,
+) -> torch.Tensor:
+    del (
+        block_residual,
+        proj_weight,
+        norm_weight,
+        norm_eps,
+        num_valid_blocks,
+        output_norm_weight,
+        output_norm_eps,
+        block_write_idx,
+        mix,
+        optimize_prefill,
+    )
+    return torch.empty_like(prefix_sum)
+
+
+direct_register_custom_op(
+    op_name="ascend_kimi_attn_res_fwd_write",
+    op_func=_ascend_kimi_attn_res_fwd_write,
+    mutates_args=["block_residual"],
+    fake_impl=_ascend_kimi_attn_res_fwd_write_fake,
+    tags=(torch.Tag.needs_fixed_stride_order,),
+)
+
+
+def _ascend_kimi_attn_res_fwd_add(
+    prefix_sum: torch.Tensor,
+    addend: torch.Tensor,
+    block_residual: torch.Tensor,
+    proj_weight: torch.Tensor,
+    norm_weight: torch.Tensor,
+    norm_eps: float,
+    num_valid_blocks: int,
+    output_norm_weight: torch.Tensor | None,
+    output_norm_eps: float,
+    mix: bool,
+    optimize_prefill: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Alias-free read-only compiled wrapper for _C_ascend::attn_res_fwd with fused addend."""
+    output, raw_prefix, _ = torch.ops._C_ascend.attn_res_fwd(
+        prefix_sum,
+        addend,
+        block_residual,
+        proj_weight,
+        norm_weight,
+        norm_eps,
+        num_valid_blocks,
+        output_norm_weight,
+        output_norm_eps,
+        -1,
+        False,
+        mix,
+        optimize_prefill,
+    )
+    return output, raw_prefix
+
+
+def _ascend_kimi_attn_res_fwd_add_fake(
+    prefix_sum: torch.Tensor,
+    addend: torch.Tensor,
+    block_residual: torch.Tensor,
+    proj_weight: torch.Tensor,
+    norm_weight: torch.Tensor,
+    norm_eps: float,
+    num_valid_blocks: int,
+    output_norm_weight: torch.Tensor | None,
+    output_norm_eps: float,
+    mix: bool,
+    optimize_prefill: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    del (
+        addend,
+        block_residual,
+        proj_weight,
+        norm_weight,
+        norm_eps,
+        num_valid_blocks,
+        output_norm_weight,
+        output_norm_eps,
+        mix,
+        optimize_prefill,
+    )
+    return torch.empty_like(prefix_sum), torch.empty_like(prefix_sum)
+
+
+direct_register_custom_op(
+    op_name="ascend_kimi_attn_res_fwd_add",
+    op_func=_ascend_kimi_attn_res_fwd_add,
+    mutates_args=[],
+    fake_impl=_ascend_kimi_attn_res_fwd_add_fake,
+    tags=(torch.Tag.needs_fixed_stride_order,),
+)
+
+
+def _ascend_kimi_attn_res_fwd_add_write(
+    prefix_sum: torch.Tensor,
+    addend: torch.Tensor,
+    block_residual: torch.Tensor,
+    proj_weight: torch.Tensor,
+    norm_weight: torch.Tensor,
+    norm_eps: float,
+    num_valid_blocks: int,
+    output_norm_weight: torch.Tensor | None,
+    output_norm_eps: float,
+    block_write_idx: int,
+    mix: bool,
+    optimize_prefill: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Alias-free compiled wrapper for _C_ascend::attn_res_fwd with fused addend and bank writeback."""
+    if block_write_idx < 0:
+        raise ValueError(f"ascend_kimi_attn_res_fwd_add_write requires block_write_idx >= 0, got {block_write_idx}")
+    output, raw_prefix, _ = torch.ops._C_ascend.attn_res_fwd(
+        prefix_sum,
+        addend,
+        block_residual,
+        proj_weight,
+        norm_weight,
+        norm_eps,
+        num_valid_blocks,
+        output_norm_weight,
+        output_norm_eps,
+        block_write_idx,
+        False,
+        mix,
+        optimize_prefill,
+    )
+    return output, raw_prefix
+
+
+def _ascend_kimi_attn_res_fwd_add_write_fake(
+    prefix_sum: torch.Tensor,
+    addend: torch.Tensor,
+    block_residual: torch.Tensor,
+    proj_weight: torch.Tensor,
+    norm_weight: torch.Tensor,
+    norm_eps: float,
+    num_valid_blocks: int,
+    output_norm_weight: torch.Tensor | None,
+    output_norm_eps: float,
+    block_write_idx: int,
+    mix: bool,
+    optimize_prefill: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    del (
+        addend,
+        block_residual,
+        proj_weight,
+        norm_weight,
+        norm_eps,
+        num_valid_blocks,
+        output_norm_weight,
+        output_norm_eps,
+        block_write_idx,
+        mix,
+        optimize_prefill,
+    )
+    return torch.empty_like(prefix_sum), torch.empty_like(prefix_sum)
+
+
+direct_register_custom_op(
+    op_name="ascend_kimi_attn_res_fwd_add_write",
+    op_func=_ascend_kimi_attn_res_fwd_add_write,
+    mutates_args=["block_residual"],
+    fake_impl=_ascend_kimi_attn_res_fwd_add_write_fake,
+    tags=(torch.Tag.needs_fixed_stride_order,),
+)
+
+
+def _ascend_kimi_attn_res_fwd_materialized(
+    prefix_sum: torch.Tensor,
+    block_residual: torch.Tensor,
+    proj_weight: torch.Tensor,
+    norm_weight: torch.Tensor,
+    norm_eps: float,
+    num_valid_blocks: int,
+) -> torch.Tensor:
+    """Alias-free compiled wrapper for materialized aux-state capture (no bank writeback)."""
+    return torch.ops._C_ascend.attn_res_fwd(
+        prefix_sum,
+        None,
+        block_residual,
+        proj_weight,
+        norm_weight,
+        norm_eps,
+        num_valid_blocks,
+        None,
+        1e-5,
+        -1,
+        True,
+        True,
+        False,
+    )[2]
+
+
+def _ascend_kimi_attn_res_fwd_materialized_fake(
+    prefix_sum: torch.Tensor,
+    block_residual: torch.Tensor,
+    proj_weight: torch.Tensor,
+    norm_weight: torch.Tensor,
+    norm_eps: float,
+    num_valid_blocks: int,
+) -> torch.Tensor:
+    del block_residual, proj_weight, norm_weight, norm_eps, num_valid_blocks
+    return torch.empty_like(prefix_sum)
+
+
+direct_register_custom_op(
+    op_name="ascend_kimi_attn_res_fwd_materialized",
+    op_func=_ascend_kimi_attn_res_fwd_materialized,
+    mutates_args=[],
+    fake_impl=_ascend_kimi_attn_res_fwd_materialized_fake,
+    tags=(torch.Tag.needs_fixed_stride_order,),
 )
 
 
@@ -910,6 +1244,10 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
             # The MLA custom op writes into a caller-owned output buffer. Its
             # token dimension must match the fused projection's TP shard.
             self.self_attn.mla_attn.output_token_shard_size = o_proj.tp_size
+        elif isinstance(self.self_attn, AscendKimiK3DeltaAttentionBase):
+            # The KDA custom op allocates a caller-owned output buffer in
+            # piecewise mode; size its token dimension to the fused TP shard.
+            self.self_attn.output_token_shard_size = o_proj.tp_size
         return True
 
     def forward(
@@ -977,18 +1315,80 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
         # The fused op returns the new prefix (`prefix + delta`) as its
         # second result, whereas upstream's `_apply_attn_res` mutates
         # `prefix_sum` in place; capture it explicitly to mirror upstream.
-        hidden_states, prefix_sum, _ = torch.ops._C_ascend.attn_res_fwd(
-            hidden_states,
-            prefix_delta,
-            block_residual,
-            self.self_attention_res_proj.weight,
-            self.self_attention_res_norm.weight,
-            self.self_attention_res_norm.variance_epsilon,
-            self.prev_valid_blocks,
-            self.input_layernorm.weight,
-            self.input_layernorm.variance_epsilon,
-            self.block_write_idx if self.is_block_write_layer else -1,
-        )
+        if torch.compiler.is_compiling():
+            if self.is_block_write_layer:
+                if prefix_delta is None:
+                    prefix_sum = hidden_states
+                    hidden_states = torch.ops.vllm.ascend_kimi_attn_res_fwd_write(
+                        prefix_sum,
+                        block_residual,
+                        self.self_attention_res_proj.weight,
+                        self.self_attention_res_norm.weight,
+                        self.self_attention_res_norm.variance_epsilon,
+                        self.prev_valid_blocks,
+                        self.input_layernorm.weight,
+                        self.input_layernorm.variance_epsilon,
+                        self.block_write_idx,
+                        True,
+                        False,
+                    )
+                else:
+                    hidden_states, prefix_sum = torch.ops.vllm.ascend_kimi_attn_res_fwd_add_write(
+                        hidden_states,
+                        prefix_delta,
+                        block_residual,
+                        self.self_attention_res_proj.weight,
+                        self.self_attention_res_norm.weight,
+                        self.self_attention_res_norm.variance_epsilon,
+                        self.prev_valid_blocks,
+                        self.input_layernorm.weight,
+                        self.input_layernorm.variance_epsilon,
+                        self.block_write_idx,
+                        True,
+                        False,
+                    )
+            elif prefix_delta is None:
+                prefix_sum = hidden_states
+                hidden_states = torch.ops.vllm.ascend_kimi_attn_res_fwd(
+                    prefix_sum,
+                    block_residual,
+                    self.self_attention_res_proj.weight,
+                    self.self_attention_res_norm.weight,
+                    self.self_attention_res_norm.variance_epsilon,
+                    self.prev_valid_blocks,
+                    self.input_layernorm.weight,
+                    self.input_layernorm.variance_epsilon,
+                    True,
+                    False,
+                )
+            else:
+                hidden_states, prefix_sum = torch.ops.vllm.ascend_kimi_attn_res_fwd_add(
+                    hidden_states,
+                    prefix_delta,
+                    block_residual,
+                    self.self_attention_res_proj.weight,
+                    self.self_attention_res_norm.weight,
+                    self.self_attention_res_norm.variance_epsilon,
+                    self.prev_valid_blocks,
+                    self.input_layernorm.weight,
+                    self.input_layernorm.variance_epsilon,
+                    True,
+                    False,
+                )
+        else:
+            block_write_idx = self.block_write_idx if self.is_block_write_layer else -1
+            hidden_states, prefix_sum, _ = torch.ops._C_ascend.attn_res_fwd(
+                hidden_states,
+                prefix_delta,
+                block_residual,
+                self.self_attention_res_proj.weight,
+                self.self_attention_res_norm.weight,
+                self.self_attention_res_norm.variance_epsilon,
+                self.prev_valid_blocks,
+                self.input_layernorm.weight,
+                self.input_layernorm.variance_epsilon,
+                block_write_idx,
+            )
         if self.is_block_write_layer:
             prefix_sum = None
 
@@ -1011,17 +1411,46 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
             prefix_delta = hidden_states
 
         mlp_valid_blocks = self.prev_valid_blocks + (1 if self.is_block_write_layer else 0)
-        hidden_states, prefix_sum, _ = torch.ops._C_ascend.attn_res_fwd(
-            prefix_sum,
-            prefix_delta,
-            block_residual,
-            self.mlp_res_proj.weight,
-            self.mlp_res_norm.weight,
-            self.mlp_res_norm.variance_epsilon,
-            mlp_valid_blocks,
-            self.post_attention_layernorm.weight,
-            self.post_attention_layernorm.variance_epsilon,
-        )
+        if torch.compiler.is_compiling():
+            if prefix_delta is None:
+                hidden_states = torch.ops.vllm.ascend_kimi_attn_res_fwd(
+                    prefix_sum,
+                    block_residual,
+                    self.mlp_res_proj.weight,
+                    self.mlp_res_norm.weight,
+                    self.mlp_res_norm.variance_epsilon,
+                    mlp_valid_blocks,
+                    self.post_attention_layernorm.weight,
+                    self.post_attention_layernorm.variance_epsilon,
+                    True,
+                    False,
+                )
+            else:
+                hidden_states, prefix_sum = torch.ops.vllm.ascend_kimi_attn_res_fwd_add(
+                    prefix_sum,
+                    prefix_delta,
+                    block_residual,
+                    self.mlp_res_proj.weight,
+                    self.mlp_res_norm.weight,
+                    self.mlp_res_norm.variance_epsilon,
+                    mlp_valid_blocks,
+                    self.post_attention_layernorm.weight,
+                    self.post_attention_layernorm.variance_epsilon,
+                    True,
+                    False,
+                )
+        else:
+            hidden_states, prefix_sum, _ = torch.ops._C_ascend.attn_res_fwd(
+                prefix_sum,
+                prefix_delta,
+                block_residual,
+                self.mlp_res_proj.weight,
+                self.mlp_res_norm.weight,
+                self.mlp_res_norm.variance_epsilon,
+                mlp_valid_blocks,
+                self.post_attention_layernorm.weight,
+                self.post_attention_layernorm.variance_epsilon,
+            )
         hidden_states = self.mlp(hidden_states)
         return prefix_sum, block_residual, hidden_states
 
@@ -1031,8 +1460,20 @@ def _needs_target_embedding(vllm_config: VllmConfig) -> bool:
     return get_pp_group().is_first_rank or spec_decode_needs_target_embed(vllm_config)
 
 
+@support_torch_compile(
+    dynamic_arg_dims={
+        "input_ids": 0,
+        "positions": 0,
+        "intermediate_tensors": 0,
+        "inputs_embeds": 0,
+    }
+)
 class AscendKimiLinearModel(UpstreamKimiLinearModel):
     """Kimi text model assembled from the Ascend decoder layer."""
+
+    # Default for __new__-constructed unit-test fixtures that bypass __init__.
+    # Normal initialization sets this via @support_torch_compile.
+    do_not_compile: bool = True
 
     # The Ascend forward path carries cumulative auxiliary states across PP
     # via IntermediateTensors (see pp_transport.PPTransportDataType).
@@ -1055,6 +1496,10 @@ class AscendKimiLinearModel(UpstreamKimiLinearModel):
     # to each selected Kimi layer. MLA DSpark checkpoints consume the raw
     # prefix-sum stream used by upstream vLLM, so keep that as the default.
     dspark_aux_capture_materialized = False
+    # Resolved once in __init__ because vllm_version_is() is decorated with
+    # @torch._dynamo.disable and cannot execute inside fullgraph compilation.
+    # None preserves live lookup for __new__-constructed unit-test fixtures.
+    _is_vllm_0_34_0: bool | None = None
 
     def _maybe_add_hidden_state(
         self,
@@ -1068,7 +1513,10 @@ class AscendKimiLinearModel(UpstreamKimiLinearModel):
         # updates that buffer in place. Mirror the snapshot on the release
         # lane, keeping upstream's attn-res bank reset so the capture stays
         # the raw prefix sum.
-        if vllm_version_is("0.34.0") and layer_idx in self.aux_hidden_state_layers:
+        is_vllm_0_34_0 = self._is_vllm_0_34_0
+        if is_vllm_0_34_0 is None:
+            is_vllm_0_34_0 = vllm_version_is("0.34.0")
+        if is_vllm_0_34_0 and layer_idx in self.aux_hidden_state_layers:
             if self.config.attn_res_block_size is not None:
                 residual = None
             if residual is None:
@@ -1081,6 +1529,7 @@ class AscendKimiLinearModel(UpstreamKimiLinearModel):
         config = vllm_config.model_config.hf_text_config
         self.config = config
         self.vocab_size = config.vocab_size
+        self._is_vllm_0_34_0 = vllm_version_is("0.34.0")
         # Only the last PP stage loads the drafter. Select its aux contract
         # on every stage before upstream reserves receive buffers/relay slots.
         spec_config = vllm_config.speculative_config
@@ -1371,8 +1820,17 @@ class AscendKimiLinearModel(UpstreamKimiLinearModel):
                 # fused call has no bank writeback, so it has no side effects
                 # on the residual state.
                 prefix_input = hidden_states + prefix_delta if prefix_delta is not None else hidden_states
-                aux_hidden_states.append(
-                    torch.ops._C_ascend.attn_res_fwd(
+                if torch.compiler.is_compiling():
+                    captured_aux = torch.ops.vllm.ascend_kimi_attn_res_fwd_materialized(
+                        prefix_input,
+                        residual,
+                        layer.self_attention_res_proj.weight,
+                        layer.self_attention_res_norm.weight,
+                        layer.self_attention_res_norm.variance_epsilon,
+                        layer.prev_valid_blocks,
+                    )
+                else:
+                    captured_aux = torch.ops._C_ascend.attn_res_fwd(
                         prefix_input,
                         None,
                         residual,
@@ -1382,7 +1840,7 @@ class AscendKimiLinearModel(UpstreamKimiLinearModel):
                         layer.prev_valid_blocks,
                         return_materialized=True,
                     )[2]
-                )
+                aux_hidden_states.append(captured_aux)
             hidden_states, residual, prefix_delta = layer(
                 positions=positions,
                 hidden_states=hidden_states,
@@ -1413,15 +1871,44 @@ class AscendKimiLinearModel(UpstreamKimiLinearModel):
         # The loop above already captured aux for every ``(layer_idx + 1)``
         # in ``aux_hidden_state_layers``, including ``end_layer``; upstream
         # vLLM main does not add a boundary/final aux slot on top of it.
-        hidden_states, _, _ = torch.ops._C_ascend.attn_res_fwd(
-            hidden_states,
-            prefix_delta,
-            residual,
-            self.output_attn_res_proj.weight,
-            self.output_attn_res_norm.weight,
-            self.output_attn_res_norm.variance_epsilon,
-            attn_res_block_num,
-        )
+        if torch.compiler.is_compiling():
+            if prefix_delta is None:
+                hidden_states = torch.ops.vllm.ascend_kimi_attn_res_fwd(
+                    hidden_states,
+                    residual,
+                    self.output_attn_res_proj.weight,
+                    self.output_attn_res_norm.weight,
+                    self.output_attn_res_norm.variance_epsilon,
+                    attn_res_block_num,
+                    None,
+                    1e-5,
+                    True,
+                    False,
+                )
+            else:
+                hidden_states, _ = torch.ops.vllm.ascend_kimi_attn_res_fwd_add(
+                    hidden_states,
+                    prefix_delta,
+                    residual,
+                    self.output_attn_res_proj.weight,
+                    self.output_attn_res_norm.weight,
+                    self.output_attn_res_norm.variance_epsilon,
+                    attn_res_block_num,
+                    None,
+                    1e-5,
+                    True,
+                    False,
+                )
+        else:
+            hidden_states, _, _ = torch.ops._C_ascend.attn_res_fwd(
+                hidden_states,
+                prefix_delta,
+                residual,
+                self.output_attn_res_proj.weight,
+                self.output_attn_res_norm.weight,
+                self.output_attn_res_norm.variance_epsilon,
+                attn_res_block_num,
+            )
         if materialized_aux and self.end_layer in self.aux_hidden_state_layers:
             aux_hidden_states.append(hidden_states)
         # Order the states by global layer position: everything relayed by the

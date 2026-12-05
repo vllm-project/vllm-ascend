@@ -11,6 +11,7 @@ from einops import rearrange
 from fla_npu.ops.ascendc import causal_conv1d_fn, causal_conv1d_update
 from torch import nn
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
+from vllm.config.compilation import CompilationMode
 from vllm.distributed import divide, get_pcp_group
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.linear import (
@@ -25,6 +26,7 @@ from vllm.models.kimi_k3.nvidia.kda import (
     _KimiGDNMergedColumnParallelLinear,
     _make_decode_conv1d_weight_loader,
 )
+from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
@@ -254,6 +256,9 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
     # Worker startup prepares this layer after KV-cache binding.
     _requires_kda_state_copy = True
     use_contiguous_conv_indices = True
+    _needs_output_buffer: bool = False
+    _use_compiled_custom_op: bool = False
+    output_token_shard_size: int = 1
 
     def __init__(self, config, vllm_config, prefix: str = "") -> None:
         quant_config = getattr(vllm_config, "quant_config", None)
@@ -403,6 +408,17 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             return result
 
         self.conv1d.quant_method.process_weights_after_loading = process_weights_and_pack
+        compilation_config = getattr(vllm_config, "compilation_config", None)
+        # Piecewise graph capture needs a graph-owned output address for the
+        # eager KDA split op between captured segments. Other compiled modes can
+        # return the op's own output and skip an extra hidden_size-wide copy.
+        self._needs_output_buffer = bool(
+            compilation_config is not None and compilation_config.cudagraph_mode.has_piecewise_cudagraphs()
+        )
+        self._use_compiled_custom_op = bool(
+            compilation_config is not None and compilation_config.mode == CompilationMode.VLLM_COMPILE
+        )
+        self.output_token_shard_size = 1
 
     def _init_pcp_projections(self, vllm_config, prefix: str) -> None:
         """Bind every KDA head parameter and cache to the same TP x PCP shard."""
@@ -476,21 +492,60 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         hidden_states: torch.Tensor,
         positions: torch.Tensor,
     ) -> torch.Tensor:
+        if getattr(self, "_needs_output_buffer", False):
+            # Allocate in the compiled graph so downstream captures retain the
+            # same output address when this split op executes on each
+            # invocation. When fused O-projection ReduceScatter is active, the
+            # caller-owned output holds this TP rank's token shard.
+            shard_size = getattr(self, "output_token_shard_size", 1)
+            num_output_tokens = (hidden_states.shape[0] + shard_size - 1) // shard_size
+            output = torch.empty(
+                (num_output_tokens, self.hidden_size),
+                dtype=hidden_states.dtype,
+                device=hidden_states.device,
+            )
+            torch.ops.vllm.kimi_kda_forward_with_output(hidden_states, output, self.prefix)
+            return output
+        if getattr(self, "_use_compiled_custom_op", False) or torch.compiler.is_compiling():
+            return torch.ops.vllm.kimi_kda_forward(
+                hidden_states,
+                self.prefix,
+                getattr(self, "output_token_shard_size", 1),
+            )
+        forward_kda = getattr(self, "_forward_kda", None)
+        if forward_kda is not None:
+            return forward_kda(hidden_states, positions)
+        return AscendKimiK3DeltaAttention._forward_kda(self, hidden_states, positions)
+
+    def _forward_kda(
+        self,
+        hidden_states: torch.Tensor,
+        positions: torch.Tensor | None = None,
+        output_buffer: torch.Tensor | None = None,
+    ) -> torch.Tensor | None:
         if self.qkv_layout is not None:
-            return self._forward_local_tp(hidden_states)
-        if self.pcp_size > 1:
-            hidden_states = torch.ops.vllm.pcp_gather_tokens(hidden_states, self.pcp_size, self.prefix)
-        output = self._forward_projections(hidden_states, positions)
-        if self.pcp_size > 1:
-            output = torch.ops.vllm.pcp_scatter_tokens(output, self.pcp_size, self.prefix)
-        return output
+            output = self._forward_local_tp(hidden_states)
+        else:
+            if self.pcp_size > 1:
+                hidden_states = torch.ops.vllm.pcp_gather_tokens(hidden_states, self.pcp_size, self.prefix)
+            output = self._forward_projections(hidden_states, positions)
+            if self.pcp_size > 1:
+                output = torch.ops.vllm.pcp_scatter_tokens(output, self.pcp_size, self.prefix)
+        if output_buffer is None:
+            return output
+        output_buffer.copy_(output)
+        return None
 
     def _forward_local_tp(self, hidden: torch.Tensor) -> torch.Tensor:
+        if getattr(self, "output_token_shard_size", 1) != 1:
+            raise ValueError(
+                "Local-TP KDA does not support TP-sharded O-projection ReduceScatter (output_token_shard_size > 1)."
+            )
         layout = self.qkv_layout
         assert layout is not None
         owner, capacity = layout.prepare_input(hidden)
         if capacity == 0:
-            return torch.empty_like(hidden)
+            return hidden.new_empty((0, hidden.shape[1]))
 
         main = torch.npu.current_stream()
         aux = _kda_bfg_stream()
@@ -573,7 +628,11 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         projected = self.o_proj(core_out.reshape(capacity, -1))[0]
         return projected[: hidden.shape[0]]
 
-    def _forward_projections(self, hidden_states: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+    def _forward_projections(
+        self,
+        hidden_states: torch.Tensor,
+        positions: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         if self.uses_mixed_projection:
             num_tokens = hidden_states.size(0)
             mixed_qkv, beta, g1, g2 = self._run_overlapped_qkv_bfg(hidden_states)
@@ -1129,3 +1188,67 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             norm_input = norm_out
 
         return norm_input
+
+
+@eager_break_during_capture
+def kimi_kda_forward_with_output(
+    hidden_states: torch.Tensor,
+    output: torch.Tensor,
+    layer_name: str,
+) -> None:
+    layer = get_forward_context().no_compile_layers[layer_name]
+    layer._forward_kda(hidden_states, output_buffer=output)
+
+
+def kimi_kda_forward_with_output_fake(
+    hidden_states: torch.Tensor,
+    output: torch.Tensor,
+    layer_name: str,
+) -> None:
+    return
+
+
+direct_register_custom_op(
+    op_name="kimi_kda_forward_with_output",
+    op_func=kimi_kda_forward_with_output,
+    mutates_args=["output"],
+    fake_impl=kimi_kda_forward_with_output_fake,
+)
+
+
+# Returning variant for an unsplit FX graph. No eager_break_during_capture:
+# a freshly returned tensor would change address on each eager replay, which
+# is exactly what the breakable-capture contract forbids. forward() selects
+# this one only when the layer is not a splitting op.
+def kimi_kda_forward(
+    hidden_states: torch.Tensor,
+    layer_name: str,
+    output_token_shard_size: int,
+) -> torch.Tensor:
+    del output_token_shard_size
+    layer = get_forward_context().no_compile_layers[layer_name]
+    output = layer._forward_kda(hidden_states, output_buffer=None)
+    assert output is not None
+    return output
+
+
+def kimi_kda_forward_fake(
+    hidden_states: torch.Tensor,
+    layer_name: str,
+    output_token_shard_size: int,
+) -> torch.Tensor:
+    del layer_name
+    num_output_tokens = (hidden_states.shape[0] + output_token_shard_size - 1) // output_token_shard_size
+    return torch.empty(
+        (num_output_tokens, hidden_states.shape[1]),
+        dtype=hidden_states.dtype,
+        device=hidden_states.device,
+    )
+
+
+direct_register_custom_op(
+    op_name="kimi_kda_forward",
+    op_func=kimi_kda_forward,
+    mutates_args=[],
+    fake_impl=kimi_kda_forward_fake,
+)
