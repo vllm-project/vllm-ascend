@@ -37,6 +37,7 @@ get_row_parallel_op.
 
 from collections.abc import Callable
 from functools import lru_cache
+from pathlib import Path
 
 import regex as re
 import torch
@@ -170,6 +171,35 @@ class CustomReplicatedOp(CustomLinearOp):
         output_bias = self.bias if self.skip_bias_add else None
 
         return output, output_bias
+
+
+@lru_cache(maxsize=1)
+def _load_kimi_decode_op():
+    ops = torch.ops._C_ascend_kimi_mm_reducescatter
+    if not hasattr(ops, "kimi_mm_reducescatter"):
+        library = Path(__file__).resolve().parents[1] / "libvllm_ascend_kimi_mm_reducescatter.so"
+        if library.is_file():
+            try:
+                torch.ops.load_library(str(library))
+            except (RuntimeError, OSError) as error:
+                logger.warning("Could not load the Kimi O projection operator: %s", error)
+    return getattr(ops, "kimi_mm_reducescatter", None)
+
+
+_kimi_decode_group_ops = {}
+
+
+def get_kimi_decode_op(cpu_group):
+    if cpu_group not in _kimi_decode_group_ops:
+        if torch.npu.is_current_stream_capturing():
+            return None
+        op = _load_kimi_decode_op()
+        # An unavailable binary cannot participate in the native rendezvous.
+        # Agree on the optional extension once before entering its C++ code.
+        available = torch.tensor(int(op is not None), dtype=torch.int32, device="cpu")
+        dist.all_reduce(available, op=dist.ReduceOp.MIN, group=cpu_group)
+        _kimi_decode_group_ops[cpu_group] = op if available.item() else None
+    return _kimi_decode_group_ops[cpu_group]
 
 
 class KimiOProjMMReduceScatterOp(CustomRowParallelOp):

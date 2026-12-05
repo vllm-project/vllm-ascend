@@ -9,6 +9,24 @@ import torch
 from vllm_ascend.ops import linear_op
 
 
+def test_kimi_native_extension_is_agreed_once_per_group_before_capture(monkeypatch):
+    cpu_group = object()
+    monkeypatch.setattr(linear_op, "_kimi_decode_group_ops", {})
+    capture = Mock(return_value=True)
+    load = Mock(return_value=object())
+    agree = Mock(side_effect=lambda available, **_: available.zero_())
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", capture)
+    monkeypatch.setattr(linear_op, "_load_kimi_decode_op", load)
+    monkeypatch.setattr(linear_op.dist, "all_reduce", agree)
+    assert linear_op.get_kimi_decode_op(cpu_group) is None
+    agree.assert_not_called()
+    capture.return_value = False
+    assert linear_op.get_kimi_decode_op(cpu_group) is None
+    assert linear_op.get_kimi_decode_op(cpu_group) is None
+    load.assert_called_once()
+    agree.assert_called_once()
+
+
 def layer():
     return SimpleNamespace(
         bias=None,

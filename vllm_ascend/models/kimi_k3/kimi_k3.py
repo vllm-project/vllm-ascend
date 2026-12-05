@@ -11,8 +11,7 @@ import math
 from bisect import bisect_left
 from collections.abc import Callable, Iterable, Sequence
 from copy import copy
-from functools import cache, partial
-from pathlib import Path
+from functools import partial
 from typing import Any, ClassVar, Literal, TypeVar, cast
 
 import torch
@@ -105,7 +104,7 @@ from vllm_ascend.ops.kimi_kda import (
     AscendKimiK3DeltaAttention as AscendKimiK3DeltaAttentionBase,
 )
 from vllm_ascend.ops.kimi_pixel_norm import build_kimi_pixel_norm
-from vllm_ascend.ops.linear_op import KimiOProjMMReduceScatterOp, OProjRowParallelOp
+from vllm_ascend.ops.linear_op import KimiOProjMMReduceScatterOp, OProjRowParallelOp, get_kimi_decode_op
 from vllm_ascend.quantization.configs.modelslim_config import AscendModelSlimConfig
 from vllm_ascend.quantization.methods.base import PreparedLinearInput
 from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLinearMethod
@@ -190,18 +189,8 @@ class AscendKimiK3DeltaAttention(AscendKimiK3DeltaAttentionBase):
         return AscendKimiK3RoutedLinear.apply_projection(self.in_proj_qkvgfab, qkv_input)
 
 
-@cache
-def _kimi_mm_reducescatter():
-    ops = torch.ops._C_ascend_kimi_mm_reducescatter
-    if not hasattr(ops, "kimi_mm_reducescatter"):
-        library = Path(__file__).resolve().parents[2] / "libvllm_ascend_kimi_mm_reducescatter.so"
-        if library.is_file():
-            torch.ops.load_library(str(library))
-    return getattr(ops, "kimi_mm_reducescatter", None)
-
-
 def _kimi_decode_projection(layer, group, input_: torch.Tensor, out: torch.Tensor | None, *, localtp: bool):
-    op = _kimi_mm_reducescatter()
+    op = get_kimi_decode_op(group.cpu_group)
     if op is None:
         return None
     decode = False
