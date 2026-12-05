@@ -10,9 +10,9 @@ import pytest
 import torch
 import torch.nn.functional as F
 import torch_npu  # noqa: F401
-
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
+
 from vllm_ascend.ops.triton.kda.kda import chunk_kda
 
 DEVICE = "npu"
@@ -88,10 +88,11 @@ def assert_close(
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
 )
 @pytest.mark.parametrize(
-    ("H", "D", "cu_seqlens", "dtype"),
+    ("H", "D", "cu_seqlens", "dtype", "chunk_size"),
     [
         pytest.param(
             *test,
+            64,
             id="H{}-D{}-cu{}-{}".format(*test),
         )
         for test in [
@@ -105,6 +106,17 @@ def assert_close(
             (32, 128, [0, 256, 500, 1000], torch.bfloat16),
             (32, 128, [0, 4096], torch.float16),
         ]
+    ]
+    + [
+        pytest.param(
+            32, 128, [0, 31, 63, 96, 159, 223, 288], dtype, chunk_size, id=f"boundaries-bt{chunk_size}-{dtype}"
+        )
+        for dtype in (torch.float16, torch.bfloat16)
+        for chunk_size in (32, 64)
+    ]
+    + [
+        pytest.param(32, 128, [0, 65, 65, 160, 161], dtype, 32, id=f"empty-segment-bt32-{dtype}")
+        for dtype in (torch.float16, torch.bfloat16)
     ],
 )
 @pytest.mark.skip_global_cleanup
@@ -114,6 +126,7 @@ def test_chunk_kda(
     D: int,
     cu_seqlens: list[int],
     dtype: torch.dtype,
+    chunk_size: int,
 ):
     T = cu_seqlens[-1]
     torch.manual_seed(42)
@@ -132,6 +145,9 @@ def test_chunk_kda(
     ref_states = []
     for i in range(N):
         s, e = cu_seqlens[i], cu_seqlens[i + 1]
+        if s == e:
+            ref_states.append(h0[i : i + 1])
+            continue
         q_i = reference_l2norm(q[:, s:e].contiguous())
         k_i = reference_l2norm(k[:, s:e].contiguous())
         o_i, ht_i = naive_recurrent_kda(
@@ -159,9 +175,13 @@ def test_chunk_kda(
         output_final_state=True,
         cu_seqlens=cu_seqlens_t,
         use_qk_l2norm_in_kernel=True,
+        chunk_size=chunk_size,
     )
 
     assert not torch.isnan(tri_o).any(), "Triton output o contains NaN"
     assert not torch.isnan(tri_ht).any(), "Triton output ht contains NaN"
     assert_close("o", ref_o, tri_o, NPU_RMSE_RATIO_O)
     assert_close("ht", ref_ht, tri_ht.transpose(-1, -2).contiguous(), NPU_RMSE_RATIO_HT)
+    for i in range(N):
+        if cu_seqlens[i] == cu_seqlens[i + 1]:
+            torch.testing.assert_close(tri_ht[i], h0[i].transpose(-1, -2), rtol=0, atol=0)
