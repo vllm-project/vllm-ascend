@@ -11,8 +11,21 @@
 **Step-5-Preview** is a next-generation flagship Mixture-of-Experts (MoE) model
 developed by StepFun. It has **600B** total parameters with **27B** active per
 token, supports a **1M-token** context window and vision input, and is validated
-only on **950DT products** (96GB × 8 per node). Other Ascend hardware, such as
-the A3 series, is not supported for `Step-5-Preview`.
+only on **950DT products** (96GB × 8 per node). Full-model deployment on
+other Ascend hardware, such as the A3 series, is not validated for
+`Step-5-Preview`.
+
+An experimental A3 operator path is available for BF16 development workloads:
+Step5 indexer/summary FP8 storage uses device-side software encoding,
+`indexer_region_score` provides an AIV IDs-only implementation, and generic
+GBSA selects precision mode 0 consistently for scheduling and execution.
+These choices are automatic; they add no configuration switch. Build the
+[A3 Indexer operator](../../../../csrc/attention/indexer_region_score/README.md)
+with `--soc=ascend910_93`. This does not enable A5 MXFP8 weight execution on
+A3. Full-checkpoint accuracy, performance and A3/A5 regression qualification
+remain required before declaring A3 model support. A3 graph workloads also
+require a Triton runtime with graph-safe synchronization-lock lifetime;
+that runtime change is outside these model operators.
 
 This document shows the main verification steps of the model, including
 supported features, prerequisites, installation, online service deployment,
