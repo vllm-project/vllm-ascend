@@ -1,0 +1,4 @@
+pr: 24711
+entries:
+  - category: feature
+    text: Added the opt-in `enable_custom_c8_prefill_qsfa` setting for Atlas A3 pure prefill with packed INT8 KV cache and 64-dimensional RoPE.
