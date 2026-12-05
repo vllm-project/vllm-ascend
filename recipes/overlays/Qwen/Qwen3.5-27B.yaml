@@ -111,6 +111,7 @@ variants:
 
   # W8A8 on one Atlas 800 A3 (16x 910C), TP=2 + DP=8 fills the node.
   ascend_w8a8_a3:
+    hub: modelscope
     model_id: Eco-Tech/Qwen3.5-27B-w8a8-mtp
     precision: int8
     label: W8A8 (Ascend A3)
@@ -156,7 +157,6 @@ variants:
       - '--additional-config'
       - '{"enable_cpu_binding":true}'
     extra_env:
-      VLLM_USE_MODELSCOPE: 'True'
       PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
       HCCL_BUFFSIZE: '512'
       OMP_PROC_BIND: 'false'
@@ -174,6 +174,7 @@ variants:
   # lane; the 64 GB A2 layout and this 32768 path were not run on real A2
   # hardware in this round, so A2 stays `supported`.
   ascend_w8a8_a2:
+    hub: modelscope
     model_id: Eco-Tech/Qwen3.5-27B-w8a8-mtp
     precision: int8
     label: W8A8 (Ascend A2)
@@ -220,7 +221,6 @@ variants:
       - '{"enable_cpu_binding":true}'
       - '--async-scheduling'
     extra_env:
-      VLLM_USE_MODELSCOPE: 'True'
       PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
       HCCL_BUFFSIZE: '512'
       OMP_PROC_BIND: 'false'
