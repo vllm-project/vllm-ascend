@@ -93,12 +93,15 @@ and context parallelism are not supported by this offload path.
 | `num_device_experts` | int or null | `null` | Required when enabled. Resident expert slots per layer; must satisfy `top_k <= num_device_experts < num_experts`. |
 | `protected_positions` | int or null | `null` | Leading protected verification positions, including the anchor. Range: `1` through `num_speculative_tokens + 1`. Set together with `suffix_experts` to enable expert-pool routing. |
 | `suffix_experts` | int or null | `null` | Candidates contributed by each restricted verification row, from `0` through the supported router's TopK. Each row still selects TopK experts from the shared pool. |
-| `cpu_moe` | object | `{}` | Opt in to native CPU expert execution on single-device DeepSeek V4 W4A8 MXFP4 with SwiGLU clamp 10. |
+| `cpu_moe` | object | `{}` | Opt in to native CPU expert execution on single-device DeepSeek V4 W4A8 MXFP4 with BF16 activations and SwiGLU clamp 10. |
 
 With CPU execution enabled, the target model passes the selected expert IDs and weights
 to the native dispatcher. DSpark draft execution and optional target-side expert-pool
-routing keep their usual MRV2 behavior. Prefill and decode batches larger than
-`max_num_tokens` use the full NPU expert pool. Graph capture uses padded token counts.
+routing keep their usual MRV2 behavior. Eager prefill and eager batches larger than
+`max_num_tokens` use the full NPU expert pool. A prompt tail dispatched to a decode
+graph uses that graph's CPU/NPU split. Graph capture uses padded token counts.
+The NPU dispatcher retains zero-weight slot entries for routes computed on the CPU,
+so these routes still contribute rows to the NPU grouped matrix multiplications.
 
 | CPU option | Type | Default | Behavior |
 | --- | --- | --- | --- |
@@ -117,14 +120,15 @@ routing keep their usual MRV2 behavior. Prefill and decode batches larger than
 | `diagnostics_enabled` | bool | `false` | Record native CPU and DMA timings. |
 | `diagnostics_dir` | string | `"cpu_moe_diagnostics"` | Directory for worker-local trace files. |
 
-Install the [Ascend-enabled CPU backend wheel](https://github.com/yxk-fdu/cpu_moe_compute/tree/3cdbbbb3c52e26e2503fa701c41a20aa4b0f5273/cpu_moe/backend)
+Install the [Ascend-enabled CPU backend wheel (0.3.1)](https://github.com/yxk-fdu/cpu_moe_compute/tree/1c92640767f2622686cf267aa12a25f6533db5da/cpu_moe/backend)
 in the worker environment. V2 registers expert layers through `cpu_moe_compute.runtime.CpuMoeRuntime`.
 The backend supplies the dispatcher, policy and native operators.
 
 On an Ascend 950 worker with the matching wheel installed, run the following
 from the vllm-ascend checkout to verify one MoE layer against a full-NPU
-reference. The test uses small packed expert weights and exercises both eager
-execution and repeated ACL Graph replay with changing routes.
+reference. The test uses different gate, up and down projections, signed inputs
+and per-group scales. It exercises eager execution and ACL Graph replay with
+changing routes in both fixed-slot and replacement configurations.
 
 ```bash
 python -c "import torch_npu; from cpu_moe_compute import _kernels, _dispatch, _stream_wait"
@@ -133,6 +137,16 @@ python -m pytest -q -rs tests/e2e/pull_request/one_card/test_expert_offload_a5.p
 
 A passing result verifies the layer on that worker. A skip indicates that a
 hardware or package prerequisite is missing.
+
+For the checkpoint regression, point the test at a local DeepSeek V4 W4A8 MXFP4
+checkpoint. It compares greedy token IDs and log probabilities across an NPU
+reference, CPU/NPU eager execution and CPU/NPU graph replay with prefetch. The
+test checks the native compute trace for CPU expert routes during generation.
+
+```bash
+VLLM_ASCEND_CPU_MOE_TEST_MODEL=/path/to/checkpoint python -m pytest -q -rs \
+    tests/e2e/pull_request/one_card/test_expert_offload_a5.py -k cpu_moe
+```
 
 For one request with seven draft tokens, an example serving configuration is
 `{"expert_offload_config":{"enabled":true,"num_device_experts":84,"cpu_moe":{"enabled":true,"max_num_tokens":8}}}`.

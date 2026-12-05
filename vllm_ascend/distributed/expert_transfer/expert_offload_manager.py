@@ -168,6 +168,8 @@ class LayerOffloadBinding:
 
             from vllm_ascend.quantization.quant_type import QuantType
 
+            if layer.moe_config.in_dtype != torch.bfloat16:
+                raise ValueError(f"CPU MoE requires BF16 activations, got {layer.moe_config.in_dtype}")
             if (
                 quant_scheme.quant_type != QuantType.W4A8MXFP
                 or layer.activation != MoEActivation.SILU
@@ -267,14 +269,11 @@ class LayerOffloadBinding:
             padding = get_forward_context().is_padding
             if padding is not None:
                 weights = weights.masked_fill(padding[: ids.shape[0], None], 0)
+        # Finish framework setup before the backend publishes work to the native dispatcher.
+        view = ExpertWeightView(layer, self.resident)
+        comm = manager.get_comm(self, layer.moe_config, self.num_slots)
         slots, npu_weights, task = execution.prepare(x, ids, weights)
-        return (
-            ExpertWeightView(layer, self.resident),
-            slots,
-            npu_weights,
-            manager.get_comm(self, layer.moe_config, self.num_slots),
-            task,
-        )
+        return view, slots, npu_weights, comm, task
 
     def plan_expert_loads(self, selected_expert_ids: set[int]) -> tuple[tuple[int, ...], tuple[tuple[int, int], ...]]:
         slot_to_expert = list(self.slot_to_expert)
