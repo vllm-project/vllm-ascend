@@ -483,6 +483,7 @@ void QSFAMlaTiling::FillTilingBaseParamsMla()
     const auto &info = *qsfaInfo_;
     const uint64_t physicalRows = static_cast<uint64_t>(info.totalBlockNum) * info.blockSize;
     const uint64_t sparseReads = static_cast<uint64_t>(info.s1Size) * info.sparseBlockCount;
+    const uint64_t minSparseReads = MIN_KV_ROW_REUSE * physicalRows;
     // Only prepare packed INT8 KV when reuse can amortize the extra GM traffic.
     const bool prepareKv = info.npuArch == NpuArch::DAV_2201 &&
         info.qLayout == QSFALayout::TND && info.kvLayout == QSFALayout::PA_BSND &&
@@ -493,8 +494,9 @@ void QSFAMlaTiling::FillTilingBaseParamsMla()
         info.maxBlockNumPerBatch <= 256 && info.sparseBlockCount <= 2560 && sInnerSize_ == 512 &&
         perfMode_ == QSFAPerfMode::V_TEMPLATE_MODE && physicalRows > 0 &&
         physicalRows <= KV_WORKSPACE_LIMIT_BYTES / PreparedKvRowBytes(info.ropeHeadDim) &&
-        sparseReads >= MIN_KV_ROW_REUSE * physicalRows;
+        sparseReads >= minSparseReads;
     tilingData_.baseParams.set_kvWorkspacePages(prepareKv ? info.totalBlockNum : 0U);
+    tilingData_.baseParams.set_kvWorkspaceMinReads(prepareKv ? static_cast<uint32_t>(minSparseReads) : 0U);
 
     tilingData_.baseParams.set_batchSize(qsfaInfo_->bSize);
     tilingData_.baseParams.set_seqSize(qsfaInfo_->s2Size);

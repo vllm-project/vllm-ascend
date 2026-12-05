@@ -244,7 +244,7 @@ private:
     static constexpr uint64_t SYNC_RESIDENT_V2_TO_V0_FLAG = 7;
     static constexpr uint32_t INPUT1_BUFFER_OFFSET = ConstInfo::BUFFER_SIZE_BYTE_32K;
     static constexpr uint32_t SOFTMAX_TMP_BUFFER_OFFSET = ConstInfo::BUFFER_SIZE_BYTE_512B / sizeof(T);
-    static constexpr uint32_t BASE_BLOCK_MAX_ELEMENT_NUM = ConstInfo::BUFFER_SIZE_BYTE_32K / sizeof(T);  // 32768/4=8096
+    static constexpr uint32_t BASE_BLOCK_MAX_ELEMENT_NUM = ConstInfo::BUFFER_SIZE_BYTE_32K / sizeof(T);
     static constexpr uint32_t BLOCK_ELEMENT_NUM = BYTE_BLOCK / sizeof(T);                                // 32/4=8
     static constexpr uint32_t LIMIT_DEAL_ROW = 16U;
     static constexpr T FLOAT_E_SCALAR = 8388608;
@@ -1815,10 +1815,13 @@ __aicore__ inline void QSFAVectorService<QSFAT>::MergeWorkspaceKv(
             const int64_t first = offsets.GetValue(r + j);
             const int64_t second = j + 1 < rows ? offsets.GetValue(r + j + 1) : -1;
             DataCopyExtParams gm{1, dims * sizeof(K_ROPE_T), 0, 0, 0};
-            if (first >= 0 && second > first) {
+            if (first >= 0 && second >= 0 && first != second) {
+                const int64_t lower = first < second ? first : second;
+                const int64_t upper = first < second ? second : first;
                 gm.blockCount = 2;
-                gm.srcStride = (second - first - 1) * dims * sizeof(K_ROPE_T);
-                DataCopyPad(src[j * dims], workspaceKvGm_[first * dims], gm, padding);
+                gm.srcStride = (upper - lower - 1) * dims * sizeof(K_ROPE_T);
+                // Match the physical-row order used by the packed INT8 gather.
+                DataCopyPad(src[j * dims], workspaceKvGm_[lower * dims], gm, padding);
             } else {
                 if (first >= 0) {
                     DataCopyPad(src[j * dims], workspaceKvGm_[first * dims], gm, padding);
@@ -1936,6 +1939,7 @@ __aicore__ inline void QSFAVectorService<QSFAT>::MergeKvOptimized(const RunInfo&
         }
         if (useQueryAddresses) {
             int32_t totalRows = static_cast<int32_t>(qsfaS2GmLimit - qsfaS2GmStartOffset);
+            totalRows = totalRows > 0 ? totalRows : 0;
             int32_t queryCacheBase = useAddressSegments ? 0 : kvVecRunInfo.s2Idx * 256;
             if (!useAddressSegments && kvVecRunInfo.s2Idx == kvVecRunInfo.actS2Size / 512) {
                 queryCacheBase += qsfaS2GmStartOffset;

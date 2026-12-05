@@ -175,6 +175,7 @@ TILING_DATA_FIELD_DEF(uint32_t, isActualLenDimsNull)
 TILING_DATA_FIELD_DEF(uint32_t, isActualLenDimsKVNull)
 TILING_DATA_FIELD_DEF(uint32_t, returnSoftmaxLse)
 TILING_DATA_FIELD_DEF(uint32_t, kvWorkspacePages)
+TILING_DATA_FIELD_DEF(uint32_t, kvWorkspaceMinReads)
 END_TILING_DATA_DEF
 
 REGISTER_TILING_DATA_CLASS(KvQuantSparseFlashAttentionVllmBaseParamsMlaOp, KvQuantSparseFlashAttentionVllmBaseParamsMla)

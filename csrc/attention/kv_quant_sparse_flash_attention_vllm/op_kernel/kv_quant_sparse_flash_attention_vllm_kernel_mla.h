@@ -127,6 +127,7 @@ private:
     uint32_t aiCoreIdx = 0U;
     uint32_t usedCoreNum = 0U;
     uint64_t stripedTaskCount_ = 0;
+    uint32_t preparedKvPages_ = 0;
 
     __gm__ uint8_t *keyPtr = nullptr;
     __gm__ uint8_t *valuePtr = nullptr;
@@ -169,6 +170,7 @@ private:
     // ================================Init functions==================================
     __aicore__ inline void InitTilingData();
     __aicore__ inline void InitCalcParamsEach();
+    __aicore__ inline uint32_t SelectPreparedKvPages(uint32_t queryCount);
     __aicore__ inline void InitBuffers();
     __aicore__ inline void InitActualSeqLen(__gm__ uint8_t *actualSeqLengthsQ, __gm__ uint8_t *actualSeqLengths);
     __aicore__ inline void InitOutputSingleCore();
@@ -592,6 +594,7 @@ __aicore__ inline void KvQuantSparseFlashAttentionVllmMla<QSFAT>::Init(__gm__ ui
 
     InitTilingData();
     InitActualSeqLen(actualSeqLengthsQ, actualSeqLengths);
+    topKGm.SetGlobalBuffer((__gm__ int32_t *)sparseIndices);
 
     // 初始化计算参数
     InitCalcParamsEach();
@@ -617,18 +620,17 @@ __aicore__ inline void KvQuantSparseFlashAttentionVllmMla<QSFAT>::Init(__gm__ ui
     if constexpr (PAGE_ATTENTION) {
         blockTableGm.SetGlobalBuffer((__gm__ int32_t *)blockTable);
     }
-    topKGm.SetGlobalBuffer((__gm__ int32_t *)sparseIndices);
-
     if constexpr (TEMPLATE_MODE == V_TEMPLATE && LAYOUT_T == QSFA_LAYOUT::TND && PAGE_ATTENTION &&
                   IsSameType<K_ROPE_T, bfloat16_t>::value) {
         const uint32_t pages = tilingData->baseParams.kvWorkspacePages;
-        if (pages != 0) {
-            if ASCEND_IS_AIV {
-                vectorService.InitWorkspaceKv(workspace, pages);
+        if ASCEND_IS_AIV {
+            if (preparedKvPages_ != 0) {
+                vectorService.InitWorkspaceKv(workspace, preparedKvPages_);
             }
-            workspace += static_cast<uint64_t>(pages) * constInfo.kvCacheBlockSize * (headDim + headDimRope) *
-                         sizeof(K_ROPE_T);
         }
+        // Keep the host-planned offsets when padded query capacity overestimates reuse.
+        workspace += static_cast<uint64_t>(pages) * constInfo.kvCacheBlockSize * (headDim + headDimRope) *
+                     sizeof(K_ROPE_T);
     }
 
     // workspace 内存排布
@@ -699,6 +701,27 @@ __aicore__ inline void KvQuantSparseFlashAttentionVllmMla<QSFAT>::Init(__gm__ ui
     }
 }
 
+template <typename QSFAT>
+__aicore__ inline uint32_t KvQuantSparseFlashAttentionVllmMla<QSFAT>::SelectPreparedKvPages(uint32_t queryCount)
+{
+    const uint32_t pages = tilingData->baseParams.kvWorkspacePages;
+    const uint32_t minReads = tilingData->baseParams.kvWorkspaceMinReads;
+    const uint64_t rowStride = constInfo.sparseBlockCount;
+    if (pages == 0 || minReads == 0 || queryCount == 0 || queryCount > constInfo.qSeqSize ||
+        queryCount * rowStride < minReads) {
+        return 0;
+    }
+
+    // The sparse index contract uses a valid prefix followed by sentinel values.
+    // Sample three rows to avoid preparing all pages for short prefixes.
+    const uint32_t slot = (minReads - 1) / queryCount;
+    if (topKGm.GetValue((queryCount - 1) * rowStride + slot) >= 0 ||
+        topKGm.GetValue((queryCount / 2) * rowStride + slot) >= 0 || topKGm.GetValue(slot) >= 0) {
+        return pages;
+    }
+    return 0;
+}
+
 template <typename QSFAT> __aicore__ inline void KvQuantSparseFlashAttentionVllmMla<QSFAT>::InitCalcParamsEach()
 {
     // 计算总的基本块
@@ -715,6 +738,10 @@ template <typename QSFAT> __aicore__ inline void KvQuantSparseFlashAttentionVllm
         }
         totalBaseNum += actBatchS1 * actBatchS2 ;
     }
+    if constexpr (TEMPLATE_MODE == V_TEMPLATE && LAYOUT_T == QSFA_LAYOUT::TND && PAGE_ATTENTION &&
+                  IsSameType<K_ROPE_T, bfloat16_t>::value) {
+        preparedKvPages_ = SelectPreparedKvPages(totalBaseNum);
+    }
     uint32_t avgBaseNum = 1;
     if (totalBaseNum > coreNum) {
         avgBaseNum = (totalBaseNum + coreNum - 1) / coreNum;
@@ -725,7 +752,7 @@ template <typename QSFAT> __aicore__ inline void KvQuantSparseFlashAttentionVllm
         return;
     }
     if constexpr (LAYOUT_T == QSFA_LAYOUT::TND && PAGE_ATTENTION && TEMPLATE_MODE == V_TEMPLATE && !QSFAT::noRope) {
-        // Keep adjacent queries on each core for up to two waves to retain page-table locality.
+        // Stripe longer workloads across cores to balance the final wave.
         if (constInfo.gSize == 64 && constInfo.kvHeadNum == 1 && constInfo.sparseBlockSize == 1 &&
             constInfo.sparseBlockCount <= 2560 && constInfo.batchSize > 1 &&
             constInfo.actualLenDimsQ >= constInfo.batchSize && s1GBaseSize == constInfo.mBaseSize &&
@@ -966,11 +993,10 @@ template <typename QSFAT> __aicore__ inline void KvQuantSparseFlashAttentionVllm
 {
     if constexpr (TEMPLATE_MODE == V_TEMPLATE && LAYOUT_T == QSFA_LAYOUT::TND && PAGE_ATTENTION &&
                   IsSameType<K_ROPE_T, bfloat16_t>::value) {
-        const uint32_t pages = tilingData->baseParams.kvWorkspacePages;
-        if (pages != 0) {
+        if (preparedKvPages_ != 0) {
             if ASCEND_IS_AIV {
                 if (aiCoreIdx < usedCoreNum) {
-                    vectorService.PrepareWorkspaceKv(pages, GetBlockIdx(), usedCoreNum * 2);
+                    vectorService.PrepareWorkspaceKv(preparedKvPages_, GetBlockIdx(), usedCoreNum * 2);
                 }
             }
             AscendC::SyncAll<false>();

@@ -747,10 +747,17 @@ def test_rope_graph_capture_replay(dtype, rope_dim, return_lse):
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3),
     reason="The packed INT8 KV workspace is used on A2/A3.",
 )
+@pytest.mark.parametrize(
+    "case",
+    (
+        RopeCase("tnd_prepared_kv", "TND", "PA_BSND", 64, 1, 512, (64, 64), (1024, 1024)),
+        RopeCase("tnd_prepared_kv_causal_first_row", "TND", "PA_BSND", 64, 1, 512, (512,), (512,)),
+    ),
+    ids=lambda case: case.name,
+)
 @pytest.mark.parametrize("rope_dim", (0, ROPE_DIM))
 @torch.inference_mode()
-def test_rope_prepared_kv_workspace_graph_replay(rope_dim):
-    case = RopeCase("tnd_prepared_kv", "TND", "PA_BSND", 64, 1, 512, (64, 64), (1024, 1024))
+def test_rope_prepared_kv_workspace_graph_replay(case, rope_dim):
     _check_rope_graph_capture_replay(case, torch.bfloat16, rope_dim, return_lse=True)
 
 
