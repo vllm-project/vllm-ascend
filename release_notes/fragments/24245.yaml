@@ -1,0 +1,8 @@
+pr: 24245
+entries:
+  - category: performance
+    text: >-
+      DeepSeek V4.1 decode can opt into fused DeepGEMM WoA/WoB projections on
+      32-Cube Ascend 950 workers with official MXFP8 weights. Set
+      `enable_deepgemm_wo_projection` to true in the decode worker's additional
+      configuration to use the supported 192- and 256-token graphs.
