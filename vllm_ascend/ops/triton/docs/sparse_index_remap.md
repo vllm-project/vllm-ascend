@@ -47,6 +47,24 @@
 
 ## Test Cases
 
+### Context chunk filtering
+
+`slice_sparse_indices(indices, starts, ends)` serves SFA's bounded prefill
+history loop. Each query has one INT32/INT64 TopK vector with unit innermost
+stride, shaped `[T, K]` or `[T, 1, K]`; row strides may include padding.
+The INT32 `starts` and `ends` vectors define `[start, end)` in global KV
+coordinates for each query. A row program retains indices in that interval,
+subtracts `start`, and compacts them in original selection order with a prefix
+sum. It returns a new tensor of the same shape/dtype with `-1` padding and
+INT32 counts `[T]`. Inputs are unchanged; empty intervals produce zero counts.
+
+This is a local range filter, so it does not apply DCP ownership again. Chunk
+boundaries and causal ends are runtime tensor values. Only K, row stride and
+the power-of-two tile width specialize; T controls the launch grid. The wrapper
+is used by the shared SFA backend, including packed caches. Integer output is
+checked exactly against a CPU filter in the single-card operator tests;
+multi-card CP tests additionally cover attention/LSE equivalence.
+
 The tests cover top-k2048, DCP8/16 with interleave768/1536, non-power-of-two DCP/interleave configurations, INT32/INT64 boundaries up to the dtype maximum, negative sentinels, partial-product carry boundaries and all-invalid rows. Graph replay alternates large, small, mixed-width tiles and invalid indices to exercise both arithmetic widths. Sort/chunk boundaries, partial tiles, strided tensors and arbitrary leading dimensions are checked against an independent CPU integer oracle. Direct remap calls exercise the operator even when Kimi's owner-local candidate output would skip it. As an index-only operator, the precision requirement is bit-exact (`rtol=0, atol=0`). Historical FP32-reference timing is not evidence for the corrected large-index implementation.
 
 ```bash
