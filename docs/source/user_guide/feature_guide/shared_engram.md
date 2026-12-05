@@ -1,7 +1,7 @@
 # Shared host-backed Engram
 
 This opt-in path lets independent DeepSeek V4.1 instances map the same
-read-only INT8 Engram tables on supported A3 systems. A separate owner loads
+read-only INT8 Engram tables on supported 910C systems. A separate owner loads
 the tables into MemFabric BM host DRAM. Consumers join the BM group and use
 the existing NPU gather/dequantization kernel; only selected BF16 results are
 materialized in HBM. This does not remove model collectives or KV transfer.
@@ -11,7 +11,7 @@ HBM and host-offload paths retain their normal behavior.
 
 ## Requirements
 
-- A3 devices with CANN Fabric-handle support and working cross-node host-memory
+- 910C devices with CANN Fabric-handle support and working cross-node host-memory
   imports. Same-supernode placement alone is not sufficient proof of support.
 - MemFabric BM with `create2`, dynamic membership and `gva_to_va` support.
   No custom VMM library or additional CMake target is required.
@@ -51,7 +51,7 @@ Another subsystem in that process must not initialize the BM singleton with a
 different store; MemFabric TransferEngine has a separate API.
 
 Consumers initialize the model's AICPU metadata scheduler before creating BM
-mappings. On the tested A3 stack, starting that scheduler after remote mappings
+mappings. On the tested 910C stack, starting that scheduler after remote mappings
 failed `halMemBindSibling` and stalled FULL decode graph capture. The deterministic
 startup warmup uses the existing metadata operator once per worker; it does not
 modify model weights, sampling state or the inference graph. Both Engram layer
@@ -61,7 +61,7 @@ Add these options to each server's otherwise unchanged launch:
 
 ```bash
 --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
---additional-config '{"shared_engram":{"backend":"a3","endpoint":"OWNER_ADDRESS:29500"}}'
+--additional-config '{"shared_engram":{"backend":"a3","endpoints":["OWNER_ADDRESS:29500"]}}'
 ```
 
 Merge this key into any existing additional configuration; do not replace
@@ -101,7 +101,7 @@ they are not endpoint-bootstrap measurements.
 
 CPU protocol and storage tests use fake BM allocation and real control sockets.
 They cover publication bounds, zero-consumer allocation requests, metadata-only
-views, live-view release rejection and retry after a failed leave. Real A3
+views, live-view release rejection and retry after a failed leave. Real 910C
 component tests exercised a persistent owner, two layers/four BM objects,
 two per-layer clients sharing one BM session, native gather/dequantization,
 graph replay and continued reads after one layer's client detached.
@@ -109,7 +109,7 @@ The tested deployment used a repaired 1.2.0 wheel with a single canonical
 native library set; native ELF code was unchanged. This packaging repair is
 not shipped by this PR, and deployment needs a correctly packaged MemFabric.
 
-A full-model GVA comparison ran on four A3 servers in one physical supernode,
+A full-model GVA comparison ran on four 910C servers in one physical supernode,
 with CANN 9.2, torch-npu 2.10 and 64 NPUs: three DP4/TP4 prefills and one
 DP8/TP2 decoder. Both native host offload and GVA completed 1440/1440 requests
 without errors. One owner held two checkpoint tables/four BM HOST objects;
@@ -142,7 +142,7 @@ allocation branch before the first client attaches. Active-graph owner failure
 and arbitrary BM teardown/reinitialization remain unvalidated.
 
 The component benchmark can be reproduced with the following two commands in
-separate terminals on a supported, correctly packaged A3 environment. Choose a
+separate terminals on a supported, correctly packaged 910C environment. Choose a
 local benchmark root, wait for `POOL_READY`, then start consumers:
 
 ```bash
@@ -162,9 +162,9 @@ The real model owner remains `python -m vllm_ascend.shared_engram` above.
 
 CPU protocol tests are in `tests/ut/models/test_engram_shared_pool.py`. They
 exercise real control sockets with a fake allocator; they do not establish
-hardware correctness. A3 validation has exercised remote native lookup,
+hardware correctness. 910C validation has exercised remote native lookup,
 independent detach/reattach, actual checkpoint rows, and embedding graph replay.
-The previous raw-VMM backend's full-model P/D was tested on four A3 nodes in one physical supernode, with
+The previous raw-VMM backend's full-model P/D was tested on four 910C nodes in one physical supernode, with
 CANN9.2 and torch-npu2.10. The pinned deployment used three DP4/TP4 prefills
 and one DP8/TP2 decoder, native INT8 lookup and the same KV connector for both
 placements. Both runs completed1440/1440 requests without errors. Physical
@@ -187,3 +187,37 @@ a stable speedup. The20–40K TTFT target of7s was missed by both baseline7.640s
 and shared8.238s. Full SLO acceptance and owner-failure validation remain open.
 The private request corpus is not distributed with this change; reproduce
 performance using a representative corpus and report workload differences.
+
+## Static multi-owner placement
+
+For tables too large for one owner, partition each table into fixed, nonempty
+ranges across an ordered list of 910C owners. All owners must use the same model,
+`--store-url`, `--generation`, `--shard-count`, and `--max-consumers`. Choose
+a new unique generation for each deployment. Start shard 0 first: it hosts the
+BM store. Wait for its `POOL_READY` before starting the other shards. For example:
+
+```bash
+python -m vllm_ascend.shared_engram --backend a3 --model /models/immutable-checkpoint \
+  --endpoint OWNER0:29500 --store-url tcp://OWNER0:29600 --device 0 \
+  --generation UNIQUE_DEPLOYMENT_ID --shard-count 2 --shard-index 0
+python -m vllm_ascend.shared_engram --backend a3 --model /models/immutable-checkpoint \
+  --endpoint OWNER1:29500 --store-url tcp://OWNER0:29600 --device 0 \
+  --generation UNIQUE_DEPLOYMENT_ID --shard-count 2 --shard-index 1
+```
+
+After both report `POOL_READY`, configure consumers with
+`{"shared_engram":{"backend":"a3","endpoints":["OWNER0:29500","OWNER1:29500"]}}`
+in `--additional-config` alongside the Engram options above. Endpoint order
+must match shard indices. The consumer validates all owners before importing
+mappings. Every table needs at least one 4,194,304-row chunk per owner. Each
+owner packs its table ranges into one BM object, and model layers share the
+consumer mapping. Each tensor begins on a GiB boundary so lookup chunks stay
+within one mapped slab. This padding and BM allocation rounding increase the
+physical memory required.
+
+Stop all consumers first, then nonzero owners, and finally shard 0. A missing or
+failed owner makes the group unavailable; restart the complete group with a new
+generation. These static shards do not provide failover.
+
+For a single owner, pass a one-element `endpoints` list. The legacy
+`endpoint` string form is still accepted.
