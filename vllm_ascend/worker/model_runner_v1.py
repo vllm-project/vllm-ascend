@@ -120,6 +120,7 @@ from vllm.v1.worker.utils import (
 )
 
 # yapf: enable
+from vllm_ascend import envs as ascend_envs
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.attention_c8_mxfp import (
     AscendC8MXFPAttentionBackendImpl,
@@ -284,6 +285,7 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendSlidingWindowMLASpec,
     get_kv_cache_compression_ratio,
     get_storage_block_size,
+    is_kimi_k31_model_config,
     requires_padded_page_layout,
     supports_component_major_mla_pd,
 )
@@ -5728,7 +5730,9 @@ class NPUModelRunner(GPUModelRunner):
                             current_kv_cache_spec.num_kv_heads,
                             current_kv_cache_spec.scale_dim,
                         )
-                        if current_kv_cache_spec.cache_sparse_li_c4:
+                        if current_kv_cache_spec.cache_sparse_li_c4 or (
+                            current_kv_cache_spec.scale_dtype == torch.float8_e8m0fnu
+                        ):
                             indexer_scale_cache_shape = (
                                 *indexer_scale_cache_shape[:-1],
                                 current_kv_cache_spec.scale_dim // 2,
@@ -6521,6 +6525,13 @@ class NPUModelRunner(GPUModelRunner):
                 cache_sparse_li_c8 = self.ascend_config.is_sparse_li_c8_layer(layer_name)
                 cache_sparse_li_c4 = self.ascend_config.is_sparse_li_c4_layer(layer_name)
                 head_dim = self.model_config.hf_text_config.index_head_dim
+                li_mxfp8 = (
+                    cache_sparse_li_c8
+                    and not cache_sparse_li_c4
+                    and self.c8_k_cache_dtype == torch.float8_e4m3fn
+                    and is_kimi_k31_model_config(self.model_config)
+                    and ascend_envs.VLLM_ASCEND_KIMI_K31_LI_MXFP8
+                )
                 kv_cache_spec[layer_name] = AscendSFAIndexerCacheSpec(
                     block_size=self.block_size,
                     num_kv_heads=1,
@@ -6533,8 +6544,8 @@ class NPUModelRunner(GPUModelRunner):
                         if (cache_sparse_li_c8 or cache_sparse_li_c4)
                         else "auto"
                     ),
-                    scale_dim=head_dim // 32 if cache_sparse_li_c4 else 1 if cache_sparse_li_c8 else 0,
-                    scale_dtype=torch.float8_e8m0fnu if cache_sparse_li_c4
+                    scale_dim=head_dim // 32 if (li_mxfp8 or cache_sparse_li_c4) else 1 if cache_sparse_li_c8 else 0,
+                    scale_dtype=torch.float8_e8m0fnu if (cache_sparse_li_c4 or li_mxfp8)
                     else self.c8_k_scale_cache_dtype if cache_sparse_li_c8 else torch.int8,
                     cache_sparse_li_c4=cache_sparse_li_c4,
                     cache_sparse_li_c8=cache_sparse_li_c8,

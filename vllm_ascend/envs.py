@@ -85,6 +85,22 @@ env_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ASCEND_KIMI_K3_ATTNRES_FUSED_ENABLED": lambda: _strict_binary_env(
         "VLLM_ASCEND_KIMI_K3_ATTNRES_FUSED_ENABLED", "1"
     ),
+    # Route Kimi K3.1's non-quantized Lightning Indexer through the
+    # cann_ops_transformer.lightning_indexer operator instead of the repository's
+    # _C_ascend.npu_lightning_indexer_v2. Supports eager prefill and sharded DCP decode.
+    # Default: 0 (keep the repository operator). Valid values: 0 or 1. Not sensitive.
+    "VLLM_ASCEND_KIMI_K31_DSL_INDEXER": lambda: _strict_binary_env(
+        "VLLM_ASCEND_KIMI_K31_DSL_INDEXER"
+    ),
+    # Quantize Kimi K3.1's FP8 Lightning Indexer as MXFP8 (E4M3 data, one E8M0
+    # scale per 32 elements) and run it through cann_ops_transformer's
+    # quant_lightning_indexer (quant_mode=3). Requires indexer_kv_dtype=fp8 and
+    # VLLM_ASCEND_KIMI_K31_DSL_INDEXER=1. The caller must use a CANN build
+    # that supports this quantized ABI for the selected DCP/P-D configuration.
+    # Default: 0. Valid values: 0 or 1. Not sensitive.
+    "VLLM_ASCEND_KIMI_K31_LI_MXFP8": lambda: _strict_binary_env(
+        "VLLM_ASCEND_KIMI_K31_LI_MXFP8"
+    ),
     # Lay the sparse MLA K and RoPE planes out per layer instead of per page.
     # Dense PA_BSND views let the DSL SFA operator serve DCP runs without a
     # repacking copy. Default: 0 (keep the per-page fused layout).
