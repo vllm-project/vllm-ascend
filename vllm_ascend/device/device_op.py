@@ -205,13 +205,17 @@ class BaseDeviceAdaptor:
 
     @staticmethod
     def rms_norm_cast(x, weight, epsilon):
-        """Return fused rounded/FP32 outputs, or None for the normal RMSNorm path."""
+        """Return fused rounded/FP32 outputs, or None for the normal RMSNorm path.
+
+        The dtype-aware policy in ``vllm_ascend.ops.rms_norm`` keeps FP16/BF16
+        on the upstream fused operator unless the caller explicitly opts into
+        the custom path with ``VLLM_ASCEND_RMSNORM_PATH=custom``.
+        """
+        from vllm_ascend.ops.rms_norm import rms_norm_cast_pair
         from vllm_ascend.utils import enable_custom_op
 
         if get_current_hardware_profile().supports(HardwareCapability.RMS_NORM_CAST) and enable_custom_op():
-            op = getattr(torch.ops._C_ascend, "npu_rms_norm_cast", None)
-            if op is not None:
-                return op(x, weight, epsilon)
+            return rms_norm_cast_pair(x, weight, epsilon)
         return None
 
     @staticmethod
