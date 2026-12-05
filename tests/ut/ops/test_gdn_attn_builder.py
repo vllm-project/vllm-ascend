@@ -30,6 +30,7 @@ from vllm_ascend.attention.gdn_attn_builder import (
     AscendGDNHostMetadataBackend,
     AscendGDNHostMetadataBuilder,
 )
+from vllm_ascend.attention.gdn_recoverssm_metadata import AscendGDNRecoverSSMMetadataBuilder
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -545,7 +546,7 @@ def test_gdn_block_table_reuse_requires_non_pcp_builder(builder_cls, pcp_size):
 
 @pytest.mark.parametrize("builder_cls", [AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder])
 @pytest.mark.parametrize("full_graph", [False, True])
-def test_zero_draft_static_decode_uses_non_spec_route(builder_cls, full_graph):
+def test_zero_draft_static_decode_preserves_spec_accepted_offset(builder_cls, full_graph):
     config = _make_vllm_config(
         num_speculative_tokens=3,
         cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY if full_graph else CUDAGraphMode.NONE,
@@ -554,10 +555,15 @@ def test_zero_draft_static_decode_uses_non_spec_route(builder_cls, full_graph):
     builder = builder_cls(spec, ["layer0"], config, torch.device("cpu"))
     common = create_common_attn_metadata(BatchSpec([24, 48], [1, 1]), 16, torch.device("cpu"))
     common.block_table_tensor = torch.arange(8, dtype=torch.int32).view(2, 4) + 100
-    metadata = builder.build(0, common, torch.tensor([3, 2], dtype=torch.int32), torch.zeros(2, dtype=torch.int32))
-    assert metadata.num_spec_decodes == 0
-    assert metadata.spec_decode_metadata is None
-    assert metadata.non_spec_decode_metadata is not None
+    accepted = torch.tensor([3, 2], dtype=torch.int32)
+    metadata = builder.build(0, common, accepted, torch.zeros(2, dtype=torch.int32))
+    assert metadata.num_spec_decodes == 2
+    assert metadata.num_decodes == 0
+    assert metadata.non_spec_decode_metadata is None
+    assert metadata.spec_decode_metadata is not None
+    assert metadata.spec_decode_metadata.use_upstream_recurrent is True
+    assert metadata.spec_decode_metadata.use_upstream_conv is False
+    assert metadata.num_accepted_tokens[:2].tolist() == [3, 2]
 
 
 def test_mixed_prefill_sentinels_do_not_cancel_live_drafts():
@@ -1590,6 +1596,7 @@ def test_spec_rows_preserve_previous_accepted_state(builder_cls, graph_mode, cac
     "query_lens,draft_counts,expected_mask",
     [
         ([1, 4, 0], [0, 3, -1], [True, True, False]),
+        ([2, 4, 0], [1, 3, -1], [True, True, False]),
         ([1, 1], [0, 0], [True, True]),
     ],
 )
@@ -1623,6 +1630,104 @@ def test_static_trimmed_drafts_preserve_accepted_state(
         metadata.num_accepted_tokens[: metadata.num_spec_decodes].tolist()
         == accepted[torch.tensor(expected_mask)].tolist()
     )
+    assert metadata.spec_decode_metadata is not None
+    assert metadata.spec_decode_metadata.use_upstream_recurrent is True
+    assert metadata.spec_decode_metadata.use_upstream_conv is False
+    assert metadata.spec_decode_metadata.actual_seq_lengths is None
+
+
+@pytest.mark.parametrize("builder_cls", [AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder])
+@pytest.mark.parametrize("cache_mode", ["none", "align"])
+def test_one_token_static_graph_capture_matches_runtime_zero_draft_replay(builder_cls, cache_mode):
+    builder = _make_builder(
+        device=torch.device("cpu"),
+        num_heads=32,
+        num_speculative_tokens=3,
+        num_speculative_blocks=3 if cache_mode == "align" else 0,
+        mamba_cache_mode=cache_mode,
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+        builder_cls=builder_cls,
+    )
+    capture_common = create_common_attn_metadata(BatchSpec([64, 64], [1, 1]), 16, torch.device("cpu"))
+    capture_common.block_table_tensor = torch.arange(16, dtype=torch.int32).view(2, 8) + 10
+    cap_meta = builder.build_for_cudagraph_capture(capture_common)
+
+    assert cap_meta.num_spec_decodes == 2
+    assert cap_meta.num_decodes == 0
+    assert cap_meta.non_spec_decode_metadata is None
+    assert cap_meta.spec_decode_metadata is not None
+    assert cap_meta.spec_decode_metadata.use_upstream_recurrent is True
+    assert cap_meta.spec_decode_metadata.use_upstream_conv is False
+    cap_state_ptr = cap_meta.spec_state_indices_tensor.data_ptr()
+    cap_qsl_ptr = cap_meta.spec_query_start_loc.data_ptr()
+    cap_acc_ptr = cap_meta.num_accepted_tokens.data_ptr()
+
+    # Runtime 1-request 0-draft batch padded into the captured 2-request 1-token graph.
+    runtime_common = create_common_attn_metadata(BatchSpec([64, 0], [1, 1]), 16, torch.device("cpu"))
+    runtime_common.block_table_tensor = torch.arange(16, dtype=torch.int32).view(2, 8) + 50
+    run_meta = builder.build(
+        0,
+        runtime_common,
+        num_accepted_tokens=torch.tensor([3, 1], dtype=torch.int32),
+        num_decode_draft_tokens_cpu=torch.tensor([0, -1], dtype=torch.int32),
+        num_actual_reqs=1,
+    )
+
+    assert run_meta.num_spec_decodes == 1
+    assert run_meta.num_decodes == 0
+    assert run_meta.non_spec_decode_metadata is None
+    assert run_meta.spec_decode_metadata is not None
+    assert run_meta.spec_decode_metadata.use_upstream_recurrent is True
+    assert run_meta.spec_decode_metadata.use_upstream_conv is False
+    assert run_meta.spec_state_indices_tensor.data_ptr() == cap_state_ptr
+    assert run_meta.spec_query_start_loc.data_ptr() == cap_qsl_ptr
+    assert run_meta.num_accepted_tokens.data_ptr() == cap_acc_ptr
+    expected_row0 = [53, 54, 55, 56] if cache_mode == "align" else [50, 51, 52, 53]
+    assert run_meta.spec_state_indices_tensor.tolist() == [expected_row0, [NULL_BLOCK_ID] * 4]
+    assert run_meta.spec_query_start_loc.tolist() == [0, 1, 1]
+    assert run_meta.num_accepted_tokens.tolist() == [3, 1]
+
+
+def test_builder310_one_token_static_capture_retains_non_spec_route():
+    builder = _make_builder(
+        device=torch.device("cpu"),
+        num_heads=32,
+        num_speculative_tokens=3,
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+        builder_cls=GDNAttentionMetadataBuilder310,
+    )
+    common = create_common_attn_metadata(BatchSpec([64, 64], [1, 1]), 16, torch.device("cpu"))
+    common.block_table_tensor = torch.arange(16, dtype=torch.int32).view(2, 8) + 10
+    cap_meta = builder.build_for_cudagraph_capture(common)
+
+    assert cap_meta.num_spec_decodes == 0
+    assert cap_meta.num_decodes == 2
+    assert cap_meta.spec_decode_metadata is None
+    assert cap_meta.non_spec_state_indices_tensor.tolist() == [10, 18]
+
+
+def test_recoverssm_short_spec_keeps_native_conv():
+    builder = _make_builder(
+        device=torch.device("cpu"),
+        num_heads=32,
+        num_speculative_tokens=3,
+        cudagraph_mode=CUDAGraphMode.NONE,
+        builder_cls=AscendGDNRecoverSSMMetadataBuilder,
+    )
+    builder._context = sentinel.recoverssm_context
+    common = create_common_attn_metadata(BatchSpec([64, 64], [1, 4]), 16, torch.device("cpu"))
+    common.block_table_tensor = torch.arange(16, dtype=torch.int32).view(2, 8) + 10
+    meta = builder.build(
+        0,
+        common,
+        num_accepted_tokens=torch.tensor([4, 2], dtype=torch.int32),
+        num_decode_draft_tokens_cpu=torch.tensor([0, 3], dtype=torch.int32),
+        num_actual_reqs=2,
+    )
+
+    assert meta.num_spec_decodes == 2
+    assert meta.spec_decode_metadata is not None
+    assert meta.spec_decode_metadata.use_upstream_conv is False
 
 
 @pytest.mark.parametrize("builder_cls", [AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder])
@@ -1765,7 +1870,7 @@ def test_adaptive_mixed_batch_rejects_cpu_fused_layout():
 
 @pytest.mark.parametrize("builder_cls", [AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder])
 @pytest.mark.parametrize("query_len", [1, 4])
-def test_static_capture_keeps_native_recurrent_route(builder_cls, query_len):
+def test_static_capture_recurrent_route_by_query_len(builder_cls, query_len):
     builder = _make_builder(
         device=torch.device("cpu"),
         num_heads=32,
@@ -1775,13 +1880,15 @@ def test_static_capture_keeps_native_recurrent_route(builder_cls, query_len):
     )
     common = create_common_attn_metadata(BatchSpec([64, 64], [query_len, query_len]), 16, torch.device("cpu"))
     metadata = builder.build_for_cudagraph_capture(common)
+    assert metadata.num_spec_decodes == 2
+    assert metadata.num_decodes == 0
+    assert metadata.spec_decode_metadata is not None
+    assert not metadata.spec_decode_metadata.use_upstream_conv
     if query_len == 1:
-        assert metadata.num_spec_decodes == 0
-        assert metadata.num_decodes == 2
-        assert metadata.spec_decode_metadata is None
+        # 1-token capture under spec decode must match runtime 0-draft replay
+        # and use upstream strided recurrence so accepted_prev > 1 is supported.
+        assert metadata.spec_decode_metadata.use_upstream_recurrent is True
     else:
-        assert metadata.num_spec_decodes == 2
-        assert metadata.num_decodes == 0
         assert not metadata.spec_decode_metadata.use_upstream_recurrent
 
 

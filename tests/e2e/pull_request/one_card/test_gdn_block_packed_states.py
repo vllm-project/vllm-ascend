@@ -1,14 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 """Compare GDN updates on dense and block-interleaved mutable states."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 import torch_npu  # noqa: F401
 from fla_npu.ops.ascendc import causal_conv1d_fn, causal_conv1d_update
 from fla_npu.ops.ascendc import recurrent_gated_delta_rule as native_recurrent_gated_delta_rule
+from vllm.config.compilation import CUDAGraphMode
 from vllm.third_party.flash_linear_attention.ops.fused_recurrent import fused_recurrent_gated_delta_rule
+from vllm.v1.kv_cache_interface import MambaSpec
 
-from vllm_ascend.attention.gdn_attn_builder import _build_actual_seq_lengths
+from vllm_ascend.attention.gdn_attn_builder import (
+    AscendGDNAttentionMetadataBuilder,
+    _build_actual_seq_lengths,
+)
+from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.models.qwen4_exp.cache_config import make_slab_view
 from vllm_ascend.ops.triton.mamba.causal_conv1d import causal_conv1d_update_varlen
 from vllm_ascend.ops.triton.mamba.state_index import gather_ssm_states, scatter_ssm_states_
@@ -395,3 +403,220 @@ def test_adaptive_recurrent_reads_full_state_row_after_nine_drafts():
     torch.testing.assert_close(state[1], torch.full_like(state[1], 10), rtol=0, atol=0)
     torch.testing.assert_close(state[11], torch.full_like(state[11], 20), rtol=0, atol=0)
     assert torch.count_nonzero(state[0]) == 0
+
+
+def _make_non_adaptive_gdn_builder(device: torch.device, num_spec: int = 3) -> AscendGDNAttentionMetadataBuilder:
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            dtype=torch.bfloat16,
+            max_model_len=1024,
+            uses_mrope=False,
+            hf_text_config=SimpleNamespace(model_type="qwen3_next"),
+            get_head_size=lambda: 128,
+            get_num_kv_heads=lambda _: 4,
+            get_num_attention_heads=lambda _: 12,
+        ),
+        cache_config=SimpleNamespace(block_size=16, mamba_cache_mode="none", enable_prefix_caching=False),
+        scheduler_config=SimpleNamespace(max_num_seqs=8, max_num_batched_tokens=128),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=1,
+            decode_context_parallel_size=1,
+            prefill_context_parallel_size=1,
+            cp_kv_cache_interleave_size=1,
+            pipeline_parallel_size=1,
+            data_parallel_size=1,
+        ),
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+            cudagraph_capture_sizes=[1, 2, 4, 8],
+            max_cudagraph_capture_size=8,
+            max_capture_size=8,
+        ),
+        speculative_config=SimpleNamespace(
+            num_speculative_tokens=num_spec,
+            enable_adaptive_verification=False,
+            max_num_new_slots_for_drafting=0,
+            parallel_drafting=False,
+            draft_tensor_parallel_size=1,
+            use_eagle_block_drop=lambda: False,
+            method="mtp",
+        ),
+        num_speculative_tokens=num_spec,
+        additional_config={},
+    )
+    spec = MambaSpec(block_size=16, shapes=((1,), (1,)), dtypes=(torch.float32,), mamba_cache_mode="none")
+    return AscendGDNAttentionMetadataBuilder(spec, ["layer0"], config, device)
+
+
+def _make_gdn_common_metadata(
+    seq_lens: list[int],
+    query_lens: list[int],
+    block_table: torch.Tensor,
+    device: torch.device,
+) -> AscendCommonAttentionMetadata:
+    q_lens = torch.tensor(query_lens, dtype=torch.int32)
+    qsl_cpu = torch.zeros(len(query_lens) + 1, dtype=torch.int32)
+    qsl_cpu[1:] = q_lens.cumsum(0)
+    seq_cpu = torch.tensor(seq_lens, dtype=torch.int32)
+    computed = seq_cpu - q_lens
+    total = sum(query_lens)
+    return AscendCommonAttentionMetadata(
+        query_start_loc=qsl_cpu.to(device),
+        query_start_loc_cpu=qsl_cpu,
+        seq_lens=seq_cpu.to(device),
+        _seq_lens_cpu=seq_cpu,
+        seq_lens_cpu=seq_cpu,
+        seq_lens_cpu_upper_bound=seq_cpu,
+        _num_computed_tokens_cpu=computed,
+        num_computed_tokens_cpu=computed,
+        num_reqs=len(seq_lens),
+        num_actual_tokens=total,
+        max_query_len=max(query_lens),
+        max_seq_len=max(seq_lens),
+        block_table_tensor=block_table,
+        slot_mapping=torch.arange(total, dtype=torch.int64, device=device),
+        causal=True,
+        is_prefilling=torch.zeros(len(query_lens), dtype=torch.bool),
+    )
+
+
+def test_non_adaptive_short_spec_and_one_token_graph_replay(states):
+    """Non-adaptive short spec rows and 1-token graph replay honor accepted_prev > query_len."""
+    _, conv, ssm, dense_conv, dense_ssm = states
+    device = ssm.device
+    builder = _make_non_adaptive_gdn_builder(device, num_spec=3)
+    weight = torch.randn((4, 2560), dtype=conv.dtype, device=device) * 0.01
+    table = torch.tensor([[1, 2, 3, 4], [5, 6, 7, 8]], dtype=torch.int32, device=device)
+
+    for lengths, drafts, accepted in (([4, 4], [3, 3], [1, 1]), ([1, 4], [0, 3], [4, 2]), ([2, 4], [1, 3], [1, 4])):
+        total = sum(lengths)
+        common = _make_gdn_common_metadata([32, 32], lengths, table, device)
+        meta = builder.build(
+            0,
+            common,
+            num_accepted_tokens=torch.tensor(accepted, dtype=torch.int32, device=device),
+            num_decode_draft_tokens_cpu=torch.tensor(drafts, dtype=torch.int32),
+            num_actual_reqs=2,
+        )
+        expect_strided = total < 2 * 4
+        assert meta.spec_decode_metadata.use_upstream_recurrent is expect_strided
+        assert meta.spec_decode_metadata.use_upstream_conv is False
+        conv_meta = meta.spec_decode_metadata.spec_causal_conv1d
+        x = torch.randn((total, 2560), dtype=conv.dtype, device=device)
+        actual_conv = causal_conv1d_update(
+            x.clone(),
+            conv,
+            weight,
+            conv_state_indices=conv_meta.cache_indices[:, 0].contiguous(),
+            num_accepted_tokens=conv_meta.num_accepted_tokens,
+            query_start_loc=conv_meta.query_start_loc,
+            max_query_len=4,
+            null_block_id=0,
+            activation="silu",
+            out=torch.empty_like(x),
+        )
+        ref_conv = []
+        for row, length in enumerate(lengths):
+            seg = x[sum(lengths[:row]) : sum(lengths[: row + 1])].clone()
+            ref_conv.append(
+                causal_conv1d_update(
+                    seg,
+                    dense_conv,
+                    weight,
+                    conv_state_indices=table[row : row + 1, 0].contiguous(),
+                    num_accepted_tokens=torch.tensor([accepted[row]], dtype=torch.int32, device=device),
+                    query_start_loc=torch.tensor([0, length], dtype=torch.int32, device=device),
+                    max_query_len=4,
+                    null_block_id=0,
+                    activation="silu",
+                    out=torch.empty_like(seg),
+                )
+            )
+        torch.testing.assert_close(actual_conv, torch.cat(ref_conv), rtol=1e-3, atol=1e-3)
+        q = torch.nn.functional.normalize(torch.randn((1, total, 4, 128), device=device), dim=-1).bfloat16()
+        k = torch.nn.functional.normalize(torch.randn((1, total, 4, 128), device=device), dim=-1).bfloat16()
+        v = torch.randn((1, total, 12, 128), dtype=torch.bfloat16, device=device)
+        g = -torch.rand((1, total, 12), device=device)
+        beta = torch.rand((1, total, 12), dtype=torch.bfloat16, device=device)
+        expected = _reference_gdn_recurrent(q, k, v, g, beta, dense_ssm, table, lengths, accepted)
+        if expect_strided:
+            actual, _ = fused_recurrent_gated_delta_rule(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                initial_state=ssm,
+                cu_seqlens=conv_meta.query_start_loc,
+                ssm_state_indices=meta.spec_state_indices_tensor,
+                num_accepted_tokens=conv_meta.num_accepted_tokens,
+            )
+        else:
+            actual = native_recurrent_gated_delta_rule(
+                q[0],
+                k[0],
+                v[0],
+                ssm,
+                g=g[0],
+                beta=beta[0],
+                scale=128**-0.5,
+                actual_seq_lengths=meta.spec_decode_metadata.actual_seq_lengths,
+                ssm_state_indices=meta.spec_state_indices_tensor.flatten(),
+                num_accepted_tokens=conv_meta.num_accepted_tokens,
+            ).unsqueeze(0)
+        torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-3)
+        torch.testing.assert_close(ssm, dense_ssm, rtol=1e-3, atol=1e-3)
+
+    # Capture 2-row 1-token decode graph and replay with 1 live 0-draft row (accepted=4) + 1 padded row.
+    cap_meta = builder.build_for_cudagraph_capture(_make_gdn_common_metadata([32, 32], [1, 1], table, device))
+    assert cap_meta.spec_decode_metadata.use_upstream_recurrent is True
+    q_buf = torch.nn.functional.normalize(torch.randn((1, 2, 4, 128), device=device), dim=-1).bfloat16()
+    k_buf = torch.nn.functional.normalize(torch.randn((1, 2, 4, 128), device=device), dim=-1).bfloat16()
+    v_buf = torch.randn((1, 2, 12, 128), dtype=torch.bfloat16, device=device)
+    g_buf = -torch.rand((1, 2, 12), device=device)
+    beta_buf = torch.rand((1, 2, 12), dtype=torch.bfloat16, device=device)
+    before = dense_ssm.clone()
+    ssm.copy_(before)
+    fused_recurrent_gated_delta_rule(
+        q_buf,
+        k_buf,
+        v_buf,
+        g_buf,
+        beta_buf,
+        initial_state=ssm,
+        cu_seqlens=cap_meta.spec_query_start_loc,
+        ssm_state_indices=cap_meta.spec_state_indices_tensor,
+        num_accepted_tokens=cap_meta.num_accepted_tokens,
+    )
+    torch.npu.synchronize()
+    ssm.copy_(before)
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        graph_out, _ = fused_recurrent_gated_delta_rule(
+            q_buf,
+            k_buf,
+            v_buf,
+            g_buf,
+            beta_buf,
+            initial_state=ssm,
+            cu_seqlens=cap_meta.spec_query_start_loc,
+            ssm_state_indices=cap_meta.spec_state_indices_tensor,
+            num_accepted_tokens=cap_meta.num_accepted_tokens,
+        )
+    ssm.copy_(before)
+    ssm[0].zero_()
+    builder.build(
+        0,
+        _make_gdn_common_metadata([32, 0], [1, 1], table, device),
+        num_accepted_tokens=torch.tensor([4, 1], dtype=torch.int32, device=device),
+        num_decode_draft_tokens_cpu=torch.tensor([0, -1], dtype=torch.int32),
+        num_actual_reqs=1,
+    )
+    graph.replay()
+    torch.npu.synchronize()
+    expected_1 = _reference_gdn_recurrent(
+        q_buf[:, :1], k_buf[:, :1], v_buf[:, :1], g_buf[:, :1], beta_buf[:, :1], dense_ssm, table[:1], [1], [4]
+    )
+    torch.testing.assert_close(graph_out[:, :1], expected_1, rtol=1e-2, atol=1e-3)
+    torch.testing.assert_close(ssm[1], dense_ssm[1], rtol=1e-3, atol=1e-3)
+    assert torch.count_nonzero(ssm[0]) == 0
