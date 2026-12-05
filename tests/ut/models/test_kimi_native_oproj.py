@@ -35,7 +35,6 @@ def test_kimi_projection_dispatch(monkeypatch, localtp, prefills, decodes, full_
     monkeypatch.setattr(kimi_k3, "get_forward_context", lambda: context)
     graph_config = SimpleNamespace(cudagraph_mode=kimi_k3.CUDAGraphMode.FULL_DECODE_ONLY)
     monkeypatch.setattr(kimi_k3, "get_current_vllm_config", lambda: SimpleNamespace(compilation_config=graph_config))
-    monkeypatch.setattr(kimi_k3, "is_rl_weight_update_enabled", lambda config: False)
     all_reduce = Mock(side_effect=AssertionError("Python must not perform the setup collective"))
     monkeypatch.setattr(linear_op.dist, "all_reduce", all_reduce)
 
@@ -46,7 +45,6 @@ def test_kimi_projection_dispatch(monkeypatch, localtp, prefills, decodes, full_
         out,
         localtp=localtp,
         group_size=4,
-        vllm_config=SimpleNamespace(model_config=SimpleNamespace(enable_sleep_mode=False)),
     )
 
     if expected == "native":
@@ -62,18 +60,6 @@ def test_kimi_projection_dispatch(monkeypatch, localtp, prefills, decodes, full_
         native.assert_called_once_with(weight, "hccl-name")
         cann.assert_not_called()
     all_reduce.assert_not_called()
-
-
-@pytest.mark.parametrize("sleep_mode,weight_update", [(True, False), (False, True)])
-def test_kimi_native_skips_unsupported_weight_lifecycles(monkeypatch, sleep_mode, weight_update):
-    native = Mock()
-    monkeypatch.setattr(torch.ops._C_ascend, "kimi_mm_reducescatter", native, raising=False)
-    monkeypatch.setattr(kimi_k3, "is_forward_context_available", lambda: False)
-    monkeypatch.setattr(kimi_k3, "is_rl_weight_update_enabled", lambda config: weight_update)
-    config = SimpleNamespace(model_config=SimpleNamespace(enable_sleep_mode=sleep_mode))
-
-    assert kimi_k3._kimi_o_proj(None, "hccl", None, None, localtp=False, group_size=8, vllm_config=config) is None
-    native.assert_not_called()
 
 
 def layer():
@@ -113,11 +99,9 @@ def test_kimi_o_proj_binds_only_one_hccl_group(monkeypatch, a5, localtp, unquant
     decoder = SimpleNamespace(
         self_attn=SimpleNamespace(o_proj=projection), use_sequence_parallel=True, use_attn_residuals=True
     )
-    config = SimpleNamespace(model_config=SimpleNamespace(enable_sleep_mode=False))
-
     route = Mock(return_value=None)
     monkeypatch.setattr(kimi_k3, "_kimi_o_proj", route)
-    o_proj_owns_sp_rs = kimi_k3.AscendKimiDecoderLayer._configure_o_proj(decoder, config)
+    o_proj_owns_sp_rs = kimi_k3.AscendKimiDecoderLayer._configure_o_proj(decoder)
 
     enabled = a5 and unquantized
     assert o_proj_owns_sp_rs == (enabled and not localtp)
@@ -133,7 +117,7 @@ def test_kimi_o_proj_binds_only_one_hccl_group(monkeypatch, a5, localtp, unquant
         assert projection.custom_op.output_sp_shard is not localtp
         x = torch.empty(16, 256)
         assert projection.custom_op.project(x, None) is None
-        route.assert_called_once_with(projection, "hccl", x, None, localtp=localtp, group_size=4, vllm_config=config)
+        route.assert_called_once_with(projection, "hccl", x, None, localtp=localtp, group_size=4)
         backend.get_hccl_comm_name.assert_called_once_with(2)
         (get_otp if localtp else get_tp).assert_called_once()
         (get_tp if localtp else get_otp).assert_not_called()
@@ -205,15 +189,15 @@ def test_sp_returns_its_token_shard(monkeypatch, native, into):
     torch.testing.assert_close(result, shard)
 
 
-def test_sp_prefill_uses_cann_with_token_padding(monkeypatch):
+@pytest.mark.parametrize("group_size,padded_tokens", [(3, 12), (8, 16)])
+def test_sp_prefill_uses_cann_with_token_padding(monkeypatch, group_size, padded_tokens):
     projection = layer()
     projection.weight = torch.zeros(7168, 1536, dtype=torch.bfloat16)
-    group = SimpleNamespace(world_size=8, rank_in_group=0)
-    config = SimpleNamespace(model_config=SimpleNamespace(enable_sleep_mode=False))
-    project = partial(kimi_k3._kimi_o_proj, projection, "hccl", localtp=False, group_size=8, vllm_config=config)
+    group = SimpleNamespace(world_size=group_size, rank_in_group=0)
+    project = partial(kimi_k3._kimi_o_proj, projection, "hccl", localtp=False, group_size=group_size)
     op = kimi_k3._KimiOProj(projection, group, project, exchange_input=False, output_sp_shard=True)
     x = torch.empty(10, 1536, dtype=torch.bfloat16)
-    out = torch.empty(2, 7168)
+    out = torch.empty(padded_tokens // group_size, 7168)
     prefill = Mock(return_value=(out, None))
     monkeypatch.setattr(kimi_k3.torch_npu, "npu_quant_mm_reduce_scatter", prefill, raising=False)
     metadata = SimpleNamespace(num_prefills=1, num_decodes=0)
@@ -222,23 +206,11 @@ def test_sp_prefill_uses_cann_with_token_padding(monkeypatch):
 
     assert op.apply_impl(x)[0] is out
     args, kwargs = prefill.call_args
-    assert args[0].shape == (16, 1536)
+    assert args[0].shape == (padded_tokens, 1536)
     assert torch.count_nonzero(args[0][10:]) == 0
-    assert args[2:] == ("hccl", 8)
+    assert args[2:] == ("hccl", group_size)
     assert kwargs == {"reduce_op": "sum", "comm_mode": "ai_cpu"}
     projection.quant_method.apply.assert_not_called()
-
-
-@pytest.mark.parametrize("tp_size,internal_format", [(3, False), (8, True)])
-def test_kimi_cann_prefill_rejects_unsupported_group_or_weight_format(monkeypatch, tp_size, internal_format):
-    prefill = Mock()
-    monkeypatch.setattr(kimi_k3.torch_npu, "npu_quant_mm_reduce_scatter", prefill, raising=False)
-    monkeypatch.setattr(kimi_k3, "is_internal_npu_format", lambda weight: internal_format)
-    weight = torch.empty(128, 256, dtype=torch.bfloat16)
-    activation = torch.empty(8, 256, dtype=torch.bfloat16)
-
-    assert kimi_k3._kimi_cann_prefill(weight, "hccl", activation, None, tp_size) is None
-    prefill.assert_not_called()
 
 
 def _sfa_layer():
