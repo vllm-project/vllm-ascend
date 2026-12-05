@@ -169,7 +169,8 @@ def test_qwen3_qk_fusion_requires_supported_environment(monkeypatch, reason):
             fusion, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType._310P)
         )
 
-    assert _prepare_and_run(*_inputs(), 128) is None
+    qkv, positions, q_norm, k_norm, rope, q_size, kv_size = _inputs()
+    assert _prepare_and_run(qkv, positions, q_norm, k_norm, rope, q_size, kv_size, 128) is None
     kernel.assert_not_called()
 
 

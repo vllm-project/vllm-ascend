@@ -29,16 +29,17 @@ def test_qwen3_loader_finalization_refreshes_fusion_state():
 
     hook_name = "_prepare_qknorm_rope_after_loading"
     source = ast.parse(PATCH_PATH.read_text(encoding="utf-8"))
-    hook_code = [
+    hook_code: list[ast.stmt] = [
         node
         for node in source.body
         if (isinstance(node, ast.FunctionDef) and node.name == hook_name)
         or (isinstance(node, ast.Assign) and isinstance(node.value, ast.Name) and node.value.id == hook_name)
     ]
+    prepare_mock = Mock(side_effect=prepare)
     namespace = {
         "Qwen3Attention": DenseAttention,
         "Qwen3MoeAttention": MoeAttention,
-        "prepare_qknorm_rope_fusion": Mock(side_effect=prepare),
+        "prepare_qknorm_rope_fusion": prepare_mock,
     }
     exec(compile(ast.Module(body=hook_code, type_ignores=[]), str(PATCH_PATH), "exec"), namespace)
 
@@ -56,7 +57,7 @@ def test_qwen3_loader_finalization_refreshes_fusion_state():
     for attention in model[:2]:
         assert attention._qknorm_rope_fusion_state is None
     assert not hasattr(model[2], "_qknorm_rope_fusion_state")
-    assert namespace["prepare_qknorm_rope_fusion"].call_count == 4
+    assert prepare_mock.call_count == 4
 
 
 def _load_qwen3_forward(helper, mrope_type=None):
