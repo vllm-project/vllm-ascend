@@ -3,11 +3,13 @@
 
 import sys
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
-from vllm.config import AttentionConfig
+from vllm.config import AttentionConfig, CUDAGraphMode
 
+from vllm_ascend import utils
 from vllm_ascend.attention import dsa_v41, dsa_v41_flashmla
 from vllm_ascend.attention.context_parallel import dsa_v41_cp
 from vllm_ascend.models.deepseek_v41 import cache_config, model
@@ -82,6 +84,87 @@ def test_v41_attention_config_selects_backend_and_cache_layout(monkeypatch, back
     assert type(layer.v41_impl) is impl_cls
     assert layer.swa_cache.spec.head_size == swa_bytes
     assert layer.long_kv_cache.spec.head_size == long_bytes
+
+
+@pytest.mark.parametrize(
+    ("role", "recompute", "fused"),
+    [
+        (None, False, False),
+        ("kv_producer", True, False),
+        ("kv_both", True, False),
+        ("kv_consumer", False, False),
+        ("kv_consumer", True, True),
+    ],
+)
+def test_flashmla_configures_single_wo_layout_only_on_recompute_decode(monkeypatch, role, recompute, fused):
+    transfer = (
+        None
+        if role is None
+        else SimpleNamespace(
+            is_kv_consumer=role in ("kv_consumer", "kv_both"),
+            is_kv_producer=role in ("kv_producer", "kv_both"),
+        )
+    )
+    config = SimpleNamespace(kv_transfer_config=transfer)
+    monkeypatch.setattr(
+        utils,
+        "get_ascend_config",
+        lambda: SimpleNamespace(scheduler_config=SimpleNamespace(recompute_scheduler_enable=recompute)),
+    )
+    projector = SimpleNamespace(
+        support_fp8_attention=True,
+        wo_a=SimpleNamespace(weight_scale=object()),
+        wo_b=SimpleNamespace(),
+        n_local_groups=8,
+    )
+
+    dsa_v41_flashmla.AscendDSAV41FlashMLAImpl.configure_output_projection(projector, config)
+
+    assert getattr(projector.wo_a, "_flashmla_fused_wo", False) is fused
+    assert getattr(projector.wo_b, "_flashmla_fused_wo", False) is fused
+
+
+@pytest.mark.parametrize(("fused", "num_prefills"), [(True, 0), (True, 1), (False, 0), (False, 1)])
+def test_flashmla_forward_uses_wo_layout_for_the_worker(monkeypatch, fused, num_prefills):
+    impl = object.__new__(dsa_v41_flashmla.AscendDSAV41FlashMLAImpl)
+    context = SimpleNamespace(attn_metadata=object(), cudagraph_runtime_mode=CUDAGraphMode.NONE)
+    monkeypatch.setattr(dsa_v41_flashmla, "get_forward_context", lambda: context)
+    monkeypatch.setattr(dsa_v41_flashmla, "wait_for_kv_layer_from_connector", Mock())
+    monkeypatch.setattr(dsa_v41_flashmla, "maybe_save_kv_layer_to_connector", Mock())
+    project = Mock()
+    monkeypatch.setattr(dsa_v41_flashmla, "project_wo", project)
+    rows = torch.ones((1, 1, 8))
+    swa = SimpleNamespace(
+        num_actual_tokens=1, num_actual_reqs=1, num_prefills=num_prefills, num_decodes=1 - num_prefills
+    )
+    impl._get_layer_metadata = Mock(return_value=SimpleNamespace(swa=swa, positions=torch.arange(1)))
+    impl.kv_ops = SimpleNamespace(idle_dp_step=lambda: False)
+    impl.role = SimpleNamespace(has_long_context=False)
+    impl._prepare_inputs_and_caches = Mock(return_value=(rows, None))
+    impl._select_sparse_indices = Mock(return_value=None)
+    impl._decode = Mock(return_value=(rows, None))
+    impl._prefill = Mock()
+    projector = SimpleNamespace(
+        wo_a=SimpleNamespace(_flashmla_fused_wo=fused),
+        _wo_a_bmm=Mock(return_value=rows),
+        wo_b=Mock(return_value=rows.flatten(1)),
+    )
+    attn = SimpleNamespace(
+        v41_layer_name="layer",
+        dsa_attn=SimpleNamespace(
+            dsa_attn=SimpleNamespace(impl=projector), swa_cache_layer=SimpleNamespace(kv_cache=None)
+        ),
+    )
+
+    if fused and num_prefills:
+        with pytest.raises(RuntimeError, match="decode-only batches"):
+            impl.forward(attn, None, rows.flatten(1))
+        impl._prepare_inputs_and_caches.assert_not_called()
+    else:
+        impl.forward(attn, None, rows.flatten(1))
+    assert project.call_count == int(fused and not num_prefills)
+    assert projector.wo_b.call_count == int(not fused and not num_prefills)
+    assert impl._prefill.call_count == int(not fused and num_prefills)
 
 
 @pytest.mark.parametrize("ratio, rows", [(1, 128), (2, 64)])

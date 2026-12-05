@@ -9,5 +9,6 @@ entries:
       for TileLang and install TileKernels as described in the FlashMLA build guide.
   - category: performance
     text: >-
-      The FlashMLA backend uses combined Q-A/SWA KV, C2 score/KV and Decode WoA/WoB projections on Ascend 950 when the
-      corresponding DeepGEMM kernels were precompiled. A5 release builds on matching hardware can bundle those kernels.
+      The FlashMLA backend uses precompiled Q-A/SWA KV and C2 score/KV projections on Ascend 950. PD Decode
+      workers with recompute scheduling enabled use precompiled fused WoA/WoB and keep one Wo weight layout.
+      Prefill uses the standard two-stage output projection.

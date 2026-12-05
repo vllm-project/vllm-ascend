@@ -10,6 +10,7 @@ from vllm.forward_context import get_forward_context
 from vllm.triton_utils import tl, triton
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.attention.deepgemm_wo_projection import project_wo
 from vllm_ascend.attention.dsa_v41 import (
     AscendDSAV41Impl,
     maybe_save_kv_layer_to_connector,
@@ -17,6 +18,7 @@ from vllm_ascend.attention.dsa_v41 import (
 )
 from vllm_ascend.models.deepseek_v41.cache_config import uses_a5_packed_cache
 from vllm_ascend.models.deepseek_v41.mixed_quant_attention import _resolve_window_indices
+from vllm_ascend.utils import is_pd_decode_recompute_scheduler_enabled
 
 
 def validate_flashmla_config(vllm_config, config):
@@ -213,13 +215,16 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
         )
 
     @staticmethod
-    def validate_output_projection(projector):
+    def configure_output_projection(projector, vllm_config):
         if (
             not projector.support_fp8_attention
             or getattr(projector.wo_a, "weight_scale", None) is None
             or projector.n_local_groups != 8
         ):
             raise ValueError("DeepSeek V4.1 FlashMLA requires the eight-group MXFP8 WoA projection")
+        if is_pd_decode_recompute_scheduler_enabled(vllm_config):
+            projector.wo_a._flashmla_fused_wo = True
+            projector.wo_b._flashmla_fused_wo = True
 
     def _rotate_query(self, attn, query, cos, sin):
         # The native kernel applies Q RoPE. The indexer's own Q RoPE stays in
@@ -385,11 +390,20 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
             return output.zero_()
 
         metadata = self._get_layer_metadata(context.attn_metadata)
+        swa = metadata.swa
+        num_tokens = swa.num_actual_tokens
+        projector = attn.dsa_attn.dsa_attn.impl
+        native_draft = getattr(attn, "is_native_flashmla_draft", False)
+        use_fused_wo = getattr(projector.wo_a, "_flashmla_fused_wo", False)
+        decode = native_draft or context.cudagraph_runtime_mode is CUDAGraphMode.FULL or self._pure_decode(swa)
+        run_attention = num_tokens and not self.kv_ops.idle_dp_step()
+        if use_fused_wo and run_attention and not native_draft and (swa.num_prefills or not decode):
+            raise RuntimeError("FlashMLA fused Wo requires decode-only batches on the PD recompute worker")
+
         wait_for_kv_layer_from_connector(attn.v41_layer_name)
         q, indexer = self._prepare_inputs_and_caches(attn, hidden_states, metadata, context.attn_metadata)
         swa_cache = attn.dsa_attn.swa_cache_layer.kv_cache
-        num_tokens = metadata.swa.num_actual_tokens
-        if num_tokens and not self.kv_ops.idle_dp_step():
+        if run_attention:
             positions = metadata.positions[:num_tokens]
             selected = self._select_sparse_indices(attn, positions, metadata, prepared_indexer=indexer)
             long_cache, lengths = None, None
@@ -397,16 +411,14 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
                 long_cache = context.no_compile_layers[self.long_kv_source_prefix].kv_cache
                 if attn.shared_state.topk_lengths is not None:
                     lengths = attn.shared_state.topk_lengths[:num_tokens]
-            projector = attn.dsa_attn.dsa_attn.impl
-            native_draft = getattr(attn, "is_native_flashmla_draft", False)
-            if native_draft and (metadata.swa.causal or metadata.swa.ori_sparse_indices is None):
+            if native_draft and (swa.causal or swa.ori_sparse_indices is None):
                 raise RuntimeError("FlashMLA DSpark requires noncausal SWA indices")
-            if native_draft or context.cudagraph_runtime_mode is CUDAGraphMode.FULL or self._pure_decode(metadata.swa):
+            if decode:
                 values, scale = self._decode(attn, q, positions, metadata, swa_cache, long_cache, selected, lengths)
                 projected = output[:num_tokens]
-                from vllm_ascend.attention.deepgemm_wo_projection import try_project_wo
-
-                if not try_project_wo(projector, values, projected, packed_scale=scale):
+                if use_fused_wo:
+                    project_wo(projector, values, scale, projected)
+                else:
                     projected.copy_(projector.wo_b(projector._wo_a_bmm(values, scale).flatten(1)))
             else:
                 self._prefill(attn, q, positions, metadata, swa_cache, long_cache, selected, lengths, projector, output)

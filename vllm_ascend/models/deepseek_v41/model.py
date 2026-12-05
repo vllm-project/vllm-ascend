@@ -989,7 +989,7 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
         self.index_k_source_prefix = f"{source}.indexer.k_cache" if role.has_long_context else None
         self.index_source_layer = role.index_source_layer
         if use_flashmla:
-            impl_class.validate_output_projection(self.dsa_attn.dsa_attn.impl)
+            impl_class.configure_output_projection(self.dsa_attn.dsa_attn.impl, vllm_config)
         self.v41_impl = impl_class(
             prefix=prefix,
             role=role,

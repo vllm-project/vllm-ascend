@@ -45,12 +45,18 @@ builder by running `tools/deepgemm/precompile_flashmla.py /path/to/vllm_ascend`.
 Precompilation covers the DeepGEMM projections. TileLang and Triton kernels
 retain their own compilation paths.
 
-At startup the FlashMLA backend checks the cache with compilation disabled.
-Each projection falls back to the standard path if its cache is incomplete or
-its runtime compiler/device configuration differs. Decode uses the fused
-Q-A/SWA KV projection, while C2 uses the fused score/KV projection in both
-Prefill and Decode. Inputs beyond the corresponding ranges use the standard
-projection.
+At startup the FlashMLA backend checks projection caches with compilation
+disabled. Decode uses the fused Q-A/SWA KV projection, while C2 uses the fused
+score/KV projection in both Prefill and Decode. These input projections use the
+standard path if their cache is incomplete, the configuration differs, or
+inputs exceed their precompiled ranges.
+
+Fused WoA/WoB is required only on a PD-disaggregated D worker using
+`FLASHMLA_MEGA_ATTN_DSV41` with `scheduler_config.recompute_scheduler_enable`
+enabled. That worker requires a 32-Cube Ascend 950 and matching precompiled Wo
+kernels at startup. It keeps one Wo weight layout and slices Decode inputs
+larger than 256 rows into fused calls using the same cache. Prefill and other
+workers use the standard two-stage WoA/WoB projection.
 
 The native Prefill path gathers page ranges into a batch-wide buffer and calls
 FlashMLA once per layer. Within a forward, shared KV consumers can reuse the

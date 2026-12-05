@@ -1,105 +1,87 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Optional DeepGEMM output projection for DeepSeek V4.1."""
+"""Single-layout output weights for DeepSeek V4.1 FlashMLA PD Decode."""
 
 from functools import cache
 
 import torch
-from vllm.config import get_current_vllm_config_or_none
-from vllm.logger import logger
-from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
-from vllm_ascend.utils import is_deepseek_v41
+from vllm_ascend.models.deepseek_v41.input_projections import (
+    MX_GROUP_SIZE,
+    WO_MAX_ROWS,
+    load_deepgemm,
+    scan_projection_kernels,
+)
+
+_WO_CUBE_CORES = 32
+_WO_GROUPS = 8
+_WO_GROUP_IN = 4096
+_WO_GROUP_OUT = 1024
+_WO_HIDDEN = 5120
+_WO_MID = _WO_GROUPS * _WO_GROUP_OUT
 
 
 @cache
-def _wo_cache_ready(device):
-    from vllm_ascend.models.deepseek_v41.input_projections import load_deepgemm, scan_projection_kernels
-    from vllm_ascend.third_party.deepgemm import has_bundled_deepgemm
-
-    if not has_bundled_deepgemm():
-        return False
+def _require_wo_cache(device) -> None:
     dg = load_deepgemm()
+    with torch.npu.device(device):
+        if dg._C.get_num_sms() != _WO_CUBE_CORES:
+            raise RuntimeError("FlashMLA fused Wo on PD Decode requires 32 Cube cores")
     try:
         scan_projection_kernels(dg, device, cache_only=True, c2_rows=0, qkv_rows=0, wo=True)
     except dg._C.ProjectionCacheMiss as exc:
-        logger.warning("FlashMLA WoA/WoB is using standard projections: %s", exc)
-        return False
-    return True
+        raise RuntimeError(
+            "FlashMLA fused Wo on PD Decode requires the matching cache. "
+            "Install an Ascend 950 wheel built with --precompile-flashmla-projections."
+        ) from exc
 
 
-def prepare_wo_weight(layer) -> None:
-    """Keep packed weight addresses stable across reloads after graph capture."""
-    config = get_current_vllm_config_or_none()
+def prepare_wo_weight(layer, block_size: int) -> None:
+    """Keep the checkpoint's FP8 storage and install its packed DeepGEMM scale."""
+    weight, scale = layer.weight.detach(), layer.weight_scale.detach()
+    if weight.device.type == "npu":
+        _require_wo_cache(weight.device)
+    if scale.dtype == torch.int16:
+        # Postprocessing can be called on a layer that is already prepared.
+        return
+    is_wo_a = layer.prefix.endswith(".wo_a")
+    rows, cols = (_WO_MID, _WO_GROUP_IN) if is_wo_a else (_WO_HIDDEN, _WO_MID)
     if (
-        config is None
-        or config.attention_config.backend is not AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41
-        or not is_deepseek_v41(config.model_config.hf_config)
+        weight.shape != (rows, cols)
+        or weight.dtype != torch.float8_e4m3fn
+        or not weight.is_contiguous()
+        or block_size <= 0
+        or block_size % MX_GROUP_SIZE
+        or scale.shape != (rows // block_size, cols // block_size)
         or layer.bias is not None
     ):
+        raise ValueError(f"Unsupported FlashMLA fused Wo checkpoint layout for {layer.prefix}")
+    if scale.dtype == torch.float8_e8m0fnu:
+        scale = scale.view(torch.uint8)
+    elif scale.dtype == torch.float32:
+        scale = ((scale.view(torch.int32) >> 23) & 0xFF).to(torch.uint8)
+    elif scale.dtype != torch.uint8:
+        raise ValueError(f"Unsupported FlashMLA fused Wo scale dtype for {layer.prefix}: {scale.dtype}")
+
+    if block_size != MX_GROUP_SIZE:
+        scale = scale.repeat_interleave(block_size, dim=0).repeat_interleave(block_size // MX_GROUP_SIZE, dim=1)
+    if is_wo_a:
+        weight = weight.view(_WO_GROUPS, _WO_GROUP_OUT, _WO_GROUP_IN)
+        scale = scale.reshape(_WO_GROUPS, _WO_GROUP_OUT, cols // MX_GROUP_SIZE)
+    scale = scale.contiguous().view(torch.int16).transpose(-1, -2).contiguous().transpose(-1, -2)
+    layer.weight.data = weight
+    layer.weight_scale.data = scale
+
+
+def project_wo(projector, values: torch.Tensor, scale: torch.Tensor, out: torch.Tensor) -> None:
+    project = load_deepgemm().experimental.v41f_wv_o_proj
+    wa = (projector.wo_a.weight, projector.wo_a.weight_scale)
+    wb = (projector.wo_b.weight, projector.wo_b.weight_scale)
+    rows = values.shape[0]
+    if rows <= WO_MAX_ROWS:
+        project((values, scale), wa, wb, out)
         return
-    weight, scale = layer.weight.detach(), layer.weight_scale.detach()
-    if weight.device.type != "npu" or weight.dtype != torch.float8_e4m3fn or scale.dtype != torch.uint8:
-        return
-    if layer.prefix.endswith(".wo_a") and weight.shape == (8, 4096, 1024) and scale.shape == (8, 64, 1024, 2):
-        dims = (1, 2)
-    elif layer.prefix.endswith(".wo_b") and weight.shape == (8192, 5120) and scale.shape == (128, 5120, 2):
-        dims = (0, 1)
-    else:
-        return
-
-    if not _wo_cache_ready(weight.device):
-        return
-    weight = weight.transpose(*dims)
-    scale = scale.contiguous().view(torch.int16).squeeze(-1).transpose(*dims)
-    if hasattr(layer, "_deepgemm_wo_weight"):
-        # Graphs retain the original addresses across an in-place weight reload.
-        layer._deepgemm_wo_weight[0].copy_(weight)
-        layer._deepgemm_wo_weight[1].copy_(scale)
-    else:
-        layer._deepgemm_wo_weight = (weight.contiguous(), scale)
-
-
-def try_project_wo(projector, x: torch.Tensor, out: torch.Tensor, *, packed_scale: torch.Tensor | None) -> bool:
-    """Project native FlashMLA FP8 activations into the caller's output."""
-    from vllm_ascend.models.deepseek_v41.input_projections import WO_MAX_ROWS
-
-    m = x.shape[0]
-    if (
-        packed_scale is None
-        or not 0 < m <= WO_MAX_ROWS
-        or x.device.type != "npu"
-        or not projector.support_fp8_attention
-        or projector.enable_pcp_o_proj_weight_sharding
-        or not x.is_contiguous()
-        or out.dtype != torch.bfloat16
-        or out.shape != (m, 5120)
-        or not out.is_contiguous()
-        or out.storage_offset() % 16
-    ):
-        return False
-    wo_a = getattr(projector.wo_a, "_deepgemm_wo_weight", None)
-    wo_b = getattr(projector.wo_b, "_deepgemm_wo_weight", None)
-    if wo_a is None or wo_b is None or any(t.device != x.device for t in (out, *wo_a, *wo_b)):
-        return False
-
-    from vllm_ascend.third_party.deepgemm import load_deepgemm
-
-    if (
-        x.dtype != torch.float8_e4m3fn
-        or x.shape != (m, 8, 4096)
-        or packed_scale.device != x.device
-        or packed_scale.dtype != torch.int16
-        or packed_scale.shape != (m, 8, 64)
-        or packed_scale.stride(0) != 1
-        or packed_scale.stride(2) < m
-        or packed_scale.stride(1) != 64 * packed_scale.stride(2)
-    ):
-        return False
-    dg = load_deepgemm()
-    try:
-        dg.experimental.v41f_wv_o_proj((x, packed_scale), wo_a, wo_b, out)
-    except dg._C.ProjectionCacheMiss as exc:
-        logger.warning_once("FlashMLA WoA/WoB is using standard projections: %s", exc)
-        return False
-    return True
+    for start in range(0, rows, WO_MAX_ROWS):
+        stop = start + WO_MAX_ROWS
+        # Preserve the parent's scale pitch in the chunk views.
+        project((values[start:stop], scale[start:stop]), wa, wb, out[start:stop])
