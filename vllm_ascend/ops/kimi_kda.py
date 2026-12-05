@@ -269,6 +269,12 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         super().__init__(config, vllm_config, prefix)
         parallel_config = getattr(vllm_config, "parallel_config", None)
         self.pcp_size = getattr(parallel_config, "prefill_context_parallel_size", 1)
+        self._use_rank_local_fused_norm = (
+            uses_mixed_projection
+            and self.pcp_size == 1
+            and getattr(parallel_config, "tensor_parallel_size", 1) == 8
+            and getattr(parallel_config, "decode_context_parallel_size", 1) == 8
+        )
         self.pcp_group = get_pcp_group() if self.pcp_size > 1 else None
         self.pcp_rank = self.pcp_group.rank_in_group if self.pcp_group is not None else 0
         if self.pcp_size > 1:
@@ -909,8 +915,52 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             beta_is_preprocessed=beta_is_preprocessed,
         )
         if norm_input is not None:
-            self.o_norm.forward_oot(norm_input, g2[: norm_input.shape[1]], out=core_attn_out)
+            if not (
+                getattr(self, "_use_rank_local_fused_norm", False)
+                and self._try_rank_local_fused_norm(norm_input, g2, core_attn_out)
+            ):
+                self.o_norm.forward_oot(norm_input, g2[: norm_input.shape[1]], out=core_attn_out)
             maybe_save_kv_layer_to_connector("", [])
+
+    def _try_rank_local_fused_norm(self, norm_input: torch.Tensor, gate: torch.Tensor, output: torch.Tensor) -> bool:
+        # This operator is registered by the ascend950 native build.
+        fused_norm = getattr(torch.ops._C_ascend, "fused_transpose_gated_rmsnorm", None)
+        activation = getattr(self.o_norm, "activation", "sigmoid")
+        if (
+            fused_norm is None
+            or norm_input.device.type != "npu"
+            or norm_input.dtype != torch.bfloat16
+            or gate.dtype != norm_input.dtype
+            or output.dtype != norm_input.dtype
+            or self.head_dim != 128
+            or self.local_num_heads != 12
+            or gate.shape != output.shape[1:]
+            or getattr(self.o_norm, "bias", None) is not None
+            or not getattr(self.o_norm, "norm_before_gate", True)
+            or activation not in ("sigmoid", "silu", "swish")
+            or self.o_norm.weight.dtype not in (torch.float32, torch.bfloat16)
+        ):
+            return False
+        attn_metadata = get_forward_context().attn_metadata
+        if not isinstance(attn_metadata, dict) or attn_metadata[self.prefix].num_prefills:
+            return False
+
+        # One layout segment on this rank. Breakable graph replay requires
+        # the caller's output allocation to keep the same address.
+        norm_args = (
+            norm_input,
+            gate.unsqueeze(0),
+            self.o_norm.weight,
+            norm_input.shape[1],
+            self.o_norm.eps,
+            activation in ("silu", "swish"),
+        )
+        fused_norm_out = getattr(fused_norm, "out", None)
+        if fused_norm_out is not None and output.is_contiguous():
+            fused_norm_out(*norm_args, output)
+        else:
+            output.copy_(fused_norm(*norm_args))
+        return True
 
     def _forward_core(self, mixed_qkv, g1, beta, core_attn_out, *, beta_is_preprocessed=False, launch_gate=None):
         """Original conv/spec/recurrent dispatch, with no dependency on output G."""
