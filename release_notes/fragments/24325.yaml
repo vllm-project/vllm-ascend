@@ -1,0 +1,4 @@
+pr: 24325
+entries:
+  - category: feature
+    text: Ascend Model Runner V2 can reload the target and draft checkpoints in one paused update by passing `draft_weights_path` to `reload_weights`.
