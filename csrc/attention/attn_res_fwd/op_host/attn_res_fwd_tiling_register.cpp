@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+#include <algorithm>
+
 #include "attn_res_fwd_tiling.h"
 #include "tiling_base/tiling_templates_registry.h"
 #include "register/op_def_registry.h"
@@ -13,6 +15,18 @@ public:
     }
 
 protected:
+    ge::graphStatus GetPlatformInfo() override
+    {
+        const auto status = AttnResFwdTiling::GetPlatformInfo();
+        if (status == ge::GRAPH_SUCCESS && compileInfo_.regBase) {
+            // The A5 32-AIC configuration allows up to 64 AIVs. This op uses only AIVs.
+            constexpr uint64_t A5_MAX_EXPERT_ADD_AIVS = 64U;
+            compileInfo_.aivNum = std::min(compileInfo_.aivNum, A5_MAX_EXPERT_ADD_AIVS);
+            tilingData_.usedCoreNum = static_cast<uint32_t>(compileInfo_.aivNum);
+        }
+        return status;
+    }
+
     ge::graphStatus GetShapeAttrsInfo() override
     {
         if (GetExpertShapeAttrsInfo() != ge::GRAPH_SUCCESS ||
