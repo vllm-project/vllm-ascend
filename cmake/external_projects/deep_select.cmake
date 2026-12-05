@@ -20,7 +20,6 @@ endif()
 
 set(_ds_build "${CMAKE_CURRENT_BINARY_DIR}/deep_select_C")
 set(_ds_builder "${CMAKE_CURRENT_LIST_DIR}/../../tools/deep_select/build.py")
-set(_ds_patch "${CMAKE_CURRENT_LIST_DIR}/../../tools/deep_select/0001-portability.patch")
 file(GLOB_RECURSE _ds_inputs CONFIGURE_DEPENDS
   "${deep_select_SOURCE_DIR}/csrc/*" "${deep_select_SOURCE_DIR}/deep_select/*.py"
   "${deep_select_SOURCE_DIR}/tests/*")
@@ -28,7 +27,7 @@ add_custom_command(
   OUTPUT "${_ds_build}/.built"
   COMMAND "${PYTHON_EXECUTABLE}" "${_ds_builder}" "${deep_select_SOURCE_DIR}" "${_ds_build}"
   COMMAND "${CMAKE_COMMAND}" -E touch "${_ds_build}/.built"
-  DEPENDS "${_ds_builder}" "${_ds_patch}" "${CMAKE_CURRENT_LIST_FILE}"
+  DEPENDS "${_ds_builder}" "${CMAKE_CURRENT_LIST_FILE}"
     "${deep_select_SOURCE_DIR}/setup.py" ${_ds_inputs}
   COMMENT "Building DeepSelect with its native Ascend extension"
   VERBATIM)

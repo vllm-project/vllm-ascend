@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""CPU coverage for the DeepSelect build helper and portability patch."""
+"""CPU coverage for the DeepSelect build helper."""
 
 import importlib.util
 import subprocess
@@ -20,13 +20,11 @@ def load_build_module():
     return module
 
 
-def make_source(tmp_path, setup_text='x = "aarch64-linux"\n', api_text="std::format\n"):
+def make_source(tmp_path):
     source = tmp_path / "source"
     source.mkdir()
-    (source / "setup.py").write_text(setup_text)
+    (source / "setup.py").write_text("x = 1\n")
     (source / "LICENSE").write_text("license\n")
-    (source / "csrc").mkdir()
-    (source / "csrc" / "api.cpp").write_text(api_text)
     return source
 
 
@@ -72,94 +70,6 @@ def test_copy_source_rejects_recursive_copy(tmp_path):
     source = make_source(tmp_path)
     with pytest.raises(RuntimeError, match="own source tree"):
         module._copy_source(source, source / "build")
-
-
-def test_apply_patch_skips_portable_source(tmp_path):
-    module = load_build_module()
-    source = make_source(
-        tmp_path,
-        setup_text='import platform\nx = f"{platform.machine()}-linux"\n',
-        api_text="# already portable\n",
-    )
-    module._apply_patch(source)
-    assert "platform.machine()" in (source / "setup.py").read_text()
-
-
-def test_apply_patch_applies_to_copy(tmp_path, monkeypatch):
-    module = load_build_module()
-    source = make_source(tmp_path)
-    patch_file = tmp_path / "fixture.patch"
-    patch_file.write_text(
-        "diff --git a/setup.py b/setup.py\n"
-        "--- a/setup.py\n"
-        "+++ b/setup.py\n"
-        "@@ -1,1 +1,2 @@\n"
-        ' x = "aarch64-linux"\n'
-        "+patched = True\n"
-    )
-    monkeypatch.setattr(module, "_PATCH", patch_file)
-    module._apply_patch(source)
-    assert "patched = True" in (source / "setup.py").read_text()
-
-
-def test_apply_patch_reports_missing_patch(tmp_path, monkeypatch):
-    module = load_build_module()
-    source = make_source(tmp_path)
-    monkeypatch.setattr(module, "_PATCH", tmp_path / "missing.patch")
-    with pytest.raises(RuntimeError, match="not found"):
-        module._apply_patch(source)
-
-
-def test_apply_patch_works_inside_git_repo(tmp_path, monkeypatch):
-    module = load_build_module()
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
-    source = make_source(repo)
-    patch_file = tmp_path / "fixture.patch"
-    patch_file.write_text(
-        "diff --git a/setup.py b/setup.py\n"
-        "--- a/setup.py\n"
-        "+++ b/setup.py\n"
-        "@@ -1,1 +1,2 @@\n"
-        ' x = "aarch64-linux"\n'
-        "+patched = True\n"
-    )
-    monkeypatch.setattr(module, "_PATCH", patch_file)
-    module._apply_patch(source)
-    assert "patched = True" in (source / "setup.py").read_text()
-
-
-def test_apply_patch_requires_git(tmp_path, monkeypatch):
-    module = load_build_module()
-    source = make_source(tmp_path)
-    monkeypatch.setattr(module.shutil, "which", lambda name: None)
-    with pytest.raises(RuntimeError, match="git"):
-        module._apply_patch(source)
-
-
-def test_apply_patch_reports_context_drift(tmp_path, monkeypatch):
-    module = load_build_module()
-    source = make_source(tmp_path)
-    patch_file = tmp_path / "bad.patch"
-    patch_file.write_text(
-        "diff --git a/setup.py b/setup.py\n"
-        "--- a/setup.py\n"
-        "+++ b/setup.py\n"
-        "@@ -1,1 +1,2 @@\n"
-        " this context does not match\n"
-        "+patched = True\n"
-    )
-    monkeypatch.setattr(module, "_PATCH", patch_file)
-    with pytest.raises(RuntimeError, match="could not be applied"):
-        module._apply_patch(source)
-
-
-def test_portability_patch_targets_both_files():
-    text = (ROOT / "tools/deep_select/0001-portability.patch").read_text()
-    assert "setup.py" in text
-    assert "csrc/api.cpp" in text
-    assert "std::format" in text
 
 
 def test_ensure_ascend_toolkit_returns_home(tmp_path):
@@ -210,6 +120,40 @@ def test_ensure_build_modules_reports_missing(monkeypatch):
     monkeypatch.setattr(module.importlib.util, "find_spec", fake_find_spec)
     with pytest.raises(RuntimeError, match="torch_npu.*no-build-isolation"):
         module._ensure_build_modules()
+
+
+def test_ensure_format_support_accepts_bisheng_default(monkeypatch):
+    module = load_build_module()
+    monkeypatch.setattr(module, "_bisheng_supports_format", lambda env, extra_flags=(): True)
+    env = {"CXXFLAGS": "-O2"}
+    module._ensure_format_support(env)
+    assert env["CXXFLAGS"] == "-O2"
+
+
+def test_ensure_format_support_uses_gcc_toolchain(tmp_path, monkeypatch):
+    module = load_build_module()
+    toolchain = tmp_path / "gcc-14"
+    monkeypatch.setattr(module, "_bisheng_supports_format", lambda env, extra_flags=(): bool(extra_flags))
+    monkeypatch.setattr(module, "_gcc_toolchain_roots", lambda env: [toolchain])
+    env = {"CXXFLAGS": "-O2", "LDFLAGS": "-Wl,-x"}
+    module._ensure_format_support(env)
+    flag = f"--gcc-toolchain={toolchain}"
+    assert env["CXXFLAGS"] == f"-O2 {flag}"
+    assert env["LDFLAGS"] == f"-Wl,-x {flag}"
+
+
+def test_ensure_format_support_reports_missing(monkeypatch):
+    module = load_build_module()
+    monkeypatch.setattr(module, "_bisheng_supports_format", lambda env, extra_flags=(): False)
+    monkeypatch.setattr(module, "_gcc_toolchain_roots", lambda env: [])
+    with pytest.raises(RuntimeError, match="GCC 13\\+"):
+        module._ensure_format_support({})
+
+
+def test_install_build_deps_script_targets_format_toolchain():
+    text = (ROOT / "tools/deep_select/install_build_deps.sh").read_text()
+    assert "g++-13" in text
+    assert "gcc-toolset-14" in text
 
 
 def test_run_setup_build_wraps_failure(tmp_path, monkeypatch):

@@ -212,7 +212,7 @@ jobs:
           cd "$GITHUB_WORKSPACE"
 
           # Match the cache producer's tracked csrc build inputs exactly.
-          CSRC_MANIFEST=$(git ls-files -s -- csrc setup.py CMakeLists.txt cmake tools/deep_select/build.py tools/deep_select/0001-portability.patch)
+          CSRC_MANIFEST=$(git ls-files -s -- csrc setup.py CMakeLists.txt cmake tools/deep_select/build.py tools/deep_select/install_build_deps.sh)
           if [ -z "$CSRC_MANIFEST" ]; then
             echo "::error::No tracked csrc inputs found."
             exit 1
@@ -277,6 +277,10 @@ jobs:
             librdmacm1 \
             libnuma1
           ldconfig
+
+      - name: Install DeepSelect build dependencies (A5)
+        if: matrix.group.npu_type == 'a5'
+        run: bash tools/deep_select/install_build_deps.sh
 
       - name: Install vllm-project/vllm-ascend with device
         if: ${{ matrix.group.npu_type != 'cpu' }}

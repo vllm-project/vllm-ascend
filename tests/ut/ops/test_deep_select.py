@@ -203,17 +203,18 @@ def test_topk_forwards_arguments():
         get_stride_requirement=lambda: (32, 32),
     )
     with patch.object(ds, "load_deep_select", return_value=backend):
-        result = ds.topk(
-            logits,
-            64,
-            sorted=True,
-            indices_type=torch.int64,
-            return_value=True,
-            abort_when_nan_found=False,
-            end=end,
-            output_idx=output_idx,
-            output_idx_offset=output_idx_offset,
-        )
+        with patch.object(ds, "_is_same_device", return_value=True):
+            result = ds.topk(
+                logits,
+                64,
+                sorted=True,
+                indices_type=torch.int64,
+                return_value=True,
+                abort_when_nan_found=False,
+                end=end,
+                output_idx=output_idx,
+                output_idx_offset=output_idx_offset,
+            )
     assert result[0] is values
     assert result[1] is indices
     backend.topk.assert_called_once()
@@ -283,6 +284,44 @@ def test_topk_rejects_invalid_end():
 def test_topk_rejects_invalid_output_idx():
     with pytest.raises(ValueError, match="output_idx must have dtype"):
         ds.topk(FakeLogits(), 64, output_idx=torch.zeros((2, 64), dtype=torch.int32))
+
+
+@pytest.mark.parametrize(
+    "aux",
+    [
+        {"end": torch.zeros(2, dtype=torch.int32)},
+        {"output_idx": torch.zeros((2, 64), dtype=torch.int64)},
+        {"output_idx_offset": torch.zeros(2, dtype=torch.int32)},
+    ],
+)
+def test_topk_rejects_aux_on_wrong_device(aux):
+    with patch.object(ds, "get_stride_requirement", return_value=(32, 32)):
+        assert ds.is_supported(FakeLogits(), 64, **aux) is False
+        with pytest.raises(ValueError, match="same device"):
+            ds.topk(FakeLogits(), 64, **aux)
+
+
+def test_topk_rejects_output_idx_non_contiguous_last_dim():
+    output_idx = torch.zeros((2, 128), dtype=torch.int64)[:, ::2]
+    assert ds.is_supported(FakeLogits(), 64, output_idx=output_idx) is False
+    with pytest.raises(ValueError, match="contiguous last dimension"):
+        ds.topk(FakeLogits(), 64, output_idx=output_idx)
+
+
+def test_topk_rejects_output_idx_unaligned_row_stride():
+    output_idx = torch.zeros((2, 129), dtype=torch.int64)[:, :64]
+    with patch.object(ds, "get_stride_requirement", return_value=(32, 32)):
+        assert ds.is_supported(FakeLogits(), 64, output_idx=output_idx) is False
+        with pytest.raises(ValueError, match="output_idx row stride is not aligned"):
+            ds.topk(FakeLogits(), 64, output_idx=output_idx)
+
+
+def test_topk_rejects_invalid_output_stride_requirement():
+    output_idx = torch.zeros((2, 64), dtype=torch.int64)
+    with patch.object(ds, "get_stride_requirement", return_value=(32, 0)):
+        assert ds.is_supported(FakeLogits(), 64, output_idx=output_idx) is False
+        with pytest.raises(ValueError, match="output stride requirement"):
+            ds.topk(FakeLogits(), 64, output_idx=output_idx)
 
 
 def test_topk_rejects_topk_above_vocab():

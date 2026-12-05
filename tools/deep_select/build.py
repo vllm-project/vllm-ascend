@@ -2,14 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """Build the bundled DeepSelect Ascend extension for CMake.
 
-DeepSelect ships its own setuptools build. To keep the user's source checkout
-clean and to make the x86_64/aarch64 CANN path layout portable, this script
-copies the source tree to the CMake build directory, applies the local patch
-there, and runs DeepSelect's ``setup.py build`` with the Ascend toolchain.
+DeepSelect ships its own setuptools build. This script copies the source tree
+to the CMake build directory and runs DeepSelect's ``setup.py build`` with the
+Ascend toolchain, keeping the user's source checkout clean.
 
 The checks below turn the common environment mistakes (missing CANN toolkit,
-``bisheng`` absent from PATH, a source revision whose patch no longer applies)
-into actionable errors before the upstream build starts.
+``bisheng``, C++20 ``<format>`` support, or build modules) into actionable
+errors before the upstream build starts.
 """
 
 import importlib.util
@@ -17,13 +16,14 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
-_PATCH = Path(__file__).with_name("0001-portability.patch")
 _COPY_IGNORE = shutil.ignore_patterns(".git", "__pycache__", "*.pyc")
 _DEFAULT_ASCEND_HOME = "/usr/local/Ascend/ascend-toolkit/latest"
 # Imported by DeepSelect's setup.py (directly or through tests.kernelkit).
 _BUILD_MODULES = ("torch", "torch_npu", "triton")
+_FORMAT_PROBE_SOURCE = '#include <format>\nint main() { return std::format("{}", 1).empty(); }\n'
 
 
 def _validate_source(source: Path) -> None:
@@ -43,39 +43,6 @@ def _copy_source(source: Path, destination: Path) -> None:
     if destination.exists():
         shutil.rmtree(destination)
     shutil.copytree(source, destination, ignore=_COPY_IGNORE, symlinks=True)
-
-
-def _apply_patch(source_copy: Path) -> None:
-    setup_py = source_copy / "setup.py"
-    api_cpp = source_copy / "csrc" / "api.cpp"
-    setup_text = setup_py.read_text(encoding="utf-8")
-    api_text = api_cpp.read_text(encoding="utf-8") if api_cpp.is_file() else ""
-    if "aarch64-linux" not in setup_text and "std::format" not in api_text:
-        print("DeepSelect source is already portable; skipping 0001-portability.patch.")
-        return
-
-    if not _PATCH.is_file():
-        raise RuntimeError(f"DeepSelect portability patch not found: {_PATCH}")
-    git = shutil.which("git")
-    if git is None:
-        raise RuntimeError(
-            "`git` is required to apply tools/deep_select/0001-portability.patch; "
-            "install git in the build environment."
-        )
-    # The CMake build tree may live inside the vllm-ascend checkout. Without a
-    # ceiling, `git apply` discovers that repository and silently skips the
-    # (untracked/ignored) copied source files. Stop discovery at the copy.
-    git_env = os.environ.copy()
-    git_env["GIT_CEILING_DIRECTORIES"] = str(source_copy.parent.resolve())
-    try:
-        subprocess.run([git, "apply", "--check", str(_PATCH)], cwd=source_copy, env=git_env, check=True)
-        subprocess.run([git, "apply", "--verbose", str(_PATCH)], cwd=source_copy, env=git_env, check=True)
-    except subprocess.CalledProcessError as exc:
-        raise RuntimeError(
-            "tools/deep_select/0001-portability.patch could not be applied to this "
-            "DeepSelect revision. The upstream source layout changed; rebase the patch "
-            "on the new revision (or keep the pinned revision)."
-        ) from exc
 
 
 def _build_env() -> dict[str, str]:
@@ -116,6 +83,71 @@ def _ensure_bisheng(env: dict[str, str], cann_home: Path) -> None:
     )
 
 
+def _bisheng_supports_format(env: dict[str, str], extra_flags: tuple[str, ...] = ()) -> bool:
+    bisheng = shutil.which("bisheng", path=env.get("PATH"))
+    if bisheng is None:
+        return False
+    with tempfile.TemporaryDirectory() as tmp:
+        probe = Path(tmp) / "format_probe.cpp"
+        probe.write_text(_FORMAT_PROBE_SOURCE, encoding="utf-8")
+        result = subprocess.run(
+            [bisheng, "-std=c++20", *extra_flags, "-fsyntax-only", str(probe)],
+            capture_output=True,
+            text=True,
+        )
+    return result.returncode == 0
+
+
+def _gcc_toolchain_roots(env: dict[str, str]) -> list[Path]:
+    roots: list[Path] = []
+    configured = env.get("GCC_TOOLCHAIN")
+    if configured:
+        roots.append(Path(configured))
+    for name in ("g++-14", "g++-13"):
+        compiler = shutil.which(name, path=env.get("PATH"))
+        if compiler is not None:
+            roots.append(Path(compiler).resolve().parents[1])
+    roots.extend(
+        (
+            Path("/opt/openEuler/gcc-toolset-14/root/usr"),
+            Path("/opt/rh/gcc-toolset-14/root/usr"),
+            Path("/usr"),
+        )
+    )
+    unique_roots: list[Path] = []
+    seen: set[Path] = set()
+    for root in roots:
+        root = root.resolve()
+        if root in seen:
+            continue
+        seen.add(root)
+        # GCC 13.1 is the first libstdc++ release with C++20 <format>.
+        if any(root.glob("include/c++/1[3-9]*")):
+            unique_roots.append(root)
+    return unique_roots
+
+
+def _ensure_format_support(env: dict[str, str]) -> None:
+    if _bisheng_supports_format(env):
+        return
+    for root in _gcc_toolchain_roots(env):
+        flag = f"--gcc-toolchain={root}"
+        if not _bisheng_supports_format(env, (flag,)):
+            continue
+        for key in ("CXXFLAGS", "LDFLAGS"):
+            flags = env.get(key, "")
+            if flag not in flags.split():
+                env[key] = f"{flags} {flag}".strip()
+        print(f"Using GCC toolchain at {root} for DeepSelect C++20 <format> support.")
+        return
+    raise RuntimeError(
+        "DeepSelect requires a C++20 <format> capable libstdc++ (GCC 13+), but "
+        "bisheng cannot compile std::format. Install g++-13 (Ubuntu) or "
+        "gcc-toolset-14 (openEuler), run tools/deep_select/install_build_deps.sh, "
+        "or set GCC_TOOLCHAIN to a GCC 13+ installation."
+    )
+
+
 def _ensure_build_modules() -> None:
     missing = [name for name in _BUILD_MODULES if importlib.util.find_spec(name) is None]
     if missing:
@@ -129,6 +161,7 @@ def _ensure_build_modules() -> None:
 def _validate_build_environment(env: dict[str, str]) -> None:
     cann_home = _ensure_ascend_toolkit(env)
     _ensure_bisheng(env, cann_home)
+    _ensure_format_support(env)
     _ensure_build_modules()
 
 
@@ -173,7 +206,6 @@ def build(source: Path, build_dir: Path) -> None:
     python_dir = build_dir / "python"
     print(f"Copying DeepSelect sources from {source} to {source_copy}")
     _copy_source(source, source_copy)
-    _apply_patch(source_copy)
     print(f"Building DeepSelect in {source_copy}")
     _run_setup_build(source_copy, build_dir, python_dir, env)
     extension = _verify_build(python_dir)

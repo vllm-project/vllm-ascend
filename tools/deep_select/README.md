@@ -20,6 +20,10 @@ explicitly.
 - `sorted=True` requires `return_value=True` and cannot be combined with
   `sorted_index=True`.
 - `topk` must be in `[1, min(4096, vocab_size)]`.
+- `end`, `output_idx` and `output_idx_offset` must be on the same NPU device
+  as the input. A supplied `output_idx` must also have a contiguous last
+  dimension and a row stride aligned to the output requirement returned by
+  `get_stride_requirement()`.
 - `abort_when_nan_found=False` fills a NaN row with `0x3F3F3F3F` sentinel
   indices; the default `True` aborts the kernel. Ties are not guaranteed to
   match `torch.topk` ordering.
@@ -47,10 +51,13 @@ COMPILE_CUSTOM_KERNELS=1 SOC_VERSION=ascend950 \
 - `DEEP_SELECT_SRC_DIR` (CMake variable or environment variable) builds from a
   local checkout instead of `FetchContent`.
 - `tools/deep_select/build.py` copies the source into the CMake build directory
-  and applies `0001-portability.patch` there, so the checkout stays clean. The
-  patch makes the CANN paths follow `platform.machine()` (x86_64 and aarch64)
-  and replaces `std::format` with `<sstream>` for toolchains whose libstdc++
-  predates C++20 `<format>` support.
+  and runs the upstream `setup.py build` there, so the checkout stays clean.
+  The pinned DeepSelect revision targets aarch64 Ascend hosts.
+- DeepSelect's `csrc/api.cpp` uses C++20 `std::format`, which needs GCC 13+
+  libstdc++ headers for `bisheng`. The A5 Dockerfiles and CI run
+  `tools/deep_select/install_build_deps.sh` (g++-13 on Ubuntu,
+  gcc-toolset-14 on openEuler); `build.py` verifies the toolchain before the
+  upstream build and errors out with an actionable message if it is missing.
 - `ASCEND_NPU_ARCH` defaults to `dav-3510` (Ascend 950) and can be overridden.
 - Build with `--no-build-isolation`: DeepSelect's `setup.py` imports `torch`,
   `torch_npu` and `tests.kernelkit` (triton) at build time. Use versions
