@@ -1,0 +1,4 @@
+pr: 19869
+entries:
+  - category: performance
+    text: Causal decode with a supported strided, unquantized KV cache can reuse the existing cache without copying its contents.
