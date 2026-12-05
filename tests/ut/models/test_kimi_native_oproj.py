@@ -119,7 +119,7 @@ def test_sp_declined_native_uses_existing_prefill_fusion(monkeypatch):
     x = torch.empty(16, 1536)
     out = torch.empty(2, 7168)
     prefill = Mock(return_value=(out, None))
-    monkeypatch.setattr(linear_op.torch_npu, "npu_quant_mm_reduce_scatter", prefill)
+    monkeypatch.setattr(linear_op.torch_npu, "npu_quant_mm_reduce_scatter", prefill, raising=False)
     assert op.apply_impl(x)[0] is out
     op.kimi_decode.assert_called_once_with(x, None)
     prefill.assert_called_once()
