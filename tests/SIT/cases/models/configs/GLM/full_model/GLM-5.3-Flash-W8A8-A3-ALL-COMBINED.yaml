@@ -118,7 +118,7 @@ templates:
   - --mamba-ssm-cache-dtype
   - bfloat16
   - --speculative-config
-  - '{"num_speculative_tokens": 5, "method": "deepseek_mtp", "enforce_eager": false}'
+  - '{"num_speculative_tokens": 3, "method": "deepseek_mtp", "enforce_eager": false}'
   - --additional-config
   - '{"enable_shared_expert_dp": true,"enable_fused_mc2":2}'
   - --kv-transfer-config
@@ -153,7 +153,7 @@ templates:
   - --max-model-len
   - '1048576'
   - --max-num-batched-tokens
-  - '240'
+  - '160'
   - --trust-remote-code
   - --quantization
   - ascend
@@ -175,7 +175,7 @@ templates:
   - --compilation-config
   - '{"cudagraph_mode": "FULL_DECODE_ONLY"}'
   - --speculative-config
-  - '{"num_speculative_tokens": 5, "method": "deepseek_mtp", "enforce_eager": false}'
+  - '{"num_speculative_tokens": 3, "method": "deepseek_mtp", "enforce_eager": false}'
   - --additional-config
   - |-
     {
