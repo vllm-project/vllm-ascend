@@ -3,7 +3,9 @@
 
 from contextlib import AbstractContextManager
 
+import torch
 from vllm.config.compilation import CUDAGraphMode
+from vllm.distributed.parallel_state import get_dp_group
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.dp_utils import should_skip_dp_coordination
 from vllm.v1.worker.gpu import model_runner as upstream
@@ -46,6 +48,37 @@ def _drafter_needs_matching_collectives(vllm_config) -> bool:
         return True
 
 
+def _agree_skip_drafts_across_dp(local_allow_skip: bool) -> bool:
+    """Agree the ``skip_drafts`` vote over the DP group, keeping upstream's rule.
+
+    Upstream agrees on ``skip_drafts`` inside ``sync_cudagraph_and_dp_padding``:
+    the flag travels in row 6 of the DP metadata tensor and the all-reduce over
+    that tensor turns the per-rank value into a group-wide one, so the group
+    skips the drafter only when every rank votes to skip. When the metadata
+    all-reduce is skipped, upstream clones the rank's own column into the
+    tensor instead, which leaves the vote rank-local.
+
+    Reducing the vote on its own restores the upstream rule: the group skips the
+    drafter exactly when all ranks can skip it. The optimization therefore
+    survives, and every rank still makes the same decision. The reduction is a
+    single int over the DP group, so the token counts stay rank-local - which is
+    the reason the metadata all-reduce is skipped - and MC2 keeps its per-rank
+    global batch size.
+    """
+    dp_group = get_dp_group()
+    vote = torch.zeros(1, dtype=torch.int32)
+    vote[0] = 1 if local_allow_skip else 0
+    dp_group.cpu_all_reduce_(vote)
+    return bool(int(vote[0].item()) == dp_group.world_size)
+
+
+def _dp_size(args: tuple, kwargs: dict) -> int:
+    """The DP world size the upstream dispatch was called with."""
+    if len(args) >= 1:
+        return int(args[0])
+    return int(kwargs.get("dp_size", 1))
+
+
 # TODO: Remove once upstream GPUModelRunner dispatches sharded PCP decode with
 # rank-local request counts.
 def dispatch_cg_and_sync_dp(cudagraph_manager, num_reqs, num_tokens, uniform_token_count, *args, **kwargs):
@@ -65,7 +98,13 @@ def dispatch_cg_and_sync_dp(cudagraph_manager, num_reqs, num_tokens, uniform_tok
             vllm_config,
             get_ascend_config().enable_shared_expert_dp,
         )
-    if vllm_config is not None and should_skip_dp_coordination() and _drafter_needs_matching_collectives(vllm_config):
+    if (
+        vllm_config is not None
+        and should_skip_dp_coordination()
+        and _drafter_needs_matching_collectives(vllm_config)
+        and _dp_size(args, kwargs) > 1
+        and kwargs.get("dp_sync_state") is None
+    ):
         # The DP metadata all-reduce is skipped, so ``allow_skip_drafts`` stays
         # rank-local: upstream clones this rank's own column of the metadata
         # tensor instead of reducing it, and two DP ranks can disagree on
@@ -73,16 +112,17 @@ def dispatch_cg_and_sync_dp(cudagraph_manager, num_reqs, num_tokens, uniform_tok
         # collectives on a group that spans the DP ranks, so the disagreement
         # leaves unmatched collectives and the engine hangs.
         #
-        # Clearing the flag on every rank restores exactly the agreement the
-        # skipped all-reduce would have produced: all ranks run the drafter,
-        # so they enqueue the same number of collectives. ``skip_drafts`` is a
-        # pure optimization - it only tells the drafter that no scheduled
-        # request can use the proposed drafts - so dropping it does not change
+        # Agreeing the vote over the DP group restores exactly the decision the
+        # skipped all-reduce would have produced: the group skips the drafter
+        # only when every rank can skip it, and otherwise every rank runs it,
+        # so the ranks enqueue the same number of collectives. ``skip_drafts``
+        # is a pure optimization - it only tells the drafter that no scheduled
+        # request can use the proposed drafts - so the decision does not change
         # the sampled tokens.
         #
         # Upstream's model runner passes ``allow_skip_drafts`` by keyword, so
         # the override cannot collide with a positional argument.
-        kwargs["allow_skip_drafts"] = False
+        kwargs["allow_skip_drafts"] = _agree_skip_drafts_across_dp(bool(kwargs.get("allow_skip_drafts", False)))
     return _dispatch_cg_and_sync_dp(cudagraph_manager, num_reqs, num_tokens, uniform_token_count, *args, **kwargs)
 
 

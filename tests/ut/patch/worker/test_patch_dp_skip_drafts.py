@@ -16,9 +16,9 @@ drafter pass enqueues one EP/MC2 collective per drafter layer on a group that
 spans the DP ranks, so the ranks leave a different number of collectives
 behind and the engine deadlocks at the next synchronization point.
 
-The DP dispatch wrapper clears the flag for the ranks that need matching
-collectives, so every DP rank runs the drafter and the collective counts stay
-equal. A drafter without expert layers keeps its rank-local K=0 fast path.
+The DP dispatch wrapper agrees the vote over the DP group instead, which keeps
+upstream's rule: the group skips the drafter only when every rank can skip it.
+A drafter without expert layers keeps its rank-local K=0 fast path.
 """
 
 from __future__ import annotations
@@ -36,6 +36,24 @@ class _FakeCudaGraphManager:
 
     def __init__(self, vllm_config: Any) -> None:
         self.vllm_config = vllm_config
+
+
+class _FakeDPGroup:
+    """Stands in for the DP group coordinator.
+
+    ``cpu_all_reduce_`` sums the votes of every rank in the group, so the fake
+    needs the group-wide total rather than the local vote.
+    """
+
+    def __init__(self, world_size: int, total_votes: int) -> None:
+        self.world_size = world_size
+        self.total_votes = total_votes
+        self.calls = 0
+
+    def cpu_all_reduce_(self, tensor: Any) -> Any:
+        self.calls += 1
+        tensor[0] = self.total_votes
+        return tensor
 
 
 def _fake_vllm_config(
@@ -71,33 +89,61 @@ def forwarded(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
     return calls
 
 
-def _agreed_skip_drafts(per_rank_allow: list[bool]) -> list[bool]:
-    """Mirror upstream's agreement when the DP metadata all-reduce is skipped.
-
-    Upstream puts ``int(allow_skip_drafts)`` in the metadata tensor and, with
-    the coordination skipped, clones the rank's own column into it. Each rank
-    then sees only its own value, so ``skip_drafts`` is the rank-local flag.
-    """
-    return [bool(value) for value in per_rank_allow]
+def _skip_dp_sync(monkeypatch: pytest.MonkeyPatch, value: bool) -> None:
+    monkeypatch.setattr(patch_model_runner, "should_skip_dp_coordination", lambda: value)
 
 
-def test_skip_drafts_is_cleared_when_the_dp_sync_is_skipped(
+def _expert_drafter(monkeypatch: pytest.MonkeyPatch, value: bool) -> None:
+    monkeypatch.setattr(patch_model_runner, "_drafter_needs_matching_collectives", lambda _cfg: value)
+
+
+def test_skip_drafts_is_agreed_across_the_dp_group(
     monkeypatch: pytest.MonkeyPatch,
     forwarded: list[dict[str, Any]],
 ) -> None:
     """A drafter with cross-rank collectives must not keep a rank-local flag."""
-    monkeypatch.setattr(patch_model_runner, "should_skip_dp_coordination", lambda: True)
-    monkeypatch.setattr(patch_model_runner, "_drafter_needs_matching_collectives", lambda _cfg: True)
+    _skip_dp_sync(monkeypatch, True)
+    _expert_drafter(monkeypatch, True)
+    dp_group = _FakeDPGroup(world_size=2, total_votes=1)
+    monkeypatch.setattr(patch_model_runner, "get_dp_group", lambda: dp_group)
 
     patch_model_runner.dispatch_cg_and_sync_dp(
         _FakeCudaGraphManager(_fake_vllm_config()),
         num_reqs=1,
         num_tokens=8,
         uniform_token_count=None,
+        dp_size=2,
+        dp_rank=0,
         allow_skip_drafts=True,
     )
 
+    # One rank votes to skip, the other does not: the group runs the drafter.
+    assert dp_group.calls == 1
     assert forwarded[0]["kwargs"]["allow_skip_drafts"] is False
+
+
+def test_the_skip_optimization_survives_when_every_rank_can_skip(
+    monkeypatch: pytest.MonkeyPatch,
+    forwarded: list[dict[str, Any]],
+) -> None:
+    """All ranks vote to skip: the group skips the drafter, as upstream does."""
+    _skip_dp_sync(monkeypatch, True)
+    _expert_drafter(monkeypatch, True)
+    dp_group = _FakeDPGroup(world_size=2, total_votes=2)
+    monkeypatch.setattr(patch_model_runner, "get_dp_group", lambda: dp_group)
+
+    patch_model_runner.dispatch_cg_and_sync_dp(
+        _FakeCudaGraphManager(_fake_vllm_config()),
+        num_reqs=1,
+        num_tokens=8,
+        uniform_token_count=None,
+        dp_size=2,
+        dp_rank=0,
+        allow_skip_drafts=True,
+    )
+
+    assert dp_group.calls == 1
+    assert forwarded[0]["kwargs"]["allow_skip_drafts"] is True
 
 
 def test_skip_drafts_is_kept_when_the_dp_sync_is_not_skipped(
@@ -105,17 +151,22 @@ def test_skip_drafts_is_kept_when_the_dp_sync_is_not_skipped(
     forwarded: list[dict[str, Any]],
 ) -> None:
     """With the all-reduce in place, upstream agrees on the flag by itself."""
-    monkeypatch.setattr(patch_model_runner, "should_skip_dp_coordination", lambda: False)
-    monkeypatch.setattr(patch_model_runner, "_drafter_needs_matching_collectives", lambda _cfg: True)
+    _skip_dp_sync(monkeypatch, False)
+    _expert_drafter(monkeypatch, True)
+    dp_group = _FakeDPGroup(world_size=2, total_votes=1)
+    monkeypatch.setattr(patch_model_runner, "get_dp_group", lambda: dp_group)
 
     patch_model_runner.dispatch_cg_and_sync_dp(
         _FakeCudaGraphManager(_fake_vllm_config()),
         num_reqs=1,
         num_tokens=8,
         uniform_token_count=None,
+        dp_size=2,
+        dp_rank=0,
         allow_skip_drafts=True,
     )
 
+    assert dp_group.calls == 0
     assert forwarded[0]["kwargs"]["allow_skip_drafts"] is True
 
 
@@ -124,17 +175,71 @@ def test_skip_drafts_is_kept_for_a_drafter_without_expert_layers(
     forwarded: list[dict[str, Any]],
 ) -> None:
     """A drafter that runs no expert layer keeps the rank-local K=0 fast path."""
-    monkeypatch.setattr(patch_model_runner, "should_skip_dp_coordination", lambda: True)
-    monkeypatch.setattr(patch_model_runner, "_drafter_needs_matching_collectives", lambda _cfg: False)
+    _skip_dp_sync(monkeypatch, True)
+    _expert_drafter(monkeypatch, False)
+    dp_group = _FakeDPGroup(world_size=2, total_votes=1)
+    monkeypatch.setattr(patch_model_runner, "get_dp_group", lambda: dp_group)
 
     patch_model_runner.dispatch_cg_and_sync_dp(
         _FakeCudaGraphManager(_fake_vllm_config()),
         num_reqs=1,
         num_tokens=8,
         uniform_token_count=None,
+        dp_size=2,
+        dp_rank=0,
         allow_skip_drafts=True,
     )
 
+    assert dp_group.calls == 0
+    assert forwarded[0]["kwargs"]["allow_skip_drafts"] is True
+
+
+def test_no_vote_is_taken_without_other_dp_ranks(
+    monkeypatch: pytest.MonkeyPatch,
+    forwarded: list[dict[str, Any]],
+) -> None:
+    """A single DP rank has nobody to agree with."""
+    _skip_dp_sync(monkeypatch, True)
+    _expert_drafter(monkeypatch, True)
+    dp_group = _FakeDPGroup(world_size=1, total_votes=1)
+    monkeypatch.setattr(patch_model_runner, "get_dp_group", lambda: dp_group)
+
+    patch_model_runner.dispatch_cg_and_sync_dp(
+        _FakeCudaGraphManager(_fake_vllm_config()),
+        num_reqs=1,
+        num_tokens=8,
+        uniform_token_count=None,
+        dp_size=1,
+        dp_rank=0,
+        allow_skip_drafts=True,
+    )
+
+    assert dp_group.calls == 0
+    assert forwarded[0]["kwargs"]["allow_skip_drafts"] is True
+
+
+def test_no_vote_is_taken_when_the_agreement_is_reused(
+    monkeypatch: pytest.MonkeyPatch,
+    forwarded: list[dict[str, Any]],
+) -> None:
+    """A dispatch that reuses an agreement already carries the group decision."""
+    _skip_dp_sync(monkeypatch, True)
+    _expert_drafter(monkeypatch, True)
+    dp_group = _FakeDPGroup(world_size=2, total_votes=1)
+    monkeypatch.setattr(patch_model_runner, "get_dp_group", lambda: dp_group)
+
+    patch_model_runner.dispatch_cg_and_sync_dp(
+        _FakeCudaGraphManager(_fake_vllm_config()),
+        num_reqs=1,
+        num_tokens=8,
+        uniform_token_count=None,
+        dp_size=2,
+        dp_rank=0,
+        allow_skip_drafts=True,
+        dp_sync_state=object(),
+    )
+
+    assert dp_group.calls == 0
     assert forwarded[0]["kwargs"]["allow_skip_drafts"] is True
 
 
@@ -149,18 +254,23 @@ def test_every_dp_rank_agrees_on_running_the_drafter(
     different number of drafter passes and leave unmatched EP/MC2 collectives
     behind; with it, both ranks run the drafter.
     """
-    monkeypatch.setattr(patch_model_runner, "should_skip_dp_coordination", lambda: True)
-    monkeypatch.setattr(patch_model_runner, "_drafter_needs_matching_collectives", lambda _cfg: True)
+    _skip_dp_sync(monkeypatch, True)
+    _expert_drafter(monkeypatch, True)
 
     # What the wrapper hands over per rank, with the rank-local values of the
-    # reported scenario.
+    # reported scenario. The group total is one vote out of two ranks.
     per_rank_allow = [True, False]
+    dp_group = _FakeDPGroup(world_size=2, total_votes=1)
+    monkeypatch.setattr(patch_model_runner, "get_dp_group", lambda: dp_group)
+
     for allow in per_rank_allow:
         patch_model_runner.dispatch_cg_and_sync_dp(
             _FakeCudaGraphManager(_fake_vllm_config()),
             num_reqs=1,
             num_tokens=8,
             uniform_token_count=None,
+            dp_size=2,
+            dp_rank=0,
             allow_skip_drafts=allow,
         )
 
@@ -169,9 +279,7 @@ def test_every_dp_rank_agrees_on_running_the_drafter(
 
     # Every rank now runs the drafter, so the number of drafter passes (and
     # with it the number of EP/MC2 collectives) is the same on both ranks.
-    agreed = _agreed_skip_drafts(forwarded_values)
-    assert agreed == [False, False]
-    assert len(set(agreed)) == 1
+    assert len(set(forwarded_values)) == 1
 
 
 @pytest.mark.parametrize(
