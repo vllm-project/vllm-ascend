@@ -669,6 +669,38 @@ def test_single_stream_hbm_engram_direct_packed_and_fused_hash(runtime, monkeypa
     model._engram_edp_buffer.fetch.assert_not_called()
 
 
+@pytest.mark.parametrize("dummy,ends", [(True, [0, 4]), (False, [0])])
+def test_noncollective_idle_rank_publishes_padded_hbm_gate_inputs(runtime, dummy, ends):
+    model = make_model()
+    model.engram_hash = Mock(use_slot_cache=False)
+    model._engram_overlap_enabled = False
+    model._engram_edp_buffer = Mock()
+    model._engram_use_packed_wkv = True
+    for layer in model.layers:
+        layer.engram.embed_tokens.dim = 64
+    buffers, mask = model._get_engram_input_buffers()
+    mask.zero_()
+    for values, scales in buffers.values():
+        values.view(torch.uint8).fill_(13)
+        scales.fill_(99)
+
+    result = model.prepare_engram_inputs(
+        torch.arange(4),
+        torch.arange(4),
+        4,
+        query_start_loc=torch.tensor(ends),
+        cg_mode=CUDAGraphMode.NONE,
+        force_dummy=dummy,
+    )
+
+    model._engram_edp_buffer.fetch.assert_not_called()
+    assert result["engram_mask"][:4].all() and not result["engram_mask"][4:].any()
+    for values, scales in result["engram_lookups"].values():
+        assert values.shape[0] >= 4 and scales.shape[0] >= 4
+        assert (values[:4].view(torch.uint8) == 0).all() and (scales[:4] == 127).all()
+        assert (values[4:].view(torch.uint8) == 13).all() and (scales[4:] == 99).all()
+
+
 def test_mask_wait_is_delayed_past_early_layer_compute(runtime):
     calls, _, _, _ = runtime
     model = make_model()
