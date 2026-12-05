@@ -950,6 +950,9 @@ class LoadSpec:
 class RequestTracker:
     # Request id
     req_id: str
+    # Conversation/session identity used for MemCache placement affinity.
+    session_id: str | None
+
     token_len: int
 
     # The block ids that has been allocated so far, grouped by KV cache group.
@@ -998,8 +1001,10 @@ class RequestTracker:
         num_mamba_speculative_blocks_by_group: dict[int, int] | None = None,
         block_sizes: list[int] | None = None,
         partial_tail_sent: bool = False,
+        session_id: str | None = None,
     ) -> None:
         self.req_id = req_id
+        self.session_id = session_id
         self.token_len = token_len
         self.num_mamba_speculative_blocks_by_group = num_mamba_speculative_blocks_by_group
         block_ids = allocated_block_ids_by_group
@@ -1077,6 +1082,8 @@ class RequestTracker:
 class ReqMeta:
     # Request id
     req_id: str
+    # Conversation/session identity used for MemCache placement affinity.
+    session_id: str | None
     # End token for full-block KV save.
     save_end_token: int
     # Token length after this scheduled step finishes.
@@ -1157,6 +1164,7 @@ class ReqMeta:
         load_key_block_offset: int = 0,
         load_last_block_key: str | None = None,
         load_keys: list[str] | None = None,
+        session_id: str | None = None,
         boundary_puts: list[BoundaryPut] | None = None,
         completed_token_len: int | None = None,
         publish_partial_tail: bool = False,
@@ -1165,6 +1173,7 @@ class ReqMeta:
         if token_len_chunk is None:
             token_len_chunk = 0 if save_end_token is None else save_end_token
         self.req_id = req_id
+        self.session_id = session_id
         self.token_len_chunk = token_len_chunk
         self.save_end_token = token_len_chunk if save_end_token is None else save_end_token
         self.target_token_len = token_len_chunk if target_token_len is None else target_token_len
@@ -1211,6 +1220,14 @@ class ReqMeta:
     @property
     def block_ids(self) -> list[int]:
         return self.block_ids_by_group[0] if self.block_ids_by_group else []
+
+    @property
+    def affinity_session_id(self) -> str:
+        """Identity used to co-locate one conversation's KV in MemCache."""
+        session_id = getattr(self, "session_id", None)
+        if isinstance(session_id, str) and session_id:
+            return session_id
+        return self.req_id
 
     @block_ids.setter
     def block_ids(self, block_ids: list[int] | list[list[int]]) -> None:
@@ -1366,6 +1383,7 @@ class ReqMeta:
         logger.debug("request:%s, meta save spec:%s, meta load spec:%s", tracker.req_id, not skip_save, load_spec)
         return ReqMeta(
             req_id=tracker.req_id,
+            session_id=tracker.session_id,
             token_len_chunk=num_tokens_to_save,
             save_end_token=num_tokens_to_save,
             target_token_len=target_token_len,
