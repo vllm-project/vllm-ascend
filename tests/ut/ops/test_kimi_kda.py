@@ -3,6 +3,7 @@
 
 from contextlib import contextmanager
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -488,6 +489,344 @@ def test_prefill_fuses_raw_gate_and_updates_v_first_state(lower_bound):
     assert chunk_kda_fwd.call_args.kwargs["safe_gate"] is (lower_bound is not None)
     assert chunk_kda_fwd.call_args.kwargs["lower_bound"] == (lower_bound if lower_bound is not None else -5.0)
     torch.testing.assert_close(recurrent_state[state_indices], final_state)
+
+
+def _make_prefill_attention(num_heads: int, head_dim: int, lower_bound: float | None = -4.0) -> Any:
+    attention: Any = AscendKimiK3DeltaAttention.__new__(AscendKimiK3DeltaAttention)
+    nn.Module.__init__(attention)
+    attention.head_dim = head_dim
+    attention.gate_lower_bound = lower_bound
+    attention.A_log = nn.Parameter(torch.randn(num_heads))
+    attention.dt_bias = nn.Parameter(torch.randn(num_heads * head_dim))
+
+    def _gather(state: torch.Tensor, indices: torch.Tensor, flags: torch.Tensor) -> torch.Tensor:
+        packed = state[indices].contiguous().clone()
+        packed[~flags.to(torch.bool)] = 0
+        return packed
+
+    attention._ascend_kda_state_copy = SimpleNamespace(
+        gather=_gather,
+        scatter=lambda state, packed, indices: state.__setitem__(indices, packed.to(state.dtype)),
+    )
+    attention._kda_state_copy_ready = True
+    return attention
+
+
+def test_prefill_uses_in_kernel_qk_l2norm_for_bf16_d128():
+    """BF16 head_dim=128 prefill at work_items >= 4096 uses in-kernel Q/K L2 norm on three-stage V2."""
+    # 64 heads * ceil(4033 / 64) chunks = 64 * 64 = 4096 work items.
+    num_heads, num_tokens = 64, 4033
+    attention = _make_prefill_attention(num_heads=num_heads, head_dim=128)
+    # Non-contiguous slices mirror packed QKV projection outputs.
+    q = torch.zeros(1, num_tokens, num_heads, 160, dtype=torch.bfloat16)[..., :128]
+    k = torch.zeros(1, num_tokens, num_heads, 160, dtype=torch.bfloat16)[..., :128]
+    v = torch.zeros(1, num_tokens, num_heads, 160, dtype=torch.bfloat16)[..., :128]
+    q[0, 0, 0, 0], q[0, -1, -1, -1] = 1.5, -2.25
+    k[0, 0, 0, 0], k[0, -1, -1, -1] = -0.5, 3.0
+    v[0, 0, 0, 0], v[0, -1, -1, -1] = 0.75, -1.25
+    assert not q.is_contiguous() and not k.is_contiguous() and not v.is_contiguous()
+    raw_gate = torch.zeros(1, num_tokens, num_heads, 128, dtype=torch.bfloat16)
+    beta = torch.zeros(1, num_tokens, num_heads, dtype=torch.float32)
+    recurrent_state = torch.zeros(2, num_heads, 128, 128, dtype=torch.float32)
+    state_indices = torch.tensor([1], dtype=torch.int32)
+    has_initial_state = torch.tensor([True])
+    metadata = SimpleNamespace(
+        cu_seqlens_host=(0, num_tokens),
+        cu_seqlens_kern=None,
+        keep_meta=None,
+        chunk_indices_chunk64_host=(0, 0),
+    )
+    output = torch.zeros(1, num_tokens, num_heads, 128, dtype=torch.bfloat16)
+    final_state = torch.ones(1, num_heads, 128, 128, dtype=torch.float32)
+    chunk_kda_fwd = MagicMock(return_value=(output, final_state, *([None] * 10)))
+
+    with (
+        patch(
+            "vllm.third_party.flash_linear_attention.ops.l2norm.l2norm_fwd",
+            side_effect=AssertionError("external l2norm_fwd must be skipped"),
+        ) as l2norm_mock,
+        patch("vllm_ascend.ops.kda.chunk_kda_fwd", new=chunk_kda_fwd),
+    ):
+        actual = attention._run_prefill(
+            q,
+            k,
+            v,
+            raw_gate,
+            beta,
+            recurrent_state,
+            state_indices,
+            has_initial_state,
+            metadata,
+        )
+
+    assert actual is output
+    l2norm_mock.assert_not_called()
+    assert chunk_kda_fwd.call_args.kwargs["use_qk_l2norm_in_kernel"] is True
+    for idx, src in enumerate((q, k, v)):
+        passed = chunk_kda_fwd.call_args.args[idx]
+        assert passed.is_contiguous()
+        assert torch.equal(passed, src)
+    torch.testing.assert_close(recurrent_state[state_indices], final_state)
+
+
+def test_prefill_compacts_empty_segments_for_v2_in_kernel_l2norm():
+    """Compacted cu_seqlens_kern and keep_meta preserve strictly increasing segments at work_items >= 4096."""
+    # 64 heads * (32 + 32) chunks = 4096 work items across two non-empty segments.
+    num_heads, num_tokens = 64, 4096
+    attention = _make_prefill_attention(num_heads=num_heads, head_dim=128)
+    q = torch.zeros(1, num_tokens, num_heads, 128, dtype=torch.bfloat16)
+    k = torch.zeros_like(q)
+    v = torch.zeros_like(q)
+    raw_gate = torch.zeros_like(q)
+    beta = torch.zeros(1, num_tokens, num_heads, dtype=torch.float32)
+    recurrent_state = torch.zeros(4, num_heads, 128, 128, dtype=torch.float32)
+    recurrent_state[0].fill_(7.5)
+    recurrent_state[1].fill_(2.0)
+    recurrent_state[2].fill_(9.5)
+    recurrent_state[3].fill_(4.0)
+    state_indices = torch.tensor([0, 1, 2, 3], dtype=torch.int32)
+    has_initial_state = torch.tensor([True, True, True, False])
+    metadata = SimpleNamespace(
+        cu_seqlens_host=(0, 0, 2048, 2048, 4096),
+        cu_seqlens_kern=(0, 2048, 4096),
+        keep_meta=torch.tensor([False, True, False, True]),
+        chunk_indices_chunk64_host=(0, 0, 1, 0),
+    )
+    output = torch.zeros_like(v)
+    final_state = torch.full((2, num_heads, 128, 128), 3.25, dtype=torch.float32)
+    chunk_kda_fwd = MagicMock(return_value=(output, final_state, *([None] * 10)))
+
+    with (
+        patch(
+            "vllm.third_party.flash_linear_attention.ops.l2norm.l2norm_fwd",
+            side_effect=AssertionError("external l2norm_fwd must be skipped"),
+        ) as l2norm_mock,
+        patch("vllm_ascend.ops.kda.chunk_kda_fwd", new=chunk_kda_fwd),
+    ):
+        actual = attention._run_prefill(
+            q,
+            k,
+            v,
+            raw_gate,
+            beta,
+            recurrent_state,
+            state_indices,
+            has_initial_state,
+            metadata,
+        )
+
+    assert actual is output
+    l2norm_mock.assert_not_called()
+    cu = chunk_kda_fwd.call_args.kwargs["cu_seqlens"]
+    assert cu == (0, 2048, 4096)
+    assert all(b > a for a, b in zip(cu, cu[1:]))
+    assert chunk_kda_fwd.call_args.kwargs["use_qk_l2norm_in_kernel"] is True
+    gathered = chunk_kda_fwd.call_args.kwargs["initial_state"]
+    assert gathered.shape[0] == 2
+    assert torch.all(gathered[0] == 2.0)
+    assert torch.all(gathered[1] == 0.0)
+    torch.testing.assert_close(recurrent_state[[1, 3]], final_state)
+    assert torch.all(recurrent_state[0] == 7.5)
+    assert torch.all(recurrent_state[2] == 9.5)
+
+
+@pytest.mark.parametrize(
+    ("num_heads", "cu_seqlens_host", "expected_in_kernel"),
+    [
+        # 63 heads * ceil(4097 / 64) = 63 * 65 = 4095 < 4096 -> keep single-kernel V1 path
+        (63, (0, 4097), False),
+        # 64 heads * ceil(4032 / 64) = 64 * 63 = 4032 < 4096 -> keep single-kernel V1 path
+        (64, (0, 4032), False),
+        # 64 heads * ceil(4033 / 64) = 64 * 64 = 4096 >= 4096 -> enable in-kernel L2 norm on V2
+        (64, (0, 4033), True),
+        # Multi-segment exact 4095 vs 4096: 63 * (32 + 33) = 4095 vs 64 * (32 + 32) = 4096
+        (63, (0, 2048, 4097), False),
+        (64, (0, 2048, 4096), True),
+    ],
+)
+def test_prefill_work_items_gate_boundary_4095_vs_4096(num_heads, cu_seqlens_host, expected_in_kernel):
+    """Exact 4095 vs 4096 work-item threshold aligns with fla_npu kChunkKdaFwdV2MinWorkItems."""
+    num_tokens = cu_seqlens_host[-1]
+    num_seqs = len(cu_seqlens_host) - 1
+    attention = _make_prefill_attention(num_heads=num_heads, head_dim=128)
+    q = torch.zeros(1, num_tokens, num_heads, 128, dtype=torch.bfloat16)
+    k = torch.zeros_like(q)
+    v = torch.zeros_like(q)
+    raw_gate = torch.zeros_like(q)
+    beta = torch.zeros(1, num_tokens, num_heads, dtype=torch.float32)
+    recurrent_state = torch.zeros(num_seqs, num_heads, 128, 128, dtype=torch.float32)
+    state_indices = torch.arange(num_seqs, dtype=torch.int32)
+    has_initial_state = torch.ones(num_seqs, dtype=torch.bool)
+    metadata = SimpleNamespace(
+        cu_seqlens_host=cu_seqlens_host,
+        cu_seqlens_kern=None,
+        keep_meta=None,
+        chunk_indices_chunk64_host=(0, 0),
+    )
+    output = torch.zeros_like(v)
+    final_state = torch.zeros_like(recurrent_state)
+    chunk_kda_fwd = MagicMock(return_value=(output, final_state, *([None] * 10)))
+
+    with (
+        patch("vllm.third_party.flash_linear_attention.ops.l2norm.l2norm_fwd", side_effect=lambda x: x) as l2norm_mock,
+        patch("vllm_ascend.ops.kda.chunk_kda_fwd", new=chunk_kda_fwd),
+    ):
+        actual = attention._run_prefill(
+            q,
+            k,
+            v,
+            raw_gate,
+            beta,
+            recurrent_state,
+            state_indices,
+            has_initial_state,
+            metadata,
+        )
+
+    assert actual is output
+    assert chunk_kda_fwd.call_args.kwargs["use_qk_l2norm_in_kernel"] is expected_in_kernel
+    assert l2norm_mock.call_count == (0 if expected_in_kernel else 2)
+
+
+@pytest.mark.parametrize(
+    ("q_dtype", "k_dtype", "v_dtype", "qk_dim", "v_dim"),
+    [
+        (torch.float16, torch.float16, torch.float16, 128, 128),
+        (torch.float32, torch.float32, torch.float32, 128, 128),
+        (torch.bfloat16, torch.bfloat16, torch.bfloat16, 64, 64),
+        (torch.bfloat16, torch.float32, torch.bfloat16, 128, 128),
+        (torch.bfloat16, torch.bfloat16, torch.float16, 128, 128),
+        (torch.bfloat16, torch.bfloat16, torch.bfloat16, 128, 64),
+    ],
+)
+def test_prefill_falls_back_to_external_l2norm_outside_bf16_d128(q_dtype, k_dtype, v_dtype, qk_dim, v_dim):
+    """Non-BF16 or non-128 head_dim inputs keep external l2norm_fwd fallback even at work_items >= 4096."""
+    # Keep work_items == 4096 so only dtype/head_dim guards trigger the fallback.
+    num_heads, num_tokens = 64, 4033
+    attention = _make_prefill_attention(num_heads=num_heads, head_dim=qk_dim)
+    q = torch.zeros(1, num_tokens, num_heads, qk_dim, dtype=q_dtype)
+    k = torch.zeros(1, num_tokens, num_heads, qk_dim, dtype=k_dtype)
+    v = torch.zeros(1, num_tokens, num_heads, v_dim, dtype=v_dtype)
+    raw_gate = torch.zeros(1, num_tokens, num_heads, qk_dim, dtype=q_dtype)
+    beta = torch.zeros(1, num_tokens, num_heads, dtype=torch.float32)
+    recurrent_state = torch.zeros(1, num_heads, v_dim, qk_dim, dtype=torch.float32)
+    state_indices = torch.tensor([0], dtype=torch.int32)
+    has_initial_state = torch.tensor([True])
+    metadata = SimpleNamespace(
+        cu_seqlens_host=(0, num_tokens),
+        cu_seqlens_kern=None,
+        keep_meta=None,
+        chunk_indices_chunk64_host=(0, 0),
+    )
+    output = torch.zeros_like(v)
+    final_state = torch.zeros_like(recurrent_state)
+    chunk_kda_fwd = MagicMock(return_value=(output, final_state, *([None] * 10)))
+
+    with (
+        patch("vllm.third_party.flash_linear_attention.ops.l2norm.l2norm_fwd", side_effect=lambda x: x) as l2norm_mock,
+        patch("vllm_ascend.ops.kda.chunk_kda_fwd", new=chunk_kda_fwd),
+    ):
+        actual = attention._run_prefill(
+            q,
+            k,
+            v,
+            raw_gate,
+            beta,
+            recurrent_state,
+            state_indices,
+            has_initial_state,
+            metadata,
+        )
+
+    assert actual is output
+    assert chunk_kda_fwd.call_args.kwargs["use_qk_l2norm_in_kernel"] is False
+    assert l2norm_mock.call_count == 2
+
+
+def test_prefill_handles_none_qkv_placeholders():
+    """Placeholder None Q/K/V inputs (used by state-copy tests) do not raise AttributeError."""
+    attention = _make_prefill_attention(num_heads=2, head_dim=4)
+    recurrent_state = torch.arange(2 * 2 * 3 * 4, dtype=torch.float32).reshape(2, 2, 3, 4)
+    state_indices = torch.tensor([0, 1], dtype=torch.int32)
+    has_initial_state = torch.tensor([True, False])
+    metadata = SimpleNamespace(
+        cu_seqlens_host=(0, 1, 2),
+        cu_seqlens_kern=None,
+        keep_meta=None,
+        chunk_indices_chunk64_host=(),
+    )
+    final_state = torch.full((2, 2, 3, 4), 17.0, dtype=torch.float32)
+    run_chunk_mock = MagicMock(return_value=("output", final_state))
+
+    with patch("vllm_ascend.ops.kimi_kda.run_chunk_kda", new=run_chunk_mock):
+        actual = attention._run_prefill(
+            None,
+            None,
+            None,
+            None,
+            None,
+            recurrent_state,
+            state_indices,
+            has_initial_state,
+            metadata,
+        )
+
+    assert actual == "output"
+    assert run_chunk_mock.call_args.kwargs["use_qk_l2norm_in_kernel"] is False
+    torch.testing.assert_close(recurrent_state, final_state)
+
+
+@pytest.mark.parametrize(
+    "cu_seqlens_host",
+    [
+        (0, 0, 4096),
+        (0, 4096, 4096),
+        (),
+        (0,),
+        torch.tensor([0, 4096], dtype=torch.int32),
+    ],
+)
+def test_prefill_falls_back_to_external_l2norm_for_non_strict_cu_seqlens(cu_seqlens_host):
+    """Non-strict, degenerate, or tensor cu_seqlens fall back to external l2norm_fwd even at work_items >= 4096."""
+    num_heads, num_tokens = 64, 4096
+    attention = _make_prefill_attention(num_heads=num_heads, head_dim=128)
+    q = torch.zeros(1, num_tokens, num_heads, 128, dtype=torch.bfloat16)
+    k = torch.zeros_like(q)
+    v = torch.zeros_like(q)
+    raw_gate = torch.zeros_like(q)
+    beta = torch.zeros(1, num_tokens, num_heads, dtype=torch.float32)
+    recurrent_state = torch.zeros(2, num_heads, 128, 128, dtype=torch.float32)
+    state_indices = torch.tensor([0, 1], dtype=torch.int32)
+    has_initial_state = torch.tensor([True, True])
+    metadata = SimpleNamespace(
+        cu_seqlens_host=cu_seqlens_host,
+        cu_seqlens_kern=None,
+        keep_meta=None,
+        chunk_indices_chunk64_host=(0, 0, 0, 1),
+    )
+    output = torch.zeros_like(v)
+    final_state = torch.zeros_like(recurrent_state)
+    chunk_kda_fwd = MagicMock(return_value=(output, final_state, *([None] * 10)))
+
+    with (
+        patch("vllm.third_party.flash_linear_attention.ops.l2norm.l2norm_fwd", side_effect=lambda x: x) as l2norm_mock,
+        patch("vllm_ascend.ops.kda.chunk_kda_fwd", new=chunk_kda_fwd),
+    ):
+        actual = attention._run_prefill(
+            q,
+            k,
+            v,
+            raw_gate,
+            beta,
+            recurrent_state,
+            state_indices,
+            has_initial_state,
+            metadata,
+        )
+
+    assert actual is output
+    assert chunk_kda_fwd.call_args.kwargs["use_qk_l2norm_in_kernel"] is False
+    assert l2norm_mock.call_count == 2
 
 
 @pytest.mark.parametrize("lower_bound", [None, -4.0])
