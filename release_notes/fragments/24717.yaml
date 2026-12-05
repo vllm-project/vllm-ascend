@@ -1,0 +1,4 @@
+pr: 24717
+entries:
+  - category: bugfix
+    text: Fixed device-resident FP8 PLE lookup for Qwen4 on Ascend 950DT when Engram CPU offload is disabled.
