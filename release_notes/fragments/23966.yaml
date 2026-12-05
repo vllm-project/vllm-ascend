@@ -1,0 +1,16 @@
+pr: 23966
+entries:
+  - category: feature
+    text: >-
+      Users running GDN RecoverSSM (`--use-replayssm`) on Ascend A3 can now
+      select `"gdn_recoverssm_backend": "a3_tilelang"` in `--additional-config`
+      to enable the opt-in TileLang verify, commit, and convolution-history
+      compaction kernels with fused gated RMSNorm.
+    hardware: [A3]
+  - category: bugfix
+    text: >-
+      Fixed Ascend A3 GDN RecoverSSM Triton kernel compilation/tiling issues for
+      long convolution histories and CANN 9.3, and allowed PD-disaggregated
+      Mooncake decode nodes with `--use-replayssm` to pair with prefill nodes
+      that keep RecoverSSM disabled (both pull and push transfer modes).
+    hardware: [A3]

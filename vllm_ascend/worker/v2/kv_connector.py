@@ -55,13 +55,18 @@ class MambaCopyKVConnector(KVConnector):
     upstream class or the shared no-op connector used during profiling.
     """
 
-    def __init__(self, connector: KVConnector, copy_mamba_state: Callable[[], None]) -> None:
+    def __init__(
+        self,
+        connector: KVConnector,
+        copy_mamba_state: Callable[[], None] | None = None,
+    ) -> None:
         self._connector = connector
         self._copy_mamba_state = copy_mamba_state
 
     def pre_forward(self, scheduler_output: "SchedulerOutput", *args: Any, **kwargs: Any) -> None:
         self._connector.pre_forward(scheduler_output, *args, **kwargs)
-        self._copy_mamba_state()
+        if self._copy_mamba_state is not None:
+            self._copy_mamba_state()
 
     def finish_forward(self) -> None:
         self._connector.finish_forward()
