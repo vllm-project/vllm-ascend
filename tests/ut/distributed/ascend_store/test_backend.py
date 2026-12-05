@@ -1227,6 +1227,34 @@ class TestMooncakeBackendMethods(unittest.TestCase):
 # =========================================================================
 # MooncakeBackend store QoS validation (ASCEND_GLOBAL_RESOURCE_CONFIG)
 # =========================================================================
+    def test_close_releases_the_store_client(self):
+        b = self._make_backend()
+        store = b.store
+        b.close()
+        store.close.assert_called_once_with()
+        self.assertIsNone(b.store)
+        self.assertFalse(b._store_initialized)
+
+    def test_close_is_idempotent_and_tolerates_an_uninitialized_store(self):
+        b = self._make_backend()
+        b.store = None
+        b.close()
+        b.close()
+        self.assertIsNone(b.store)
+        b2 = self._make_backend()
+        b2.close()
+        b2.close()
+        self.assertIsNone(b2.store)
+        self.assertFalse(b2._store_initialized)
+
+    def test_close_does_not_raise_when_the_store_rejects_close(self):
+        # connector shutdown must stay exception-free even if the native client refuses
+        b = self._make_backend()
+        b.store.close.side_effect = RuntimeError("native teardown failed")
+        b.close()
+        self.assertIsNone(b.store)
+
+
 class TestMooncakeStoreQosValidation(unittest.TestCase):
     _ENV = "ASCEND_GLOBAL_RESOURCE_CONFIG"
 
