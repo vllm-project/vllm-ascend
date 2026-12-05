@@ -380,15 +380,15 @@ static ge::graphStatus Tiling4AddRmsNormBias(gert::TilingContext* context)
 
     // Dispatch before GetCompileParameters subtracts the legacy UB reserve.
     auto compileInfo = reinterpret_cast<const AddRmsNormBiasCompileInfo*>(context->GetCompileInfo());
-    platform_ascendc::SocVersion socVersion;
+    NpuArch npuArch;
     if (compileInfo != nullptr) {
-        socVersion = compileInfo->socVersion;
+        npuArch = compileInfo->npuArch;
     } else {
         OP_CHECK_NULL_WITH_CONTEXT(context, context->GetPlatformInfo());
         auto platform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
-        socVersion = platform.GetSocVersion();
+        npuArch = platform.GetCurNpuArch();
     }
-    if (socVersion == platform_ascendc::SocVersion::ASCEND950) {
+    if (npuArch == NpuArch::DAV_3510 || npuArch == NpuArch::DAV_9201) {
         return addRmsNormBiasRegbase::TilingAddRmsNormBiasRegbase(context);
     }
 
@@ -446,6 +446,7 @@ static ge::graphStatus TilingPrepare4AddRmsNormBias(gert::TilingParseContext* co
     auto ascendcPlatform = platform_ascendc::PlatformAscendC(platformInfo);
 
     compileInfo->socVersion = ascendcPlatform.GetSocVersion();
+    compileInfo->npuArch = ascendcPlatform.GetCurNpuArch();
     compileInfo->totalCoreNum = ascendcPlatform.GetCoreNumAiv();
     ascendcPlatform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, compileInfo->totalUbSize);
 

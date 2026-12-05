@@ -18,11 +18,20 @@
  * \brief
  */
 
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201)
+#include "arch92/add_rms_norm_bias_regbase.h"
+#include "arch92/add_rms_norm_bias_regbase_split_d.h"
+#else
 #include "arch35/add_rms_norm_bias_regbase.h"
 #include "arch35/add_rms_norm_bias_regbase_split_d.h"
+#endif
 
 using namespace AscendC;
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201)
+using namespace AddRmsNormBiasA6;
+#else
 using namespace AddRmsNormBiasA5;
+#endif
 
 extern "C" __global__ __aicore__ void add_rms_norm_bias(
     GM_ADDR x1, GM_ADDR x2, GM_ADDR gamma, GM_ADDR beta, GM_ADDR y, GM_ADDR rstd,
