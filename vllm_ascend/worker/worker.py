@@ -1499,6 +1499,16 @@ class NPUWorker(GPUWorker):
         self.model_runner.reload_weights(*args, **kwargs)
         self._refresh_recurrent_gate_biases()
 
+    def compute_weight_checksums(self) -> dict[str, str]:
+        if get_ascend_config().input_embedding_host_vmm:
+            raise RuntimeError("Weight checksums are unavailable with Host VMM input embeddings")
+        return super().compute_weight_checksums()
+
+    def reset_weights(self) -> None:
+        if get_ascend_config().input_embedding_host_vmm:
+            raise RuntimeError("Weight reset is unavailable with Host VMM input embeddings")
+        super().reset_weights()
+
     def check_health(self) -> None:
         logger.debug("check_health starting for rank %s...", self.local_rank)
         card_id, reason = resolve_card_id_for_health(self.device.index)
