@@ -228,6 +228,16 @@ def test_provider_yaml_custom_handlers_resolve(monkeypatch):
 
 
 def test_provider_yaml_symbols_exist_in_current_vllm_ascend_source():
+    """Every configured symbol must resolve in the current source tree.
+
+    This is the maintenance contract for symbol hooks: the ms framework
+    mounts handlers by qualified name, so renaming or refactoring a hooked
+    callable -- including private methods such as
+    ``NPUModelRunner._sync_num_computed_tokens`` -- silently drops the
+    metric unless the yaml entry travels with the rename. This test fails
+    first; a failure here means "update the yaml entry, or drop it
+    deliberately", never "rename the method and hope".
+    """
     config_paths = sorted((_PACKAGE_ROOT / "config").glob("*.yaml"))
     assert config_paths
     config = _load_all_provider_configs(config_paths)
@@ -1150,17 +1160,22 @@ def test_async_seq_lens_update_handler_records_duration(monkeypatch):
     metrics = Mock()
     _install_provider_api(monkeypatch, MetricType=metric_type, get_metric_recorder=lambda: metrics)
     async_scheduling = _load_feature_handlers(monkeypatch, "test_async_seq_lens_handler", "async_scheduling")
-    sys.modules[_COMMON_MODULE].set_metric_level("detail")
     calls = []
 
     def fake_update(runner, scheduler_output, num_seqs):
         calls.append((scheduler_output, num_seqs))
         return "ok"
 
-    result = async_scheduling.async_scheduling_seq_lens_update_handler(fake_update, Mock(), "sched", 2)
-
-    assert result == "ok"
+    # basic: passthrough, the update runs but nothing is recorded.
+    sys.modules[_COMMON_MODULE].set_metric_level("basic")
+    assert async_scheduling.async_scheduling_seq_lens_update_handler(fake_update, Mock(), "sched", 2) == "ok"
     assert calls == [("sched", 2)]
+    metrics.record_metric.assert_not_called()
+
+    # detail: the update runs and a duration observation is recorded.
+    sys.modules[_COMMON_MODULE].set_metric_level("detail")
+    assert async_scheduling.async_scheduling_seq_lens_update_handler(fake_update, Mock(), "sched", 2) == "ok"
+    assert calls == [("sched", 2), ("sched", 2)]
     assert metrics.record_metric.call_args.args[0] == "async_scheduling:seq_lens_update_ms"
     assert metrics.record_metric.call_args.kwargs["value"] >= 0
     assert metrics.record_metric.call_args.kwargs["labels"] == {}

@@ -35,6 +35,7 @@ _SEQ_LENS_SPEC = MetricSpec(
     "async_scheduling:seq_lens_update_ms",
     MetricType.HISTOGRAM,
     (),
+    level=METRIC_LEVEL_DETAIL,
 )
 _D2H_SYNC_SPEC = MetricSpec(
     "async_scheduling:d2h_sync_ms",

@@ -1632,7 +1632,16 @@ class NPUModelRunner(GPUModelRunner):
             self.num_computed_tokens_event.record()
 
     def _sync_num_computed_tokens(self):
-        """Block until the num_computed_tokens D2H copy has landed."""
+        """Block until the num_computed_tokens D2H copy has landed.
+
+        Stable symbol contract: ``async_scheduling_metrics.yaml`` mounts
+        ``async_scheduling_d2h_sync_handler`` on this method by qualified
+        name, so renaming or inlining it silently drops the
+        ``async_scheduling:d2h_sync_ms`` metric. Keep the yaml entry in
+        sync when refactoring (``test_provider_yaml_symbols_exist_in_current_vllm_ascend_source``
+        fails first). Retire the method together with its yaml entry once
+        the v2 model runner pipeline is stable.
+        """
         self.num_computed_tokens_event.synchronize()
 
     def _update_seq_lens_cpu(

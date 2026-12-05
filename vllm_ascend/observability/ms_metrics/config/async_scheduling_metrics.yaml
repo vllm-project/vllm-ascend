@@ -5,9 +5,9 @@
 # not mounted: counting them needs the running queue from the upstream
 # scheduler.
 #
-# seq_lens_update_ms is recorded at the default basic level, like the other
-# per-step executor durations. d2h_sync_ms stays detail level: it adds a bound
-# method object on a path that runs every step.
+# Both rows are detail level: they take a wall-clock reading on a path that
+# runs every step, so sampling only happens at detail; basic keeps the
+# per-step path free of clock reads.
 #
 # d2h_sync_ms only emits samples when that call really waits on the D2H copy:
 # a speculator is active, or speculative PP keeps the CPU token counts in sync
