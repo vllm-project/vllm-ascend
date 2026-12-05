@@ -25,6 +25,7 @@ caching contract are pinned here.
 """
 
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -32,8 +33,10 @@ import torch
 
 from tests.e2e.common.rlhf.weight_transfer import reference_check as utils
 from tests.e2e.common.rlhf.weight_transfer import weight_source
-from tests.e2e.common.rlhf.weight_transfer.case import DEEPSEEK_V4_VISION_CASE, MODEL_CASES
+from tests.e2e.common.rlhf.weight_transfer.case import DEEPSEEK_V4_VISION_CASE, MODEL_CASES, QWEN3_EAGLE3_CASE
+from tests.e2e.common.rlhf.weight_transfer.draft import assert_graph_execution_reused
 from tests.e2e.common.rlhf.weight_transfer.reference_check import (
+    draft_serve_args,
     live_update_serve_args,
     reference_serve_args,
     reference_signature,
@@ -114,6 +117,78 @@ def test_reference_and_lane_share_the_measurement_conditions():
     # same allocation pool instead of a differently-allocated one; the reference
     # itself never sleeps.
     assert lane["--enable-sleep-mode"] is reference["--enable-sleep-mode"] is True
+
+
+def test_draft_serve_args_preserve_default_hccl_and_single_worker(tmp_path):
+    flags = _flag_map(draft_serve_args(tmp_path, QWEN3_EAGLE3_CASE, PORT, enforce_eager=True, live=True))
+
+    assert flags["--weight-transfer-config"] == '{"backend": "hccl"}'
+    assert flags["--tensor-parallel-size"] == "1"
+    assert flags["--enforce-eager"] is True
+    assert "--enable-sleep-mode" not in flags
+
+
+def test_draft_ipc_cold_and_live_servers_share_tp2_graph_configuration(tmp_path):
+    cold = _flag_map(
+        draft_serve_args(
+            tmp_path,
+            QWEN3_EAGLE3_CASE,
+            PORT,
+            live=False,
+            enforce_eager=False,
+            backend="npu_ipc",
+            tensor_parallel_size=2,
+        )
+    )
+    live = _flag_map(
+        draft_serve_args(
+            tmp_path,
+            QWEN3_EAGLE3_CASE,
+            PORT,
+            live=True,
+            enforce_eager=False,
+            backend="npu_ipc",
+            tensor_parallel_size=2,
+        )
+    )
+
+    assert live.pop("--weight-transfer-config") == '{"backend": "npu_ipc"}'
+    assert live == cold
+    assert live["--tensor-parallel-size"] == "2"
+    compilation_config = live["--compilation-config"]
+    assert isinstance(compilation_config, str)
+    assert compilation_config.startswith('{"cudagraph_mode": "FULL_DECODE_ONLY"')
+
+
+@pytest.mark.parametrize("failure", ["second-rank-no-replay", "missing-rank"])
+def test_draft_graph_reuse_requires_both_tp2_workers(failure):
+    tensor_parallel_size = 2
+    managers = ("target.full_cudagraph_manager", "draft.full_cudagraph_manager")
+    before: list[dict[str, Any]] = [
+        {
+            "graphs": {name: {"manager_id": rank, "graph_ids": {"batch=1": rank}} for name in managers},
+            "captures": dict.fromkeys(managers, 0),
+            "replays": dict.fromkeys(managers, 1),
+        }
+        for rank in range(tensor_parallel_size)
+    ]
+    after = [
+        {**previous, "replays": {name: count + 1 for name, count in previous["replays"].items()}} for previous in before
+    ]
+    assert_graph_execution_reused(before, after, tensor_parallel_size=tensor_parallel_size)
+
+    if failure == "second-rank-no-replay":
+        # Rank 0 and rank 1's target still replay; rank 1's draft must also advance.
+        draft_manager = managers[1]
+        after[1]["replays"][draft_manager] = before[1]["replays"][draft_manager]
+        message = "Worker 1: draft executed no full graph replay"
+    else:
+        # Equal snapshot lengths are insufficient if both omit the second worker.
+        before, after = before[:1], after[:1]
+        message = "Missing worker graph execution records"
+
+    with pytest.raises(AssertionError, match=message):
+        assert_graph_execution_reused(before, after, tensor_parallel_size=tensor_parallel_size)
 
 
 @pytest.fixture
