@@ -18,6 +18,8 @@
 #
 from collections.abc import Callable, Hashable, Mapping
 from contextlib import contextmanager
+from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 import torch
@@ -47,7 +49,12 @@ from vllm_ascend.compilation.updatable_graph import (
     UpdatableGraph,
 )
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
-from vllm_ascend.utils import use_updatable_graph
+from vllm_ascend.utils import (
+    requires_lmhead_dp_sync,
+    should_skip_allreduce_across_dp_group,
+    use_updatable_graph,
+)
+from vllm_ascend.worker.v2.kv_connector import kv_connector_tree
 from vllm_ascend.worker.v2.utils import communicator_switch
 
 
@@ -90,6 +97,11 @@ class AscendGraphManagerMixin:
             self.breakable_cg_runner = BreakableACLGraphWrapper(model, self.vllm_config, key_fn=key_fn)
 
 
+@dataclass(frozen=True)
+class _ResidentFullDescriptor(BatchExecutionDescriptor):
+    """Keep the same shape under a separate target graph key."""
+
+
 class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
     """ACL Model Cuda Graph Manager for Ascend NPUs."""
 
@@ -117,6 +129,8 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         )
         self.breakable_cg_runner: BreakableACLGraphWrapper | None = None
         self.model_runner = model_runner
+        self._hisparse_resident_graphs: dict[BatchExecutionDescriptor, _ResidentFullDescriptor] = {}
+        self._hisparse_resident_context = None
         self.update_stream = self.model_runner.update_stream
         expert_offload.prepare_graph_capture(self, super().needs_capture)
         self.capture_sizes = collect_sorted_captured_token_sizes(self._capture_descs)
@@ -125,6 +139,17 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
 
     def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """Override run_fullgraph to update full graph params in run_fullgraph."""
+        resident_desc = self._hisparse_resident_graphs.get(desc)
+        if resident_desc is not None and resident_desc in self.graphs and self._hisparse_resident_context is not None:
+            worker, target = self._hisparse_resident_context
+            # TP ranks share the scheduler's page tables. On supported DP
+            # consumers the graph descriptor is already rank-local; only
+            # attention changes between these two graphs.
+            if worker._in_step and target.view is not None and target.all_context_pages_resident:
+                desc = resident_desc
+                logger.info_once("HiSparse Target ACLGraph selected the resident graph.")
+            elif worker._in_step:
+                logger.info_once("HiSparse Target ACLGraph selected the normal graph.")
         num_tokens = desc.num_tokens
         assert self.update_stream is not None
         with set_current_vllm_config(self.vllm_config):
@@ -203,6 +228,75 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         graph.update(self.update_stream, resolved_tasks)
         return ret
 
+    def _capture_hisparse_resident_graphs(self, capture: Callable[[], None], attn_groups) -> None:
+        parallel = self.vllm_config.parallel_config
+        config = getattr(self.model_runner, "ascend_config", None)
+        if (
+            config is None
+            or not (config.enable_hisparse_cpu_lru or config.enable_hisparse_device_resolver)
+            or parallel.prefill_context_parallel_size != 1
+            or self.cudagraph_mode.mixed_mode() == CUDAGraphMode.FULL
+        ):
+            return
+        if parallel.data_parallel_size > 1 and (
+            not should_skip_allreduce_across_dp_group(self.vllm_config)
+            or requires_lmhead_dp_sync(self.vllm_config)
+        ):
+            # Limit rank-local graph selection to the existing DP execution
+            # mode that supports rank-local graph descriptors.
+            return
+        from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
+
+        from vllm_ascend.attention.sfa_v1 import AscendSFABackend
+        from vllm_ascend.hisparse.cache_ops import capture_with_device_resolver
+        from vllm_ascend.hisparse.connector import HiSparseConnector
+
+        if not has_kv_transfer_group() or getattr(self.model_runner, "use_fia", False):
+            return
+        with set_current_vllm_config(self.vllm_config):
+            if _get_graph_update_backend(attn_groups) is not AscendSFABackend:
+                return
+        connector = next(
+            (child for child in kv_connector_tree(get_kv_transfer_group()) if isinstance(child, HiSparseConnector)),
+            None,
+        )
+        if connector is None:
+            return
+        worker = connector.connector_worker
+        if worker is None or not worker._initialized:
+            return
+        target = next((cache for cache in worker.cache_handles if not cache.draft_layer), None)
+        if target is None or target.view is None:
+            return
+
+        normal_descs = self._capture_descs
+        alternates = {
+            desc: _ResidentFullDescriptor(**vars(desc))
+            for desc in normal_descs.get(CUDAGraphMode.FULL, ())
+            if desc.num_ubatches == 1
+        }
+        if not alternates:
+            return
+        primary_stream = self.capture_stream
+        sample_limit = getattr(self, "_max_full_descs_to_capture", None)
+        sample_deltas = getattr(self, "_capture_mem_samples", None)
+        try:
+            self._capture_descs = {CUDAGraphMode.FULL: list(alternates.values())}
+            # The outer graph-memory measurement includes this full alternate
+            # set. Keep only primary graph samples in its extrapolation input.
+            self._max_full_descs_to_capture = None
+            self._capture_mem_samples = None
+            with capture_with_device_resolver():
+                capture()
+        finally:
+            self._capture_descs = normal_descs
+            self._max_full_descs_to_capture = sample_limit
+            self._capture_mem_samples = sample_deltas
+            self.capture_stream = primary_stream
+        self._hisparse_resident_graphs = alternates
+        self._hisparse_resident_context = (worker, target)
+        logger.info("Captured %d resident HiSparse Target ACLGraphs.", len(alternates))
+
     def capture(
         self,
         model: nn.Module,
@@ -221,21 +315,24 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         """Capture CUDA graphs for model forward pass."""
         metadata = getattr(model_state, "device_metadata", None)
         model = ModelWithContext(model, device_metadata=metadata)
+        capture = partial(
+            super().capture,
+            model,
+            model_state,
+            input_buffers,
+            intermediate_tensors,
+            block_tables,
+            attn_groups,
+            kv_cache_config,
+            pcp_manager=pcp_manager,
+            use_aux_hidden_state_outputs=use_aux_hidden_state_outputs,
+            lora_capture_hook=lora_capture_hook,
+            progress_bar_desc=progress_bar_desc,
+        )
         try:
             with communicator_switch():
-                return super().capture(
-                    model,
-                    model_state,
-                    input_buffers,
-                    intermediate_tensors,
-                    block_tables,
-                    attn_groups,
-                    kv_cache_config,
-                    pcp_manager=pcp_manager,
-                    use_aux_hidden_state_outputs=use_aux_hidden_state_outputs,
-                    lora_capture_hook=lora_capture_hook,
-                    progress_bar_desc=progress_bar_desc,
-                )
+                capture()
+                self._capture_hisparse_resident_graphs(capture, attn_groups)
         finally:
             # Input preparation can fail before ModelWithContext.forward runs.
             if metadata is not None:

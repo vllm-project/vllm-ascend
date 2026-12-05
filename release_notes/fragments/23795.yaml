@@ -1,0 +1,5 @@
+pr: 23795
+entries:
+  - category: feature
+    text: On Ascend A3, the optional enable_hisparse_c8_overlap setting lets packed INT8 HiSparse attention load cold KV rows from host memory and compute attention in a fused kernel during decode.
+    hardware: [A3]

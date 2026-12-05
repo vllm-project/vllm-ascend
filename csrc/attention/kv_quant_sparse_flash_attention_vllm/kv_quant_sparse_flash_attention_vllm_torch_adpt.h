@@ -16,6 +16,7 @@
 #ifndef KV_QUANT_SPARSE_FLASH_ATTENTION_VLLM_TORCH_ADPT_H
 #define KV_QUANT_SPARSE_FLASH_ATTENTION_VLLM_TORCH_ADPT_H
 
+
 namespace vllm_ascend {
 
 namespace {
@@ -131,6 +132,7 @@ npu_kv_quant_sparse_flash_attention_vllm(
 
     char *layout_query_ptr = const_cast<char *>(layout_query_str.c_str());
     char *layout_kv_ptr = const_cast<char *>(layout_kv_str.c_str());
+    const c10::optional<at::Tensor> no_hisparse_input;
 
     EXEC_NPU_CMD(
         aclnnKvQuantSparseFlashAttentionVllm,
@@ -143,6 +145,8 @@ npu_kv_quant_sparse_flash_attention_vllm(
         block_table,
         actual_seq_lengths_query,
         actual_seq_lengths_kv,
+        no_hisparse_input,
+        no_hisparse_input,
         scale_value,
         key_quant_mode,
         value_quant_mode,
@@ -163,6 +167,7 @@ npu_kv_quant_sparse_flash_attention_vllm(
     return std::tuple<at::Tensor, at::Tensor, at::Tensor>(
         attention_output, softmax_max, softmax_sum);
 }
+
 }  // namespace vllm_ascend
 
 #endif  // KV_QUANT_SPARSE_FLASH_ATTENTION_VLLM_TORCH_ADPT_H

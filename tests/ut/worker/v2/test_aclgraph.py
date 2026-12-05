@@ -9,8 +9,13 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 from vllm.config.compilation import CUDAGraphMode
+from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 
 from vllm_ascend.ascend_forward_context import MoECommType
+from vllm_ascend.attention.sfa_v1 import AscendSFABackend
+from vllm_ascend.hisparse.cache_ops import in_hisparse_resident_target_capture
+from vllm_ascend.hisparse.connector import HiSparseConnector
+from vllm_ascend.worker.v2 import aclgraph_utils as target_aclgraph
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph import (
     AutoRegressiveAclGraphManager,
     CudaGraphManager,
@@ -39,6 +44,111 @@ def _graph_config(pcp_size: int = 1) -> SimpleNamespace:
 
 def _query_shape(query_len):
     return {"decode_query_lens": {query_len: 8}}
+
+
+@pytest.mark.parametrize(
+    ("cpu_lru", "device_resolver", "dp_size", "skip_dp_sync", "lmhead_sync", "captures"),
+    [
+        (True, False, 1, False, False, True),
+        (False, True, 1, False, False, True),
+        (False, False, 1, False, False, False),
+        (True, False, 16, True, False, True),
+        (True, False, 16, False, False, False),
+        (True, False, 16, True, True, False),
+    ],
+    ids=[
+        "cpu-lru-dp1",
+        "device-resolver-dp1",
+        "default-resolver-dp1",
+        "multi-connector-rank-local",
+        "dp-sync-required",
+        "lmhead-sync-required",
+    ],
+)
+def test_capture_resident_target_graph_respects_dp_policy(
+    cpu_lru, device_resolver, dp_size, skip_dp_sync, lmhead_sync, captures
+):
+    manager = target_aclgraph.ModelAclGraphManager.__new__(target_aclgraph.ModelAclGraphManager)
+    manager.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(data_parallel_size=dp_size, prefill_context_parallel_size=1)
+    )
+    manager.model_runner = SimpleNamespace(
+        ascend_config=SimpleNamespace(
+            enable_hisparse_cpu_lru=cpu_lru, enable_hisparse_device_resolver=device_resolver
+        )
+    )
+    manager.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
+    manager.capture_stream = object()
+    desc = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=4, num_reqs=1)
+    original = {CUDAGraphMode.FULL: [desc]}
+    manager._capture_descs = original
+    manager._hisparse_resident_graphs = {}
+    manager._hisparse_resident_context = None
+    target = SimpleNamespace(draft_layer=False, view=object())
+    worker = SimpleNamespace(_initialized=True, cache_handles=[target])
+    hisparse = HiSparseConnector.__new__(HiSparseConnector)
+    hisparse.connector_worker = worker
+    connector = hisparse if dp_size == 1 else SimpleNamespace(sub_connectors=[object(), hisparse])
+    captured = []
+
+    def capture():
+        assert in_hisparse_resident_target_capture()
+        captured.extend(manager._capture_descs[CUDAGraphMode.FULL])
+
+    with (
+        patch.object(target_aclgraph, "should_skip_allreduce_across_dp_group", return_value=skip_dp_sync, create=True),
+        patch.object(target_aclgraph, "requires_lmhead_dp_sync", return_value=lmhead_sync, create=True),
+        patch.object(target_aclgraph, "set_current_vllm_config", return_value=nullcontext()),
+        patch.object(target_aclgraph, "_get_graph_update_backend", return_value=AscendSFABackend),
+        patch("vllm.distributed.kv_transfer.has_kv_transfer_group", return_value=True),
+        patch("vllm.distributed.kv_transfer.get_kv_transfer_group", return_value=connector),
+    ):
+        manager._capture_hisparse_resident_graphs(capture, [])
+
+    assert manager._capture_descs is original
+    assert not in_hisparse_resident_target_capture()
+    if captures:
+        alternate = manager._hisparse_resident_graphs[desc]
+        assert captured == [alternate]
+        assert alternate != desc
+        assert vars(alternate) == vars(desc)
+        assert manager._hisparse_resident_context == (worker, target)
+    else:
+        assert not captured
+        assert manager._hisparse_resident_graphs == {}
+        assert manager._hisparse_resident_context is None
+
+
+@pytest.mark.parametrize(
+    ("in_step", "all_resident", "has_view", "uses_resident_graph"),
+    [(True, True, True, True), (True, False, True, False), (False, True, True, False), (True, True, False, False)],
+    ids=["resident", "cold", "dummy", "missing-view"],
+)
+def test_replay_selects_resident_target_graph_for_live_resident_pages(
+    in_step, all_resident, has_view, uses_resident_graph
+):
+    manager = target_aclgraph.ModelAclGraphManager.__new__(target_aclgraph.ModelAclGraphManager)
+    manager.vllm_config = object()
+    manager.model_runner = SimpleNamespace(attn_groups=[], model_state=SimpleNamespace(attn_metadata={}))
+    manager.update_stream = object()
+    desc = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=4, num_reqs=1)
+    alternate = target_aclgraph._ResidentFullDescriptor(**vars(desc))
+    manager._hisparse_resident_graphs = {desc: alternate}
+    manager.graphs = {desc: object(), alternate: object()}
+    target = SimpleNamespace(view=object() if has_view else None, all_context_pages_resident=all_resident)
+    manager._hisparse_resident_context = (SimpleNamespace(_in_step=in_step), target)
+    output = object()
+
+    with (
+        patch.object(target_aclgraph, "set_current_vllm_config", return_value=nullcontext()),
+        patch.object(target_aclgraph, "_get_graph_update_backend", return_value=AscendSFABackend),
+        patch.object(target_aclgraph, "use_updatable_graph", return_value=True),
+        patch.object(manager, "_updatable_graph_replay", return_value=output) as replay,
+    ):
+        assert manager.run_fullgraph(desc) is output
+
+    expected = alternate if uses_resident_graph else desc
+    replay.assert_called_once_with(expected, {})
 
 
 def test_init_draft_prefill_graph():

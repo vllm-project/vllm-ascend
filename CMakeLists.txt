@@ -58,6 +58,14 @@ set(VLLM_ASCEND_CUSTOM_OP
     ${KERNEL_FILES}
 )
 
+if(SOC_VERSION MATCHES "ascend910_93.*")
+    list(APPEND VLLM_ASCEND_CUSTOM_OP
+        ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/hisparse/hit_marks.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/hisparse/miss_resolver.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/hisparse/fallback_resolver.cpp
+    )
+endif()
+
 if(SOC_VERSION MATCHES "ascend310p.*|ascend950")
     message(STATUS "Hardware ${SOC_VERSION} detected: skip vllm_ascend_kernels compile")
 else()

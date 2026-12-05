@@ -1,0 +1,9 @@
+pr: 24684
+entries:
+  - category: feature
+    text: >-
+      Added an opt-in device resolver for supported fused INT8 HiSparse decode shapes on Ascend A3.
+      Set `enable_hisparse_device_resolver` in `additional_config` with C8 overlap enabled and CPU LRU disabled.
+      Fully resident Target decode steps can replay the resident ACLGraph with this option enabled.
+      The device resolver is off by default.
+    hardware: [A3]

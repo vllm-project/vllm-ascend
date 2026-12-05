@@ -4,6 +4,18 @@
 #include <cstdint>
 
 namespace vllm_ascend::hisparse {
+// An aligned plan row can append one 32-byte bitmap record. Its first two
+// words mark groups of 32 compact attention entries; the other six are zero.
+inline constexpr int32_t kOverlapBitmapMode = 2;
+inline constexpr int32_t kOverlapBitmapSuffix = 8;
+inline constexpr int32_t kOverlapBitmapRowsPerBit = 32;
+inline constexpr int32_t kOverlapBitmapMaxTopK = 64 * kOverlapBitmapRowsPerBit;
+
+constexpr bool is_overlap_bitmap_width(int64_t topk, int64_t width) {
+    return topk > 0 && topk <= kOverlapBitmapMaxTopK && topk % kOverlapBitmapSuffix == 0 &&
+           width == topk + kOverlapBitmapSuffix;
+}
+
 // SIMT kernels must reserve DCache space out of the UB capacity reported by
 // GetCoreMemSize before declaring local memory via SetLocalMemorySize (the
 // same pattern as k2q_csr / scatter_nd_update_sk on this target).

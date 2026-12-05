@@ -577,6 +577,9 @@ class AscendConfig:
             "fp8_mode": "mxfp8",
             "enable_shared_expert_dp": false,
             "enable_sparse_sfa_c8": false,
+            "enable_hisparse_c8_overlap": false,
+            "enable_hisparse_cpu_lru": false,
+            "enable_hisparse_device_resolver": false,
             "enable_sparse_li_c8": false,
             "enable_sparse_li_c4": false,
             "ascend_compilation_config": {
@@ -774,6 +777,9 @@ class AscendConfig:
     enable_sp_by_pass: bool = False
     enable_sparse_sfa_turboquant: bool = False
     enable_sparse_sfa_c8: bool = False
+    enable_hisparse_c8_overlap: bool = False
+    enable_hisparse_cpu_lru: bool = False
+    enable_hisparse_device_resolver: bool = False
     enable_sparse_li_c8: bool = False
     enable_sparse_li_c4: bool = False
     pd_tp_ratio: int = 1
@@ -790,6 +796,10 @@ class AscendConfig:
 
     @model_validator(mode="after")
     def _validate_user_input_ranges(self):
+        if self.enable_hisparse_device_resolver and (
+            not self.enable_hisparse_c8_overlap or self.enable_hisparse_cpu_lru
+        ):
+            raise ValueError("enable_hisparse_device_resolver requires C8 overlap and excludes CPU LRU")
         if self.weight_nz_mode not in (0, 1, 2):
             raise ValueError(f"weight_nz_mode must be one of 0, 1, or 2; got {self.weight_nz_mode}")
         # TODO(zzzzwwjj): Currently, there are many problems with the megamoe op.

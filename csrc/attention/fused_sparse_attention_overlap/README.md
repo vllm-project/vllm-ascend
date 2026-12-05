@@ -25,6 +25,26 @@
 
 ## 参数说明
 
+### Ascend A3 packed C8 overload
+
+`torch.ops._C_ascend.npu_fused_sparse_attention_overlap.c8` fuses the HiSparse Hot refill with quantized SFA. It uses the
+A3 quantized SFA kernel's tile pipeline for the 656-byte MLA row (INT8 NoPE, BF16 RoPE, FP32 scales). The original
+operator accepts the split FP16 and BF16 layouts described below.
+
+The C8 overload takes BF16 `query` in `[T, N, 576]`, a mutable contiguous INT8 device `key` view in `[R, 1, 656]`,
+INT32 `sparse_indices` in `[T, 1, K]`, a mapped INT8 `hisparse_host_cache` in `[H, 1, 656]`, an aligned INT32
+`hisparse_plan`, device INT32 query and KV lengths in `[1]`, and `scale_value`. It returns BF16 attention and two
+empty softmax tensors. The resolver supplies the physical device indices and compacts the plan alongside them.
+A plan entry of `-1` selects device KV. A nonnegative entry selects a Host row and writes it to the corresponding
+Hot row. An entry of `-2 - host_row` reads a duplicate reference from Host while its designated writer fills Hot.
+The contiguous plan can use `[T, 1, K]` or `[T, 1, K+8]`. For `K` divisible by eight, the latter appends eight INT32
+elements per query. The first two store a bitmap in increasing bit order, with one bit for each 32 compact positions. The bit is set when any
+position in the group reads Host, including duplicate Host reads. The remaining six elements are reserved. The SFA
+kernel skips the positional plan payload for groups whose bit is clear.
+
+Build the Torch extension and packaged custom OPP together. The C8 overload requires the resolver and quantized
+SFA operator definitions from the same build.
+
 <table style="undefined;table-layout: fixed; width: 1080px"><colgroup>
 <col style="width: 200px">
 <col style="width: 150px">

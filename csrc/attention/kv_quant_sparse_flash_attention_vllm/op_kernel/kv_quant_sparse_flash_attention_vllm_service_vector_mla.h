@@ -26,6 +26,18 @@ using AscendC::CrossCoreSetFlag;
 using AscendC::CrossCoreWaitFlag;
 
 template <typename QSFAT> class QSFAVectorService {
+    static constexpr uint32_t MERGE_COPY_ROWS = 32;
+
+    struct HiSparseUbReuse {
+        static constexpr uint32_t TAG_COUNT = 8;
+        uint32_t tags[TAG_COUNT] = {};
+        int32_t packedRows[TAG_COUNT] = {};
+        int32_t sources[MERGE_COPY_ROWS];
+        int32_t destinations[MERGE_COPY_ROWS];
+        int32_t count = 0;
+        bool readsOlderSlot = false;
+    };
+
 public:
     // 中间计算数据类型为float，高精度模式
     using T = float;
@@ -49,6 +61,7 @@ public:
                                                 const GlobalTensor<K_ROPE_T> &keyRopeGm,
                                                 const GlobalTensor<KV_T> &keyGm,
                                                 const GlobalTensor<int32_t> &blkTableGm);
+    __aicore__ inline void InitHiSparse(__gm__ uint8_t *hostCache, __gm__ uint8_t *plan);
     __aicore__ inline void InitVec1GlobalTensor(GlobalTensor<MM1_OUT_T> mm1ResGm, GlobalTensor<K_ROPE_T> vec1ResGm,
                                                 GlobalTensor<int32_t> actualSeqLengthsQGm,
                                                 GlobalTensor<int32_t> actualSeqLengthsKVGm, GlobalTensor<T> lseMaxFdGm,
@@ -79,9 +92,14 @@ public:
         bool wholeQuery = false);
     __aicore__ inline bool PrepareQueryAddressCache( int64_t topkBase, int64_t s2IdLimit, const RunInfo& info);
     __aicore__ inline bool PrepareQueryAddresses(int64_t topkBase, int64_t s2IdLimit, const RunInfo& info);
+    template <bool HiSparse>
     __aicore__ inline void MergeKvOptimized(const RunInfo& kvVecRunInfo);
+    __aicore__ inline bool CopyInHiSparseKv(int32_t mergeIdx, int32_t ubRow, int64_t deviceRow,
+        int64_t deviceRows, int32_t planEntry, HiSparseUbReuse &reuse);
+    __aicore__ inline bool FinishHiSparseKv(int32_t mergeIdx, HiSparseUbReuse &reuse, int32_t writes,
+        const int32_t *deviceRows, const int32_t *ubRows);
     __aicore__ inline void CopyOutMrgeResultOptimized(int64_t mte2Size, int64_t mte3Size, int64_t s2GmStartOffset,
-        int64_t mergeMte3Idx, const RunInfo& kvVecRunInfo);
+        int64_t mergeMte3Idx, const RunInfo& kvVecRunInfo, bool packedReady = false);
     __aicore__ inline void MergeKv(const RunInfo &runInfo);
     __aicore__ inline void SetInfInBlk(const LocalTensor<T> &mmResUb, uint32_t dealRowCount, uint32_t columnCount,
                                        uint64_t startId, uint64_t endId);
@@ -140,9 +158,14 @@ private:
     static constexpr QSFA_LAYOUT KV_LAYOUT_T = QSFAT::kvLayout;
 
     static constexpr uint64_t MERGE_CACHE_GM_BUF_NUM = 4;
+    static constexpr uint32_t HISPARSE_PLAN_UB_OFFSET = 512;
+    static constexpr uint32_t HISPARSE_BITMAP_UB_OFFSET = HISPARSE_PLAN_UB_OFFSET - BYTE_BLOCK / sizeof(int32_t);
+    static constexpr uint32_t HISPARSE_BITMAP_GROUP_ROWS = 32;
+    static constexpr int32_t HISPARSE_HBM_ENTRY = -1;
     static constexpr uint64_t SYNC_INPUT_BUF1_FLAG = 2;
     static constexpr uint64_t SYNC_INPUT_BUF1_PONG_FLAG = 3;
     static constexpr uint64_t SYNC_INPUT_BUF2_FLAG = 4;
+    static constexpr uint64_t SYNC_HOST_REUSE_V_MTE2_FLAG = 6;
     static constexpr uint64_t SYNC_OUTPUT_BUF1_FLAG = 4;
     static constexpr uint64_t SYNC_OUTPUT_BUF2_FLAG = 5;
     static constexpr uint32_t INPUT1_BUFFER_OFFSET = ConstInfo::BUFFER_SIZE_BYTE_32K;
@@ -179,6 +202,8 @@ private:
     GlobalTensor<K_ROPE_T> kvMergeGm_;
     GlobalTensor<K_ROPE_T> keyRopeGm_;
     GlobalTensor<KV_T> keyGm_;
+    GlobalTensor<KV_T> hisparseHostGm_;
+    GlobalTensor<int32_t> hisparsePlanGm_;
     GlobalTensor<int32_t> topkGm_;
     GlobalTensor<int32_t> kvValidSizeGm_;
 
@@ -213,7 +238,7 @@ private:
     static constexpr uint32_t combineBytes_ = QSFAT::noRope ? 528U : 656U;
     static constexpr uint32_t combineDim_ = combineBytes_;
     static constexpr uint32_t combineDimAlign_ = QSFAT::noRope ? 544U : 672U;
-    static constexpr uint32_t mte2SlotElems_ = 32 * combineDimAlign_;
+    static constexpr uint32_t mte2SlotElems_ = MERGE_COPY_ROWS * combineDimAlign_;
     GlobalTensor<int64_t> topkI64Gm_;
     int64_t sparseBlockSize_ = 1;
     int64_t sparseBlockCount_ = 0;
@@ -296,6 +321,13 @@ __aicore__ inline void
 QSFAVectorService<QSFAT>::InitMm2ResInt32GmGlobalTensor(GlobalTensor<int32_t> mm2ResInt32Gm)
 {
     this->mm2ResInt32Gm = mm2ResInt32Gm;
+}
+
+template <typename QSFAT>
+__aicore__ inline void QSFAVectorService<QSFAT>::InitHiSparse(__gm__ uint8_t *hostCache, __gm__ uint8_t *plan)
+{
+    hisparseHostGm_.SetGlobalBuffer(reinterpret_cast<__gm__ KV_T *>(hostCache));
+    hisparsePlanGm_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(plan));
 }
 
 template <typename QSFAT>
@@ -675,7 +707,13 @@ __aicore__ inline void QSFAVectorService<QSFAT>::ProcessVec1SingleBuf(const RunI
 template <typename QSFAT>
 __aicore__ inline void QSFAVectorService<QSFAT>::MergeKv(const RunInfo &info)
 {
-    MergeKvOptimized(info);
+    if constexpr (KV_LAYOUT_T == QSFA_LAYOUT::TND && !QSFAT::noRope) {
+        if (tilingData->baseParams.hisparseHostRows != 0) {
+            MergeKvOptimized<true>(info);
+            return;
+        }
+    }
+    MergeKvOptimized<false>(info);
 }
 
 template <typename QSFAT>
@@ -1609,31 +1647,118 @@ __aicore__ inline bool QSFAVectorService<QSFAT>::PrepareQueryAddresses(int64_t t
 }
 
 template <typename QSFAT>
+__aicore__ inline bool QSFAVectorService<QSFAT>::CopyInHiSparseKv(
+    int32_t mergeIdx, int32_t ubRow, int64_t deviceRow, int64_t deviceRows, int32_t planEntry, HiSparseUbReuse &reuse)
+{
+    if (deviceRow < 0 || deviceRow >= deviceRows) {
+        return false;
+    }
+    auto destination = kvMergUb_[(mergeIdx % MTE2_SLOT_NUM) * mte2SlotElems_ + ubRow * combineDimAlign_];
+    DataCopyExtParams params{1, combineBytes_, 0, 0, 0};
+    DataCopyPadExtParams<KV_T> padding{true, 0, combineDimAlign_ - combineDim_, 0};
+    if (planEntry == HISPARSE_HBM_ENTRY) {
+        DataCopyPad(destination, keyGm_[deviceRow * combineBytes_], params, padding);
+        return true;
+    }
+    const int64_t hostRow = planEntry >= 0 ? planEntry : -static_cast<int64_t>(planEntry) - 2;
+    if (hostRow >= tilingData->baseParams.hisparseHostRows) {
+        return false;
+    }
+    // A repeat can use a Host row already fetched by this AIV. A tag is
+    // only valid while its packed source slot is still in the merge ring.
+    const uint32_t row = static_cast<uint32_t>(hostRow);
+    const uint32_t tag = (row ^ (row >> 7)) & (HiSparseUbReuse::TAG_COUNT - 1);
+    const int32_t sourceRow = reuse.packedRows[tag];
+    const int32_t sourceMerge = sourceRow / MERGE_COPY_ROWS;
+    if (reuse.tags[tag] == row + 1 && mergeIdx - sourceMerge < static_cast<int32_t>(MTE2_SLOT_NUM)) {
+        reuse.sources[reuse.count] = (sourceMerge % MTE2_SLOT_NUM) * mte2SlotElems_ +
+            (sourceRow % MERGE_COPY_ROWS) * combineDimAlign_;
+        reuse.destinations[reuse.count++] = ubRow;
+        reuse.readsOlderSlot |= sourceMerge != mergeIdx;
+        return true;
+    }
+    // Cross-AIV and expired repeats use the immutable Host source.
+    DataCopyPad(destination, hisparseHostGm_[hostRow * combineBytes_], params, padding);
+    reuse.tags[tag] = row + 1;
+    reuse.packedRows[tag] = mergeIdx * MERGE_COPY_ROWS + ubRow;
+    return true;
+}
+
+template <typename QSFAT>
+__aicore__ inline bool QSFAVectorService<QSFAT>::FinishHiSparseKv(
+    int32_t mergeIdx, HiSparseUbReuse &reuse, int32_t writes, const int32_t *deviceRows, const int32_t *ubRows)
+{
+    const bool packedReady = reuse.count != 0;
+    if (!packedReady && writes == 0) {
+        return false;
+    }
+    auto packed = kvMergUb_[(mergeIdx % MTE2_SLOT_NUM) * mte2SlotElems_];
+    if (packedReady) {
+        SetFlag<HardEvent::MTE2_V>(0);
+        WaitFlag<HardEvent::MTE2_V>(0);
+        constexpr uint32_t rowElements = combineDimAlign_ * sizeof(KV_T) / sizeof(int32_t);
+        constexpr uint32_t repeatElements = REPEAT_BLOCK_BYTE / sizeof(int32_t);
+        constexpr uint32_t fullRepeats = rowElements / repeatElements;
+        constexpr uint32_t tailStart = fullRepeats * repeatElements;
+        constexpr uint32_t repeatStride = REPEAT_BLOCK_BYTE / BYTE_BLOCK;
+        const CopyRepeatParams copyParams{1, 1, repeatStride, repeatStride};
+        for (int32_t i = 0; i < reuse.count; ++i) {
+            auto destination = packed[reuse.destinations[i] * combineDimAlign_].template ReinterpretCast<int32_t>();
+            auto source = kvMergUb_[reuse.sources[i]].template ReinterpretCast<int32_t>();
+            Copy(destination, source, repeatElements, fullRepeats, copyParams);
+            if constexpr (rowElements != tailStart) {
+                Copy(destination[tailStart], source[tailStart], rowElements - tailStart, 1, copyParams);
+            }
+        }
+        // The vector dequantization that follows consumes these packed rows.
+        PipeBarrier<PIPE_V>();
+        reuse.count = 0;
+        if (reuse.readsOlderSlot) {
+            // Older slots already signalled MTE3 -> MTE2 before this read.
+            // Fence the vector copy before the next MTE2 can recycle them.
+            SetFlag<HardEvent::V_MTE2>(SYNC_HOST_REUSE_V_MTE2_FLAG);
+            WaitFlag<HardEvent::V_MTE2>(SYNC_HOST_REUSE_V_MTE2_FLAG);
+            reuse.readsOlderSlot = false;
+        }
+        if (writes != 0) {
+            SetFlag<HardEvent::V_MTE3>(0);
+            WaitFlag<HardEvent::V_MTE3>(0);
+        }
+    } else {
+        SetFlag<HardEvent::MTE2_MTE3>(0);
+        WaitFlag<HardEvent::MTE2_MTE3>(0);
+    }
+    DataCopyExtParams params{1, combineBytes_, 0, 0, 0};
+    for (int32_t i = 0; i < writes; ++i) {
+        DataCopyPad(keyGm_[static_cast<int64_t>(deviceRows[i]) * combineBytes_],
+                    packed[ubRows[i] * combineDimAlign_], params);
+    }
+    return packedReady;
+}
+
+template <typename QSFAT>
+template <bool HiSparse>
 __aicore__ inline void QSFAVectorService<QSFAT>::MergeKvOptimized(const RunInfo& kvVecRunInfo)
 {
     int64_t s2ProcessSize = kvVecRunInfo.actualSingleProcessSInnerSize;
     int64_t s2Pair = CeilDiv(s2ProcessSize, 2L * constInfo.sparseBlockSize);
-    int64_t topkGmBaseOffset = 0;
+    int64_t topkRow;
 
     if constexpr (LAYOUT_T == QSFA_LAYOUT::TND) {
         uint64_t qsfaActualSeqQPrefixSum =
             (kvVecRunInfo.bIdx <= 0) ? 0 : actualSeqLengthsQGm.GetValue(kvVecRunInfo.bIdx - 1);
-        topkGmBaseOffset += (qsfaActualSeqQPrefixSum + kvVecRunInfo.gS1Idx / constInfo.gSize) *
-                                constInfo.kvHeadNum * constInfo.sparseBlockCount +
-                            kvVecRunInfo.n2Idx * constInfo.sparseBlockCount;
+        topkRow = (qsfaActualSeqQPrefixSum + kvVecRunInfo.gS1Idx / constInfo.gSize) *
+                      constInfo.kvHeadNum + kvVecRunInfo.n2Idx;
     } else {
-        topkGmBaseOffset += kvVecRunInfo.bIdx * constInfo.qSeqSize * constInfo.sparseBlockCount +
-                            kvVecRunInfo.gS1Idx / constInfo.gSize * constInfo.sparseBlockCount;
+        topkRow = kvVecRunInfo.bIdx * constInfo.qSeqSize + kvVecRunInfo.gS1Idx / constInfo.gSize;
     }
+    const int64_t topkGmBaseOffset = topkRow * constInfo.sparseBlockCount;
     int64_t qsfaMergeMte3Idx = 0;
     int64_t qsfaMte2Size = 0;
     int64_t qsfaMte3Size = 0;
     int64_t qsfaS2IdxArray0 = -1;
     int64_t qsfaS2IdxArray1 = -1;
     bool qsfaNeedWaitMte3ToMte2 = true;
-    SetFlag<AscendC::HardEvent::MTE3_MTE2>(0);
-    SetFlag<AscendC::HardEvent::MTE3_MTE2>(1);
-    SetFlag<AscendC::HardEvent::MTE3_MTE2>(2);
     int64_t qsfaS2GmStartOffset = GetSubBlockIdx() == 0 ? 0 : CeilDiv(s2Pair, 2L) * 2 * constInfo.sparseBlockSize;
     int64_t qsfaS2GmLimit =
         GetSubBlockIdx() == 0 ? CeilDiv(s2Pair, 2L) * 2 * constInfo.sparseBlockSize : s2ProcessSize;
@@ -1650,6 +1775,64 @@ __aicore__ inline void QSFAVectorService<QSFAT>::MergeKvOptimized(const RunInfo&
     int64_t globalPos = qsfaS2GmStartOffset + kvVecRunInfo.s2Idx * s2BaseSize_;
     int64_t topkIdx = globalPos / sparseBlockSize_;
     int64_t posInBlock = globalPos - topkIdx * sparseBlockSize_;
+    const int64_t planStart = topkIdx;
+    int64_t planUbStart = planStart;
+    const int64_t planStride = tilingData->baseParams.hisparsePlanStride;
+    const int64_t planGmBase = topkRow * planStride;
+    const bool hasBitmap = planStride > sparseBlockCount_;
+    uint64_t hostGroups = 0;
+    auto hostPlan = v0ValidSizeUb_[HISPARSE_PLAN_UB_OFFSET];
+    if constexpr (HiSparse) {
+        if (hasBitmap) {
+            const int64_t planEnd = Min(planStart + qsfaS2GmLimit - qsfaS2GmStartOffset, sparseBlockCount_);
+            if (planEnd <= planStart) {
+                MergeKvOptimized<false>(kvVecRunInfo);
+                return;
+            }
+            // The resolver publishes the bitmap through MTE3. Read it through
+            // MTE2 so graph replay observes the current words at this address.
+            auto bitmapUb = v0ValidSizeUb_[HISPARSE_BITMAP_UB_OFFSET];
+            const DataCopyPadExtParams<int32_t> padding{false, 0, 0, 0};
+            SetFlag<HardEvent::S_MTE2>(6);
+            WaitFlag<HardEvent::S_MTE2>(6);
+            DataCopyPad(bitmapUb, hisparsePlanGm_[planGmBase + sparseBlockCount_],
+                        DataCopyExtParams{1, 2 * sizeof(int32_t), 0, 0, 0}, padding);
+            SetFlag<HardEvent::MTE2_S>(6);
+            WaitFlag<HardEvent::MTE2_S>(6);
+            const uint64_t bitmap = static_cast<uint32_t>(bitmapUb.GetValue(0)) |
+                (static_cast<uint64_t>(static_cast<uint32_t>(bitmapUb.GetValue(1))) << 32);
+            const uint32_t firstGroup = planStart / HISPARSE_BITMAP_GROUP_ROWS;
+            const uint32_t lastGroup = (planEnd - 1) / HISPARSE_BITMAP_GROUP_ROWS;
+            hostGroups = bitmap & (UINT64_MAX << firstGroup) & (UINT64_MAX >> (63 - lastGroup));
+            if (hostGroups == 0) {
+                MergeKvOptimized<false>(kvVecRunInfo);
+                return;
+            }
+            // Anchor the UB window at a group boundary even if this AIV starts
+            // within a group. Every DMA destination then stays 32-byte aligned.
+            planUbStart = firstGroup * HISPARSE_BITMAP_GROUP_ROWS;
+            uint32_t group = firstGroup;
+            while (group <= lastGroup) {
+                if ((hostGroups & (uint64_t{1} << group)) == 0) {
+                    ++group;
+                    continue;
+                }
+                const int64_t runStart = group * HISPARSE_BITMAP_GROUP_ROWS;
+                do {
+                    ++group;
+                } while (group <= lastGroup && (hostGroups & (uint64_t{1} << group)) != 0);
+                const int64_t runEnd = Min(static_cast<int64_t>(group * HISPARSE_BITMAP_GROUP_ROWS), sparseBlockCount_);
+                const uint32_t bytes = static_cast<uint32_t>((runEnd - runStart) * sizeof(int32_t));
+                DataCopyPad(hostPlan[runStart - planUbStart], hisparsePlanGm_[planGmBase + runStart],
+                            DataCopyExtParams{1, bytes, 0, 0, 0}, padding);
+            }
+            SetFlag<HardEvent::MTE2_S>(6);
+            WaitFlag<HardEvent::MTE2_S>(6);
+        }
+    }
+    SetFlag<AscendC::HardEvent::MTE3_MTE2>(0);
+    SetFlag<AscendC::HardEvent::MTE3_MTE2>(1);
+    SetFlag<AscendC::HardEvent::MTE3_MTE2>(2);
     int64_t lastTopkIdx = topkIdx;
     if (qsfaS2GmStartOffset < qsfaS2GmLimit) {
         lastTopkIdx = topkIdx + 2 * ((qsfaS2GmLimit - 1 - qsfaS2GmStartOffset) / s2Step);
@@ -1733,6 +1916,20 @@ __aicore__ inline void QSFAVectorService<QSFAT>::MergeKvOptimized(const RunInfo&
         }
     }
     if (!useQueryAddresses) {
+        HiSparseUbReuse reuse;
+        int32_t writebacks = 0;
+        int32_t writebackDeviceRows[MERGE_COPY_ROWS];
+        int32_t writebackUbRows[MERGE_COPY_ROWS];
+        if constexpr (HiSparse) {
+            const int64_t count = qsfaS2GmLimit - qsfaS2GmStartOffset;
+            if (!hasBitmap && count > 0) {
+                DataCopyExtParams params{1, static_cast<uint32_t>(count * sizeof(int32_t)), 0, 0, 0};
+                DataCopyPadExtParams<int32_t> padding{false, 0, 0, 0};
+                DataCopyPad(hostPlan, hisparsePlanGm_[planGmBase + planStart], params, padding);
+                SetFlag<HardEvent::MTE2_S>(6);
+                WaitFlag<HardEvent::MTE2_S>(6);
+            }
+        }
         for (int64_t s2GmOffsetArray = qsfaS2GmStartOffset; s2GmOffsetArray < qsfaS2GmLimit;
              s2GmOffsetArray += s2Step) {
             if (qsfaNeedWaitMte3ToMte2) {
@@ -1749,17 +1946,56 @@ __aicore__ inline void QSFAVectorService<QSFAT>::MergeKvOptimized(const RunInfo&
             }
             topkIdx += 2;
             if (unlikely(qsfaS2IdxArray0 < 0)) {
+                bool packedReady = false;
+                if constexpr (HiSparse) {
+                    packedReady = FinishHiSparseKv(qsfaMergeMte3Idx, reuse, writebacks,
+                                                   writebackDeviceRows, writebackUbRows);
+                }
                 CopyOutMrgeResultOptimized(qsfaMte2Size, qsfaMte3Size, qsfaS2GmStartOffset, qsfaMergeMte3Idx,
-                                           kvVecRunInfo);
+                                           kvVecRunInfo, packedReady);
                 SetFlag<AscendC::HardEvent::MTE3_MTE2>(qsfaMergeMte3Idx % MTE2_SLOT_NUM);
                 qsfaMergeMte3Idx++;
                 break;
             }
-            CopyInKvOptimized(qsfaMte2Size, qsfaMte3Size, qsfaMergeMte3Idx, qsfaS2IdxArray0, qsfaS2IdxArray1, s2IdLimit,
-                              blkTableBase, kvVecRunInfo);
-            if ((qsfaMte2Size - qsfaMte3Size + s2Step > 32) || s2GmOffsetArray + s2Step >= qsfaS2GmLimit) {
+            if constexpr (HiSparse) {
+                const int64_t planPos = planStart + s2GmOffsetArray - qsfaS2GmStartOffset;
+                const bool hasSecond = s2GmOffsetArray + 1 < qsfaS2GmLimit;
+                const bool load0 = !hasBitmap || (planPos < sparseBlockCount_ &&
+                    (hostGroups & (uint64_t{1} << (planPos / HISPARSE_BITMAP_GROUP_ROWS))) != 0);
+                const bool load1 = hasSecond && (!hasBitmap || (planPos + 1 < sparseBlockCount_ &&
+                    (hostGroups & (uint64_t{1} << ((planPos + 1) / HISPARSE_BITMAP_GROUP_ROWS))) != 0));
+                const int32_t host0 = load0 ? hostPlan.GetValue(planPos - planUbStart) : HISPARSE_HBM_ENTRY;
+                const int32_t host1 = load1 ? hostPlan.GetValue(planPos + 1 - planUbStart) : HISPARSE_HBM_ENTRY;
+                if (host0 == HISPARSE_HBM_ENTRY && host1 == HISPARSE_HBM_ENTRY) {
+                    CopyInKvOptimized(qsfaMte2Size, qsfaMte3Size, qsfaMergeMte3Idx, qsfaS2IdxArray0,
+                                      qsfaS2IdxArray1, s2IdLimit, blkTableBase, kvVecRunInfo);
+                } else {
+                    for (int64_t i = 0; i < 1 + static_cast<int64_t>(hasSecond); ++i) {
+                        const int64_t deviceRow = i == 0 ? qsfaS2IdxArray0 : qsfaS2IdxArray1;
+                        const int32_t host = i == 0 ? host0 : host1;
+                        const int64_t ubRow = qsfaMte2Size - qsfaMte3Size;
+                        if (CopyInHiSparseKv(qsfaMergeMte3Idx, ubRow, deviceRow, s2IdLimit, host, reuse)) {
+                            if (host >= 0) {
+                                writebackDeviceRows[writebacks] = static_cast<int32_t>(deviceRow);
+                                writebackUbRows[writebacks++] = static_cast<int32_t>(ubRow);
+                            }
+                            ++qsfaMte2Size;
+                        }
+                    }
+                }
+            } else {
+                CopyInKvOptimized(qsfaMte2Size, qsfaMte3Size, qsfaMergeMte3Idx, qsfaS2IdxArray0, qsfaS2IdxArray1,
+                                  s2IdLimit, blkTableBase, kvVecRunInfo);
+            }
+            if ((qsfaMte2Size - qsfaMte3Size + s2Step > MERGE_COPY_ROWS) || s2GmOffsetArray + s2Step >= qsfaS2GmLimit) {
+                bool packedReady = false;
+                if constexpr (HiSparse) {
+                    packedReady = FinishHiSparseKv(qsfaMergeMte3Idx, reuse, writebacks,
+                                                   writebackDeviceRows, writebackUbRows);
+                    writebacks = 0;
+                }
                 CopyOutMrgeResultOptimized(qsfaMte2Size, qsfaMte3Size, qsfaS2GmStartOffset, qsfaMergeMte3Idx,
-                                           kvVecRunInfo);
+                                           kvVecRunInfo, packedReady);
                 qsfaMte3Size = qsfaMte2Size;
                 SetFlag<AscendC::HardEvent::MTE3_MTE2>(qsfaMergeMte3Idx % MTE2_SLOT_NUM);
                 qsfaMergeMte3Idx++;
@@ -1831,14 +2067,16 @@ __aicore__ inline void QSFAVectorService<QSFAT>::MergeKvOptimized(const RunInfo&
 
 template <typename QSFAT>
 __aicore__ inline void QSFAVectorService<QSFAT>::CopyOutMrgeResultOptimized(int64_t mte2Size, int64_t mte3Size, int64_t
-    s2GmStartOffset, int64_t mergeMte3Idx, const RunInfo& kvVecRunInfo)
+    s2GmStartOffset, int64_t mergeMte3Idx, const RunInfo& kvVecRunInfo, bool packedReady)
 {
     if (mte2Size <= mte3Size) {
         return;
     }
     int32_t dealRow = mte2Size - mte3Size;
-    SetFlag<AscendC::HardEvent::MTE2_V>(0);
-    WaitFlag<AscendC::HardEvent::MTE2_V>(0);
+    if (!packedReady) {
+        SetFlag<AscendC::HardEvent::MTE2_V>(0);
+        WaitFlag<AscendC::HardEvent::MTE2_V>(0);
+    }
     LocalTensor<half> kvTensorAsFp16 = tmpBuff1.template Get<half>();
     uint64_t mask = ConstInfo::BUFFER_SIZE_BYTE_256B / sizeof(half);
     LocalTensor<KV_T> srcTensor = kvMergUb_[(mergeMte3Idx % MTE2_SLOT_NUM) * mte2SlotElems_];

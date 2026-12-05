@@ -65,6 +65,7 @@
 #include <c10/util/Logging.h>
 #ifdef VLLM_ASCEND_ENABLE_SPARSE_KV_OFFLOAD
 #include <omp.h>
+#include "attention/hisparse_resolve_residency/hisparse_cpu_lru.h"
 #endif
 #include <algorithm>
 #include <array>
@@ -146,6 +147,17 @@ c10::optional<at::Tensor> get_npu_view_from_cpu_tensor(const at::Tensor& cpu_ten
     auto keep_cpu_alive = [base = cpu_tensor](void*) mutable {};
     return at_npu::native::from_blob(mapped_data, cpu_tensor.sizes(), cpu_tensor.strides(),
                                      0, keep_cpu_alive, options, npu_device);
+}
+
+at::Tensor hisparse_mapped_host_view(const at::Tensor& cpu_tensor, int64_t mapped_address)
+{
+    TORCH_CHECK(cpu_tensor.device().is_cpu() && cpu_tensor.is_contiguous() && cpu_tensor.numel() > 0 &&
+                cpu_tensor.scalar_type() == at::kChar && mapped_address > 0,
+                "HiSparse requires a registered contiguous host cache and its mapped device address");
+    const c10::Device device(c10::DeviceType::PrivateUse1, c10_npu::current_device());
+    auto keep_cpu_alive = [owner = cpu_tensor](void*) mutable {};
+    return at_npu::native::from_blob(reinterpret_cast<void*>(mapped_address), cpu_tensor.sizes(), cpu_tensor.strides(),
+                                     0, keep_cpu_alive, cpu_tensor.options().device(device), device);
 }
 
 // user_device_id is the ordinal passed to torch.npu.set_device/aclrtSetDevice,
@@ -2407,7 +2419,6 @@ FORCE_INLINE void process_one_lru_resident_row(
   const int32_t* RESTRICT topk_row = topk_indices + static_cast<int64_t>(logical_row) * topk;
   int32_t* RESTRICT hit_slots = slot_workspace;
   int32_t* RESTRICT evictable_slots = slot_workspace + capacity;
-  int32_t* RESTRICT assigned_miss_slots = slot_workspace + static_cast<int64_t>(capacity) * 2;
   int16_t* RESTRICT encoded_plan_row =
       encoded_plan == nullptr ? nullptr : encoded_plan + static_cast<int64_t>(logical_row) * encoded_plan_stride;
   const int32_t resident_capacity = current_token_slots == nullptr ? capacity : capacity - 1;
@@ -2503,23 +2514,11 @@ FORCE_INLINE void process_one_lru_resident_row(
       encoded_plan_row[pos] = static_cast<int16_t>(is_current_token ? slot + 1 : -(slot + 1));
     }
     miss_slots_row[miss_idx] = slot;
-    assigned_miss_slots[miss_idx] = slot;
     miss_count[logical_row] = miss_idx + 1;
   }
 
-  int32_t write_pos = 0;
-  for (int32_t idx = assign_count; idx < evictable_count; ++idx) {
-    lru_slots_row[write_pos] = evictable_slots[idx];
-    ++write_pos;
-  }
-  for (int32_t idx = 0; idx < assign_count; ++idx) {
-    lru_slots_row[write_pos] = assigned_miss_slots[idx];
-    ++write_pos;
-  }
-  for (int32_t idx = 0; idx < hit_count; ++idx) {
-    lru_slots_row[write_pos] = hit_slots[idx];
-    ++write_pos;
-  }
+  hisparse::publish_cpu_lru(lru_slots_row, evictable_slots, evictable_count,
+                           hit_slots, hit_count, assign_count);
   if (current_token_slots != nullptr) {
     current_token_slots[logical_row] = physical_row * capacity + current_token_slot;
   }
@@ -2698,9 +2697,10 @@ struct LruResidentCompactWithPlanPayload {
   bool delete_after_run;
 };
 
-struct LruResidentCompactGraphPayloadRegistry {
+template <typename Payload>
+struct SparseKvGraphPayloadRegistry {
   aclmdlRI model_ri;
-  std::vector<std::unique_ptr<LruResidentCompactWithPlanPayload>> payloads;
+  std::vector<std::unique_ptr<Payload>> payloads;
 };
 
 std::mutex& lru_resident_compact_graph_registry_mutex() {
@@ -2708,18 +2708,19 @@ std::mutex& lru_resident_compact_graph_registry_mutex() {
   return *mutex;
 }
 
-std::unordered_map<aclmdlRI, std::unique_ptr<LruResidentCompactGraphPayloadRegistry>>&
-lru_resident_compact_graph_registries() {
-  static auto* registries = new std::unordered_map<aclmdlRI, std::unique_ptr<LruResidentCompactGraphPayloadRegistry>>();
+template <typename Payload>
+auto& sparse_kv_graph_registries() {
+  static auto* registries = new std::unordered_map<aclmdlRI, std::unique_ptr<SparseKvGraphPayloadRegistry<Payload>>>();
   return *registries;
 }
 
-void delete_lru_resident_compact_graph_payloads(void* args) noexcept {
-  auto* registry = static_cast<LruResidentCompactGraphPayloadRegistry*>(args);
-  std::unique_ptr<LruResidentCompactGraphPayloadRegistry> owned_registry;
+template <typename Payload>
+void delete_sparse_kv_graph_payloads(void* args) noexcept {
+  auto* registry = static_cast<SparseKvGraphPayloadRegistry<Payload>*>(args);
+  std::unique_ptr<SparseKvGraphPayloadRegistry<Payload>> owned_registry;
   {
     std::lock_guard<std::mutex> lock(lru_resident_compact_graph_registry_mutex());
-    auto& registries = lru_resident_compact_graph_registries();
+    auto& registries = sparse_kv_graph_registries<Payload>();
     const auto it = registries.find(registry->model_ri);
     if (it != registries.end() && it->second.get() == registry) {
       owned_registry = std::move(it->second);
@@ -2728,19 +2729,19 @@ void delete_lru_resident_compact_graph_payloads(void* args) noexcept {
   }
 }
 
-LruResidentCompactWithPlanPayload* retain_lru_resident_compact_graph_payload(
-    aclmdlRI model_ri, std::unique_ptr<LruResidentCompactWithPlanPayload> payload) {
+template <typename Payload>
+Payload* retain_sparse_kv_graph_payload(aclmdlRI model_ri, std::unique_ptr<Payload> payload) {
   auto* raw_payload = payload.get();
   std::lock_guard<std::mutex> lock(lru_resident_compact_graph_registry_mutex());
-  auto& registries = lru_resident_compact_graph_registries();
+  auto& registries = sparse_kv_graph_registries<Payload>();
   auto it = registries.find(model_ri);
   if (it == registries.end()) {
-    auto registry = std::make_unique<LruResidentCompactGraphPayloadRegistry>();
+    auto registry = std::make_unique<SparseKvGraphPayloadRegistry<Payload>>();
     registry->model_ri = model_ri;
     auto* raw_registry = registry.get();
     it = registries.emplace(model_ri, std::move(registry)).first;
     const aclError register_ret =
-        aclmdlRIDestroyRegisterCallback(model_ri, delete_lru_resident_compact_graph_payloads, raw_registry);
+        aclmdlRIDestroyRegisterCallback(model_ri, delete_sparse_kv_graph_payloads<Payload>, raw_registry);
     if (register_ret != ACL_SUCCESS) {
       registries.erase(it);
     }
@@ -2750,6 +2751,30 @@ LruResidentCompactWithPlanPayload* retain_lru_resident_compact_graph_payload(
   }
   it->second->payloads.push_back(std::move(payload));
   return raw_payload;
+}
+
+template <typename Payload>
+void enqueue_sparse_kv_host_plan(std::unique_ptr<Payload> payload, void (*callback)(void*)) {
+  const auto stream = c10_npu::getCurrentNPUStream().stream();
+  aclmdlRICaptureStatus capture_status = ACL_MODEL_RI_CAPTURE_STATUS_NONE;
+  aclmdlRI model_ri = nullptr;
+  const aclError capture_ret = aclmdlRICaptureGetInfo(stream, &capture_status, &model_ri);
+  TORCH_CHECK(capture_ret == ACL_SUCCESS,
+              "aclmdlRICaptureGetInfo for external LRU plan failed, error code: ", capture_ret);
+  TORCH_CHECK(capture_status != ACL_MODEL_RI_CAPTURE_STATUS_INVALIDATED,
+              "external LRU plan cannot enqueue on an invalidated graph capture");
+  const bool graph_lifetime = capture_status == ACL_MODEL_RI_CAPTURE_STATUS_ACTIVE;
+  TORCH_CHECK(!graph_lifetime || model_ri != nullptr, "active graph capture returned a null model runtime instance");
+  payload->delete_after_run = !graph_lifetime;
+  auto* raw_payload = payload.get();
+  if (graph_lifetime) {
+    raw_payload = retain_sparse_kv_graph_payload(model_ri, std::move(payload));
+  }
+  const aclError ret = aclrtLaunchHostFunc(stream, callback, raw_payload);
+  if (ret == ACL_SUCCESS && !graph_lifetime) {
+    payload.release();
+  }
+  TORCH_CHECK(ret == ACL_SUCCESS, "aclrtLaunchHostFunc for external LRU plan failed, error code: ", ret);
 }
 
 void lru_resident_compact_with_plan_callback(void* args) noexcept {
@@ -2767,7 +2792,165 @@ void lru_resident_compact_with_plan_callback(void* args) noexcept {
   }
 }
 
+struct HiSparseCpuLruPayload {
+  std::array<at::Tensor, 19> owners;
+  hisparse::CpuLruBuffers buffers;
+  bool delete_after_run = false;
+};
+
+template <typename T>
+T* cpu_lru_ptr(const at::Tensor& tensor, const char* name) {
+  if (!tensor.defined()) return nullptr;
+  using DType = std::remove_const_t<T>;
+  TORCH_CHECK(tensor.device().is_cpu() && tensor.scalar_type() == c10::CppTypeToScalarType<DType>::value,
+              "HiSparse CPU LRU expects ", name, " on CPU with its resolver dtype");
+  return tensor.data_ptr<DType>();
+}
+
+template <typename T>
+hisparse::CpuLruRows<T> cpu_lru_rows(const at::Tensor& tensor, const char* name, bool vector = false) {
+  auto* ptr = cpu_lru_ptr<T>(tensor, name);
+  if (!tensor.defined()) return {};
+  TORCH_CHECK(tensor.dim() == 2 || (vector && tensor.dim() == 1),
+              "HiSparse CPU LRU expects matrix or column tensor for ", name);
+  int64_t width = tensor.dim() == 2 ? tensor.size(1) : 1;
+  TORCH_CHECK((tensor.dim() == 1 || tensor.stride(1) == 1) && tensor.stride(0) >= width &&
+              tensor.size(0) <= INT32_MAX && width <= INT32_MAX,
+              "HiSparse CPU LRU requires dense columns and non-overlapping rows for ", name);
+  return {ptr, static_cast<int32_t>(tensor.size(0)), static_cast<int32_t>(width), tensor.stride(0)};
+}
+
+void hisparse_cpu_lru_callback(void* args) noexcept {
+  auto* payload = static_cast<HiSparseCpuLruPayload*>(args);
+  const auto& buffers = payload->buffers;
+  try {
+    hisparse::run_cpu_lru(buffers);
+  } catch (...) {
+    for (int32_t row = 0; row < buffers.logical.rows; ++row) {
+      hisparse::cpu_lru_detail::clear_row(buffers, row);
+      buffers.errors[row][0] = -1;
+    }
+    if (buffers.stats) buffers.stats[0] = buffers.stats[1] = 0;
+  }
+  if (payload->delete_after_run) delete payload;
+}
+
 }  // namespace
+
+template <bool Enqueue>
+void hisparse_resolve_residency_cpu(
+    const at::Tensor& logical, const at::Tensor& hot_table,
+    const std::optional<at::Tensor>& requests, const std::optional<at::Tensor>& states,
+    const std::optional<at::Tensor>& source, const std::optional<at::Tensor>& resident,
+    const std::optional<at::Tensor>& valid_rows, const at::Tensor& dgi,
+    const at::Tensor& lru, const at::Tensor& output, const at::Tensor& resolved,
+    const at::Tensor& errors, const std::optional<at::Tensor>& attention,
+    const std::optional<at::Tensor>& counts, const std::optional<at::Tensor>& swap_host,
+    const std::optional<at::Tensor>& swap_device, const std::optional<at::Tensor>& swap_counts,
+    const std::optional<at::Tensor>& miss_mask, const std::optional<at::Tensor>& stats,
+    int64_t host_rows, int64_t hot_block_size, int64_t source_block_size, int64_t resident_block_size,
+    int64_t resident_null_block, int64_t attention_block_stride, int64_t union_rows,
+    int64_t attention_capacity, bool emit_overlap_plan, int64_t num_threads) {
+  auto optional_tensor = [](const std::optional<at::Tensor>& t) -> at::Tensor { return t.value_or(at::Tensor()); };
+  auto int32_size = [](int64_t n, int64_t minimum) {
+    TORCH_CHECK(n >= minimum && n <= INT32_MAX, "HiSparse CPU LRU geometry exceeds its range");
+    return static_cast<int32_t>(n);
+  };
+  hisparse::CpuLruBuffers b;
+  b.logical = cpu_lru_rows<const int32_t>(logical, "logical");
+  b.hot_table = cpu_lru_rows<const int32_t>(hot_table, "hot_table");
+  b.source = cpu_lru_rows<const int32_t>(optional_tensor(source), "source");
+  b.resident = cpu_lru_rows<const int32_t>(optional_tensor(resident), "resident");
+  b.tags = cpu_lru_rows<int32_t>(dgi, "dgi");
+  b.lru = cpu_lru_rows<int16_t>(lru, "lru");
+  b.output = cpu_lru_rows<int32_t>(output, "output");
+  b.resolved = cpu_lru_rows<int32_t>(resolved, "resolved");
+  b.errors = cpu_lru_rows<int32_t>(errors, "errors");
+  b.attention = cpu_lru_rows<int32_t>(optional_tensor(attention), "attention");
+  b.counts = cpu_lru_rows<int32_t>(optional_tensor(counts), "counts", true);
+  b.swap_host = cpu_lru_rows<int32_t>(optional_tensor(swap_host), "swap_host");
+  b.swap_device = cpu_lru_rows<int32_t>(optional_tensor(swap_device), "swap_device");
+  b.host_rows = int32_size(host_rows, 1);
+  b.hot_block = int32_size(hot_block_size, 1);
+  b.source_block = int32_size(source_block_size, source ? 1 : 0);
+  b.resident_block = int32_size(resident_block_size, resident ? 1 : 0);
+  b.resident_null_block = int32_size(resident_null_block, INT32_MIN);
+  b.attention_stride = int32_size(attention_block_stride, 0);
+  b.union_rows = int32_size(union_rows, 1);
+  b.attention_capacity = int32_size(attention_capacity, 0);
+  b.overlap = emit_overlap_plan;
+  b.num_threads = int32_size(num_threads, 1);
+
+  const int64_t rows = b.logical.rows, topk = b.logical.width;
+  TORCH_CHECK(topk > 0 && topk <= b.tags.width && b.union_rows <= b.tags.width && b.tags.width <= 32768 &&
+              int64_t(b.hot_table.width) * b.hot_block >= b.tags.width &&
+              b.tags.rows == b.lru.rows && b.tags.width == b.lru.width,
+              "HiSparse CPU LRU Hot workspace does not cover its geometry");
+  TORCH_CHECK(b.output.rows == rows && b.output.width == topk && b.resolved.rows == rows &&
+              b.errors.rows == rows && b.errors.width == 8,
+              "HiSparse CPU LRU requires resolver-shaped outputs and an eight-word error row");
+  TORCH_CHECK(!attention || (b.attention.rows == rows && b.attention.width == topk &&
+                             b.attention_stride >= b.hot_block),
+              "HiSparse CPU LRU attention output does not match TopK or block stride");
+  TORCH_CHECK(!b.attention_capacity || attention, "HiSparse compact CPU LRU requires attention output");
+  TORCH_CHECK(!counts || (b.counts.rows == rows && b.counts.width == 1),
+              "HiSparse CPU LRU requires one attention count per query row");
+  TORCH_CHECK(b.resolved.width == topk ||
+                  (b.overlap && topk <= 2048 && b.resolved.width == topk + 8),
+              "HiSparse CPU LRU requires a TopK output or a bitmap plan");
+  TORCH_CHECK(!b.overlap || (b.attention_capacity && !miss_mask),
+              "HiSparse fused CPU LRU requires compact attention and does not emit a miss mask");
+  TORCH_CHECK((swap_host.has_value() == swap_counts.has_value()) &&
+              (swap_device.has_value() == swap_counts.has_value()),
+              "HiSparse CPU LRU requires all three swap outputs together");
+  TORCH_CHECK(!swap_counts ||
+                  (b.swap_host.rows == rows && b.swap_host.width == topk &&
+                   b.swap_device.rows == rows && b.swap_device.width == topk),
+              "HiSparse CPU LRU swap output does not match TopK");
+  TORCH_CHECK(!miss_mask || (miss_mask->dim() == 2 && miss_mask->size(0) == rows &&
+                             miss_mask->size(1) == topk && miss_mask->is_contiguous() &&
+                             miss_mask->device().is_cpu()),
+              "HiSparse CPU LRU requires a contiguous CPU miss mask matching TopK");
+
+  auto input_vector = [&](const std::optional<at::Tensor>& tensor, const char* name, int64_t count) {
+    if (!tensor) return static_cast<int32_t*>(nullptr);
+    TORCH_CHECK(tensor->is_contiguous() && tensor->numel() == count,
+                "HiSparse CPU LRU received unexpected shape for ", name);
+    return cpu_lru_ptr<int32_t>(*tensor, name);
+  };
+  b.state_map_size = states ? int32_size(states->numel(), 0) : 0;
+  b.requests = input_vector(requests, "requests", rows);
+  b.states = input_vector(states, "states", b.state_map_size);
+  b.valid_rows = input_vector(valid_rows, "valid_rows", 1);
+  b.swap_counts = input_vector(swap_counts, "swap_counts", rows);
+  if (miss_mask) {
+    if (miss_mask->scalar_type() == at::kInt) {
+      b.int_mask = cpu_lru_ptr<int32_t>(*miss_mask, "miss_mask");
+    } else {
+      TORCH_CHECK(miss_mask->scalar_type() == at::kBool || miss_mask->scalar_type() == at::kByte ||
+                      miss_mask->scalar_type() == at::kChar,
+                  "HiSparse CPU LRU miss mask expects int32 or one-byte elements");
+      b.byte_mask = static_cast<uint8_t*>(miss_mask->data_ptr());
+    }
+  }
+  if (stats) {
+    TORCH_CHECK(stats->numel() == 2 && stats->is_contiguous(),
+                "HiSparse CPU LRU requires CPU hit/miss deltas");
+    b.stats = cpu_lru_ptr<int64_t>(*stats, "stats");
+  }
+  if constexpr (Enqueue) {
+    auto payload = std::make_unique<HiSparseCpuLruPayload>();
+    payload->owners = {
+        logical, hot_table, optional_tensor(requests), optional_tensor(states), optional_tensor(source),
+        optional_tensor(resident), optional_tensor(valid_rows), dgi, lru, output, resolved, errors,
+        optional_tensor(attention), optional_tensor(counts), optional_tensor(swap_host),
+        optional_tensor(swap_device), optional_tensor(swap_counts), optional_tensor(miss_mask), optional_tensor(stats)};
+    payload->buffers = b;
+    enqueue_sparse_kv_host_plan(std::move(payload), hisparse_cpu_lru_callback);
+  } else {
+    hisparse::run_cpu_lru(b);
+  }
+}
 
 void enqueue_lru_resident_compact_with_plan_stable_rows(
     int64_t req_ids_ptr, int64_t last_req_ids_ptr, int64_t topk_indices_ptr, int64_t stable_prefix_lens_ptr,
@@ -2785,17 +2968,6 @@ void enqueue_lru_resident_compact_with_plan_stable_rows(
   TORCH_CHECK(encoded_plan_stride >= topk + 7, "stable-row encoded_plan_stride must include control row");
   TORCH_CHECK(capacity <= std::numeric_limits<int16_t>::max(), "resident capacity exceeds int16 plan encoding");
   TORCH_CHECK(visible_seq_lens_ptr != 0, "stable-row planner requires visible_seq_lens_ptr");
-
-  const auto stream = c10_npu::getCurrentNPUStream().stream();
-  aclmdlRICaptureStatus capture_status = ACL_MODEL_RI_CAPTURE_STATUS_NONE;
-  aclmdlRI model_ri = nullptr;
-  const aclError capture_ret = aclmdlRICaptureGetInfo(stream, &capture_status, &model_ri);
-  TORCH_CHECK(capture_ret == ACL_SUCCESS,
-              "aclmdlRICaptureGetInfo for stable-row external LRU plan failed, error code: ", capture_ret);
-  TORCH_CHECK(capture_status != ACL_MODEL_RI_CAPTURE_STATUS_INVALIDATED,
-              "stable-row external LRU plan cannot enqueue on an invalidated graph capture");
-  const bool graph_lifetime = capture_status == ACL_MODEL_RI_CAPTURE_STATUS_ACTIVE;
-  TORCH_CHECK(!graph_lifetime || model_ri != nullptr, "active graph capture returned a null model runtime instance");
 
   auto payload =
       std::make_unique<LruResidentCompactWithPlanPayload>(LruResidentCompactWithPlanPayload{
@@ -2825,16 +2997,8 @@ void enqueue_lru_resident_compact_with_plan_stable_rows(
           max_token,
           workspace_threads,
           requested_threads,
-          !graph_lifetime});
-  auto* raw_payload = payload.get();
-  if (graph_lifetime) {
-    raw_payload = retain_lru_resident_compact_graph_payload(model_ri, std::move(payload));
-  }
-  const aclError ret = aclrtLaunchHostFunc(stream, lru_resident_compact_with_plan_callback, raw_payload);
-  if (ret == ACL_SUCCESS && !graph_lifetime) {
-    payload.release();
-  }
-  TORCH_CHECK(ret == ACL_SUCCESS, "aclrtLaunchHostFunc for stable-row external LRU plan failed, error code: ", ret);
+          false});
+  enqueue_sparse_kv_host_plan(std::move(payload), lru_resident_compact_with_plan_callback);
 }
 
 at::Tensor restore_tensor(uintptr_t ptr_val, const std::vector<int64_t>& shape,
@@ -2909,8 +3073,11 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
             "Tensor(a!) resolved, Tensor(a!) errors, Tensor(a!)? attention, Tensor(a!)? counts, "
             "Tensor(a!)? swap_host, Tensor(a!)? swap_device, Tensor(a!)? swap_counts, Tensor(a!)? miss_mask, "
             "Tensor(a!)? stats, int host_rows, int hot_block_size, int source_block_size, int resident_block_size, "
-            "int resident_null_block, int attention_block_stride, int union_rows, int attention_capacity=0) -> ()");
+            "int resident_null_block, int attention_block_stride, int union_rows, int attention_capacity=0, "
+            "bool emit_overlap_plan=False) -> ()");
     ops.impl("hisparse_resolve_residency", torch::kPrivateUse1, &vllm_ascend::hisparse::resolve_residency);
+    ops.def("hisparse_mapped_host_view(Tensor cpu_tensor, int mapped_address) -> Tensor");
+    ops.impl("hisparse_mapped_host_view", torch::kCPU, &vllm_ascend::hisparse_mapped_host_view);
     ops.def("hisparse_resolver_validate_scratch(int hot, int union_rows) -> ()",
             [](int64_t hot, int64_t union_rows) {
                 vllm_ascend::hisparse::validate_resolver_scratch(hot, union_rows);
@@ -3061,6 +3228,19 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     ops.impl("swap_blocks_batch", torch::kCPU, &vllm_ascend::swap_blocks_batch);
 
 #ifdef VLLM_ASCEND_ENABLE_SPARSE_KV_OFFLOAD
+    const std::string cpu_lru_schema =
+        "(Tensor logical, Tensor hot_table, Tensor? requests, Tensor? states, Tensor? source, "
+        "Tensor? resident, Tensor? valid_rows, Tensor(a!) dgi, Tensor(a!) lru, Tensor(a!) output, "
+        "Tensor(a!) resolved, Tensor(a!) errors, Tensor(a!)? attention, Tensor(a!)? counts, "
+        "Tensor(a!)? swap_host, Tensor(a!)? swap_device, Tensor(a!)? swap_counts, Tensor(a!)? miss_mask, "
+        "Tensor(a!)? stats, int host_rows, int hot_block_size, int source_block_size, int resident_block_size, "
+        "int resident_null_block, int attention_block_stride, int union_rows, int attention_capacity, "
+        "bool emit_overlap_plan, int num_threads) -> ()";
+    ops.def((std::string("hisparse_resolve_residency_cpu") + cpu_lru_schema).c_str());
+    ops.impl("hisparse_resolve_residency_cpu", torch::kCPU, &vllm_ascend::hisparse_resolve_residency_cpu<false>);
+    ops.def((std::string("hisparse_enqueue_resolve_residency_cpu") + cpu_lru_schema).c_str());
+    ops.impl("hisparse_enqueue_resolve_residency_cpu", torch::kCPU, &vllm_ascend::hisparse_resolve_residency_cpu<true>);
+
     ops.def("sparse_kv_warmup_lru_resident_threads(int requested_threads) -> int");
     ops.impl("sparse_kv_warmup_lru_resident_threads", c10::DispatchKey::CompositeExplicitAutograd,
              &vllm_ascend::warmup_lru_resident_threads);
@@ -3315,6 +3495,12 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     );
     ops.impl("npu_kv_quant_sparse_flash_attention_vllm", torch::kPrivateUse1,
              &vllm_ascend::npu_kv_quant_sparse_flash_attention_vllm);
+
+    ops.def("npu_fused_sparse_attention_overlap.c8(Tensor query, Tensor(a!) key, Tensor sparse_indices, "
+            "Tensor hisparse_host_cache, Tensor hisparse_plan, Tensor actual_seq_lengths_query, "
+            "Tensor actual_seq_lengths_kv, float scale_value) -> (Tensor, Tensor, Tensor)");
+    ops.impl("npu_fused_sparse_attention_overlap.c8", torch::kPrivateUse1,
+             &vllm_ascend::npu_fused_sparse_attention_overlap_c8);
 
     // Callers consume out and expert_token_nums directly. Register only the writes for AOTAutograd.
     ops.def(

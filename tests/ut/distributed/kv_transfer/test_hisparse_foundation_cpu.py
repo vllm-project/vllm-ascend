@@ -585,7 +585,7 @@ def test_resolver_scratch_follows_group_geometry_and_is_not_shared_across_groups
     assert follower.host_mapping is first.registered_host_pool._hisparse_registration
     assert second.cache_ops.workspace is not first.cache_ops.workspace
     first_workspace, second_workspace = first.cache_ops.workspace, second.cache_ops.workspace
-    assert first_workspace.first_refs.shape == (max_rows * union_rows,)
+    assert first_workspace.first_refs.shape == (max_rows * (union_rows + hisparse_ops.HOST_PLAN_BITMAP_PAD_WORDS),)
     assert first_workspace.errors.shape == (max_rows, 8)
     assert first_workspace.max_union_rows == union_rows
     assert not torch.is_inference(first_workspace.first_refs)
@@ -994,6 +994,7 @@ def test_prefill_mask_is_reused_without_mutating_layer_topk(
     impl.index_group_index = 0
     impl.index_group = NS(set_logical_topk_ready=lambda index: None, physical_kv_cache=lambda index: None)
     impl.enable_sparse_sfa_c8 = False
+    impl.ascend_hisparse_cache_handle = None
     impl.hisparse_cache = NS(
         source_block_table=metadata.block_table,
         swap_in=lambda *args, **kwargs: None,

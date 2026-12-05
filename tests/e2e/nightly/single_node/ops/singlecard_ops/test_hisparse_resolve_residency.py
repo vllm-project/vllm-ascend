@@ -19,6 +19,7 @@ pytest.importorskip("torch_npu")
 
 from vllm_ascend.device.device_config import get_ascend_device_type  # noqa: E402
 from vllm_ascend.device.hardware import AscendDeviceType  # noqa: E402
+from vllm_ascend.ops.triton.hisparse import map_resident_c8_indices  # noqa: E402
 from vllm_ascend.utils import bootstrap_custom_op_env  # noqa: E402
 
 DEVICE_TYPE = get_ascend_device_type()
@@ -1126,3 +1127,316 @@ def test_hisparse_resolve_residency_union_overflow_preserves_state(capture, comp
         torch.npu.synchronize()
         if graph is not None:
             graph.reset()
+
+
+@_arch22_only
+@pytest.mark.parametrize("queries", [1, 3, 4])
+def test_a3_device_resolver_replays_padding_and_request_fallback(queries):
+    if DEVICE_TYPE != AscendDeviceType.A3:
+        pytest.skip("requires the Ascend A3 device resolver")
+    ops = torch.ops._C_ascend
+    assert hasattr(ops, "hisparse_device_resolve_a3"), "rebuild the A3 extension"
+    from vllm_ascend.hisparse.device_resolver import DeviceResolverWorkspace
+
+    request_count, topk, hot = 4, 2048, 10240
+    rows = request_count * queries
+    geometry = (8192, 128, 128, 128, 0, 560, 8192, 560 * 256)
+    device = "npu"
+    logical = torch.full((rows, topk), 128, device=device, dtype=torch.int32)
+    logical[:, 0] = 0
+    logical[:, 32] = 0
+    logical[queries - 1, 10] = 1
+    requests = torch.arange(request_count, device=device, dtype=torch.int32).repeat_interleave(queries)
+    states = torch.tensor([2, 0, 3, 1], device=device, dtype=torch.int32)
+    table = torch.arange(80, device=device, dtype=torch.int32).repeat(request_count, 1) + 32
+    source = torch.tensor([[1, 2], [3, 4], [5, 6], [7, 8]], device=device, dtype=torch.int32)
+    resident = torch.tensor([[0, 10], [0, 11], [0, 12], [0, 13]], device=device, dtype=torch.int32)
+    live = torch.full((1,), rows, device=device, dtype=torch.int32)
+    tags = torch.full((request_count, hot), -1, device=device, dtype=torch.int32)
+    # A hit in the last query protects the oldest slot from earlier misses.
+    tags[2, 0] = 129
+    order = torch.arange(hot, device=device, dtype=torch.int32).to(torch.int16).repeat(request_count, 1)
+    inputs = (logical, table, requests, states, source, resident, live, tags, order)
+    expected_tags, expected_order = tags.clone(), order.clone()
+    attention = torch.empty_like(logical)
+    plan = torch.empty((rows, topk + 8), device=device, dtype=torch.int32)
+    stats = torch.tensor([2**40, 2**41], device=device, dtype=torch.int64)
+    expected_stats = stats.clone()
+    state = DeviceResolverWorkspace(tags, geometry[0], rows)
+
+    def reference():
+        ref_attention, ref_plan = torch.empty_like(attention), torch.empty_like(plan)
+        ref_stats = torch.zeros_like(stats)
+        errors = torch.zeros((rows, 8), device=device, dtype=torch.int32)
+        ops.hisparse_resolve_residency(
+            *inputs[:-2],
+            expected_tags,
+            expected_order,
+            torch.empty_like(attention),
+            ref_plan,
+            errors,
+            ref_attention,
+            None,
+            None,
+            None,
+            None,
+            None,
+            ref_stats,
+            *geometry,
+            True,
+        )
+        assert torch.count_nonzero(errors[:, 0]).item() == 0
+        return ref_attention, ref_plan, ref_stats
+
+    live.zero_()
+    state.resolve(ops, inputs, attention, plan, geometry, stats)
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        state.resolve(ops, inputs, attention, plan, geometry, stats)
+
+    try:
+        # Padded rows must be safe even when a scalar gather fetches a masked lane.
+        for active_requests, new_host, invalid_token in ((0, 0, 128), (2, 0, 128), (2, 1, -1), (2, 1, 128)):
+            live.fill_(active_requests * queries)
+            logical[queries, 0] = new_host
+            # The legacy fallback must install a new mapping that the next
+            # fast replay observes as Hot.
+            logical[queries, 1] = invalid_token
+            ref_attention, ref_plan, ref_stats = reference()
+            expected_stats.add_(ref_stats)
+            graph.replay()
+            for actual, expected in (
+                (attention, ref_attention),
+                (plan, ref_plan),
+                (stats, expected_stats),
+                (tags, expected_tags),
+                (order, expected_order),
+            ):
+                torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    finally:
+        torch.npu.synchronize()
+        graph.reset()
+
+
+@_arch22_only
+@pytest.mark.parametrize("stage_shared", [False, True])
+@pytest.mark.parametrize("cpu_lru", [False, True], ids=["device", "cpu_lru"])
+def test_resolver_emits_host_bitmap_and_clears_it_on_replay(stage_shared, cpu_lru):
+    if DEVICE_TYPE != AscendDeviceType.A3:
+        pytest.skip("requires A3 fused C8 attention")
+
+    block, topk, hot, rows = 128, 2048, 10240, 4
+    pages = topk // block
+    logical = (torch.arange(topk, dtype=torch.int32) % (topk - block)).repeat(rows, 1)
+    columns = (31, 32, 1023, 1024, 2046)
+    first_cold = topk - block + 1
+    for i, column in enumerate(columns):
+        logical[0, column] = first_cold + i
+    logical[1, 193] = first_cold
+    logical[1, 63] = first_cold + 5
+    logical = logical.npu()
+    source = torch.arange(1, pages + 1, dtype=torch.int32, device="npu").unsqueeze(0)
+    resident = source.clone()
+    resident[0, -1] = 0
+    table = torch.arange(32, 32 + hot // block, dtype=torch.int32, device="npu").unsqueeze(0)
+    tags = torch.full((1, hot), -1, dtype=torch.int32, device="npu")
+    lru = torch.arange(hot, dtype=torch.int16).unsqueeze(0).npu()
+    request_ids = torch.zeros(rows, dtype=torch.int32, device="npu")
+    states = torch.zeros(1, dtype=torch.int32, device="npu")
+    valid_rows = torch.tensor([rows - 1], dtype=torch.int32, device="npu")
+    physical, attention = torch.empty_like(logical), torch.empty_like(logical)
+    plan = torch.full((rows, topk + 8), 0x314159, dtype=torch.int32, device="npu")
+    errors = torch.zeros((rows, 8), dtype=torch.int32, device="npu")
+    stats = torch.zeros(2, dtype=torch.int64, device="npu")
+    swap_host, swap_device, swap_counts = (None, None, None)
+    if stage_shared:
+        swap_host, swap_device = torch.empty_like(logical), torch.empty_like(logical)
+        swap_counts = torch.empty_like(request_ids)
+
+    inputs = (logical, table, request_ids, states, source, resident, valid_rows, tags, lru)
+    outputs = (physical, plan, errors, attention, None, swap_host, swap_device, swap_counts, None, stats)
+    geometry = (
+        (pages + 1) * block,
+        block,
+        block,
+        block,
+        0,
+        block,
+        rows * topk,
+        (32 + hot // block) * block,
+    )
+    if cpu_lru:
+        from vllm_ascend.hisparse.cache_ops import _CpuLruStaging
+
+        staging = _CpuLruStaging(logical.device, torch.ops._C_ascend)
+
+    def resolve():
+        if cpu_lru:
+            staging.resolve(inputs, outputs, geometry, emit_plan=True)
+        else:
+            torch.ops._C_ascend.hisparse_resolve_residency(*inputs, *outputs, *geometry, True)
+
+    resolve()
+    assert not errors[:, 0].any().item()
+    expected = torch.full((rows, topk), -1, dtype=torch.int32)
+    for i, column in enumerate(columns):
+        if i or not stage_shared:
+            expected[0, column] = first_cold + i + block
+    if not stage_shared:
+        expected[1, 193] = -(first_cold + block) - 2
+    expected[1, 63] = first_cold + 5 + block
+    torch.testing.assert_close(plan[:, :topk].cpu(), expected)
+    expected_bitmap = torch.zeros((rows, 8), dtype=torch.int64)
+    expected_bitmap[0, 0] = (0 if stage_shared else 1) | (1 << 1) | (1 << 31)
+    expected_bitmap[0, 1] = 1 | (1 << 31)
+    expected_bitmap[1, 0] = (0 if stage_shared else 1 << 6) | (1 << 1)
+    torch.testing.assert_close(plan[:, topk:].cpu(), expected_bitmap.int())
+    if stage_shared:
+        assert swap_counts.cpu().tolist() == [1, 0, 0, 0]
+
+    graph = torch.npu.NPUGraph()
+    try:
+        with torch.npu.graph(graph):
+            resolve()
+        graph.replay()
+        assert (plan[:, :topk] == -1).all().item()
+        assert not plan[:, topk:].any().item()
+        # Removing one resident entry shifts the new miss across a bitmap
+        # word boundary after attention compaction.
+        logical[0, 0] = -1
+        logical[0, 1024] = first_cold + 6
+        graph.replay()
+        expected_bitmap.zero_()
+        expected_bitmap[0, 0] = 1 << 31
+        torch.testing.assert_close(plan[:, topk:].cpu(), expected_bitmap.int())
+        assert plan[0, 1023].item() == first_cold + 6 + block
+    finally:
+        torch.npu.synchronize()
+        graph.reset()
+
+
+@_arch22_only
+@pytest.mark.parametrize("gather_repeated", [False, True])
+def test_native_resolver_overlap_plan_compacts_with_attention(gather_repeated):
+    def npu(values, dtype=torch.int32):
+        return torch.tensor(values, device="npu", dtype=dtype)
+
+    logical = npu([[0, 4, -1, 5, 5, 8], [5, 1, 4, 8, -1, 9], [5, 5, 5, 5, 5, 5]])
+    hot_table, source, resident = npu([[1, 2]]), npu([[1, 2, 3]]), npu([[3, 0, 0]])
+    requests, states, valid_rows = npu([0, 0, -1]), npu([0]), npu([2])
+    tags = npu([[-1, -1, -1, 8, -1, -1, -1, -1]])
+    lru = npu([list(range(8))], dtype=torch.int16)
+    physical, plan, attention = (torch.empty_like(logical) for _ in range(3))
+    errors = torch.zeros((3, 8), dtype=torch.int32, device="npu")
+    stats = torch.zeros(2, dtype=torch.int64, device="npu")
+    swap_host = torch.full_like(logical, -99) if gather_repeated else None
+    swap_device = torch.full_like(logical, -99) if gather_repeated else None
+    swap_counts = torch.full_like(requests, -99) if gather_repeated else None
+
+    def resolve():
+        torch.ops._C_ascend.hisparse_resolve_residency(
+            logical,
+            hot_table,
+            requests,
+            states,
+            source,
+            resident,
+            valid_rows,
+            tags,
+            lru,
+            physical,
+            plan,
+            errors,
+            attention,
+            None,
+            swap_host,
+            swap_device,
+            swap_counts,
+            None,
+            stats,
+            16,
+            4,
+            4,
+            4,
+            0,
+            8,
+            8,
+            32,
+            True,
+        )
+
+    resolve()
+    if gather_repeated:
+        assert plan.cpu().tolist() == [[-1] * 6, [-1, -1, -1, -1, 13, -1], [-1] * 6]
+        assert swap_counts.cpu().tolist() == [2, 0, 0]
+        assert swap_host.cpu().tolist() == [[9, 12] + [-99] * 4, [-99] * 6, [-99] * 6]
+        assert swap_device.cpu().tolist() == [[4, 5] + [-99] * 4, [-99] * 6, [-99] * 6]
+    else:
+        assert plan.cpu().tolist() == [[-1, -1, 9, -11, 12, -1], [-11, -1, -1, -14, 13, -1], [-1] * 6]
+    assert attention.cpu().tolist() == [[24, 11, 8, 8, 9, -1], [8, 25, 11, 9, 10, -1], [-1] * 6]
+    assert tags.cpu().tolist() == [[9, 12, 13, 8, -1, -1, -1, -1]]
+    assert lru.cpu().tolist() == [[4, 5, 6, 7, 0, 1, 2, 3]]
+    assert stats.cpu().tolist() == [5, 3]
+    resolve()
+    assert plan.cpu().tolist() == [[-1] * 6] * 3
+    if gather_repeated:
+        assert swap_counts.cpu().tolist() == [0] * 3
+    assert stats.cpu().tolist() == [13, 3]
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+def test_resident_c8_mapping_graph(indexed):
+    if DEVICE_TYPE != AscendDeviceType.A3:
+        pytest.skip("requires the A3 resident mapping path")
+    rows, topk, cols, block_size, stride_rows = 4, 2048, 8192, 128, 560
+    tokens = torch.arange(topk, dtype=torch.int32).repeat(rows, 1)
+    tokens[1, :7] = torch.tensor([128, -1, 256, 128, cols * block_size - 1, cols * block_size, -(2**31)])
+    requests = torch.tensor([0, 1, 2, 3], dtype=torch.int32)
+    states = torch.tensor([1, 0, -1, 7], dtype=torch.int32) if indexed else None
+    pages = torch.arange(1, 2 * cols + 1, dtype=torch.int32).view(2, cols)
+    num_blocks = 2 * cols + 1
+    pages[:, 2] = 0
+    pages[:, -1] = -1
+    logical = torch.empty((rows, topk * 2), dtype=torch.int32, device="npu")[:, ::2]
+    table = torch.empty((2, cols * 2), dtype=torch.int32, device="npu")[:, 1::2]
+    padded_output = torch.full((rows, topk * 2), 99, dtype=torch.int32, device="npu")
+    output = padded_output[:, ::2]
+    request_device = requests.npu()
+    state_device = states.npu() if indexed else None
+    valid_rows = torch.tensor([rows], dtype=torch.int32, device="npu")
+    logical.copy_(tokens)
+    table.copy_(pages)
+
+    def forward():
+        map_resident_c8_indices(
+            logical,
+            request_device,
+            state_device,
+            table,
+            valid_rows,
+            output,
+            block_size=block_size,
+            stride_rows=stride_rows,
+            num_blocks=num_blocks,
+        )
+
+    with _replay_graph(forward) as (graph, stream):
+        with torch.npu.graph(graph, stream=stream):
+            forward()
+        for live, page_id in ((4, 0), (4, 127), (1, 8192), (4, num_blocks), (0, 0), (4, 0)):
+            pages[:, 2] = page_id
+            table.copy_(pages)
+            valid_rows.fill_(live)
+            graph.replay()
+            expected = torch.full_like(tokens, -1)
+            for row in range(live):
+                state = int((states if indexed else requests)[row])
+                if 0 <= state < len(pages):
+                    logical_rows = tokens[row][(tokens[row] >= 0) & (tokens[row] < cols * block_size)]
+                    resident_pages = pages[state, logical_rows // block_size]
+                    present = (resident_pages > 0) & (resident_pages < num_blocks)
+                    mapped = resident_pages[present] * stride_rows + logical_rows[present] % block_size
+                    expected[row, : len(mapped)] = mapped
+            torch.testing.assert_close(output.cpu(), expected)
+            assert torch.all(padded_output[:, 1::2].cpu() == 99)

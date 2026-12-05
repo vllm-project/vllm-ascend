@@ -34,6 +34,8 @@ constexpr uint32_t VALUE_DEQUANT_SCALE_INPUT_INDEX = 3;
 constexpr uint32_t BLOCK_TABLE_INPUT_INDEX = 6;
 constexpr uint32_t ACT_SEQ_LEN_Q_INPUT_INDEX = 7;
 constexpr uint32_t ACT_SEQ_LEN_KV_INPUT_INDEX = 8;
+constexpr uint32_t HISPARSE_HOST_CACHE_INPUT_INDEX = 9;
+constexpr uint32_t HISPARSE_PLAN_INPUT_INDEX = 10;
 // Outputs Index
 constexpr uint32_t OUTPUT_INDEX = 0;
 constexpr uint32_t SOFTMAXMAX_INDEX = 1;
@@ -174,6 +176,8 @@ TILING_DATA_FIELD_DEF(int64_t, dSizeVInput)
 TILING_DATA_FIELD_DEF(uint32_t, isActualLenDimsNull)
 TILING_DATA_FIELD_DEF(uint32_t, isActualLenDimsKVNull)
 TILING_DATA_FIELD_DEF(uint32_t, returnSoftmaxLse)
+TILING_DATA_FIELD_DEF(uint32_t, hisparseHostRows)
+TILING_DATA_FIELD_DEF(uint32_t, hisparsePlanStride)
 END_TILING_DATA_DEF
 
 REGISTER_TILING_DATA_CLASS(KvQuantSparseFlashAttentionVllmBaseParamsMlaOp, KvQuantSparseFlashAttentionVllmBaseParamsMla)
@@ -363,6 +367,8 @@ private:
 
     uint32_t aicNum_ = 0;
     uint32_t aivNum_ = 0;
+    uint32_t hisparseHostRows_ = 0;
+    uint32_t hisparsePlanStride_ = 0;
     size_t libapiSize_ = 0;
 
     KvQuantSparseFlashAttentionVllmTilingDataMla tilingData_;
