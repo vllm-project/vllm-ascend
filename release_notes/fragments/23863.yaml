@@ -1,0 +1,6 @@
+pr: 23863
+entries:
+  - category: performance
+    hardware: [A2, A3, A5]
+    text: >-
+      Model Runner V2 uses fused Top-K/Top-P sampling on A2, A3, and A5.

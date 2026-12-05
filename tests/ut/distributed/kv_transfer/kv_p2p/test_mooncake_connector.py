@@ -289,7 +289,7 @@ class TestKVCacheSendingThread(unittest.TestCase):
         )
         sock = MagicMock(spec=Socket)
         encoder = msgspec.msgpack.Encoder()
-        decoder = msgspec.msgpack.Decoder(type=MooncakeAgentMetadata)
+        decoder: msgspec.msgpack.Decoder[MooncakeAgentMetadata] = msgspec.msgpack.Decoder(type=MooncakeAgentMetadata)
         req_id = "request_42"
         thread.task_tracker.add_req_to_process(req_id)
         sock.recv_multipart.side_effect = [
