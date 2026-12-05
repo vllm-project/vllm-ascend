@@ -57,6 +57,7 @@ variants:
     model_id: Eco-Tech/Qwen4-35B-A3B-w4a8
     hub: modelscope
     precision: int4
+    vram_minimum_gb: 21
     label: W4A8 (Ascend)
     supported_hardware: [ascend_910b]
     supported_frontends: [python]
