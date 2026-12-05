@@ -56,10 +56,7 @@ from vllm_ascend.worker.v2.attn_utils import (
     build_attn_metadata_wrapper,
 )
 from vllm_ascend.worker.v2.input_batch import AscendInputBuffers
-from vllm_ascend.worker.v2.spec_decode.draft_metadata import (
-    active_draft_request_count,
-    draft_metadata_request_count,
-)
+from vllm_ascend.worker.v2.spec_decode.draft_metadata import draft_metadata_request_count
 from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSamplingMixin
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.sparse_kv_offload import SparseKVOffloadMetadata
 
@@ -501,7 +498,7 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             assert self.decode_cudagraph_manager is not None
             # An idle-DP dummy batch carries more target rows than the draft
             # decode prepared; publish the prepared count for the replay.
-            with draft_metadata_request_count(self, num_reqs):
+            with draft_metadata_request_count(self, num_reqs, reset_fia_lengths=False):
                 self.decode_cudagraph_manager.run_fullgraph(batch_desc)
             return
         # vLLM #60335 added `num_speculative_steps` on main.
@@ -630,7 +627,9 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             return [attn_metadata]
 
         assert self.input_batch is not None
-        num_reqs = active_draft_request_count(self, self.input_batch.num_reqs)
+        num_reqs = getattr(self, "_draft_metadata_num_reqs", None)
+        if num_reqs is None:
+            num_reqs = self.input_batch.num_reqs
 
         draft_attn_metadatas = self._init_decode_draft_attn_metadatas(attn_metadata, num_reqs_padded)
 
@@ -658,7 +657,9 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         # and query layout describe the same padded batch as the sequence lengths.
         if self.attn_architecture in ("GQA", "MLA"):
             assert self.input_batch is not None
-            num_reqs = active_draft_request_count(self, self.input_batch.num_reqs)
+            num_reqs = getattr(self, "_draft_metadata_num_reqs", None)
+            if num_reqs is None:
+                num_reqs = self.input_batch.num_reqs
             attn_metadata = self._build_uniform_attn_metadata(
                 batch_desc=BatchExecutionDescriptor(
                     cg_mode=CUDAGraphMode.FULL,
@@ -786,7 +787,9 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
                 )
             return prefill_fia_params
         assert self.input_batch is not None
-        num_reqs = active_draft_request_count(self, self.input_batch.num_reqs)
+        num_reqs = getattr(self, "_draft_metadata_num_reqs", None)
+        if num_reqs is None:
+            num_reqs = self.input_batch.num_reqs
         query_start_loc = list(range(1, num_reqs_padded + 1))
         fia_params: list[dict[str, Any]] = []
         for step in range(1, self.num_speculative_steps):
@@ -818,7 +821,9 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         assert not is_draft_model_prefill
         assert self.input_batch is not None
         parallel_config = self.draft_vllm_config.parallel_config
-        num_reqs = active_draft_request_count(self, self.input_batch.num_reqs)
+        num_reqs = getattr(self, "_draft_metadata_num_reqs", None)
+        if num_reqs is None:
+            num_reqs = self.input_batch.num_reqs
         fia_params: list[dict[str, Any]] = []
         for step in range(1, self.num_speculative_steps):
             seq_lens = [
