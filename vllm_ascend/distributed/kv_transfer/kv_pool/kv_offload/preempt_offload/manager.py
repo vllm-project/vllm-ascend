@@ -314,6 +314,8 @@ class PreemptOffloadScheduler:
         group_gpu_blocks: list[list[KVCacheBlock | None]] = []
         group_gpu_hashes: list[list[BlockHashWithGroupId | None]] = []
         missing_hashes: set[BlockHashWithGroupId] = set()
+        reused_cpu_blocks: list[KVCacheBlock] = []
+        reused_cpu_blocks_by_hash: dict[BlockHashWithGroupId, KVCacheBlock] = {}
         num_unhashed = 0
         num_mamba_blocks = 0
 
@@ -356,26 +358,38 @@ class PreemptOffloadScheduler:
                     effective_hashes.append(block_hash)
                     if block_hash is None:
                         num_unhashed += 1
-                    elif (
-                        self.cpu_block_pool.cached_block_hash_to_block.get_one_block(block_hash) is None
-                        and block_hash not in self._pending_hash_blocks
-                    ):
-                        missing_hashes.add(block_hash)
+                    else:
+                        cpu_block = self.cpu_block_pool.cached_block_hash_to_block.get_one_block(block_hash)
+                        if cpu_block is None:
+                            cpu_block = self._pending_hash_blocks.get(block_hash)
+                        if cpu_block is None:
+                            missing_hashes.add(block_hash)
+                        else:
+                            reused_cpu_blocks.append(cpu_block)
+                            reused_cpu_blocks_by_hash[block_hash] = cpu_block
             group_gpu_blocks.append(gpu_blocks)
             group_gpu_hashes.append(effective_hashes)
 
         num_needed = num_unhashed + len(missing_hashes) + num_mamba_blocks
         if not any(any(gpu_block is not None for gpu_block in group) for group in group_gpu_blocks):
             return False
-        if num_needed > self.cpu_block_pool.get_num_free_blocks():
+        # Free cached hits count as eviction candidates until touched. Reserve
+        # them as well as new blocks, before changing any pool/request state.
+        num_free_hits = len({block.block_id for block in reused_cpu_blocks if block.ref_cnt == 0})
+        num_to_reserve = num_needed + num_free_hits
+        if num_to_reserve > self.cpu_block_pool.get_num_free_blocks():
             logger.warning(
-                "Skip preempt offload for request %s: CPU cache has %d free blocks, but %d new blocks are required.",
+                "Skip preempt offload for request %s: CPU cache has %d free blocks, but %d blocks must be reserved.",
                 req_id,
                 self.cpu_block_pool.get_num_free_blocks(),
-                num_needed,
+                num_to_reserve,
             )
             return False
 
+        # Retain one reference per occurrence in the request before allocating
+        # misses, so allocation cannot evict a hit used by the same request.
+        if reused_cpu_blocks:
+            self.cpu_block_pool.touch(reused_cpu_blocks)
         cpu_block_iter = iter(self.cpu_block_pool.get_new_blocks(num_needed))
         cpu_block_ids_by_group: list[list[int]] = []
         store_gpu_block_ids: list[int] = []
@@ -392,9 +406,9 @@ class PreemptOffloadScheduler:
                 cpu_block = None
 
                 if block_hash is not None:
-                    cpu_block = self.cpu_block_pool.cached_block_hash_to_block.get_one_block(block_hash)
+                    cpu_block = reused_cpu_blocks_by_hash.get(block_hash)
                     if cpu_block is not None:
-                        self.cpu_block_pool.touch([cpu_block])
+                        waiting_for_store |= block_hash in self._pending_hash_blocks
                     else:
                         cpu_block = self._pending_hash_blocks.get(block_hash)
                         if cpu_block is not None:
@@ -402,7 +416,7 @@ class PreemptOffloadScheduler:
                             waiting_for_store = True
                         else:
                             cpu_block = next(cpu_block_iter)
-                            cpu_block._block_hash = block_hash
+                            cpu_block.set_block_hash(block_hash)
                             self._pending_hash_blocks[block_hash] = cpu_block
                             store_gpu_block_ids.append(gpu_block.block_id)
                             store_cpu_block_ids.append(cpu_block.block_id)

@@ -11,6 +11,8 @@ import pytest
 import torch
 from vllm.config import ParallelConfig
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 from vllm.v1.outputs import KVConnectorOutput
 
@@ -394,6 +396,136 @@ def test_preempt_offload_connector_scheduler_d2h_keeps_sliding_window_offsets():
     assert state.cpu_block_ids == ([0, 0, 101, 102],)
     assert state.store_transfer_meta == TransferMeta([20, 21], [101, 102])
     assert state.ready is False
+
+
+def _make_prefix_offload_scheduler(cpu_hashes, gpu_hashes):
+    scheduler = PreemptOffloadScheduler.__new__(PreemptOffloadScheduler)
+    scheduler.dcp_world_size = 1
+    scheduler.num_spec_tokens = 0
+    scheduler._group_is_sliding_window = [False]
+    scheduler._group_is_mamba = [False]
+    scheduler.cpu_kv_cache_config = SimpleNamespace(
+        kv_cache_groups=[SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=16, dcp_sharded=False))]
+    )
+    scheduler.enable_offload_prefix_caching = True
+    scheduler._pending_hash_blocks = {}
+    scheduler._preempted_req_states = {}
+    scheduler.cpu_block_pool = BlockPool(len(cpu_hashes) + 1, enable_caching=True, hash_block_size=16)
+    cpu_blocks = scheduler.cpu_block_pool.get_new_blocks(len(cpu_hashes))
+    for block, block_hash in zip(cpu_blocks, cpu_hashes):
+        block.set_block_hash(make_block_hash_with_group_id(block_hash, 0))
+        scheduler.cpu_block_pool.cached_block_hash_to_block.insert(block.block_hash, block)
+    scheduler.cpu_block_pool.free_blocks(cpu_blocks)
+    scheduler._gpu_block_pool = BlockPool(len(gpu_hashes) + 1, enable_caching=True, hash_block_size=16)
+    gpu_blocks = scheduler._gpu_block_pool.get_new_blocks(len(gpu_hashes))
+    for block, block_hash in zip(gpu_blocks, gpu_hashes):
+        block.set_block_hash(make_block_hash_with_group_id(block_hash, 0))
+    return scheduler, cpu_blocks, gpu_blocks
+
+
+def test_preempt_offload_pins_cached_hits_before_allocating_misses():
+    scheduler, cpu_blocks, gpu_blocks = _make_prefix_offload_scheduler([b"a", b"b"], [b"a", b"c"])
+    request = SimpleNamespace(request_id="req")
+    gpu_ids = [block.block_id for block in gpu_blocks]
+
+    assert scheduler.update_state_before_preempt(request, (gpu_ids,), 32)
+
+    state = scheduler._preempted_req_states[request.request_id]
+    assert state.cpu_block_ids == ([block.block_id for block in cpu_blocks],)
+    assert state.store_transfer_meta == TransferMeta([gpu_ids[1]], [cpu_blocks[1].block_id])
+    assert cpu_blocks[0].block_hash == gpu_blocks[0].block_hash
+    assert [block.ref_cnt for block in cpu_blocks] == [1, 1]
+    assert scheduler.cpu_block_pool.get_num_free_blocks() == 0
+    scheduler._cleanup_preempt_cache_request(request.request_id)
+    assert scheduler.cpu_block_pool.get_num_free_blocks() == 2
+
+
+def test_preempt_offload_rejects_hits_and_misses_that_exceed_capacity_without_mutation():
+    scheduler, cpu_blocks, gpu_blocks = _make_prefix_offload_scheduler([b"a"], [b"a", b"c"])
+    cached_hash = cpu_blocks[0].block_hash
+    request = SimpleNamespace(request_id="req")
+
+    assert not scheduler.update_state_before_preempt(request, ([block.block_id for block in gpu_blocks],), 32)
+
+    assert scheduler._preempted_req_states == {}
+    assert scheduler._pending_hash_blocks == {}
+    assert cpu_blocks[0].block_hash == cached_hash
+    assert cpu_blocks[0].ref_cnt == 0
+    assert scheduler.cpu_block_pool.cached_block_hash_to_block.get_one_block(cached_hash) is cpu_blocks[0]
+    assert scheduler.cpu_block_pool.free_block_queue.get_all_free_blocks() == cpu_blocks
+
+
+def test_preempt_offload_cold_hashes_use_the_block_hash_api():
+    scheduler, cpu_blocks, gpu_blocks = _make_prefix_offload_scheduler([b"x", b"y"], [b"a", b"c"])
+
+    assert scheduler._create_preempt_state("req", ([block.block_id for block in gpu_blocks],), 32)
+
+    assert [block.block_hash for block in cpu_blocks] == [block.block_hash for block in gpu_blocks]
+    assert scheduler._pending_hash_blocks == {block.block_hash: block for block in cpu_blocks}
+    assert scheduler._preempted_req_states["req"].store_transfer_meta == TransferMeta(
+        [block.block_id for block in gpu_blocks], [block.block_id for block in cpu_blocks]
+    )
+
+
+def test_preempt_offload_duplicate_hits_reserve_one_slot_and_retain_each_reference():
+    scheduler, cpu_blocks, gpu_blocks = _make_prefix_offload_scheduler([b"a", b"b"], [b"a", b"a", b"c"])
+
+    assert scheduler._create_preempt_state("req", ([block.block_id for block in gpu_blocks],), 48)
+
+    assert scheduler._preempted_req_states["req"].cpu_block_ids == (
+        [cpu_blocks[0].block_id, cpu_blocks[0].block_id, cpu_blocks[1].block_id],
+    )
+    assert [block.ref_cnt for block in cpu_blocks] == [2, 1]
+    scheduler._cleanup_preempt_cache_request("req")
+    assert [block.ref_cnt for block in cpu_blocks] == [0, 0]
+    assert scheduler.cpu_block_pool.get_num_free_blocks() == 2
+
+
+def test_preempt_offload_already_held_hit_does_not_consume_free_capacity():
+    scheduler, cpu_blocks, gpu_blocks = _make_prefix_offload_scheduler([b"a", b"b"], [b"a", b"c"])
+    scheduler.cpu_block_pool.touch([cpu_blocks[0]])
+
+    assert scheduler._create_preempt_state("req", ([block.block_id for block in gpu_blocks],), 32)
+
+    assert [block.ref_cnt for block in cpu_blocks] == [2, 1]
+    scheduler._cleanup_preempt_cache_request("req")
+    assert [block.ref_cnt for block in cpu_blocks] == [1, 0]
+    scheduler.cpu_block_pool.free_blocks([cpu_blocks[0]])
+    assert scheduler.cpu_block_pool.get_num_free_blocks() == 2
+
+
+def test_preempt_offload_same_step_pending_hits_keep_transfer_ownership():
+    scheduler, cpu_blocks, gpu_blocks = _make_prefix_offload_scheduler([b"x", b"y"], [b"a", b"c"])
+    gpu_ids = [block.block_id for block in gpu_blocks]
+    assert scheduler._create_preempt_state("first", ([gpu_ids[0]],), 16)
+    assert scheduler._create_preempt_state("second", (gpu_ids,), 32)
+
+    first, second = (scheduler._preempted_req_states[name] for name in ("first", "second"))
+    assert not first.ready and not second.ready
+    assert [block.ref_cnt for block in cpu_blocks] == [2, 1]
+    assert first.store_transfer_meta == TransferMeta([gpu_ids[0]], [cpu_blocks[0].block_id])
+    assert second.store_transfer_meta == TransferMeta([gpu_ids[1]], [cpu_blocks[1].block_id])
+    scheduler._preempt_store_event_to_blocks = {0: TransferMeta(gpu_ids, [block.block_id for block in cpu_blocks])}
+    scheduler._preempt_store_event_to_reqs = {0: ["first", "second"]}
+    scheduler._process_preempt_store_event(0)
+    assert first.ready and second.ready
+    scheduler._cleanup_preempt_cache_request("first")
+    assert cpu_blocks[0].ref_cnt == 1
+    scheduler._cleanup_preempt_cache_request("second")
+    assert scheduler.cpu_block_pool.get_num_free_blocks() == 2
+
+
+def test_preempt_offload_all_cached_hits_are_ready_without_a_new_store():
+    scheduler, cpu_blocks, gpu_blocks = _make_prefix_offload_scheduler([b"a"], [b"a"])
+
+    assert scheduler._create_preempt_state("req", ([gpu_blocks[0].block_id],), 16)
+
+    state = scheduler._preempted_req_states["req"]
+    assert state.ready
+    assert state.store_transfer_meta == TransferMeta([], [])
+    assert cpu_blocks[0].ref_cnt == 1
+    scheduler._cleanup_preempt_cache_request("req")
+    assert scheduler.cpu_block_pool.get_num_free_blocks() == 1
 
 
 def test_preempt_offload_connector_scheduler_h2d_skips_sliding_window_null_blocks():
