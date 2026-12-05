@@ -1,0 +1,10 @@
+pr: 24014
+entries:
+  - category: bugfix
+    text: >-
+      Fixed silent numerical corruption for GDN/KDA layers by binding the NPU
+      Triton causal_conv1d_update, which normalizes dim-last conv states and
+      (width, dim) weights into the mamba layout as stride views instead of
+      reading the wrong strides, and rejects unknown layouts with a
+      ValueError.
+    model: kimi-k3, qwen3-next

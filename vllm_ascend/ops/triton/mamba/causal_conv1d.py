@@ -1,11 +1,79 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import torch
-from vllm.model_executor.layers.mamba.ops.causal_conv1d import _causal_conv1d_update_kernel
+from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
+    NULL_BLOCK_ID,
+    _causal_conv1d_update_kernel,
+    causal_conv1d_update,
+)
 from vllm.triton_utils import triton
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID  # type: ignore
 
-__all__ = ["PAD_SLOT_ID", "extract_last_width"]
+__all__ = ["PAD_SLOT_ID", "causal_conv1d_update_npu", "extract_last_width"]
+
+
+def causal_conv1d_update_npu(
+    x: torch.Tensor,
+    conv_state: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    activation: bool | str | None = None,
+    conv_state_indices: torch.Tensor | None = None,
+    num_accepted_tokens: torch.Tensor | None = None,
+    query_start_loc: torch.Tensor | None = None,
+    max_query_len: int = -1,
+    null_block_id: int = NULL_BLOCK_ID,
+    validate_data: bool = False,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """NPU drop-in replacement for the upstream ``causal_conv1d_update``.
+
+    The upstream wrapper assumes the mamba layout: ``conv_state`` is
+    ``(cache_lines, dim, state_len)`` and ``weight`` is ``(dim, width)``.
+    GDN/KDA layers keep a dim-last layout instead — ``conv_state`` is
+    ``(cache_lines, state_len, dim)`` and ``weight`` is ``(width, dim)`` —
+    and calling the upstream wrapper directly swaps the dim and history
+    strides, silently corrupting every decode step.
+
+    Resolve the layout from the token feature width, normalize the dim-last
+    tensors into mamba orientation as stride views (no copies), and delegate
+    to the upstream wrapper, which launches the Triton kernel with the
+    varlen/spec-decode kwargs intact. Unknown layouts raise ``ValueError``
+    instead of computing garbage.
+    """
+    if x.dim() == 3:
+        dim = x.shape[1]
+    elif x.dim() == 2:
+        dim = x.shape[-1]
+    else:
+        raise ValueError(f"causal_conv1d_update expects 2D/3D inputs, got {x.dim()}D")
+    if weight.dim() != 2 or conv_state.dim() != 3:
+        raise ValueError("causal_conv1d_update expects 2D weights and 3D states")
+    if weight.shape[1] == dim and weight.shape[0] != dim and conv_state.shape[2] == dim:
+        # GDN/KDA dim-last layout: (width, dim) weights over
+        # (cache_lines, state_len, dim) states.
+        weight = weight.transpose(0, 1)
+        conv_state = conv_state.transpose(1, 2)
+    elif weight.shape[0] != dim or conv_state.shape[1] != dim:
+        raise ValueError(
+            "Unsupported causal_conv1d_update layout: "
+            f"weight {tuple(weight.shape)}, conv_state {tuple(conv_state.shape)}, "
+            f"x feature dim {dim}"
+        )
+    return causal_conv1d_update(
+        x,
+        conv_state,
+        weight,
+        bias,
+        activation,
+        conv_state_indices=conv_state_indices,
+        num_accepted_tokens=num_accepted_tokens,
+        query_start_loc=query_start_loc,
+        max_query_len=max_query_len,
+        null_block_id=null_block_id,
+        validate_data=validate_data,
+        out=out,
+    )
 
 
 def causal_conv1d_update_varlen(
