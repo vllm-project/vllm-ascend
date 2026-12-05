@@ -152,9 +152,10 @@ class LayerNormFn(torch.autograd.Function):
             x = x.contiguous()
         if z is not None:
             assert z.shape == x_shape_og
-            z = z.reshape(-1, z.shape[-1])
-            if z.stride(-1) != 1:
-                z = z.contiguous()
+            if not (z.ndim == 3 and not z.is_contiguous() and z.stride(-1) == 1 and z.stride(1) == z.shape[2]):
+                z = z.reshape(-1, z.shape[-1])
+                if z.stride(-1) != 1:
+                    z = z.contiguous()
         weight = weight.contiguous()
         if bias is not None:
             bias = bias.contiguous()
