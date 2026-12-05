@@ -137,3 +137,63 @@ def test_flashmla_decode_passes_pre_rope_q_and_separate_paged_kv(monkeypatch):
     impl._call_fused = fused
     assert impl._decode(attn, q, positions, metadata, swa_cache, long_cache, selected, None) == (q, None)
     assert calls == [(1, 128), (1, 64)]
+
+
+def test_flashmla_prefill_batches_indices_and_reuses_long_kv(monkeypatch):
+    impl = object.__new__(dsa_v41_flashmla.AscendDSAV41FlashMLAImpl)
+    impl.flashmla = SimpleNamespace(prefill=object())
+    impl.role = SimpleNamespace(is_kv_source=True)
+    state = model.DeepseekV41SharedAttentionState(None, None)
+    attn = SimpleNamespace(window_size=4, shared_state=state)
+    q = torch.zeros((3, 1, 1))
+    positions = torch.tensor([5, 6, 8])
+    swa_cache = torch.empty((4, 4, 1, 1))
+    long_cache = torch.empty((4, 2, 1, 1))
+    metadata = SimpleNamespace(
+        swa=SimpleNamespace(
+            num_actual_reqs=3,
+            num_reqs=3,
+            query_start_loc_cpu=torch.tensor([0, 2, 2, 3]),
+            seq_lens_cpu=torch.tensor([7, 3, 9]),
+            block_table=torch.tensor([[0], [1], [2]]),
+        ),
+        attention=SimpleNamespace(compress_ratio=2, block_table=torch.tensor([[0], [1], [2]])),
+    )
+    swa_indices = torch.tensor([[2, 6], [3, -1], [5, 9]])
+    monkeypatch.setattr(dsa_v41_flashmla, "_resolve_window_indices", lambda *_: (swa_indices, None))
+    monkeypatch.setattr(torch.npu, "current_stream", lambda _: SimpleNamespace(npu_stream=1))
+    gathers = []
+    launches = []
+
+    def gather(cache, pages, first, end, out):
+        gathers.append((cache is long_cache, int(pages[0])))
+        out.fill_(10 if cache is long_cache else 20)
+
+    def fused(kernel, _, query, pos, **kwargs):
+        assert kernel is impl.flashmla.prefill and query is q and pos is positions
+        assert kwargs["kv"].shape == (16, 1, 1)
+        indices = kwargs["indices"][:, 0, :4]
+        assert indices.tolist() == [[0, 4, 5, -1], [1, -1, 7, -1], [8, -1, 15, -1]]
+        launches.append(1)
+        return q, None
+
+    monkeypatch.setattr(dsa_v41_flashmla, "_gather_range", gather)
+    impl._call_fused = fused
+    projector = SimpleNamespace(_wo_a_bmm=lambda values, _: values, wo_b=lambda values: values)
+    output = q.new_empty((3, 1))
+    selected = torch.tensor([[0, -1], [2, -1], [3, -1]])
+
+    def call():
+        impl._prefill(attn, q, positions, metadata, swa_cache, long_cache, selected, None, projector, output)
+
+    all_gathers = [(False, 0), (True, 0), (False, 2), (True, 2)]
+    call()
+    assert gathers == all_gathers and len(launches) == 1
+    gathers.clear()
+    impl.role.is_kv_source = False
+    call()
+    assert gathers == [(False, 0), (False, 2)] and len(launches) == 2
+    gathers.clear()
+    state.reset()
+    call()
+    assert gathers == all_gathers and len(launches) == 3

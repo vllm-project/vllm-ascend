@@ -251,28 +251,58 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
         seq_lens = swa.seq_lens_cpu[:requests].tolist()
         swa_indices = _logical_indices(*_resolve_window_indices(q, metadata, attn.window_size))
         long_indices = None if long_cache is None else _logical_indices(selected, lengths)
-        for req, (start, stop, end) in enumerate(zip(boundaries[:-1], boundaries[1:], seq_lens, strict=True)):
-            if start == stop:
-                continue
+        long_table = metadata.attention.block_table if long_cache is not None else None
+        geometry = []
+        for req, end in enumerate(seq_lens):
+            start, stop = boundaries[req : req + 2]
             first = max(0, end - (stop - start) - attn.window_size + 1)
-            swa_rows = end - first
-            long_rows = 0 if long_cache is None else end // metadata.attention.compress_ratio
-            gathered = q.new_empty((swa_rows + long_rows, q.shape[-1]))
-            _gather_range(swa_cache, swa.block_table[req], first, end, gathered[:swa_rows])
-            indices = _rebase(swa_indices[start:stop], first, end, 0)
-            if long_indices is not None:
-                _gather_range(long_cache, metadata.attention.block_table[req], 0, long_rows, gathered[swa_rows:])
-                indices = torch.cat((indices, _rebase(long_indices[start:stop], 0, long_rows, swa_rows)), dim=-1)
-            indices = F.pad(indices, (0, -indices.shape[-1] % 64), value=-1).unsqueeze(1)
-            values, scale = self._call_fused(
-                self.flashmla.prefill,
-                attn,
-                q[start:stop],
-                positions[start:stop],
-                kv=gathered.unsqueeze(1),
-                indices=indices,
+            long_rows = end // metadata.attention.compress_ratio if long_table is not None else 0
+            if start < stop:
+                geometry.append((req, start, stop, first, end, long_rows))
+
+        total_rows = sum(end - first + long_rows for _, _, _, first, end, long_rows in geometry)
+        shared = attn.shared_state
+        previous = shared.flashmla_prefill_kv
+        shared.flashmla_prefill_kv = None
+        key = None
+        if long_table is not None:
+            # Reuse only within this forward, for the same source pages and gather geometry.
+            key = (
+                torch.npu.current_stream(q.device).npu_stream,
+                q.dtype,
+                q.shape[-1],
+                tuple(geometry),
+                tuple((t.data_ptr(), t.shape, t.stride()) for t in (long_cache, long_table)),
             )
-            output[start:stop] = projector.wo_b(projector._wo_a_bmm(values, scale).flatten(1))
+        if key is not None and not self.role.is_kv_source and previous is not None and previous[0] == key:
+            gathered = previous[1]
+            reuse_long = True
+        else:
+            del previous
+            gathered = q.new_empty((total_rows, q.shape[-1]))
+            reuse_long = False
+
+        base = 0
+        parts = []
+        for req, start, stop, first, end, long_rows in geometry:
+            long_base = base + end - first
+            next_base = long_base + long_rows
+            _gather_range(swa_cache, swa.block_table[req], first, end, gathered[base:long_base])
+            indices = _rebase(swa_indices[start:stop], first, end, base)
+            if long_indices is not None:
+                if not reuse_long:
+                    _gather_range(long_cache, long_table[req], 0, long_rows, gathered[long_base:next_base])
+                indices = torch.cat((indices, _rebase(long_indices[start:stop], 0, long_rows, long_base)), dim=-1)
+            parts.append(indices)
+            base = next_base
+        if key is not None:
+            shared.flashmla_prefill_kv = (key, gathered, long_cache, long_table)
+        indices = torch.cat(parts)
+        indices = F.pad(indices, (0, -indices.shape[-1] % 64), value=-1).unsqueeze(1)
+        values, scale = self._call_fused(
+            self.flashmla.prefill, attn, q, positions, kv=gathered.unsqueeze(1), indices=indices
+        )
+        output[: q.shape[0]] = projector.wo_b(projector._wo_a_bmm(values, scale).flatten(1))
 
     def forward(self, attn, positions, hidden_states, output=None):
         if output is None:
