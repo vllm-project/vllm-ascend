@@ -217,9 +217,13 @@ def _kimi_decode_projection(layer, group, input_: torch.Tensor, out: torch.Tenso
     return op(layer.weight, group.cpu_group.group_name)
 
 
-def _supports_kimi_native_decode(layer, vllm_config) -> bool:
+_KIMI_NATIVE_TP_SIZE = 8
+
+
+def _supports_kimi_native_decode(layer, vllm_config, group) -> bool:
     return (
         is_950()
+        and group.world_size == _KIMI_NATIVE_TP_SIZE
         and vllm_config.lora_config is None
         and not vllm_config.model_config.enable_sleep_mode
         and not get_ascend_config().rl_config.enabled
@@ -932,8 +936,10 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
 
         o_proj = self.self_attn.o_proj
         original_op = getattr(o_proj, "custom_op", None)
-        if isinstance(original_op, OProjRowParallelOp) and _supports_kimi_native_decode(o_proj, vllm_config):
-            original_op.kimi_decode = partial(_kimi_decode_projection, o_proj, original_op.comm_group, localtp=True)
+        if isinstance(original_op, OProjRowParallelOp):
+            group = original_op.comm_group
+            if _supports_kimi_native_decode(o_proj, vllm_config, group):
+                original_op.kimi_decode = partial(_kimi_decode_projection, o_proj, group, localtp=True)
 
     def _enable_o_proj_mm_reduce_scatter(self, vllm_config: VllmConfig) -> bool:
         if not self.use_sequence_parallel or not self.use_attn_residuals:
@@ -951,12 +957,13 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
         use_prefill = (
             get_ascend_config().weight_nz_mode != 2 and KimiOProjMMReduceScatterOp.unsupported_reason(o_proj) is None
         )
-        use_native = _supports_kimi_native_decode(o_proj, vllm_config) and o_proj.custom_op is None
+        group = get_tp_group()
+        use_native = o_proj.custom_op is None and _supports_kimi_native_decode(o_proj, vllm_config, group)
         if not use_prefill and not use_native:
             return False
         projection = KimiOProjMMReduceScatterOp(o_proj, enable_prefill_fusion=use_prefill)
         if use_native:
-            projection.kimi_decode = partial(_kimi_decode_projection, o_proj, get_tp_group(), localtp=False)
+            projection.kimi_decode = partial(_kimi_decode_projection, o_proj, group, localtp=False)
         o_proj.custom_op = projection
         if isinstance(self.self_attn, AscendKimiMLAAttention):
             # The MLA custom op writes into a caller-owned output buffer. Its

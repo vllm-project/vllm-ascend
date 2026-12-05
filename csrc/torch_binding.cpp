@@ -2904,6 +2904,12 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
 // Pybind on other platform
 TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
 {
+#ifdef VLLM_ASCEND_ENABLE_KIMI_MM_REDUCESCATTER
+    ops.def("kimi_mm_reducescatter(Tensor weight, str group_name, Tensor? input=None, Tensor(a!)? out=None) -> Tensor(a!)?");
+    ops.impl("kimi_mm_reducescatter", torch::kPrivateUse1, &vllm_ascend::kimi_mm_reducescatter);
+    // A rank with an ineligible CPU weight still joins the group eligibility handshake.
+    ops.impl("kimi_mm_reducescatter", torch::kCPU, &vllm_ascend::kimi_mm_reducescatter);
+#endif
     ops.def("hisparse_resolve_residency(Tensor logical, Tensor hot_table, Tensor? requests, Tensor? states, Tensor? source, "
             "Tensor? resident, Tensor? valid_rows, Tensor(a!) dgi, Tensor(a!) lru, Tensor(a!) output, "
             "Tensor(a!) resolved, Tensor(a!) errors, Tensor(a!)? attention, Tensor(a!)? counts, "

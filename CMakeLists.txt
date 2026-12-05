@@ -227,7 +227,7 @@ endif()
 
 target_link_options(vllm_ascend_C PRIVATE "-Wl,-rpath,$ORIGIN:$ORIGIN/lib:$ORIGIN/_cann_ops_custom/vendors/custom_transformer/op_api/lib")
 
-# Build the standalone LocalTP8 projection when the CANN Direct-UB API is available.
+# Build the Kimi MIX kernel into the A5 extension when CANN provides its Direct-UB API.
 if(SOC_VERSION MATCHES "ascend950" AND EXISTS "${ASCEND_HOME_PATH}/bin/bisheng")
   include(csrc/ops/kimi_mm_reducescatter/kernels.cmake)
 endif()
