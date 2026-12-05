@@ -1208,27 +1208,40 @@ class TestCoreFunctionality(unittest.TestCase):
         self.thread.remote_block_stride_per_addr["remote_engine"][6666] = remote_block_strides
         self.thread.block_size_scale = block_size_scale
 
-        for layer_name in (
+        from vllm_ascend.distributed.kv_transfer.kv_p2p.glm53_h2h_connector import Glm53H2HRecvingThread
+
+        index_cache_names = [
             "model.layers.3.attn.index_cache",
             "model.layers.3.self_attn.indexer.k_cache",
-        ):
-            with self.subTest(layer_name=layer_name):
-                self.thread.kv_group2layeridx = {
+        ]
+        for layer_names in ([index_cache_names[0]], [index_cache_names[1]], index_cache_names):
+            with self.subTest(layer_names=layer_names):
+                thread = self.thread
+                request_id_arg = ()
+                if len(layer_names) > 1:
+                    # Reuse the mocked V1 receiver state and exercise the actual
+                    # opt-in read planner without starting NPU executor threads.
+                    thread = Glm53H2HRecvingThread.__new__(Glm53H2HRecvingThread)
+                    thread.__dict__.update(self.thread.__dict__)
+                    thread.cache_importer = None
+                    request_id_arg = (self.test_req["remote_request_id"],)
+                thread.kv_group2layeridx = {
                     0: (
                         {
                             "kv_cache_spec_type": "AscendSFAIndexerCacheSpec",
-                            "layer_names": [layer_name],
+                            "layer_names": layer_names,
                         },
-                        [metadata_layer_idx],
+                        [metadata_layer_idx] * len(layer_names),
                     )
                 }
-                self.thread._transfer_kv_cache_all_groups(self.test_req)
+                thread._transfer_kv_cache_all_groups(self.test_req)
 
                 self.engine.batch_transfer_sync_read.assert_called_once_with(
                     "localhost:7777",
                     [0x2000 + 2048],
                     [0x4000 + 3 * 2048],
                     [2 * 2048],
+                    *request_id_arg,
                 )
                 self.engine.batch_transfer_sync_read.reset_mock()
 
