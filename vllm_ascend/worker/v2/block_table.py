@@ -67,6 +67,8 @@ class AscendBlockTables(BlockTables):
             slot_mapping_enabled=slot_mapping_enabled,
             **super_kwargs,
         )
+        self.host_block_groups: tuple[int, ...] = ()
+        self.host_block_rows: dict[int, dict[int, list[int]]] | None = None
         self._triton_block_size = 1024
         if block_sizes:
             min_block_size = min(block_sizes)
@@ -91,7 +93,18 @@ class AscendBlockTables(BlockTables):
     ) -> None:
         # Keep public block IDs at KV-cache-manager granularity. The
         # AttentionGroup owns the kernel-granularity mapping.
-        return super().append_block_ids(req_index, new_block_ids, overwrite)
+        super().append_block_ids(req_index, new_block_ids, overwrite)
+        if self.host_block_rows is None:
+            return
+        if self.redirect_writes_to_null_block:
+            self.host_block_rows.pop(req_index, None)
+            return
+        previous = self.host_block_rows.get(req_index)
+        if overwrite:
+            self.host_block_rows[req_index] = {i: list(new_block_ids[i]) for i in self.host_block_groups}
+        elif previous is not None:
+            for i, row in previous.items():
+                row.extend(new_block_ids[i])
 
     def compute_slot_mappings(
         self,

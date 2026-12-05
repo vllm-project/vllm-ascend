@@ -1,0 +1,376 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Unit tests for Qwen3.8 unified C8 architecture, A5 MXFP8 backend, and A2/A3 INT8 contracts."""
+
+import ctypes
+from dataclasses import dataclass, fields, replace
+from types import SimpleNamespace
+from typing import Any, cast
+
+import pytest
+import torch
+from vllm.v1.kv_cache_interface import KVCacheGroupSpec, UniformTypeKVCacheSpecs
+
+from tests.ut.models.test_qwen4_exp_cache_config import _allocate_mrv2_kv_cache, _groups
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullRecvingThread
+from vllm_ascend.models.qwen4_exp import gbsa, qsa
+from vllm_ascend.models.qwen4_exp.c8_formats import (
+    QSAIndexerFormat,
+    QSAInt8C8Spec,
+    QSAKVCacheFormat,
+    QSAMXFP8Spec,
+    QSAStaticInt8VParameters,
+    qsa_int8_c8_indexer_cache_views,
+    resolve_qsa_indexer_format,
+    resolve_qsa_kv_cache_format,
+)
+from vllm_ascend.models.qwen4_exp.cache_config import (
+    build_qwen4_kv_cache_layout,
+    get_qwen4_exp_kv_cache_config,
+    get_qwen4_exp_pool_bytes_per_block,
+)
+from vllm_ascend.models.qwen4_exp.union_page_map import collect_union_pages
+from vllm_ascend.worker.v2 import attn_utils as attn_utils_v2
+
+
+def test_unified_format_resolution_decouples_mxfp8_int8_and_bf16() -> None:
+    cfg = SimpleNamespace()
+    mxfp_quant = SimpleNamespace(quant_description={"model.layers.0.self_attn.indexer.quant_type": "QK_FP8_DYNAMIC"})
+    int8_quant = SimpleNamespace(
+        quant_description={
+            "model.layers.0.self_attn.quant_type": "QK_INT8_DYNAMIC_V_INT8_PER_CHANNEL",
+            "model.layers.0.self_attn.indexer.quant_type": "QK_INT8_DYNAMIC",
+        }
+    )
+
+    fmt_a5 = resolve_qsa_kv_cache_format(cfg, mxfp_quant, "model.layers.0.self_attn", effective_cache_dtype="mxfp8")
+    idx_a5 = resolve_qsa_indexer_format(mxfp_quant, "model.layers.0.self_attn", main_format=fmt_a5)
+    assert fmt_a5 is QSAKVCacheFormat.MXFP8_C8
+    assert idx_a5 is QSAIndexerFormat.FP8_E4M3
+
+    fmt_skip = resolve_qsa_kv_cache_format(cfg, mxfp_quant, "mtp.layers.48.self_attn", effective_cache_dtype="auto")
+    assert fmt_skip is QSAKVCacheFormat.BF16
+
+    fmt_a2_a3 = resolve_qsa_kv_cache_format(cfg, int8_quant, "model.layers.0.self_attn", effective_cache_dtype="auto")
+    idx_a2_a3 = resolve_qsa_indexer_format(int8_quant, "model.layers.0.self_attn", main_format=fmt_a2_a3)
+    assert fmt_a2_a3 is QSAKVCacheFormat.INT8_C8
+    assert idx_a2_a3 is QSAIndexerFormat.INT8_DYNAMIC
+
+
+@pytest.mark.parametrize("head_dim", [192, 256])
+def test_a5_mxfp8_scale_regions_and_mooncake_views(monkeypatch, head_dim) -> None:
+    groups = _groups()
+    source = groups[0].kv_cache_spec
+    args = {f.name: getattr(source, f.name) for f in fields(source)}
+    args.update(
+        dtype=torch.float8_e4m3fn,
+        head_size=head_dim,
+        head_size_v=head_dim,
+        num_head_slots=2,
+        state_content_bytes=head_dim + head_dim // 32,
+    )
+    groups[0].kv_cache_spec = QSAMXFP8Spec(**args)
+    if head_dim == 256:
+        groups[3].kv_cache_spec = replace(groups[3].kv_cache_spec, shapes=((64, 4), (384, 128)))
+    config = get_qwen4_exp_kv_cache_config(
+        SimpleNamespace(cache_config=SimpleNamespace(num_gpu_blocks_override=3, prefix_cache_retention_interval=None)),
+        groups,
+        10**9,
+    )
+    _, caches, layout = _allocate_mrv2_kv_cache(config, monkeypatch)
+    for name in groups[0].layer_names:
+        k, v, ks, vs = caches[name]
+        assert k.dtype == v.dtype == torch.float8_e4m3fn
+        assert ks.shape == (6, 128, 1, head_dim // 32)
+        assert vs.shape == (6, 2, 1, head_dim * 2)
+        assert ks.is_contiguous() and vs.is_contiguous()
+    name = groups[0].layer_names[0]
+    _, receiver, _ = _allocate_mrv2_kv_cache(config, monkeypatch)
+    for tag, (src, dst) in enumerate(zip(caches[name], receiver[name], strict=True), start=1):
+        shape = MooncakeBaseConnectorWorker._get_transfer_block_shape(groups[0].kv_cache_spec, src)
+        page_bytes = src[0].numel() * src.element_size()
+        assert shape[0] == 1
+        stride = src.stride(0) * src.element_size()
+        dense = stride == page_bytes
+        local: list[int] = []
+        remote: list[int] = []
+        lengths: list[int] = []
+        MooncakePullRecvingThread._append_block_transfer_addresses(
+            MooncakePullRecvingThread._prepare_block_transfer_ranges([4, 5], [0, 1], coalesce=dense),
+            dst.data_ptr(),
+            src.data_ptr(),
+            dst.stride(0) * dst.element_size(),
+            stride,
+            page_bytes,
+            local,
+            remote,
+            lengths,
+        )
+        src[:2].view(torch.uint8).fill_(tag)
+        for dst_addr, src_addr, length in zip(local, remote, lengths, strict=True):
+            ctypes.memmove(dst_addr, src_addr, length)
+        assert torch.all(dst[4:6].view(torch.uint8) == tag)
+    assert layout.region("qsa_k_scale").page_size_bytes == 256 * head_dim // 32
+
+
+def test_a2_a3_int8_c8_layout_and_mooncake_scale_protocol(monkeypatch) -> None:
+    groups = _groups()
+    int8_spec = QSAInt8C8Spec(
+        block_size=256,
+        num_kv_heads=1,
+        head_size=256,
+        head_size_v=256,
+        dtype=torch.int8,
+    )
+    groups[0].kv_cache_spec = int8_spec
+    groups[2].kv_cache_spec = replace(groups[2].kv_cache_spec, dtype=torch.int8, head_size=132)
+    config = get_qwen4_exp_kv_cache_config(
+        SimpleNamespace(cache_config=SimpleNamespace(num_gpu_blocks_override=3, prefix_cache_retention_interval=None)),
+        groups,
+        10**9,
+    )
+    assert config is not None
+    _, caches, _ = _allocate_mrv2_kv_cache(config, monkeypatch)
+    for name in groups[0].layer_names:
+        k, v, ks = caches[name]
+        assert k.dtype == v.dtype == torch.int8
+        assert ks.dtype == torch.float32 and ks.shape == (6, 1, 128)
+        assert MooncakeBaseConnectorWorker._get_transfer_block_shape(int8_spec, ks) == (1, 128)
+    for name in groups[2].layer_names:
+        codes, scales = qsa_int8_c8_indexer_cache_views(caches[name])
+        assert codes.shape == (3, 64, 1, 128) and codes.dtype == torch.int8
+        assert scales.shape == (3, 64, 1) and scales.dtype == torch.float16
+
+    v_params = QSAStaticInt8VParameters(total_heads=2, dim=256, tp_size=2, tp_rank=1)
+    v_params.load_scale(v_params.scale, torch.linspace(0.1, 1.0, 512, dtype=torch.float32))
+    v_params.load_offset(v_params.offset, torch.zeros(512, dtype=torch.int8))
+    v_params.process_weights_after_loading()
+    assert v_params.scale.shape == (1, 256)
+
+
+def test_mixed_qsa_cache_keeps_c8_stride_and_private_bf16_pages(monkeypatch) -> None:
+    groups = _groups()
+    main = replace(groups[0], kv_cache_spec=replace(groups[0].kv_cache_spec, head_size=128, head_size_v=128))
+    c8 = QSAMXFP8Spec(
+        block_size=256,
+        num_kv_heads=1,
+        head_size=128,
+        head_size_v=128,
+        dtype=torch.float8_e4m3fn,
+        num_head_slots=2,
+        state_content_bytes=132,
+    )
+    specs = dict.fromkeys(main.layer_names, c8)
+    groups[0] = replace(main, kv_cache_spec=UniformTypeKVCacheSpecs.from_specs(specs.copy()))
+    all_c8 = build_qwen4_kv_cache_layout(groups, num_blocks=3)
+    assert all_c8 is not None
+    for name in main.layer_names[1:]:
+        specs[name] = main.kv_cache_spec
+    groups[0] = replace(main, kv_cache_spec=UniformTypeKVCacheSpecs.from_specs(specs))
+    budget = 3 * get_qwen4_exp_pool_bytes_per_block(groups)
+    config = get_qwen4_exp_kv_cache_config(
+        SimpleNamespace(
+            cache_config=SimpleNamespace(num_gpu_blocks_override=None, prefix_cache_retention_interval=None)
+        ),
+        groups,
+        budget,
+    )
+    assert config is not None and config.num_blocks == 3
+    _, caches, layout = _allocate_mrv2_kv_cache(config, monkeypatch)
+    assert layout.slot_backing_size == all_c8.slot_backing_size
+    assert len(caches[main.layer_names[0]]) == 4
+    for name in main.layer_names[1:]:
+        key, value = caches[name]
+        assert key.dtype == value.dtype == torch.bfloat16
+
+    monkeypatch.setattr(attn_utils_v2, "get_layerwise_reuse_layout", lambda *_: object())
+    with pytest.raises(ValueError, match="layerwise cache reuse"):
+        _allocate_mrv2_kv_cache(config, monkeypatch)
+
+
+def test_mxfp8_operator_attributes_and_union_pages(monkeypatch) -> None:
+    calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        gbsa,
+        "prepare_qsa_gbsa_inputs",
+        lambda *args, **kwargs: (
+            torch.zeros(1, 1, 1, dtype=torch.int32),
+            torch.ones(1, 1, dtype=torch.int32),
+            torch.tensor([4]),
+            torch.tensor([0, 1]),
+            args[4],
+        ),
+    )
+    monkeypatch.setattr(
+        gbsa, "generic_block_sparse_attention_metadata", lambda *a, **kw: (calls.append(kw), torch.empty(0))[1]
+    )
+    monkeypatch.setattr(
+        gbsa,
+        "generic_block_sparse_attention",
+        lambda *a, **kw: (calls.append(kw), (torch.zeros(1, 12, 256, dtype=torch.bfloat16), torch.empty(0)))[1],
+    )
+    q = torch.empty(1, 12, 256, dtype=torch.float8_e4m3fn)
+    k = torch.empty(2, 128, 1, 256, dtype=torch.float8_e4m3fn)
+    qs = torch.empty(1, 12, 4, 2, dtype=torch.float8_e8m0fnu)
+    ks = torch.empty(2, 128, 1, 4, 2, dtype=torch.float8_e8m0fnu)
+    vs = torch.empty(2, 2, 1, 256, 2, dtype=torch.float8_e8m0fnu)
+    gbsa.qsa_gbsa_attention(
+        q,
+        k,
+        k,
+        torch.zeros(1, 515, dtype=torch.int32),
+        torch.tensor([[0, 1]]),
+        torch.tensor([0]),
+        torch.tensor([3]),
+        torch.tensor([4]),
+        torch.empty(1, 12, 256, dtype=torch.bfloat16),
+        q_scale=qs,
+        k_scale=ks,
+        v_scale=vs,
+    )
+    assert all(c["quant_mode"] == 6 and c["mask_mode"] == 1 for c in calls)
+    pages = collect_union_pages([[2, 7], [2, 4]], [257, 384], 256, 4)
+    assert pages.tolist() == [8, 9, 16, 28]
+
+
+def test_mxfp8_owner_and_reassigned_page_v_scale_restore(monkeypatch) -> None:
+    from vllm_ascend.attention.attention_c8_mxfp import fill_mxfp_v_scale_cache
+    from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+    from vllm_ascend.worker.v2.utils import C8KVBlockZeroer
+
+    monkeypatch.setattr(qsa.upstream_qsa.Qwen4ExpQSAAttention, "process_weights_after_loading", lambda self: None)
+    owner = qsa.AscendQwen4ExpQSAAttention.__new__(qsa.AscendQwen4ExpQSAAttention)
+    torch.nn.Module.__init__(owner)
+    owner.qsa_kv_format = QSAKVCacheFormat.MXFP8_C8
+    owner.kv_cache_dtype = "mxfp8"
+    owner._qsa_model_dtype = torch.bfloat16
+    owner.attn = torch.nn.Module()
+    owner.attn.register_parameter(
+        "v_cache_scale", torch.nn.Parameter(torch.full((256,), 255, dtype=torch.uint8), requires_grad=False)
+    )
+    with pytest.raises(ValueError, match="static E8M0"):
+        owner.process_weights_after_loading()
+    owner.attn.v_cache_scale.data.fill_(127)
+    owner.process_weights_after_loading()
+    owner.num_kv_heads, owner.head_dim = 1, 256
+    cache = torch.empty(6, 2, 1, 512, dtype=torch.uint8)
+    owner.bind_kv_cache((torch.empty(1), torch.empty(1), torch.empty(1), cache))
+    runner = SimpleNamespace(
+        kv_cache_config=SimpleNamespace(num_blocks=3),
+        compilation_config=SimpleNamespace(static_forward_context={"gbsa": owner}),
+    )
+    NPUModelRunner._fill_c8_mxfp_v_scale_caches(cast(Any, runner))
+    expected = cache.clone()
+    cache.zero_()
+    expected[:2].zero_()
+    expected[4:].zero_()
+    C8KVBlockZeroer(cast(Any, None), runner._c8_mxfp_v_scale_caches, fill_mxfp_v_scale_cache).zero_block_ids([1])
+    assert torch.equal(cache, expected)
+
+    @dataclass
+    class _Stub:
+        kv_cache_spec: Any = QSAInt8C8Spec(block_size=256, num_kv_heads=1, head_size=256, dtype=torch.int8)
+
+    builder = qsa.AscendQSAMetadataBuilder.__new__(qsa.AscendQSAMetadataBuilder)
+    builder.kv_cache_spec = _Stub.kv_cache_spec
+    builder.vllm_config = SimpleNamespace(kv_transfer_config=SimpleNamespace(is_kv_producer=True, is_kv_consumer=False))
+    assert builder.uses_c8_cache() and builder.uses_prefill_union()
+    assert KVCacheGroupSpec(["a"], builder.kv_cache_spec).layer_names == ["a"]
+
+
+def test_a3_int8_c8_backend_attention_union_and_draft_guard(monkeypatch) -> None:
+    from vllm_ascend.models.qwen4_exp import int8_c8_backend as backend
+    from vllm_ascend.models.qwen4_exp import qsa, union_layout
+    from vllm_ascend.models.qwen4_exp.attention_dispatch import build_qsa_request_plan
+    from vllm_ascend.ops.triton.qwen4_exp.union_cache import uses_request_superset_pages
+
+    # 1. Short-prefill grouping heuristic bounds.
+    plan = build_qsa_request_plan(torch.tensor([0, 1024], dtype=torch.int32), 1024, torch.tensor([True]))
+    assert backend.int8_c8_prefill_kv_length(plan, 1024, torch.tensor([4096], dtype=torch.int32)) == 4096
+    assert backend.int8_c8_prefill_kv_length(plan, 1024, torch.tensor([16384], dtype=torch.int32)) is None
+
+    # 2. Active superset page bounds & cross-layer step_layouts cache on padded block_table.
+    lengths_cpu = torch.tensor([131072] * 20, dtype=torch.int32)
+    cols, superset_ok = union_layout.active_superset_page_bounds(lengths_cpu, 20, 1120)
+    assert cols == 1024 and superset_ok is True
+    padded_table = torch.zeros(20, 1120, dtype=torch.int32)
+    large_indices = torch.zeros(635, 515, dtype=torch.int32)
+    tiny_indices = torch.zeros(8, 515, dtype=torch.int32)
+    assert uses_request_superset_pages(large_indices, padded_table, 0, superset_page_budget_ok=True) is True
+    assert uses_request_superset_pages(tiny_indices, padded_table, 0, superset_page_budget_ok=True) is False
+
+    # 3. Native INT8 GBSA request-batched dispatch honors cached used_q / has_visible.
+    gbsa_calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        backend,
+        "prepare_qsa_gbsa_inputs",
+        lambda idx, pos, lens, req, table, heads, cu_q=None, **kw: (
+            torch.zeros(heads, idx.shape[0], 512, dtype=torch.int32),
+            torch.ones(heads, idx.shape[0], dtype=torch.int32),
+            lens,
+            cu_q,
+            table,
+        ),
+    )
+    monkeypatch.setattr(
+        backend,
+        "quantize_qsa_query",
+        lambda q: (torch.zeros(q.shape, dtype=torch.int8), torch.ones(q.shape[:2], dtype=torch.float32)),
+    )
+    monkeypatch.setattr(
+        backend,
+        "generic_block_sparse_attention",
+        lambda *args, **kwargs: (gbsa_calls.append(kwargs) or torch.ones(args[0].shape, dtype=torch.bfloat16), None),
+    )
+    cu_q = torch.tensor([0, 2, 4], dtype=torch.int64)
+    used_q = torch.tensor([2, 0], dtype=torch.int32)
+    has_visible = torch.tensor([[[True]], [[True]], [[False]], [[False]]])
+    out = torch.full((4, 2, 128), -1.0, dtype=torch.bfloat16)
+    res = backend.qsa_int8_c8_attention(
+        query=torch.zeros(4, 2, 128, dtype=torch.bfloat16),
+        key_cache=torch.zeros(2, 128, 1, 128, dtype=torch.int8),
+        value_cache=torch.zeros(2, 128, 1, 128, dtype=torch.int8),
+        compact_indices=torch.zeros(4, 515, dtype=torch.int32),
+        block_table=torch.zeros(2, 2, dtype=torch.int32),
+        token_to_req=torch.tensor([0, 0, -1, -1], dtype=torch.int32),
+        logical_positions=torch.tensor([14, 15, -1, -1], dtype=torch.int32),
+        seq_lens=torch.tensor([16, 0], dtype=torch.int32),
+        output=out,
+        v_scale=torch.ones(1, 128, dtype=torch.float32),
+        p_scale=torch.tensor([127.0], dtype=torch.float32),
+        key_scales=torch.ones(2, 1, 128, dtype=torch.float32),
+        prepared_metadata=torch.zeros(4, dtype=torch.int32),
+        query_start_loc=cu_q,
+        max_query_len=2,
+        used_q=used_q,
+        has_visible=has_visible,
+    )
+    assert len(gbsa_calls) == 1
+    assert gbsa_calls[0]["seqused_q"] is used_q
+    assert (res[:2] == 1.0).all()
+
+    # 4. Single-token eager/draft decode skips temporary qsa_request_cu_q.
+    monkeypatch.setattr(
+        qsa.upstream_qsa.Qwen4ExpQSAMetadataBuilder,
+        "build",
+        lambda self, *a, **k: SimpleNamespace(block_table=torch.zeros(2, 4, dtype=torch.int32), num_actual_tokens=2),
+    )
+    common = SimpleNamespace(
+        pcp_context=None,
+        graph_pad_size=-1,
+        is_prefilling=torch.tensor([False, False]),
+        query_start_loc_cpu=torch.tensor([0, 1, 2], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 1, 2], dtype=torch.int32),
+        num_actual_tokens=2,
+        num_reqs=2,
+    )
+    meta = builder.build(0, cast(Any, common))
+    assert not hasattr(meta, "qsa_request_cu_q")
+
+    # 5. Fused compress + RMSNorm + MRoPE + INT8 store contract accepts 132-byte INT8 indexer cache.
+    from vllm_ascend.ops.triton.qwen4_exp.qsa import can_fuse_qsa_compress_norm_store
+
+    raw_k = torch.zeros(4, 1, 128, dtype=torch.bfloat16)
+    norm_w = torch.ones(128, dtype=torch.bfloat16)
+    int8_comp_cache = torch.zeros(2, 128, 1, 132, dtype=torch.int8)
+    assert can_fuse_qsa_compress_norm_store(raw_k, norm_w, int8_comp_cache) is True
