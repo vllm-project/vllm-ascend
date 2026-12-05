@@ -549,6 +549,9 @@ std::tuple<at::Tensor, at::Tensor> npu_rms_norm_cast_meta(
     int64_t rsqrt_mode, int64_t tiled, int64_t write_y_fp32)
 {
     at::Tensor y = at::empty_symint(x.sym_sizes(), x.options());
+    if (write_y_fp32 == 0) {
+        return {y, y};
+    }
     at::Tensor y_fp32 = at::empty_symint(
         x.sym_sizes(), x.options().dtype(at::kFloat));
     return {y, y_fp32};

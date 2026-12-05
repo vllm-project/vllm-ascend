@@ -28,6 +28,7 @@ public:
         inv_num_col_ = tiling->inv_num_col;
         epsilon_ = tiling->epsilon;
         rsqrt_mode_ = tiling->rsqrt_mode;
+        write_fp32_ = tiling->write_fp32 != 0;
         block_idx_ = GetBlockIdx();
         row_begin_ = block_idx_ * rows_per_core_;
         row_end_ = Min(num_row_, row_begin_ + rows_per_core_);
@@ -83,8 +84,7 @@ public:
                 x_que_.FreeTensor(xl);
             }
             const float variance = (global_sum + global_comp) * inv_num_col_;
-            // The tiled FP32 path always uses the correctly-rounded rsqrt;
-            // rsqrt_mode only distinguishes the whole-row FP32 path.
+            // The tiled FP32 path always uses the correctly-rounded rsqrt.
             const float rstd = CorrectRsqrt(variance + epsilon_);
 
             // Pass 2: reload tile, normalize, scale and write outputs.
@@ -124,12 +124,14 @@ public:
                 AscendC::SetFlag<HardEvent::V_MTE3>(v_to_mte3);
                 AscendC::WaitFlag<HardEvent::V_MTE3>(v_to_mte3);
                 AscendC::DataCopyPad(y_gm_[row_base + off], yl, cp);
-                AscendC::DataCopyExtParams cp32{
-                    1, static_cast<uint32_t>(n * sizeof(float)), 0, 0, 0};
-                if constexpr (IsSame<T, float>::value) {
-                    AscendC::DataCopyPad(y_fp32_gm_[row_base + off], yl, cp32);
-                } else {
-                    AscendC::DataCopyPad(y_fp32_gm_[row_base + off], tmp, cp32);
+                if (write_fp32_) {
+                    AscendC::DataCopyExtParams cp32{
+                        1, static_cast<uint32_t>(n * sizeof(float)), 0, 0, 0};
+                    if constexpr (IsSame<T, float>::value) {
+                        AscendC::DataCopyPad(y_fp32_gm_[row_base + off], yl, cp32);
+                    } else {
+                        AscendC::DataCopyPad(y_fp32_gm_[row_base + off], tmp, cp32);
+                    }
                 }
                 event_t mte3_to_mte2 = static_cast<event_t>(
                     pipe_->FetchEventID(HardEvent::MTE3_MTE2));
@@ -195,6 +197,7 @@ private:
     uint32_t block_idx_ = 0, row_begin_ = 0, row_end_ = 0;
     float inv_num_col_ = 0.0f, epsilon_ = 1e-6f;
     int32_t rsqrt_mode_ = 0;
+    int32_t write_fp32_ = 0;
 };
 }  // namespace RmsNormCast
 #endif

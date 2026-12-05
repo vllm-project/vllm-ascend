@@ -108,6 +108,7 @@ public:
         inv_num_col_ = tiling->inv_num_col;
         epsilon_ = tiling->epsilon;
         rsqrt_mode_ = tiling->rsqrt_mode;
+        write_fp32_ = tiling->write_fp32 != 0;
         block_idx_ = GetBlockIdx();
         const uint32_t row_begin = block_idx_ * rows_per_core_;
         row_end_ = Min(num_row_, row_begin + rows_per_core_);
@@ -174,11 +175,9 @@ private:
         Adds(work, work, epsilon_, 1);
         PipeBarrier<PIPE_V>();
         float rstd;
-        // Only the FP32 patch path uses the correctly-rounded rsqrt helper.
-        // FP16/BF16 must retain the original Sqrt/Div semantics; routing them
-        // through CorrectRsqrt changes their RMSNorm output materially.
-        const bool use_correct_rsqrt =
-            IsSame<T, float>::value && rsqrt_mode_ == 1;
+        // FP32 always uses the correctly-rounded rsqrt helper, regardless of
+        // rsqrt_mode, while FP16/BF16 retain the original Sqrt/Div semantics.
+        const bool use_correct_rsqrt = IsSame<T, float>::value;
         if (!use_correct_rsqrt) {
             Sqrt(work, work, 1);
             Duplicate(reduce, 1.0f, 1);
@@ -224,7 +223,9 @@ private:
             SetFlag<HardEvent::V_MTE3>(output_ready);
             WaitFlag<HardEvent::V_MTE3>(output_ready);
             DataCopyCustom<float>(y_gm_[offset], x_local, num_col_);
-            DataCopyCustom<float>(y_fp32_gm_[offset], x_local, num_col_);
+            if (write_fp32_) {
+                DataCopyCustom<float>(y_fp32_gm_[offset], x_local, num_col_);
+            }
             event_t fp32_out_done = static_cast<event_t>(
                 GetTPipePtr()->FetchEventID(HardEvent::MTE3_MTE2));
             SetFlag<HardEvent::MTE3_MTE2>(fp32_out_done);
@@ -261,7 +262,9 @@ private:
         SetFlag<HardEvent::V_MTE3>(output_ready);
         WaitFlag<HardEvent::V_MTE3>(output_ready);
         DataCopyCustom<T>(y_gm_[offset], x_local, num_col_);
-        DataCopyCustom<float>(y_fp32_gm_[offset], x_fp32, num_col_);
+        if (write_fp32_) {
+            DataCopyCustom<float>(y_fp32_gm_[offset], x_fp32, num_col_);
+        }
         event_t output_done = static_cast<event_t>(
             GetTPipePtr()->FetchEventID(HardEvent::MTE3_MTE2));
         SetFlag<HardEvent::MTE3_MTE2>(output_done);
@@ -288,5 +291,6 @@ private:
     float inv_num_col_;
     float epsilon_;
     int32_t rsqrt_mode_;
+    int32_t write_fp32_;
 };
 #endif

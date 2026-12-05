@@ -96,7 +96,8 @@ private:
         PipeBarrier<PIPE_V>();
 
         float rstd;
-        const bool use_correct_rsqrt = rsqrt_mode_ == 1;
+        const bool use_correct_rsqrt = IsSame<T, float>::value ||
+                                       rsqrt_mode_ == 1;
         if (!use_correct_rsqrt) {
             Sqrt(work, work, 1);
             Duplicate(reduce, 1.0f, 1);

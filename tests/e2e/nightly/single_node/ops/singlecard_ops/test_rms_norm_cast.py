@@ -72,14 +72,15 @@ def test_rms_norm_cast_npu_graph(dtype: torch.dtype):
     reason="RmsNormCast is configured for Ascend A2/A3",
 )
 @pytest.mark.parametrize("num_tokens", [1, 16, 128])
-def test_rms_norm_cast_cr_rsqrt(num_tokens: int):
+@pytest.mark.parametrize("rsqrt_mode", [0, 1])
+def test_rms_norm_cast_cr_rsqrt(num_tokens: int, rsqrt_mode: int):
     # Correctly-rounded rsqrt is a contract of the FP32 patch path only.
     # FP16/BF16 deliberately keep the upstream Sqrt/Div behaviour.
     torch.manual_seed(23)
     hidden_size, epsilon = 7168, 1e-6
     x = torch.randn(num_tokens, hidden_size, dtype=torch.float32, device="npu")
     gamma = torch.randn(hidden_size, dtype=torch.float32, device="npu")
-    actual, actual_fp32 = torch.ops._C_ascend.npu_rms_norm_cast(x, gamma, epsilon, 1, 0, 0)
+    actual, actual_fp32 = torch.ops._C_ascend.npu_rms_norm_cast(x, gamma, epsilon, rsqrt_mode, 0, 0)
     x64 = x.double().cpu()
     w64 = gamma.double().cpu()
     variance = x64.pow(2).mean(-1, keepdim=True)
@@ -158,3 +159,5 @@ def test_rms_norm_cast_tiled_fp32(hidden: int):
         var = x64.pow(2).mean(-1, keepdim=True)
         ref = ((x64 * torch.rsqrt(var + 1e-6)) * w64).float()
         torch.testing.assert_close(actual, ref, rtol=1e-5, atol=1e-6)
+    single, single_fp32 = torch.ops._C_ascend.npu_rms_norm_cast(x, gamma, 1e-6, 1, 1, 0)
+    torch.testing.assert_close(single_fp32, single, rtol=0, atol=0)
