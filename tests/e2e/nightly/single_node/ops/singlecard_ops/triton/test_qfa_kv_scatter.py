@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""int8_qfa K/V payload and K-descale writes must preserve bytes owned by other requests."""
+"""QFA INT8 K/V payload and K-descale writes must preserve bytes owned by other requests."""
 
 from unittest.mock import MagicMock
 

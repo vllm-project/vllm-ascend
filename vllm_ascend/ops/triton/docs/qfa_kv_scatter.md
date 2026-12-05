@@ -3,7 +3,7 @@
 ## Description
 
 - **Location**: `vllm_ascend/ops/triton/qfa_kv_scatter.py`; Python entry point `scatter_kv_payload`, private kernel `_scatter_kv_payload_kernel`.
-- **Function**: Scatter one quantized int8 K or V payload into the packet-packed PA_NZ cache used by the A3 QFA INT8 (`int8_qfa`) KV path. Only the addressed token/head bytes are written; other cache pages, the K descale section, page padding, and unrelated layers' storage remain untouched. The operator copies bytes; it does not quantize, descale, or validate payload values.
+- **Function**: Scatter one quantized int8 K or V payload into the packet-packed PA_NZ cache used by the A3 QFA INT8 KV path. Only the addressed token/head bytes are written; other cache pages, the K descale section, page padding, and unrelated layers' storage remain untouched. The operator copies bytes; it does not quantize, descale, or validate payload values.
 - **Formula**: For token `t`, head `h`, dim fragment `f`, and lane element `l`:
 
   ```text
@@ -63,7 +63,7 @@ All three arguments are required. The Python function returns `None` and updates
     - On NPU, the original IndexPut path on the strided 5-D packet views can materialize the whole per-layer pool per call and copy the strided view back, overwriting unrelated pages. The targeted kernels store only the addressed bytes.
     - Payload programs are mapped one per (token, head): the index math runs once per program and the loads/stores vectorize without a tail mask (the grid is exact); the K-descale row gets its own one-program-per-token kernel.
     - Preserve the byte assignment and the existing per-page packet layout `[K | K_descale | V]` while honoring page strides, storage offsets, and all destination strides.
-    - Keep the `int8_qfa` cache representation, QFA attention operator interfaces, and launch configuration unchanged.
+    - Keep the QFA INT8 cache representation, QFA attention operator interfaces, and launch configuration unchanged.
     - Add no host-side tensor-value reads or device-wide synchronization to the production update path.
 
 ## Test Cases

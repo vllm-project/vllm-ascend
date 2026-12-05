@@ -2,13 +2,16 @@ pr: 21570
 entries:
   - category: feature
     text: >-
-      Added the `int8_qfa` KV cache dtype for GQA attention on Ascend A2/A3:
-      `--kv-cache-dtype int8_qfa` stores K/V with the per-token K
-      dequantization scales in an INT8 packet-packed paged cache, runs
-      decode and prefill through the quant_flash_attn operator, roughly
-      doubles the KV cache capacity of a BF16 cache, and works with P/D
-      disaggregation over MooncakeV2. V scales load from the `fa_v.scale`
-      checkpoint channel; the QFA operator package is required.
+      Added INT8 KV cache support for GQA attention on Ascend A2/A3:
+      `--kv-cache-dtype int8` now activates the QFA scheme for
+      checkpoints declaring the `QK_INT8_DYNAMIC_V_INT8` quant_type
+      (ModelSlim): K/V and the per-token K dequantization scales are
+      stored in an INT8 packet-packed paged cache, decode and prefill
+      run through the quant_flash_attn operator, KV cache capacity
+      roughly doubles versus a BF16 cache, and P/D disaggregation over
+      MooncakeV2 works. V scales load from the `fa_v.scale` checkpoint
+      channel; a QFA operator package with the V6 paged metadata
+      contract is required.
     highlight: true
     model: qwen3.8
     hardware: [A2, A3]
