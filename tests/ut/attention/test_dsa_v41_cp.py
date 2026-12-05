@@ -27,6 +27,7 @@ from vllm_ascend.attention.context_parallel import dsa_cp, dsa_v41_cp
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.core.kv_cache_compat import CircularBufferSpec
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSlidingWindowMLASpec
+from vllm_ascend.models.deepseek_v41 import indexer as indexer_module
 from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
 from vllm_ascend.models.deepseek_v41.compressor import DeepseekV41Compressor
 from vllm_ascend.models.deepseek_v41.indexer import DeepseekV41Indexer
@@ -1471,6 +1472,103 @@ class TestPCPProjectionPartition:
 
 
 class TestSparseLayerReuse:
+    @pytest.mark.parametrize("decode_sharded", [False, True])
+    @pytest.mark.parametrize("rank", [0, 3])
+    def test_qsli_schedule_is_shared_only_within_a_local_capture(self, builders, monkeypatch, decode_sharded, rank):
+        owners = builders(4, rank, specialized=True, ratio=1, decode_sharded=decode_sharded)
+        batch = _batch(4, rank, "decode", decode_sharded=decode_sharded)
+        batch.graph = True
+        metadata = _build_planes(owners, batch)
+        source = metadata[PREFIXES["index_k"]]
+        num_tokens = len(batch.local_ids)
+        context = SimpleNamespace(attn_metadata=metadata, cudagraph_runtime_mode=CUDAGraphMode.FULL)
+        index_cache = (torch.zeros(2, 8, 1, 2, dtype=torch.int8), torch.ones(2, 8, 1, 1))
+        context.no_compile_layers = {PREFIXES["index_k"]: SimpleNamespace(kv_cache=index_cache)}
+        for module in (dsa_v41, dsa_v41_cp):
+            monkeypatch.setattr(module, "get_forward_context", lambda: context)
+        capturing = Mock(return_value=True)
+        monkeypatch.setattr(torch.npu, "is_current_stream_capturing", capturing, raising=False)
+        monkeypatch.setattr(dsa_v41, "wait_for_kv_layer_from_connector", Mock())
+        monkeypatch.setattr(dsa_v41, "maybe_save_kv_layer_to_connector", Mock())
+        monkeypatch.setattr(dsa_v41.AscendDSAV41Impl, "_apply_rotary", Mock())
+        monkeypatch.setattr(indexer_module, "wait_for_device_metadata", Mock())
+        monkeypatch.setattr(indexer_module, "prepare_indexer_indices", lambda selected, *args, **kwargs: selected)
+
+        def build_schedule(*args, **kwargs):
+            assert kwargs["cu_seqlens_q"] is source.query_start_loc
+            assert kwargs["seqused_k"] is source.cache_seq_lens
+            return kwargs["candidate_block_length"].flatten()[0].expand(1024).clone()
+
+        schedule_op = Mock(side_effect=build_schedule)
+        select_op = Mock(return_value=(torch.zeros(num_tokens, 1, 3, dtype=torch.int32), None, None, None))
+        monkeypatch.setattr(
+            torch.ops._C_ascend, "npu_quant_sparse_lightning_indexer_metadata", schedule_op, raising=False
+        )
+        monkeypatch.setattr(torch.ops._C_ascend, "npu_quant_lightning_indexer_v3", select_op, raising=False)
+
+        impl = dsa_v41_cp.AscendDSAV41PCPImpl.__new__(dsa_v41_cp.AscendDSAV41PCPImpl)
+        impl.swa_prefix = PREFIXES["swa"]
+        impl.index_k_source_prefix = PREFIXES["index_k"]
+        impl.long_kv_source_prefix = PREFIXES["long_kv"]
+        impl.compressor_state_prefix = None
+        impl.role = SimpleNamespace(
+            is_kv_source=False,
+            has_long_context=True,
+            is_index_source=True,
+            is_candidate_source=False,
+            uses_candidate_filter=True,
+        )
+        impl.topology = SimpleNamespace(candidate_topk_blocks=2, candidate_block_size=8)
+        query = torch.zeros(num_tokens, 1, 2, dtype=torch.int8)
+        prepared = dsa_v41.DeepseekV41PreparedIndexer(
+            query=query,
+            weights=torch.ones(num_tokens, 1),
+            quantized_query=query,
+            query_scale=torch.ones(num_tokens, 1),
+        )
+        impl._prepare_inputs_and_caches = Mock(return_value=(query, prepared))
+        impl._forward_attention = Mock(return_value=query)
+        impl._project_output = Mock()
+        indexer = SimpleNamespace(packed_cache_ops=None, index_topk=3, compress_ratio=1)
+        indexer.select_projected = lambda *args, **kwargs: DeepseekV41Indexer.select_projected(indexer, *args, **kwargs)
+        attn = SimpleNamespace(
+            v41_layer_name=LAYER,
+            n_local_heads=1,
+            head_dim=2,
+            rotary_emb=SimpleNamespace(layername=LAYER),
+            indexer=indexer,
+            shared_state=SimpleNamespace(
+                candidate_lengths=torch.empty(num_tokens, 1, dtype=torch.int32),
+                candidates=torch.zeros(num_tokens, 1, 2, dtype=torch.int32),
+                topk_indices=torch.empty(num_tokens, 3, dtype=torch.int32),
+                topk_lengths=None,
+            ),
+            dsa_attn=SimpleNamespace(
+                dsa_attn=SimpleNamespace(
+                    impl=SimpleNamespace(
+                        _parallel_o_proj=SimpleNamespace(batch=Mock(side_effect=lambda **kwargs: nullcontext()))
+                    )
+                ),
+                swa_cache_layer=SimpleNamespace(kv_cache=None),
+            ),
+        )
+        hidden_states = torch.empty(batch.local.num_input_tokens, 2)
+        for length, in_capture in ((1, True), (2, True), (1, False)):
+            capturing.return_value = in_capture
+            schedule_op.reset_mock()
+            select_op.reset_mock()
+            attn.shared_state.candidate_lengths.fill_(length)
+            for layer in range(4):
+                attn.qsli_metadata_producer = layer == 0
+                impl.forward(attn, None, hidden_states)
+            assert schedule_op.call_count == (1 if in_capture else 4) * bool(num_tokens)
+            assert select_op.call_count == 4 * bool(num_tokens)
+            schedules = [call.kwargs["metadata"] for call in select_op.call_args_list]
+            assert len({id(schedule) for schedule in schedules}) == (1 if in_capture else 4) * bool(num_tokens)
+            assert all(torch.all(schedule == length) for schedule in schedules)
+            if decode_sharded:
+                assert source.global_metadata.qsli_metadata_cache is None
+
     @pytest.mark.parametrize("packed", [False, True])
     @pytest.mark.parametrize("index_role", ["reuse", "index_source", "candidate_source", "filtered_source"])
     def test_source_and_consumer_keep_local_topk_and_candidates_across_batches(

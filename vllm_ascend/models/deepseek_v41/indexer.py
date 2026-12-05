@@ -254,6 +254,7 @@ class DeepseekV41Indexer(nn.Module):
         indices_output=None,
         quantized_query=None,
         query_scale=None,
+        qsli_metadata_cache: dict[tuple[int, ...], torch.Tensor] | None = None,
     ):
         """Run QLI V2 on paged INT8 K; candidates are block IDs, not positions.
 
@@ -337,17 +338,30 @@ class DeepseekV41Indexer(nn.Module):
         if uses_candidate_filter:
             if candidate_block_length is None:
                 raise ValueError("A3 QSLI consumer requires source candidate lengths")
-            op_metadata = torch.ops._C_ascend.npu_quant_sparse_lightning_indexer_metadata(
+            # Sequence inputs are shared by this Index K source on this rank.
+            cache_key = (
+                candidate_block_length.shape[0],
                 quantized_query.shape[1],
-                key.shape[2],
                 quantized_query.shape[2],
+                key.shape[2],
                 topk,
-                2,
-                candidate_block_length=candidate_block_length,
-                batch_size=seqused_k.numel(),
-                max_seqlen_k=source_metadata.max_cache_seq_len,
-                **common,
+                self.compress_ratio,
             )
+            op_metadata = qsli_metadata_cache.get(cache_key) if qsli_metadata_cache is not None else None
+            if op_metadata is None:
+                op_metadata = torch.ops._C_ascend.npu_quant_sparse_lightning_indexer_metadata(
+                    quantized_query.shape[1],
+                    key.shape[2],
+                    quantized_query.shape[2],
+                    topk,
+                    2,
+                    candidate_block_length=candidate_block_length,
+                    batch_size=seqused_k.numel(),
+                    max_seqlen_k=source_metadata.max_cache_seq_len,
+                    **common,
+                )
+                if qsli_metadata_cache is not None:
+                    qsli_metadata_cache[cache_key] = op_metadata
         selected, _, candidate_out, candidate_len = torch.ops._C_ascend.npu_quant_lightning_indexer_v3(
             quantized_query,
             key,
