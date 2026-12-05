@@ -67,6 +67,7 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant import is_turboquant
 from vllm_ascend.quantization.methods.kv_cache.turboquant.latent import TurboQuantLatent
 from vllm_ascend.utils import (
     get_potential_max_tokens,
+    is_internal_npu_format,
     npu_stream_switch,
     oproj_tp_enable,
 )
@@ -2285,27 +2286,34 @@ class AscendDSAImpl(AttentionImplBase[Any]):
                 perm_x2=(0, 1, 2),
                 perm_y=(1, 0, 2),
             )
+        weight = self.wo_a.weight
         if (
             self.n_local_groups == 1
             and not _has_weight_scale(self.wo_a)
+            and o_proj_input.ndim == weight.ndim == 3
             and o_proj_input.shape[0] <= _WO_A_SMALL_M_LIMIT
+            and o_proj_input.shape[1] == weight.shape[0] == 1
+            and o_proj_input.shape[-1] == weight.shape[1]
+            and o_proj_input.dtype == weight.dtype
+            and weight.dtype in (torch.bfloat16, torch.float16, torch.float32)
+            and o_proj_input.device == weight.device
+            and o_proj_input.is_contiguous()
+            and weight.is_contiguous()
+            and not is_internal_npu_format(weight)
+            and not is_internal_npu_format(o_proj_input)
         ):
             # Single local group (TP >= o_groups): the grouped transpose matmul
             # degenerates to a plain linear, but npu_transpose_batchmatmul pays
             # a ~2x fixed kernel cost at small batch sizes (M << N), where its
             # kernel selection dominates. Run the plain 2D matmul on the same
-            # 3D ND weight — it is [1, K, N] contiguous, so view(K, N) is free.
+            # 3D ND weight — it is [1, K, N] contiguous, so squeeze is free.
             # Batches above _WO_A_SMALL_M_LIMIT keep the original kernel: in
             # the compute-bound regime the transpose kernel wins again
             # (measured ~10% at prefill-sized M).
-            # The weight_scale check keeps quantized wo_a (layout owned by the
-            # quantization path) on the original transpose path when fp8
-            # attention is not applicable.
-            num_tokens, group_hidden = o_proj_input.shape[0], o_proj_input.shape[2]
-            return torch.matmul(
-                o_proj_input.view(num_tokens, group_hidden),
-                self.wo_a.weight.view(group_hidden, -1),
-            ).unsqueeze(1)
+            # Guard against 3D FRACTAL_NZ (5D physical storage), non-contiguous
+            # views, and quantized/mismatched tensors so they stay on the
+            # transpose path rather than triggering EZ1001 in 2D matmul.
+            return torch.mm(o_proj_input.squeeze(1), weight.squeeze(0)).unsqueeze(1)
         return torch_npu.npu_transpose_batchmatmul(
             o_proj_input,
             self.wo_a.weight,

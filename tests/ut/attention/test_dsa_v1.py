@@ -1725,6 +1725,144 @@ def test_quantized_wo_a_single_group_keeps_transpose_batchmatmul():
     torch.testing.assert_close(output, projected.reshape(5, -1))
 
 
+@pytest.mark.parametrize("internal_target", ["weight", "input"])
+def test_single_group_wo_a_internal_npu_format_falls_back_to_transpose_batchmatmul(internal_target):
+    """3D FRACTAL_NZ (internal NPU format) weight or input must bypass the 2D
+    matmul fast path and stay on npu_transpose_batchmatmul."""
+    impl = _make_impl()
+    impl.n_local_groups = 1
+    impl.support_fp8_attention = False
+    weight = torch.randn(1, 4, 2, dtype=torch.bfloat16)
+    impl.wo_a = SimpleNamespace(weight=weight, weight_scale=None)
+    impl.wo_b = lambda x: x
+    o_proj_input = torch.randn(5, 1, 4, dtype=torch.bfloat16)
+    output = torch.empty(5, 2, dtype=torch.bfloat16)
+    projected = torch.randn(5, 1, 2, dtype=torch.bfloat16)
+
+    def fake_internal_format(tensor):
+        target = weight if internal_target == "weight" else o_proj_input
+        return tensor.untyped_storage().data_ptr() == target.untyped_storage().data_ptr()
+
+    with (
+        patch("vllm_ascend.attention.dsa_v1.oproj_tp_enable", return_value=False),
+        patch("vllm_ascend.attention.dsa_v1.is_internal_npu_format", side_effect=fake_internal_format),
+        patch("vllm_ascend.attention.dsa_v1.torch_npu.npu_transpose_batchmatmul", return_value=projected) as batched,
+    ):
+        impl._forward_o_proj(o_proj_input, output)
+
+    batched.assert_called_once()
+    torch.testing.assert_close(output, projected.reshape(5, -1))
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "non_contiguous_input",
+        "non_contiguous_weight",
+        "mismatched_dtype",
+        "unsupported_dtype",
+        "mismatched_device",
+        "non_3d_weight",
+    ],
+)
+def test_single_group_wo_a_guard_rejects_invalid_layout_or_type(case):
+    """Non-contiguous views, mismatched/unsupported dtypes, mismatched devices,
+    and non-3D tensors must never enter the 2D torch.mm fast path."""
+    impl = _make_impl()
+    impl.n_local_groups = 1
+    impl.support_fp8_attention = False
+    weight = torch.randn(1, 4, 2, dtype=torch.bfloat16)
+    o_proj_input = torch.randn(5, 1, 4, dtype=torch.bfloat16)
+
+    if case == "non_contiguous_input":
+        o_proj_input = o_proj_input.transpose(0, 2).contiguous().transpose(0, 2)
+        assert not o_proj_input.is_contiguous()
+    elif case == "non_contiguous_weight":
+        weight = weight.transpose(1, 2).contiguous().transpose(1, 2)
+        assert not weight.is_contiguous()
+    elif case == "mismatched_dtype":
+        o_proj_input = o_proj_input.to(torch.float16)
+    elif case == "unsupported_dtype":
+        weight = torch.zeros(1, 4, 2, dtype=torch.int8)
+        o_proj_input = torch.zeros(5, 1, 4, dtype=torch.int8)
+    elif case == "mismatched_device":
+        weight = torch.empty(1, 4, 2, dtype=torch.bfloat16, device="meta")
+    elif case == "non_3d_weight":
+        weight = torch.randn(4, 2, dtype=torch.bfloat16)
+
+    impl.wo_a = SimpleNamespace(weight=weight, weight_scale=None)
+    projected = torch.randn(5, 1, 2, dtype=torch.bfloat16)
+
+    with (
+        patch("vllm_ascend.attention.dsa_v1.is_internal_npu_format", return_value=False),
+        patch("vllm_ascend.attention.dsa_v1.torch_npu.npu_transpose_batchmatmul", return_value=projected) as batched,
+        patch("vllm_ascend.attention.dsa_v1.torch.mm", side_effect=AssertionError("must not call torch.mm")),
+    ):
+        result = impl._wo_a_bmm(o_proj_input)
+
+    batched.assert_called_once()
+    assert result is projected
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_single_group_wo_a_bf16_fp16_hits_2d_mm_up_to_limit(dtype):
+    impl = _make_impl()
+    impl.n_local_groups = 1
+    impl.support_fp8_attention = False
+    weight = torch.randn(1, 4, 2, dtype=dtype)
+    impl.wo_a = SimpleNamespace(weight=weight, weight_scale=None)
+    projected = torch.randn(_WO_A_SMALL_M_LIMIT + 1, 1, 2, dtype=dtype)
+
+    with (
+        patch("vllm_ascend.attention.dsa_v1.is_internal_npu_format", return_value=False),
+        patch("vllm_ascend.attention.dsa_v1.torch_npu.npu_transpose_batchmatmul", return_value=projected) as batched,
+    ):
+        at_limit = torch.randn(_WO_A_SMALL_M_LIMIT, 1, 4, dtype=dtype)
+        out_at_limit = impl._wo_a_bmm(at_limit)
+        batched.assert_not_called()
+        expected = torch.mm(at_limit.squeeze(1), weight.squeeze(0)).unsqueeze(1)
+        torch.testing.assert_close(out_at_limit, expected, rtol=0, atol=0)
+
+        above_limit = torch.randn(_WO_A_SMALL_M_LIMIT + 1, 1, 4, dtype=dtype)
+        out_above = impl._wo_a_bmm(above_limit)
+        batched.assert_called_once()
+        assert out_above is projected
+
+
+def test_fp8_wo_a_single_group_still_uses_transpose_quant_batchmatmul():
+    impl = _make_impl()
+    impl.n_local_groups = 1
+    impl.support_fp8_attention = True
+    impl.wo_a = SimpleNamespace(
+        weight=torch.zeros(1, 4, 2, dtype=torch.uint8),
+        weight_scale=torch.zeros(1, 1, 2, dtype=torch.uint8),
+    )
+    o_proj_input = torch.randn(4, 1, 4, dtype=torch.bfloat16)
+    quant_out = torch.randn(4, 1, 2, dtype=torch.bfloat16)
+    fake_act = torch.zeros(4, 1, 4, dtype=torch.uint8)
+    fake_scale = torch.zeros(4, 1, 1, dtype=torch.uint8)
+
+    with (
+        patch(
+            "vllm_ascend.attention.dsa_v1.torch_npu.npu_dynamic_mx_quant",
+            return_value=(fake_act, fake_scale),
+        ) as quant,
+        patch(
+            "vllm_ascend.attention.dsa_v1.torch_npu.npu_transpose_quant_batchmatmul",
+            return_value=quant_out,
+            create=True,
+        ) as q_batched,
+        patch("vllm_ascend.attention.dsa_v1.torch_npu.npu_transpose_batchmatmul") as plain_batched,
+        patch("vllm_ascend.attention.dsa_v1.torch.mm", side_effect=AssertionError("must not call torch.mm")),
+    ):
+        result = impl._wo_a_bmm(o_proj_input)
+
+    quant.assert_called_once()
+    q_batched.assert_called_once()
+    plain_batched.assert_not_called()
+    assert result is quant_out
+
+
 def test_a5_bf16_keeps_multistream_overlap_enabled():
     linear = MagicMock()
     with (
