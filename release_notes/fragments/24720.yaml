@@ -1,0 +1,4 @@
+pr: 24720
+entries:
+  - category: config
+    text: Added Ascend Engram owner options under --engram-config; the legacy shared_engram object in --additional-config remains supported.

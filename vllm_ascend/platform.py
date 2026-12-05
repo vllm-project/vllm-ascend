@@ -587,6 +587,14 @@ class NPUPlatform(Platform):
             # chips the user did not select.
             _install_device_id_narrowing(parser)
 
+            # Bridge the unified ``--engram-config`` entry point: Ascend-only
+            # keys are normalized into ``additional_config["shared_engram"]``
+            # so users no longer hand-write the backend or the inner dict.
+            # Import locally to avoid an import cycle during platform discovery.
+            from vllm_ascend.engram.config import install_engram_config_bridge
+
+            install_engram_config_bridge(parser)
+
             quant_action = parser._option_string_actions.get("--quantization")
             if quant_action and hasattr(quant_action, "choices") and quant_action.choices:
                 if ASCEND_QUANTIZATION_METHOD not in quant_action.choices:
