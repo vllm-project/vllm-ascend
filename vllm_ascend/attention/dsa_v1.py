@@ -58,6 +58,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence im
 from vllm_ascend.distributed.parallel_state import get_otp_group
 from vllm_ascend.models.deepseek_v4.cache_reuse import get_swa_save_layer_name
 from vllm_ascend.models.deepseek_v4.compressor import AscendCompressorMetadata
+from vllm_ascend.models.deepseek_v4.grouped_wo_a import AscendDeepseekV4GroupedWoAWithLoRA, grouped_wo_a_projection
 from vllm_ascend.models.deepseek_v4.indexer import AscendIndexerMetadata, IndexerOverlapPlan
 from vllm_ascend.ops.cv_linear import CVLinearWrapper
 from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
@@ -133,9 +134,6 @@ CompressorForwardOutput = tuple[torch.Tensor, torch.Tensor]
 CompressorOverlapOutput = tuple[CompressorForwardOutput, torch.npu.Event]
 
 _COMPRESSOR_METADATA_CACHE_KEY = "dsv4_compressor_metadata_cache"
-# Single-group o_proj dispatches batches up to this many tokens to the plain
-# 2D matmul; past it npu_transpose_batchmatmul wins again (compute-bound).
-_WO_A_SMALL_M_LIMIT = 128
 
 
 def get_or_compute_compressor_metadata(
@@ -239,10 +237,6 @@ def _is_w8a8_dynamic(linear) -> bool:
         return False
     inner_method = getattr(quant_method, "quant_method", None)
     return isinstance(inner_method, AscendW8A8DynamicLinearMethod)
-
-
-def _has_weight_scale(linear) -> bool:
-    return getattr(linear, "weight_scale", None) is not None
 
 
 def _dsa_layout_kv(vllm_config: VllmConfig) -> str:
@@ -2193,7 +2187,12 @@ class AscendDSAImpl(AttentionImplBase[Any]):
         self.attn_sink = kwargs["attn_sink"]
 
         ascend_config = get_ascend_config()
-        self.multistream_dsv4_dsa_overlap = ascend_config.multistream_dsv4_dsa_overlap
+        # Main and indexer compressors share Punica's shrink buffer. Their
+        # adapter projections must finish sequentially instead of overlapping
+        # on the main and auxiliary DSA streams.
+        self.multistream_dsv4_dsa_overlap = (
+            ascend_config.multistream_dsv4_dsa_overlap and self.vllm_config.lora_config is None
+        )
 
     def _write_kv_cache(self, cache, kv, slot_mapping, *, quantize: bool):
         if self.turboquant is not None:
@@ -2271,50 +2270,14 @@ class AscendDSAImpl(AttentionImplBase[Any]):
 
     def _wo_a_bmm(self, o_proj_input: torch.Tensor) -> torch.Tensor:
         """Project grouped activations with FP8 or BF16, preserving the 3D layout."""
-        if self.support_fp8_attention and _has_weight_scale(self.wo_a):
-            o_proj_input, act_scale = torch_npu.npu_dynamic_mx_quant(o_proj_input, dst_type=torch.float8_e4m3fn)
-            return torch_npu.npu_transpose_quant_batchmatmul(
-                o_proj_input,
-                self.wo_a.weight,
-                dtype=torch.bfloat16,
-                bias=None,
-                group_sizes=(0, 0, 32),
-                x1_scale=act_scale.view(torch.float8_e8m0fnu),
-                x2_scale=self.wo_a.weight_scale.view(torch.float8_e8m0fnu),
-                perm_x1=(1, 0, 2),
-                perm_x2=(0, 1, 2),
-                perm_y=(1, 0, 2),
-            )
-        if (
-            self.n_local_groups == 1
-            and not _has_weight_scale(self.wo_a)
-            and o_proj_input.shape[0] <= _WO_A_SMALL_M_LIMIT
-        ):
-            # Single local group (TP >= o_groups): the grouped transpose matmul
-            # degenerates to a plain linear, but npu_transpose_batchmatmul pays
-            # a ~2x fixed kernel cost at small batch sizes (M << N), where its
-            # kernel selection dominates. Run the plain 2D matmul on the same
-            # 3D ND weight — it is [1, K, N] contiguous, so view(K, N) is free.
-            # Batches above _WO_A_SMALL_M_LIMIT keep the original kernel: in
-            # the compute-bound regime the transpose kernel wins again
-            # (measured ~10% at prefill-sized M).
-            # The weight_scale check keeps quantized wo_a (layout owned by the
-            # quantization path) on the original transpose path when fp8
-            # attention is not applicable.
-            num_tokens, group_hidden = o_proj_input.shape[0], o_proj_input.shape[2]
-            return torch.matmul(
-                o_proj_input.view(num_tokens, group_hidden),
-                self.wo_a.weight.view(group_hidden, -1),
-            ).unsqueeze(1)
-        return torch_npu.npu_transpose_batchmatmul(
+        if isinstance(self.wo_a, AscendDeepseekV4GroupedWoAWithLoRA):
+            return self.wo_a(o_proj_input)
+        return grouped_wo_a_projection(
             o_proj_input,
             self.wo_a.weight,
-            bias=None,
-            scale=None,
-            perm_x1=(1, 0, 2),
-            perm_x2=(0, 1, 2),
-            perm_y=(1, 0, 2),
-            batch_split_factor=1,
+            getattr(self.wo_a, "weight_scale", None),
+            self.n_local_groups,
+            self.support_fp8_attention,
         )
 
     def reserve_oproj_buffers(self, device: torch.device, dtype: torch.dtype) -> None:
