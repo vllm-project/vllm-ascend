@@ -252,9 +252,11 @@ class DeepseekV41MoE(nn.Module):
 
         # Load balancing settings.
         eplb_config = parallel_config.eplb_config
-        self.enable_eplb = parallel_config.enable_eplb
+        # MRV2 registers the target's expert load views. The DSpark draft
+        # retains its checkpoint placement and does not have a load view.
+        self.enable_eplb = parallel_config.enable_eplb and not is_draft_layer
 
-        self.n_redundant_experts = eplb_config.num_redundant_experts
+        self.n_redundant_experts = eplb_config.num_redundant_experts if self.enable_eplb else 0
         self.n_logical_experts = self.n_routed_experts
         self.n_physical_experts = self.n_logical_experts + self.n_redundant_experts
         self.n_local_physical_experts = self.n_physical_experts // self.ep_size
