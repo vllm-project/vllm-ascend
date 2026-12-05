@@ -249,13 +249,8 @@ class AscendStoreCoordinator:
     ) -> int:
         core_hashes = _HBMPrefixBlockHashes(block_hashes, hbm_hit_tokens // self.hash_block_size)
         lookahead_tokens = self.num_hash_lookahead_tokens
-        lookup_length = token_len
-        if lookahead_tokens:
-            lookup_length = max(0, token_len - lookahead_tokens)
-
-        _, hit = self.find_longest_cache_hit(
-            core_hashes, self.align_lookup_length(lookup_length), cached_block_pool
-        )
+        lookup_length = max(0, token_len - lookahead_tokens) if lookahead_tokens else token_len
+        _, hit = self.find_longest_cache_hit(core_hashes, self.align_lookup_length(lookup_length), cached_block_pool)
         if not lookahead_tokens and hit >= token_len:
             # Leave the last token for recomputation at a recoverable boundary.
             _, hit = self.find_longest_cache_hit(
