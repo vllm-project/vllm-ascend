@@ -118,7 +118,11 @@ async def _run_proxy(chunks_per_attempt: list[list[bytes]], stream: bool = True)
 
     try:
         response = await proxy._handle_completions("/v1/chat/completions", request)
-        return [chunk async for chunk in response.body_iterator]
+        # Non-streaming replies are assembled into a single Response (with a
+        # Content-Length) instead of a chunked StreamingResponse.
+        if hasattr(response, "body_iterator"):
+            return [chunk async for chunk in response.body_iterator]
+        return [response.body]
     finally:
         monkeypatch.undo()
 
