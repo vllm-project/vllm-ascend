@@ -18,8 +18,6 @@ from importlib import import_module
 
 import torch
 
-from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-
 _MXFP4_CANN_QUANT_MODE = 5
 
 
@@ -34,12 +32,7 @@ def _get_dsl_ops(name: str):
 
 @cache
 def _get_cann_candidate_qli_ops():
-    try:
-        cann_ops = import_module("cann_ops_transformer.ops")
-    except ModuleNotFoundError as exc:
-        if exc.name not in ("cann_ops_transformer", "cann_ops_transformer.ops"):
-            raise
-        return None
+    cann_ops = import_module("cann_ops_transformer.ops")
 
     def compute(q, k, w, descale_q, descale_k, *, quant_mode, **kwargs):
         # The arena dispatcher uses mode 1 and passes E8M0 scales as raw bytes.
@@ -67,14 +60,10 @@ def _get_cann_candidate_qli_ops():
     return compute, metadata
 
 
-def _get_qli_ops(candidate_topk_blocks: int, candidate_block_size: int):
-    # CANN's A5 candidate implementation supports this fixed block geometry.
-    if (candidate_topk_blocks, candidate_block_size) == (2048, 8) and get_current_hardware_profile().supports(
-        HardwareCapability.DSV41_PACKED_CACHE
-    ):
-        cann_ops = _get_cann_candidate_qli_ops()
-        if cann_ops is not None:
-            return cann_ops
+def _get_qli_ops(candidate_topk_blocks: int):
+    # The A5 packed-cache adaptor enables candidates. CANN validates their geometry.
+    if candidate_topk_blocks > 0:
+        return _get_cann_candidate_qli_ops()
     return _get_dsl_ops("quant_lightning_indexer")
 
 
@@ -205,7 +194,7 @@ def _quant_lightning_indexer_impl(
     candidate_block_size=-1,
 ):
     """Run QLI through the Torch NPU dispatcher."""
-    compute, _ = _get_qli_ops(candidate_topk_blocks, candidate_block_size)
+    compute, _ = _get_qli_ops(candidate_topk_blocks)
 
     return compute(
         q,
@@ -256,7 +245,7 @@ def _quant_lightning_indexer_metadata_impl(
     candidate_topk_blocks=-1,
     candidate_block_size=-1,
 ):
-    _, build_metadata = _get_qli_ops(candidate_topk_blocks, candidate_block_size)
+    _, build_metadata = _get_qli_ops(candidate_topk_blocks)
 
     return build_metadata(
         cu_seqlens_q,

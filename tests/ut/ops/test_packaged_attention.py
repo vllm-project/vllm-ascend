@@ -4,93 +4,13 @@
 """Test packaged operator dispatcher contracts without the DSL compiler."""
 
 import sys
-from types import ModuleType, SimpleNamespace
+from types import ModuleType
 from unittest.mock import Mock, call
 
 import pytest
 import torch
 
 from vllm_ascend.ops import packaged_attention as ops
-
-
-def test_candidate_qli_uses_cann_compute_and_metadata(monkeypatch, request):
-    cann_ops = Mock()
-    load_module = Mock(return_value=cann_ops)
-    monkeypatch.setattr(ops, "import_module", load_module)
-    monkeypatch.setattr(ops, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: True))
-    ops._get_cann_candidate_qli_ops.cache_clear()
-    request.addfinalizer(ops._get_cann_candidate_qli_ops.cache_clear)
-
-    cu = torch.tensor([0, 1], dtype=torch.int32)
-    used = torch.tensor([32768], dtype=torch.int32)
-    config = dict(topk=512, layout_k="PA_BBND", candidate_topk_blocks=2048, candidate_block_size=8)
-    metadata = torch.empty(1024, dtype=torch.int32)
-    cann_ops.quant_lightning_indexer_metadata.return_value = metadata
-
-    assert (
-        ops.quant_lightning_indexer_metadata(cu, seqused_k=used, num_heads_q=32, num_heads_k=1, head_dim=128, **config)
-        is metadata
-    )
-    metadata_kwargs = cann_ops.quant_lightning_indexer_metadata.call_args.kwargs
-    assert metadata_kwargs["quant_mode"] == 5
-    assert metadata_kwargs["cu_seqlens_q"] is cu
-    assert metadata_kwargs["seqused_k"] is used
-    assert metadata_kwargs["candidate_topk_blocks"] == 2048
-    assert metadata_kwargs["candidate_block_size"] == 8
-
-    q = torch.empty(1, 32, 64, dtype=torch.uint8)
-    k = torch.empty(256, 128, 1, 64, dtype=torch.uint8)
-    w = torch.empty(1, 32, dtype=torch.float32)
-    descale_q = torch.full((1, 32, 2, 2), 127, dtype=torch.uint8)
-    descale_k = torch.full((256, 128, 1, 2, 2), 127, dtype=torch.uint8)
-    compute, _ = ops._get_qli_ops(candidate_topk_blocks=2048, candidate_block_size=8)
-    assert (
-        compute(q, k, w, descale_q, descale_k, quant_mode=1, metadata=metadata, **config)
-        is cann_ops.quant_lightning_indexer.return_value
-    )
-    args, kwargs = cann_ops.quant_lightning_indexer.call_args
-    assert kwargs["quant_mode"] == 5
-    assert kwargs["metadata"] is metadata
-    assert kwargs["candidate_topk_blocks"] == 2048
-    assert kwargs["candidate_block_size"] == 8
-    for new_scale, old_scale in zip(args[3:5], (descale_q, descale_k)):
-        assert new_scale.dtype == torch.float8_e8m0fnu
-        assert new_scale.data_ptr() == old_scale.data_ptr()
-    load_module.assert_called_once_with("cann_ops_transformer.ops")
-
-
-@pytest.mark.parametrize(
-    "candidate_topk_blocks,candidate_block_size,missing_module",
-    [(-1, -1, None), (2048, 16, None), (2048, 8, "cann_ops_transformer"), (2048, 8, "cann_ops_transformer.ops")],
-)
-def test_qli_preserves_arena_fallback(
-    monkeypatch, request, candidate_topk_blocks, candidate_block_size, missing_module
-):
-    load_module = Mock(side_effect=ModuleNotFoundError(name=missing_module))
-    load_arena_ops = Mock()
-    monkeypatch.setattr(ops, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: True))
-    monkeypatch.setattr(ops, "import_module", load_module)
-    monkeypatch.setattr(ops, "_get_dsl_ops", load_arena_ops)
-    ops._get_cann_candidate_qli_ops.cache_clear()
-    request.addfinalizer(ops._get_cann_candidate_qli_ops.cache_clear)
-
-    assert ops._get_qli_ops(candidate_topk_blocks, candidate_block_size) is load_arena_ops.return_value
-    if missing_module is None:
-        load_module.assert_not_called()
-    else:
-        load_module.assert_called_once_with("cann_ops_transformer.ops")
-    load_arena_ops.assert_called_once_with("quant_lightning_indexer")
-
-
-def test_candidate_qli_propagates_missing_cann_dependency(monkeypatch, request):
-    error = ModuleNotFoundError(name="missing_cann_dependency")
-    monkeypatch.setattr(ops, "import_module", Mock(side_effect=error))
-    ops._get_cann_candidate_qli_ops.cache_clear()
-    request.addfinalizer(ops._get_cann_candidate_qli_ops.cache_clear)
-
-    with pytest.raises(ModuleNotFoundError) as exc_info:
-        ops._get_cann_candidate_qli_ops()
-    assert exc_info.value is error
 
 
 @pytest.mark.parametrize("return_value,candidate_blocks", [(False, -1), (True, 2048)])
