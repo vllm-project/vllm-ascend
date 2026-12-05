@@ -4,7 +4,9 @@
 
 from functools import lru_cache, wraps
 
+import tilelang
 import torch
+from tilelang import language as T
 
 from . import is_a3, launch_a3
 
@@ -26,9 +28,6 @@ def select_compact_tile(channels: int, history: int, align: bool) -> int | None:
 
 def build_compact(channels: int, history: int, align: bool, index_dtype: str, tile: int | None = None):
     """Build a dynamic-shape multilayer A3 BF16 Compact kernel."""
-    import tilelang
-    from tilelang import language as T
-
     if tile is None:
         tile = select_compact_tile(channels, history, align)
     if tile is None or channels % tile != 0:

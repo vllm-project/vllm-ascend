@@ -7,12 +7,11 @@ from functools import lru_cache
 import torch
 
 from . import launch_a3
+from ._commit_fp32 import build
 
 
 @lru_cache(maxsize=128)
 def _fp32_commit_kernel(layers: int, rows: int, heads: int, stride: int, align: bool):
-    from ._commit_fp32 import build
-
     return build(layers, rows, heads, 1, tile=128, align=align, index_stride=stride, packed=True, wide=True)
 
 

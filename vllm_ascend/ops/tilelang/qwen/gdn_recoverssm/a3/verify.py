@@ -11,12 +11,11 @@ from vllm_ascend.device.hardware_profile import GDNRecoverSSMTileLangFamily
 
 from .. import validate_geometry
 from . import launch_a3
+from ._verify_fp32_vec import build_window
 
 
 @lru_cache(maxsize=256)
 def _fp32_verify_kernel(*signature):
-    from ._verify_fp32_vec import build_window
-
     return build_window(*signature)
 
 
