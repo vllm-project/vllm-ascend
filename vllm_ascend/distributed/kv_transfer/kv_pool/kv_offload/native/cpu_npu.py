@@ -4,13 +4,16 @@
 
 from __future__ import annotations
 
+import ctypes
 import os
+import sys
 import time
+import weakref
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from threading import Lock
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 import torch
 from vllm.logger import logger
@@ -34,6 +37,231 @@ if TYPE_CHECKING:
 # Direction codes shared with csrc/torch_binding.cpp::swap_blocks_batch.
 DIRECTION_H2D = 0
 DIRECTION_D2H = 1
+
+# Align per-tensor views inside an exact-size pinned slab to a 4 KiB boundary.
+_EXACT_PINNED_VIEW_ALIGNMENT = 4096
+
+
+@dataclass(frozen=True)
+class _AclHostRuntime:
+    """Thin wrapper around CANN's aclrtMallocHost / aclrtFreeHost entry points."""
+
+    malloc_host: Callable[[int], int]
+    free_host: Callable[[int], int]
+
+    _lock: ClassVar[Lock] = Lock()
+    _instance: ClassVar[_AclHostRuntime | None] = None
+    _loaded: ClassVar[bool] = False
+
+
+def _get_acl_host_runtime() -> _AclHostRuntime | None:
+    """Lazily resolve aclrtMallocHost / aclrtFreeHost from libascendcl.so."""
+    with _AclHostRuntime._lock:
+        if _AclHostRuntime._loaded:
+            return _AclHostRuntime._instance
+        _AclHostRuntime._loaded = True
+        try:
+            lib = ctypes.CDLL("libascendcl.so")
+            c_malloc = lib.aclrtMallocHost
+            c_malloc.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t]
+            c_malloc.restype = ctypes.c_int
+            c_free = lib.aclrtFreeHost
+            c_free.argtypes = [ctypes.c_void_p]
+            c_free.restype = ctypes.c_int
+        except (OSError, AttributeError):
+            logger.debug(
+                "libascendcl.so aclrtMallocHost/aclrtFreeHost unavailable; falling back to PyTorch host allocator",
+                exc_info=True,
+            )
+            _AclHostRuntime._instance = None
+            return None
+
+        def _malloc_host(num_bytes: int) -> int:
+            ptr = ctypes.c_void_p()
+            rc = int(c_malloc(ctypes.byref(ptr), ctypes.c_size_t(num_bytes)))
+            if rc != 0 or not ptr.value:
+                raise RuntimeError(f"aclrtMallocHost(size={num_bytes}) failed with error code {rc}")
+            return int(ptr.value)
+
+        def _free_host(addr: int) -> int:
+            return int(c_free(ctypes.c_void_p(addr)))
+
+        _AclHostRuntime._instance = _AclHostRuntime(malloc_host=_malloc_host, free_host=_free_host)
+        return _AclHostRuntime._instance
+
+
+def _free_exact_pinned_ptr(
+    addr: int,
+    free_host: Callable[[int], int],
+    _is_finalizing: Callable[[], bool] | None = sys.is_finalizing,
+    _logger=logger,
+) -> None:
+    """Release an exact-size ACL pinned host buffer once its last tensor view dies."""
+    try:
+        rc = int(free_host(addr))
+    except Exception:
+        if (_is_finalizing is None or not _is_finalizing()) and _logger is not None:
+            _logger.warning("aclrtFreeHost(0x%x) raised during release", addr, exc_info=True)
+        return
+    if rc != 0 and (_is_finalizing is None or not _is_finalizing()) and _logger is not None:
+        _logger.warning("aclrtFreeHost(0x%x) failed with error code %d", addr, rc)
+
+
+def _align_up(value: int, alignment: int) -> int:
+    return (value + alignment - 1) & ~(alignment - 1)
+
+
+def _plan_exact_slab_layout(
+    num_cpu_blocks: int,
+    cpu_page_sizes: list[int],
+    alignment: int = _EXACT_PINNED_VIEW_ALIGNMENT,
+) -> tuple[int, list[tuple[int, int]]]:
+    """Compute non-overlapping aligned (offset, nbytes) slices inside one slab."""
+    slices: list[tuple[int, int]] = []
+    cursor = 0
+    for page_size in cpu_page_sizes:
+        nbytes = num_cpu_blocks * page_size
+        if nbytes == 0:
+            slices.append((cursor, 0))
+            continue
+        cursor = _align_up(cursor, alignment)
+        slices.append((cursor, nbytes))
+        cursor += nbytes
+    total_bytes = _align_up(cursor, alignment) if cursor > 0 else 0
+    return total_bytes, slices
+
+
+def _allocate_exact_pinned_buffer(
+    num_bytes: int,
+    runtime: _AclHostRuntime,
+) -> torch.Tensor:
+    """Allocate an exact-size ACL pinned 1D int8 CPU tensor freed when its last view dies."""
+    if num_bytes <= 0:
+        raise ValueError(f"Exact pinned host buffer must be non-empty, got {num_bytes}")
+    addr = runtime.malloc_host(num_bytes)
+    finalizer: weakref.finalize | None = None
+    try:
+        raw_buf = (ctypes.c_int8 * num_bytes).from_address(addr)
+        finalizer = weakref.finalize(raw_buf, _free_exact_pinned_ptr, addr, runtime.free_host)
+        return torch.frombuffer(raw_buf, dtype=torch.int8)
+    except Exception:
+        if finalizer is not None:
+            finalizer.detach()
+        _free_exact_pinned_ptr(addr, runtime.free_host)
+        raise
+
+
+def _allocate_torch_cpu_tensors(
+    num_cpu_blocks: int,
+    cpu_page_sizes: list[int],
+    pin_memory: bool,
+) -> list[torch.Tensor]:
+    cpu_tensors: list[torch.Tensor] = []
+    for cpu_page_size_bytes in cpu_page_sizes:
+        start_time = time.monotonic()
+        cpu_tensor = torch.zeros(
+            (num_cpu_blocks, cpu_page_size_bytes),
+            dtype=torch.int8,
+            device="cpu",
+            pin_memory=pin_memory,
+        )
+        logger.debug(
+            "Allocated pinned CPU tensor %d x %d (%.2f GB): %.3f s",
+            num_cpu_blocks,
+            cpu_page_size_bytes,
+            num_cpu_blocks * cpu_page_size_bytes / 1e9,
+            time.monotonic() - start_time,
+        )
+        cpu_tensors.append(cpu_tensor)
+    return cpu_tensors
+
+
+def _allocate_per_tensor_exact_pinned(
+    num_cpu_blocks: int,
+    cpu_page_sizes: list[int],
+    runtime: _AclHostRuntime,
+) -> list[torch.Tensor]:
+    """Allocate one exact-size ACL pinned tensor per KV cache entry.
+
+    Isolated in its own frame so any partial allocations are released when the
+    helper unwinds before a caller enters a PyTorch fallback path.
+    """
+    per_tensor_views: list[torch.Tensor] = []
+    try:
+        for page_size in cpu_page_sizes:
+            nbytes = num_cpu_blocks * page_size
+            if nbytes == 0:
+                per_tensor_views.append(torch.empty((num_cpu_blocks, page_size), dtype=torch.int8, device="cpu"))
+            else:
+                per_tensor_views.append(_allocate_exact_pinned_buffer(nbytes, runtime).view(num_cpu_blocks, page_size))
+        return per_tensor_views
+    except Exception:
+        per_tensor_views.clear()
+        raise
+
+
+def _allocate_private_cpu_tensors(
+    num_cpu_blocks: int,
+    cpu_page_sizes: list[int],
+    pin_memory: bool,
+) -> list[torch.Tensor]:
+    """Allocate private single-tier CPU KV buffers without power-of-two pinning bloat.
+
+    torch_npu's CachingHostAllocator rounds each pinned tensor up to the next power
+    of two and retains freed blocks. For long-lived KV offload pools, allocate one
+    exact-size slab via aclrtMallocHost and slice aligned 2D views that release the
+    backing buffer automatically once the last view is dropped.
+    """
+    if not cpu_page_sizes:
+        return []
+    if not pin_memory or num_cpu_blocks <= 0 or all(size == 0 for size in cpu_page_sizes):
+        return _allocate_torch_cpu_tensors(num_cpu_blocks, cpu_page_sizes, pin_memory=False)
+
+    runtime = _get_acl_host_runtime()
+    if runtime is None:
+        return _allocate_torch_cpu_tensors(num_cpu_blocks, cpu_page_sizes, pin_memory=pin_memory)
+
+    total_bytes, slices = _plan_exact_slab_layout(num_cpu_blocks, cpu_page_sizes)
+    start_time = time.monotonic()
+    try:
+        slab = _allocate_exact_pinned_buffer(total_bytes, runtime)
+        cpu_tensors: list[torch.Tensor] = []
+        for page_size, (offset, nbytes) in zip(cpu_page_sizes, slices):
+            if nbytes == 0:
+                cpu_tensors.append(torch.empty((num_cpu_blocks, page_size), dtype=torch.int8, device="cpu"))
+            else:
+                cpu_tensors.append(slab[offset : offset + nbytes].view(num_cpu_blocks, page_size))
+        logger.info(
+            "Allocated exact-size pinned CPU KV slab %.2f GiB for %d tensor(s) in %.3f s",
+            total_bytes / (1 << 30),
+            len(cpu_tensors),
+            time.monotonic() - start_time,
+        )
+        return cpu_tensors
+    except Exception:
+        logger.warning(
+            "Single-slab aclrtMallocHost(%.2f GiB) failed; retrying per-tensor exact allocation",
+            total_bytes / (1 << 30),
+            exc_info=True,
+        )
+
+    per_tensor_start = time.monotonic()
+    try:
+        per_tensor_views = _allocate_per_tensor_exact_pinned(num_cpu_blocks, cpu_page_sizes, runtime)
+        logger.info(
+            "Allocated %d exact-size pinned CPU KV tensors (%.2f GiB total) in %.3f s",
+            len(per_tensor_views),
+            sum(num_cpu_blocks * page_size for page_size in cpu_page_sizes) / (1 << 30),
+            time.monotonic() - per_tensor_start,
+        )
+        return per_tensor_views
+    except Exception:
+        logger.warning(
+            "Exact-size aclrtMallocHost allocation failed; falling back to PyTorch pinned allocator",
+            exc_info=True,
+        )
+
+    return _allocate_torch_cpu_tensors(num_cpu_blocks, cpu_page_sizes, pin_memory=pin_memory)
 
 
 def _unlink_created_region_files(mmap_region: SharedOffloadRegion | None) -> None:
@@ -319,9 +547,9 @@ class NPUOffloadingWorker(OffloadingWorker):
         logger.info("Allocating %d CPU tensors...", len(kv_caches.tensors))
 
         npu_tensors: list[torch.Tensor] = []
+        cpu_page_sizes: list[int] = []
         cpu_tensors: list[torch.Tensor] = []
         try:
-            create_worker_view = _get_worker_view_factory(mmap_region) if mmap_region is not None else None
             for kv_cache_tensor in kv_caches.tensors:
                 npu_page_size_bytes = kv_cache_tensor.page_size_bytes
                 npu_tensor = kv_cache_tensor.tensor
@@ -337,28 +565,18 @@ class NPUOffloadingWorker(OffloadingWorker):
                         f"shape[1]={npu_tensor.shape[1]}, "
                         f"page_size_bytes={npu_page_size_bytes}"
                     )
-                cpu_page_size_bytes = npu_page_size_bytes * blocks_per_chunk
-
-                if create_worker_view is not None:
-                    cpu_tensor = create_worker_view(cpu_page_size_bytes)
-                else:
-                    start_time = time.monotonic()
-                    cpu_tensor = torch.zeros(
-                        (num_cpu_blocks, cpu_page_size_bytes),
-                        dtype=torch.int8,
-                        device="cpu",
-                        pin_memory=pin_memory,
-                    )
-                    logger.debug(
-                        "Allocated pinned CPU tensor %d x %d (%.2f GB): %.3f s",
-                        num_cpu_blocks,
-                        cpu_page_size_bytes,
-                        num_cpu_blocks * cpu_page_size_bytes / 1e9,
-                        time.monotonic() - start_time,
-                    )
-
                 npu_tensors.append(npu_tensor)
-                cpu_tensors.append(cpu_tensor)
+                cpu_page_sizes.append(npu_page_size_bytes * blocks_per_chunk)
+
+            if mmap_region is not None:
+                create_worker_view = _get_worker_view_factory(mmap_region)
+                cpu_tensors = [create_worker_view(page_size) for page_size in cpu_page_sizes]
+            else:
+                cpu_tensors = _allocate_private_cpu_tensors(
+                    num_cpu_blocks=num_cpu_blocks,
+                    cpu_page_sizes=cpu_page_sizes,
+                    pin_memory=pin_memory,
+                )
 
             self._pin_shared_region(pin_shared_mmap, worker_slot_only)
 
