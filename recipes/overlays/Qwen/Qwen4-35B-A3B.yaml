@@ -10,7 +10,7 @@ hardware_notes:
   ascend_910b:
     title: vLLM Ascend A2 image required
     body: |-
-      Pin quay.io/ascend/vllm-ascend:v0.34.0rc1 (A2) - the NVIDIA pip wheel cannot run on Ascend NPU.
+      Pin quay.io/ascend/vllm-ascend:qwen4 (A2) - the NVIDIA pip wheel cannot run on Ascend NPU.
       W4A8 (ModelSlim) served on Ascend NPU with TP2, checkpoint via ModelScope.
       Set HCCL_BUFFSIZE=1024 before launch.
 features:
@@ -92,7 +92,7 @@ variants:
       OPENBLAS_NUM_THREADS: '1'
     hardware_overrides:
       ascend_910b:
-        docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1
+        docker_image: quay.io/ascend/vllm-ascend:qwen4
         docker_serve_command: vllm serve
         docker_shm_size: "128g"
         install:
@@ -130,7 +130,7 @@ variants:
           OMP_NUM_THREADS: '1'
           VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '3000'
           OPENBLAS_NUM_THREADS: '1'
-        docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1
+        docker_image: quay.io/ascend/vllm-ascend:qwen4
         docker_serve_command: vllm serve
         docker_shm_size: "128g"
         install:
@@ -139,7 +139,7 @@ guide_sections:
   ascend: |-
     ### Huawei Atlas 800I A2 (Ascend 910B) W4A8 (vLLM Ascend)
 
-    Verified with `quay.io/ascend/vllm-ascend:v0.34.0rc1` (A2 image) on Atlas 800I A2 (Ascend 910B), TP2, W4A8 (ModelSlim) checkpoint via ModelScope. Reference: official A2 deployment tutorial.
+    Verified with `quay.io/ascend/vllm-ascend:qwen4` (A2 image) on Atlas 800I A2 (Ascend 910B), TP2, W4A8 (ModelSlim) checkpoint via ModelScope. Reference: official A2 deployment tutorial.
 
     ```bash
     export VLLM_USE_MODELSCOPE=True
