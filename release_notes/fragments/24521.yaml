@@ -1,0 +1,8 @@
+pr: 24521
+entries:
+  - category: performance
+    text: >-
+      FlashMLA-based DFlash and DSpark drafting with Model Runner V2 avoids
+      redundant metadata preparation during full-graph replay. This applies
+      automatically to eligible configurations without context parallelism,
+      KV transfer, or sparse KV offload.
