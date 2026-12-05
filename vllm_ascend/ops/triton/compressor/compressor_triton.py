@@ -734,8 +734,140 @@ def write_pcp_ring_rows(
         )
 
 
+@triton.jit(do_not_specialize=["tokens", "num_batches", "num_cache_blocks"])
+def _fused_c2_decode_pool_update_kernel(
+    out_ptr,
+    kv_ptr,
+    score_ptr,
+    cache_ptr,
+    meta_ptr,
+    tokens,
+    num_batches,
+    num_cache_blocks,
+    CACHE_SIZE: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+):
+    """Fuse C2 decode pooling and FP32 ring-state update into one per-request program.
+
+    Each program (pid = batch) finishes all 2-token FP32 softmax-weighted pooling
+    reads and BF16 output writes before updating up to min(used_len, CACHE_SIZE)
+    tail rows in FP32 state_cache, preserving intra-request WAR ordering.
+    """
+    batch = tl.program_id(0)
+    offs_h = tl.arange(0, HEAD_DIM)
+
+    start_pos = tl.load(meta_ptr + batch)
+    used_len = tl.load(meta_ptr + num_batches + batch)
+    if used_len <= 0:
+        return
+    seg_row_base = tl.load(meta_ptr + 3 * num_batches + batch)
+    # Keep cache element offsets 64-bit for high physical page IDs and skip null/OOB pages.
+    cache_row = tl.load(meta_ptr + 4 * num_batches + batch).to(tl.int64)
+    valid_page = (cache_row > 0) & (cache_row < num_cache_blocks)
+    if not valid_page:
+        return
+
+    groups_in_batch = (start_pos + used_len) // 2 - start_pos // 2
+    rows_2 = tl.arange(0, 2)
+
+    for local_group in range(0, groups_in_batch):
+        group_idx = start_pos // 2 + local_group
+        token_pos = group_idx * 2 + rows_2
+        seg_off = token_pos - start_pos
+        residual = start_pos - group_idx * 2
+        if residual > 0:
+            in_seg = seg_off >= 0
+            history = cache_ptr + cache_row * CACHE_SIZE * 2 * HEAD_DIM
+            slot = token_pos % CACHE_SIZE
+            s_seg = tl.load(
+                score_ptr + (seg_row_base + tl.maximum(seg_off, 0))[:, None] * HEAD_DIM + offs_h[None, :],
+                mask=in_seg[:, None],
+                other=-float("inf"),
+            )
+            s_cache = tl.load(
+                history + slot[:, None] * (2 * HEAD_DIM) + HEAD_DIM + offs_h[None, :],
+                mask=(~in_seg)[:, None],
+                other=-float("inf"),
+            )
+            score = tl.where(in_seg[:, None], s_seg, s_cache)
+            score_max = tl.max(score, axis=0)
+            e = tl.exp(score - score_max[None, :])
+            exp_sum = tl.sum(e, axis=0)
+            prob = e / exp_sum[None, :]
+
+            kv_seg = tl.load(
+                kv_ptr + (seg_row_base + tl.maximum(seg_off, 0))[:, None] * HEAD_DIM + offs_h[None, :],
+                mask=in_seg[:, None],
+                other=0.0,
+            )
+            kv_cache = tl.load(
+                history + slot[:, None] * (2 * HEAD_DIM) + offs_h[None, :],
+                mask=(~in_seg)[:, None],
+                other=0.0,
+            )
+            kv_vals = tl.where(in_seg[:, None], kv_seg, kv_cache)
+            pooled = tl.sum(prob * kv_vals, axis=0)
+        else:
+            score = tl.load(score_ptr + (seg_row_base + seg_off)[:, None] * HEAD_DIM + offs_h[None, :])
+            score_max = tl.max(score, axis=0)
+            e = tl.exp(score - score_max[None, :])
+            exp_sum = tl.sum(e, axis=0)
+            prob = e / exp_sum[None, :]
+            kv_vals = tl.load(kv_ptr + (seg_row_base + seg_off)[:, None] * HEAD_DIM + offs_h[None, :])
+            pooled = tl.sum(prob * kv_vals, axis=0)
+
+        out_row = seg_row_base + (group_idx + 1) * 2 - 1 - start_pos
+        tl.store(out_ptr + out_row * HEAD_DIM + offs_h, pooled.to(tl.bfloat16))
+
+    tail_count = tl.minimum(used_len, CACHE_SIZE)
+    for write_idx in range(0, tail_count):
+        token_in_seg = used_len - tail_count + write_idx
+        proj_row = seg_row_base + token_in_seg
+        t_pos = start_pos + token_in_seg
+        w_slot = t_pos % CACHE_SIZE
+        kv_w = tl.load(kv_ptr + proj_row * HEAD_DIM + offs_h)
+        sc_w = tl.load(score_ptr + proj_row * HEAD_DIM + offs_h)
+        tl.store(cache_ptr + (cache_row * CACHE_SIZE + w_slot) * 2 * HEAD_DIM + offs_h, kv_w)
+        tl.store(cache_ptr + (cache_row * CACHE_SIZE + w_slot) * 2 * HEAD_DIM + HEAD_DIM + offs_h, sc_w)
+
+
+def launch_fused_c2_decode_pool_update(
+    kv: torch.Tensor,
+    scores: torch.Tensor,
+    state_cache: torch.Tensor,
+    metadata: torch.Tensor,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    """Launch fused non-PCP C2 decode pooling and ring-state update."""
+    tokens, width = kv.shape
+    batches = int(metadata.shape[1])
+    _fused_c2_decode_pool_update_kernel[(batches,)](
+        out,
+        kv,
+        scores,
+        state_cache,
+        metadata,
+        tokens,
+        batches,
+        int(state_cache.shape[0]),
+        CACHE_SIZE=STATE_RING_ROWS,
+        HEAD_DIM=width,
+    )
+    return out
+
+
 def compressor_from_projected(
-    kv, scores, state_cache, metadata, out, *, max_query_len, num_cores, prev_rows, prev_row_indices
+    kv,
+    scores,
+    state_cache,
+    metadata,
+    out,
+    *,
+    max_query_len,
+    num_cores,
+    prev_rows,
+    prev_row_indices,
+    allow_fused_decode=False,
 ):
     """Pool C2 into token-aligned BF16 rows; PCP updates the ring after gathering.
 
@@ -780,6 +912,14 @@ def compressor_from_projected(
         return out
     if kv.device.type != "npu":
         raise ValueError("Projected Triton compressor requires an NPU")
+    if prev_rows is None and allow_fused_decode and 2 <= batches <= 64 and max_query_len <= STATE_RING_ROWS:
+        return launch_fused_c2_decode_pool_update(
+            kv,
+            scores,
+            state_cache,
+            metadata,
+            out,
+        )
     groups = (max_query_len + 1) // 2
     writes = min(max_query_len, STATE_RING_ROWS)
     # Same-stream launch order is required: residual reads precede ring writes.
