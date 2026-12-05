@@ -36,7 +36,7 @@ def _patch_model_config_validation() -> None:
     from vllm.config.model import ModelConfig
     from vllm.config.speculative import MTPModelTypes
 
-    from vllm_ascend.utils import model_uses_qwen4_exp_qsa
+    from vllm_ascend.models import get_pcp_dcp_interleave_multiple
 
     original_verify = ModelConfig.verify_with_parallel_config
     if getattr(original_verify, "_vllm_ascend_pp_mtp_patched", False):
@@ -49,7 +49,7 @@ def _patch_model_config_validation() -> None:
         if (
             parallel_config.decode_context_parallel_size > 1
             and parallel_config.decode_context_parallel_size == parallel_config.prefill_context_parallel_size
-            and model_uses_qwen4_exp_qsa(self)
+            and get_pcp_dcp_interleave_multiple(self) is not None
         ):
             # PCP ranks share the TP KV heads. Only upstream's TP-head check
             # needs a different view; the worker still receives the real DCP.

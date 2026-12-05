@@ -404,7 +404,15 @@ def test_validate_target_dcp_config_rejects_gqa_dcp(pcp_size):
         _validate_target_dcp_config(config)
 
 
-def test_qwen_qsa_dcp_preserves_pcp_ownership():
+@pytest.mark.parametrize(
+    "architecture,layer_type",
+    [
+        ("Qwen4ExpForCausalLM", "indexed_attention"),
+        ("Qwen4ExpForConditionalGeneration", "qwen_sparse_attention"),
+        ("Qwen4ExpMTP", "indexed_attention"),
+    ],
+)
+def test_qwen_qsa_dcp_preserves_pcp_ownership(architecture, layer_type):
     from vllm_ascend.platform import validate_dcp_kv_interleave
 
     parallel = SimpleNamespace(
@@ -418,20 +426,40 @@ def test_qwen_qsa_dcp_preserves_pcp_ownership():
         parallel_config=parallel,
         kv_transfer_config=None,
         model_config=SimpleNamespace(
-            architecture="Qwen4ExpForConditionalGeneration",
-            hf_text_config=SimpleNamespace(
-                layer_types=["indexed_attention"], indexer_n_heads=8, indexer_compress_ratio=4
-            ),
+            architecture=architecture,
+            hf_text_config=SimpleNamespace(layer_types=[layer_type], indexer_n_heads=8, indexer_compress_ratio=4),
         ),
     )
     _validate_target_dcp_config(config)
     validate_dcp_kv_interleave(config, 512)
     assert parallel.cp_kv_cache_interleave_size == 128
     parallel.cp_kv_cache_interleave_size = 2
-    with pytest.raises(ValueError, match="divisible by compression ratio"):
+    with pytest.raises(ValueError, match="must be a multiple of 4"):
         validate_dcp_kv_interleave(config, 512)
+    parallel.cp_kv_cache_interleave_size = 1
+    parallel._allow_auto_resolve_cp_interleave_size = True
+    validate_dcp_kv_interleave(config, 512)
+    assert parallel.cp_kv_cache_interleave_size == 512
     parallel.decode_context_parallel_size = 4
     with pytest.raises(ValueError, match="only the PCP axis"):
+        _validate_target_dcp_config(config)
+
+
+@pytest.mark.parametrize(
+    "architecture,indexer_n_heads",
+    [("Qwen4ExpForCausalLM", None), ("LlamaForCausalLM", 8)],
+)
+def test_pcp_dcp_requires_model_support(architecture, indexer_n_heads):
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=2, decode_context_parallel_size=2),
+        model_config=SimpleNamespace(
+            architecture=architecture,
+            hf_text_config=SimpleNamespace(
+                layer_types=["indexed_attention"], indexer_n_heads=indexer_n_heads, indexer_compress_ratio=4
+            ),
+        ),
+    )
+    with pytest.raises(ValueError, match="DCP.*not supported for GQA/MQA"):
         _validate_target_dcp_config(config)
 
 

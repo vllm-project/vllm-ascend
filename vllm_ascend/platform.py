@@ -62,7 +62,6 @@ from vllm_ascend.utils import (
     enable_sfa_dcp_replicated_indexer,
     is_moe_model,
     model_supports_dcp,
-    model_uses_qwen4_exp_qsa,
     model_uses_kpool_indexer,
     model_uses_sfa_sparse,
     pad_num_tokens,
@@ -1961,6 +1960,8 @@ def _apply_legacy_dcp_kv_interleave(vllm_config: VllmConfig) -> None:
 
 
 def validate_dcp_kv_interleave(vllm_config: VllmConfig, block_size: int) -> None:
+    from vllm_ascend.models import get_pcp_dcp_interleave_multiple
+
     _apply_legacy_dcp_kv_interleave(vllm_config)
     parallel_config = vllm_config.parallel_config
     kv_transfer_config = vllm_config.kv_transfer_config
@@ -1969,13 +1970,14 @@ def validate_dcp_kv_interleave(vllm_config: VllmConfig, block_size: int) -> None
     use_sparse = model_uses_sfa_sparse(vllm_config.model_config)
     # Consecutive KV tokens assigned to one DCP rank before switching ranks.
     cp_kv_cache_interleave_size = parallel_config.cp_kv_cache_interleave_size
-    if use_dcp and model_uses_qwen4_exp_qsa(vllm_config.model_config):
-        ratio = vllm_config.model_config.hf_text_config.indexer_compress_ratio
+    multiple = get_pcp_dcp_interleave_multiple(vllm_config.model_config) if use_dcp else None
+    if multiple is not None:
         if cp_kv_cache_interleave_size == 1 and parallel_config._allow_auto_resolve_cp_interleave_size:
             cp_kv_cache_interleave_size = parallel_config.cp_kv_cache_interleave_size = block_size
-        if cp_kv_cache_interleave_size % ratio:
+        if cp_kv_cache_interleave_size % multiple:
             raise ValueError(
-                f"QSA DCP interleave ({cp_kv_cache_interleave_size}) must be divisible by compression ratio {ratio}"
+                f"DCP interleave ({cp_kv_cache_interleave_size}) must be a multiple of {multiple} "
+                f"for {vllm_config.model_config.architecture}."
             )
     interleave_hint = (
         "Set --cp-kv-cache-interleave-size to the final KV cache block size "
@@ -2562,17 +2564,21 @@ def _validate_parallel_config(vllm_config: VllmConfig) -> None:
 
 def _validate_target_dcp_config(vllm_config: VllmConfig) -> None:
     """Validate DCP support for the target model."""
+    from vllm_ascend.models import get_pcp_dcp_interleave_multiple
+
     parallel = vllm_config.parallel_config
     if parallel.decode_context_parallel_size == 1:
         return
-    if model_uses_qwen4_exp_qsa(vllm_config.model_config):
-        if parallel.decode_context_parallel_size > parallel.prefill_context_parallel_size:
-            raise ValueError("QSA DCP must not exceed PCP size; only the PCP axis may be sharded")
-    elif not model_supports_dcp(vllm_config.model_config):
+    model = vllm_config.model_config
+    if not model_supports_dcp(model):
         raise ValueError(
             "Decode Context Parallelism (DCP) is not supported for GQA/MQA models without a DCP backend. "
-            "Supported backends include MLA, SFA and Qwen4Exp QSA."
+            "The model must use MLA, SFA or declare support for PCP-axis DCP."
         )
+    if parallel.decode_context_parallel_size > parallel.prefill_context_parallel_size and (
+        get_pcp_dcp_interleave_multiple(model) is not None
+    ):
+        raise ValueError(f"{model.architecture} DCP must not exceed PCP size (only the PCP axis may be sharded).")
 
 
 def _get_deepseek_v4_variant(model_config: ModelConfig) -> str | None:

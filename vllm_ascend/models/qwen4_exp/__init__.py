@@ -3,6 +3,10 @@
 """Ascend Qwen4 exports."""
 
 from importlib import import_module
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from transformers import PretrainedConfig
 
 __all__ = [
     "AscendQwen4ExpForCausalLM",
@@ -11,6 +15,16 @@ __all__ = [
     "AscendQwen4ExpModel",
     "AscendQwen4ExpMultiTokenPredictor",
 ]
+
+
+def pcp_dcp_interleave_multiple(text_config: "PretrainedConfig") -> int | None:
+    """QSA shards on the PCP axis in whole indexer compression groups."""
+    layer_types = getattr(text_config, "layer_types", None) or ()
+    if getattr(text_config, "indexer_n_heads", None) is not None and (
+        "indexed_attention" in layer_types or "qwen_sparse_attention" in layer_types
+    ):
+        return text_config.indexer_compress_ratio
+    return None
 
 
 def __getattr__(name: str):

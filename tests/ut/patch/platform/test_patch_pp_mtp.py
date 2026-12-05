@@ -80,7 +80,9 @@ def test_model_config_keeps_target_model_pp_validation(monkeypatch):
 def test_qsa_pcp_axis_dcp_keeps_runtime_size_and_other_head_checks(monkeypatch):
     config = ModelConfig.__new__(ModelConfig)
     config._architecture = "Qwen4ExpForConditionalGeneration"
-    config.hf_config = config.hf_text_config = SimpleNamespace(layer_types=["indexed_attention"], indexer_n_heads=16)
+    config.hf_config = config.hf_text_config = SimpleNamespace(
+        layer_types=["indexed_attention"], indexer_n_heads=16, indexer_compress_ratio=4
+    )
     config.model_arch_config = SimpleNamespace(
         total_num_attention_heads=24,
         total_num_kv_heads=2,

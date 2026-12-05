@@ -1,4 +1,33 @@
+from typing import TYPE_CHECKING
+
 from vllm import ModelRegistry
+
+from . import qwen4_exp
+
+if TYPE_CHECKING:
+    from vllm.config import ModelConfig
+
+# Keep the lazy model target and its startup-time capability together.
+_PCP_DCP_MODELS = {
+    "Qwen4ExpForCausalLM": (
+        "vllm_ascend.models.qwen4_exp:AscendQwen4ExpForCausalLM",
+        qwen4_exp.pcp_dcp_interleave_multiple,
+    ),
+    "Qwen4ExpForConditionalGeneration": (
+        "vllm_ascend.models.qwen4_exp:AscendQwen4ExpForConditionalGeneration",
+        qwen4_exp.pcp_dcp_interleave_multiple,
+    ),
+    "Qwen4ExpMTP": ("vllm_ascend.models.qwen4_exp:AscendQwen4ExpMTP", qwen4_exp.pcp_dcp_interleave_multiple),
+}
+
+
+def get_pcp_dcp_interleave_multiple(model_config: "ModelConfig") -> int | None:
+    """Return the required token multiple for PCP-only DCP, or None if undeclared."""
+    entry = _PCP_DCP_MODELS.get(getattr(model_config, "architecture", None))
+    if entry is None:
+        return None
+    _, interleave_multiple = entry
+    return interleave_multiple(model_config.hf_text_config)
 
 
 def register_model():
@@ -6,18 +35,8 @@ def register_model():
         "Lfm2VlForConditionalGeneration",
         "vllm_ascend.models.lfm2_vl:AscendLfm2VLForConditionalGeneration",
     )
-    ModelRegistry.register_model(
-        "Qwen4ExpForCausalLM",
-        "vllm_ascend.models.qwen4_exp:AscendQwen4ExpForCausalLM",
-    )
-    ModelRegistry.register_model(
-        "Qwen4ExpForConditionalGeneration",
-        "vllm_ascend.models.qwen4_exp:AscendQwen4ExpForConditionalGeneration",
-    )
-    ModelRegistry.register_model(
-        "Qwen4ExpMTP",
-        "vllm_ascend.models.qwen4_exp:AscendQwen4ExpMTP",
-    )
+    for architecture, (model_path, _) in _PCP_DCP_MODELS.items():
+        ModelRegistry.register_model(architecture, model_path)
     ModelRegistry.register_model(
         "Gemma4ForConditionalGeneration",
         "vllm_ascend.models.gemma4_mm:AscendGemma4ForConditionalGeneration",

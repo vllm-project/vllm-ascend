@@ -141,22 +141,13 @@ def get_pcp_profile_num_tokens(vllm_config: VllmConfig, max_num_tokens: int, max
     return profile_tokens
 
 
-def model_uses_qwen4_exp_qsa(model_config: Any) -> bool:
-    config = getattr(model_config, "hf_text_config", None)
-    layer_types = getattr(config, "layer_types", None) or ()
-    return (
-        getattr(model_config, "architecture", None)
-        in ("Qwen4ExpForCausalLM", "Qwen4ExpForConditionalGeneration", "Qwen4ExpMTP")
-        and getattr(config, "indexer_n_heads", None) is not None
-        and ("indexed_attention" in layer_types or "qwen_sparse_attention" in layer_types)
-    )
-
-
 def model_supports_dcp(model_config: Any) -> bool:
+    from vllm_ascend.models import get_pcp_dcp_interleave_multiple
+
     return (
         getattr(model_config, "use_mla", False)
         or model_uses_sfa_sparse(model_config)
-        or model_uses_qwen4_exp_qsa(model_config)
+        or get_pcp_dcp_interleave_multiple(model_config) is not None
     )
 
 
