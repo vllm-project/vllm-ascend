@@ -1151,6 +1151,31 @@ class TestMooncakeBackendMethods(unittest.TestCase):
         self.assertFalse(replicate_config.prefer_alloc_in_same_node)
         b.store.batch_put_session_start.assert_called_once_with(["k0"], [1024], replicate_config)
 
+    def test_layerwise_read_renews_only_expired_keys(self):
+        backend = self._make_backend()
+        read = backend.store.batch_get_into_multi_buffer_ranges
+        read.side_effect = [[16, -707, -600, -707, -600], [12, 4]]
+        backend.store.batch_get_session_start.return_value = [0, -704]
+        results = backend.batch_copy_get(
+            ["ok", "shared", "other_error", "gone", "shared"],
+            [[10], [20], [30], [40], [50]],
+            [[16], [12], [8], [16], [4]],
+            [[0], [4], [8], [12], [16]],
+        )
+        self.assertEqual(results, [16, 12, -600, -704, 4])
+        backend.store.batch_get_session_start.assert_called_once_with(["shared", "gone"])
+        self.assertEqual(read.call_args.args, (["shared", "shared"], [[20], [50]], [[12], [4]], [[4], [16]]))
+        backend.store.batch_get_session_end.assert_not_called()
+
+    def test_layerwise_read_reports_a_second_expiry(self):
+        backend = self._make_backend()
+        read = backend.store.batch_get_into_multi_buffer_ranges
+        read.side_effect = [[-707], [-707]]
+        backend.store.batch_get_session_start.return_value = [0]
+        self.assertEqual(backend.batch_copy_get(["key"], [[10]], [[8]], [[0]]), [-707])
+        self.assertEqual(read.call_count, 2)
+        backend.store.batch_get_session_start.assert_called_once_with(["key"])
+
     def test_layerwise_range_methods_are_aligned(self):
         b = self._make_backend()
         b.store.batch_put_from_multi_buffer_ranges.return_value = [0]

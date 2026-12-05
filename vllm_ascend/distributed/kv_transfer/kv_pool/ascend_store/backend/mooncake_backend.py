@@ -40,6 +40,8 @@ from vllm_ascend.distributed.parallel_state import get_global_rank
 DEFAULT_GLOBAL_SEGMENT_SIZE = 1073741824  # 1.0 GiB
 DEFAULT_LOCAL_BUFFER_SIZE = 1073741824  # 1.0 GiB
 DEFAULT_TENANT_ID = "default"
+_MOONCAKE_INVALID_PARAMS = -600  # mooncake::ErrorCode::INVALID_PARAMS
+_MOONCAKE_LEASE_EXPIRED = -707  # mooncake::ErrorCode::LEASE_EXPIRED
 MOONCAKE_LAYERWISE_CLIENT_METHODS = (
     "batch_put_session_start",
     "batch_put_from_multi_buffer_ranges",
@@ -741,14 +743,41 @@ class MooncakeBackend(Backend):
         all_sizes: list[list[int]],
         all_src_offsets: list[list[int]],
     ) -> list[int]:
-        return self._call_layerwise_batch(
-            "batch_get_into_multi_buffer_ranges",
-            keys,
-            keys,
-            all_buffers,
-            all_sizes,
-            all_src_offsets,
-        )
+        operation = "batch_get_into_multi_buffer_ranges"
+        results = self._call_layerwise_batch(operation, keys, keys, all_buffers, all_sizes, all_src_offsets)
+        if _MOONCAKE_LEASE_EXPIRED not in results:
+            return results
+
+        rows = self._renew_expired_reads(keys, results)
+        if rows:
+            retry_keys = [keys[i] for i in rows]
+            retried = self._call_layerwise_batch(
+                operation,
+                retry_keys,
+                retry_keys,
+                [all_buffers[i] for i in rows],
+                [all_sizes[i] for i in rows],
+                [all_src_offsets[i] for i in rows],
+            )
+            for i, result in zip(rows, retried, strict=True):
+                results[i] = result
+        return results
+
+    def _renew_expired_reads(self, keys: list[str], results: list[int]) -> list[int]:
+        """Record renewal errors in results and return the rows ready to retry."""
+        expired = list(dict.fromkeys(keys[i] for i, code in enumerate(results) if code == _MOONCAKE_LEASE_EXPIRED))
+        logger.info("Renewing expired Mooncake read leases for %d keys", len(expired))
+        status = dict(zip(expired, self.batch_get_start(expired), strict=True))
+        rows = []
+        for i, key in enumerate(keys):
+            # Once a descriptor expires, duplicate reads of that key can return INVALID_PARAMS.
+            if key not in status or results[i] not in (_MOONCAKE_LEASE_EXPIRED, _MOONCAKE_INVALID_PARAMS):
+                continue
+            if status[key] == 0:
+                rows.append(i)
+            elif status[key] < 0:
+                results[i] = status[key]
+        return rows
 
     def batch_get_end(self, keys: list[str]) -> int:
         self.ensure_initialized()
