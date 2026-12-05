@@ -1,0 +1,7 @@
+pr: 23905
+entries:
+  - category: bugfix
+    text: >-
+      Fixed DSpark startup failures caused by an incorrect NPUGraphEx
+      compilation cache after an earlier graph compilation failure.
+      If affected, set `VLLM_CACHE_ROOT` to a fresh directory after upgrading.
