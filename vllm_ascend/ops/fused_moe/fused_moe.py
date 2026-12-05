@@ -425,6 +425,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
     # Shared-expert layout-specific communication is handled by
     # AscendSharedExperts, so only standard TP weights need a separate
     # all-reduce when routed output has already been reduced.
+    # Expert parallelism makes the routed TP size 1 without shrinking the TP group.
     def _maybe_reduce_shared_expert_output(  # type: ignore[misc]
         self,
         shared_output: torch.Tensor | None,
@@ -432,7 +433,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
     ) -> torch.Tensor | None:
         if (
             shared_output is None
-            or getattr(self.moe_config, "tp_size", 2) == 1
+            or self.moe_config.tp_group.world_size == 1
             or self._get_shared_expert_parallel_mode() is not SharedExpertParallelMode.TENSOR_PARALLEL
         ):
             return shared_output
@@ -449,7 +450,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         fused_output_is_reduced: bool,
     ) -> tuple[torch.Tensor, bool]:
         if self._should_reduce_routed_before_combine():
-            if getattr(self.moe_config, "tp_size", 2) > 1:
+            if self.moe_config.tp_group.world_size > 1:
                 torch.ops.vllm.maybe_all_reduce_tensor_model_parallel(fused_output, self.layer_name)
             return fused_output, True
         return fused_output, fused_output_is_reduced
@@ -466,7 +467,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         if (
             not self.moe_config.is_sequence_parallel
             and not self._should_reduce_routed_before_combine()
-            and getattr(self.moe_config, "tp_size", 2) > 1
+            and self.moe_config.tp_group.world_size > 1
         ):
             torch.ops.vllm.maybe_all_reduce_tensor_model_parallel(states, self.layer_name)
         if trunc_size is not None and trunc_size > 0:

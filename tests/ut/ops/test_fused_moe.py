@@ -343,7 +343,10 @@ def test_unquantized_apply_builds_current_fused_experts_input(monkeypatch, moe_c
 )
 def test_runner_reduction_contract(monkeypatch, moe_comm_type, is_sequence_parallel, expected):
     runner = AscendMoERunner.__new__(AscendMoERunner)
-    runner.moe_config = SimpleNamespace(is_sequence_parallel=is_sequence_parallel)
+    runner.moe_config = SimpleNamespace(
+        is_sequence_parallel=is_sequence_parallel,
+        tp_group=SimpleNamespace(world_size=2),
+    )
     runner.ascend_shared_experts = SimpleNamespace(
         parallel_mode=MagicMock(return_value=SharedExpertParallelMode.SEQUENCE_PARALLEL_SEDP)
     )
@@ -379,7 +382,13 @@ def test_final_output_never_all_reduces_sequence_shards(
     runner = AscendMoERunner.__new__(AscendMoERunner)
     runner.layer_name = "test.reduction"
     runtime_moe_all_reduce.no_compile_layers[runner.layer_name] = runner
-    runner.moe_config = SimpleNamespace(is_sequence_parallel=is_sequence_parallel)
+    # EP keeps routed experts local while the actual TP group still spans two ranks.
+    runner.moe_config = SimpleNamespace(
+        is_sequence_parallel=is_sequence_parallel,
+        tp_size=1,
+        ep_size=2,
+        tp_group=SimpleNamespace(world_size=2),
+    )
     runner.routed_output_transform = None
     runner.ascend_shared_experts = None
     states = torch.ones(2, 4)
@@ -428,7 +437,13 @@ def test_shared_output_reduction_depends_on_weight_layout(
     runner = AscendMoERunner.__new__(AscendMoERunner)
     runner.layer_name = "test.reduction"
     runtime_moe_all_reduce.no_compile_layers[runner.layer_name] = runner
-    runner.moe_config = SimpleNamespace(is_sequence_parallel=False)
+    # EP keeps routed experts local while the actual TP group still spans two ranks.
+    runner.moe_config = SimpleNamespace(
+        is_sequence_parallel=False,
+        tp_size=1,
+        ep_size=2,
+        tp_group=SimpleNamespace(world_size=2),
+    )
     runner.routed_output_transform = None
     runner.ascend_shared_experts = SimpleNamespace(parallel_mode=MagicMock(return_value=mode))
     shared_output = torch.ones(2, 4)
@@ -474,10 +489,12 @@ def test_local_shared_expert_dp_reduces_partial_routed_output(
     runtime_moe_all_reduce.no_compile_layers[runner.layer_name] = runner
     runner.ascend_shared_experts = SimpleNamespace(parallel_mode=MagicMock(return_value=mode))
     runner.routed_output_transform = None
+    # EP keeps routed experts local while the actual TP group still spans two ranks.
     runner.moe_config = SimpleNamespace(
         is_sequence_parallel=False,
-        tp_size=2,
+        tp_size=1,
         ep_size=2,
+        tp_group=SimpleNamespace(world_size=2),
     )
     routed_output = torch.ones(2, 4)
     reduced_output = routed_output + 1
