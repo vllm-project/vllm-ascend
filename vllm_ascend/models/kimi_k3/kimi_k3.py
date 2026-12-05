@@ -11,7 +11,6 @@ import math
 from bisect import bisect_left
 from collections.abc import Callable, Iterable, Sequence
 from copy import copy
-from functools import partial
 from typing import Any, ClassVar, Literal, TypeVar, cast
 
 import torch
@@ -230,7 +229,6 @@ def _kimi_o_proj(
     return None
 
 
-_KimiOProjCall = Callable[[torch.Tensor, torch.Tensor | None], torch.Tensor | None]
 _KIMI_CANN_MAX_COMM_BYTES = 16 * 256 * 1024 * 1024
 
 
@@ -262,14 +260,14 @@ class _KimiOProj(OProjRowParallelOp):
         self,
         layer,
         group: GroupCoordinator,
-        project: _KimiOProjCall,
+        hcom: str,
         *,
         exchange_input: bool,
         output_sp_shard: bool,
     ):
         super().__init__(layer)
         self._comm_group = group
-        self.project = project
+        self.hcom = hcom
         self.requires_input_exchange = exchange_input
         self.output_sp_shard = output_sp_shard
         self.update_attrs()
@@ -278,12 +276,22 @@ class _KimiOProj(OProjRowParallelOp):
     def comm_group(self) -> GroupCoordinator:
         return self._comm_group
 
+    def _project(self, input_: torch.Tensor, output: torch.Tensor | None) -> torch.Tensor | None:
+        return _kimi_o_proj(
+            self.layer,
+            self.hcom,
+            input_,
+            output,
+            localtp=self.requires_input_exchange,
+            group_size=self.tp_size,
+        )
+
     def try_project_into(self, input_: torch.Tensor, output: torch.Tensor) -> bool:
         if self.requires_input_exchange:
             # Once the input has been exchanged, finish here even on fallback.
             self.apply_into(input_, output)
             return True
-        return self.project(self.get_input_parallel(input_), output) is not None
+        return self._project(self.get_input_parallel(input_), output) is not None
 
     def apply_impl(self, input_: torch.Tensor) -> tuple[torch.Tensor, None]:
         result = self._apply_with_fallback(input_, None)
@@ -298,7 +306,7 @@ class _KimiOProj(OProjRowParallelOp):
         input_parallel = (
             self._exchange_input(input_) if self.requires_input_exchange else self.get_input_parallel(input_)
         )
-        result = self.project(input_parallel, output)
+        result = self._project(input_parallel, output)
         if result is not None:
             return result
         if not self.output_sp_shard:
@@ -1036,15 +1044,8 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
 
         backend = group.device_group._get_backend(torch.device("npu"))
         hcom = backend.get_hccl_comm_name(group.rank_in_group)
-        project = partial(
-            _kimi_o_proj,
-            o_proj,
-            hcom,
-            localtp=localtp,
-            group_size=group.world_size,
-        )
         o_proj_owns_sp_rs = not localtp
-        o_proj.custom_op = _KimiOProj(o_proj, group, project, exchange_input=localtp, output_sp_shard=o_proj_owns_sp_rs)
+        o_proj.custom_op = _KimiOProj(o_proj, group, hcom, exchange_input=localtp, output_sp_shard=o_proj_owns_sp_rs)
         if o_proj_owns_sp_rs and isinstance(self.self_attn, AscendKimiMLAAttention):
             # The MLA custom op writes into a caller-owned output buffer. Its
             # token dimension must match the fused projection's TP shard.
