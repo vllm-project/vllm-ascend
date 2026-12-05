@@ -241,7 +241,10 @@ def test_initialize_preserves_connector_containers_and_flattens_runner_cache(is_
         return trackers
 
     tracker_context = patch.object(
-        upstream, "get_replayssm_block_copy_tensors", side_effect=collect_initialized_trackers
+        upstream,
+        "get_replayssm_block_copy_tensors",
+        side_effect=collect_initialized_trackers,
+        create=True,
     )
     with (
         patch.object(upstream, "init_attn_backend", return_value=([], MagicMock(), [])),
@@ -260,9 +263,10 @@ def test_initialize_preserves_connector_containers_and_flattens_runner_cache(is_
         upstream.GPUModelRunner.initialize_kv_cache(runner, config, is_profiling=is_profiling)
 
     assert [id(tensor) for tensor in runner.kv_caches] == [id(tensor) for tensor in (k, v, conv, ssm, single)]
-    collect_trackers.assert_called_once_with(runner.compilation_config.static_forward_context)
-    assert runner.replayssm_block_copy_tensors is trackers
-    assert type(runner.replayssm_block_copy_tensors) is list
+    if vllm_version_is("0.34.0"):
+        collect_trackers.assert_called_once_with(runner.compilation_config.static_forward_context)
+        assert runner.replayssm_block_copy_tensors is trackers
+        assert type(runner.replayssm_block_copy_tensors) is list
     runner._register_sparse_kv_caches.assert_called_once_with(caches)
     runner.model_state.initialize_kv_cache.assert_called_once_with(runner.kv_cache_config, persistent_tables)
     if is_profiling:

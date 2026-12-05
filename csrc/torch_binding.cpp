@@ -721,6 +721,12 @@ void sgmv_expand(at::Tensor &x, at::Tensor &weight, at::Tensor &lora_indices, at
     });
     cmd.Run();
 }
+
+void sgmv_expand_inplace(at::Tensor &x, at::Tensor &weight, at::Tensor &lora_indices, at::Tensor &seq_len,
+                         at::Tensor &y, int64_t slice_offset, int64_t slice_size)
+{
+    (void)sgmv_expand(x, weight, lora_indices, seq_len, y, slice_offset, slice_size);
+}
 #endif
 
 std::tuple<at::Tensor, at::Tensor> npu_gemma_rms_norm(
@@ -3038,6 +3044,11 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     ops.impl("sgmv_expand", torch::kPrivateUse1, &vllm_ascend::sgmv_expand);
 
     // Callers consume the output buffers directly. Register only the writes for AOTAutograd.
+    ops.def(
+        "sgmv_expand_inplace(Tensor x, Tensor weight, Tensor lora_indices, Tensor seq_len, Tensor(a!) y,"
+        "                    int slice_offset, int slice_size) -> ()");
+    ops.impl("sgmv_expand_inplace", torch::kPrivateUse1, &vllm_ascend::sgmv_expand_inplace);
+
     ops.def(
         "mla_preprocess(Tensor hiddenState, Tensor wdqkv,"
         "               Tensor? descale0, Tensor gamma1, Tensor? beta1, Tensor wuq, Tensor? descale1,"

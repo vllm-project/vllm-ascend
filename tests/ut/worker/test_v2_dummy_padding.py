@@ -12,6 +12,7 @@ from vllm.v1.worker.gpu.input_batch import set_dummy_context
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 from vllm.v1.worker.utils import get_uniform_decode_token_count
 
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
@@ -286,7 +287,10 @@ def test_context_dummy_keeps_capture_and_tail_layouts(buffers, runner, num_token
             kernel_block_sizes=[16],
             blocks_per_kv_block=[1],
         )
-        set_dummy_context(batch, blocks, kwargs["context_len"], 64, 128)
+        if vllm_version_is("0.34.0"):
+            set_dummy_context(batch, blocks, kwargs["context_len"], 64, 128)  # type: ignore[arg-type]
+        else:
+            set_dummy_context(batch, blocks, kwargs["context_len"], [64], 128)  # type: ignore[arg-type]
         expected_positions = context_len + np.tile(np.arange(num_tokens // num_reqs), num_reqs)
         np.testing.assert_array_equal(batch.positions.numpy(), expected_positions)
         np.testing.assert_array_equal(batch.seq_lens.numpy(), batch.num_scheduled_tokens + context_len)
@@ -312,13 +316,13 @@ def test_dummy_slot_mapping_uses_padded_persistent_buffer(buffers, runner):
         get_dummy_block_tables=Mock(return_value=()),
         get_dummy_slot_mappings=Mock(side_effect=get_slots),
     )
-    batch = SimpleNamespace(num_reqs=1, num_tokens=2, num_tokens_after_padding=16)
+    batch = SimpleNamespace(num_reqs=1, num_reqs_after_padding=1, num_tokens=2, num_tokens_after_padding=16)
     block_tables, actual_slots = runner.prepare_dummy_attn(batch)
     assert block_tables == ()
     assert actual_slots.shape == (1, 16)
     assert actual_slots.data_ptr() == slots.data_ptr()
     assert torch.all(actual_slots == -1)
-    runner.block_tables.get_dummy_slot_mappings.assert_called_once_with(2)
+    runner.block_tables.get_dummy_slot_mappings.assert_called_once_with(2 if vllm_version_is("0.34.0") else 16)
 
 
 @pytest.mark.parametrize("state_type", [AscendModelState, AscendMambaHybridModelState])

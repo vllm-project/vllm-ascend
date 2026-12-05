@@ -81,6 +81,13 @@ def _apply_grammar_bitmask_kernel_impl(
         tl.store(ptrs, tl.where(blocked, negative_inf, values), mask=valid)
 
 
+# Upstream supplies BLOCK_SIZE through ``@triton.heuristics`` (8192) instead of
+# passing it as a call argument. The dispatcher's KernelOverride only forwards
+# the caller's args/kwargs, so the heuristic value never reaches this adapter;
+# keep the same default here to mirror the upstream launch shape.
+_GRAMMAR_BITMASK_BLOCK_SIZE = 8192
+
+
 def apply_grammar_bitmask_npu(
     logits_ptr,
     logits_stride,
@@ -90,7 +97,7 @@ def apply_grammar_bitmask_npu(
     bitmask_stride,
     vocab_size,
     MASK_STRIDE,
-    BLOCK_SIZE,
+    BLOCK_SIZE: int = _GRAMMAR_BITMASK_BLOCK_SIZE,
 ):
     """Plain-callable launch adapter for the kernel dispatcher.
 
@@ -98,6 +105,9 @@ def apply_grammar_bitmask_npu(
     VectorCore grid remap that used to live in the retired launcher's
     __getitem__ is derived here from the launch arguments -- the same
     expressions the upstream caller uses for its logical grid.
+
+    BLOCK_SIZE defaults to the value upstream's heuristics pick, so both
+    launch shapes work: newer vLLM omits it, v0.34.0 passes it explicitly.
     """
     num_masks = bitmask_ptr.shape[0]
     num_vocab_blocks = triton.cdiv(vocab_size, BLOCK_SIZE)

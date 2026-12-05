@@ -41,6 +41,7 @@ from vllm_ascend.ops.triton.spec_decode.entropy_verify import (
     _entropy_verify,
 )
 from vllm_ascend.ops.triton.spec_decode.resample import resample
+from vllm_ascend.utils import vllm_version_is
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
@@ -419,8 +420,15 @@ def rejection_sample(
         draft_logits = target_logits.new_empty(1, 1, 1)
     else:
         # In some cases (e.g. MiMo v2.5 Pro + DFlash) the target model's
-        # vocab size is larger than the draft's due to padding.
-        vocab_size = min(vocab_size, draft_logits.size(-1))
+        # vocab size is larger than the draft's due to padding. The release
+        # kernels only take one vocab size, so clamp it; main takes the draft
+        # size separately via `draft_vocab_size` and keeps the target vocab.
+        if vllm_version_is("0.34.0"):
+            vocab_size = min(vocab_size, draft_logits.size(-1))
+
+    # vLLM main passes the real draft vocabulary size to the shared kernels so
+    # their draft-block masks stop at the draft vocab instead of the target's.
+    draft_vocab_size = draft_logits.size(-1) if has_draft_logits else vocab_size
 
     # Compute the block-level logits stats, such as target argmax
     # (for greedy requests), and target max + softmax exponential
@@ -433,34 +441,65 @@ def rejection_sample(
     target_local_sumexp = target_logits.new_empty(num_logits, vocab_num_blocks, dtype=torch.float32)
     draft_local_max = target_logits.new_empty(num_logits, vocab_num_blocks, dtype=torch.float32)
     draft_local_sumexp = target_logits.new_empty(num_logits, vocab_num_blocks, dtype=torch.float32)
-    _compute_block_stats_kernel[(num_logits, vocab_num_blocks)](
-        target_local_argmax,
-        target_local_argmax.stride(0),
-        target_local_max,
-        target_local_max.stride(0),
-        target_local_sumexp,
-        target_local_sumexp.stride(0),
-        draft_local_max,
-        draft_local_max.stride(0),
-        draft_local_sumexp,
-        draft_local_sumexp.stride(0),
-        target_logits,
-        target_logits.stride(0),
-        draft_logits,
-        draft_logits.stride(0),
-        draft_logits.stride(1),
-        draft_logits_row_mapping,
-        expanded_idx_mapping,
-        expanded_local_pos,
-        temperature,
-        vocab_size,
-        stats_num_logits,
-        BLOCK_SIZE=VOCAB_BLOCK_SIZE,
-        HAS_DRAFT_LOGITS=has_draft_logits,
-        # TODO: Remove this workaround after the Triton Ascend AutoBlockify
-        # bug for max-with-index reductions is fixed.
-        has_auto_blockify_blacklist_op=True,
-    )
+    if vllm_version_is("0.34.0"):
+        _compute_block_stats_kernel[(num_logits, vocab_num_blocks)](
+            target_local_argmax,
+            target_local_argmax.stride(0),
+            target_local_max,
+            target_local_max.stride(0),
+            target_local_sumexp,
+            target_local_sumexp.stride(0),
+            draft_local_max,
+            draft_local_max.stride(0),
+            draft_local_sumexp,
+            draft_local_sumexp.stride(0),
+            target_logits,
+            target_logits.stride(0),
+            draft_logits,
+            draft_logits.stride(0),
+            draft_logits.stride(1),
+            draft_logits_row_mapping,
+            expanded_idx_mapping,
+            expanded_local_pos,
+            temperature,
+            vocab_size,
+            stats_num_logits,
+            BLOCK_SIZE=VOCAB_BLOCK_SIZE,
+            HAS_DRAFT_LOGITS=has_draft_logits,
+            # TODO: Remove this workaround after the Triton Ascend AutoBlockify
+            # bug for max-with-index reductions is fixed.
+            has_auto_blockify_blacklist_op=True,
+        )
+    else:
+        _compute_block_stats_kernel[(num_logits, vocab_num_blocks)](
+            target_local_argmax,
+            target_local_argmax.stride(0),
+            target_local_max,
+            target_local_max.stride(0),
+            target_local_sumexp,
+            target_local_sumexp.stride(0),
+            draft_local_max,
+            draft_local_max.stride(0),
+            draft_local_sumexp,
+            draft_local_sumexp.stride(0),
+            target_logits,
+            target_logits.stride(0),
+            draft_logits,
+            draft_logits.stride(0),
+            draft_logits.stride(1),
+            draft_vocab_size,
+            draft_logits_row_mapping,
+            expanded_idx_mapping,
+            expanded_local_pos,
+            temperature,
+            vocab_size,
+            stats_num_logits,
+            BLOCK_SIZE=VOCAB_BLOCK_SIZE,
+            HAS_DRAFT_LOGITS=has_draft_logits,
+            # TODO: Remove this workaround after the Triton Ascend AutoBlockify
+            # bug for max-with-index reductions is fixed.
+            has_auto_blockify_blacklist_op=True,
+        )
 
     entropy_partials = None
     # With alpha=0 the threshold is constant; no vocabulary scan is needed.
@@ -486,62 +525,121 @@ def rejection_sample(
 
     if use_block_verification:
         cumulative_log_p = target_logits.new_empty(num_logits, dtype=torch.float32)
-        _compute_cumulative_log_p_kernel[(num_reqs,)](
-            cumulative_log_p,
-            target_logits,
-            target_logits.stride(0),
-            target_local_max,
-            target_local_max.stride(0),
-            target_local_sumexp,
-            target_local_sumexp.stride(0),
-            draft_sampled,
-            draft_logits,
-            draft_logits.stride(0),
-            draft_logits.stride(1),
-            draft_logits_row_mapping,
-            draft_local_max,
-            draft_local_max.stride(0),
-            draft_local_sumexp,
-            draft_local_sumexp.stride(0),
-            cu_num_logits,
-            idx_mapping,
-            temperature,
-            vocab_num_blocks,
-            PADDED_VOCAB_NUM_BLOCKS=padded_vocab_num_blocks,
-            HAS_DRAFT_LOGITS=has_draft_logits,
-            num_warps=1,
-        )
+        if vllm_version_is("0.34.0"):
+            _compute_cumulative_log_p_kernel[(num_reqs,)](
+                cumulative_log_p,
+                target_logits,
+                target_logits.stride(0),
+                target_local_max,
+                target_local_max.stride(0),
+                target_local_sumexp,
+                target_local_sumexp.stride(0),
+                draft_sampled,
+                draft_logits,
+                draft_logits.stride(0),
+                draft_logits.stride(1),
+                draft_logits_row_mapping,
+                draft_local_max,
+                draft_local_max.stride(0),
+                draft_local_sumexp,
+                draft_local_sumexp.stride(0),
+                cu_num_logits,
+                idx_mapping,
+                temperature,
+                vocab_num_blocks,
+                PADDED_VOCAB_NUM_BLOCKS=padded_vocab_num_blocks,
+                HAS_DRAFT_LOGITS=has_draft_logits,
+                num_warps=1,
+            )
+        else:
+            _compute_cumulative_log_p_kernel[(num_reqs,)](
+                cumulative_log_p,
+                target_logits,
+                target_logits.stride(0),
+                target_local_max,
+                target_local_max.stride(0),
+                target_local_sumexp,
+                target_local_sumexp.stride(0),
+                draft_sampled,
+                draft_logits,
+                draft_logits.stride(0),
+                draft_logits.stride(1),
+                draft_vocab_size,
+                draft_logits_row_mapping,
+                draft_local_max,
+                draft_local_max.stride(0),
+                draft_local_sumexp,
+                draft_local_sumexp.stride(0),
+                cu_num_logits,
+                idx_mapping,
+                temperature,
+                vocab_num_blocks,
+                PADDED_VOCAB_NUM_BLOCKS=padded_vocab_num_blocks,
+                HAS_DRAFT_LOGITS=has_draft_logits,
+                num_warps=1,
+            )
         if has_draft_logits:
             local_residual_mass = target_logits.new_empty(num_logits, vocab_num_blocks, dtype=torch.float32)
             if num_logits > 1:
-                _compute_local_residual_mass_kernel[(num_logits - 1, vocab_num_blocks)](
-                    local_residual_mass,
-                    local_residual_mass.stride(0),
-                    cumulative_log_p,
-                    target_logits,
-                    target_logits.stride(0),
-                    target_local_max,
-                    target_local_max.stride(0),
-                    target_local_sumexp,
-                    target_local_sumexp.stride(0),
-                    draft_logits,
-                    draft_logits.stride(0),
-                    draft_logits.stride(1),
-                    draft_logits_row_mapping,
-                    draft_local_max,
-                    draft_local_max.stride(0),
-                    draft_local_sumexp,
-                    draft_local_sumexp.stride(0),
-                    draft_sampled,
-                    expanded_idx_mapping,
-                    expanded_local_pos,
-                    temperature,
-                    vocab_size,
-                    stats_num_logits,
-                    vocab_num_blocks,
-                    BLOCK_SIZE=VOCAB_BLOCK_SIZE,
-                    PADDED_VOCAB_NUM_BLOCKS=padded_vocab_num_blocks,
-                )
+                if vllm_version_is("0.34.0"):
+                    _compute_local_residual_mass_kernel[(num_logits - 1, vocab_num_blocks)](
+                        local_residual_mass,
+                        local_residual_mass.stride(0),
+                        cumulative_log_p,
+                        target_logits,
+                        target_logits.stride(0),
+                        target_local_max,
+                        target_local_max.stride(0),
+                        target_local_sumexp,
+                        target_local_sumexp.stride(0),
+                        draft_logits,
+                        draft_logits.stride(0),
+                        draft_logits.stride(1),
+                        draft_logits_row_mapping,
+                        draft_local_max,
+                        draft_local_max.stride(0),
+                        draft_local_sumexp,
+                        draft_local_sumexp.stride(0),
+                        draft_sampled,
+                        expanded_idx_mapping,
+                        expanded_local_pos,
+                        temperature,
+                        vocab_size,
+                        stats_num_logits,
+                        vocab_num_blocks,
+                        BLOCK_SIZE=VOCAB_BLOCK_SIZE,
+                        PADDED_VOCAB_NUM_BLOCKS=padded_vocab_num_blocks,
+                    )
+                else:
+                    _compute_local_residual_mass_kernel[(num_logits - 1, vocab_num_blocks)](
+                        local_residual_mass,
+                        local_residual_mass.stride(0),
+                        cumulative_log_p,
+                        target_logits,
+                        target_logits.stride(0),
+                        target_local_max,
+                        target_local_max.stride(0),
+                        target_local_sumexp,
+                        target_local_sumexp.stride(0),
+                        draft_logits,
+                        draft_logits.stride(0),
+                        draft_logits.stride(1),
+                        draft_vocab_size,
+                        draft_logits_row_mapping,
+                        draft_local_max,
+                        draft_local_max.stride(0),
+                        draft_local_sumexp,
+                        draft_local_sumexp.stride(0),
+                        draft_sampled,
+                        expanded_idx_mapping,
+                        expanded_local_pos,
+                        temperature,
+                        vocab_size,
+                        stats_num_logits,
+                        vocab_num_blocks,
+                        BLOCK_SIZE=VOCAB_BLOCK_SIZE,
+                        PADDED_VOCAB_NUM_BLOCKS=padded_vocab_num_blocks,
+                    )
         else:
             local_residual_mass = None
     else:

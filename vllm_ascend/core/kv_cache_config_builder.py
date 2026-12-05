@@ -16,7 +16,6 @@ from dataclasses import dataclass, field, fields, replace
 from vllm.config import VllmConfig
 from vllm.v1.core.kv_cache_planning import (
     DefaultKVCacheConfigBuilder,
-    may_override_num_blocks,
     unify_hybrid_kv_cache_specs,
 )
 from vllm.v1.core.kv_cache_planning import (
@@ -41,6 +40,7 @@ from vllm_ascend.core.kv_cache_compat import (
     get_group_layer_layouts,
     legacy_group_view,
 )
+from vllm_ascend.core.kv_cache_interface import may_override_num_blocks
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
     get_cache_reuse_policy,
     get_layerwise_offload_config,
@@ -100,7 +100,7 @@ from vllm_ascend.models.step5.cache_config import (
 )
 from vllm_ascend.platform import adjust_dcp_kv_cache_interleave_size
 from vllm_ascend.quantization.methods.kv_cache.turboquant import cache as tq_cache
-from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.utils import uses_external_mamba_prefix_cache, vllm_version_is
 
 if not vllm_version_is("0.34.0"):
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
@@ -181,6 +181,15 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         return groups
 
     def _get_native_groups(self, vllm_config, configs):
+        if uses_external_mamba_prefix_cache(vllm_config):
+            # Core uses the manager's alignment policy to resolve a common
+            # hash stride. The scheduler still disables local prefix reuse.
+            configs = {
+                name: replace(config, manager_config=config.manager_config.replace_params(enable_prefix_caching=True))
+                if isinstance(config.manager_config.params, MambaManager.Params)
+                else config
+                for name, config in configs.items()
+            }
         attention = getattr(vllm_config, "attention_config", None)
         if getattr(attention, "hisparse_config", None) is not None:
             groups = super().get_kv_cache_groups(vllm_config, configs)
@@ -223,10 +232,10 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
 
     def get_kv_cache_config_from_groups(self, vllm_config, kv_cache_groups, num_blocks) -> KVCacheConfig:
         host_pool_plan: AbstractContextManager[None] = nullcontext()
-        if vllm_config.attention_config.hisparse_config is not None:
+        attention = getattr(vllm_config, "attention_config", None)
+        if getattr(attention, "hisparse_config", None) is not None:
             from vllm_ascend.hisparse.host_pool import plan_shared_host_pool
 
-            # TODO: Support a shared HiSparse Host pool across TP ranks with AscendStore.
             host_pool_plan = plan_shared_host_pool(vllm_config.kv_transfer_config)
         with host_pool_plan:
             if vllm_version_is("0.34.0"):
