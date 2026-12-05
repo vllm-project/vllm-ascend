@@ -35,8 +35,12 @@ namespace optiling {
 
 namespace {
 constexpr uint64_t KV_WORKSPACE_LIMIT_BYTES = 256ULL * 1024 * 1024;
-constexpr uint64_t BF16_KV_ROW_BYTES = (512 + 64) * sizeof(uint16_t);
 constexpr uint64_t MIN_KV_ROW_REUSE = 8;
+
+constexpr uint64_t PreparedKvRowBytes(uint32_t ropeHeadDim)
+{
+    return (512 + ropeHeadDim) * sizeof(uint16_t);
+}
 } // namespace
 
 inline std::string QSFAShapeToString(const gert::Shape &shape)
@@ -482,12 +486,13 @@ void QSFAMlaTiling::FillTilingBaseParamsMla()
     // Only prepare packed INT8 KV when reuse can amortize the extra GM traffic.
     const bool prepareKv = info.npuArch == NpuArch::DAV_2201 &&
         info.qLayout == QSFALayout::TND && info.kvLayout == QSFALayout::PA_BSND &&
-        info.inputQType == ge::DT_BF16 && info.inputKvType == ge::DT_INT8 && info.ropeHeadDim == 64 &&
+        info.inputQType == ge::DT_BF16 && info.inputKvType == ge::DT_INT8 &&
+        (info.ropeHeadDim == 0 || info.ropeHeadDim == 64) &&
         info.n2Size == 1 && info.gSize == 64 && info.quantScaleRepoMode == 1 && info.keyQuantMode == 2 &&
         info.tileSize == 128 && info.blockSize == 128 && info.sparseBlockSize == 1 &&
         info.maxBlockNumPerBatch <= 256 && info.sparseBlockCount <= 2560 && sInnerSize_ == 512 &&
         perfMode_ == QSFAPerfMode::V_TEMPLATE_MODE && physicalRows > 0 &&
-        physicalRows <= KV_WORKSPACE_LIMIT_BYTES / BF16_KV_ROW_BYTES &&
+        physicalRows <= KV_WORKSPACE_LIMIT_BYTES / PreparedKvRowBytes(info.ropeHeadDim) &&
         sparseReads >= MIN_KV_ROW_REUSE * physicalRows;
     tilingData_.baseParams.set_kvWorkspacePages(prepareKv ? info.totalBlockNum : 0U);
 
@@ -623,7 +628,7 @@ void QSFAMlaTiling::GetWorkspaceSize()
     }
 
     workspaceSize_ += static_cast<uint64_t>(tilingData_.baseParams.get_kvWorkspacePages()) *
-                      qsfaInfo_->blockSize * BF16_KV_ROW_BYTES;
+                      qsfaInfo_->blockSize * PreparedKvRowBytes(qsfaInfo_->ropeHeadDim);
     CalcFDWorkSpace(actCoreNum);
 }
 

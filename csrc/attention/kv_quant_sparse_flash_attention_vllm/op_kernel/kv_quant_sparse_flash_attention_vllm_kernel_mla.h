@@ -620,7 +620,7 @@ __aicore__ inline void KvQuantSparseFlashAttentionVllmMla<QSFAT>::Init(__gm__ ui
     topKGm.SetGlobalBuffer((__gm__ int32_t *)sparseIndices);
 
     if constexpr (TEMPLATE_MODE == V_TEMPLATE && LAYOUT_T == QSFA_LAYOUT::TND && PAGE_ATTENTION &&
-                  !QSFAT::noRope && IsSameType<K_ROPE_T, bfloat16_t>::value) {
+                  IsSameType<K_ROPE_T, bfloat16_t>::value) {
         const uint32_t pages = tilingData->baseParams.kvWorkspacePages;
         if (pages != 0) {
             if ASCEND_IS_AIV {
@@ -965,7 +965,7 @@ __aicore__ inline void KvQuantSparseFlashAttentionVllmMla<QSFAT>::ComputeMm2(con
 template <typename QSFAT> __aicore__ inline void KvQuantSparseFlashAttentionVllmMla<QSFAT>::Process()
 {
     if constexpr (TEMPLATE_MODE == V_TEMPLATE && LAYOUT_T == QSFA_LAYOUT::TND && PAGE_ATTENTION &&
-                  !QSFAT::noRope && IsSameType<K_ROPE_T, bfloat16_t>::value) {
+                  IsSameType<K_ROPE_T, bfloat16_t>::value) {
         const uint32_t pages = tilingData->baseParams.kvWorkspacePages;
         if (pages != 0) {
             if ASCEND_IS_AIV {
