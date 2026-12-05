@@ -19,7 +19,7 @@ vLLM Ascend follows upstream vLLM's **speculator-verifier** architecture for spe
 | [`eagle`](#eagle) | A matching EAGLE checkpoint |
 | [`eagle3`](#eagle-3) | A matching EAGLE-3 checkpoint |
 | [`mtp`](#mtp) | Multi-Token Prediction weights built into the target or supplied by a matching assistant checkpoint |
-| [`dflash`](#dflash) | A DFlash, [DFlash2](#dflash2), or [LiLiCorr](#lilicorr) checkpoint |
+| [`dflash`](#dflash) | A DFlash, [DFlash2](#dflash2), [LiLiCorr](#lilicorr), or [DSpine](#dspine) checkpoint |
 | [`dspark`](#dspark) | A matching DSpark checkpoint |
 | [`draft_model`](#standalone-draft-model) | A compatible standalone draft LLM with the same vocabulary size |
 | [`extract_hidden_states`](#hidden-state-extraction) | Target hidden states for draft-model training |
@@ -244,6 +244,36 @@ greedy and probabilistic drafting with standard TP.
 Set `"enforce_eager": true` in `speculative_config`.
 Fine-grained embedding or LM-head TP and PCP vocabulary sharding are
 unsupported. Quantized draft weights require an Ascend-supported format.
+
+##### DSpine
+
+Use a matching `DSpineDraftModel` checkpoint and set `num_speculative_tokens`
+to the checkpoint block size minus one. Both Tencent and Speculators checkpoint
+layouts are supported.
+
+**Online serving**
+
+```shell
+vllm serve Qwen/Qwen3.8-27B \
+  --language-model-only \
+  --speculative-config '{
+    "method": "dflash",
+    "model": "tencent/Qwen3.8-27B-DSpine-b16",
+    "num_speculative_tokens": 15
+  }'
+```
+
+DSpine uses the target's tensor-parallel group and LM head. Draft sampling
+defaults to `greedy`. Set `draft_sample_method` to `probabilistic` for
+probabilistic proposals. A fixed seed can produce different drafts on Ascend
+and CUDA. Set `enable_adaptive_verification` to `true` to enable
+[adaptive verification](#adaptive-verification).
+
+Exact transition scoring requires an unquantized LM head and unquantized
+refinement projections in ND format. Fine-grained LM head TP, PCP vocabulary
+weight sharding, QuaRot targets, FP64 Gumbel sampling and batch-sharded draft
+logits are unsupported. The DFlash restrictions on pipeline and context
+parallelism also apply.
 
 #### DSpark
 
