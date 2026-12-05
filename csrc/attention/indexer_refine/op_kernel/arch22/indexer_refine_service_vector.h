@@ -796,6 +796,7 @@ IndexerRefineServiceVector<LIT>::PrestageKeys(const IndexerRefineCommon::RunInfo
     const uint32_t slotElems = rowsPerChunk * d;
     const uint64_t slabRowBase = static_cast<uint64_t>(slabSlot) * constInfo_.s2BaseSize;
     LocalTensor<K_T> ub = stageBuf_.template Get<K_T>();
+    const uint32_t reduceInt32Cap = static_cast<uint32_t>(s2BaseSize_) * 5U;
 
     for (uint64_t s2GmOffset = 0ULL; s2GmOffset < s2ProcessSize; s2GmOffset += PRESTAGE_SUB_ROWS) {
         uint64_t subRows = s2ProcessSize - s2GmOffset;
@@ -810,6 +811,70 @@ IndexerRefineServiceVector<LIT>::PrestageKeys(const IndexerRefineCommon::RunInfo
         const uint64_t rowEnd = subRows;
         if (rowBegin >= rowEnd) {
             continue;
+        }
+
+        // Vectorized UB block_table lookup: batch-load candidates & block_table into dead scratch reduceOutBuf_,
+        // compute all physical slots via Vector Gather once per sub-block (<=256 rows), eliminating GM scalar reads.
+        const uint32_t subAligned = IndexerRefineCommon::Align<uint32_t>(static_cast<uint32_t>(subRows), 8U);
+        const uint32_t maxBlkAligned = IndexerRefineCommon::Align<uint32_t>(maxBlk, 8U);
+        const bool useVecSlotLookup =
+            blkPow2 && (maxBlk > 0U) && (subRows >= 64ULL) &&
+            (3U * subAligned + maxBlkAligned <= reduceInt32Cap);
+        const bool dPow2 = (d != 0U) && ((d & (d - 1U)) == 0U);
+        uint32_t dShift = 0U;
+        if (dPow2) {
+            while ((1U << dShift) < d) {
+                dShift++;
+            }
+        }
+        const bool useVecElemOff = dPow2 && (static_cast<uint64_t>(maxBlk) * blkSize * d <= 0x7FFFFFFFULL);
+        LocalTensor<int32_t> slotUb;
+        if (useVecSlotLookup) {
+            LocalTensor<int32_t> scratchI32 = reduceOutBuf_.Get<int32_t>();
+            LocalTensor<int32_t> candsUb = scratchI32[0];
+            LocalTensor<int32_t> biUb = scratchI32[subAligned];
+            LocalTensor<int32_t> offUb = scratchI32[2U * subAligned];
+            LocalTensor<int32_t> blkTblUb = scratchI32[3U * subAligned];
+            slotUb = candsUb;
+
+            SetFlag<HardEvent::V_MTE2>(EVENT_ID6);
+            WaitFlag<HardEvent::V_MTE2>(EVENT_ID6);
+            DataCopyPad(candsUb, candidatesGm_[candRowBase + s2GmBaseOffset + s2GmOffset],
+                        {1, static_cast<uint16_t>(subRows * sizeof(int32_t)), 0, 0}, {false, 0, 0, 0});
+            DataCopyPad(blkTblUb, blkTableGm_[static_cast<uint64_t>(info.bIdx) * maxBlk],
+                        {1, static_cast<uint16_t>(maxBlk * sizeof(int32_t)), 0, 0}, {false, 0, 0, 0});
+            SetFlag<HardEvent::MTE2_V>(EVENT_ID6);
+            WaitFlag<HardEvent::MTE2_V>(EVENT_ID6);
+
+            // cu = max(candRaw, 0)
+            Maxs<int32_t>(candsUb, candsUb, 0, subAligned);
+            PipeBarrier<PIPE_V>();
+            // bi = cu >> blkShift; off = cu - (bi << blkShift)
+            ShiftRight<int32_t>(biUb, candsUb, static_cast<int32_t>(blkShift), subAligned);
+            PipeBarrier<PIPE_V>();
+            ShiftLeft<int32_t>(offUb, biUb, static_cast<int32_t>(blkShift), subAligned);
+            PipeBarrier<PIPE_V>();
+            Sub<int32_t>(offUb, candsUb, offUb, subAligned);
+            // bi = min(bi, maxBlk - 1), convert to byte offset (bi << 2) for Gather
+            Mins<int32_t>(biUb, biUb, static_cast<int32_t>(maxBlk - 1U), subAligned);
+            PipeBarrier<PIPE_V>();
+            ShiftLeft<int32_t>(biUb, biUb, 2, subAligned);
+            PipeBarrier<PIPE_V>();
+            // base = blkTblUb[bi]
+            Gather<int32_t>(candsUb, blkTblUb, biUb.template ReinterpretCast<uint32_t>(), 0U, subAligned);
+            PipeBarrier<PIPE_V>();
+            // slot = max((base << blkShift) + off, 0): exact for base >= 0 and gives 0 when base < 0
+            ShiftLeft<int32_t>(candsUb, candsUb, static_cast<int32_t>(blkShift), subAligned);
+            PipeBarrier<PIPE_V>();
+            Add<int32_t>(candsUb, candsUb, offUb, subAligned);
+            PipeBarrier<PIPE_V>();
+            Maxs<int32_t>(slotUb, candsUb, 0, subAligned);
+            if (useVecElemOff) {
+                PipeBarrier<PIPE_V>();
+                ShiftLeft<int32_t>(slotUb, slotUb, static_cast<int32_t>(dShift), subAligned);
+            }
+            SetFlag<HardEvent::V_S>(EVENT_ID6);
+            WaitFlag<HardEvent::V_S>(EVENT_ID6);
         }
 
         uint32_t chunkSeq = 0U;
@@ -834,7 +899,44 @@ IndexerRefineServiceVector<LIT>::PrestageKeys(const IndexerRefineCommon::RunInfo
             }
             LocalTensor<K_T> ubSlot = ub[chunkSlot * slotElems];
 
-            if (!blkPow2) {
+            if (useVecSlotLookup) {
+                uint64_t j = 0ULL;
+                const uint32_t rBase = static_cast<uint32_t>(r);
+                if (useVecElemOff) {
+                    for (; j + 3ULL < n; j += 4ULL) {
+                        const uint32_t idx = rBase + static_cast<uint32_t>(j);
+                        const uint32_t off0 = static_cast<uint32_t>(slotUb.GetValue(idx + 0U));
+                        const uint32_t off1 = static_cast<uint32_t>(slotUb.GetValue(idx + 1U));
+                        const uint32_t off2 = static_cast<uint32_t>(slotUb.GetValue(idx + 2U));
+                        const uint32_t off3 = static_cast<uint32_t>(slotUb.GetValue(idx + 3U));
+                        DataCopy(ubSlot[static_cast<uint32_t>(j + 0ULL) * d], paKeyGm_[off0], d);
+                        DataCopy(ubSlot[static_cast<uint32_t>(j + 1ULL) * d], paKeyGm_[off1], d);
+                        DataCopy(ubSlot[static_cast<uint32_t>(j + 2ULL) * d], paKeyGm_[off2], d);
+                        DataCopy(ubSlot[static_cast<uint32_t>(j + 3ULL) * d], paKeyGm_[off3], d);
+                    }
+                    for (; j < n; ++j) {
+                        const uint32_t off = static_cast<uint32_t>(slotUb.GetValue(rBase + static_cast<uint32_t>(j)));
+                        DataCopy(ubSlot[static_cast<uint32_t>(j) * d], paKeyGm_[off], d);
+                    }
+                } else {
+                    for (; j + 3ULL < n; j += 4ULL) {
+                        const uint32_t idx = rBase + static_cast<uint32_t>(j);
+                        const uint64_t slot0 = static_cast<uint64_t>(static_cast<uint32_t>(slotUb.GetValue(idx + 0U)));
+                        const uint64_t slot1 = static_cast<uint64_t>(static_cast<uint32_t>(slotUb.GetValue(idx + 1U)));
+                        const uint64_t slot2 = static_cast<uint64_t>(static_cast<uint32_t>(slotUb.GetValue(idx + 2U)));
+                        const uint64_t slot3 = static_cast<uint64_t>(static_cast<uint32_t>(slotUb.GetValue(idx + 3U)));
+                        DataCopy(ubSlot[static_cast<uint32_t>(j + 0ULL) * d], paKeyGm_[slot0 * d], d);
+                        DataCopy(ubSlot[static_cast<uint32_t>(j + 1ULL) * d], paKeyGm_[slot1 * d], d);
+                        DataCopy(ubSlot[static_cast<uint32_t>(j + 2ULL) * d], paKeyGm_[slot2 * d], d);
+                        DataCopy(ubSlot[static_cast<uint32_t>(j + 3ULL) * d], paKeyGm_[slot3 * d], d);
+                    }
+                    for (; j < n; ++j) {
+                        const uint64_t slot = static_cast<uint64_t>(
+                            static_cast<uint32_t>(slotUb.GetValue(rBase + static_cast<uint32_t>(j))));
+                        DataCopy(ubSlot[static_cast<uint32_t>(j) * d], paKeyGm_[slot * d], d);
+                    }
+                }
+            } else if (!blkPow2) {
                 for (uint64_t j = 0ULL; j < n; ++j) {
                     const int32_t candRaw = candidatesGm_.GetValue(
                         candRowBase + s2GmBaseOffset + s2GmOffset + r + j);
@@ -922,6 +1024,10 @@ IndexerRefineServiceVector<LIT>::PrestageKeys(const IndexerRefineCommon::RunInfo
         for (uint32_t q = 0U; q < drainWaits; ++q) {
             const uint32_t slot = (chunkSeq - drainWaits + q) & 1U;
             WaitFlag<HardEvent::MTE3_MTE2>(EVENTID_KEY_STAGE_MTE3_TO_MTE2 + slot);
+        }
+        if (useVecSlotLookup) {
+            SetFlag<HardEvent::S_V>(EVENT_ID6);
+            WaitFlag<HardEvent::S_V>(EVENT_ID6);
         }
     }
 }

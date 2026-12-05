@@ -106,6 +106,18 @@ protected:
     uint64_t queryL1Mte1BufIdx_ = 0;
     uint64_t l0BufIdx_ = 0;
 
+    uint32_t l0aEpoch_ = 1U;
+    uint32_t l0aSlotEpoch_[L0_BUF_NUM] = {0U, 0U};
+    uint64_t l0aSlotQBuf_[L0_BUF_NUM] = {0ULL, 0ULL};
+    uint64_t l0aSlotS1gGmOff_[L0_BUF_NUM] = {0ULL, 0ULL};
+    uint64_t l0aSlotS1gL1Off_[L0_BUF_NUM] = {0ULL, 0ULL};
+    uint64_t l0aSlotS1gL0Size_[L0_BUF_NUM] = {0ULL, 0ULL};
+
+    bool blkPow2_ = false;
+    uint32_t blkShift_ = 0U;
+    uint64_t blkMask_ = 0ULL;
+    uint64_t blkStrideElems_ = 0ULL;
+
     ConstInfo constInfo_;
 
 private:
@@ -116,6 +128,16 @@ template <typename LIT>
 __aicore__ inline void PivotCoarseSelectServiceCube<LIT>::InitParams(const ConstInfo &constInfo)
 {
     constInfo_ = constInfo;
+    const uint64_t blkSize = constInfo_.kCacheBlockSize;
+    blkPow2_ = (blkSize != 0ULL) && ((blkSize & (blkSize - 1ULL)) == 0ULL);
+    blkShift_ = 0U;
+    if (blkPow2_) {
+        while ((1ULL << blkShift_) < blkSize) {
+            blkShift_++;
+        }
+        blkMask_ = blkSize - 1ULL;
+    }
+    blkStrideElems_ = blkSize * constInfo_.kHeadNum * constInfo_.headDim;
 }
 
 template <typename LIT>
@@ -189,6 +211,7 @@ __aicore__ inline void PivotCoarseSelectServiceCube<LIT>::ComputeMm1(const Pivot
                 queryL1Mte1BufIdx_ = queryL1Mte2BufIdx_;
                 WaitFlag<HardEvent::MTE1_MTE2>(QUERY_MTE1_MTE2_EVENT + queryL1Mte2BufIdx_ % QUERY_BUF_NUM);
                 QueryNd2Nz(s1gL1RealSize, s1gGmOffset, runInfo);
+                l0aEpoch_++;
                 SetFlag<HardEvent::MTE2_MTE1>(MTE2_MTE1_EVENT);
                 WaitFlag<HardEvent::MTE2_MTE1>(MTE2_MTE1_EVENT);
             } else {
@@ -196,14 +219,27 @@ __aicore__ inline void PivotCoarseSelectServiceCube<LIT>::ComputeMm1(const Pivot
                     runInfo.pairedRows ? runInfo.vectorLane :
                     queryL1Mte2BufIdx_ - (CeilDiv(s1gProcessSize, M_BASIC_BLOCK) - 1 - (s1gGmOffset > 0));
             }
+            const uint64_t qL1Slot = queryL1Mte1BufIdx_ % QUERY_BUF_NUM;
             for (uint64_t s2L1Offset = 0; s2L1Offset < s2L1RealSize; s2L1Offset += S2_BASIC_BLOCK_L0) {
                 uint64_t s2L0RealSize =
                     s2L1Offset + S2_BASIC_BLOCK_L0 > s2L1RealSize ? s2L1RealSize - s2L1Offset : S2_BASIC_BLOCK_L0;
                 for (uint64_t s1gL1Offset = 0; s1gL1Offset < s1gL1RealSize; s1gL1Offset += M_BASIC_BLOCK_L0) {
-                    WaitFlag<HardEvent::M_MTE1>(M_MTE1_EVENT + l0BufIdx_ % L0_BUF_NUM);
+                    const uint32_t l0Slot = static_cast<uint32_t>(l0BufIdx_ % L0_BUF_NUM);
+                    WaitFlag<HardEvent::M_MTE1>(M_MTE1_EVENT + l0Slot);
                     uint64_t s1gL0RealSize =
                         s1gL1Offset + M_BASIC_BLOCK_L0 > s1gL1RealSize ? s1gL1RealSize - s1gL1Offset : M_BASIC_BLOCK_L0;
-                    LoadQueryToL0a(s1gGmOffset, s1gL1Offset, s1gL1RealSize, s1gL0RealSize, runInfo);
+                    if (l0aSlotEpoch_[l0Slot] != l0aEpoch_ ||
+                        l0aSlotQBuf_[l0Slot] != qL1Slot ||
+                        l0aSlotS1gGmOff_[l0Slot] != s1gGmOffset ||
+                        l0aSlotS1gL1Off_[l0Slot] != s1gL1Offset ||
+                        l0aSlotS1gL0Size_[l0Slot] != s1gL0RealSize) {
+                        LoadQueryToL0a(s1gGmOffset, s1gL1Offset, s1gL1RealSize, s1gL0RealSize, runInfo);
+                        l0aSlotEpoch_[l0Slot] = l0aEpoch_;
+                        l0aSlotQBuf_[l0Slot] = qL1Slot;
+                        l0aSlotS1gGmOff_[l0Slot] = s1gGmOffset;
+                        l0aSlotS1gL1Off_[l0Slot] = s1gL1Offset;
+                        l0aSlotS1gL0Size_[l0Slot] = s1gL0RealSize;
+                    }
                     LoadKeyToL0b(s2L1Offset, s2L1RealSize, s2L0RealSize, runInfo);
 
                     SetFlag<HardEvent::MTE1_M>(MTE1_M_EVENT);
@@ -268,12 +304,21 @@ template <typename LIT>
 __aicore__ inline void PivotCoarseSelectServiceCube<LIT>::KeyNd2NzForPA(uint64_t s2L1RealSize, uint64_t s2GmOffset,
                                                     const PivotCoarseSelectCommon::RunInfo &runInfo)
 {
+    const uint64_t blkRowBase = runInfo.bIdx * constInfo_.maxBlockNumPerBatch;
     uint64_t s2L1Offset = 0;
     while (s2L1Offset < s2L1RealSize) {
-        uint64_t s2BlkId = (s2L1Offset + s2GmOffset) / constInfo_.kCacheBlockSize;
-        uint64_t s2BlkOffset = (s2L1Offset + s2GmOffset) % constInfo_.kCacheBlockSize;
-        uint64_t keyGmOffset = blkTableGm_.GetValue(runInfo.bIdx * constInfo_.maxBlockNumPerBatch + s2BlkId) *
-                                   constInfo_.kCacheBlockSize * constInfo_.kHeadNum * constInfo_.headDim +
+        const uint64_t s2Total = s2L1Offset + s2GmOffset;
+        uint64_t s2BlkId;
+        uint64_t s2BlkOffset;
+        if (blkPow2_) {
+            s2BlkId = s2Total >> blkShift_;
+            s2BlkOffset = s2Total & blkMask_;
+        } else {
+            s2BlkId = s2Total / constInfo_.kCacheBlockSize;
+            s2BlkOffset = s2Total % constInfo_.kCacheBlockSize;
+        }
+        uint64_t keyGmOffset = static_cast<uint64_t>(blkTableGm_.GetValue(blkRowBase + s2BlkId)) *
+                                   blkStrideElems_ +
                                s2BlkOffset * constInfo_.headDim;
         // 搬运按照S2_BASIC_BLOCK_L0*D_BASIC_BLOCK_L0的方式在l1上排布, 方便后续mte1
         // 根据s2的offset判断当前属于前一个L0分型还是后一个L0分型，暂时只支持两个分型
