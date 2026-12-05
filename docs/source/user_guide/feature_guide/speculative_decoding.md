@@ -185,6 +185,25 @@ speculative config to the matching assistant checkpoint. See the
     DeepSeek checkpoints with one MTP prediction layer reuse it for longer
     drafts. Start with `K=1` and check accuracy and throughput before increasing it.
 
+##### Quantizing the draft LM head copy
+
+When the drafter shares the target's unquantized LM head, set
+`draft_lm_head_quantization` in `--speculative-config` to give the drafter a
+private quantized copy. The target verifies with its own head. This option
+requires Model Runner V2.
+
+```shell
+vllm serve /path/to/Qwen3.8-27B \
+  --tensor-parallel-size 1 \
+  --max-model-len 32768 \
+  --trust-remote-code \
+  --speculative-config '{"method":"mtp","num_speculative_tokens":3,"draft_lm_head_quantization":"mxfp8"}'
+```
+
+Use `"mxfp8"` on A5-class devices and `"int8"` on A2/A3-class devices.
+Unsupported values raise an error that lists the available formats. Ascend
+310P has no supported format.
+
 #### DFlash
 
 Set `method` to `dflash` and `model` to a checkpoint trained for the target.
@@ -818,3 +837,4 @@ See [vLLM's Prometheus metrics for speculative decoding](https://docs.vllm.ai/en
 | `model` | `str` | `None` | When separate draft or assistant weights cannot be resolved automatically | Local path or checkpoint ID for the draft or assistant model. |
 | `num_speculative_tokens` | `int` | `None` | When the draft length cannot be inferred | Positive number of draft tokens to generate per step (`K`). Some checkpoints supply it through `n_predict`. |
 | `draft_tensor_parallel_size` | `int` | `None` | No | Tensor parallel size of the draft model. Set to `1` or the target TP size, subject to the drafter's requirements. |
+| `draft_lm_head_quantization` | `str` | `None` | No | Format for the drafter's private copy of a shared LM head in Model Runner V2. Use `mxfp8` on A5 or `int8` on A2/A3. |
