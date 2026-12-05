@@ -3252,6 +3252,18 @@ and endpoints.
 --prefiller-ports {7100..7115} \
 ```
 
+### 9.3 DeepSelect for C1/C2 decode indexing
+
+On Ascend 950 with 32 Cube cores, use `--sparse-indexer-topk-backend deep_select`
+to select the optional C1/C2 MQA path. A5 builds of vLLM Ascend bundle DeepSelect
+and the DeepGEMM native runtime used by this path.
+
+For C1, also make the directory containing
+`deepinfer/model_executor/layers/tilelang_ops/asc/candidate_blocks.py` from
+[DeepInfer a679bb86](https://github.com/deepseek-ai/DeepInfer/tree/a679bb86ce36e883a98a97733492b686e5b9a08e)
+importable as `candidate_blocks` on each worker. This module uses Ascend
+TileLang and TileKernels.
+
 ## 10 FAQ
 
 ### 10.1 How do I enable tool calling and reasoning parsing?
