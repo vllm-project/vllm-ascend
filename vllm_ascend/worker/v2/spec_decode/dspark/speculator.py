@@ -46,6 +46,7 @@ from vllm_ascend.worker.v2.attn_utils import (
     build_attn_metadata_wrapper,
 )
 from vllm_ascend.worker.v2.spec_decode.dflash.aclgraph import DFlashAclGraphManager
+from vllm_ascend.worker.v2.spec_decode.dflash.context_trim import DFlashContextTrimMixin
 from vllm_ascend.worker.v2.spec_decode.dflash.speculator import (
     detect_draft_attn_architecture,
     draft_metadata_request_count,
@@ -59,7 +60,7 @@ from vllm_ascend.worker.v2.spec_decode.pcp_utils import (
 )
 
 
-class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
+class AscendDSparkSpeculator(DFlashContextTrimMixin, LmheadTPDraftSamplingMixin, DSparkSpeculator):
     _speculator_name = "DSpark"
     context_kv_only = False
     # DSpark samples via compute_draft_logits and never calls sample_draft, so
@@ -272,6 +273,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
                 self.attn_groups, inspect_mla_builders=vllm_version_is("0.34.0") or not self.context_kv_only
             )
             install_ascend_dflash_input_preparation()
+            self._init_ascend_context_trim()
 
     def _prepare_draft_dcp_metadata_inputs(
         self, num_reqs: int, num_reqs_padded: int, step: int
@@ -497,6 +499,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
                 is_prefilling,
                 parallel_config=self.attn_vllm_config.parallel_config,
             ),
+            self._ascend_context_trim_step(input_batch, num_draft_reqs, dummy_run or is_profile),
         ):
             draft_tokens = super().propose(
                 input_batch,
