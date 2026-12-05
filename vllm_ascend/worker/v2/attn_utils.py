@@ -84,6 +84,7 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendSFAIndexerCacheSpec,
     get_kv_cache_compression_ratio,
     requires_padded_page_layout,
+    with_mamba_checkpoint_targets,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import KV_CACHE_BUFFER_ALIGNMENT
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
@@ -215,6 +216,8 @@ def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
         if isinstance(spec, MambaSpec):
             # Keep Mamba groups after attention groups. Ascend graph parameter
             # updates rely on this stable backend ordering.
+            if spec.num_prefill_checkpoint_blocks:
+                spec = with_mamba_checkpoint_targets(spec, attn_module.get_attn_backend().get_builder_cls())
             mamba_specs[layer_name] = spec
             continue
 
@@ -620,8 +623,12 @@ def build_attn_metadata(
                 else:
                     if isinstance(attn_metadata_builder, GDNAttentionMetadataBuilder):
                         attn_metadata_extra_kwargs["num_actual_reqs"] = num_actual_reqs
-                        if mamba_prefill_checkpoints and i in mamba_prefill_checkpoints:
-                            bound_checkpoint_groups.add(i)
+                    if mamba_prefill_checkpoints and i in mamba_prefill_checkpoints:
+                        if not getattr(attn_metadata_builder, "supports_mamba_checkpoint_targets", False):
+                            raise RuntimeError(
+                                f"Metadata builder cannot consume Mamba checkpoint targets for group {i}"
+                            )
+                        bound_checkpoint_groups.add(i)
                     metadata = attn_group.build_metadata(
                         common_prefix_len=0,
                         common_attn_metadata=variant_common,
@@ -634,7 +641,7 @@ def build_attn_metadata(
                 for layer_name in variant_names:
                     attn_metadata[layer_name] = metadata
     if mamba_prefill_checkpoints and bound_checkpoint_groups != mamba_prefill_checkpoints.keys():
-        raise RuntimeError("GDN checkpoint pages were not consumed by every target group")
+        raise RuntimeError("Mamba checkpoint pages were not consumed by every target group")
     if step_metadata_builders:
         rows = min(num_actual_tokens, int(query_start_loc_cpu[num_actual_reqs]))
         prepared_metadata_ids: set[int] = set()

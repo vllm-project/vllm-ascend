@@ -562,7 +562,7 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         checkpoints = getattr(input_batch, "mamba_prefill_checkpoints", None)
         if checkpoints:
             if for_capture or pcp_context is not None or cudagraph_mode == CUDAGraphMode.FULL:
-                raise RuntimeError("GDN prefill checkpoint expects uncaptured standalone prefill")
+                raise RuntimeError("Mamba prefill checkpoint expects uncaptured standalone prefill")
         elif pcp_context is None and len(attn_groups) > 1:
             build_groups, followers = _partition_gdn_groups(attn_groups)
         metadata = build_attn_metadata(

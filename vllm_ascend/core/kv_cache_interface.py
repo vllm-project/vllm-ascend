@@ -3,7 +3,7 @@
 
 import inspect
 from collections.abc import Iterable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from typing import Any
 
 import torch
@@ -24,6 +24,21 @@ from vllm.v1.kv_cache_interface import (
     UniformTypeKVCacheSpecs,
 )
 from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
+
+
+@dataclass(frozen=True)
+class DetachedCheckpointMambaSpec(MambaSpec):
+    """The worker backend accepts explicit prefill checkpoint offsets and destination blocks."""
+
+
+def with_mamba_checkpoint_targets(spec: MambaSpec, builder_cls: type) -> MambaSpec:
+    if (
+        type(spec) is MambaSpec
+        and spec.num_prefill_checkpoint_blocks > 0
+        and getattr(builder_cls, "supports_mamba_checkpoint_targets", False)
+    ):
+        return DetachedCheckpointMambaSpec(**{f.name: getattr(spec, f.name) for f in fields(spec) if f.init})
+    return spec
 
 
 @dataclass(kw_only=True)

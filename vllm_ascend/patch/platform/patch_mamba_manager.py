@@ -14,15 +14,15 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     KVCacheSpec,
     MambaManager,
 )
-from vllm.v1.kv_cache_interface import MambaSpec
+
+from vllm_ascend.core.kv_cache_interface import DetachedCheckpointMambaSpec
 
 
 class AscendMambaManager(MambaManager):
-    def supports_gdn_prefill_checkpoint(self, alignment: int) -> bool:
+    def supports_mamba_prefill_checkpoint(self, alignment: int) -> bool:
         spec = self.kv_cache_spec
         return (
-            isinstance(spec, MambaSpec)
-            and spec.mamba_type.name == "GDN_ATTN"
+            isinstance(spec, DetachedCheckpointMambaSpec)
             and spec.num_prefill_checkpoint_blocks > 0
             and spec.prefill_checkpoint_alignment == alignment
         )

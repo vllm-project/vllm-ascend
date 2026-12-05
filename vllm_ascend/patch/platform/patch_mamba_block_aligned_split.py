@@ -71,7 +71,7 @@ _original_update_from_output = Scheduler.update_from_output
 _original_is_mamba_prefill_checkpoint_valid = getattr(upstream_scheduler, "is_mamba_prefill_checkpoint_valid", None)
 
 
-def _select_gdn_prefill_checkpoint(
+def _select_mamba_prefill_checkpoint(
     scheduler: Scheduler, request: Request, start: int, end: int
 ) -> MambaPrefillCheckpointPlan | None:
     if (
@@ -102,7 +102,7 @@ def _select_gdn_prefill_checkpoint(
     groups = []
     for manager in scheduler.kv_cache_manager.coordinator.single_type_managers:
         if isinstance(manager.kv_cache_spec, MambaSpec):
-            if not isinstance(manager, AscendMambaManager) or not manager.supports_gdn_prefill_checkpoint(alignment):
+            if not isinstance(manager, AscendMambaManager) or not manager.supports_mamba_prefill_checkpoint(alignment):
                 return None
             groups.append(manager)
     if not groups or scheduler.kv_cache_manager.block_pool.get_num_free_blocks() <= len(groups):
@@ -269,7 +269,7 @@ def _mamba_block_aligned_split(
     try:
         step = mamba_checkpoint_step.get()
         if step is not None and not num_external_computed_tokens:
-            plan = _select_gdn_prefill_checkpoint(
+            plan = _select_mamba_prefill_checkpoint(
                 self, request, num_new_local_computed_tokens, num_new_local_computed_tokens + num_new_tokens
             )
             if plan is not None:
