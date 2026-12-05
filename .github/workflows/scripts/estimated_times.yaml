@@ -202,6 +202,8 @@ estimated_times:
   tests/e2e/pull_request/two_card/test_eplb_placement_export.py: 50
   tests/e2e/pull_request/two_card/test_kimi_kda_fused_norm_gate.py: 80
   tests/e2e/pull_request/one_card/test_linear_quantization.py: 50
+  # Initial scheduling budget; update after the first successful A3 CI run.
+  tests/e2e/pull_request/one_card/test_w4a8_a3_numeric.py: 600
   tests/e2e/pull_request/one_card/test_gumbel_sampling.py: 200
   tests/e2e/pull_request/one_card/test_thinking_budget.py: 60
   tests/e2e/pull_request/one_card/test_mla_fp8_decode_layout_a5.py: 40

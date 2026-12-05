@@ -39,6 +39,7 @@ from vllm_ascend.utils import (
     transpose_expert_weight_last_two_dims,
 )
 
+from ...compressed_tensors_packed import process_expert_matrix
 from ..base import AscendLinearScheme, AscendMoEScheme, PreparedLinearInput, QuantType
 from ..registry import register_scheme
 
@@ -89,6 +90,12 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
       ``torch.int8``, ``[hidden_sizes, moe_intermediate_size]``.
     - Each linear also has ``weight_scale``: ``torch.bfloat16``,
       ``[out_features, 1]``.
+
+    CT ``pack-quantized`` checkpoints instead store ``weight_packed`` as
+    ``torch.int32`` of shape ``[out_features, ceil(in_features / 8)]`` plus
+    ``weight_shape``. The loader repacks these offset-binary codes into the
+    output-axis signed INT4 bytes before native TP/EP slicing; scales are
+    unchanged and weights are never requantized.
 
     During loading, ``gate_proj`` and ``up_proj`` are fused into ``w13``
     and ``down_proj`` is loaded as ``w2``. Before
@@ -157,9 +164,11 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
     def get_weight(
         self, num_experts: int, intermediate_size_per_partition: int, hidden_sizes: int, params_dtype: torch.dtype
     ) -> dict[str, Any]:
+        if getattr(self, "ct_packed_output", False) and (hidden_sizes % 2 or intermediate_size_per_partition % 2):
+            raise ValueError("CT output-axis INT4 packing requires even hidden/intermediate partitions")
         param_dict = {}
-        # Note: compressed‑tensors: one int4 per int8; modelslim: packs two int4 into one int8
-        if self.quant_method == COMPRESSED_TENSORS_METHOD:
+        # Expanded CT uses one code per byte; CT packed and Ascend storage use two.
+        if self.quant_method == COMPRESSED_TENSORS_METHOD and not getattr(self, "ct_packed_output", False):
             w13_output_size = 2 * intermediate_size_per_partition
             w2_output_size = hidden_sizes
         else:
@@ -308,7 +317,7 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         weight1_4 = torch.bitwise_left_shift(weight1, 4)
         weight2_4 = weight0 & 0b00001111
         weight_add = torch.bitwise_or(weight1_4, weight2_4)
-        # The clone() call is used to break the view chain
+        # The clone() call is used to break the view chain.
         return weight_add.reshape(shape[:-1] + (shape[-1] // _INT4_VALUES_PER_BYTE,)).clone()
 
     def process_weights_after_loading(self, layer):
@@ -358,6 +367,24 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
             layer.w2_weight.data = self._pack_to_int32(layer.w2_weight.data)
 
     def process_weights_after_loading_compressed_tensors(self, layer):
+        if getattr(self, "is_ct_packed", False):
+            # Packed CT keeps compact storage and bounds FP32 temporaries to
+            # one expert. The legacy expanded format retains its original path.
+            for projection in ("w13", "w2"):
+                parameter = getattr(layer, f"{projection}_weight")
+                scale = getattr(layer, f"{projection}_weight_scale")
+                packed, bias = process_expert_matrix(
+                    parameter.data,
+                    scale.data,
+                    packed_output=getattr(self, "ct_packed_output", False),
+                )
+                parameter.data = packed
+                layer.register_parameter(f"{projection}_scale_bias", torch.nn.Parameter(bias, requires_grad=False))
+                del packed, bias, parameter, scale
+            layer.w13_weight_scale.data = self.w13_scale_to_runtime(layer.w13_weight_scale.data).npu()
+            layer.w2_weight_scale.data = self._process_scale(layer.w2_weight_scale.data).npu()
+            return
+
         layer.w13_weight.data = transpose_expert_weight_last_two_dims(layer.w13_weight.data)
         layer.w2_weight.data = transpose_expert_weight_last_two_dims(layer.w2_weight.data)
 
