@@ -145,6 +145,14 @@ class AscendW8A8DynamicLinearMethod(AscendLinearScheme):
 
     def process_weights_after_loading(self, layer):
         layer.weight.data = layer.weight.data.transpose(0, 1).contiguous()
+        # MC2 fusion (validation only): keep an ND int8 copy + (1,n) fp32 scale
+        # for npu_all_gather_quant_mm / npu_mm_reduce_scatter_base; the NZ
+        # tensor below stays on the unfused npu_quant_matmul path.
+        if self.act_quant_type == torch.int8:
+            layer.weight_nd = layer.weight.data.contiguous()
+            layer.weight_scale_2d = (
+                layer.weight_scale.data.reshape(1, -1).to(torch.float32).contiguous()
+            )
         # cast quantized weight tensors in NZ format for higher inference speed
         if self.act_quant_type == torch.int8:
             layer.weight.data = maybe_trans_nz(layer.weight.data)
