@@ -3,7 +3,7 @@
 # Checkpoint is not Hugging Face–public; stage the Modelers.cn W8A8 weights
 # locally (tutorial path below) before serving.
 meta:
-  date_updated: 2026-12-04
+  date_updated: 2026-12-05
   # Only the PD W8A8 1P+2D lab path below was exercised; BF16 / single-node
   # combinations are not claimed. AIME2024 was PARTIAL vs the tutorial
   # reference, so this profile stays supported rather than verified.
@@ -37,18 +37,20 @@ strategy_min_gpus:
 
 variants:
   ascend_w8a8_pd:
-    # Not resolvable on Hugging Face. Stage from Modelers.cn
-    # Modelers_Park/Qwen3-235B-A22B-w8a8 (internal / Modelers mirror) to the
-    # local path used by the Ascend v0.23.0 tutorial, then point serve at it.
-    model_id: /data/weights/Qwen3-235B-A22B-w8a8-rot
+    # Schema requires owner/name. This id is a Modelers.cn / internal mirror
+    # (not Hugging Face–public). Stage the rotated checkpoint to the tutorial
+    # local path `/data/weights/Qwen3-235B-A22B-w8a8-rot` before serving; do
+    # not expect anonymous HF download to succeed.
+    model_id: Modelers_Park/Qwen3-235B-A22B-w8a8
     precision: int8
-    label: W8A8 PD 1P+2D (Ascend A3, local weights)
+    label: W8A8 PD 1P+2D (Ascend A3, Modelers mirror)
     vram_minimum_gb: 282
     description: >-
       Three-node Atlas 800 A3 PD (1 Prefill + 2 Decode) W8A8 with
-      MooncakeConnectorV1. Requires locally staged weights from the Modelers.cn
-      Modelers_Park/Qwen3-235B-A22B-w8a8 mirror (not Hugging Face–public).
-      Historical v0.23.0-a3 lane; discontinued since vLLM Ascend v0.30.0.
+      MooncakeConnectorV1. model_id is a Modelers.cn / internal mirror (not
+      Hugging Face–public); stage weights to
+      /data/weights/Qwen3-235B-A22B-w8a8-rot before launch. Historical
+      v0.23.0-a3 lane; discontinued since vLLM Ascend v0.30.0.
     supported_hardware:
       - ascend_910c
     min_vllm_version: 0.23.0
