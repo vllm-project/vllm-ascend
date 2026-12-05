@@ -227,6 +227,11 @@ endif()
 
 target_link_options(vllm_ascend_C PRIVATE "-Wl,-rpath,$ORIGIN:$ORIGIN/lib:$ORIGIN/_cann_ops_custom/vendors/custom_transformer/op_api/lib")
 
+# Build the standalone LocalTP8 projection when the CANN Direct-UB API is available.
+if(SOC_VERSION MATCHES "ascend950" AND EXISTS "${ASCEND_HOME_PATH}/bin/bisheng")
+  include(csrc/ops/kimi_mm_reducescatter/kernels.cmake)
+endif()
+
 # A3 shared host Engram uses the optional CANN Fabric-handle API.
 if(SOC_VERSION MATCHES "ascend910_93.*")
   check_cxx_source_compiles("
