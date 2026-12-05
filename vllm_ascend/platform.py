@@ -881,6 +881,13 @@ class NPUPlatform(Platform):
         validate_turboquant(vllm_config)
         if vllm_config.cache_config.cache_dtype == "fp8" or vllm_config.attention_config.indexer_kv_dtype == "fp8":
             assert get_current_hardware_profile().supports(HardwareCapability.FP8_ATTENTION)
+        if vllm_config.attention_config.indexer_kv_dtype == "mxfp4":
+            # The MXFP4 indexer query/key path needs the A5 MXFP4 operators and
+            # the DeepSeek V4 compressed-cache flow; older parts have neither.
+            if not get_current_hardware_profile().supports(HardwareCapability.DSV4_COMPRESSED_CACHE):
+                raise ValueError(
+                    "indexer_kv_dtype='mxfp4' requires an Ascend 950 (A5) device; use 'fp8' on A5 or 'int8' on A2/A3."
+                )
 
         # 4.Make sure the config is compatible with Ascend
         _fix_incompatible_config(vllm_config)
