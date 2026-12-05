@@ -24,6 +24,7 @@ import torch
 
 _lock = threading.RLock()
 _attention_load_gate: AttentionLoadGate | None = None
+_attention_compute_start_gate: AttentionComputeStartGate | None = None
 
 
 class AttentionLoadGate:
@@ -36,6 +37,7 @@ class AttentionLoadGate:
     def __init__(self) -> None:
         self._condition = threading.Condition()
         self._event: torch.npu.Event | None = None
+        self._cancelled = False
         self.on_attention_enter: Callable[[], None] | None = None
 
     def record(
@@ -55,13 +57,40 @@ class AttentionLoadGate:
 
     def wait(self, timeout: float = 10.0) -> bool:
         with self._condition:
-            while self._event is None:
+            while self._event is None and not self._cancelled:
                 if not self._condition.wait(timeout=timeout):
                     return False
+            if self._cancelled:
+                return True
             event = self._event
 
+        assert event is not None
         event.synchronize()
         return True
+
+
+class AttentionComputeStartGate(AttentionLoadGate):
+    """Start V1 transfers at the attention boundary."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.on_start: Callable[[], None] | None = None
+        self.on_finish: Callable[[], None] | None = None
+
+    def record(self, stream: torch.npu.Stream | None = None) -> None:
+        with self._condition:
+            if self._event is None and not self._cancelled:
+                super().record(stream)
+                if self.on_start is not None:
+                    self.on_start()
+
+    def cancel(self) -> None:
+        """Release host waiters even when device event recording has failed."""
+        with self._condition:
+            self._cancelled = True
+            self.on_start = None
+            self.on_finish = None
+            self._condition.notify_all()
 
 
 def reset_attention_load_gate() -> AttentionLoadGate:
@@ -89,15 +118,33 @@ def record_attention_load_kv() -> None:
         gate.record()
 
 
+def reset_attention_compute_start_gate() -> AttentionComputeStartGate:
+    global _attention_compute_start_gate
+    gate = AttentionComputeStartGate()
+    with _lock:
+        _attention_compute_start_gate = gate
+    return gate
+
+
 @contextmanager
 def attention_transfer_window():
-    """Allow transfers that can overlap attention."""
+    """Release future-layer prefetches and V1 compute-gated transfers."""
     with _lock:
         load_gate = _attention_load_gate
+        compute_gate = _attention_compute_start_gate
     if load_gate is not None:
         load_gate.record()
         on_attention_enter = load_gate.on_attention_enter
         if on_attention_enter is not None:
             load_gate.on_attention_enter = None
             on_attention_enter()
-    yield
+    if compute_gate is None:
+        yield
+        return
+    try:
+        compute_gate.record()
+        yield
+    finally:
+        on_finish = compute_gate.on_finish
+        if on_finish is not None:
+            on_finish()

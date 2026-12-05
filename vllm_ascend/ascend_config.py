@@ -39,7 +39,12 @@ from vllm_ascend.distributed.expert_transfer.expert_offload_config import valida
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
-_KVPP_SUPPORTED_CONNECTORS = ("MooncakeConnectorV2", "MooncakePushConnector", "AscendStoreConnector")
+_KVPP_SUPPORTED_CONNECTORS = (
+    "MooncakeConnectorV2",
+    "MooncakePushConnector",
+    "AscendStoreConnector",
+    "AscendStoreRewriteConnector",
+)
 _MEGA_MOE_SUPPORTED = None
 
 

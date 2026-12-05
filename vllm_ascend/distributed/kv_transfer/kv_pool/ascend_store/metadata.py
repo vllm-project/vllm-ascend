@@ -23,7 +23,7 @@ from vllm_ascend.core.kv_cache_compat import (
     UniformTypeKVCacheSpecs,
     get_group_layout,
 )
-from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
+from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSlidingWindowMLASpec, is_prefix_cacheable
 from vllm_ascend.utils import vllm_version_is
 
 if not vllm_version_is("0.34.0"):
@@ -220,16 +220,21 @@ def _get_layer_compress_ratio(
 
 
 def _get_group_spec_ratios(group: object) -> set[int | None]:
+    def ratio(spec: object) -> int | None:
+        if isinstance(spec, (AscendMLAAttentionSpec, AscendSlidingWindowMLASpec)):
+            return int(spec.tokens_per_state)
+        return getattr(spec, "compress_ratio", None)
+
     if not vllm_version_is("0.34.0") and isinstance(group, KVCacheGroup):
         # Projected PP groups still need the whole group's physical layouts.
-        return {getattr(spec, "compress_ratio", None) for spec in group.distinct_specs}
+        return {ratio(spec) for spec in group.distinct_specs}
     kv_cache_spec = getattr(group, "kv_cache_spec", None)
     if kv_cache_spec is None:
         return set()
     kv_cache_specs = getattr(kv_cache_spec, "kv_cache_specs", None)
     if kv_cache_specs is not None:
-        return {getattr(spec, "compress_ratio", None) for spec in kv_cache_specs.values()}
-    return {getattr(kv_cache_spec, "compress_ratio", None)}
+        return {ratio(spec) for spec in kv_cache_specs.values()}
+    return {ratio(kv_cache_spec)}
 
 
 def infer_group_cache_families(
