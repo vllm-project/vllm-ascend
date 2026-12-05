@@ -192,6 +192,7 @@ def test_a5_qli_preserves_graph_mode_after_defer_scope(monkeypatch, in_graph, nu
 
 def _impl(role):
     impl = AscendDSAV41Impl.__new__(AscendDSAV41Impl)
+    impl.use_deepselect_indexer = False
     impl.role = role
     impl.index_k_source_prefix = "model.layers.2.attn"
     impl.topology = SimpleNamespace(candidate_topk_blocks=8, candidate_block_size=8)

@@ -21,7 +21,6 @@ from vllm_ascend.models.deepseek_v41.cache_config import (
     make_index_cache_spec,
     uses_a5_packed_cache,
 )
-from vllm_ascend.ops.triton.fold_indexer_cache import fold_indexer_cache_rows
 from vllm_ascend.ops.triton.prepare_indexer_indices import (
     prepare_indexer_indices,
     register_indexer_warmup,
@@ -63,6 +62,7 @@ class DeepseekV41Indexer(nn.Module):
         self.owns_k = owns_k
         self.packed_cache_ops = DeviceOperator.get_dsv41_packed_cache_ops()
         self.compress_ratio = compress_ratio
+        self.mqa_context = vllm_config.model_config.max_model_len
         self.n_heads = int(config.index_n_heads)
         self.width = int(config.index_head_dim)
         self.rope_width = int(config.qk_rope_head_dim)
@@ -146,7 +146,7 @@ class DeepseekV41Indexer(nn.Module):
         output = linear(value)
         return output[0] if isinstance(output, tuple) else output
 
-    def update_keys(self, latent, slots, cos, sin):
+    def update_keys(self, latent, slots, cos, sin, *, dense_query=None):
         """Publish source-owned index K before latent is RoPE'd as long KV."""
         if not self.owns_k or latent.shape[0] == 0:
             return
@@ -155,10 +155,18 @@ class DeepseekV41Indexer(nn.Module):
         key = key.squeeze(1)
         k_cache, scale_cache = self.k_cache.kv_cache
         if self.packed_cache_ops is not None:
-            self.packed_cache_ops.write_index_cache((k_cache, scale_cache), slots, key)
+            folded = None
             if self.k_cache_folded is not None:
-                fold_indexer_cache_rows((k_cache, scale_cache), self.k_cache_folded.kv_cache, slots)
-            return
+                folded = self.k_cache_folded.kv_cache
+            if folded is None and dense_query is None:
+                return self.packed_cache_ops.write_index_cache((k_cache, scale_cache), slots, key)
+            return self.packed_cache_ops.write_index_cache(
+                (k_cache, scale_cache),
+                slots,
+                key,
+                dense_query=dense_query,
+                folded=folded,
+            )
         quantized, scale = torch_npu.npu_dynamic_quant(key, dst_type=torch.int8)
         scatter_cache_sk(k_cache, slots, quantized)
         scatter_cache_sk(
