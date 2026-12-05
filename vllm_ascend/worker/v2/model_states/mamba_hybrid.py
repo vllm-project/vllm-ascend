@@ -612,6 +612,7 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             seq_lens=input_batch.seq_lens,
             max_seq_len=self.max_model_len,
             block_tables=block_tables,
+            host_block_rows=getattr(input_batch, "host_block_rows", None),
             slot_mappings=slot_mappings,
             kv_cache_config=kv_cache_config,
             dcp_local_seq_lens=input_batch.dcp_local_seq_lens,
