@@ -90,6 +90,12 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+    # Kill switch for the fused single-kernel path of the Triton categorical
+    # sampling operator. "1" (default) samples with one fused kernel launch
+    # when the expanded batch fits one token per vector core; "0" always uses
+    # the two-kernel prepare/sample pair. Both paths produce token-for-token
+    # identical output under the same seed.
+    "VLLM_ASCEND_FUSED_SAMPLE": lambda: _bool_env("VLLM_ASCEND_FUSED_SAMPLE", True),
 }
 
 # end-env-vars-definition
