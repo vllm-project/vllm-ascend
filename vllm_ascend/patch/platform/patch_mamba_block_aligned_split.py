@@ -68,7 +68,8 @@ _EXPECTED_PARAMETERS = (
 _original_mamba_block_aligned_split = Scheduler._mamba_block_aligned_split
 _original_schedule = Scheduler.schedule
 _original_update_from_output = Scheduler.update_from_output
-_original_is_mamba_prefill_checkpoint_valid = getattr(upstream_scheduler, "is_mamba_prefill_checkpoint_valid", None)
+_CHECKPOINT_VALIDATOR_NAME = "is_mamba_prefill_checkpoint_valid"
+_original_is_mamba_prefill_checkpoint_valid = getattr(upstream_scheduler, _CHECKPOINT_VALIDATOR_NAME, None)
 
 
 def _plan_gdn_checkpoint(
@@ -344,8 +345,10 @@ Scheduler._mamba_block_aligned_split = _mamba_block_aligned_split
 
 
 if _original_is_mamba_prefill_checkpoint_valid is not None:
-    upstream_scheduler.is_mamba_prefill_checkpoint_valid = functools.wraps(_original_is_mamba_prefill_checkpoint_valid)(
-        _ascend_is_mamba_prefill_checkpoint_valid
+    setattr(
+        upstream_scheduler,
+        _CHECKPOINT_VALIDATOR_NAME,
+        functools.wraps(_original_is_mamba_prefill_checkpoint_valid)(_ascend_is_mamba_prefill_checkpoint_valid),
     )
     Scheduler.schedule = _schedule_with_checkpoint_pages
     Scheduler.update_from_output = _update_with_checkpoint_pages
