@@ -59,10 +59,11 @@ def chunk_fwd_kernel_o(
         boh = i_n * NT
 
     # offset calculation
-    q += (bos * Hg + i_h // (H // Hg)) * K
-    k += (bos * Hg + i_h // (H // Hg)) * K
-    v += (bos * H + i_h) * V
-    o += (bos * H + i_h) * V
+    bos64 = bos.to(tl.int64)
+    q += (bos64 * Hg + i_h // (H // Hg)) * K
+    k += (bos64 * Hg + i_h // (H // Hg)) * K
+    v += (bos64 * H + i_h) * V
+    o += (bos64 * H + i_h) * V
 
     for i_t in range(NT):
         i_tg = boh + i_t
