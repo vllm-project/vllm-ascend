@@ -16,7 +16,7 @@ NUM_HEADS = 16
 
 
 def golden_inplace_partial_rotary_mul(
-    x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, negate_sin: bool = False
+    x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, negate_sin: bool = False, *, start: int = NOPE_DIM
 ) -> torch.Tensor:
     """CPU golden for interleave mode: y[j] = x[j]*cos[j] +/- x[j^1]*sin[j].
 
@@ -31,7 +31,7 @@ def golden_inplace_partial_rotary_mul(
     s = sin.float()
     if negate_sin:
         s = -s
-    x_rot = x32[..., NOPE_DIM:]
+    x_rot = x32[..., start:]
     # swap even/odd positions: x_swap[j] = x[j^1]
     x_swap = torch.empty_like(x_rot)
     x_swap[..., 0::2] = x_rot[..., 1::2]
@@ -40,8 +40,25 @@ def golden_inplace_partial_rotary_mul(
     sin_term = x_swap * s
     sin_term[..., 0::2] *= -1
     y = x32.clone()
-    y[..., NOPE_DIM:] = x_rot * c + sin_term
+    y[..., start:] = x_rot * c + sin_term
     return y
+
+
+@pytest.mark.parametrize("dtype,tolerance", [(torch.bfloat16, 1e-2), (torch.float16, 2e-3)])
+@pytest.mark.parametrize("shape", [(2, 1, 4, 128), (16, 1, 64, 128)])
+def test_inplace_partial_rotary_mul_same_dtype(dtype, tolerance, shape):
+    generator = torch.Generator().manual_seed(20260910)
+    original = torch.randn(shape, generator=generator, dtype=dtype)
+    angles = torch.rand((shape[0], 1, 1, 32), generator=generator).repeat_interleave(2, dim=-1)
+    cos, sin = angles.cos().to(dtype), angles.sin().to(dtype)
+    result = original.npu()
+    torch.ops._C_ascend.inplace_partial_rotary_mul(
+        result, cos.npu(), sin.npu(), rotary_mode="interleave", partial_slice=[64, 128]
+    )
+    result = result.cpu()
+    expected = golden_inplace_partial_rotary_mul(original, cos, sin, start=64)
+    torch.testing.assert_close(result, expected.to(dtype), rtol=tolerance, atol=tolerance)
+    torch.testing.assert_close(result[..., :64], original[..., :64], rtol=0, atol=0)
 
 
 @pytest.mark.parametrize(

@@ -117,7 +117,7 @@ ge::graphStatus TilingPrepareForRotaryPositionEmbedding(gert::TilingParseContext
     return ge::GRAPH_SUCCESS;
 }
 
-IMPL_OP_OPTILING(InplacePartialRotaryMul)
+IMPL_OP_OPTILING(VllmAscendInplacePartialRotaryMul)
     .Tiling(Tiling4RotaryPositionEmbedding)
     .TilingParse<RotaryPositionEmbeddingCompileInfo>(TilingPrepareForRotaryPositionEmbedding);
 } // namespace optiling
