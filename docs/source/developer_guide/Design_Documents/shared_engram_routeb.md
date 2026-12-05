@@ -76,12 +76,14 @@ API. Both paths measured E2E parity on A5 in our runs.
   token time is ~16.1 ms and throughput is 61.9 vs 62.1 tok/s.
 - The model runs Engram preparation on a separate stream
   (`multistream_engram_overlap`), so lookup wall is hidden behind compute.
-- Disabling that flag was measured as a direct exposure test in a quiet
-  window: Route B / vendor c1 long throughput was **0.9938×**, short
-  **1.0122×**. The flag changes E2E by only ~1.5–3% and the stack ranking
-  stays at parity. The hiding therefore has additional sources: device
-  async/pipelining, cross-rank EP queueing, or the lookup marker not being
-  incremental critical-path time. That attribution is open.
+- Disabling that model-level flag was measured in a quiet window: Route B /
+  vendor c1 long throughput was **0.9938×**, short **1.0122×**. The flag
+  changes E2E by only ~1.5–3% and the stack ranking stays at parity. The
+  reader-internal async paths remain (Route B shard streams and the HIXL
+  transport), so this tests the model-level switch. The hiding therefore has
+  additional sources: device async/pipelining, cross-rank EP queueing, or the
+  lookup marker not being incremental critical-path time. That attribution is
+  open.
 - The 2k TTFT tail is a cross-rank EP scheduling wave: concurrent p90 1221.7 ms
   vs sequential one-rank-at-a-time p90 369.3 ms.
 
