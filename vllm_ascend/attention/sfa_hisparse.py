@@ -695,9 +695,11 @@ class AscendHiSparseImpl(AscendSFAImpl):
     def _try_c8_resident_decode_capture(self, query, query_rope, logical_topk, metadata, query_ends, key_lengths):
         cache = self.hisparse_cache
         states = cache.runtime.request_state_indices
+        # The merged Q1 graph builds ordinary metadata for each internal step.
+        # Its dedicated capture marker qualifies the draft path in that case.
+        draft_capture = cache.draft_layer and getattr(cache, "_ascend_resident_draft_paged", False)
         if (
-            not metadata.hisparse_for_capture
-            or cache.draft_layer
+            not (draft_capture if cache.draft_layer else metadata.hisparse_for_capture)
             or not self.enable_sparse_sfa_c8
             or self.c8_cache_dtype not in (torch.int8, torch.float8_e4m3fn)
             or self.qk_rope_head_dim != 0
@@ -720,7 +722,11 @@ class AscendHiSparseImpl(AscendSFAImpl):
         # The connector refreshes both captured input tensors before replay.
         # The selected table and top-k copy use fixed graph-pool allocations.
         table = resident_decode_page_table(cache.block_table, states[: metadata.num_reqs], page_stride)
-        logger.info_once("[hisparse] Resident paged target decode graph captured", scope="process")
+        logger.info_once(
+            "[hisparse] Resident paged %s decode graph captured",
+            "draft" if cache.draft_layer else "target",
+            scope="process",
+        )
         return super()._execute_sparse_flash_attention_process(
             query,
             query_rope,

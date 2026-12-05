@@ -1311,6 +1311,7 @@ def test_prefill_mask_is_reused_without_mutating_layer_topk(
     impl.index_group = NS(set_logical_topk_ready=lambda index: None, physical_kv_cache=lambda index: None)
     impl.enable_sparse_sfa_c8 = False
     impl.hisparse_cache = NS(
+        draft_layer=False,
         source_block_table=metadata.block_table,
         swap_in=lambda *args, **kwargs: None,
         runtime=NS(request_state_indices=None, cache_ops=NS(attention_capacity=0)),
@@ -1357,6 +1358,7 @@ def test_cold_mixed_prefill_uses_valid_table_for_padded_rows(prefill_mask_builde
         stage_prefill_rows=lambda *_: (staged, staged_table, torch.tensor([0, 0, -2])),
     )
     impl.hisparse_cache = NS(
+        draft_layer=False,
         source_block_table=metadata.block_table,
         swap_in=lambda *args, **kwargs: torch.tensor([[5], [6]], dtype=torch.int32),
         runtime=NS(host_cache=staged, request_state_indices=None, cache_ops=NS(attention_capacity=0)),
