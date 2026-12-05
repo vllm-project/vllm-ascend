@@ -17,7 +17,6 @@ from vllm_ascend.utils import vllm_version_is
 
 
 def test_initialize_hisparse_slab_padding_survives_both_runner_copies():
-    """Keep slab alignment and offsets through the Ascend and upstream config copies."""
     pytest.importorskip("vllm.v1.hisparse.backend")
     pytest.importorskip("vllm.v1.hisparse.binding")
     from vllm.v1.hisparse import binding
