@@ -59,7 +59,6 @@ _STANDARD_CAPABILITIES = frozenset(
 _EXPECTED_CAPABILITIES = {
     AscendDeviceType.A2: _STANDARD_CAPABILITIES
     | {
-        HardwareCapability.MM_REDUCE_SCATTER_INT8,
         HardwareCapability.ALL_GATHER_MM_INT8,
         HardwareCapability.CANN_MEGAMOE,
         HardwareCapability.MM_REDUCE_SCATTER_BF16,
@@ -71,7 +70,6 @@ _EXPECTED_CAPABILITIES = {
     AscendDeviceType.A3: _STANDARD_CAPABILITIES
     | {
         HardwareCapability.GMM1_SITU_QUANT_MSD,
-        HardwareCapability.MM_REDUCE_SCATTER_INT8,
         HardwareCapability.ALL_GATHER_MM_INT8,
         HardwareCapability.ENGRAM_LOCAL_HOST_VMM,
         HardwareCapability.ENGRAM_ROTATED_GATE,

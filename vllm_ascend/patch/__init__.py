@@ -1447,21 +1447,19 @@
 
 # ** File: worker/patch_qwen3_5.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `Qwen3_5DecoderLayer` dense sequence-parallel output projections
+#   1. `Qwen3_5DecoderLayer` dense sequence-parallel QKV projection
 #    Why:
-#       Dense Qwen3.8 W8A8 projections need to own their ReduceScatter when
+#       Dense Qwen3.8 W8A8 QKV needs to own its AllGather when input
 #       GEMM-communication fusion is requested; upstream has no platform hook.
 #    How:
-#       Install the INT8 MMRS op on supported output projections and skip the
-#       external RS on both fused and fallback paths, retaining the SP layout.
-#       An independent INT8 AGMM switch installs a column op only on full-
+#       An opt-in INT8 AGMM switch installs a column op only on full-
 #       attention QKV, skipping the external AG on fused and fallback paths.
 #       Trim QKV padding before RoPE; FFN and GDN retain plain input AG.
+#       Output projections retain the decoder's independent ReduceScatter.
 #    Related PR (if no, explain why):
-#       No upstream PR; this adapts the Ascend-only INT8 MMRS operator.
+#       Ascend PR #21715 supplies the SP input-projection layout; this
+#       extends it for dynamic W8A8 on full-attention QKV only.
 #    Future Plan:
-#       Move the communication ownership into an upstream row-linear SP hook
+#       Move the communication ownership into an upstream column-linear SP hook
 #       once available, then remove the model-specific installation logic.
-#       Do the same for column-linear SP input hooks (AG wiring follows
-#       vllm-ascend PR #21715, extended for dynamic W8A8).
 #

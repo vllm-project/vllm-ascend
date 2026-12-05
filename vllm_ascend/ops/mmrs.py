@@ -18,9 +18,7 @@ from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.common.ops.sequence_parallel import sp_reduce_scatter
 from vllm_ascend.ops.linear_op import CustomRowParallelOp
-from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLinearMethod
-from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
-from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND, ACL_FORMAT_FRACTAL_NZ
+from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND
 
 
 class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
@@ -47,9 +45,8 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
     # as the Kimi O-projection backend.
     MIN_K = 256
     MAX_K = 65535
-    HARDWARE_CAPABILITY = HardwareCapability.MM_REDUCE_SCATTER_BF16
 
-    def __init__(self, layer, attention_layer_name: str, *, min_tokens: int = 1, max_tokens: int | None = None):
+    def __init__(self, layer, attention_layer_name: str, *, min_tokens: int, max_tokens: int):
         super().__init__(layer)
         self.update_attrs()
         self.attention_layer_name = attention_layer_name
@@ -77,8 +74,11 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
             return "requires TP size 2, 4 or 8"
         if not callable(getattr(torch_npu, "npu_mm_reduce_scatter_base", None)):
             return "requires the torch_npu fused MM+ReduceScatter interface"
-        if reason := self._find_linear_reason():
-            return reason
+        if not isinstance(layer.quant_method, UnquantizedLinearMethod):
+            return "requires an unquantized linear method"
+        weight = getattr(layer, "weight", None)
+        if weight is None or weight.ndim != 2 or weight.dtype != torch.bfloat16:
+            return "requires unquantized BF16 projection weights"
         config = get_current_vllm_config()
         # Pure decode nodes (PD-disaggregated kv_consumer) never see a
         # prefill batch, so the fused path could never fire.
@@ -94,16 +94,8 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
             or config.parallel_config.decode_context_parallel_size != 1
         ):
             return "context parallelism owns the TP group"
-        if not get_current_hardware_profile().supports(self.HARDWARE_CAPABILITY):
-            return "hardware does not support this MM ReduceScatter kernel"
-        return None
-
-    def _find_linear_reason(self) -> str | None:
-        if not isinstance(self.quant_method, UnquantizedLinearMethod):
-            return "requires an unquantized linear method"
-        weight = getattr(self.layer, "weight", None)
-        if weight is None or weight.ndim != 2 or weight.dtype != torch.bfloat16:
-            return "requires unquantized BF16 projection weights"
+        if not get_current_hardware_profile().supports(HardwareCapability.MM_REDUCE_SCATTER_BF16):
+            return "hardware does not support the BF16 MM ReduceScatter kernel"
         return None
 
     @property
@@ -167,7 +159,7 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
             return self._run_fallback(input_)
         return self._run_fused(input_)
 
-    def _can_fuse(self, x: torch.Tensor | PreparedLinearInput) -> bool:
+    def _can_fuse(self, x: torch.Tensor) -> bool:
         if self._static_reason is not None:
             return False
         if not is_forward_context_available():
@@ -179,19 +171,15 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
         # batches stay on the existing path, including FULL_DECODE_ONLY capture.
         if metadata is None or getattr(metadata, "num_prefills", 0) <= 0 or getattr(metadata, "num_decodes", None) != 0:
             return False
-        if not self._input_supported(x):
+        if x.ndim != 2 or x.dtype != torch.bfloat16 or x.shape[0] == 0:
             return False
-        tensor = x.quantized if isinstance(x, PreparedLinearInput) else x
-        if not self.MIN_K <= tensor.shape[1] < self.MAX_K:
+        if not self.MIN_K <= x.shape[1] < self.MAX_K:
             return False
-        # Optional model-supplied token limits; TP ranks see the same count
-        # after the SP all-gather.
-        if tensor.shape[0] < self.min_tokens or (self.max_tokens is not None and tensor.shape[0] >= self.max_tokens):
+        # The model gates the token count to the range where fusion pays
+        # off; TP ranks see the same count after the SP all-gather.
+        if not self.min_tokens <= x.shape[0] < self.max_tokens:
             return False
-        return self._weight_supported(tensor)
-
-    def _input_supported(self, x: torch.Tensor | PreparedLinearInput) -> bool:
-        return isinstance(x, torch.Tensor) and x.ndim == 2 and x.dtype == torch.bfloat16 and x.shape[0] > 0
+        return self._weight_supported(x)
 
     def _weight_supported(self, x: torch.Tensor) -> bool:
         """Check the weight layout for the fused kernel, per forward.
@@ -242,97 +230,4 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
             self.hcom,
             self.tp_size,
             reduce_op="sum",
-        )
-
-
-class SequenceParallelW8A8MMReduceScatterOp(SequenceParallelMMReduceScatterOp):
-    """Fuse dynamic per-token INT8 projections with their SP ReduceScatter.
-
-    Quantization schemes own the activation quantization. The fused call takes
-    the loaded [K, N] INT8 weight directly and dequantizes each rank's partial
-    output before reduction. Static/asymmetric quantization keeps its original
-    bias/offset handling through the fallback.
-    """
-
-    HARDWARE_CAPABILITY = HardwareCapability.MM_REDUCE_SCATTER_INT8
-
-    @staticmethod
-    def supports_quant_method(method) -> bool:
-        scheme = getattr(method, "quant_method", None)
-        return isinstance(scheme, AscendW8A8DynamicLinearMethod) and scheme.act_quant_type == torch.int8
-
-    def _find_linear_reason(self) -> str | None:
-        if not self.supports_quant_method(self.quant_method):
-            return "requires dynamic per-token W8A8 INT8 quantization"
-        if not self._int8_interface_available():
-            return "the torch_npu MMRS interface does not expose INT8 scale parameters"
-        weight = getattr(self.layer, "weight", None)
-        if weight is None or weight.ndim != 2 or weight.dtype != torch.int8:
-            return "requires INT8 projection weights"
-        return None
-
-    @staticmethod
-    def _int8_interface_available() -> bool:
-        try:
-            schema = torch.ops.npu.npu_mm_reduce_scatter_base.default._schema
-        except AttributeError:
-            return False
-        names = {arg.name for arg in schema.arguments}
-        return {"x1_scale", "x2_scale", "output_dtype", "comm_mode"} <= names
-
-    def _input_supported(self, x: torch.Tensor | PreparedLinearInput) -> bool:
-        if isinstance(x, PreparedLinearInput):
-            tensor, scale = x.quantized, x.scale
-            return (
-                tensor.ndim == 2
-                and tensor.shape[0] > 0
-                and tensor.dtype == torch.int8
-                and x.output_dtype in (torch.bfloat16, torch.float16)
-                and scale is not None
-                and scale.dtype == torch.float32
-                and tuple(scale.shape) in ((tensor.shape[0],), (tensor.shape[0], 1))
-            )
-        return x.ndim == 2 and x.shape[0] > 0 and x.dtype in (torch.bfloat16, torch.float16)
-
-    def _weight_supported(self, x: torch.Tensor) -> bool:
-        weight = self.layer.weight
-        scale = getattr(self.layer, "weight_scale", None)
-        return (
-            weight.ndim == 2
-            and weight.dtype == torch.int8
-            and tuple(weight.shape) == (x.shape[1], self.layer.output_size)
-            and self.layer.output_size > 0
-            and weight.is_contiguous()
-            and torch_npu.get_npu_format(weight) in (ACL_FORMAT_FRACTAL_ND, ACL_FORMAT_FRACTAL_NZ)
-            and isinstance(scale, torch.Tensor)
-            and tuple(scale.shape) in ((self.layer.output_size,), (1, self.layer.output_size))
-            and scale.dtype in (torch.float32, torch.bfloat16, torch.float16)
-        )
-
-    def _run_fused(self, input_: torch.Tensor | PreparedLinearInput) -> torch.Tensor:
-        assert self.quant_method is not None
-        if isinstance(input_, PreparedLinearInput):
-            prepared = input_
-        else:
-            prepared = self.quant_method.quant_method.prepare_input_for_overlap(self.layer, input_)
-        assert prepared is not None and prepared.scale is not None
-        quantized = prepared.quantized
-        token_scale = prepared.scale.reshape(-1, 1)
-        padding = (-quantized.shape[0]) % self.tp_size
-        if padding:
-            quantized = F.pad(quantized, (0, 0, 0, padding))
-            token_scale = F.pad(token_scale, (0, 0, 0, padding), value=1.0)
-        logger.info_once("Layer W8A8 MMRS fused path active for %s", self.prefix)
-        return DeviceOperator.npu_mm_reduce_scatter_base(
-            quantized.contiguous(),
-            self.layer.weight,
-            self.hcom,
-            self.tp_size,
-            reduce_op="sum",
-            x1_scale=token_scale.contiguous(),
-            # Read the current scale rather than a cached FP32 copy, so weight
-            # reloads and in-place updates are visible on the next forward.
-            x2_scale=self.layer.weight_scale.float().reshape(1, -1).contiguous(),
-            output_dtype=prepared.output_dtype,
-            comm_mode="aiv",
         )
