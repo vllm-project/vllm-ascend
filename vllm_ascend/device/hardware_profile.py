@@ -305,6 +305,14 @@ class WeightLayoutPolicy(Enum):
     FORCE_NZ = auto()
 
 
+class GDNRecoverSSMTileLangFamily(Enum):
+    """TileLang kernel family for optional GDN RecoverSSM execution."""
+
+    NONE = auto()
+    A3 = auto()
+    A5 = auto()
+
+
 @dataclass(frozen=True, slots=True)
 class HardwareProfile:
     """Immutable semantic contracts registered for one SoC family.
@@ -347,6 +355,8 @@ class HardwareProfile:
     # First row count where the integrated Qwen4Exp HC gate-mix wrapper is
     # faster than the one-row kernel on this hardware family.
     qwen4exp_hc_gate_mix_row_block_min_rows: int = 2048
+    # TileLang GDN RecoverSSM kernel family (A3 AscendC vs A5 SIMT/Cube).
+    gdn_recoverssm_tilelang_family: GDNRecoverSSMTileLangFamily = GDNRecoverSSMTileLangFamily.NONE
 
     def supports(self, capability: HardwareCapability) -> bool:
         """Return whether the exact documented ``capability`` contract is available."""
@@ -455,6 +465,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
         ),
         AscendDeviceType.A3: HardwareProfile(
             _device_type=AscendDeviceType.A3,
+            gdn_recoverssm_tilelang_family=GDNRecoverSSMTileLangFamily.A3,
             flash_attn_npu_3_models=frozenset({FlashAttentionNpu3Model.MINIMAX, FlashAttentionNpu3Model.QWEN}),
             attention_backend_family=AttentionBackendFamily.STANDARD,
             cpu_binding_mode=CPUBindingMode.GLOBAL_SLICE,
@@ -500,6 +511,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
         ),
         AscendDeviceType.A5: HardwareProfile(
             _device_type=AscendDeviceType.A5,
+            gdn_recoverssm_tilelang_family=GDNRecoverSSMTileLangFamily.A5,
             # A5 uses CANN flash_attn by default. Step5 temporarily uses the
             # ecosystem FA3 operator because CANN flash_attn does not support it.
             # TODO: Route Step5 back to CANN flash_attn and remove this exception

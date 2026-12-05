@@ -24,6 +24,7 @@ from vllm_ascend.attention.recoverssm_metadata import (
     recoverssm_spec_rows,
 )
 from vllm_ascend.models.glm5next.recoverssm_metadata import AscendKDARecoverSSMMetadataBuilder
+from vllm_ascend.models.qwen_gdn_recoverssm_backend import initialize_gdn_recoverssm_layers
 
 
 # TODO: Once the pinned vLLM revision includes #61309, might replace this class
@@ -214,10 +215,13 @@ class AscendGDNRecoverSSMMetadataBuilder(AscendGDNAttentionMetadataBuilder):
     def _get_context(self):
         if self._context is None:
             layers = self.vllm_config.compilation_config.static_forward_context
+            gdn_layers = [layers[name] for name in self.layer_names]
+            initialize_gdn_recoverssm_layers(gdn_layers, self.vllm_config)
             self._context = GDNRecoverSSMCommitContext.create(
-                [layers[name] for name in self.layer_names],
+                gdn_layers,
                 spec_query_len=self.num_spec + 1,
                 max_num_reqs=self.vllm_config.scheduler_config.max_num_seqs,
+                bind_commit=getattr(gdn_layers[0], "_gdn_recoverssm_bind_commit", None),
             )
         return self._context
 

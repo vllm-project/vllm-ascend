@@ -178,4 +178,33 @@ def test_context_factory_uses_gdn_pages_without_global_kda_patch(monkeypatch):
     monkeypatch.setattr(metadata_module.GDNRecoverSSMCommitContext, "create", create)
     assert builder._get_context() is create.return_value
     assert builder._get_context() is create.return_value
-    create.assert_called_once_with(layers, spec_query_len=5, max_num_reqs=12)
+    create.assert_called_once_with(layers, spec_query_len=5, max_num_reqs=12, bind_commit=None)
+
+
+def test_context_factory_initializes_recoverssm_backend_once(monkeypatch):
+    builder = AscendGDNRecoverSSMMetadataBuilder.__new__(AscendGDNRecoverSSMMetadataBuilder)
+    builder._context = None
+    builder.layer_names = ["gdn.1", "gdn.2"]
+    builder.num_spec = 3
+    layers = [SimpleNamespace(use_gdn_recoverssm=True), SimpleNamespace(use_gdn_recoverssm=True)]
+    builder.vllm_config = SimpleNamespace(
+        compilation_config=SimpleNamespace(static_forward_context=dict(zip(builder.layer_names, layers))),
+        scheduler_config=SimpleNamespace(max_num_seqs=8),
+    )
+    verify_fn = Mock()
+    bind_commit_fn = Mock()
+
+    def fake_init_layers(gdn_layers, vllm_config):
+        for layer in gdn_layers:
+            layer._gdn_recoverssm_verify = verify_fn
+            layer._gdn_recoverssm_bind_commit = bind_commit_fn
+
+    init_layers = Mock(side_effect=fake_init_layers)
+    create = Mock(return_value=object())
+    monkeypatch.setattr(metadata_module, "initialize_gdn_recoverssm_layers", init_layers)
+    monkeypatch.setattr(metadata_module.GDNRecoverSSMCommitContext, "create", create)
+
+    assert builder._get_context() is create.return_value
+    init_layers.assert_called_once_with(layers, builder.vllm_config)
+    create.assert_called_once_with(layers, spec_query_len=4, max_num_reqs=8, bind_commit=bind_commit_fn)
+    assert all(layer._gdn_recoverssm_verify is verify_fn for layer in layers)
