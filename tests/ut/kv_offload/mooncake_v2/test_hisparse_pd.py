@@ -412,6 +412,13 @@ def test_pull_rejects_decode_pcp():
         thread._append_spec_transfer_addresses(0, 0, 0, 1, 2, 1, {}, remote, [], [], [])
 
 
+def test_pull_rejects_decode_dcp_from_dcp_producer():
+    thread, remote = pull_layout()
+    thread.dcp_size = 2
+    with pytest.raises(ValueError, match="HiSparse Pull from a DCP producer requires D DCP=1"):
+        thread._append_spec_transfer_addresses(0, 0, 0, 1, 2, 2, {}, remote, [], [], [])
+
+
 def test_pull_registers_producer_sources_and_consumer_destinations():
     worker = _HiSparsePDWorker.__new__(_HiSparsePDWorker)
     worker.kv_transfer_config = NS(is_kv_producer=False)

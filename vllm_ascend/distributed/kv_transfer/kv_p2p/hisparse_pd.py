@@ -12,6 +12,7 @@ from typing import Any
 import numpy as np
 import numpy.typing as npt
 import torch
+from typing_extensions import override
 from vllm.config import ModelConfig, VllmConfig
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 
@@ -44,19 +45,20 @@ WriteAddresses = tuple[list[int], list[int], list[int]]
 
 
 class _HiSparsePullThread(MooncakePullRecvingThread):
+    @override
     def _append_spec_transfer_addresses(
         self,
-        spec_index,
-        remote_pcp_rank,
-        remote_tp_rank,
-        remote_pcp_size,
-        remote_tp_size,
-        remote_dcp_size,
-        transfer_entries_by_layer,
-        remote_metadata: "MooncakePPTransferMetadata",
-        src_list,
-        dst_list,
-        length_list,
+        spec_index: int,
+        remote_pcp_rank: int,
+        remote_tp_rank: int,
+        remote_pcp_size: int,
+        remote_tp_size: int,
+        remote_dcp_size: int,
+        transfer_entries_by_layer: dict[tuple[int, int], list[tuple[str, list[int], list[int]]]],
+        remote_metadata: MooncakePPTransferMetadata,
+        src_list: list[npt.NDArray[np.uint64]],
+        dst_list: list[npt.NDArray[np.uint64]],
+        length_list: list[npt.NDArray[np.uint64]],
     ) -> Callable[[], None] | None:
         if self.pcp_size != 1:
             raise ValueError("HiSparse Pull requires D PCP=1")
