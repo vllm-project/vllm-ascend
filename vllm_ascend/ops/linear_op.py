@@ -40,14 +40,10 @@ from functools import lru_cache
 import regex as re
 import torch
 import torch.distributed as dist
-import torch_npu
 from torch.nn.parameter import Parameter
 from vllm.distributed import split_tensor_along_last_dim
 from vllm.distributed.parallel_state import get_tp_group
-from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import logger
-from vllm.model_executor.layers.linear import UnquantizedLinearMethod
-from vllm.models.common.ops.sequence_parallel import sp_reduce_scatter
 
 from vllm_ascend.distributed.parallel_state import (
     get_mlp_tp_group,
@@ -171,113 +167,6 @@ class CustomReplicatedOp(CustomLinearOp):
         return output, output_bias
 
 
-class KimiOProjMMReduceScatterOp(CustomRowParallelOp):
-    """Return the token shard of Kimi's BF16 TP output projection."""
-
-    SUPPORTED_TP_SIZES = (2, 4, 8, 16, 32, 64)
-    MIN_K = 256
-    MAX_K = 65535
-    MAX_COMM_BYTES = 16 * 256 * 1024 * 1024
-
-    @staticmethod
-    def unsupported_reason(layer) -> str | None:
-        if layer.custom_op is not None:
-            return "Kimi O-projection MM ReduceScatter requires the original TP group."
-        if not isinstance(layer.quant_method, UnquantizedLinearMethod) or layer.weight.dtype != torch.bfloat16:
-            return "Kimi O-projection MM ReduceScatter requires unquantized BF16 O-projection weights."
-        if layer.bias is not None:
-            return "Kimi O-projection MM ReduceScatter requires bias-free O projections."
-        if not callable(getattr(torch_npu, "npu_quant_mm_reduce_scatter", None)):
-            return "Kimi O-projection MM ReduceScatter requires the torch_npu V2 interface."
-        if get_tp_group().world_size not in KimiOProjMMReduceScatterOp.SUPPORTED_TP_SIZES:
-            return "Kimi O-projection MM ReduceScatter requires TP size 2, 4, 8, 16, 32, or 64."
-        weight = layer.weight
-        if weight.ndim != 2 or weight.shape[0] == 0:
-            return "Kimi O-projection MM ReduceScatter requires nonempty 2D weights."
-        if not KimiOProjMMReduceScatterOp.MIN_K <= weight.shape[1] < KimiOProjMMReduceScatterOp.MAX_K:
-            return "Kimi O-projection MM ReduceScatter requires local K in [256, 65535)."
-        return None
-
-    def __init__(self, layer):
-        super().__init__(layer)
-        if reason := self.unsupported_reason(layer):
-            raise ValueError(reason)
-        self.update_attrs()
-        device_group = self.comm_group.device_group
-        backend = device_group._get_backend(torch.device("npu"))
-        self.hcom = backend.get_hccl_comm_name(self.tp_rank)
-        self.world_size = self.tp_size
-
-    def apply_impl(self, input_: torch.Tensor) -> tuple[torch.Tensor, None]:
-        assert self.quant_method is not None
-        input_parallel = self.get_input_parallel(input_)
-        weight = self.layer.weight
-        # Branch only on TP-consistent tensor metadata, before any collective.
-        # The decoder skips its RS and MLA already owns a sharded output buffer,
-        # so the unfused path must return the same token shard as fusion.
-        if not self._can_fuse(input_parallel, weight):
-            output = self.quant_method.apply(self.layer, input_parallel, None)
-            return sp_reduce_scatter(output), None
-        input_parallel = input_parallel.contiguous()
-        # sp_reduce_scatter pads the GEMM result. With bias-free O projections,
-        # padding the input before the fused GEMM gives the same zero rows.
-        sp_pad = (-input_parallel.shape[0]) % self.world_size
-        if sp_pad:
-            input_parallel = torch.nn.functional.pad(input_parallel, (0, 0, 0, sp_pad))
-        # The V2 interface supports BF16 inference without quantization scales.
-        # Keep TP communication on AI CPU, independently of the MoE EP engine.
-        output, _ = torch_npu.npu_quant_mm_reduce_scatter(
-            input_parallel,
-            self.layer.weight.t(),
-            self.hcom,
-            self.world_size,
-            reduce_op="sum",
-            comm_mode="ai_cpu",
-        )
-        return output, None
-
-    def apply_into(self, input_: torch.Tensor, output: torch.Tensor) -> torch.Tensor:
-        """Write the ordinary decode projection directly into its TP shard."""
-        assert self.quant_method is not None
-        input_parallel = self.get_input_parallel(input_)
-        parallel_output = self.quant_method.apply(self.layer, input_parallel, None)
-        dist.reduce_scatter_tensor(output, parallel_output, group=self.comm_group.device_group)
-        return output
-
-    def _can_fuse(self, input_parallel: torch.Tensor, weight: torch.Tensor) -> bool:
-        # Keep decode and mixed batches on the existing MM + RS path.
-        if is_forward_context_available():
-            attn_metadata = get_forward_context().attn_metadata
-            if isinstance(attn_metadata, dict):
-                attn_metadata = next(
-                    (
-                        meta
-                        for meta in attn_metadata.values()
-                        if hasattr(meta, "num_prefills") and hasattr(meta, "num_decodes")
-                    ),
-                    None,
-                )
-            if (
-                attn_metadata is None
-                or getattr(attn_metadata, "num_prefills", 0) == 0
-                or getattr(attn_metadata, "num_decodes", 0) != 0
-            ):
-                return False
-        if input_parallel.ndim != 2 or weight.ndim != 2:
-            return False
-        if input_parallel.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16:
-            return False
-        if not self.MIN_K <= input_parallel.shape[1] < self.MAX_K or input_parallel.shape[1] != weight.shape[1]:
-            return False
-        if not (weight.is_contiguous() or weight.t().is_contiguous()):
-            return False
-        num_tokens, _ = input_parallel.shape
-        if num_tokens == 0 or weight.shape[0] == 0:
-            return False
-        padded_tokens = num_tokens + (-num_tokens) % self.world_size
-        return padded_tokens * weight.shape[0] * weight.element_size() < self.MAX_COMM_BYTES
-
-
 class SharedExpertColumnParallelOp(CustomColumnParallelOp):
     """Shard shared weights; the shared runner owns activation collectives."""
 
@@ -380,8 +269,7 @@ class DSV4OProjRowParallelOp(CustomRowParallelOp):
 
 
 class OProjRowParallelOp(CustomRowParallelOp):
-    def __init__(self, layer):
-        super().__init__(layer)
+    requires_input_exchange = True
 
     @property
     def comm_group(self):
@@ -391,6 +279,16 @@ class OProjRowParallelOp(CustomRowParallelOp):
         self,
         input_: torch.Tensor,
     ) -> torch.Tensor | tuple[torch.Tensor, Parameter | None]:
+        input_parallel = self._exchange_input(input_)
+        # Only fuse bias add for rank 0 to avoid duplicate bias addition in TP>1
+        bias_ = None if (self.tp_rank > 0 or self.skip_bias_add) else self.bias
+        output = self._project_and_reduce(input_parallel, bias_).view(input_.shape[0], self.layer.output_size)
+
+        # Handle bias return based on configuration
+        output_bias = self.bias if self.skip_bias_add else None
+        return output, output_bias
+
+    def _exchange_input(self, input_: torch.Tensor) -> torch.Tensor:
         input_parallel = self.get_input_parallel(input_)
 
         # Prepare tensors for all-to-all communication
@@ -407,20 +305,13 @@ class OProjRowParallelOp(CustomRowParallelOp):
 
         # Perform all-to-all communication
         dist.all_to_all_single(recv_buf, send_buf, group=self.comm_group.device_group)
-        input_parallel = recv_buf.view(total_batch_size, chunk_size)
+        return recv_buf.view(total_batch_size, chunk_size)
 
-        # Only fuse bias add for rank 0 to avoid duplicate bias addition in TP>1
-        bias_ = None if (self.tp_rank > 0 or self.skip_bias_add) else self.bias
+    def _project_and_reduce(self, input_parallel, bias, output=None):
         assert self.quant_method is not None
-        output_parallel = self.quant_method.apply(self.layer, input_parallel, bias=bias_)
-
-        # otp-specific: Combine partial results across devices
-        output = self.comm_group.reduce_scatter(output_parallel, dim=0)
-        output = output.view(input_.shape[0], self.layer.output_size)
-
-        # Handle bias return based on configuration
-        output_bias = self.bias if self.skip_bias_add else None
-        return output, output_bias
+        partial = self.quant_method.apply(self.layer, input_parallel, bias=bias)
+        result = self.comm_group.reduce_scatter(partial, dim=0)
+        return result if output is None else output.copy_(result[: output.shape[0]])
 
     def update_attrs(self):
         super().update_attrs()
