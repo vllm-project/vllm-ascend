@@ -94,7 +94,7 @@ def test_recapture_rebuilds_original_plan_before_replay(recovery, mode):
     descriptors = [DESC(mode, n, 1, 0, 1) for n in (8, 2)]
     graph._capture_descs = {mode: descriptors}
     old_graphs = dict(graph.graphs)
-    ns["recover_acl_graphs"](worker, "round", hbm_detected=True)
+    ns["recover_acl_graphs"](worker, "round")
     assert events.index("release_graphs") < events.index("mc2") < events.index("pool") < events.index("capture")
     assert graph._capture_descs == {mode: descriptors}
     assert all(obj is not old_graphs.get(key) for key, obj in graph.graphs.items())
@@ -106,47 +106,77 @@ def test_eager_fallback_cannot_pass_decode_replay_validation(recovery):
     ns, worker, _ = recovery
     worker.model_runner._dummy_run.side_effect = None
     with pytest.raises(RuntimeError, match="did not replay"):
-        ns["recover_acl_graphs"](worker, "round", hbm_detected=True)
+        ns["recover_acl_graphs"](worker, "round")
     assert ns["set_cudagraph_capturing_enabled"].call_args.args == (False,)
 
 
-@pytest.mark.parametrize("hbm_detected", [False, True])
-def test_failed_recovery_keeps_worker_quarantined(hbm_detected):
+@pytest.fixture
+def retry_worker():
+    events = []
     ns = load_definitions(
         "vllm_ascend/worker/sentinel/npu_worker_sentinel.py",
         ["WorkerSentinel"],
-        GPUWorkerSentinel=type("Base", (), {"retry": Mock()}),
+        GPUWorkerSentinel=type("Base", (), {"retry": Mock(side_effect=lambda *_: events.append("groups"))}),
         logger=Mock(),
-        recover_acl_graphs=Mock(side_effect=RuntimeError("capture failed")),
+        recover_acl_graphs=Mock(side_effect=lambda *_: events.append("graphs")),
     )
-    cls = ns["WorkerSentinel"]
-    sentinel = cls.__new__(cls)
+    sentinel = ns["WorkerSentinel"].__new__(ns["WorkerSentinel"])
     sentinel.worker = NS(rank=0)
-    sentinel._retry_hbm_detected = hbm_detected
-    sentinel.worker_faulted = sentinel._graph_recovery_pending = True
-    sentinel._prepare_retry = Mock()
-    sentinel._restart_device = Mock()
-    sentinel._restore_kv_connector_after_retry = Mock()
-    with pytest.raises(RuntimeError, match="capture failed"):
+    sentinel._recovery_in_progress = sentinel.prefix_reset_required = False
+    sentinel.worker_faulted = True
+    sentinel._prepare_retry = Mock(side_effect=lambda _: events.append("prepare") or True)
+    sentinel._restart_device = Mock(side_effect=lambda: events.append("restart"))
+    sentinel.reset_device = Mock(side_effect=lambda: events.append("reset"))
+    sentinel._restore_kv_connector_after_retry = Mock(side_effect=lambda: events.append("transfers"))
+    sentinel._release_fault_state = Mock(side_effect=lambda: events.append("release_fault"))
+    return sentinel, ns, events
+
+
+@pytest.mark.parametrize("mode", ["hbm", "normal", "scale_down"])
+def test_recovery_stage_order(retry_worker, mode):
+    sentinel, ns, events = retry_worker
+
+    def prepare(_):
+        events.append("prepare")
+        sentinel.prefix_reset_required = mode == "hbm"
+        return mode == "hbm"
+
+    sentinel._prepare_retry.side_effect = prepare
+    sentinel.retry(NS(instruction="scale_down" if mode == "scale_down" else "retry", request_id="round"))
+    assert events == (
+        ["reset", "groups", "release_fault"]
+        if mode == "scale_down"
+        else ["prepare", "restart", "groups", "transfers"] + (["graphs"] if mode == "hbm" else []) + ["release_fault"]
+    )
+    assert not sentinel.worker_faulted and not sentinel._recovery_in_progress
+    assert sentinel.prefix_reset_required == (mode == "hbm")
+
+
+@pytest.mark.parametrize("stage", ["prepare", "restart", "groups", "transfers", "graphs", "release_fault"])
+def test_failed_recovery_blocks_retry_and_scale_down(retry_worker, stage):
+    sentinel, ns, events = retry_worker
+    method = {
+        "prepare": sentinel._prepare_retry,
+        "restart": sentinel._restart_device,
+        "transfers": sentinel._restore_kv_connector_after_retry,
+        "graphs": ns["recover_acl_graphs"],
+        "groups": ns["GPUWorkerSentinel"].retry,
+        "release_fault": sentinel._release_fault_state,
+    }[stage]
+    method.side_effect = RuntimeError("recovery failed")
+    with pytest.raises(RuntimeError, match="recovery failed"):
         sentinel.retry(NS(instruction="retry", request_id="round"))
-    ns["recover_acl_graphs"].assert_called_once_with(sentinel.worker, "round", hbm_detected=hbm_detected)
-    assert sentinel.worker_faulted and sentinel._graph_recovery_pending
-    with pytest.raises(RuntimeError, match="engine restart required"):
-        sentinel.retry(NS(instruction="scale_down", request_id="next"))
+    assert sentinel.worker_faulted and sentinel._recovery_in_progress
+    assert sentinel._release_fault_state.call_count == int(stage == "release_fault")
+    before = events.copy()
+    for instruction in ("retry", "scale_down"):
+        with pytest.raises(RuntimeError, match="engine restart required"):
+            sentinel.retry(NS(instruction=instruction, request_id="next"))
+    assert events == before
 
 
-@pytest.mark.parametrize(
-    "decision,abort,policy,mode,expected",
-    [
-        (b"normal", False, "recompute", MODES.FULL, False),
-        (b"normal", True, "recompute", MODES.FULL, False),
-        (b"normal", False, "abort", MODES.FULL, False),
-        (b"normal", False, "recompute", MODES.NONE, False),
-        (b"kv", True, "abort", MODES.NONE, True),
-        (b"kv", True, "recompute", MODES.PIECEWISE, True),
-    ],
-)
-def test_retry_selects_graph_recovery(decision, abort, policy, mode, expected):
+@pytest.mark.parametrize("decision", [b"normal", b"kv"])
+def test_retry_selects_graph_recovery(decision):
     ns = load_definitions(
         "vllm_ascend/worker/sentinel/npu_worker_sentinel.py",
         ["WorkerSentinel"],
@@ -161,18 +191,16 @@ def test_retry_selects_graph_recovery(decision, abort, policy, mode, expected):
     sentinel = ns["WorkerSentinel"].__new__(ns["WorkerSentinel"])
     sentinel.worker = NS(
         rank=0,
-        model_runner=NS(compilation_config=NS(cudagraph_mode=mode)),
         parallel_config=NS(
             world_size=2,
-            fault_tolerance_config=NS(engine_recovery_timeout_sec=60, request_failure_policy=policy),
+            fault_tolerance_config=NS(engine_recovery_timeout_sec=60),
         ),
     )
-    sentinel._graph_recovery_pending = sentinel._non_kv_repair_attempted = False
     sentinel.prefix_reset_required = False
-    sentinel._recovery_connector_workers = Mock(return_value=[])
+    sentinel._release_kv_transfer_resources = Mock()
     sentinel._stop_device = Mock()
     sentinel._classify_uce = Mock(return_value=decision == b"kv")
-    sentinel._prepare_retry(
+    hbm_detected = sentinel._prepare_retry(
         NS(
             request_id="round",
             params=dict(
@@ -181,39 +209,23 @@ def test_retry_selects_graph_recovery(decision, abort, policy, mode, expected):
                 dp_group_size=2,
                 dp_master_ip="127.0.0.1",
                 recovery_store_port=1234,
-                abort=abort,
+                abort=True,
             ),
         )
     )
-    assert sentinel._graph_recovery_pending is expected
-    assert sentinel._retry_hbm_detected is (decision == b"kv")
+    assert hbm_detected is (decision == b"kv")
+    assert sentinel.prefix_reset_required is (decision == b"kv")
 
 
-@pytest.mark.parametrize("mode", [MODES.NONE, MODES.FULL, MODES.PIECEWISE])
-def test_non_hbm_retry_preserves_graphs_and_mc2(recovery, mode):
-    ns, worker, events = recovery
-    runner = worker.model_runner
-    runner.compilation_config.cudagraph_mode = mode
-    old_graphs = dict(runner.cudagraph_manager.graphs)
-    ns["recover_acl_graphs"](worker, "round", hbm_detected=False)
-    assert events == []
-    ns["_rebuild_mc2_after_recovery"].assert_not_called()
-    assert runner.cudagraph_manager.graphs == old_graphs
-    runner.cudagraph_manager.release_graphs.assert_not_called()
-    runner.capture_model.assert_not_called()
-    runner._dummy_run.assert_not_called()
-
-
-@pytest.mark.parametrize("hbm_detected", [False, True])
-def test_eager_retry_only_rebuilds_mc2(recovery, hbm_detected):
+def test_eager_hbm_retry_rebuilds_mc2(recovery):
     ns, worker, events = recovery
     worker.model_runner.compilation_config.cudagraph_mode = MODES.NONE
-    ns["recover_acl_graphs"](worker, "round", hbm_detected=hbm_detected)
-    assert events == (["mc2"] if hbm_detected else [])
+    ns["recover_acl_graphs"](worker, "round")
+    assert events == ["mc2"]
 
 
 def test_mc2_failure_propagates(recovery):
     ns, worker, _ = recovery
     ns["_rebuild_mc2_after_recovery"].side_effect = RuntimeError("MC2 restore failed")
     with pytest.raises(RuntimeError, match="MC2 restore failed"):
-        ns["recover_acl_graphs"](worker, "round", hbm_detected=True)
+        ns["recover_acl_graphs"](worker, "round")

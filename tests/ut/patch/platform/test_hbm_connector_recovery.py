@@ -58,13 +58,22 @@ def test_pool_close_releases_shared_engine_and_rebinds():
     prepare = load_method(POOL, "BaseKVPoolWorker", "release_transfer_resources")
     finish = load_method(POOL, "BaseKVPoolWorker", "restore_transfer_resources")
     restore = load_method(SENTINEL, "WorkerSentinel", "_restore_kv_connector_after_retry")
+    release = load_method(SENTINEL, "WorkerSentinel", "_release_kv_transfer_resources")
     prepare.__globals__["time"] = time
     events = []
     old_engine, new_engine = object(), object()
     store = NS(engine=old_engine, close=lambda: events.append("close_store"))
     backend = NS(store=store, local_seg="old:123", _store_initialized=True, _store_init_lock=threading.Lock())
     backend.close = lambda: close(backend)
-    engine_manager = NS(transfer_engine=None)
+    engine_manager = NS(transfer_engine=old_engine)
+
+    def release_engine():
+        assert backend.store is None
+        events.append("release_engine")
+        engine_manager.transfer_engine = None
+        return [(100, 20)]
+
+    engine_manager.release_engine_and_registrations = release_engine
 
     def create_engine(*args, **kwargs):
         events.append("create_engine")
@@ -83,19 +92,26 @@ def test_pool_close_releases_shared_engine_and_rebinds():
     backend.register_buffer = lambda buffers: events.append("pool_buffers")
     pool._start_kv_transfer_threads = lambda: events.append("pool_threads")
     pool.restore_transfer_resources = lambda: finish(pool)
-    pd = NS(side_channel_host="host", restore_transfer_resources=lambda: events.append("bind_pd"))
-    prepare(pool, 1)
-    assert backend.store is None
+    pool.release_transfer_resources = lambda timeout: prepare(pool, timeout)
+    pd = NS(
+        side_channel_host="host",
+        release_transfer_resources=lambda timeout: events.append("release_pd"),
+        restore_transfer_resources=lambda: events.append("bind_pd"),
+    )
+    release.__globals__["global_te"] = engine_manager
     restore.__globals__.update(global_te=engine_manager, get_ip=lambda: "host")
     sentinel = NS(
-        _recovery_regions=[(100, 20)],
-        _recovery_connectors=[pool, pd],
+        _recovery_connector_workers=lambda: [pool, pd],
         worker=NS(model_runner=NS()),
     )
+    release(sentinel, 1)
+    assert sentinel._recovery_regions == [(100, 20)]
     restore(sentinel)
     assert backend.store.engine is new_engine
     assert events == [
         "close_store",
+        "release_pd",
+        "release_engine",
         "create_engine",
         "register",
         "bind_pd",

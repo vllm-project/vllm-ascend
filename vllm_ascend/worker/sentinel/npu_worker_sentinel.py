@@ -178,9 +178,10 @@ class WorkerSentinel(GPUWorkerSentinel):
         self.worker_faulted = False
         self._fault_lock = threading.Lock()
         self._unrecoverable_uce = None
-        self._non_kv_repair_attempted = False
-        self._graph_recovery_pending = False
-        self._retry_hbm_detected = False
+        # Remains set on any recovery failure, including connector or graph failure.
+        self._recovery_in_progress = False
+        self._recovery_connectors = []
+        self._recovery_regions = []
         self.prefix_reset_required = False
         self._fault_keepalive: list[object] = []
         self._completed_async_outputs: list[object] = []
@@ -237,11 +238,37 @@ class WorkerSentinel(GPUWorkerSentinel):
         # Pool clients must release their shared engine before the PD owner.
         return sorted(workers, key=lambda worker: not hasattr(worker, "m_store"))
 
-    def _prepare_retry(self, ft_request: FaultToleranceRequest) -> None:
+    def retry(self, ft_request: FaultToleranceRequest):
+        """Coordinate device, worker and transfer recovery before leaving quarantine."""
+        if self._recovery_in_progress or self.prefix_reset_required:
+            raise RuntimeError("Previous recovery incomplete; engine restart required")
+        self._recovery_in_progress = self.worker_faulted = True
+        logger.info(
+            "[FT] Worker recovery received: request_id=%s instruction=%s rank=%s",
+            ft_request.request_id,
+            ft_request.instruction,
+            self.worker.rank,
+        )
+        # Upstream scale_down also calls retry with its original instruction.
+        is_retry = ft_request.instruction == "retry"
+        hbm_detected = False
+        if is_retry:
+            hbm_detected = self._prepare_retry(ft_request)
+            self._restart_device()
+        else:
+            self.reset_device()
+        super().retry(ft_request)
+        logger.info("[FT] Recovery groups rebuilt: request_id=%s rank=%s", ft_request.request_id, self.worker.rank)
+        if is_retry:
+            self._restore_after_retry(ft_request.request_id, hbm_detected)
+        self._complete_worker_recovery(ft_request.request_id)
+
+    def _prepare_retry(self, ft_request: FaultToleranceRequest) -> bool:
         """Stop device work and release transfers before inspecting UCE addresses.
 
         Classify before restart repairs the device, then agree across workers;
         EngineCore's later vote covers recovery completion and prefix reset.
+        Return the agreed HBM decision for post-restart recovery.
         """
         params = ft_request.params
         round_id = params["recovery_round"]
@@ -261,22 +288,9 @@ class WorkerSentinel(GPUWorkerSentinel):
         local_size = parallel.world_size
         rank_key = f"{dp_rank}/{self.worker.rank % local_size}"
         members = [f"{dp}/{rank}" for dp in range(dp_size) for rank in range(local_size)]
-        self.worker_faulted = True
         try:
-            if (
-                self._graph_recovery_pending
-                or self._non_kv_repair_attempted
-                or getattr(self, "_connector_recovery_started", False)
-            ):
-                raise RuntimeError("Previous HBM recovery failed; engine restart required")
-            self._connector_recovery_started = True
-            self._recovery_connectors = self._recovery_connector_workers()
             self._stop_device()
-            for connector in self._recovery_connectors:
-                connector.release_transfer_resources(timeout.total_seconds())
-            self._recovery_regions = []
-            if self._recovery_connectors and global_te.transfer_engine is not None:
-                self._recovery_regions = global_te.release_engine_and_registrations()
+            self._release_kv_transfer_resources(timeout.total_seconds())
             self.prefix_reset_required |= self._classify_uce()
             report = json.dumps((self.prefix_reset_required, bool(params.get("abort"))))
         except HbmUceNonKvFault as exc:
@@ -295,45 +309,20 @@ class WorkerSentinel(GPUWorkerSentinel):
                 decision in (b"normal", b"kv"),
             )
         if decision == b"non_kv":
-            self._non_kv_repair_attempted = True
             self._restart_device()
             raise HbmUceUnrecoverableFault("Non-KV UCE repair completed; engine restart required")
         if decision not in (b"normal", b"kv"):
             raise RuntimeError(f"HBM retry classification failed: {decision.decode()}")
-        self._retry_hbm_detected = decision == b"kv"
-        self._graph_recovery_pending = self._retry_hbm_detected
+        return decision == b"kv"
 
-    def retry(self, ft_request: FaultToleranceRequest):
-        """Restore worker state; rebuild MC2 and recapture graphs only for HBM retry."""
-        logger.info(
-            "[FT] Worker recovery received: request_id=%s instruction=%s rank=%s",
-            ft_request.request_id,
-            ft_request.instruction,
-            self.worker.rank,
-        )
-        # The upstream scale_down path also calls retry with its original instruction.
-        if ft_request.instruction == "retry":
-            self._prepare_retry(ft_request)
-            self._restart_device()
-            logger.info("[FT] Retry device restarted: request_id=%s rank=%s", ft_request.request_id, self.worker.rank)
-        else:
-            # scale_down must not resume a worker with partially rebuilt graphs.
-            if self._graph_recovery_pending or self.prefix_reset_required:
-                raise RuntimeError("Previous HBM recovery failed; engine restart required")
-            self.reset_device()
-        super().retry(ft_request)
-        logger.info("[FT] Recovery groups rebuilt: request_id=%s rank=%s", ft_request.request_id, self.worker.rank)
-        if ft_request.instruction == "retry":
-            self._restore_kv_connector_after_retry()
-            # The flag is agreed across DP/TP, unlike the local UCE status.
-            # Every participant must restore MC2 in the same collective order.
-            if self._graph_recovery_pending:
-                recover_acl_graphs(self.worker, ft_request.request_id, hbm_detected=self._retry_hbm_detected)
-                self._graph_recovery_pending = False
-        self._connector_recovery_started = False
-        self._release_fault_state()
-        self.worker_faulted = False
-        logger.info("[FT] Worker recovery complete: request_id=%s rank=%s", ft_request.request_id, self.worker.rank)
+    def _release_kv_transfer_resources(self, timeout: float) -> None:
+        """Release clients before their shared engine, retaining regions for registration."""
+        self._recovery_connectors = self._recovery_connector_workers()
+        for connector in self._recovery_connectors:
+            connector.release_transfer_resources(timeout)
+        self._recovery_regions = []
+        if self._recovery_connectors and global_te.transfer_engine is not None:
+            self._recovery_regions = global_te.release_engine_and_registrations()
 
     def _restore_kv_connector_after_retry(self) -> None:
         if self._recovery_regions:
@@ -354,6 +343,23 @@ class WorkerSentinel(GPUWorkerSentinel):
         runner_connector = getattr(self.worker.model_runner, "kv_connector", None)
         if hasattr(runner_connector, "set_disabled"):
             runner_connector.set_disabled(False)
+
+    def _restore_after_retry(self, request_id: str, hbm_detected: bool) -> None:
+        """Restore transfers before HBM graph capture can issue dummy forwards."""
+        self._restore_kv_connector_after_retry()
+        # All participants use the agreed decision to preserve MC2 collective order.
+        if hbm_detected:
+            recover_acl_graphs(self.worker, request_id)
+
+    def _complete_worker_recovery(self, request_id: str) -> None:
+        """Release fault ownership only after all recovery stages succeed."""
+        self._release_fault_state()
+        self._recovery_connectors = []
+        self._recovery_regions = []
+        self._recovery_in_progress = False
+        self.worker_faulted = False
+        # EngineCore still needs prefix_reset_required for its post-worker vote.
+        logger.info("[FT] Worker recovery complete: request_id=%s rank=%s", request_id, self.worker.rank)
 
     def _release_fault_state(self) -> None:
         """Only called after device recovery and worker state cleanup succeed."""
