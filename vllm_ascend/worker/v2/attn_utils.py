@@ -36,6 +36,7 @@ from vllm.config import (
     get_current_vllm_config,
     get_current_vllm_config_or_none,
     get_layers_from_vllm_config,
+    set_current_vllm_config,
 )
 from vllm.distributed import get_dcp_group, get_tensor_model_parallel_rank
 from vllm.logger import logger
@@ -60,7 +61,7 @@ from vllm.v1.worker.utils import AttentionGroup, customize_attention_spec, selec
 
 from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config
 from vllm_ascend.attention.attention_c8_mxfp import (
-    mxfp_cache_spec,
+    is_mxfp_cache_spec,
     mxfp_cache_views_for_spec,
 )
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
@@ -116,7 +117,6 @@ from vllm_ascend.utils import (
     calc_split_factor,
     enable_sfa,
     get_kv_cache_tensor_layers,
-    is_c8_mxfp_kv_quant,
     is_hidden_state_cache_spec,
     kv_cache_spec_uses_packed_sfa_main_cache,
     vllm_version_is,
@@ -131,7 +131,7 @@ if TYPE_CHECKING:
     from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 
 if not vllm_version_is("0.34.0"):
-    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
+    from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
     from vllm.v1.kv_cache_interface import KVCacheLayerConfig
     from vllm.v1.worker.utils import customize_layer_config
 
@@ -272,19 +272,13 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
             continue
         if isinstance(spec, AttentionSpec):
             # Match upstream customization, including kernel-block stride alignment.
-            if vllm_version_is("0.34.0"):
-                spec = customize_attention_spec(attn_module.get_attn_backend(), spec)
-            else:
-                config = customize_layer_config(attn_module.get_attn_backend(), configs[layer_name], layer_name)
-                configs[layer_name] = config
-                spec = config.spec
-        full_attention = (
-            type(spec) is FullAttentionSpec
-            if vllm_version_is("0.34.0")
-            else type(spec) is AttentionSpec and config.manager_cls is FullAttentionManager
-        )
-        if full_attention and is_c8_mxfp_kv_quant(vllm_config):
-            spec = mxfp_cache_spec(spec)
+            with set_current_vllm_config(vllm_config):
+                if vllm_version_is("0.34.0"):
+                    spec = customize_attention_spec(attn_module.get_attn_backend(), spec)
+                else:
+                    config = customize_layer_config(attn_module.get_attn_backend(), configs[layer_name], layer_name)
+                    configs[layer_name] = config
+                    spec = config.spec
         if not vllm_version_is("0.34.0"):
             spec = bridge_attention_layout(replace(configs[layer_name], spec=spec))
         kv_cache_spec[layer_name] = spec
@@ -1333,7 +1327,7 @@ def _allocate_kv_cache(
                 if type(layer_spec) is not FullAttentionSpec:
                     kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(layer_size, alignment, device)
                     continue
-                if is_c8_mxfp_kv_quant(vllm_config):
+                if is_mxfp_cache_spec(layer_spec):
                     # One packet-backed allocation holds K, V and both scales.
                     kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(layer_size, alignment, device)
                     continue
@@ -1657,7 +1651,9 @@ def _can_use_glm_unified_kv_cache(
     """Gate GLM's unified-pool path while legacy specialized modes remain active."""
     if _uses_specialized_kv_allocator(vllm_config, kv_cache_config, attn_groups):
         return False
-    if is_c8_mxfp_kv_quant(vllm_config) or enable_fa_quant(vllm_config):
+    if any(is_mxfp_cache_spec(spec) for spec in _get_layer_kv_cache_specs(kv_cache_config).values()) or enable_fa_quant(
+        vllm_config
+    ):
         return False
     strides = {name: d.block_stride for d in kv_cache_config.kv_cache_tensors for name in d.layers}
     return all(
@@ -1796,7 +1792,7 @@ def _reshape_kv_cache_v2(
 
             kv_cache_spec = layer_kv_cache_spec[layer_name]
 
-            if type(kv_cache_spec) is FullAttentionSpec and is_c8_mxfp_kv_quant(vllm_config):
+            if is_mxfp_cache_spec(kv_cache_spec):
                 raw_cache = kv_cache_raw_tensors[layer_name]
                 if not isinstance(raw_cache, torch.Tensor):
                     raise ValueError("C8_MXFP requires one combined raw allocation per layer.")

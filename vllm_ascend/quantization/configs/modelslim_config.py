@@ -634,6 +634,15 @@ class AscendModelSlimConfig(QuantizationConfig):
                 }
             )
         if self.enable_mxfp_c8_quant:
+            vllm_config = get_current_vllm_config_or_none()
+            skip_layers = getattr(getattr(vllm_config, "cache_config", None), "kv_cache_dtype_skip_layers", None) or ()
+            skip_layer_ids = sorted({str(layer_id) for layer_id in skip_layers if str(layer_id).isdigit()})
+            if skip_layer_ids:
+                skip_pattern = "|".join(skip_layer_ids)
+                # Skipped layers remain unquantized and do not register
+                # v_cache_scale; discard their checkpoint fa_v.scale before
+                # suffix_map renames remaining layers to .attn.v_cache_scale.
+                regex_map[re.compile(rf"(?:^|\.)layers\.(?:{skip_pattern})\..*\.fa_v\.scale$")] = None
             # MXFP C8 quantizes K dynamically, but V uses the static E8M0
             # per-channel scale stored in the ModelSlim checkpoint
             # (fa_v.scale, reusing FAKQuant's key for a different recipe).
@@ -937,7 +946,11 @@ class AscendModelSlimConfig(QuantizationConfig):
                 from ..methods.kv_cache.kv_c8 import AscendC8KVCacheAttentionMethod
 
                 scheme = AscendC8KVCacheAttentionMethod(self.quant_description, prefix)
-            elif self.enable_mxfp_c8_quant and self._is_full_attention_layer(layer):
+            elif (
+                self.enable_mxfp_c8_quant
+                and self._is_full_attention_layer(layer)
+                and getattr(layer, "kv_cache_dtype", None) != "auto"
+            ):
                 if self._has_mxfp_c8_recipe is False:
                     logger.warning_once(
                         "[quantization] --kv-cache-dtype mxfp8 is set but the checkpoint "
