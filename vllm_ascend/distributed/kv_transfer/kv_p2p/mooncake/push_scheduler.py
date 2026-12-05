@@ -220,16 +220,10 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
             )
         if req_id not in self._reqs_need_send_layerwise:
             return False, None
-        # Normal prefill output is returned only after the worker's send barrier.
-        # Transfer failures are reported to D through the worker's DONE status.
-        if normal_finish or req_id not in self._reqs_sent_to_worker:
-            if normal_finish and req_id in self._reqs_sent_to_worker:
-                # Retire worker bookkeeping on the next step; KV is already safe to free.
-                self._reqs_pending_send[req_id] = time.monotonic()
-            self._reqs_sent_to_worker.discard(req_id)
+        if req_id not in self._reqs_sent_to_worker:
             self._reqs_need_send_layerwise.pop(req_id)
             return False, None
-        # Includes cancellation: submitted WRITEs may still read P blocks.
+        # Pin dispatched source blocks until the workers report finished_sending.
         self._reqs_need_send[req_id] = time.monotonic()
         self._reqs_pending_send[req_id] = self._reqs_need_send[req_id]
         return True, None
@@ -246,8 +240,6 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
                 self._reqs_need_send_layerwise.pop(req_id)
                 self._reqs_pending_send.pop(req_id, None)
                 self._reqs_aborted.pop(req_id, None)
-        # Normal requests were already freed; only delayed cancellations need
-        # finished_sending forwarded to core.
         connector_output.finished_sending = finished_sending or None
 
     def set_xfer_handshake_metadata_from_workers(

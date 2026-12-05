@@ -950,8 +950,8 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
 
     def _process_sending_requests(
         self,
-        wait: bool = False,
         *,
+        finish_step: bool = False,
         layer_hook: bool = False,
         force: bool = False,
         wait_for_metadata: bool = False,
@@ -959,7 +959,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         """Collect WRITE results and submit ready layers; never send DONE here."""
         pending = []
         for batch, future in self._pending_sends:
-            if not wait and not future.done():
+            if not future.done():
                 pending.append((batch, future))
                 continue
             try:
@@ -991,16 +991,20 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         # A free engine flushes every ready layer accumulated while it was busy.
         # The last layer and the step boundary bypass this submission gate.
         request_ids = self._prefilling_request_ids if layer_hook else self._reqs_send_state
-        now = time.monotonic() if wait else 0
+        now = time.monotonic() if finish_step else 0
         for request_id in request_ids:
             state = self._reqs_send_state[request_id]
-            # Metadata/WRITE waits may have crossed the request's deadline.
-            if wait and state.error is None and now - state.start_time > envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT:
+            # Metadata discovery may have crossed the request's deadline.
+            if (
+                finish_step
+                and state.error is None
+                and now - state.start_time > envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT
+            ):
                 state.error = "Push transfer timed out"
             if state.error or state.metadata is None:
                 continue
             assert state.consumer_engine_id is not None
-            if not (wait or force) and state.consumer_engine_id in self._sending_futures:
+            if not (finish_step or force) and state.consumer_engine_id in self._sending_futures:
                 continue
             deferred_layers: set[str] = set()
             for rank, destination in state.destinations.items():
@@ -1205,8 +1209,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                         event.record()
                     state.available_layers[layer_name] = end, event
                     state.layers_to_send[layer_name] = None
-        # A late metadata query must not leave this step's KV unsent when core
-        # handles normal completion and immediately releases the source blocks.
+        # Resolve destination metadata so ready WRITEs can be submitted this step.
         wait_futures(
             {
                 dest.metadata_future
@@ -1216,15 +1219,10 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                 if dest.completion is None and dest.metadata_future is not None
             }
         )
-        self._process_sending_requests(wait=True)
-        # Drain tasks just submitted above before the next step can overwrite
-        # window/state pages or the scheduler can recycle any source blocks.
-        while self._pending_sends:
-            self._process_sending_requests(wait=True)
+        self._process_sending_requests(finish_step=True)
         self._send_completions()
-        # WRITEs no longer access source blocks; DONE/ACK only carries status.
-        # Keep notifications in the background and retire their bookkeeping in
-        # get_transfer_results() once every destination is terminal.
+        # DONE waits for outstanding WRITEs in the sending pool. The scheduler
+        # keeps the source blocks until finished_sending.
         self._prefilling_request_ids = ()
 
     def maybe_raise_thread_error(self) -> None:

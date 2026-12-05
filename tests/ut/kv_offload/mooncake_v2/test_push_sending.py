@@ -6,7 +6,7 @@ import ctypes
 import queue
 import threading
 import time
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -149,8 +149,16 @@ def drive(worker, predicate):
     pytest.fail("Push worker did not make progress")
 
 
+def wait_for_writes(worker):
+    while worker._pending_sends:
+        _, pending = wait([future for _, future in worker._pending_sends], timeout=3)
+        assert not pending
+        # The next step collects completed WRITEs and submits any deferred tail.
+        worker.wait_for_save()
+
+
 def wait_for_completions(worker):
-    """Join queued notifications before asserting their outcomes, without polling."""
+    wait_for_writes(worker)
     for state in worker._reqs_send_state.values():
         for destination in state.destinations.values():
             if destination.completion is not None:
@@ -313,6 +321,7 @@ def test_save_uses_registered_cache_name_only_for_rotating_layers(worker, monkey
     else:
         worker.engine.batch_transfer_sync_write.assert_not_called()
     worker.wait_for_save()
+    wait_for_writes(worker)
     worker.engine.batch_transfer_sync_write.assert_called_once()
     assert worker.engine.batch_transfer_sync_write.call_args.args[1:] == ([1032], [10320], [32])
 
@@ -497,7 +506,8 @@ def test_abort_before_dispatch_notifies_every_d_rank(worker, monkeypatch):
     assert all(call.args[0]["consumer_engine_id"] == "d" for call in worker._send_done.call_args_list)
 
 
-def test_abort_waits_for_submitted_write(worker):
+@pytest.mark.parametrize("aborted", [False, True])
+def test_wait_for_save_returns_before_write_but_release_waits(worker, aborted):
     entered, release = threading.Event(), threading.Event()
 
     def blocked_write(*args):
@@ -506,25 +516,26 @@ def test_abort_waits_for_submitted_write(worker):
         return 0
 
     worker.engine.batch_transfer_sync_write.side_effect = blocked_write
-    worker.start_load_kv(source_meta(0, 4))
+    worker.start_load_kv(source_meta(0, 4 if aborted else 8))
     worker.save_kv_layer("model.layers.0.attn")
     drive(worker, entered.is_set)
     meta = MooncakeConnectorMetadata()
-    meta.push_aborted_requests = {"p-request": target_params()}
-    worker.start_load_kv(meta)
+    if aborted:
+        meta.push_aborted_requests = {"p-request": target_params()}
+    else:
+        meta.requests_to_send = {"p-request": time.monotonic()}
     with ThreadPoolExecutor(max_workers=1) as executor:
-        future = executor.submit(worker.wait_for_save)
         try:
-            with pytest.raises(TimeoutError):
-                future.result(timeout=0.05)
+            executor.submit(worker.wait_for_save).result(timeout=1)
+            worker.start_load_kv(meta)
+            executor.submit(worker.wait_for_save).result(timeout=1)
             worker._send_done.assert_not_called()
             assert not worker.get_transfer_results().finished_sending
         finally:
             release.set()
-        future.result(timeout=3)
     wait_for_completions(worker)
     worker._send_done.assert_called_once()
-    assert worker._send_done.call_args.args[1] == "P request aborted"
+    assert worker._send_done.call_args.args[1] == ("P request aborted" if aborted else None)
     assert worker.get_transfer_results().finished_sending == {"p-request"}
 
 
@@ -957,10 +968,9 @@ def test_failed_layer_waits_for_other_submitted_writes_before_done(worker, monke
         try:
             assert entered.wait(3)
             worker._send_done.assert_not_called()
-            assert not future.done()
+            future.result(timeout=1)
         finally:
             release.set()
-        future.result(timeout=3)
     wait_for_completions(worker)
     worker._send_done.assert_called_once()
     assert worker._send_done.call_args.args[1] == "first layer failed"
@@ -1154,7 +1164,6 @@ def test_ack_wait_does_not_block_next_step(worker, monkeypatch, request_count, a
         try:
             assert entered.wait(3)
             future.result(timeout=1)
-            assert not worker._pending_sends
             assert not worker._prefilling_request_ids
             terminal = MooncakeConnectorMetadata()
             terminal.requests_to_send = {req_id: time.monotonic() for req_id in meta.push_send_requests}
@@ -1174,6 +1183,7 @@ def test_ack_wait_does_not_block_next_step(worker, monkeypatch, request_count, a
             )
             worker.start_load_kv(next_meta)
             executor.submit(worker.wait_for_save).result(timeout=1)
+            wait_for_writes(worker)
             assert worker.engine.batch_transfer_sync_write.call_count == 4
             assert not pending.done()
             assert not worker.get_transfer_results().finished_sending
