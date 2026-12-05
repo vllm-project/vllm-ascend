@@ -1445,3 +1445,24 @@
 #       to it and remove this guard. Verify preserved bytes and owner/follower
 #       initialization, including when dummy_weight_value is also set.
 #
+# ** 38. File: platform/patch_hisparse_restore.py**
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `vllm.v1.hisparse.coordinator.HiSparseCoordinator.finish_host_import`
+#      `vllm.v1.hisparse.coordinator.HiSparseCoordinator.complete_host_import`
+#      `vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector.`
+#      `HiSparseConnectorScheduler.update_connector_output`
+#    Why:
+#      v0.34.0 completes a cancelled HiSparse host import as if the request were
+#      still active. It plans a GPU restore into landing blocks that were never
+#      filled, so later copy indexing can address pages that do not exist.
+#    How:
+#      Port the #68729 restore flag: pass `restore=request_id in self.requests`
+#      from the scheduler, publish the host prefix after cancellation, advance
+#      `copies_recorded_blocks` instead of planning a restore, and keep the
+#      active-request path unchanged. v0.34.0 uses the single-page
+#      `_plan_page_transfer`, so only the upstream semantics are ported.
+#    Related PR:
+#      https://github.com/vllm-project/vllm/pull/68729
+#    Future Plan:
+#      Remove this patch when v0.34.0 is no longer supported. The verified-main
+#      pin already contains the upstream fix.
