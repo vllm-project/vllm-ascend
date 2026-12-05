@@ -41,10 +41,41 @@ class TestAscendW4A4MXFP4LinearMethod(TestBase):
 
     def test_rename_packed_weight_parameter(self):
         layer = nn.Module()
-        layer.weight_packed = nn.Parameter(torch.empty(2, 2), requires_grad=False)
+        orig_param = nn.Parameter(torch.empty(2, 2), requires_grad=False)
+        loader = object()
+        orig_param.weight_loader = loader
+        layer.weight_packed = orig_param
+
         _rename_packed_weight_parameter(layer, "weight")
-        self.assertTrue(hasattr(layer, "weight"))
-        self.assertFalse(hasattr(layer, "weight_packed"))
+
+        self.assertIs(layer.weight, orig_param)
+        self.assertIs(layer.weight_packed, orig_param)
+        self.assertIs(getattr(layer.weight, "weight_loader", None), loader)
+        self.assertFalse(layer.weight.requires_grad)
+        self.assertEqual(getattr(layer.weight, "runtime_name", None), "weight")
+
+        # Repeated helper calls on an already-aliased parameter remain idempotent.
+        _rename_packed_weight_parameter(layer, "weight")
+        self.assertIs(layer.weight, orig_param)
+        self.assertIs(layer.weight_packed, orig_param)
+
+    def test_process_weights_after_loading_compressed_tensors_preserves_parameter_identity(self):
+        layer = nn.Module()
+        orig_weight = nn.Parameter(torch.randint(0, 255, (128, 64), dtype=torch.uint8), requires_grad=False)
+        loader = object()
+        orig_weight.weight_loader = loader
+        layer.weight_packed = orig_weight
+        layer.weight_scale = nn.Parameter(torch.randint(0, 255, (128, 4), dtype=torch.uint8), requires_grad=False)
+
+        self.scheme.process_weights_after_loading(layer)
+
+        self.assertIs(layer.weight, orig_weight)
+        self.assertIs(layer.weight_packed, orig_weight)
+        self.assertIs(getattr(layer.weight, "weight_loader", None), loader)
+        self.assertFalse(layer.weight.requires_grad)
+        self.assertEqual(getattr(layer.weight, "runtime_name", None), "weight")
+        self.assertEqual(layer.weight.shape, (64, 128))
+        self.assertEqual(layer.weight_scale.shape[0], 2)
 
     def test_get_pergroup_param_based_on_group_size(self):
         group_sizes = [16, 32, 64]
@@ -243,6 +274,36 @@ class TestAscendW4A4MXFP4MoEMethod(TestBase):
             self.assertTrue(weight_view.is_contiguous())
             self.assertEqual(weight_view.shape[0], self.num_experts)
             self.assertEqual(weight_view.untyped_storage().data_ptr(), source.untyped_storage().data_ptr())
+
+    @patch("vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4.get_current_vllm_config")
+    @patch("vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4.use_cann_megamoe", return_value=False)
+    def test_process_weights_compressed_tensors_preserves_parameter_identity(self, mock_use_cann_megamoe, mock_vllm):
+        layer = nn.Module()
+        orig_w13 = nn.Parameter(torch.randint(0, 255, (8, 256, 64), dtype=torch.uint8), requires_grad=False)
+        orig_w2 = nn.Parameter(torch.randint(0, 255, (8, 128, 128), dtype=torch.uint8), requires_grad=False)
+        w13_loader = object()
+        w2_loader = object()
+        orig_w13.weight_loader = w13_loader
+        orig_w2.weight_loader = w2_loader
+        layer.w13_weight_packed = orig_w13
+        layer.w2_weight_packed = orig_w2
+        layer.w13_weight_scale = nn.Parameter(
+            torch.randint(0, 255, (8, 256, 4), dtype=torch.uint8), requires_grad=False
+        )
+        layer.w2_weight_scale = nn.Parameter(torch.randint(0, 255, (8, 128, 8), dtype=torch.uint8), requires_grad=False)
+
+        self.scheme.process_weights_after_loading(layer)
+
+        self.assertIs(layer.w13_weight, orig_w13)
+        self.assertIs(layer.w13_weight_packed, orig_w13)
+        self.assertIs(getattr(layer.w13_weight, "weight_loader", None), w13_loader)
+        self.assertEqual(getattr(layer.w13_weight, "runtime_name", None), "w13_weight")
+        self.assertIs(layer.w2_weight, orig_w2)
+        self.assertIs(layer.w2_weight_packed, orig_w2)
+        self.assertIs(getattr(layer.w2_weight, "weight_loader", None), w2_loader)
+        self.assertEqual(getattr(layer.w2_weight, "runtime_name", None), "w2_weight")
+        self.assertEqual(layer.w13_weight.shape, (8, 64, 256))
+        self.assertEqual(layer.w2_weight.shape, (8, 128, 128))
 
     @patch("vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4.get_current_vllm_config")
     @patch("vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4.use_cann_megamoe", return_value=False)

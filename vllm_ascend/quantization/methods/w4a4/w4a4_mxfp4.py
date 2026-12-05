@@ -22,6 +22,7 @@ import torch.nn.functional as F
 import torch_npu
 from vllm.config import get_current_vllm_config
 from vllm.model_executor.layers.linear import RowParallelLinear
+from vllm.model_executor.utils import move_parameter
 from vllm.utils.math_utils import cdiv
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
@@ -59,15 +60,7 @@ def _rename_packed_weight_parameter(layer: torch.nn.Module, weight_name: str) ->
     if not hasattr(layer, packed_weight_name):
         return
 
-    setattr(
-        layer,
-        weight_name,
-        torch.nn.Parameter(
-            getattr(layer, packed_weight_name).data,
-            requires_grad=False,
-        ),
-    )
-    delattr(layer, packed_weight_name)
+    move_parameter(layer, packed_weight_name, weight_name)
 
 
 @register_scheme("W4A4_MXFP4", "linear")
