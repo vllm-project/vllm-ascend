@@ -1,0 +1,7 @@
+pr: 24425
+entries:
+  - category: feature
+    text: >-
+      Automatically enable unified TileLang GDN RecoverSSM kernels on Ascend A3
+      (BF16) and A5 (BF16/FP32) when --use-replayssm and MTP3 are active, with
+      automatic Triton fallback and optional VLLM_ASCEND_GDN_RECOVERSSM_BACKEND override.

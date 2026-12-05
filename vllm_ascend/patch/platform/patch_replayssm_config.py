@@ -12,6 +12,7 @@ from vllm_ascend.models.kimi_k3.recoverssm_config import (
     use_request_indexed_kda_recoverssm,
     validate_request_indexed_kda_recoverssm,
 )
+from vllm_ascend.models.qwen4_exp.recoverssm_config import isolate_qwen4_exp_mtp_cache_config
 from vllm_ascend.models.qwen_gdn_recoverssm import is_gdn_model, validate_qwen_gdn_recoverssm
 
 _original_validate = VllmConfig.validate_mamba_cached_kernel
@@ -19,6 +20,7 @@ _original_validate = VllmConfig.validate_mamba_cached_kernel
 
 @wraps(_original_validate)
 def validate_mamba_cached_kernel(config):
+    isolate_qwen4_exp_mtp_cache_config(config)
     if config.cache_config.use_replayssm:
         if is_gdn_model(config):
             validate_qwen_gdn_recoverssm(config)

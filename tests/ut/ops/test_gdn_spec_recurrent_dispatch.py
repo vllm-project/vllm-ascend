@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -80,3 +80,64 @@ def test_spec_recurrent_dispatches_by_window_width(window: int, expect_upstream:
 
     assert ascendc_mock.called is not expect_upstream
     assert triton_mock.called is expect_upstream
+
+
+@pytest.mark.parametrize("strided", [False, True])
+def test_a3_verify_receives_contiguous_gate(strided: bool) -> None:
+    layer = _make_layer()
+    layer.use_gdn_recoverssm = True
+    layer._gdn_recoverssm_a3_next = True
+    layer.num_spec = 3
+    layer.norm = SimpleNamespace(
+        activation="sigmoid",
+        norm_before_gate=True,
+        group_size=None,
+        eps=1e-6,
+        weight=torch.ones(2),
+        forward_oot=Mock(),
+    )
+    layer.kv_cache = (*layer.kv_cache, torch.empty(1))
+    metadata = _make_mixed_metadata()
+    metadata.num_prefills = metadata.num_prefill_tokens = 0
+    metadata.num_decodes = metadata.num_decode_tokens = 0
+    metadata.num_actual_tokens = metadata.num_spec_decode_tokens = 4
+    metadata.num_spec_decodes = 1
+    metadata.spec_state_indices_tensor = torch.tensor([[1]], dtype=torch.int32)
+    metadata.spec_decode_metadata = GDNSpecDecodeMetadata(
+        spec_causal_conv1d=GDNSpecCausalConv1dMetadata(
+            query_start_loc=torch.tensor([0, 4], dtype=torch.int32),
+            cache_indices=torch.tensor([1], dtype=torch.int32),
+            num_accepted_tokens=torch.ones(1, dtype=torch.int32),
+        ),
+        actual_seq_lengths=torch.tensor([0, 4], dtype=torch.int32),
+    )
+    z = torch.arange(16, dtype=torch.bfloat16).view(4, 4)[:, 2:].view(4, 1, 2)
+    if not strided:
+        z = z.contiguous()
+    output = torch.zeros_like(z, memory_format=torch.contiguous_format)
+
+    def verify(*args, **kwargs):
+        gate = kwargs["z"]
+        torch.testing.assert_close(gate, z.unsqueeze(0))
+        assert gate.is_contiguous()
+        assert (gate.data_ptr() == z.data_ptr()) is not strided
+        kwargs["out"].copy_(gate)
+        return kwargs["out"]
+
+    layer._gdn_recoverssm_verify = Mock(side_effect=verify)
+    context = ForwardContext(
+        no_compile_layers={layer.prefix: layer}, attn_metadata={layer.prefix: metadata}, slot_mapping={}
+    )
+    with (
+        override_forward_context(context),
+        patch("vllm_ascend.attention.gdn.get_pcp_group", return_value=SimpleNamespace(world_size=1)),
+        patch("vllm_ascend.attention.gdn.causal_conv1d_update", side_effect=lambda x, *args, **kwargs: x.clone()),
+        patch("vllm_ascend.attention.gdn.wait_for_kv_layer_from_connector"),
+        patch("vllm_ascend.attention.gdn.maybe_save_kv_layer_to_connector"),
+    ):
+        AscendGatedDeltaNetAttention._forward_core(
+            layer, torch.zeros(4, 6), torch.zeros(4, 1), torch.zeros(4, 1), output, norm_z=z
+        )
+    layer._gdn_recoverssm_verify.assert_called_once()
+    layer.norm.forward_oot.assert_not_called()
+    torch.testing.assert_close(output, z)
