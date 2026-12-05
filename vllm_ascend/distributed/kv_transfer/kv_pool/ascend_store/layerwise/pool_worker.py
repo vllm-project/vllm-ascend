@@ -14,7 +14,6 @@ from vllm.distributed import (
     get_tp_group,
 )
 from vllm.logger import logger
-from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
@@ -61,6 +60,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata
     SharedBlockData,
     get_partial_block_index,
     masked_block_runs,
+    sliding_window_pages,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes import make_data_plane
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
@@ -132,6 +132,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self._snapshot_keys: dict[str, dict[int, dict[int, str]]] = {}
         self._snapshot_batch_id: str | None = None
         self._block_key_snapshots: dict[str, dict[int, dict[int, BlockKeySnapshot]]] = {}
+        self._offload_pending_pages: dict[tuple[str, int], tuple[int, dict[int, str]]] = {}
         super()._init_kv_transfer_config(vllm_config, extra_config, use_layerwise, kv_cache_config)
         self.block_key_hybrid = self.use_block_key_layerwise and self.use_hybrid
         self._dspark_draft_layer_names = set(getattr(kv_cache_config, "dspark_draft_layer_names", ()))
@@ -917,6 +918,10 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
     def _release_layerwise_requests_terminal(self, req_ids: set[str]) -> None:
         with self._load_session_lock:
             self._end_layerwise_load_keys(self._layerwise_session_tracker.release_terminal(req_ids))
+        for name in ("_offload_active_pages", "_offload_pending_pages"):
+            checkpoints = getattr(self, name, {})
+            for identity in [identity for identity in checkpoints if identity[0] in req_ids]:
+                del checkpoints[identity]
 
     def _release_failed_layerwise_get_attempts(self, request_ids_by_key: dict[str, set[str]]) -> None:
         with self._load_session_lock:
@@ -1142,13 +1147,12 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         for spec, groups, manager in self.cache_coordinator.attention_groups:
             if manager is not SlidingWindowManager:
                 continue
-            first = max(0, end - spec.num_retained_tokens) // spec.block_size
-            stop = cdiv(end, spec.block_size)
+            window = sliding_window_pages(end, spec.num_retained_tokens, spec.block_size)
             for group in groups:
                 if group not in self._reused_layers_by_group:
                     continue
                 ids = blocks[group]
-                pages.append((group, spec.block_size, ids, slice(first, stop)))
+                pages.append((group, spec.block_size, ids, window))
         return pages
 
     @staticmethod
@@ -1890,3 +1894,9 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             self._check_hybrid_load_errors()
         for event in save_finished_events[:num_local]:
             event.clear()
+        pending = getattr(self, "_offload_pending_pages", None)
+        if pending:
+            if not hasattr(self, "_offload_active_pages"):
+                self._offload_active_pages = {}
+            self._offload_active_pages.update(pending)
+            pending.clear()
