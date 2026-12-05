@@ -9,6 +9,7 @@ import torch
 from safetensors.torch import save_file
 from torch import nn
 from vllm.config import CUDAGraphMode
+from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 
 import vllm_ascend.attention.mla_v1 as mla_v1
 from vllm_ascend.attention.mla_v1 import AscendMLAImpl
@@ -23,6 +24,7 @@ from vllm_ascend.models.kimi_k3.kimi_k3_dspark import (
     AscendK3DSparkForCausalLM,
     AscendK3DSparkModel,
 )
+from vllm_ascend.ops.linear import AscendKNLinearMethod
 from vllm_ascend.quantization.methods.base import PreparedLinearInput
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
 
@@ -38,6 +40,62 @@ def test_kimi_kda_marks_only_mixed_qkv_for_gmm_layout(uses_mixed_projection):
         attention = kimi_k3.AscendKimiK3DeltaAttention(None, None)
 
     assert getattr(attention.in_proj_qkvgfab, "_single_group_gmm_nz", False) is uses_mixed_projection
+
+
+@pytest.mark.parametrize(
+    "hardware,nz_mode,local", [(True, 2, True), (True, 1, True), (True, 0, True), (False, 2, True), (True, 2, False)]
+)
+def test_kimi_local_tp_selects_matrix_qkv_and_kn_gates(monkeypatch, hardware, nz_mode, local):
+    def fake_init(attention, *args):
+        nn.Module.__init__(attention)
+        attention.uses_mixed_projection = True
+        attention.qkv_layout = object() if local else None
+        attention.in_proj_qkvgfab = nn.Module()
+        scheme = AscendW8A8MXFP8DynamicLinearMethod.__new__(AscendW8A8MXFP8DynamicLinearMethod)
+        attention.in_proj_qkvgfab.quant_method = SimpleNamespace(quant_method=scheme)
+        attention.g_proj = nn.Linear(8, 16, bias=False)
+        attention.g_proj.quant_method = UnquantizedLinearMethod()
+
+    monkeypatch.setattr(kimi_k3.AscendKimiK3DeltaAttentionBase, "__init__", fake_init)
+    monkeypatch.setattr(kimi_k3, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda cap: hardware))
+    monkeypatch.setattr(kimi_k3, "get_ascend_config", lambda: SimpleNamespace(weight_nz_mode=nz_mode))
+    attention = kimi_k3.AscendKimiK3DeltaAttention(None, None)
+    enabled = hardware and nz_mode != 0 and local
+    assert attention._decode_qkv_2d_nz is enabled
+    assert attention.in_proj_qkvgfab._single_group_gmm_nz is not enabled
+    assert isinstance(attention.g_proj.quant_method, AscendKNLinearMethod) is (hardware and nz_mode == 2 and local)
+
+
+@pytest.mark.parametrize("capturing", [False, True])
+def test_kimi_decode_matrix_qkv_never_enters_eager_gmm(capturing):
+    attention = kimi_k3.AscendKimiK3DeltaAttention.__new__(kimi_k3.AscendKimiK3DeltaAttention)
+    nn.Module.__init__(attention)
+    attention._decode_qkv_2d_nz = True
+    output = torch.empty(8, 192, dtype=torch.bfloat16)
+    method = SimpleNamespace(apply=MagicMock(return_value=output))
+    layer = SimpleNamespace(quant_method=method)
+    attention.in_proj_qkvgfab = layer
+    prepared = (torch.empty(8, 128, dtype=torch.float8_e4m3fn), torch.empty(8, 2, 2, dtype=torch.uint8))
+    with (
+        patch.object(kimi_k3.AscendKimiK3RoutedLinear, "apply_projection", side_effect=AssertionError("eager GMM")),
+        patch.object(torch.npu, "is_current_stream_capturing", return_value=capturing),
+    ):
+        assert attention._matmul_fused_qkv(prepared) is output
+    method.apply.assert_called_once_with(layer, prepared, bias=None)
+
+
+@pytest.mark.parametrize("hardware,nz_mode", [(True, 2), (True, 1), (False, 2)])
+def test_gate_kn_policy_is_shared_by_dsa_and_kda(monkeypatch, hardware, nz_mode):
+    layer = nn.Linear(8, 16, bias=False)
+    layer.quant_method = UnquantizedLinearMethod()
+    monkeypatch.setattr(kimi_k3, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda cap: hardware))
+    monkeypatch.setattr(kimi_k3, "get_ascend_config", lambda: SimpleNamespace(weight_nz_mode=nz_mode))
+    kimi_k3._prepare_gate_kn_nz(layer)
+    assert isinstance(layer.quant_method, AscendKNLinearMethod) is (hardware and nz_mode == 2)
+    quantized = SimpleNamespace(quant_method=object())
+    original = quantized.quant_method
+    kimi_k3._prepare_gate_kn_nz(quantized)
+    assert quantized.quant_method is original
 
 
 @pytest.mark.parametrize("use_latent_moe", [False, True])
