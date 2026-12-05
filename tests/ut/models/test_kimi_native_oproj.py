@@ -15,17 +15,15 @@ from vllm_ascend.ops import linear_op
     [
         (False, 0, 1, False, "native"),
         (True, 0, 0, True, "native"),
-        (False, 1, 0, False, "cann"),
-        (False, 1, 1, False, "default"),
-        (True, 1, 0, False, "default"),
+        (False, 1, 0, False, "fallback"),
+        (False, 1, 1, False, "warmup"),
+        (True, 1, 0, False, "warmup"),
     ],
 )
 def test_kimi_projection_dispatch(monkeypatch, localtp, prefills, decodes, full_decode, expected):
     weight, activation, out = (torch.empty(1) for _ in range(3))
     projection = SimpleNamespace(weight=weight)
     native = Mock(return_value=out)
-    cann = Mock(return_value=out)
-    monkeypatch.setattr(kimi_k3, "_kimi_cann_prefill", cann)
     monkeypatch.setattr(torch.ops._C_ascend, "kimi_mm_reducescatter", native, raising=False)
     monkeypatch.setattr(kimi_k3, "is_forward_context_available", lambda: True)
     metadata = SimpleNamespace(num_prefills=prefills, num_decodes=decodes)
@@ -37,27 +35,17 @@ def test_kimi_projection_dispatch(monkeypatch, localtp, prefills, decodes, full_
     all_reduce = Mock(side_effect=AssertionError("Python must not perform the setup collective"))
     monkeypatch.setattr(linear_op.dist, "all_reduce", all_reduce)
 
-    result = kimi_k3._kimi_o_proj(
-        projection,
-        "hccl-name",
-        activation,
-        out,
-        localtp=localtp,
-        group_size=4,
-    )
+    result = kimi_k3._kimi_o_proj(projection, "hccl-name", activation, out, localtp=localtp)
 
     if expected == "native":
         assert result is out
         native.assert_called_once_with(weight, "hccl-name", activation, out)
-        cann.assert_not_called()
-    elif expected == "cann":
-        assert result is out
-        native.assert_not_called()
-        cann.assert_called_once_with(weight, "hccl-name", activation, out, 4)
-    else:
+    elif expected == "warmup":
         assert result is None
         native.assert_called_once_with(weight, "hccl-name")
-        cann.assert_not_called()
+    else:
+        assert result is None
+        native.assert_not_called()
     all_reduce.assert_not_called()
 
 
@@ -116,7 +104,7 @@ def test_kimi_o_proj_binds_only_one_hccl_group(monkeypatch, a5, localtp, unquant
         assert projection.custom_op.output_sp_shard is not localtp
         x = torch.empty(16, 256)
         assert projection.custom_op._project(x, None) is None
-        route.assert_called_once_with(projection, "hccl", x, None, localtp=localtp, group_size=4)
+        route.assert_called_once_with(projection, "hccl", x, None, localtp=localtp)
         backend.get_hccl_comm_name.assert_called_once_with(2)
         (get_otp if localtp else get_tp).assert_called_once()
         (get_tp if localtp else get_otp).assert_not_called()
@@ -184,33 +172,29 @@ def test_sp_returns_its_token_shard(monkeypatch, native, into):
     else:
         result, bias = op.apply_impl(x)
         assert bias is None
-    route.assert_called_once_with(projection, "hccl", x, out if into else None, localtp=False, group_size=8)
+    route.assert_called_once_with(projection, "hccl", x, out if into else None, localtp=False)
     assert rs_into.call_count == int(into and not native)
     assert rs_ret.call_count == int(not into and not native)
     torch.testing.assert_close(result, shard)
 
 
-@pytest.mark.parametrize("group_size,padded_tokens", [(3, 12), (8, 16)])
-def test_sp_prefill_uses_cann_with_token_padding(monkeypatch, group_size, padded_tokens):
+def test_sp_prefill_uses_mm_and_reduce_scatter(monkeypatch):
     projection = layer()
-    projection.weight = torch.zeros(7168, 1536, dtype=torch.bfloat16)
-    group = SimpleNamespace(world_size=group_size, rank_in_group=0)
+    group = SimpleNamespace(world_size=8, rank_in_group=0)
     op = kimi_k3._KimiOProj(projection, group, "hccl", exchange_input=False, output_sp_shard=True)
-    x = torch.empty(10, 1536, dtype=torch.bfloat16)
-    out = torch.empty(padded_tokens // group_size, 7168)
-    prefill = Mock(return_value=(out, None))
-    monkeypatch.setattr(kimi_k3.torch_npu, "npu_quant_mm_reduce_scatter", prefill, raising=False)
+    x = torch.empty(17, 1536, dtype=torch.bfloat16)
+    partial_output = torch.empty(17, 7168, dtype=torch.bfloat16)
+    out = torch.empty(3, 7168, dtype=torch.bfloat16)
+    projection.quant_method.apply.return_value = partial_output
+    reduce_scatter = Mock(return_value=out)
+    monkeypatch.setattr(kimi_k3, "sp_reduce_scatter", reduce_scatter)
     metadata = SimpleNamespace(num_prefills=1, num_decodes=0)
     monkeypatch.setattr(kimi_k3, "is_forward_context_available", lambda: True)
     monkeypatch.setattr(kimi_k3, "get_forward_context", lambda: SimpleNamespace(attn_metadata=metadata))
 
     assert op.apply_impl(x)[0] is out
-    args, kwargs = prefill.call_args
-    assert args[0].shape == (padded_tokens, 1536)
-    assert torch.count_nonzero(args[0][10:]) == 0
-    assert args[2:] == ("hccl", group_size)
-    assert kwargs == {"reduce_op": "sum", "comm_mode": "ai_cpu"}
-    projection.quant_method.apply.assert_not_called()
+    projection.quant_method.apply.assert_called_once_with(projection, x, None)
+    reduce_scatter.assert_called_once_with(partial_output)
 
 
 def _sfa_layer():

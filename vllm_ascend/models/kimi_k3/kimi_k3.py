@@ -15,7 +15,6 @@ from typing import Any, ClassVar, Literal, TypeVar, cast
 
 import torch
 import torch.distributed as dist
-import torch_npu
 import vllm.envs as envs
 from torch import nn
 from vllm.config import CacheConfig, CUDAGraphMode, VllmConfig, get_current_vllm_config
@@ -196,9 +195,8 @@ def _kimi_o_proj(
     out: torch.Tensor | None,
     *,
     localtp: bool,
-    group_size: int,
 ) -> torch.Tensor | None:
-    decode = pure_prefill = False
+    decode = False
     if is_forward_context_available():
         context = get_forward_context()
         if localtp:
@@ -214,11 +212,10 @@ def _kimi_o_proj(
             counts = [entry for entry in entries if hasattr(entry, "num_prefills") and hasattr(entry, "num_decodes")]
             has_prefills = any(entry.num_prefills for entry in counts)
             has_decodes = any(entry.num_decodes for entry in counts)
-            pure_prefill = has_prefills and not has_decodes
+            if has_prefills and not has_decodes:
+                return None
             decode = has_decodes and not has_prefills
 
-    if pure_prefill:
-        return _kimi_cann_prefill(layer.weight, hcom, input_, out, group_size)
     op = getattr(torch.ops._C_ascend, "kimi_mm_reducescatter", None)
     if op is None:
         return None
@@ -227,32 +224,6 @@ def _kimi_o_proj(
     # Let eager warmup prepare the native context. C++ guards cold graph capture.
     op(layer.weight, hcom)
     return None
-
-
-_KIMI_CANN_MAX_COMM_BYTES = 16 * 256 * 1024 * 1024
-
-
-def _kimi_cann_prefill(
-    weight: torch.Tensor, hcom: str, input_: torch.Tensor, out: torch.Tensor | None, tp_size: int
-) -> torch.Tensor | None:
-    if (
-        input_.ndim != 2
-        or input_.dtype != torch.bfloat16
-        or input_.shape[1] != weight.shape[1]
-        or not (weight.is_contiguous() or weight.t().is_contiguous())
-        or input_.shape[0] == 0
-    ):
-        return None
-    pad = (-input_.shape[0]) % tp_size
-    if (input_.shape[0] + pad) * weight.shape[0] * weight.element_size() >= _KIMI_CANN_MAX_COMM_BYTES:
-        return None
-    input_ = input_.contiguous()
-    if pad:
-        input_ = torch.nn.functional.pad(input_, (0, 0, 0, pad))
-    result, _ = torch_npu.npu_quant_mm_reduce_scatter(
-        input_, weight.t(), hcom, tp_size, reduce_op="sum", comm_mode="ai_cpu"
-    )
-    return result if out is None else out.copy_(result[: out.shape[0]])
 
 
 class _KimiOProj(OProjRowParallelOp):
@@ -277,14 +248,7 @@ class _KimiOProj(OProjRowParallelOp):
         return self._comm_group
 
     def _project(self, input_: torch.Tensor, output: torch.Tensor | None) -> torch.Tensor | None:
-        return _kimi_o_proj(
-            self.layer,
-            self.hcom,
-            input_,
-            output,
-            localtp=self.requires_input_exchange,
-            group_size=self.tp_size,
-        )
+        return _kimi_o_proj(self.layer, self.hcom, input_, output, localtp=self.requires_input_exchange)
 
     def try_project_into(self, input_: torch.Tensor, output: torch.Tensor) -> bool:
         if self.requires_input_exchange:
