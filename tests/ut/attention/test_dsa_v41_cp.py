@@ -365,16 +365,20 @@ def builders(monkeypatch):
     for module in (dsa_v41, dsa_v41_cp):
         monkeypatch.setattr(module, "get_full_cos_and_sin_dsa_for_layer", lambda name: (full_cos, full_sin))
 
-    def make(world=2, rank=0, *, max_seqs=2, graph_sizes=(12, 24), dcp=1, decode_sharded=False):
+    def make(world=2, rank=0, *, max_seqs=2, graph_sizes=(12, 24), dcp=1, decode_sharded=False, adaptive=False):
         config = SimpleNamespace(
             parallel_config=SimpleNamespace(
                 tensor_parallel_size=1,
                 prefill_context_parallel_size=world,
                 decode_context_parallel_size=dcp,
-                pcp_shard_decode_requests=decode_sharded,
+                pcp_shard_decode_requests=decode_sharded or adaptive,
             ),
             scheduler_config=SimpleNamespace(max_num_seqs=max_seqs, max_num_batched_tokens=64),
-            speculative_config=None if decode_sharded else SimpleNamespace(num_speculative_tokens=5),
+            speculative_config=(
+                None
+                if decode_sharded
+                else SimpleNamespace(method="dspark", num_speculative_tokens=5, enable_adaptive_verification=adaptive)
+            ),
             compilation_config=SimpleNamespace(
                 cudagraph_capture_sizes=graph_sizes,
                 cudagraph_mode=CUDAGraphMode.NONE if decode_sharded else CUDAGraphMode.FULL_DECODE_ONLY,
@@ -382,6 +386,7 @@ def builders(monkeypatch):
             cache_config=SimpleNamespace(block_size=8),
             model_config=SimpleNamespace(
                 hf_text_config=SimpleNamespace(
+                    model_type="deepseek_v41",
                     sliding_window=4,
                     num_attention_heads=2,
                     head_dim=2,
@@ -595,6 +600,20 @@ def _build_planes(builders, batch):
 
 
 class TestPCPMetadata:
+    @pytest.mark.parametrize("adaptive", [False, True])
+    def test_replicated_graph_padding_follows_verification_mode(self, builders, adaptive):
+        owners = builders(2, 1, specialized=True, adaptive=adaptive)
+        batch = _batch(2, 1, "decode")
+        batch.context.global_batch.max_query_len = 6
+        expected_offsets = (
+            batch.local.query_start_loc.clone() if adaptive else torch.arange(0, 25, 6, dtype=torch.int32)
+        )
+
+        metadata = _build_planes(owners, batch)
+
+        for prefix in PREFIXES.values():
+            torch.testing.assert_close(metadata[prefix].query_start_loc, expected_offsets)
+
     def test_sharded_decode_graph_reuses_c2_buffers_and_masks_padding(self, builders):
         owners = builders(2, 1, specialized=True, decode_sharded=True)
         addresses = None
