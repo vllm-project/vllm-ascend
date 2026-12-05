@@ -1,0 +1,4 @@
+pr: 23129
+entries:
+  - category: bugfix
+    text: AscendStore's Mooncake backend now uses the segment name registered by the store for preferred-segment allocation across shared and independent transfer engines, FabricMem, and configuration-dictionary setup. Older Mooncake versions and invalid hostname responses retain the existing segment fallback.
