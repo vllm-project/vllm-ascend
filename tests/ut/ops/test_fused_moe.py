@@ -3326,7 +3326,12 @@ def test_maybe_all_reduce_graph_replay_preserves_shared_and_routed_outputs(
     nn.Module.__init__(runner)
     runner.layer_name = "test.runtime_maybe_all_reduce"
     context.no_compile_layers[runner.layer_name] = runner
-    runner.moe_config = SimpleNamespace(is_sequence_parallel=is_sp, tp_size=tp_size, ep_size=tp_size)
+    runner.moe_config = SimpleNamespace(
+        is_sequence_parallel=is_sp,
+        tp_size=1,
+        ep_size=tp_size,
+        tp_group=SimpleNamespace(world_size=tp_size),
+    )
     runner.routed_experts = SimpleNamespace(quant_method=SimpleNamespace(has_unpadded_output=False))
     runner.routed_scaling_factor = 1.0
     runner.routed_output_transform = (lambda x: x.square()) if layout == "latent" else None
