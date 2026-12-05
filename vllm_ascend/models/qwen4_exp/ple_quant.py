@@ -28,8 +28,21 @@ class AscendPLEResidentFp8EmbeddingMethod(Qwen4ExpPLEFp8EmbeddingMethod):
     """Gather E4M3 PLE rows through a byte view for CANN Embedding."""
 
     def embedding(self, layer: nn.Module, input_: torch.Tensor) -> torch.Tensor:
-        codes = F.embedding(input_, layer.weight.view(torch.uint8))
-        return codes.view(layer.weight.dtype).float()
+        weight = layer.weight
+        if torch.compiler.is_compiling():
+            # Derive the alias from the graph input instead of tracing data_ptr().
+            weight_bytes = weight.view(torch.uint8)
+        else:
+            weight_bytes = getattr(layer, "_ascend_ple_weight_bytes", None)
+            if (
+                weight_bytes is None
+                or weight_bytes.device != weight.device
+                or weight_bytes.data_ptr() != weight.data_ptr()
+            ):
+                weight_bytes = weight.view(torch.uint8)
+                layer._ascend_ple_weight_bytes = weight_bytes
+        codes = F.embedding(input_, weight_bytes)
+        return codes.view(weight.dtype).float()
 
 
 class AscendPLEQuantizedEmbeddingMethod(Qwen4ExpPLEEmbeddingMethod):

@@ -91,6 +91,33 @@ def test_resident_fp8_preserves_e4m3_values_and_the_global_scale(shape):
     torch.testing.assert_close(result, expected, rtol=0, atol=0, equal_nan=True)
 
 
+def test_resident_fp8_reuses_view_until_weight_storage_changes():
+    method = AscendPLEResidentFp8EmbeddingMethod()
+    layer = nn.Module()
+    layer.weight = nn.Parameter(torch.zeros(2, 4, dtype=torch.float8_e4m3fn), requires_grad=False)
+    ids = torch.tensor([1])
+
+    method.embedding(layer, ids)
+    cached_view = layer._ascend_ple_weight_bytes
+    torch.testing.assert_close(method.embedding(layer, ids), torch.zeros(1, 4))
+    assert layer._ascend_ple_weight_bytes is cached_view
+
+    layer.weight.data = torch.ones(2, 4).to(torch.float8_e4m3fn)
+    torch.testing.assert_close(method.embedding(layer, ids), torch.ones(1, 4))
+    assert layer._ascend_ple_weight_bytes is not cached_view
+
+
+def test_resident_fp8_compiles_with_current_weight_despite_stale_eager_view():
+    method = AscendPLEResidentFp8EmbeddingMethod()
+    layer = SimpleNamespace(weight=torch.zeros(2, 4, dtype=torch.float8_e4m3fn))
+    ids = torch.tensor([1])
+    method.embedding(layer, ids)
+
+    compiled_lookup = torch.compile(method.embedding, backend="eager", fullgraph=True)
+    layer.weight = torch.ones(2, 4).to(torch.float8_e4m3fn)
+    torch.testing.assert_close(compiled_lookup(layer, ids), torch.ones(1, 4))
+
+
 @pytest.mark.parametrize("mxfp8", [False, True])
 @pytest.mark.parametrize("start,end", [(2, 7), (5, 10), (0, 1), (10, 10)])
 def test_streaming_scales_follow_tp_overlap(mxfp8, start, end):
