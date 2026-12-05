@@ -331,11 +331,11 @@ def test_quantized_execution_uses_slot_weights_ids_and_comm(load_hook_class):
         "ExpertOffloadMoEMethod",
         {"apply"},
         Parent,
-        {"_EXTRA_CTX": context},
+        {"_EXTRA_CTX": context, "DecodeSplitPlan": type("DecodeSplitPlan", (), {})},
     )
     binding = Mock()
     binding.prepare.return_value = view, physical, execution_weights, slot_comm
     layer = SimpleNamespace(_expert_offload_binding=binding)
     assert cls().apply(layer, x, logical_weights, logical) is x
-    binding.prepare.assert_called_once_with(layer, logical, logical_weights)
+    binding.prepare.assert_called_once_with(layer, logical, logical_weights, allow_split=True)
     assert context.moe_comm_method is original_comm

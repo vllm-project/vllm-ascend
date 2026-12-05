@@ -114,10 +114,8 @@ def prepare_batch(runner: NPUModelRunner, batch_state) -> None:
     expert_offload_manager = get_manager(getattr(runner, "model", None))
     if expert_offload_manager is not None:
         # Dummy/profile forwards must not become routing history.
-        has_prefill = batch_state is None or batch_state.has_prefill
-        is_dummy = runner.model_state.kvpp_is_dummy_run
-        num_tokens = getattr(batch_state, "num_tokens", 0) if not has_prefill and not is_dummy else 0
-        expert_offload_manager.prepare_batch(num_tokens, has_prefill=has_prefill)
+        is_dummy = getattr(getattr(runner, "model_state", None), "kvpp_is_dummy_run", False)
+        expert_offload_manager.prepare_batch(batch_state, is_dummy=is_dummy)
 
 
 def prepare_inputs(model: torch.nn.Module | None, input_batch) -> None:

@@ -125,9 +125,9 @@ def test_selectable_policy_keeps_hits_and_lrc_retains_hot_expert(
     reference = {name: tensor.clone() for name, tensor in manager.full_pool.tensors.items()}
     loads = 0
     for expert in (0, 0, 0, 3, 0):
-        manager.prepare_batch(1, has_prefill=False)
+        manager.set_observation_batch(1, has_prefill=False)
         ids, weights = torch.tensor([[expert, expert]]), torch.tensor([[0.6, 0.4]])
-        view, physical, _ = binding.prepare(layer, ids, weights)
+        view, physical, _, _ = binding.prepare(layer, ids, weights)
         loads += len(load.call_args.args[1])
         for name in binding.adapter.output_names:
             torch.testing.assert_close(getattr(view, name)[physical.long()], reference[name][ids])
@@ -144,7 +144,7 @@ def test_selectable_policy_keeps_hits_and_lrc_retains_hot_expert(
 def test_original_policy_never_reads_router_weights(expert_factory, manager_factory):
     layer, _ = expert_factory()
     manager = manager_factory(layer)
-    manager.prepare_batch(1, has_prefill=False)
+    manager.set_observation_batch(1, has_prefill=False)
 
     class DeviceWeights:
         def detach(self):
@@ -159,19 +159,19 @@ def test_lrc_full_pool_observes_decode_only_and_preserves_residency(expert_facto
     binding = layer._expert_offload_binding
     before = binding.slot_to_expert
     ids, weights = torch.tensor([[0, 1], [2, 3]]), torch.full((2, 2), 0.5)
-    manager.prepare_batch(2, has_prefill=False)
-    view, physical, _ = binding.prepare(layer, ids, weights)
+    manager.set_observation_batch(2, has_prefill=False)
+    view, physical, _, _ = binding.prepare(layer, ids, weights)
     assert view.w13_weight is manager.full_pool.tensors["w13_weight"]
     assert physical is ids and binding.slot_to_expert == before
     assert binding.cache_policy.layer_step(0) == 2
     assert binding.cache_fallbacks == 1
     assert binding.cache_hits == binding.cache_misses == 0
-    assert binding.cache_loads == binding.num_experts
-    manager.prepare_batch(0, has_prefill=True)
+    assert binding.cache_loads == binding.num_experts - binding.num_slots
+    manager.set_observation_batch(0, has_prefill=True)
     binding.prepare(layer, ids, weights)
     assert binding.cache_policy.layer_step(0) == 2
     # A profile/dummy decode-shaped call also leaves history alone.
-    manager.prepare_batch(0, has_prefill=False)
+    manager.set_observation_batch(0, has_prefill=False)
     binding.prepare(layer, torch.tensor([[4, 5]]), weights[:1])
     assert binding.cache_policy.layer_step(0) == 2
 
@@ -180,7 +180,7 @@ def test_lrc_no_router_term_needs_no_score_transfer(expert_factory, manager_fact
     layer, _ = expert_factory(cache_policy="lrc", cache_router_weight=0.0)
     manager = manager_factory(layer)
     binding = layer._expert_offload_binding
-    manager.prepare_batch(1, has_prefill=False)
+    manager.set_observation_batch(1, has_prefill=False)
     binding.prepare(layer, torch.tensor([[4, 5]]))
     assert binding.cache_policy.layer_step(0) == 1
     assert binding.topk_weights_cpu is None
@@ -190,7 +190,7 @@ def test_lrc_requires_weights_and_planning_does_not_observe(expert_factory, mana
     layer, _ = expert_factory(cache_policy="lrc")
     manager = manager_factory(layer)
     binding = layer._expert_offload_binding
-    manager.prepare_batch(1, has_prefill=False)
+    manager.set_observation_batch(1, has_prefill=False)
     for _ in range(2):
         binding.plan_expert_loads({4, 5})
     assert binding.cache_policy.layer_step(0) == 0
@@ -205,7 +205,7 @@ def test_layer_histories_are_independent(expert_factory, manager_factory):
     first, _ = expert_factory(cache_policy="lrc")
     second, _ = expert_factory(cache_policy="lrc", layer_name="model.layers.1.mlp.experts")
     manager = manager_factory(first, second)
-    manager.prepare_batch(1, has_prefill=False)
+    manager.set_observation_batch(1, has_prefill=False)
     first._expert_offload_binding.prepare(first, torch.tensor([[0, 0]]), torch.tensor([[0.6, 0.4]]))
     left, right = first._expert_offload_binding.cache_policy, second._expert_offload_binding.cache_policy
     assert left is not right and left.layer_step(0) == 1 and right.layer_step(0) == 0
