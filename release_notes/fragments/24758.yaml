@@ -1,0 +1,23 @@
+pr: 24758
+entries:
+  - category: bugfix
+    text: >-
+      Fixed Kimi K3.1 serving with vLLM 0.34 and sliding-window DSpark drafts
+      consuming target KV-cache capacity or addressing incompletely allocated
+      draft pages. Draft windows now allocate independently with matching
+      zeroing and preemption bounds; cache usage reflects the most occupied
+      allocator.
+    model: kimi-k3.1
+  - category: bugfix
+    text: >-
+      Fixed Kimi DecodeBench synthetic history loads overwriting another live
+      request's recurrent state or resuming from a mismatched cached checkpoint.
+      Loads now fill only allocated request pages and restore missing draft
+      windows from a sufficiently long external suffix on vLLM 0.34.
+    model: kimi-k3.1
+  - category: bugfix
+    text: >-
+      Fixed A5 DSpark context-cache initialization with NZ checkpoint weights.
+      Original weight storage is preserved after context fusion, including
+      when initialization fails.
+    hardware: [A5]
