@@ -2041,7 +2041,6 @@ class TestNPUWorker(TestBase):
         mock_reset_graph.assert_called_once()
         graph_manager.graphs.clear.assert_called_once()
 
-
     def test_hccl_sleep_wakeup_manager_sleep_waits_and_destroys(self):
         from vllm_ascend.device_allocator.sleep_mem_optimized import HcclSleepWakeupManager
 

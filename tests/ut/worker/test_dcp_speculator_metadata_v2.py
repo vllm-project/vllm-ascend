@@ -479,7 +479,6 @@ def test_dspark_full_proposal_shares_prepared_lengths_with_replay(monkeypatch, f
     manager.graphs = {desc: SimpleNamespace(tasks=[object()])}
     monkeypatch.setattr(manager, "_updatable_graph_replay", lambda graph, batch_desc, metas: replay())
 
-
     # Stand in for the input preparation kernel, which corrects the device
     # lengths before upstream builds metadata and dispatches the captured graph.
     device_lengths = spec.input_buffers.seq_lens

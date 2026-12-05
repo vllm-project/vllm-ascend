@@ -32,7 +32,6 @@ from vllm_ascend.compilation.acl_graph import (
     ACLGraphWrapper,
 )
 from vllm_ascend.compilation.updatable_graph import ContextSource, GraphUpdateTask, SharedSource, UpdatableGraph
-from vllm_ascend.device_allocator.sleep_mem_optimized import AclGraphSleepWakeupManager
 
 
 class TestACLGraphEntry(TestBase):
@@ -878,9 +877,6 @@ class TestACLGraphWrapper(TestBase):
 
     def test_acl_graph_wrappers_use_weak_refs(self):
         self.assertIsInstance(acl_graph._acl_graph_wrappers, weakref.WeakSet)
-
-
-
 
 
 @pytest.mark.parametrize("graph_kind", ["main", "draft", "draft_prefill"])
