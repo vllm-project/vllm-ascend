@@ -20,7 +20,9 @@ from typing import TYPE_CHECKING
 import torch
 import torch_npu
 from vllm.distributed.eplb.eplb_state import EplbLayerState
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.models.utils import sequence_parallel_chunk
+from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
@@ -33,6 +35,9 @@ if TYPE_CHECKING:
 
 DEEPSEEK_V4_IMAGE_SENTINEL_BASE_ID = 129257
 DEEPSEEK_V4_IMAGE_SENTINEL_COUNT = 5
+# ForwardContext.additional_kwargs key for per-forward prepared router input_ids
+# on non-ALLGATHER paths (MC2 / All2All), where routing_input_ids_buffer is unused.
+_ROUTER_PREPARED_INPUT_IDS_KEY = "ascend_router_prepared_input_ids"
 
 
 def select_deepseek_v4_vision_experts(
@@ -143,11 +148,43 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
             prepare_finalize = _EXTRA_CTX.moe_comm_method.prepare_finalize
             input_ids = prepare_finalize.all_gather_input_ids(input_ids)
         else:
+            use_cache = (
+                is_forward_context_available()
+                and not getattr(_EXTRA_CTX, "in_profile_run", False)
+                and not torch.compiler.is_compiling()
+            )
+            cache = None
+            cache_key = None
+            if use_cache:
+                forward_context = get_forward_context()
+                additional_kwargs = getattr(forward_context, "additional_kwargs", None)
+                if isinstance(additional_kwargs, dict):
+                    cache = additional_kwargs.setdefault(_ROUTER_PREPARED_INPUT_IDS_KEY, {})
+                    prepare_finalize = getattr(_EXTRA_CTX.moe_comm_method, "prepare_finalize", None)
+                    cache_key = (
+                        dbo_current_ubatch_id(),
+                        id(input_ids),
+                        input_ids.data_ptr(),
+                        input_ids.shape[0],
+                        input_ids.dtype,
+                        comm_type,
+                        getattr(_EXTRA_CTX, "padded_num_tokens", None),
+                        num_tokens,
+                        getattr(prepare_finalize, "replace_allreduce", False),
+                        getattr(prepare_finalize, "num_tokens", None),
+                    )
+                    cached = cache.get(cache_key)
+                    if cached is not None:
+                        return cached
+
             input_ids = _EXTRA_CTX.moe_comm_method.pad_and_split_input_ids(input_ids)
             if input_ids.numel() != num_tokens:
                 # Match the TP chunk when communication has not already
                 # aligned the IDs with the local router rows.
                 input_ids = sequence_parallel_chunk(input_ids.reshape(-1, 1)).reshape(-1)
+
+            if cache is not None and cache_key is not None:
+                cache[cache_key] = input_ids
         if buffer is not None:
             # The first consuming layer overwrites these rows on every call.
             buffer.copy_(input_ids)
