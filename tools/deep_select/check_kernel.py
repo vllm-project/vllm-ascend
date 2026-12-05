@@ -132,7 +132,11 @@ def main() -> None:
     parser.add_argument("--vocab", type=int, default=_VOCAB_SIZE)
     parser.add_argument("--topk", type=int, nargs="+", default=None)
     parser.add_argument("--iters", type=int, default=50)
+    parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
+
+    torch.manual_seed(args.seed)
+    torch.npu.manual_seed_all(args.seed)
 
     dtypes = args.dtype or ["fp32", "bf16"]
     if "fp32" in dtypes:

@@ -11,6 +11,7 @@ extension with its own runtime state.
 import importlib
 import sys
 from functools import cache
+from types import ModuleType
 
 import torch
 
@@ -49,13 +50,19 @@ class DeepSelectLoadError(DeepSelectError):
 
 
 @cache
-def load_deep_select():
+def load_deep_select() -> ModuleType:
     """Import the bundled extension once and keep import failures actionable."""
     if "deep_select" in sys.modules:
         raise DeepSelectConflict(
             "A top-level `deep_select` package is already imported; refusing to "
             "mix two DeepSelect builds in one process. Remove the standalone "
             "installation and rebuild vllm-ascend."
+        )
+    if "vllm._deepselect_C" in sys.modules:
+        raise DeepSelectConflict(
+            "vllm._deepselect_C is already imported; refusing to mix two DeepSelect "
+            "builds in one process. Remove the standalone installation and rebuild "
+            "vllm-ascend."
         )
     try:
         import torch_npu  # noqa: F401 -- load NPU shared libraries first
@@ -71,8 +78,9 @@ def load_deep_select():
         ) from exc
     except ImportError as exc:
         raise DeepSelectLoadError(
-            "The bundled DeepSelect extension failed to load. Check the "
-            "CANN/torch_npu environment and rebuild vllm-ascend on Ascend 950."
+            "The bundled DeepSelect extension failed to load (or one of its Python "
+            "dependencies is missing). Check the CANN/torch_npu environment and "
+            "rebuild vllm-ascend on Ascend 950."
         ) from exc
 
 

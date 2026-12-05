@@ -57,6 +57,13 @@ def test_loader_rejects_top_level_package(monkeypatch):
         ds.load_deep_select()
 
 
+def test_loader_rejects_vllm_deepselect_c(monkeypatch):
+    monkeypatch.delitem(sys.modules, "deep_select", raising=False)
+    monkeypatch.setitem(sys.modules, "vllm._deepselect_C", SimpleNamespace())
+    with pytest.raises(ds.DeepSelectConflict, match="_deepselect_C"):
+        ds.load_deep_select()
+
+
 def test_loader_reports_unbuilt_bundled_package(monkeypatch):
     def raise_missing(name):
         raise ModuleNotFoundError(name=name)

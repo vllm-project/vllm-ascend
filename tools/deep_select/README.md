@@ -25,6 +25,16 @@ explicitly.
   match `torch.topk` ordering.
 - `return_value=False` returns `(None, indices)`.
 
+## Example
+
+```python
+from vllm_ascend.ops.deep_select import topk
+
+# `logits` and `bf16_logits` are 2-D NPU tensors.
+values, indices = topk(logits, 64, sorted=True)  # fp32: indices int64
+values, indices = topk(bf16_logits, 64)          # bf16: indices int32
+```
+
 ## Build
 
 The normal editable build fetches and builds DeepSelect automatically:
@@ -43,7 +53,9 @@ COMPILE_CUSTOM_KERNELS=1 SOC_VERSION=ascend950 \
   predates C++20 `<format>` support.
 - `ASCEND_NPU_ARCH` defaults to `dav-3510` (Ascend 950) and can be overridden.
 - Build with `--no-build-isolation`: DeepSelect's `setup.py` imports `torch`,
-  `torch_npu` and `tests.kernelkit` (triton) at build time.
+  `torch_npu` and `tests.kernelkit` (triton) at build time. Use versions
+  matching the runtime environment; there is no separate
+  `requirements-build.txt`.
 
 ## Verify
 
