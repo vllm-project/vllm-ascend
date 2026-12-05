@@ -9,7 +9,7 @@ import tilelang
 import torch
 from tilelang import language as T
 
-from . import is_a3, launch_a3
+from ._launch import launch_prebuilt
 
 _COMPACT_UB_LIMIT_BYTES = 184 * 1024
 _COMPACT_METADATA_BYTES = 3 * 64 * 8 + 256 * 4
@@ -27,7 +27,9 @@ def select_compact_tile(channels: int, history: int, align: bool) -> int | None:
     return None
 
 
-def build_compact(channels: int, history: int, align: bool, index_dtype: str, tile: int | None = None):
+def build_compact(
+    channels: int, history: int, align: bool, index_dtype: str, tile: int | None = None, platform: str = "A3"
+):
     """Build a dynamic-shape multilayer A3 BF16 Compact kernel."""
     if tile is None:
         tile = select_compact_tile(channels, history, align)
@@ -167,16 +169,16 @@ def build_compact(channels: int, history: int, align: bool, index_dtype: str, ti
 
     return tilelang.compile(
         compact_history.with_attr(
-            "global_symbol", f"a3_compact_dyn_{channels}_{history}_{tile}_{int(align)}_{index_dtype}"
+            "global_symbol", f"gdn_compact_dyn_{channels}_{history}_{tile}_{int(align)}_{index_dtype}"
         ),
         target="ascendc",
-        platform="A3",
+        platform=platform,
     )
 
 
 @lru_cache(maxsize=32)
-def _compact_kernel(channels: int, history: int, align: bool, index_dtype: str, tile: int):
-    return build_compact(channels, history, align, index_dtype, tile=tile)
+def _compact_kernel(channels: int, history: int, align: bool, index_dtype: str, tile: int, platform: str):
+    return build_compact(channels, history, align, index_dtype, tile=tile, platform=platform)
 
 
 def _match_compact_tile(
@@ -186,7 +188,7 @@ def _match_compact_tile(
     contiguous = dim_stride == 1 or (dim_stride is None and layers == 1 and ref.stride(1) == 1)
     tile = select_compact_tile(ref.shape[1], conv_history_len, align_mode) if ref.ndim == 3 else None
     if (
-        (not check_device or is_a3(ref.device))
+        (not check_device or ref.device.type == "npu")
         and ref.ndim == 3
         and ref.dtype == torch.bfloat16
         and ref.shape[0] > 0
@@ -208,10 +210,12 @@ def _match_compact_tile(
     return None
 
 
-def _dispatch_compact(ref, tables, source, plan, *, tile, conv_history_len, align_mode, null_block_id) -> None:
+def _dispatch_compact(
+    ref, tables, source, plan, *, tile, conv_history_len, align_mode, null_block_id, platform="A3"
+) -> None:
     index_dtype = "int32" if source.dtype == torch.int32 else "int64"
-    kernel = _compact_kernel(ref.shape[1], conv_history_len, align_mode, index_dtype, tile)
-    launch_a3(
+    kernel = _compact_kernel(ref.shape[1], conv_history_len, align_mode, index_dtype, tile, platform)
+    launch_prebuilt(
         kernel,
         tables[0],
         tables[1],
@@ -241,6 +245,7 @@ def _run_compact(
     align_mode,
     dim_stride,
     null_block_id,
+    platform="A3",
     fallback=None,
 ):
     tables = (conv_state_base_addrs, conv_state_block_strides, conv_state_dim_strides, conv_state_token_strides)
@@ -271,7 +276,7 @@ def _run_compact(
                 dim_stride=dim_stride,
                 null_block_id=null_block_id,
             )
-        raise ValueError("A3 Compact requires BF16 channel-contiguous convolution pages with supported tile")
+        raise ValueError("Compact requires BF16 channel-contiguous convolution pages with supported tile")
     _dispatch_compact(
         conv_state_ref,
         tables,
@@ -281,20 +286,21 @@ def _run_compact(
         conv_history_len=conv_history_len,
         align_mode=align_mode,
         null_block_id=null_block_id,
+        platform=platform,
     )
     return None
 
 
-def compact_a3(*args, **kwargs):
-    """Strict dynamic multilayer A3 BF16 Compact entry (no silent fallback)."""
-    return _run_compact(*args, **kwargs, fallback=None)
+def compact_conv(*args, platform="A3", **kwargs):
+    """Strict dynamic multilayer BF16 Compact entry (no silent fallback)."""
+    return _run_compact(*args, platform=platform, fallback=None, **kwargs)
 
 
-def wrap_compact(original):
-    """Bind the dynamic multilayer A3 Compact operator with Triton fallback."""
+def wrap_compact(original, *, platform="A3"):
+    """Bind the dynamic multilayer Compact operator with Triton fallback."""
 
     @wraps(original)
     def compact(*args, **kwargs):
-        return _run_compact(*args, **kwargs, fallback=original)
+        return _run_compact(*args, platform=platform, fallback=original, **kwargs)
 
     return compact

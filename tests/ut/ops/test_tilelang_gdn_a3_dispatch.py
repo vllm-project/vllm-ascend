@@ -13,14 +13,14 @@ from vllm_ascend.ops.tilelang.qwen.gdn_recoverssm import GDNRecoverSSMContract, 
 
 
 @pytest.fixture
-def a3_modules(monkeypatch):
+def gdn_modules(monkeypatch):
     if "tilelang" not in sys.modules:
         tl = ModuleType("tilelang")
         tl_lang = ModuleType("tilelang.language")
         tl.language = tl_lang
         monkeypatch.setitem(sys.modules, "tilelang", tl)
         monkeypatch.setitem(sys.modules, "tilelang.language", tl_lang)
-    base = "vllm_ascend.ops.tilelang.qwen.gdn_recoverssm.a3"
+    base = "vllm_ascend.ops.tilelang.qwen.gdn_recoverssm"
     return (
         importlib.import_module(f"{base}.commit"),
         importlib.import_module(f"{base}.compact"),
@@ -29,8 +29,8 @@ def a3_modules(monkeypatch):
 
 
 @pytest.mark.parametrize("hk,hv", [(4, 16), (2, 8)])
-def test_a3_verify_preserves_fp32_storage(monkeypatch, a3_modules, hk, hv):
-    _, _, a3_verify = a3_modules
+def test_a3_verify_preserves_fp32_storage(monkeypatch, gdn_modules, hk, hv):
+    _, _, verify_mod = gdn_modules
     q = torch.zeros(1, 4, hk, 128, dtype=torch.bfloat16)
     v = torch.zeros(1, 4, hv, 128, dtype=torch.bfloat16)
     h = torch.zeros(3, hv, 128, 128)
@@ -38,9 +38,9 @@ def test_a3_verify_preserves_fp32_storage(monkeypatch, a3_modules, hk, hv):
     gate = torch.zeros(4, hv, dtype=torch.bfloat16)
     launch = Mock()
     factory = Mock(return_value=object())
-    monkeypatch.setattr(a3_verify, "launch_a3", launch)
-    monkeypatch.setattr(a3_verify, "_fp32_verify_kernel", factory)
-    result = a3_verify.verify_fp32(
+    monkeypatch.setattr(verify_mod, "launch_prebuilt", launch)
+    monkeypatch.setattr(verify_mod, "_fp32_verify_kernel", factory)
+    result = verify_mod.verify_fp32(
         torch.zeros(hv),
         gate,
         gate,
@@ -54,15 +54,17 @@ def test_a3_verify_preserves_fp32_storage(monkeypatch, a3_modules, hk, hv):
         state_indices=torch.tensor([1], dtype=torch.int32),
         spec_query_len=4,
         use_qk_l2norm_in_kernel=False,
+        platform="A3",
     )
     assert result.shape == v.shape
+    assert factory.call_args.args[-1] == "A3"
     assert launch.call_args.args[8] is h
     assert launch.call_args.args[9] is replay
     assert h.dtype == torch.float32
 
 
-def test_dispatcher_resolves_a3_fp32_and_rejects_unsupported(a3_modules):
-    a3_commit, a3_compact, a3_verify = a3_modules
+def test_dispatcher_resolves_a3_fp32_and_rejects_unsupported(gdn_modules):
+    commit_mod, compact_mod, verify_mod = gdn_modules
     a3_fp32 = resolve_tilelang_ops(
         GDNRecoverSSMContract(
             family=GDNRecoverSSMTileLangFamily.A3,
@@ -71,9 +73,12 @@ def test_dispatcher_resolves_a3_fp32_and_rejects_unsupported(a3_modules):
             state_dtype="float32",
         )
     )
-    assert a3_fp32.verify is a3_verify.verify_fp32
-    assert a3_fp32.commit is a3_commit.commit_fp32
-    assert a3_fp32.compact is a3_compact.compact_a3
+    assert a3_fp32.verify.func is verify_mod.verify_fp32
+    assert a3_fp32.verify.keywords == {"platform": "A3"}
+    assert a3_fp32.commit.func is commit_mod.commit_fp32
+    assert a3_fp32.commit.keywords == {"platform": "A3"}
+    assert a3_fp32.compact.func is compact_mod.compact_conv
+    assert a3_fp32.compact.keywords == {"platform": "A3"}
     assert a3_fp32.supports_fused_norm is False
 
     with pytest.raises(ValueError, match="float32"):
@@ -83,6 +88,16 @@ def test_dispatcher_resolves_a3_fp32_and_rejects_unsupported(a3_modules):
                 local_num_k_heads=8,
                 local_num_v_heads=24,
                 state_dtype="bfloat16",
+            )
+        )
+
+    with pytest.raises(ValueError, match="Unsupported"):
+        resolve_tilelang_ops(
+            GDNRecoverSSMContract(
+                family=GDNRecoverSSMTileLangFamily.A5,
+                local_num_k_heads=4,
+                local_num_v_heads=16,
+                state_dtype="float32",
             )
         )
 
@@ -97,6 +112,6 @@ def test_dispatcher_resolves_a3_fp32_and_rejects_unsupported(a3_modules):
         (100, 3, False, None),
     ],
 )
-def test_select_compact_tile_respects_ub_and_divisibility(a3_modules, channels, history, align, expected):
-    _, a3_compact, _ = a3_modules
-    assert a3_compact.select_compact_tile(channels, history, align) == expected
+def test_select_compact_tile_respects_ub_and_divisibility(gdn_modules, channels, history, align, expected):
+    _, compact_mod, _ = gdn_modules
+    assert compact_mod.select_compact_tile(channels, history, align) == expected

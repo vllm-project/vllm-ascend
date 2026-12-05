@@ -8,7 +8,7 @@ from hashlib import sha256
 import tilelang
 from tilelang import language as T
 
-from .. import validate_geometry
+from . import validate_geometry
 
 
 def build_window(
@@ -23,8 +23,9 @@ def build_window(
     v_token_stride,
     heads=16,
     key_heads=4,
+    platform="A3",
 ):
-    validate_geometry("a3", key_heads, heads, 128, 128, 4, "float32")
+    validate_geometry(key_heads, heads, 128, 128, 4, "float32")
     gate_pitch = (heads + 15) // 16 * 16
     tile = 128
     # Simultaneously live arrays get independent 32-byte-aligned UB offsets.
@@ -105,7 +106,7 @@ def build_window(
     return tilelang.compile(
         gdn_window_verify,
         target="ascendc",
-        platform="A3",
+        platform=platform,
         pass_configs={
             tilelang.PassConfigKey.TL_ASCEND_AUTO_SYNC: True,
             tilelang.PassConfigKey.TL_ASCEND_MEMORY_PLANNING: True,

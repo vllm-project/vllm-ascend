@@ -4,6 +4,7 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from typing import Literal
 
 import torch
@@ -17,39 +18,26 @@ CommitOrder = Literal["forward", "backward"]
 StateDtypeName = Literal["bfloat16", "float32"]
 
 
-def _coerce_family(family: GDNRecoverSSMTileLangFamily | str) -> GDNRecoverSSMTileLangFamily:
-    if isinstance(family, GDNRecoverSSMTileLangFamily):
-        return family
-    return {"a3": GDNRecoverSSMTileLangFamily.A3, "a5": GDNRecoverSSMTileLangFamily.A5}.get(
-        family.lower(), GDNRecoverSSMTileLangFamily.NONE
-    )
-
-
 def validate_geometry(
-    family: GDNRecoverSSMTileLangFamily | str,
     hk: int,
     hv: int,
     key_dim: int,
     value_dim: int,
     window: int,
     state_dtype: str,
-) -> GDNRecoverSSMTileLangFamily:
-    """Validate compile-time tensor capabilities; no model names or TP configuration."""
-    resolved = _coerce_family(family)
-    if resolved is not GDNRecoverSSMTileLangFamily.A3:
-        raise ValueError("TileLang GDN FP32 recovery requires Ascend A3")
+) -> None:
+    """Validate operator tensor geometry and dtype inputs."""
     if (key_dim, value_dim) != (HEAD_DIM, HEAD_DIM):
         raise ValueError("TileLang GDN requires K=V=128")
     if hk < 1 or hv < 1 or hv % hk or hv // hk > 16:
         raise ValueError("TileLang GDN requires integral GQA in [1, 16]")
     if state_dtype != "float32" or window != 4 or hv > 32:
-        raise ValueError("A3 FP32 TileLang GDN requires float32 state, window=4 and at most 32 value heads")
-    return resolved
+        raise ValueError("FP32 TileLang GDN requires float32 state, window=4 and at most 32 value heads")
 
 
 @dataclass(frozen=True)
 class GDNRecoverSSMContract:
-    """Hardware-family and tensor contract used to select TileLang kernels."""
+    """Hardware-family and tensor contract passed from the framework."""
 
     family: GDNRecoverSSMTileLangFamily
     local_num_k_heads: int
@@ -80,9 +68,10 @@ class GDNRecoverSSMKernelSet:
 
 
 def resolve_tilelang_ops(contract: GDNRecoverSSMContract) -> GDNRecoverSSMKernelSet:
-    """Validate optional TileLang dependencies and return the matching kernel set."""
+    """Validate operator contract and optional TileLang dependencies, binding compilation target."""
+    if contract.family is not GDNRecoverSSMTileLangFamily.A3:
+        raise ValueError(f"Unsupported TileLang GDN RecoverSSM family: {contract.family.name}")
     validate_geometry(
-        contract.family,
         contract.local_num_k_heads,
         contract.local_num_v_heads,
         contract.head_k_dim,
@@ -91,13 +80,20 @@ def resolve_tilelang_ops(contract: GDNRecoverSSMContract) -> GDNRecoverSSMKernel
         contract.state_dtype,
     )
     try:
-        from tilelang import language  # noqa: F401 - validate A3 dialect at init
+        from tilelang import language  # noqa: F401 - validate TileLang dialect at init
     except ImportError as exc:
-        raise ImportError("A3 TileLang GDN RecoverSSM requires tilelang.language") from exc
+        raise ImportError("TileLang GDN RecoverSSM requires tilelang.language") from exc
 
-    from .a3 import commit_fp32, compact_a3, verify_fp32
+    from .commit import commit_fp32
+    from .compact import compact_conv
+    from .verify import verify_fp32
 
-    return GDNRecoverSSMKernelSet(verify=verify_fp32, commit=commit_fp32, compact=compact_a3)
+    platform = contract.family.name
+    return GDNRecoverSSMKernelSet(
+        verify=partial(verify_fp32, platform=platform),
+        commit=partial(commit_fp32, platform=platform),
+        compact=partial(compact_conv, platform=platform),
+    )
 
 
 __all__ = [

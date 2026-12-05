@@ -7,10 +7,8 @@ from functools import lru_cache
 import torch
 from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd
 
-from vllm_ascend.device.hardware_profile import GDNRecoverSSMTileLangFamily
-
-from .. import validate_geometry
-from . import launch_a3
+from . import validate_geometry
+from ._launch import launch_prebuilt
 from ._verify_fp32_vec import build_window
 
 
@@ -38,16 +36,15 @@ def verify_fp32(
     softplus_beta=1.0,
     softplus_threshold=20.0,
     out=None,
+    platform="A3",
 ):
-    """Strict A3 FP32 checkpoint Verify entry (preserving BF16 Q/K L2Norm boundary)."""
+    """Strict FP32 checkpoint Verify entry (preserving BF16 Q/K L2Norm boundary)."""
     h, replay = checkpoint_state, replay_cache
     if q.ndim != 4 or q.shape[0] != 1 or k.shape != q.shape or v.ndim != 4 or v.shape[:2] != q.shape[:2]:
-        raise ValueError("A3 Verify expects flattened [1, tokens, heads, dim] Q/K/V")
+        raise ValueError("Verify expects flattened [1, tokens, heads, dim] Q/K/V")
     rows, tokens, hk, dim = state_indices.numel(), q.shape[1], q.shape[2], q.shape[3]
     hv = v.shape[2]
-    validate_geometry(
-        GDNRecoverSSMTileLangFamily.A3, hk, hv, dim, v.shape[-1], spec_query_len, str(h.dtype).removeprefix("torch.")
-    )
+    validate_geometry(hk, hv, dim, v.shape[-1], spec_query_len, str(h.dtype).removeprefix("torch."))
     if scale not in (None, 128**-0.5) or softplus_beta != 1.0 or softplus_threshold != 20.0:
         raise ValueError("A3 FP32 Verify requires default scale and softplus parameters")
     if h.dtype != torch.float32 or replay.dtype != torch.float32:
@@ -86,8 +83,9 @@ def verify_fp32(
         v.stride(1),
         hv,
         hk,
+        platform,
     )
-    launch_a3(kernel, A_log, a, b, dt_bias, q, k, v, h, replay, query_start_loc, state_indices, out)
+    launch_prebuilt(kernel, A_log, a, b, dt_bias, q, k, v, h, replay, query_start_loc, state_indices, out)
     return out
 
 

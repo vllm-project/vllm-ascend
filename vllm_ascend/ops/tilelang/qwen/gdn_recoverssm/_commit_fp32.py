@@ -23,6 +23,7 @@ def build(
     replay_pad=0,
     packed=False,
     wide=True,
+    platform="A3",
 ):
     dim = 128
     rec = 257
@@ -179,7 +180,7 @@ def build(
     return tilelang.compile(
         commit,
         target="ascendc",
-        platform="A3",
+        platform=platform,
         pass_configs={
             tilelang.PassConfigKey.TL_ASCEND_AUTO_SYNC: True,
             # Raw AscendC references named UB buffers; expose their lifetimes above
