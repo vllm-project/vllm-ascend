@@ -555,6 +555,85 @@ def test_select_moe_comm_method_a5(monkeypatch, num_tokens, world_size, top_k_ex
     assert afc.select_moe_comm_method(num_tokens, vllm_config) == expected
 
 
+@pytest.mark.parametrize(
+    ("num_tokens", "world_size", "pipeline_parallel_size", "expected"),
+    [
+        (2048, 4, 1, MoECommType.MC2),
+        (2944, 4, 1, MoECommType.ALLGATHER),
+        (4096, 4, 1, MoECommType.ALLGATHER),
+        (11776, 4, 1, MoECommType.ALLGATHER),
+        (4096, 32, 8, MoECommType.ALLGATHER),
+        (4096, 16, 1, MoECommType.ALLGATHER),
+        (4096, 32, 1, MoECommType.ALLTOALL),
+    ],
+)
+def test_select_moe_comm_method_a5_reads_num_experts_per_token(
+    monkeypatch,
+    num_tokens,
+    world_size,
+    pipeline_parallel_size,
+    expected,
+):
+    _patch_select_moe_comm_method_deps(
+        monkeypatch,
+        device_type=AscendDeviceType.A5,
+        capacity=2048,
+    )
+    vllm_config = _make_vllm_config(
+        world_size=world_size,
+        pipeline_parallel_size=pipeline_parallel_size,
+    )
+    vllm_config.model_config.hf_text_config = SimpleNamespace(
+        num_experts_per_token=16,
+        hidden_size=2048,
+    )
+
+    assert afc.select_moe_comm_method(num_tokens, vllm_config) == expected
+
+
+@pytest.mark.parametrize(
+    ("hf_attrs", "world_size", "expected"),
+    [
+        ({"num_experts_per_tok": None, "num_experts_per_token": 16}, 4, MoECommType.ALLGATHER),
+        ({"num_experts_per_tok": 0, "num_experts_per_token": 16}, 4, MoECommType.ALLGATHER),
+        (
+            {"num_experts_per_tok": None, "num_experts_per_token": None, "top_k_experts": 8},
+            4,
+            MoECommType.ALLGATHER,
+        ),
+        (
+            {"num_experts_per_tok": None, "num_experts_per_token": None, "top_k_experts": None},
+            4,
+            MoECommType.ALLTOALL,
+        ),
+        (
+            {"num_experts_per_tok": 0, "num_experts_per_token": 0, "top_k_experts": 0},
+            4,
+            MoECommType.ALLTOALL,
+        ),
+        ({}, 4, MoECommType.ALLTOALL),
+        ({}, 1, MoECommType.ALLGATHER),
+        ({"num_experts_per_tok": 2, "num_experts_per_token": 16, "top_k_experts": 16}, 4, MoECommType.ALLTOALL),
+        ({"num_experts_per_token": 2, "top_k_experts": 16}, 4, MoECommType.ALLTOALL),
+    ],
+)
+def test_select_moe_comm_method_a5_expert_topk_fallback_and_precedence(
+    monkeypatch,
+    hf_attrs,
+    world_size,
+    expected,
+):
+    _patch_select_moe_comm_method_deps(
+        monkeypatch,
+        device_type=AscendDeviceType.A5,
+        capacity=128,
+    )
+    vllm_config = _make_vllm_config(world_size=world_size)
+    vllm_config.model_config.hf_text_config = SimpleNamespace(**hf_attrs)
+
+    assert afc.select_moe_comm_method(4096, vllm_config) == expected
+
+
 @pytest.mark.parametrize("num_tokens", [128, 4096])
 def test_select_moe_comm_method_a5_uses_megamoe_when_enabled(monkeypatch, num_tokens):
     _patch_select_moe_comm_method_deps(
