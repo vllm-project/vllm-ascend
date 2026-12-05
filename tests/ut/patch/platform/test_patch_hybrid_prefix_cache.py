@@ -26,8 +26,8 @@ if vllm_version_is("0.34.0"):
 pytestmark = pytest.mark.skipif(not vllm_version_is("0.34.0"), reason="v0.34.0 compatibility patch")
 
 
-@pytest.mark.parametrize("evict_swa,expected_hit", [(True, 0), (False, 60)])
-def test_connector_lookup_reconciles_only_missing_window_history(evict_swa, expected_hit):
+@pytest.mark.parametrize("swa_eviction,expected_hit", [("all", 0), ("tail", 32), ("none", 60)])
+def test_connector_lookup_reconciles_only_missing_window_history(swa_eviction, expected_hit):
     init_none_hash(sha256)
     register_all_kvcache_specs(VllmConfig())
     config = KVCacheConfig(
@@ -61,8 +61,10 @@ def test_connector_lookup_reconciles_only_missing_window_history(evict_swa, expe
     _, mamba_ids, swa_ids = manager.get_block_ids(fill.request_id)
     manager.free(fill)
     evicted = set(mamba_ids)
-    if evict_swa:
+    if swa_eviction == "all":
         evicted.update(swa_ids)
+    elif swa_eviction == "tail":
+        evicted.update(swa_ids[-2:])
     evicted.discard(manager.block_pool.null_block.block_id)
     manager.block_pool.evict_blocks(evicted)
 
@@ -75,8 +77,8 @@ def test_connector_lookup_reconciles_only_missing_window_history(evict_swa, expe
     )
     blocks, hit, _, diverged = manager.get_computed_blocks_for_connector(replay)
     assert hit == expected_hit
-    assert diverged is not evict_swa
-    if evict_swa:
+    assert diverged == (swa_eviction == "none")
+    if expected_hit == 0:
         assert all(not group for group in blocks.blocks)
     else:
-        assert len(blocks.blocks[2]) == 15
+        assert len(blocks.blocks[2]) == expected_hit // 4
