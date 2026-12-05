@@ -23,6 +23,7 @@ if TYPE_CHECKING:
         PromMetric,
         PromMetricT,
     )
+    from vllm.forward_context import ForwardContext
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
@@ -307,13 +308,35 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
         if (mamba_state := getattr(self, "_mamba_state", None)) is not None:
             mamba_state.do_mamba_copy_for_layer(layer_name)
 
+    def start_load_kv(self, forward_context: "ForwardContext", **kwargs: Any) -> None:
+        super().start_load_kv(forward_context, **kwargs)
+        if kwargs.get("attn_metadata") is not None:
+            self._copy_mamba_layers_after_full_graph_preload()
+
+    def _copy_mamba_layers_after_full_graph_preload(self) -> None:
+        """Finish Mamba copies drained by a child before FULL graph replay."""
+        if not any(getattr(connector, "_layerwise_loads_preloaded", False) for connector in self._connectors):
+            return
+        mamba_state = self._mamba_state
+        pending_copy = getattr(mamba_state, "_layerwise_mamba_copy", None)
+        if mamba_state is None or pending_copy is None:
+            return
+        for layer_name in sorted(pending_copy.pending_layers):
+            mamba_state.do_mamba_copy_for_layer(layer_name)
+
+    def has_pending_layerwise_load(self) -> bool:
+        return any(
+            getattr(connector, "has_pending_layerwise_load", lambda: False)()
+            for connector in getattr(self, "_connectors", ())
+        )
+
     def prepare_mamba_state_copy(self, mamba_state_or_copy_bufs) -> bool:
         """Take over the mamba align pre-copy for this step.
 
         Returns True when any child connector executes per-layer copies from its
         ``wait_for_layer_load``; see ``AscendStoreConnector.prepare_mamba_state_copy``.
         """
-        if not self.requires_mamba_state_copy_after_layer_load:
+        if not self.requires_mamba_state_copy_after_layer_load or not self.has_pending_layerwise_load():
             return False
         if not hasattr(mamba_state_or_copy_bufs, "do_mamba_copy_for_layer"):
             raise TypeError(

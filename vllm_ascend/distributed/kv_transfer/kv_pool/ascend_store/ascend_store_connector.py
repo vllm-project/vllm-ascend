@@ -167,9 +167,15 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
     def requires_piecewise_for_cudagraph(cls, extra_config: dict[str, Any]) -> bool:
         """
         AscendStore requires PIECEWISE CUDA graph mode when layerwise
-        operations are enabled.
+        operations are enabled. MemCache can opt in to keeping layerwise
+        operations outside the captured model graph after its model-specific
+        load/copy lifecycle has been validated.
         """
-        return extra_config.get("use_layerwise", False)
+        if not extra_config.get("use_layerwise", False):
+            return False
+        if extra_config.get("backend", "mooncake").lower() != "memcache":
+            return True
+        return not extra_config.get("enable_layerwise_full_graph", False)
 
     def __init__(self, vllm_config: VllmConfig, role: KVConnectorRole, kv_cache_config: KVCacheConfig | None = None):
         super().__init__(vllm_config=vllm_config, role=role, kv_cache_config=kv_cache_config)
@@ -228,6 +234,7 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         # align pre-copy is deferred behind this connector's layerwise loads.
         self._mamba_state: Any = None
         self._loaded_layer: int | None = None
+        self._layerwise_loads_preloaded = False
         self.requires_mamba_state_copy_after_layer_load = self.use_layerwise
         # Opt in only for synchronous bulk loads, not background retrieval.
         self.requires_mamba_state_copy_after_load = not self.use_layerwise and not extra_config.get("load_async", False)
@@ -425,6 +432,7 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
             # Target hooks have advanced current_layer by then, so preparing
             # the step there would reset the current layer before MTP.
             self._loaded_layer = None
+            self._layerwise_loads_preloaded = False
             cast(LayerwiseKVPoolWorker, self.connector_worker).prepare_layerwise_step(connector_metadata)
 
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
@@ -445,6 +453,20 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
             ],
         )
         self.connector_worker.start_load_kv(metadata)
+        # vLLM passes attention metadata only in the FULL graph branch, where
+        # there are no Python per-layer hooks. Drain the complete layerwise
+        # read before replay so the following Mamba callback can use its safe
+        # bulk-copy fallback.
+        if self.use_layerwise and kwargs.get("attn_metadata") is not None:
+            if self.has_pending_layerwise_load():
+                worker = cast(LayerwiseKVPoolWorker, self.connector_worker)
+                worker.wait_for_all_layer_loads()
+                mamba_state = self._mamba_state
+                pending_copy = getattr(mamba_state, "_layerwise_mamba_copy", None)
+                if mamba_state is not None and pending_copy is not None:
+                    for layer_name in sorted(pending_copy.pending_layers):
+                        mamba_state.do_mamba_copy_for_layer(layer_name)
+                self._layerwise_loads_preloaded = True
 
     def wait_for_layer_load_ready(self, layer_name: str) -> None:
         """Let KVPP observe a layer's loads without advancing attention hooks."""
@@ -456,6 +478,9 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
     def finish_forward(self) -> None:
         if self.use_layerwise and self.has_connector_metadata():
             assert self.connector_worker is not None
+            if getattr(self, "_layerwise_loads_preloaded", False):
+                self._layerwise_loads_preloaded = False
+                return
             cast(LayerwiseKVPoolWorker, self.connector_worker).load_dflash_draft_kv()
 
     def wait_for_layer_load(self, layer_name: str) -> None:
@@ -478,13 +503,31 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         if self._mamba_state is not None:
             self._mamba_state.do_mamba_copy_for_layer(layer_name)
 
+    def has_pending_layerwise_load(self) -> bool:
+        """Whether this step has pool data whose per-layer load needs a copy."""
+        if not getattr(self, "use_layerwise", False):
+            return False
+        if getattr(self, "backend_name", "mooncake") != "memcache":
+            return True
+        if not self.has_connector_metadata():
+            return False
+        metadata = self._get_connector_metadata()
+        return any(
+            request.load_spec is not None and getattr(request.load_spec, "can_load", False)
+            for request in metadata.requests
+        )
+
     def prepare_mamba_state_copy(self, mamba_state_or_copy_bufs) -> bool:
         """Take over the mamba align pre-copy for this step.
 
         Each layer's copy is executed from :meth:`wait_for_layer_load` right
         after that layer's KV load (conv/ssm state included) completes.
         """
-        if not self.requires_mamba_state_copy_after_layer_load:
+        if (
+            not self.requires_mamba_state_copy_after_layer_load
+            or getattr(self, "_layerwise_loads_preloaded", False)
+            or not self.has_pending_layerwise_load()
+        ):
             return False
         if not hasattr(mamba_state_or_copy_bufs, "do_mamba_copy_for_layer"):
             raise TypeError(

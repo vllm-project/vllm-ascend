@@ -1,0 +1,14 @@
+apiVersion: release-notes/v1
+kind: bugfix
+areas:
+  - kv-transfer
+  - speculative-decoding
+issue:
+  - 23463
+  - 24149
+release-notes:
+  MemCache layerwise now keeps the safe PIECEWISE fallback unless
+  `enable_layerwise_full_graph` is explicitly enabled. The opt-in FULL
+  path drains layerwise reads and completes deferred Mamba copies before
+  replay when Python layer hooks are unavailable. GLM-5.3-Flash DFlash2
+  and MTP deployments can opt in after the Mamba copy lifecycle fix.
