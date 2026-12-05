@@ -16,10 +16,11 @@
 #
 """A3/A2 QFA INT8-GQA attention (quant_mode=12).
 
-``--kv-cache-dtype int8 (with QK_INT8_DYNAMIC_V_INT8 quant_type in the checkpoint)`` is the sole entry: the KV cache is packet-
-packed INT8 (PA_NZ paged K/V, TND Q with NT q_descale, per-token K
-descale stored per page, per-head static V descale). One QFA call per
-step covers decode and prefill alike.
+``--kv-cache-dtype int8`` with the checkpoint's ``QK_INT8_DYNAMIC_V_INT8``
+quant_type is the sole entry: the KV cache is packet-packed INT8 (PA_NZ
+paged K/V, TND Q with NT q_descale, per-token K descale stored per page,
+per-head static V descale). One QFA call per step covers decode and
+prefill alike.
 """
 
 from typing import TYPE_CHECKING
@@ -157,9 +158,9 @@ def qfa_int8_paged_cache_views(
 class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
     """INT8 KV cache backend computed by the A3 QFA paged operator.
 
-    Activated by ``--kv-cache-dtype int8 (with QK_INT8_DYNAMIC_V_INT8 quant_type in the checkpoint)`` alone (no recipe gate, the
-    mxfp8 precedent). Structure mirrors the C8-MXFP backend with INT8
-    semantics:
+    Activated by ``--kv-cache-dtype int8`` plus the checkpoint's
+    ``QK_INT8_DYNAMIC_V_INT8`` quant_type alone (no recipe gate, the mxfp8
+    precedent). Structure mirrors the C8-MXFP backend with INT8 semantics:
 
     - Cache: one raw INT8 allocation per layer, packet-packed
       ``[K(PA_NZ) | K_descale(FP32, (Bn,N,Bs)) | V(PA_NZ)]`` built by
@@ -181,10 +182,10 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         super().__init__(*args, **kwargs)
         if not AscendQFA3Int8Impl._logged:
             logger.info(
-                "A3 QFA INT8 KV cache attention enabled "
-                "(--kv-cache-dtype int8 (with QK_INT8_DYNAMIC_V_INT8 quant_type in the checkpoint)); one QFA call per step for "
-                "decode and prefill alike. KV written via the triton "
-                "scatter kernels over the packet views."
+                "A3 QFA INT8 KV cache attention enabled (--kv-cache-dtype "
+                "int8 with the QK_INT8_DYNAMIC_V_INT8 quant_type); one QFA "
+                "call per step for decode and prefill alike. KV written via "
+                "the triton scatter kernels over the packet views."
             )
             AscendQFA3Int8Impl._logged = True
         # Capture-safe constant: created lazily on first use (the eager

@@ -48,7 +48,9 @@ def _scatter_kv_payload_kernel(
     lane_offs = tl.arange(0, _LANE_BYTES)
     block = tl.load(block_ids_ptr + token * block_index_stride).to(tl.int64)
     pos = tl.load(pos_ids_ptr + token * pos_index_stride).to(tl.int64)
-    src_offs = (token * num_heads + head) * (num_frags * _LANE_BYTES) + frag_offs[:, None] * _LANE_BYTES + lane_offs[None, :]
+    src_offs = (
+        (token * num_heads + head) * (num_frags * _LANE_BYTES) + frag_offs[:, None] * _LANE_BYTES + lane_offs[None, :]
+    )
     value = tl.load(source_ptr + src_offs)
     dst_offs = (
         block * block_stride
