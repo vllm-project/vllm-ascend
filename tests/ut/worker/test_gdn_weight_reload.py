@@ -90,6 +90,7 @@ def _make_worker(model, use_v2=True):
     worker = NPUWorker.__new__(NPUWorker)
     worker.use_v2_model_runner = use_v2
     config = SimpleNamespace(model_config=SimpleNamespace(quantization=None), load_config=None, lora_config=None)
+    worker.vllm_config = config
 
     def load(**kwargs):
         with torch.no_grad():
