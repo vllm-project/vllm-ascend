@@ -24,8 +24,7 @@ def make_hc(use_combine, hc_per_branch_norm=True):
     module.hidden_size = 2560
     module.use_combine = use_combine
     module._textgr_enabled = hc_per_branch_norm
-    for name in ("_textgr_gamma", "_textgr_down", "_textgr_up", "_textgr_gate"):
-        module.register_buffer(name, None, persistent=False)
+    module._textgr_gamma = None
     module.hc_norm = nn.Linear(10240, 1, bias=False, dtype=torch.bfloat16, device="npu")
     module.hc_norm.weight.data = torch.randn(10240, device="npu", dtype=torch.bfloat16) * 0.1
     down = nn.Linear(10240, 336 if use_combine else 320, bias=False, dtype=torch.bfloat16, device="npu")
@@ -42,13 +41,16 @@ def reference_mix(module, x):
     groups = x.float().reshape(-1, 4, 2560)
     norm = groups * torch.rsqrt(groups.square().mean(-1, keepdim=True) + module.config.rms_norm_eps)
     norm = (norm.flatten(1) * (1 + module.hc_norm.weight.float())).to(x.dtype)
-    lowrank = F.linear(norm, module._textgr_down)
+    down = module.input_mix_weight_down_block_inject if module.use_combine else module.input_mix_weight_down
+    w_down = down.weight[: module.config.hc_lowrank] if module.use_combine else down.weight
+    lowrank = F.linear(norm, w_down)
     lowrank = F.silu(lowrank.float() / 4).to(x.dtype)
-    gates = F.linear(lowrank, module._textgr_up)
+    gates = F.linear(lowrank, module.input_mix_weight_up.weight)
     mixed = (norm.float() * gates.float().sigmoid()).reshape(-1, 4, 2560).mean(1).to(x.dtype)
     injection = None
     if module.use_combine:
-        injection = (2 * torch.sigmoid(F.linear(norm, module._textgr_gate).float() / 4)).to(x.dtype)
+        w_gate = down.weight[module.config.hc_lowrank : module.config.hc_lowrank + module.hc_count]
+        injection = (2 * torch.sigmoid(F.linear(norm, w_gate).float() / 4)).to(x.dtype)
     return mixed, injection
 
 

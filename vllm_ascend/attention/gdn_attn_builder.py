@@ -186,6 +186,8 @@ class GDNSpecDecodeMetadata:
     use_upstream_recurrent: bool = False
     # Adaptive FULL graphs retain padded token tensors as query lengths vary.
     use_upstream_conv: bool = False
+    # V2 keeps the same full-table layout during capture and short-query replay.
+    use_native_2d_state_indices: bool = False
 
 
 def _build_actual_seq_lengths(
@@ -674,14 +676,20 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                 # packed-index recurrent API bound.
                 use_upstream_recurrent = True
             else:
-                # Fixed-length verification only opts into the workaround
-                # on profiles with an observed native numerical failure.
+                # Retain the existing hardware-specific numerical workaround.
                 fallback_min_query_len = get_current_hardware_profile().gdn_fixed_spec_recurrent_fallback_min_query_len
                 use_upstream_recurrent = (
                     fallback_min_query_len is not None and self.num_spec + 1 >= fallback_min_query_len
                 )
+        # Select the index layout only after the existing recurrent route is
+        # decided. Current FLA supports full 2-D checkpoint rows; use the same
+        # layout for uniform graph capture and short-query replay.
+        use_native_2d_state_indices = bool(
+            self._USE_COMMON_KERNEL_METADATA and self.speculative_config and not use_upstream_recurrent
+        )
         attn_metadata.spec_decode_metadata = GDNSpecDecodeMetadata(
             use_upstream_recurrent=use_upstream_recurrent,
+            use_native_2d_state_indices=use_native_2d_state_indices,
             use_upstream_conv=bool(
                 self._USE_COMMON_KERNEL_METADATA
                 and self.speculative_config

@@ -59,10 +59,12 @@ from vllm_ascend.ops.triton.fla.fused_gdn_prepare import (
 from vllm_ascend.ops.triton.fla.fused_qkvzba_split_reshape import fused_qkvzba_split_reshape_cat
 from vllm_ascend.ops.triton.fla.utils import clear_ssm_states
 from vllm_ascend.ops.triton.gdn.gdn_recoverssm_verify import gdn_recoverssm_verify
+from vllm_ascend.ops.triton.layernorm_gated import gdn_rms_norm_packed_z
 from vllm_ascend.ops.triton.mamba.causal_conv1d import causal_conv1d_update_varlen, extract_last_width
 from vllm_ascend.ops.triton.mamba.state_index import gather_ssm_states, scatter_ssm_states_
 
 _PACKED_CONV_WEIGHT_NAME = "ascend_conv1d_weight"
+_PACKED_Z_HEAD_SIZE = 128
 
 
 @lru_cache(maxsize=1)
@@ -547,6 +549,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             hidden_states = torch.ops.vllm.pcp_gather_tokens(hidden_states, pcp_group.world_size, self.prefix)
         num_tokens = hidden_states.size(0)
         core_attn_out = None
+        packed_z = None
         if hasattr(self, "in_proj_qkv"):
             mixed_qkv, _ = self.in_proj_qkv(hidden_states)
             ba, _ = self.in_proj_ba(hidden_states)
@@ -580,6 +583,25 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     b, a = self._split_ba_for_tp(ba)
                     b = b.contiguous()
                     a = a.contiguous()
+
+                if (
+                    pcp_group is None
+                    and get_current_hardware_profile().supports(HardwareCapability.GDN_PACKED_Z_NORM)
+                    and self.head_v_dim == _PACKED_Z_HEAD_SIZE
+                    and mixed_qkvz.dtype == hidden_states.dtype == torch.bfloat16
+                    and mixed_qkvz.stride(-1) == 1
+                    and mixed_qkvz.size(-1) == qkv_size + z_size
+                    # Triton uses signed 32-bit offsets for packed rows.
+                    and (num_tokens - 1) * mixed_qkvz.stride(0) + mixed_qkvz.size(-1) <= 2**31
+                    and qkv_size % self.head_v_dim == 0
+                    and z_size == local_v_heads * self.head_v_dim
+                    and self.norm.norm_before_gate
+                    and self.norm.group_size is None
+                    and self.norm.bias is None
+                    and self.norm.weight.stride(-1) == 1
+                    and self.norm.activation in ("silu", "swish", "sigmoid")
+                ):
+                    packed_z = (mixed_qkvz, qkv_size // self.head_v_dim)
             else:
                 projected_states_qkvz, _ = self.in_proj_qkvz(hidden_states)
                 projected_states_ba, _ = self.in_proj_ba(hidden_states)
@@ -618,13 +640,23 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         # ============================================================
         # Part 3: Output Projection
         # ============================================================
-        z_shape_og = z.shape
-        # Reshape input data into 2D tensor
-        core_attn_out = core_attn_out.reshape(-1, core_attn_out.shape[-1])
-        z = z.reshape(-1, z.shape[-1])
-        core_attn_out = self.norm(core_attn_out, z)
-        core_attn_out = core_attn_out.reshape(z_shape_og)
-        core_attn_out = rearrange(core_attn_out, "... h d -> ... (h d)")
+        if packed_z is not None:
+            qkvz, z_head_offset = packed_z
+            core_attn_out = gdn_rms_norm_packed_z(
+                core_attn_out,
+                qkvz,
+                self.norm.weight,
+                self.norm.eps,
+                z_head_offset,
+                self.norm.activation,
+            )
+        else:
+            z_shape_og = z.shape
+            core_attn_out = core_attn_out.reshape(-1, core_attn_out.shape[-1])
+            z = z.reshape(-1, z.shape[-1])
+            core_attn_out = self.norm(core_attn_out, z)
+            core_attn_out = core_attn_out.reshape(z_shape_og)
+            core_attn_out = rearrange(core_attn_out, "... h d -> ... (h d)")
         out, _ = self.out_proj(core_attn_out)
         if pcp_group is not None:
             out = torch.ops.vllm.pcp_scatter_tokens(out, pcp_group.world_size, self.prefix)
@@ -1004,10 +1036,14 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                         beta=beta_spec.squeeze(0),
                         scale=key_spec.shape[-1] ** -0.5,
                         actual_seq_lengths=actual_seq_lengths,
-                        ssm_state_indices=_flatten_recurrent_state_indices(
-                            spec_state_indices_tensor,
-                            query_spec.shape[1],
-                            spec_causal_conv1d_meta.query_start_loc,
+                        ssm_state_indices=(
+                            spec_state_indices_tensor
+                            if attn_metadata.spec_decode_metadata.use_native_2d_state_indices
+                            else _flatten_recurrent_state_indices(
+                                spec_state_indices_tensor,
+                                query_spec.shape[1],
+                                spec_causal_conv1d_meta.query_start_loc,
+                            )
                         ),
                         num_accepted_tokens=spec_causal_conv1d_meta.num_accepted_tokens.to(torch.int32),
                         **recurrent_fusion_kwargs,

@@ -4,6 +4,7 @@
 import ast
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -167,7 +168,8 @@ def test_launcher_grid_strides_and_empty_batch(launch, tokens):
 
 
 @pytest.mark.parametrize("tokens,replicated", [(1, False), (4, False), (1024, False), (1025, False), (1024, True)])
-def test_actual_gdn_forward_dispatch(monkeypatch, launch, tokens, replicated):
+@pytest.mark.parametrize("packed_norm", [False, True])
+def test_actual_gdn_forward_dispatch(monkeypatch, launch, tokens, replicated, packed_norm):
     source = (ROOT / "vllm_ascend/attention/gdn.py").read_text()
     cls = next(
         n for n in ast.parse(source).body if isinstance(n, ast.ClassDef) and n.name == "AscendGatedDeltaNetAttention"
@@ -193,7 +195,23 @@ def test_actual_gdn_forward_dispatch(monkeypatch, launch, tokens, replicated):
         out.fill_(2)
 
     monkeypatch.setattr(torch.ops.vllm, "qwen_gdn_attention_core", core, raising=False)
+    norm = Mock(side_effect=lambda out, z: out * z)
+    norm.norm_before_gate, norm.group_size, norm.bias = True, None, None
+    norm.weight, norm.eps, norm.activation = torch.ones(128), 1e-6, "silu"
+
+    def packed(out, qkvz, weight, eps, offset, activation):
+        assert qkvz is x and offset == 64
+        assert weight is norm.weight and eps == norm.eps and activation == norm.activation
+        return out.flatten(1) * qkvz[:, offset * 128 :]
+
+    packed_op = Mock(side_effect=packed)
+    capability = SimpleNamespace(GDN_PACKED_Z_NORM="packed_z_norm")
+    profile = SimpleNamespace(supports=lambda cap: packed_norm and cap == capability.GDN_PACKED_Z_NORM)
     scope = {
+        "get_current_hardware_profile": lambda: profile,
+        "HardwareCapability": capability,
+        "_PACKED_Z_HEAD_SIZE": 128,
+        "gdn_rms_norm_packed_z": packed_op,
         "torch": torch,
         "rearrange": rearrange,
         "supports_gdn_prepare": supports,
@@ -211,10 +229,12 @@ def test_actual_gdn_forward_dispatch(monkeypatch, launch, tokens, replicated):
         head_v_dim=128,
         num_v_heads=32,
         prefix="test",
-        norm=lambda out, z: out * z,
+        norm=norm,
         _split_ba_for_tp=lambda ba: (ba[:, :32], ba[:, 32:64]),
     )
     output = scope["forward"](layer, torch.zeros(tokens, 1, dtype=torch.bfloat16))
+    assert packed_op.call_count == int(packed_norm)
+    assert norm.call_count == int(not packed_norm)
     assert torch.equal(output, 2 * original_x[:, 8192:])
     assert len(launch) == int(not replicated and tokens > 1)
     assert torch.equal(x, original_x) and torch.equal(ba, original_ba)

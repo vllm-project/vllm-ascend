@@ -8,12 +8,13 @@ from vllm.distributed.kv_transfer import get_kv_transfer_group, is_v1_kv_transfe
 
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSlidingWindowMLASpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
-    SpecReuseRules,
+    CacheReusePolicy,
     get_layerwise_reuse_layout,
 )
 
-DEEPSEEK_V4_SPEC_REUSE_RULES: SpecReuseRules = MappingProxyType(
-    {AscendMLAAttentionSpec: True, AscendSlidingWindowMLASpec: True}
+DEEPSEEK_V4_CACHE_REUSE_POLICY = CacheReusePolicy(
+    spec_reuse_rules=MappingProxyType({AscendMLAAttentionSpec: True, AscendSlidingWindowMLASpec: True}),
+    supported_backends=("memcache",),
 )
 
 
