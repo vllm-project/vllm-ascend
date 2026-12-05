@@ -100,6 +100,8 @@ class DeepseekV41DSparkSWACache(AscendDeepseekV41SWACache):
             cache_dtype_str=spec.cache_dtype_str,
             model_version=spec.model_version,
             bounded_replay=spec.bounded_replay,
+            lossless_decoder_replay_window=spec.lossless_decoder_replay_window,
+            lossless_decoder_warmup_tokens=spec.lossless_decoder_warmup_tokens,
         )
 
     def get_attn_backend(self):
@@ -110,6 +112,7 @@ class DeepseekV41DSparkAttention(DeepseekV41SWAAttention):
     """DeepSeek V4.1 DSpark draft attention layer."""
 
     swa_cache_cls = DeepseekV41DSparkSWACache
+    is_draft_attention = True
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)

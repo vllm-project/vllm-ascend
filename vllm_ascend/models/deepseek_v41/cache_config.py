@@ -48,7 +48,17 @@ def uses_a5_packed_cache() -> bool:
     return get_current_hardware_profile().supports(HardwareCapability.DSV41_PACKED_CACHE)
 
 
-def make_swa_cache_spec(*, block_size, window_size, head_size, dtype, cache_dtype, bounded_replay=False):
+def make_swa_cache_spec(
+    *,
+    block_size,
+    window_size,
+    head_size,
+    dtype,
+    cache_dtype,
+    bounded_replay=False,
+    lossless_decoder_replay_window=0,
+    lossless_decoder_warmup_tokens=0,
+):
     if uses_a5_packed_cache():
         if head_size != MLA_HEAD_DIM:
             raise ValueError(f"A5 DeepSeek V4.1 requires head size {MLA_HEAD_DIM}, got {head_size}")
@@ -65,6 +75,8 @@ def make_swa_cache_spec(*, block_size, window_size, head_size, dtype, cache_dtyp
         cache_dtype_str=cache_dtype,
         model_version="deepseek_v41",
         alignment=None,
+        lossless_decoder_replay_window=lossless_decoder_replay_window,
+        lossless_decoder_warmup_tokens=lossless_decoder_warmup_tokens,
         **declared_kwarg(AscendSlidingWindowMLASpec, "bounded_replay", bounded_replay),
     )
 
@@ -231,8 +243,18 @@ def _group_layer_specs(specs):
         for layer_tuple in layer_tuples
     ]
     # Stage-local SWA counts need not be divisible by the number of KV sources.
+    # Keep layers with distinct lossless replay bounds in separate groups so
+    # encoder SWA and decoder SWA never mix when the cut layer is not a
+    # multiple of the KV-source count.
     for names in zip_longest(*swa_columns):
-        groups.append({name: padded[name] for name in names if name is not None})
+        by_bounds: dict[tuple[int, int], dict[str, AscendSlidingWindowMLASpec]] = {}
+        for name in names:
+            if name is None:
+                continue
+            spec = padded[name]
+            key = (spec.lossless_decoder_replay_window, spec.lossless_decoder_warmup_tokens)
+            by_bounds.setdefault(key, {})[name] = spec
+        groups.extend(by_bounds.values())
 
     draft_names = [
         name

@@ -1,0 +1,13 @@
+pr: 24491
+entries:
+  - category: performance
+    text: >-
+      Added opt-in mathematically lossless bounded decoder SWA prefill replay
+      for DeepSeek-V4.1 under `--no-swa-bounded-replay` via
+      `additional_config={"enable_lossless_decoder_replay": true}`. On 4x Ascend
+      950PR (`TP4 EP4`, DeepSeek-V4.1-Flash FP8 + DSpark), this speeds up 30K
+      cold prefill by +73.0% and improves steady-state multi-turn coding
+      throughput by +11.8% to +15.7% while remaining bit-exact against full
+      40-layer prefill and preserving prefix caching.
+    model: DeepSeek-V4.1
+    hardware: [A5]
