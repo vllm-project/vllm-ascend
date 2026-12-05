@@ -1178,7 +1178,7 @@ class NPUWorker(GPUWorker):
             try:
                 bind_cpus(
                     self.local_rank,
-                    npu_id=current_platform.device_id_to_physical_device_id(self.local_rank),
+                    npu_id=current_platform.visible_device_id_to_physical_device_id(self.device.index),
                     migrate_memory=not (engram_config is not None and engram_config.cpu_offload),
                 )
             except Exception as e:
