@@ -32,6 +32,7 @@ from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.dsa_v1 import (
     AscendDSABackend,
+    _is_lora_wrapped,
     build_dspark_swa_indices,
     dsv4_dsa_overlap_stream,
     get_dspark_num_query_per_req,
@@ -79,6 +80,14 @@ def dsa_v41_forward(
     """Execute V4.1 attention behind an explicit graph side-effect boundary."""
     forward_context = get_forward_context()
     attn = forward_context.no_compile_layers[layer_name]
+    # LoRA activation swaps the linear modules in the model tree after the V1
+    # projection impl was built. ``dsa_forward`` re-binds its cached references
+    # on every call, but V4.1 runs through this boundary instead, so without the
+    # same refresh the O projection keeps reading the base layer and the
+    # adapter is dropped silently (``__getattr__`` still answers ``weight``).
+    sync_projection_layers = getattr(attn.dsa_attn.dsa_attn.impl, "sync_projection_layers", None)
+    if sync_projection_layers is not None:
+        sync_projection_layers(attn)
     attn.v41_impl.forward(attn, None, hidden_states, output)
 
 
@@ -440,6 +449,40 @@ class AscendDSAV41Impl:
         if self.role.is_kv_source:
             self._compress_and_write_caches(attn, hidden_states, cos, sin, metadata, metadata)
 
+    @staticmethod
+    def _prolog_uses_lora(attn) -> bool:
+        """True when Q/KV or indexer prolog projections owe an adapter delta.
+
+        The overlapped and fused QW paths read base weights directly and never
+        run the LoRA wrapper's ``forward``. V4.1 resolves its projections from
+        the live attention module instead of caching them, so the check has to
+        happen per call rather than once at construction time like ``dsa_v1``
+        does.
+        """
+        indexer = getattr(attn, "indexer", None)
+        return any(
+            _is_lora_wrapped(layer)
+            for layer in (
+                getattr(attn, "wq_a", None),
+                getattr(attn, "wq_b", None),
+                getattr(attn, "wkv", None),
+                getattr(indexer, "wq_b", None),
+                getattr(indexer, "weights_proj", None),
+            )
+        )
+
+    def _overlap_enabled(self, attn) -> bool:
+        """Multi-stream overlap reads ``weight`` directly, so adapters disable it."""
+        return self.multistream_dsv4_dsa_overlap and not self._prolog_uses_lora(attn)
+
+    def _use_fused_prologue_qw(self, attn) -> bool:
+        """True when main Q and indexer can share pre-quantized MXFP8 ``qr``."""
+        return (
+            self.role.is_index_source
+            and getattr(getattr(attn, "indexer", None), "fused_prologue_qw", None) is not None
+            and not self._prolog_uses_lora(attn)
+        )
+
     def _prepare_inputs_and_caches(self, attn, hidden_states, metadata, metadata_by_prefix):
         return self._preprocess(attn, hidden_states, metadata, metadata)
 
@@ -455,12 +498,12 @@ class AscendDSAV41Impl:
             if hidden_states.shape[0]
             else (None, None)
         )
-        if hidden_states.shape[0] and self.multistream_dsv4_dsa_overlap:
+        if hidden_states.shape[0] and self._overlap_enabled(attn):
             q, qr = self._multistream_qkv(attn, hidden_states, cos, sin, local_metadata.swa)
         else:
             if hidden_states.shape[0]:
                 qr = attn.q_norm(attn.wq_a(hidden_states))
-                if self.role.is_index_source and attn.indexer.fused_prologue_qw is not None:
+                if self._use_fused_prologue_qw(attn):
                     projection = attn.dsa_attn.dsa_attn.impl.cv_wq_b
                     qr = projection.quantize(qr)
                     q = projection.matmul(*qr, bias=attn.wq_b.bias).unflatten(-1, (-1, attn.head_dim))
@@ -502,7 +545,7 @@ class AscendDSAV41Impl:
         if not self.role.has_long_context or not self.role.is_index_source:
             return None
         indexer = attn.indexer
-        if getattr(indexer, "fused_prologue_qw", None) is not None:
+        if self._use_fused_prologue_qw(attn):
             query, query_scale, weights = indexer.project_fused(hidden_states, *qr, cos, sin)
             # Packed Q itself carries token/head geometry; no BF16 placeholder
             # or conversion is needed by the selection/cache-empty paths.
@@ -609,7 +652,7 @@ class AscendDSAV41Impl:
         main_stream.wait_stream(aux_stream)
         if write_cache_on_main:
             self._write_swa_cache(attn, swa_metadata, kv.squeeze(1))
-        if self.role.is_index_source and attn.indexer.fused_prologue_qw is not None:
+        if self._use_fused_prologue_qw(attn):
             qr = (q_b_quant, q_b_scale)
         return q, qr
 
