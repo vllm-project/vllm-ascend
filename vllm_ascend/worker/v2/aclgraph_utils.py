@@ -123,6 +123,14 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         if super().needs_capture():
             set_graph_params(self.capture_sizes)
 
+    def run_pw_graph(self, model: nn.Module, model_inputs: dict[str, Any]) -> Any:
+        # Breakable replay bypasses model forward pre-hooks.
+        if self.use_breakable_cg:
+            prepare = getattr(self.model_runner.model_state, "prepare_engram_for_piecewise_replay", None)
+            if prepare is not None:
+                prepare()
+        return super().run_pw_graph(model, model_inputs)
+
     def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """Override run_fullgraph to update full graph params in run_fullgraph."""
         num_tokens = desc.num_tokens

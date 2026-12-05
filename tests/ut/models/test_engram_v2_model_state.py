@@ -12,6 +12,7 @@ from vllm.config import CUDAGraphMode
 from vllm_ascend.models.deepseek_v41 import model as model_mod
 from vllm_ascend.models.deepseek_v41.engram import model_state as state_mod
 from vllm_ascend.ops.triton import engram_lookback
+from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 
 
 @pytest.fixture
@@ -355,6 +356,27 @@ def test_state_dummy_capture_primes_and_refills_window(runtime, monkeypatch):
     assert result["lookback_token_ids"] is state.lookback_token_ids
     model.prime_engram_v2_graph_inputs.assert_called_once_with(4)
     assert result["engram_mask"] == "mask"
+
+
+def test_breakable_piecewise_replay_refreshes_bound_engram_rows(runtime, monkeypatch):
+    model = make_model()
+    state = make_state(model, monkeypatch)
+    captured = state.prepare_engram_dummy_inputs(1, 2)["engram_lookups"][1][:2, 0]
+    manager = object.__new__(ModelAclGraphManager)
+    manager.model_runner = SimpleNamespace(model_state=state)
+    manager.use_breakable_cg = True
+    # Replay reads the captured address without entering the model's pre-hook.
+    manager.breakable_cg_runner = lambda **kwargs: captured.clone()
+
+    def lookup(tokens, *args, output_buffers, **kwargs):
+        output_buffers[1][:2, 0].copy_(tokens)
+
+    model.prepare_engram = Mock(side_effect=lookup)
+    for tokens in (torch.tensor([3, 5]), torch.tensor([7, 2])):
+        state._engram_inputs = dict(input_ids=tokens, positions=torch.arange(2), cg_mode=CUDAGraphMode.PIECEWISE)
+        rows = manager.run_pw_graph(model, {})
+        torch.testing.assert_close(rows, tokens.to(rows.dtype))
+    assert model.prepare_engram.call_count == 2
 
 
 def test_state_without_engram_window_is_passthrough(runtime, monkeypatch):
