@@ -7,9 +7,14 @@ static constexpr uint32_t kKimiHiddenSize = 7168;
 static constexpr uint32_t kKimiRankCount = 8;
 static constexpr uint32_t kKimiTileRowsPerRank = 96;
 static constexpr uint32_t kKimiTileRows = kKimiRankCount * kKimiTileRowsPerRank;
+static constexpr uint32_t kKimiPipelineRowsPerRank = 144;
+static constexpr uint32_t kKimiPipelinePanels = 2;
+static constexpr uint32_t kKimiPipelinePanelWidth = kKimiHiddenSize / kKimiPipelinePanels;
+static constexpr uint32_t kKimiPipelinePanelRowsPerRank = kKimiPipelineRowsPerRank * kKimiPipelinePanels;
 static constexpr uint32_t kKimiCubeCores = 32;
 static constexpr uint32_t kKimiVectorCores = 64;
 static constexpr uint32_t kKimiSlotCount = 2;
+static constexpr uint64_t kKimiSlotBytes = 16ULL * 1024 * 1024;
 static constexpr uint64_t kKimiFlagRegionBytes = 8192ULL;
 
 struct alignas(64) KimiMMReduceScatterComm {

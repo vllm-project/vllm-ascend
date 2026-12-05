@@ -90,7 +90,7 @@ constexpr uint64_t kUbMultiPortPathAttrVal = 3ULL;
 struct KimiMMReduceScatterContext {
     int32_t device_id = 0;
     uint32_t rank = 0;
-    uint64_t slot_data_bytes = 6ULL * 1024 * 1024;
+    uint64_t slot_data_bytes = kKimiSlotBytes;
     uint64_t sym_total_bytes = 0;
     uint64_t ready_flag_off = 0;
     uint64_t done_flag_off = 0;
@@ -454,10 +454,14 @@ std::optional<at::Tensor> kimi_mm_reducescatter(
     const auto m = static_cast<uint64_t>(input.size(0));
     const auto plan = decodePlan(m);
     const bool fullWidth = plan.route == KimiMixRoute::FullDirectUb;
-    const uint64_t columns = fullWidth ? kKimiHiddenSize : kKimiHiddenSize - plan.left_columns;
-    const uint64_t capacity = fullWidth ? kKimiSlotCount * ctx->slot_data_bytes : ctx->slot_data_bytes;
-    const uint64_t tileRows = std::min<uint64_t>(m, kKimiTileRows);
-    TORCH_CHECK(tileRows * columns * sizeof(at::BFloat16) <= capacity, "The projection tile exceeds its Direct-UB slot");
+    const bool usesLargePipeline = m > kKimiTileRows;
+    const uint64_t columns = usesLargePipeline ? kKimiPipelinePanelWidth
+        : (fullWidth ? kKimiHiddenSize : kKimiHiddenSize - plan.left_columns);
+    const uint64_t tileRows = usesLargePipeline
+        ? kKimiRankCount * kKimiPipelinePanelRowsPerRank
+        : m;
+    TORCH_CHECK(tileRows * columns * sizeof(at::BFloat16) <= ctx->slot_data_bytes,
+                "The projection tile exceeds its Direct-UB slot");
 
     const int64_t rows = m / kKimiRankCount;
     using GetFormat = int64_t(const Tensor&);
