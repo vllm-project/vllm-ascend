@@ -1,0 +1,13 @@
+pr: 22470
+entries:
+  - category: performance
+    text: >-
+      Model Runner V2 on Ascend A3 automatically overlaps DeepSeek V4.1 SAS
+      and QLI metadata preparation with independent model computation in
+      eager and FULL graph execution. This path requires PP/DCP size one
+      and a configuration without LoRA or packed cache.
+      During eager SWA bounded replay, batch metadata can overlap CPU data
+      parallel coordination and compact PCP metadata can run alongside
+      earlier model layers.
+    model: deepseek-v4.1
+    hardware: [A3]
