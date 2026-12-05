@@ -104,6 +104,8 @@ def attach_bus_worker(proc: Any, *, name: str = "ut-bus") -> Any:
     worker.start()
     proc._bus_worker = worker
     proc._merged_bus_inflight = False
+    # P10: src-inline wave result (None = worker/async path this wave).
+    proc._bus_inline_result = None
     proc._pending_merged_bus_dump_jobs = []
     proc._pending_merged_bus_can_dump = False
     proc._pending_merged_bus_is_first = False

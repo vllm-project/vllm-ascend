@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import threading
 import time
 from collections import deque
@@ -373,6 +374,13 @@ class RequestGuardState:
     # In-flight KV dump arms (queued → drain/drop). Reap waits so finished
     # requests can still complete an already-armed dump_kv (+1 wave).
     dump_jobs: int = 0
+    # In-flight rare_chars D2H+feed jobs (RareLogprobFeedQueue). Reap waits
+    # so clear_finished cannot wipe detector rows while delayed feeds run, and
+    # finish_rare_chars is deferred until these pins drain.
+    rare_feed_jobs: int = 0
+    # Set when rare_feed_jobs was force-zeroed past max_deferred_waves. Look-ahead
+    # may still be incomplete — reap must skip finish_rare_chars for this req.
+    rare_feed_force_cleared: bool = False
 
 
 class RequestGuardStore:
@@ -393,6 +401,11 @@ class RequestGuardStore:
         self.max_deferred_waves = MAX_DEFERRED_REAP_WAVES
         self._reaped_ring: deque[str] = deque()
         self._reaped_set: set[str] = set()
+        # Ids whose rare pins were force-dropped past ``max_deferred_waves``.
+        # Unlike the bounded reaped ring this never expires: a late FeedQueue
+        # job for a force-cleared request must be rejected even after the id
+        # was evicted from the ring (S2). Cleared on same-id new request.
+        self._force_cleared: set[str] = set()
         # B1: replaces the dead store-side sample-wave FIFO — the processor
         # injects WaveTracker.pending so reap waits for async output drains.
         self._drain_probe: Callable[[str], bool] | None = None
@@ -408,8 +421,16 @@ class RequestGuardStore:
         self._reaped_set.add(rid)
 
     def _discard_reaped_locked(self, rid: str) -> None:
-        """Drop reaped tracking when a new live request starts (caller holds lock)."""
+        """Drop reaped tracking when a new live request starts (caller holds lock).
+
+        Keeps ``_reaped_set`` and ``_reaped_ring`` in 1:1 sync: a zombie revival
+        that discards the set entry must also drop the stale ring entry, or the
+        next eviction of that duplicate would un-mark a still-tracked id (G9).
+        """
         self._reaped_set.discard(rid)
+        self._force_cleared.discard(rid)
+        with contextlib.suppress(ValueError):
+            self._reaped_ring.remove(rid)
 
     @classmethod
     def get(cls) -> RequestGuardStore:
@@ -532,6 +553,63 @@ class RequestGuardStore:
                 if state is not None and state.dump_jobs > 0:
                     state.dump_jobs -= 1
 
+    def add_rare_feed_jobs(self, req_ids: Iterable[str] | None) -> None:
+        """Pin reqs until async rare_chars D2H+feed completes.
+
+        Never resurrects a reaped or force-cleared request: a late feed after
+        reap must not recreate Store state.
+        """
+        if not req_ids:
+            return
+        with self._lock:
+            for raw in req_ids:
+                if not raw:
+                    continue
+                rid = str(raw)
+                if rid in self._reaped_set or rid in self._force_cleared:
+                    continue
+                state = self._by_req.get(rid)
+                if state is None:
+                    # Unknown late pin (S2): never seen live and not finished.
+                    # Creating state here would orphan it — ``list_reapable``
+                    # only scans ``_finished``.
+                    continue
+                if state.rare_feed_force_cleared:
+                    continue
+                state.rare_feed_jobs += 1
+
+    def accept_rare_feed(self, req_id: str) -> bool:
+        """True when a late/async rare feed may still update detector state.
+
+        Unknown ids are rejected (S2): every legal feed path pins the request
+        via ``add_rare_feed_jobs`` before the job is submitted, so a stateless
+        id at feed time is a late job for an already-cleared request — possibly
+        evicted from the bounded reaped ring. Rejecting it keeps the detector
+        from allocating a row that ``list_reapable`` will never free.
+        Reaped / force-cleared ids are likewise rejected.
+        """
+        if not req_id:
+            return False
+        rid = str(req_id)
+        with self._lock:
+            if rid in self._reaped_set or rid in self._force_cleared:
+                return False
+            state = self._by_req.get(rid)
+            if state is None:
+                return False
+            return not state.rare_feed_force_cleared
+
+    def finish_rare_feed_jobs(self, req_ids: Iterable[str] | None) -> None:
+        if not req_ids:
+            return
+        with self._lock:
+            for raw in req_ids:
+                if not raw:
+                    continue
+                state = self._by_req.get(str(raw))
+                if state is not None and state.rare_feed_jobs > 0:
+                    state.rare_feed_jobs -= 1
+
     def is_request_finished(self, req_id: str) -> bool:
         """True when Store has marked this req finished (not merely unknown)."""
         if not req_id:
@@ -557,7 +635,14 @@ class RequestGuardStore:
         with self._lock:
             return rid not in self._reaped_set
 
-    def _ready_to_reap_locked(self, state: RequestGuardState, *, current_wave: int) -> bool:
+    def _reap_verdict_locked(self, state: RequestGuardState, *, current_wave: int) -> bool | None:
+        """Store-local reap decision (side effects included), under ``_lock``.
+
+        Returns True (reapable now), False (pinned / inside the defer window),
+        or None — defer window open with no pins, so the caller must consult
+        the drain probe, which takes the WaveTracker lock and must run
+        **outside** the store lock (P7).
+        """
         # Defer-cap first: a finished req must not linger past it even if the
         # drain probe is stuck (dropped AsyncOutput / dead consumer).
         mark = state.finish_mark_wave
@@ -569,19 +654,46 @@ class RequestGuardStore:
                 return True
             mark = int(current_wave)
             state.finish_mark_wave = mark
+        # Rare logprob feeds should complete before clear. Soft-defer for one
+        # ``max_deferred_waves`` window; then force-reap so a stuck waiter
+        # cannot pin request state forever.
+        if state.rare_feed_jobs > 0:
+            age = int(current_wave) - mark
+            cap = int(self.max_deferred_waves)
+            if age < cap:
+                return False
+            # Past cap: drop pins so Store/detectors can clear. Mark incomplete so
+            # _reap_finished_requests skips finish_rare_chars (look-ahead untrustworthy).
+            if age == cap or (cap > 0 and age % cap == 0):
+                logger.warning(
+                    "[runtime_guard reap] force clear for req=%s rare_feed_jobs=%s "
+                    "age_waves=%s; skip rare finish (incomplete feed)",
+                    state.req_id,
+                    state.rare_feed_jobs,
+                    age,
+                )
+            state.rare_feed_jobs = 0
+            state.rare_feed_force_cleared = True
+            # Remember past the ring: this request still has a queued FeedQueue
+            # job that must be rejected whenever it finally runs (S2).
+            self._force_cleared.add(state.req_id)
         if state.cpu_jobs > 0 or state.dump_jobs > 0:
             if int(current_wave) - mark < int(self.max_deferred_waves):
                 return False
         if int(current_wave) - mark >= int(self.max_deferred_waves):
             return True
+        return None
+
+    def _probe_reapable(self, req_id: str) -> bool:
+        """Drain-probe one request outside the store lock (P7)."""
         probe = self._drain_probe
-        if probe is not None:
-            try:
-                return not probe(state.req_id)
-            except Exception:
-                logger.debug("[runtime_guard reap] drain probe failed for %s", state.req_id, exc_info=True)
-                return True
-        return True
+        if probe is None:
+            return True
+        try:
+            return not probe(req_id)
+        except Exception:
+            logger.debug("[runtime_guard reap] drain probe failed for %s", req_id, exc_info=True)
+            return True
 
     def list_req_ids(self) -> list[str]:
         """All request ids currently held in the store (live + finished)."""
@@ -592,14 +704,51 @@ class RequestGuardStore:
         """Finished reqs whose drain probe is clear (or past defer cap).
 
         Scans only the finished index (O(finished)), not every live request.
+        P7: the store-local verdicts run under ``_lock`` (they mutate
+        finish_mark_wave / force-clear pins), but drain probes — one
+        WaveTracker lock acquisition per request — moved outside the store
+        lock: probing per-req under the store lock blocked the FeedQueue
+        thread's pin updates whenever the finished set grew.
         """
         w = int(current_wave)
         with self._lock:
             out: list[str] = []
+            probe_ids: list[str] = []
             for rid in self._finished:
-                if self._ready_to_reap_locked(self._by_req[rid], current_wave=w):
+                state = self._by_req.get(rid)
+                if state is None:
+                    continue
+                verdict = self._reap_verdict_locked(state, current_wave=w)
+                if verdict is True:
                     out.append(rid)
-            return out
+                elif verdict is None:
+                    probe_ids.append(rid)
+        for rid in probe_ids:
+            if self._probe_reapable(rid):
+                out.append(rid)
+        return out
+
+    def partition_rare_finish_reapable(self, reapable: Iterable[str] | None) -> tuple[list[str], list[str]]:
+        """Split reapable ids into (finishable, force_cleared_incomplete).
+
+        ``rare_feed_force_cleared`` means pins were dropped past
+        ``max_deferred_waves``; look-ahead finish would be untrustworthy.
+        """
+        if not reapable:
+            return [], []
+        finishable: list[str] = []
+        incomplete: list[str] = []
+        with self._lock:
+            for raw in reapable:
+                if not raw:
+                    continue
+                rid = str(raw)
+                state = self._by_req.get(rid)
+                if state is not None and state.rare_feed_force_cleared:
+                    incomplete.append(rid)
+                else:
+                    finishable.append(rid)
+        return finishable, incomplete
 
     def clear(
         self,
@@ -671,7 +820,10 @@ class RequestGuardStore:
                     # can reap this zombie instead of leaving finished=False forever.
                     state.finished = True
                     self._finished.add(rid)
-                    self._reaped_set.discard(rid)
+                    # Keep set/ring in sync (G9): discarding only the set would
+                    # leave a duplicate ring entry whose later eviction un-marks
+                    # this id while it is still tracked.
+                    self._discard_reaped_locked(rid)
                 self._by_req[rid] = state
             state.output_token_ids.extend(token_ids)
             return len(state.output_token_ids)

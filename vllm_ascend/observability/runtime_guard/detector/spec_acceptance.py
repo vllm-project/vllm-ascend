@@ -25,7 +25,7 @@ import torch
 from vllm.distributed.parallel_state import get_pp_group
 
 from vllm_ascend.logger import init_logger_ascend
-from vllm_ascend.observability.runtime_config._defaults import SPEC_SHORT_LOG_INTERVAL_SECONDS
+from vllm_ascend.observability.runtime_config._internal import SPEC_SHORT_LOG_INTERVAL_SECONDS
 from vllm_ascend.observability.runtime_config.schema import ConfigField, DetectorSchema
 from vllm_ascend.observability.runtime_guard.detector.base import ConfigBackedDetector, resolve_batch_req_ids
 from vllm_ascend.observability.runtime_guard.io import output_token_count_for_request

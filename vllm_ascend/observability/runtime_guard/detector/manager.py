@@ -29,6 +29,7 @@ from vllm_ascend.observability.runtime_guard.detector.base import (
     resolve_batch_req_ids,
 )
 from vllm_ascend.observability.runtime_guard.detector.logits_finite import LogitsFiniteDetector
+from vllm_ascend.observability.runtime_guard.detector.rare_chars import RareCharsDetector
 from vllm_ascend.observability.runtime_guard.detector.spec_acceptance import SpecAcceptanceDetector
 from vllm_ascend.observability.runtime_guard.detector.token_repeat import TokenRepeatDetector
 from vllm_ascend.observability.runtime_guard.io import RequestIoSnapshotManager
@@ -80,11 +81,16 @@ class DetectorManager:
             runtime_config=runtime_config,
             runner=runner,
         )
+        self._rare_chars_det = RareCharsDetector(
+            runtime_config=runtime_config,
+            runner=runner,
+        )
         self._registry = DetectorRegistry()
         for det in (
             self._spec_det,
             self._token_repeat_det,
             self._logits_finite_det,
+            self._rare_chars_det,
         ):
             self._registry.register(det)
 
@@ -161,11 +167,38 @@ class DetectorManager:
         return bool(self._spec_det.enabled)
 
     def token_repeat_enabled(self) -> bool:
-        """``token_repeat`` only. ``logits_finite`` does not use this path."""
+        """``token_repeat`` only. ``logits_finite`` / ``rare_chars`` do not use this path."""
         if self._runtime_config is not None and self._runtime_config.hot_reload_enabled:
             # Live flag only; full refresh happens in check_all → _precheck.
             return bool(self._runtime_config.detector_get("token_repeat", "enabled", False))
         return bool(self._token_repeat_det.enabled)
+
+    def rare_chars_enabled(self) -> bool:
+        """True when Guard should stash logits and run rare_chars.
+
+        False when JSON ``enabled`` is off, or after a process-local warmup/
+        native-bind failure latch (cleared when config disables rare_chars).
+        """
+        if self._runtime_config is not None and self._runtime_config.hot_reload_enabled:
+            cfg_on = bool(self._runtime_config.detector_get("rare_chars", "enabled", False))
+        else:
+            cfg_on = bool(self._rare_chars_det.enabled)
+        if not cfg_on:
+            self._rare_chars_det.note_config_disabled()
+            return False
+        return not self._rare_chars_det.warmup_failed
+
+    def warmup_rare_chars(self, tokenizer: Any | None = None) -> None:
+        """Build rare_chars tables from the served tokenizer (no-op when disabled)."""
+        # Use config enable (not the fail latch) so a fresh process can warm up.
+        if self._runtime_config is not None and self._runtime_config.hot_reload_enabled:
+            cfg_on = bool(self._runtime_config.detector_get("rare_chars", "enabled", False))
+        else:
+            self._rare_chars_det.refresh_from_config()
+            cfg_on = bool(self._rare_chars_det.enabled)
+        if not cfg_on or self._rare_chars_det.warmup_failed:
+            return
+        self._rare_chars_det.warmup(tokenizer)
 
     def check_after_spec(
         self,
@@ -282,3 +315,20 @@ class DetectorManager:
             skip_req_ids=skip,
         )
         return []
+
+    def finish_rare_chars(self, req_ids: list[str] | set[str] | tuple[str, ...]) -> list[Incident]:
+        """Flush rare_chars look-ahead state when requests finish.
+
+        P9: one batched detector call (single lock + single GIL-releasing
+        native crossing) instead of a per-request loop. The reap path used to
+        hold the detector lock ~220 us per request of Python, which starved
+        the config-bus worker's Gloo due-broadcast under TP.
+        """
+        if not self.rare_chars_enabled():
+            return []
+        # Order-preserving dedup: a reap list may repeat a req (MTP / late
+        # feed), and the old per-request loop tolerated that naturally.
+        ids = list(dict.fromkeys(str(rid) for rid in req_ids if rid))
+        if not ids:
+            return []
+        return list(self._rare_chars_det.finish_requests(ids))
