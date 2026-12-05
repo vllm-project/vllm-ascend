@@ -36,21 +36,27 @@ def test_supported_config_passes():
 
 
 def test_rejects_prefill_context_parallelism():
-    with patch(DEVICE_PATCH, return_value=AscendDeviceType.A3):
-        with pytest.raises(NotImplementedError, match="prefill context parallelism"):
-            _impl_with(_config(pcp=2))._validate_supported_config()
+    with (
+        patch(DEVICE_PATCH, return_value=AscendDeviceType.A3),
+        pytest.raises(NotImplementedError, match="prefill context parallelism"),
+    ):
+        _impl_with(_config(pcp=2))._validate_supported_config()
 
 
 def test_rejects_skip_layers():
-    with patch(DEVICE_PATCH, return_value=AscendDeviceType.A3):
-        with pytest.raises(NotImplementedError, match="skip-layers"):
-            _impl_with(_config(skip_layers=["model.layers.3.self_attn"]))._validate_supported_config()
+    with (
+        patch(DEVICE_PATCH, return_value=AscendDeviceType.A3),
+        pytest.raises(NotImplementedError, match="skip-layers"),
+    ):
+        _impl_with(_config(skip_layers=["model.layers.3.self_attn"]))._validate_supported_config()
 
 
 def test_rejects_unsupported_device():
-    with patch(DEVICE_PATCH, return_value=AscendDeviceType.A5):
-        with pytest.raises(NotImplementedError, match="A2/A3 hardware"):
-            _impl_with(_config())._validate_supported_config()
+    with (
+        patch(DEVICE_PATCH, return_value=AscendDeviceType.A5),
+        pytest.raises(NotImplementedError, match="A2/A3 hardware"),
+    ):
+        _impl_with(_config())._validate_supported_config()
 
 
 class _Layer(torch.nn.Module):
