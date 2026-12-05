@@ -516,6 +516,12 @@ class FIAParamProvider:
     is_draft_model: bool = False
     is_non_pa: bool = False
     diffusion_causal: bool | None = None
+    head_size: int | None = None
+    num_heads: int | None = None
+    num_kv_heads: int | None = None
+    input_layout: str = "TND"
+    sparse_mode: int = 3
+    next_tokens: int = 2147483647
 
     def resolve(self, attn_metadata) -> dict[str, Any]:
         metadata = attn_metadata[self.layer_name]
@@ -537,6 +543,30 @@ class FIAParamProvider:
         if self.sliding_window is None and getattr(metadata, "max_query_len", 0) == 1:
             params["atten_mask"] = None
             params["sparse_mode"] = 0
+        if (
+            not self.is_non_pa
+            and self.head_size is not None
+            and self.num_heads is not None
+            and self.num_kv_heads is not None
+        ):
+            split_kwargs = {
+                "input_layout": self.input_layout,
+                "sparse_mode": params.get("sparse_mode", self.sparse_mode),
+                "next_tokens": self.next_tokens,
+                "actual_seq_lengths": params["actual_seq_lengths"],
+                "actual_seq_lengths_kv": params["actual_seq_lengths_kv"],
+                "block_table": params.get("block_table", getattr(metadata, "block_tables", None)),
+            }
+            updated = DeviceOperator.split_fia_tnd_head256_chunked_queries(
+                head_size=self.head_size,
+                num_heads=self.num_heads,
+                num_key_value_heads=self.num_kv_heads,
+                kwargs=split_kwargs,
+            )
+            if updated is not split_kwargs:
+                params["actual_seq_lengths"] = updated["actual_seq_lengths"]
+                params["actual_seq_lengths_kv"] = updated["actual_seq_lengths_kv"]
+                params["block_table"] = updated["block_table"]
         return params
 
 
@@ -742,6 +772,35 @@ class AscendAttentionBackendImpl(AttentionImpl):
             key = key.contiguous()
             value = value.contiguous()
 
+        base_task_kwargs = {
+            "query": query,
+            "key": key,
+            "value": value,
+            "atten_mask": attn_mask,
+            "block_table": block_table,
+            "input_layout": input_layout,
+            "block_size": block_size,
+            "actual_seq_lengths": actual_seq_lengths_q,
+            "actual_seq_lengths_kv": actual_seq_lengths_kv,
+            "num_key_value_heads": self.num_kv_heads,
+            "num_heads": self.num_heads,
+            "pre_tokens": pre_tokens,
+            "next_tokens": next_tokens,
+            "scale": self.scale,
+            "sparse_mode": sparse_mode,
+            **extra_args,
+        }
+        task_kwargs = (
+            DeviceOperator.split_fia_tnd_head256_chunked_queries(
+                head_size=self.head_size,
+                num_heads=self.num_heads,
+                num_key_value_heads=self.num_kv_heads,
+                kwargs=base_task_kwargs,
+            )
+            if block_table is not None
+            else base_task_kwargs
+        )
+
         use_max_workspace = self._use_max_workspace_for_fia_graph
         workspace_key: str | tuple = _FIA_WORKSPACE_KEY
         is_diffusion = isinstance(getattr(attn_metadata, "diffusion_causal", None), torch.Tensor)
@@ -758,47 +817,15 @@ class AscendAttentionBackendImpl(AttentionImpl):
             )
         workspace = get_capture_resource(
             workspace_key,
-            lambda: torch_npu._npu_fused_infer_attention_score_get_max_workspace(
-                query=query,
-                key=key,
-                value=value,
-                atten_mask=attn_mask,
-                block_table=block_table,
-                input_layout=input_layout,
-                block_size=block_size,
-                actual_seq_lengths=actual_seq_lengths_q,
-                actual_seq_lengths_kv=actual_seq_lengths_kv,
-                num_key_value_heads=self.num_kv_heads,
-                num_heads=self.num_heads,
-                pre_tokens=pre_tokens,
-                next_tokens=next_tokens,
-                scale=self.scale,
-                sparse_mode=sparse_mode,
-                **extra_args,
-            ),
+            lambda: torch_npu._npu_fused_infer_attention_score_get_max_workspace(**task_kwargs),
             use_max_workspace,
         )
         register_task(
             torch_npu.npu_fused_infer_attention_score.out,
             {
-                "query": query,
-                "key": key,
-                "value": value,
-                "atten_mask": attn_mask,
-                "block_table": block_table,
-                "input_layout": input_layout,
-                "block_size": block_size,
-                "actual_seq_lengths": actual_seq_lengths_q,
-                "actual_seq_lengths_kv": actual_seq_lengths_kv,
-                "num_key_value_heads": self.num_kv_heads,
-                "num_heads": self.num_heads,
-                "pre_tokens": pre_tokens,
-                "next_tokens": next_tokens,
-                "scale": self.scale,
-                "sparse_mode": sparse_mode,
+                **task_kwargs,
                 "workspace": workspace,
                 "out": [output_view, softmax_lse],
-                **extra_args,
             },
             FIAParamProvider(
                 self._layer_name,
@@ -806,6 +833,12 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 _EXTRA_CTX.is_draft_model,
                 is_non_pa=block_table is None,
                 diffusion_causal=attn_metadata.causal if is_diffusion else None,
+                head_size=self.head_size,
+                num_heads=self.num_heads,
+                num_kv_heads=self.num_kv_heads,
+                input_layout=input_layout,
+                sparse_mode=sparse_mode,
+                next_tokens=next_tokens,
             ),
         )
         return output, num_tokens
