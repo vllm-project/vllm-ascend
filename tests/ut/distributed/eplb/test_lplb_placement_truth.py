@@ -219,6 +219,37 @@ class TestPlannerReliefContract(unittest.TestCase):
         c = planner._prune_replicas(phys, ranks, 3, 0)
         self.assertNotEqual(a[0], c[0])
 
+    def test_prune_replicas_load_aware(self):
+        """负载感知选择（12-06 升级，sim_ksubset：k4_rot 53.1 vs k4_best 34.8）。"""
+        planner = self._planner()
+        planner._relief_max_dup = 4
+        phys = [r * SLOTS + 16 for r in range(8)] + [17]  # 9 副本，rank0 双槽
+        ranks = [r for r in range(8)] + [0]
+        # rank 静态负载递减：贪心应选最轻的 rank 7..4，避开重 rank0
+        base = [100.0, 90.0, 80.0, 70.0, 60.0, 50.0, 40.0, 30.0]
+        planner.pruned_replica_groups = 0
+        p, r = planner._prune_replicas(phys, ranks, 0, 0, tok=50, rank_base=base)
+        self.assertEqual(r, [4, 5, 6, 7])  # 最轻 4 个 rank（升序返回）
+        self.assertEqual(p, [4 * SLOTS + 16, 5 * SLOTS + 16,
+                             6 * SLOTS + 16, 7 * SLOTS + 16])
+        self.assertEqual(planner.pruned_replica_groups, 1)
+        # tok/cap 计入已选 rank（原地改写 base）：50/4=12.5 →
+        # r7=42.5 r6=52.5 r5=62.5 r4=72.5（r3=70 反超 r4）→ 下一组选 {3,5,6,7}
+        _, r2 = planner._prune_replicas(phys, ranks, 0, 1, tok=100, rank_base=base)
+        self.assertEqual(r2, [3, 5, 6, 7])
+        # 无流量信号（tok=0）→ 轮转兜底，不按负载
+        _, r3 = planner._prune_replicas(phys, ranks, 3, 0,
+                                        tok=0, rank_base=[0.0] * 8)
+        self.assertEqual(r3, [1, 3, 5, 7])  # (3+0)%8 起点、步长 2
+        # 确定性（rank_base 会被原地改写，两份独立拷贝对比）
+        b1 = [100.0, 90.0, 80.0, 70.0, 60.0, 50.0, 40.0, 30.0]
+        b2 = [100.0, 90.0, 80.0, 70.0, 60.0, 50.0, 40.0, 30.0]
+        self.assertEqual(
+            planner._prune_replicas(phys, ranks, 0, 0, tok=50, rank_base=b1),
+            planner._prune_replicas(phys, ranks, 0, 0, tok=50, rank_base=b2),
+        )
+        self.assertEqual(b1, b2)  # 两条路径对 base 的改写也一致
+
     @unittest.skipUnless(HAS_LPLB_NPU, "需要 lplb_npu 扩展（PYTHONPATH 指向 lplb-native）")
     def test_prune_feeds_builder(self):
         # 剪枝后的列表能被 build_relief_plan_multi 接受（表 K 行 ≤4）

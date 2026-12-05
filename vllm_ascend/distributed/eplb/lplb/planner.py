@@ -165,6 +165,12 @@ class LplbPlanner:
             load_relief()
         self._relief_calls = 0
         self.pruned_replica_groups = 0  # K>max_dup 被子集选择的组数（12-06，替代降级静态）
+        # 负载感知剪枝信号（12-06，sim_ksubset 定量：轮转 53.1 vs 负载贪心
+        # 34.8 vs static 34.5 ms/步——轮转不够，选择必须感知负载）：每层最近
+        # 一次 redirect 的全局 hist（设备张量引用，零拷贝；重建时才 tolist，
+        # 分钟级事件，同步成本可忽略）。首建（无信号）回退轮转。
+        self._last_hist: dict[int, torch.Tensor] = {}
+        self.pruned_load_aware = 0  # 用负载信号选出的组数（余量=轮转兜底）
         self._native_route_calls = 0
         self._generic_route_calls = 0
         self._generic_plans = {}
@@ -413,6 +419,7 @@ class LplbPlanner:
             "out_of_scope_experts": self.out_of_scope_experts,
             "out_of_scope_relief_experts": self.out_of_scope_relief_experts,
             "pruned_replica_groups": self.pruned_replica_groups,
+            "pruned_load_aware": self.pruned_load_aware,
             "relief_groups": self.replica_groups,
             "max_replica_k": self.max_replica_k,
             "relief_max_dup": self._relief_max_dup,
@@ -467,27 +474,37 @@ class LplbPlanner:
 
     def _prune_replicas(
         self, phys: list[int], ranks: list[int], layer_id: int, e: int,
+        tok: int = 0, rank_base: list[float] | None = None,
     ) -> tuple[list[int], list[int]]:
         """K>max_dup 组的子集选择（12-06，替代降级静态绑定）。
 
         内核表格式硬顶 K≤4（[8,E]，routing+v5 band + solver 校验双重钉死），
-        超上限组不再整组降级静态，改选 max_dup 个副本入表——其余副本本层
-        零路由（合法：任意副本可服务任意该专家 token）。选择策略：先按 rank
-        去重（每 rank 保留最小物理 id，保证跨 rank 摊开），再以
-        (layer_id+e) 轮转起点等步长抽取，确定性且跨层分散热点专家的
-        承接 rank 组合。返回 (phys, ranks)。
+        超上限组不再整组降级静态（139 反推：K9→单副本集中 = 残差 10×），
+        改选 max_dup 个副本入表——其余副本本层零路由（合法：任意副本可
+        服务任意该专家 token）。
+
+        选择策略（sim_ksubset.py 12-06 定量：轮转 53.1 vs 负载贪心 34.8
+        vs static 34.5 ms/步——负载感知是 parity 的必要条件）：
+        - 负载贪心（有 rank_base 时）：按 rank 静态负载 + 已选组分摊
+          从轻到重取 cap 个（与 k4_best oracle 同构）；
+        - 轮转兜底（无信号，如首建）：(layer_id+e) 轮转起点等步长。
+        均先按 rank 去重（每 rank 保留最小物理 id）。返回 (phys, ranks)。
         """
         pairs = sorted(zip(phys, ranks))
         by_rank: dict[int, int] = {}
         for phy, rk in pairs:
             by_rank.setdefault(rk, phy)
-        uniq = sorted((phy, rk) for rk, phy in by_rank.items())
+        uniq = sorted(by_rank)  # rank 升序 = 物理 id 升序
         n, cap = len(uniq), self._relief_max_dup
         if n <= cap:
             sel = uniq
+        elif rank_base is not None and tok > 0:
+            sel = sorted(sorted(uniq, key=lambda r: rank_base[r])[:cap])
+            for r in sel:
+                rank_base[r] += tok / cap
         else:
             start, step = (layer_id + e) % n, max(1, n // cap)
-            picked: list[tuple[int, int]] = []
+            picked: list[int] = []
             i = start
             while len(picked) < cap:
                 cand = uniq[i % n]
@@ -496,7 +513,7 @@ class LplbPlanner:
                 i += step
             sel = sorted(picked)
         self.pruned_replica_groups += 1
-        return [p for p, _ in sel], [r for _, r in sel]
+        return [by_rank[r] for r in sel], sel
 
     def _prepare_native_route(self, layer_id, tables, view, map_view, local_slots=None):
         self._native_route_tables.pop(layer_id, None)
@@ -514,6 +531,41 @@ class LplbPlanner:
                     or local_slots is None):
                 return
             from lplb_npu.relief_plan import build_relief_plan_multi
+            # 负载感知剪枝预解（12-06）：K>cap 组按 hist 流量降序贪心——先到
+            # 的大组先占轻 rank（与 sim_ksubset k4_best 同构）；选完的组按
+            # tok/cap 计入 rank 负载估计。K=1 专家静态宿主流量构成基线；
+            # 2≤K≤cap 组运行期由 relief 求解器均衡，不进选择估计（同 sim）。
+            hist = self._last_hist.get(layer_id)
+            sel_over: dict[int, tuple[list[int], list[int]]] = {}
+            if (
+                hist is not None
+                and len(hist) == tables.n_logical
+                and tables.max_k > self._relief_max_dup
+            ):
+                try:
+                    h = hist.tolist()
+                except Exception:  # 设备同步失败等：信号不可用，整体回退轮转
+                    h = None
+                if h is not None:
+                    starts = tables.replica_start.tolist()
+                    ranks_all = tables.replica_rank.tolist()
+                    rank_base = [0.0] * tables.ep_size
+                    over = []
+                    for e in range(tables.n_logical):
+                        k = starts[e + 1] - starts[e]
+                        if k == 1:
+                            rank_base[ranks_all[starts[e]]] += h[e]
+                        elif k > self._relief_max_dup:
+                            over.append(e)
+                    for e in sorted(over, key=lambda x: -h[x]):
+                        lo, hi = starts[e], starts[e + 1]
+                        sel_over[e] = self._prune_replicas(
+                            tables.replica_phy[lo:hi].tolist(),
+                            ranks_all[lo:hi],
+                            layer_id, e, tok=h[e], rank_base=rank_base,
+                        )
+                    if over:
+                        self.pruned_load_aware += len(over)
             rank_lists: list[list[int]] = []
             phy_lists: list[list[int]] = []
             entries = 0
@@ -521,10 +573,13 @@ class LplbPlanner:
             for e in range(tables.n_logical):
                 lo = int(tables.replica_start[e])
                 hi = int(tables.replica_start[e + 1])
-                ranks = tables.replica_rank[lo:hi].tolist()
-                phys = tables.replica_phy[lo:hi].tolist()
-                if hi - lo > self._relief_max_dup:
-                    ranks, phys = self._prune_replicas(phys, ranks, layer_id, e)
+                if e in sel_over:
+                    ranks, phys = sel_over[e]
+                else:
+                    ranks = tables.replica_rank[lo:hi].tolist()
+                    phys = tables.replica_phy[lo:hi].tolist()
+                    if hi - lo > self._relief_max_dup:
+                        ranks, phys = self._prune_replicas(phys, ranks, layer_id, e)
                 entries += len(ranks)
                 moves += len(ranks) * (len(ranks) - 1) // 2
                 rank_lists.append(ranks)
@@ -746,7 +801,8 @@ class LplbPlanner:
             "on" if view is not None else "off",
             "on" if map_view is not None else "off",
             (f" relief_groups={tables.n_replica_groups} max_k={tables.max_k}"
-             f" out_of_scope_relief={tables.n_out_of_scope_relief} (max_dup={self._relief_max_dup})")
+             f" out_of_scope_relief={tables.n_out_of_scope_relief} (max_dup={self._relief_max_dup})"
+             f" hist_signal={'on' if layer_id in self._last_hist else 'off'}")
             if self._route_solver == "relief" else "",
         )
 
@@ -851,6 +907,10 @@ class LplbPlanner:
             hist, prefix = torch.ops.lplb_npu.route_prepare(topk_ids, tables.n_logical)
             if need_all_reduce:
                 dist.all_reduce(hist, group=getattr(ep_group, "device_group", ep_group))
+                # 全局 hist → 负载感知剪枝信号（引用即缓存，零拷贝；设备张量
+                # 仅在表重建时 tolist）。本地 hist（need_all_reduce=False）不
+                # 缓存：不是全 rank 视角，作负载信号会偏。
+                self._last_hist[layer_id] = hist
             out, _weights = torch.ops.lplb_npu.relief_finish_multi(
                 topk_ids, prefix, hist, tbl8, plan, self._npu_avail,
                 ep_size, n_weights, entries, moves, self._relief_passes,
