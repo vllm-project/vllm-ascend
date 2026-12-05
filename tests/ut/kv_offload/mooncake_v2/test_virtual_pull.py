@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+from vllm.config import KVTransferConfig
 from vllm.v1.outputs import KVConnectorOutput
 
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_scheduler import (
@@ -39,7 +40,7 @@ def params(virtual=False):
 
 def scheduler():
     s = MooncakePullConnectorScheduler.__new__(MooncakePullConnectorScheduler)
-    s.kv_transfer_config = SimpleNamespace(is_kv_consumer=True)
+    s.kv_transfer_config = KVTransferConfig(kv_connector="MooncakeConnectorV2", kv_role="kv_consumer")
     s._heartbeat_thread = MagicMock()
     s._recving_thread = MagicMock()
     s._sending_thread = None

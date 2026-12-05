@@ -465,6 +465,33 @@ execute READs in the transfer pool, and wait for submitted READs to finish befor
 reporting a failed receive. Request mode avoids the batch completion barrier but
 can increase READ call overhead; compare both modes under the same workload.
 
+### Local-Only Routing
+
+Set `"legacy_pull_mode": "local_only"` in `kv_connector_extra_config` to
+compute requests locally without using remote prefill or decode handoff. This
+option is supported by `MooncakeConnectorV1`, `MooncakeHybridConnector`, and
+the pull scheduler of `MooncakeConnectorV2`. The default, `"preserve"`, retains
+normal disaggregated routing.
+
+```json
+{
+  "kv_connector_extra_config": {
+    "legacy_pull_mode": "local_only"
+  }
+}
+```
+
+Configure this mode when starting an instance. It clears remote routing flags
+before remote-prefix processing and lease tracking, so requests are computed
+from their original prompt rather than waiting for external KV. It is an
+explicit local execution mode; it does not automatically switch a running
+instance after a transport error or cancel already submitted transfers.
+
+When the V2 pull scheduler declines an unstarted handoff with producer-owned
+blocks, it queues the existing completion notification before clearing the
+remote routing flags. No KV READ is submitted, and the producer can release
+those blocks after receiving DONE rather than waiting for its lease to expire.
+
 ### 5.3 QoS Configuration {: #qos-configuration}
 
 Set `qos_priority` in the transfer initiator's `kv_connector_extra_config`.

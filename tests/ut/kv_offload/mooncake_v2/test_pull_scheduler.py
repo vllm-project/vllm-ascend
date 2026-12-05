@@ -12,6 +12,7 @@ import pytest
 import torch
 import zmq
 from cachetools import TTLCache
+from vllm.config import KVTransferConfig
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core import kv_cache_utils
@@ -2098,3 +2099,96 @@ def test_default_producer_lease_lasts_120_seconds_and_renews_for_80(monkeypatch)
     assert thread.get_and_clear_finished_requests() == set()
     clock.return_value = 140.0
     assert thread.get_and_clear_finished_requests() == {"renewed"}
+
+
+def test_local_only_clears_pull_flags_before_lease_and_heartbeat() -> None:
+    scheduler = make_pull_scheduler()
+    scheduler.kv_transfer_config = SimpleNamespace(get_from_extra_config=MagicMock(return_value="local_only"))
+    request = make_request(kv_transfer_params={"do_remote_prefill": True, "do_remote_decode": True})
+    scheduler.on_new_request(request)
+    assert request.kv_transfer_params["do_remote_prefill"] is False
+    assert request.kv_transfer_params["do_remote_decode"] is False
+    scheduler.kv_transfer_config.get_from_extra_config.assert_called_once_with("legacy_pull_mode", "preserve")
+
+
+def test_local_only_acknowledges_declined_handoff_once(monkeypatch) -> None:
+    producer = make_pull_scheduler()
+    producer._sending_thread = make_sending_thread()
+    prefill = make_request(
+        request_id="declined-prefill",
+        status=RequestStatus.FINISHED_LENGTH_CAPPED,
+        kv_transfer_params={"do_remote_decode": True},
+        output_token_ids=[123],
+    )
+    retained, transfer_params = producer.request_finished(prefill, ([20, 21, 22],))
+    assert retained
+    assert transfer_params is not None
+    assert prefill.request_id in producer._sending_thread.delayed_free_requests
+    completion = MooncakeSchedulerRecvingThread(threading.Event())
+    consumer = make_pull_scheduler()
+    consumer.kv_transfer_config = KVTransferConfig(
+        kv_connector="MooncakeConnectorV2",
+        kv_role="kv_consumer",
+        kv_connector_extra_config={"legacy_pull_mode": "local_only"},
+    )
+    consumer._recving_thread = completion
+    consumer._heartbeat_thread = MagicMock()
+    request = make_request(request_id="local-decode", kv_transfer_params=transfer_params)
+    original_prompt = list(request.prompt_token_ids)
+
+    consumer.on_new_request(request)
+
+    assert completion.request_queue.qsize() == 1
+    notification = completion.request_queue.get_nowait()
+    assert notification is not None
+    assert notification[2] == prefill.request_id
+    socket = MagicMock()
+    monkeypatch.setattr(completion, "_get_remote_socket", lambda _path: socket)
+
+    def send_done(_socket, payload, _path):
+        message, request_id = msgspec.msgpack.decode(payload)
+        assert message == DONE_RECVING_MSG
+        producer._sending_thread._handle_finished_request(request_id)
+
+    monkeypatch.setattr(pull_scheduler, "ensure_zmq_send", send_done)
+    monkeypatch.setattr(pull_scheduler, "ensure_zmq_recv", lambda *_args: ACK_MSG)
+    completion._send_done_recving(*notification)
+    completion.request_queue.task_done()
+
+    assert producer._sending_thread.get_and_clear_finished_requests() == {prefill.request_id}
+    assert prefill.request_id not in producer._sending_thread.delayed_free_requests
+    assert prefill.request_id not in producer._sending_thread.renewed_requests
+    assert request.prompt_token_ids == original_prompt
+    assert not consumer._reqs_need_recv and not consumer._reqs_recv_info
+    consumer._heartbeat_thread.add_request.assert_not_called()
+    consumer.on_new_request(request)
+    assert consumer.request_finished(request, ([],)) == (False, None)
+    assert completion.request_queue.empty()
+    assert producer._sending_thread.get_and_clear_finished_requests() == set()
+    completion.shutdown()
+
+
+def test_local_only_keeps_remote_flag_if_completion_cannot_be_queued() -> None:
+    scheduler = make_pull_scheduler()
+    scheduler.kv_transfer_config = KVTransferConfig(
+        kv_connector="MooncakeConnectorV2",
+        kv_role="kv_consumer",
+        kv_connector_extra_config={"legacy_pull_mode": "local_only"},
+    )
+    scheduler._recving_thread = MagicMock()
+    scheduler._recving_thread.add_request.side_effect = RuntimeError("completion queue unavailable")
+    request = make_request(
+        kv_transfer_params={
+            "do_remote_prefill": True,
+            "remote_block_ids": ([20],),
+            "remote_host": "127.0.0.1",
+            "remote_port": 6000,
+            "remote_request_id": "prefill",
+        }
+    )
+
+    with pytest.raises(RuntimeError, match="completion queue unavailable"):
+        scheduler.on_new_request(request)
+
+    assert request.kv_transfer_params["do_remote_prefill"] is True
+    assert not scheduler._reqs_need_recv
