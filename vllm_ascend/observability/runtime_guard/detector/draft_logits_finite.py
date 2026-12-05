@@ -138,9 +138,7 @@ class DraftLogitsFiniteDetector(ConfigBackedDetector):
         section_key=_DRAFT_SECTION,
         stage="after_spec",
         help="Draft-row NaN/Inf at verify entry (isfinite gate, hit-only resolve).",
-        fields=(
-            ConfigField("enabled", False, "bool", help="Master switch"),
-        ),
+        fields=(ConfigField("enabled", False, "bool", help="Master switch"),),
     )
 
     def __init__(self, *, runtime_config: Any | None = None, runner: Any | None = None) -> None:

@@ -624,8 +624,7 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
                 cu = None
             if cu is None or len(cu) != num_reqs + 1:
                 logger.warning_once(
-                    "[runtime_guard] draft gate skipped: unusable cu_num_logits "
-                    "boundaries (never guessed)",
+                    "[runtime_guard] draft gate skipped: unusable cu_num_logits boundaries (never guessed)",
                 )
                 return
             # Packed layout: per request one target row + ``draft_count``
