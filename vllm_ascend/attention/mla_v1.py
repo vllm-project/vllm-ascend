@@ -94,6 +94,7 @@ from vllm_ascend.utils import (
     HIF8_C8_KV_CACHE_DTYPE,
     enable_sfa,
     is_pd_decode_recompute_scheduler_enabled,
+    is_rl_weight_update_enabled,
     maybe_trans_nz,
     speculator_uses_target_hidden_states,
     vllm_version_is,
@@ -1536,6 +1537,22 @@ class AscendMLAImpl(MLAAttentionImpl):
         self.fak_descale_float = layer.fak_descale_float
         self.fak_descale_reciprocal = layer.fak_descale_reciprocal
 
+    @torch.no_grad()
+    def _store_fused_projection(self, name: str, value: torch.Tensor, preserve_storage: bool) -> None:
+        previous = getattr(self, name, None)
+        if previous is None or not preserve_storage:
+            setattr(self, name, value)
+            return
+        if (
+            previous.shape != value.shape
+            or previous.stride() != value.stride()
+            or previous.dtype != value.dtype
+            or previous.device != value.device
+            or (value.device.type == "npu" and torch_npu.get_npu_format(previous) != torch_npu.get_npu_format(value))
+        ):
+            raise RuntimeError(f"MLA: graph-bound projection {name} changed layout during weight reload")
+        previous.copy_(value)
+
     def _process_weights_for_fused(self, act_dtype: torch.dtype):
         if self.fa_quant_layer:
             self._load_fa_quant_scales()
@@ -1576,6 +1593,10 @@ class AscendMLAImpl(MLAAttentionImpl):
             self._mlapo_uses_native_weights = is_native
         fused_weight = self.fused_qkv_a_proj.weight.data
         weight_uq_qr = self.q_proj.weight.data
+        quant_method = getattr(self.fused_qkv_a_proj.quant_method, "quant_method", None)
+        preserve_storage = isinstance(quant_method, AscendW8A8MXFP8DynamicLinearMethod) and is_rl_weight_update_enabled(
+            self.vllm_config
+        )
         if is_native:
             # Native Linear stores [out_features, in_features], while the
             # prolog consumes [in_features, out_features].
@@ -1596,12 +1617,20 @@ class AscendMLAImpl(MLAAttentionImpl):
         # A Kimi-K3 output gate appended to the fused projection is not part of
         # the latent q/kv weights consumed by MLAPO, so bound the KV-A slice.
         kv_end = self._fused_qkv_a_kv_end
-        self.weight_dq = fused_weight[..., : self.q_lora_rank].contiguous()
-        self.weight_dkv_kr = fused_weight[..., self.q_lora_rank : kv_end].contiguous()
-        self.weight_uq_qr = weight_uq_qr.contiguous()
-        self.weight_dq = torch_npu.npu_format_cast(self.weight_dq, ACL_FORMAT_FRACTAL_NZ)
-        self.weight_uq_qr = torch_npu.npu_format_cast(self.weight_uq_qr, ACL_FORMAT_FRACTAL_NZ)
-        self.weight_dkv_kr = torch_npu.npu_format_cast(self.weight_dkv_kr, ACL_FORMAT_FRACTAL_NZ)
+        # The MLA decode graph holds these prepared projections directly.
+        weight_dq = fused_weight[..., : self.q_lora_rank].contiguous()
+        weight_dkv_kr = fused_weight[..., self.q_lora_rank : kv_end].contiguous()
+        self._store_fused_projection(
+            "weight_dq", torch_npu.npu_format_cast(weight_dq, ACL_FORMAT_FRACTAL_NZ), preserve_storage
+        )
+        self._store_fused_projection(
+            "weight_dkv_kr", torch_npu.npu_format_cast(weight_dkv_kr, ACL_FORMAT_FRACTAL_NZ), preserve_storage
+        )
+        self._store_fused_projection(
+            "weight_uq_qr",
+            torch_npu.npu_format_cast(weight_uq_qr.contiguous(), ACL_FORMAT_FRACTAL_NZ),
+            preserve_storage,
+        )
 
         self.mlapo_weight_quant_mode = 0 if is_native else 3
         if is_native:
@@ -1609,10 +1638,13 @@ class AscendMLAImpl(MLAAttentionImpl):
             if self.head_padding > 0:
                 self.mlapo_W_UK_T = F.pad(self.W_UK_T, (0, 0, 0, 0, 0, self.head_padding))
         elif get_current_hardware_profile().supports(HardwareCapability.FP8_ATTENTION):
-            self.dequant_scale_w_uq_qr = self.q_proj.weight_scale.data.transpose(0, 1).flatten(1)
+            uq_scale = self.q_proj.weight_scale.data.transpose(0, 1).flatten(1)
             weight_scale = self.fused_qkv_a_proj.weight_scale.transpose(0, 1).flatten(1)
-            self.dequant_scale_w_dq = weight_scale[: self.q_lora_rank, ...]
-            self.dequant_scale_w_dkv_kr = weight_scale[self.q_lora_rank : kv_end, ...]
+            self._store_fused_projection("dequant_scale_w_uq_qr", uq_scale, preserve_storage)
+            self._store_fused_projection("dequant_scale_w_dq", weight_scale[: self.q_lora_rank, ...], preserve_storage)
+            self._store_fused_projection(
+                "dequant_scale_w_dkv_kr", weight_scale[self.q_lora_rank : kv_end, ...], preserve_storage
+            )
         else:
             self.dequant_scale_w_uq_qr = self.q_proj.weight_scale.data.to(torch.float).unsqueeze(0)
             weight_scale = self.fused_qkv_a_proj.weight_scale  # type: ignore[union-attr]
