@@ -27,6 +27,7 @@ import pytest
 import torch
 
 from vllm_ascend.observability.runtime_guard.action.actions import ActionContext
+from vllm_ascend.observability.runtime_guard.detector.draft_logits_finite import DraftLogitsFiniteDetector
 from vllm_ascend.observability.runtime_guard.detector.manager import AfterSampleCpuSnapshot, DetectorManager
 from vllm_ascend.observability.runtime_guard.detector.token_repeat import (
     TokenRepeatDetector,
@@ -1624,11 +1625,10 @@ def test_bug4_block_ids_v2_gpu_row_when_no_host_np():
     assert block_ids_for_request(runner, "r0") == [7, 8]
 
 
-def _draft_detector(tmp_path: Path, *, enabled: bool = True) -> "DraftLogitsFiniteDetector":
+def _draft_detector(tmp_path: Path, *, enabled: bool = True) -> DraftLogitsFiniteDetector:
     from vllm_ascend.observability.runtime_config.config import RuntimeConfig
-    from vllm_ascend.observability.runtime_guard.detector.draft_logits_finite import DraftLogitsFiniteDetector
-    from vllm_ascend.observability.runtime_guard.state import RequestGuardStore
     from vllm_ascend.observability.runtime_guard.io import RequestIoSnapshotManager
+    from vllm_ascend.observability.runtime_guard.state import RequestGuardStore
 
     RequestGuardStore.reset_for_tests()
     RequestIoSnapshotManager.reset_for_tests()
