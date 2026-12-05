@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -10,6 +10,58 @@ from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention
 from vllm_ascend.device.device_op import A5DeviceAdaptor, BaseDeviceAdaptor
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_hardware_profile
+
+
+@pytest.mark.parametrize("device_type", [AscendDeviceType.A2, AscendDeviceType.A3])
+@pytest.mark.parametrize("num_tokens", [1, 4])
+def test_flat_gdn_forward_dispatches_packed_z_on_a3(device_type, num_tokens):
+    head_size, local_v_heads, z_head_offset = 128, 2, 4
+    qkv_width = z_head_offset * head_size
+    width = qkv_width + local_v_heads * head_size
+    qkvz = (torch.arange(num_tokens * width).reshape(num_tokens, width) % 11).to(torch.bfloat16)
+    ba = torch.arange(num_tokens * 2 * local_v_heads, dtype=torch.bfloat16).reshape(num_tokens, -1)
+    norm = Mock(side_effect=torch.mul)
+    norm.norm_before_gate, norm.group_size, norm.bias = True, None, None
+    norm.weight, norm.eps, norm.activation = torch.ones(head_size), 1e-6, "silu"
+
+    def core(qkv, b, a, out, prefix, use_aiter):
+        torch.testing.assert_close(qkv, qkvz[:, :qkv_width])
+        torch.testing.assert_close(b, ba[:, :local_v_heads])
+        torch.testing.assert_close(a, ba[:, local_v_heads:])
+        assert b.is_contiguous() and a.is_contiguous()
+        assert prefix == "test" and use_aiter is False
+        out.fill_(2)
+
+    def packed(out, projection, weight, eps, offset, activation):
+        assert projection is qkvz and offset == z_head_offset
+        assert weight is norm.weight and eps == norm.eps and activation == norm.activation
+        return out.flatten(1) * projection[:, qkv_width:]
+
+    packed_norm = Mock(side_effect=packed)
+    layer = SimpleNamespace(
+        in_proj_qkvz=lambda _: (qkvz, None),
+        in_proj_ba=lambda _: (ba, None),
+        out_proj=lambda x: (x, None),
+        _split_ba_for_tp=lambda x: x.chunk(2, dim=-1),
+        gqa_interleaved_layout=False,
+        key_dim=2 * head_size,
+        value_dim=4 * head_size,
+        head_v_dim=head_size,
+        num_v_heads=4,
+        tp_size=2,
+        norm=norm,
+        prefix="test",
+    )
+    with (
+        patch.object(torch.ops.vllm, "qwen_gdn_attention_core", side_effect=core, create=True),
+        patch("vllm_ascend.attention.gdn.get_current_hardware_profile", return_value=get_hardware_profile(device_type)),
+        patch("vllm_ascend.attention.gdn.gdn_rms_norm_packed_z", packed_norm),
+    ):
+        result = AscendGatedDeltaNetAttention.forward(layer, torch.zeros(num_tokens, 1, dtype=torch.bfloat16))
+
+    assert packed_norm.call_count == int(device_type == AscendDeviceType.A3)
+    assert norm.call_count == int(device_type == AscendDeviceType.A2)
+    torch.testing.assert_close(result, 2 * qkvz[:, qkv_width:])
 
 
 @pytest.mark.parametrize("kind", ["head_first", "sequence_first", "mixed_slice"])
