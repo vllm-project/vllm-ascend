@@ -619,15 +619,23 @@ def test_non_grouped_sigmoid_router_uses_unbiased_weights(logits_dtype, bias_dty
     torch.testing.assert_close(weights, expected_weights)
 
 
-@pytest.mark.parametrize("router_cls", [AscendGroupedTopKRouter310, AscendFusedTopKRouter])
-def test_router_uses_bias_staged_by_weight_offloader(router_cls, monkeypatch):
+@pytest.mark.parametrize(
+    ("router_cls", "fused_map"),
+    [(AscendGroupedTopKRouter310, False), (AscendFusedTopKRouter, False), (AscendFusedTopKRouter, True)],
+)
+def test_router_uses_bias_staged_by_weight_offloader(router_cls, fused_map, monkeypatch):
     def fused_topk(logits, *, k, bias, **kwargs):
         assert bias.dtype == logits.dtype
         weights, ids = (logits.sigmoid() + bias).topk(k, dim=-1)
         return weights, ids, None
 
     monkeypatch.setattr(fused_topk_router_module.torch_npu, "npu_moe_gating_top_k", fused_topk, raising=False)
-    monkeypatch.setattr(AscendFusedTopKRouter, "_can_fuse_gating_map", lambda *args: False)
+    monkeypatch.setattr(AscendFusedTopKRouter, "_can_fuse_gating_map", lambda *args: fused_map)
+    if fused_map:
+        monkeypatch.setattr(AscendFusedTopKRouter, "_get_gating_map_table", lambda *args: None)
+        monkeypatch.setattr(
+            torch.ops._C_ascend, "moe_gating_top_k_hash", lambda *, x, **kwargs: fused_topk(x, **kwargs), raising=False
+        )
 
     class MoE(nn.Module):
         def __init__(self):
