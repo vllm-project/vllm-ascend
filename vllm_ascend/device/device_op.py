@@ -664,11 +664,6 @@ class BaseDeviceAdaptor:
         if packed_query is not None and not use_kv_quant_sparse_attention:
             raise ValueError("Packed DCP queries require the quantized SFA path.")
         if use_kv_quant_sparse_attention:
-            use_custom_prefill = (
-                getattr(sfa_impl, "enable_custom_c8_prefill_qsfa", False) is True
-                and (attn_metadata.num_prefills > 0 or attn_metadata.pcp_has_global_prefill)
-                and attn_metadata.num_decode_tokens == 0
-            )
             result = cls._execute_kv_quant_sparse_flash_attention_vllm(
                 sfa_impl,
                 ql_nope,
@@ -681,7 +676,6 @@ class BaseDeviceAdaptor:
                 sparse_mode=sparse_mode,
                 return_lse=return_lse,
                 packed_query=packed_query,
-                use_custom_prefill=use_custom_prefill,
             )
         else:
             # NoPE sparse MLA has one latent KV cache and no RoPE inputs.
@@ -751,7 +745,6 @@ class BaseDeviceAdaptor:
         sparse_mode: int = 3,
         return_lse: bool = False,
         packed_query: torch.Tensor | None = None,
-        use_custom_prefill: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         # The custom QSFA kernel supports native query groups 1..128 on A3/A5.
         # Reuse the packed gather without splitting and concatenating it again.
@@ -786,15 +779,11 @@ class BaseDeviceAdaptor:
             rope_head_dim=rope_head_dim,
         )
         use_kimi_path = sfa_impl.is_kimi_k31 or packed_query is not None
-        use_custom_int8_prefill = (
-            use_custom_prefill
-            and kv.dtype == torch.int8
-            and rope_head_dim == 64
-            and kv.shape[-1] == 656
-            and query.shape[-1] == 576
+        use_glm_path = (
+            getattr(sfa_impl, "use_glm_c8_qsfa", False) is True and kv.dtype == torch.int8 and rope_head_dim == 64
         )
-        if use_kimi_path or return_lse or rope_head_dim == 0 or use_custom_int8_prefill:
-            # Kimi requires LSE to trim trailing invalid candidates.
+        if use_kimi_path or return_lse or rope_head_dim == 0 or use_glm_path:
+            # Kimi requires the LSE path to trim trailing invalid candidates.
             return torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm(
                 **kwargs, return_softmax_lse=use_kimi_path or return_lse
             )

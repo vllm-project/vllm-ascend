@@ -1021,11 +1021,8 @@ class AscendSFAImpl(MLAAttentionImpl):
         self.kv_cache_dtype = self.vllm_config.cache_config.cache_dtype
         self.enable_sparse_sfa_turboquant = self.kv_cache_dtype == TURBOQUANT_CACHE_DTYPE
         self.enable_sparse_sfa_c8 = self.kv_cache_dtype in ("int8", "fp8")
-        self.enable_custom_c8_prefill_qsfa = (
-            ascend_config.enable_custom_c8_prefill_qsfa
-            and self.kv_cache_dtype == "int8"
-            and get_current_hardware_profile().supports(HardwareCapability.CUSTOM_C8_PREFILL_QSFA)
-            and enable_custom_op()
+        self.use_glm_c8_qsfa = (
+            hf_config.model_type == "glm_moe_dsa" and self.kv_cache_dtype == "int8" and enable_custom_op()
         )
         if self.enable_sparse_sfa_c8:
             self.c8_cache_dtype = kv_cache_dtype_str_to_dtype(

@@ -1,4 +1,4 @@
 pr: 24711
 entries:
-  - category: feature
-    text: Added the opt-in `enable_custom_c8_prefill_qsfa` setting for Atlas A3 pure prefill with packed INT8 KV cache and 64-dimensional RoPE.
+  - category: performance
+    text: Route GLM-5.3 sparse attention with packed INT8 KV cache and 64-dimensional RoPE to the vLLM Ascend custom kernel when custom ops are available.
