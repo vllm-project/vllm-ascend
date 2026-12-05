@@ -86,6 +86,32 @@ class WeightUpdateModelCase:
         ]
 
 
+def _step5_checkpoint_source(case: WeightUpdateModelCase, device: torch.device) -> WeightSource:
+    from tests.e2e.common.rlhf.weight_transfer.weight_source import IndexedCheckpointSource
+
+    return IndexedCheckpointSource(case, device)
+
+
+STEP5_VL_CASE = WeightUpdateModelCase(
+    id="step5-vl-tp2",
+    model="Eco-Tech/Step-5-Preview-w8a8-mxfp8",
+    hf_overrides={},
+    weight_source_factory=_step5_checkpoint_source,
+    image_prompt=True,
+    # 4608 tokens exceed the DSA selection budget of 512 eight-token regions.
+    prompts=(tuple(range(1000, 5608)), "Explain why the sky is blue in one sentence:"),
+    extra_server_args=(
+        "--no-enable-prefix-caching",
+        "--max-model-len",
+        "8192",
+        "--max-num-seqs",
+        "1",
+        "--mm-processor-cache-gb",
+        "0",
+    ),
+)
+
+
 QWEN35_CASE = WeightUpdateModelCase(
     id="qwen3.5-35b-a3b-moe-layout",
     model="Qwen/Qwen3.5-35B-A3B",

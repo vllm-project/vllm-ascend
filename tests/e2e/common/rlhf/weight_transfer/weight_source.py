@@ -3,7 +3,7 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 """Deterministic checkpoint payloads for weight-transfer tests.
 
-Two sources share this module, the seeding scheme and the tensor sampler:
+Synthetic model sources share the seeding scheme and tensor sampler:
 
 ``FixedRandomWeightSource``
     Enumerates a Transformers meta model.  That works for every architecture
@@ -13,6 +13,9 @@ Two sources share this module, the seeding scheme and the tensor sampler:
     Derives the geometry from the published checkpoint's safetensors headers,
     because Transformers has no ``deepseek_v41`` to enumerate; see the class
     docstring and ``_dsv41_fetch_header``.
+
+``IndexedCheckpointSource``
+    Reads tensors from an existing indexed safetensors checkpoint.
 """
 
 import contextlib
@@ -32,6 +35,7 @@ from typing import Any
 
 import regex as re
 import torch
+from safetensors import safe_open
 from transformers import AutoModelForCausalLM
 from vllm import envs
 from vllm.distributed.weight_transfer.base import ParamMeta, WeightSource
@@ -173,6 +177,21 @@ def _apply_hf_overrides(config, overrides: dict[str, Any]) -> None:
 # Default payload shared by the transfer tests.
 FIXED_WEIGHT_SEED = 20260915
 
+SAFETENSORS_DTYPES = {
+    "F64": torch.float64,
+    "F32": torch.float32,
+    "F16": torch.float16,
+    "BF16": torch.bfloat16,
+    "F8_E4M3": torch.float8_e4m3fn,
+    "F8_E5M2": torch.float8_e5m2,
+    "I64": torch.int64,
+    "I32": torch.int32,
+    "I16": torch.int16,
+    "I8": torch.int8,
+    "U8": torch.uint8,
+    "BOOL": torch.bool,
+}
+
 
 def _parameter_seed(name: str, payload_seed: int) -> int:
     """Stable per-name seed, so a payload does not depend on iteration order."""
@@ -235,6 +254,43 @@ def _sampled_tensor(
     else:
         tensor = tensor.uniform_(-0.02, 0.02, generator=generator)
     return tensor.to(device=device, dtype=dtype)
+
+
+class IndexedCheckpointSource(WeightSource):
+    """Read an indexed safetensors checkpoint for the shared transfer transaction."""
+
+    case_id = "indexed-checkpoint"
+    seed = 0  # The case identifies the immutable, already materialised checkpoint.
+
+    def __init__(self, case: WeightUpdateModelCase, device: torch.device) -> None:
+        self.directory = Path(case.model).resolve()
+        self.device = device
+        index = self.directory / "model.safetensors.index.json"
+        self.entries = sorted(json.loads(index.read_text())["weight_map"].items())
+
+    def __iter__(self) -> Iterator[tuple[str, torch.Tensor]]:
+        return self.iter_full()
+
+    def iter_full(self) -> Iterator[tuple[str, torch.Tensor]]:
+        for name, shard in self.entries:
+            with safe_open(self.directory / shard, framework="pt") as handle:
+                yield name, handle.get_tensor(name).to(self.device)
+
+    @cached_property
+    def metadata(self) -> list[ParamMeta]:
+        result = []
+        for name, shard in self.entries:
+            with safe_open(self.directory / shard, framework="pt") as handle:
+                tensor = handle.get_slice(name)
+                result.append(ParamMeta(name, SAFETENSORS_DTYPES[tensor.get_dtype()], tuple(tensor.get_shape())))
+        return result
+
+    def write_checkpoint(self, directory: str | Path) -> None:
+        """Let the startup reference load the original files independently of iter_full."""
+        target = Path(directory).resolve()
+        target.mkdir(parents=True, exist_ok=True)
+        for entry in self.directory.iterdir():
+            (target / entry.name).symlink_to(entry.resolve(), target_is_directory=entry.is_dir())
 
 
 class FixedRandomWeightSource(WeightSource):
@@ -477,21 +533,6 @@ _DSV41_HF_REPO = os.environ.get("DSV41_HF_REPO", "deepseek-ai/DeepSeek-V4.1-Flas
 # Target size of one checkpoint shard written by the V4.1 ``write_checkpoint``.
 _DSV41_SHARD_BYTES = 4 << 30
 
-_DSV41_TORCH_DTYPES = {
-    "F64": torch.float64,
-    "F32": torch.float32,
-    "F16": torch.float16,
-    "BF16": torch.bfloat16,
-    "F8_E4M3": torch.float8_e4m3fn,
-    "F8_E5M2": torch.float8_e5m2,
-    "I64": torch.int64,
-    "I32": torch.int32,
-    "I16": torch.int16,
-    "I8": torch.int8,
-    "U8": torch.uint8,
-    "BOOL": torch.bool,
-}
-
 _DSV41_GATE_TENSOR = re.compile(r"^layers\.\d+\.ffn\.gate\.(weight|bias|bias_vl)$")
 _DSV41_LAYER_INDEX = re.compile(r"^layers\.(\d+)\.")
 _DSV41_VISION_BLOCK = re.compile(r"^vision\.blocks\.(\d+)\.")
@@ -505,6 +546,185 @@ class TensorSpec:
     name: str
     dtype: torch.dtype
     shape: tuple[int, ...]
+
+
+def sample_checkpoint_tensors(
+    specs: Iterator[TensorSpec], *, norm_suffixes: tuple[str, ...], constant_suffixes: dict[str, float]
+) -> Iterator[tuple[str, torch.Tensor]]:
+    """Generate floating-point fixture tensors from their checkpoint names, shapes and storage dtypes."""
+    cpu = torch.device("cpu")
+    for spec in specs:
+        name, shape, dtype = spec.name, spec.shape, spec.dtype
+        if not dtype.is_floating_point:
+            raise ValueError(f"{name}: expected a floating-point fixture tensor, got {dtype}")
+        for suffix, value in constant_suffixes.items():
+            if name.endswith(suffix):
+                yield name, torch.full(shape, value, dtype=dtype, device=cpu)
+                break
+        else:
+            yield (
+                name,
+                _sampled_tensor(
+                    name,
+                    shape,
+                    dtype,
+                    cpu,
+                    payload_seed=FIXED_WEIGHT_SEED,
+                    num_experts=0,
+                    sample_on_cpu=True,
+                    norm_suffixes=norm_suffixes,
+                    integer_topk_names=None,
+                ),
+            )
+
+
+STEP5_ASSET_REVISION = "6088c116b11a580d6a7b229df1f46c4f1f939d3a"
+# Public file SHA-256 checksums, not access tokens.
+STEP5_ASSET_HASHES = {
+    "config.json": "a2a0b0a5576656bb16ad871b8417bdd89c780bc474bde30b2dd0b88fc6e679be",  # gitleaks:allow
+    "tokenizer.json": "b564c620eb77fa11d0926011c2202347d6cfc358d79724ee04ae7007e13636f0",  # gitleaks:allow
+    "tokenizer_config.json": "78202af487f4d4360e8d15cb0506d60718f8599770599c6f28f7f1fa045a591f",  # gitleaks:allow
+    "special_tokens_map.json": "d47424bda11df4cedc3f9458915c465a28e601d3b7df0e78f6dff4d7727006c4",  # gitleaks:allow
+    "chat_template.jinja": "9d459a466e9648721ef6dda4cd168d921c2b6b4e7c0a82e032d261ea9854ef2e",
+}
+
+
+def _reduce_step5_vl_config(config: dict) -> None:
+    text = config["text_config"]
+    depth = 4  # Three sliding-attention layers followed by one DSA/MoE layer.
+    for key in ("layer_types", "rope_theta", "partial_rotary_factors", "swiglu_limits", "swiglu_limits_shared"):
+        text[key] = text[key][:depth]
+    text.update(
+        num_hidden_layers=depth,
+        num_nextn_predict_layers=0,
+        moe_num_experts=16,
+        moe_layer_list=[3],
+        moe_layers_enum="3",
+        num_attention_heads=32,
+        num_sliding_attention_heads=32,
+        num_attention_groups=2,
+        num_attention_groups_full_attention=2,
+        num_attention_groups_sliding_attention=2,
+    )
+    text["attention_other_setting"].update(num_attention_heads=32, num_attention_groups=2)
+    text["sparse_config"].update(sparse_indexer_num_heads=8, num_provider_groups=2)
+    config["vision_config"]["layers"] = 2
+
+
+def _step5_tensor_specs(config: dict) -> Iterator[TensorSpec]:
+    """Checkpoint layout for the reduced Step5 VL model, including its DSA/MoE block."""
+
+    def params(
+        prefix: str, shape: tuple[int, ...], *names: str, dtype: torch.dtype = torch.bfloat16
+    ) -> Iterator[TensorSpec]:
+        for name in names:
+            yield TensorSpec(prefix + name, dtype, shape)
+
+    text = config["text_config"]
+    hidden = text["hidden_size"]
+    heads, kv_heads, head_dim = text["num_attention_heads"], text["num_attention_groups"], text["head_dim"]
+    yield from params("", (text["vocab_size"], hidden), "lm_head.weight", "model.embed_tokens.weight")
+    yield from params("model.", (hidden,), "norm.weight", dtype=torch.float32)
+
+    for layer, layer_type in enumerate(text["layer_types"]):
+        block = f"model.layers.{layer}."
+        attn = block + "self_attn."
+        yield from params(
+            block, (hidden,), "input_layernorm.weight", "post_attention_layernorm.weight", dtype=torch.float32
+        )
+        yield from params(attn, (head_dim,), "k_norm.weight", "q_norm.weight", dtype=torch.float32)
+        yield from params(attn, (heads, hidden), "g_proj.weight")
+        yield from params(attn, (heads * head_dim, hidden), "q_proj.weight")
+        yield from params(attn, (kv_heads * head_dim, hidden), "k_proj.weight", "v_proj.weight")
+        yield from params(attn, (hidden, heads * head_dim), "o_proj.weight")
+        if layer_type == "full_attention":
+            sparse = text["sparse_config"]
+            dim, index_heads = sparse["proxy_dim"], sparse["sparse_indexer_num_heads"]
+            indexer = attn + "sparse_indexer_"
+            yield from params(indexer, (dim,), "k_norm.bias", "k_norm.weight", "q_norm.weight", dtype=torch.float32)
+            yield from params(indexer, (index_heads, hidden), "w.weight", dtype=torch.float32)
+            yield from params(indexer, (dim, hidden), "k.weight", "z.weight")
+            yield from params(indexer, (index_heads * dim, hidden), "q.weight")
+            yield from params(attn, (heads,), "ssmax_s", dtype=torch.float32)
+
+        if layer in text["moe_layer_list"]:
+            experts, size = text["moe_num_experts"], text["moe_intermediate_size"]
+            moe = block + "moe."
+            yield from params(moe, (experts,), "router_bias", dtype=torch.float32)
+            yield from params(moe, (experts, hidden), "gate.weight")
+            yield from params(moe, (experts, size, hidden), "gate_proj.weight", "up_proj.weight")
+            yield from params(moe, (experts, hidden, size), "down_proj.weight")
+            mlp, inner = block + "share_expert.", text["share_expert_dim"]
+        else:
+            mlp, inner = block + "mlp.", text["intermediate_size"]
+        yield from params(mlp, (inner, hidden), "gate_proj.weight", "up_proj.weight")
+        yield from params(mlp, (hidden, inner), "down_proj.weight")
+
+    vision = config["vision_config"]
+    width, patch = vision["width"], vision["patch_size"]
+    prefix = "vision_model."
+    yield from params(prefix, (width, 3, patch, patch), "conv1.weight")
+    yield from params(prefix, (width,), "ln_pre.bias", "ln_pre.weight")
+    yield from params(prefix, ((vision["image_size"] // patch) ** 2, width), "positional_embedding")
+    # The published vision tower's MLP width is absent from vision_config.
+    vision_mlp_width = 8960
+    for layer in range(vision["layers"]):
+        block = f"{prefix}transformer.resblocks.{layer}."
+        yield from params(block, (3 * width,), "attn.in_proj_bias")
+        yield from params(block, (3 * width, width), "attn.in_proj_weight")
+        yield from params(block, (width, width), "attn.out_proj.weight")
+        yield from params(
+            block,
+            (width,),
+            "attn.out_proj.bias",
+            "ln_1.bias",
+            "ln_1.weight",
+            "ln_2.bias",
+            "ln_2.weight",
+            "ls_1.gamma",
+            "ls_2.gamma",
+            "mlp.c_proj.bias",
+        )
+        yield from params(block, (vision_mlp_width,), "mlp.c_fc.bias")
+        yield from params(block, (vision_mlp_width, width), "mlp.c_fc.weight")
+        yield from params(block, (width, vision_mlp_width), "mlp.c_proj.weight")
+    for stage in (1, 2):
+        downsampler = f"{prefix}vit_downsampler{stage}."
+        yield from params(downsampler, (2 * width,), "bias")
+        yield from params(downsampler, (2 * width, width, 3, 3), "weight")
+        width *= 2
+    yield from params("", (hidden, width), "vit_large_projector.weight")
+
+
+def write_step5_checkpoint(directory: Path, repository: str) -> None:
+    """Materialize the reduced checkpoint in this test's temporary directory."""
+    download_modelscope_assets(directory, repository, STEP5_ASSET_REVISION, STEP5_ASSET_HASHES)
+    config_path = directory / "config.json"
+    config = json.loads(config_path.read_text())
+    _reduce_step5_vl_config(config)
+    config_path.write_text(json.dumps(config))
+    tensors = sample_checkpoint_tensors(
+        _step5_tensor_specs(config),
+        norm_suffixes=("norm.weight", "ln_pre.weight", "ln_1.weight", "ln_2.weight"),
+        constant_suffixes={".gamma": 0.1, ".ssmax_s": 1.0, ".bias": 0.0},
+    )
+    _write_sharded_safetensors(directory, tensors, shard_limit=256 << 20)
+
+
+def download_modelscope_assets(output: Path, repository: str, revision: str, hashes: dict[str, str]) -> None:
+    """Fetch pinned checkpoint assets and verify their contents before writing."""
+    import requests
+
+    # ModelScope <1.38 validates SDK revisions as branch/tag names and rejects
+    # commit SHAs. Its file endpoint accepts the immutable commit directly.
+    url = f"https://modelscope.cn/api/v1/models/{repository}/repo"
+    for name, expected in hashes.items():
+        response = requests.get(url, params={"Revision": revision, "FilePath": name}, timeout=60)
+        response.raise_for_status()
+        content = response.content
+        if hashlib.sha256(content).hexdigest() != expected:
+            raise ValueError(f"{repository}@{revision}: checksum mismatch for {name}")
+        (output / name).write_bytes(content)
 
 
 def _model_file(model: str, name: str) -> Path | None:
@@ -771,8 +991,8 @@ class DeepseekV41WeightSource(WeightSource):
             return torch.bfloat16, shape
         if _DSV41_GATE_TENSOR.match(name):
             # The router is shaped by the expert count.
-            return _DSV41_TORCH_DTYPES[dtype], (self._num_experts, *shape[1:])
-        return _DSV41_TORCH_DTYPES[dtype], shape
+            return SAFETENSORS_DTYPES[dtype], (self._num_experts, *shape[1:])
+        return SAFETENSORS_DTYPES[dtype], shape
 
     def _read_layout(self) -> list[TensorSpec]:
         weight_map = _dsv41_fetch_weight_map()
