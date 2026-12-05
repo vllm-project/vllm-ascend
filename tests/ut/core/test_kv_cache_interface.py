@@ -32,7 +32,6 @@ from vllm_ascend.core.kv_cache_interface import (
     supports_bounded_replay,
     supports_component_major_mla_pd,
 )
-from vllm_ascend.utils import vllm_version_is
 
 
 def _mla_spec():
@@ -178,7 +177,7 @@ def test_circular_registry_preserves_spec_and_reports_recycled_pages(ascend, zer
     old_blocks = pool.get_new_blocks(pool.get_num_free_blocks())
     old_ids = {block.block_id for block in old_blocks}
     pool.free_blocks(old_blocks)
-    layout = merged if vllm_version_is("0.34.0") else KVCacheGroupSpec(["state"], merged)
+    layout = KVCacheGroupSpec(["state"], merged)
     manager = manager_type(layout, pool, False, 0, scheduler_block_size=32, needs_kv_cache_zeroing=zeroing)
     blocks = manager.allocate_new_blocks("request", 1, 1)
     assert len(blocks) == 1 and blocks[0].block_id in old_ids

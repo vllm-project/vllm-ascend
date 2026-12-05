@@ -39,7 +39,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context impor
     DSparkContextChunk,
     initialize_draft_context_chunk,
 )
-from vllm_ascend.utils import embedding_tp_enable, lmhead_tp_enable, lmhead_tp_max_num_logits, vllm_version_is
+from vllm_ascend.utils import embedding_tp_enable, lmhead_tp_enable, lmhead_tp_max_num_logits
 from vllm_ascend.worker.dcp_utils import DCPManager
 from vllm_ascend.worker.v2.attn_utils import (
     build_attn_metadata_factory,
@@ -235,20 +235,17 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         block_tables: Any,
         target_input_buffers: Any,
         target_attn_groups: Any,
-        kernel_block_sizes: list[int] | None = None,
+        kernel_block_sizes: list[int],
     ) -> None:
         # Initialize the draft attention backend with its PCP=1 config.
         with set_current_vllm_config(self.attn_vllm_config):
-            assert kernel_block_sizes is not None or vllm_version_is("0.34.0"), (
-                "kernel_block_sizes is required by vLLM main"
-            )
             super().set_attn(
                 model_state,
                 kv_cache_config,
                 block_tables,
                 target_input_buffers,
                 target_attn_groups,
-                **({} if vllm_version_is("0.34.0") else {"kernel_block_sizes": kernel_block_sizes}),
+                kernel_block_sizes=kernel_block_sizes,
             )
             self._context_slot_mappings = self._context_slot_mappings.to(torch.int32)  # type: ignore[has-type]
             # npu needs attn_backends to update full graph params in run_fullgraph.
@@ -269,8 +266,10 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
 
             self.attn_backends = attn_backends
             self.attn_architecture, self.use_flashmla, self.use_a3_mla_sink = detect_draft_attn_architecture(
-                self.attn_groups, inspect_mla_builders=vllm_version_is("0.34.0") or not self.context_kv_only
+                self.attn_groups, inspect_mla_builders=not self.context_kv_only
             )
+            if self.context_kv_only:
+                self.use_flashmla = False
             install_ascend_dflash_input_preparation()
 
     def _prepare_draft_dcp_metadata_inputs(

@@ -12,7 +12,7 @@ runs:
       shell: bash
       run: |
         release_tag="$(tr -d '[:space:]' < .github/vllm-release-tag.commit)"
-        [[ "${release_tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-].*)?$ ]] || {
+        [[ "${release_tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(rc[0-9]+|[.-].*)?$ ]] || {
           echo "::error file=.github/vllm-release-tag.commit::invalid vLLM release tag: ${release_tag}"
           exit 1
         }

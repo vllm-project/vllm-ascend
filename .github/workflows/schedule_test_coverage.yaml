@@ -88,7 +88,7 @@ jobs:
           workspace = os.environ["GITHUB_WORKSPACE"]
           release_branch = re.compile(r"^releases/v[0-9][0-9A-Za-z._-]*$")
           commit_re = re.compile(r"^[0-9a-f]{7,40}$")
-          tag_re = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+([.-].*)?$")
+          tag_re = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+(rc[0-9]+|[.-].*)?$")
 
           spec = importlib.util.spec_from_file_location(
               "resolve_latest_release_branch",

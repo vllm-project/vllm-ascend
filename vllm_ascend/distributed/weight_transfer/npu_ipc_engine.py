@@ -26,7 +26,6 @@ from vllm_ascend.distributed.weight_transfer.packed_tensor import (
     packed_npu_ipc_consumer,
     packed_npu_ipc_producer,
 )
-from vllm_ascend.utils import vllm_version_is
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -132,17 +131,11 @@ class NPUIPCWeightTransferEngine(IPCWeightTransferEngine):
         self._packed_importer = NPUPackedBufferImporter()
 
     def start_weight_update(self) -> None:
-        if vllm_version_is("0.34.0"):
-            super().start_weight_update()
-            return
         from vllm.model_executor.model_loader.reload import start_reload
 
         start_reload(self.model)
 
     def finish_weight_update(self) -> None:
-        if vllm_version_is("0.34.0"):
-            super().finish_weight_update()
-            return
         from vllm.model_executor.model_loader.reload import finish_reload
 
         try:

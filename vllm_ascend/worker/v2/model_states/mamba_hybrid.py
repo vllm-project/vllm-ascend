@@ -16,6 +16,7 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 
+from copy import copy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -33,21 +34,21 @@ from vllm.v1.worker.gpu.model_states.mamba_hybrid import (
 )
 from vllm.v1.worker.mamba_utils import (
     MambaSpecDecodeGPUContext,
+    get_mamba_group_ids,
+    get_mamba_group_params,
     get_mamba_groups,
     preprocess_mamba_align_fused_kernel,
     validate_mamba_state_copy_funcs,
 )
-
-from vllm_ascend.utils import vllm_version_is
-
-if not vllm_version_is("0.34.0"):
-    from vllm.v1.worker.mamba_utils import get_mamba_group_ids, get_mamba_group_params
-
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionMetadataBuilder
-from vllm_ascend.utils import model_uses_kimi_kda, model_uses_kpool_indexer
+from vllm_ascend.utils import (
+    model_uses_kimi_kda,
+    model_uses_kpool_indexer,
+    uses_external_mamba_prefix_cache,
+)
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 from vllm_ascend.worker.v2.kv_connector import needs_mamba_state_copy_after_load
@@ -125,16 +126,23 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
 
     @property
     def mamba_prefix_caching(self) -> bool:
-        if vllm_version_is("0.34.0"):
-            return self._align_mode
         return self.prefix_caching
 
-    def __init__(self, *args, **kwargs) -> None:
-        super().__init__(*args, **kwargs)
+    def __init__(self, vllm_config, *args, **kwargs) -> None:
+        if uses_external_mamba_prefix_cache(vllm_config):
+            # The upstream worker uses the local prefix flag to allocate
+            # aligned state buffers. Enable layout only for its initialization.
+            layout_config = copy(vllm_config)
+            layout_config.cache_config = copy(vllm_config.cache_config)
+            layout_config.cache_config.enable_prefix_caching = True
+            super().__init__(layout_config, *args, **kwargs)
+            self.vllm_config = vllm_config
+            self.cache_config = vllm_config.cache_config
+        else:
+            super().__init__(vllm_config, *args, **kwargs)
         self._xlite_graph_enabled = get_ascend_config().xlite_graph_config.enabled
-        if not vllm_version_is("0.34.0"):
-            self._mamba_spec: MambaSpec | None = None
-            self._mamba_group_ids: list[int] = []
+        self._mamba_spec: MambaSpec | None = None
+        self._mamba_group_ids: list[int] = []
         self._layerwise_mamba_copy: _LayerwiseMambaCopyState | None = None
         self._layer_state_ranges: dict[str, tuple[int, int]] | None = None
         self._pending_bulk_copy: tuple[MambaSpecDecodeGPUContext, int, torch.Tensor] | None = None
@@ -149,17 +157,15 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             self._aligned_state_index_views = cached
         return cached[1]
 
-    if not vllm_version_is("0.34.0"):
-
-        def _get_mamba_group_info(self, kv_cache_config: KVCacheConfig) -> tuple[list[int], MambaSpec]:
-            if self._mamba_spec is None:
-                groups = get_mamba_groups(kv_cache_config)
-                group_ids = get_mamba_group_ids(groups)
-                # Native manager params carry scheduling policy after #61452.
-                get_mamba_group_params(kv_cache_config, group_ids)
-                self._mamba_group_ids = group_ids
-                self._mamba_spec = next(iter(groups))
-            return self._mamba_group_ids, self._mamba_spec
+    def _get_mamba_group_info(self, kv_cache_config: KVCacheConfig) -> tuple[list[int], MambaSpec]:
+        if self._mamba_spec is None:
+            groups = get_mamba_groups(kv_cache_config)
+            group_ids = get_mamba_group_ids(groups)
+            # Native manager params carry scheduling policy after #61452.
+            get_mamba_group_params(kv_cache_config, group_ids)
+            self._mamba_group_ids = group_ids
+            self._mamba_spec = next(iter(groups))
+        return self._mamba_group_ids, self._mamba_spec
 
     def _get_layer_state_ranges(self, kv_cache_config: KVCacheConfig) -> dict[str, tuple[int, int]]:
         """Map every mamba layer name to its (start, end) range in the

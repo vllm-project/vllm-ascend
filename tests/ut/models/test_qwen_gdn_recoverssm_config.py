@@ -29,7 +29,6 @@ def make_config():
         speculative_config=NS(method="mtp", num_speculative_tokens=4),
         cache_config=NS(
             use_replayssm=True,
-            mamba_cache_mode="none",
             enable_prefix_caching=False,
             mamba_ssm_cache_dtype="auto",
             mamba_cache_dtype="auto",
@@ -137,7 +136,6 @@ def test_speculative_methods_share_recoverssm_validation():
 def test_pd_configuration_preserves_the_same_state_layout(connector, role, method, prefix_caching):
     config = make_config()
     config.cache_config.enable_prefix_caching = prefix_caching
-    config.cache_config.mamba_cache_mode = "align" if prefix_caching else "none"
     config.speculative_config.method = method
     config.parallel_config.tensor_parallel_size = 4
     config.kv_transfer_config = NS(kv_connector=connector, kv_role=role)
@@ -165,15 +163,13 @@ def test_pd_rejects_connectors_without_the_supported_state_transfer_contract(con
 
 @pytest.mark.parametrize("connector", ["MooncakeConnectorV2", "MooncakePullConnector"])
 @pytest.mark.parametrize("role", ["kv_producer", "kv_consumer"])
-@pytest.mark.parametrize("cache_mode,prefix_caching", [("none", True), ("align", False)])
-def test_pd_rejects_cache_mode_prefix_caching_mismatch(connector, role, cache_mode, prefix_caching, monkeypatch):
-    monkeypatch.setitem(helpers["validate_qwen_gdn_recoverssm"].__globals__, "vllm_version_is", lambda _: True)
+@pytest.mark.parametrize("prefix_caching", [False, True])
+def test_pd_rejects_incompatible_tensor_parallel_layout(connector, role, prefix_caching):
     config = make_config()
-    config.cache_config.mamba_cache_mode = cache_mode
     config.cache_config.enable_prefix_caching = prefix_caching
+    config.parallel_config.tensor_parallel_size = 3
     config.kv_transfer_config = NS(kv_connector=connector, kv_role=role)
-    expected_mode = "align" if prefix_caching else "none"
-    with pytest.raises(ValueError, match=f"requires Mamba cache mode {expected_mode}"):
+    with pytest.raises(ValueError, match="TP size must divide key and value heads"):
         helpers["validate_qwen_gdn_recoverssm"](config)
 
 
@@ -203,21 +199,13 @@ def test_target_selector_rejects_unregistered_derivatives():
     assert not helpers["_uses_gdn_recoverssm"](config)
 
 
-def test_align_with_prefix_caching_is_supported():
+@pytest.mark.parametrize("prefix_caching", [False, True])
+def test_non_pd_preserves_state_geometry_with_or_without_prefix_caching(prefix_caching):
     config = make_config()
-    config.cache_config.mamba_cache_mode = "align"
-    config.cache_config.enable_prefix_caching = True
+    config.cache_config.enable_prefix_caching = prefix_caching
     helpers["validate_qwen_gdn_recoverssm"](config)
 
-
-@pytest.mark.parametrize("cache_mode,prefix_caching", [("none", True), ("align", False)])
-def test_non_pd_rejects_cache_mode_prefix_caching_mismatch(cache_mode, prefix_caching, monkeypatch):
-    monkeypatch.setitem(helpers["validate_qwen_gdn_recoverssm"].__globals__, "vllm_version_is", lambda _: True)
-    config = make_config()
-    config.cache_config.mamba_cache_mode = cache_mode
-    config.cache_config.enable_prefix_caching = prefix_caching
-    with pytest.raises(ValueError, match="requires Mamba cache mode"):
-        helpers["validate_qwen_gdn_recoverssm"](config)
+    assert helpers["gdn_mamba_state_shape_from_config"](config) == (*base_shapes(config), (32, 5, 257))
 
 
 @pytest.mark.parametrize("tp", [1, 4])

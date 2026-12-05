@@ -1,5 +1,6 @@
 # mypy: ignore-errors
 
+import functools
 import math
 
 import vllm.model_executor.models.config
@@ -9,7 +10,8 @@ from vllm.model_executor.models.config import MambaModelConfig
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, get_dtype_size
 
-from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.utils import uses_ascend_kv_store as _using_kv_store
+from vllm_ascend.utils import uses_external_mamba_prefix_cache
 
 
 def _get_sparse_index_kpool(model_config) -> int | None:
@@ -39,24 +41,6 @@ def _using_sparse_sfa_c8(vllm_config, model_config) -> bool:
     from vllm_ascend.utils import model_uses_kpool_indexer, model_uses_sfa_sparse
 
     return model_uses_sfa_sparse(model_config) or model_uses_kpool_indexer(model_config)
-
-
-def _using_kv_store(vllm_config) -> bool:
-    """
-    Check whether AscendStoreConnector is used.
-    In the scenario where only PD separation is used, mamba_cache_mode is not automatically set to align.
-    """
-    if not vllm_config.kv_transfer_config:
-        return False
-    if vllm_config.kv_transfer_config.kv_connector == "AscendStoreConnector":
-        return True
-    if vllm_config.kv_transfer_config.kv_connector == "MultiConnector":
-        kv_connector_extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
-        if not kv_connector_extra_config:
-            return False
-        if connectors := kv_connector_extra_config.get("connectors"):
-            return any(connector.get("kv_connector") == "AscendStoreConnector" for connector in connectors)
-    return False
 
 
 @classmethod
@@ -155,33 +139,24 @@ def verify_and_update_config(cls, vllm_config) -> None:
                 "Padding mamba page size by %.2f%% to align the sparse indexer and recurrent-state cache pages.",
                 mamba_padding_pct,
             )
-    if not vllm_version_is("0.34.0"):
-        if cache_config.enable_prefix_caching and explicit_mamba_block_size is None:
-            cache_config.mamba_block_size = cache_config.block_size
-        return
-
-    # The extract_hidden_states connector (ExampleHiddenStatesConnector) only
-    # manages the dedicated hidden-state cache-only layer; it does not migrate
-    # mamba KV blocks across instances, so it does not require the block-aligned
-    # mamba cache mode. Forcing "align" for it would route hybrid models onto
-    # vLLM's fused GPU postprocess Triton kernel (introduced in vLLM #40172),
-    # which the Ascend Triton backend cannot compile. Leave the mode as vLLM
-    # derived it (e.g. "none" when prefix caching is off) for this case.
-    spec_config = vllm_config.speculative_config
-    is_extract_hidden_states = (
-        spec_config is not None and getattr(spec_config, "method", None) == "extract_hidden_states"
-    )
-    if using_kv_store_with_hybrid and not is_extract_hidden_states:
-        if cache_config.mamba_cache_mode == "none":
-            cache_config.mamba_cache_mode = "align"
-        else:
-            assert cache_config.mamba_cache_mode == "align", (
-                "mamba_cache_mode only support 'align' when kv_transfer enabled now!"
-            )
-    if cache_config.enable_prefix_caching and cache_config.mamba_cache_mode == "align":
+    if cache_config.enable_prefix_caching and explicit_mamba_block_size is None:
         cache_config.mamba_block_size = cache_config.block_size
-    else:
-        cache_config.mamba_block_size = model_config.max_model_len
 
 
 vllm.model_executor.models.config.HybridAttentionMambaModelConfig.verify_and_update_config = verify_and_update_config
+
+from vllm.v1.core.sched.scheduler import Scheduler  # noqa: E402
+
+_original_scheduler_init = Scheduler.__init__
+
+
+@functools.wraps(_original_scheduler_init)
+def _init_scheduler_with_external_mamba_cache(self, vllm_config, *args, **kwargs):
+    _original_scheduler_init(self, vllm_config, *args, **kwargs)
+    # Main uses the local prefix cache flag for chunk splitting as well.
+    # The external store still needs reusable state at the block boundary.
+    if self.has_mamba_layers and uses_external_mamba_prefix_cache(vllm_config):
+        self.need_mamba_block_aligned_split = True
+
+
+Scheduler.__init__ = _init_scheduler_with_external_mamba_cache

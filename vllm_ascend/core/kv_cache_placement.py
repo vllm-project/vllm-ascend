@@ -27,7 +27,6 @@ from vllm_ascend.utils import (
     enable_sfa,
     kv_cache_spec_uses_packed_sfa_main_cache,
     speculator_uses_target_hidden_states,
-    vllm_version_is,
 )
 
 # One buffer for the current layer and one for the next layer's prefetch.
@@ -208,8 +207,6 @@ def create_kvpp_cache_allocation_plan(
     logical_spec = dict(worker_spec)
 
     def is_full_layout(spec: KVCacheSpec) -> bool:
-        if vllm_version_is("0.34.0"):
-            return isinstance(spec, FullAttentionSpec)
         return type(spec) is AttentionSpec or isinstance(spec, (FullAttentionSpec, MLAAttentionSpec))
 
     if (
