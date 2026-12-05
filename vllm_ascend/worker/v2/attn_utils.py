@@ -225,9 +225,9 @@ def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
                 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 
                 source_layout.update(head_size=C8_ROW_BYTES, dtype=attn_module.impl.c8_cache_dtype)
-            kv_cache_spec[layer_name] = replace(
-                spec, is_index_group_leader=attn_module.hisparse_cache.runtime.is_group_leader, **source_layout
-            )
+            direct = getattr(attn_module.impl, "avsg_layer", None)
+            owner = direct if direct is not None else attn_module.hisparse_cache.runtime
+            kv_cache_spec[layer_name] = replace(spec, is_index_group_leader=owner.is_group_leader, **source_layout)
             continue
         if isinstance(spec, AttentionSpec):
             # Match upstream customization, including kernel-block stride alignment.
