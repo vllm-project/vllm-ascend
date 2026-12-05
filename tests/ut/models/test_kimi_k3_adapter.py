@@ -13,6 +13,8 @@ from vllm.config import CUDAGraphMode
 import vllm_ascend.attention.mla_v1 as mla_v1
 from vllm_ascend.attention.mla_v1 import AscendMLAImpl
 from vllm_ascend.attention.utils import mark_fused_preprocess_weights
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.models import quarot_utils
 from vllm_ascend.models.kimi_k3 import kimi_k3, kimi_k3_dspark
 from vllm_ascend.models.kimi_k3.kimi_k3 import (
@@ -279,12 +281,18 @@ def test_kimi_moe_leaves_routed_input_transform_to_runner():
 
 
 @pytest.mark.parametrize(
-    ("global_tp_size", "is_sequence_parallel", "ep_size", "should_defer"),
-    [(1, False, 64, True), (16, True, 64, True), (8, False, 64, False), (1, False, 1, False)],
-    ids=["global-tp1-ep64", "sequence-parallel", "global-tp8-without-sp", "no-ep"],
+    ("global_tp_size", "is_sequence_parallel", "ep_size", "fine_grained_tp", "should_defer"),
+    [
+        (1, False, 64, True, True),
+        (16, True, 64, False, True),
+        (8, False, 64, True, False),
+        (1, False, 1, True, False),
+        (1, False, 64, False, False),
+    ],
+    ids=["global-tp1-ep64-local-tp", "sequence-parallel", "global-tp8-without-sp", "no-ep", "no-local-tp"],
 )
 def test_kimi_moe_defers_add_after_expert_outputs_are_local(
-    monkeypatch, global_tp_size, is_sequence_parallel, ep_size, should_defer
+    monkeypatch, global_tp_size, is_sequence_parallel, ep_size, fine_grained_tp, should_defer
 ):
     moe = kimi_k3.AscendKimiMoE.__new__(kimi_k3.AscendKimiMoE)
     nn.Module.__init__(moe)
@@ -302,6 +310,11 @@ def test_kimi_moe_defers_add_after_expert_outputs_are_local(
     runner.router = None
     runner._plain_tail_add = True
     runner._megamoe_shared_expert_fused = False
+    runner._get_shared_expert_parallel_mode.return_value = (
+        kimi_k3.SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL
+        if fine_grained_tp
+        else kimi_k3.SharedExpertParallelMode.TENSOR_PARALLEL
+    )
     runner._fused_output_is_reduced = False
     runner._quant_method = SimpleNamespace(has_unpadded_output=False)
     runner.apply_routed_input_transform.return_value = (routed_latent, hidden)
@@ -781,18 +794,27 @@ def test_kimi_model_allocates_attention_residual_after_sp_shard(monkeypatch):
     assert output.shape == torch.Size([3, 2])
 
 
-def test_kimi_model_passes_deferred_add_to_next_layer_without_sp(monkeypatch):
+@pytest.mark.parametrize(
+    ("device_type", "use_sequence_parallel", "should_defer"),
+    [(AscendDeviceType.A3, True, True), (AscendDeviceType.A3, False, False), (AscendDeviceType.A5, False, True)],
+    ids=["a3-sp", "a3-no-sp", "a5-no-sp"],
+)
+def test_kimi_model_passes_deferred_add_to_next_layer(monkeypatch, device_type, use_sequence_parallel, should_defer):
     class RecordingLayer(nn.Module):
-        def __init__(self, *, defer):
+        def __init__(self, *, is_first):
             super().__init__()
-            self.defer = defer
+            self.is_first = is_first
 
         def forward(self, *, positions, hidden_states, residual, prefix_delta, defer_shared_add):
-            assert defer_shared_add is self.defer
-            if self.defer:
+            if self.is_first:
+                assert defer_shared_add is should_defer
                 assert prefix_delta is None
-                return hidden, residual, (shared, routed)
-            assert prefix_delta[0] is shared and prefix_delta[1] is routed
+                return hidden, residual, (shared, routed) if should_defer else shared + routed
+            assert not defer_shared_add
+            if should_defer:
+                assert prefix_delta[0] is shared and prefix_delta[1] is routed
+            else:
+                torch.testing.assert_close(prefix_delta, shared + routed, rtol=0, atol=0)
             return hidden_states, residual, shared + routed
 
     hidden = torch.zeros(2, 4, dtype=torch.bfloat16)
@@ -803,8 +825,8 @@ def test_kimi_model_passes_deferred_add_to_next_layer_without_sp(monkeypatch):
     model.config = SimpleNamespace(attn_res_block_size=1)
     model.start_layer = 0
     model.end_layer = 2
-    model.layers = nn.ModuleList([RecordingLayer(defer=True), RecordingLayer(defer=False)])
-    model.use_sequence_parallel = False
+    model.layers = nn.ModuleList([RecordingLayer(is_first=True), RecordingLayer(is_first=False)])
+    model.use_sequence_parallel = use_sequence_parallel
     model.aux_hidden_state_layers = set()
     model.dspark_aux_capture_materialized = False
     model.output_attn_res_proj = SimpleNamespace(weight=torch.ones(1, 4))
@@ -817,7 +839,9 @@ def test_kimi_model_passes_deferred_add_to_next_layer_without_sp(monkeypatch):
         "get_ascend_config",
         lambda: MagicMock(ascend_compilation_config=SimpleNamespace(enable_super_kernel=False)),
     )
-    monkeypatch.setattr(kimi_k3, "get_current_hardware_profile", lambda: MagicMock(supports=lambda _: True))
+    monkeypatch.setattr(kimi_k3, "get_current_hardware_profile", lambda: get_hardware_profile(device_type))
+    monkeypatch.setattr(kimi_k3, "sp_shard", lambda hidden_states: hidden_states)
+    monkeypatch.setattr(kimi_k3, "sp_all_gather", lambda hidden_states: hidden_states)
     monkeypatch.setattr(torch.ops._C_ascend, "attn_res_fwd_with_expert_add", MagicMock(), raising=False)
     monkeypatch.setattr(
         torch.ops._C_ascend, "attn_res_fwd", lambda prefix, delta, *_args: (prefix + delta, None, None), raising=False

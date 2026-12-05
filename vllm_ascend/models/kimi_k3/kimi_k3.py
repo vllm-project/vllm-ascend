@@ -99,6 +99,7 @@ from vllm_ascend.distributed.parallel_state import get_gproj_tp_group
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.models.glm5next.kda_input_projection_tp import KDAInputProjectionTPLayout
 from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
+from vllm_ascend.ops.fused_moe.shared_experts import SharedExpertParallelMode
 from vllm_ascend.ops.head_parallel import HeadParallelColumnLinear, HeadParallelRowLinear, get_head_sharded_state_shape
 from vllm_ascend.ops.kimi_kda import (
     AscendKimiK3DeltaAttention as AscendKimiK3DeltaAttentionBase,
@@ -511,7 +512,12 @@ class AscendKimiMoE(nn.Module):
             and runner._plain_tail_add
             and (
                 runner.moe_config.is_sequence_parallel
-                or (runner.moe_config.ep_size > 1 and get_tensor_model_parallel_world_size() == 1)
+                or (
+                    runner.moe_config.ep_size > 1
+                    and get_tensor_model_parallel_world_size() == 1
+                    and runner._get_shared_expert_parallel_mode()
+                    is SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL
+                )
             )
             and not runner._megamoe_shared_expert_fused
             and not isinstance(runner.router, ZeroExpertRouter)
@@ -1444,6 +1450,10 @@ class AscendKimiLinearModel(UpstreamKimiLinearModel):
             and hidden_states.dtype == torch.bfloat16
             and not get_ascend_config().ascend_compilation_config.enable_super_kernel
             and get_current_hardware_profile().supports(HardwareCapability.ATTN_RES_EXPERT_ADD)
+            and (
+                self.use_sequence_parallel
+                or get_current_hardware_profile().supports(HardwareCapability.ATTN_RES_EXPERT_ADD_WITH_FINE_GRAINED_TP)
+            )
             and hasattr(torch.ops._C_ascend, "attn_res_fwd_with_expert_add")
         )
         prefix_delta: PrefixDelta | None = None
