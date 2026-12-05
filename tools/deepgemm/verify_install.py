@@ -8,6 +8,15 @@ from importlib.machinery import EXTENSION_SUFFIXES
 from pathlib import Path
 
 
+def verify_artifacts(package_dir: Path) -> None:
+    if not any((package_dir / f"_C{suffix}").is_file() for suffix in EXTENSION_SUFFIXES):
+        raise RuntimeError(f"Missing bundled DeepGEMM native extension in {package_dir}")
+
+    for header in ("mega_mhc.hpp", "fp8_gemm.hpp"):
+        if not (package_dir / "include" / "deep_gemm" / header).is_file():
+            raise RuntimeError(f"Missing DeepGEMM JIT header {header} in {package_dir}")
+
+
 def verify_mega_mhc_jit(package) -> None:
     import torch
 
@@ -51,8 +60,14 @@ def verify_mega_mhc_jit(package) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--jit", action="store_true", help="Run MegaMHC from an installed wheel on Ascend 950")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--jit", action="store_true", help="Run MegaMHC from an installed wheel on Ascend 950")
+    modes.add_argument("--artifacts-only", type=Path, metavar="PACKAGE_DIR", help="Check files without loading Torch")
     args = parser.parse_args()
+    if args.artifacts_only is not None:
+        verify_artifacts(args.artifacts_only)
+        print(f"Verified bundled DeepGEMM files in {args.artifacts_only}")
+        return
 
     import torch_npu  # noqa: F401 -- initialize the extension dependencies
 
@@ -67,14 +82,12 @@ def main() -> None:
         raise RuntimeError(f"Invalid bundled DeepGEMM extension: {extension_path}")
     if extension_path.name not in {f"_C{suffix}" for suffix in EXTENSION_SUFFIXES}:
         raise RuntimeError(f"Bundled DeepGEMM _C did not load a native extension: {extension_path}")
+    verify_artifacts(package_dir)
 
     apis = ("mega_mhc", "batched_syrk", "batched_symm", "fp8_gemm_nt", "transform_sf_into_required_layout")
     for api in apis:
         if not callable(getattr(package, api, None)):
             raise RuntimeError(f"Bundled DeepGEMM extension is missing {api}: {extension_path}")
-    for header in ("mega_mhc.hpp", "fp8_gemm.hpp"):
-        if not (package_dir / "include" / "deep_gemm" / header).is_file():
-            raise RuntimeError(f"Missing DeepGEMM JIT header {header} in {package_dir}")
     print(f"Verified bundled DeepGEMM at {extension_path}")
     if args.jit:
         site_packages = Path(sysconfig.get_path("platlib")).resolve()

@@ -4,7 +4,9 @@
 
 import importlib.util
 import os
+import subprocess
 import sys
+from importlib.machinery import EXTENSION_SUFFIXES
 from pathlib import Path
 from shlex import split
 from types import SimpleNamespace
@@ -211,3 +213,28 @@ def test_native_rebuild_replaces_package_only_after_success(tmp_path, monkeypatc
     assert (installed / extension).read_text() == "new extension"
     assert (installed / "LICENSE").is_file()
     assert not (installed / "old_header.hpp").exists()
+
+
+@pytest.mark.parametrize("missing", [None, "native extension", "JIT header"])
+def test_verify_artifacts_without_runtime(tmp_path, missing):
+    for kind, filename in (
+        ("native extension", f"_C{EXTENSION_SUFFIXES[0]}"),
+        ("JIT header", "include/deep_gemm/mega_mhc.hpp"),
+        ("", "include/deep_gemm/fp8_gemm.hpp"),
+    ):
+        if kind != missing:
+            artifact = tmp_path / filename
+            artifact.parent.mkdir(parents=True, exist_ok=True)
+            artifact.touch()
+
+    result = subprocess.run(
+        [sys.executable, "-I", "-S", str(ROOT / "tools/deepgemm/verify_install.py"), "--artifacts-only", str(tmp_path)],
+        capture_output=True,
+        text=True,
+    )
+    if missing is None:
+        result.check_returncode()
+        assert "Verified bundled DeepGEMM files" in result.stdout
+    else:
+        assert result.returncode != 0
+        assert missing in result.stderr
