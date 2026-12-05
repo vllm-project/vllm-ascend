@@ -1,0 +1,7 @@
+pr: 24773
+entries:
+  - category: performance
+    text: >-
+      Reduced temporary tensor copies in the Qwen Gated DeltaNet output
+      projection on Atlas A3 for eligible BF16 packed QKVZ layouts.
+    hardware: [A3]
