@@ -252,6 +252,7 @@ def test_flashmla_decode_passes_pre_rope_q_and_separate_paged_kv(monkeypatch):
         block_table=torch.tensor([[2]]),
         ori_sparse_indices=torch.tensor([[[7]]]),
         ori_topk_length=torch.tensor([[1]]),
+        flashmla_decode_rows=None,
     )
     long = SimpleNamespace(block_table=torch.tensor([[3]]), query_start_loc=qstart)
     metadata = SimpleNamespace(swa=swa, attention=long)
@@ -260,23 +261,72 @@ def test_flashmla_decode_passes_pre_rope_q_and_separate_paged_kv(monkeypatch):
     positions = torch.tensor([7])
     calls = []
 
-    def map_rows(indices, lengths, table, query_start_loc, requests, page_rows):
-        calls.append((requests, page_rows))
-        assert query_start_loc is qstart
-        return table * page_rows + indices.reshape(1, 1)
+    def build_swa_rows(metadata, indices, lengths, input_positions, long_topk, rows):
+        calls.append(("swa", long_topk))
+        assert metadata.query_start_loc is qstart and input_positions is positions
+        rows[0].fill_(-1)
+        rows[0][0, 0] = 263
+        rows[1].copy_(input_positions)
+        rows[2].zero_()
+        rows[3].fill_(long_topk)
+
+    def map_long_rows(indices, lengths, metadata, page_rows, tokens):
+        assert tokens == q.shape[0]
+        calls.append(("long", page_rows))
+        assert metadata.query_start_loc is qstart
+        return metadata.block_table * page_rows + indices.reshape(1, 1)
 
     def fused(kernel, current_attn, query, token_positions, **kwargs):
-        assert current_attn is attn and query is q and token_positions is positions
+        assert current_attn is attn and query is q
+        torch.testing.assert_close(token_positions, positions.int())
         assert kwargs["k_cache"] is swa_cache and kwargs["extra_k_cache"] is long_cache
-        assert kwargs["indices_in_kvcache"].item() == 263
+        assert kwargs["indices_in_kvcache"][0, 0].item() == 263
         assert kwargs["extra_indices_in_kvcache"].item() == 197
         return query, None
 
-    monkeypatch.setattr(dsa_v41_flashmla, "physical_slots", map_rows)
+    monkeypatch.setattr(dsa_v41_flashmla, "build_swa_rows", build_swa_rows)
+    monkeypatch.setattr(dsa_v41_flashmla, "map_long_rows", map_long_rows)
     impl.flashmla = SimpleNamespace(decode=object())
     impl._call_fused = fused
     assert impl._decode(attn, q, positions, metadata, swa_cache, long_cache, selected, None) == (q, None)
-    assert calls == [(1, 128), (1, 64)]
+    assert calls == [("swa", 1), ("long", 64)]
+
+
+def test_flashmla_long_slot_reuse_is_scoped_by_index_and_kv_source(monkeypatch):
+    impl = object.__new__(dsa_v41_flashmla.AscendDSAV41FlashMLAImpl)
+    impl.flashmla = SimpleNamespace(decode=object())
+    impl.role = SimpleNamespace(index_source_layer=4, is_index_source=True)
+    q = torch.zeros((1, 1, 1))
+    positions = torch.tensor([7], dtype=torch.int32)
+    selected = torch.tensor([[5]], dtype=torch.int32)
+    slots = torch.tensor([[135]], dtype=torch.int32)
+    rows = (slots, positions, torch.tensor([False]), torch.tensor([1], dtype=torch.int32))
+    swa = SimpleNamespace(num_actual_reqs=1, num_reqs=1, flashmla_decode_rows=rows, flashmla_long_topk=1)
+    long = SimpleNamespace(block_table=torch.tensor([[2]]), query_start_loc=torch.tensor([0, 1]), seq_lens=positions)
+    metadata = SimpleNamespace(swa=swa, attention=long)
+    attn = SimpleNamespace(shared_state=SimpleNamespace(flashmla_decode_long_slots={}))
+    kv_cache = torch.empty((1, 128, 1, 288), dtype=torch.uint8)
+    maps = []
+
+    def map_rows(*args):
+        result = torch.full_like(slots, len(maps))
+        maps.append(result)
+        return result
+
+    monkeypatch.setattr(dsa_v41_flashmla, "map_long_rows", map_rows)
+    impl._call_fused = lambda *args, **kwargs: kwargs["extra_indices_in_kvcache"]
+
+    def decode(kv_source):
+        impl.long_kv_source_prefix = kv_source
+        return impl._decode(attn, q, positions, metadata, kv_cache, kv_cache, selected, None)
+
+    first = decode("kv-a")
+    impl.role.is_index_source = False
+    assert decode("kv-b") is not first
+    assert decode("kv-a") is first
+    impl.role.is_index_source = True
+    assert decode("kv-a") is not first
+    assert len(maps) == 3
 
 
 def test_flashmla_decode_consumes_prebuilt_swa_rows(monkeypatch):
@@ -299,7 +349,7 @@ def test_flashmla_decode_consumes_prebuilt_swa_rows(monkeypatch):
     def unexpected_mapping(*args):
         pytest.fail("prebuilt FlashMLA slots must bypass logical-to-physical mapping")
 
-    monkeypatch.setattr(dsa_v41_flashmla, "physical_slots", unexpected_mapping)
+    monkeypatch.setattr(dsa_v41_flashmla, "build_swa_rows", unexpected_mapping)
     impl._call_fused = fused
     assert impl._decode(SimpleNamespace(), q, torch.tensor([1, -1]), metadata, cache, None, None, None) == (q, None)
 

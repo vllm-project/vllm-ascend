@@ -1242,7 +1242,9 @@ def _fix_incompatible_config(vllm_config: VllmConfig) -> None:
         # Notify the user that the backend will be managed by Ascend plugins.
         # FA3 is selected directly in get_attn_backend_cls when RL training
         # consistency is enabled, so it does not depend on this field.
-        if getattr(att_config, "backend", None) is not None:
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        if getattr(att_config, "backend", None) not in (None, AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41):
             logger.info(
                 "User specified attention backend '%s'. Note that Ascend NPU "
                 "will use its registered plugin backend instead. Resetting to None.",

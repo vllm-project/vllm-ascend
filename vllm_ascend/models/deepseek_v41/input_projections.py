@@ -138,12 +138,18 @@ def pack_qkv_weights(qa, kv):
             or weight.shape != (width, QKV_INPUT_WIDTH)
             or getattr(projection, "bias", None) is not None
             or scale is None
-            or scale.element_size() != 1
+            or scale.dtype not in (torch.uint8, torch.float8_e8m0fnu, torch.float32)
             or scale.shape != (width // MX_GROUP_SIZE, QKV_INPUT_WIDTH // MX_GROUP_SIZE)
         ):
             raise ValueError("DeepSeek V4.1 combined Q-A/KV requires unsharded bias-free FP8 checkpoint weights")
         matrices.append(weight.view(torch.uint8))
-        scales.append(scale.detach().view(torch.uint8).repeat_interleave(MX_GROUP_SIZE, dim=0))
+        scale = scale.detach()
+        if scale.dtype == torch.float32:
+            # The official checkpoint loader places E8M0 block scales in an FP32 parameter.
+            scale = ((scale.view(torch.int32) >> 23) & 0xFF).to(torch.uint8)
+        else:
+            scale = scale.view(torch.uint8)
+        scales.append(scale.repeat_interleave(MX_GROUP_SIZE, dim=0))
     packed_weight = torch.cat(matrices).view(torch.float8_e4m3fn)
     packed_scale = torch.cat(scales).view(torch.int16).T.contiguous().T
     return packed_weight, packed_scale

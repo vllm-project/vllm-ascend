@@ -604,14 +604,14 @@ class DeepseekV41SharedAttentionState:
         self.flashmla_prefill_epoch = object()
         self.flashmla_prefill_last_group: tuple | None = None
         self.flashmla_prefill_segments: tuple[dict[tuple, tuple[torch.Tensor, torch.Tensor]], ...] = ({}, {})
-        self.flashmla_decode_long_slots: tuple | None = None
+        self.flashmla_decode_long_slots: dict[tuple, torch.Tensor] = {}
 
     def reset(self):
         self.flashmla_prefill_epoch = object()
         self.flashmla_prefill_last_group = None
         for segments in self.flashmla_prefill_segments:
             segments.clear()
-        self.flashmla_decode_long_slots = None
+        self.flashmla_decode_long_slots.clear()
         # Source layers overwrite the active rows before any consumer reads
         # them. Keeping the storage intact avoids replay depending on Python
         # state mutation and preserves a fixed address for ACL Graph.

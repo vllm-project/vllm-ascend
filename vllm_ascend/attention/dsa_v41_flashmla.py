@@ -11,7 +11,7 @@ import torch
 from vllm.config import CUDAGraphMode
 from vllm.forward_context import get_forward_context
 from vllm.logger import logger
-from vllm.triton_utils import tl, triton
+from vllm.triton_utils import triton
 from vllm.v1.worker.workspace import current_workspace_manager
 
 from vllm_ascend.ascend_config import get_ascend_config
@@ -21,6 +21,11 @@ from vllm_ascend.attention.dsa_v41 import (
     wait_for_kv_layer_from_connector,
 )
 from vllm_ascend.models.deepseek_v41.cache_config import uses_a5_packed_cache
+from vllm_ascend.models.deepseek_v41.flashmla_kv.decode_metadata import (
+    allocate_swa_rows,
+    build_swa_rows,
+    map_long_rows,
+)
 from vllm_ascend.models.deepseek_v41.input_projections import (
     MX_GROUP_SIZE,
     WO_MAX_ROWS,
@@ -185,75 +190,6 @@ def _prefill_groups(geometry, budget):
     return groups
 
 
-@triton.jit
-def _map_slots(
-    indices,
-    lengths,
-    tables,
-    ends,
-    output,
-    Width: tl.constexpr,
-    Columns: tl.constexpr,
-    Padded: tl.constexpr,
-    Requests: tl.constexpr,
-    RequestTile: tl.constexpr,
-    PageRows: tl.constexpr,
-    TableWidth: tl.constexpr,
-    TableRowStride: tl.constexpr,
-    TableColumnStride: tl.constexpr,
-    IndexRowStride: tl.constexpr,
-    IndexColumnStride: tl.constexpr,
-    LengthStride: tl.constexpr,
-    HasLengths: tl.constexpr,
-    Tokens: tl.constexpr,
-):
-    request_ids = tl.arange(0, RequestTile)
-    request_ends = tl.load(ends + request_ids, request_ids < Requests, 0)
-    columns = tl.arange(0, Columns)
-    for row in range(tl.program_id(0), Tokens, tl.num_programs(0)):
-        owner = tl.sum(((request_ids < Requests) & (row >= request_ends)).to(tl.int32), 0)
-        live = owner < Requests
-        valid = live & (columns < Width)
-        if HasLengths:
-            valid &= columns < tl.load(lengths + row * LengthStride)
-        logical = tl.load(indices + row * IndexRowStride + columns * IndexColumnStride, valid, -1).to(tl.int32)
-        logical_page = tl.maximum(logical, 0) // PageRows
-        valid &= (logical >= 0) & (logical_page < TableWidth)
-        page = tl.load(tables + owner * TableRowStride + logical_page * TableColumnStride, valid, 0)
-        slot = tl.where(valid & (page > 0), page * PageRows + logical % PageRows, -1)
-        tl.store(output + row * Padded + columns, slot, columns < Padded)
-
-
-def physical_slots(indices, lengths, block_table, query_start_loc, requests, page_rows):
-    """Translate one KV plane using its own block table and page capacity."""
-    rows = indices.shape[0]
-    indices = indices.reshape(rows, -1)
-    width = indices.shape[1]
-    padded = triton.cdiv(width, 64) * 64
-    result = indices.new_empty((rows, padded), dtype=torch.int32)
-    lengths = None if lengths is None else lengths.reshape(-1)
-    _map_slots[(min(rows, 32),)](
-        indices,
-        indices if lengths is None else lengths,
-        block_table,
-        query_start_loc[1:].contiguous(),
-        result,
-        width,
-        triton.next_power_of_2(padded),
-        padded,
-        requests,
-        triton.next_power_of_2(requests),
-        page_rows,
-        block_table.shape[1],
-        *block_table.stride(),
-        *indices.stride(),
-        0 if lengths is None else lengths.stride(0),
-        lengths is not None,
-        rows,
-    )
-    return result
-
-
 def _logical_indices(indices, lengths):
     rows = indices.shape[0]
     indices = indices.reshape(rows, -1).to(torch.int32)
@@ -362,9 +298,12 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
 
     def _write_decode_swa(self, attn, metadata, latent, positions):
         if not self.kv_ops.idle_dp_step():
+            slots = metadata.flashmla_write_slots
+            if slots is None:
+                slots = metadata.flat_slot_mapping
             self.kv_ops.fused_norm_rope_write(
                 attn.dsa_attn.swa_cache_layer.kv_cache,
-                metadata.flat_slot_mapping[: latent.shape[0]],
+                slots[: latent.shape[0]],
                 latent,
                 attn.kv_norm,
                 positions[: latent.shape[0]],
@@ -418,7 +357,7 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
         values, scale, *_ = kernel(
             enable_q_norm=False,
             rms_norm_eps=0.0,
-            token_positions=positions.to(torch.int32).contiguous(),
+            token_positions=positions,
             is_rope_neox_style=False,
             rope_dim=attn.rope_head_dim,
             cos_sin_cache=attn.rotary_emb.flashmla_rope_table,
@@ -436,45 +375,41 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
 
     def _decode(self, attn, q, positions, metadata, swa_cache, long_cache, selected, lengths):
         swa = metadata.swa
-        requests = swa.num_actual_reqs or swa.num_reqs
-        rows = getattr(swa, "flashmla_decode_rows", None)
-        if rows is not None and (
-            rows[0].shape[0] < q.shape[0] or (long_cache is not None and swa.flashmla_long_topk != selected.shape[-1])
+        tokens = q.shape[0]
+        long_topk = 0 if long_cache is None else selected.flatten(1).shape[1]
+        rows = swa.flashmla_decode_rows
+        if (
+            rows is None
+            or rows[0].shape[0] < tokens
+            or (long_cache is not None and swa.flashmla_long_topk != long_topk)
         ):
-            rows = None
-        if rows is not None:
-            swa_slots = rows[0][: q.shape[0]]
-            positions = rows[1][: q.shape[0]]
-        else:
-            swa_indices, swa_lengths = _resolve_window_indices(q, metadata, attn.window_size)
-            swa_slots = physical_slots(
-                swa_indices, swa_lengths, swa.block_table, swa.query_start_loc, requests, swa_cache.shape[1]
-            )
+            indices, lengths_swa = _resolve_window_indices(q, metadata, attn.window_size)
+            rows = allocate_swa_rows(positions, indices.flatten(1).shape[1], tokens)
+            build_swa_rows(swa, indices, lengths_swa, positions, long_topk, rows)
+        swa_slots, positions, _, long_lengths = (row[:tokens] for row in rows)
         long_slots = None
         if long_cache is not None:
             long = metadata.attention
             shared = getattr(attn, "shared_state", None)
-            key = None
-            if shared is not None:
+            if shared is None:
+                long_slots = map_long_rows(selected, lengths, long, long_cache.shape[1], q.shape[0])
+            else:
                 key = (
                     self.role.index_source_layer,
                     self.long_kv_source_prefix,
-                    requests,
+                    q.shape[0],
                     long_cache.shape[1],
                     tuple(
                         None if t is None else (t.data_ptr(), t.shape, t.stride())
-                        for t in (selected, lengths, long.block_table, long.query_start_loc)
+                        for t in (selected, lengths, long.block_table, long.query_start_loc, long.seq_lens)
                     ),
                 )
-            previous = None if shared is None else shared.flashmla_decode_long_slots
-            if previous is not None and not self.role.is_index_source and previous[0] == key:
-                long_slots = previous[1]
-            else:
-                long_slots = physical_slots(
-                    selected, lengths, long.block_table, long.query_start_loc, requests, long_cache.shape[1]
-                )
-                if shared is not None:
-                    shared.flashmla_decode_long_slots = (key, long_slots)
+                # The source overwrites the logical TopK buffer. Each consumer reuses
+                # only mappings built for its own long KV group and index source.
+                cache = shared.flashmla_decode_long_slots
+                if self.role.is_index_source or key not in cache:
+                    cache[key] = map_long_rows(selected, lengths, long, long_cache.shape[1], q.shape[0])
+                long_slots = cache[key]
         return self._call_fused(
             self.flashmla.decode,
             attn,
@@ -484,11 +419,12 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
             indices_in_kvcache=swa_slots,
             extra_k_cache=long_cache,
             extra_indices_in_kvcache=long_slots,
-            **({"extra_topk_length": rows[3][: q.shape[0]]} if rows is not None and long_slots is not None else {}),
+            extra_topk_length=long_lengths if long_slots is not None else None,
         )
 
     def _prefill(self, attn, q, positions, metadata, swa_cache, long_cache, selected, lengths, projector, output):
         swa = metadata.swa
+        positions = positions.to(torch.int32).contiguous()
         requests = swa.num_actual_reqs or swa.num_reqs
         boundaries = swa.query_start_loc_cpu[: requests + 1].tolist()
         seq_lens = swa.seq_lens_cpu[:requests].tolist()
