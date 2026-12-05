@@ -246,6 +246,61 @@ def test_dcp_pull_transfers_tail_page_for_host_import(host_resident: bool) -> No
         (0, 1): {0: {(0, 0): [("r", [11], [20])]}},
     }
 
+def test_p_dcp_d_hisparse_bucketing_with_prefix_and_replicated_indexer() -> None:
+    main_spec = make_full_spec(block_size=16)
+    indexer_spec = make_sfa_indexer_spec(block_size=16, replication_size=1)
+    thread = make_thread(
+        dcp_size=1,
+        group_indices=[0, 1],
+        spec_indices=[0, 1],
+        layer_block_sizes=[16, 16],
+        block_size_scales=[[1], [1]],
+        kv_cache_specs=[main_spec, indexer_spec],
+        kv_cache_config=SimpleNamespace(
+            kv_cache_groups=[SimpleNamespace(host_resident=True), SimpleNamespace(host_resident=False)]
+        ),
+    )
+    remote = replace(
+        make_pp_metadata(
+            tp_base_addrs={0: [[5000], [7000]], 1: [[6000], [8000]]},
+            layer_block_sizes=[16, 32],
+            block_size_scales=[[1], [2]],
+        ),
+        group_indices=[0, 1],
+        indexer_replication_sizes=[1, 2],
+        dcp_sharded=[True, True],
+    )
+    request = replace(
+        make_req_meta(local=([11, 12], [31, 32]), remote=([20, 21], [40, 41])),
+        local_full_block_ids=([10, 11, 12], [30, 31, 32]),
+        local_num_prompt_tokens=33,
+        remote_num_prompt_tokens=33,
+        num_computed_tokens=16,
+        num_external_tokens=17,
+    )
+
+    buckets, request_ids = thread._build_transfer_block_buckets(
+        remote,
+        [(0, 0), (1, 1)],
+        {(0, 0): [[0, 1]], (1, 1): [[0, 1]]},
+        1,
+        2,
+        {"r": request},
+        {},
+    )
+
+    assert buckets == {
+        (0, 0): {
+            0: {(0, 0): [("r", [12], [21])]},
+            1: {(1, 1): [("r", [31, 32], [81, 82])]},
+        },
+        (0, 1): {
+            0: {(0, 0): [("r", [11], [20])]},
+        },
+    }
+    assert request_ids == {(0, 0): {"r"}, (0, 1): {"r"}}
+
+
 
 def test_pcp2_tp4_full_dcp_block_order_matches_vllm_rank_order() -> None:
     for worker_rank, dcp_rank in enumerate(vllm_dcp_ranks_by_worker(4, 2, 8)):

@@ -117,6 +117,109 @@ class TestHiSparseDCPPull:
         assert torch.all(main[D_MAIN_BLOCKS[failed_rank]] == UNWRITTEN)
         assert torch.equal(main[[D_MAIN_BLOCKS[0], D_MAIN_BLOCKS[2]]], payloads["layer.0.main"][0][[0, 2]])
 
+    def test_literal_golden_p_dcp_to_d_hisparse_bytes(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # Small self-contained case for manual review:
+        # B=2, DCP=2, prompt=5 tokens (3 pages: 0, 1, 2), cached_pages=1 (page 0).
+        # P rank 0 owns pages 0 (block 5) and 2 (block 2); P rank 1 owns page 1 (block 5).
+        # D Host receives pages 1 and 2 into blocks 2 and 11, reordered from [NoPE, RoPE] to [NoPE_t, RoPE_t].
+        tokens_per_page = 2
+        main_spec = MLAAttentionSpec(
+            block_size=tokens_per_page, num_kv_heads=1, head_size=NOPE_WIDTH + ROPE_WIDTH, dtype=torch.uint8
+        )
+        d_indexer_spec = make_sfa_indexer_spec(tokens_per_page, replication_size=1)
+        p_indexer_spec = replace(d_indexer_spec, sfa_dcp_replicated_indexer_size=2)
+
+        p0_nope = torch.full((DEVICE_BLOCKS, tokens_per_page, 1, NOPE_WIDTH), UNWRITTEN, dtype=torch.uint8)
+        p0_rope = torch.full((DEVICE_BLOCKS, tokens_per_page, 1, ROPE_WIDTH), UNWRITTEN, dtype=torch.uint8)
+        p1_nope = torch.full((DEVICE_BLOCKS, tokens_per_page, 1, NOPE_WIDTH), UNWRITTEN, dtype=torch.uint8)
+        p1_rope = torch.full((DEVICE_BLOCKS, tokens_per_page, 1, ROPE_WIDTH), UNWRITTEN, dtype=torch.uint8)
+        # Page 0 on P rank 0 block 5 (cached on D, must not be read)
+        p0_nope[5] = torch.tensor([[[1, 2]], [[3, 4]]], dtype=torch.uint8)
+        p0_rope[5] = torch.tensor([[[10]], [[11]]], dtype=torch.uint8)
+        # Page 2 (single-token tail page) on P rank 0 block 2 -> D Host block 11
+        p0_nope[2] = torch.tensor([[[41, 42]], [[43, 44]]], dtype=torch.uint8)
+        p0_rope[2] = torch.tensor([[[50]], [[51]]], dtype=torch.uint8)
+        # Page 1 on P rank 1 block 5 -> D Host block 2
+        p1_nope[5] = torch.tensor([[[21, 22]], [[23, 24]]], dtype=torch.uint8)
+        p1_rope[5] = torch.tensor([[[30]], [[31]]], dtype=torch.uint8)
+
+        # Replicated SFA Indexer on both P ranks: logical block 3 -> physical pages 6, 7; block 1 -> physical page 2.
+        idx_page0 = torch.full((tokens_per_page, 1, d_indexer_spec.head_size), 100, dtype=d_indexer_spec.dtype)
+        idx_page1 = torch.full((tokens_per_page, 1, d_indexer_spec.head_size), 101, dtype=d_indexer_spec.dtype)
+        idx_page2 = torch.full((tokens_per_page, 1, d_indexer_spec.head_size), 102, dtype=d_indexer_spec.dtype)
+        p_indexers = []
+        for _ in range(2):
+            idx = torch.zeros((DEVICE_BLOCKS * 2, tokens_per_page, 1, d_indexer_spec.head_size), dtype=d_indexer_spec.dtype)
+            idx[6] = idx_page0
+            idx[7] = idx_page1
+            idx[2] = idx_page2
+            p_indexers.append(idx)
+
+        sources = [
+            {INDEXER: [p_indexers[0]], "layer.0.main": [p0_nope, p0_rope]},
+            {INDEXER: [p_indexers[1]], "layer.0.main": [p1_nope, p1_rope]},
+        ]
+        d_main = torch.full((HOST_BLOCKS, tokens_per_page, 1, NOPE_WIDTH + ROPE_WIDTH), UNWRITTEN, dtype=torch.uint8)
+        d_indexer = torch.zeros((DEVICE_BLOCKS, tokens_per_page, 1, d_indexer_spec.head_size), dtype=d_indexer_spec.dtype)
+        d_main[9] = CACHED_PREFIX
+        d_indexer[5] = CACHED_PREFIX
+        destinations = {"layer.0.main": [d_main], INDEXER: [d_indexer]}
+
+        blocks = KVCacheBlocks(
+            (
+                [
+                    KVCacheBlock(9, block_hash=BlockHashWithGroupId(b"cached")),
+                    KVCacheBlock(2, block_hash=None),
+                    KVCacheBlock(11, block_hash=None),
+                ],
+                [
+                    KVCacheBlock(5, block_hash=BlockHashWithGroupId(b"cached")),
+                    KVCacheBlock(1, block_hash=None),
+                    KVCacheBlock(7, block_hash=None),
+                ],
+            )
+        )
+        case = PullCase(dcp_size=2, prompt_tokens=5, cached_pages=1)
+        p_config = _cache_config(
+            sources[0],
+            [KVCacheGroupSpec([INDEXER], p_indexer_spec), KVCacheGroupSpec(["layer.0.main"], main_spec)],
+        )
+        d_config = _cache_config(
+            destinations,
+            [
+                KVCacheGroupSpec(["layer.0.main"], main_spec, host_resident=True),
+                KVCacheGroupSpec([INDEXER], d_indexer_spec, role=KVCacheGroupRole.HISPARSE_INDEXER),
+            ],
+            decode=True,
+        )
+        monkeypatch.setattr(f"{__name__}.B", tokens_per_page)
+        engine = _CpuReads(None)
+        with ExitStack() as cleanup:
+            producer = _new_scheduler(p_config, case)
+            cleanup.callback(producer.shutdown)
+            peers = [
+                _register_worker(producer, caches, engine, monkeypatch, rank=rank)
+                for rank, caches in enumerate(sources)
+            ]
+            producer.set_xfer_handshake_metadata_from_workers(
+                {rank: peer.get_handshake_metadata() for rank, peer in enumerate(peers)}
+            )
+            consumer = _new_scheduler(d_config, case, decode=True)
+            cleanup.callback(consumer.shutdown)
+            worker = _register_worker(consumer, destinations, engine, monkeypatch)
+            result = _handoff(case, producer, consumer, worker, blocks)
+
+        assert result.finished_recving == {D_REQUEST}
+        assert not result.failed_recving
+        assert torch.all(d_main[9] == CACHED_PREFIX)
+        assert torch.all(d_main[0] == UNWRITTEN)
+        assert torch.equal(d_main[2], torch.tensor([[[21, 22, 30]], [[23, 24, 31]]], dtype=torch.uint8))
+        assert torch.equal(d_main[11], torch.tensor([[[41, 42, 50]], [[43, 44, 51]]], dtype=torch.uint8))
+        assert torch.all(d_indexer[5] == CACHED_PREFIX)
+        assert torch.equal(d_indexer[1], idx_page1)
+        assert torch.equal(d_indexer[7], idx_page2)
+
+
 
 def _assert_destination_bytes(case, caches, payloads):
     for layer, parts in caches.items():
