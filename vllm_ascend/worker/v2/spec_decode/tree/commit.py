@@ -1,226 +1,289 @@
 # SPDX-License-Identifier: Apache-2.0
-from typing import TYPE_CHECKING, Any
+"""Fused accepted-path commit for the MegaTree step.
+
+One Triton kernel (ops/triton/spec_decode/tree/fused_commit.py) runs ⑦ KV
+compaction, ⑥ recurrent-state bookkeeping and ① query-row compaction in a
+single launch, here at postprocess_sampled time: before post_update
+increments num_computed (⑦ reads the pre-increment prefix) and before the
+next propose consumes the compacted rows. ① runs on the target FULL graph's
+persistent output rows; tree steps whose target ran without that graph are
+not supported.
+"""
+
+import math
+from typing import TYPE_CHECKING
 
 import torch
 from vllm.config.compilation import CUDAGraphMode
-from vllm.logger import init_logger
+from vllm.triton_utils import tl, triton
+from vllm.v1.kv_cache_interface import CircularBufferSpec, MambaSpec
 
 from vllm_ascend.worker.v2.spec_decode.tree.acceptance import TreeAcceptance
 
 if TYPE_CHECKING:
     from vllm_ascend.worker.v2.model_states.tree_mamba_hybrid import AscendTreeMambaHybridModelState
 
-logger = init_logger("vllm." + __name__)
-
-
-def _tensor_view(tensor):
-    return tensor.data_ptr(), tuple(tensor.shape), tuple(tensor.stride()), tensor.dtype, tensor.device
+_TRITON_DTYPE = {
+    torch.float16: tl.float16,
+    torch.bfloat16: tl.bfloat16,
+    torch.float32: tl.float32,
+}
+_BLOCK = 256
 
 
 class TreeCommitCoordinator:
-    """Commit accepted token caches and stage recurrent state on one stream."""
+    """Commit accepted token caches and recurrent state on one stream."""
 
     def __init__(self, runner, model_state: "AscendTreeMambaHybridModelState"):
         self.runner = runner
-        self.compactor = runner.tree_kv_compact
         self.model_state = model_state
-        self.query_len = runner.speculator.tree_shape.target_verification_width
-        # Fused [KV-compact + state-postprocess + compact-queries] graphs,
-        # one per num_reqs; sizes without one run the phases eagerly.
-        self._merged_graphs: dict[int, Any] = {}
-        self._merged_staged = False
-        model_state.tree_graph_stats = runner.speculator.tree_graph_stats
+        self._kv_tables = None
+        self._query_tables = None
 
     def commit(self, idx_mapping, acceptance: TreeAcceptance, *, num_rejected) -> None:
-        self.model_state.stage_tree_acceptance(acceptance, num_rejected)
-        self.compactor.run(idx_mapping, acceptance)
+        # The v2 runner publishes this step's batch around sample_tokens;
+        # postprocess paths outside it (PP deferred outputs) carry no batch,
+        # so only ⑦ and ⑥ run there.
+        input_batch = self.runner._sample_input_batch
+        # ⑥ of this step's tree rows runs inside the fused kernel; the
+        # postprocess_state call becomes a no-op.
+        self.model_state._tree_step_committed = True
+        fold = input_batch is not None and self._target_replayed(input_batch)
+        self._launch(idx_mapping, acceptance, num_rejected, input_batch, fold)
 
-    def compact_queries(self, tensors, query_start_loc, path_node_ids, active, positions) -> None:
-        """Prepare accepted hidden/aux rows and positions for the next draft."""
-        from vllm_ascend.worker.v2.spec_decode.tree.kv_layout import compact_accepted_query_rows
-
-        compact_accepted_query_rows(tensors, query_start_loc, path_node_ids, active, positions)
-
-    # ------------------------------------------------------------------
-    # Fused commit+prep graph (KV compact -> state postprocess -> compact
-    # queries), replayed once at propose start where compact_queries ran.
-    # ------------------------------------------------------------------
-
-    def _merged_eligible(self, input_batch, tensors) -> bool:
-        if input_batch.num_reqs not in self._merged_graphs:
-            return False
-        if not self._merged_staged:
-            return False
-        return self._query_segment_eligible(input_batch, tensors)
-
-    def _query_segment_eligible(self, input_batch, tensors) -> bool:
-        """The query segment only compacts the target FULL graph's persistent
-        output rows in place; anything else runs the phases eagerly."""
-        # These fields are scheduler-owned CPU metadata, never device values.
-        if input_batch.has_prefill:
-            return False
-        num_reqs = input_batch.num_reqs
-        if num_reqs < 1 or input_batch.is_prefilling_np[:num_reqs].any():
-            return False
-        if input_batch.num_tokens != num_reqs * self.query_len:
-            return False
-        if not (input_batch.num_scheduled_tokens[:num_reqs] == self.query_len).all():
-            return False
-        # FULL metadata may include additional query offsets for padded rows.
-        qsl = input_batch.query_start_loc_np[: num_reqs + 1]
-        if qsl.shape != (num_reqs + 1,) or qsl[0] != 0:
-            return False
-        if not ((qsl[1:] - qsl[:-1]) == self.query_len).all():
-            return False
-
+    def _target_replayed(self, input_batch) -> bool:
         desc = input_batch.tree_target_graph_desc
         manager = self.runner.cudagraph_manager
-        if (
-            desc is None
-            or desc.cg_mode != CUDAGraphMode.FULL
-            or desc.uniform_token_count != self.query_len
-            or desc.num_reqs != input_batch.num_reqs_after_padding
-            or desc.num_tokens != input_batch.num_tokens_after_padding
-            or desc.num_tokens != desc.num_reqs * self.query_len
-            or manager is None
-            or desc not in manager.graphs
-            or manager.hidden_states is None
-        ):
-            return False
-
-        # Only compact the target graph's actual persistent output rows in
-        # place; the captured graph reads exactly those addresses.
-        graph_outputs = (manager.hidden_states, *manager.aux_hidden_states)
-        return len(tensors) == len(graph_outputs) and all(
-            _tensor_view(tensor) == _tensor_view(output[: desc.num_tokens])
-            for tensor, output in zip(tensors, graph_outputs)
+        return (
+            manager is not None
+            and manager.hidden_states is not None
+            and desc is not None
+            and desc.cg_mode == CUDAGraphMode.FULL
         )
 
-    def stage_merged(self, idx_mapping, acceptance: TreeAcceptance, num_rejected, num_sampled) -> bool:
-        """Stage this step's ⑥⑦ inputs for the fused graph at propose time.
+    def _launch(self, idx_mapping, acceptance, num_rejected, input_batch, fold) -> None:
+        from vllm_ascend.ops.triton.spec_decode.tree.fused_commit import _fused_tree_commit_kernel
 
-        Returns False when no fused graph exists for this batch size,
-        keeping the eager commit path. The InputBatch-dependent eligibility
-        is decided later, at propose time in run_merged_prep, where the
-        InputBatch is available.
-        """
-        if acceptance.active.shape[0] not in self._merged_graphs:
-            return False
-        # ⑥ staging; stage_tree_acceptance also computes the cursor and the
-        # tree-row mask into the model state's Python attributes.
-        self.model_state.stage_tree_acceptance(acceptance, num_rejected)
-        self.model_state.arm_tree_pp_deferred(
+        kv = self._kv()
+        path = acceptance.path_node_ids
+        num_reqs = path.shape[0]
+        if num_reqs == 0:
+            return
+        model_state = self.model_state
+        prev_path, prev_sampled = model_state._tree_buffers(path.device)
+        num_computed = self.runner.req_states.num_computed_tokens.gpu
+        device = path.device
+        if fold:
+            qsl = input_batch.query_start_loc
+            positions = input_batch.positions
+            last_row = input_batch.num_tokens - 1
+            query = self._query()
+            q_bases, q_strides, q_widths = (
+                query["bases"],
+                query["strides"],
+                query["widths"],
+            )
+            max_row = max(kv["max_row"], query["max_row"])
+        else:
+            qsl = torch.empty(0, dtype=torch.int32, device=device)
+            positions = torch.empty(0, dtype=torch.int64, device=device)
+            last_row = 0
+            q_bases = torch.empty(0, dtype=torch.int64, device=device)
+            q_strides = q_bases
+            q_widths = torch.empty(0, dtype=torch.int32, device=device)
+            max_row = kv["max_row"]
+        num_states = num_computed.shape[0]
+        num_tensors = q_bases.shape[0]
+        grid = (
+            num_reqs,
+            kv["layers"] + num_tensors + 1,
+            max(1, triton.cdiv(max_row, _BLOCK)),
+        )
+        _fused_tree_commit_kernel[grid](
             idx_mapping,
-            num_sampled,
-            self.model_state._tree_resume_state_cursor,
-            self.model_state._tree_path,
-            self.model_state._tree_is_tree_row,
+            path,
+            path.stride(0),
+            path.stride(1),
+            acceptance.active,
+            acceptance.num_sampled,
+            num_rejected,
+            acceptance.last_accepted_node_id,
+            num_computed,
+            qsl,
+            positions,
+            kv["bases"],
+            kv["stride0"],
+            kv["stride1"],
+            kv["widths"],
+            kv["capacity"],
+            kv["group"],
+            kv["bt_bases"],
+            kv["bt_strides"],
+            kv["bt_block_size"],
+            kv["bt_width"],
+            q_bases,
+            q_strides,
+            q_widths,
+            model_state.num_accepted_tokens_gpu,
+            prev_path,
+            prev_path.stride(0),
+            prev_sampled,
+            num_reqs,
+            num_states,
+            self.runner.max_model_len - 1,
+            last_row,
+            1 if fold else 0,
+            K=self.runner.num_speculative_steps,
+            W=prev_path.shape[1],
+            L=kv["layers"],
+            T=num_tensors,
+            BLOCK=_BLOCK,
+            DTYPE=_TRITON_DTYPE[kv["dtype"]],
         )
-        # ⑦ staging (snapshots pre-increment num_computed internally).
-        self.compactor.stage(idx_mapping, acceptance)
-        self._merged_staged = True
-        return True
 
-    def run_merged_prep(self, input_batch, tensors) -> bool:
-        """Run the fused ⑦⑥① graph at propose start.
+    def _kv(self):
+        if self._kv_tables is None:
+            self._kv_tables = _build_kv_tables(self.runner)
+        return self._kv_tables
 
-        Returns True when the fused graph replayed (the caller must then
-        skip the eager compact_queries). When the fused graph cannot run,
-        any staged ⑥⑦ inputs are flushed eagerly so the step still commits.
-        """
-        if not self._merged_eligible(input_batch, tensors):
-            self._flush_staged_eager()
+    def _query(self):
+        if self._query_tables is None:
+            manager = self.runner.cudagraph_manager
+            self._query_tables = _build_query_tables(
+                [manager.hidden_states, *manager.aux_hidden_states]
+            )
+        return self._query_tables
+
+
+def _int64(values, device):
+    return torch.tensor(values, dtype=torch.int64, device=device)
+
+
+def _group_is_linear_token_cache(group) -> bool:
+    """Only ordinary token caches participate in slot relocation."""
+    if any("state_cache" in name for name in group.layer_names):
+        return False
+    spec = group.kv_cache_spec
+    if isinstance(spec, (CircularBufferSpec, MambaSpec)) or getattr(spec, "cache_role", None):
+        return False
+    inner = getattr(spec, "kv_cache_specs", None)
+    for item in inner.values() if inner else [spec]:
+        if isinstance(item, (CircularBufferSpec, MambaSpec)) or getattr(item, "cache_role", None):
             return False
-        self._merged_graphs[input_batch.num_reqs].replay()
-        self.model_state.tree_graph_stats.record_replay("merged")
-        self._merged_staged = False
-        self.model_state.clear_tree_pp_deferred()
-        return True
+        ratio = getattr(item, "tokens_per_state", 1)
+        if ratio is not None and ratio > 1:
+            return False
+    return True
 
-    def _flush_staged_eager(self) -> None:
-        if not self._merged_staged:
-            return
-        self._merged_staged = False
-        self.compactor.run_staged()
-        self.model_state.flush_tree_pp_deferred()
 
-    def _target_output_tensors(self, num_reqs: int):
-        """The target graph's persistent output rows the query segment reads."""
-        manager = self.runner.cudagraph_manager
-        num_tokens = num_reqs * self.query_len
-        tensors = [manager.hidden_states[:num_tokens]]
-        tensors.extend(a[:num_tokens] for a in manager.aux_hidden_states)
-        return tensors
+def iter_unique_kv_cache_tensors(kv_cache) -> list[torch.Tensor]:
+    """Yield slot-major K/V tensors from a layer ``kv_cache`` binding."""
+    if kv_cache is None:
+        return []
+    if isinstance(kv_cache, (tuple, list)):
+        out: list[torch.Tensor] = []
+        for item in kv_cache:
+            if isinstance(item, torch.Tensor) and item.ndim >= 2:
+                out.append(item)
+            elif isinstance(item, (tuple, list)):
+                out.extend(iter_unique_kv_cache_tensors(item))
+        return out
+    if isinstance(kv_cache, torch.Tensor) and kv_cache.ndim >= 2:
+        if kv_cache.shape[0] == 2 and kv_cache.ndim >= 3:
+            return [kv_cache[0], kv_cache[1]]
+        return [kv_cache]
+    return []
 
-    def capture_merged(self, sizes) -> None:
-        """Capture the fused [⑦ compact + ⑥ postprocess + ① query] graph.
 
-        Runs after the target and draft graphs exist: the query segment reads
-        the target graph's persistent output rows. A size whose capture fails
-        keeps running the phases eagerly.
-        """
-        if not sizes:
-            return
-        if self.runner.compilation_config.cudagraph_mode not in (CUDAGraphMode.FULL, CUDAGraphMode.FULL_DECODE_ONLY):
-            return
-        from vllm.platforms import current_platform
+def _build_kv_tables(runner):
+    """Layer/base/stride tables of every target linear-token KV cache.
 
-        pool = current_platform.get_global_graph_pool()
-        # The graph reads these cache views and the num_computed snapshot by
-        # address.
-        compactor = self.compactor
-        compactor._groups = compactor.bind_groups(compactor)
-        compactor._snapshot_num_computed()
-        input_buffers = self.runner.input_buffers
-        for num_reqs in sizes:
-            tensors = self._target_output_tensors(num_reqs)
-            try:
-                # Dummy-fill every staged input so the capture kernels are
-                # masked no-ops on live state (idx -1, empty paths).
-                compactor._idx[:num_reqs].fill_(0)
-                compactor._path[:num_reqs].fill_(-1)
-                compactor._active[:num_reqs].zero_()
-                self.model_state.arm_tree_pp_capture()
-                qsl = input_buffers.query_start_loc
-                positions = input_buffers.positions
-                with torch.inference_mode():
-                    self._merged_prep_segment(
-                        num_reqs, tensors, qsl, positions, compactor._path[:num_reqs], compactor._active[:num_reqs]
-                    )
-                    graph = torch.npu.NPUGraph()
-                    with torch.npu.graph(graph, pool=pool):
-                        self._merged_prep_segment(
-                            num_reqs, tensors, qsl, positions, compactor._path[:num_reqs], compactor._active[:num_reqs]
-                        )
-                self._merged_graphs[num_reqs] = graph
-                self.model_state.tree_graph_stats.record_capture("merged")
-                self.model_state.clear_tree_pp_deferred()
-                logger.info("Captured MegaTree fused commit+prep ACLGraph for %d requests", num_reqs)
-            except Exception as exc:
-                self._merged_graphs.pop(num_reqs, None)
-                self.model_state.clear_tree_pp_deferred()
-                logger.warning(
-                    "MegaTree fused commit+prep capture failed for num_reqs=%s; "
-                    "falling back to eager phases. %s",
-                    num_reqs,
-                    exc,
+    The same binding walk the segmented compactor used: per KV group, every
+    distinct cache view of its non-draft layers, with the group's persistent
+    block table.
+    """
+    ctx = runner.compilation_config.static_forward_context
+    draft_names = set(runner.speculator.draft_attn_layer_names)
+    groups = []  # (block table gpu tensor, block size)
+    layers = []  # (cache tensor, group slot)
+    seen = set()
+    for group_id, group in enumerate(runner.kv_cache_config.kv_cache_groups):
+        if not _group_is_linear_token_cache(group):
+            continue
+        block_table = runner.block_tables.block_tables[group_id].gpu
+        block_size = runner.block_tables.kernel_block_sizes[group_id]
+        slot = len(groups)
+        groups.append((block_table, block_size))
+        for layer_name in group.layer_names:
+            if layer_name in draft_names:
+                continue
+            layer = ctx.get(layer_name)
+            if layer is None:
+                continue
+            for tensor in iter_unique_kv_cache_tensors(layer.kv_cache):
+                key = (
+                    group_id,
+                    tensor.data_ptr(),
+                    tuple(tensor.shape),
+                    tuple(tensor.stride()),
+                    tensor.dtype,
                 )
+                if key in seen:
+                    continue
+                seen.add(key)
+                if tensor.shape[1] != block_size:
+                    raise RuntimeError("Target KV page size differs from block-table metadata")
+                if tensor.stride(1) != math.prod(tensor.shape[2:]):
+                    raise RuntimeError("Target KV cache rows are not contiguous")
+                layers.append((tensor, slot))
+    if layers:
+        dtype = layers[0][0].dtype
+        if any(t.dtype != dtype for t, _ in layers):
+            raise RuntimeError("Target KV caches must share one dtype")
+        device = layers[0][0].device
+    else:
+        dtype = torch.float16
+        device = torch.device("npu", torch.npu.current_device())
+    width = max((math.prod(t.shape[2:]) for t, _ in layers), default=0)
+    return {
+        "bases": _int64([t.data_ptr() for t, _ in layers], device),
+        "stride0": _int64([t.stride(0) for t, _ in layers], device),
+        "stride1": _int64([t.stride(1) for t, _ in layers], device),
+        "widths": torch.tensor(
+            [math.prod(t.shape[2:]) for t, _ in layers], dtype=torch.int32, device=device
+        ),
+        "capacity": torch.tensor(
+            [t.shape[0] for t, _ in layers], dtype=torch.int32, device=device
+        ),
+        "group": torch.tensor([slot for _, slot in layers], dtype=torch.int32, device=device),
+        "bt_bases": _int64([bt.data_ptr() for bt, _ in groups], device),
+        "bt_strides": _int64([bt.stride(0) for bt, _ in groups], device),
+        "bt_block_size": torch.tensor(
+            [bs for _, bs in groups], dtype=torch.int32, device=device
+        ),
+        "bt_width": torch.tensor(
+            [bt.shape[1] for bt, _ in groups], dtype=torch.int32, device=device
+        ),
+        "layers": len(layers),
+        "max_row": width,
+        "dtype": dtype,
+    }
 
-    def _merged_prep_segment(self, num_reqs, tensors, qsl, positions, path, active) -> None:
-        """The fused sequence, in the segmented phases' original order."""
-        # ⑦ accepted-path target KV onto the linear prefix.
-        self.compactor._compact(num_reqs)
-        # ⑥ recurrent-state commit on the staged buffers.
-        stage = self.model_state.tree_pp_stage_buffers()
-        self.model_state._postprocess_tree_state_tensors(
-            stage["idx"][:num_reqs],
-            stage["cursor"][:num_reqs],
-            stage["path"][:num_reqs],
-            stage["num_sampled"][:num_reqs],
-            stage["tree_rows"][:num_reqs],
-            stage["num_computed"][:num_reqs],
-        )
-        # ① accepted query rows onto the linear prefix of the target outputs.
-        from vllm_ascend.worker.v2.spec_decode.tree.kv_layout import compact_accepted_query_rows
 
-        compact_accepted_query_rows(tensors, qsl, path, active, positions)
+def _build_query_tables(tensors):
+    """Base/stride tables of the target FULL graph's persistent outputs."""
+    dtype = tensors[0].dtype
+    if any(t.dtype != dtype for t in tensors):
+        raise RuntimeError("Target graph outputs must share one dtype")
+    device = tensors[0].device
+    for tensor in tensors:
+        if tensor.ndim != 2 or tensor.stride(1) != 1:
+            raise RuntimeError("Target graph outputs must be row-contiguous")
+    return {
+        "bases": _int64([t.data_ptr() for t in tensors], device),
+        "strides": _int64([t.stride(0) for t in tensors], device),
+        "widths": torch.tensor(
+            [t.shape[1] for t in tensors], dtype=torch.int32, device=device
+        ),
+        "max_row": max(t.shape[1] for t in tensors),
+    }

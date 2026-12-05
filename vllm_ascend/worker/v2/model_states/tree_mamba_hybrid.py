@@ -34,8 +34,6 @@ from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridMod
 if TYPE_CHECKING:
     from vllm_ascend.ops.gdn_attn_builder import AscendGDNHostMetadataBuilder
     from vllm_ascend.ops.triton.spec_decode.tree.gdn_tree_pages import GDNTreePagePointers
-    from vllm_ascend.worker.v2.spec_decode.tree.acceptance import TreeAcceptance
-    from vllm_ascend.worker.v2.spec_decode.tree.metrics import TreeGraphStats
     from vllm_ascend.worker.v2.spec_decode.tree.shared_metadata import SharedGDNTreeMetadata
 
 
@@ -112,23 +110,15 @@ class AscendTreeMambaHybridAttnMetadata(MambaHybridAttnMetadata):
 class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
     """Tree-specific state snapshots; native chains keep upstream postprocessing."""
 
-    # GDN state slot the next step has to resume from, staged by the model
-    # commit coordinator while verifying a draft tree (see ``tree.state_rollback``); ``None``
-    # means the linear-chain convention (``num_sampled``) applies.
-    _tree_resume_state_cursor: torch.Tensor | None = None
     _gdn_page_pointers: "GDNTreePagePointers | None" = None
-    # Accepted draft path of the step being committed, in batch order, plus its
-    # sampled token count; kept per request so the next step can re-anchor the
-    # short-conv history (``0`` marks a request without a fresh tree path).
-    _tree_path: torch.Tensor | None = None
-    _tree_num_sampled: torch.Tensor | None = None
-    # Which rows of that batch the tree op actually verified (see
-    # ``tree_row_mask``); a row it did not verify was committed by the linear
-    # operator, which leaves the committed columns where they are.
-    _tree_is_tree_row: torch.Tensor | None = None
+    # Accepted draft path of the previous tree step, kept per request so the
+    # next step can re-anchor the short-conv history (``0`` marks a request
+    # without a fresh tree path).
     _tree_prev_path: torch.Tensor | None = None
     _tree_prev_num_sampled: torch.Tensor | None = None
-    tree_graph_stats: "TreeGraphStats | None" = None
+    # Set by TreeCommitCoordinator.commit for the step's tree rows: the fused
+    # commit kernel already wrote their history and num_accepted counts.
+    _tree_step_committed: bool = False
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -139,10 +129,6 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
         self._tree_slots = slots
         self._gdn_tree_graph_groups = None
         self._gdn_tree_graph_pools: dict = {}
-        # Fused commit+prep staging: armed by TreeCommitCoordinator.stage_merged,
-        # executed by the fused graph replay (or the eager flush fallback).
-        self._tree_pp_armed = False
-        self._tree_pp_stage = None
 
     def custom_sampler(self, sampler):
         from vllm_ascend.worker.v2.spec_decode.tree.rejection_sampler import TreeRejectionSampler
@@ -395,16 +381,6 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
         if self._tree_prev_path is not None:
             self._tree_prev_path[req_index] = 0
 
-    def stage_tree_acceptance(self, acceptance: "TreeAcceptance", num_rejected: torch.Tensor) -> None:
-        """Stage the accepted GDN leaf through the common tree commit boundary."""
-        from vllm_ascend.worker.v2.spec_decode.tree.state_rollback import tree_row_mask
-
-        # The verifier returns a zero-based node ID, with zero for the root.
-        self._tree_resume_state_cursor = (acceptance.last_accepted_node_id + 1).to(torch.int32)
-        self._tree_path = acceptance.path_node_ids
-        self._tree_num_sampled = acceptance.num_sampled
-        self._tree_is_tree_row = tree_row_mask(acceptance.num_sampled, num_rejected)
-
     def _tree_buffers(self, device) -> tuple[torch.Tensor, torch.Tensor]:
         """Per-request storage of the previous step's accepted draft path.
 
@@ -429,121 +405,21 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
         num_sampled: torch.Tensor | int,
         num_computed_tokens: torch.Tensor | None = None,
     ) -> None:
-        if self._tree_pp_armed:
-            # The fused commit+prep graph (or its eager flush) runs the state
-            # commit on the staged buffers; inputs were captured at arm time.
+        if self._tree_step_committed:
+            # The fused commit kernel already wrote this step's tree history
+            # and num_accepted counts.
+            self._tree_step_committed = False
             return
-        self._postprocess_state_now(idx_mapping, num_sampled, num_computed_tokens)
-
-    def _postprocess_state_now(
-        self,
-        idx_mapping: torch.Tensor,
-        num_sampled: torch.Tensor | int,
-        num_computed_tokens: torch.Tensor | None = None,
-    ) -> None:
-        resume_state_cursor = self._tree_resume_state_cursor
-        path = self._tree_path
-        # Native chain decoding retains the upstream state lifecycle.
-        if resume_state_cursor is None and path is None and self._tree_prev_path is None:
-            super().postprocess_state(idx_mapping, num_sampled, num_computed_tokens)
-            return
-
-        # The fused commit+prep graph replays the state commit on staged
-        # buffers; this eager path serves every other case.
-        self._postprocess_tree_state_tensors(
-            idx_mapping,
-            resume_state_cursor if resume_state_cursor is not None else num_sampled,
-            path,
-            self._tree_num_sampled,
-            self._tree_is_tree_row,
-            num_computed_tokens,
-        )
-        self._tree_resume_state_cursor = None
-        self._tree_path = None
-        self._tree_num_sampled = None
-        self._tree_is_tree_row = None
-
-    def tree_pp_stage_buffers(self):
-        """Persistent inputs of the fused state-commit graph segment.
-
-        Shapes and dtypes mirror the eager path's TreeAcceptance views
-        exactly: path is [R, num_speculative_steps] int64 with -1 padding,
-        tree_rows is the 1-D [R] bool row mask.
-        """
-        if self._tree_pp_stage is None:
-            max_reqs = self.num_accepted_tokens_gpu.shape[0]
-            device = self.num_accepted_tokens_gpu.device
-            spec_steps = self.vllm_config.speculative_config.num_speculative_tokens
-            self._tree_pp_stage = {
-                "idx": torch.full((max_reqs,), -1, dtype=torch.int32, device=device),
-                "cursor": torch.zeros(max_reqs, dtype=torch.int32, device=device),
-                "path": torch.full((max_reqs, spec_steps), -1, dtype=torch.int64, device=device),
-                "num_sampled": torch.zeros(max_reqs, dtype=torch.int32, device=device),
-                "tree_rows": torch.zeros(max_reqs, dtype=torch.bool, device=device),
-                "num_computed": torch.zeros(max_reqs, dtype=torch.int64, device=device),
-            }
-        return self._tree_pp_stage
-
-    def arm_tree_pp_deferred(self, idx_mapping, num_sampled, cursor, path, tree_rows) -> None:
-        """Stage the state-commit inputs; execution moves to the fused graph.
-
-        ``num_computed`` is staged separately by stage_pp_num_computed after
-        post_update incremented it, matching the eager path's value.
-        """
-        stage = self.tree_pp_stage_buffers()
-        n = idx_mapping.shape[0]
-        stage["idx"][:n].copy_(idx_mapping[:n])
-        stage["cursor"][:n].copy_(cursor[:n])
-        stage["path"][:n].copy_(path[:n])
-        stage["num_sampled"][:n].copy_(num_sampled[:n])
-        stage["tree_rows"][:n].copy_(tree_rows[:n])
-        self._tree_pp_armed = True
-
-    def stage_pp_num_computed(self, num_computed_tokens) -> None:
-        """Snapshot the post-increment counter into the staged state inputs.
-
-        Called right after postprocess_sampled's post_update, matching the
-        value the eager postprocess_state received.
-        """
-        if not self._tree_pp_armed:
-            return
-        self._tree_pp_stage["num_computed"].copy_(num_computed_tokens)
-
-    def arm_tree_pp_capture(self) -> None:
-        """Dummy-fill the staged inputs so capture kernels are no-ops."""
-        stage = self.tree_pp_stage_buffers()
-        stage["idx"].fill_(-1)
-        stage["cursor"].zero_()
-        stage["path"].fill_(-1)
-        stage["num_sampled"].zero_()
-        stage["tree_rows"].zero_()
-        stage["num_computed"].zero_()
-        self._tree_pp_armed = True
-
-    def clear_tree_pp_deferred(self) -> None:
-        """Drop a staged state commit after the fused graph replayed it."""
-        self._tree_pp_armed = False
-        self._tree_resume_state_cursor = None
-        self._tree_path = None
-        self._tree_num_sampled = None
-        self._tree_is_tree_row = None
-
-    def flush_tree_pp_deferred(self) -> None:
-        """Eager fallback: run the staged state commit now."""
-        stage = self._tree_pp_stage
-        self._postprocess_state_now(stage["idx"], stage["num_sampled"], stage["num_computed"])
-        self._tree_pp_armed = False
-
-    def _postprocess_tree_state_tensors(
-        self, idx_mapping, resume_state_cursor, path, num_sampled, tree_rows, num_computed_tokens
-    ) -> None:
-        """The same accepted-state computation is used eagerly and in a graph."""
-        if path is not None or self._tree_prev_path is not None:
+        # Linear/prefill rows after a tree step still clear the saved
+        # history, so stale tree paths cannot survive a step which did not
+        # verify a tree.
+        if self._tree_prev_path is not None:
             from vllm_ascend.ops.triton.spec_decode.tree.state_commit import update_tree_acceptance_history_
 
-            previous_path, previous_sampled = self._tree_buffers(idx_mapping.device)
-            update_tree_acceptance_history_(previous_path, previous_sampled, idx_mapping, path, num_sampled, tree_rows)
-        super().postprocess_state(idx_mapping, resume_state_cursor, num_computed_tokens)
+            update_tree_acceptance_history_(
+                self._tree_prev_path, self._tree_prev_num_sampled, idx_mapping
+            )
+        super().postprocess_state(idx_mapping, num_sampled, num_computed_tokens)
 
     def _prepare_shared_gdn_tree(
         self,
