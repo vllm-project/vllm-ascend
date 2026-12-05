@@ -130,10 +130,7 @@ class GlobalTE:
         return self.transfer_engine
 
     def release_engine_and_registrations(self) -> list[tuple[int, int]]:
-        """Release the engine and registration bookkeeping, returning regions for re-registration.
-
-        Call after all clients have stopped I/O and released their engine references.
-        """
+        """After clients stop I/O and release engine references, reset state and return regions to re-register."""
         with self.transfer_engine_lock, self.register_buffer_lock:
             if self.transfer_engine is None or not self.registered_buffers:
                 raise RuntimeError("Expected registered Mooncake transfer engine before release")

@@ -2020,10 +2020,8 @@ class MooncakeConnectorWorker:
             if not pending.all_tasks_done.wait_for(lambda: pending.unfinished_tasks == 0, timeout=timeout):
                 raise RuntimeError("Mooncake KV receives did not exit after device stop")
         recv.executor.shutdown(wait=True)
-        recv.engine = None
-        self.engine = None
-        old_port = self.te_rpc_port
-        logger.info("[FT] Mooncake Decode transfer resources released after device stop: port=%s", old_port)
+        recv.engine = self.engine = None
+        logger.info("[FT] Mooncake Decode transfer resources released after device stop: port=%s", self.te_rpc_port)
 
     def restore_transfer_resources(self) -> None:
         """Bind the rebuilt engine, refresh the handshake port and restart receive workers."""

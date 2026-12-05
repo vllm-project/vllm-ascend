@@ -128,7 +128,6 @@ def retry_worker():
     sentinel._restart_device = Mock(side_effect=lambda: events.append("restart"))
     sentinel.reset_device = Mock(side_effect=lambda: events.append("reset"))
     sentinel._restore_kv_connector_after_retry = Mock(side_effect=lambda: events.append("transfers"))
-    sentinel._release_fault_state = Mock(side_effect=lambda: events.append("release_fault"))
     return sentinel, ns, events
 
 
@@ -144,15 +143,15 @@ def test_recovery_stage_order(retry_worker, mode):
     sentinel._prepare_retry.side_effect = prepare
     sentinel.retry(NS(instruction="scale_down" if mode == "scale_down" else "retry", request_id="round"))
     assert events == (
-        ["reset", "groups", "release_fault"]
+        ["reset", "groups"]
         if mode == "scale_down"
-        else ["prepare", "restart", "groups", "transfers"] + (["graphs"] if mode == "hbm" else []) + ["release_fault"]
+        else ["prepare", "restart", "groups", "transfers"] + (["graphs"] if mode == "hbm" else [])
     )
     assert not sentinel.worker_faulted and not sentinel._recovery_in_progress
     assert sentinel.prefix_reset_required == (mode == "hbm")
 
 
-@pytest.mark.parametrize("stage", ["prepare", "restart", "groups", "transfers", "graphs", "release_fault"])
+@pytest.mark.parametrize("stage", ["prepare", "restart", "groups", "transfers", "graphs"])
 def test_failed_recovery_blocks_retry_and_scale_down(retry_worker, stage):
     sentinel, ns, events = retry_worker
     method = {
@@ -161,13 +160,11 @@ def test_failed_recovery_blocks_retry_and_scale_down(retry_worker, stage):
         "transfers": sentinel._restore_kv_connector_after_retry,
         "graphs": ns["recover_acl_graphs"],
         "groups": ns["GPUWorkerSentinel"].retry,
-        "release_fault": sentinel._release_fault_state,
     }[stage]
     method.side_effect = RuntimeError("recovery failed")
     with pytest.raises(RuntimeError, match="recovery failed"):
         sentinel.retry(NS(instruction="retry", request_id="round"))
     assert sentinel.worker_faulted and sentinel._recovery_in_progress
-    assert sentinel._release_fault_state.call_count == int(stage == "release_fault")
     before = events.copy()
     for instruction in ("retry", "scale_down"):
         with pytest.raises(RuntimeError, match="engine restart required"):
@@ -186,6 +183,7 @@ def test_retry_selects_graph_recovery(decision):
         json=json,
         CUDAGraphMode=MODES,
         _agree_retry=Mock(return_value=decision),
+        classify_uce_after_stop=Mock(return_value=decision == b"kv"),
         logger=Mock(),
     )
     sentinel = ns["WorkerSentinel"].__new__(ns["WorkerSentinel"])
@@ -199,7 +197,8 @@ def test_retry_selects_graph_recovery(decision):
     sentinel.prefix_reset_required = False
     sentinel._release_kv_transfer_resources = Mock()
     sentinel._stop_device = Mock()
-    sentinel._classify_uce = Mock(return_value=decision == b"kv")
+    sentinel.worker.model_runner = NS(kv_caches=[])
+    sentinel.device = object()
     hbm_detected = sentinel._prepare_retry(
         NS(
             request_id="round",

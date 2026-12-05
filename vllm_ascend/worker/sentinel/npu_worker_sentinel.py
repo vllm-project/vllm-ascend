@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import json
 import threading
-import traceback
 from collections.abc import Callable
 from datetime import timedelta
 from typing import TYPE_CHECKING
@@ -94,45 +93,22 @@ def _num_local_experts(model_state: EplbModelState) -> int:
     return model_state.physical_to_logical_map.shape[1] // get_ep_group().world_size
 
 
-def fault_barrier_wrapper(func: Callable):
-    """Barrier between device faults and the async step loop.
+def fault_barrier_wrapper(method: Callable):
+    """Quarantine faults and propagate them to EngineCore.
 
-    On the first fault, quarantine the worker and propagate the original
-    exception to EngineCore. Do not reset the device here: recovery starts
-    only when EngineCore dispatches a coordinated recovery command.
-    While quarantined, wrapped methods raise without touching the device.
+    Block device calls until coordinated retry; do not reset in the fault handler.
     """
 
     def wrapped(self, *args, **kwargs):
         sentinel = getattr(self, "worker_sentinel", _sentinel)
         if sentinel is None:
-            return func(self, *args, **kwargs)
+            return method(self, *args, **kwargs)
         if sentinel.worker_faulted:
-            # Pending async outputs can own tensors allocated on other streams.
-            # Dropping them on a faulted device may record an allocator event.
-            sentinel._fault_keepalive.append((self, args, kwargs))
             raise RuntimeError("worker quarantined after device fault") from None
-        # Retire completed outputs on the worker thread only after a later
-        # forward succeeds. Never let the output thread destroy pinned buffers
-        # while the worker is discovering a device fault. Outputs completed
-        # during this forward stay owned until the next successful forward.
-        completed = getattr(sentinel, "_completed_async_outputs", None)
-        retire_count = (
-            len(completed) if completed is not None and getattr(func, "__name__", None) == "execute_model" else 0
-        )
         try:
-            result = func(self, *args, **kwargs)
-            if retire_count and not sentinel.worker_faulted:
-                del completed[:retire_count]
-            return result
-        except SystemExit:
-            raise
+            return method(self, *args, **kwargs)
         except Exception as exc:
-            # Keep traceback locals alive until device restart. Converting this
-            # exception to a string in WorkerProc otherwise destroys tensors
-            # while the allocator cannot safely record stream events.
             with sentinel._fault_lock:
-                sentinel._fault_keepalive.append(exc)
                 if sentinel.worker_faulted:
                     raise RuntimeError("worker quarantined after device fault") from None
                 sentinel.worker_faulted = True
@@ -145,17 +121,6 @@ def fault_barrier_wrapper(func: Callable):
             raise
 
     return wrapped
-
-
-def retain_completed_async_output(output: object) -> None:
-    """Transfer completed output ownership to the worker/recovery thread.
-
-    Native get_output may succeed just as another thread observes UCE. Keep
-    its pinned NumPy backing storage alive across that race without polling
-    device events or retaining every output for the lifetime of the worker.
-    """
-    if _sentinel is not None:
-        _sentinel._completed_async_outputs.append(output)
 
 
 class WorkerSentinel(GPUWorkerSentinel):
@@ -177,14 +142,11 @@ class WorkerSentinel(GPUWorkerSentinel):
         # wrapped methods fail fast instead of using the device.
         self.worker_faulted = False
         self._fault_lock = threading.Lock()
-        self._unrecoverable_uce = None
         # Remains set on any recovery failure, including connector or graph failure.
         self._recovery_in_progress = False
         self._recovery_connectors = []
         self._recovery_regions = []
         self.prefix_reset_required = False
-        self._fault_keepalive: list[object] = []
-        self._completed_async_outputs: list[object] = []
         _sentinel = self
 
     def query_mask(self, ft_request: FaultToleranceRequest) -> dict:
@@ -195,15 +157,6 @@ class WorkerSentinel(GPUWorkerSentinel):
         """Stop this worker device before querying and classifying UCE memory."""
         NPUPlatform.set_device(self.device)
         torch_npu.npu.stop_device(self.device.index)
-
-    def _classify_uce(self) -> bool:
-        if self._unrecoverable_uce is not None:
-            raise self._unrecoverable_uce
-        try:
-            return classify_uce_after_stop(self.worker.model_runner.kv_caches, self.device)
-        except HbmUceUnrecoverableFault as fault:
-            self._unrecoverable_uce = fault
-            raise
 
     def _restart_device(self) -> None:
         """Restart the device, reinitialize its process groups, and wait for completion."""
@@ -217,8 +170,7 @@ class WorkerSentinel(GPUWorkerSentinel):
         self._restart_device()
 
     def _recovery_connector_workers(self):
-        # A fault in a dummy batch can leave the global connector disabled.
-        # The runner still owns the registered connector on every TP rank.
+        # The runner retains its connector even if a failed dummy batch disabled it.
         runner_connector = getattr(self.worker.model_runner, "kv_connector", None)
         # MRv2 may wrap the runner connector for Mamba copies or C8 scales.
         while hasattr(runner_connector, "_connector"):
@@ -264,11 +216,9 @@ class WorkerSentinel(GPUWorkerSentinel):
         self._complete_worker_recovery(ft_request.request_id)
 
     def _prepare_retry(self, ft_request: FaultToleranceRequest) -> bool:
-        """Stop device work and release transfers before inspecting UCE addresses.
+        """Stop transfers and classify UCE before restart; return the shared HBM decision.
 
-        Classify before restart repairs the device, then agree across workers;
-        EngineCore's later vote covers recovery completion and prefix reset.
-        Return the agreed HBM decision for post-restart recovery.
+        EngineCore separately votes on recovery completion and prefix reset.
         """
         params = ft_request.params
         round_id = params["recovery_round"]
@@ -291,7 +241,7 @@ class WorkerSentinel(GPUWorkerSentinel):
         try:
             self._stop_device()
             self._release_kv_transfer_resources(timeout.total_seconds())
-            self.prefix_reset_required |= self._classify_uce()
+            self.prefix_reset_required |= classify_uce_after_stop(self.worker.model_runner.kv_caches, self.device)
             report = json.dumps((self.prefix_reset_required, bool(params.get("abort"))))
         except HbmUceNonKvFault as exc:
             logger.error("[FT] Non-KV UCE on worker %s: %s", rank_key, exc)
@@ -352,23 +302,13 @@ class WorkerSentinel(GPUWorkerSentinel):
             recover_acl_graphs(self.worker, request_id)
 
     def _complete_worker_recovery(self, request_id: str) -> None:
-        """Release fault ownership only after all recovery stages succeed."""
-        self._release_fault_state()
+        """Clear temporary recovery state and leave quarantine after all stages succeed."""
         self._recovery_connectors = []
         self._recovery_regions = []
         self._recovery_in_progress = False
         self.worker_faulted = False
         # EngineCore still needs prefix_reset_required for its post-worker vote.
         logger.info("[FT] Worker recovery complete: request_id=%s rank=%s", request_id, self.worker.rank)
-
-    def _release_fault_state(self) -> None:
-        """Only called after device recovery and worker state cleanup succeed."""
-        for obj in self._fault_keepalive:
-            if isinstance(obj, BaseException):
-                traceback.clear_frames(obj.__traceback__)
-        self._fault_keepalive.clear()
-        if completed := getattr(self, "_completed_async_outputs", None):
-            completed.clear()
 
     def _clean_worker_state(self):
         """Reset device metadata and delegate remaining worker cleanup to the existing FT implementation."""

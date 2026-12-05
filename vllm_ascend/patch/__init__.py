@@ -1525,8 +1525,6 @@
 #       the platform's attention/cache configuration interface.
 #
 
-# worker/patch_async_output.py retains completed native async outputs until a
-# successful forward or coordinated device recovery can release them safely.
 # platform/patch_engine_core.py selects the Ascend FT sentinel in EngineCoreProc
 # implemented in platform/patch_engine_core_sentinel.py to reset the affected DP
 # prefix cache before the distributed recovery vote, releasing cancelled-step

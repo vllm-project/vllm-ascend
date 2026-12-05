@@ -85,13 +85,10 @@ def classify_uce_after_stop(kv_caches, device) -> bool:
             len(affected),
         )
         return True
-    except HbmUceUnrecoverableFault as exc:
-        logger.error(
-            "[FT] HBM UCE classification: device=%s region=%s recoverable=false reason=%s", device, region, exc
-        )
-        raise
     except Exception as exc:
         logger.error(
             "[FT] HBM UCE classification: device=%s region=%s recoverable=false reason=%s", device, region, exc
         )
+        if isinstance(exc, HbmUceUnrecoverableFault):
+            raise
         raise HbmUceUnrecoverableFault("Could not classify or mark UCE storage safe") from exc

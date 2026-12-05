@@ -49,8 +49,7 @@ def _recover_v2_graphs(worker, request_id: str) -> None:
     with set_current_vllm_config(runner.vllm_config):
         torch.npu.synchronize()
         manager = AclGraphSleepWakeupManager(runner.vllm_config, lambda: runner)
-        # release_graphs also clears breakable PIECEWISE graphs; sleep alone
-        # only clears the target FULL graph dictionary and ACL wrappers.
+        # sleep() alone does not release breakable PIECEWISE graphs.
         graph_manager.release_graphs()
         manager.sleep()
         _rebuild_mc2_after_recovery(worker, request_id)
@@ -60,8 +59,7 @@ def _recover_v2_graphs(worker, request_id: str) -> None:
         graph_manager.aux_hidden_states = []
         graph_manager.intermediate_tensors = None
         try:
-            # PIECEWISE wrappers lazily capture inside model.forward; normal
-            # serving has this gate disabled after startup.
+            # Re-enable lazy PIECEWISE capture inside model.forward.
             set_cudagraph_capturing_enabled(True)
             runner.capture_model()
             set_cudagraph_capturing_enabled(False)
@@ -93,9 +91,7 @@ def _recover_v2_graphs(worker, request_id: str) -> None:
 
 def _renew_graph_pool(runner) -> None:
     """Replace the retired graph pool for every owner without moving model or KV storage."""
-    # The last graph release retires its allocator pool (use_count == 0).
-    # Reusing that handle for capture triggers create_or_incref_pool's assert.
-    # Persistent model/KV allocations stay intact; only graph temporaries move.
+    # The old pool handle is retired at use_count == 0 and cannot be reused.
     pool = current_platform.graph_pool_handle()
     type(current_platform)._global_graph_pool = pool
     for wrapper in list(acl_graph._acl_graph_wrappers):
@@ -109,19 +105,14 @@ def _renew_graph_pool(runner) -> None:
 
 
 def _rebuild_mc2_after_recovery(worker, request_id: str) -> None:
-    """Replace interrupted MC2 communication state before any new forward.
+    """Retire interrupted MC2 state that graph disposal alone cannot clear.
 
-    A resumed process group can still own MC2 dispatch/combine state from the
-    interrupted forward. Graph disposal alone does not retire that state.
-    The MC2 group has its own HCCL registry domain; leave the other groups and
-    the EP manager's dead-rank mask intact. Existing MoE lifecycle interfaces
-    refresh cached communicator names and any backend-owned contexts.
+    Rebuild only MC2, preserving other groups and the EP dead-rank mask.
     """
     if not HcclSleepWakeupManager.prepare_moe_hccl_teardown():
         raise RuntimeError("HBM UCE recovery could not retire MC2 runtime state")
     group = get_mc2_group()
-    # This CPU rendezvous is independent of the device communicator being
-    # replaced. All participants must be quiesced before replacing MC2.
+    # Synchronize peers independently of the device communicator being replaced.
     torch.distributed.barrier(group=group.cpu_group)
     logger.info("[FT] Rebuilding MC2 communicator: request_id=%s rank=%s", request_id, worker.rank)
     if not group.destroy_hccl():

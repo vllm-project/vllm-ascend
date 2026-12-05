@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Reset the affected DP prefix cache inside the upstream recovery vote."""
 
-from vllm.logger import logger
 from vllm.v1.fault_tolerance.engine_core_sentinel import EngineCoreSentinel
 
 
@@ -44,23 +43,17 @@ class AscendEngineCoreSentinel(EngineCoreSentinel):
         self._prefix_reset_failed = False
 
     def _release_cancelled_step_blocks(self):
-        # Every local Worker has completed retry, including transport recovery,
-        # and the old batch queue is drained. Failed futures cannot advance the
-        # scheduler's normal output fence, but their writes have now stopped.
+        # Retry stopped old writes; failed futures left their release fences pending.
         scheduler = self.engine.scheduler
         if not getattr(scheduler, "defer_block_free", False):
             return
         pending = scheduler.deferred_frees
-        count = sum(len(blocks) for _, blocks in pending)
-        # Cancelled CoW can retain blocks at sched_step_seq + 1. Advance both
-        # counters so the next real step still receives a fresh fence.
-        completed = max(
+        # Include CoW fences at sched_step_seq + 1; keep future step IDs ahead.
+        scheduler.processed_step_seq = scheduler.sched_step_seq = max(
             scheduler.processed_step_seq,
             scheduler.sched_step_seq,
             max((fence for fence, _ in pending), default=0),
         )
-        scheduler.processed_step_seq = scheduler.sched_step_seq = completed
         scheduler._drain_deferred_frees()
         if pending:
             raise RuntimeError("Cancelled-step KV blocks remain after recovery drain")
-        logger.info("[FT] Drained cancelled-step KV blocks: references=%d completed_step=%d", count, completed)
