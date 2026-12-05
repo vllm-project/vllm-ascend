@@ -43,6 +43,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbed
 from vllm.model_executor.models.utils import WeightsMapper
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.models.checkpoint_adapters import get_quant_prefix_candidates
 from vllm_ascend.utils import (
     ASCEND_QUANTIZATION_METHOD,
     C8_MXFP_KV_CACHE_DTYPE,
@@ -725,33 +726,24 @@ class AscendModelSlimConfig(QuantizationConfig):
             )
         return False
 
-    def _resolve_minimax_quant_prefix(self, model_type: str, layer: torch.nn.Module, prefix: str) -> str:
-        if model_type not in ("minimax", "minimax_m2"):
-            return prefix
+    def _resolve_quant_prefix(self, model_type: str, layer: torch.nn.Module, prefix: str) -> str:
+        candidates = get_quant_prefix_candidates(model_type, prefix, is_moe=is_fused_moe_layer(layer))
+        for candidate in candidates[:-1]:
+            proj_name = candidate.rpartition(".")[-1]
+            shard_prefixes = [
+                candidate.removesuffix(proj_name) + shard for shard in self.packed_modules_mapping.get(proj_name, [])
+            ]
+            if proj_name == "experts":
+                shard_prefixes.extend((f"{candidate}.gate_up_proj", f"{candidate}.down_proj"))
 
-        parent, _, leaf = prefix.rpartition(".")
-        if leaf.isdigit() and parent.rpartition(".")[-1] == "experts" and is_fused_moe_layer(layer):
-            prefix = parent
-
-        parts = prefix.split(".")
-        if "mlp" not in parts:
-            return prefix
-
-        proj_name = parts[-1]
-        shard_prefixes = [
-            prefix.removesuffix(proj_name) + shard for shard in self.packed_modules_mapping.get(proj_name, [])
-        ]
-        if proj_name == "experts":
-            shard_prefixes.extend((f"{prefix}.gate_up_proj", f"{prefix}.down_proj"))
-
-        # Keep mapped metadata, including FLOAT and incomplete packs, in its
-        # own namespace so the normal quantization lookup can validate it.
-        if any(
-            _find_quant_description_key(self.quant_description, name) is not None for name in [prefix, *shard_prefixes]
-        ):
-            return prefix
-
-        return ".".join("block_sparse_moe" if part == "mlp" else part for part in parts)
+            # Any metadata selects the namespace, including FLOAT and partial
+            # packs. The normal quantization lookup validates that selection.
+            if any(
+                _find_quant_description_key(self.quant_description, name) is not None
+                for name in [candidate, *shard_prefixes]
+            ):
+                return candidate
+        return candidates[-1]
 
     def quant_prefix_mapper(self, model_type: str, prefix: str) -> str:
         self.model_type = model_type
@@ -881,7 +873,7 @@ class AscendModelSlimConfig(QuantizationConfig):
             prefix = prefix.replace("linear_attn", "attention")
             prefix = prefix.replace("self_attn", "attention")
         self._update_packed_modules_mapping(model_type)
-        runtime_prefix = self._resolve_minimax_quant_prefix(model_type, layer, prefix)
+        runtime_prefix = self._resolve_quant_prefix(model_type, layer, prefix)
         prefix = self.quant_prefix_mapper(model_type, runtime_prefix)
 
         # Kimi K3's mixed-precision packed KDA projection is split by the model
