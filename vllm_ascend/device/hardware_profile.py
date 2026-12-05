@@ -141,6 +141,10 @@ class HardwareCapability(Enum):
     # Register the FX graph rewrite that fuses q/k RMSNorm, RoPE and the weight-less
     # v RMSNorm into the SIMD ``split_qkv_rmsnorm_rope_vnorm`` Triton kernel.
     GRAPH_QKV_NORM_ROPE_FUSION = auto()
+    # Allocate large KV-cache backing slabs with 1 GiB device hugepages
+    # (``ACL_MEM_MALLOC_HUGE1G_ONLY``) to eliminate L1/L2 TLB misses during
+    # long-context paged KV gathers.
+    HUGE1G_KV_CACHE = auto()
     # Let inplace_partial_rotary_mul negate sine internally; profiles without
     # this contract negate the sine input explicitly and pass negate_sin=False.
     INPLACE_PARTIAL_ROTARY_MUL_NEGATE_SIN = auto()
@@ -547,6 +551,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.GRAPH_MM_REDUCE_SCATTER_FUSION,
                     HardwareCapability.GRAPH_MULS_ADD_FUSION,
                     HardwareCapability.GRAPH_NORM_QUANT_FUSION,
+                    HardwareCapability.HUGE1G_KV_CACHE,
                     HardwareCapability.LOCAL_KV_COMM_RESOURCE,
                     HardwareCapability.LORA_CUSTOM_OPS,
                     HardwareCapability.MC2_HIERARCHY_COMM,
