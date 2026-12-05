@@ -233,7 +233,8 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         # passes the already-transformed routed input as ``hidden_states`` and
         # the original hidden states as ``shared_experts_input``; skip the
         # transform in that case so shared experts still see the original input.
-        if shared_experts_input is None:
+        raw_latent_input = shared_experts_input is None and self._use_latent_moe_overlap()
+        if shared_experts_input is None and not raw_latent_input:
             hidden_states, shared_experts_input = self.apply_routed_input_transform(hidden_states)
 
         if self._megamoe_shared_expert_fused:
@@ -246,14 +247,17 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             # comm implementation sees.
             self.routed_experts.ascend_megamoe_fold_scale = self.routed_scaling_factor
 
-        # Record before `_maybe_pad_hidden_states` pads activations to match
-        # `moe_config.hidden_dim`, e.g. after `align_trtllm_fp4_moe_hidden_dim_for_fi`
-        # so routed output can be trimmed before
-        # shared+routed add / latent up proj if needed.
-        hidden_states, og_hidden_dim_pre_xform, og_hidden_dim_post_xform = self._maybe_pad_hidden_states(
-            shared_experts_input,
-            hidden_states,
-        )
+        if raw_latent_input:
+            # Keep the projection and its stream events inside the same opaque
+            # graph operation. The fake returns a routed tensor of latent width.
+            og_hidden_dim_pre_xform = None
+            og_hidden_dim_post_xform = hidden_states.shape[-1]
+            hidden_dim_unpadded = self.routed_input_transform.output_size
+        else:
+            hidden_states, og_hidden_dim_pre_xform, og_hidden_dim_post_xform = self._maybe_pad_hidden_states(
+                shared_experts_input, hidden_states
+            )
+            hidden_dim_unpadded = self.moe_config.hidden_dim_unpadded if self._quant_method.has_unpadded_output else 0
 
         result = self._forward_entry(
             hidden_states,
@@ -261,7 +265,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             shared_experts_input,
             input_ids,
             self._encode_layer_name(),
-            self.moe_config.hidden_dim_unpadded if self._quant_method.has_unpadded_output else 0,
+            hidden_dim_unpadded,
         )
 
         #
@@ -366,6 +370,17 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             and shared_experts.multistream_overlap
             and shared_experts.parallel_mode()
             in (SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY, SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL)
+        )
+
+    def _use_latent_moe_overlap(self) -> bool:
+        projection = getattr(self, "routed_input_transform", None)
+        if getattr(type(projection), "prepare_moe_overlap_input", None) is None:
+            return False
+        return (
+            self._can_overlap_sp_shared_with(projection)
+            and not self.routed_experts.enable_npugraph_ex_static_kernel
+            and self.routed_output_transform is not None
+            and not self.is_internal_router
         )
 
     @property
@@ -612,6 +627,18 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         input_ids: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         with self._sequence_parallel_context():
+            latent_width = None
+            if shared_experts_input is None and self._use_latent_moe_overlap():
+                projection = self.routed_input_transform
+                assert projection is not None
+                latent_width = projection.output_size
+                overlapped = self._try_forward_latent_moe_overlap(hidden_states, router_logits, input_ids)
+                if overlapped is not None:
+                    shared_out, routed_out = overlapped
+                    return shared_out, routed_out[..., :latent_width]
+                hidden_states, shared_experts_input = self.apply_routed_input_transform(hidden_states)
+                hidden_states, _, _ = self._maybe_pad_hidden_states(shared_experts_input, hidden_states)
+
             shared_hidden_states = shared_experts_input if shared_experts_input is not None else hidden_states
             if self.ascend_shared_experts is None:
                 if self.is_internal_router:
@@ -665,4 +692,61 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                     defer_output_wait=defer_shared_output_wait,
                     submitted_gate_up=submitted_gate_up,
                 )
+            if latent_width is not None:
+                routed_out = routed_out[..., :latent_width]
             return shared_out, routed_out
+
+    def _try_forward_latent_moe_overlap(
+        self, hidden_states: torch.Tensor, router_logits: torch.Tensor, input_ids: torch.Tensor | None
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        projection = self.routed_input_transform
+        shared_experts = self.ascend_shared_experts
+        assert projection is not None and shared_experts is not None
+        tp_group = self.moe_config.tp_group
+        tp_size = tp_group.world_size
+        # Early TopK requires MC2 prepare to preserve the router-logit rows.
+        # SP inputs are already sharded. With shared-expert local TP, routed
+        # inputs keep global TP=1 and do not use the local TP group for padding.
+        if (
+            _EXTRA_CTX.moe_comm_type is not MoECommType.MC2
+            or input_ids is not None
+            or getattr(self.routed_experts, "_ascend_moe_lora_context", None) is not None
+            or (tp_size > 1 and not self.moe_config.is_sequence_parallel)
+            or hidden_states.ndim != 2
+            or not hidden_states.shape[0]
+            or router_logits.shape[0] != hidden_states.shape[0]
+            or (_EXTRA_CTX.padded_num_tokens or 0) // tp_size != hidden_states.shape[0]
+        ):
+            return None
+
+        main = torch.npu.current_stream()
+        # The gather reads the original shard and can start before its
+        # quantized representation is ready. Delay submission until the
+        # projection accepts split input preparation to avoid a second gather
+        # on the fallback path.
+        input_ready = main.record_event()
+        quantized = projection.prepare_moe_overlap_input(hidden_states)
+        if quantized is None:
+            return None
+        down_quant_done = main.record_event()
+        prepared_shared = shared_experts.prepare_input_async(hidden_states, input_ready=input_ready)
+        assert prepared_shared.ready_event is not None
+        routed = projection.apply_projection(projection, quantized)
+        routed, _, _ = self._maybe_pad_hidden_states(prepared_shared.hidden_states, routed)
+        # Preserve the existing TP gather ordering relative to MC2. TopK
+        # waits on the earlier quantization event from a separate stream.
+        main.wait_event(prepared_shared.ready_event)
+        routed_out, milestones = self.routed_experts.forward_impl(
+            hidden_states=routed, router_logits=router_logits, topk_after=down_quant_done
+        )
+        assert milestones.topk_done is not None and milestones.routed_dispatch_start is not None
+        milestones.shared_input_ready = milestones.topk_done
+        milestones.router_output_ready = milestones.routed_dispatch_start
+        shared_tp_group = shared_experts.finegrained_tp_group or tp_group
+        early_rs = shared_tp_group.device_group is not self.moe_config.mc2_group.device_group
+        if not early_rs:
+            milestones.routed_finalize_done = main.record_event()
+        shared_out = shared_experts.forward(
+            prepared_shared, milestones, defer_output_wait=True, early_reduce_scatter=early_rs
+        )
+        return shared_out, routed_out

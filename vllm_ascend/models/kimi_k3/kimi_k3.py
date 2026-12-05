@@ -121,6 +121,11 @@ class AscendKimiK3RoutedLinear(ReplicatedLinear):
         # format cast so GroupedMatmulWeightNz receives its 5-D contract.
         self._single_group_gmm_nz = True
 
+    def prepare_moe_overlap_input(self, x: torch.Tensor) -> PreparedLinearInput | None:
+        scheme = getattr(self.quant_method, "quant_method", self.quant_method)
+        prepare_input = getattr(scheme, "prepare_input_for_overlap", None)
+        return prepare_input(self, x) if prepare_input is not None else None
+
     @staticmethod
     def apply_projection(
         layer: nn.Module,
