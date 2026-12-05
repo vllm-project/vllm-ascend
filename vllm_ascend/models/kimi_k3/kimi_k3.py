@@ -90,7 +90,6 @@ from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv
 
-from vllm_ascend import envs as ascend_envs
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.utils import mark_fused_preprocess_weights
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
@@ -118,15 +117,15 @@ class AscendKimiK3RoutedLinear(ReplicatedLinear):
 
     def __init__(self, *args, enable_moe_overlap: bool = False, **kwargs):
         super().__init__(*args, **kwargs)
-        self.enable_moe_overlap = enable_moe_overlap and isinstance(
-            getattr(self.quant_method, "quant_method", None), AscendW8A8MXFP8DynamicLinearMethod
-        )
+        self.enable_moe_overlap = enable_moe_overlap
         # MXFP8 NZ weights need a leading single-group dimension before the
         # format cast so GroupedMatmulWeightNz receives its 5-D contract.
         self._single_group_gmm_nz = True
 
     def prepare_moe_overlap_input(self, x: torch.Tensor) -> PreparedLinearInput | None:
-        return self.quant_method.quant_method.prepare_input_for_overlap(self, x)
+        scheme = getattr(self.quant_method, "quant_method", self.quant_method)
+        prepare_input = getattr(scheme, "prepare_input_for_overlap", None)
+        return prepare_input(self, x) if prepare_input is not None else None
 
     @staticmethod
     def apply_projection(
@@ -445,8 +444,6 @@ class AscendKimiMoE(nn.Module):
                     ascend_config.multistream_overlap_latent_moe
                     and ascend_config.multistream_overlap_shared_expert
                     and not ascend_config.ascend_compilation_config.enable_static_kernel
-                    and get_current_hardware_profile().supports(HardwareCapability.LATENT_MOE_CCU_OVERLAP)
-                    and ascend_envs.HCCL_OP_EXPANSION_MODE == "CCU_SCHED"
                 ),
             )
             self.routed_expert_norm = (

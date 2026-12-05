@@ -2,6 +2,6 @@ pr: 24709
 entries:
   - category: feature
     text: >-
-      Kimi K3 users on Ascend 950DT can opt into latent MoE overlap with
-      `multistream_overlap_latent_moe`. With staged MC2 and HCCL CCU scheduling,
-      this allows more overlap between routing, shared experts, and TP collectives.
+      Kimi K3 users can opt into latent MoE overlap with
+      `multistream_overlap_latent_moe`. With staged MC2 and compatible projection
+      quantization, this allows more overlap between routing, shared experts, and TP collectives.

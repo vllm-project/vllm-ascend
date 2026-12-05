@@ -15,6 +15,7 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
+import os
 from functools import lru_cache
 from importlib import import_module
 from typing import TYPE_CHECKING, Any
@@ -24,7 +25,6 @@ import torch.nn.functional as F
 import torch_npu
 from vllm.triton_utils import HAS_TRITON
 
-from vllm_ascend import envs
 from vllm_ascend.device import utils as device_utils
 from vllm_ascend.device.hardware_profile import (
     DeviceAdaptorFamily,
@@ -1314,7 +1314,8 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         output_dtype: torch.dtype | None = None,
         comm_mode: str = "ai_cpu",
     ):
-        if envs.HCCL_OP_EXPANSION_MODE == "CCU_SCHED":
+        expansion_mode = os.environ.get("HCCL_OP_EXPANSION_MODE")
+        if expansion_mode == "CCU_SCHED":
             comm_mode = "ccu"
 
         return torch_npu.npu_mm_reduce_scatter_base(

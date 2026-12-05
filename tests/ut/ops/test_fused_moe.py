@@ -104,12 +104,12 @@ def test_latent_moe_sets_shared_expert_milestones(monkeypatch, separate_communic
     mc2_group = SimpleNamespace(device_group=object() if separate_communicators else tp_group.device_group)
     runner.moe_config = SimpleNamespace(tp_group=tp_group, mc2_group=mc2_group)
     runner._maybe_pad_hidden_states = lambda _shared, routed: (routed, None, None)
-    ag_done, quant_done, topk_done, dispatch, final = (object() for _ in range(5))
+    input_ready, ag_done, quant_done, topk_done, dispatch, final = (object() for _ in range(6))
     milestones = RoutedMoEMilestones(topk_done=topk_done, routed_dispatch_start=dispatch)
     gathered = PreparedSharedExpertInput(shared, is_gathered=True, ready_event=ag_done)
     order.gather.return_value = gathered
     order.project.return_value = latent
-    order.main.record_event.side_effect = [quant_done, final]
+    order.main.record_event.side_effect = [input_ready, quant_done, final]
     order.route.return_value = (latent, milestones)
     order.shared.return_value = x
     monkeypatch.setattr(torch.npu, "current_stream", lambda: order.main)
@@ -120,9 +120,10 @@ def test_latent_moe_sets_shared_expert_milestones(monkeypatch, separate_communic
     assert runner._try_forward_latent_moe_overlap(x, logits, None) == (x, latent)
 
     expected = [
-        call.gather(x),
+        call.main.record_event(),
         call.quant(x),
         call.main.record_event(),
+        call.gather(x, input_ready=input_ready),
         call.project(projection, order.quant.return_value),
         call.main.wait_event(ag_done),
         call.route(hidden_states=latent, router_logits=logits, topk_after=quant_done),
@@ -152,6 +153,26 @@ def test_latent_moe_uses_standard_schedule_when_prepare_changes_rows(monkeypatch
 
     assert runner._try_forward_latent_moe_overlap(torch.empty(3, 8), torch.empty(3, 16), None) is None
     runner.ascend_shared_experts.prepare_input_async.assert_not_called()
+
+
+def test_latent_moe_fallback_does_not_submit_a_second_tp_gather(monkeypatch):
+    runner = AscendMoERunner.__new__(AscendMoERunner)
+    nn.Module.__init__(runner)
+    runner.routed_input_transform = SimpleNamespace(prepare_moe_overlap_input=MagicMock(return_value=None))
+    runner.ascend_shared_experts = MagicMock()
+    runner.routed_experts = SimpleNamespace()
+    runner.moe_config = SimpleNamespace(tp_group=SimpleNamespace(world_size=8))
+    main = MagicMock()
+    monkeypatch.setattr(torch.npu, "current_stream", lambda: main)
+    monkeypatch.setattr(
+        fused_moe_module, "_EXTRA_CTX", SimpleNamespace(moe_comm_type=MoECommType.MC2, padded_num_tokens=24)
+    )
+    x = torch.empty(3, 8)
+
+    assert runner._try_forward_latent_moe_overlap(x, torch.empty(3, 16), None) is None
+    runner.routed_input_transform.prepare_moe_overlap_input.assert_called_once_with(x)
+    runner.ascend_shared_experts.prepare_input_async.assert_not_called()
+    main.record_event.assert_called_once_with()
 
 
 @pytest.mark.parametrize("early", [False, True])
@@ -2039,11 +2060,13 @@ def test_sequence_parallel_only_gathers_unpads_pads_and_reduce_scatters(monkeypa
         (SharedExpertParallelMode.TENSOR_PARALLEL, True, False),
     ],
 )
+@pytest.mark.parametrize("reuse_input_event", [False, True])
 def test_early_all_gather_only_runs_for_sp_with_tp_sharded_weights(
     monkeypatch,
     mode,
     multistream_overlap,
     starts_all_gather,
+    reuse_input_event,
 ):
     shared_experts = AscendSharedExperts.__new__(AscendSharedExperts)
     shared_experts.multistream_overlap = multistream_overlap
@@ -2074,13 +2097,16 @@ def test_early_all_gather_only_runs_for_sp_with_tp_sharded_weights(
     monkeypatch.setattr(shared_experts_module, "shared_experts_calculation_stream", lambda: auxiliary_stream)
     monkeypatch.setattr(shared_experts_module.torch.npu, "current_stream", lambda: stream_state["current"])
 
-    prepared = shared_experts.prepare_input_async(hidden_states)
+    prepared = shared_experts.prepare_input_async(hidden_states, input_ready=input_ready if reuse_input_event else None)
 
     if starts_all_gather:
         assert prepared.hidden_states is gathered_states
         assert prepared.is_gathered
         assert prepared.ready_event is all_gather_done
-        main_stream.record_event.assert_called_once_with()
+        if reuse_input_event:
+            main_stream.record_event.assert_not_called()
+        else:
+            main_stream.record_event.assert_called_once_with()
         auxiliary_stream.wait_event.assert_called_once_with(input_ready)
         all_gather.assert_called_once_with(hidden_states, dim=0)
         auxiliary_stream.record_event.assert_called_once_with()

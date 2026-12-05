@@ -717,12 +717,18 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         ):
             return None
 
-        prepared_shared = shared_experts.prepare_input_async(hidden_states)
-        assert prepared_shared.ready_event is not None
-        quantized = projection.prepare_moe_overlap_input(hidden_states)
-        assert quantized is not None
         main = torch.npu.current_stream()
+        # The gather reads the original shard and can start before its
+        # quantized representation is ready. Delay submission until the
+        # projection accepts split input preparation to avoid a second gather
+        # on the fallback path.
+        input_ready = main.record_event()
+        quantized = projection.prepare_moe_overlap_input(hidden_states)
+        if quantized is None:
+            return None
         down_quant_done = main.record_event()
+        prepared_shared = shared_experts.prepare_input_async(hidden_states, input_ready=input_ready)
+        assert prepared_shared.ready_event is not None
         routed = projection.apply_projection(projection, quantized)
         routed, _, _ = self._maybe_pad_hidden_states(prepared_shared.hidden_states, routed)
         # Preserve the existing TP gather ordering relative to MC2. TopK

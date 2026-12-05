@@ -850,6 +850,8 @@ class AscendSharedExperts:
     def prepare_input_async(
         self,
         hidden_states: torch.Tensor,
+        *,
+        input_ready: torch.npu.Event | None = None,
     ) -> PreparedSharedExpertInput:
         """Start the SP-only input all-gather on the shared-expert stream.
 
@@ -864,7 +866,8 @@ class AscendSharedExperts:
         ):
             return PreparedSharedExpertInput(hidden_states=hidden_states)
 
-        input_ready = torch.npu.current_stream().record_event()
+        if input_ready is None:
+            input_ready = torch.npu.current_stream().record_event()
         with npu_stream_switch(shared_experts_calculation_stream(), enabled=True):
             torch.npu.current_stream().wait_event(input_ready)
             # Keep TP padding across the custom-op boundary; the shared MLP
