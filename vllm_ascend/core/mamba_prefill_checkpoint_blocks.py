@@ -9,18 +9,18 @@ from vllm.v1.request import Request
 
 
 @dataclass(frozen=True)
-class GDNPrefillCheckpointGroup:
+class MambaPrefillCheckpointGroup:
     group_id: int
     block_size: int
 
 
 @dataclass(frozen=True)
-class GDNPrefillCheckpointPlan:
+class MambaPrefillCheckpointPlan:
     request_id: str
     query_start: int
     query_end: int
     position: int
-    groups: tuple[GDNPrefillCheckpointGroup, ...]
+    groups: tuple[MambaPrefillCheckpointGroup, ...]
 
     @property
     def num_pages(self) -> int:
@@ -28,21 +28,21 @@ class GDNPrefillCheckpointPlan:
 
 
 @dataclass
-class GDNPrefillCheckpointStep:
-    candidate: GDNPrefillCheckpointPlan | None = None
-    plans: dict[str, GDNPrefillCheckpointPlan] = field(default_factory=dict)
+class MambaPrefillCheckpointStep:
+    candidate: MambaPrefillCheckpointPlan | None = None
+    plans: dict[str, MambaPrefillCheckpointPlan] = field(default_factory=dict)
     reservations: list["_Reservation"] = field(default_factory=list)
 
 
 @dataclass
 class _Reservation:
     reservation_id: int
-    plan: GDNPrefillCheckpointPlan
+    plan: MambaPrefillCheckpointPlan
     blocks: tuple[KVCacheBlock, ...]
     cancelled: bool = False
 
 
-class GDNPrefillCheckpointBlocks:
+class MambaPrefillCheckpointManager:
     """Own all checkpoint pages for a request until completion or rollback."""
 
     def __init__(self, pool: BlockPool):
@@ -62,7 +62,7 @@ class GDNPrefillCheckpointBlocks:
         self._native_retries.remove(request_id)
         return True
 
-    def reserve(self, plan: GDNPrefillCheckpointPlan) -> _Reservation | None:
+    def reserve(self, plan: MambaPrefillCheckpointPlan) -> _Reservation | None:
         hash_size = self.pool.hash_block_size
         if not plan.query_start < plan.position < plan.query_end or plan.position % hash_size:
             raise ValueError("Checkpoint position must be inside the query and hash aligned")
@@ -82,7 +82,7 @@ class GDNPrefillCheckpointBlocks:
         return reservation
 
     def take_mamba_prefill_checkpoints(
-        self, step: GDNPrefillCheckpointStep, scheduled_req_ids: Collection[str]
+        self, step: MambaPrefillCheckpointStep, scheduled_req_ids: Collection[str]
     ) -> tuple[dict[int, dict[str, tuple[int, int]]], dict[int, str]]:
         """Drain the step's export targets and return the reservations retained for completion."""
         mamba_prefill_checkpoints = {}
@@ -134,14 +134,14 @@ class GDNPrefillCheckpointBlocks:
         return publish
 
 
-def checkpoint_pages(manager) -> GDNPrefillCheckpointBlocks:
-    pages = getattr(manager, "_ascend_gdn_prefill_checkpoint_blocks", None)
+def checkpoint_pages(manager) -> MambaPrefillCheckpointManager:
+    pages = getattr(manager, "_ascend_mamba_prefill_checkpoint_manager", None)
     if pages is None:
-        pages = GDNPrefillCheckpointBlocks(manager.block_pool)
-        manager._ascend_gdn_prefill_checkpoint_blocks = pages
+        pages = MambaPrefillCheckpointManager(manager.block_pool)
+        manager._ascend_mamba_prefill_checkpoint_manager = pages
     return pages
 
 
-gdn_checkpoint_step: ContextVar[GDNPrefillCheckpointStep | None] = ContextVar(
-    "ascend_gdn_checkpoint_step", default=None
+mamba_checkpoint_step: ContextVar[MambaPrefillCheckpointStep | None] = ContextVar(
+    "ascend_mamba_checkpoint_step", default=None
 )

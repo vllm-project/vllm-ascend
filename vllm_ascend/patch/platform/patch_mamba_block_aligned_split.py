@@ -42,12 +42,12 @@ from vllm.v1.kv_cache_interface import MambaSpec, get_mamba_prefill_checkpoint_p
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request
 
-from vllm_ascend.core.gdn_prefill_checkpoint_blocks import (
-    GDNPrefillCheckpointGroup,
-    GDNPrefillCheckpointPlan,
-    GDNPrefillCheckpointStep,
+from vllm_ascend.core.mamba_prefill_checkpoint_blocks import (
+    MambaPrefillCheckpointGroup,
+    MambaPrefillCheckpointPlan,
+    MambaPrefillCheckpointStep,
     checkpoint_pages,
-    gdn_checkpoint_step,
+    mamba_checkpoint_step,
 )
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import (
     _skips_eagle_block_drop,
@@ -73,10 +73,10 @@ _original_checkpoint_valid = getattr(upstream_scheduler, "is_mamba_prefill_check
 
 def _plan_gdn_checkpoint(
     scheduler: Scheduler, request: Request, start: int, end: int
-) -> GDNPrefillCheckpointPlan | None:
+) -> MambaPrefillCheckpointPlan | None:
     if (
         _original_checkpoint_valid is None
-        or gdn_checkpoint_step.get() is None
+        or mamba_checkpoint_step.get() is None
         or not scheduler.mamba_has_prefill_checkpoint_blocks
         or not scheduler.mamba_partial_cache_hit
         or scheduler.vllm_config.kv_transfer_config is not None
@@ -113,17 +113,17 @@ def _plan_gdn_checkpoint(
                 or spec.prefill_checkpoint_alignment != alignment
             ):
                 return None
-            groups.append(GDNPrefillCheckpointGroup(group_id, spec.block_size))
+            groups.append(MambaPrefillCheckpointGroup(group_id, spec.block_size))
     if not groups or pages.pool.get_num_free_blocks() <= len(groups):
         return None
-    return GDNPrefillCheckpointPlan(request.request_id, start, end, position, tuple(groups))
+    return MambaPrefillCheckpointPlan(request.request_id, start, end, position, tuple(groups))
 
 
 def _checkpoint_valid(
     query_start, query_end, checkpoint_position, hash_block_size, mamba_block_size, checkpoint_alignment
 ):
     assert _original_checkpoint_valid is not None  # The hook is installed only when the upstream validator exists.
-    step = gdn_checkpoint_step.get()
+    step = mamba_checkpoint_step.get()
     plan = step.candidate if step is not None else None
     if plan is not None and (plan.query_start, plan.query_end, plan.position) == (
         query_start,
@@ -142,10 +142,10 @@ def _schedule_with_checkpoint_pages(self: Scheduler, *args, **kwargs):
         self, "mamba_has_prefill_checkpoint_blocks", False
     ):
         return _original_schedule(self, *args, **kwargs)
-    step = GDNPrefillCheckpointStep()
+    step = MambaPrefillCheckpointStep()
     # Keep the original list for cleanup if handing off the drained targets fails.
     reservations = step.reservations
-    token = gdn_checkpoint_step.set(step)
+    token = mamba_checkpoint_step.set(step)
     try:
         output = _original_schedule(self, *args, **kwargs)
         if step.reservations:
@@ -163,14 +163,14 @@ def _schedule_with_checkpoint_pages(self: Scheduler, *args, **kwargs):
                 pages.discard(reservation.reservation_id)
         raise
     finally:
-        gdn_checkpoint_step.reset(token)
+        mamba_checkpoint_step.reset(token)
 
 
 @functools.wraps(_original_update)
 def _update_with_checkpoint_pages(self: Scheduler, scheduler_output, model_runner_output: ModelRunnerOutput):
     # As for upstream deferred block free, the output confirms all writes
     # in this step have completed.
-    pages = getattr(self.kv_cache_manager, "_ascend_gdn_prefill_checkpoint_blocks", None)
+    pages = getattr(self.kv_cache_manager, "_ascend_mamba_prefill_checkpoint_manager", None)
     if pages is not None and (retained := pages.step_reservations.pop(id(scheduler_output), None)):
         completed = set(model_runner_output.req_ids)
         for reservation_id, request_id in retained.items():
@@ -297,7 +297,7 @@ def _mamba_block_aligned_split(
             plan = _plan_gdn_checkpoint(
                 self, request, num_new_local_computed_tokens, num_new_local_computed_tokens + num_new_tokens
             )
-        step = gdn_checkpoint_step.get()
+        step = mamba_checkpoint_step.get()
         previous = step.candidate if step is not None else None
         if step is not None:
             step.candidate = plan

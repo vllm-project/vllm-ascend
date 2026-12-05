@@ -8,28 +8,28 @@ from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointMe
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.sched.output import SchedulerOutput
 
-from vllm_ascend.core.gdn_prefill_checkpoint_blocks import (
-    GDNPrefillCheckpointBlocks,
-    GDNPrefillCheckpointGroup,
-    GDNPrefillCheckpointPlan,
-    GDNPrefillCheckpointStep,
+from vllm_ascend.core.mamba_prefill_checkpoint_blocks import (
+    MambaPrefillCheckpointGroup,
+    MambaPrefillCheckpointManager,
+    MambaPrefillCheckpointPlan,
+    MambaPrefillCheckpointStep,
 )
 from vllm_ascend.worker.v2.input_batch import align_mamba_prefill_checkpoints
 
 
 def plan(request_id, group_ids, position, start=1280, end=2048):
-    return GDNPrefillCheckpointPlan(
+    return MambaPrefillCheckpointPlan(
         request_id,
         start,
         end,
         position,
-        tuple(GDNPrefillCheckpointGroup(group_id, 1152) for group_id in group_ids),
+        tuple(MambaPrefillCheckpointGroup(group_id, 1152) for group_id in group_ids),
     )
 
 
 def test_prefill_checkpoint_is_serialized_and_published_only_after_completion():
     pool = BlockPool(8, enable_caching=True, hash_block_size=128)
-    pages = GDNPrefillCheckpointBlocks(pool)
+    pages = MambaPrefillCheckpointManager(pool)
     initial_free = pool.get_num_free_blocks()
     group_sizes = {1: 1152, 2: 1152, 3: 1152}
     request = SimpleNamespace(
@@ -46,7 +46,7 @@ def test_prefill_checkpoint_is_serialized_and_published_only_after_completion():
 
     output = SchedulerOutput.make_empty()
     output.num_scheduled_tokens[request.request_id] = 768
-    step = GDNPrefillCheckpointStep(reservations=[reservation])
+    step = MambaPrefillCheckpointStep(reservations=[reservation])
     output.mamba_prefill_checkpoints, retained = pages.take_mamba_prefill_checkpoints(step, output.num_scheduled_tokens)
     assert pages.take_mamba_prefill_checkpoints(step, output.num_scheduled_tokens) == ({}, {})
     wire = pickle.loads(pickle.dumps(output)).mamba_prefill_checkpoints
@@ -69,7 +69,7 @@ def test_prefill_checkpoint_is_serialized_and_published_only_after_completion():
 
 def test_prefill_checkpoint_admission_is_all_or_nothing_and_cancellation_does_not_publish():
     pool = BlockPool(3, enable_caching=True, hash_block_size=128)
-    pages = GDNPrefillCheckpointBlocks(pool)
+    pages = MambaPrefillCheckpointManager(pool)
     initial_free = pool.get_num_free_blocks()
     assert initial_free == 2
     assert pages.reserve(plan("prefill", (1, 2, 3), 1792, 1152, 1800)) is None
@@ -85,7 +85,7 @@ def test_prefill_checkpoint_admission_is_all_or_nothing_and_cancellation_does_no
 
 def test_failed_publication_rolls_back_every_group(monkeypatch):
     pool = BlockPool(8, enable_caching=True, hash_block_size=128)
-    pages = GDNPrefillCheckpointBlocks(pool)
+    pages = MambaPrefillCheckpointManager(pool)
     free = pool.get_num_free_blocks()
     request = SimpleNamespace(request_id="req", block_hashes=[bytes([i]) * 32 for i in range(15)])
     key = request.block_hashes[-1]
@@ -114,7 +114,7 @@ def test_group_addresses_preserve_native_rows_and_do_not_gather_from_the_block_t
 
     monkeypatch.setattr(gdn_attn_builder, "async_tensor_h2d", host_tensor)
     pool = BlockPool(12, enable_caching=True, hash_block_size=128)
-    pages = GDNPrefillCheckpointBlocks(pool)
+    pages = MambaPrefillCheckpointManager(pool)
     reservation = pages.reserve(plan("req", (1, 2, 3), 1920))
     common = SimpleNamespace(
         query_start_loc=torch.tensor([0, 768, 1668]),
@@ -144,7 +144,7 @@ def test_group_addresses_preserve_native_rows_and_do_not_gather_from_the_block_t
 
 def test_stale_completion_after_preemption_does_not_touch_new_reservation():
     pool = BlockPool(6, enable_caching=True, hash_block_size=128)
-    pages = GDNPrefillCheckpointBlocks(pool)
+    pages = MambaPrefillCheckpointManager(pool)
     free = pool.get_num_free_blocks()
     request = SimpleNamespace(request_id="req", block_hashes=[bytes([i]) * 32 for i in range(15)])
     key = request.block_hashes[-1]

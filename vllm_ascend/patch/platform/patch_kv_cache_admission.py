@@ -12,9 +12,9 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     SlidingWindowManager,
 )
 
-from vllm_ascend.core.gdn_prefill_checkpoint_blocks import (
+from vllm_ascend.core.mamba_prefill_checkpoint_blocks import (
     checkpoint_pages,
-    gdn_checkpoint_step,
+    mamba_checkpoint_step,
 )
 
 _ORIGINAL_GET_NUM_BLOCKS_TO_ALLOCATE = SingleTypeKVCacheManager.get_num_blocks_to_allocate
@@ -83,7 +83,7 @@ _ORIGINAL_FREE = KVCacheManager.free
 
 @functools.wraps(_ORIGINAL_ALLOCATE_SLOTS)
 def _allocate_slots_with_checkpoint_pages(self, request, num_new_tokens, *args, **kwargs):
-    step = gdn_checkpoint_step.get()
+    step = mamba_checkpoint_step.get()
     plan = None if step is None else step.plans.pop(request.request_id, None)
     if plan is None:
         return _ORIGINAL_ALLOCATE_SLOTS(self, request, num_new_tokens, *args, **kwargs)
@@ -106,7 +106,7 @@ def _allocate_slots_with_checkpoint_pages(self, request, num_new_tokens, *args, 
 @functools.wraps(_ORIGINAL_FREE)
 def _free_with_checkpoint_pages(self, request):
     # An in-flight reservation remains held until its worker output drains.
-    pages = getattr(self, "_ascend_gdn_prefill_checkpoint_blocks", None)
+    pages = getattr(self, "_ascend_mamba_prefill_checkpoint_manager", None)
     if pages is not None:
         pages.cancel_request(request.request_id)
     return _ORIGINAL_FREE(self, request)
