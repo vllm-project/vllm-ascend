@@ -247,6 +247,71 @@ except ImportError:
     pass
 
 
+class OutputTokenPolicyError(ValueError):
+    def __init__(self, message: str, param: str):
+        super().__init__(message)
+        self.param = param
+
+
+def output_policy_error(message: str, param: str | None = None, code: int = 400) -> dict:
+    return {
+        "error": {
+            "message": message,
+            "type": "invalid_request_error" if code == 400 else "server_error",
+            "param": param,
+            "code": code,
+        }
+    }
+
+
+@dataclass(frozen=True)
+class OutputTokenPolicy:
+    default: int | None = None
+    maximum: int | None = None
+
+    @property
+    def enabled(self) -> bool:
+        return self.default is not None or self.maximum is not None
+
+    def normalize(self, request: dict) -> tuple[int | None, str]:
+        if not self.enabled:
+            return None, "disabled"
+        for field_name in ("max_tokens", "max_completion_tokens"):
+            value = request.get(field_name)
+            if value is not None and (type(value) is not int or value <= 0):
+                raise OutputTokenPolicyError(f"{field_name} must be a positive integer.", field_name)
+        field_name = "max_completion_tokens" if request.get("max_completion_tokens") is not None else "max_tokens"
+        value = request.get(field_name)
+        source = "client"
+        if value is None:
+            value = self.default if self.default is not None else self.maximum
+            source = "default"
+        assert value is not None
+        if self.maximum is not None and value > self.maximum:
+            raise OutputTokenPolicyError(f"{field_name} exceeds the proxy output limit of {self.maximum}.", field_name)
+        # One canonical budget keeps aliases from overriding the remaining
+        # max_tokens budget when the existing recompute path reassigns a request.
+        request.pop("max_completion_tokens", None)
+        request["max_tokens"] = value
+        return value, source
+
+    @staticmethod
+    def remaining(budget: int, consumed: Any) -> int:
+        if type(consumed) is not int or consumed < 0 or consumed > budget:
+            raise ValueError("Cannot safely resume recomputed output without valid completion_tokens usage.")
+        return budget - consumed
+
+
+def positive_token_limit(value: str) -> int:
+    try:
+        result = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("output-token limits must be positive integers") from exc
+    if result <= 0:
+        raise argparse.ArgumentTypeError("output-token limits must be positive integers")
+    return result
+
+
 class ServerRole(str, Enum):
     PREFILL = "prefill"
     DECODE = "decode"
@@ -800,6 +865,18 @@ def cleanup_manager_config(proxy_port: int) -> None:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--default-max-tokens",
+        type=positive_token_limit,
+        default=None,
+        help="Default output budget when both client token limits are omitted (opt-in).",
+    )
+    parser.add_argument(
+        "--max-output-tokens",
+        type=positive_token_limit,
+        default=None,
+        help="Reject effective output budgets above this limit; also defaults omitted budgets.",
+    )
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--host", type=str, default="localhost")
     parser.add_argument("--prefiller-hosts", type=str, nargs="+", default=["localhost"])
@@ -838,6 +915,12 @@ def parse_args() -> argparse.Namespace:
         help="Log level for the proxy server.",
     )
     args = parser.parse_args()
+    if (
+        args.default_max_tokens is not None
+        and args.max_output_tokens is not None
+        and args.default_max_tokens > args.max_output_tokens
+    ):
+        parser.error("--default-max-tokens must not exceed --max-output-tokens")
     if len(args.prefiller_hosts) != len(args.prefiller_ports):
         raise ValueError("Number of prefiller hosts must match number of prefiller ports")
     if len(args.decoder_hosts) != len(args.decoder_ports):
@@ -1174,15 +1257,24 @@ async def _replay_first_chunk(first_chunk: bytes, gen: Any):
 async def handle_completions_impl(api: str, request: Request):
     runtime = get_runtime()
     args = get_global_args()
+    output_policy = OutputTokenPolicy(
+        getattr(args, "default_max_tokens", None), getattr(args, "max_output_tokens", None)
+    )
     request_released = False
     try:
         req_data = await request.json()
+        try:
+            output_limit, output_limit_source = output_policy.normalize(req_data)
+        except OutputTokenPolicyError as exc:
+            return JSONResponse(output_policy_error(str(exc), exc.param), status_code=400)
+        if output_policy.enabled:
+            logger.info("[PD-OUTPUT-LIMIT] source=%s effective_max_tokens=%s", output_limit_source, output_limit)
         if args.enable_prefill_affinity and (session_id := request.headers.get("X-Session-Id")):
             req_data["user"] = session_id
         if request_id := request.headers.get("X-Request-Id"):
             req_data["request_id"] = request_id
         req_body = await request.body()
-        request_length = len(req_body)
+        request_length = len(json.dumps(req_data).encode("utf-8")) if output_policy.enabled else len(req_body)
         instance_info = await assign_instances(api, req_data, request_length, is_initial_request=True)
         stream_flag = bool(req_data.get("stream", False))
         chat_flag = "messages" in req_data
@@ -1312,12 +1404,46 @@ async def handle_completions_impl(api: str, request: Request):
 
                             stop_reason = choice.get("stop_reason")
                             usage = chunk_json.get("usage", {})
+                            if output_policy.enabled and not isinstance(usage, dict):
+                                usage = {}
+                            reported_tokens = 0 if stream_flag else usage.get("completion_tokens", 0)
+                            if output_policy.enabled and type(reported_tokens) is not int:
+                                reported_tokens = 0
                             completion_tokens = (
-                                (completion_tokens + 1)
-                                if stream_flag
-                                else (completion_tokens + usage.get("completion_tokens", 0))
+                                (completion_tokens + 1) if stream_flag else (completion_tokens + reported_tokens)
                             )
                             if stop_reason == "recomputed":
+                                remaining_budget = None
+                                if output_policy.enabled:
+                                    try:
+                                        remaining_budget = output_policy.remaining(
+                                            req_data["max_tokens"], usage.get("completion_tokens")
+                                        )
+                                    except ValueError as exc:
+                                        yield encode_response_chunk(
+                                            output_policy_error(str(exc), code=502), stream_flag
+                                        )
+                                        if stream_flag:
+                                            yield b"data: [DONE]\n\n"
+                                        return
+                                    if remaining_budget == 0:
+                                        choice["finish_reason"] = "length"
+                                        choice["stop_reason"] = None
+                                        if not stream_flag:
+                                            if chat_flag:
+                                                choice["message"]["content"] = generated_token
+                                            else:
+                                                choice["text"] = generated_token
+                                        yield encode_response_chunk(chunk_json, stream_flag)
+                                        if stream_flag:
+                                            yield b"data: [DONE]\n\n"
+                                        return
+                                    if stream_flag and content:
+                                        # Preserve content from the recompute frame,
+                                        # but keep the internal stop marker private.
+                                        choice["finish_reason"] = None
+                                        choice["stop_reason"] = None
+                                        yield encode_response_chunk(chunk_json, True)
                                 retry = True
                                 retry_count += 1
                                 previous_request_id = instance_info.request_id
@@ -1331,7 +1457,11 @@ async def handle_completions_impl(api: str, request: Request):
                                     )
                                 else:
                                     req_data["prompt"] = origin_prompt + generated_token
-                                req_data["max_tokens"] = origin_max_tokens - completion_tokens + retry_count
+                                req_data["max_tokens"] = (
+                                    remaining_budget
+                                    if output_policy.enabled
+                                    else origin_max_tokens - completion_tokens + retry_count
+                                )
                                 tmp_request_length = len(json.dumps(req_data).encode("utf-8"))
                                 instance_info = await reassign_instances(
                                     api,
