@@ -107,6 +107,18 @@ Below are the maintained branches:
 
 Please refer to [Versioning policy](https://docs.vllm.ai/projects/ascend/en/latest/community/versioning_policy.html) for more details.
 
+## Agent skills
+
+This repo ships an agent-skills plugin marketplace for coding agents. Skills live under [`.agents/skills/`](.agents/skills/) and are listed from [`.agents/plugins/marketplace.json`](.agents/plugins/marketplace.json).
+
+Install with any Agent Skills–compatible client, for example:
+
+```bash
+npx skills add vllm-project/vllm-ascend
+```
+
+Or copy/symlink skill folders into your agent's skills directory (see [`.agents/README.md`](.agents/README.md)). Codex and Claude Code can also load the plugin manifests under [`.codex-plugin/`](.codex-plugin/) and [`.claude-plugin/`](.claude-plugin/).
+
 ## Contributing
 
 See [CONTRIBUTING](https://docs.vllm.ai/projects/ascend/en/latest/developer_guide/contribution/index.html) for more details, which is a step-by-step guide to help you set up the development environment, build and test.
