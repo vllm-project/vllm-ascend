@@ -36,7 +36,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
 
 
 class TestMooncakeOffload(unittest.TestCase):
-    def make_ring(self, buffers=1, hybrid=False, block_size=16, num_blocks=9, native_mtp=False):
+    def make_ring(self, buffers=1, hybrid=False, block_size=16, num_blocks=9, native_mtp=False, pcp_size=1, pcp_rank=0):
         names = [f"model.layers.{layer}.kv" for layer in range(4)]
         spec = FullAttentionSpec(block_size=block_size, num_kv_heads=1, head_size=1, dtype="uint8")
         if native_mtp:
@@ -71,6 +71,8 @@ class TestMooncakeOffload(unittest.TestCase):
             kv_cache_config=config,
             use_layerwise=True,
             cache_block_size=block_size,
+            pcp_size=pcp_size,
+            pcp_rank=pcp_rank,
             extra_config={"backend": "mooncake", "use_layerwise": True},
         )
         worker.vllm_config.speculative_config = None
@@ -190,6 +192,62 @@ class TestMooncakeOffload(unittest.TestCase):
             self.run_step(worker, arrays, self.request(32, previous=16), 16)
         self.assertEqual(save.call_count, 1)
         self.assertEqual(load.call_count, 1)
+
+    def test_pcp_restores_shared_buffers_across_partial_chunks(self):
+        store = MemoryRangeStore()
+        workers = [self.make_ring(pcp_size=2, pcp_rank=rank) for rank in range(2)]
+        for worker, _, _ in workers:
+            worker.m_store = worker.kv_send_thread.m_store = worker.kv_recv_thread.m_store = store
+        for end, previous in ((20, 0), (32, 20), (48, 32)):
+            snapshot_batch_id = uuid4().hex
+            for rank, (worker, arrays, errors) in enumerate(workers):
+                request = self.request(end, previous=previous, last=end == 48)
+                metadata = self.make_metadata()
+                metadata.snapshot_batch_id = snapshot_batch_id
+                metadata.add_request(request)
+                before = set(store.objects)
+                worker.prepare_layerwise_step(metadata)
+                # The first chunk has a full block followed by a private tail.
+                if end == 20:
+                    added = set(store.objects) - before
+                    self.assertEqual(len(added), 1)
+                    if rank == 0:
+                        self.assertEqual(added, {worker._make_layerwise_full_key(0, b"hash-0".hex())})
+                    else:
+                        self.assertEqual(added, {worker._block_key_snapshots[request.req_id][0][1].key})
+                for layer in range(worker.num_layers):
+                    worker.wait_for_layer_load()
+                    rows = arrays[0][1:5].reshape(-1)
+                    if previous:
+                        np.testing.assert_array_equal(rows[: previous * 2], layer + 11)
+                    with attention_transfer_window():
+                        rows[previous * 2 : end * 2] = layer + 11
+                    worker.save_kv_layer(metadata)
+                self.assertFalse(errors)
+        self.assertFalse(store.open_reads)
+
+    def test_pcp_shared_prefix_with_different_save_offsets_opens_each_key_once(self):
+        store = MemoryRangeStore()
+        for rank in range(2):
+            worker, _, _ = self.make_ring(pcp_size=2, pcp_rank=rank)
+            worker.m_store = worker.kv_send_thread.m_store = worker.kv_recv_thread.m_store = store
+            first, second = self.request(48), self.request(48)
+            second.req_id = "second"
+            second.save_start_token = 16
+            metadata = self.make_metadata()
+            metadata.add_request(first)
+            metadata.add_request(second)
+            before = set(store.objects)
+
+            # Prepare both writers before any payload can become readable.
+            worker.prepare_layerwise_step(metadata)
+
+            self.assertEqual(
+                set(store.objects) - before,
+                {worker._make_layerwise_full_key(0, f"hash-{index}".encode().hex()) for index in range(rank, 3, 2)},
+            )
+        self.assertEqual(len(store.objects), 3)
+        self.assertFalse(store.complete)
 
     def test_hybrid_reuses_attention_and_recurrent_groups(self):
         worker, arrays, errors = self.make_ring(hybrid=True)

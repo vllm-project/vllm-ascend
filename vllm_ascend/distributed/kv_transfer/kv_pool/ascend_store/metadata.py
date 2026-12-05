@@ -37,6 +37,15 @@ def is_kv_save_role(kv_role: str, save_decode_cache: bool) -> bool:
     return kv_role in ("kv_producer", "kv_both") or save_decode_cache
 
 
+def get_block_write_sharding(
+    pcp_rank: int, pcp_size: int, tp_rank: int = 0, tp_replicas: int = 1, dcp_size: int = 1
+) -> tuple[int, int]:
+    # DCP ranks hold different KV shards of every block, not interchangeable replicas.
+    if dcp_size > 1:
+        return 0, 1
+    return pcp_rank * tp_replicas + tp_rank % tp_replicas, pcp_size * tp_replicas
+
+
 @dataclass(frozen=True)
 class TPMismatchInfo:
     enabled: bool

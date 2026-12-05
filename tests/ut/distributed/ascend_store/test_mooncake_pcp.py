@@ -20,6 +20,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler imp
 
 
 class TestMooncakePCP(unittest.TestCase):
+    @patch.dict("os.environ", {"VLLM_PP_LAYER_PARTITION": "3,4"})
     def test_single_group_pcp_pp_and_mtp_roundtrip(self):
         store = hybrid_tests.MemoryRangeStore()
         workers = []
@@ -44,8 +45,11 @@ class TestMooncakePCP(unittest.TestCase):
             )
             pipeline_tests.TestMooncakePipeline.run_step(worker, request)
             worker._drain_deferred_last_save()
-            if worker.pcp_rank != 0:
-                self.assertEqual(set(store.objects), before)
+            owned_hash = (b"h0", b"h1")[worker.pcp_rank]
+            self.assertEqual(
+                set(store.objects) - before,
+                {worker._make_layerwise_full_key(0, owned_hash.hex())},
+            )
             self.assertEqual(scheduler._query_layerwise_block_hits([keys]), [index == 3])
         self.assertEqual(len(store.complete), 4)
         for worker, arrays, saved in workers:
@@ -63,6 +67,56 @@ class TestMooncakePCP(unittest.TestCase):
             pipeline_tests.TestMooncakePipeline.run_step(worker, request)
             for name, array in arrays.items():
                 np.testing.assert_array_equal(array[[5, 6]], saved[name][[1, 2]])
+        self.assertFalse(store.open_reads)
+
+    def test_every_pcp_writer_publishes_complete_layer_payloads(self):
+        store = hybrid_tests.MemoryRangeStore()
+        workers = []
+        for rank in range(4):
+            worker, arrays = pipeline_tests.TestMooncakePipeline.make_stage(
+                self,
+                0,
+                store,
+                hybrid=False,
+                mla=True,
+                tp_size=1,
+                pcp_size=4,
+                pcp_rank=rank,
+                layers=[0, 1],
+                num_layers=2,
+                pp_partition=(2,),
+            )
+            saved = {name: array.copy() for name, array in arrays.items()}
+            request = ReqMeta(
+                "save",
+                token_len_chunk=128,
+                block_ids=list(range(1, 9)),
+                block_hashes=[f"h{i}".encode() for i in range(8)],
+                can_save=True,
+                is_last_chunk=True,
+            )
+            before = set(store.objects)
+            pipeline_tests.TestMooncakePipeline.run_step(worker, request)
+            expected = {worker._make_layerwise_full_key(0, f"h{i}".encode().hex()) for i in (rank, rank + 4)}
+            self.assertEqual(set(store.objects) - before, expected)
+            self.assertTrue(expected <= store.complete)
+            workers.append((worker, arrays, saved))
+        self.assertEqual(len(store.complete), 8)
+        for worker, arrays, saved in workers:
+            for array in arrays.values():
+                array.fill(0)
+            worker.kv_role = "kv_consumer"
+            request = ReqMeta(
+                "load",
+                token_len_chunk=128,
+                block_ids=list(range(1, 9)),
+                block_hashes=[f"h{i}".encode() for i in range(8)],
+                load_spec=LoadSpec(0, 128, can_load=True),
+                is_last_chunk=True,
+            )
+            pipeline_tests.TestMooncakePipeline.run_step(worker, request)
+            for name, array in arrays.items():
+                np.testing.assert_array_equal(array[1:9], saved[name][1:9])
         self.assertFalse(store.open_reads)
 
     def finish_jobs(self, jobs, errors):

@@ -399,8 +399,8 @@ class TestPCPPoolWorker(unittest.TestCase):
         model.get_layers_start_end_indices.assert_not_called()
         model.get_num_layers.assert_not_called()
 
-    def test_nonzero_pcp_rank_keeps_dcp_save_leader(self):
-        for dcp_size, tp_rank, expected in ((1, 0, False), (2, 1, True), (2, 3, False)):
+    def test_nonzero_pcp_rank_keeps_tp_and_dcp_save_leader(self):
+        for dcp_size, tp_rank, expected in ((1, 0, True), (2, 1, True), (2, 3, False)):
             with self.subTest(dcp_size=dcp_size, tp_rank=tp_rank):
                 worker = make_worker(
                     self,
@@ -4933,13 +4933,14 @@ class TestKVPoolWorkerTpMismatch(unittest.TestCase):
         self.assertTrue(keys[0].endswith(f"@{b'h1'.hex()}"))
 
     def test_tp_mismatch_pcp_write_ownership(self):
-        for pcp_size, saved_offset in product((1, 2, 4), (0, 4)):
+        for pcp_size, dcp_size, saved_offset in product((1, 2, 4), (1, 2), (0, 4)):
             for tp_rank in (0, 1):
-                with self.subTest(pcp_size=pcp_size, tp_rank=tp_rank, saved_offset=saved_offset):
+                with self.subTest(pcp_size=pcp_size, dcp_size=dcp_size, tp_rank=tp_rank, saved_offset=saved_offset):
                     written = []
                     for pcp_rank in range(pcp_size):
                         worker = self._make_strided_worker(tp_rank=tp_rank)
                         worker.pcp_rank, worker.pcp_size = pcp_rank, pcp_size
+                        worker.dcp_size = dcp_size
                         worker.enable_kv_events = True
                         send_thread = MagicMock(spec=KVCacheStoreSendingThread)
                         send_thread.is_live_store_job.return_value = True
@@ -4962,7 +4963,9 @@ class TestKVPoolWorkerTpMismatch(unittest.TestCase):
                         )
                         worker._store_kv_tp_mismatch(req)
                         expected_blocks = [
-                            i for i in range(2) if i % pcp_size == pcp_rank and (i + 1) * 4 > saved_offset
+                            i
+                            for i in range(2)
+                            if (dcp_size > 1 or i % pcp_size == pcp_rank) and (i + 1) * 4 > saved_offset
                         ]
                         if expected_blocks:
                             keys = worker.m_store.put.call_args.args[0]
@@ -4984,7 +4987,7 @@ class TestKVPoolWorkerTpMismatch(unittest.TestCase):
                             worker.kv_send_thread.update_kv_event.assert_not_called()
                         send_thread.finish_store_job.assert_not_called()
                     expected_key_count = 2 * (2 - saved_offset // 4)
-                    self.assertEqual(len(written), expected_key_count)
+                    self.assertEqual(len(written), expected_key_count * (pcp_size if dcp_size > 1 else 1))
                     self.assertEqual(len(set(written)), expected_key_count)
 
     def test_load_kv_tp_mismatch_calls_backend_get(self):
@@ -5288,6 +5291,63 @@ class TestKVPoolWorkerReachableMasks(unittest.TestCase):
         keys = worker.m_store.batch_alloc.call_args.args[0]
         self.assertEqual(len(keys), 4)
         self.assertEqual(request.block_gvas_by_group_np[0].tolist(), [101, 102, 103, 104])
+
+    def test_pcp_partitions_masked_objects_and_partial_before_exists(self):
+        allocations = []
+        for rank in range(4):
+            worker = self._make_worker()
+            worker.pcp_size, worker.pcp_rank = 4, rank
+            worker.m_store.batch_alloc.side_effect = lambda keys, *_: [101] * len(keys)
+            # Excluding an already committed key must not renumber other writers' candidates.
+            worker.m_store.batch_is_exist.side_effect = lambda keys: [int("@h1@" in key) for key in keys]
+            request = self._make_request(
+                target_token_len=66,
+                block_ids=[10, 11, 12, 13, 14],
+                store_masks=([False, True, True, True],),
+            )
+            worker._data_plane._alloc_gvas_for_save([request])
+            keys = [key for call in worker.m_store.batch_alloc.call_args_list for key in call.args[0]]
+            allocations.append(keys)
+            self.assertEqual(request.partial_save_gva_per_group[0] > 0, rank == 3)
+            if rank in (1, 2):
+                self.assertEqual(keys, [f"llama-7b@h{rank + 1}@0"])
+        self.assertEqual(allocations[0], [])
+        self.assertEqual(len(allocations[3]), 1)
+        self.assertIn("@partial@", allocations[3][0])
+
+    def test_pcp_dcp_keeps_every_candidate_on_each_shard_writer(self):
+        for rank in range(4):
+            with self.subTest(rank=rank):
+                worker = self._make_worker()
+                worker.pcp_size, worker.pcp_rank = 4, rank
+                worker.dcp_size = 4
+                worker.m_store.batch_alloc.side_effect = lambda keys, *_: [101] * len(keys)
+                request = self._make_request(store_masks=([False, True, False, True],))
+
+                worker._data_plane._alloc_gvas_for_save([request])
+
+                self.assertEqual(request.save_keys, ["llama-7b@h1@0", "llama-7b@h3@0"])
+                self.assertEqual(request.block_gvas_by_group_np[0].tolist(), [0, 101, 0, 101])
+
+    def test_pcp_shared_prefix_keeps_one_writer_when_request_masks_differ(self):
+        for rank in range(2):
+            with self.subTest(rank=rank):
+                worker = self._make_worker()
+                worker.pcp_size, worker.pcp_rank = 2, rank
+                worker.m_store.batch_alloc.side_effect = lambda keys, *_: [101] * len(keys)
+                first = self._make_request(req_id="first")
+                second = self._make_request(req_id="second", store_masks=([False, True, True, True],))
+
+                worker._data_plane._alloc_gvas_for_save([first, second])
+
+                keys = [key for call in worker.m_store.batch_alloc.call_args_list for key in call.args[0]]
+                self.assertEqual(keys, [f"llama-7b@h{index}@0" for index in range(rank, 4, 2)])
+
+                # A later step rotates its own candidates without retaining this writer map.
+                worker.m_store.batch_alloc.reset_mock()
+                worker._data_plane._alloc_gvas_for_save([second])
+                keys = [key for call in worker.m_store.batch_alloc.call_args_list for key in call.args[0]]
+                self.assertEqual(keys, [f"llama-7b@h{index}@0" for index in range(rank + 1, 4, 2)])
 
     def test_alloc_gvas_shares_public_keys_but_keeps_private_snapshots(self):
         worker = self._make_worker()

@@ -742,16 +742,42 @@ class TestKVCacheStoreSendingThread(unittest.TestCase):
                             thread.request_queue.put(req)
                             thread._handle_request(req)
                             keys = [key for call in store.put_calls for key in call[0]]
-                            expected = [
-                                hashes[i]
-                                for i in range(2, 8)
-                                if (i - 2) % (pcp_size * tp_replicas) == pcp_rank * tp_replicas + tp_rank
-                            ]
+                            expected = (
+                                hashes[2:]
+                                if dcp_size > 1
+                                else [
+                                    hashes[i]
+                                    for i in range(2, 8)
+                                    if (i - 2) % (pcp_size * tp_replicas) == pcp_rank * tp_replicas + tp_rank
+                                ]
+                            )
                             self.assertEqual([key.rsplit("@", 1)[1] for key in keys], expected)
                             self.assertIn("r1", thread.finished_requests)
                             saved.extend(keys)
-                    self.assertEqual(len(saved), 6)
+                    self.assertEqual(len(saved), 6 * pcp_size if dcp_size > 1 else 6)
                     self.assertEqual(len(set(saved)), 6)
+
+    def test_stacked_pcp_dcp_stores_all_shards_of_each_block(self):
+        for size in (2, 4):
+            with self.subTest(size=size):
+                stored = set()
+                hashes = [f"h{i}" for i in range(4)]
+                for rank in range(size):
+                    thread, store = self._make_thread([0] * 4)
+                    thread.pcp_rank, thread.pcp_size = rank, size
+                    thread.dcp_size = size
+                    thread.token_database.metadata[0].dcp_rank = rank
+                    request = ReqMeta("stacked", token_len_chunk=64, block_ids=[1, 2, 3, 4], block_hashes=hashes)
+                    thread.add_stored_request(request)
+                    thread.request_queue.put(request)
+                    thread._handle_request(request)
+                    keys = [key for call in store.put_calls for key in call[0]]
+                    self.assertEqual(len(keys), 4)
+                    self.assertTrue(all(f"@dcp:{rank}@" in key for key in keys))
+                    stored.update(keys)
+                self.assertEqual(len(stored), 4 * size)
+                for block_hash in hashes:
+                    self.assertEqual(sum(key.endswith("@" + block_hash) for key in stored), size)
 
     def test_handle_request_save_decisions(self):
         cases = [
