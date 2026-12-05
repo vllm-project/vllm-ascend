@@ -179,7 +179,10 @@ def test_batch_hook_leaves_dispatch_metadata_for_the_graph_manager(
     manager.dspark_expert_pool = DSparkExpertPool(
         torch.device("cpu"), 12, 2, 2, num_speculative_tokens=5, num_device_experts=84
     )
+    manager.dspark_expert_pool.active = True
+    manager.observation_tokens = torch.full((1,), -1, dtype=torch.int32)
     state = SimpleNamespace(
+        num_tokens=sum(rows),
         num_scheduled_tokens=rows,
         num_draft_tokens_np=drafts,
         is_prefilling_np=prefilling,
@@ -193,6 +196,10 @@ def test_batch_hook_leaves_dispatch_metadata_for_the_graph_manager(
     assert actual_width == width
     assert manager.has_prefill is state.has_prefill
     assert manager.can_dispatch_graph(width) is graph_eligible
+    assert not manager.dspark_expert_pool.active
+    expected_tokens = 0 if state.has_prefill else state.num_tokens
+    assert manager.num_observed_tokens == expected_tokens
+    assert manager.observation_tokens.tolist() == [expected_tokens]
 
 
 def test_execute_preserves_dummy_pool_and_restores_decode_phase(load_hook_class):

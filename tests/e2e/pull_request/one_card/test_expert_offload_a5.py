@@ -95,8 +95,7 @@ def _gemm(x, weight, scale, counts):
 
 
 @torch.inference_mode()
-@pytest.mark.parametrize("cache_policy", ["slot_order", "lrc"])
-def test_acl_graph_replay_updates_nz_slots(expert_bundle, monkeypatch, cache_policy):
+def test_acl_graph_replay_updates_nz_slots(expert_bundle, monkeypatch):
     adapter, store = expert_bundle
     device = torch.device("npu:0")
     torch.npu.set_device(device)
@@ -115,25 +114,16 @@ def test_acl_graph_replay_updates_nz_slots(expert_bundle, monkeypatch, cache_pol
         num_slots=2,
         top_k=1,
         layer_name="test",
-        cache_policy=(
-            LRCExpertCachePolicy(num_layers=1, num_experts=NUM_EXPERTS, cache_size=2, topk=1)
-            if cache_policy == "lrc"
-            else None
-        ),
-        topk_weights_cpu=(
-            torch.empty(2, dtype=torch.float32, device="cpu", pin_memory=True) if cache_policy == "lrc" else None
-        ),
-        observation_tokens_cpu=(
-            torch.empty(1, dtype=torch.int32, device="cpu", pin_memory=True) if cache_policy == "lrc" else None
-        ),
+        lrc=LRCExpertCachePolicy(num_layers=1, num_experts=NUM_EXPERTS, cache_size=2, topk=1),
+        topk_weights_cpu=torch.empty(2, dtype=torch.float32, device="cpu", pin_memory=True),
+        observation_tokens_cpu=torch.empty(1, dtype=torch.int32, device="cpu", pin_memory=True),
         cache_stats_log_interval=0,
         device=device,
         topk_ids_cpu=torch.empty(2, dtype=torch.int32, device="cpu", pin_memory=True),
         mapping=ExpertMapBuffer(NUM_EXPERTS, device),
     )
     manager.bindings["test"] = binding
-    if cache_policy == "lrc":
-        manager.observation_tokens = torch.zeros(1, dtype=torch.int32, device=device)
+    manager.observation_tokens = torch.zeros(1, dtype=torch.int32, device=device)
     ids = torch.zeros((1, 1), dtype=torch.int32, device=device)
     x = torch.randn(1, HIDDEN_SIZE, generator=torch.Generator().manual_seed(7)).to(device, dtype=torch.bfloat16)
     full = adapter.load_experts(store, range(NUM_EXPERTS), device)
@@ -178,7 +168,7 @@ def test_acl_graph_replay_updates_nz_slots(expert_bundle, monkeypatch, cache_pol
             hidden = torch.nn.functional.silu(gate) * up
             output = forward(resident["w2_weight"], resident["w2_weight_scale"], hidden, counts)
         for expert_id in (5, 3, 1, 4, 5):
-            manager.prepare_batch(1, has_prefill=False)
+            manager.prepare_cache_observation(1, has_prefill=False)
             ids.fill_(expert_id)
             graph.replay()  # Replay on the default stream, not capture_stream.
             torch.npu.current_stream().synchronize()
@@ -189,8 +179,7 @@ def test_acl_graph_replay_updates_nz_slots(expert_bundle, monkeypatch, cache_pol
             )
             torch.testing.assert_close(output, expected, rtol=0, atol=0)
             assert {name: tensor.data_ptr() for name, tensor in resident.items()} == pointers
-        if cache_policy == "lrc":
-            assert binding.cache_policy.layer_step(0) == 5
+        assert binding.lrc.layer_step(0) == 5
     finally:
         manager.unsubscribe_graph_streams()
 
@@ -260,11 +249,7 @@ class ExpertOffloadAuditWorker:
             "capture_sizes": list(runner.cudagraph_manager.capture_sizes),
             "layer_names": [binding.layer_name for binding in bindings],
             "loaded": all(binding.host_store.prepared for binding in bindings),
-            "policy_steps": {
-                binding.layer_name: binding.cache_policy.layer_step(0)
-                for binding in bindings
-                if binding.cache_policy is not None
-            },
+            "policy_steps": {binding.layer_name: binding.lrc.layer_step(0) for binding in bindings},
             "addresses": {
                 binding.layer_name: {name: tensor.data_ptr() for name, tensor in binding.resident.items()}
                 for binding in bindings
@@ -367,8 +352,7 @@ def _generate_batches(llm, batches):
     return result
 
 
-@pytest.mark.parametrize("cache_policy", ["slot_order", "lrc"])
-def test_checkpoint_prefill_graph_decode_capacity_fallback_and_cleanup(tiny_checkpoint, cache_policy):
+def test_checkpoint_prefill_graph_decode_capacity_fallback_and_cleanup(tiny_checkpoint):
     """A different model name must pass the same loader/layout contract end to end."""
     prompts = [[2 + (offset + index) % 200 for index in range(40)] for offset in range(3)]
     batches = [[prompts[0]], prompts[:2], prompts, [prompts[1]]]
@@ -388,9 +372,7 @@ def test_checkpoint_prefill_graph_decode_capacity_fallback_and_cleanup(tiny_chec
     )
     llm = LLM(
         **common,
-        additional_config={
-            "expert_offload_config": {"enabled": True, "num_device_experts": 4, "cache_policy": cache_policy}
-        },
+        additional_config={"expert_offload_config": {"enabled": True, "num_device_experts": 4}},
         compilation_config={"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1, 2, 4]},
     )
     try:
@@ -409,10 +391,9 @@ def test_checkpoint_prefill_graph_decode_capacity_fallback_and_cleanup(tiny_chec
         assert after["prefetches"] > 0
         assert after["prefetch_after_replay"] > replayed["prefetch_after_replay"]
         assert after["replays"] > 0
-        if cache_policy == "lrc":
-            assert all(step == 0 for step in before["policy_steps"].values())
-            assert len(after["policy_steps"]) == 2
-            assert all(step > 0 for step in after["policy_steps"].values())
+        assert all(step == 0 for step in before["policy_steps"].values())
+        assert len(after["policy_steps"]) == len(before["layer_names"])
+        assert all(step > 0 for step in after["policy_steps"].values())
         assert any(step["prefill"] for step in after["steps"])
         assert any(not step["prefill"] and step["mode"] == "FULL" for step in after["steps"])
         assert any(not step["prefill"] and step["mode"] == "NONE" and step["tokens"] > 2 for step in after["steps"])

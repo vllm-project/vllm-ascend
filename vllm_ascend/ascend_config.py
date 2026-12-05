@@ -500,8 +500,6 @@ class ExpertOffloadConfig:
     protected_positions: int | None = None
     suffix_experts: int | None = None
 
-    # slot_order preserves the original first-replaceable-slot behavior.
-    cache_policy: Literal["slot_order", "lrc"] = "slot_order"
     cache_recent_window: int = Field(default=32, gt=0)
     cache_ema_beta: float = Field(default=0.9, ge=0.0, lt=1.0, allow_inf_nan=False)
     cache_recent_weight: float = Field(default=1.0, ge=0.0, allow_inf_nan=False)
