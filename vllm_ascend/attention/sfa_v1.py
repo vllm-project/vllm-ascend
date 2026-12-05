@@ -87,7 +87,6 @@ from vllm_ascend.utils import (
     ACL_FORMAT_FRACTAL_ND,
     ACL_FORMAT_FRACTAL_NZ,
     dispose_layer,
-    enable_custom_op,
     enable_pcp_o_proj_weight_sharding,
     enable_sfa_dcp_replicated_indexer,
     enable_sp,
@@ -1021,8 +1020,8 @@ class AscendSFAImpl(MLAAttentionImpl):
         self.kv_cache_dtype = self.vllm_config.cache_config.cache_dtype
         self.enable_sparse_sfa_turboquant = self.kv_cache_dtype == TURBOQUANT_CACHE_DTYPE
         self.enable_sparse_sfa_c8 = self.kv_cache_dtype in ("int8", "fp8")
-        self.use_glm_c8_qsfa = (
-            hf_config.model_type == "glm_moe_dsa" and self.kv_cache_dtype == "int8" and enable_custom_op()
+        self.use_custom_qsfa_packed_int8 = (
+            kwargs.get("supports_custom_qsfa_packed_int8", False) and DeviceOperator.is_custom_qsfa_available()
         )
         if self.enable_sparse_sfa_c8:
             self.c8_cache_dtype = kv_cache_dtype_str_to_dtype(

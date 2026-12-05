@@ -195,6 +195,7 @@ class AscendMultiHeadLatentAttention(MultiHeadLatentAttentionWrapper):
         *,
         sliding_window: int | None = None,
         dflash_draft_window: bool = False,
+        supports_custom_qsfa_packed_int8: bool = False,
     ) -> None:
         nn.Module.__init__(self)
         self.hidden_size = hidden_size
@@ -262,6 +263,7 @@ class AscendMultiHeadLatentAttention(MultiHeadLatentAttentionWrapper):
             use_mla_rope=mla_modules.rotary_emb is not None,
             layer_name=f"{prefix}.attn",
             layer_quant_config=quant_config,
+            **({"supports_custom_qsfa_packed_int8": True} if supports_custom_qsfa_packed_int8 else {}),
         )
 
         # Fused preprocess (mlapo/prolog_v3) owns transpose+NZ for these

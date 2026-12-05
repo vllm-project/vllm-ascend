@@ -273,6 +273,14 @@ def _deepseek_v2_mla_attention_init(
         index_group_builder=index_group_builder,
     )
 
+    # GLM DSA's packed INT8 cache uses the custom QSFA layout.
+    qsfa_kwargs = {}
+    if (
+        self.is_v32
+        and getattr(config, "model_type", None) == "glm_moe_dsa"
+        and (cache_config is not None and cache_config.cache_dtype == "int8")
+    ):
+        qsfa_kwargs["supports_custom_qsfa_packed_int8"] = True
     self.mla_attn = MultiHeadLatentAttentionWrapper(
         self.hidden_size,
         self.num_local_heads,
@@ -288,6 +296,7 @@ def _deepseek_v2_mla_attention_init(
         prefix,
         skip_topk=_skip_topk and not mtp_layer,
         non_causal_multi_token_decode=non_causal_multi_token_decode,
+        **qsfa_kwargs,
     )
 
 

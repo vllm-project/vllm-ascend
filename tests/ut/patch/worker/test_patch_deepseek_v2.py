@@ -5,12 +5,14 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from vllm.model_executor.custom_op import op_registry_oot
 from vllm.model_executor.models.deepseek_v2 import DeepseekV2ForCausalLM, DeepseekV2Model
 from vllm.sequence import IntermediateTensors
 from vllm.v1.worker.gpu.pp_utils import PPHandler
 
 import vllm_ascend.patch.worker.patch_deepseek_v2 as patch_deepseek_v2
 import vllm_ascend.worker.v2.pp_transport as pp_transport
+from vllm_ascend.ops import mla
 from vllm_ascend.patch.worker.patch_deepseek_v2 import (
     _patched_deepseek_v2_model_init,
     _patched_forward,
@@ -87,6 +89,51 @@ def test_glm51_skip_topk_keeps_per_layer_indexer():
         "model.layers.2.self_attn",
         skip_topk=True,
     )
+
+
+@pytest.mark.parametrize(
+    ("model_type", "cache_dtype", "expected"),
+    [("glm_moe_dsa", "int8", True), ("glm_moe_dsa", "fp8", False), ("deepseek_v32", "int8", False)],
+)
+def test_mla_constructor_passes_packed_int8_qsfa_capability(monkeypatch, model_type, cache_dtype, expected):
+    for name in ("DeepSeekV2FusedQkvAProjLinear", "ColumnParallelLinear", "RowParallelLinear", "RMSNorm"):
+        monkeypatch.setattr(patch_deepseek_v2, name, lambda *args, **kwargs: torch.nn.Identity())
+    monkeypatch.setattr(patch_deepseek_v2, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(patch_deepseek_v2, "get_rope", lambda *args, **kwargs: torch.nn.Identity())
+    monkeypatch.setattr(patch_deepseek_v2, "_should_skip_indexer_init", lambda *args: True)
+    monkeypatch.setitem(op_registry_oot, "MultiHeadLatentAttentionWrapper", mla.AscendMultiHeadLatentAttention)
+    monkeypatch.setattr(mla, "get_tensor_model_parallel_world_size", lambda: 1)
+    config = _config(
+        model_type=model_type,
+        index_topk=2048,
+        rms_norm_eps=1e-5,
+        rope_parameters={"rope_type": "default"},
+    )
+    vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        model_config=SimpleNamespace(hf_text_config=config),
+        compilation_config=SimpleNamespace(static_forward_context={}),
+    )
+    monkeypatch.setattr(mla, "get_current_vllm_config", lambda: vllm_config)
+    backend = Mock(return_value=Mock(impl=SimpleNamespace(_fused_preprocess_type=None)))
+    monkeypatch.setattr(mla, "AscendMLAAttention", backend)
+
+    patch_deepseek_v2._deepseek_v2_mla_attention_init(
+        torch.nn.Module(),
+        vllm_config=vllm_config,
+        config=config,
+        hidden_size=32,
+        num_heads=4,
+        qk_nope_head_dim=4,
+        qk_rope_head_dim=64,
+        v_head_dim=8,
+        q_lora_rank=16,
+        kv_lora_rank=512,
+        cache_config=SimpleNamespace(cache_dtype=cache_dtype),
+        prefix="model.layers.0.self_attn",
+    )
+
+    assert backend.call_args.kwargs.get("supports_custom_qsfa_packed_int8", False) is expected
 
 
 def test_glm52_shared_layer_skips_indexer_init():

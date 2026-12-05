@@ -47,6 +47,11 @@ ACL_HOST_REG_PINNED = 0x10000000
 INT64_MAX = torch.iinfo(torch.int64).max
 _SFA_MAX_GENERIC_QUERY_GROUP_SIZE = 64
 _SFA_PADDED_QUERY_GROUP_SIZE = 128
+_QSFA_LATENT_DIM = 512
+_QSFA_ROPE_DIM = 64
+_QSFA_TILE_SIZE = 128
+# INT8 latent, 16-bit RoPE and one FP32 scale per latent tile.
+_QSFA_PACKED_INT8_ROW_BYTES = _QSFA_LATENT_DIM + 2 * _QSFA_ROPE_DIM + 4 * (_QSFA_LATENT_DIM // _QSFA_TILE_SIZE)
 
 
 if HAS_TRITON:
@@ -732,6 +737,12 @@ class BaseDeviceAdaptor:
             return result[0]
 
     @staticmethod
+    def is_custom_qsfa_available() -> bool:
+        from vllm_ascend.utils import enable_custom_op
+
+        return enable_custom_op() and hasattr(torch.ops._C_ascend, "npu_kv_quant_sparse_flash_attention_vllm")
+
+    @staticmethod
     def _execute_kv_quant_sparse_flash_attention_vllm(
         sfa_impl,
         ql_nope: torch.Tensor,
@@ -758,6 +769,7 @@ class BaseDeviceAdaptor:
             if packed_query is not None
             else getattr(sfa_impl, "qk_rope_head_dim", 0 if q_pe is None else q_pe.shape[-1])
         )
+        tile_size = getattr(sfa_impl, "sfa_qsfa_tile_size", _QSFA_TILE_SIZE)
         kwargs = dict(
             query=query.contiguous(),
             key=kv,
@@ -773,16 +785,29 @@ class BaseDeviceAdaptor:
             sparse_mode=sparse_mode,
             attention_mode=2,
             quant_scale_repo_mode=1,
-            tile_size=getattr(sfa_impl, "sfa_qsfa_tile_size", 128),
+            tile_size=tile_size,
             key_quant_mode=2,
             value_quant_mode=2,
             rope_head_dim=rope_head_dim,
         )
         use_kimi_path = sfa_impl.is_kimi_k31 or packed_query is not None
-        use_glm_path = (
-            getattr(sfa_impl, "use_glm_c8_qsfa", False) is True and kv.dtype == torch.int8 and rope_head_dim == 64
-        )
-        if use_kimi_path or return_lse or rope_head_dim == 0 or use_glm_path:
+        if (
+            use_kimi_path
+            or return_lse
+            or rope_head_dim == 0
+            or (
+                getattr(sfa_impl, "use_custom_qsfa_packed_int8", False) is True
+                and kv.dtype == torch.int8
+                and tile_size == _QSFA_TILE_SIZE
+                and rope_head_dim == _QSFA_ROPE_DIM
+                and query.dtype in (torch.bfloat16, torch.float16)
+                and ql_nope.shape[-1] == _QSFA_LATENT_DIM
+                and q_pe is not None
+                and q_pe.shape[-1] == _QSFA_ROPE_DIM
+                and kv.ndim == 4
+                and kv.shape[-1] == _QSFA_PACKED_INT8_ROW_BYTES
+            )
+        ):
             # Kimi requires the LSE path to trim trailing invalid candidates.
             return torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm(
                 **kwargs, return_softmax_lse=use_kimi_path or return_lse
