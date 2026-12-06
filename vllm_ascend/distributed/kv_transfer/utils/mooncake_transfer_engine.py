@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import inspect
 import threading
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -58,6 +59,39 @@ def batch_transfer_sync_read(
 ) -> int:
     """Submit contiguous uint64 read descriptors, falling back to list API on < v0.3.14."""
     return _batch_transfer_sync(engine, session_id, src_addrs, dst_addrs, lengths, "batch_transfer_sync_read")
+
+
+def release_mooncake_transfer_resources(worker: Any, receiver: Any, timeout: float) -> None:
+    """Drain queue submissions and executor callbacks before dropping the shared engine."""
+    if worker.engine is not global_te.transfer_engine:
+        raise RuntimeError("Recovery requires the shared Mooncake transfer engine")
+    if receiver is not None:
+        deadline = time.monotonic() + timeout
+        pending = receiver.request_queue
+        with pending.all_tasks_done:
+            if not pending.all_tasks_done.wait_for(lambda: pending.unfinished_tasks == 0, timeout=timeout):
+                raise RuntimeError("Mooncake KV receives did not exit after device stop")
+        # V2 queue completion only fences submission; its futures and callbacks
+        # must finish too. A stalled native transfer must fail recovery on timeout.
+        drain = threading.Thread(target=receiver.executor.shutdown, kwargs={"wait": True}, daemon=True)
+        drain.start()
+        drain.join(timeout=max(0, deadline - time.monotonic()))
+        if drain.is_alive():
+            raise RuntimeError("Mooncake KV transfer executor did not exit after device stop")
+        receiver.engine = None
+    worker.engine = None
+
+
+def restore_mooncake_transfer_resources(worker: Any, receiver: Any, executor_factory: Callable) -> None:
+    """Rebind a drained worker and publish its new transfer endpoint."""
+    engine = global_te.transfer_engine
+    if engine is None or worker.engine is not None:
+        raise RuntimeError("Expected a rebuilt Mooncake engine and a released connector")
+    worker.engine = engine
+    worker.te_rpc_port = engine.get_rpc_port()
+    if receiver is not None:
+        receiver.engine = engine
+        receiver.executor = executor_factory()
 
 
 class GlobalTE:
@@ -128,6 +162,20 @@ class GlobalTE:
                         )
                     self.transfer_engine = engine
         return self.transfer_engine
+
+    def release_engine_and_registrations(self) -> list[tuple[int, int]]:
+        """After clients stop I/O and release engine references, reset state and return regions to re-register."""
+        with self.transfer_engine_lock, self.register_buffer_lock:
+            if self.transfer_engine is None or not self.registered_buffers:
+                raise RuntimeError("Expected registered Mooncake transfer engine before release")
+            self.transfer_engine = None
+            regions = self.registered_buffers
+            self.registered_buffers = []
+            self._unregistered_ptrs.clear()
+            self.supports_write_arrays = False
+            self.supports_read_arrays = False
+            self._initialization_attempted = False
+            return regions
 
     def register_buffer(self, ptrs: list[int], sizes: list[int]):
         with self.register_buffer_lock:
