@@ -573,7 +573,16 @@ def _derive_blocks_per_kv_block(runner: Any, kv_cache_group: int, layer_name: st
     if layer_name is None:
         layer_name = next(iter(getattr(group, "layer_names", ()) or ()), None)
     if layer_name is not None:
-        spec = getattr(spec, "kv_cache_specs", {}).get(layer_name, spec)
+        per_layer = getattr(spec, "kv_cache_specs", None)
+        if per_layer:
+            # Forward-context layer names may carry an ``.attn`` wrapper or a
+            # dump part suffix while the spec keys use config layer names;
+            # mirror ``_names_compatible`` before falling back to the group
+            # spec (a heterogeneous group spec cannot answer ``num_states``).
+            for cand in (layer_name, *_layer_name_aliases(layer_name)):
+                if cand in per_layer:
+                    spec = per_layer[cand]
+                    break
     if spec is None:
         _warn_underivable_blocks_per_kv(kv_cache_group, reason="missing kv_cache_spec")
         return 1, True
@@ -594,7 +603,9 @@ def _derive_blocks_per_kv_block(runner: Any, kv_cache_group: int, layer_name: st
     draft_groups = getattr(getattr(runner, "speculator", None), "attn_groups", None) or ()
     for groups in (*target_groups, *draft_groups):
         for ag in groups:
-            if int(getattr(ag, "kv_cache_group_id", -1)) != kv_cache_group:
+            ag_gid = getattr(ag, "kv_cache_group_id", -1)
+            # Some backends leave the id explicitly None instead of absent.
+            if ag_gid is None or int(ag_gid) != kv_cache_group:
                 continue
             ag_names = getattr(ag, "layer_names", None) or ()
             if layer_name is not None and ag_names:

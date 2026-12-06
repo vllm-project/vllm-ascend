@@ -29,6 +29,7 @@ on:
       - 'packages.txt'
       - '.github/workflows/_build_csrc_cache.yaml'
       - '.github/workflows/scripts/csrc_cache_targets.json'
+      - '.github/workflows/scripts/resolve_csrc_cache_targets.py'
   workflow_dispatch:
 
 defaults:
@@ -38,6 +39,9 @@ defaults:
 concurrency:
   group: ascend-csrc-build-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
+
+permissions:
+  contents: read
 
 jobs:
   prepare-targets:
@@ -52,11 +56,6 @@ jobs:
         uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
-
-      - name: Resolve all cache targets
-        id: targets
-        run: |
-          python3 .github/workflows/scripts/resolve_csrc_cache_targets.py --all
 
       - name: Calculate csrc hash
         id: hash
@@ -76,6 +75,15 @@ jobs:
 
           CSRC_HASH=$(printf '%s\n' "$CSRC_MANIFEST" | sha256sum | awk '{print $1}')
           echo "csrc_hash=$CSRC_HASH" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve all cache targets
+        id: targets
+        env:
+          CSRC_HASH: ${{ steps.hash.outputs.csrc_hash }}
+        run: |
+          python3 .github/workflows/scripts/resolve_csrc_cache_targets.py \
+            --all \
+            --csrc-hash "$CSRC_HASH"
 
   build-cache:
     needs: prepare-targets

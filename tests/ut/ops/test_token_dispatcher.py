@@ -23,6 +23,7 @@ import pytest
 import torch
 
 from tests.ut.base import TestBase
+from vllm_ascend import ascend_forward_context as afc
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.ops.fused_moe.dataclass.router_input import MoeRouterInput
@@ -101,12 +102,11 @@ class TestTokenDispatcherWithMC2(TestBase):
         mock_config.parallel_config.enable_fault_tolerance = False
 
         self.mock_get_config.return_value = mock_config
-        self.mc2_tokens_capacity = 128
-        self.mc2_capacity_patch = patch(
-            "vllm_ascend.ops.fused_moe.token_dispatcher.get_mc2_tokens_capacity",
-            return_value=self.mc2_tokens_capacity,
+        self.standard_mc2_capacity_patch = patch(
+            "vllm_ascend.ops.fused_moe.token_dispatcher.get_standard_mc2_capacity",
+            return_value=128,
         )
-        self.mock_get_mc2_tokens_capacity = self.mc2_capacity_patch.start()
+        self.mock_get_standard_mc2_capacity = self.standard_mc2_capacity_patch.start()
 
         self.mc2_group = MagicMock()
         self.mc2_group.device_group.return_value._get_backend.return_value.get_hccl_comm_name.return_value = "hccl_123"
@@ -158,7 +158,7 @@ class TestTokenDispatcherWithMC2(TestBase):
 
     def tearDown(self):
         self.config_patcher.stop()
-        self.mc2_capacity_patch.stop()
+        self.standard_mc2_capacity_patch.stop()
         self.mc2_group_patch.stop()
         self.rank_group_patch.stop()
         self.forward_context_patch.stop()
@@ -218,7 +218,19 @@ class TestTokenDispatcherWithMC2(TestBase):
 
         dispatcher = TokenDispatcherWithMC2(with_quant=False, top_k=8, num_experts=128)
 
+        self.mock_get_standard_mc2_capacity.assert_called_with(4)
         self.assertEqual(dispatcher.global_bs, 256)
+
+    def test_mc2_and_fused_mc2_keep_separate_dispatch_capacities(self):
+        self.mock_get_config.return_value.parallel_config.tensor_parallel_size = 4
+        self.mock_skip_allreduce.return_value = True
+        self.mock_get_standard_mc2_capacity.side_effect = afc.get_standard_mc2_capacity
+        with patch.object(afc, "_mc2_tokens_capacity", 4096):
+            ordinary = TokenDispatcherWithMC2()
+            fused = TokenDispatcherWithMC2(fused_mc2=True)
+
+        self.assertEqual((ordinary.max_num_tokens_per_rank, ordinary.global_bs), (512, 4096))
+        self.assertEqual((fused.max_num_tokens_per_rank, fused.global_bs), (1024, 8192))
 
     def test_get_dispatch_mc2_kwargs_with_skip_allreduce_omits_mc2_mask(self):
         self.mock_get_config.return_value.parallel_config.tensor_parallel_size = 4

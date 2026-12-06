@@ -31,7 +31,7 @@ from vllm.model_executor.layers.fused_moe.runner.moe_runner import _moe_forward_
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType, get_moe_comm_type_for_layer
 from vllm_ascend.distributed.parallel_state import get_mc2_group
 from vllm_ascend.ops.fused_moe.dataclass.shared_experts import PreparedSharedExpertInput, RoutedMoEMilestones
 from vllm_ascend.ops.fused_moe.moe_comm_method import get_moe_comm_method, setup_moe_comm_method
@@ -388,7 +388,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         # handles it for the shared output. Signal this to the upstream
         # MoERunner.forward() so _maybe_reduce_final_output does not apply a
         # second TP all-reduce (which would double-count the contributions).
-        moe_comm_type = _EXTRA_CTX.moe_comm_type
+        moe_comm_type = get_moe_comm_type_for_layer(_EXTRA_CTX, getattr(self, "layer_name", None))
         return moe_comm_type in {
             MoECommType.ALLTOALL,
             MoECommType.MC2,
@@ -413,7 +413,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             shared_experts is not None
             and getattr(shared_experts, "megamoe_shared_weights_ready", False)
             and not getattr(shared_experts, "_megamoe_shared_fusion_disabled", False)
-            and _EXTRA_CTX.moe_comm_type is MoECommType.FUSED_MC2
+            and get_moe_comm_type_for_layer(_EXTRA_CTX, self.layer_name) is MoECommType.FUSED_MC2
         )
 
     @property
