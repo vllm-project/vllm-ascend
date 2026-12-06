@@ -454,10 +454,12 @@ with these Ascend fields:
 
 Selection rule: an empty or omitted `endpoints` keeps the table in local host
 memory or VMM; one endpoint attaches to a single external owner; multiple
-endpoints use the owners in the listed order for static sharding. The backend
-and transport are selected from the installed Ascend device profile: 910C selects MemFabric BM, while
-910B and 950DT/950PR select HIXL. Consumers do not set `backend`. Qwen Shared
-PLE requires exactly one endpoint.
+endpoints use the owners in the listed order for static sharding. An explicit
+empty `endpoints` list conflicts with a legacy `shared_engram` owner and fails
+at startup. The backend and transport are selected from the installed Ascend
+device profile: 910C selects MemFabric BM, while 910B and 950DT/950PR select
+HIXL. Consumers do not set `backend`. Qwen Shared PLE requires exactly one
+endpoint.
 
 `capacity` stays optional and keeps the existing HIXL value when omitted.
 
