@@ -1,0 +1,4 @@
+pr: 23950
+entries:
+  - category: bugfix
+    text: Fixed DSpark draft models on independent dense data-parallel replicas sharing one torch.compile cache directory, which caused warm restarts to fail with a cross-device error.
