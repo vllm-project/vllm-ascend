@@ -185,6 +185,12 @@ def test_async_merged_bus_submit_then_drain_applies_config():
 
 
 def test_async_merged_bus_warns_when_drain_waits():
+    """Dst ranks keep the async worker: late collective still warns at drain.
+
+    P10: the src rank runs the merged bus inline at wave head when nothing is
+    due, so this worker-path warning is pinned from a dst (non-first) rank —
+    dst workers park in the collective and their drain may still wait.
+    """
     import logging
 
     from vllm_ascend.observability.runtime_guard.bus_worker import DueBitsBusWorker
@@ -206,6 +212,7 @@ def test_async_merged_bus_warns_when_drain_waits():
         needs_sample_phase_hooks=lambda: False,
         _bus_worker=worker,
         _merged_bus_inflight=False,
+        _bus_inline_result=None,
         _pending_merged_bus_dump_jobs=[],
         _pending_merged_bus_can_dump=False,
         _pending_merged_bus_is_first=False,
@@ -223,8 +230,8 @@ def test_async_merged_bus_warns_when_drain_waits():
     gate = threading.Event()
     group = MagicMock()
     group.world_size = 2
-    group.is_first_rank = True
-    group.rank_in_group = 0
+    group.is_first_rank = False
+    group.rank_in_group = 1
 
     def _slow_sync(g, bits, *, wave_idx=None):
         gate.wait(2.0)
@@ -553,3 +560,233 @@ def test_tp0_drain_uses_pre_reload_hooks_for_soft_purge():
             worker.stop()
     finally:
         RequestGuardStore.reset_for_tests()
+
+
+# ---- P10: src-side inline merged bus (GIL-free dst parking) --------------
+
+
+def _p10_proc(cfg, worker, kv_dump_jobs=None):
+    proc = SimpleNamespace(
+        runner=SimpleNamespace(),
+        runtime_config=cfg,
+        _kv_dump_jobs=list(kv_dump_jobs or []),
+        _deferred_kv_dump_jobs=[],
+        _apply_config_cascade=MagicMock(),
+        needs_sample_phase_hooks=lambda: False,
+        _bus_worker=worker,
+        _merged_bus_inflight=False,
+        _bus_inline_result=None,
+        _pending_merged_bus_dump_jobs=[],
+        _pending_merged_bus_can_dump=False,
+        _pending_merged_bus_is_first=False,
+        _pending_prev_needs_sample_hooks=None,
+        _bus_wave_seq=0,
+        _merged_bus_warn_ts=0.0,
+        _refund_dropped_dump_arms=MagicMock(),
+        _drop_pending_dump_jobs=MagicMock(),
+    )
+    proc._prepare_merged_bus_locals = RuntimeGuardBusMixin._prepare_merged_bus_locals.__get__(proc)
+    proc._wave_head_merged_bus = RuntimeGuardBusMixin._wave_head_merged_bus.__get__(proc)
+    proc._drain_merged_bus = RuntimeGuardBusMixin._drain_merged_bus.__get__(proc)
+    proc._apply_merged_bus_result = RuntimeGuardBusMixin._apply_merged_bus_result.__get__(proc)
+    return proc
+
+
+def _spy_submits(worker):
+    """Record worker.submit calls without changing behavior."""
+    calls: list[MergedBusRequest] = []
+    orig = worker.submit
+
+    def _rec(req):
+        calls.append(req)
+        return orig(req)
+
+    worker.submit = _rec  # type: ignore[method-assign]
+    return calls
+
+
+def test_p10_src_runs_bus_inline_on_main_thread_when_idle():
+    """P10: src + nothing due → due-bits broadcast runs on the MAIN thread.
+
+    The bus worker thread re-acquired the GIL behind the forward loop and the
+    rare feed worker (measured 4-7ms late under TP2), stalling every dst
+    rank's parked worker and their end-of-wave drains. The src's share is a
+    ~0.1ms pack+send it can do while it already holds the GIL at wave head.
+    """
+    cfg = MagicMock()
+    cfg.hot_reload_enabled = True
+    cfg.config_due_local.return_value = False
+
+    worker = DueBitsBusWorker(name="ut-bus-inline")
+    worker.start()
+    submits = _spy_submits(worker)
+    proc = _p10_proc(cfg, worker)
+    collective_threads: list[str] = []
+
+    group = MagicMock()
+    group.world_size = 2
+    group.cpu_group = object()
+    group.is_first_rank = True
+    group.rank_in_group = 0
+
+    def _record_sync(g, bits, *, wave_idx=None):
+        collective_threads.append(threading.current_thread().name)
+        return [False, False]
+
+    try:
+        with (
+            patch(
+                "vllm_ascend.observability.runtime_guard.processor_bus.should_dump_kv_on_rank",
+                return_value=True,
+            ),
+            patch(
+                "vllm_ascend.observability.runtime_config.dist.broadcast_due_bits_from_src",
+                side_effect=_record_sync,
+            ),
+            patch(
+                "vllm_ascend.observability.runtime_config.dist.broadcast_when_due",
+                return_value=None,
+            ),
+            patch("torch.distributed.broadcast"),
+            patch("torch.distributed.get_process_group_ranks", return_value=[0, 1]),
+        ):
+            assert proc._wave_head_merged_bus(group) is False
+
+        assert collective_threads == [threading.current_thread().name]
+        assert submits == []  # no worker slot: the wave ran inline
+        result = proc._bus_inline_result
+        assert result is not None
+        assert result.error is None
+        assert result.config_due is False
+        # Nothing due → the config lane never builds a payload inline.
+        cfg.build_config_sync_payload.assert_not_called()
+        assert proc._merged_bus_inflight is True
+
+        assert proc._drain_merged_bus() is False
+        assert proc._bus_inline_result is None
+        assert proc._merged_bus_inflight is False
+    finally:
+        worker.stop()
+
+
+def test_p10_dst_and_due_waves_keep_async_worker():
+    """P10: dst ranks (and due lanes on any rank) still submit to the worker."""
+    worker = DueBitsBusWorker(name="ut-bus-async-keep")
+    worker.start()
+    submits = _spy_submits(worker)
+    try:
+        # (a) dst rank, nothing due → worker path, no inline result.
+        cfg = MagicMock()
+        cfg.hot_reload_enabled = False
+        cfg.config_due_local.return_value = False
+        proc = _p10_proc(cfg, worker)
+        group = MagicMock()
+        group.world_size = 2
+        group.cpu_group = object()
+        group.is_first_rank = False
+        group.rank_in_group = 1
+        group.broadcast_object = MagicMock(side_effect=lambda obj, src=0: obj)
+        with (
+            patch(
+                "vllm_ascend.observability.runtime_guard.processor_bus.should_dump_kv_on_rank",
+                return_value=True,
+            ),
+            patch(
+                "vllm_ascend.observability.runtime_config.dist.broadcast_due_bits_from_src",
+                return_value=[False, False],
+            ),
+            patch(
+                "vllm_ascend.observability.runtime_config.dist.broadcast_when_due",
+                return_value=None,
+            ),
+        ):
+            assert proc._wave_head_merged_bus(group) is False
+            assert len(submits) == 1
+            assert proc._bus_inline_result is None
+            deadline = time.time() + 2.0
+            while time.time() < deadline and not worker.poll_ready():
+                time.sleep(0.01)
+            proc._drain_merged_bus()
+
+        # (b) src rank with a due lane → worker path (payload work off-thread).
+        cfg2 = MagicMock()
+        cfg2.hot_reload_enabled = True
+        cfg2.config_due_local.return_value = True
+        proc2 = _p10_proc(cfg2, worker)
+        group2 = MagicMock()
+        group2.world_size = 2
+        group2.cpu_group = object()
+        group2.is_first_rank = True
+        group2.rank_in_group = 0
+        group2.broadcast_object = MagicMock(side_effect=lambda obj, src=0: obj)
+        cfg2.build_config_sync_payload.return_value = ({"version": 1.0, "data": {}}, False)
+        cfg2.apply_config_sync_payload.return_value = False
+        with (
+            patch(
+                "vllm_ascend.observability.runtime_guard.processor_bus.should_dump_kv_on_rank",
+                return_value=False,
+            ),
+            patch(
+                "vllm_ascend.observability.runtime_config.dist.broadcast_due_bits_from_src",
+                return_value=[True, False],
+            ),
+            patch("torch.distributed.broadcast"),
+            patch("torch.distributed.get_process_group_ranks", return_value=[0, 1]),
+        ):
+            assert proc2._wave_head_merged_bus(group2) is False
+            assert len(submits) == 2
+            assert proc2._bus_inline_result is None
+            deadline = time.time() + 2.0
+            while time.time() < deadline and not worker.poll_ready():
+                time.sleep(0.01)
+            proc2._drain_merged_bus()
+    finally:
+        worker.stop()
+
+
+def test_p10_inline_error_surfaces_at_drain():
+    """P10: an inline collective failure rides the result; drain raises it.
+
+    Same contract as the worker loop (error → MergedBusResult(error=...) →
+    drain refunds + raises): a wave-head inline failure must not escape the
+    wave head itself.
+    """
+    cfg = MagicMock()
+    cfg.hot_reload_enabled = False
+    cfg.config_due_local.return_value = False
+
+    worker = DueBitsBusWorker(name="ut-bus-inline-err")
+    worker.start()
+    submits = _spy_submits(worker)
+    proc = _p10_proc(cfg, worker)
+
+    group = MagicMock()
+    group.world_size = 2
+    group.cpu_group = object()
+    group.is_first_rank = True
+    group.rank_in_group = 0
+
+    try:
+        with (
+            patch(
+                "vllm_ascend.observability.runtime_guard.processor_bus.should_dump_kv_on_rank",
+                return_value=True,
+            ),
+            patch(
+                "vllm_ascend.observability.runtime_config.dist.broadcast_due_bits_from_src",
+                side_effect=RuntimeError("bus down"),
+            ),
+        ):
+            assert proc._wave_head_merged_bus(group) is False  # no raise at head
+        assert submits == []
+        assert proc._bus_inline_result is not None
+        assert isinstance(proc._bus_inline_result.error, RuntimeError)
+        assert proc._merged_bus_inflight is True
+
+        with pytest.raises(RuntimeError, match="bus down"):
+            proc._drain_merged_bus()
+        assert proc._merged_bus_inflight is False
+        assert proc._bus_inline_result is None
+        assert proc._pending_merged_bus_dump_jobs == []
+    finally:
+        worker.stop()

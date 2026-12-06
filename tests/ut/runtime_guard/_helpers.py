@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import io
 import logging
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
@@ -44,6 +45,8 @@ def bare_processor(*, boom_detectors: bool = False) -> RuntimeGuardProcessor:
     p.runner = MagicMock()
     p._handle_alert = MagicMock()
     p._reap_finished_requests = MagicMock()
+    p._reap_lock = threading.RLock()
+    p._reap_job_inflight = False
     p._last_input_batch = None
     p.action_executor = MagicMock()
     p.quota = MagicMock()
@@ -104,6 +107,8 @@ def attach_bus_worker(proc: Any, *, name: str = "ut-bus") -> Any:
     worker.start()
     proc._bus_worker = worker
     proc._merged_bus_inflight = False
+    # P10: src-inline wave result (None = worker/async path this wave).
+    proc._bus_inline_result = None
     proc._pending_merged_bus_dump_jobs = []
     proc._pending_merged_bus_can_dump = False
     proc._pending_merged_bus_is_first = False

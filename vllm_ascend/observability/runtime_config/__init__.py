@@ -23,13 +23,37 @@ Package façade: :class:`RuntimeConfig`, path helpers, and
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from vllm_ascend.observability.runtime_config.config import (
-    RuntimeConfig,
-    resolve_runtime_config_path,
-    resolve_runtime_report_dir,
+if TYPE_CHECKING:
+    from vllm_ascend.observability.runtime_config.config import (
+        RuntimeConfig,
+        resolve_runtime_config_path,
+        resolve_runtime_report_dir,
+    )
+
+# ``.config`` pulls ``_defaults`` -> ``detector_catalog`` -> detector classes,
+# and those import ``runtime_config.schema`` / ``._internal`` at module scope.
+# Resolving these re-exports lazily (PEP 562) keeps a submodule import such as
+# ``from ...runtime_config.schema import DetectorSchema`` cycle-free when a
+# runtime_guard detector module happens to be imported first.
+_LAZY_CONFIG_EXPORTS = (
+    "RuntimeConfig",
+    "resolve_runtime_config_path",
+    "resolve_runtime_report_dir",
 )
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_CONFIG_EXPORTS:
+        from vllm_ascend.observability.runtime_config import config as _config
+
+        value = getattr(_config, name)
+        # Cache in globals so later lookups skip __getattr__.
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 # Keys consumed here; must be stripped before AscendConfig pydantic construction.
 ADDITIONAL_CONFIG_STRIP_KEYS: frozenset[str] = frozenset(
@@ -69,6 +93,9 @@ class RuntimeConfigBootstrap:
 
 def build_runtime_config_from_additional(additional_config: dict[str, Any]) -> RuntimeConfigBootstrap:
     """Validate runtime_* keys, construct :class:`RuntimeConfig`, start non-worker reload."""
+    # Local import: keeps this module's import side-effect free (cycle-safe).
+    from vllm_ascend.observability.runtime_config.config import RuntimeConfig
+
     raw_path = additional_config.get("runtime_config_path")
     if raw_path is not None and not isinstance(raw_path, str):
         raise ValueError(f"additional_config.runtime_config_path must be a string, got {type(raw_path).__name__}.")

@@ -27,7 +27,8 @@ from pathlib import Path
 from typing import Any
 
 from vllm_ascend.logger import init_logger_ascend
-from vllm_ascend.observability.runtime_config._defaults import _DEFAULTS, DUMP_FREE_HEADROOM_BYTES
+from vllm_ascend.observability.runtime_config._defaults import _DEFAULTS
+from vllm_ascend.observability.runtime_config._internal import DUMP_FREE_HEADROOM_BYTES
 from vllm_ascend.observability.runtime_config.config import RuntimeConfig
 from vllm_ascend.observability.runtime_guard.action.queue import ActionQueue
 from vllm_ascend.observability.runtime_guard.dump import (

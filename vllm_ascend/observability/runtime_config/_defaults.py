@@ -23,12 +23,17 @@ from __future__ import annotations
 
 from typing import Any
 
-# Startup-only / internal knobs (not exposed in runtime_config.json).
-HOT_RELOAD_INTERVAL_SECONDS: float = 3.0
-ACTION_QUEUE_MAX_SIZE: int = 64
-DUMP_FREE_HEADROOM_BYTES: int = 5 * 1024 * 1024 * 1024
-SPEC_SHORT_LOG_INTERVAL_SECONDS: float = 2.0
-LOGITS_FINITE_DEFERRED_QUEUE_MAX: int = 256
+# Internal knobs live in the leaf module ``_internal`` (no runtime_config /
+# runtime_guard imports) so detector modules can import them without
+# triggering this module's catalog import at module scope. Re-exported here
+# for existing consumers.
+from vllm_ascend.observability.runtime_config._internal import (  # noqa: F401
+    ACTION_QUEUE_MAX_SIZE,
+    DUMP_FREE_HEADROOM_BYTES,
+    HOT_RELOAD_INTERVAL_SECONDS,
+    LOGITS_FINITE_DEFERRED_QUEUE_MAX,
+    SPEC_SHORT_LOG_INTERVAL_SECONDS,
+)
 
 # Detector catalog (imports detector classes; only needs constants above).
 from vllm_ascend.observability.runtime_config.detector_catalog import (  # noqa: E402

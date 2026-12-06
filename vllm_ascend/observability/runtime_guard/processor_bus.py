@@ -22,7 +22,7 @@ from typing import Any
 
 from vllm_ascend.logger import init_logger_ascend
 from vllm_ascend.observability.runtime_config.dist import _runtime_config_sync_group_or_none
-from vllm_ascend.observability.runtime_guard.bus_worker import MergedBusRequest, MergedBusResult
+from vllm_ascend.observability.runtime_guard.bus_worker import DueBitsBusWorker, MergedBusRequest, MergedBusResult
 from vllm_ascend.observability.runtime_guard.io import RequestIoSnapshotManager
 from vllm_ascend.observability.runtime_guard.rank_gate import should_dump_kv_on_rank
 from vllm_ascend.observability.runtime_guard.state import RequestGuardStore
@@ -53,6 +53,10 @@ class RuntimeGuardBusMixin:
     _deferred_kv_dump_jobs: list[dict[str, Any]]
     _bus_worker: Any
     _merged_bus_inflight: bool
+    # P10: wave-head result when the src rank runs the merged bus inline.
+    # Class-level default so drain can read it before the first submit; the
+    # drain uses getattr for SimpleNamespace-style test harnesses.
+    _bus_inline_result: MergedBusResult | None = None
     _pending_merged_bus_dump_jobs: list[dict[str, Any]]
     _pending_merged_bus_can_dump: bool
     _pending_merged_bus_is_first: bool
@@ -103,6 +107,15 @@ class RuntimeGuardBusMixin:
         ``output_token_ids`` are cleared so a later re-enable appends only the
         suffix (same mid-enable contract as never-on-during-prefill).
         """
+        # P11: drop any coalescing feed buffer synchronously — its pinned jobs
+        # must not outlive the detect state they reference, and no further
+        # submits would arrive to trigger a flush.
+        buf = getattr(self, "_rare_feed_buffer", None)
+        if buf is not None and buf.entries:
+            import contextlib
+
+            with contextlib.suppress(Exception):
+                self._drop_rare_feed_entries(self._rare_feed_buf_take(), reason="detectors off")
         store = RequestGuardStore.get()
         # Unclaimed auto arms will never fire from detectors; refund + drop.
         # Jobs already moved to ``_deferred_kv_dump_jobs`` still D2H this wave.
@@ -194,8 +207,22 @@ class RuntimeGuardBusMixin:
         """Submit 1 due-broadcast([config_due, dump_due]) + due bcasts on
         ``DueBitsBusWorker``.
 
-        Always asynchronous: returns ``False`` immediately; apply/stash happens in
-        :meth:`_drain_merged_bus` at end-of-wave (overlaps forward).
+        Returns ``False`` immediately; apply/stash happens in
+        :meth:`_drain_merged_bus` at end-of-wave (overlaps forward on the
+        dst ranks' parked workers).
+
+        P10: the src rank (``is_first``) runs the merged bus **inline** on the
+        main thread when nothing is due. Its share is packing 3 floats plus
+        one Gloo send (~0.1ms), and the main thread already holds the GIL at
+        wave head. Deferring it to the bus worker made the worker re-acquire
+        the GIL through a queue that also holds the forward loop and the
+        rare feed worker — measured 4-7ms late under TP2 — while dst workers
+        parked inside the collective waiting for the src, so every dst rank
+        paid that delay at its end-of-wave drain. Entering inline completes
+        the collective as soon as the dsts park (they wait GIL-free,
+        overlapped with forward). Waves with due lanes (config reload /
+        dump jobs) keep the async worker: payload build and object
+        serialization must stay off the sample path.
         """
         config_due_local, dump_due_local, dump_jobs, can_dump, is_first = (
             RuntimeGuardBusMixin._prepare_merged_bus_locals(self, sync_group)
@@ -214,19 +241,35 @@ class RuntimeGuardBusMixin:
         self._pending_prev_needs_sample_hooks = bool(self.needs_sample_phase_hooks())
         self._bus_wave_seq = int(self._bus_wave_seq) + 1
         wave_seq = self._bus_wave_seq
-        try:
-            worker.submit(
-                MergedBusRequest(
-                    sync_group=sync_group,
-                    config_due_local=config_due_local,
-                    dump_due_local=dump_due_local,
-                    dump_jobs=dump_jobs,
-                    hot_reload_enabled=bool(cfg.hot_reload_enabled),
-                    is_first_rank=is_first,
-                    build_config_payload=build,
-                    wave_idx=wave_seq,
-                )
+        request = MergedBusRequest(
+            sync_group=sync_group,
+            config_due_local=config_due_local,
+            dump_due_local=dump_due_local,
+            dump_jobs=dump_jobs,
+            hot_reload_enabled=bool(cfg.hot_reload_enabled),
+            is_first_rank=is_first,
+            build_config_payload=build,
+            wave_idx=wave_seq,
+        )
+        # Reset any stale inline result before choosing this wave's path.
+        self._bus_inline_result = None
+        if is_first and not config_due_local and not dump_due_local:
+            try:
+                self._bus_inline_result = DueBitsBusWorker._run_merged_bus(request)
+            except Exception as exc:
+                # Same contract as the worker loop: errors ride the result
+                # and surface (with refund) at the end-of-wave drain.
+                self._bus_inline_result = MergedBusResult(error=exc)
+            self._merged_bus_inflight = True
+            logger.debug(
+                "[runtime_guard sync] leave stage=wave_head_merged_bus src_inline "
+                "config_due_local=%s dump_due_local=%s",
+                config_due_local,
+                dump_due_local,
             )
+            return False
+        try:
+            worker.submit(request)
         except Exception:
             self._refund_dropped_dump_arms(dump_jobs)
             self._pending_merged_bus_dump_jobs = []
@@ -250,30 +293,39 @@ class RuntimeGuardBusMixin:
         regular end-of-wave drains stay unbounded (lockstep collective).
         The not-finished warning is rate-limited to one line per 30s per rank
         (previously every late wave spammed one WARNING per rank).
+
+        P10: a src-inline wave (nothing due) already completed its collective
+        at wave head, so there is no worker slot — apply the stored result
+        through the exact same snapshot/apply path as a drained slot.
         """
         if not self._merged_bus_inflight:
             return False
         worker = self._bus_worker
 
-        if warn_if_pending and not worker.poll_ready():
-            now = time.monotonic()
-            if now - self._merged_bus_warn_ts >= _BUS_WARN_INTERVAL_S:
-                self._merged_bus_warn_ts = now
-                logger.warning(
-                    "[runtime_guard sync] merged bus not finished before end-of-wave; "
-                    "waiting on the due broadcast (forward did not fully hide the collective)"
-                )
-        try:
-            result = worker.wait_result(timeout=timeout)
-        except Exception:
-            jobs = list(self._pending_merged_bus_dump_jobs)
-            self._pending_merged_bus_dump_jobs = []
-            self._pending_merged_bus_can_dump = False
-            self._pending_merged_bus_is_first = False
-            self._pending_prev_needs_sample_hooks = None
-            self._merged_bus_inflight = False
-            self._refund_dropped_dump_arms(jobs)
-            raise
+        inline_result = getattr(self, "_bus_inline_result", None)
+        if inline_result is not None:
+            self._bus_inline_result = None
+            result: MergedBusResult | None = inline_result
+        else:
+            if warn_if_pending and not worker.poll_ready():
+                now = time.monotonic()
+                if now - self._merged_bus_warn_ts >= _BUS_WARN_INTERVAL_S:
+                    self._merged_bus_warn_ts = now
+                    logger.warning(
+                        "[runtime_guard sync] merged bus not finished before end-of-wave; "
+                        "waiting on the due broadcast (forward did not fully hide the collective)"
+                    )
+            try:
+                result = worker.wait_result(timeout=timeout)
+            except Exception:
+                jobs = list(self._pending_merged_bus_dump_jobs)
+                self._pending_merged_bus_dump_jobs = []
+                self._pending_merged_bus_can_dump = False
+                self._pending_merged_bus_is_first = False
+                self._pending_prev_needs_sample_hooks = None
+                self._merged_bus_inflight = False
+                self._refund_dropped_dump_arms(jobs)
+                raise
 
         self._merged_bus_inflight = False
         pending_jobs = list(self._pending_merged_bus_dump_jobs)

@@ -1,0 +1,15 @@
+{
+  "bad_utf8": [],
+  "bad_utf8_late": [],
+  "finish_flush": [
+    {
+      "fired_at": 1,
+      "reason": "bad_utf8",
+      "tier": "strict"
+    }
+  ],
+  "gap_resets_decoder": [],
+  "normal_cjk": [],
+  "normal_en": [],
+  "oob_skipped": []
+}

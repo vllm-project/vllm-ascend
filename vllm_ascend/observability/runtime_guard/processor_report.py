@@ -151,6 +151,36 @@ class RuntimeGuardReportMixin:
         arm_wave: int | None = None,
         action_override: list[str] | None = None,
     ) -> None:
+        """Safe sink shared by the engine thread, FeedQueue and ActionQueue.
+
+        Alert handling is observational: any failure must log-and-drop instead
+        of escaping into the engine loop or the worker threads that raise
+        alerts (rare_chars finish on reap, CPU jobs, FeedQueue feeds).
+        """
+        try:
+            self._handle_alert_impl(
+                alert,
+                detector=detector,
+                write_report=write_report,
+                arm_wave=arm_wave,
+                action_override=action_override,
+            )
+        except Exception:
+            logger.exception(
+                "[runtime_guard] _handle_alert failed (incident=%s req=%s); alert dropped",
+                getattr(alert, "incident_type", "?"),
+                getattr(alert, "req_id", "?"),
+            )
+
+    def _handle_alert_impl(
+        self,
+        alert: Incident,
+        *,
+        detector: AnomalyDetector | None = None,
+        write_report: bool = True,
+        arm_wave: int | None = None,
+        action_override: list[str] | None = None,
+    ) -> None:
         if not write_report and action_override is None:
             return
         if alert.block_ids is None or not alert.block_ids:
