@@ -10,11 +10,12 @@ from unittest.mock import Mock
 import httpx
 import msgspec
 import pytest
-from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
+from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.request import RequestStatus
 from zmq.constants import SocketOption, SocketType
 from zmq.sugar.context import Context
 
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import utils
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_scheduler import GET_META_MSG
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
@@ -109,7 +110,7 @@ def test_d_serves_all_ranks_and_snapshot_is_stable(scheduler):
     scheduler.set_xfer_handshake_metadata_from_workers(metadata)
     thread = scheduler._metadata_thread
     response = query(thread, (GET_META_MSG, "d"))
-    groups = msgspec.msgpack.decode(response, type=MooncakeTransferMetadataGroups)
+    groups: MooncakeTransferMetadataGroups = msgspec.msgpack.decode(response, type=MooncakeTransferMetadataGroups)
     assert groups.engine_id == "d"
     assert (groups.pp_size, groups.pcp_size, groups.tp_size, groups.dcp_size) == (2, 2, 2, 4)
     for (pp, pcp, tp), worker in metadata.items():
@@ -164,7 +165,9 @@ def test_shared_service_preserves_pull_query_and_completion_protocol():
         assert ready.wait(5)
         assert thread.error is None
         # Pull clients send the original one-element request.
-        groups = msgspec.msgpack.decode(query(thread, (GET_META_MSG,)), type=MooncakeTransferMetadataGroups)
+        groups: MooncakeTransferMetadataGroups = msgspec.msgpack.decode(
+            query(thread, (GET_META_MSG,)), type=MooncakeTransferMetadataGroups
+        )
         assert groups.engine_id == "d"
         thread.add_delayed_request("request")
         assert query(thread, (DONE_RECVING_MSG, "request")) == ACK_MSG

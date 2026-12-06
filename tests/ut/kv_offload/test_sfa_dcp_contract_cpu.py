@@ -30,7 +30,7 @@ class FullAttentionSpec(SimpleNamespace):
     pass
 
 
-class MLAAttentionSpec(FullAttentionSpec):
+class MLAAttentionSpec(SimpleNamespace):
     pass
 
 
@@ -120,6 +120,7 @@ class TestSFADCPContracts(unittest.TestCase):
             {"_get_attention_dcp_sizes", "_compute_group_block_ids", "_expand_block_ids", "_select_remote_tp_rank"},
             {
                 "FullAttentionSpec": FullAttentionSpec,
+                "MLAAttentionSpec": MLAAttentionSpec,
                 "SlidingWindowSpec": type("SlidingWindowSpec", (), {}),
                 "is_circular_kv_cache_spec": lambda spec: False,
             },
@@ -129,7 +130,7 @@ class TestSFADCPContracts(unittest.TestCase):
             "Worker",
             (),
             {
-                name: staticmethod(value) if name in {"_expand_block_ids", "_select_remote_tp_rank"} else value
+                name: staticmethod(value) if name == "_expand_block_ids" else value
                 for name, value in scope.items()
                 if name.startswith("_") and callable(value)
             },

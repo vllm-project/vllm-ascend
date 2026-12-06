@@ -38,6 +38,8 @@ class MooncakeTransferMetadata(KVConnectorHandshakeMetadata):
     dcp_sharded: list[bool]
     local_ip: str = ""
     handshake_port: int = 0
+    hisparse_host_layers: tuple[str, ...] = ()
+    hisparse_shared_host: bool = False
 
     def __post_init__(self) -> None:
         if self.cp_kv_cache_interleave_size <= 0:
@@ -114,6 +116,7 @@ class MooncakePPTransferMetadata:
     block_size_scales: list[list[int]]
     dcp_sharded: list[bool]
     metadata_by_pcp_rank: dict[int, MooncakePCPTransferMetadata]
+    hisparse_host_layers: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

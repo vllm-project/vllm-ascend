@@ -35,6 +35,7 @@ from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts  # noqa
 from vllm_ascend.quantization.nz import mxfp8_nz
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg, get_dynamic_mx_quant_scale_alg
 from vllm_ascend.utils import (
+    ASCEND_QUANTIZATION_METHOD,
     FP8_METHOD,
     _should_trans_nz,
     dispose_tensor,
@@ -289,7 +290,9 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
         if not hasattr(layer, "_mxfp8_weight_buf"):
             # First call: allocate the persistent transformed buffers.
             layer._mxfp8_weight_buf = transposed_weight
-            if not getattr(layer, "_fused_preprocess_managed", False):
+            fused_preprocess_managed = getattr(layer, "_fused_preprocess_managed", False)
+            skip_weight_nz_conversion = getattr(layer, "skip_weight_nz_conversion", False)
+            if not fused_preprocess_managed and not skip_weight_nz_conversion:
                 layer._mxfp8_weight_buf = maybe_trans_nz(layer._mxfp8_weight_buf, **mxfp8_nz().cast_kwargs())
             layer._mxfp8_scale_buf = target_scale.contiguous()
         else:
@@ -432,9 +435,6 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
                 topk_ids=topk_ids,
                 layer=layer,
                 quant_type=self.quant_type,
-                # TODO: `dynamic_eplb` is a leftover V1 EPLB argument.
-                # Remove it once the fused-experts input no longer carries it.
-                dynamic_eplb=False,
                 expert_map=layer.ascend_expert_map,
                 global_redundant_expert_num=layer.global_redundant_expert_num,
                 mc2_mask=layer.ascend_mc2_mask,
@@ -828,13 +828,16 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
         )[0]
 
 
+@register_scheme("W8A8_MXFP8", "ds_linear")
 @register_scheme(FP8_METHOD, "ds_linear")
 class AscendW8A8MXFP8DSDynamicLinearMethod(AscendW8A8MXFP8DynamicLinearMethod):
-    """Linear method for DS original W8A8 mxfp(blocksize: 128 * 128) quantization.
+    """DeepSeek V4 MXFP8 linear method for official FP8 and ModelSlim checkpoints.
 
-    Checkpoint block scales are expanded to the per-output, per-32 layout
-    consumed by ``npu_quant_matmul``. Both the original 128x128 export and
-    newer 32x32 DeepSeek V4.1 exports are supported.
+    Official FP8 checkpoints store one float block scale per ``weight_block_size``
+    tile. Those scales are expanded to the per-output, per-32 layout consumed by
+    ``npu_quant_matmul``. ModelSlim ``W8A8_MXFP8`` checkpoints already store uint8
+    per-group scales, so they keep the shared MXFP8 parameter layout. ``wo_a`` is
+    additionally stored as grouped ND for DSA.
     """
 
     model_dtype = None
@@ -848,15 +851,19 @@ class AscendW8A8MXFP8DSDynamicLinearMethod(AscendW8A8MXFP8DynamicLinearMethod):
     )
     supports_weight_switch = True
 
-    def __init__(self, weight_block_size):
+    def __init__(self, weight_block_size: list[int] | None = None):
         super().__init__()
-        self.block_size = weight_block_size[0]
-        hf_config = get_current_vllm_config().model_config.hf_config
-        self.o_lora_rank = hf_config.o_lora_rank
+        vllm_config = get_current_vllm_config()
+        quant_config = getattr(vllm_config, "quant_config", None)
+        self.quant_method = quant_config.get_name() if quant_config is not None else None
+        self.block_size = self.group_size if weight_block_size is None else weight_block_size[0]
+        self.o_lora_rank = vllm_config.model_config.hf_config.o_lora_rank
 
     def get_pergroup_param(
         self, input_size: int, output_size: int, params_dtype: torch.dtype, layer_type: str | None = None
     ) -> dict[str, Any]:
+        if self.quant_method == ASCEND_QUANTIZATION_METHOD:
+            return super().get_pergroup_param(input_size, output_size, params_dtype, layer_type)
         params_dict = {}
         params_dict["weight_scale"] = torch.empty(
             output_size // self.block_size, input_size // self.block_size, dtype=torch.float32
@@ -866,20 +873,23 @@ class AscendW8A8MXFP8DSDynamicLinearMethod(AscendW8A8MXFP8DynamicLinearMethod):
         return params_dict
 
     def process_weights_after_loading(self, layer):
-        if layer.weight_scale.data.dtype == torch.float8_e8m0fnu:
-            layer.weight_scale.data = layer.weight_scale.data.view(torch.uint8)
-        else:
-            layer.weight_scale.data = layer.weight_scale.data.view(torch.int32) >> 23 & 0xFF
-            layer.weight_scale.data = layer.weight_scale.data.to(torch.uint8)
         if self.block_size % self.group_size != 0:
             raise ValueError(
                 "MXFP8 weight block size must be divisible by the "
                 f"runtime group size, got block_size={self.block_size}, "
                 f"group_size={self.group_size}"
             )
-        input_repeat = self.block_size // self.group_size
-        layer.weight_scale.data = layer.weight_scale.data.repeat_interleave(input_repeat, dim=1)
-        layer.weight_scale.data = layer.weight_scale.data.repeat_interleave(self.block_size, dim=0)
+        if self.quant_method != ASCEND_QUANTIZATION_METHOD:
+            if layer.weight_scale.data.dtype == torch.float8_e8m0fnu:
+                layer.weight_scale.data = layer.weight_scale.data.view(torch.uint8)
+            else:
+                layer.weight_scale.data = layer.weight_scale.data.view(torch.int32) >> 23 & 0xFF
+                layer.weight_scale.data = layer.weight_scale.data.to(torch.uint8)
+
+            input_repeat = self.block_size // self.group_size
+            layer.weight_scale.data = layer.weight_scale.data.repeat_interleave(input_repeat, dim=1)
+            layer.weight_scale.data = layer.weight_scale.data.repeat_interleave(self.block_size, dim=0)
+
         n_dim, k_dim = layer.weight_scale.data.shape
         layer.weight_scale.data = layer.weight_scale.data.reshape(n_dim, k_dim // 2, 2)
         layer.weight.data = layer.weight.data.transpose(0, 1)

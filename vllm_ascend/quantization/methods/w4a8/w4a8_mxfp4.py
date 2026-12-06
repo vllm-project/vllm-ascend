@@ -179,6 +179,17 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         self.group_size = vllm_config.quant_config.quant_description.get("group_size", 32)
         self.use_expert_weight_list = vllm_config.parallel_config.enable_eplb is True
 
+    def validate_weight_shapes(self, layer: torch.nn.Module, intermediate_size_per_partition: int) -> None:
+        # With 32-channel MXFP groups, routed GMM2 requires a reduction width
+        # divisible by 64. Both SILU and SiTU feed this down projection.
+        if self.group_size == 32 and intermediate_size_per_partition % 64:
+            raise ValueError(
+                "W4A8-MXFP4 routed expert kernels require the per-rank intermediate size "
+                f"to be divisible by 64 for group size 32, but got {intermediate_size_per_partition}. "
+                "Use expert parallelism (--enable-expert-parallel) or choose a tensor parallel size "
+                "that leaves an aligned routed expert shard."
+            )
+
     @staticmethod
     def get_weight(
         num_experts: int, intermediate_size_per_partition: int, hidden_sizes: int, params_dtype: torch.dtype
@@ -222,7 +233,6 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
                 topk_ids=topk_ids,
                 layer=layer,
                 quant_type=self.quant_type,
-                dynamic_eplb=self.use_expert_weight_list,
                 expert_map=layer.ascend_expert_map,
                 global_redundant_expert_num=layer.global_redundant_expert_num,
                 mc2_mask=layer.ascend_mc2_mask,

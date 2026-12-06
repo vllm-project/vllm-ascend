@@ -18,23 +18,18 @@ import torch
 import zmq
 from vllm.config import KVTransferConfig
 from vllm.utils.network_utils import make_zmq_path
-
-# vLLM #61183 moved these KV-cache planning helpers to `kv_cache_planning` on main.
-from vllm.v1.core.kv_cache_planning import (
-    get_kv_cache_config_from_groups,
-    is_kv_cache_spec_uniform,
-)
-from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
-    KVCacheGroupSpec,
-    MambaSpec,
-    MLAAttentionSpec,
-    UniformTypeKVCacheSpecs,
-)
+from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
+from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec
 from vllm.v1.request import RequestStatus
 from zmq.constants import ROUTER
 from zmq.sugar.socket import Socket
 
+from vllm_ascend.core.kv_cache_compat import (
+    FullAttentionSpec,
+    KVCacheGroupSpec,
+    UniformTypeKVCacheSpecs,
+    is_kv_cache_spec_uniform,
+)
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector import (
     MAX_REQUESTS_PER_PEER_HANDLER,
@@ -283,7 +278,7 @@ class TestKVCacheSendingThread(unittest.TestCase):
         )
         sock = MagicMock(spec=Socket)
         encoder = msgspec.msgpack.Encoder()
-        decoder = msgspec.msgpack.Decoder(type=MooncakeAgentMetadata)
+        decoder: msgspec.msgpack.Decoder[MooncakeAgentMetadata] = msgspec.msgpack.Decoder(type=MooncakeAgentMetadata)
         req_id = "request_42"
         thread.task_tracker.add_req_to_process(req_id)
         sock.recv_multipart.side_effect = [
@@ -2990,6 +2985,7 @@ class TestMooncakeConnectorScheduler(unittest.TestCase):
 
     def test_get_transfer_block_ids_keeps_non_aligned_state_group(self):
         self.scheduler.vllm_config.cache_config.mamba_cache_mode = "none"
+        self.scheduler.vllm_config.cache_config.enable_prefix_caching = False
         self.scheduler.group_transfer_info = [
             GroupTransferInfo(
                 tokens_per_block=16,
@@ -3520,7 +3516,7 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
                     patch.object(module.torch.npu, "current_device", return_value=5),
                 ):
                     worker = MooncakeConnectorWorker(self.vllm_config, self.engine_id, MockKVCacheConfig())
-                backend.assert_called_once_with("127.0.0.1", device_name="5" if local_pp > 1 else None)
+                backend.assert_called_once_with("127.0.0.1", device_name="5")
                 self.assertEqual((worker._prefill_tp_size, worker._decode_tp_size), (prefill_tp, decode_tp))
                 self.assertEqual(worker.handshake_port, 5000)
 
@@ -3676,11 +3672,10 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
         self.assertEqual(lengths, [4 * alignment, alignment])
 
     def test_device_id_selection_with_physical_devices(self):
-        # V1 delegates non-PP device selection to the backend. With PP it
-        # explicitly passes the current device, not the TP rank or a stale
-        # hard-coded physical index. The backend boundary is the contract.
+        # Ascend ADXL needs explicit current-device binding with or without
+        # PP. The device is neither the TP rank nor a hard-coded index.
         module = sys.modules[MooncakeConnectorWorker.__module__]
-        for pp_size, expected_device in ((1, None), (2, "5")):
+        for pp_size in (1, 2):
             with self.subTest(pp_size=pp_size):
                 self.vllm_config.parallel_config.pipeline_parallel_size = pp_size
                 with (
@@ -3690,11 +3685,8 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
                     patch.object(module.torch.npu, "current_device", return_value=5) as current_device,
                 ):
                     worker = MooncakeConnectorWorker(self.vllm_config, self.engine_id, MockKVCacheConfig())
-                get_te.assert_called_once_with("127.0.0.1", device_name=expected_device)
-                if pp_size == 1:
-                    current_device.assert_not_called()
-                else:
-                    current_device.assert_called_once_with()
+                get_te.assert_called_once_with("127.0.0.1", device_name="5")
+                current_device.assert_called_once_with()
                 self.assertIs(worker.engine, self.mock_transfer_engine)
                 self.assertEqual(worker.te_rpc_port, 9090)
 
