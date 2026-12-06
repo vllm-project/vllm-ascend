@@ -180,6 +180,13 @@ class KimiOProjMMReduceScatterOp(CustomRowParallelOp):
     MAX_COMM_BYTES = 16 * 256 * 1024 * 1024
 
     @staticmethod
+    def run_bf16(input_parallel: torch.Tensor, weight: torch.Tensor, hcom: str, world_size: int) -> torch.Tensor:
+        output, _ = torch_npu.npu_quant_mm_reduce_scatter(
+            input_parallel, weight.t(), hcom, world_size, reduce_op="sum", comm_mode="ai_cpu"
+        )
+        return output
+
+    @staticmethod
     def unsupported_reason(layer) -> str | None:
         if layer.custom_op is not None:
             return "Kimi O-projection MM ReduceScatter requires the original TP group."
@@ -226,15 +233,7 @@ class KimiOProjMMReduceScatterOp(CustomRowParallelOp):
             input_parallel = torch.nn.functional.pad(input_parallel, (0, 0, 0, sp_pad))
         # The V2 interface supports BF16 inference without quantization scales.
         # Keep TP communication on AI CPU, independently of the MoE EP engine.
-        output, _ = torch_npu.npu_quant_mm_reduce_scatter(
-            input_parallel,
-            self.layer.weight.t(),
-            self.hcom,
-            self.world_size,
-            reduce_op="sum",
-            comm_mode="ai_cpu",
-        )
-        return output, None
+        return self.run_bf16(input_parallel, weight, self.hcom, self.world_size), None
 
     def apply_into(self, input_: torch.Tensor, output: torch.Tensor) -> torch.Tensor:
         """Write the ordinary decode projection directly into its TP shard."""
@@ -263,19 +262,23 @@ class KimiOProjMMReduceScatterOp(CustomRowParallelOp):
                 or getattr(attn_metadata, "num_decodes", 0) != 0
             ):
                 return False
+        return self.supports_bf16_shape(input_parallel, weight, self.world_size)
+
+    @classmethod
+    def supports_bf16_shape(cls, input_parallel: torch.Tensor, weight: torch.Tensor, world_size: int) -> bool:
         if input_parallel.ndim != 2 or weight.ndim != 2:
             return False
         if input_parallel.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16:
             return False
-        if not self.MIN_K <= input_parallel.shape[1] < self.MAX_K or input_parallel.shape[1] != weight.shape[1]:
+        if not cls.MIN_K <= input_parallel.shape[1] < cls.MAX_K or input_parallel.shape[1] != weight.shape[1]:
             return False
         if not (weight.is_contiguous() or weight.t().is_contiguous()):
             return False
         num_tokens, _ = input_parallel.shape
         if num_tokens == 0 or weight.shape[0] == 0:
             return False
-        padded_tokens = num_tokens + (-num_tokens) % self.world_size
-        return padded_tokens * weight.shape[0] * weight.element_size() < self.MAX_COMM_BYTES
+        padded_tokens = num_tokens + (-num_tokens) % world_size
+        return padded_tokens * weight.shape[0] * weight.element_size() < cls.MAX_COMM_BYTES
 
 
 class SharedExpertColumnParallelOp(CustomColumnParallelOp):
