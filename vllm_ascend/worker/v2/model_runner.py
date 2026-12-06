@@ -40,6 +40,7 @@ from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import async_tensor_h2d as async_copy_to_gpu
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+from vllm.v1.outputs import AsyncModelRunnerOutput, KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.worker.dp_utils import skip_dp_coordination
 from vllm.v1.worker.gpu import model_runner as vllm_model_runner
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
@@ -167,6 +168,22 @@ if TYPE_CHECKING:
     from vllm.v1.worker.utils import AttentionGroup
 
 
+class _CacheOnlyPrefillOutput(AsyncModelRunnerOutput):
+    """Delay the host result until the P rank's KV writes are visible."""
+
+    def __init__(self, output: ModelRunnerOutput, device: torch.device):
+        self._output = output
+        self._kv_ready = torch.npu.Event(blocking=True)
+        self._kv_ready.record(torch.npu.current_stream(device))
+
+    def get_output(self) -> ModelRunnerOutput:
+        self._kv_ready.synchronize()
+        return self._output
+
+    def get_kv_connector_output(self) -> KVConnectorOutput | None:
+        return self._output.kv_connector_output
+
+
 class NPUModelRunner(GPUModelRunner):
     """Model runner for Ascend NPUs."""
 
@@ -188,6 +205,8 @@ class NPUModelRunner(GPUModelRunner):
         # Ascend-specific configurations
         self.ascend_config = get_ascend_config()
         model_config = getattr(vllm_config, "model_config", None)
+        # vLLM Core supplies this signal only for a dedicated cache-only producer.
+        self._encoder_only_prefill = getattr(vllm_config, "is_dsv41_encoder_only_prefill", False) is True
         self._is_diffusion_gemma = getattr(model_config, "architecture", None) == "DiffusionGemmaForBlockDiffusion"
         if self._is_diffusion_gemma:
             if vllm_config.parallel_config.prefill_context_parallel_size > 1:
@@ -213,10 +232,24 @@ class NPUModelRunner(GPUModelRunner):
         # capacity while setting up MC2 communication.
         set_potential_max_tokens(vllm_config)
         parallel_config = vllm_config.parallel_config
+        if self._encoder_only_prefill and (
+            getattr(model_config, "architecture", None) != "DeepseekV41ForCausalLM"
+            or not model_config.enforce_eager
+            or vllm_config.speculative_config is not None
+            or vllm_config.scheduler_config.async_scheduling
+            or parallel_config.use_ubatching
+            or self.ascend_config.finegrained_tp_config.lmhead_tensor_parallel_size > 1
+        ):
+            raise ValueError(
+                "Encoder-only prefill requires eager V4.1 Flash with synchronous scheduling, "
+                "no speculator, no microbatching, and no fine-grained LM-head TP."
+            )
 
         spec_pp_support = resolve_spec_pp_support(vllm_config)
         with torch_cuda_wrapper():
             super().__init__(vllm_config, device)
+            if self._encoder_only_prefill and self.check_ep_fault:
+                raise ValueError("Encoder-only prefill does not support fault-tolerant EP.")
             offload_config = vllm_config.offload_config
             # FIXME: Enable NZ weight prefetch in graph mode once ND-to-NZ copies
             # support ACL Graph capture. These copies can currently invoke ACLop,
@@ -429,8 +462,10 @@ class NPUModelRunner(GPUModelRunner):
 
     @runtime_guard_sample_tokens
     def sample_tokens(self, grammar_output):
+        cache_only = getattr(self, "_encoder_only_prefill", False)
+        lmhead_tp = not cache_only and lmhead_tp_enable()
         if (
-            lmhead_tp_enable()
+            lmhead_tp
             and self.prompt_logprobs_worker is not None
             and (
                 self.prompt_logprobs_worker.uses_prompt_logprobs.any()
@@ -446,8 +481,8 @@ class NPUModelRunner(GPUModelRunner):
             )
 
         state = self.execute_model_state
-        self._lmhead_pad_size = self._get_lmhead_pad_size(state) if state is not None and lmhead_tp_enable() else None
-        output = super().sample_tokens(grammar_output)
+        self._lmhead_pad_size = self._get_lmhead_pad_size(state) if state is not None and lmhead_tp else None
+        output = self._finish_cache_only_prefill() if cache_only else super().sample_tokens(grammar_output)
         d2h_record_source_ready(self)
         self._lmhead_pad_size = None
         # Close the per-step msprobe dump cycle on the normal last-PP-rank
@@ -456,6 +491,25 @@ class NPUModelRunner(GPUModelRunner):
         if isinstance(mirror := getattr(self, "kv_connector", None), HostMirrorConnector):
             mirror.join_pending()
         return output
+
+    @step_eplb_after()
+    def _finish_cache_only_prefill(self) -> _CacheOnlyPrefillOutput | None:
+        state = self.execute_model_state
+        if state is None:
+            return None
+        self.execute_model_state = None
+
+        input_batch = state.input_batch
+        self.postprocess_num_computed_tokens(input_batch)
+        self.model_state.postprocess_state(input_batch.idx_mapping, 0)
+        output = ModelRunnerOutput(
+            req_ids=input_batch.req_ids,
+            sampled_token_ids=[[] for _ in input_batch.req_ids],
+            kv_connector_output=self.kv_connector.post_forward(state.finished_req_ids),
+            ec_connector_output=state.ec_connector_output,
+            cudagraph_stats=state.cudagraph_stats,
+        )
+        return _CacheOnlyPrefillOutput(output, self.device)
 
     def pool(self):
         output = super().pool()
@@ -558,6 +612,10 @@ class NPUModelRunner(GPUModelRunner):
         kv_cache_config: KVCacheConfig,
         kv_cache_allocation_context: AbstractContextManager | None = None,
     ) -> None:
+        if getattr(self, "_encoder_only_prefill", False):
+            transfer_group = get_kv_transfer_group() if has_kv_transfer_group() else None
+            if not getattr(transfer_group, "supports_dsv41_encoder_only_prefill", False):
+                raise ValueError("Encoder-only prefill requires a KV connector with zero-output completion support.")
         # Match V1's physical buffer plan without mutating the scheduler's
         # logical cache configuration. Allocation must honor zero-stride aliases.
         kv_cache_config = deepcopy(kv_cache_config)
@@ -891,9 +949,15 @@ class NPUModelRunner(GPUModelRunner):
         dp_coordination_context = skip_dp_coordination() if skip_dp_metadata_sync else nullcontext()
         profile_kwargs = {"randomize_inputs": randomize_inputs}
         forward_failed = True
+        cache_only = getattr(self, "_encoder_only_prefill", False)
         with dp_coordination_context:
             d2h_retire(self, getattr(scheduler_output, "preempted_req_ids", None))
             try:
+                if cache_only:
+                    # Idle DP ranks join the live P ranks' MoE collectives.
+                    # Keep full forwards for isolated memory profiling and
+                    # dummy runs without attention metadata.
+                    self.model_state.encoder_only_prefill = not (dummy_run and (is_profile or skip_attn_for_dummy_run))
                 output = super().execute_model(
                     scheduler_output,
                     intermediate_tensors=intermediate_tensors,
@@ -906,6 +970,8 @@ class NPUModelRunner(GPUModelRunner):
                 )
                 forward_failed = False
             finally:
+                if cache_only:
+                    self.model_state.encoder_only_prefill = False
                 finish_execution = getattr(self.model_state, "finish_execution", None)
                 if finish_execution is not None:
                     finish_execution(failed=forward_failed)

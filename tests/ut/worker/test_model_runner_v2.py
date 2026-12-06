@@ -19,6 +19,7 @@ from vllm.model_executor.offloader.base import NoopOffloader, get_offloader, set
 from vllm.model_executor.offloader.base import create_offloader as create_vllm_offloader
 from vllm.sequence import IntermediateTensors
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.outputs import ECConnectorOutput, KVConnectorOutput
 from vllm.v1.worker.gpu import model_runner as vllm_model_runner
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.model_runner import BatchReqState, ExecuteModelState, GPUModelRunner
@@ -38,6 +39,7 @@ from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAImpl
 from vllm_ascend.model_executor.offloader import AscendPrefetchOffloader
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+from vllm_ascend.worker.v2.model_states.default import AscendModelState
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.spec_decode import pcp_utils as draft_pcp_utils
 from vllm_ascend.worker.v2.spec_decode.dflash import speculator as ascend_dflash
@@ -834,6 +836,114 @@ def test_sample_tokens_closes_dump_cycle_on_last_rank():
 
     assert result == "out"
     debugger.step.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    ("dummy_run", "skip_attn", "is_profile", "expect_encoder_only"),
+    [(False, False, False, True), (True, False, False, True), (True, True, False, False), (True, False, True, False)],
+    ids=["live", "idle-dp-rank", "no-attention", "memory-profile"],
+)
+def test_cache_only_runner_sets_model_input_for_live_and_idle_dp(
+    dummy_run, skip_attn, is_profile, expect_encoder_only, stub_dp_skip_gate
+):
+    runner = _make_dump_runner(Mock(spec=["start", "step"]))
+    runner._encoder_only_prefill = True
+    model_state = AscendModelState.__new__(AscendModelState)
+    model_state.rope_state = None
+    model_state.prepare_engram_inputs = Mock(return_value={})
+    model_state.finish_execution = Mock()
+    runner.model_state = model_state
+    scheduler_output = SimpleNamespace(total_num_scheduled_tokens=4, num_scheduled_tokens={"req": 4})
+
+    def execute_model(*args, **kwargs):
+        inputs = model_state.prepare_inputs(None, None)
+        assert inputs == ({"encoder_only_prefill": True} if expect_encoder_only else {})
+
+    with patch.object(GPUModelRunner, "execute_model", side_effect=execute_model):
+        runner.execute_model(
+            scheduler_output, dummy_run=dummy_run, skip_attn_for_dummy_run=skip_attn, is_profile=is_profile
+        )
+
+    assert model_state.prepare_inputs(None, None) == {}
+    model_state.finish_execution.assert_called_once_with(failed=False)
+
+
+def test_cache_only_runner_clears_model_flag_after_failed_forward(stub_dp_skip_gate):
+    runner = _make_dump_runner(Mock(spec=["start", "step"]))
+    runner._encoder_only_prefill = True
+    scheduler_output = SimpleNamespace(total_num_scheduled_tokens=1, num_scheduled_tokens={"req": 1})
+
+    with (
+        patch.object(GPUModelRunner, "execute_model", side_effect=RuntimeError("forward failed")),
+        pytest.raises(RuntimeError, match="forward failed"),
+    ):
+        runner.execute_model(scheduler_output)
+
+    assert runner.model_state.encoder_only_prefill is False
+    runner.model_state.finish_execution.assert_called_once_with(failed=True)
+
+
+def test_cache_only_runner_updates_chunks_and_waits_for_kv_writes(monkeypatch):
+    runner = _make_runner()
+    runner._encoder_only_prefill = True
+    runner.device = torch.device("cpu")
+    runner.eplb = Mock()
+    runner._finalize_dump_data = Mock()
+    runner.sync_spec_pp_cpu_counts = False
+    computed = torch.tensor([0, 0])
+    runner.req_states = SimpleNamespace(num_computed_tokens=SimpleNamespace(gpu=computed))
+    event, stream = Mock(), Mock()
+    monkeypatch.setattr(torch.npu, "Event", Mock(return_value=event))
+    monkeypatch.setattr(torch.npu, "current_stream", Mock(return_value=stream))
+
+    def advance_computed(idx, counts, offsets):
+        counts[idx] += torch.diff(offsets)
+
+    monkeypatch.setattr(vllm_model_runner, "post_update_num_computed_tokens", advance_computed)
+    kv_output = KVConnectorOutput(finished_sending={"old"})
+    ec_output = ECConnectorOutput()
+    runner.kv_connector = Mock()
+    runner.kv_connector.post_forward.return_value = kv_output
+
+    with patch.object(GPUModelRunner, "sample_tokens") as sample:
+        for offsets, expected in [([0, 64, 128], [64, 64]), ([0, 8, 12], [72, 68])]:
+            event.reset_mock()
+            batch = SimpleNamespace(
+                req_ids=["a", "b"], idx_mapping=torch.arange(2), query_start_loc=torch.tensor(offsets)
+            )
+            runner.execute_model_state = SimpleNamespace(
+                input_batch=batch, finished_req_ids={"old"}, ec_connector_output=ec_output, cudagraph_stats=None
+            )
+            result = runner.sample_tokens(None)
+
+            assert runner.execute_model_state is None
+            assert computed.tolist() == expected
+            event.record.assert_called_once_with(stream)
+            event.synchronize.assert_not_called()
+            assert result.get_kv_connector_output() is kv_output
+            output = result.get_output()
+            event.synchronize.assert_called_once_with()
+            assert output.req_ids == ["a", "b"]
+            assert output.sampled_token_ids == [[], []]
+            assert output.ec_connector_output is ec_output
+
+        sample.assert_not_called()
+
+    assert runner.model_state.postprocess_state.call_count == 2
+    assert runner.kv_connector.post_forward.call_args_list == [(({"old"},), {})] * 2
+    assert runner.eplb.step.call_count == 2
+    assert runner._finalize_dump_data.call_count == 2
+
+
+def test_cache_only_runner_rejects_legacy_kv_connector(monkeypatch):
+    runner = _make_runner()
+    runner._encoder_only_prefill = True
+    module = "vllm_ascend.worker.v2.model_runner"
+    monkeypatch.setattr(f"{module}.has_kv_transfer_group", lambda: True)
+    monkeypatch.setattr(f"{module}.get_kv_transfer_group", lambda: SimpleNamespace())
+
+    with pytest.raises(ValueError, match="zero-output completion support"):
+        runner.initialize_kv_cache(runner.kv_cache_config)
 
 
 @pytest.mark.parametrize("load_dummy_weights", [False, True])
