@@ -10,6 +10,7 @@ import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.worker.dp_utils import skip_dp_coordination
 from vllm.v1.worker.gpu import model_runner as upstream
 
 from vllm_ascend.patch.worker import patch_model_runner  # noqa: F401
@@ -189,6 +190,48 @@ def test_dispatch_preserves_sharded_pcp_request_count():
 
     assert parent.call_args.args[:4] == (manager, 3, 6, 2)
     pad.assert_not_called()
+
+
+def test_dispatch_clears_allow_skip_drafts_under_skip_dp_coordination():
+    config = SimpleNamespace(
+        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL),
+        parallel_config=SimpleNamespace(
+            pcp_shard_decode_requests=False,
+            prefill_context_parallel_size=1,
+        ),
+    )
+    manager = SimpleNamespace(vllm_config=config)
+
+    with patch.object(patch_model_runner, "_dispatch_cg_and_sync_dp", return_value=("desc", None)) as parent:
+        patch_model_runner.dispatch_cg_and_sync_dp(manager, 2, 4, None, 2, 0, allow_skip_drafts=True)
+        assert parent.call_args.kwargs["allow_skip_drafts"] is True
+
+        with skip_dp_coordination():
+            patch_model_runner.dispatch_cg_and_sync_dp(manager, 2, 4, None, 2, 0, allow_skip_drafts=True)
+            assert parent.call_args.kwargs["allow_skip_drafts"] is False
+
+            patch_model_runner.dispatch_cg_and_sync_dp(
+                manager, 2, 4, None, 2, 0, None, False, 0, None, False, False, True
+            )
+            assert parent.call_args.args[12] is False
+
+
+def test_dispatch_real_dp_sync_clears_skip_drafts_under_skip_dp_coordination():
+    with skip_dp_coordination():
+        batch_desc, dp_sync_state = patch_model_runner.dispatch_cg_and_sync_dp(
+            None,
+            1,
+            4,
+            None,
+            2,
+            0,
+            need_eager=True,
+            allow_skip_drafts=True,
+        )
+
+    assert batch_desc.num_tokens == 4
+    assert dp_sync_state is not None
+    assert dp_sync_state.skip_drafts is False
 
 
 @pytest.mark.parametrize("is_profiling", [False, True])
