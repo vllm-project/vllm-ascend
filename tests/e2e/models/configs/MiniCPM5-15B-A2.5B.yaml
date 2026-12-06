@@ -1,0 +1,33 @@
+# WIP / DRAFT — NOT YET RUNNABLE ON ASCEND.
+# Blocked on:
+#   1) vllm-ascend pinned vLLM including upstream #69127 (merge 77b42a2), which
+#      provides MiniCPM5MoEConfig and the "MiniCPM5MoEForCausalLM" registry entry.
+#   2) the Ascend implementation in vllm_ascend/models/minicpm5_moe/.
+# Do NOT add this file to accuracy.txt or the nightly groups until it passes.
+model_name: "openbmb/MiniCPM5-15B-A2.5B"
+model_type: "vllm"
+hardware: "Atlas A2 Series"
+
+serve:
+  # Only 2 KV heads -> keep TP=1; prefer DP + EP for scaling.
+  tensor_parallel_size: 1
+  dtype: "bfloat16"
+  max_model_len: 4096
+  gpu_memory_utilization: 0.85
+  trust_remote_code: false
+  enable_expert_parallel: true
+
+# Accuracy thresholds are placeholders and MUST be filled from a real run before
+# this config is enabled. GSM8K 5-shot, standard prompt (no chat template).
+tasks:
+- name: "gsm8k"
+  metrics:
+  - name: "exact_match,strict-match"
+    value: 0.0
+  - name: "exact_match,flexible-extract"
+    value: 0.0
+
+num_fewshot: 5
+apply_chat_template: false
+fewshot_as_multiturn: false
+batch_size: 8
