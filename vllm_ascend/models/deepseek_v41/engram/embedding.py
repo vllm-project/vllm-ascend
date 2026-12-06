@@ -203,6 +203,17 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
                 set_weight_attrs(
                     param, {"weight_loader": self._weight_loader, "engram_vocab_start": self.vocab_start_idx}
                 )
+            if cpu_offload:
+                # Keep the host table out of the layerwise reload: the reload would
+                # capture the rows to the meta device and materialize them on the
+                # device again (22.89 GiB per rank at the released sizes). vLLM
+                # v0.34.0 has no reload opt-out at all, and newer pins only honour
+                # the module marker when the marked module is the reload unit, so
+                # `patch/worker/patch_engram_reload_skip.py` reads it from the
+                # parameter instead.
+                for offload_param in (self.weight, self.weight_scale_inv):
+                    if offload_param is not None:
+                        set_weight_attrs(offload_param, {"_skip_layerwise_reload": True})
             if remote_reader is None:
                 scale_one = 127 if self.scale_dtype == torch.uint8 else 1.0
                 is_shared_follower = self._shared_group is not None and self._shared_group.rank_in_group != 0
