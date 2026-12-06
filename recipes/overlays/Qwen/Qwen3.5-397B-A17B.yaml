@@ -2,6 +2,7 @@
 # Extracted with vllm-project/recipes@b08ad73889f9e33319d8ac9c887dec6a0975c55d.
 variants:
   ascend_w8a8_mtp:
+    hub: modelscope
     model_id: Eco-Tech/Qwen3.5-397B-A17B-w8a8-mtp
     precision: int8
     label: W8A8 (Ascend)
@@ -43,7 +44,6 @@ variants:
       - '--compilation-config'
       - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
     extra_env:
-      VLLM_USE_MODELSCOPE: 'True'
       HCCL_OP_EXPANSION_MODE: AIV
     hardware_overrides:
       ascend_950dt:
@@ -93,6 +93,7 @@ variants:
           HCCL_BUFFSIZE: '1024'
           VLLM_USE_V2_MODEL_RUNNER: '0'
   ascend_w4a8_mtp:
+    hub: modelscope
     model_id: Eco-Tech/Qwen3.5-397B-A17B-w4a8-mtp
     precision: int4
     label: W4A8-MTP (Ascend A2 PD)
@@ -153,6 +154,7 @@ variants:
         install:
           pip: false
   ascend_w4a4_mxfp4:
+    hub: modelscope
     model_id: Eco-Tech/Qwen3.5-397B-A17B-w4a4-mxfp4
     precision: mxfp4
     label: W4A4 (Ascend)
@@ -187,7 +189,6 @@ variants:
       - '--additional-config'
       - '{"enable_cpu_binding":true}'
     extra_env:
-      VLLM_USE_MODELSCOPE: 'True'
       PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
       HCCL_OP_EXPANSION_MODE: AIV
       HCCL_BUFFSIZE: '400'
@@ -418,7 +419,6 @@ guide_sections:
     ```
 
     Send client requests to the proxy (`http://<PREFILL_NODE_1>:8000`), never to
-    either pool directly. The checkpoint is pulled from Hugging Face, so
-    `VLLM_USE_MODELSCOPE` is left off; stage the weights under `~/.cache/huggingface`
-    if you pull inside the container.
+    either pool directly. The generated worker commands pull the checkpoint
+    from ModelScope and mount `~/.cache/modelscope` into the container.
 
