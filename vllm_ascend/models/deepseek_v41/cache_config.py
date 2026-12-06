@@ -19,11 +19,7 @@ from vllm_ascend.core.kv_cache_compat import (
     KVCacheGroupSpec,
     UniformTypeKVCacheSpecs,
 )
-from vllm_ascend.core.kv_cache_interface import (
-    AscendMLAAttentionSpec,
-    AscendSlidingWindowMLASpec,
-    declared_kwarg,
-)
+from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSlidingWindowMLASpec
 from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
     get_current_hardware_profile,
@@ -65,7 +61,7 @@ def make_swa_cache_spec(*, block_size, window_size, head_size, dtype, cache_dtyp
         cache_dtype_str=cache_dtype,
         model_version="deepseek_v41",
         alignment=None,
-        **declared_kwarg(AscendSlidingWindowMLASpec, "bounded_replay", bounded_replay),
+        bounded_replay=bounded_replay,
     )
 
 
