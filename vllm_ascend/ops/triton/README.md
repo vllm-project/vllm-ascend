@@ -166,6 +166,8 @@ configuration rather than the runner input or sampling interface.
 | [sfa_indexer_store.py](sfa_indexer_store.py) | Indexer cache publication; see [operator documentation](docs/sfa_indexer_store.md). |
 | [sparse_index_remap.py](sparse_index_remap.py) | Model/attention primitive or shared utility |
 | [spec_decode/dspark_swa_indices.py](spec_decode/dspark_swa_indices.py) | Model attention indices |
+| [spec_decode/tree_attn_merge.py](spec_decode/tree_attn_merge.py) | Split-KV draft-tree local attention and LSE merge. [Operator documentation](docs/tree_attn_merge.md) |
+| [spec_decode/tree_kv_commit.py](spec_decode/tree_kv_commit.py) | Single-launch multi-layer paged KV commit for draft trees. [Operator documentation](docs/tree_kv_commit.md) |
 | [step5/fused_add_rms_norm.py](step5/fused_add_rms_norm.py) | Fused optional FP32 residual add, RMSNorm, and BF16 output cast. [Operator documentation](docs/fused_add_rms_norm_cast.md) |
 | [step5/fused_qknorm_rope.py](step5/fused_qknorm_rope.py) | Step5 fused QK RMSNorm + NeoX RoPE with V passthrough. [Operator documentation](docs/step5_fused_qknorm_rope.md) |
 | [step5/gated_scale.py](step5/gated_scale.py) | Step5 head-wise attention gate: sigmoid + broadcast multiply fused on the caller's offset-0 gate base. [Operator documentation](docs/step5_gated_scale.md) |
