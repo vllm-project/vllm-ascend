@@ -25,8 +25,8 @@ from typing import Any, Final
 
 import torch
 from vllm.config import VllmConfig
-from vllm.v1.kv_cache_interface import FullAttentionSpec
 
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.device.hardware_profile import HardwareCapability, WeightFormat, get_current_hardware_profile
 
 INT8_C8_SCALE_BYTES: Final = 4
@@ -57,6 +57,9 @@ class QSAIndexerFormat(str, Enum):
 class QSAMXFP8Spec(FullAttentionSpec):
     """QSA FP8 E4M3 payload with separately budgeted contiguous E8M0 scales (A5)."""
 
+    # The layerwise allocator exposes one window and cannot address the separate scale banks.
+    supports_layerwise_reuse = False
+
 
 @dataclass(frozen=True, kw_only=True)
 class QSAInt8C8Spec(FullAttentionSpec):
@@ -69,6 +72,10 @@ class QSAInt8C8Spec(FullAttentionSpec):
         object.__setattr__(self, "num_head_slots", 2)
         object.__setattr__(self, "state_content_bytes", self.num_kv_heads * self.storage_head_size)
 
+    def validate_head_major_scale_page(self, cache: torch.Tensor) -> None:
+        if cache.dtype != torch.float32 or cache.shape[1:] != (self.num_kv_heads, 128):
+            raise ValueError("QSA INT8 K scales require FP32 pages shaped [kv_heads, 128].")
+
     @property
     def storage_head_size(self) -> int:
         return self.head_size + INT8_C8_SCALE_BYTES
@@ -76,6 +83,17 @@ class QSAInt8C8Spec(FullAttentionSpec):
 
 # Alias retained for Mooncake P/D transfer and unit-test compatibility.
 QSAC8Spec = QSAInt8C8Spec
+
+
+def layer_kv_format(layer: Any, fallback_dtype: str = "auto") -> QSAKVCacheFormat:
+    fmt = getattr(layer, "qsa_kv_format", None)
+    if isinstance(fmt, QSAKVCacheFormat):
+        return fmt
+    if getattr(layer, "kv_cache_dtype", fallback_dtype) == "mxfp8":
+        return QSAKVCacheFormat.MXFP8_C8
+    if getattr(layer, "c8_enabled", False):
+        return QSAKVCacheFormat.INT8_C8
+    return QSAKVCacheFormat.BF16
 
 
 def resolve_qsa_kv_cache_format(
@@ -121,6 +139,9 @@ def uses_qsa_int8_c8_quantization(quant_config: Any, prefix: str, *, indexer: bo
         return False
     mode = description[key]
     expected = INT8_C8_INDEXER_QUANT_TYPE if indexer else INT8_C8_QSA_QUANT_TYPE
+    # A skipped MXFP8 layer still carries its checkpoint recipe but runs in BF16.
+    if mode == (FP8_INDEXER_QUANT_TYPE if indexer else "QK_MXFP8_DYNAMIC_V_MXFP8_PER_CHANNEL"):
+        return False
     if mode != expected:
         raise ValueError(f"Unsupported QSA FA3 mode {mode!r} for {prefix}; expected {expected}")
     return True
@@ -131,6 +152,10 @@ def validate_qsa_format_hardware_support(
     indexer_format: QSAIndexerFormat,
 ) -> None:
     """Validate format compatibility against HardwareProfile capabilities."""
+    if kv_format is QSAKVCacheFormat.INT8_C8 or indexer_format is QSAIndexerFormat.INT8_DYNAMIC:
+        raise NotImplementedError("Qwen4 A2/A3 INT8 C8 cache-store and attention kernels are not implemented.")
+    if kv_format is QSAKVCacheFormat.BF16 and indexer_format is QSAIndexerFormat.BF16:
+        return
     profile = get_current_hardware_profile()
     if kv_format is QSAKVCacheFormat.MXFP8_C8:
         # Note: CPU unit tests run under mocked profiles; enforce strict MXFP8
@@ -227,6 +252,7 @@ __all__ = [
     "QSAMXFP8Spec",
     "QSAStaticInt8VParameters",
     "qsa_int8_c8_indexer_cache_views",
+    "layer_kv_format",
     "resolve_qsa_indexer_format",
     "resolve_qsa_kv_cache_format",
     "uses_qsa_int8_c8_quantization",
