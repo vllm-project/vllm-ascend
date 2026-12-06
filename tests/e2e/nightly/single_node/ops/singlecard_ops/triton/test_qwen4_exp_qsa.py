@@ -8,6 +8,7 @@ from vllm.triton_utils import HAS_TRITON
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.models.qwen4_exp.gbsa import qsa_gbsa_attention
+from vllm_ascend.models.qwen4_exp.qsa import AscendQSAImpl
 from vllm_ascend.ops.triton.qwen4_exp.gbsa_input_preparation import prepare_qsa_gbsa_inputs
 from vllm_ascend.ops.triton.qwen4_exp.qsa import pack_qsa_group_indices_npu
 
@@ -118,15 +119,15 @@ def _gbsa_reference(
         keys = key_cache[pages, offsets].float().repeat_interleave(2, dim=1)
         values = value_cache[pages, offsets].float().repeat_interleave(2, dim=1)
         scores = torch.einsum("hd,shd->hs", query[row].float(), keys)
-        probabilities = (scores / math.sqrt(GBSA_HEAD_DIM)).softmax(-1)
+        probabilities = (scores / math.sqrt(query.shape[-1])).softmax(-1)
         rows.append(torch.einsum("hs,shd->hd", probabilities, values))
     return torch.stack(rows)
 
 
-def _make_gbsa_case(seq_lens_values: tuple[int, int] = (9, 11)) -> GbsaCase:
+def _make_gbsa_case(seq_lens_values: tuple[int, int] = (9, 11), head_dim: int = GBSA_HEAD_DIM) -> GbsaCase:
     torch.manual_seed(20261009)
-    query = torch.randn((GBSA_ROWS, GBSA_NUM_Q_HEADS, GBSA_HEAD_DIM), dtype=torch.bfloat16, device="npu")
-    key_cache = torch.randn((4, GBSA_PAGE_SIZE, GBSA_NUM_KV_HEADS, GBSA_HEAD_DIM), dtype=torch.bfloat16, device="npu")
+    query = torch.randn((GBSA_ROWS, GBSA_NUM_Q_HEADS, head_dim), dtype=torch.bfloat16, device="npu")
+    key_cache = torch.randn((4, GBSA_PAGE_SIZE, GBSA_NUM_KV_HEADS, head_dim), dtype=torch.bfloat16, device="npu")
     value_cache = torch.randn_like(key_cache)
     compact_indices = _compact_gbsa_indices(seq_lens_values)
     block_table = torch.tensor([[2], [3]], dtype=torch.int32, device="npu")
@@ -193,6 +194,49 @@ def test_qwen4_exp_gbsa_matches_dense_reference(execution: str, seq_lens_values:
     _assert_gbsa_close(actual, expected)
 
 
+@pytest.mark.parametrize("tp_size", [1, 2], ids=["tp1-two-local-kv-heads", "tp2-one-local-kv-head"])
+@torch.inference_mode()
+def test_qwen4_exp_qsa_cache_write_and_gbsa_read(tp_size: int) -> None:
+    lengths = (9, 11)
+    head_dim = 256
+    _, query, keys, values, table, token_to_req, seq_lens = _make_gbsa_case(lengths, head_dim)
+    expected = _gbsa_reference(query, keys, values, table, token_to_req, seq_lens)
+    compact = _compact_gbsa_indices(lengths)
+    slots = torch.cat(
+        [torch.arange(length, device=query.device) + page * GBSA_PAGE_SIZE for page, length in zip((2, 3), lengths)]
+    )
+    pages, offsets = slots // GBSA_PAGE_SIZE, slots % GBSA_PAGE_SIZE
+    num_q_heads = GBSA_NUM_Q_HEADS // tp_size
+    num_kv_heads = GBSA_NUM_KV_HEADS // tp_size
+    impl = AscendQSAImpl(num_q_heads, head_dim, head_dim**-0.5, num_kv_heads, "auto")
+
+    # Reproduce each TP rank's local layout on a single device with identical logical K/V data.
+    outputs = []
+    for local_q, local_k, local_v in zip(query.chunk(tp_size, 1), keys.chunk(tp_size, 2), values.chunk(tp_size, 2)):
+        backing = keys.new_zeros((keys.shape[0], 2, GBSA_PAGE_SIZE, num_kv_heads, head_dim))
+        key_cache, value_cache = backing.unbind(dim=1)
+        key_rows, value_rows = local_k[pages, offsets], local_v[pages, offsets]
+        impl.do_kv_cache_update(torch.nn.Identity(), key_rows, value_rows, (key_cache, value_cache), slots)
+
+        torch.testing.assert_close(key_cache[pages, offsets], key_rows, rtol=0, atol=0)
+        torch.testing.assert_close(value_cache[pages, offsets], value_rows, rtol=0, atol=0)
+        outputs.append(
+            qsa_gbsa_attention(
+                local_q,
+                key_cache,
+                value_cache,
+                compact,
+                table,
+                token_to_req,
+                seq_lens - 1,
+                seq_lens,
+                torch.empty_like(local_q),
+            )
+        )
+
+    _assert_gbsa_close(torch.cat(outputs, dim=1), expected)
+
+
 @torch.no_grad()
 def test_qwen4_exp_gbsa_npugraph_replays_updated_input() -> None:
     case = _make_gbsa_case()
@@ -243,7 +287,7 @@ def test_qsa_request_page_table_graph_replay(query_width):
 
     from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
     from vllm_ascend.models.qwen4_exp.input_adapter import Qwen4ExpPreparedInputAdapter
-    from vllm_ascend.models.qwen4_exp.qsa import AscendQSAImpl, AscendQSAMetadataBuilder, qsa_metadata_build_scope
+    from vllm_ascend.models.qwen4_exp.qsa import AscendQSAMetadataBuilder, qsa_metadata_build_scope
 
     rows = 3 * query_width
     query = torch.randn(rows, 12, 256, dtype=torch.bfloat16, device="npu")
