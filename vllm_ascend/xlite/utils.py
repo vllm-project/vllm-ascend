@@ -293,6 +293,8 @@ class XModel(AttributeSetterMixin, Model):
 class XModelConfig(AttributeSetterMixin, ModelConfig):
     """:mod:`xlite._C.ModelConfig` subclass with safe attribute setting for better backwards compatibility."""
 
+    index_kpool: int
+
 
 def get_nested_attr(obj: Any, /, *attrs: str, default: Any = None, raises: bool = False) -> Any:
     """Get/collect a nested attribute from an object.
