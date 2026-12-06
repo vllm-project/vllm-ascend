@@ -304,7 +304,9 @@ class TestMooncakeHybrid(unittest.TestCase):
         scheduler.store_scheduler.batch_is_readable.side_effect = lambda keys: [True] * len(keys)
         for eagle in (False, True):
             scheduler.use_eagle = vllm_version_is("0.34.0") and eagle
-            scheduler.vllm_config.num_hash_lookahead_tokens = 2 if eagle else 0
+            lookahead_tokens = 2 if eagle and not vllm_version_is("0.34.0") else 0
+            scheduler.vllm_config.num_hash_lookahead_tokens = lookahead_tokens
+            scheduler.num_hash_lookahead_tokens = lookahead_tokens
             request = SimpleNamespace(
                 request_id="full-hit", num_tokens=64, prompt_token_ids=list(range(64)), block_hashes=[b"h"] * 4
             )

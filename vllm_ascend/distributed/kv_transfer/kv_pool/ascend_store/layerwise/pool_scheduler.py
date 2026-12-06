@@ -87,7 +87,7 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
     def _build_req_meta(
         self,
         request_tracker: RequestTracker,
-        block_hashes: list[BlockHash],
+        request: Request,
         load_spec: LoadSpec | None,
         prompt_token_ids: list[int],
         skip_save: bool | None,
@@ -96,7 +96,7 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         if self.layerwise_offload and request_tuple is not None:
             # Verifier rows have no corresponding input KV or state to snapshot.
             request_tracker.token_len = min(request_tracker.token_len, len(request_tuple[0].all_token_ids))
-        return super()._build_req_meta(request_tracker, block_hashes, load_spec, prompt_token_ids, skip_save)
+        return super()._build_req_meta(request_tracker, request, load_spec, prompt_token_ids, skip_save)
 
     def get_running_target_token_len(self, request: Request, num_new_tokens: int) -> int:
         target_token_len = request.num_computed_tokens + num_new_tokens
