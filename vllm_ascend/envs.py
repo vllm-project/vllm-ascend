@@ -90,6 +90,13 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+    # Whether the vllm-ascend RMSNorm operator computes a half-precision input in
+    # FP32 and rounds only the output, i.e. "input fp16 -> compute fp32 ->
+    # output fp16".  "1": FP32 arithmetic, "0" or unset: input-dtype arithmetic
+    # (the historical kernel).  Float32 input always computes in FP32, so this
+    # switch does not affect it.  Fix it before engine construction: the
+    # numerical path must be decided before the workers are built.
+    "VLLM_ASCEND_RMS_NORM_COMPUTE_FP32": lambda: _bool_env("VLLM_ASCEND_RMS_NORM_COMPUTE_FP32", False),
 }
 
 # end-env-vars-definition
