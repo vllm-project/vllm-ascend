@@ -39,6 +39,7 @@ from vllm_ascend.utils import (
     FP8_METHOD,
     _should_trans_nz,
     dispose_tensor,
+    is_internal_npu_format,
     maybe_trans_nz,
     maybe_trans_nz_with_scale,
 )
@@ -297,9 +298,9 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
             layer._mxfp8_scale_buf = target_scale.contiguous()
         else:
             # Subsequent calls (RL reload path): copy in place to keep data_ptr stable.
-            if layer._mxfp8_gmm_nz_layout:
+            if layer._mxfp8_gmm_nz_layout or is_internal_npu_format(layer._mxfp8_weight_buf):
                 # A5 only supports NZ-to-NZ copies into an internal-format buffer.
-                transposed_weight = maybe_trans_nz(transposed_weight, customize_dtype=torch.float8_e4m3fn)
+                transposed_weight = maybe_trans_nz(transposed_weight, **mxfp8_nz().cast_kwargs())
             layer._mxfp8_weight_buf.copy_(transposed_weight)
             layer._mxfp8_scale_buf.copy_(target_scale.contiguous())
 
@@ -349,6 +350,17 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
             # Retain the transformed buffers captured by ACL graphs.
             # process_weights_after_loading copies reloaded data into them.
             layer._mxfp8_gmm_nz_layout = False
+        elif is_internal_npu_format(layer._mxfp8_weight_buf):
+            restored_weight = torch_npu.npu_format_cast(layer._mxfp8_weight_buf, 2, **mxfp8_nz().cast_kwargs())
+            prefix_padding, _ = layer.mxfp8_tp_padding
+            layer.weight.data = restored_weight.transpose(0, 1)[
+                :, prefix_padding : prefix_padding + orig_shapes["weight"][1]
+            ].contiguous()
+            layer.weight_scale.data = (
+                layer._mxfp8_scale_buf.transpose(0, 1)
+                .reshape(orig_scale_shape[0], -1)[:, : orig_scale_shape[1]]
+                .contiguous()
+            )
         else:
             target_weight = layer.weight.data.transpose(0, 1).contiguous()
             layer.weight.data = layer.weight.data.transpose(0, 1)

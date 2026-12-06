@@ -48,6 +48,37 @@ class TestAscendW8A8MXFP8LinearMethod(TestBase):
         self.addCleanup(format_cast.stop)
         format_cast.start()
 
+    def test_matrix_nz_reload_restores_checkpoint_layout_and_addresses(self):
+        for input_size, tp_rank in ((256, None), (288, None), (528, 3)):
+            with self.subTest(input_size=input_size, tp_rank=tp_rank):
+                self._check_matrix_nz_reload(input_size, tp_rank)
+
+    def _check_matrix_nz_reload(self, input_size, tp_rank):
+        layer = nn.Module()
+        if tp_rank is not None:
+            layer = RowParallelLinear.__new__(RowParallelLinear)
+            nn.Module.__init__(layer)
+            layer.tp_rank = tp_rank
+            layer.input_size_per_partition = input_size
+        weight = torch.randn(64, input_size).to(torch.float8_e4m3fn)
+        scale = torch.randint(0, 255, (64, (input_size + 31) // 32), dtype=torch.uint8)
+        layer.weight = nn.Parameter(weight.clone(), requires_grad=False)
+        layer.weight_scale = nn.Parameter(scale.clone(), requires_grad=False)
+        layer._single_group_gmm_nz = False
+        with patch("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.is_internal_npu_format", return_value=True):
+            self.scheme.process_weights_after_loading(layer)
+            pointers = layer.weight.data_ptr(), layer.weight_scale.data_ptr()
+            for _ in range(3):
+                self.scheme.restore_weights_for_rl_loading(layer)
+                torch.testing.assert_close(layer.weight.float(), weight.float(), rtol=0, atol=0)
+                torch.testing.assert_close(layer.weight_scale, scale, rtol=0, atol=0)
+                weight = torch.randn_like(weight.float()).to(torch.float8_e4m3fn)
+                scale = torch.randint_like(scale, 0, 255)
+                layer.weight.copy_(weight)
+                layer.weight_scale.copy_(scale)
+                self.scheme.process_weights_after_loading(layer)
+                self.assertEqual(pointers, (layer.weight.data_ptr(), layer.weight_scale.data_ptr()))
+
     def test_modelopt_config_defaults_group_size(self):
         vllm_config = create_mock_vllm_config()
         vllm_config.quant_config = SimpleNamespace()

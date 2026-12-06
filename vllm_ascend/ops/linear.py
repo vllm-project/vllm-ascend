@@ -27,6 +27,7 @@ AscendRowParallelLinear and AscendColumnParallelLinear.
 
 import torch
 import torch.nn as nn
+import torch_npu
 from torch.nn.parameter import Parameter
 from vllm.config import get_current_vllm_config
 from vllm.distributed import divide, get_tensor_model_parallel_rank
@@ -47,7 +48,13 @@ from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, WeightLayoutPolicy, get_current_hardware_profile
 from vllm_ascend.ops.linear_op import get_parallel_op, get_replicated_op
-from vllm_ascend.utils import is_internal_npu_format, maybe_trans_nz, vllm_version_is
+from vllm_ascend.utils import (
+    ACL_FORMAT_FRACTAL_ND,
+    _should_trans_nz,
+    is_internal_npu_format,
+    maybe_trans_nz,
+    vllm_version_is,
+)
 from vllm_ascend.weight_switch import WeightSwitchGatherSpec, WeightSwitchMixin
 
 
@@ -147,6 +154,46 @@ class AscendUnquantizedLinearMethod(WeightSwitchMixin, UnquantizedLinearMethod):
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
         return torch.ops.vllm.unquantized_gemm(x, layer.weight, bias)
+
+
+class AscendKNLinearMethod(AscendUnquantizedLinearMethod):
+    """Keep a BF16 projection physically in KN/NZ and logically in checkpoint NK."""
+
+    def _should_pack_kn(self, layer: nn.Module) -> bool:
+        weight = layer.weight
+        return (
+            weight.device.type == "npu"
+            and weight.dtype == torch.bfloat16
+            and weight.ndim == 2
+            and getattr(layer, "bias", None) is None
+            and not getattr(layer, "skip_weight_nz_conversion", False)
+            and not getattr(layer, "precast_fp32_weight", False)
+            and get_current_hardware_profile().supports(HardwareCapability.DYNAMIC_MX_QUANT_FUSION)
+            and _should_trans_nz(weight)
+        )
+
+    def process_weights_after_loading(self, layer: nn.Module) -> None:
+        if not self._should_pack_kn(layer):
+            return super().process_weights_after_loading(layer)
+        previous = getattr(layer, "_kn_nz_weight_buf", None)
+        if previous is not None and layer.weight.data_ptr() == previous.data_ptr():
+            return
+        UnquantizedLinearMethod.process_weights_after_loading(self, layer)
+        weight = torch_npu.npu_format_cast(layer.weight.data, ACL_FORMAT_FRACTAL_ND)
+        packed = maybe_trans_nz(weight.t().contiguous())
+        if previous is None:
+            layer._kn_nz_weight_buf = packed
+        else:
+            previous.copy_(packed)
+        # A transpose view preserves loader dimensions without transposing NZ
+        # storage again. Reloads update the address already captured by graphs.
+        layer.weight.data = layer._kn_nz_weight_buf.t()
+
+    def restore_weights_for_rl_loading(self, layer: nn.Module) -> None:
+        packed = getattr(layer, "_kn_nz_weight_buf", None)
+        if packed is not None:
+            weight = torch_npu.npu_format_cast(packed, ACL_FORMAT_FRACTAL_ND)
+            layer.weight.data = weight.t().contiguous()
 
 
 # TODO(realliujiaxu): Remove this class after linear of vllm supports custom comm group
