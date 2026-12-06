@@ -175,6 +175,7 @@ class MiniMaxM3SparseForConditionalGeneration(
     SupportsEagle3,
     MixtureOfExperts,
 ):
+    mx_quant_scale_policy = MiniMaxM3SparseForCausalLM.mx_quant_scale_policy
     supports_encoder_tp_data = True
 
     packed_modules_mapping = {
