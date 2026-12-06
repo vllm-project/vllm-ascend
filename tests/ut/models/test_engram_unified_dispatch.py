@@ -140,8 +140,9 @@ def test_checkpoint_loading_routes_by_backend(backend):
             ns["load_checkpoint"](embedding, "model", "layers.2.engram.embed.weight")
 
 
+@pytest.mark.parametrize("engram_cpu_offload", [None, False, True])
 @pytest.mark.parametrize("backend", [None, "a2", "a3", "a5"])
-def test_checkpoint_filter_only_enabled_for_hixl(backend):
+def test_checkpoint_filter_enabled_for_hixl_or_cpu_offload(backend, engram_cpu_offload):
     module = ast.parse((ROOT / "model.py").read_text())
     cls = next(n for n in module.body if isinstance(n, ast.ClassDef) and n.name == "AscendDeepseekV41LLMForCausalLM")
     init = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "__init__")
@@ -164,8 +165,15 @@ def test_checkpoint_filter_only_enabled_for_hixl(backend):
         )
     )
     shared = None if backend is None else types.SimpleNamespace(backend=backend)
+    engram_config = None if engram_cpu_offload is None else types.SimpleNamespace(cpu_offload=engram_cpu_offload)
+    vllm_config = types.SimpleNamespace(engram_config=engram_config)
     model = types.SimpleNamespace(config=types.SimpleNamespace(engram_layer_ids=[1]))
-    ns: dict[str, Any] = dict(self=model, get_ascend_config=lambda: types.SimpleNamespace(shared_engram=shared))
+    ns: dict[str, Any] = dict(
+        self=model,
+        get_ascend_config=lambda: types.SimpleNamespace(shared_engram=shared),
+        vllm_config=vllm_config,
+    )
     exec(compile(tree, str(ROOT / "model.py"), "exec"), ns)
-    assert ns["is_unused_checkpoint_weight"](model, "model.layers.1.engram.embed.weight") == (backend in ("a2", "a5"))
+    expected = backend in ("a2", "a5") or engram_cpu_offload is True
+    assert ns["is_unused_checkpoint_weight"](model, "model.layers.1.engram.embed.weight") == expected
     assert not ns["is_unused_checkpoint_weight"](model, "model.layers.2.engram.embed.weight")

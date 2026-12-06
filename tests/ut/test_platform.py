@@ -30,6 +30,7 @@ from vllm_ascend.platform import (
     _narrow_visible_devices_to_device_ids,
     _normalize_sleep_backend,
     _setup_compile_backend,
+    _update_compilation_modes,
     _validate_deepseek_v4_tp_config,
     _validate_deepseek_v41_adaptive_config,
     _validate_draft_decode_context_parallel_config,
@@ -247,6 +248,54 @@ def test_kimi_hybrid_pd_rejects_sub_kernel_interleave(connector, interleave):
         pytest.raises(ValueError, match="interleave.*kernel block size"),
     ):
         _validate_initial_dcp_kv_interleave(config)
+
+
+def _graph_mode_config(model_type, mode):
+    hf_config = SimpleNamespace(model_type=model_type)
+    return SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_config=hf_config,
+            hf_text_config=hf_config,
+            enforce_eager=False,
+            is_encoder_decoder=False,
+        ),
+        compilation_config=SimpleNamespace(
+            mode=CompilationMode.VLLM_COMPILE,
+            cudagraph_mode=mode,
+            splitting_ops=None,
+        ),
+        speculative_config=None,
+        additional_config={},
+    )
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL, CUDAGraphMode.FULL_AND_PIECEWISE],
+)
+def test_deepseek_v41_uses_full_decode_only_graph_mode(mode):
+    config = _graph_mode_config("deepseek_v41_text", mode)
+    ascend_config = SimpleNamespace(
+        ascend_compilation_config=None,
+        xlite_graph_config=SimpleNamespace(enabled=False),
+    )
+
+    _update_compilation_modes(config, ascend_config)
+
+    assert config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+
+
+@pytest.mark.parametrize("mode", [CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL_AND_PIECEWISE])
+def test_other_models_keep_requested_graph_mode(mode):
+    config = _graph_mode_config("qwen3", mode)
+    ascend_config = SimpleNamespace(
+        ascend_compilation_config=None,
+        xlite_graph_config=SimpleNamespace(enabled=False),
+    )
+
+    _update_compilation_modes(config, ascend_config)
+
+    assert config.compilation_config.cudagraph_mode == mode
 
 
 @pytest.mark.parametrize(
