@@ -97,6 +97,70 @@ __aicore__ inline void ComputeSigmoidGateVF(__ubuf__ bfloat16_t* aPtr, __ubuf__ 
   }
 }
 
+__aicore__ inline void RunMegaPostSfaGateLocalTp8Bs12(GM_ADDR attnOut, GM_ADDR gateRaw, GM_ADDR sendBuf) {
+  constexpr uint32_t tokens = 48;
+  constexpr uint32_t ranks = 8;
+  constexpr uint32_t width = 1536;
+  constexpr uint32_t rows = tokens * ranks;
+  InitSocState();
+  const uint32_t firstRow = GetBlockIdx();
+  if (firstRow >= rows) {
+    return;
+  }
+
+  GlobalTensor<bfloat16_t> attnGm, gateGm, outGm;
+  attnGm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(attnOut), rows * width);
+  gateGm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(gateRaw), rows * width);
+  outGm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(sendBuf), rows * width);
+  // The two slots of each of attention, gate and output occupy 18 KiB.
+  LocalTensor<bfloat16_t> ub(TPosition::VECCALC, 0U, 6U * width);
+  auto* ubBase = reinterpret_cast<__ubuf__ bfloat16_t*>(ub.GetPhyAddr());
+
+  auto load = [&](uint32_t row, uint32_t inOffset, event_t event) __aicore__ {
+    const uint32_t rank = row / tokens;
+    const uint32_t token = row % tokens;
+    const uint32_t attnOffset = (token * ranks + rank) * width;
+    const uint32_t gateOffset = row * width;
+    DataCopy(ub[inOffset], attnGm[attnOffset], width);
+    DataCopy(ub[2U * width + inOffset], gateGm[gateOffset], width);
+    SetFlag<HardEvent::MTE2_V>(event);
+  };
+
+  // Slot zero is free at entry. Start its two reads before arming reuse events.
+  load(firstRow, 0U, EVENT_ID0);
+  SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
+  SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
+  SetFlag<HardEvent::MTE3_V>(EVENT_ID1);
+  const uint32_t stride = GetBlockNum();
+  uint32_t slot = 0U;
+  for (uint32_t row = firstRow; row < rows; row += stride) {
+    const uint32_t inputOffset = slot * width;
+    const uint32_t outputOffset = 4U * width + inputOffset;
+    const event_t event = (slot == 0U) ? EVENT_ID0 : EVENT_ID1;
+    const uint32_t nextRow = row + stride;
+    if (nextRow < rows) {
+      const event_t nextEvent = (slot == 0U) ? EVENT_ID1 : EVENT_ID0;
+      WaitFlag<HardEvent::V_MTE2>(nextEvent);
+      load(nextRow, width - inputOffset, nextEvent);
+    }
+    WaitFlag<HardEvent::MTE2_V>(event);
+    WaitFlag<HardEvent::MTE3_V>(event);
+    ComputeSigmoidGateVF<false>(ubBase + inputOffset, ubBase + 2U * width + inputOffset,
+                                ubBase + outputOffset, width);
+    SetFlag<HardEvent::V_MTE2>(event);
+    SetFlag<HardEvent::V_MTE3>(event);
+    WaitFlag<HardEvent::V_MTE3>(event);
+    DataCopy(outGm[row * width], ub[outputOffset], width);
+    SetFlag<HardEvent::MTE3_V>(event);
+    slot ^= 1U;
+  }
+
+  WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+  WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
+  WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
+  WaitFlag<HardEvent::MTE3_V>(EVENT_ID1);
+}
+
 __aicore__ inline void RunMegaPostSfaGate(GM_ADDR attnOut, GM_ADDR gateRaw, GM_ADDR sendBuf, uint32_t tLocal,
                                           uint32_t tpSize, uint32_t chunkSize, uint32_t gateCap, uint32_t oCap) {
   const uint32_t coreIdx = GetBlockIdx();
@@ -250,7 +314,7 @@ extern "C" __global__ __aicore__ void mega_post_sfa_gate(
   REGISTER_TILING_DEFAULT(MegaPostSfaGateTilingData);
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
   if (TILING_KEY_IS(1)) {
-    DsaMegaPostGate::RunMegaPostSfaGate(attnOut, gateRaw, sendBuf, 48, 8, 1536, 48, 48);
+    DsaMegaPostGate::RunMegaPostSfaGateLocalTp8Bs12(attnOut, gateRaw, sendBuf);
   } else if (TILING_KEY_IS(2)) {
     DsaMegaPostGate::RunMegaPostSfaGate(attnOut, gateRaw, sendBuf, 48, 1, 1536, 48, 48);
   } else if (TILING_KEY_IS(0)) {
