@@ -287,13 +287,13 @@ def test_load_replays_cached_entry_when_signature_matches_single_arg(tmp_path, m
 
 
 def test_load_skips_validation_when_signature_pattern_absent(tmp_path, monkeypatch):
-    """Unparseable cache entries keep the old replay behaviour (fail-open)."""
+    """Unparsable cache entries keep the old replay behaviour (fail-open)."""
     path = tmp_path / "artifact_nopattern"
     path.write_text("def kernel(*args):\n    pass\n")
     sentinel = lambda *a, **k: None  # noqa: E731
 
     def _no_recompile(*args, **kwargs):
-        raise AssertionError("unparseable entry must not recompile")
+        raise AssertionError("unparsable entry must not recompile")
 
     monkeypatch.setattr(ci, "npugraph_ex_compile", _no_recompile)
     # Stubbed only to reach the replay branch; the real helper exists on main.

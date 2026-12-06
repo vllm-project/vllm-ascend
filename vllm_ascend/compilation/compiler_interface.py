@@ -342,14 +342,14 @@ class AscendCompiler(CompilerInterface):
                         key,
                     )
                 else:
-                    _varity = len(re.findall(r"arg\d+_1", _vm.group(1)))
-                    if _varity != len(example_inputs):
+                    _vcached_arity = len(re.findall(r"arg\d+_1", _vm.group(1)))
+                    if _vcached_arity != len(example_inputs):
                         logger.warning(
                             "npugraph_ex cache entry for key %s has a mismatched kernel signature "
                             "(cached %d args vs %d graph inputs); dropping the stale entry and "
                             "recompiling to avoid engine crash",
                             key,
-                            _varity,
+                            _vcached_arity,
                             len(example_inputs),
                         )
                         # Best effort: a lost race still recompiles now, and the
