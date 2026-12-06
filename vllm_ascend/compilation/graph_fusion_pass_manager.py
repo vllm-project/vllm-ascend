@@ -20,6 +20,7 @@ from torch import fx as fx
 from vllm.compilation.passes.inductor_pass import get_pass_context
 from vllm.compilation.passes.vllm_inductor_pass import VllmInductorPass
 from vllm.config import VllmConfig
+from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.utils import enable_sp
@@ -77,3 +78,8 @@ class GraphFusionPassManager:
             from .passes.mm_reduce_scatter_fusion_pass import MatmulReduceScatterFusionPass
 
             self.passes.append(MatmulReduceScatterFusionPass(config))
+
+        if HAS_TRITON and config.parallel_config.tensor_parallel_size > 1:
+            from .passes.output_row_padding import OutputRowPaddingPass
+
+            self.passes.append(OutputRowPaddingPass(config))
