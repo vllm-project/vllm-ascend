@@ -197,6 +197,9 @@ def test_multi_connector_uses_public_stats_key_for_hisparse(monkeypatch):
     monkeypatch.setitem(KVConnectorFactory._registry, "HiSparseConnector", lambda: MooncakeBaseConnector)
     config = SimpleNamespace(
         additional_config={},
+        attention_config=SimpleNamespace(hisparse_config=None),
+        model_config=None,
+        parallel_config=SimpleNamespace(),
         kv_transfer_config=KVTransferConfig(
             kv_connector="MultiConnector",
             kv_role="kv_consumer",
@@ -253,6 +256,7 @@ def test_multi_connector_uses_public_stats_key_for_hisparse(monkeypatch):
     cache = MagicMock(hisparse_host_num_blocks=None)
     with (
         patch.object(MooncakeBaseConnector, "__init__", return_value=None),
+        patch.object(selected_cls, "kv_transfer_config", child_config.kv_transfer_config, create=True),
         pytest.raises(ValueError, match="requires HiSparse Host Source"),
     ):
         selected_cls(child_config, KVConnectorRole.WORKER, cache)

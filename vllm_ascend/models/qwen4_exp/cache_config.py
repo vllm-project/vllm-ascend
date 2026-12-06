@@ -605,6 +605,14 @@ def _private_page_bytes(owner: CacheOwner) -> int:
     return owner.spec.real_page_size_bytes if owner.role == PLE else owner.spec.page_size_bytes
 
 
+def is_qsa_hisparse_enabled(vllm_config: VllmConfig) -> bool:
+    """Return whether HiSparse is enabled for Qwen4Exp (Qwen3.8-Flash-Next)."""
+    if vllm_config.attention_config.hisparse_config is None:
+        return False
+    model_config = vllm_config.model_config
+    return model_config is not None and model_config.hf_config.model_type == "qwen4_exp"
+
+
 def get_qwen4_exp_pool_bytes_per_block(
     kv_cache_groups: list[KVCacheGroupSpec],
 ) -> int | None:
