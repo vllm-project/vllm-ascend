@@ -409,8 +409,7 @@ jobs:
       - name: Run mypy for Python 3.10, 3.11 and 3.12 in parallel
         run: |
           # msgspec 0.23 uses TypeForm, which requires mypy 2.1 or newer.
-          # Keep NumPy's type stubs compatible with the pinned mypy version.
-          python3 -m pip install --no-deps 'msgspec==0.22.0' 'numpy==1.26.4'
+          python3 -m pip install --no-deps 'msgspec==0.22.0'
           PYTHONPATH="$PYTHONPATH:$(pwd)/vllm-empty"
           export PYTHONPATH
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
