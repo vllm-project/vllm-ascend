@@ -1,0 +1,301 @@
+# SPDX-License-Identifier: Apache-2.0
+"""ECCPU HIXL contracts using a controllable native service and real host bytes."""
+
+import ctypes
+import socket
+import time
+from dataclasses import dataclass
+from enum import IntEnum
+
+import msgspec
+import pytest
+import torch
+import zmq
+from vllm.distributed.ec_transfer.ec_connector.cpu import protocol, session
+from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler import embedding_cache as cache
+
+from vllm_ascend import ascend_config as config
+from vllm_ascend.distributed.ec_transfer.ec_connector.cpu import hixl as backend
+
+
+class Status(IntEnum):
+    WAITING = 0
+    COMPLETED = 1
+    TIMEOUT = 2
+    FAILED = 3
+
+
+@dataclass
+class Descriptor:
+    local_addr: int
+    remote_addr: int
+    len: int
+
+
+@dataclass
+class MemDesc:
+    addr: int
+    len: int
+
+
+class MemType(IntEnum):
+    MEM_HOST = 1
+
+
+class Op(IntEnum):
+    READ = 0
+
+
+class API:
+    SUCCESS = 0
+    FAILED = 503900
+    TransferStatus = Status
+    TransferOp = Op
+    TransferOpDesc = Descriptor
+    MemDesc = MemDesc
+    MemType = MemType
+
+
+class Engine:
+    """Controllable native service: byte copy happens only on complete()."""
+
+    def __init__(self):
+        self.pending = {}
+        self.consumed = set()
+        self.next = 0
+        self.registrations = set()
+        self.connected = set()
+        self.finalized = False
+        self.query_count = 0
+        self.error = None
+
+    def initialize(self, endpoint, options):
+        return 0
+
+    def register_mem(self, desc, kind):
+        assert kind == MemType.MEM_HOST
+        self.registrations.add(desc.addr)
+        return 0, desc.addr
+
+    def deregister_mem(self, handle):
+        assert not any(state == Status.WAITING for _, state in self.pending.values())
+        self.registrations.remove(handle)
+        return 0
+
+    def connect(self, endpoint):
+        assert endpoint not in self.connected
+        self.connected.add(endpoint)
+        return 0
+
+    def disconnect(self, endpoint):
+        self.connected.remove(endpoint)
+        return 0
+
+    def transfer_async(self, endpoint, op, segments):
+        assert endpoint in self.connected and op == Op.READ
+        self.next += 1
+        self.pending[self.next] = segments, Status.WAITING
+        return 0, self.next
+
+    def complete(self, handle, failed=False):
+        segments, _ = self.pending[handle]
+        if not failed:
+            for segment in segments:
+                ctypes.memmove(segment.local_addr, segment.remote_addr, segment.len)
+        self.pending[handle] = segments, Status.FAILED if failed else Status.COMPLETED
+
+    def get_transfer_status(self, handle):
+        assert handle not in self.consumed, "native terminal queried twice"
+        self.query_count += 1
+        if self.error:
+            return self.error, Status.WAITING
+        _, state = self.pending[handle]
+        if state in (Status.COMPLETED, Status.FAILED):
+            self.consumed.add(handle)
+        return API.FAILED if state == Status.FAILED else 0, state
+
+    def finalize(self):
+        self.finalized = True
+
+
+class Runtime:
+    def __init__(self):
+        self.api = API
+        self.engine = Engine()
+
+    def activate(self):
+        pass
+
+
+def endpoint():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return f"127.0.0.1:{sock.getsockname()[1]}"
+
+
+def make_transport(name):
+    region = torch.zeros(32, dtype=torch.uint8)
+    cfg = config.HixlECConfig(endpoint=endpoint(), device=0)
+    runtime = Runtime()
+    return (
+        backend.HixlDataTransport(name, region, 4, cfg, runtime=runtime),
+        runtime,
+        region,
+    )
+
+
+@pytest.fixture
+def pair():
+    producer, _pr, src = make_transport("producer")
+    consumer, cr, dst = make_transport("consumer")
+    src.copy_(torch.arange(32, dtype=torch.uint8))
+    peer = consumer.add_remote_peer(producer.get_agent_metadata(), producer.get_mem_descriptor())
+    assert consumer._peers[peer].socket.poll(timeout=2000, flags=zmq.POLLOUT)
+    yield producer, consumer, cr, src, dst, peer
+    for handle in list(cr.engine.pending):
+        cr.engine.complete(handle)
+    cr.engine.error = None
+    consumer.deregister()
+    producer.deregister()
+
+
+def notifications(producer, consumer):
+    deadline = time.monotonic() + 2
+    messages = []
+    while time.monotonic() < deadline:
+        consumer.get_new_notifs()
+        messages.extend(producer.get_new_notifs().get("hixl", []))
+        if messages:
+            break
+    return messages
+
+
+def test_mapping_merge_terminal_and_notification(pair):
+    p, c, runtime, src, dst, peer = pair
+    h = c.post_read([1, 2, 6, 0], peer, [3, 4, 1, 3], b"session:hash")
+    segments, _ = runtime.engine.pending[h.native]
+    assert [s.len for s in segments] == [8, 4, 4]
+    assert c.check_xfer_state(h) == "PROC"
+    assert not p.get_new_notifs()
+    assert dst.count_nonzero() == 0
+    runtime.engine.complete(h.native)
+    assert c.check_xfer_state(h) == "DONE"
+    for local, remote in zip([1, 2, 6, 0], [3, 4, 1, 3]):
+        assert torch.equal(dst[local * 4 : local * 4 + 4], src[remote * 4 : remote * 4 + 4])
+    before = runtime.engine.query_count
+    for _ in range(3):
+        assert c.check_xfer_state(h) == "DONE"
+        c.release_xfer_handle(h)
+        assert not c.xfer_in_flight(h)
+    assert runtime.engine.query_count == before
+    assert notifications(p, c) == [b"session:hash"]
+    assert not p.get_new_notifs()
+
+
+def test_failed_consumed_terminal(pair):
+    p, c, runtime, _, _, peer = pair
+    h = c.post_read([0], peer, [0], b"never")
+    runtime.engine.complete(h.native, failed=True)
+    for _ in range(3):
+        assert c.check_xfer_state(h).startswith("ERR")
+        c.release_xfer_handle(h)
+    assert runtime.engine.query_count == 1
+    assert not c.xfer_in_flight(h)
+    assert not p.get_new_notifs()
+
+
+def test_unknown_query_quarantine_with_real_session_and_cache(pair):
+    _, c, runtime, _, _, peer = pair
+    blocks = cache.EmbeddingCache(1)
+    entry = blocks.alloc("hash", 1)
+    xfer = session.ConsumerXfer("hash", list(entry.block_ids), ("host", 1), 0, c, "session")
+    ack = protocol.XferAck("hash", protocol.XferStatus.OK, src_block_indices=[0])
+    assert xfer.handle_ack(ack, peer)
+    handle = xfer.transfer_handle
+    runtime.engine.error = 103902
+    assert xfer.poll(xfer.deadline + 1) == session.XferState.QUARANTINED
+    assert xfer.poll(xfer.deadline + 1) == session.XferState.QUARANTINED
+    assert blocks.alloc("replacement", 1) is None
+    assert blocks.has_held_entries()
+    assert not blocks.get("hash").ready
+    runtime.engine.error = None
+    runtime.engine.complete(handle.native)
+    assert xfer.poll(time.monotonic()) == session.XferState.SETTLED
+    blocks.discard("hash")
+    assert blocks.alloc("replacement", 1) is not None
+
+
+def test_release_and_shutdown_preserve_active_mapping(pair):
+    _, c, runtime, _, dst, peer = pair
+    h = c.post_read([0], peer, [1], b"complete later")
+    c.release_xfer_handle(h)
+    c.release_xfer_handle(h)
+    assert c.xfer_in_flight(h)
+    c.deregister()
+    assert c.region_in_use()
+    assert dst.data_ptr() in runtime.engine.registrations
+    assert not runtime.engine.finalized
+    runtime.engine.complete(h.native)
+    assert not c.xfer_in_flight(h)
+    c.deregister()
+    assert not runtime.engine.registrations
+    assert runtime.engine.finalized
+
+
+def test_peer_restart_generation_and_inflight(pair):
+    p, c, runtime, _, _, peer = pair
+    h = c.post_read([0], peer, [0], b"old")
+    meta = msgspec.msgpack.decode(p.get_agent_metadata(), type=backend._Metadata)
+    meta.agent += "restart"
+    with pytest.raises(RuntimeError, match="restart"):
+        c.add_remote_peer(msgspec.msgpack.encode(meta), p.get_mem_descriptor())
+    c.remove_remote_peer(peer)
+    assert meta.endpoint in runtime.engine.connected
+    runtime.engine.complete(h.native)
+    c.release_xfer_handle(h)
+    new_peer = c.add_remote_peer(msgspec.msgpack.encode(meta), p.get_mem_descriptor())
+    assert new_peer != peer
+    assert meta.endpoint in runtime.engine.connected
+    with pytest.raises(KeyError):
+        c.post_read([0], peer, [0], b"stale")
+
+
+def test_exported_source_shutdown_retains_registration(pair):
+    p, _, _, src, _, _ = pair
+    p.deregister()
+    assert p.region_in_use()
+    assert src.data_ptr() in p._runtime.engine.registrations
+    assert not p._runtime.engine.finalized
+
+
+def test_runtime_sets_device_before_engine_and_restores_context(monkeypatch):
+    import sys
+
+    events = []
+
+    class ACLRuntime:
+        def set_device(self, device):
+            events.append(("device", device))
+            return 0
+
+        def get_context(self):
+            events.append(("context", 17))
+            return 17, 0
+
+        def set_context(self, context):
+            events.append(("restore", context))
+            return 0
+
+    class ACL:
+        rt = ACLRuntime()
+
+    class SDK:
+        def Hixl(self):
+            events.append(("engine", None))
+            return Engine()
+
+    monkeypatch.setitem(sys.modules, "acl", ACL())
+    monkeypatch.setitem(sys.modules, "hixl", SDK())
+    runtime = backend._Runtime(2)
+    runtime.activate()
+    assert events == [("device", 2), ("context", 17), ("engine", None), ("restore", 17)]

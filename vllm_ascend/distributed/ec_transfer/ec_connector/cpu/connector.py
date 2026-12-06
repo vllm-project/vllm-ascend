@@ -14,6 +14,11 @@ if TYPE_CHECKING:
 class AscendECCPUConnector(ECCPUConnector):
     """Adapt upstream ECCPU scheduling and transfer plumbing for Ascend."""
 
+    def _make_scheduler(self, vllm_config: "VllmConfig"):
+        from vllm_ascend.distributed.ec_transfer.ec_connector.cpu.scheduler import AscendECCPUScheduler
+
+        return AscendECCPUScheduler(vllm_config)
+
     def _make_worker(self, vllm_config: "VllmConfig"):
         from vllm_ascend.distributed.ec_transfer.ec_connector.cpu.worker import (
             AscendECCPUWorker,
