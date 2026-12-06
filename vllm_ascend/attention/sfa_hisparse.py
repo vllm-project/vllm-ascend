@@ -591,9 +591,10 @@ class AscendHiSparseImpl(AscendSFAImpl):
         selection = getattr(context, "_ascend_hisparse_bf16_decode_selection", None)
         # swap_in refreshes the shared physical rows in place at each leader.
         if runtime.is_group_leader or selection is None or selection[0] != key:
-            selection = (key, {})
+            # Keep the source storage alive while its address is in the key.
+            selection = (key, physical_topk, {})
             context._ascend_hisparse_bf16_decode_selection = selection
-        return selection[1]
+        return selection[2]
 
     def _attention_physical(
         self,
