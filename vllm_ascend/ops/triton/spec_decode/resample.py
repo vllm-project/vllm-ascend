@@ -407,7 +407,7 @@ def resample(
         if draft_logits.stride(-1) != 1:
             raise ValueError("draft_logits vocabulary dimension must be contiguous")
         draft_vocab_size = draft_logits.size(-1)
-        if vllm_version_is("0.34.0"):
+        if vllm_version_is("0.35.0rc0"):
             vocab_size = min(vocab_size, draft_vocab_size)
         else:
             # Main treats target-only tokens as having zero draft mass.
