@@ -181,7 +181,7 @@ def bind(impl):
     b = layers[handle] = ReceivedKV(handle.avsg_host_rows, rt.host_pool.registered._hisparse_registration, hot, group)
     b.tp = get_tp_group()
     b.writer = b.tp.rank_in_group == 0
-    b.marker = group.table.new_zeros(1)
+    b.marker = group.table.new_zeros(1) if b.tp.world_size > 1 else None
     return b
 
 
@@ -215,7 +215,8 @@ def run(impl, q, rope, topk, meta, qends, lengths, *, layout_cache=None):
     b = bind(impl)
     group = b.group
     # Enqueue after this layer's Prolog, before the first peer Host read.
-    dist.all_reduce(b.marker, group=b.tp.device_group)
+    if b.marker is not None:
+        dist.all_reduce(b.marker, group=b.tp.device_group)
     if meta.num_prefills:
         # FULL_DECODE_ONLY keeps this branch eager. These requests bypass Match,
         # so their next decode must not reuse tags for overwritten positions.

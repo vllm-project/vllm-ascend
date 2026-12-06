@@ -40,8 +40,15 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
         dst_list,
         length_list,
     ) -> Callable[[], None] | None:
-        if remote_tp_size != self.tp_size or self.pcp_size != 1 or remote_dcp_size != 1:
-            raise ValueError("HiSparse Pull requires equal P/D TP, D PCP=1, and P DCP=1")
+        if self.pcp_size != 1 or remote_dcp_size != 1:
+            raise ValueError("HiSparse Pull requires D PCP=1 and P DCP=1")
+        if remote_tp_size != self.tp_size and not (
+            self.tp_size == 1
+            and remote_pcp_size == 1
+            and self.vllm_config.attention_config.hisparse_config.enable_avsg
+            and self.kv_cache_specs[spec_index].max_tp_shards == 1
+        ):
+            raise ValueError("HiSparse Pull requires equal P/D TP except for replicated AVSG KV pulled by D TP1")
         host_layers = {
             pair: entries
             for pair, entries in transfer_entries_by_layer.items()

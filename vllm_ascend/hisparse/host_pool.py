@@ -441,9 +441,9 @@ class AscendHiSparseOffloadManager:
 
         if size <= 0:
             raise ValueError("HiSparse Source must be nonempty")
-        group = get_tp_group() if shared else None
+        group = get_tp_group() if shared or a2_pd else None
         region = MemFabricSharedHostRegion([size], group=group, a2_pd=a2_pd, place_pages=place_pages)
-        self.shared_region = region if group is not None else None
+        self.shared_region = region if shared else None
         self.is_host_writer = group is None or group.rank_in_group == 0
         self.source = region.base_tensor[:size]
         self.source._hisparse_registration = region.base_tensor._hisparse_registration
@@ -501,14 +501,15 @@ def install() -> None:
             return original(pool, size)
         from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device_type
 
+        avsg = pool.vllm_config.attention_config.hisparse_config.enable_avsg
         a2_pd = (
-            shared
+            (shared or (avsg and pool.vllm_config.parallel_config.tensor_parallel_size == 1))
             and uses_memfabric_pd(pool.vllm_config.kv_transfer_config)
             and get_ascend_device_type() == AscendDeviceType.A2
         )
         manager = AscendHiSparseOffloadManager(
             size, shared=shared, a2_pd=a2_pd,
-            place_pages=pool.vllm_config.attention_config.hisparse_config.enable_avsg,
+            place_pages=shared and avsg,
         )
         registration = manager.source._hisparse_registration
         registered = registration.tensor.view(torch.int8)
