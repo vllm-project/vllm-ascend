@@ -146,6 +146,8 @@ runner_mapping:
     default: a5-4
   tests/e2e/pull_request/four_card/test_glm5_3_flash_hif8\.py$:
     default: a5-4
+  tests/e2e/pull_request/four_card/test_glm5_3_flash_nopd_throughput\.py$:
+    default: a5-4
   tests/e2e/pull_request/one_card:
     default: a2-1
     310p: 310p-1
