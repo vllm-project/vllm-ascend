@@ -19,9 +19,10 @@ import copy
 import functools
 import os
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from typing import Any, cast
 
+import regex as re
 import torch
 import torch.fx as fx
 import torch_npu
@@ -319,6 +320,47 @@ class AscendCompiler(CompilerInterface):
 
     def load(self, handle, graph, example_inputs, graph_index, compile_range):
         key, path = handle
+        # Validate the cached kernel's argument arity against the actual graph inputs
+        # before replay. Until the npugraph_ex serialization side aligns
+        # `dump_artifacts`' codegen with the runtime codegen, runtime-captured
+        # entries can carry a shrunk kernel signature; replaying them crashes the
+        # engine with 'too many values to unpack'. On mismatch drop the stale entry
+        # and fall back to a fresh compile (graphs that cannot be re-saved, e.g.
+        # Triton-containing ones, then take the regular cache-miss path next time).
+        if path and os.path.exists(path):
+            try:
+                with open(path, encoding="utf-8") as _vf:
+                    _vcode = _vf.read()
+                _vm = re.search(r"(arg\d+_1(?:\s*,\s*arg\d+_1)*\s*,?)\s*=\s*args", _vcode)
+                if _vm is None:
+                    # Fail open by design: the parameter names are a codegen detail of
+                    # torch_npu, and an unrecognised layout must not cost us a healthy
+                    # entry. A full FX-schema check would need torch_npu internals, so
+                    # the guard stays minimal and leaves a debug trace when it is blind.
+                    logger.debug(
+                        "npugraph_ex cache signature pattern not found for key %s; skipping replay validation",
+                        key,
+                    )
+                else:
+                    _vcached_arity = len(re.findall(r"arg\d+_1", _vm.group(1)))
+                    if _vcached_arity != len(example_inputs):
+                        logger.warning(
+                            "npugraph_ex cache entry for key %s has a mismatched kernel signature "
+                            "(cached %d args vs %d graph inputs); dropping the stale entry and "
+                            "recompiling to avoid engine crash",
+                            key,
+                            _vcached_arity,
+                            len(example_inputs),
+                        )
+                        # Best effort: a lost race still recompiles now, and the
+                        # guard retries the removal on the next startup.
+                        with suppress(OSError):
+                            os.remove(path)
+                        path = None
+            except Exception as _ve:
+                logger.warning("npugraph_ex cache validation failed for key %s: %s; recompiling", key, _ve)
+                path = None
+
         # Cache file may be absent when the graph was skipped at save time (e.g. it
         # contained Triton kernels whose kernel_side_table indices are process-local
         # and cannot be serialized).  Fall back to a fresh compilation so the Triton
@@ -363,7 +405,7 @@ class AscendCompiler(CompilerInterface):
 
         from npugraph_ex.npu_fx_compiler import _CompiledFxArtifacts, _CompiledFxGraph
 
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             py_code = f.read()
         artifacts = _CompiledFxArtifacts()
         artifacts.py_code = py_code
