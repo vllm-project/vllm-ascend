@@ -1,0 +1,7 @@
+pr: 22071
+entries:
+  - category: feature
+    text: >-
+      Added opt-in MRV2 KV Trace to detect stale dummy KV addresses and
+      conflicting reads or writes in supported paged request layouts.
+      Enable it with `additional_config.kv_trace.enabled`.
