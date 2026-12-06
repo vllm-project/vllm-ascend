@@ -14,7 +14,9 @@ from tests.ut.core.test_dyntra_lb_scheduler import create_dyntra_lb_scheduler, m
 from tests.ut.core.test_score_encoder_cache_scheduler import _request as make_mm_request
 from tests.ut.kv_offload.utils import create_model_runner_output, create_request
 from vllm_ascend.ascend_config import FinegrainedTPConfig
+from vllm_ascend.core import encoder_cache
 from vllm_ascend.core.dyntra_lb_scheduler import DyntraLBPolicyMixin
+from vllm_ascend.core.encoder_cache import _normalize_encoder_schedule_result, allocate_encoder_inputs
 from vllm_ascend.core.recompute_scheduler import (
     AsyncDyntraLBRecomputeScheduler,
     AsyncRecomputeScheduler,
@@ -22,9 +24,9 @@ from vllm_ascend.core.recompute_scheduler import (
     RecomputeReqInfo,
     RecomputeScheduler,
     RecomputeSchedulerConfig,
-    _normalize_encoder_schedule_result,
 )
 from vllm_ascend.ec_manager.score_ec_manager import ScoreEncoderCacheManager
+from vllm_ascend.utils import vllm_version_is
 
 
 @pytest.fixture(autouse=True)
@@ -474,7 +476,10 @@ def test_running_multimodal_duplicate_cache_tracking():
         output = scheduler.schedule()
 
     assert output.scheduled_encoder_inputs[request.request_id] == [1]
-    allocate.assert_called_once_with(request, [1], [2])
+    if vllm_version_is("0.34.0"):
+        allocate.assert_called_once_with(request, [1], [2])
+    else:
+        allocate.assert_called_once_with(request, [1], [], [2], [])
     manager = scheduler.encoder_cache_manager
     assert {1, 2} <= refs_before_update[0]
     manager._check_invariant()
@@ -495,13 +500,14 @@ def test_normalize_encoder_schedule_result_preserves_contract(result):
 
 @pytest.mark.parametrize("with_connector", [False, True])
 def test_release_encoder_allocation_preserves_notifications(monkeypatch, with_connector):
+    monkeypatch.setattr(encoder_cache, "vllm_version_is", lambda _: True)
     monkeypatch.setattr(Scheduler, "_allocate_encoder_inputs", None, raising=False)
     scheduler = RecomputeScheduler.__new__(RecomputeScheduler)
     scheduler.encoder_cache_manager = MagicMock()
     scheduler.ec_connector = MagicMock() if with_connector else None
     request = SimpleNamespace(request_id="mm")
 
-    scheduler._allocate_encoder_inputs(request, [0, 2], [])
+    allocate_encoder_inputs(scheduler, request, [0], [2], [], [])
 
     assert scheduler.encoder_cache_manager.allocate.call_args_list == [call(request, 0), call(request, 2)]
     if scheduler.ec_connector is not None:
@@ -510,6 +516,7 @@ def test_release_encoder_allocation_preserves_notifications(monkeypatch, with_co
 
 @pytest.mark.parametrize("running", [False, True])
 def test_release_encoder_contract_in_both_schedule_paths(monkeypatch, running):
+    monkeypatch.setattr(encoder_cache, "vllm_version_is", lambda _: True)
     original_schedule = Scheduler._try_schedule_encoder_inputs
 
     def release_schedule(*args, **kwargs):
@@ -546,6 +553,7 @@ def test_release_encoder_contract_in_both_schedule_paths(monkeypatch, running):
 
 
 def test_main_encoder_allocation_uses_native_helper(monkeypatch):
+    monkeypatch.setattr(encoder_cache, "vllm_version_is", lambda _: False)
     native_allocate = MagicMock()
     monkeypatch.setattr(Scheduler, "_allocate_encoder_inputs", native_allocate, raising=False)
     scheduler = RecomputeScheduler.__new__(RecomputeScheduler)
@@ -553,8 +561,8 @@ def test_main_encoder_allocation_uses_native_helper(monkeypatch):
     scheduler.ec_connector = MagicMock()
     request = SimpleNamespace(request_id="mm")
 
-    scheduler._allocate_encoder_inputs(request, [1], [2])
+    allocate_encoder_inputs(scheduler, request, [1], [3], [2], [("old", 2)])
 
-    native_allocate.assert_called_once_with(request, [1], [2])
+    native_allocate.assert_called_once_with(request, [1], [3], [2], [("old", 2)])
     scheduler.encoder_cache_manager.allocate.assert_not_called()
     scheduler.ec_connector.update_state_after_alloc.assert_not_called()
