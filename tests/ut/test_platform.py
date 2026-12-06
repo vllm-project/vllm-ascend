@@ -30,6 +30,7 @@ from vllm_ascend.platform import (
     _narrow_visible_devices_to_device_ids,
     _normalize_sleep_backend,
     _setup_compile_backend,
+    _update_compilation_modes,
     _validate_deepseek_v4_tp_config,
     _validate_deepseek_v41_adaptive_config,
     _validate_draft_decode_context_parallel_config,
@@ -613,7 +614,107 @@ def test_setup_compile_backend_disables_static_kernel_flags_without_cudagraph():
     assert ascend_cfg["enable_super_kernel"] is False
 
 
-@pytest.mark.parametrize("use_custom_path", [True, False])
+def _xlite_config(full_mode):
+    return SimpleNamespace(
+        ascend_compilation_config=None,
+        xlite_graph_config=SimpleNamespace(enabled=True, full_mode=full_mode),
+    )
+
+
+@pytest.mark.parametrize(
+    "full_mode,user_cudagraph_mode,expected_eager,expected_cudagraph_mode",
+    [
+        pytest.param(
+            False, CUDAGraphMode.FULL_DECODE_ONLY, False, CUDAGraphMode.NONE, id="decode-only-full-decode-only"
+        ),
+        pytest.param(False, CUDAGraphMode.FULL_AND_PIECEWISE, False, CUDAGraphMode.PIECEWISE, id="decode-only-default"),
+        pytest.param(True, CUDAGraphMode.FULL_AND_PIECEWISE, True, CUDAGraphMode.NONE, id="full-mode-forces-eager"),
+    ],
+)
+def test_update_compilation_modes_xlite(full_mode, user_cudagraph_mode, expected_eager, expected_cudagraph_mode):
+    """Decode never gets a vLLM-side cudagraph because xlite owns it, so `not cudagraph_mode`
+    used to force eager for decode-only too, which shut torch.compile off for the vLLM-run
+    prefill. Only full mode, where xlite runs everything, needs eager."""
+    # A real CompilationConfig: the enforce_eager branch downstream touches splitting_ops.
+    config = SimpleNamespace(
+        compilation_config=CompilationConfig(
+            mode=CompilationMode.VLLM_COMPILE,
+            cudagraph_mode=user_cudagraph_mode,
+            splitting_ops=["vllm::mla_forward"],
+        ),
+        model_config=SimpleNamespace(enforce_eager=False, is_encoder_decoder=False),
+        additional_config=None,
+        speculative_config=None,
+    )
+
+    _update_compilation_modes(config, _xlite_config(full_mode))
+
+    assert config.model_config.enforce_eager is expected_eager
+    assert config.compilation_config.cudagraph_mode == expected_cudagraph_mode
+
+
+def _cudagraph_none_compile_config(mode):
+    """Minimal config for the cudagraph==NONE branch of _setup_compile_backend."""
+    return SimpleNamespace(
+        compilation_config=CompilationConfig(
+            mode=mode,
+            cudagraph_mode=CUDAGraphMode.NONE,
+            splitting_ops=["vllm::mla_forward"],
+        ),
+        additional_config={
+            "ascend_compilation_config": {
+                "enable_npugraph_ex": True,
+                "enable_static_kernel": True,
+                "enable_super_kernel": True,
+            }
+        },
+        model_config=SimpleNamespace(enforce_eager=False),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=1,
+            data_parallel_size=1,
+            all2all_backend="allgather_reducescatter",
+            use_sequence_parallel_moe=False,
+        ),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=16, max_num_scheduled_tokens=None),
+        _set_cudagraph_sizes=lambda: None,
+    )
+
+
+@pytest.mark.parametrize(
+    "xlite_graph_config,expected_mode,expected_npugraph_ex",
+    [
+        pytest.param(
+            SimpleNamespace(enabled=True, full_mode=False), CompilationMode.VLLM_COMPILE, True, id="decode-only"
+        ),
+        pytest.param(SimpleNamespace(enabled=True, full_mode=True), CompilationMode.NONE, False, id="full-mode"),
+        pytest.param(SimpleNamespace(enabled=False, full_mode=False), CompilationMode.NONE, False, id="non-xlite"),
+        pytest.param(None, CompilationMode.NONE, False, id="no-ascend-config"),
+    ],
+)
+def test_setup_compile_backend_keeps_compile_for_xlite_decode_only(
+    xlite_graph_config, expected_mode, expected_npugraph_ex
+):
+    """Without cudagraphs the backend defaults the mode to NONE and disables npugraph_ex.
+
+    Decode-only has no vLLM-side cudagraph because xlite owns decode, but its prefill runs
+    on the native model in vLLM just like the ACL path. Its compilation, including the
+    npugraph_ex graph mode, is kept so the prefill behaves like ACL.
+    """
+    config = _cudagraph_none_compile_config(CompilationMode.VLLM_COMPILE)
+    ascend_config = None
+    if xlite_graph_config is not None:
+        ascend_config = SimpleNamespace(xlite_graph_config=xlite_graph_config)
+
+    _setup_compile_backend(config, compile_backend="test_backend", ascend_config=ascend_config)
+
+    assert config.compilation_config.mode == expected_mode
+    ascend_cfg = config.additional_config["ascend_compilation_config"]
+    assert ascend_cfg["enable_npugraph_ex"] is expected_npugraph_ex
+    # The graph-side kernels need a vLLM-side cudagraph and stay off.
+    assert ascend_cfg["enable_static_kernel"] is False
+    assert ascend_cfg["enable_super_kernel"] is False
+
+
 def test_platform_startup_log_directory(tmp_path, monkeypatch, use_custom_path):
     import vllm_ascend.ascend_config as ascend_config
     import vllm_ascend.logger as ascend_logger

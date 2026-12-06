@@ -901,6 +901,7 @@ class NPUPlatform(Platform):
             vllm_config,
             compile_backend=cls.get_compile_backend(),
             enable_shared_expert_dp=ascend_config.enable_shared_expert_dp,
+            ascend_config=ascend_config,
         )
 
         # 8.Setup worker class, custom ops and scheduler (ascend_config -> vllm_config).
@@ -1648,7 +1649,10 @@ def _update_compilation_modes(vllm_config: VllmConfig, ascend_config: AscendConf
             compilation_config.cudagraph_mode = cudagraph_mode = CUDAGraphMode((decode_mode.value, mixed_mode.value))
         if spec_config and spec_config.enforce_eager is None and cudagraph_mode:
             spec_config.enforce_eager = enforce_eager
-        enforce_eager = enforce_eager or not cudagraph_mode or xlite_config.full_mode or not cudagraph_mode.mixed_mode()
+        # Full mode runs everything in xlite, so vLLM needs no graph. Decode-only still runs
+        # prefill in vLLM and must not be forced to eager here.
+        if xlite_config.full_mode:
+            enforce_eager = enforce_eager or not cudagraph_mode or not cudagraph_mode.mixed_mode()
         model_config.enforce_eager = enforce_eager
         logger.info_once(
             "Xlite graph enabled; falling back `compilation_config.cudagraph_mode` to %s (enforce_eager: %s)",
@@ -1692,6 +1696,7 @@ def _setup_compile_backend(
     compile_backend: str,
     *,
     enable_shared_expert_dp: bool = False,
+    ascend_config: AscendConfig | None = None,
 ) -> None:
     """Recompute cudagraph sizes and setup the compile backend.
 
@@ -1775,7 +1780,15 @@ def _setup_compile_backend(
     compilation_config.oot_compiler = compile_backend
     compilation_config.use_inductor = False
     graph_mode = compilation_config.cudagraph_mode
-    if graph_mode == CUDAGraphMode.NONE:
+    xlite_cfg = ascend_config.xlite_graph_config if ascend_config is not None else None
+    xlite_decode_only = xlite_cfg is not None and xlite_cfg.enabled and not xlite_cfg.full_mode
+    if xlite_decode_only:
+        # Decode-only runs the prefill in vLLM on the native model, like the ACL path, so
+        # its compilation (including npugraph_ex) is kept. vLLM captures no decode graph
+        # because xlite owns decode, so the graph-side kernels stay off.
+        additional_config["ascend_compilation_config"]["enable_static_kernel"] = False
+        additional_config["ascend_compilation_config"]["enable_super_kernel"] = False
+    elif graph_mode == CUDAGraphMode.NONE:
         compilation_config.mode = CompilationMode.NONE
         additional_config["ascend_compilation_config"]["enable_npugraph_ex"] = False
         additional_config["ascend_compilation_config"]["enable_static_kernel"] = False
