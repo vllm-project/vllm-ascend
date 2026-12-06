@@ -1411,6 +1411,9 @@ class TestKVCacheStoreSendingThread(unittest.TestCase):
             token_database=db,
             block_size=16,
             tp_rank=0,
+            # tp_size=2 keeps the layout legal under the DCP write-ownership
+            # invariant (dcp_size must divide tp_size * pcp_size).
+            tp_size=2,
             dcp_size=2,
             put_step=1,
             kv_role="kv_producer",
