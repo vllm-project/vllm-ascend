@@ -96,6 +96,7 @@ from vllm_ascend.ops.triton.sample.thinking_budget import (
     _load_effective_token_ascend,
     _update_committed_marker_cache_kernel_ascend,
 )
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.sample.apply_top_k_top_p import apply_top_k_top_p
 from vllm_ascend.worker.v2.sample.bad_words import apply_bad_words
 from vllm_ascend.worker.v2.sample.gumbel import apply_temperature
@@ -269,7 +270,15 @@ def register_triton_kernels() -> None:
     # install its kernel overrides.
     from vllm.triton_utils.dispatcher import register_kernels
 
-    register_kernels(TRITON_KERNEL_OVERRIDES)
+    overrides = TRITON_KERNEL_OVERRIDES
+    if not vllm_version_is("0.34.0"):
+        # The main sampler's public wrapper otherwise selects a GPU-only
+        # Triton path or a generic fallback before it reaches the NPU override.
+        overrides = {
+            **overrides,
+            "vllm.v1.sample.ops.topk_topp_sampler.apply_top_k_top_p": apply_top_k_top_p,
+        }
+    register_kernels(overrides)
     logger.info(
         "Registered %d NPU Triton kernel overrides",
         len(TRITON_KERNEL_OVERRIDES),

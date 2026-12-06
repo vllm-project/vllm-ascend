@@ -206,7 +206,7 @@ def test_host_mirror_mapping_shared_across_groups_and_scheduling_steps(monkeypat
     worker._per_layer_mirrored = set()
     worker._submitted_mirror_layers = set()
     manager._gathered_kv_write_mask = torch.tensor([True, True, False, True, True, False])
-    scheduler = NS(kv_connector_metadata=object(), has_sync_kv_loads=True)
+    scheduler = NS(kv_connector_metadata=object(), has_sync_kv_loads=True, has_pending_kv_transfers=False)
     draft_meta = metadata(decode=False)
     for md in (meta, draft_meta):
         md.hisparse_num_write_tokens = 6
@@ -258,7 +258,7 @@ def test_capture_and_real_forward_keep_query_and_scatter_input_addresses():
     assert captured_states.shape == local.idx_mapping.shape
     captured_slots = cache.slot_mapping
     prepare_pcp_query_metadata(meta, states, local.idx_mapping, 1)
-    scheduler = NS(kv_connector_metadata=object(), has_sync_kv_loads=True)
+    scheduler = NS(kv_connector_metadata=object(), has_sync_kv_loads=True, has_pending_kv_transfers=False)
     connector.pre_forward(scheduler, local, {"layer0": meta, "indexer": NS()})
     assert captured_states.data_ptr() == meta.hisparse_request_state_indices.data_ptr()
     assert captured_states.tolist() == [7, 9]
