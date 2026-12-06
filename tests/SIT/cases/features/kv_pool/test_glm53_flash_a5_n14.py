@@ -120,8 +120,9 @@ def _leg(use_pool: bool, case_name: str):
             max_num_batched_tokens=POOL_BATCHED_TOKENS,
             gpu_memory_utilization=0.85,
             quantization="ascend",
-            enable_prefix_caching=True,
-            mamba_cache_mode="align",
+            # Pool leg keeps the local prefix cache off so every R2/R3 hit is
+            # an external pool hit; the control leg serves the prefix locally.
+            enable_prefix_caching=not use_pool,
             enable_chunked_prefill=True,
             async_scheduling=True,
             enforce_eager=True,
@@ -167,9 +168,6 @@ def test_glm53_flash_a5_memcache_ssd_130k() -> None:
             replicas=1,
             lcm_block_size=POOL_LCM_BLOCK_SIZE,
             min_hit_tokens=MIN_POOL_HIT_TOKENS,
-            # Hybrid Mamba keeps local state for alignment; reset it so R2/R3
-            # hits come from the external pool.
-            reset_local_cache=True,
             # MoE greedy output is not token-identical across cold/hit rounds.
             check_output=False,
             tag="nightly-a5-n14",
@@ -188,7 +186,5 @@ def test_glm53_flash_a5_memcache_ssd_130k() -> None:
         perf_prompt_tokens=POOL_PERF_PROMPT_TOKENS,
         perf_shared_tokens=POOL_PERF_SHARED_TOKENS,
         perf_seed_block_tokens=POOL_LCM_BLOCK_SIZE,
-        perf_reset_local=True,
-        perf_seed_concurrency=True,
         perf_assert_equal_hits=True,
     )
