@@ -121,6 +121,7 @@ estimated_times:
   tests/e2e/pull_request/two_card/model_runner_v2/test_qwen3_6_dflash.py: 360
   tests/e2e/pull_request/two_card/model_runner_v2/test_qwen3_6_dspark.py: 510
   tests/e2e/pull_request/two_card/model_runner_v2/test_qwen3_6_mtp.py: 1050
+  tests/e2e/pull_request/two_card/model_runner_v2/test_qwen3_8_dspine.py: 450
   tests/e2e/pull_request/two_card/model_runner_v2/test_qwen3_8_lilicorr.py: 500
   tests/e2e/pull_request/two_card/model_runner_v2/test_qwen3_8b_dspark_batch_sharded.py: 240
   tests/e2e/pull_request/two_card/model_runner_v2/test_spec_decode_data_parallel.py: 350
