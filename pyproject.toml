@@ -32,7 +32,7 @@ requires = [
     "arctic-inference==0.1.1",
     "memfabric-hybrid===1.5.0.dev20261203",
     "memcache-hybrid===1.5.0.dev20261203",
-    "triton-ascend===3.6.0+dev20261202"
+    "triton-ascend===3.6.0.post2"
 ]
 build-backend = "setuptools.build_meta"
 
