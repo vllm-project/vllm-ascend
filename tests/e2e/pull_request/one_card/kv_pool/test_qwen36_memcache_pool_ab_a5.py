@@ -25,6 +25,7 @@ from tests.e2e.conftest import VllmRunner, wait_until_npu_memory_free
 from tests.e2e.pull_request.kv_pool_watch import (
     POOL_SECRET,
     build_pool_accuracy_prompt,
+    ensure_memcache_transfer,
     run_pool_ab,
     run_pool_hit_sequence,
 )
@@ -43,6 +44,10 @@ POOL_MAX_MODEL_LEN = max(POOL_PROMPT_TOKENS, POOL_PERF_PROMPT_TOKENS) + 128
 # Pilot floor: the exact C8 hit-token count is calibrated after the first run.
 MIN_POOL_HIT_TOKENS = 8 * POOL_BLOCK_SIZE
 CASE_NAME = "qwen36_27b_w8a8c8_tp1_memcache"
+# Probe the whole on-board full mesh: the pool's data plane is board-wide even
+# when the engine claims one die, and a missing data plane hangs LocalService
+# startup instead of failing.
+MEMCACHE_PROBE_RANKS = 8
 
 POOL_KV_TRANSFER_CONFIG = {
     "kv_connector": "AscendStoreConnector",
@@ -124,6 +129,7 @@ def _leg(use_pool: bool, case_name: str):
 )
 @wait_until_npu_memory_free(target_free_percentage=0.8)
 def test_qwen36_27b_w8a8c8_tp1_memcache_pool_ab_a5() -> None:
+    ensure_memcache_transfer("device_urma", MEMCACHE_PROBE_RANKS)
     tokenizer = AutoTokenizer.from_pretrained(MODEL, trust_remote_code=True)
     prompt_ids = build_pool_accuracy_prompt(tokenizer, POOL_PROMPT_TOKENS, POOL_MAX_MODEL_LEN)
 
