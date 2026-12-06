@@ -1,0 +1,4 @@
+pr: 24711
+entries:
+  - category: performance
+    text: Route GLM-5.3 sparse attention with packed INT8 KV cache and 64-dimensional RoPE to the vLLM Ascend custom kernel when custom ops are available.

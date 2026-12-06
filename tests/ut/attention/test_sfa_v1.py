@@ -214,6 +214,60 @@ class TestAscendSFADeviceOperator(TestBase):
         self.assertIsNone(mock_sfa.call_args.kwargs["key_rope"])
         self.assertTrue(mock_sfa.call_args.kwargs["return_softmax_lse"])
 
+    def test_execute_sparse_flash_attention_packed_int8_dispatch(self):
+        impl, _, _, indices, metadata, query_lengths, kv_lengths = self._make_common_inputs()
+        impl.is_kimi_k31 = False
+        q_nope = torch.zeros(3, 4, 512, dtype=torch.bfloat16)
+        output = torch.zeros_like(q_nope)
+
+        for enabled, dtype, rope_dim, row_bytes, state, expect_custom in (
+            (True, torch.int8, 64, 656, AscendAttentionState.PrefillNoCache, True),
+            (True, torch.int8, 64, 656, AscendAttentionState.DecodeOnly, True),
+            (False, torch.int8, 64, 656, AscendAttentionState.DecodeOnly, False),
+            (True, torch.float8_e4m3fn, 64, 656, AscendAttentionState.DecodeOnly, False),
+            (True, torch.int8, 32, 592, AscendAttentionState.DecodeOnly, False),
+            (True, torch.int8, 64, 640, AscendAttentionState.DecodeOnly, False),
+        ):
+            with (
+                self.subTest(enabled=enabled, dtype=dtype, rope_dim=rope_dim, row_bytes=row_bytes, state=state),
+                patch.object(
+                    torch.ops._C_ascend,
+                    "npu_kv_quant_sparse_flash_attention_vllm",
+                    create=True,
+                    return_value=(output, None, None),
+                ) as custom_qsfa,
+                patch(
+                    "vllm_ascend.device.device_op.torch_npu.npu_kv_quant_sparse_flash_attention",
+                    create=True,
+                    return_value=output,
+                ) as builtin_qsfa,
+            ):
+                impl.use_custom_qsfa_packed_int8 = enabled
+                impl.qk_rope_head_dim = rope_dim
+                metadata.attn_state = state
+                q_rope = torch.zeros(3, 4, rope_dim, dtype=q_nope.dtype)
+                kv = torch.empty(4, 128, 1, row_bytes, dtype=dtype)
+                result = DeviceOperator.execute_sparse_flash_attention_process(
+                    impl, q_nope, q_rope, (kv,), indices, metadata, query_lengths, kv_lengths
+                )
+                self.assertIs(result, output)
+                self.assertEqual(custom_qsfa.call_count, int(expect_custom))
+                self.assertEqual(builtin_qsfa.call_count, int(not expect_custom))
+                if expect_custom:
+                    self.assertFalse(custom_qsfa.call_args.kwargs["return_softmax_lse"])
+
+    def test_custom_qsfa_requires_enabled_and_registered_operator(self):
+        for enabled, registered in ((True, True), (True, False), (False, True)):
+            ops = SimpleNamespace()
+            if registered:
+                ops.npu_kv_quant_sparse_flash_attention_vllm = MagicMock()
+            with (
+                self.subTest(enabled=enabled, registered=registered),
+                patch("vllm_ascend.utils.enable_custom_op", return_value=enabled),
+                patch.object(torch.ops, "_C_ascend", ops),
+            ):
+                self.assertIs(DeviceOperator.is_custom_qsfa_available(), enabled and registered)
+
     def test_execute_sparse_flash_attention_c8_returns_softmax_components(self):
         (
             impl,
