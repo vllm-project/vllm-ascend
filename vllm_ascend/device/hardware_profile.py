@@ -146,6 +146,8 @@ class HardwareCapability(Enum):
     INPLACE_PARTIAL_ROTARY_MUL_NEGATE_SIN = auto()
     # CANN FP8 indexer quantization plus separate page-strided K/scale writes.
     INDEXER_QUANT_CACHE = auto()
+    # BF16 packed SFA key normalization for large batches; other shapes fall back.
+    STRIDED_INDEXER_PREFILL_NORM = auto()
     # Prepare per-token INT8 KDA projection inputs before the BFG stream wait.
     KDA_INT8_QUANT_OVERLAP = auto()
     # Native sparse indexer ABI with INT8 Q/K, FP16 scales and FP32 scores.
@@ -543,6 +545,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.FLA_GDN_PREFILL_CHUNK32,
                     HardwareCapability.FP8_ATTENTION,
                     HardwareCapability.INDEXER_QUANT_CACHE,
+                    HardwareCapability.STRIDED_INDEXER_PREFILL_NORM,
                     HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
                     HardwareCapability.GRAPH_MM_REDUCE_SCATTER_FUSION,
                     HardwareCapability.GRAPH_MULS_ADD_FUSION,

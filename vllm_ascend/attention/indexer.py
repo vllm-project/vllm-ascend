@@ -76,6 +76,7 @@ if not vllm_version_is("0.34.0"):
     from vllm.v1.kv_cache_interface import KVCacheLayerConfig
 
 if HAS_TRITON:
+    from vllm_ascend.ops.indexer_layernorm import normalize_indexer_key
     from vllm_ascend.ops.triton.indexer_quant_cache_int8 import (
         indexer_quant_cache_int8,
         register_indexer_quant_cache_int8_warmup,
@@ -488,6 +489,9 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         # Cache-write gathers for parallel layouts: PCP all-gathers every
         # non-replicated token across the CP group. Base layout is a no-op.
         parallel_config = get_current_vllm_config().parallel_config
+        self._use_strided_key_norm = HAS_TRITON and get_current_hardware_profile().supports(
+            HardwareCapability.STRIDED_INDEXER_PREFILL_NORM
+        )
         self.use_pcp = parallel_config.prefill_context_parallel_size > 1
         self._is_pcp_decode_sharded = parallel_config.pcp_shard_decode_requests
         self._use_fused_cache_store = (
@@ -809,7 +813,11 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         kw = projected_kw
         k_li = kw[:, : self.head_dim]
         indexer_weights = kw[:, self.head_dim :]
-        k_li = self.k_norm(k_li).unsqueeze(1)
+        if self._use_strided_key_norm:
+            k_li = normalize_indexer_key(k_li, self.k_norm)
+        else:
+            k_li = self.k_norm(k_li)
+        k_li = k_li.unsqueeze(1)
         k_li = k_li.view(-1, 1, self.head_dim)
 
         if self.qk_rope_head_dim and HAS_TRITON:
