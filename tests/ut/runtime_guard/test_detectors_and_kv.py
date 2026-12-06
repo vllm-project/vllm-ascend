@@ -27,6 +27,7 @@ import pytest
 import torch
 
 from vllm_ascend.observability.runtime_guard.action.actions import ActionContext
+from vllm_ascend.observability.runtime_guard.detector.draft_logits_finite import DraftLogitsFiniteDetector
 from vllm_ascend.observability.runtime_guard.detector.manager import AfterSampleCpuSnapshot, DetectorManager
 from vllm_ascend.observability.runtime_guard.detector.token_repeat import (
     TokenRepeatDetector,
@@ -1622,3 +1623,272 @@ def test_bug4_block_ids_v2_gpu_row_when_no_host_np():
         req_states=SimpleNamespace(req_id_to_index={"r0": 0}),
     )
     assert block_ids_for_request(runner, "r0") == [7, 8]
+
+
+def _draft_detector(tmp_path: Path, *, enabled: bool = True) -> DraftLogitsFiniteDetector:
+    from vllm_ascend.observability.runtime_config.config import RuntimeConfig
+    from vllm_ascend.observability.runtime_guard.io import RequestIoSnapshotManager
+    from vllm_ascend.observability.runtime_guard.state import RequestGuardStore
+
+    RequestGuardStore.reset_for_tests()
+    RequestIoSnapshotManager.reset_for_tests()
+    cfg = RuntimeConfig(
+        config_path=tmp_path / f"c_draft_{int(enabled)}.json",
+        report_dir=tmp_path / f"r_draft_{int(enabled)}",
+        ensure_file=True,
+        hot_reload=False,
+    )
+    cfg._data["detector"]["draft_logits_finite"]["enabled"] = enabled
+    det = DraftLogitsFiniteDetector(runtime_config=cfg, runner=SimpleNamespace(tp_rank=0))
+    det.refresh_from_config()
+    return det
+
+
+def test_draft_logits_finite_gate_attribution_and_kind(tmp_path: Path):
+    """Async gate resolves at check_deferred; boundaries attribute rows."""
+    import torch
+
+    det = _draft_detector(tmp_path)
+
+    # Two requests: r0 owns draft row 0, r1 owns rows 1-2. Row 2 has NaN.
+    draft = torch.tensor(
+        [
+            [1.0, 2.0],
+            [0.5, -1.0],
+            [float("nan"), 3.0],
+        ]
+    )
+    assert (
+        det.check_all(
+            draft_logits=draft,
+            req_ids=["r0", "r1"],
+            cu_num_draft_tokens=[1, 3],
+        )
+        == []
+    )
+
+    alerts = det.check_deferred()
+    assert len(alerts) == 1
+    alert = alerts[0]
+    assert alert.incident_type == "draft_logits_finite"
+    assert alert.req_id == "r1"
+    assert alert.req_idx == 1
+    assert alert.is_ill is True
+    assert alert.ill_type == 4  # ILL_TYPE_NAN
+    assert alert.detail["stage"] == "draft_verify"
+    assert alert.detail["finite_kind"] == "nan"
+    assert alert.detail["bad_rows"] == [2]
+    assert alert.detail["violation"] == "non_finite_draft_logits"
+
+    # Already delivered: the deferred queue is drained.
+    assert det.check_deferred() == []
+
+    RequestGuardStore.reset_for_tests()
+    RequestIoSnapshotManager.reset_for_tests()
+
+
+def test_draft_logits_finite_pos_inf_and_clean_batch(tmp_path: Path):
+    """A clean batch stays silent; +Inf rows report kind pos_inf."""
+    import torch
+
+    det = _draft_detector(tmp_path)
+
+    clean = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+    assert (
+        det.check_all(
+            draft_logits=clean,
+            req_ids=["r0", "r1"],
+            cu_num_draft_tokens=[1, 2],
+        )
+        == []
+    )
+    assert det.check_deferred() == []
+
+    inf_draft = torch.tensor([[1.0, float("inf")], [0.5, -1.0]])
+    assert (
+        det.check_all(
+            draft_logits=inf_draft,
+            req_ids=["r0", "r1"],
+            cu_num_draft_tokens=[1, 2],
+        )
+        == []
+    )
+    alerts = det.check_deferred()
+    assert len(alerts) == 1
+    assert alerts[0].req_id == "r0"
+    assert alerts[0].detail["finite_kind"] == "pos_inf"
+    assert alerts[0].detail["bad_rows"] == [0]
+
+    RequestGuardStore.reset_for_tests()
+    RequestIoSnapshotManager.reset_for_tests()
+
+
+def test_draft_logits_finite_never_guesses_and_skips(tmp_path: Path):
+    """A1: unusable boundaries warn instead of alerting; skip + off stay quiet."""
+    import torch
+
+    det = _draft_detector(tmp_path)
+
+    # A1: attribution follows the caller's declared boundaries. Rows inside
+    # the covered range are attributed (contract, not guess); rows outside
+    # the coverage are warned as unresolved, never guessed.
+    draft = torch.tensor([[1.0, float("nan")], [0.5, -1.0], [2.0, 3.0]])
+    assert (
+        det.check_all(
+            draft_logits=draft,
+            req_ids=["r0", "r1"],
+            cu_num_draft_tokens=[1, 2],  # covers rows 0-1 only; row 2 uncovered
+        )
+        == []
+    )
+    alerts = det.check_deferred()
+    assert len(alerts) == 1
+    assert alerts[0].req_id == "r0"
+    assert alerts[0].detail["bad_rows"] == [0]
+
+    # Wrong boundary length: unusable → skip the batch entirely.
+    assert (
+        det.check_all(
+            draft_logits=draft,
+            req_ids=["r0", "r1"],
+            cu_num_draft_tokens=[1, 2, 3],
+        )
+        == []
+    )
+    assert det.check_deferred() == []
+
+    # Whole-batch skip (report.max_per_req write-full): no gate, no alert.
+    assert (
+        det.check_all(
+            draft_logits=draft,
+            req_ids=["r0", "r1"],
+            cu_num_draft_tokens=[1, 3],
+            skip_req_ids={"r0", "r1"},
+        )
+        == []
+    )
+    assert det.check_deferred() == []
+
+    # Disabled mid-flight: pending gates are dropped, not delivered.
+    assert (
+        det.check_all(
+            draft_logits=torch.tensor([[1.0, float("nan")], [0.5, -1.0], [2.0, 3.0]]),
+            req_ids=["r0", "r1"],
+            cu_num_draft_tokens=[1, 3],
+        )
+        == []
+    )
+    det._enabled = False
+    assert det.check_deferred() == []
+    assert not det._pending_gates
+
+    # Never-enabled detector stays silent even on a direct call.
+    off = _draft_detector(tmp_path, enabled=False)
+    assert (
+        off.check_all(
+            draft_logits=torch.tensor([[float("nan"), 1.0]]),
+            req_ids=["r0"],
+            cu_num_draft_tokens=[1],
+        )
+        == []
+    )
+    assert off.check_deferred() == []
+
+    RequestGuardStore.reset_for_tests()
+    RequestIoSnapshotManager.reset_for_tests()
+
+
+def test_draft_logits_finite_cache_mode_gates_only_verifier_rows(tmp_path: Path):
+    """DraftLogitsCache path: gate only scheduled slots x drafted steps.
+
+    zhaochuang001 review on #24755: on current vLLM the runner passes a
+    DraftLogitsCache whose ``values`` are indexed by request slot and draft
+    step. Non-contiguous slots must be gathered individually, steps beyond
+    a request's draft count hold fill values, and a NaN in an unused slot
+    must never fire. A batch-sharded cache (row_mapping set) is skipped —
+    the NPU rejection sampler rejects it too.
+    """
+    import torch
+
+    det = _draft_detector(tmp_path)
+
+    # Cache values: [num_rows=6, num_steps=3, V=3]. Non-contiguous slots:
+    # r0 -> row 5, r1 -> row 2; each drafts 2 steps. Metadata arrives as the
+    # device tensors the verifier itself reads: idx_mapping slots and
+    # cu_num_logits (per-request counts = diff - 1 = [2, 2]).
+    values = torch.zeros(6, 3, 3)
+    cache = SimpleNamespace(values=values, row_mapping=None)
+    slots = torch.tensor([5, 2])
+    cu_logits = torch.tensor([3, 6, 9])
+
+    # NaN in an UNUSED slot (row 0) and in slot 5's step 2 (beyond r0's
+    # drafted steps): neither is in the verifier read set — no fire.
+    values[0, 0, 1] = float("nan")
+    values[5, 2, 0] = float("inf")
+    assert (
+        det.check_all(
+            draft_logits=cache,
+            req_ids=["r0", "r1"],
+            draft_row_slots=slots,
+            cu_num_logits_dev=cu_logits,
+        )
+        == []
+    )
+    assert det.check_deferred() == []
+
+    # NaN inside a drafted step of slot 2 (r1): fires with kind + cache row.
+    values[2, 1, 2] = float("nan")
+    assert (
+        det.check_all(
+            draft_logits=cache,
+            req_ids=["r0", "r1"],
+            draft_row_slots=slots,
+            cu_num_logits_dev=cu_logits,
+        )
+        == []
+    )
+    alerts = det.check_deferred()
+    assert len(alerts) == 1
+    assert alerts[0].req_id == "r1"
+    assert alerts[0].req_idx == 1
+    assert alerts[0].detail["finite_kind"] == "nan"
+    assert alerts[0].detail["cache_row"] == 2
+
+    # Batch-sharded cache (row_mapping set): skipped, consistent with the
+    # NPU rejection sampler.
+    sharded = SimpleNamespace(values=values, row_mapping=torch.zeros(6, dtype=torch.int32))
+    assert (
+        det.check_all(
+            draft_logits=sharded,
+            req_ids=["r0", "r1"],
+            draft_row_slots=slots,
+            cu_num_logits_dev=cu_logits,
+        )
+        == []
+    )
+    assert det.check_deferred() == []
+
+    # Missing slot mapping (cache mode): skipped, never guessed.
+    assert (
+        det.check_all(
+            draft_logits=cache,
+            req_ids=["r0", "r1"],
+            cu_num_logits_dev=cu_logits,
+        )
+        == []
+    )
+    assert det.check_deferred() == []
+
+    # Unsupported type: skipped.
+    assert (
+        det.check_all(
+            draft_logits=object(),
+            req_ids=["r0"],
+            cu_num_draft_tokens=[1],
+        )
+        == []
+    )
+    assert det.check_deferred() == []
+
+    RequestGuardStore.reset_for_tests()
+    RequestIoSnapshotManager.reset_for_tests()
