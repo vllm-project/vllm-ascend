@@ -1,13 +1,3 @@
-# Per-file estimated execution time in seconds.
-# Used for load-balanced partitioning by select_tests.py.
-# Updated periodically by the schedule_e2e_test workflow.
-# Unlisted tests default to 600s (10 minutes). File-level only:
-# bucketing and precision testing both work on files, so
-# ``::nodeid`` (method-level) entries are not supported.
-#
-# Kept separate from test_config.yaml so estimated-time-only PRs
-# do not trigger the full CI suite.
-
 estimated_times:
   tests/e2e/pull_request/one_card/test_tilelang_integration.py: 180
   tests/e2e/pull_request/one_card/test_dsv41_adaptive_graph.py: 60
@@ -192,7 +182,7 @@ estimated_times:
   tests/e2e/pull_request/four_card/test_qwen38_pd_pool.py: 1200
   tests/e2e/pull_request/four_card/test_sparse_hccl_checkpoint.py: 220
   tests/e2e/pull_request/four_card/context_parallel/pool/test_deepseek_v4_pool.py: 970
-  tests/e2e/pull_request/sixteen_card/test_deepseek_v4_pd_pool.py: 2400
+  tests/e2e/pull_request/sixteen_card/test_deepseek_v4_pd_pool.py: 2500
   tests/e2e/pull_request/two_card/test_gemma4.py: 310
   tests/e2e/pull_request/four_card/test_minimax_m3.py: 380
   tests/e2e/pull_request/four_card/test_kimi_k3.py: 620
