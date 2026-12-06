@@ -39,14 +39,22 @@ TARGET_LM_HEAD_WEIGHT_NAMES = (
 def _find_safetensors_weight(
     model_path: Path,
     weight_names: tuple[str, ...],
+    *,
+    fallback_weight_names: tuple[str, ...] = (),
 ) -> tuple[Path, str]:
     """Locate one target tensor without loading unrelated checkpoint shards."""
+    fallback = None
     for index_path in sorted(model_path.glob("*.safetensors.index.json")):
         with index_path.open(encoding="utf-8") as index_file:
             weight_map = json.load(index_file).get("weight_map", {})
         for weight_name in weight_names:
             if shard_name := weight_map.get(weight_name):
                 return model_path / shard_name, weight_name
+        if fallback is None:
+            for weight_name in fallback_weight_names:
+                if shard_name := weight_map.get(weight_name):
+                    fallback = model_path / shard_name, weight_name
+                    break
 
     for shard_path in sorted(model_path.glob("*.safetensors")):
         with safe_open(shard_path, framework="pt", device="cpu") as shard:
@@ -54,7 +62,14 @@ def _find_safetensors_weight(
         for weight_name in weight_names:
             if weight_name in shard_keys:
                 return shard_path, weight_name
+        if fallback is None:
+            for weight_name in fallback_weight_names:
+                if weight_name in shard_keys:
+                    fallback = shard_path, weight_name
+                    break
 
+    if fallback is not None:
+        return fallback
     raise KeyError(f"None of {weight_names!r} was found in the target checkpoint at {model_path}.")
 
 
@@ -65,6 +80,8 @@ def load_quarot_target_layer(
     weight_names: tuple[str, ...],
     rotation: torch.Tensor | None,
     label: str,
+    *,
+    fallback_weight_names: tuple[str, ...] = (),
 ) -> None:
     """Load one target vocab shard into the draft's unrotated hidden basis.
 
@@ -73,6 +90,7 @@ def load_quarot_target_layer(
     shard_path, weight_name = _find_safetensors_weight(
         target_model_path,
         weight_names,
+        fallback_weight_names=fallback_weight_names,
     )
     shard_indices = getattr(layer, "shard_indices", None)
     if shard_indices is None:
@@ -170,7 +188,21 @@ def align_draft_weights(model, projection, vllm_config):
                 params_dtype=weight.dtype,
                 prefix=prefix,
             )
-        load_quarot_target_layer(layer, vllm_config.model_config.model, weight_names, rotation, f"draft {name}.weight")
+        # Tied checkpoints may serialize only the input embedding. Search
+        # every shard for a separate head before using that shared weight.
+        fallback_weight_names = (
+            TARGET_EMBED_WEIGHT_NAMES
+            if name == "lm_head" and getattr(target_config, "tie_word_embeddings", False)
+            else ()
+        )
+        load_quarot_target_layer(
+            layer,
+            vllm_config.model_config.model,
+            weight_names,
+            rotation,
+            f"draft {name}.weight",
+            fallback_weight_names=fallback_weight_names,
+        )
         layer.quant_method.process_weights_after_loading(layer)
         setattr(owner, name, layer)
         setattr(model, own_flag, True)
