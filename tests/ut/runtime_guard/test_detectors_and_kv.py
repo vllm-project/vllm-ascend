@@ -1858,11 +1858,13 @@ def test_spec_acceptance_clamps_corrupt_accepted_count(tmp_path: Path, monkeypat
     # Warm the window with fully-accepted steps (acc=4: 3 drafts + bonus).
     for _ in range(3):
         assert det.check_one(0, "r", None, accepted_token_num=4, sampled_ids=[1, 2, 3, 4], draft_len_hint=3) is None
-    # Corrupt count: acc=10 with draft_len=3 -> accepted_draft clamps to 3,
-    # so rate stays at 1.0 instead of inflating to 3.0. The high side trips
-    # (rate 1.0 > 0.96, len 3.0 > 2.8) and the report shows the clamped count.
+    # Corrupt count: acc=10 with draft_len=3 -> acc clamps to draft_len + 1
+    # (4), accepted_draft clamps to 3, so rate stays at 1.0 instead of
+    # inflating to 3.0. The high side trips (rate 1.0 > 0.96, len 3.0 > 2.8)
+    # and the report shows the clamped counts consistently.
     alert = det.check_one(0, "r", None, accepted_token_num=10, sampled_ids=[1, 2, 3, 4], draft_len_hint=3)
     assert alert is not None
+    assert alert.detail["accepted_count"] == 4
     assert alert.detail["accepted_draft_count"] == 3
     assert alert.detail["acceptance_rate"] == 1.0
 
