@@ -16,6 +16,7 @@ from vllm_ascend.attention.mla_v1 import (
     ChunkedContextMetadata,
     DecodeMLAPreprocessResult,
     AscendMLADecodeMetadata,
+    AscendFlashMLAImpl,
     AscendFlashMLAMetadataBuilder,
     AscendMLABackend,
     AscendMLAImpl,
@@ -1037,5 +1038,5 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
         return reorganized_kv_c_normed, reorganized_k_pe
 
 
-class AscendFlashMlaDCPImpl(AscendMlaDCPImpl):
-    use_flashmla = True
+class AscendFlashMlaDCPImpl(AscendMlaDCPImpl, AscendFlashMLAImpl):
+    """Use the DCP execution path with the FlashMLA implementation."""

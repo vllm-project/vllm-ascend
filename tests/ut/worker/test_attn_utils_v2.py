@@ -42,10 +42,10 @@ from vllm_ascend.attention.dsa_v1 import (
     AscendDSASWABackend,
 )
 from vllm_ascend.attention.mla_v1 import (
-    AscendFIABackend,
     AscendFlashMLABackend,
     AscendFlashMLAImpl,
     AscendMLAAttention,
+    AscendMLAFIABackend,
 )
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAMetadataBuilder
 from vllm_ascend.core.kv_cache_compat import (
@@ -627,14 +627,14 @@ def test_v2_mla_single_raw_backing_selects_layout_by_resolved_backend(monkeypatc
     # The resolved backend rejects unsupported query-head counts before cache
     # allocation, so FIA receives the component-major view even on A5.
     spec = replace(spec, num_query_heads=48)
-    attn_module.attn_backend = AscendFIABackend
+    attn_module.attn_backend = AscendMLAFIABackend
     a5_fallback = reshape()
     assert isinstance(a5_fallback, tuple)
 
     # Missing FlashMLA APIs in the active CANN package also select the
     # FIA-compatible component-major layout.
     # Backend selection has already resolved missing operator APIs to FIA.
-    attn_module.attn_backend = AscendFIABackend
+    attn_module.attn_backend = AscendMLAFIABackend
     spec = replace(spec, num_query_heads=64)
     missing_flashmla_ops = reshape()
     assert isinstance(missing_flashmla_ops, tuple)
@@ -659,7 +659,7 @@ def test_v2_mla_single_raw_backing_selects_layout_by_resolved_backend(monkeypatc
     equal_pd_cache = reshape()
     assert isinstance(equal_pd_cache, torch.Tensor)
     vllm_config.kv_transfer_config = None
-    attn_module.attn_backend = AscendFIABackend
+    attn_module.attn_backend = AscendMLAFIABackend
 
     cache = reshape()
     nope, rope = cache
@@ -671,11 +671,81 @@ def test_v2_mla_single_raw_backing_selects_layout_by_resolved_backend(monkeypatc
     assert nope.untyped_storage() is rope.untyped_storage()
 
 
+@pytest.mark.parametrize("flash_first", [False, True])
+def test_v2_shared_mla_descriptor_preserves_per_layer_backing(monkeypatch, flash_first):
+    num_blocks = 2
+    spec = AscendMLAAttentionSpec(
+        block_size=128,
+        num_kv_heads=1,
+        head_size=576,
+        dtype=torch.bfloat16,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+    )
+    layers = {}
+    for name, backend in (("flash", AscendFlashMLABackend), ("fia", AscendMLAFIABackend)):
+        layer = MLAAttention.__new__(MLAAttention)
+        torch.nn.Module.__init__(layer)
+        layer.attn_backend = backend
+        layer.kv_lora_rank = spec.kv_lora_rank
+        layer.qk_rope_head_dim = spec.qk_rope_head_dim
+        layer.impl = SimpleNamespace(supports_strided_mla_writer=lambda: False)
+        layers[name] = layer
+
+    layer_names = ["flash", "fia"] if flash_first else ["fia", "flash"]
+    layer_bytes = num_blocks * spec.page_size_bytes
+    kv_cache_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=len(layers) * layer_bytes,
+                layers=layer_names,
+                layer_stride=layer_bytes,
+                block_stride=spec.page_size_bytes,
+                offset=0,
+            )
+        ],
+        kv_cache_groups=[KVCacheGroupSpec(layer_names=layer_names, kv_cache_spec=spec)],
+    )
+    vllm_config = SimpleNamespace(
+        additional_config={},
+        cache_config=SimpleNamespace(cache_dtype="auto"),
+        compilation_config=SimpleNamespace(static_forward_context=layers),
+        kv_transfer_config=None,
+        model_config=SimpleNamespace(hf_config=SimpleNamespace()),
+        quant_config=None,
+    )
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: vllm_config)
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_args, **_kwargs: layers)
+    monkeypatch.setattr(attn_utils, "enable_sfa", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr(attn_utils, "enable_fa_quant", lambda *_args, **_kwargs: False)
+
+    raw_caches = attn_utils._allocate_kv_cache(kv_cache_config, shared_layers={}, device=torch.device("cpu"))
+    assert len(raw_caches["flash"]) == 1
+    assert len(raw_caches["fia"]) == 2
+
+    groups = attn_utils._get_cache_attention_groups(kv_cache_config, layers, {})
+    views = attn_utils._reshape_kv_cache_v2(
+        attn_groups=groups,
+        kv_cache_raw_tensors=raw_caches,
+        cache_dtype="auto",
+        kernel_block_sizes=[128],
+        shared_kv_cache_layers={},
+        kv_cache_config=kv_cache_config,
+    )
+    assert isinstance(views["flash"], torch.Tensor)
+    assert views["flash"].shape == (num_blocks, 128, 1, 576)
+    assert isinstance(views["fia"], tuple)
+    nope, rope = views["fia"]
+    assert nope.shape == (num_blocks, 128, 1, 512)
+    assert rope.shape == (num_blocks, 128, 1, 64)
+
+
 def test_v2_single_raw_mla_path_excludes_unsupported_modes(monkeypatch):
     layer_name = "model.layers.0.self_attn.attn"
     attn_module = MLAAttention.__new__(MLAAttention)
     torch.nn.Module.__init__(attn_module)
-    attn_module.attn_backend = AscendFIABackend
+    attn_module.attn_backend = AscendMLAFIABackend
     attn_module.impl = SimpleNamespace(
         fa_quant_layer=False,
         supports_strided_mla_writer=lambda: True,
@@ -712,7 +782,7 @@ def test_v2_single_raw_mla_path_excludes_unsupported_modes(monkeypatch):
     assert not attn_utils._uses_single_raw_mla_cache(vllm_config, layer_name, spec)
     attn_module.attn_backend = AscendFlashMLABackend
     assert attn_utils._uses_single_raw_mla_cache(vllm_config, layer_name, spec)
-    attn_module.attn_backend = AscendFIABackend
+    attn_module.attn_backend = AscendMLAFIABackend
     attn_module.impl.fa_quant_layer = False
 
     attn_module.impl.use_pcp = True
@@ -774,7 +844,7 @@ def test_v2_flashmla_draft_cache_uses_selected_reader_with_sparse_target(monkeyp
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_args: {layer_name: layer})
     monkeypatch.setattr(attn_utils, "enable_sfa", lambda config: config.sparse)
     assert attn_utils._uses_single_raw_mla_cache(target_config, layer_name, spec)
-    layer.attn_backend = AscendFIABackend
+    layer.attn_backend = AscendMLAFIABackend
     assert not attn_utils._uses_single_raw_mla_cache(target_config, layer_name, spec)
 
 
@@ -1376,7 +1446,7 @@ def test_k3_unified_allocator_preserves_runtime_views(
             KVCacheGroupSpec(layer_names=[kda_name], kv_cache_spec=kda_spec),
         ],
     )
-    backend = AscendFlashMLABackend if use_flashmla else AscendFIABackend
+    backend = AscendFlashMLABackend if use_flashmla else AscendMLAFIABackend
     layers = dict.fromkeys(mla_names, SimpleNamespace(get_attn_backend=lambda: backend))
     layers[kda_name] = SimpleNamespace(get_attn_backend=lambda: KimiKDAHostMetadataBackend)
     vllm_config = SimpleNamespace(
@@ -1551,7 +1621,7 @@ def test_k31_dspark_mla_cache_spec_uses_layer_dtype(
     )
     layer.num_heads = 96
     layer.kv_lora_rank = 512
-    layer.attn_backend = AscendFIABackend
+    layer.attn_backend = AscendMLAFIABackend
     layer.qk_rope_head_dim = 64
     layer.model_version = None
     layer.indexes_kv_by_block_stride = False
@@ -2454,7 +2524,7 @@ def test_k3_unified_allocator_views_hidden_states_in_shared_backing(monkeypatch)
         kv_cache_groups=[KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec) for name, spec in specs.items()],
     )
     layers = {
-        mla_name: SimpleNamespace(get_attn_backend=lambda: AscendFIABackend),
+        mla_name: SimpleNamespace(get_attn_backend=lambda: AscendMLAFIABackend),
         kda_name: SimpleNamespace(get_attn_backend=lambda: KimiKDAHostMetadataBackend),
         hidden_name: SimpleNamespace(get_attn_backend=lambda: CacheOnlyAttentionBackend),
     }
@@ -2651,7 +2721,7 @@ def _make_mla_layer(*, fa_quant: bool = False, sparse_c8: bool = False):
     layer = attn_utils.MLAAttention.__new__(attn_utils.MLAAttention)
     torch.nn.Module.__init__(layer)
     layer.kv_sharing_target_layer_name = None
-    layer.attn_backend = AscendSFABackend if sparse_c8 else AscendFIABackend
+    layer.attn_backend = AscendSFABackend if sparse_c8 else AscendMLAFIABackend
     layer.num_heads = 64
     layer.head_size = 64
     layer.qk_rope_head_dim = 64
@@ -3415,7 +3485,7 @@ def test_hybrid_mla_manager_pages_do_not_alias_other_mamba_blocks(
     nope, rope = attn_utils._reshape_kv_cache_v2(
         attn_groups=[
             AttentionGroup(
-                backend=AscendFIABackend,
+                backend=AscendMLAFIABackend,
                 layer_names=[mla_name],
                 kv_cache_spec=mla_spec,
                 kv_cache_group_id=0,
@@ -3925,7 +3995,7 @@ def test_mla_cache_view_matches_group_kernel_pages(monkeypatch, manager_block_si
         kv_cache_tensors=[],
         kv_cache_groups=[KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec)],
     )
-    group = AttentionGroup(backend=AscendFIABackend, layer_names=[name], kv_cache_spec=spec, kv_cache_group_id=0)
+    group = AttentionGroup(backend=AscendMLAFIABackend, layer_names=[name], kv_cache_spec=spec, kv_cache_group_id=0)
     common_size = manager_block_size if common_is_manager else 128
     raw = torch.zeros(num_blocks * manager_block_size * 12 * 4, dtype=torch.int8)
     if not combined:
@@ -3936,7 +4006,7 @@ def test_mla_cache_view_matches_group_kernel_pages(monkeypatch, manager_block_si
     monkeypatch.setattr(attn_utils, "_uses_single_raw_mla_cache", lambda *args: False)
     monkeypatch.setattr(attn_utils, "_get_attention_kv_cache_dims", lambda *args: (8, 4))
 
-    layer = SimpleNamespace(get_attn_backend=lambda: AscendFIABackend, num_heads=4)
+    layer = SimpleNamespace(get_attn_backend=lambda: AscendMLAFIABackend, num_heads=4)
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *args: {name: layer})
     monkeypatch.setattr(attn_utils, "_allocate_kv_cache", lambda *args, **kwargs: {name: raw})
     key, value = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), None, [common_size])[name]
@@ -4038,7 +4108,7 @@ def test_kernel_block_table_covers_local_and_padding_rows(pcp_size, num_builders
     spec = MLAAttentionSpec(block_size=640, num_kv_heads=1, head_size=8, dtype=torch.float32)
     groups = [
         AttentionGroup(
-            backend=AscendFIABackend,
+            backend=AscendMLAFIABackend,
             layer_names=[name],
             kv_cache_spec=spec,
             kv_cache_group_id=0,
@@ -4049,7 +4119,7 @@ def test_kernel_block_table_covers_local_and_padding_rows(pcp_size, num_builders
         for name in ("target.layer", "draft.layer")
     ]
     # Leave an unsplit Group alone: it needs no private mapping table.
-    unsplit = AttentionGroup(AscendFIABackend, ["unsplit.layer"], spec, 0)
+    unsplit = AttentionGroup(AscendMLAFIABackend, ["unsplit.layer"], spec, 0)
     capacity = max_num_seqs * (2 if pcp_size > 1 else 1) + 1
     attn_utils.initialize_kernel_block_table_buffers([*groups, unsplit], capacity, [2])
     assert unsplit.kernel_block_table is None
@@ -4132,7 +4202,7 @@ def test_unified_split_mla_uses_each_layers_cache_spec():
         ],
         kv_cache_groups=[KVCacheGroupSpec(layer_names=names, kv_cache_spec=UniformTypeKVCacheSpecs.from_specs(specs))],
     )
-    layers = {name: SimpleNamespace(get_attn_backend=lambda: AscendFIABackend) for name in names}
+    layers = {name: SimpleNamespace(get_attn_backend=lambda: AscendMLAFIABackend) for name in names}
     groups = attn_utils._get_cache_attention_groups(config, layers, {})
     caches = attn_utils.create_kv_cache_runtime_views(config, torch.zeros(size, dtype=torch.uint8), groups, [128], {})
     for name, spec in specs.items():

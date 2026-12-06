@@ -16,10 +16,10 @@ from vllm_ascend.attention import mla_v1
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
 from vllm_ascend.attention.mla_v1 import (
-    AscendFIABackend,
     AscendFlashMLABackend,
     AscendFlashMLAImpl,
     AscendMLAAttention,
+    AscendMLAFIABackend,
     AscendMLAImpl,
 )
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAImpl
@@ -71,7 +71,7 @@ def test_mla_owner_preserves_upstream_spec_metadata(monkeypatch, model_type, num
     _mock_parent_cache_spec(monkeypatch, source)
     layer = AscendMLAAttention.__new__(AscendMLAAttention)
     torch.nn.Module.__init__(layer)
-    layer.attn_backend = AscendFIABackend
+    layer.attn_backend = AscendMLAFIABackend
     layer.kv_lora_rank = 512
     layer.qk_rope_head_dim = 64
     layer.num_heads = 12
@@ -164,7 +164,7 @@ def test_fa_quant_decision_stays_with_each_owner(monkeypatch, quantized):
     impl.fa_quant_layer = quantized
     impl.head_size = 576
     impl.dtype = torch.int8
-    layer = _make_owner(impl, AscendFIABackend)
+    layer = _make_owner(impl, AscendMLAFIABackend)
     spec = _get_owner_spec(monkeypatch, layer)
     assert spec.head_size == (640 if quantized else 576)
     assert spec.dtype == (torch.int8 if quantized else torch.bfloat16)
@@ -183,7 +183,7 @@ def test_quantized_draft_spec_uses_its_own_rope_dtype(monkeypatch):
     impl.fa_quant_layer = True
     impl.dtype = torch.float8_e4m3fn
     impl.head_size = 576
-    layer = _make_owner(impl, AscendFIABackend)
+    layer = _make_owner(impl, AscendMLAFIABackend)
     spec = _get_owner_spec(
         monkeypatch,
         layer,
@@ -211,6 +211,11 @@ def test_quant_flashmla_keeps_one_storage_dtype(monkeypatch):
     assert dtypes == (torch.float8_e4m3fn,)
 
 
+def test_split_fia_rejects_unaligned_fa_quant_cache_row():
+    with pytest.raises(ValueError, match="aligned to the NoPE dtype"):
+        AscendMLAFIABackend.get_fa_quant_cache_format(512, 1, torch.bfloat16, torch.int8)
+
+
 @pytest.mark.parametrize("cache_dtype", [torch.int8, torch.float8_e4m3fn])
 @pytest.mark.parametrize("fused", [False, True])
 @pytest.mark.parametrize("kernel_blocks_per_manager", [1, 2])
@@ -235,7 +240,7 @@ def test_mla_runtime_uses_rope_dtype(monkeypatch, cache_dtype, fused, kernel_blo
     )
     merged = AscendMLAAttentionSpec.merge([spec, spec])
     assert merged.rope_dtype == spec.rope_dtype
-    backend = AscendFlashMLABackend if fused else AscendFIABackend
+    backend = AscendFlashMLABackend if fused else AscendMLAFIABackend
     shapes, actual_dtypes = backend.get_runtime_shapes_and_dtypes(merged, 2, None, 128)
     assert actual_dtypes == dtypes
     assert shapes == tuple((2 * kernel_blocks_per_manager, 128, 1, width) for width in widths)
@@ -250,12 +255,12 @@ def test_mla_runtime_uses_rope_dtype(monkeypatch, cache_dtype, fused, kernel_blo
         impl._validate_mla_cache_layout(tuple(views))
         assert views[1].data_ptr() - views[0].data_ptr() == 128 * 512
         with pytest.raises(ValueError, match="smaller than its cache components"):
-            AscendFIABackend.get_runtime_shapes_and_dtypes(replace(spec, head_size=576), 2, None, 128)
+            AscendMLAFIABackend.get_runtime_shapes_and_dtypes(replace(spec, head_size=576), 2, None, 128)
     with pytest.raises(AssertionError, match="same Ascend KV cache layout"):
         AscendMLAAttentionSpec.merge([spec, replace(spec, rope_dtype=torch.float32)])
     if not fused:
         floating_spec = replace(spec, dtype=torch.bfloat16, head_size=576, rope_dtype=None)
-        _, floating_dtypes = AscendFIABackend.get_runtime_shapes_and_dtypes(floating_spec, 2, None, 128)
+        _, floating_dtypes = AscendMLAFIABackend.get_runtime_shapes_and_dtypes(floating_spec, 2, None, 128)
         assert floating_dtypes == (torch.bfloat16, torch.bfloat16)
 
 
@@ -280,7 +285,7 @@ def test_sfa_owner_reuses_execution_width_without_customizing(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "backend", [AscendFIABackend, AscendSFABackend, AscendSFAIndexerBackend, AscendFlashAttentionBackend]
+    "backend", [AscendMLAFIABackend, AscendSFABackend, AscendSFAIndexerBackend, AscendFlashAttentionBackend]
 )
 @pytest.mark.parametrize("alignment", [None, 256])
 def test_worker_customizes_spec_once_without_reading_impl(monkeypatch, backend, alignment):

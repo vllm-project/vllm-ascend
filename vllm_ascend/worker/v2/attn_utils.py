@@ -1279,14 +1279,22 @@ def _allocate_kv_cache(
 
             continue
 
-        if all(
-            _uses_single_raw_mla_cache(vllm_config, layer_name, layer_kv_cache_spec[layer_name])
-            for layer_name in shared_names
-        ):
-            for layer_name in shared_names:
-                raw_size = kv_cache_config.num_blocks * layer_kv_cache_spec[layer_name].page_size_bytes
-                kv_cache_raw_tensors[layer_name] = (_allocate_int8_cache_tensor(raw_size, alignment, device),)
+        # One descriptor can contain FIA and FlashMLA layers with equal specs.
+        # Allocate the single backing required by each eligible layer before
+        # allocating the remaining layers with their existing split layout.
+        remaining_layers = []
+        for layer_name in shared_names:
+            layer_spec = layer_kv_cache_spec[layer_name]
+            if not _uses_single_raw_mla_cache(vllm_config, layer_name, layer_spec):
+                remaining_layers.append(layer_name)
+                continue
+            raw_size = kv_cache_config.num_blocks * layer_spec.page_size_bytes
+            kv_cache_raw_tensors[layer_name] = (_allocate_int8_cache_tensor(raw_size, alignment, device),)
+        if not remaining_layers:
             continue
+        shared_names = remaining_layers
+        example_layer_name = shared_names[0]
+        example_spec = layer_kv_cache_spec[example_layer_name]
 
         # vLLM #51718 packs all group layers into one tensor on main; the
         # per-layer size is the block count times this layer's own page size

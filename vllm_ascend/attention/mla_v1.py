@@ -1,7 +1,7 @@
 from abc import abstractmethod
 from copy import copy
 from dataclasses import dataclass, fields, replace
-from typing import Any, ClassVar, NamedTuple, TypeVar
+from typing import Any, ClassVar, NamedTuple, TypeVar, cast
 
 import numpy as np
 import torch
@@ -179,9 +179,24 @@ class AscendMLABackend(AttentionBackend):
     def _cache_components(spec: AscendMLAAttentionSpec) -> tuple[tuple[int, ...], tuple[torch.dtype, ...]]:
         raise NotImplementedError
 
+    @staticmethod
+    @abstractmethod
+    def format_runtime_views(
+        spec: AscendMLAAttentionSpec, components: list[torch.Tensor]
+    ) -> torch.Tensor | tuple[torch.Tensor, ...]:
+        raise NotImplementedError
 
-class AscendFIABackend(AscendMLABackend):
-    """Default dense MLA backend for the FIA path."""
+    @staticmethod
+    @abstractmethod
+    def get_fa_quant_cache_format(
+        kv_lora_rank: int, qk_rope_head_dim: int, cache_dtype: torch.dtype, model_dtype: torch.dtype
+    ) -> tuple[int, torch.dtype | None]:
+        """Return the page capacity in cache-dtype elements and the optional separate RoPE dtype."""
+        raise NotImplementedError
+
+
+class AscendMLAFIABackend(AscendMLABackend):
+    """Default FIA backend for dense MLA, retaining the existing ASCEND_MLA name."""
 
     @staticmethod
     def get_name() -> str:
@@ -192,6 +207,17 @@ class AscendFIABackend(AscendMLABackend):
         if spec.kv_lora_rank is None or spec.qk_rope_head_dim is None:
             raise ValueError("MLA runtime views require component dimensions in the cache spec.")
         return (spec.kv_lora_rank, spec.qk_rope_head_dim), (spec.dtype, spec.rope_dtype or spec.dtype)
+
+    @staticmethod
+    def get_fa_quant_cache_format(
+        kv_lora_rank: int, qk_rope_head_dim: int, cache_dtype: torch.dtype, model_dtype: torch.dtype
+    ) -> tuple[int, torch.dtype | None]:
+        cache_dtype_bytes = get_dtype_size(cache_dtype)
+        row_bytes = kv_lora_rank * cache_dtype_bytes + qk_rope_head_dim * get_dtype_size(model_dtype)
+        head_size, remainder = divmod(row_bytes, cache_dtype_bytes)
+        if remainder:
+            raise ValueError("Split FIA cache row must be aligned to the NoPE dtype.")
+        return head_size, model_dtype
 
     @staticmethod
     def get_builder_cls():
@@ -232,6 +258,13 @@ class AscendFlashMLABackend(AscendMLABackend):
     def format_runtime_views(spec: AscendMLAAttentionSpec, components: list[torch.Tensor]) -> torch.Tensor:
         (cache,) = components
         return cache
+
+    @staticmethod
+    def get_fa_quant_cache_format(
+        kv_lora_rank: int, qk_rope_head_dim: int, cache_dtype: torch.dtype, model_dtype: torch.dtype
+    ) -> tuple[int, torch.dtype | None]:
+        # Keep the existing page reservation for the fused reader.
+        return kv_lora_rank + 2 * qk_rope_head_dim, None
 
     @staticmethod
     def get_builder_cls():
@@ -307,7 +340,9 @@ def _is_k3_dspark_draft(config: VllmConfig) -> bool:
     )
 
 
-def _mla_quantization(config, layer_name, layer_quant_config) -> tuple[bool, torch.dtype]:
+def resolve_mla_quantization(
+    config: VllmConfig, layer_name: str | None, layer_quant_config
+) -> tuple[bool, torch.dtype]:
     fa_quant_layer = enable_fa_quant(
         config, layer_name, draft_quant_config=layer_quant_config if _is_k3_dspark_draft(config) else None
     )
@@ -451,17 +486,10 @@ class AscendMLAAttention(MLAAttention):
             # FA quantization is selected per layer. The backend class hook
             # must not reselect it from global configuration.
             dtype = self.impl.dtype
-            if issubclass(self.attn_backend, AscendFlashMLABackend):
-                # Preserve the existing FA-quantized page reservation for the fused reader.
-                head_size = self.impl.head_size + self.qk_rope_head_dim
-            else:
-                # Split FIA preserves the owning model's RoPE dtype. The spec
-                # expresses the combined row capacity in elements of the NoPE dtype.
-                rope_dtype = owner_config.dtype
-                row_bytes = self.kv_lora_rank * get_dtype_size(dtype) + self.qk_rope_head_dim * get_dtype_size(
-                    rope_dtype
-                )
-                head_size = row_bytes // get_dtype_size(dtype)
+            backend = cast(type[AscendMLABackend], self.attn_backend)
+            head_size, rope_dtype = backend.get_fa_quant_cache_format(
+                self.kv_lora_rank, self.qk_rope_head_dim, dtype, owner_config.dtype
+            )
             cache_dtype_str = None
         elif use_sfa_hif8:
             dtype = torch.uint8
@@ -688,16 +716,7 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
             return self._make_external_decode_state(impl, device, attn_mask=None)
         return None
 
-    def _make_external_decode_state(self, impl, device, attn_mask):
-        adapter = None
-        if impl.use_quant_flashmla:
-            adapter = QuantFlashMLAImpl.load(
-                QuantFlashMLAConfig(
-                    impl.num_heads,
-                    impl.scale,
-                    return_softmax_lse=self.vllm_config.parallel_config.decode_context_parallel_size > 1,
-                )
-            )
+    def _make_external_decode_state(self, impl, device, attn_mask, *, adapter: QuantFlashMLAImpl | None = None):
         return FlashMLAMetadataBuilder(
             impl,
             device,
@@ -1204,7 +1223,17 @@ class AscendFlashMLAMetadataBuilder(AscendMLAMetadataBuilder):
         return "QuantFlashMLA" if impl.use_quant_flashmla else "FlashMLA"
 
     def _make_decode_state(self, impl, device):
-        return self._make_external_decode_state(impl, device, self.attn_mask_builder.get_splitfuse_attn_mask())
+        attn_mask = self.attn_mask_builder.get_splitfuse_attn_mask()
+        adapter = None
+        if impl.use_quant_flashmla:
+            adapter = QuantFlashMLAImpl.load(
+                QuantFlashMLAConfig(
+                    impl.num_heads,
+                    impl.scale,
+                    return_softmax_lse=self.vllm_config.parallel_config.decode_context_parallel_size > 1,
+                )
+            )
+        return self._make_external_decode_state(impl, device, attn_mask, adapter=adapter)
 
 
 class DecodeMLAPreprocessResult(NamedTuple):
@@ -1365,7 +1394,9 @@ class AscendMLAImpl(MLAAttentionImpl):
 
         self.layer_name = kwargs.get("layer_name")
         if mla_quantization is None:
-            mla_quantization = _mla_quantization(self.vllm_config, self.layer_name, kwargs.get("layer_quant_config"))
+            mla_quantization = resolve_mla_quantization(
+                self.vllm_config, self.layer_name, kwargs.get("layer_quant_config")
+            )
         self.fa_quant_layer, self.dtype = mla_quantization
         # For models whose num_heads is not a power of 2 (e.g., GLM-4.7-Flash
         # with 20 heads), ascend attention ops require padding heads to the

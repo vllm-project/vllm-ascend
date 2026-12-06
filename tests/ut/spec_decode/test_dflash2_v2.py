@@ -35,7 +35,7 @@ from vllm.v1.worker.utils import AttentionGroup
 import vllm_ascend.worker.v2.pcp_manager as pcp_module
 import vllm_ascend.worker.v2.spec_decode.dflash.speculator as dflash_module
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
-from vllm_ascend.attention.mla_v1 import AscendFIABackend, AscendFlashMLABackend
+from vllm_ascend.attention.mla_v1 import AscendFlashMLABackend, AscendMLAFIABackend
 from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
 from vllm_ascend.worker.v2.spec_decode import init_speculator, pcp_utils
 from vllm_ascend.worker.v2.spec_decode.dflash.speculator import (
@@ -71,11 +71,11 @@ REQUIRES_LILICORR = pytest.mark.skipif(not HAS_LILICORR, reason="LiLiCorr is not
     [([True], (False, True)), ([False], (True, False)), ([True, False], (False, False))],
 )
 def test_mla_provider_requires_uniform_draft_groups(monkeypatch, a3_sinks, expected):
-    monkeypatch.setattr(AscendFIABackend, "get_impl_cls", staticmethod(lambda: object))
+    monkeypatch.setattr(AscendMLAFIABackend, "get_impl_cls", staticmethod(lambda: object))
     monkeypatch.setattr(AscendFlashMLABackend, "get_impl_cls", staticmethod(lambda: object))
     groups = [
         SimpleNamespace(
-            backend=AscendFIABackend if sink else AscendFlashMLABackend,
+            backend=AscendMLAFIABackend if sink else AscendFlashMLABackend,
             get_metadata_builder=MagicMock(return_value=SimpleNamespace(flashmla_state=object(), use_a3_mla_sink=sink)),
         )
         for sink in a3_sinks
@@ -673,7 +673,7 @@ def test_dflash_attention_uses_only_draft_layers_and_int32_slots(monkeypatch, ac
 @pytest.mark.parametrize("windowed", [False, True], ids=["mla", "windowed_flashmla"])
 def test_dflash_context_only_prefill_does_not_read_mla_builders(monkeypatch, windowed):
     layer_name = "draft.0"
-    backend = AscendFlashMLABackend if windowed else AscendFIABackend
+    backend = AscendFlashMLABackend if windowed else AscendMLAFIABackend
     group = AttentionGroup(
         backend=backend,
         layer_names=[layer_name],

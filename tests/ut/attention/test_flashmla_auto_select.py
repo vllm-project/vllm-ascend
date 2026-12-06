@@ -105,7 +105,7 @@ def test_wrapper_selects_backend_before_impl(monkeypatch, quantized, draft, head
     def platform_backend(head_size, dtype, kv_cache_dtype, **kwargs):
         assert head_size == 576 and kv_cache_dtype == "auto" and kwargs["use_mla"]
         assert kwargs["has_sliding_window"] is (sliding_window is not None)
-        return mla_v1.AscendFIABackend
+        return mla_v1.AscendMLAFIABackend
 
     monkeypatch.setattr(mla_v1, "enable_fa_quant", layer_quantization)
     monkeypatch.setattr(mla_ops, "get_attn_backend", platform_backend)
@@ -117,17 +117,18 @@ def test_wrapper_selects_backend_before_impl(monkeypatch, quantized, draft, head
     if dcp_size == 2 and not quantized:
         flash = False
     backend = args["attn_backend"]
-    assert backend is (mla_v1.AscendFlashMLABackend if flash else mla_v1.AscendFIABackend)
+    assert backend is (mla_v1.AscendFlashMLABackend if flash else mla_v1.AscendMLAFIABackend)
     assert issubclass(backend, mla_v1.AscendMLABackend)
-    assert not issubclass(mla_v1.AscendFlashMLABackend, mla_v1.AscendFIABackend)
+    assert not issubclass(mla_v1.AscendFlashMLABackend, mla_v1.AscendMLAFIABackend)
     assert backend.is_mla()
-    assert mla_v1.AscendFlashMLABackend.full_cls_name() != mla_v1.AscendFIABackend.full_cls_name()
+    assert mla_v1.AscendFlashMLABackend.full_cls_name() != mla_v1.AscendMLAFIABackend.full_cls_name()
     assert issubclass(backend.get_builder_cls(), mla_v1.AscendFlashMLAMetadataBuilder) is flash
     assert issubclass(backend.get_builder_cls(), AscendMlaDCPMetadataBuilder) is (dcp_size > 1)
     if dcp_size == 1:
         assert backend.get_impl_cls() is (mla_v1.AscendFlashMLAImpl if flash else mla_v1.AscendMLAImpl)
     else:
         assert backend.get_impl_cls() is (AscendFlashMlaDCPImpl if flash else AscendMlaDCPImpl)
+    assert issubclass(backend.get_impl_cls(), mla_v1.AscendFlashMLAImpl) is flash
     assert args["mla_quantization"] == (quantized, torch.float8_e4m3fn if quantized else model_dtype)
 
 
@@ -155,7 +156,7 @@ def test_wrapper_only_specializes_default_dense_candidate(monkeypatch, use_spars
 @pytest.mark.parametrize("dcp", [False, True])
 def test_selected_builder_creates_decode_state(monkeypatch, mode, dcp):
     monkeypatch.setattr(mla_v1, "is_dcp_enabled", lambda: dcp)
-    backend = mla_v1.AscendFlashMLABackend if mode in ("flash", "quant_flash") else mla_v1.AscendFIABackend
+    backend = mla_v1.AscendFlashMLABackend if mode in ("flash", "quant_flash") else mla_v1.AscendMLAFIABackend
     cls = backend.get_builder_cls()
     builder = cls.__new__(cls)
     builder.use_a3_mla_sink = mode == "a3"

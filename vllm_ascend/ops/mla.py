@@ -35,10 +35,10 @@ from vllm.v1.attention.backend import AttentionBackend, AttentionMetadata  # typ
 from vllm.v1.attention.selector import get_attn_backend
 
 from vllm_ascend.attention.mla_v1 import (
-    AscendFIABackend,
     AscendFlashMLABackend,
     AscendMLAAttention,
-    _mla_quantization,
+    AscendMLAFIABackend,
+    resolve_mla_quantization,
 )
 from vllm_ascend.attention.utils import mark_fused_preprocess_weights
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
@@ -346,10 +346,10 @@ class AscendMultiHeadLatentAttention(MultiHeadLatentAttentionWrapper):
             num_heads=num_heads,
             has_sliding_window=sliding_window is not None,
         )
-        if attn_backend is not AscendFIABackend:
+        if attn_backend is not AscendMLAFIABackend:
             return attn_backend, None
 
-        quantization = _mla_quantization(vllm_config, layer_name, quant_config)
+        quantization = resolve_mla_quantization(vllm_config, layer_name, quant_config)
         fa_quant_layer, dtype = quantization
         if AscendFlashMLABackend.supports_layer(
             vllm_config,

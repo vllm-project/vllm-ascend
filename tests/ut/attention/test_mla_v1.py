@@ -16,8 +16,8 @@ from tests.ut.base import TestBase
 from vllm_ascend.ascend_config import init_ascend_config
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.mla_v1 import (
-    AscendFIABackend,
     AscendMLADecodeMetadata,
+    AscendMLAFIABackend,
     AscendMLAImpl,
     AscendMLAMetadata,
     AscendMLAMetadataBuilder,
@@ -383,7 +383,7 @@ def test_mla_dynamic_int8_weight_whitelist(device_type, scheme_type, expected_en
     assert fused.call_count == int(expected_enabled)
 
 
-class TestAscendFIABackend(TestBase):
+class TestAscendMLAFIABackend(TestBase):
     def setUp(self):
         self.mock_config = MagicMock()
 
@@ -403,36 +403,36 @@ class TestAscendFIABackend(TestBase):
         self.mla_config_patcher.start()
 
     def test_get_name(self):
-        self.assertEqual(AscendFIABackend.get_name(), "ASCEND_MLA")
+        self.assertEqual(AscendMLAFIABackend.get_name(), "ASCEND_MLA")
 
     def test_get_builder_cls(self):
-        self.assertEqual(AscendFIABackend.get_builder_cls(), AscendMLAMetadataBuilder)
+        self.assertEqual(AscendMLAFIABackend.get_builder_cls(), AscendMLAMetadataBuilder)
         self.mock_parallel_config.prefill_context_parallel_size = 2
-        self.assertIs(AscendFIABackend.get_builder_cls(), AscendMLAMetadataBuilder)
+        self.assertIs(AscendMLAFIABackend.get_builder_cls(), AscendMLAMetadataBuilder)
 
     def test_get_kv_cache_shape(self):
-        result = AscendFIABackend.get_kv_cache_shape(2, 4, 8, 128)
+        result = AscendMLAFIABackend.get_kv_cache_shape(2, 4, 8, 128)
         self.assertEqual(result, (2, 4, 8, 128))
 
     def test_get_impl_cls(self):
-        self.assertEqual(AscendFIABackend.get_impl_cls(), AscendMLAImpl)
+        self.assertEqual(AscendMLAFIABackend.get_impl_cls(), AscendMLAImpl)
         self.mock_parallel_config.prefill_context_parallel_size = 2
-        self.assertIs(AscendFIABackend.get_impl_cls(), AscendMLAImpl)
+        self.assertIs(AscendMLAFIABackend.get_impl_cls(), AscendMLAImpl)
 
     def test_get_supported_kernel_block_sizes(self):
-        result = AscendFIABackend.get_supported_kernel_block_sizes()
+        result = AscendMLAFIABackend.get_supported_kernel_block_sizes()
         self.assertEqual(result, [128])
 
     @patch("vllm_ascend.attention.mla_v1.is_dcp_enabled")
     def test_get_builder_cls_with_dcp(self, mock_enable_dcp):
         mock_enable_dcp.return_value = True
-        builder_cls = AscendFIABackend.get_builder_cls()
+        builder_cls = AscendMLAFIABackend.get_builder_cls()
         self.assertIsNotNone(builder_cls)
 
     @patch("vllm_ascend.attention.mla_v1.is_dcp_enabled")
     def test_get_impl_cls_with_dcp(self, mock_enable_dcp):
         mock_enable_dcp.return_value = True
-        impl_cls = AscendFIABackend.get_impl_cls()
+        impl_cls = AscendMLAFIABackend.get_impl_cls()
         self.assertIsNotNone(impl_cls)
 
 
@@ -1557,7 +1557,7 @@ class TestAscendMLAMetadataBuilderBuild(TestBase):
         mock_get_cos_and_sin_mla.return_value = (torch.zeros((3, 32)), torch.zeros((3, 32)))
 
         group = AttentionGroup(
-            backend=AscendFIABackend,
+            backend=AscendMLAFIABackend,
             layer_names=["layer_0"],
             kv_cache_spec=self.kv_cache_spec,
             kv_cache_group_id=0,
@@ -1810,7 +1810,7 @@ class TestAscendMLAImpl(TestBase):
 
         # is_dcp_enabled() in vllm_ascend.attention.utils reads the global
         # vLLM config, which is not set on fresh xdist workers, so mock it
-        # like TestAscendFIABackend does.
+        # like TestAscendMLAFIABackend does.
         self.utils_patcher = patch("vllm_ascend.attention.utils.get_current_vllm_config", return_value=vllm_config)
         self.utils_patcher.start()
         self.addCleanup(self.utils_patcher.stop)
