@@ -212,11 +212,21 @@ def kernel_warmup(worker: NPUWorker) -> None:
         # Cache-dependent keys are unavailable during model construction.
         from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
 
+        runner = worker.model_runner
+        block_tables = getattr(runner, "block_tables", None)
+        rope_state = getattr(getattr(runner, "model_state", None), "rope_state", None)
         with registry.activate():
             for layer in worker.vllm_config.compilation_config.static_forward_context.values():
                 indexer = getattr(getattr(layer, "impl", None), "indexer", None)
                 if isinstance(indexer, AscendSFAIndexerBackend):
                     indexer.register_k_cache_warmup()
+                register_qsa = getattr(layer, "register_qsa_store_warmup", None)
+                if register_qsa is not None and block_tables is not None:
+                    register_qsa(
+                        block_tables.slot_mappings,
+                        rope_state.positions if rope_state is not None else None,
+                        pcp=getattr(runner, "pcp_manager", None) is not None,
+                    )
 
         _register_dcp_warmup(worker)
         dspark_registered = _register_dspark_swa_indices_warmup(worker)

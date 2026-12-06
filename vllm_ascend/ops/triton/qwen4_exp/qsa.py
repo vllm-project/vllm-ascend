@@ -4,8 +4,15 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from itertools import product
+
 import torch
+from vllm.model_executor.warmup.jit_warmup import kernel_launcher
+from vllm.model_executor.warmup.jit_warmup_triton_helper import TritonWarmupTensor
 from vllm.triton_utils import HAS_TRITON, tl, triton
+
+from vllm_ascend.ops.triton.ascend_jit_warmup import AscendTritonJitKernel
 
 _FUSED_INDEX_HEAD_DIM = 128
 _FUSED_ROPE_DIM = 64
@@ -107,6 +114,94 @@ def _store_qsa_rows_kernel(
         cache_ptr + block * stride_cache_block + token * stride_cache_token + dims * stride_cache_dim,
         values,
         mask=valid & (dims < WIDTH),
+    )
+
+
+class _StoreQSARowsKernel(AscendTritonJitKernel["_StoreQSARowsKernel.CompileKey"]):
+    kernel = _store_qsa_rows_kernel
+    bind_launch_inputs = False
+
+    @dataclass(frozen=True)
+    class CompileKey:
+        cache: TritonWarmupTensor
+        slots: TritonWarmupTensor
+        rows: TritonWarmupTensor
+        num_rows: int
+
+    def get_warmup_keys(
+        self,
+        cache: TritonWarmupTensor,
+        slot_dtype: torch.dtype,
+        slot_alignments: tuple[bool, ...],
+        row_strides: tuple[int, int],
+    ) -> list[CompileKey]:
+        rows = TritonWarmupTensor(cache.dtype, strides=row_strides)
+        # For i32 token counts Triton specializes on exact one, divisibility
+        # by 16, and the remaining values. The concrete launch grid is dynamic.
+        return [
+            self.CompileKey(cache, TritonWarmupTensor(slot_dtype, aligned=aligned), rows, count)
+            for aligned, count in product(slot_alignments, (1, 16, 2))
+        ]
+
+    def warmup_inputs(self, compile_key: CompileKey) -> dict:
+        return dict(
+            cache=compile_key.cache, slots=compile_key.slots, rows=compile_key.rows, num_rows=compile_key.num_rows
+        )
+
+    @kernel_launcher
+    def __call__(
+        self,
+        cache: torch.Tensor | TritonWarmupTensor,
+        slots: torch.Tensor | TritonWarmupTensor,
+        rows: torch.Tensor | TritonWarmupTensor,
+        num_rows: int,
+    ):
+        return (num_rows,), {
+            "cache_ptr": cache,
+            "slots_ptr": slots,
+            "rows_ptr": rows,
+            "stride_cache_block": cache.stride(0),
+            "stride_cache_token": cache.stride(1),
+            "stride_cache_dim": cache.stride(3),
+            "stride_rows_row": rows.stride(0),
+            "stride_rows_dim": rows.stride(1),
+            "num_rows": num_rows,
+            "num_blocks": cache.shape[0],
+            "PAGE_SIZE": cache.shape[1],
+            "WIDTH": cache.shape[3],
+            "BLOCK_D": triton.next_power_of_2(cache.shape[3]),
+            "num_warps": 4,
+        }
+
+
+_STORE_QSA_ROWS = _StoreQSARowsKernel()
+
+
+def register_qsa_store_rows_warmup(
+    cache: torch.Tensor,
+    slot_mappings: torch.Tensor,
+    row_strides: tuple[int, int],
+    *,
+    pcp: bool,
+) -> None:
+    """Register compile-only launches for a bound single-head cache view."""
+    if not HAS_TRITON or cache.device.type != "npu" or not cache.numel():
+        return
+    # Groups are rows of the runner's slot buffer. PCP can also slice the
+    # gathered mapping at a rank-dependent token offset.
+    aligned_slots = slot_mappings.data_ptr() % 16 == 0
+    group_stride_bytes = slot_mappings.stride(0) * slot_mappings.element_size()
+    slot_alignments = (True, False) if pcp or group_stride_bytes % 16 else (aligned_slots,)
+    _STORE_QSA_ROWS.register_warmup(
+        TritonWarmupTensor(
+            cache.dtype,
+            aligned=cache.data_ptr() % 16 == 0,
+            shape=tuple(cache.shape),
+            strides=cache.stride(),
+        ),
+        slot_mappings.dtype,
+        slot_alignments,
+        row_strides,
     )
 
 
@@ -387,22 +482,7 @@ def qsa_store_cache_rows(
     rows = rows[:num_updates]
     if not num_updates:
         return
-    _store_qsa_rows_kernel[(num_updates,)](
-        cache,
-        slot_mapping,
-        rows,
-        cache.stride(0),
-        cache.stride(1),
-        cache.stride(3),
-        rows.stride(0),
-        rows.stride(1),
-        num_updates,
-        cache.shape[0],
-        PAGE_SIZE=cache.shape[1],
-        WIDTH=cache.shape[3],
-        BLOCK_D=triton.next_power_of_2(cache.shape[3]),
-        num_warps=4,
-    )
+    _STORE_QSA_ROWS(cache, slot_mapping, rows, num_updates)
 
 
 def can_fuse_qsa_compress_norm_store(

@@ -1,0 +1,4 @@
+pr: 24807
+entries:
+  - category: performance
+    text: Qwen3.8-Flash-Next precompiles QSA cache writes for supported layouts during startup when JIT warmup is enabled, moving compilation for those layouts ahead of the first request.
