@@ -115,6 +115,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
     # construct runners via ``__new__`` to exercise single helpers); ``__init__``
     # overrides it with the mode resolved from the compilation config.
     _plain_tail_add: bool = False
+    _stage_shared_experts: bool = False
 
     def __init__(
         self,
@@ -161,6 +162,21 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         # Resolved once so the hot path never reads the config. See
         # ``_plain_tail_add_enabled`` for why the graph modes keep foreach.
         self._plain_tail_add = _plain_tail_add_enabled()
+        try:
+            compilation_config = get_ascend_config().ascend_compilation_config
+        except RuntimeError:
+            compilation_config = None
+        self._stage_shared_experts = (
+            compilation_config is not None
+            and compilation_config.enable_static_kernel
+            and compilation_config.enable_super_kernel
+            and not enable_dbo
+            and not moe_config.is_sequence_parallel
+            and moe_config.tp_size == 1
+            and moe_config.dp_size == 1
+            and moe_config.ep_size == 1
+            and moe_config.pcp_size == 1
+        )
 
         self.quant_type = routed_experts.quant_type
         self.routed_experts.router = router
@@ -664,10 +680,20 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                     router_logits,
                 )
             )
+            staged_submission = None
+            if (
+                self._stage_shared_experts
+                and submitted_gate_up is not None
+                and not self._megamoe_shared_expert_fused
+                and _EXTRA_CTX.moe_comm_type is MoECommType.ALLGATHER
+            ):
+                staged_submission = self.ascend_shared_experts.prepare_staged_submission(submitted_gate_up)
+            stage_kwargs = {} if staged_submission is None else {"stage_callbacks": staged_submission}
             routed_out, milestones = self.routed_experts.forward_impl(
                 hidden_states=hidden_states,
                 router_logits=router_logits,
                 input_ids=input_ids,
+                **stage_kwargs,
             )
             assert isinstance(milestones, RoutedMoEMilestones)
             milestones.shared_input_ready = shared_input_ready
@@ -693,6 +719,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                     milestones,
                     defer_output_wait=defer_shared_output_wait,
                     submitted_gate_up=submitted_gate_up,
+                    staged_submission=staged_submission,
                 )
             if multistream_overlap:
                 torch.npu.super_kernel_scope_end(None)
