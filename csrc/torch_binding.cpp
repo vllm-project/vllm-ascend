@@ -3327,7 +3327,7 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     ops.impl("npu_add_rms_norm_bias", torch::kPrivateUse1, &vllm_ascend::npu_add_rms_norm_bias);
 
     ops.def(
-        "npu_rms_norm_cast(Tensor x, Tensor gamma, float epsilon=1e-6)"
+        "npu_rms_norm_cast(Tensor x, Tensor gamma, float epsilon=1e-6, int rsqrt_mode=0, int tiled=0, int write_y_fp32=1, int compute_fp32=0)"
         " -> (Tensor y, Tensor y_fp32)"
     );
     ops.impl("npu_rms_norm_cast", torch::kPrivateUse1, &vllm_ascend::npu_rms_norm_cast);
