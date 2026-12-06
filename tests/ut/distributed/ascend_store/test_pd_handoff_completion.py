@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import time
 from collections import Counter
 from types import SimpleNamespace
 
@@ -14,9 +13,7 @@ from .test_shared_io import MemoryBackend
 
 
 def request(token="a"):
-    return PoolPDRequest(
-        "d", 5, "prompt", [[]], [b"h2", b"h4"], handoff_id=token * 32, handoff_deadline=time.time() + 60
-    )
+    return PoolPDRequest("d", 5, "prompt", [[]], [b"h2", b"h4"], handoff_id=token * 32)
 
 
 @pytest.mark.parametrize("consumer_tp", [1, 2, 4, 8])
@@ -116,16 +113,6 @@ def test_ambiguous_release_is_not_retried(monkeypatch):
     releases.release(request(), ["key"])
     releases.release(request(), ["key"])
     assert len(calls) == 1 and backend.soft_pins == {"key": 1}
-
-
-def test_expired_handoff_does_not_release_recreated_pin():
-    backend = MemoryBackend()
-    backend.readable.add("key")
-    pin(backend, ["key"], 90000)
-    expired = request()
-    expired.handoff_deadline = time.time() - 1
-    HandoffReleases(backend).release(expired, ["key"])
-    assert backend.soft_pins == {"key": 1}
 
 
 @pytest.mark.parametrize("fail_copy", [False, True])

@@ -145,9 +145,6 @@ registration. Any model, runner, attention, core scheduler/allocator, global
 patch or upstream change requires a concrete blocker and a separately explained
 minimal fix. Corresponding tests and documentation use their normal directories.
 
-See the [Flash phase-one design and acceptance status](../../../../docs/source/developer_guide/Design_Documents/glm53flash_pool_stage1.md)
-and the [shared pool design](../../../../docs/source/developer_guide/Design_Documents/ascend_store_shared_layout.md).
-
 ## Current request flow
 
 ```mermaid
@@ -176,7 +173,7 @@ flowchart TD
 
 The response envelope contains `do_remote_prefill`, `do_remote_decode`,
 `pool_pd_protocol`, `remote_num_prompt_tokens`, `pool_pd_handoff_id`,
-`pool_pd_deadline`, and, for stateful or speculative
+and, for stateful or speculative
 handoffs, `pool_pd_mtp_tokens`. The last field checks the configured draft
 width. The envelope contains no object keys,
 physical block addresses or producer ranks. Full hashes are the

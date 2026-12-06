@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """PD completion and compact tails over the common pool executor."""
 
-import time
 from concurrent.futures import Future, ThreadPoolExecutor
 
 import torch
@@ -16,8 +15,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_io import (
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_mtp import draft_block_digest
 from vllm_ascend.distributed.kv_transfer.pd_pool.handoff import HandoffReleases, pin
 from vllm_ascend.distributed.kv_transfer.pd_pool.metadata import PoolPDWorkerMetadata
-
-_HANDOFF_PIN_GRACE_S = 30.0
 
 
 class PoolPDWorker:
@@ -133,8 +130,7 @@ class PoolPDWorker:
         for request in self.handoff_requests:
             if request.request_id in self.handoff_result.failed_handoffs:
                 continue
-            deadline = time.monotonic() + request.handoff_ttl_s
-            ttl_ms = int((request.handoff_ttl_s + _HANDOFF_PIN_GRACE_S) * 1000)
+            ttl_ms = int(request.handoff_ttl_s * 1000)
             keys = self._plans(request, tail_only=False, writing=True, keys_only=True)
             try:
                 pin(self.transfer.io.backend, keys, ttl_ms)
@@ -142,10 +138,6 @@ class PoolPDWorker:
                 # An SDK error on one handoff must not suppress its healthy siblings.
                 self.handoff_result.failed_handoffs.add(request.request_id)
                 logger.exception("Pool PD handoff soft pin acquisition failed req=%s", request.request_id)
-                continue
-            if time.monotonic() >= deadline:
-                self.handoff_result.failed_handoffs.add(request.request_id)
-                logger.warning("Pool PD handoff expired during acquisition req=%s", request.request_id)
                 continue
             self.handoff_result.ready_ranks[request.request_id] = 1 << self.pool.tp_rank
             logger.info(
@@ -233,7 +225,7 @@ class PoolPDWorker:
         )
 
     def _release_handoff(self, request):
-        if request.handoff_id and request.handoff_deadline > time.time():
+        if request.handoff_id:
             keys = self._plans(request, tail_only=False, writing=False, keys_only=True)
             self.handoff_releases.release(request, keys)
 

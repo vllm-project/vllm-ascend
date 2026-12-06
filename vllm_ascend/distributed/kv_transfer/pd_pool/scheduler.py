@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """CPD handoff composed with ordinary full-block pool scheduling."""
 
-import time
 import uuid
 
 from vllm.logger import logger
@@ -40,7 +39,6 @@ class PoolPDScheduler:
         self.local_tp = local_tp
         self.store_tp = local_tp if store_tp is None else store_tp
         self.producer_rank_mask = (1 << local_tp) - 1
-        self.handoff_deadlines = {}
         self.handoff_ids = {}
         self.pool = pool
         self.mtp_tokens = mtp_tokens
@@ -148,14 +146,12 @@ class PoolPDScheduler:
                 if (request.kv_transfer_params or {}).get("do_remote_decode")
                 else (request.kv_transfer_params or {}).get("pool_pd_handoff_id")
             ),
-            handoff_deadline=(request.kv_transfer_params or {}).get("pool_pd_deadline", 0),
         )
 
     def build_connector_meta(self, output):
         released = set(output.finished_req_ids or ()) | set(output.preempted_req_ids or ())
         self.tail_scheduled.difference_update(released)
         for rid in released:
-            self.handoff_deadlines.pop(rid, None)
             self.handoff_ids.pop(rid, None)
         for rid in output.finished_req_ids:
             self.pd_load_requests.discard(rid)
@@ -187,20 +183,13 @@ class PoolPDScheduler:
             prompt_len = len(request.prompt_token_ids)
             if request.num_computed_tokens + scheduled < prompt_len:
                 continue
-            tracker = self.pool._request_trackers.get(rid)
-            if tracker is None:
-                raise RuntimeError("Pool PD producer has no allocated block table")
-            if self.handoff_ttl_s:
-                self.handoff_deadlines[rid] = time.monotonic() + self.handoff_ttl_s
+            state = output.kv_connector_block_state
+            blocks = state.get_block_ids(rid) if state is not None else None
+            if blocks is None:
+                raise RuntimeError("Pool PD producer has no current Core block table")
             metadata.tails.append(self._request(request, blocks))
             self.tail_scheduled.add(rid)
         return metadata
-
-    def expired_handoffs(self, scheduled_ids):
-        # A producer response can itself be delayed after the workers finish.
-        # This conservative clock starts at dispatch and stays in this scheduler.
-        now = time.monotonic()
-        return {rid for rid in scheduled_ids if rid in self.handoff_deadlines and now >= self.handoff_deadlines[rid]}
 
     def request_finished(self, request, block_ids):
         params = request.kv_transfer_params or {}
@@ -214,9 +203,6 @@ class PoolPDScheduler:
                 "do_remote_prefill": True,
                 "do_remote_decode": False,
                 "pool_pd_protocol": self.handoff_protocol,
-                "pool_pd_deadline": time.time() + max(0, self.handoff_deadlines[request.request_id] - time.monotonic())
-                if request.request_id in self.handoff_deadlines
-                else 0,
                 "pool_pd_store_tp": self.store_tp,
                 "remote_num_prompt_tokens": self.original_prompts.get(
                     request.request_id, (len(request.prompt_token_ids), None)

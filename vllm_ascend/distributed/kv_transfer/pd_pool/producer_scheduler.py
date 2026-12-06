@@ -49,7 +49,6 @@ def _failed_handoffs(connector, scheduled, worker_meta):
         tails = [req.request_id for req in scheduled.tails if req.handoff_ttl_s]
         ready = worker_meta.ready_ranks if isinstance(worker_meta, PoolPDWorkerMetadata) else {}
         failed.update(rid for rid in tails if ready.get(rid, 0) != connector.scheduler.producer_rank_mask)
-        failed.update(connector.scheduler.expired_handoffs(req.request_id for req in scheduled.tails))
     return failed
 
 

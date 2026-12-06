@@ -484,7 +484,6 @@ def test_scheduler_cpd_contract_and_last_token_recompute():
         pool_pd_store_tp=1,
         remote_num_prompt_tokens=3,
         pool_pd_handoff_id=scheduler.handoff_ids[req.request_id],
-        pool_pd_deadline=0,
     )
     decoder = PoolPDScheduler(MagicMock())
     req.kv_transfer_params = params
@@ -772,7 +771,7 @@ def test_pd_checks_mtp_cache_contract_before_allocating(producer_tokens, decoder
 
 
 @pytest.mark.parametrize("length", [3, 4, 5])
-def test_protected_handoff_holds_full_blocks_and_tail_until_deadline(monkeypatch, length):
+def test_protected_handoff_pins_full_blocks_and_tail_for_native_ttl(monkeypatch, length):
     monkeypatch.setattr(torch, "npu", SimpleNamespace(Event=MagicMock), raising=False)
     backend = MemoryBackend()
     common, _ = transfer(backend, 2, 0, False, True)
@@ -797,13 +796,10 @@ def test_protected_handoff_holds_full_blocks_and_tail_until_deadline(monkeypatch
     assert not backend.soft_pins and not backend.leases
 
 
-@pytest.mark.parametrize("legacy_deadline", [None, -1.0, 10**20])
-def test_consumer_accepts_readable_handoff_independent_of_system_clocks(monkeypatch, legacy_deadline):
+def test_consumer_accepts_readable_handoff(monkeypatch):
     scheduler = PoolPDScheduler(MagicMock(), handoff_ttl_s=60)
     req = request([1, 2, 3])
     req.kv_transfer_params = dict(do_remote_prefill=True, pool_pd_protocol=POOL_PD_PROTOCOL, remote_num_prompt_tokens=3)
-    if legacy_deadline is not None:
-        req.kv_transfer_params["pool_pd_handoff_deadline"] = legacy_deadline
     assert scheduler.get_num_new_matched_tokens(req, 0) == (2, True)
     backend = MemoryBackend()
     producer, _ = transfer(backend, 2, 0, False, True)
@@ -952,13 +948,6 @@ def test_producer_scheduler_selection_is_scoped_and_idempotent(asynchronous):
     assert sched.get_scheduler_cls() is selected
 
 
-def test_producer_expiration_checks_only_its_local_dispatch_clock(monkeypatch):
-    scheduler = PoolPDScheduler(MagicMock(), handoff_ttl_s=600)
-    scheduler.handoff_deadlines = {"late": 100, "healthy": 101, "other-step": 99}
-    monkeypatch.setattr(time, "monotonic", lambda: 100)
-    assert scheduler.expired_handoffs(["late", "healthy", "unknown"]) == {"late"}
-
-
 def test_shared_read_leases_roll_back_only_confirmed_acquisitions():
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_io import MemcacheStoreLayoutIO
 
@@ -984,12 +973,10 @@ def test_multi_connector_routes_only_the_pool_producer_failures():
     from vllm_ascend.distributed.kv_transfer.pd_pool.producer_scheduler import _failed_handoffs
 
     scheduler = PoolPDScheduler(MagicMock(), handoff_ttl_s=600)
-    scheduler.handoff_deadlines["late"] = time.monotonic() - 1
     pool_step = PoolPDMetadata(step(), tails=[PoolPDRequest("late", 2, "d", [[1]], [])])
     root = SimpleNamespace(sub_connectors=[MagicMock(), SimpleNamespace(scheduler=scheduler)])
     output = MultiKVConnectorWorkerMetadata((None, PoolPDWorkerMetadata({}, {"missing"})))
     assert _failed_handoffs(root, MultiKVConnectorMetadata((None, pool_step)), output) == {"late", "missing"}
-    root.sub_connectors[0].scheduler.expired_handoffs.assert_not_called()
 
 
 def test_cleanup_exception_cannot_turn_a_completed_copy_into_request_failure():
