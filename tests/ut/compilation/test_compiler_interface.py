@@ -249,10 +249,18 @@ def test_load_replays_cached_entry_when_signature_matches(tmp_path, monkeypatch)
     assert path.exists()
 
 
-def test_load_replays_cached_entry_when_signature_matches_single_arg(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "signature",
+    [
+        "arg0_1 = args",
+        "arg0_1, = args",
+        "arg0_1,\t=  args",
+    ],
+)
+def test_load_replays_cached_entry_when_signature_matches_single_arg(tmp_path, monkeypatch, signature):
     """A one-argument cached kernel must pass the signature check and replay."""
     path = tmp_path / "artifact_ok_single"
-    _write_kernel_code(path, 1)
+    path.write_text(f"def kernel(*args):\n    {signature}\n")
     sentinel = lambda *a, **k: None  # noqa: E731
 
     def _no_recompile(*args, **kwargs):

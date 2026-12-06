@@ -329,9 +329,9 @@ class AscendCompiler(CompilerInterface):
         # Triton-containing ones, then take the regular cache-miss path next time).
         if path and os.path.exists(path):
             try:
-                with open(path) as _vf:
+                with open(path, encoding="utf-8") as _vf:
                     _vcode = _vf.read()
-                _vm = re.search(r"(arg\d+_1(?:, arg\d+_1)*) = args", _vcode)
+                _vm = re.search(r"(arg\d+_1(?:\s*,\s*arg\d+_1)*\s*,?)\s*=\s*args", _vcode)
                 if _vm is None:
                     # Fail open by design: the parameter names are a codegen detail of
                     # torch_npu, and an unrecognised layout must not cost us a healthy
@@ -352,11 +352,10 @@ class AscendCompiler(CompilerInterface):
                             _varity,
                             len(example_inputs),
                         )
-                        if os.access(path, os.W_OK):
-                            # Best effort: a lost race still recompiles now, and the
-                            # guard retries the removal on the next startup.
-                            with suppress(OSError):
-                                os.remove(path)
+                        # Best effort: a lost race still recompiles now, and the
+                        # guard retries the removal on the next startup.
+                        with suppress(OSError):
+                            os.remove(path)
                         path = None
             except Exception as _ve:
                 logger.warning("npugraph_ex cache validation failed for key %s: %s; recompiling", key, _ve)
@@ -406,7 +405,7 @@ class AscendCompiler(CompilerInterface):
 
         from npugraph_ex.npu_fx_compiler import _CompiledFxArtifacts, _CompiledFxGraph
 
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             py_code = f.read()
         artifacts = _CompiledFxArtifacts()
         artifacts.py_code = py_code
