@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
+"""Exercise the CANN SiTU MX interface with model-relevant shapes."""
 
 import math
 
 import pytest
 import torch
 import torch_npu  # noqa: F401
+from cann_ops_nn import situ_mx_quant
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -58,7 +60,7 @@ def test_shared_situ_mx_quant_shapes_single_op(
     assert phase in {"decode", "prefill"}
     assert input_width == 12288 // tp_size
     x = _bf16_input(rows, input_width)
-    y, mxscale = torch.ops._C_ascend.situ_mx_quant(
+    y, mxscale = situ_mx_quant(
         x.npu(),
         beta=SITU_BETA,
         linear_beta=SITU_LINEAR_BETA,
@@ -84,7 +86,7 @@ def test_routed_situ_mx_quant_shapes_single_op(phase: str, rows: int):
     """A5 routed-expert shape is TP-invariant."""
     assert phase in {"decode_max_local", "prefill_max_local"}
     x = _routed_input(rows)
-    y, mxscale = torch.ops._C_ascend.situ_mx_quant(
+    y, mxscale = situ_mx_quant(
         x.npu(),
         beta=SITU_BETA,
         linear_beta=SITU_LINEAR_BETA,
