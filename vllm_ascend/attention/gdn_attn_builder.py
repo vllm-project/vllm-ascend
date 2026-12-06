@@ -33,7 +33,7 @@ from vllm.v1.attention.backends.utils import (
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 
-from vllm_ascend.attention.mamba_checkpoint import bind_mamba_prefill_checkpoint_blocks
+from vllm_ascend.attention.mamba_checkpoint import build_mamba_prefill_checkpoints
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin
 from vllm_ascend.ops.triton.fla.utils import (
@@ -274,7 +274,7 @@ def _compact_empty_segments(cu_seqlens_host, initial_state, device=None):
     initial state).
 
     When *device* is given, ``keep_meta`` is moved to that device so that
-    callers can index NPU tensors without an extra host→device sync.
+    callers can index NPU tensors without an extra host鈫抎evice sync.
     """
     if cu_seqlens_host is None:
         return None, initial_state, None
@@ -1209,18 +1209,9 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                         (prefill_query_start_loc_cpu[:1], prefill_query_start_loc_cpu[1:][live_rows])
                     )
                     prefill_query_start_loc = prefill_query_start_loc_cpu.to(query_start_loc.device, non_blocking=True)
-                if not mamba_prefill_checkpoints or len(mamba_prefill_checkpoints) != len(prefill_rows):
-                    checkpoint = self.checkpoint_builder.build(m, prefill_rows)
-                has_native_checkpoint = checkpoint is not None
-                if mamba_prefill_checkpoints:
-                    checkpoint = bind_mamba_prefill_checkpoint_blocks(
-                        m, prefill_rows, checkpoint, mamba_prefill_checkpoints
-                    )
-                if has_native_checkpoint and checkpoint is not None:
-                    # Native rows can point to null pages. Dedicated destinations
-                    # are validated before transfer and already have zero offsets
-                    # for any row without a checkpoint.
-                    checkpoint.checkpoint_offsets.masked_fill_(checkpoint.state_indices == NULL_BLOCK_ID, 0)
+                checkpoint = build_mamba_prefill_checkpoints(
+                    self.checkpoint_builder, m, prefill_rows, mamba_prefill_checkpoints
+                )
             if self._USE_COMMON_KERNEL_METADATA:
                 non_spec_chunked_prefill_metadata = _build_non_spec_chunked_prefill_metadata(
                     self,

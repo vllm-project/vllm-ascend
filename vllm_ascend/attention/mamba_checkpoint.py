@@ -1,9 +1,29 @@
 # SPDX-License-Identifier: Apache-2.0
 import torch
-from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointMetadata
+from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointBuilder, MambaPrefillCheckpointMetadata
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+
+
+def build_mamba_prefill_checkpoints(
+    builder: MambaPrefillCheckpointBuilder,
+    common: CommonAttentionMetadata,
+    prefill_rows: list[int],
+    targets: dict[int, tuple[int, int]] | None,
+) -> MambaPrefillCheckpointMetadata | None:
+    """Build checkpoint metadata for native and dedicated destinations in active prefill row order."""
+    if targets and len(targets) == len(prefill_rows):
+        return bind_mamba_prefill_checkpoint_blocks(common, prefill_rows, None, targets)
+
+    native = builder.build(common, prefill_rows)
+    if native is None:
+        return bind_mamba_prefill_checkpoint_blocks(common, prefill_rows, None, targets) if targets else None
+
+    checkpoint = bind_mamba_prefill_checkpoint_blocks(common, prefill_rows, native, targets) if targets else native
+    # A native row can have a planned offset but no physical page.
+    checkpoint.checkpoint_offsets.masked_fill_(checkpoint.state_indices == NULL_BLOCK_ID, 0)
+    return checkpoint
 
 
 def bind_mamba_prefill_checkpoint_blocks(
