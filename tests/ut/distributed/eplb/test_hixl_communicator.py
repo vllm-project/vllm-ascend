@@ -568,7 +568,7 @@ def test_initialization_rollback_failure_bypasses_rpc_and_retains_storage(monkey
         worker=SimpleNamespace(rebuild=lambda: communicator.initialize({"main": model_communicator})),
         handle_output=MagicMock(),
     )
-    payload = ("rebuild", (), {}, None)
+    payload: tuple[str, tuple[()], dict[str, object], None] = ("rebuild", (), {}, None)
     release = vllm_version_is("0.34.0")
     rpc_request = payload if release else (1, *payload)
     if rollback_fails:
