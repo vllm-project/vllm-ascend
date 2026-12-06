@@ -590,6 +590,26 @@ def test_select_moe_comm_method_a5_preserves_draft_quant_guard(monkeypatch, num_
 
 
 @pytest.mark.parametrize(
+    ("draft_quant", "has_speculative_config", "expected"),
+    [
+        (QuantType.W8A8MXFP, False, MoECommType.FUSED_MC2),
+        (QuantType.NONE, False, MoECommType.ALLTOALL),
+        (QuantType.W8A8MXFP, True, MoECommType.ALLTOALL),
+    ],
+)
+def test_select_moe_comm_method_a5_standalone_draft_quantization(
+    monkeypatch, draft_quant, has_speculative_config, expected
+):
+    _patch_select_moe_comm_method_deps(monkeypatch, device_type=AscendDeviceType.A5, capacity=128, enable_fused_mc2=1)
+    monkeypatch.setattr(afc, "is_mega_moe_supported", lambda: True)
+    vllm_config = _make_vllm_config(world_size=8, top_k_experts=4)
+    vllm_config.model_config.draft_moe_quant_type = draft_quant
+    vllm_config.speculative_config = SimpleNamespace(draft_model_config=None) if has_speculative_config else None
+
+    assert afc.select_moe_comm_method(129, vllm_config, is_draft_model=True) == expected
+
+
+@pytest.mark.parametrize(
     ("num_tokens", "expected"),
     [(2048, MoECommType.MC2), (2049, MoECommType.ALLGATHER), (4096, MoECommType.ALLGATHER)],
 )

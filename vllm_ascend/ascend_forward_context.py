@@ -457,6 +457,8 @@ def select_moe_comm_method(
     if not is_moe:
         return None
     if draft_moe_quant_type is None:
+        if is_draft_model and speculative_config is None:
+            draft_config = getattr(vllm_config, "model_config", None)
         draft_moe_quant_type = getattr(draft_config, "draft_moe_quant_type", QuantType.NONE)
 
     mc2_tokens_capacity = get_mc2_tokens_capacity(
