@@ -1250,7 +1250,61 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
             )
             AscendDSAV41IndexerMetadataBuilder._build_qli_metadata(self, common, req, **kwargs)
         AscendDSAV41StateMetadataBuilder._build_compressor_cache(self, common, req, **kwargs)
+        # DSpark uses the generic cache backend. Its noncausal FlashMLA replay
+        # needs the same persistent slot and position buffers as the target.
+        if req.cache_kind == "swa" and not req.causal:
+            self._build_flashmla_decode_rows(req, full_graph=kwargs.get("full_graph_mode", False))
         return req
+
+    def _build_flashmla_decode_rows(self, req: AscendDSAV41Metadata, *, full_graph: bool) -> None:
+        if (
+            getattr(self.kv_cache_spec, "cache_dtype_str", None) != "dsv41_flashmla_swa_fp8_e8m0"
+            or not self._supports_device_ops
+            or (req.causal and req.num_prefills and not full_graph)
+            or req.ori_sparse_indices is None
+            or req.flat_slot_mapping is None
+            or req.positions is None
+            or not req.num_input_tokens
+            or not req.num_reqs
+        ):
+            return
+
+        from vllm_ascend.models.deepseek_v41.flashmla_kv.decode_metadata import allocate_swa_rows, build_swa_rows
+
+        req.flashmla_long_topk = int(_config_value(self.vllm_config.model_config.hf_text_config, "index_topk", 0))
+        indices = req.ori_sparse_indices
+        width = indices.flatten(1).shape[1]
+        tensors = (
+            req.block_table,
+            req.query_start_loc,
+            req.flat_slot_mapping,
+            req.positions,
+            indices,
+            req.ori_topk_length,
+        )
+        key = (
+            "flashmla_decode_rows",
+            req.flashmla_long_topk,
+            req.storage_block_size,
+            req.num_input_tokens,
+            tuple(None if t is None else (t.data_ptr(), t.shape, t.stride()) for t in tensors),
+        )
+        prepared = self.common_v41_metadata.get(key)
+        if prepared is None:
+            # Replay reads the same addresses while the builder refreshes the rows each step.
+            if not hasattr(self, "_flashmla_swa_rows"):
+                self._flashmla_swa_rows = {}
+                self._flashmla_write_slots = req.positions.new_empty(self._max_tokens, dtype=torch.int32)
+            if width not in self._flashmla_swa_rows:
+                self._flashmla_swa_rows[width] = allocate_swa_rows(req.positions, width, self._max_tokens)
+            rows = tuple(t[: req.num_input_tokens] for t in self._flashmla_swa_rows[width])
+            write_slots = self._flashmla_write_slots[: req.num_input_tokens]
+            build_swa_rows(
+                req, indices, req.ori_topk_length, req.positions, req.flashmla_long_topk, rows, write_slots=write_slots
+            )
+            prepared = (rows, write_slots)
+            self.common_v41_metadata[key] = prepared
+        req.flashmla_decode_rows, req.flashmla_write_slots = prepared
 
     def _build_cache_slots(self, common, req: AscendDSAV41Metadata, **kwargs) -> None:
         # SWA uses original-token coordinates; circular state has no token slots.
@@ -1844,56 +1898,6 @@ class AscendDSAV41SWAMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
 
     def _build_swa_cache(self, common, req: AscendDSAV41Metadata, **kwargs) -> None:
         self._build_cache_slots(common, req, **kwargs)
-
-    def _build_flashmla_decode_rows(self, req: AscendDSAV41Metadata, *, full_graph: bool) -> None:
-        if (
-            getattr(self.kv_cache_spec, "cache_dtype_str", None) != "dsv41_flashmla_swa_fp8_e8m0"
-            or not self._supports_device_ops
-            or (req.causal and req.num_prefills and not full_graph)
-            or req.ori_sparse_indices is None
-            or req.flat_slot_mapping is None
-            or req.positions is None
-            or not req.num_input_tokens
-            or not req.num_reqs
-        ):
-            return
-
-        from vllm_ascend.models.deepseek_v41.flashmla_kv.decode_metadata import allocate_swa_rows, build_swa_rows
-
-        req.flashmla_long_topk = int(_config_value(self.vllm_config.model_config.hf_text_config, "index_topk", 0))
-        indices = req.ori_sparse_indices
-        width = indices.flatten(1).shape[1]
-        tensors = (
-            req.block_table,
-            req.query_start_loc,
-            req.flat_slot_mapping,
-            req.positions,
-            indices,
-            req.ori_topk_length,
-        )
-        key = (
-            "flashmla_decode_rows",
-            req.flashmla_long_topk,
-            req.storage_block_size,
-            req.num_input_tokens,
-            tuple(None if t is None else (t.data_ptr(), t.shape, t.stride()) for t in tensors),
-        )
-        prepared = self.common_v41_metadata.get(key)
-        if prepared is None:
-            # Replay reads the same addresses while the builder refreshes the rows each step.
-            if not hasattr(self, "_flashmla_swa_rows"):
-                self._flashmla_swa_rows = {}
-                self._flashmla_write_slots = req.positions.new_empty(self._max_tokens, dtype=torch.int32)
-            if width not in self._flashmla_swa_rows:
-                self._flashmla_swa_rows[width] = allocate_swa_rows(req.positions, width, self._max_tokens)
-            rows = tuple(t[: req.num_input_tokens] for t in self._flashmla_swa_rows[width])
-            write_slots = self._flashmla_write_slots[: req.num_input_tokens]
-            build_swa_rows(
-                req, indices, req.ori_topk_length, req.positions, req.flashmla_long_topk, rows, write_slots=write_slots
-            )
-            prepared = (rows, write_slots)
-            self.common_v41_metadata[key] = prepared
-        req.flashmla_decode_rows, req.flashmla_write_slots = prepared
 
 
 class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):

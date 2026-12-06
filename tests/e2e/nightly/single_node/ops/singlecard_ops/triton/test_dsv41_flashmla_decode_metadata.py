@@ -6,6 +6,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
+from vllm_ascend.core.kv_cache_interface import AscendSlidingWindowMLASpec
 from vllm_ascend.models.deepseek_v41.flashmla_kv.decode_metadata import (
     allocate_swa_rows,
     build_row_owner,
@@ -57,6 +59,72 @@ def test_flashmla_decode_rows_match_physical_pages_and_pad(page_size):
     torch.testing.assert_close(metadata.flashmla_row_owner, npu([0, 0, 1, 2, -1]))
     long_slots = map_long_rows(logical, lengths, metadata, page_size, positions.numel())
     torch.testing.assert_close(long_slots, rows[0])
+
+
+def test_dspark_flashmla_graph_reads_refreshed_swa_rows():
+    device = torch.device("npu")
+    tokens, requests, query_width, page_size = 48, 16, 3, 128
+    text_config = SimpleNamespace(sliding_window=page_size, head_dim=512)
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_text_config=text_config),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=tokens, max_num_seqs=requests),
+        speculative_config=SimpleNamespace(method="dspark", num_speculative_tokens=query_width),
+    )
+    spec = AscendSlidingWindowMLASpec(
+        block_size=page_size,
+        num_kv_heads=1,
+        head_size=528,
+        dtype=torch.uint8,
+        sliding_window=page_size,
+        cache_dtype_str="dsv41_flashmla_swa_fp8_e8m0",
+        model_version="deepseek_v41",
+    )
+    builder = AscendDSAV41MetadataBuilder(spec, [], config, device, build_query_metadata=False)
+
+    def build(live_requests, page, position):
+        live_tokens = live_requests * query_width
+        offsets = (torch.arange(requests + 1, dtype=torch.int32) * query_width).clamp_max_(live_tokens)
+        rows = torch.arange(tokens, device=device)
+        slot_mapping = torch.where(rows < live_tokens, page * page_size + rows, -1)
+        common = SimpleNamespace(
+            slot_mapping=slot_mapping,
+            block_table_tensor=torch.full((requests, 2), page, dtype=torch.int32, device=device),
+            query_start_loc=offsets.to(device),
+            query_start_loc_cpu=offsets,
+            seq_lens=torch.full((requests,), position + query_width, dtype=torch.int32, device=device),
+            num_reqs=requests,
+            num_input_tokens=tokens,
+            num_actual_tokens=tokens,
+            max_query_len=query_width,
+            max_seq_len=position + query_width,
+            positions=position + rows % query_width,
+            causal=False,
+        )
+        return builder.build(0, common, num_actual_reqs=live_requests, rope_views=(None, None))
+
+    captured = build(requests, 2, 20)
+    captured_rows = captured.flashmla_decode_rows
+    addresses = tuple(tensor.data_ptr() for tensor in captured_rows)
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        slots, positions, invalid, _ = (tensor.clone() for tensor in captured_rows)
+        writes = captured.flashmla_write_slots.clone()
+
+    for live_requests, page, position in [(8, 3, 40), (9, 4, 60), (0, 5, 80)]:
+        replay = build(live_requests, page, position)
+        assert tuple(tensor.data_ptr() for tensor in replay.flashmla_decode_rows) == addresses
+        assert replay.flashmla_write_slots.data_ptr() == captured.flashmla_write_slots.data_ptr()
+        graph.replay()
+        torch.npu.synchronize()
+        rows = torch.arange(tokens, dtype=torch.int32, device=device)
+        live = rows < live_requests * query_width
+        columns = torch.arange(slots.shape[1], dtype=torch.int32, device=device)
+        expected_slots = torch.where(live[:, None] & (columns < position + query_width), page * page_size + columns, -1)
+        torch.testing.assert_close(slots, expected_slots)
+        torch.testing.assert_close(positions, torch.where(live, position + rows % query_width, 0))
+        torch.testing.assert_close(invalid, ~live)
+        torch.testing.assert_close(writes, torch.where(live, page * page_size + rows, -1))
 
 
 @pytest.mark.parametrize("page_size", [128, 64])
