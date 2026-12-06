@@ -34,6 +34,7 @@ from vllm_ascend.attention.sfa_v1 import (
 )
 from vllm_ascend.attention.utils import get_sfa_qsfa_packed_head_dim, get_tq_packed_bytes
 from vllm_ascend.device.device_op import BaseDeviceAdaptor, DeviceOperator
+from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily
 from vllm_ascend.quantization.methods import (
     AscendW8A8DynamicLinearMethod,
     AscendW8A8LinearMethod,
@@ -588,10 +589,11 @@ class TestAscendSFAKVQuantSparseAttention(TestBase):
         impl.dequant_scale_w_dq = torch.empty(1)
         impl.dequant_scale_w_uq_qr = torch.empty(1)
         impl.dequant_scale_w_dkv_kr = torch.empty(1)
-        impl.weight_dq_scale = torch.ones(1, dtype=torch.uint8)
-        impl.weight_uq_qr_scale = torch.ones(1, dtype=torch.uint8)
-        impl.weight_dkv_kr_scale = torch.ones(1, dtype=torch.uint8)
         is_mxfp8 = quant_type is AscendW8A8MXFP8DynamicLinearMethod
+        if is_mxfp8:
+            impl._quant_mla_prolog = MagicMock(
+                return_value=(torch.randn(2, 2, 144), None, torch.randn(2, 8), torch.ones(2, 1))
+            )
         cache_dtype = torch.float8_e4m3fn if is_mxfp8 else torch.int8
         k_cache = torch.empty(4, 16, 1, get_sfa_qsfa_packed_head_dim(128, 16), dtype=cache_dtype)
         dsa_k_cache = torch.empty(4, 16, 1, 128, dtype=torch.bfloat16)
@@ -622,9 +624,14 @@ class TestAscendSFAKVQuantSparseAttention(TestBase):
                 slot_mapping=torch.arange(2),
             )
 
+        if is_mxfp8:
+            impl._quant_mla_prolog.assert_called_once()
+            self.assertIs(impl._quant_mla_prolog.call_args.kwargs["kv_cache"], k_cache)
+            mock_prolog.assert_not_called()
+            return
         call_kwargs = mock_prolog.call_args.kwargs
         mock_prolog.assert_called_once()
-        self.assertEqual(call_kwargs["weight_quant_mode"], 3 if is_mxfp8 else 2)
+        self.assertEqual(call_kwargs["weight_quant_mode"], 2)
         self.assertIs(call_kwargs["kv_cache"], k_cache)
         self.assertIs(call_kwargs["kr_cache"], impl.sfa_qsfa_kr_cache_dummy)
         self.assertEqual(call_kwargs["kv_cache_quant_mode"], 3)
@@ -1362,6 +1369,17 @@ class TestAscendSFAImpl(TestBase):
     # ============ _process_weights_for_fused_prolog_v3 ============
 
     def _run_prolog_v3_weight_test(self, qt, has_scales):
+        if qt is AscendW8A8MXFP8DynamicLinearMethod:
+            self.impl._quant_type = qt
+            self.impl.fused_qkv_a_proj, self.impl.q_proj = MagicMock(), MagicMock()
+            bound_operator = MagicMock()
+            with patch.object(self.impl, "_prepare_quant_mla_prolog", return_value=bound_operator) as prepare:
+                self.impl._process_weights_for_fused_prolog_v3()
+            prepare.assert_called_once()
+            self.assertIs(self.impl._quant_mla_prolog, bound_operator)
+            self.assertFalse(hasattr(self.impl, "weight_dq_scale"))
+            self.assertFalse(hasattr(self.impl, "weight_dq"))
+            return
         mock_format_cast = patch("torch_npu.npu_format_cast", return_value=torch.randn(128, 128))
         mock_format_cast.start()
         self.addCleanup(mock_format_cast.stop)
@@ -1399,7 +1417,7 @@ class TestAscendSFAImpl(TestBase):
             for use_rope in (False, True):
                 with self.subTest(use_rope=use_rope):
                     self.impl.use_rope = use_rope
-                    self._run_prolog_v3_weight_test(AscendW8A8MXFP8DynamicLinearMethod, True)
+                    self._run_prolog_v3_weight_test(None, False)
                     expected = standard if use_rope else cann.mla_prolog
                     self.assertIs(self.impl._prolog_v3_op, expected)
 
@@ -1412,7 +1430,7 @@ class TestAscendSFAImpl(TestBase):
             for is_kimi_k31 in (False, True):
                 with self.subTest(is_kimi_k31=is_kimi_k31):
                     self.impl.is_kimi_k31 = is_kimi_k31
-                    self._run_prolog_v3_weight_test(AscendW8A8MXFP8DynamicLinearMethod, True)
+                    self._run_prolog_v3_weight_test(None, False)
                     self.assertIs(self.impl._prolog_v3_op, standard)
 
     def test_process_weights_for_fused_prolog_v3_unquantized(self):
@@ -1511,6 +1529,22 @@ class TestAscendSFAImpl(TestBase):
         # without running __init__ (MXFP8 __init__ needs NPU/vllm config).
         quant_method = qt.__new__(qt) if qt is not None else None
         self.impl.fused_qkv_a_proj.quant_method = SimpleNamespace(quant_method=quant_method)
+        if qt is AscendW8A8MXFP8DynamicLinearMethod:
+            self.impl.vllm_config.model_config = SimpleNamespace(
+                dtype=torch.bfloat16,
+                hf_config=SimpleNamespace(model_type="glm_moe_dsa", rope_interleave=True),
+            )
+            self.impl._is_mtp_layer = self.impl.rl_weight_update_enabled = False
+            self.impl.kv_cache_dtype = "fp8"
+            self.impl.enable_sparse_sfa_c8 = self.impl.use_rope = True
+            self.impl.qk_rope_head_dim = 64
+            self.impl.q_a_layernorm.variance_epsilon = self.impl.kv_a_layernorm.variance_epsilon = 1e-5
+            hardware = patch(
+                "vllm_ascend.attention.sfa_v1.get_current_hardware_profile",
+                return_value=SimpleNamespace(device_adaptor_family=DeviceAdaptorFamily.FP8_OPTIMIZED),
+            )
+            hardware.start()
+            self.addCleanup(hardware.stop)
         # setUp's @patch stops at setUp exit; re-patch so the routing decision
         # sees self.mock_ascend_config (e.g. enable_mlapo) at call time.
         patcher_cfg = patch("vllm_ascend.attention.sfa_v1.get_ascend_config", return_value=self.mock_ascend_config)
@@ -1741,32 +1775,15 @@ class TestAscendSFAImpl(TestBase):
     # ============ _sfa_preprocess_prolog_v3: MXFP runtime ============
 
     def test_sfa_preprocess_prolog_v3_mxfp(self):
-        """MXFP branch: npu_dynamic_mx_quant + q_c scale wrapping."""
+        """MXFP8 invokes the new binding and preserves cache and indexer outputs."""
         impl = AscendSFAImpl.__new__(AscendSFAImpl)
         impl._quant_type = AscendW8A8MXFP8DynamicLinearMethod
-        impl.enable_sparse_sfa_c8 = False
+        impl.enable_sparse_sfa_c8 = impl.use_rope = True
         impl.enable_sparse_sfa_turboquant = False
-        impl.local_num_heads = 2
-        impl.num_heads = 2
-        impl.kv_lora_rank = 128
-        impl.qk_rope_head_dim = 16
-        impl.q_lora_rank = 8
-        impl.q_a_layernorm = MagicMock()
-        impl.q_a_layernorm.weight.data = torch.ones(8)
-        impl.q_a_layernorm.variance_epsilon = 1e-5
-        impl.kv_a_layernorm = MagicMock()
-        impl.kv_a_layernorm.weight.data = torch.ones(32)
-        impl.kv_a_layernorm.variance_epsilon = 1e-5
+        impl.local_num_heads = impl.num_heads = 2
+        impl.kv_lora_rank, impl.qk_rope_head_dim, impl.q_lora_rank = 128, 16, 8
+        impl.q_a_layernorm, impl.kv_a_layernorm = MagicMock(), MagicMock()
         impl.has_indexer = True
-        impl.weight_dq = torch.empty(1)
-        impl.weight_uq_qr = torch.empty(1)
-        impl.W_UK_T = torch.randn(2, 64, 32)
-        impl.weight_dkv_kr = torch.empty(1)
-        impl.weight_dq_scale = torch.randn(16, 1)
-        impl.weight_uq_qr_scale = torch.randn(16, 1)
-        impl.weight_dkv_kr_scale = torch.randn(16, 1)
-        impl.sfa_qsfa_kr_cache_dummy = torch.empty(0)
-
         hidden = torch.randn(3, 32, dtype=torch.bfloat16)
         token_x = torch.empty_like(hidden, dtype=torch.float8_e4m3fn)
         mx_scale = torch.ones(3, 1, dtype=torch.uint8)
@@ -1774,33 +1791,28 @@ class TestAscendSFAImpl(TestBase):
         tail = torch.randn(3, 2, 16, dtype=torch.bfloat16)
         query_norm = torch.empty(3, 8, dtype=torch.float8_e4m3fn)
         query_scale = torch.ones(3, 1, dtype=torch.uint8).view(torch.float8_e8m0fnu)
-        impl._prolog_v3_op = MagicMock(return_value=(query, tail, None, query_norm, query_scale))
+        impl._quant_mla_prolog = MagicMock(
+            return_value=(torch.cat((query, tail), dim=-1), None, query_norm, query_scale)
+        )
+        impl._prolog_v3_op = MagicMock(side_effect=AssertionError("Legacy MXFP8 V3 must not run"))
         slots = torch.tensor([127, -1, 128], dtype=torch.int32)
         metadata = SimpleNamespace()
-        cache = (torch.empty(2, 128, 1, 128), torch.empty(2, 128, 1, 16))
-        cos = torch.ones(3, 16)
-        sin = torch.zeros_like(cos)
-
-        for use_rope in (False, True):
-            with self.subTest(use_rope=use_rope):
-                impl.use_rope = use_rope
-                with patch("torch_npu.npu_dynamic_mx_quant", create=True, return_value=(token_x, mx_scale)):
-                    result = impl._sfa_preprocess_prolog_v3(hidden, cache, cos, sin, slots, attn_metadata=metadata)
-                call = impl._prolog_v3_op.call_args.kwargs
-                self.assertEqual(call["cache_mode"], "PA_BSND")
-                self.assertIs(call["kv_cache"], cache[0])
-                torch.testing.assert_close(call["cache_index"], slots.to(torch.int64))
-                if use_rope:
-                    torch.testing.assert_close(call["rope_cos"], cos)
-                    torch.testing.assert_close(call["rope_sin"], sin)
-                else:
-                    self.assertIsNone(call["rope_cos"])
-                    self.assertIsNone(call["rope_sin"])
-                self.assertIs(result[0], hidden)
-                torch.testing.assert_close(result[1], query)
-                torch.testing.assert_close(result[2], tail)
-                self.assertEqual(result[3][0].data_ptr(), query_norm.data_ptr())
-                self.assertEqual(result[3][1].data_ptr(), query_scale.data_ptr())
+        cache = (torch.empty(2, 128, 1, get_sfa_qsfa_packed_head_dim(128, 16), dtype=torch.float8_e4m3fn),)
+        cos, sin = torch.ones(3, 16), torch.zeros(3, 16)
+        with patch("torch_npu.npu_dynamic_mx_quant", create=True, return_value=(token_x, mx_scale)):
+            result = impl._sfa_preprocess_prolog_v3(hidden, cache, cos, sin, slots, attn_metadata=metadata)
+        call = impl._quant_mla_prolog.call_args.kwargs
+        self.assertIs(call["kv_cache"], cache[0])
+        self.assertIs(call["x"], token_x)
+        torch.testing.assert_close(call["cache_index"], slots.to(torch.int64))
+        torch.testing.assert_close(call["rope_cos"], cos)
+        torch.testing.assert_close(call["rope_sin"], sin)
+        self.assertIs(result[0], hidden)
+        torch.testing.assert_close(result[1], query)
+        torch.testing.assert_close(result[2], tail)
+        self.assertIs(result[3][0], query_norm)
+        self.assertIs(result[3][1], query_scale)
+        impl._prolog_v3_op.assert_not_called()
 
     # (MLAPO runtime path requires NPU hardware; covered by integration tests.)
 

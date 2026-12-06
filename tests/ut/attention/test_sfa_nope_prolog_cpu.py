@@ -3,6 +3,8 @@
 """CPU checks of SFA routing and composition; CANN execution is emulated."""
 
 import ast
+import sys
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -335,3 +337,177 @@ def test_nope_empty_eager_batch_does_not_call_prolog(state):
     assert output.count_nonzero() == 0
     state.op.assert_not_called()
     state.impl.o_proj.assert_not_called()
+
+
+@pytest.fixture
+def mxfp8_prolog(state, monkeypatch):
+    layer = state.impl
+    layer._quant_type = state.mx
+    layer.kv_cache_dtype = "fp8"
+    layer._is_mtp_layer = layer.rl_weight_update_enabled = False
+    layer.vllm_config.model_config = SimpleNamespace(
+        dtype=torch.bfloat16, hf_config=SimpleNamespace(model_type="glm_moe_dsa", rope_interleave=True)
+    )
+    layer.vllm_config.kv_transfer_config = None
+    layer.kv_a_layernorm.variance_epsilon = layer.q_a_layernorm.variance_epsilon
+    layer.qk_rope_head_dim = 64
+    layer.c8_cache_dtype = torch.float8_e4m3fn
+    layer.fused_qkv_a_proj.quant_method.quant_method = state.mx()
+    state.profile.device_adaptor_family = "fp8"
+    state.scope.update(
+        partial=partial,
+        AscendSFAImpl=type(layer),
+        DeviceAdaptorFamily=SimpleNamespace(FP8_OPTIMIZED="fp8"),
+        ACL_FORMAT_FRACTAL_ND=2,
+    )
+    state.scope["torch_npu"].npu_format_cast = Mock(side_effect=lambda tensor, *args, **kwargs: tensor)
+    state.quant_op = Mock()
+    state.op.side_effect = AssertionError("MXFP8 must not use legacy V3")
+    state.quant_op.WQrQuantMode.A8W8_MXFP8 = 1
+    state.quant_op.CacheMode.PA_BSND = 0
+    state.quant_op.RopeMode.ROPE_INTERLEAVE_HALF = 1
+    monkeypatch.setitem(sys.modules, "cann_ops_transformer.ops", SimpleNamespace(quant_mla_prolog=state.quant_op))
+    for name in (
+        "_get_quant_mla_prolog_unsupported_reasons",
+        "_prepare_quant_mla_prolog",
+        "_process_weights_for_fused_prolog_v3",
+    ):
+        method = _load("vllm_ascend/attention/sfa_v1.py", name, state.scope, "AscendSFAImpl")
+        setattr(layer, name, method.__get__(layer))
+    return state
+
+
+def test_mxfp8_automatically_selects_quant_prolog_without_opt_in(mxfp8_prolog):
+    ctx = mxfp8_prolog
+    ctx.impl._process_weights_for_fused_prolog_v3 = Mock()
+    assert ctx.impl._resolve_preprocess_type(torch.bfloat16) == ctx.types.PROLOG_V3
+    ctx.impl._process_weights_for_fused_prolog_v3.assert_called_once()
+
+
+def test_mxfp8_missing_operator_fails_without_legacy_fallback(mxfp8_prolog, monkeypatch):
+    monkeypatch.setitem(sys.modules, "cann_ops_transformer.ops", None)
+    with pytest.raises(ImportError):
+        mxfp8_prolog.impl._prepare_quant_mla_prolog()
+    mxfp8_prolog.op.assert_not_called()
+    mxfp8_prolog.scope["torch_npu"].npu_format_cast.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "unsupported",
+    [
+        "model",
+        "hardware",
+        "cache",
+        "draft_without_target",
+        "other_draft_target",
+        "epsilon",
+        "rl",
+        "fp16",
+        "rope",
+        "c16",
+    ],
+)
+def test_quant_mla_prolog_skips_ineligible_layers(mxfp8_prolog, monkeypatch, unsupported):
+    layer = mxfp8_prolog.impl
+    if unsupported == "model":
+        layer.vllm_config.model_config.hf_config.model_type = "deepseek_v3"
+    elif unsupported == "hardware":
+        mxfp8_prolog.profile.device_adaptor_family = "standard"
+    elif unsupported == "cache":
+        layer.kv_cache_dtype = "auto"
+    elif unsupported in ("draft_without_target", "other_draft_target"):
+        layer._is_mtp_layer = True
+        layer.vllm_config.model_config.hf_config.model_type = "deepseek_mtp"
+        if unsupported == "other_draft_target":
+            layer.vllm_config.speculative_config = SimpleNamespace(
+                target_model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="deepseek_v32"))
+            )
+    elif unsupported == "epsilon":
+        layer.kv_a_layernorm.variance_epsilon *= 2
+    elif unsupported == "rl":
+        layer.rl_weight_update_enabled = True
+    elif unsupported == "fp16":
+        layer.vllm_config.model_config.dtype = torch.float16
+    elif unsupported == "rope":
+        layer.vllm_config.model_config.hf_config.rope_interleave = False
+    elif unsupported == "c16":
+        layer.enable_sparse_sfa_c8 = False
+    assert layer._resolve_preprocess_type(torch.bfloat16) == mxfp8_prolog.types.NATIVE
+    with pytest.raises(ValueError, match="MXFP8 QuantMlaProlog requires"):
+        layer._prepare_quant_mla_prolog()
+    mxfp8_prolog.scope["torch_npu"].npu_format_cast.assert_not_called()
+
+
+@pytest.mark.parametrize("has_indexer", [True, False])
+@pytest.mark.parametrize("kv_role", [None, "kv_producer", "kv_consumer"])
+@pytest.mark.parametrize("is_mtp", [False, True])
+def test_mxfp8_prolog_weights_slots_and_indexer_outputs(mxfp8_prolog, has_indexer, kv_role, is_mtp, monkeypatch):
+    ctx = mxfp8_prolog
+    layer = ctx.impl
+    layer.has_indexer = has_indexer
+    layer._is_mtp_layer = is_mtp
+    if is_mtp:
+        layer.vllm_config.model_config.hf_config.model_type = "deepseek_mtp"
+        layer.vllm_config.speculative_config = SimpleNamespace(
+            target_model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="glm_moe_dsa"))
+        )
+    layer.vllm_config.kv_transfer_config = SimpleNamespace(kv_role=kv_role) if kv_role else None
+    layer.is_kv_consumer = kv_role == "kv_consumer"
+    layer.vllm_config.parallel_config.prefill_context_parallel_size = 8 if kv_role == "kv_producer" else 1
+    layer.vllm_config.parallel_config.data_parallel_size = 8 if kv_role == "kv_consumer" else 1
+    released = []
+
+    def release_projection(projection):
+        released.append(projection)
+        for tensor in (projection.weight, projection.weight_scale):
+            tensor.set_(torch.empty(0, dtype=tensor.dtype))
+
+    ctx.scope["dispose_layer"] = release_projection
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(empty_cache=Mock()), raising=False)
+
+    def linear(k, n):
+        weight = (torch.arange(k * n).reshape(k, n) % 11).to(torch.float8_e4m3fn)
+        scale = torch.arange(2 * n, dtype=torch.uint8).reshape(1, n, 2)
+        return SimpleNamespace(weight=weight, weight_scale=scale)
+
+    layer.q_lora_rank, layer.kv_lora_rank, layer.qk_rope_head_dim = 4, 2, 2
+    layer.fused_qkv_a_proj, layer.q_proj = linear(64, 8), linear(64, 12)
+    expected_projections = [
+        (projection.weight.T.float().clone(), projection.weight_scale.transpose(0, 1).clone())
+        for projection in (layer.fused_qkv_a_proj, layer.q_proj)
+    ]
+    layer.W_UK_T = torch.ones(2, 4, 2, dtype=torch.bfloat16)
+    layer._process_weights_for_fused_prolog_v3()
+    assert len(released) == (2 if layer.is_kv_consumer else 0)
+    hidden = torch.zeros(3, 64, dtype=torch.bfloat16)
+    activation = hidden.to(torch.float8_e4m3fn)
+    scale = torch.full((3, 1, 2), 127, dtype=torch.uint8)
+    ctx.scope["torch_npu"].npu_dynamic_mx_quant = Mock(return_value=(activation, scale))
+    q = torch.arange(24).reshape(3, 2, 4).bfloat16()
+    qr = torch.empty(3, 4, dtype=torch.float8_e4m3fn)
+    descale_qr = torch.empty(3, 1, dtype=torch.float8_e8m0fnu)
+    ctx.quant_op.return_value = q, torch.empty(0), qr, descale_qr
+    cache = torch.empty(2, 128, 1, 656, dtype=torch.float8_e4m3fn)
+    slots = torch.tensor([127, 128, -1], dtype=torch.int32)
+    cos, sin = torch.ones(3, 1, 2).bfloat16(), torch.zeros(3, 1, 2).bfloat16()
+    result = layer._sfa_preprocess_prolog_v3(hidden, (cache,), cos, sin, slots)
+    args = ctx.quant_op.call_args.kwargs
+    ctx.op.assert_not_called()
+    assert args["kv_cache"] is cache and args["x"] is activation
+    assert args["cache_index"].dtype == torch.int64 and args["cache_index"].tolist() == [127, 128, -1]
+    assert args["w_qr_quant_mode"] == args["qkv_quant_mode"] == args["rope_mode"] == 1
+    assert args["cache_mode"] == 0 and args["return_qr"] is has_indexer
+    assert args["norm_weight_qa"].dtype == args["norm_weight_kva"].dtype == torch.float32
+    assert args["descale_x"].view(torch.uint8).equal(scale.flatten(1))
+    for name, expected, rows in [
+        ("wqa", expected_projections[0], slice(0, 4)),
+        ("wkva", expected_projections[0], slice(4, None)),
+        ("wqb", expected_projections[1], slice(None)),
+    ]:
+        assert args[name].is_contiguous() and args[name].float().equal(expected[0][rows])
+        assert args["descale_" + name].view(torch.uint8).equal(expected[1][rows])
+    assert result[0] is hidden and result[1].equal(q[..., :2]) and result[2].equal(q[..., 2:])
+    if has_indexer:
+        assert result[3][0] is qr and result[3][1] is descale_qr
+    else:
+        assert result[3] is None
