@@ -46,7 +46,7 @@ from vllm_ascend.ops.head_parallel import (
     get_head_parallel_rank,
     get_head_parallel_size,
 )
-from vllm_ascend.ops.kda import run_chunk_kda, run_recurrent_kda
+from vllm_ascend.ops.kda import KDA_CHUNK_SIZE, run_chunk_kda, run_recurrent_kda
 from vllm_ascend.ops.kda_recoverssm_records import AscendKDARecords
 from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin
 from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
@@ -62,6 +62,7 @@ from vllm_ascend.utils import npu_stream_switch
 
 _PACKED_CONV_WEIGHT_NAME = "ascend_conv1d_weight"
 _F_PROJ_SHARD_ID = 1
+_CHUNK_KDA_FWD_V2_MIN_WORK_ITEMS = 4096
 _KDA_BFG_STREAM: torch.npu.Stream | None = None
 
 
@@ -833,6 +834,45 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             raise RuntimeError("KDA state copy requires worker cache initialization before prefill")
         initial_state_vk = state_copy.gather(recurrent_state, state_indices, has_initial_state)
 
+        # fla_npu's three-stage V2 chunk_kda_fwd path
+        # (ChunkKdaFwdPrepare -> ChunkFwdH -> ChunkKdaFwdFinalize) requires
+        # bfloat16 Q/K/V with head_dim == 128 and strictly increasing host
+        # cu_seqlens (chunk_size is fixed at KDA_CHUNK_SIZE = 64 in
+        # run_chunk_kda). Match fla_npu's kChunkKdaFwdV2MinWorkItems = 4096
+        # gate: setting use_qk_l2norm_in_kernel=True sets
+        # switches_requested=True, which would otherwise bypass the workload
+        # threshold and move small/medium prefills off the single-kernel fused
+        # V1 op onto the three-stage V2 pipeline.
+        cu_strictly_increasing = (
+            isinstance(cu_seqlens, (tuple, list))
+            and len(cu_seqlens) >= 2
+            and all(end > start for start, end in zip(cu_seqlens, cu_seqlens[1:]))
+        )
+        v2_work_items_met = (
+            cu_strictly_increasing
+            and isinstance(v, torch.Tensor)
+            and v.ndim >= 2
+            and v.shape[-2]
+            * sum(
+                (end - start + KDA_CHUNK_SIZE - 1) // KDA_CHUNK_SIZE for start, end in zip(cu_seqlens, cu_seqlens[1:])
+            )
+            >= _CHUNK_KDA_FWD_V2_MIN_WORK_ITEMS
+        )
+        use_qk_l2norm_in_kernel = (
+            isinstance(q, torch.Tensor)
+            and isinstance(k, torch.Tensor)
+            and isinstance(v, torch.Tensor)
+            and q.ndim >= 1
+            and k.ndim >= 1
+            and v.ndim >= 1
+            and q.dtype == torch.bfloat16
+            and k.dtype == torch.bfloat16
+            and v.dtype == torch.bfloat16
+            and q.shape[-1] == 128
+            and k.shape[-1] == 128
+            and v.shape[-1] == 128
+            and v2_work_items_met
+        )
         output, final_state = run_chunk_kda(
             q,
             k,
@@ -845,6 +885,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             self.A_log,
             self.dt_bias,
             lower_bound=self.gate_lower_bound,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
         )
         state_copy.scatter(recurrent_state, final_state, state_indices)
         return output
