@@ -577,6 +577,7 @@ class AscendConfig:
             "fp8_mode": "mxfp8",
             "enable_shared_expert_dp": false,
             "enable_sparse_sfa_c8": false,
+            "enable_sparse_sfa_fp4": false,
             "enable_sparse_li_c8": false,
             "enable_sparse_li_c4": false,
             "ascend_compilation_config": {
@@ -774,6 +775,7 @@ class AscendConfig:
     enable_sp_by_pass: bool = False
     enable_sparse_sfa_turboquant: bool = False
     enable_sparse_sfa_c8: bool = False
+    enable_sparse_sfa_fp4: bool = False
     enable_sparse_li_c8: bool = False
     enable_sparse_li_c4: bool = False
     pd_tp_ratio: int = 1
@@ -1023,6 +1025,15 @@ class AscendConfig:
         cache_dtype = getattr(cache_config, "cache_dtype", None)
         self.enable_sparse_sfa_turboquant = cache_dtype == "turboquant_4bit_nc" and use_sparse_sfa
         self.enable_sparse_sfa_c8 = vllm_config.cache_config.cache_dtype in ["fp8", "int8"] and use_sparse_sfa
+        self.enable_sparse_sfa_fp4 = cache_dtype == "fp4" and use_sparse_sfa
+        if cache_dtype == "fp4" and not use_sparse_sfa:
+            raise ValueError(
+                "--kv-cache-dtype fp4 stores the packed FP4 SFA main cache and requires an SFA/kpool-indexer model."
+            )
+        if sum((self.enable_sparse_sfa_fp4, self.enable_sparse_sfa_c8, self.enable_sparse_sfa_turboquant)) > 1:
+            raise ValueError(
+                "enable_sparse_sfa_fp4, enable_sparse_sfa_c8 and enable_sparse_sfa_turboquant are mutually exclusive."
+            )
         self.enable_sparse_li_c8 = vllm_config.attention_config.indexer_kv_dtype in ["fp8", "int8"] and use_sparse
         self.enable_sparse_li_c4 = vllm_config.attention_config.indexer_kv_dtype == "mxfp4" and use_sparse
         if self.enable_sparse_li_c8 and self.enable_sparse_li_c4:
@@ -1082,8 +1093,9 @@ class AscendConfig:
         # mix_placement mutex
         self._check_mix_placement()
 
-        # sparse KV offload vs packed SFA main cache mutex
+        # packed SFA main cache: offload mutex and FP4 hardware support
         self._validate_sparse_packed_kv_offload_compatibility(is_hif8_c8_kv_quant(vllm_config))
+        self._validate_sparse_sfa_fp4_hardware()
         if fallback_for_swiglu_limits:
             # Keep the derived flags until the mode-3 hardware and model checks have run.
             self._megamoe_supported = False
@@ -1106,7 +1118,9 @@ class AscendConfig:
     def uses_packed_sfa_main_cache(self) -> bool:
         """Whether SFA stores its main KV cache in one packed tensor."""
         return bool(
-            getattr(self, "enable_sparse_sfa_c8", False) or getattr(self, "enable_sparse_sfa_turboquant", False)
+            getattr(self, "enable_sparse_sfa_c8", False)
+            or getattr(self, "enable_sparse_sfa_turboquant", False)
+            or getattr(self, "enable_sparse_sfa_fp4", False)
         )
 
     def _validate_mc2_comm_alg(self, vllm_config: VllmConfig) -> None:
@@ -1172,8 +1186,19 @@ class AscendConfig:
     def _validate_sparse_packed_kv_offload_compatibility(self, is_hif8_c8_kv_quant) -> None:
         if self.sparse_kv_offload_config.enabled and (self.uses_packed_sfa_main_cache or is_hif8_c8_kv_quant):
             raise NotImplementedError(
-                "Sparse KV offload does not support SFA main-cache quantization (C8, TQ4 or HIF8). "
+                "Sparse KV offload does not support SFA main-cache quantization (C8, TQ4, FP4 or HIF8). "
                 "Sparse LI C8 is supported because the indexer cache remains device-resident."
+            )
+
+    def _validate_sparse_sfa_fp4_hardware(self) -> None:
+        if not self.enable_sparse_sfa_fp4:
+            return
+        from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, get_current_hardware_profile
+
+        if get_current_hardware_profile().device_adaptor_family != DeviceAdaptorFamily.FP8_OPTIMIZED:
+            raise NotImplementedError(
+                "--kv-cache-dtype fp4 requires the packed FP4 SFA operator, which is not supported by "
+                "the current hardware profile."
             )
 
     @classmethod
