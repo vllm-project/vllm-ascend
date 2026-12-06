@@ -51,6 +51,7 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa import (
     can_fuse_qsa_compress_norm_store,
     qsa_compress_groups_with_ratio,
     qsa_store_cache_rows,
+    register_qsa_store_rows_warmup,
 )
 
 from .attention_dispatch import build_qsa_request_plan, dispatch_qsa_attention
@@ -98,6 +99,13 @@ def _gather_pcp_cache_rows(
     return gathered.index_select(0, pcp_context.hidden_restore_idx[:num_write_tokens])
 
 
+def _qsa_row_store_cache_view(cache: torch.Tensor) -> torch.Tensor:
+    if cache.shape[2] > 1:
+        # A QSA page keeps each token's KV heads adjacent in memory.
+        return cache.view(cache.shape[0], cache.shape[1], 1, -1)
+    return cache
+
+
 def _store_qsa_cache_rows(
     cache: torch.Tensor,
     slot_mapping: torch.Tensor,
@@ -105,11 +113,8 @@ def _store_qsa_cache_rows(
 ) -> None:
     """Store rows with the fused kernel without compacting a strided cache."""
     if cache.shape[2] > 1:
-        # A QSA page keeps each token's KV heads adjacent in memory.
-        cache = cache.view(cache.shape[0], cache.shape[1], 1, -1)
         rows = rows.flatten(1)
-    flat_slots = slot_mapping.reshape(-1)
-    qsa_store_cache_rows(cache, flat_slots, rows)
+    qsa_store_cache_rows(_qsa_row_store_cache_view(cache), slot_mapping, rows)
 
 
 def _qsa_cache_is_bound(kv_cache: QSAKVCache) -> bool:
@@ -1039,6 +1044,53 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
 
     def bind_kv_cache(self, kv_cache: QSAKVCache) -> None:
         self.kv_cache = kv_cache
+
+    def register_qsa_store_warmup(
+        self,
+        slot_mappings: torch.Tensor,
+        mrope_positions: torch.Tensor | None,
+        *,
+        pcp: bool,
+    ) -> None:
+        """Register row-store variants from the final target or draft cache views."""
+        if not _qsa_cache_is_bound(self.kv_cache):
+            return
+
+        key_cache, value_cache = self.kv_cache
+        # PCP gathers stacked K/V rows before splitting them back into views.
+        kv_strides = (self.kv_size * (2 if pcp else 1), 1)
+        register_qsa_store_rows_warmup(_qsa_row_store_cache_view(key_cache), slot_mappings, kv_strides, pcp=pcp)
+        value_cache = _qsa_row_store_cache_view(value_cache)
+        register_qsa_store_rows_warmup(value_cache, slot_mappings, kv_strides, pcp=pcp)
+        if not pcp:
+            # The unfused projection returns V as a slice of the packed QKV.
+            projection_width = self.q_size * (2 if self.attn_output_gate else 1) + 2 * self.kv_size
+            register_qsa_store_rows_warmup(value_cache, slot_mappings, (projection_width, 1), pcp=pcp)
+
+        raw = self.indexer.raw_key_cache
+        if not raw.kv_cache.numel():
+            return
+        key_width = self.indexer.index_head_dim
+        # PCP gathers the raw key rows into compact storage. The local
+        # projection returns a K view of the packed indexer Q/K projection.
+        raw_stride = key_width if pcp else (self.indexer.index_n_heads + self.indexer.index_kv_heads) * key_width
+        register_qsa_store_rows_warmup(raw.key_cache, slot_mappings, (raw_stride, 1), pcp=pcp)
+        register_qsa_store_rows_warmup(
+            self.indexer.compressed_key_cache.kv_cache, slot_mappings, (key_width, 1), pcp=pcp
+        )
+
+        position_cache = raw.rope_position_cache
+        if position_cache is not None:
+            # The runner supplies [axes, tokens]. PCP gathers [tokens, axes]
+            # into compact rows before the canonical position view is formed.
+            if pcp:
+                position_strides = (position_cache.shape[-1], 1)
+            elif mrope_positions is not None:
+                position_rows = qsa_indexer.canonical_qsa_rope_positions(mrope_positions)
+                position_strides = (position_rows.stride(0), position_rows.stride(2))
+            else:
+                position_strides = (1, 0)
+            register_qsa_store_rows_warmup(position_cache, slot_mappings, position_strides, pcp=pcp)
 
     def _run_qsa(
         self,
