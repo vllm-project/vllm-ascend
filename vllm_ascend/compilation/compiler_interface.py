@@ -18,11 +18,11 @@
 import copy
 import functools
 import os
-import re
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from typing import Any, cast
 
+import regex as re
 import torch
 import torch.fx as fx
 import torch_npu
