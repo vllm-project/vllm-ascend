@@ -2146,10 +2146,13 @@ def test_draft_logits_finite_cache_mode_gates_only_verifier_rows(tmp_path: Path)
     det = _draft_detector(tmp_path)
 
     # Cache values: [num_rows=6, num_steps=3, V=3]. Non-contiguous slots:
-    # r0 -> row 5, r1 -> row 2; each drafts 2 steps (cu = [2, 4]).
+    # r0 -> row 5, r1 -> row 2; each drafts 2 steps. Metadata arrives as the
+    # device tensors the verifier itself reads: idx_mapping slots and
+    # cu_num_logits (per-request counts = diff - 1 = [2, 2]).
     values = torch.zeros(6, 3, 3)
     cache = SimpleNamespace(values=values, row_mapping=None)
-    slots = [5, 2]
+    slots = torch.tensor([5, 2])
+    cu_logits = torch.tensor([3, 6, 9])
 
     # NaN in an UNUSED slot (row 0) and in slot 5's step 2 (beyond r0's
     # drafted steps): neither is in the verifier read set — no fire.
@@ -2159,8 +2162,8 @@ def test_draft_logits_finite_cache_mode_gates_only_verifier_rows(tmp_path: Path)
         det.check_all(
             draft_logits=cache,
             req_ids=["r0", "r1"],
-            cu_num_draft_tokens=[2, 4],
             draft_row_slots=slots,
+            cu_num_logits_dev=cu_logits,
         )
         == []
     )
@@ -2172,8 +2175,8 @@ def test_draft_logits_finite_cache_mode_gates_only_verifier_rows(tmp_path: Path)
         det.check_all(
             draft_logits=cache,
             req_ids=["r0", "r1"],
-            cu_num_draft_tokens=[2, 4],
             draft_row_slots=slots,
+            cu_num_logits_dev=cu_logits,
         )
         == []
     )
@@ -2191,8 +2194,8 @@ def test_draft_logits_finite_cache_mode_gates_only_verifier_rows(tmp_path: Path)
         det.check_all(
             draft_logits=sharded,
             req_ids=["r0", "r1"],
-            cu_num_draft_tokens=[2, 4],
             draft_row_slots=slots,
+            cu_num_logits_dev=cu_logits,
         )
         == []
     )
@@ -2203,8 +2206,7 @@ def test_draft_logits_finite_cache_mode_gates_only_verifier_rows(tmp_path: Path)
         det.check_all(
             draft_logits=cache,
             req_ids=["r0", "r1"],
-            cu_num_draft_tokens=[2, 4],
-            draft_row_slots=None,
+            cu_num_logits_dev=cu_logits,
         )
         == []
     )
