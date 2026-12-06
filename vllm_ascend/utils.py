@@ -1494,6 +1494,7 @@ def should_skip_allreduce_across_dp_group(vllm_config: VllmConfig, is_draft_mode
 
     Returns False when hierarchy comm is enabled because hierarchy requires
     global_bs=0 (uniform tokens), which is incompatible with skipping allreduce.
+    FT-enabled MoE consumers also retain coordination across recovery batches.
 
     Recomputed per call (no memoization): potential_max_tokens is a set/get global
     computed once in init, and select_moe_comm_method is just config lookups, so
@@ -1524,6 +1525,11 @@ def should_skip_allreduce_across_dp_group(vllm_config: VllmConfig, is_draft_mode
     # Only applicable to MoE models on KV consumer ranks.
     is_kv_consumer = vllm_config.kv_transfer_config is not None and vllm_config.kv_transfer_config.is_kv_consumer
     if not is_kv_consumer:
+        return False
+
+    # Recovery can mix prefill/recompute and dummy batches across MoE DP ranks.
+    # Keep their graph and communication choices coordinated for every FT policy.
+    if getattr(getattr(vllm_config, "parallel_config", None), "enable_fault_tolerance", False):
         return False
 
     from vllm_ascend.ascend_forward_context import select_moe_comm_method, use_cann_megamoe

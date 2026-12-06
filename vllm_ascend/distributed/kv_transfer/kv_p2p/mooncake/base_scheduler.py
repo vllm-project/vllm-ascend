@@ -70,7 +70,6 @@ class MooncakeMetadataThread(threading.Thread):
         ready_event: threading.Event,
     ) -> None:
         super().__init__(daemon=True, name=type(self).__name__)
-        encoder = msgspec.msgpack.Encoder()
         self.host = host
         self.port = port
         self.tp_size = tp_size
@@ -81,27 +80,14 @@ class MooncakeMetadataThread(threading.Thread):
         self.use_kv_pp = use_kv_pp
         if self.use_kv_pp and self.dcp_size != 1:
             raise ValueError(f"Mooncake KVPP cannot be combined with DCP, got dcp_size={self.dcp_size}")
-        metadata_by_pp_rank = self._merge_metadata_by_pp_rank(metadata)
-        self.encoded_metadata = encoder.encode(
-            MooncakeTransferMetadataGroups(
-                engine_id=engine_id,
-                scheduler_host=host,
-                scheduler_port=port,
-                pp_size=pp_size,
-                pcp_size=pcp_size,
-                dcp_size=dcp_size,
-                tp_size=tp_size,
-                use_kv_pp=self.use_kv_pp,
-                metadata_by_pp_rank=metadata_by_pp_rank,
-            )
-        )
+        self.update_metadata(metadata)
         logger.info(
             "Initialized Mooncake scheduler handshake metadata: engine_id=%s, "
             "worker_count=%d, pp_ranks=%s, tp_size=%d, pp_size=%d, "
             "pcp_size=%d, dcp_size=%d, use_kv_pp=%s",
             engine_id,
             len(metadata),
-            sorted(metadata_by_pp_rank),
+            list(range(pp_size)),
             tp_size,
             pp_size,
             pcp_size,
@@ -112,6 +98,24 @@ class MooncakeMetadataThread(threading.Thread):
         self.stop_event = threading.Event()
         self.error: Exception | None = None
         self.address = make_zmq_path("tcp", host, port)
+
+    def update_metadata(self, metadata: Mapping[int | tuple[int, ...], KVConnectorHandshakeMetadata]) -> None:
+        """Publish a complete new snapshot after worker transfer engines recover."""
+        encoder = msgspec.msgpack.Encoder()
+        metadata_by_pp_rank = self._merge_metadata_by_pp_rank(metadata)
+        self.encoded_metadata = encoder.encode(
+            MooncakeTransferMetadataGroups(
+                engine_id=self.engine_id,
+                scheduler_host=self.host,
+                scheduler_port=self.port,
+                pp_size=self.pp_size,
+                pcp_size=self.pcp_size,
+                dcp_size=self.dcp_size,
+                tp_size=self.tp_size,
+                use_kv_pp=self.use_kv_pp,
+                metadata_by_pp_rank=metadata_by_pp_rank,
+            )
+        )
 
     def _merge_metadata_by_pp_rank(
         self,

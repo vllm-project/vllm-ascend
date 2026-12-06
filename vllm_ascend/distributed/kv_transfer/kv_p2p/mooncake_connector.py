@@ -65,7 +65,11 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendSFAIndexerCacheSpec,
     AscendSlidingWindowMLASpec,
 )
-from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
+from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import (
+    global_te,
+    release_mooncake_transfer_resources,
+    restore_mooncake_transfer_resources,
+)
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
     RegisterRegions,
     collect_storage_merged_register_regions,
@@ -384,7 +388,7 @@ class KVCacheSendingThread(threading.Thread):
 
                 msg = decoder.decode(payload[0])
                 if msg[0] == GET_META_MSG:
-                    sock.send_multipart((identity, b"", encoded_data))
+                    sock.send_multipart((identity, b"", encoder.encode(self.metadata)))
                 elif msg[0] == DONE_RECVING_MSG:
                     logger.debug("Got DONE_RECVING_MSG for request %s", msg[1])
                     request_id = msg[1]
@@ -837,7 +841,7 @@ class KVCacheRecvingThread(threading.Thread):
                 remote_engine_id in self.kv_caches_base_addr
                 and remote_handshake_port in self.kv_caches_base_addr[remote_engine_id]
             )
-        if not has_remote_metadata:
+        if not has_remote_metadata or getattr(self.vllm_config.parallel_config, "enable_fault_tolerance", False):
             self._get_remote_metadata(remote_host, remote_handshake_port)
         with self.remote_metadata_lock:
             remote_kv_caches_base_addrs = self.kv_caches_base_addr[remote_engine_id][remote_handshake_port]
@@ -2811,6 +2815,32 @@ class MooncakeConnectorWorker:
             if time.time() - start_wait_time > 5 * 60:
                 raise RuntimeError("Timeout waiting for KV Cache thread to be ready.")
             time.sleep(3)
+
+    def release_transfer_resources(self, timeout: float) -> None:
+        """Release P/D transport references after interrupted receives finish."""
+        if type(self) is not MooncakeConnectorWorker:
+            raise RuntimeError("Transfer recovery is not implemented for this Mooncake variant")
+        release_mooncake_transfer_resources(self, self.kv_recv_thread, timeout)
+
+    def restore_transfer_resources(self) -> None:
+        """Restore the engine and receive executor before accepting new requests."""
+        recv = self.kv_recv_thread
+        restore_mooncake_transfer_resources(
+            self,
+            recv,
+            lambda: ThreadPoolExecutor(
+                max_workers=32,
+                initializer=torch.npu.set_device,
+                initargs=(next(iter(recv.kv_caches.values()))[0].device,),
+            ),
+        )
+        self.xfer_handshake_metadata.te_rpc_port = self.te_rpc_port
+        if recv is not None:
+            recv.task_tracker = KVCacheTaskTracker()
+            recv.request_task_counts.clear()
+            recv.finished_request_markers.clear()
+            recv.failed_recv_requests.clear()
+            recv.invalid_block_ids.clear()
 
     def get_finished(self) -> tuple[set[str], set[str]]:
         results = self.get_transfer_results()
