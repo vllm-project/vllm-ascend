@@ -419,17 +419,10 @@ class MooncakeBackend(Backend):
         self.config = MooncakeStoreConfig.load_from_env()
         if self.config.protocol != "ascend":
             raise NotImplementedError(f"MooncakeBackend does not support protocol {self.config.protocol!r}.")
-        _inject_store_qos(extra_config)
-        _validate_store_qos()
-        self.device_id = torch.npu.current_device()
-
         self.store: Any | None = None
         self.local_seg: str | None = None
-        self._use_fabric_mem = os.getenv("ASCEND_ENABLE_USE_FABRIC_MEM", "0") == "1"
-        # ASCEND_GLOBAL_RESOURCE_CONFIG: dual-protocol / RoCE Store path where the store
-        # operates independently of the global transfer engine; setup goes through store
-        # and buffers are registered via store.register_buffer() instead of global_te.
-        self._use_store_independent_te = bool(os.getenv("ASCEND_GLOBAL_RESOURCE_CONFIG")) and not self._use_fabric_mem
+        self._configure_transfer_engine(extra_config, contribute_memory)
+        self.device_id = torch.npu.current_device()
         self._lazy_init = lazy_init and self._use_fabric_mem
         self._contribute_memory = contribute_memory
         self._store_initialized = False
@@ -439,6 +432,12 @@ class MooncakeBackend(Backend):
         if not self._lazy_init:
             self.store = self._setup_store()
             self._store_initialized = True
+
+    def _configure_transfer_engine(self, extra_config: dict[str, Any] | None, contribute_memory: bool) -> None:
+        _inject_store_qos(extra_config)
+        _validate_store_qos()
+        self._use_fabric_mem = os.getenv("ASCEND_ENABLE_USE_FABRIC_MEM", "0") == "1"
+        self._use_store_independent_te = bool(os.getenv("ASCEND_GLOBAL_RESOURCE_CONFIG")) and not self._use_fabric_mem
 
     def ensure_initialized(self):
         if self._store_initialized:
