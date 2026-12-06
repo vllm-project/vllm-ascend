@@ -148,12 +148,16 @@ __aicore__ inline void GMMA8W4PostProcess::VectorCompute(uint32_t loopIdx, VecCo
 {
     // 1.辅助矩阵加回
     MergeAuxiliaryMatrix(loopIdx, vecConfig);
+    PipeBarrier<PIPE_ALL>();
     // 2.perToken反量化
     MulPertokenScale(loopIdx, vecConfig, workspaceSplitConfig);
+    PipeBarrier<PIPE_ALL>();
     // 3.Swiglu
     Swiglu(loopIdx, vecConfig);
+    PipeBarrier<PIPE_ALL>();
     // 4.Quant
     Quant(loopIdx, vecConfig);
+    PipeBarrier<PIPE_ALL>();
 }
 
 __aicore__ inline void GMMA8W4PostProcess::MergeAuxiliaryMatrix(uint32_t loopIdx, VecConfig &vecConfig)
@@ -380,6 +384,7 @@ __aicore__ inline void GMMA8W4PostProcess::Process(WorkSpaceSplitConfig &workspa
             quantOutQueue.EnQue(quantLocal);
             weightAuxiliaryMatrixInQueue.EnQue(weightAuxiliaryMatrixLocal);
             PreLoadAuxiliaryMatrix(vecConfig);
+            PipeBarrier<PIPE_ALL>();
             for (uint32_t outLoopIdx = 0; outLoopIdx < vecConfig.outLoopNum; outLoopIdx++) {
                 vecConfig.innerLoopNum = outLoopIdx == (vecConfig.outLoopNum - 1) ? vecConfig.tailLoopNum :
                                                                                     gmmSwigluQuantV2->maxProcessRowNum;
@@ -388,10 +393,12 @@ __aicore__ inline void GMMA8W4PostProcess::Process(WorkSpaceSplitConfig &workspa
                 WaitFlag<HardEvent::MTE3_MTE2>(eventIdMTE3ToMTE2);
                 // 1.matmul中间结果搬入 + 高四位与低四位合并
                 customDataCopyIn(outLoopIdx, mmOutGM, vecConfig, workspaceSplitConfig);
+                PipeBarrier<PIPE_ALL>();
 
                 for (uint32_t innerLoopIdx = 0; innerLoopIdx < vecConfig.innerLoopNum; innerLoopIdx++) {
                     // 2.如果涉及group切换，更新辅助矩阵
                     UpdateAuxiliaryMatrix(innerLoopIdx, vecConfig);
+                    PipeBarrier<PIPE_ALL>();
                     // 3. 四步vector计算（辅助矩阵加回、perToken反量化、Swiglu、Quant）
                     VectorCompute(innerLoopIdx, vecConfig, workspaceSplitConfig);
                 }
@@ -399,6 +406,7 @@ __aicore__ inline void GMMA8W4PostProcess::Process(WorkSpaceSplitConfig &workspa
                 SetFlag<HardEvent::V_MTE3>(eventIdVToMTE3);
                 WaitFlag<HardEvent::V_MTE3>(eventIdVToMTE3);
                 customDataCopyOut(vecConfig, workspaceSplitConfig);
+                PipeBarrier<PIPE_ALL>();
             }
             weightAuxiliaryMatrixLocal = weightAuxiliaryMatrixInQueue.DeQue<float>();
             mmLocal = mmOutQueue.DeQue<half>();
