@@ -1,0 +1,4 @@
+pr: 23915
+entries:
+  - category: bugfix
+    text: Fixed batch-job-aware scheduling failing on job completion when max_jobs is set to 0 (unlimited).

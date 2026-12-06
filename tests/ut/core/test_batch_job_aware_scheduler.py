@@ -199,7 +199,7 @@ class TestJobDecodeEstimator(TestBase):
         self.assertIn("Maximum number of jobs", str(ctx.exception))
 
     def test_observe_max_jobs_zero_allows_unlimited(self):
-        cfg = BatchJobSchedConfig(**{"max_jobs": 51})
+        cfg = BatchJobSchedConfig(**{"max_jobs": 0})
         estimator = JobDecodeEstimator(cfg)
         for i in range(50):
             estimator.observe(f"job{i}", 100)
