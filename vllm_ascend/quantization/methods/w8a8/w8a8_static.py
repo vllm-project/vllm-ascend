@@ -68,7 +68,9 @@ class AscendW8A8LinearMethod(AscendLinearScheme):
     def get_pertensor_param(self, params_dtype: torch.dtype, **kwargs: Any) -> dict[str, Any]:
         params_dict = {}
         params_dict["input_scale"] = torch.empty(1, dtype=params_dtype)
-        params_dict["input_offset"] = torch.empty(1, dtype=torch.int8)
+        # Symmetric compressed-tensors checkpoints omit the zero point.
+        # ModelSlim checkpoints can overwrite this default with a loaded offset.
+        params_dict["input_offset"] = torch.zeros(1, dtype=torch.int8)
         return params_dict
 
     def get_perchannel_param(

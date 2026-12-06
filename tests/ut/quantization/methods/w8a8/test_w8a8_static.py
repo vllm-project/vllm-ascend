@@ -37,6 +37,54 @@ class TestAscendW8A8LinearMethod(TestBase):
             self.assertEqual(params["input_scale"].shape, (1,))
             self.assertEqual(params["input_offset"].shape, (1,))
 
+    @patch("vllm_ascend.quantization.methods.w8a8.w8a8_static.maybe_trans_nz", side_effect=identity)
+    @patch("torch.ops.vllm.quantize")
+    @patch("torch_npu.npu_quant_matmul")
+    def test_symmetric_compressed_tensors_without_input_offset(self, mock_matmul, mock_quantize, _mock_trans_nz):
+        self.method.quant_method = COMPRESSED_TENSORS_METHOD
+        was_deterministic = torch.are_deterministic_algorithms_enabled()
+        was_warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+        was_fill_uninitialized = torch.utils.deterministic.fill_uninitialized_memory
+        try:
+            torch.use_deterministic_algorithms(True)
+            torch.utils.deterministic.fill_uninitialized_memory = True
+            for dtype in (torch.bfloat16, torch.float16):
+                with self.subTest(dtype=dtype):
+                    layer = torch.nn.Module()
+                    params = {
+                        **self.method.get_weight(128, 256, dtype),
+                        **self.method.get_pertensor_param(dtype),
+                        **self.method.get_perchannel_param(256, dtype),
+                    }
+                    for name, value in params.items():
+                        layer.register_parameter(name, torch.nn.Parameter(value, requires_grad=False))
+                    # These are the only serialized quantization parameters
+                    # for this symmetric static INT8 recipe.
+                    layer.weight.data.fill_(1)
+                    layer.weight_scale.data.fill_(0.125)
+                    layer.input_scale.data.fill_(0.25)
+                    layer.params_dtype = dtype
+                    self.method.process_weights_after_loading(layer)
+
+                    torch.testing.assert_close(layer.input_offset, torch.zeros(1, dtype=torch.int8))
+                    torch.testing.assert_close(layer.aclnn_input_offset, torch.zeros(128, dtype=dtype))
+
+                    mock_quantize.side_effect = lambda x, scale, reciprocal, offset: (
+                        (x.float() * reciprocal.float() + offset.float()).round().clamp(-128, 127).to(torch.int8)
+                    )
+                    mock_matmul.side_effect = lambda x, weight, scale, *, bias, output_dtype: (
+                        (x.float() @ weight.float()) * scale.float()
+                    ).to(output_dtype)
+                    x = torch.stack((torch.ones(128), torch.zeros(128))).to(dtype)
+                    expected = torch.stack((torch.full((256,), 16.0), torch.zeros(256))).to(dtype)
+                    torch.testing.assert_close(self.method.apply(layer, x), expected)
+                    prepared = self.method.prepare_input_for_overlap(layer, x)
+                    torch.testing.assert_close(self.method.apply(layer, prepared), expected)
+                    self.assertIsNone(mock_matmul.call_args.kwargs["bias"])
+        finally:
+            torch.utils.deterministic.fill_uninitialized_memory = was_fill_uninitialized
+            torch.use_deterministic_algorithms(was_deterministic, warn_only=was_warn_only)
+
     def test_get_perchannel_param(self):
         for output_size, dtype in [(128, torch.bfloat16), (256, torch.float16)]:
             params = self.method.get_perchannel_param(output_size, dtype)
@@ -184,5 +232,7 @@ class TestAscendW8A8LinearMethod(TestBase):
                 self.assertTrue(torch.isfinite(layer.weight_scale).all())
                 torch.testing.assert_close(layer.weight_scale, expected)
                 torch.testing.assert_close(layer.deq_scale, original_deq_scale)
+                torch.testing.assert_close(layer.input_offset, torch.tensor([7], dtype=torch.int8))
+                torch.testing.assert_close(layer.aclnn_input_offset, torch.full((4,), 7, dtype=dtype))
                 self.assertEqual(layer.weight.shape, (4, 3))
                 self.assertFalse(layer.weight_scale.requires_grad)
