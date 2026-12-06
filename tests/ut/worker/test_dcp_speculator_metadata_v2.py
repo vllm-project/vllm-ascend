@@ -91,6 +91,7 @@ def _speculator(monkeypatch, kind, architecture, width, padded, step, use_dcp=Tr
     spec.pcp_manager = None
     spec.enable_adaptive_verification = False
     if kind == "mtp":
+        spec.supports_decode_metadata_update = False
         spec._sparse_kv_offload_metadata = SimpleNamespace(build_kwargs=lambda *args: None)
         spec.model_state = object()
     spec.attn_architecture = architecture
