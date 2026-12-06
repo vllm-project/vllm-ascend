@@ -31,8 +31,9 @@ from vllm_ascend.distributed.device_communicators.int8_all_reduce import (
 )
 from vllm_ascend.distributed.device_communicators.mxfp8_all_reduce import Mxfp8AllReduce
 
-# The A3 small-message BF16 reduction can round differently with rank arrival order.
-_AIV_BF16_ALL_REDUCE_MAX_BYTES = 16 * 1024**2
+# A3 BF16 reductions can round differently with rank arrival order.
+# Cover the GLM-5.3-Flash A3 recipe: 8192 tokens × 4096 BF16 elements per token.
+_AIV_BF16_ALL_REDUCE_MAX_BYTES = 64 * 1024**2
 
 
 class _NpuAll2AllManager:

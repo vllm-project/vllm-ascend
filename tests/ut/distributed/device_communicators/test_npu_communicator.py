@@ -17,8 +17,8 @@ from vllm_ascend.ops import register_custom_ops
     "enabled,rows,dtype,reduce_dtype",
     [
         (True, 6, torch.bfloat16, torch.float32),
-        (True, 2048, torch.bfloat16, torch.float32),
-        (True, 2049, torch.bfloat16, torch.bfloat16),
+        (True, 8192, torch.bfloat16, torch.float32),
+        (True, 8193, torch.bfloat16, torch.bfloat16),
         (False, 6, torch.bfloat16, torch.bfloat16),
         (True, 6, torch.float16, torch.float16),
     ],
