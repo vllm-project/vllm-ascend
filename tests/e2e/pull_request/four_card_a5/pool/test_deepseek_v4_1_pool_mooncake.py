@@ -20,7 +20,6 @@ from tests.e2e.conftest import DPVllmRunner, wait_until_npu_memory_free
 from tests.e2e.pull_request.kv_pool_watch import (
     POOL_SECRET,
     build_pool_accuracy_prompt,
-    ensure_hixl_topology,
     run_pool_ab,
     run_pool_hit_sequence,
 )
@@ -147,11 +146,9 @@ def _leg(use_pool: bool, case_name: str):
     {
         "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
         "PYTHONHASHSEED": "0",
-        # The 950DT pod exposes the UB CTP (URMA) interconnect: HIXL rejects
-        # ub_rtp:device (conflicts with InterconType=2) and the UBoE auto path
-        # cannot generate endpoints (E19999 GenDefaultUboeEndpointConfig). UB
-        # CTP pure-URMA mode is selected with the bare ub_ctp descriptor.
-        "ASCEND_GLOBAL_RESOURCE_CONFIG": '{"comm_resource_config.protocol_desc":["ub_ctp"]}',
+        # The single-node 950DT pod has no usable out-of-frame CLOS plane, so
+        # select the in-board full-mesh path for the Mooncake store.
+        "ASCEND_GLOBAL_RESOURCE_CONFIG": '{"comm_resource_config.link_priority":"PEER2PEER"}',
         "ASCEND_LOCAL_COMM_RES": '{"version":"1.3"}',
         # DP4 x TP2 settings mirrored from PR #22258's known-good A5 config.
         "HCCL_OP_EXPANSION_MODE": "CCU_SCHED",
@@ -166,7 +163,6 @@ def _leg(use_pool: bool, case_name: str):
 )
 @wait_until_npu_memory_free(target_free_percentage=0.8)
 def test_deepseek_v4_1_flash_dp4_tp2_dspark_pool_watch() -> None:
-    ensure_hixl_topology()
     tokenizer = AutoTokenizer.from_pretrained(MODEL, trust_remote_code=True)
     prompt_ids = build_pool_accuracy_prompt(tokenizer, POOL_PROMPT_TOKENS, POOL_MAX_MODEL_LEN)
 
