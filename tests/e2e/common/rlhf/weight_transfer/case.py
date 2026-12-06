@@ -9,7 +9,7 @@ import json
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from functools import partial
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 from vllm import envs
 
@@ -28,6 +28,28 @@ if TYPE_CHECKING:
     from vllm.distributed.weight_transfer.base import WeightSource
 
 
+class WeightSourceFactory(Protocol):
+    def __call__(self, case: WeightUpdateModelCase, device: torch.device, *, seed: int) -> WeightSource: ...
+
+
+class WeightUpdateAudit(Protocol):
+    """Case-specific observations and checks for a live weight update."""
+
+    def capture_tensors(self, server: Any) -> Any: ...
+
+    def capture_state(self, server: Any) -> Any: ...
+
+    def check_updates(
+        self,
+        *,
+        initial_state: Any,
+        updated_states: list[Any],
+        references: list[Any],
+        updates: list[Any],
+        case: WeightUpdateModelCase,
+    ) -> None: ...
+
+
 @dataclass(frozen=True)
 class WeightUpdateModelCase:
     """A layer-reduced model whose complete parameter set is reloaded."""
@@ -36,10 +58,9 @@ class WeightUpdateModelCase:
     model: str
     hf_overrides: dict[str, Any]
     # Build this case's payload source instead of ``FixedRandomWeightSource``.
-    # DeepSeek-V4.1 overrides it: Transformers has no ``deepseek_v41``, so its
-    # layout comes from the published checkpoint's safetensors headers
-    # (``DeepseekV41WeightSource`` in ``weight_source``).
-    weight_source_factory: Callable[[Any, torch.device], WeightSource] | None = None
+    # Factories receive the seed so A/B sources remain independently reproducible.
+    weight_source_factory: WeightSourceFactory | None = None
+    weight_update_audit_factory: Callable[[], WeightUpdateAudit] | None = None
     meta_config_attribute: str | None = None
     checkpoint_model_prefix: str | None = None
     checkpoint_name_map: Callable[[str], str] | None = None
@@ -113,12 +134,12 @@ QWEN35_CASE = WeightUpdateModelCase(
 QWEN_CASES = (QWEN35_CASE,)
 
 
-def _qwen38_weight_source(case: WeightUpdateModelCase, device: torch.device) -> WeightSource:
+def _qwen38_weight_source(case: WeightUpdateModelCase, device: torch.device, *, seed: int) -> WeightSource:
     """Payload source for Qwen3.8-Flash-Next with initialized PLE hash buffers."""
     # Imported lazily: ``weight_source`` imports this module.
     from tests.e2e.common.rlhf.weight_transfer.weight_source import Qwen38WeightSource
 
-    return Qwen38WeightSource(case, device)
+    return Qwen38WeightSource(case, device, seed=seed)
 
 
 # Keep Qwen3.8-Flash-Next separate from ``QWEN_CASES``: it currently exercises
@@ -172,6 +193,103 @@ QWEN38_CASE = WeightUpdateModelCase(
     ),
 )
 
+
+def _mxfp8_weight_source(case: WeightUpdateModelCase, device: torch.device, *, seed: int) -> WeightSource:
+    # Lazy imports avoid a cycle: weight_source imports the case descriptions.
+    from tests.e2e.common.rlhf.weight_transfer.weight_source import MXFP8_SCHEME, MXFPWeightSource
+
+    # The HCCL B source uses seed=1. Magnify and flip its quantized weights so
+    # both FP8 values and E8M0 scales change relative to A.
+    alternate_weight_multiplier = -8.0
+    return MXFPWeightSource(
+        case,
+        device,
+        seed=seed,
+        scheme=MXFP8_SCHEME,
+        weight_multiplier=alternate_weight_multiplier if seed == 1 else 1.0,
+    )
+
+
+def _mxfp4_weight_source(case: WeightUpdateModelCase, device: torch.device, *, seed: int) -> WeightSource:
+    from tests.e2e.common.rlhf.weight_transfer.weight_source import MXFP4_SCHEME, MXFPWeightSource
+
+    alternate_weight_multiplier = -8.0
+    return MXFPWeightSource(
+        case,
+        device,
+        seed=seed,
+        scheme=MXFP4_SCHEME,
+        weight_multiplier=alternate_weight_multiplier if seed == 1 else 1.0,
+    )
+
+
+def _mx_weight_update_audit() -> WeightUpdateAudit:
+    from tests.e2e.common.rlhf.weight_transfer.reference_check import MXWeightUpdateAudit
+
+    return MXWeightUpdateAudit()
+
+
+QWEN35_W8A8_MXFP_CASE = WeightUpdateModelCase(
+    id="qwen35-quant-mxfp8",
+    model="Qwen/Qwen3.5-35B-A3B",
+    full_transfer_matrix=True,
+    weight_source_factory=_mxfp8_weight_source,
+    weight_update_audit_factory=_mx_weight_update_audit,
+    hf_overrides={
+        "architectures": ["Qwen3_5MoeForCausalLM"],
+        "text_config": {
+            "num_hidden_layers": 4,
+            "layer_types": [
+                "linear_attention",
+                "linear_attention",
+                "linear_attention",
+                "full_attention",
+            ],
+        },
+    },
+    meta_config_attribute="text_config",
+    checkpoint_model_prefix="model.language_model.",
+    extra_server_args=(
+        "--quantization",
+        "ascend",
+        "--worker-extension-cls",
+        "tests.e2e.common.rlhf.weight_transfer.reference_check.MXFP8AuditWorker",
+    ),
+)
+
+
+QWEN35_W4A8_MXFP_CASE = WeightUpdateModelCase(
+    id="qwen35-quant-mxfp4",
+    model="Qwen/Qwen3.5-35B-A3B",
+    full_transfer_matrix=True,
+    weight_source_factory=_mxfp4_weight_source,
+    weight_update_audit_factory=_mx_weight_update_audit,
+    hf_overrides={
+        "architectures": ["Qwen3_5MoeForCausalLM"],
+        "text_config": {
+            "num_hidden_layers": 4,
+            "layer_types": [
+                "linear_attention",
+                "linear_attention",
+                "linear_attention",
+                "full_attention",
+            ],
+        },
+    },
+    meta_config_attribute="text_config",
+    checkpoint_model_prefix="model.language_model.",
+    extra_server_args=(
+        "--quantization",
+        "ascend",
+        "--worker-extension-cls",
+        "tests.e2e.common.rlhf.weight_transfer.reference_check.MXFP4AuditWorker",
+    ),
+)
+
+
+QWEN_QUANT_CASES = (QWEN35_W8A8_MXFP_CASE, QWEN35_W4A8_MXFP_CASE)
+
+
 DEEPSEEK_V4_CASE = WeightUpdateModelCase(
     id="deepseek-v4-flash-bf16",
     model="deepseek-ai/DeepSeek-V4-Flash",
@@ -209,13 +327,13 @@ DEEPSEEK_CASES = (DEEPSEEK_V4_CASE,)
 # loader change that installs a transferred table (see the scope note above).
 
 
-def _deepseek_v41_weight_source(case: WeightUpdateModelCase, device: torch.device) -> WeightSource:
+def _deepseek_v41_weight_source(case: WeightUpdateModelCase, device: torch.device, *, seed: int) -> WeightSource:
     """Payload source for DeepSeek-V4.1, which has no Transformers meta model."""
     # Imported lazily: ``weight_source`` imports this module, and the header
     # reader it needs is not part of every lane's import path.
     from tests.e2e.common.rlhf.weight_transfer.weight_source import DeepseekV41WeightSource
 
-    return DeepseekV41WeightSource(case, device)
+    return DeepseekV41WeightSource(case, device, seed=seed)
 
 
 # DeepSeek-V4.1 weight-transfer coverage.
@@ -539,15 +657,32 @@ def pytest_model_cases(backend: str, *, model_cases: tuple[WeightUpdateModelCase
     return parameters
 
 
-def pytest_qwen_reload_cases(backend: str) -> list[Any]:
-    """Exercise both reload modes for unpacked Qwen transfer; keep the packed skip once."""
+def pytest_reload_cases(
+    backend: str,
+    *,
+    model_cases: tuple[WeightUpdateModelCase, ...],
+    packed: bool | None = None,
+) -> list[Any]:
+    """Expand reload modes while preserving the default packed-lane skip.
+
+    An explicitly selected lane runs both modes with only case-specific skips.
+    """
     import pytest
 
     cases = []
-    for parameter in pytest_model_cases(backend, model_cases=QWEN_CASES):
-        case, packed = parameter.values
-        for mode in ("layerwise",) if packed else ("layerwise", "direct"):
-            cases.append(pytest.param(case, packed, mode, marks=parameter.marks, id=f"{parameter.id}-{mode}"))
+    for parameter in pytest_model_cases(backend, model_cases=model_cases):
+        case, case_packed = parameter.values
+        if packed is not None and case_packed != packed:
+            continue
+        marks = parameter.marks
+        if packed is not None:
+            # The caller explicitly selects a supported lane, e.g. packed FP8.
+            # Preserve case-specific skips instead of inheriting the BF16 packed skip.
+            marks = [pytest.mark.e2e_model(case.model)]
+            if case.skip_reason:
+                marks.append(pytest.mark.skip(reason=f"{case.id}: {case.skip_reason}"))
+        for mode in ("layerwise",) if case_packed and packed is None else ("layerwise", "direct"):
+            cases.append(pytest.param(case, case_packed, mode, marks=marks, id=f"{parameter.id}-{mode}"))
     return cases
 
 
