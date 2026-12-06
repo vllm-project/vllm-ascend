@@ -201,11 +201,22 @@ def test_evs_replaces_complete_video_placeholder(monkeypatch):
         ctx=SimpleNamespace(
             get_mm_config=lambda: SimpleNamespace(get_video_pruning_spec=lambda: ("evs", 0.75)),
             call_hf_processor=call_hf_processor,
+            get_hf_processor_kwargs=lambda _hf_proc, _kwargs, scope=None: {},
         ),
         _merge_and_resolve_mm_processor_kwargs=lambda kwargs: dict(kwargs),
         _get_video_second_idx=lambda **kwargs: [0.0, 1.0],
         get_hf_config=lambda: hf_config,
-        get_hf_processor=lambda **kwargs: object(),
+        get_hf_processor=lambda **kwargs: SimpleNamespace(
+            video_processor=SimpleNamespace(
+                patch_size=2,
+                merge_size=2,
+                temporal_patch_size=2,
+                fps=2,
+                min_frames=1,
+                max_frames=32,
+                size={"shortest_edge": 224, "longest_edge": 16384},
+            ),
+        ),
         get_tokenizer=lambda: object(),
     )
     proc._get_hf_mm_inputs = lambda mm_items, hf_kwargs: (
