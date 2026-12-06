@@ -90,18 +90,18 @@ class MambaPrefillCheckpointBlocks:
                 reservation.cancelled = True
 
     def finish(self, reservation: _Reservation, request: Request | None = None) -> bool:
-        """Publish a completed request's pages, or release unpublished pages."""
+        """Publish pages after a successful worker step, or release them without publishing."""
         if request is not None and reservation.plan.request_id != request.request_id:
             raise ValueError("Checkpoint completion belongs to another request")
         self._pending.remove(reservation)
-        publish = request is not None and not reservation.cancelled
         plan, blocks = reservation.plan, reservation.blocks
         try:
-            if request is not None and publish:
-                for group, block in zip(plan.groups, blocks, strict=True):
-                    self.pool.cache_partial_block(
-                        request, block, plan.checkpoint_position, group.kv_cache_group_id, group.block_size
-                    )
+            if request is None or reservation.cancelled:
+                return False
+            for group, block in zip(plan.groups, blocks, strict=True):
+                self.pool.cache_partial_block(
+                    request, block, plan.checkpoint_position, group.kv_cache_group_id, group.block_size
+                )
         except Exception:
             # The held pages belong exclusively to this reservation. Remove
             # any hashes published before a later group failed.
@@ -111,7 +111,7 @@ class MambaPrefillCheckpointBlocks:
             raise
         finally:
             self.pool.free_blocks(blocks)
-        return publish
+        return True
 
 
 def checkpoint_pages(manager) -> MambaPrefillCheckpointBlocks:

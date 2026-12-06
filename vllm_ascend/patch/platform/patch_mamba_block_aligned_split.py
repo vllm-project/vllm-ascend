@@ -122,7 +122,6 @@ def _schedule_with_checkpoint_pages(self: Scheduler, *args, **kwargs):
     # Keep the original list for cleanup if handing off the drained targets fails.
     reservations = schedule_state.reservations
     pages = checkpoint_pages(self.kv_cache_manager)
-    previous_state = pages.schedule_state
     pages.schedule_state = schedule_state
     try:
         output = _original_schedule(self, *args, **kwargs)
@@ -134,12 +133,11 @@ def _schedule_with_checkpoint_pages(self: Scheduler, *args, **kwargs):
                 pages.step_reservations[id(output)] = retained
         return output
     except BaseException:
-        if reservations:
-            for reservation in reservations:
-                pages.discard(reservation)
+        for reservation in reservations:
+            pages.discard(reservation)
         raise
     finally:
-        pages.schedule_state = previous_state
+        pages.schedule_state = None
 
 
 @functools.wraps(_original_update_from_output)
