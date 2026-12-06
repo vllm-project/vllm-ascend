@@ -862,6 +862,7 @@ def run_pool_ab(
     perf_seed_concurrency: bool = False,
     perf_assert_equal_hits: bool = False,
     gate: bool = True,
+    throughput_limit: float = AB_THROUGHPUT_LIMIT,
     pool_first: bool = False,
     acceptance_ratio: float | None = None,
     trim_perf_waves: bool = False,
@@ -964,7 +965,7 @@ def run_pool_ab(
     perf_bad = (not perf_invalid) and (
         a.result is not None
         and b.result is not None
-        and a_result.throughput < b_result.throughput * AB_THROUGHPUT_LIMIT
+        and a_result.throughput < b_result.throughput * throughput_limit
     )
     if token_diff:
         _report_token_diff(a_result, b_result)
