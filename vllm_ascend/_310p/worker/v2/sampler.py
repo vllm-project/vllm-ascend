@@ -119,6 +119,7 @@ class Ascend310PSampler:
         self.logit_bias_state = LogitBiasState310(max_num_reqs, device)
         self._use_logit_bias = np.zeros(max_num_reqs, dtype=bool)
         self._logit_bias: dict[int, dict[int, float]] = {}
+        self._use_min_tokens = np.zeros(max_num_reqs, dtype=bool)
         self._use_bad_words = np.zeros(max_num_reqs, dtype=bool)
         self._bad_words_token_ids: dict[int, list[list[int]]] = {}
         self._num_logprobs = np.full(max_num_reqs, fill_value=_NO_LOGPROBS, dtype=np.int32)
@@ -179,7 +180,6 @@ class Ascend310PSampler:
             self._allowed_token_ids.pop(req_idx, None)
             self._use_allowed[req_idx] = False
 
-        self.logit_bias_state.invalidate()
         logit_bias = getattr(sampling_params, "logit_bias", None)
         if logit_bias:
             self._logit_bias[req_idx] = {int(k): float(v) for k, v in logit_bias.items()}
@@ -187,6 +187,17 @@ class Ascend310PSampler:
         else:
             self._logit_bias.pop(req_idx, None)
             self._use_logit_bias[req_idx] = False
+
+        stop_token_ids = sampling_params.all_stop_token_ids if sampling_params.min_tokens > 0 else set()
+        self._use_min_tokens[req_idx] = bool(stop_token_ids)
+        min_len = 0
+        if stop_token_ids:
+            if self.req_states is None:
+                raise RuntimeError("310P MRV2 min_tokens requires req_states bound on Ascend310PSampler.")
+            min_len = int(self.req_states.prompt_len.np[req_idx]) + sampling_params.min_tokens
+        self.logit_bias_state.set_min_tokens(
+            req_idx, min_len, stop_token_ids, sampling_params.structured_outputs is not None
+        )
 
         if bad_words_token_ids:
             self._bad_words_token_ids[req_idx] = [list(seq) for seq in bad_words_token_ids]
@@ -260,6 +271,7 @@ class Ascend310PSampler:
             or np.any(self._use_penalty[idx_mapping_np])
             or np.any(self._use_allowed[idx_mapping_np])
             or np.any(self._use_logit_bias[idx_mapping_np])
+            or np.any(self._use_min_tokens[idx_mapping_np])
             or np.any(self._use_bad_words[idx_mapping_np])
         )
 
@@ -333,10 +345,17 @@ class Ascend310PSampler:
         idx_mapping_np: np.ndarray,
         input_ids: torch.Tensor | None = None,
         expanded_local_pos: torch.Tensor | None = None,
+        pos: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Allowed → logit_bias → bad_words → penalties → temp → min_p → top-k/p."""
-        if np.any(self._use_allowed[idx_mapping_np] | self._use_logit_bias[idx_mapping_np]):
-            self.logit_bias_state.apply(logits, expanded_idx_mapping, self._allowed_token_ids, self._logit_bias)
+        """Allowed → bias/min_tokens → bad_words → penalties → temp → min_p → top-k/p."""
+        if np.any(
+            self._use_allowed[idx_mapping_np]
+            | self._use_logit_bias[idx_mapping_np]
+            | self._use_min_tokens[idx_mapping_np]
+        ):
+            if np.any(self._use_min_tokens[idx_mapping_np]) and pos is None:
+                raise RuntimeError("310P MRV2 min_tokens requires positions aligned with the logits rows.")
+            self.logit_bias_state.apply(logits, expanded_idx_mapping, self._allowed_token_ids, self._logit_bias, pos)
         self._apply_bad_words(
             logits,
             expanded_idx_mapping,
@@ -366,6 +385,7 @@ class Ascend310PSampler:
         idx_mapping_np: np.ndarray,
         input_ids: torch.Tensor | None = None,
         expanded_local_pos: torch.Tensor | None = None,
+        pos: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """FP32 copy + post-process for MTP rejection verify.
 
@@ -382,6 +402,7 @@ class Ascend310PSampler:
             idx_mapping_np,
             input_ids=input_ids,
             expanded_local_pos=expanded_local_pos,
+            pos=pos,
         )
 
     def _build_row_generators(
@@ -408,6 +429,9 @@ class Ascend310PSampler:
         num_reqs = input_batch.num_reqs
         input_ids = getattr(input_batch, "input_ids", None)
         expanded_local_pos = getattr(input_batch, "expanded_local_pos", None)
+        pos = None
+        if np.any(self._use_min_tokens[idx_mapping_np]):
+            pos = input_batch.positions[input_batch.logits_indices]
         max_num_logprobs = self._batch_max_num_logprobs(idx_mapping_np)
         # Gather logprobs from raw logits before any post-process masking.
         raw_logprobs = None
@@ -439,6 +463,7 @@ class Ascend310PSampler:
                 idx_mapping_np,
                 input_ids=input_ids,
                 expanded_local_pos=expanded_local_pos,
+                pos=pos,
             )
 
         if not self._any_random(idx_mapping_np):
