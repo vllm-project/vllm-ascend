@@ -290,14 +290,14 @@ def invalidate_written_slots_sorted(
         tl.store(pointer, _INVALID_INDEX, mask=inside & (key == query))
 
 
-@triton.jit(do_not_specialize=["CACHE_ROWS"])
+@triton.jit
 def pack_attention_rows_kernel(
     cache,
     indices,
     latent,
     rope,
     K: tl.constexpr,
-    CACHE_ROWS,
+    CACHE_ROWS: tl.constexpr,
     CACHE_BLOCK: tl.constexpr,
     CACHE_STRIDE: tl.constexpr,
     WIDTH: tl.constexpr,
