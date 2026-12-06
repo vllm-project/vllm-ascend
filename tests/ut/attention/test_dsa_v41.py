@@ -3,7 +3,7 @@
 """Regression tests for V4.1 index selection and compressor scheduling."""
 
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
@@ -390,3 +390,120 @@ def test_a5_indexer_uses_prequantized_query(monkeypatch):
     )
     assert result[0] is quantized
     assert result[1].shape == (2, 1, 2, 2)
+
+
+def test_should_use_aux_stream_overlap_gates_small_eager_and_keeps_capture(monkeypatch):
+    impl = AscendDSAV41Impl.__new__(AscendDSAV41Impl)
+    impl.multistream_dsv4_dsa_overlap = True
+
+    monkeypatch.setattr(dsa_v41, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(
+        dsa_v41,
+        "get_forward_context",
+        lambda: SimpleNamespace(capturing=False, additional_kwargs={"capturing": False}),
+    )
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(is_current_stream_capturing=lambda: False), raising=False)
+
+    assert not impl._should_use_aux_stream_overlap(0)
+    assert not impl._should_use_aux_stream_overlap(1)
+    assert not impl._should_use_aux_stream_overlap(512)
+    assert impl._should_use_aux_stream_overlap(513)
+
+    # Disabled config always turns off overlap even above threshold.
+    impl.multistream_dsv4_dsa_overlap = False
+    assert not impl._should_use_aux_stream_overlap(1024)
+    impl.multistream_dsv4_dsa_overlap = True
+
+    # Piecewise capture (forward_context.capturing=True) enables small-batch overlap.
+    monkeypatch.setattr(
+        dsa_v41,
+        "get_forward_context",
+        lambda: SimpleNamespace(capturing=True, additional_kwargs={"capturing": False}),
+    )
+    assert impl._should_use_aux_stream_overlap(8)
+
+    # V2 full-graph capture (_EXTRA_CTX.capturing via additional_kwargs) enables small-batch overlap.
+    monkeypatch.setattr(
+        dsa_v41,
+        "get_forward_context",
+        lambda: SimpleNamespace(capturing=False, additional_kwargs={"capturing": True}),
+    )
+    assert impl._should_use_aux_stream_overlap(8)
+
+    # Active NPU stream capture enables small-batch overlap even when forward_context flags are False.
+    monkeypatch.setattr(
+        dsa_v41,
+        "get_forward_context",
+        lambda: SimpleNamespace(capturing=False, additional_kwargs={"capturing": False}),
+    )
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(is_current_stream_capturing=lambda: True), raising=False)
+    assert impl._should_use_aux_stream_overlap(8)
+
+    # CPU UT safety: mocked torch.npu (MagicMock), missing torch.npu, or raising query returns False.
+    monkeypatch.setattr(torch, "npu", MagicMock(), raising=False)
+    assert not impl._should_use_aux_stream_overlap(8)
+
+    monkeypatch.setattr(torch, "npu", None, raising=False)
+    assert not impl._should_use_aux_stream_overlap(8)
+
+    def _boom():
+        raise RuntimeError("no npu")
+
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(is_current_stream_capturing=_boom), raising=False)
+    assert not impl._should_use_aux_stream_overlap(8)
+
+
+def test_small_eager_indexer_prepare_and_quantize_stay_on_main_stream(monkeypatch):
+    impl = AscendDSAV41Impl.__new__(AscendDSAV41Impl)
+    impl.multistream_dsv4_dsa_overlap = True
+    impl.role = SimpleNamespace(has_long_context=True, is_index_source=True)
+
+    monkeypatch.setattr(dsa_v41, "is_forward_context_available", lambda: False)
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(is_current_stream_capturing=lambda: False), raising=False)
+    monkeypatch.setattr(
+        dsa_v41,
+        "dsv4_dsa_overlap_stream",
+        lambda: pytest.fail("aux stream must not be acquired for small eager batches"),
+    )
+
+    events = []
+    query = torch.ones(4, 2, 8)
+    weights = torch.ones(4, 2)
+    q_quant = torch.ones(4, 2, 8, dtype=torch.int8)
+    q_scale = torch.ones(4, 2, 1)
+
+    def _project_query(qr):
+        events.append("query")
+        return query
+
+    def _project_weights(hs):
+        events.append("weights")
+        return weights
+
+    def _apply_rope(q, cos, sin):
+        events.append("rope")
+
+    def _quantize_query(q):
+        events.append("quant")
+        return q_quant, q_scale
+
+    indexer = SimpleNamespace(
+        project_query=_project_query,
+        project_weights=_project_weights,
+        apply_query_rope=_apply_rope,
+        quantize_query=_quantize_query,
+    )
+    attn = SimpleNamespace(indexer=indexer)
+    prepared = impl._prepare_indexer_inputs(
+        attn, torch.ones(4, 8), torch.ones(4, 8), torch.ones(4, 8), torch.ones(4, 8)
+    )
+    assert prepared is not None
+    assert prepared.query is query
+    assert prepared.weights is weights
+
+    meta = SimpleNamespace(indexer=SimpleNamespace(cache=SimpleNamespace(max_cache_seq_len=16)))
+    impl._quantize_indexer_query(attn, prepared, meta)
+    assert prepared.quantized_query is q_quant
+    assert prepared.query_scale is q_scale
+    assert prepared.quantize_done is None
+    assert events == ["query", "weights", "rope", "quant"]

@@ -17,7 +17,7 @@ import torch.nn.functional as F
 from torch import nn
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import VllmConfig
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backend import (
@@ -364,6 +364,15 @@ class AscendDSAV41Impl:
     model construction is independent from cache-aware attention execution.
     """
 
+    # Below this token count, eager DSA V4.1 execution on Ascend 910C is
+    # host-launch-bound (T_NPU < T_host_dispatch). Multi-stream aux overlap
+    # adds cross-stream event record/wait pairs on the host critical path to
+    # offload small aux work onto an already-idle NPU. Above 512 tokens,
+    # execution transitions to NPU-compute-bound and overlap reduces latency.
+    # During ACLGraph capture, events are captured once with zero replay-time
+    # host overhead, so overlap remains enabled.
+    _EAGER_AUX_OVERLAP_MIN_TOKENS = 512
+
     def __init__(self, prefix, role, topology, long_kv_source_prefix, index_k_source_prefix):
         self.multistream_dsv4_dsa_overlap = get_ascend_config().multistream_dsv4_dsa_overlap
         self.prefix = prefix
@@ -376,6 +385,28 @@ class AscendDSAV41Impl:
         self.compressor_state_prefix = (
             f"{prefix}.compressor.state_cache" if role.is_kv_source and role.compress_ratio == 2 else None
         )
+
+    def _should_use_aux_stream_overlap(self, num_tokens: int) -> bool:
+        if not self.multistream_dsv4_dsa_overlap or num_tokens <= 0:
+            return False
+        if num_tokens > self._EAGER_AUX_OVERLAP_MIN_TOKENS:
+            return True
+        if is_forward_context_available():
+            forward_context = get_forward_context()
+            if getattr(forward_context, "capturing", False) is True:
+                return True
+            additional_kwargs = getattr(forward_context, "additional_kwargs", None)
+            if isinstance(additional_kwargs, dict) and additional_kwargs.get("capturing") is True:
+                return True
+        npu_mod = getattr(torch, "npu", None)
+        is_capturing = getattr(npu_mod, "is_current_stream_capturing", None)
+        if not callable(is_capturing):
+            return False
+        try:
+            capturing = is_capturing()
+        except Exception:
+            return False
+        return isinstance(capturing, (bool, int)) and bool(capturing)
 
     def _get_layer_metadata(self, metadata) -> DeepseekV41LayerMetadata:
         swa = metadata[self.swa_prefix]
@@ -455,7 +486,7 @@ class AscendDSAV41Impl:
             if hidden_states.shape[0]
             else (None, None)
         )
-        if hidden_states.shape[0] and self.multistream_dsv4_dsa_overlap:
+        if hidden_states.shape[0] and self._should_use_aux_stream_overlap(hidden_states.shape[0]):
             q, qr = self._multistream_qkv(attn, hidden_states, cos, sin, local_metadata.swa)
         else:
             if hidden_states.shape[0]:
@@ -512,10 +543,13 @@ class AscendDSAV41Impl:
                 quantized_query=query,
                 query_scale=query_scale,
             )
+        query = indexer.project_query(qr)
+        if not self._should_use_aux_stream_overlap(hidden_states.shape[0]):
+            weights = indexer.project_weights(hidden_states)
+            indexer.apply_query_rope(query, cos, sin)
+            return DeepseekV41PreparedIndexer(query=query, weights=weights)
         main_stream = torch.npu.current_stream()
         aux_stream = dsv4_dsa_overlap_stream()
-
-        query = indexer.project_query(qr)
         weights_start = main_stream.record_event()
         with npu_stream_switch(aux_stream, enabled=True):
             aux_stream.wait_event(weights_start)
@@ -537,6 +571,10 @@ class AscendDSAV41Impl:
 
     def _quantize_indexer_query(self, attn, prepared, metadata):
         if not self._should_quantize_indexer(prepared, metadata):
+            return
+        if not self._should_use_aux_stream_overlap(prepared.query.shape[0]):
+            prepared.quantized_query, prepared.query_scale = attn.indexer.quantize_query(prepared.query)
+            prepared.quantize_done = None
             return
         main_stream = torch.npu.current_stream()
         aux_stream = dsv4_dsa_overlap_stream()
