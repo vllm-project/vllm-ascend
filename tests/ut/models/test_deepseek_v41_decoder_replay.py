@@ -183,6 +183,43 @@ def test_replay_scatter_preserves_row_zero_with_padding(monkeypatch):
     assert buffer[:4, 0].tolist() == [0, 4, 5, 0]
 
 
+def test_replay_final_norm_before_scatter_matches_full_layout():
+    hidden = torch.arange(96, dtype=torch.bfloat16).reshape(6, 2, 8) - 48
+    mix = torch.tensor([[0.75, 0.25]]).expand(6, -1)
+    norm_weight = torch.arange(1, 9, dtype=hidden.dtype)
+    norm_rows = []
+    in_replay = False
+
+    @contextmanager
+    def replay_context():
+        nonlocal in_replay
+        in_replay = True
+        yield
+        in_replay = False
+
+    def finalize(hidden, mix):
+        assert not in_replay
+        norm_rows.append(hidden.shape[0])
+        collapsed = model_mod.DeepseekV41DecoderLayer.hc_collapse(hidden, mix)
+        return torch.nn.functional.rms_norm(collapsed, (8,), norm_weight, 1e-6)
+
+    replay = replay_mod.AscendDecoderReplayLayers(
+        2, lambda hidden, mix, positions, ids: (hidden, mix, hidden.mean(dim=1)), []
+    )
+    replay.rows = torch.tensor([1, 4, 5, 0])
+    replay.num_actual_rows = 3
+    replay.context_factory = replay_context
+    states = (hidden, mix, torch.arange(6), None)
+
+    restored_hidden, restored_mix, restored_aux = replay(*states)
+    expected_hidden = finalize(restored_hidden, restored_mix)
+    compact_hidden, compact_aux = replay(*states, finalize=finalize)
+
+    torch.testing.assert_close(compact_hidden, expected_hidden, rtol=0, atol=0)
+    torch.testing.assert_close(compact_aux, restored_aux, rtol=0, atol=0)
+    assert norm_rows == [6, 3]
+
+
 def test_pcp_replay_empty_owner_runs_padded_rows_without_scattering(monkeypatch):
     buffer = torch.arange(4).reshape(4, 1)
 
@@ -239,10 +276,22 @@ def test_untrimmed_replica_enters_decoder_context_without_gathering():
     [(3, start, selected) for start in (0, 1, 2) for selected in ((), (0,), (1,), (2,), (0, 2), (1, 2), (0, 1, 2))]
     + [(40, start, (37, 38, 39)) for start in (37, 38, 39)],
 )
-@pytest.mark.parametrize("compacted", [False, True])
-def test_model_replays_only_layers_after_kv_sources(monkeypatch, num_layers, replay_start, selected, compacted):
+@pytest.mark.parametrize(
+    ("compacted", "compact_final_norm", "norm_bias_loaded"),
+    [(False, True, False), (True, False, False), (True, True, False), (True, True, True)],
+)
+def test_model_replays_only_layers_after_kv_sources(
+    monkeypatch, num_layers, replay_start, selected, compacted, compact_final_norm, norm_bias_loaded
+):
     monkeypatch.setattr(model_mod, "get_pp_group", lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True))
     seen = []
+    norm_rows = []
+
+    def norm(hidden):
+        norm_rows.append(hidden.shape[0])
+        return hidden + 1 if norm_bias_loaded else hidden
+
+    norm.bias_loaded = norm_bias_loaded
 
     class Layer:
         engram = None
@@ -269,7 +318,7 @@ def test_model_replays_only_layers_after_kv_sources(monkeypatch, num_layers, rep
     model._mtp_hidden_buffer = None
     model.shared_attention_state = SimpleNamespace(reset=lambda: None)
     model.layers = [Layer(i) for i in range(num_layers)]
-    model.norm = lambda hidden: hidden
+    model.norm = norm
     model.end_layer = num_layers
     model.start_layer = 0
     model.needs_moe_input_ids = False
@@ -282,6 +331,7 @@ def test_model_replays_only_layers_after_kv_sources(monkeypatch, num_layers, rep
     replay.rows = torch.tensor([2, 3]) if compacted else None
     replay.num_actual_rows = 2
     replay.context_factory = nullcontext
+    replay.compact_final_norm = compact_final_norm
     model.decoder_replay_layers = replay
 
     context = SimpleNamespace(no_compile_layers={model.decoder_replay_layer_name: replay})
@@ -307,7 +357,9 @@ def test_model_replays_only_layers_after_kv_sources(monkeypatch, num_layers, rep
     else:
         expected = [(i, all_rows) for i in range(num_layers)]
     assert seen == expected
-    assert output[:, 0].tolist() == ([0, 0, num_layers + 1, num_layers + 1] if compacted else [num_layers + 1] * 4)
+    assert norm_rows == [2 if compacted and compact_final_norm and not norm_bias_loaded else 4]
+    expected_output = [0, 0, num_layers + 1, num_layers + 1] if compacted else [num_layers + 1] * 4
+    assert output[:, 0].tolist() == [value + int(norm_bias_loaded) for value in expected_output]
     assert len(aux) == len(selected)
     for actual, index in zip(aux, selected):
         values = [1 + index] * 4

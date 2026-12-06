@@ -39,10 +39,15 @@ class AscendDecoderReplayLayers:
         self.num_actual_rows = 0
         self.num_padded_rows: int | None = None
         self.sequence_parallel = False
+        self.compact_final_norm = False
         self.smla_plan_ratios: tuple[int, ...] | None = None
         self.first_swa_plan_ratios: tuple[int, ...] | None = None
 
-    def __call__(self, *states: torch.Tensor | None) -> tuple[torch.Tensor, ...]:
+    def __call__(
+        self,
+        *states: torch.Tensor | None,
+        finalize: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, ...]:
         if self.rows is None:
             if self.context_factory is not None:
                 # A peer DP replica compacted its batch. Keep our original PCP
@@ -84,20 +89,29 @@ class AscendDecoderReplayLayers:
                 values = buffer[: self.num_actual_rows].clone()
                 buffer[: positions.shape[0]].zero_()
                 buffer.index_copy_(0, rows[: self.num_actual_rows], values)
-            outputs = []
-            for index, row_output in enumerate(row_outputs):
-                # Hidden states and pre-mix are SP-local; auxiliary states
-                # have already been gathered by the model's layer loop.
-                sharded = self.sequence_parallel and index < 2
-                if sharded:
-                    row_output = tensor_model_parallel_all_gather(row_output, dim=0)
-                output = row_output.new_zeros((positions.shape[0], *row_output.shape[1:]))
-                output.index_copy_(0, rows[: self.num_actual_rows], row_output[: self.num_actual_rows])
-                if sharded:
-                    tp = get_tp_group()
-                    output = output.chunk(tp.world_size)[tp.rank_in_group]
-                outputs.append(output)
-            return tuple(outputs)
+
+        num_rows = self.num_actual_rows
+        selected = rows[:num_rows]
+        if finalize is not None:
+            # HC collapse and bias-free RMSNorm work row by row and map zero
+            # rows to zero. Restore only the normalized hidden and auxiliary
+            # outputs, avoiding full-width HC and pre-mix allocations.
+            hidden, pre_mix, *aux = row_outputs
+            row_outputs = (finalize(hidden[:num_rows], pre_mix[:num_rows]), *aux)
+        outputs = []
+        for index, row_output in enumerate(row_outputs):
+            # Hidden states and pre-mix are SP-local; auxiliary states
+            # have already been gathered by the model's layer loop.
+            sharded = self.sequence_parallel and index < 2
+            if sharded:
+                row_output = tensor_model_parallel_all_gather(row_output, dim=0)
+            output = row_output.new_zeros((positions.shape[0], *row_output.shape[1:]))
+            output.index_copy_(0, selected, row_output[:num_rows])
+            if sharded:
+                tp = get_tp_group()
+                output = output.chunk(tp.world_size)[tp.rank_in_group]
+            outputs.append(output)
+        return tuple(outputs)
 
 
 def dsv41_decoder_replay_forward(
