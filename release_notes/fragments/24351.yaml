@@ -1,0 +1,7 @@
+pr: 24351
+entries:
+  - category: performance
+    text: >-
+      Flattened eligible DP/PCP EP collectives, added owner-side W4A8 routing and
+      pre-quantization, added bounded eager-prefill MoE graphs with pool-slack
+      budgeting, and avoided redundant copies on contiguous PCP cache-row gathers.

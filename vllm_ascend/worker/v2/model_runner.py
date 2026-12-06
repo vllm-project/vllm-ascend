@@ -994,11 +994,23 @@ class NPUModelRunner(GPUModelRunner):
                         is_profile=True,
                         **profile_kwargs,
                     )
+            # The regular PCP memory-profile budget also covers replicated
+            # drafts and can differ from the actual prefill chunk. Prewarm
+            # bounded MoE graphs first so the full forward/sampler peak includes
+            # their persistent allocations; account for unused pool blocks below.
+            from vllm_ascend.ops.fused_moe.prefill_graph import graph_pool_slack, prefill_moe_graph_sizes
+
+            moe_graph_sizes = prefill_moe_graph_sizes(self.vllm_config)
+            for size in moe_graph_sizes:
+                self._dummy_run(size, skip_attn=True, is_profile=True, skip_eplb=True)
             self.max_num_tokens = profile_tokens
             try:
                 super().profile_run(**profile_kwargs)
             finally:
                 self.max_num_tokens = global_tokens
+            self.prefill_moe_graph_pool_slack = (
+                graph_pool_slack(torch.npu.memory_snapshot(), self.device.index) if moe_graph_sizes else 0
+            )
 
     def gather_batch_req_state(self, scheduler_output: SchedulerOutput, dummy_run: bool):
         batch_state, uniform_token_count = super().gather_batch_req_state(scheduler_output, dummy_run)

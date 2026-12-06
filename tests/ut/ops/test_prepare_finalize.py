@@ -385,6 +385,50 @@ class TestPrepareAndFinalize(unittest.TestCase):
                 self.assertEqual(mock_pcp_group.reduce_scatter.call_count, 1 if pcp_size > 1 else 0)
 
 
+class TestFlatDPPCP(unittest.TestCase):
+    def test_ep_rank_order_ids_masks_padding_and_output_ownership(self):
+        from types import SimpleNamespace
+
+        # PCP peers own equally sized chunks; DP replicas may be shorter or
+        # idle. Every EP rank contributes a distinct synthetic expert output.
+        for counts in ([5] * 8, [5] * 4 + [2] * 4, [0] * 4 + [3] * 4):
+            stride = max(counts)
+            ids = [torch.arange(n) + 100 * rank + 1 for rank, n in enumerate(counts)]
+            hidden = [x[:, None].expand(-1, 4).float() for x in ids]
+            logits = [x[:, None].expand(-1, 2).float() for x in ids]
+            padded_ids = torch.cat([torch.nn.functional.pad(x, (0, stride - len(x))) for x in ids])
+            padded_hidden = padded_ids[:, None].expand(-1, 4).float()
+            padded_logits = padded_ids[:, None].expand(-1, 2).float()
+            masks = [x % 2 == 0 for x in ids]
+            padded_masks = torch.cat([torch.nn.functional.pad(x, (0, stride - len(x))) for x in masks])
+            for rank, n in enumerate(counts):
+                with self.subTest(counts=counts, rank=rank):
+                    config = SimpleNamespace(is_sequence_parallel=False, tp_size=1, dp_size=2, pcp_size=4, ep_size=8)
+                    group = MagicMock()
+                    group.all_gather.side_effect = [padded_hidden, padded_logits, padded_ids, padded_masks.int()]
+                    # The reduction includes all eight expert-rank contributions.
+                    group.reduce_scatter.side_effect = lambda x, dim, rank=rank: (x * 36).chunk(8, dim=dim)[rank]
+                    with (
+                        patch("vllm_ascend.ops.fused_moe.prepare_finalize.get_dynamic_mx_quant_scale_alg"),
+                        patch("vllm_ascend.ops.fused_moe.prepare_finalize.get_ep_group", return_value=group),
+                        patch("vllm_ascend.ops.fused_moe.prepare_finalize.get_pcp_group") as pcp,
+                        patch(
+                            "vllm_ascend.ops.fused_moe.prepare_finalize._EXTRA_CTX",
+                            max_tokens_across_dp=stride,
+                            max_tokens_across_pcp=0,
+                        ),
+                    ):
+                        layer = PrepareAndFinalizeWithAllGather(config)
+                        prepared = layer.prepare(hidden[rank], logits[rank])
+                        torch.testing.assert_close(prepared.hidden_states, padded_hidden)
+                        torch.testing.assert_close(layer.all_gather_input_ids(ids[rank]), padded_ids)
+                        torch.testing.assert_close(layer.all_gather_eplb_mask(masks[rank]), padded_masks)
+                        torch.testing.assert_close(layer.finalize(prepared.hidden_states, False), hidden[rank] * 36)
+                        self.assertEqual(group.all_gather.call_args_list[0].args[0].shape[0], stride)
+                        group.reduce_scatter.assert_called_once()
+                        pcp.assert_not_called()
+
+
 class TestSequenceParallelPCP(unittest.TestCase):
     def test_ep_path_gathers_inputs_once_without_dp_pcp_collectives(self):
         config = MagicMock()
