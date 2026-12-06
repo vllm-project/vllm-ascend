@@ -328,13 +328,15 @@ def test_dummy_slot_mapping_uses_padded_persistent_buffer(buffers, runner):
         get_dummy_block_tables=Mock(return_value=()),
         get_dummy_slot_mappings=Mock(side_effect=get_slots),
     )
-    batch = SimpleNamespace(num_reqs=1, num_tokens=2, num_tokens_after_padding=16)
+    batch = SimpleNamespace(num_reqs=1, num_reqs_after_padding=2, num_tokens=2, num_tokens_after_padding=16)
     block_tables, actual_slots = runner.prepare_dummy_attn(batch)
     assert block_tables == ()
     assert actual_slots.shape == (1, 16)
     assert actual_slots.data_ptr() == slots.data_ptr()
     assert torch.all(actual_slots == -1)
-    runner.block_tables.get_dummy_slot_mappings.assert_called_once_with(2)
+    release_lane = vllm_version_is("0.34.0")
+    runner.block_tables.get_dummy_block_tables.assert_called_once_with(1 if release_lane else 2)
+    runner.block_tables.get_dummy_slot_mappings.assert_called_once_with(2 if release_lane else 16)
 
 
 @pytest.mark.parametrize("state_type", [AscendModelState, AscendMambaHybridModelState])
