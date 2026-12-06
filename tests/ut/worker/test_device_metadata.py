@@ -389,10 +389,18 @@ class Executor:
 
     def __init__(self, **kwargs):
         self.calls = []
+        self._batch_descriptor = None
 
-    def submit(self, tasks):
+    @property
+    def uses_external_events(self) -> bool:
+        # Mirrors DeviceMetadataExecutor: descriptor-keyed submissions
+        # (non-breakable PIECEWISE) are the only external-event ones.
+        return self._batch_descriptor is not None
+
+    def submit(self, tasks, batch_descriptor=None):
         self.calls.append("submit")
         self.submission_in_flight = True
+        self._batch_descriptor = batch_descriptor
 
     def wait(self, stage, group_id):
         self.calls.append("wait")
@@ -400,6 +408,7 @@ class Executor:
     def release(self):
         self.calls.append("release")
         self.submission_in_flight = False
+        self._batch_descriptor = None
 
 
 class Builder:

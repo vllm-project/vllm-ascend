@@ -21,6 +21,7 @@ from enum import IntEnum
 from typing import Protocol, runtime_checkable
 
 import torch
+from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import BatchDescriptor, get_forward_context, is_forward_context_available
 
 _metadata_submission: ContextVar[object | None] = ContextVar("metadata_submission", default=None)
@@ -93,8 +94,10 @@ class DeviceMetadataExecutor:
         tasks: Iterable[DeviceMetadataTask],
         batch_descriptor: BatchDescriptor | None = None,
     ) -> None:
-        if self.capture_producers and batch_descriptor is not None:
-            raise ValueError("Graph-side producers must not use graph-external events")
+        # The submission protocol follows the caller's routing: a descriptor
+        # submits graph-external producers whose in-graph consumers wait
+        # through external events (non-breakable PIECEWISE); without one the
+        # producers are either eager or captured in-graph (FULL).
         if self._submission_in_flight:
             raise RuntimeError("The previous device metadata submission has not been released")
         ordered_tasks = sorted(
@@ -188,6 +191,29 @@ def wait_for_device_metadata(stage: DeviceMetadataStage, group_id: int) -> None:
         executor.wait(stage, group_id)
 
 
+def _forward_batch_descriptor() -> BatchDescriptor | None:
+    """Batch descriptor of the active PIECEWISE forward, else None.
+
+    The capture loop and the runtime runner put a batch descriptor on the
+    forward context only for PIECEWISE steps. It keys the graph-external
+    events of a piecewise submission: the compiled pieces capture their
+    consumers while the producers run on the executor stream outside every
+    captured model, so only ACL_EVENT_WAIT_EXTERNAL-style waits are legal
+    inside those graphs.
+    """
+    if not is_forward_context_available():
+        return None
+    context = get_forward_context()
+    if getattr(context, "cudagraph_runtime_mode", None) != CUDAGraphMode.PIECEWISE:
+        return None
+    descriptor = getattr(context, "batch_descriptor", None)
+    if descriptor is None:
+        raise RuntimeError(
+            "PIECEWISE forward is missing its batch descriptor; device metadata cannot key graph-external events"
+        )
+    return descriptor
+
+
 class TargetDeviceMetadata:
     """Target-owned producer stream, isolated from DSpark's metadata builders.
 
@@ -200,21 +226,24 @@ class TargetDeviceMetadata:
     def __init__(self):
         self.executor = DeviceMetadataExecutor(capture_producers=True)
         self._tasks: tuple[DeviceMetadataTask, ...] = ()
+        self._deferred_pending = False
         self._failed = False
 
     def run_build(self, build_fn, **kwargs):
         full_graph = kwargs.get("full_graph_mode", False) or kwargs.get("for_cudagraph_capture", False)
-        with self.build(kwargs["attn_groups"], full_graph):
+        # Popped here so attention builders never see this vllm-ascend flag.
+        defer_submission = kwargs.pop("defer_metadata_submission", False)
+        with self.build(kwargs["attn_groups"], full_graph, defer_submission):
             metadata = build_fn(**kwargs)
             for resource in metadata.values():
                 resource.device_metadata_executor = self.executor
             return metadata
 
     @contextmanager
-    def build(self, attn_groups, full_graph: bool):
+    def build(self, attn_groups, full_graph: bool, defer_submission: bool = False):
         if self._failed:
             raise RuntimeError("Metadata producer failed; recreate the target model state before retrying")
-        if self.executor.submission_in_flight or self._tasks:
+        if self.executor.submission_in_flight or self._deferred_pending:
             raise RuntimeError("Target metadata was not retired before rebuilding inputs")
         providers = {
             id(builder): builder
@@ -235,15 +264,27 @@ class TargetDeviceMetadata:
             self._tasks = tuple(
                 task for provider in providers.values() for task in provider.take_device_metadata_tasks()
             )
-        if not full_graph:
+        if self._tasks and (full_graph or defer_submission):
+            # Deferred: a warmup/capture forward, a piecewise graph run or a
+            # graph replay retires them.
+            self._deferred_pending = True
+        if not full_graph and not defer_submission:
             self.begin_forward()
 
     def begin_forward(self):
         """Called inside target graph warmup/capture, or after eager prepare."""
         if not self._tasks or self.executor.submission_in_flight:
             return
+        self._deferred_pending = False
+        batch_descriptor = _forward_batch_descriptor()
         try:
-            self.executor.submit(self._tasks)
+            if batch_descriptor is None:
+                self.executor.submit(self._tasks)
+            else:
+                # Non-breakable PIECEWISE: the pieces capture themselves
+                # without the executor stream, so producers stay
+                # graph-external and in-graph waits use external events.
+                self.executor.submit(self._tasks, batch_descriptor)
         except BaseException:
             self._failed = True
             if self.executor.submission_in_flight:
@@ -254,12 +295,24 @@ class TargetDeviceMetadata:
 
     def finish(self):
         if self.executor.submission_in_flight:
-            # Capture the join too, including any producer without a consumer
-            # in a dummy path. Never globally synchronize the device/host.
-            for task in self._tasks:
-                self.executor.wait(task.stage, task.group_id)
+            if not self.executor.uses_external_events:
+                # Capture the join too, including any producer without a
+                # consumer in a dummy path. Never globally synchronize the
+                # device/host.
+                for task in self._tasks:
+                    self.executor.wait(task.stage, task.group_id)
+            # External submissions already joined through their in-graph
+            # external waits; a host-side wait would reset the shared events
+            # twice per step. Release only.
             self.executor.release()
-        self._tasks = ()
+            # One prepare_attn can feed multiple forwards: the non-breakable
+            # PIECEWISE capture runs warmup and capture on a single
+            # preparation. Keep the tasks so the next begin_forward() can
+            # re-submit them; the next build() retires them.
+        else:
+            # Drain without a live submission: nothing to re-submit.
+            self._tasks = ()
+            self._deferred_pending = False
 
     def finish_replay(self):
         # Producers, waits and joins are all graph nodes. Runtime preparation
@@ -267,3 +320,4 @@ class TargetDeviceMetadata:
         if self.executor.submission_in_flight:
             raise RuntimeError("Graph-side metadata was unexpectedly submitted outside capture")
         self._tasks = ()
+        self._deferred_pending = False
