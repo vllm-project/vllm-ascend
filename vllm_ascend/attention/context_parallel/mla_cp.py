@@ -36,8 +36,7 @@ from vllm_ascend.attention.utils import (
     has_requests_to_run_as_prefill,
 )
 from vllm_ascend.compilation.updatable_graph import get_capture_resource, register_task
-from vllm_ascend.ops.triton.dcp.dcp_a2a import fused_dcp_lse_combine
-from vllm_ascend.utils import cp_decode_comm_stream
+from vllm_ascend.utils import cp_decode_comm_stream, supports_triton
 
 
 @dataclass(frozen=True, slots=True)
@@ -632,6 +631,10 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
         *,
         q_descale: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if not supports_triton():
+            raise RuntimeError("MLA context parallelism requires Triton-Ascend and is not supported on 310P.")
+        from vllm_ascend.ops.triton.dcp.dcp_a2a import fused_dcp_lse_combine
+
         flash = getattr(attn_metadata, "external_flashmla", None)
         decode_meta = attn_metadata.decode
         if flash is None:
