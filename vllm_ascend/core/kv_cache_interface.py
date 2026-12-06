@@ -321,25 +321,10 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
         )
         first_spec = specs[0]
         assert all(spec == first_spec for spec in specs), "All MLA layers must use the same cache layout."
-        merged = first_spec
-        return replace(
-            merged,
-            scale_dim=first_spec.scale_dim,
-            num_query_heads=first_spec.num_query_heads,
-            kv_lora_rank=first_spec.kv_lora_rank,
-            qk_rope_head_dim=first_spec.qk_rope_head_dim,
-            scale_dtype=first_spec.scale_dtype,
-            alignment=first_spec.alignment,
-            cache_sparse_sfa_c8=first_spec.cache_sparse_sfa_c8,
-            cache_sparse_sfa_turboquant=first_spec.cache_sparse_sfa_turboquant,
-            cache_sparse_sfa_hif8=first_spec.cache_sparse_sfa_hif8,
-            store_on_host=first_spec.store_on_host,
-            indexes_kv_by_block_stride=first_spec.indexes_kv_by_block_stride,
-            # A merged mixed group must remain in the target lookup. Per-layer
-            # draft ownership is retained by UniformTypeKVCacheSpecs where
-            # target and draft have distinct physical layouts.
-            is_draft=all(spec.is_draft for spec in specs),
-        )
+        # A merged mixed group must remain in the target lookup. Per-layer
+        # draft ownership is retained by UniformTypeKVCacheSpecs where
+        # target and draft have distinct physical layouts.
+        return replace(first_spec, is_draft=all(spec.is_draft for spec in specs))
 
     def max_num_blocks_per_req(self, vllm_config: VllmConfig, max_len: int) -> int:
         return legacy_block_table_width(self, vllm_config, max_len)
