@@ -15,10 +15,10 @@ be discoverable through ``named_buffers()``, must stay non-persistent, and must
 survive a deterministic level-2 discard/restore round trip.
 """
 
-import importlib
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
 import torch
 from torch import nn
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
@@ -52,14 +52,14 @@ def _buffer_is_visible(model: nn.Module, tensor: torch.Tensor) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# SFA indexer LI C8 Hadamard matrices
+# SFA indexer LI C8 Hadamard buffer
 # ---------------------------------------------------------------------------
 
 
-def _make_vllm_indexer() -> MagicMock:
+def _make_vllm_indexer(head_dim: int) -> MagicMock:
     mock_indexer = MagicMock()
     mock_indexer.n_head = 64
-    mock_indexer.head_dim = 128
+    mock_indexer.head_dim = head_dim
     mock_indexer.topk_tokens = 2048
     mock_indexer.q_lora_rank = 1536
     mock_indexer.softmax_scale = 0.123
@@ -81,6 +81,8 @@ def _make_vllm_indexer() -> MagicMock:
 def _make_indexer(
     mock_get_ascend_config: MagicMock,
     mock_get_vllm_config: MagicMock,
+    *,
+    head_dim: int = 128,
 ) -> AscendSFAIndexerBackend:
     mock_get_ascend_config.return_value.is_sparse_li_c8_layer.return_value = True
     mock_get_ascend_config.return_value.is_sparse_li_c4_layer.return_value = False
@@ -91,84 +93,62 @@ def _make_indexer(
     mock_get_vllm_config.return_value.parallel_config.prefill_context_parallel_size = 1
     mock_get_vllm_config.return_value.parallel_config.decode_context_parallel_size = 1
     mock_get_vllm_config.return_value.cache_config.cache_dtype = "auto"
+    mock_get_vllm_config.return_value.device_config.device = torch.device("cpu")
     mock_get_vllm_config.return_value.model_config.dtype = torch.bfloat16
     mock_get_vllm_config.return_value.attention_config.indexer_kv_dtype = "int8"
     with patch("vllm_ascend.attention.indexer.enable_sfa_dcp_sharded_indexer", return_value=False):
-        indexer = AscendSFAIndexerBackend(_make_vllm_indexer(), qk_rope_head_dim=64)
+        indexer = AscendSFAIndexerBackend(_make_vllm_indexer(head_dim), qk_rope_head_dim=64)
     assert indexer.enable_sparse_li_c8
     return indexer
 
 
-def _process_indexer_weights(indexer: AscendSFAIndexerBackend) -> None:
-    """Run ``process_weights_after_loading`` without requiring an NPU device.
-
-    The hook allocates its Hadamard matrices with ``device="npu"``. Resolve the
-    real ``torch.tensor`` through the module at call time and drop the device
-    argument so the allocator runs on CPU; the buffer-ownership contract under
-    test is device agnostic.
-    """
-    real_tensor = importlib.import_module("torch").tensor
-
-    def cpu_tensor(*args, **kwargs):
-        kwargs.pop("device", None)
-        return real_tensor(*args, **kwargs)
-
-    with patch("vllm_ascend.attention.indexer.torch.tensor", side_effect=cpu_tensor):
-        indexer.process_weights_after_loading()
-
-
 def test_sfa_indexer_hadamard_is_a_non_persistent_buffer() -> None:
-    indexer = _make_indexer()
-
-    # The matrices only exist after the one-time post-load processing, but the
-    # buffer slots must already belong to the module so the level-2 backup path
-    # can find them.
+    indexer = _make_indexer(head_dim=64)
     assert indexer.q_hadamard is None
-    assert indexer.k_hadamard is None
-    assert {"q_hadamard", "k_hadamard"} <= set(indexer._buffers)
+    assert "q_hadamard" in indexer._buffers
+    assert "k_hadamard" not in indexer._buffers
 
-    _process_indexer_weights(indexer)
+    indexer.process_weights_after_loading()
 
     assert indexer.q_hadamard is not None
-    assert indexer.k_hadamard is not None
     assert indexer._buffers["q_hadamard"] is indexer.q_hadamard
-    assert indexer._buffers["k_hadamard"] is indexer.k_hadamard
-    # ``persistent=False`` keeps runtime state out of checkpoints.
+    assert indexer.q_hadamard.shape == (64, 64)
+    assert indexer.q_hadamard.device == torch.device("cpu")
+    assert indexer.q_hadamard.dtype == torch.bfloat16
+    hadamard = indexer.q_hadamard.float()
+    torch.testing.assert_close(hadamard @ hadamard.T, torch.eye(64))
     assert "q_hadamard" not in indexer.state_dict()
-    assert "k_hadamard" not in indexer.state_dict()
 
-    # Re-running the hook (a weight reload) must keep the same tensor objects.
     q_hadamard = indexer.q_hadamard
-    k_hadamard = indexer.k_hadamard
-    _process_indexer_weights(indexer)
+    indexer.process_weights_after_loading()
     assert indexer.q_hadamard is q_hadamard
-    assert indexer.k_hadamard is k_hadamard
+
+
+@pytest.mark.parametrize("head_dim", [0, 96])
+def test_sfa_indexer_hadamard_rejects_invalid_head_dim(head_dim: int) -> None:
+    indexer = _make_indexer(head_dim=head_dim)
+    with pytest.raises(ValueError, match=f"power-of-two head_dim, got {head_dim}"):
+        indexer.process_weights_after_loading()
 
 
 def test_sfa_indexer_hadamard_survives_level2_sleep() -> None:
     indexer = _make_indexer()
-    _process_indexer_weights(indexer)
+    indexer.process_weights_after_loading()
     assert indexer.q_hadamard is not None
-    assert indexer.k_hadamard is not None
 
     model = nn.Module()
     model.impl = indexer
     expected_q = indexer.q_hadamard.clone()
-    expected_k = indexer.k_hadamard.clone()
     assert _buffer_is_visible(model, indexer.q_hadamard)
-    assert _buffer_is_visible(model, indexer.k_hadamard)
 
     saved = _level2_save(model)
     assert "impl.q_hadamard" in saved
-    assert "impl.k_hadamard" in saved
 
     _level2_discard(model)
     assert not torch.equal(indexer.q_hadamard, expected_q)
-    assert not torch.equal(indexer.k_hadamard, expected_k)
 
     _level2_restore(model, saved)
     assert torch.equal(indexer.q_hadamard, expected_q)
-    assert torch.equal(indexer.k_hadamard, expected_k)
 
 
 # ---------------------------------------------------------------------------

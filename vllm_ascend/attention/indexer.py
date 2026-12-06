@@ -203,10 +203,8 @@ def get_qli_metadata(
 class AscendSFAIndexerMetadata:
     """Engine-side metadata owned by an SFA indexer cache layer.
 
-    Carries everything the indexer kernels need from the engine: the paged
-    cache view (block table, slot mapping), the rope tables, the parallel
-    sequence lengths, and the LI C8 reshape-optim fields. All fields are
-    derived from common attention metadata by the indexer's own builder.
+    The indexer's builder derives cache addresses, RoPE tables, sequence
+    lengths, and optional QLI inputs from common attention metadata.
     """
 
     num_actual_tokens: int
@@ -223,10 +221,8 @@ class AscendSFAIndexerMetadata:
     # Block/token coordinates in the final cache-write order (after PCP
     # gather), shared by K and scale views of the same kernel pages.
     cache_scatter_indices: torch.Tensor | None = None
-    # Parallel-layout sequence lengths consumed by the top-k kernel. Base/PCP
-    # modes use the unsharded values.
-    actual_seq_lengths_query: torch.Tensor | None = None
-    actual_seq_lengths_key: torch.Tensor | None = None
+    # Rank-local key lengths for sharded DCP selection.
+    local_seq_lens: torch.Tensor | None = None
     # The PCP cache-write gather splits the local prefill region on this
     # independently computed decode-token count.
     num_decode_tokens: int = 0
@@ -299,9 +295,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
     The SFA indexer cache is represented as its own AttentionLayerBase so the
     KV-cache planner can assign an independent physical tensor while sharing
     block ids with the main MLA cache group. Its builder constructs the
-    metadata the indexer forward consumes (paged cache view, rope tables,
-    LI C8 reshape-optim fields, RoPE, and parallel-layout values). SFA only
-    consumes the completed indexer metadata during its forward.
+    cache addresses, RoPE tables, and sequence lengths the indexer consumes.
 
     Do not reuse AscendSFAMetadataBuilder here. It inherits vLLM's
     MLACommonMetadataBuilder, whose initializer assumes layer_names[0] points to
@@ -345,10 +339,10 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
     # Bare annotations only: the buffers themselves are registered per instance
     # in ``__init__`` and stay ``None`` until ``process_weights_after_loading``
     # fills them. A class-level ``= None`` default would shadow the registered
-    # buffer on attribute lookup and make the matrices process-global again,
+    # buffer on attribute lookup and make the matrix process-global again,
     # which is exactly the sleep-mode bug these annotations document for mypy.
     q_hadamard: torch.Tensor | None
-    k_hadamard: torch.Tensor | None
+    _supports_fused_cache_write: ClassVar[bool] = True
 
     @property
     def topk_output_width(self) -> int:
@@ -461,6 +455,10 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 self.c8_k_scale_cache_dtype = torch.float32
             elif self.c8_k_cache_dtype == torch.int8:
                 self.c8_k_scale_cache_dtype = torch.float16
+            else:
+                raise ValueError(
+                    f"C8 lightning indexer requires an FP8 E4M3FN or INT8 cache, got {self.c8_k_cache_dtype}."
+                )
 
         self.enable_sparse_li_c4 = get_ascend_config().is_sparse_li_c4_layer(self.k_cache.prefix)
         if self.enable_sparse_li_c4:
@@ -468,6 +466,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             self.c4_k_op_dtype = torch_npu.float4_e2m1fn_x2
 
         vllm_config = get_current_vllm_config()
+        self.device = vllm_config.device_config.device
         if vllm_version_is("0.34.0"):
             source = self.k_cache.get_kv_cache_spec(vllm_config)
         else:
@@ -483,7 +482,6 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
 
         model_type = get_current_vllm_config().model_config.hf_config.model_type
         self.is_rope_neox_style = model_type not in ["glm_moe_dsa"]
-        self.use_torch_npu_lightning_indexer = model_type in ["glm_moe_dsa", "kimi_k31"]
 
         # Cache-write gathers for parallel layouts: PCP all-gathers every
         # non-replicated token across the CP group. Base layout is a no-op.
@@ -491,7 +489,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         self.use_pcp = parallel_config.prefill_context_parallel_size > 1
         self._is_pcp_decode_sharded = parallel_config.pcp_shard_decode_requests
         self._use_fused_cache_store = (
-            type(self) is AscendSFAIndexerBackend
+            self._supports_fused_cache_write
             and not self.use_pcp  # Keep PCP cache gathering and slot remapping on the existing path.
             and self.enable_sparse_li_c8
             and self.c8_k_cache_dtype == torch.int8  # INT8 config uses FP16 scales; C8 may also be FP8.
@@ -518,14 +516,8 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             if self.n_head != expected_heads:
                 raise ValueError("Sharded QLI requires complete replicated indexer heads on every DCP rank.")
 
-        # The LI C8 Hadamard matrices are created while the sleep-mode weights
-        # mem-pool is active and are read by every forward, so they must survive
-        # a level-2 sleep. Keep them as non-persistent buffers of this module so
-        # the worker's buffer backup path (``model.named_buffers()``) restores
-        # them; a plain attribute keeps its Python reference across sleep while
-        # its device storage is discarded and remapped empty.
+        # Level-2 sleep discards the weights pool and restores this tensor via model.named_buffers().
         self.register_buffer("q_hadamard", None, persistent=False)
-        self.register_buffer("k_hadamard", None, persistent=False)
         hf_config = get_current_vllm_config().model_config.hf_config
         self._is_kimi_k31 = hf_config.model_type == "kimi_k31" or getattr(type(hf_config), "is_kimi_k31", False)
         self._q_stream: torch.npu.Stream | None = None
@@ -592,13 +584,12 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         if not self.enable_sparse_li_quant:
             return
         if self.q_hadamard is None:
-            hadamard = torch.tensor(scipy.linalg.hadamard(128), dtype=torch.bfloat16, device="npu")
-            self.q_hadamard = hadamard / (128**0.5)
-        if self.k_hadamard is None:
-            hadamard = torch.tensor(scipy.linalg.hadamard(128), dtype=torch.bfloat16, device="npu")
-            self.k_hadamard = hadamard / (128**0.5)
+            if self.head_dim <= 0 or self.head_dim & (self.head_dim - 1):
+                raise ValueError(f"Quantized lightning indexer requires a power-of-two head_dim, got {self.head_dim}.")
+            hadamard = torch.tensor(scipy.linalg.hadamard(self.head_dim), dtype=torch.bfloat16, device=self.device)
+            self.q_hadamard = hadamard / (self.head_dim**0.5)
         if (
-            type(self) is AscendSFAIndexerBackend
+            self._supports_fused_cache_write
             and self._is_kimi_k31
             and self.enable_sparse_li_c8
             and not self.enable_sparse_li_c4
@@ -909,7 +900,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         generation stays in the graph and refreshes from lengths on replay.
         """
         query_start_loc = indexer_metadata.query_start_loc
-        seq_lens = indexer_metadata.actual_seq_lengths_key
+        seq_lens = indexer_metadata.local_seq_lens
         assert query_start_loc is not None and seq_lens is not None
         if indexer_metadata.qli_metadata_group_id is not None:
             assert indexer_metadata.qli_metadata is not None
@@ -1031,7 +1022,6 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         self,
         hidden_states: torch.Tensor,
         q_c: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
-        k_hidden_states: torch.Tensor,
         cos: torch.Tensor,
         sin: torch.Tensor,
         fuse_cache: bool,
@@ -1040,7 +1030,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         main_stream = torch_npu.npu.current_stream()
         q_stream = self._q_stream
         assert q_stream is not None
-        kw, _ = self.wk_weights_proj(k_hidden_states)
+        kw, _ = self.wk_weights_proj(hidden_states)
         q_stream.wait_stream(main_stream)
         with torch_npu.npu.stream(q_stream):
             q_li = self._project_q(hidden_states, q_c, cos, sin)
@@ -1048,7 +1038,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             q_hadamard = q_li @ self.q_hadamard
             for value in q_c if isinstance(q_c, tuple) else (q_c,):
                 value.record_stream(q_stream)
-        k_li, indexer_weights = self._project_k(k_hidden_states, cos, sin, projected_kw=kw)
+        k_li, indexer_weights = self._project_k(hidden_states, cos, sin, projected_kw=kw)
 
         # These two event edges form a stage boundary: both Q Hadamard and
         # K LayerNorm must finish before Q quantization / K Hadamard begin.
@@ -1073,17 +1063,17 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
 
     def _select_execution_paths(
         self,
-        k_hidden_states: torch.Tensor,
+        hidden_states: torch.Tensor,
         indexer_metadata: AscendSFAIndexerMetadata,
         compute_topk: bool,
     ) -> tuple[torch.npu.Stream | None, bool, bool]:
         # Quant-cache fuses K quantization with persistence. Q/K overlap can
         # accompany it, but needs a nonempty top-k query path; shared-top-k
         # layers still project and persist K without launching Q work.
-        fuse_cache = self._can_fuse_k_cache(k_hidden_states)
+        fuse_cache = self._can_fuse_k_cache(hidden_states)
         q_stream = (
             getattr(self, "_q_stream", None)
-            if compute_topk and indexer_metadata.num_actual_tokens > 0 and k_hidden_states.shape[0] > 0
+            if compute_topk and indexer_metadata.num_actual_tokens > 0 and hidden_states.shape[0] > 0
             else None
         )
         # The decode-only store combines already-quantized K and scale writes.
@@ -1102,7 +1092,6 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         self,
         hidden_states: torch.Tensor,
         q_c: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
-        k_hidden_states: torch.Tensor,
         indexer_metadata: AscendSFAIndexerMetadata,
         compute_topk: bool = True,
     ) -> torch.Tensor | None:
@@ -1118,18 +1107,16 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         inputs."""
         cos = indexer_metadata.cos
         sin = indexer_metadata.sin
-        q_stream, fuse_cache, fuse_store = self._select_execution_paths(k_hidden_states, indexer_metadata, compute_topk)
+        q_stream, fuse_cache, fuse_store = self._select_execution_paths(hidden_states, indexer_metadata, compute_topk)
         q_result = None
         if q_stream is not None:
-            q_result, k_li, k_li_scale, indexer_weights = self._forward_qk(
-                hidden_states, q_c, k_hidden_states, cos, sin, fuse_cache
-            )
+            q_result, k_li, k_li_scale, indexer_weights = self._forward_qk(hidden_states, q_c, cos, sin, fuse_cache)
         elif fuse_cache:
-            k_li, k_li_scale, indexer_weights = self.forward_k(k_hidden_states, cos, sin, quantize=False)
+            k_li, k_li_scale, indexer_weights = self.forward_k(hidden_states, cos, sin, quantize=False)
         elif fuse_store:
-            k_li, k_li_scale, indexer_weights = self.forward_k(k_hidden_states, cos, sin, defer_scale_cast=True)
+            k_li, k_li_scale, indexer_weights = self.forward_k(hidden_states, cos, sin, defer_scale_cast=True)
         else:
-            k_li, k_li_scale, indexer_weights = self.forward_k(k_hidden_states, cos, sin)
+            k_li, k_li_scale, indexer_weights = self.forward_k(hidden_states, cos, sin)
         k_li, k_li_scale, slot_mapping = self._gather_cache_inputs(k_li, k_li_scale, indexer_metadata)
         if fuse_cache:
             int8_cache = self.c8_k_cache_dtype == torch.int8
@@ -1169,27 +1156,13 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             kv_cache = tuple(gathered_cache)
 
         if indexer_metadata.num_actual_tokens > 0:
-            assert self.wk_weights_proj is not None
             assert self.wq_b is not None
-            assert indexer_metadata.actual_seq_lengths_query is not None
-            assert indexer_metadata.actual_seq_lengths_key is not None
-
-            if hidden_states is k_hidden_states:
-                # The k path already ran wk_weights_proj on these hidden states
-                # (SFA hands both stages the same tensor); reuse its weights tail
-                # instead of duplicating the GEMM.
-                weights = indexer_weights
-            else:
-                kw, _ = self.wk_weights_proj(hidden_states)
-                weights = kw[:, self.head_dim :]
 
             if q_result is None:
                 q_result = self._forward_q(hidden_states, q_c, cos, sin)
             q_li, q_li_scale, q_li_shape_ori = q_result
 
-        # Q/weight projections do not read the gathered cache. Join the
-        # collectives only before top-k consumes it, allowing these projections
-        # to overlap communication. Empty PCP receivers must still join.
+        # Q projection can overlap the cache gathers. Empty PCP receivers must still join.
         for handle in handles:
             if handle is not None:
                 handle.wait()
@@ -1198,7 +1171,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
 
         topk_selector = getattr(indexer_metadata, "topk_selector", None)
         if topk_selector is not None:
-            return topk_selector(q_li, weights, self, indexer_metadata, q_li_scale)
+            return topk_selector(q_li, indexer_weights, self, indexer_metadata, q_li_scale)
         if self._sharded_dcp and indexer_metadata.kv_gather_block_ids is None:
             from vllm_ascend.attention.context_parallel.sharded_indexer import distributed_topk
 
@@ -1220,7 +1193,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             if indexer_metadata.qli_dcp_args is not None:
                 indices, scores = DeviceOperator.indexer_select_dcp_candidates(
                     q_li.view(*q_li_shape_ori),
-                    weights,
+                    indexer_weights,
                     self.k_cache.kv_cache[INDEXER_K_CACHE_SLOT],
                     self.k_cache.kv_cache[INDEXER_SCALE_CACHE_SLOT],
                     indexer_metadata.block_table,
@@ -1237,7 +1210,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 # untouched; pack still rejects negative IDs/nonfinite scores.
                 indices, scores = DeviceOperator.indexer_select_dcp_candidates(
                     q_li.view(*q_li_shape_ori),
-                    weights,
+                    indexer_weights,
                     self.k_cache.kv_cache[INDEXER_K_CACHE_SLOT],
                     self.k_cache.kv_cache[INDEXER_SCALE_CACHE_SLOT],
                     indexer_metadata.block_table,
@@ -1256,7 +1229,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 assert indexer_metadata.local_visible_lengths is not None
                 indices, scores = DeviceOperator.indexer_select_local_candidates(
                     q_li.view(*q_li_shape_ori),
-                    weights,
+                    indexer_weights,
                     self.k_cache.kv_cache[INDEXER_K_CACHE_SLOT],
                     self.k_cache.kv_cache[INDEXER_SCALE_CACHE_SLOT],
                     indexer_metadata.block_table,
@@ -1280,22 +1253,23 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             q_li,
             q_li_scale,
             q_li_shape_ori,
-            weights,
+            indexer_weights,
             kv_cache,
             INDEXER_K_CACHE_SLOT,
             INDEXER_SCALE_CACHE_SLOT,
             indexer_metadata,
-            indexer_metadata.actual_seq_lengths_query,
-            indexer_metadata.actual_seq_lengths_key,
+            indexer_metadata.cum_query_lens,
+            indexer_metadata.seq_lens,
             self.enable_sparse_li_c8,
             self.enable_sparse_li_c4,
-            self.use_torch_npu_lightning_indexer,
             topk=self.topk_tokens,
         )
 
 
 class AscendHiSparseIndexerBackend(AscendSFAIndexerBackend):
     """Keep HiSparse shared-slab cache writes behind the Indexer interface."""
+
+    _supports_fused_cache_write = False
 
     @staticmethod
     def get_name() -> str:
@@ -1360,10 +1334,6 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
 
         self.use_pcp = vllm_config.parallel_config.prefill_context_parallel_size > 1
         self._is_pcp_decode_sharded = vllm_config.parallel_config.pcp_shard_decode_requests
-        self._group_metadata_buffers: dict[
-            object,
-            tuple[torch.Tensor, torch.Tensor, torch.Tensor],
-        ] = {}
         self._rope_buffers: dict[object, tuple[torch.Tensor, torch.Tensor]] = {}
         self._dcp_block_table_buffers: dict[object, torch.Tensor] = {}
         self._dcp_slot_mapping_buffers: dict[object, torch.Tensor] = {}
@@ -1658,12 +1628,12 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         # same config fields used to construct every indexer in this group.
         num_heads_q, head_dim, topk = config.index_n_heads, config.index_head_dim, config.index_topk
         query_start_loc = metadata.query_start_loc
-        actual_seq_lengths_key = metadata.actual_seq_lengths_key
-        assert query_start_loc is not None and actual_seq_lengths_key is not None
+        local_seq_lens = metadata.local_seq_lens
+        assert query_start_loc is not None and local_seq_lens is not None
 
         def build_qli_metadata() -> None:
             metadata.query_start_loc = query_start_loc.to(torch.int32)
-            metadata.actual_seq_lengths_key = actual_seq_lengths_key.to(torch.int32)
+            metadata.local_seq_lens = local_seq_lens.to(torch.int32)
             dcp_kwargs = metadata.qli_dcp_args or {}
             if get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE):
                 group = get_dcp_group()
@@ -1678,7 +1648,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             # the producer before its consumers; eager keeps it in metadata.
             metadata.qli_metadata = DeviceOperator.build_indexer_local_metadata(
                 metadata.query_start_loc,
-                metadata.actual_seq_lengths_key,
+                metadata.local_seq_lens,
                 num_heads_q=num_heads_q,
                 head_dim=head_dim,
                 topk=topk,
@@ -1851,8 +1821,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         sin = sin[:num_input_tokens]
         cum_query_lens = common_attn_metadata.query_start_loc[1 : num_reqs + 1]
         seq_lens = common_attn_metadata.seq_lens[:num_reqs]
-        actual_seq_lengths_query = cum_query_lens
-        actual_seq_lengths_key = seq_lens
+        local_seq_lens = None
         query_start_loc = common_attn_metadata.query_start_loc[: num_reqs + 1]
         local_visible = None
         qli_dcp_args = None
@@ -1896,11 +1865,9 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             key_buffer, visible_buffer = buffers
             if num_reqs > key_buffer.numel():
                 raise ValueError(f"Sharded indexer request count {num_reqs} exceeds capacity {key_buffer.numel()}")
-            actual_seq_lengths_key = key_buffer[:num_reqs]
+            local_seq_lens = key_buffer[:num_reqs]
             if self.use_native_dcp_qli:
-                build_local_key_lengths(
-                    seq_lens, actual_seq_lengths_key, group.world_size, group.rank_in_group, interleave
-                )
+                build_local_key_lengths(seq_lens, local_seq_lens, group.world_size, group.rank_in_group, interleave)
                 qli_dcp_args = dict(
                     global_seq_lens=seq_lens.to(torch.int32),
                     cp_world=group.world_size,
@@ -1917,7 +1884,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
                 build_local_lengths(
                     seq_lens,
                     cum_query_lens,
-                    actual_seq_lengths_key,
+                    local_seq_lens,
                     local_visible,
                     group.world_size,
                     group.rank_in_group,
@@ -1959,8 +1926,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
                 is_pcp_sharded,
                 buffer_key,
             ),
-            actual_seq_lengths_query=actual_seq_lengths_query,
-            actual_seq_lengths_key=actual_seq_lengths_key,
+            local_seq_lens=local_seq_lens,
             num_decode_tokens=num_decode_tokens,
             uses_pcp_sharded_layout=is_pcp_sharded,
             local_visible_lengths=local_visible,
@@ -1974,7 +1940,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             metadata.qli_inputs = self._qli_metadata_buffers.build(
                 buffer_key,
                 query_start_loc,
-                actual_seq_lengths_key,
+                seq_lens,
                 DeviceOperator.get_indexer_metadata_op(),
             )
         if self._device_metadata_enabled and kv_gather_block_ids is None:
