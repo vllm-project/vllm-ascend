@@ -736,11 +736,20 @@ class NPUModelRunner(GPUModelRunner):
             if entry is None:
                 continue
             scale, value_scale_cache, restore_pull_tail = entry
-            if restore_pull_tail:
-                fill_mxfp_v_scale_cache(scale, value_scale_cache)
             assert value_scale_cache.shape[0] % num_blocks == 0
             kernel_blocks_per_page = value_scale_cache.shape[0] // num_blocks
-            self._c8_mxfp_v_scale_caches.append((scale, value_scale_cache, kernel_blocks_per_page))
+            # Keep a host copy so kv_cache wake-up does not read weights-pool
+            # memory that may still be unmapped or discarded (level-2 sleep).
+            self._c8_mxfp_v_scale_caches.append(
+                C8VScaleCacheEntry(
+                    value_scale=scale,
+                    value_scale_cache=value_scale_cache,
+                    kernel_blocks_per_page=kernel_blocks_per_page,
+                    value_scale_cpu=scale.detach().to(device="cpu", copy=True),
+                )
+            )
+            if restore_pull_tail:
+                fill_mxfp_v_scale_cache(scale, value_scale_cache)
 
     def refresh_c8_mxfp_v_scale_cpu_copies(self) -> None:
         """Refresh host CPU copies of static V scales after weight reload/update.
