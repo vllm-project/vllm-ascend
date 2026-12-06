@@ -337,6 +337,10 @@ class EngramModelState(AscendModelState):
     def _prepare_engram_before_forward(self, model, args, kwargs) -> None:
         kwargs.update(self.prepare_engram())
 
+    @property
+    def has_pending_engram(self) -> bool:
+        return self._engram_inputs is not None
+
     def prepare_engram(self) -> dict[str, Any]:
         """Refresh buffers once inside eager forward or before FULL replay."""
         if self._engram_inputs is None:

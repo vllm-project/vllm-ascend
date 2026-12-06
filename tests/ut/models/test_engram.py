@@ -248,6 +248,79 @@ def test_remote_embedding_accepts_quantized_rows_without_allocating_table(monkey
         )
 
 
+@pytest.mark.parametrize("dp_rank", [0, 1, 2, 3])
+@pytest.mark.parametrize("storage_dtype", [torch.bfloat16, torch.int8])
+def test_engram_uses_aligned_edp_row_shards_when_heads_are_too_few(monkeypatch, dp_rank, storage_dtype):
+    group = SimpleNamespace(
+        world_size=4,
+        rank_in_group=dp_rank,
+        cpu_group=object(),
+        device_group=object(),
+    )
+    monkeypatch.setattr(embedding_mod, "in_the_same_node_as", lambda _group: [True] * 4)
+    monkeypatch.setattr(embedding_mod, "get_tp_group", lambda: SimpleNamespace(cpu_group=object()))
+    monkeypatch.setattr(embedding_mod, "get_engram_dp_group", lambda: group)
+    monkeypatch.setattr(embedding_mod, "get_engram_dp_size", lambda: 4)
+    monkeypatch.setattr(embedding_mod, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(embedding_mod, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(upstream_engram, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(current_device=lambda: 0), raising=False)
+    original_device = torch.device
+    monkeypatch.setattr(torch, "device", lambda *_args, **_kwargs: original_device("cpu"))
+
+    table = embedding_mod.AscendParallelEngramEmbedding(6, 64, (2, 2, 2), 0, storage_dtype=storage_dtype)
+
+    assert table.edp_row_sharded
+    assert table._engram_dp_group is group
+    assert table.n_hash_cols == table.part_n_hash_cols == 3
+    assert table.head_start == 0
+    assert (table.vocab_start_idx, table.vocab_end_idx) == (dp_rank * 64, (dp_rank + 1) * 64)
+    assert table.weight.shape == (64, 64)
+    if storage_dtype == torch.bfloat16:
+        assert table.weight_scale_inv is None
+    else:
+        assert table.weight_scale_inv.shape == (64, 2)
+
+
+@pytest.mark.parametrize("storage_dtype", [torch.bfloat16, torch.int8])
+def test_edp_row_shard_checkpoint_load_preserves_padding(tmp_path, monkeypatch, storage_dtype):
+    key = "layers.1.engram.embed.weight"
+    scale_key = "layers.1.engram.embed.scale"
+    source = torch.arange(6 * 64).reshape(6, 64).to(torch.bfloat16)
+    if storage_dtype == torch.int8:
+        source, source_scales = npu.quantize_engram_rows(source)
+    save_file({key: source}, tmp_path / "model.safetensors")
+    weight_map = {key: "model.safetensors"}
+    if storage_dtype == torch.int8:
+        save_file({scale_key: source_scales}, tmp_path / "quant.safetensors")
+        weight_map[scale_key] = "quant.safetensors"
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": weight_map}))
+
+    group = SimpleNamespace(world_size=4, rank_in_group=0, cpu_group=object(), device_group=object())
+    monkeypatch.setattr(embedding_mod, "in_the_same_node_as", lambda _group: [True] * 4)
+    monkeypatch.setattr(embedding_mod, "get_tp_group", lambda: SimpleNamespace(cpu_group=object()))
+    monkeypatch.setattr(embedding_mod, "get_engram_dp_group", lambda: group)
+    monkeypatch.setattr(embedding_mod, "get_engram_dp_size", lambda: 4)
+    monkeypatch.setattr(embedding_mod, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(embedding_mod, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(upstream_engram, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(current_device=lambda: 0), raising=False)
+    original_device = torch.device
+    monkeypatch.setattr(torch, "device", lambda *_args, **_kwargs: original_device("cpu"))
+
+    table = embedding_mod.AscendParallelEngramEmbedding(6, 64, (2, 2, 2), 0, storage_dtype=storage_dtype)
+    table.bind_checkpoint(tmp_path, key)
+    table.load_checkpoint(tmp_path, key, chunk_rows=2)
+
+    expected = torch.zeros((64, 64), dtype=storage_dtype)
+    expected[:6].copy_(source)
+    torch.testing.assert_close(table.weight, expected)
+    if storage_dtype == torch.int8:
+        expected_scales = torch.zeros((64, 2), dtype=torch.float32)
+        expected_scales[:6].copy_(source_scales)
+        torch.testing.assert_close(table.weight_scale_inv, expected_scales)
+
+
 @pytest.mark.parametrize("quantized", [False, True])
 @pytest.mark.parametrize("shared", [False, True])
 def test_loader_preserves_checkpoint_shards_across_dp_pcp_tp(tmp_path, monkeypatch, quantized, shared):
@@ -622,7 +695,8 @@ def test_idle_hashes_have_no_valid_rows(num_tokens):
 @pytest.mark.parametrize("remote_group", ["tp", "edp"])
 def test_engram_rejects_nonlocal_groups_before_allocation(monkeypatch, shared, remote_group):
     monkeypatch.setattr(embedding_mod, "get_tp_group", lambda: SimpleNamespace(cpu_group="tp"))
-    monkeypatch.setattr(embedding_mod, "get_engram_dp_group", lambda: SimpleNamespace(cpu_group="edp"))
+    monkeypatch.setattr(embedding_mod, "get_engram_dp_group", lambda: SimpleNamespace(cpu_group="edp", world_size=2))
+    monkeypatch.setattr(embedding_mod, "get_tensor_model_parallel_world_size", lambda: 1)
     monkeypatch.setattr(embedding_mod, "in_the_same_node_as", lambda pg: [True, pg != remote_group])
     error = "TP ranks" if remote_group == "tp" else "same node and shared-memory namespace"
     with pytest.raises(ValueError, match=error):

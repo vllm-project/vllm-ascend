@@ -163,3 +163,75 @@ def _engram_host_uva_gather_dequant_kernel(
             output + (token * PAD_HEADS + head_local) * WIDTH + col,
             tl.where(owned, result, tl.zeros_like(result)),
         )
+
+
+@triton.jit
+def _stage_engram_mxfp8_kernel(
+    values,
+    scales,
+    hashes,
+    dst_values,
+    dst_scales,
+    live_tokens,
+    HEADS: tl.constexpr,
+    WIDTH: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    token = tl.program_id(0)
+    base = tl.program_id(1) * BLOCK
+    k = base + tl.arange(0, BLOCK)
+    in_row = k < HEADS * WIDTH
+    active = tl.load(hashes + token * HEADS + k // WIDTH, (token < live_tokens) & in_row, other=-1) >= 0
+    addr = token * HEADS * WIDTH + k
+    x = tl.load(values + addr, active & in_row, other=0)
+    tl.store(dst_values + addr, x, in_row)
+
+    g = base // 64 + tl.arange(0, BLOCK // 64)
+    in_scale = g < HEADS * WIDTH // 64
+    valid_scale = tl.load(hashes + token * HEADS + g // (WIDTH // 64), (token < live_tokens) & in_scale, other=-1) >= 0
+    sf_addr = token * (HEADS * WIDTH // 64) + g
+    # Two packed E8M0 unit scales for a zero or padded head.
+    sf = tl.load(scales + sf_addr, valid_scale & in_scale, other=0x7F7F)
+    tl.store(dst_scales + sf_addr, sf, in_scale)
+
+
+@triton.jit
+def _engram_fetched_mxfp8_dequant_kernel(
+    values_ptr,
+    scales_ptr,
+    indices_ptr,
+    output_ptr,
+    tokens,
+    values_stride_t,
+    scales_stride_t,
+    indices_stride_t,
+    WIDTH: tl.constexpr,
+    BLOCK_DIM: tl.constexpr,
+    HEADS: tl.constexpr,
+    SF_PACKS: tl.constexpr,
+    GROUP: tl.constexpr,
+):
+    row = tl.program_id(0)
+    token = row // HEADS
+    head = row % HEADS
+    columns = tl.arange(0, BLOCK_DIM)
+    column_valid = columns < WIDTH
+    values = tl.load(values_ptr + token * values_stride_t + head * WIDTH + columns, mask=column_valid, other=0.0).to(
+        tl.float32
+    )
+
+    scale_group = columns // GROUP
+    packed_scale = tl.load(
+        scales_ptr + token * scales_stride_t + head * SF_PACKS + scale_group // 2,
+        mask=column_valid,
+        other=0,
+    ).to(tl.uint16)
+    scale_byte = tl.where(scale_group % 2 == 0, packed_scale & 0xFF, packed_scale >> 8).to(tl.uint8)
+    scale = _decode_e8m0(scale_byte)
+    valid = tl.load(indices_ptr + token * indices_stride_t + head) >= 0
+    result = (values * scale).to(tl.bfloat16)
+    tl.store(
+        output_ptr + token * HEADS * WIDTH + head * WIDTH + columns,
+        tl.where(valid, result, tl.zeros_like(result)),
+        mask=column_valid,
+    )
