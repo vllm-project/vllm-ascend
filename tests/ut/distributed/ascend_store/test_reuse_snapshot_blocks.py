@@ -12,10 +12,7 @@ import pytest
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise import pool_worker as module
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import LayerBatchBuilder
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.gva import (
-    MEMCACHE_UNMATCHED_STATE,
-    GvaDataPlane,
-)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.gva import GvaDataPlane
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import LoadSpec, ReqMeta, RequestTracker
 
 
@@ -44,8 +41,7 @@ class Store:
         ]
 
     def batch_add_lease(self, keys, ttl):
-        assert all(key in self.committed for key in keys)
-        return [0] * len(keys)
+        return [0 if key in self.committed else -1 for key in keys]
 
 
 def worker():
@@ -375,31 +371,21 @@ class SnapshotTests(unittest.TestCase):
         self.assertFalse(m.can_save)
         self.assertFalse(m.load_keys)
 
-    def test_partial_lease_retry_is_bounded(self):
-        for recover in (False, True):
-            with self.subTest(recover=recover):
-                w = worker()
-                t = RequestTracker("r", 0, allocated_block_ids_by_group=[[0, 1]])
-                save(w, step(t, 127, []))
-                reset(w)
-                m = step(t, 129, [], 127)
-                results = [[MEMCACHE_UNMATCHED_STATE], [0]] if recover else None
-                with (
-                    patch.object(
-                        w.m_store,
-                        "batch_add_lease",
-                        return_value=[MEMCACHE_UNMATCHED_STATE],
-                        side_effect=results,
-                    ) as lease,
-                    patch.object(time, "sleep") as sleep,
-                ):
-                    w._data_plane._prepare_load_gvas([m])
-                expected_retries = 1 if recover else 10
-                self.assertEqual(lease.call_count, 1 + expected_retries)
-                self.assertEqual(sleep.call_count, expected_retries)
-                self.assertTrue(all(call.args == (0.001,) for call in sleep.call_args_list))
-                self.assertEqual(w._invalid_block_ids, set() if recover else {1})
-                self.assertEqual(bool(m.load_keys), recover)
+    def test_unpublished_partial_lease_fails_without_retry(self):
+        w = worker()
+        t = RequestTracker("r", 0, allocated_block_ids_by_group=[[0, 1]])
+        save(w, step(t, 127, []))
+        reset(w)
+        m = step(t, 129, [], 127)
+        pending = SimpleNamespace(size=lambda: 4096, gva_list=lambda: [0])
+        with (
+            patch.object(w.m_store, "batch_add_lease", side_effect=[[-3101], [0]]) as lease,
+            patch.object(w.m_store, "batch_get_key_info", return_value=[pending]),
+        ):
+            w._data_plane._prepare_load_gvas([m])
+        lease.assert_called_once()
+        self.assertEqual(w._invalid_block_ids, {1})
+        self.assertFalse(m.load_keys)
 
     def test_other_data_planes_keep_their_save_range(self):
         w = worker()
