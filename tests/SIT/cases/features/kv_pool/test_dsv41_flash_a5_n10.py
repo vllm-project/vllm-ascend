@@ -48,6 +48,7 @@ MODEL = os.environ.get(
 DATA_PARALLEL_SIZE = 8
 TENSOR_PARALLEL_SIZE = 1
 NUM_SPECULATIVE_TOKENS = 5
+POOL_BLOCK_SIZE = 128
 POOL_LCM_BLOCK_SIZE = 16384
 POOL_PROMPT_TOKENS = POOL_LCM_BLOCK_SIZE + 4
 # Two lcm blocks plus a 2/9 tail -> 32,768 / 36,408 = 90% shared prefix.
@@ -162,7 +163,7 @@ def test_dsv41_flash_a5_mooncake_perf() -> None:
     def hit(runner: Any) -> dict[str, Any]:
         summary = run_pool_hit_sequence(
             runner,
-            block_size=128,
+            block_size=POOL_BLOCK_SIZE,
             prompt_tokens=POOL_PROMPT_TOKENS,
             prompt_ids=prompt_ids,
             replicas=DATA_PARALLEL_SIZE,
@@ -186,6 +187,8 @@ def test_dsv41_flash_a5_mooncake_perf() -> None:
         pool_first=True,
         perf_prompt_tokens=POOL_PERF_PROMPT_TOKENS,
         perf_shared_tokens=POOL_PERF_SHARED_TOKENS,
-        perf_seed_block_tokens=POOL_LCM_BLOCK_SIZE,
+        # The seed ends one engine page after the shared prefix so the last
+        # reusable block sits exactly at the shared boundary.
+        perf_seed_block_tokens=POOL_BLOCK_SIZE,
         perf_assert_equal_hits=True,
     )

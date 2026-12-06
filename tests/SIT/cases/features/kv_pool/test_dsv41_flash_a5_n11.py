@@ -51,6 +51,7 @@ SSD_PRESSURE_PROMPTS = int(os.environ.get("A5_OFFLOAD_PRESSURE_PROMPTS", "0"))
 DATA_PARALLEL_SIZE = 8
 TENSOR_PARALLEL_SIZE = 1
 NUM_SPECULATIVE_TOKENS = 5
+POOL_BLOCK_SIZE = 128
 POOL_LCM_BLOCK_SIZE = 16384
 POOL_PROMPT_TOKENS = POOL_LCM_BLOCK_SIZE + 4
 POOL_PERF_PROMPT_TOKENS = 2 * POOL_LCM_BLOCK_SIZE + 2 * POOL_LCM_BLOCK_SIZE // 9
@@ -184,7 +185,7 @@ def test_dsv41_flash_a5_mooncake_offload() -> None:
     def hit(runner: Any) -> dict[str, Any]:
         summary = run_pool_hit_sequence(
             runner,
-            block_size=128,
+            block_size=POOL_BLOCK_SIZE,
             prompt_tokens=POOL_PROMPT_TOKENS,
             prompt_ids=prompt_ids,
             replicas=DATA_PARALLEL_SIZE,
@@ -226,7 +227,9 @@ def test_dsv41_flash_a5_mooncake_offload() -> None:
         pool_first=True,
         perf_prompt_tokens=POOL_PERF_PROMPT_TOKENS,
         perf_shared_tokens=POOL_PERF_SHARED_TOKENS,
-        perf_seed_block_tokens=POOL_LCM_BLOCK_SIZE,
+        # The seed ends one engine page after the shared prefix so the last
+        # reusable block sits exactly at the shared boundary.
+        perf_seed_block_tokens=POOL_BLOCK_SIZE,
         perf_assert_equal_hits=True,
         # N10 owns the throughput gate; N11 keeps perf sampling for context
         # but does not fail on the ratio.
