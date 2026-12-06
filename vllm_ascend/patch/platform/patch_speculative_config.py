@@ -12,11 +12,6 @@ from vllm_ascend.utils import is_deepseek_v41
 _orig_post_init = SpeculativeConfig.__post_init__
 _orig_hf_config_override = SpeculativeConfig.hf_config_override
 
-# Standalone MiniMax DSpark draft architecture. The adapter, its checkpoint
-# contract and ``draft_hf_override`` live in
-# ``vllm_ascend.models.minimax_m3.minimax_m3_dspark``.
-_MINIMAX_DRAFT_ARCHITECTURE = "DSparkMiniMaxDraftModel"
-
 
 # Transformers 5.14 inherited a hidden_size % num_heads check from Llama in
 # DeepseekV2Config. K3 MLA has independent projection/head dimensions (e.g.
@@ -86,12 +81,6 @@ def _normalize_kimi_dflash_rope(hf_config: PretrainedConfig) -> None:
     setattr(hf_config, rope_field, {**rope_params, "attention_factor": legacy_attention_factor})
 
 
-def _is_minimax_dspark_draft_config(hf_config: PretrainedConfig) -> bool:
-    return hf_config.model_type in ("minimax_m3_vl", "minimax_m3_text") and _MINIMAX_DRAFT_ARCHITECTURE in (
-        getattr(hf_config, "architectures", None) or ()
-    )
-
-
 def _normalize_legacy_qwen3_dspark_config(
     hf_config: PretrainedConfig,
     transformers_mtp_overrides: dict[str, Any] | None = None,
@@ -102,16 +91,6 @@ def _normalize_legacy_qwen3_dspark_config(
         return _orig_hf_config_override(  # type: ignore[call-arg]
             hf_config, transformers_mtp_overrides
         )
-    if _is_minimax_dspark_draft_config(hf_config):
-        # The MiniMax-M3 DSpark draft loads from its own ``dspark/``
-        # subfolder checkpoint; normalize it here, before the generic
-        # override, which rewrites every minimax_m3_vl config into an MTP
-        # draft. The lazy import keeps this picklable callable light: riding
-        # on hf_overrides into spawned workers, it must not import the model
-        # package when this patch module itself is imported.
-        from vllm_ascend.models.minimax_m3.minimax_m3_dspark import draft_hf_override
-
-        return draft_hf_override(hf_config)
     # #63205 renames this legacy architecture before returning to our hook.
     legacy_qwen3_dspark = hf_config.model_type == "qwen3" and "DSparkDraftModel" in (hf_config.architectures or ())
     hf_config = _orig_hf_config_override(hf_config)
@@ -233,7 +212,7 @@ def _normalize_glm_mla_dspark(self):
     config = getattr(draft, "hf_config", None)
     if draft is None or not isinstance(config, SpeculatorsConfig):
         return
-    source, _ = SpeculatorsConfig.get_config_dict(draft.model)
+    source, _ = SpeculatorsConfig.get_config_dict(draft.model, revision=getattr(draft, "revision", None))
     if "Glm5DSparkForCausalLM" not in (source.get("architectures") or ()):
         return
     mla_fields = ("q_lora_rank", "kv_lora_rank", "qk_nope_head_dim", "qk_rope_head_dim", "v_head_dim")

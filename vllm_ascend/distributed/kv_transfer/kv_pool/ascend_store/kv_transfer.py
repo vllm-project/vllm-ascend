@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ctypes
+import logging
 import queue
 import threading
 import time
@@ -74,7 +75,6 @@ class KVTransferThread(threading.Thread):
         token_database: ChunkedTokenDatabase,
         block_size: int | list[int],
         tp_rank: int,
-        tp_size: int = 1,
         dcp_size: int = 1,
         ready_event: threading.Event | None = None,
         name: str = "KVTransferThread",
@@ -84,10 +84,8 @@ class KVTransferThread(threading.Thread):
         self.ready_event = ready_event or threading.Event()
         self.block_size = block_size
         self.tp_rank = tp_rank
-        self.tp_size = tp_size
         self.dcp_size = dcp_size
         self.token_database = token_database
-        self.num_addrs_per_block = len(token_database.group_block_len[0])
         self.done_task_lock = threading.Lock()
         # Serialize request submission with the transition to a fatal state.
         # Otherwise a producer can enqueue immediately after the failed
@@ -194,157 +192,54 @@ class KVTransferThread(threading.Thread):
         with self.done_task_lock:
             self.finished_requests.add(req_id)
 
-    @staticmethod
-    def _split_transfer_packets(
-        gvas: np.ndarray,
-        addrs: np.ndarray,
-        sizes: np.ndarray,
-        max_transfer_bytes: int,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        if max_transfer_bytes <= 0:
-            return gvas, addrs, sizes
-
-        split_counts: np.ndarray = (sizes + max_transfer_bytes - 1) // max_transfer_bytes
-        total_splits = int(split_counts.sum())
-        if total_splits == sizes.shape[0]:
-            return gvas, addrs, sizes
-
-        split_indices: np.ndarray = np.arange(int(split_counts.max()), dtype=np.int64)
-        split_mask = split_indices[:, None] < split_counts[None, :]
-        entry_indices = np.broadcast_to(
-            np.arange(sizes.shape[0], dtype=np.int64),
-            split_mask.shape,
-        )[split_mask]
-        transfer_offsets = np.broadcast_to(
-            split_indices[:, None] * max_transfer_bytes,
-            split_mask.shape,
-        )[split_mask]
-
-        split_gvas = gvas[entry_indices] + transfer_offsets
-        split_addrs = addrs[entry_indices] + transfer_offsets
-        split_sizes = np.minimum(
-            max_transfer_bytes,
-            sizes[entry_indices] - transfer_offsets,
-        )
-        return split_gvas, split_addrs, split_sizes
-
-    def _batch_copy_with_limits(
-        self,
-        gvas: np.ndarray,
-        addrs: np.ndarray,
-        sizes: np.ndarray,
-        direction: int,
-        max_transfer_blocks: int,
-        max_transfer_bytes: int,
-    ) -> int:
+    def _batch_copy(self, gvas: np.ndarray, addrs: np.ndarray, sizes: np.ndarray, direction: int) -> int:
         if len(gvas) == 0:
             return 0
 
         # direction: 0/SMEMB_COPY_L2G = save (write), 1/SMEMB_COPY_G2L = load (read)
         dir_name = "save(L2G)" if direction == 0 else "load(G2L)" if direction == 1 else f"dir{direction}"
-        logger.debug(
-            "[KVPOOL] batch_copy %s gvas=%d total_bytes=%d",
-            dir_name,
-            len(gvas),
-            int(sizes.sum()) if len(sizes) else 0,
-        )
-
-        max_transfer_addrs = 0
-        if max_transfer_blocks > 0:
-            max_transfer_addrs = max_transfer_blocks * self.num_addrs_per_block
-        if max_transfer_addrs <= 0:
-            max_transfer_addrs = len(gvas)
-
+        gva_list, size_list = gvas.tolist(), sizes.tolist()
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug("[KVPOOL] batch_copy %s gvas=%d total_bytes=%d", dir_name, len(gvas), sizes.sum())
+            logger.debug("[KVPOOL] batch_copy %s gvas=%s sizes=%s", dir_name, gva_list, size_list)
         assert self.m_store.store is not None
-        for start in range(0, len(gvas), max_transfer_addrs):
-            end = start + max_transfer_addrs
-            split_gvas, split_addrs, split_sizes = self._split_transfer_packets(
-                gvas[start:end],
-                addrs[start:end],
-                sizes[start:end],
-                max_transfer_bytes,
-            )
-            logger.debug(
-                "[KVPOOL] batch_copy %s split_gvas=%s split_sizes=%s",
-                dir_name,
-                split_gvas.tolist(),
-                split_sizes.tolist(),
-            )
-            res = self.m_store.store.batch_copy(
-                split_gvas.tolist(),
-                split_addrs.tolist(),
-                split_sizes.tolist(),
-                direction,
-            )
-            if res != 0:
-                logger.error("[KVPOOL] batch_copy %s FAILED res=%d", dir_name, res)
-                return res
-        return 0
+        res = self.m_store.store.batch_copy(gva_list, addrs.tolist(), size_list, direction)
+        if res != 0:
+            logger.error("[KVPOOL] batch_copy %s FAILED res=%d", dir_name, res)
+        return res
 
     @staticmethod
-    def _range_transfer_batches(
+    def _normalize_transfer_ranges(
         keys: list[str],
         all_buffers: list[list[int]],
         all_sizes: list[list[int]],
         all_offsets: list[list[int]],
-        max_transfer_blocks: int,
-        max_transfer_bytes: int,
-    ) -> list[tuple[list[str], list[list[int]], list[list[int]], list[list[int]]]]:
-        """Split backend range calls by key count and per-segment byte size."""
-        row_count = len(keys)
-        if not (len(all_buffers) == len(all_sizes) == len(all_offsets) == row_count):
+    ) -> tuple[list[list[int]], list[list[int]], list[list[int]]]:
+        """Validate range metadata and omit zero-sized segments."""
+        if not (len(all_buffers) == len(all_sizes) == len(all_offsets) == len(keys)):
             raise ValueError("Layerwise range metadata must contain one buffer/size/offset row per key")
-
-        # Default configuration (both limits unset) means one batch holding every
-        # key and no per-segment splitting, so every row passes through as-is
-        # unless it carries an empty or negative segment. Detect that case and
-        # hand back the caller's own lists: this runs once per key, per layer,
-        # per group, and rebuilding them element-wise was the receive thread's
-        # largest single block of exposed time.
-        if max_transfer_blocks <= 0 and max_transfer_bytes <= 0:
-            for buffers, sizes, offsets in zip(all_buffers, all_sizes, all_offsets, strict=True):
-                if not (len(buffers) == len(sizes) == len(offsets)):
-                    raise ValueError("Layerwise range rows must align buffers, sizes, and offsets")
-                if sizes and min(sizes) >= 0 and 0 not in sizes:
-                    continue
-                break
-            else:
-                return [(keys, all_buffers, all_sizes, all_offsets)]
+        has_zero_size = False
+        for buffers, sizes, offsets in zip(all_buffers, all_sizes, all_offsets, strict=True):
+            if not (len(buffers) == len(sizes) == len(offsets)):
+                raise ValueError("Layerwise range rows must align buffers, sizes, and offsets")
+            if sizes:
+                smallest = min(sizes)
+                if smallest < 0:
+                    raise ValueError(f"Layerwise range size must be non-negative, got {smallest}")
+                if smallest == 0:
+                    has_zero_size = True
+        if not has_zero_size:
+            return all_buffers, all_sizes, all_offsets
 
         normalized_buffers: list[list[int]] = []
         normalized_sizes: list[list[int]] = []
         normalized_offsets: list[list[int]] = []
         for buffers, sizes, offsets in zip(all_buffers, all_sizes, all_offsets, strict=True):
-            if not (len(buffers) == len(sizes) == len(offsets)):
-                raise ValueError("Layerwise range rows must align buffers, sizes, and offsets")
-            split_buffers: list[int] = []
-            split_sizes: list[int] = []
-            split_offsets: list[int] = []
-            for buffer, size, offset in zip(buffers, sizes, offsets, strict=True):
-                if size < 0:
-                    raise ValueError(f"Layerwise range size must be non-negative, got {size}")
-                if size == 0:
-                    continue
-                packet_size = max_transfer_bytes if max_transfer_bytes > 0 else size
-                for packet_offset in range(0, size, packet_size):
-                    split_buffers.append(buffer + packet_offset)
-                    split_sizes.append(min(packet_size, size - packet_offset))
-                    split_offsets.append(offset + packet_offset)
-            normalized_buffers.append(split_buffers)
-            normalized_sizes.append(split_sizes)
-            normalized_offsets.append(split_offsets)
-
-        rows_per_batch = max_transfer_blocks if max_transfer_blocks > 0 else max(1, row_count)
-        return [
-            (
-                keys[start:end],
-                normalized_buffers[start:end],
-                normalized_sizes[start:end],
-                normalized_offsets[start:end],
-            )
-            for start in range(0, row_count, rows_per_batch)
-            for end in [min(start + rows_per_batch, row_count)]
-        ]
+            nonempty = [index for index, size in enumerate(sizes) if size > 0]
+            normalized_buffers.append([buffers[index] for index in nonempty])
+            normalized_sizes.append([sizes[index] for index in nonempty])
+            normalized_offsets.append([offsets[index] for index in nonempty])
+        return normalized_buffers, normalized_sizes, normalized_offsets
 
     def _set_os_thread_name(self) -> None:
         try:
@@ -516,7 +411,6 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
         token_database: ChunkedTokenDatabase,
         block_size: int | list[int],
         tp_rank: int,
-        tp_size: int = 1,
         pcp_rank: int = 0,
         pcp_size: int = 1,
         dcp_size: int = 1,
@@ -534,7 +428,6 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
             token_database,
             block_size,
             tp_rank,
-            tp_size,
             dcp_size,
             ready_event,
             name="KVCacheSendingThread",
@@ -1179,7 +1072,6 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
         token_database: ChunkedTokenDatabase,
         block_size: int | list[int],
         tp_rank: int,
-        tp_size: int = 1,
         dcp_size: int = 1,
         ready_event: threading.Event | None = None,
         invalid_block_ids: set[int] | None = None,
@@ -1193,7 +1085,6 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
             token_database,
             block_size,
             tp_rank,
-            tp_size,
             dcp_size,
             ready_event,
             name="KVCacheStoreRecvingThread",

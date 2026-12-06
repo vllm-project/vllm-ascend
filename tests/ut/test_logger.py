@@ -13,6 +13,7 @@
 # This file is a part of the vllm-ascend project.
 
 import logging
+from pathlib import Path
 
 from tests.ut.base import TestBase
 
@@ -205,3 +206,59 @@ class TestLoggerModule(TestBase):
             self.assertGreaterEqual(len(files), 2)
             self.assertIn(base_filename, files)
             self.assertIn(rotated_filename, files)
+
+
+def test_configure_console_after_file_logging(tmp_path, monkeypatch, capsys):
+    from vllm_ascend import logger as logger_module
+
+    ascend_logger = logging.getLogger("vllm_ascend")
+    vllm_logger = logging.getLogger("vllm")
+    original_level = ascend_logger.level
+    monkeypatch.setattr(ascend_logger, "handlers", [])
+    monkeypatch.setattr(ascend_logger, "propagate", True)
+    monkeypatch.setattr(vllm_logger, "handlers", [logging.StreamHandler()])
+    monkeypatch.setattr(logger_module, "_file_logging_configured", False)
+    monkeypatch.setattr(logger_module, "_file_handler", None)
+    monkeypatch.setenv("VLLM_LOGGING_LEVEL", "INFO")
+
+    logger_module.configure_ascend_file_logging(str(tmp_path))
+    try:
+        logger_module.configure_ascend_logging()
+        logger_module.configure_ascend_logging()
+        ascend_logger.info("startup message reaches both sinks")
+
+        captured = capsys.readouterr()
+        assert (captured.out + captured.err).count("startup message reaches both sinks") == 1
+        log_file = next(tmp_path.glob("*.log"))
+        assert log_file.read_text(encoding="utf-8").count("startup message reaches both sinks") == 1
+        assert len(ascend_logger.handlers) == 2
+    finally:
+        for handler in ascend_logger.handlers:
+            handler.close()
+        ascend_logger.setLevel(original_level)
+
+
+def test_rotating_handler_keeps_current_file_on_open_failure(tmp_path):
+    from vllm_ascend.logger import RotatingAscendFileHandler
+
+    handler = RotatingAscendFileHandler(str(tmp_path), max_bytes=1)
+    base_file = Path(handler.baseFilename)
+    next_file = base_file.with_name(f"{base_file.stem}_002.log")
+
+    def emit(message):
+        handler.handle(logging.LogRecord("test_rotate", logging.INFO, __file__, 1, message, (), None))
+
+    try:
+        emit("before rotation")
+        next_file.mkdir()
+        emit("while rotation is blocked")
+
+        assert base_file.read_text(encoding="utf-8").splitlines() == [
+            "before rotation",
+            "while rotation is blocked",
+        ]
+        next_file.rmdir()
+        emit("after rotation recovers")
+        assert next_file.read_text(encoding="utf-8").splitlines() == ["after rotation recovers"]
+    finally:
+        handler.close()

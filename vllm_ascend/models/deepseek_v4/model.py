@@ -34,6 +34,7 @@ import typing
 from collections.abc import Callable, Iterable
 from itertools import islice
 
+import regex as re
 import torch
 import vllm.envs as envs
 from torch import nn
@@ -77,6 +78,7 @@ from vllm.model_executor.models.interfaces import (
 )
 from vllm.model_executor.models.utils import (
     PPMissingLayer,
+    WeightsMapper,
     is_pp_missing_parameter,
     make_layers,
     maybe_prefix,
@@ -106,6 +108,8 @@ from vllm_ascend.utils import (
     dsv4_skips_indexer_topk,
     extract_dsv4_layer_index,
     get_dsv4_compress_ratio,
+    speculator_uses_target_hidden_states,
+    vllm_version_is,
 )
 from vllm_ascend.worker.v2.pp_transport import (
     PPTransportDataType,
@@ -115,6 +119,9 @@ from vllm_ascend.worker.v2.pp_transport import (
 from vllm_ascend.worker.v2.pp_transport import (
     make_empty_intermediate_tensors as make_pp_empty_intermediate_tensors,
 )
+
+if not vllm_version_is("0.34.0"):
+    from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 
 sequence_parallel_chunk = sp_shard
 
@@ -134,6 +141,12 @@ class AscendDeepseekV4SWACache(VllmDeepseekV4SWACache):
         self.dtype = dtype
 
         self.block_size = DSV4_BLOCK_SIZES[cache_config.block_size][0][1]
+
+    if not vllm_version_is("0.34.0"):
+
+        def get_kv_cache_config(self, vllm_config: VllmConfig):
+            spec = self.get_kv_cache_spec(vllm_config)
+            return SlidingWindowManager.layer_config(spec, sliding_window=spec.sliding_window)
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
         # FP8 SWA cache row: quantMode=1 layout = 608 B/token (rope 128 +
@@ -904,7 +917,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         if (
             get_pp_group().is_last_rank
             and spec_config is not None
-            and (spec_config.use_eagle() or spec_config.uses_draft_model())
+            and (
+                speculator_uses_target_hidden_states(spec_config)
+                or (vllm_version_is("0.34.0") and spec_config.uses_draft_model())
+            )
         ):
             # Bind the buffer before compilation: lazy allocation in forward
             # can leave FULL graph replay writing a different tensor from the
@@ -1066,6 +1082,26 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
     }
     model_cls = DeepseekV4Model
 
+    hf_to_vllm_mapper = WeightsMapper(
+        orig_to_new_regex={re.compile(r"^(?!model)"): "model."},
+        orig_to_new_substr={
+            ".w1.": ".gate_proj.",
+            ".w2.": ".down_proj.",
+            ".w3.": ".up_proj.",
+            ".attn.": ".self_attn.",
+            ".ffn.": ".mlp.",
+            ".ffn_norm.": ".post_attention_layernorm.",
+            ".attn_norm.": ".input_layernorm.",
+        },
+        orig_to_new_prefix={
+            # Nested DSpark embeddings must not be mistaken for the model's embedding.
+            "model.embed.": "model.embed_tokens.",
+            "model.head.": "lm_head.",
+            "model.lm_head.": "lm_head.",
+        },
+        orig_to_new_suffix={".scale": ".weight_scale"},
+    )
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
         config = vllm_config.model_config.hf_config
@@ -1193,33 +1229,10 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
             if spec_layer is not None:
                 continue  # skip spec decode layers for main model
 
-            # TODO:
-            if not name.startswith("model"):
-                name = f"model.{name}"
-
-            if ".w1." in name:
-                name = name.replace(".w1.", ".gate_proj.")
-            if ".w2." in name:
-                name = name.replace(".w2.", ".down_proj.")
-            if ".w3." in name:
-                name = name.replace(".w3.", ".up_proj.")
-
-            if "model.head." in name and "model.lm_head." not in name:
-                name = name.replace("model.head.", "lm_head.")
-            if "model.lm_head." in name:
-                name = name.replace("model.lm_head.", "lm_head.")
-            if "embed." in name and "embed_token." not in name:
-                name = name.replace("embed.", "embed_tokens.")
-            if "attn" in name and "self_attn" not in name:
-                name = name.replace(".attn.", ".self_attn.")
-            if ".ffn." in name:
-                name = name.replace(".ffn.", ".mlp.")
-            if ".ffn_norm." in name:
-                name = name.replace(".ffn_norm.", ".post_attention_layernorm.")
-            if ".attn_norm." in name:
-                name = name.replace(".attn_norm.", ".input_layernorm.")
-            if name.endswith(".scale"):
-                name = name.replace(".scale", ".weight_scale")
+            mapped_name = self.hf_to_vllm_mapper._map_name(name)
+            if mapped_name is None:
+                continue  # mapper-declared drop (none today; parity with AutoWeightsLoader)
+            name = mapped_name
 
             if "rotary_emb.inv_freq" in name:
                 continue

@@ -43,6 +43,7 @@ from vllm_ascend.attention.dsa_v1 import (
     build_compressor_metadata_out,
     build_dspark_swa_indices,
     build_vision_bidirectional_swa_indices,
+    get_dspark_num_query_per_req,
 )
 from vllm_ascend.attention.mixed_quant_sparse_flash_mla import (
     mixed_quant_sparse_flash_mla_metadata_fp8,
@@ -128,6 +129,37 @@ def test_build_vision_bidirectional_swa_indices_rejects_oversized_span():
             mm_prefix_ranges={0: [(0, 3)]},
             num_tokens=4,
         )
+
+
+@pytest.mark.parametrize(("anchor_first", "width"), [(True, 128), (False, 256)])
+@pytest.mark.parametrize("logical", [False, True])
+def test_dspark_swa_keeps_last_query_at_alignment_boundary(anchor_first, width, logical):
+    spec = SimpleNamespace(
+        method="dspark",
+        num_speculative_tokens=4,
+        draft_model_config=SimpleNamespace(hf_config=SimpleNamespace(sample_from_anchor=anchor_first)),
+    )
+    queries = get_dspark_num_query_per_req(spec)
+    block_size = 16
+    # Non-identity physical mapping distinguishes slots from logical positions.
+    table = torch.arange(1, 18, dtype=torch.int32).unsqueeze(0)
+    indices, lengths = build_dspark_swa_indices(
+        table,
+        4,
+        124,
+        block_size,
+        torch.tensor([0, queries]),
+        torch.tensor([248 + queries]),
+        queries,
+        use_logical_indices=logical,
+        num_query_per_req=queries,
+    )
+    positions = torch.arange(124, 248 + queries, dtype=torch.int32)
+    expected = positions if logical else positions + block_size
+    assert indices.shape == (queries, 1, width)
+    assert lengths.tolist() == [len(expected)] * queries
+    torch.testing.assert_close(indices[:, 0, : len(expected)], expected.expand(queries, -1))
+    assert torch.all(indices[:, 0, len(expected) :] == -1)
 
 
 @pytest.mark.parametrize("output_arg", ["buffer", "indices_output"])
@@ -1761,13 +1793,17 @@ def test_multistream_prolog_scatters_flat_swa_kv_on_aux_stream():
             aux_depth["n"] -= 1
             return False
 
-    def fake_switch(_stream, enabled=True):
+    def fake_switch(stream, enabled=True):
         assert enabled
+        stream.wait_event.assert_called_once_with(main_stream.record_event.return_value)
+        stream.wait_event.reset_mock()
         return _StreamSwitch()
 
     def fake_scatter(*_args, **_kwargs):
         scatter_inside_aux.append(aux_depth["n"] > 0)
 
+    # Use a separate KV quantizer so the first fork is exercised too.
+    impl.cv_wkv = MagicMock(_quant_method=None)
     impl.cv_wq_a.quantize = MagicMock(return_value=(hidden_states, None))
     impl.cv_wq_a.matmul = MagicMock(return_value=hidden_states)
     impl.cv_wkv.quantize = MagicMock(return_value=(hidden_states, None))
@@ -1777,11 +1813,12 @@ def test_multistream_prolog_scatters_flat_swa_kv_on_aux_stream():
     impl.cv_wq_b.matmul = MagicMock(return_value=q_out)
     plan = _mock_dsa_kv_plan()
     plan.dsa_kv_compress_scatter.side_effect = fake_scatter
-    stream = MagicMock()
+    main_stream = MagicMock()
+    aux_stream = MagicMock()
 
     with (
-        patch("vllm_ascend.attention.dsa_v1.torch.npu.current_stream", return_value=stream),
-        patch("vllm_ascend.attention.dsa_v1.dsv4_dsa_overlap_stream", return_value=stream),
+        patch.object(torch.npu, "current_stream", side_effect=lambda: aux_stream if aux_depth["n"] else main_stream),
+        patch("vllm_ascend.attention.dsa_v1.dsv4_dsa_overlap_stream", return_value=aux_stream),
         patch("vllm_ascend.attention.dsa_v1.npu_stream_switch", side_effect=fake_switch),
         patch("vllm_ascend.attention.dsa_v1.get_dsa_attn_kv_plan", return_value=plan),
         patch.object(torch.ops._C_ascend, "inplace_partial_rotary_mul", create=True),
@@ -1789,9 +1826,10 @@ def test_multistream_prolog_scatters_flat_swa_kv_on_aux_stream():
     ):
         impl._mla_prolog_multistream(hidden_states, cos, sin, swa_kv_cache, slot_mapping)
 
+    impl.cv_wkv.quantize.assert_called_once_with(hidden_states)
     assert scatter_inside_aux == [True]
     plan.dsa_kv_compress_scatter.assert_called_once()
-    stream.wait_stream.assert_called()
+    main_stream.wait_stream.assert_called_once_with(aux_stream)
 
 
 def test_indexer_overlap_keeps_aux_stream_for_flat_bf16_slots():

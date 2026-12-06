@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.draft_host_mirror import (
         HiSparseDraftHostMirrorSaveHook,
     )
+    from vllm_ascend.hisparse.connector import HiSparseConnector
 
 
 class AscendMultiConnector(MultiConnector, SupportsHMA):
@@ -38,18 +39,24 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
         cls, vllm_config: "VllmConfig"
     ) -> list[tuple[type["KVConnectorBaseType"], "VllmConfig"]]:
         from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakeConnectorV2
+        from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.connector import MooncakeSFACompatibleConnector
 
         transfer = vllm_config.kv_transfer_config
         assert transfer is not None
+        # Reject unsupported SFA wrapping before expanding child configurations.
+        if any(transfer.has_connector(name) for name in ("MooncakeConnectorV2", "MooncakePullConnector")):
+            MooncakeSFACompatibleConnector._uses_sparse_offload(vllm_config)
         has_hisparse = transfer.has_connector("HiSparseConnector")
         children = super()._get_connector_classes_and_configs(vllm_config)
         for index, (connector_cls, config) in enumerate(children):
-            if connector_cls is MooncakeConnectorV2:
+            if connector_cls in (MooncakeConnectorV2, MooncakeSFACompatibleConnector):
                 assert config.kv_transfer_config is not None
                 child_transfer = config.kv_transfer_config
-                use_hisparse = (
-                    has_hisparse and child_transfer.kv_connector_extra_config.get("transfer_backend") == "memfabric"
-                )
+                # An explicit Pull entry must retain ordinary Pull selection.
+                if child_transfer.kv_connector == "MooncakePullConnector":
+                    continue
+                extra_config = child_transfer.kv_connector_extra_config or {}
+                use_hisparse = has_hisparse and extra_config.get("transfer_backend") == "memfabric"
                 children[index] = (
                     MooncakeConnectorV2._get_connector_cls(child_transfer, use_hisparse=use_hisparse),
                     config,
@@ -112,8 +119,6 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
                 raise ValueError(
                     "HiSparse pooling requires exactly one HiSparseConnector and one AscendStoreConnector."
                 )
-            if vllm_config.parallel_config.prefill_context_parallel_size != 1:
-                raise ValueError("HiSparse with AscendStore requires prefill_context_parallel_size=1.")
             nnodes = vllm_config.parallel_config.nnodes
             if role == KVConnectorRole.WORKER and nnodes == 1:
                 from vllm.distributed.parallel_state import get_node_count
@@ -174,6 +179,20 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
         self.requires_mamba_state_copy_after_load = any(
             getattr(connector, "requires_mamba_state_copy_after_load", False) for connector in self._connectors
         )
+
+    def get_hisparse_child(self) -> "HiSparseConnector":
+        """Return the HiSparse child of the exact pair while the parent owns its lifecycle."""
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import (
+            AscendStoreConnector,
+        )
+        from vllm_ascend.hisparse.connector import HiSparseConnector
+
+        if self._hisparse_store_shutdown_order is not None:
+            store_index, source_index = self._hisparse_store_shutdown_order
+            source, store = self._connectors[source_index], self._connectors[store_index]
+            if type(source) is HiSparseConnector and type(store) is AscendStoreConnector:
+                return source
+        raise ValueError("HiSparse PCP requires the exact HiSparseConnector and AscendStoreConnector pair.")
 
     def _configure_draft_host_mirror_save_hook(self) -> None:
         from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import HiSparseConnector
@@ -335,15 +354,24 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
 
     def update_state_after_alloc(self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int):
         chosen_connector = self._requests_to_connector.get(request.request_id, -1)
-        empty_blocks = blocks.new_empty()
         for i, connector in enumerate(self._connectors):
-            needs_full_blocks = i == chosen_connector or bool(
+            # Every child connector observes the request's real blocks, which is
+            # the upstream MultiConnector contract (vllm-project/vllm#46865).
+            # The offloading scheduler needs them to notice the block IDs that
+            # another connector allocated and to flush the store jobs that
+            # still reference those blocks (vllm-project/vllm#47046).
+            #
+            # `requires_full_blocks_on_update_after_alloc` keeps its name, but
+            # only the external token count is Ascend-specific now: the
+            # producers that must observe the request's external tokens even
+            # when a sibling connector serves the request still need them.
+            needs_external_tokens = i == chosen_connector or bool(
                 getattr(connector, "requires_full_blocks_on_update_after_alloc", False)
             )
             connector.update_state_after_alloc(
                 request,
-                blocks if needs_full_blocks else empty_blocks,
-                num_external_tokens if needs_full_blocks else 0,
+                blocks,
+                num_external_tokens if needs_external_tokens else 0,
             )
 
     def get_num_new_matched_tokens(
