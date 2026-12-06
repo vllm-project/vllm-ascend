@@ -744,7 +744,10 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
         keys = [keys[index] for index in missing_indices]
         adds = [boundary_values[key][0] for key in keys]
         sizes = [boundary_values[key][1] for key in keys]
-        result = self.m_store.put(keys, adds, sizes)
+        # Boundary keys belong to the same conversation as normal saves,
+        # so keep session affinity for their placement as well.
+        session_ids = [req_meta.affinity_session_id] * len(keys)
+        result = self.m_store.put(keys, adds, sizes, session_ids)
         if isinstance(result, list):
             if len(result) != len(keys) or not all(result):
                 return False
@@ -1029,19 +1032,27 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
                 return False
             if current_event is not None:
                 current_event.synchronize()
+            if current_event is not None:
+                current_event.synchronize()
                 # This request's readiness event covers all subsequent group PUTs.
                 current_event = None
+            # Session-affinity placement: all keys in this batch belong to the
+            # same request/conversation. Prefer the vLLM session id so different
+            # turns of one conversation co-locate; fall back to req_id for
+            # legacy callers that do not provide a session.
+            affinity_id = req_meta.affinity_session_id
+            session_ids = [affinity_id] * len(keys)
             put_result: bool | list[bool] | None
             if self.host_memory_group_ids:
                 memory_location = (
                     MemoryLocation.HOST if group_id in self.host_memory_group_ids else MemoryLocation.DEVICE
                 )
-                put_result = self.m_store.put(keys, addrs, sizes, memory_location=memory_location)
+                put_result = self.m_store.put(keys, addrs, sizes, session_ids, memory_location=memory_location)
                 if put_result is None:
                     logger.error("KV store returned no bulk PUT status for request %s", req_id)
                     return False
             else:
-                put_result = self.m_store.put(keys, addrs, sizes)
+                put_result = self.m_store.put(keys, addrs, sizes, session_ids)
             if isinstance(put_result, list):
                 if len(put_result) != len(keys):
                     logger.error("KV store backend returned %s results for %s keys", len(put_result), len(keys))

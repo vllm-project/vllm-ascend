@@ -208,13 +208,14 @@ class BaseKVPoolScheduler(ABC):
     def _use_hybrid(self, vllm_config: VllmConfig, kv_cache_groups: list[Any] | None) -> bool:
         return uses_hybrid_kv_cache(vllm_config.scheduler_config, kv_cache_groups)
 
-    def _get_or_create_request_tracker(self, req_id: str) -> RequestTracker:
+    def _get_or_create_request_tracker(self, req_id: str, session_id: str | None = None) -> RequestTracker:
         tracker = self._request_trackers.get(req_id)
         if tracker is None:
             tracker = RequestTracker(
                 req_id=req_id,
                 token_len=0,
                 allocated_block_ids=[],
+                session_id=session_id,
             )
             self._request_trackers[req_id] = tracker
         return tracker
@@ -508,6 +509,9 @@ class BaseKVPoolScheduler(ABC):
         prefill_tokens = _new_req_prefill_tokens(request)
         request_tracker = RequestTracker(
             req_id=request.req_id,
+            # `scheduled_new_reqs` carries NewRequestData, not the original
+            # vLLM Request. Use the retained request, which owns session_id.
+            session_id=request_real.session_id,
             token_len=num_tokens_to_compute,
             allocated_block_ids_by_group=block_ids_by_group,
             num_saved_tokens=0,
@@ -550,6 +554,7 @@ class BaseKVPoolScheduler(ABC):
         previous_tracker = self._request_trackers.get(req_id)
         request_tracker = RequestTracker(
             req_id=req_id,
+            session_id=request_real.session_id,
             token_len=num_tokens_to_compute,
             allocated_block_ids_by_group=new_block_ids_by_group,
             num_saved_tokens=0,
@@ -647,6 +652,7 @@ class BaseKVPoolScheduler(ABC):
         previous_tracker = self._request_trackers.get(request_id)
         request_tracker = RequestTracker(
             req_id=request_id,
+            session_id=request.session_id,
             token_len=num_tokens_to_compute,
             allocated_block_ids_by_group=block_ids,
             num_saved_tokens=0,
@@ -810,6 +816,9 @@ class BaseKVPoolScheduler(ABC):
             if req_meta is None:
                 req_meta = ReqMeta(
                     req_id=req_id,
+                    # Boundary-only jobs still belong to one conversation, so
+                    # keep the original request's session for placement.
+                    session_id=request[0].session_id,
                     token_len_chunk=0,
                     can_save=True,
                     block_hashes=list(request[0].block_hashes),
@@ -1057,6 +1066,7 @@ class KVPoolScheduler(BaseKVPoolScheduler):
             mamba_puts.append(BoundaryPut(group_id, block_id, boundary))
         req_meta = ReqMeta(
             req_id=request.request_id,
+            session_id=request.session_id,
             token_len_chunk=0,
             can_save=True,
             block_ids_by_group=[list(group) for group in block_ids],
