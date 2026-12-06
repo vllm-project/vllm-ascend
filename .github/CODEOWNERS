@@ -104,6 +104,7 @@
 
 # device / device_allocator
 /vllm_ascend/device @zzzzwwjj @Tflowers-0129
+/vllm_ascend/device/device_op.py @QwertyJack
 /vllm_ascend/device_allocator @weijinqian0 @Ronald1995
 
 # distributed
@@ -187,6 +188,7 @@
 
 # Patch
 /vllm_ascend/patch @wxsIcey
+/vllm_ascend/patch/platform @QwertyJack
 /vllm_ascend/patch/platform/patch_replayssm_config.py @drslark @chenxi-hh @ShyRa1n @Biuapha
 /vllm_ascend/patch/worker/patch_kda_recoverssm.py @drslark @chenxi-hh @ShyRa1n @Biuapha
 /vllm_ascend/patch/platform/patch_eplb.py @freyfwt
@@ -226,6 +228,12 @@
 # /vllm_ascend/models/common/
 # /vllm_ascend/models/layer/
 # /vllm_ascend/models/qwen4_exp/
+/vllm_ascend/models/qwen4_exp/model.py @QwertyJack
+/vllm_ascend/models/qwen4_exp/model_state.py @QwertyJack
+/vllm_ascend/models/qwen4_exp/ple.py @QwertyJack
+/vllm_ascend/models/qwen4_exp/ple_embedding.py @QwertyJack
+/vllm_ascend/models/qwen4_exp/ple_quant.py @QwertyJack
+/vllm_ascend/ops/triton/qwen4_exp/ple_lookup.py @QwertyJack
 /vllm_ascend/models/qwen4_exp/mtp.py @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
 /vllm_ascend/models/minimax_m3 @realliujiaxu @CXY-Katrina
 /vllm_ascend/models/minimax_m3/minimax_m3_dspark.py @realliujiaxu @CXY-Katrina @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
@@ -233,6 +241,7 @@
 /vllm_ascend/models/deepseek_v4/dspark.py @lcfenglinwan @GDzhu01 @linfeng-yuan @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
 /vllm_ascend/models/deepseek_v4/mtp.py @lcfenglinwan @GDzhu01 @linfeng-yuan @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
 /vllm_ascend/models/deepseek_v41 @lcfenglinwan @GDzhu01 @linfeng-yuan
+/vllm_ascend/models/deepseek_v41/engram @QwertyJack
 /vllm_ascend/models/deepseek_v41/dspark.py @lcfenglinwan @GDzhu01 @linfeng-yuan @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
 /vllm_ascend/models/deepseek_mtp.py @lcfenglinwan @GDzhu01 @linfeng-yuan @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
 /vllm_ascend/models/glm5next @lijiahang226
