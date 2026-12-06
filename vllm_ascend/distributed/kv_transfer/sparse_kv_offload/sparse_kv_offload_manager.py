@@ -33,9 +33,10 @@ from vllm_ascend.core.kv_cache_compat import (
     UniformTypeKVCacheSpecs,
     get_group_layout,
 )
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.copy_sfa_topk_slots import copy_sfa_pool_capacity
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.request_identity import RequestIdentityRegistry
-from vllm_ascend.utils import AscendDeviceType, enable_custom_op, get_ascend_device_type
+from vllm_ascend.utils import enable_custom_op
 
 # Main BF16 cache:
 # [k_cache, v_cache, k_cache_cpu, v_cache_cpu, topk_buffer_k, topk_buffer_v].
@@ -109,7 +110,7 @@ def _sparse_kv_ops():
     if missing_ops:
         raise RuntimeError(
             "Sparse KV offload requires _C_ascend sparse KV ops, "
-            f"missing={missing_ops}. Rebuild vllm_ascend_C with Atlas A3 support."
+            f"missing={missing_ops}. Rebuild vllm_ascend_C with sparse KV offload support for Atlas A3/A5."
         )
     _SPARSE_KV_OFFLOAD_OPS = torch.ops._C_ascend
     return _SPARSE_KV_OFFLOAD_OPS
@@ -2180,8 +2181,8 @@ def init_sparse_kv_offload_manager(
 ):
     global _SPARSE_KV_OFFLOAD_MANAGER
     if _SPARSE_KV_OFFLOAD_MANAGER is None:
-        if get_ascend_device_type() != AscendDeviceType.A3:
-            raise RuntimeError("Sparse KV offload is only support on A3")
+        if not get_current_hardware_profile().supports(HardwareCapability.SPARSE_KV_OFFLOAD):
+            raise RuntimeError("Sparse KV offload is only supported on Atlas A3/A5")
         _SPARSE_KV_OFFLOAD_MANAGER = SparseKVOffloadManager(
             vllm_config,
             kv_cache_config,

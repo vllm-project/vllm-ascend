@@ -15,10 +15,10 @@ ModelRunner V2. The integration has been validated with vLLM v0.34.0.
 
 | Category | Requirement |
 | --- | --- |
-| Hardware | Atlas A3. **950 DT&950PR products are not supported**; enabling sparse KV offload on these products fails at startup. |
+| Hardware | Atlas A3 and A5 (950 DT/950PR). A5 requires matching LIM and Copy-SFA operators and a MemFabric runtime supporting shared Host KV and sparse copies. A5 hardware validation is pending. |
 | Deployment | PD disaggregation; enable sparse KV offload only on D. Use a direct `MooncakeConnectorV2` on both nodes. |
 | Model | Sparse-attention models with `index_topk`; compressed-cache models with `compress_ratios` are not supported. Validated model: GLM-5.2 W4A8. |
-| KV format | BF16 main KV; packed main KV formats such as C8, TQ4 and HIF8 are not supported. Device-resident INT8 indexer KV is supported separately. |
+| KV format | BF16 main KV; main KV quantization (C8, TQ4 and HIF8) is not supported. A5 requires a BF16 indexer cache. A3 also supports device-resident INT8 indexer KV. |
 | Parallelism | Decode supports TP and DP. Context parallelism and pipeline parallelism are not supported for sparse offload. |
 | Transport | Pull mode only: keep `use_layerwise=false`. `MooncakePullConnector`, `MooncakeLayerwiseConnector` and wrapping this feature in `MultiConnector` are not supported. |
 | Attention | Use LIM + Copy-SFA with `use_fused_overlap=false`. DSpark and `PreemptOffloadConnector` cannot be combined with this feature. |
@@ -33,6 +33,13 @@ ModelRunner V2. The integration has been validated with vLLM v0.34.0.
 - Use matching model weights, tokenizer and compatible KV layouts on P and D.
   Keep the model, quantization and parallelism options from the model's deployment guide.
 - Reserve the connector control ports and D's Host memory before starting services.
+
+For A5, use a build that includes the sparse KV offload host helpers and the
+matching A5 LIM and Copy-SFA operators. Keep main KV in BF16 on both nodes and
+pass `--attention-config '{"indexer_kv_dtype":"bf16"}'` on P and D. Do not
+inherit FP8/HIF8 KV settings from an A5 model recipe. Weight quantization is
+independent of these cache settings. This initial A5 integration supports
+`use_fused_overlap=false`; quantized indexer caches are rejected at startup.
 
 ### Usage Example
 

@@ -1,0 +1,11 @@
+pr: 24569
+entries:
+  - category: hardware
+    text: >-
+      Added initial Atlas A5 sparse Decode KV offload integration for BF16 main
+      and indexer caches, requiring matching A5 LIM and Copy-SFA operators and
+      a MemFabric runtime supporting shared Host KV and sparse copies.
+      Enable sparse_kv_offload_config.enabled on Decode, set
+      attention_config.indexer_kv_dtype='bf16' on both Prefill and Decode, and
+      keep sparse_kv_offload_config.use_fused_overlap=false.
+    hardware: [A5]
