@@ -1074,6 +1074,7 @@ def test_bf16_decode_reuses_selection_and_refreshes_on_leader(monkeypatch):
 
     run()
     runtime.is_group_leader = False
+    physical = physical.view_as(physical)
     run()
     assert packed[-1] is packed[0]
     assert packed[0][0, :4].tolist() == [11, 11, 23, -1]

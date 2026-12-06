@@ -580,21 +580,13 @@ class AscendHiSparseImpl(AscendSFAImpl):
         if context.cudagraph_runtime_mode != CUDAGraphMode.NONE:
             return None
 
-        key = (
-            id(group),
-            physical_topk.data_ptr(),
-            physical_topk.shape,
-            physical_topk.stride(),
-            query_rows,
-            torch.npu.current_stream().npu_stream,
-        )
-        selection = getattr(context, "_ascend_hisparse_bf16_decode_selection", None)
+        key = (id(group), query_rows, torch.npu.current_stream().npu_stream)
+        cached = getattr(context, "_ascend_hisparse_bf16_decode_selection", None)
         # swap_in refreshes the shared physical rows in place at each leader.
-        if runtime.is_group_leader or selection is None or selection[0] != key:
-            # Keep the source storage alive while its address is in the key.
-            selection = (key, physical_topk, {})
-            context._ascend_hisparse_bf16_decode_selection = selection
-        return selection[2]
+        if runtime.is_group_leader or cached is None or cached[0] != key or not physical_topk.is_set_to(cached[1]):
+            cached = (key, physical_topk, {})
+            context._ascend_hisparse_bf16_decode_selection = cached
+        return cached[2]
 
     def _attention_physical(
         self,
