@@ -838,10 +838,23 @@ def _allocate_int8_cache_tensor(
     alignment: int,
     device: torch.device,
 ) -> torch.Tensor:
-    """Allocate an int8 raw cache tensor.
+    """Allocate an int8 raw cache tensor whose *storage* is aligned.
 
-    When KV transfer is enabled, the returned tensor's data_ptr is aligned
-    to `alignment`. This keeps the original Mooncake/ADXL alignment behavior.
+    When KV transfer is enabled, both the returned tensor's `data_ptr()` and
+    its `untyped_storage().data_ptr()` are aligned to `alignment`, and the
+    storage length is exactly `numel` bytes.
+
+    The storage base matters because KV-store connectors register the
+    *storage* range with the transfer engine (e.g. vLLM's stock
+    `MooncakeStoreConnector` registers `cache.untyped_storage().data_ptr()`
+    and `.nbytes()`), while HIXL/HCCS requires 2 MiB aligned device memory for
+    registration/export. Aligning only the tensor view (a slice of an
+    overallocated allocation) leaves the storage base unaligned, so such a
+    connector registers an unaligned range and the store rejects it
+    (INVALID_PARAMS / -600). Re-basing the storage at the aligned offset makes
+    the view base and the storage base coincide, and removes the padding slack
+    from the registered length, which also keeps the registered range a whole
+    number of manager blocks.
     """
     if numel <= 0:
         raise ValueError(f"Invalid cache tensor size: {numel}")
@@ -855,7 +868,16 @@ def _allocate_int8_cache_tensor(
         dtype=torch.int8,
         device=device,
     )
-    return _align_memory(raw_tensor, alignment)[:numel]
+    offset_bytes = (-raw_tensor.data_ptr()) % alignment
+    # Re-base the storage at the aligned address (storage slicing keeps the
+    # original allocation alive through the storage reference) and expose
+    # exactly `numel` bytes from it. This is the transfer-visible range.
+    aligned_storage = raw_tensor.untyped_storage()[
+        offset_bytes : offset_bytes + numel
+    ]
+    cache = torch.empty(0, dtype=torch.int8, device=device)
+    cache.set_(aligned_storage, 0, (numel,), (1,))
+    return cache
 
 
 def _allocate_sparse_c8_indexer_tensors(
