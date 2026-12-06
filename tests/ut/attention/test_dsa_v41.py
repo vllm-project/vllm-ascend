@@ -362,6 +362,47 @@ def test_compressed_cache_writes_align_rope_and_slots_to_latent(monkeypatch, num
     assert calls == ["index", "rotary", "store"]
 
 
+@pytest.mark.parametrize("ratio,prepopulated,write_compressed", [(1, True, False), (1, False, True), (2, True, True)])
+def test_replay_cut_layer_reuses_only_prepopulated_c1_cache(monkeypatch, ratio, prepopulated, write_compressed):
+    impl = AscendDSAV41Impl.__new__(AscendDSAV41Impl)
+    impl.role = SimpleNamespace(is_kv_source=True, is_index_source=True, compress_ratio=ratio)
+    impl.multistream_dsv4_dsa_overlap = False
+    hidden = torch.randn(2, 8)
+    q_projection = torch.randn(2, 8)
+    kv_projection = torch.randn(2, 4)
+    indexer_query = object()
+    monkeypatch.setattr(impl, "_project_kv", Mock(return_value=kv_projection))
+    monkeypatch.setattr(impl, "_write_swa_cache", Mock())
+    monkeypatch.setattr(impl, "_apply_rotary", Mock())
+    monkeypatch.setattr(impl, "_prepare_indexer_inputs", Mock(return_value=indexer_query))
+    monkeypatch.setattr(impl, "_compress_and_write_caches", Mock())
+    monkeypatch.setattr(impl, "_quantize_indexer_query", Mock())
+    metadata = SimpleNamespace(
+        swa=SimpleNamespace(num_actual_tokens=2, replay_c1_cache_prepopulated=prepopulated),
+        rope=lambda *args: (None, None),
+    )
+    attn = SimpleNamespace(
+        wq_a=Mock(return_value=hidden),
+        q_norm=Mock(return_value=hidden),
+        wq_b=Mock(return_value=q_projection),
+        head_dim=4,
+        rotary_emb=SimpleNamespace(layername="rope"),
+        indexer=SimpleNamespace(fused_prologue_qw=None),
+    )
+
+    q, prepared = impl._preprocess(attn, hidden, metadata, metadata)
+
+    torch.testing.assert_close(q, q_projection.reshape(2, 2, 4))
+    assert prepared is indexer_query
+    impl._write_swa_cache.assert_called_once_with(attn, metadata.swa, kv_projection)
+    if write_compressed:
+        impl._compress_and_write_caches.assert_called_once()
+        impl._quantize_indexer_query.assert_not_called()
+    else:
+        impl._compress_and_write_caches.assert_not_called()
+        impl._quantize_indexer_query.assert_called_once_with(attn, indexer_query, metadata)
+
+
 def test_a5_indexer_uses_prequantized_query(monkeypatch):
     monkeypatch.setattr(a5_indexer, "wait_for_device_metadata", lambda *args: None)
     monkeypatch.setattr(

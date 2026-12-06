@@ -22,6 +22,7 @@ from vllm_ascend.ascend_forward_context import get_mc2_mask, get_mrv2_in_profile
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41Metadata, AscendDSAV41MetadataBuilder
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa
 from vllm_ascend.ops.triton.decoder_replay import gather_replay_batch
 from vllm_ascend.utils import should_skip_allreduce_across_dp_group
@@ -489,6 +490,12 @@ class DecoderReplayState:
                         common_v41_metadata={},
                         rope_views=rope,
                         smla_plan_ratios=self.layers.first_swa_plan_ratios,
+                    )
+                    # The cut layer's writer runs on the original batch before
+                    # this metadata is installed for the compact replay forward.
+                    first_value.replay_c1_cache_prepopulated = (
+                        self.layers.write_batch_kv is not None
+                        and get_current_hardware_profile().supports(HardwareCapability.DSV41_REPLAY_C1_CACHE_REUSE)
                     )
                     build_tasks = first_builder.take_device_metadata_tasks()
                     if tasks is None:
