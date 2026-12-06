@@ -458,30 +458,59 @@ struct Detector {
       check(*state);
       if (!unique.insert(state.get()).second) throw std::invalid_argument("duplicate state in feed_events");
     }
-    py::list events;
+    // Convert each row under the GIL first (no iterator is obtained for an
+    // already-done state), then fold natively with the GIL released: the
+    // engine thread must keep getting interpreter slots while detection
+    // hashes and scans. push() no-ops once a state is done, so converting a
+    // full row whose request alerts mid-way changes no receipt; token ids are
+    // still not prevalidated (push() range-checks each one).
+    std::vector<std::vector<int64_t>> batch(states.size());
     for (size_t i = 0; i < states.size(); ++i) {
-      State& s = *states[i];
-      const bool was_done = s.done;
-      // Do not obtain an iterator for an already-done state.
-      if (!s.done) {
+      if (states[i]->done) continue;
+      try {
+        for (auto id : py::cast<py::iterable>(tokens[i])) batch[i].push_back(py::cast<int64_t>(id));
+      } catch (...) {
+        // Only this slot is unusable, including conversion/iteration failures
+        // before its first token. Other slots retain trustworthy receipts.
+        states[i]->failed = true;
+        throw;
+      }
+    }
+    struct Fired {
+      size_t slot;
+      int64_t fired_at;
+      int rule_idx;
+    };
+    std::vector<Fired> fired;
+    std::exception_ptr error;
+    {
+      // Native folding (allocations, hashing, exact() scans) touches no
+      // Python objects, so it must not hold the GIL.
+      py::gil_scoped_release release;
+      for (size_t i = 0; i < states.size() && !error; ++i) {
+        State& s = *states[i];
+        const bool was_done = s.done;
         try {
-          for (auto id : py::cast<py::iterable>(tokens[i])) {
-            // Do not prevalidate or convert an unread suffix: detection
-            // stops consuming immediately when this request alerts.
-            s.push(py::cast<int64_t>(id));
+          for (int64_t id : batch[i]) {
+            s.push(id);
             if (s.done) break;
           }
         } catch (...) {
-          // Only this slot is unusable, including conversion/iteration failures
-          // before its first token. Other slots retain trustworthy receipts.
+          // Only this slot is unusable; mark fail-closed, keep earlier
+          // slots' trustworthy receipts, and rethrow once the GIL is back
+          // (pybind exception translation needs it).
           s.failed = true;
-          throw;
+          error = std::current_exception();
+          break;
         }
+        // An input row can finish a state without an alert. Terminal state
+        // alone must not fabricate an event with rule_idx == -1.
+        if (!was_done && s.fired_at >= 0) fired.push_back(Fired{i, s.fired_at, s.rule_idx});
       }
-      // An input iterator can finish a state without an alert. Terminal
-      // state alone must not fabricate an event with rule_idx == -1.
-      if (!was_done && s.fired_at >= 0) events.append(py::make_tuple(i, s.fired_at, s.rule_idx));
     }
+    if (error) std::rethrow_exception(error);
+    py::list events;
+    for (const auto& f : fired) events.append(py::make_tuple(f.slot, f.fired_at, f.rule_idx));
     return events;
   }
 };

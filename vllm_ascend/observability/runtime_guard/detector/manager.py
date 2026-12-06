@@ -33,7 +33,7 @@ from vllm_ascend.observability.runtime_guard.detector.logits_finite import Logit
 from vllm_ascend.observability.runtime_guard.detector.spec_acceptance import SpecAcceptanceDetector
 from vllm_ascend.observability.runtime_guard.detector.token_repeat import TokenRepeatDetector
 from vllm_ascend.observability.runtime_guard.io import RequestIoSnapshotManager, has_nonempty_sampled_row
-from vllm_ascend.observability.runtime_guard.rank_gate import runner_tp_rank
+from vllm_ascend.observability.runtime_guard.rank_gate import runner_tp_rank, should_run_anomaly_check_on_rank
 from vllm_ascend.observability.runtime_guard.state import Incident, RequestGuardStore
 
 if TYPE_CHECKING:
@@ -161,16 +161,21 @@ class DetectorManager:
     def token_repeat_enabled(self) -> bool:
         """True when after-sample should enqueue token_repeat CPU work.
 
-        False when JSON ``enabled`` is off, or after a process-local warmup/
-        native-init failure latch (cleared when config disables token_repeat).
-        Matches ``rare_chars_enabled``.
+        False when JSON ``enabled`` is off, after a process-local warmup/
+        native-init failure latch (cleared when config disables token_repeat),
+        or on a rank that must not run anomaly detection (last-PP TP0, the
+        same gate ``warmup`` uses — stage hooks already filter, this is a
+        defensive re-check paid only when token_repeat is on). Matches
+        ``rare_chars_enabled``.
         """
         if self._runtime_config is not None and self._runtime_config.hot_reload_enabled:
             # Live flag only; full refresh happens in check_all → _precheck.
             cfg_on = bool(self._runtime_config.detector_get("token_repeat", "enabled", False))
         else:
             cfg_on = bool(self._token_repeat_det.enabled)
-        return cfg_on and not self._token_repeat_det.warmup_failed
+        if not cfg_on or self._token_repeat_det.warmup_failed:
+            return False
+        return self._runner is None or should_run_anomaly_check_on_rank(self._runner)
 
     def check_after_spec(
         self,

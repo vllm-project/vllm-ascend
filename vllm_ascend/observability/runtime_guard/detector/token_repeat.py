@@ -36,6 +36,12 @@ if TYPE_CHECKING:
 
 logger = init_logger_ascend(__name__)
 
+# Warmup rebuild attempts when the detector epoch moves while a native table
+# build is in flight (epoch only moves on explicit config/rebind actions).
+_WARMUP_REBUILD_LIMIT = 3
+# Native failures per request before lifetime quarantine (fail closed).
+_MAX_PATTERN_FAILURES_PER_REQUEST = 2
+
 
 class TokenRepeatDetector(ConfigBackedDetector):
     """Pattern-based local token repetition detector (native CPU extension).
@@ -79,9 +85,20 @@ class TokenRepeatDetector(ConfigBackedDetector):
         self._owners: dict[str, ReferenceType[RequestGuardState]] = {}
         self._start_offset: dict[str, int] = {}
         self._failed: set[str] = set()
+        # Bounded-retry bookkeeping: first native failure discards the state
+        # and rewinds the cursor (one retry); the second quarantines the
+        # request and logs once (see _note_pattern_failure).
+        self._fail_counts: dict[str, int] = {}
+        self._failure_logged: set[str] = set()
+        self._retry_armed = False
         # Process-local latch: warmup/native init failed → skip CPU enqueue until
         # config disables token_repeat (then re-enable can retry). Matches rare_chars.
         self._warmup_failed = Event()
+        # Warmup bookkeeping: _pending_warmup defers the (seconds-long) table
+        # build outside the detector lock; _warming collapses concurrent
+        # build attempts; see refresh_from_config / warmup.
+        self._pending_warmup = False
+        self._warming = False
         super().__init__(runtime_config=runtime_config, runner=runner, enabled=False)
         # How many cumulative output ids have already been pushed for each req.
         self._consumed_len: dict[str, int] = {}
@@ -91,16 +108,27 @@ class TokenRepeatDetector(ConfigBackedDetector):
 
     @property
     def epoch(self) -> int:
-        with self._lock:
-            return self._epoch
+        # Monotonic counter written only under ``_lock``; a plain int read is
+        # GIL-atomic. The engine thread snapshots this every decode step
+        # (after_sample_hot_path), so it must not take the lock: native
+        # batches and warmup hold it for far longer than a step.
+        return self._epoch
 
     @property
     def warmup_failed(self) -> bool:
         return self._warmup_failed.is_set()
 
     def refresh_from_config(self) -> None:
+        # Config parse/validate and per-request bookkeeping stay under the
+        # lock; the seconds-long native table build is deferred outside it
+        # (see warmup) so a hot-reload enable cannot stall the engine
+        # thread's lock-free epoch snapshot.
         with self._lock:
+            self._pending_warmup = False
             super().refresh_from_config()
+            pending_warmup = self._pending_warmup
+        if pending_warmup:
+            self.warmup()
 
     def _enable_pattern(self) -> None:
         # Re-enable/config changes begin a new monitored suffix. Shared IO may
@@ -111,7 +139,8 @@ class TokenRepeatDetector(ConfigBackedDetector):
             if state is not None:
                 self._consumed_len[rid] = len(state.output_token_ids)
                 self._owners[rid] = ref(state)
-        self.warmup()
+        # Built outside the detector lock by refresh_from_config → warmup().
+        self._pending_warmup = True
 
     def _apply_detector_section(self, section: dict[str, Any] | None) -> None:
         if not isinstance(section, dict):
@@ -128,26 +157,55 @@ class TokenRepeatDetector(ConfigBackedDetector):
             self._enable_pattern()
 
     def warmup(self) -> None:
-        """Prepare model-specific CPU tables at enable time, outside detection batches."""
-        if not self.enabled or self._backend is not None or self.warmup_failed:
+        """Prepare model-specific CPU tables at enable time, outside detection batches.
+
+        The table build (tokenizer scan, seconds) runs WITHOUT the detector
+        lock: the engine thread snapshots :attr:`epoch` every decode step and
+        must not wait on native warmup. An epoch bump while a build is in
+        flight (disable / think_end change / runner rebind) invalidates those
+        tables, so the loop rebuilds for the new epoch; bounded because epoch
+        only moves on explicit config/rebind actions.
+        """
+        if not self.enabled or self.warmup_failed:
             return
         from vllm_ascend.observability.runtime_guard.detector.pattern_backend import load_pattern_backend
         from vllm_ascend.observability.runtime_guard.rank_gate import should_run_anomaly_check_on_rank
 
         if self._runner is not None and not should_run_anomaly_check_on_rank(self._runner):
             return
-        try:
-            self._backend = load_pattern_backend(self._runner, self._think_end)
-        except Exception as exc:
-            # Optional detection must not break model initialization or the bus.
-            # Latch off enqueue (see manager.token_repeat_enabled) until disable/re-enable.
-            self._backend = None
-            self._warmup_failed.set()
-            logger.warning(
-                "[runtime_guard: token_repeat] pattern warmup failed; latching off CPU detect until "
-                "detector.token_repeat.enabled is turned off then on again: %s",
-                exc,
-            )
+        for _ in range(_WARMUP_REBUILD_LIMIT):
+            with self._lock:
+                if self._warming or self._backend is not None or not self.enabled or self.warmup_failed:
+                    return
+                self._warming = True
+                epoch = self._epoch
+            try:
+                backend = load_pattern_backend(self._runner, self._think_end)
+            except Exception as exc:
+                # Optional detection must not break model initialization or the bus.
+                # Latch off enqueue (see manager.token_repeat_enabled) until disable/re-enable.
+                with self._lock:
+                    self._warming = False
+                self._warmup_failed.set()
+                logger.warning(
+                    "[runtime_guard: token_repeat] pattern warmup failed; latching off CPU detect until "
+                    "detector.token_repeat.enabled is turned off then on again: %s",
+                    exc,
+                )
+                return
+            with self._lock:
+                self._warming = False
+                if backend is not None and self.enabled and self._epoch == epoch and self._backend is None:
+                    self._backend = backend
+                    return
+                if not self.enabled or self.warmup_failed or self._backend is not None:
+                    return
+            # Epoch moved while the build ran: drop these tables, rebuild.
+        logger.warning(
+            "[runtime_guard: token_repeat] pattern warmup rebuilt %d times without settling; "
+            "retrying on the next config refresh",
+            _WARMUP_REBUILD_LIMIT,
+        )
 
     def rebind_runner(self, runner: Any, *, runtime_config: RuntimeConfig | None = None) -> None:
         with self._lock:
@@ -174,6 +232,8 @@ class TokenRepeatDetector(ConfigBackedDetector):
             self._owners.pop(req_id, None)
             self._start_offset.pop(req_id, None)
             self._failed.discard(req_id)
+            self._fail_counts.pop(req_id, None)
+            self._failure_logged.discard(req_id)
 
     def on_disabled(self) -> None:
         with self._lock:
@@ -184,6 +244,8 @@ class TokenRepeatDetector(ConfigBackedDetector):
             self._owners.clear()
             self._start_offset.clear()
             self._failed.clear()
+            self._fail_counts.clear()
+            self._failure_logged.clear()
             self._backend = None
 
     def check_all(
@@ -245,6 +307,36 @@ class TokenRepeatDetector(ConfigBackedDetector):
             },
         )
 
+    def _note_pattern_failure(self, rid: str) -> None:
+        """Fail closed per request, with one bounded retry and one log line.
+
+        The first failure discards the native state (a failed block must never
+        be reused) and rewinds the cursor so the next batch re-consumes the
+        monitored suffix with a fresh state. A second failure quarantines the
+        request for its lifetime, logged at most once per request. ``owner``
+        identity is re-checked on the retry path, so a reused id starts clean.
+        """
+        failures = self._fail_counts.get(rid, 0) + 1
+        self._fail_counts[rid] = failures
+        self._states.pop(rid, None)
+        self._consumed_len[rid] = self._start_offset.get(rid, 0)
+        if failures < _MAX_PATTERN_FAILURES_PER_REQUEST:
+            self._retry_armed = True  # terminal drain must not flag this pass as stalled
+            logger.warning(
+                "[runtime_guard: token_repeat] pattern state failed for req=%s; "
+                "discarding state and retrying once from the suffix start",
+                rid,
+            )
+            return
+        self._failed.add(rid)
+        if rid not in self._failure_logged:
+            self._failure_logged.add(rid)
+            logger.warning(
+                "[runtime_guard: token_repeat] pattern state failed twice for req=%s; "
+                "stopping repeat detection for this request",
+                rid,
+            )
+
     def _check_pattern(self, req_ids, skip_req_ids):
         backend = self._backend
         if backend is None or self.warmup_failed:
@@ -301,12 +393,7 @@ class TokenRepeatDetector(ConfigBackedDetector):
                 try:
                     receipt = backend.progress(state)
                     if receipt is None:
-                        self._failed.add(rid)
-                        logger.warning(
-                            "[runtime_guard: token_repeat] invalid pattern state for req=%s; "
-                            "stopping repeat detection for this request",
-                            rid,
-                        )
+                        self._note_pattern_failure(rid)
                         continue
                     received, _, fired_at, reason, rule = receipt
                     cursor = self._start_offset.get(rid, 0) + received
@@ -317,7 +404,7 @@ class TokenRepeatDetector(ConfigBackedDetector):
                     if reason:
                         alerts.append(self._incident(rid, idx, fired_at, reason, rule))
                 except Exception:
-                    self._failed.add(rid)
+                    self._note_pattern_failure(rid)
                     logger.exception(
                         "[runtime_guard: token_repeat] cannot recover pattern cursor for req=%s; "
                         "stopping repeat detection for this request",
@@ -340,6 +427,9 @@ class TokenRepeatDetector(ConfigBackedDetector):
             pending = list(req_ids)
             # Keep folding until every cursor catches up (or backend is gone).
             while pending and self._backend is not None:
+                # A first-strike retry intentionally rewinds a cursor (no
+                # progress this pass); give it one more pass before flagging.
+                self._retry_armed = False
                 alerts.extend(self.check_all(None, pending, skipped))
                 next_pending = []
                 for rid in pending:
@@ -350,7 +440,7 @@ class TokenRepeatDetector(ConfigBackedDetector):
                         continue
                     if self._consumed_len.get(rid, 0) < len(owner.output_token_ids):
                         next_pending.append(rid)
-                if next_pending == pending:
+                if next_pending == pending and not self._retry_armed:
                     self._failed.update(pending)
                     logger.error(
                         "[runtime_guard: token_repeat] terminal pattern drain could not consume requests: %s",
@@ -372,7 +462,7 @@ class TokenRepeatDetector(ConfigBackedDetector):
                             self._incident(rid, None, result.fired_at, result.reason, getattr(result, "rule", ""), True)
                         )
                 except Exception:
-                    self._failed.add(rid)
+                    self._note_pattern_failure(rid)
                     logger.exception("[runtime_guard: token_repeat] pattern finish failed req=%s", rid)
                     try:
                         receipt = backend.progress(state)

@@ -449,7 +449,9 @@ if envs.COMPILE_CUSTOM_KERNELS:
             depends=[os.path.join(_PATTERN_DIR, "position_queue.h")],
             include_dirs=[_PATTERN_DIR],  # pybind11 include added in cmake_build_ext
             language="c++",
-            extra_compile_args=["-O3", "-std=c++17", "-fno-fast-math"],
+            # -fvisibility=hidden (pybind11 recommendation): smaller symbol
+            # table; pybind module attrs are exported explicitly.
+            extra_compile_args=["-O3", "-std=c++17", "-fno-fast-math", "-fvisibility=hidden"],
         )
     )
 

@@ -19,7 +19,7 @@ import importlib
 import importlib.util
 import unittest
 from contextlib import contextmanager
-from threading import Event, RLock, Thread
+from threading import Event, RLock, Thread, get_ident
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock, patch
@@ -293,6 +293,77 @@ class ProductionPatternTests(_PatternFixture):
                     release.set()
                     queue.stop()
 
+    def test_reap_terminal_flush_runs_on_cpu_queue_not_engine_thread(self):
+        from vllm_ascend.observability.runtime_guard.action.queue import ActionQueue
+
+        store = RequestGuardStore.get()
+        processor = self.processor()
+        self.replace_method(processor, "_current_wave", return_value=1)
+        queue = ActionQueue(maxsize=4)
+        processor.action_executor = SimpleNamespace(action_queue=queue)
+        finish_threads: list[int] = []
+        flushed = Event()
+        finish = self.manager.finish_requests
+
+        def record_thread(req_ids):
+            finish_threads.append(get_ident())
+            alerts = finish(req_ids)
+            flushed.set()
+            return alerts
+
+        self.replace_method(self.manager, "finish_requests", side_effect=record_thread)
+        self.sampled(["a"], [[1, 2, 3]])
+        store.mark_finished(["a"], wave=0)
+        entered, release = Event(), Event()
+        self.assertTrue(queue.submit(lambda: (entered.set(), release.wait(5)), heavy=True))
+        self.assertTrue(entered.wait(2))
+        try:
+            # Engine-thread reap only submits: no inline native drain / clear.
+            processor._reap_finished_requests()
+            self.assertIsNotNone(store.get_state("a"))
+            self.assertEqual(finish_threads, [])
+            release.set()
+            self.assertTrue(flushed.wait(2))
+            # Terminal flush ran on the queue worker, not the engine thread.
+            self.assertNotEqual(finish_threads, [get_ident()])
+            self.assertIsNone(store.get_state("a"))
+            self.assertFalse(self.det._states)
+        finally:
+            release.set()
+            queue.stop()
+
+    def test_warmup_build_does_not_block_epoch_snapshot(self):
+        self.section["enabled"] = False
+        self.det.refresh_from_config()
+        build_started, build_done = Event(), Event()
+        reads = {"n": 0}
+
+        def slow_build(runner, think_end):
+            build_started.set()
+            build_done.wait(2)
+            return self.backend
+
+        self.loader.target.load_pattern_backend.side_effect = slow_build
+        self.section["enabled"] = True
+        warmer = Thread(target=lambda: self.det.refresh_from_config())
+        warmer.start()
+        self.assertTrue(build_started.wait(2))
+
+        def engine_thread():
+            # The engine thread snapshots detector epoch every decode step;
+            # a seconds-long warmup must not hold the detector lock.
+            while not build_done.is_set():
+                reads["epoch"] = self.det.epoch
+                reads["n"] += 1
+
+        reader = Thread(target=engine_thread)
+        reader.start()
+        build_done.set()
+        warmer.join(2)
+        reader.join(2)
+        self.assertIs(self.det._backend, self.backend)
+        self.assertGreater(reads["n"], 1000)
+
     def test_cpu_alert_delivery_rechecks_request_generation_and_config(self):
         store = RequestGuardStore.get()
         run = self.manager.run_after_sample_cpu
@@ -382,7 +453,10 @@ class ProductionPatternTests(_PatternFixture):
             return finish(state)
 
         with patch.object(self.backend, "finish", side_effect=finish_one):
+            # First failure arms the bounded retry; the retried finish fails
+            # again and quarantines only "b" ("a"'s tail alert survives).
             alerts = self.manager.finish_requests(["a", "b"])
+            alerts.extend(self.manager.finish_requests(["a", "b"]))
         self.assertEqual([a.req_id for a in alerts], ["a"])
         self.assertIn("b", self.det._failed)
 
@@ -445,28 +519,50 @@ class ProductionPatternTests(_PatternFixture):
         self.backend.bad_slot = 1
         with self.assertLogs("vllm_ascend.observability.runtime_guard.detector.token_repeat", "WARNING") as logs:
             self.sampled(["a", "bad", "c"], [[1], [2], [3]])
-        self.assertIn("stopping repeat detection for this request", " ".join(logs.output))
+        self.assertIn("retrying once from the suffix start", " ".join(logs.output))
+        # First strike: state discarded, one bounded retry armed, not quarantined.
+        self.assertEqual(self.det._failed, set())
+        # Second strike quarantines for the request lifetime (one log line).
+        with self.assertLogs("vllm_ascend.observability.runtime_guard.detector.token_repeat", "WARNING") as logs2:
+            self.sampled(["a", "bad", "c"], [[9], [9], [9]])
+        self.assertIn("stopping repeat detection for this request", " ".join(logs2.output))
         self.assertEqual(self.det._failed, {"bad"})
-        self.backend.bad_slot = None
         io = RequestIoSnapshotManager.get()
         with patch.object(io, "cumulative_output_since", wraps=io.cumulative_output_since) as read:
             alerts = self.sampled(["a", "bad", "c"], [[9], [9], [9]])
+        # Quarantined: unread suffix never copied again. "c" was never fed in
+        # batch 2 (the exception fired before its slot), so it re-consumes
+        # [3, 9, 9] now and alerts at 3 ("a" already alerted via batch 2's
+        # receipt recovery).
         self.assertEqual([args[0] for args, _ in read.call_args_list], ["a", "c"])
-        self.assertEqual(self.backend.calls[-1], [[9], [3, 9]])
-        self.assertEqual([(a.req_id, a.detail["fired_at"]) for a in alerts], [("a", 2), ("c", 2)])
+        self.assertEqual(self.backend.calls[-1], [[3, 9, 9]])
+        self.assertEqual([(a.req_id, a.detail["fired_at"]) for a in alerts], [("c", 3)])
+
+    def test_failed_slot_retry_recovers_after_transient_failure(self):
+        self.backend.bad_slot = 1
+        self.sampled(["a", "bad", "c"], [[1], [2], [3]])
+        self.backend.bad_slot = None  # transient backend failure only
+        alerts = self.sampled(["a", "bad", "c"], [[9], [9], [9]])
+        # "bad" re-consumes its monitored suffix with a fresh state and alerts.
+        self.assertEqual(self.det._failed, set())
+        self.assertEqual(self.backend.calls[-1], [[9], [2, 9], [3, 9]])
+        self.assertEqual([(a.req_id, a.detail["fired_at"]) for a in alerts], [("a", 2), ("bad", 2), ("c", 2)])
 
     def test_finish_drains_healthy_slots_after_batch_failure(self):
-        self.backend.bad_slot = 0
+        # Persistent per-request failure: two strikes inside the terminal
+        # drain, healthy slot still drains (the retry pass must not be
+        # mistaken for a stalled drain).
         RequestIoSnapshotManager.get().append_batch(["bad", "good"], [[1], [2, 3]])
         feed = self.backend.feed_events
 
-        def fail_once(states, rows):
-            try:
-                return feed(states, rows)
-            finally:
-                self.backend.bad_slot = None
+        def fail_bad_row(states, rows):
+            for i, row in enumerate(rows):
+                if 1 in row:  # the invalid token lives in "bad" only
+                    states[i].failed = True
+                    raise ValueError("invalid token in this request")
+            return feed(states, rows)
 
-        with patch.object(self.backend, "feed_events", side_effect=fail_once):
+        with patch.object(self.backend, "feed_events", side_effect=fail_bad_row):
             alerts = self.manager.finish_requests(["bad", "good"])
         self.assertEqual([(a.req_id, a.detail["fired_at"]) for a in alerts], [("good", 2)])
         self.assertEqual(self.det._failed, {"bad"})
@@ -658,10 +754,14 @@ class NativePatternTests(_PatternFixture):
     def test_native_bad_slot_preserves_other_requests(self):
         self.det._backend = self.native(self.tables)
         self.sampled(["before", "bad", "after"], [[1], [2, 256], list(range(32)) * 3])
-        self.assertEqual(self.det._failed, {"bad"})
+        # Out-of-range token: first strike discards "bad"'s state and arms the
+        # single retry; healthy cursors are untouched.
+        self.assertEqual(self.det._failed, set())
         self.assertEqual(self.det._consumed_len["before"], 1)
         self.assertEqual(self.det._consumed_len.get("after", 0), 0)
         alerts = self.manager.finish_requests(["before", "bad", "after"])
+        # The retried suffix hits the same out-of-range token: quarantined.
+        self.assertEqual(self.det._failed, {"bad"})
         self.assertEqual(
             [(a.req_id, a.detail["fired_at"], a.detail["reason"], a.detail["rule"]) for a in alerts],
             [("after", 96, "exact_x3", "vllm[32,2000]x3")],
@@ -687,6 +787,48 @@ class NativePatternTests(_PatternFixture):
                     with self.assertRaises((ValueError, RuntimeError, TypeError)):
                         backend.feed_events(states, rows)
                     self.assertEqual([backend.progress(state)[0] for state in original], [0] * size)
+
+    def test_native_feed_events_releases_gil(self):
+        import numpy as np
+        from vllm_ascend.observability.runtime_guard.native_pattern._pattern_native import Detector
+
+        # Unreachable persist thresholds: the batch folds fully without ever
+        # alerting, so the whole feed is pure native compute.
+        det = Detector(
+            np.ascontiguousarray(self.tables["norm"], dtype=np.int32),
+            np.ascontiguousarray(self.tables["chars"], dtype=np.int32),
+            np.ascontiguousarray(self.tables["ws"], dtype=np.int32),
+            np.ascontiguousarray(self.tables["run_char"], dtype=np.int32),
+            np.ascontiguousarray(self.tables["marker"], dtype=np.int32),
+            np.ascontiguousarray(self.tables["sentence_end"], dtype=np.int32),
+            -1,
+            np.array([[32, 500, 5], [32, 2000, 3]], dtype=np.int32),
+            500,
+            np.array([1024, 512, 512, 1024, 2048, 1024, 1024, 16, 256], dtype=np.int32),
+            np.array([[1, 0, 0, 0, 0, 0, 0, 0, 0]], dtype=np.int32),
+            np.zeros((1, 4), dtype=np.float64),
+            np.full(4, 1_000_000, dtype=np.int32),
+        )
+        states = [det.start() for _ in range(2)]
+        rows = [[(i * 97 + 13) % 256 for i in range(20000)] for _ in range(2)]
+        done = Event()
+        counter = {"n": 0}
+
+        def python_counter():
+            while not done.is_set():
+                counter["n"] += 1
+
+        reader = Thread(target=python_counter)
+        reader.start()
+        try:
+            self.assertEqual(det.feed_events(states, rows), [])
+        finally:
+            done.set()
+            reader.join(2)
+        # Native folding must release the GIL: the pure-Python counter thread
+        # made real progress DURING the feed (holding the GIL for the whole
+        # fold would starve it to a handful of iterations).
+        self.assertGreater(counter["n"], 1000)
 
 
 class PatternParityTests(unittest.TestCase):

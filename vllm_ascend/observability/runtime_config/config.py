@@ -328,7 +328,9 @@ def _migrate_token_repeat(section: dict[str, Any]) -> None:
         for key in legacy:
             del section[key]
         section["enabled"] = False
-        logger.warning(
+        # warning_once: the on-disk file is not rewritten, so every hot-reload
+        # re-runs migration; the operator only needs to be told once.
+        logger.warning_once(
             "[runtime_config] disabled token_repeat: obsolete configuration keys %s. "
             "Remove the listed keys and set detector.token_repeat.enabled=true to use pattern detection.",
             sorted(legacy),

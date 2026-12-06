@@ -238,6 +238,3 @@ csrc/third_party/
 
 # local build cache
 .vllm_ascend/
-
-# local pattern extension scratch build
-.tmp_pattern_build/

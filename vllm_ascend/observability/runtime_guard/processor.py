@@ -84,6 +84,9 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
 
     _instance: ClassVar[RuntimeGuardProcessor | None] = None
     _lock: ClassVar[threading.Lock] = threading.Lock()
+    # Terminal-reap job in flight (see _reap_finished_requests). Class-level
+    # default keeps bare test stand-ins (no _init_from_runner) working.
+    _reap_job_inflight: ClassVar[bool] = False
 
     def __new__(cls, runner: Any | None = None):
         # ``RuntimeGuardProcessor(runner)`` is an alias of :meth:`bind`.
@@ -137,6 +140,7 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
         runtime_config: RuntimeConfig = ascend.runtime_config
 
         self._reap_lock = threading.RLock()
+        self._reap_job_inflight = False
         self.runner = runner
         self.runtime_config = runtime_config
         # Leader materializes JSON once. Non-leaders no-op inside persist_bootstrap_config.
@@ -405,6 +409,39 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
         return int(self.wave_tracker.current_wave())
 
     def _reap_finished_requests(self) -> None:
+        """Reap finished requests, off the engine thread whenever possible.
+
+        The terminal token_repeat flush plus Store cleanup runs native work
+        (tail folding over unread suffixes) and report IO (alert delivery).
+        Submit it to the CPU action queue — at most one job in flight — so the
+        engine thread pays only a queue submit. Fallbacks run inline exactly
+        as before: queue stopped/full, or a stand-in queue whose ``submit``
+        does not return the real ActionQueue contract. Reap is idempotent
+        under ``_reap_lock``, so double execution is harmless.
+        """
+        with self._reap_lock:
+            if self._reap_job_inflight:
+                return  # the queued job lists reapable state at run time
+            self._reap_job_inflight = True
+        try:
+            queue = self.action_executor.action_queue
+            ok = queue.submit(self._reap_job, heavy=False)
+        except Exception:
+            ok = None
+        if ok is True:
+            return  # queued; _reap_job clears the flag in its finally
+        with self._reap_lock:
+            self._reap_job_inflight = False
+        self._run_reap_locked()
+
+    def _reap_job(self) -> None:
+        try:
+            self._run_reap_locked()
+        finally:
+            with self._reap_lock:
+                self._reap_job_inflight = False
+
+    def _run_reap_locked(self) -> None:
         with self._reap_lock:
             self._reap_finished_requests_locked()
 
