@@ -26,11 +26,9 @@ from vllm_ascend.core.kv_cache_compat import (
     SlidingWindowMLASpec,
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
+    legacy_allocation_blocks,
+    legacy_block_table_width,
 )
-from vllm_ascend.utils import vllm_version_is
-
-if not vllm_version_is("0.34.0"):
-    from vllm_ascend.core.kv_cache_compat import legacy_allocation_blocks, legacy_block_table_width
 
 
 @dataclass(kw_only=True)
@@ -322,11 +320,8 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
             "Causal target layers and non-causal multi-token draft layers must use separate KV cache groups."
         )
         first_spec = specs[0]
-        if vllm_version_is("0.34.0"):
-            merged = super().merge(specs)
-        else:
-            assert all(spec == first_spec for spec in specs), "All MLA layers must use the same cache layout."
-            merged = first_spec
+        assert all(spec == first_spec for spec in specs), "All MLA layers must use the same cache layout."
+        merged = first_spec
         return replace(
             merged,
             scale_dim=first_spec.scale_dim,
@@ -347,8 +342,6 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
         )
 
     def max_num_blocks_per_req(self, vllm_config: VllmConfig, max_len: int) -> int:
-        if vllm_version_is("0.34.0"):
-            return super().max_num_blocks_per_req(vllm_config, max_len)
         return legacy_block_table_width(self, vllm_config, max_len)
 
     def max_memory_usage_bytes(self, vllm_config: VllmConfig) -> int:
@@ -385,13 +378,9 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
     block_table_block_size: int | None = None
 
     def max_memory_usage_bytes(self, vllm_config: VllmConfig) -> int:
-        if vllm_version_is("0.34.0"):
-            return super().max_memory_usage_bytes(vllm_config)
         return legacy_allocation_blocks(self, vllm_config) * self.page_size_bytes
 
     def max_num_blocks_per_req(self, vllm_config: VllmConfig, max_len: int) -> int:
-        if vllm_version_is("0.34.0"):
-            return super().max_num_blocks_per_req(vllm_config, max_len)
         return legacy_block_table_width(self, vllm_config, max_len)
 
     def copy_with_new_block_size(self, block_size: int) -> Self:
@@ -442,11 +431,8 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
         )
         # Preserve Core's role, padding and stride alignment, and reuse its
         # standard-field validation before restoring the Ascend-only fields.
-        if vllm_version_is("0.34.0"):
-            merged = super().merge(specs)
-        else:
-            merged = specs[0]
-            assert all(spec == merged for spec in specs), "All SFA indexer layers must use the same cache layout."
+        merged = specs[0]
+        assert all(spec == merged for spec in specs), "All SFA indexer layers must use the same cache layout."
         return replace(
             merged,
             scale_dim=scale_dim_set.pop(),
@@ -487,15 +473,14 @@ class AscendSlidingWindowMLASpec(SlidingWindowMLASpec):
         )
         assert len({spec.alignment for spec in specs}) == 1
         assert len({spec.indexes_kv_by_block_stride for spec in specs}) == 1
-        if not vllm_version_is("0.34.0"):
-            assert len({spec.bounded_replay for spec in specs}) == 1, (
-                "All sliding-window layers must use the same replay policy."
-            )
-            assert len({spec.extra_retained_tokens for spec in specs}) == 1, (
-                "All sliding-window layers must use the same retained token count."
-            )
-            assert all(spec == specs[0] for spec in specs), "All sliding-window layers must use the same cache layout."
-            return specs[0]
+        assert len({spec.bounded_replay for spec in specs}) == 1, (
+            "All sliding-window layers must use the same replay policy."
+        )
+        assert len({spec.extra_retained_tokens for spec in specs}) == 1, (
+            "All sliding-window layers must use the same retained token count."
+        )
+        assert all(spec == specs[0] for spec in specs), "All sliding-window layers must use the same cache layout."
+        return specs[0]
         return replace(
             super().merge(specs),
             alignment=specs[0].alignment,
@@ -552,8 +537,6 @@ class AscendIndexerKPoolTailSpec(SlidingWindowSpec):
     @classmethod
     def merge(cls, specs: list[Self]) -> Self:
         assert all(isinstance(spec, cls) for spec in specs)
-        if vllm_version_is("0.34.0"):
-            return super().merge(specs)
         first = specs[0]
         assert all(spec == first for spec in specs), "All indexer tails must use the same cache layout."
         return replace(first)

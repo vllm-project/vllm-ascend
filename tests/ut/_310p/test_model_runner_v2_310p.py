@@ -641,18 +641,17 @@ def test_sample_without_drafts_updates_cpu_history(has_rejection_sampler, needs_
         runner.rejection_sampler.synchronize_cpu.assert_called_once()
 
 
-@pytest.mark.parametrize("is_release", [False, True], ids=["main", "v0.34.0"])
+@pytest.mark.parametrize("mask_token_ids", [True, False], ids=["masked", "unmasked"])
 @pytest.mark.parametrize("num_draft_tokens", [0, 1], ids=["normal", "mtp"])
-def test_sample_masks_token_ids_before_grammar_and_sampling(is_release: bool, num_draft_tokens: int) -> None:
+def test_sample_masks_token_ids_before_grammar_and_sampling(mask_token_ids: bool, num_draft_tokens: int) -> None:
     runner = object.__new__(NPUModelRunner310V2)
     runner.model = SimpleNamespace(compute_logits=lambda hidden: hidden)
-    if not is_release:
-        runner.masked_token_ids = torch.tensor([1])
+    runner.masked_token_ids = torch.tensor([1]) if mask_token_ids else None
 
     num_rows = 1 + num_draft_tokens
     scores = torch.tensor([[0.0, 10.0, 1.0]]).repeat(num_rows, 1)
     expected = scores.clone()
-    if not is_release:
+    if mask_token_ids:
         expected[:, 1] = -torch.inf
     num_sampled = torch.tensor([num_rows], dtype=torch.int32)
     num_rejected = torch.zeros(1, dtype=torch.int32)
@@ -684,16 +683,13 @@ def test_sample_masks_token_ids_before_grammar_and_sampling(is_release: bool, nu
         seq_lens_np=np.array([2]),
         prefill_len_np=np.array([2]),
     )
-    with (
-        patch.object(model_runner_module, "vllm_version_is", return_value=is_release),
-        patch.object(model_runner_module, "apply_grammar_bitmask", side_effect=check_logits) as grammar_mask,
-    ):
+    with patch.object(model_runner_module, "apply_grammar_bitmask", side_effect=check_logits) as grammar_mask:
         output, _, _ = runner.sample(scores, batch, grammar_output=object())
 
     grammar_mask.assert_called_once()
     assert runner.sampler.call_count == 1 - num_draft_tokens
     assert runner.rejection_sampler.call_count == num_draft_tokens
-    assert output.sampled_token_ids.tolist() == [1 if is_release else 2] * num_rows
+    assert output.sampled_token_ids.tolist() == [2 if mask_token_ids else 1] * num_rows
 
 
 @pytest.mark.parametrize(("finished_req_ids", "sync_count"), [({"finished"}, 1), (set(), 0)])
