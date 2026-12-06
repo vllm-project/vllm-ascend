@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import threading
 from collections import defaultdict
 from collections.abc import Callable
@@ -332,12 +333,13 @@ class LayerBatchBuilder:
 
         block_ids_arr, block_gvas_arr = self._dedupe_transfer_blocks(block_ids_slice, block_gvas_slice)
 
-        logger.debug(
-            "[KVPOOL] build_shared req_ids=%s block_gvas_arr=%s block_ids_arr=%s",
-            req_ids,
-            block_gvas_arr.tolist(),
-            block_ids_arr.tolist(),
-        )
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                "[KVPOOL] build_shared req_ids=%s block_gvas_arr=%s block_ids_arr=%s",
+                req_ids,
+                block_gvas_arr.tolist(),
+                block_ids_arr.tolist(),
+            )
         return SharedBlockData(
             block_ids_arr=block_ids_arr,
             block_gvas_arr=block_gvas_arr,
