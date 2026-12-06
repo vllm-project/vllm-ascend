@@ -3,7 +3,7 @@
 
 import inspect
 from collections.abc import Iterable
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass, replace
 from typing import Any
 
 import torch
@@ -24,27 +24,6 @@ from vllm.v1.kv_cache_interface import (
     UniformTypeKVCacheSpecs,
 )
 from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
-
-
-@dataclass(frozen=True)
-class AscendMambaSpec(MambaSpec):
-    """Mamba cache layout with Ascend worker capabilities."""
-
-    supports_mamba_checkpoint_targets: bool = False
-
-
-def with_mamba_checkpoint_targets(spec: MambaSpec, builder_cls: type) -> MambaSpec:
-    supported = spec.num_prefill_checkpoint_blocks > 0 and getattr(
-        builder_cls, "supports_mamba_checkpoint_targets", False
-    )
-    if isinstance(spec, AscendMambaSpec):
-        return replace(spec, supports_mamba_checkpoint_targets=supported)
-    if type(spec) is MambaSpec and supported:
-        return AscendMambaSpec(
-            **{f.name: getattr(spec, f.name) for f in fields(spec) if f.init},
-            supports_mamba_checkpoint_targets=True,
-        )
-    return spec
 
 
 @dataclass(kw_only=True)

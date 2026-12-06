@@ -3,7 +3,6 @@
 """GDN checkpoint export from FP32 chunk-start recurrent states."""
 
 import torch
-from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import logger
 
 from vllm_ascend.ascend_config import get_ascend_config
@@ -30,7 +29,6 @@ def initialize_gdn_checkpoints(layer) -> None:
     config = layer.vllm_config
     if (
         config.cache_config.mamba_cache_mode != "align"
-        or config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL
         or config.parallel_config.prefill_context_parallel_size != 1
         or config.model_config.dtype != torch.bfloat16
         or config.parallel_config.use_ubatching

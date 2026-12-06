@@ -50,12 +50,12 @@ from vllm_ascend.core.kv_cache.mamba_prefill_checkpoint_manager import (
 )
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import (
     _skips_eagle_block_drop,
+    _supports_detached_checkpoint,
 )
 from vllm_ascend.patch.platform.patch_mamba_config import (
     _get_sparse_index_kpool,
     _using_kv_store,
 )
-from vllm_ascend.patch.platform.patch_mamba_manager import AscendMambaManager
 
 _EXPECTED_PARAMETERS = (
     "self",
@@ -102,7 +102,10 @@ def _select_mamba_prefill_checkpoint(
     groups = []
     for manager in scheduler.kv_cache_manager.coordinator.single_type_managers:
         if isinstance(manager.kv_cache_spec, MambaSpec):
-            if not isinstance(manager, AscendMambaManager) or not manager.supports_mamba_prefill_checkpoint(alignment):
+            if (
+                not _supports_detached_checkpoint(manager.kv_cache_spec)
+                or manager.kv_cache_spec.prefill_checkpoint_alignment != alignment
+            ):
                 return None
             groups.append(manager)
     if not groups or scheduler.kv_cache_manager.block_pool.get_num_free_blocks() <= len(groups):

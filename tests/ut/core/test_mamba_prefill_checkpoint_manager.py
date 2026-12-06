@@ -159,38 +159,22 @@ def test_stale_completion_after_preemption_does_not_touch_new_reservation():
     assert pool.get_num_free_blocks() == free
 
 
-@pytest.mark.parametrize("backend", ["GDN_ATTN", "MAMBA2"])
-def test_checkpoint_admission_uses_builder_capability(backend):
-    from dataclasses import replace
-
+@pytest.mark.parametrize(
+    ("backend", "pages", "expected"),
+    [("GDN_ATTN", 1, True), ("GDN_ATTN", 0, False), ("MAMBA2", 1, False), ("SHORT_CONV", 1, False)],
+)
+def test_detached_checkpoint_uses_native_mamba_spec(backend, pages, expected):
     from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
     from vllm.v1.kv_cache_interface import MambaSpec
 
-    from vllm_ascend.core.kv_cache_interface import AscendMambaSpec, with_mamba_checkpoint_targets
-    from vllm_ascend.patch.platform.patch_mamba_manager import AscendMambaManager
-
-    class TargetBuilder:
-        supports_mamba_checkpoint_targets = True
+    from vllm_ascend.patch.platform.patch_kv_cache_coordinator import _supports_detached_checkpoint
 
     spec = MambaSpec(
         block_size=1152,
         shapes=((8,),),
         dtypes=(torch.float32,),
         mamba_type=MambaAttentionBackendEnum[backend],
-        num_prefill_checkpoint_blocks=1,
+        num_prefill_checkpoint_blocks=pages,
         prefill_checkpoint_alignment=64,
     )
-    manager = object.__new__(AscendMambaManager)
-    manager.kv_cache_spec = with_mamba_checkpoint_targets(spec, object)
-    assert manager.kv_cache_spec is spec
-    assert not manager.supports_mamba_prefill_checkpoint(64)
-    marked = with_mamba_checkpoint_targets(spec, TargetBuilder)
-    assert isinstance(marked, AscendMambaSpec)
-    manager.kv_cache_spec = with_mamba_checkpoint_targets(marked, object)
-    assert not manager.supports_mamba_prefill_checkpoint(64)
-    manager.kv_cache_spec = pickle.loads(pickle.dumps(replace(marked, page_size_padded=4096)))
-    assert manager.kv_cache_spec.mamba_type == spec.mamba_type
-    assert manager.supports_mamba_prefill_checkpoint(64)
-    assert not manager.supports_mamba_prefill_checkpoint(128)
-    disabled = replace(spec, num_prefill_checkpoint_blocks=0)
-    assert with_mamba_checkpoint_targets(disabled, TargetBuilder) is disabled
+    assert _supports_detached_checkpoint(spec) is expected

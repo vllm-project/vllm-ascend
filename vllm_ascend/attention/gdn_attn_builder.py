@@ -403,7 +403,6 @@ def _split_gdn_batch(
 
 
 class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
-    supports_mamba_checkpoint_targets = True
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
     build_device_chunk_metadata = True
 
