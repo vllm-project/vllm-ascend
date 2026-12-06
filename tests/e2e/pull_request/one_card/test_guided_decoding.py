@@ -22,12 +22,10 @@ from unittest.mock import patch
 
 import jsonschema
 import pytest
-from vllm.exceptions import VLLMValidationError
 from vllm.outputs import RequestOutput
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 
 from tests.e2e.conftest import ModelName
-from vllm_ascend.utils import vllm_version_is
 
 os.environ["VLLM_BATCH_INVARIANT"] = "1"
 
@@ -136,10 +134,6 @@ def test_guided_auto_routes_structured_output_backends(vllm_runner):
     )
     prompts = [f"Return a JSON object with count set to 2 that fits this schema: {guidance_schema}"]
     inputs = vllm_runner.get_inputs(prompts)
-    if vllm_version_is("0.34.0"):
-        with pytest.raises(VLLMValidationError, match="already using 'xgrammar'.*'guidance'"):
-            vllm_runner.model.generate(inputs, sampling_params=guidance_params)
-    else:
-        outputs = vllm_runner.model.generate(inputs, sampling_params=guidance_params)
-        output_json = json.loads(outputs[0].outputs[0].text)
-        jsonschema.validate(instance=output_json, schema=guidance_schema)
+    outputs = vllm_runner.model.generate(inputs, sampling_params=guidance_params)
+    output_json = json.loads(outputs[0].outputs[0].text)
+    jsonschema.validate(instance=output_json, schema=guidance_schema)

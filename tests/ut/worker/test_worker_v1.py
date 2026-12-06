@@ -16,7 +16,6 @@ from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_hardware_profile
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState
-from vllm_ascend.utils import vllm_version_is
 
 init_cached_hf_modules_path = "vllm.utils.import_utils.init_cached_hf_modules"
 kw_module = importlib.import_module("vllm_ascend.model_executor.warmup.kernel_warmup")
@@ -2187,11 +2186,6 @@ class TestNPUWorkerWeightUpdate(TestBase):
         return worker
 
     def _model_refresh_hook(self, worker):
-        # The inherited finish hook refreshes the model runner after the base
-        # weights land: the release install resets LoRA state, vLLM main
-        # notifies the runner that the target weights were replaced.
-        if vllm_version_is("0.34.0"):
-            return worker.model_runner.reset_lora_state
         return worker.model_runner.on_target_weights_replaced
 
     @patch("vllm_ascend.worker.worker.get_ascend_config")
@@ -2357,8 +2351,6 @@ class TestNPUWorkerWeightUpdate(TestBase):
 
     @patch("vllm_ascend.worker.worker.get_ascend_config")
     def test_failed_finish_can_recover(self, mock_get_ascend_config):
-        from vllm.v1.worker import gpu_worker
-
         mock_get_ascend_config.return_value.weight_nz_mode = 0
         for mode in ("layerwise", "direct"):
             with self.subTest(mode=mode), patch.dict("os.environ", {"VLLM_RELOAD_MODE": mode}):
@@ -2373,12 +2365,9 @@ class TestNPUWorkerWeightUpdate(TestBase):
 
                 refresh.assert_not_called()
                 # vLLM #68041 ends a failed update session in either reload mode.
-                if not vllm_version_is("0.34.0") or (mode == "direct" and hasattr(gpu_worker, "direct_reload_enabled")):
-                    self.assertFalse(worker._weight_update_active)
-                    self.assertTrue(worker.has_incomplete_weight_update())
-                    worker.start_weight_update()
-                else:
-                    self.assertTrue(worker._weight_update_active)
+                self.assertFalse(worker._weight_update_active)
+                self.assertTrue(worker.has_incomplete_weight_update())
+                worker.start_weight_update()
                 worker.finish_weight_update()
                 self.assertFalse(worker._weight_update_active)
                 refresh.assert_called_once_with()

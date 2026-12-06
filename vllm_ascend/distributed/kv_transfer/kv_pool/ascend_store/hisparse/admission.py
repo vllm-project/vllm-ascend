@@ -10,8 +10,7 @@ from typing import TYPE_CHECKING, ClassVar
 
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.single_type_kv_cache_manager import HiSparseResidentManager
-
-from vllm_ascend.utils import vllm_version_is
+from vllm.v1.kv_cache_interface import HiSparsePageSpec
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -66,30 +65,8 @@ class AscendStoreHiSparseResidentManager(HiSparseResidentManager):
         )
 
 
-if TYPE_CHECKING or not vllm_version_is("0.34.0"):
-    from vllm.v1.kv_cache_interface import HiSparsePageSpec
+@dataclass(frozen=True, kw_only=True)
+class AscendStoreHiSparseResidentSpec(HiSparsePageSpec):
+    """Retain the native Resident page geometry and require slab alignment."""
 
-    @dataclass(frozen=True, kw_only=True)
-    class AscendStoreHiSparseResidentSpec(HiSparsePageSpec):
-        """Retain the native Resident page geometry and require slab alignment."""
-
-        requires_aligned_device_slab: ClassVar[bool] = True
-else:
-    from vllm.v1.kv_cache_interface import HiSparseResidentSpec
-    from vllm.v1.kv_cache_spec_registry import register_kv_cache_spec
-
-    @register_kv_cache_spec(
-        manager_class=AscendStoreHiSparseResidentManager,
-        uniform_type_base_spec=HiSparseResidentSpec,
-    )
-    @dataclass(frozen=True, kw_only=True)
-    class AscendStoreHiSparseResidentSpec(HiSparseResidentSpec):
-        """Keep Core's Resident geometry and prefill-window cap."""
-
-        requires_aligned_device_slab: ClassVar[bool] = True
-
-        def max_memory_usage_bytes(self, vllm_config: VllmConfig) -> int:
-            window_bytes = super().max_memory_usage_bytes(vllm_config)
-            max_context_pages = cdiv(vllm_config.model_config.max_model_len, self.block_size)
-            # The writable import tail can coexist with a full prefill window.
-            return min(window_bytes + self.page_size_bytes, max_context_pages * self.page_size_bytes)
+    requires_aligned_device_slab: ClassVar[bool] = True

@@ -30,10 +30,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     get_block_hashes,
     infer_cacheable_group_ids,
 )
-from vllm_ascend.utils import vllm_version_is
-
-if vllm_version_is("0.34.0"):
-    from vllm.v1.core.kv_cache_utils import eagle_proof_margin
 
 _CACHE_MISSING = object()
 _MANAGER_CLASS_CACHE_ATTR = "_manager_class_cache"
@@ -148,7 +144,7 @@ class AscendStoreCoordinator:
         self.kv_cache_groups = kv_cache_groups
         self.hash_block_size = hash_block_size
         self.lcm_block_size = scheduler_block_size
-        self.use_eagle = vllm_version_is("0.34.0") and use_eagle
+        self.use_eagle = False
         self.num_hash_lookahead_tokens = num_hash_lookahead_tokens
         self.retention_interval = retention_interval
         # Internal capability resolved from Core's cache plan, never an extra
@@ -170,12 +166,6 @@ class AscendStoreCoordinator:
                 "scheduler_block_size must be a multiple of each group's effective block_size"
             )
 
-        self.eagle_group_ids: set[int] = set()
-        if vllm_version_is("0.34.0"):
-            self.eagle_group_ids = {i for i, group in enumerate(kv_cache_groups) if group.is_eagle_group}
-        if self.use_eagle and not self.eagle_group_ids:
-            self.eagle_group_ids = set(range(len(kv_cache_groups)))
-
         self._verify_and_split_kv_cache_groups()
         # Do not keep the coordinator alive through its cache while GC is frozen.
         self._cached_reachable_masks = lru_cache(maxsize=_REACHABLE_MASK_CACHE_SIZE)(
@@ -196,13 +186,10 @@ class AscendStoreCoordinator:
             self.group_effective_specs.append(effective_spec)
             if group_id not in self.cacheable_group_ids:
                 continue
-            manager_cls = _get_manager_class(spec) if vllm_version_is("0.34.0") else group.manager_cls
+            manager_cls = group.manager_cls
 
             for existing_spec, group_ids, existing_cls in attention_groups:
-                same_policy = (
-                    vllm_version_is("0.34.0")
-                    or group.manager_config == self.kv_cache_groups[group_ids[0]].manager_config
-                )
+                same_policy = group.manager_config == self.kv_cache_groups[group_ids[0]].manager_config
                 if existing_spec == effective_spec and same_policy:
                     assert manager_cls is existing_cls, "Expected same manager class for identical KV cache specs."
                     group_ids.append(group_id)
@@ -214,30 +201,7 @@ class AscendStoreCoordinator:
             attention_groups,
             key=lambda item: not isinstance(item[0], FullAttentionSpec),
         )
-        self.eagle_attn_group_indices: set[int] = {
-            index
-            for index, (_, group_ids, _) in enumerate(self.attention_groups)
-            if any(group_id in self.eagle_group_ids for group_id in group_ids)
-        }
-        if self.use_eagle and not self.eagle_attn_group_indices:
-            self.eagle_attn_group_indices = set(range(len(self.attention_groups)))
-        self.eagle_reachable_group_ids: set[int] = {
-            group_id for index in self.eagle_attn_group_indices for group_id in self.attention_groups[index][1]
-        }
-        self.eagle_proof_margin_by_group: dict[int, int] = (
-            {
-                group_id: eagle_proof_margin(
-                    spec.block_size,
-                    self.hash_block_size,
-                    self.enable_partial_hash_hits and getattr(manager_cls, "supports_fine_grained_hash_lookup", False),
-                )
-                for index, (spec, group_ids, manager_cls) in enumerate(self.attention_groups)
-                if index in self.eagle_attn_group_indices and not isinstance(spec, MambaSpec)
-                for group_id in group_ids
-            }
-            if vllm_version_is("0.34.0")
-            else {}
-        )
+        self.eagle_proof_margin_by_group: dict[int, int] = {}
 
     def find_longest_cache_hit(
         self,
@@ -304,15 +268,6 @@ class AscendStoreCoordinator:
         reachable_boundaries: Sequence[int]
         if num_prompt_tokens is None:
             reachable_boundaries = range(self.lcm_block_size, aligned_token_len + 1, self.lcm_block_size)
-        elif vllm_version_is("0.34.0"):
-            reachable_boundaries = replay_boundaries(
-                num_prompt_tokens,
-                self.lcm_block_size,
-                use_eagle=bool(self.eagle_reachable_group_ids),
-            )
-            if not self.enable_partial_hash_hits:
-                # Whole-page lookups apply the EAGLE trim in the scheduler.
-                reachable_boundaries = tuple(sorted({*reachable_boundaries, max(0, num_prompt_tokens - 1)}))
         else:
             reachable_boundaries = replay_boundaries(num_prompt_tokens, self.num_hash_lookahead_tokens)
         masks: list[tuple[int, list[bool] | None]] = []
@@ -325,18 +280,13 @@ class AscendStoreCoordinator:
                 masks.append((num_chunks, None))
                 continue
             group = self.kv_cache_groups[group_id]
-            manager_cls = (
-                _get_manager_class(_unwrap_spec(get_group_layout(group)))
-                if vllm_version_is("0.34.0")
-                else group.manager_cls
-            )
+            manager_cls = group.manager_cls
             mask = _reachable_block_mask(
                 manager_cls,
                 start_block=0,
                 end_block=num_chunks,
                 alignment_tokens=self.lcm_block_size,
                 **self._manager_layout_args(group_id, spec),
-                **({"use_eagle": group_id in self.eagle_reachable_group_ids} if vllm_version_is("0.34.0") else {}),
                 retention_interval=retention_interval,
                 num_prompt_tokens=num_prompt_tokens,
                 reachable_boundaries=reachable_boundaries,
@@ -434,8 +384,6 @@ class AscendStoreCoordinator:
         return cast(BlockHashList, block_hashes)
 
     def _manager_layout_args(self, group_id: int, spec: KVCacheSpec) -> dict[str, Any]:
-        if vllm_version_is("0.34.0"):
-            return {"kv_cache_spec": spec}
         return {"block_size": spec.block_size, "manager_config": self.kv_cache_groups[group_id].manager_config}
 
     def _find_hit_blocks(
@@ -446,7 +394,6 @@ class AscendStoreCoordinator:
         *,
         apply_eagle: bool = True,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
-        eagle_indices = self.eagle_attn_group_indices if apply_eagle and vllm_version_is("0.34.0") else set()
         alignment_tokens = self.hash_block_size if self.enable_partial_hash_hits else self.lcm_block_size
         if len(self.attention_groups) == 1:
             spec, group_ids, manager_cls = self.attention_groups[0]
@@ -458,7 +405,6 @@ class AscendStoreCoordinator:
                 kv_cache_group_ids=group_ids,
                 block_pool=cast(BlockPool, cached_block_pool),
                 **self._manager_layout_args(group_ids[0], spec),
-                **({"drop_eagle_block": 0 in eagle_indices} if vllm_version_is("0.34.0") else {}),
                 alignment_tokens=alignment_tokens,
             )
             blocks_by_group: list[list[KVCacheBlock]] = [[] for _ in range(len(self.kv_cache_groups))]
@@ -472,38 +418,27 @@ class AscendStoreCoordinator:
         is_simple_hybrid = len(self.attention_groups) == 2 and isinstance(
             self.attention_groups[0][0], FullAttentionSpec
         )
-        eagle_verified: set[int] = set()
 
         while True:
             curr_hit_length = hit_length
 
-            for index, (spec, group_ids, manager_cls) in enumerate(self.attention_groups):
+            for spec, group_ids, manager_cls in self.attention_groups:
                 first_group_id = group_ids[0]
                 cached = hit_blocks_by_group[first_group_id]
                 if isinstance(spec, FullAttentionSpec) and cached is not None:
                     curr_hit_length = min(curr_hit_length, hit_length_by_group[first_group_id])
                     continue
 
-                drop_eagle_block = index in eagle_indices and index not in eagle_verified
-                max_group_length = curr_hit_length
-                if drop_eagle_block and not isinstance(spec, MambaSpec):
-                    margin = self.eagle_proof_margin_by_group.get(first_group_id, spec.block_size)
-                    max_group_length = min(curr_hit_length + margin, len(block_hashes) * self.hash_block_size)
                 hashes = self.block_hashes_for_spec(block_hashes, spec)
                 hit_blocks, new_hit_length = _find_longest_cache_hit(
                     manager_cls,
                     block_hashes=hashes,
-                    max_length=max_group_length,
+                    max_length=curr_hit_length,
                     kv_cache_group_ids=group_ids,
                     block_pool=cast(BlockPool, cached_block_pool),
                     **self._manager_layout_args(group_ids[0], spec),
-                    **({"drop_eagle_block": drop_eagle_block} if vllm_version_is("0.34.0") else {}),
                     alignment_tokens=alignment_tokens,
                 )
-                if drop_eagle_block:
-                    eagle_verified.add(index)
-                elif new_hit_length < curr_hit_length:
-                    eagle_verified.clear()
                 curr_hit_length = new_hit_length
                 for group_id, blocks in zip(group_ids, hit_blocks, strict=True):
                     hit_blocks_by_group[group_id] = blocks

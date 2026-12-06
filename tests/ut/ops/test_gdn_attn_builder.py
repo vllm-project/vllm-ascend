@@ -51,7 +51,6 @@ from vllm_ascend.ops.triton.fla.utils import (
     prepare_update_chunk_offsets as runtime_prepare_update_chunk_offsets,
 )
 from vllm_ascend.ops.triton.mamba import cached_decode as cached_decode_module
-from vllm_ascend.utils import vllm_version_is
 
 
 @pytest.mark.parametrize("builder_cls", [AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder])
@@ -1348,13 +1347,10 @@ def test_checkpoint_offsets_follow_each_groups_reserved_page(monkeypatch):
     config.cache_config.hash_block_size = 16
     config.cache_config.cache_hit_alignment_tokens = 128
     checkpoint_alignment: dict[str, object]
-    if vllm_version_is("0.34.0"):
-        checkpoint_alignment = {"get_kv_cache_checkpoint_alignment": lambda _: 16}
-    else:
-        checkpoint_alignment = {
-            "get_cache_checkpoint_alignment": lambda: 16,
-            "requires_grid_checkpoint_alignment": False,
-        }
+    checkpoint_alignment = {
+        "get_cache_checkpoint_alignment": lambda: 16,
+        "requires_grid_checkpoint_alignment": False,
+    }
     config.compilation_config.static_forward_context = {
         name: Mock(
             spec=AscendGatedDeltaNetAttention,

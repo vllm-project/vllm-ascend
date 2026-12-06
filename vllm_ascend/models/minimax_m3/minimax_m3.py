@@ -91,6 +91,7 @@ from vllm.model_executor.models.utils import (
 from vllm.sequence import IntermediateTensors
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
     get_kv_quant_mode,
@@ -119,13 +120,10 @@ from vllm_ascend.models.minimax_m3.msa_m3 import (
     _use_fused_qkv_indexer,
 )
 from vllm_ascend.ops.mmrs import SequenceParallelMMReduceScatterOp
-from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type, vllm_version_is
+from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 from vllm_ascend.worker.v2.pp_transport import (
     make_empty_intermediate_tensors as make_pp_empty_intermediate_tensors,
 )
-
-if not vllm_version_is("0.34.0"):
-    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 
 _FP8_E4M3_MAX = 448.0
 _MAX_FUSED_QKNORM_ROPE_CACHE_INSERT_TOKENS = 262144
@@ -360,13 +358,11 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
     def get_attn_backend(self) -> type[AscendMiniMaxM3SparseBackend]:
         return self.attn_backend
 
-    if not vllm_version_is("0.34.0"):
-
-        def get_kv_cache_config(self, vllm_config: VllmConfig):
-            spec = self.get_kv_cache_spec(vllm_config)
-            if spec is None:
-                return None
-            return FullAttentionManager.layer_config(spec)
+    def get_kv_cache_config(self, vllm_config: VllmConfig):
+        spec = self.get_kv_cache_spec(vllm_config)
+        if spec is None:
+            return None
+        return FullAttentionManager.layer_config(spec)
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec | None:
         return FullAttentionSpec(
@@ -1216,19 +1212,12 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
             else:
                 hidden_states = self.embed_input_ids(input_ids)
             residual = None
-            remote_aux_hidden_states: list[torch.Tensor] = []
             aux_hidden_states: list[torch.Tensor] = []
             self._maybe_add_hidden_state(aux_hidden_states, 0, hidden_states, residual)
         else:
             assert intermediate_tensors is not None
             hidden_states = intermediate_tensors["hidden_states"]
             residual = intermediate_tensors["residual"]
-            # v0.34.0 relays earlier stages' aux slots through the PP tensors;
-            # vLLM main instead merges them in the runner, so this returns [].
-            # Only this stage's own captures are packed into the outgoing
-            # payload: re-packing the relayed slots would duplicate them and
-            # shift the local slot keys.
-            remote_aux_hidden_states = self.collect_remote_aux_hidden_states(intermediate_tensors)
             # Annotated in the first-rank branch above; mypy flags a redefinition.
             aux_hidden_states = []
 
@@ -1286,7 +1275,6 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
 
         # Order the states by global layer position: everything relayed by the
         # upstream stages comes before this stage's own captures.
-        aux_hidden_states = remote_aux_hidden_states + aux_hidden_states
         if len(aux_hidden_states) > 0:
             return hidden_states, aux_hidden_states
 

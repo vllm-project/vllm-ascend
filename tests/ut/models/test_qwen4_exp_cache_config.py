@@ -31,7 +31,6 @@ from vllm_ascend.models.qwen4_exp.cache_config import (
     make_slab_view,
 )
 from vllm_ascend.platform import NPUPlatform
-from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2 import attn_utils as attn_utils_v2
 
 
@@ -829,7 +828,7 @@ def test_platform_builder_uses_qwen_pool_accounting(override) -> None:
     assert builder._get_pool_bytes_per_block(config, groups) == pool_bytes
     # On main, Core passes the settled block count to the materializer.
     expected_blocks = override if override is not None else 3
-    num_blocks = 3 if vllm_version_is("0.34.0") else expected_blocks
+    num_blocks = expected_blocks
     result = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=num_blocks)
     expected = get_qwen4_exp_kv_cache_config(config, groups, 3 * pool_bytes)
     assert result.num_blocks == expected_blocks
@@ -913,15 +912,12 @@ def _qsa_page_test_config(manager_block_size, *, user_specified_block_size=False
 
 def _create_qsa_metadata_builders(group, cache_group, runtime_config, device, kernel_block_size):
     kwargs = {}
-    if not vllm_version_is("0.34.0"):
-        from vllm.v1.kv_cache_interface import KVCacheGroup
+    from vllm.v1.kv_cache_interface import KVCacheGroup
 
-        from tests.ut.kvpp_utils import make_layer_cache_configs
-        from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts
+    from tests.ut.kvpp_utils import make_layer_cache_configs
+    from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts
 
-        kwargs["kv_cache_group"] = KVCacheGroup.from_layers(
-            make_layer_cache_configs(get_group_layer_layouts(cache_group))
-        )
+    kwargs["kv_cache_group"] = KVCacheGroup.from_layers(make_layer_cache_configs(get_group_layer_layouts(cache_group)))
     group.create_metadata_builders(runtime_config, device, kernel_block_size=kernel_block_size, **kwargs)
 
 

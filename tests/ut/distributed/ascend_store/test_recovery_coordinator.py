@@ -20,7 +20,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     get_block_hashes,
 )
-from vllm_ascend.utils import vllm_version_is
 
 
 def chunk_hashes_for_block_size(hashes, hash_size, block_size):
@@ -352,10 +351,7 @@ def test_replay_boundary_core_signature_compatibility(monkeypatch):
     coord = _make_coord([KVCacheGroupSpec(["L0"], _mamba_align())], hash_block_size=8, retention_interval=0)
     coord.num_hash_lookahead_tokens = 4
     coord.store_mask(64, num_prompt_tokens=65)
-    if vllm_version_is("0.34.0"):
-        replay.assert_called_once_with(65, 32, use_eagle=False)
-    else:
-        replay.assert_called_once_with(65, 4)
+    replay.assert_called_once_with(65, 4)
 
 
 @pytest.mark.parametrize("partial_hits", [False, True])
@@ -418,11 +414,11 @@ def test_store_mask_retention_interval_zero_eagle_keeps_lookup_tail():
     assert masks[0] == [True] * 3
     # Whole-page external lookup does not drop: keep its tail at 96 too.
     # Main retains both the hash-proven resend and the extension boundary.
-    tails = (7, 8, 11) if vllm_version_is("0.34.0") else (7, 11)
+    tails = (7, 11)
     assert masks[1] == [i in tails for i in range(12)]
     # Aligned num_prompt=96 -> boundaries 32 (resend) and 64 (longer sibling).
     masks = coord.store_mask(96, num_prompt_tokens=96)
-    tails = (3, 4, 7, 8) if vllm_version_is("0.34.0") else (7, 11)
+    tails = (7, 11)
     assert masks[1] == [i in tails for i in range(12)]
 
 
@@ -452,7 +448,7 @@ def test_store_mask_retention_interval_zero_eagle_round_trip(num_prompt_tokens):
 
     _masks, hit = coord.find_longest_cache_hit(
         hashes,
-        max_length=96 if vllm_version_is("0.34.0") else num_prompt_tokens - lookahead_tokens,
+        max_length=num_prompt_tokens - lookahead_tokens,
         cached_block_pool=ExternalCachedBlockPool(
             coord.hash_block_size, exists, num_hash_lookahead_tokens=lookahead_tokens
         ),
@@ -511,7 +507,7 @@ def test_lookup_with_eagle_pops_last_full_attention_block():
     hs = _hashes(4)
     cmap = ExternalCachedBlockPool(16, {(0, bytes(h)) for h in hs})
     # The main scheduler bounds lookup by hashes with enough known tokens.
-    lookup_len = 64 if vllm_version_is("0.34.0") else 64 - coord.num_hash_lookahead_tokens
+    lookup_len = 64 - coord.num_hash_lookahead_tokens
     _masks, hit = coord.find_longest_cache_hit(hs, max_length=lookup_len, cached_block_pool=cmap)
     # 4 blocks present, eagle pops 1 → 3 blocks = 48 tokens.
     assert hit == 48
@@ -532,7 +528,7 @@ def test_load_mask_with_eagle_does_not_double_prune_full_attention():
     hs = _hashes(4)
     cmap = ExternalCachedBlockPool(16, {(0, bytes(h)) for h in hs})
     # The main scheduler bounds lookup by hashes with enough known tokens.
-    lookup_len = 64 if vllm_version_is("0.34.0") else 64 - coord.num_hash_lookahead_tokens
+    lookup_len = 64 - coord.num_hash_lookahead_tokens
     _masks, hit = coord.find_longest_cache_hit(hs, max_length=lookup_len, cached_block_pool=cmap)
     assert hit == 48  # eagle popped 1 block
 
@@ -556,7 +552,7 @@ def test_load_mask_with_eagle_hybrid_full_plus_swa():
     exists = {(g, bytes(h)) for g in (0, 1) for h in hs}
     cmap = ExternalCachedBlockPool(16, exists)
     # The main scheduler bounds lookup by hashes with enough known tokens.
-    lookup_len = 64 if vllm_version_is("0.34.0") else 64 - coord.num_hash_lookahead_tokens
+    lookup_len = 64 - coord.num_hash_lookahead_tokens
     _masks, hit = coord.find_longest_cache_hit(hs, max_length=lookup_len, cached_block_pool=cmap)
     # FullAttn dictates the convergence; eagle pops one block off it.
     assert hit == 48
@@ -607,10 +603,9 @@ def test_lookup_with_eagle_hybrid_full_plus_mamba_no_overrun():
     coord = _make_coord(groups, hash_block_size=16, use_eagle=True)
     hs = _hashes(4)
     exists = {(g, bytes(h)) for g in (0, 1) for h in hs}
-    if not vllm_version_is("0.34.0"):
-        # The recurrent snapshot exists at 64, while full attention has
-        # hashes only through 48.
-        exists.remove((0, bytes(hs[-1])))
+    # The recurrent snapshot exists at 64, while full attention has
+    # hashes only through 48.
+    exists.remove((0, bytes(hs[-1])))
     cmap = ExternalCachedBlockPool(16, exists)
     _masks, hit = coord.find_longest_cache_hit(hs, max_length=64, cached_block_pool=cmap)
     # FullAttn matches 4 blocks, eagle pops 1 -> 48 verified tokens. The
@@ -637,11 +632,7 @@ def test_eagle_flag_propagates_to_all_merged_swa_groups():
     ]
     lookahead_tokens = 3
     coord = _make_coord(groups, hash_block_size=16, use_eagle=True, num_hash_lookahead_tokens=lookahead_tokens)
-    if vllm_version_is("0.34.0"):
-        assert coord.eagle_group_ids == {2}
-        assert coord.eagle_reachable_group_ids == {1, 2}
-    else:
-        assert [ids for _, ids, _ in coord.attention_groups] == [[0], [1, 2]]
+    assert [ids for _, ids, _ in coord.attention_groups] == [[0], [1, 2]]
 
     # Save side: both SWA groups must produce identical (eagle-shifted) masks.
     prompt_tokens = 130
@@ -660,7 +651,7 @@ def test_eagle_flag_propagates_to_all_merged_swa_groups():
                 exists.add((g_idx, bytes(ghashes[i])))
     _masks, hit = coord.find_longest_cache_hit(
         hs,
-        max_length=128 if vllm_version_is("0.34.0") else prompt_tokens - lookahead_tokens,
+        max_length=prompt_tokens - lookahead_tokens,
         cached_block_pool=ExternalCachedBlockPool(16, exists, num_hash_lookahead_tokens=lookahead_tokens),
     )
     assert hit == 64
@@ -698,7 +689,7 @@ def test_dsv4_five_group_eagle_store_lookup_round_trip():
 
     _masks, hit = coord.find_longest_cache_hit(
         hashes,
-        max_length=token_len if vllm_version_is("0.34.0") else token_len - lookahead_tokens,
+        max_length=token_len - lookahead_tokens,
         cached_block_pool=ExternalCachedBlockPool(
             coord.hash_block_size, exists, num_hash_lookahead_tokens=lookahead_tokens
         ),

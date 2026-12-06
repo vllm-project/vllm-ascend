@@ -25,7 +25,6 @@ from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.config import iter_rope_parameters
 
 from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
-from vllm_ascend.utils import vllm_version_is
 
 # Import the target wrapper first so the upstream decoder resolves Ascend QSA
 # and HyperConnection components before the MTP module is initialized.
@@ -108,41 +107,11 @@ def _remap_modelslim_mtp_layer_ids(
 _upstream_make_draft_vllm_config = upstream_mtp._make_draft_vllm_config
 
 
-def _align_draft_rope_with_target(vllm_config: VllmConfig) -> None:
-    """Keep the v0.34.0 Qwen4Exp MTP draft on the target's RoPE contract.
-
-    vLLM rebuilds the draft ``ModelConfig`` without propagating the target's
-    ``language_model_only`` option.  By this point the target has already had
-    M-RoPE removed, so mirror that canonical transformation onto the draft.
-    """
-    if not vllm_version_is("0.34.0"):
-        # vLLM #69882 keeps M-RoPE to match the multimodal QSA cache layout.
-        return
-    from vllm.model_executor.models.config import _strip_qwen4_exp_mrope
-
-    speculative_config = vllm_config.speculative_config
-    if speculative_config is None or speculative_config.draft_model_config is None:
-        return
-
-    target_model_config = getattr(speculative_config, "target_model_config", None)
-    if target_model_config is None:
-        target_model_config = vllm_config.model_config
-    draft_model_config = speculative_config.draft_model_config
-    if (
-        getattr(target_model_config, "uses_mrope", None) is False
-        and getattr(draft_model_config, "uses_mrope", None) is True
-    ):
-        _strip_qwen4_exp_mrope(draft_model_config)
-
-
 def _make_draft_vllm_config(
     vllm_config: VllmConfig,
     mtp_start_layer_idx: int,
     num_mtp_layers: int | None = None,
 ) -> VllmConfig:
-    # Align the speculator-owned config before upstream derives the runtime
-    # draft config and its QSA cache specs from it.
-    _align_draft_rope_with_target(vllm_config)
     # Run before the Qwen4Exp MTP layers construct their rotary embeddings so
     # graph capture cannot retain an undersized cache.
     _align_qwen4_exp_mtp_position_cache(vllm_config)

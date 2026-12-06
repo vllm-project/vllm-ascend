@@ -11,6 +11,7 @@ from vllm.config import VllmConfig
 # Both supported versions expose planning helpers in kv_cache_planning.
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
+    KVCacheGroup,
     KVCacheTensor,
 )
 
@@ -28,10 +29,6 @@ from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
     get_current_hardware_profile,
 )
-from vllm_ascend.utils import vllm_version_is
-
-if not vllm_version_is("0.34.0"):
-    from vllm.v1.kv_cache_interface import KVCacheGroup
 
 STATE_RING_ROWS = 32
 
@@ -135,7 +132,7 @@ def is_deepseek_v41_cache(specs_or_groups):
     else:
         specs = []
         for item in specs_or_groups:
-            if not vllm_version_is("0.34.0") and isinstance(item, KVCacheGroup):
+            if isinstance(item, KVCacheGroup):
                 specs.extend(item.kv_cache_specs.values())
                 continue
             spec = getattr(item, "kv_cache_spec", item)
@@ -266,7 +263,7 @@ def make_cache_groups(grouped_specs):
 def _specs_from_groups(groups):
     specs = {}
     for group in groups:
-        if not vllm_version_is("0.34.0") and not isinstance(group, KVCacheGroupSpec):
+        if not isinstance(group, KVCacheGroupSpec):
             specs.update(group.kv_cache_specs)
             continue
         for name in group.layer_names:

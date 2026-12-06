@@ -42,7 +42,6 @@ from vllm_ascend.distributed.eplb.eplb_state import (
 from vllm_ascend.distributed.eplb.explicit_transfer import stage_explicit_layer_transfer
 from vllm_ascend.distributed.eplb.placement import ACTIVE_STATIC_CONTROLLER
 from vllm_ascend.distributed.eplb.policy import PreparedLoadStats
-from vllm_ascend.utils import vllm_version_is
 
 _PATCH_MARKER = "_vllm_ascend_eplb_patch"
 # Old async APIs pass one target layer at a time. Preserve the augmented full
@@ -999,12 +998,6 @@ def _patch_static_weight_loading() -> None:
 
 
 def _patch_async_move_to_workspace() -> None:
-    if vllm_version_is("0.34.0"):
-        original_move = _eplb_state._move_to_workspace
-        if not getattr(original_move, _PATCH_MARKER, False):
-            _eplb_state._move_to_workspace = _wrap_move_to_workspace(original_move)
-        return
-
     base_state = _eplb_state.EplbState.model_state_cls
     if getattr(base_state._move_to_workspace, _PATCH_MARKER, False):
         return
@@ -1016,10 +1009,6 @@ def _patch_async_move_to_workspace() -> None:
     _eplb_state.EplbState.model_state_cls = AscendEplbModelState
 
 
-if vllm_version_is("0.34.0"):
-    _patch_eplb_policy_config()
-    _patch_eplb_communicator_config()
-    _patch_parallel_config()
 _patch_initial_expert_layout()
 _patch_communicator_factory()
 _patch_explicit_transfer_execution()

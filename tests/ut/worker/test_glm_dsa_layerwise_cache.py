@@ -30,7 +30,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
     apply_layerwise_kv_cache_plan,
     get_layerwise_reuse_backing_bytes,
 )
-from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2 import attn_utils
 
 
@@ -99,7 +98,7 @@ def test_glm_dsa_reuses_mla_and_indexer_and_preserves_views(monkeypatch, dtype):
         specs[name] = replace(specs[name], is_draft=True)
 
     builder = AscendKVCacheConfigBuilder()
-    builder_inputs = specs if vllm_version_is("0.34.0") else make_layer_cache_configs(specs)
+    builder_inputs = make_layer_cache_configs(specs)
     groups = builder.get_kv_cache_groups(runtime, builder_inputs)
     assert len(groups) == 1 and len(groups[0].layer_names) == 101
     bytes_per_block = builder._get_pool_bytes_per_block(runtime, groups)

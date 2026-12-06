@@ -215,20 +215,18 @@ def test_bilateral_chunks_copy_each_token_once(
         (4, 4, 2, 8, 2, 2),
     ],
 )
-@pytest.mark.parametrize("mamba_type", ["MAMBA1", "MAMBA2", "GDN_ATTN"])
+@pytest.mark.parametrize("mamba_type", ["MAMBA2", "GDN_ATTN"])
 @pytest.mark.parametrize("replicated", [False, True])
 def test_mamba_dcp_preserves_tp_state_bytes(
     worker, monkeypatch, producers, p_tp, d_tp, p_dcp, d_dcp, p_pcp, d_pcp, mamba_type, replicated
 ):
     """DCP must neither drop TP state shards nor apply attention token stripes."""
-    backends = SimpleNamespace(MAMBA1="MAMBA1", MAMBA2="MAMBA2", GDN_ATTN="GDN_ATTN")
+    backends = SimpleNamespace(MAMBA2="MAMBA2", GDN_ATTN="GDN_ATTN")
     monkeypatch.setattr(base_worker, "MambaAttentionBackendEnum", backends)
-    if mamba_type == "MAMBA1":
-        monkeypatch.setattr(base_worker, "vllm_version_is", lambda version: version == "0.34.0")
     monkeypatch.setattr(
         base_worker, "torch", SimpleNamespace(tensor=lambda *args, **kwargs: SimpleNamespace(element_size=lambda: 1))
     )
-    widths = {"MAMBA1": (16,), "MAMBA2": (16, 8, 8), "GDN_ATTN": (8, 8, 16)}[mamba_type]
+    widths = {"MAMBA2": (16, 8, 8), "GDN_ATTN": (8, 8, 16)}[mamba_type]
 
     def shard(tp, rank):
         # Build each TP shard from global projection/state bytes independently
