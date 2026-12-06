@@ -1,0 +1,8 @@
+pr: 24628
+entries:
+  - category: performance
+    text: >-
+      Reduced PCP communication during eligible DeepSeek V4.1 Flash prefill
+      on Ascend A2 by broadcasting retained decoder replay rows from their owner.
+    model: deepseek-v4.1
+    hardware: [A2]

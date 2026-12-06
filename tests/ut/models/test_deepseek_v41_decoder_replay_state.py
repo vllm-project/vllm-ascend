@@ -11,11 +11,15 @@ import pytest
 import torch
 from vllm.config import CUDAGraphMode, get_current_vllm_config
 
+from vllm_ascend.ascend_forward_context import PCP_REPLAY_BROADCAST_KEY, PCPReplayBroadcast
 from vllm_ascend.attention.utils import uses_pcp_sharded_layout
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.models.deepseek_v41 import decoder_replay_state as replay_mod
 from vllm_ascend.models.deepseek_v41.decoder_replay_layers import AscendDecoderReplayLayers
 from vllm_ascend.models.deepseek_v41.engram.model_state import EngramModelState
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
+from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 
 
 @pytest.fixture
@@ -186,6 +190,45 @@ def test_pcp_decoder_replay_keeps_only_original_tail_owners(state, local_end, ex
     assert kept_lens.tolist() == [expected_kept]
     assert padded == 2
     assert replay_start.tolist() == [6]
+
+
+@pytest.mark.parametrize(
+    ("lengths", "kept", "prefill", "as_decode", "device", "owner"),
+    [
+        ([32], [4], [True], None, AscendDeviceType.A2, 0),
+        ([26, 26], [2, 2], [True, True], None, AscendDeviceType.A2, 1),
+        ([32, 24], [5, 3], [True, True], None, AscendDeviceType.A2, None),
+        ([32, 24], [4, 3], [True, False], None, AscendDeviceType.A2, None),
+        ([32, 24], [4, 3], [True, True], [False, True], AscendDeviceType.A2, None),
+        ([32], [4], [True], None, AscendDeviceType.A3, None),
+    ],
+    ids=["rank-zero", "shared-nonzero-owner", "split-tail", "mixed", "prefill-as-decode", "unsupported-device"],
+)
+def test_pcp_replay_broadcast_owner(state, monkeypatch, lengths, kept, prefill, as_decode, device, owner):
+    state.config.parallel_config.enable_eplb = False
+    state.config.aux_output_config = SimpleNamespace(enable_return_routed_experts=False)
+    monkeypatch.setattr(replay_mod, "get_ascend_config", lambda: SimpleNamespace(enable_force_eplb=False))
+    monkeypatch.setattr(replay_mod, "get_current_hardware_profile", lambda: get_hardware_profile(device))
+    monkeypatch.setattr(replay_mod, "get_node_count", lambda: 1)
+
+    batch = SimpleNamespace(
+        num_reqs=len(lengths),
+        query_start_loc_np=np.array([0, *np.cumsum(lengths)], dtype=np.int32),
+        is_prefilling_np=np.array(prefill),
+        prefill_runs_as_decode_np=None if as_decode is None else np.array(as_decode),
+    )
+    manager = AscendPCPManager.__new__(AscendPCPManager)
+    manager.pcp_world_size, manager.dcp_world_size = 4, 1
+    manager.shard_decode_requests = False
+    manager.device = torch.device("cpu")
+    manager._build_batch_layout(
+        np.array(lengths),
+        np.zeros(len(lengths), dtype=np.int32),
+        replay_mod.apply_prefill_as_decode_mask(batch.is_prefilling_np, batch.prefill_runs_as_decode_np),
+        batch.query_start_loc_np,
+    )
+    context = SimpleNamespace(global_batch=batch, rank_segments=manager._rank_segments)
+    assert state._get_pcp_replay_owner(context, np.array(kept)) == owner
 
 
 def test_pcp_short_cold_prefill_keeps_ordinary_replay(state):
@@ -474,8 +517,10 @@ def test_replay_metadata_preserves_pcp_layout_contract(
 @pytest.mark.parametrize("mode", [CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE])
 def test_graph_step_clears_previous_replay(state, mode):
     state.layers.rows = torch.arange(2)
+    state.pcp_replay_broadcast = PCPReplayBroadcast(0, state.layers.rows)
     state.prepare(inputs(), mode)
     assert state.layers.rows is None
+    assert state.pcp_replay_broadcast is None
     state._gather.assert_not_called()
 
 
@@ -617,6 +662,7 @@ def test_replay_context_preserves_moe_cursor_and_restores_mc2(state, monkeypatch
     monkeypatch.setattr(replay_mod, "get_tp_group", lambda: SimpleNamespace(world_size=2, rank_in_group=0))
     outer = SimpleNamespace(
         attn_metadata={"original": object()},
+        additional_kwargs={},
         slot_mapping={"original": torch.arange(4)},
         is_padding=original_padding[:2] if sequence_parallel else original_padding,
         moe_layer_index=21,
@@ -626,6 +672,8 @@ def test_replay_context_preserves_moe_cursor_and_restores_mc2(state, monkeypatch
     state.dp_tokens = torch.tensor([4, 2])
     state.rows[:4] = torch.tensor([0, 2, 99, 99])
     state.layers.rows = state.rows[:2] if compact else None
+    if compact and not sequence_parallel:
+        state.pcp_replay_broadcast = PCPReplayBroadcast(0, torch.tensor([11, 22]))
     state.metadata = {"compacted": object()}
     mask = torch.tensor([False, True, False, True, True, False])
     saved_mask = mask.clone()
@@ -655,12 +703,14 @@ def test_replay_context_preserves_moe_cursor_and_restores_mc2(state, monkeypatch
                 [True, True, False, False, False, False] if compact else [True, False, True, False, False, False]
             )
             assert inner.moe_layer_index == 21
+            assert inner.additional_kwargs.get(PCP_REPLAY_BROADCAST_KEY) is state.pcp_replay_broadcast
             inner.moe_layer_index += 19
             if fail:
                 raise RuntimeError("decoder failure")
     except RuntimeError:
         assert fail
     assert current[0] is outer and outer.moe_layer_index == 21
+    assert PCP_REPLAY_BROADCAST_KEY not in outer.additional_kwargs
     assert torch.equal(mask, saved_mask)
     assert torch.equal(original_padding, torch.tensor([False, True, False, True]))
     assert gather_padding.call_count == int(sequence_parallel)
