@@ -44,7 +44,7 @@ a2:
   accuracy:
     nightly:
       - name: accuracy-group-1
-        os: linux-aarch64-a2b3-1
+        os: linux-aarch64-a2b1b3-1-hk-001
         model_list:
           - Qwen3-VL-8B-Instruct-W8A8
           - Qwen3-8B
