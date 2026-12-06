@@ -28,6 +28,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import (
     MooncakePullConnectorWorker,
     MooncakePullRecvingThread,
 )
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import MooncakeKVConnectorStats
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     SizedDict,
     group_concurrent_contiguous,
@@ -63,6 +64,7 @@ def _flatten_chunks(
 def make_thread(*, thread_cls=MooncakePullRecvingThread, **overrides: object) -> MooncakePullRecvingThread:
     thread = thread_cls.__new__(thread_cls)
     thread.staging_reader = None
+    thread.xfer_stats = MooncakeKVConnectorStats()
     thread.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=16))
     thread.pull_transfer_mode = "batch"
     thread.tp_rank = 0
@@ -1328,6 +1330,55 @@ def test_execute_bucket_calls_mooncake_and_raises_on_negative_return() -> None:
     with pytest.raises(RuntimeError, match="transfer failed"):
         thread._execute_tp_transfer_bucket(0, 0, 0, 1, 1, 1, remote, entries)
     post_read.assert_called_once_with()
+
+
+def test_execute_bucket_records_transfer_stats() -> None:
+    thread = make_thread(engine=MagicMock())
+
+    def append_addresses(**kwargs):
+        kwargs["src_list"].append(np.array([1000], dtype=np.uint64))
+        kwargs["dst_list"].append(np.array([2000], dtype=np.uint64))
+        kwargs["length_list"].append(np.array([128, 64], dtype=np.uint64))
+
+    thread._append_spec_transfer_addresses = MagicMock(side_effect=append_addresses)  # type: ignore[method-assign]
+    remote = make_pp_metadata()
+    entries = {0: {(0, 0): [("request", [1], [2])]}}
+
+    thread.engine.batch_transfer_sync_read.return_value = 0
+    thread._execute_tp_transfer_bucket(0, 0, 0, 1, 1, 1, remote, entries)
+
+    assert thread.xfer_stats.num_successful_transfers == 1
+    assert thread.xfer_stats.data["bytes_transferred"] == [192]
+    assert len(thread.xfer_stats.data["transfer_duration"]) == 1
+    assert 0 <= thread.xfer_stats.data["transfer_duration"][0] < 1.0
+    assert thread.xfer_stats.data["num_failed_transfers"] == []
+
+    thread.engine.batch_transfer_sync_read.return_value = -1
+    with pytest.raises(RuntimeError, match="transfer failed"):
+        thread._execute_tp_transfer_bucket(0, 0, 0, 1, 1, 1, remote, entries)
+
+    # A failed bucket counts one failure and adds no success sample.
+    assert thread.xfer_stats.data["num_failed_transfers"] == [1]
+    assert thread.xfer_stats.num_successful_transfers == 1
+
+
+def test_worker_get_kv_connector_stats_drains_pull_thread_samples() -> None:
+    worker = MooncakePullConnectorWorker.__new__(MooncakePullConnectorWorker)
+    worker.xfer_stats = MooncakeKVConnectorStats()
+    thread = make_thread(engine=MagicMock())
+    thread.xfer_stats.record_transfer(0.25, 2**20)
+    thread.xfer_stats.record_failed_transfer()
+    worker._recving_thread = thread
+
+    stats = worker.get_kv_connector_stats()
+
+    assert stats is not None
+    assert stats.num_successful_transfers == 1
+    assert stats.data["bytes_transferred"] == [2**20]
+    assert stats.data["num_failed_transfers"] == [1]
+    # The thread interval is drained, and an empty interval reports nothing.
+    assert thread.xfer_stats.is_empty()
+    assert worker.get_kv_connector_stats() is None
 
 
 def test_execute_bucket_uses_selected_pcp_endpoint_and_addresses() -> None:
