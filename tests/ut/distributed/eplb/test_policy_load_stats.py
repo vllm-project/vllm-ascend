@@ -9,9 +9,11 @@ import pytest
 import torch
 from vllm.distributed.eplb import eplb_state as upstream_eplb_state
 
+from vllm_ascend.ascend_config import StairConfig
 from vllm_ascend.distributed.eplb import eplb_state as state_module
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState
 from vllm_ascend.distributed.eplb.policy import PreparedLoadStats
+from vllm_ascend.distributed.eplb.policy.stair import StairEplbPolicy
 
 
 def _custom_policy():
@@ -179,6 +181,47 @@ def test_collect_global_load_stats_maps_physical_to_logical(monkeypatch):
         cpu_group,
         device_group,
     ]
+
+
+def test_collect_global_load_stats_preserves_stair_steps(monkeypatch):
+    cpu_group = object()
+    device_group = object()
+    monkeypatch.setattr(
+        state_module,
+        "get_eplb_group",
+        lambda: SimpleNamespace(cpu_group=cpu_group, device_group=device_group),
+    )
+
+    def add_remote_sample(value, *, group):
+        if group is cpu_group:
+            value[1] += 1
+        else:
+            assert group is device_group
+            value[1] += value.new_tensor([20, 40])
+
+    monkeypatch.setattr(state_module, "all_reduce", add_remote_sample)
+    model_state = _model_state(
+        model=SimpleNamespace(num_logical_experts=2),
+        physical_to_logical_map=torch.tensor([[0, 1]]),
+        expert_load_window=torch.tensor([[[5, 10]], [[8, 16]], [[2, 4]], [[99, 99]]]),
+    )
+    state = AscendEplbState.__new__(AscendEplbState)
+    state.policy = StairEplbPolicy(StairConfig(load_window_bins=2))
+    state.model_states = {"model": model_state}
+    state.expert_load_window_size = 4
+    state._local_load_collection_mask = torch.tensor([1, 0, 1, 1])
+    state._physical_load_sample_slots = torch.tensor([2, -1, 0, 1])
+    state._num_recorded_load_steps = 4
+    state._load_stats_window_start_index = 0
+
+    result = state.collect_global_load_stats()
+
+    assert result is not None
+    assert result["model"].sample_counts is None
+    torch.testing.assert_close(
+        result["model"].values,
+        torch.tensor([[[2, 4]], [[20, 40]], [[5, 10]], [[8, 16]]]),
+    )
 
 
 def test_maps_aggregated_physical_stats_to_logical():
