@@ -148,6 +148,7 @@ class NPUModelRunner310V2(NPUModelRunner):
         make_buffer = self._make_metadata_buffer
         self._decode_req_indices = make_buffer(self.max_num_reqs, torch.int64, pin_memory)
         self._decode_input_indices = make_buffer(self.max_num_reqs, torch.int64, pin_memory)
+        self._decode_index_copy_done: torch.npu.Event | None = None
         self._draft_positions = make_buffer(self.max_num_tokens, torch.int64, pin_memory)
         self._draft_src = make_buffer(self.max_num_tokens, torch.int64, pin_memory)
         self._idx_mapping = make_buffer(self.max_num_reqs, torch.int32, pin_memory)
@@ -349,6 +350,7 @@ class NPUModelRunner310V2(NPUModelRunner):
                 query_start_loc_np,
                 batch_desc.cg_mode,
                 batch_desc.num_reqs,
+                uniform_query_len=getattr(batch_desc, "uniform_token_count", None),
             )
         self.input_buffers.query_start_loc.copy_(self._query_start_loc.cpu, non_blocking=True)
         query_start_loc_np = query_start_loc_np[: num_reqs_padded + 1]
@@ -536,7 +538,13 @@ class NPUModelRunner310V2(NPUModelRunner):
             dtype=np.int32,
             count=num_reqs,
         )
-        if not np.all(num_scheduled == self.decode_query_len):
+        query_len = self.decode_query_len
+        dynamic = getattr(self.speculative_config, "num_speculative_tokens_per_batch_size", None) is not None
+        if dynamic and self.cudagraph_manager is not None:
+            query_len = int(num_scheduled[0])
+            if query_len not in self.cudagraph_manager.decode_max_reqs:
+                return True
+        if not np.all(num_scheduled == query_len):
             return True
         if scheduler_output.total_num_scheduled_tokens != int(num_scheduled.sum()):
             return True
@@ -594,7 +602,10 @@ class NPUModelRunner310V2(NPUModelRunner):
             num_scheduled_tokens=num_scheduled,
             num_valid_tokens=num_valid_tokens,
         )
-        return attn_state != AscendAttentionState.SpecDecoding
+        expected_state = (
+            AscendAttentionState.DecodeOnly if dynamic and query_len == 1 else AscendAttentionState.SpecDecoding
+        )
+        return attn_state != expected_state
 
     def _promote_mtp_spec_decoding_attn_state(
         self,
@@ -621,7 +632,13 @@ class NPUModelRunner310V2(NPUModelRunner):
             return attn_state
         if not np.all(num_valid_tokens == 1):
             return attn_state
-        if not np.all(num_scheduled_tokens == self.decode_query_len):
+        query_len = self.decode_query_len
+        dynamic = getattr(self.speculative_config, "num_speculative_tokens_per_batch_size", None) is not None
+        if dynamic and self.cudagraph_manager is not None:
+            query_len = int(num_scheduled_tokens[0])
+            if query_len <= 1 or query_len not in self.cudagraph_manager.decode_max_reqs:
+                return attn_state
+        if not np.all(num_scheduled_tokens == query_len):
             return attn_state
         return AscendAttentionState.SpecDecoding
 
@@ -1137,6 +1154,27 @@ class NPUModelRunner310V2(NPUModelRunner):
         input_ids.copy_(self.input_ids_cpu[: input_ids.shape[0]], non_blocking=True)
         next_prefill_tokens.copy_(self.next_prefill_tokens_cpu, non_blocking=True)
 
+    def _stage_decode_indices(
+        self,
+        request_indices: Sequence[int] | np.ndarray,
+        token_indices: Sequence[int] | np.ndarray,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # Input preparation and sampler writeback share these pinned buffers.
+        # Wait for the preceding H2D reads before changing their NumPy views.
+        copy_done = getattr(self, "_decode_index_copy_done", None)
+        if copy_done is not None:
+            copy_done.synchronize()
+        count = len(request_indices)
+        self._decode_req_indices.np[:count] = request_indices
+        self._decode_input_indices.np[:count] = token_indices
+        requests = self._decode_req_indices.copy_to_gpu(count)
+        tokens = self._decode_input_indices.copy_to_gpu(count)
+        if requests.device.type == "npu":
+            if copy_done is None:
+                copy_done = self._decode_index_copy_done = torch.npu.Event()
+            copy_done.record()
+        return requests, tokens
+
     def _prepare_token_inputs_cpu(
         self,
         idx_mapping: torch.Tensor,
@@ -1212,12 +1250,7 @@ class NPUModelRunner310V2(NPUModelRunner):
                 # adjacent tail element.
                 self.input_buffers.input_ids[num_decode_reqs:num_tokens_after_padding].zero_()
                 return
-            self._decode_req_indices.np[:num_decode_reqs] = decode_req_indices
-            self._decode_input_indices.np[:num_decode_reqs] = decode_input_indices
-            req_indices = self._decode_req_indices.gpu[:num_decode_reqs]
-            input_indices = self._decode_input_indices.gpu[:num_decode_reqs]
-            self._decode_req_indices.copy_to_gpu(num_decode_reqs)
-            self._decode_input_indices.copy_to_gpu(num_decode_reqs)
+            req_indices, input_indices = self._stage_decode_indices(decode_req_indices, decode_input_indices)
             decode_tokens = self.req_states.last_sampled_tokens.index_select(0, req_indices).squeeze(1)
             self.input_buffers.input_ids.index_copy_(
                 0,
@@ -1370,6 +1403,9 @@ class NPUModelRunner310V2(NPUModelRunner):
             if 0 < num_rows < profile_rows:
                 self.model.compute_logits(hidden_states[:num_rows])
 
+    def _has_runtime_drafts(self) -> bool:
+        return self.speculator is not None and not getattr(self.speculator, "_all_runtime_drafts_disabled", False)
+
     def sample(
         self,
         hidden_states: torch.Tensor,
@@ -1389,7 +1425,7 @@ class NPUModelRunner310V2(NPUModelRunner):
             self._sampled_tokens_cpu = None
             # Penalties and bad words read host history. MTP also uses it
             # to prepare the next draft, including steps with no drafts.
-            if self.speculator is not None or self.sampler.needs_cpu_token_history(input_batch.idx_mapping_np):
+            if self._has_runtime_drafts() or self.sampler.needs_cpu_token_history(input_batch.idx_mapping_np):
                 self._sampled_tokens_cpu = sampler_output.sampled_token_ids.detach().to("cpu")
             num_reqs = input_batch.num_reqs
             np.copyto(
@@ -1422,6 +1458,7 @@ class NPUModelRunner310V2(NPUModelRunner):
         state = getattr(self, "execute_model_state", None)
         batch = state.input_batch if state is not None else None
         spec = getattr(self, "speculator", None)
+        is_mtp_310 = type(spec).__name__ == "AscendMTPSpeculator310"
         n = batch.num_reqs if batch is not None else 0
         k = getattr(self, "num_speculative_steps", 0)
         eligible = (
@@ -1432,18 +1469,18 @@ class NPUModelRunner310V2(NPUModelRunner):
             and grammar_output is None
             and state.num_spec_tokens_to_schedule > 0
             and np.all(batch.idx_mapping_np[:n] >= 0)
-            and spec is not None
-            and type(spec).__name__ == "AscendMTPSpeculator310"
+            and is_mtp_310
             and not spec.use_dcp
             and self.pp_handler is None
             and self.pcp_manager is None
             and getattr(self.model_state, "recoverssm", None) is None
         )
-        if not eligible:
+        if not is_mtp_310:
             return super().sample_tokens(grammar_output)
 
         token = set_async_mtp_commit(None)
-        self._async_mtp_eligible = True
+        self._async_mtp_eligible = eligible
+        spec._last_num_rejected_cpu = None
         try:
             result = super().sample_tokens(grammar_output)
             commit = get_async_mtp_commit()
@@ -1451,6 +1488,9 @@ class NPUModelRunner310V2(NPUModelRunner):
                 commit()
             return result
         finally:
+            # With one draft, the deferred bookkeeping can publish after
+            # propose() has returned. End the mirror lifetime with this step.
+            spec._last_num_rejected_cpu = None
             self._async_mtp_eligible = False
             reset_async_mtp_commit(token)
 
@@ -1503,7 +1543,7 @@ class NPUModelRunner310V2(NPUModelRunner):
             self.rejection_sampler.synchronize_cpu()
         # Host rejection counts are ready after synchronize_cpu; reuse them in
         # propose() instead of another device→host copy.
-        if self.speculator is not None and self._num_rejected_cpu is not None:
+        if self.speculator is not None and self._has_runtime_drafts() and self._num_rejected_cpu is not None:
             self.speculator._last_num_rejected_cpu = self._num_rejected_cpu
         sampled_tokens_cpu = self._sampled_tokens_cpu
         num_sampled_cpu = _post_update_cpu(
@@ -1523,7 +1563,7 @@ class NPUModelRunner310V2(NPUModelRunner):
                 # Reuse the device token for non-speculative decoding, even when
                 # penalties or bad words require a separate CPU history.
                 use_device_tokens = sampled_tokens_cpu is None or (
-                    self.speculator is None and sampled_tokens.shape[1] == 1
+                    not self._has_runtime_drafts() and sampled_tokens.shape[1] == 1
                 )
                 all_rows_valid = use_device_tokens and valid_batch_np.size == self._postprocess_idx_mapping_np.size
                 if all_rows_valid:
@@ -1531,12 +1571,9 @@ class NPUModelRunner310V2(NPUModelRunner):
                     last_tokens = sampled_tokens[:, 0]
                 else:
                     num_valid = valid_batch_np.size
-                    self._decode_input_indices.np[:num_valid] = valid_batch_np
-                    self._decode_req_indices.np[:num_valid] = self._postprocess_idx_mapping_np[valid_batch_np]
-                    valid_batch = self._decode_input_indices.gpu[:num_valid]
-                    valid_reqs = self._decode_req_indices.gpu[:num_valid]
-                    self._decode_input_indices.copy_to_gpu(num_valid)
-                    self._decode_req_indices.copy_to_gpu(num_valid)
+                    valid_reqs, valid_batch = self._stage_decode_indices(
+                        self._postprocess_idx_mapping_np[valid_batch_np], valid_batch_np
+                    )
                     if use_device_tokens:
                         last_tokens = sampled_tokens.index_select(0, valid_batch)[:, 0]
                     else:
@@ -1564,7 +1601,7 @@ class NPUModelRunner310V2(NPUModelRunner):
         # Publish host mirrors for draft-prefill prepare (avoid 4× D2H there).
         if device_last_sampled_ready:
             clear_prefill_host_meta()
-        elif self.speculator is not None and self._num_rejected_cpu is not None:
+        elif self._has_runtime_drafts() and self._num_rejected_cpu is not None:
             num_reqs = int(self._num_rejected_cpu.shape[0])
             next_cpu = getattr(self, "next_prefill_tokens_cpu", None)
             if next_cpu is not None:
@@ -1598,7 +1635,7 @@ class NPUModelRunner310V2(NPUModelRunner):
         cached_req_indices = [
             self.req_states.req_id_to_index[req_id] for req_id in scheduler_output.scheduled_cached_reqs.req_ids
         ]
-        if self.speculator is not None:
+        if self._has_runtime_drafts():
             # Restore post-rejection counts overwritten by the scheduler.
             for req_index in cached_req_indices:
                 correct_val = int(self.req_states.num_computed_tokens_cpu[req_index])

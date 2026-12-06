@@ -44,6 +44,7 @@ class Ascend310PRopeState:
             pin_memory=is_pin_memory_available(),
         )
         self.positions_np = self.positions_cpu.numpy()
+        self._positions_copy_done: torch.npu.Event | None = None
         self.positions = torch.zeros((num_dims, max_num_tokens + 1), dtype=torch.int64, device=device)
 
     def init_prefill_positions(
@@ -85,6 +86,8 @@ class Ascend310PRopeState:
         num_computed_tokens_np: np.ndarray,
         num_tokens_after_padding: int,
     ) -> None:
+        if self._positions_copy_done is not None:
+            self._positions_copy_done.synchronize()
         self.positions_cpu[:, :num_tokens_after_padding].zero_()
         for batch_idx, req_idx in enumerate(idx_mapping_np):
             query_start = int(query_start_loc_np[batch_idx])
@@ -111,10 +114,14 @@ class Ascend310PRopeState:
 
         # Copy only the active columns: the staging buffer is sized for the full
         # max_num_tokens, but a decode step stages a handful of tokens. Per-dim
-        # row slices are contiguous, so each copy stays on the fast H2D path.
+        # row slices are contiguous. Fence their shared host buffer at reuse.
         active = num_tokens_after_padding
         for dim in range(self.num_dims):
             self.positions[dim, :active].copy_(self.positions_cpu[dim, :active], non_blocking=True)
+        if active and self.positions.device.type == "npu":
+            if self._positions_copy_done is None:
+                self._positions_copy_done = torch.npu.Event()
+            self._positions_copy_done.record()
 
     def get_positions(self, num_tokens: int) -> torch.Tensor:
         return self.positions[:, :num_tokens]

@@ -55,6 +55,8 @@ def get_draft_prefill_cudagraph_mode(vllm_config: VllmConfig, cudagraph_mode: CU
 class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraphManager):
     """ACL graph manager for autoregressive speculative decoding."""
 
+    draft_prefill_role: bool | None = None
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -70,8 +72,13 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
         # length and 1 for draft decode.
         # vLLM #63406 keys uniform decode graphs by request count.
         decode_query_len = max(decode_query_lens)
+        # Dynamic K=0 can give draft prefill a single-token query too.
+        is_draft_prefill = self.draft_prefill_role
+        if is_draft_prefill is None:
+            is_draft_prefill = decode_query_len > 1
         if (
-            decode_query_len == 1
+            not is_draft_prefill
+            and decode_query_len == 1
             and decode_request_sizes is not None
             and cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
             and is_drafter_moe_model(vllm_config)
@@ -86,7 +93,7 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
                 for size in decode_request_sizes
                 if select_moe_comm_method(size, vllm_config) != MoECommType.ALLTOALL
             ]
-        if decode_query_len > 1:
+        if is_draft_prefill:
             cudagraph_mode = get_draft_prefill_cudagraph_mode(vllm_config, cudagraph_mode)
         super().__init__(
             vllm_config,
@@ -109,7 +116,14 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
         self.capture_sizes = collect_sorted_captured_token_sizes(self._capture_descs)
         # Upstream uses num_speculative_steps + 1 as the draft-prefill query
         # length and 1 for draft decode.
-        self.is_draft_model_prefill = decode_query_len > 1
+        self.is_draft_model_prefill = is_draft_prefill
+        spec_config = getattr(vllm_config, "speculative_config", None)
+        self.skip_draft_prefill_sampling = (
+            self.draft_prefill_role is True
+            and decode_query_lens.keys() == {1}
+            and spec_config is not None
+            and spec_config.uses_dynamic_speculative_decoding()
+        )
         if super().needs_capture():
             if self.is_draft_model_prefill:
                 set_draft_graph_prefill_params(self.capture_sizes)
@@ -161,6 +175,18 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
                     pcp_manager=pcp_manager,
                 )
                 if self.is_draft_model_prefill:
+                    # All-zero schedules still update draft KV. A mixed schedule
+                    # can resume proposing from a batch with no drafts to verify.
+                    if self.skip_draft_prefill_sampling:
+                        return lambda cg_mode: forward_fn(
+                            num_reqs,
+                            num_tokens,
+                            attn_metadata,
+                            slot_mappings,
+                            num_tokens_across_dp,
+                            cg_mode,
+                            skip_sample=True,
+                        )
                     return lambda cg_mode: forward_fn(
                         num_reqs, num_tokens, attn_metadata, slot_mappings, num_tokens_across_dp, cg_mode
                     )
