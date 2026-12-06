@@ -32,6 +32,7 @@ def _prepare_qsa_gbsa_rows_kernel(
     KV_HEADS: tl.constexpr,
     TABLE_BLOCK: tl.constexpr,
     REQUEST_LAYOUT: tl.constexpr,
+    SAVED_ROW_LENGTHS: tl.constexpr,
 ):
     row = tl.program_id(0)
     columns = tl.arange(0, GROUP_BLOCK)
@@ -76,8 +77,9 @@ def _prepare_qsa_gbsa_rows_kernel(
     # indices describe complete groups only, including all 512 selections.
     for head in tl.static_range(KV_HEADS):
         tl.store(counts + head * rows + row, count)
-    if not REQUEST_LAYOUT:
+    if not REQUEST_LAYOUT or SAVED_ROW_LENGTHS:
         tl.store(visible_lengths + row, visible)
+    if not REQUEST_LAYOUT:
         tl.store(cu_query + row, row.to(tl.int64))
         if row == 0:
             tl.store(cu_query + rows, rows)
@@ -98,6 +100,8 @@ def prepare_qsa_gbsa_inputs(
     block_table: torch.Tensor,
     num_kv_heads: int,
     query_start_loc: torch.Tensor | None = None,
+    *,
+    saved_row_lengths: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Prepare full-group indices for GBSA implicit residual mode.
 
@@ -109,6 +113,8 @@ def prepare_qsa_gbsa_inputs(
     process-global tensor cache are introduced; inputs can change every call.
     """
     rows = compact_indices.shape[0]
+    if saved_row_lengths and (query_start_loc is None or rows != seq_lens.shape[0]):
+        raise ValueError("saved GBSA row lengths require one packed query per request")
     groups = compact_indices.shape[1] - 3
     columns = block_table.shape[1]
     sparse_idx = torch.empty((num_kv_heads, rows, groups), dtype=torch.int32, device=compact_indices.device)
@@ -118,7 +124,7 @@ def prepare_qsa_gbsa_inputs(
         cu_query = torch.empty((rows + 1,), dtype=torch.int64, device=compact_indices.device)
         row_table = torch.empty((rows, columns), dtype=block_table.dtype, device=block_table.device)
     else:
-        visible = seq_lens
+        visible = torch.empty_like(seq_lens) if saved_row_lengths else seq_lens
         cu_query = query_start_loc
         row_table = block_table
     if rows == 0:
@@ -152,6 +158,7 @@ def prepare_qsa_gbsa_inputs(
         KV_HEADS=num_kv_heads,
         TABLE_BLOCK=triton.next_power_of_2(columns),
         REQUEST_LAYOUT=query_start_loc is not None,
+        SAVED_ROW_LENGTHS=saved_row_lengths,
         num_warps=1,
     )
     return sparse_idx, sparse_count, visible, cu_query, row_table

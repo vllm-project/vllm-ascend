@@ -529,6 +529,7 @@ class AscendModelSlimConfig(QuantizationConfig):
         self.model_type: str | None = None
         self.hf_to_vllm_mapper: WeightsMapper | None = None
         self._mapper_applied = False
+        self._native_fa_prefixes: set[str] = set()
         self._add_kvcache_quant_metadata()
 
     def __repr__(self) -> str:
@@ -604,6 +605,10 @@ class AscendModelSlimConfig(QuantizationConfig):
             self._add_kvcache_quant_metadata()
             logger.info("Applied hf_to_vllm_mapper to quant_description keys")
 
+    def register_native_fa_parameters(self, prefix: str) -> None:
+        """Keep this layer's FA parameters at their checkpoint names during weight loading."""
+        self._native_fa_prefixes.add(prefix)
+
     def get_cache_scale_mapper(self) -> "WeightsMapper":
         """Upstream use staticmethod, but we need to use instance attribute"""
         suffix_map: dict[str, str | None] = {}
@@ -659,16 +664,17 @@ class AscendModelSlimConfig(QuantizationConfig):
         if self.enable_fa_quant or self.hif8_quant_layers:
             # Some models (e.g., Kimi-K2.6) have a nested module and call AutoWeightsLoader twice, to avoid double
             # mapping, we use regex mapping.
-            regex_map.update(
-                {
-                    re.compile(r"(?<!\.mla_attn\.mla_attn)\.fa_q\.scale$"): ".mla_attn.mla_attn.fa_q.scale",
-                    re.compile(r"(?<!\.mla_attn\.mla_attn)\.fa_k\.scale$"): ".mla_attn.mla_attn.fa_k.scale",
-                    re.compile(r"(?<!\.mla_attn\.mla_attn)\.fa_v\.scale$"): ".mla_attn.mla_attn.fa_v.scale",
-                    re.compile(r"(?<!\.mla_attn\.mla_attn)\.fa_q\.offset$"): ".mla_attn.mla_attn.fa_q.offset",
-                    re.compile(r"(?<!\.mla_attn\.mla_attn)\.fa_k\.offset$"): ".mla_attn.mla_attn.fa_k.offset",
-                    re.compile(r"(?<!\.mla_attn\.mla_attn)\.fa_v\.offset$"): ".mla_attn.mla_attn.fa_v.offset",
-                }
-            )
+            prefix_pattern = ""
+            replacement_prefix = ""
+            if self._native_fa_prefixes:
+                native = "|".join(re.escape(prefix) for prefix in sorted(self._native_fa_prefixes))
+                prefix_pattern = rf"^(?!(?:{native})\.fa_)(.*)"
+                replacement_prefix = r"\1"
+            for component in ("q", "k", "v"):
+                for parameter in ("scale", "offset"):
+                    suffix = f".fa_{component}.{parameter}"
+                    pattern = re.compile(rf"{prefix_pattern}(?<!\.mla_attn\.mla_attn){re.escape(suffix)}$")
+                    regex_map[pattern] = f"{replacement_prefix}.mla_attn.mla_attn{suffix}"
         if self.enable_indexer_quant:
             regex_map.update(
                 {
@@ -981,6 +987,8 @@ class AscendModelSlimConfig(QuantizationConfig):
         return None
 
     def is_fa_quant_layer(self, prefix):
+        if prefix in self._native_fa_prefixes:
+            return False
         if self.enable_fa_quant:
             layer_id_str = "".join(re.findall(r"\.(\d+)\.", prefix))
             if layer_id_str.isdigit() and int(layer_id_str) in self.kvcache_quant_layers:

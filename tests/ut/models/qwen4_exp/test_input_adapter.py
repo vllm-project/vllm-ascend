@@ -13,6 +13,9 @@ import torch
 
 
 def _load_adapter(monkeypatch, *, load_wrapper: bool = False):
+    from vllm_ascend.models.qwen4_exp.c8_formats import QSAIndexerFormat, QSAKVCacheFormat, layer_kv_format
+    from vllm_ascend.ops.gbsa import GBSAQuantMode
+
     source = Path(__file__).resolve().parents[4] / "vllm_ascend/models/qwen4_exp/input_adapter.py"
     module = ast.parse(source.read_text())
     module.body = [node for node in module.body if not isinstance(node, (ast.Import, ast.ImportFrom))]
@@ -39,6 +42,10 @@ def _load_adapter(monkeypatch, *, load_wrapper: bool = False):
         "torch": torch,
         "os": os,
         "Any": object,
+        "QSAIndexerFormat": QSAIndexerFormat,
+        "QSAKVCacheFormat": QSAKVCacheFormat,
+        "layer_kv_format": layer_kv_format,
+        "GBSAQuantMode": GBSAQuantMode,
         "GBSA_COMPRESS_RATIO": 4,
         "GBSA_PAGE_SIZE": 128,
         "generic_block_sparse_attention_metadata": gbsa_metadata,

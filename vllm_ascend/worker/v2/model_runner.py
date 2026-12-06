@@ -515,11 +515,13 @@ class NPUModelRunner(GPUModelRunner):
             cache_dtype=self.cache_config.cache_dtype,
             excluded_cache_components=excluded_cache_components,
         )
-        if is_c8_mxfp_kv_quant(self.vllm_config):
+        c8_v_scale_caches = getattr(self, "_c8_mxfp_v_scale_caches", None)
+        if is_c8_mxfp_kv_quant(self.vllm_config) or c8_v_scale_caches:
             # The zeroer skips the static V scales (4th tuple component); the
             # wrapper restores them on pages reassigned from Mamba.
+            entries = self._c8_mxfp_v_scale_caches if c8_v_scale_caches is None else c8_v_scale_caches
             self.kv_block_zeroer = C8KVBlockZeroer(  # type: ignore[assignment]
-                self.kv_block_zeroer, self._c8_mxfp_v_scale_caches, fill_mxfp_v_scale_cache
+                self.kv_block_zeroer, entries, fill_mxfp_v_scale_cache
             )
 
     def _initialize_kv_cache_upstream(
@@ -703,20 +705,27 @@ class NPUModelRunner(GPUModelRunner):
             return
         for layer in self.compilation_config.static_forward_context.values():
             if isinstance(getattr(layer, "impl", None), AscendC8MXFPAttentionBackendImpl):
-                value_scale_cache = layer.kv_cache[3]
-                assert value_scale_cache.shape[0] % num_blocks == 0
-                kernel_blocks_per_page = value_scale_cache.shape[0] // num_blocks
-                # Keep a host copy so kv_cache wake-up does not read weights-pool
-                # memory that may still be unmapped or discarded (level-2 sleep).
-                self._c8_mxfp_v_scale_caches.append(
-                    C8VScaleCacheEntry(
-                        value_scale=layer.v_cache_scale,
-                        value_scale_cache=value_scale_cache,
-                        kernel_blocks_per_page=kernel_blocks_per_page,
-                        value_scale_cpu=layer.v_cache_scale.detach().to(device="cpu", copy=True),
-                    )
+                scale, value_scale_cache = layer.v_cache_scale, layer.kv_cache[3]
+                fill_mxfp_v_scale_cache(scale, value_scale_cache)
+            else:
+                # Model-owned views are initialized when bound. Register them for page reuse and wake-up.
+                getter = getattr(type(layer), "get_mxfp_v_scale_cache_entry", None)
+                entry = getter(layer) if getter is not None else None
+                if entry is None:
+                    continue
+                scale, value_scale_cache = entry
+            assert value_scale_cache.shape[0] % num_blocks == 0
+            kernel_blocks_per_page = value_scale_cache.shape[0] // num_blocks
+            # Keep a host copy so kv_cache wake-up does not read weights-pool
+            # memory that may still be unmapped or discarded (level-2 sleep).
+            self._c8_mxfp_v_scale_caches.append(
+                C8VScaleCacheEntry(
+                    value_scale=scale,
+                    value_scale_cache=value_scale_cache,
+                    kernel_blocks_per_page=kernel_blocks_per_page,
+                    value_scale_cpu=scale.detach().to(device="cpu", copy=True),
                 )
-                fill_mxfp_v_scale_cache(layer.v_cache_scale, value_scale_cache)
+            )
 
     def refresh_c8_mxfp_v_scale_cpu_copies(self) -> None:
         """Refresh host CPU copies of static V scales after weight reload/update.
