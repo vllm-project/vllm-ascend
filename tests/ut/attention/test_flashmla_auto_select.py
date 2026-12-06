@@ -4,6 +4,7 @@
 from collections import namedtuple
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -14,19 +15,57 @@ from vllm_ascend.attention import mla_v1
 from vllm_ascend.attention import utils as flashmla
 from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, split_flashmla_requests
 from vllm_ascend.device.hardware_profile import HardwareCapability
+from vllm_ascend.ops import mla as mla_ops
+
+
+def _build_mla_wrapper(
+    monkeypatch, config, *, heads=8, cache_config=None, quant_config=None, use_sparse=False, sliding_window=None
+):
+    args = {}
+
+    def initialize_layer(layer, **kwargs):
+        torch.nn.Module.__init__(layer)
+        layer.impl = object()
+        args.update(kwargs)
+
+    monkeypatch.setattr(mla_ops, "get_current_vllm_config", lambda: config)
+    monkeypatch.setattr(mla_ops, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(mla_ops, "mark_fused_preprocess_weights", lambda _: None)
+    monkeypatch.setattr(mla_v1.MLAAttention, "__init__", initialize_layer)
+    wrapper = mla_ops.AscendMultiHeadLatentAttention(
+        hidden_size=128,
+        num_heads=heads,
+        scale=1.0,
+        qk_nope_head_dim=128,
+        qk_rope_head_dim=64,
+        v_head_dim=128,
+        q_lora_rank=None,
+        kv_lora_rank=512,
+        mla_modules=Mock(indexer=None, q_proj=None, is_sparse=use_sparse),
+        cache_config=cache_config,
+        quant_config=quant_config,
+        prefix="model.layers.0",
+        sliding_window=sliding_window,
+        dflash_draft_window=sliding_window is not None,
+    )
+    assert isinstance(wrapper.mla_attn, mla_v1.AscendMLAAttention)
+    assert args["prefix"] == args["layer_name"] == "model.layers.0.attn"
+    assert args["layer_quant_config"] is quant_config
+    return args
 
 
 @pytest.mark.parametrize(
-    "quantized,draft,heads,flash",
+    "quantized,draft,heads,flash,sliding_window",
     [
-        (False, False, 8, True),
-        (False, False, 48, False),
-        (True, False, 8, False),
-        (True, True, 8, True),
+        (False, False, 8, True, None),
+        (False, False, 48, False, None),
+        (True, False, 8, False, None),
+        (True, True, 8, True, None),
+        (False, False, 8, True, 1024),
     ],
 )
 @pytest.mark.parametrize("dcp_size", [1, 2])
-def test_dense_layer_selects_backend_before_impl(monkeypatch, quantized, draft, heads, flash, dcp_size):
+def test_wrapper_selects_backend_before_impl(monkeypatch, quantized, draft, heads, flash, sliding_window, dcp_size):
     from vllm_ascend.attention.context_parallel.mla_cp import (
         AscendFlashMlaDCPImpl,
         AscendMlaDCPImpl,
@@ -37,14 +76,19 @@ def test_dense_layer_selects_backend_before_impl(monkeypatch, quantized, draft, 
     cache = SimpleNamespace(cache_dtype="fp8", kv_cache_dtype_skip_layers=["0"])
     draft_config = SimpleNamespace(hf_config=SimpleNamespace(model_type="k3_dspark"))
     config = SimpleNamespace(
-        model_config=SimpleNamespace(dtype=model_dtype, runner_type="generate"),
+        model_config=SimpleNamespace(
+            dtype=model_dtype, runner_type="generate", hf_text_config=SimpleNamespace(num_hidden_layers=1)
+        ),
         parallel_config=SimpleNamespace(prefill_context_parallel_size=1, decode_context_parallel_size=dcp_size),
-        speculative_config=SimpleNamespace(method="dspark", draft_model_config=draft_config),
+        speculative_config=SimpleNamespace(
+            method="dspark" if sliding_window is None else "dflash", draft_model_config=draft_config
+        ),
+        compilation_config=SimpleNamespace(static_forward_context={}),
         cache_config=cache,
     )
     monkeypatch.setattr(mla_v1.backends, "model_tag", "dspark_head" if draft else "target")
     monkeypatch.setattr(mla_v1, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: True))
-    monkeypatch.setattr(mla_v1, "get_current_vllm_config", lambda: config)
+    monkeypatch.setattr(mla_ops, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: True))
     monkeypatch.setattr(mla_v1, "get_ascend_config", lambda: SimpleNamespace(enable_kv_nz=False))
     monkeypatch.setattr(mla_v1, "get_pcp_group", lambda: SimpleNamespace(world_size=1))
     monkeypatch.setattr(mla_v1, "use_component_major_mla_pd_layout", lambda _: True)
@@ -60,25 +104,14 @@ def test_dense_layer_selects_backend_before_impl(monkeypatch, quantized, draft, 
 
     def platform_backend(head_size, dtype, kv_cache_dtype, **kwargs):
         assert head_size == 576 and kv_cache_dtype == "auto" and kwargs["use_mla"]
+        assert kwargs["has_sliding_window"] is (sliding_window is not None)
         return mla_v1.AscendFIABackend
 
     monkeypatch.setattr(mla_v1, "enable_fa_quant", layer_quantization)
-    monkeypatch.setattr(mla_v1, "get_attn_backend", platform_backend)
+    monkeypatch.setattr(mla_ops, "get_attn_backend", platform_backend)
     monkeypatch.setattr(mla_v1, "kv_cache_dtype_str_to_dtype", lambda *_: torch.float8_e4m3fn)
-    args = {}
-    monkeypatch.setattr(mla_v1.MLAAttention, "__init__", lambda self, **kwargs: args.update(kwargs))
-    mla_v1.AscendMLAAttention(
-        heads,
-        1.0,
-        128,
-        64,
-        128,
-        None,
-        512,
-        None,
-        cache_config=cache,
-        prefix="model.layers.0.attn",
-        layer_quant_config=recipe,
+    args = _build_mla_wrapper(
+        monkeypatch, config, heads=heads, cache_config=cache, quant_config=recipe, sliding_window=sliding_window
     )
     # DCP2 gathers 16 heads for history. The float kernel supports 8 but not 16.
     if dcp_size == 2 and not quantized:
@@ -98,22 +131,29 @@ def test_dense_layer_selects_backend_before_impl(monkeypatch, quantized, draft, 
     assert args["mla_quantization"] == (quantized, torch.float8_e4m3fn if quantized else model_dtype)
 
 
-@pytest.mark.parametrize("use_sparse,explicit", [(True, False), (False, True)])
-def test_layer_preserves_explicit_and_sparse_selection(monkeypatch, use_sparse, explicit):
-    args = {}
-    monkeypatch.setattr(mla_v1.MLAAttention, "__init__", lambda self, **kwargs: args.update(kwargs))
-    monkeypatch.setattr(mla_v1, "get_attn_backend", lambda *a, **kw: pytest.fail("unexpected dense selection"))
-    backend = mla_v1.AscendFIABackend if explicit else None
-    mla_v1.AscendMLAAttention(8, 1.0, 128, 64, 128, None, 512, None, use_sparse=use_sparse, attn_backend=backend)
-    assert args["attn_backend"] is backend and args["use_sparse"] is use_sparse
+@pytest.mark.parametrize(
+    "use_sparse,has_flashmla,platform_backend",
+    [(True, True, None), (False, False, None), (False, True, mla_v1.AscendFlashMLABackend)],
+)
+def test_wrapper_only_specializes_default_dense_candidate(monkeypatch, use_sparse, has_flashmla, platform_backend):
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(num_hidden_layers=1)),
+        compilation_config=SimpleNamespace(static_forward_context={}),
+    )
+    monkeypatch.setattr(
+        mla_ops, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: has_flashmla)
+    )
+    selector = Mock(return_value=platform_backend)
+    monkeypatch.setattr(mla_ops, "get_attn_backend", selector)
+    args = _build_mla_wrapper(monkeypatch, config, use_sparse=use_sparse)
+    assert selector.call_count == int(platform_backend is not None)
+    assert args["attn_backend"] is platform_backend and args["use_sparse"] is use_sparse
     assert "mla_quantization" not in args
 
 
 @pytest.mark.parametrize("mode", ["fia", "a3", "flash", "quant_flash"])
 @pytest.mark.parametrize("dcp", [False, True])
 def test_selected_builder_creates_decode_state(monkeypatch, mode, dcp):
-    from unittest.mock import Mock
-
     monkeypatch.setattr(mla_v1, "is_dcp_enabled", lambda: dcp)
     backend = mla_v1.AscendFlashMLABackend if mode in ("flash", "quant_flash") else mla_v1.AscendFIABackend
     cls = backend.get_builder_cls()

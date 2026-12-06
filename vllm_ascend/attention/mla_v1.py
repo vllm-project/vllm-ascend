@@ -8,7 +8,7 @@ import torch
 import torch.nn.functional as F
 import torch_npu
 from vllm.compilation import backends
-from vllm.config import CacheConfig, ModelConfig, VllmConfig, get_current_vllm_config
+from vllm.config import ModelConfig, VllmConfig, get_current_vllm_config
 from vllm.distributed.parallel_state import get_dcp_group, get_pcp_group
 from vllm.logger import logger
 from vllm.model_executor.layers.attention.mla_attention import (
@@ -28,7 +28,6 @@ from vllm.v1.attention.backend import (
 )
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID  # type: ignore
 from vllm.v1.attention.ops.pcp import _gather_prefill_cache_inputs  # type: ignore[import-not-found]
-from vllm.v1.attention.selector import get_attn_backend
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode, MLAAttentionSpec
 
@@ -328,101 +327,6 @@ class AscendMLAAttention(MLAAttention):
     """
 
     supports_pcp_dcp: ClassVar[bool] = True
-
-    def __init__(
-        self,
-        num_heads: int,
-        scale: float,
-        qk_nope_head_dim: int,
-        qk_rope_head_dim: int,
-        v_head_dim: int,
-        q_lora_rank: int | None,
-        kv_lora_rank: int,
-        kv_b_proj,
-        dcp_q_replicate: bool = False,
-        cache_config: CacheConfig | None = None,
-        quant_config=None,
-        prefix: str = "",
-        attn_backend: type[AttentionBackend] | None = None,
-        use_sparse: bool = False,
-        indexer=None,
-        topk_indices_buffer=None,
-        index_group_builder=None,
-        non_causal_multi_token_decode: bool = False,
-        shardq_eligible: bool = False,
-        sliding_window: int | None = None,
-        prefill_backend_cls=None,
-        kv_sharing_target_layer_name: str | None = None,
-        **extra_impl_args,
-    ):
-        if (
-            attn_backend is None
-            and not use_sparse
-            and get_current_hardware_profile().supports(HardwareCapability.MLA_FLASH)
-        ):
-            cache_dtype = cache_config.cache_dtype if cache_config is not None else "auto"
-            if cache_config is not None and cache_config.kv_cache_dtype_skip_layers:
-                from vllm.model_executor.models.utils import extract_layer_index
-
-                if str(extract_layer_index(prefix)) in cache_config.kv_cache_dtype_skip_layers:
-                    cache_dtype = "auto"
-            attn_backend = get_attn_backend(
-                kv_lora_rank + qk_rope_head_dim,
-                torch.get_default_dtype(),
-                cache_dtype,
-                use_mla=True,
-                use_sparse=False,
-                num_heads=num_heads,
-                has_sliding_window=sliding_window is not None,
-            )
-            if attn_backend is AscendFIABackend:
-                config = get_current_vllm_config()
-                quantization = _mla_quantization(
-                    config,
-                    extra_impl_args.get("layer_name", prefix),
-                    extra_impl_args.get("layer_quant_config", quant_config),
-                )
-                extra_impl_args["mla_quantization"] = quantization
-                fa_quant_layer, dtype = quantization
-                if AscendFlashMLABackend.supports_layer(
-                    config,
-                    num_heads=num_heads,
-                    kv_lora_rank=kv_lora_rank,
-                    qk_rope_head_dim=qk_rope_head_dim,
-                    sliding_window=sliding_window,
-                    dflash_draft_window=extra_impl_args.get("dflash_draft_window", False),
-                    fa_quant_layer=fa_quant_layer,
-                    dtype=dtype,
-                ):
-                    attn_backend = AscendFlashMLABackend
-        if attn_backend is not None and issubclass(attn_backend, AscendMLABackend):
-            extra_impl_args.setdefault("layer_name", prefix)
-            extra_impl_args.setdefault("layer_quant_config", quant_config)
-        super().__init__(
-            num_heads=num_heads,
-            scale=scale,
-            qk_nope_head_dim=qk_nope_head_dim,
-            qk_rope_head_dim=qk_rope_head_dim,
-            v_head_dim=v_head_dim,
-            q_lora_rank=q_lora_rank,
-            kv_lora_rank=kv_lora_rank,
-            kv_b_proj=kv_b_proj,
-            dcp_q_replicate=dcp_q_replicate,
-            cache_config=cache_config,
-            quant_config=quant_config,
-            prefix=prefix,
-            attn_backend=attn_backend,
-            use_sparse=use_sparse,
-            indexer=indexer,
-            topk_indices_buffer=topk_indices_buffer,
-            index_group_builder=index_group_builder,
-            non_causal_multi_token_decode=non_causal_multi_token_decode,
-            shardq_eligible=shardq_eligible,
-            sliding_window=sliding_window,
-            prefill_backend_cls=prefill_backend_cls,
-            kv_sharing_target_layer_name=kv_sharing_target_layer_name,
-            **extra_impl_args,
-        )
 
     if not vllm_version_is("0.34.0"):
 
