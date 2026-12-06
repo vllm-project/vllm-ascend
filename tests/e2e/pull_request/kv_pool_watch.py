@@ -29,13 +29,7 @@ DELAYED_BLOCKS_METRIC = "vllm:ascend_store_delayed_release_blocks"
 MEMCACHE_TRANSFER_GATE_TIMEOUT_S = 120
 MEMCACHE_TRANSFER_GATE_ATTEMPTS = 3
 MEMCACHE_TRANSFER_GATE_RETRY_DELAY_S = 5
-HIXL_TOPOLOGY_GATE_TIMEOUT_S = 30
 GATE_ERROR_LINE_LIMIT = 12
-URMA_TOPOLOGY_FAILURES = (
-    "Failed to recv netlink msg",
-    "Failed to get topo info",
-    "Failed to get ubagg topo",
-)
 
 
 def _memlock_mb() -> str:
@@ -74,30 +68,6 @@ def _gate_error_tail(output: str, limit: int = GATE_ERROR_LINE_LIMIT) -> str:
 def _skip_gate(gate: str, reason: str) -> None:
     print(f"[{gate}] {reason}", flush=True)
     pytest.skip(reason)
-
-
-def ensure_hixl_topology() -> None:
-    """Skip when HIXL's required UB fabric topology is unavailable.
-
-    Active URMA endpoints alone are insufficient: without the CLOS topology,
-    Mooncake can fail during store initialization or be killed.
-    """
-    gate = "hixl_topology_gate"
-    if shutil.which("urma_admin") is None:
-        _skip_gate(gate, "mooncake gate: urma_admin is not installed in the image")
-    try:
-        completed = subprocess.run(
-            ["urma_admin", "show", "topo"],
-            capture_output=True,
-            text=True,
-            timeout=HIXL_TOPOLOGY_GATE_TIMEOUT_S,
-        )
-    except subprocess.TimeoutExpired:
-        _skip_gate(gate, f"mooncake gate: urma_admin show topo exceeded {HIXL_TOPOLOGY_GATE_TIMEOUT_S}s")
-    output = completed.stdout + completed.stderr
-    if completed.returncode != 0 or any(sig in output for sig in URMA_TOPOLOGY_FAILURES):
-        reason = f"mooncake gate: UB topology is not ready (rc={completed.returncode})"
-        _skip_gate(gate, f"{reason}: {_gate_error_tail(output, 4)}")
 
 
 def ensure_memcache_transfer(protocol: str, local_rank_size: int) -> None:
