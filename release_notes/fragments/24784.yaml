@@ -1,0 +1,6 @@
+pr: 24784
+entries:
+  - category: performance
+    text: >-
+      Reduced first-token latency when HiSparse staged prefill encounters new
+      cache sizes by reusing compiled gather and BF16 attention packing kernels.

@@ -119,7 +119,8 @@ the maximum INT64 sentinel. Sorting is performed by the Python wrapper.
 | `cache` | Input | Packed `[latent, RoPE]` KV rows | BF16 in the qualified SFA path | Paged, dense rows |
 | `indices` | Input | Selected physical KV row IDs | INT32 | `[queries, K]`, dense columns |
 | `latent`, `rope` | Output | Selected components, with invalid selections zero-filled | Same as `cache` | Dense `[queries, K, component_width]` |
-| `K`, `CACHE_ROWS`, `CACHE_BLOCK` | Attribute | Selection width, cache capacity and page rows | Integer | Scalar |
+| `K`, `CACHE_BLOCK` | Attribute | Selection width and rows per page | Integer | Scalar |
+| `CACHE_ROWS` | Input | Cache capacity in rows, passed as a runtime scalar for bounds checking | Integer | Scalar |
 | `CACHE_STRIDE`, `WIDTH`, `LATENT` | Attribute | Physical page stride in elements, packed width and latent width | Integer | Scalar |
 | `INDEX_STRIDE`, `BLOCK` | Attribute | Query stride in indices and row tile | Integer | Scalar |
 
