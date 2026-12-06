@@ -43,18 +43,18 @@ kv_pool:
     preferred_segment: false
     prefer_alloc_in_same_node: true
 
-# Proxy-based pool hit watch: R1 cold write -> clear every prefill rank's local
-# prefix cache -> R2/R3 must come from the pool -> R4 disjoint prompt must miss.
+# Proxy-based pool hit watch. The local prefix cache is disabled on both legs,
+# so R2/R3 can only be served from the pool and no cache reset is needed:
+# R1 cold write -> R2/R3 pool hits -> R4 disjoint prompt must miss.
 kv_pool_hit:
   prompt_tokens: 16388
   block_size: 128
   lcm_block_size: 16384
-  max_tokens: 16
+  max_tokens: 32
   secret: "7391"
 
 env_common: &env_common
   VLLM_USE_V2_MODEL_RUNNER: "1"
-  VLLM_SERVER_DEV_MODE: "1"
   VLLM_HOST_IP: "${LOCAL_IP}"
   HCCL_OP_EXPANSION_MODE: "CCU_SCHED"
   HCCL_CONNECT_TIMEOUT: "1200"
@@ -122,7 +122,7 @@ templates:
       - "deepseek_v41"
       - --enable-auto-tool-choice
       - --trust-remote-code
-      - --enable-prefix-caching
+      - --no-enable-prefix-caching
       - --swa-bounded-replay
       - --enforce-eager
       - --speculative-config
@@ -202,7 +202,7 @@ templates:
       - "deepseek_v41"
       - --enable-auto-tool-choice
       - --trust-remote-code
-      - --enable-prefix-caching
+      - --no-enable-prefix-caching
       - --no-swa-bounded-replay
       - --compilation-config
       - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'

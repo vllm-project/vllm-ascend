@@ -49,6 +49,8 @@ class KvPoolHitConfig:
     lcm_block_size: int = 16384
     max_tokens: int = 16
     secret: str = "7391"
+    # Served model name when the topology overrides it; empty uses the YAML model.
+    api_model: str = ""
 
 
 @dataclass(frozen=True)
@@ -401,6 +403,7 @@ class ExternalDPConfigLoader:
             lcm_block_size=int(raw.get("lcm_block_size", 16384)),
             max_tokens=int(raw.get("max_tokens", 16)),
             secret=str(raw.get("secret", "7391")),
+            api_model=str(raw.get("api_model", "")),
         )
 
     @classmethod

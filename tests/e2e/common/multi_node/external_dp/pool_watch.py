@@ -2,15 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 """Proxy-based KV pool hit watch for two-node 1P1D external-DP cases.
 
-The proxy owns rank selection, so this watch never addresses a chosen rank for
-inference. Instead it clears the local prefix cache on *every* prefill rank
-before each round; whichever rank the proxy picks must then read the prefix
-from the pool. Pool counters are summed over all prefill ranks.
+The topology disables the local prefix cache on both legs, so a repeated prompt
+can only be served from the pool. The proxy owns rank selection; pool counters
+are summed over all prefill ranks.
 
 Rounds:
   R1  cold write through the proxy, secret answer checked;
-  R2  local caches cleared -> the same prompt must hit the pool;
-  R3  same as R2 (repeatable pool read);
+  R2  same prompt -> pool hit;
+  R3  same prompt -> pool hit again (repeatable);
   R4  a disjoint prompt must report zero pool hits (key isolation).
 """
 
@@ -55,13 +54,10 @@ class PoolCounters:
 
 
 def _parse_metrics(text: str) -> PoolCounters:
-    counters = PoolCounters()
     values = {"hits": 0.0, "queries": 0.0, "load_keys": 0.0}
     for line in text.splitlines():
         line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        if " " not in line:
+        if not line or line.startswith("#") or " " not in line:
             continue
         name, value = line.rsplit(" ", 1)
         # Drop labels and the Prometheus _total suffix.
@@ -83,12 +79,6 @@ def _snapshot(base_urls: list[str]) -> PoolCounters:
         response.raise_for_status()
         total = total + _parse_metrics(response.text)
     return total
-
-
-def _reset_local_caches(base_urls: list[str]) -> None:
-    for base_url in base_urls:
-        response = requests.post(f"{base_url}/reset_prefix_cache", timeout=300)
-        response.raise_for_status()
 
 
 def _complete(proxy_url: str, model: str, prompt: list[int], max_tokens: int) -> str:
@@ -130,6 +120,38 @@ def _build_prompts(model: str, plan: Any) -> tuple[list[int], list[int]]:
     return prompt, disjoint
 
 
+def _assert_secret(text: str, plan: Any, tag: str) -> None:
+    from tests.e2e.pull_request.kv_pool_watch import extract_pool_answer
+
+    answer = extract_pool_answer(text)
+    assert answer == plan.secret, f"kv_pool_hit {tag}: expected {plan.secret}, got {answer!r} from {text!r}"
+
+
+def _measure_round(
+    *,
+    proxy_url: str,
+    model: str,
+    prefill_urls: list[str],
+    prompt: list[int],
+    plan: Any,
+    tag: str,
+) -> tuple[str, PoolCounters]:
+    # Let the previous round's counters settle before opening this window.
+    time.sleep(2)
+    before = _snapshot(prefill_urls)
+    text = _complete(proxy_url, model, prompt, plan.max_tokens)
+    # Counters reach the metrics endpoint with a short delay.
+    time.sleep(3)
+    after = _snapshot(prefill_urls)
+    delta = after - before
+    print(
+        f"[kv_pool_hit] {tag} hits={delta.hits:.0f} "
+        f"queries={delta.queries:.0f} load_keys={delta.load_keys:.0f}",
+        flush=True,
+    )
+    return text, delta
+
+
 def _hit_round(
     *,
     proxy_url: str,
@@ -139,20 +161,17 @@ def _hit_round(
     plan: Any,
     expected: int,
     tag: str,
-    attempts: int = 6,
+    attempts: int = 4,
 ) -> str:
     last = PoolCounters()
-    text = ""
     for attempt in range(attempts):
-        _reset_local_caches(prefill_urls)
-        before = _snapshot(prefill_urls)
-        text = _complete(proxy_url, model, prompt, plan.max_tokens)
-        after = _snapshot(prefill_urls)
-        delta = after - before
-        print(
-            f"[kv_pool_hit] {tag} attempt={attempt} hits={delta.hits:.0f} "
-            f"queries={delta.queries:.0f} load_keys={delta.load_keys:.0f} expected={expected}",
-            flush=True,
+        text, delta = _measure_round(
+            proxy_url=proxy_url,
+            model=model,
+            prefill_urls=prefill_urls,
+            prompt=prompt,
+            plan=plan,
+            tag=f"{tag} attempt={attempt}",
         )
         if delta.hits >= expected:
             return text
@@ -174,6 +193,7 @@ def run_pool_hit_watch(config: Any, ranks: list[Any]) -> None:
         raise AssertionError("kv_pool_hit: no prefiller endpoints in the external-DP topology")
     proxy_url = f"http://{config.routing.proxy_host}:{config.routing.proxy_port}"
     model = config.model
+    api_model = plan.api_model or model
 
     prompt, disjoint = _build_prompts(model, plan)
     expected = expected_hit_tokens(len(prompt), plan.block_size, plan.lcm_block_size)
@@ -184,45 +204,43 @@ def run_pool_hit_watch(config: Any, ranks: list[Any]) -> None:
     )
 
     # R1: cold write.
-    first = _complete(proxy_url, model, prompt, plan.max_tokens)
-    assert plan.secret in first, f"kv_pool_hit R1: secret {plan.secret} missing from {first!r}"
+    first = _complete(proxy_url, api_model, prompt, plan.max_tokens)
+    _assert_secret(first, plan, "R1")
     print(f"[kv_pool_hit] R1 cold write ok secret={plan.secret}", flush=True)
 
-    # R2/R3: reset every local cache, then the prompt must come from the pool.
+    # R2/R3: local prefix caching is off, so every repeat must be a pool hit.
     second = _hit_round(
         proxy_url=proxy_url,
-        model=model,
+        model=api_model,
         prefill_urls=prefill_urls,
         prompt=prompt,
         plan=plan,
         expected=expected,
         tag="R2",
     )
+    _assert_secret(second, plan, "R2")
     third = _hit_round(
         proxy_url=proxy_url,
-        model=model,
+        model=api_model,
         prefill_urls=prefill_urls,
         prompt=prompt,
         plan=plan,
         expected=expected,
         tag="R3",
     )
-    for tag, text in (("R2", second), ("R3", third)):
-        assert plan.secret in text, f"kv_pool_hit {tag}: secret {plan.secret} missing from {text!r}"
+    _assert_secret(third, plan, "R3")
 
     # R4: a disjoint prompt must not hit any pooled block.
-    _reset_local_caches(prefill_urls)
-    before = _snapshot(prefill_urls)
-    r4_text = _complete(proxy_url, model, disjoint, plan.max_tokens)
-    after = _snapshot(prefill_urls)
-    delta = after - before
-    print(
-        f"[kv_pool_hit] R4 isolation hits={delta.hits:.0f} "
-        f"queries={delta.queries:.0f} load_keys={delta.load_keys:.0f}",
-        flush=True,
+    r4_text, r4_delta = _measure_round(
+        proxy_url=proxy_url,
+        model=api_model,
+        prefill_urls=prefill_urls,
+        prompt=disjoint,
+        plan=plan,
+        tag="R4 isolation",
     )
-    assert delta.hits == 0, (
-        f"kv_pool_hit R4: disjoint prompt reported {delta.hits:.0f} pool hits "
-        f"(queries={delta.queries:.0f}); key isolation is broken"
+    assert r4_delta.hits == 0, (
+        f"kv_pool_hit R4: disjoint prompt reported {r4_delta.hits:.0f} pool hits "
+        f"(queries={r4_delta.queries:.0f}); key isolation is broken"
     )
     assert r4_text.strip(), "kv_pool_hit R4: empty output for the disjoint prompt"
