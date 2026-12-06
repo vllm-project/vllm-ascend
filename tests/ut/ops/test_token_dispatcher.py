@@ -806,6 +806,44 @@ def test_allgather_bf16_lora_skips_quant_backend_validation():
     assert output.dynamic_scale is None
 
 
+@pytest.mark.parametrize("num_tokens", [0, 1, 5, 45, 65])
+@pytest.mark.parametrize("quant_type", [QuantType.NONE, QuantType.W8A8])
+@pytest.mark.parametrize("mapped_experts", [False, True])
+def test_allgather_active_num_tracks_each_calls_routing_width(num_tokens, quant_type, mapped_experts):
+    dispatcher = TokenDispatcherWithAllGather(top_k=8, num_experts=16, num_local_experts=16)
+    hidden_states = torch.zeros(num_tokens, 4, dtype=torch.bfloat16)
+    expert_map = torch.arange(16) if mapped_experts else None
+
+    with (
+        patch("vllm_ascend.ops.fused_moe.token_dispatcher.get_ep_group") as mock_ep_group,
+        patch("vllm_ascend.ops.fused_moe.token_dispatcher.DeviceOperator.npu_moe_init_routing") as mock_init_routing,
+    ):
+        mock_ep_group.return_value.rank_in_group = 0
+        # Reuse the same dispatcher across larger, smaller, and original top-k.
+        for top_k in (16, 4, 1, 8):
+            topk_ids = torch.arange(top_k, dtype=torch.int32).expand(num_tokens, top_k)
+            token_dispatch_input = build_token_dispatch_input_fixture(
+                hidden_states=hidden_states,
+                topk_weights=torch.ones(num_tokens, top_k),
+                topk_ids=topk_ids,
+                expert_map=expert_map,
+                quant_type=quant_type,
+            )
+            mock_init_routing.return_value = (
+                hidden_states,
+                torch.arange(topk_ids.numel(), dtype=torch.int32),
+                torch.zeros(16, dtype=torch.int32),
+                None,
+            )
+
+            output = dispatcher.token_dispatch(token_dispatch_input)
+
+            assert mock_init_routing.call_args.kwargs["active_num"] == num_tokens * top_k
+            assert mock_init_routing.call_args.args[1] is topk_ids
+            assert output.group_list_type == EXPERT_TOKEN_NUMS_TYPE_COUNT
+            assert output.combine_metadata.topk_weights.shape == (num_tokens, top_k)
+
+
 class TestTokenDispatcherWithAllGather(TestBase):
     def setUp(self):
         # Mock dependencies
