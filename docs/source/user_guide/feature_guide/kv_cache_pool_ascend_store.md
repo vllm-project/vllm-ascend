@@ -82,6 +82,34 @@ pass `--prefix-cache-retention-interval None`; omitting the argument selects `0`
 To migrate an intended interval of `4096`, pass `--prefix-cache-retention-interval 4096`
 on the same instances that previously exported the environment variable.
 
+### Store Failure Handling
+
+Non-layerwise AscendStore transfers with matched P/D tensor parallelism default to
+`"store_failure_policy": "hbm_only"` in `kv_connector_extra_config`. A failed PUT
+degrades the instance only when the backend proves that all source-memory reads
+have ended. The connector drains queued saves, releases their source pins, and
+stops new pool lookups and stores. Requests then use locally computed KV. The
+state remains latched until the instance restarts; there is no automatic retry or
+recovery probe.
+
+An exception, a bare `False` or `None`, a failed per-key status without explicit
+terminal completion evidence, or a malformed result cannot prove that
+source reads have ended. These failures retain the affected blocks and propagate
+an error for worker isolation. They must not be treated as permission to reuse
+the buffers. For example, the Yuanrong adapter reports PUT exceptions as bare
+`False`, so those failures use this protection rather than HBM-only continuation.
+Mooncake error and timeout statuses also lack source-read completion evidence;
+they retain the affected source blocks rather than taking the continuation path.
+Backends can enable continuation only by explicitly confirming that all source
+reads ended, including submissions rejected before any I/O started.
+
+Set `"store_failure_policy": "preserve"` to retain the previous behavior. An
+explicit policy overrides `VLLM_KV_CONNECTOR_GRACEFUL_DEGRADE`; without an explicit
+policy, `0` or `false` selects `preserve`, while `1`, `true`, or an unset/blank
+value selects the default. Layerwise and TP-mismatch configurations retain
+`preserve` by default with a warning, and reject explicit `hbm_only` at startup.
+Failed loads remain subject to `kv_load_failure_policy` and its model limitations.
+
 ## Scenario 1: Mooncake Backend
 
 ### Configuration Examples

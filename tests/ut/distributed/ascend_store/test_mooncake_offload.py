@@ -405,6 +405,7 @@ class TestMooncakeOffload(unittest.TestCase):
 
     def test_hbm_hit_still_prepares_a_store_load_without_new_blocks(self):
         scheduler = LayerwiseKVPoolScheduler.__new__(LayerwiseKVPoolScheduler)
+        scheduler._degraded = False
         scheduler.vllm_config = SimpleNamespace(num_hash_lookahead_tokens=0)
         scheduler.layerwise_offload = True
         scheduler.enable_lookup = True

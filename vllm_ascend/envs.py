@@ -87,6 +87,11 @@ env_variables: dict[str, Callable[[], Any]] = {
     # In this case, developers need to set this value to "0.9.0" to make sure
     # that the correct package is installed.
     "VLLM_VERSION": lambda: os.getenv("VLLM_VERSION", None),
+    # Compatibility alias for the core-owned KV connector policy flag.
+    # Values: 0/false or 1/true, case-insensitive; unset/blank defers to core
+    # and then the connector default. Not sensitive; explicit connector config
+    # takes precedence. No separate Ascend policy variable is introduced.
+    "VLLM_KV_CONNECTOR_GRACEFUL_DEGRADE": lambda: os.getenv("VLLM_KV_CONNECTOR_GRACEFUL_DEGRADE", None),
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
