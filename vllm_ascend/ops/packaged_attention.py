@@ -7,7 +7,7 @@
 # See the upstream CANN software repository for the full text of the License.
 
 
-"""Torch dispatcher contracts for the packaged A5 DSV4.1 DSL operators.
+"""Torch dispatcher contracts for the packaged A5 DSV4.1 operators.
 
 Load the operator package lazily so tracing can use fake implementations
 without importing the DSL compiler.
@@ -17,15 +17,72 @@ from functools import cache
 from importlib import import_module
 
 import torch
+from torch._subclasses.fake_tensor import FakeTensorMode
+
+_MXFP4_CANN_QUANT_MODE = 5
 
 
 @cache
 def _get_dsl_ops(name: str):
     """Load matching compute and metadata APIs from the operator package."""
-    suffix = "_dsl" if name in ("quant_lightning_indexer", "quant_sparse_lightning_indexer") else ""
+    suffix = "_dsl" if name == "quant_sparse_lightning_indexer" else ""
     compute = import_module(f"ops.{name}{suffix}")
     metadata = import_module(f"ops.{name}_metadata{suffix}")
     return getattr(compute, name), getattr(metadata, f"{name}_metadata")
+
+
+@cache
+def _get_cann_qli_ops():
+    cann_ops = import_module("cann_ops_transformer.ops")
+
+    def compute(q, k, w, descale_q, descale_k, *, quant_mode, **kwargs):
+        # The arena dispatcher uses mode 1 and passes E8M0 scales as raw bytes.
+        return cann_ops.quant_lightning_indexer(
+            q,
+            k,
+            w,
+            descale_q.view(torch.float8_e8m0fnu),
+            descale_k.view(torch.float8_e8m0fnu),
+            quant_mode=_MXFP4_CANN_QUANT_MODE if quant_mode == 1 else quant_mode,
+            **kwargs,
+        )
+
+    def metadata(cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k, cmp_residual_k, **kwargs):
+        return cann_ops.quant_lightning_indexer_metadata(
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k=cu_seqlens_k,
+            seqused_q=seqused_q,
+            seqused_k=seqused_k,
+            cmp_residual_k=cmp_residual_k,
+            quant_mode=_MXFP4_CANN_QUANT_MODE,
+            **kwargs,
+        )
+
+    return compute, metadata
+
+
+@cache
+def get_ordinary_qli_metadata_size(device: torch.device) -> int:
+    """Read the installed CANN package's metadata shape without launching a kernel."""
+    _, build_metadata = _get_cann_qli_ops()
+    with FakeTensorMode():
+        cu_seqlens_q = torch.empty(2, dtype=torch.int32, device=device)
+        metadata = build_metadata(
+            cu_seqlens_q,
+            None,
+            None,
+            None,
+            None,
+            num_heads_q=1,
+            num_heads_k=1,
+            head_dim=128,
+            topk=1,
+            layout_q="TND",
+            layout_k="PA_BBND",
+            candidate_topk_blocks=-1,
+            candidate_block_size=-1,
+        )
+    return metadata.numel()
 
 
 torch.library.define(
@@ -77,7 +134,8 @@ def _quant_lightning_indexer_metadata_fake(
     )
     if device is None:
         device = torch.device("npu", torch.npu.current_device())
-    return torch.empty((1024,), dtype=torch.int32, device=device)
+    size = get_ordinary_qli_metadata_size(device) if device.type == "npu" and candidate_topk_blocks == -1 else 1024
+    return torch.empty((size,), dtype=torch.int32, device=device)
 
 
 @torch.library.register_fake("vllm_ascend::quant_lightning_indexer")
@@ -154,10 +212,10 @@ def _quant_lightning_indexer_impl(
     candidate_topk_blocks=-1,
     candidate_block_size=-1,
 ):
-    """Run the CANNBotDSL QLI kernel through the Torch NPU dispatcher."""
-    dsl_quant_lightning_indexer, _ = _get_dsl_ops("quant_lightning_indexer")
+    """Run QLI through the Torch NPU dispatcher."""
+    compute, _ = _get_cann_qli_ops()
 
-    return dsl_quant_lightning_indexer(
+    return compute(
         q,
         k,
         w,
@@ -206,9 +264,9 @@ def _quant_lightning_indexer_metadata_impl(
     candidate_topk_blocks=-1,
     candidate_block_size=-1,
 ):
-    _, dsl_metadata = _get_dsl_ops("quant_lightning_indexer")
+    _, build_metadata = _get_cann_qli_ops()
 
-    return dsl_metadata(
+    return build_metadata(
         cu_seqlens_q,
         cu_seqlens_k,
         seqused_q,
