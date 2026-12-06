@@ -589,6 +589,11 @@ def get_api_request_ids(api, req_id, req_data):
     return [get_api_request_id(api, req_id, prompt_idx) for prompt_idx in range(prompt_count)]
 
 
+def encode_response(payload: dict, is_sse: bool) -> bytes:
+    data = json.dumps(payload, ensure_ascii=False).encode()
+    return b"data: " + data + b"\n\n" if is_sse else data
+
+
 async def _handle_completions(api: str, request: Request):
     try:
         req_data = await request.json()
@@ -631,6 +636,15 @@ async def _handle_completions(api: str, request: Request):
 
         async def generate_stream():
             nonlocal released_kv
+            token_prompt = (
+                api == "/completions"
+                and isinstance(origin_prompt, list)
+                and len(request_ids_api) == 1
+                and (not origin_prompt or isinstance(origin_prompt[0], int))
+            )
+            replayed_ids: list[int] = []
+            attempt_id = request_id
+            public_response_id = None
             generated_token = ""
             released_kv = False
             retry_count = 0
@@ -639,11 +653,12 @@ async def _handle_completions(api: str, request: Request):
             try:
                 while retry:
                     retry = False
+                    attempt_ids: list[int] = []
                     gen = stream_service_response_with_retry(
                         decoder.client,
                         api,
                         req_data,
-                        request_id=request_id,
+                        request_id=attempt_id,
                         max_retries=global_args.max_retries,
                         base_delay=global_args.retry_delay,
                     )
@@ -655,9 +670,21 @@ async def _handle_completions(api: str, request: Request):
                                 continue
                             chunk_json = frame.payload
                             chunk = frame.raw
+                            changed = False
+                            if public_response_id is None:
+                                public_response_id = chunk_json.get("id")
+                            elif retry_count and "id" in chunk_json and chunk_json["id"] != public_response_id:
+                                chunk_json["id"] = public_response_id
+                                changed = True
+                            usage = chunk_json.get("usage") or {}
+                            if token_prompt and retry_count and usage:
+                                usage["prompt_tokens"] = len(origin_prompt)
+                                usage["completion_tokens"] += len(replayed_ids)
+                                usage["total_tokens"] = len(origin_prompt) + usage["completion_tokens"]
+                                changed = True
                             choices = chunk_json.get("choices", [])
                             if not choices:
-                                yield chunk
+                                yield encode_response(chunk_json, frame.is_sse) if changed else chunk
                                 continue
 
                             choice = choices[0]
@@ -667,7 +694,14 @@ async def _handle_completions(api: str, request: Request):
                             generated_token += content
 
                             stop_reason = choice.get("stop_reason")
-                            usage = chunk_json.get("usage", {})
+                            if token_prompt and req_data.get("return_token_ids"):
+                                attempt_ids.extend(choice.get("token_ids") or [])
+                                if retry_count and choice.get("prompt_token_ids") is not None:
+                                    if stream_flag:
+                                        choice.pop("prompt_token_ids")
+                                    else:
+                                        choice["prompt_token_ids"] = origin_prompt
+                                    changed = True
                             completion_tokens = (
                                 (completion_tokens + 1)
                                 if stream_flag
@@ -677,7 +711,23 @@ async def _handle_completions(api: str, request: Request):
                                 retry = True
                                 retry_count += 1
                                 previous_max_tokens = req_data.get("max_tokens", origin_max_tokens)
-                                if chat_flag:
+                                if len(request_ids_api) > 1 or (req_data.get("n") or 1) != 1:
+                                    raise ValueError("Cannot replay a recomputed multi-choice or batched completion")
+                                ids = (chunk_json.get("kv_transfer_params") or {}).get("recomputed_output_token_ids")
+                                if token_prompt:
+                                    if ids is None:
+                                        if not req_data.get("return_token_ids"):
+                                            raise ValueError("Decode did not return token IDs needed for recompute")
+                                        ids = attempt_ids
+                                    req_data["prompt"] = [*origin_prompt, *replayed_ids, *ids]
+                                    if req_data.get("echo"):
+                                        req_data["echo"] = False
+                                    if stream_flag and (content or choice.get("token_ids")):
+                                        # A terminal delta can flush buffered text or token IDs.
+                                        choice["stop_reason"] = choice["finish_reason"] = None
+                                        chunk_json.pop("kv_transfer_params", None)
+                                        yield encode_response(chunk_json, True)
+                                elif chat_flag:
                                     messages[0]["content"] = (
                                         origin_prompt
                                         + ([{"type": "text", "text": generated_token}] if generated_token else [])
@@ -686,15 +736,20 @@ async def _handle_completions(api: str, request: Request):
                                     )
                                 else:
                                     req_data["prompt"] = origin_prompt + generated_token
-                                req_data["max_tokens"] = origin_max_tokens - completion_tokens + retry_count
-                                # The parent request id, unlike the pull-mode proxy, is
-                                # stable across a layerwise recompute round, so the
-                                # prefiller named below is the one that just failed.
+                                if ids is not None:
+                                    replayed_ids.extend(ids)
+                                    if origin_max_tokens is not None:
+                                        req_data["max_tokens"] = origin_max_tokens - len(replayed_ids)
+                                    if "min_tokens" in req_data:
+                                        req_data["min_tokens"] = max(0, req_data["min_tokens"] - len(ids))
+                                else:
+                                    # Older decoders only supply text on this path.
+                                    req_data["max_tokens"] = origin_max_tokens - completion_tokens + retry_count
                                 logger.info(
                                     "[PD-RECOMPUTE] request goes back to P: request_id=%s, prefiller=%s, "
                                     "retry_count=%d, generated_chars=%d, %s=%d, max_tokens=%s->%s",
                                     request_id,
-                                    proxy_state.req_to_prefiller.get(request_id, "-"),
+                                    proxy_state.req_to_prefiller.get(attempt_id, "-"),
                                     retry_count,
                                     len(generated_token),
                                     completion_count,
@@ -702,14 +757,27 @@ async def _handle_completions(api: str, request: Request):
                                     previous_max_tokens,
                                     req_data["max_tokens"],
                                 )
+                                # Isolate callbacks and completed P dispatch tasks by attempt.
+                                # A late callback from a retired attempt must never start the next one.
+                                await proxy_state.cleanup_request_batch(attempt_id)
+                                attempt_id = await proxy_state.next_req_id()
+                                proxy_state.register_request_batch(
+                                    attempt_id,
+                                    get_api_request_ids(api, attempt_id, req_data),
+                                    req_data,
+                                    request_length,
+                                    api,
+                                )
                                 break
                             if retry_count > 0 and not stream_flag:
                                 if chat_flag:
                                     choice["message"]["content"] = generated_token
                                 else:
                                     choice["text"] = generated_token
-                                chunk = json.dumps(chunk_json).encode("utf-8")
-                            yield chunk
+                                    if token_prompt and choice.get("token_ids") is not None:
+                                        choice["token_ids"] = replayed_ids + choice["token_ids"]
+                                changed = True
+                            yield encode_response(chunk_json, frame.is_sse) if changed else chunk
             except Exception as e:
                 logger.error(
                     "Error during streaming from decoder %s: %s the aborted request %s "
@@ -723,6 +791,9 @@ async def _handle_completions(api: str, request: Request):
                     completion_tokens,
                     retry_count > 0,
                 )
+                yield encode_response({"error": {"message": str(e), "type": "server_error", "code": 500}}, stream_flag)
+                if stream_flag:
+                    yield b"data: [DONE]\n\n"
             finally:
                 # After streaming done, release tokens
                 logger.debug(
@@ -732,7 +803,7 @@ async def _handle_completions(api: str, request: Request):
                     retry_count,
                 )
                 proxy_state.release_decoder(decoder_idx, decoder_score)
-                await proxy_state.cleanup_request_batch(request_id)
+                await proxy_state.cleanup_request_batch(attempt_id)
 
         if stream_flag:
             return StreamingResponse(generate_stream(), media_type="text/event-stream")
