@@ -326,11 +326,16 @@ def set_mc2_tokens_capacity(vllm_config, max_num_reqs, uniform_decode_query_len)
     _mc2_tokens_capacity = num_tokens_per_tp_rank * tp_size
 
 
-def get_mc2_tokens_capacity(*, standard_mc2_tp_size: int | None = None):
-    """Return the configured capacity, capped for ordinary MC2 when requested."""
-    if standard_mc2_tp_size is not None and _mc2_tokens_capacity is not None:
-        return min(_mc2_tokens_capacity, _MC2_TOKENS_PER_RANK_LIMIT * standard_mc2_tp_size)
+def get_mc2_tokens_capacity():
     return _mc2_tokens_capacity
+
+
+def get_standard_mc2_capacity(tp_size: int):
+    """Cap the configured token budget at ordinary MC2's per-rank limit."""
+    capacity = get_mc2_tokens_capacity()
+    if capacity is None:
+        return None
+    return min(capacity, _MC2_TOKENS_PER_RANK_LIMIT * tp_size)
 
 
 def set_mc2_mask(vllm_config, device):
@@ -472,9 +477,7 @@ def select_moe_comm_method(
             quant_types = set(draft_types.values())
             draft_moe_quant_type = next(iter(quant_types)) if len(quant_types) == 1 else QuantType.NONE
 
-    mc2_tokens_capacity = get_mc2_tokens_capacity(
-        standard_mc2_tp_size=vllm_config.parallel_config.tensor_parallel_size,
-    )
+    mc2_tokens_capacity = get_standard_mc2_capacity(vllm_config.parallel_config.tensor_parallel_size)
     moe_comm_policy = get_current_hardware_profile().moe_comm_policy
     lora_config = getattr(vllm_config, "lora_config", None)
     if not vllm_config.parallel_config.enable_expert_parallel or get_ep_group().world_size == 1:

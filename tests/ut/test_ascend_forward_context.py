@@ -624,7 +624,7 @@ def test_select_moe_comm_method_a5_unquantized_draft_four_cards_topk_ten(monkeyp
     vllm_config = _make_vllm_config(world_size=4, tensor_parallel_size=4, top_k_experts=10)
 
     assert afc.get_mc2_tokens_capacity() == 4096
-    assert afc.get_mc2_tokens_capacity(standard_mc2_tp_size=4) == 2048
+    assert afc.get_standard_mc2_capacity(4) == 2048
     assert (
         afc.select_moe_comm_method(num_tokens, vllm_config, is_draft_model=True, draft_moe_quant_type=QuantType.NONE)
         == expected
