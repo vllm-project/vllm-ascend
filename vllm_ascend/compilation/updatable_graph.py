@@ -70,6 +70,11 @@ class GraphUpdateTask:
         return replace(self, kwargs=runtime_kwargs)
 
     def apply(self, update_stream) -> None:
+        block_table = self.kwargs.get("block_table")
+        if isinstance(block_table, torch.Tensor) and block_table.device.type == "npu":
+            # Keep dynamically indexed replay block tables alive until the
+            # update stream finishes updating the graph task parameters.
+            block_table.record_stream(update_stream)
         torch.npu.graph_task_update_begin(update_stream, self.handle)
         self.operation(**self.kwargs)
         torch.npu.graph_task_update_end(update_stream)

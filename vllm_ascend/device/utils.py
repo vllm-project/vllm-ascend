@@ -21,7 +21,97 @@ import torch
 import torch_npu
 
 FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE = 512
+# On A2/A3 CANN FIA (TND paged causal attention with head_size == 256 and GQA
+# num_kv_heads >= 2), Split-K activates at kv_len >= 1024 and corrupts outputs
+# (large errors or NaNs) for any request with 9 <= q_len <= 15. Splitting each
+# affected request into [8, q_len - 8] segments within the same TND FIA call
+# keeps every segment on the verified q_len <= 8 path with no extra launches or
+# query/output copies.
+FIA_TND_SPLITK_HEAD_SIZE = 256
+FIA_TND_SPLITK_MIN_KV_LEN = 1024
+FIA_TND_SPLITK_MIN_BAD_Q_LEN = 9
+FIA_TND_SPLITK_MAX_BAD_Q_LEN = 15
+FIA_TND_SPLITK_SAFE_Q_CHUNK = 8
 SWA_INT_MAX = 2147483647
+
+
+def split_fia_tnd_head256_chunked_queries(
+    *,
+    head_size: int,
+    num_heads: int,
+    num_key_value_heads: int,
+    kwargs: dict[str, Any],
+) -> dict[str, Any]:
+    """Split affected TND paged-causal requests (9 <= q_len <= 15, kv_len >= 1024)
+    into [8, q_len - 8] segments within the same FIA call.
+    """
+    sparse_mode = kwargs.get("sparse_mode")
+    is_causal_sparse = sparse_mode == 3 or (sparse_mode == 4 and kwargs.get("next_tokens") == 0)
+    if (
+        head_size != FIA_TND_SPLITK_HEAD_SIZE
+        or num_key_value_heads < 2
+        or num_heads <= num_key_value_heads
+        or kwargs.get("input_layout") != "TND"
+        or not is_causal_sparse
+    ):
+        return kwargs
+
+    block_table = kwargs.get("block_table")
+    actual_seq_q = kwargs.get("actual_seq_lengths")
+    actual_seq_kv = kwargs.get("actual_seq_lengths_kv")
+    if (
+        block_table is None
+        or not isinstance(actual_seq_q, list)
+        or not isinstance(actual_seq_kv, list)
+        or len(actual_seq_q) != len(actual_seq_kv)
+        or len(actual_seq_q) > block_table.shape[0]
+    ):
+        return kwargs
+
+    prev_q = 0
+    needs_split = False
+    for q_end, kv_len in zip(actual_seq_q, actual_seq_kv):
+        q_len = q_end - prev_q
+        if (
+            FIA_TND_SPLITK_MIN_BAD_Q_LEN <= q_len <= FIA_TND_SPLITK_MAX_BAD_Q_LEN
+            and kv_len >= FIA_TND_SPLITK_MIN_KV_LEN
+            and kv_len >= q_len
+        ):
+            needs_split = True
+            break
+        prev_q = q_end
+    if not needs_split:
+        return kwargs
+
+    new_seq_q: list[int] = []
+    new_seq_kv: list[int] = []
+    row_indices: list[int] = []
+    prev_q = 0
+    for req_idx, (q_end, kv_len) in enumerate(zip(actual_seq_q, actual_seq_kv)):
+        q_len = q_end - prev_q
+        if (
+            FIA_TND_SPLITK_MIN_BAD_Q_LEN <= q_len <= FIA_TND_SPLITK_MAX_BAD_Q_LEN
+            and kv_len >= FIA_TND_SPLITK_MIN_KV_LEN
+            and kv_len >= q_len
+        ):
+            first_q = FIA_TND_SPLITK_SAFE_Q_CHUNK
+            new_seq_q.append(prev_q + first_q)
+            new_seq_kv.append(kv_len - (q_len - first_q))
+            row_indices.append(req_idx)
+            new_seq_q.append(q_end)
+            new_seq_kv.append(kv_len)
+            row_indices.append(req_idx)
+        else:
+            new_seq_q.append(q_end)
+            new_seq_kv.append(kv_len)
+            row_indices.append(req_idx)
+        prev_q = q_end
+
+    updated = dict(kwargs)
+    updated["actual_seq_lengths"] = new_seq_q
+    updated["actual_seq_lengths_kv"] = new_seq_kv
+    updated["block_table"] = block_table[row_indices]
+    return updated
 
 
 def npu_large_head_prefill_attention(
