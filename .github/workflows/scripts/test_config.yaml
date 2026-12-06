@@ -55,6 +55,11 @@ curated_tests:
     - tests/e2e/pull_request/one_card/test_hisparse_attention.py
     - tests/e2e/pull_request/one_card/test_hisparse_integration.py
     - tests/e2e/pull_request/one_card/test_hisparse_prefill_staging.py
+    - tests/e2e/pull_request/four_card_a5/pool/test_deepseek_v4_1_pool.py
+    - tests/e2e/pull_request/four_card_a5/pool/test_deepseek_v4_1_pool_mooncake.py
+    - tests/e2e/pull_request/four_card_a5/pool/test_pool_ssd_hit.py
+    - tests/e2e/pull_request/four_card_a5/pool/test_glm5_3_flash_pool.py
+    - tests/e2e/pull_request/one_card/kv_pool/test_qwen36_memcache_pool_ab_a5.py
 
 # === Skipped Tests ===
 # Removed from any selection after directory scanning, so they are never
@@ -126,6 +131,10 @@ runner_mapping:
     default: a5-4
   tests/e2e/pull_request/one_card/test_expert_offload_a5\.py$:
     default: a5-4
+  # A5 single-card Qwen3.6 pool: TP1 uses one die on the runner that already
+  # caches the A5 nightly Qwen3.6 W8A8C8 checkpoint.
+  tests/e2e/pull_request/one_card/kv_pool/test_qwen36_memcache_pool_ab_a5\.py$:
+    default: a5-8
   # Sparse KV offload native ops require A3, even for the TP=1 runner test.
   tests/e2e/pull_request/one_card/test_sparse_kv_offload_lifecycle\.py$:
     default: a3-2
@@ -146,6 +155,9 @@ runner_mapping:
     default: a5-4
   tests/e2e/pull_request/four_card/test_glm5_3_flash_hif8\.py$:
     default: a5-4
+  # Directory name is historical; the A5 pool cases run on the 8-die runner.
+  tests/e2e/pull_request/four_card_a5:
+    default: a5-8
   tests/e2e/pull_request/one_card:
     default: a2-1
     310p: 310p-1
@@ -164,6 +176,9 @@ runner_mapping:
 partition:
   a5-4:
     runner_label: linux-aarch64-a5-4
+    count: 1
+  a5-8:
+    runner_label: linux-aarch64-a5-8
     count: 1
   310p-1:
     runner_label: linux-aarch64-310p-1
