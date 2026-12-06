@@ -6,6 +6,7 @@
 #include <torch_npu/csrc/npu/Module.h>
 #include "acl/acl_base_rt.h"
 #include "utils.h"
+#include "attention/attn_res_fwd/attn_res_fwd_expert_check.h"
 #include "attention/qsa_union_inputs/qsa_union_inputs_torch_adpt.h"
 
 /*
@@ -139,6 +140,23 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> attn_res_fwd_meta(
     auto raw_prefix = addend.has_value() ? at::empty_symint(prefix.sym_sizes(), prefix.options()) : prefix;
     auto materialized = save_materialized ? at::empty_symint(prefix.sym_sizes(), prefix.options()) : output;
     return {output, raw_prefix, materialized};
+}
+
+std::tuple<at::Tensor, at::Tensor> attn_res_fwd_with_expert_add_meta(
+    const at::Tensor& prefix, const at::Tensor& shared, const at::Tensor& routed,
+    at::Tensor blocks, const at::Tensor&, const at::Tensor&,
+    double, int64_t, const c10::optional<at::Tensor>&,
+    double, int64_t, bool)
+{
+    detail::check_attn_res_expert_addend(prefix, shared);
+    detail::check_attn_res_expert_addend(prefix, routed);
+    TORCH_CHECK(prefix.scalar_type() == at::kBFloat16 && prefix.is_contiguous() &&
+                blocks.dim() == 3 && blocks.sym_size(0) == prefix.sym_size(0) &&
+                blocks.sym_size(2) == prefix.sym_size(1) &&
+                blocks.scalar_type() == at::kBFloat16 && blocks.device() == prefix.device(),
+                "attn_res_fwd_with_expert_add: invalid prefix/bank shape, dtype or device");
+    return {at::empty_symint(prefix.sym_sizes(), prefix.options()),
+            at::empty_symint(prefix.sym_sizes(), prefix.options())};
 }
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor> grouped_matmul_swiglu_quant(
@@ -1825,6 +1843,7 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("grouped_matmul_swiglu_quant_v2", &vllm_ascend::meta::grouped_matmul_swiglu_quant_v2_meta);
     // Kimi K3 attention residual
     ops.impl("attn_res_fwd", &vllm_ascend::meta::attn_res_fwd_meta);
+    ops.impl("attn_res_fwd_with_expert_add", &vllm_ascend::meta::attn_res_fwd_with_expert_add_meta);
     // Sparse flash attention
     ops.impl("npu_sparse_flash_attention", &vllm_ascend::meta::npu_sparse_flash_attention_meta);
     ops.impl("npu_generic_block_sparse_attention_metadata",
