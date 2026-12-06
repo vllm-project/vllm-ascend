@@ -205,10 +205,13 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         loading_config.parallel_config = self.draft_vllm_config.parallel_config
         self.vllm_config = loading_config
         try:
-            draft_model = super().load_draft_model(
-                target_model,
-                target_attn_layer_names,
-            )
+            # Upstream passes the draft ModelConfig separately to the loader,
+            # so the active VllmConfig can still identify the target runner.
+            with mrv2_draft_routing_context(self.draft_vllm_config):
+                draft_model = super().load_draft_model(
+                    target_model,
+                    target_attn_layer_names,
+                )
         finally:
             self.vllm_config = target_config
         self._maybe_remove_d2t(draft_model)

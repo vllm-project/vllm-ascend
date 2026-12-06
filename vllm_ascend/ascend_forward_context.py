@@ -101,10 +101,22 @@ def get_mrv2_draft_routing_config() -> VllmConfig | None:
 
 
 def use_cann_megamoe(vllm_config: VllmConfig) -> bool:
+    if not is_mega_moe_supported():
+        return False
+    profile = get_current_hardware_profile()
+    draft_config = getattr(get_mrv2_draft_routing_config(), "model_config", None)
+    draft_types = getattr(draft_config, "draft_moe_quant_types", None)
+    # A V2 draft shares one route across layers. Mixed drafts that cannot
+    # use MegaMoE must keep ordinary weights for every expert.
+    if (
+        draft_types
+        and profile.supports(HardwareCapability.CANN_MEGAMOE_MXFP)
+        and not draft_types <= A5_SUPPORT_MEGA_MOE_QUANT_TYPES
+    ):
+        return False
     # TODO: drop the EP-size guard when MegaMoe supports larger EP sizes.
     return (
-        is_mega_moe_supported()
-        and get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE)
+        profile.supports(HardwareCapability.CANN_MEGAMOE)
         and get_ascend_config().enable_fused_mc2 == 1
         and is_moe_model(vllm_config)
         and vllm_config.parallel_config.enable_expert_parallel
@@ -460,6 +472,13 @@ def select_moe_comm_method(
         if is_draft_model and speculative_config is None:
             draft_config = getattr(vllm_config, "model_config", None)
         draft_moe_quant_type = getattr(draft_config, "draft_moe_quant_type", QuantType.NONE)
+        draft_types = getattr(draft_config, "draft_moe_quant_types", None)
+        if draft_types:
+            draft_moe_quant_type = (
+                min(draft_types, key=lambda quant_type: quant_type.value)
+                if draft_types <= A5_SUPPORT_MEGA_MOE_QUANT_TYPES
+                else QuantType.NONE
+            )
 
     mc2_tokens_capacity = get_mc2_tokens_capacity(
         standard_mc2_tp_size=vllm_config.parallel_config.tensor_parallel_size,
