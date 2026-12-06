@@ -34,6 +34,7 @@ class AscendEngramOptions:
     """Owner-side Engram options accepted under ``--engram-config``."""
 
     endpoints: list[str] = field(default_factory=list)
+    endpoints_provided: bool = field(default=False, repr=False)
     capacity: int | None = None
     library_path: str | None = None
     listen_port: int | None = None
@@ -102,6 +103,7 @@ def split_engram_options(raw: str) -> tuple[dict[str, Any], AscendEngramOptions 
         return data, None
     upstream = {key: value for key, value in data.items() if key not in ASCEND_ENGRAM_KEYS}
     options = AscendEngramOptions(**{key: data[key] for key in present})
+    options.endpoints_provided = "endpoints" in data or "endpoint" in data
     return upstream, options
 
 
@@ -131,14 +133,17 @@ def merge_shared_engram(
     Empty endpoints keep local storage, so shared-only fields require an owner.
     """
     merged = dict(additional_config or {})
+    existing = merged.get("shared_engram")
     if not options.endpoints:
+        if options.endpoints_provided and isinstance(existing, dict):
+            if existing.get("endpoint") or existing.get("endpoints"):
+                raise ValueError("--engram-config endpoints=[] conflicts with additional_config shared_engram owners")
         if any(getattr(options, name) is not None for name in _REMOTE_ONLY_FIELDS):
             raise ValueError("shared Engram options require at least one endpoint")
         return merged
     if backend is None:
         raise ValueError("shared Engram options require a detected backend")
 
-    existing = merged.get("shared_engram")
     if existing is None:
         shared: dict[str, Any] = {}
     elif isinstance(existing, dict):

@@ -170,6 +170,20 @@ def test_merge_shared_engram_empty_endpoints_keeps_local_storage():
     assert merge_shared_engram(additional, AscendEngramOptions(), backend=None) == additional
 
 
+def test_merge_shared_engram_rejects_explicit_empty_endpoints_with_legacy_owner():
+    with pytest.raises(ValueError, match="endpoints=\\[\\] conflicts"):
+        merge_shared_engram(
+            {"shared_engram": {"endpoints": ["owner:29500"]}},
+            AscendEngramOptions(endpoints=[], endpoints_provided=True),
+            backend=None,
+        )
+
+
+def test_merge_shared_engram_keeps_legacy_owner_when_endpoints_omitted():
+    legacy = {"shared_engram": {"endpoints": ["owner:29500"], "backend": "a3"}}
+    assert merge_shared_engram(legacy, AscendEngramOptions(), backend=None) == legacy
+
+
 def test_merge_shared_engram_rejects_remote_fields_without_endpoints():
     with pytest.raises(ValueError, match="at least one endpoint"):
         merge_shared_engram(None, AscendEngramOptions(capacity=72000), backend=None)
@@ -239,6 +253,22 @@ def test_bridge_extension_only_input(monkeypatch):
 
     assert args.engram_config == {}
     assert args.additional_config["shared_engram"]["capacity"] == 72000
+
+
+def test_bridge_rejects_explicit_empty_endpoints_with_legacy_owner(monkeypatch):
+    monkeypatch.setattr("vllm_ascend.engram.config.detected_backend", lambda: pytest.fail("detection must not run"))
+    parser = _make_parser()
+    install_engram_config_bridge(parser)
+
+    with pytest.raises(ValueError, match="endpoints=\\[\\] conflicts"):
+        parser.parse_args(
+            [
+                "--engram-config",
+                json.dumps({"cpu_offload": True, "endpoints": []}),
+                "--additional-config",
+                json.dumps({"shared_engram": {"endpoints": ["owner:29500"]}}),
+            ]
+        )
 
 
 def test_bridge_empty_endpoints_keeps_local_storage(monkeypatch):
