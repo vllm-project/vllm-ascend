@@ -1,0 +1,4 @@
+pr: 24788
+entries:
+  - category: bugfix
+    text: Fixed non-causal sliding-window FIA masking for DFlash2 warm prefix-cache requests.
