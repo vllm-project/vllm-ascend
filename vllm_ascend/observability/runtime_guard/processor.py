@@ -612,33 +612,24 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
             num_reqs = len(req_ids)
             if num_reqs == 0:
                 return
-            # Cache-mode attribution needs each scheduled request's cache
-            # row (= its persistent-batch slot). Extract defensively; the
-            # detector skips the batch when this is missing (never guesses).
-            slots: list[int] | None = None
-            raw_slots: Any = getattr(input_batch, "idx_mapping_np", None)
-            if raw_slots is None:
-                raw_slots = getattr(input_batch, "idx_mapping", None)
-            if raw_slots is not None:
-                try:
-                    if hasattr(raw_slots, "detach"):  # device tensor: snapshot
-                        slots = [int(x) for x in raw_slots[:num_reqs].detach().cpu().tolist()]
-                    else:
-                        slots = [int(x) for x in list(raw_slots[:num_reqs])]
-                except Exception:
-                    slots = None
+            # Cache mode: pass the device tensors the verifier itself reads
+            # (batch-position → cache-row slots, and cu_num_logits). Slicing
+            # on device is zero-copy — no H2D, no stream sync on this path.
+            slots_dev: Any = getattr(input_batch, "idx_mapping", None)
+            cu_dev: Any = getattr(input_batch, "cu_num_logits", None)
+            if slots_dev is not None:
+                slots_dev = slots_dev[:num_reqs]
+            if cu_dev is not None:
+                cu_dev = cu_dev[: num_reqs + 1]
+            # Flat (legacy tensor) mode: host cu boundaries, from the host np
+            # mirror that already exists on the batch — no new device sync.
             # ``Any`` annotation: getattr with a None default yields
             # ``Any | None`` under mypy, and indexing that union errors.
             raw_cu: Any = getattr(input_batch, "cu_num_logits_np", None)
-            if raw_cu is None:
-                raw_cu = getattr(input_batch, "cu_num_logits", None)
             cu: list[int] | None = None
             if raw_cu is not None:
                 try:
-                    if hasattr(raw_cu, "detach"):  # device tensor: snapshot to host
-                        cu = [int(x) for x in raw_cu[: num_reqs + 1].detach().cpu().tolist()]
-                    else:
-                        cu = [int(x) for x in list(raw_cu[: num_reqs + 1])]
+                    cu = [int(x) for x in list(raw_cu[: num_reqs + 1])]
                 except Exception:
                     cu = None
             if cu is None or len(cu) != num_reqs + 1:
@@ -660,7 +651,8 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
                 draft_logits=draft_logits,
                 req_ids=req_ids,
                 cu_num_draft_tokens=cu_num_draft_tokens,
-                draft_row_slots=slots,
+                draft_row_slots=slots_dev,
+                cu_num_logits_dev=cu_dev,
             )
 
         self._soft_fail("check_before_verify_draft", _run)
