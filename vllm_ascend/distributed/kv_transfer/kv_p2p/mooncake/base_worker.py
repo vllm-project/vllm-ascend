@@ -4,6 +4,7 @@
 
 import math
 import os
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -64,7 +65,7 @@ from vllm_ascend.distributed.utils import (
     get_decode_context_model_parallel_rank,
     get_decode_context_model_parallel_world_size,
 )
-from vllm_ascend.utils import get_kv_cache_tensor_layers
+from vllm_ascend.utils import get_kv_cache_tensor_layers, get_minimax_indexer_cp_size
 
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -362,8 +363,12 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
         pcp_group = get_pcp_group()
         self.pcp_rank = pcp_group.rank_in_group
         self.pcp_size = pcp_group.world_size
-        self.dcp_size = get_decode_context_model_parallel_world_size()
-        self.dcp_rank = get_decode_context_model_parallel_rank() if self.dcp_size > 1 else 0
+        indexer_cp = get_minimax_indexer_cp_size(vllm_config)
+        if indexer_cp > 1:
+            self.dcp_size, self.dcp_rank = indexer_cp, self.tp_rank
+        else:
+            self.dcp_size = get_decode_context_model_parallel_world_size()
+            self.dcp_rank = get_decode_context_model_parallel_rank() if self.dcp_size > 1 else 0
 
         self.max_device_id = self.tp_size * self.dp_size * self.pcp_size * self.pp_size
         self.side_channel_host = get_ip()
@@ -417,6 +422,12 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                     layer_spec = group_spec.kv_cache_specs[layer_name]
                 else:
                     layer_spec = group_spec
+                if isinstance(layer_spec, AscendSFAIndexerCacheSpec) and layer_spec.indexer_cp_size > 1:
+                    # Transfer uses rank-local token spans. The scheduler still
+                    # clips the shared table by its full logical block size.
+                    layer_spec = replace(
+                        layer_spec, block_size=layer_spec.local_block_size, indexer_cp_size=1, dcp_sharded=True
+                    )
                 spec_index = next(
                     (index for index in group_spec_indices if self.kv_cache_specs[index] == layer_spec),
                     -1,

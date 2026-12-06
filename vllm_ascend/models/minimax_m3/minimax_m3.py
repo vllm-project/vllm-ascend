@@ -119,7 +119,7 @@ from vllm_ascend.models.minimax_m3.msa_m3 import (
     _use_fused_qkv_indexer,
 )
 from vllm_ascend.ops.mmrs import SequenceParallelMMReduceScatterOp
-from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type, vllm_version_is
+from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type, get_minimax_indexer_cp_size, vllm_version_is
 from vllm_ascend.worker.v2.pp_transport import (
     make_empty_intermediate_tensors as make_pp_empty_intermediate_tensors,
 )
@@ -258,9 +258,21 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         assert self.total_idx_heads == self.total_num_kv_heads, (
             "MiniMax M3 sparse attention requires sparse_num_index_heads == num_key_value_heads"
         )
-        self.num_idx_heads = self.num_kv_heads
+        vllm_config = get_current_vllm_config()
+        replicate_index_query = get_minimax_indexer_cp_size(vllm_config) > 1
+        self.num_idx_heads = self.total_idx_heads if replicate_index_query else self.num_kv_heads
         self.index_q_size = self.num_idx_heads * self.idx_head_dim
         self._use_fused_qkv_indexer = _use_fused_qkv_indexer(quant_config, prefix)
+        if replicate_index_query and vllm_config.lora_config is not None:
+            from vllm.lora.utils import is_in_target_modules
+
+            # The native QKV LoRA wrapper only recognizes the three-way projection.
+            if is_in_target_modules(
+                f"{prefix}.qkv_proj",
+                vllm_config.lora_config.target_modules,
+                MiniMaxM3SparseForCausalLM.packed_modules_mapping,
+            ):
+                self._use_fused_qkv_indexer = False
         _register_m3_sparse_packed_modules(quant_config, self._use_fused_qkv_indexer)
 
         if self._use_fused_qkv_indexer:
@@ -274,6 +286,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
                 bias=qkv_bias,
                 quant_config=quant_config,
                 prefix=f"{prefix}.qkv_proj",
+                replicate_index_query=replicate_index_query,
             )
             self.indexer_proj = None
         else:
@@ -293,6 +306,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
                 bias=qkv_bias,
                 quant_config=quant_config,
                 prefix=f"{prefix}.indexer_proj",
+                replicate_index_query=replicate_index_query,
             )
         self.o_proj = RowParallelLinear(
             self.total_num_heads * self.head_dim,
@@ -317,7 +331,6 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         self.q_norm = GemmaRMSNorm(self.head_dim, eps=rms_norm_eps)
         self.k_norm = GemmaRMSNorm(self.head_dim, eps=rms_norm_eps)
 
-        vllm_config = get_current_vllm_config()
         self.layer_name = f"{prefix}.attn"
         self.kv_cache_dtype, self.kv_cache_torch_dtype = _resolve_layer_kv_cache_dtypes(
             cache_config,
@@ -406,6 +419,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             key_cache,
             value_cache,
             main_meta.slot_mapping[:num_tokens],
+            use_bnsd=self.num_kv_heads > 1 and key_cache.shape[1] == self.num_kv_heads,
         )
 
         idx_cache = self.indexer.index_cache.kv_cache
@@ -529,6 +543,9 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         main_meta = metadata[self.layer_name]
         index_meta = metadata[self.indexer.index_cache.prefix]
         key_cache, value_cache = self.kv_cache
+        if self.num_kv_heads > 1 and key_cache.shape[1] == self.num_kv_heads:
+            # The fused writer accepts a token-major view of the HND transfer cache.
+            key_cache, value_cache = key_cache.transpose(1, 2), value_cache.transpose(1, 2)
         index_cache = self.indexer.index_cache.kv_cache
         if isinstance(index_cache, (tuple, list)):
             index_cache = index_cache[0]

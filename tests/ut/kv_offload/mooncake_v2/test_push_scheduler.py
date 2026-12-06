@@ -96,6 +96,36 @@ def metaserver(monkeypatch):
     return create
 
 
+@pytest.mark.parametrize("tp", [2, 4])
+def test_push_publishes_only_decode_logical_prompt_blocks(scheduler, tp):
+    import torch
+
+    from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
+
+    block_size = 128 * tp
+    common = dict(block_size=block_size, num_kv_heads=1, head_size=128, dtype=torch.bfloat16, dcp_sharded=False)
+    scheduler.dcp_size = tp
+    scheduler.group_block_size = [block_size]
+    scheduler.group_unique_specs = [
+        [FullAttentionSpec(**common), AscendSFAIndexerCacheSpec(**common, indexer_cp_size=tp)]
+    ]
+    scheduler.metaserver_client = Mock()
+    request = SimpleNamespace(
+        request_id="mixed-abcdefghi",
+        num_prompt_tokens=2 * block_size + 73,
+        kv_transfer_params=dict(
+            do_remote_prefill=True, num_computed_tokens=block_size, metaserver="http://proxy/v1/metaserver"
+        ),
+    )
+    scheduler.update_state_after_alloc(request, SimpleNamespace(get_block_ids=lambda: ([7, 4, 9, 5],)), block_size + 72)
+    sent = scheduler.metaserver_client.submit.call_args.args[2]
+    assert sent["remote_block_ids"] == ((7, 4, 9),)
+    assert sent["remote_block_size"] == [block_size]
+    assert sent["remote_dcp_size"] == tp
+    assert sent["remote_num_computed_tokens"] == block_size
+    assert sent["remote_num_external_tokens"] == block_size + 72
+
+
 def query(thread, message):
     with Context.instance().socket(SocketType.REQ) as sock:
         sock.setsockopt(SocketOption.LINGER, 0)
