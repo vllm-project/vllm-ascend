@@ -89,8 +89,6 @@ import regex as re
 from vllm import SamplingParams
 from vllm.transformers_utils.utils import maybe_model_redirect
 from vllm.utils.network_utils import get_open_port
-from vllm.v1.core.sched.async_scheduler import AsyncScheduler
-from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 
 from tests.e2e.common.kv_pool.config import MemcacheKVPoolConfig, MooncakeKVPoolConfig
 from tests.e2e.common.single_node.kv_pool_runtime import (
@@ -601,20 +599,6 @@ def _memcache_pool_config(tier_ssd: bool) -> MemcacheKVPoolConfig:
         config_store_port=get_open_port(),
         config={"meta": meta, "local": local},
     )
-
-
-class PoolOnlyAsyncScheduler(AsyncScheduler):
-    """Keep aligned Mamba states while measuring only connector hits."""
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        cache = self.kv_cache_manager
-        cache.enable_caching = False
-        cache.block_pool.enable_caching = False
-        for manager in cache.coordinator.single_type_managers:
-            manager.enable_caching = False
-            if isinstance(manager, MambaManager):
-                manager.keep_decode_resume_state = False
 
 
 @contextmanager
