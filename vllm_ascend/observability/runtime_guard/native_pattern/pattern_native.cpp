@@ -24,6 +24,13 @@
 namespace py = pybind11;
 constexpr int BLOCK = 64, H = 4096, MAX_EXACT_SPAN = 6000, RAW_KEEP = MAX_EXACT_SPAN + BLOCK;
 constexpr int NGRAM_WINDOW = 1024, REPEAT_WINDOW = 2048, MARKER_WINDOW = 1024, DUP_WINDOW = 16, SEP_WINDOW = 256;
+// Hard cap on exact() full-scan comparisons per call. The 6-point precheck
+// and the tail-feasibility prune below keep every realistic fold far under
+// this; the cap exists so a contrived near-repeat stream (periods one match
+// short of ``need`` everywhere) cannot monopolize the single CPU
+// action-queue worker. On exhaustion the rule reads as "not holding this
+// block" and is re-evaluated on the next 64-token block.
+constexpr int64_t EXACT_SCAN_BUDGET = int64_t(1) << 20;
 constexpr size_t cumulative_capacity(int window) { return static_cast<size_t>(window + BLOCK + 1); }
 constexpr uint64_t MASK = ~((uint64_t(1) << 24) - 1);
 static uint64_t mix(uint64_t x) {
@@ -109,6 +116,7 @@ static bool exact(const Ring& raw, int nnew, int pmin, int pmax, int copies) {
   const int64_t b0 = end - nnew;
   int hi = std::min<int64_t>(pmax, (end - base) / copies);
   if (nnew <= 0 || hi < pmin) return false;
+  int64_t budget = EXACT_SCAN_BUDGET;
   for (int p = pmin; p <= hi; ++p) {
     int need = (copies - 1) * p;
     if ((copies - 1) * pmin >= nnew) {
@@ -124,6 +132,15 @@ static bool exact(const Ring& raw, int nnew, int pmin, int pmax, int copies) {
     }
     int64_t lo = std::max(b0 - need + 1, base + p), run = 0;
     for (int64_t q = lo; q < end; ++q) {
+      // Tail feasibility: with every remaining position matching, the run
+      // can reach at most run + (end - q) (the match at q itself plus one
+      // per position after it), so below that no alert is possible for this
+      // period in this block. Exact necessary condition: prunes adversarial
+      // "survivor" scans (near-constant text with sparse breakers passes
+      // the 6-point precheck for most periods while never reaching a full
+      // run) without changing any outcome.
+      if (run + (end - q) < need) break;
+      if (--budget < 0) return false;
       run = raw.at(q) == raw.at(q - p) ? run + 1 : 0;
       if (q >= b0 && run >= need) return true;
     }

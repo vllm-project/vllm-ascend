@@ -830,6 +830,50 @@ class NativePatternTests(_PatternFixture):
         # fold would starve it to a handful of iterations).
         self.assertGreater(counter["n"], 1000)
 
+    def test_exact_scan_prune_bounds_adversarial_fold(self):
+        import random
+        import time
+
+        import numpy as np
+        from vllm_ascend.observability.runtime_guard.native_pattern._pattern_native import Detector
+
+        # Near-constant stream with sparse breakers: the 6-point precheck
+        # passes for most periods (the sampled history positions almost all
+        # hold the constant token), so each survivor pays a full ring scan
+        # on every 64-token block, while the breakers keep every run below
+        # ``need`` so no rule ever fires. Without the tail-feasibility prune
+        # this 2x20k fold measures ~2s locally and monopolizes the CPU
+        # action-queue worker; with it the fold stays in the tens/hundreds
+        # of milliseconds.
+        det = Detector(
+            np.ascontiguousarray(self.tables["norm"], dtype=np.int32),
+            np.ascontiguousarray(self.tables["chars"], dtype=np.int32),
+            np.ascontiguousarray(self.tables["ws"], dtype=np.int32),
+            np.ascontiguousarray(self.tables["run_char"], dtype=np.int32),
+            np.ascontiguousarray(self.tables["marker"], dtype=np.int32),
+            np.ascontiguousarray(self.tables["sentence_end"], dtype=np.int32),
+            -1,
+            np.array([[32, 500, 5], [32, 2000, 3]], dtype=np.int32),
+            500,
+            np.array([1024, 512, 512, 1024, 2048, 1024, 1024, 16, 256], dtype=np.int32),
+            np.array([[1, 0, 0, 0, 0, 0, 0, 0, 0]], dtype=np.int32),
+            np.zeros((1, 4), dtype=np.float64),
+            np.full(4, 1_000_000, dtype=np.int32),
+        )
+        rng = random.Random(99)
+        row = []
+        while len(row) < 20000:
+            row.extend([5] * rng.randrange(40, 80))
+            row.append(rng.randrange(256))
+        states = [det.start() for _ in range(2)]
+        t0 = time.perf_counter()
+        events = det.feed_events(states, [row, list(row)])
+        elapsed = time.perf_counter() - t0
+        self.assertEqual(events, [])
+        # ~0.2s pruned vs ~2s unpruned locally; the ceiling leaves headroom
+        # for slow CI runners while still catching an unpruned regression.
+        self.assertLess(elapsed, 1.0)
+
 
 class PatternParityTests(unittest.TestCase):
     """Python gold must match native on the same tables and pattern.json."""
