@@ -18,6 +18,46 @@ from vllm_ascend.ops.rope_dsv4 import (
 )
 
 
+def test_context_only_prefill_allocates_only_target_rope_buffers(monkeypatch):
+    state = rope_dsv4.RopeGlobalState()
+    monkeypatch.setattr(rope_dsv4, "_ROPE_STATE", state)
+    monkeypatch.setattr(rope_dsv4, "current_platform", SimpleNamespace(device_type="cpu"))
+    cfg = SimpleNamespace(
+        speculative_config=SimpleNamespace(
+            use_eagle=lambda: True,
+            uses_target_hidden_states=True,
+            num_speculative_tokens=3,
+        ),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
+        num_scheduled_spec_tokens=0,
+    )
+
+    def register(layer_name):
+        ComplexExpRotaryEmbedding(cfg, layer_name, 8, 8, 16, 10000, 1, apply_yarn_scaling=False)
+
+    register("prefill")
+    config_key, _ = state.layer_info["prefill"]
+    target = state.runtime_buffer[config_key]["default"]
+    assert not state.spec_runtime_buffer.get(config_key)
+    positions = torch.tensor([1, 4])
+    expected = [table[positions] for table in state.full_rope_cache[config_key]]
+    for proxy, table in zip(get_cos_and_sin_dsa(positions, use_cache=True), expected, strict=True):
+        torch.testing.assert_close(proxy["prefill"], table)
+
+    # A later drafter with the same RoPE config needs its own per-step buffers.
+    cfg.num_scheduled_spec_tokens = 3
+    register("decode")
+    draft = state.spec_runtime_buffer[config_key]["default"]
+    assert len(draft[0]) == len(draft[1]) == 3
+    assert state.runtime_buffer[config_key]["default"] is target
+    decoded = get_cos_and_sin_dsa(positions, use_cache=True, draft_index=3)
+    for proxy, table, steps in zip(decoded, expected, draft, strict=True):
+        assert proxy["decode"].data_ptr() == steps[2].data_ptr()
+        torch.testing.assert_close(proxy["decode"], table)
+    register("decode.1")
+    assert state.spec_runtime_buffer[config_key]["default"] is draft
+
+
 def test_full_rope_lookup_resolves_exact_layer_config(monkeypatch):
     first = (torch.randn(4, 1, 1, 8), torch.randn(4, 1, 1, 8))
     second = (torch.randn(4, 1, 1, 8), torch.randn(4, 1, 1, 8))
