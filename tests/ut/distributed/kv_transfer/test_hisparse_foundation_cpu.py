@@ -1041,6 +1041,65 @@ def test_decode_metadata_does_not_allocate_prefill_mask(prefill_mask_builder):
     assert metadata.prefill_valid_token_mask is None
 
 
+def test_bf16_decode_reuses_selection_and_refreshes_on_leader(monkeypatch):
+    impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
+    impl.enable_sparse_sfa_c8 = False
+    impl.kv_lora_rank = 1
+    impl.qk_rope_head_dim = 0
+    impl.scale = 1
+    group = NS(followers=[object()])
+    runtime = NS(index_group=group, is_group_leader=True)
+    impl.hisparse_cache = NS(runtime=runtime)
+
+    context = NS(cudagraph_runtime_mode=sfa_hisparse.CUDAGraphMode.NONE)
+    monkeypatch.setattr(sfa_hisparse, "get_forward_context", lambda: context)
+    monkeypatch.setattr(torch, "npu", NS(current_stream=lambda: NS(npu_stream=1)), raising=False)
+    indices = torch.arange(128, dtype=torch.int32).view(1, 1, 128)
+    impl._workspace = lambda dtype: (
+        torch.empty(1, 128, 1, 1, dtype=dtype),
+        torch.empty(1, 128, 1, 0, dtype=dtype),
+        torch.zeros(1, 1, dtype=torch.int32),
+        indices,
+        torch.ones(1, dtype=torch.int32),
+    )
+    packed = []
+    monkeypatch.setattr(hisparse_ops, "pack_attention_rows", lambda _, physical, *args: packed.append(physical))
+    monkeypatch.setattr(torch.ops._C_ascend, "npu_sparse_flash_attention", lambda **kw: kw["query"], raising=False)
+    query = torch.ones(1, 1, 1, dtype=torch.bfloat16)
+    physical = torch.full((1, 128), -1, dtype=torch.int32)
+    physical[0, :4] = torch.tensor([11, -1, 11, 23])
+
+    def run(is_decode=True):
+        impl._attention_physical(query, None, None, physical, is_decode=is_decode)
+
+    run()
+    runtime.is_group_leader = False
+    run()
+    assert packed[-1] is packed[0]
+    assert packed[0][0, :4].tolist() == [11, 11, 23, -1]
+
+    run(is_decode=False)
+    assert packed[-1] is not packed[0]
+    runtime.is_group_leader = True
+    physical[0, :4] = torch.tensor([7, -1, 5, 7])
+    run()
+    assert packed[-1] is not packed[0]
+    assert packed[-1][0, :4].tolist() == [7, 5, 7, -1]
+    runtime.is_group_leader = False
+    run()
+    assert packed[-1] is packed[-2]
+
+    # A new forward can reuse the same underlying address with different rows.
+    context = NS(cudagraph_runtime_mode=sfa_hisparse.CUDAGraphMode.NONE)
+    physical[0, :4] = torch.tensor([30, -1, 40, -1])
+    run()
+    assert packed[-1][0, :4].tolist() == [30, 40, -1, -1]
+
+    context.cudagraph_runtime_mode = sfa_hisparse.CUDAGraphMode.FULL
+    run()
+    assert packed[-1] is not packed[-2]
+
+
 @pytest.mark.parametrize("dtype", [torch.int8, torch.float8_e4m3fn])
 def test_c8_packing_preserves_opaque_rope_scale_and_nan_payloads(dtype):
     rows = 3

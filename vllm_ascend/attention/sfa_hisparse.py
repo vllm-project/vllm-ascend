@@ -571,6 +571,30 @@ class AscendHiSparseImpl(AscendSFAImpl):
         # Avoid rescanning indices and allocating a second masked output.
         return result
 
+    def _bf16_decode_selection(self, physical_topk, query_rows):
+        runtime = self.hisparse_cache.runtime
+        group = runtime.index_group
+        if not group.followers:
+            return None
+        context = get_forward_context()
+        if context.cudagraph_runtime_mode != CUDAGraphMode.NONE:
+            return None
+
+        key = (
+            id(group),
+            physical_topk.data_ptr(),
+            physical_topk.shape,
+            physical_topk.stride(),
+            query_rows,
+            torch.npu.current_stream().npu_stream,
+        )
+        selection = getattr(context, "_ascend_hisparse_bf16_decode_selection", None)
+        # swap_in refreshes the shared physical rows in place at each leader.
+        if runtime.is_group_leader or selection is None or selection[0] != key:
+            selection = (key, {})
+            context._ascend_hisparse_bf16_decode_selection = selection
+        return selection[1]
+
     def _attention_physical(
         self,
         query,
@@ -580,6 +604,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
         *,
         indices_are_mapped=False,
         lengths=None,
+        is_decode=False,
     ):
         if self.enable_sparse_sfa_c8:
             return self._c8_physical_attention(
@@ -593,7 +618,8 @@ class AscendHiSparseImpl(AscendSFAImpl):
         from vllm_ascend.hisparse.cache_ops import pack_attention_rows
 
         latent, rope, block_table, indices, query_ends = self._workspace(query.dtype)
-        positions = indices.view(1, -1).to(torch.float32)
+        selection = self._bf16_decode_selection(physical_topk, query.shape[0]) if is_decode else None
+        positions = None
         outputs = []
         for start in range(0, query.shape[0], _ATTENTION_CHUNK_ROWS):
             end = min(start + _ATTENTION_CHUNK_ROWS, query.shape[0])
@@ -603,14 +629,23 @@ class AscendHiSparseImpl(AscendSFAImpl):
             # selected order and duplicate multiplicity. Reordering valid KV
             # changes BF16 reductions. Unique FP32 position keys are exact for
             # supported top-k sizes and avoid integer ArgSort on AiCPU.
-            physical = physical_topk[start:end]
-            keys = positions + (physical < 0).to(torch.float32) * physical.shape[-1]
-            physical = physical.gather(1, keys.sort(dim=-1).indices)
-            valid = physical >= 0
-            valid_lengths = valid.sum(dim=-1, dtype=torch.int32)
+            cached = selection.get(start) if selection is not None else None
+            if cached is None:
+                if positions is None:
+                    positions = indices.view(1, -1).to(torch.float32)
+                physical = physical_topk[start:end]
+                keys = positions + (physical < 0).to(torch.float32) * physical.shape[-1]
+                physical = physical.gather(1, keys.sort(dim=-1).indices)
+                valid = physical >= 0
+                valid_lengths = valid.sum(dim=-1, dtype=torch.int32)
+            else:
+                physical, valid_lengths, selected_indices = cached
             selected_latent, selected_rope = latent[:count], rope[:count]
             pack_attention_rows(packed_cache, physical, selected_latent, selected_rope, self.kv_lora_rank)
-            selected_indices = torch.where(valid[:, None, :], indices, -1)
+            if cached is None:
+                selected_indices = torch.where(valid[:, None, :], indices, -1)
+                if selection is not None:
+                    selection[start] = physical, valid_lengths, selected_indices
             result = torch.ops._C_ascend.npu_sparse_flash_attention(
                 query=query[start:end],
                 key=selected_latent.view(-1, 128, 1, self.kv_lora_rank),
@@ -765,6 +800,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
                     physical,
                     indices_are_mapped=cache.runtime.cache_ops.attention_capacity > 0,
                     lengths=lengths,
+                    is_decode=True,
                 )
             )
         if metadata.num_prefills:
