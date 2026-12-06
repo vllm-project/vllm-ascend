@@ -2286,16 +2286,6 @@ class TestNPUPlatform(TestBase):
         self.assertIsNone(vllm_config.scheduler_config.scheduler_cls)
         self.assertIn("recompute_scheduler_enable is ignored", mock_warning.call_args.args[0])
 
-    def test_validate_kv_load_failure_policy_rejects_hybrid_recompute(self):
-        vllm_config = TestNPUPlatform.mock_vllm_config()
-        vllm_config.model_config.is_hybrid = True
-        vllm_config.kv_transfer_config = MagicMock(kv_load_failure_policy="recompute")
-
-        with pytest.raises(AssertionError, match="Hybrid models do not support recompute mode kv load failure policy"):
-            from vllm_ascend import platform
-
-            platform._validate_kv_load_failure_policy(vllm_config)
-
     @patch("vllm_ascend.quantization.utils.maybe_auto_detect_quantization")
     @patch(
         "vllm_ascend.device.hardware_profile.get_current_hardware_profile",
@@ -3191,3 +3181,43 @@ class TestNarrowVisibleDevices(TestBase):
             args = parser.parse_args(["--device-ids", "1", "--data-parallel-backend", "ray"])
             self.assertEqual(os.environ["ASCEND_RT_VISIBLE_DEVICES"], "4,5")
         self.assertEqual(args.device_ids, [1])
+
+
+@pytest.mark.parametrize("multi", [False, True])
+@pytest.mark.parametrize("use_layerwise,load_async", [(False, False), (True, False), (False, True)])
+def test_validate_hybrid_store_recompute(multi, use_layerwise, load_async):
+    from vllm_ascend import platform
+
+    child = {
+        "kv_connector": "AscendStoreConnector",
+        "kv_role": "kv_both",
+        "kv_connector_extra_config": {"use_layerwise": use_layerwise, "load_async": load_async},
+    }
+    transfer = (
+        {"kv_connector": "MultiConnector", "kv_connector_extra_config": {"connectors": [child]}} if multi else child
+    )
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(is_hybrid=True),
+        kv_transfer_config=KVTransferConfig(**transfer, kv_role="kv_both", kv_load_failure_policy="recompute")
+        if multi
+        else KVTransferConfig(**transfer, kv_load_failure_policy="recompute"),
+    )
+    if use_layerwise or load_async:
+        with pytest.raises(AssertionError, match="Hybrid"):
+            platform._validate_kv_load_failure_policy(config)
+    else:
+        platform._validate_kv_load_failure_policy(config)
+
+
+@pytest.mark.parametrize("connector", ["MooncakeConnectorV1", "MooncakeConnectorV2"])
+def test_validate_kv_load_failure_policy_rejects_unsupported_hybrid_recompute(connector):
+    from vllm_ascend import platform
+
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(is_hybrid=True),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector=connector, kv_role="kv_consumer", kv_load_failure_policy="recompute"
+        ),
+    )
+    with pytest.raises(AssertionError, match="Hybrid"):
+        platform._validate_kv_load_failure_policy(config)

@@ -58,6 +58,9 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import Buff
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.draft_host_mirror import (
     HiSparseDraftHostMirrorSaveHook,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.in_flight_save_blocks import (
+    InFlightSaveBlockTracker,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import (
     KVCacheStoreRecvingThread,
     KVCacheStoreSendingThread,
@@ -81,6 +84,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.g
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker import LayerwiseKVPoolWorker
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     AscendConnectorMetadata,
+    BoundaryPut,
     ChunkedTokenDatabase,
     KeyMetadata,
     LoadSpec,
@@ -2726,6 +2730,38 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
                 SimpleNamespace(_draft_mirror_pending=True, _draft_layers=(1,), _enqueue_row_dma=enqueue)
             )
         enqueue.assert_not_called()
+
+    def test_failed_hybrid_load_rejects_all_checkpoints_and_releases_pins(self):
+        worker = self._make_worker()
+        worker.num_kv_cache_groups = 2
+        sender = MagicMock(spec=KVCacheStoreSendingThread)
+        sender.host_memory_group_ids = frozenset()
+        sender.completed_events_lock = threading.Lock()
+        sender.completed_events = {}
+        worker.kv_send_thread = sender
+        failed_load = ReqMeta(
+            req_id="failed", token_len_chunk=16, can_save=True, boundary_puts=[BoundaryPut(0, 11, 16)]
+        )
+        checkpoint = ReqMeta(req_id="failed", token_len_chunk=0, can_save=True, boundary_puts=[BoundaryPut(1, 21, 16)])
+        healthy = ReqMeta(req_id="healthy", token_len_chunk=16, can_save=True, boundary_puts=[BoundaryPut(0, 31, 16)])
+        tracker = InFlightSaveBlockTracker(1)
+        pool = SimpleNamespace(blocks=list(range(32)), touch=MagicMock(), free_blocks=MagicMock())
+        metadata = AscendConnectorMetadata(set())
+        for request in (failed_load, checkpoint, healthy):
+            tracker.retain(request, pool)
+            metadata.add_request(request)
+        failed_events = {failed_load.event_id: 1, checkpoint.event_id: 1}
+        worker._record_failed_request(failed_load)
+        module = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker"
+        with patch(f"{module}.torch.npu", create=True):
+            worker.wait_for_save(metadata)
+        sender.add_save_batch.assert_called_once_with([healthy])
+        self.assertEqual(sender.completed_events, failed_events)
+        tracker.complete(sender.completed_events, pool)
+        self.assertEqual(pool.free_blocks.call_args_list, [call([11]), call([21])])
+        self.assertEqual(tracker.sending_events, {healthy.event_id: 0})
+        self.assertFalse(checkpoint.can_save)
+        self.assertEqual(worker.get_failed_requests(), {"failed"})
 
     def test_wait_for_save_skip_non_save(self):
         worker = self._make_worker()

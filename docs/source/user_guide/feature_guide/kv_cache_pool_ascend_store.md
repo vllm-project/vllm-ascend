@@ -66,7 +66,7 @@ aggregation support. Set the failure policy once on the top-level `MultiConnecto
 configuration: it applies to Store and peer transfers alike. A recovering Decode
 node can execute local prefill, so it retains the required DP coordination even
 when the memory-pressure recompute scheduler is enabled. This does not extend
-support to hybrid layerwise loading or every asynchronous connector implementation.
+support to hybrid layerwise loading or every asynchronous connector implementation. Unsupported hybrid connector/mode combinations remain rejected at startup.
 
 ### Upgrading Pools with Strided MLA Caches
 

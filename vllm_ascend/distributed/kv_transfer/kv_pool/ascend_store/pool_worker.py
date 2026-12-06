@@ -1734,7 +1734,20 @@ class KVPoolWorker(BaseKVPoolWorker):
             raise TypeError(
                 f"Non-layerwise KV save requires KVCacheStoreSendingThread, but got {type(send_thread).__name__}"
             )
-        requests = [request for request in connector_metadata.requests if request.can_save]
+        requests = []
+        with self._invalid_block_ids_lock:
+            failed_requests = self._failed_requests.copy()
+        for request in connector_metadata.requests:
+            if request.req_id in failed_requests:
+                request.can_save = False
+                if request.event_id is not None:
+                    # A rejected checkpoint still releases its Scheduler pins.
+                    with send_thread.completed_events_lock:
+                        event_id = request.event_id
+                        send_thread.completed_events[event_id] = send_thread.completed_events.get(event_id, 0) + 1
+                    request.event_id = None
+            elif request.can_save:
+                requests.append(request)
         if requests:
             current_event = torch.npu.Event()
             current_event.record()
