@@ -485,6 +485,9 @@ def test_expand_pa_per_token_rows_splits_multi_query_rows(scope):
 
     assert metadata.pa_block_tables.tolist() == [[1, 2], [1, 2], [1, 2], [3, 4]]
     assert metadata.pa_seq_lens.dtype == torch.int32
+    # The FULL capture queries the PA workspace from this tensor, so it must
+    # stay on the host instead of being copied to the device.
+    assert metadata.pa_seq_lens.device.type == "cpu"
     assert metadata.pa_seq_lens.tolist() == [1, 2, 3, 4]
     assert metadata.pa_rows_expanded is True
 

@@ -466,7 +466,9 @@ def expand_pa_per_token_rows(metadata) -> bool:
         return False
     counts = torch.tensor(query_lens, dtype=torch.long, device=block_tables.device)
     metadata.pa_block_tables = block_tables.repeat_interleave(counts, dim=0)
-    metadata.pa_seq_lens = torch.tensor(context_lens, dtype=torch.int32, device=block_tables.device)
+    # The FULL capture queries the PagedAttention workspace from this tensor.
+    # Keep it on the host: a device tensor forces a capture-time sync.
+    metadata.pa_seq_lens = torch.tensor(context_lens, dtype=torch.int32)
     metadata.pa_rows_expanded = True
     return True
 
