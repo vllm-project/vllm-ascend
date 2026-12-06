@@ -1,0 +1,12 @@
+# ACL graph replay. Every V2 graph (FULL, PIECEWISE, drafter) is an
+# UpdatableGraph, so one symbol covers all replay dispatch paths; the replay
+# override in this repo exists only so the symbol lives under vllm_ascend.
+# graph:replay:duration_ms is the host-side CPU time of dispatching one
+# replay (async enqueue; it excludes the device execution of the graph).
+# graph:replay:device_ms is the device execution span of one replay, sampled
+# once every 10 replays with reusable NPU event pairs and drained without
+# blocking. Both are detail-level. Capture metrics (dispatch, failures, cache
+# entries) are marked as deleted in the ModelRunnerV2 DFX sheet.
+
+- symbol: vllm_ascend.compilation.updatable_graph:UpdatableGraph.replay
+  handler: vllm_ascend.observability.ms_metrics.handlers:graph_replay_handler
