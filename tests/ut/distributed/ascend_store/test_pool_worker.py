@@ -1650,7 +1650,8 @@ class TestShardedMambaLookup(unittest.TestCase):
         worker.m_store.exists.side_effect = lambda keys: [
             int(self._key_coordinates(key)[0] == self._key_coordinates(key)[1]) for key in keys
         ]
-        self.assertEqual(worker.lookup_scheduler(32, ["h0", "h1"]), StoreLookupResult(32))
+        # token_len covers two full transfer-granularity blocks (2 x 64).
+        self.assertEqual(worker.lookup_scheduler(128, ["h0", "h1"]), StoreLookupResult(128))
         queried = worker.m_store.exists.call_args.args[0]
         self.assertEqual(len(queried), 8)  # 4 written coordinates x 2 blocks
 
