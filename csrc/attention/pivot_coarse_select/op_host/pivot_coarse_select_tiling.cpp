@@ -786,7 +786,37 @@ ge::graphStatus PivotCoarseSelectTiling::DoTiling(PivotCoarseSelectTilingInfo *t
     auto ascendcPlatform = platform_ascendc::PlatformAscendC(tilingInfo->platformInfo);
     uint32_t aivNum = ascendcPlatform.GetCoreNumAiv();
     uint32_t aicNum = ascendcPlatform.GetCoreNumAic();
-    uint32_t blockDim = ascendcPlatform.CalcTschBlockDim(aivNum, aicNum, aivNum);
+    uint32_t usedAic = aicNum;
+    uint32_t usedAiv = aivNum;
+    if (ascendcPlatform.GetCurNpuArch() != NpuArch::DAV_3510 && aicNum > 0U && aivNum >= aicNum * 2U) {
+        constexpr uint64_t S1_BASE_DEFAULT = 8ULL;
+        constexpr uint64_t S2_BASE_DEFAULT = 512ULL;
+        const uint64_t bSize = std::max<uint64_t>(1ULL, tilingInfo->bSize);
+        uint64_t maxS1Blocks = aicNum;
+        uint64_t totalRows = 1ULL;
+        if (tilingInfo->inputQLayout == CoarseDataLayout::TND) {
+            const int64_t rawT = tilingInfo->opParamInfo.query.shape != nullptr
+                                     ? tilingInfo->opParamInfo.query.shape->GetStorageShape().GetDim(0)
+                                     : 0;
+            if (rawT > 0) {
+                totalRows = static_cast<uint64_t>(rawT);
+                maxS1Blocks = std::min<uint64_t>(totalRows, bSize + (totalRows - 1ULL) / S1_BASE_DEFAULT);
+            }
+        } else {
+            const uint64_t s1Size = std::max<uint64_t>(1ULL, tilingInfo->s1Size);
+            totalRows = bSize * s1Size;
+            maxS1Blocks = bSize * ((s1Size + S1_BASE_DEFAULT - 1ULL) / S1_BASE_DEFAULT);
+        }
+        const uint64_t maxS2Blocks =
+            (std::max<uint64_t>(1ULL, tilingInfo->s2Size) + S2_BASE_DEFAULT - 1ULL) / S2_BASE_DEFAULT;
+        const uint64_t rowWorkAic = (totalRows + 1ULL) / 2ULL;
+        const uint64_t neededAic = std::max<uint64_t>(1ULL, std::max<uint64_t>(maxS1Blocks * maxS2Blocks, rowWorkAic));
+        if (neededAic < static_cast<uint64_t>(aicNum)) {
+            usedAic = static_cast<uint32_t>(neededAic);
+            usedAiv = usedAic * 2U;
+        }
+    }
+    uint32_t blockDim = ascendcPlatform.CalcTschBlockDim(usedAiv, usedAic, usedAiv);
     context_->SetBlockDim(blockDim);
 
     // -------------set workspacesize-----------------
