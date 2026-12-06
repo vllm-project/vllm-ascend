@@ -92,6 +92,8 @@ class SpecAcceptanceDetector(ConfigBackedDetector):
         super().__init__(runtime_config=runtime_config, runner=runner, enabled=False)
         # Per-req sliding window: (accepted_draft, draft_len, sampled_ids, accepted_ids)
         self._history: dict[str, deque[tuple[int, int, list[int], list[int]]]] = defaultdict(deque)
+        # PP rank is static for the process lifetime; None = not resolved yet.
+        self._pp_is_last: bool | None = None
         _section = self.schema.defaults_dict()
         self._window = int(_section["window"])
         self._low_threshold = float(_section["low_threshold"])
@@ -255,11 +257,17 @@ class SpecAcceptanceDetector(ConfigBackedDetector):
             return None
         # Defensive: direct callers / UT shells may run without initialized
         # parallel state. Failure to resolve the PP group treats this rank as
-        # last (proceed), mirroring rank_gate's runner_tp_rank fallback.
-        try:
-            pp_is_last = bool(get_pp_group().is_last_rank)
-        except Exception:
-            pp_is_last = True
+        # last (proceed), mirroring rank_gate's runner_tp_rank fallback. The
+        # PP rank is static for the process lifetime, so the resolved value
+        # is cached on the instance; a failure is not cached so a later
+        # initialization still lands the real value.
+        pp_is_last = self._pp_is_last
+        if pp_is_last is None:
+            try:
+                pp_is_last = bool(get_pp_group().is_last_rank)
+                self._pp_is_last = pp_is_last
+            except Exception:
+                pp_is_last = True
         if not pp_is_last:
             return None
         runner = self._runner
@@ -278,8 +286,11 @@ class SpecAcceptanceDetector(ConfigBackedDetector):
         # Clamp: each of the ``draft_len`` drafts can be accepted at most once
         # (plus the bonus). A corrupt ``accepted_token_num`` beyond
         # ``draft_len + 1`` would otherwise push acceptance_rate above 1.0 and
-        # spuriously trip the high-side threshold.
-        accepted_draft_tokens = max(0, min(accepted_token_num - 1, draft_len))
+        # spuriously trip the high-side threshold. Clamping at the source keeps
+        # every downstream field (accepted slice, report counts, window steps)
+        # consistent instead of propagating impossible values.
+        accepted_token_num = max(0, min(accepted_token_num, draft_len + 1))
+        accepted_draft_tokens = max(0, accepted_token_num - 1)
         accepted_norm = sampled_norm[:accepted_token_num] if accepted_token_num > 0 else []
         history = self._history[req_id]
         prev_hist_len = len(history)
