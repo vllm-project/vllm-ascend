@@ -333,14 +333,6 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
                     mamba_specs[layer_name] = replace(spec, page_size_padded=common_page_size)
     kv_cache_spec.update(mamba_specs)
 
-    # Ascend reconstructs several specs above, so propagate ownership after
-    # those transformations, including auxiliary indexer and recurrent caches.
-    # Older vLLM versions lack this metadata field; shared Store validates
-    # that capability separately instead of changing ordinary MTP execution.
-    for layer_name, spec in kv_cache_spec.items():
-        if getattr(attn_layers.get(layer_name), "is_draft_layer", False) and hasattr(spec, "is_draft"):
-            kv_cache_spec[layer_name] = replace(spec, is_draft=True)
-
     if vllm_config.attention_config.hisparse_config is not None:
         from vllm.v1.hisparse.binding import resolve_hisparse_specs
 

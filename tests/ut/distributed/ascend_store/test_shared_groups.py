@@ -91,11 +91,11 @@ def test_unavailable_worker_is_not_a_cache_miss(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("draft_first", [False, True])
-def test_native_scheduler_compression_loses_ownership(draft_first):
+def test_worker_ownership_survives_scheduler_projection(draft_first):
     import torch
     from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
-    from vllm.v1.kv_cache_interface import FullAttentionSpec, UniformTypeKVCacheSpecs
 
+    from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, UniformTypeKVCacheSpecs
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer import target_group_specs
 
     target = FullAttentionSpec(block_size=4, num_kv_heads=1, head_size=8, dtype=torch.float16)
@@ -107,6 +107,21 @@ def test_native_scheduler_compression_loses_ownership(draft_first):
     worker_config = SimpleNamespace(num_blocks=3, hisparse_host_num_blocks=0, kv_cache_groups=[group])
     scheduler_config = generate_scheduler_kv_cache_config([worker_config])
     assert list(target_group_specs(group)) == ["target"]
-    # Neither representative ordering preserves the actual owner set.
-    assert list(target_group_specs(scheduler_config.kv_cache_groups[0])) != ["target"]
+    from vllm_ascend.utils import vllm_version_is
+
+    # Only the release lane compresses each group to one representative.
+    projected = list(target_group_specs(scheduler_config.kv_cache_groups[0]))
+    assert (projected != ["target"]) == vllm_version_is("0.34.0")
     assert list(target_group_specs(group)) == ["target"]  # original remains intact
+
+
+def test_draft_ownership_survives_loss_of_spec_tags():
+    import torch
+
+    from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer import shared_draft_names
+
+    spec = FullAttentionSpec(block_size=4, num_kv_heads=1, head_size=8, dtype=torch.float16)
+    group = SimpleNamespace(layer_names=["target", "draft"], kv_cache_spec=spec)
+    modules = {"target": SimpleNamespace(is_draft_layer=False), "draft": SimpleNamespace(is_draft_layer=True)}
+    assert shared_draft_names(SimpleNamespace(kv_cache_groups=[group]), modules) == {"draft"}

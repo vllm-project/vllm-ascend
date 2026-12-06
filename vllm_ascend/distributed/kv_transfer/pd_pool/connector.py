@@ -7,6 +7,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorRole,
     SupportsHMA,
 )
+from vllm.logger import logger
 from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key import LookupKeyServer
@@ -27,6 +28,10 @@ class LayerwisePoolConnector(KVConnectorBase_V1, SupportsHMA):
 
     def __init__(self, vllm_config, role, kv_cache_config):
         super().__init__(vllm_config, role, kv_cache_config)
+        if role == KVConnectorRole.SCHEDULER:
+            logger.warning_once(
+                "LayerwisePoolConnector is experimental. MemCache handoff soft pins are currently mocked."
+            )
         validate_shared_pool(vllm_config, kv_cache_config, worker=role != KVConnectorRole.SCHEDULER)
         self.scheduler = None
         self.worker = None

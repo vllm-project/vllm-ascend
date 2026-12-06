@@ -14,16 +14,16 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 
 import torch
-from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.layout import (
-    HeadMajorStoreLayout,
-    MambaStoreLayout,
-)
-from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.layout import (
-    KeyMetadata as UpstreamKeyMetadata,
-)
-from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec, MLAAttentionSpec
+from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec
 
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import KeyMetadata, PoolKey
+from vllm_ascend.utils import vllm_version_is
+
+if vllm_version_is("0.34.0"):
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store import layout as store_layout
+else:
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import layout as store_layout
 
 
 @dataclass(frozen=True, slots=True)
@@ -325,17 +325,17 @@ class SharedPoolLayout:
         if self.state:
             if chunk_size != self.block_size:
                 raise ValueError("Recurrent checkpoints cannot be sliced along tokens")
-            layout_cls = MambaStoreLayout
+            layout_cls = store_layout.MambaStoreLayout
             layout_specs = tuple(specs.values())
         elif self.mla:
             # Actual Ascend views carry split and mixed-dtype component sizes.
-            self.layout_cls = HeadMajorStoreLayout
+            self.layout_cls = store_layout.HeadMajorStoreLayout
             self.component_views = {}
             self.num_blocks = 0
             self._refs = []
             return
         elif all(type(spec) is FullAttentionSpec for spec in specs.values()):
-            layout_cls = HeadMajorStoreLayout
+            layout_cls = store_layout.HeadMajorStoreLayout
             # This schema includes both components, even before tensor registration.
             layout_specs = tuple(
                 replace(spec, state_content_bytes=width * torch.empty((), dtype=spec.dtype).element_size())
@@ -394,7 +394,7 @@ class SharedPoolLayout:
 
     def _make_layout(self, specs):
         kwargs = dict(
-            metadata=UpstreamKeyMetadata(self.metadata.model_name, self.rank, 0, 0, 0),
+            metadata=store_layout.KeyMetadata(self.metadata.model_name, self.rank, 0, 0, 0),
             block_size=self.block_size,
             hash_block_size=self.hash_block_size,
             local_tp_size=self.local_tp,
