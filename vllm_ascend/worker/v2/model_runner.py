@@ -75,6 +75,7 @@ from vllm_ascend.attention.attention_c8_mxfp import (
     fill_mxfp_v_scale_cache,
 )
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
+from vllm_ascend.attention.dsa_attn_kv_plan import mtp_owns_dsa_c0_metadata, supports_dsa_target_metadata_graph
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, target_attn_groups_without_draft_flashmla
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
@@ -133,7 +134,7 @@ from vllm_ascend.utils import (
     should_skip_allreduce_across_dp_group,
     vllm_version_is,
 )
-from vllm_ascend.worker.device_metadata import TargetDeviceMetadata
+from vllm_ascend.worker.device_metadata import TargetDeviceMetadata, TargetDSAMetadata
 from vllm_ascend.worker.utils import disable_compilation
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.attn_utils import (
@@ -647,6 +648,15 @@ class NPUModelRunner(GPUModelRunner):
             )
             else None
         )
+        self.model_state.target_dsa_metadata = (
+            TargetDSAMetadata(
+                draft_c0_layers=self.speculator.draft_attn_layer_names
+                if self.speculator is not None and mtp_owns_dsa_c0_metadata(self.vllm_config)
+                else ()
+            )
+            if supports_dsa_target_metadata_graph(self.vllm_config)
+            else None
+        )
 
         # Register the exact bound state-copy layouts; kernel_warmup owns
         # compilation before model dummy runs and graph capture.
@@ -891,7 +901,9 @@ class NPUModelRunner(GPUModelRunner):
         dp_coordination_context = skip_dp_coordination() if skip_dp_metadata_sync else nullcontext()
         profile_kwargs = {"randomize_inputs": randomize_inputs}
         forward_failed = True
-        with dp_coordination_context:
+        metadata = getattr(self.model_state, "target_dsa_metadata", None)
+        target_scope = metadata.target_scope(replay=True) if metadata is not None else nullcontext()
+        with dp_coordination_context, target_scope:
             d2h_retire(self, getattr(scheduler_output, "preempted_req_ids", None))
             try:
                 output = super().execute_model(
