@@ -6,7 +6,7 @@
 - **Function**: Splits the fused Step5 attention QKV projection `[ q | k | v ]`,
   applies per-head RMSNorm (optional zero-centered Gemma bias) to Q and K,
   NeoX-style RoPE to the normed Q and K, and copies V through untouched, all
-  in one Triton kernel. It replaces the eager chain
+  in one fused kernel. It replaces the eager chain
   `split -> RMSNorm(q) -> RMSNorm(k) -> rotary_emb(q, k)` (plus a separate V
   copy), which wrote every intermediate back to global memory. The wrapper is
   registered as the custom op `ascend_step5_fused_qknorm_rope`
@@ -55,13 +55,21 @@
   shapes only). Other device types keep the eager split + norm + RoPE path
   (the caller's `use_fused_qknorm_rope` guard).
 
+On Ascend 950, BF16 inputs use CANNBot-DSL when Toolkit DSL 0.8.2 or
+newer is installed. The Triton path remains available for other
+supported configurations. The SIMD path handles aligned BF16 views
+with one K/V head, 32, 64, or 96 rotary pairs, and matching BF16 or
+FP32 Q/K weights. Other DSL shapes use SIMT. The wrapper accepts packed
+projection views and reads only
+the requested columns of the RoPE tables.
+
 ## Parameters
 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
 | `qkv` | Input | Fused projection `[ q \| k \| v ]`, `[num_tokens, (num_q_heads + 2 * num_kv_heads) * 192]` | bf16 | ND, row-major; row stride passed to the kernel |
-| `q_weight` | Input | RMSNorm scale for every Q head, `[192]` | bf16 | ND (1-D) |
-| `k_weight` | Input | RMSNorm scale for every K head, `[192]` | bf16 | ND (1-D) |
+| `q_weight` | Input | RMSNorm scale for every Q head, `[192]` | bf16 or fp32 | ND (1-D) |
+| `k_weight` | Input | RMSNorm scale for every K head, `[192]` | bf16 or fp32 | ND (1-D) |
 | `cos` | Input | First half of the per-layer `cos_sin_cache` rows (`rotary_cache.chunk(2, -1)`), indexed by `positions` | bf16 | ND 2-D `[max_pos, >=rotary_pairs]` |
 | `sin` | Input | Second half of the cache; must share `cos`'s row stride | bf16 | ND 2-D |
 | `positions` | Input | Absolute position of each token | int32 / int64 | ND (1-D) |
