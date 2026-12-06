@@ -78,7 +78,7 @@ class Ascend310PBlockTables(BlockTables):
         self.block_tables_cpu = [tensor.numpy() for tensor in self._block_tables_cpu_tensors]
         self.input_block_tables_cpu = [tensor.numpy() for tensor in self._input_block_tables_cpu_tensors]
         self.input_block_tables = [torch.zeros(shape, dtype=torch.int32, device=device) for shape in table_shapes]
-        self.num_blocks_np = np.zeros((self.num_kv_cache_groups, max_num_reqs), dtype=np.int32)
+        self.num_blocks_np: np.ndarray = np.zeros((self.num_kv_cache_groups, max_num_reqs), dtype=np.int32)
         self._slot_mappings_cpu_tensor = torch.full(
             (self.num_kv_cache_groups, max_num_batched_tokens),
             PAD_SLOT_ID,

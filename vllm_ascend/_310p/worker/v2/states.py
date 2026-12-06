@@ -101,13 +101,13 @@ class Ascend310PRequestState(AscendRequestState):
         self.prompt_len = UvaBackedTensor(max_num_reqs, dtype=torch.int32)
         self.prefill_len = UvaBackedTensor(max_num_reqs, dtype=torch.int32)
         self.total_len = Ascend310PStagedWriteTensor(max_num_reqs, dtype=torch.int32, device=device)
-        self.num_computed_prefill_tokens = np.zeros(max_num_reqs, dtype=np.int32)
+        self.num_computed_prefill_tokens: np.ndarray = np.zeros(max_num_reqs, dtype=np.int32)
         self.num_computed_tokens = Ascend310PStagedWriteTensor(max_num_reqs, dtype=torch.int32, device=device)
-        self.num_computed_tokens_np = np.zeros(max_num_reqs, dtype=np.int32)
+        self.num_computed_tokens_np: np.ndarray = np.zeros(max_num_reqs, dtype=np.int32)
         self.num_computed_tokens_cpu = torch.zeros(max_num_reqs, dtype=torch.int32, device="cpu")
         self.last_sampled_tokens = torch.zeros(max_num_reqs, 1, dtype=torch.int64, device=device)
         self.last_sampled_tokens_cpu = torch.zeros(max_num_reqs, 1, dtype=torch.int64, device="cpu")
-        self.max_seq_len = np.zeros(max_num_reqs, dtype=np.int32)
+        self.max_seq_len: np.ndarray = np.zeros(max_num_reqs, dtype=np.int32)
         self.draft_tokens = torch.zeros(
             max_num_reqs,
             num_speculative_steps,
