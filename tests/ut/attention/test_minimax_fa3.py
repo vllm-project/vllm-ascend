@@ -582,6 +582,7 @@ def test_graph_fusion_pass_registration(monkeypatch, method, enabled):
     namespace: dict[str, Any] = {
         "__package__": "vllm_ascend.compilation",
         "enable_sp": lambda _: False,
+        "supports_triton": lambda: True,
         "get_current_hardware_profile": lambda: NS(supports=lambda _: False),
     }
     exec(

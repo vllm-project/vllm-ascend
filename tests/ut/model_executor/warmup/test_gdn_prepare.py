@@ -161,7 +161,7 @@ def test_builder_registration_collects_target_and_draft_before_compilation(enabl
     target.vllm_config.compilation_config.static_forward_context["unrelated"] = SimpleNamespace()
     owner = ops.GdnPrepareKernel()
     monkeypatch.setattr(ops, "_GDN_PREPARE_KERNEL", owner)
-    monkeypatch.setattr(kw, "HAS_TRITON", True)
+    monkeypatch.setattr(kw, "supports_triton", lambda: True)
     monkeypatch.setattr(kw, "_register_dcp_warmup", Mock())
     monkeypatch.setattr(kw, "_register_dspark_swa_indices_warmup", Mock(return_value=0))
 
