@@ -28,6 +28,8 @@ from vllm.v1.kv_offload.base import (
 from vllm.v1.kv_offload.cpu.gpu_worker import compute_sub_block_ptrs
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 
+from vllm_ascend.cpu_binding import register_pinned_host_memory
+
 if TYPE_CHECKING:
     from vllm.v1.kv_offload.base import DevicePointers
 
@@ -361,6 +363,10 @@ class NPUOffloadingWorker(OffloadingWorker):
                 cpu_tensors.append(cpu_tensor)
 
             self._pin_shared_region(pin_shared_mmap, worker_slot_only)
+            if mmap_region is None and pin_memory and cpu_tensors:
+                # PyTorch's pinned allocator registered host memory too. A
+                # later process-wide migratepages must skip it as well.
+                register_pinned_host_memory()
 
             self._store_handler = SingleDirectionNPUOffloadingHandler(
                 npu_tensors=npu_tensors,
@@ -450,6 +456,9 @@ class NPUOffloadingWorker(OffloadingWorker):
             self._unpin_shared_region()
             return
 
+        # The shared mmap is pinned now: a later process-wide migratepages must
+        # leave it alone (see cpu_binding.bind_memory).
+        register_pinned_host_memory()
         pinned_bytes = sum(tensor.numel() * tensor.element_size() for tensor in self._pinned_tensors)
         logger.info(
             "Pinned shared offload mmap %s %.2f GB in %d range(s)",
