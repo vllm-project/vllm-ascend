@@ -64,6 +64,7 @@ def make_model():
     torch.nn.Module.__init__(model)
     model.decoder_replay_layers = None
     model.has_engram, model.engram_dp_shared_memory = True, False
+    model.engram_decode_slot_floor = 4
     model._engram_overlap_enabled = True
     model._engram_input_buffers, model._engram_prepare_stream = None, None
     model._engram_graph_events = {}
@@ -264,7 +265,7 @@ def test_dp_alltoall_and_tp_gather_finish_before_each_table_is_published(runtime
 
     dp = SimpleNamespace(world_size=2, rank_in_group=0, device_group="edp", all_gather=gather)
     monkeypatch.setattr(parallel, "get_engram_dp_group", lambda: dp)
-    monkeypatch.setattr(parallel, "engram_gathered_num_tokens", lambda: 4)
+    monkeypatch.setattr(parallel, "engram_gathered_num_tokens", lambda decode_slot_floor: decode_slot_floor)
     monkeypatch.setattr(model_mod, "get_engram_dp_size", lambda: 2)
 
     def exchange(recv, staged, group):

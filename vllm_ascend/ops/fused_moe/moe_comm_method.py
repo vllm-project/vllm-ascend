@@ -57,8 +57,11 @@ def _moe_config_key(
     moe_comm_type: MoECommType | None, moe_config: FusedMoEConfig | None
 ) -> tuple[MoECommType | None, tuple[int, ...]]:
     """Return the execution shape that owns mutable MoE comm state."""
-    _CONFIG_KEY_FIELDS = ("num_experts", "num_local_experts")
-    return (moe_comm_type, tuple(int(getattr(moe_config, field, 0) or 0) for field in _CONFIG_KEY_FIELDS))
+    num_experts = int(getattr(moe_config, "num_experts", 0) or 0)
+    num_local_experts = int(getattr(moe_config, "num_local_experts", 0) or 0)
+    if moe_comm_type in (MoECommType.MC2, MoECommType.FUSED_MC2):
+        return moe_comm_type, (num_experts, num_local_experts, getattr(moe_config, "_ascend_mc2_global_bs", 0))
+    return moe_comm_type, (num_experts, num_local_experts)
 
 
 def get_moe_comm_method(
@@ -72,7 +75,11 @@ def setup_moe_comm_method(moe_config):
     if moe_config.ep_size > 1:
         _MoECommMethods[_moe_config_key(MoECommType.ALLTOALL, moe_config)] = AlltoAllCommImpl(moe_config)
         _MoECommMethods[_moe_config_key(MoECommType.ALLGATHER, moe_config)] = AllGatherCommImpl(moe_config)
-        _MoECommMethods[_moe_config_key(MoECommType.MC2, moe_config)] = MC2CommImpl(moe_config)
+        mc2 = MC2CommImpl(moe_config)
+        # A draft with the same experts may use a different MC2 batch size
+        # and mask mode. Keep the mode on the layer config for later lookups.
+        moe_config._ascend_mc2_global_bs = cast(TokenDispatcherWithMC2, mc2.token_dispatcher).global_bs
+        _MoECommMethods[_moe_config_key(MoECommType.MC2, moe_config)] = mc2
         _MoECommMethods[_moe_config_key(MoECommType.FUSED_MC2, moe_config)] = FusedMC2CommImpl(moe_config)
     else:
         _MoECommMethods[_moe_config_key(MoECommType.ALLGATHER, moe_config)] = AllGatherCommImpl(moe_config)

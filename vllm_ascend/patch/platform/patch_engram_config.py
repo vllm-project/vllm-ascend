@@ -17,23 +17,33 @@
 """Allow Engram host table sharing across PCP replicas."""
 
 import importlib.util
+from collections.abc import Callable
+from copy import copy
+from functools import wraps
 
 # Older vLLM builds have no Engram config to patch.
 if importlib.util.find_spec("vllm.config.engram") is not None:
     from vllm.config.engram import EngramConfig
+    from vllm.config.parallel import ParallelConfig
 
-    # TODO: Remove this override once all supported vLLM versions natively
-    # support Engram PCP, including DP x PCP groups and parallel validation.
-    def verify_parallel_config(self, parallel_config) -> None:
-        """Reject unsupported embedding parallel topologies."""
-        if self.dp_shared_memory:
-            if parallel_config.data_parallel_size <= 1 and parallel_config.prefill_context_parallel_size <= 1:
-                raise ValueError(
-                    "dp_shared_memory requires data_parallel_size > 1 or prefill_context_parallel_size > 1."
-                )
-            if parallel_config.enable_elastic_ep:
-                raise ValueError("dp_shared_memory is not supported with elastic EP.")
-        if self.embedding_across_dp and parallel_config.data_parallel_size > 1 and parallel_config.enable_elastic_ep:
-            raise ValueError("Engram embedding_across_dp is not supported with elastic EP yet.")
+    # TODO: Remove once supported vLLM versions handle dp_shared_memory for Ascend PCP peers
+    # (https://github.com/vllm-project/vllm/pull/61554 adds separate opt-in PCP sharing).
+    def _with_pcp_peers(method: Callable[..., None], *, sharing: bool | None) -> Callable[..., None]:
+        @wraps(method)
+        def wrapped(self: EngramConfig, parallel_config: ParallelConfig, *args, **kwargs) -> None:
+            if (
+                getattr(self, "dp_shared_memory", None) is sharing
+                and parallel_config.data_parallel_size == 1
+                and parallel_config.prefill_context_parallel_size > 1
+            ):
+                parallel_config = copy(parallel_config)
+                parallel_config.data_parallel_size = parallel_config.prefill_context_parallel_size
+            method(self, parallel_config, *args, **kwargs)
 
-    EngramConfig.verify_parallel_config = verify_parallel_config
+        return wrapped
+
+    EngramConfig.verify_parallel_config = _with_pcp_peers(EngramConfig.verify_parallel_config, sharing=True)
+
+    _upstream_resolve = getattr(EngramConfig, "resolve_dp_shared_memory", None)
+    if _upstream_resolve is not None:
+        EngramConfig.resolve_dp_shared_memory = _with_pcp_peers(_upstream_resolve, sharing=None)

@@ -1,0 +1,9 @@
+pr: 24129
+entries:
+  - category: bugfix
+    text: >-
+      DeepSeek V4.1 on Model Runner V2 now honors an explicit
+      `dp_shared_memory=false` for private Engram host tables. Omitting
+      the setting keeps the shared-table default for eligible multi-rank
+      deployments. Private tables now support startup profiling, compile
+      warmup, and local prefill batches that exceed the fixed decode slot.

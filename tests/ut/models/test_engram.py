@@ -586,21 +586,23 @@ def test_shared_uva_uses_one_python_shared_memory_segment(monkeypatch, leader_ra
 def test_shared_table_skips_per_step_dp_gather(monkeypatch):
     calls = []
 
-    def gather(ids, *, dp_shared_memory=False):
-        calls.append(dp_shared_memory)
+    def gather(ids, *, dp_shared_memory, decode_slot_floor):
+        calls.append((dp_shared_memory, decode_slot_floor))
         return ids if dp_shared_memory else torch.cat((ids + 100, ids))
 
     monkeypatch.setattr(embedding_mod, "gather_engram_hashes", gather)
     table = object.__new__(embedding_mod.AscendParallelEngramEmbedding)
     setattr(table, "embed_gathered", lambda ids, count: ids[:count])  # noqa: B010 - instance stub
     table._shared_group = object()
+    table.decode_slot_floor = None
     ids = torch.tensor([[7, 8]])
     assert table.forward(ids).tolist() == [[7, 8]]
     table._shared_group = None
+    table.decode_slot_floor = 432
     table.dp_size = 2
     setattr(table, "embed_gathered", lambda gathered, count: gathered[count : 2 * count])  # noqa: B010
     assert table.forward(ids).tolist() == [[7, 8]]
-    assert calls == [True, False]
+    assert calls == [(True, None), (False, 432)]
 
 
 @pytest.mark.parametrize("num_tokens", [0, 2])
@@ -637,13 +639,15 @@ def test_engram_gather_uses_the_local_edp_token_slice(monkeypatch, dp_rank, num_
     edp_group = SimpleNamespace(world_size=2, rank_in_group=dp_rank - 2, all_gather=lambda ids, dim=0: ids.repeat(2, 1))
     monkeypatch.setattr(parallel_mod, "get_engram_dp_group", lambda: edp_group)
     monkeypatch.setattr(parallel_mod, "get_dp_group", lambda: SimpleNamespace(rank_in_group=dp_rank))
-    monkeypatch.setattr(parallel_mod, "is_pd_decode_recompute_scheduler_enabled", lambda: False)
+    monkeypatch.setattr(parallel_mod, "get_pcp_group", lambda: SimpleNamespace(world_size=1, rank_in_group=0))
     # This EDP starts at global DP rank 2, so its slice is (4, 2) and not the
     # 9 tokens another node is prefilling.
     monkeypatch.setattr(
         parallel_mod,
         "get_forward_context",
-        lambda: SimpleNamespace(dp_metadata=SimpleNamespace(num_tokens_across_dp_cpu=torch.tensor([1, 9, 4, 2]))),
+        lambda: SimpleNamespace(
+            dp_metadata=SimpleNamespace(num_tokens_across_dp_cpu=torch.tensor([1, 9, 4, 2])), additional_kwargs={}
+        ),
     )
     ids = torch.full((num_tokens, 5), dp_rank + 10, dtype=torch.int32)
     gathered = embedding_mod.gather_engram_hashes(ids)
