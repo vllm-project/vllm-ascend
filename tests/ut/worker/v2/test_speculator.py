@@ -10,21 +10,30 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 import torch
+from safetensors.torch import load_file, save_file
 from vllm.config.compilation import CUDAGraphMode
 from vllm.config.utils import hash_config_cached
+from vllm.model_executor import model_loader
 from vllm.v1.worker.gpu.dp_utils import DPSyncState
 from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
     TargetDependentARSpeculator,
 )
 
+from vllm_ascend import ascend_forward_context as afc
+from vllm_ascend.ascend_forward_context import get_mrv2_draft_routing_config
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
 from vllm_ascend.attention.context_parallel.common_cp import CPKVScope
 from vllm_ascend.attention.dsa_v1 import AscendDSABackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAMetadata
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
+from vllm_ascend.device.hardware_profile import MoECommPolicy
 from vllm_ascend.distributed.eplb.tensor_ops import make_allgather_mask
+from vllm_ascend.ops.fused_moe import routed_experts as experts
+from vllm_ascend.quantization.methods.w8a8 import w8a8_mxfp8 as mxfp8
+from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.worker.v2.input_batch import AscendInputBuffers
 from vllm_ascend.worker.v2.spec_decode.draft_metadata import draft_metadata_request_count
+from vllm_ascend.worker.v2.spec_decode.mtp.speculator import AscendMTPSpeculator
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator import (
     AscendTargetDependentARSpeculator,
     gather,
@@ -133,7 +142,10 @@ def test_load_draft_model_calls_remove_d2t():
     speculator._maybe_remove_d2t = MagicMock()
     target_config = SimpleNamespace(parallel_config=SimpleNamespace(decode_context_parallel_size=2))
     speculator.vllm_config = target_config
-    speculator.draft_vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(decode_context_parallel_size=1))
+    speculator.draft_vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+    )
 
     def load_with_draft_topology(*args):
         assert speculator.vllm_config.parallel_config.decode_context_parallel_size == 1
@@ -150,10 +162,150 @@ def test_load_draft_model_calls_remove_d2t():
     assert target_config.parallel_config.decode_context_parallel_size == 2
 
 
+@pytest.mark.parametrize(
+    ("mixed", "resolve_layout"),
+    [(False, False), (True, False), (True, True)],
+    ids=["mxfp8", "mxfp8-and-bf16", "mxfp8-resolved-during-loading"],
+)
+def test_mtp_load_records_expert_layouts(monkeypatch, tmp_path, mixed, resolve_layout):
+    """Exercise the upstream draft loader with a small MXFP8 checkpoint."""
+    checkpoint = tmp_path / "draft.safetensors"
+    weights = {
+        "w13_weight": torch.zeros(2, 128, 64, dtype=torch.float8_e4m3fn),
+        "w2_weight": torch.zeros(2, 64, 64, dtype=torch.float8_e4m3fn),
+        "w13_weight_scale": torch.full((2, 128, 2), 127, dtype=torch.uint8),
+        "w2_weight_scale": torch.full((2, 64, 2), 127, dtype=torch.uint8),
+    }
+    save_file(weights, checkpoint)
+
+    speculator = AscendMTPSpeculator.__new__(AscendMTPSpeculator)
+    speculator.method = "mtp"
+    parallel = SimpleNamespace(
+        enable_expert_parallel=True,
+        prefill_context_parallel_size=1,
+        tensor_parallel_size=1,
+        world_size_across_dp=8,
+        pipeline_parallel_size=1,
+    )
+    model = SimpleNamespace(runner_type="generate", hf_text_config=SimpleNamespace(num_experts_per_tok=4))
+    draft = SimpleNamespace(dtype=torch.bfloat16, hf_config=SimpleNamespace(), hf_text_config=model.hf_text_config)
+    spec = SimpleNamespace(
+        draft_model_config=draft,
+        draft_load_config=None,
+        draft_lm_head_quantization=None,
+        apply_draft_overrides=lambda config: config,
+    )
+    load_config = SimpleNamespace(load_format="safetensors", device="cpu")
+    target_config = SimpleNamespace(
+        parallel_config=parallel,
+        model_config=model,
+        speculative_config=spec,
+        load_config=load_config,
+        device_config=SimpleNamespace(device=torch.device("cpu")),
+        quant_config=None,
+    )
+    speculator.vllm_config = target_config
+    speculator.draft_vllm_config = SimpleNamespace(
+        parallel_config=parallel,
+        model_config=draft,
+        speculative_config=spec,
+    )
+
+    scheme = mxfp8.AscendW8A8MXFP8DynamicFusedMoEMethod.__new__(mxfp8.AscendW8A8MXFP8DynamicFusedMoEMethod)
+    scheme.use_expert_weight_list = False
+
+    def parent_init(layer, layer_name, quant_type):
+        torch.nn.Module.__init__(layer)
+        layer.layer_name = layer_name
+        layer.quant_config = object()
+        layer.quant_method = SimpleNamespace(quant_method=SimpleNamespace(quant_type=quant_type))
+        if layer_name == "mxfp8":
+            for name, tensor in weights.items():
+                layer.register_parameter(name, torch.nn.Parameter(torch.empty_like(tensor), requires_grad=False))
+
+    class TinyCheckpointLoader(model_loader.BaseModelLoader):
+        def download_model(self, model_config):
+            pass
+
+        def create_model(self, vllm_config, model_config, prefix=""):
+            assert model_config is draft
+            assert vllm_config.model_config.runner_type == "generate"
+            result = torch.nn.Module()
+            initial_type = QuantType.NONE if resolve_layout else QuantType.W8A8MXFP
+            result.model = torch.nn.ModuleList([experts.AscendRoutedExperts("mxfp8", initial_type)])
+            if mixed:
+                result.model.append(experts.AscendRoutedExperts("bf16", QuantType.NONE))
+            return result
+
+        def load_weights(self, loaded_model, model_config):
+            loaded_model.model[0].load_state_dict(load_file(checkpoint))
+
+    def process_weights(loaded_model, *args):
+        layer = loaded_model.model[0]
+        layer.quant_method.quant_method = scheme
+        scheme.process_weights_after_loading(layer)
+
+    ascend_config = SimpleNamespace(
+        enable_fused_mc2=1, ascend_compilation_config=SimpleNamespace(enable_static_kernel=False)
+    )
+    monkeypatch.setattr(model_loader, "get_model_loader", lambda _: TinyCheckpointLoader(load_config))
+    monkeypatch.setattr("vllm.model_executor.model_loader.base_loader.process_weights_after_loading", process_weights)
+    monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch.npu, "empty_cache", lambda: None)
+    monkeypatch.setattr(experts.RoutedExperts, "__init__", parent_init)
+    monkeypatch.setattr(experts, "get_current_vllm_config", lambda: target_config)
+    monkeypatch.setattr(mxfp8, "get_current_vllm_config", lambda: target_config)
+    monkeypatch.setattr(experts, "get_ascend_config", lambda: ascend_config)
+    monkeypatch.setattr(afc, "get_ascend_config", lambda: ascend_config)
+    monkeypatch.setattr(afc, "get_ep_group", lambda: SimpleNamespace(world_size=8))
+    monkeypatch.setattr(afc, "_mc2_tokens_capacity", 1024)
+    monkeypatch.setattr(afc, "is_mega_moe_supported", lambda: True)
+    monkeypatch.setattr(afc, "is_moe_model", lambda _: True)
+    monkeypatch.setattr(afc, "is_drafter_moe_model", lambda _: True)
+    monkeypatch.setattr(
+        afc,
+        "get_current_hardware_profile",
+        lambda: SimpleNamespace(supports=lambda _: True, moe_comm_policy=MoECommPolicy.CAPACITY_AND_WORLD_SIZE),
+    )
+    monkeypatch.setattr("vllm.distributed.parallel_state._PP", SimpleNamespace(world_size=1))
+    monkeypatch.setattr(mxfp8, "maybe_trans_nz_with_scale", lambda w, s, **_: (w.transpose(1, 2), s.transpose(1, 2)))
+    monkeypatch.setattr(mxfp8, "mxfp8_nz", lambda: SimpleNamespace(cast_kwargs=dict))
+
+    target = torch.nn.Module()
+    target.model = torch.nn.Module()
+    loaded = speculator.load_draft_model(target, set())
+    draft_routing = speculator.draft_vllm_config
+
+    route = afc.MoECommType
+    assert hasattr(loaded.model[0], "cann_mega_moe_w13_weight_list")
+    assert not hasattr(loaded.model[0], "w13_weight")
+    if mixed:
+        default_route, layer_routes = afc.select_draft_moe_comm_routes(512, draft_routing)
+        assert default_route is route.MC2
+        assert layer_routes == {
+            "mxfp8": route.FUSED_MC2,
+            "bf16": route.MC2,
+        }
+        default_route, layer_routes = afc.select_draft_moe_comm_routes(1024, draft_routing)
+        assert default_route is route.ALLTOALL
+        assert layer_routes == {
+            "mxfp8": route.FUSED_MC2,
+            "bf16": route.ALLTOALL,
+        }
+    else:
+        assert afc.select_draft_moe_comm_routes(128, draft_routing) == (
+            route.FUSED_MC2,
+            {},
+        )
+    assert not hasattr(model, "draft_moe_quant_types")
+    assert get_mrv2_draft_routing_config() is None
+
+
 def test_init_cudagraph_manager_enforce_eager():
     """Test CUDA graph manager initialization in eager mode."""
     speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
     speculator.speculative_config = SimpleNamespace(enforce_eager=True)
+    speculator.draft_vllm_config = object()
     speculator.prefill_cudagraph_manager = MagicMock()
     speculator.decode_cudagraph_manager = MagicMock()
     speculator.update_stream = object()
@@ -170,12 +322,35 @@ def test_init_cudagraph_manager_keeps_graph_mode():
     """Test preserving CUDA graph mode when eager mode is disabled."""
     speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
     speculator.speculative_config = SimpleNamespace(enforce_eager=False)
+    speculator.draft_vllm_config = object()
     speculator.prefill_cudagraph_manager = MagicMock()
     speculator.decode_cudagraph_manager = MagicMock()
     speculator.update_stream = object()
-    with patch.object(TargetDependentARSpeculator, "init_cudagraph_manager") as parent_init:
+
+    def check_draft_config(_mode):
+        assert get_mrv2_draft_routing_config() is speculator.draft_vllm_config
+
+    with patch.object(
+        TargetDependentARSpeculator, "init_cudagraph_manager", side_effect=check_draft_config
+    ) as parent_init:
         speculator.init_cudagraph_manager(CUDAGraphMode.FULL)
     parent_init.assert_called_once_with(CUDAGraphMode.FULL)
+    assert get_mrv2_draft_routing_config() is None
+
+
+def test_run_model_scopes_draft_routing_before_upstream_forward():
+    speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
+    speculator.vllm_config = object()
+    speculator.draft_vllm_config = object()
+    result = (torch.empty(0), torch.empty(0))
+
+    def run_upstream(*args):
+        assert get_mrv2_draft_routing_config() is speculator.draft_vllm_config
+        return result
+
+    with patch.object(TargetDependentARSpeculator, "_run_model", side_effect=run_upstream):
+        assert speculator._run_model(8, None, None, None) is result
+    assert get_mrv2_draft_routing_config() is None
 
 
 def test_decode_updates_attn_metadata():
