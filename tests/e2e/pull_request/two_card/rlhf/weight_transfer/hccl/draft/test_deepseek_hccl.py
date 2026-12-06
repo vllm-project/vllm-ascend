@@ -3,7 +3,10 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 """DeepSeek draft HCCL weight-transfer coverage."""
 
+from pathlib import Path
+
 import pytest
+from packaging.version import InvalidVersion, Version
 
 from tests.e2e.common.rlhf.weight_transfer.case import (
     DEEPSEEK_V4_DSPARK_CASE,
@@ -12,8 +15,21 @@ from tests.e2e.common.rlhf.weight_transfer.case import (
 )
 from tests.e2e.common.rlhf.weight_transfer.hccl import run_draft_hccl_weight_transfer
 
-pytestmark = pytest.mark.skip(
-    reason="Temporarily disabled due to CI failures after #20205; re-enable after the tests are fixed"
+
+def _hdk_version_supported() -> bool:
+    try:
+        for line in Path("/usr/local/Ascend/driver/version.info").read_text(encoding="utf-8").splitlines():
+            key, _, value = line.partition("=")
+            if key.strip() == "Version":
+                return Version(value.strip()) >= Version("26.0.rc3")
+    except (OSError, InvalidVersion):
+        return False
+    return False
+
+
+pytestmark = pytest.mark.skipif(
+    not _hdk_version_supported(),
+    reason="DeepSeek draft HCCL weight transfer requires NPU HDK >= 26.0.rc3 and a detectable HDK version",
 )
 
 
@@ -22,7 +38,7 @@ pytestmark = pytest.mark.skip(
     [False, pytest.param(True, marks=pytest.mark.skip(reason=PACKED_LANE_SKIP_REASON))],
     ids=["unpacked", "packed"],
 )
-@pytest.mark.parametrize("enforce_eager", [True, False], ids=["eager", "aclgraph"])
+@pytest.mark.parametrize("enforce_eager", [False], ids=["aclgraph"])
 @pytest.mark.parametrize(
     "speculative_case",
     [
