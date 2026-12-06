@@ -1,0 +1,4 @@
+pr: 24783
+entries:
+  - category: bugfix
+    text: Fixed an engine startup crash ("too many values to unpack") when replaying a shrunken npugraph_ex compile-cache entry after serving traffic on FULL_AND_PIECEWISE; mismatched entries are now dropped and recompiled with a warning.
