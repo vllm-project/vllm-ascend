@@ -1,0 +1,99 @@
+# yaml-language-server: $schema=https://recipes.vllm.ai/recipe.schema.json
+# Ascend-owned Mixtral-8x7B Instruct recipe. Verified on Atlas 800 A3.
+meta:
+  title: "Mixtral-8x7B-Instruct-v0.1 (Ascend historical deployment)"
+  slug: "mixtral-8x7b-instruct-v0.1"
+  provider: "mistralai"
+  description: "Historical Mixtral 8x7B Instruct MoE on Ascend Atlas A3 — TP4 + expert parallel BF16 verified with vLLM Ascend 0.23.0. Discontinued since vLLM Ascend v0.30.0; this recipe pins the v0.23.0-a3 image."
+  date_added: "2026-11-06"
+  date_updated: "2026-12-04"
+  tasks:
+    - text
+  performance_headline: "A3 TP4 EP BF16 GSM8K 69.37; 1319 requests, ~383.9 tok/s output throughput"
+  default_hardware: ascend_910c
+  hardware:
+    ascend_910c: verified
+
+model:
+  model_id: "mistralai/Mixtral-8x7B-Instruct-v0.1"
+  min_vllm_version: "0.23.0"
+  install:
+    docker:
+      command: "docker pull quay.io/ascend/vllm-ascend:v0.23.0-a3"
+      note: "Historical Ascend A3 image used for lab verification. Mixtral is discontinued in vLLM Ascend v0.30.0 and later."
+    pip: false
+  architecture: moe
+  parameter_count: "46.7B"
+  active_parameters: "12.9B"
+  context_length: 32768
+  base_args:
+    - "--trust-remote-code"
+    - "--dtype"
+    - "bfloat16"
+    - "--enable-expert-parallel"
+    - "--max-model-len"
+    - "4096"
+    - "--enforce-eager"
+    - "--block-size"
+    - "128"
+    - "--gpu-memory-utilization"
+    - "0.7"
+    - "--port"
+    - "8010"
+  base_env:
+    PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
+    VLLM_USE_MODELSCOPE: "True"
+
+variants:
+  default:
+    precision: bf16
+    vram_minimum_gb: 113
+    description: "BF16 Mixtral-8x7B-Instruct TP=4 + expert parallel on Atlas 800 A3"
+    supported_hardware: [ascend_910c]
+    tp: 4
+    hardware_overrides:
+      ascend_910c:
+        docker_image: "quay.io/ascend/vllm-ascend:v0.23.0-a3"
+        docker_serve_command: "vllm serve"
+
+compatible_strategies:
+  - single_node_tp
+
+guide: |
+  ## Overview
+
+  Mixtral-8x7B-Instruct-v0.1 on Ascend Atlas 800 A3 (910C). Historical
+  deployment verified with `quay.io/ascend/vllm-ascend:v0.23.0-a3`, TP=4,
+  `--enable-expert-parallel`, BF16, max-model-len 4096, `--block-size 128`.
+  Discontinued since vLLM Ascend v0.30.0.
+
+  AISBench on 4× Ascend 910C (Atlas 800 A3), GSM8K dataset, input/output
+  lengths matching the Ascend Mixtral tutorial defaults: ACC **69.37**;
+  PERF **1319 requests**, wall output throughput ~**383.9 tok/s**.
+
+  ## Launch (A3 TP4)
+
+  ```bash
+  export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
+  export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+  export VLLM_USE_MODELSCOPE=True
+
+  vllm serve mistralai/Mixtral-8x7B-Instruct-v0.1 \
+    --trust-remote-code \
+    --host 0.0.0.0 --port 8010 \
+    --tensor-parallel-size 4 \
+    --enable-expert-parallel \
+    --max-model-len 4096 \
+    --dtype bfloat16 \
+    --enforce-eager \
+    --block-size 128 \
+    --gpu-memory-utilization 0.7
+  ```
+
+  ## Smoke
+
+  ```bash
+  curl http://127.0.0.1:8010/v1/chat/completions \
+    -H "Content-Type: application/json" \
+    -d '{"model":"mistralai/Mixtral-8x7B-Instruct-v0.1","messages":[{"role":"user","content":"Who are you?"}],"max_tokens":64,"temperature":0}'
+  ```
