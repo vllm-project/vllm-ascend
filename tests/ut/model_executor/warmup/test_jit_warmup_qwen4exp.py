@@ -7,6 +7,9 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from vllm.model_executor.warmup.jit_warmup_triton_helper import (
+    triton_scalar_specialization_rep,
+)
 from vllm.triton_utils import HAS_TRITON
 
 from tests.ut.model_executor.warmup.helpers import (
@@ -33,6 +36,14 @@ def _config() -> warmup.Qwen4ExpWarmupConfig:
         rms_norm_eps=_RMS_NORM_EPS,
         dtype=torch.bfloat16,
     )
+
+
+def _cases(kernel) -> list[dict]:
+    """The warmup cases of one kernel owner."""
+    for owner, cases in warmup.qwen4exp_warmup_variants(_config()):
+        if owner is kernel:
+            return cases
+    raise AssertionError("the kernel owner has no warmup case")
 
 
 def test_every_hc_kernel_has_a_variant():
@@ -69,7 +80,7 @@ def test_constexprs_match_the_production_launch_config():
             grouped_gemma_rmsnorm_config(dim, _HC_COUNT, weight_shared, _RMS_NORM_EPS)
             for weight_shared in (True, False)
         ],
-        warmup._HC_SILU_KERNEL: [hc_silu_config(_HC_LOWRANK, _HC_COUNT)],
+        warmup._HC_SILU_KERNEL: [hc_silu_config(_HC_LOWRANK, _HC_COUNT)] * 2,
         warmup._HC_GATE_MIX_KERNEL: [hc_gate_mix_config(dim, _HC_COUNT)],
         warmup._HC_GATE_MIX_ROW_BLOCK_KERNEL: [hc_gate_mix_row_block_config(dim, _HC_COUNT, False)],
         warmup._HC_COMBINE_KERNEL: [
@@ -116,6 +127,57 @@ def test_runtime_scalars_use_their_specialization_class():
     assert inputs["rows"] == 2
     # A divisible row stride stays in the divisibility class.
     assert inputs["stride_x_row"] == 16
+
+
+def test_injection_stride_follows_the_merged_projection():
+    """The injection is a column slice of the merged down+inject projection,
+    so its row stride is the 16-padded merged width, not the stream count."""
+    config = _config()
+    merged_width = config.merged_width
+    assert merged_width % 16 == 0
+
+    for kernel in (warmup._HC_COMBINE_KERNEL, warmup._HC_COMBINE_NORM_KERNEL):
+        for case in _cases(kernel):
+            expected = merged_width if case["HAS_INJECTION"] else 0
+            assert case["stride_injection_row"] == expected
+
+    # The final combine reads the contiguous injection of the fused
+    # TextGatedResidual path instead of a column slice.
+    for case in _cases(warmup._HC_COMBINE_FINAL_KERNEL):
+        expected = _HC_COUNT if case["HAS_INJECTION"] else 0
+        assert case["stride_injection_row"] == expected
+
+
+def test_warmed_strides_match_the_runtime_layout():
+    """A warmup key only matches the production launch when the stride lands
+    in the same Triton specialization class as the runtime stride."""
+    config = _config()
+    # The merged down+inject projection, as the HC data flow builds it.
+    merged = torch.zeros(2, config.merged_width, dtype=torch.bfloat16)
+    lowrank = merged[:, : config.hc_lowrank]
+    injection = merged[:, config.hc_lowrank : config.hc_lowrank + config.hc_count]
+    # The contiguous down projection of the final mixer.
+    down = torch.zeros(2, config.hc_lowrank, dtype=torch.bfloat16)
+    # The contiguous injection of the fused TextGatedResidual path.
+    fused_injection = torch.zeros(2, _HC_COUNT, dtype=torch.bfloat16)
+
+    assert {triton_scalar_specialization_rep(case["stride_x_row"]) for case in _cases(warmup._HC_SILU_KERNEL)} == {
+        triton_scalar_specialization_rep(lowrank.stride(0)),
+        triton_scalar_specialization_rep(down.stride(0)),
+    }
+
+    for kernel, runtime_stride in (
+        (warmup._HC_COMBINE_KERNEL, injection.stride(0)),
+        (warmup._HC_COMBINE_NORM_KERNEL, injection.stride(0)),
+        (warmup._HC_COMBINE_FINAL_KERNEL, fused_injection.stride(0)),
+    ):
+        runtime_class = triton_scalar_specialization_rep(runtime_stride)
+        for case in _cases(kernel):
+            if "HAS_INJECTION" in case and not case["HAS_INJECTION"]:
+                # Without an injection the runtime passes a zero stride.
+                assert case["stride_injection_row"] == 0
+                continue
+            assert triton_scalar_specialization_rep(case["stride_injection_row"]) == runtime_class
 
 
 def test_registration_requires_an_active_window():

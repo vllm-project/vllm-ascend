@@ -1,4 +1,27 @@
+from collections.abc import Callable
+from importlib import import_module
+from typing import TYPE_CHECKING
+
 from vllm import ModelRegistry
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+
+# Architecture -> module that owns the JIT warmup registration of that
+# model. The module is imported on demand, so a model whose Triton kernels
+# are unavailable stays importable.
+_MODEL_WARMUP_HOOK_MODULES = {
+    "Qwen4ExpForCausalLM": "vllm_ascend.models.qwen4_exp.hc_warmup",
+    "Qwen4ExpForConditionalGeneration": "vllm_ascend.models.qwen4_exp.hc_warmup",
+}
+
+
+def get_model_warmup_hook(architecture: str) -> Callable[["VllmConfig"], int] | None:
+    """Return the JIT warmup hook of one architecture, if it owns one."""
+    module_name = _MODEL_WARMUP_HOOK_MODULES.get(architecture)
+    if module_name is None:
+        return None
+    return getattr(import_module(module_name), "register_jit_warmup_variants", None)
 
 
 def register_model():
