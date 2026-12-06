@@ -452,7 +452,37 @@ class MooncakeBackend(Backend):
             self.store = self._setup_store()
             self._store_initialized = True
 
+    def close(self) -> None:
+        """Release the Mooncake store client at connector shutdown.
+
+        The base Backend.close() is a no-op, so without this override the
+        MooncakeDistributedStore client stayed alive until interpreter exit, where
+        Mooncake's C++ std::atexit ResourceTracker tears the store down through the
+        Ascend transport inside the worker process. That teardown path segfaults in
+        a TP>1 worker (V6 TEARDOWN-SEGV-1: "Cleaning up DistributedObjectStore
+        instance" followed by "!!!!!!! Segfault encountered !!!!!!!" in both workers
+        while the launcher still exits 0).
+
+        Closing here releases the client while the process is still in a normal
+        state, so the unsafe atexit path is unreachable. Idempotent, safe after a
+        failed or lazy init, and never raising during shutdown (connector teardown
+        must not turn a clean run into a failure); the memcache backend carries the
+        same contract (memcache_backend.py). Only the handle owned by this backend
+        is released: no global state, no new shutdown seam, no change to the
+        evidence or failed-GET classification paths.
+        """
+        store = self.store
+        self.store = None
+        self._store_initialized = False
+        if store is None:
+            return
+        try:
+            store.close()
+        except Exception:  # noqa: BLE001 - shutdown must not raise
+            logger.warning("Failed to close the Mooncake store client", exc_info=True)
+
     def _setup_store(self):
+
         try:
             from mooncake.store import MooncakeDistributedStore  # type: ignore
         except ImportError as e:
