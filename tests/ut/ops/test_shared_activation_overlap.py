@@ -236,6 +236,7 @@ class TestSharedActivationOverlap(unittest.TestCase):
             gate_up=SimpleNamespace(dtype="bf16"),
             gate_up_input_scale="gate_up_input_scale",
             path=path,
+            routed_output=None,
         )
         milestones = SimpleNamespace(
             has_fine_grained_stage_events=True,

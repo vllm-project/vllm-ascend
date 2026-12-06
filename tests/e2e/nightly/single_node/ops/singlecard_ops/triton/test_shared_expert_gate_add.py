@@ -1,0 +1,120 @@
+# SPDX-License-Identifier: Apache-2.0
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from vllm_ascend.ops.triton.qwen4_exp.moe_gate_add import (
+    shared_expert_gate_add,
+    shared_expert_gate_add_shard,
+)
+
+
+@pytest.mark.parametrize(
+    "rows,width",
+    [(0, 2560), (1, 128), (32, 2560), (1792, 2560), (2048, 2560), (7, 129)],
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@torch.inference_mode()
+def test_shared_expert_gate_add(rows, width, dtype):
+    # Unequal row strides catch accidental assumptions about packed inputs.
+    shared = torch.randn(rows, width + 16, device="npu", dtype=dtype)[:, :width]
+    routed = torch.randn(rows, width + 32, device="npu", dtype=dtype)[:, :width]
+    gate = torch.randn(rows, 3, device="npu", dtype=dtype)[:, 1:2]
+    expected = torch.sigmoid(gate) * shared + routed
+    actual = shared_expert_gate_add(shared, gate, routed)
+    tolerance = 1e-5 if dtype == torch.float32 else 2e-3 if dtype == torch.float16 else 2e-2
+    torch.testing.assert_close(actual, expected, rtol=tolerance, atol=tolerance)
+
+
+@pytest.mark.parametrize(
+    "tp_size,rows,width",
+    [
+        (2, 1, 128),
+        (4, 1, 128),
+        (2, 7, 2560),
+        (4, 127, 2560),
+        (2, 128, 2560),
+        (4, 128, 10240),
+    ],
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@torch.inference_mode()
+def test_shared_expert_gate_add_shard_before_gather(tp_size, rows, width, dtype):
+    local_rows = (rows + tp_size - 1) // tp_size
+    shared = torch.randn(local_rows * tp_size, width + 16, device="npu", dtype=dtype)[:, :width]
+    routed = torch.randn(rows, width + 32, device="npu", dtype=dtype)[:, :width]
+    gate = torch.randn(local_rows * tp_size, 3, device="npu", dtype=dtype)[:, 1:2]
+    shards = []
+    for rank in range(tp_size):
+        offset = rank * local_rows
+        shards.append(
+            shared_expert_gate_add_shard(
+                shared[offset : offset + local_rows],
+                gate[offset : offset + local_rows],
+                routed,
+                offset,
+            )
+        )
+    actual = torch.cat(shards)[:rows]
+    expected = torch.sigmoid(gate[:rows]) * shared[:rows] + routed
+    tolerance = 1e-5 if dtype == torch.float32 else 2e-3 if dtype == torch.float16 else 2e-2
+    torch.testing.assert_close(actual, expected, rtol=tolerance, atol=tolerance)
+
+
+@pytest.mark.parametrize("rows,width", [(1, 129), (2, 2560), (7, 2560), (16, 2560), (31, 2560), (32, 2560)])
+@pytest.mark.parametrize("graph_mode", [False, True])
+@torch.inference_mode()
+def test_shard_bf16_preserves_intermediate_rounding(rows, width, graph_mode):
+    torch.manual_seed(1021)
+    shared = torch.randn(rows, width + 16, device="npu", dtype=torch.bfloat16)[:, :width]
+    routed = torch.randn(rows + 1, width + 32, device="npu", dtype=torch.bfloat16)[:, :width]
+    gate = torch.ones(rows, 3, device="npu", dtype=torch.bfloat16)[:, 1:2]
+    # This value fails if the rounded sigmoid or product is promoted away.
+    shared[:, 0] = 0.5546875
+    routed[1:, 0] = -0.234375
+    expected = torch.sigmoid(gate) * shared + routed[1:]
+    actual = shared_expert_gate_add_shard(shared, gate, routed, 1)
+    if graph_mode:
+        torch.npu.synchronize()
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            actual = shared_expert_gate_add_shard(shared, gate, routed, 1)
+        graph.replay()
+        torch.npu.synchronize()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@torch.inference_mode()
+def test_shard_sigmoid_all_finite_bf16_values():
+    gate = torch.arange(65536, dtype=torch.int32).to(torch.int16).view(torch.bfloat16)
+    gate = gate[torch.isfinite(gate)].reshape(-1, 1).npu()
+    shared = torch.ones_like(gate)
+    routed = torch.zeros_like(gate)
+    actual = shared_expert_gate_add_shard(shared, gate, routed, 0)
+    torch.testing.assert_close(actual, torch.sigmoid(gate), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("rows", [1, 7, 16, 26, 32])
+@pytest.mark.parametrize("local_mode", ["SEQUENCE_PARALLEL_SEDP", "TENSOR_PARALLEL"])
+@torch.inference_mode()
+def test_a5_model_local_gate_preserves_bf16_rounding(rows, local_mode):
+    from vllm_ascend.device.device_config import get_ascend_device_type
+    from vllm_ascend.device.hardware import AscendDeviceType
+    from vllm_ascend.ops.fused_moe.shared_experts import AscendSharedExperts, SharedExpertParallelMode
+
+    if get_ascend_device_type() is not AscendDeviceType.A5:
+        pytest.skip("A5-specific model dispatch regression")
+    torch.manual_seed(1021)
+    shared = torch.randn(rows, 2560, device="npu", dtype=torch.bfloat16)
+    routed = torch.randn_like(shared)
+    gate = torch.ones(rows, 1, device="npu", dtype=torch.bfloat16)
+    shared[:, 0] = 0.5546875
+    routed[:, 0] = -0.234375
+    expert = AscendSharedExperts.__new__(AscendSharedExperts)
+    expert.layer = SimpleNamespace(expert_gate=lambda hidden: (gate, None))
+    expert.parallel_mode = lambda: getattr(SharedExpertParallelMode, local_mode)
+    ready = torch.npu.current_stream().record_event()
+    actual = expert._apply_output_gate(shared, shared, (routed, ready))
+    expected = torch.sigmoid(gate) * shared + routed
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)

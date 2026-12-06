@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum, auto
 from functools import wraps
 from typing import TypeAlias
@@ -32,14 +32,14 @@ from vllm.model_executor.layers.activation import (
     SwigluOAIAndMul,
 )
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig, FusedMoEMethodBase
-
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_shared_expert_tp_group
 from vllm_ascend.lora.fused_moe import has_lora
 from vllm_ascend.ops.activation import AscendSiluAndMul
-from vllm_ascend.ops.fused_moe import moe_utils
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MegamoeSharedExpertFusion, MegamoeSharedWeights
 from vllm_ascend.ops.fused_moe.dataclass.shared_experts import (
     PreparedSharedExpertInput,
@@ -58,6 +58,8 @@ from vllm_ascend.utils import (
     shared_expert_tp_enable,
     shared_experts_calculation_stream,
 )
+
+from vllm_ascend.ops.fused_moe import moe_utils
 
 # CANN uses 36 to select FP8 E4M3FN output for situ_mx_quant.
 SITU_MX_DST_TYPE_E4M3FN = 36
@@ -84,6 +86,18 @@ class SharedExpertParallelMode(Enum):
     FINE_GRAINED_TENSOR_PARALLEL = auto()  # DP-local tokens, DP-axis weight shards.
 
 
+def shared_expert_gate_add_is_local(mode: SharedExpertParallelMode, tp_size: int) -> bool:
+    """Whether shared and routed outputs already have the same local tokens."""
+    return mode is SharedExpertParallelMode.SEQUENCE_PARALLEL_SEDP or (
+        mode is SharedExpertParallelMode.TENSOR_PARALLEL and tp_size == 1
+    )
+
+
+def shared_expert_gate_add_can_shard(mode: SharedExpertParallelMode, routed_is_reduced: bool) -> bool:
+    """Only replicated weights plus a fully reduced routed tensor can join before gather."""
+    return mode is SharedExpertParallelMode.SHARED_EXPERT_DATA_PARALLEL_ONLY and routed_is_reduced
+
+
 class SharedExpertMLPPath(Enum):
     """Shared MLP implementation selected for a quantization scenario."""
 
@@ -94,6 +108,7 @@ class SharedExpertMLPPath(Enum):
 
 
 LinearInput: TypeAlias = torch.Tensor | PreparedLinearInput | tuple[torch.Tensor, torch.Tensor]
+PendingRoutedOutput: TypeAlias = tuple[torch.Tensor, torch.npu.Event]
 
 
 @dataclass(frozen=True)
@@ -120,6 +135,7 @@ class SubmittedSharedExpertGateUp:
     gate_up_input_scale: torch.Tensor | None
     local_dp_metadata: tuple[int, int] | None
     path: SharedExpertMLPPath
+    routed_output: PendingRoutedOutput | None = None
 
 
 class AscendSharedExperts:
@@ -804,14 +820,41 @@ class AscendSharedExperts:
         self,
         hidden_states: torch.Tensor,
         down_input: LinearInput,
+        routed_output: PendingRoutedOutput | None = None,
     ):
         shared_out, _ = self.layer.down_proj(down_input)  # type: ignore
-        return self._apply_output_gate(hidden_states, shared_out)
+        return self._apply_output_gate(
+            hidden_states, shared_out, **({"routed_output": routed_output} if routed_output is not None else {})
+        )
 
-    def _apply_output_gate(self, hidden_states: torch.Tensor, shared_out: torch.Tensor) -> torch.Tensor:
+    def _apply_output_gate(
+        self, hidden_states: torch.Tensor, shared_out: torch.Tensor, routed_output: PendingRoutedOutput | None = None
+    ) -> torch.Tensor:
         # Qwen3-Next specific gating mechanism
         if hasattr(self.layer, "expert_gate") and self.layer.expert_gate is not None:
             gate_out, _ = self.layer.expert_gate(hidden_states)  # type: ignore
+            if routed_output is not None:
+                # Lazy loading avoids initializing Triton for models without
+                # gated shared experts. The runner has checked reductions.
+                from vllm_ascend.ops.triton.qwen4_exp.moe_gate_add import shared_expert_gate_add
+
+                routed_tensor, ready = routed_output
+                # Only the tail reads routed output. Keep activation, Down
+                # and gate projection overlapped with routed execution.
+                torch.npu.current_stream().wait_event(ready)
+                if self.parallel_mode() is SharedExpertParallelMode.SHARED_EXPERT_DATA_PARALLEL_ONLY:
+                    from vllm_ascend.ops.triton.qwen4_exp.moe_gate_add import shared_expert_gate_add_shard
+
+                    row_offset = self.moe_config.tp_group.rank_in_group * shared_out.shape[0]
+                    return shared_expert_gate_add_shard(shared_out, gate_out, routed_tensor, row_offset)
+                if get_ascend_device_type() is AscendDeviceType.A5:
+                    from vllm_ascend.ops.triton.qwen4_exp.moe_gate_add import shared_expert_gate_add_shard
+
+                    # The local/SP tensor is already complete. Use the vector
+                    # gate implementation to retain BF16 intermediate rounding
+                    # for short Prefill tails and small Decode/MTP batches.
+                    return shared_expert_gate_add_shard(shared_out, gate_out, routed_tensor, 0)
+                return shared_expert_gate_add(shared_out, gate_out, routed_tensor)
             shared_out = F.sigmoid(gate_out) * shared_out
         return shared_out
 
@@ -1203,7 +1246,15 @@ class AscendSharedExperts:
             bias=None,
             output_dtype=submitted_gate_up.hidden_states.dtype,
         )
-        return self._apply_output_gate(submitted_gate_up.hidden_states, shared_out)
+        return self._apply_output_gate(
+            submitted_gate_up.hidden_states,
+            shared_out,
+            **(
+                {"routed_output": submitted_gate_up.routed_output}
+                if submitted_gate_up.routed_output is not None
+                else {}
+            ),
+        )
 
     def _run_a8_mxfp_mlp(
         self,
@@ -1244,7 +1295,15 @@ class AscendSharedExperts:
             milestones.routed_combine_start,
             "routed_combine_start",
         )
-        return self.part2(submitted_gate_up.hidden_states, (quantized_x, swiglu_out_scale))
+        return self.part2(
+            submitted_gate_up.hidden_states,
+            (quantized_x, swiglu_out_scale),
+            **(
+                {"routed_output": submitted_gate_up.routed_output}
+                if submitted_gate_up.routed_output is not None
+                else {}
+            ),
+        )
 
     def _can_fuse_w8a8_mxfp_activation(self, gate_up: torch.Tensor) -> bool:
         if self.quant_type != QuantType.W8A8MXFP or has_lora(self.lora_context):
@@ -1310,7 +1369,15 @@ class AscendSharedExperts:
             milestones.routed_combine_start,
             "routed_combine_start",
         )
-        return self.part2(submitted_gate_up.hidden_states, down_input)
+        return self.part2(
+            submitted_gate_up.hidden_states,
+            down_input,
+            **(
+                {"routed_output": submitted_gate_up.routed_output}
+                if submitted_gate_up.routed_output is not None
+                else {}
+            ),
+        )
 
     def _finish_shared_mlp(
         self,
@@ -1409,6 +1476,8 @@ class AscendSharedExperts:
         milestones: RoutedMoEMilestones,
         defer_output_wait: bool = False,
         submitted_gate_up: SubmittedSharedExpertGateUp | None = None,
+        routed_output: torch.Tensor | None = None,
+        routed_output_is_reduced: bool = False,
     ) -> torch.Tensor:
         if self._megamoe_shared_weights_disposed:
             raise RuntimeError(
@@ -1435,6 +1504,14 @@ class AscendSharedExperts:
                 milestones.router_output_ready,
             )
 
+        routed_ready = torch.npu.current_stream().record_event() if routed_output is not None else None
+        if routed_output is not None:
+            if not (
+                shared_expert_gate_add_is_local(mode, self.moe_config.tp_group.world_size)
+                or shared_expert_gate_add_can_shard(mode, routed_output_is_reduced)
+            ):
+                raise ValueError("Gate/add fusion requires complete token-local shared experts")
+            submitted_gate_up = replace(submitted_gate_up, routed_output=(routed_output, routed_ready))
         local_dp_metadata = submitted_gate_up.local_dp_metadata
         with npu_stream_switch(shared_experts_calculation_stream(), enabled=self.multistream_overlap):
             shared_out = self._finish_shared_mlp(submitted_gate_up, milestones)
