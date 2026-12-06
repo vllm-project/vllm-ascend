@@ -126,6 +126,7 @@ from .engram import (
     engram_enabled,
 )
 from .engram.common import load_engram_rotation_block
+from .engram.edp_buffer import EngramEpdBuffer
 from .engram.embedding import (
     AscendParallelEngramEmbedding,
     EngramSharedLoadError,
@@ -1344,6 +1345,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                     remote_reader.close()
                     raise ValueError("single-owner Engram endpoint points to a sharded owner")
         self._engram_remote_reader = remote_reader
+        self._engram_edp_buffer: EngramEpdBuffer | None = None
         shared_pool_endpoint = (
             shared_config.endpoints if shared_config is not None and shared_config.backend == "a3" else None
         )
@@ -1456,6 +1458,24 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
 
             self._init_routing_input_ids_cache(vllm_config)
             rollback.pop_all()
+
+    def process_weights_after_loading(self) -> None:
+        """Publish row-sharded Engram tables into the EDP HBM buffer."""
+        if self._engram_edp_buffer is not None or not self.has_engram:
+            return
+        tables = tuple(self.layers[layer_id].engram.embed_tokens for layer_id in self.local_engram_layer_ids)
+        row_tables = tuple(table for table in tables if getattr(table, "edp_row_sharded", False))
+        if not row_tables:
+            return
+        if len(row_tables) != len(tables):
+            raise RuntimeError("all local Engram layers must use the same EDP row-sharding mode")
+        try:
+            self._engram_edp_buffer = EngramEpdBuffer(row_tables, self._engram_max_tokens)
+        except BaseException:
+            if self._engram_edp_buffer is not None:
+                self._engram_edp_buffer.close()
+                self._engram_edp_buffer = None
+            raise
 
     @property
     def local_engram_layer_ids(self) -> tuple[int, ...]:
@@ -1626,12 +1646,30 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
         tables = [self.layers[layer_id].engram.embed_tokens for layer_id in layer_ids]
         if participates:
             assert hashes is not None
-            # One DP gather feeds every layer sharing the split table.
-            gathered = gather_engram_hashes(hashes, dp_shared_memory=self.engram_dp_shared_memory)
+            row_sharded = self._engram_edp_buffer is not None
+            # Row-sharded EDP tables fetch remote rows directly from DeepEP;
+            # the ordinary head-sharded path still gathers hashes once for all
+            # local layers.
+            gathered = (
+                hashes if row_sharded else gather_engram_hashes(hashes, dp_shared_memory=self.engram_dp_shared_memory)
+            )
             if len(layer_ids) != len(config.engram_layer_ids):
                 # Hash slots remain global; the reader batches only this stage's tables.
                 slots = [config.engram_layer_ids.index(layer_id) for layer_id in layer_ids]
                 gathered = gathered[:, slots]
+            if row_sharded:
+                fetched_layers = self._engram_edp_buffer.fetch(gathered.permute(1, 0, 2).contiguous())
+                for layer_id, values in zip(layer_ids, fetched_layers, strict=True):
+                    values = values.flatten(1)
+                    if output_buffers is None:
+                        lookups[layer_id] = values
+                    else:
+                        output_buffers[layer_id][: values.shape[0]].copy_(values)
+                        output_buffers[layer_id][values.shape[0] : output_tokens].zero_()
+                        lookups[layer_id] = output_buffers[layer_id]
+                    if ready_events is not None:
+                        ready_events[layer_id].record(torch.npu.current_stream())
+                return lookups, mask if mask_output_buffer is None else mask_output_buffer
             cpu_hashes = None
             batch_values = None
             reader = getattr(self, "_engram_remote_reader", None)
@@ -2146,9 +2184,16 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
     )
 
     def close_shared_engram(self) -> None:
+        edp_buffer = getattr(self.model, "_engram_edp_buffer", None)
+        if edp_buffer is not None:
+            edp_buffer.close()
+            self.model._engram_edp_buffer = None
         reader = getattr(self.model, "_engram_remote_reader", None)
         if reader is not None:
             reader.close()
+
+    def process_weights_after_loading(self) -> None:
+        self.model.process_weights_after_loading()
 
     def is_unused_checkpoint_weight(self, name: str) -> bool:
         return self.filter_unused_checkpoint_weights and any(
