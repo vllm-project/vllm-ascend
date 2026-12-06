@@ -479,6 +479,8 @@ class DraftLogitsFiniteDetector(ConfigBackedDetector):
 
     def _build_alerts_flat(self, pending: _PendingDraftGate, skip: set[str]) -> list[Incident]:
         """Attribute bad flat rows to requests via the cumulative boundaries."""
+        if pending.row_finite is None or pending.cu_draft is None:
+            return []  # flat gates always carry both; guard for mypy
         # One D2H: nonzero search and the row list both run on the host copy.
         try:
             row_finite_cpu = pending.row_finite.cpu()
@@ -535,6 +537,8 @@ class DraftLogitsFiniteDetector(ConfigBackedDetector):
 
     def _build_alerts_cache(self, pending: _PendingDraftGate, skip: set[str]) -> list[Incident]:
         """Build per-request incidents from launch-time snapshot flags."""
+        if pending.row_ok is None or pending.nan_r is None or pending.pos_r is None or pending.neg_r is None:
+            return []  # cache gates always carry all four; guard for mypy
         # Consume the async transfer: wait the single launch event (once),
         # then read the already-hosted flag snapshots — no further device
         # access, no blocking fallback.
