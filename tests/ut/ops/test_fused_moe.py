@@ -54,7 +54,8 @@ from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import vllm_version_is
 
 
-def test_mixed_draft_experts_and_reduction_use_the_preselected_layer_route(monkeypatch):
+@pytest.mark.parametrize("order", [("bf16", "mxfp8"), ("mxfp8", "bf16")])
+def test_mixed_draft_experts_and_reduction_use_the_preselected_layer_route(monkeypatch, order):
     routes = {"mxfp8": MoECommType.FUSED_MC2, "bf16": MoECommType.ALLGATHER}
     parallel = SimpleNamespace(is_sequence_parallel=False)
     context = SimpleNamespace(
@@ -68,14 +69,20 @@ def test_mixed_draft_experts_and_reduction_use_the_preselected_layer_route(monke
         "_forward_with_preselected_comm",
         lambda self, *_: afc._EXTRA_CTX.moe_comm_type,
     )
-    for name, route in routes.items():
+    for name in order:
+        route = routes[name]
         layer = AscendRoutedExperts.__new__(AscendRoutedExperts)
         torch.nn.Module.__init__(layer)
         layer.layer_name = name
         assert layer.forward_impl(hidden_states=torch.empty(0), router_logits=torch.empty(0)) is route
         assert afc._EXTRA_CTX.moe_comm_type is MoECommType.MC2
-    assert custom_ops._routed_output_is_reduced("mxfp8")
-    assert not custom_ops._routed_output_is_reduced("bf16")
+        runner = AscendMoERunner.__new__(AscendMoERunner)
+        torch.nn.Module.__init__(runner)
+        runner.layer_name = name
+        runner.moe_config = parallel
+        expected_reduced = name == "mxfp8"
+        assert runner._fused_output_is_reduced is expected_reduced
+        assert custom_ops._routed_output_is_reduced(name) is expected_reduced
     assert context.additional_kwargs["draft_moe_comm_types"] == routes
 
 

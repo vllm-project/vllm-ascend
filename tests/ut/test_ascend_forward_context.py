@@ -631,6 +631,32 @@ def test_select_moe_comm_method_a5_unquantized_draft_four_cards_topk_ten(monkeyp
     )
 
 
+@pytest.mark.parametrize("target_is_moe", [True, False])
+def test_a5_draft_megamoe_uses_its_own_model_identity(monkeypatch, target_is_moe):
+    from vllm_ascend import utils
+
+    def model_config(is_moe):
+        fields = {"num_experts": 8} if is_moe else {}
+        return SimpleNamespace(hf_text_config=SimpleNamespace(to_dict=lambda: fields))
+
+    target = _make_vllm_config()
+    target.model_config = model_config(target_is_moe)
+    draft = _make_vllm_config()
+    draft.model_config = model_config(not target_is_moe)
+    draft.speculative_config = SimpleNamespace(method="mtp", draft_model_config=draft.model_config)
+    monkeypatch.setattr(utils, "_IS_MOE_MODEL", None)
+    monkeypatch.setattr(utils, "_IS_DRAFTER_MOE_MODEL", None)
+    monkeypatch.setattr(afc, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
+    monkeypatch.setattr(afc, "get_ascend_config", lambda: SimpleNamespace(enable_fused_mc2=1))
+    monkeypatch.setattr(afc, "is_mega_moe_supported", lambda: True)
+    monkeypatch.setattr(afc, "get_ep_group", lambda: SimpleNamespace(world_size=8))
+
+    assert afc.use_cann_megamoe(target) is target_is_moe
+    with afc.mrv2_draft_routing_context(draft):
+        assert afc.use_cann_megamoe(target) is not target_is_moe
+    assert afc.use_cann_megamoe(target) is target_is_moe
+
+
 @pytest.mark.parametrize(("device_type", "expected"), [(AscendDeviceType.A3, False), (AscendDeviceType.A5, True)])
 def test_mxfp_megamoe_weight_requirement_is_scoped_to_mrv2_draft(monkeypatch, device_type, expected):
     monkeypatch.setattr(afc, "get_current_hardware_profile", lambda: get_hardware_profile(device_type))

@@ -74,8 +74,6 @@ from vllm_ascend.utils import (
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, ParallelConfig, SpeculativeConfig, VllmConfig
     from vllm.utils import FlexibleArgumentParser
-
-    from vllm_ascend.ascend_forward_context import MoECommType
     from vllm.v1.attention.backends.mla.prefill.base import MLAPrefillBackend
     from vllm.v1.attention.backends.mla.prefill.selector import MLAPrefillSelectorConfig
     from vllm_ascend.ascend_config import AscendConfig
@@ -1010,7 +1008,7 @@ class NPUPlatform(Platform):
         # NOTE: Must use max_tokens_across_dp instead of num_tokens for MoE comm method selection
         # to ensure consistent communication method across all DP ranks
         draft_routing_config = get_mrv2_draft_routing_config()
-        draft_moe_comm_types: dict[str, MoECommType | None] = {}
+        draft_moe_comm_types = None
         if draft_routing_config is None:
             moe_comm_type = select_moe_comm_method(max_tokens_across_dp, vllm_config)
         else:
@@ -1030,10 +1028,9 @@ class NPUPlatform(Platform):
                 mc2_mask = reserved_mc2_mask[:padded_num_tokens]
                 mc2_mask[:num_actual_tokens] = True
                 mc2_mask[num_actual_tokens:] = False
-        return {
+        extras = {
             "moe_comm_type": moe_comm_type,
             "moe_comm_method": moe_comm_method,
-            "draft_moe_comm_types": draft_moe_comm_types,
             "use_mega_moe": use_cann_megamoe(vllm_config),
             "is_decode_only_node": _is_decode_only_node(vllm_config),
             "capturing": capturing,
@@ -1050,6 +1047,9 @@ class NPUPlatform(Platform):
             "sinks": sinks,
             "dynamic_mx_quant_scale_alg": dynamic_mx_quant_scale_alg,
         }
+        if draft_moe_comm_types:
+            extras["draft_moe_comm_types"] = draft_moe_comm_types
+        return extras
 
 
 def _configure_minimax_m3_a5_mixed_kv_cache(vllm_config: VllmConfig) -> None:

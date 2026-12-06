@@ -1688,7 +1688,9 @@ class TestNPUPlatform(TestBase):
             ),
             patch(
                 "vllm_ascend.ascend_forward_context.get_current_hardware_profile",
-                return_value=SimpleNamespace(moe_comm_policy=MoECommPolicy.CAPACITY_AND_WORLD_SIZE),
+                return_value=SimpleNamespace(
+                    moe_comm_policy=MoECommPolicy.CAPACITY_AND_WORLD_SIZE, supports=lambda _: True
+                ),
             ),
             patch("vllm_ascend.ascend_forward_context.is_mega_moe_supported", return_value=True),
             patch("vllm_ascend.ascend_forward_context._mc2_tokens_capacity", 1024),
@@ -1699,7 +1701,9 @@ class TestNPUPlatform(TestBase):
                 "vllm_ascend.ops.fused_moe.moe_comm_method.get_moe_comm_method", side_effect=comm_methods.__getitem__
             ),
         ):
-            self.assertIs(build_context(513)["moe_comm_type"], MoECommType.FUSED_MC2)
+            target_context = build_context(513)
+            self.assertIs(target_context["moe_comm_type"], MoECommType.FUSED_MC2)
+            self.assertNotIn("draft_moe_comm_types", target_context)
             with mrv2_draft_routing_context(draft_config):
                 for quant_type, dp_max, expected in (
                     (QuantType.NONE, 512, MoECommType.MC2),
@@ -1711,6 +1715,12 @@ class TestNPUPlatform(TestBase):
                         context = build_context(dp_max)
                         self.assertIs(context["moe_comm_type"], expected)
                         self.assertIs(context["moe_comm_method"], comm_methods[expected])
+                        self.assertNotIn("draft_moe_comm_types", context)
+                draft_model.draft_moe_quant_types = {"quantized": QuantType.W8A8MXFP, "bf16": QuantType.NONE}
+                self.assertEqual(
+                    build_context(513)["draft_moe_comm_types"],
+                    {"quantized": MoECommType.FUSED_MC2, "bf16": MoECommType.ALLTOALL},
+                )
             self.assertIs(build_context(513)["moe_comm_type"], MoECommType.FUSED_MC2)
 
     def test_set_additional_forward_context_v2_without_tp_falls_back(self):

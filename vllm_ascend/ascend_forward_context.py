@@ -112,13 +112,17 @@ def use_cann_megamoe(vllm_config: VllmConfig) -> bool:
         return False
     profile = get_current_hardware_profile()
     draft_config = get_mrv2_draft_routing_config()
+    model_is_moe = is_moe_model
     if draft_config is not None and profile.supports(HardwareCapability.CANN_MEGAMOE_MXFP):
+        # Loaders can pass the target config while loading draft experts.
+        # Use the draft predicate as the target predicate caches its answer.
         vllm_config = draft_config
+        model_is_moe = is_drafter_moe_model
     # TODO: drop the EP-size guard when MegaMoe supports larger EP sizes.
     return (
         profile.supports(HardwareCapability.CANN_MEGAMOE)
         and get_ascend_config().enable_fused_mc2 == 1
-        and is_moe_model(vllm_config)
+        and model_is_moe(vllm_config)
         and vllm_config.parallel_config.enable_expert_parallel
         and 1 < get_ep_group().world_size <= 64
         and getattr(vllm_config, "lora_config", None) is None
@@ -412,13 +416,16 @@ def _select_capacity_and_world_size_moe_comm_method(
     is_draft_model: bool = False,
     draft_moe_quant_type: QuantType = QuantType.NONE,
 ) -> MoECommType:
-    # A5 MegaMoE only supports selected quantized expert weight layouts.
-    if (
-        get_ascend_config().enable_fused_mc2 == 1
-        and is_mega_moe_supported()
-        and (not is_draft_model or draft_moe_quant_type in A5_SUPPORT_MEGA_MOE_QUANT_TYPES)
-    ):
-        return MoECommType.FUSED_MC2
+    if get_ascend_config().enable_fused_mc2 == 1:
+        if is_mega_moe_supported():
+            if is_draft_model and draft_moe_quant_type not in A5_SUPPORT_MEGA_MOE_QUANT_TYPES:
+                # The A5 mega moe (FUSED_MC2) operator only supports a subset of
+                # quantized weight layouts. An unquantized (or unsupported-quantized)
+                # MTP draft MoE layer must skip FUSED_MC2 and fall through to the
+                # original MoE path (MC2/ALLGATHER/ALLTOALL) below.
+                pass
+            else:
+                return MoECommType.FUSED_MC2
     draft_config = None
     if is_draft_model:
         speculative_config = getattr(vllm_config, "speculative_config", None)

@@ -15,7 +15,6 @@
 # limitations under the License.
 #
 from collections.abc import Iterable
-from contextlib import nullcontext
 
 import torch
 import torch_npu
@@ -434,10 +433,10 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         self.ascend_mc2_mask: torch.Tensor | None = None
         self.return_with_event = False
 
-        if (
-            getattr(vllm_config.model_config, "runner_type", None) == "draft"
-            and get_mrv2_draft_routing_config() is None
-        ):
+        runner_type = getattr(vllm_config.model_config, "runner_type", None)
+        if runner_type is None:
+            logger.warning_once("The runner_type is not set when initializing the model config in the prefill stage")
+        elif runner_type == "draft" and get_mrv2_draft_routing_config() is None:
             draft_model_config = vllm_config.speculative_config.draft_model_config
             draft_model_config.draft_moe_quant_type = self.quant_type
 
@@ -573,13 +572,10 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         input_ids: torch.Tensor | None = None,
     ):
         routes = getattr(_EXTRA_CTX, "draft_moe_comm_types", None)
-        layer_name = getattr(self, "layer_name", None)
-        with (
-            bind_draft_moe_layer(layer_name)
-            if routes and layer_name is not None and layer_name in routes
-            else nullcontext()
-        ):
-            return self._forward_with_preselected_comm(hidden_states, router_logits, input_ids)
+        if routes and self.layer_name in routes:
+            with bind_draft_moe_layer(self.layer_name):
+                return self._forward_with_preselected_comm(hidden_states, router_logits, input_ids)
+        return self._forward_with_preselected_comm(hidden_states, router_logits, input_ids)
 
     def _forward_with_preselected_comm(
         self, hidden_states: torch.Tensor, router_logits: torch.Tensor, input_ids: torch.Tensor | None
