@@ -1476,7 +1476,6 @@ def test_receiver_rotation_for_tp_rank(rank):
             token_database=FakeTokenDatabase(),
             block_size=16,
             tp_rank=rank,
-            tp_size=8,
             ready_event=threading.Event(),
             invalid_block_ids=invalid_block_ids,
             invalid_block_ids_lock=threading.Lock(),
@@ -1568,10 +1567,8 @@ def test_receiver_backend_failed_results_preserve_block_ids(result, expected):
     assert receiver.request_queue.unfinished_tasks == 0
 
 
-@pytest.mark.parametrize("rank,limited", [(1, False), (3, True)])
-def test_layer_receiver_preserves_bytes_and_gaps_before_final_completion(rank, limited):
-    # Current GVA receivers preserve block order; TP rank staggers submission
-    # instead of rotating the removed KeyLayer thread's keys.
+@pytest.mark.parametrize("rank", [1, 3])
+def test_layer_receiver_preserves_bytes_and_gaps_before_final_completion(rank):
     remote = np.arange(64, dtype=np.uint8).reshape(2, 2, 16)
     caches = [np.full((6, 24), 253, dtype=np.uint8) for _ in range(2)]
     database = FakeTokenDatabase()
@@ -1593,12 +1590,12 @@ def test_layer_receiver_preserves_bytes_and_gaps_before_final_completion(rank, l
             ctypes.memmove(destination, source, size)
         return 0
 
+    batch_copy = MagicMock(side_effect=copy)
     receiver = KVCacheStoreLayerRecvingThread(
-        m_store=SimpleNamespace(store=SimpleNamespace(batch_copy=copy)),
+        m_store=SimpleNamespace(store=SimpleNamespace(batch_copy=batch_copy)),
         token_database=database,
         block_size=16,
         tp_rank=rank,
-        tp_size=4,
         dcp_size=1,
         page_size_bytes=32,
         ready_event=threading.Event(),
@@ -1606,9 +1603,6 @@ def test_layer_receiver_preserves_bytes_and_gaps_before_final_completion(rank, l
         layer_save_finished_events=[threading.Event(), threading.Event()],
         sync_save_events=[MagicMock(), MagicMock()],
         num_layers=2,
-        h2d_stagger_us=3,
-        max_transfer_blocks=1 if limited else 0,
-        max_transfer_bytes=7 if limited else 0,
     )
     request = ReqMeta(
         "layer-bytes",
@@ -1624,9 +1618,10 @@ def test_layer_receiver_preserves_bytes_and_gaps_before_final_completion(rank, l
             block_ranges=[LayerBlockRange(request, 0, 2)],
         )
         load = LayerLoadTask(wait_for_save_layers=(), transfer_tasks=[task], layer_id=layer)
-        assert receiver._get_h2d_stagger_delay_us(layer) == ((rank + layer) % 4) * 3
         receiver.request_queue.put(load)
         receiver._handle_request(load)
+        assert batch_copy.call_count == layer + 1
+        assert batch_copy.call_args.args[0] == [block[layer].ctypes.data for block in remote]
         for cache_layer, cache in enumerate(caches):
             expected = np.full_like(cache, 253)
             if cache_layer <= layer:
@@ -1649,7 +1644,6 @@ def test_layer_receiving_thread_run_terminates_and_drains_current_task(rank, fai
         token_database=FakeTokenDatabase(),
         block_size=16,
         tp_rank=rank,
-        tp_size=4,
         dcp_size=1,
         page_size_bytes=16,
         ready_event=threading.Event(),
