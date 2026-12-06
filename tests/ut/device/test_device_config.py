@@ -44,6 +44,7 @@ def test_device_type_from_soc_version(soc_version, expected):
         (256, AscendDeviceType.A3),
         (203, AscendDeviceType._310P),
         (260, AscendDeviceType.A5),
+        (270, AscendDeviceType.A6),
     ],
 )
 def test_device_type_from_runtime_soc(soc_version, expected):

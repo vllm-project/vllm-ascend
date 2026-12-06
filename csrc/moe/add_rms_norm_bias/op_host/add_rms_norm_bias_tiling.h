@@ -15,6 +15,7 @@
 #include "register/op_impl_registry.h"
 #include "tiling/platform/platform_ascendc.h"
 #include "platform/platform_infos_def.h"
+#include "platform/soc_spec.h"
 
 namespace optiling {
 BEGIN_TILING_DATA_DEF(AddRMSNormBiasTilingData)
@@ -75,6 +76,7 @@ struct AddRmsNormBiasCompileInfo {
     uint32_t totalCoreNum = 0;
     uint64_t totalUbSize = 0;
     platform_ascendc::SocVersion socVersion = platform_ascendc::SocVersion::ASCEND950;
+    NpuArch npuArch = NpuArch::DAV_3510;
 };
 
 namespace addRmsNormBiasRegbase {
