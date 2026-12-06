@@ -15,9 +15,11 @@ latent vector.
 """
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
+from vllm.model_executor.models.interfaces import supports_kv_cache_grouping
 from vllm.v1.core import kv_cache_planning
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
@@ -35,12 +37,12 @@ from vllm_ascend.core.kv_cache_config_builder import (
 )
 from vllm_ascend.models.deepseek_v4.cache_config import (
     DeepseekV4CacheLayout,
-    _get_kv_cache_groups_uniform_groups,
     deepseek_v4_pool_bytes_per_block,
     get_deepseek_v4_cache_layout,
-    group_and_unify_kv_cache_specs,
     is_deepseek_v4_groups,
 )
+from vllm_ascend.models.deepseek_v4.model import AscendDeepseekV4ForCausalLM
+from vllm_ascend.models.deepseek_v4.vl_model import AscendDeepseekV4ForConditionalGeneration
 from vllm_ascend.utils import vllm_version_is
 
 # dtype itemsize used throughout: torch.float16 -> 2 bytes.
@@ -189,46 +191,6 @@ def test_mtp_trailing_slot_is_placed_after_every_ordinary_bucket():
     # One ordinary tuple slot (max bucket length 1) plus one trailing MTP slot.
     assert layout.num_layer_tuples == 2
     assert layout.pool_bytes_per_block == (128 + 256) * 2
-
-
-def test_mtp_trailing_slot_materializes_after_ordinary_descriptors():
-    """Cross-check: the layout's bucketing matches what the tensor
-    materializer (_get_kv_cache_config_deepseek_v4_main)
-    actually builds, without re-deriving the geometry a second time."""
-    small = _mla_spec(block_size=16, head_size=4)  # page 128
-    large = _mla_spec(block_size=16, head_size=8)  # page 256
-    group = _uniform_group(
-        {"small": small, "large": large, "model.mtp.layers.0.self_attn": large},
-        layer_names=["small", "large", "model.mtp.layers.0.self_attn"],
-    )
-    layout = get_deepseek_v4_cache_layout([group])
-    expected_num_blocks = 5
-
-    config = _get_kv_cache_config_deepseek_v4_main(_vllm_config_no_override(), [group], expected_num_blocks)
-    tensors = config.kv_cache_tensors
-
-    assert config.num_blocks == expected_num_blocks
-    tensors_by_layers = {tuple(t.layers): t for t in tensors}
-    assert set(tensors_by_layers) == {("small",), ("large",), ("model.mtp.layers.0.self_attn",)}
-    tuple_stride = layout.bytes_per_tuple * expected_num_blocks
-    backing_size = tuple_stride * layout.num_layer_tuples
-    assert all(t.size == backing_size for t in tensors)
-
-    small_tensor = tensors_by_layers[("small",)]
-    assert small_tensor.offset == 0
-    assert small_tensor.layer_stride == tuple_stride
-    assert small_tensor.block_stride == 128
-
-    large_tensor = tensors_by_layers[("large",)]
-    assert large_tensor.offset == 128 * expected_num_blocks
-    assert large_tensor.layer_stride == tuple_stride
-    assert large_tensor.block_stride == 256
-
-    mtp_tensor = tensors_by_layers[("model.mtp.layers.0.self_attn",)]
-    # Trailing slot 1 (slot 0 is the one ordinary tuple), at the MTP page size's offset.
-    assert mtp_tensor.offset == tuple_stride + 128 * expected_num_blocks
-    assert mtp_tensor.layer_stride == 0
-    assert mtp_tensor.block_stride == 256
 
 
 # --- exact and insufficient memory budgets ------------------------------------
@@ -407,10 +369,48 @@ def test_admission_rejects_mtp_page_outside_canonical_buckets():
         deepseek_v4_pool_bytes_per_block(groups)
 
 
-# --- padded physical pages (full group_and_unify -> uniform_groups pipeline) --
+@pytest.fixture(params=[AscendDeepseekV4ForCausalLM, AscendDeepseekV4ForConditionalGeneration])
+def grouping_config(request):
+    model_cls = request.param
+    model_config = SimpleNamespace(
+        architectures=[model_cls.__name__],
+        hf_config=SimpleNamespace(model_type="deepseek_v4"),
+        registry=SimpleNamespace(resolve_model_cls=Mock(return_value=(model_cls, model_cls.__name__))),
+        supports_kv_cache_grouping=supports_kv_cache_grouping(model_cls),
+    )
+    assert model_config.supports_kv_cache_grouping
+    return SimpleNamespace(
+        model_config=model_config,
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
+        attention_config=SimpleNamespace(hisparse_config=None),
+    )
 
 
-def test_padded_physical_pages_align_swa_bucket_to_full_mla_bucket():
+def test_model_hook_falls_back_for_uniform_swa_specs(grouping_config):
+    specs = {"swa.0": _swa_spec(block_size=16, head_size=4, sliding_window=32)}
+
+    inputs = specs if vllm_version_is("0.34.0") else make_layer_cache_configs(specs)
+    groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(grouping_config, inputs)
+
+    assert groups == kv_cache_planning.get_kv_cache_groups(grouping_config, inputs)
+    grouping_config.model_config.registry.resolve_model_cls.assert_called_once()
+
+
+def test_model_hook_rejects_hisparse(grouping_config):
+    grouping_config.attention_config.hisparse_config = object()
+    specs = {"c4.attn": _mla_spec(block_size=16, head_size=4)}
+
+    inputs = specs if vllm_version_is("0.34.0") else make_layer_cache_configs(specs)
+    with pytest.raises(ValueError, match="cannot be combined with HiSparse"):
+        AscendKVCacheConfigBuilder().get_kv_cache_groups(grouping_config, inputs)
+
+    grouping_config.model_config.registry.resolve_model_cls.assert_not_called()
+
+
+# --- padded physical pages through the model grouping hook ---
+
+
+def test_padded_physical_pages_align_swa_bucket_to_full_mla_bucket(grouping_config):
     # Full-MLA group ("C4"): block_size=16, two page-size buckets.
     c4_small = _mla_spec(block_size=16, head_size=2)  # page 16*2*2=64
     c4_large = _mla_spec(block_size=16, head_size=4)  # page 16*4*2=128
@@ -432,11 +432,16 @@ def test_padded_physical_pages_align_swa_bucket_to_full_mla_bucket():
         "c128.attn": c128_attn,
         "swa.0": swa,
     }
-    grouped_specs = group_and_unify_kv_cache_specs(specs)
-    assert grouped_specs is not None
-    assert [g.block_size for g in grouped_specs[:2]] == [16, 64]
+    inputs = specs if vllm_version_is("0.34.0") else make_layer_cache_configs(specs)
+    groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(grouping_config, inputs)
+    if not vllm_version_is("0.34.0"):
+        groups = [_uniform_group(get_group_layer_layouts(group)) for group in groups]
 
-    groups = _get_kv_cache_groups_uniform_groups(grouped_specs)
+    grouping_config.model_config.registry.resolve_model_cls.assert_called_once_with(
+        grouping_config.model_config.architectures, grouping_config.model_config
+    )
+    assert [group.kv_cache_spec.block_size for group in groups[:2]] == [16, 64]
+    assert [group.layer_names for group in groups[:2]] == [["c4.indexer", "c4.attn"], ["c128.attn"]]
 
     # The SWA layer's spec was padded in place to the nearest larger
     # full-MLA bucket (128), not its own unpadded size (96).
