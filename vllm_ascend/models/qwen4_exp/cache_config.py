@@ -26,7 +26,6 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     MLAAttentionSpec,
 )
-
 from vllm_ascend.core.kv_cache_compat import (
     CircularBufferSpec,
     FullAttentionSpec,
@@ -728,9 +727,21 @@ def get_qwen4_exp_kv_cache_config(
         for owner in private_owners
     )
 
+    private_pages = {
+        owner.layer_name: _private_page_bytes(owner) for owner in layout.owners if owner.role in (PLE, HIDDEN)
+    }
+    offload_bytes = 0
+    for group in kv_cache_groups:
+        member_specs = get_group_layer_layouts(group)
+        if not all(spec.prefix_cacheable for spec in member_specs.values()):
+            continue
+        offload_bytes += sum(
+            private_pages.get(layer_name, spec.page_size_bytes) for layer_name, spec in member_specs.items()
+        )
     return KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=tensors,
         kv_cache_groups=kv_cache_groups,
         prefix_cache_retention_interval=(vllm_config.cache_config.prefix_cache_retention_interval),
+        offload_bytes_per_block=offload_bytes,
     )
