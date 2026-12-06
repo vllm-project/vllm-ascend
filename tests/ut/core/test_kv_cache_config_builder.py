@@ -82,15 +82,15 @@ def test_kimi_k31_grouping_precedes_generic_hybrid_promotion(monkeypatch):
     runtime.scheduler_config.disable_hybrid_kv_cache_manager = True
     specs = generic_specs()
     paired = Mock(side_effect=ValueError("Paired SFA cache requires the hybrid KV cache manager."))
-    promote = Mock()
+    group_generic = Mock()
     monkeypatch.setattr(builder_module, "paired_sfa_cache_groups", paired)
-    monkeypatch.setattr(builder_module, "unify_hybrid_kv_cache_specs", promote)
+    monkeypatch.setattr(builder_module.DefaultKVCacheConfigBuilder, "get_kv_cache_groups", group_generic)
     inputs = builder_inputs(specs)
     with pytest.raises(ValueError, match="requires the hybrid KV cache manager"):
         AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, inputs)
     expected_kwargs = {"layer_configs": inputs}
     paired.assert_called_once_with(runtime, specs, **expected_kwargs)
-    promote.assert_not_called()
+    group_generic.assert_not_called()
 
 
 def test_kimi_k31_builder_uses_paired_grouping_and_pool_accounting(monkeypatch):
@@ -210,11 +210,11 @@ def test_ascend_layout_takes_precedence_over_kimi_dspark(monkeypatch):
     kimi_mock = Mock(return_value=None)
     monkeypatch.setattr(builder_module, "is_glm5_next_cache_spec", lambda spec: False)
     monkeypatch.setattr(builder_module, "is_deepseek_v41_cache", lambda spec: True)
-    monkeypatch.setattr(builder_module, "group_cache_specs", Mock(return_value=[]))
-    monkeypatch.setattr(builder_module, "make_cache_groups", ascend_mock)
     monkeypatch.setattr(builder_module, "group_layer_configs", ascend_mock)
     monkeypatch.setattr(builder_module, "_get_kimi_k3_dspark_mixed_kv_cache_groups", kimi_mock)
-    assert AscendKVCacheConfigBuilder().get_kv_cache_groups(make_runtime(), builder_inputs(generic_specs())) is sentinel
+    inputs = builder_inputs(generic_specs())
+    assert AscendKVCacheConfigBuilder().get_kv_cache_groups(make_runtime(), inputs) is sentinel
+    ascend_mock.assert_called_once_with(inputs)
     kimi_mock.assert_not_called()
 
 
