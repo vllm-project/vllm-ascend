@@ -46,7 +46,13 @@ from vllm.model_executor.utils import replace_parameter, set_weight_attrs
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, WeightLayoutPolicy, get_current_hardware_profile
-from vllm_ascend.ops.linear_op import get_parallel_op, get_replicated_op
+from vllm_ascend.ops.linear_op import (
+    apply_prequantized_column,
+    apply_prequantized_row,
+    get_parallel_op,
+    get_replicated_op,
+)
+from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 from vllm_ascend.utils import (
     ASCEND_QUANTIZATION_METHOD,
     is_internal_npu_format,
@@ -330,6 +336,9 @@ class AscendMergedColumnParallelLinear(MergedColumnParallelLinear):
         if self.custom_op is not None:
             return self.custom_op.apply(input_)
 
+        if isinstance(input_, (tuple, PreparedLinearInput)):
+            return apply_prequantized_column(self, input_)
+
         return super().forward(input_)
 
 
@@ -418,6 +427,9 @@ class AscendRowParallelLinear(RowParallelLinear):
     ) -> torch.Tensor | tuple[torch.Tensor, Parameter | None]:
         if self.custom_op is not None:
             return self.custom_op.apply(input_)
+
+        if isinstance(input_, (tuple, PreparedLinearInput)):
+            return apply_prequantized_row(self, input_)
 
         return super().forward(input_)
 
@@ -571,6 +583,9 @@ class AscendColumnParallelLinear(ColumnParallelLinear):
     ) -> torch.Tensor | tuple[torch.Tensor, Parameter | None]:
         if self.custom_op is not None:
             return self.custom_op.apply(input_)
+
+        if isinstance(input_, (tuple, PreparedLinearInput)):
+            return apply_prequantized_column(self, input_)
 
         return super().forward(input_)
 
