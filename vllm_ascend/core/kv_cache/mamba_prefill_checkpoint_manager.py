@@ -14,7 +14,7 @@ class MambaPrefillCheckpointPlan:
     request_id: str
     query_start: int
     query_end: int
-    position: int
+    checkpoint_position: int
     groups: tuple[MambaManager, ...]
 
     @property
@@ -23,7 +23,7 @@ class MambaPrefillCheckpointPlan:
 
 
 @dataclass
-class MambaPrefillCheckpointStep:
+class MambaPrefillCheckpointScheduleState:
     plans: dict[str, MambaPrefillCheckpointPlan] = field(default_factory=dict)
     reservations: list["_Reservation"] = field(default_factory=list)
 
@@ -35,7 +35,7 @@ class _Reservation:
     cancelled: bool = False
 
 
-class MambaPrefillCheckpointManager:
+class MambaPrefillCheckpointBlocks:
     """Own all checkpoint pages for a request until completion or rollback."""
 
     def __init__(self, pool: BlockPool):
@@ -46,7 +46,7 @@ class MambaPrefillCheckpointManager:
 
     def reserve(self, plan: MambaPrefillCheckpointPlan) -> _Reservation | None:
         hash_size = self.pool.hash_block_size
-        if not plan.query_start < plan.position < plan.query_end or plan.position % hash_size:
+        if not plan.query_start < plan.checkpoint_position < plan.query_end or plan.checkpoint_position % hash_size:
             raise ValueError("Checkpoint position must be inside the query and hash aligned")
         if (
             not plan.groups
@@ -62,22 +62,22 @@ class MambaPrefillCheckpointManager:
         return reservation
 
     def take_mamba_prefill_checkpoints(
-        self, step: MambaPrefillCheckpointStep, scheduled_req_ids: Collection[str]
+        self, schedule_state: MambaPrefillCheckpointScheduleState, scheduled_req_ids: Collection[str]
     ) -> tuple[dict[int, dict[str, tuple[int, int]]], list[_Reservation]]:
         """Drain the step's export targets and return the reservations retained for completion."""
         mamba_prefill_checkpoints = {}
         step_reservations = []
-        for reservation in step.reservations:
+        for reservation in schedule_state.reservations:
             plan = reservation.plan
             req_id = plan.request_id
             if req_id not in scheduled_req_ids:
                 self.finish(reservation)
                 continue
-            offset = plan.position - plan.query_start
+            offset = plan.checkpoint_position - plan.query_start
             for group, block in zip(plan.groups, reservation.blocks, strict=True):
                 mamba_prefill_checkpoints.setdefault(group.kv_cache_group_id, {})[req_id] = (offset, block.block_id)
             step_reservations.append(reservation)
-        step.reservations = []
+        schedule_state.reservations = []
         return mamba_prefill_checkpoints, step_reservations
 
     def discard(self, reservation: _Reservation) -> None:
@@ -100,7 +100,7 @@ class MambaPrefillCheckpointManager:
             if request is not None and publish:
                 for group, block in zip(plan.groups, blocks, strict=True):
                     self.pool.cache_partial_block(
-                        request, block, plan.position, group.kv_cache_group_id, group.block_size
+                        request, block, plan.checkpoint_position, group.kv_cache_group_id, group.block_size
                     )
         except Exception:
             # The held pages belong exclusively to this reservation. Remove
@@ -114,14 +114,14 @@ class MambaPrefillCheckpointManager:
         return publish
 
 
-def checkpoint_pages(manager) -> MambaPrefillCheckpointManager:
-    pages = getattr(manager, "_ascend_mamba_prefill_checkpoint_manager", None)
+def checkpoint_pages(manager) -> MambaPrefillCheckpointBlocks:
+    pages = getattr(manager, "_ascend_mamba_prefill_checkpoint_blocks", None)
     if pages is None:
-        pages = MambaPrefillCheckpointManager(manager.block_pool)
-        manager._ascend_mamba_prefill_checkpoint_manager = pages
+        pages = MambaPrefillCheckpointBlocks(manager.block_pool)
+        manager._ascend_mamba_prefill_checkpoint_blocks = pages
     return pages
 
 
-mamba_checkpoint_step: ContextVar[MambaPrefillCheckpointStep | None] = ContextVar(
-    "ascend_mamba_checkpoint_step", default=None
+mamba_checkpoint_schedule_state: ContextVar[MambaPrefillCheckpointScheduleState | None] = ContextVar(
+    "ascend_mamba_checkpoint_schedule_state", default=None
 )

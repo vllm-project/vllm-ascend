@@ -9,26 +9,26 @@ from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.sched.output import SchedulerOutput
 
 from vllm_ascend.core.kv_cache.mamba_prefill_checkpoint_manager import (
-    MambaPrefillCheckpointManager,
+    MambaPrefillCheckpointBlocks,
     MambaPrefillCheckpointPlan,
-    MambaPrefillCheckpointStep,
+    MambaPrefillCheckpointScheduleState,
 )
 from vllm_ascend.worker.v2.input_batch import align_mamba_prefill_checkpoints
 
 
-def plan(request_id, group_ids, position, start=1280, end=2048):
+def plan(request_id, group_ids, checkpoint_position, start=1280, end=2048):
     return MambaPrefillCheckpointPlan(
         request_id,
         start,
         end,
-        position,
+        checkpoint_position,
         tuple(SimpleNamespace(kv_cache_group_id=group_id, block_size=1152) for group_id in group_ids),
     )
 
 
 def test_prefill_checkpoint_is_serialized_and_published_only_after_completion():
     pool = BlockPool(8, enable_caching=True, hash_block_size=128)
-    pages = MambaPrefillCheckpointManager(pool)
+    pages = MambaPrefillCheckpointBlocks(pool)
     initial_free = pool.get_num_free_blocks()
     group_sizes = {1: 1152, 2: 1152, 3: 1152}
     request = SimpleNamespace(
@@ -45,9 +45,11 @@ def test_prefill_checkpoint_is_serialized_and_published_only_after_completion():
 
     output = SchedulerOutput.make_empty()
     output.num_scheduled_tokens[request.request_id] = 768
-    step = MambaPrefillCheckpointStep(reservations=[reservation])
-    output.mamba_prefill_checkpoints, retained = pages.take_mamba_prefill_checkpoints(step, output.num_scheduled_tokens)
-    assert pages.take_mamba_prefill_checkpoints(step, output.num_scheduled_tokens) == ({}, [])
+    schedule_state = MambaPrefillCheckpointScheduleState(reservations=[reservation])
+    output.mamba_prefill_checkpoints, retained = pages.take_mamba_prefill_checkpoints(
+        schedule_state, output.num_scheduled_tokens
+    )
+    assert pages.take_mamba_prefill_checkpoints(schedule_state, output.num_scheduled_tokens) == ({}, [])
     wire = pickle.loads(pickle.dumps(output)).mamba_prefill_checkpoints
     aligned = align_mamba_prefill_checkpoints(wire, ["other", request.request_id])
     assert aligned == {gid: {1: (640, block.block_id)} for gid, block in zip(group_sizes, reservation.blocks)}
@@ -68,7 +70,7 @@ def test_prefill_checkpoint_is_serialized_and_published_only_after_completion():
 
 def test_prefill_checkpoint_admission_is_all_or_nothing_and_cancellation_does_not_publish():
     pool = BlockPool(3, enable_caching=True, hash_block_size=128)
-    pages = MambaPrefillCheckpointManager(pool)
+    pages = MambaPrefillCheckpointBlocks(pool)
     initial_free = pool.get_num_free_blocks()
     assert initial_free == 2
     assert pages.reserve(plan("prefill", (1, 2, 3), 1792, 1152, 1800)) is None
@@ -84,7 +86,7 @@ def test_prefill_checkpoint_admission_is_all_or_nothing_and_cancellation_does_no
 
 def test_failed_publication_rolls_back_every_group(monkeypatch):
     pool = BlockPool(8, enable_caching=True, hash_block_size=128)
-    pages = MambaPrefillCheckpointManager(pool)
+    pages = MambaPrefillCheckpointBlocks(pool)
     free = pool.get_num_free_blocks()
     request = SimpleNamespace(request_id="req", block_hashes=[bytes([i]) * 32 for i in range(15)])
     key = request.block_hashes[-1]
@@ -113,7 +115,7 @@ def test_group_addresses_preserve_native_rows_and_do_not_gather_from_the_block_t
 
     monkeypatch.setattr(mamba_checkpoint, "async_tensor_h2d", host_tensor)
     pool = BlockPool(12, enable_caching=True, hash_block_size=128)
-    pages = MambaPrefillCheckpointManager(pool)
+    pages = MambaPrefillCheckpointBlocks(pool)
     reservation = pages.reserve(plan("req", (1, 2, 3), 1920))
     common = SimpleNamespace(
         query_start_loc=torch.tensor([0, 768, 1668]),
@@ -143,7 +145,7 @@ def test_group_addresses_preserve_native_rows_and_do_not_gather_from_the_block_t
 
 def test_stale_completion_after_preemption_does_not_touch_new_reservation():
     pool = BlockPool(6, enable_caching=True, hash_block_size=128)
-    pages = MambaPrefillCheckpointManager(pool)
+    pages = MambaPrefillCheckpointBlocks(pool)
     free = pool.get_num_free_blocks()
     request = SimpleNamespace(request_id="req", block_hashes=[bytes([i]) * 32 for i in range(15)])
     key = request.block_hashes[-1]

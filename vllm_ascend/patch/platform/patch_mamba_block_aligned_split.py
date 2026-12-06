@@ -44,9 +44,9 @@ from vllm.v1.request import Request
 
 from vllm_ascend.core.kv_cache.mamba_prefill_checkpoint_manager import (
     MambaPrefillCheckpointPlan,
-    MambaPrefillCheckpointStep,
+    MambaPrefillCheckpointScheduleState,
     checkpoint_pages,
-    mamba_checkpoint_step,
+    mamba_checkpoint_schedule_state,
 )
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import (
     _skips_eagle_block_drop,
@@ -86,7 +86,7 @@ def _select_mamba_prefill_checkpoint(
         return None
     hash_size = scheduler.hash_block_size
     alignment = scheduler.mamba_prefill_checkpoint_alignment
-    position = get_mamba_prefill_checkpoint_position(
+    ckpt_pos = get_mamba_prefill_checkpoint_position(
         end, hash_size, drop_eagle_block=False, num_hash_lookahead_tokens=scheduler.num_hash_lookahead_tokens
     )
     block_size = scheduler.cache_config.block_size
@@ -94,9 +94,9 @@ def _select_mamba_prefill_checkpoint(
         _original_is_mamba_prefill_checkpoint_valid is None
         or not alignment
         or start % hash_size
-        or not start + hash_size <= position < end
-        or (position - start) % alignment
-        or _original_is_mamba_prefill_checkpoint_valid(start, end, position, hash_size, block_size, alignment)
+        or not start + hash_size <= ckpt_pos < end
+        or (ckpt_pos - start) % alignment
+        or _original_is_mamba_prefill_checkpoint_valid(start, end, ckpt_pos, hash_size, block_size, alignment)
     ):
         return None
     groups = []
@@ -110,7 +110,7 @@ def _select_mamba_prefill_checkpoint(
             groups.append(manager)
     if not groups or scheduler.kv_cache_manager.block_pool.get_num_free_blocks() <= len(groups):
         return None
-    return MambaPrefillCheckpointPlan(request.request_id, start, end, position, tuple(groups))
+    return MambaPrefillCheckpointPlan(request.request_id, start, end, ckpt_pos, tuple(groups))
 
 
 @functools.wraps(_original_schedule)
@@ -119,15 +119,15 @@ def _schedule_with_checkpoint_pages(self: Scheduler, *args, **kwargs):
         self, "mamba_has_prefill_checkpoint_blocks", False
     ):
         return _original_schedule(self, *args, **kwargs)
-    step = MambaPrefillCheckpointStep()
+    schedule_state = MambaPrefillCheckpointScheduleState()
     # Keep the original list for cleanup if handing off the drained targets fails.
-    reservations = step.reservations
-    token = mamba_checkpoint_step.set(step)
+    reservations = schedule_state.reservations
+    ctx_handle = mamba_checkpoint_schedule_state.set(schedule_state)
     try:
         output = _original_schedule(self, *args, **kwargs)
-        if step.reservations:
+        if schedule_state.reservations:
             pages = checkpoint_pages(self.kv_cache_manager)
-            checkpoints, retained = pages.take_mamba_prefill_checkpoints(step, output.num_scheduled_tokens)
+            checkpoints, retained = pages.take_mamba_prefill_checkpoints(schedule_state, output.num_scheduled_tokens)
             if retained:
                 # This vLLM release carries Ascend checkpoint metadata as a dynamic attribute.
                 setattr(output, "mamba_prefill_checkpoints", checkpoints)  # noqa: B010
@@ -140,14 +140,14 @@ def _schedule_with_checkpoint_pages(self: Scheduler, *args, **kwargs):
                 pages.discard(reservation)
         raise
     finally:
-        mamba_checkpoint_step.reset(token)
+        mamba_checkpoint_schedule_state.reset(ctx_handle)
 
 
 @functools.wraps(_original_update_from_output)
 def _update_with_checkpoint_pages(self: Scheduler, scheduler_output, model_runner_output: ModelRunnerOutput):
     # As for upstream deferred block free, the output confirms all writes
     # in this step have completed.
-    pages = getattr(self.kv_cache_manager, "_ascend_mamba_prefill_checkpoint_manager", None)
+    pages = getattr(self.kv_cache_manager, "_ascend_mamba_prefill_checkpoint_blocks", None)
     if pages is not None and (retained := pages.step_reservations.pop(id(scheduler_output), None)):
         completed = set(model_runner_output.req_ids)
         for reservation in retained:
@@ -270,15 +270,15 @@ def _mamba_block_aligned_split(
     for name in drop_attrs:
         setattr(self, name, False)
     try:
-        step = mamba_checkpoint_step.get()
-        if step is not None and not num_external_computed_tokens:
+        schedule_state = mamba_checkpoint_schedule_state.get()
+        if schedule_state is not None and not num_external_computed_tokens:
             plan = _select_mamba_prefill_checkpoint(
                 self, request, num_new_local_computed_tokens, num_new_local_computed_tokens + num_new_tokens
             )
             if plan is not None:
                 # This final prompt chunk has no shared-prefix stop. Export its internal
                 # boundary into a detached page instead of ending the chunk there.
-                step.plans[request.request_id] = plan
+                schedule_state.plans[request.request_id] = plan
                 return num_new_tokens
         result = _original_mamba_block_aligned_split(
             self, request, num_new_tokens, num_new_local_computed_tokens, num_external_computed_tokens

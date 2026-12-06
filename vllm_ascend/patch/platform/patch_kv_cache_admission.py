@@ -14,7 +14,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 
 from vllm_ascend.core.kv_cache.mamba_prefill_checkpoint_manager import (
     checkpoint_pages,
-    mamba_checkpoint_step,
+    mamba_checkpoint_schedule_state,
 )
 
 _ORIGINAL_GET_NUM_BLOCKS_TO_ALLOCATE = SingleTypeKVCacheManager.get_num_blocks_to_allocate
@@ -83,8 +83,8 @@ _ORIGINAL_FREE = KVCacheManager.free
 
 @functools.wraps(_ORIGINAL_ALLOCATE_SLOTS)
 def _allocate_slots_with_checkpoint_pages(self, request, num_new_tokens, *args, **kwargs):
-    step = mamba_checkpoint_step.get()
-    if step is None or (plan := step.plans.pop(request.request_id, None)) is None:
+    schedule_state = mamba_checkpoint_schedule_state.get()
+    if schedule_state is None or (plan := schedule_state.plans.pop(request.request_id, None)) is None:
         return _ORIGINAL_ALLOCATE_SLOTS(self, request, num_new_tokens, *args, **kwargs)
     if kwargs.get("num_new_computed_tokens") != plan.query_start or num_new_tokens != plan.query_end - plan.query_start:
         raise RuntimeError("Prefill checkpoint admission geometry changed")
@@ -96,14 +96,14 @@ def _allocate_slots_with_checkpoint_pages(self, request, num_new_tokens, *args, 
     reservation = checkpoint_pages(self).reserve(plan)
     if reservation is None:
         raise RuntimeError("Admitted checkpoint pages unavailable")
-    step.reservations.append(reservation)
+    schedule_state.reservations.append(reservation)
     return blocks
 
 
 @functools.wraps(_ORIGINAL_FREE)
 def _free_with_checkpoint_pages(self, request):
     # An in-flight reservation remains held until its worker output drains.
-    pages = getattr(self, "_ascend_mamba_prefill_checkpoint_manager", None)
+    pages = getattr(self, "_ascend_mamba_prefill_checkpoint_blocks", None)
     if pages is not None:
         pages.cancel_request(request.request_id)
     return _ORIGINAL_FREE(self, request)
