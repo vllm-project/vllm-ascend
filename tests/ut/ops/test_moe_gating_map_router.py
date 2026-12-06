@@ -258,3 +258,21 @@ def test_vision_branch_selects_mapping_once(hardware_profile, vision_supported):
         op.assert_not_called()
         map_op.assert_called_once_with(logical_ids, table)
     assert router._use_gating_top_k_with_map is vision_supported
+
+
+@pytest.mark.parametrize("prepare_input_ids", [True, False], ids=["prepare-ids", "skip-prepare"])
+def test_prepare_input_ids_controls_routing_id_preparation(prepare_input_ids):
+    router, logits, _ = make_router(tid2eid=torch.zeros(16, 2, dtype=torch.int32))
+    router.eplb_state = None
+    local_ids, gathered_ids = torch.tensor([1, 2, 3], dtype=torch.int32), torch.tensor([4, 5, 6], dtype=torch.int32)
+    op = Mock(return_value=(torch.ones(3, 2), torch.zeros(3, 2, dtype=torch.int32), None))
+    with (
+        patch.object(router, "_prepare_routing_input_ids", return_value=gathered_ids) as prepare_ids,
+        patch.object(torch.ops._C_ascend, "moe_gating_top_k_hash", op, create=True),
+    ):
+        router._compute_routing(logits, logits, None, input_ids=local_ids, prepare_input_ids=prepare_input_ids)
+    assert op.call_args.kwargs["input_ids"] is (gathered_ids if prepare_input_ids else local_ids)
+    if prepare_input_ids:
+        prepare_ids.assert_called_once_with(local_ids, logits.shape[0])
+    else:
+        prepare_ids.assert_not_called()
