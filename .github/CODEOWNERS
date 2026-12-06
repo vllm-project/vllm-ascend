@@ -45,6 +45,7 @@
 /.github/agent-review/L2/doc-quality/ @liqian79
 /.github/agent-review/L2/release-note/ @wangxiyuan
 /.github/agent-review/L2/speculative-decoding/ @drslark @slippersss
+/.github/agent-review/L2/triton/ @ShyRa1n
 
 # Dockerfiles
 /Dockerfile* @zhangxinyuehfad @czydyy @winson-00178005 @LQDLove
@@ -165,7 +166,7 @@
 /vllm_ascend/config_utils.py @wxsIcey @Tflowers-0129 @Ronald1995 @zhenwenqi2024 @pisceskkk @zzzzwwjj @linfeng-yuan
 /vllm_ascend/cpu_binding.py @zouyida2052
 /vllm_ascend/envs.py @ningjingbengxiaohai @zzzzwwjj
-/vllm_ascend/logger.py @wangxiyuan
+/vllm_ascend/logger.py @wangxiyuan @wenjinhust
 /vllm_ascend/meta_registration.py @ZT-AIA
 /vllm_ascend/platform.py @wxsIcey @Tflowers-0129 @Ronald1995 @zhenwenqi2024 @pisceskkk @zzzzwwjj @linfeng-yuan
 # /vllm_ascend/profiling_config.py
@@ -260,7 +261,7 @@
 /tests/ut/ops/test_kimi_kda_recoverssm.py @drslark @chenxi-hh
 
 # observability
-# /vllm_ascend/observability
+/vllm_ascend/observability @wenjinhust
 
 # profiler
 # /vllm_ascend/profiler
