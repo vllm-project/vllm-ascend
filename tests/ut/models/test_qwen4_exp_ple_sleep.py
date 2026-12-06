@@ -8,10 +8,12 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from vllm.model_executor.layers.linear import MergedColumnParallelLinear
 from vllm.models.qwen4_exp.amd.model_state import Qwen4ExpModelState
 
 from vllm_ascend.models.qwen4_exp.hc_fused import AscendTextGatedResidual
 from vllm_ascend.models.qwen4_exp.model_state import AscendQwen4ExpModelState
+from vllm_ascend.utils import vllm_version_is
 
 
 def test_ple_offsets_buffer_registration():
@@ -41,8 +43,24 @@ def test_ple_offsets_buffer_registration():
     assert not list(disabled_model.buffers())
 
 
+def _make_textgr_down_projection(use_combine):
+    if not use_combine:
+        return torch.nn.Linear(16, 4, bias=False, dtype=torch.bfloat16)
+    release = vllm_version_is("0.34.0")
+    return MergedColumnParallelLinear(
+        16,
+        [4, 2, 10] if release else [4, 2],
+        bias=False,
+        params_dtype=torch.bfloat16,
+        disable_tp=True,
+        **({} if release else {"padding_size": 10}),
+    )
+
+
 @pytest.mark.parametrize("use_combine", [True, False])
 def test_textgr_refills_derived_gamma_in_place_and_reads_live_params(monkeypatch, use_combine):
+    monkeypatch.setattr("vllm.model_executor.parameter.get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr("vllm.model_executor.parameter.get_tensor_model_parallel_world_size", lambda: 1)
     seen: dict[str, Any] = {}
 
     def fake_op(hidden, w_down, w_up, *, w_gate, gamma, **_kwargs):
@@ -57,13 +75,14 @@ def test_textgr_refills_derived_gamma_in_place_and_reads_live_params(monkeypatch
         monkeypatch.setitem(sys.modules, mod.__name__, mod)
     monkeypatch.setattr(torch.ops, "cann_ops_transformer", SimpleNamespace(text_gated_residual=fake_op), raising=False)
 
-    down = torch.nn.Linear(16, 16 if use_combine else 4, bias=False, dtype=torch.bfloat16)
+    down = _make_textgr_down_projection(use_combine)
     up = torch.nn.Linear(4, 16, bias=False, dtype=torch.bfloat16)
 
     def fake_init(self, *_args, **_kwargs):
         torch.nn.Module.__init__(self)
         self.config = SimpleNamespace(hc_per_branch_norm=True, hc_lowrank=4, rms_norm_eps=1e-6)
         self.hc_count, self.hc_lowrank, self.hidden_size, self.use_combine = 2, 4, 8, use_combine
+        self.pad_size = 10 if use_combine else 0
         self.hc_norm = torch.nn.RMSNorm(16, dtype=torch.bfloat16)
         setattr(self, "input_mix_weight_down_block_inject" if use_combine else "input_mix_weight_down", down)
         self.input_mix_weight_up = up
@@ -72,6 +91,16 @@ def test_textgr_refills_derived_gamma_in_place_and_reads_live_params(monkeypatch
         module = AscendTextGatedResidual()
 
     assert down.skip_weight_nz_conversion and up.skip_weight_nz_conversion
+    if use_combine:
+        checkpoint = torch.ones_like(down.weight[:6])
+        assert down.weight.weight_loader_numel == checkpoint.numel()
+        torch.testing.assert_close(down.weight[6:], torch.zeros_like(down.weight[6:]))
+        with torch.no_grad():
+            down.weight[6:].fill_(1)
+            down.weight.weight_loader(down.weight, checkpoint, (0, 1))
+        torch.testing.assert_close(down.weight[:6], checkpoint)
+        torch.testing.assert_close(down.weight[6:], torch.zeros_like(down.weight[6:]))
+        assert down.pop_missing_shards() == []
     module.prepare_textgr_weights()
     gamma = module._textgr_gamma
     assert gamma is not None and gamma.dtype == torch.float32
@@ -95,14 +124,17 @@ def test_textgr_refills_derived_gamma_in_place_and_reads_live_params(monkeypatch
         assert seen["w_gate"] is None and injection is None
 
 
-def test_textgr_disabled_preserves_nz_conversion():
-    down = torch.nn.Linear(16, 16, bias=False, dtype=torch.bfloat16)
+def test_textgr_disabled_preserves_nz_conversion(monkeypatch):
+    monkeypatch.setattr("vllm.model_executor.parameter.get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr("vllm.model_executor.parameter.get_tensor_model_parallel_world_size", lambda: 1)
+    down = _make_textgr_down_projection(use_combine=True)
     up = torch.nn.Linear(4, 16, bias=False, dtype=torch.bfloat16)
 
     def fake_init(self, *_args, **_kwargs):
         torch.nn.Module.__init__(self)
         self.config = SimpleNamespace(hc_per_branch_norm=False, hc_lowrank=4, rms_norm_eps=1e-6)
         self.use_combine = True
+        self.pad_size = 10
         self.input_mix_weight_down_block_inject = down
         self.input_mix_weight_up = up
 

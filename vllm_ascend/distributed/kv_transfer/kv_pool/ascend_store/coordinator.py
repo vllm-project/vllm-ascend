@@ -330,6 +330,14 @@ class AscendStoreCoordinator:
                 if vllm_version_is("0.34.0")
                 else group.manager_cls
             )
+            group_retention_interval = retention_interval
+            if (
+                not vllm_version_is("0.34.0")
+                and group_id in self.mamba_group_ids
+                and retention_interval not in (0, None)
+            ):
+                # Upstream main rejects non-zero retention for Mamba groups.
+                group_retention_interval = None
             mask = _reachable_block_mask(
                 manager_cls,
                 start_block=0,
@@ -337,7 +345,7 @@ class AscendStoreCoordinator:
                 alignment_tokens=self.lcm_block_size,
                 **self._manager_layout_args(group_id, spec),
                 **({"use_eagle": group_id in self.eagle_reachable_group_ids} if vllm_version_is("0.34.0") else {}),
-                retention_interval=retention_interval,
+                retention_interval=group_retention_interval,
                 num_prompt_tokens=num_prompt_tokens,
                 reachable_boundaries=reachable_boundaries,
             )
