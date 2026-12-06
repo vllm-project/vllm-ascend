@@ -272,12 +272,18 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
         )
 
     @property
+    def state_content_size_bytes(self) -> int:
+        # The V2 layout planner derives layer strides from stored row bytes.
+        # Include embedded scale bytes so multi-layer indexer descriptors do not
+        # overlap adjacent layers' scale regions when grouped by UniformType.
+        state_content_bytes = getattr(self, "state_content_bytes", None)
+        if state_content_bytes is not None:
+            return state_content_bytes
+        return self.head_size * get_dtype_size(self.dtype) + self.scale_dim * get_dtype_size(self.scale_dtype)
+
+    @property
     def real_page_size_bytes(self) -> int:
-        return (
-            self.num_states
-            * self.num_kv_heads
-            * (self.head_size * get_dtype_size(self.dtype) + self.scale_dim * get_dtype_size(self.scale_dtype))
-        )
+        return self.num_states * self.num_kv_heads * self.state_content_size_bytes
 
     @property
     def unpadded_page_size_bytes(self) -> int:
