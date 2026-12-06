@@ -2,6 +2,7 @@
 # Extracted with vllm-project/recipes@b08ad73889f9e33319d8ac9c887dec6a0975c55d.
 variants:
   ascend_w8a8:
+    hub: modelscope
     model_id: Eco-Tech/DeepSeek-V4-Flash-w8a8-mtp
     label: W8A8 (Ascend A3)
     precision: int8
@@ -51,7 +52,6 @@ variants:
       TASK_QUEUE_ENABLE: '1'
       LD_PRELOAD: /usr/lib/aarch64-linux-gnu/libjemalloc.so.2:$LD_PRELOAD
       ASCEND_RT_VISIBLE_DEVICES: 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
-      VLLM_USE_MODELSCOPE: 'True'
       VLLM_PREFIX_CACHE_RETENTION_INTERVAL: '4096'
     hardware_overrides:
       ascend_910c:
@@ -62,6 +62,7 @@ variants:
         extra_env:
           ASCEND_RT_VISIBLE_DEVICES: 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
   ascend_w8a8_0731:
+    hub: modelscope
     model_id: Eco-Tech/DeepSeek-V4-Flash-0731-w8a8
     label: W8A8 0731 (Ascend A2)
     precision: int8
@@ -117,7 +118,6 @@ variants:
       PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
       OMP_NUM_THREADS: '10'
       TASK_QUEUE_ENABLE: '1'
-      VLLM_USE_MODELSCOPE: 'True'
     hardware_overrides:
       ascend_910b:
         docker_image: quay.io/ascend/vllm-ascend:v0.32.0rc1

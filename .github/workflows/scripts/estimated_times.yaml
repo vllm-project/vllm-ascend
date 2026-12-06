@@ -40,6 +40,7 @@ estimated_times:
   tests/e2e/pull_request/one_card/_310p/test_vl_model_310p.py: 340
   tests/e2e/pull_request/one_card/aclgraph/test_device_metadata.py: 100
   tests/e2e/pull_request/one_card/aclgraph/test_qli_metadata_a5.py: 50
+  tests/e2e/pull_request/one_card/compile/test_aot_cache_restart.py: 600
   tests/e2e/pull_request/one_card/compile/test_graphex_norm_quant_fusion.py: 140
   tests/e2e/pull_request/one_card/compile/test_graphex_qknorm_rope_fusion.py: 160
   tests/e2e/pull_request/one_card/compile/test_graphex_qkvnorm_rope_fusion.py: 160
@@ -214,7 +215,6 @@ estimated_times:
   tests/e2e/pull_request/two_card/ops/test_dequant_swiglu_quant.py: 30
   tests/e2e/pull_request/two_card/ops/test_inplace_partial_rotary_mul.py: 40
   tests/e2e/pull_request/two_card/ops/test_moe_gating_top_k_hash.py: 30
-  tests/e2e/pull_request/two_card/ops/test_pcp_quantized_routing.py: 50
   tests/e2e/pull_request/two_card/ops/triton/test_bad_words.py: 30
   tests/e2e/pull_request/two_card/ops/triton/test_batch_memcpy.py: 30
   tests/e2e/pull_request/two_card/ops/triton/test_bincount.py: 60

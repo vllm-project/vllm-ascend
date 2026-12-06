@@ -251,17 +251,20 @@ def _rope_forward_oot_impl_fake(
     query: torch.Tensor,
     key: torch.Tensor,
     cos_sin_cache: torch.Tensor,
-    head_dim: int,
+    head_size: int,
     rotary_dim: int,
     is_neox_style: bool = True,
     offsets: torch.Tensor | None = None,
     out_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    if offsets is not None:
+        raise NotImplementedError("Batched rotary embedding is currently not supported on NPU.")
     if out_dtype is not None and out_dtype != torch.float8_e4m3fn:
         raise NotImplementedError(f"Unsupported RoPE output dtype: {out_dtype}")
-    if out_dtype is not None:
-        return torch.empty_like(query, dtype=out_dtype), torch.empty_like(key, dtype=out_dtype)
-    return query, key
+    return (
+        torch.empty_like(query, dtype=out_dtype, memory_format=torch.contiguous_format),
+        torch.empty_like(key, dtype=out_dtype, memory_format=torch.contiguous_format),
+    )
 
 
 def _muls_add_impl_fake(
