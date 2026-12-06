@@ -5,6 +5,7 @@
 
 import contextlib
 import math
+import os
 import socket
 import threading
 import time
@@ -44,12 +45,44 @@ TRANSFER_ENGINE_FINALIZE_RETRY_INTERVAL_SEC = 1.0
 TENSOR_LAYOUT_ERROR_EXCERPT_CHARS = 256
 MAX_TRANSFER_ENGINE_RPC_PORT = 65535
 TRANSFER_ENGINE_PORT_ATTEMPTS = 3
+YR_TE_RPC_PORT_MIN_ENV = "YR_TE_RPC_PORT_MIN"
+YR_TE_RPC_PORT_MAX_ENV = "YR_TE_RPC_PORT_MAX"
+
+
+def _configured_transfer_port_range() -> tuple[int, int] | None:
+    """Return the configured YuanRong RPC port range, or None when unset or invalid."""
+    raw_min = os.environ.get(YR_TE_RPC_PORT_MIN_ENV)
+    raw_max = os.environ.get(YR_TE_RPC_PORT_MAX_ENV)
+    if raw_min is None or raw_max is None:
+        return None
+    try:
+        port_min = int(raw_min)
+        port_max = int(raw_max)
+    except ValueError:
+        return None
+    if not (0 < port_min <= port_max <= MAX_TRANSFER_ENGINE_RPC_PORT):
+        return None
+    return port_min, port_max
 
 
 def _reserve_local_transfer_port(host: str) -> int:
     """Return a TCP port this process just released for the transfer engine to bind."""
     family = socket.AF_INET6 if ":" in host else socket.AF_INET
     wildcard = "::" if family == socket.AF_INET6 else ""
+    port_range = _configured_transfer_port_range()
+    if port_range is not None:
+        for port in range(port_range[0], port_range[1] + 1):
+            with socket.socket(family, socket.SOCK_STREAM) as sock:
+                try:
+                    sock.bind((wildcard, port))
+                except OSError:
+                    continue
+                return port
+        logger.warning(
+            "Configured YuanRong RPC port range %d-%d is fully occupied; falling back to an OS-assigned port.",
+            port_range[0],
+            port_range[1],
+        )
     with socket.socket(family, socket.SOCK_STREAM) as sock:
         sock.bind((wildcard, 0))
         return int(sock.getsockname()[1])
@@ -256,7 +289,9 @@ class RForkTransferBackend:
             # YuanRong's YR_TE_RPC_PORT_MIN/MAX range); the real port is read back below.
             # Packaged SDK builds reject that endpoint ("targetHostname port should be
             # positive") and two engines in one process can collide on a per-device port,
-            # so every retry hands the engine a port this process just released.
+            # so every retry hands the engine a port this process just released. When a
+            # valid YR_TE_RPC_PORT_MIN/MAX range is configured, the retry port is taken
+            # from that range so peers restricted to it can still reach the engine.
             endpoint = join_host_port(host, 0 if attempt == 0 else _reserve_local_transfer_port(host))
             result = engine.initialize(endpoint, "ascend", device_name)
             if result.is_error():

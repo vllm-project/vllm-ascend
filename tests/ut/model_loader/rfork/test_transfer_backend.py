@@ -288,6 +288,25 @@ def test_reserve_local_transfer_port_uses_ipv6_for_ipv6_hosts():
         sock.bind(("::1", port))
 
 
+def test_reserve_local_transfer_port_prefers_configured_range(monkeypatch):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("", 0))
+        free_port = sock.getsockname()[1]
+    monkeypatch.setenv("YR_TE_RPC_PORT_MIN", str(free_port))
+    monkeypatch.setenv("YR_TE_RPC_PORT_MAX", str(free_port))
+
+    assert transfer_backend._reserve_local_transfer_port("10.0.0.1") == free_port
+
+
+def test_reserve_local_transfer_port_ignores_invalid_configured_range(monkeypatch):
+    monkeypatch.setenv("YR_TE_RPC_PORT_MIN", "0")
+    monkeypatch.setenv("YR_TE_RPC_PORT_MAX", str(transfer_backend.MAX_TRANSFER_ENGINE_RPC_PORT + 1))
+
+    port = transfer_backend._reserve_local_transfer_port("10.0.0.1")
+
+    assert 0 < port <= transfer_backend.MAX_TRANSFER_ENGINE_RPC_PORT
+
+
 def test_iter_transfer_chunks_splits_single_large_tensor():
     chunk_limit = transfer_backend.MAX_TRANSFER_CHUNK_BYTES
     chunks = list(
