@@ -1512,11 +1512,18 @@ class TestYuanrongBackendMethods(unittest.TestCase):
         self.assertEqual(result, [1, 0])
         b.store.batch_is_exist.assert_called_once_with(["k1", "k2"])
 
-    def test_exists_exception(self):
+    def test_exists_exception_propagates_without_logging_keys(self):
         b = self._make_backend()
-        b.store.batch_is_exist.side_effect = Exception("fail")
-        result = b.exists(["k1"])
-        self.assertEqual(result, [0])
+        secret = "sensitive-lookup-key"
+        b.store.batch_is_exist.side_effect = Exception(f"backend failed for {secret}")
+
+        with (
+            self.assertLogs("vllm", level="DEBUG") as logs,
+            self.assertRaisesRegex(Exception, "backend failed"),
+        ):
+            b.exists([secret])
+
+        self.assertNotIn(secret, "\n".join(logs.output))
 
     def test_get(self):
         b = self._make_backend()

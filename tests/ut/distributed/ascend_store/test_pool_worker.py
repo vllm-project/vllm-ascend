@@ -2862,11 +2862,64 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
         result = worker.lookup_scheduler(32, ["h0", "h1"], use_layerwise=False)
         self.assertEqual(result, StoreLookupResult(16))
 
-    def test_lookup_scheduler_exception(self):
+    def test_lookup_scheduler_exception_propagates_without_logging_keys(self):
         worker = self._make_worker()
-        worker.m_store.exists.side_effect = Exception("fail")
-        result = worker.lookup_scheduler(32, ["h0", "h1"], use_layerwise=False)
-        self.assertEqual(result, StoreLookupResult(0))
+        secret = "sensitive-lookup-key"
+        worker.m_store.exists.side_effect = Exception(f"backend failed for {secret}")
+
+        with (
+            self.assertLogs("vllm", level="DEBUG") as logs,
+            self.assertRaisesRegex(Exception, "backend failed"),
+        ):
+            worker.lookup_scheduler(32, ["h0", "h1"], use_layerwise=False)
+
+        self.assertNotIn(secret, "\n".join(logs.output))
+
+    def test_lookup_scheduler_debug_log_omits_key_material(self):
+        worker = self._make_worker()
+        secret = "sensitive-lookup-key"
+        worker.m_store.exists.return_value = [1]
+
+        with (
+            patch.object(worker, "_build_lookup_keys", return_value=([secret], [0], [16])),
+            patch.object(worker, "_expand_lookup_keys_by_rank", return_value=[secret]),
+            self.assertLogs("vllm", level="DEBUG") as logs,
+        ):
+            result = worker.lookup_scheduler(16, ["h0"], use_layerwise=False)
+
+        self.assertEqual(result, StoreLookupResult(16))
+        self.assertNotIn(secret, "\n".join(logs.output))
+
+    def test_lookup_coordinator_debug_log_omits_key_material(self):
+        worker = self._make_worker()
+        secret = "sensitive-lookup-key"
+
+        def find_reachable_hit_tokens(hashes, token_len, query_group_hits, **kwargs):
+            query_group_hits(0, hashes, None)
+            return 16
+
+        worker.cache_coordinator = SimpleNamespace(
+            enable_partial_hash_hits=False,
+            group_effective_block_sizes={0: 16},
+            cacheable_group_ids=[0],
+            find_reachable_hit_tokens=find_reachable_hit_tokens,
+        )
+        worker.num_kv_cache_groups = 1
+        worker._expand_lookup_key_variants = MagicMock(return_value=[secret])
+        worker._iter_present_lookup_candidates = MagicMock(return_value=[0])
+
+        with (
+            patch.object(
+                worker.token_database,
+                "process_token_key_strings",
+                return_value=[(0, 16, secret, "hash")],
+            ),
+            self.assertLogs("vllm", level="DEBUG") as logs,
+        ):
+            result = worker._lookup_with_coordinator(16, ["h0"], [0], include_all_ranks=True)
+
+        self.assertEqual(result, StoreLookupResult(16))
+        self.assertNotIn(secret, "\n".join(logs.output))
 
     def test_lookup_all_cached(self):
         worker = self._make_worker()
@@ -2880,11 +2933,16 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
         result = worker.lookup(32, ["h0", "h1"], use_layerwise=False)
         self.assertEqual(result, 16)
 
-    def test_lookup_exception(self):
+    def test_lookup_exception_returns_zero_without_logging_keys(self):
         worker = self._make_worker()
-        worker.m_store.exists.side_effect = Exception("fail")
-        result = worker.lookup(32, ["h0", "h1"], use_layerwise=False)
+        secret = "sensitive-lookup-key"
+        worker.m_store.exists.side_effect = Exception(f"backend failed for {secret}")
+
+        with self.assertLogs("vllm", level="DEBUG") as logs:
+            result = worker.lookup(32, ["h0", "h1"], use_layerwise=False)
+
         self.assertEqual(result, 0)
+        self.assertNotIn(secret, "\n".join(logs.output))
 
     def test_lookup_layerwise(self):
         worker = self._make_worker(use_layerwise=True)

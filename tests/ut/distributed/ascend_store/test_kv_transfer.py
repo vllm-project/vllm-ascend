@@ -206,9 +206,15 @@ class TestKVTransferThread(unittest.TestCase):
                 t, _ = self._make_thread(exists_result)
                 self.assertEqual(t.lookup(["k1", "k2", "k3"]), expected)
 
+    def test_lookup_exception_returns_false_without_logging_keys(self):
         t, store = self._make_thread()
-        store.exists = MagicMock(side_effect=Exception("conn fail"))
-        self.assertEqual(t.lookup(["k1"]), [False])
+        secret = "sensitive-lookup-key"
+        store.exists = MagicMock(side_effect=Exception(f"backend failed for {secret}"))
+
+        with self.assertLogs("vllm", level="DEBUG") as logs:
+            self.assertEqual(t.lookup([secret]), [False])
+
+        self.assertNotIn(secret, "\n".join(logs.output))
 
     def test_get_missing_indices_skips_lookup_when_not_required(self):
         t, store = self._make_thread([1, 1])

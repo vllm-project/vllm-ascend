@@ -310,9 +310,8 @@ class KVTransferThread(threading.Thread):
             return exists_list
         except Exception as e:
             logger.error(
-                "Remote connection failed in lookup. type=%s, error=%s. Check network and remote store.",
+                "Remote connection failed in lookup. type=%s. Check network and remote store.",
                 type(e).__name__,
-                e,
             )
             return [False] * len(keys)
 
