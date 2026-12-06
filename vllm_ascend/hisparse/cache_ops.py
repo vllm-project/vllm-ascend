@@ -125,12 +125,14 @@ class HiSparseNPUOps:
         attention_capacity: int = 0,
         attention_block_stride: int | None = None,
         attention_lengths: tuple[torch.Tensor, torch.Tensor] | None = None,
+        prefer_sorted_invalidation: bool = False,
     ) -> None:
         self.host_mapping = host_mapping
         self.workspace = workspace
         self.attention_capacity = attention_capacity
         self.attention_block_stride = attention_block_stride
         self.attention_lengths = attention_lengths
+        self.prefer_sorted_invalidation = prefer_sorted_invalidation
 
     def hisparse_resolve_residency(
         self,
@@ -365,8 +367,8 @@ class HiSparseNPUOps:
             multibuffer=False,
         )
 
-    @staticmethod
     def hisparse_invalidate_written_slots(
+        self,
         group_table,
         request_state_indices,
         req_id_per_token,
@@ -413,7 +415,11 @@ class HiSparseNPUOps:
         direct_tiles = num_tokens * table_tiles
         search_probes = num_state_rows * table_tiles * search_steps
         sort_buffer_bytes = 3 * num_tokens * torch.int64.itemsize
-        if direct_tiles >= 2 * search_probes + _SORT_MIN_DIRECT_TILES and sort_buffer_bytes <= _SORT_BUFFER_LIMIT_BYTES:
+        # Flash INT8 prefill on A3 is limited by the direct launch grid.
+        # The same workspace cap applies to the analytical and A3 routes.
+        if sort_buffer_bytes <= _SORT_BUFFER_LIMIT_BYTES and (
+            direct_tiles >= 2 * search_probes + _SORT_MIN_DIRECT_TILES or self.prefer_sorted_invalidation
+        ):
             keys = torch.empty((num_tokens,), dtype=torch.int64, device=device)
             sorted_keys = torch.empty_like(keys)
             order = torch.empty_like(keys)

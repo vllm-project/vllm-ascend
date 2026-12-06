@@ -52,6 +52,7 @@ from vllm.v1.kv_cache_interface import (
     KVQuantMode,
     MambaSpec,
     MLAAttentionSpec,
+    SparseCacheRole,
     compute_layer_kv_cache_shape_bytes,
 )
 from vllm.v1.worker.gpu.attn_utils import get_shared_kv_cache_layers
@@ -67,8 +68,10 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.dsa_attn_kv_plan import get_dsa_attn_kv_plan
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
+from vllm_ascend.attention.gdn_attn_builder import AscendGDNHostMetadataBuilder
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
 from vllm_ascend.attention.utils import (
+    SFA_QSFA_TILE_SIZE,
     AscendCommonAttentionMetadata,
     requires_contiguous_pa_kv_cache,
     supports_strided_mla_cache,
@@ -98,6 +101,13 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     allocate_kv_cache_tensors_for_sparse_kv_offload,
     reshape_kv_cache_tensors_for_sparse_kv_offload,
 )
+from vllm_ascend.hisparse import (
+    HISPARSE_GROUPED_QUERY_LEN,
+    require_hybrid_hisparse_core,
+    supports_pooled_hisparse,
+    uses_pooled_hisparse,
+)
+from vllm_ascend.hisparse.layout import has_hybrid_sfa_hisparse_specs
 from vllm_ascend.models.glm5next.cache_views import view_compressed_indexer_cache, view_kpool_tail_cache
 from vllm_ascend.models.qwen4_exp.cache_config import (
     GDN,
@@ -209,6 +219,16 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
     configs: dict[str, Any] = {}
     attention_layer_names: list[str] = []
     mamba_specs: dict[str, MambaSpec] = {}
+    hisparse_enabled = vllm_config.attention_config.hisparse_config is not None
+    pooled_hisparse = uses_pooled_hisparse(vllm_config)
+    if pooled_hisparse:
+        require_hybrid_hisparse_core()
+        if not supports_pooled_hisparse(vllm_config):
+            raise ValueError(
+                "Pooled HiSparse requires A5 FP8 or GLM-5.3-Flash A3 INT8 NoPE with BF16 indexer KV, "
+                "pool size 4 and DP, PP, PCP and DCP set to 1."
+            )
+    packed_sources: dict[str, int] = {}
     layer_type = AttentionLayerBase
     attn_layers = get_layers_from_vllm_config(vllm_config, layer_type)
     for layer_name, attn_module in attn_layers.items():
@@ -259,13 +279,23 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
             mamba_specs[layer_name] = spec
             continue
 
-        if isinstance(attn_module, MLAAttention) and vllm_config.attention_config.hisparse_config is not None:
+        if (
+            isinstance(attn_module, MLAAttention)
+            and hisparse_enabled
+            and getattr(attn_module, "hisparse_cache", None) is not None
+        ):
             # Keep Core's row-packed source spec and actual index-group ownership.
             source_layout: dict[str, Any] = {}
             if getattr(attn_module.impl, "enable_sparse_sfa_c8", False):
-                from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
-
-                source_layout.update(head_size=C8_ROW_BYTES, dtype=attn_module.impl.c8_cache_dtype)
+                row_bytes = attn_module.impl.sfa_qsfa_packed_kv_head_dim
+                packed_sources[layer_name] = row_bytes
+                source_layout.update(head_size=row_bytes, dtype=attn_module.impl.c8_cache_dtype)
+                if pooled_hisparse:
+                    source_layout.update(state_content_bytes=row_bytes, block_stride_alignment=row_bytes)
+            if pooled_hisparse:
+                # Hot and Host pages contain exactly one packed latent row per
+                # token. KDA uses its own device group's native state bytes.
+                source_layout["page_size_padded"] = None
             kv_cache_spec[layer_name] = replace(
                 spec, is_index_group_leader=attn_module.hisparse_cache.runtime.is_group_leader, **source_layout
             )
@@ -292,67 +322,109 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
             attention_layer_names.append(layer_name)
             continue
 
-    # Recurrent layers with a dedicated planner preserve their native pages until placement.
-    if mamba_specs and not any(
-        getattr(attn_layers[name], "defer_hybrid_cache_alignment", False) is True for name in mamba_specs
+    # Pooled HiSparse and dedicated planners preserve native recurrent pages until placement.
+    if (
+        not pooled_hisparse
+        and mamba_specs
+        and not any(
+            getattr(attn_layers[name], "defer_hybrid_cache_alignment", False) is True for name in mamba_specs
+        )
     ):
         if any(isinstance(spec, AscendSFAIndexerCacheSpec) for spec in kv_cache_spec.values()):
-            # K3.1 recurrent padding is settled by NPUPlatform before the
-            # layers construct their specs. Keep indexer/draft pages native.
-            kv_cache_spec.update(mamba_specs)
-            return kv_cache_spec, configs
-        # QSA/CSA hybrid models (descriptor-native cache owners) need
-        # the descriptor-native cache alignment: every align_kv_cache_with_mamba
-        # attention layer (including the QSA main owners) pads its page up
-        # to the Mamba page, while Mamba keeps its own page size. The
-        # Qwen4 hybrid planner and the upstream page-size unification then
-        # receive the same geometry the Qwen4 cache planner requires.
-        descriptor_native_attn = {
-            name
-            for name, layer in attn_layers.items()
-            if isinstance(kv_cache_spec.get(name), AttentionSpec)
-            and getattr(layer.get_attn_backend(), "uses_descriptor_cache_view", False)
-        }
-        if descriptor_native_attn:
-            mamba_page_size = max(spec.page_size_bytes for spec in mamba_specs.values())
-            for layer_name in attention_layer_names:
-                spec = kv_cache_spec[layer_name]
-                if spec.page_size_bytes < mamba_page_size:
-                    kv_cache_spec[layer_name] = replace(spec, page_size_padded=mamba_page_size)
+            # NPUPlatform already pads the paired recurrent states. Keep the
+            # indexer and draft pages native, and let HiSparse resolve its pages.
+            if not hisparse_enabled:
+                kv_cache_spec.update(mamba_specs)
+                return kv_cache_spec, configs
         else:
-            _align_hybrid_attention_page_sizes(kv_cache_spec)
-            common_page_size = max(spec.page_size_bytes for spec in (*kv_cache_spec.values(), *mamba_specs.values()))
-            for layer_name in attention_layer_names:
-                spec = kv_cache_spec[layer_name]
-                page_size_padded = (
-                    common_page_size if spec.page_size_bytes < common_page_size else spec.page_size_padded
-                )
-                kv_cache_spec[layer_name] = replace(spec, page_size_padded=page_size_padded)
-            for layer_name, spec in mamba_specs.items():
-                if spec.page_size_bytes < common_page_size:
-                    mamba_specs[layer_name] = replace(spec, page_size_padded=common_page_size)
+            # QSA/CSA hybrid models (descriptor-native cache owners) need
+            # the descriptor-native cache alignment: every align_kv_cache_with_mamba
+            # attention layer (including the QSA main owners) pads its page up
+            # to the Mamba page, while Mamba keeps its own page size. The
+            # Qwen4 hybrid planner and the upstream page-size unification then
+            # receive the same geometry the Qwen4 cache planner requires.
+            descriptor_native_attn = {
+                name
+                for name, layer in attn_layers.items()
+                if isinstance(kv_cache_spec.get(name), AttentionSpec)
+                and getattr(layer.get_attn_backend(), "uses_descriptor_cache_view", False)
+            }
+            if descriptor_native_attn:
+                mamba_page_size = max(spec.page_size_bytes for spec in mamba_specs.values())
+                for layer_name in attention_layer_names:
+                    spec = kv_cache_spec[layer_name]
+                    if spec.page_size_bytes < mamba_page_size:
+                        kv_cache_spec[layer_name] = replace(spec, page_size_padded=mamba_page_size)
+            else:
+                _align_hybrid_attention_page_sizes(kv_cache_spec)
+                common_page_size = max(spec.page_size_bytes for spec in (*kv_cache_spec.values(), *mamba_specs.values()))
+                for layer_name in attention_layer_names:
+                    spec = kv_cache_spec[layer_name]
+                    page_size_padded = (
+                        common_page_size if spec.page_size_bytes < common_page_size else spec.page_size_padded
+                    )
+                    kv_cache_spec[layer_name] = replace(spec, page_size_padded=page_size_padded)
+                for layer_name, spec in mamba_specs.items():
+                    if spec.page_size_bytes < common_page_size:
+                        mamba_specs[layer_name] = replace(spec, page_size_padded=common_page_size)
     kv_cache_spec.update(mamba_specs)
 
-    if vllm_config.attention_config.hisparse_config is not None:
+    if hisparse_enabled:
         from vllm.v1.hisparse.binding import resolve_hisparse_specs
 
         from vllm_ascend.hisparse.binding import align_hisparse_indexer_specs
 
-        packed_row_bytes = None
-        if get_ascend_config().enable_sparse_sfa_c8:
-            from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
-
-            packed_row_bytes = C8_ROW_BYTES
+        native_hybrid = has_hybrid_sfa_hisparse_specs(kv_cache_spec.values())
+        if native_hybrid:
+            require_hybrid_hisparse_core()
+            if any(
+                isinstance(spec, MLAAttentionSpec)
+                and spec.cache_role is SparseCacheRole.SPARSE
+                and getattr(attn_layers[name], "hisparse_cache", None) is None
+                for name, spec in kv_cache_spec.items()
+            ):
+                raise ValueError("Hybrid SFA HiSparse requires a HiSparse handle on each sparse MLA cache owner.")
+            for name, row_bytes in packed_sources.items():
+                kv_cache_spec[name] = replace(
+                    kv_cache_spec[name],
+                    state_content_bytes=row_bytes,
+                    block_stride_alignment=SFA_QSFA_TILE_SIZE * row_bytes,
+                    page_size_padded=None,
+                )
         if vllm_version_is("0.34.0"):
-            kv_cache_spec = resolve_hisparse_specs(vllm_config, kv_cache_spec, attn_layers)
+            specs = resolve_hisparse_specs(vllm_config, kv_cache_spec, attn_layers)
         else:
             configs = resolve_hisparse_specs(
                 vllm_config,
                 {name: replace(configs[name], spec=spec) for name, spec in kv_cache_spec.items()},
                 attn_layers,
             )
-            kv_cache_spec = {name: config.spec for name, config in configs.items()}
-        kv_cache_spec = align_hisparse_indexer_specs(kv_cache_spec, packed_row_bytes=packed_row_bytes)
+            # Core also creates configs for the synthetic Resident and Hot
+            # layers. Preserve their ownership when adjusting physical strides.
+            specs = {name: config.spec for name, config in configs.items()}
+        if pooled_hisparse:
+            # Preserve a zero-copy paged view for the all-resident FP8 prefill.
+            for name in packed_sources:
+                source = specs[name]
+                specs[name] = replace(source, block_stride_alignment=source.page_size_bytes)
+            # Core may rebuild the Mamba specs after choosing its source page.
+            # Drop the ordinary Flash overlay padding after this rebuild.
+            for name in mamba_specs:
+                specs[name] = replace(specs[name], page_size_padded=None)
+        elif native_hybrid and (paired_padding := vllm_config.cache_config.mamba_page_size_padded) is not None:
+            # Retain Core's fitted token geometry and remove paired-layout padding.
+            for name in mamba_specs:
+                state_spec = specs[name]
+                if state_spec.page_size_padded == paired_padding:
+                    specs[name] = replace(state_spec, page_size_padded=None)
+        # Native Hot inherits each source's pitch. Retain the existing
+        # Resident alignment on the non-hybrid C8 path.
+        packed_row_bytes = None
+        if not pooled_hisparse and not native_hybrid and get_ascend_config().enable_sparse_sfa_c8:
+            from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
+
+            packed_row_bytes = C8_ROW_BYTES
+        kv_cache_spec = align_hisparse_indexer_specs(specs, packed_row_bytes=packed_row_bytes)
     return kv_cache_spec, configs
 
 
@@ -529,6 +601,16 @@ def build_attn_metadata(
                 dsa_builder.tq_group_block_sizes = block_sizes
             plan = get_dsa_attn_kv_plan(dsa_builder.vllm_config, dsa_builder.compressor_ratio)
             formatted_slot_mappings = plan.format_dsa_slot_mapping(slot_mappings[:, :num_input_tokens], block_sizes)
+    can_group_spec_gdn = (
+        not for_cudagraph_capture
+        and full_graph_mode
+        and pcp_context is None
+        and 0 < num_actual_reqs == num_reqs
+        and num_actual_tokens == num_input_tokens
+        and max_query_len == HISPARSE_GROUPED_QUERY_LEN
+        and num_actual_tokens == num_reqs * max_query_len
+    )
+    grouped_spec_gdn = None
     for i, kv_cache_spec in enumerate(kv_cache_groups):
         # Resident/hot storage groups have no Attention metadata consumer.
         if not attn_groups[i]:
@@ -674,17 +756,51 @@ def build_attn_metadata(
                 else:
                     if isinstance(attn_metadata_builder, GDNAttentionMetadataBuilder):
                         attn_metadata_extra_kwargs["num_actual_reqs"] = num_actual_reqs
-                    metadata = attn_group.build_metadata(
-                        common_prefix_len=0,
-                        common_attn_metadata=variant_common,
-                        **attn_metadata_extra_kwargs,
-                    )
+                    metadata = None
+                    if can_group_spec_gdn and isinstance(attn_metadata_builder, AscendGDNHostMetadataBuilder):
+                        accepted = attn_metadata_extra_kwargs.get("num_accepted_tokens")
+                        if grouped_spec_gdn is None:
+                            from vllm_ascend.attention.sfa_hisparse import supports_hisparse_resident_decode_graph
+
+                            drafts = attn_metadata_extra_kwargs.get("num_decode_draft_tokens_cpu")
+                            prefill = variant_common.is_prefilling
+                            can_group_spec_gdn = (
+                                accepted is not None
+                                and attn_metadata_builder.num_spec + 1 == max_query_len
+                                and not getattr(
+                                    attn_metadata_builder.speculative_config, "enable_adaptive_verification", False
+                                )
+                                and supports_hisparse_resident_decode_graph(attn_metadata_builder.vllm_config)
+                                and drafts is not None
+                                and drafts.device.type == "cpu"
+                                and drafts.shape == (num_reqs,)
+                                and bool((drafts == max_query_len - 1).all())
+                                and prefill is not None
+                                and prefill.device.type == "cpu"
+                                and not bool(prefill.any())
+                                and query_start_loc_cpu.device.type == "cpu"
+                                and bool((query_start_loc_cpu[: num_reqs + 1].diff() == max_query_len).all())
+                            )
+                            if can_group_spec_gdn:
+                                grouped_spec_gdn = attn_metadata_builder.begin_grouped_spec_gdn()
+                        if grouped_spec_gdn is not None and accepted is not None:
+                            metadata = attn_metadata_builder.build_grouped_spec_gdn(
+                                attn_group._with_kernel_block_table(variant_common), accepted, grouped_spec_gdn
+                            )
+                    if metadata is None:
+                        metadata = attn_group.build_metadata(
+                            common_prefix_len=0,
+                            common_attn_metadata=variant_common,
+                            **attn_metadata_extra_kwargs,
+                        )
                 if is_dsa_builder:
                     # Preserve sharing even if a builder replaces one of the
                     # dictionaries while constructing its metadata.
                     common_ratio_to_sas_metadata = attn_metadata_builder.common_ratio_to_sas_metadata  # type: ignore[assignment]
                 for layer_name in variant_names:
                     attn_metadata[layer_name] = metadata
+    if grouped_spec_gdn is not None:
+        grouped_spec_gdn.launch(clear_conv_tokens=num_actual_tokens)
     if step_metadata_builders:
         rows = min(num_actual_tokens, int(query_start_loc_cpu[num_actual_reqs]))
         prepared_metadata_ids: set[int] = set()

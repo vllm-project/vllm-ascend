@@ -140,6 +140,9 @@ class AscendHiSparseBackend(HiSparseBackend):
         del tensor._hisparse_registration
 
     def create_cache_ops(self, runtime: HiSparseRuntime) -> Any:
+        from vllm.config import get_current_vllm_config_or_none
+
+        from vllm_ascend.hisparse import supports_pooled_hisparse
         from vllm_ascend.hisparse.cache_ops import HiSparseNPUOps
 
         group = runtime.index_group
@@ -178,12 +181,16 @@ class AscendHiSparseBackend(HiSparseBackend):
             attention_lengths = prepared[1] if prepared is not None else _allocate_attention_lengths(runtime)
             assert attention_lengths is not None
             attention_lengths[1].fill_(attention_view.shape[0])
+        config = get_current_vllm_config_or_none()
         ops = HiSparseNPUOps(
             mapping,
             workspace,
             attention_capacity=attention_capacity,
             attention_block_stride=attention_block_stride,
             attention_lengths=attention_lengths,
+            prefer_sorted_invalidation=(
+                runtime.kv_dtype == torch.int8 and config is not None and supports_pooled_hisparse(config)
+            ),
         )
         if prepared is not None:
             del runtime._ascend_profiled_cache_ops
