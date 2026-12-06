@@ -4,7 +4,7 @@
 """Device-length CANN FlashAttn for A5 V2 drafts."""
 
 from dataclasses import dataclass, replace
-from typing import Any, cast
+from typing import cast
 
 import torch
 import torch.nn.functional as F
@@ -18,7 +18,6 @@ from vllm_ascend.attention.attention_v1 import (
     AscendAttentionMetadataBuilder,
     AscendMetadata,
 )
-from vllm_ascend.attention.utils import KVCacheRuntimeShapes
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 
 
@@ -144,22 +143,6 @@ class AscendFlashAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
 
 
 class AscendFlashAttentionBackend(AscendAttentionBackend):
-    @classmethod
-    def get_runtime_shapes(
-        cls,
-        spec: AttentionSpec,
-        num_blocks: int,
-        layout: Any,
-        kernel_block_size: int | None = None,
-    ) -> KVCacheRuntimeShapes:
-        """Describe FlashAttn K/V components using AscendAttentionBackend's dense layout."""
-        return AscendAttentionBackend.get_runtime_shapes(
-            spec,
-            num_blocks,
-            layout,
-            kernel_block_size=kernel_block_size,
-        )
-
     @staticmethod
     def get_supported_head_sizes():
         # Logical 192-wide heads use zero padding to the native 256-wide kernel.
