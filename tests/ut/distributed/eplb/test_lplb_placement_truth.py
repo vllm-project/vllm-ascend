@@ -22,6 +22,9 @@
 - 视图折叠是已知且被绕开的（_lplb_placement_views 返回真值旁路）
 - relief 臂 update_layer_tables 缺真值当场抛错（fail-fast，禁静默腐坏）
 - K>max_dup 组剪枝（替代降级静态）：≤cap、rank 去重、确定性、跨层轮转
+- _relief_group_lists 组合契约（12-07 W1 崩溃回归）：剪枝返回 (phys, ranks)
+  顺序正确喂给 build_relief_plan_multi——曾被按 (ranks, phys) 解包，物理 id
+  灌进 rank_lists，首个 K>cap 刷新即 'replica rank outside the EP group'
 """
 
 import os
@@ -265,6 +268,65 @@ class TestPlannerReliefContract(unittest.TestCase):
         )
         self.assertEqual(int(tbl[7, 0]), 4)  # K 行
         self.assertTrue(bool((tbl[:4, 0] >= 0).all()))
+
+    @unittest.skipUnless(HAS_LPLB_NPU, "需要 lplb_npu 扩展（PYTHONPATH 指向 lplb-native）")
+    def test_relief_group_lists_composition(self):
+        """W1 首刷新崩溃回归（12-07）：真值表 → _relief_group_lists → 内核 builder。
+
+        12-07 事故：_prune_replicas 契约是返回 (phys, ranks)，两个调用点都按
+        (ranks, phys) 解包 → K>cap 组的物理 id（≥8，如 16/34/52…）灌进
+        rank_lists → build_relief_plan_multi 在首个 hixl 刷新（K=9）抛
+        'replica rank outside the EP group'；若选中 phy 恰好全 <8 则不炸但
+        静默产错表。该接线原先藏在 _prepare_native_route 的 NPU 早退门后，
+        CPU 不可触达——本用例钉死抽出的纯 host 侧组合契约。
+        """
+        planner = self._planner()
+        planner.update_layer_tables(
+            0, self.gem, self.log2phy.clone(),
+            l2p_full=self.l2p, slots_per_rank=SLOTS,
+        )
+        t = planner.tables[0]
+        self.assertEqual(t.max_k, 9)
+
+        def check(hist):
+            planner._last_hist.clear()
+            if hist is not None:
+                planner._last_hist[0] = hist
+            rank_lists, phy_lists, entries, moves = planner._relief_group_lists(t, 0)
+            self.assertEqual(len(rank_lists), N)
+            for e, (ranks, phys) in enumerate(zip(rank_lists, phy_lists)):
+                lo, hi = int(t.replica_start[e]), int(t.replica_start[e + 1])
+                # 回归断言：交换解包时 K>4 组的 ranks 混入物理 id（≥G）
+                self.assertTrue(all(0 <= r < G for r in ranks), (e, ranks))
+                # 静默腐坏变体：phy 全 <G 时不炸，但 stride 解码必然错位
+                for phy, rank in zip(phys, ranks):
+                    self.assertEqual(phy // SLOTS, rank, (e, phys, ranks))
+                self.assertEqual(len(ranks), len(phys))
+                self.assertEqual(len(set(ranks)), len(ranks))  # rank 去重
+                self.assertLessEqual(len(ranks), 4)
+                self.assertGreaterEqual(len(ranks), 1)
+                if hi - lo <= 4:  # 未超帽组原样透传 CSR
+                    self.assertEqual(ranks, t.replica_rank[lo:hi].tolist())
+                    self.assertEqual(phys, t.replica_phy[lo:hi].tolist())
+                else:  # 超帽组：选出的 (rank, phy) 必须是原组真实成员
+                    members = set(zip(
+                        t.replica_rank[lo:hi].tolist(),
+                        t.replica_phy[lo:hi].tolist()))
+                    self.assertTrue(set(zip(ranks, phys)) <= members, (e, ranks, phys))
+            plan, tbl, n_weights = build_relief_plan_multi(rank_lists, phy_lists, G, 4)
+            self.assertEqual(
+                tbl[7].tolist(), [len(r) for r in rank_lists],
+            )  # 内核表 K 行与列表一致且 ≤ cap
+            return entries, moves
+
+        # hist=on（负载感知路径）：两个 K=9 组都走信号选择
+        planner.pruned_load_aware = 0
+        entries, moves = check(torch.arange(1, N + 1, dtype=torch.float32))
+        self.assertEqual(planner.pruned_load_aware, 2)
+        self.assertEqual(entries, (N - 2) + 2 * 4)  # 126 个 K=1 + 2 个剪到 4
+        self.assertEqual(moves, 2 * (4 * 3 // 2))
+        # hist=None（轮转兜底路径，如 boot 首建）：同样必须干净
+        check(None)
 
 
 if __name__ == "__main__":

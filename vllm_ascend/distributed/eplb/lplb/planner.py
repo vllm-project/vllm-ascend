@@ -515,6 +515,71 @@ class LplbPlanner:
         self.pruned_replica_groups += 1
         return [by_rank[r] for r in sel], sel
 
+    def _relief_group_lists(
+        self, tables, layer_id: int,
+    ) -> tuple[list[list[int]], list[list[int]], int, int]:
+        """由放置表 CSR 构造 build_relief_plan_multi 的 (rank_lists, phy_lists)。
+
+        纯 host 侧管道（12-07 从 _prepare_native_route 抽出，W1 窗教训：
+        该接线在 NPU 早退门后不可单测，_prune_replicas 返回 (phys, ranks)
+        被按 (ranks, phys) 解包 → 物理 id 灌进 rank_lists → 首个 K>cap
+        refresh 即 'replica rank outside the EP group'）。负载感知剪枝预解
+        （12-06）：K>cap 组按 hist 流量降序贪心——先到的大组先占轻 rank
+        （与 sim_ksubset k4_best 同构）；选完的组按 tok/cap 计入 rank 负载
+        估计。K=1 专家静态宿主流量构成基线；2≤K≤cap 组运行期由 relief
+        求解器均衡，不进选择估计（同 sim）。
+        """
+        hist = self._last_hist.get(layer_id)
+        sel_over: dict[int, tuple[list[int], list[int]]] = {}
+        if (
+            hist is not None
+            and len(hist) == tables.n_logical
+            and tables.max_k > self._relief_max_dup
+        ):
+            try:
+                h = hist.tolist()
+            except Exception:  # 设备同步失败等：信号不可用，整体回退轮转
+                h = None
+            if h is not None:
+                starts = tables.replica_start.tolist()
+                ranks_all = tables.replica_rank.tolist()
+                rank_base = [0.0] * tables.ep_size
+                over = []
+                for e in range(tables.n_logical):
+                    k = starts[e + 1] - starts[e]
+                    if k == 1:
+                        rank_base[ranks_all[starts[e]]] += h[e]
+                    elif k > self._relief_max_dup:
+                        over.append(e)
+                for e in sorted(over, key=lambda x: -h[x]):
+                    lo, hi = starts[e], starts[e + 1]
+                    sel_over[e] = self._prune_replicas(
+                        tables.replica_phy[lo:hi].tolist(),
+                        ranks_all[lo:hi],
+                        layer_id, e, tok=h[e], rank_base=rank_base,
+                    )
+                if over:
+                    self.pruned_load_aware += len(over)
+        rank_lists: list[list[int]] = []
+        phy_lists: list[list[int]] = []
+        entries = 0
+        moves = 0
+        for e in range(tables.n_logical):
+            lo = int(tables.replica_start[e])
+            hi = int(tables.replica_start[e + 1])
+            if e in sel_over:
+                phys, ranks = sel_over[e]
+            else:
+                ranks = tables.replica_rank[lo:hi].tolist()
+                phys = tables.replica_phy[lo:hi].tolist()
+                if hi - lo > self._relief_max_dup:
+                    phys, ranks = self._prune_replicas(phys, ranks, layer_id, e)
+            entries += len(ranks)
+            moves += len(ranks) * (len(ranks) - 1) // 2
+            rank_lists.append(ranks)
+            phy_lists.append(phys)
+        return rank_lists, phy_lists, entries, moves
+
     def _prepare_native_route(self, layer_id, tables, view, map_view, local_slots=None):
         self._native_route_tables.pop(layer_id, None)
         self._relief_plans.pop(layer_id, None)
@@ -531,59 +596,9 @@ class LplbPlanner:
                     or local_slots is None):
                 return
             from lplb_npu.relief_plan import build_relief_plan_multi
-            # 负载感知剪枝预解（12-06）：K>cap 组按 hist 流量降序贪心——先到
-            # 的大组先占轻 rank（与 sim_ksubset k4_best 同构）；选完的组按
-            # tok/cap 计入 rank 负载估计。K=1 专家静态宿主流量构成基线；
-            # 2≤K≤cap 组运行期由 relief 求解器均衡，不进选择估计（同 sim）。
-            hist = self._last_hist.get(layer_id)
-            sel_over: dict[int, tuple[list[int], list[int]]] = {}
-            if (
-                hist is not None
-                and len(hist) == tables.n_logical
-                and tables.max_k > self._relief_max_dup
-            ):
-                try:
-                    h = hist.tolist()
-                except Exception:  # 设备同步失败等：信号不可用，整体回退轮转
-                    h = None
-                if h is not None:
-                    starts = tables.replica_start.tolist()
-                    ranks_all = tables.replica_rank.tolist()
-                    rank_base = [0.0] * tables.ep_size
-                    over = []
-                    for e in range(tables.n_logical):
-                        k = starts[e + 1] - starts[e]
-                        if k == 1:
-                            rank_base[ranks_all[starts[e]]] += h[e]
-                        elif k > self._relief_max_dup:
-                            over.append(e)
-                    for e in sorted(over, key=lambda x: -h[x]):
-                        lo, hi = starts[e], starts[e + 1]
-                        sel_over[e] = self._prune_replicas(
-                            tables.replica_phy[lo:hi].tolist(),
-                            ranks_all[lo:hi],
-                            layer_id, e, tok=h[e], rank_base=rank_base,
-                        )
-                    if over:
-                        self.pruned_load_aware += len(over)
-            rank_lists: list[list[int]] = []
-            phy_lists: list[list[int]] = []
-            entries = 0
-            moves = 0
-            for e in range(tables.n_logical):
-                lo = int(tables.replica_start[e])
-                hi = int(tables.replica_start[e + 1])
-                if e in sel_over:
-                    ranks, phys = sel_over[e]
-                else:
-                    ranks = tables.replica_rank[lo:hi].tolist()
-                    phys = tables.replica_phy[lo:hi].tolist()
-                    if hi - lo > self._relief_max_dup:
-                        ranks, phys = self._prune_replicas(phys, ranks, layer_id, e)
-                entries += len(ranks)
-                moves += len(ranks) * (len(ranks) - 1) // 2
-                rank_lists.append(ranks)
-                phy_lists.append(phys)
+            rank_lists, phy_lists, entries, moves = self._relief_group_lists(
+                tables, layer_id
+            )
             plan, tbl, n_weights = build_relief_plan_multi(
                 rank_lists, phy_lists, tables.ep_size, self._relief_max_dup
             )
