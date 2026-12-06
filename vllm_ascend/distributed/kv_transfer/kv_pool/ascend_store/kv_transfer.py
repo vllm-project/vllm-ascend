@@ -851,7 +851,10 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
         keys = [keys[index] for index in missing_indices]
         adds = [boundary_values[key][0] for key in keys]
         sizes = [boundary_values[key][1] for key in keys]
-        result = self.m_store.put(keys, adds, sizes)
+        # Boundary keys belong to the same conversation as normal saves,
+        # so keep session affinity for their placement as well.
+        session_ids = [req_meta.affinity_session_id] * len(keys)
+        result = self.m_store.put(keys, adds, sizes, session_ids)
         if isinstance(result, list):
             if len(result) != len(keys) or not all(result):
                 return False
