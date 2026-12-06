@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.nn.functional as F
 from vllm.config import SpeculativeConfig
 
 from vllm_ascend.utils import speculator_uses_target_hidden_states, vllm_version_is
@@ -59,3 +60,123 @@ def test_target_hc_buffer_allocation(method, last_pp_rank):
         assert buffer.shape == (16, 32)
         assert buffer.dtype == torch.bfloat16
         assert buffer.numel() * buffer.element_size() == 1024
+
+
+def _load_target_final_norm_namespace(tp_size):
+    root = Path(__file__).resolve().parents[3]
+    source = root / "vllm_ascend/models/deepseek_v41/model.py"
+    module = ast.parse(source.read_text(encoding="utf-8"))
+    model = next(node for node in module.body if isinstance(node, ast.ClassDef) and node.name == "DeepseekV41Model")
+    forward = next(node for node in model.body if isinstance(node, ast.FunctionDef) and node.name == "forward")
+    start = next(
+        index
+        for index, node in enumerate(forward.body)
+        if isinstance(node, ast.If) and ast.unparse(node.test) == "self._mtp_hidden_buffer is not None"
+    )
+    epilogue = ast.parse(
+        "def epilogue(self, last_layer, hidden_states, pre_mix, "
+        "use_sequence_parallel, full_num_tokens, aux_hidden_states): pass"
+    ).body[0]
+    assert isinstance(epilogue, ast.FunctionDef)
+    epilogue.body = forward.body[start:]
+    decoder = next(
+        node for node in module.body if isinstance(node, ast.ClassDef) and node.name == "DeepseekV41DecoderLayer"
+    )
+    collapse = next(node for node in decoder.body if isinstance(node, ast.FunctionDef) and node.name == "hc_collapse")
+    collapse.decorator_list = []
+    sp_source = root / "vllm_ascend/models/common/ops/sequence_parallel.py"
+    shard = next(
+        node
+        for node in ast.parse(sp_source.read_text(encoding="utf-8")).body
+        if isinstance(node, ast.FunctionDef) and node.name == "_ascend_sp_shard_impl"
+    )
+    namespace = {"torch": torch, "F": F, "get_tensor_model_parallel_world_size": lambda: tp_size}
+    code = ast.fix_missing_locations(ast.Module(body=[collapse, shard, epilogue], type_ignores=[]))
+    exec(compile(code, str(source), "exec"), namespace)
+    return namespace
+
+
+@pytest.mark.parametrize("tp_size", [1, 2, 4, 8])
+@pytest.mark.parametrize("num_tokens", [0, 1, 3, 8, 17, 128])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("use_sp", [False, True])
+@pytest.mark.parametrize("has_mtp_buffer", [False, True])
+def test_target_final_norm_before_gather(tp_size, num_tokens, dtype, use_sp, has_mtp_buffer):
+    namespace = _load_target_final_norm_namespace(tp_size)
+    hidden_size, hc_mult = 16, 4
+    generator = torch.Generator().manual_seed(42)
+    hidden = torch.randn(num_tokens, hc_mult, hidden_size, generator=generator).to(dtype)
+    mix = torch.randn(num_tokens, hc_mult, generator=generator)
+    weight = torch.randn(hidden_size, generator=generator).to(dtype)
+    bias = torch.randn(hidden_size, generator=generator).to(dtype)
+
+    def norm(x):
+        normalized = x.float() * torch.rsqrt(x.float().square().mean(dim=-1, keepdim=True) + 1e-6)
+        return (normalized.to(dtype) * weight).add(bias)
+
+    collapsed = namespace["hc_collapse"](hidden, mix)
+    expected = norm(collapsed)
+    local_rows = (num_tokens + tp_size - 1) // tp_size
+    padded_rows = local_rows * tp_size
+    gathered_hidden = F.pad(hidden, (0, 0, 0, 0, 0, padded_rows - num_tokens))
+    gathered_mix = F.pad(mix, (0, 0, 0, padded_rows - num_tokens))
+    gathered_hidden[num_tokens:] = float("nan")
+    gathered_mix[num_tokens:] = float("nan")
+    gathered_output = norm(namespace["hc_collapse"](gathered_hidden, gathered_mix))
+
+    for rank in range(tp_size):
+        calls: list[tuple[str, int]] = []
+        namespace["get_tensor_model_parallel_rank"] = lambda rank=rank: rank
+        local_hidden = namespace["_ascend_sp_shard_impl"](hidden) if use_sp else hidden.clone()
+        local_mix = namespace["_ascend_sp_shard_impl"](mix) if use_sp else mix.clone()
+        if use_sp:
+            local_hidden.copy_(gathered_hidden[rank * local_rows : (rank + 1) * local_rows])
+            local_mix.copy_(gathered_mix[rank * local_rows : (rank + 1) * local_rows])
+
+        def recording_norm(x, calls=calls):
+            calls.append(("norm", x.shape[0]))
+            return norm(x)
+
+        def gather(x, calls=calls, rank=rank):
+            calls.append(("gather", x.shape[0]))
+            if has_mtp_buffer:
+                full = gathered_hidden if x.ndim == 3 else gathered_mix
+            else:
+                assert calls == [("norm", local_rows), ("gather", local_rows)]
+                full = gathered_output
+            torch.testing.assert_close(
+                x,
+                full[rank * local_rows : (rank + 1) * local_rows],
+                equal_nan=True,
+            )
+            return full.clone()
+
+        namespace["sp_all_gather"] = gather
+        buffer = torch.full((num_tokens + 1, hc_mult * hidden_size), -123, dtype=dtype) if has_mtp_buffer else None
+        state = SimpleNamespace(norm=recording_norm, _mtp_hidden_buffer=buffer)
+        aux = [hidden.mean(dim=1)]
+        actual, returned_aux = namespace["epilogue"](
+            state,
+            SimpleNamespace(hc_collapse=namespace["hc_collapse"]),
+            local_hidden,
+            local_mix,
+            use_sp,
+            num_tokens,
+            aux,
+        )
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        assert actual.shape == (num_tokens, hidden_size)
+        assert actual.dtype == dtype
+        assert returned_aux is aux
+        if has_mtp_buffer:
+            assert buffer is not None
+            torch.testing.assert_close(buffer[:num_tokens], hidden.flatten(1), rtol=0, atol=0)
+            assert torch.all(buffer[num_tokens:] == -123)
+        expected_calls = [("norm", num_tokens)]
+        if use_sp:
+            expected_calls = (
+                [("gather", local_rows), ("gather", local_rows), ("norm", num_tokens)]
+                if has_mtp_buffer
+                else [("norm", local_rows), ("gather", local_rows)]
+            )
+        assert calls == expected_calls
