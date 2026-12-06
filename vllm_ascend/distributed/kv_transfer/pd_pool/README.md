@@ -1,20 +1,15 @@
 # Pool-backed PD connector
 
-Status: experimental implementation, registered as `LayerwisePoolConnector`.
-GLM-5.3-Flash BF16 has passed native MemCache, original-proxy PD boundary,
-MTP=1 lifecycle and ordinary pool bulk/layerwise interoperability checks.
-Concurrent full-output checks have also passed with actual preemptions, as
-have native KDA/ring byte restoration for MTP=0/1 and all four bulk/layerwise
-combinations. Phase-one functional acceptance is complete for the scope below.
-Concurrent logprob deviations remain unexplained; this does not establish
-bitwise equivalence across compute paths or production readiness. See the
-Flash design document for the recorded limitations and validation scope.
+**Experimental, opt-in.** Select `LayerwisePoolConnector` in
+`--kv-transfer-config` to run pool-backed PD. To share full blocks with an
+ordinary `AscendStoreConnector`, explicitly set `store_tp_size` and a matching
+`cache_prefix` on that connector. Existing native pool and Mooncake deployments
+can keep their current configuration.
 
-The subsequent asynchronous layerwise-write change reuses the existing pool
-sender and drains at every step boundary, including PD tail/state copies.
-Its remote CPU regressions cover queue overlap and state/lease lifetimes;
-the earlier model results above predate this change. A new native NPU run is
-required to establish its model correctness, actual overlap and performance.
+The MemCache soft-pin calls are currently stubs. A handoff can lose its cached
+objects under eviction pressure. Use this feature for evaluation with enough
+pool capacity to retain objects until the consumer loads them. Each D worker
+currently retains completed handoff IDs for its process lifetime.
 
 ## Scope
 
@@ -195,8 +190,7 @@ prefix path still supports either read timing.
 PD read failures are reported per request, without hybrid block-ID rollback.
 The existing Ascend platform rejects hybrid `kv_load_failure_policy=recompute`;
 this connector does not remove that guard. Ordinary synchronous pool reads
-still have an open lookup-to-lease eviction failure-isolation gap, described
-in the Flash design. Successful interoperability does not prove that gap closed.
+still have an open lookup-to-lease eviction failure-isolation gap. Successful interoperability does not prove that gap closed.
 
 The upstream dependency must include StoreLayout from vLLM PR #54307 and
 the corresponding cache-spec/state-splitting interfaces, including `is_draft`.
@@ -210,6 +204,6 @@ the current full-block hash and the subsequent input actually consumed by the
 drafter (one token for GLM-5.3-Flash). Changes later in the next block permit
 reuse. At the end of the published prompt, a block without enough lookahead
 uses the prompt digest and block end for the handoff. Deploy the MTP v2
-protocol on both endpoints together. Allocator group numbers are excluded from object
-identity. The scheduler manifest includes groups restored by the active
+protocol on both endpoints together. Object keys include the KV cache group ID. P and D must agree on group
+indices and layouts. The scheduler manifest includes groups restored by the active
 connector.

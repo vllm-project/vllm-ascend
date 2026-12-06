@@ -973,7 +973,7 @@ def test_multi_connector_routes_only_the_pool_producer_failures():
     from vllm_ascend.distributed.kv_transfer.pd_pool.producer_scheduler import _failed_handoffs
 
     scheduler = PoolPDScheduler(MagicMock(), handoff_ttl_s=600)
-    pool_step = PoolPDMetadata(step(), tails=[PoolPDRequest("late", 2, "d", [[1]], [])])
+    pool_step = PoolPDMetadata(step(), tails=[PoolPDRequest("late", 2, "d", [[1]], [], handoff_ttl_s=600)])
     root = SimpleNamespace(sub_connectors=[MagicMock(), SimpleNamespace(scheduler=scheduler)])
     output = MultiKVConnectorWorkerMetadata((None, PoolPDWorkerMetadata({}, {"missing"})))
     assert _failed_handoffs(root, MultiKVConnectorMetadata((None, pool_step)), output) == {"late", "missing"}
@@ -1008,6 +1008,7 @@ def test_deferred_draft_publication_updates_same_step_output_and_requires_every_
         connector.worker = worker
         connector._connector_metadata = metadata
         runtime = object.__new__(ActiveKVConnector)
+        runtime._mrope_position_deltas = {}
         runtime._disabled = False
         runtime._pending_load_kwargs = None
         runtime.kv_connector = connector

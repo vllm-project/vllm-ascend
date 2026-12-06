@@ -18,13 +18,12 @@ from dataclasses import dataclass, replace
 import torch
 from vllm.logger import logger
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
     KVQuantMode,
     MambaSpec,
     MLAAttentionSpec,
-    UniformTypeKVCacheSpecs,
 )
 
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, get_group_layer_layouts, get_group_layout
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec, requires_padded_page_layout
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import query_block_hits
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import BufferDescriptor
@@ -46,24 +45,16 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_layout impo
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_mtp import draft_block_digest, transfers_mtp_cache
 
 
-def group_specs(group):
-    spec = group.kv_cache_spec
-    return {
-        name: spec.kv_cache_specs[name] if isinstance(spec, UniformTypeKVCacheSpecs) else spec
-        for name in group.layer_names
-    }
-
-
 def target_group_specs(group, draft_names=()):
     """Use runner-provided ownership to keep the target object schema stable."""
     return {
         name: item
-        for name, item in group_specs(group).items()
+        for name, item in get_group_layer_layouts(group).items()
         if not getattr(item, "is_draft", False) and name not in draft_names
     }
 
 
-def shared_draft_names(cache_config):
+def shared_draft_names(cache_config, modules=None):
     """Resolve auxiliary indexer ownership from its declared main cache.
 
     Ascend MRV2 builds indexer specs before tagging ordinary attention specs
@@ -72,8 +63,13 @@ def shared_draft_names(cache_config):
     """
     from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolTailSpec, AscendSFAIndexerCacheSpec
 
-    all_specs = {name: spec for group in cache_config.kv_cache_groups for name, spec in group_specs(group).items()}
+    all_specs = {
+        name: spec for group in cache_config.kv_cache_groups for name, spec in get_group_layer_layouts(group).items()
+    }
     draft = {name for name, spec in all_specs.items() if getattr(spec, "is_draft", False)}
+    if modules:
+        # Current Core keeps ownership on the layer config, which grouping drops.
+        draft.update(name for name in all_specs if getattr(modules.get(name), "is_draft_layer", False))
     for name, spec in all_specs.items():
         if isinstance(spec, AscendSFAIndexerCacheSpec):
             suffix = ".indexer.k_cache"
@@ -95,13 +91,13 @@ def shared_pool_uses_layerwise(config):
     return bool(extra.get("use_layerwise", False)) and config.model_config.enforce_eager
 
 
-def _head_ownership(specs, config):
+def _head_ownership(specs, config, *, draft=False):
     """Supply per-layer GQA ownership when upstream only describes local HND heads."""
     resolved = {}
     for name, spec in specs.items():
         if type(spec) is FullAttentionSpec and spec.max_tp_shards is None:
             model = config.model_config
-            if spec.is_draft and config.speculative_config is not None:
+            if (draft or spec.is_draft) and config.speculative_config is not None:
                 model = config.speculative_config.draft_model_config or model
             arch = getattr(model, "model_arch_config", None)
             if arch is not None:
@@ -157,7 +153,8 @@ def validate_shared_pool(config, cache_config, *, worker=True):
         # Per-owner validation belongs to the worker, before registration.
         # The scheduler must subsequently obtain its registered group manifest.
         return
-    draft_names = shared_draft_names(cache_config)
+    modules = getattr(getattr(config, "compilation_config", None), "static_forward_context", {})
+    draft_names = shared_draft_names(cache_config, modules)
     speculative = getattr(config, "speculative_config", None)
     if speculative is not None and speculative.use_eagle():
         if (
@@ -165,15 +162,19 @@ def validate_shared_pool(config, cache_config, *, worker=True):
             or not any(target_group_specs(group, draft_names) for group in cache_config.kv_cache_groups)
             or any(
                 not hasattr(spec, "is_draft")
+                and not hasattr(modules.get(name), "is_draft_layer")
+                and name not in draft_names
                 for group in cache_config.kv_cache_groups
-                for spec in group_specs(group).values()
+                for name, spec in get_group_layer_layouts(group).items()
             )
         ):
             raise ValueError("Shared pool MTP requires explicit target and draft cache ownership from the runner")
     for group in cache_config.kv_cache_groups:
         if getattr(group, "host_resident", False):
             raise ValueError("Shared pool does not yet support host-resident cache groups")
-        specs = group_specs(group) if transfers_mtp_cache(config) else target_group_specs(group, draft_names)
+        specs = (
+            get_group_layer_layouts(group) if transfers_mtp_cache(config) else target_group_specs(group, draft_names)
+        )
         for item in specs.values():
             if is_circular_kv_cache_spec(item):
                 # Only PD restores these request-lifetime pages. Ordinary
@@ -364,15 +365,24 @@ class SharedPoolTransfer:
     def register(self, caches):
         worker = self.worker
         config = worker.kv_cache_config
-        draft_names = shared_draft_names(config)
+        modules = getattr(getattr(worker.vllm_config, "compilation_config", None), "static_forward_context", {})
+        draft_names = shared_draft_names(config, modules)
         mtp_cache = transfers_mtp_cache(worker.vllm_config)
         for gid, group in enumerate(config.kv_cache_groups):
             target = target_group_specs(group, draft_names)
-            self._register_group(gid, group.kv_cache_spec.block_size, target, caches, self.layouts, self.request_states)
+            self._register_group(
+                gid, get_group_layout(group).block_size, target, caches, self.layouts, self.request_states
+            )
             if mtp_cache:
-                draft = {name: spec for name, spec in group_specs(group).items() if name in draft_names}
+                draft = {name: spec for name, spec in get_group_layer_layouts(group).items() if name in draft_names}
                 self._register_group(
-                    gid, group.kv_cache_spec.block_size, draft, caches, self.draft_layouts, self.draft_request_states
+                    gid,
+                    get_group_layout(group).block_size,
+                    draft,
+                    caches,
+                    self.draft_layouts,
+                    self.draft_request_states,
+                    draft=True,
                 )
         worker.m_store.register_buffer(list(self.regions), list(self.regions.values()))
         if self._coalesce_prefix_reads:
@@ -391,7 +401,7 @@ class SharedPoolTransfer:
             specs = {name: spec for layout in layouts for name, spec in layout.specs.items()}
             bundles = build_layer_cache_bundles(specs, draft_names & specs.keys())
             if requires_padded_page_layout(
-                spec for group in config.kv_cache_groups for spec in group_specs(group).values()
+                spec for group in config.kv_cache_groups for spec in get_group_layer_layouts(group).values()
             ):
                 self._prefetch_shared_slots = _certified_shared_slots(config, caches)
             disjoint = _disjoint_buffer_owners(caches, self._prefetch_shared_slots)
@@ -410,7 +420,7 @@ class SharedPoolTransfer:
                 logger.info("Shared pool P prefix prefetch disabled for overlapping cache buffers")
         self._registered = True
 
-    def _register_group(self, gid, chunk_size, specs, caches, layouts, request_states):
+    def _register_group(self, gid, chunk_size, specs, caches, layouts, request_states, *, draft=False):
         if not specs:
             return
         worker = self.worker
@@ -433,7 +443,7 @@ class SharedPoolTransfer:
         else:
             layout = SharedPoolLayout(
                 identity,
-                _head_ownership(specs, worker.vllm_config),
+                _head_ownership(specs, worker.vllm_config, draft=draft),
                 local_tp=worker.tp_size,
                 store_tp=extra["store_tp_size"],
                 rank=worker.tp_rank,
