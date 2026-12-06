@@ -112,6 +112,51 @@ def test_cut_layer_trim_writes_full_batch_before_replay():
     assert events == [("write_kv", [0, 1, 2, 3]), "replay_context", ("replay", [2, 3])]
 
 
+@pytest.mark.parametrize("owner", [True, False])
+def test_pcp_cut_replay_passes_full_cache_source_and_compact_queries(monkeypatch, owner):
+    hidden = torch.arange(6, dtype=torch.float32).reshape(6, 1)
+    full_metadata = {"swa": object()}
+    cut_inputs = (hidden + 10, hidden + 20)
+    events = []
+
+    def prepare_attention(states, pre_mix):
+        assert states is hidden and pre_mix is hidden
+        events.append("prepare")
+        return cut_inputs
+
+    @contextmanager
+    def replay_context():
+        events.append("context")
+        yield
+
+    def run_layers(states, mix, positions, input_ids, *, cut_attention_inputs, cut_cache_source):
+        events.append("replay")
+        assert cut_cache_source.hidden_states is cut_inputs[0]
+        assert cut_cache_source.metadata_by_prefix is full_metadata
+        assert cut_cache_source.swa_tail_rows == 3
+        expected = hidden[-2:] if owner else torch.zeros_like(hidden[-2:])
+        torch.testing.assert_close(states, expected)
+        for compact, original in zip(cut_attention_inputs, cut_inputs, strict=True):
+            torch.testing.assert_close(compact, original[-2:] if owner else torch.zeros_like(expected))
+        return states, mix
+
+    monkeypatch.setattr(replay_mod, "get_forward_context", lambda: SimpleNamespace(attn_metadata=full_metadata))
+    replay = replay_mod.AscendDecoderReplayLayers(2, run_layers, [], prepare_cut_attention_inputs=prepare_attention)
+    replay.rows = torch.tensor([4, 5], dtype=torch.int64) if owner else torch.empty(0, dtype=torch.int64)
+    replay.num_actual_rows = replay.rows.numel()
+    replay.num_padded_rows = 2
+    replay.swa_tail_rows = 3
+    replay.context_factory = replay_context
+
+    output, _ = replay(hidden, hidden, torch.arange(6), torch.arange(6))
+
+    expected = torch.zeros_like(hidden)
+    if owner:
+        expected[-2:] = hidden[-2:]
+    torch.testing.assert_close(output, expected)
+    assert events == ["prepare", "context", "replay"]
+
+
 def test_factory_trims_cut_source_outputs_that_replay_regenerates():
     cut_writer = lambda *states: None
     first_swa_prefix = "model.layers.1.self_attn.swa_cache"
