@@ -115,7 +115,7 @@ def test_sparse_attention_reference(num_queries, strided, capture):
 
 @pytest.mark.parametrize("capture", [False, True])
 @pytest.mark.parametrize("strided", [False, True])
-@pytest.mark.parametrize("index_mode", ["virtual", "mapped", "mapped_lengths"])
+@pytest.mark.parametrize("index_mode", ["virtual", "mapped", "mapped_lengths", "prepacked_decode"])
 @pytest.mark.parametrize("empty_batch", [False, True])
 @pytest.mark.usefixtures("_require_npu_sfa")
 def test_c8_attention_uses_existing_native_operator(strided, capture, index_mode, empty_batch):
@@ -165,7 +165,7 @@ def test_c8_attention_uses_existing_native_operator(strided, capture, index_mode
             torch.arange(rows + 1, dtype=torch.int32, device=device)[rows:],
             torch.full((1,), c8_storage_view(cache)[0].shape[0], dtype=torch.int32, device=device),
         )
-        if index_mode == "mapped_lengths"
+        if index_mode in ("mapped_lengths", "prepacked_decode")
         else None
     )
     query_end, key_length = (torch.empty(1, dtype=torch.int32, device=device) for _ in range(2))
@@ -176,7 +176,10 @@ def test_c8_attention_uses_existing_native_operator(strided, capture, index_mode
     impl._c8_length_workspace = lambda: (query_end, key_length)
 
     def forward():
-        return impl._attention_physical(q, qr, cache, selected, indices_are_mapped=indices_are_mapped, lengths=lengths)
+        packed_query = torch.cat((q, qr), dim=-1) if index_mode == "prepacked_decode" else None
+        return impl._attention_physical(
+            q, qr, cache, selected, indices_are_mapped=indices_are_mapped, lengths=lengths, packed_query=packed_query
+        )
 
     graph = None
     try:

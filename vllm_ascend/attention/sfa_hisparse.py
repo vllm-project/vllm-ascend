@@ -509,7 +509,17 @@ class AscendHiSparseImpl(AscendSFAImpl):
         # which would duplicate the write and can overwrite unrelated slab rows.
         return
 
-    def _c8_physical_attention(self, query, query_rope, cache, indices, *, indices_are_mapped=False, lengths=None):
+    def _c8_physical_attention(
+        self,
+        query,
+        query_rope,
+        cache,
+        indices,
+        *,
+        indices_are_mapped=False,
+        lengths=None,
+        packed_query=None,
+    ):
         """Adapt native packed rows to the existing quantized SFA operation.
 
         Keep compaction stable, including duplicates. Decode lengths describe
@@ -541,7 +551,8 @@ class AscendHiSparseImpl(AscendSFAImpl):
             if indices_are_mapped
             else compact_c8_indices(map_c8_physical_indices(indices, block, stride_rows, capacity))
         )
-        packed_query = torch.cat((query, query_rope), dim=-1)
+        if packed_query is None:
+            packed_query = torch.cat((query, query_rope), dim=-1)
         if lengths is None:
             query_ends.fill_(rows)
             key_length.fill_(view.shape[0])
@@ -580,6 +591,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
         *,
         indices_are_mapped=False,
         lengths=None,
+        packed_query=None,
     ):
         if self.enable_sparse_sfa_c8:
             return self._c8_physical_attention(
@@ -589,6 +601,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 physical_topk,
                 indices_are_mapped=indices_are_mapped,
                 lengths=lengths,
+                packed_query=packed_query,
             )
         from vllm_ascend.hisparse.cache_ops import pack_attention_rows
 
@@ -742,6 +755,14 @@ class AscendHiSparseImpl(AscendSFAImpl):
         num_decode = metadata.num_decode_tokens
         cache = self.hisparse_cache
         if num_decode:
+            decode_query = ql_nope[:num_decode]
+            decode_rope = q_pe[:num_decode] if q_pe is not None else None
+            packed_query = None
+            if self.enable_sparse_sfa_c8 and not metadata.num_prefills and not self.pcp_enabled:
+                if decode_rope is None:
+                    raise ValueError("HiSparse C8 decode requires a RoPE query")
+                # Pack Q after top-k is ready so the copy stream can fetch KV in parallel.
+                packed_query = torch.cat((decode_query, decode_rope), dim=-1)
             assert cache.source_block_table is not None
             # Keep mixed prefill/decode batches on the NPU residency resolver.
             # The generic index-group resident shortcut uses the CUDA sparse
@@ -759,12 +780,13 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 lengths = query_lengths[num_decode : num_decode + 1], key_length
             outputs.append(
                 self._attention_physical(
-                    ql_nope[:num_decode],
-                    q_pe[:num_decode] if q_pe is not None else None,
+                    decode_query,
+                    decode_rope,
                     self.index_group.physical_kv_cache(self.index_group_index),
                     physical,
                     indices_are_mapped=cache.runtime.cache_ops.attention_capacity > 0,
                     lengths=lengths,
+                    packed_query=packed_query,
                 )
             )
         if metadata.num_prefills:

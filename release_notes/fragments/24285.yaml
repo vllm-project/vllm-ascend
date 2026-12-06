@@ -1,0 +1,6 @@
+pr: 24285
+entries:
+  - category: performance
+    text: >-
+      HiSparse C8 Decode can prepare queries while fetching KV rows for
+      Decode-only batches with prefill context parallelism disabled.
