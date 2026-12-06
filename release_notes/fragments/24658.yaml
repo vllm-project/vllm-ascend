@@ -1,0 +1,9 @@
+pr: 24658
+entries:
+  - category: performance
+    text: >-
+      Kimi KDA decode on Ascend A5 with local projection TP and
+      `weight_nz_mode=2` reduces projection latency by overlapping beta with
+      QKV quantization and the output-gate projection with QKV/beta exchange.
+    model: kimi-k3
+    hardware: [A5]
