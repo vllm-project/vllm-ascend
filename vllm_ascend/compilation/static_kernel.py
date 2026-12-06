@@ -28,6 +28,12 @@ STATIC_KERNEL_BLACKLIST = (
 )
 
 
+def _ensure_ascend_cache_path() -> None:
+    ascend_cache_path = os.environ.get("ASCEND_CACHE_PATH")
+    if ascend_cache_path and ascend_cache_path.strip():
+        os.makedirs(ascend_cache_path, exist_ok=True)
+
+
 def initialize_static_kernel_runtime(vllm_config: VllmConfig, *, capture: bool = False) -> None:
     if capture:
         parallel = vllm_config.parallel_config
@@ -62,6 +68,8 @@ def initialize_static_kernel_runtime(vllm_config: VllmConfig, *, capture: bool =
                 raise RuntimeError("Static kernels require equal worker counts on each node")
         os.environ["LOCAL_WORLD_SIZE"] = str(local_world_size)
 
+    _ensure_ascend_cache_path()
+
     from npugraph_ex._acl_concrete_graph.static_kernel import _set_static_kernel_blacklist
 
     _set_static_kernel_blacklist(list(STATIC_KERNEL_BLACKLIST))
@@ -70,13 +78,16 @@ def initialize_static_kernel_runtime(vllm_config: VllmConfig, *, capture: bool =
 def prepare_static_kernels(forward_fn: Callable[[CUDAGraphMode], None], config: AscendCompilationConfig) -> None:
     from npugraph_ex._acl_concrete_graph.static_kernel import compile_static_kernel
 
-    options = {
+    _ensure_ascend_cache_path()
+
+    options: dict[str, object] = {
         "force_eager": True,
         "static_kernel_compile": True,
         "super_kernel_optimize": config.enable_super_kernel,
-        "super_kernel_optimize_options": {"dcci_after_kernel_end": [".*"]},
         "disable_static_kernel_compile_cache": envs.VLLM_DISABLE_COMPILE_CACHE,
     }
+    if config.enable_super_kernel:
+        options["super_kernel_optimize_options"] = {"dcci_after_kernel_end": [".*"]}
     forward_started = False
 
     def collect() -> None:
