@@ -33,7 +33,11 @@ from vllm.v1.attention.backends.short_conv_attn import (
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
 from vllm_ascend.attention.utils import wait_for_kv_layer_from_connector
-from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin, pcp_gather_tokens, pcp_scatter_tokens
+from vllm_ascend.ops.recurrent_pcp import (
+    PCPRecurrentMetadataBuilderMixin,
+    finish_recurrent_pcp_output,
+    pcp_gather_tokens,
+)
 from vllm_ascend.ops.triton_ple import (
     ple_conv_decode,
     ple_conv_prefill,
@@ -299,23 +303,28 @@ def _wrap_ple_short_conv(original: Callable[..., Any]) -> Callable[..., Any]:
                         f"expect at least {state_capacity}."
                     )
                 conv_state = conv_state[:, -state_capacity:, :]
-            use_pcp = hasattr(layer_attn_metadata, "pcp_restore_idx")
+            local_mask = getattr(layer_attn_metadata, "pcp_local_mask", None)
+            gather_tokens = getattr(layer_attn_metadata, "pcp_needs_token_gather", False)
             conv_inputs = inputs
             conv_residual = residual
-            if use_pcp:
-                pcp_size = get_pcp_group().world_size
-                conv_inputs = pcp_gather_tokens(inputs, pcp_size, self.prefix)
+            if local_mask is not None:
+                if gather_tokens:
+                    conv_inputs = pcp_gather_tokens(inputs, get_pcp_group().world_size, self.prefix)
+                else:
+                    conv_inputs = inputs.masked_fill(~local_mask[:, None], 0)
                 conv_residual = torch.zeros_like(conv_inputs)
             self._short_conv_dilated_dispatch(
                 inputs=conv_inputs,
                 residual=conv_residual,
-                outer_residual=None if use_pcp else outer_residual,
+                outer_residual=None if local_mask is not None else outer_residual,
                 metadata=layer_attn_metadata,
                 conv_state=conv_state,
                 conv_weights=conv_weights.to(dtype=inputs.dtype),
             )
-            if use_pcp:
-                residual.add_(pcp_scatter_tokens(conv_residual, pcp_size, self.prefix))
+            if local_mask is not None:
+                residual.add_(
+                    finish_recurrent_pcp_output(conv_residual, layer_attn_metadata, select_rows=gather_tokens)
+                )
                 if outer_residual is not None:
                     residual.add_(outer_residual)
             return None

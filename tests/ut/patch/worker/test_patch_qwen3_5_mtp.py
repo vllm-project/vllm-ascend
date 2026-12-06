@@ -7,7 +7,19 @@ import pytest
 import torch
 from vllm.sequence import IntermediateTensors
 
+from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.patch.worker import patch_qwen3_5
+
+
+@pytest.mark.skipif(
+    not get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PATCHES),
+    reason="This test covers the standard Ascend GDN worker patch.",
+)
+def test_standard_gdn_worker_patch_installs_projection_entrypoint():
+    target = patch_qwen3_5._GDN_PATCH_TARGET
+    assert target.forward is AscendGatedDeltaNetAttention.forward
+    assert target._forward_projections is AscendGatedDeltaNetAttention._forward_projections
 
 
 @pytest.mark.skipif(

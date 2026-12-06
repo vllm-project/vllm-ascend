@@ -25,7 +25,7 @@ from vllm_ascend.attention.gdn_attn_builder import (
     _build_actual_seq_lengths,
     _build_non_spec_chunked_prefill_metadata,
 )
-from vllm_ascend.models.glm5next.kda import Glm5NextPCPMetadataMixin, prepare_glm_pcp_config
+from vllm_ascend.ops.recurrent_pcp import PCPGLMMetadataBuilderMixin
 
 
 @contextmanager
@@ -203,11 +203,5 @@ class AscendKDARecoverSSMMetadataBuilder(KimiK3KDAMetadataBuilder):
         )
 
 
-class Glm5NextRecoverSSMMetadataBuilder(Glm5NextPCPMetadataMixin, AscendKDARecoverSSMMetadataBuilder):
-    def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
-        vllm_config = prepare_glm_pcp_config(vllm_config)
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        self._init_pcp_permutation(vllm_config, device, self.decode_cudagraph_max_bs)
-
-    def build(self, *args, **kwargs):
-        return self._attach_pcp_permutation(super().build(*args, **kwargs))
+class Glm5NextRecoverSSMMetadataBuilder(PCPGLMMetadataBuilderMixin, AscendKDARecoverSSMMetadataBuilder):
+    pass

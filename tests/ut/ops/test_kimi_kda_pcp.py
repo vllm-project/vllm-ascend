@@ -2,11 +2,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from contextlib import contextmanager
+from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
+from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+from vllm.model_executor.layers.quantization.modelopt import ModelOptMixedPrecisionConfig
+from vllm.model_executor.parameter import BlockQuantScaleParameter
 
 from vllm_ascend.attention.gdn_attn_builder import (
     AscendGDNAttentionMetadataBuilder,
@@ -16,6 +20,7 @@ from vllm_ascend.attention.gdn_attn_builder import (
 from vllm_ascend.models.kimi_k3 import kimi_k3
 from vllm_ascend.ops import head_parallel, recurrent_pcp
 from vllm_ascend.ops.kimi_kda import AscendKimiK3DeltaAttention, KimiKDAHostMetadataBuilder, KimiKDAInputParallelLinear
+from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 
 
 @contextmanager
@@ -103,9 +108,49 @@ def test_kda_input_projection_preserves_upstream_padding_and_replication(loader,
         torch.testing.assert_close(projection.weight[-padding:], torch.zeros(padding, 8))
 
 
-@pytest.mark.parametrize(("head_dim", "padding"), [(4, 10), (14, 0)])
 @pytest.mark.parametrize("loader", ["weight_loader", "weight_loader_v2"])
-def test_pcp_projection_allocates_padding_once(head_dim, padding, loader):
+def test_kda_input_projection_replicates_small_block_scales(loader):
+    tp = SimpleNamespace(world_size=2, rank_in_group=1)
+    pcp = SimpleNamespace(world_size=4, rank_in_group=3)
+    block_size = 128
+    with parallel_groups(tp, pcp):
+        projection = KimiKDAInputParallelLinear(
+            block_size, [1024] * 4 + [block_size, 96], 8, padding_size=116, bias=False
+        )
+        load_weight = getattr(projection, loader)
+        projection.weight_block_size = (block_size, block_size)
+        projection.weight_scale = BlockQuantScaleParameter(
+            data=torch.zeros(6, 1, 1, 1), input_dim=2, output_dim=0, weight_loader=load_weight
+        )
+        projection.update_param_tp_status()
+
+    scale = projection.weight_scale
+    q_scale = torch.arange(8, dtype=torch.float32).reshape(8, 1, 1, 1)
+    beta_scale = torch.full((1, 1, 1, 1), 0.5)
+    load_weight(scale, q_scale, 0)
+    load_weight(scale, beta_scale, 5)
+    torch.testing.assert_close(scale[:1], q_scale[7:8])
+    torch.testing.assert_close(scale[5:], beta_scale)
+    assert projection.tp_rank == scale.tp_rank == 7
+
+    with pytest.raises(ValueError, match="2 output scale blocks for 8 ranks"):
+        load_weight(scale, q_scale[:2], 0)
+
+    beta_weight = torch.arange(96, dtype=projection.weight.dtype)[:, None].expand(-1, block_size)
+    load_weight(projection.weight, beta_weight, 5)
+    torch.testing.assert_close(projection.weight[5 * block_size : 5 * block_size + 12], beta_weight[84:])
+
+
+def test_replicated_projection_rejects_mismatched_parallel_size():
+    tp = SimpleNamespace(world_size=2, rank_in_group=0)
+    pcp = SimpleNamespace(world_size=2, rank_in_group=0)
+    with parallel_groups(tp, pcp), pytest.raises(ValueError, match="does not match projection group size 4"):
+        KimiKDAInputParallelLinear(8, [32] * 4 + [4, 8], 8, bias=False)
+
+
+@pytest.mark.parametrize(("head_dim", "quant_algo", "padding"), [(4, None, 10), (14, None, 0), (4, "FP8_PB_WO", 90)])
+@pytest.mark.parametrize("loader", ["weight_loader", "weight_loader_v2"])
+def test_pcp_projection_allocates_padding_once(head_dim, quant_algo, padding, loader):
     layer = AscendKimiK3DeltaAttention.__new__(AscendKimiK3DeltaAttention)
     torch.nn.Module.__init__(layer)
     layer.num_heads = 8
@@ -114,6 +159,12 @@ def test_pcp_projection_allocates_padding_once(head_dim, padding, loader):
     layer.hidden_size = 8
     layer.conv_size = 4
     layer.quant_config = None
+    if quant_algo is not None:
+        layer.quant_config = Mock(spec=ModelOptMixedPrecisionConfig)
+        layer.quant_config.online_quantization_config = None
+        layer.quant_config._resolve_quant_algo.return_value = quant_algo
+        # Exercise the real allocation and loaders on CPU with the model's FP8 alignment.
+        layer.quant_config.get_quant_method.side_effect = lambda *_args, **_kwargs: UnquantizedLinearMethod()
     config = SimpleNamespace(parallel_config=SimpleNamespace(tensor_parallel_size=2, prefill_context_parallel_size=2))
     tp = SimpleNamespace(world_size=2, rank_in_group=1)
     pcp = SimpleNamespace(world_size=2, rank_in_group=1)
@@ -187,77 +238,107 @@ def test_pcp_kda_output_projection_does_not_enter_tp_only_fusion(monkeypatch):
     assert not layer._enable_o_proj_mm_reduce_scatter(SimpleNamespace(lora_config=None))
 
 
-def make_builder(pcp_rank, capacity=16, builder_cls=KimiKDAHostMetadataBuilder):
+def make_builder(builder_cls=KimiKDAHostMetadataBuilder, *, shard_decode=False):
     builder = object.__new__(builder_cls)
     builder.pcp_size = 2
-    builder.pcp_rank = pcp_rank
-    builder._pcp_restore_idx = torch.zeros(capacity * 2, dtype=torch.long)
-    builder._pcp_restore_mask = torch.zeros(capacity * 2, dtype=torch.bool)
-    builder._pcp_local_idx = torch.zeros(capacity, dtype=torch.long)
-    builder._pcp_local_mask = torch.zeros(capacity, dtype=torch.bool)
+    builder._is_pcp_decode_sharded = shard_decode
+    builder._init_pcp_buffers(8, torch.device("cpu"))
     return builder
 
 
+def make_packed_context(restore, mapping, local_tokens, prefills):
+    return AscendPCPAttentionContext(
+        local_num_tokens=local_tokens,
+        global_batch=SimpleNamespace(
+            num_tokens=len(restore),
+            has_prefill=any(prefills),
+            is_prefilling_np=torch.tensor(prefills),
+            is_dummy=False,
+        ),
+        global_block_tables=(),
+        global_slot_mappings=torch.empty(0),
+        hidden_restore_idx=torch.tensor(restore),
+        padded_gather_idx=torch.tensor(mapping),
+    )
+
+
+@pytest.mark.parametrize("rank", [0, 1])
 @pytest.mark.parametrize(
-    ("rank_inputs", "restore", "local_indices"),
+    ("rank_inputs", "restore", "mapping", "prefills", "shard_decode", "use_reduce_scatter"),
     [
-        ([[0, 1, 6, -1], [2, 3, 4, 5]], [0, 1, 4, 5, 6, 7, 2], [[0, 1, 6], [2, 3, 4, 5]]),
-        ([[0, 2], [1, -1]], [0, 2, 1], [[0, 2], [1]]),
-        ([[0], [-1]], [0], [[0], []]),
-        ([[0, 1], [0, 1]], [0, 1], [[0, 1], [0, 1]]),
+        ([[0, 1, 6, -1], [2, 3, 4, 5]], [0, 1, 4, 5, 6, 7, 2], [0, 1, 6, 0, 2, 3, 4, 5], [True], False, True),
+        ([[0, 2], [1, -1]], [0, 2, 1], [0, 2, 1, 0], [False], True, True),
+        ([[0], [-1]], [0], [0, 0], [False], True, True),
+        ([[0, 1], [0, 2]], [0, 1, 3], [0, 1, 0, 2], [False, True], False, False),
+        ([[0, 1], [0, 1]], [0, 1], [0, 1, 0, 1], [False], False, False),
     ],
 )
-def test_pcp_causal_order_decode_sharding_and_padding(rank_inputs, restore, local_indices):
+def test_pcp_causal_order_decode_sharding_and_padding(
+    rank, rank_inputs, restore, mapping, prefills, shard_decode, use_reduce_scatter
+):
     gathered = torch.tensor(rank_inputs, dtype=torch.float32).reshape(-1, 1)
-    count = len(rank_inputs[0])
-    for rank in range(2):
-        builder = make_builder(rank)
-        context = SimpleNamespace(
-            local_num_tokens=count,
-            global_batch=SimpleNamespace(num_tokens=len(restore)),
-            hidden_restore_idx=torch.tensor(restore),
-            local_token_indices=torch.tensor(local_indices[rank], dtype=torch.long),
-        )
-        metadata = builder._attach_pcp(SimpleNamespace(), context)
-        group = SimpleNamespace(all_gather=lambda x, dim: gathered)
-        forward = SimpleNamespace(attn_metadata={"kda": metadata})
-        with (
-            patch.object(recurrent_pcp, "get_pcp_group", return_value=group),
-            patch.object(recurrent_pcp, "get_forward_context", return_value=forward),
-        ):
-            restored = recurrent_pcp.pcp_gather_tokens(gathered[:count], 2, "kda")
-            torch.testing.assert_close(restored[: len(restore), 0], torch.arange(len(restore)).float())
-            local = recurrent_pcp.pcp_scatter_tokens(restored * 10 + 1, 2, "kda")
-        expected = torch.zeros(count)
-        expected[: len(local_indices[rank])] = torch.tensor(local_indices[rank]).float() * 10 + 1
-        torch.testing.assert_close(local[:, 0], expected)
-
-
-def test_pcp_metadata_refresh_preserves_captured_addresses():
-    builder = make_builder(0)
-    context = SimpleNamespace(
-        local_num_tokens=2,
-        global_batch=SimpleNamespace(num_tokens=3),
-        hidden_restore_idx=torch.tensor([0, 2, 1, 0]),
-        local_token_indices=torch.tensor([0, 2]),
+    local_tokens = len(rank_inputs[rank])
+    local_input = gathered.chunk(2)[rank]
+    builder = make_builder(shard_decode=shard_decode)
+    context = make_packed_context(restore, mapping, local_tokens, prefills)
+    local_mapping = context.padded_gather_idx.chunk(2)[rank]
+    context = replace(context, local_token_indices=local_mapping[local_input[:, 0] >= 0])
+    group = SimpleNamespace(
+        rank_in_group=rank,
+        all_gather=Mock(return_value=gathered),
+        all_reduce=Mock(side_effect=lambda rows: rows),
+        reduce_scatter=Mock(side_effect=lambda rows, dim: rows.chunk(2, dim=dim)[rank]),
     )
-    first = builder._attach_pcp(SimpleNamespace(), context)
-    addresses = [
-        getattr(first, name).data_ptr()
-        for name in ("pcp_restore_idx", "pcp_restore_mask", "pcp_local_idx", "pcp_local_mask")
-    ]
-    context.global_batch.num_tokens = 2
-    context.hidden_restore_idx = torch.tensor([2, 0, 0, 0])
-    context.local_token_indices = torch.tensor([1])
-    second = builder._attach_pcp(SimpleNamespace(), context)
-    assert addresses == [
-        getattr(second, name).data_ptr()
-        for name in ("pcp_restore_idx", "pcp_restore_mask", "pcp_local_idx", "pcp_local_mask")
-    ]
-    assert first.pcp_restore_idx.tolist() == [2, 0, 0, 0]
-    assert first.pcp_restore_mask.tolist() == [True, True, False, False]
-    assert first.pcp_local_idx.tolist() == [1, 0]
-    assert first.pcp_local_mask.tolist() == [True, False]
+    with patch.object(recurrent_pcp, "get_pcp_group", return_value=group):
+        metadata = builder._attach_pcp(SimpleNamespace(), context)
+    positions = torch.arange(local_tokens)
+
+    def project(hidden, passed_positions):
+        assert passed_positions is positions
+        expected = torch.zeros_like(gathered)
+        expected[: len(restore)] = gathered[restore]
+        torch.testing.assert_close(hidden, expected)
+        output = torch.empty_like(local_input)
+        recurrent_pcp.recurrent_pcp_reduce_output(hidden * 10 + 1, output, False, "kda")
+        return output
+
+    layer = SimpleNamespace(qkv_layout=None, pcp_size=2, prefix="kda", _forward_projections=project)
+    forward = SimpleNamespace(attn_metadata={"kda": metadata}, no_compile_layers={"kda": layer})
+    with (
+        patch.object(recurrent_pcp, "get_pcp_group", return_value=group),
+        patch.object(recurrent_pcp, "get_forward_context", return_value=forward),
+        patch.object(torch.ops.vllm, "pcp_gather_tokens", recurrent_pcp.pcp_gather_tokens),
+    ):
+        result = AscendKimiK3DeltaAttention.forward(layer, local_input, positions)
+    group.all_gather.assert_called_once()
+    assert group.reduce_scatter.call_count == int(use_reduce_scatter)
+    assert group.all_reduce.call_count == int(not use_reduce_scatter)
+    assert (metadata.pcp_output_indices is not None) == use_reduce_scatter
+    expected = gathered[restore][mapping].chunk(2)[rank]
+    torch.testing.assert_close(result, (expected * 10 + 1).masked_fill(local_input < 0, 0))
+
+
+def test_pcp_metadata_refresh_preserves_captured_addresses(monkeypatch):
+    monkeypatch.setattr(recurrent_pcp, "get_pcp_group", lambda: SimpleNamespace(rank_in_group=0))
+    builder = make_builder(shard_decode=True)
+    shared_restore = torch.empty(4, dtype=torch.long)
+    capture = replace(
+        make_packed_context([0, 2, 1], [0, 2, 1, 0], 2, [False]),
+        _fixed_restore_buffer=lambda count: shared_restore[:count],
+    )
+    runtime = replace(
+        make_packed_context([2, 0, 1], [2, 0, 1, 0], 2, [False]),
+        local_token_indices=torch.tensor([2]),
+        _fixed_restore_buffer=capture._fixed_restore_buffer,
+    )
+    first = builder._attach_pcp(SimpleNamespace(), capture)
+    replay = builder._attach_pcp(SimpleNamespace(), runtime)
+    assert first.pcp_output_indices.data_ptr() == replay.pcp_output_indices.data_ptr()
+    assert replay.pcp_output_indices.tolist() == [2, 0, 1, 0]
+    assert first.pcp_fixed_hidden_restore_idx.data_ptr() == replay.pcp_fixed_hidden_restore_idx.data_ptr()
+    assert replay.pcp_fixed_hidden_restore_idx.tolist() == [2, 0, 1, -1]
+    assert first.pcp_live_local_rows.data_ptr() == replay.pcp_live_local_rows.data_ptr()
+    assert replay.pcp_live_local_rows.item() == 1
 
 
 @pytest.mark.parametrize("for_capture", [False, True])
@@ -268,18 +349,14 @@ def test_pcp_metadata_refresh_preserves_captured_addresses():
         (AscendGDNPCPMetadataBuilder, AscendGDNAttentionMetadataBuilder),
     ],
 )
-def test_pcp_builder_consumes_common_metadata_context(for_capture, builder_cls, base_cls):
-    builder = make_builder(0, builder_cls=builder_cls)
-    context = SimpleNamespace(
-        local_num_tokens=2,
-        global_batch=SimpleNamespace(num_tokens=3),
-        hidden_restore_idx=torch.tensor([0, 2, 1, 0]),
-        local_token_indices=None if for_capture else torch.tensor([0, 2]),
-    )
+def test_pcp_builder_consumes_common_metadata_context(for_capture, builder_cls, base_cls, monkeypatch):
+    monkeypatch.setattr(recurrent_pcp, "get_pcp_group", lambda: SimpleNamespace(rank_in_group=0))
+    builder = make_builder(builder_cls, shard_decode=True)
+    context = make_packed_context([0, 2, 1], [0, 2, 1, 0], 2, [False])
     common = SimpleNamespace(pcp_context=context)
 
     def build_base(self, common_prefix_len, common_attn_metadata, *args, **kwargs):
-        return SimpleNamespace(pcp_context=common_attn_metadata.pcp_context)
+        return SimpleNamespace()
 
     def capture_base(self, common_attn_metadata):
         return self.build(0, common_attn_metadata)
@@ -292,9 +369,12 @@ def test_pcp_builder_consumes_common_metadata_context(for_capture, builder_cls, 
             result = builder.build_for_cudagraph_capture(common)
         else:
             result = builder.build(common_prefix_len=0, common_attn_metadata=common)
-    assert result.pcp_restore_idx.tolist() == [0, 2, 1, 0]
-    assert result.pcp_restore_mask.tolist() == [True, True, True, False]
-    assert result.pcp_local_idx.tolist() == ([0, 1] if for_capture else [0, 2])
+    assert result.pcp_needs_token_gather
+    assert result.pcp_fixed_hidden_restore_idx.tolist() == [0, 2, 1, -1]
+    assert result.pcp_output_indices.tolist() == [0, 2, 1, 0]
+    assert result.pcp_local_output_indices.data_ptr() == result.pcp_output_indices.data_ptr()
+    for buffer in ("_pcp_restore_idx", "_pcp_restore_mask", "_pcp_local_idx", "_pcp_local_mask"):
+        assert not hasattr(builder, buffer)
 
 
 def test_pcp_fake_ops_keep_shapes_traceable():
@@ -304,26 +384,9 @@ def test_pcp_fake_ops_keep_shapes_traceable():
         local = torch.empty(7, 32)
         global_tokens = torch.ops.vllm.pcp_gather_tokens(local, 2, "kda")
         assert global_tokens.shape == (14, 32)
-        assert torch.ops.vllm.pcp_scatter_tokens(global_tokens, 2, "kda").shape == local.shape
-
-
-def test_capture_capacity_counts_global_kda_tokens_without_changing_runner():
-    config = SimpleNamespace(
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=2),
-        scheduler_config=SimpleNamespace(max_num_batched_tokens=16, max_num_seqs=4),
-        compilation_config=SimpleNamespace(max_cudagraph_capture_size=4),
-    )
-
-    def init_metadata(self, spec, layers, vllm_config, device):
-        self.decode_cudagraph_max_bs = vllm_config.compilation_config.max_cudagraph_capture_size
-
-    with (
-        patch.object(AscendGDNHostMetadataBuilder, "__init__", init_metadata),
-        patch.object(recurrent_pcp, "get_pcp_group", return_value=SimpleNamespace(rank_in_group=0)),
-    ):
-        builder = KimiKDAHostMetadataBuilder(None, [], config, torch.device("cpu"))
-    assert builder.decode_cudagraph_max_bs == 8
-    assert config.compilation_config.max_cudagraph_capture_size == 4
+        output = torch.empty_like(local)
+        assert torch.ops.vllm.recurrent_pcp_reduce_output(global_tokens, output, False, "kda") is None
+        assert output.shape == local.shape
 
 
 @pytest.mark.parametrize("rank", range(4))

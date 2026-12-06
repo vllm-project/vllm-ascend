@@ -292,6 +292,44 @@ def test_ple_wrap_transposes_dim_first_state(monkeypatch: pytest.MonkeyPatch) ->
     assert conv_state.untyped_storage().data_ptr() == state.untyped_storage().data_ptr()
 
 
+@pytest.mark.parametrize("gather", [False, True])
+def test_ple_pcp_masks_fixed_padding_and_preserves_outer_residual(monkeypatch, gather):
+    from vllm_ascend.ops import recurrent_pcp
+
+    monkeypatch.setattr(ple, "_get_allow_internal_format", lambda: False)
+    monkeypatch.setattr(ple, "_set_allow_internal_format", Mock())
+    monkeypatch.setattr(ple, "wait_for_kv_layer_from_connector", Mock())
+    inputs = torch.tensor([[2.0] * 4, [99.0] * 4])
+    gathered = torch.cat((torch.tensor([[5.0] * 4, [7.0] * 4]), inputs))
+    group = SimpleNamespace(world_size=2, all_gather=Mock(return_value=gathered))
+    metadata = _DummyPLEMetadata()
+    metadata.pcp_needs_token_gather = gather
+    metadata.pcp_restore_idx = torch.tensor([0, 2, 1, 0])
+    metadata.pcp_restore_mask = torch.tensor([True, True, True, False])
+    metadata.pcp_local_idx = torch.tensor([1, 0])
+    metadata.pcp_local_mask = torch.tensor([True, False])
+
+    def dispatch(*, inputs, residual, outer_residual, **kwargs):
+        assert outer_residual is None
+        expected = [5.0, 2.0, 7.0, 0.0] if gather else [2.0, 0.0]
+        torch.testing.assert_close(inputs[:, 0], torch.tensor(expected))
+        residual.copy_(inputs + 1)
+
+    layer = _make_ple_layer(torch.zeros(3, 14, 4), dispatch)
+    attn_metadata = {layer.prefix: metadata}
+    mamba_utils = _install_ple_forward_context(monkeypatch, attn_metadata)
+    monkeypatch.setattr(mamba_utils, "is_conv_state_dim_first", lambda: False)
+    monkeypatch.setattr(ple, "get_pcp_group", lambda: group)
+    monkeypatch.setattr(recurrent_pcp, "get_pcp_group", lambda: group)
+    monkeypatch.setattr(recurrent_pcp, "get_forward_context", lambda: SimpleNamespace(attn_metadata=attn_metadata))
+    residual = torch.full_like(inputs, 10)
+    outer = torch.full_like(inputs, 20)
+    ple._wrap_ple_short_conv(Mock())(layer, inputs, residual, outer)
+
+    assert group.all_gather.call_count == int(gather)
+    torch.testing.assert_close(residual[:, 0], torch.tensor([33.0, 30.0]))
+
+
 def test_ple_wrap_is_a_noop_without_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
     updates: list[bool] = []
     monkeypatch.setattr(ple, "_get_allow_internal_format", lambda: True)
