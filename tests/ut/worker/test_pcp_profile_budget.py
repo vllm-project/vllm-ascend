@@ -218,15 +218,22 @@ def test_dcp_budget_still_covers_prefill_graph():
     assert get_pcp_profile_num_tokens(config, runner.max_num_tokens, runner.max_num_reqs) == 4096
 
 
-def test_mrv2_prewarms_bounded_moe_graphs_before_measuring_pool_slack():
+def test_mrv2_prewarms_bounded_moe_graphs_before_activation_peak():
     runner = make_runner()
     runner.ascend_config = SimpleNamespace(sparse_kv_offload_config=SimpleNamespace(enabled=False))
     runner.device = SimpleNamespace(index=0)
     runner._dummy_run = Mock()
+
+    def profile(**kwargs):
+        # The private graph pool must already be resident at the activation peak.
+        assert runner._dummy_run.call_count == 2
+        assert runner.max_num_tokens == 1392
+        snapshot.assert_not_called()
+
     with (
         patch("vllm_ascend.worker.v2.model_runner.get_mc2_tokens_capacity", return_value=None),
         patch("vllm_ascend.worker.v2.model_runner.override_mrv2_in_profile_run", return_value=nullcontext()),
-        patch.object(GPUModelRunner, "profile_run"),
+        patch.object(GPUModelRunner, "profile_run", side_effect=profile) as parent,
         patch("vllm_ascend.ops.fused_moe.prefill_graph.prefill_moe_graph_sizes", return_value=(1024, 128)),
         patch(
             "vllm_ascend.worker.v2.model_runner.torch.npu.memory_snapshot",
@@ -242,6 +249,8 @@ def test_mrv2_prewarms_bounded_moe_graphs_before_measuring_pool_slack():
             snapshot.return_value if runner._dummy_run.call_count == 2 else pytest.fail("graphs not prewarmed")
         )
         runner.profile_run()
+    parent.assert_called_once_with(randomize_inputs=False)
+    assert runner.max_num_tokens == 16384
     assert [call.args for call in runner._dummy_run.call_args_list] == [(1024,), (128,)]
     assert all(
         call.kwargs == dict(skip_attn=True, is_profile=True, skip_eplb=True)
