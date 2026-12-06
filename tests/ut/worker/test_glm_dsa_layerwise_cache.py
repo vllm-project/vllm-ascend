@@ -255,3 +255,175 @@ def test_indexer_slot_checks_capacity_after_scale_alignment():
     raw_cache = torch.empty(spec.page_size_bytes, dtype=torch.int8)
     with pytest.raises(ValueError, match=r"requires 8 bytes for aligned K/scale views, got 5 bytes"):
         AscendSFAIndexerBackend.prepare_layerwise_cache_view(raw_cache, spec, SimpleNamespace(prefix=layer_name))
+
+
+def test_glm_multigroup_layerwise_reuse_uses_unified_allocator(monkeypatch):
+    from vllm.v1.kv_cache_interface import KVCacheGroupSpec
+
+    register_all_kvcache_specs(None)
+    register_ascend_kv_cache_specs()
+    text_config = SimpleNamespace(model_type="glm_moe_dsa", num_hidden_layers=6, index_topk=2048)
+    transfer_config = KVTransferConfig(
+        kv_connector="AscendStoreConnector",
+        kv_role="kv_producer",
+        kv_connector_extra_config={
+            "backend": "memcache",
+            "use_layerwise": True,
+            "layerwise_num_shared_buffers": 2,
+            "layerwise_independent_layers": [],
+        },
+    )
+    runtime = SimpleNamespace(
+        additional_config={},
+        model_config=SimpleNamespace(
+            hf_config=text_config,
+            hf_text_config=text_config,
+            use_mla=True,
+            supports_kv_cache_grouping=False,
+            get_total_num_hidden_layers=lambda: text_config.num_hidden_layers,
+        ),
+        cache_config=SimpleNamespace(
+            cache_dtype="fp8",
+            num_gpu_blocks_override=None,
+            prefix_cache_retention_interval=0,
+            get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC,
+        ),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=1, decode_context_parallel_size=1, cp_kv_cache_interleave_size=1
+        ),
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
+        attention_config=SimpleNamespace(hisparse_config=None),
+        kv_transfer_config=transfer_config,
+    )
+    main = AscendMLAAttentionSpec(
+        block_size=128,
+        num_kv_heads=1,
+        head_size=656,
+        dtype=torch.float8_e4m3fn,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        cache_sparse_sfa_c8=True,
+    )
+    indexer = AscendSFAIndexerCacheSpec(
+        block_size=128,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=torch.float8_e4m3fn,
+        scale_dim=1,
+        scale_dtype=torch.float32,
+        cache_sparse_li_c8=True,
+        sfa_dcp_replicated_indexer_size=2,
+    )
+    main_names = [f"model.layers.{layer}.self_attn.attn" for layer in range(6)]
+    indexer_names = [f"model.layers.{layer}.self_attn.indexer.k_cache" for layer in range(6)]
+    groups = [
+        KVCacheGroupSpec(layer_names=main_names, kv_cache_spec=main),
+        KVCacheGroupSpec(layer_names=indexer_names, kv_cache_spec=indexer),
+    ]
+    builder = AscendKVCacheConfigBuilder()
+    config = builder.get_kv_cache_config_from_groups(runtime, groups, num_blocks=3)
+    reuse_layout = plan_layerwise_cache_reuse(config, runtime)
+    assert reuse_layout is not None
+    assert len(config.kv_cache_groups) == 2
+    worker_config = apply_layerwise_kv_cache_plan(config, transfer_config, reuse_layout)
+    expected_bytes = get_layerwise_reuse_backing_bytes(config)
+    assert expected_bytes == 3 * (2 * main.page_size_bytes + 2 * indexer.page_size_bytes)
+
+    attn_layers = {
+        name: SimpleNamespace(
+            prefix=name,
+            get_attn_backend=lambda is_idx=(name in indexer_names): (
+                AscendSFAIndexerBackend if is_idx else AscendSFABackend
+            ),
+        )
+        for name in main_names + indexer_names
+    }
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: attn_layers)
+    allocations = []
+
+    def _allocate(size, alignment, device):
+        backing = torch.zeros(size, dtype=torch.int8, device=device)
+        allocations.append(backing)
+        return backing
+
+    monkeypatch.setattr(attn_utils, "_allocate_int8_cache_tensor", _allocate)
+    monkeypatch.setattr(
+        attn_utils,
+        "_allocate_kv_cache",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("Must use unified allocator")),
+    )
+    monkeypatch.setattr(
+        attn_utils,
+        "_reshape_kv_cache_v2",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("Must not use legacy reshape")),
+    )
+    caches = attn_utils.allocate_kv_cache_main(worker_config, torch.device("cpu"), None, [128, 128])
+    (backing,) = allocations
+    assert backing.numel() == expected_bytes
+    assert all(view.untyped_storage().data_ptr() == backing.data_ptr() for views in caches.values() for view in views)
+    # Layer 0 and layer 2 rotate onto the same slot within each group.
+    assert caches[main_names[0]][0].data_ptr() == caches[main_names[2]][0].data_ptr()
+    assert caches[indexer_names[0]][0].data_ptr() == caches[indexer_names[2]][0].data_ptr()
+    assert caches[main_names[0]][0].data_ptr() != caches[main_names[1]][0].data_ptr()
+
+
+def test_cross_group_shared_slot_with_contiguous_backend_is_guarded(monkeypatch):
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec, KVCacheTensor
+
+    register_all_kvcache_specs(None)
+    register_ascend_kv_cache_specs()
+    spec = AscendMLAAttentionSpec(
+        block_size=4,
+        num_kv_heads=1,
+        head_size=12,
+        dtype=torch.bfloat16,
+        kv_lora_rank=8,
+        qk_rope_head_dim=4,
+    )
+    names = ["model.layers.0.self_attn.attn", "model.layers.1.self_attn.attn"]
+    slot_bytes = 3 * spec.page_size_bytes
+    config = KVCacheConfig(
+        num_blocks=3,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=slot_bytes,
+                layers=names,
+                offset=0,
+                layer_stride=0,
+                block_stride=spec.page_size_bytes,
+            )
+        ],
+        kv_cache_groups=[KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec) for name in names],
+    )
+    layers = {name: SimpleNamespace(get_attn_backend=lambda: AscendSFABackend, num_heads=1) for name in names}
+    runtime = SimpleNamespace(
+        additional_config={},
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="glm_moe_dsa")),
+        cache_config=SimpleNamespace(cache_dtype="auto"),
+        compilation_config=SimpleNamespace(static_forward_context=layers),
+        kv_transfer_config=None,
+    )
+
+    _, _, attn_groups = attn_utils._resolve_cache_attention_groups(runtime, config, [4, 4])
+    backing = torch.zeros(slot_bytes, dtype=torch.int8)
+    with pytest.raises(ValueError, match="cannot share a physical slot across KV cache groups"):
+        attn_utils.create_kv_cache_runtime_views(config, backing, attn_groups, [4, 4], {})
+
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
+    monkeypatch.setattr(attn_utils, "get_layerwise_reuse_layout", lambda _cfg: SimpleNamespace())
+    monkeypatch.setattr(
+        attn_utils,
+        "_allocate_kv_cache",
+        lambda *_args, **_kwargs: {name: backing for name in names},
+    )
+    monkeypatch.setattr(
+        attn_utils,
+        "unified_allocate_kv_cache",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("Cross-group slot must use legacy fallback")),
+    )
+    monkeypatch.setattr(attn_utils, "_reshape_kv_cache_v2", lambda **kw: kw["kv_cache_raw_tensors"])
+    assert attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), None, [4, 4]) == {
+        name: backing for name in names
+    }
