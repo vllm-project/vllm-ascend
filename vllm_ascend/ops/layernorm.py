@@ -18,9 +18,14 @@
 import torch
 from torch import nn
 from vllm.config import get_current_vllm_config
+from vllm.model_executor.layers.fusion.quant_activation import (
+    QuantizedActivation,
+)
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm, RMSNorm, RMSNormGated
+from vllm.model_executor.layers.linear import LinearBase
 
 from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.model_executor.fusion.fused_norm_quant import fused_norm_quant, get_ascend_input_quant_key
 from vllm_ascend.ops.triton.layernorm_gated import layer_norm_fwd_npu
 from vllm_ascend.utils import enable_custom_op
 
@@ -111,6 +116,22 @@ class AscendRMSNorm(RMSNorm):
 
         return x
 
+    def forward_fused(
+        self,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor,
+        linear: LinearBase,
+    ) -> tuple[QuantizedActivation, torch.Tensor] | tuple[torch.Tensor, torch.Tensor]:
+        key = get_ascend_input_quant_key(linear)
+        if (
+            hidden_states.dtype in (torch.bfloat16, torch.float16)
+            and hidden_states.ndim == 2
+            and getattr(linear, "custom_op", None) is None
+            and key is not None
+        ):
+            return fused_norm_quant(key, self, hidden_states, residual, linear, self.weight)
+        return self(hidden_states, residual)
+
 
 class AscendGemmaRMSNorm(GemmaRMSNorm):
     def forward_oot(
@@ -127,6 +148,22 @@ class AscendGemmaRMSNorm(GemmaRMSNorm):
         x = DeviceOperator.npu_gemma_rms_norm(x, self.weight, self.variance_epsilon)
 
         return x
+
+    def forward_fused(
+        self,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor,
+        linear: LinearBase,
+    ) -> tuple[QuantizedActivation | torch.Tensor, torch.Tensor]:
+        key = get_ascend_input_quant_key(linear)
+        if (
+            hidden_states.dtype in (torch.bfloat16, torch.float16)
+            and hidden_states.ndim == 2
+            and getattr(linear, "custom_op", None) is None
+            and key is not None
+        ):
+            return fused_norm_quant(key, self, hidden_states, residual, linear, 1.0 + self.weight)
+        return self(hidden_states, residual)
 
 
 class LayerNormFn(torch.autograd.Function):
