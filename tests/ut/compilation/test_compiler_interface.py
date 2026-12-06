@@ -156,8 +156,8 @@ def _stub_npu_fx(load_result):
             return load_result
 
     mod = ModuleType("npugraph_ex.npu_fx_compiler")
-    mod._CompiledFxArtifacts = _CompiledFxArtifacts
-    mod._CompiledFxGraph = _CompiledFxGraph
+    mod._CompiledFxArtifacts = _CompiledFxArtifacts  # type: ignore[attr-defined]
+    mod._CompiledFxGraph = _CompiledFxGraph  # type: ignore[attr-defined]
     prev_npugraph = sys.modules.get("npugraph_ex")
     prev_npu_fx = sys.modules.get("npugraph_ex.npu_fx_compiler")
     if prev_npugraph is None:
