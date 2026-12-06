@@ -26,7 +26,8 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
-from vllm.config import DeviceConfig, KVTransferConfig
+from pydantic import ValidationError
+from vllm.config import DeviceConfig, KernelConfig, KVTransferConfig
 from vllm.config import VllmConfig as _VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 
@@ -2212,6 +2213,48 @@ class TestTopLevelSwitchTypeValidation(TestBase):
 
             self.assertIs(get_ascend_config(), target)
             self.assertTrue(is_mega_moe_supported())
+
+    @_clean_up
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    @patch.object(AscendConfig, "derive_and_validate")
+    def test_deepgemm_uses_mode_3_without_cann(self, _derive, _platform):
+        for options in ({}, {"enable_fused_mc2": 3}):
+            with self.subTest(options=options):
+                vc = VllmConfig(kernel_config=KernelConfig(moe_backend="deep_gemm_mega_moe"))
+                vc.additional_config = options
+                with patch("vllm_ascend.ascend_config.importlib.util.find_spec", return_value=None):
+                    config = init_ascend_config(vc)
+                self.assertTrue(config.deepgemm_mega_moe)
+                self.assertTrue(config.megamoe_shared_expert_fusion)
+                self.assertEqual(config.enable_fused_mc2, 1)
+                self.assertFalse(config._megamoe_supported)
+
+    @_clean_up
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_deepgemm_rejects_conflicting_mc2_options(self, _platform):
+        vc = VllmConfig(kernel_config=KernelConfig(moe_backend="deep_gemm_mega_moe"))
+        for mode in (0, 1, 2):
+            vc.additional_config = {"enable_fused_mc2": mode}
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "requires enable_fused_mc2=3"):
+                init_ascend_config(vc)
+
+        vc.additional_config = {"mc2_comm_alg": "hierarchy"}
+        with self.assertRaisesRegex(ValueError, "cannot be used with mc2_comm_alg='hierarchy'"):
+            init_ascend_config(vc)
+
+    @_clean_up
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_deepgemm_is_an_unknown_additional_config_key(self, _platform):
+        vc = VllmConfig()
+        vc.additional_config = {"deepgemm_mega_moe": True}
+        with (
+            patch("vllm_ascend.ascend_config.importlib.util.find_spec", return_value=None),
+            self.assertRaises(ValidationError) as caught,
+        ):
+            init_ascend_config(vc)
+        (error,) = caught.exception.errors()
+        self.assertEqual(error["loc"], ("deepgemm_mega_moe",))
+        self.assertEqual(error["type"], "unexpected_keyword_argument")
 
     @_clean_up
     @patch(

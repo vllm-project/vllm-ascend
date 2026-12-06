@@ -12,6 +12,53 @@ Starting from [PR #9064](https://github.com/vllm-project/vllm-ascend/pull/9064),
 - **Recommendation**: Use `--additional-config` for new deployments and migrate existing configurations
 - **Future Plan**: Environment variables will be **removed** in a future release; only `--additional-config` will be supported
 
+## DeepGEMM MegaMoE
+
+On Ascend 950 (A5), select the DeepGEMM backend for DeepSeek V4 family
+checkpoints with routed MXFP4 experts. Use TP1, linear expert placement,
+and at least two expert-parallel ranks.
+
+```bash
+--enable-expert-parallel --kernel-config '{"moe_backend":"deep_gemm_mega_moe"}'
+```
+
+This selects fused MC2 mode 3 automatically. If you specify
+`enable_fused_mc2`, set it to `3`. Hierarchical MC2 communication is
+incompatible with this backend. If an EP rank reports a positive Cube-core
+count other than 32, the worker uses the standard mode-3 backend.
+
+Use the bundled November (v0.1.6) DeepGEMM-Ascend build for A5. For independent
+testing, apply the shared DeepGEMM build change first and rebuild the vLLM Ascend
+native extension from the resulting checkout. Install the optional runtime dependency
+with `pip install 'vllm-ascend[deepgemm]'`.
+With the November DeepGEMM release, `deepgemm_mega_moe_low_latency` in
+`--additional-config` can be omitted for automatic selection, or set to
+`false` for the regular kernel or `true` for low latency. Use the same
+setting on all ranks in each expert-parallel group. Set the decode group
+to low latency only when the per-rank scheduler token budget is at most
+4096 and routing selects distinct experts per token.
+
+On supported DeepSeek V4.1 main and draft layers, BF16 MegaGate writes
+INT64 expert IDs and FP32 routing weights directly into the MegaMoE symmetric
+buffer for 384 experts with top-6 and 128 experts with top-3 sqrtsoftplus
+routing. Quantization runs before MegaGate. Hash routing, active multimodal
+routing, route capture and remapped expert placement use the existing router.
+
+When the MegaMHC integration is also enabled, set
+`enable_deepgemm_mhc_fp8_handoff` to use MegaMHC's native MXFP8 activations
+and packed E8M0 scales on eligible layers. The native scale rounding can
+produce different values from CANN dynamic MX quantization. The default
+continues to use CANN quantization. The handoff requires TP 1, no MoE sequence
+parallelism, and unchanged input rows after DP alignment. It uses the original
+quantization path when the installed MegaMHC or the active routing does not
+support the handoff.
+
+| Additional config | Type | Default | Behavior |
+| --- | --- | --- | --- |
+| `deepgemm_mega_moe_low_latency` | bool or null | `null` | Select regular (`false`), low latency (`true`) or auto (`null`). |
+| `enable_deepgemm_mega_gate` | bool | `false` | Use BF16 MegaGate with MegaMoE for eligible routing layers. Compatible with each MegaMoE mode. When forced expert balancing is enabled for profiling, eligible layers retain MegaGate weights and use deterministic balanced expert IDs. |
+| `enable_deepgemm_mhc_fp8_handoff` | bool | `false` | Use native MegaMHC activation quantization with an enabled BF16 MegaGate and DeepGEMM MegaMoE. |
+
 ## How to use
 
 With either online mode or offline mode, users can use additional configuration. Take Qwen3 as an example:
