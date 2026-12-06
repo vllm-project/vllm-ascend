@@ -1786,3 +1786,108 @@ def test_token_repeat_empty_chunk_leaves_no_orphan_state(tmp_path: Path):
 
     RequestGuardStore.reset_for_tests()
     RequestIoSnapshotManager.reset_for_tests()
+def _spec_detector(tmp_path: Path, *, window: int = 4) -> SpecAcceptanceDetector:
+    from vllm_ascend.observability.runtime_config.config import RuntimeConfig
+    from vllm_ascend.observability.runtime_guard.io import RequestIoSnapshotManager
+    from vllm_ascend.observability.runtime_guard.state import RequestGuardStore
+
+    RequestGuardStore.reset_for_tests()
+    RequestIoSnapshotManager.reset_for_tests()
+    cfg = RuntimeConfig(
+        config_path=tmp_path / f"c_spec_{window}.json",
+        report_dir=tmp_path / f"r_spec_{window}",
+        ensure_file=True,
+        hot_reload=False,
+    )
+    sec = cfg._data["detector"]["spec_acceptance"]
+    sec["enabled"] = True
+    sec["window"] = window
+    det = SpecAcceptanceDetector(runtime_config=cfg, runner=SimpleNamespace(tp_rank=0))
+    det.refresh_from_config()
+    return det
+
+
+def test_spec_acceptance_detects_low_acceptance_after_window_fills(tmp_path: Path, monkeypatch):
+    """Degraded steps trigger the low-side alert once the window rolls in.
+
+    Also covers the defensive get_pp_group fallback: the parallel-state
+    lookup raises (no initialized groups) and detection still proceeds,
+    mirroring rank_gate's runner_tp_rank fallback.
+    """
+    import vllm_ascend.observability.runtime_guard.detector.spec_acceptance as spec_mod
+
+    def _boom():
+        raise RuntimeError("no parallel state in test")
+
+    monkeypatch.setattr(spec_mod, "get_pp_group", _boom)
+
+    det = _spec_detector(tmp_path, window=4)
+
+    # Four healthy steps (3 accepted of draft_len 3, bonus included in acc).
+    for _ in range(4):
+        assert det.check_one(0, "r", None, accepted_token_num=3, sampled_ids=[1, 2, 3, 4], draft_len_hint=3) is None
+    st = det._history["r"]
+    assert len(st) == 4 and st[-1][0] == 2  # accepted_draft = acc - bonus
+
+    # Two degraded steps dilute the window (rate 0.5, then 0.33) — no alert.
+    for _ in range(2):
+        assert det.check_one(0, "r", None, accepted_token_num=1, sampled_ids=[5], draft_len_hint=3) is None
+    # Third degraded step rolls the window into [2,0,0,0]:
+    # rate = 2/12 = 0.167 < 0.3 and len = 2/4 < 1.4 -> alert.
+    alert = det.check_one(0, "r", None, accepted_token_num=1, sampled_ids=[6], draft_len_hint=3)
+    assert alert is not None
+    assert alert.incident_type == "spec_acceptance"
+    assert alert.detail["acceptance_rate"] == 0.16666666666666666
+    assert alert.detail["acceptance_len"] == 0.5
+    assert alert.detail["accepted_draft_count"] == 0
+
+    RequestGuardStore.reset_for_tests()
+    RequestIoSnapshotManager.reset_for_tests()
+
+
+def test_spec_acceptance_clamps_corrupt_accepted_count(tmp_path: Path, monkeypatch):
+    """acc beyond draft_len + 1 is clamped so rate cannot exceed 1.0."""
+    import vllm_ascend.observability.runtime_guard.detector.spec_acceptance as spec_mod
+
+    def _boom():
+        raise RuntimeError("no parallel state in test")
+
+    monkeypatch.setattr(spec_mod, "get_pp_group", _boom)
+    det = _spec_detector(tmp_path, window=4)
+
+    # Warm the window with fully-accepted steps (acc=4: 3 drafts + bonus).
+    for _ in range(3):
+        assert det.check_one(0, "r", None, accepted_token_num=4, sampled_ids=[1, 2, 3, 4], draft_len_hint=3) is None
+    # Corrupt count: acc=10 with draft_len=3 -> accepted_draft clamps to 3,
+    # so rate stays at 1.0 instead of inflating to 3.0. The high side trips
+    # (rate 1.0 > 0.96, len 3.0 > 2.8) and the report shows the clamped count.
+    alert = det.check_one(0, "r", None, accepted_token_num=10, sampled_ids=[1, 2, 3, 4], draft_len_hint=3)
+    assert alert is not None
+    assert alert.detail["accepted_draft_count"] == 3
+    assert alert.detail["acceptance_rate"] == 1.0
+
+    RequestGuardStore.reset_for_tests()
+    RequestIoSnapshotManager.reset_for_tests()
+
+
+def test_spec_acceptance_rejects_contradictory_thresholds(tmp_path: Path):
+    """low >= high (either axis) rejects the whole update, keeping defaults."""
+    det = _spec_detector(tmp_path, window=4)
+    assert det._low_threshold == 0.3 and det._high_threshold == 0.96
+    assert det._len_low_threshold == 1.4 and det._len_high_threshold == 2.8
+
+    # Contradictory rate thresholds: update rejected, previous values kept.
+    det._apply_detector_values(lambda k, d: {"low_threshold": 0.9, "high_threshold": 0.5}.get(k, d))
+    assert det._low_threshold == 0.3 and det._high_threshold == 0.96
+
+    # Contradictory length thresholds: same rejection.
+    det._apply_detector_values(lambda k, d: {"len_low_threshold": 2.9, "len_high_threshold": 1.0}.get(k, d))
+    assert det._len_low_threshold == 1.4 and det._len_high_threshold == 2.8
+
+    # A valid update still applies (and the rejected fields stay rejected).
+    det._apply_detector_values(lambda k, d: {"low_threshold": 0.2, "len_low_threshold": 1.0}.get(k, d))
+    assert det._low_threshold == 0.2 and det._len_low_threshold == 1.0
+    assert det._high_threshold == 0.96 and det._len_high_threshold == 2.8
+
+    RequestGuardStore.reset_for_tests()
+    RequestIoSnapshotManager.reset_for_tests()
