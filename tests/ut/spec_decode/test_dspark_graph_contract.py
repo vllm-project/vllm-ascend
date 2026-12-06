@@ -41,6 +41,7 @@ def test_flash_attn_graph_replay_uses_device_metadata_without_host_updates(monke
     replay = MagicMock(return_value=object())
     monkeypatch.setattr(DFlashCudaGraphManager, "run_fullgraph", replay)
     desc = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=24, num_reqs=3)
+    manager.graphs = {desc: SimpleNamespace(tasks=[])}
 
     assert manager.run_fullgraph(desc) is replay.return_value
     replay.assert_called_once_with(desc)
@@ -190,9 +191,9 @@ def test_dspark_full_replay_builds_v41_metadata_once(monkeypatch, graph_mode, ba
     monkeypatch.setattr(speculator_module, "build_attn_metadata_wrapper", nullcontext)
     monkeypatch.setattr(speculator_module, "build_attn_metadata_factory", lambda *_args, **_kwargs: nullcontext())
     monkeypatch.setattr(AscendDSparkSpeculator, "attn_vllm_config", property(lambda self: self.vllm_config))
-    monkeypatch.setattr(aclgraph_module, "use_updatable_graph", lambda _backend: False)
     manager = DFlashAclGraphManager.__new__(DFlashAclGraphManager)
-    manager._graph_replay = MagicMock(return_value=object())
+    manager._updatable_graph_replay = MagicMock(return_value=object())
+
     seq_lens = torch.tensor([20, 30, 40])
     speculator = _speculator(
         query_cudagraph_manager=manager,
@@ -207,6 +208,7 @@ def test_dspark_full_replay_builds_v41_metadata_once(monkeypatch, graph_mode, ba
     )
     manager.speculator = speculator
     desc = BatchExecutionDescriptor(cg_mode=graph_mode, num_tokens=32, num_reqs=4)
+    manager.graphs = {desc: SimpleNamespace(tasks=[object()])}
 
     with dflash_module.draft_metadata_request_count(speculator, 3):
         result = speculator._build_uniform_attn_metadata(desc, 3, 8, seq_lens, step=8, causal=False)
@@ -214,7 +216,7 @@ def test_dspark_full_replay_builds_v41_metadata_once(monkeypatch, graph_mode, ba
         assert parent_build.call_count == expected_proposal_builds
         if graph_mode == CUDAGraphMode.FULL and backends:
             assert manager.run_fullgraph(desc) is manager._graph_replay.return_value
-            manager._graph_replay.assert_called_once_with(desc, backends[0], 32, [metadata])
+            manager._updatable_graph_replay.assert_called_once_with(manager.graphs[desc], desc, [metadata])
             assert parent_build.call_count == expected_proposal_builds + 1
             replay_inputs = parent_build.call_args.kwargs
             assert replay_inputs["batch_desc"].num_reqs == 4
@@ -251,60 +253,6 @@ def test_update_draft_metadata_refreshes_all_padded_query_lengths(query_count, n
         assert value.block_tables is None
 
 
-def test_replay_installs_forward_context_before_accessing_extra_ctx(monkeypatch):
-    class _ContextProxy:
-        active = False
-
-        def __getattr__(self, name):
-            if not self.active:
-                raise AssertionError("forward context accessed before installation")
-            return self.__dict__.get(name, False)
-
-        def __setattr__(self, name, value):
-            if name != "active" and not self.active:
-                raise AssertionError("forward context accessed before installation")
-            object.__setattr__(self, name, value)
-
-    proxy = _ContextProxy()
-
-    @contextmanager
-    def _set_forward_context(*args, **kwargs):
-        counts = kwargs["num_tokens_across_dp"]
-        assert counts.device.type == "cpu"
-        assert counts.tolist() == [7]
-        proxy.active = True
-        try:
-            yield
-        finally:
-            proxy.active = False
-
-    speculator = SimpleNamespace(
-        num_query_per_req=7,
-        input_batch=SimpleNamespace(seq_lens_cpu_upper_bound=object()),
-        build_draft_attn_metadatas=lambda *args: {"draft.0": object()},
-        attn_backends={"draft.0": _BackendA},
-        dp_size=1,
-        model_state=SimpleNamespace(attn_metadata={}),
-        speculative_config=object(),
-    )
-    manager = DFlashAclGraphManager.__new__(DFlashAclGraphManager)
-    manager.speculator = speculator
-    manager.update_stream = SimpleNamespace(wait_stream=lambda stream: None)
-    manager.device = torch.device("cpu")
-    manager.vllm_config = object()
-
-    monkeypatch.setattr(aclgraph_module, "_EXTRA_CTX", proxy)
-    monkeypatch.setattr(aclgraph_module, "set_forward_context", _set_forward_context)
-    monkeypatch.setattr(aclgraph_module, "get_forward_context", lambda: object())
-    monkeypatch.setattr(aclgraph_module, "update_full_graph_params", lambda *args, **kwargs: None)
-    monkeypatch.setattr(torch.npu, "current_stream", lambda: object())
-    monkeypatch.setattr(DFlashCudaGraphManager, "run_fullgraph", lambda self, desc: "replayed")
-
-    desc = SimpleNamespace(num_tokens=7, num_reqs=1, cg_mode=object())
-    assert manager.run_fullgraph(desc) == "replayed"
-    assert proxy.active is False
-
-
 @pytest.mark.parametrize("module", [speculator_module, dflash_module], ids=["dspark", "dflash"])
 @pytest.mark.parametrize("enforce_eager", [False, True])
 def test_draft_graph_manager_binds_speculator_and_update_stream(monkeypatch, module, enforce_eager):
@@ -327,26 +275,6 @@ def test_draft_graph_manager_binds_speculator_and_update_stream(monkeypatch, mod
     assert speculator.query_cudagraph_manager.update_stream is speculator.update_stream
 
 
-@pytest.mark.parametrize("needs_capture", [False, True])
-def test_dflash_graph_params_use_actual_captured_token_sizes(monkeypatch, needs_capture):
-    def initialize(self, *args):
-        sizes = (21, 14, 21) if needs_capture else ()
-        self._capture_descs = {CUDAGraphMode.FULL: [SimpleNamespace(num_tokens=size) for size in sizes]}
-
-    monkeypatch.setattr(DFlashCudaGraphManager, "__init__", initialize)
-    monkeypatch.setattr(DFlashCudaGraphManager, "needs_capture", lambda self: needs_capture)
-    set_params = MagicMock()
-    monkeypatch.setattr(aclgraph_module, "set_draft_graph_params", set_params)
-
-    manager = DFlashAclGraphManager(object(), torch.device("cpu"), CUDAGraphMode.FULL_DECODE_ONLY, {7: 3})
-
-    assert manager.capture_sizes == ([14, 21] if needs_capture else [])
-    if needs_capture:
-        set_params.assert_called_once_with([14, 21])
-    else:
-        set_params.assert_not_called()
-
-
 def test_dflash_updatable_replay_resolves_current_metadata_before_replay(monkeypatch):
     events = []
     metadata, tasks, result, stream = object(), object(), object(), object()
@@ -360,7 +288,6 @@ def test_dflash_updatable_replay_resolves_current_metadata_before_replay(monkeyp
     )
     manager.graphs = {desc: graph}
     manager.update_stream = SimpleNamespace(wait_stream=lambda current: events.append(("wait", current)))
-    monkeypatch.setattr(aclgraph_module, "use_updatable_graph", lambda backend: True)
     monkeypatch.setattr(torch.npu, "current_stream", lambda: stream)
     context_source = MagicMock(return_value=metadata)
     monkeypatch.setattr(aclgraph_module, "ContextSource", context_source)

@@ -4,9 +4,8 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 import torch
-from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
-from vllm.forward_context import get_forward_context, set_forward_context
 from vllm.logger import logger
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.block_table import BlockTables
@@ -20,17 +19,11 @@ from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.spec_decode.autoregressive.cudagraph_utils import SpeculatorCudaGraphManager
 from vllm.v1.worker.utils import AttentionGroup
 
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType, select_moe_comm_method
-from vllm_ascend.compilation.acl_graph import (
-    set_draft_graph_params,
-    set_draft_graph_prefill_params,
-    update_full_graph_params,
-)
+from vllm_ascend.ascend_forward_context import MoECommType, select_moe_comm_method
 from vllm_ascend.compilation.updatable_graph import UpdatableGraph
-from vllm_ascend.utils import is_drafter_moe_model, use_updatable_graph
+from vllm_ascend.utils import is_drafter_moe_model
 from vllm_ascend.worker.v2.aclgraph_utils import (
     AscendGraphManagerMixin,
-    collect_sorted_captured_token_sizes,
     model_capture_wrapper,
 )
 from vllm_ascend.worker.v2.utils import communicator_switch
@@ -102,19 +95,9 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
         # AscendTargetDependentARSpeculator attaches it after construction so replay
         # can rebuild draft metadata and update graph parameters.
         self.speculator: Any = None
-        # The attention backend keys its per-size graph params by the actual
-        # captured token counts (rounded up to decode_query_len when using
-        # speculative decoding), so derive them from the capture descriptors
-        # instead of the raw config sizes.
-        self.capture_sizes = collect_sorted_captured_token_sizes(self._capture_descs)
         # Upstream uses num_speculative_steps + 1 as the draft-prefill query
         # length and 1 for draft decode.
         self.is_draft_model_prefill = decode_query_len > 1
-        if super().needs_capture():
-            if self.is_draft_model_prefill:
-                set_draft_graph_prefill_params(self.capture_sizes)
-            else:
-                set_draft_graph_params(self.capture_sizes)
 
     def capture(
         self,
@@ -186,68 +169,22 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
 
     def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """Replay the draft ACL graph and update its attention parameters."""
-        num_tokens = desc.num_tokens
         logger.info_once(
             "ACL graph replay is active for the V2 draft model (%s, logged once per phase).",
             "prefill" if self.is_draft_model_prefill else "decode",
         )
+        graph = self.graphs[desc]
         assert self.update_stream is not None
-
-        attn_backend = self.speculator.attn_backend
-        draft_vllm_config = self.speculator.draft_vllm_config
         draft_attn_metadatas = self.speculator.build_draft_attn_metadatas(
             desc.num_reqs,
             desc.num_tokens,
             self.is_draft_model_prefill,
         )
-        if use_updatable_graph(attn_backend):
-            return self._updatable_graph_replay(desc, draft_attn_metadatas)
-        else:
-            # This will be removed once the refactoring is fully complete.
-            return self._graph_replay(desc, attn_backend, num_tokens, draft_vllm_config, draft_attn_metadatas)
+        if not graph.tasks:
+            return super().run_fullgraph(desc)
+        return self._updatable_graph_replay(graph, desc, draft_attn_metadatas)
 
-    def _graph_replay(self, desc, attn_backend, num_tokens, draft_vllm_config, draft_attn_metadatas):
-        self.update_stream.wait_stream(torch.npu.current_stream())
-        ret = super().run_fullgraph(desc)
-        # Mirror vLLM's DP graph-replay token-count metadata.
-        num_tokens_across_dp = torch.full([self.speculator.dp_size], num_tokens)
-        attn_metadata = self.speculator.model_state.attn_metadata
-        # Attention graph updates must see the draft ModelConfig.
-        # set_forward_context() does not update the current VllmConfig.
-        # TODO: Remove this explicit current-config scope once ACL graph replay
-        # passes VllmConfig directly through the graph-update interfaces.
-        with (
-            set_current_vllm_config(draft_vllm_config),
-            set_forward_context(
-                attn_metadata,
-                draft_vllm_config,
-                num_tokens=num_tokens,
-                cudagraph_runtime_mode=desc.cg_mode,
-                num_tokens_across_dp=num_tokens_across_dp,
-                batch_descriptor=None,  # Full graph model don't need batch_descriptor
-                slot_mapping=None,
-            ),
-        ):
-            # Select the draft prefill/decode graph-parameter pool.
-            _EXTRA_CTX.is_draft_model = True
-            _EXTRA_CTX.is_draft_model_prefill = self.is_draft_model_prefill
-
-            forward_context = get_forward_context()
-            assert attn_backend is not None, "Speculator attention backend is not initialized"
-            update_full_graph_params(
-                # FIXME(Ronald1995): support hybrid attn backend
-                attn_backend,
-                self.update_stream,
-                forward_context,
-                num_tokens,
-                draft_vllm_config,
-                self.speculator.speculative_config,
-                draft_attn_metadatas=draft_attn_metadatas,
-            )
-        return ret
-
-    def _updatable_graph_replay(self, desc, draft_attn_metadatas):
-        graph = self.graphs[desc]
+    def _updatable_graph_replay(self, graph, desc, draft_attn_metadatas):
         assert isinstance(graph, UpdatableGraph)
         source = self.speculator.build_param_source(
             desc.num_reqs,
