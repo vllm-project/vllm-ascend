@@ -15,6 +15,7 @@ import pytest
 import requests
 import vllm
 
+from tests.e2e.common.single_node.hixl_comm_resources import prepare_hixl_pd_commands
 from tests.e2e.common.single_node.kv_pool_runtime import (
     create_single_node_kv_pool_manager,
 )
@@ -37,6 +38,7 @@ from tests.e2e.conftest import (
     RemoteEPDServer,
     RemoteOpenAIServer,
     RemotePDServer,
+    _get_pd_server_required_devices,
 )
 from tests.e2e.nightly.scripts.result_postprocess import postprocess_benchmark_results
 from tools.aisbench import run_aisbench_cases
@@ -785,23 +787,29 @@ async def _run_single_node(config: SingleNodeConfig) -> None:
         if ProfileSpec.from_env().enabled:
             logger.warning("Profiling is not supported for the single-node PD service mode")
             (profile_root() / "serve_manifest.json").unlink(missing_ok=True)
-        prefiller_ports, decoder_ports = _pd_ports_by_role(config.pd_server_cmds)
-        with (
-            kv_pool_manager,
-            RemotePDServer(
-                vllm_serve_args=config.pd_server_cmds,
-                env_dict={**config.envs, **kv_pool_manager.server_envs},
-                env_dicts=config.pd_server_envs or None,
-            ),
-            DisaggPDProxy(
-                port=config.proxy_port,
-                prefiller_ports=prefiller_ports,
-                decoder_ports=decoder_ports,
-                env_dict=config.envs,
-            ) as proxy,
-        ):
-            await _dispatch_tests(config, proxy)
-            await _run_benchmarks_and_spec_decode(config, proxy, proxy.port)
+        pd_cmds = config.pd_server_cmds
+        prefiller_ports, decoder_ports = _pd_ports_by_role(pd_cmds)
+        with kv_pool_manager:
+            pd_env = {**config.envs, **kv_pool_manager.server_envs}
+            if config.extra_config.get("prepare_hixl_comm_resources") is True:
+                if [_get_pd_server_required_devices(cmd) for cmd in pd_cmds] != [4, 4]:
+                    raise ValueError("HIXL discovery requires two four-device P/D instances")
+                pd_cmds = prepare_hixl_pd_commands(pd_cmds, pd_env)
+            with (
+                RemotePDServer(
+                    vllm_serve_args=pd_cmds,
+                    env_dict=pd_env,
+                    env_dicts=config.pd_server_envs or None,
+                ),
+                DisaggPDProxy(
+                    port=config.proxy_port,
+                    prefiller_ports=prefiller_ports,
+                    decoder_ports=decoder_ports,
+                    env_dict=config.envs,
+                ) as proxy,
+            ):
+                await _dispatch_tests(config, proxy)
+                await _run_benchmarks_and_spec_decode(config, proxy, proxy.port)
         return
 
     # Standard OpenAI service mode
