@@ -361,7 +361,10 @@ class BaseKVPoolWorker(ABC):
         groups = []
         for group_id in self.cacheable_group_ids:
             group = self.kv_cache_config.kv_cache_groups[group_id]
-            if not group.host_resident and group.role != KVCacheGroupRole.HISPARSE_INDEXER:
+            is_source = (
+                group.role == KVCacheGroupRole.HISPARSE_SOURCE if vllm_version_is("0.34.0") else group.host_resident
+            )
+            if not is_source and group.role != KVCacheGroupRole.HISPARSE_INDEXER:
                 raise ValueError(f"Invalid HiSparse PCP group {group_id}: role={group.role}")
             groups.append((group_id, self.get_group_tp_size(group_id)))
         return tuple(groups)
