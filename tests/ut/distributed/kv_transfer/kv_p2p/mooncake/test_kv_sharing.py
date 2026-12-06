@@ -76,18 +76,27 @@ def make_gqa_caches(owners: list[str], num_blocks: int, *, fill: bool) -> dict[s
     return {name: [tensor(), tensor()] for name in owners}
 
 
-def make_kv_cache_config(num_blocks: int, spec, caches: Mapping[str, object]) -> KVCacheConfig:
-    """The scheduler's view: owners only, KV-sharing layers appear nowhere."""
+def make_kv_cache_config(
+    num_blocks: int, groups: list[KVCacheGroupSpec], caches: Mapping[str, object], *, host_num_blocks: int | None = None
+) -> KVCacheConfig:
+    """Describe each owner's allocation with the block count for its memory pool."""
+    host_layers = {name for group in groups if group.host_resident for name in group.layer_names}
     tensors = []
     for name, cache in caches.items():
         size = sum(view.nbytes for view in as_kv_cache_tensors(cache))
+        host = name in host_layers
+        blocks = host_num_blocks if host else num_blocks
+        assert blocks is not None
         tensors.append(
-            make_kv_cache_tensor(size=size, layers=[name], layer_stride=size, block_stride=size // num_blocks)
+            make_kv_cache_tensor(
+                size=size, layers=[name], layer_stride=size, block_stride=size // blocks, host_resident=host
+            )
         )
     return KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=tensors,
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=list(caches), kv_cache_spec=spec)],
+        kv_cache_groups=groups,
+        hisparse_host_num_blocks=host_num_blocks,
     )
 
 
@@ -127,7 +136,7 @@ def make_worker(
     worker.vllm_config = make_vllm_config(sharing_targets)
     worker.ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=1))
     worker.pcp_rank, worker.tp_rank, worker.tp_size = 0, 0, 1
-    worker.kv_cache_config = make_kv_cache_config(num_blocks, spec, caches)
+    worker.kv_cache_config = make_kv_cache_config(num_blocks, [KVCacheGroupSpec(list(caches), spec)], caches)
     worker.engine_id, worker.te_rpc_port = engine_id, 9000
     worker.block_size, worker.side_channel_host, worker.handshake_port = BLOCK_SIZE, "127.0.0.1", 5000
     worker.xfer_handshake_metadata = None
@@ -197,17 +206,19 @@ def make_consumer_thread(worker: MooncakeBaseConnectorWorker, engine: object) ->
     )
 
 
-def serve_producer_metadata(monkeypatch: pytest.MonkeyPatch, producer: MooncakeBaseConnectorWorker) -> None:
+def serve_producer_metadata(
+    monkeypatch: pytest.MonkeyPatch, *producers: MooncakeBaseConnectorWorker, dcp_size: int = 1
+) -> None:
     """Answer the consumer's metadata request with what the producer publishes."""
     sending = MooncakeSchedulerSendingThread(
         host="127.0.0.1",
         port=6000,
         engine_id="engine-p",
-        metadata={0: producer.xfer_handshake_metadata},
-        tp_size=1,
+        metadata={rank: producer.xfer_handshake_metadata for rank, producer in enumerate(producers)},
+        tp_size=len(producers),
         pp_size=1,
         pcp_size=1,
-        dcp_size=1,
+        dcp_size=dcp_size,
         use_kv_pp=False,
         ready_event=threading.Event(),
     )

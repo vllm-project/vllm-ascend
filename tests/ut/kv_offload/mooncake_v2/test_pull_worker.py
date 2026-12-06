@@ -77,6 +77,7 @@ def make_thread(*, thread_cls=MooncakePullRecvingThread, **overrides: object) ->
     thread.group_indices = [0]
     thread.spec_indices = [0]
     thread.layer_block_sizes = [16]
+    thread.kv_cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(host_resident=False)])
     thread.kv_cache_specs = [make_full_spec()]
     thread.local_metadata = make_transfer_metadata()
     thread.kv_caches_base_addr = [[1000]]
@@ -224,6 +225,81 @@ def test_pcp_dcp_selects_one_complete_replica_group() -> None:
     )
 
     assert result == [(2, [10], [20]), (3, [11], [20])]
+
+
+@pytest.mark.parametrize("host_resident", [False, True])
+def test_dcp_pull_transfers_tail_page_for_host_import(host_resident: bool) -> None:
+    thread = make_thread()
+    thread.kv_cache_config.kv_cache_groups[0].host_resident = host_resident
+    remote = make_pp_metadata(tp_base_addrs={0: [[5000]], 1: [[6000]]})
+    request = replace(
+        make_req_meta(local=([10, 11, 12],), remote=([20, 21],)),
+        local_num_prompt_tokens=33,
+        remote_num_prompt_tokens=33,
+        num_external_tokens=33,
+    )
+
+    buckets, _ = thread._build_transfer_block_buckets(remote, [(0, 0)], {(0, 0): [[0, 1]]}, 1, 2, {"r": request}, {})
+
+    assert buckets == {
+        (0, 0): {0: {(0, 0): [("r", [10, 12], [20, 21])] if host_resident else [("r", [10], [20])]}},
+        (0, 1): {0: {(0, 0): [("r", [11], [20])]}},
+    }
+
+def test_p_dcp_d_hisparse_bucketing_with_prefix_and_replicated_indexer() -> None:
+    main_spec = make_full_spec(block_size=16)
+    indexer_spec = make_sfa_indexer_spec(block_size=16, replication_size=1)
+    thread = make_thread(
+        dcp_size=1,
+        group_indices=[0, 1],
+        spec_indices=[0, 1],
+        layer_block_sizes=[16, 16],
+        block_size_scales=[[1], [1]],
+        kv_cache_specs=[main_spec, indexer_spec],
+        kv_cache_config=SimpleNamespace(
+            kv_cache_groups=[SimpleNamespace(host_resident=True), SimpleNamespace(host_resident=False)]
+        ),
+    )
+    remote = replace(
+        make_pp_metadata(
+            tp_base_addrs={0: [[5000], [7000]], 1: [[6000], [8000]]},
+            layer_block_sizes=[16, 32],
+            block_size_scales=[[1], [2]],
+        ),
+        group_indices=[0, 1],
+        indexer_replication_sizes=[1, 2],
+        dcp_sharded=[True, True],
+    )
+    request = replace(
+        make_req_meta(local=([11, 12], [31, 32]), remote=([20, 21], [40, 41])),
+        local_full_block_ids=([10, 11, 12], [30, 31, 32]),
+        local_num_prompt_tokens=33,
+        remote_num_prompt_tokens=33,
+        num_computed_tokens=16,
+        num_external_tokens=17,
+    )
+
+    buckets, request_ids = thread._build_transfer_block_buckets(
+        remote,
+        [(0, 0), (1, 1)],
+        {(0, 0): [[0, 1]], (1, 1): [[0, 1]]},
+        1,
+        2,
+        {"r": request},
+        {},
+    )
+
+    assert buckets == {
+        (0, 0): {
+            0: {(0, 0): [("r", [12], [21])]},
+            1: {(1, 1): [("r", [31, 32], [81, 82])]},
+        },
+        (0, 1): {
+            0: {(0, 0): [("r", [11], [20])]},
+        },
+    }
+    assert request_ids == {(0, 0): {"r"}, (0, 1): {"r"}}
+
 
 
 def test_pcp2_tp4_full_dcp_block_order_matches_vllm_rank_order() -> None:
@@ -1070,8 +1146,9 @@ def test_transfer_bucket_separates_same_spec_layers_with_different_tp_owners() -
         request_id: str,
         remote_tp_rank_groups: list[list[int]],
         *args: object,
+        **kwargs: object,
     ) -> list[tuple[int, list[int], list[int]]]:
-        del request_id, args
+        del request_id, args, kwargs
         return [(remote_tp_rank_groups[0][0], [10], [20])]
 
     thread._compute_group_block_ids = MagicMock(side_effect=compute_block_ids)  # type: ignore[method-assign]

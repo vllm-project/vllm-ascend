@@ -275,6 +275,45 @@ def test_pull_reads_one_descriptor_per_packed_mla_page():
     assert _flatten_chunks(local, peer, sizes) == ([108, 124], [1020, 1050], [6, 6])
 
 
+def test_dcp_pull_rejects_subpage_host_mapping():
+    thread, remote = pull_layout()
+    thread.dcp_size = 1
+    thread.block_size_scales = [[2]]
+    with pytest.raises(ValueError, match="one kernel block per Host Source page"):
+        thread._append_spec_transfer_addresses(0, 0, 0, 1, 2, 2, {(0, 0): [("r", [1], [1])]}, remote, [], [], [])
+
+def test_dcp_pull_builds_host_address_plan_for_each_prefill_rank():
+    thread, remote = pull_layout()
+    thread.dcp_size = 1
+    thread.block_size_scales = [[1]]
+    remote.layer_block_sizes = [2]
+    remote.block_size_scales = [[1]]
+    remote.metadata_by_pcp_rank[0].metadata_by_tp_rank[1] = NS(kv_caches_base_addr=[[3000, 4000]])
+
+    local_r0: list[npt.NDArray[np.uint64]] = []
+    peer_r0: list[npt.NDArray[np.uint64]] = []
+    sizes_r0: list[npt.NDArray[np.uint64]] = []
+    reorder_r0 = thread._append_spec_transfer_addresses(
+        0, 0, 0, 1, 2, 2, {(0, 0): [("r", [10, 12], [20, 21])]}, remote, local_r0, peer_r0, sizes_r0
+    )
+
+    local_r1: list[npt.NDArray[np.uint64]] = []
+    peer_r1: list[npt.NDArray[np.uint64]] = []
+    sizes_r1: list[npt.NDArray[np.uint64]] = []
+    reorder_r1 = thread._append_spec_transfer_addresses(
+        0, 0, 1, 1, 2, 2, {(0, 0): [("r", [11], [20])]}, remote, local_r1, peer_r1, sizes_r1
+    )
+
+    assert reorder_r0 is not None and reorder_r1 is not None
+    assert _flatten_chunks(local_r0, peer_r0, sizes_r0) == (
+        [160, 164, 172, 176],
+        [1080, 2040, 1084, 2042],
+        [4, 2, 4, 2],
+    )
+    assert _flatten_chunks(local_r1, peer_r1, sizes_r1) == ([166, 170], [3080, 4040], [4, 2])
+
+
+
 def test_pull_uses_selected_prefill_pcp_rank():
     thread, remote = pull_layout()
     remote.metadata_by_pcp_rank[1] = NS(metadata_by_tp_rank={0: NS(kv_caches_base_addr=[[3000, 4000]])})
@@ -297,6 +336,13 @@ def test_pull_rejects_decode_pcp():
     thread.pcp_size = 2
     with pytest.raises(ValueError, match="D PCP=1"):
         thread._append_spec_transfer_addresses(0, 0, 0, 1, 2, 1, {}, remote, [], [], [])
+
+
+def test_pull_rejects_decode_dcp_from_dcp_producer():
+    thread, remote = pull_layout()
+    thread.dcp_size = 2
+    with pytest.raises(ValueError, match="HiSparse Pull from a DCP producer requires D DCP=1"):
+        thread._append_spec_transfer_addresses(0, 0, 0, 1, 2, 2, {}, remote, [], [], [])
 
 
 def test_pull_registers_producer_sources_and_consumer_destinations():
