@@ -17,6 +17,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 
 
 def _add_rms_norm_quant(
@@ -149,3 +150,32 @@ def get_ascend_input_quant_key(
     scheme = getattr(getattr(linear, "quant_method", None), "quant_method", None)
     key = getattr(scheme, "input_quant_key", None)
     return key() if callable(key) else key
+
+
+def fused_rms_norm_mx_quant(
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+    epsilon: float,
+    linear: LinearBase,
+) -> PreparedLinearInput | None:
+    scheme = getattr(getattr(linear, "quant_method", None), "quant_method", None)
+    if (
+        kMxfp8Dynamic not in _fused_norm_quant_producers()
+        or get_ascend_input_quant_key(linear) != kMxfp8Dynamic
+        or getattr(linear, "custom_op", None) is not None
+        or getattr(scheme, "group_size", None) != 32
+        or hidden_states.dtype != torch.bfloat16
+        or hidden_states.ndim != 2
+        or hidden_states.shape[-1] % 64 != 0
+        or any(getattr(linear, "mxfp8_tp_padding", (0, 0)))
+    ):
+        return None
+
+    quantized, scale, _ = torch.ops.npu.npu_rms_norm_dynamic_mx_quant(
+        hidden_states,
+        weight,
+        epsilon=epsilon,
+        dst_type=torch.float8_e4m3fn,
+        scale_alg=scheme.dynamic_mx_quant_scale_alg,
+    )
+    return PreparedLinearInput(quantized, scale, hidden_states.dtype)
