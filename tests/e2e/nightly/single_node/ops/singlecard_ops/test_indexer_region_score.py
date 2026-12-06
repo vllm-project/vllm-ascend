@@ -25,7 +25,9 @@ is a non-default 0.5. Coverage: causal visibility across a mixed batch
 history), grouped G=4/H=12 scoring, the model-scale ``top_k=512``
 saturation, zero visible regions (all ``-1``), tie-breaking towards smaller
 ids, a non-contiguous preallocated output view (SENTINEL-guarded), and the
-schema's write-alias contract.
+schema's write-alias contract. A3 and A5 share the same cases, including
+FP8 byte views with large storage offsets, unaligned or strided inputs,
+cross-chunk ties, and odd top-k output rows.
 """
 
 import pytest
@@ -41,6 +43,28 @@ REGION_SIZE = 8
 HEAD_SCALE = 0.5
 SENTINEL = -313
 GUARD_ELEMENTS = 8
+
+
+def require_supported_device():
+    if get_ascend_device_type() not in (AscendDeviceType.A3, AscendDeviceType.A5):
+        pytest.skip("IndexerRegionScore requires Ascend A3 or A5")
+
+
+def to_npu(tensor):
+    # Transfer FP8 bytes without asking A3 to execute an FP8 cast or copy.
+    if tensor.dtype == torch.float8_e4m3fn:
+        return tensor.view(torch.uint8).npu().view(torch.float8_e4m3fn)
+    return tensor.npu()
+
+
+def fp8_device_view(tensor, *, offset, stride):
+    """Construct a device FP8 view without using an FP8 device copy kernel."""
+    assert tensor.dtype == torch.float8_e4m3fn
+    raw = tensor.contiguous().view(torch.uint8).reshape(-1)
+    storage = torch.full((offset + raw.numel() * stride + GUARD_ELEMENTS,), 17, dtype=torch.uint8)
+    storage[offset : offset + raw.numel() * stride : stride] = raw
+    view = storage.npu()[offset : offset + raw.numel() * stride : stride]
+    return view.view(tensor.shape).view(torch.float8_e4m3fn)
 
 
 def make_inputs(query_lengths, regions, page_size, lengths, *, groups, heads, dtype, ties=False):
@@ -79,7 +103,9 @@ def reference_ids(query, weights, backing, lengths, table, cu, *, regions, top_k
             continue
         # Reconstruct the request's logical sequence before computing attention.
         physical = table[request, logical // page_size].long()
-        keys = backing[physical, 1, logical % page_size, 0].float()
+        valid_pages = (physical >= 0) & (physical < backing.shape[0])
+        keys = backing[physical.clamp(0, backing.shape[0] - 1), 1, logical % page_size, 0].float()
+        keys[~valid_pages] = 0
         # [seg, G, H, R] -> weighted per-head ReLU scores summed over H.
         dots = torch.matmul(query[start:end].float(), keys.T).relu()
         values = (dots * weights[start:end, :, :, None] * HEAD_SCALE).sum(dim=2)
@@ -96,14 +122,40 @@ def reference_ids(query, weights, backing, lengths, table, cu, *, regions, top_k
     return ids
 
 
-def check_case(query_lengths, regions, page_size, top_k, lengths, *, groups, heads, dtype, ties=False, ids=None):
-    if get_ascend_device_type() != AscendDeviceType.A5:
-        pytest.skip("IndexerRegionScore requires Ascend 950 (A5)")
+def check_case(
+    query_lengths,
+    regions,
+    page_size,
+    top_k,
+    lengths,
+    *,
+    groups,
+    heads,
+    dtype,
+    ties=False,
+    ids=None,
+    fp8_layout=None,
+    invalid_pages=False,
+):
+    require_supported_device()
     enable_custom_op()
     query, weights, backing, lengths, table, cu = make_inputs(
         query_lengths, regions, page_size, lengths, groups=groups, heads=heads, dtype=dtype, ties=ties
     )
+    if invalid_pages:
+        table[:, 0] = -1
+        table[:, -1] = backing.shape[0]
     expected = reference_ids(query, weights, backing, lengths, table, cu, regions=regions, top_k=top_k)
+    npu_query = to_npu(query)
+    npu_key = to_npu(backing)[:, 1]
+    if fp8_layout == "shared_prefix":
+        # The offset exceeds the logical view size, as in a shared KV pool.
+        npu_key = fp8_device_view(backing, offset=backing.numel() * 24, stride=1)[:, 1]
+        assert npu_key.storage_offset() > npu_key.numel()
+    elif fp8_layout in ("unaligned", "strided"):
+        stride = 2 if fp8_layout == "strided" else 1
+        npu_query = fp8_device_view(query, offset=1, stride=stride)
+        npu_key = fp8_device_view(backing, offset=1, stride=stride)[:, 1]
 
     tokens = sum(query_lengths)
     # The ids_out overload writes into the preallocated [G, T, top_k]
@@ -112,9 +164,9 @@ def check_case(query_lengths, regions, page_size, top_k, lengths, *, groups, hea
     if ids is None:
         ids = torch.empty((groups, tokens, top_k), dtype=torch.int32, device="npu")
     torch.ops._C_ascend.npu_indexer_region_score.ids_out(
-        query.npu(),
+        npu_query,
         weights.npu(),
-        backing.npu()[:, 1],
+        npu_key,
         lengths.npu(),
         table.npu(),
         cu.npu(),
@@ -191,8 +243,7 @@ def test_output_written_through_strided_view():
     """selected_region_ids may be a non-contiguous view: the operator must
     write through its strides and never touch neighbouring elements
     (SENTINEL guards before, after, and in the interleaved gaps)."""
-    if get_ascend_device_type() != AscendDeviceType.A5:
-        pytest.skip("IndexerRegionScore requires Ascend 950 (A5)")
+    require_supported_device()
     groups, tokens, top_k = 4, 3, 7
     storage = torch.full((groups * tokens * top_k * 2 + 2 * GUARD_ELEMENTS,), SENTINEL, dtype=torch.int32, device="npu")
     ids = storage[GUARD_ELEMENTS:-GUARD_ELEMENTS:2].view(groups, tokens, top_k)
@@ -204,11 +255,89 @@ def test_output_written_through_strided_view():
     assert torch.all(actual[GUARD_ELEMENTS:-GUARD_ELEMENTS][1::2] == SENTINEL)
 
 
+@pytest.mark.parametrize("layout", ["shared_prefix", "unaligned", "strided"])
+def test_fp8_input_views(layout):
+    """FP8 preparation preserves bytes, the page stride, and backing extent."""
+    check_case((2,), 601, 7, 512, (4810,), groups=1, heads=4, dtype=torch.float8_e4m3fn, fp8_layout=layout)
+
+
+@pytest.mark.parametrize("sign", [1.0, -1.0])
+def test_fp8_finite_encodings(sign):
+    """Every finite E4M3FN code participates in scoring and cross-chunk ties."""
+    require_supported_device()
+    enable_custom_op()
+    decoded = torch.arange(256, dtype=torch.uint8).view(torch.float8_e4m3fn).float()
+    decoded = decoded[torch.isfinite(decoded)].repeat(4)
+    regions, top_k = decoded.numel(), 97
+    query = torch.zeros((1, 1, 4, HEAD_DIM))
+    query[0, 0, 0, 0] = sign
+    weights = torch.tensor([[[1.0, 0.0, 0.0, 0.0]]])
+    backing = torch.zeros((regions, 2, 1, 1, HEAD_DIM))
+    backing[:, 1, 0, 0, 0] = decoded
+    table = torch.arange(regions, dtype=torch.int32).view(1, -1)
+    lengths = torch.tensor([regions * REGION_SIZE + 1], dtype=torch.int32)
+    cu = torch.tensor([0, 1], dtype=torch.int32)
+    expected = reference_ids(query, weights, backing, lengths, table, cu, regions=regions, top_k=top_k)
+    ids = torch.empty((1, 1, top_k), dtype=torch.int32, device="npu")
+    torch.ops._C_ascend.npu_indexer_region_score.ids_out(
+        to_npu(query.to(torch.float8_e4m3fn)),
+        weights.npu(),
+        to_npu(backing.to(torch.float8_e4m3fn))[:, 1],
+        lengths.npu(),
+        table.npu(),
+        cu.npu(),
+        max_region_len=regions,
+        top_k=top_k,
+        region_size=REGION_SIZE,
+        head_scale=HEAD_SCALE,
+        cache_mode=1,
+        mask_mode=3,
+        sort_mode=1,
+        selected_region_ids=ids,
+    )
+    torch.npu.synchronize()
+    torch.testing.assert_close(ids.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float8_e4m3fn])
+def test_invalid_physical_pages_are_zero_filled(dtype):
+    """Unmapped and out-of-range physical page IDs never address key storage."""
+    check_case((2,), 601, 7, 512, (4810,), groups=1, heads=4, dtype=dtype, invalid_pages=True)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float8_e4m3fn])
+def test_ties_across_candidate_chunks(dtype):
+    """Ties across three 512-region chunks retain the smallest logical IDs."""
+    check_case((3,), 1025, 7, 512, (8201,), groups=1, heads=4, dtype=dtype, ties=True)
+
+
+@pytest.mark.parametrize("top_k", [1, 7, 17, 511])
+def test_odd_topk_multiple_output_rows(top_k):
+    """Adjacent rows share 32-byte transactions; neither IDs nor guards may race."""
+    require_supported_device()
+    tokens = 17
+    storage = torch.full((tokens * top_k + 2 * GUARD_ELEMENTS,), SENTINEL, dtype=torch.int32, device="npu")
+    ids = storage[GUARD_ELEMENTS:-GUARD_ELEMENTS].view(1, tokens, top_k)
+    check_case(
+        (tokens,),
+        1025,
+        7,
+        top_k,
+        (1025 * REGION_SIZE + tokens,),
+        groups=1,
+        heads=4,
+        dtype=torch.float8_e4m3fn,
+        ids=ids,
+    )
+    actual = storage.cpu()
+    assert torch.all(actual[:GUARD_ELEMENTS] == SENTINEL)
+    assert torch.all(actual[-GUARD_ELEMENTS:] == SENTINEL)
+
+
 def test_schema_declares_write_alias_output():
     """The ids_out overload returns nothing: selected_region_ids is the
     kwarg-only write-alias output argument of the schema."""
-    if get_ascend_device_type() != AscendDeviceType.A5:
-        pytest.skip("IndexerRegionScore requires Ascend 950 (A5)")
+    require_supported_device()
     enable_custom_op()
     schema = torch.ops._C_ascend.npu_indexer_region_score.ids_out._schema
     assert not schema.returns

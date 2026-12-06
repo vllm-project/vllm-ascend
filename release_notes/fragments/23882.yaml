@@ -1,0 +1,11 @@
+pr: 23882
+entries:
+  - category: hardware
+    text: >-
+      Added experimental Step5 operator paths for Ascend A3, including
+      device-side FP8 encoding, IDs-only region selection, and compatible GBSA
+      precision selection. Rebuild the custom Indexer for ascend910_93;
+      full-model A3 accuracy, performance, and graph-runtime qualification
+      remain required.
+    model: step5
+    hardware: [A3]

@@ -14,6 +14,9 @@ on triton-ascend, verified against the torch reference.
 import torch
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.ops.triton.step5.fp8_software import encode_e4m3fn
+
 # Fixed Step5 DSA summary layout, shared by the kernels below (passed in as
 # constexpr) and their wrappers. The proxy head dim is 256 lanes; one 1 KiB
 # ring row packs [key | z] as 2 * PROXY_DIM bf16 elements.
@@ -150,11 +153,15 @@ def _store_summary(
     DENOMINATOR_FLOOR: tl.constexpr,
     MEAN_BLOCK_STRIDE: tl.constexpr,
     BLOCK_TOKENS: tl.constexpr,
+    SOFTWARE_FP8: tl.constexpr,
 ):
     """Write the summary of the region holding KV ``slot``; summary blocks
     start ``MEAN_BLOCK_STRIDE`` bytes apart and hold ``BLOCK_TOKENS`` tokens."""
     summary = tl.div_rn(numerator, _maximum(denominator, DENOMINATOR_FLOOR)).to(tl.bfloat16)
-    summary_fp8 = summary.to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+    if SOFTWARE_FP8:
+        summary_fp8 = encode_e4m3fn(summary)
+    else:
+        summary_fp8 = summary.to(tl.float8e4nv).to(tl.uint8, bitcast=True)
     # Slots and ring bases arrive as int64 (vLLM slot_mapping and the ring
     # metadata are int64 end to end); the cast only guards against a future
     # int32 buffer, whose late-block byte offsets could exceed 2 GiB.
@@ -207,6 +214,7 @@ def _update_decode(
     REGION_SIZE: tl.constexpr,
     RING_ROW_ELEMENTS: tl.constexpr,
     DENOMINATOR_FLOOR: tl.constexpr,
+    SOFTWARE_FP8: tl.constexpr,
 ):
     """Store an open-region row, or summarize the region this row closes.
 
@@ -250,6 +258,7 @@ def _update_decode(
                 DENOMINATOR_FLOOR,
                 MEAN_BLOCK_STRIDE,
                 BLOCK_TOKENS,
+                SOFTWARE_FP8,
             )
         else:
             ring_row = ring_ptr + (base.to(tl.int64) + position % RING_CAPACITY) * RING_ROW_ELEMENTS
@@ -283,6 +292,7 @@ def update_decode(key, z, slots, positions, ring_base, mean, ring, capacity):
             REGION_SIZE,
             RING_ROW_ELEMENTS,
             DENOMINATOR_FLOOR,
+            SOFTWARE_FP8=get_current_hardware_profile().supports(HardwareCapability.STEP5_SOFTWARE_FP8),
             num_warps=4,
             enable_fp_fusion=False,
         )
@@ -309,6 +319,7 @@ def _update_verify(
     REGION_SIZE: tl.constexpr,
     RING_ROW_ELEMENTS: tl.constexpr,
     DENOMINATOR_FLOOR: tl.constexpr,
+    SOFTWARE_FP8: tl.constexpr,
 ):
     # One program per request: its rows update the same open region in order.
     request = tl.program_id(0)
@@ -350,6 +361,7 @@ def _update_verify(
                         DENOMINATOR_FLOOR,
                         MEAN_BLOCK_STRIDE,
                         BLOCK_TOKENS,
+                        SOFTWARE_FP8,
                     )
             tl.debug_barrier()
 
@@ -377,6 +389,7 @@ def update_verify(key, z, slots, query_start_loc, seq_lens, ring_base, mean, rin
             REGION_SIZE,
             RING_ROW_ELEMENTS,
             DENOMINATOR_FLOOR,
+            SOFTWARE_FP8=get_current_hardware_profile().supports(HardwareCapability.STEP5_SOFTWARE_FP8),
             num_warps=4,
             enable_fp_fusion=False,
         )
@@ -457,6 +470,7 @@ def _update_prefill(
     RING_ROW_ELEMENTS: tl.constexpr,
     METADATA_WIDTH: tl.constexpr,
     DENOMINATOR_FLOOR: tl.constexpr,
+    SOFTWARE_FP8: tl.constexpr,
 ):
     metadata = metadata_ptr + tl.program_id(0) * METADATA_WIDTH
     # Only a group holding its region's eighth row closes the region.
@@ -509,6 +523,7 @@ def _update_prefill(
             DENOMINATOR_FLOOR,
             MEAN_BLOCK_STRIDE,
             BLOCK_TOKENS,
+            SOFTWARE_FP8,
         )
 
 
@@ -562,6 +577,7 @@ def update_prefill(key, z, metadata, positions, ring_base, ring_slots, mean, rin
         RING_ROW_ELEMENTS,
         METADATA_WIDTH,
         DENOMINATOR_FLOOR,
+        SOFTWARE_FP8=get_current_hardware_profile().supports(HardwareCapability.STEP5_SOFTWARE_FP8),
         num_warps=4,
         enable_fp_fusion=False,
     )
