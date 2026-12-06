@@ -15,6 +15,7 @@ from vllm.v1.worker.gpu.spec_decode.dflash.cudagraph import DFlashCudaGraphManag
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheBackend
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.compilation.acl_graph import (
     set_draft_graph_params,
@@ -30,7 +31,18 @@ from vllm_ascend.worker.v2.aclgraph_utils import (
     collect_sorted_captured_token_sizes,
     model_capture_wrapper,
 )
+from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 from vllm_ascend.worker.v2.utils import communicator_switch
+
+
+def build_dflash_capture_metadata(*, attn_groups, num_reqs, is_prefilling=None, **kwargs):
+    # DFlash captures the parallel draft queries separately from the context KV.
+    # V4.1 selects its Q prolog during capture, before replay supplies live metadata.
+    if is_prefilling is None and kwargs.get("for_cudagraph_capture"):
+        backends = {group.backend for groups in attn_groups for group in groups if group.layer_names}
+        if backends == {DeepseekV41CacheBackend}:
+            is_prefilling = torch.zeros(num_reqs, dtype=torch.bool, device="cpu")
+    return build_attn_metadata(attn_groups=attn_groups, num_reqs=num_reqs, is_prefilling=is_prefilling, **kwargs)
 
 
 class DFlashAclGraphManager(AscendGraphManagerMixin, DFlashCudaGraphManager):

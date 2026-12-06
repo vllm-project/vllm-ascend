@@ -705,3 +705,39 @@ def test_prepare_dflash_inputs_num_reqs_override() -> None:
     _validate_outputs(data, case, _build_reference(data, case))
     for actual, initial in zip(untouched, initial_values):
         torch.testing.assert_close(actual, initial, rtol=0, atol=0, equal_nan=True)
+
+
+@pytest.mark.parametrize("sample_from_anchor", [False, True])
+def test_dspark_packed_query_slots_survive_replay(sample_from_anchor):
+    from vllm_ascend.worker.v2.packed_slots import PackedSlotBatch, PackedSlotGroup
+
+    case = next(c.copy() for c in ACCURACY_CASES if c["name"] == "mixed_prefill_rejected")
+    case["sample_from_anchor"] = sample_from_anchor
+    case["num_query_per_req"] = case["num_speculative_steps"] + int(not sample_from_anchor)
+    data = _build_inputs(case, "npu")
+    out = data.outputs
+    raw = out.query_slot_mapping
+    packed = PackedSlotGroup(
+        raw.data_ptr(),
+        torch.empty((raw.numel(), 2), dtype=torch.int32, device=raw.device),
+        torch.empty_like(raw, dtype=torch.int64),
+        3,
+        1,
+        PackedSlotBatch(),
+    )
+    out.input_buffers.v41_draft_packed_slots = SimpleNamespace(by_address={raw.data_ptr(): packed})
+    args = _impl_args(data, case)
+    prepare_dflash_inputs_triton(*args)
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        prepare_dflash_inputs_triton(*args)
+    for dropped in ([0, 0, 3, 1], [3, 2, 0, 2], [1, 1, 2, 3]):
+        data.num_rejected.copy_(torch.tensor(dropped, dtype=data.num_rejected.dtype, device="npu"))
+        graph.replay()
+        torch.npu.synchronize()
+        ref = _build_reference(data, case)
+        _validate_outputs(data, case, ref)
+        flat = torch.tensor(ref.query_slot_mapping, dtype=torch.int64)
+        expected = torch.stack((torch.where(flat >= 0, flat // 8, -1), torch.where(flat >= 0, flat % 8, -1)), dim=-1)
+        torch.testing.assert_close(packed.flat.cpu(), flat)
+        torch.testing.assert_close(packed.coordinates.cpu(), expected.int())

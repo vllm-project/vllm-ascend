@@ -21,6 +21,7 @@ from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 
+from vllm_ascend.ops.triton.block_table.packed_slots import _store_packed
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
 
 # Longer scheduled contexts are split across additional request-local workers.
@@ -131,6 +132,10 @@ def _prepare_dflash_inputs_kernel(
     REQUEST_PADDING_BLOCK_SIZE: tl.constexpr,
     SAMPLE_PADDING_BLOCK_SIZE: tl.constexpr,
     QUERY_PADDING_BLOCK_SIZE: tl.constexpr,
+    packed_coordinates=None,
+    packed_flat=None,
+    PACKED_PAGE_SHIFT: tl.constexpr = -1,
+    PACKED_COMPRESSED: tl.constexpr = 0,
 ):
     req_idx = tl.program_id(0)
     worker_idx = tl.program_id(1)
@@ -222,6 +227,17 @@ def _prepare_dflash_inputs_kernel(
     tl.store(out_input_ids_ptr + query_idx, input_id, mask=query_mask)
     tl.store(out_query_positions_ptr + query_idx, tl.minimum(query_pos, max_model_len - 1), mask=query_mask)
     tl.store(out_query_slot_mapping_ptr + query_idx, q_slot, mask=query_mask)
+    if PACKED_PAGE_SHIFT >= 0:
+        _store_packed(
+            packed_coordinates,
+            packed_flat,
+            query_idx,
+            q_slot,
+            tl.minimum(query_pos, max_model_len - 1),
+            PACKED_PAGE_SHIFT,
+            PACKED_COMPRESSED,
+            query_mask,
+        )
 
     # Sample
     sample_begin, sample_count = _partition_work(num_speculative_steps, worker_idx, workers_per_req)
@@ -296,6 +312,8 @@ def _prepare_dflash_inputs_kernel(
     for i in range(qp_begin, qp_end, QUERY_PADDING_BLOCK_SIZE):
         qp_off = i + tl.arange(0, QUERY_PADDING_BLOCK_SIZE)
         tl.store(out_query_slot_mapping_ptr + qp_off, PAD_SLOT_ID, mask=qp_off < qp_end)
+        if PACKED_PAGE_SHIFT >= 0:
+            _store_packed(packed_coordinates, packed_flat, qp_off, PAD_SLOT_ID, 0, 0, 0, qp_off < qp_end)
 
 
 def prepare_dflash_inputs_triton(
@@ -373,6 +391,11 @@ def prepare_dflash_inputs_triton(
     if block_stride is None:
         block_stride = block_size
 
+    target = getattr(input_buffers, "v41_target_packed_slots", None)
+    if target is not None:
+        target.invalidate()
+    plan = getattr(input_buffers, "v41_draft_packed_slots", None)
+    packed = plan.by_address.get(query_slot_mapping.data_ptr()) if plan is not None else None
     _prepare_dflash_inputs_kernel[(num_reqs, workers_per_req)](
         input_buffers.input_ids,
         input_buffers.positions,
@@ -416,7 +439,13 @@ def prepare_dflash_inputs_triton(
         REQUEST_PADDING_BLOCK_SIZE=_REQUEST_PADDING_BLOCK_SIZE,
         SAMPLE_PADDING_BLOCK_SIZE=_SAMPLE_PADDING_BLOCK_SIZE,
         QUERY_PADDING_BLOCK_SIZE=_QUERY_PADDING_BLOCK_SIZE,
+        packed_coordinates=packed.coordinates if packed is not None else None,
+        packed_flat=packed.flat if packed is not None else None,
+        PACKED_PAGE_SHIFT=packed.page_shift if packed is not None else -1,
+        PACKED_COMPRESSED=packed.ratio - 1 if packed is not None else 0,
     )
+    if packed is not None:
+        packed.batch.publish(input_buffers.query_start_loc, input_buffers.positions, num_reqs, max_num_tokens)
     # Upstream's prepare kernel also writes is_padding: the query rows above are
     # real and the rest up to max_num_tokens is padding. MoE layers in the draft
     # read it to skip padding rows, and graph capture leaves it all True.

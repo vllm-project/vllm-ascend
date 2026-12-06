@@ -4,6 +4,8 @@
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.block_table import _load_ptr
 
+from vllm_ascend.ops.triton.block_table.packed_slots import _store_packed
+
 # vLLM #56734 ([Bugfix][Spec Decode] Stop dummy draft decode steps from writing
 # KV through stale block-table rows) marks dummy draft decode runs with
 # idx_mapping == -1 and skips the block-table read for those rows, emitting
@@ -11,6 +13,22 @@ from vllm.v1.worker.gpu.block_table import _load_ptr
 
 
 @triton.jit
+def _store_group_layouts(layouts, offset, slot_ids, positions, mask, COUNT: tl.constexpr):
+    for i in tl.static_range(COUNT):
+        descriptor = layouts + 3 * i
+        flags = tl.load(descriptor + 2).to(tl.int32)
+        if flags > 0:
+            coordinates = _load_ptr(descriptor, tl.int32)
+            flat = _load_ptr(descriptor + 1, tl.int64)
+            _store_packed(coordinates, flat, offset, slot_ids, positions, (flags - 1) >> 1, (flags - 1) & 1, mask)
+        elif flags < 0:
+            coordinates = _load_ptr(descriptor, tl.int32)
+            flat = _load_ptr(descriptor + 1, tl.int32)
+            layout = -flags - 1
+            _store_packed(coordinates, flat, offset, slot_ids, positions, layout >> 1, layout & 1, mask)
+
+
+@triton.jit(do_not_specialize=["packed_rows"])
 def _compute_slot_mappings_kernel(
     max_num_tokens,
     idx_mapping,
@@ -30,16 +48,27 @@ def _compute_slot_mappings_kernel(
     dcp_sharded,
     slot_mapping_enabled=None,
     HAS_SLOT_MAPPING_ENABLED: tl.constexpr = False,
+    PACKED_LAYOUTS=None,
+    packed_rows=0,
+    WRITE_PACKED: tl.constexpr = False,
+    LAYOUTS_PER_GROUP: tl.constexpr = 1,
 ):
     group_id = tl.program_id(0)
     batch_idx = tl.program_id(1)
     slot_mapping_ptr = slot_mappings_ptr + group_id * slot_mappings_stride
+
+    if WRITE_PACKED:
+        layouts = PACKED_LAYOUTS + group_id * (3 * LAYOUTS_PER_GROUP)
 
     if batch_idx == tl.num_programs(1) - 1:
         actual_num_tokens = tl.load(query_start_loc + batch_idx)
         for i in range(actual_num_tokens, max_num_tokens, TRITON_BLOCK_SIZE):
             offset = i + tl.arange(0, TRITON_BLOCK_SIZE)
             tl.store(slot_mapping_ptr + offset, PAD_ID, mask=offset < max_num_tokens)
+        if WRITE_PACKED:
+            for i in range(actual_num_tokens, packed_rows, TRITON_BLOCK_SIZE):
+                tokens = i + tl.arange(0, TRITON_BLOCK_SIZE)
+                _store_group_layouts(layouts, tokens, -1, 0, tokens < packed_rows, LAYOUTS_PER_GROUP)
         return
 
     if HAS_SLOT_MAPPING_ENABLED:
@@ -51,6 +80,10 @@ def _compute_slot_mappings_kernel(
             for i in range(start_idx, end_idx, TRITON_BLOCK_SIZE):
                 offset = i + tl.arange(0, TRITON_BLOCK_SIZE)
                 tl.store(slot_mapping_ptr + offset, PAD_ID, mask=offset < end_idx)
+                if WRITE_PACKED:
+                    _store_group_layouts(
+                        layouts, offset, -1, 0, (offset < end_idx) & (offset < packed_rows), LAYOUTS_PER_GROUP
+                    )
             return
 
     block_table_ptr = _load_ptr(block_table_ptrs + group_id, tl.int32)
@@ -115,3 +148,7 @@ def _compute_slot_mappings_kernel(
         slot_ids = tl.where(is_real_req, slot_ids, PAD_ID)
 
         tl.store(slot_mapping_ptr + offset, slot_ids, mask=valid)
+        if WRITE_PACKED:
+            _store_group_layouts(
+                layouts, offset, slot_ids, positions, valid & (offset < packed_rows), LAYOUTS_PER_GROUP
+            )

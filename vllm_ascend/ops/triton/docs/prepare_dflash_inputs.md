@@ -196,3 +196,13 @@ prepare_dflash_inputs_triton(
     sample_from_anchor=False,
 )
 ```
+
+### DSpark V4.1 packed query slots
+
+An A5 V4.1 draft builder can bind its existing coordinate and flat-slot buffers to
+this producer. The query lane writes both using the physical block and position computed
+**after** rejection and anchor adjustment. The padded tail writes -1. The separate context
+slot mapping is unchanged. MAIN's published target mapping expires when this producer
+overwrites its raw carrier. Capture and replay reuse the same three draft output addresses.
+The optional specialization keys are the packed page shift and ratio, independent of
+request IDs or acceptance counts. Other draft backends retain the ordinary producer.
