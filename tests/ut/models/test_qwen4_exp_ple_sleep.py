@@ -47,14 +47,15 @@ def _make_textgr_down_projection(use_combine):
     if not use_combine:
         return torch.nn.Linear(16, 4, bias=False, dtype=torch.bfloat16)
     release = vllm_version_is("0.34.0")
-    return MergedColumnParallelLinear(
-        16,
-        [4, 2, 10] if release else [4, 2],
-        bias=False,
-        params_dtype=torch.bfloat16,
-        disable_tp=True,
-        **({} if release else {"padding_size": 10}),
-    )
+    with patch("vllm.distributed.parallel_state._TP", SimpleNamespace(rank_in_group=0, world_size=1)):
+        return MergedColumnParallelLinear(
+            16,
+            [4, 2, 10] if release else [4, 2],
+            bias=False,
+            params_dtype=torch.bfloat16,
+            disable_tp=True,
+            **({} if release else {"padding_size": 10}),
+        )
 
 
 @pytest.mark.parametrize("use_combine", [True, False])
