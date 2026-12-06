@@ -390,3 +390,242 @@ def test_a5_indexer_uses_prequantized_query(monkeypatch):
     )
     assert result[0] is quantized
     assert result[1].shape == (2, 1, 2, 2)
+
+
+class _EventTraceStream:
+    def __init__(self, name: str, trace: list[tuple]):
+        self.name = name
+        self._trace = trace
+        self._counter = 0
+
+    def record_event(self):
+        self._counter += 1
+        evt = f"{self.name}:evt{self._counter}"
+        self._trace.append((self.name, "record_event", evt))
+        return evt
+
+    def wait_event(self, evt):
+        self._trace.append((self.name, "wait_event", evt))
+
+
+def _install_fake_streams(monkeypatch, trace: list[tuple]):
+    main_stream = _EventTraceStream("main", trace)
+    aux_stream = _EventTraceStream("aux", trace)
+    current = {"stream": main_stream}
+
+    class _StreamSwitch:
+        def __init__(self, target, enabled=True):
+            self._target = target
+            self._enabled = enabled
+            self._prev = None
+
+        def __enter__(self):
+            self._prev = current["stream"]
+            if self._enabled:
+                current["stream"] = self._target
+                trace.append((self._target.name, "enter_stream"))
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            if self._enabled:
+                trace.append((self._target.name, "exit_stream"))
+                current["stream"] = self._prev
+            return False
+
+    fake_npu = SimpleNamespace(
+        current_stream=lambda: current["stream"],
+        is_current_stream_capturing=lambda: False,
+    )
+    monkeypatch.setattr(torch, "npu", fake_npu, raising=False)
+    monkeypatch.setattr(dsa_v41, "dsv4_dsa_overlap_stream", lambda: aux_stream)
+    monkeypatch.setattr(dsa_v41, "npu_stream_switch", _StreamSwitch)
+    monkeypatch.setattr(
+        torch.Tensor,
+        "record_stream",
+        lambda self, stream: trace.append((stream.name, "record_stream")),
+    )
+    return main_stream, aux_stream, current
+
+
+def _make_indexer_for_stream_test(trace: list[tuple], current: dict, *, packed_cache_ops=None):
+    class _Indexer:
+        weights_scale = 0.25
+
+        def __init__(self):
+            self.packed_cache_ops = packed_cache_ops
+
+        def supports_fused_quant_and_weights(self, query, hidden_states):
+            return self.packed_cache_ops is None
+
+        def project_query(self, qr):
+            trace.append((current["stream"].name, "project_query"))
+            return torch.ones((TOKENS, 32, 128), dtype=torch.bfloat16)
+
+        def project_raw_weights(self, hidden_states):
+            trace.append((current["stream"].name, "project_raw_weights"))
+            return torch.full((TOKENS, 32), 4.0, dtype=torch.bfloat16)
+
+        def project_weights(self, hidden_states):
+            trace.append((current["stream"].name, "project_weights"))
+            return torch.ones((TOKENS, 32), dtype=torch.float32)
+
+        def apply_query_rope(self, query, cos, sin):
+            trace.append((current["stream"].name, "apply_query_rope"))
+
+        def quantize_query(self, query):
+            trace.append((current["stream"].name, "quantize_query"))
+            return torch.zeros_like(query, dtype=torch.int8), torch.ones(query.shape[:-1], dtype=torch.float16)
+
+    return _Indexer()
+
+
+@pytest.mark.parametrize("is_kv_source", [True, False])
+def test_eligible_a2_a3_indexer_fused_event_order_by_stream_role(monkeypatch, is_kv_source):
+    trace: list[tuple] = []
+    _, _, current = _install_fake_streams(monkeypatch, trace)
+    monkeypatch.setattr(dsa_v41, "HAS_TRITON", True)
+
+    def _fake_fused(query, raw_weights, weights_scale):
+        trace.append((current["stream"].name, "fused_quant_and_weights"))
+        return (
+            torch.zeros_like(query, dtype=torch.int8),
+            torch.ones(query.shape[:-1], dtype=torch.float16),
+            (raw_weights.float() * weights_scale).to(torch.float16),
+        )
+
+    monkeypatch.setattr(dsa_v41, "launch_fused_indexer_quant_and_weights", _fake_fused)
+
+    indexer = _make_indexer_for_stream_test(trace, current, packed_cache_ops=None)
+    attn = SimpleNamespace(indexer=indexer)
+    impl = _impl(
+        SimpleNamespace(
+            has_long_context=True,
+            is_index_source=True,
+            is_kv_source=is_kv_source,
+        )
+    )
+    hidden = torch.zeros((TOKENS, 16), dtype=torch.bfloat16)
+    qr = torch.zeros((TOKENS, 16), dtype=torch.bfloat16)
+    cos = sin = torch.ones((TOKENS, 64))
+    meta = SimpleNamespace(indexer=SimpleNamespace(cache=SimpleNamespace(max_cache_seq_len=8)))
+
+    prepared = impl._prepare_indexer_inputs(attn, hidden, qr, cos, sin, is_pcp=False)
+    assert prepared.use_fused_quant_weights is True
+    assert prepared.weights_scale == 0.25
+    assert prepared.ready_event == "aux:evt1"
+    # Producer defers waiting on weights_done for eligible A2/A3 non-PCP layers.
+    assert ("main", "wait_event", "aux:evt1") not in trace
+
+    trace.clear()
+    impl._quantize_indexer_query(attn, prepared, meta, use_aux_stream=is_kv_source)
+
+    assert prepared.weights_scale is None
+    assert prepared.weights.dtype == torch.float16
+    if is_kv_source:
+        # KV-source stays on aux stream to overlap main-stream compressor work.
+        assert ("aux", "wait_event", "main:evt2") in trace
+        assert ("aux", "fused_quant_and_weights") in trace
+        assert ("main", "fused_quant_and_weights") not in trace
+        assert prepared.ready_event == "aux:evt2"
+    else:
+        # Non-KV-source waits once on main stream and runs fused kernel directly on main stream.
+        assert ("main", "wait_event", "aux:evt1") in trace
+        assert ("main", "fused_quant_and_weights") in trace
+        assert ("aux", "enter_stream") not in trace
+        assert prepared.ready_event is None
+
+
+@pytest.mark.parametrize("case", ["pcp", "a5_non_prologue"])
+def test_pcp_and_a5_non_prologue_retain_producer_wait_and_unfused_path(monkeypatch, case):
+    trace: list[tuple] = []
+    _, _, current = _install_fake_streams(monkeypatch, trace)
+    monkeypatch.setattr(dsa_v41, "HAS_TRITON", True)
+    monkeypatch.setattr(
+        dsa_v41,
+        "launch_fused_indexer_quant_and_weights",
+        lambda *args, **kwargs: pytest.fail("ineligible path must not invoke fused kernel"),
+    )
+
+    is_pcp = case == "pcp"
+    packed_ops = None if is_pcp else object()
+    indexer = _make_indexer_for_stream_test(trace, current, packed_cache_ops=packed_ops)
+    attn = SimpleNamespace(indexer=indexer)
+    impl = _impl(
+        SimpleNamespace(
+            has_long_context=True,
+            is_index_source=True,
+            is_kv_source=False,
+        )
+    )
+    hidden = torch.zeros((TOKENS, 16), dtype=torch.bfloat16)
+    qr = torch.zeros((TOKENS, 16), dtype=torch.bfloat16)
+    cos = sin = torch.ones((TOKENS, 64))
+    meta = SimpleNamespace(indexer=SimpleNamespace(cache=SimpleNamespace(max_cache_seq_len=8)))
+
+    prepared = impl._prepare_indexer_inputs(attn, hidden, qr, cos, sin, is_pcp=is_pcp)
+    assert prepared.use_fused_quant_weights is False
+    assert prepared.weights_scale is None
+    assert prepared.ready_event is None
+    assert ("aux", "project_weights") in trace
+    assert ("aux", "project_raw_weights") not in trace
+    # Original wait after apply_query_rope is preserved in code for both PCP and A5 non-prologue.
+    assert trace.index(("main", "apply_query_rope")) < trace.index(("main", "wait_event", "aux:evt1"))
+
+    trace.clear()
+    # Even when caller passes use_aux_stream=False, propagated use_fused_quant_weights=False
+    # keeps quantization on the original aux-stream unfused path.
+    impl._quantize_indexer_query(attn, prepared, meta, use_aux_stream=False)
+    assert ("aux", "quantize_query") in trace
+    assert prepared.ready_event == "aux:evt2"
+
+
+def test_select_sparse_indices_defensive_wait_and_single_scale_fallback(monkeypatch):
+    trace: list[tuple] = []
+    _install_fake_streams(monkeypatch, trace)
+    prefix = "model.layers.2.attn"
+    monkeypatch.setattr(
+        dsa_v41,
+        "get_forward_context",
+        lambda: SimpleNamespace(no_compile_layers={prefix: SimpleNamespace(kv_cache=None)}),
+    )
+    seen_weights = []
+
+    def _select_projected(query, weights, *args, indices_output, **kwargs):
+        trace.append(("main", "select_projected"))
+        seen_weights.append(weights.clone())
+        return torch.full((TOKENS, 0), -1, dtype=torch.int32), None
+
+    shared = SimpleNamespace(
+        topk_indices=torch.full((TOKENS, TOPK), 7, dtype=torch.int32),
+        candidates=torch.full((TOKENS, 1, 8), 7, dtype=torch.int32),
+        candidate_lengths=None,
+        topk_lengths=None,
+    )
+    attn = SimpleNamespace(shared_state=shared, indexer=SimpleNamespace(select_projected=_select_projected))
+    impl = _impl(
+        SimpleNamespace(
+            has_long_context=True,
+            is_index_source=True,
+            is_candidate_source=False,
+            uses_candidate_filter=False,
+        )
+    )
+    prepared = DeepseekV41PreparedIndexer(
+        query=torch.zeros((TOKENS, 32, 128), dtype=torch.bfloat16),
+        weights=torch.full((TOKENS, 32), 4.0, dtype=torch.bfloat16),
+        weights_scale=0.25,
+        ready_event="aux:evt1",
+        use_fused_quant_weights=True,
+    )
+    meta = SimpleNamespace(
+        swa=SimpleNamespace(num_actual_tokens=TOKENS),
+        indexer=SimpleNamespace(cache=object()),
+    )
+
+    impl._select_sparse_indices(attn, torch.arange(TOKENS), meta, prepared_indexer=prepared)
+
+    assert trace.index(("main", "wait_event", "aux:evt1")) < trace.index(("main", "select_projected"))
+    assert prepared.ready_event is None
+    assert prepared.weights_scale is None
+    assert seen_weights[0].dtype == torch.float16
+    assert torch.equal(seen_weights[0], torch.ones((TOKENS, 32), dtype=torch.float16))

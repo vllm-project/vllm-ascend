@@ -19,6 +19,7 @@ from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import VllmConfig
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backend import (
     AttentionBackend,
@@ -55,6 +56,7 @@ from vllm_ascend.ops.rope_dsv4 import (
     get_full_cos_and_sin_dsa_for_layer,
 )
 from vllm_ascend.ops.triton.c2_ring_metadata import build_c2_ring_metadata
+from vllm_ascend.ops.triton.quantize_indexer_query import launch_fused_indexer_quant_and_weights
 from vllm_ascend.utils import (
     get_potential_max_tokens,
     npu_stream_switch,
@@ -290,7 +292,9 @@ class DeepseekV41PreparedIndexer:
     weights: torch.Tensor
     quantized_query: torch.Tensor | None = None
     query_scale: torch.Tensor | None = None
-    quantize_done: Any = None
+    weights_scale: float | None = None
+    ready_event: Any = None
+    use_fused_quant_weights: bool = False
 
 
 def compressed_slot_mapping(slot_mapping: torch.Tensor, ratio: int) -> torch.Tensor:
@@ -476,9 +480,19 @@ class AscendDSAV41Impl:
         if q is not None:
             self._apply_rotary(attn, q, cos, sin)
             # Consume local Query RoPE before compression can reuse source tables.
-            prepared_indexer = self._prepare_indexer_inputs(attn, hidden_states, qr, cos, sin)
+            is_pcp = self._is_pcp_metadata(local_metadata, global_metadata)
+            prepared_indexer = self._prepare_indexer_inputs(attn, hidden_states, qr, cos, sin, is_pcp=is_pcp)
         self._prepare_compressed_cache(attn, hidden_states, cos, sin, local_metadata, global_metadata, prepared_indexer)
         return q.to(hidden_states.dtype) if q is not None else None, prepared_indexer
+
+    @staticmethod
+    def _is_pcp_metadata(local_metadata, global_metadata) -> bool:
+        if local_metadata is not global_metadata:
+            return True
+        swa = getattr(local_metadata, "swa", None)
+        if swa is None:
+            return False
+        return getattr(swa, "global_metadata", None) is not None or type(swa).__name__ == "AscendDSAV41PCPMetadata"
 
     def _prepare_compressed_cache(
         self, attn, hidden_states, cos, sin, local_metadata, global_metadata, prepared_indexer
@@ -496,9 +510,15 @@ class AscendDSAV41Impl:
                 prepared_indexer=prepared_indexer,
             )
         else:
-            self._quantize_indexer_query(attn, prepared_indexer, local_metadata)
+            # Non-KV-source layers have no main-stream compressor work to overlap.
+            self._quantize_indexer_query(
+                attn,
+                prepared_indexer,
+                local_metadata,
+                use_aux_stream=self.role.is_kv_source,
+            )
 
-    def _prepare_indexer_inputs(self, attn, hidden_states, qr, cos, sin):
+    def _prepare_indexer_inputs(self, attn, hidden_states, qr, cos, sin, *, is_pcp: bool = False):
         if not self.role.has_long_context or not self.role.is_index_source:
             return None
         indexer = attn.indexer
@@ -516,14 +536,45 @@ class AscendDSAV41Impl:
         aux_stream = dsv4_dsa_overlap_stream()
 
         query = indexer.project_query(qr)
+        # Single producer-side eligibility gate: explicitly isolates A2/A3 PCP
+        # (where packed_cache_ops is None) and A5 non-prologue packed_cache_ops.
+        supports_fused = getattr(indexer, "supports_fused_quant_and_weights", None)
+        use_fused_weights = (
+            not is_pcp
+            and HAS_TRITON
+            and getattr(indexer, "packed_cache_ops", None) is None
+            and supports_fused is not None
+            and supports_fused(query, hidden_states)
+        )
         weights_start = main_stream.record_event()
         with npu_stream_switch(aux_stream, enabled=True):
             aux_stream.wait_event(weights_start)
-            weights = indexer.project_weights(hidden_states)
+            if not torch.npu.is_current_stream_capturing():
+                hidden_states.record_stream(aux_stream)
+            weights = (
+                indexer.project_raw_weights(hidden_states)
+                if use_fused_weights
+                else indexer.project_weights(hidden_states)
+            )
             weights_done = aux_stream.record_event()
         indexer.apply_query_rope(query, cos, sin)
-        main_stream.wait_event(weights_done)
-        return DeepseekV41PreparedIndexer(query=query, weights=weights)
+        if not use_fused_weights:
+            # Retain the original wait for A2/A3 PCP and A5 non-prologue paths.
+            main_stream.wait_event(weights_done)
+            return DeepseekV41PreparedIndexer(
+                query=query,
+                weights=weights,
+                weights_scale=None,
+                ready_event=None,
+                use_fused_quant_weights=False,
+            )
+        return DeepseekV41PreparedIndexer(
+            query=query,
+            weights=weights,
+            weights_scale=indexer.weights_scale,
+            ready_event=weights_done,
+            use_fused_quant_weights=True,
+        )
 
     @staticmethod
     def _should_quantize_indexer(prepared, metadata):
@@ -535,16 +586,47 @@ class AscendDSAV41Impl:
             and metadata.indexer.cache.max_cache_seq_len > 0
         )
 
-    def _quantize_indexer_query(self, attn, prepared, metadata):
+    def _quantize_indexer_query(self, attn, prepared, metadata, *, use_aux_stream: bool = True):
         if not self._should_quantize_indexer(prepared, metadata):
             return
+        use_fused = prepared.use_fused_quant_weights and prepared.weights_scale is not None
         main_stream = torch.npu.current_stream()
+        capturing = torch.npu.is_current_stream_capturing()
+
+        if use_fused and not use_aux_stream:
+            if prepared.ready_event is not None:
+                main_stream.wait_event(prepared.ready_event)
+                if not capturing:
+                    prepared.weights.record_stream(main_stream)
+                prepared.ready_event = None
+            prepared.quantized_query, prepared.query_scale, prepared.weights = launch_fused_indexer_quant_and_weights(
+                prepared.query,
+                prepared.weights,
+                prepared.weights_scale,
+            )
+            prepared.weights_scale = None
+            return
+
         aux_stream = dsv4_dsa_overlap_stream()
         quantize_start = main_stream.record_event()
         with npu_stream_switch(aux_stream, enabled=True):
+            # Same aux FIFO guarantees project_raw_weights completed; wait_event
+            # guarantees main-stream apply_query_rope completed.
             aux_stream.wait_event(quantize_start)
-            prepared.quantized_query, prepared.query_scale = attn.indexer.quantize_query(prepared.query)
-            prepared.quantize_done = aux_stream.record_event()
+            if not capturing:
+                prepared.query.record_stream(aux_stream)
+            if use_fused:
+                prepared.quantized_query, prepared.query_scale, prepared.weights = (
+                    launch_fused_indexer_quant_and_weights(
+                        prepared.query,
+                        prepared.weights,
+                        prepared.weights_scale,
+                    )
+                )
+                prepared.weights_scale = None
+            else:
+                prepared.quantized_query, prepared.query_scale = attn.indexer.quantize_query(prepared.query)
+            prepared.ready_event = aux_stream.record_event()
 
     def _project_output(self, attn, output, hidden_states, *, projected):
         padded = output
@@ -697,8 +779,23 @@ class AscendDSAV41Impl:
             folded_cache = context[folded_name].kv_cache
             source_cache = (*source_cache, folded_cache)
         assert prepared_indexer is not None
-        if prepared_indexer.quantize_done is not None:
-            torch.npu.current_stream().wait_event(prepared_indexer.quantize_done)
+        if prepared_indexer.ready_event is not None:
+            main_stream = torch.npu.current_stream()
+            main_stream.wait_event(prepared_indexer.ready_event)
+            if not torch.npu.is_current_stream_capturing():
+                for value in (
+                    prepared_indexer.weights,
+                    prepared_indexer.quantized_query,
+                    prepared_indexer.query_scale,
+                ):
+                    if value is not None:
+                        value.record_stream(main_stream)
+            prepared_indexer.ready_event = None
+        if prepared_indexer.weights_scale is not None:
+            prepared_indexer.weights = (prepared_indexer.weights.float() * prepared_indexer.weights_scale).to(
+                torch.float16
+            )
+            prepared_indexer.weights_scale = None
         selected, candidates = attn.indexer.select_projected(
             prepared_indexer.query,
             prepared_indexer.weights,
