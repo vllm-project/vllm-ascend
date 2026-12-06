@@ -87,6 +87,8 @@ def _verify_export(rank: int, device: torch.device, local_path: Path, rank0_path
     assert state._exporter is not None
     state.model_states["t"] = model_state
     state._placement_model_roles = {"t": "target"}
+    included_steps = torch.arange(window.shape[0])
+    state._physical_load_sample_slots = included_steps.clone()
     if state._exporter.is_stage_leader:
         model_state._placement_export_map = old.clone()
         model_state._on_placement_layer_committed = state._exporter.mark_committed
@@ -94,7 +96,7 @@ def _verify_export(rank: int, device: torch.device, local_path: Path, rank0_path
     # 1. Baseline before first rearrangement (ratio 1.8): no file written.
     window.zero_()
     window[:, :, slots] = (90 if rank == 0 else 10) // _SLOTS
-    state._maybe_evaluate_and_export_placement()
+    state._maybe_evaluate_and_export_placement(included_steps)
     dist.barrier()
     assert not rank0_path.exists() and not rank1_path.exists()
 
@@ -130,7 +132,7 @@ def _verify_export(rank: int, device: torch.device, local_path: Path, rank0_path
     # 2. Improved ratio (1.04) before second rearrangement: rank 0 writes target, worse ratio (1.6) keeps it.
     window.zero_()
     window[:, :, slots] = (52 if rank == 0 else 48) // _SLOTS
-    state._maybe_evaluate_and_export_placement()
+    state._maybe_evaluate_and_export_placement(included_steps)
     dist.barrier()
     assert rank0_path.exists() and not rank1_path.exists()
     expected = {
@@ -149,7 +151,7 @@ def _verify_export(rank: int, device: torch.device, local_path: Path, rank0_path
         state._exporter.mark_committed("target")
     window.zero_()
     window[:, :, slots] = (80 if rank == 0 else 20) // _SLOTS
-    state._maybe_evaluate_and_export_placement()
+    state._maybe_evaluate_and_export_placement(included_steps)
     dist.barrier()
     assert json.loads(rank0_path.read_text(encoding="utf-8")) == expected
 

@@ -473,7 +473,7 @@ class AscendEplbState(_eplb_state.EplbState):
     def _compute_model_window_ratio_stats(
         self,
         model_state: Any | None,
-        included_steps: torch.Tensor | None = None,
+        included_steps: torch.Tensor,
     ) -> tuple[float, int] | None:
         window = None if model_state is None else getattr(model_state, "expert_load_window", None)
         if window is None:
@@ -484,19 +484,12 @@ class AscendEplbState(_eplb_state.EplbState):
             return None
         slots = window.shape[-1] // ep_size
         local_slice = slice(ep_group.rank_in_group * slots, (ep_group.rank_in_group + 1) * slots)
-        if included_steps is not None:
-            if included_steps.numel() == 0:
-                return None
-            phys_slots = self._physical_load_sample_slots[included_steps]
-            local_load = torch.zeros(
-                (included_steps.numel(), window.shape[1]), dtype=torch.float32, device=window.device
-            )
-            mask = phys_slots >= 0
-            if mask.any():
-                selected = window.index_select(0, phys_slots[mask].to(window.device))[:, :, local_slice]
-                local_load[mask.to(window.device)] = selected.sum(dim=-1, dtype=torch.float32)
-        else:
-            local_load = window[:, :, local_slice].sum(dim=-1, dtype=torch.float32)
+        phys_slots = self._physical_load_sample_slots[included_steps]
+        local_load = torch.zeros((included_steps.numel(), window.shape[1]), dtype=torch.float32, device=window.device)
+        mask = phys_slots >= 0
+        if mask.any():
+            selected = window.index_select(0, phys_slots[mask].to(window.device))[:, :, local_slice]
+            local_load[mask.to(window.device)] = selected.sum(dim=-1, dtype=torch.float32)
         if ep_size == 1:
             with gpu_sync_allowed():
                 count = int((local_load > 0).sum().item())
@@ -518,9 +511,9 @@ class AscendEplbState(_eplb_state.EplbState):
         count = int(valid_count)
         return (float(ratio_sum), count) if count > 0 else None
 
-    def _maybe_evaluate_and_export_placement(self, included_steps: torch.Tensor | None = None) -> None:
+    def _maybe_evaluate_and_export_placement(self, included_steps: torch.Tensor) -> None:
         exporter = getattr(self, "_exporter", None)
-        if exporter is None:
+        if exporter is None or included_steps.numel() == 0:
             return
         target_stats = self._compute_model_window_ratio_stats(self._get_role_model_state("target"), included_steps)
         draft_stats = self._compute_model_window_ratio_stats(self._get_role_model_state("draft"), included_steps)
@@ -897,16 +890,18 @@ class AscendEplbState(_eplb_state.EplbState):
             return None
 
         if use_custom_async_stats:
-            self._last_included_load_steps = None
             global_load_stats = self.collect_global_load_stats()
             if global_load_stats is not None:
-                if getattr(self, "_exporter", None) is not None:
-                    self._maybe_evaluate_and_export_placement(included_steps=self._last_included_load_steps)
+                included_steps = self._last_included_load_steps
+                if getattr(self, "_exporter", None) is not None and included_steps is not None:
+                    self._maybe_evaluate_and_export_placement(included_steps)
                 self.publish_async_load_stats(global_load_stats)
             result = None
         else:
             if getattr(self, "_exporter", None) is not None and not is_profile and rank_mapping is None:
-                self._maybe_evaluate_and_export_placement(included_steps=self._resolve_included_load_steps())
+                included_steps = self._resolve_included_load_steps()
+                if included_steps is not None:
+                    self._maybe_evaluate_and_export_placement(included_steps)
             result = super().rearrange(
                 is_profile=is_profile,
                 rank_mapping=rank_mapping,
