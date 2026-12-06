@@ -10,7 +10,7 @@ import torch
 import torch.nn.functional as F
 import torch_npu
 from torch import nn
-from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config
 from vllm.distributed import get_dcp_group, get_pcp_group
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
@@ -81,6 +81,7 @@ if HAS_TRITON:
         register_indexer_quant_cache_int8_warmup,
         supports_indexer_quant_cache_int8,
     )
+    from vllm_ascend.ops.triton.sfa_indexer_layer_norm import strided_indexer_layer_norm
 
 _INDEXER_QK_STREAM: torch.npu.Stream | None = None
 
@@ -489,6 +490,16 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         # non-replicated token across the CP group. Base layout is a no-op.
         parallel_config = get_current_vllm_config().parallel_config
         self.use_pcp = parallel_config.prefill_context_parallel_size > 1
+        self._use_strided_key_norm = (
+            HAS_TRITON
+            and type(self) is AscendSFAIndexerBackend
+            and get_current_hardware_profile().supports(HardwareCapability.STRIDED_INDEXER_LAYER_NORM)
+            and not self.enable_sparse_li_quant
+            and not self.use_pcp
+            and parallel_config.decode_context_parallel_size == 1
+            and vllm_config.compilation_config.cudagraph_mode
+            in (CUDAGraphMode.FULL_DECODE_ONLY, CUDAGraphMode.FULL_AND_PIECEWISE)
+        )
         self._is_pcp_decode_sharded = parallel_config.pcp_shard_decode_requests
         self._use_fused_cache_store = (
             type(self) is AscendSFAIndexerBackend
@@ -809,7 +820,10 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         kw = projected_kw
         k_li = kw[:, : self.head_dim]
         indexer_weights = kw[:, self.head_dim :]
-        k_li = self.k_norm(k_li).unsqueeze(1)
+        if getattr(self, "_use_strided_key_norm", False):
+            k_li = strided_indexer_layer_norm(k_li, self.k_norm)
+        else:
+            k_li = self.k_norm(k_li)
         k_li = k_li.view(-1, 1, self.head_dim)
 
         if self.qk_rope_head_dim and HAS_TRITON:
