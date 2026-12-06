@@ -1155,7 +1155,6 @@ def test_replicated_draft_profile_keeps_target_sampling_local(
     hidden, sample = GPUModelRunner._dummy_run(runner, 8, skip_attn=skip_attn, is_profile=is_profile)
     assert collective.call_count == (2 if expected > 8 else 0)
     draft_batch, _, _, draft_hidden, draft_aux, *_ = propose.call_args.args
-    assert draft_batch is speculator.input_batch
     assert draft_batch.num_tokens == expected
     assert draft_batch.num_reqs == 2
     if expected > 8:

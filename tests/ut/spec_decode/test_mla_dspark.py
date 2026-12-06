@@ -10,6 +10,8 @@ import numpy as np
 import pytest
 import torch
 from vllm.config import AttentionConfig
+from vllm.config.compilation import CUDAGraphMode
+from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.dp_utils import DPSyncState
 from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 
@@ -84,7 +86,10 @@ def test_dspark_without_pcp_reuses_target_sync(monkeypatch):
         num_reqs=4,
     )
 
+    spec.draft_graph_replay_metadata = {"previous_batch": object()}
+
     def parent_propose(self, *args, **kwargs):
+        assert self.draft_graph_replay_metadata is None
         sync = args[11]
         assert sync is target_sync
         # Execute the actual upstream capacity check, not a duplicate of it.
@@ -306,7 +311,7 @@ def test_raw_prefix_capture_preserves_the_native_snapshot():
 def test_padded_mla_query_lengths_are_nested():
     spec = make_speculator()
     metadata = {"draft.0": SimpleNamespace(decode=make_query_metadata([5, 5]))}
-    assert spec._update_draft_attn_metadata(metadata, 2) is metadata
+    spec._update_draft_attn_metadata(metadata, 2)
     assert metadata["draft.0"].decode.actual_seq_lengths_q == [5, 10]
     assert not hasattr(metadata["draft.0"], "actual_seq_lengths_q")
 
@@ -316,7 +321,8 @@ def test_empty_metadata_is_a_noop(architecture):
     spec = make_speculator()
     spec.attn_architecture = architecture
     metadata: dict[str, SimpleNamespace] = {}
-    assert spec._update_draft_attn_metadata(metadata, 1) is metadata
+    spec._update_draft_attn_metadata(metadata, 1)
+    assert metadata == {}
 
 
 @pytest.mark.parametrize("architecture", [None, "GQA", "MLA"])
@@ -431,12 +437,23 @@ def test_replay_metadata_preserves_architecture_behavior(monkeypatch, architectu
         yield
 
     monkeypatch.setattr(shared, "build_attn_metadata_factory", factory)
-    result = spec.build_draft_attn_metadatas(2, torch.tensor([128]))
-    assert captured["pad"] == 10
-    assert result == [metadata]
-    assert captured["is_prefilling"].tolist() == [False, False]
-    assert captured["is_prefilling"].dtype == torch.bool
-    assert captured["attn_state"] == AscendAttentionState.ChunkedPrefill
+    result = spec._build_uniform_attn_metadata(
+        batch_desc=BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=10, num_reqs=2),
+        num_reqs=1,
+        num_query_per_req=5,
+        seq_lens_cpu_upper_bound=torch.tensor([128]),
+        step=5,
+        causal=spec._group_causal,
+    )
+    assert result is metadata
+    if architecture in ("GQA", "MLA"):
+        assert captured["pad"] == 10
+        assert captured["is_prefilling"].tolist() == [False, False]
+        assert captured["is_prefilling"].dtype == torch.bool
+        assert captured["attn_state"] == AscendAttentionState.ChunkedPrefill
+        assert spec.draft_graph_replay_metadata is metadata
+    else:
+        assert captured == {}
     builder.assert_called_once()
     if architecture in ("GQA", "MLA"):
         assert query_metadata.actual_seq_lengths_q == [5, 10]
@@ -520,8 +537,15 @@ def test_query_builder_overrides_and_restores_target_context(monkeypatch, archit
     ):
         outer = module.build_attn_metadata
         with pytest.raises(RuntimeError, match="query failed") if fail else nullcontext():
-            result = spec.build_draft_attn_metadatas(2, torch.tensor([5]))
-            metadata = result[0]["draft"]
+            result = spec._build_uniform_attn_metadata(
+                batch_desc=BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=10, num_reqs=2),
+                num_reqs=1,
+                num_query_per_req=5,
+                seq_lens_cpu_upper_bound=torch.tensor([5]),
+                step=5,
+                causal=spec._group_causal,
+            )
+            metadata = result["draft"]
             query = metadata.decode if architecture == "MLA" else metadata
             assert query.actual_seq_lengths_q == [5, 10]
             assert metadata.attn_state == AscendAttentionState.ChunkedPrefill

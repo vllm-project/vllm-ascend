@@ -201,13 +201,20 @@ def _speculator(monkeypatch, kind, architecture, width, padded, step, use_dcp=Tr
 
 
 @pytest.mark.parametrize(
-    "architecture,padded,width,full_rebuild",
+    "architecture,padded,width,uniform_entry",
     [("MLA", 2, 3, False), ("MLA", 4, 4, True), ("SFA", 4, 3, False), ("SFA", 2, 4, True)],
 )
-def test_dspark_common_dcp_preparation(monkeypatch, architecture, padded, width, full_rebuild):
+def test_dspark_common_dcp_preparation(monkeypatch, architecture, padded, width, uniform_entry):
     spec, original_target, device_lengths = _speculator(monkeypatch, "dspark", architecture, width, padded, width)
-    if full_rebuild:
-        result = spec.build_draft_attn_metadatas(padded, spec.input_batch.seq_lens_cpu_upper_bound)[0]
+    if uniform_entry:
+        result = spec._build_uniform_attn_metadata(
+            batch_desc=BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=padded * width, num_reqs=padded),
+            num_reqs=2,
+            num_query_per_req=width,
+            seq_lens_cpu_upper_bound=spec.input_batch.seq_lens_cpu_upper_bound,
+            step=width,
+            causal=spec._group_causal,
+        )
     else:
         result = spec._build_attn_metadata(
             num_reqs=2,
@@ -218,7 +225,7 @@ def test_dspark_common_dcp_preparation(monkeypatch, architecture, padded, width,
             causal=spec._group_causal,
         )
     common = result["draft.layer"].common
-    if architecture == "SFA" and not full_rebuild:
+    if architecture == "SFA":
         # The direct SFA entry delegates to upstream without Ascend CPU
         # preparation, so the CPU view is the device lengths and the upstream
         # field names/values apply (upstream now forwards is_prefilling).
@@ -266,9 +273,9 @@ def test_mtp_common_dcp_preparation(monkeypatch, architecture, padded, step):
     assert torch.equal(spec.target_input_buffers.seq_lens_cpu, original_target)
 
 
-@pytest.mark.parametrize("kind,full_rebuild", [("mtp", False), ("dspark", False), ("dspark", True)])
+@pytest.mark.parametrize("kind,uniform_entry", [("mtp", False), ("dspark", False), ("dspark", True)])
 @pytest.mark.parametrize("architecture", ["MLA", "SFA"])
-def test_non_dcp_uses_per_request_length_bounds(monkeypatch, kind, architecture, full_rebuild):
+def test_non_dcp_uses_per_request_length_bounds(monkeypatch, kind, architecture, uniform_entry):
     width = 3 if kind == "dspark" else 1
     spec, original_target, device_lengths = _speculator(monkeypatch, kind, architecture, width, 2, width, use_dcp=False)
 
@@ -276,9 +283,14 @@ def test_non_dcp_uses_per_request_length_bounds(monkeypatch, kind, architecture,
         raise AssertionError("Non-DCP must not enter DCP CPU preparation")
 
     spec.dcp_manager.prepare_draft_dcp_metadata_inputs = unexpected
-    if full_rebuild:
-        # Called directly by the graph manager, without an outer wrapper.
-        result = spec.build_draft_attn_metadatas(2, spec.input_batch.seq_lens_cpu_upper_bound)[0]
+    if uniform_entry:
+        result = spec._build_uniform_attn_metadata(
+            batch_desc=BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=2 * width, num_reqs=2),
+            num_reqs=2,
+            num_query_per_req=width,
+            seq_lens_cpu_upper_bound=spec.input_batch.seq_lens_cpu_upper_bound,
+            step=width,
+        )
     else:
         with attn_utils.build_attn_metadata_wrapper() if kind == "mtp" else nullcontext():
             if kind == "mtp":
@@ -304,7 +316,7 @@ def test_non_dcp_uses_per_request_length_bounds(monkeypatch, kind, architecture,
         # Non-causal MLA consumes the initialized draft KV lengths, not the
         # target's optimistic bound plus another query block.
         assert common.seq_lens_cpu.tolist() == device_lengths[:2].tolist()
-    elif kind == "dspark" and architecture == "SFA" and not full_rebuild:
+    elif kind == "dspark" and architecture == "SFA":
         # Upstream derives its CPU view from the device lengths; the deprecated
         # seq_lens_cpu property was removed in vLLM main.
         torch.testing.assert_close(common.seq_lens, device_lengths[:2])
@@ -450,7 +462,7 @@ def test_dspark_propose_passes_cpu_lengths_through_existing_factory(monkeypatch,
 
 
 @pytest.mark.parametrize("flashmla", [True, False], ids=["all-flashmla", "fia"])
-def test_dspark_full_proposal_shares_prepared_lengths_with_replay(monkeypatch, flashmla):
+def test_dspark_full_proposal_reuses_built_metadata_for_replay(monkeypatch, flashmla):
     width, padded = 3, 4
     spec, target, _ = _speculator(monkeypatch, "dspark", "MLA", width, padded, width)
     spec.use_flashmla = flashmla
@@ -476,8 +488,8 @@ def test_dspark_full_proposal_shares_prepared_lengths_with_replay(monkeypatch, f
     monkeypatch.setattr(upstream_dflash, "dispatch_cg_and_sync_dp", lambda *args, **kwargs: (desc, None))
     monkeypatch.setattr(spec, "_prepare_graph_replay", Mock())
     monkeypatch.setattr(spec, "_prepare_eplb_forward", Mock())
-    monkeypatch.setattr(dflash_graph, "use_updatable_graph", lambda backend: False)
-    monkeypatch.setattr(manager, "_graph_replay", replay)
+    monkeypatch.setattr(dflash_graph, "use_updatable_graph", lambda backend: True)
+    monkeypatch.setattr(manager, "_updatable_graph_replay", replay)
 
     # Stand in for the input preparation kernel, which corrects the device
     # lengths before upstream builds metadata and dispatches the captured graph.
@@ -509,14 +521,14 @@ def test_dspark_full_proposal_shares_prepared_lengths_with_replay(monkeypatch, f
         copies.clear()
         snapshots.clear()
         spec.propose(spec.input_batch, {}, {}, None, None, None, rejected, None, None, None, None)
-        replay.assert_called_once()
+        replay.assert_called_once_with(desc, spec.draft_graph_replay_metadata)
+        assert spec.draft_graph_replay_metadata is not None
         replay.reset_mock()
-        assert len(snapshots) == 2  # Pre-dispatch build and Ascend graph replay.
+        assert len(snapshots) == 1  # Build once before replay.
         if flashmla:
-            assert snapshots == [None, None] and not copies
+            assert snapshots == [None] and not copies
         else:
             assert len(copies) == 1
-            assert snapshots[0] is snapshots[1]
             assert snapshots[0].tolist() == (target[:2] + width - rejected).tolist() + [0, 0]
 
 

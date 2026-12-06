@@ -83,9 +83,7 @@ def test_fullgraph_update_aligns_rows_without_changing_request_data(kind, num_re
         )
     original_order = list(layers)
 
-    result = spec._update_draft_attn_metadata(layers, num_reqs)
-    if kind != "dflash":
-        assert result is layers
+    spec._update_draft_attn_metadata(layers, num_reqs)
     assert list(layers) == original_order
     for name, outer in layers.items():
         metadata, lengths, table, original_lengths, original_table = originals[name]
@@ -129,7 +127,7 @@ def test_dspark_update_leaves_external_flashmla_metadata_untouched():
     outer, metadata, _ = _metadata("dspark_mla", 4, 5, True)
     before = vars(external).copy()
     layers = {"external": external, "fia": outer}
-    assert spec._update_draft_attn_metadata(layers, 4) is layers
+    spec._update_draft_attn_metadata(layers, 4)
     assert vars(external) == before
     assert metadata.actual_seq_lengths_q == [5, 10, 15, 20]
     assert len(metadata.seq_lens_list) == metadata.seq_lens.shape[0] == metadata.block_table.shape[0] == 5

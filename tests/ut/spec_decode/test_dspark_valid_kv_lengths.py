@@ -79,9 +79,9 @@ def test_dcp_does_not_add_query_width_to_stale_target_lengths(architecture):
     assert spec.target_input_buffers.seq_lens_cpu.tolist() == [99999]
 
 
-@pytest.mark.parametrize("entrypoint", ["regular", "ACL_update"])
+@pytest.mark.parametrize("mode", [CUDAGraphMode.NONE, CUDAGraphMode.FULL])
 @pytest.mark.parametrize("use_dcp", [False, True])
-def test_regular_and_graph_metadata_get_same_exact_cpu_view(monkeypatch, entrypoint, use_dcp):
+def test_regular_and_graph_metadata_get_same_exact_cpu_view(monkeypatch, mode, use_dcp):
     spec = _spec([22666, 99999, 99999, 99999], use_dcp=use_dcp)
     spec.num_query_per_req = 8
     spec.arange_np = np.arange(5, dtype=np.int32)
@@ -111,20 +111,19 @@ def test_regular_and_graph_metadata_get_same_exact_cpu_view(monkeypatch, entrypo
     # The upstream parent still adds width to this optimistic value. The
     # Ascend factory must supply the independent, exact draft-length view.
     upper_bound = torch.tensor([22666], dtype=torch.int32)
-    if entrypoint == "ACL_update":
-        result = spec.build_draft_attn_metadatas(4, upper_bound)[0]
-    else:
-        result = spec._build_uniform_attn_metadata(
-            num_reqs=1,
-            batch_desc=BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=32, num_reqs=4),
-            num_query_per_req=8,
-            seq_lens_cpu_upper_bound=upper_bound,
-            step=8,
-            causal=False,
-        )
+    result = spec._build_uniform_attn_metadata(
+        num_reqs=1,
+        batch_desc=BatchExecutionDescriptor(cg_mode=mode, num_tokens=32, num_reqs=4),
+        num_query_per_req=8,
+        seq_lens_cpu_upper_bound=upper_bound,
+        step=8,
+        causal=False,
+    )
+    if mode == CUDAGraphMode.FULL:
+        assert spec.draft_graph_replay_metadata is metadata
     assert result is metadata
     assert any(value is not None and value.tolist() == [22666, 0, 0, 0] for value in supplied)
     assert all(value is None or value.tolist() == [22666, 0, 0, 0] for value in supplied)
     prepare.assert_called_once_with(1, 4, 8)
     assert upper_bound.tolist() == [22666]
-    assert decode.actual_seq_lengths_q == [8, 16, 24, 32]
+    assert decode.actual_seq_lengths_q == ([8, 16, 24, 32] if mode == CUDAGraphMode.FULL else [8])
