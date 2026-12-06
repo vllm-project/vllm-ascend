@@ -1,0 +1,17 @@
+pr: 23871
+entries:
+  - category: feature
+    text: npu_rms_norm_cast now accepts float32 x/gamma and returns float32 outputs, so an FP32 normalization layer can use the fused vllm-ascend operator instead of an eager chain.
+    hardware: [A2, A3]
+  - category: feature
+    text: Added an optional rsqrt_mode argument (0 legacy, 1 correctly rounded). Every FP32-arithmetic path always uses the correctly-rounded form.
+    hardware: [A2, A3]
+  - category: feature
+    text: Added the VLLM_ASCEND_RMS_NORM_COMPUTE_FP32 switch for the input-fp16 / compute-fp32 / output-fp16 scenario, implemented as a kernel-mode flag so no Python-side dtype conversion is needed.
+    hardware: [A2, A3]
+  - category: feature
+    text: Added a framework-level tensor-parallel helper and an opt-in tiled FP32 path for hidden dimensions above the whole-row UB budget.
+    hardware: [A2, A3]
+  - category: performance
+    text: Added a one-pass FP32 fast path and write_y_fp32=0 single-output mode for hidden dimensions divisible by 64; float32 input now shares the same 12-byte-per-column UB budget as the half-precision route.
+    hardware: [A2, A3]
