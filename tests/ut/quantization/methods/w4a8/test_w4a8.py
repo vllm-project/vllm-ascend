@@ -231,6 +231,37 @@ class TestAscendW4A8DynamicFusedMoEMethod(TestBase):
         self.assertEqual(list_layer.w13_weight_list[0].dtype, torch.int8)
         self.assertTrue(all(weight.storage_offset() == 0 for weight in list_layer.w13_weight_list))
 
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8.get_current_vllm_config", new=lambda: None)
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8.use_cann_megamoe", new=lambda _: False)
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8.torch_npu.npu_format_cast", side_effect=identity)
+    @patch("torch.Tensor.npu", new=lambda self: self, create=True)
+    def test_process_weights_compressed_tensors_reuses_scale_bias_on_reload(self, _mock_format_cast):
+        self.quant_method.quant_method = COMPRESSED_TENSORS_METHOD
+        layer = self.build_layer_compressed_tensors()
+        layer.w13_weight.data.fill_(1)
+        layer.w2_weight.data.fill_(1)
+
+        self.quant_method.process_weights_after_loading(layer)
+        orig_w13_bias = layer.w13_scale_bias
+        orig_w2_bias = layer.w2_scale_bias
+        orig_w13_ptr = orig_w13_bias.data_ptr()
+        orig_w2_ptr = orig_w2_bias.data_ptr()
+        first_w13_bias = orig_w13_bias.data.clone()
+        first_w2_bias = orig_w2_bias.data.clone()
+
+        layer.w13_weight.data = torch.full((self.experts, 2 * self.input_size, self.output_size), 2, dtype=torch.int8)
+        layer.w2_weight.data = torch.full((self.experts, self.output_size, self.input_size), 2, dtype=torch.int8)
+        layer.w13_weight_scale.data = torch.ones((self.experts, 2 * self.input_size, 1), dtype=torch.bfloat16)
+        layer.w2_weight_scale.data = torch.ones((self.experts, self.output_size, 1), dtype=torch.bfloat16)
+        self.quant_method.process_weights_after_loading(layer)
+
+        self.assertIs(layer.w13_scale_bias, orig_w13_bias)
+        self.assertIs(layer.w2_scale_bias, orig_w2_bias)
+        self.assertEqual(layer.w13_scale_bias.data_ptr(), orig_w13_ptr)
+        self.assertEqual(layer.w2_scale_bias.data_ptr(), orig_w2_ptr)
+        torch.testing.assert_close(layer.w13_scale_bias.data, first_w13_bias * 2)
+        torch.testing.assert_close(layer.w2_scale_bias.data, first_w2_bias * 2)
+
     def test_pack_to_int32_asserts_packed_dim(self):
         weight = torch.zeros((self.experts, self.output_size, 10), dtype=torch.int8)
         expected_message = f"the last dim of weight needs to be divided by 4 but got shape {weight.shape}"
