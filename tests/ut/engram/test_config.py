@@ -179,6 +179,15 @@ def test_merge_shared_engram_rejects_explicit_empty_endpoints_with_legacy_owner(
         )
 
 
+def test_merge_shared_engram_rejects_explicit_empty_endpoints_with_legacy_endpoint_alias():
+    with pytest.raises(ValueError, match="endpoints=\\[\\] conflicts"):
+        merge_shared_engram(
+            {"shared_engram": {"endpoint": "owner:29500"}},
+            AscendEngramOptions(endpoints=[], endpoints_provided=True),
+            backend=None,
+        )
+
+
 def test_merge_shared_engram_keeps_legacy_owner_when_endpoints_omitted():
     legacy = {"shared_engram": {"endpoints": ["owner:29500"], "backend": "a3"}}
     assert merge_shared_engram(legacy, AscendEngramOptions(), backend=None) == legacy
