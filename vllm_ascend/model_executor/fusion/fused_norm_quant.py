@@ -17,7 +17,6 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-from vllm_ascend.quantization.norm_quant_config import NORM_QUANT_EPSILONS
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 
 
@@ -162,7 +161,7 @@ def fused_rms_norm_mx_quant(
     scheme = getattr(getattr(linear, "quant_method", None), "quant_method", None)
     if (
         kMxfp8Dynamic not in _fused_norm_quant_producers()
-        or epsilon not in NORM_QUANT_EPSILONS
+        or epsilon not in (1e-5, 1e-6)
         or get_ascend_input_quant_key(linear) != kMxfp8Dynamic
         or getattr(linear, "custom_op", None) is not None
         or getattr(scheme, "group_size", None) != 32
