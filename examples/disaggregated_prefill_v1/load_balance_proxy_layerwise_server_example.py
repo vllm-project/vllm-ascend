@@ -512,7 +512,6 @@ async def send_request_to_service(
     if "stream_options" in req_data:
         del req_data["stream_options"]
     headers = {"Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}", "X-Request-Id": request_id}
-    last_exc = None
     for attempt in range(1, max_retries + 1):
         try:
             response = await client.post(endpoint, json=req_data, headers=headers)
@@ -521,14 +520,31 @@ async def send_request_to_service(
                 result_future = proxy_state.req_id_future[request_id]
                 result_future.set_result(response.json()["kv_transfer_params"])
             return
-        except (httpx.RequestError, httpx.HTTPStatusError) as e:
-            logger.warning("Attempt %s failed for %s (request_id=%s): %s", attempt, endpoint, request_id, e)
-            last_exc = e
+        except (httpx.ConnectError, httpx.ConnectTimeout) as e:
+            # Only connection establishment failures precede backend admission.
+            # Read/write/protocol failures or HTTP errors may follow KV transfer
+            # side effects, so re-POSTing those would duplicate the external ID.
+            logger.warning(
+                "P connection failed: request_id=%s endpoint=%s attempt=%s error_type=%s",
+                request_id,
+                endpoint,
+                attempt,
+                type(e).__name__,
+            )
             if attempt < max_retries:
                 await asyncio.sleep(base_delay * (2 ** (attempt - 1)))
             else:
-                logger.error("All %s attempts failed for %s (request_id=%s).", max_retries, endpoint, request_id)
-                raise last_exc
+                raise
+        except (httpx.RequestError, httpx.HTTPStatusError) as e:
+            logger.error(
+                "P request failed, not retrying possible KV side effects: "
+                "request_id=%s endpoint=%s attempt=%s error_type=%s",
+                request_id,
+                endpoint,
+                attempt,
+                type(e).__name__,
+            )
+            raise
 
 
 async def stream_service_response_with_retry(
@@ -541,33 +557,46 @@ async def stream_service_response_with_retry(
 ):
     headers = {"Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}", "X-Request-Id": request_id}
     for attempt in range(1, max_retries + 1):
+        response_started = False
         try:
             async with client.stream("POST", endpoint, json=req_data, headers=headers) as response:
+                response_started = True
                 response.raise_for_status()
-                first_chunk_sent = False
                 async for chunk in response.aiter_bytes():
-                    first_chunk_sent = True
                     yield chunk
                 return  # Success, exit after streaming
-        except (httpx.RequestError, httpx.HTTPStatusError) as e:
+        except (httpx.ConnectError, httpx.ConnectTimeout) as e:
+            # A response proves admission even when no text has arrived yet.
+            # A connection exception raised during iteration cannot justify a
+            # second POST or a second stream with the same external request ID.
+            if response_started:
+                logger.error(
+                    "D stream failed after response started, not retrying: request_id=%s error_type=%s",
+                    request_id,
+                    type(e).__name__,
+                )
+                raise
             if attempt < max_retries:
-                logger.warning("Attempt %s failed for streaming %s: %s", attempt, endpoint, e)
+                logger.warning(
+                    "D connection failed: request_id=%s endpoint=%s attempt=%s error_type=%s",
+                    request_id,
+                    endpoint,
+                    attempt,
+                    type(e).__name__,
+                )
                 await asyncio.sleep(base_delay * (2 ** (attempt - 1)))
             else:
-                logger.error("All %s attempts failed for streaming %s.", max_retries, endpoint)
-                raise e
+                raise
         except Exception as e:
-            # If any chunk has been sent, do not retry, just log and drop
-            if "first_chunk_sent" in locals() and first_chunk_sent:
-                logger.error("Streaming to client interrupted after response started: %s", e)
-                return
-            else:
-                if attempt < max_retries:
-                    logger.warning("Attempt %s failed for streaming %s: %s", attempt, endpoint, e)
-                    await asyncio.sleep(base_delay * (2 ** (attempt - 1)))
-                else:
-                    logger.error("All %s attempts failed for streaming %s.", max_retries, endpoint)
-                    raise e
+            logger.error(
+                "D request failed, not retrying possible KV side effects: "
+                "request_id=%s endpoint=%s attempt=%s error_type=%s",
+                request_id,
+                endpoint,
+                attempt,
+                type(e).__name__,
+            )
+            raise
 
 
 def get_api_request_id(api, req_id, prompt_idx=0):
