@@ -918,7 +918,7 @@ class NPUModelRunner(GPUModelRunner):
         )
         dp_coordination_context = skip_dp_coordination() if skip_dp_metadata_sync else nullcontext()
         prefill_zos = getattr(self, "_prefill_zos", None)
-        is_non_zos_special = dummy_run or is_profile or self.use_pp
+        is_non_zos_special = dummy_run or is_profile or getattr(self, "use_pp", False)
         skip_decode_zos = (
             prefill_zos is not None
             and not is_non_zos_special
@@ -1183,7 +1183,7 @@ class NPUModelRunner(GPUModelRunner):
         prefill_zos = getattr(self, "_prefill_zos", None)
         return (
             prefill_zos is not None
-            and not self.use_pp
+            and not getattr(self, "use_pp", False)
             and prefill_zos.is_active()
             and batch_desc.cg_mode != CUDAGraphMode.FULL
             and not adaptive_verification_active
@@ -1230,7 +1230,7 @@ class NPUModelRunner(GPUModelRunner):
         """Return True when opt-in Prefill ZOS may skip zero-draft spec CPU sync."""
         return (
             getattr(self, "_prefill_zos", None) is not None
-            and not self.use_pp
+            and not getattr(self, "use_pp", False)
             and not getattr(self, "sync_spec_pp_cpu_counts", False)
             and not getattr(self, "_is_diffusion_gemma", False)
             and getattr(self, "adaptive_verification", None) is None
