@@ -986,10 +986,12 @@ def test_shared_read_leases_roll_back_only_confirmed_acquisitions():
     with pytest.raises(RuntimeError, match="incomplete"):
         io.hold_keys(("acquired", "missing", "unknown"), 60000)
     backend.batch_remove_lease.assert_called_once_with(["acquired"])
-    backend.batch_add_lease.side_effect = [[0, -3101, -3102], [0]]
+    backend.batch_add_lease.reset_mock()
+    backend.batch_add_lease.return_value = [0, -3101, -3102]
     with pytest.raises(RuntimeError, match="-3102"):
         io.hold_keys(("acquired", "k@partial_45_x", "missing"), 60000)
-    backend.batch_remove_lease.assert_called_with(["acquired", "k@partial_45_x"])
+    backend.batch_add_lease.assert_called_once_with(["acquired", "k@partial_45_x", "missing"], 60000)
+    backend.batch_remove_lease.assert_called_with(["acquired"])
 
 
 def test_multi_connector_routes_only_the_pool_producer_failures():

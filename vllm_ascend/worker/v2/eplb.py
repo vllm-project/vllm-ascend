@@ -7,6 +7,7 @@ import torch
 import torch.nn as nn
 from vllm.distributed import get_ep_group
 from vllm.distributed.eplb import eplb_state as _eplb_state
+from vllm.distributed.eplb.policy import DefaultEplbPolicy
 from vllm.logger import logger
 from vllm.model_executor.models.interfaces import (
     SupportsMultiModal,
@@ -31,6 +32,7 @@ from vllm_ascend.distributed.eplb.placement import (
 )
 from vllm_ascend.distributed.eplb.policy.factory import create_eplb_policy
 from vllm_ascend.patch.platform.patch_eplb import _clear_auto_selected, resolve_ascend_eplb_communicator
+from vllm_ascend.utils import vllm_version_is
 
 
 def is_eplb_load_collection_phase_matched(
@@ -66,15 +68,12 @@ class AscendEPLBController(EPLBController):
         self.mode = ascend_eplb_config.mode
         # The communicator choice needs one binding class on every EPLB rank,
         # so reach a group consensus before the policy or state is built.
-        if parallel_config.enable_eplb and self.mode != "static":
+        self.eplb_policy = None
+        if self.mode == "static":
+            _clear_auto_selected(parallel_config.eplb_config)
+        elif parallel_config.enable_eplb:
             stair_config = resolve_ascend_eplb_communicator(parallel_config, ascend_eplb_config)
-        else:
-            if self.mode == "static":
-                _clear_auto_selected(parallel_config.eplb_config)
-            stair_config = ascend_eplb_config.stair_config
-        self.eplb_policy = (
-            None if self.mode == "static" else create_eplb_policy(parallel_config.eplb_config.policy, stair_config)
-        )
+            self.eplb_policy = create_eplb_policy(parallel_config.eplb_config.policy, stair_config)
         self._load_collection_phase_matched = True
         self._snapshot: dict[str, Any] | None = None
         self._spec_config: Any | None = None
@@ -184,7 +183,9 @@ class AscendEPLBController(EPLBController):
             model_name = None
         if rows:
             if getattr(self.parallel_config.eplb_config, "log_balancedness", False) and self.state is None:
-                self.state = AscendEplbState(self.parallel_config, self.device)
+                # Main eagerly constructs a policy. Static logging only records load.
+                policy = None if vllm_version_is("0.34.0") else DefaultEplbPolicy()
+                self.state = AscendEplbState(self.parallel_config, self.device, policy)
             apply_static_rows_to_model(
                 moe_model,
                 rows,

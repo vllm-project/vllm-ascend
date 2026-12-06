@@ -243,6 +243,7 @@ def test_graph_callback_failure_exits_even_if_callback_exceptions_are_swallowed(
             pass  # Model torch_npu clearing callback exceptions before continuing the graph.
         raise SystemExit(99)
     """)
-    result = subprocess.run([sys.executable, "-c", program], capture_output=True, text=True, timeout=30)
+    # Cold torch and vLLM imports can exceed 30 seconds on a loaded CPU runner.
+    result = subprocess.run([sys.executable, "-c", program], capture_output=True, text=True, timeout=120)
     assert result.returncode == 1, result.stdout + result.stderr
     assert "terminating worker" in result.stdout + result.stderr

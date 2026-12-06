@@ -236,7 +236,6 @@ def test_fla_prefill_uses_host_metadata_with_strided_ssm_cache():
         patch("vllm_ascend.attention.gdn.chunk_gated_delta_rule") as triton_fallback,
         patch("vllm_ascend.attention.gdn.causal_conv1d_fn", side_effect=lambda x, *a, **k: x.clone()),
         patch("vllm_ascend.attention.gdn.wait_for_kv_layer_from_connector"),
-        patch("vllm_ascend.attention.gdn.record_attention_compute_start"),
         patch("vllm_ascend.attention.gdn.maybe_save_kv_layer_to_connector"),
     ):
         AscendGatedDeltaNetAttention._forward_core(
@@ -327,7 +326,6 @@ def test_non_bf16_prefill_falls_back_to_triton_pipeline_with_strided_ssm_cache()
         patch("vllm_ascend.attention.gdn.clear_ssm_states") as clear_mock,
         patch("vllm_ascend.attention.gdn.causal_conv1d_fn", side_effect=lambda x, *a, **k: x.clone()),
         patch("vllm_ascend.attention.gdn.wait_for_kv_layer_from_connector"),
-        patch("vllm_ascend.attention.gdn.record_attention_compute_start"),
         patch("vllm_ascend.attention.gdn.maybe_save_kv_layer_to_connector"),
     ):
         AscendGatedDeltaNetAttention._forward_core(
@@ -417,7 +415,6 @@ def test_connector_observes_updated_gdn_state_for_each_compiled_call():
         # NPU-only side effects live in the compiled forward on device; stub them
         # so the CPU inductor graph stays fullgraph (no graph break).
         patch("vllm_ascend.attention.gdn.wait_for_kv_layer_from_connector", lambda *a, **k: None),
-        patch("vllm_ascend.attention.gdn.record_attention_compute_start", lambda: None),
     ):
         eager_output = _run_gdn_forward(model, hidden_states, output)
         torch.testing.assert_close(eager_output, hidden_states + 1)

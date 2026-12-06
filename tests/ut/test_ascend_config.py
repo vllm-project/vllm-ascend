@@ -63,14 +63,20 @@ def test_shared_engram_config_schema():
     import pytest
     from pydantic import TypeAdapter
 
-    config = SharedEngramConfig(backend="a3", endpoint="owner:29500")
-    assert config.backend == "a3" and config.endpoint == "owner:29500"
+    config = SharedEngramConfig(backend="a3", endpoints=["owner:29500"])
+    assert config.backend == "a3" and config.endpoints == ["owner:29500"]
+    # `endpoint` remains accepted as the legacy single-owner spelling.
+    assert SharedEngramConfig(backend="a3", endpoint="owner:29500").endpoints == ["owner:29500"]
     for values in (
         {"endpoint": "owner:29500"},
         {"backend": "a3"},
-        {"backend": "unknown", "endpoint": "owner:29500"},
-        {"backend": "a3", "endpoint": "owner:0"},
-        {"backend": "a3", "endpoint": "owner:29500", "unexpected": True},
+        {"backend": "unknown", "endpoints": ["owner:29500"]},
+        {"backend": "a3", "endpoints": ["owner:0"]},
+        {"backend": "a3", "endpoints": []},
+        {"backend": "a3", "endpoints": ["owner:29500", "owner:29500"]},
+        {"backend": "a3", "endpoints": ["owner:29500"], "endpoint": "other:29500"},
+        {"backend": "a3", "endpoint": ["owner:29500", "other:29500"]},
+        {"backend": "a3", "endpoints": ["owner:29500"], "unexpected": True},
     ):
         with pytest.raises(ValueError):
             TypeAdapter(SharedEngramConfig).validate_python(values)
@@ -618,6 +624,15 @@ class TestAscendConfig(TestBase):
         ascend_fusion_config = ascend_config.ascend_fusion_config
         self.assertTrue(ascend_fusion_config.fusion_ops_gmmswigluquant)
         self.assertFalse(ascend_config.rl_config.enabled)
+        self.assertEqual(ascend_config.fp8_mode, "mxfp8")
+
+    @_clean_up_ascend_config
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_init_ascend_config_accepts_native_fp8_mode(self, mock_fix_incompatible_config):
+        test_vllm_config = VllmConfig()
+        test_vllm_config.additional_config = {"fp8_mode": "native"}
+        ascend_config = init_ascend_config(test_vllm_config)
+        self.assertEqual(ascend_config.fp8_mode, "native")
 
     @_clean_up_ascend_config
     @patch("vllm_ascend.ascend_config.logger")

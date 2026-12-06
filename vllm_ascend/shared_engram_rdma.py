@@ -17,6 +17,8 @@ def main():
     parser.add_argument("--device", type=int, default=0)
     parser.add_argument("--library-path")
     parser.add_argument("--ready-file")
+    parser.add_argument("--shard-index", type=int, default=0)
+    parser.add_argument("--shard-count", type=int, default=1)
     options = parser.add_mutually_exclusive_group()
     options.add_argument("--listen-port", type=int, choices=range(1, 65536), metavar="PORT")
     options.add_argument("--local-comm-res", help="Device communication resources JSON path")
@@ -29,6 +31,7 @@ def main():
     import torch_npu  # noqa: F401
 
     import vllm_ascend.ops  # noqa: F401
+    from vllm_ascend.models.deepseek_v41.engram.shared_pool import has_ple_checkpoint
     from vllm_ascend.models.deepseek_v41.engram.shared_rdma import SharedOwner
 
     torch.set_num_threads(1)
@@ -36,15 +39,26 @@ def main():
     stop = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stop.set())
+    owner_options = {}
+    if has_ple_checkpoint(args.model):
+        if args.shard_count != 1:
+            raise ValueError("Shared PLE does not support sharded owners")
+        from vllm_ascend.models.qwen4_exp.ple_embedding import PLECheckpoint
+
+        checkpoint = PLECheckpoint(args.model)
+        owner_options = {"metadata": checkpoint.metadata(), "table_loader": checkpoint.load_rdma}
     owner = SharedOwner(
         args.model,
         args.endpoint,
         args.engine_endpoint,
         device=args.device,
         library_path=args.library_path,
+        shard_index=args.shard_index,
+        shard_count=args.shard_count,
         listen_port=args.listen_port,
         local_comm_res=args.local_comm_res,
         fabric=args.fabric,
+        **owner_options,
     )
     service = threading.Thread(target=owner.serve_forever, name="engram-owner")
     started = False
@@ -56,6 +70,7 @@ def main():
             generation=owner.generation,
             endpoint=args.endpoint,
             metadata=owner.metadata,
+            shard=owner.shard,
             table_bytes=sum(t.numel() for t in owner.tables.values()),
         )
         if args.ready_file:

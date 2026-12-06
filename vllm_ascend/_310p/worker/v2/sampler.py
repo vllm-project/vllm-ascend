@@ -37,6 +37,8 @@ from vllm_ascend._310p.worker.v2.sample.random_sample import random_sample
 _NP_INT64_MIN = np.iinfo(np.int64).min
 _NP_INT64_MAX = np.iinfo(np.int64).max
 _SAMPLING_EPS = 1e-5
+_ALL_LOGPROBS = -1
+_NO_LOGPROBS = -2
 
 
 class Ascend310PSampler:
@@ -119,7 +121,7 @@ class Ascend310PSampler:
         self._logit_bias: dict[int, dict[int, float]] = {}
         self._use_bad_words = np.zeros(max_num_reqs, dtype=bool)
         self._bad_words_token_ids: dict[int, list[list[int]]] = {}
-        self._num_logprobs = np.full(max_num_reqs, fill_value=-1, dtype=np.int32)
+        self._num_logprobs = np.full(max_num_reqs, fill_value=_NO_LOGPROBS, dtype=np.int32)
         self._seeds_set = np.zeros(max_num_reqs, dtype=bool)
         # Source generators keyed by req_idx (request-owned device RNG).
         self._source_generators: dict[int, torch.Generator] = {}
@@ -194,7 +196,7 @@ class Ascend310PSampler:
             self._use_bad_words[req_idx] = False
 
         logprobs = sampling_params.logprobs
-        self._num_logprobs[req_idx] = -1 if logprobs is None else int(logprobs)
+        self._num_logprobs[req_idx] = _NO_LOGPROBS if logprobs is None else int(logprobs)
 
         seed = getattr(sampling_params, "seed", None)
         self._seeds_set[req_idx] = seed is not None
@@ -266,10 +268,10 @@ class Ascend310PSampler:
 
     def _batch_max_num_logprobs(self, idx_mapping_np: np.ndarray) -> int | None:
         vals = self._num_logprobs[idx_mapping_np]
-        active = vals[vals >= 0]
-        if active.size == 0:
-            return None
-        return int(active.max())
+        if np.any(vals == _ALL_LOGPROBS):
+            return self.vocab_size
+        max_num_logprobs = int(vals.max(initial=_NO_LOGPROBS))
+        return None if max_num_logprobs == _NO_LOGPROBS else max_num_logprobs
 
     def _apply_penalties(
         self,

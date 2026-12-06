@@ -22,6 +22,7 @@ from vllm_ascend.distributed.eplb.eplb_state import (
     AscendEplbState,
 )
 from vllm_ascend.distributed.eplb.policy.stair import StairEplbPolicy
+from vllm_ascend.utils import vllm_version_is
 
 
 def test_update_mapping_refreshes_ascend_routing_without_replacing_state():
@@ -107,7 +108,10 @@ def test_configured_upstream_policy_registration_is_scoped():
     assert "stair" not in upstream_eplb_state.EPLB_POLICIES
 
     with eplb_state._configured_upstream_policy("stair", policy):
-        assert upstream_eplb_state.EPLB_POLICIES["stair"] is policy
+        if vllm_version_is("0.34.0"):
+            assert upstream_eplb_state.EPLB_POLICIES["stair"] is policy
+        else:
+            assert "stair" not in upstream_eplb_state.EPLB_POLICIES
 
     assert "stair" not in upstream_eplb_state.EPLB_POLICIES
 
@@ -466,12 +470,16 @@ def test_from_mapping_requires_release_valid_expert_count(monkeypatch):
 
 def test_init_sets_cuda_device_index_for_npu(monkeypatch):
     parallel_config = MagicMock()
+    parallel_config.eplb_config.policy = None
     monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 5)
     monkeypatch.setattr(upstream_eplb_state, "CpuGpuEvent", MagicMock)
 
     state = AscendEplbState(parallel_config, torch.device("cpu"))
 
     assert state.device_index == 5
+    if not vllm_version_is("0.34.0"):
+        assert isinstance(state.policy, StairEplbPolicy)
+        assert state._stop_async is state.async_worker_stop
 
 
 def _shutdown_state():
@@ -487,17 +495,20 @@ def _shutdown_state():
     return state
 
 
-def test_close_wakes_idle_worker_without_fake_device_event():
+@pytest.mark.parametrize("entry", ["stop_async_loop", "close"])
+def test_close_wakes_idle_worker_without_fake_device_event(entry):
     state = _shutdown_state()
     recorded = threading.Event()
     event_wait = MagicMock()
     state.rearrange_event = SimpleNamespace(_recorded=recorded, wait=event_wait)
     state.async_worker = threading.Thread(target=state.wait_for_rearrangement, args=(None,))
     state.async_worker.start()
-    state.close()
+    getattr(state, entry)()
     assert state.async_worker is None
-    assert state._suspended
+    assert state._suspended == (entry == "close")
     assert not recorded.is_set()
+    recorded.set()
+    assert not state.wait_for_rearrangement(None)
     event_wait.assert_not_called()
 
 

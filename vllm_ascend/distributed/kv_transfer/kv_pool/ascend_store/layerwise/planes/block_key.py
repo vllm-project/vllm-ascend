@@ -19,8 +19,8 @@ from copy import copy
 from typing import TYPE_CHECKING
 
 from vllm.logger import logger
-from vllm.v1.kv_cache_interface import FullAttentionSpec, RSWASpec, UniformTypeKVCacheSpecs
 
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, RSWASpec, get_group_layer_layouts
 from vllm_ascend.core.kv_cache_interface import supports_bounded_replay
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.base import (
     LayerwiseDataPlane,
@@ -65,8 +65,7 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
         ):
             return False
         for group_id in worker.cacheable_group_ids:
-            spec = worker.kv_cache_config.kv_cache_groups[group_id].kv_cache_spec
-            specs = spec.kv_cache_specs.values() if isinstance(spec, UniformTypeKVCacheSpecs) else (spec,)
+            specs = get_group_layer_layouts(worker.kv_cache_config.kv_cache_groups[group_id]).values()
             if not all(
                 isinstance(layer_spec, FullAttentionSpec) and not isinstance(layer_spec, RSWASpec)
                 for layer_spec in specs
@@ -78,6 +77,10 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
 
     def prepare_sessions(self, requests: list[ReqMeta]) -> dict[int, list[ReqMeta]]:
         worker = self._worker
+        if worker.layerwise_offload:
+            from .block_key_offload import prepare_offload_sessions
+
+            return prepare_offload_sessions(worker, requests, worker._snapshot_batch_id)
         if worker.block_key_hybrid:
             return self._prepare_hybrid_sessions(requests)
         self._prepare_single_group_sessions(requests)
@@ -85,7 +88,7 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
 
     def finish_sessions(self) -> None:
         worker = self._worker
-        if worker._layer_load_aborted.is_set():
+        if worker._layer_load_aborted.is_set() or worker.layerwise_offload:
             req_ids = worker._current_layerwise_request_ids.copy()
             worker._release_layerwise_requests_for_retry(req_ids)
         else:

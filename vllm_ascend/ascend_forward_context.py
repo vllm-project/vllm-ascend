@@ -245,11 +245,15 @@ def set_mc2_tokens_capacity(vllm_config, max_num_reqs, uniform_decode_query_len)
     ascend_config = get_ascend_config()
     use_mega_moe = use_cann_megamoe(vllm_config)
 
-    # Shared-expert MegaMoe also handles scheduler-sized profile runs on
-    # decode-only nodes, so its symmetric buffer must cover the profile batch.
-    use_scheduler_capacity = ascend_config.enable_prefill_mc2 or (
-        use_mega_moe and (not _is_decode_only_node(vllm_config) or ascend_config.megamoe_shared_expert_fusion)
-    )
+    # MegaMoe cannot fall back to another communication method per forward:
+    # its symmetric buffer is a collective, EP-group-wide allocation whose
+    # shape must match on every rank, and it consumes MegaMoe-specific
+    # weight layouts.  A buffer that is too small therefore fails hard
+    # instead of degrading, so it must cover every batch shape the node can
+    # run -- including the scheduler-sized profile batch and the local
+    # prefill paths (recompute / fallback / preempt) that decode-only nodes
+    # still execute.
+    use_scheduler_capacity = ascend_config.enable_prefill_mc2 or use_mega_moe
     if use_scheduler_capacity:
         max_num_tokens = get_pcp_profile_num_tokens(
             vllm_config, vllm_config.scheduler_config.max_num_batched_tokens, max_num_reqs
