@@ -31,6 +31,7 @@ from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
 from vllm_ascend.ops.fused_moe.moe_utils import cumsum_group_list, maybe_normalize_mxfp_scale_layout
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts  # noqa: F401
 from vllm_ascend.quantization.nz import fp4_packed_nz
+from vllm_ascend.quantization.utils import get_dynamic_mx_quant_scale_alg
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, COMPRESSED_TENSORS_METHOD, dispose_tensor
 
 from ..base import (
@@ -97,6 +98,9 @@ class AscendW4A4MXFP4DynamicLinearMethod(AscendLinearScheme):
         require_mx_weight_format(WeightFormat.MXFP4)
         vllm_config = get_current_vllm_config()
         self.group_size = vllm_config.quant_config.quant_description.get("group_size", 32)
+        self.dynamic_mx_quant_scale_alg = get_dynamic_mx_quant_scale_alg(
+            vllm_config, dst_type=torch_npu.float4_e2m1fn_x2
+        )
 
     def get_weight(self, input_size: int, output_size: int, params_dtype: torch.dtype) -> dict[str, Any]:
         weight_name = "weight_packed" if _use_compressed_tensors_mxfp4_weight_names() else "weight"
@@ -114,7 +118,12 @@ class AscendW4A4MXFP4DynamicLinearMethod(AscendLinearScheme):
         prefix_padding, suffix_padding = vars(layer).get("mxfp4_tp_padding", (0, 0))
         if prefix_padding or suffix_padding:
             x = F.pad(x, (prefix_padding, suffix_padding), mode="constant", value=0)
-        return torch_npu.npu_dynamic_mx_quant(x, dst_type=torch_npu.float4_e2m1fn_x2, round_mode="round")
+        return torch_npu.npu_dynamic_mx_quant(
+            x,
+            dst_type=torch_npu.float4_e2m1fn_x2,
+            round_mode="round",
+            scale_alg=self.dynamic_mx_quant_scale_alg,
+        )
 
     def prepare_input_for_overlap(
         self,
@@ -227,6 +236,9 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
         require_mx_weight_format(WeightFormat.MXFP4)
         vllm_config = get_current_vllm_config()
         self.group_size = vllm_config.quant_config.quant_description.get("group_size", 32)
+        self._dynamic_mx_quant_scale_alg = get_dynamic_mx_quant_scale_alg(
+            vllm_config, dst_type=torch_npu.float4_e2m1fn_x2
+        )
 
     @staticmethod
     def get_weight(
@@ -385,7 +397,9 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
     def apply_gmm1_act_quant(self, mlp_compute_input: MoEMlpComputeInput):
         input_hidden_states = mlp_compute_input.hidden_states
         requantized_input = mlp_compute_input.dynamic_scale is None
-        hidden_states, pertoken_scale = self._quant_hidden_states(input_hidden_states, mlp_compute_input.dynamic_scale)
+        hidden_states, pertoken_scale = self._quant_hidden_states(
+            input_hidden_states, mlp_compute_input.dynamic_scale, scale_alg=self._dynamic_mx_quant_scale_alg
+        )
         # Dynamic MXFP quantization produces a new FP4 activation tensor. The
         # original BF16 input is no longer consumed by GMM1, so release it
         # before launching GMM1 to avoid inflating the profile-run peak.
@@ -416,7 +430,9 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
     def apply_gmm1(self, mlp_compute_input: MoEMlpComputeInput):
         input_hidden_states = mlp_compute_input.hidden_states
         requantized_input = mlp_compute_input.dynamic_scale is None
-        hidden_states, pertoken_scale = self._quant_hidden_states(input_hidden_states, mlp_compute_input.dynamic_scale)
+        hidden_states, pertoken_scale = self._quant_hidden_states(
+            input_hidden_states, mlp_compute_input.dynamic_scale, scale_alg=self._dynamic_mx_quant_scale_alg
+        )
         # Keep the same input lifetime as the pre-refactor quant_apply_mlp:
         # once local dynamic quantization has produced a separate FP4 tensor,
         # the BF16 source must not overlap with the GMM1 allocation.
@@ -447,7 +463,9 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
 
     def apply_act_quant(self, mlp_compute_input: MoEMlpComputeInput, hidden_states: torch.Tensor):
         hidden_states, dynamic_scale = torch_npu.npu_dynamic_mx_quant(
-            hidden_states, dst_type=torch_npu.float4_e2m1fn_x2
+            hidden_states,
+            dst_type=torch_npu.float4_e2m1fn_x2,
+            scale_alg=self._dynamic_mx_quant_scale_alg,
         )
         return hidden_states, maybe_normalize_mxfp_scale_layout(dynamic_scale)
 

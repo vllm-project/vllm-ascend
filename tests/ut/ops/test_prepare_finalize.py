@@ -4,16 +4,20 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 
 import torch
+import torch_npu
 from vllm.config import set_current_vllm_config
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig
 from vllm.model_executor.models.utils import sequence_parallel_chunk_impl
 
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.ops.fused_moe.prepare_finalize import (
     _MC2_RUNNER_PADDING_MASK_KEY,
     PrepareAndFinalizeWithAll2All,
     PrepareAndFinalizeWithAllGather,
     PrepareAndFinalizeWithMC2,
 )
+from vllm_ascend.quantization.quant_type import QuantType
 
 
 class TestPrepareAndFinalize(unittest.TestCase):
@@ -386,6 +390,33 @@ class TestPrepareAndFinalize(unittest.TestCase):
 
 
 class TestSequenceParallelPCP(unittest.TestCase):
+    @patch("vllm.forward_context.is_forward_context_available", return_value=False)
+    @patch(
+        "vllm_ascend.quantization.utils.get_current_hardware_profile",
+        return_value=get_hardware_profile(AscendDeviceType.A5),
+    )
+    def test_allgather_prepares_minimax_fp4_with_fp4_scale_alg(self, _mock_profile, _mock_fc):
+        moe_config = MagicMock(is_sequence_parallel=True)
+        vllm_config = MagicMock()
+        vllm_config.model_config.architectures = ["MiniMaxM3SparseForCausalLM"]
+        hidden_states = torch.ones(2, 64, dtype=torch.bfloat16)
+        router_logits = torch.ones(2, 2)
+        quantized = torch.empty(2, 32, dtype=torch.uint8)
+        scale = torch.empty(2, 2, dtype=torch.uint8)
+        with (
+            set_current_vllm_config(vllm_config),
+            patch("torch_npu.npu_dynamic_mx_quant", return_value=(quantized, scale)) as quant,
+            patch("torch.ops.vllm.maybe_all_gather_and_maybe_unpad", side_effect=lambda x: x),
+        ):
+            prepare_finalize = PrepareAndFinalizeWithAllGather(moe_config)
+            result = prepare_finalize.prepare(hidden_states, router_logits, quant_type=QuantType.W4A4MXFP)
+
+        quant.assert_called_once_with(
+            hidden_states, dst_type=torch_npu.float4_e2m1fn_x2, round_mode="round", scale_alg=2
+        )
+        self.assertIs(result.hidden_states, quantized)
+        self.assertIs(result.pertoken_scale, scale)
+
     def test_ep_path_gathers_inputs_once_without_dp_pcp_collectives(self):
         config = MagicMock()
         config.is_sequence_parallel = True
