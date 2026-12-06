@@ -42,12 +42,15 @@ BUILDER_METHODS = (
     "_verify_len",
     "_large_head_eligible",
     "_attach_large_head_metadata",
+    "_prepare_fa4_capture",
 )
 IMPL_METHODS = (
     "_is_large_head_layer",
     "_strategy",
     "_eager_pa_tables",
     "_fa4_kv_caches",
+    "_fa4_scheduler_metadata",
+    "full_graph_fa4",
     "forward_paged_attention",
     "forward_fused_infer_attention",
 )
@@ -77,6 +80,10 @@ def _load_scope():
         "in_full_cudagraph_mode": Mock(return_value=False),
         "expand_pa_per_token_rows": Mock(return_value=True),
         "get_fa4_scheduler_metadata": Mock(return_value="scheduler-metadata"),
+        "get_fa4_graph_buffers": Mock(return_value="fa4-buffers"),
+        "lookup_fa4_graph_buffers": Mock(return_value=None),
+        "register_task": Mock(),
+        "fa4_varlen_paged_attention": Mock(return_value="fa4-output"),
         "fa4_available": Mock(return_value=True),
     }
 
@@ -311,6 +318,31 @@ def test_param_providers_resolve_the_layer_metadata(scope):
     assert fa4_params["cu_seqlens_q"] is cu_seqlens_q
 
 
+def test_pa_param_provider_expands_a_missing_view_at_replay(scope):
+    metadata = _metadata(pa_block_tables=None, pa_seq_lens=None)
+
+    def expand(md):
+        md.pa_block_tables = torch.zeros((2, 4), dtype=torch.int32)
+        md.pa_seq_lens = torch.tensor([3, 4], dtype=torch.int32)
+        return True
+
+    scope["expand_pa_per_token_rows"].side_effect = expand
+
+    params = scope["LargeHeadPAParamProvider"]("layer").resolve({"layer": metadata})
+
+    assert params["block_table"] is metadata.pa_block_tables
+    assert params["context_lens"] is metadata.pa_seq_lens
+    scope["expand_pa_per_token_rows"].assert_called_once_with(metadata)
+
+
+def test_pa_param_provider_fails_when_the_view_cannot_be_expanded(scope):
+    scope["expand_pa_per_token_rows"].return_value = False
+    metadata = _metadata(pa_block_tables=None, pa_seq_lens=None)
+
+    with pytest.raises(RuntimeError, match="could not be expanded"):
+        scope["LargeHeadPAParamProvider"]("layer").resolve({"layer": metadata})
+
+
 def test_is_large_head_only_matches_512(scope):
     is_large_head = scope["_is_large_head"]
 
@@ -468,6 +500,49 @@ def test_attach_pa_rollback_requires_expansion(scope):
 
     with pytest.raises(RuntimeError, match="backend='pa'"):
         scope["_attach_large_head_metadata"](_builder(scope, use_fa4=False), _metadata(), for_capture=False)
+
+
+def test_prepare_fa4_capture_precreates_buffers_and_pa_fallback(scope):
+    builder = _builder(scope)
+    builder.model_config = SimpleNamespace(
+        dtype=torch.float16,
+        get_num_attention_heads=Mock(return_value=8),
+    )
+    builder.vllm_config = SimpleNamespace(
+        parallel_config="parallel",
+        speculative_config=SimpleNamespace(num_speculative_tokens=1),
+    )
+    builder._prepare_fa4_capture = types.MethodType(scope["_prepare_fa4_capture"], builder)
+    block_table = torch.zeros((2, 4), dtype=torch.int32)
+    metadata = _metadata(
+        large_head_strategy="fa4",
+        fa4_block_table=block_table,
+        fa4_max_qlen=2,
+    )
+
+    builder._prepare_fa4_capture(metadata)
+
+    scope["expand_pa_per_token_rows"].assert_called_once_with(metadata)
+    scope["get_fa4_graph_buffers"].assert_called_once_with(
+        device=block_table.device,
+        capture_size=2,
+        max_qlen=2,
+        num_heads=8,
+        head_dim=512,
+        block_table_width=4,
+        dtype=torch.float16,
+    )
+    builder.model_config.get_num_attention_heads.assert_called_once_with("parallel")
+
+
+def test_prepare_fa4_capture_ignores_non_fa4_strategy(scope):
+    builder = _builder(scope)
+    builder._prepare_fa4_capture = types.MethodType(scope["_prepare_fa4_capture"], builder)
+
+    builder._prepare_fa4_capture(_metadata(large_head_strategy="pa"))
+
+    scope["expand_pa_per_token_rows"].assert_not_called()
+    scope["get_fa4_graph_buffers"].assert_not_called()
 
 
 def test_expand_pa_per_token_rows_splits_multi_query_rows(scope):
@@ -642,6 +717,71 @@ def test_fa4_kv_caches_transpose_bnsd(scope):
     key_cache, value_cache = impl._fa4_kv_caches()
     assert key_cache is impl.key_cache
     assert value_cache is impl.value_cache
+
+
+def _fa4_impl(scope):
+    impl = _load_impl(scope)()
+    impl._layer_name = "layer"
+    impl.num_heads = 8
+    impl.head_size = 512
+    impl.scale = 0.125
+    impl.vllm_config = SimpleNamespace(scheduler_config=SimpleNamespace(max_model_len=4096))
+    impl._fa4_kv_caches = Mock(return_value=("k", "v"))
+    impl._fa4_scheduler_metadata = Mock(return_value="scheduler")
+    impl.full_graph_pa = Mock(return_value="pa-output")
+    return impl
+
+
+def _fa4_capture_metadata(**overrides):
+    values = {
+        "large_head_strategy": "fa4",
+        "fa4_block_table": torch.zeros((2, 4), dtype=torch.int32),
+        "fa4_seqused_k": torch.tensor([3, 4], dtype=torch.int32),
+        "fa4_cu_seqlens_q": torch.tensor([0, 1, 2], dtype=torch.int32),
+        "fa4_max_qlen": 1,
+        "fa4_scheduler_metadata": "scheduler",
+        "pa_block_tables": torch.zeros((2, 4), dtype=torch.int32),
+        "pa_seq_lens": torch.tensor([3, 4], dtype=torch.int32),
+    }
+    values.update(overrides)
+    return _metadata(**values)
+
+
+def test_full_graph_fa4_falls_back_to_pa_on_buffer_miss(scope):
+    scope["lookup_fa4_graph_buffers"].return_value = None
+    impl = _fa4_impl(scope)
+    metadata = _fa4_capture_metadata()
+    query = torch.zeros((2, 8, 512), dtype=torch.float16)
+
+    assert impl.full_graph_fa4(query, metadata, "out") == "pa-output"
+    impl.full_graph_pa.assert_called_once_with(query, metadata, "out")
+    scope["register_task"].assert_not_called()
+
+
+def test_full_graph_fa4_binds_precreated_buffers(scope):
+    buffers = SimpleNamespace(cu_seqlens_q=torch.tensor([0, 1, 2], dtype=torch.int32))
+    scope["lookup_fa4_graph_buffers"].return_value = buffers
+    impl = _fa4_impl(scope)
+    metadata = _fa4_capture_metadata()
+    query = torch.zeros((2, 8, 512), dtype=torch.float16)
+
+    impl.full_graph_fa4(query, metadata, "out")
+
+    task, kwargs, provider = scope["register_task"].call_args.args
+    assert task is scope["fa4_varlen_paged_attention"]
+    assert kwargs["cu_seqlens_q"] is buffers.cu_seqlens_q
+    assert kwargs["max_seqlen_k"] == 4096
+    assert kwargs["scheduler_metadata"] == "scheduler"
+    assert provider.layer_name == "layer"
+
+
+def test_full_graph_fa4_miss_without_pa_view_fails_fast(scope):
+    scope["lookup_fa4_graph_buffers"].return_value = None
+    impl = _fa4_impl(scope)
+    metadata = _fa4_capture_metadata(pa_block_tables=None, pa_seq_lens=None)
+
+    with pytest.raises(RuntimeError, match="no pre-created graph buffers"):
+        impl.full_graph_fa4(torch.zeros((2, 8, 512), dtype=torch.float16), metadata)
 
 
 def test_forward_paged_attention_dispatches_on_strategy(scope):

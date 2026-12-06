@@ -45,6 +45,7 @@ from vllm_ascend.attention.flash_attention_v4 import (
     fa4_varlen_paged_attention,
     get_fa4_graph_buffers,
     get_fa4_scheduler_metadata,
+    lookup_fa4_graph_buffers,
 )
 from vllm_ascend.attention.utils import (
     FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE,
@@ -194,10 +195,19 @@ class LargeHeadPAParamProvider:
     layer_name: str | None
 
     def resolve(self, attn_metadata) -> dict[str, Any]:
-        block_table, context_lens = _pa_graph_tables(attn_metadata[self.layer_name])
+        metadata = attn_metadata[self.layer_name]
+        if metadata.pa_block_tables is None or metadata.pa_seq_lens is None:
+            # An FA4 capture can fall back to full_graph_pa on a buffer-cache
+            # miss. Replay metadata is rebuilt eagerly and does not carry the
+            # expanded view, so rebuild it here, outside any graph-task update.
+            if not expand_pa_per_token_rows(metadata):
+                raise RuntimeError(
+                    "The large-head PA graph needs the expanded one-query-per-row view, "
+                    f"but the metadata of layer {self.layer_name!r} could not be expanded."
+                )
         return {
-            "block_table": block_table,
-            "context_lens": context_lens,
+            "block_table": metadata.pa_block_tables,
+            "context_lens": metadata.pa_seq_lens,
         }
 
 
@@ -289,9 +299,7 @@ class AscendLargeHeadAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
             device = metadata.seq_lens.device
             metadata.large_head_strategy = LARGE_HEAD_STRATEGY_FA4
             metadata.fa4_block_table = metadata.block_tables
-            metadata.fa4_seqused_k = (
-                metadata.seq_lens_gpu if metadata.seq_lens_gpu is not None else metadata.seq_lens
-            )
+            metadata.fa4_seqused_k = metadata.seq_lens_gpu if metadata.seq_lens_gpu is not None else metadata.seq_lens
             # query_start_loc_gpu can be shorter than the padded block-table
             # rows; the cumulative query list always matches the rows.
             metadata.fa4_cu_seqlens_q = _cumulative_q_lens(metadata.actual_seq_lengths_q, device)
@@ -317,6 +325,28 @@ class AscendLargeHeadAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
                 f"(actual_seq_lengths_q={metadata.actual_seq_lengths_q}, "
                 f"seq_lens_list={metadata.seq_lens_list})."
             )
+
+    def _prepare_fa4_capture(self, metadata: AscendLargeHeadMetadata) -> None:
+        """Pre-create the FA4 buffers and the PA fallback view outside capture.
+
+        ``full_graph_fa4`` must never allocate or build host tensors while the
+        graph is open. Creating the entry here also lets a key miss (different
+        query-head count, dtype, ...) fall back to ``full_graph_pa`` instead of
+        failing inside the capture stream, so keep the expanded PA view too.
+        """
+        if metadata.large_head_strategy != LARGE_HEAD_STRATEGY_FA4:
+            return
+        expand_pa_per_token_rows(metadata)
+        block_table = metadata.fa4_block_table
+        get_fa4_graph_buffers(
+            device=block_table.device,
+            capture_size=block_table.shape[0],
+            max_qlen=metadata.fa4_max_qlen,
+            num_heads=self.model_config.get_num_attention_heads(self.vllm_config.parallel_config),
+            head_dim=self.kv_cache_spec.head_size,
+            block_table_width=block_table.shape[1],
+            dtype=self.model_config.dtype,
+        )
 
     def build(
         self,
@@ -344,6 +374,7 @@ class AscendLargeHeadAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
             super().build(0, common_attn_metadata),
         )
         self._attach_large_head_metadata(metadata, for_capture=True)
+        self._prepare_fa4_capture(metadata)
         return metadata
 
     def build_for_graph_capture(
@@ -365,6 +396,7 @@ class AscendLargeHeadAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
                 max_seqlen_q=metadata.fa4_max_qlen,
                 max_seqlen_k=max(metadata.seq_lens_list, default=0),
             )
+            self._prepare_fa4_capture(metadata)
         return metadata
 
 
@@ -372,10 +404,7 @@ class AscendLargeHeadAttentionBackendImpl(AscendAttentionBackendImpl):
     """Base GQA implementation plus the large-head PA and FA4 strategies."""
 
     def _is_large_head_layer(self) -> bool:
-        return (
-            self.head_size == FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE
-            and self.sliding_window is None
-        )
+        return self.head_size == FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE and self.sliding_window is None
 
     def _strategy(self, attn_metadata) -> str | None:
         if not self._is_large_head_layer():
@@ -539,7 +568,7 @@ class AscendLargeHeadAttentionBackendImpl(AscendAttentionBackendImpl):
     ):
         """Capture the large-head group through flash-attention-npu v4."""
         block_table, seqused_k, _ = _fa4_graph_tensors(attn_metadata, self._layer_name)
-        buffers = get_fa4_graph_buffers(
+        buffers = lookup_fa4_graph_buffers(
             device=query.device,
             capture_size=block_table.shape[0],
             max_qlen=attn_metadata.fa4_max_qlen,
@@ -548,6 +577,15 @@ class AscendLargeHeadAttentionBackendImpl(AscendAttentionBackendImpl):
             block_table_width=block_table.shape[1],
             dtype=query.dtype,
         )
+        if buffers is None:
+            if attn_metadata.pa_block_tables is None or attn_metadata.pa_seq_lens is None:
+                raise RuntimeError(
+                    "The large-head FA4 capture has no pre-created graph buffers for "
+                    f"layer {self._layer_name!r} and no expanded PA fallback view. The "
+                    "metadata builder must call get_fa4_graph_buffers() and "
+                    "expand_pa_per_token_rows() before torch.npu.graph() opens."
+                )
+            return self.full_graph_pa(query, attn_metadata, output)
         key_cache, value_cache = self._fa4_kv_caches()
         register_task(
             fa4_varlen_paged_attention,
@@ -585,9 +623,7 @@ class AscendLargeHeadAttentionBackendImpl(AscendAttentionBackendImpl):
                 "The large-head FA4 strategy needs fa4_block_table/fa4_cu_seqlens_q, but the "
                 f"metadata of layer {self._layer_name!r} is incomplete."
             )
-        seqused_k = torch.tensor(
-            attn_metadata.seq_lens_list, dtype=torch.int32, device=query.device
-        )
+        seqused_k = torch.tensor(attn_metadata.seq_lens_list, dtype=torch.int32, device=query.device)
         key_cache, value_cache = self._fa4_kv_caches()
         return fa4_varlen_paged_attention(
             query=query,

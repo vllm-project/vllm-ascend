@@ -37,7 +37,7 @@ _FA4_AVAILABLE: bool | None = None
 # shape that changes the buffer contents, so this only guards against unbounded
 # growth when engines run many capture sizes back to back.
 _FA4_BUFFER_CACHE_MAX = 64
-_FA4_BUFFER_CACHE: OrderedDict[tuple, "Fa4GraphBuffers"] = OrderedDict()
+_FA4_BUFFER_CACHE: OrderedDict[tuple, Fa4GraphBuffers] = OrderedDict()
 
 
 @dataclass(frozen=True)
@@ -85,6 +85,56 @@ def _load_fa4():
     return _FA4_MODULE
 
 
+def _fa4_buffer_key(
+    *,
+    device: torch.device,
+    capture_size: int,
+    max_qlen: int,
+    num_heads: int,
+    head_dim: int,
+    block_table_width: int,
+    dtype: torch.dtype,
+) -> tuple:
+    return (
+        device,
+        capture_size,
+        max_qlen,
+        num_heads,
+        head_dim,
+        block_table_width,
+        dtype,
+    )
+
+
+def lookup_fa4_graph_buffers(
+    *,
+    device: torch.device,
+    capture_size: int,
+    max_qlen: int,
+    num_heads: int,
+    head_dim: int,
+    block_table_width: int,
+    dtype: torch.dtype,
+) -> Fa4GraphBuffers | None:
+    """Return the pre-created buffers for one capture geometry, if any.
+
+    Capture replay must not allocate new tensors or build host values, so this
+    never creates an entry. ``get_fa4_graph_buffers`` is called by the metadata
+    builder before ``torch.npu.graph()`` opens.
+    """
+    return _FA4_BUFFER_CACHE.get(
+        _fa4_buffer_key(
+            device=device,
+            capture_size=capture_size,
+            max_qlen=max_qlen,
+            num_heads=num_heads,
+            head_dim=head_dim,
+            block_table_width=block_table_width,
+            dtype=dtype,
+        )
+    )
+
+
 def get_fa4_graph_buffers(
     *,
     device: torch.device,
@@ -100,14 +150,14 @@ def get_fa4_graph_buffers(
     The cache is keyed by every argument that can change the buffer contents or
     the captured kernel launch, and bounded by ``_FA4_BUFFER_CACHE_MAX``.
     """
-    key = (
-        device,
-        capture_size,
-        max_qlen,
-        num_heads,
-        head_dim,
-        block_table_width,
-        dtype,
+    key = _fa4_buffer_key(
+        device=device,
+        capture_size=capture_size,
+        max_qlen=max_qlen,
+        num_heads=num_heads,
+        head_dim=head_dim,
+        block_table_width=block_table_width,
+        dtype=dtype,
     )
     buffers = _FA4_BUFFER_CACHE.get(key)
     if buffers is not None:
@@ -212,4 +262,5 @@ __all__ = [
     "fa4_varlen_paged_attention",
     "get_fa4_graph_buffers",
     "get_fa4_scheduler_metadata",
+    "lookup_fa4_graph_buffers",
 ]

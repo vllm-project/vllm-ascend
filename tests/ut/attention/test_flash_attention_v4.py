@@ -113,6 +113,17 @@ def test_clear_graph_buffer_cache(fa4):
     assert len(fa4._FA4_BUFFER_CACHE) == 0
 
 
+def test_lookup_does_not_create_buffers(fa4):
+    assert fa4.lookup_fa4_graph_buffers(**_geometry()) is None
+    assert len(fa4._FA4_BUFFER_CACHE) == 0
+
+
+def test_lookup_returns_precreated_buffers(fa4):
+    created = fa4.get_fa4_graph_buffers(**_geometry())
+
+    assert fa4.lookup_fa4_graph_buffers(**_geometry()) is created
+
+
 def _scheduler_args():
     return {
         "block_table": torch.zeros((2, 4), dtype=torch.int32),

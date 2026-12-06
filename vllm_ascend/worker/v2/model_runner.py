@@ -795,6 +795,12 @@ class NPUModelRunner(GPUModelRunner):
             if encoder_manager is not None and self.update_stream is not None:
                 encoder_manager.update_stream = self.update_stream
 
+        # Capture-time buffers are keyed by geometry; drop entries from a
+        # previous capture pass so a re-capture starts from a clean cache.
+        from vllm_ascend.attention.flash_attention_v4 import clear_fa4_buffer_cache
+
+        clear_fa4_buffer_cache()
+
         # EncoderRunner uses vLLM's generic graph_capture(), whose communicator
         # type check expects the CUDA symbol. Temporarily bind that symbol to
         # NPUCommunicator, as is already done for decoder ACL graph capture.
