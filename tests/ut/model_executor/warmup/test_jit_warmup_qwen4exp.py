@@ -18,14 +18,29 @@ from tests.ut.model_executor.warmup.helpers import (
 )
 from vllm_ascend.ops.triton.qwen4_exp import qwen4_exp_warmup as warmup
 
-# The registration keys are only meaningful with a real Triton kernel behind
-# them; the without-device CI leg has no triton installed.
-pytestmark = pytest.mark.skipif(not HAS_TRITON, reason="triton is not installed")
+# The compile keys need a real Triton kernel behind them; the
+# without-device CI leg has no triton installed.
+requires_triton = pytest.mark.skipif(not HAS_TRITON, reason="triton is not installed")
 
 _HC_COUNT = 4
 _HC_LOWRANK = 512
 _HIDDEN_SIZE = 2048
 _RMS_NORM_EPS = 1e-6
+
+
+@pytest.fixture(autouse=True)
+def _next_power_of_2(monkeypatch):
+    """The no-Triton shim has no next_power_of_2, which the constexpr
+    helpers of the launchers use."""
+    from vllm.triton_utils import triton
+
+    if not hasattr(triton, "next_power_of_2"):
+        monkeypatch.setattr(
+            triton,
+            "next_power_of_2",
+            lambda n: 1 << (n - 1).bit_length(),
+            raising=False,
+        )
 
 
 def _config() -> warmup.Qwen4ExpWarmupConfig:
@@ -56,6 +71,7 @@ def test_every_hc_kernel_has_a_variant():
     assert all(cases for _kernel, cases in variants)
 
 
+@requires_triton
 def test_launch_arguments_match_the_kernel_signature():
     for kernel, cases in warmup.qwen4exp_warmup_variants(_config()):
         argument_names = set(kernel.kernel.arg_names)
@@ -63,6 +79,7 @@ def test_launch_arguments_match_the_kernel_signature():
             assert set(case) == argument_names
 
 
+@requires_triton
 def test_constexprs_match_the_production_launch_config():
     from vllm_ascend.ops.triton.qwen4_exp.hc import (
         grouped_gemma_rmsnorm_config,
@@ -117,6 +134,7 @@ def test_constexprs_match_the_production_launch_config():
             assert {name: case[name] for name in constexpr_names} == reference
 
 
+@requires_triton
 def test_runtime_scalars_use_their_specialization_class():
     """The row-blocked gate mix keeps its capacity out of the value class."""
     config = _config()
@@ -180,6 +198,7 @@ def test_warmed_strides_match_the_runtime_layout():
             assert triton_scalar_specialization_rep(case["stride_injection_row"]) == runtime_class
 
 
+@requires_triton
 def test_registration_requires_an_active_window():
     registry = make_registry(None)
 
@@ -217,6 +236,7 @@ def _qwen4exp_worker():
     return worker, registry
 
 
+@requires_triton
 def test_kernel_warmup_registers_qwen4exp_variants():
     kw = importlib.import_module("vllm_ascend.model_executor.warmup.kernel_warmup")
 
@@ -228,6 +248,7 @@ def test_kernel_warmup_registers_qwen4exp_variants():
     assert len(registry) == 7
 
 
+@requires_triton
 def test_kernel_warmup_skips_other_models():
     kw = importlib.import_module("vllm_ascend.model_executor.warmup.kernel_warmup")
 
