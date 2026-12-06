@@ -1,0 +1,10 @@
+# TODO: rename this file and the pr field to the real PR number before opening the pull request.
+pr: 0
+entries:
+  - category: feature
+    text: >-
+      Add an opt-in hybrid paged-verify backend for Gemma4 head_dim=512 MTP
+      verify layers. FULL cudagraph mode uses expanded PagedAttention, while
+      the other graph modes use flash-attention-npu v4 varlen paged attention.
+      Enable it with `large_head_paged_verify_config`; the legacy
+      `b1_paged_verify_config` key is a deprecated alias.

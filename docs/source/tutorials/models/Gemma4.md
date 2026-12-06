@@ -16,6 +16,8 @@ Refer to [Feature Guide](../../user_guide/feature_guide/index.md) to get feature
 
 Gemma4 supports both eager execution and ACLGraph execution on Atlas A2, Atlas A3, and 950PR&950DT Products. For graph execution, `FULL_DECODE_ONLY` can reduce decode-phase dispatch overhead, while `PIECEWISE` is also supported. MXFP4 quantization is supported on 950PR&950DT Products.
 
+Speculative decoding with the Gemma4 MTP draft requires the opt-in large-head paged-verify backend. Enable it with `--additional-config '{"large_head_paged_verify_config": {"enabled": true}}'`. The backend uses expanded PagedAttention in `FULL` cudagraph mode and flash-attention-npu v4 in the other graph modes; set `"backend": "pa"` to keep the PagedAttention fallback when flash-attention-npu v4 is not installed. See [Additional Configuration](../configuration/additional_config.md) for the full option list.
+
 ## 3 Prerequisites
 
 ### 3.1 Model Weight
@@ -342,6 +344,7 @@ Recommended tuning order:
 | Tensor parallelism | `--tensor-parallel-size` | Splits model computation across multiple NPUs. | Adjust according to model size and available devices. |
 | Expert parallelism | `--enable-expert-parallel` | Distributes experts for MoE variants. | Enable only for MoE deployment plans that use EP. |
 | MXFP4 quantization | `--quantization ascend` | Reduces weight and activation memory and uses Ascend MXFP4 operators. | Required for the MXFP4 checkpoints; omit it for BF16 weights. |
+| Large-head MTP paged verify | `--additional-config '{"large_head_paged_verify_config": {"enabled": true}}'` | Enables Gemma4 MTP speculative decoding on head_dim=512 verify layers. | FULL cudagraph uses expanded PagedAttention; other graph modes use flash-attention-npu v4. |
 
 ## 10 FAQ
 
@@ -370,3 +373,11 @@ For common environment, installation, and general parameter issues, refer to [Pu
 **Cause:** MoE models can use different parallel strategies depending on model size, number of devices, and serving workload.
 
 **Solution:** Start with the same tensor parallel configuration used for the baseline. If the deployment plan uses expert parallelism, add `--enable-expert-parallel` and compare throughput, latency, and memory usage under the same workload.
+
+### Q4: Why does Gemma4 MTP speculative decoding fail on head_dim=512 attention layers?
+
+**Phenomenon:** Enabling speculative decoding reports an unsupported head dimension of 512, or graph capture fails with error `561002`.
+
+**Cause:** The head_dim=512 global-attention layers need the opt-in large-head paged-verify backend. The default shared FIA TND path rejects this head dimension.
+
+**Solution:** Add `--additional-config '{"large_head_paged_verify_config": {"enabled": true}}'` to the serving command. When flash-attention-npu v4 is not installed, set `"backend": "pa"` to keep the PagedAttention fallback. The deprecated `b1_paged_verify_config` key is still accepted and mapped to the new option, but new deployments should use `large_head_paged_verify_config`.

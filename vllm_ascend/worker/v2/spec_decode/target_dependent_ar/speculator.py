@@ -43,6 +43,11 @@ from vllm.v1.worker.utils import AttentionGroup
 from vllm_ascend.ascend_config import draft_config_context, get_ascend_config
 from vllm_ascend.ascend_forward_context import mrv2_draft_routing_context
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
+from vllm_ascend.attention.attention_v2_large_head import (
+    AscendLargeHeadMetadata,
+    large_head_decode_graph_params,
+    large_head_verify_graph_params,
+)
 from vllm_ascend.attention.context_parallel.common_cp import CPKVScope
 from vllm_ascend.attention.dsa_v1 import AscendDSABackend
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
@@ -751,7 +756,18 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         seq_lens_cpu = self._get_seq_lens_cpu(num_reqs_padded)
         if num_reqs is None:
             num_reqs = num_reqs_padded
-        next_seq_lens_cpu = self._calc_next_seq_lens_cpu(seq_lens_cpu, num_reqs, num_reqs_padded, step)
+        # Gemma4 MTP is Q-only and never appends KV entries, so all of its
+        # draft steps read the target cache at the same length; Eagle and
+        # standard MTP advance one cached position per step.
+        step_offset = step if self.advance_draft_positions else 0
+        next_seq_lens_cpu = self._calc_next_seq_lens_cpu(seq_lens_cpu, num_reqs, num_reqs_padded, step_offset)
+        if not self.advance_draft_positions:
+            # Graph-capture warmups run before any real batch fills the CPU
+            # mirror, so it is still zero there. FIA rejects a row whose query
+            # length exceeds its KV length, so keep the real (non-padded) rows
+            # valid; a live sequence always has at least one cached position.
+            # Pad rows stay zero, as every other draft step expects.
+            next_seq_lens_cpu[:num_reqs].clamp_(min=1)
 
         dcp_local_seq_lens_cpu = None
         if self.use_dcp:
@@ -815,37 +831,48 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
                 prefill_metadata = metadata.decode if is_mla else metadata
                 assert prefill_metadata is not None
 
-                prefill_fia_params.append(
-                    {
-                        "layer_name": layer_name,
+                if isinstance(metadata, AscendLargeHeadMetadata) and metadata.large_head_strategy:
+                    # The large-head layer was captured as PA or FA4 (not the
+                    # shared FIA TND), so bind the strategy-specific args.
+                    layer_params = large_head_verify_graph_params(layer_name, metadata)
+                else:
+                    layer_params = {
                         "actual_seq_lengths": prefill_metadata.actual_seq_lengths_q,
                         "actual_seq_lengths_kv": prefill_metadata.seq_lens_list,
                         "actual_seq_qlen": prefill_metadata.actual_seq_lengths_q,
                         "actual_seq_kvlen": prefill_metadata.seq_lens_list,
                         "block_table": prefill_metadata.block_table if is_mla else metadata.block_tables,
                     }
-                )
+                prefill_fia_params.append({"layer_name": layer_name, **layer_params})
             return prefill_fia_params
         assert self.input_batch is not None
         num_reqs = active_draft_request_count(self)
         query_start_loc = list(range(1, num_reqs_padded + 1))
+        # Gemma4 MTP keeps sequence lengths fixed across draft steps (Q-only,
+        # shared target KV); Eagle/standard MTP adds one position per step.
+        step_offset = 1 if self.advance_draft_positions else 0
         fia_params: list[dict[str, Any]] = []
         for step in range(1, self.num_speculative_steps):
+            delta = step * step_offset
             seq_lens = [
-                min(int(seq_len) + step, self.max_model_len) for seq_len in self.input_batch.seq_lens_np[:num_reqs]
+                min(int(seq_len) + delta, self.max_model_len) for seq_len in self.input_batch.seq_lens_np[:num_reqs]
             ]
             seq_lens.extend([0] * (num_reqs_padded - num_reqs))
             for layer_name in self.draft_attn_layer_names:
-                fia_params.append(
-                    {
-                        "layer_name": layer_name,
+                metadata = draft_attn_metadata[layer_name]
+                if isinstance(metadata, AscendLargeHeadMetadata) and metadata.large_head_strategy:
+                    # Decode steps run one query per request, so only the
+                    # per-step KV lengths and the block table are rebound.
+                    layer_params = large_head_decode_graph_params(metadata, seq_lens)
+                else:
+                    layer_params = {
                         "actual_seq_lengths": query_start_loc,
                         "actual_seq_lengths_kv": seq_lens,
                         "actual_seq_qlen": query_start_loc,
                         "actual_seq_kvlen": seq_lens,
                         "block_table": draft_attn_metadata[layer_name].block_tables,
                     }
-                )
+                fia_params.append({"layer_name": layer_name, **layer_params})
         return fia_params
 
     def build_fia_params_dcp(
