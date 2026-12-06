@@ -1,0 +1,6 @@
+pr: 24275
+entries:
+  - category: bugfix
+    text: >-
+      Runtime Guard now reloads a restored configuration even when the backup
+      has an older modification time than the file it replaces.
