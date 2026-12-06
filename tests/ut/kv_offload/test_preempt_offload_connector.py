@@ -1081,6 +1081,36 @@ def test_worker_registers_largest_same_pointer_view(reverse, large_scale):
     assert worker.cpu_kv_caches[first_name].numel() == 48
 
 
+def test_worker_uses_each_independent_pool_addressable_block_count():
+    caches = {"target": torch.ones(3, 4), "draft": torch.ones(10, 4)}
+    config = SimpleNamespace(
+        num_blocks=3,
+        independent_pool_ranges={1: (3, 10)},
+        kv_cache_tensors=[
+            SimpleNamespace(size=t.numel() * t.element_size(), layers=[name], num_blocks=t.shape[0])
+            for name, t in caches.items()
+        ],
+        kv_cache_groups=[SimpleNamespace(layer_names=list(caches), kv_cache_spec=SimpleNamespace())],
+        num_blocks_of=lambda tensor: tensor.num_blocks,
+    )
+    worker = PreemptOffloadWorker(SimpleNamespace(speculative_config=None), config, None)
+    zeros = torch.zeros
+
+    def unpinned_zeros(*args, **kwargs):
+        kwargs.pop("pin_memory", None)
+        return zeros(*args, **kwargs)
+
+    module = "vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload.worker"
+    with (
+        patch(f"{module}.torch.zeros", side_effect=unpinned_zeros),
+        patch(f"{module}.torch.npu.Stream"),
+        patch(f"{module}.get_kv_cache_tensor_layers", side_effect=lambda t: t.layers),
+    ):
+        worker.register_kv_caches(caches)
+    assert worker.block_size_scale == {"target": 1, "draft": 1}
+    assert worker.cpu_kv_caches["target"].shape == worker.cpu_kv_caches["draft"].shape == (3, 4)
+
+
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("attention_scale", [1, 9])
 @pytest.mark.parametrize("alias", [False, True])

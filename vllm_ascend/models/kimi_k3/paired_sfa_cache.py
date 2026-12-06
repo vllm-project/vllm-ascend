@@ -19,8 +19,10 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
 )
 
+from vllm_ascend.core.independent_block_pools import IndependentKVCacheConfig, IndependentKVCacheTensor
 from vllm_ascend.core.kv_cache_compat import (
     KVCacheGroupSpec,
+    SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
@@ -185,6 +187,37 @@ def paired_sfa_pool_bytes(groups):
     return slots * main_page + len(indexer) * indexer_page + draft_bytes
 
 
+def paired_sfa_independent_draft_blocks(config, groups):
+    """Reserve a bounded sliding-window allocator for every active request.
+
+    The per-request maximum includes a scheduler chunk and retained speculative
+    tokens. Full-history drafts retain the existing shared-pool semantics.
+    """
+    result = {}
+    # The native manager-config API has its own placement contract. Keep its
+    # existing path until independent ranges are supported by that API.
+    if not vllm_version_is("0.34.0"):
+        return result
+    for group_id, group in enumerate(groups):
+        spec = group.kv_cache_spec
+        specs = spec.kv_cache_specs.values() if isinstance(spec, UniformTypeKVCacheSpecs) else (spec,)
+        specs = tuple(specs)
+        if specs and all(s.is_draft and isinstance(s, SlidingWindowSpec) for s in specs):
+            pages = max((s.max_memory_usage_bytes(config) + s.page_size_bytes - 1) // s.page_size_bytes for s in specs)
+            result[group_id] = config.scheduler_config.max_num_seqs * pages
+    return result
+
+
+def paired_sfa_fixed_pool_bytes(config, groups):
+    capacities = paired_sfa_independent_draft_blocks(config, groups)
+    total = 0
+    preceding_blocks = 0
+    for group_id, capacity in capacities.items():
+        preceding_blocks += capacity
+        total += preceding_blocks * groups[group_id].kv_cache_spec.page_size_bytes
+    return total
+
+
 def paired_sfa_cache_config(
     vllm_config: VllmConfig,
     kv_cache_groups: list[KVCacheGroupSpec],
@@ -194,12 +227,31 @@ def paired_sfa_cache_config(
         kv_cache_groups
     )
     pool_bytes = paired_sfa_pool_bytes(kv_cache_groups)
-    backing_size = pool_bytes * num_blocks
+    capacities = paired_sfa_independent_draft_blocks(vllm_config, kv_cache_groups)
+    independent_pool_ranges = {}
+    next_block_id = num_blocks
+    draft_num_blocks = {}
+    for group_id, capacity in capacities.items():
+        end = next_block_id + capacity
+        independent_pool_ranges[group_id] = (next_block_id, end)
+        for name in kv_cache_groups[group_id].layer_names:
+            draft_num_blocks[name] = end
+        next_block_id = end
+    # Leading draft rows preserve global IDs for connectors and deferred frees.
+    # Only the small draft pages pay this address-space padding.
+    extra_bytes = sum(
+        (draft_num_blocks[name] - num_blocks) * spec.page_size_bytes
+        for name, spec in _draft_layer_specs(kv_cache_groups).items()
+        if name in draft_num_blocks
+    )
+    backing_size = pool_bytes * num_blocks + extra_bytes
     main_layer_size = main_page_size * num_blocks
     # Recurrent groups overlay the target MLA region. Their block IDs are
     # disjoint, while indexer and draft layers always own separate regions.
+    tensor_cls = IndependentKVCacheTensor if independent_pool_ranges else KVCacheTensor
+    config_cls = IndependentKVCacheConfig if vllm_version_is("0.34.0") else KVCacheConfig
     tensors = [
-        KVCacheTensor(
+        tensor_cls(
             size=backing_size,
             layers=main_mla_names,
             offset=0,
@@ -209,7 +261,7 @@ def paired_sfa_cache_config(
     ]
     for group in kda_groups:
         tensors.append(
-            KVCacheTensor(
+            tensor_cls(
                 size=backing_size,
                 layers=group.layer_names,
                 offset=0,
@@ -220,7 +272,7 @@ def paired_sfa_cache_config(
     offset = num_main_slots * main_layer_size
     indexer_layer_size = indexer_page_size * num_blocks
     tensors.append(
-        KVCacheTensor(
+        tensor_cls(
             size=backing_size,
             layers=indexer_names,
             offset=offset,
@@ -230,20 +282,24 @@ def paired_sfa_cache_config(
     )
     offset += len(indexer_names) * indexer_layer_size
     for name, spec in _draft_layer_specs(kv_cache_groups).items():
-        draft_layer_size = spec.page_size_bytes * num_blocks
+        layer_num_blocks = draft_num_blocks.get(name, num_blocks)
+        draft_layer_size = spec.page_size_bytes * layer_num_blocks
         tensors.append(
-            KVCacheTensor(
+            tensor_cls(
                 size=backing_size,
                 layers=[name],
                 offset=offset,
                 layer_stride=draft_layer_size,
                 block_stride=spec.page_size_bytes,
+                **({"num_blocks": layer_num_blocks} if name in draft_num_blocks else {}),
             )
         )
         offset += draft_layer_size
-    return KVCacheConfig(
+    assert offset == backing_size
+    return config_cls(
         num_blocks=num_blocks,
         kv_cache_tensors=tensors,
         kv_cache_groups=kv_cache_groups,
+        **({"independent_pool_ranges": independent_pool_ranges} if vllm_version_is("0.34.0") else {}),
         prefix_cache_retention_interval=vllm_config.cache_config.prefix_cache_retention_interval,
     )
