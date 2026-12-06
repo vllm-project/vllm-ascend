@@ -774,8 +774,11 @@ class ChunkedTokenDatabase:
         shard_size: int | None = None,
         chunk_mask: Sequence[bool] | None = None,
         tail_key_boundary: int | None = None,
+        tail_key_hash: BlockHash | None = None,
     ) -> Iterable[tuple[int, int, str, BlockHash | str, int]]:
         """Yield cache key strings and resolved block ids without PoolKey allocation."""
+        if tail_key_hash is not None and tail_key_boundary is None:
+            raise ValueError("An explicit Store tail hash needs its logical boundary")
         prefix = self._get_key_prefix(kv_cache_group_id)
         for start, end, hash_val, block_id in self._iter_token_chunks(
             token_len,
@@ -791,6 +794,8 @@ class ChunkedTokenDatabase:
             tail_key_boundary=tail_key_boundary,
         ):
             assert block_id is not None
+            if tail_key_hash is not None and start < token_len <= end:
+                hash_val = tail_key_hash
             yield start, end, prefix + block_hash_to_str(hash_val), hash_val, block_id
 
     def decode_adaptor_prefill_pp(self, key, addr, size, kv_cache_group_id: int = 0, cache_role: str = "kv"):
@@ -895,6 +900,7 @@ class TailKeyBoundary(NamedTuple):
 class StoreLookupResult:
     hit_length: int
     tail_key_boundaries: tuple[TailKeyBoundary, ...] = ()
+    tail_key_hashes: dict[int, BlockHash] | None = None
 
 
 class BoundaryPut(NamedTuple):
@@ -923,6 +929,8 @@ class LoadSpec:
     layerwise_previous_step: bool = False
     # Append protocol extensions to preserve legacy positional construction.
     tail_key_boundaries: tuple[TailKeyBoundary, ...] = ()
+    # Explicit versioned proof identity for the corresponding group's tail page.
+    tail_key_hashes: dict[int, BlockHash] | None = None
 
     @property
     def pool_hit_tokens(self) -> int:
@@ -1116,6 +1124,7 @@ class ReqMeta:
     boundary_puts: list[BoundaryPut] | None = None
     completed_token_len: int | None = None
     publish_partial_tail: bool = False
+    boundary_put_hashes: dict[tuple[int, int], BlockHash] | None = None
 
     def __init__(
         self,
@@ -1161,6 +1170,7 @@ class ReqMeta:
         completed_token_len: int | None = None,
         publish_partial_tail: bool = False,
         computed_prefix_tokens: int = 0,
+        boundary_put_hashes: dict[tuple[int, int], BlockHash] | None = None,
     ) -> None:
         if token_len_chunk is None:
             token_len_chunk = 0 if save_end_token is None else save_end_token
@@ -1186,6 +1196,7 @@ class ReqMeta:
         self.event_id = event_id
         self.store_job_id = store_job_id
         self.boundary_puts = boundary_puts
+        self.boundary_put_hashes = boundary_put_hashes
         self.completed_token_len = completed_token_len
         self.publish_partial_tail = publish_partial_tail
         self.last_block_gva = last_block_gva

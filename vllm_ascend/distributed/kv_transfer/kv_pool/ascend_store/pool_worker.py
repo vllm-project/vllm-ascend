@@ -1230,6 +1230,49 @@ class BaseKVPoolWorker(ABC):
                 raise ValueError(f"No recoverable tail value for group {group} at {hit}")
         return tuple(boundaries)
 
+    def _lookup_proved_tail(
+        self,
+        coordinator: AscendStoreCoordinator,
+        hashes: Sequence[BlockHash],
+        present: set[tuple[int, bytes]],
+        standard_hit: int,
+        token_len: int,
+        draft_proofs: dict[int, dict[int, bytes]],
+    ) -> StoreLookupResult | None:
+        """Check proof-keyed final pages without weakening ordinary lookups."""
+        draft_groups = set(coordinator.eagle_proof_margin_by_group)
+        if not draft_groups:
+            return None
+        for boundary in sorted(draft_proofs, reverse=True):
+            if boundary <= standard_hit or boundary >= token_len or boundary % self.hash_block_size:
+                continue
+            index = boundary // self.hash_block_size - 1
+            if index >= len(hashes):
+                continue
+            group_hashes = draft_proofs[boundary]
+            if set(group_hashes) != draft_groups:
+                continue
+            if any(not isinstance(digest, bytes) or len(digest) != 32 for digest in group_hashes.values()):
+                continue
+            keys: list[str] = []
+            for group, digest in group_hashes.items():
+                key = self.token_database._get_key_prefix(group) + digest.hex()
+                keys.extend(self._expand_lookup_key_variants(key, group, include_all_ranks=True))
+            if not list(self._iter_present_lookup_candidates(keys, [len(keys)])):
+                continue
+            # Earlier pages are recovered using ordinary keys. The last page
+            # has an independently proved identity for each draft group.
+            terminal_hash = block_hash_to_bytes(hashes[index])
+            pool = ExternalCachedBlockPool(
+                self.hash_block_size, present | {(group, terminal_hash) for group in draft_groups}
+            )
+            _, hit = coordinator.find_longest_cache_hit(hashes, boundary, pool, apply_eagle=False)
+            if hit != boundary:
+                continue
+            boundaries = self._tail_key_boundaries(coordinator, hashes, hit, pool)
+            return StoreLookupResult(hit, boundaries, {g: BlockHash(h) for g, h in group_hashes.items()})
+        return None
+
     def _lookup_with_coordinator(
         self,
         token_len: int,
@@ -1237,6 +1280,7 @@ class BaseKVPoolWorker(ABC):
         kv_cache_group_ids: list[int],
         include_all_ranks: bool,
         hbm_hit_tokens: int = 0,
+        draft_proofs: dict[int, dict[int, bytes]] | None = None,
     ) -> StoreLookupResult | None:
         if self.cache_coordinator is None:
             return None
@@ -1264,6 +1308,10 @@ class BaseKVPoolWorker(ABC):
             present = {candidates[index] for index in self._iter_present_lookup_candidates(keys, variant_counts)}
             pool = ExternalCachedBlockPool(self.hash_block_size, present)
             hit = coordinator.find_partial_hit_tokens(hashes, token_len, pool, hbm_hit_tokens=hbm_hit_tokens)
+            if draft_proofs and include_all_ranks and not hbm_hit_tokens:
+                proved = self._lookup_proved_tail(coordinator, hashes, present, hit, token_len, draft_proofs)
+                if proved is not None:
+                    return proved
             if hit <= hbm_hit_tokens:
                 return StoreLookupResult(hit)
             return StoreLookupResult(hit, self._tail_key_boundaries(coordinator, hashes, hit, pool))
@@ -1319,6 +1367,7 @@ class BaseKVPoolWorker(ABC):
         kv_cache_group_ids: list[int] | None = None,
         use_layerwise: bool = False,
         hbm_hit_tokens: int = 0,
+        draft_proofs: dict[int, dict[int, bytes]] | None = None,
     ) -> StoreLookupResult:
         """
         Checks the existence of KV cache of the tokens from the cache engine.
@@ -1338,6 +1387,7 @@ class BaseKVPoolWorker(ABC):
                     kv_cache_group_ids,
                     include_all_ranks=True,
                     hbm_hit_tokens=hbm_hit_tokens,
+                    draft_proofs=draft_proofs,
                 )
             )
             if coordinator_hit is not None:
@@ -1656,6 +1706,7 @@ class KVPoolWorker(BaseKVPoolWorker):
                     skip_null_blocks=skip_null,
                     chunk_filter=chunk_filter,
                     tail_key_boundary=tail_boundaries.get(group_id),
+                    tail_key_hash=(load_spec.tail_key_hashes or {}).get(group_id),
                 ):
                     addr, size, block_id = self.token_database.prepare_value(
                         start,
