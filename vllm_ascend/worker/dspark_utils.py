@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import get_eagle3_aux_layers_from_config
 
+
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
@@ -38,3 +39,24 @@ def get_dspark_aux_layer_ids(vllm_config: VllmConfig) -> tuple[int, ...]:
     ):
         raise ValueError("DSpark auxiliary IDs must be ordered unique target-layer boundaries within the model.")
     return tuple(layer_ids)
+
+
+def is_dspark_prefill_context_only_requested(vllm_config: VllmConfig) -> bool:
+    """Check whether a supported worker requested context-only loading."""
+    spec = getattr(vllm_config, "speculative_config", None)
+    transfer = getattr(vllm_config, "kv_transfer_config", None)
+    if spec is None or transfer is None:
+        return False
+    extra = transfer.kv_connector_extra_config or {}
+    enabled = extra.get("dspark_prefill_context_only", False)
+    if type(enabled) is not bool:
+        raise ValueError(
+            "kv_connector_extra_config.dspark_prefill_context_only must be a boolean"
+        )
+    if not enabled:
+        return False
+    if spec.method != "dspark" or not transfer.is_kv_producer or transfer.is_kv_consumer:
+        return False
+
+    # SFA connector validation requires the full draft attention type.
+    return transfer.kv_connector in ("MooncakeHybridConnector", "MooncakeConnectorV2")
