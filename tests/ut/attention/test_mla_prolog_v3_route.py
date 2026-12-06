@@ -642,6 +642,25 @@ def test_unsupported_or_mixed_prolog_quantization_keeps_legacy_path(fused_method
     assert not impl._cache_requires_prolog_v3_writer((nope, rope))
 
 
+def test_static_w8a8_with_quant_bias_keeps_legacy_path():
+    impl = _make_impl()
+    static_w8a8 = object.__new__(AscendW8A8LinearMethod)
+    impl.fused_qkv_a_proj = SimpleNamespace(
+        input_size=7168,
+        quant_method=SimpleNamespace(quant_method=static_w8a8),
+        quant_bias=torch.ones(16, dtype=torch.int32),
+    )
+    impl.q_proj = SimpleNamespace(
+        quant_method=SimpleNamespace(quant_method=static_w8a8),
+        _chunk_size=0,
+    )
+    nope, rope = _component_major_cache()
+
+    assert impl._supports_prolog_v3_input_size()
+    assert not impl.supports_prolog_v3_quantization()
+    assert not impl._cache_requires_prolog_v3_writer((nope, rope))
+
+
 def test_mla_without_q_lora_keeps_legacy_writer():
     impl = _make_impl()
     impl.q_lora_rank = None
