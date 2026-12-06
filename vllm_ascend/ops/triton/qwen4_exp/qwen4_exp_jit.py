@@ -24,6 +24,14 @@ class Qwen4ExpJitKernel(AscendTritonJitKernel["Qwen4ExpJitKernel.CompileKey"]):
 
     Instances belong to the fixed Qwen4Exp kernel inventory. Only the runner
     registry retains registrations; no request registers new variants.
+
+    Triton specializes on the pointer alignment and on the divisibility of
+    the integer arguments, so a warmup key only matches the production
+    launch while the HC data flow keeps its invariant: every kernel input is
+    either a dense row-major tensor, whose row stride equals its width, or a
+    column slice of the merged down+inject projection, whose width is padded
+    to a multiple of 16. The row strides therefore stay 16-divisible and the
+    pointers stay 16-byte aligned.
     """
 
     @dataclass(frozen=True)

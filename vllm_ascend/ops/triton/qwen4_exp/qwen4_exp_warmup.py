@@ -12,6 +12,12 @@ Only the kernels whose launch configuration is fixed by the model are
 registered here. The QSA compression, PLE lookup and GBSA preparation kernels
 depend on the allocated cache and host-table geometry, so they are registered
 by their owners once those buffers exist.
+
+The row strides below mirror the HC data flow. The merged down+inject
+projection is padded to a multiple of 16 columns, so the low-rank and
+injection column slices of that output carry a 16-divisible row stride, while
+the injection of the fused TextGatedResidual path is a contiguous
+[tokens, hc_count] tensor.
 """
 
 from __future__ import annotations
@@ -84,6 +90,16 @@ class Qwen4ExpWarmupConfig:
         """Width of one HyperConnection stream."""
         return self.hidden_size
 
+    @property
+    def merged_width(self) -> int:
+        """Width of the merged down+inject projection output.
+
+        The projection is physically padded to a multiple of 16 columns, so
+        the low-rank and injection column slices of that output carry a
+        16-divisible row stride.
+        """
+        return ((self.hc_lowrank + self.hc_count + 15) // 16) * 16
+
 
 def _tensor(dtype: torch.dtype, shape: tuple[int, ...]) -> TritonWarmupTensor:
     return TritonWarmupTensor(dtype, shape=shape)
@@ -114,16 +130,22 @@ def _grouped_gemma_rmsnorm_cases(config: Qwen4ExpWarmupConfig) -> list[dict[str,
 
 
 def _hc_silu_cases(config: Qwen4ExpWarmupConfig) -> list[dict[str, Any]]:
+    """The low-rank input is a column slice of the merged down+inject
+    projection, except for the final mixer, which reads a contiguous down
+    projection."""
     width = config.hc_lowrank
-    return [
-        dict(
-            x_ptr=_tensor(config.dtype, (_WARMUP_ROWS, width)),
-            output_ptr=_tensor(config.dtype, (_WARMUP_ROWS, width)),
-            stride_x_row=width,
-            stride_output_row=width,
-            **hc_silu_config(width, config.hc_count),
+    cases = []
+    for stride_x_row in dict.fromkeys((config.merged_width, width)):
+        cases.append(
+            dict(
+                x_ptr=_tensor(config.dtype, (_WARMUP_ROWS, width)),
+                output_ptr=_tensor(config.dtype, (_WARMUP_ROWS, width)),
+                stride_x_row=stride_x_row,
+                stride_output_row=width,
+                **hc_silu_config(width, config.hc_count),
+            )
         )
-    ]
+    return cases
 
 
 def _hc_gate_mix_cases(config: Qwen4ExpWarmupConfig) -> list[dict[str, Any]]:
@@ -162,7 +184,10 @@ def _hc_gate_mix_row_block_cases(config: Qwen4ExpWarmupConfig) -> list[dict[str,
 def _hc_combine_cases(
     config: Qwen4ExpWarmupConfig,
     block_size: int,
+    injection_stride: int,
 ) -> list[dict[str, Any]]:
+    """Combine variants; ``injection_stride`` is the row stride of the
+    injection the runtime launch passes."""
     dim = config.combine_dim
     cases = []
     for has_injection in (True, False):
@@ -179,7 +204,7 @@ def _hc_combine_cases(
                 output_ptr=_tensor(config.dtype, (_WARMUP_ROWS, dim)),
                 stride_residual_row=dim,
                 stride_block_row=config.group_dim,
-                stride_injection_row=config.hc_count if has_injection else 0,
+                stride_injection_row=injection_stride if has_injection else 0,
                 stride_output_row=dim,
                 **hc_combine_config(dim, config.hc_count, has_injection, block_size),
             )
@@ -215,7 +240,7 @@ def _hc_combine_norm_cases(config: Qwen4ExpWarmupConfig) -> list[dict[str, Any]]
                     normalized_ptr=_tensor(config.dtype, (_WARMUP_ROWS, dim)),
                     stride_residual_row=dim,
                     stride_block_row=config.group_dim,
-                    stride_injection_row=config.hc_count if has_injection else 0,
+                    stride_injection_row=config.merged_width if has_injection else 0,
                     stride_combined_row=dim,
                     stride_normalized_row=dim,
                     **hc_combine_norm_config(
@@ -239,8 +264,17 @@ def qwen4exp_warmup_variants(config: Qwen4ExpWarmupConfig) -> list[tuple[Qwen4Ex
         (_HC_SILU_KERNEL, _hc_silu_cases(config)),
         (_HC_GATE_MIX_KERNEL, _hc_gate_mix_cases(config)),
         (_HC_GATE_MIX_ROW_BLOCK_KERNEL, _hc_gate_mix_row_block_cases(config)),
-        (_HC_COMBINE_KERNEL, _hc_combine_cases(config, _HC_COMBINE_BLOCK_SIZE)),
-        (_HC_COMBINE_FINAL_KERNEL, _hc_combine_cases(config, _HC_COMBINE_FINAL_BLOCK_SIZE)),
+        (
+            _HC_COMBINE_KERNEL,
+            _hc_combine_cases(config, _HC_COMBINE_BLOCK_SIZE, config.merged_width),
+        ),
+        # The final combine consumes the injection of the fused
+        # TextGatedResidual path, which is a contiguous [tokens, hc_count]
+        # tensor instead of a column slice of the merged projection.
+        (
+            _HC_COMBINE_FINAL_KERNEL,
+            _hc_combine_cases(config, _HC_COMBINE_FINAL_BLOCK_SIZE, config.hc_count),
+        ),
         (_HC_COMBINE_NORM_KERNEL, _hc_combine_norm_cases(config)),
     ]
 
@@ -257,6 +291,9 @@ def register_qwen4exp_warmup(config: Qwen4ExpWarmupConfig) -> int:
             grouped[kernel].append(kernel.key_from_launch(**case))
     registered = 0
     for kernel, keys in grouped.items():
-        kernel.register_warmup(tuple(keys))
-        registered += len(keys)
+        # Two launches of the same specialization class share one compiled
+        # variant, so count the distinct keys.
+        unique_keys = tuple(dict.fromkeys(keys))
+        kernel.register_warmup(unique_keys)
+        registered += len(unique_keys)
     return registered

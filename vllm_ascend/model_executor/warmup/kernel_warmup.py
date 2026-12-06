@@ -171,51 +171,24 @@ def _register_dcp_warmup(worker: NPUWorker) -> None:
             )
 
 
-def _qwen4exp_warmup_config(worker: NPUWorker):
-    """Build the Qwen4Exp warmup configuration of this deployment.
+def _register_model_warmup(worker: NPUWorker) -> int:
+    """Let the model register the JIT warmup variants it owns.
 
-    Returns ``None`` for every other model.
+    The driver only owns the registry window, the pruning and the
+    compilation; the launch inputs of a model belong to the model.
     """
+    from vllm_ascend.models import get_model_warmup_hook
+
     model_config = worker.vllm_config.model_config
-    if model_config is None or getattr(model_config, "architecture", None) not in (
-        "Qwen4ExpForCausalLM",
-        "Qwen4ExpForConditionalGeneration",
-    ):
-        return None
-    hf_config = getattr(model_config, "hf_text_config", None)
-    if hf_config is None:
-        return None
-    hc_count = getattr(hf_config, "hc_count", None)
-    hc_lowrank = getattr(hf_config, "hc_lowrank", None)
-    hidden_size = getattr(hf_config, "hidden_size", None)
-    if not hc_count or not hc_lowrank or not hidden_size:
-        return None
-
-    from vllm_ascend.ops.triton.qwen4_exp.qwen4_exp_warmup import Qwen4ExpWarmupConfig
-
-    return Qwen4ExpWarmupConfig(
-        hc_count=int(hc_count),
-        hc_lowrank=int(hc_lowrank),
-        hidden_size=int(hidden_size),
-        rms_norm_eps=float(getattr(hf_config, "rms_norm_eps", 1e-6)),
-        dtype=model_config.dtype,
-    )
-
-
-def _register_qwen4exp_warmup(worker: NPUWorker) -> int:
-    """Register the Qwen4Exp Triton kernels; returns the variant count.
-
-    The Qwen4Exp kernels only run with real request data, so the dummy run
-    never compiles them and the first request pays for every variant.
-    """
-    config = _qwen4exp_warmup_config(worker)
-    if config is None:
+    architecture = getattr(model_config, "architecture", None)
+    if architecture is None:
+        return 0
+    hook = get_model_warmup_hook(architecture)
+    if hook is None:
         return 0
 
-    from vllm_ascend.ops.triton.qwen4_exp.qwen4_exp_warmup import register_qwen4exp_warmup
-
     with worker.model_runner.jit_warmup_registry.activate():
-        return register_qwen4exp_warmup(config)
+        return hook(worker.vllm_config)
 
 
 def _prune_unlaunchable_registrations(registry) -> int:
@@ -255,7 +228,7 @@ def kernel_warmup(worker: NPUWorker) -> None:
     registry = worker.model_runner.jit_warmup_registry
 
     dspark_registered = 0
-    qwen4exp_registered = 0
+    model_registered = 0
     if HAS_TRITON:
         # Cache-dependent keys are unavailable during model construction.
         from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
@@ -268,14 +241,14 @@ def kernel_warmup(worker: NPUWorker) -> None:
 
         _register_dcp_warmup(worker)
         dspark_registered = _register_dspark_swa_indices_warmup(worker)
-        qwen4exp_registered = _register_qwen4exp_warmup(worker)
+        model_registered = _register_model_warmup(worker)
     pruned = _prune_unlaunchable_registrations(registry)
-    if dspark_registered or pruned or qwen4exp_registered:
+    if dspark_registered or pruned or model_registered:
         logger.info(
             "JIT warmup registrations adjusted: %d dspark group(s) added, "
-            "%d qwen4exp variant(s) added, %d non-Ascend registration(s) pruned.",
+            "%d model variant(s) added, %d non-Ascend registration(s) pruned.",
             dspark_registered,
-            qwen4exp_registered,
+            model_registered,
             pruned,
         )
 
