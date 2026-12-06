@@ -198,6 +198,7 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
         "chunk_gated_delta_rule_fwd_h_vllm"
         "scatter_nd_update_sk"
         "add_rms_norm_bias"
+        "mega_post_sfa_gate"
         "moe_gating_top_k_hash"
         "inplace_partial_rotary_mul"
         "indexer_region_score"
