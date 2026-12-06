@@ -210,8 +210,9 @@ def test_mtp_load_records_expert_layouts(monkeypatch, tmp_path, mixed):
     scheme = mxfp8.AscendW8A8MXFP8DynamicFusedMoEMethod.__new__(mxfp8.AscendW8A8MXFP8DynamicFusedMoEMethod)
     scheme.use_expert_weight_list = False
 
-    def parent_init(layer, quant_type):
+    def parent_init(layer, layer_name, quant_type):
         torch.nn.Module.__init__(layer)
+        layer.layer_name = layer_name
         layer.quant_config = object()
         layer.quant_method = SimpleNamespace(quant_method=SimpleNamespace(quant_type=quant_type))
         if quant_type == QuantType.W8A8MXFP:
@@ -226,9 +227,9 @@ def test_mtp_load_records_expert_layouts(monkeypatch, tmp_path, mixed):
             assert model_config is draft
             assert vllm_config.model_config.runner_type == "generate"
             result = torch.nn.Module()
-            result.model = torch.nn.ModuleList([experts.AscendRoutedExperts(QuantType.W8A8MXFP)])
+            result.model = torch.nn.ModuleList([experts.AscendRoutedExperts("mxfp8", QuantType.W8A8MXFP)])
             if mixed:
-                result.model.append(experts.AscendRoutedExperts(QuantType.NONE))
+                result.model.append(experts.AscendRoutedExperts("bf16", QuantType.NONE))
             return result
 
         def load_weights(self, loaded_model, model_config):
@@ -267,10 +268,20 @@ def test_mtp_load_records_expert_layouts(monkeypatch, tmp_path, mixed):
     target.model = torch.nn.Module()
     loaded = speculator.load_draft_model(target, set())
 
-    expected = afc.MoECommType.MC2 if mixed else afc.MoECommType.FUSED_MC2
-    assert afc.select_moe_comm_method(128, speculator.draft_vllm_config, is_draft_model=True) is expected
-    assert hasattr(loaded.model[0], "cann_mega_moe_w13_weight_list") is not mixed
-    assert hasattr(loaded.model[0], "w13_weight") is mixed
+    route = afc.MoECommType
+    assert hasattr(loaded.model[0], "cann_mega_moe_w13_weight_list")
+    assert not hasattr(loaded.model[0], "w13_weight")
+    if mixed:
+        assert afc.select_draft_moe_comm_types(512, speculator.draft_vllm_config) == {
+            "mxfp8": route.FUSED_MC2,
+            "bf16": route.MC2,
+        }
+        assert afc.select_draft_moe_comm_types(1024, speculator.draft_vllm_config) == {
+            "mxfp8": route.FUSED_MC2,
+            "bf16": route.ALLTOALL,
+        }
+    else:
+        assert afc.select_moe_comm_method(128, speculator.draft_vllm_config, is_draft_model=True) is route.FUSED_MC2
     assert not hasattr(model, "draft_moe_quant_types")
     assert get_mrv2_draft_routing_config() is None
 

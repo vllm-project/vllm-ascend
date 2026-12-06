@@ -951,6 +951,7 @@ class NPUPlatform(Platform):
             get_mc2_mask,
             get_mrv2_draft_routing_config,
             get_mrv2_in_profile_run,
+            select_draft_moe_comm_types,
             select_moe_comm_method,
             use_cann_megamoe,
         )
@@ -1028,6 +1029,11 @@ class NPUPlatform(Platform):
         return {
             "moe_comm_type": moe_comm_type,
             "moe_comm_method": moe_comm_method,
+            "draft_moe_comm_types": (
+                select_draft_moe_comm_types(max_tokens_across_dp, draft_routing_config)
+                if draft_routing_config is not None
+                else {}
+            ),
             "use_mega_moe": use_cann_megamoe(vllm_config),
             "is_decode_only_node": _is_decode_only_node(vllm_config),
             "capturing": capturing,

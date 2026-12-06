@@ -154,6 +154,7 @@ def test_init_draft_decode_graph():
         (1, [511, 512, 513], QuantType.W8A8MXFP, {511, 512, 513}),
         (4, [128, 256], QuantType.NONE, {512}),
         (4, [128, 256], QuantType.W8A8MXFP, {512, 1024}),
+        (4, [128, 256], {"mxfp8": QuantType.W8A8MXFP, "bf16": QuantType.NONE}, {512}),
     ],
 )
 def test_a5_draft_full_graph_uses_descriptor_tokens(
@@ -166,7 +167,10 @@ def test_a5_draft_full_graph_uses_descriptor_tokens(
     config.parallel_config.pipeline_parallel_size = 1
     config.model_config = SimpleNamespace(hf_text_config=SimpleNamespace(num_experts_per_tok=10))
     draft_config = config.speculative_config.draft_model_config
-    draft_config.draft_moe_quant_type = draft_quant_type
+    if isinstance(draft_quant_type, dict):
+        draft_config.draft_moe_quant_types = draft_quant_type
+    else:
+        draft_config.draft_moe_quant_type = draft_quant_type
     draft_config.hf_text_config = SimpleNamespace(num_experts_per_tok=4)
     monkeypatch.setattr(afc, "is_moe_model", lambda _: True)
     monkeypatch.setattr(afc, "is_drafter_moe_model", lambda _: True)
@@ -177,7 +181,7 @@ def test_a5_draft_full_graph_uses_descriptor_tokens(
     monkeypatch.setattr(
         afc,
         "get_current_hardware_profile",
-        lambda: SimpleNamespace(moe_comm_policy=MoECommPolicy.CAPACITY_AND_WORLD_SIZE),
+        lambda: SimpleNamespace(supports=lambda _: True, moe_comm_policy=MoECommPolicy.CAPACITY_AND_WORLD_SIZE),
     )
     with (
         patch.object(SpeculatorCudaGraphManager, "__init__", _native_parent_init),
@@ -185,13 +189,16 @@ def test_a5_draft_full_graph_uses_descriptor_tokens(
         patch("vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.set_draft_graph_prefill_params"),
         patch("vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.set_draft_graph_params"),
     ):
-        manager = AutoRegressiveAclGraphManager(
-            config,
-            torch.device("cpu"),
-            CUDAGraphMode.FULL_DECODE_ONLY,
-            decode_query_lens={query_len: max(request_sizes)},
-            decode_request_sizes=request_sizes,
-        )
+        draft_config_for_routing = SimpleNamespace(**vars(config))
+        draft_config_for_routing.model_config = draft_config
+        with afc.mrv2_draft_routing_context(draft_config_for_routing):
+            manager = AutoRegressiveAclGraphManager(
+                config,
+                torch.device("cpu"),
+                CUDAGraphMode.FULL_DECODE_ONLY,
+                decode_query_lens={query_len: max(request_sizes)},
+                decode_request_sizes=request_sizes,
+            )
 
     assert set(manager.capture_sizes) == full_tokens
     for reqs in request_sizes:

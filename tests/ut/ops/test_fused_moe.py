@@ -15,6 +15,7 @@ from torch.nn import functional as F
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.activation import SituAndMul
 
+from vllm_ascend import ascend_forward_context as afc
 from vllm_ascend import utils as ascend_utils
 from vllm_ascend.ascend_forward_context import MoECommType
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -51,6 +52,31 @@ from vllm_ascend.quantization.methods.base import PreparedLinearInput
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import vllm_version_is
+
+
+def test_mixed_draft_experts_and_reduction_use_the_preselected_layer_route(monkeypatch):
+    routes = {"mxfp8": MoECommType.FUSED_MC2, "bf16": MoECommType.ALLGATHER}
+    parallel = SimpleNamespace(is_sequence_parallel=False)
+    context = SimpleNamespace(
+        additional_kwargs={"moe_comm_type": MoECommType.MC2, "draft_moe_comm_types": routes},
+        no_compile_layers={name: SimpleNamespace(moe_config=parallel) for name in routes},
+    )
+    monkeypatch.setattr(afc, "get_forward_context", lambda: context)
+    monkeypatch.setattr(custom_ops, "get_forward_context", lambda: context)
+    monkeypatch.setattr(
+        AscendRoutedExperts,
+        "_forward_with_preselected_comm",
+        lambda self, *_: afc._EXTRA_CTX.moe_comm_type,
+    )
+    for name, route in routes.items():
+        layer = AscendRoutedExperts.__new__(AscendRoutedExperts)
+        torch.nn.Module.__init__(layer)
+        layer.layer_name = name
+        assert layer.forward_impl(hidden_states=torch.empty(0), router_logits=torch.empty(0)) is route
+        assert afc._EXTRA_CTX.moe_comm_type is MoECommType.MC2
+    assert custom_ops._routed_output_is_reduced("mxfp8")
+    assert not custom_ops._routed_output_is_reduced("bf16")
+    assert context.additional_kwargs["draft_moe_comm_types"] == routes
 
 
 def test_prepared_linear_input_import_does_not_cycle_through_moe():

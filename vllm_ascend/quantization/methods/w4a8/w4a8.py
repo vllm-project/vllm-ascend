@@ -328,7 +328,7 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
             "w13_scale_bias",
             "w2_scale_bias",
         )
-        use_mega_moe = use_cann_megamoe(get_current_vllm_config())
+        use_mega_moe = use_cann_megamoe(get_current_vllm_config(), draft_quant_type=self.quant_type)
         if self.use_expert_weight_list:
             for tensor_name in tensor_names:
                 tensor = getattr(layer, tensor_name)

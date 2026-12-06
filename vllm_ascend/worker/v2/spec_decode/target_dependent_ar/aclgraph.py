@@ -25,6 +25,7 @@ from vllm_ascend.ascend_forward_context import (
     MoECommType,
     get_mrv2_draft_routing_config,
     mrv2_draft_routing_context,
+    select_draft_moe_comm_types,
     select_moe_comm_method,
 )
 from vllm_ascend.compilation.acl_graph import (
@@ -116,11 +117,17 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
         draft_config = get_mrv2_draft_routing_config() or vllm_config
         # Prefill descriptors can contain several tokens per request.
         # AllToAll synchronizes on the host and cannot run in FULL graphs.
-        rejected = {
-            num_tokens
-            for num_tokens in {desc.num_tokens for desc in full_descs}
-            if select_moe_comm_method(num_tokens, draft_config, is_draft_model=True) == MoECommType.ALLTOALL
-        }
+        rejected = set()
+        for num_tokens in {desc.num_tokens for desc in full_descs}:
+            routes = select_draft_moe_comm_types(num_tokens, draft_config)
+            if routes:
+                has_alltoall = MoECommType.ALLTOALL in routes.values()
+            else:
+                has_alltoall = (
+                    select_moe_comm_method(num_tokens, draft_config, is_draft_model=True) == MoECommType.ALLTOALL
+                )
+            if has_alltoall:
+                rejected.add(num_tokens)
         if not rejected:
             return
         eligible = [desc for desc in full_descs if desc.num_tokens not in rejected]

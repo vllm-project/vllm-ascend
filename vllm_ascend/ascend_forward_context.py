@@ -100,20 +100,15 @@ def get_mrv2_draft_routing_config() -> VllmConfig | None:
     return _MRV2_DRAFT_ROUTING_CONFIG.get()
 
 
-def use_cann_megamoe(vllm_config: VllmConfig) -> bool:
+def use_cann_megamoe(vllm_config: VllmConfig, *, draft_quant_type: QuantType | None = None) -> bool:
     if not is_mega_moe_supported():
         return False
     profile = get_current_hardware_profile()
-    draft_config = getattr(get_mrv2_draft_routing_config(), "model_config", None)
-    draft_types = getattr(draft_config, "draft_moe_quant_types", None)
-    # A V2 draft shares one route across layers. Mixed drafts that cannot
-    # use MegaMoE must keep ordinary weights for every expert.
-    if (
-        draft_types
-        and profile.supports(HardwareCapability.CANN_MEGAMOE_MXFP)
-        and not draft_types <= A5_SUPPORT_MEGA_MOE_QUANT_TYPES
-    ):
-        return False
+    draft_config = get_mrv2_draft_routing_config()
+    if draft_config is not None and profile.supports(HardwareCapability.CANN_MEGAMOE_MXFP):
+        if draft_quant_type is not None and draft_quant_type not in A5_SUPPORT_MEGA_MOE_QUANT_TYPES:
+            return False
+        vllm_config = draft_config
     # TODO: drop the EP-size guard when MegaMoe supports larger EP sizes.
     return (
         profile.supports(HardwareCapability.CANN_MEGAMOE)
@@ -472,13 +467,10 @@ def select_moe_comm_method(
         if is_draft_model and speculative_config is None:
             draft_config = getattr(vllm_config, "model_config", None)
         draft_moe_quant_type = getattr(draft_config, "draft_moe_quant_type", QuantType.NONE)
-        draft_types = getattr(draft_config, "draft_moe_quant_types", None)
+        draft_types = getattr(draft_config, "draft_moe_quant_types", {})
         if draft_types:
-            draft_moe_quant_type = (
-                min(draft_types, key=lambda quant_type: quant_type.value)
-                if draft_types <= A5_SUPPORT_MEGA_MOE_QUANT_TYPES
-                else QuantType.NONE
-            )
+            quant_types = set(draft_types.values())
+            draft_moe_quant_type = next(iter(quant_types)) if len(quant_types) == 1 else QuantType.NONE
 
     mc2_tokens_capacity = get_mc2_tokens_capacity(
         standard_mc2_tp_size=vllm_config.parallel_config.tensor_parallel_size,
@@ -516,6 +508,41 @@ def select_moe_comm_method(
     return moe_comm_type
 
 
+def select_draft_moe_comm_types(num_tokens: int, draft_config: VllmConfig) -> dict[str, MoECommType | None]:
+    """Preselect layer routes for mixed A5 drafts; uniform drafts use the scalar route."""
+    layers = getattr(getattr(draft_config, "model_config", None), "draft_moe_quant_types", {})
+    quant_types = set(layers.values())
+    if len(quant_types) <= 1 or not get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE_MXFP):
+        return {}
+    routes = {
+        quant_type: select_moe_comm_method(
+            num_tokens, draft_config, is_draft_model=True, draft_moe_quant_type=quant_type
+        )
+        for quant_type in quant_types
+    }
+    return {layer_name: routes[quant_type] for layer_name, quant_type in layers.items()}
+
+
+_MOE_LAYER_NAME: ContextVar[str | None] = ContextVar("_MOE_LAYER_NAME", default=None)
+
+
+@contextmanager
+def bind_draft_moe_layer(layer_name: str):
+    """Expose the preselected route to nested expert helpers for this layer."""
+    token = _MOE_LAYER_NAME.set(layer_name)
+    try:
+        yield
+    finally:
+        _MOE_LAYER_NAME.reset(token)
+
+
+def get_moe_comm_type_for_layer(context, layer_name: str | None) -> MoECommType | None:
+    routes = getattr(context, "draft_moe_comm_types", None)
+    if routes and layer_name in routes:
+        return routes[layer_name]
+    return context.moe_comm_type
+
+
 class _ExtraForwardContextProxy:
     """Unified forward-context access for the Model Runner V2 pipeline."""
 
@@ -523,6 +550,7 @@ class _ExtraForwardContextProxy:
         "capturing",
         "moe_comm_type",
         "moe_comm_method",
+        "draft_moe_comm_types",
         "is_decode_only_node",
         "use_mega_moe",
         "mmrs_fusion",
@@ -559,6 +587,10 @@ class _ExtraForwardContextProxy:
     def __getattr__(self, name: str) -> Any:
         self.check_extra_attr(name)
         ctx = self._ctx()
+        if name == "moe_comm_type" and ctx.additional_kwargs.get("draft_moe_comm_types"):
+            layer_name = _MOE_LAYER_NAME.get()
+            if layer_name is not None:
+                return ctx.additional_kwargs["draft_moe_comm_types"][layer_name]
         # Unset known extras default to None so optional flags (e.g. `sinks`)
         # can be read with truthiness checks before the V2 path populates them.
         return ctx.additional_kwargs.get(name)
