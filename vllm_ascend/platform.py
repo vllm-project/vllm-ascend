@@ -97,10 +97,6 @@ logger.info_once(
     scope="process",
 )
 
-# The bundled Inductor format cannot restore Ascend's compiled pieces.
-# Retain AOT graph caching and restore pieces through the Ascend compiler.
-os.environ.setdefault("VLLM_USE_MEGA_AOT_ARTIFACT", "0")
-
 _CUSTOM_OP_REGISTERED = False
 _MINIMAX_M3_ARCHITECTURES = frozenset(
     {

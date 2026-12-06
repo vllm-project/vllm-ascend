@@ -1,4 +1,0 @@
-pr: 22176
-entries:
-  - category: dependency
-    text: Upgraded vLLM Ascend to PyTorch 2.13 and TorchNPU 2.13, with XLite 0.2.0rc7.dev213. Rebuild native extensions when upgrading from PyTorch 2.10.

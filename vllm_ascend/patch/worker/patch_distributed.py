@@ -196,11 +196,6 @@ class GroupCoordinatorPatch(GroupCoordinator):
                 unique_name=self.unique_name,
             )
 
-    def _all_reduce_out_place(self, input_: torch.Tensor) -> torch.Tensor:
-        # vllm::all_reduce is functional even when the communicator's
-        # regular or quantized HCCL fallback mutates its input.
-        return super()._all_reduce_out_place(input_.clone())
-
     def _release_hccl_resources(self) -> bool:
         destroyed = False
         device_communicator = getattr(self, "device_communicator", None)
