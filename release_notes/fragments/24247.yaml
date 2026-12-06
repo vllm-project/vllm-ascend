@@ -1,0 +1,5 @@
+pr: 24247
+entries:
+  - category: documentation
+    text: >-
+      Documented Elephant-1 and Mammoth-1 structured decision validation on Ascend 950DT.
