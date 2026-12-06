@@ -247,6 +247,10 @@ class Glm5DSparkForCausalLM(AscendQwen3DSparkForCausalLM):
                 name = "draft_id_to_target_id"
             if name == "norm.weight":
                 name = "final_norm.weight"
+            if name == "fc.weight":
+                name = "context_proj.weight"
+            if name == "hidden_norm.weight":
+                name = "context_norm.weight"
             if name != "draft_id_to_target_id" and not name.startswith("lm_head."):
                 name = f"model.{name}"
             included.add(name)
