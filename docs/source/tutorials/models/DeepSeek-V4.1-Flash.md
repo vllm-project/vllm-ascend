@@ -2259,8 +2259,8 @@ Select the tab for the target hardware.
     store = DistributedObjectStore()
     result = store.init(0)
     if result != 0:
-        raise RuntimeError(f"Failed to initialize Memcache: {result}")
-    print("Successfully initialized Memcache")
+        raise RuntimeError(f"###################################Failed to initialize Memcache: {result}###################################")
+    print("#########################################Successfully initialized Memcache#########################################")
 
     while True:
         time.sleep(1)
@@ -2271,7 +2271,7 @@ Select the tab for the target hardware.
 
     ```shell
     export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local-standalone.conf"
-    python3 memcache_standalone.py
+    python3 -u memcache_standalone.py
     ```
 
     For additional parameters and capacity constraints, refer to
