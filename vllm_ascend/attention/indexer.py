@@ -11,7 +11,7 @@ import torch.nn.functional as F
 import torch_npu
 from torch import nn
 from vllm.config import VllmConfig, get_current_vllm_config
-from vllm.distributed import get_dcp_group, get_pcp_group
+from vllm.distributed import get_dcp_group
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
 from vllm.triton_utils import HAS_TRITON
@@ -507,7 +507,6 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
 
             self._local_topk = use_local_topk_output(
                 self._sharded_dcp,
-                get_pcp_group().world_size,
                 False,
                 turboquant=get_ascend_config().enable_sparse_sfa_turboquant,
             )

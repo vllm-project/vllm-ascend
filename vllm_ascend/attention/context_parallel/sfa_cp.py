@@ -519,7 +519,6 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         # Shared Top-K buffers carry the same coordinates on every layer.
         self._local_topk = use_local_topk_output(
             self._sharded_indexer,
-            get_pcp_group().world_size,
             False,  # Legacy TP-based DSA-CP was removed from main.
             turboquant=self.enable_sparse_sfa_turboquant,
         )

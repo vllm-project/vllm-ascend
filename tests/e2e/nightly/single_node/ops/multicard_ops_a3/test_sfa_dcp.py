@@ -11,11 +11,14 @@ import torch.distributed as dist
 
 pytest.importorskip("torch_npu")
 
+from vllm.distributed.device_communicators.base_device_communicator import DeviceCommunicatorBase  # noqa: E402
 from vllm.distributed.parallel_state import (  # noqa: E402
     destroy_distributed_environment,
     init_distributed_environment,
     init_model_parallel_group,
 )
+
+from vllm_ascend.attention.context_parallel.sharded_indexer import distributed_topk  # noqa: E402
 
 # Importing the module registers torch.ops.vllm.dcp_a2a_fused.
 from vllm_ascend.ops.triton.dcp import dcp_a2a  # noqa: E402,F401
@@ -53,6 +56,55 @@ def context():
     gc.collect()
     group.destroy()
     destroy_distributed_environment()
+
+
+@pytest.fixture(scope="module", params=[1, 2])
+def topk_context(context, request):
+    rank, parent, _ = context
+    tp_size = request.param
+    if RANKS // tp_size < 2:
+        pytest.skip("this topology needs at least two PCP ranks")
+    group = init_model_parallel_group(
+        [list(range(column, RANKS, tp_size)) for column in range(tp_size)],
+        local_rank=parent.local_rank,
+        backend="hccl",
+        group_name="topk_pcp",
+        use_device_communicator=False,
+    )
+    group.device_communicator = DeviceCommunicatorBase(
+        group.cpu_group, group.device, group.device_group, group.unique_name
+    )
+    yield group, rank % tp_size
+    torch.npu.synchronize()
+    group.destroy()
+
+
+@pytest.mark.parametrize("topk", [7, 512, 2048])
+@torch.inference_mode()
+def test_pcp_distributed_topk_returns_only_owner_local_winners(topk_context, topk):
+    pcp, tp_rank = topk_context
+    world, rank, interleave = pcp.world_size, pcp.rank_in_group, 128
+    local = torch.arange(topk, dtype=torch.int32)
+    global_ids = torch.stack(
+        [local // interleave * (world * interleave) + r * interleave + local % interleave for r in range(world)]
+    )
+    # Unique scores produce a definite cutoff; TP columns use different scores.
+    scores = ((global_ids * (31 + 2 * tp_rank)) % 104729).float()
+    scores = scores.unsqueeze(1).expand(-1, 3, -1).clone()
+    scores[1:, 1] = -torch.inf
+    scores[:, 2] = -torch.inf
+    ids = local.expand(3, 1, -1).clone()
+    ids.masked_fill_(~torch.isfinite(scores[rank, :, None]), -1)
+    result = distributed_topk(ids.npu(), scores[rank, :, None].npu(), pcp, topk, interleave, return_local=True).cpu()
+    for row in range(3):
+        flat_scores = scores[:, row].flatten()
+        winners = flat_scores.topk(topk).indices
+        selected = global_ids.flatten()[winners[torch.isfinite(flat_scores[winners])]]
+        owned = selected[(selected // interleave) % world == rank]
+        expected = owned // (world * interleave) * interleave + owned % interleave
+        actual = result[row, 0]
+        torch.testing.assert_close(actual[actual >= 0].sort().values, expected.sort().values)
+        assert (actual[actual >= 0].numel() + (actual == -1).sum()).item() == topk
 
 
 @pytest.mark.parametrize("local_heads", [3, 8, 32])
