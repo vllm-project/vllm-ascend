@@ -50,7 +50,7 @@ namespace ge {
  *  - Two of B, S and N are 1, the remaining one dimension is the same as that of "x", means the shape is (1, 1, N, D),
  * (1, S, 1, D) or (B, 1, 1, D).
  */
-REG_OP(InplacePartialRotaryMul)
+REG_OP(VllmAscendInplacePartialRotaryMul)
     .INPUT(x, TensorType({DT_FLOAT16, DT_FLOAT, DT_BFLOAT16, DT_FLOAT16, DT_BFLOAT16}))
     .INPUT(cos, TensorType({DT_FLOAT16, DT_FLOAT, DT_BFLOAT16, DT_FLOAT, DT_FLOAT}))
     .INPUT(sin, TensorType({DT_FLOAT16, DT_FLOAT, DT_BFLOAT16, DT_FLOAT, DT_FLOAT}))
@@ -58,7 +58,7 @@ REG_OP(InplacePartialRotaryMul)
     .ATTR(mode, Int, 0)
     .ATTR(partial_slice, ListInt, {0, 0})
     .ATTR(negate_sin, Bool, false)
-    .OP_END_FACTORY_REG(InplacePartialRotaryMul)
+    .OP_END_FACTORY_REG(VllmAscendInplacePartialRotaryMul)
 
 } // namespace ge
 

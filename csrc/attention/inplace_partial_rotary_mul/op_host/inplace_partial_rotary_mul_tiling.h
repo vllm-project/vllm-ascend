@@ -95,7 +95,7 @@ TILING_DATA_FIELD_DEF(int64_t, negateSin);
 
 END_TILING_DATA_DEF;
 
-REGISTER_TILING_DATA_CLASS(InplacePartialRotaryMul, RopeRegbaseTilingData)
+REGISTER_TILING_DATA_CLASS(VllmAscendInplacePartialRotaryMul, RopeRegbaseTilingData)
 
 ge::graphStatus Tiling4InplacePartialRotaryMul(gert::TilingContext* context);
 struct RotaryPositionEmbeddingCompileInfo {

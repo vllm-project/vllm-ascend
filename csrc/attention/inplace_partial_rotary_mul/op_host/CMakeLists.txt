@@ -56,12 +56,12 @@ add_op_to_compiled_list()
 
 if (BUILD_OPEN_PROJECT)
     target_sources(op_host_aclnn PRIVATE
-        inplace_partial_rotary_mul_def.cpp
+        vllm_ascend_inplace_partial_rotary_mul_def.cpp
     )
 endif()
 
 add_ops_compile_options(
-        OP_NAME InplacePartialRotaryMul
+        OP_NAME VllmAscendInplacePartialRotaryMul
         OPTIONS --cce-auto-sync=on
                 -Wno-deprecated-declarations
                 -mllvm -cce-aicore-hoist-movemask=false

@@ -1,0 +1,5 @@
+pr: 24646
+entries:
+  - category: other
+    text: Supported A3 workloads on CANN 9.3.0 B076 use the CANN implementation for same-dtype interleaved partial rotary embedding.
+    hardware: [A3]
