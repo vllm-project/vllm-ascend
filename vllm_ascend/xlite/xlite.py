@@ -289,6 +289,10 @@ class XliteModelBase(ABC):
         Masked-out layers hold the 1-D `_DUMMY_TENSOR` placeholder, so the leading entry is not
         necessarily a weight; the format check must skip those.
         """
+        logger.warning_once(
+            "xlite: probe_nz is deprecated and will be removed once the required xlite reaches "
+            "0.3.0; the backend auto-detects NZ weights since 0.2.0rc5."
+        )
         if not tensors:
             return False
         first_real = next((t for t in tensors if t.ndim >= 2), None)
@@ -388,6 +392,8 @@ class StandardXliteModel(XliteModelBase):
     """Module name of the shared-expert MLP inside the decoder-layer MLP."""
     _quant_attn_probe_slot: str = "mha_qkv"
     """Slot probed for the quantized full-attention weight layout (MLA adapters probe mla_qkv_a)."""
+    _eplb_active: bool = False
+    """Whether the upstream EPLB state was bound (set by :meth:`_bind_eplb`)."""
 
     @dataclass(frozen=True)
     class _MatmulSlot:
@@ -518,7 +524,12 @@ class StandardXliteModel(XliteModelBase):
         self.init_matmul_weights(layers, "mlp_down", f"{mlp_prefix}.down_proj")
 
     def _bind_moe_common(self, layers: Sequence[nn.Module]) -> None:
-        """Router gate and routed/shared expert slots shared by all MoE adapters."""
+        """Router gate and routed/shared expert slots shared by all MoE adapters.
+
+        Under dynamic EPLB (and CANN mega-moe) the quant methods replace the packed expert weights
+        with per-expert ``*_list`` clones — the tensors the rebalance loop migrates in place — so the
+        bindings fall back to them (first non-empty name wins, no-ops when the lists are absent).
+        """
         xlite_model, xlite_config = self.xlite_model, self.xlite_config
         mlp_prefix = self._decoder_layer_mlp_module
         xlite_model.gate = get_layer_weights(layers, f"{mlp_prefix}.gate.weight")
@@ -537,20 +548,173 @@ class StandardXliteModel(XliteModelBase):
         xlite_model.se_gate = get_layer_weights(layers, f"{mlp_prefix}.shared_expert_gate.weight")
         re_prefix = f"{mlp_prefix}.experts.routed_experts"
         re_kwargs: WeightGetterConfig = {"secondary_flattening": f"{re_prefix}.local_num_experts"}
-        xlite_model.re_up_gate = get_layer_weights(layers, f"{re_prefix}.w13_weight", **re_kwargs)
-        xlite_model.re_down = get_layer_weights(layers, f"{re_prefix}.w2_weight", **re_kwargs)
+        # W4A8's fused scale-bias rows bound first: their presence marks the int4 format, whose
+        # `*_list` entries load as int8 (int4x2) instead of the int32 the backend re-views INT4.
+        xlite_model.re_up_gate_scale_bias = get_layer_weights(
+            layers, f"{re_prefix}.w13_scale_bias", f"{re_prefix}.w13_scale_bias_list", **re_kwargs
+        )
+        xlite_model.re_down_scale_bias = get_layer_weights(
+            layers, f"{re_prefix}.w2_scale_bias", f"{re_prefix}.w2_scale_bias_list", **re_kwargs
+        )
+        is_int4_packed = bool(xlite_model.re_up_gate_scale_bias)
+
+        def view_int4_packed(weight: torch.Tensor) -> torch.Tensor:
+            # A zero-copy storage re-view, so bound list entries stay live across rebalances;
+            # non-contiguous entries fall through to `get_layer_weights`' contiguity check.
+            if is_int4_packed and weight.dtype == torch.int8 and weight.is_contiguous():
+                return weight.view(torch.int32)
+            return weight
+
+        re_kwargs["post_processor"] = view_int4_packed
+        xlite_model.re_up_gate = get_layer_weights(
+            layers, f"{re_prefix}.w13_weight", f"{re_prefix}.w13_weight_list", **re_kwargs
+        )
+        xlite_model.re_down = get_layer_weights(
+            layers, f"{re_prefix}.w2_weight", f"{re_prefix}.w2_weight_list", **re_kwargs
+        )
         xlite_config.experts_weight_nz = self.probe_nz(xlite_model.re_up_gate)
+        self._bind_eplb(layers, re_prefix)
+
+    def _bind_eplb(self, layers: Sequence[nn.Module], re_prefix: str) -> None:
+        """Bind the upstream EPLB layer state (Model Runner V2, ``--enable-eplb``).
+
+        Every MoE layer's router carries an :class:`AscendEplbLayerState` whose tensors the upstream
+        rebalance loop updates in place, so binding them zero-copy keeps the zero-captured backend
+        live across rearrangements:
+
+        - ``expert_replica_routing_table`` ``[num_rows, n_routed_experts]``: the logical→physical
+          map. The backend remaps gate outputs row-wise (``table[t % num_rows][L]``), byte-parity
+          with the native ``ascend_eplb_map_to_physical`` including the replica rotation. Bound
+          whenever the state is present — rearrangement may permute experts across ranks even with
+          zero redundant experts.
+        - ``expert_load_view`` ``[num_experts]``: per-forward expert token counts the backend
+          accumulates, gated by the shared ``should_record_tensor``. Without it the upstream
+          policies would rebalance on an all-zero load window.
+
+        The legacy V1 ``eplb_config`` EPLB (``DYNAMIC_EPLB`` env, ``log2phy``) is a different,
+        deprecated machinery and is not supported.
+
+        Raises:
+            ValueError: If redundant experts are allocated without the upstream EPLB layer state,
+                if the linked xlite backend predates the EPLB binding contract, or if a resolved
+                state tensor is not a contiguous int32 tensor of the expected shape (only such
+                tensors can be bound zero-copy and tracked in place).
+        """
+        xlite_config, xlite_model = self.xlite_config, self.xlite_model
+        experts = next((routed for layer in layers if (routed := get_dotted_attr(layer, re_prefix)) is not None), None)
+        if experts is None or (moe_config := get_dotted_attr(experts, "moe_config")) is None:
+            return
+        num_redundant_experts = moe_config.num_experts - moe_config.num_logical_experts
+
+        tables: list[torch.Tensor] = []
+        loads: list[torch.Tensor] = []
+        record_flag: torch.Tensor | None = None
+        for layer in layers:
+            routed = get_dotted_attr(layer, re_prefix)
+            if routed is None:  # dense layer, aligned with the `gate` binding
+                continue
+            table = get_dotted_attr(routed, "router.eplb_state.expert_replica_routing_table")
+            load = get_dotted_attr(routed, "router.eplb_state.expert_load_view")
+            if table is None or table.numel() == 0 or load is None:
+                continue
+            if (
+                table.dtype != torch.int32
+                or not table.is_contiguous()
+                or table.shape[-1] != xlite_config.n_routed_experts
+            ):
+                raise ValueError(
+                    f"xlite: unsupported EPLB routing table (dtype={table.dtype}, shape={tuple(table.shape)}, "
+                    f"contiguous={table.is_contiguous()}); expected a contiguous int32 tensor whose last dim is "
+                    f"[{xlite_config.n_routed_experts}] so it can be bound zero-copy and tracked across rebalances."
+                )
+            if load.dtype != torch.int32 or not load.is_contiguous() or load.shape[0] != moe_config.num_experts:
+                raise ValueError(
+                    f"xlite: unsupported EPLB expert-load view (dtype={load.dtype}, shape={tuple(load.shape)}); "
+                    f"expected a contiguous int32 tensor of shape [{moe_config.num_experts}]."
+                )
+            if (
+                record_flag is None
+                and (record_flag := get_dotted_attr(routed, "router.eplb_state.should_record_tensor")) is not None
+            ):
+                # vLLM #37234 made the flag a 0-dim bool scalar: bool and int8 share 1-byte
+                # storage, so view zero-copy as a 1-element int8 tensor — the backend reads one
+                # byte (the low byte covers int32 too) and the controller's in-place fill_() stays
+                # visible through the view.
+                if record_flag.dtype == torch.bool:
+                    record_flag = record_flag.view(torch.int8).view(1)
+                if record_flag.dtype not in (torch.int32, torch.int8) or record_flag.numel() != 1:
+                    raise ValueError(
+                        f"xlite: unsupported EPLB record flag (dtype={record_flag.dtype}, "
+                        f"shape={tuple(record_flag.shape)}); expected an int32/int8/bool scalar tensor."
+                    )
+                if record_flag.ndim != 1:
+                    record_flag = record_flag.view(1)
+            tables.append(table)
+            loads.append(load)
+
+        if not tables:
+            if num_redundant_experts > 0:
+                raise ValueError(
+                    f"xlite: {num_redundant_experts} redundant experts are allocated but no upstream EPLB layer "
+                    "state was found on the MoE layers; xlite EPLB requires Model Runner V2 with --enable-eplb "
+                    "(the legacy V1 eplb_config path is not supported)."
+                )
+            return
+        if (num_moe_layers := xlite_config.n_layers - xlite_config.n_dense_layers) != len(tables):
+            raise ValueError(
+                f"xlite: EPLB expert map count mismatch: {len(tables)} maps for {num_moe_layers} MoE layers."
+            )
+        if record_flag is None:
+            raise ValueError("xlite: EPLB layer state carries no shared should_record_tensor.")
+        if not all(
+            hasattr(xlite_model, attr) for attr in ("expert_replica_routing_table", "expert_load", "record_expert_load")
+        ):
+            raise ValueError(
+                "xlite: the linked xlite backend does not implement the EPLB binding contract "
+                "(Model.expert_replica_routing_table / expert_load / record_expert_load); "
+                "EPLB cannot be enabled for xlite."
+            )
+        xlite_config.num_redundant_experts = num_redundant_experts
+        xlite_model.expert_replica_routing_table = tables
+        xlite_model.expert_load = loads
+        xlite_model.record_expert_load = record_flag
+        self._eplb_active = True
+        logger.info_once(
+            "xlite: EPLB active (%d redundant experts); bound per-layer routing tables, expert-load views and the "
+            "record flag; rebalances update them in place.",
+            num_redundant_experts,
+        )
 
     def _bind_expert_scales(self, layers: Sequence[nn.Module]) -> None:
-        """W8A8 deq-scale tables for the routed experts (quantized adapters)."""
+        """Deq-scale tables for the routed experts (quantized adapters).
+
+        Under EPLB the per-expert clones the rebalance loop migrates in place are the live tensors
+        (W8A8: ``w13_weight_scale_fp32_list``; W4A8: int64 bit patterns, which pass the fixpipe
+        repack through unchanged and thus stay live).
+        """
         re_prefix = f"{self._decoder_layer_mlp_module}.experts.routed_experts"
         re_kwargs: WeightGetterConfig = {"secondary_flattening": f"{re_prefix}.local_num_experts"}
         xlite_model = self.xlite_model
-        xlite_model.re_up_gate_scale_bias = get_layer_weights(layers, f"{re_prefix}.w13_scale_bias", **re_kwargs)
-        xlite_model.re_down_scale_bias = get_layer_weights(layers, f"{re_prefix}.w2_scale_bias", **re_kwargs)
         re_kwargs["post_processor"] = self._transform_deq_scale
-        xlite_model.re_up_gate_scale = get_layer_weights(layers, f"{re_prefix}.w13_weight_scale", **re_kwargs)
-        xlite_model.re_down_scale = get_layer_weights(layers, f"{re_prefix}.w2_weight_scale", **re_kwargs)
+        xlite_model.re_up_gate_scale = get_layer_weights(
+            layers,
+            f"{re_prefix}.w13_weight_scale",
+            f"{re_prefix}.w13_weight_scale_fp32_list",
+            f"{re_prefix}.w13_weight_scale_list",
+            **re_kwargs,
+        )
+        xlite_model.re_down_scale = get_layer_weights(
+            layers, f"{re_prefix}.w2_weight_scale", f"{re_prefix}.w2_weight_scale_list", **re_kwargs
+        )
+        # W8A8's fp32 scales are packed into the fixpipe layout as a load-time copy, which no
+        # executed rearrangement refreshes; W4A8's int64 bit patterns are bound zero-copy (live).
+        if self._eplb_active and any(s.dtype == torch.float32 for s in xlite_model.re_up_gate_scale):
+            logger.warning_once(
+                "xlite: EPLB + W8A8: the packed deq scales are a load-time snapshot of the migrated fp32 "
+                "scale lists and go stale across an executed rearrangement (until the backend consumes "
+                "raw fp32 scales); prefer BF16 for dynamic EPLB or keep step_interval beyond the "
+                "serving horizon."
+            )
 
     def _bind_quant_scales(self, layers: Sequence[nn.Module]) -> None:
         """Quant flags plus routed-expert deq-scale tables (quantized adapters)."""
@@ -700,12 +864,11 @@ class StandardXliteModel(XliteModelBase):
         if not layers:
             model = self.npu_runner.model
             get_default_layers = getattr(model, "get_eagle3_default_aux_hidden_state_layers", None)
-            if get_default_layers is None:
+            if not callable(get_default_layers) or not (layers := get_default_layers()):
                 raise RuntimeError(
                     f"{type(model).__name__} provides no aux hidden-state layers; set "
                     "eagle_aux_hidden_state_layer_ids in the speculative config."
                 )
-            layers = get_default_layers()
         # sorted(set(...)): parity with the native `set_aux_hidden_state_layers`,
         # which feeds the drafter ascending, deduplicated layer ids.
         return sorted(set(layers))
