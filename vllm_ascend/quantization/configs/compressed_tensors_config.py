@@ -132,9 +132,10 @@ class AscendCompressedTensorsConfig(QuantizationConfig):
                     else is_activation_quantization_format(quant_format)
                 )
                 mixed_precision_format = quant_format == CompressionFormat.mixed_precision.value
+                packed_format = (format or quant_format) == CompressionFormat.pack_quantized.value
 
                 input_activations = quant_config.get("input_activations")
-                if (act_quant_format or mixed_precision_format) and input_activations is not None:
+                if (act_quant_format or mixed_precision_format or packed_format) and input_activations is not None:
                     target_scheme_map[target]["input_activations"] = QuantizationArgs.model_validate(input_activations)
         return target_scheme_map
 
@@ -311,6 +312,11 @@ class AscendCompressedTensorsConfig(QuantizationConfig):
 
         # Determine the quantization type
         quant_type = self._detect_quant_type(weight_quant, input_quant, format)
+        is_ct_packed = (
+            format or self.quant_format
+        ) == CompressionFormat.pack_quantized.value and quant_type == "W4A8_DYNAMIC"
+        if is_ct_packed and layer_type != "moe":
+            raise NotImplementedError("Packed per-channel W4A8 is supported only for routed MoE experts.")
 
         # Get the scheme class from registry
         scheme_cls = get_scheme_class(quant_type, layer_type)
@@ -320,7 +326,13 @@ class AscendCompressedTensorsConfig(QuantizationConfig):
                 f"quant_type={quant_type}, layer_type={layer_type}."
             )
 
-        return scheme_cls()
+        scheme = scheme_cls()
+        if is_ct_packed:
+            # Format flags are instance-local and attached after construction;
+            # W4A8 reads them when allocating, loading and selecting activation.
+            scheme.is_ct_packed = True
+            scheme.ct_packed_output = True
+        return scheme
 
     def _detect_quant_type(
         self,
@@ -360,6 +372,16 @@ class AscendCompressedTensorsConfig(QuantizationConfig):
             assert self.quant_description is not None
             self.quant_description["group_size"] = weight_quant.group_size or 32
             return "W4A8_MXFP"
+
+        # Packing describes storage, while input_activations still requests A8.
+        # Repack INT4 codes before the native loader performs TP/EP slicing.
+        if (
+            format == CompressionFormat.pack_quantized.value
+            and input_quant is not None
+            and weight_quant.type == input_quant.type == QuantizationType.INT
+            and self._is_dynamic_token_w4a8(weight_quant, input_quant)
+        ):
+            return "W4A8_DYNAMIC"
 
         # MXFP8: static FP8 group-wise weights + dynamic FP8 group-wise activations.
         if format == CompressionFormat.mxfp8_quantized.value and self._is_dynamic_group_mx(
