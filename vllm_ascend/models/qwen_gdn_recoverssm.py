@@ -44,6 +44,10 @@ def is_gdn_model(config: "VllmConfig") -> bool:
     validation remain untouched, so adding another GDN model type can not
     change the KDA RecoverSSM path.
     """
+    from vllm_ascend.models.qwen4_exp.recoverssm_config import is_qwen4_exp_gdn_model
+
+    if is_qwen4_exp_gdn_model(config):
+        return True
     model = config.model_config
     hf = getattr(model, "hf_text_config", None) if model is not None else None
     if hf is None:
@@ -138,3 +142,62 @@ def gdn_mamba_state_shape_from_config(vllm_config: "VllmConfig") -> tuple[tuple[
             (hf.linear_num_value_heads // tp_size, num_spec + 1, hf.linear_value_head_dim + hf.linear_key_head_dim + 1),
         )
     return shapes
+
+
+def resolve_recovery_contract(config, *, strict: bool | None = None):
+    """Resolve a model-agnostic TileLang contract at init time, or None to use Triton.
+
+    By default (VLLM_ASCEND_GDN_RECOVERSSM_BACKEND unset or 'auto'), TileLang is
+    selected automatically whenever the hardware family and layer geometry are
+    supported, falling back to Triton otherwise. Set the env var to 'triton' to
+    force Triton or 'tilelang' to fail fast on unsupported configurations.
+    """
+    import os
+
+    mode = os.getenv("VLLM_ASCEND_GDN_RECOVERSSM_BACKEND", "auto").strip().lower()
+    if mode == "triton":
+        return None
+    if strict is None:
+        strict = mode == "tilelang"
+    spec = config.speculative_config
+    if spec is not None and config.model_config is getattr(spec, "draft_model_config", None):
+        return None
+    if not _uses_gdn_recoverssm(config) or spec is None or not spec.num_speculative_tokens:
+        return None
+
+    from vllm_ascend.device.hardware_profile import GDNRecoverSSMTileLangFamily, get_current_hardware_profile
+
+    try:
+        from vllm_ascend.ops.tilelang.qwen.gdn_recoverssm import GDNRecoverSSMContract, validate_geometry
+    except ImportError:
+        if strict:
+            raise
+        return None
+
+    family = get_current_hardware_profile().gdn_recoverssm_tilelang_family
+    hf = config.model_config.hf_text_config
+    tp = config.parallel_config.tensor_parallel_size
+    if tp < 1 or hf.linear_num_key_heads % tp or hf.linear_num_value_heads % tp:
+        if strict:
+            raise ValueError("TileLang recovery TP must divide both GDN head counts")
+        return None
+    hk = hf.linear_num_key_heads // tp
+    hv = hf.linear_num_value_heads // tp
+    window = spec.num_speculative_tokens + 1
+    state_dtype = str(gdn_mamba_state_dtype_from_config(config)[1]).removeprefix("torch.")
+    try:
+        validate_geometry(family, hk, hv, hf.linear_key_head_dim, hf.linear_value_head_dim, window, state_dtype)
+    except ValueError:
+        if strict:
+            raise
+        return None
+    return GDNRecoverSSMContract(
+        family=family,
+        local_num_k_heads=hk,
+        local_num_v_heads=hv,
+        state_dtype=state_dtype,
+        spec_query_len=window,
+        head_k_dim=hf.linear_key_head_dim,
+        head_v_dim=hf.linear_value_head_dim,
+        commit_order="backward" if (family is GDNRecoverSSMTileLangFamily.A3 and state_dtype == "bfloat16") else "forward",
+    )
