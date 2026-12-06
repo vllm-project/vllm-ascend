@@ -434,12 +434,10 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         self.ascend_mc2_mask: torch.Tensor | None = None
         self.return_with_event = False
 
-        draft_routing_config = get_mrv2_draft_routing_config()
-        if draft_routing_config is not None:
-            draft_model_config = draft_routing_config.model_config
-            # The loader constructs all experts before converting their weights.
-            draft_model_config.__dict__.setdefault("draft_moe_quant_types", {})[self.layer_name] = self.quant_type
-        elif getattr(vllm_config.model_config, "runner_type", None) == "draft":
+        if (
+            getattr(vllm_config.model_config, "runner_type", None) == "draft"
+            and get_mrv2_draft_routing_config() is None
+        ):
             draft_model_config = vllm_config.speculative_config.draft_model_config
             draft_model_config.draft_moe_quant_type = self.quant_type
 

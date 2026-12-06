@@ -530,7 +530,7 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
                 "w2_weight_scale": tuple(layer.w2_weight_scale.data.shape),
             }
 
-        use_mega_moe = use_cann_megamoe(get_current_vllm_config(), draft_quant_type=self.quant_type)
+        use_mega_moe = use_cann_megamoe(get_current_vllm_config())
         if not use_mega_moe and not self.use_expert_weight_list:
             self._process_batched_weights(layer)
             layer._mxfp8_transformed = True

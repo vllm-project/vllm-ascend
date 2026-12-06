@@ -347,7 +347,7 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
         # hidden, inter//2) for packed FP4 — and the reshaped (not transposed)
         # E8M0 scales. Capture per-expert lists before the non-mega path
         # transposes everything below.
-        if use_cann_megamoe(get_current_vllm_config(), draft_quant_type=self.quant_type):
+        if use_cann_megamoe(get_current_vllm_config()):
             # MegaMoe (FUSED_MC2) on A5 uses the packed FP4 weight format directly
             layer.cann_mega_moe_w13_weight_list = [
                 torch_npu.npu_format_cast(weight.clone(), ACL_FORMAT_FRACTAL_NZ) for weight in layer.w13_weight.data

@@ -145,7 +145,10 @@ def test_load_draft_model_calls_remove_d2t():
     speculator._maybe_remove_d2t = MagicMock()
     target_config = SimpleNamespace(parallel_config=SimpleNamespace(decode_context_parallel_size=2))
     speculator.vllm_config = target_config
-    speculator.draft_vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(decode_context_parallel_size=1))
+    speculator.draft_vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+    )
 
     def load_with_draft_topology(*args):
         assert speculator.vllm_config.parallel_config.decode_context_parallel_size == 1
@@ -162,8 +165,12 @@ def test_load_draft_model_calls_remove_d2t():
     assert target_config.parallel_config.decode_context_parallel_size == 2
 
 
-@pytest.mark.parametrize("mixed", [False, True], ids=["mxfp8", "mxfp8-and-bf16"])
-def test_mtp_load_records_expert_layouts(monkeypatch, tmp_path, mixed):
+@pytest.mark.parametrize(
+    ("mixed", "resolve_layout"),
+    [(False, False), (True, False), (True, True)],
+    ids=["mxfp8", "mxfp8-and-bf16", "mxfp8-resolved-during-loading"],
+)
+def test_mtp_load_records_expert_layouts(monkeypatch, tmp_path, mixed, resolve_layout):
     """Exercise the upstream draft loader with a small MXFP8 checkpoint."""
     checkpoint = tmp_path / "draft.safetensors"
     weights = {
@@ -215,7 +222,7 @@ def test_mtp_load_records_expert_layouts(monkeypatch, tmp_path, mixed):
         layer.layer_name = layer_name
         layer.quant_config = object()
         layer.quant_method = SimpleNamespace(quant_method=SimpleNamespace(quant_type=quant_type))
-        if quant_type == QuantType.W8A8MXFP:
+        if layer_name == "mxfp8":
             for name, tensor in weights.items():
                 layer.register_parameter(name, torch.nn.Parameter(torch.empty_like(tensor), requires_grad=False))
 
@@ -227,7 +234,8 @@ def test_mtp_load_records_expert_layouts(monkeypatch, tmp_path, mixed):
             assert model_config is draft
             assert vllm_config.model_config.runner_type == "generate"
             result = torch.nn.Module()
-            result.model = torch.nn.ModuleList([experts.AscendRoutedExperts("mxfp8", QuantType.W8A8MXFP)])
+            initial_type = QuantType.NONE if resolve_layout else QuantType.W8A8MXFP
+            result.model = torch.nn.ModuleList([experts.AscendRoutedExperts("mxfp8", initial_type)])
             if mixed:
                 result.model.append(experts.AscendRoutedExperts("bf16", QuantType.NONE))
             return result
@@ -236,7 +244,9 @@ def test_mtp_load_records_expert_layouts(monkeypatch, tmp_path, mixed):
             loaded_model.model[0].load_state_dict(load_file(checkpoint))
 
     def process_weights(loaded_model, *args):
-        scheme.process_weights_after_loading(loaded_model.model[0])
+        layer = loaded_model.model[0]
+        layer.quant_method.quant_method = scheme
+        scheme.process_weights_after_loading(layer)
 
     ascend_config = SimpleNamespace(
         enable_fused_mc2=1, ascend_compilation_config=SimpleNamespace(enable_static_kernel=False)

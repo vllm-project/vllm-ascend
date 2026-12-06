@@ -95,7 +95,7 @@ def _patch_select_moe_comm_method_deps(
     is_moe: bool = True,
 ):
     monkeypatch.setattr(afc, "is_moe_model", lambda _: is_moe)
-    monkeypatch.setattr(afc, "_mc2_tokens_capacity", capacity)
+    monkeypatch.setattr(afc, "get_mc2_tokens_capacity", lambda: capacity)
     monkeypatch.setattr(afc, "get_current_hardware_profile", lambda: get_hardware_profile(device_type))
     monkeypatch.setattr(afc, "get_ep_group", lambda: SimpleNamespace(world_size=ep_world_size))
     monkeypatch.setattr(
@@ -629,6 +629,15 @@ def test_select_moe_comm_method_a5_unquantized_draft_four_cards_topk_ten(monkeyp
         afc.select_moe_comm_method(num_tokens, vllm_config, is_draft_model=True, draft_moe_quant_type=QuantType.NONE)
         == expected
     )
+
+
+@pytest.mark.parametrize(("device_type", "expected"), [(AscendDeviceType.A3, False), (AscendDeviceType.A5, True)])
+def test_mxfp_megamoe_weight_requirement_is_scoped_to_mrv2_draft(monkeypatch, device_type, expected):
+    monkeypatch.setattr(afc, "get_current_hardware_profile", lambda: get_hardware_profile(device_type))
+
+    assert not afc.draft_megamoe_requires_mxfp()
+    with afc.mrv2_draft_routing_context(_make_vllm_config()):
+        assert afc.draft_megamoe_requires_mxfp() is expected
 
 
 def test_select_moe_comm_method_310p_uses_allgather(monkeypatch):

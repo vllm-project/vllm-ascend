@@ -100,14 +100,19 @@ def get_mrv2_draft_routing_config() -> VllmConfig | None:
     return _MRV2_DRAFT_ROUTING_CONFIG.get()
 
 
-def use_cann_megamoe(vllm_config: VllmConfig, *, draft_quant_type: QuantType | None = None) -> bool:
+def draft_megamoe_requires_mxfp() -> bool:
+    """Whether the active MRV2 draft needs MXFP weights for MegaMoE."""
+    return get_mrv2_draft_routing_config() is not None and get_current_hardware_profile().supports(
+        HardwareCapability.CANN_MEGAMOE_MXFP
+    )
+
+
+def use_cann_megamoe(vllm_config: VllmConfig) -> bool:
     if not is_mega_moe_supported():
         return False
     profile = get_current_hardware_profile()
     draft_config = get_mrv2_draft_routing_config()
     if draft_config is not None and profile.supports(HardwareCapability.CANN_MEGAMOE_MXFP):
-        if draft_quant_type is not None and draft_quant_type not in A5_SUPPORT_MEGA_MOE_QUANT_TYPES:
-            return False
         vllm_config = draft_config
     # TODO: drop the EP-size guard when MegaMoe supports larger EP sizes.
     return (

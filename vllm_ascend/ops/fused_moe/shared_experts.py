@@ -219,7 +219,7 @@ class AscendSharedExperts:
         # MegaMoe's fused shared ABI does not own the DP-axis AG/RS.
         if getattr(self, "finegrained_tp_group", None) is not None:
             return
-        if not use_cann_megamoe(get_current_vllm_config(), draft_quant_type=self.quant_type):
+        if not use_cann_megamoe(get_current_vllm_config()):
             return
         # Only enable_fused_mc2=3 opts into fusing the shared expert into the
         # MegaMoe operator; =2 keeps the separate shared-expert forward.
