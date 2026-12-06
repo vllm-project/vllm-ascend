@@ -1,0 +1,6 @@
+pr: 24797
+entries:
+  - category: bugfix
+    text: >-
+      Fixed KV Pool prefix lookup structurally missing every block for head-sharded Mamba/KDA models (e.g. Kimi K3) under stacked PCP+DCP. The lookup expansion used a full head x dcp cross product and demanded phantom keys that no rank ever writes, so the all-present hit check failed even when all state shards were stored. Lookup now derives the queried (head_or_tp_rank, dcp_rank) pairs from the same write-side mapping shared with the key metadata, restoring prefix cache hits (e.g. TP2/PCP2/DCP4 queries the 4 written diagonal pairs instead of 16 combinations).
+    model: kimi-k3
