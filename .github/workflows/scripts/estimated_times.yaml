@@ -67,6 +67,8 @@ estimated_times:
   tests/e2e/pull_request/one_card/pooling/test_d3.py: 370
   tests/e2e/pull_request/one_card/pooling/test_embedding.py: 700
   tests/e2e/pull_request/one_card/pooling/test_scoring.py: 610
+  tests/e2e/pull_request/one_card/test_phi4_mini_offline.py: 600
+  tests/e2e/pull_request/one_card/test_phi4_mini_serve.py: 600
   tests/e2e/pull_request/one_card/spec_decode/test_dflash.py: 350
   tests/e2e/pull_request/one_card/spec_decode/test_eagle.py: 400
   tests/e2e/pull_request/one_card/spec_decode/test_extract_hidden_states.py: 540
