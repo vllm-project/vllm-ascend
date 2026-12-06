@@ -1,0 +1,7 @@
+pr: 24510
+entries:
+  - category: feature
+    text: >-
+      SFA users can opt into serial MLA preprocessing for compatible BF16 and
+      dynamic INT8 layers with the enable_serial_mla_prolog additional configuration
+      option. Existing deployments retain their default preprocessing path.

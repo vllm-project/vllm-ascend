@@ -52,6 +52,7 @@
 #include "attention/indexer_region_score/indexer_region_score_torch_adpt.h"
 #include "moe/causal_conv1d_v310/causal_conv1d_310_torch_adpt.h"
 #include "attention/attn_res_fwd/attn_res_fwd_torch_adpt.h"
+#include "attention/mla_prolog_norm/serial_mla_torch_adpt.h"
 #include "attention/recurrent_gated_delta_rule_v310/recurrent_gated_delta_rule_310_torch_adpt.h"
 #include "attention/k2q_csr/k2q_csr_torch_adpt.h"
 #include "attention/hisparse_resolve_residency/hisparse_resolve_residency_torch_adpt.h"
@@ -2904,6 +2905,15 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
 // Pybind on other platform
 TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
 {
+    ops.def("serial_mla_norm(Tensor down, Tensor gamma_q, Tensor gamma_kv, Tensor? sin, Tensor? cos, "
+            "Tensor slots, Tensor? clip, Tensor(a!) kv_cache, Tensor(b!) kr_cache, int weight_mode, "
+            "int kv_mode, float eps_q, float eps_kv) -> (Tensor, Tensor, Tensor)");
+    ops.impl("serial_mla_norm", torch::kPrivateUse1, &vllm_ascend::serial_mla_norm<false>);
+    ops.impl("serial_mla_norm", torch::kMeta, &vllm_ascend::serial_mla_norm<true>);
+    ops.def("serial_mla_split(Tensor up, Tensor? sin, Tensor? cos, int heads, int head_dim) -> (Tensor, Tensor)");
+    ops.impl("serial_mla_split", torch::kPrivateUse1, &vllm_ascend::serial_mla_split<false>);
+    ops.impl("serial_mla_split", torch::kMeta, &vllm_ascend::serial_mla_split<true>);
+
     ops.def("hisparse_resolve_residency(Tensor logical, Tensor hot_table, Tensor? requests, Tensor? states, Tensor? source, "
             "Tensor? resident, Tensor? valid_rows, Tensor(a!) dgi, Tensor(a!) lru, Tensor(a!) output, "
             "Tensor(a!) resolved, Tensor(a!) errors, Tensor(a!)? attention, Tensor(a!)? counts, "
