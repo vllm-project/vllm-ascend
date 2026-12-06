@@ -28,6 +28,7 @@
 | `q_bias`, `k_bias` | Optional inputs | Per-channel normalization biases |
 | `has_gate` | Attribute | Whether packed Q also contains a per-head gate |
 | `positions` | Optional input | int32/int64 `[tokens]` or `[3, tokens]` |
+| `weight_offset` | Optional attribute | Explicit offset applied to Q/K weights in their parameter dtype; defaults to zero |
 | Return | Output | Flattened Q, K, V and Gate tensors; independent allocations |
 
 ## Constraints
@@ -53,6 +54,22 @@ path. Projection GEMM, KV-cache publication and sigmoid gating are not fused.
 tokens return empty outputs without launching. The custom op has a fake
 implementation; graph replay reads current positions. Callers must provide
 compatible Q/K normalization epsilon because the API takes a single epsilon.
+
+### Stable gate output
+
+`triton_split_qkv_rmsnorm_mrope_with_gate_out` accepts a caller-owned contiguous
+`[tokens, q_size]` gate buffer on the QKV device, with matching dtype. It returns
+Q/K/V and writes the pre-sigmoid gate into that buffer. The registered custom op
+declares `gate_output` as mutated. This avoids copying an allocated temporary
+gate into the model's stable output buffer; fallback projection must still
+populate that buffer before returning.
+
+Both wrappers accept `weight_offset`. A nonzero offset is applied exactly once,
+including when direct positions are supplied. With offset zero, direct-position
+mode retains its historical implicit unit offset; gathered-cache mode retains
+its historical effective-weight interpretation. QSA passes raw weights and an
+explicit unit offset. Weight addition rounds to the parameter dtype before
+normalization, matching a separately materialized Gemma norm weight.
 
 ## Origin and Differences
 
@@ -81,6 +98,41 @@ BF16/FP32 weights, Q heads 2/12, KV heads 1, head size 256, partial width 64,
 and graph replay. These cases target direct-position mode and do not validate
 every shared caller.
 
+Additional A3/A5 device tests cover caller-owned gate output and explicit unit
+offset in gathered/direct-position modes at 0/1/32/129/3584 tokens, using local
+12-head QSA geometry. These compare all Q/K/V/gate outputs exactly against the
+legacy gathered-cache launch with materialized effective weights. The tests
+are provided independently of whether hardware validation has completed for
+the current PR revision.
+
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_split_qkv_rmsnorm_mrope.py
 ```
+
+## Qwen4Exp separate-projection Indexer preparation
+
+`triton_split_qkv_indexer_qk_rmsnorm_mrope_with_gate_out` also accepts an optional
+`index_projection` BF16 tensor. When supplied, the first input contains only main
+QKV/gate, and the second contains replicated Indexer Q/K. Both inputs must be
+contiguous, on the same device and have equal token counts. No projection inputs
+or weights are concatenated in this path. Without the optional input the existing
+packed INT8 projection caller is unchanged.
+
+The kernel writes main Q, interleaved K/V, normalized/rotated Indexer Q, raw
+Indexer K, the caller's gate buffer, and an INT32 PCP payload. Its first 64 INT32
+columns bit-pack 128 BF16 K elements; the last three columns store RoPE positions.
+Consumers may gather the payload once and restore its row mapping, rather than
+gathering K and positions separately. Positions can have one axis or three axes,
+including non-contiguous axis views. Model integration selects the separate-input
+path for compatible MXFP8 projections, including eager MTP. MTP graph capture
+retains the existing rotary-workspace fallback; a single operator replay test
+does not validate the complete model's captured workspace lifetime.
+
+Input widths and head counts remain JIT specializations. Token counts and rotary
+strides keep the existing non-specialization controls; the optional input adds one
+static packed/separate variant. No new warmup registry or runtime switch is added.
+
+CPU wrapper contracts: `tests/ut/ops/test_qsa_separate_projection_prepare.py`.
+NPU exact packed/separate, PCP restore, and graph-replay checks:
+`tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qsa_separate_projection_prepare.py`.
+These tests cover actual TP1/TP2 Qwen4Exp widths and empty/single/prefill rows.

@@ -1,13 +1,100 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import ast
 import os
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
 _CHILD_EXIT_NO_DEVICE = 4
+_ROOT = Path(__file__).resolve().parents[3]
+_QSA_SOURCE = (_ROOT / "vllm_ascend/ops/triton/qwen4_exp/qsa.py").read_text(encoding="utf-8")
+
+
+def _function(name: str) -> tuple[ast.FunctionDef, str]:
+    tree = ast.parse(_QSA_SOURCE)
+    node = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == name)
+    source = ast.get_source_segment(_QSA_SOURCE, node)
+    assert source is not None
+    return node, source
+
+
+def test_qsa_store_wrappers_expose_optional_source_row_map() -> None:
+    for name in ("qsa_store_cache_rows", "qsa_store_key_position_rows"):
+        node, source = _function(name)
+        assert node.args.args[-1].arg == "source_row_map"
+        assert isinstance(node.args.defaults[-1], ast.Constant) and node.args.defaults[-1].value is None
+        assert "_prepare_qsa_store_source_row_map(" in source
+        assert "USE_SOURCE_ROW_MAP=source_row_map is not None" in source
+
+
+def test_qsa_store_source_row_map_validation_on_cpu() -> None:
+    import torch
+
+    node, _ = _function("_prepare_qsa_store_source_row_map")
+    namespace = {"torch": torch}
+    future_annotations = ast.ImportFrom(
+        module="__future__",
+        names=[ast.alias(name="annotations")],
+        level=0,
+    )
+    module = ast.fix_missing_locations(ast.Module(body=[future_annotations, node], type_ignores=[]))
+    exec(compile(module, "<qsa-source-row-map>", "exec"), namespace)
+    prepare = namespace["_prepare_qsa_store_source_row_map"]
+
+    # Index values remain device-side. The kernels mask invalid values without
+    # forcing a host sync in this validation helper.
+    source_row_map = torch.tensor([0, 8, -1], dtype=torch.int64)
+    prepared, num_updates = prepare(
+        source_row_map,
+        logical_rows=3,
+        source_rows=4,
+        device=source_row_map.device,
+    )
+    assert prepared is source_row_map
+    assert num_updates == 3
+    assert prepare(None, logical_rows=3, source_rows=2, device=source_row_map.device) == (None, 2)
+
+    invalid_cases = (
+        (source_row_map.to(torch.int32), 3, 4, source_row_map.device),
+        (source_row_map.reshape(1, 3), 3, 4, source_row_map.device),
+        (source_row_map[:2], 3, 4, source_row_map.device),
+        (torch.arange(6, dtype=torch.int64)[::2], 3, 4, source_row_map.device),
+        (source_row_map, 3, 4, torch.device("meta")),
+        (source_row_map, 3, 0, source_row_map.device),
+    )
+    for row_map, logical_rows, source_rows, device in invalid_cases:
+        try:
+            prepare(row_map, logical_rows=logical_rows, source_rows=source_rows, device=device)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("invalid QSA source row map was accepted")
+
+
+def test_qsa_store_kernels_map_only_source_rows() -> None:
+    for name in ("_store_qsa_rows_kernel", "_store_qsa_key_position_rows_kernel"):
+        node, source = _function(name)
+        args = {arg.arg for arg in node.args.args}
+        assert {"source_row_map_ptr", "num_source_rows", "USE_SOURCE_ROW_MAP"} <= args
+        assert "slot = tl.load(slots_ptr + row)" in source
+        assert "source_row = tl.load(source_row_map_ptr + row" in source
+        assert "source_valid = (source_row >= 0) & (source_row < num_source_rows)" in source
+        assert "safe_source_row" in source
+
+    _, single_store = _function("_store_qsa_rows_kernel")
+    assert "rows_ptr + safe_source_row * stride_rows_row" in single_store
+    _, paired_store = _function("_store_qsa_key_position_rows_kernel")
+    assert "key_rows_ptr + safe_source_row * stride_key_rows_row" in paired_store
+    assert "position_rows_ptr + safe_source_row * stride_position_rows_row" in paired_store
+
+
+def test_main_kv_store_keeps_identity_source_layout() -> None:
+    _, source = _function("qsa_store_kv_rows")
+    assert "USE_SOURCE_ROW_MAP=False" in source
 
 _CHILD_SNIPPET = f"""
 import torch
