@@ -140,7 +140,7 @@ class AscendHiSparseBackend(HiSparseBackend):
         del tensor._hisparse_registration
 
     def create_cache_ops(self, runtime: HiSparseRuntime) -> Any:
-        from vllm_ascend.hisparse.cache_ops import HiSparseNPUOps
+        from vllm_ascend.hisparse.cache_ops import HiSparseNPUOps, PrefetchDestination
 
         group = runtime.index_group
         prepared = getattr(runtime, "_ascend_profiled_cache_ops", None)
@@ -155,13 +155,15 @@ class AscendHiSparseBackend(HiSparseBackend):
         attention_capacity = 0
         attention_block_stride = None
         attention_lengths = None
+        prefetch_destination = None
         if runtime.kv_dtype in (torch.int8, torch.float8_e4m3fn):
             from vllm_ascend.hisparse.c8 import c8_storage_view
 
             # The resolver consumes virtual page rows. Attention consumes dense
             # addresses relative to its own layer view, including any HMA gaps.
             # Qualify the bound geometry once, without adding replay-time work.
-            view, block, attention_block_stride, _ = c8_storage_view(runtime.hot.cache)
+            hot = runtime.hot.cache
+            view, block, attention_block_stride, hot_rows = c8_storage_view(hot)
             attention_view, _, _, _ = c8_storage_view(runtime.hot.attention_cache)
             attention_capacity = view.shape[0]
             if block != runtime.hot.block_size or attention_capacity > attention_view.shape[0]:
@@ -171,6 +173,12 @@ class AscendHiSparseBackend(HiSparseBackend):
                 or attention_block_stride != group.leader.cache_ops.attention_block_stride
             ):
                 raise ValueError("Shared HiSparse C8 indices require matching per-layer page geometry")
+            if runtime is not group.leader and view.dtype == torch.float8_e4m3fn:
+                if mapping.device != hot.device:
+                    raise ValueError("HiSparse host registration must belong to the cache device")
+                prefetch_destination = PrefetchDestination(
+                    hot, view.view(torch.uint8).view(-1), hot_rows, block, hot.stride(0) * hot.element_size()
+                )
             # Decode query shapes are bounded by the resolver workspace. These
             # values describe immutable geometry, not the current valid rows.
             # Prepare them before capture and retain them with this binding;
@@ -184,6 +192,7 @@ class AscendHiSparseBackend(HiSparseBackend):
             attention_capacity=attention_capacity,
             attention_block_stride=attention_block_stride,
             attention_lengths=attention_lengths,
+            prefetch_destination=prefetch_destination,
         )
         if prepared is not None:
             del runtime._ascend_profiled_cache_ops

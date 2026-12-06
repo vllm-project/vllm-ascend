@@ -18,6 +18,35 @@ from the Host KV mirror into Hot before attention runs. With speculative decodin
 the resolver considers the selected rows for all query tokens of a request
 together before evicting Hot rows.
 
+### Fused cross-layer refill on Ascend 950
+
+When HiSparse is enabled on Ascend 950, compatible index-sharing groups use
+fused cross-layer KV prefetch automatically for eligible decode batches if
+the fused operator is registered.
+
+An eligible group has an index-producing leader and at least one follower
+that reuses its TopK indices. The current layer's read pages and the next
+follower's write pages must be disjoint.
+
+The leader refills its own Hot cache through Triton. A fused call runs the
+current layer's quantized sparse attention and copies missing Host rows into
+the next follower's local Hot cache. The last follower runs ordinary attention.
+Each TP rank uses its own KV mapping.
+
+For example, GLM-5.2 and GLM-5.3 checkpoints with four-layer index-sharing
+groups can use the fused call on the first three layers of each eligible group.
+
+This path targets pure decode on Ascend 950, with BF16 queries, FP8 E4M3FN
+packed KV including RoPE, TopK 2048 and up to 32 requests. With MTP, it also
+supports target-model verification and consumes HiSparse's existing
+deduplicated refill plan for the selected KV rows of all query tokens in
+each request. It preserves the separate sparse indices for each query token.
+When the fused operator is unavailable, HiSparse uses its existing path.
+Draft layers, other speculative methods, prefill, mixed batches and
+unsupported group or cache layouts also follow that path. For performance
+comparison, use a baseline build with the original gather and QSFA path
+and keep the model, requests, MTP settings and graph settings identical.
+
 ### Usage Scenarios
 
 Use HiSparse with Model Runner V2 for sparse RoPE MLA/SFA models serving long

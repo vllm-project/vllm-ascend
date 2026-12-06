@@ -9,6 +9,7 @@ replay. Workspaces are owned by the bound cache operations.
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 
 import torch
 from vllm.triton_utils import triton
@@ -114,6 +115,43 @@ def _check_payload_rows(tensor, name, device, dtype, rows) -> None:
         raise ValueError(f"{name} token rows must not overlap")
 
 
+def same_view(left: torch.Tensor, right: torch.Tensor) -> bool:
+    return (
+        left.device == right.device
+        and left.dtype == right.dtype
+        and left.shape == right.shape
+        and left.stride() == right.stride()
+        and left.data_ptr() == right.data_ptr()
+    )
+
+
+@dataclass(frozen=True)
+class PrefetchDestination:
+    """Writable byte span and page geometry of one bound FP8 follower."""
+
+    cache: torch.Tensor
+    byte_view: torch.Tensor
+    rows: int
+    block_size: int
+    stride_bytes: int
+
+
+@dataclass
+class CompletedPrefetch:
+    """Views actually passed to a submitted fused kernel, scoped to one follower."""
+
+    tensors: tuple[torch.Tensor, ...]
+    stream: torch.Stream
+
+    def wait(self) -> None:
+        consumer = torch.accelerator.current_stream()
+        if consumer != self.stream:
+            consumer.wait_stream(self.stream)
+
+    def matches(self, tensors: tuple[torch.Tensor, ...]) -> bool:
+        return len(self.tensors) == len(tensors) and all(same_view(a, b) for a, b in zip(self.tensors, tensors))
+
+
 class HiSparseNPUOps:
     """Runtime-owned implementations of the upstream HiSparse operator ABI."""
 
@@ -125,12 +163,15 @@ class HiSparseNPUOps:
         attention_capacity: int = 0,
         attention_block_stride: int | None = None,
         attention_lengths: tuple[torch.Tensor, torch.Tensor] | None = None,
+        prefetch_destination: PrefetchDestination | None = None,
     ) -> None:
         self.host_mapping = host_mapping
         self.workspace = workspace
         self.attention_capacity = attention_capacity
         self.attention_block_stride = attention_block_stride
         self.attention_lengths = attention_lengths
+        self.prefetch_destination = prefetch_destination
+        self.completed_prefetch: CompletedPrefetch | None = None
 
     def hisparse_resolve_residency(
         self,
@@ -292,6 +333,12 @@ class HiSparseNPUOps:
     def hisparse_gather_compact(
         self, host_cache, hot_cache, miss_global_indices, miss_hot_indices, miss_counts
     ) -> None:
+        completed = self.completed_prefetch
+        if completed is not None:
+            self.completed_prefetch = None
+            completed.wait()
+            if completed.matches((host_cache, hot_cache, miss_global_indices, miss_hot_indices, miss_counts)):
+                return
         self._gather(host_cache, hot_cache, miss_global_indices, miss_hot_indices, miss_counts, None, None, None, 0)
 
     def hisparse_gather_plan(
