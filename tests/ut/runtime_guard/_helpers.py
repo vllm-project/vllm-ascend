@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import io
 import logging
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
@@ -44,6 +45,8 @@ def bare_processor(*, boom_detectors: bool = False) -> RuntimeGuardProcessor:
     p.runner = MagicMock()
     p._handle_alert = MagicMock()
     p._reap_finished_requests = MagicMock()
+    p._reap_lock = threading.RLock()
+    p._reap_job_inflight = False
     p._last_input_batch = None
     p.action_executor = MagicMock()
     p.quota = MagicMock()

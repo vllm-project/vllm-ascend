@@ -90,6 +90,9 @@ class RuntimeGuardProcessor(
 
     _instance: ClassVar[RuntimeGuardProcessor | None] = None
     _lock: ClassVar[threading.Lock] = threading.Lock()
+    # Terminal-reap job in flight (see _reap_finished_requests). Class-level
+    # default keeps bare test stand-ins (no _init_from_runner) working.
+    _reap_job_inflight: ClassVar[bool] = False
 
     def __new__(cls, runner: Any | None = None):
         # ``RuntimeGuardProcessor(runner)`` is an alias of :meth:`bind`.
@@ -148,6 +151,8 @@ class RuntimeGuardProcessor(
         runtime_config.persist_bootstrap_config()
         # Runtime config is solely ``runtime_config`` (JSON).
         self.wave_tracker = WaveTracker()
+        self._reap_lock = threading.RLock()
+        self._reap_job_inflight = False
         # B1: reap must wait for the last async output of a finished request;
         # WaveTracker.pending is the drain signal (replaces the dead store FIFO).
         RequestGuardStore.get().set_drain_probe(self.wave_tracker.pending)
@@ -446,6 +451,44 @@ class RuntimeGuardProcessor(
         return int(self.wave_tracker.current_wave())
 
     def _reap_finished_requests(self) -> None:
+        """Clear reqs that are finished and drained, off the engine thread.
+
+        The terminal rare_chars flush (look-ahead finish rows + alert
+        delivery) plus Store cleanup run on the CPU action queue — at most
+        one job in flight — so the engine thread pays only the queue
+        submit. Inline fallbacks run exactly as before: queue stopped/full,
+        or a stand-in whose ``submit`` does not return the ActionQueue
+        contract. Reap is idempotent under ``_reap_lock``; the queued job
+        lists reapable state at run time, so feed pins released after the
+        submit are honored (finish ordering preserved).
+        """
+        with self._reap_lock:
+            if self._reap_job_inflight:
+                return
+            self._reap_job_inflight = True
+        try:
+            queue = self.action_executor.action_queue
+            ok = queue.submit(self._reap_job, heavy=False)
+        except Exception:
+            ok = None
+        if ok is True:
+            return
+        with self._reap_lock:
+            self._reap_job_inflight = False
+        self._run_reap_locked()
+
+    def _reap_job(self) -> None:
+        try:
+            self._run_reap_locked()
+        finally:
+            with self._reap_lock:
+                self._reap_job_inflight = False
+
+    def _run_reap_locked(self) -> None:
+        with self._reap_lock:
+            self._reap_finished_requests_locked()
+
+    def _reap_finished_requests_locked(self) -> None:
         """Clear reqs that are finished and drained."""
         store = RequestGuardStore.get()
         wave = self._current_wave()

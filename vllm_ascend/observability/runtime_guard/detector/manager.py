@@ -33,7 +33,7 @@ from vllm_ascend.observability.runtime_guard.detector.rare_chars import RareChar
 from vllm_ascend.observability.runtime_guard.detector.spec_acceptance import SpecAcceptanceDetector
 from vllm_ascend.observability.runtime_guard.detector.token_repeat import TokenRepeatDetector
 from vllm_ascend.observability.runtime_guard.io import RequestIoSnapshotManager
-from vllm_ascend.observability.runtime_guard.rank_gate import runner_tp_rank
+from vllm_ascend.observability.runtime_guard.rank_gate import runner_tp_rank, should_run_anomaly_check_on_rank
 from vllm_ascend.observability.runtime_guard.state import Incident, RequestGuardStore
 
 if TYPE_CHECKING:
@@ -176,8 +176,13 @@ class DetectorManager:
     def rare_chars_enabled(self) -> bool:
         """True when Guard should stash logits and run rare_chars.
 
-        False when JSON ``enabled`` is off, or after a process-local warmup/
-        native-bind failure latch (cleared when config disables rare_chars).
+        False when JSON ``enabled`` is off, after a process-local warmup/
+        native-bind failure latch (cleared when config disables rare_chars),
+        or on a rank that must not run anomaly detection (last-PP TP0, the
+        same gate ``warmup`` and the report/dump leader use — stage hooks
+        already filter; this is a defensive re-check paid only when
+        rare_chars is on, so other TP ranks skip logits stashing instead of
+        paying D2H copies that can never be fed).
         """
         if self._runtime_config is not None and self._runtime_config.hot_reload_enabled:
             cfg_on = bool(self._runtime_config.detector_get("rare_chars", "enabled", False))
@@ -186,7 +191,9 @@ class DetectorManager:
         if not cfg_on:
             self._rare_chars_det.note_config_disabled()
             return False
-        return not self._rare_chars_det.warmup_failed
+        if self._rare_chars_det.warmup_failed:
+            return False
+        return self._runner is None or should_run_anomaly_check_on_rank(self._runner)
 
     def warmup_rare_chars(self, tokenizer: Any | None = None) -> None:
         """Build rare_chars tables from the served tokenizer (no-op when disabled)."""

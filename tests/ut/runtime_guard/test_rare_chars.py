@@ -317,3 +317,31 @@ def test_rare_chars_session_transitions():
     assert sess.warmup_failed is False
     sess.mark_ready()
     assert sess.warmed is True and sess.warmup_failed is False
+
+
+def test_rare_chars_enabled_follows_anomaly_rank_gate(tmp_path: Path, monkeypatch):
+    """Non last-PP / non-TP0 ranks skip logits stashing (nothing could be fed)."""
+    import vllm_ascend.observability.runtime_guard.rank_gate as rank_gate
+    from vllm_ascend.observability.runtime_guard.detector.manager import DetectorManager
+
+    RequestGuardStore.reset_for_tests()
+    try:
+        cfg = RuntimeConfig(
+            config_path=tmp_path / "c.json",
+            report_dir=tmp_path / "r",
+            ensure_file=True,
+            hot_reload=False,
+        )
+        cfg._data["detector"]["rare_chars"]["enabled"] = True
+        mgr = DetectorManager(runtime_config=cfg, runner=SimpleNamespace(tp_rank=0))
+        mgr.apply_runtime_config()
+        assert mgr.rare_chars_enabled() is True  # stub env: last-PP TP0
+
+        monkeypatch.setattr(rank_gate, "get_pp_group", lambda: SimpleNamespace(is_last_rank=False))
+        assert mgr.rare_chars_enabled() is False  # early PP stage
+
+        monkeypatch.setattr(rank_gate, "get_pp_group", lambda: SimpleNamespace(is_last_rank=True))
+        monkeypatch.setattr(rank_gate, "get_tp_group", lambda: SimpleNamespace(rank_in_group=3, world_size=4))
+        assert mgr.rare_chars_enabled() is False  # not TP0
+    finally:
+        RequestGuardStore.reset_for_tests()

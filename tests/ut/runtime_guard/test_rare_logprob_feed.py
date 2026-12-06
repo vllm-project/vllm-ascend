@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -64,6 +65,9 @@ def test_mark_finished_defers_rare_finish_when_rare_enabled():
         p.detectors.finish_rare_chars.return_value = []
         p.detectors.rare_chars_enabled.return_value = True
         p.detectors.get.return_value = None
+        # No action_executor: the reap falls back to the inline drain.
+        p._reap_lock = threading.RLock()
+        p._reap_job_inflight = False
 
         p.mark_finished(["r1"])
         p.detectors.finish_rare_chars.assert_not_called()
@@ -96,6 +100,9 @@ def test_force_clear_skips_finish_rare_chars():
         p.detectors.rare_chars_enabled.return_value = True
         p.detectors.get.return_value = None
         p._handle_alert = MagicMock()  # type: ignore[method-assign]
+        # No action_executor: the reap falls back to the inline drain.
+        p._reap_lock = threading.RLock()
+        p._reap_job_inflight = False
 
         p._reap_finished_requests()
         # Only the drained req should finish; force-cleared stuck is skipped.
@@ -400,5 +407,60 @@ def test_detectors_off_purge_drops_coalescing_buffer(monkeypatch):
         assert feed_calls == []
         assert store.get_state("a").rare_feed_jobs == 0
         assert gap_notes == [["a"]]
+    finally:
+        RequestGuardStore.reset_for_tests()
+
+
+def test_reap_terminal_flush_runs_on_cpu_queue_not_engine_thread():
+    """Engine-thread reap only submits; the rare flush runs on the queue worker."""
+    from threading import Event, get_ident
+
+    from vllm_ascend.observability.runtime_guard.action.queue import ActionQueue
+
+    RequestGuardStore.reset_for_tests()
+    try:
+        store = RequestGuardStore.get()
+        store.get_or_create("r1")
+        store.mark_finished(["r1"], wave=1)
+        assert store.list_reapable(current_wave=100) == ["r1"]
+
+        p = object.__new__(RuntimeGuardProcessor)
+        p.wave_tracker = SimpleNamespace(current_wave=lambda: 100, discard_many=lambda *_: None)
+        p.detectors = MagicMock()
+        p.detectors.rare_chars_enabled.return_value = True
+        p.detectors.get.return_value = None
+        p._handle_alert = MagicMock()  # type: ignore[method-assign]
+        p._reap_lock = threading.RLock()
+        p._reap_job_inflight = False
+        queue = ActionQueue(maxsize=4)
+        p.action_executor = SimpleNamespace(action_queue=queue)
+
+        finish_threads: list[int] = []
+        flushed = Event()
+
+        def _finish(req_ids):
+            finish_threads.append(get_ident())
+            flushed.set()
+            return []
+
+        p.detectors.finish_rare_chars.side_effect = _finish
+
+        # Occupy the queue worker so the submitted reap job cannot run yet.
+        entered, release = Event(), Event()
+        assert queue.submit(lambda: (entered.set(), release.wait(5)), heavy=True)
+        assert entered.wait(2)
+        try:
+            p._reap_finished_requests()
+            # Engine thread submitted only: no inline rare flush / Store clear.
+            assert finish_threads == []
+            assert store.get_state("r1") is not None
+            release.set()
+            assert flushed.wait(2)
+            # Terminal rare flush ran on the queue worker, not this thread.
+            assert finish_threads and finish_threads[0] != get_ident()
+            assert store.get_state("r1") is None
+        finally:
+            release.set()
+            queue.stop()
     finally:
         RequestGuardStore.reset_for_tests()
