@@ -20,7 +20,6 @@ from inspect import signature
 
 import torch
 import torch_npu
-from einops import rearrange
 from fla_npu.ops.ascendc import (
     causal_conv1d_fn,
     causal_conv1d_update,
@@ -618,13 +617,10 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         # ============================================================
         # Part 3: Output Projection
         # ============================================================
-        z_shape_og = z.shape
-        # Reshape input data into 2D tensor
-        core_attn_out = core_attn_out.reshape(-1, core_attn_out.shape[-1])
-        z = z.reshape(-1, z.shape[-1])
+        # Pass [num_tokens, num_heads, head_dim] directly so AscendRMSNormGated
+        # consumes strided z from split() without copying before flattening.
         core_attn_out = self.norm(core_attn_out, z)
-        core_attn_out = core_attn_out.reshape(z_shape_og)
-        core_attn_out = rearrange(core_attn_out, "... h d -> ... (h d)")
+        core_attn_out = core_attn_out.flatten(-2)
         out, _ = self.out_proj(core_attn_out)
         if pcp_group is not None:
             out = torch.ops.vllm.pcp_scatter_tokens(out, pcp_group.world_size, self.prefix)

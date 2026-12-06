@@ -9,6 +9,8 @@
 import torch
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
+
 _ACTIVATION_SWISH = 0
 _ACTIVATION_SIGMOID = 1
 
@@ -23,7 +25,18 @@ def _activation_id(activation: str) -> int:
 
 @triton.heuristics({"HAS_BIAS": lambda args: args["B"] is not None})
 @triton.heuristics({"HAS_Z": lambda args: args["Z"] is not None})
-@triton.jit(do_not_specialize=["stride_x_row", "stride_y_row", "stride_z_row", "M", "N", "eps"])
+@triton.jit(
+    do_not_specialize=[
+        "stride_x_row",
+        "stride_y_row",
+        "stride_z_row",
+        "stride_z_head",
+        "M",
+        "N",
+        "eps",
+        "ROW_ITER",
+    ]
+)
 def _layer_norm_fwd_1pass_kernel_npu(
     X,  # pointer to the input
     Y,  # pointer to the output
@@ -35,9 +48,13 @@ def _layer_norm_fwd_1pass_kernel_npu(
     stride_x_row,  # how much to increase the pointer when moving by 1 row
     stride_y_row,
     stride_z_row,
+    stride_z_head,
     M,  # number of rows in X
     N,  # number of columns in X
     eps,  # epsilon to avoid division by zero
+    ROW_ITER,
+    H_Z: tl.constexpr,
+    STRIDED_3D_Z: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     HAS_BIAS: tl.constexpr,
@@ -46,8 +63,8 @@ def _layer_norm_fwd_1pass_kernel_npu(
     IS_RMS_NORM: tl.constexpr,
     ACTIVATION: tl.constexpr,
 ):
-    # Map the program id to the row of X and Y it should compute.
-    pid_m = tl.program_id(0)
+    pid_p = tl.program_id(0)
+    num_progs = tl.num_programs(0)
     group = tl.program_id(1)
     if not IS_RMS_NORM:
         Mean += group * M
@@ -56,66 +73,64 @@ def _layer_norm_fwd_1pass_kernel_npu(
     if HAS_BIAS:
         B += group * N
 
-    # Compute row indices for this program
-    rows = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     cols = tl.arange(0, BLOCK_N)
-
-    # Mask for valid rows and cols
-    row_mask = rows < M
     col_mask = cols < N
 
-    # Load weight once (broadcasted over rows)
+    # Load weight and bias once across all row tiles handled by this core.
     w = tl.load(W + cols, mask=col_mask).to(tl.float32)
     if HAS_BIAS:
         b = tl.load(B + cols, mask=col_mask).to(tl.float32)
 
-    # Load X: shape [BLOCK_M, BLOCK_N]
-    x_ptrs = X + rows[:, None] * stride_x_row + cols[None, :] + group * N
-    x = tl.load(x_ptrs, mask=row_mask[:, None] & col_mask[None, :]).to(tl.float32)
+    for it in range(ROW_ITER):
+        rows = (it * num_progs + pid_p) * BLOCK_M + tl.arange(0, BLOCK_M)
+        row_mask = rows < M
 
-    # Load Z if needed
-    if HAS_Z:
-        z_ptrs = Z + rows[:, None] * stride_z_row + cols[None, :] + group * N
-        z = tl.load(z_ptrs, mask=row_mask[:, None] & col_mask[None, :]).to(tl.float32)
-        if not NORM_BEFORE_GATE:
-            if ACTIVATION == 0:
-                x *= z * tl.sigmoid(z)
+        x_ptrs = X + rows[:, None] * stride_x_row + cols[None, :] + group * N
+        x = tl.load(x_ptrs, mask=row_mask[:, None] & col_mask[None, :], other=0.0).to(tl.float32)
+
+        if HAS_Z:
+            if STRIDED_3D_Z:
+                tok = rows // H_Z
+                head = rows % H_Z
+                z_ptrs = Z + tok[:, None] * stride_z_row + head[:, None] * stride_z_head + cols[None, :] + group * N
             else:
-                x *= tl.sigmoid(z)
+                z_ptrs = Z + rows[:, None] * stride_z_row + cols[None, :] + group * N
+            z = tl.load(z_ptrs, mask=row_mask[:, None] & col_mask[None, :], other=0.0).to(tl.float32)
+            if not NORM_BEFORE_GATE:
+                if ACTIVATION == 0:
+                    x *= z * tl.sigmoid(z)
+                else:
+                    x *= tl.sigmoid(z)
 
-    # Compute statistics per row
-    if not IS_RMS_NORM:
-        mean = tl.sum(x, axis=1) / N  # [BLOCK_M]
-        xbar = tl.where(col_mask[None, :], x - mean[:, None], 0.0)
-        var = tl.sum(xbar * xbar, axis=1) / N
-        tl.store(Mean + rows, mean, mask=row_mask)
-    else:
-        xbar = tl.where(col_mask[None, :], x, 0.0)
-        var = tl.sum(xbar * xbar, axis=1) / N
-
-    rstd = 1.0 / tl.sqrt(var + eps)  # [BLOCK_M]
-    tl.store(Rstd + rows, rstd, mask=row_mask)
-
-    # Normalize
-    if not IS_RMS_NORM:
-        x_hat = (x - mean[:, None]) * rstd[:, None]
-    else:
-        x_hat = x * rstd[:, None]
-
-    y = x_hat * w[None, :]
-    if HAS_BIAS:
-        y += b[None, :]
-
-    # Post-gate
-    if HAS_Z and NORM_BEFORE_GATE:
-        if ACTIVATION == 0:
-            y *= z * tl.sigmoid(z)
+        if not IS_RMS_NORM:
+            mean = tl.sum(x, axis=1) / N
+            xbar = tl.where(col_mask[None, :], x - mean[:, None], 0.0)
+            var = tl.sum(xbar * xbar, axis=1) / N
+            tl.store(Mean + rows, mean, mask=row_mask)
         else:
-            y *= tl.sigmoid(z)
+            xbar = tl.where(col_mask[None, :], x, 0.0)
+            var = tl.sum(xbar * xbar, axis=1) / N
 
-    # Store output
-    y_ptrs = Y + rows[:, None] * stride_y_row + cols[None, :] + group * N
-    tl.store(y_ptrs, y, mask=row_mask[:, None] & col_mask[None, :])
+        rstd = 1.0 / tl.sqrt(var + eps)
+        tl.store(Rstd + rows, rstd, mask=row_mask)
+
+        if not IS_RMS_NORM:
+            x_hat = (x - mean[:, None]) * rstd[:, None]
+        else:
+            x_hat = x * rstd[:, None]
+
+        y = x_hat * w[None, :]
+        if HAS_BIAS:
+            y += b[None, :]
+
+        if HAS_Z and NORM_BEFORE_GATE:
+            if ACTIVATION == 0:
+                y *= z * tl.sigmoid(z)
+            else:
+                y *= tl.sigmoid(z)
+
+        y_ptrs = Y + rows[:, None] * stride_y_row + cols[None, :] + group * N
+        tl.store(y_ptrs, y, mask=row_mask[:, None] & col_mask[None, :])
 
 
 def layer_norm_fwd_npu(
@@ -137,9 +152,21 @@ def layer_norm_fwd_npu(
     ngroups = N // group_size
 
     assert x.stride(-1) == 1
+    strided_3d_z = False
+    h_z = 1
+    stride_z_row = 0
+    stride_z_head = 0
     if z is not None:
         assert z.stride(-1) == 1
-        assert z.shape == (M, N)
+        if z.ndim == 3:
+            assert z.shape[0] * z.shape[1] == M and z.shape[2] == N and z.stride(1) == N
+            strided_3d_z = True
+            h_z = z.shape[1]
+            stride_z_row = z.stride(0)
+            stride_z_head = z.stride(1)
+        else:
+            assert z.shape == (M, N)
+            stride_z_row = z.stride(0)
     assert weight.shape == (N,)
     assert weight.stride(-1) == 1
     if bias is not None:
@@ -153,17 +180,23 @@ def layer_norm_fwd_npu(
     assert out.stride(-1) == 1
     mean = torch.empty((ngroups * M,), dtype=torch.float32, device=x.device) if not is_rms_norm else None
     rstd = torch.empty((ngroups * M,), dtype=torch.float32, device=x.device)
+    if M == 0:
+        return out, mean, rstd
 
     MAX_FUSED_SIZE = 65536 // x.element_size()
     BLOCK_N = min(MAX_FUSED_SIZE, triton.next_power_of_2(group_size))
     if group_size > BLOCK_N:
         raise RuntimeError(f"layer_norm_fwd_npu: Feature dim too large, got {group_size}, max supported is {BLOCK_N}.")
 
-    # Choose BLOCK_M: e.g., 16, 32, 64 — depends on NPU vector core capacity
-    BLOCK_M = 64  # Tune this based on your NPU's register/shared memory
+    if BLOCK_N <= 256:
+        BLOCK_M = 32 if M >= 1024 else 8
+    else:
+        BLOCK_M = max(1, min(64, 8192 // BLOCK_N))
 
-    # Now grid is (num blocks over M, num groups)
-    grid = (triton.cdiv(M, BLOCK_M), ngroups)
+    num_cores = get_vectorcore_num()
+    progs = min(num_cores, triton.cdiv(M, BLOCK_M))
+    row_iter = triton.cdiv(triton.cdiv(M, BLOCK_M), progs)
+    grid = (progs, ngroups)
     _layer_norm_fwd_1pass_kernel_npu[grid](
         x,
         out,
@@ -174,15 +207,18 @@ def layer_norm_fwd_npu(
         rstd,
         x.stride(0),
         out.stride(0),
-        z.stride(0) if z is not None else 0,
+        stride_z_row,
+        stride_z_head,
         M,
         group_size,
         eps,
+        row_iter,
+        H_Z=h_z,
+        STRIDED_3D_Z=strided_3d_z,
         BLOCK_M=BLOCK_M,
         BLOCK_N=BLOCK_N,
         NORM_BEFORE_GATE=norm_before_gate,
         IS_RMS_NORM=is_rms_norm,
         ACTIVATION=_activation_id(activation),
-        # Remove multibuffer if not needed
     )
     return out, mean, rstd
