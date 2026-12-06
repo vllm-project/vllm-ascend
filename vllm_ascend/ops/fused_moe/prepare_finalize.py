@@ -493,6 +493,34 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
             pertoken_scale=pertoken_scale,
         )
 
+    def pad_dp_inputs(
+        self, hidden_states: torch.Tensor, router_logits: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        self.num_tokens = hidden_states.shape[0]
+        pad_size = _EXTRA_CTX.max_tokens_across_dp - self.num_tokens
+        if pad_size > 0:
+            hidden_states = nn.functional.pad(hidden_states, (0, 0, 0, pad_size))
+            router_logits = nn.functional.pad(router_logits, (0, 0, 0, pad_size))
+        return hidden_states, router_logits
+
+    def _gather_dp_inputs(
+        self, hidden_states: torch.Tensor, routing: torch.Tensor, routing_dim: int = 0
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        dp_group = self.moe_config.dp_group
+        return dp_group.all_gather(hidden_states, 0), dp_group.all_gather(routing, routing_dim)
+
+    def gather_dp_local_routes(
+        self, hidden_states: torch.Tensor, topk_weights: torch.Tensor, topk_ids: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Gather FP32 weights and INT32 IDs without converting the weight bits."""
+        top_k = topk_ids.shape[-1]
+        packed_routes = torch.stack((topk_weights.flatten().view(torch.int32), topk_ids.flatten()))
+        # Gather rank chunks along the last dim so weights and IDs are each
+        # contiguous in rank order after the communicator's reshape.
+        hidden_states, packed_routes = self._gather_dp_inputs(hidden_states, packed_routes, routing_dim=1)
+        weights, ids = packed_routes.unbind(dim=0)
+        return hidden_states, weights.view(torch.float32).view(-1, top_k), ids.view(-1, top_k)
+
     def _prepare_with_dp_group(
         self,
         hidden_states: torch.Tensor,
@@ -510,17 +538,8 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
             MoEPrepareOutput with global tensors.
         """
         if self.moe_config.dp_size > 1:
-            max_tokens_across_dp = _EXTRA_CTX.max_tokens_across_dp
-
-            self.num_tokens = hidden_states.shape[0]
-            pad_size = max_tokens_across_dp - self.num_tokens
-            if pad_size > 0:
-                hidden_states = nn.functional.pad(hidden_states, (0, 0, 0, pad_size))
-                router_logits = nn.functional.pad(router_logits, (0, 0, 0, pad_size))
-
-            # All-gather across DP group
-            hidden_states = self.moe_config.dp_group.all_gather(hidden_states, 0)
-            router_logits = self.moe_config.dp_group.all_gather(router_logits, 0)
+            hidden_states, router_logits = self.pad_dp_inputs(hidden_states, router_logits)
+            hidden_states, router_logits = self._gather_dp_inputs(hidden_states, router_logits)
 
         pertoken_scale = None
         if self.moe_config.pcp_size > 1:
