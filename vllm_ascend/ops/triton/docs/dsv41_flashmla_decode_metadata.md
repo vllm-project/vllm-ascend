@@ -6,10 +6,15 @@ KV write slots, a padding mask, and the allowed long-context TopK length for
 each query row.
 The SWA metadata builder refreshes the same buffers before graph replay.
 
+`_build_row_owner` prepares a contiguous int32 owner per input row from the
+query boundaries and fills padded rows with -1. The long-KV metadata builder
+refreshes a persistent buffer before replay and shares it within the step
+only when the query boundary view and row count match.
+
 `_flashmla_map_shared_long_rows` maps logical C1/C2 TopK indices through
 the corresponding long KV group's block table using that group's page size.
 Consumers share the result within one forward when the index source,
-KV source, and tensor views match. An index-source layer refreshes its
+KV source, row-owner view, and other tensor views match. An index-source layer refreshes its
 mapping after it writes new TopK indices.
 
 Both operators pad the output width to a multiple of 64. Invalid query rows,

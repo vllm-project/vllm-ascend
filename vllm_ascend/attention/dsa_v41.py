@@ -49,7 +49,7 @@ from vllm_ascend.core.kv_cache_interface import (
     get_kv_cache_compression_ratio,
 )
 from vllm_ascend.device.device_op import DeviceOperator
-from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
+from vllm_ascend.models.deepseek_v41.cache_config import FLASHMLA_LONG_BYTES, STATE_RING_ROWS
 from vllm_ascend.ops.rope_dsv4 import (
     get_cos_and_sin_dsa,
     get_full_cos_and_sin_dsa_for_layer,
@@ -206,6 +206,7 @@ class AscendDSAV41Metadata(AttentionMetadata):
     flat_slot_mapping: torch.Tensor | None = None
     flashmla_decode_rows: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
     flashmla_write_slots: torch.Tensor | None = None
+    flashmla_row_owner: torch.Tensor | None = None
     flashmla_long_topk: int = 0
     cache_kind: str = "unknown"
     # MRV2 producer ownership follows this forward's metadata, including capture.
@@ -1605,11 +1606,33 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
     ) -> AscendDSAV41Metadata:
         req = self._new_req_metadata(common, num_actual_reqs)
         self._prepare_cache_lengths(common, req, **kwargs)
+        if (
+            req.cache_kind == "long_kv"
+            and self._supports_device_ops
+            and self._uses_a5_packed_cache
+            and self.kv_cache_spec.head_size == FLASHMLA_LONG_BYTES
+            and (kwargs.get("full_graph_mode", False) or not req.num_prefills)
+        ):
+            self._build_flashmla_row_owner(req)
         if self._build_query_metadata and build_query:
             self._build_attention_query(common, req, **kwargs)
         if update_cache:
             self._build_compressed_cache(common, req, **kwargs)
         return req
+
+    def _build_flashmla_row_owner(self, req: AscendDSAV41Metadata) -> None:
+        from vllm_ascend.models.deepseek_v41.flashmla_kv.decode_metadata import build_row_owner
+
+        starts = req.query_start_loc
+        key = ("flashmla_row_owner", starts.data_ptr(), starts.shape, starts.stride(), req.num_input_tokens)
+        owners = self.common_v41_batch_metadata.get(key)
+        if owners is None:
+            if not hasattr(self, "_flashmla_row_owner"):
+                self._flashmla_row_owner = starts.new_empty(self._max_tokens, dtype=torch.int32)
+            owners = self._flashmla_row_owner[: req.num_input_tokens]
+            build_row_owner(starts, owners)
+            self.common_v41_batch_metadata[key] = owners
+        req.flashmla_row_owner = owners
 
     def _build_attention_query(self, common, req: AscendDSAV41Metadata, **kwargs) -> None:
         max_ori_seq_len = self._prepare_query_inputs(common, req, **kwargs)

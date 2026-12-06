@@ -112,18 +112,27 @@ def _flashmla_build_swa_rows(
         )
 
 
+@triton.jit(do_not_specialize=["tokens"])
+def _build_row_owner(
+    starts, owners, tokens, requests, StartStride: tl.constexpr, Rows: tl.constexpr, Requests: tl.constexpr
+):
+    row = tl.program_id(0) * Rows + tl.arange(0, Rows)
+    req = tl.arange(0, Requests)
+    ends = tl.load(starts + (req + 1) * StartStride, req < requests, 0)
+    last = tl.load(starts + requests * StartStride)
+    owner = tl.sum(((req[None, :] < requests) & (row[:, None] >= ends[None, :])).to(tl.int32), 1)
+    tl.store(owners + row, tl.where(row < last, owner, -1), row < tokens)
+
+
 @triton.jit
 def _flashmla_map_shared_long_rows(
-    starts,
+    row_owner,
     seq_lens,
     indices,
     lengths,
     pages,
     physical,
     tokens,
-    requests,
-    ReqTile: tl.constexpr,
-    StartStride: tl.constexpr,
     SeqStride: tl.constexpr,
     Width: tl.constexpr,
     Padded: tl.constexpr,
@@ -137,12 +146,9 @@ def _flashmla_map_shared_long_rows(
     PageCol: tl.constexpr,
     HasLengths: tl.constexpr,
 ):
-    req_ids = tl.arange(0, ReqTile)
-    ends = tl.load(starts + (req_ids + 1) * StartStride, req_ids < requests, 0)
-    last = tl.load(starts + requests * StartStride)
     for row in range(tl.program_id(0), tokens, tl.num_programs(0)):
-        owner = tl.minimum(tl.sum(((req_ids < requests) & (row >= ends)).to(tl.int32), 0), requests - 1)
-        live = (row < last) & (tl.load(seq_lens + owner * SeqStride) > 0)
+        owner = tl.load(row_owner + row)
+        live = tl.load(seq_lens + owner * SeqStride, owner >= 0, 0) > 0
         _map_row(
             indices,
             lengths,
@@ -225,22 +231,39 @@ def build_swa_rows(metadata, indices, lengths, positions, long_topk, rows, *, wr
     )
 
 
+def build_row_owner(query_start_loc, row_owner):
+    """Refresh a persistent int32 owner vector before replay, with -1 for padded rows."""
+    requests = query_start_loc.numel() - 1
+    tokens = row_owner.numel()
+    if tokens == 0:
+        return
+    if requests == 0:
+        row_owner.fill_(-1)
+        return
+    rows = 16
+    _build_row_owner[(triton.cdiv(tokens, rows),)](
+        query_start_loc,
+        row_owner,
+        tokens,
+        requests,
+        query_start_loc.stride(0),
+        rows,
+        triton.next_power_of_2(requests),
+    )
+
+
 def map_long_rows(indices, lengths, metadata, page_size, tokens):
     pages = metadata.block_table
     indices, lengths, geometry = _geometry(indices[:tokens], lengths, pages, page_size)
     slots = indices.new_empty((tokens, geometry[1]), dtype=torch.int32)
-    requests = pages.shape[0]
     _flashmla_map_shared_long_rows[(min(tokens, MAX_MAPPING_PROGRAMS),)](
-        metadata.query_start_loc,
+        metadata.flashmla_row_owner,
         metadata.seq_lens,
         indices,
         lengths,
         pages,
         slots,
         tokens,
-        requests,
-        triton.next_power_of_2(requests),
-        metadata.query_start_loc.stride(0),
         metadata.seq_lens.stride(0),
         *geometry,
     )

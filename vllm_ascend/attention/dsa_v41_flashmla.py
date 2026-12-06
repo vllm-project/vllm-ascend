@@ -401,7 +401,7 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
                     long_cache.shape[1],
                     tuple(
                         None if t is None else (t.data_ptr(), t.shape, t.stride())
-                        for t in (selected, lengths, long.block_table, long.query_start_loc, long.seq_lens)
+                        for t in (selected, lengths, long.block_table, long.flashmla_row_owner, long.seq_lens)
                     ),
                 )
                 # The source overwrites the logical TopK buffer. Each consumer reuses

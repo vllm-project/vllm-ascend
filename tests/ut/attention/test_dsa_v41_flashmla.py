@@ -302,7 +302,12 @@ def test_flashmla_long_slot_reuse_is_scoped_by_index_and_kv_source(monkeypatch):
     slots = torch.tensor([[135]], dtype=torch.int32)
     rows = (slots, positions, torch.tensor([False]), torch.tensor([1], dtype=torch.int32))
     swa = SimpleNamespace(num_actual_reqs=1, num_reqs=1, flashmla_decode_rows=rows, flashmla_long_topk=1)
-    long = SimpleNamespace(block_table=torch.tensor([[2]]), query_start_loc=torch.tensor([0, 1]), seq_lens=positions)
+    long = SimpleNamespace(
+        block_table=torch.tensor([[2]]),
+        query_start_loc=torch.tensor([0, 1]),
+        seq_lens=positions,
+        flashmla_row_owner=torch.tensor([0], dtype=torch.int32),
+    )
     metadata = SimpleNamespace(swa=swa, attention=long)
     attn = SimpleNamespace(shared_state=SimpleNamespace(flashmla_decode_long_slots={}))
     kv_cache = torch.empty((1, 128, 1, 288), dtype=torch.uint8)
@@ -326,7 +331,10 @@ def test_flashmla_long_slot_reuse_is_scoped_by_index_and_kv_source(monkeypatch):
     assert decode("kv-a") is first
     impl.role.is_index_source = True
     assert decode("kv-a") is not first
-    assert len(maps) == 3
+    impl.role.is_index_source = False
+    long.flashmla_row_owner = torch.tensor([-1], dtype=torch.int32)
+    assert decode("kv-a") is not first
+    assert len(maps) == 4
 
 
 def test_flashmla_decode_consumes_prebuilt_swa_rows(monkeypatch):
