@@ -136,6 +136,7 @@ jobs:
               path: |
                 vllm_ascend/_cann_ops_custom
                 vllm_ascend/*.so
+                vllm_ascend/third_party/deep_select
                 vllm_ascend/lib
                 vllm_ascend/include
               key: ${{ fromJSON(needs.ensure-csrc-cache.outputs.keys)['a2-arm64-ubuntu'] }}
@@ -259,6 +260,7 @@ jobs:
               path: |
                 vllm_ascend/_cann_ops_custom
                 vllm_ascend/*.so
+                vllm_ascend/third_party/deep_select
                 vllm_ascend/lib
                 vllm_ascend/include
               key: ${{ fromJSON(needs.ensure-csrc-cache.outputs.keys)['a2-arm64-ubuntu'] }}
@@ -368,6 +370,7 @@ jobs:
               path: |
                 vllm_ascend/_cann_ops_custom
                 vllm_ascend/*.so
+                vllm_ascend/third_party/deep_select
                 vllm_ascend/lib
                 vllm_ascend/include
               key: ${{ fromJSON(needs.ensure-csrc-cache.outputs.keys)['a2-arm64-ubuntu'] }}

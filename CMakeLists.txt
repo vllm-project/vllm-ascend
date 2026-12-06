@@ -263,6 +263,10 @@ if(EXISTS "${ASCEND_HOME_PATH}/include/hixl/hixl.h")
   endif()
 endif()
 
+if(SOC_VERSION MATCHES "^ascend950")
+  include(${CMAKE_CURRENT_LIST_DIR}/cmake/external_projects/deepselect.cmake)
+endif()
+
 if(SOC_VERSION MATCHES "ascend310p.*|ascend950")
   install(TARGETS vllm_ascend_C DESTINATION ${VLLM_ASCEND_INSTALL_PATH})
 else()

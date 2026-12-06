@@ -238,3 +238,7 @@ csrc/third_party/
 
 # local build cache
 .vllm_ascend/
+
+# Native dependencies staged by CMake.
+/.deps/
+/vllm_ascend/third_party/deep_select/
