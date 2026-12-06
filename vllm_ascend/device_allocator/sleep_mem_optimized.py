@@ -50,6 +50,10 @@ class SleepWakeupManager:
         free_bytes_before_cleanup = torch.npu.mem_get_info()[0]
         if model_runner.use_aclgraph:
             self.acl_graph.sleep()
+        else:
+            target_sampling_runner = getattr(model_runner, "_target_sampling_graph_runner", None)
+            if target_sampling_runner is not None:
+                target_sampling_runner.destroy()
         self.hccl.sleep()
         free_bytes_after_cleanup = torch.npu.mem_get_info()[0]
         free_mem = free_bytes_after_cleanup - free_bytes_before_cleanup
@@ -111,6 +115,9 @@ class AclGraphSleepWakeupManager:
 
     @staticmethod
     def reset_model_runner_graph_manager(model_runner: Any) -> None:
+        target_sampling_runner = getattr(model_runner, "_target_sampling_graph_runner", None)
+        if target_sampling_runner is not None:
+            target_sampling_runner.destroy()
         manager = getattr(model_runner, "cudagraph_manager", None)
         if manager is None:
             return

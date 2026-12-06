@@ -1,0 +1,9 @@
+pr: 24338
+entries:
+  - category: performance
+    text: >-
+      Added opt-in ACLGraph capture for target LM-head projection, categorical
+      sampling, and variable-length speculative verification on Model Runner V2,
+      reducing per-step host dispatch overhead after backbone graph replay. Set
+      `ascend_compilation_config.enable_target_sampling_aclgraph` to `true` in
+      `--additional-config` to enable (default `false`).
