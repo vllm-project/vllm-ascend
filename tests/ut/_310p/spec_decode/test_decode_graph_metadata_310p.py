@@ -22,6 +22,8 @@ def test_decode_capture_retains_only_recorded_metadata():
     manager.max_num_reqs = 2
     manager.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(data_parallel_size=1))
     tensor_refs = []
+    hidden_states = torch.tensor([[10.0], [20.0]])
+    draft_tokens = torch.tensor([42, 43], dtype=torch.int32)
 
     def build_metadata(**kwargs):
         del kwargs
@@ -34,6 +36,16 @@ def test_decode_capture_retains_only_recorded_metadata():
         block_tables=SimpleNamespace(get_dummy_slot_mappings=lambda count: torch.zeros(count)),
         kv_cache_config=object(),
         current_draft_step=torch.zeros(1, dtype=torch.int32),
+        draft_tokens=torch.full((2, 3), -1, dtype=torch.int32),
+        hidden_states=torch.empty_like(hidden_states),
+        sample_src_positions=torch.arange(2),
+        idx_mapping=torch.arange(2),
+        temperature=torch.zeros(2),
+        seeds=torch.zeros(2, dtype=torch.long),
+        draft_logits=None,
+        sample_draft=MagicMock(return_value=draft_tokens),
+        _prepare_eplb_forward=MagicMock(),
+        _run_model=MagicMock(return_value=(hidden_states, hidden_states)),
         _build_draft_attn_metadata=build_metadata,
     )
     desc = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=2, num_reqs=2)
@@ -43,7 +55,7 @@ def test_decode_capture_retains_only_recorded_metadata():
         del self, kwargs
         create_forward_fn(warmup_desc, True)
         assert not manager._decode_capture_attn_metadata
-        create_forward_fn(desc, False)
+        create_forward_fn(desc, False)(CUDAGraphMode.FULL)
 
     with (
         patch.object(aclgraph_module, "communicator_switch", return_value=nullcontext()),
@@ -66,6 +78,9 @@ def test_decode_capture_retains_only_recorded_metadata():
     assert set(manager._decode_capture_attn_metadata) == {desc}
     assert tensor_refs[0]() is None
     assert tensor_refs[1]() is manager._decode_capture_attn_metadata[desc]["layer"].seq_lens
+    torch.testing.assert_close(manager._decode_step_draft_tokens, draft_tokens)
+    torch.testing.assert_close(manager._decode_step_hidden_states, hidden_states)
+    assert manager.speculator.draft_tokens.eq(-1).all()
 
 
 @pytest.mark.parametrize("shared_block_table", [False, True])
@@ -93,17 +108,22 @@ def test_decode_replay_updates_captured_tensors_before_launch(shared_block_table
     )
     seq_ptr = captured.seq_lens.data_ptr()
     block_ptr = captured.block_tables.data_ptr()
-    result = torch.tensor([42])
+    manager._decode_step_draft_tokens = torch.empty(2, dtype=torch.int32)
+    manager._decode_step_hidden_states = torch.empty(2, 1)
 
     def replay(self, batch_desc):
-        del self
         assert batch_desc == desc
         torch.testing.assert_close(captured.seq_lens, runtime.seq_lens)
         torch.testing.assert_close(captured.block_tables, runtime.block_tables)
-        return result
+        self._decode_step_draft_tokens.fill_(42)
+        self._decode_step_hidden_states.fill_(7)
 
     with patch.object(CudaGraphManager, "run_fullgraph", replay):
-        assert manager.run_fullgraph(desc) is result
+        tokens, hidden = manager.run_fullgraph(desc)
+    assert tokens is manager._decode_step_draft_tokens
+    assert hidden is manager._decode_step_hidden_states
+    assert tokens.eq(42).all()
+    assert hidden.eq(7).all()
     assert captured.seq_lens.data_ptr() == seq_ptr
     assert captured.block_tables.data_ptr() == block_ptr
     assert model_state.attn_metadata is pending
