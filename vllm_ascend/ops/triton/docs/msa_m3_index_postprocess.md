@@ -23,12 +23,15 @@
 
 ## Indexer decode context parallelism
 
-With Indexer DCP enabled, the scheduler gives Index K a separate group and local block table.
-For interleave size `I` and token position `t`, the owner is `(t // I) % TP`.
-The standard group slot mapping supplies local write slots and `-1` for padding and nonowners.
+Main KV and Index K share the scheduler's logical block table. Each block covers
+`128 × TP` tokens and maps to TP main KV pages and one local Index K page per rank.
+Every rank loads the full Index Q projection weights. With interleave `I = 128`,
+the Index K cache page containing position `t` belongs to rank `(t // I) % TP`.
+The slot remapping kernel emits the local write slot on the owner and `-1` for
+padding or a nonowner.
 
 `build_local_index_pages(table, seq_lens, pages, logical, lengths, shards, rank, stripe)`
-reads the group's physical page IDs unchanged. Each local column `c` corresponds to global
+reads the shared logical block IDs directly as local Index K page IDs. Each local column `c` corresponds to global
 sparse page `((c // stripe) * shards + rank) * stripe + c % stripe`, where `stripe = I // 128`.
 It compacts complete nonnegative history pages in order into preallocated scoring buffers,
 with padding values zero for physical pages and `-1` for logical IDs.
@@ -71,8 +74,7 @@ The single-device
 `test_sharded_index_selection_matches_global_order` simulates two or four independent
 TP page allocations and checks exact IDs against a global CPU sort, including
 skewed page ownership, negative scores, score ties, empty shards, graph padding
-and speculative queries crossing pages. The dense-history scorer test also
-checks that the QKV callback executes before the candidate AllGather.
+and speculative queries crossing pages.
 
 ## Parameters
 

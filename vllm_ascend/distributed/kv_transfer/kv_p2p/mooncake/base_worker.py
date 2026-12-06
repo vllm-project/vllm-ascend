@@ -363,11 +363,12 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
         pcp_group = get_pcp_group()
         self.pcp_rank = pcp_group.rank_in_group
         self.pcp_size = pcp_group.world_size
-        self.dcp_size = get_decode_context_model_parallel_world_size()
-        self.dcp_rank = get_decode_context_model_parallel_rank() if self.dcp_size > 1 else 0
         indexer_cp = get_minimax_indexer_cp_size(vllm_config)
         if indexer_cp > 1:
             self.dcp_size, self.dcp_rank = indexer_cp, self.tp_rank
+        else:
+            self.dcp_size = get_decode_context_model_parallel_world_size()
+            self.dcp_rank = get_decode_context_model_parallel_rank() if self.dcp_size > 1 else 0
 
         self.max_device_id = self.tp_size * self.dp_size * self.pcp_size * self.pp_size
         self.side_channel_host = get_ip()

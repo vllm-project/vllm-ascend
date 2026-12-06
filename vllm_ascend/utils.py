@@ -150,10 +150,13 @@ def is_minimax_m31_flash(model_config: Any) -> bool:
         return False
     text = model_config.hf_text_config
     sparse = getattr(text, "sparse_attention_config", None) or {}
-    freq = sparse.get("sparse_attention_freq")
-    if freq is None:
+    # Match _sparse_attention_layer_ids: layer_types is consulted only without a sparse config.
+    if sparse:
+        freq = sparse.get("sparse_attention_freq")
+        index_heads = sparse.get("sparse_num_index_heads")
+    else:
         freq = [kind == "minimax_m3_sparse" for kind in (getattr(text, "layer_types", None) or ())]
-    index_heads = sparse.get("sparse_num_index_heads", getattr(text, "index_n_heads", None))
+        index_heads = getattr(text, "index_n_heads", None)
     return index_heads == 4 and bool(freq) and len(freq) == text.num_hidden_layers and all(freq)
 
 

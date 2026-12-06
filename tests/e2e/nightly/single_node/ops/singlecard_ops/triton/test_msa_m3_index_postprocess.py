@@ -349,11 +349,8 @@ def test_sharded_native_topk_matches_global_history(monkeypatch, topk, installed
 def test_sharded_index_selection_uses_dense_history_score(monkeypatch):
     # One worker isolates the toolchain's real raw MsaIndexScore/Triton scorer;
     # the four-rank candidate exchange is covered above.
-    events = []
-
     def gather(tensor, dim):
         assert dim == 0
-        events.append("gather")
         return tensor
 
     monkeypatch.setattr(
@@ -384,9 +381,7 @@ def test_sharded_index_selection_uses_dense_history_score(monkeypatch):
         topk=topk,
         init_blocks=0,
         local_blocks=1,
-        before_gather=lambda: events.append("qkv"),
     )
-    assert events == ["qkv", "gather"]
     indices, counts = indices.cpu(), counts.cpu()
     for head in range(heads):
         for q in range(tokens):

@@ -17,7 +17,7 @@ from vllm_ascend.core.kv_cache_compat import (
 )
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
-from vllm_ascend.models.minimax_m3.msa_m3 import AscendMiniMaxM3IndexerBackend
+from vllm_ascend.models.minimax_m3.msa_m3 import AscendMiniMaxM3IndexerBackend, AscendMiniMaxM3IndexerCache
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import get_kv_cache_coordinator
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2 import attn_utils
@@ -102,7 +102,7 @@ def _config(tp, max_len):
         ),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1, tensor_parallel_size=tp),
         max_in_flight_tokens=512,
-        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=True),
         cache_config=SimpleNamespace(
             cache_dtype="auto",
             prefix_match_unit=None,
@@ -147,6 +147,29 @@ def test_minimax_dcp_physical_page_budget(tp, monkeypatch):
             tensors = (tensors,)
         assert sum(t.untyped_storage().nbytes() for t in tensors) == 5 * layouts[name].page_size_bytes
     assert config.parallel_config.decode_context_parallel_size == 1
+
+
+@pytest.mark.parametrize("tp", [2, 4])
+def test_minimax_hybrid_preserves_draft_window(tp, monkeypatch):
+    config = _config(tp, 131073)
+    config.compilation_config = SimpleNamespace(static_forward_context={})
+    config.speculative_config = SimpleNamespace(method="dspark")
+    monkeypatch.setattr("vllm_ascend.models.minimax_m3.msa_m3.get_current_vllm_config", lambda: config)
+    assert AscendMiniMaxM3IndexerCache(128, "disabled").get_attn_backend() is AscendMiniMaxM3IndexerBackend
+    config.scheduler_config.disable_hybrid_kv_cache_manager = False
+    backend = AscendMiniMaxM3IndexerCache(128, "hybrid").get_attn_backend()
+    layouts = backend.supported_kv_cache_layouts()
+    assert all(layout.is_block_outermost for layout in layouts)
+    config.cache_config.get_resolved_kv_cache_layout = lambda: layouts[0]
+    groups = _minimax_groups(config, tp)
+    (target,) = [g for g in groups if "main" in g.layer_names]
+    (draft,) = [g for g in groups if "draft" in g.layer_names]
+    assert draft is not target and "index" in target.layer_names
+    if not vllm_version_is("0.34.0"):
+        assert issubclass(target.manager_cls, FullAttentionManager)
+        assert issubclass(draft.manager_cls, SlidingWindowManager)
+    draft_spec = get_group_layer_layouts(draft)["draft"]
+    assert draft_spec.sliding_window == 128
 
 
 @pytest.mark.parametrize("tp", [2, 4])

@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from functools import lru_cache
 from importlib import import_module
 from inspect import signature
@@ -639,7 +638,6 @@ def minimax_m3_index_decode_sharded(
     topk: int,
     init_blocks: int,
     local_blocks: int,
-    before_gather: Callable[[], None] | None = None,
     logical_ids_sorted: bool = False,
     local_start_loc: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -708,8 +706,6 @@ def minimax_m3_index_decode_sharded(
             local_blocks,
             logical_ids_sorted=logical_ids_sorted,
         )
-    if before_gather is not None:
-        before_gather()
     group = get_tp_group()
     gathered = group.all_gather(candidates, dim=0)
     return merge_index_candidates(

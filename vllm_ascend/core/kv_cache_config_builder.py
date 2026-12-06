@@ -132,15 +132,14 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         release = vllm_version_is("0.34.0")
         indexer_cp = get_minimax_indexer_cp_size(vllm_config)
         if indexer_cp > 1:
-            # All layers share one full-history allocator. Only Index K stores
-            # fewer tokens behind each ID, as described by its layer spec.
+            # Main KV and Index K share logical block IDs. Index K budgets one
+            # local page per ID. Native grouping still controls the draft window.
             kv_cache_spec = kv_cache_spec.copy()
             block_size = vllm_config.cache_config.block_size * indexer_cp
             for name, layer in kv_cache_spec.items():
                 spec = layer if release else layer.spec
                 spec = replace(spec, block_size=block_size, dcp_sharded=False)
                 kv_cache_spec[name] = spec if release else replace(layer, spec=spec)
-            unify_hybrid_kv_cache_specs(kv_cache_spec)
         if release:
             groups = self._get_release_groups(vllm_config, kv_cache_spec)
         else:

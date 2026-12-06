@@ -40,6 +40,7 @@ from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheSpec,
 )
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
@@ -75,7 +76,7 @@ from vllm_ascend.ops.triton.msa.msa_m3_index_postprocess import (
     build_local_index_pages,
     remap_index_slots,
 )
-from vllm_ascend.utils import get_minimax_indexer_cp_size, is_minimax_m31_flash, vllm_version_is
+from vllm_ascend.utils import get_minimax_indexer_cp_size, vllm_version_is
 
 if not vllm_version_is("0.34.0"):
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
@@ -309,6 +310,14 @@ class AscendMiniMaxM3IndexerBackend(AttentionBackend):
         return (0, 1, 2)
 
 
+class _HybridCPIndexerBackend(AscendMiniMaxM3IndexerBackend):
+    @classmethod
+    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
+        # Block-outermost packing keeps the small Index K page in the target
+        # table when the native planner also builds a sliding-window draft group.
+        return (KVCacheLayout.BLNHC, KVCacheLayout.BLHNC)
+
+
 class AscendMiniMaxM3IndexerCache(nn.Module, AttentionLayerBase):
     def __init__(
         self,
@@ -325,7 +334,15 @@ class AscendMiniMaxM3IndexerCache(nn.Module, AttentionLayerBase):
         self.kv_cache_dtype = kv_cache_dtype
         self.prefix = prefix
         self.cache_config = cache_config
-        compilation_config = get_current_vllm_config().compilation_config
+        config = get_current_vllm_config()
+        self.backend = AscendMiniMaxM3IndexerBackend
+        if (
+            get_minimax_indexer_cp_size(config) > 1
+            and config.speculative_config is not None
+            and not config.scheduler_config.disable_hybrid_kv_cache_manager
+        ):
+            self.backend = _HybridCPIndexerBackend
+        compilation_config = config.compilation_config
         if prefix in compilation_config.static_forward_context:
             raise ValueError(f"Duplicate layer name: {prefix}")
         compilation_config.static_forward_context[prefix] = self
@@ -351,7 +368,7 @@ class AscendMiniMaxM3IndexerCache(nn.Module, AttentionLayerBase):
     def forward(self) -> None: ...
 
     def get_attn_backend(self) -> type[AttentionBackend]:
-        return AscendMiniMaxM3IndexerBackend
+        return self.backend
 
 
 @dataclass
@@ -667,7 +684,6 @@ class AscendMiniMaxM3IndexerImpl(nn.Module):
     def forward(
         self,
         index_query: torch.Tensor,
-        before_gather=None,
     ) -> tuple[
         torch.Tensor | None,
         torch.Tensor | None,
@@ -703,7 +719,6 @@ class AscendMiniMaxM3IndexerImpl(nn.Module):
                     topk=self.topk_blocks,
                     init_blocks=self.init_blocks,
                     local_blocks=self.local_blocks,
-                    before_gather=before_gather,
                     logical_ids_sorted=True,
                     local_start_loc=d.start_loc,
                 )
@@ -937,7 +952,7 @@ class AscendMiniMaxM3SparseBackend(AttentionBackend):
         if (
             num_kv_heads > 1
             and config is not None
-            and is_minimax_m31_flash(config.model_config)
+            and get_minimax_indexer_cp_size(config) > 1
             and get_kv_connector_cache_layout(config) in ("HND", "LBHNC", "BLHNC")
         ):
             # Each head's page must be contiguous for partial-head transfers.
@@ -1561,8 +1576,8 @@ class AscendMiniMaxM3QKVParallelLinearWithIndexer(QKVParallelLinear):
 class AscendMiniMaxM3IndexerLinear(AscendColumnParallelLinear):
     """Merged [index_q | index_k] projection for M3 sparse layers.
 
-    index_q follows KV-head tensor parallel sharding. index_k is always
-    replicated, so every TP rank loads the first index_k shard.
+    With Indexer CP each rank loads all Index Q weights to score its own historical
+    Index K pages. The Index K projection weights are replicated in both modes.
     """
 
     def __init__(
@@ -1723,10 +1738,9 @@ def _sparse_proj_quant_type(
 def _use_fused_qkv_indexer(
     quant_config: QuantizationConfig | None,
     prefix: str,
-    replicate_index_query: bool = False,
 ) -> bool:
     if quant_config is None:
-        return not replicate_index_query
+        return True
 
     qkv_types = [
         _sparse_proj_quant_type(quant_config, prefix, proj_name) for proj_name in ("q_proj", "k_proj", "v_proj")
@@ -1734,9 +1748,6 @@ def _use_fused_qkv_indexer(
     index_q_type = _sparse_proj_quant_type(quant_config, prefix, "index_q_proj")
     index_k_type = _sparse_proj_quant_type(quant_config, prefix, "index_k_proj")
 
-    if replicate_index_query:
-        # ModelSlim W8A8_DYNAMIC uses the same unscaled per-token INT8 input for all five projections.
-        return all(value == "W8A8_DYNAMIC" for value in (*qkv_types, index_q_type, index_k_type))
     if any(value is None for value in (*qkv_types, index_q_type, index_k_type)):
         return True
     if len(set(qkv_types)) != 1:
@@ -1817,27 +1828,6 @@ def minimax_m3_fused_sparse_forward_fake(
     index_qk: torch.Tensor | None = None,
 ) -> None:
     return
-
-
-def minimax_m3_indexer_dcp_forward(
-    hidden_states: torch.Tensor,
-    positions: torch.Tensor,
-    index_qk: torch.Tensor,
-    attn_output: torch.Tensor,
-    layer_name: str,
-) -> None:
-    context = get_forward_context()
-    layer = context.no_compile_layers[layer_name]
-    layer._run_indexer_dcp_forward(hidden_states, positions, index_qk, attn_output, context.attn_metadata)
-
-
-direct_register_custom_op(
-    op_name="minimax_m3_indexer_dcp_forward",
-    op_func=minimax_m3_indexer_dcp_forward,
-    mutates_args=["attn_output"],
-    fake_impl=lambda hidden_states, positions, index_qk, attn_output, layer_name: None,
-    dispatch_key="PrivateUse1",
-)
 
 
 direct_register_custom_op(

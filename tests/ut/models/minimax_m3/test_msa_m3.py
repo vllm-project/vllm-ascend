@@ -1092,7 +1092,7 @@ def test_register_m3_sparse_packed_modules_adds_split_indexer_mapping() -> None:
 
 
 def test_sparse_prepare_bypasses_fused_qkv_norm_rope_on_a5() -> None:
-    source = inspect.getsource(MiniMaxM3SparseAttention._prepare_main_qkv)
+    source = inspect.getsource(MiniMaxM3SparseAttention._sparse_prepare)
 
     assert "qkv_rmsnorm_rope" in source
     assert "get_ascend_device_type() == AscendDeviceType.A5" in source
@@ -1514,8 +1514,18 @@ def test_scatter_index_cache_keeps_legacy_op_off_a5(_mock_device_type: MagicMock
 @patch("vllm_ascend.models.minimax_m3.minimax_m3.QKVParallelLinear")
 @patch("vllm_ascend.models.minimax_m3.minimax_m3.AscendMiniMaxM3QKVParallelLinearWithIndexer")
 @patch("vllm_ascend.models.minimax_m3.minimax_m3.get_tensor_model_parallel_world_size", return_value=1)
-@pytest.mark.parametrize("dcp_lora", [False, True])
-def test_sparse_attention_keeps_split_projections_for_mixed_quant_or_dcp_lora(
+@pytest.mark.parametrize(
+    ("lora", "targets", "mixed", "fused"),
+    [
+        (False, None, True, False),
+        (False, None, False, True),
+        (True, None, False, False),
+        (True, ["q_proj"], False, False),
+        (True, ["o_proj"], False, True),
+        (True, ["o_proj"], True, False),
+    ],
+)
+def test_indexer_cp_uses_native_projection_entry(
     _mock_tp_size: MagicMock,
     mock_fused_qkv_linear: MagicMock,
     mock_qkv_linear: MagicMock,
@@ -1528,7 +1538,10 @@ def test_sparse_attention_keeps_split_projections_for_mixed_quant_or_dcp_lora(
     mock_indexer_linear: MagicMock,
     mock_indexer: MagicMock,
     _mock_logger_warning: MagicMock,
-    dcp_lora: bool,
+    lora: bool,
+    targets,
+    mixed: bool,
+    fused: bool,
     monkeypatch,
 ) -> None:
     mock_qkv_linear.return_value = SimpleNamespace(name="split_qkv")
@@ -1561,9 +1574,9 @@ def test_sparse_attention_keeps_split_projections_for_mixed_quant_or_dcp_lora(
         },
         packed_modules_mapping={},
     )
-    if dcp_lora:
-        mock_get_vllm_config.return_value.lora_config = SimpleNamespace()
-        monkeypatch.setattr("vllm_ascend.models.minimax_m3.minimax_m3.get_minimax_indexer_cp_size", lambda _: 2)
+    mock_get_vllm_config.return_value.lora_config = SimpleNamespace(target_modules=targets) if lora else None
+    monkeypatch.setattr("vllm_ascend.models.minimax_m3.minimax_m3.get_minimax_indexer_cp_size", lambda _: 2)
+    if not mixed:
         quant_config.quant_description = dict.fromkeys(quant_config.quant_description, "W8A8_DYNAMIC")
 
     layer = MiniMaxM3SparseAttention(
@@ -1583,6 +1596,11 @@ def test_sparse_attention_keeps_split_projections_for_mixed_quant_or_dcp_lora(
         },
     )
 
+    if fused:
+        assert layer._use_fused_qkv_indexer and layer.indexer_proj is None
+        assert mock_fused_qkv_linear.call_args.kwargs["replicate_index_query"]
+        return
+    assert mock_indexer_linear.call_args.kwargs["replicate_index_query"]
     assert layer._use_fused_qkv_indexer is False
     assert layer.qkv_proj.name == "split_qkv"
     assert layer.indexer_proj is split_indexer_proj
@@ -1627,6 +1645,9 @@ def test_flash_index_shards_follow_attention_config(tp, dcp, flag, expected):
         ),
     )
     assert msa_m3_module.get_minimax_indexer_cp_size(config) == expected
+    text.sparse_attention_config = {"sparse_num_index_heads": 4}
+    assert msa_m3_module.get_minimax_indexer_cp_size(config) == 1
+    text.sparse_attention_config = {}
     text.layer_types[0] = "full_attention"
     assert msa_m3_module.get_minimax_indexer_cp_size(config) == 1
 
@@ -1680,13 +1701,12 @@ def test_packed_indexer_dcp_loads_sharded_main_and_replicated_index_weights(monk
     assert torch.equal(param, expected)
 
 
-@pytest.mark.parametrize("other", ["W8A8_DYNAMIC", "W4A8_DYNAMIC", "W8A8", None])
-def test_packed_indexer_dcp_requires_explicit_matching_dynamic_w8(other):
-    prefix = "model.layers.0.self_attn"
-    desc = {f"{prefix}.{n}_proj.weight": "W8A8_DYNAMIC" for n in ("q", "k", "v", "index_q", "index_k")}
-    desc[f"{prefix}.index_k_proj.weight"] = other
-    assert _use_fused_qkv_indexer(SimpleNamespace(quant_description=desc), prefix, True) == (other == "W8A8_DYNAMIC")
-    assert not _use_fused_qkv_indexer(None, prefix, True)
+@pytest.mark.parametrize(("cp", "heads", "axes"), [(1, 2, (128, 2)), (2, 2, (2, 128)), (4, 1, (128, 1))])
+def test_mooncake_main_cache_layout_follows_indexer_cp(monkeypatch, cp, heads, axes):
+    monkeypatch.setattr(msa_m3_module, "get_current_vllm_config_or_none", lambda: object())
+    monkeypatch.setattr(msa_m3_module, "get_minimax_indexer_cp_size", lambda _: cp)
+    monkeypatch.setattr(msa_m3_module, "get_kv_connector_cache_layout", lambda _: "HND")
+    assert msa_m3_module.AscendMiniMaxM3SparseBackend.get_kv_cache_shape(7, 128, heads, 128) == (2, 7, *axes, 128)
 
 
 @pytest.mark.parametrize("shards", [2, 4])

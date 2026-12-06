@@ -408,9 +408,10 @@ class MooncakeBaseConnectorScheduler:
         self.pp_size = vllm_config.parallel_config.pipeline_parallel_size
         self.tp_size = vllm_config.parallel_config.tensor_parallel_size
         self.pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
-        self.dcp_size = max(
-            vllm_config.parallel_config.decode_context_parallel_size, get_minimax_indexer_cp_size(vllm_config)
-        )
+        # Ordinary DCP and Indexer CP are mutually exclusive. This width is used
+        # for layers whose transfer metadata marks them as sequence-sharded.
+        indexer_cp = get_minimax_indexer_cp_size(vllm_config)
+        self.dcp_size = indexer_cp if indexer_cp > 1 else vllm_config.parallel_config.decode_context_parallel_size
         self.max_device_id = (
             self.tp_size
             * vllm_config.parallel_config.data_parallel_size
