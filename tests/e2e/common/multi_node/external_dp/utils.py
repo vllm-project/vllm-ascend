@@ -1,3 +1,4 @@
+import contextlib
 import json
 import logging
 import os
@@ -5,11 +6,12 @@ import shlex
 import signal
 import subprocess
 import tarfile
+import threading
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import IO, TYPE_CHECKING, Any
 
 from tests.e2e.common.multi_node.benchmark_results import (
     build_task_entry,
@@ -31,6 +33,7 @@ if TYPE_CHECKING:
     from tests.e2e.common.multi_node.external_dp.runtime import ServerCommand
 
 SENSITIVE_ENV_TOKENS = ("TOKEN", "SECRET", "PASSWORD", "ACCESS_KEY")
+LOG_TAIL_BYTES = 64 * 1024
 
 
 def format_server_cmd(cmd: list[str], env: dict[str, str] | None = None) -> str:
@@ -41,22 +44,88 @@ def format_server_cmd(cmd: list[str], env: dict[str, str] | None = None) -> str:
     return " ".join([*env_parts, shlex.join(cmd)])
 
 
-def start_logged_process(cmd: list[str], env: dict[str, str], log_file: Path) -> subprocess.Popen:
+# One shared append handle per log file so every process on a node can write to
+# the same node log without interleaving partial lines.
+_LOG_SINKS: dict[Path, tuple[IO[str], threading.Lock]] = {}
+_LOG_SINKS_LOCK = threading.Lock()
+
+
+def _log_sink(log_file: Path) -> tuple[IO[str], threading.Lock]:
+    with _LOG_SINKS_LOCK:
+        sink = _LOG_SINKS.get(log_file)
+        if sink is None:
+            log_file.parent.mkdir(parents=True, exist_ok=True)
+            handle = log_file.open("a", encoding="utf-8", errors="replace", buffering=1)
+            sink = (handle, threading.Lock())
+            _LOG_SINKS[log_file] = sink
+        return sink
+
+
+def _pump_output(pipe: IO[str], log_file: Path, prefix: str) -> None:
+    """Copy a process pipe into the shared log, one complete line at a time."""
+    handle, lock = _log_sink(log_file)
+    with pipe:
+        for line in iter(pipe.readline, ""):
+            if not line:
+                break
+            if prefix:
+                line = f"{prefix} {line}"
+            with lock:
+                handle.write(line)
+                handle.flush()
+
+
+def start_logged_process(
+    cmd: list[str],
+    env: dict[str, str],
+    log_file: Path,
+    log_prefix: str = "",
+) -> subprocess.Popen:
+    """Start ``cmd`` with its output appended to ``log_file``.
+
+    Without a prefix the child writes to the file directly, which is the
+    historical behaviour. With a prefix the parent pumps the child's output and
+    tags every line, so several ranks can share one per-node log while keeping
+    the origin of each line.
+    """
     log_file.parent.mkdir(parents=True, exist_ok=True)
     merged_env = {**os.environ, **env}
-    with log_file.open("ab") as f:
-        f.write(f"Starting command: {format_server_cmd(cmd, env)}\n".encode())
-        f.flush()
-        return subprocess.Popen(
-            cmd,
-            stdout=f,
-            stderr=subprocess.STDOUT,
-            env=merged_env,
-            start_new_session=True,
-        )
+    header = f"{log_prefix + ' ' if log_prefix else ''}Starting command: {format_server_cmd(cmd, env)}\n"
+    if not log_prefix:
+        with log_file.open("ab") as f:
+            f.write(header.encode())
+            f.flush()
+            return subprocess.Popen(
+                cmd,
+                stdout=f,
+                stderr=subprocess.STDOUT,
+                env=merged_env,
+                start_new_session=True,
+            )
+
+    handle, lock = _log_sink(log_file)
+    with lock:
+        handle.write(header)
+        handle.flush()
+    process = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        env=merged_env,
+        start_new_session=True,
+        text=True,
+        bufsize=1,
+    )
+    threading.Thread(
+        target=_pump_output,
+        args=(process.stdout, log_file, log_prefix),
+        daemon=True,
+    ).start()
+    return process
 
 
 def terminate_process_tree(pid: int, timeout: int = 30) -> None:
+    """Terminate a rank and its whole process group."""
     try:
         import psutil
     except ModuleNotFoundError:
@@ -80,17 +149,28 @@ def terminate_process_tree(pid: int, timeout: int = 30) -> None:
     try:
         parent = psutil.Process(pid)
     except psutil.NoSuchProcess:
-        return
+        parent = None
 
-    children = parent.children(recursive=True)
-    for process in children:
-        process.terminate()
-    parent.terminate()
+    targets = list(parent.children(recursive=True)) if parent is not None else []
+    if parent is not None:
+        targets.append(parent)
+    for process in targets:
+        with contextlib.suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+            process.terminate()
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(pid, signal.SIGTERM)
 
-    gone, alive = psutil.wait_procs([parent, *children], timeout=timeout)
-    del gone
-    for process in alive:
-        process.kill()
+    if targets:
+        _, alive = psutil.wait_procs(targets, timeout=timeout)
+        for process in alive:
+            with contextlib.suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+                process.kill()
+    else:
+        time.sleep(min(timeout, 1))
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(pid, signal.SIGKILL)
+    if targets:
+        psutil.wait_procs(targets, timeout=5)
 
 
 def is_http_ready(url: str, timeout: float = 5.0) -> bool:
@@ -130,6 +210,25 @@ def collect_logs(src_dir: Path, output_tar: Path) -> None:
     output_tar.parent.mkdir(parents=True, exist_ok=True)
     with tarfile.open(output_tar, "w:gz") as tar:
         tar.add(src_dir, arcname=src_dir.name)
+
+
+def read_log_tail(log_file: Path, max_lines: int) -> str:
+    """Return the last ``max_lines`` lines of a live log, capped at 64 KiB.
+
+    Raises ``OSError`` when the log cannot be read so callers can decide how to
+    surface the failure.
+    """
+    if max_lines <= 0:
+        return ""
+    with log_file.open("rb") as handle:
+        handle.seek(0, os.SEEK_END)
+        size = handle.tell()
+        handle.seek(max(size - LOG_TAIL_BYTES, 0))
+        content = handle.read().decode("utf-8", errors="replace")
+    lines = content.splitlines()[-max_lines:]
+    if size > LOG_TAIL_BYTES:
+        lines.insert(0, "...")
+    return "\n".join(lines)
 
 
 def _common_command_envs(commands: list["ServerCommand"]) -> dict[str, str]:
