@@ -112,8 +112,8 @@ addressing is A5-only. HCA, independent original-KV sparse templates, other
 layouts and FP16 are excluded on both architectures. Host validation rejects
 pruned contracts before kernel lookup. The full compilation matrix is in
 `csrc/attention/sparse_flash_mla/docs/ratio2_a2a3.md`.
-HcPre already isolates A2/A3 key 0 from A5 keys 1000/1001; both A5 paths can
-be selected by runtime token counts, so neither is removed.
+Hyper-connection pre/post operators are supplied by CANN `cann_ops_transformer`
+(`mhc_pre_sinkhorn` and `mhc_post`) rather than compiled as vLLM Ascend custom kernels.
 
 The fused Compressor serves DeepSeek V4; V4.1 currently uses small operators
 for compression. Compressor already selects four keys per architecture:

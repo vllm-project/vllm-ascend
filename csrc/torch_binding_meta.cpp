@@ -1038,84 +1038,6 @@ at::Tensor npu_quant_lightning_indexer_v2_metadata_meta(
     return output;
 }
 
-at::Tensor construct_hc_post_output_tensor(const at::Tensor& residual)
-{
-    c10::SymIntArrayRef output_size = residual.sym_sizes();
-    at::Tensor out = at::empty_symint(output_size, residual.options().dtype(residual.dtype()));
-    return out;
-}
-
-at::Tensor npu_hc_post_meta(
-    const at::Tensor& x,
-    const at::Tensor& residual,
-    const at::Tensor& post,
-    const at::Tensor& comb)
-{
-    at::Tensor outputs = construct_hc_post_output_tensor(residual);
-    return outputs;
-}
-
-std::tuple<at::Tensor, at::Tensor, at::Tensor> construct_hc_pre_output_tensor(const at::Tensor& x, int64_t hc_mult)
-{
-    auto xDims = x.dim();
-    at::SmallVector<c10::SymInt, 8> y_size;
-    at::SmallVector<c10::SymInt, 8> post_size;
-    at::SmallVector<c10::SymInt, 8> comb_frag_size;
-    if (xDims == 4) {
-        auto batch = x.sym_size(0);
-        auto size = x.sym_size(1);
-        auto d = x.sym_size(3);
-        y_size = {batch, size, d};
-        post_size = {batch, size, hc_mult};
-        comb_frag_size = {batch, size, hc_mult, hc_mult};
-    } else if (xDims == 3){
-        auto bs = x.sym_size(0);
-        auto d = x.sym_size(2);
-        y_size = {bs, d};
-        post_size = {bs, hc_mult};
-        comb_frag_size = {bs, hc_mult, hc_mult};
-    }
-
-    at::Tensor y = at::empty_symint(c10::SymIntArrayRef(y_size), x.options().dtype(at::kBFloat16));
-    at::Tensor post = at::empty_symint(c10::SymIntArrayRef(post_size), x.options().dtype(at::kFloat));
-    at::Tensor comb_frag = at::empty_symint(c10::SymIntArrayRef(comb_frag_size), x.options().dtype(at::kFloat));
-
-    return std::tuple<at::Tensor, at::Tensor, at::Tensor>(y, post, comb_frag);
-}
-
-at::Tensor construct_hc_pre_pre_output_tensor(const at::Tensor& x, int64_t hc_mult)
-{
-    at::SmallVector<c10::SymInt, 8> pre_size;
-    if (x.dim() == 4) {
-        pre_size = {x.sym_size(0), x.sym_size(1), hc_mult};
-    } else if (x.dim() == 3) {
-        pre_size = {x.sym_size(0), hc_mult};
-    }
-    return at::empty_symint(c10::SymIntArrayRef(pre_size), x.options().dtype(at::kFloat));
-}
-
-std::tuple<at::Tensor, at::Tensor, at::Tensor> npu_hc_pre_meta(
-    const at::Tensor& x, const at::Tensor& hc_fn, const at::Tensor& hc_scale, const at::Tensor& hc_base,
-    int64_t hc_mult, int64_t hc_sinkhorn_iters, double norm_eps, double hc_eps)
-{
-    auto output_tensors = construct_hc_pre_output_tensor(x, hc_mult);
-    return {std::get<0>(output_tensors), std::get<1>(output_tensors), std::get<2>(output_tensors)};
-}
-
-std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> npu_hc_pre_v3_meta(
-    const at::Tensor& x, const at::Tensor& hc_fn, const at::Tensor& hc_scale, const at::Tensor& hc_base,
-    const c10::optional<at::Tensor>& pre_mix, int64_t hc_mult, int64_t hc_sinkhorn_iters, double norm_eps,
-    double hc_eps)
-{
-    auto output_tensors = construct_hc_pre_output_tensor(x, hc_mult);
-    at::Tensor y = std::get<0>(output_tensors);
-    at::Tensor post = std::get<1>(output_tensors);
-    at::Tensor comb_frag = std::get<2>(output_tensors);
-    at::Tensor pre = construct_hc_pre_pre_output_tensor(x, hc_mult);
-
-    return std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>(y, post, comb_frag, pre);
-}
-
 void inplace_partial_rotary_mul_meta(
     at::Tensor &x,
     const at::Tensor &r1,
@@ -1861,9 +1783,6 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
              &vllm_ascend::meta::npu_quant_sparse_lightning_indexer_metadata_meta);
     ops.impl("npu_sparse_attn_sharedkv", &vllm_ascend::meta::npu_sparse_attn_sharedkv_meta);
     ops.impl("npu_sparse_attn_sharedkv_metadata", &vllm_ascend::meta::npu_sparse_attn_sharedkv_metadata_meta);
-    ops.impl("npu_hc_post", &vllm_ascend::meta::npu_hc_post_meta);
-    ops.impl("npu_hc_pre_v2", &vllm_ascend::meta::npu_hc_pre_meta);
-    ops.impl("npu_hc_pre_v3", &vllm_ascend::meta::npu_hc_pre_v3_meta);
     ops.impl("inplace_partial_rotary_mul", &vllm_ascend::meta::inplace_partial_rotary_mul_meta);
     ops.impl("npu_rms_norm_dynamic_quant", &vllm_ascend::meta::npu_rms_norm_dynamic_quant_meta);
     ops.impl("kv_compress_epilog_v2", &vllm_ascend::meta::kv_compress_epilog_v2_meta);
