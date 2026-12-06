@@ -166,6 +166,7 @@ def make_worker(
     importlib.import_module.return_value = MagicMock()
 
     config = MagicMock()
+    config.num_hash_lookahead_tokens = 0
     config.model_config.model = "org/llama-7b"
     config.model_config.max_model_len = 1024
     config.model_config.use_mla = use_mla
@@ -250,6 +251,7 @@ def test_cache_coordinator_uses_kv_cache_config_retention_interval(retention_int
     worker.use_layerwise = False
     worker.enable_partial_hash_hits = partial_hits
     worker.use_eagle = True
+    worker.num_hash_lookahead_tokens = 0
     worker.cache_transfer_granularity = 16
     worker.hash_block_size = 16
     worker.grouped_block_size = [16]

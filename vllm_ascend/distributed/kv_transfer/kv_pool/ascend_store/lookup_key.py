@@ -79,6 +79,8 @@ class LookupKeyClient:
         block_hashes: list[BlockHash],
         kv_cache_group_ids: list[int] | None = None,
         hbm_hit_tokens: int = 0,
+        *,
+        hash_lookahead: int = 0,
     ) -> StoreLookupResult:
         """Return the recoverable prefix length and per-group tail-key boundaries."""
         if self._closed:
@@ -95,6 +97,10 @@ class LookupKeyClient:
             hbm_hit_tokens.to_bytes(_LOOKUP_INT_BYTES_LEN, byteorder="big"),
             *hash_frames,
         ]
+        if hash_lookahead:
+            # The string array occupies one Msgpack frame. Older servers
+            # decode that array and ignore this optional trailing frame.
+            all_frames.extend(self.encoder.encode({"hash_lookahead": hash_lookahead}))
         try:
             self.socket.send_multipart(all_frames, copy=False)
             resp = self.socket.recv_multipart()
@@ -104,7 +110,7 @@ class LookupKeyClient:
             return StoreLookupResult(0)
 
         hit_length, boundaries = self.decoder.decode(resp)
-        return StoreLookupResult(hit_length, boundaries)
+        return StoreLookupResult(hit_length, boundaries, hash_lookahead)
 
     def reset(self) -> bool:
         """Ask rank 0 to drain queued puts, then ``remove_all(force=True)``."""
@@ -172,13 +178,19 @@ class LookupKeyServer:
                             token_len = int.from_bytes(all_frames[1], byteorder="big")
                             kv_group_ids = self.decoder.decode([all_frames[2]])
                             hbm_hit_tokens = int.from_bytes(all_frames[3], byteorder="big")
-                            hashes_str = self.decoder.decode(all_frames[4:])
+                            hashes_str = self.decoder.decode(all_frames[4:5])
+                            options = {}
+                            if len(all_frames) > 5:
+                                options = self.decoder.decode(all_frames[5:])
+                                if set(options) != {"hash_lookahead"} or type(options["hash_lookahead"]) is not int:
+                                    raise ValueError("Invalid lookup options")
                             result = self.pool_worker.lookup_scheduler(
                                 token_len,
                                 hashes_str,
                                 kv_group_ids,
                                 use_layerwise=False,
                                 hbm_hit_tokens=hbm_hit_tokens,
+                                **options,
                             )
                             logger.debug(
                                 "KV pool lookup response token_len=%d groups=%s hit_tokens=%d",
