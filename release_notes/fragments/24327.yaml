@@ -1,0 +1,5 @@
+pr: 24327
+entries:
+  - category: config
+    text: Added the `enable_sfa_kv_q_multistream` additional config key (default `false`). When enabled, GLM-5.3-Flash decode runs the SFA KV pre-processing chain on an auxiliary stream so it overlaps the q projection instead of running serially in front of it. Results are unchanged; set the key to `true` under `--additional-config` to opt in.
+    model: glm-5.3-flash

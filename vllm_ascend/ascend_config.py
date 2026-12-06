@@ -579,6 +579,7 @@ class AscendConfig:
             "enable_sparse_sfa_c8": false,
             "enable_sparse_li_c8": false,
             "enable_sparse_li_c4": false,
+            "enable_sfa_kv_q_multistream": false,
             "ascend_compilation_config": {
                 "enable_npugraph_ex": true,
                 "enable_static_kernel": false,
@@ -776,6 +777,15 @@ class AscendConfig:
     enable_sparse_sfa_c8: bool = False
     enable_sparse_li_c8: bool = False
     enable_sparse_li_c4: bool = False
+    # Run the native SFA KV chain (rmsnorm + block quant, then pack + scatter,
+    # all Vector work) on an auxiliary stream while the q chain (q_b_proj plus
+    # the absorbed q, all Cube work) runs on the main stream. The two only share
+    # qkv_lora upstream, so the KV chain hides under the Cube pipeline instead
+    # of sitting serialised in front of it. Adds one record/wait event pair per
+    # layer and does not change dtypes, operators, or the KV cache layout.
+    # PCP keeps the single-stream order. Default False keeps the original
+    # single-stream sequence.
+    enable_sfa_kv_q_multistream: bool = False
     pd_tp_ratio: int = 1
     pd_head_ratio: int = 1
     num_head_replica: int = 1
