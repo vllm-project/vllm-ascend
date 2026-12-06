@@ -82,12 +82,11 @@ public:
         int64_t& realS2Idx1);
     __aicore__ inline void GetRealS2IdxOptimized(int64_t topkIdx, int64_t posInBlock, int64_t& realS2Idx0, int64_t&
         realS2Idx1, int64_t topkGmBaseOffset);
-    __aicore__ inline int64_t GetKeyBNBOffsetOptimized(int64_t realS2Idx, int64_t blkTableBase, int64_t s2IdLimit, const
-        RunInfo& kvVecRunInfo);
+    __aicore__ inline int64_t GetKeyBNBOffsetOptimized(int64_t realS2Idx, int64_t keyBase, int64_t s2IdLimit);
     __aicore__ inline void CopyInSingleKvOptimized(int64_t& mte2Size, int64_t mte3Size, int64_t mergeMte3Idx, int64_t
         realS2Idx, int64_t keyBNBOffset, int64_t s2IdLimit, const RunInfo& kvVecRunInfo);
     __aicore__ inline void CopyInKvOptimized(int64_t& mte2Size, int64_t mte3Size, int64_t mergeMte3Idx, int64_t
-        realS2Idx1, int64_t realS2Idx2, int64_t s2IdLimit, int64_t blkTableBase, const RunInfo& kvVecRunInfo);
+        realS2Idx1, int64_t realS2Idx2, int64_t s2IdLimit, int64_t keyBase, const RunInfo& kvVecRunInfo);
     __aicore__ inline bool PrepareAddressBatch( int64_t topkBase, int32_t count, int64_t s2IdLimit, const RunInfo& info,
         bool wholeQuery = false);
     __aicore__ inline bool PrepareQueryAddressCache( int64_t topkBase, int64_t s2IdLimit, const RunInfo& info);
@@ -1175,8 +1174,8 @@ __aicore__ inline void QSFAVectorService<QSFAT>::GetRealS2IdxOptimized(int64_t t
 }
 
 template <typename QSFAT>
-__aicore__ inline int64_t QSFAVectorService<QSFAT>::GetKeyBNBOffsetOptimized(int64_t realS2Idx, int64_t blkTableBase,
-    int64_t s2IdLimit, const RunInfo& kvVecRunInfo)
+__aicore__ inline int64_t QSFAVectorService<QSFAT>::GetKeyBNBOffsetOptimized(int64_t realS2Idx, int64_t keyBase,
+    int64_t s2IdLimit)
 {
     if (realS2Idx < 0 || realS2Idx >= s2IdLimit) {
         return -1;
@@ -1194,12 +1193,10 @@ __aicore__ inline int64_t QSFAVectorService<QSFAT>::GetKeyBNBOffsetOptimized(int
         }
         // kvHeadNum 编译期为 1，页内偏移不再乘 head
         realKeyBNBOffset =
-            blkTableGm_.GetValue(blkTableBase + blkTableIdx) * static_cast<int64_t>(constInfo.kvCacheBlockSize) +
+            blkTableGm_.GetValue(keyBase + blkTableIdx) * static_cast<int64_t>(constInfo.kvCacheBlockSize) +
             blkTableOffset;
     } else {
-        realKeyBNBOffset =
-            (kvVecRunInfo.tensorBOffset + realS2Idx * constInfo.kvHeadNum * constInfo.combineHeadDim) /
-            constInfo.combineHeadDim;
+        realKeyBNBOffset = keyBase + realS2Idx * constInfo.kvHeadNum;
     }
     return realKeyBNBOffset;
 }
@@ -1235,11 +1232,11 @@ __aicore__ inline void QSFAVectorService<QSFAT>::CopyInSingleKvOptimized(int64_t
 
 template <typename QSFAT>
 __aicore__ inline void QSFAVectorService<QSFAT>::CopyInKvOptimized(int64_t& mte2Size, int64_t mte3Size, int64_t
-    mergeMte3Idx, int64_t realS2Idx1, int64_t realS2Idx2, int64_t s2IdLimit, int64_t blkTableBase, const RunInfo&
+    mergeMte3Idx, int64_t realS2Idx1, int64_t realS2Idx2, int64_t s2IdLimit, int64_t keyBase, const RunInfo&
     kvVecRunInfo)
 {
-    int64_t keyBNBOffset1 = GetKeyBNBOffsetOptimized(realS2Idx1, blkTableBase, s2IdLimit, kvVecRunInfo);
-    int64_t keyBNBOffset2 = GetKeyBNBOffsetOptimized(realS2Idx2, blkTableBase, s2IdLimit, kvVecRunInfo);
+    int64_t keyBNBOffset1 = GetKeyBNBOffsetOptimized(realS2Idx1, keyBase, s2IdLimit);
+    int64_t keyBNBOffset2 = GetKeyBNBOffsetOptimized(realS2Idx2, keyBase, s2IdLimit);
     if (unlikely(keyBNBOffset1 < 0 && keyBNBOffset2 < 0)) {
         return;
     }
@@ -1770,7 +1767,15 @@ __aicore__ inline void QSFAVectorService<QSFAT>::MergeKvOptimized(const RunInfo&
         s2IdLimit =
             kvVecRunInfo.curActualSeqLenOri - kvVecRunInfo.actS1Size + kvVecRunInfo.gS1Idx / constInfo.gSize + 1;
     }
-    int64_t blkTableBase = kvVecRunInfo.bIdx * constInfo.maxBlockNumPerBatch;
+    int64_t keyBase;
+    if constexpr (PAGE_ATTENTION) {
+        keyBase = kvVecRunInfo.bIdx * constInfo.maxBlockNumPerBatch;
+    } else {
+        // The batch/head offset is constant throughout this S2 segment, and
+        // every sparse index adds a whole KV row before byte conversion.
+        const uint64_t offset = kvVecRunInfo.tensorBOffset;
+        keyBase = offset == 0 ? 0 : static_cast<int64_t>(offset / constInfo.combineHeadDim);
+    }
     int64_t s2Step = sparseBlockSize_ << 1;
     int64_t globalPos = qsfaS2GmStartOffset + kvVecRunInfo.s2Idx * s2BaseSize_;
     int64_t topkIdx = globalPos / sparseBlockSize_;
@@ -1968,7 +1973,7 @@ __aicore__ inline void QSFAVectorService<QSFAT>::MergeKvOptimized(const RunInfo&
                 const int32_t host1 = load1 ? hostPlan.GetValue(planPos + 1 - planUbStart) : HISPARSE_HBM_ENTRY;
                 if (host0 == HISPARSE_HBM_ENTRY && host1 == HISPARSE_HBM_ENTRY) {
                     CopyInKvOptimized(qsfaMte2Size, qsfaMte3Size, qsfaMergeMte3Idx, qsfaS2IdxArray0,
-                                      qsfaS2IdxArray1, s2IdLimit, blkTableBase, kvVecRunInfo);
+                                      qsfaS2IdxArray1, s2IdLimit, keyBase, kvVecRunInfo);
                 } else {
                     for (int64_t i = 0; i < 1 + static_cast<int64_t>(hasSecond); ++i) {
                         const int64_t deviceRow = i == 0 ? qsfaS2IdxArray0 : qsfaS2IdxArray1;
@@ -1985,7 +1990,7 @@ __aicore__ inline void QSFAVectorService<QSFAT>::MergeKvOptimized(const RunInfo&
                 }
             } else {
                 CopyInKvOptimized(qsfaMte2Size, qsfaMte3Size, qsfaMergeMte3Idx, qsfaS2IdxArray0, qsfaS2IdxArray1,
-                                  s2IdLimit, blkTableBase, kvVecRunInfo);
+                                  s2IdLimit, keyBase, kvVecRunInfo);
             }
             if ((qsfaMte2Size - qsfaMte3Size + s2Step > MERGE_COPY_ROWS) || s2GmOffsetArray + s2Step >= qsfaS2GmLimit) {
                 bool packedReady = false;
