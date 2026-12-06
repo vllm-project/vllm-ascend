@@ -46,7 +46,6 @@ from vllm_ascend.core.kv_cache.mamba_prefill_checkpoint_manager import (
     MambaPrefillCheckpointPlan,
     MambaPrefillCheckpointScheduleState,
     checkpoint_pages,
-    mamba_checkpoint_schedule_state,
 )
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import (
     _skips_eagle_block_drop,
@@ -122,11 +121,12 @@ def _schedule_with_checkpoint_pages(self: Scheduler, *args, **kwargs):
     schedule_state = MambaPrefillCheckpointScheduleState()
     # Keep the original list for cleanup if handing off the drained targets fails.
     reservations = schedule_state.reservations
-    ctx_handle = mamba_checkpoint_schedule_state.set(schedule_state)
+    pages = checkpoint_pages(self.kv_cache_manager)
+    previous_state = pages.schedule_state
+    pages.schedule_state = schedule_state
     try:
         output = _original_schedule(self, *args, **kwargs)
         if schedule_state.reservations:
-            pages = checkpoint_pages(self.kv_cache_manager)
             checkpoints, retained = pages.take_mamba_prefill_checkpoints(schedule_state, output.num_scheduled_tokens)
             if retained:
                 # This vLLM release carries Ascend checkpoint metadata as a dynamic attribute.
@@ -135,12 +135,11 @@ def _schedule_with_checkpoint_pages(self: Scheduler, *args, **kwargs):
         return output
     except BaseException:
         if reservations:
-            pages = checkpoint_pages(self.kv_cache_manager)
             for reservation in reservations:
                 pages.discard(reservation)
         raise
     finally:
-        mamba_checkpoint_schedule_state.reset(ctx_handle)
+        pages.schedule_state = previous_state
 
 
 @functools.wraps(_original_update_from_output)
@@ -270,7 +269,8 @@ def _mamba_block_aligned_split(
     for name in drop_attrs:
         setattr(self, name, False)
     try:
-        schedule_state = mamba_checkpoint_schedule_state.get()
+        pages = getattr(self.kv_cache_manager, "_ascend_mamba_prefill_checkpoint_blocks", None)
+        schedule_state = pages.schedule_state if pages is not None else None
         if schedule_state is not None and not num_external_computed_tokens:
             plan = _select_mamba_prefill_checkpoint(
                 self, request, num_new_local_computed_tokens, num_new_local_computed_tokens + num_new_tokens

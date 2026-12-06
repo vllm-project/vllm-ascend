@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 from collections.abc import Collection
-from contextvars import ContextVar
 from dataclasses import dataclass, field
 
 from vllm.v1.core.block_pool import BlockPool
@@ -40,6 +39,7 @@ class MambaPrefillCheckpointBlocks:
 
     def __init__(self, pool: BlockPool):
         self.pool = pool
+        self.schedule_state: MambaPrefillCheckpointScheduleState | None = None
         self._pending: set[_Reservation] = set()
         # EngineCore retains each SchedulerOutput until update_from_output.
         self.step_reservations: dict[int, list[_Reservation]] = {}
@@ -120,8 +120,3 @@ def checkpoint_pages(manager) -> MambaPrefillCheckpointBlocks:
         pages = MambaPrefillCheckpointBlocks(manager.block_pool)
         manager._ascend_mamba_prefill_checkpoint_blocks = pages
     return pages
-
-
-mamba_checkpoint_schedule_state: ContextVar[MambaPrefillCheckpointScheduleState | None] = ContextVar(
-    "ascend_mamba_checkpoint_schedule_state", default=None
-)
