@@ -1,5 +1,6 @@
 import math
 from collections.abc import Callable
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -169,6 +170,79 @@ def _assert_gbsa_close(actual: torch.Tensor, expected: torch.Tensor) -> None:
     assert max_abs_error <= GBSA_BF16_MAX_ABS_ERROR, (
         f"GBSA BF16 max absolute error {max_abs_error:.6f} exceeds {GBSA_BF16_MAX_ABS_ERROR}"
     )
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A3, AscendDeviceType.A5), reason="Requires A3 or A5"
+)
+@torch.inference_mode()
+def test_hisparse_resident_decode_preserves_request_mapping_and_full_topk_tail() -> None:
+    from vllm_ascend.models.qwen4_exp.hisparse import attend_resident_qsa
+
+    torch.manual_seed(20261201)
+    device = torch.device("npu")
+    head_dim = 256
+    query = torch.randn(2, 6, head_dim, dtype=torch.bfloat16, device=device)
+    storage = torch.randn(34, 129, 1, 2 * head_dim, dtype=query.dtype, device=device)
+    resident = storage[:, :128].flatten(2)
+    key, value = storage[:, :128].split(head_dim, dim=-1)
+    table = torch.randperm(34).reshape(2, 17).to(device=device, dtype=torch.int32)
+    state_table = torch.stack((table[1], table[1], table[0]))
+    state_indices = torch.tensor([2, 0], dtype=torch.int32, device=device)
+    lengths = torch.tensor([2051, 2049], dtype=torch.int32, device=device)
+    positions, requests = lengths - 1, torch.arange(2, dtype=torch.int32, device=device)
+    compact = torch.arange(515, dtype=torch.int32, device=device).expand(2, -1).clone()
+    compact[:, 512:] = torch.tensor([[2048, 2049, 2050], [2048, -1, -1]], dtype=torch.int32, device=device)
+    compact[1, 3] = -1
+    expected = qsa_gbsa_attention(
+        query,
+        key.contiguous(),
+        value.contiguous(),
+        compact,
+        table,
+        requests,
+        positions,
+        lengths,
+        torch.empty_like(query),
+    )
+    inputs = SimpleNamespace(token_to_req=requests, logical_positions=positions, seq_lens=lengths)
+    actual = torch.empty_like(query)
+    attend_resident_qsa(query, resident, compact, state_table, state_indices, inputs, 2, 1, actual)
+
+    _assert_gbsa_close(actual, expected)
+
+
+@torch.inference_mode()
+def test_hisparse_resolved_pack_replays_live_physical_rows() -> None:
+    from vllm_ascend.ops.triton.qwen4_exp.hisparse import pack_qsa_gbsa_rows
+
+    # Two heads per token, with a padding row between physical cache pages.
+    heads, dim = 2, 32
+    storage = torch.randn(2, 129, heads, 2 * dim, device="npu", dtype=torch.bfloat16)
+    cache = storage[:, :128].flatten(2)
+    ids = torch.tensor([[129, 0, 130, 1, 2, -1, -1]], device="npu", dtype=torch.int32)
+    groups = torch.ones((heads, 1), device="npu", dtype=torch.int32)
+    lengths = torch.tensor([5], device="npu", dtype=torch.int32)
+
+    def pack():
+        return pack_qsa_gbsa_rows(cache, ids, groups, lengths, None, dim)
+
+    pack()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        keys, values, _, actual_lens, _ = pack()
+    for live_ids in ([1, 130, 129, 0, 2], []):
+        lengths.fill_(len(live_ids))
+        groups.fill_(len(live_ids) // 4)
+        if live_ids:
+            ids[0, : len(live_ids)] = torch.tensor(live_ids, device="npu", dtype=ids.dtype)
+        graph.replay()
+        expected = storage.new_zeros((128, heads, 2 * dim))
+        if live_ids:
+            expected[: len(live_ids)] = storage.flatten(0, 1)[live_ids]
+        torch.testing.assert_close(keys[0], expected[..., :dim], rtol=0, atol=0)
+        torch.testing.assert_close(values[0], expected[..., dim:], rtol=0, atol=0)
+        torch.testing.assert_close(actual_lens, lengths)
 
 
 @pytest.mark.parametrize("execution", ("eager", "compile"))

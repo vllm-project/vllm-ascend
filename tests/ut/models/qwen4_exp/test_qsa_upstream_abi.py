@@ -441,18 +441,23 @@ def test_qwen_model_state_scopes_full_graph_to_parent_build(monkeypatch):
     state = AscendQwen4ExpModelState.__new__(AscendQwen4ExpModelState)
     adapter = Mock()
     state.qsa_prepared_input_adapter = adapter
+    state._use_triton_indexer_metadata = True
     observed = []
 
     def build(*args, **kwargs):
-        observed.append(qsa._qsa_full_graph_replay.get())
+        observed.append((qsa._qsa_full_graph_replay.get(), qsa._use_triton_indexer_metadata.get()))
         return {}
 
     monkeypatch.setattr(AscendMambaHybridModelState, "prepare_attn", build)
     state.prepare_attn(None, CUDAGraphMode.FULL)
-    assert not qsa._qsa_full_graph_replay.get()
+    state.prepare_attn(None, cudagraph_mode=CUDAGraphMode.NONE, for_capture=True)
     state.prepare_attn(None, cudagraph_mode=CUDAGraphMode.NONE)
-    assert observed == [True, False]
-    assert [call.kwargs["full_graph"] for call in adapter.prepare_attention_metadata.call_args_list] == observed
+    assert observed == [(True, False), (False, False), (False, True)]
+    assert not qsa._qsa_full_graph_replay.get()
+    assert not qsa._use_triton_indexer_metadata.get()
+    assert [call.kwargs["full_graph"] for call in adapter.prepare_attention_metadata.call_args_list] == [
+        full_graph for full_graph, _ in observed
+    ]
 
 
 @pytest.mark.parametrize("full_graph", [True, False])
@@ -462,6 +467,7 @@ def test_qsa_decode_maps_only_live_rows(cpu_token_to_req, full_graph, live_reqs)
     expected_rows = 56 if full_graph else live_tokens
     spec = MLAAttentionSpec(block_size=16, num_kv_heads=1, head_size=128, dtype=torch.bfloat16, tokens_per_state=4)
     config = SimpleNamespace(
+        attention_config=SimpleNamespace(hisparse_config=None),
         scheduler_config=SimpleNamespace(max_num_seqs=14, max_num_batched_tokens=56),
         speculative_config=SimpleNamespace(
             num_speculative_tokens=3, parallel_drafting=False, max_num_new_slots_for_drafting=0
@@ -688,6 +694,7 @@ def test_target_topk_sharing_respects_parallel_modes(monkeypatch, enable_dbo, ub
     parallel_config.decode_context_parallel_size = 1
     parallel_config.tensor_parallel_size = 1
     config = SimpleNamespace(
+        attention_config=SimpleNamespace(hisparse_config=None),
         parallel_config=parallel_config,
         model_config=SimpleNamespace(hf_text_config=SimpleNamespace(linear_num_key_heads=4, linear_num_value_heads=4)),
     )
@@ -819,7 +826,8 @@ def test_packed_qsa_dispatch_consumes_prepared_request_metadata(monkeypatch):
         slot_mapping=torch.arange(5),
         is_prefilling=torch.zeros(2, dtype=torch.bool),
     )
-    builder = qsa.AscendQSAMetadataBuilder.__new__(qsa.AscendQSAMetadataBuilder)
+    config = SimpleNamespace(attention_config=SimpleNamespace(hisparse_config=None))
+    builder = qsa.AscendQSAMetadataBuilder(None, ["main"], config, torch.device("cpu"))
     main = builder.build(0, common)
     raw = SimpleNamespace(
         token_to_req=torch.tensor([0, 0, 0, 1, 1]),
