@@ -1,0 +1,9 @@
+pr: 23578
+entries:
+  - category: feature
+    text: >-
+      Enabled decode attention for cached one-token prompt extensions and fresh
+      one-token prompts under DCP on Model Runner V2, using the existing parallel
+      configuration without an additional switch. With SFA PCP O-projection
+      weight sharding, fresh prompts retain full-weight projection and avoid
+      full decode graph replay for those steps.

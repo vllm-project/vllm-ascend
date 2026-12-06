@@ -566,6 +566,8 @@ class AscendSFAMetadata:
     pcp_prolog_global_slots: torch.Tensor | None = None
     # All PCP ranks must join prefill KV gathers even when a rank has only padding.
     pcp_has_global_prefill: bool = False
+    # Projection follows the original prompt phase even when attention uses decode.
+    pcp_has_fresh_one_token_prompt: bool = False
     # The dimension of the attention heads
     head_dim: int | None = None
     attn_mask: torch.Tensor = None
@@ -661,6 +663,9 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
         self.nope_states: dict[int | None, SparseMLAMetadataState] = {}
 
         self.use_pcp = vllm_config.parallel_config.prefill_context_parallel_size > 1
+        # Full decode graphs capture local-weight projection. Fresh prompts retain
+        # the full projection to preserve prefill quantization and reduction.
+        self.requires_eager_fresh_prefill = self.use_pcp and enable_pcp_o_proj_weight_sharding()
         self.is_pcp_decode_sharded = vllm_config.parallel_config.pcp_shard_decode_requests
         self.speculative_config = vllm_config.speculative_config
         self.decode_threshold = 1
@@ -806,6 +811,10 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
             ),
             pcp_has_global_prefill=bool(
                 pcp_context is not None and has_requests_to_run_as_prefill(pcp_context.global_batch)
+            ),
+            pcp_has_fresh_one_token_prompt=bool(
+                pcp_context is not None
+                and (pcp_context.global_batch.is_prefilling_np & (pcp_context.global_batch.prefill_len_np == 1)).any()
             ),
             head_dim=self.model_config.get_head_size(),
             attn_mask=self.attn_mask_builder.get_attention_mask(common_attn_metadata.causal, self.model_config),
@@ -2254,6 +2263,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         # global prefill decision so every PCP rank selects the same mode.
         has_prefill = attn_metadata is not None and (
             attn_metadata.pcp_has_global_prefill
+            or getattr(attn_metadata, "pcp_has_fresh_one_token_prompt", False)
             or attn_metadata.attn_state
             not in {
                 AscendAttentionState.DecodeOnly,

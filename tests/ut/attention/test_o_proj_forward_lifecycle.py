@@ -71,13 +71,14 @@ def sfa_impl(request, monkeypatch):
     return impl
 
 
-def _metadata(attn_state, *, global_prefill=False):
+def _metadata(attn_state, *, global_prefill=False, fresh_prompt=False):
     lengths = torch.tensor([1])
     slots = torch.tensor([0])
     metadata = object.__new__(AscendSFADCPMetadata)
     vars(metadata).update(
         attn_state=attn_state,
         pcp_has_global_prefill=global_prefill,
+        pcp_has_fresh_one_token_prompt=fresh_prompt,
         num_prefills=int(global_prefill),
         num_input_tokens=1,
         cum_query_lens=lengths,
@@ -182,6 +183,43 @@ def test_sfa_pcp_forward_selects_batch_mode_before_attention(
     assert all(not switch_state.handles for _, _, switch_state in projection._weight_switch_states or ())
     assert sfa_impl.o_proj.weight.data_ptr() == local_address
     assert sfa_impl.waits.call_count == int(expected_mode is OProjectionMode.FULL_WEIGHT)
+
+
+@pytest.mark.parametrize("decode_sharded", [False, True])
+@pytest.mark.parametrize("state", [AscendAttentionState.DecodeOnly, AscendAttentionState.SpecDecoding])
+def test_fresh_prompt_uses_full_projection_then_restores_decode(sfa_impl, monkeypatch, decode_sharded, state):
+    projection = sfa_impl._parallel_o_proj
+    projection.decode_sharded = sfa_impl.is_pcp_decode_sharded = decode_sharded
+    full = torch.tensor([[2.0, 3.0, 5.0]])
+    projection.project_full = Mock(side_effect=lambda inputs, output: output.copy_(full))
+    projection._project_local = Mock(side_effect=AssertionError("fresh prompt used local weights"))
+    modes = []
+
+    def forward(impl, name, hidden, cache, metadata, output):
+        modes.append(projection.mode)
+        assert projection.mode is OProjectionMode.FULL_WEIGHT
+        impl._start_o_proj_weight_gather()
+        return impl._finalize_o_proj(hidden, output)
+
+    monkeypatch.setattr(AscendSFAImpl, "_forward_impl", forward)
+    metadata = _metadata(state, fresh_prompt=True)
+    output = torch.empty_like(full)
+    sfa_impl.forward("layer", torch.ones(1, 4), (), metadata, output)
+    torch.testing.assert_close(output, full, rtol=0, atol=0)
+    assert modes == [OProjectionMode.FULL_WEIGHT]
+    projection.project_full.assert_called_once()
+    assert projection.mode is OProjectionMode.LOCAL_WEIGHT
+    assert sfa_impl.waits.call_count == 1
+    assert metadata.attn_state is state
+    assert not metadata.pcp_has_global_prefill
+
+    def decode_forward(impl, *args):
+        expected = OProjectionMode.EXCHANGE_TOKENS if decode_sharded else OProjectionMode.LOCAL_WEIGHT
+        assert projection.mode is expected
+        return output
+
+    monkeypatch.setattr(AscendSFAImpl, "_forward_impl", decode_forward)
+    sfa_impl.forward("layer", torch.ones(1, 4), (), _metadata(state), output)
 
 
 @pytest.mark.parametrize("stage", ["before_projection", "projection"])
