@@ -46,7 +46,11 @@ from transformers.models.qwen2_vl.image_processing_qwen2_vl import (
     Qwen2VLImageProcessor,
     smart_resize,
 )
-from vllm.model_executor.layers.fusion.mm_input_norm import IdentityInputNorm, build_mm_input_norm
+from vllm.model_executor.layers.fusion.mm_input_norm import (
+    FusedMMInputNorm,
+    IdentityInputNorm,
+    NormParams,
+)
 from vllm.model_executor.models.qwen3_5 import (
     Qwen3_5ForConditionalGeneration,
     Qwen3_5MoeForConditionalGeneration,
@@ -60,6 +64,7 @@ from vllm.model_executor.models.qwen3_vl import (
 from vllm.model_executor.models.vision import run_dp_sharded_mrope_vision_model
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFieldConfig
+from vllm.transformers_utils.processor import get_processor_config
 
 from vllm_ascend.models.qwen_gdn_recoverssm import (
     gdn_mamba_state_dtype_from_config,
@@ -202,6 +207,46 @@ class AscendQwen3_5VLProcessor(Qwen3VLMultiModalProcessor):
         return config
 
 
+def _get_image_normalization_params(model_config) -> NormParams | None:
+    # Match vLLM's config precedence and read the flag and coefficients together.
+    # The upstream affine parameters do not retain the original normalize flag.
+    config = get_processor_config(model_config.model, revision=model_config.revision)
+    config = config.get("image_processor", config)
+    if not config.keys() & {"do_normalize", "do_rescale", "image_mean", "image_std"}:
+        config = model_config.hf_image_processor_config
+    config = config.get("media_proc_cfg", config)
+    has_norm_params = "image_mean" in config and "image_std" in config
+    if not config.get("do_normalize", has_norm_params):
+        return None
+    rescale_factor = config.get("rescale_factor", 1 / 255) if config.get("do_rescale", has_norm_params) else 1.0
+    return NormParams(
+        list(map(float, config["image_mean"])), list(map(float, config["image_std"])), float(rescale_factor)
+    )
+
+
+class _QwenImageInputNorm(FusedMMInputNorm):
+    """Match the Qwen Torchvision processor's subtraction and division."""
+
+    def __init__(self, params: NormParams):
+        super().__init__(
+            image_mean=params.image_mean,
+            image_std=params.image_std,
+            rescale_factor=params.rescale_factor,
+            channel=len(params.image_mean),
+        )
+        device = self.weight.device
+        inverse_rescale = 1.0 / params.rescale_factor
+        mean = torch.tensor(params.image_mean, dtype=torch.float32, device="cpu") * inverse_rescale
+        std = torch.tensor(params.image_std, dtype=torch.float32, device="cpu") * inverse_rescale
+        self.register_buffer("mean", mean.to(device).view(1, self.channel, 1), persistent=False)
+        self.register_buffer("std", std.to(device).view(1, self.channel, 1), persistent=False)
+
+    def forward_native(self, pixel_values: torch.Tensor, visual_dtype: torch.dtype) -> torch.Tensor:
+        pixels, out_shape = self._unpack(pixel_values)
+        # A folded affine transform changes BF16 rounding near the mean.
+        return ((pixels.float() - self.mean) / self.std).reshape(out_shape).to(visual_dtype)
+
+
 class _AscendVLPreprocessMixin:
     """Device-side resize/patchify + normalize for Qwen3.5-VL."""
 
@@ -209,7 +254,12 @@ class _AscendVLPreprocessMixin:
 
     def __init__(self, *, vllm_config, prefix="model"):
         super().__init__(vllm_config=vllm_config, prefix=prefix)
-        self.input_norm = build_mm_input_norm(self.model_config)
+        self.input_norm = self.visual.input_norm
+        self.image_input_norm = self.input_norm
+        if isinstance(self.input_norm, FusedMMInputNorm):
+            params = _get_image_normalization_params(self.model_config)
+            if params is not None:
+                self.image_input_norm = _QwenImageInputNorm(params)
         # Ascend normalizes before the ViT, including encoder graph selection.
         # Upstream also installs a normalizer inside the ViT as of v0.32;
         # retain its dtype conversion but do not normalize our patches again.
@@ -327,7 +377,7 @@ class _AscendVLPreprocessMixin:
                 "image_hw": torch.tensor(selected_hw, dtype=torch.long),
             }
             patches = self._resize_and_patchify(image_input, image_input["image_grid_thw"])
-            pixel_values = self.input_norm(patches, self.visual.dtype)
+            pixel_values = self.image_input_norm(patches, self.visual.dtype)
             return {
                 "pixel_values": pixel_values,
                 "image_grid_thw": selected_grid,
@@ -354,7 +404,8 @@ class _AscendVLPreprocessMixin:
         )
         selected_grid = [grid_thw[i] for i in indices]
         if indices and not mm_kwargs.get(_DEVICE_PREPROCESS_DONE) and self._device_do_normalize:
-            selected_pv = self.input_norm(selected_pv, self.visual.dtype)
+            norm = self.image_input_norm if modality == "image" else self.input_norm
+            selected_pv = norm(selected_pv, self.visual.dtype)
         return {
             pv_key: selected_pv,
             grid_key: selected_grid,
@@ -371,13 +422,13 @@ class _AscendVLPreprocessMixin:
             # Raw uint8 payload from the Ascend processor: resize, patchify
             # and normalize on device (exactly once).
             patches = self._resize_and_patchify(image_input, grid_thw)
-            pixel_values = self.input_norm(patches, self.visual.dtype)
+            pixel_values = self.image_input_norm(patches, self.visual.dtype)
         else:
             # Stock patchified input. When mm_device_do_normalize is enabled
             # the CPU processor ran with do_rescale/do_normalize disabled, so
             # the normalizer (identity when the feature is off) runs here
             # instead -- rescale+normalize happens exactly once either way.
-            pixel_values = self.input_norm(image_input["pixel_values"], self.visual.dtype)
+            pixel_values = self.image_input_norm(image_input["pixel_values"], self.visual.dtype)
         return self._run_visual(pixel_values, grid_thw)
 
     def _process_video_input(self, video_input):
