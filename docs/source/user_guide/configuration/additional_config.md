@@ -76,6 +76,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `rl_config`                        | dict | `{}`    | One-click RL mode configuration. See <a href="#rl_config">rl_config</a> for all fields, the two deployment modes, usage examples, and the migration guide. |
 | `combine_quant_mode`                | int  | `0`     | Controls communication quantization for the MC2 combine operation. The default (`0`) lets the runtime select the mode. Set `2`, `3`, or `4` to override the `comm_quant_mode` argument to `torch_npu.npu_moe_distribute_combine_v2`. |
 | `expert_offload_config` | dict | `{}` | Single-device MoE expert offload and optional lossy DSpark expert-pool routing. See <a href="#expert_offload_config">expert_offload_config</a>. |
+| `shared_engram` | dict | `None` | Legacy/internal shared Engram consumer selection. New deployments should use `--engram-config`; see [Ascend Engram](#engram_config). |
 | `npu_op_timeout_seconds`            | int  | `60`    | NPU operator execution timeout in seconds. Must be at least `1`. Derives `HCCL_EXEC_TIMEOUT=T` and `HCCL_EVENT_TIMEOUT=T+1`; only applies with `--enable-fault-tolerance`. See the [HCCL_EVENT_TIMEOUT reference](https://www.hiascend.com/document/detail/zh/Pytorch/latest/apiref/ENV/docs/zh/api/environment_variable/collective_communication/HCCL_EVENT_TIMEOUT.md). |
 
 The details of each configuration option are as follows:
@@ -430,6 +431,46 @@ Omitting `quant_dtype` selects MXFP8 on 950DT Products:
         "min_numel": 16777216
     }
 }
+```
+
+<span id="engram_config"></span>
+
+## Ascend Engram (`--engram-config`)
+
+`--engram-config` configures Ascend Engram host storage and optional shared-table
+consumers. Pass the Ascend fields as one JSON object; the CLI bridge extracts
+them before upstream validation. It extends the upstream Engram configuration
+with these Ascend fields:
+
+| Name | Type | Default | Description |
+| ---- | ---- | ------- | ----------- |
+| `cpu_offload` | bool | `true` | Upstream field. Keep the Engram table in host memory. Shared consumers require `true`. |
+| `endpoints` | list[str] | `[]` | Ordered `host:port` owner control endpoints. Empty keeps local host or VMM storage; one selects a single external owner; two or more select ordered static sharding. |
+| `endpoint` | str | `None` | Legacy single-owner alias for `endpoints`. Set only one of `endpoint` or `endpoints`. |
+| `capacity` | int or null | `None` | Optional HIXL-only selected-row capacity in `[1, 262144]`. Size it from the largest per-rank lookup. Omitted keeps the existing HIXL capacity. |
+| `library_path` | str | `None` | HIXL native library path (`libengram_hixl.so`) for 910B and 950DT/950PR consumers. |
+| `listen_port` | int | `None` | HIXL listener port. Mutually exclusive with `local_comm_res`. |
+| `local_comm_res` | str | `None` | 950DT/950PR device UB resource JSON; supports `{physical}`. |
+
+Selection rule: an empty or omitted `endpoints` keeps the table in local host
+memory or VMM; one endpoint attaches to a single external owner; multiple
+endpoints use the owners in the listed order for static sharding. An explicit
+empty `endpoints` list conflicts with a legacy `shared_engram` owner and fails
+at startup. The backend and transport are selected from the installed Ascend
+device profile: 910C selects MemFabric BM, while 910B and 950DT/950PR select
+HIXL. Consumers do not set `backend`. Qwen Shared PLE requires exactly one
+endpoint.
+
+`capacity` stays optional and keeps the existing HIXL value when omitted.
+
+The legacy `shared_engram` object under `--additional-config` remains accepted
+as the internal form. The CLI bridge does not run for offline `LLM(...)` calls;
+those callers keep passing the legacy `shared_engram` object. New CLI
+deployments should use `--engram-config`:
+
+```bash
+vllm serve /path/to/checkpoint \
+  --engram-config '{"cpu_offload":true,"endpoints":["OWNER_HOST:29500"]}'
 ```
 
 ## GDN internal prefill checkpoints
