@@ -25,6 +25,7 @@ from vllm.models.kimi_k3.nvidia.kda import (
     _KimiGDNMergedColumnParallelLinear,
     _make_decode_conv1d_weight_loader,
 )
+from vllm.models.kimi_k3.nvidia.ops.recoverssm import KDARecoverSSMRecords
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
@@ -460,6 +461,17 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             quant_config=self.quant_config,
             prefix=f"{prefix}.o_proj",
         )
+        if self.use_recoverssm:
+            # The parent allocated TP-only records before PCP head sharding.
+            # Verify and commit must use the same TP x PCP layout as the state.
+            self.recoverssm_records = KDARecoverSSMRecords.allocate(
+                vllm_config.scheduler_config.max_num_seqs,
+                self.local_num_heads,
+                self.spec_query_len,
+                self.head_dim,
+                self.model_config.dtype,
+                self.conv1d.weight.device,
+            )
 
     def _head_weight_loader(self, param, loaded_weight) -> None:
         # A_log checkpoints may use [1, 1, H, 1] or [H].
