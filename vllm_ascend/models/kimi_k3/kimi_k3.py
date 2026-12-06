@@ -21,6 +21,7 @@ from vllm.config import CacheConfig, CUDAGraphMode, VllmConfig, get_current_vllm
 from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_world_size,
+    get_tp_group,
 )
 from vllm.distributed.parallel_state import GroupCoordinator, model_parallel_is_initialized
 from vllm.forward_context import get_forward_context, is_forward_context_available
@@ -96,12 +97,13 @@ from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_
 from vllm_ascend.distributed.parallel_state import get_gproj_tp_group
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.models.glm5next.kda_input_projection_tp import KDAInputProjectionTPLayout
+from vllm_ascend.models.kimi_k3.oproj import KimiDecodeLocalTPProjection, KimiDecodeOProj, KimiDecodeSPProjection
 from vllm_ascend.ops.head_parallel import HeadParallelColumnLinear, HeadParallelRowLinear, get_head_sharded_state_shape
 from vllm_ascend.ops.kimi_kda import (
     AscendKimiK3DeltaAttention as AscendKimiK3DeltaAttentionBase,
 )
 from vllm_ascend.ops.kimi_pixel_norm import build_kimi_pixel_norm
-from vllm_ascend.ops.linear_op import KimiOProjMMReduceScatterOp
+from vllm_ascend.ops.linear_op import KimiOProjMMReduceScatterOp, OProjRowParallelOp
 from vllm_ascend.quantization.configs.modelslim_config import AscendModelSlimConfig
 from vllm_ascend.quantization.methods.base import PreparedLinearInput
 from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLinearMethod
@@ -888,6 +890,17 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
 
         self.fuse_o_proj_mm_reduce_scatter = self._enable_o_proj_mm_reduce_scatter(vllm_config)
 
+        o_proj = self.self_attn.o_proj
+        original_op = getattr(o_proj, "custom_op", None)
+        if (
+            is_950()
+            and vllm_config.lora_config is None
+            and not get_ascend_config().rl_config.enabled
+            and isinstance(original_op, OProjRowParallelOp)
+            and KimiDecodeOProj.supports(o_proj, original_op.comm_group)
+        ):
+            o_proj.custom_op = KimiDecodeLocalTPProjection(o_proj)
+
     def _enable_o_proj_mm_reduce_scatter(self, vllm_config: VllmConfig) -> bool:
         if not self.use_sequence_parallel or not self.use_attn_residuals:
             return False
@@ -895,17 +908,22 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
         # SP token shard as the separate projection and ReduceScatter.
         if not get_current_hardware_profile().supports(HardwareCapability.MM_REDUCE_SCATTER_AI_CPU_INFERENCE):
             return False
-        if get_ascend_config().weight_nz_mode == 2:
-            return False
         if vllm_config.lora_config is not None:
             return False
         o_proj = self.self_attn.o_proj
         # PCP KDA owns combined TP/PCP head shards and its own reductions.
-        if isinstance(o_proj, HeadParallelRowLinear):
+        if isinstance(o_proj, HeadParallelRowLinear) or o_proj.custom_op is not None:
             return False
-        if KimiOProjMMReduceScatterOp.unsupported_reason(o_proj) is not None:
+        prefill_op = None
+        ascend_config = get_ascend_config()
+        if ascend_config.weight_nz_mode != 2 and KimiOProjMMReduceScatterOp.unsupported_reason(o_proj) is None:
+            prefill_op = KimiOProjMMReduceScatterOp(o_proj)
+        if is_950() and not ascend_config.rl_config.enabled and KimiDecodeOProj.supports(o_proj, get_tp_group()):
+            o_proj.custom_op = KimiDecodeSPProjection(o_proj, prefill_op)
+        elif prefill_op is not None:
+            o_proj.custom_op = prefill_op
+        else:
             return False
-        o_proj.custom_op = KimiOProjMMReduceScatterOp(o_proj)
         if isinstance(self.self_attn, AscendKimiMLAAttention):
             # The MLA custom op writes into a caller-owned output buffer. Its
             # token dimension must match the fused projection's TP shard.

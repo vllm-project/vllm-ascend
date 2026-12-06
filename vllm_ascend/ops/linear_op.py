@@ -411,16 +411,16 @@ class OProjRowParallelOp(CustomRowParallelOp):
 
         # Only fuse bias add for rank 0 to avoid duplicate bias addition in TP>1
         bias_ = None if (self.tp_rank > 0 or self.skip_bias_add) else self.bias
-        assert self.quant_method is not None
-        output_parallel = self.quant_method.apply(self.layer, input_parallel, bias=bias_)
-
-        # otp-specific: Combine partial results across devices
-        output = self.comm_group.reduce_scatter(output_parallel, dim=0)
-        output = output.view(input_.shape[0], self.layer.output_size)
+        output = self._project_and_reduce(input_parallel, bias_).view(input_.shape[0], self.layer.output_size)
 
         # Handle bias return based on configuration
         output_bias = self.bias if self.skip_bias_add else None
         return output, output_bias
+
+    def _project_and_reduce(self, input_parallel, bias):
+        assert self.quant_method is not None
+        partial = self.quant_method.apply(self.layer, input_parallel, bias=bias)
+        return self.comm_group.reduce_scatter(partial, dim=0)
 
     def update_attrs(self):
         super().update_attrs()

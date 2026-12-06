@@ -1,0 +1,6 @@
+pr: 24622
+entries:
+  - category: performance
+    text: Kimi BF16 decode on single-host A5 TP8 can now overlap the full-hidden-width O projection with ReduceScatter under sequence parallelism or LocalTP. The new operator is visible as kimi_mm_reducescatter in MindStudio Insight.
+    model: Kimi
+    hardware: [A5]
