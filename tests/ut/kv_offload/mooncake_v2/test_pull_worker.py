@@ -664,6 +664,150 @@ def test_qsa_compressed_pull_mapping_accepts_prefill_only_pcp(
     assert request_ids == {(0, 0): {"request"}}
 
 
+@pytest.mark.parametrize(
+    (
+        "local_block_size",
+        "local_scale",
+        "local_shape",
+        "local_bytes",
+        "remote_block_size",
+        "remote_scale",
+        "remote_shape",
+        "remote_bytes",
+    ),
+    [
+        # Decode TP2 (1024-token block -> 512-token LIv2 pages) pulling from
+        # Prefill TP8 (256-token block -> 128-token LIv2 pages).
+        (1024, 2, (128, 1, 128), 32768, 256, 2, (32, 1, 128), 8192),
+        # Reverse direction: Decode 128-token pages pulling from Prefill 512-token pages.
+        (256, 2, (32, 1, 128), 8192, 1024, 2, (128, 1, 128), 32768),
+    ],
+)
+def test_qsa_compressed_pull_splits_asymmetric_kernel_block_sizes(
+    local_block_size: int,
+    local_scale: int,
+    local_shape: tuple[int, ...],
+    local_bytes: int,
+    remote_block_size: int,
+    remote_scale: int,
+    remote_shape: tuple[int, ...],
+    remote_bytes: int,
+) -> None:
+    spec = MLAAttentionSpec(
+        block_size=local_block_size,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=torch.bfloat16,
+    )
+    local_blocks = [1] if local_block_size == 1024 else [1, 3, 4, 7]
+    remote_blocks = [5, 9, 2, 6] if remote_block_size == 256 else [2]
+    thread = make_thread(
+        pcp_size=1,
+        kv_cache_specs=[spec],
+        layer_block_sizes=[local_block_size],
+        block_size_scales=[[local_scale]],
+        kv_caches_base_addr=[[100_000]],
+        block_strides=[[local_bytes]],
+        block_lens=[[local_bytes]],
+        block_shapes=[[local_shape]],
+    )
+    remote = make_pp_metadata(
+        layer_block_sizes=[remote_block_size],
+        block_size_scales=[[remote_scale]],
+        block_strides=[[remote_bytes]],
+        block_lens=[[remote_bytes]],
+        block_shapes=[[remote_shape]],
+        tp_base_addrs={0: [[500_000]]},
+    )
+    req = replace(
+        make_req_meta(local=(local_blocks,), remote=(remote_blocks,)),
+        local_num_prompt_tokens=1024,
+        remote_num_prompt_tokens=1024,
+        num_external_tokens=1024,
+    )
+
+    buckets, request_ids = thread._build_transfer_block_buckets(
+        remote_metadata=remote,
+        layer_pairs=[(0, 0)],
+        tp_rank_groups_by_layer={(0, 0): [[0]]},
+        remote_pcp_size=1,
+        remote_dcp_size=1,
+        requests={"request": req},
+        transfer_block_ids_by_spec={},
+    )
+
+    assert request_ids == {(0, 0): {"request"}}
+    entries = buckets[(0, 0)][0][(0, 0)]
+    expected_local = [8, 9, 10, 11, 12, 13, 14, 15] if local_block_size == 1024 else [2, 3, 6, 7, 8, 9, 14, 15]
+    expected_remote = [10, 11, 18, 19, 4, 5, 12, 13] if remote_block_size == 256 else [16, 17, 18, 19, 20, 21, 22, 23]
+    assert entries == [("request", expected_local, expected_remote)]
+
+    src_chunks: list[npt.NDArray[np.uint64]] = []
+    dst_chunks: list[npt.NDArray[np.uint64]] = []
+    length_chunks: list[npt.NDArray[np.uint64]] = []
+    thread._append_spec_transfer_addresses(
+        spec_index=0,
+        remote_pcp_rank=0,
+        remote_tp_rank=0,
+        remote_pcp_size=1,
+        remote_tp_size=1,
+        remote_dcp_size=1,
+        transfer_entries_by_layer={(0, 0): entries},
+        remote_metadata=remote,
+        src_list=src_chunks,
+        dst_list=dst_chunks,
+        length_list=length_chunks,
+    )
+    src, dst, lengths = _flatten_chunks(src_chunks, dst_chunks, length_chunks)
+    if local_block_size == 1024:
+        # Four non-contiguous 256-token remote blocks coalesce into 4 × 16 KiB transfers.
+        assert src == [100_000 + 8 * 8192, 100_000 + 10 * 8192, 100_000 + 12 * 8192, 100_000 + 14 * 8192]
+        assert dst == [500_000 + 10 * 8192, 500_000 + 18 * 8192, 500_000 + 4 * 8192, 500_000 + 12 * 8192]
+        assert lengths == [16384, 16384, 16384, 16384]
+    else:
+        # Local blocks [3, 4] are contiguous (sub-blocks 6..9), coalescing into one 32 KiB transfer.
+        assert src == [100_000 + 2 * 8192, 100_000 + 6 * 8192, 100_000 + 14 * 8192]
+        assert dst == [500_000 + 16 * 8192, 500_000 + 18 * 8192, 500_000 + 22 * 8192]
+        assert lengths == [16384, 32768, 16384]
+
+
+def test_pull_rejects_asymmetric_kernel_block_split_for_flat_mla_page() -> None:
+    spec = MLAAttentionSpec(block_size=1024, num_kv_heads=1, head_size=128, dtype=torch.bfloat16)
+    thread = make_thread(
+        pcp_size=1,
+        kv_cache_specs=[spec],
+        layer_block_sizes=[1024],
+        block_size_scales=[[2]],
+        block_strides=[[32768]],
+        block_lens=[[32768]],
+        block_shapes=[[(16384,)]],  # 1D flat component-major MLA page must not be split
+    )
+    remote = make_pp_metadata(
+        layer_block_sizes=[256],
+        block_size_scales=[[2]],
+        block_strides=[[8192]],
+        block_lens=[[8192]],
+        block_shapes=[[(4096,)]],
+    )
+    req = replace(
+        make_req_meta(local=([1],), remote=([5, 6, 7, 8],)),
+        local_num_prompt_tokens=1024,
+        remote_num_prompt_tokens=1024,
+        num_external_tokens=1024,
+    )
+
+    with pytest.raises(AssertionError, match="different local and remote kernel block size"):
+        thread._build_transfer_block_buckets(
+            remote_metadata=remote,
+            layer_pairs=[(0, 0)],
+            tp_rank_groups_by_layer={(0, 0): [[0]]},
+            remote_pcp_size=1,
+            remote_dcp_size=1,
+            requests={"request": req},
+            transfer_block_ids_by_spec={},
+        )
+
+
 def test_unsharded_fa_uses_tp_transfer_with_global_dcp() -> None:
     spec = replace(make_full_spec(num_kv_heads=4), dcp_sharded=False)
     thread = make_thread(
