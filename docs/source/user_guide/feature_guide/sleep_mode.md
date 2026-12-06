@@ -50,7 +50,7 @@ vllm serve Qwen/Qwen2.5-0.5B-Instruct \
     --additional-config '{"rl_config": {"enabled": true, "sleep_mode_extra_cleanup": true}}'
 ```
 
-When `rl_config.sleep_mode_extra_cleanup` is enabled, `sleep()` additionally:
+With `rl_config.sleep_mode_extra_cleanup` enabled and graph offload disabled, `sleep()` also:
 
 - clears ACL graph attention workspaces and invalidates captured ACL graph caches when ACL graph is enabled;
 - resets the model runner graph manager so ACL graphs can be captured again after wakeup;
@@ -60,7 +60,7 @@ During `wake_up()`, vLLM Ascend restores the HCCL process groups, refreshes MoE 
 
 !!! note
 
-    Extra cleanup trades lower sleep-time NPU memory usage for longer wakeup latency. In particular, if ACL graph is enabled, `wake_up()` must call `capture_model()` again after the model state has been restored. Keep `rl_config.sleep_mode_extra_cleanup` disabled when lower wakeup latency is more important than releasing HCCL and ACL graph workspace memory. The former top-level `enable_sleep_mode_extra_cleanup` option has been removed.
+    Extra cleanup trades lower sleep-time NPU memory usage for longer wakeup latency. By default, if ACL graph is enabled, `wake_up()` must call `capture_model()` again after the model state has been restored. The experimental graph restoration option below keeps existing graphs across sleep and wake. The former top-level `enable_sleep_mode_extra_cleanup` option has been removed.
 
 For level 2 sleep, wakeup can be split into two phases:
 
@@ -70,14 +70,67 @@ llm.wake_up(tags=["weights"])
 llm.wake_up(tags=["kv_cache"])
 ```
 
-With extra cleanup enabled, ACL graphs are recaptured only when `tags` is `None` or contains `"kv_cache"`. This avoids recapturing graphs before externally reloaded weights and KV-cache state are ready.
+With extra cleanup enabled and graph offload disabled, ACL graphs are recaptured only when `tags` is `None` or contains `"kv_cache"`. This avoids recapturing graphs before externally reloaded weights and KV-cache state are ready.
 
 Sleep-mode CPU backups are retained after wake-up and reused by later sleep
 cycles; they are released when the allocation is discarded or freed. In
 colocated RL deployments this increases host memory usage during active
 inference.
 
-## Prepare model weights
+## Experimental A5 MRV2 graph restoration
+
+Set `enable_sleep_mode=True` and `sleep_mode_offload_cudagraph=True` with the
+CaMem backend to keep captured ACL graphs across sleep and wake. The equivalent
+server flags are `--enable-sleep-mode --sleep-mode-offload-cudagraph`.
+
+```python
+llm = LLM(
+    "Qwen/Qwen2.5-0.5B-Instruct",
+    dtype="bfloat16",
+    enable_sleep_mode=True,
+    sleep_mode_offload_cudagraph=True,
+    compilation_config={
+        "mode": 3,
+        "cudagraph_mode": "FULL_DECODE_ONLY",
+        "cudagraph_capture_sizes": [1, 2, 4, 8],
+    },
+    additional_config={
+        "rl_config": {
+            "enabled": True,
+            "sleep_mode_extra_cleanup": True,
+        },
+    },
+)
+```
+
+With this option, sleep keeps the graph objects, their virtual addresses and
+their HCCL communicators alive. The capture pool lives until worker shutdown.
+
+- **At capture**, supported configurations allocate their graph pages in the
+  CaMem graph pool. Other configurations use the ordinary resident pool.
+- **Before sleep**, all ranks verify the capture decision. For managed graphs,
+  every rank must certify its resources before CaMem copies the pages to pinned
+  host memory and unmaps them. If certification fails or ranks disagree, sleep
+  stops before unregistering buffers or suspending allocations. Restart the
+  workers before serving further requests.
+- **On wake**, CaMem restores the requested allocations. With a staged level-2
+  wake, restore weights, reload them in place, then wake KV. Inference resumes
+  only after the final stage. For offloaded graphs each rank also verifies the
+  graph tasks, events, captured tensor layouts and communicator identities.
+  The next decode replays the existing graphs.
+- **If restoration or verification fails**, wake raises an error. Restart the
+  worker before serving further requests. Wake never captures a replacement graph
+  in this mode.
+
+The Qwen2, Qwen3 and Qwen3 MoE adapters opt in to offload. Models without an
+adapter declaration keep their graphs resident. Eligible runs use A5 MRV2,
+BF16, the Ascend `attention_v1` backend, `FULL_DECODE_ONLY`, capture sizes drawn from
+`[1, 2, 4, 8]`, and tensor parallel size 1 or 2. Expert parallelism, MLA,
+multimodal models, speculative decoding, LoRA, quantization, weight offload,
+transfer connectors, PP/CP/DP parallelism, dynamic EPLB and super kernels keep
+graph pages resident. The decision and its reason are logged at sleep.
+
+## Prepare Model Weights
 
 Use the `Qwen2.5-0.5B-Instruct` model weights. With `VLLM_USE_MODELSCOPE=True`, the model will be downloaded automatically from ModelScope.
 
