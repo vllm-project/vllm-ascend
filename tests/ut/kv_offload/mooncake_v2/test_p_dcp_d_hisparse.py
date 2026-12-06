@@ -138,7 +138,7 @@ def _execute_hisparse_pull(
             kv_connector="MooncakeConnectorV2",
             kv_role="kv_consumer" if decode else "kv_producer",
             engine_id=worker.engine_id,
-            kv_connector_extra_config={"transfer_backend": "memfabric", "pull_transfer_mode": pull_mode},
+            kv_connector_extra_config={"pull_transfer_mode": pull_mode},
         )
         worker.vllm_config = NS(
             compilation_config=NS(static_forward_context={INDEXER: NS()}),
