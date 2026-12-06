@@ -59,6 +59,11 @@ def test_rms_norm_cast_only_uses_supported_fused_operator(device, custom_ops):
         op.assert_not_called()
 
 
+def test_host_registration_flags_follow_runtime_abi():
+    assert BaseDeviceAdaptor.host_register_flags() == 0x10000002
+    assert A5DeviceAdaptor.host_register_flags() == 0x2
+
+
 def test_deepseek_v41_backend_is_device_routed():
     assert BaseDeviceAdaptor.get_dsv41_packed_cache_ops() is None
     with mock.patch.dict("sys.modules", {"vllm_ascend.vllm_ascend_C": mock.Mock()}):
@@ -636,3 +641,35 @@ def test_c4_selector_metadata_config_uses_logical_head_dim(topk):
         spec, SimpleNamespace(index_n_heads=32, index_head_dim=128, index_topk=topk)
     )
     assert config == QLIMetadataConfig(32, 128, 5, topk=topk)
+
+def test_int8_packed_backend_is_routed_by_cache_dtype(monkeypatch):
+    """--kv-cache-dtype int8 must reach the INT8 CSA backend, others must not.
+
+    The adaptor decides this from uses_int8_packed_cache, which also gates on
+    the hardware profile, so the probe is patched to isolate the dtype routing.
+    """
+    import vllm_ascend.models.deepseek_v41.cache_config as cache_config
+
+    monkeypatch.setattr(cache_config, "uses_int8_packed_cache", lambda cache_dtype=None: False)
+    assert BaseDeviceAdaptor.get_dsv41_packed_cache_ops("auto") is None
+    assert BaseDeviceAdaptor.get_dsv41_packed_cache_ops() is None
+
+    monkeypatch.setattr(cache_config, "uses_int8_packed_cache", lambda cache_dtype=None: True)
+    backend = BaseDeviceAdaptor.get_dsv41_packed_cache_ops("int8")
+    assert backend is not None
+    assert backend.__name__ == "Int8MixedQuantPackedCacheOps"
+    assert backend.uses_int8_packed_cache is True
+    assert backend.uses_a5_packed_cache is False
+
+
+def test_int8_and_a5_backends_are_mutually_exclusive():
+    """Two competing packed ABIs would each claim the same cache tensors."""
+    from vllm_ascend.models.deepseek_v41.mixed_quant_attention import (
+        Int8MixedQuantPackedCacheOps,
+        MixedQuantPackedCacheOps,
+    )
+
+    assert Int8MixedQuantPackedCacheOps.uses_a5_packed_cache is False
+    assert Int8MixedQuantPackedCacheOps.uses_int8_packed_cache is True
+    assert MixedQuantPackedCacheOps.uses_a5_packed_cache is True
+    assert MixedQuantPackedCacheOps.uses_int8_packed_cache is False
