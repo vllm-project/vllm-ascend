@@ -1,3 +1,4 @@
+import os
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, ClassVar, TypeVar
@@ -1253,7 +1254,14 @@ class AscendSFAImpl(MLAAttentionImpl):
     def _get_fused_type_unsupported_reasons(self, pp_type: PreprocessType) -> list[str]:
         reasons = []
         if self.qk_rope_head_dim == 0:
-            reasons.extend(self._get_nope_prolog_unsupported_reasons(pp_type))
+            fused_qm = self._get_layer_quant_method(self.fused_qkv_a_proj)
+            fused_qt = type(fused_qm) if fused_qm is not None else None
+            qmlap_layer = (
+                os.environ.get("DSA_USE_QMLAP") == "1"
+                and fused_qt is AscendW8A8MXFP8DynamicLinearMethod
+            )
+            if not qmlap_layer:
+                reasons.extend(self._get_nope_prolog_unsupported_reasons(pp_type))
         if self.kv_a_layernorm is None or self.q_a_layernorm is None:
             reasons.append("Fused preprocessing requires q_a_layernorm and kv_a_layernorm.")
         if self.fused_qkv_a_proj is None:
@@ -1353,6 +1361,91 @@ class AscendSFAImpl(MLAAttentionImpl):
 
             uq_scale = self.q_proj.weight_scale.data.transpose(0, 1)
             self.weight_uq_qr_scale = uq_scale.reshape(-1, uq_scale.shape[1] * uq_scale.shape[2])
+
+        if (
+            os.environ.get("DSA_USE_QMLAP") == "1"
+            and qt is AscendW8A8MXFP8DynamicLinearMethod
+            and (not self.use_rope or self.qk_rope_head_dim == 0)
+        ):
+            from quant_mla_prolog import quant_mla_prolog
+
+            self._qmlap_op = quant_mla_prolog
+            self._qmlap_norm_qa = self.q_a_layernorm.weight.data.float().contiguous()
+            self._qmlap_norm_kva = self.kv_a_layernorm.weight.data.float().contiguous()
+            wkb = self.W_UK_T
+            if torch_npu.get_npu_format(wkb) not in (0, 2):
+                wkb = torch_npu.npu_format_cast(wkb, ACL_FORMAT_FRACTAL_ND)
+            self._qmlap_wkb = wkb.detach().contiguous()
+
+            def _qmlap_transpose_nz(weight):
+                # Latest cannbot-dsl uses the ND (O,K) weight contract; the
+                # name is kept for the existing call sites.
+                weight = torch_npu.npu_format_cast(weight.detach(), ACL_FORMAT_FRACTAL_ND)
+                return weight.transpose(0, 1).contiguous()
+
+            # vLLM stores the three projection weights as (K,O); the fused
+            # operator's ND contract is (O,K). Convert once per layer.
+            self._qmlap_wd = _qmlap_transpose_nz(self.weight_dq)
+            self._qmlap_wq = _qmlap_transpose_nz(self.weight_uq_qr)
+            self._qmlap_wkv = _qmlap_transpose_nz(self.weight_dkv_kr)
+
+            def _qmlap_scale(scale, weight):
+                scale = scale.view(torch.float8_e8m0fnu)
+                width = weight.shape[0]
+                return scale.reshape(width, -1, 2)
+
+            self._qmlap_weight_dq_scale = _qmlap_scale(self.weight_dq_scale, self._qmlap_wd)
+            self._qmlap_weight_uq_qr_scale = _qmlap_scale(
+                self.weight_uq_qr_scale, self._qmlap_wq
+            )
+            self._qmlap_weight_dkv_kr_scale = _qmlap_scale(
+                self.weight_dkv_kr_scale, self._qmlap_wkv
+            )
+
+            # The GLM indexer wq_b is BF16. Quantize it once to MXFP8 and let
+            # the indexer consume QMLAP's (fp8 qr, E8M0 scale) pair directly.
+            if self.has_indexer and getattr(self.indexer, "wq_b", None) is not None:
+                backend = getattr(self.indexer, "impl", self.indexer)
+                wq_b = self.indexer.wq_b
+                if not hasattr(wq_b, "weight_scale") and not hasattr(
+                    backend, "_qmlap_wq_b_fp8"
+                ):
+                    w = wq_b.weight.data.detach().contiguous()
+                    n_dim, k_dim = w.shape
+                    w_fp8, w_scale = torch_npu.npu_dynamic_mx_quant(
+                        w, dst_type=torch.float8_e4m3fn
+                    )
+                    ws = w_scale.reshape(n_dim, -1)
+                    if ws.shape[1] % 2:
+                        ws = torch.nn.functional.pad(ws, (0, 1), value=0)
+                    w_fp8_t = w_fp8.transpose(0, 1).contiguous()
+                    w_scale_t = ws.reshape(n_dim, -1, 2).transpose(0, 1).contiguous()
+                    for target in (self.indexer, backend):
+                        target._qmlap_wq_b_fp8 = w_fp8_t
+                        target._qmlap_wq_b_scale = w_scale_t
+                        target._qmlap_wq_b_group_size = 32
+                    logger.info(
+                        "DSA_USE_QMLAP indexer MXFP8: weight=%s scale=%s",
+                        tuple(backend._qmlap_wq_b_fp8.shape),
+                        tuple(backend._qmlap_wq_b_scale.shape),
+                    )
+
+            if os.environ.get("DSA_QMLAP_DECODE_ONLY") == "1":
+                # Prefill/mixed fall back to native. The fused-preprocess
+                # marker made the quant method skip its FRACTAL_NZ conversion,
+                # but the baseline native path uses NZ weights; convert the
+                # originals after QMLAP has copied its own NZ weights.
+                from vllm_ascend.utils import maybe_trans_nz
+
+                for _proj in (self.fused_qkv_a_proj, self.q_proj):
+                    _weight = getattr(_proj, "weight", None)
+                    if _weight is not None:
+                        _proj.weight.data = maybe_trans_nz(
+                            _weight.data, customize_dtype=torch.float8_e4m3fn
+                        )
+                logger.info(
+                    "DSA_QMLAP_DECODE_ONLY: native fallback weights converted to NZ"
+                )
 
         # Same reasoning as kv_b_proj: once the fused projections are consumed by
         # PROLOG_V3 they are pure load sources, but discarding their storage
@@ -1711,6 +1804,11 @@ class AscendSFAImpl(MLAAttentionImpl):
         assert self.q_a_layernorm is not None, "q_a_layernorm must be initialized for PROLOG_V3"
         assert self.kv_a_layernorm is not None, "kv_a_layernorm must be initialized for PROLOG_V3"
 
+        if getattr(self, "_qmlap_op", None) is not None:
+            return self._sfa_preprocess_prolog_v3_qmlap(
+                hidden_states, kv_cache, slot_mapping, attn_metadata
+            )
+
         qt = self._quant_type
         use_c8 = self.enable_sparse_sfa_c8
 
@@ -1823,6 +1921,112 @@ class AscendSFAImpl(MLAAttentionImpl):
         elif self._quant_type is None:
             q_c = None
 
+        return hidden_states, ql_nope, q_pe, q_c
+
+    def _qmlap_invoke(
+        self,
+        token_x: torch.Tensor,
+        descale_x: torch.Tensor,
+        cache_index: torch.Tensor,
+        kv_cache_nope: torch.Tensor,
+    ):
+        from quant_mla_prolog import (
+            CacheMode,
+            QkvQuantMode,
+            RopeMode,
+            WQrQuantMode,
+        )
+
+        return self._qmlap_op(
+            token_x,
+            self._qmlap_wd,
+            self._qmlap_wq,
+            self._qmlap_wkv,
+            self._qmlap_wkb,
+            descale_x,
+            self._qmlap_weight_dq_scale,
+            self._qmlap_weight_uq_qr_scale,
+            self._qmlap_weight_dkv_kr_scale,
+            self._qmlap_norm_qa,
+            self._qmlap_norm_kva,
+            kv_cache_nope,
+            cache_index,
+            quant_scale_kv=None,
+            rope_sin=None,
+            rope_cos=None,
+            norm_eps=self.q_a_layernorm.variance_epsilon,
+            w_qr_quant_mode=WQrQuantMode(1),
+            qkv_quant_mode=QkvQuantMode(1),
+            cache_mode=CacheMode(0),
+            rope_mode=RopeMode(0),
+            return_qr=True,
+        )
+
+    def _sfa_preprocess_prolog_v3_qmlap(
+        self,
+        hidden_states: torch.Tensor,
+        kv_cache: tuple[torch.Tensor, ...],
+        slot_mapping: torch.Tensor,
+        attn_metadata: M | None = None,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None,
+    ]:
+        """CANNBot-DSL quant_mla_prolog adaptor for the GLM NoPE shape."""
+        cache_index = (
+            _int64_kv_slots(slot_mapping, attn_metadata)
+            if attn_metadata is not None
+            else slot_mapping.view(-1).to(torch.int64)
+        )
+        kv_cache_nope = kv_cache[0]
+        if attn_metadata is not None:
+            kv_cache_nope = _view_cache_as_operator_pages(
+                kv_cache_nope, attn_metadata.block_size
+            )
+        token_x, ds = torch_npu.npu_dynamic_mx_quant(
+            hidden_states, dst_type=torch.float8_e4m3fn
+        )
+        descale_x = ds.reshape(token_x.shape[0], -1).view(torch.float8_e8m0fnu)
+        q, _descale_q, qr, descale_qr = self._qmlap_invoke(
+            token_x, descale_x, cache_index, kv_cache_nope
+        )
+
+        num_h = self.local_num_heads
+        ql_nope = q.view(-1, num_h, self.kv_lora_rank)
+        q_pe = torch.empty(
+            (q.shape[0], num_h, self.qk_rope_head_dim),
+            dtype=q.dtype,
+            device=q.device,
+        )
+        if self.has_indexer:
+            q_c = qr.view(-1, self.q_lora_rank)
+            if descale_qr is not None and descale_qr.numel():
+                wq_b = getattr(self.indexer, "wq_b", None)
+                if hasattr(wq_b, "weight_scale") or getattr(
+                    self.indexer, "_qmlap_wq_b_fp8", None
+                ) is not None:
+                    q_c = (q_c, descale_qr.view(-1, descale_qr.shape[-1]))
+                else:
+                    # BF16 wq_b fallback: dequantize QR with its E8M0 scales.
+                    d = descale_qr.reshape(q_c.shape[0], -1)
+                    if d.dtype == torch.float8_e8m0fnu:
+                        e = d.view(torch.uint8).to(torch.int32) & 0xFF
+                        qr_scale = torch.exp2(e.float() - 127.0)
+                        qr_scale = torch.where(
+                            e == 255,
+                            torch.full_like(qr_scale, float("nan")),
+                            qr_scale,
+                        )
+                    else:
+                        qr_scale = d.float()
+                    q_c = (
+                        q_c.reshape(q_c.shape[0], -1, 32).float()
+                        * qr_scale.unsqueeze(-1)
+                    ).reshape(q_c.shape[0], -1).to(torch.bfloat16)
+        else:
+            q_c = None
         return hidden_states, ql_nope, q_pe, q_c
 
     def _sfa_preprocess_mlapo(
@@ -2325,6 +2529,19 @@ class AscendSFAImpl(MLAAttentionImpl):
         # PROLOG_V3 serves every attention state (decode, spec decoding and
         # prefill); only MLAPO carries a per-call token-count limit.
         if self.preprocess_type == PreprocessType.MLAPO and num_input_tokens > MLAPO_MAX_SUPPORTED_TOKENS:
+            fused_type = PreprocessType.NATIVE
+        if (
+            self.preprocess_type == PreprocessType.PROLOG_V3
+            and getattr(self, "_qmlap_op", None) is not None
+            and os.environ.get("DSA_QMLAP_DECODE_ONLY") == "1"
+            and not (
+                int(getattr(attn_metadata, "num_prefills", 1)) == 0
+                and int(getattr(attn_metadata, "num_decode_tokens", 0)) > 0
+            )
+        ):
+            # QMLAP's host-launch cost is only amortized inside the FULL
+            # decode graph. Prefill and mixed prefill+decode batches run
+            # eagerly; use the baseline native path there instead.
             fused_type = PreprocessType.NATIVE
 
         # IMPORTANT!
