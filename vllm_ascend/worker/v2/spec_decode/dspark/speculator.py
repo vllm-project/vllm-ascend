@@ -46,6 +46,10 @@ from vllm_ascend.worker.v2.attn_utils import (
     build_attn_metadata_wrapper,
 )
 from vllm_ascend.worker.v2.spec_decode.dflash.aclgraph import DFlashAclGraphManager
+from vllm_ascend.worker.v2.spec_decode.dflash.metadata import (
+    can_skip_flashmla_proposal_metadata,
+    configure_flashmla_metadata_builds,
+)
 from vllm_ascend.worker.v2.spec_decode.dflash.speculator import (
     detect_draft_attn_architecture,
     draft_metadata_request_count,
@@ -271,6 +275,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             self.attn_architecture, self.use_flashmla, self.use_a3_mla_sink = detect_draft_attn_architecture(
                 self.attn_groups, inspect_mla_builders=vllm_version_is("0.34.0") or not self.context_kv_only
             )
+            configure_flashmla_metadata_builds(self, model_state, target_attn_groups)
             install_ascend_dflash_input_preparation()
 
     def _prepare_draft_dcp_metadata_inputs(
@@ -337,6 +342,8 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         causal: bool | Mapping[int, bool] = True,
         dcp_local_seq_lens: torch.Tensor | None = None,
     ) -> dict[str, Any] | None:
+        if can_skip_flashmla_proposal_metadata(self, batch_desc, num_reqs, dcp_local_seq_lens):
+            return None
         # propose() discards this result for FULL replay. The graph manager
         # refreshes A3 schedules through build_draft_attn_metadatas instead.
         if batch_desc.cg_mode == CUDAGraphMode.FULL and getattr(self, "use_a3_mla_sink", False):

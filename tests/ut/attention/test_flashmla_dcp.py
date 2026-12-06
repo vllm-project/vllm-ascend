@@ -343,7 +343,16 @@ def dspark_metadata_class(parent):
         AscendAttentionState=SimpleNamespace(ChunkedPrefill="chunked"),
         build_attn_metadata_wrapper=nullcontext,
         build_attn_metadata_factory=lambda *args, **kwargs: nullcontext(),
+        DFlashAclGraphManager=type("DFlashAclGraphManager", (), {}),
     )
+    metadata_path = ROOT / "vllm_ascend/worker/v2/spec_decode/dflash/metadata.py"
+    metadata_tree = ast.parse(metadata_path.read_text(encoding="utf-8"))
+    helper = next(
+        node
+        for node in metadata_tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "can_skip_flashmla_proposal_metadata"
+    )
+    exec(compile(ast.Module(body=[helper], type_ignores=[]), str(metadata_path), "exec"), scope)
     exec(compile(ast.fix_missing_locations(ast.Module(body=[cls], type_ignores=[])), str(path), "exec"), scope)
     return scope[cls.name]
 
@@ -490,6 +499,37 @@ def test_target_group_filter_keeps_other_backends_mixed_and_empty_groups(runtime
     groups = [[fia, a5, mixed], [], [empty]]
     draft_names = {"draft.fia", "draft.a5", "draft.mixed"}
     assert runtime.api.target_attn_groups_without_draft_flashmla(groups, draft_names) is groups
+
+
+def test_a5_draft_replay_refreshes_live_lengths_once_in_captured_buffers(runtime):
+    builder = runtime.builder(size=1)
+    inputs = common([17, 9], [3, 3], tokens=9)
+    flash = builder.build(inputs, 2, 6, False, retain_for_graph=True)
+    pointers = addresses(flash)
+
+    class Parent:
+        def _build_uniform_attn_metadata(self, **kwargs):
+            current = builder.build(inputs, 2, 6, False)
+            return {"draft.0": SimpleNamespace(external_flashmla=current)}
+
+    spec = dspark_metadata_class(Parent)()
+    configure_dspark_metadata(spec, "a5")
+    spec._flashmla_replay_builds_metadata = True
+    spec._draft_metadata_num_reqs = 2
+    scope = type(spec)._build_uniform_attn_metadata.__globals__
+    spec.query_cudagraph_manager = scope["DFlashAclGraphManager"]()
+    desc = SimpleNamespace(cg_mode="full", num_reqs=3, num_tokens=9)
+    for lengths in ([23, 11], [7, 0], [31, 13]):
+        inputs.seq_lens.copy_(torch.tensor(lengths, dtype=torch.int32))
+        runtime.metadata_op.reset_mock()
+        assert spec._build_uniform_attn_metadata(desc, 2, 3, torch.tensor(lengths), step=3) is None
+        runtime.metadata_op.assert_not_called()
+        current = spec.build_draft_attn_metadatas(3, torch.tensor(lengths))[0]["draft.0"].external_flashmla
+        assert current is flash and addresses(current) == pointers
+        runtime.metadata_op.assert_called_once()
+        assert current.cache_lens[:2].tolist() == lengths
+        assert current.used_q[:2].tolist() == [3, 3 if lengths[1] else 0]
+        assert current.slots[6:].tolist() == [-1] * 3
 
 
 def common(lengths, queries, *, tokens=None, causal=True):
