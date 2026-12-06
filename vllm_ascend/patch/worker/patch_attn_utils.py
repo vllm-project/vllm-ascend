@@ -6,7 +6,6 @@ import vllm.v1.worker.utils as v1_worker_utils
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS, AttentionInterface
 from vllm.config import get_current_vllm_config
 from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
-from vllm.v1.attention.backend import CommonAttentionMetadata
 
 from vllm_ascend.attention.indexer import AscendHiSparseIndexerBackend, AscendSFAIndexerBackend
 from vllm_ascend.patch.worker.patch_bind_kv_cache import (
@@ -114,22 +113,3 @@ else:
     from vllm_ascend.worker.v2.attn_utils import get_kv_cache_layer_configs
 
     vllm.v1.worker.gpu.model_runner.get_kv_cache_layer_configs = get_kv_cache_layer_configs
-
-
-if hasattr(v1_worker_utils.AttentionGroup, "_with_kernel_block_table"):
-    _original_with_kernel_block_table = v1_worker_utils.AttentionGroup._with_kernel_block_table
-
-    def _with_kernel_block_table(
-        self: v1_worker_utils.AttentionGroup,
-        common_attn_metadata: CommonAttentionMetadata,
-        ubatch_idx: int = 0,
-    ) -> CommonAttentionMetadata:
-        # 310P supplies kernel block IDs to the metadata builder already.
-        if (
-            self.kernel_block_size is not None
-            and getattr(self.get_metadata_builder(ubatch_idx), "block_table_is_kernel_granular", False) is True
-        ):
-            return common_attn_metadata
-        return _original_with_kernel_block_table(self, common_attn_metadata, ubatch_idx)
-
-    v1_worker_utils.AttentionGroup._with_kernel_block_table = _with_kernel_block_table  # type: ignore[method-assign]
