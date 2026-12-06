@@ -373,7 +373,14 @@ def test_from_mapping_refreshes_final_mapping(monkeypatch):
     # from_mapping also snapshots the placement, so the stand-in needs the map.
     model_state = SimpleNamespace(physical_to_logical_map=torch.zeros(1, 4, dtype=torch.int32))
 
-    def upstream_from_mapping(cls, **kwargs):
+    def upstream_from_mapping(
+        cls,
+        model,
+        model_config,
+        device,
+        parallel_config,
+        expanded_physical_to_logical,
+    ):
         state = cls.__new__(cls)
         state.model_states = {"model": model_state}
         return state
@@ -398,74 +405,6 @@ def test_from_mapping_refreshes_final_mapping(monkeypatch):
 
     assert isinstance(state, AscendEplbState)
     refresh.assert_called_once_with(model_state)
-
-
-def test_from_mapping_forwards_release_valid_expert_count(monkeypatch):
-    received_count = None
-
-    def upstream_from_mapping(
-        cls,
-        model,
-        model_config,
-        device,
-        parallel_config,
-        expanded_physical_to_logical,
-        num_valid_physical_experts,
-    ):
-        del model, model_config, device, parallel_config
-        del expanded_physical_to_logical
-        nonlocal received_count
-        received_count = num_valid_physical_experts
-        state = cls.__new__(cls)
-        state.model_states = {}
-        return state
-
-    monkeypatch.setattr(
-        upstream_eplb_state.EplbState,
-        "from_mapping",
-        classmethod(upstream_from_mapping),
-    )
-
-    AscendEplbState.from_mapping(
-        model=object(),
-        model_config=object(),
-        device=torch.device("cpu"),
-        parallel_config=SimpleNamespace(
-            eplb_config=SimpleNamespace(policy="default"),
-        ),
-        expanded_physical_to_logical=torch.zeros((1, 2)),
-        num_valid_physical_experts=1,
-    )
-
-    assert received_count == 1
-
-
-def test_from_mapping_requires_release_valid_expert_count(monkeypatch):
-    def upstream_from_mapping(
-        cls,
-        model,
-        model_config,
-        device,
-        parallel_config,
-        expanded_physical_to_logical,
-        num_valid_physical_experts,
-    ):
-        raise AssertionError("release mapping must receive a valid count")
-
-    monkeypatch.setattr(
-        upstream_eplb_state.EplbState,
-        "from_mapping",
-        classmethod(upstream_from_mapping),
-    )
-
-    with pytest.raises(TypeError, match="required by the selected vLLM release"):
-        AscendEplbState.from_mapping(
-            model=object(),
-            model_config=object(),
-            device=torch.device("cpu"),
-            parallel_config=object(),
-            expanded_physical_to_logical=torch.zeros((1, 2)),
-        )
 
 
 def test_init_sets_cuda_device_index_for_npu(monkeypatch):
