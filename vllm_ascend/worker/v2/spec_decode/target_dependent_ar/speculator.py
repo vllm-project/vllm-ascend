@@ -49,6 +49,7 @@ from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAMetadata
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 from vllm_ascend.compilation.updatable_graph import ContextSource, SharedSource
+from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
 from vllm_ascend.utils import model_supports_dcp
 from vllm_ascend.worker.dcp_utils import DCPManager
 from vllm_ascend.worker.v2.aclgraph_utils import _get_graph_update_backend
@@ -205,12 +206,21 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         loading_config.parallel_config = self.draft_vllm_config.parallel_config
         self.vllm_config = loading_config
         try:
-            draft_model = super().load_draft_model(
-                target_model,
-                target_attn_layer_names,
-            )
+            # Upstream passes the draft ModelConfig separately to the loader,
+            # so the active VllmConfig can still identify the target runner.
+            with mrv2_draft_routing_context(self.draft_vllm_config):
+                draft_model = super().load_draft_model(
+                    target_model,
+                    target_attn_layer_names,
+                )
         finally:
             self.vllm_config = target_config
+        # Weight post-processing can determine the final quantization type.
+        self.draft_vllm_config.model_config.__dict__["draft_moe_quant_types"] = {
+            layer.layer_name: layer.quant_type
+            for layer in draft_model.modules()
+            if isinstance(layer, AscendRoutedExperts)
+        }
         self._maybe_remove_d2t(draft_model)
         return draft_model
 

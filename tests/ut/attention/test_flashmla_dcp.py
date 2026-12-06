@@ -332,8 +332,11 @@ def dspark_metadata_class(parent):
             "_update_draft_attn_metadata",
         }
     ]
+    draft_metadata = runpy.run_path(str(ROOT / "vllm_ascend/worker/v2/spec_decode/draft_metadata.py"))
     scope = dict(
         Parent=parent,
+        active_draft_request_count=draft_metadata["active_draft_request_count"],
+        draft_metadata_request_count=draft_metadata["draft_metadata_request_count"],
         AscendAttentionBackend=type("AscendAttentionBackend", (), {}),
         torch=torch,
         np=np,
