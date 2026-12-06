@@ -107,20 +107,23 @@ def ensure_memcache_transfer(protocol: str, local_rank_size: int) -> None:
         _skip_gate(gate, "memcache transfer gate: mfcli is not installed in the image")
     env = dict(os.environ)
     env.setdefault("MF_HYBM_ENABLE_4K_PAGE", "1")
+    # memfabric-hybrid 1.5 replaced --local-rank-size/--copysize with an
+    # explicit device list and a transfer direction; the old flags make the
+    # rank count parse as the positional target.
+    devices = ",".join(str(device) for device in range(local_rank_size))
     command = [
         "mfcli",
         "benchmark",
         "--protocol",
         protocol,
         "--device",
-        "0",
-        "--local-rank-size",
-        str(local_rank_size),
-        "--copysize",
-        "2097152",
+        devices,
+        "--direction",
+        "all",
+        "--block-size",
+        "2m",
         "--copy-count",
         "10",
-        "read",
     ]
     print(
         f"[{gate}] probe: cmd={' '.join(command)} "
