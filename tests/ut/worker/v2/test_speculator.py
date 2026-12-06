@@ -27,6 +27,7 @@ from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 from vllm_ascend.distributed.eplb.tensor_ops import make_allgather_mask
 from vllm_ascend.utils import pad_num_tokens
 from vllm_ascend.worker.v2.input_batch import AscendInputBuffers
+from vllm_ascend.worker.v2.spec_decode.draft_metadata import draft_metadata_request_count
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator import (
     AscendTargetDependentARSpeculator,
     gather,
@@ -207,14 +208,69 @@ def test_decode_skips_update_without_attn_metadata():
 
 
 def test_multi_step_decode_full_graph():
-    """Test multi-step decode with full graph execution."""
+    """A 10-row idle-DP dummy batch on an 8-row draft graph keeps row 8 empty.
+
+    Upstream drops the dummy rows the draft never prepared (7 of 10 target
+    rows), so the replay publishes 7 and rebuilds its metadata and FIA
+    parameters for those rows inside the 8-row captured capacity, leaving
+    the padding row with a zero KV length instead of borrowing the target
+    row length.
+    """
     speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
+    speculator.attn_architecture = "GQA"
+    speculator.use_dcp = False
+    speculator.draft_attn_layer_names = {"draft"}
+    speculator.num_speculative_steps = 3
+    speculator.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=1024))
+    speculator.input_batch = SimpleNamespace(
+        num_reqs=10,
+        seq_lens_np=np.arange(10, 20, dtype=np.int32),
+        seq_lens_cpu_upper_bound=torch.arange(10, 20, dtype=torch.int32),
+    )
+    speculator.input_buffers = SimpleNamespace(
+        draft_seq_lens_cpus=[
+            torch.arange(8, dtype=torch.int32),
+            torch.arange(8, dtype=torch.int32) + 1,
+        ]
+    )
+    speculator.model_state = SimpleNamespace(attn_metadata={"draft": object()})
+    per_step = SimpleNamespace(seq_lens_cpu=None, seq_lens_list=None, actual_seq_lengths_q=None)
+    speculator._build_uniform_attn_metadata = MagicMock(return_value={"draft": per_step})
+    speculator._get_seq_lens_cpu = MagicMock(return_value=torch.arange(8, dtype=torch.int32))
+
+    replayed: dict[str, Any] = {}
+
+    def replay(desc):
+        replayed["metadata"] = speculator.build_draft_attn_metadatas(desc.num_reqs, desc.num_tokens, False)
+        block_tables = torch.zeros(desc.num_reqs, 4, dtype=torch.int32)
+        replayed["params"] = speculator.build_fia_params(
+            desc.num_reqs, {"draft": SimpleNamespace(block_tables=block_tables)}, False
+        )
+
     speculator.decode_cudagraph_manager = MagicMock()
-    batch_desc = SimpleNamespace(cg_mode=CUDAGraphMode.FULL)
+    speculator.decode_cudagraph_manager.run_fullgraph.side_effect = replay
+    batch_desc = SimpleNamespace(cg_mode=CUDAGraphMode.FULL, num_reqs=8, num_tokens=8)
     with patch.object(TargetDependentARSpeculator, "_multi_step_decode") as parent_decode:
-        speculator._multi_step_decode(2, False, batch_desc, None)
+        speculator._multi_step_decode(7, False, batch_desc, None)
+
     speculator.decode_cudagraph_manager.run_fullgraph.assert_called_once_with(batch_desc)
+    assert speculator._draft_metadata_num_reqs is None
+    assert speculator.input_batch.num_reqs == 10
     parent_decode.assert_not_called()
+
+    kwargs = speculator._build_uniform_attn_metadata.call_args.kwargs
+    assert kwargs["num_reqs"] == 7
+    assert kwargs["batch_desc"].num_reqs == 8
+    assert replayed["metadata"][0]["draft"].seq_lens_list == [1, 2, 3, 4, 5, 6, 7, 0]
+
+    params = replayed["params"]
+    assert [entry["actual_seq_kvlen"] for entry in params] == [
+        [11, 12, 13, 14, 15, 16, 17, 0],
+        [12, 13, 14, 15, 16, 17, 18, 0],
+    ]
+    for entry in params:
+        assert len(entry["actual_seq_qlen"]) == 8
+        assert entry["block_table"].shape[0] == 8
 
 
 def test_multi_step_decode_non_full_graph():
@@ -503,6 +559,8 @@ def test_init_decode_draft_attn_metadatas_gqa():
     )
 
     assert len(result) == 2
+    assert speculator._build_uniform_attn_metadata.call_args.kwargs["num_reqs"] == 2
+    assert speculator._build_uniform_attn_metadata.call_args.kwargs["batch_desc"].num_reqs == 3
     assert result[0]["draft"].attn_state == AscendAttentionState.DecodeOnly
     assert torch.equal(
         result[0]["draft"].seq_lens_cpu,
@@ -585,15 +643,19 @@ def test_build_fia_params_mla_dcp_decode_uses_local_lengths():
     speculator.draft_vllm_config = SimpleNamespace(
         parallel_config=SimpleNamespace(decode_context_parallel_size=2, cp_kv_cache_interleave_size=1)
     )
-    speculator.input_batch = SimpleNamespace(num_reqs=2, seq_lens_np=np.array([10, 20]))
+    # Idle-DP dummy: the batch carries 5 rows, the draft prepared 2 in a 3-row graph.
+    speculator.input_batch = SimpleNamespace(num_reqs=5, seq_lens_np=np.array([10, 20, 30, 40, 50]))
     speculator.num_speculative_steps = 3
     speculator.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=32))
     speculator.draft_attn_layer_names = {"draft"}
     metadata = SimpleNamespace(decode=object(), external_flashmla=None)
-    with patch(
-        "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator.get_dcp_local_seq_lens",
-        side_effect=[torch.tensor([5, 10, 0]), torch.tensor([6, 11, 0])],
-    ) as local_lengths:
+    with (
+        patch(
+            "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator.get_dcp_local_seq_lens",
+            side_effect=[torch.tensor([5, 10, 0]), torch.tensor([6, 11, 0])],
+        ) as local_lengths,
+        draft_metadata_request_count(speculator, 2),
+    ):
         result = speculator.build_fia_params(3, {"draft": metadata}, False)
 
     assert result == [
