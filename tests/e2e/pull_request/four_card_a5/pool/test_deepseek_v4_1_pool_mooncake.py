@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
-"""Pool A/B watch for DeepSeek-V4.1-Flash DP4 x TP2 + DSpark5 on eight A5 dies."""
+"""Pool A/B watch for DeepSeek-V4.1-Flash DP4 x PP2 x TP1 + DSpark5 on eight A5 dies."""
 
 import os
 from contextlib import ExitStack, contextmanager
@@ -30,7 +30,10 @@ MODEL = os.environ.get(
 )
 
 DATA_PARALLEL_SIZE = 4
-TENSOR_PARALLEL_SIZE = 2
+# mixed_quant_sparse_flash_mla only accepts 64 query heads per rank, so TP
+# stays 1 and PP2 provides the layer split instead of TP2.
+TENSOR_PARALLEL_SIZE = 1
+PIPELINE_PARALLEL_SIZE = 2
 NUM_SPECULATIVE_TOKENS = 5
 POOL_LCM_BLOCK_SIZE = 16384
 POOL_PROMPT_TOKENS = POOL_LCM_BLOCK_SIZE + 4
@@ -38,7 +41,7 @@ POOL_PROMPT_TOKENS = POOL_LCM_BLOCK_SIZE + 4
 POOL_PERF_PROMPT_TOKENS = 2 * POOL_LCM_BLOCK_SIZE + 2 * POOL_LCM_BLOCK_SIZE // 9
 POOL_MAX_MODEL_LEN = max(POOL_PROMPT_TOKENS, POOL_PERF_PROMPT_TOKENS) + 128
 POOL_BATCHED_TOKENS = 4096
-CASE_NAME = "dsv4_1_dp4_tp2_dspark_mooncake"
+CASE_NAME = "dsv4_1_dp4_pp2_dspark_mooncake"
 
 POOL_KV_TRANSFER_CONFIG = {
     "kv_connector": "AscendStoreConnector",
@@ -101,6 +104,7 @@ def _leg(use_pool: bool, case_name: str):
         kwargs: dict[str, Any] = dict(
             data_parallel_size=DATA_PARALLEL_SIZE,
             tensor_parallel_size=TENSOR_PARALLEL_SIZE,
+            pipeline_parallel_size=PIPELINE_PARALLEL_SIZE,
             enable_expert_parallel=True,
             max_model_len=POOL_MAX_MODEL_LEN,
             max_num_batched_tokens=POOL_BATCHED_TOKENS,
@@ -135,7 +139,7 @@ def _leg(use_pool: bool, case_name: str):
 @pytest.mark.e2e_coverage(
     arch="moe",
     feature="prefix_caching,dspark",
-    parallel="DP,TP,EP",
+    parallel="DP,PP,EP",
     deploy="pd_mix",
     hardware="A5",
     quantization="FP8",
@@ -150,7 +154,7 @@ def _leg(use_pool: bool, case_name: str):
         # select the in-board full-mesh path for the Mooncake store.
         "ASCEND_GLOBAL_RESOURCE_CONFIG": '{"comm_resource_config.link_priority":"PEER2PEER"}',
         "ASCEND_LOCAL_COMM_RES": '{"version":"1.3"}',
-        # DP4 x TP2 settings mirrored from PR #22258's known-good A5 config.
+        # DP4 x PP2 settings mirrored from PR #22258's known-good A5 config.
         "HCCL_OP_EXPANSION_MODE": "CCU_SCHED",
         "HCCL_BUFFSIZE": "1600",
         "HCCL_CONNECT_TIMEOUT": "1200",
@@ -162,7 +166,7 @@ def _leg(use_pool: bool, case_name: str):
     },
 )
 @wait_until_npu_memory_free(target_free_percentage=0.8)
-def test_deepseek_v4_1_flash_dp4_tp2_dspark_pool_watch() -> None:
+def test_deepseek_v4_1_flash_dp4_pp2_dspark_pool_watch() -> None:
     tokenizer = AutoTokenizer.from_pretrained(MODEL, trust_remote_code=True)
     prompt_ids = build_pool_accuracy_prompt(tokenizer, POOL_PROMPT_TOKENS, POOL_MAX_MODEL_LEN)
 
