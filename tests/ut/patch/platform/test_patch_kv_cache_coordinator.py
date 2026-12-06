@@ -39,7 +39,7 @@ from typing import Any
 
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec, MambaSpec
 
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.patch.platform import patch_kv_cache_coordinator as mod
@@ -81,21 +81,23 @@ class _FakeBlockPool:
 
 
 class _FakeFAManager:
-    def __init__(self):
+    def __init__(self, block_size: int):
+        self.block_size = block_size
         self.use_eagle = False
 
 
 class _FakeMambaManager:
-    def __init__(self):
+    def __init__(self, block_size: int):
+        self.block_size = block_size
         self.use_eagle = False
         self.drop_eagle_checkpoint_block = False
 
 
-def _fake_manager_factory(**kwargs):
-    spec = kwargs["kv_cache_spec"]
-    if isinstance(spec, MambaSpec):
-        return _FakeMambaManager()
-    return _FakeFAManager()
+def _fake_manager_factory(*, kv_cache_spec: KVCacheSpec, dcp_world_size: int, **_kwargs: object):
+    block_size = kv_cache_spec.block_size * (dcp_world_size if kv_cache_spec.dcp_sharded else 1)
+    if isinstance(kv_cache_spec, MambaSpec):
+        return _FakeMambaManager(block_size)
+    return _FakeFAManager(block_size)
 
 
 def _hybrid_config(
@@ -178,6 +180,30 @@ def _make_coordinator(
 def test_coordinator_uses_resolved_retention_interval(monkeypatch, retention_interval):
     coordinator = _make_coordinator(monkeypatch, use_eagle=False, retention_interval=retention_interval)
     assert coordinator.retention_interval == retention_interval
+
+
+@pytest.mark.skipif(not vllm_version_is("0.34.0"), reason="Tests the vLLM 0.34.0 Ascend coordinator")
+@pytest.mark.parametrize("dcp_world_size", [1, 4])
+def test_group_block_sizes_reflect_replicated_draft_geometry(dcp_world_size):
+    target = replace(FA_SPEC, block_size=16)
+    draft = replace(target, is_draft=True, dcp_sharded=False)
+    kv_cache_config = KVCacheConfig(
+        num_blocks=16,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(["target"], target),
+            KVCacheGroupSpec(["draft"], draft),
+        ],
+    )
+    coordinator = mod.get_kv_cache_coordinator(
+        kv_cache_config,
+        max_model_len=1024,
+        dcp_world_size=dcp_world_size,
+        hash_block_size=16,
+        scheduler_block_size=16 * dcp_world_size,
+    )
+
+    assert coordinator.group_block_sizes == (16 * dcp_world_size, 16)
 
 
 # ---------------------------------------------------------------------------
