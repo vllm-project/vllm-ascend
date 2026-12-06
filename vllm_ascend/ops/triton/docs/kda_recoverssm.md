@@ -55,6 +55,61 @@
   RecoverSSM feature guide; low-level align arguments alone do not establish
   model support.
 
+### A5 parallel short-window Verify
+
+Kimi K3/K3.1 with RecoverSSM automatically uses the Cube/Vector Verify path on
+Ascend 950 when the Ascend TileLang backend is installed. This path supports
+BF16 activations, FP32 checkpoints, 128-wide keys and values, and speculative
+windows of four or eight tokens. It preserves the existing BF16 decay and
+normalized-key records and the existing post-sampling Commit implementation.
+Other devices, dtypes, widths, unsupported strides, and unwarmed graph
+specializations retain the recurrent Triton path. No new option or environment
+variable is required. The Ascend TileLang 0.1.15 APIs are validated.
+
+Following [PR #24470](https://github.com/vllm-project/vllm-ascend/pull/24470),
+the short recurrence is rewritten as an FP32 checkpoint projection for all
+tokens followed by a small triangular correction recurrence. Cube evaluates
+`[K_eff; Q_eff] @ checkpoint.T`. Two Vector subcores prepare independent heads,
+compute intra-window Gram coefficients, and solve the correction recurrence.
+A four-checkpoint L1 ring overlaps state loads with Cube work; two producer and
+consumer slots overlap preprocessing, projection, and output writes. The
+implementation uses the current `tilelang.ascend.language` API and native
+vector intrinsics, without a separate TileLang checkout or process-wide caches.
+
+Each layer owns its two FP32 scratch tensors, with shape
+`[2 * min(cube_cores, ceil(max_requests * heads / 2)), 2, 16, 128]` each. At 36
+Cube cores this is 2.25 MiB per layer. Calls using one layer's request records
+and scratch must remain ordered, as they already must for Commit. Different
+layers and worker devices have disjoint scratch. Verify leaves checkpoints
+unchanged and writes only valid request/token records. Null pages produce zero
+output and leave records untouched; odd head counts and partial windows keep
+the same producer/consumer handshakes. BF16 beta rows are padded internally to
+32-byte boundaries. Packed QKV is consumed through a view, without copies.
+
+Workers share compiled executors for identical checkpoint layouts. Startup
+registers the packed Kimi variants for every request count through the existing
+`JitWarmupRegistry`, after cache binding and before graph capture. Compile keys
+contain request count, packed layout, metadata/gate strides, gate mode and raw
+gate storage mode; flattened token extent is symbolic. This prevents
+recompilation for ragged lengths or page IDs. Other eligible eager layouts can
+compile once on first use; a cache miss during graph capture falls back to
+Triton rather than compiling inside capture. No activation or metadata values
+are copied to CPU for dispatch.
+
+Validation entry points are
+`tests/ut/ops/test_kda_parallel_verify.py`,
+`tests/ut/ops/test_kimi_kda_recoverssm.py`, and
+`tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_kda_parallel_verify_npu.py`.
+The NPU test compares output, corrections and derived records with an
+independent FP64 recurrence, checks raw records and untouched storage exactly,
+and feeds the records into the production Commit. It covers eager execution,
+graph replay with changed pages and values, all-null requests, padding,
+strided pages/metadata, both gate modes, zero vectors and very small norms.
+Accuracy uses the dtype-specific 99% mixed-tolerance and maximum-error criteria
+defined in the Triton contribution guide. Performance comparisons must keep
+DSpark settings identical: a run without speculative decoding does not execute
+Verify and cannot measure this optimization's incremental benefit.
+
 ## Parameters
 
 Notation: `B` speculative requests, `T` flattened tokens, `H` local heads,

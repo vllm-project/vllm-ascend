@@ -281,6 +281,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                 self.head_dim,
                 vllm_config.model_config.dtype,
                 self.conv1d.weight.device,
+                enable_parallel_verify=True,
             )
         self.uses_mixed_projection = uses_mixed_projection
         self._ascend_kda_state_copy = None
@@ -983,6 +984,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                     decay_cache=records.decay_cache,
                     normalized_key_cache=records.normalized_key_cache,
                     store_raw_gate=records.decay_cache is None,
+                    parallel_verify=getattr(records, "parallel_verify", None),
                 )
             else:
                 core_spec = self._run_recurrent(
