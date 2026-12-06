@@ -42,6 +42,14 @@ def _bool_env(name: str, default: bool) -> bool:
     raise ValueError(f"Invalid value for environment variable {name}: {raw!r}. Expected '0' or '1'.")
 
 
+def is_batch_invariant_enabled() -> bool:
+    """Return the current batch-invariance setting from vLLM."""
+    # setup.py loads this module to read build settings without requiring vLLM.
+    from vllm import envs as vllm_envs
+
+    return vllm_envs.VLLM_BATCH_INVARIANT
+
+
 # The begin-* and end* here are used by the documentation generator
 # to extract the used env vars.
 
