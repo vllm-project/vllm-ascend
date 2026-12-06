@@ -515,7 +515,7 @@ class NPUPlatform(Platform):
             return "vllm_ascend.attention.flash_attention_v3.AscendFlashAttentionBackend"
 
         backend_map = {
-            (True, False, False): "vllm_ascend.attention.mla_v1.AscendMLABackend",
+            (True, False, False): "vllm_ascend.attention.mla_v1.AscendFIABackend",
             (False, False, False): "vllm_ascend.attention.attention_v1.AscendAttentionBackend",
             (True, True, False): "vllm_ascend.attention.sfa_v1.AscendSFABackend",
             (True, False, True): "vllm_ascend.attention.dsa_v1.AscendDSABackend",
@@ -535,7 +535,7 @@ class NPUPlatform(Platform):
 
         if attn_selector_config.use_pcp:
             pcp_backend_map = {
-                (True, False, False): "vllm_ascend.attention.mla_v1.AscendMLABackend",
+                (True, False, False): "vllm_ascend.attention.mla_v1.AscendFIABackend",
                 (False, False, False): "vllm_ascend.attention.attention_v1.AscendAttentionBackend",
                 (True, True, False): "vllm_ascend.attention.sfa_v1.AscendSFABackend",
                 (True, False, True): "vllm_ascend.attention.dsa_v1.AscendDSABackend",

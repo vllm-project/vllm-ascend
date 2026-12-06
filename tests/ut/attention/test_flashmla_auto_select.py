@@ -60,7 +60,7 @@ def test_dense_layer_selects_backend_before_impl(monkeypatch, quantized, draft, 
 
     def platform_backend(head_size, dtype, kv_cache_dtype, **kwargs):
         assert head_size == 576 and kv_cache_dtype == "auto" and kwargs["use_mla"]
-        return mla_v1.AscendMLABackend
+        return mla_v1.AscendFIABackend
 
     monkeypatch.setattr(mla_v1, "enable_fa_quant", layer_quantization)
     monkeypatch.setattr(mla_v1, "get_attn_backend", platform_backend)
@@ -84,9 +84,11 @@ def test_dense_layer_selects_backend_before_impl(monkeypatch, quantized, draft, 
     if dcp_size == 2 and not quantized:
         flash = False
     backend = args["attn_backend"]
-    assert backend is (mla_v1.AscendFlashMLABackend if flash else mla_v1.AscendMLABackend)
+    assert backend is (mla_v1.AscendFlashMLABackend if flash else mla_v1.AscendFIABackend)
+    assert issubclass(backend, mla_v1.AscendMLABackend)
+    assert not issubclass(mla_v1.AscendFlashMLABackend, mla_v1.AscendFIABackend)
     assert backend.is_mla()
-    assert mla_v1.AscendFlashMLABackend.full_cls_name() != mla_v1.AscendMLABackend.full_cls_name()
+    assert mla_v1.AscendFlashMLABackend.full_cls_name() != mla_v1.AscendFIABackend.full_cls_name()
     assert issubclass(backend.get_builder_cls(), mla_v1.AscendFlashMLAMetadataBuilder) is flash
     assert issubclass(backend.get_builder_cls(), AscendMlaDCPMetadataBuilder) is (dcp_size > 1)
     if dcp_size == 1:
@@ -101,7 +103,7 @@ def test_layer_preserves_explicit_and_sparse_selection(monkeypatch, use_sparse, 
     args = {}
     monkeypatch.setattr(mla_v1.MLAAttention, "__init__", lambda self, **kwargs: args.update(kwargs))
     monkeypatch.setattr(mla_v1, "get_attn_backend", lambda *a, **kw: pytest.fail("unexpected dense selection"))
-    backend = mla_v1.AscendMLABackend if explicit else None
+    backend = mla_v1.AscendFIABackend if explicit else None
     mla_v1.AscendMLAAttention(8, 1.0, 128, 64, 128, None, 512, None, use_sparse=use_sparse, attn_backend=backend)
     assert args["attn_backend"] is backend and args["use_sparse"] is use_sparse
     assert "mla_quantization" not in args
@@ -113,7 +115,7 @@ def test_selected_builder_creates_decode_state(monkeypatch, mode, dcp):
     from unittest.mock import Mock
 
     monkeypatch.setattr(mla_v1, "is_dcp_enabled", lambda: dcp)
-    backend = mla_v1.AscendFlashMLABackend if mode in ("flash", "quant_flash") else mla_v1.AscendMLABackend
+    backend = mla_v1.AscendFlashMLABackend if mode in ("flash", "quant_flash") else mla_v1.AscendFIABackend
     cls = backend.get_builder_cls()
     builder = cls.__new__(cls)
     builder.use_a3_mla_sink = mode == "a3"

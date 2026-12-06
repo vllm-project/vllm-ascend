@@ -15,7 +15,7 @@ from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
 from vllm_ascend.attention.dsa_v1 import AscendDSABackend, AscendDSAMetadata
-from vllm_ascend.attention.mla_v1 import AscendFlashMLABackend, AscendMLABackend
+from vllm_ascend.attention.mla_v1 import AscendFIABackend, AscendFlashMLABackend
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAMetadata
 from vllm_ascend.models.kimi_k3 import kimi_k3_dspark
 from vllm_ascend.models.kimi_k3.kimi_k3 import AscendKimiLinearModel
@@ -43,7 +43,7 @@ def make_speculator():
     spec.pcp_manager = None
     spec.enable_adaptive_verification = False
     spec.attn_architecture = "MLA"
-    spec.attn_backends = {name: AscendMLABackend for name in ("draft.0", "draft")}
+    spec.attn_backends = {name: AscendFIABackend for name in ("draft.0", "draft")}
     spec.use_flashmla = False
     spec.use_dcp = False
     spec.requires_non_causal = True
@@ -114,15 +114,15 @@ def make_draft(config):
     return draft
 
 
-class DerivedMLABackend(AscendMLABackend):
+class DerivedMLABackend(AscendFIABackend):
     pass
 
 
-@pytest.mark.parametrize("target_backend", [AscendMLABackend, AscendAttentionBackend])
+@pytest.mark.parametrize("target_backend", [AscendFIABackend, AscendAttentionBackend])
 @pytest.mark.parametrize(
     "draft_backend,expected",
     [
-        (AscendMLABackend, "MLA"),
+        (AscendFIABackend, "MLA"),
         (DerivedMLABackend, "MLA"),
         (AscendFlashMLABackend, "MLA"),
         (AscendAttentionBackend, "GQA"),
@@ -141,14 +141,14 @@ def test_shared_speculator_selects_draft_backend(monkeypatch, target_backend, dr
 )
 def test_dspark_flashmla_selection_requires_all_mla_groups(monkeypatch, choices, expected):
     monkeypatch.setattr(
-        "vllm_ascend.worker.v2.spec_decode.dflash.speculator._get_graph_update_backend", lambda _: AscendMLABackend
+        "vllm_ascend.worker.v2.spec_decode.dflash.speculator._get_graph_update_backend", lambda _: AscendFIABackend
     )
-    spec = initialize_attention(monkeypatch, AscendMLABackend, flashmla_choices=choices)
+    spec = initialize_attention(monkeypatch, AscendFIABackend, flashmla_choices=choices)
     assert spec.attn_architecture == "MLA"
     assert spec.use_flashmla is expected
 
 
-def initialize_attention(monkeypatch, draft_backend, target_backend=AscendMLABackend, flashmla_choices=(False,)):
+def initialize_attention(monkeypatch, draft_backend, target_backend=AscendFIABackend, flashmla_choices=(False,)):
     monkeypatch.setattr(draft_backend, "get_impl_cls", staticmethod(lambda: object))
     monkeypatch.setattr(DSparkSpeculator, "__init__", lambda self, config, device: setattr(self, "vllm_config", config))
     monkeypatch.setattr(shared, "build_dspark_draft_config", lambda config: config)

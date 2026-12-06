@@ -1,3 +1,4 @@
+from abc import abstractmethod
 from copy import copy
 from dataclasses import dataclass, fields, replace
 from typing import Any, ClassVar, NamedTuple, TypeVar
@@ -124,11 +125,7 @@ def _quantize_flashmla_kv_rows(pages, num_tokens, scale):
 
 
 class AscendMLABackend(AttentionBackend):
-    """Default dense MLA backend for the FIA path.
-
-    During automatic selection, the platform returns this class as the candidate.
-    AscendMLAAttention selects AscendFlashMLABackend for eligible layers.
-    """
+    """Shared cache page geometry and capabilities for dense MLA backends."""
 
     accept_output_buffer: bool = True
 
@@ -177,6 +174,15 @@ class AscendMLABackend(AttentionBackend):
     @staticmethod
     def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int]:
         return [128]
+
+    @staticmethod
+    @abstractmethod
+    def _cache_components(spec: AscendMLAAttentionSpec) -> tuple[tuple[int, ...], tuple[torch.dtype, ...]]:
+        raise NotImplementedError
+
+
+class AscendFIABackend(AscendMLABackend):
+    """Default dense MLA backend for the FIA path."""
 
     @staticmethod
     def get_name() -> str:
@@ -369,7 +375,7 @@ class AscendMLAAttention(MLAAttention):
                 num_heads=num_heads,
                 has_sliding_window=sliding_window is not None,
             )
-            if attn_backend is AscendMLABackend:
+            if attn_backend is AscendFIABackend:
                 config = get_current_vllm_config()
                 quantization = _mla_quantization(
                     config,

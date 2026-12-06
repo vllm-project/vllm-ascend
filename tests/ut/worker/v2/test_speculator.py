@@ -22,7 +22,7 @@ from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
 from vllm_ascend.attention.context_parallel.common_cp import CPKVScope
 from vllm_ascend.attention.dsa_v1 import AscendDSABackend
-from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAMetadata
+from vllm_ascend.attention.mla_v1 import AscendFIABackend, AscendMLAMetadata
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 from vllm_ascend.distributed.eplb.tensor_ops import make_allgather_mask
 from vllm_ascend.utils import pad_num_tokens
@@ -611,7 +611,7 @@ def test_set_attn_detects_architecture():
     """Test detection of the attention architecture."""
     cases = [
         (AscendDSABackend, "DSA"),
-        (AscendMLABackend, "MLA"),
+        (AscendFIABackend, "MLA"),
         (AscendSFABackend, "SFA"),
         (AscendAttentionBackend, "GQA"),
     ]

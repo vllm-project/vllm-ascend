@@ -13,7 +13,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayout, KVCacheTens
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
-from vllm_ascend.attention.mla_v1 import AscendMLABackend
+from vllm_ascend.attention.mla_v1 import AscendFIABackend
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, UniformTypeKVCacheSpecs
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
@@ -104,7 +104,7 @@ def allocate_paired_runtime_cache(monkeypatch, plan, specs):
         elif isinstance(spec, AscendSFAIndexerCacheSpec):
             backend = AscendSFAIndexerBackend
         elif spec.is_draft:
-            backend = AscendMLABackend
+            backend = AscendFIABackend
         else:
             backend = AscendSFABackend
         layers[name] = SimpleNamespace(get_attn_backend=lambda backend=backend: backend)

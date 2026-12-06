@@ -27,8 +27,8 @@ import vllm_ascend.worker.v2.spec_decode.dflash.speculator as dflash_speculator_
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.context_parallel.mla_cp import AscendMlaDCPImpl
 from vllm_ascend.attention.mla_v1 import (
+    AscendFIABackend,
     AscendFlashMLABackend,
-    AscendMLABackend,
     AscendMLADecodeMetadata,
     AscendMLAImpl,
     AscendMLAMetadata,
@@ -48,11 +48,11 @@ from vllm_ascend.worker.v2.spec_decode.dflash.speculator import AscendDFlashSpec
 def test_windowed_mla_draft_layers(monkeypatch, impl_cls, causal, band, error):
     window = impl_cls.__new__(impl_cls)
     window.sliding_window = 1024
-    backend = AscendFlashMLABackend if band else AscendMLABackend
+    backend = AscendFlashMLABackend if band else AscendFIABackend
     layers = {"window": SimpleNamespace(impl=window, get_attn_backend=lambda: backend)}
     full = AscendMLAImpl.__new__(AscendMLAImpl)
     full.sliding_window = None
-    layers["full"] = SimpleNamespace(impl=full, get_attn_backend=lambda: AscendMLABackend)
+    layers["full"] = SimpleNamespace(impl=full, get_attn_backend=lambda: AscendFIABackend)
 
     spec = _spec([0])
     spec.context_kv_only = False
@@ -93,7 +93,7 @@ def _spec(lengths):
     spec = AscendDFlashSpeculator.__new__(AscendDFlashSpeculator)
     spec.attn_architecture = "MLA"
     spec.use_flashmla = False
-    spec.attn_backends = {"draft.0": AscendMLABackend}
+    spec.attn_backends = {"draft.0": AscendFIABackend}
     spec.input_buffers = SimpleNamespace(
         seq_lens=torch.tensor(lengths, dtype=torch.int32),
         positions=torch.zeros(64),
@@ -160,7 +160,7 @@ def test_window_at_model_limit_preserves_valid_draft_rows(monkeypatch, mode):
     num_rows = 3 if mode == CUDAGraphMode.FULL else 2
     spec = _spec([4096, 2048, 0][:num_rows])
     spec._windowed_fia_layers = ("window",)
-    spec.attn_backends = dict.fromkeys(("window", "full"), AscendMLABackend)
+    spec.attn_backends = dict.fromkeys(("window", "full"), AscendFIABackend)
     monkeypatch.setattr(AscendDFlashSpeculator, "max_model_len", 4096, raising=False)
     spec.draft_max_seq_len = 4096
     spec.num_speculative_steps = 7
