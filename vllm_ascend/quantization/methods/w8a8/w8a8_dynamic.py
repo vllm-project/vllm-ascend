@@ -24,7 +24,7 @@ from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.triton_utils import HAS_TRITON
 
-from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.ascend_config import get_ascend_config, is_mega_moe_decode_only
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType, use_cann_megamoe
 from vllm_ascend.distributed.parallel_state import get_mc2_group
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
@@ -342,7 +342,9 @@ class AscendW8A8DynamicFusedMoEMethod(AscendMoEScheme):
             # reads the fp32 scale copy during forward.
             activation = getattr(layer, "activation", "silu")
             activation = getattr(activation, "value", activation)
-            if activation != "swigluoai_uninterleave":
+            # Decode-only MegaMoe keeps the standard MLP layout for prefill:
+            # the non-MegaMoe grouped-matmul path reads this fp32 scale copy.
+            if activation != "swigluoai_uninterleave" and not is_mega_moe_decode_only():
                 del layer.w13_weight_scale_fp32
 
     def _get_mlp_weights(self, layer: torch.nn.Module) -> tuple:
