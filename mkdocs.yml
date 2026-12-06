@@ -301,7 +301,7 @@ nav:
         - user_guide/configuration/env_vars.md
         - user_guide/configuration/additional_config.md
         - user_guide/configuration/runtime_config.md
-        - user_guide/ms_service_metric.md
+        - user_guide/configuration/ms_service_metric.md
         - user_guide/configuration/encoder_cache_manager.md
     - Feature Guide:
         - user_guide/feature_guide/index.md
