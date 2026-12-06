@@ -1,10 +1,11 @@
 import ast
 from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 import numpy as np
 import pytest
@@ -36,6 +37,7 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAImpl
 from vllm_ascend.model_executor.offloader import AscendPrefetchOffloader
+from vllm_ascend.worker.v2 import model_runner as ascend_model_runner
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
@@ -97,6 +99,67 @@ def _make_runner(*args, **kwargs):
     # these tests focus on buffer refresh / upstream passthrough only.
     runner.kv_cache_config = SimpleNamespace(kv_cache_groups=[])
     return runner
+
+
+def test_reload_without_draft_uses_upstream_runner():
+    runner = _make_runner()
+    with patch.object(GPUModelRunner, "reload_weights", autospec=True) as reload:
+        runner.reload_weights(weights_path="/target")
+    reload.assert_called_once_with(runner, None, "/target", True)
+
+
+def test_reload_joint_checkpoints_preserves_draft_config_and_refreshes_caches():
+    @dataclass
+    class ModelConfig:
+        model: str
+
+    @dataclass
+    class Config:
+        speculative_config: object
+        model_config: ModelConfig
+        load_config: object
+        lora_config: object
+
+    runner = _make_runner()
+    runner.is_last_pp_rank = True
+    draft = torch.nn.Module()
+    runner.get_draft_model = Mock(return_value=draft)
+    runner.draft_context = nullcontext
+    runner.on_target_weights_replaced = Mock()
+    runner.reset_encoder_cache = Mock()
+    runner.reset_mm_cache = Mock()
+    spec = SimpleNamespace(
+        draft_model_config=ModelConfig("/draft"),
+        prefill_context_kv_only=False,
+        apply_draft_overrides=lambda config: config,
+    )
+    runner.vllm_config = Config(spec, ModelConfig("/target"), object(), object())
+    draft_load_config = object()
+    ops = Mock()
+
+    with (
+        patch.object(ascend_model_runner, "set_current_vllm_config", return_value=nullcontext()),
+        patch.object(ascend_model_runner, "get_draft_load_config", return_value=draft_load_config),
+        patch.object(ascend_model_runner, "reload_weights", ops.reload_weights),
+        patch.object(ascend_model_runner, "share_source_lm_heads", ops.share_source_lm_heads),
+        patch.object(ascend_model_runner, "restore_quantized_lm_heads", ops.restore_quantized_lm_heads),
+    ):
+        runner.reload_weights(weights_path="/target-B", draft_weights_path="/draft-B")
+
+    draft_config = ops.reload_weights.call_args.args[0]
+    assert draft_config.model_config == spec.draft_model_config
+    assert draft_config.model_config is not spec.draft_model_config
+    assert draft_config.load_config is draft_load_config
+    assert draft_config.lora_config is None
+    assert ops.mock_calls == [
+        call.reload_weights(runner.vllm_config, runner.get_model(), None, "/target-B", True),
+        call.share_source_lm_heads(draft),
+        call.reload_weights(draft_config, draft, None, "/draft-B", True),
+        call.restore_quantized_lm_heads(draft, refresh=False),
+    ]
+    runner.on_target_weights_replaced.assert_called_once_with()
+    runner.reset_encoder_cache.assert_called_once_with()
+    runner.reset_mm_cache.assert_called_once_with()
 
 
 @pytest.mark.parametrize(

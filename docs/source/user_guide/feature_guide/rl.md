@@ -209,6 +209,11 @@ curl -fsS -X POST http://127.0.0.1:8000/collective_rpc \
     -d '{"method":"reload_weights","kwargs":{"weights_path":"/path/to/updated-checkpoint","is_checkpoint_format":true}}'
 ```
 
+On Model Runner V2 with an active draft model, pass `draft_weights_path` alongside
+`weights_path` to reload both checkpoints during the same pause. Use checkpoint-format
+weights and paths readable by the workers. For MTP models that store both sets of weights
+in one checkpoint, pass the same checkpoint directory in both arguments.
+
 Resume generation after the update succeeds. If an update fails after some
 weights have been replaced, keep generation paused and restore a complete
 checkpoint before serving requests.
