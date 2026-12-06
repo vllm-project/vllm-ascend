@@ -39,6 +39,10 @@ import vllm_ascend.patch.worker.patch_mamba_utils  # noqa
 import vllm_ascend.patch.worker.patch_bind_kv_cache  # noqa
 import vllm_ascend.patch.worker.patch_step3p5  # noqa
 
+# Model-specific and self-guarding: import it on every profile so a stale
+# STANDARD_WORKER_PATCHES gate cannot silently drop it.
+import vllm_ascend.patch.worker.patch_qwen2vl_vision  # noqa
+
 if get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PATCHES):
     import vllm_ascend.patch.worker.patch_qwen3_5  # noqa
     import vllm_ascend.patch.worker.patch_qwen3_dflash  # noqa

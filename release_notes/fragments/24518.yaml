@@ -1,0 +1,6 @@
+pr: 24518
+entries:
+  - category: performance
+    text: The Qwen2-VL vision encoder on Atlas A2 (910B) devices now runs a fused QKV split + RoPE Triton kernel in Qwen2VisionAttention, removing the per-layer intermediate buffers and extra kernel launches from the prefill path of Qwen2-VL-family document-parsing models such as MinerU2.5-Pro. No user action is required; devices without the capability and TP>1 deployments keep the upstream path.
+    model: mineru2.5-pro
+    hardware: [A2]
