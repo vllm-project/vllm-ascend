@@ -1,0 +1,161 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
+"""A5 single-card mooncake KV-pool A/B watch for Qwen3.6-27B W8A8C8.
+
+The A5 nightly suite already serves ``Eco-Tech/Qwen3.6-27B-w8a8c8-mxfp8`` on
+the a5-8 runner with TP1, so this watch reuses that checkpoint and only claims
+one die. The single-node 950 pod has no usable out-of-frame CLOS plane, so the
+Mooncake store selects the in-board full-mesh path with ``PEER2PEER``.
+"""
+
+import os
+from contextlib import ExitStack, contextmanager
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+from transformers import AutoTokenizer
+from vllm import SamplingParams
+from vllm.utils.network_utils import get_open_port
+
+from tests.e2e.common.kv_pool.config import MooncakeKVPoolConfig
+from tests.e2e.common.single_node.kv_pool_runtime import SingleNodeMooncakeManager
+from tests.e2e.conftest import VllmRunner, wait_until_npu_memory_free
+from tests.e2e.pull_request.kv_pool_watch import (
+    POOL_SECRET,
+    build_pool_accuracy_prompt,
+    run_pool_ab,
+    run_pool_hit_sequence,
+)
+from vllm_ascend.utils import vllm_version_is
+
+MODEL = os.environ.get("QWEN36_POOL_MODEL", "Eco-Tech/Qwen3.6-27B-w8a8c8-mxfp8")
+
+POOL_PROMPT_TOKENS = 16388
+# Qwen3.6-27B has 16 x (3 Gated DeltaNet + 1 gated attention) layers; its
+# hybrid KV groups share an 896-token lcm. The C8 KV cache requires the
+# engine block size to stay at the documented 512-token multiple.
+POOL_LCM_BLOCK_SIZE = 896
+POOL_BLOCK_SIZE = 512
+POOL_PERF_PROMPT_TOKENS = 10 * POOL_LCM_BLOCK_SIZE
+POOL_MAX_MODEL_LEN = max(POOL_PROMPT_TOKENS, POOL_PERF_PROMPT_TOKENS) + 128
+# Pilot floor: the exact C8 hit-token count is calibrated after the first run.
+MIN_POOL_HIT_TOKENS = 8 * POOL_BLOCK_SIZE
+CASE_NAME = "qwen36_27b_w8a8c8_tp1_mooncake"
+
+POOL_KV_TRANSFER_CONFIG = {
+    "kv_connector": "AscendStoreConnector",
+    "kv_role": "kv_both",
+    "kv_connector_extra_config": {
+        "backend": "mooncake",
+        "lookup_rpc_port": "1",
+        "use_layerwise": False,
+    },
+}
+
+
+def _build_pool_config() -> MooncakeKVPoolConfig:
+    return MooncakeKVPoolConfig(
+        config={
+            "metadata_server": "P2PHANDSHAKE",
+            "protocol": "ascend",
+            "global_segment_size": "4GB",
+            "local_buffer_size": "1GB",
+            "preferred_segment": False,
+            "prefer_alloc_in_same_node": True,
+        },
+        master_port=get_open_port(),
+        metrics_port=get_open_port(),
+    )
+
+
+@contextmanager
+def _leg(use_pool: bool, case_name: str):
+    """Leg A enables the mooncake pool; leg B keeps everything else identical."""
+    with ExitStack() as stack:
+        kwargs: dict[str, Any] = dict(
+            tensor_parallel_size=1,
+            quantization="ascend",
+            kv_cache_dtype="mxfp8",
+            block_size=POOL_BLOCK_SIZE,
+            max_model_len=POOL_MAX_MODEL_LEN,
+            max_num_seqs=32,
+            max_num_batched_tokens=16384,
+            gpu_memory_utilization=0.85,
+            enable_prefix_caching=True,
+            enable_chunked_prefill=True,
+            async_scheduling=True,
+            seed=1024,
+            disable_log_stats=False,
+            **({"mamba_cache_mode": "align"} if vllm_version_is("0.34.0") else {}),
+            compilation_config={"cudagraph_mode": "FULL_DECODE_ONLY"},
+        )
+        if use_pool:
+            pool = stack.enter_context(SingleNodeMooncakeManager(_build_pool_config(), case_name))
+            stack.enter_context(patch.dict(os.environ, pool.server_envs))
+            kwargs["kv_transfer_config"] = POOL_KV_TRANSFER_CONFIG
+        yield stack.enter_context(VllmRunner(MODEL, **kwargs))
+
+
+@pytest.mark.e2e_model(MODEL)
+@pytest.mark.e2e_coverage(
+    arch="dense",
+    feature="kvpp,chunked_prefill,prefix_caching",
+    parallel="TP",
+    deploy="pd_mix",
+    hardware="A5",
+    quantization="W8A8",
+    graph_mode="full_decode_only",
+)
+@patch.dict(
+    os.environ,
+    {
+        "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
+        "PYTHONHASHSEED": "0",
+        "ASCEND_LOCAL_COMM_RES": '{"version":"1.3"}',
+        # The single-node 950 pod has no usable out-of-frame CLOS plane, so
+        # select the in-board full-mesh path for the Mooncake store.
+        "ASCEND_GLOBAL_RESOURCE_CONFIG": '{"comm_resource_config.link_priority":"PEER2PEER"}',
+        "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
+    },
+)
+@wait_until_npu_memory_free(target_free_percentage=0.8)
+def test_qwen36_27b_w8a8c8_tp1_mooncake_pool_ab_a5() -> None:
+    tokenizer = AutoTokenizer.from_pretrained(MODEL, trust_remote_code=True)
+    prompt_ids = build_pool_accuracy_prompt(tokenizer, POOL_PROMPT_TOKENS, POOL_MAX_MODEL_LEN)
+
+    def _accuracy(runner) -> None:
+        sampling = SamplingParams(temperature=0.0, max_tokens=16)
+        outputs = runner.generate(["Hello, my name is"], sampling)
+        assert outputs and outputs[0][1] and outputs[0][1][0].strip()
+
+    def _hit(runner) -> dict:
+        return run_pool_hit_sequence(
+            runner,
+            block_size=POOL_BLOCK_SIZE,
+            prompt_tokens=POOL_PROMPT_TOKENS,
+            prompt_ids=prompt_ids,
+            lcm_block_size=POOL_LCM_BLOCK_SIZE,
+            min_hit_tokens=MIN_POOL_HIT_TOKENS,
+            reset_local_cache=True,
+            check_output=False,
+            answer_secret=POOL_SECRET,
+            tag="qwen36-a5",
+        )
+
+    run_pool_ab(
+        case_name=CASE_NAME,
+        build_leg=_leg,
+        accuracy=_accuracy,
+        hit=_hit,
+        prompt_tokens=POOL_PROMPT_TOKENS,
+        prompt_ids=prompt_ids,
+        perf_prompt_tokens=POOL_PERF_PROMPT_TOKENS,
+        token_identity=False,
+        # The first A5 run records the pool path and hit floor; calibrate the
+        # throughput gate from that measurement before enabling it.
+        gate=False,
+        pool_first=True,
+        perf_reset_local=True,
+        perf_seed_concurrency=True,
+    )
