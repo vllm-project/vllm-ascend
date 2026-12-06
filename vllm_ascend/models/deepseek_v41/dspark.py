@@ -55,7 +55,7 @@ from vllm_ascend.models.deepseek_v41.model import (
 )
 from vllm_ascend.ops.rope_dsv4 import ComplexExpRotaryEmbedding, get_cos_and_sin_dsa
 from vllm_ascend.utils import normalize_deepseek_v41_config
-from vllm_ascend.worker.dspark_utils import is_dspark_prefill_context_only
+from vllm_ascend.worker.dspark_utils import is_dspark_prefill_context_only_requested
 
 from .model import DeepseekV41MixtureOfExperts, DeepseekV41MoE
 
@@ -232,7 +232,9 @@ class DeepseekV41DSparkModel(torch.nn.Module):
         self.target_layer_ids = list(config.dspark_target_layer_ids)
         self.num_dspark_layers = _get_dspark_num_mtp_layers(config)
         self.mtp_start_layer_idx = config.num_hidden_layers
-        self.prefill_context_only = is_dspark_prefill_context_only(vllm_config)
+        self.prefill_context_only = is_dspark_prefill_context_only_requested(
+            vllm_config
+        )
         if self.prefill_context_only:
             self.layers = nn.ModuleDict(
                 {
@@ -481,6 +483,8 @@ class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts,
     draft_id_to_target_id = None
 
     packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
+
+    supports_prefill_context_only = True
 
     def __init__(self, *, vllm_config, prefix="") -> None:
         super().__init__()

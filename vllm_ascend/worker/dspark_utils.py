@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING
 
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import get_eagle3_aux_layers_from_config
 
-from vllm_ascend.utils import is_deepseek_v41
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -42,8 +41,8 @@ def get_dspark_aux_layer_ids(vllm_config: VllmConfig) -> tuple[int, ...]:
     return tuple(layer_ids)
 
 
-def is_dspark_prefill_context_only(vllm_config: VllmConfig) -> bool:
-    """Check whether a supported DeepSeek V4.1 prefill worker opts into context-only loading."""
+def is_dspark_prefill_context_only_requested(vllm_config: VllmConfig) -> bool:
+    """Check whether a supported worker requested context-only loading."""
     spec = getattr(vllm_config, "speculative_config", None)
     transfer = getattr(vllm_config, "kv_transfer_config", None)
     if spec is None or transfer is None:
@@ -51,12 +50,12 @@ def is_dspark_prefill_context_only(vllm_config: VllmConfig) -> bool:
     extra = transfer.kv_connector_extra_config or {}
     enabled = extra.get("dspark_prefill_context_only", False)
     if type(enabled) is not bool:
-        raise ValueError("kv_connector_extra_config.dspark_prefill_context_only must be a boolean")
+        raise ValueError(
+            "kv_connector_extra_config.dspark_prefill_context_only must be a boolean"
+        )
     if not enabled:
         return False
-    model = vllm_config.model_config
-    hf = getattr(model, "hf_text_config", None)
-    if spec.method != "dspark" or not is_deepseek_v41(hf) or not transfer.is_kv_producer or transfer.is_kv_consumer:
+    if spec.method != "dspark" or not transfer.is_kv_producer or transfer.is_kv_consumer:
         return False
 
     # SFA connector validation requires the full draft attention type.

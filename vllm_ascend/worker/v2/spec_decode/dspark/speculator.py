@@ -41,7 +41,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context impor
 )
 from vllm_ascend.utils import embedding_tp_enable, lmhead_tp_enable, lmhead_tp_max_num_logits, vllm_version_is
 from vllm_ascend.worker.dcp_utils import DCPManager
-from vllm_ascend.worker.dspark_utils import is_dspark_prefill_context_only
+from vllm_ascend.worker.dspark_utils import is_dspark_prefill_context_only_requested
 from vllm_ascend.worker.v2.attn_utils import (
     build_attn_metadata_factory,
     build_attn_metadata_wrapper,
@@ -76,10 +76,12 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         vllm_config = build_dspark_draft_config(vllm_config)
-        self.prefill_context_only = is_dspark_prefill_context_only(vllm_config)
+        self.prefill_context_only_requested = (
+            is_dspark_prefill_context_only_requested(vllm_config)
+        )
+        self.prefill_context_only = False
         super().__init__(vllm_config, device)
-        # Context-only prefill does not sample draft tokens.
-        if not self.prefill_context_only:
+        if not self.prefill_context_only_requested:
             self._lmhead_tp_validate_draft_sampling()
         self.input_batch: InputBatch | None = None
         self._draft_metadata_num_reqs: int | None = None
@@ -107,6 +109,14 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         model = super().load_draft_model(target_model, target_attn_layer_names)
         from vllm_ascend.ops.fused_moe.mega_moe_context import try_share_dspark_mega_moe_buffer
 
+        supports_context_only = getattr(
+            model, "supports_prefill_context_only", False
+        )
+        if self.prefill_context_only_requested and not supports_context_only:
+            raise ValueError(
+                "dspark_prefill_context_only is enabled, but the draft model "
+                "does not support context-only loading"
+            )
         try_share_dspark_mega_moe_buffer(
             target_model,
             model,
@@ -118,7 +128,9 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             model.post_process(self.vllm_config)
         if hasattr(model, "configure_target_aux_hidden_capture"):
             model.configure_target_aux_hidden_capture(target_model)
-
+        self.prefill_context_only = (
+            self.prefill_context_only_requested and supports_context_only
+        )
         if not self.prefill_context_only:
             self._lmhead_tp_wrap_draft_logits(model)
 
