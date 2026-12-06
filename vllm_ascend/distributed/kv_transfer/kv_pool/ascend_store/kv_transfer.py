@@ -6,6 +6,7 @@ import queue
 import threading
 import time
 from collections.abc import Callable
+from enum import Enum
 from typing import Any
 
 import numpy as np
@@ -63,6 +64,79 @@ def get_bulk_by_memory_location(
         for i, code in zip(indices, require_aligned_batch_results("Bulk GET", batch_keys, codes), strict=True):
             results[i] = code
     return results
+
+
+class KeyHeadMode(Enum):
+    """How a cache group's ``head_or_tp_rank`` key field derives from a rank.
+
+    The write side (key metadata) and the lookup expansion must share this
+    single mapping: expanding the key fields independently of it invents
+    coordinates no rank ever writes.
+    """
+
+    # Regular attention: tp_rank // put_step (MLA collapses to 0 because
+    # put_step == tp_size).
+    TP_STEP = "tp_step"
+    # Align-state groups and layerwise sharded Mamba: tp_rank.
+    TP_RANK = "tp_rank"
+    # Head-sharded Mamba/KDA: the flattened TP-major index
+    # tp_rank * pcp_size + pcp_rank.
+    TP_PCP_IDX = "tp_pcp_idx"
+    # KVPP: the flattened PCP-major index pcp_rank * tp_size + tp_rank.
+    PCP_TP_IDX = "pcp_tp_idx"
+
+
+def key_head_or_tp_rank(
+    mode: KeyHeadMode,
+    tp_rank: int,
+    pcp_rank: int,
+    tp_size: int,
+    pcp_size: int,
+    put_step: int = 1,
+) -> int:
+    """Return one rank's ``head_or_tp_rank`` key field for a group."""
+    if mode is KeyHeadMode.TP_PCP_IDX:
+        return tp_rank * pcp_size + pcp_rank
+    if mode is KeyHeadMode.PCP_TP_IDX:
+        return pcp_rank * tp_size + tp_rank
+    if mode is KeyHeadMode.TP_RANK:
+        return tp_rank
+    return tp_rank // put_step
+
+
+def group_lookup_key_coordinates(
+    mode: KeyHeadMode,
+    tp_size: int,
+    pcp_size: int,
+    dcp_size: int,
+    put_step: int = 1,
+) -> list[tuple[int, int]]:
+    """Return the ``(head_or_tp_rank, dcp_rank)`` pairs ranks actually write.
+
+    A rank's DCP shard is ``idx % dcp_size`` with the same flattened index
+    ``idx = tp_rank * pcp_size + pcp_rank`` that DCP group creation uses
+    ("DCP spans PCP first, then TP"). For head-sharded Mamba/KDA both key
+    fields derive from that one index, so only the diagonal of the
+    head x dcp grid ever exists in the pool -- e.g. TP2/PCP2/DCP4 writes
+    exactly (0, 0), (1, 1), (2, 2), (3, 3). Lookup must check exactly this
+    set: the hit check requires every variant to exist, and a cross-product
+    expansion invents phantom pairs whose permanent absence structurally
+    zeroes the prefix hit rate.
+
+    Pairs are sorted by ``(dcp_rank, head_or_tp_rank)`` so the expansion
+    keeps the legacy shard ordering whenever the sets coincide.
+    """
+    pairs: set[tuple[int, int]] = set()
+    for tp_rank in range(tp_size):
+        for pcp_rank in range(pcp_size):
+            idx = tp_rank * pcp_size + pcp_rank
+            pairs.add(
+                (
+                    key_head_or_tp_rank(mode, tp_rank, pcp_rank, tp_size, pcp_size, put_step),
+                    idx % dcp_size,
+                )
+            )
+    return sorted(pairs, key=lambda pair: (pair[1], pair[0]))
 
 
 class KVTransferThread(threading.Thread):

@@ -54,7 +54,10 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import
     KVCacheStoreRecvingThread,
     KVCacheStoreSendingThread,
     KVTransferThread,
+    KeyHeadMode,
     get_bulk_by_memory_location,
+    group_lookup_key_coordinates,
+    key_head_or_tp_rank,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import (
     KVCacheStoreLayerRecvingThread,
@@ -169,6 +172,83 @@ class TestLayerBatchBuilderOffsets(unittest.TestCase):
         np.testing.assert_array_equal(layer_1[0], [3600])
         np.testing.assert_array_equal(layer_1[1], [30])
         np.testing.assert_array_equal(layer_1[2], [530])
+
+
+class TestLookupKeyCoordinates(unittest.TestCase):
+    """Pin the write-side key-coordinate mapping with hand-computed pairs.
+
+    Expected lists below are derived by hand from the DCP grouping rule
+    (idx = tp_rank * pcp_size + pcp_rank, dcp_rank = idx % dcp_size), never
+    from the implementation under test, so a drift on either side fails.
+    Pairs are (head_or_tp_rank, dcp_rank), sorted by (dcp, head).
+    """
+
+    def test_mla_pairs_cover_only_dcp_shards(self):
+        # MLA (put_step == tp_size): the head field is always 0, so the set
+        # is one pair per DCP shard -- identical to the legacy cross product.
+        self.assertEqual(
+            group_lookup_key_coordinates(KeyHeadMode.TP_STEP, 2, 2, 4, put_step=2),
+            [(0, 0), (0, 1), (0, 2), (0, 3)],
+        )
+
+    def test_multi_head_pairs_deduplicate_put_step_replicas(self):
+        # 2 KV heads over TP4: tp ranks {0,1} share head 0, {2,3} share head 1.
+        self.assertEqual(
+            group_lookup_key_coordinates(KeyHeadMode.TP_STEP, 4, 1, 1, put_step=2),
+            [(0, 0), (1, 0)],
+        )
+        # head count >= TP: every rank owns a distinct head.
+        self.assertEqual(
+            group_lookup_key_coordinates(KeyHeadMode.TP_STEP, 2, 1, 1, put_step=1),
+            [(0, 0), (1, 0)],
+        )
+
+    def test_sharded_mamba_pairs_follow_the_write_diagonal(self):
+        # TP1/PCP2/DCP2 (minimal reproducer from PR 24102 review): the two
+        # writers publish exactly (0, 0) and (1, 1); the legacy cross product
+        # also demanded (0, 1) and (1, 0), which never exist.
+        self.assertEqual(
+            group_lookup_key_coordinates(KeyHeadMode.TP_PCP_IDX, 1, 2, 2),
+            [(0, 0), (1, 1)],
+        )
+        # TP2/PCP2/DCP4 (dcp == pcp * tp): four writers, four diagonal pairs.
+        self.assertEqual(
+            group_lookup_key_coordinates(KeyHeadMode.TP_PCP_IDX, 2, 2, 4),
+            [(0, 0), (1, 1), (2, 2), (3, 3)],
+        )
+        # TP2/PCP4/DCP4 (dcp == pcp): idx wraps around the dcp range.
+        self.assertEqual(
+            group_lookup_key_coordinates(KeyHeadMode.TP_PCP_IDX, 2, 4, 4),
+            [(0, 0), (4, 0), (1, 1), (5, 1), (2, 2), (6, 2), (3, 3), (7, 3)],
+        )
+        # Without DCP the set degenerates to the plain head range.
+        self.assertEqual(
+            group_lookup_key_coordinates(KeyHeadMode.TP_PCP_IDX, 2, 2, 1),
+            [(0, 0), (1, 0), (2, 0), (3, 0)],
+        )
+
+    def test_align_state_pairs_track_tp_rank(self):
+        # dcp == pcp: every TP column covers every shard, i.e. the full
+        # tp x dcp grid the legacy cross product produced.
+        self.assertEqual(
+            group_lookup_key_coordinates(KeyHeadMode.TP_RANK, 2, 4, 4),
+            [(0, 0), (1, 0), (0, 1), (1, 1), (0, 2), (1, 2), (0, 3), (1, 3)],
+        )
+        # dcp == pcp * tp: only the per-column diagonal exists; the legacy
+        # cross product asked for 8 pairs, 4 of them phantom.
+        self.assertEqual(
+            group_lookup_key_coordinates(KeyHeadMode.TP_RANK, 2, 2, 4),
+            [(0, 0), (0, 1), (1, 2), (1, 3)],
+        )
+
+    def test_kvpp_pairs_use_pcp_major_index(self):
+        # kvpp_rank = pcp_rank * tp_size + tp_rank (PCP-major, unlike idx).
+        self.assertEqual(
+            group_lookup_key_coordinates(KeyHeadMode.PCP_TP_IDX, 2, 2, 1),
+            [(0, 0), (1, 0), (2, 0), (3, 0)],
+        )
+        self.assertEqual(key_head_or_tp_rank(KeyHeadMode.PCP_TP_IDX, 0, 1, 2, 2), 2)
+        self.assertEqual(key_head_or_tp_rank(KeyHeadMode.TP_PCP_IDX, 0, 1, 2, 2), 1)
 
 
 class TestKVTransferThread(unittest.TestCase):
