@@ -587,6 +587,20 @@ class AscendLogitsProcessor(LogitsProcessor):
         hidden_states: torch.Tensor,
         embedding_bias: torch.Tensor | None,
     ) -> torch.Tensor:
+        if (
+            getattr(lm_head, "use_deepgemm", False)
+            and lm_head.tp_size == 1
+            and embedding_bias is None
+            and self.head_dtype in (None, torch.bfloat16)
+            and hidden_states.shape[0] in (192, 256)
+            and hidden_states.dtype == lm_head.weight.dtype == torch.bfloat16
+            and tuple(lm_head.weight.shape) == (129280, 5120)
+        ):
+            from vllm_ascend.device.device_config import is_950
+            from vllm_ascend.models.deepseek_v41.deepgemm_lmhead import project
+
+            if is_950():
+                return project(lm_head, hidden_states)
         return super()._apply_head(lm_head, hidden_states, embedding_bias)
 
     def _get_logits(
