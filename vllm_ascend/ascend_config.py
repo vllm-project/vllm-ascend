@@ -679,6 +679,18 @@ class ExpertOffloadConfig:
 
 
 @config
+class LargeHeadPagedVerifyConfig:
+    """Opt-in paged verify for head_dim=512 MTP layers.
+
+    FULL cudagraph mode keeps the stock PagedAttention path with per-token row
+    expansion; the other graph modes use flash-attention-npu v4.
+    """
+
+    enabled: bool = False
+    backend: Literal["auto", "fa4", "pa"] = "auto"
+
+
+@config
 class AscendConfig:
     """Configuration Object for additional_config from vllm.configs.
 
@@ -723,6 +735,10 @@ class AscendConfig:
             "enable_pcp_embedding_lmhead_weight_sharding": true,
             "mix_placement": false,
             "pa_shape_list": [],
+            "large_head_paged_verify_config": {
+                "enabled": false,
+                "backend": "auto"
+            },
             "mega_moe_max_tokens": 0,
             "ascend_log_path": "~/ascend/log/vllm_ascend",
             "enable_fused_mc2": 0,
@@ -919,6 +935,9 @@ class AscendConfig:
     rejection_sampler_config: RejectionSamplerConfig = dataclasses.field(default_factory=RejectionSamplerConfig)
     rl_config: RlConfig = dataclasses.field(default_factory=RlConfig)
     quantized_all_reduce_config: QuantizedAllReduceConfig = dataclasses.field(default_factory=QuantizedAllReduceConfig)
+    large_head_paged_verify_config: LargeHeadPagedVerifyConfig = dataclasses.field(
+        default_factory=LargeHeadPagedVerifyConfig
+    )
 
     # ---- sub-configs declared later in this module ----
     # Lambdas defer class lookup until construction, after module initialization.
@@ -2266,6 +2285,48 @@ def _is_ascend_config_initialized(config: AscendConfig | None) -> bool:
     return hasattr(config, "ascend_compilation_config") and hasattr(config, "eplb_config")
 
 
+def _migrate_legacy_b1_paged_verify_config(additional_config: dict[str, Any]) -> None:
+    """Map the deprecated b1_paged_verify_config key to its replacement.
+
+    ``b1_paged_verify_config`` only carried an ``enabled`` switch. Keep existing
+    launch commands working, but fail fast when both keys disagree so a stale
+    alias cannot silently override the new configuration.
+    """
+    legacy = additional_config.pop("b1_paged_verify_config", None)
+    if legacy is None:
+        return
+    if not isinstance(legacy, dict):
+        raise ValueError(
+            "additional_config.b1_paged_verify_config must be a dict, "
+            f"got {type(legacy).__name__}."
+        )
+    current = additional_config.get("large_head_paged_verify_config")
+    if current is not None and not isinstance(current, dict):
+        raise ValueError(
+            "additional_config.large_head_paged_verify_config must be a dict, "
+            f"got {type(current).__name__}."
+        )
+    legacy_enabled = validate_additional_config_bool(
+        legacy.get("enabled", False), "additional_config.b1_paged_verify_config.enabled"
+    )
+    if current is not None and (
+        validate_additional_config_bool(
+            current.get("enabled", False), "additional_config.large_head_paged_verify_config.enabled"
+        )
+        != legacy_enabled
+    ):
+        raise ValueError(
+            "b1_paged_verify_config conflicts with large_head_paged_verify_config; "
+            "keep only the new key."
+        )
+    additional_config.setdefault(
+        "large_head_paged_verify_config", {"enabled": legacy_enabled, "backend": "auto"}
+    )
+    logger.warning_once(
+        "b1_paged_verify_config is deprecated; use large_head_paged_verify_config instead."
+    )
+
+
 def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
     from vllm_ascend.platform import apply_ascend_breakable_cudagraph_allowlist
 
@@ -2279,6 +2340,7 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         check_kv_extra_config(vllm_config)
 
     additional_config = vllm_config.additional_config if vllm_config.additional_config is not None else {}
+    _migrate_legacy_b1_paged_verify_config(additional_config)
     offload_options = additional_config.get("expert_offload_config")
     if "dspark_expert_pool" in additional_config or (
         isinstance(offload_options, dict) and "dspark_expert_pool" in offload_options

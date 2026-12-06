@@ -282,6 +282,94 @@ def _uses_qwen_fa3(config: VllmConfig) -> bool:
     )
 
 
+def _want_large_head_paged_verify(attn_selector_config) -> bool:
+    """Select the large-head paged-verify backend for the geometry it serves.
+
+    Gemma4-style head_dim=512 MTP verify layers cannot be captured by the
+    shared FA3/FA TND paths. Keep the selection narrow: static MTP, decoder
+    self-attention, head_dim=512, no sliding window, no
+    MLA/sparse/compress/PCP/DCP/KV-connector/sinks, and not Ascend 950.
+    Dynamic speculative decoding is excluded because it captures verify widths
+    below k+1.
+    """
+    from vllm.config import get_current_vllm_config_or_none
+    from vllm.v1.attention.backend import AttentionType
+
+    from vllm_ascend.attention.utils import FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE
+    from vllm_ascend.utils import is_950
+
+    try:
+        ascend_config = get_ascend_config()
+    except RuntimeError:
+        # Backend selection can run without Ascend config init; the switch is
+        # opt-in, so treat that as disabled.
+        return False
+    config = ascend_config.large_head_paged_verify_config
+    if not config.enabled:
+        return False
+
+    vllm_config = get_current_vllm_config_or_none()
+    if vllm_config is None or not bool(getattr(vllm_config, "use_v2_model_runner", False)):
+        return False
+    spec_config = vllm_config.speculative_config
+    if spec_config is None:
+        return False
+    if getattr(spec_config, "uses_dynamic_speculative_decoding", lambda: False)():
+        logger.warning_once(
+            "large_head_paged_verify_config.enabled is ignored with dynamic speculative "
+            "decoding: only the uniform k+1 verify width is supported."
+        )
+        return False
+
+    if attn_selector_config.head_size != FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE:
+        return False
+    if attn_selector_config.has_sliding_window:
+        return False
+    if attn_selector_config.attn_type != AttentionType.DECODER:
+        return False
+    if (
+        attn_selector_config.use_mla
+        or attn_selector_config.use_sparse
+        or getattr(attn_selector_config, "use_compress", False)
+        or attn_selector_config.use_pcp
+        or attn_selector_config.use_dcp
+        or attn_selector_config.use_kv_connector
+        or attn_selector_config.has_sink
+        or attn_selector_config.use_non_causal
+        or attn_selector_config.use_per_head_quant_scales
+        or getattr(attn_selector_config, "use_adaptive_verification", False)
+        or getattr(attn_selector_config, "use_rswa", False)
+        or getattr(attn_selector_config, "use_hisparse", False)
+    ):
+        return False
+
+    if config.backend == "fa4":
+        from vllm_ascend.attention.flash_attention_v4 import fa4_available
+
+        if not fa4_available():
+            raise RuntimeError(
+                "large_head_paged_verify_config.backend='fa4' requires flash-attention-npu v4, "
+                "but the 'flash_attn_npu_4' package is not importable."
+            )
+    from vllm.config import CUDAGraphMode
+
+    cudagraph_mode = getattr(
+        getattr(vllm_config, "compilation_config", None), "cudagraph_mode", None
+    )
+    if cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY:
+        # The MTP draft decode graphs are captured in a stream where neither
+        # the ATB paged-attention setup nor flash-attention-npu v4 can run
+        # (ATB "PagedAttentionOperation setup failed", FA4 507903), so reject
+        # the mode up front instead of failing during capture.
+        raise ValueError(
+            "large_head_paged_verify_config does not support "
+            "compilation-config.cudagraph_mode='FULL_DECODE_ONLY': the MTP draft "
+            "decode graph cannot capture the head_dim=512 attention kernels. "
+            "Use cudagraph_mode='NONE' (eager) or 'FULL'."
+        )
+    return not is_950()
+
+
 def _validate_fa3_backend(key, _attn_selector_config):
     rl_config = get_ascend_config().rl_config
     if not (rl_config.enabled and rl_config.enable_training_consistency):
@@ -316,6 +404,12 @@ def _select_attn_backend_cls(attn_selector_config) -> str:
     use_sparse = attn_selector_config.use_sparse
     key = (use_mla, use_sparse)
     backend_key = (*key, use_compress)
+
+    # 512-dim MTP verify layers need the dedicated hybrid paged-verify
+    # backend; select it before the shared FA3/FA paths, which cannot
+    # capture this geometry.
+    if not attn_selector_config.use_pcp and _want_large_head_paged_verify(attn_selector_config):
+        return "vllm_ascend.attention.attention_v2_large_head.AscendLargeHeadAttentionBackend"
 
     if not attn_selector_config.use_pcp and _validate_fa3_backend(key, attn_selector_config):
         return "vllm_ascend.attention.fa3_v1.AscendFABackend"
