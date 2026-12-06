@@ -22,7 +22,26 @@ def test_engram_patch_is_noop_without_upstream_config(monkeypatch):
     monkeypatch.setattr(importlib.util, "find_spec", lambda name: None)
     root = Path(__file__).resolve().parents[4]
     namespace = runpy.run_path(str(root / "vllm_ascend/patch/platform/patch_engram_config.py"))
-    assert "verify_model_config" not in namespace
+    assert "verify_parallel_config" not in namespace
+    assert "resolve_dp_shared_memory" not in namespace
+
+
+def test_engram_patch_accepts_config_without_shared_memory_resolver(monkeypatch):
+    config_module = pytest.importorskip("vllm.config.engram")
+
+    class LegacyEngramConfig:
+        embedding_across_dp = False
+        dp_shared_memory = True
+
+    monkeypatch.setattr(config_module, "EngramConfig", LegacyEngramConfig)
+    root = Path(__file__).resolve().parents[4]
+    runpy.run_path(str(root / "vllm_ascend/patch/platform/patch_engram_config.py"))
+
+    config = LegacyEngramConfig()
+    assert not hasattr(config, "resolve_dp_shared_memory")
+    config.verify_parallel_config(
+        SimpleNamespace(data_parallel_size=1, prefill_context_parallel_size=2, enable_elastic_ep=False)
+    )
 
 
 @pytest.fixture
@@ -50,17 +69,22 @@ def engram_config():
 
 
 @pytest.mark.parametrize(
-    "draft,shared,dp,pcp",
+    "draft,shared,dp,pcp,expected",
     [
-        (False, None, 4, 1),
-        (True, None, 4, 1),
-        (False, False, 2, 2),
-        (True, True, 4, 1),
-        (False, True, 1, 2),
-        (False, True, 2, 2),
+        (False, None, 4, 1, True),
+        (True, None, 4, 1, True),
+        (False, False, 4, 1, False),
+        (True, False, 8, 1, False),
+        (False, False, 2, 2, False),
+        (True, True, 4, 1, True),
+        (False, None, 1, 2, True),
+        (True, None, 2, 2, True),
+        (False, True, 1, 2, True),
+        (False, True, 2, 2, True),
+        (False, None, 1, 1, False),
     ],
 )
-def test_native_engram_resolution_on_npu(engram_config, draft, shared, dp, pcp):
+def test_native_engram_resolution_on_npu(engram_config, draft, shared, dp, pcp, expected):
     from vllm.config import EngramConfig, VllmConfig
     from vllm.platforms import current_platform
 
@@ -81,9 +105,7 @@ def test_native_engram_resolution_on_npu(engram_config, draft, shared, dp, pcp):
     assert type(config.engram_config) is EngramConfig
     if original is not None:
         assert config.engram_config is original
-    # This CPU-offload, multi-DP fixture resolves shared memory to True by default.
-    expected_dp_shared_memory = True if shared is None else bool(shared)
-    assert config.engram_config.dp_shared_memory == expected_dp_shared_memory
+    assert config.engram_config.dp_shared_memory is expected
 
 
 @pytest.mark.parametrize(

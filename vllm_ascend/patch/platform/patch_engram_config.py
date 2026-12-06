@@ -36,4 +36,20 @@ if importlib.util.find_spec("vllm.config.engram") is not None:
         if self.embedding_across_dp and parallel_config.data_parallel_size > 1 and parallel_config.enable_elastic_ep:
             raise ValueError("Engram embedding_across_dp is not supported with elastic EP yet.")
 
+    _upstream_resolve_dp_shared_memory = getattr(EngramConfig, "resolve_dp_shared_memory", None)
+    if _upstream_resolve_dp_shared_memory is not None:
+
+        def resolve_dp_shared_memory(self, parallel_config) -> None:
+            if (
+                self.dp_shared_memory is None
+                and parallel_config.prefill_context_parallel_size > 1
+                and self.cpu_offload
+                and not self.use_thp
+                and not parallel_config.enable_elastic_ep
+            ):
+                self.dp_shared_memory = True
+            _upstream_resolve_dp_shared_memory(self, parallel_config)
+
+        EngramConfig.resolve_dp_shared_memory = resolve_dp_shared_memory
+
     EngramConfig.verify_parallel_config = verify_parallel_config

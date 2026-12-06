@@ -1,0 +1,6 @@
+pr: 24119
+entries:
+  - category: bugfix
+    text: >-
+      DeepSeek V4.1 on Ascend now honors an explicit `dp_shared_memory=false`
+      when `--prefill-context-parallel-size` is 1.

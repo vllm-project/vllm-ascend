@@ -2670,23 +2670,16 @@ class TestKVPPConfig(TestBase):
 
 
 class TestEngramSharedMemoryDefaults(TestBase):
-    def test_shared_tables_are_derived_for_mrv2_dp_or_pcp(self):
-        topologies = (
-            (1, 1, False),
-            (2, 1, True),
-            (1, 2, True),
-            (2, 4, True),
-        )
-        for dp, pcp, auto_shared in topologies:
+    def test_keeps_resolved_engram_sharing(self):
+        for dp in (4, 8):
             for shared in (False, True):
-                with self.subTest(dp=dp, pcp=pcp, shared=shared):
+                with self.subTest(dp=dp, shared=shared):
                     config = VllmConfig(device_config=DeviceConfig(device="cpu"))
                     config.parallel_config.data_parallel_size = dp
-                    config.parallel_config.prefill_context_parallel_size = pcp
                     config.engram_config = SimpleNamespace(cpu_offload=True, dp_shared_memory=shared)
                     ascend_config = AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig())
                     ascend_config.derive_and_validate(config)
-                    self.assertEqual(config.engram_config.dp_shared_memory, shared or auto_shared)
+                    self.assertIs(config.engram_config.dp_shared_memory, shared)
 
     def test_dp_shared_memory_not_set_when_cpu_offload_false(self):
         """dp_shared_memory requires cpu_offload=True (upstream constraint).

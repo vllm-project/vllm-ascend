@@ -24,9 +24,17 @@ from vllm_ascend.utils import (
 )
 
 
-def resolve_dp_shared_memory(requested: bool) -> bool:
-    """Share a TP shard when local DP or PCP peers map the same host table."""
-    return requested and get_engram_dp_size() > 1
+def resolve_dp_shared_memory(requested: bool, *, pcp_size: int) -> bool:
+    """Resolve host table sharing against the actual Engram DP group."""
+    if get_engram_dp_size() <= 1:
+        return False
+    if pcp_size > 1 and not requested:
+        raise ValueError(
+            "DeepSeek V4.1 Engram with PCP > 1 and a multi-rank Engram DP group "
+            "requires dp_shared_memory=True. Use --prefill-context-parallel-size 1 "
+            "to use non-shared Engram with multiple Engram DP ranks."
+        )
+    return requested
 
 
 def engram_gathered_num_tokens() -> int:
