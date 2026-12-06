@@ -2,8 +2,12 @@
 """A5 hardware regressions; CPU UTs maintain configuration and lifecycle boundaries."""
 
 import gc
+import importlib
+import importlib.util
 import json
 import math
+import os
+from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, TypedDict
 
@@ -13,20 +17,27 @@ import torch_npu
 from safetensors.torch import save_file
 from transformers import Qwen3MoeConfig
 from vllm import LLM, SamplingParams
-from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.config import VllmConfig, get_current_vllm_config, set_current_vllm_config
+from vllm.forward_context import create_forward_context, override_forward_context
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig, FusedMoEParallelConfig, RoutingMethodType
 
+from vllm_ascend.ascend_config import CpuMoeConfig, ExpertOffloadConfig, init_ascend_config
+from vllm_ascend.distributed.expert_transfer.cpu_moe import initialize_cpu_experts
 from vllm_ascend.distributed.expert_transfer.expert_offload_manager import (
     ExpertOffloadManager,
     HostExpertStore,
     LayerOffloadBinding,
     MXFPExpertAdapter,
 )
+from vllm_ascend.distributed.expert_transfer.expert_offload_method import ExpertOffloadMoEMethod
 from vllm_ascend.distributed.expert_transfer.expert_offload_utils import ExpertMapBuffer, get_manager
+from vllm_ascend.quantization.method_adapters import AscendFusedMoEMethod
 from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import (
     AscendW4A8MXFPDSDynamicFusedMoEMethod,
     maybe_normalize_mxfp_scale_layout,
 )
-from vllm_ascend.utils import is_950
+from vllm_ascend.utils import bootstrap_custom_op_env, is_950
 
 if TYPE_CHECKING:
     from vllm_ascend.worker.v2.model_runner import NPUModelRunner
@@ -34,7 +45,7 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.skipif(not is_950(), reason="A5 MXFP4 expert offload requires Ascend 950")
 NUM_EXPERTS = 6
 HIDDEN_SIZE = 256
-INTERMEDIATE_SIZE = 256
+INTERMEDIATE_SIZE = 512
 GROUP_SIZE = 32
 
 
@@ -174,6 +185,185 @@ def test_acl_graph_replay_updates_nz_slots(expert_bundle, monkeypatch):
         manager.unsubscribe_graph_streams()
 
 
+def _sparse_expert_oracle(store):
+    """Pack independent gate, up and down permutations, retaining their logical CPU reference."""
+
+    def projection(weight, scale, columns, signs, *, gate=False, down=False):
+        rows = torch.arange(columns.numel())
+        groups = torch.arange(scale.size(-1))
+        # E2M1 encodes +1 as 2 and -1 as 10, low nibble first.
+        codes = torch.where(signs > 0, 2, 10)
+        weight.zero_()
+        weight[:, rows, columns // 2] = (codes << (4 * (columns % 2))).to(torch.uint8)
+        exponents = (rows[:, None] // 3 + groups) % 2 if gate else (rows[:, None] // 5 + groups) % 3 - 1
+        expert_exponents = torch.arange(NUM_EXPERTS)[:, None, None] if down else 0
+        scale.view(torch.uint8).copy_((127 + exponents + expert_exponents).to(torch.uint8))
+        factors = signs * 2.0 ** exponents[rows, columns // GROUP_SIZE]
+        return lambda x: x[:, columns] * factors
+
+    w13 = store.tensors["w13_weight"]
+    s13 = store.tensors["w13_weight_scale"]
+    rows = torch.arange(INTERMEDIATE_SIZE)
+    gate = projection(
+        w13[:, :INTERMEDIATE_SIZE],
+        s13[:, :INTERMEDIATE_SIZE],
+        2 * ((5 * rows + 17) % (HIDDEN_SIZE // 2)),
+        torch.ones_like(rows),
+        gate=True,
+    )
+    up = projection(
+        w13[:, INTERMEDIATE_SIZE:],
+        s13[:, INTERMEDIATE_SIZE:],
+        2 * ((3 * rows + 25) % (HIDDEN_SIZE // 2)) + 1,
+        torch.where(rows % 3 == 1, -1, 1),
+    )
+    rows = torch.arange(HIDDEN_SIZE)
+    down = projection(
+        store.tensors["w2_weight"],
+        store.tensors["w2_weight_scale"],
+        (3 * rows + 11) % INTERMEDIATE_SIZE,
+        torch.where(rows % 5 == 1, -1, 1),
+        down=True,
+    )
+
+    def oracle(x, ids, weights):
+        # Input values are exact powers of two. Reproduce the clamped activation
+        # and block-of-32 MXFP8 rounding before the sparse down projection.
+        x = x.float()
+        g, u = gate(x), up(x)
+        assert (g > 10).any() and (u > 10).any() and (u < -10).any()
+        act = torch.nn.functional.silu(g.clamp_max(10)) * u.clamp(-10, 10)
+        blocks = act.bfloat16().float().reshape(x.size(0), -1, GROUP_SIZE)
+        _, exp = torch.frexp(blocks.abs().amax(dim=-1, keepdim=True))
+        scale = 2.0 ** (exp - 9)
+        quant = (blocks / scale).clamp(-448, 448).to(torch.float8_e4m3fn).float() * scale
+        gains = (2.0**ids * weights).sum(dim=-1, keepdim=True)
+        return (down(quant.flatten(1)) * gains).bfloat16()
+
+    return oracle
+
+
+@pytest.mark.parametrize("max_transfers", [0, 1], ids=["fixed-slots", "replace-slot"])
+@torch.inference_mode()
+def test_cpu_moe_matches_full_npu(expert_bundle, monkeypatch, max_transfers):
+    if not os.environ.get("VLLM_ASCEND_CPU_MOE_TEST_MODEL") and importlib.util.find_spec("cpu_moe_compute") is None:
+        pytest.skip("Install the Ascend-enabled cpu-moe-compute wheel for this CPU/NPU test")
+    if max_transfers:
+        # Make copying one cold expert profitable on every host. The planner and weight DMA stay native.
+        from cpu_moe_compute.policy.calibration import CpuMoeCosts
+
+        monkeypatch.setattr(
+            "cpu_moe_compute.execution.layer.calibrated_layer_costs",
+            lambda *args: CpuMoeCosts(first_route_ns=1000, two_routes_ns=2000, copy_expert_ns=1),
+        )
+    bootstrap_custom_op_env()
+    importlib.import_module("vllm_ascend.vllm_ascend_C")
+    device = torch.device("npu:0")
+    torch.npu.set_device(device)
+    config = get_current_vllm_config()
+    init_ascend_config(config)
+    adapter, store = expert_bundle
+    rows, top_k, slots = 3, 2, 2
+    moe = FusedMoEConfig(
+        num_experts=NUM_EXPERTS,
+        experts_per_token=top_k,
+        hidden_dim=HIDDEN_SIZE,
+        intermediate_size=INTERMEDIATE_SIZE,
+        num_local_experts=NUM_EXPERTS,
+        num_logical_experts=NUM_EXPERTS,
+        activation=MoEActivation.SILU,
+        device=device,
+        routing_method=RoutingMethodType.DeepseekV4,
+        moe_parallel_config=FusedMoEParallelConfig.make(1, 1, 1, 1, config.parallel_config),
+        in_dtype=torch.bfloat16,
+        swiglu_limit=10.0,
+    )
+    cpu = CpuMoeConfig(enabled=True, max_num_tokens=rows, balance_max_transfers=max_transfers, cpuinfer_threads=1)
+    offload = ExpertOffloadConfig(enabled=True, num_device_experts=slots, cpu_moe=cpu)
+    method = ExpertOffloadMoEMethod(AscendFusedMoEMethod(adapter.quant_scheme, moe), moe, offload)
+    layer = torch.nn.Module()
+    layer.layer_name = "test.experts"
+    layer.moe_config, layer.local_num_experts, layer.top_k = moe, NUM_EXPERTS, top_k
+    layer.activation, layer.apply_router_weight_on_input = moe.activation, False
+    layer.ascend_mc2_mask, layer.ascend_pertoken_scale, layer.global_redundant_expert_num = None, None, 0
+    oracle = _sparse_expert_oracle(store)
+    for name, tensor in store.tensors.items():
+        layer.register_parameter(name, torch.nn.Parameter(tensor, requires_grad=False))
+    binding = LayerOffloadBinding(layer, adapter.quant_scheme, offload)
+    layer._expert_offload_binding = binding
+    method.process_weights_after_loading(layer)
+    manager = ExpertOffloadManager()
+    manager.initialize(layer)
+    context = create_forward_context(None, config, is_padding=torch.tensor([False, False, True], device=device))
+    scores = torch.tensor([[0.25, 0.75]] * rows, device=device)
+    real_scores = scores.masked_fill(context.is_padding[:, None], 0)
+    # Transpose CPU/NPU ownership, repeat a cold expert across tokens, and change the IDs on the padded row.
+    cases = (
+        [[0, 1], [1, 0], [2, 3]],  # all resident
+        [[2, 3], [3, 4], [0, 1]],  # all CPU
+        [[2, 0], [1, 2], [5, 4]],  # mixed
+        [[1, 5], [4, 0], [2, 1]],  # different mixed assignment
+    )
+    generator = torch.Generator().manual_seed(73)
+    gate_values = torch.tensor([1, 2, 16, -32])
+    up_values = torch.tensor([1, 2, 4, 16, -1, -2, -4, -16])
+    inputs = []
+    for _ in cases:
+        sample = torch.empty(rows, HIDDEN_SIZE, dtype=torch.bfloat16)
+        shape = (rows, HIDDEN_SIZE // 2)
+        sample[:, ::2] = gate_values[torch.randint(len(gate_values), shape, generator=generator)]
+        sample[:, 1::2] = up_values[torch.randint(len(up_values), shape, generator=generator)]
+        inputs.append(sample)
+    hidden = inputs[0].to(device)
+    ids = torch.tensor(cases[0], dtype=torch.int32, device=device)
+    # Allow two BF16 rounding steps for the partial sums and final combine.
+    tolerance = dict(rtol=2 * torch.finfo(torch.bfloat16).eps, atol=0)
+    graph = None
+    try:
+        initialize_cpu_experts(layer, manager, cpu, device)
+        with override_forward_context(context):
+            manager.has_prefill = True
+            expected = []
+            for case, sample in zip(cases, inputs):
+                hidden.copy_(sample)
+                ids.copy_(torch.tensor(case, dtype=ids.dtype, device=device))
+                # Prefill uses the full NPU weight pool with the original logical expert IDs.
+                reference = method.apply(layer, hidden, real_scores, ids).routed_out.cpu()
+                torch.testing.assert_close(
+                    reference, oracle(sample, torch.tensor(case), real_scores.cpu()), **tolerance
+                )
+                expected.append(reference)
+            manager.has_prefill = False
+            dispatcher = importlib.import_module("cpu_moe_compute.dispatch.poll_submission")._WORKER.engine
+            submitted_before = dispatcher.stats()[0]
+            for case, sample, reference in zip(cases, inputs, expected):
+                hidden.copy_(sample)
+                ids.copy_(torch.tensor(case, dtype=ids.dtype, device=device))
+                eager = method.apply(layer, hidden, real_scores, ids).routed_out
+                torch.testing.assert_close(eager.cpu(), reference, **tolerance)
+            assert dispatcher.stats()[0] == submitted_before + len(cases)
+
+            manager.cpu_runtime.validate_graph_capacity(1)
+            graph = torch.npu.NPUGraph()
+            with torch.npu.graph(graph):
+                output = method.apply(layer, hidden, scores, ids).routed_out
+            maps = []
+            torch.npu.synchronize()
+            for index in (2, 0, 1, 3, 1):
+                hidden.copy_(inputs[index])
+                ids.copy_(torch.tensor(cases[index], dtype=ids.dtype, device=device))
+                submitted_before = dispatcher.stats()[0]
+                graph.replay()
+                torch.testing.assert_close(output.cpu(), expected[index], **tolerance)
+                assert dispatcher.stats()[0] == submitted_before + 1
+                maps.append(tuple(binding.mapping.device_map.cpu().tolist()))
+            assert (len(set(maps)) > 1) == bool(max_transfers)
+    finally:
+        # Release the standalone captured graph before retiring its mapped host buffers.
+        del graph
+        manager.shutdown()
+
+
 class _ExpertOffloadAudit(TypedDict):
     steps: list[dict[str, bool | int | str]]
     replays: int
@@ -184,6 +374,19 @@ class _ExpertOffloadAudit(TypedDict):
 class ExpertOffloadAuditWorker:
     # vLLM installs extension methods on its worker instance.
     model_runner: "NPUModelRunner"
+
+    def cpu_moe_compute_trace(self, path):
+        from cpu_moe_compute import _kernels
+        from cpu_moe_compute.dispatch import poll_submission
+
+        manager = get_manager(self.model_runner.model)
+        assert manager is not None and manager.cpu_runtime is not None
+        torch.npu.synchronize()
+        if path is None:
+            _kernels.stop_compute_trace()
+        else:
+            assert _kernels.start_compute_trace(path)
+        return poll_submission._WORKER.engine.prefetch_stats()[0]
 
     def expert_offload_test_audit(self, action):
         """Inspect a real worker, and observe dispatch without changing its decisions."""
@@ -396,3 +599,66 @@ def test_checkpoint_prefill_graph_decode_capacity_fallback_and_cleanup(tiny_chec
     for (actual_tokens, actual_logprobs), (expected_tokens, expected_logprobs) in zip(actual, expected):
         assert actual_tokens == expected_tokens
         torch.testing.assert_close(torch.tensor(actual_logprobs), torch.tensor(expected_logprobs), rtol=1e-3, atol=1e-3)
+
+
+def test_cpu_moe_deepseek_v4_checkpoint(tmp_path):
+    model = os.environ.get("VLLM_ASCEND_CPU_MOE_TEST_MODEL")
+    if not model:
+        pytest.skip("Set VLLM_ASCEND_CPU_MOE_TEST_MODEL to a local DeepSeek V4 W4A8 MXFP4 checkpoint")
+    # An explicitly selected hardware run requires the production wheel.
+    importlib.import_module("cpu_moe_compute._dispatch")
+    config = json.loads((Path(model) / "config.json").read_text(encoding="utf-8"))
+    assert config["model_type"] == "deepseek_v4"
+    offload = {"enabled": True, "num_device_experts": config["num_experts_per_tok"]}
+    common = dict(
+        model=model,
+        trust_remote_code=True,
+        skip_tokenizer_init=True,
+        dtype="bfloat16",
+        kv_cache_dtype="fp8",
+        async_scheduling=False,
+        max_num_seqs=1,
+        max_model_len=128,
+        max_num_batched_tokens=128,
+        enable_prefix_caching=False,
+        worker_extension_cls=f"{__name__}.ExpertOffloadAuditWorker",
+        seed=17,
+    )
+    batches = [[[17, 23, 41, 59, 31, 37, 53, 11]]]
+    reference = LLM(**common, enforce_eager=True, additional_config={"expert_offload_config": offload})
+    try:
+        [(expected_tokens, expected_logprobs)] = _generate_batches(reference, batches)
+    finally:
+        _stop(reference)
+
+    for mode in ("eager", "graph"):
+        graph = mode == "graph"
+        cpu = {"enabled": True, "max_num_tokens": 1, "balance_max_transfers": 0, "prefetch_enabled": graph}
+        llm = LLM(
+            **common,
+            enforce_eager=not graph,
+            compilation_config={"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1]}
+            if graph
+            else {"mode": 0, "cudagraph_mode": "NONE"},
+            additional_config={"expert_offload_config": {**offload, "cpu_moe": cpu}},
+        )
+        try:
+            if graph:
+                llm.collective_rpc("expert_offload_test_audit", args=("install",))
+            trace = tmp_path / f"cpu-routes-{mode}.jsonl"
+            before = llm.collective_rpc("cpu_moe_compute_trace", args=(str(trace),))[0]
+            try:
+                [(tokens, logprobs)] = _generate_batches(llm, batches)
+            finally:
+                after = llm.collective_rpc("cpu_moe_compute_trace", args=(None,))[0]
+            if graph:
+                assert llm.collective_rpc("expert_offload_test_audit", args=("snapshot",))[0]["replays"] > 0
+                assert after > before
+        finally:
+            _stop(llm)
+        # Trace only the request, excluding warmup and capture. All-resident
+        # submissions also reach the dispatcher but have zero CPU expert routes.
+        events = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
+        assert any(e["event"] == "cpu_moe.compute" and e["expert_route_count"] > 0 for e in events)
+        assert tokens == expected_tokens
+        torch.testing.assert_close(torch.tensor(logprobs), torch.tensor(expected_logprobs), rtol=0.02, atol=0.05)

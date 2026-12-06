@@ -3,8 +3,46 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
-from vllm_ascend.distributed.expert_transfer.expert_offload_manager import ExpertOffloadManager
+from vllm_ascend.ascend_config import CpuMoeConfig, ExpertOffloadConfig
+from vllm_ascend.distributed.expert_transfer.expert_offload_manager import ExpertOffloadManager, LayerOffloadBinding
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_cpu_expert_binding_requires_bf16(expert_factory, dtype):
+    layer, scheme = expert_factory()
+    layer.activation = MoEActivation.SILU
+    layer.moe_config.swiglu_limit = 10.0
+    layer.moe_config.in_dtype = dtype
+    layer.apply_router_weight_on_input = False
+    config = ExpertOffloadConfig(enabled=True, num_device_experts=2, cpu_moe=CpuMoeConfig(enabled=True))
+    if dtype == torch.float16:
+        with pytest.raises(ValueError, match="CPU MoE requires BF16 activations"):
+            LayerOffloadBinding(layer, scheme, config)
+    else:
+        assert LayerOffloadBinding(layer, scheme, config).cpu_config.enabled
+
+
+def test_cpu_comm_setup_failure_can_retry_before_submission(expert_factory, manager_factory, monkeypatch):
+    layer, _ = expert_factory()
+    manager = manager_factory(layer)
+    manager.has_prefill = False
+    binding = layer._expert_offload_binding
+    binding.cpu_execution = Mock()
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: False)
+    ids = torch.tensor([[0, 1]])
+    weights = torch.tensor([[0.25, 0.75]])
+    x = torch.ones((1, 64), dtype=torch.bfloat16)
+    comm, task = object(), object()
+    manager.get_comm.side_effect = [RuntimeError("comm setup failed"), comm]
+    binding.cpu_execution.prepare.return_value = ids, weights, task
+    with pytest.raises(RuntimeError, match="comm setup failed"):
+        binding.prepare_cpu(layer, x, ids, weights)
+    binding.cpu_execution.prepare.assert_not_called()
+    _, slots, scores, actual_comm, actual_task = binding.prepare_cpu(layer, x, ids, weights)
+    binding.cpu_execution.prepare.assert_called_once_with(x, ids, weights)
+    assert slots is ids and scores is weights and actual_comm is comm and actual_task is task
 
 
 def test_enabled_offload_rejects_models_without_bound_layers(monkeypatch):
