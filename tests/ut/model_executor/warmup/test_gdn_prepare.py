@@ -30,7 +30,7 @@ def layer(tp=2, maximum=4096, dtype=torch.bfloat16, ba_dtype=None):
     config = make_mock_vllm_config(dtype=dtype, max_num_batched_tokens=maximum)
     config.model_config.max_model_len = 32768
     config.model_config.get_num_attention_heads = lambda _: 32 // tp
-    config.cache_config = SimpleNamespace(mamba_cache_mode="none", use_replayssm=False)
+    config.cache_config = SimpleNamespace(enable_prefix_caching=False, mamba_cache_mode="none", use_replayssm=False)
     config.num_hash_lookahead_tokens = 0
     config.num_speculative_tokens = 0
     config.additional_config = None
