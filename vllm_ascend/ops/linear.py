@@ -417,22 +417,13 @@ class AscendRowParallelLinear(RowParallelLinear):
         return super().forward(input_)
 
     def try_forward_into(self, x: torch.Tensor, out: torch.Tensor) -> bool:
-        """Try to write a plain BF16 projection into a separate output buffer.
+        """Try to write a BF16 projection into a separate output buffer.
 
         Return False without writing if the caller needs the regular forward path.
         The caller selects a supported hardware path and supplies an output
         buffer that does not alias x or weight.
         """
-        if (
-            type(self) is not AscendRowParallelLinear
-            or type(self.quant_method) is not AscendUnquantizedLinearMethod
-            or self.custom_op is not None
-            or not self.input_is_parallel
-            or (self.reduce_results and self.tp_size > 1)
-            or self.bias is not None
-            or not self.return_bias
-            or self.out_dtype is not None
-        ):
+        if type(self) is not AscendRowParallelLinear:
             return False
 
         # Direct dispatch bypasses the ordinary module call.
@@ -443,13 +434,31 @@ class AscendRowParallelLinear(RowParallelLinear):
             or module._global_forward_hooks
             or module._global_forward_pre_hooks
             or "forward" in vars(self)
-            or "apply" in vars(self.quant_method)
             or self._compiled_call_impl is not None
             or torch.is_grad_enabled()
             or torch.is_autocast_enabled("npu")
         ):
             return False
 
+        custom_op = self.custom_op
+        if custom_op is not None:
+            if not getattr(type(custom_op), "supports_output_buffer", False):
+                return False
+            # Opted-in adapters fill out even when their fused path falls back.
+            custom_op.apply_impl(x, out)
+            return True
+
+        # Raw matmul bypasses the linear method and its output handling.
+        if (
+            type(self.quant_method) is not AscendUnquantizedLinearMethod
+            or "apply" in vars(self.quant_method)
+            or self.bias is not None
+            or not self.return_bias
+            or self.out_dtype is not None
+            or not self.input_is_parallel
+            or (self.reduce_results and self.tp_size > 1)
+        ):
+            return False
         weight = self.weight
         if not (
             x.device.type == "npu"

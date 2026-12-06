@@ -72,7 +72,6 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 )
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.ops.linear import AscendRowParallelLinear
-from vllm_ascend.ops.linear_op import OProjRowParallelOp
 from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
 from vllm_ascend.ops.triton.flash_attention_output import flash_attention_gate, register_flash_attention_gate_warmup
 from vllm_ascend.ops.triton.pcp_kv_cache import copy_pcp_kv_cache
@@ -2110,6 +2109,12 @@ class AscendSFAImpl(MLAAttentionImpl):
         return self._project_o_proj_full(attn_output, output)
 
     def _project_o_proj_full(self, attn_output: torch.Tensor, output: torch.Tensor) -> torch.Tensor:
+        if (
+            isinstance(self.o_proj, AscendRowParallelLinear)
+            and self.o_proj.custom_op is not None
+            and self.o_proj.try_forward_into(attn_output, output)
+        ):
+            return output
         output[...] = self.o_proj(attn_output)[0]
         return output
 
@@ -2118,6 +2123,12 @@ class AscendSFAImpl(MLAAttentionImpl):
         # different actual rows, and the graph bucket can exceed DP live rows.
         if attn_output.shape[0] < capacity:
             attn_output = nn.functional.pad(attn_output, (0, 0, 0, capacity - attn_output.shape[0]))
+        if (
+            isinstance(self.o_proj, AscendRowParallelLinear)
+            and self.o_proj.custom_op is not None
+            and self.o_proj.try_forward_into(attn_output, output)
+        ):
+            return
         output.copy_(self.o_proj(attn_output)[0][: output.shape[0]])
 
     def _forward_dummy(
@@ -2278,7 +2289,8 @@ class AscendSFAImpl(MLAAttentionImpl):
             # Build the transform tensors outside graph capture.
             self.turboquant._initialize(hidden_states.device)
         o_capacity = None
-        if isinstance(getattr(self.o_proj, "custom_op", None), OProjRowParallelOp):
+        o_proj_op = getattr(self.o_proj, "custom_op", None)
+        if getattr(o_proj_op, "requires_input_exchange", False):
             o_capacity = hidden_states.shape[0]
             dp_tokens = _EXTRA_CTX.max_tokens_across_dp
             if dp_tokens is not None:
@@ -2512,6 +2524,8 @@ class AscendSFAImpl(MLAAttentionImpl):
             self._decode_o_proj_out
             and attn_metadata.attn_state == AscendAttentionState.DecodeOnly
             and isinstance(self.o_proj, AscendRowParallelLinear)
+            # _finalize_o_proj handles custom projections.
+            and self.o_proj.custom_op is None
             and self.o_proj.try_forward_into(attn_output, dst)
         ):
             self._finalize_o_proj(attn_output, dst)
