@@ -947,6 +947,17 @@ class AscendAttentionBackendImpl(AttentionImpl):
                     f"mode {attn_metadata.attn_state}. kv_cache={kv_cache}"
                 )
 
+            if self.sliding_window is not None and self.kv_cache_dtype in (
+                torch.float16,
+                torch.bfloat16,
+                torch.float32,
+            ):
+                # Dummy execution can dirty the reserved null page again after
+                # startup. FIA may load masked tiles before the window starts;
+                # keep their floating-point K/V neutral at every cached read.
+                self.key_cache[:1].zero_()
+                self.value_cache[:1].zero_()
+
         if attn_metadata.attn_state == AscendAttentionState.PrefillNoCache and key is not None:
             block_size = 128
             block_table = None
