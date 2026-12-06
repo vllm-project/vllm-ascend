@@ -529,7 +529,7 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
             assert self.connector_worker is not None
             worker = cast(LayerwiseKVPoolWorker, self.connector_worker)
             if self.has_connector_metadata():
-                worker.save_dflash_draft_kv(self._get_connector_metadata())
+                worker.wait_for_save(self._get_connector_metadata())
             return
 
         assert self.connector_worker is not None
