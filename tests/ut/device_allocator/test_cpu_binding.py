@@ -1305,16 +1305,40 @@ class TestBindingSwitch(unittest.TestCase):
     @patch("vllm_ascend.cpu_binding.is_arm_cpu")
     def test_bind_cpus_skip_non_arm(self, mock_is_arm_cpu, mock_cpu_alloc):
         mock_is_arm_cpu.return_value = False
-        bind_cpus(0, npu_id=0)
+        with patch.object(cpu_binding_module.logger, "warning_once") as warning:
+            bind_cpus(0, npu_id=0)
+        warning.assert_not_called()
         mock_cpu_alloc.assert_not_called()
 
     @patch("vllm_ascend.cpu_binding.CpuAlloc")
     @patch("vllm_ascend.cpu_binding.is_arm_cpu", return_value=True)
     def test_bind_cpus_runs_allocator_on_arm(self, _mock_is_arm_cpu, mock_cpu_alloc):
-        bind_cpus(1, npu_id=3)
-
-        mock_cpu_alloc.assert_called_once_with(1, npu_id=3)
-        mock_cpu_alloc.return_value.run_all.assert_called_once_with(migrate_memory=True)
+        for device in AscendDeviceType:
+            with (
+                self.subTest(device=device),
+                patch.object(
+                    cpu_binding_module, "get_current_hardware_profile", return_value=get_hardware_profile(device)
+                ),
+                patch.object(cpu_binding_module.logger, "warning_once") as warning,
+            ):
+                mock_cpu_alloc.reset_mock()
+                bind_cpus(1, npu_id=3, migrate_memory=False)
+                mock_cpu_alloc.assert_called_once_with(1, npu_id=3)
+                mock_cpu_alloc.return_value.run_all.assert_called_once_with(migrate_memory=False)
+                if device in (AscendDeviceType.A3, AscendDeviceType.A5):
+                    warning.assert_called_once()
+                    self.assertEqual(warning.call_args.kwargs, {"scope": "global"})
+                    message = warning.call_args.args[0]
+                    for term in (
+                        "deprecated",
+                        "future release",
+                        "msboost",
+                        "mindstudio_boost_user_guide.md",
+                        "issues/23266",
+                    ):
+                        self.assertIn(term, message)
+                else:
+                    warning.assert_not_called()
 
 
 if __name__ == "__main__":
