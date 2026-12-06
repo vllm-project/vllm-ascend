@@ -59,6 +59,19 @@ class DeepseekV41Compressor(nn.Module):
     def pool_projected(self, kv, scores, metadata, *, prev_rows, prev_row_indices):
         from vllm_ascend.ops.triton.compressor.compressor_triton import compressor_from_projected
 
+        num_prefills = getattr(metadata, "num_prefills", None)
+        num_decodes = getattr(metadata, "num_decodes", None)
+        num_actual_reqs = getattr(metadata, "num_actual_reqs", None)
+        num_reqs = getattr(metadata, "num_reqs", None)
+        expected_reqs = num_actual_reqs if num_actual_reqs is not None else num_reqs
+        allow_fused_decode = (
+            not uses_a5_packed_cache()
+            and num_prefills == 0
+            and num_decodes is not None
+            and expected_reqs is not None
+            and num_decodes >= 2
+            and num_decodes == expected_reqs
+        )
         ring_state = cast(torch.Tensor, self.state_cache.kv_cache)
         pooled = compressor_from_projected(
             kv,
@@ -72,6 +85,7 @@ class DeepseekV41Compressor(nn.Module):
             num_cores=self._ring_num_cores,
             prev_rows=prev_rows,
             prev_row_indices=prev_row_indices,
+            allow_fused_decode=allow_fused_decode,
         )
         return self.norm(pooled)
 
