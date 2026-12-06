@@ -18,6 +18,7 @@ from vllm_ascend.core.kv_cache_compat import (
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
+from vllm_ascend.models.ergo.config import ErgoConfig
 from vllm_ascend.worker import worker as worker_module
 from vllm_ascend.worker.v2 import attn_utils
 from vllm_ascend.worker.v2.attn_utils import (
@@ -26,11 +27,13 @@ from vllm_ascend.worker.v2.attn_utils import (
 )
 
 
-def _config():
+def _config(text_config=None):
     layout = SimpleNamespace(is_layer_compact=True, is_block_compact=True)
+    if text_config is None:
+        text_config = SimpleNamespace(model_type="gemma4_text")
     return SimpleNamespace(
         attention_config=AttentionConfig(),
-        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="gemma4_text"), use_mla=False),
+        model_config=SimpleNamespace(hf_text_config=text_config, use_mla=False),
         cache_config=SimpleNamespace(get_resolved_kv_cache_layout=lambda: layout, cache_dtype="auto"),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1, prefill_context_parallel_size=1),
         kv_transfer_config=None,
@@ -79,12 +82,16 @@ def test_partial_model_configs_keep_existing_path(config):
     assert not can_share_full_and_sliding_kv_cache(config, _specs(_cache_config()).values())
 
 
+def test_ergo_model_type_without_metadata_does_not_share_cache():
+    config = _config(SimpleNamespace(model_type="ergo"))
+    assert not can_share_full_and_sliding_kv_cache(config, _specs(_cache_config()).values())
+
+
 @pytest.mark.parametrize("sliding_groups", [4, 5])
 @pytest.mark.parametrize("supports_shared", [False, True])
-@pytest.mark.parametrize("model_type", ["gemma4_text", "other_full_sliding_model", "step3p5", "step3p7"])
+@pytest.mark.parametrize("model_type", ["gemma4_text", "ergo", "other_full_sliding_model", "step3p5", "step3p7"])
 def test_budget_tracks_physical_shared_allocation(monkeypatch, sliding_groups, supports_shared, model_type):
-    config = _config()
-    config.model_config.hf_text_config.model_type = model_type
+    config = _config(ErgoConfig() if model_type == "ergo" else SimpleNamespace(model_type=model_type))
     cache = _cache_config(sliding_groups)
     worker = worker_module.NPUWorker.__new__(worker_module.NPUWorker)
     worker.vllm_config = config
@@ -97,7 +104,7 @@ def test_budget_tracks_physical_shared_allocation(monkeypatch, sliding_groups, s
     monkeypatch.setattr(worker_module, "get_kv_cache_groups", lambda *_: cache.kv_cache_groups)
     # Divisible by both five and six; the unsupported runner must retain scaling.
     available = 60 * cache.kv_cache_tensors[0].size
-    shares_pool = supports_shared and model_type in ("step3p5", "step3p7", "gemma4_text")
+    shares_pool = supports_shared and model_type in ("step3p5", "step3p7", "gemma4_text", "ergo")
     expected = available if shares_pool else available // (sliding_groups + 1)
     assert worker._scale_kv_cache_memory_for_multi_group(available) == expected
 
@@ -164,8 +171,11 @@ def test_memory_budget_sources_preserve_physical_capacity(monkeypatch, budget_so
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("kernel_block_size", [1, 2])
-def test_v2_shares_storage_and_keeps_distinct_blocks_isolated(monkeypatch, dtype, kernel_block_size):
-    config = _config()
+@pytest.mark.parametrize(
+    "text_config", [SimpleNamespace(model_type="gemma4_text"), ErgoConfig()], ids=["gemma4", "ergo"]
+)
+def test_v2_shares_storage_and_keeps_distinct_blocks_isolated(monkeypatch, dtype, kernel_block_size, text_config):
+    config = _config(text_config)
     cache = _cache_config(dtype=dtype)
     backend = SimpleNamespace(
         get_kv_cache_shape=lambda blocks, block_size, heads, head_size, *_: (2, blocks, block_size, heads, head_size)
