@@ -1,0 +1,138 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""CPU unit tests for the compressed-tensors HiF8 C8 KV cache integration.
+
+Covers the compressed-tensors (llm-compressor) side of the HiF8 challenge:
+
+* ``get_cache_scale_mapper`` remaps llm-compressor's flat ``fa_q/fa_k.scale``
+  keys onto the nested ``self_attn.mla_attn.mla_attn`` path that the sparse-MLA
+  attention registers.
+* ``_read_hif8_scale_layers`` derives which decoder layers carry the HiF8 DSA
+  recipe from the checkpoint's safetensors index, because compressed-tensors
+  config.json has no per-layer HiF8 metadata.
+"""
+
+import json
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from tests.ut.base import TestBase
+
+_CT_MODULE = "vllm_ascend.quantization.configs.compressed_tensors_config"
+
+
+def _make_config():
+    from vllm_ascend.quantization.configs.compressed_tensors_config import AscendCompressedTensorsConfig
+
+    return AscendCompressedTensorsConfig(target_scheme_map={}, ignore=[], quant_format="")
+
+
+class TestCompressedTensorsCacheScaleMapper(TestBase):
+    """``get_cache_scale_mapper`` remaps HiF8 scale keys to the nested MLA."""
+
+    def test_fa_scales_remapped_to_nested_mla(self):
+        mapper = _make_config().get_cache_scale_mapper()
+        self.assertEqual(
+            mapper.map_name("model.layers.3.self_attn.fa_q.scale"),
+            "model.layers.3.self_attn.mla_attn.mla_attn.fa_q.scale",
+        )
+        self.assertEqual(
+            mapper.map_name("model.layers.3.self_attn.fa_k.scale"),
+            "model.layers.3.self_attn.mla_attn.mla_attn.fa_k.scale",
+        )
+
+    def test_already_nested_names_untouched(self):
+        # The negative lookbehind prevents a second mapping pass.
+        mapper = _make_config().get_cache_scale_mapper()
+        name = "model.layers.3.self_attn.mla_attn.mla_attn.fa_q.scale"
+        self.assertEqual(mapper.map_name(name), name)
+
+    def test_unrelated_weights_untouched(self):
+        mapper = _make_config().get_cache_scale_mapper()
+        name = "model.layers.3.self_attn.o_proj.weight"
+        self.assertEqual(mapper.map_name(name), name)
+
+
+class TestCompressedTensorsReadHif8ScaleLayers(TestBase):
+    """``_read_hif8_scale_layers`` derives HiF8 layers from the checkpoint."""
+
+    @staticmethod
+    def _vllm_config(model: str) -> SimpleNamespace:
+        return SimpleNamespace(model_config=SimpleNamespace(model=model, revision=None))
+
+    def _write_index(self, weight_map: dict[str, str], tmp: str) -> str:
+        path = Path(tmp) / "model.safetensors.index.json"
+        path.write_text(json.dumps({"weight_map": weight_map}), encoding="utf-8")
+        return str(path)
+
+    def test_layers_detected_from_safetensors_index(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            weight_map = {
+                "model.layers.0.self_attn.fa_q.scale": "shard0.safetensors",
+                "model.layers.0.self_attn.fa_k.scale": "shard0.safetensors",
+                "model.layers.1.self_attn.fa_q.scale": "shard0.safetensors",
+                "model.layers.1.self_attn.o_proj.weight": "shard0.safetensors",
+                # fa_v.scale is not a HiF8 DSA scale; must be ignored.
+                "model.layers.2.self_attn.fa_v.scale": "shard0.safetensors",
+            }
+            self._write_index(weight_map, tmp)
+            with patch(
+                f"{_CT_MODULE}.get_current_vllm_config_or_none",
+                return_value=self._vllm_config(tmp),
+            ):
+                flags = _make_config()._read_hif8_scale_layers()
+
+        self.assertEqual(
+            flags,
+            {
+                "0": {"fa_q": True, "fa_k": True},
+                "1": {"fa_q": True, "fa_k": False},
+            },
+        )
+
+    def test_empty_when_no_vllm_config(self):
+        with patch(f"{_CT_MODULE}.get_current_vllm_config_or_none", return_value=None):
+            flags = _make_config()._read_hif8_scale_layers()
+        self.assertEqual(flags, {})
+
+    def test_empty_when_no_hif8_scales(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._write_index({"model.layers.0.self_attn.o_proj.weight": "shard0.safetensors"}, tmp)
+            with patch(
+                f"{_CT_MODULE}.get_current_vllm_config_or_none",
+                return_value=self._vllm_config(tmp),
+            ):
+                flags = _make_config()._read_hif8_scale_layers()
+        self.assertEqual(flags, {})
+
+    def test_mtp_block_layers_detected(self):
+        # MTP layers carry the ``mtp_block.`` segment; the checkpoint key regex
+        # must still match them or their HiF8 scales are silently dropped.
+        with tempfile.TemporaryDirectory() as tmp:
+            self._write_index(
+                {
+                    "model.layers.40.mtp_block.self_attn.fa_q.scale": "shard0.safetensors",
+                    "model.layers.40.mtp_block.self_attn.fa_k.scale": "shard0.safetensors",
+                },
+                tmp,
+            )
+            with patch(
+                f"{_CT_MODULE}.get_current_vllm_config_or_none",
+                return_value=self._vllm_config(tmp),
+            ):
+                flags = _make_config()._read_hif8_scale_layers()
+        self.assertEqual(flags, {"40": {"fa_q": True, "fa_k": True}})
+
+    def test_corrupted_index_returns_empty(self):
+        # A corrupted index must not crash the load; it degrades to "no HiF8
+        # layers" (logged) instead.
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "model.safetensors.index.json").write_text("{not valid json", encoding="utf-8")
+            with patch(
+                f"{_CT_MODULE}.get_current_vllm_config_or_none",
+                return_value=self._vllm_config(tmp),
+            ):
+                flags = _make_config()._read_hif8_scale_layers()
+        self.assertEqual(flags, {})
