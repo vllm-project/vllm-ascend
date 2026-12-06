@@ -6,25 +6,27 @@ Host NoPE/RoPE reordering, and completion/failure reporting. Only the READ call
 copies registered CPU buffers in process.
 """
 
-import threading
 from collections import Counter
 from dataclasses import dataclass, replace
 from types import SimpleNamespace as NS
 from typing import Literal
-from unittest.mock import MagicMock
 
 import pytest
 import torch
 from vllm.config import KVTransferConfig
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorTransferResults
 from vllm.utils.math_utils import cdiv
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupRole, KVCacheTensor, MLAAttentionSpec
+from vllm.v1.kv_cache_interface import KVCacheGroupRole, MLAAttentionSpec
 
-from tests.ut.distributed.kv_transfer.kv_p2p.mooncake.test_kv_sharing import CopyingTransferEngine
+from tests.ut.distributed.kv_transfer.kv_p2p.mooncake.test_kv_sharing import (
+    CopyingTransferEngine,
+    make_kv_cache_config,
+    serve_producer_metadata,
+)
 from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import _HiSparsePDWorker, _HiSparsePullThread
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import pull_worker, transport
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import transport
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import ReqMeta
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_scheduler import MooncakeSchedulerSendingThread
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import _MemFabricPullWorker
 
 from .helpers import make_sfa_indexer_spec
@@ -54,131 +56,62 @@ class PullCase:
     pull_mode: Literal["request", "batch"] = "request"
 
 
-class _BoundedCopyEngine(CopyingTransferEngine):
-    """Extends CopyingTransferEngine with registered-range checks and fault injection."""
+def _session(rank: int | None) -> str:
+    return f"127.0.0.1:{9000 + rank if rank is not None else 9100}"
 
-    def __init__(self, failed_session: str | None = None) -> None:
+
+def tensor_storage_range(tensor: torch.Tensor) -> tuple[int, int]:
+    storage = tensor.untyped_storage()
+    return storage.data_ptr(), storage.data_ptr() + storage.nbytes()
+
+
+def range_contains(regions: set[tuple[int, int]], address: int, size: int) -> bool:
+    return any(start <= address < address + size <= end for start, end in regions)
+
+
+class _RegisteredReads(CopyingTransferEngine):
+    """Validate each MemFabric READ against the regions registered for its peers."""
+
+    def __init__(self, failed_rank: int | None) -> None:
         super().__init__()
-        self.failed_session = failed_session
+        self.failed_session = None if failed_rank is None else _session(failed_rank)
         self.regions: dict[str, set[tuple[int, int]]] = {}
         self.reads: list[tuple[str, int, int]] = []
         self.failures: list[str] = []
-
-    def register_peer(self, worker, caches, monkeypatch: pytest.MonkeyPatch) -> None:
-        session = f"{worker.side_channel_host}:{worker.te_rpc_port}"
-        storage = {_storage_range(part) for parts in caches.values() for part in parts}
-
-        def register(ptrs: list[int], lengths: list[int]) -> None:
-            regions = {(ptr, ptr + size) for ptr, size in zip(ptrs, lengths, strict=True)}
-            assert all(_contains(storage, start, end - start) for start, end in regions)
-            self.regions[session] = regions
-
-        with monkeypatch.context() as patch:
-            patch.setattr(transport, "global_memfabric_te", NS(register_buffer=register))
-            worker.register_kv_caches(caches)
 
     def batch_transfer_sync_read(
         self, session_id: str, local_addrs: list[int], remote_addrs: list[int], lengths: list[int]
     ) -> int:
         for dst, src, size in zip(local_addrs, remote_addrs, lengths, strict=True):
-            assert _contains(self.regions[_session(None)], dst, size)
-            assert _contains(self.regions[session_id], src, size)
+            assert range_contains(self.regions[_session(None)], dst, size)
+            assert range_contains(self.regions[session_id], src, size)
         if session_id == self.failed_session:
-            self.failures.append(session_id)
+            with self._lock:
+                self.failures.append(session_id)
             return -1
-        ret = super().batch_transfer_sync_read(session_id, local_addrs, remote_addrs, lengths)
+        result = super().batch_transfer_sync_read(session_id, local_addrs, remote_addrs, lengths)
         with self._lock:
             self.reads.extend((session_id, dst, size) for dst, size in zip(local_addrs, lengths, strict=True))
-        return ret
+        return result
 
 
-def _storage_range(tensor: torch.Tensor) -> tuple[int, int]:
-    storage = tensor.untyped_storage()
-    return storage.data_ptr(), storage.data_ptr() + storage.nbytes()
-
-
-def _contains(regions: set[tuple[int, int]], address: int, size: int) -> bool:
-    return any(start <= address < address + size <= end for start, end in regions)
-
-
-def _session(rank: int | None) -> str:
-    return f"127.0.0.1:{9000 + rank if rank is not None else 9100}"
-
-
-def _allocate_planes(pages: int, block_size: int, planes: list[tuple[int, torch.dtype]], *, packed: bool = False):
+def _allocate_planes(pages: int, planes: list[tuple[int, torch.dtype]], *, packed: bool = False) -> list[torch.Tensor]:
     if not packed:
         return [
-            torch.full((pages, block_size, 1, width * dtype.itemsize), UNWRITTEN, dtype=torch.uint8).view(dtype)
+            torch.full((pages, BLOCK_SIZE, 1, width * dtype.itemsize), UNWRITTEN, dtype=torch.uint8).view(dtype)
             for width, dtype in planes
         ]
-    sizes = [block_size * width * dtype.itemsize for width, dtype in planes]
+    sizes = [BLOCK_SIZE * width * dtype.itemsize for width, dtype in planes]
     backing = torch.full((pages, sum(sizes)), UNWRITTEN, dtype=torch.uint8)
-    views, offset = [], 0
-    for (width, dtype), size in zip(planes, sizes, strict=True):
-        views.append(backing[:, offset : offset + size].view(dtype).view(pages, block_size, 1, width))
-        offset += size
-    return views
-
-
-def _cache_config(caches, groups, *, decode: bool = False) -> KVCacheConfig:
-    host_layers = {layer for group in groups if group.host_resident for layer in group.layer_names}
-    tensors = [
-        KVCacheTensor(
-            size=sum(part.nbytes for part in parts),
-            layers=[layer],
-            layer_stride=sum(part.nbytes for part in parts),
-            block_stride=sum(part.nbytes for part in parts) // (HOST_BLOCKS if layer in host_layers else DEVICE_BLOCKS),
-            host_resident=layer in host_layers,
-        )
-        for layer, parts in caches.items()
+    return [
+        part.view(dtype).view(pages, BLOCK_SIZE, 1, width)
+        for part, (width, dtype) in zip(backing.split(sizes, dim=1), planes, strict=True)
     ]
-    return KVCacheConfig(
-        num_blocks=DEVICE_BLOCKS,
-        hisparse_host_num_blocks=HOST_BLOCKS if decode else None,
-        kv_cache_tensors=tensors,
-        kv_cache_groups=groups,
-    )
 
 
-def _register_worker(config, caches, engine, monkeypatch, *, block_size: int, cp_size: int, pull_mode: str, rank=None):
-    decode = rank is None
-    cls = _HiSparsePDWorker if decode else _MemFabricPullWorker
-    worker = cls.__new__(cls)
-    worker.vllm_config = NS(
-        compilation_config=NS(static_forward_context={INDEXER: NS()}),
-        model_config=NS(
-            is_deepseek_mla=True,
-            hf_text_config=NS(kv_lora_rank=NOPE_WIDTH, qk_rope_head_dim=ROPE_WIDTH),
-        ),
-        parallel_config=NS(cp_kv_cache_interleave_size=block_size),
-        kv_transfer_config=KVTransferConfig(
-            kv_connector="MooncakeConnectorV2",
-            kv_role="kv_consumer" if decode else "kv_producer",
-            engine_id="engine-d" if decode else "engine-p",
-            kv_connector_extra_config={"transfer_backend": "memfabric", "pull_transfer_mode": pull_mode},
-        ),
-        speculative_config=None,
-    )
-    worker.kv_transfer_config = worker.vllm_config.kv_transfer_config
-    worker.kv_cache_config = config
-    worker.ascend_config = NS(kvpp_config=NS(size=1))
-    worker.engine_id = worker.kv_transfer_config.engine_id
-    worker.block_size = block_size
-    worker.tp_rank = worker.dcp_rank = rank if rank is not None else 0
-    worker.tp_size = worker.dcp_size = cp_size
-    worker.dp_rank = worker.pp_rank = worker.pcp_rank = 0
-    worker.dp_size = worker.pp_size = worker.pcp_size = 1
-    worker.side_channel_host, port = _session(rank).split(":")
-    worker.te_rpc_port = worker.handshake_port = int(port)
-    worker.engine = engine
-    engine.register_peer(worker, caches, monkeypatch)
-    return worker
-
-
-def _execute_pull(
+def _execute_hisparse_pull(
     *,
     monkeypatch: pytest.MonkeyPatch,
-    dcp_size: int,
     block_size: int,
     prompt_tokens: int,
     cached_pages: int,
@@ -188,43 +121,61 @@ def _execute_pull(
     d_groups: list[KVCacheGroupSpec],
     pull_mode: str = "request",
     failed_rank: int | None = None,
-):
+) -> tuple[_RegisteredReads, KVConnectorTransferResults]:
+    dcp_size = len(sources)
     pages = cdiv(prompt_tokens, block_size)
+    engine = _RegisteredReads(failed_rank)
+    p_config = make_kv_cache_config(DEVICE_BLOCKS, p_groups, sources[0])
+    d_config = make_kv_cache_config(DEVICE_BLOCKS, d_groups, destinations, host_num_blocks=HOST_BLOCKS)
+    model_config = NS(is_deepseek_mla=True, hf_text_config=NS(kv_lora_rank=NOPE_WIDTH, qk_rope_head_dim=ROPE_WIDTH))
+
+    def register(caches: dict[str, list[torch.Tensor]], rank: int | None) -> _MemFabricPullWorker:
+        decode = rank is None
+        cls = _HiSparsePDWorker if decode else _MemFabricPullWorker
+        worker = cls.__new__(cls)
+        worker.engine_id = "engine-d" if decode else "engine-p"
+        worker.kv_transfer_config = KVTransferConfig(
+            kv_connector="MooncakeConnectorV2",
+            kv_role="kv_consumer" if decode else "kv_producer",
+            engine_id=worker.engine_id,
+            kv_connector_extra_config={"transfer_backend": "memfabric", "pull_transfer_mode": pull_mode},
+        )
+        worker.vllm_config = NS(
+            compilation_config=NS(static_forward_context={INDEXER: NS()}),
+            model_config=model_config,
+            parallel_config=NS(cp_kv_cache_interleave_size=block_size),
+            kv_transfer_config=worker.kv_transfer_config,
+            speculative_config=None,
+        )
+        worker.kv_cache_config = d_config if decode else p_config
+        worker.ascend_config = NS(kvpp_config=NS(size=1))
+        worker.block_size = block_size
+        worker.tp_rank = worker.dcp_rank = 0 if rank is None else rank
+        worker.tp_size = worker.dcp_size = 1 if decode else dcp_size
+        worker.dp_rank = worker.pp_rank = worker.pcp_rank = 0
+        worker.dp_size = worker.pp_size = worker.pcp_size = 1
+        worker.side_channel_host, port = _session(rank).split(":")
+        worker.te_rpc_port = worker.handshake_port = int(port)
+        worker.engine = engine
+        storage = {tensor_storage_range(part) for parts in caches.values() for part in parts}
+
+        def register_buffer(ptrs: list[int], lengths: list[int]) -> None:
+            regions = {(ptr, ptr + size) for ptr, size in zip(ptrs, lengths, strict=True)}
+            assert all(range_contains(storage, start, end - start) for start, end in regions)
+            engine.regions[_session(rank)] = regions
+
+        with monkeypatch.context() as patch:
+            patch.setattr(transport, "global_memfabric_te", NS(register_buffer=register_buffer))
+            worker.register_kv_caches(caches)
+        return worker
+
     monkeypatch.setattr("torch.npu.set_device", lambda _device: None)
     monkeypatch.setattr("torch.npu.current_device", lambda: 0)
     monkeypatch.setattr(_HiSparsePullThread, "start", lambda thread: thread.ready_event.set())
     monkeypatch.setattr(_HiSparsePullThread, "is_alive", lambda thread: thread.ready_event.is_set())
-
-    engine = _BoundedCopyEngine(None if failed_rank is None else _session(failed_rank))
-    p_config = _cache_config(sources[0], p_groups)
-    d_config = _cache_config(destinations, d_groups, decode=True)
-    peers = [
-        _register_worker(
-            p_config, caches, engine, monkeypatch, block_size=block_size, cp_size=dcp_size, pull_mode=pull_mode, rank=r
-        )
-        for r, caches in enumerate(sources)
-    ]
-    sending = MooncakeSchedulerSendingThread(
-        host="127.0.0.1",
-        port=6000,
-        engine_id="engine-p",
-        metadata={r: peer.get_handshake_metadata() for r, peer in enumerate(peers)},
-        tp_size=dcp_size,
-        pp_size=1,
-        pcp_size=1,
-        dcp_size=dcp_size,
-        use_kv_pp=False,
-        ready_event=threading.Event(),
-    )
-    context = MagicMock()
-    context.__enter__.return_value = MagicMock()
-    monkeypatch.setattr(pull_worker, "zmq_ctx", MagicMock(return_value=context))
-    monkeypatch.setattr(pull_worker, "ensure_zmq_send", MagicMock())
-    monkeypatch.setattr(pull_worker, "ensure_zmq_recv", MagicMock(return_value=sending.encoded_metadata))
-
-    worker = _register_worker(
-        d_config, destinations, engine, monkeypatch, block_size=block_size, cp_size=1, pull_mode=pull_mode
-    )
+    producers = [register(caches, rank) for rank, caches in enumerate(sources)]
+    serve_producer_metadata(monkeypatch, *producers, dcp_size=dcp_size)
+    consumer = register(destinations, None)
     local_full = (list(D_MAIN_BLOCKS[:pages]), list(D_INDEXER_BLOCKS[:pages]))
     remote_blocks = (list(P_INDEXER_BLOCKS[: cdiv(pages, dcp_size)]), list(P_MAIN_BLOCKS[: cdiv(pages, dcp_size)]))
     request = ReqMeta(
@@ -240,12 +191,12 @@ def _execute_pull(
         remote_num_prompt_tokens=prompt_tokens,
         local_full_block_ids=local_full,
     )
-    thread = worker._recving_thread
+    thread = consumer._recving_thread
     assert thread is not None
-    thread.add_requests("engine-p", {"decode": request})
     with thread.executor:
+        thread.add_requests(request.remote_engine_id, {"decode": request})
         thread._process_next()
-    return engine, worker.get_transfer_results()
+    return engine, consumer.get_transfer_results()
 
 
 def _run_case(case: PullCase, monkeypatch: pytest.MonkeyPatch, failed_rank: int | None = None):
@@ -265,14 +216,14 @@ def _run_case(case: PullCase, monkeypatch: pytest.MonkeyPatch, failed_rank: int 
             scale_dtype=torch.float32,
             cache_sparse_li_c8=True,
         )
-    indexer_planes = (
+    idx_planes = (
         [(d_indexer.head_size, d_indexer.dtype), (d_indexer.scale_dim, d_indexer.scale_dtype)]
         if c8
         else [(d_indexer.head_size, d_indexer.dtype)]
     )
     main_plane = [(main_spec.head_size, main_spec.dtype)]
-    payloads = {layer: _allocate_planes(pages, BLOCK_SIZE, main_plane) for layer in layers}
-    payloads[INDEXER] = _allocate_planes(pages, BLOCK_SIZE, indexer_planes)
+    payloads = {layer: _allocate_planes(pages, main_plane) for layer in layers}
+    payloads[INDEXER] = _allocate_planes(pages, idx_planes)
     for layer_idx, parts in enumerate(payloads.values()):
         for comp_idx, tensor in enumerate(parts):
             raw = tensor.view(torch.uint8)
@@ -281,19 +232,15 @@ def _run_case(case: PullCase, monkeypatch: pytest.MonkeyPatch, failed_rank: int 
 
     indexer_ids = [block * case.dcp_size + page for block in P_INDEXER_BLOCKS for page in range(case.dcp_size)][:pages]
     sources = []
+    packed_indexer = case.indexer_layout == "packed-to-packed"
     for rank in range(case.dcp_size):
-        indexer = _allocate_planes(
-            DEVICE_BLOCKS * case.dcp_size, BLOCK_SIZE, indexer_planes, packed=case.indexer_layout == "packed-to-packed"
-        )
+        indexer = _allocate_planes(DEVICE_BLOCKS * case.dcp_size, idx_planes, packed=packed_indexer)
         for dst, src in zip(indexer, payloads[INDEXER], strict=True):
             dst.view(torch.uint8)[indexer_ids] = src.view(torch.uint8)
         caches = {INDEXER: indexer}
         for layer in reversed(layers):
             parts = _allocate_planes(
-                DEVICE_BLOCKS,
-                BLOCK_SIZE,
-                [(NOPE_WIDTH, main_spec.dtype), (ROPE_WIDTH, main_spec.dtype)],
-                packed=case.packed_main,
+                DEVICE_BLOCKS, [(NOPE_WIDTH, main_spec.dtype), (ROPE_WIDTH, main_spec.dtype)], packed=case.packed_main
             )
             stripes = payloads[layer][0][rank :: case.dcp_size]
             for dst, src in zip(parts, [stripes[..., :NOPE_WIDTH], stripes[..., NOPE_WIDTH:]], strict=True):
@@ -301,19 +248,16 @@ def _run_case(case: PullCase, monkeypatch: pytest.MonkeyPatch, failed_rank: int 
             caches[layer] = parts
         sources.append(caches)
 
-    destinations = {
-        layer: _allocate_planes(HOST_BLOCKS, BLOCK_SIZE, [(main_spec.head_size, main_spec.dtype)]) for layer in layers
-    }
-    destinations[INDEXER] = _allocate_planes(DEVICE_BLOCKS, BLOCK_SIZE, indexer_planes, packed=c8)
+    destinations = {layer: _allocate_planes(HOST_BLOCKS, main_plane) for layer in layers}
+    destinations[INDEXER] = _allocate_planes(DEVICE_BLOCKS, idx_planes, packed=c8)
     for layer, parts in destinations.items():
         prefix = list((D_INDEXER_BLOCKS if layer == INDEXER else D_MAIN_BLOCKS)[: case.cached_pages])
         for part in parts:
             part.view(torch.uint8)[prefix] = CACHED_PREFIX
 
     p_indexer = replace(d_indexer, sfa_dcp_replicated_indexer_size=case.dcp_size)
-    engine, result = _execute_pull(
+    engine, result = _execute_hisparse_pull(
         monkeypatch=monkeypatch,
-        dcp_size=case.dcp_size,
         block_size=BLOCK_SIZE,
         prompt_tokens=case.prompt_tokens,
         cached_pages=case.cached_pages,
@@ -369,11 +313,11 @@ class TestHiSparseDCPPull:
                 expected[list(block_ids[case.cached_pages : pages])] = payload.view(torch.uint8)[case.cached_pages :]
                 assert torch.equal(raw, expected), (layer, comp_idx)
 
-        indexer_regions = {_storage_range(part) for part in caches[INDEXER]}
+        indexer_regions = {tensor_storage_range(part) for part in caches[INDEXER]}
         indexer_bytes: Counter[str] = Counter()
         main_bytes: Counter[str] = Counter()
         for session, dst, size in engine.reads:
-            (indexer_bytes if _contains(indexer_regions, dst, size) else main_bytes)[session] += size
+            (indexer_bytes if range_contains(indexer_regions, dst, size) else main_bytes)[session] += size
         misses = range(case.cached_pages, pages)
         main_page_bytes = case.main_layers * BLOCK_SIZE * (NOPE_WIDTH + ROPE_WIDTH)
         pages_by_session = Counter(_session(page % case.dcp_size) for page in misses)
@@ -430,9 +374,8 @@ class TestHiSparseDCPPull:
         d_main[9] = CACHED_PREFIX
         d_indexer[5] = CACHED_PREFIX
 
-        _, result = _execute_pull(
+        _, result = _execute_hisparse_pull(
             monkeypatch=monkeypatch,
-            dcp_size=2,
             block_size=bs,
             prompt_tokens=5,
             cached_pages=1,

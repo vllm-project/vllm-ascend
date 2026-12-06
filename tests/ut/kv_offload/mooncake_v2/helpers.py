@@ -34,9 +34,12 @@ def vllm_dcp_ranks_by_worker(tp_size: int, pcp_size: int, dcp_size: int) -> tupl
 
 
 def make_kv_cache_tensor(
-    *, size: int, layers: list[str], layer_stride: int, block_stride: int, offset: int = 0
+    *, size: int, layers: list[str], layer_stride: int, block_stride: int, offset: int = 0, host_resident: bool = False
 ) -> KVCacheTensor:
-    return KVCacheTensor(size=size, layers=layers, layer_stride=layer_stride, block_stride=block_stride, offset=offset)
+    return KVCacheTensor(
+        size=size, layers=layers, layer_stride=layer_stride, block_stride=block_stride,
+        offset=offset, host_resident=host_resident,
+    )
 
 
 def make_full_spec(block_size: int = 16, num_kv_heads: int = 1) -> FullAttentionSpec:
