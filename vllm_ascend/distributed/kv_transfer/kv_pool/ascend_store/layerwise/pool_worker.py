@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 import threading
 from collections.abc import Callable, Sequence
 from contextlib import suppress
@@ -74,17 +73,8 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import BaseKVPoolWorker
 
-# PERF-TUNE switch: defer the last layer's save drain out of the forward
-# critical path; the drain runs at the start of the next step's start_load_kv.
-# Opt-in (default off): the synchronous inline drain is the long-standing
-# contract that layerwise tests (e.g. test_mooncake_pipeline) and downstream
-# readers rely on, and deferring widens the window in which a subsequent
-# request can observe a partially published prefix.
 if TYPE_CHECKING:
     from .planes.block_key_offload import BlockKeySnapshot
-
-
-_LW_DEFER_LAST_SAVE = os.environ.get("VLLM_ASCEND_LW_DEFER_LAST_SAVE", "0") == "1"
 
 
 class LayerwiseKVPoolWorker(BaseKVPoolWorker):
@@ -167,6 +157,11 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         return super()._compute_use_hybrid(vllm_config, kv_cache_groups) or (
             self.use_block_key_layerwise and kv_cache_groups is not None and len(kv_cache_groups) > 1
         )
+
+    def _get_num_local_layers(self) -> int:
+        if not self.use_block_key_layerwise and self.pp_size > 1:
+            return self.layerwise_key_layers or self.num_layers
+        return self.num_layers
 
     def _init_key_head_config(self, model_config) -> None:
         super()._init_key_head_config(model_config)
@@ -656,7 +651,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
     def prepare_layerwise_step(self, metadata: AscendConnectorMetadata) -> None:
         """Prepare per-step hook state when the runner binds metadata."""
         assert self.use_layerwise
-        self._drain_deferred_last_save()
+        self.wait_for_previous_save()
         try:
             store_masks = [self._compute_reachable_store_masks(request) for request in metadata.requests]
         finally:
@@ -676,7 +671,6 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             assert self.layer_load_finished_events is not None
             for event in self.layer_load_finished_events:
                 event.clear()
-        self._attention_saved_layers = set()
         self._save_disabled.clear()
         if self.kv_recv_thread is not None:
             self.kv_recv_thread.load_disabled.clear()
@@ -1531,21 +1525,12 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         return tuple(result)
 
     def wait_for_previous_save(self) -> None:
-        self._drain_deferred_last_save()
-
-    def _drain_deferred_last_save(self) -> None:
-        """PERF-TUNE(2): deferred tail of the previous step's last-layer save."""
-        if not getattr(self, "_pending_last_save_drain", False):
+        """Complete pending saves before reusing KV buffers."""
+        if not self._attention_saved_layers:
             return
-        self._pending_last_save_drain = False
         assert self.kv_send_thread is not None
-        # PP-aware: only the per-stage LOCAL layers are forwarded; mirror
-        # save_kv_layer's num_local computation for the drain lifecycle.
-        if getattr(self, "pp_size", 1) > 1:
-            num_local = getattr(self, "layerwise_key_layers", 0) or self.num_layers
-        else:
-            num_local = self.num_layers
-        self._wait_for_final_layer_save(num_local)
+        self._wait_for_final_layer_save(self._get_num_local_layers())
+        self._attention_saved_layers.clear()
 
     def process_layer_data(
         self, requests: list[ReqMeta], *, store_masks: list[tuple[Sequence[bool] | None, ...] | None] | None = None
@@ -1559,10 +1544,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             return
         # Mooncake uses the projected stage-local cache layout, including any
         # draft layers. The GVA plane retains its existing PP key count.
-        if not self.use_block_key_layerwise and getattr(self, "pp_size", 1) > 1:
-            num_local = getattr(self, "layerwise_key_layers", 0) or self.num_layers
-        else:
-            num_local = self.num_layers
+        num_local = self._get_num_local_layers()
         if store_masks is None:
             store_masks = [self._compute_reachable_store_masks(request) for request in requests]
         for request, masks in zip(requests, store_masks, strict=True):
@@ -1769,9 +1751,10 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             return
         # This runs after the speculator has written its context KV.
         self._dflash_save_pending = False
-        while self.current_layer < self.num_layers:
+        num_local = self._get_num_local_layers()
+        while self.current_layer < num_local:
             self.save_kv_layer(metadata)
-        self._drain_deferred_last_save()
+        self.wait_for_previous_save()
 
     def _shared_read_ahead_enabled(self) -> bool:
         # Only extend the window for the persistent full-attention pages.
@@ -1782,11 +1765,9 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         )
 
     def wait_for_layer_load(self) -> None:
-        if self.current_layer >= self.num_layers:
+        num_local = self._get_num_local_layers()
+        if self.current_layer >= num_local:
             return
-        num_local = self.num_layers
-        if not self.use_block_key_layerwise and getattr(self, "pp_size", 1) > 1:
-            num_local = getattr(self, "layerwise_key_layers", 0) or num_local
         assert self.layer_load_finished_events is not None
         assert self.kv_recv_thread is not None
         load_gate = reset_attention_load_gate()
@@ -1860,24 +1841,16 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             self.current_layer += 1
 
     def save_kv_layer(self, connector_metadata: AscendConnectorMetadata) -> None:
-        # Match process_layer_data(), including stage-local draft layers.
-        if not self.use_block_key_layerwise and getattr(self, "pp_size", 1) > 1:
-            num_local = getattr(self, "layerwise_key_layers", 0) or self.num_layers
-        else:
-            num_local = self.num_layers
-        if self.current_layer >= num_local:
+        num_local = self._get_num_local_layers()
+        layer_id = self.current_layer
+        if layer_id >= num_local:
             return
-        # Record KV readiness and submit this layer's PUT at the layer end.
-        self._submit_layer_save(self.current_layer)
+        self._submit_layer_save(layer_id)
         if self.block_key_hybrid:
             # Apply the send backlog policy after this layer's put is enqueued.
             self._finish_attention_window()
-        if self.current_layer == num_local - 1:
-            if _LW_DEFER_LAST_SAVE and not (self.use_block_key_layerwise and self.layerwise_offload):
-                # The next step drains pending saves before it can reuse cache pages.
-                self._pending_last_save_drain = True
-            else:
-                self._wait_for_final_layer_save(num_local)
+        if layer_id == num_local - 1 and self.use_block_key_layerwise and self.layerwise_offload:
+            self._wait_for_final_layer_save(num_local)
         self.current_layer += 1
 
     def _wait_for_final_layer_save(self, num_local: int) -> None:
