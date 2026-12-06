@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 
 from vllm.utils.math_utils import cdiv
-from vllm.v1.core.kv_cache_planning import _approximate_gcd, get_uniform_page_size
+from vllm.v1.core.kv_cache_planning import _approximate_gcd
 from vllm.v1.kv_cache_interface import KVCacheSpec, KVCacheTensor, MLAAttentionSpec
 
 from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, SlidingWindowMLASpec, UniformTypeKVCacheSpecs
@@ -257,11 +257,19 @@ def get_deepseek_v4_cache_layout(
     ordinary_slots = max((len(layers) for b in bucketed for layers in b.values()), default=0)
     num_layer_tuples = ordinary_slots + len(mtp_layer_names)
 
+    # Upstream main dropped `get_uniform_page_size`; MTP layers must share one
+    # page size, so derive it from the specs directly.
+    mtp_page_size = 0
+    if mtp_specs:
+        mtp_page_sizes = {spec.page_size_bytes for spec in mtp_specs}
+        assert len(mtp_page_sizes) == 1
+        mtp_page_size = mtp_page_sizes.pop()
+
     return DeepseekV4CacheLayout(
         page_sizes=tuple(sorted_page_sizes),
         bucketed=tuple(bucketed),
         mtp_layer_names=tuple(mtp_layer_names),
-        mtp_page_size=get_uniform_page_size(mtp_specs) if mtp_specs else 0,
+        mtp_page_size=mtp_page_size,
         num_layer_tuples=num_layer_tuples,
     )
 

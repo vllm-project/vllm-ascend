@@ -2,6 +2,7 @@ from collections.abc import Iterable
 from itertools import islice
 
 import torch
+import vllm.model_executor.models.utils as _model_utils
 from torch import nn
 from transformers import DeepseekV2Config, DeepseekV3Config
 from vllm.config import CacheConfig, VllmConfig
@@ -46,6 +47,10 @@ from vllm_ascend.worker.v2.pp_transport import (
     PPTransportDataType,
     configure_pp_topk_transport,
 )
+
+# Resolve the version once: vllm_version_is() runs packaging.Version, which
+# Dynamo cannot trace inside the @support_torch_compile'd forward.
+_IS_VLLM_034 = vllm_version_is("0.34.0")
 
 
 def _should_skip_indexer_init(
@@ -337,7 +342,7 @@ DeepseekV2Model.__init__ = _patched_deepseek_v2_model_init
 # Reuse upstream slot bookkeeping; Ascend owns capture and TP gathering.
 # v0.34.0's DeepseekV2Model does not inherit EagleModelMixin yet, so the mixin
 # members have to be copied in place; the native inheritance only landed on main.
-if vllm_version_is("0.34.0"):
+if _IS_VLLM_034:
     for _member in (
         "AUX_HIDDEN_STATE_KEY",
         "_aux_slot_base_cached",
@@ -419,15 +424,43 @@ def _patched_forward(
 
     if pp_group.is_first_rank:
         _capture_aux_hidden_state(self, aux_hidden_states, 0, hidden_states, residual, positions)
+    if _IS_VLLM_034:
+        hidden_states_are_sequence_parallel = False
+    else:
+        hidden_states_are_sequence_parallel = not pp_group.is_first_rank and self.use_sequence_parallel_moe
     for idx, layer in enumerate(
         islice(self.layers, self.start_layer, self.end_layer),
         start=self.start_layer,
     ):
-        hidden_states, residual = layer(positions, hidden_states, residual, llama_4_scaling)
+        if _IS_VLLM_034:
+            hidden_states, residual = layer(positions, hidden_states, residual, llama_4_scaling)
+        else:
+            # vLLM main moved the sequence-parallel state tracking out of the
+            # decoder layer: the caller restores full tokens before a non-SP
+            # layer and passes the input's SP state explicitly.
+            if hidden_states_are_sequence_parallel and not layer.use_sequence_parallel_moe:
+                combined_states = torch.cat([hidden_states, residual], dim=-1)
+                combined_states = tensor_model_parallel_all_gather(combined_states, 0)
+                combined_states = combined_states[: positions.shape[0]]
+                hidden_states, residual = combined_states.split([self.hidden_size, self.hidden_size], dim=-1)
+                hidden_states_are_sequence_parallel = False
+            hidden_states, residual = layer(
+                positions,
+                hidden_states,
+                residual,
+                llama_4_scaling,
+                input_is_sequence_parallel=hidden_states_are_sequence_parallel,
+            )
+            hidden_states_are_sequence_parallel = layer.use_sequence_parallel_moe
         # A boundary state belongs to the stage producing it, including end_layer.
         _capture_aux_hidden_state(self, aux_hidden_states, idx + 1, hidden_states, residual, positions)
 
     if not pp_group.is_last_rank:
+        # Main keeps the PP boundary sequence-sharded whenever the model runs
+        # SP MoE, even if the last layer did not leave the state sharded.
+        if not _IS_VLLM_034 and self.use_sequence_parallel_moe and not hidden_states_are_sequence_parallel:
+            hidden_states = _model_utils.sequence_parallel_chunk(hidden_states)
+            residual = _model_utils.sequence_parallel_chunk(residual)
         pp_output = IntermediateTensors({"hidden_states": hidden_states, "residual": residual})
         # vLLM's buffer-mutation check also sees names in traced-out branches.
         # Avoid leaving "update" in the forward's co_names for PP=1.

@@ -679,11 +679,20 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                     num_scheduled_encoder_inputs += len(encoder_inputs_to_schedule)
                 encoder_compute_budget = new_encoder_compute_budget
             if encoder_inputs_to_schedule or external_load_encoder_input:
-                self._allocate_encoder_inputs(
-                    request,
-                    (encoder_inputs_to_schedule or []) + external_load_encoder_input,
-                    duplicate_encoder_inputs,
-                )
+                if vllm_version_is("0.34.0"):
+                    self._allocate_encoder_inputs(
+                        request,
+                        (encoder_inputs_to_schedule or []) + external_load_encoder_input,
+                        duplicate_encoder_inputs,
+                    )
+                else:
+                    self._allocate_encoder_inputs(
+                        request,
+                        encoder_inputs_to_schedule or [],
+                        external_load_encoder_input,
+                        duplicate_encoder_inputs,
+                        [],
+                    )
 
         # Record the LoRAs of all running requests, including those not
         # scheduled in this step, which can join a later batch.
@@ -1088,11 +1097,20 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                         num_scheduled_encoder_inputs += len(encoder_inputs_to_schedule)
                     encoder_compute_budget = new_encoder_compute_budget
                 if encoder_inputs_to_schedule or external_load_encoder_input:
-                    self._allocate_encoder_inputs(
-                        request,
-                        (encoder_inputs_to_schedule or []) + external_load_encoder_input,
-                        duplicate_encoder_inputs,
-                    )
+                    if vllm_version_is("0.34.0"):
+                        self._allocate_encoder_inputs(
+                            request,
+                            (encoder_inputs_to_schedule or []) + external_load_encoder_input,
+                            duplicate_encoder_inputs,
+                        )
+                    else:
+                        self._allocate_encoder_inputs(
+                            request,
+                            encoder_inputs_to_schedule or [],
+                            external_load_encoder_input,
+                            duplicate_encoder_inputs,
+                            [],
+                        )
 
             # re-queue requests skipped in this pass ahead of older skipped items.
             if step_skipped_kv_holding:

@@ -1342,6 +1342,8 @@ def _make_worker_for_cache_write_event_test():
     worker = MooncakeLayerwiseConnectorWorker.__new__(MooncakeLayerwiseConnectorWorker)
     worker.vllm_config = SimpleNamespace(
         kv_transfer_config=SimpleNamespace(is_kv_producer=True, is_kv_consumer=False),
+        model_config=None,
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
     )
     worker.current_layer = 0
     worker.total_layers = 1
@@ -1435,6 +1437,7 @@ class TestMooncakeLayerwiseStepLifecycle(unittest.TestCase):
         )
         self.connector = MooncakeLayerwiseConnector.__new__(MooncakeLayerwiseConnector)
         self.connector._is_kv_producer = True
+        self.connector._kv_transfer_config = SimpleNamespace(is_kv_producer=True, is_kv_consumer=False)
         self.connector._connector_metadata = None
         self.connector.connector_worker = self.worker
         # Completion polling is unrelated to step initialization and requires
@@ -1465,6 +1468,7 @@ class TestMooncakeLayerwiseStepLifecycle(unittest.TestCase):
                 scheduler_output = SimpleNamespace(
                     kv_connector_metadata=metadata,
                     has_sync_kv_loads=has_sync_kv_loads,
+                    has_pending_kv_transfers=False,
                     finished_req_ids=set(),
                 )
                 # Execute the runner's pre-forward hook: bind the step metadata
