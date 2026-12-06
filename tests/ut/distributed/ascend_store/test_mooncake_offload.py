@@ -408,6 +408,7 @@ class TestMooncakeOffload(unittest.TestCase):
         scheduler.vllm_config = SimpleNamespace(num_hash_lookahead_tokens=0)
         scheduler.layerwise_offload = True
         scheduler.enable_lookup = True
+        scheduler.cache_coordinator = None
         scheduler.load_async = False
         scheduler.load_specs = {}
         scheduler.cache_transfer_granularity = 16
@@ -444,6 +445,25 @@ class TestMooncakeOffload(unittest.TestCase):
         scheduler._get_block_key_layerwise_hit_tokens.assert_called_once_with(request, 16, 0)
         scheduler._get_block_key_layerwise_hit_tokens.return_value = 0
         self.assertEqual(scheduler._lookup_external_hit_tokens(request, 0).hit_length, 0)
+
+    def test_replay_limit_respects_offload_checkpoint_and_skip_reading(self):
+        scheduler = LayerwiseKVPoolScheduler.__new__(LayerwiseKVPoolScheduler)
+        scheduler.use_block_key_layerwise = True
+        scheduler.layerwise_offload = True
+        scheduler.cache_transfer_granularity = 16
+        scheduler.cache_coordinator = MagicMock()
+        # For 34 tokens the two-token lookahead already leaves the checkpoint at 32.
+        for prompt_len, lookahead, limit in ((32, 0, 16), (34, 2, 32)):
+            with self.subTest(prompt_len=prompt_len, lookahead=lookahead):
+                scheduler.vllm_config = SimpleNamespace(num_hash_lookahead_tokens=lookahead)
+                scheduler._get_block_key_layerwise_hit_tokens = MagicMock(return_value=limit)
+                request = SimpleNamespace(prompt_token_ids=list(range(prompt_len)), skip_reading_external_kv=False)
+                result = scheduler._lookup_external_hit_tokens(request, 0, reuse_limit=limit)
+                self.assertEqual(result.hit_length, limit)
+                request.skip_reading_external_kv = True
+                self.assertIsNone(scheduler._lookup_external_hit_tokens(request, 0, reuse_limit=limit))
+                scheduler._get_block_key_layerwise_hit_tokens.assert_called_once_with(request, limit, 0)
+        scheduler.cache_coordinator.find_reachable_hits_with_replay.assert_not_called()
 
     def test_shared_kda_rejects_post_acceptance_decode_commits(self):
         worker, _, _ = self.make_ring(hybrid=True)

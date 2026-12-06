@@ -404,7 +404,7 @@ def test_raw_sequence_lifecycle(
         # A hash-dependent page ending at the prompt boundary becomes
         # available after prefill, when its lookahead token is known.
         saved_prefix = len(producer_tokens) if save_decode_cache else (len(producer_tokens) - lookahead) // 128 * 128
-        can_reuse_partial_page = not has_private_state and (
+        can_reuse_partial_page = len(plan.kv_cache_groups) == 1 and (
             not speculative_method or (speculative_method == "dspark" and not vllm_version_is("0.34.0"))
         )
         saved = dict(MemoryBackend.payloads)
