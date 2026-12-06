@@ -43,7 +43,7 @@ from vllm_ascend.ops.fused_moe.moe_comm_method import (
     get_moe_comm_method,
 )
 from vllm_ascend.ops.fused_moe.moe_utils import get_moe_num_logical_experts
-from vllm_ascend.ops.fused_moe.prepare_finalize import PrepareAndFinalizeWithAllGather
+from vllm_ascend.ops.fused_moe.prepare_finalize import ACTIVATION_PREQUANT_QUANT_TYPES, PrepareAndFinalizeWithAllGather
 from vllm_ascend.ops.fused_moe.router.fused_topk_router import AscendFusedTopKRouter
 from vllm_ascend.ops.fused_moe.router.grouped_topk_router import AscendGroupedTopKRouter
 from vllm_ascend.quantization.nz import NzCastSpec
@@ -586,11 +586,14 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
 
         num_source_tokens = hidden_states.shape[0]
         prepare_quant_type = self.quant_type
+        # The DP/PCP prepare path quantizes int8/MXFP8 activations before the
+        # gathers. A layer that scales inputs by router weights, or a custom
+        # router that reads activations, needs the floating-point values.
         if (
-            prepare_quant_type in (QuantType.W8A8, QuantType.W8A8MXFP)
+            prepare_quant_type in ACTIVATION_PREQUANT_QUANT_TYPES
             and isinstance(moe_comm_method, AllGatherCommImpl)
-            and self.moe_config.pcp_size > 1
             and not self.moe_config.is_sequence_parallel
+            and (self.moe_config.dp_size > 1 or self.moe_config.pcp_size > 1)
             and (
                 self.apply_router_weight_on_input
                 # Subclasses can override expert selection and read activation values.
