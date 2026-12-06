@@ -2129,3 +2129,97 @@ def test_draft_logits_finite_never_guesses_and_skips(tmp_path: Path):
 
     RequestGuardStore.reset_for_tests()
     RequestIoSnapshotManager.reset_for_tests()
+
+
+def test_draft_logits_finite_cache_mode_gates_only_verifier_rows(tmp_path: Path):
+    """DraftLogitsCache path: gate only scheduled slots x drafted steps.
+
+    zhaochuang001 review on #24755: on current vLLM the runner passes a
+    DraftLogitsCache whose ``values`` are indexed by request slot and draft
+    step. Non-contiguous slots must be gathered individually, steps beyond
+    a request's draft count hold fill values, and a NaN in an unused slot
+    must never fire. A batch-sharded cache (row_mapping set) is skipped —
+    the NPU rejection sampler rejects it too.
+    """
+    import torch
+
+    det = _draft_detector(tmp_path)
+
+    # Cache values: [num_rows=6, num_steps=3, V=3]. Non-contiguous slots:
+    # r0 -> row 5, r1 -> row 2; each drafts 2 steps (cu = [2, 4]).
+    values = torch.zeros(6, 3, 3)
+    cache = SimpleNamespace(values=values, row_mapping=None)
+    slots = [5, 2]
+
+    # NaN in an UNUSED slot (row 0) and in slot 5's step 2 (beyond r0's
+    # drafted steps): neither is in the verifier read set — no fire.
+    values[0, 0, 1] = float("nan")
+    values[5, 2, 0] = float("inf")
+    assert (
+        det.check_all(
+            draft_logits=cache,
+            req_ids=["r0", "r1"],
+            cu_num_draft_tokens=[2, 4],
+            draft_row_slots=slots,
+        )
+        == []
+    )
+    assert det.check_deferred() == []
+
+    # NaN inside a drafted step of slot 2 (r1): fires with kind + cache row.
+    values[2, 1, 2] = float("nan")
+    assert (
+        det.check_all(
+            draft_logits=cache,
+            req_ids=["r0", "r1"],
+            cu_num_draft_tokens=[2, 4],
+            draft_row_slots=slots,
+        )
+        == []
+    )
+    alerts = det.check_deferred()
+    assert len(alerts) == 1
+    assert alerts[0].req_id == "r1"
+    assert alerts[0].req_idx == 1
+    assert alerts[0].detail["finite_kind"] == "nan"
+    assert alerts[0].detail["cache_row"] == 2
+
+    # Batch-sharded cache (row_mapping set): skipped, consistent with the
+    # NPU rejection sampler.
+    sharded = SimpleNamespace(values=values, row_mapping=torch.zeros(6, dtype=torch.int32))
+    assert (
+        det.check_all(
+            draft_logits=sharded,
+            req_ids=["r0", "r1"],
+            cu_num_draft_tokens=[2, 4],
+            draft_row_slots=slots,
+        )
+        == []
+    )
+    assert det.check_deferred() == []
+
+    # Missing slot mapping (cache mode): skipped, never guessed.
+    assert (
+        det.check_all(
+            draft_logits=cache,
+            req_ids=["r0", "r1"],
+            cu_num_draft_tokens=[2, 4],
+            draft_row_slots=None,
+        )
+        == []
+    )
+    assert det.check_deferred() == []
+
+    # Unsupported type: skipped.
+    assert (
+        det.check_all(
+            draft_logits=object(),
+            req_ids=["r0"],
+            cu_num_draft_tokens=[1],
+        )
+        == []
+    )
+    assert det.check_deferred() == []
+
+    RequestGuardStore.reset_for_tests()
+    RequestIoSnapshotManager.reset_for_tests()

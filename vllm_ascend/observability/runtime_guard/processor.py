@@ -602,9 +602,9 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
         """Verify-entry hook: launch the draft-row finite gate (spec decode).
 
         Called from the rejection-sampling branch of the runner's sample
-        path. Extracts the per-request draft-row boundaries from
-        ``input_batch``; without usable boundaries the gate is skipped
-        (attribution never guesses).
+        path. Extracts the per-request cache-row slots and draft-row
+        boundaries from ``input_batch``; without usable metadata the gate
+        is skipped (attribution never guesses).
         """
 
         def _run() -> None:
@@ -612,6 +612,21 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
             num_reqs = len(req_ids)
             if num_reqs == 0:
                 return
+            # Cache-mode attribution needs each scheduled request's cache
+            # row (= its persistent-batch slot). Extract defensively; the
+            # detector skips the batch when this is missing (never guesses).
+            slots: list[int] | None = None
+            raw_slots: Any = getattr(input_batch, "idx_mapping_np", None)
+            if raw_slots is None:
+                raw_slots = getattr(input_batch, "idx_mapping", None)
+            if raw_slots is not None:
+                try:
+                    if hasattr(raw_slots, "detach"):  # device tensor: snapshot
+                        slots = [int(x) for x in raw_slots[:num_reqs].detach().cpu().tolist()]
+                    else:
+                        slots = [int(x) for x in list(raw_slots[:num_reqs])]
+                except Exception:
+                    slots = None
             # ``Any`` annotation: getattr with a None default yields
             # ``Any | None`` under mypy, and indexing that union errors.
             raw_cu: Any = getattr(input_batch, "cu_num_logits_np", None)
@@ -645,6 +660,7 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
                 draft_logits=draft_logits,
                 req_ids=req_ids,
                 cu_num_draft_tokens=cu_num_draft_tokens,
+                draft_row_slots=slots,
             )
 
         self._soft_fail("check_before_verify_draft", _run)
