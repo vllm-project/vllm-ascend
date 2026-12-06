@@ -598,6 +598,22 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             )
         ):
             prepare_quant_type = QuantType.NONE
+        if (
+            prepare_quant_type == QuantType.W4A8
+            and isinstance(moe_comm_method, AllGatherCommImpl)
+            and self.moe_config.is_sequence_parallel
+            and (
+                get_current_vllm_config().lora_config is not None
+                or self.apply_router_weight_on_input
+                # Only the native hash/sqrtsoftplus router is covered initially.
+                # Custom routers may consume the original activation values.
+                or type(self.router) is not AscendFusedTopKRouter
+                or self.router.scoring_func != "sqrtsoftplus"
+                or self.router.custom_routing_function is not None
+                or not self.router.is_fused_supported(hidden_states)
+            )
+        ):
+            prepare_quant_type = QuantType.NONE
         prepare_output = moe_comm_method.prepare(
             hidden_states=hidden_states,
             router_logits=router_logits,

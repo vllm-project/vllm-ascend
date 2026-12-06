@@ -8,12 +8,15 @@ from vllm.config import set_current_vllm_config
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig
 from vllm.model_executor.models.utils import sequence_parallel_chunk_impl
 
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.ops.fused_moe.prepare_finalize import (
     _MC2_RUNNER_PADDING_MASK_KEY,
     PrepareAndFinalizeWithAll2All,
     PrepareAndFinalizeWithAllGather,
     PrepareAndFinalizeWithMC2,
 )
+from vllm_ascend.quantization.quant_type import QuantType
 
 
 class TestPrepareAndFinalize(unittest.TestCase):
@@ -423,3 +426,69 @@ class TestSequenceParallelPCP(unittest.TestCase):
             reduce.assert_called_once_with(gathered_inputs)
             config.dp_group.all_gather.assert_not_called()
             pcp_group.assert_not_called()
+
+
+class TestW4A8PreGatherQuant(unittest.TestCase):
+    def test_ep_activation_scale_and_logits_row_alignment(self):
+        # Token-marked rows, including padding removed by the gather helper.
+        for ep_size in (2, 8, 16):
+            for local_tokens, valid_tokens in ((0, 0), (1, 1), (3, 2), (8, 8)):
+                with self.subTest(ep_size=ep_size, local_tokens=local_tokens, valid_tokens=valid_tokens):
+                    config = MagicMock(is_sequence_parallel=True)
+                    layer = PrepareAndFinalizeWithAllGather(config)
+                    hidden = torch.arange(local_tokens * 4).reshape(local_tokens, 4).to(torch.bfloat16)
+                    logits = hidden[:, :2].float()
+                    quantized = hidden.to(torch.int8)
+                    scales = torch.arange(local_tokens, dtype=torch.float32) + 1
+                    calls: list[torch.Tensor] = []
+
+                    def gather(x, calls=calls, valid_tokens=valid_tokens, ep_size=ep_size):
+                        calls.append(x)
+                        # Same rank-major layout and padding removal for all tensors.
+                        return torch.cat([x[:valid_tokens] for _ in range(ep_size)])
+
+                    with (
+                        patch(
+                            "vllm_ascend.ops.fused_moe.prepare_finalize.get_current_hardware_profile",
+                            return_value=get_hardware_profile(AscendDeviceType.A2),
+                        ),
+                        patch(
+                            "vllm_ascend.ops.fused_moe.prepare_finalize.torch_npu.npu_dynamic_quant",
+                            return_value=(quantized, scales),
+                        ) as quant,
+                        patch("torch.ops.vllm.maybe_all_gather_and_maybe_unpad", side_effect=gather),
+                    ):
+                        result = layer.prepare(hidden, logits, quant_type=QuantType.W4A8)
+                    self.assertEqual(len(calls), 3)
+                    self.assertEqual(calls[0].dtype, torch.int8)
+                    self.assertIs(calls[1], logits)
+                    self.assertEqual(calls[2].dtype, torch.float32)
+                    self.assertEqual(quant.call_count, int(local_tokens > 0))
+                    if local_tokens:
+                        quant.assert_called_once_with(hidden)
+                    torch.testing.assert_close(result.hidden_states, quantized[:valid_tokens].repeat(ep_size, 1))
+                    torch.testing.assert_close(result.router_logits, logits[:valid_tokens].repeat(ep_size, 1))
+                    torch.testing.assert_close(result.pertoken_scale, scales[:valid_tokens].repeat(ep_size))
+                    self.assertEqual(layer.num_tokens, ep_size * valid_tokens)
+
+    def test_other_hardware_and_non_sp_keep_float_input(self):
+        for device in AscendDeviceType:
+            for sequence_parallel in (False, True):
+                if device == AscendDeviceType.A2 and sequence_parallel:
+                    continue
+                with self.subTest(device=device, sequence_parallel=sequence_parallel):
+                    config = MagicMock(is_sequence_parallel=sequence_parallel, dp_size=1, pcp_size=1)
+                    layer = PrepareAndFinalizeWithAllGather(config)
+                    hidden, logits = torch.ones(2, 4, dtype=torch.bfloat16), torch.ones(2, 3)
+                    with (
+                        patch(
+                            "vllm_ascend.ops.fused_moe.prepare_finalize.get_current_hardware_profile",
+                            return_value=get_hardware_profile(device),
+                        ),
+                        patch("vllm_ascend.ops.fused_moe.prepare_finalize.torch_npu.npu_dynamic_quant") as quant,
+                        patch("torch.ops.vllm.maybe_all_gather_and_maybe_unpad", side_effect=lambda x: x),
+                    ):
+                        result = layer.prepare(hidden, logits, quant_type=QuantType.W4A8)
+                    quant.assert_not_called()
+                    self.assertIs(result.hidden_states, hidden)
+                    self.assertIsNone(result.pertoken_scale)
