@@ -183,7 +183,8 @@ class WorkerSentinel(GPUWorkerSentinel):
             ):
                 raise RuntimeError(f"Transfer recovery is unsupported for {type(child).__name__}")
             workers.append(worker)
-        return workers
+        # Pool clients must release their shared engine before the PD owner.
+        return sorted(workers, key=lambda worker: not hasattr(worker, "m_store"))
 
     def retry(self, ft_request: FaultToleranceRequest):
         """Coordinate device, worker and transfer recovery before leaving quarantine."""
