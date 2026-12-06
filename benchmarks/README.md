@@ -31,6 +31,55 @@ This document outlines the benchmarking methodology for vllm-ascend, aimed at ev
 
 **Benchmarking Duration**: about 800 seconds for single model.
 
+## Measuring online EPLB rearrangement during decode
+
+`benchmark_eplb_payback.py` replays a fixed burst through the OpenAI completions
+endpoint. It records when each output token arrives for every prompt. Comparing
+two replays answers a serving question: by output token *k*, has the dynamic
+run delivered that token to **every** request sooner than the fixed run?
+
+1. Start separate, otherwise identical [static and dynamic EPLB services](../docs/source/user_guide/feature_guide/expert_parallelism_load_balancer.md).
+   Use the same checkpoint, initial expert layout, topology, redundant expert
+   count, KV budget and scheduler settings. Run one service at a time on the
+   same devices. An EPLB-disabled service provides a third serving baseline.
+2. Replay the same warmup and measured bursts in the same order on each
+   service. Use STAIR and retain the dynamic server's timestamped logs.
+   Capture the logs on the same clock as the client. For example, with
+   `prompts.json` containing an array of strings:
+
+   ```shell
+   python benchmarks/benchmark_eplb_payback.py replay \
+     --url http://127.0.0.1:8000/v1/completions --model bench \
+     --prompts prompts.json --tokens 256 --output fixed.json
+   # Repeat on the dynamic service with --output dynamic.json.
+   docker logs --timestamps dynamic-server > dynamic.log 2>&1
+   python benchmarks/benchmark_eplb_payback.py compare \
+     --fixed fixed.json --dynamic dynamic.json \
+     --timestamped-server-log dynamic.log --output comparison.json
+   ```
+
+3. Inspect the per-token lead, positive-transfer commit times and final
+   throughput and latency. The crossing is the first output position at or
+   after a recorded transfer commit where a previous deficit has cleared and
+   the dynamic lead stays positive through the observed horizon. The report
+   distinguishes a run that was already ahead, a cycle with zero transfers,
+   different generated tokens and a run that ends behind. To hold the decoded
+   token sequence fixed across placements, pass the same optional
+   `--force-token ID` to both arms. Measure natural greedy traffic separately.
+
+These timings include the scheduler, ongoing load recording, overlapped transfers
+and client delivery. A token position is a client-visible milestone. Several
+engine steps can occur before all requests reach it. A commit log marks completion
+of a rearrangement cycle, and multiple cycles can contribute to the same curve.
+For STAIR versions that log the load-window snapshot, `matched_window`
+subtracts the lead already present just before that snapshot. It follows the
+cycle through the last token before the next snapshot or the end of the replay,
+whichever comes first. A positive final gain means the dynamic run gained time
+over that interval. Window-to-commit wall time includes concurrent decode work.
+Repeat comparisons with reversed launch order and report cases that disagree.
+Reset the engines for a fresh initial placement, or record the preceding workload
+when testing a distribution change on live services.
+
 ## Quick Use
 
 ### Prerequisites
