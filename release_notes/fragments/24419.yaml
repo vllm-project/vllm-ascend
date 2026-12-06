@@ -1,0 +1,6 @@
+pr: 24419
+entries:
+  - category: bugfix
+    text: >-
+      Fixed worker fault recovery after asynchronous sampling fails with both
+      Runtime Guard and fault tolerance enabled.
