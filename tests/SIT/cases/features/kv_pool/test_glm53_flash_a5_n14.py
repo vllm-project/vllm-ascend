@@ -7,11 +7,11 @@ with ``device_uboe``, so it does not depend on rootinfo or the missing
 out-of-frame UB CLOS plane. TP8 is an 8-rank group and therefore does not enter
 the HCCL 4/2-rank Concur path.
 
-Coverage: GLM-5.3-Flash hybrid Mamba (``mamba_cache_mode=align``), 130K
-natural-language prompt, pool hit + A/B throughput, with the local prefix cache
-reset before each timed wave so only external pool hits are measured. The SSD
-tier is opt-in (``KV_POOL_SSD_ENABLE=1``); the default DRAM tier is sized to
-hold the 130K working set without eviction.
+Coverage: GLM-5.3-Flash hybrid Mamba, 130K natural-language prompt, pool hit
+and A/B throughput sampling. The pool leg disables the local prefix cache so
+every R2/R3 hit is an external pool hit; the control leg serves the prefix from
+the local cache. The SSD tier is opt-in (``KV_POOL_SSD_ENABLE=1``); the default
+DRAM tier is sized to hold the 130K working set without eviction.
 """
 
 from __future__ import annotations
