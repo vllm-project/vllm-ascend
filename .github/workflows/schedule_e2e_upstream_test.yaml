@@ -48,6 +48,9 @@ env:
   AWS_REGION: ap-southeast-1
   RUNS_ON_RUNNER_NAME: ""
 
+permissions:
+  contents: read
+
 jobs:
     resolve-tag:
         runs-on: linux-amd64-cpu-1-hk
@@ -76,10 +79,9 @@ jobs:
           fail-fast: false
           matrix:
             part: [0, 1, 2, 3, 4, 5]
-            image_tag: [9.2.1-910b-ubuntu22.04-py3.12]
             num_npus: [1]
         container:
-          image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/cann:${{ matrix.image_tag }}
+          image: ${{ fromJSON(needs.ensure-csrc-cache.outputs.images)['a2-arm64-ubuntu'] }}
           env:
             VLLM_LOGGING_LEVEL: ERROR
             HF_HUB_OFFLINE: 1
@@ -127,34 +129,6 @@ jobs:
               pip install -e tests/plugins/colbert_query_plugin
               pip install -e tests/plugins/vllm_add_dummy_endpoint_plugin
 
-          - name: Get csrc hash
-            id: get_csrc_hash
-            run: |
-              # Fail closed so a git error cannot silently produce sha256(empty).
-              set -euo pipefail
-              git config --global --add safe.directory "$GITHUB_WORKSPACE"
-              cd "$GITHUB_WORKSPACE"
-
-              # Match the standalone cache producer's tracked csrc build inputs.
-              CSRC_MANIFEST=$(git ls-files -s -- csrc setup.py CMakeLists.txt cmake)
-              if [ -z "$CSRC_MANIFEST" ]; then
-                echo "::error::No tracked csrc inputs found."
-                exit 1
-              fi
-
-              CSRC_HASH=$(printf '%s\n' "$CSRC_MANIFEST" | sha256sum | awk '{print $1}')
-              echo "CSRC_HASH=$CSRC_HASH" >> "$GITHUB_OUTPUT"
-
-          - name: Get architecture
-            id: get_arch
-            run: |
-              ARCH=$(uname -m)
-              case "$ARCH" in
-                x86_64) echo "arch=X64" >> "$GITHUB_OUTPUT" ;;
-                aarch64) echo "arch=ARM64" >> "$GITHUB_OUTPUT" ;;
-                *) echo "arch=$ARCH" >> "$GITHUB_OUTPUT" ;;
-              esac
-
           - name: Restore vllm-ascend csrc cache
             id: cache-csrc
             uses: runs-on/cache/restore@v5
@@ -164,7 +138,7 @@ jobs:
                 vllm_ascend/*.so
                 vllm_ascend/lib
                 vllm_ascend/include
-              key: vllm-ascend-build-v2-${{ steps.get_arch.outputs.arch }}-${{ matrix.image_tag }}-${{ steps.get_csrc_hash.outputs.CSRC_HASH }}
+              key: ${{ fromJSON(needs.ensure-csrc-cache.outputs.keys)['a2-arm64-ubuntu'] }}
               # During the rollout, tolerate misses so CI can fall back to the
               # existing NPU build while CPU cache production proves stable.
               # Restore fail-on-cache-miss to true after the transition period.
@@ -231,10 +205,9 @@ jobs:
           fail-fast: false
           matrix:
             part: [0]
-            image_tag: [9.2.1-910b-ubuntu22.04-py3.12]
             num_npus: [2, 4]
         container:
-          image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/cann:${{ matrix.image_tag }}
+          image: ${{ fromJSON(needs.ensure-csrc-cache.outputs.images)['a2-arm64-ubuntu'] }}
           env:
             VLLM_LOGGING_LEVEL: ERROR
             HF_HUB_OFFLINE: 1
@@ -279,34 +252,6 @@ jobs:
               pip uninstall -y triton
               sed -i '5i\import vllm_ascend.patch.platform\nimport vllm_ascend.patch.worker' tests/conftest.py
 
-          - name: Get csrc hash
-            id: get_csrc_hash
-            run: |
-              # Fail closed so a git error cannot silently produce sha256(empty).
-              set -euo pipefail
-              git config --global --add safe.directory "$GITHUB_WORKSPACE"
-              cd "$GITHUB_WORKSPACE"
-
-              # Match the standalone cache producer's tracked csrc build inputs.
-              CSRC_MANIFEST=$(git ls-files -s -- csrc setup.py CMakeLists.txt cmake)
-              if [ -z "$CSRC_MANIFEST" ]; then
-                echo "::error::No tracked csrc inputs found."
-                exit 1
-              fi
-
-              CSRC_HASH=$(printf '%s\n' "$CSRC_MANIFEST" | sha256sum | awk '{print $1}')
-              echo "CSRC_HASH=$CSRC_HASH" >> "$GITHUB_OUTPUT"
-
-          - name: Get architecture
-            id: get_arch
-            run: |
-              ARCH=$(uname -m)
-              case "$ARCH" in
-                x86_64) echo "arch=X64" >> "$GITHUB_OUTPUT" ;;
-                aarch64) echo "arch=ARM64" >> "$GITHUB_OUTPUT" ;;
-                *) echo "arch=$ARCH" >> "$GITHUB_OUTPUT" ;;
-              esac
-
           - name: Restore vllm-ascend csrc cache
             id: cache-csrc
             uses: runs-on/cache/restore@v5
@@ -316,7 +261,7 @@ jobs:
                 vllm_ascend/*.so
                 vllm_ascend/lib
                 vllm_ascend/include
-              key: vllm-ascend-build-v2-${{ steps.get_arch.outputs.arch }}-${{ matrix.image_tag }}-${{ steps.get_csrc_hash.outputs.CSRC_HASH }}
+              key: ${{ fromJSON(needs.ensure-csrc-cache.outputs.keys)['a2-arm64-ubuntu'] }}
               # During the rollout, tolerate misses so CI can fall back to the
               # existing NPU build while CPU cache production proves stable.
               # Restore fail-on-cache-miss to true after the transition period.
@@ -371,10 +316,9 @@ jobs:
           fail-fast: false
           matrix:
             part: [0]
-            image_tag: [9.2.1-910b-ubuntu22.04-py3.12]
             num_npus: [1]
         container:
-          image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/cann:${{ matrix.image_tag }}
+          image: ${{ fromJSON(needs.ensure-csrc-cache.outputs.images)['a2-arm64-ubuntu'] }}
           env:
             VLLM_LOGGING_LEVEL: ERROR
             HF_HUB_OFFLINE: 0
@@ -417,34 +361,6 @@ jobs:
               pip uninstall -y triton
               sed -i '5i\import vllm_ascend.patch.platform\nimport vllm_ascend.patch.worker' tests/conftest.py
 
-          - name: Get csrc hash
-            id: get_csrc_hash
-            run: |
-              # Fail closed so a git error cannot silently produce sha256(empty).
-              set -euo pipefail
-              git config --global --add safe.directory "$GITHUB_WORKSPACE"
-              cd "$GITHUB_WORKSPACE"
-
-              # Match the standalone cache producer's tracked csrc build inputs.
-              CSRC_MANIFEST=$(git ls-files -s -- csrc setup.py CMakeLists.txt cmake)
-              if [ -z "$CSRC_MANIFEST" ]; then
-                echo "::error::No tracked csrc inputs found."
-                exit 1
-              fi
-
-              CSRC_HASH=$(printf '%s\n' "$CSRC_MANIFEST" | sha256sum | awk '{print $1}')
-              echo "CSRC_HASH=$CSRC_HASH" >> "$GITHUB_OUTPUT"
-
-          - name: Get architecture
-            id: get_arch
-            run: |
-              ARCH=$(uname -m)
-              case "$ARCH" in
-                x86_64) echo "arch=X64" >> "$GITHUB_OUTPUT" ;;
-                aarch64) echo "arch=ARM64" >> "$GITHUB_OUTPUT" ;;
-                *) echo "arch=$ARCH" >> "$GITHUB_OUTPUT" ;;
-              esac
-
           - name: Restore vllm-ascend csrc cache
             id: cache-csrc
             uses: runs-on/cache/restore@v5
@@ -454,7 +370,7 @@ jobs:
                 vllm_ascend/*.so
                 vllm_ascend/lib
                 vllm_ascend/include
-              key: vllm-ascend-build-v2-${{ steps.get_arch.outputs.arch }}-${{ matrix.image_tag }}-${{ steps.get_csrc_hash.outputs.CSRC_HASH }}
+              key: ${{ fromJSON(needs.ensure-csrc-cache.outputs.keys)['a2-arm64-ubuntu'] }}
               # During the rollout, tolerate misses so CI can fall back to the
               # existing NPU build while CPU cache production proves stable.
               # Restore fail-on-cache-miss to true after the transition period.

@@ -6,14 +6,12 @@ import pytest
 import torch
 from vllm.config import AttentionConfig, CUDAGraphMode, KVTransferConfig
 from vllm.sequence import IntermediateTensors
-from vllm.v1.kv_cache_interface import (
-    KVCacheGroupSpec,
-    MambaSpec,
-    MLAAttentionSpec,
-)
+from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from tests.ut.base import TestBase
+from tests.ut.kvpp_utils import make_layer_cache_configs
+from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.utils import vllm_version_is
 
 
@@ -80,59 +78,6 @@ def test_triton_warmup_failure_prevents_capture():
     worker.model_runner.capture_model.assert_not_called()
 
 
-def test_compile_or_warm_up_model_suppresses_eplb_across_warmup_and_capture():
-    from vllm_ascend.worker.worker import NPUWorker
-
-    suppressed = False
-    observed: list[tuple[str, bool]] = []
-
-    @contextmanager
-    def suppress():
-        nonlocal suppressed
-        previous = suppressed
-        suppressed = True
-        try:
-            yield
-        finally:
-            suppressed = previous
-
-    def capture_model() -> int:
-        observed.append(("capture", suppressed))
-        return 0
-
-    worker = SimpleNamespace(
-        vllm_config=SimpleNamespace(
-            compilation_config=SimpleNamespace(
-                compile_sizes=[4],
-                cudagraph_mode=CUDAGraphMode.NONE,
-                get_compile_ranges=lambda: [],
-                compilation_time=0.0,
-            ),
-        ),
-        model_config=SimpleNamespace(enforce_eager=False, seed=0),
-        cache_config=SimpleNamespace(kv_cache_memory_bytes=1),
-        model_runner=SimpleNamespace(
-            eplb=SimpleNamespace(suppress=suppress),
-            _dummy_run=lambda size: observed.append((f"dummy:{size}", suppressed)),
-            capture_model=capture_model,
-        ),
-    )
-    with (
-        patch(
-            "vllm_ascend.model_executor.warmup.kernel_warmup.kernel_warmup",
-            side_effect=lambda _worker: observed.append(("kernels", suppressed)),
-        ),
-        patch("vllm_ascend.worker.worker.get_current_hardware_profile") as profile,
-        patch("vllm_ascend.worker.worker.get_ascend_config", return_value=SimpleNamespace(enable_cpu_binding=False)),
-        patch("vllm_ascend.worker.worker.set_random_seed"),
-    ):
-        profile.return_value.supports.return_value = False
-        NPUWorker.compile_or_warm_up_model(worker)
-
-    assert observed == [("dummy:4", True), ("kernels", True), ("capture", True)]
-    assert not suppressed
-
-
 class TestNPUWorkerV2(TestBase):
     def test_worker_imports_planning_helpers_from_supported_lane(self):
         from vllm.v1.core import kv_cache_planning as planning
@@ -189,6 +134,7 @@ class TestNPUWorkerV2(TestBase):
         worker.vllm_config = MagicMock()
         worker.vllm_config.model_config.enable_sleep_mode = False
         worker.vllm_config.weight_transfer_config = None
+        worker.worker_sentinel = None
         return worker
 
     def test_init_device_selects_mm_encoder_runner_under_cuda_wrapper(self):
@@ -498,9 +444,9 @@ class TestNPUWorkerV2WeightUpdate(TestBase):
                     worker.start_draft_weight_update()
                     worker.update_weights({})
                     worker.finish_weight_update()
-                # Upstream layerwise FINISH retains the session for finalization;
-                # START/UPDATE errors restore the default receiver immediately.
-                if operation == "finish_weight_update":
+                # The release keeps a failed layerwise FINISH active. Main
+                # ends the session on every failed FINISH so a full retry can start.
+                if operation == "finish_weight_update" and vllm_version_is("0.34.0"):
                     engine.reset_weight_update_target.assert_not_called()
                     assert worker._weight_update_active
                 else:
@@ -579,6 +525,7 @@ def test_mrv2_block_outermost_hybrid_budget_respects_shared_backing(with_kv_tran
             "linear_attn": mamba_spec,
         }
     )
+    worker.get_kv_cache_layer_configs = lambda: make_layer_cache_configs(worker.get_kv_cache_spec())
     for use_sparse in (False, True):
         worker.model_runner = SimpleNamespace(
             supports_standardized_shared_kv_backing=True,

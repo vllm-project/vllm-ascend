@@ -35,7 +35,6 @@ from vllm_ascend.config_utils import config
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.expert_transfer.expert_offload_config import validate_expert_offload_config
-from vllm_ascend.kv_trace.kv_trace_config import KVTraceConfig
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -458,7 +457,7 @@ class SharedEngramConfig:
 
     model_config = ConfigDict(extra="forbid")
     backend: Literal["a2", "a3", "a5"]
-    endpoint: str
+    endpoints: list[str]
     capacity: int = 65536
     library_path: str | None = None
     listen_port: int | None = None
@@ -468,18 +467,35 @@ class SharedEngramConfig:
     @classmethod
     def _validate_backend_options(cls, data: Any) -> Any:
         options = data.kwargs if isinstance(data, ArgsKwargs) else data
-        if isinstance(options, dict) and options.get("backend") == "a3":
-            # Serialized dataclasses include the other backend's default fields.
-            defaults = {"capacity": 65536, "library_path": None, "listen_port": None, "local_comm_res": None}
-            if any(name in options and options[name] != default for name, default in defaults.items()):
-                raise ValueError("A3 does not accept A2/A5 shared Engram options")
+        if isinstance(options, dict):
+            options = dict(options)
+            if "endpoint" in options:
+                if "endpoints" in options:
+                    raise ValueError("set only one of shared Engram endpoint or endpoints")
+                endpoint = options.pop("endpoint")
+                if not isinstance(endpoint, str):
+                    raise ValueError("legacy shared Engram endpoint must be a single host:port string")
+                options["endpoints"] = [endpoint]
+            if options.get("backend") == "a3":
+                # Serialized dataclasses include the other backend's default fields.
+                defaults = {"capacity": 65536, "library_path": None, "listen_port": None, "local_comm_res": None}
+                if any(name in options and options[name] != default for name, default in defaults.items()):
+                    raise ValueError("A3 does not accept A2/A5 shared Engram options")
+            if isinstance(data, ArgsKwargs):
+                return ArgsKwargs(data.args, options)
+            return options
         return data
 
     @model_validator(mode="after")
     def _validate(self):
-        host, separator, port = self.endpoint.rpartition(":")
-        if not separator or not host or not port.isdigit() or not 0 < int(port) < 65536:
-            raise ValueError("shared Engram endpoint must be host:port")
+        if not self.endpoints:
+            raise ValueError("shared Engram endpoints must not be empty")
+        if len(set(self.endpoints)) != len(self.endpoints):
+            raise ValueError("shared Engram endpoints must be distinct")
+        for endpoint in self.endpoints:
+            host, separator, port = endpoint.rpartition(":")
+            if not separator or not host or not port.isdigit() or not 0 < int(port) < 65536:
+                raise ValueError("shared Engram endpoint must be host:port")
         if not 0 < self.capacity <= 262144:
             raise ValueError("shared Engram capacity must be in [1, 262144]")
         if self.listen_port is not None and not 0 < self.listen_port < 65536:
@@ -543,7 +559,6 @@ class AscendConfig:
             "enable_prefill_mc2": false,
             "multistream_overlap_shared_expert": false,
             "enable_kv_nz": false,
-            "kv_trace": {"enabled": false, "action": "log"},
             "kv_pool_range_debug": false,
             "sfa_dcp_force_tmajor_restore": false,
             "enable_force_eplb": false,
@@ -678,7 +693,6 @@ class AscendConfig:
     enable_prefill_mc2: bool = False
     multistream_overlap_shared_expert: bool = False
     enable_kv_nz: bool = False
-    kv_trace: KVTraceConfig = dataclasses.field(default_factory=KVTraceConfig)
     kv_pool_range_debug: bool = False
     sfa_dcp_force_tmajor_restore: bool = False
     enable_force_eplb: bool = False
@@ -728,6 +742,10 @@ class AscendConfig:
     enable_transpose_kv_cache_by_block: bool = True
     weight_nz_mode: int = 1
     fp8_mode: Literal["mxfp8", "native"] = "mxfp8"
+    # NPU operator timeout (ms) used by fault tolerance retry; 0 = disable.
+    operator_timeout_ms: int = 0
+    # NPU operator execution timeout in seconds (default: 60; values below 1 are invalid).
+    npu_op_timeout_seconds: int = 60
 
     # ---- sub-configs (no vllm_config dep): pydantic dict→dataclass coercion ----
     ascend_compilation_config: AscendCompilationConfig = dataclasses.field(default_factory=AscendCompilationConfig)
@@ -1074,6 +1092,14 @@ class AscendConfig:
             # Breakable skips model compilation. The worker only compiles static kernels
             # during graph warmup when enable_npugraph_ex is False.
             self.ascend_compilation_config.enable_npugraph_ex = False
+
+        # Reject 0 because HCCL treats it as no timeout.
+        if vc.parallel_config.enable_fault_tolerance and self.npu_op_timeout_seconds < 1:
+            raise ValueError(
+                f"npu_op_timeout_seconds must be an integer of at least 1 second, got {self.npu_op_timeout_seconds}"
+            )
+        if vc.parallel_config.enable_fault_tolerance and is_950():
+            logger.warning_once("[FT] Fault-tolerant scale-down is not supported on Ascend 950 (A5).")
         return self
 
     @property

@@ -13,6 +13,13 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
 )
 
 
+def sliding_window_pages(endpoint: int, retained_tokens: int, page_tokens: int) -> slice:
+    """Return the logical page range needed at a sliding-window endpoint."""
+    first = max(0, endpoint - retained_tokens) // page_tokens
+    stop = (endpoint + page_tokens - 1) // page_tokens
+    return slice(first, stop)
+
+
 @dataclass(order=True)
 class LayerPoolKey(PoolKey):
     """A key for the layer cache engine"""

@@ -121,6 +121,26 @@ same workflow so they do not stay ahead of the scheduled run in the
 Actions UI (where `request_id` is also empty) does not cancel PR runs. Without
 `drain_pr_runs=true`, scheduled runs skip the cleanup.
 
+## Inspecting image build versions
+
+The Base and Nightly Dockerfiles save the installed versions in the image and
+print the same snapshot in the build log. Read the saved snapshot without
+starting vLLM or attaching an NPU:
+
+```bash
+docker run --rm --entrypoint cat <image> /usr/share/vllm-ascend/build-info.json
+```
+
+The snapshot includes CANN, PyTorch, TorchNPU (FrameworkPTAdapter), vLLM,
+vLLM Ascend, Triton Ascend, Mooncake, memfabric, memcache, and FLA NPU. A2,
+A3, and A5 images also report the `flash_attn_npu` version. vLLM and vLLM
+Ascend include their source commit SHA alongside the installed version.
+Nightly images include the same fields for AISBench. Each architecture reports
+its own installed versions. Individual fields show their values directly,
+with `not found` for missing data and `unknown` for other probe failures.
+
+Probe definitions and maintenance instructions are in `tools/image_versions/`.
+
 ## Test Matrix Data Source
 
 The set of nightly test cases (their names, runners, test paths, model configs) is
@@ -215,7 +235,7 @@ Run one A2 test:
 Run two specific tests at once (one each on A2 and A3):
 
 ```text
-/nightly qwen3-vl-32b-instruct-w8a8 multi-node-GLM-5.2-w8a8-A3
+/nightly qwen3-vl-32b-instruct-w8a8 GLM-5.3-W8A8C8-A3-ALL-COMBINED
 ```
 
 Run three context-parallel tests on A3-560T:

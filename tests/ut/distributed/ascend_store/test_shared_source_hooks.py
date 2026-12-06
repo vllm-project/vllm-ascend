@@ -39,7 +39,7 @@ def hook_scope(root, *, composite=True):
         "get_kv_transfer_group": lambda: root,
         "has_kv_transfer_group": Mock(return_value=True),
         "is_v1_kv_transfer_group": Mock(return_value=True),
-        "record_attention_prefetch_start": Mock(),
+        "record_attention_load_kv": Mock(),
     }
     for name in (
         "_kv_layer_transfer_connectors",

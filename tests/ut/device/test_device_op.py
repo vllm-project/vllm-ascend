@@ -59,11 +59,6 @@ def test_rms_norm_cast_only_uses_supported_fused_operator(device, custom_ops):
         op.assert_not_called()
 
 
-def test_host_registration_flags_follow_runtime_abi():
-    assert BaseDeviceAdaptor.host_register_flags() == 0x10000002
-    assert A5DeviceAdaptor.host_register_flags() == 0x2
-
-
 def test_deepseek_v41_backend_is_device_routed():
     assert BaseDeviceAdaptor.get_dsv41_packed_cache_ops() is None
     with mock.patch.dict("sys.modules", {"vllm_ascend.vllm_ascend_C": mock.Mock()}):

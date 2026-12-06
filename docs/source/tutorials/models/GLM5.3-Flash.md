@@ -1514,6 +1514,10 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
     as in ordinary PD. Set `use_layerwise=true` for the Prefill
     `AscendStoreConnector` and `use_layerwise=false` for Decode.
 
+    For cold traffic with a long shared prefix and different suffixes, try adding
+    [`--prefix-cache-retention-interval None`](https://docs.vllm.ai/en/latest/configuration/engine_args/#-prefix-cache-retention-interval) to the Prefill command.
+    Check HBM and pool usage, since retaining more checkpoints can increase cache use.
+
     1. On the Prefill node, replace the final `--kv-transfer-config`
        argument in `run_dp_template.sh` with the following fragment.
        Keep the remaining Prefill flags from Section 5.3, including

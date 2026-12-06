@@ -7,15 +7,19 @@ from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
-    EncoderOnlyAttentionSpec,
     KVCacheConfig,
-    UniformTypeKVCacheSpecs,
 )
 from vllm.v1.worker.utils import (
     AttentionGroup,
     prepare_kernel_block_sizes,
     select_common_block_size,
 )
+
+from vllm_ascend.core.kv_cache_compat import (
+    EncoderOnlyAttentionSpec,
+    UniformTypeKVCacheSpecs,
+)
+from vllm_ascend.utils import vllm_version_is
 
 
 def copy_kv_cache_blocks_inplace(
@@ -35,6 +39,11 @@ def copy_kv_cache_blocks_inplace(
     if not kv_cache_block_copies:
         return
 
+    source_ids = {copy.src_block_id for copy in kv_cache_block_copies}
+    destination_ids = {copy.dst_block_id for copy in kv_cache_block_copies}
+    independent_copies = source_ids.isdisjoint(destination_ids) and all(
+        0 <= block_id < num_blocks for block_id in source_ids | destination_ids
+    )
     cache_tensors: list[torch.Tensor] = []
     seen_tensors: set[tuple[torch.device, int, tuple[int, ...], tuple[int, ...], int]] = set()
     for entry in kv_caches:
@@ -111,6 +120,14 @@ def copy_kv_cache_blocks_inplace(
             stride=(tensor.stride(0) * kernel_blocks_per_block, tensor.stride(0), *tensor.stride()[1:]),
             storage_offset=tensor.storage_offset(),
         )
+        if independent_copies:
+            # The strided view may have holes within the page. Check its
+            # entire address span before reading directly from any source.
+            page_span = 1 + sum((size - 1) * stride for size, stride in zip(blocks.shape[1:], blocks.stride()[1:]))
+            if page_span <= blocks.stride(0):
+                for copy in kv_cache_block_copies:
+                    blocks[copy.dst_block_id].copy_(blocks[copy.src_block_id])
+                continue
         source_blocks = torch.stack([blocks[copy.src_block_id] for copy in kv_cache_block_copies])
         for index, copy in enumerate(kv_cache_block_copies):
             blocks[copy.dst_block_id].copy_(source_blocks[index])
@@ -172,12 +189,16 @@ def prepare_ascend_kernel_block_sizes(
     )
     kernel_block_sizes = []
     for group_id, group in enumerate(kv_cache_config.kv_cache_groups):
-        spec = group.kv_cache_spec
-        if isinstance(spec, UniformTypeKVCacheSpecs):
-            spec = next(iter(spec.kv_cache_specs.values()))
-        if isinstance(spec, EncoderOnlyAttentionSpec):
-            continue
-        manager_block_size = group.kv_cache_spec.block_size
+        if vllm_version_is("0.34.0"):
+            spec = group.kv_cache_spec
+            if isinstance(spec, UniformTypeKVCacheSpecs):
+                spec = next(iter(spec.kv_cache_specs.values()))
+            if isinstance(spec, EncoderOnlyAttentionSpec):
+                continue
+            manager_block_size = group.kv_cache_spec.block_size
+        else:
+            spec = next(iter(group.kv_cache_specs.values()), None)
+            manager_block_size = group.block_size
         if group_id in per_attention_groups:
             kernel_block_sizes.append(manager_block_size)
             continue
@@ -186,8 +207,8 @@ def prepare_ascend_kernel_block_sizes(
         block_outermost_packed = any(0 < layer_stride < block_stride for layer_stride, block_stride in strides)
         aliases_layers = any(layer_stride == 0 and block_stride > 0 for layer_stride, block_stride in strides)
         if (
-            spec.has_layer_views
-            and isinstance(spec, AttentionSpec)
+            isinstance(spec, AttentionSpec)
+            and spec.has_layer_views
             and aliases_layers
             and not block_outermost_packed
             and kernel_block_size == manager_block_size

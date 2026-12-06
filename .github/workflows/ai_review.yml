@@ -90,9 +90,15 @@ jobs:
           basic_auth=$(printf '%s:%s' "$DOC_QUALITY_USERNAME" "$DOC_QUALITY_TOKEN" | base64 -w0)
           GITCODE_AUTH="Authorization: Basic $basic_auth" git -C "$repo" --config-env=http.extraHeader=GITCODE_AUTH \
             fetch --depth=1 https://gitcode.com/ascend-ci/doc-quality.git "$revision"
-          destination="$GITHUB_WORKSPACE/.github/agent-review/L2/doc-quality/upstream"
-          mkdir -p "$destination"
-          git -C "$repo" --work-tree="$destination" checkout 'FETCH_HEAD:skills/01.评估标准' -- .
+          for entry in \
+            'skills/01.评估标准:L2/doc-quality/upstream' \
+            'skills/模型教程:L2/model-tutorial/upstream' \
+            'skills/特性指南（推理）:L2/feature-guide/upstream'; do
+            skill=${entry%%:*}
+            destination="$GITHUB_WORKSPACE/.github/agent-review/${entry#*:}"
+            mkdir -p "$destination"
+            git -C "$repo" --work-tree="$destination" checkout "FETCH_HEAD:$skill" -- .
+          done
 
       - name: Create the PR head worktree
         if: steps.prepare.outputs.review == 'true'
