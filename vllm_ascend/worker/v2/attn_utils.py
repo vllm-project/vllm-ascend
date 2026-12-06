@@ -67,6 +67,10 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.dsa_attn_kv_plan import get_dsa_attn_kv_plan
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
+from vllm_ascend.attention.gdn_attn_builder import (
+    AscendGDNAttentionMetadataBuilder,
+    AscendGDNHostMetadataBuilder,
+)
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
@@ -491,6 +495,7 @@ def build_attn_metadata(
 
     attn_metadata: dict[str, Any] = {}
     step_metadata_builders: list[tuple[list[str], Any]] = []
+    gdn_shared_layout_cache: dict = {}
     # Share request-level DSA metadata across cache groups in one execution.
     common_ratio_to_sas_metadata: dict[Any, Any] = {}
     common_v41_batch_metadata: dict[str, Any] = {}
@@ -674,6 +679,11 @@ def build_attn_metadata(
                 else:
                     if isinstance(attn_metadata_builder, GDNAttentionMetadataBuilder):
                         attn_metadata_extra_kwargs["num_actual_reqs"] = num_actual_reqs
+                        # Share only between audited builders; PCP and other
+                        # subclasses keep their own metadata construction.
+                        if type(attn_metadata_builder) in (AscendGDNAttentionMetadataBuilder,
+                                                           AscendGDNHostMetadataBuilder):
+                            attn_metadata_extra_kwargs["shared_layout_cache"] = gdn_shared_layout_cache
                     metadata = attn_group.build_metadata(
                         common_prefix_len=0,
                         common_attn_metadata=variant_common,
