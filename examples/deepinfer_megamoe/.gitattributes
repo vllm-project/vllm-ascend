@@ -1,0 +1,2 @@
+# Empty context lines in a unified diff carry a literal prefix space.
+deepgemm-w8a8-p257.patch whitespace=-blank-at-eol
