@@ -79,6 +79,8 @@ def make_backend(backend_name, store):
     backend.store = store
     backend._lazy_init = False
     backend._store_initialized = True
+    if isinstance(backend, MooncakeBackend):
+        backend._host_staging = None
     backend.config = SimpleNamespace(preferred_segment=False, prefer_alloc_in_same_node=True)
     return backend
 

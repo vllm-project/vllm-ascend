@@ -15,6 +15,7 @@ from vllm.config import ParallelConfig
 from vllm.logger import logger
 from vllm.utils.network_utils import get_ip
 
+from vllm_ascend import envs
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import mooncake_layerwise
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
@@ -28,6 +29,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base impor
     set_scheduler_device,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import LayerwiseKeyBuilder
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_staging import MooncakeHostStaging
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
     BufferDescriptor,
     MemoryLocation,
@@ -434,6 +436,7 @@ class MooncakeBackend(Backend):
         self._contribute_memory = contribute_memory
         self._store_initialized = False
         self._store_init_lock = threading.Lock()
+        self._host_staging: MooncakeHostStaging | None = None
         self._prefetch_conf = SsdPrefetchConf.disabled()
 
         if not self._lazy_init:
@@ -441,7 +444,9 @@ class MooncakeBackend(Backend):
             self._store_initialized = True
 
     def ensure_initialized(self):
-        if self._store_initialized:
+        # Host staging registers with an already initialized Store. After a
+        # transfer timeout its closed client must stay disabled for this worker.
+        if self._store_initialized or self._host_staging is not None:
             return
 
         with self._store_init_lock:
@@ -623,9 +628,50 @@ class MooncakeBackend(Backend):
             "(kvcache-ai/Mooncake#4491). Set backend=memcache and configure the host_tcp protocol."
         )
 
+    def _register_buffers_with_host_staging(self, buffers: list[BufferDescriptor]) -> None:
+        if not self._use_store_independent_te:
+            raise RuntimeError("Mooncake mixed bulk registration requires a Store-owned transfer engine")
+        if envs.ASCEND_USE_ASYNC_TRANSFER:
+            raise ValueError("Mooncake Host staging requires synchronous Ascend Direct transfers")
+        if self.config.enable_ssd_offload or self.config.enable_ssd_prefetch:
+            raise ValueError("Mooncake Host staging requires a DDR Store without SSD offload or prefetch")
+        if self._host_staging is not None:
+            raise RuntimeError("Mooncake mixed bulk buffers are already registered")
+        self.ensure_initialized()
+        assert self.store is not None
+        if not callable(getattr(self.store, "close", None)):
+            raise RuntimeError("Mooncake Host staging requires an SDK with Store shutdown support")
+        staging = MooncakeHostStaging(self.store, self._close_store)
+        self._host_staging = staging
+        try:
+            staging.register(buffers)
+        except Exception:
+            try:
+                staging.shutdown(registration_failed=True)
+            except Exception:
+                logger.exception("Mooncake mixed bulk registration rollback raised")
+            finally:
+                if self.store is None:
+                    self._host_staging = None
+            raise
+
+    def _close_store(self) -> None:
+        if self.store is not None:
+            rc = self.store.close()
+            if rc not in (None, 0):
+                raise RuntimeError(f"Mooncake Store shutdown failed: status={rc}")
+            self.store = None
+            self._store_initialized = False
+
+    def close(self) -> None:
+        staging = self._host_staging
+        if staging is not None:
+            staging.shutdown()
+
     def register_buffer(self, buffers: list[BufferDescriptor]) -> None:
         if any(buffer.memory_location is MemoryLocation.HOST for buffer in buffers):
-            raise ValueError("Mooncake does not support Host pool buffers")
+            self._register_buffers_with_host_staging(buffers)
+            return
         ptrs, sizes = buffer_arrays(buffers)
         if self._use_store_independent_te or self._prefetch_conf.use_dict_setup:
             assert self.store is not None
@@ -643,7 +689,14 @@ class MooncakeBackend(Backend):
             global_te.get_transfer_engine(local_hostname, device_name=None)
             global_te.register_buffer(ptrs, sizes)
 
+    @property
+    def transfers_disabled(self) -> bool:
+        staging = self._host_staging
+        return staging is not None and staging.transfers_disabled
+
     def exists(self, keys: list[str]) -> list[int]:
+        if self._host_staging is not None:
+            return self._host_staging.exists(keys)
         if self._lazy_init and not self._store_initialized:
             logger.debug(
                 "MooncakeBackend.exists called before store initialization; treating %d keys as missing.",
@@ -657,9 +710,12 @@ class MooncakeBackend(Backend):
 
     def remove_all(self) -> None:
         """Delete every object on the Mooncake master. The client stays open."""
-        if not self._store_initialized or self.store is None:
+        if self._host_staging is not None:
+            removed_count = self._host_staging.remove_all()
+        elif not self._store_initialized or self.store is None:
             return
-        removed_count = self.store.remove_all(force=True)
+        else:
+            removed_count = self.store.remove_all(force=True)
         if removed_count < 0:
             raise RuntimeError(f"Mooncake remove_all failed with code {removed_count}")
 
@@ -767,8 +823,13 @@ class MooncakeBackend(Backend):
         *,
         memory_location: MemoryLocation | None = None,
     ) -> list[bool] | bool:
+        staging = self._host_staging
+        if staging is not None:
+            if memory_location is None:
+                raise ValueError("Mooncake mixed bulk PUT requires an explicit memory location")
+            return staging.put(keys, addrs, sizes, self._build_replicate_config(), memory_location=memory_location)
         if memory_location is MemoryLocation.HOST:
-            raise ValueError("Mooncake does not support Host pool transfers")
+            raise RuntimeError("Mooncake Host buffers have not been registered")
         self.ensure_initialized()
         assert self.store is not None
         try:
@@ -810,8 +871,13 @@ class MooncakeBackend(Backend):
         *,
         memory_location: MemoryLocation | None = None,
     ):
+        staging = self._host_staging
+        if staging is not None:
+            if memory_location is None:
+                raise ValueError("Mooncake mixed bulk GET requires an explicit memory location")
+            return staging.get(keys, addrs, sizes, memory_location=memory_location)
         if memory_location is MemoryLocation.HOST:
-            raise ValueError("Mooncake does not support Host pool transfers")
+            raise RuntimeError("Mooncake Host buffers have not been registered")
         if self._lazy_init and not self._store_initialized:
             logger.error(
                 "Failed to get %d keys out of %d. Store is not initialized; "
