@@ -41,6 +41,17 @@ class RoutingConfig:
 
 
 @dataclass(frozen=True)
+class KvPoolHitConfig:
+    """Proxy-based pool hit watch for a disaggregated-prefill topology."""
+
+    prompt_tokens: int = 16388
+    block_size: int = 128
+    lcm_block_size: int = 16384
+    max_tokens: int = 16
+    secret: str = "7391"
+
+
+@dataclass(frozen=True)
 class NodeInfo:
     """Per-node external DP server topology loaded from one config entry."""
 
@@ -128,6 +139,7 @@ class ExternalDPConfig:
     benchmark_cases: list[dict[str, Any]] = field(default_factory=list)
     special_dependencies: dict[str, str] = field(default_factory=dict)
     kv_pool: KVPoolConfig | None = None
+    kv_pool_hit: KvPoolHitConfig | None = None
     test_content: list[str] = field(default_factory=list)
     chat_prompts: list[Any] = field(default_factory=list)
     acceptance_rate: dict[str, Any] = field(default_factory=dict)
@@ -218,6 +230,7 @@ class ExternalDPConfigLoader:
         launch_templates = cls._parse_templates(raw_config)
         benchmark_cases = cls._parse_benchmarks(raw_config)
         kv_pool = cls._parse_kv_pool(raw_config)
+        kv_pool_hit = cls._parse_kv_pool_hit(raw_config)
 
         config = ExternalDPConfig(
             test_name=str(raw_config.get("test_name", "external_dp_test")),
@@ -232,6 +245,7 @@ class ExternalDPConfigLoader:
             benchmark_cases=benchmark_cases,
             special_dependencies=dict(raw_config.get("special_dependencies", {})),
             kv_pool=kv_pool,
+            kv_pool_hit=kv_pool_hit,
             test_content=list(raw_config.get("test_content", [])),
             chat_prompts=list(raw_config.get("chat_prompts", [])),
             acceptance_rate=dict(raw_config.get("acceptance_rate", {})),
@@ -374,12 +388,28 @@ class ExternalDPConfigLoader:
     def _parse_kv_pool(raw_config: dict[str, Any]) -> KVPoolConfig | None:
         return parse_kv_pool_config(raw_config.get("kv_pool"))
 
+    @staticmethod
+    def _parse_kv_pool_hit(raw_config: dict[str, Any]) -> KvPoolHitConfig | None:
+        raw = raw_config.get("kv_pool_hit")
+        if raw is None:
+            return None
+        if not isinstance(raw, dict):
+            raise TypeError("kv_pool_hit must be a mapping")
+        return KvPoolHitConfig(
+            prompt_tokens=int(raw.get("prompt_tokens", 16388)),
+            block_size=int(raw.get("block_size", 128)),
+            lcm_block_size=int(raw.get("lcm_block_size", 16384)),
+            max_tokens=int(raw.get("max_tokens", 16)),
+            secret=str(raw.get("secret", "7391")),
+        )
+
     @classmethod
     def _validate_config(cls, config: ExternalDPConfig) -> None:
         cls._validate_config_sizes(config)
         cls._validate_routing(config)
         cls._validate_node_parallel_config(config)
         cls._validate_kv_pool(config)
+        cls._validate_kv_pool_hit(config)
 
     @staticmethod
     def _validate_config_sizes(config: ExternalDPConfig) -> None:
@@ -446,6 +476,24 @@ class ExternalDPConfigLoader:
         if kv_pool is None:
             return
         validate_kv_pool_config(kv_pool)
+
+    @staticmethod
+    def _validate_kv_pool_hit(config: ExternalDPConfig) -> None:
+        plan = config.kv_pool_hit
+        if plan is None:
+            return
+        if config.kv_pool is None:
+            raise ValueError("kv_pool_hit requires a kv_pool")
+        if not config.is_disaggregated_prefill:
+            raise ValueError("kv_pool_hit requires disaggregated_prefill routing")
+        if plan.block_size <= 0 or plan.lcm_block_size <= 0:
+            raise ValueError("kv_pool_hit.block_size and lcm_block_size must be positive")
+        if plan.lcm_block_size % plan.block_size:
+            raise ValueError("kv_pool_hit.lcm_block_size must be a multiple of block_size")
+        if plan.prompt_tokens <= plan.lcm_block_size:
+            raise ValueError("kv_pool_hit.prompt_tokens must exceed one lcm block")
+        if plan.max_tokens <= 0:
+            raise ValueError("kv_pool_hit.max_tokens must be positive")
 
 
 class RankResolver:

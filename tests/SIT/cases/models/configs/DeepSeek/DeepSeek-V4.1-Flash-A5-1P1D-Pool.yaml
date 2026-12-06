@@ -1,0 +1,259 @@
+test_name: "DeepSeek-V4.1-Flash-A5-1P1D-Pool"
+model: "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+num_nodes: 2
+npu_per_node: 8
+dp_load_balancing: external
+
+routing:
+  type: "disaggregated_prefill"
+  groups:
+    prefiller: [ 0 ]
+    decoder: [ 1 ]
+
+config:
+  - node_index: 0
+    port_start: 7100
+    dp_rpc_port: 12321
+    dp_size: 8
+    dp_size_local: 8
+    dp_rank_start: 0
+    tp_size: 1
+    dp_address: "${NODE_0_IP}"
+
+  - node_index: 1
+    port_start: 7100
+    dp_rpc_port: 12321
+    dp_size: 8
+    dp_size_local: 8
+    dp_rank_start: 0
+    tp_size: 1
+    dp_address: "${NODE_1_IP}"
+
+# One cluster-wide mooncake master on node 0; every rank gets the generated
+# store config injected by the external-DP runtime.
+kv_pool:
+  type: mooncake
+  master_port: 30050
+  metrics_port: 30052
+  config:
+    metadata_server: "P2PHANDSHAKE"
+    protocol: "ascend"
+    global_segment_size: "4GB"
+    local_buffer_size: "5GB"
+    preferred_segment: false
+    prefer_alloc_in_same_node: true
+
+# Proxy-based pool hit watch: R1 cold write -> clear every prefill rank's local
+# prefix cache -> R2/R3 must come from the pool -> R4 disjoint prompt must miss.
+kv_pool_hit:
+  prompt_tokens: 16388
+  block_size: 128
+  lcm_block_size: 16384
+  max_tokens: 16
+  secret: "7391"
+
+env_common: &env_common
+  VLLM_USE_V2_MODEL_RUNNER: "1"
+  VLLM_SERVER_DEV_MODE: "1"
+  VLLM_HOST_IP: "${LOCAL_IP}"
+  HCCL_OP_EXPANSION_MODE: "CCU_SCHED"
+  HCCL_CONNECT_TIMEOUT: "1200"
+  HCCL_EXEC_TIMEOUT: "3600"
+  VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: "3000"
+  OMP_PROC_BIND: "false"
+  OMP_NUM_THREADS: "10"
+  PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
+  ASCEND_LOCAL_COMM_RES: '{"version":"1.3"}'
+  # Cross-node pooling uses the out-of-frame UBoE path; PEER2PEER is only for
+  # the single-node in-board full mesh.
+  ASCEND_GLOBAL_RESOURCE_CONFIG: '{"comm_resource_config.protocol_desc":["uboe:device"]}'
+  SERVER_PORT: "${PORT}"
+  ASCEND_RT_VISIBLE_DEVICES: "${VISIBLE_DEVICES}"
+
+env_prefill: &env_prefill
+  <<: *env_common
+  HCCL_BUFFSIZE: "1024"
+
+env_decode: &env_decode
+  <<: *env_common
+  HCCL_BUFFSIZE: "1600"
+
+templates:
+  - node_index: 0
+    envs:
+      <<: *env_prefill
+    server_cmd_template:
+      - --host
+      - "0.0.0.0"
+      - --port
+      - $SERVER_PORT
+      - --data-parallel-size
+      - ${DP_SIZE}
+      - --data-parallel-size-local
+      - "1"
+      - --data-parallel-rank
+      - ${DP_RANK}
+      - --data-parallel-address
+      - ${DP_ADDRESS}
+      - --data-parallel-rpc-port
+      - ${DP_RPC_PORT}
+      - --tensor-parallel-size
+      - ${TP_SIZE}
+      - --enable-expert-parallel
+      - --max-model-len
+      - "1048576"
+      - --max-num-batched-tokens
+      - "5120"
+      - --max-num-seqs
+      - "16"
+      - --gpu-memory-utilization
+      - "0.90"
+      - --block-size
+      - "128"
+      - --quantization
+      - "deepseek_v4_fp8"
+      - --engram-config
+      - '{"cpu_offload":true,"dp_shared_memory":true}'
+      - --tokenizer-mode
+      - "deepseek_v41"
+      - --tool-call-parser
+      - "deepseek_v41"
+      - --reasoning-parser
+      - "deepseek_v41"
+      - --enable-auto-tool-choice
+      - --trust-remote-code
+      - --enable-prefix-caching
+      - --swa-bounded-replay
+      - --enforce-eager
+      - --speculative-config
+      - '{"method":"dspark","num_speculative_tokens":5,"enforce_eager":true}'
+      - --additional-config
+      - '{"multistream_engram_overlap":false,"multistream_overlap_shared_expert":true}'
+      - --kv-transfer-config
+      - >-
+        {
+          "kv_connector": "MultiConnector",
+          "kv_role": "kv_producer",
+          "kv_load_failure_policy": "recompute",
+          "kv_connector_extra_config": {
+            "connectors": [
+              {
+                "kv_connector": "MooncakeHybridConnector",
+                "kv_role": "kv_producer",
+                "kv_port": "26010",
+                "kv_connector_extra_config": {
+                  "prefill": {"dp_size": 8, "tp_size": 1},
+                  "decode": {"dp_size": 8, "tp_size": 1}
+                }
+              },
+              {
+                "kv_connector": "AscendStoreConnector",
+                "kv_role": "kv_producer",
+                "kv_connector_extra_config": {
+                  "backend": "mooncake",
+                  "lookup_rpc_port": "0",
+                  "use_layerwise": false
+                }
+              }
+            ]
+          }
+        }
+
+  - node_index: 1
+    envs:
+      <<: *env_decode
+    server_cmd_template:
+      - --host
+      - "0.0.0.0"
+      - --port
+      - $SERVER_PORT
+      - --data-parallel-size
+      - ${DP_SIZE}
+      - --data-parallel-size-local
+      - "1"
+      - --data-parallel-rank
+      - ${DP_RANK}
+      - --data-parallel-address
+      - ${DP_ADDRESS}
+      - --data-parallel-rpc-port
+      - ${DP_RPC_PORT}
+      - --tensor-parallel-size
+      - ${TP_SIZE}
+      - --enable-expert-parallel
+      - --max-model-len
+      - "1048576"
+      - --max-num-batched-tokens
+      - "1024"
+      - --max-num-seqs
+      - "64"
+      - --gpu-memory-utilization
+      - "0.92"
+      - --block-size
+      - "128"
+      - --quantization
+      - "deepseek_v4_fp8"
+      - --engram-config
+      - '{"cpu_offload":true,"dp_shared_memory":true}'
+      - --tokenizer-mode
+      - "deepseek_v41"
+      - --tool-call-parser
+      - "deepseek_v41"
+      - --reasoning-parser
+      - "deepseek_v41"
+      - --enable-auto-tool-choice
+      - --trust-remote-code
+      - --enable-prefix-caching
+      - --no-swa-bounded-replay
+      - --compilation-config
+      - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+      - --speculative-config
+      - '{"method":"dspark","num_speculative_tokens":5}'
+      - --additional-config
+      - '{"multistream_overlap_shared_expert":true,"combine_quant_mode":4,"scheduler_config":{"recompute_scheduler_enable":true}}'
+      - --kv-transfer-config
+      - >-
+        {
+          "kv_connector": "MultiConnector",
+          "kv_role": "kv_consumer",
+          "kv_load_failure_policy": "recompute",
+          "kv_connector_extra_config": {
+            "connectors": [
+              {
+                "kv_connector": "MooncakeHybridConnector",
+                "kv_role": "kv_consumer",
+                "kv_port": "27010",
+                "kv_connector_extra_config": {
+                  "prefill": {"dp_size": 8, "tp_size": 1},
+                  "decode": {"dp_size": 8, "tp_size": 1}
+                }
+              },
+              {
+                "kv_connector": "AscendStoreConnector",
+                "kv_role": "kv_consumer",
+                "kv_connector_extra_config": {
+                  "backend": "mooncake",
+                  "lookup_rpc_port": "0",
+                  "use_layerwise": false
+                }
+              }
+            ]
+          }
+        }
+
+benchmarks:
+  perf:
+    case_type: performance
+    dataset_path: vllm-ascend/GSM8K_prefix100_in1047500_DeepSeek-V4_1_Flash_1017
+    request_conf: vllm_api_stream_chat
+    dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
+    temperature: 1.0
+    num_prompts: 32
+    max_out_len: 1024
+    batch_size: 8
+    request_rate: 0
+    baseline: 1
+    threshold: 0.95
+    ignore_eos: True
+
+test_content:
+  - kv_pool_hit

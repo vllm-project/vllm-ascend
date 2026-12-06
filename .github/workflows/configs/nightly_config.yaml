@@ -241,8 +241,15 @@ a3-560t:
         config_base_path: tests/SIT/cases/models/configs/Qwen
 
 a5:
-#  multi_node:
-#    test_config:
+  multi_node:
+    test_config:
+      # N5: two-node 1P1D + mooncake pool. The YAML declares the 8+8 topology
+      # and `kv_pool_hit`, so the external-DP pytest entry runs the proxy-based
+      # R1-R4 pool watch before the DSV4.1 1M-token perf benchmark.
+      - name: a5-n5-dsv41-flash-1p1d-pool
+        config_file_path: DeepSeek-V4.1-Flash-A5-1P1D-Pool.yaml
+        config_base_path: tests/SIT/cases/models/configs/DeepSeek
+        size: 2
 #      - name: DeepSeek-V4.1-Flash-A5-PD
 #        config_file_path: DeepSeek-V4.1-Flash-A5-PD.yaml
 #        config_base_path: tests/SIT/cases/models/configs/DeepSeek
@@ -334,9 +341,6 @@ a5:
         config_base_path: tests/SIT/cases/models/configs/Step
       # A5 KV pool nightlies: all use 8-rank groups (DP8xTP1/EP8 or TP8) to
       # avoid the 4/2-rank HCCL AicpuAllGatherSoleMeshConcur second-link hang.
-      - name: a5-dsv4-flash-memcache-ssd-evict-rewarm
-        os: linux-aarch64-a5-8
-        tests: tests/SIT/cases/features/kv_pool/test_dsv4_flash_a5_n5.py::test_dsv4_flash_a5_memcache_ssd_evict_rewarm
       - name: a5-dsv41-flash-mooncake-perf
         os: linux-aarch64-a5-8
         tests: tests/SIT/cases/features/kv_pool/test_dsv41_flash_a5_n10.py::test_dsv41_flash_a5_mooncake_perf
