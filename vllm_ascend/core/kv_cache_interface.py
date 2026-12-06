@@ -231,6 +231,7 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
     # main-cache property here; indexer-specific C8 properties belong to the
     # indexer spec.
     cache_sparse_sfa_c8: bool = False
+    cache_sparse_sfa_fp4: bool = False
     cache_sparse_sfa_turboquant: bool = False
     # HIF8 C8 (Ascend 950PR/950DT) marks layers whose latent KV cache is
     # per-tensor-quantized to HIF8 with a static scale. Unlike C8/TQ above it
@@ -258,7 +259,7 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
     @property
     def uses_packed_sfa_main_cache(self) -> bool:
         """Whether the SFA main cache is stored in one packed tensor."""
-        return self.cache_sparse_sfa_c8 or self.cache_sparse_sfa_turboquant
+        return self.cache_sparse_sfa_c8 or self.cache_sparse_sfa_fp4 or self.cache_sparse_sfa_turboquant
 
     @property
     def supports_single_raw_backing(self) -> bool:
@@ -269,6 +270,7 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
             and not self.indexes_kv_by_block_stride
             and not self.cache_sparse_sfa_c8
             and not self.cache_sparse_sfa_hif8
+            and not self.cache_sparse_sfa_fp4
         )
 
     @property
@@ -298,6 +300,7 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
                 spec.qk_rope_head_dim,
                 spec.scale_dtype,
                 spec.cache_sparse_sfa_c8,
+                spec.cache_sparse_sfa_fp4,
                 spec.cache_sparse_sfa_turboquant,
                 spec.cache_sparse_sfa_hif8,
                 spec.store_on_host,
@@ -330,6 +333,7 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
             scale_dtype=first_spec.scale_dtype,
             alignment=first_spec.alignment,
             cache_sparse_sfa_c8=first_spec.cache_sparse_sfa_c8,
+            cache_sparse_sfa_fp4=first_spec.cache_sparse_sfa_fp4,
             cache_sparse_sfa_turboquant=first_spec.cache_sparse_sfa_turboquant,
             cache_sparse_sfa_hif8=first_spec.cache_sparse_sfa_hif8,
             store_on_host=first_spec.store_on_host,

@@ -660,7 +660,7 @@ class BaseDeviceAdaptor:
             torch.int8,
             torch.float8_e4m3fn,
             torch.float8_e5m2,
-        )
+        ) or (kv.dtype == torch.uint8 and getattr(sfa_impl, "enable_sparse_sfa_fp4", False))
         if packed_query is not None and not use_kv_quant_sparse_attention:
             raise ValueError("Packed DCP queries require the quantized SFA path.")
         if use_kv_quant_sparse_attention:
@@ -758,6 +758,8 @@ class BaseDeviceAdaptor:
             if packed_query is not None
             else getattr(sfa_impl, "qk_rope_head_dim", 0 if q_pe is None else q_pe.shape[-1])
         )
+        fp4 = kv.dtype == torch.uint8 and getattr(sfa_impl, "enable_sparse_sfa_fp4", False)
+        quant_mode = 3 if fp4 else 2
         kwargs = dict(
             query=query.contiguous(),
             key=kv,
@@ -774,12 +776,12 @@ class BaseDeviceAdaptor:
             attention_mode=2,
             quant_scale_repo_mode=1,
             tile_size=getattr(sfa_impl, "sfa_qsfa_tile_size", 128),
-            key_quant_mode=2,
-            value_quant_mode=2,
+            key_quant_mode=quant_mode,
+            value_quant_mode=quant_mode,
             rope_head_dim=rope_head_dim,
         )
         use_kimi_path = sfa_impl.is_kimi_k31 or packed_query is not None
-        if use_kimi_path or return_lse or rope_head_dim == 0:
+        if fp4 or use_kimi_path or return_lse or rope_head_dim == 0:
             # Kimi requires the LSE path to trim trailing invalid candidates.
             return torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm(
                 **kwargs, return_softmax_lse=use_kimi_path or return_lse

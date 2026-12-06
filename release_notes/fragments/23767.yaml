@@ -1,0 +1,6 @@
+pr: 23767
+entries:
+  - category: feature
+    text: >-
+      Added packed FP4 KV caching for supported sparse MLA models on Ascend 950.
+      Enable it with `--kv-cache-dtype fp4` to use 352-byte RoPE or 288-byte NoPE KV rows.

@@ -421,6 +421,13 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                 remote_layer_index = remote_layer_index_by_name.get(layer_name)
                 if remote_layer_index is None:
                     continue
+                local_identity = self.local_metadata.fp4_cache_identities.get(layer_name)
+                remote_identity = pp_metadata.fp4_cache_identities.get(layer_name)
+                if local_identity != remote_identity:
+                    raise ValueError(
+                        f"Mooncake FP4 cache identity mismatch for layer {layer_name!r}: "
+                        f"local {local_identity}, producer {remote_identity}"
+                    )
 
                 layer_pair = (local_layer_index, remote_layer_index)
                 layer_index_pairs.append(layer_pair)

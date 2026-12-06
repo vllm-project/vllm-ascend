@@ -1808,6 +1808,7 @@ def test_sfa_pcp_fused_preprocess_gathers_only_prefill_kv(
     impl.pcp_enabled = True
     impl.is_pcp_decode_sharded = False
     c8 = impl.enable_sparse_sfa_c8 = cache_dtype != torch.bfloat16
+    impl.enable_sparse_sfa_turboquant = False
     width = 656 if c8 else 5
     cache_blocks = (pcp_size * num_tokens + 7) // 8
     cache = (

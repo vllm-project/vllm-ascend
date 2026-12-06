@@ -370,6 +370,25 @@ def test_build_remote_layout_filters_kv_parallel_owners_and_keeps_mtp_replicas()
     assert thread._get_layer_remote_tp_rank_groups.call_count == 1
 
 
+@pytest.mark.parametrize("remote_identity", [None, ("fp4_288", "same"), ("fp4_352", "different"), ("fp4_352", "same")])
+def test_build_remote_layout_checks_fp4_cache_identity(remote_identity: tuple[str, str] | None) -> None:
+    worker = make_thread()
+    name = worker.layer_names[0]
+    expected = ("fp4_352", "same")
+    worker.local_metadata = replace(worker.local_metadata, fp4_cache_identities={name: expected})
+    remote = replace(
+        make_pp_metadata(layer_names=[name]),
+        fp4_cache_identities={} if remote_identity is None else {name: remote_identity},
+    )
+    metadata = make_metadata_groups(pp_metadata=remote)
+    if remote_identity == expected:
+        _, pairs = worker._build_remote_transfer_layout(metadata)
+        assert pairs == {0: [(0, 0)]}
+    else:
+        with pytest.raises(ValueError, match="FP4 cache identity mismatch"):
+            worker._build_remote_transfer_layout(metadata)
+
+
 def test_build_remote_layout_allows_local_dcp_with_remote_kv_parallel() -> None:
     thread = make_thread(tp_size=2, dcp_size=2)
     thread._get_layer_remote_tp_rank_groups = MagicMock(return_value=[[0, 1]])  # type: ignore[method-assign]
