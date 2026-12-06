@@ -1,0 +1,4 @@
+pr: 24208
+entries:
+  - category: bugfix
+    text: Fixed a race that could corrupt the KV cache while warming up graphs with native SFA sparse KV offload.
