@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
-"""A5 single-card mooncake KV-pool A/B watch for Qwen3.6-27B W8A8C8.
+"""A5 single-card memcache KV-pool A/B watch for Qwen3.6-27B W8A8C8.
 
 The A5 nightly suite already serves ``Eco-Tech/Qwen3.6-27B-w8a8c8-mxfp8`` on
 the a5-8 runner with TP1, so this watch reuses that checkpoint and only claims
-one die. The single-node 950 pod has no usable out-of-frame CLOS plane, so the
-Mooncake store selects the in-board full-mesh path with ``PEER2PEER``.
+one die. C8 MXFP8 KV cache is only transferable through the memcache-backed
+``AscendStoreConnector``; the single-node 950 pod uses the in-board full mesh
+selected by ``TEST_MF_TRANSPORT_FULL_MESH=1``.
 """
 
 import os
@@ -18,8 +19,8 @@ from transformers import AutoTokenizer
 from vllm import SamplingParams
 from vllm.utils.network_utils import get_open_port
 
-from tests.e2e.common.kv_pool.config import MooncakeKVPoolConfig
-from tests.e2e.common.single_node.kv_pool_runtime import SingleNodeMooncakeManager
+from tests.e2e.common.kv_pool.config import MemcacheKVPoolConfig
+from tests.e2e.common.single_node.kv_pool_runtime import SingleNodeMemcacheManager
 from tests.e2e.conftest import VllmRunner, wait_until_npu_memory_free
 from tests.e2e.pull_request.kv_pool_watch import (
     POOL_SECRET,
@@ -41,37 +42,39 @@ POOL_PERF_PROMPT_TOKENS = 10 * POOL_LCM_BLOCK_SIZE
 POOL_MAX_MODEL_LEN = max(POOL_PROMPT_TOKENS, POOL_PERF_PROMPT_TOKENS) + 128
 # Pilot floor: the exact C8 hit-token count is calibrated after the first run.
 MIN_POOL_HIT_TOKENS = 8 * POOL_BLOCK_SIZE
-CASE_NAME = "qwen36_27b_w8a8c8_tp1_mooncake"
+CASE_NAME = "qwen36_27b_w8a8c8_tp1_memcache"
 
 POOL_KV_TRANSFER_CONFIG = {
     "kv_connector": "AscendStoreConnector",
     "kv_role": "kv_both",
     "kv_connector_extra_config": {
-        "backend": "mooncake",
+        "backend": "memcache",
         "lookup_rpc_port": "1",
         "use_layerwise": False,
     },
 }
 
 
-def _build_pool_config() -> MooncakeKVPoolConfig:
-    return MooncakeKVPoolConfig(
+def _build_pool_config() -> MemcacheKVPoolConfig:
+    return MemcacheKVPoolConfig(
+        meta_service_port=get_open_port(),
+        config_store_port=get_open_port(),
         config={
-            "metadata_server": "P2PHANDSHAKE",
-            "protocol": "ascend",
-            "global_segment_size": "4GB",
-            "local_buffer_size": "1GB",
-            "preferred_segment": False,
-            "prefer_alloc_in_same_node": True,
+            "meta": {"ock.mmc.log_level": "error"},
+            "local": {
+                "ock.mmc.log_level": "error",
+                "ock.mmc.local_service.world_size": 256,
+                # A5 targets the UB path; device_sdma is A3-only.
+                "ock.mmc.local_service.protocol": "device_urma",
+                "ock.mmc.local_service.dram.size": "4GB",
+            },
         },
-        master_port=get_open_port(),
-        metrics_port=get_open_port(),
     )
 
 
 @contextmanager
 def _leg(use_pool: bool, case_name: str):
-    """Leg A enables the mooncake pool; leg B keeps everything else identical."""
+    """Leg A enables the memcache pool; leg B keeps everything else identical."""
     with ExitStack() as stack:
         kwargs: dict[str, Any] = dict(
             tensor_parallel_size=1,
@@ -91,7 +94,7 @@ def _leg(use_pool: bool, case_name: str):
             compilation_config={"cudagraph_mode": "FULL_DECODE_ONLY"},
         )
         if use_pool:
-            pool = stack.enter_context(SingleNodeMooncakeManager(_build_pool_config(), case_name))
+            pool = stack.enter_context(SingleNodeMemcacheManager(_build_pool_config(), case_name))
             stack.enter_context(patch.dict(os.environ, pool.server_envs))
             kwargs["kv_transfer_config"] = POOL_KV_TRANSFER_CONFIG
         yield stack.enter_context(VllmRunner(MODEL, **kwargs))
@@ -113,14 +116,14 @@ def _leg(use_pool: bool, case_name: str):
         "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
         "PYTHONHASHSEED": "0",
         "ASCEND_LOCAL_COMM_RES": '{"version":"1.3"}',
-        # The single-node 950 pod has no usable out-of-frame CLOS plane, so
-        # select the in-board full-mesh path for the Mooncake store.
-        "ASCEND_GLOBAL_RESOURCE_CONFIG": '{"comm_resource_config.link_priority":"PEER2PEER"}',
+        # The single-node 950 pod exposes only the in-board mesh; HYBM must
+        # select that full-mesh path instead of the out-of-frame CLOS plane.
+        "TEST_MF_TRANSPORT_FULL_MESH": "1",
         "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
     },
 )
 @wait_until_npu_memory_free(target_free_percentage=0.8)
-def test_qwen36_27b_w8a8c8_tp1_mooncake_pool_ab_a5() -> None:
+def test_qwen36_27b_w8a8c8_tp1_memcache_pool_ab_a5() -> None:
     tokenizer = AutoTokenizer.from_pretrained(MODEL, trust_remote_code=True)
     prompt_ids = build_pool_accuracy_prompt(tokenizer, POOL_PROMPT_TOKENS, POOL_MAX_MODEL_LEN)
 
@@ -152,9 +155,9 @@ def test_qwen36_27b_w8a8c8_tp1_mooncake_pool_ab_a5() -> None:
         prompt_ids=prompt_ids,
         perf_prompt_tokens=POOL_PERF_PROMPT_TOKENS,
         token_identity=False,
-        # The first A5 run records the pool path and hit floor; calibrate the
-        # throughput gate from that measurement before enabling it.
-        gate=False,
+        # Single-card pool throughput sits well below an 8-die gate; use the
+        # same lower floor as the A2 single-card driver.
+        throughput_limit=0.30,
         pool_first=True,
         perf_reset_local=True,
         perf_seed_concurrency=True,
