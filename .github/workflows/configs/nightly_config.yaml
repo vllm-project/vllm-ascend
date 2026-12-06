@@ -332,3 +332,17 @@ a5:
         os: linux-aarch64-a5-8
         config_file_path: Step3_7_Flash_W8A8_A5.yaml
         config_base_path: tests/SIT/cases/models/configs/Step
+      # A5 KV pool nightlies: all use 8-rank groups (DP8xTP1/EP8 or TP8) to
+      # avoid the 4/2-rank HCCL AicpuAllGatherSoleMeshConcur second-link hang.
+      - name: a5-dsv4-flash-memcache-ssd-evict-rewarm
+        os: linux-aarch64-a5-8
+        tests: tests/SIT/cases/features/kv_pool/test_dsv4_flash_a5_n5.py::test_dsv4_flash_a5_memcache_ssd_evict_rewarm
+      - name: a5-dsv41-flash-mooncake-perf
+        os: linux-aarch64-a5-8
+        tests: tests/SIT/cases/features/kv_pool/test_dsv41_flash_a5_n10.py::test_dsv41_flash_a5_mooncake_perf
+      - name: a5-dsv41-flash-mooncake-offload
+        os: linux-aarch64-a5-8
+        tests: tests/SIT/cases/features/kv_pool/test_dsv41_flash_a5_n11.py::test_dsv41_flash_a5_mooncake_offload
+      - name: a5-glm53-flash-memcache-ssd-130k
+        os: linux-aarch64-a5-8
+        tests: tests/SIT/cases/features/kv_pool/test_glm53_flash_a5_n14.py::test_glm53_flash_a5_memcache_ssd_130k
