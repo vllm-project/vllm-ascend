@@ -75,6 +75,10 @@ was removed from vLLM and no longer configures retention.
 | Positive integer, e.g. `4096` | Also retain periodic checkpoints; the interval must be a multiple of the scheduler block size. |
 | `None` | Retain all reachable checkpoints densely. |
 
+The scheduler block size is the `kv lcm block sizes` value in the startup log,
+the least common multiple of the KV cache group block sizes. Startup rejects
+a positive interval that is not a multiple of it.
+
 Full-attention groups retain their dense prefix-cache behavior. The setting controls
 checkpoint retention, not the configured HBM or external pool capacity. To preserve
 dense retention when upgrading from the stale environment-variable reader, explicitly

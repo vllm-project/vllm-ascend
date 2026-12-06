@@ -425,3 +425,7 @@ For this workload, try adding [`--prefix-cache-retention-interval None`](https:/
 to the serving command (Prefill in a PD deployment). Denser retention can
 increase cache use. Compare against the default using fresh prefixes in each
 run. Record prefix-cache hits, time to first token (TTFT), and cache usage.
+
+A positive interval must be a multiple of the `kv lcm block sizes` value in
+the startup log. That value is the least common multiple of the KV cache
+group block sizes. Startup rejects any other positive interval.
