@@ -10,7 +10,10 @@ from vllm_ascend.ops import packaged_attention as ops
 from vllm_ascend.ops.triton.build_window_indices import (
     build_window_indices_triton,
 )
-from vllm_ascend.ops.triton.packed_cache_slot_mapping import build_packed_cache_slot_mapping
+from vllm_ascend.ops.triton.packed_cache_slot_mapping import (
+    build_packed_cache_slot_mapping,
+    build_packed_cache_slot_mapping_batched,
+)
 from vllm_ascend.ops.triton.prepare_indexer_indices import (
     prepare_indexer_indices,
 )
@@ -333,6 +336,7 @@ class MixedQuantPackedCacheOps:
     """Packed mixed-quant cache ABI selected by the hardware adaptor."""
 
     build_packed_cache_slot_mapping = staticmethod(build_packed_cache_slot_mapping)
+    build_packed_cache_slot_mapping_batched = staticmethod(build_packed_cache_slot_mapping_batched)
     build_window_indices = staticmethod(build_window_indices_triton)
     qsmla = staticmethod(qsmla)
     run_a5_indexer = staticmethod(run_a5_indexer)

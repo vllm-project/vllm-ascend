@@ -49,6 +49,7 @@ def get_v41_cp_classes():
 class _ReplicatedCacheMetadataBuilder(AscendDSAV41MetadataBuilder):
     """Keep global cache metadata independent from local query buffers."""
 
+    supports_batched_slot_mapping: ClassVar[bool] = False
     _global_metadata_builder_cls = AscendDSAV41MetadataBuilder
 
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device, *, build_local_compressor_metadata=False):

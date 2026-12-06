@@ -17,7 +17,7 @@
 # This file is a part of the vllm-ascend project.
 #
 
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Sequence
 from contextlib import contextmanager, nullcontext
 from functools import partial
 from typing import TYPE_CHECKING, Any
@@ -100,6 +100,16 @@ class AscendModelState(DefaultModelState):
         """Join auxiliary metadata work even if input preparation failed."""
         if self.device_metadata is not None:
             self.device_metadata.finish()
+
+    def initialize_post_kv_cache(
+        self,
+        attn_groups: Sequence[Sequence[AttentionGroup]],
+        *,
+        device: torch.device | str,
+        draft_layer_names: Collection[str] = (),
+        num_kv_cache_groups: int | None = None,
+    ) -> None:
+        """Optional post-KV initialization hook owned by model states."""
 
     def __init__(self, vllm_config, model, encoder_cache, device):
         super().__init__(vllm_config, model, encoder_cache, device)
