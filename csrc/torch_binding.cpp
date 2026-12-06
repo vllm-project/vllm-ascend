@@ -45,6 +45,8 @@
 #include "attention/kv_compress_epilog_v2/kv_compress_epilog_v2_torch_adpt.h"
 #include "attention/quant_lightning_indexer_v2/quant_lightning_indexer_v2_torch_adpt.h"
 #include "attention/kv_quant_sparse_flash_attention_vllm/kv_quant_sparse_flash_attention_vllm_torch_adpt.h"
+#include "attention/indexer_refine/indexer_refine_torch_adpt.h"
+#include "attention/pivot_coarse_select/pivot_coarse_select_torch_adpt.h"
 #include "attention/fused_sparse_attention_overlap/fused_sparse_attention_overlap_torch_adpt.h"
 #include "attention/fused_lightning_indexer_manage/fused_lightning_indexer_manage_torch_adpt.h"
 #include "attention/fused_scatter_copy_sparse_flash_attention/fused_scatter_copy_sparse_flash_attention_torch_adpt.h"
@@ -3203,6 +3205,34 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "                           bool return_softmax_lse=False) -> (Tensor attention_out, Tensor softmax_max, Tensor softmax_sum)"
     );
     ops.impl("npu_sparse_flash_attention", torch::kPrivateUse1, &vllm_ascend::npu_sparse_flash_attention);
+    ops.def(
+        "npu_indexer_refine("
+            "Tensor query, Tensor key, Tensor weights, Tensor candidates, "
+            "*, Tensor sequence_lengths, "
+            "Tensor? actual_seq_lengths_query=None, "
+            "Tensor? actual_seq_lengths_key=None, "
+            "Tensor? block_table=None, "
+            "str layout_query=\"TND\", str layout_key=\"PA_BSND\", "
+            "int sparse_count=2048, int window_size=4"
+        ") -> Tensor"
+    );
+    ops.impl("npu_indexer_refine", torch::kPrivateUse1, &vllm_ascend::npu_indexer_refine);
+
+    // With local updates, the metadata is request-major and the result is token-major.
+    // Otherwise the metadata and result each have one row per coarse group.
+    ops.def(
+        "npu_indexer_coarse_screen("
+            "Tensor q_bar, Tensor w_bar, Tensor key, "
+            "*, "
+            "Tensor? actual_seq_lengths_query=None, "
+            "Tensor? actual_seq_lengths_key=None, "
+            "Tensor block_table, "
+            "int coarse_count=4096, int has_window=1, int group_size=4, "
+            "int proxy_mode=0, bool is_modify_localwindow=False"
+        ") -> (Tensor candidates, Tensor aslk)"
+    );
+    ops.impl("npu_indexer_coarse_screen", torch::kPrivateUse1, &vllm_ascend::npu_indexer_coarse_screen);
+
 
     ops.def(
         "npu_generic_block_sparse_attention_metadata(Tensor sparse_block_idx, Tensor sparse_block_count, "

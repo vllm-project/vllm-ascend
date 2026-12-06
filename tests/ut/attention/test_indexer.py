@@ -14,6 +14,7 @@ from vllm.v1.attention.backend import AttentionCGSupport, MultipleOf
 from vllm.v1.attention.ops import pcp
 from vllm.v1.kv_cache_interface import SparseCacheRole
 
+from vllm_ascend.ascend_config import PivotConfig
 from vllm_ascend.attention import indexer as indexer_module
 from vllm_ascend.attention.indexer import (
     AscendSFAIndexerBackend,
@@ -69,6 +70,10 @@ def _make_builder(
         None if num_speculative_tokens is None else SimpleNamespace(num_speculative_tokens=num_speculative_tokens)
     )
     with (
+        patch(
+            "vllm_ascend.attention.indexer.get_ascend_config",
+            return_value=SimpleNamespace(pivot_config=PivotConfig()),
+        ),
         patch(
             "vllm_ascend.attention.indexer.select_common_block_size",
             return_value=_KERNEL_BLOCK_SIZE,
@@ -917,3 +922,18 @@ def test_sharded_pcp_prefill_uses_global_history_and_local_query_rows(
 def test_hisparse_indexer_remap_capacity(capture_size, expected_rows):
     builder = _make_builder(pcp_size=2, hisparse_stride=3, capture_size=capture_size)
     assert builder._table_capacity[0] == expected_rows
+
+
+@patch("vllm_ascend.attention.indexer.get_cos_and_sin_mla")
+def test_hisparse_pivot_prefill_uses_physical_blocks(mock_cos_sin):
+    mock_cos_sin.return_value = (torch.zeros(5, 1, 1, 8), torch.zeros(5, 1, 1, 8))
+    builder = _make_builder(hisparse_stride=3)
+    builder.pivot_config = PivotConfig(enabled=True, prefill_group_size=2)
+    common = _make_common_metadata()
+
+    metadata = builder.build(0, common)
+
+    assert metadata.pivot_prefill is not None
+    torch.testing.assert_close(metadata.block_table, common.block_table_tensor[:2] * 3)
+    torch.testing.assert_close(metadata.pivot_prefill.request_block_table, metadata.block_table)
+    torch.testing.assert_close(metadata.pivot_prefill.group_bt, metadata.block_table)

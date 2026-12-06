@@ -9,6 +9,7 @@ import torch
 from vllm.v1.worker.utils import AttentionGroup
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
+from vllm_ascend.ascend_config import PivotConfig
 from vllm_ascend.attention.context_parallel.common_cp import DCPMetadataBuilderMixin
 from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPMetadataBuilder
 from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
@@ -51,6 +52,10 @@ def _create_attention_group(spec, config, indexer):
         self.kernel_block_size = 128
 
     with (
+        patch(
+            "vllm_ascend.attention.indexer.get_ascend_config",
+            return_value=SimpleNamespace(pivot_config=PivotConfig()),
+        ),
         patch.object(DCPMetadataBuilderMixin, "__init__", init_base),
         patch("vllm_ascend.attention.context_parallel.sfa_cp.is_dcp_enabled", return_value=True),
         patch("vllm_ascend.attention.indexer.enable_sfa_dcp_replicated_indexer", return_value=True),

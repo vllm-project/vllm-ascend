@@ -12,6 +12,7 @@ from vllm.v1.worker.gpu.spec_decode.dflash import speculator as dflash_speculato
 from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 
+from vllm_ascend.ascend_config import PivotConfig
 from vllm_ascend.patch.worker import patch_dspark
 from vllm_ascend.patch.worker.patch_dspark import dspark_context_parallel_config, replace_dspark_config
 from vllm_ascend.worker.v2 import model_runner
@@ -83,7 +84,7 @@ def test_runner_parent_can_construct_upstream_dspark_with_physical_dcp(monkeypat
         observed.append(draft_config.parallel_config)
         raise DraftBaseReached
 
-    monkeypatch.setattr(model_runner, "get_ascend_config", lambda: SimpleNamespace())
+    monkeypatch.setattr(model_runner, "get_ascend_config", lambda: SimpleNamespace(pivot_config=PivotConfig()))
     monkeypatch.setattr(model_runner, "set_potential_max_tokens", lambda config: None)
     monkeypatch.setattr(model_runner, "resolve_spec_pp_support", lambda config: None)
     monkeypatch.setattr(model_runner, "torch_cuda_wrapper", nullcontext)

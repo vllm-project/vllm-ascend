@@ -34,6 +34,7 @@ from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import get_eagle3_aux_lay
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
 from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheBackend
+from vllm_ascend.attention.pivot_indexer import PivotDraftConfidence, get_pivot_draft_confidence
 from vllm_ascend.core.kv_cache_compat import get_group_layout
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     DSparkContextChunk,
@@ -62,6 +63,7 @@ from vllm_ascend.worker.v2.spec_decode.pcp_utils import (
 class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
     _speculator_name = "DSpark"
     context_kv_only = False
+    pivot_draft_confidence: PivotDraftConfidence | None = None
     # DSpark samples via compute_draft_logits and never calls sample_draft, so
     # the mixin's speculator-level logits hook is not used; load_draft_model
     # wraps the draft model's compute_draft_logits to pad the LM-head input to
@@ -76,6 +78,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         vllm_config = build_dspark_draft_config(vllm_config)
         super().__init__(vllm_config, device)
+        self.pivot_draft_confidence = get_pivot_draft_confidence(vllm_config)
         self._lmhead_tp_validate_draft_sampling()
         self.input_batch: InputBatch | None = None
         self._draft_metadata_num_reqs: int | None = None
@@ -116,6 +119,12 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             model.configure_target_aux_hidden_capture(target_model)
 
         self._lmhead_tp_wrap_draft_logits(model)
+        if self.pivot_draft_confidence is not None:
+            if model.model.confidence_head is None or not getattr(model, "enable_confidence_head", True):
+                raise ValueError("mtp_weighted_reuse requires an enabled, trained DSpark confidence head.")
+            # Compute confidence even for the fixed-length verification policy.
+            self.use_confidence_head = True
+            self.use_acceptance_estimator = False
 
         return model
 
@@ -462,6 +471,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         # target DP sync describes its rank-local batch. Negotiate draft
         # capacity independently for PCP.
         sync_state = None if self.pcp_manager is not None else dp_sync_state
+        scheduled_steps = num_speculative_tokens
         if dummy_run and skip_attn_for_dummy_run:
             # Profiling runs the draft with its own query token count, which
             # can differ from the target batch. Let forward_context coordinate
@@ -517,4 +527,14 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
                 is_profile=is_profile,
                 num_speculative_tokens=num_speculative_tokens,
             )
+        confidence = self.pivot_draft_confidence
+        if (
+            confidence is not None
+            and not dummy_run
+            and not is_profile
+            and not getattr(self, "context_kv_only", False)
+            and scheduled_steps in (None, self.num_speculative_steps)
+            and num_speculative_tokens != 0
+        ):
+            confidence.publish(self.draft_token_confidence_probs[: input_batch.num_reqs])
         return draft_tokens

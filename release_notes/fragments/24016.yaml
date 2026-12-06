@@ -1,0 +1,7 @@
+pr: 24016
+entries:
+  - category: feature
+    text: >-
+      Added opt-in PIVOT query-group indexing for BF16 sparse attention on Ascend 910B and 910C.
+      Set pivot_config.enabled in --additional-config to enable it and pivot_config.mode to select Reuse or Refine.
+    hardware: [A2, A3]
