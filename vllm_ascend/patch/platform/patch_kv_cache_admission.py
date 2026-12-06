@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import functools
 from collections.abc import Sequence
 
+from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
@@ -69,3 +71,39 @@ def get_num_blocks_to_allocate(
 
 SlidingWindowManager.get_num_blocks_to_allocate = get_num_blocks_to_allocate
 ChunkedLocalAttentionManager.get_num_blocks_to_allocate = get_num_blocks_to_allocate
+
+_ORIGINAL_ALLOCATE_SLOTS = KVCacheManager.allocate_slots
+_ORIGINAL_FREE = KVCacheManager.free
+
+
+@functools.wraps(_ORIGINAL_ALLOCATE_SLOTS)
+def _allocate_slots_with_checkpoint_pages(self, request, num_new_tokens, *args, **kwargs):
+    pages = getattr(self, "_ascend_mamba_prefill_checkpoint_blocks", None)
+    schedule_state = pages.schedule_state if pages is not None else None
+    if schedule_state is None or (plan := schedule_state.plans.pop(request.request_id, None)) is None:
+        return _ORIGINAL_ALLOCATE_SLOTS(self, request, num_new_tokens, *args, **kwargs)
+    if kwargs.get("num_new_computed_tokens") != plan.query_start or num_new_tokens != plan.query_end - plan.query_start:
+        raise RuntimeError("Prefill checkpoint admission geometry changed")
+    # Keep the upstream estimator, allocation, and running-state CoW intact.
+    kwargs["reserved_blocks"] = kwargs.get("reserved_blocks", 0) + plan.num_pages
+    blocks = _ORIGINAL_ALLOCATE_SLOTS(self, request, num_new_tokens, *args, **kwargs)
+    if blocks is None:
+        return None
+    reservation = pages.reserve(plan)
+    if reservation is None:
+        raise RuntimeError("Admitted checkpoint pages unavailable")
+    schedule_state.reservations.append(reservation)
+    return blocks
+
+
+@functools.wraps(_ORIGINAL_FREE)
+def _free_with_checkpoint_pages(self, request):
+    # An in-flight reservation remains held until its worker output drains.
+    pages = getattr(self, "_ascend_mamba_prefill_checkpoint_blocks", None)
+    if pages is not None:
+        pages.cancel_request(request.request_id)
+    return _ORIGINAL_FREE(self, request)
+
+
+KVCacheManager.allocate_slots = _allocate_slots_with_checkpoint_pages
+KVCacheManager.free = _free_with_checkpoint_pages
