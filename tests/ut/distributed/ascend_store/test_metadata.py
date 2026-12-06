@@ -544,6 +544,32 @@ class TestChunkedTokenDatabase(unittest.TestCase):
         self.assertIn("@pp_rank:1", new_keys[1])
 
 
+    def test_decode_adaptor_prefill_pp_uses_registered_layer_offsets(self):
+        db = ChunkedTokenDatabase([self.meta], [16], partitions=[2, 2])
+        addrs = list(range(1000, 1010))
+        sizes = list(range(160, 170))
+        db.set_group_buffers(
+            {0: addrs},
+            {0: sizes},
+            group_num_layers={0: 5},
+            group_layer_cache_entry_offsets={0: [0, 2, 5, 6, 8, 10]},
+        )
+
+        keys, split_addrs, split_sizes = db.decode_adaptor_prefill_pp(
+            ["k1@pp_rank:0"], [addrs], [sizes]
+        )
+
+        # The first two layers have five entries. The fifth (draft) layer belongs to the last rank.
+        self.assertEqual(keys, ["k1@pp_rank:0", "k1@pp_rank:1"])
+        self.assertEqual(split_addrs, [addrs[:5], addrs[5:]])
+        self.assertEqual(split_sizes, [sizes[:5], sizes[5:]])
+
+        keys, split_addrs, split_sizes = db.decode_adaptor_prefill_pp(["k1@pp_rank:0"], [[]], [[]])
+        self.assertEqual(keys, ["k1@pp_rank:0", "k1@pp_rank:1"])
+        self.assertEqual(split_addrs, [[], []])
+        self.assertEqual(split_sizes, [[], []])
+
+
 class TestLoadSpec(unittest.TestCase):
     def test_fields(self):
         spec = LoadSpec(vllm_cached_tokens=10, kvpool_cached_tokens=20, can_load=True)
