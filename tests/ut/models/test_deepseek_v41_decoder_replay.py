@@ -330,3 +330,191 @@ def test_model_replays_only_layers_after_kv_sources(monkeypatch, num_layers, rep
     for actual, reference, index in zip(aux, regular_aux, selected):
         rows = slice(2, None) if compacted and index >= replay_start else slice(None)
         torch.testing.assert_close(actual[rows], reference[rows])
+
+
+@pytest.mark.parametrize(
+    ("num_layers", "window", "block_size", "prefix_caching", "has_dspark", "drop_eagle", "expected"),
+    [
+        pytest.param(20, 128, 128, True, False, False, (2688, 2413, 2413), id="dsv41-flash-no-draft"),
+        pytest.param(20, 128, 128, True, True, False, (2816, 2413, 2540), id="dsv41-flash-standalone-dspark"),
+        pytest.param(20, 128, 128, False, False, False, (2560, 2413, 2413), id="dsv41-flash-no-prefix-cache"),
+        pytest.param(20, 128, 128, False, True, False, (2688, 2413, 2540), id="dsv41-flash-no-prefix-cache-dspark"),
+        pytest.param(20, 128, 128, True, True, True, (2944, 2413, 2540), id="dsv41-flash-pd-consumer-dspark"),
+        pytest.param(1, 128, 128, True, False, False, (256, 0, 0), id="single-decoder-layer"),
+    ],
+)
+def test_compute_lossless_decoder_replay_window(
+    num_layers, window, block_size, prefix_caching, has_dspark, drop_eagle, expected
+):
+    result = replay_mod.compute_lossless_decoder_replay_window(
+        num_layers,
+        window,
+        block_size,
+        enable_prefix_caching=prefix_caching,
+        has_dspark_draft=has_dspark,
+        drop_eagle_block=drop_eagle,
+    )
+    assert result == expected
+    replay_window, target_warmup, draft_warmup = result
+    assert replay_window % block_size == 0
+    assert replay_window >= num_layers * (window - 1) + 1
+    if has_dspark:
+        assert replay_window >= (num_layers + 1) * (window - 1)
+    if prefix_caching:
+        contiguous_blocks = (window - 1 + block_size - 1) // block_size + int(drop_eagle)
+        # Every prompt remainder must retain >= contiguous_blocks exact cached tail blocks
+        # for both target decoder SWA and DSpark draft SWA groups.
+        for remainder in range(block_size):
+            prompt_len = 30000 - (30000 % block_size) + remainder
+            win_start = prompt_len - replay_window
+            num_full_blocks = prompt_len // block_size
+            for warmup in (target_warmup, draft_warmup):
+                first_exact_block = (win_start + warmup + block_size - 1) // block_size
+                assert num_full_blocks - first_exact_block >= contiguous_blocks
+
+
+def test_make_decoder_replay_lossless_opt_in_and_pcp_guard():
+    def _build_model():
+        return SimpleNamespace(
+            config=SimpleNamespace(
+                num_hidden_layers=40,
+                kv_source_layer_ids=[2, 8, 14, 20],
+                engram_layer_ids=[1, 14],
+                sliding_window=128,
+            ),
+            start_layer=0,
+            end_layer=40,
+            decoder_replay_start=40,
+            use_sequence_parallel=False,
+            _run_replay_layers=lambda *states: states,
+            topk_indices_buffer=torch.zeros(8, 2),
+            candidate_indices_buffer=torch.zeros(8, 2),
+            candidate_lengths_buffer=torch.zeros(8),
+            topk_lengths_buffer=torch.zeros(8),
+        )
+
+    def _build_config(*, enable_lossless: bool, pcp_size: int = 1, with_dspark: bool = False):
+        speculative_config = None
+        if with_dspark:
+            speculative_config = SimpleNamespace(
+                use_dspark=lambda: True,
+                draft_model_config=SimpleNamespace(
+                    hf_config=SimpleNamespace(sliding_window=128, layer_types=["sliding_attention"] * 3)
+                ),
+            )
+        return SimpleNamespace(
+            additional_config={"enable_lossless_decoder_replay": enable_lossless},
+            cache_config=SimpleNamespace(
+                swa_bounded_replay=False,
+                enable_prefix_caching=True,
+                block_size=128,
+            ),
+            parallel_config=SimpleNamespace(
+                pipeline_parallel_size=1,
+                prefill_context_parallel_size=pcp_size,
+                data_parallel_size=1,
+                decode_context_parallel_size=1,
+                use_ubatching=False,
+                use_sequence_parallel_moe=False,
+            ),
+            compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY),
+            speculative_config=speculative_config,
+            kv_transfer_config=None,
+            lora_config=None,
+        )
+
+    # Disabled by default when swa_bounded_replay=False.
+    assert replay_mod.make_decoder_replay(_build_model(), _build_config(enable_lossless=False)) is None
+
+    # Opt-in lossless replay without draft derives W_dec=2688, and with DSpark derives W_dec=2816.
+    replay_no_draft = replay_mod.make_decoder_replay(_build_model(), _build_config(enable_lossless=True))
+    assert replay_no_draft is not None
+    assert replay_no_draft.lossless is True
+    assert replay_no_draft.window == 2688
+    assert replay_no_draft.swa_window == 128
+
+    replay_dspark = replay_mod.make_decoder_replay(
+        _build_model(), _build_config(enable_lossless=True, with_dspark=True)
+    )
+    assert replay_dspark is not None
+    assert replay_dspark.lossless is True
+    assert replay_dspark.window == 2816
+    assert replay_dspark.swa_window == 128
+
+    # PCP > 1 stays disabled for lossless replay until PCP prompt-end tracking is added.
+    assert replay_mod.make_decoder_replay(_build_model(), _build_config(enable_lossless=True, pcp_size=2)) is None
+
+
+def test_skip_all_writes_cut_layer_kv_and_skips_decoder_layers(monkeypatch):
+    events: list[str] = []
+
+    def write_kv(hidden, pre_mix, positions, input_ids):
+        events.append(f"write_kv:{positions.numel()}")
+
+    def run_layers(*states):
+        events.append("run_layers")
+        return states
+
+    replay = replay_mod.AscendDecoderReplayLayers(
+        2816,
+        run_layers,
+        [],
+        write_batch_kv=write_kv,
+        swa_window=128,
+        lossless=True,
+    )
+    replay.skip_all = True
+    context = SimpleNamespace(no_compile_layers={"decoder_replay": replay})
+    monkeypatch.setattr(replay_mod, "get_forward_context", lambda: context)
+
+    hidden = torch.ones(6, 4, 8)
+    pre_mix = torch.ones(6, 4)
+    positions = torch.arange(6)
+    outputs = replay_mod.dsv41_decoder_replay_forward(hidden, pre_mix, positions, positions, 3, "decoder_replay")
+
+    assert events == ["write_kv:6"]
+    assert len(outputs) == 5
+    assert outputs[0].shape == (6, 4, 8) and not outputs[0].count_nonzero()
+    assert outputs[1].shape == (6, 4) and not outputs[1].count_nonzero()
+    for aux in outputs[2:]:
+        assert aux.shape == (6, 8) and not aux.count_nonzero()
+
+
+def test_cache_config_splits_unaligned_encoder_and_decoder_swa_groups(monkeypatch):
+    from vllm_ascend.models.deepseek_v41 import cache_config as cache_mod
+
+    monkeypatch.setattr(cache_mod, "uses_a5_packed_cache", lambda: False)
+    specs = {
+        "model.layers.0.self_attn.long_kv_cache": cache_mod.make_mla_cache_spec(
+            block_size=128, head_size=512, compress_ratio=2
+        ),
+        "model.layers.0.self_attn.indexer.k_cache": cache_mod.make_index_cache_spec(
+            block_size=128, head_size=128, compress_ratio=2
+        ),
+        "model.layers.1.self_attn.long_kv_cache": cache_mod.make_mla_cache_spec(
+            block_size=128, head_size=512, compress_ratio=1
+        ),
+        "model.layers.1.self_attn.indexer.k_cache": cache_mod.make_index_cache_spec(
+            block_size=128, head_size=128, compress_ratio=1
+        ),
+        # Cut=1 with 2 KV sources means layer 0 (encoder) and layer 1 (decoder)
+        # land in the same transposed SWA row and must be separated into uniform groups.
+        "model.layers.0.self_attn.swa_cache": cache_mod.make_swa_cache_spec(
+            block_size=128, window_size=128, head_size=512, dtype=torch.bfloat16, cache_dtype="auto"
+        ),
+        "model.layers.1.self_attn.swa_cache": cache_mod.make_swa_cache_spec(
+            block_size=128,
+            window_size=128,
+            head_size=512,
+            dtype=torch.bfloat16,
+            cache_dtype="auto",
+            lossless_decoder_replay_window=384,
+            lossless_decoder_warmup_tokens=0,
+        ),
+    }
+    groups = cache_mod._group_layer_specs(specs)
+    swa_groups = [set(group.keys()) for group in groups if any(name.endswith(".swa_cache") for name in group)]
+    assert swa_groups == [
+        {"model.layers.0.self_attn.swa_cache"},
+        {"model.layers.1.self_attn.swa_cache"},
+    ]

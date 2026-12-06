@@ -67,6 +67,21 @@ def is_prefix_cacheable(kv_cache_spec: KVCacheSpec) -> bool:
     )
 
 
+def get_lossless_decoder_replay_bounds(kv_cache_spec: KVCacheSpec) -> tuple[int, int]:
+    """Return ``(window, warmup_tokens)`` for lossless decoder SWA replay."""
+    if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
+        specs = tuple(kv_cache_spec.kv_cache_specs.values())
+        if not specs:
+            return 0, 0
+        bounds = {get_lossless_decoder_replay_bounds(spec) for spec in specs}
+        assert len(bounds) == 1, "All layers in a uniform KV cache group must share lossless replay bounds."
+        return next(iter(bounds))
+    return (
+        int(getattr(kv_cache_spec, "lossless_decoder_replay_window", 0) or 0),
+        int(getattr(kv_cache_spec, "lossless_decoder_warmup_tokens", 0) or 0),
+    )
+
+
 def declared_kwarg(owner: type, name: str, value: Any) -> dict[str, Any]:
     """Spell one optional field out for a constructor that declares it.
 
@@ -462,6 +477,10 @@ class AscendSlidingWindowMLASpec(SlidingWindowMLASpec):
     indexes_kv_by_block_stride: bool = False
     bounded_replay: bool = False
     is_draft: bool = False
+    # Non-zero on DeepSeek-V4.1 decoder/draft SWA layers when opt-in lossless
+    # decoder replay is active under --no-swa-bounded-replay.
+    lossless_decoder_replay_window: int = 0
+    lossless_decoder_warmup_tokens: int = 0
 
     @property
     def prefix_cacheable(self) -> bool:
@@ -481,6 +500,12 @@ class AscendSlidingWindowMLASpec(SlidingWindowMLASpec):
         )
         assert len({spec.alignment for spec in specs}) == 1
         assert len({spec.indexes_kv_by_block_stride for spec in specs}) == 1
+        assert len({spec.lossless_decoder_replay_window for spec in specs}) == 1, (
+            "All sliding-window layers in a group must share lossless_decoder_replay_window."
+        )
+        assert len({spec.lossless_decoder_warmup_tokens for spec in specs}) == 1, (
+            "All sliding-window layers in a group must share lossless_decoder_warmup_tokens."
+        )
         if not vllm_version_is("0.34.0"):
             assert len({spec.bounded_replay for spec in specs}) == 1, (
                 "All sliding-window layers must use the same replay policy."
@@ -494,6 +519,8 @@ class AscendSlidingWindowMLASpec(SlidingWindowMLASpec):
             super().merge(specs),
             alignment=specs[0].alignment,
             indexes_kv_by_block_stride=specs[0].indexes_kv_by_block_stride,
+            lossless_decoder_replay_window=specs[0].lossless_decoder_replay_window,
+            lossless_decoder_warmup_tokens=specs[0].lossless_decoder_warmup_tokens,
         )
 
 

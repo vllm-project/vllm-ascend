@@ -118,7 +118,7 @@ from .cache_config import (
     uses_a5_packed_cache,
 )
 from .compressor import DeepseekV41Compressor
-from .decoder_replay_layers import make_decoder_replay
+from .decoder_replay_layers import make_decoder_replay, resolve_lossless_decoder_replay
 from .engram import (
     create_engram_hash_state,
     engram_cpu_offload,
@@ -786,7 +786,18 @@ def make_pp_cache_transport(vllm_config, config, prefix, start_layer, end_layer,
 class AscendDeepseekV41SWACache(DeepseekV41CacheLayer):
     """Ascend SWA cache registered with the V4.1 allocator."""
 
-    def __init__(self, head_dim, window_size, dtype, prefix, cache_config, bounded_replay=False):
+    def __init__(
+        self,
+        head_dim,
+        window_size,
+        dtype,
+        prefix,
+        cache_config,
+        bounded_replay=False,
+        *,
+        lossless_decoder_replay_window=0,
+        lossless_decoder_warmup_tokens=0,
+    ):
         block_size = cache_config.block_size
         spec = make_swa_cache_spec(
             block_size=block_size,
@@ -795,6 +806,8 @@ class AscendDeepseekV41SWACache(DeepseekV41CacheLayer):
             dtype=dtype,
             cache_dtype=cache_config.cache_dtype,
             bounded_replay=bounded_replay,
+            lossless_decoder_replay_window=lossless_decoder_replay_window,
+            lossless_decoder_warmup_tokens=lossless_decoder_warmup_tokens,
         )
         super().__init__(get_current_vllm_config(), prefix, spec)
         self.head_dim = head_dim
@@ -808,6 +821,7 @@ class DeepseekV41SWAAttention(nn.Module):
     """Projection and Ascend SWA execution shared by target and draft."""
 
     swa_cache_cls = AscendDeepseekV41SWACache
+    is_draft_attention = False
 
     def __init__(
         self,
@@ -845,6 +859,20 @@ class DeepseekV41SWAAttention(nn.Module):
             rope_groups=["default"],
         )
         kv_cache_dtype = kv_cache_dtype_str_to_dtype(vllm_config.cache_config.cache_dtype, vllm_config.model_config)
+        bounded_replay = resolve_bounded_replay(vllm_config, cache_config)
+        lossless_window, lossless_warmup = (0, 0)
+        if not bounded_replay:
+            target_config = (
+                getattr(getattr(vllm_config, "model_config", None), "hf_text_config", None) or config
+                if self.is_draft_attention
+                else config
+            )
+            kv_sources = getattr(target_config, "kv_source_layer_ids", None) or ()
+            if self.is_draft_attention or (kv_sources and self.layer_idx >= max(kv_sources)):
+                lossless_window, target_warmup, draft_warmup = resolve_lossless_decoder_replay(
+                    vllm_config, target_config
+                )
+                lossless_warmup = draft_warmup if self.is_draft_attention else target_warmup
         swa_cache_layer = self.swa_cache_cls(
             head_dim=self.head_dim,
             window_size=self.window_size,
@@ -855,7 +883,9 @@ class DeepseekV41SWAAttention(nn.Module):
             # The draft reaches this same call through its SWA cache subclass,
             # which rebuilds the spec without the flag, so the feature is a
             # strict addition to the target's group.
-            bounded_replay=resolve_bounded_replay(vllm_config, cache_config),
+            bounded_replay=bounded_replay,
+            lossless_decoder_replay_window=lossless_window,
+            lossless_decoder_warmup_tokens=lossless_warmup,
         )
 
         dsa_modules = DSAModules(
