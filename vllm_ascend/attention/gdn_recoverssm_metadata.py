@@ -18,7 +18,10 @@ from vllm_ascend.attention.gdn_attn_builder import (
     AscendGDNAttentionBackend,
     AscendGDNAttentionMetadataBuilder,
 )
-from vllm_ascend.attention.recoverssm_gdn import GDNRecoverSSMCommitContext
+from vllm_ascend.attention.recoverssm_gdn import (
+    GDNRecoverSSMCommitContext,
+    resolve_gdn_recoverssm_backend_name,
+)
 from vllm_ascend.attention.recoverssm_metadata import (
     recoverssm_request_indices,
     recoverssm_spec_rows,
@@ -51,6 +54,40 @@ class AscendGDNRecoverSSMMetadata(GDNAttentionMetadata, RecoverSSMMetadata):
         repr=False,
         compare=False,
     )
+    _a3_verify_step_meta: dict[tuple[int, bool, int, int, int], torch.Tensor] = field(
+        default_factory=dict,
+        init=False,
+        repr=False,
+        compare=False,
+    )
+
+    def get_a3_verify_step_meta(
+        self,
+        query_start_loc: torch.Tensor,
+        state_indices: torch.Tensor,
+        *,
+        pages: int,
+        state_stride: int,
+        tokens: int,
+    ) -> torch.Tensor:
+        from vllm_ascend.ops.tilelang_recoverssm import prepare_verify_step_meta
+
+        # Each attention metadata object owns one cache group's checkpoint
+        # slots. Layers in other groups can use different physical pages.
+        stream = int(torch.npu.current_stream(state_indices.device).npu_stream)
+        capturing = torch.npu.is_current_stream_capturing()
+        key = (stream, capturing, pages, state_stride, tokens)
+        step_meta = self._a3_verify_step_meta.get(key)
+        if step_meta is None:
+            step_meta = prepare_verify_step_meta(
+                query_start_loc,
+                state_indices,
+                pages=pages,
+                state_stride=state_stride,
+                tokens=tokens,
+            )
+            self._a3_verify_step_meta[key] = step_meta
+        return step_meta
 
     def commit_recoverssm_state(
         self,
@@ -215,10 +252,16 @@ class AscendGDNRecoverSSMMetadataBuilder(AscendGDNAttentionMetadataBuilder):
     def _get_context(self):
         if self._context is None:
             layers = self.vllm_config.compilation_config.static_forward_context
+            backend = resolve_gdn_recoverssm_backend_name(self.vllm_config)
+            kwargs: dict[str, object] = {
+                "spec_query_len": self.num_spec + 1,
+                "max_num_reqs": self.vllm_config.scheduler_config.max_num_seqs,
+            }
+            if backend != "triton":
+                kwargs["backend"] = backend
             self._context = GDNRecoverSSMCommitContext.create(
                 [layers[name] for name in self.layer_names],
-                spec_query_len=self.num_spec + 1,
-                max_num_reqs=self.vllm_config.scheduler_config.max_num_seqs,
+                **kwargs,
             )
         return self._context
 

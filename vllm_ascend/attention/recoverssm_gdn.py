@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Cache binding and commit orchestration for GDN RecoverSSM."""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -16,6 +16,36 @@ from vllm_ascend.ops.triton.mamba.prepare_commit_plan import prepare_commit_plan
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 
 GDN_PAGE_COUNT = 3  # conv, checkpoint, packed FP32 replay
+A3_TILELANG_BACKENDS = frozenset({"a3_tilelang"})
+
+
+def resolve_gdn_recoverssm_backend_name(vllm_config: Any = None) -> str:
+    """Resolve the configured GDN RecoverSSM provider, defaulting to Triton."""
+    additional_config = getattr(vllm_config, "additional_config", None)
+    if isinstance(additional_config, dict) and "gdn_recoverssm_backend" in additional_config:
+        return str(additional_config["gdn_recoverssm_backend"])
+    try:
+        from vllm_ascend.ascend_config import get_ascend_config
+
+        return str(get_ascend_config().gdn_recoverssm_backend)
+    except Exception:
+        return "triton"
+
+
+def load_a3_tilelang_recoverssm_ops():
+    """Import optional A3 TileLang RecoverSSM kernels on demand."""
+    try:
+        from vllm_ascend.ops.tilelang_recoverssm import (
+            prepare_verify_exp_a_log,
+            verify_model,
+            wrap_commit,
+            wrap_compact,
+        )
+    except ImportError as exc:
+        raise ImportError(
+            "gdn_recoverssm_backend='a3_tilelang' requires vllm_ascend.ops.tilelang_recoverssm"
+        ) from exc
+    return verify_model, wrap_commit, wrap_compact, prepare_verify_exp_a_log
 
 
 def _inner_stride_signature(tensor):
@@ -234,6 +264,8 @@ class GDNRecoverSSMCommitContext:
     # Device-side int64 table [2, 2, num_layers]: checkpoint/replay,
     # base address/block stride in elements, layer index.
     _state_commit_cache_address_stride_table: torch.Tensor = field(repr=False)
+    _compact_fn: Callable[..., Any] = field(default=compact_conv_state, repr=False)
+    _commit_fn: Callable[..., Any] = field(default=gdn_recoverssm_commit, repr=False)
 
     @classmethod
     def create(
@@ -242,10 +274,19 @@ class GDNRecoverSSMCommitContext:
         *,
         spec_query_len: int,
         max_num_reqs: int,
+        backend: str = "triton",
     ) -> "GDNRecoverSSMCommitContext":
         """Bind named layer caches and allocate reusable commit metadata."""
         if not layers or spec_query_len < 1 or max_num_reqs < 1:
             raise ValueError("GDN RecoverSSM requires layers and positive capacities")
+        compact_fn: Callable[..., Any] = compact_conv_state
+        commit_fn: Callable[..., Any] = gdn_recoverssm_commit
+        if backend in A3_TILELANG_BACKENDS:
+            _, wrap_commit, wrap_compact, _ = load_a3_tilelang_recoverssm_ops()
+            compact_fn = wrap_compact(compact_conv_state)
+            commit_fn = wrap_commit(gdn_recoverssm_commit, backward=True)
+        elif backend != "triton":
+            raise ValueError(f"Unsupported GDN RecoverSSM backend: {backend!r}")
         layer_caches = tuple(GDNRecoverSSMLayerCache.from_layer(layer) for layer in layers)
         history_len = _validate_layer_caches(layer_caches, spec_query_len)
         device = layer_caches[0].checkpoint.device
@@ -259,6 +300,8 @@ class GDNRecoverSSMCommitContext:
             conv_shared_dim_stride=_get_shared_conv_dim_stride(layer_caches),
             _conv_cache_address_stride_table=_create_conv_cache_address_stride_table(layer_caches),
             _state_commit_cache_address_stride_table=_create_state_commit_cache_address_stride_table(layer_caches),
+            _compact_fn=compact_fn,
+            _commit_fn=commit_fn,
         )
 
     def commit(
@@ -327,7 +370,7 @@ class GDNRecoverSSMCommitContext:
         )
         # 2. Copy final and optional boundary convolution histories.
         if commit_conv:
-            compact_conv_state(
+            self._compact_fn(
                 reference.conv,
                 self._conv_cache_address_stride_table[0],
                 self._conv_cache_address_stride_table[1],
@@ -344,7 +387,7 @@ class GDNRecoverSSMCommitContext:
                 null_block_id=0,
             )
         # 3. Compose accepted records backwards, then merge the checkpoint.
-        gdn_recoverssm_commit(
+        self._commit_fn(
             reference.checkpoint,
             reference.replay,
             self._state_commit_cache_address_stride_table,
