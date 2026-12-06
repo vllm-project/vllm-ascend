@@ -19,23 +19,36 @@ The target-side :class:`LogitsFiniteDetector` gates the pre-sample target
 logits only; the draft rows the rejection sampler verifies are a different
 tensor with a different lifetime, and upstream has no detection for them.
 This detector closes that gap at the verify entry point (the rejection
-sampler call), where the draft rows, the request ids and the per-request
-row boundaries are all in scope.
+sampler call), where the draft logits, the request ids and their metadata
+are all in scope.
+
+The draft logits arrive in one of two shapes (mirroring how
+``rejection_sampler_utils`` resolves them):
+
+- a plain ``torch.Tensor`` ``[num_rows, vocab]`` (legacy callers / the
+  frozen one-card E2E path), attributed per request through the cumulative
+  draft-row boundaries;
+- a ``DraftLogitsCache`` (``vllm/v1/worker/gpu/spec_decode/draft_logits.py``,
+  the probabilistic-sampling path on current vLLM): ``values`` is
+  ``[num_rows, num_steps, vocab]``, indexed by request slot and draft step.
+  Only the rows of the requests scheduled this step, restricted to their
+  drafted steps, are gated — a NaN in an unused slot or beyond a request's
+  draft count never fires. A batch-sharded cache (``row_mapping`` set) is
+  not supported by the NPU rejection sampler and is skipped here too.
 
 Same two-phase design as the target side:
 
-1. Launch (verify entry, ``check_all``): device ``isfinite`` row gate over
-   the draft rows + a scalar ``all()`` gate, non-blocking D2H, no host sync
-   on the sampling path. Stream order pins the reduction to THIS step's
-   draft rows even when overlapped scheduling recycles the buffer later.
+1. Launch (verify entry, ``check_all``): device ``isfinite`` reductions +
+   a scalar ``all()`` gate, non-blocking D2H, no host sync on the sampling
+   path. Stream order pins the reductions to THIS step's data even when
+   overlapped scheduling recycles the buffer later.
 2. Resolve (after-sample / ``get_output``, ``check_deferred``): wait the
-   gate; on a hit, attribute bad rows to requests via the per-request
-   cumulative draft-row boundaries, classify ``finite_kind`` and emit host
-   ``Incident``s.
+   gate; on a hit, build host ``Incident``s (one per request) with the
+   non-finite kind (nan/pos_inf/neg_inf).
 
-Attribution is boundary-based and refuses to guess (A1): without usable
-cumulative boundaries, or with rows the boundaries cannot cover, the rows
-are reported as unresolved (warning only) and no Incident is emitted.
+Attribution never guesses (A1): without usable metadata (boundaries for
+the tensor shape, request slots for the cache shape) the batch is skipped
+with a warning instead of attributing rows to the wrong request.
 """
 
 from __future__ import annotations
@@ -64,16 +77,35 @@ _DRAFT_SECTION = "draft_logits_finite"
 
 @dataclass
 class _PendingDraftGate:
-    """Verify-entry gate launch; ``.item()`` waits in :meth:`check_deferred`."""
+    """Verify-entry gate launch; ``.item()`` waits in :meth:`check_deferred`.
+
+    ``mode`` selects the resolve path:
+
+    - ``"flat"``: ``draft_logits`` is a ``[num_rows, vocab]`` tensor; bad
+      rows are attributed through ``cu_draft`` boundaries and classified
+      from the logits row (may observe post-mutation values, like the
+      target side).
+    - ``"cache"``: ``DraftLogitsCache`` mode — ``row_ok`` / ``nan_r`` /
+      ``pos_r`` / ``neg_r`` are per-request flags reduced at launch from
+      the rows and steps the verifier reads (our own small tensors, immune
+      to cache-buffer reuse), so the kind is classified from launch-time
+      snapshots.
+    """
 
     all_finite_host: torch.Tensor
-    row_finite: torch.Tensor
-    draft_logits: torch.Tensor
     req_ids: list[str]
-    # Cumulative END offset of each request's draft-row block in the packed
-    # draft rows (``cumsum(draft_counts)``), length == len(req_ids).
-    cu_draft: list[int]
     skip_req_ids: set[str]
+    mode: str
+    # cache mode: per-request flags, [num_reqs] device tensors.
+    row_ok: torch.Tensor | None = None
+    nan_r: torch.Tensor | None = None
+    pos_r: torch.Tensor | None = None
+    neg_r: torch.Tensor | None = None
+    cache_rows: list[int] | None = None
+    # flat mode: per-row finite flags + the live logits for kind resolution.
+    row_finite: torch.Tensor | None = None
+    draft_logits: torch.Tensor | None = None
+    cu_draft: list[int] | None = None
 
 
 def _coerce_cu_draft(cu_num_draft_tokens: Any, num_reqs: int) -> list[int] | None:
@@ -100,14 +132,41 @@ def _coerce_cu_draft(cu_num_draft_tokens: Any, num_reqs: int) -> list[int] | Non
             return None
         val = int(item)
         if val < prev:
-            return None  # boundaries must be non-decreasing
+            return None
         out.append(val)
         prev = val
     return out
 
 
+def _coerce_slots(draft_row_slots: Any, num_reqs: int, num_rows: int) -> list[int] | None:
+    """Normalize batch-position → cache-row slots to ``list[int]``.
+
+    Returns None when the mapping is missing or does not describe valid
+    in-range rows for every request (caller skips, never guesses).
+    """
+    if draft_row_slots is None:
+        return None
+    if isinstance(draft_row_slots, torch.Tensor):
+        draft_row_slots = draft_row_slots.detach().cpu().tolist()
+    elif isinstance(draft_row_slots, np.ndarray):
+        draft_row_slots = draft_row_slots.tolist()
+    if not isinstance(draft_row_slots, (list, tuple)):
+        return None
+    if len(draft_row_slots) != num_reqs:
+        return None
+    out: list[int] = []
+    for item in draft_row_slots:
+        if isinstance(item, bool) or not isinstance(item, (int, np.integer)):
+            return None
+        val = int(item)
+        if not 0 <= val < num_rows:
+            return None
+        out.append(val)
+    return out
+
+
 def _finite_kind_from_row(logits: torch.Tensor | None, row: int) -> str:
-    """Hit-only kind classification on one draft row (ill_type stays NAN)."""
+    """Hit-only kind classification on one flat row (ill_type stays NAN)."""
     if logits is None:
         return "non_finite"
     try:
@@ -123,11 +182,22 @@ def _finite_kind_from_row(logits: torch.Tensor | None, row: int) -> str:
     return "non_finite"
 
 
+def _kind_from_flags(nan_r: list[bool], pos_r: list[bool], neg_r: list[bool], i: int) -> str:
+    """Kind for request ``i`` from launch-time snapshot flags."""
+    if nan_r[i]:
+        return "nan"
+    if pos_r[i]:
+        return "pos_inf"
+    if neg_r[i]:
+        return "neg_inf"
+    return "non_finite"
+
+
 class DraftLogitsFiniteDetector(ConfigBackedDetector):
     """Detect non-finite values in the draft rows read by the verifier.
 
     Observation point: verify entry (the rejection sampler call), where the
-    draft rows and their per-request boundaries are available. The gate is
+    draft logits and their per-request metadata are available. The gate is
     launched there; incidents are delivered on the after-sample drain so
     report / dump_kv run before CPU detect, mirroring the target side.
     """
@@ -168,20 +238,21 @@ class DraftLogitsFiniteDetector(ConfigBackedDetector):
         *,
         draft_logits: Any,
         req_ids: list[str] | None,
-        cu_num_draft_tokens: Any,
+        cu_num_draft_tokens: Any = None,
+        draft_row_slots: Any = None,
         skip_req_ids: set[str] | None = None,
     ) -> list[Incident]:
         """Verify entry: launch the all-finite gate; enqueue on hit.
 
         Always returns ``[]``; :meth:`check_deferred` delivers queued
         incidents (and completes async gates). No host sync on this path.
+
+        ``draft_logits`` may be a ``[num_rows, vocab]`` tensor (attributed
+        via ``cu_num_draft_tokens`` boundaries) or a ``DraftLogitsCache``
+        (attributed via ``draft_row_slots`` batch-position→row slots).
         """
         if not self._precheck():
             self._stage_none()
-            return []
-        if draft_logits is None or not isinstance(draft_logits, torch.Tensor):
-            return []
-        if draft_logits.numel() == 0:
             return []
         ids = [str(r) for r in (req_ids or []) if r]
         if not ids:
@@ -190,14 +261,48 @@ class DraftLogitsFiniteDetector(ConfigBackedDetector):
         if skip and ids and all(rid in skip for rid in ids):
             return []
 
-        nrows = int(draft_logits.shape[0]) if draft_logits.dim() > 0 else 1
+        if draft_logits is None:
+            # No draft logits this step (e.g. greedy verification samples
+            # from the target) — nothing to gate.
+            return []
+
+        if isinstance(draft_logits, torch.Tensor):
+            gate = self._launch_flat(draft_logits, ids, cu_num_draft_tokens, skip)
+        elif hasattr(draft_logits, "values"):
+            gate = self._launch_cache(draft_logits, ids, cu_num_draft_tokens, draft_row_slots, skip)
+        else:
+            logger.warning_once(
+                "[runtime_guard: draft_logits_finite] unsupported draft-logits type %s; skipping this batch",
+                type(draft_logits).__name__,
+            )
+            return []
+        if gate is not None:
+            self._pending_gates.append(gate)
+            if len(self._pending_gates) > self._queue_max:
+                self._pending_gates.popleft()
+                logger.warning_once(
+                    "[runtime_guard: draft_logits_finite] gate queue overflow; dropped oldest batch",
+                )
+        return []
+
+    def _launch_flat(
+        self,
+        draft_logits: torch.Tensor,
+        ids: list[str],
+        cu_num_draft_tokens: Any,
+        skip: set[str],
+    ) -> _PendingDraftGate | None:
+        """Legacy flat-tensor path: ``[num_rows, vocab]`` rows."""
+        if draft_logits.numel() == 0:
+            return None
         cu_draft = _coerce_cu_draft(cu_num_draft_tokens, len(ids))
         if cu_draft is None:
             logger.warning_once(
                 "[runtime_guard: draft_logits_finite] unusable draft-row "
                 "boundaries; skipping this batch (never guessed)",
             )
-            return []
+            return None
+        nrows = int(draft_logits.shape[0]) if draft_logits.dim() > 0 else 1
         if cu_draft[-1] > nrows:
             logger.warning_once(
                 "[runtime_guard: draft_logits_finite] boundaries exceed draft "
@@ -205,40 +310,122 @@ class DraftLogitsFiniteDetector(ConfigBackedDetector):
                 cu_draft[-1],
                 nrows,
             )
-            return []
+            return None
 
         try:
             row_finite = torch.isfinite(draft_logits).all(dim=-1)
             all_dev = row_finite.all()
         except Exception as exc:
             logger.warning("[runtime_guard: draft_logits_finite] scan failed: %s", exc)
-            return []
+            return None
 
         # Async: D2H the gate without waiting; resolve in check_deferred.
         # The reductions above are queued on the same stream as the draft
         # forward, so they read THIS step's rows even when overlapped
         # scheduling recycles the buffer right after the sampler.
         try:
-            all_host = all_dev.detach().to("cpu", non_blocking=True)
+            all_finite_host = all_dev.detach().to("cpu", non_blocking=True)
         except Exception:
-            all_host = all_dev.detach().cpu()
-
-        self._pending_gates.append(
-            _PendingDraftGate(
-                all_finite_host=all_host,
-                row_finite=row_finite,
-                draft_logits=draft_logits,
-                req_ids=ids,
-                cu_draft=cu_draft,
-                skip_req_ids=skip,
-            )
+            all_finite_host = all_dev.detach().cpu()
+        return _PendingDraftGate(
+            all_finite_host=all_finite_host,
+            req_ids=ids,
+            skip_req_ids=skip,
+            mode="flat",
+            row_finite=row_finite,
+            draft_logits=draft_logits,
+            cu_draft=cu_draft,
         )
-        if len(self._pending_gates) > self._queue_max:
-            self._pending_gates.popleft()
+
+    def _launch_cache(
+        self,
+        cache: Any,
+        ids: list[str],
+        cu_num_draft_tokens: Any,
+        draft_row_slots: Any,
+        skip: set[str],
+    ) -> _PendingDraftGate | None:
+        """``DraftLogitsCache`` path: gate only the rows the verifier reads."""
+        row_mapping = getattr(cache, "row_mapping", None)
+        if row_mapping is not None:
+            # Consistent with the NPU rejection sampler, which rejects
+            # batch-sharded draft logits outright.
             logger.warning_once(
-                "[runtime_guard: draft_logits_finite] gate queue overflow; dropped oldest batch",
+                "[runtime_guard: draft_logits_finite] batch-sharded draft "
+                "logits are not supported on NPU; skipping this batch",
             )
-        return []
+            return None
+        values = cache.values
+        if not isinstance(values, torch.Tensor):
+            logger.warning_once(
+                "[runtime_guard: draft_logits_finite] cache values is not a tensor; skipping this batch",
+            )
+            return None
+        if values.dim() != 3:
+            logger.warning_once(
+                "[runtime_guard: draft_logits_finite] unexpected cache values rank %d; skipping this batch",
+                values.dim(),
+            )
+            return None
+        num_rows, num_steps = int(values.shape[0]), int(values.shape[1])
+
+        slots = _coerce_slots(draft_row_slots, len(ids), num_rows)
+        if slots is None:
+            logger.warning_once(
+                "[runtime_guard: draft_logits_finite] unusable request-slot "
+                "mapping; skipping this batch (never guessed)",
+            )
+            return None
+        cu_draft = _coerce_cu_draft(cu_num_draft_tokens, len(ids))
+        if cu_draft is None:
+            logger.warning_once(
+                "[runtime_guard: draft_logits_finite] unusable draft-row "
+                "boundaries; skipping this batch (never guessed)",
+            )
+            return None
+
+        try:
+            # Per-request drafted steps: the verifier reads steps
+            # [0, draft_count) of each request's row; steps beyond the count
+            # hold fill values and are excluded from the gate.
+            counts = [0 if i == 0 else cu_draft[i] - cu_draft[i - 1] for i in range(len(ids))]
+            counts_t = torch.as_tensor(counts, dtype=torch.int64, device=values.device)
+            slots_t = torch.as_tensor(slots, dtype=torch.int64, device=values.device)
+            step_idx = torch.arange(num_steps, device=values.device)
+            step_mask = step_idx[None, :] < counts_t[:, None]  # [R, S]
+
+            # Three reductions over the cache (device-side, no values copy);
+            # outputs are [num_rows, num_steps] — tiny.
+            nan_any = torch.isnan(values).any(dim=-1)
+            pos_any = torch.isposinf(values).any(dim=-1)
+            neg_any = torch.isneginf(values).any(dim=-1)
+
+            # Gather the scheduled requests' rows and apply the step mask.
+            nan_r = torch.where(step_mask, nan_any[slots_t], False).any(dim=-1)
+            pos_r = torch.where(step_mask, pos_any[slots_t], False).any(dim=-1)
+            neg_r = torch.where(step_mask, neg_any[slots_t], False).any(dim=-1)
+            row_ok = ~(nan_r | pos_r | neg_r)
+            all_dev = row_ok.all()
+        except Exception as exc:
+            logger.warning("[runtime_guard: draft_logits_finite] scan failed: %s", exc)
+            return None
+
+        # Async: D2H the gate without waiting; resolve in check_deferred.
+        try:
+            all_finite_host = all_dev.detach().to("cpu", non_blocking=True)
+        except Exception:
+            all_finite_host = all_dev.detach().cpu()
+        return _PendingDraftGate(
+            all_finite_host=all_finite_host,
+            req_ids=ids,
+            skip_req_ids=skip,
+            mode="cache",
+            row_ok=row_ok,
+            nan_r=nan_r,
+            pos_r=pos_r,
+            neg_r=neg_r,
+            cache_rows=slots,
+        )
 
     def check_deferred(self, *, skip_req_ids: set[str] | None = None) -> list[Incident]:
         """Finish async gates (if any), then drain host-side incidents."""
@@ -273,7 +460,10 @@ class DraftLogitsFiniteDetector(ConfigBackedDetector):
             if all_finite:
                 continue
             skip = set(pending.skip_req_ids) | skip_req_ids
-            alerts = self._build_alerts(pending, skip)
+            if pending.mode == "cache":
+                alerts = self._build_alerts_cache(pending, skip)
+            else:
+                alerts = self._build_alerts_flat(pending, skip)
             if alerts:
                 self._enqueue_deferred(alerts)
 
@@ -285,8 +475,8 @@ class DraftLogitsFiniteDetector(ConfigBackedDetector):
                 "[runtime_guard: draft_logits_finite] alert queue overflow; dropped oldest batch",
             )
 
-    def _build_alerts(self, pending: _PendingDraftGate, skip: set[str]) -> list[Incident]:
-        """Attribute bad draft rows to requests via the cumulative boundaries."""
+    def _build_alerts_flat(self, pending: _PendingDraftGate, skip: set[str]) -> list[Incident]:
+        """Attribute bad flat rows to requests via the cumulative boundaries."""
         # One D2H: nonzero search and the row list both run on the host copy.
         try:
             row_finite_cpu = pending.row_finite.cpu()
@@ -303,7 +493,7 @@ class DraftLogitsFiniteDetector(ConfigBackedDetector):
             if row >= len(row_finite) or row_finite[row]:
                 continue  # gate race: row went finite, or out of range
             req_idx = None
-            for i, end in enumerate(pending.cu_draft):
+            for i, end in enumerate(pending.cu_draft or []):
                 if row < end:
                     req_idx = i
                     break
@@ -316,6 +506,7 @@ class DraftLogitsFiniteDetector(ConfigBackedDetector):
                 continue
             seen_req.add(req_id)
             kind = _finite_kind_from_row(pending.draft_logits, row)
+            owner_rows = [r for r in bad_rows if self._row_owner(r, pending.cu_draft or []) == req_idx]
             alerts.append(
                 Incident(
                     incident_type=self.incident_type,
@@ -325,7 +516,7 @@ class DraftLogitsFiniteDetector(ConfigBackedDetector):
                     ill_type=ILL_TYPE_NAN,
                     detail={
                         "stage": "draft_verify",
-                        "bad_rows": [r for r in bad_rows if self._row_owner(r, pending.cu_draft) == req_idx],
+                        "bad_rows": owner_rows,
                         "violation": "non_finite_draft_logits",
                         "finite_kind": kind,
                     },
@@ -337,6 +528,48 @@ class DraftLogitsFiniteDetector(ConfigBackedDetector):
                 "draft rows to any request; skipping those rows. rows=%s num_unresolved=%d",
                 unresolved[:16],
                 len(unresolved),
+            )
+        return alerts
+
+    def _build_alerts_cache(self, pending: _PendingDraftGate, skip: set[str]) -> list[Incident]:
+        """Build per-request incidents from launch-time snapshot flags."""
+        # One blocking D2H of the small per-request flag vectors; these are
+        # our own launch-time reductions, immune to cache-buffer reuse.
+        try:
+            row_ok = pending.row_ok.cpu().tolist()
+            nan_r = pending.nan_r.cpu().tolist()
+            pos_r = pending.pos_r.cpu().tolist()
+            neg_r = pending.neg_r.cpu().tolist()
+        except Exception as exc:
+            logger.warning("[runtime_guard: draft_logits_finite] flag resolve failed: %s", exc)
+            return []
+
+        alerts: list[Incident] = []
+        seen_req: set[str] = set()
+        for i, req_id in enumerate(pending.req_ids):
+            if i >= len(row_ok):
+                break
+            if req_id in seen_req or req_id in skip:
+                continue
+            if row_ok[i]:
+                continue
+            seen_req.add(req_id)
+            kind = _kind_from_flags(nan_r, pos_r, neg_r, i)
+            cache_rows = pending.cache_rows or []
+            alerts.append(
+                Incident(
+                    incident_type=self.incident_type,
+                    req_id=req_id,
+                    req_idx=i,
+                    is_ill=True,
+                    ill_type=ILL_TYPE_NAN,
+                    detail={
+                        "stage": "draft_verify",
+                        "cache_row": cache_rows[i] if i < len(cache_rows) else None,
+                        "violation": "non_finite_draft_logits",
+                        "finite_kind": kind,
+                    },
+                )
             )
         return alerts
 

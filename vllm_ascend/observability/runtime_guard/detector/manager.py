@@ -296,6 +296,7 @@ class DetectorManager:
         draft_logits: Any,
         req_ids: list[str],
         cu_num_draft_tokens: Any,
+        draft_row_slots: Any = None,
     ) -> None:
         """Launch the draft-row finite gate at verify entry (spec decode).
 
@@ -311,5 +312,6 @@ class DetectorManager:
             draft_logits=draft_logits,
             req_ids=req_ids,
             cu_num_draft_tokens=cu_num_draft_tokens,
+            draft_row_slots=draft_row_slots,
             skip_req_ids=skip,
         )
