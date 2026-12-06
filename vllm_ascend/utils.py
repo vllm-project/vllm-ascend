@@ -1486,7 +1486,8 @@ def should_skip_allreduce_across_dp_group(vllm_config: VllmConfig, is_draft_mode
     Skipping is applicable for all dense models and for moe models only on ranks
     that act as KV consumers. We skip the DP all-reduce when either:
     - Both the prefill and decode communication methods are MC2 (or FUSED_MC2), or
-    - Decode requires MC2 and ascend_config.scheduler_config.recompute_scheduler_enable is True.
+    - Decode requires MC2 and the scheduler guarantees no local prefill,
+      including after a KV load failure.
 
     Skipping means each rank may have a different number of tokens, so MC2 needs
     a non-zero global_bs and must NOT receive mc2_mask. CANN MegaMoe requires
@@ -1526,7 +1527,7 @@ def should_skip_allreduce_across_dp_group(vllm_config: VllmConfig, is_draft_mode
     if not is_kv_consumer:
         return False
 
-    from vllm_ascend.ascend_forward_context import select_moe_comm_method, use_cann_megamoe
+    from vllm_ascend.ascend_forward_context import _is_decode_only_node, select_moe_comm_method, use_cann_megamoe
     from vllm_ascend.ops.fused_moe.moe_comm_method import MoECommType
 
     if use_cann_megamoe(vllm_config):
@@ -1545,7 +1546,7 @@ def should_skip_allreduce_across_dp_group(vllm_config: VllmConfig, is_draft_mode
     prefill_must_use_mc2 = needs_mc2(scheduler_config.max_num_batched_tokens)
     uniform_cudagraph_mode = not vllm_config.compilation_config.cudagraph_mode.separate_routine()
     chunked_prefill_can_skip = prefill_must_use_mc2 and uniform_cudagraph_mode
-    return decode_can_skip and (chunked_prefill_can_skip or ascend_config.scheduler_config.recompute_scheduler_enable)
+    return decode_can_skip and (chunked_prefill_can_skip or _is_decode_only_node(vllm_config))
 
 
 def has_layer_idx(model_instance: torch.nn.Module) -> bool:

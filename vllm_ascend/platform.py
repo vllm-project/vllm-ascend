@@ -1572,9 +1572,29 @@ def _validate_kv_load_failure_policy(vllm_config: VllmConfig) -> None:
     kv_transfer_config = vllm_config.kv_transfer_config
     if kv_transfer_config is None:
         return
-    if getattr(kv_transfer_config, "kv_load_failure_policy", "fail") == "recompute":
-        if getattr(vllm_config.model_config, "is_hybrid", False):
-            raise AssertionError("Hybrid models do not support recompute mode kv load failure policy now.")
+    if getattr(kv_transfer_config, "kv_load_failure_policy", "fail") != "recompute" or not getattr(
+        vllm_config.model_config, "is_hybrid", False
+    ):
+        return
+    if kv_transfer_config.kv_connector == "MultiConnector":
+        connectors = kv_transfer_config.kv_connector_extra_config.get("connectors", [])
+    else:
+        connectors = [
+            {
+                "kv_connector": kv_transfer_config.kv_connector,
+                "kv_connector_extra_config": kv_transfer_config.kv_connector_extra_config,
+            }
+        ]
+    for connector in connectors:
+        extra_config = connector.get("kv_connector_extra_config", {})
+        if (
+            connector.get("kv_connector") != "AscendStoreConnector"
+            or extra_config.get("use_layerwise", False)
+            or extra_config.get("load_async", False)
+        ):
+            raise AssertionError(
+                "Hybrid KV load recompute requires AscendStoreConnector with use_layerwise=false and load_async=false."
+            )
 
 
 def _validate_mooncake_connector_v1_role(vllm_config: VllmConfig) -> None:

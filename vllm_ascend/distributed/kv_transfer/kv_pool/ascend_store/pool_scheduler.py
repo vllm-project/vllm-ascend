@@ -289,7 +289,7 @@ class BaseKVPoolScheduler(ABC):
         # A waiting request can be looked up again before it is admitted.
         # Never retain a load plan from an earlier hit across a miss/early return.
         self.load_specs.pop(request.request_id, None)
-        if not self.enable_lookup:
+        if not self.enable_lookup or request.skip_reading_external_kv:
             return 0, False
 
         # Core passes the candidate load start and owns local-tail arbitration:
@@ -914,8 +914,8 @@ class KVPoolScheduler(BaseKVPoolScheduler):
         )
 
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
-        if connector_output.failed_recving and has_hisparse_cache_layout(self.kv_cache_config):
-            for request_id in self._async_loading_req_ids & connector_output.failed_recving:
+        if connector_output.failed_recving:
+            for request_id in connector_output.failed_recving:
                 request_and_blocks = self._unfinished_requests.get(request_id)
                 if request_and_blocks is not None and not request_and_blocks[0].is_finished():
                     self._failed_external_load_req_ids.add(request_id)
