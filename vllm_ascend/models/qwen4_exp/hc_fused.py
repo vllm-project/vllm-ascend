@@ -16,6 +16,7 @@ from vllm.model_executor.utils import refill_derived, set_weight_attrs
 from vllm.models.qwen4_exp.amd.hyperconnection import GatedResidual
 
 from vllm_ascend.ops.triton.qwen4_exp.hc import combine_final
+from vllm_ascend.utils import vllm_version_is
 
 
 def _adapt_hc_output_padding(projection: MergedColumnParallelLinear, padding_size: int) -> None:
@@ -52,10 +53,8 @@ class AscendTextGatedResidual(GatedResidual):
         # skips redundant buffer backups while refill_derived preserves its
         # ACLGraph address across weight reloads.
         self._textgr_gamma = None
-        if self.use_combine and self.pad_size:
-            projection = self.input_mix_weight_down_block_inject
-            if len(projection.shard_ids) == 3:
-                _adapt_hc_output_padding(projection, self.pad_size)
+        if self.use_combine and self.pad_size and vllm_version_is("0.34.0"):
+            _adapt_hc_output_padding(self.input_mix_weight_down_block_inject, self.pad_size)
         # Must be set before Linear post-load processing; the vendor ABI
         # consumes ND weights, not linear-layer NZ storage.
         if self._textgr_enabled:
