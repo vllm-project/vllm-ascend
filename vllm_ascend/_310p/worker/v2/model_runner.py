@@ -68,6 +68,7 @@ from vllm_ascend.utils import (
     vllm_version_is,
 )
 from vllm_ascend.worker.v2.attn_utils import build_attn_state
+from vllm_ascend.worker.v2.input_batch import mamba_prefill_checkpoint_fields
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
 _ATTENTION_BLOCK_SIZE_LIMIT = 128 * 128
@@ -448,6 +449,7 @@ class NPUModelRunner310V2(NPUModelRunner):
         input_batch_kwargs["has_prefill"] = batch_has_prefill
         input_batch_kwargs["decode_graph_eligible"] = decode_graph_eligible
         input_batch_kwargs["prefill_runs_as_decode_np"] = prefill_runs_as_decode_np
+        input_batch_kwargs.update(mamba_prefill_checkpoint_fields(scheduler_output, req_ids))
         input_batch = Ascend310PInputBatch(**input_batch_kwargs)
         # MRoPE positions are built in ``model_state.prepare_inputs``; the 1D
         # arange buffer above is only for slot-mapping / non-MRoPE paths.
