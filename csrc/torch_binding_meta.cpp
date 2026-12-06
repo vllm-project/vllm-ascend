@@ -199,7 +199,8 @@ std::tuple<at::Tensor, at::Tensor> grouped_matmul_swiglu_quant_v2_meta(
     bool transpose_weight,
     int64_t group_list_type,
     at::IntArrayRef tuning_config,
-    double swiglu_limit)
+    double swiglu_limit,
+    bool use_official)
 {
 
     auto m = x.sym_size(0);

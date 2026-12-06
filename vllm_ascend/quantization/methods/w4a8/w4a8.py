@@ -15,6 +15,8 @@
 # limitations under the License.
 #
 
+from functools import lru_cache
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -24,6 +26,7 @@ from vllm.config import get_current_vllm_config
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
+from vllm_ascend import envs
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_mc2_group
@@ -48,6 +51,36 @@ _INT4_VALUES_PER_BYTE = 2
 _INT4_VALUES_PER_INT32 = 8
 _INT4_NZ_OUTPUT_ALIGNMENT = 64
 _INT4_NZ_INPUT_ALIGNMENT = 16
+
+
+@lru_cache(maxsize=1)
+def _supports_official_gmm_swiglu_quant_v2(ascend_home: str | None) -> bool:
+    if not ascend_home:
+        return False
+    manifest_dir = Path(ascend_home) / "aarch64-linux"
+    expected_manifests = (
+        ("ascend_toolkit_install.info", {"package_name": "Ascend-cann-toolkit", "version": "9.3.0.P257"}),
+        (
+            "ascend_ops_install.info",
+            {"package_name": "Ascend-cann-A3-ops", "version": "9.3.0", "innerversion": "V100R001C13B076"},
+        ),
+    )
+    for filename, expected in expected_manifests:
+        try:
+            lines = (manifest_dir / filename).read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeError):
+            return False
+        values = dict(line.split("=", 1) for line in lines if "=" in line)
+        if any(values.get(key) != value for key, value in expected.items()):
+            return False
+    return True
+
+
+@lru_cache(maxsize=1)
+def _has_official_gmm_schema(operator: Any) -> bool:
+    # New Python code can still be loaded with an older native extension.
+    schema = getattr(getattr(operator, "default", None), "_schema", None)
+    return schema is not None and any(argument.name == "use_official" for argument in schema.arguments)
 
 
 @register_scheme("W4A8_DYNAMIC", "moe")
@@ -540,7 +573,17 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
             dispose_tensor(mlp_compute_input.hidden_states)
             return hidden_states, out_scale
 
-        hidden_states, swiglu_out_scale = torch.ops._C_ascend.grouped_matmul_swiglu_quant_v2(
+        grouped_matmul = torch.ops._C_ascend.grouped_matmul_swiglu_quant_v2
+        official_options = {}
+        if (
+            mlp_compute_input.activation == MoEActivation.SILU
+            and mlp_compute_input.swiglu_limit == 0.0
+            and get_current_hardware_profile().supports(HardwareCapability.W4A8_OFFICIAL_GMM_SWIGLU_QUANT_V2)
+            and _supports_official_gmm_swiglu_quant_v2(envs.ASCEND_HOME_PATH)
+            and _has_official_gmm_schema(grouped_matmul)
+        ):
+            official_options["use_official"] = True
+        hidden_states, swiglu_out_scale = grouped_matmul(
             x=hidden_states,
             weight=w1,
             weight_scale=w1_scale,
@@ -550,6 +593,7 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
             dequant_mode=0,
             group_list_type=group_list_type,
             swiglu_limit=mlp_compute_input.swiglu_limit,
+            **official_options,
         )
         dispose_tensor(mlp_compute_input.hidden_states)
         return hidden_states, swiglu_out_scale
