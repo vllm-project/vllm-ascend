@@ -89,6 +89,38 @@ def test_compressed_cache_replay_and_masked_slots():
 
 
 @torch.inference_mode()
+def test_qsa_row_store_replay_with_wide_source_offset():
+    width = 128
+    row_stride = 2**30 + width
+    backing = torch.empty(2 * row_stride + width, dtype=torch.bfloat16, device="npu")
+    rows = backing.as_strided((3, width), (row_stride, 1))
+    for row, value in enumerate((3, 5, 7)):
+        backing.narrow(0, row * row_stride, width).fill_(value)
+
+    cache = torch.full((1, 4, 1, width), -7, dtype=rows.dtype, device="npu")
+    capacity = cache.shape[1]
+    slots = torch.tensor([-1, capacity, 2], dtype=torch.int64, device="npu")
+    qsa_store_cache_rows(cache, slots, rows)
+    torch.npu.synchronize()
+
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        qsa_store_cache_rows(cache, slots, rows)
+
+    # Row 2 has an offset above 2**31. Update the same buffers before each
+    # replay, alternating negative and positive out-of-range padding slots.
+    for slot_values, expected_values in (
+        ((-1, capacity, 2), (-7, -7, 7, -7)),
+        ((capacity, 1, 3), (-7, 5, -7, 7)),
+    ):
+        slots.copy_(torch.tensor(slot_values, dtype=slots.dtype, device=slots.device))
+        cache.fill_(-7)
+        graph.replay()
+        expected = torch.tensor(expected_values, dtype=rows.dtype).view(4, 1).expand(4, width)
+        torch.testing.assert_close(cache[0, :, 0].cpu(), expected, rtol=0, atol=0)
+
+
+@torch.inference_mode()
 def test_compressed_cache_empty_rows_and_invalid_contract():
     args, weight, rotary, cache = _inputs(True, 1)
     empty = list(args)

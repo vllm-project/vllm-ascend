@@ -1,0 +1,4 @@
+pr: 24810
+entries:
+  - category: bugfix
+    text: Fixed invalid memory accesses and incorrect cache writes in Qwen4Exp QSA when a strided tensor view uses large row offsets on Ascend.
