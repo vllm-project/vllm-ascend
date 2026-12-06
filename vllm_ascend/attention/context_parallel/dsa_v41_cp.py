@@ -7,10 +7,12 @@ from contextlib import contextmanager
 from dataclasses import dataclass, fields
 from typing import Any, ClassVar
 
+import numpy as np
 import torch
 from vllm.distributed import get_pcp_group
 from vllm.forward_context import get_forward_context
-from vllm.v1.worker.gpu.pcp_manager import PCPManager
+from vllm.utils.torch_utils import async_tensor_h2d
+from vllm.v1.worker.gpu.pcp_manager import PCPManager, RankSegment
 
 from vllm_ascend.attention import dsa_v41 as v41
 from vllm_ascend.attention.context_parallel.dsa_cp import (
@@ -35,6 +37,7 @@ from vllm_ascend.core.kv_cache_interface import get_kv_cache_compression_ratio
 from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa, get_full_cos_and_sin_dsa_for_layer
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, wait_for_device_metadata
+from vllm_ascend.worker.v2.pcp_manager import get_pcp_local_request_capacity, get_pcp_replay_window
 
 
 def get_v41_cp_classes():
@@ -130,6 +133,7 @@ class V41PCPC2Metadata:
     ring_request_indices: torch.Tensor
     # Request-relative offsets; the writer resolves slots from device positions.
     ring_token_offsets: torch.Tensor
+    group_tasks: torch.Tensor | None = None
 
 
 def build_v41_pcp_c2_metadata(
@@ -144,17 +148,22 @@ def build_v41_pcp_c2_metadata(
     num_ring_rows,
     buffers,
     buffer_capacity,
+    rank_segments: list[list[RankSegment]] | None = None,
+    compact_pooling: bool = False,
 ):
-    """Use upstream segment ownership; send chunk ends and each request's ring tail."""
+    """Send chunk ends and each request's ring tail using the batch's segment ownership."""
     query_lens = batch.num_scheduled_tokens[: batch.num_reqs]
     query_start_rows = batch.query_start_loc_np[: batch.num_reqs + 1]
-    is_prefilling = apply_prefill_as_decode_mask(
-        batch.is_prefilling_np, getattr(batch, "prefill_runs_as_decode_np", None)
-    )[: batch.num_reqs]
-    manager = PCPManager.__new__(PCPManager)
-    manager.pcp_world_size, manager.dcp_world_size = world, 1
-    manager.shard_decode_requests = decode_sharded
-    rank_segments = [manager._get_rank_segments(r, query_lens, is_prefilling, query_start_rows) for r in range(world)]
+    if rank_segments is None:
+        is_prefilling = apply_prefill_as_decode_mask(
+            batch.is_prefilling_np, getattr(batch, "prefill_runs_as_decode_np", None)
+        )[: batch.num_reqs]
+        manager = PCPManager.__new__(PCPManager)
+        manager.pcp_world_size, manager.dcp_world_size = world, 1
+        manager.shard_decode_requests = decode_sharded
+        rank_segments = [
+            manager._get_rank_segments(r, query_lens, is_prefilling, query_start_rows) for r in range(world)
+        ]
     rank_send_rows = []
     for peer_segments in rank_segments:
         global_to_local_rows = {}
@@ -183,7 +192,7 @@ def build_v41_pcp_c2_metadata(
         # kernel uses the exact device start to decide whether it needs this row.
         prev_token_row_indices.append(
             global_to_gathered_rows[chunk_start_row - 1]
-            if query_start_rows[req_idx] < chunk_start_row < batch.num_tokens
+            if segment.num_tokens > 0 and query_start_rows[req_idx] < chunk_start_row < batch.num_tokens
             else -1
         )
     ring_source_row_indices, ring_request_indices, ring_token_offsets = [], [], []
@@ -211,6 +220,15 @@ def build_v41_pcp_c2_metadata(
 
     # Pad on the host and copy directly into the final graph-stable buffers.
     ring_rows = num_ring_rows or len(ring_source_row_indices)
+    group_tasks = None
+    if compact_pooling:
+        group_counts = [(segment.num_tokens + 1) // 2 for segment in rank_segments[rank]]
+        if len(set(group_counts)) > 1:
+            # Device positions still decide whether each possible pair is ready.
+            tasks = np.concatenate(
+                [(np.arange(count, dtype=np.int64) << 32) | segment for segment, count in enumerate(group_counts)]
+            )
+            group_tasks = async_tensor_h2d(tasks, device=device)
     return V41PCPC2Metadata(
         send_token_indices=to_device_tensor("send_token_indices", send_token_indices, num_send_rows, 0, torch.int64),
         send_valid_mask=to_device_tensor(
@@ -224,6 +242,7 @@ def build_v41_pcp_c2_metadata(
         ),
         ring_request_indices=to_device_tensor("ring_request_indices", ring_request_indices, ring_rows, -1, torch.int64),
         ring_token_offsets=to_device_tensor("ring_token_offsets", ring_token_offsets, ring_rows, 0, torch.int64),
+        group_tasks=group_tasks,
     )
 
 
@@ -258,8 +277,6 @@ class AscendDSAV41PCPMetadata(AscendDSAV41Metadata):
 class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
     """Build PCP-local queries and scheduler-global cache-write controls."""
 
-    _request_capacity_factor: ClassVar[int] = 2
-
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         if vllm_config.parallel_config.decode_context_parallel_size != 1:
             raise NotImplementedError("V4.1 PCP currently requires DCP=1 for replicated caches.")
@@ -271,11 +288,12 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
         self._max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         self._hidden_restore_idx_buffer = torch.empty(self._max_tokens, dtype=torch.int64, device=device)
 
-        # DualChunkSwap doubles prefill rows; decode graphs also pad requests.
+        # Prefill may split requests into segments; decode graphs also pad requests.
         max_reqs = vllm_config.scheduler_config.max_num_seqs
         capture_sizes = vllm_config.compilation_config.cudagraph_capture_sizes or ()
         graph_reqs = max(capture_sizes, default=0)
-        self._resize_request_buffers(self, max(self._request_capacity_factor * max_reqs, graph_reqs) + 1)
+        local_reqs = get_pcp_local_request_capacity(max_reqs, self._max_tokens, get_pcp_replay_window(vllm_config))
+        self._resize_request_buffers(self, max(local_reqs, graph_reqs) + 1)
         self._resize_request_buffers(self._global_builder, max(max_reqs, graph_reqs) + 1)
 
         self._pcp_context_owner = self
@@ -437,6 +455,8 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
         cache_group_idx: int,
         has_prefill: bool,
     ) -> AscendCommonAttentionMetadata:
+        if getattr(pcp_context, "replay_slot_mapping_is_local", False):
+            return common_attn_metadata
         num_local_padded_tokens = common_attn_metadata.num_input_tokens
         # Sharded decode owns different requests per rank, so it uses the same
         # rank-local slot slice as prefill. Replicated decode writes every rank.
@@ -592,6 +612,7 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
         c2_metadata = shared.get("c2_metadata")
         if c2_metadata is None:
             batch = pcp_context.global_batch
+            rank_segments = getattr(pcp_context, "rank_segments", None)
             c2_metadata = build_v41_pcp_c2_metadata(
                 batch,
                 self._pcp_world_size,
@@ -603,6 +624,10 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
                 num_ring_rows=global_common.num_input_tokens if full_graph_mode else 0,
                 buffers=self._pcp_context_owner._c2_metadata_buffers if full_graph_mode else None,
                 buffer_capacity=max(self._max_tokens, self._seq_lens.numel()),
+                rank_segments=rank_segments,
+                compact_pooling=rank_segments is not None
+                and not pcp_context.replay_slot_mapping_is_local
+                and not full_graph_mode,
             )
             shared["c2_metadata"] = c2_metadata
         return AscendDSAV41PCPMetadata.from_local_metadata(
@@ -661,8 +686,11 @@ class AscendDSAV41PCPImpl(_ReplicatedCacheImpl):
 
     @staticmethod
     def _gather_cache_rows(rows, metadata):
-        padded = rows.new_zeros((metadata.local_num_tokens_after_padding, *rows.shape[1:]))
-        padded[: rows.shape[0]].copy_(rows)
+        if rows.shape[0] == metadata.local_num_tokens_after_padding:
+            padded = rows.contiguous()
+        else:
+            padded = rows.new_zeros((metadata.local_num_tokens_after_padding, *rows.shape[1:]))
+            padded[: rows.shape[0]].copy_(rows)
         gathered = get_pcp_group().all_gather(padded, dim=0)
         return torch.index_select(gathered, 0, metadata.hidden_restore_idx)
 
@@ -695,6 +723,7 @@ class AscendDSAV41PCPImpl(_ReplicatedCacheImpl):
                 local_state_metadata,
                 prev_rows=gathered_kv_scores,
                 prev_row_indices=c2_metadata.prev_token_row_indices,
+                group_tasks=c2_metadata.group_tasks,
             )
         else:
             latent = hidden_states.new_empty((0, compressor.width), dtype=torch.bfloat16)

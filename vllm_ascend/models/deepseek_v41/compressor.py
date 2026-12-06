@@ -56,7 +56,7 @@ class DeepseekV41Compressor(nn.Module):
 
         self._ring_num_cores = _cube_core_num()
 
-    def pool_projected(self, kv, scores, metadata, *, prev_rows, prev_row_indices):
+    def pool_projected(self, kv, scores, metadata, *, prev_rows, prev_row_indices, group_tasks=None):
         from vllm_ascend.ops.triton.compressor.compressor_triton import compressor_from_projected
 
         ring_state = cast(torch.Tensor, self.state_cache.kv_cache)
@@ -72,6 +72,7 @@ class DeepseekV41Compressor(nn.Module):
             num_cores=self._ring_num_cores,
             prev_rows=prev_rows,
             prev_row_indices=prev_row_indices,
+            group_tasks=group_tasks,
         )
         return self.norm(pooled)
 

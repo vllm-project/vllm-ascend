@@ -33,7 +33,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
-from vllm.v1.worker.gpu.pcp_manager import PCPManager
+from vllm.v1.worker.gpu.pcp_manager import PCPManager, RankSegment
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.attention.utils import apply_prefill_as_decode_mask, has_requests_to_run_as_prefill
@@ -44,6 +44,32 @@ from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffe
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
+
+
+def get_pcp_replay_window(config: VllmConfig, window: int | None = None) -> int:
+    """Return the window for V4.1's eager PCP replay layout."""
+    parallel = config.parallel_config
+    pcp_size = getattr(parallel, "prefill_context_parallel_size", 1)
+    if (
+        pcp_size <= 1
+        or not getattr(getattr(config, "cache_config", None), "swa_bounded_replay", False)
+        or parallel.decode_context_parallel_size != 1
+        or parallel.pipeline_parallel_size != 1
+        or parallel.data_parallel_size != 1
+        or not parallel.enable_expert_parallel
+        or parallel.use_ubatching
+        or config.compilation_config.cudagraph_mode not in (CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY)
+    ):
+        return 0
+    if window is None:
+        window = config.model_config.hf_text_config.sliding_window
+    return window if window >= pcp_size else 0
+
+
+def get_pcp_local_request_capacity(max_num_reqs: int, max_num_tokens: int, replay_window: int) -> int:
+    # Only prefills longer than the replay window can add a third segment.
+    extra = min(max_num_reqs, max_num_tokens // (replay_window + 1)) if replay_window else 0
+    return 2 * max_num_reqs + extra
 
 
 @dataclass(frozen=True)
@@ -67,6 +93,9 @@ class AscendPCPAttentionContext:
     local_num_tokens: int | None = None
     # Local request order, including dual-chunk duplicates and graph padding.
     local_request_state_indices: torch.Tensor | None = None
+    # Ownership and row order determined by the runner, shared with V4.1 builders.
+    rank_segments: list[list[RankSegment]] | None = None
+    replay_slot_mapping_is_local: bool = False
 
     # Shared across steps, with storage isolated from the local Group mapping.
     _kernel_block_table_groups: dict[int, tuple[AttentionGroup, torch.Tensor | None]] = field(
@@ -143,6 +172,10 @@ class AscendPCPManager(PCPManager):
     # publishes this before graph dispatch; partition_batch later receives the
     # same mask on AscendInputBatch and keeps the original request phase intact.
     _dispatch_prefill_runs_as_decode_np: np.ndarray | None = None
+    _replay_window = 0
+    _replay_keeps_rows: np.ndarray | None = None
+    _balance_replay: np.ndarray | None = None
+    _rank_segments: list[list[RankSegment]] | None = None
 
     def __init__(
         self,
@@ -188,16 +221,7 @@ class AscendPCPManager(PCPManager):
         # graph capture. Preserve that ownership while providing the extra CPU
         # and NumPy sequence-length views required by AscendInputBatch.
         if max_num_reqs is not None and max_num_tokens is not None:
-            self._input_buffers = AscendInputBuffers(
-                max_num_reqs=2 * max_num_reqs,
-                max_num_tokens=max_num_tokens,
-                device=device,
-            )
-            # The upstream PCP manager copies exactly max_num_reqs + 1
-            # offsets into the whole query_start_loc tensor. AscendInputBuffers
-            # normally reserves one additional FIA padding slot, but PCP never
-            # uses that slot; expose the exact upstream-sized view here.
-            self._input_buffers.query_start_loc = self._input_buffers.query_start_loc[:-1]
+            self._input_buffers = self._make_input_buffers(2 * max_num_reqs, max_num_tokens)
             # Global draft input rows overwritten while the rank-local draft
             # prefill inputs are staged; restore_draft_prefill copies them back.
             # Each active stash slice is copied in full before it is read.
@@ -208,6 +232,22 @@ class AscendPCPManager(PCPManager):
             # the scheduled tokens that upstream assigns to rank segments.
             # _pad_hidden_restore_idx writes both scheduled and padding rows.
             self._hidden_restore_idx_buffer = torch.empty(max_num_tokens, dtype=torch.int64, device=device)
+
+    def _make_input_buffers(self, max_num_local_reqs: int, max_num_tokens: int) -> AscendInputBuffers:
+        buffers = AscendInputBuffers(max_num_local_reqs, max_num_tokens, self.device)
+        # Upstream copies into the whole offsets buffer. Exclude FIA's extra slot.
+        buffers.query_start_loc = buffers.query_start_loc[:-1]
+        return buffers
+
+    def enable_replay_layout(self, window: int, keeps_rows: np.ndarray) -> None:
+        """Reserve the local segment capacity before attaching KV block tables."""
+        assert self._max_num_tokens is not None
+        capacity = get_pcp_local_request_capacity(keeps_rows.size, self._max_num_tokens, window)
+        if capacity != self._max_num_local_reqs:
+            self._max_num_local_reqs = capacity
+            self._input_buffers = self._make_input_buffers(capacity, self._max_num_tokens)
+        self._replay_window = window
+        self._replay_keeps_rows = keeps_rows
 
     def set_runner_state(
         self,
@@ -274,6 +314,68 @@ class AscendPCPManager(PCPManager):
         use the reordered mask, just like the subsequent batch partition.
         """
         self._dispatch_prefill_runs_as_decode_np = getattr(batch_state, "prefill_runs_as_decode_np", None)
+        if self._replay_keeps_rows is not None:
+            if batch_state is None:
+                self._balance_replay = None
+            else:
+                is_prefilling = apply_prefill_as_decode_mask(
+                    batch_state.is_prefilling_np, self._dispatch_prefill_runs_as_decode_np
+                )
+                self._balance_replay = self._replay_split_mask(
+                    batch_state.num_scheduled_tokens, is_prefilling, batch_state.idx_mapping_np
+                )
+
+    def _replay_split_mask(
+        self, query_lens: np.ndarray, is_prefilling: np.ndarray, request_indices: np.ndarray
+    ) -> np.ndarray | None:
+        assert self._replay_keeps_rows is not None
+        balance = is_prefilling & (query_lens > self._replay_window) & ~self._replay_keeps_rows[request_indices]
+        return balance if balance.any() else None
+
+    def _iter_replay_chunks(self, rank: int, query_len: int) -> Iterator[tuple[int, int]]:
+        world = self.pcp_world_size
+        prefix_len = query_len - self._replay_window
+        prefix_width, prefix_extra = divmod(prefix_len, world)
+        prefix_rows = prefix_width + int(rank < prefix_extra)
+        # Place the first halves in rank order and the second halves in reverse.
+        preceding_prefix_rows = rank * prefix_width + min(rank, prefix_extra)
+        front_width, odd = divmod(prefix_width, 2)
+        front_start = rank * front_width + min(rank, prefix_extra) * odd
+        front_rows = prefix_rows // 2
+        front_end = front_start + front_rows
+        back_end = prefix_len - preceding_prefix_rows + front_start
+        back_start = back_end - (prefix_rows - front_rows)
+
+        tail_width, tail_extra = divmod(self._replay_window, world)
+        # Put tail remainders on the highest ranks and prefix remainders on
+        # the lowest to keep total widths within one row of each other.
+        first_extra_rank = world - tail_extra
+        tail_start = prefix_len + rank * tail_width + max(rank - first_extra_rank, 0)
+        tail_end = tail_start + tail_width + int(rank >= first_extra_rank)
+        if front_end == back_start:
+            back_start = front_start
+        elif front_rows:
+            yield front_start, front_rows
+        if back_end == tail_start:
+            tail_start = back_start
+        elif back_end > back_start:
+            yield back_start, back_end - back_start
+        yield tail_start, tail_end - tail_start
+
+    def _iter_pcp_only_rank_chunks(
+        self, rank: int, num_scheduled_tokens: np.ndarray, is_prefilling: np.ndarray, balance: np.ndarray
+    ) -> Iterator[tuple[int, int, int]]:
+        chunks = super()._iter_rank_chunks(rank, num_scheduled_tokens, is_prefilling)
+        last_balanced_req = -1
+        for req, start, length in chunks:
+            if not balance[req]:
+                yield req, start, length
+            elif req != last_balanced_req:
+                # A replay candidate has more than world_size rows, so the
+                # upstream front chunk exists on every rank.
+                last_balanced_req = req
+                for offset, count in self._iter_replay_chunks(rank, int(num_scheduled_tokens[req])):
+                    yield req, offset, count
 
     # TODO: Move PCP+DCP short-prefill replication and tail balancing into upstream
     # vLLM's PCPManager. Remove both overrides once all supported versions include it.
@@ -292,7 +394,11 @@ class AscendPCPManager(PCPManager):
         self, rank: int, num_scheduled_tokens: np.ndarray, is_prefilling: np.ndarray
     ) -> Iterator[tuple[int, int, int]]:
         if self.dcp_world_size <= 1:
-            yield from super()._iter_rank_chunks(rank, num_scheduled_tokens, is_prefilling)
+            balance = self._balance_replay
+            if balance is None:
+                yield from super()._iter_rank_chunks(rank, num_scheduled_tokens, is_prefilling)
+            else:
+                yield from self._iter_pcp_only_rank_chunks(rank, num_scheduled_tokens, is_prefilling, balance)
             return
 
         pcp_size = self.pcp_world_size
@@ -324,6 +430,20 @@ class AscendPCPManager(PCPManager):
                 tail_offset = heads_end + tail_index * tail_width + min(tail_index, extra)
                 tail_len = tail_width + int(tail_index < extra)
             yield req_idx, tail_offset, tail_len
+
+    def _build_batch_layout(
+        self,
+        num_scheduled_tokens: np.ndarray,
+        num_computed_tokens: np.ndarray,
+        is_prefilling: np.ndarray,
+        query_start_loc_np: np.ndarray,
+        padded_num_tokens: int | None = None,
+    ) -> tuple[list[list[RankSegment]], list[int]]:
+        layout = super()._build_batch_layout(
+            num_scheduled_tokens, num_computed_tokens, is_prefilling, query_start_loc_np, padded_num_tokens
+        )
+        self._rank_segments = layout[0] if self._balance_replay is not None else None
+        return layout
 
     @property
     def max_num_local_reqs(self) -> int:
@@ -436,6 +556,12 @@ class AscendPCPManager(PCPManager):
                 input_batch,
                 is_prefilling_np=effective_is_prefilling,
                 has_prefill=bool(effective_is_prefilling.any()),
+            )
+        if self._replay_keeps_rows is not None:
+            self._balance_replay = self._replay_split_mask(
+                input_batch.num_scheduled_tokens,
+                effective_is_prefilling[: input_batch.num_reqs],
+                input_batch.idx_mapping_np[: input_batch.num_reqs],
             )
         local_batch = super().partition_batch(partition_input, batch_desc)
         assert isinstance(local_batch, AscendInputBatch)
@@ -878,4 +1004,5 @@ class AscendPCPManager(PCPManager):
             padded_gather_idx=self._padded_gather_idx,
             gathered_kv_write_mask=self._gathered_kv_write_mask,
             global_block_table_num_blocks=global_block_table_num_blocks,
+            rank_segments=self._rank_segments,
         )

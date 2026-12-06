@@ -36,6 +36,9 @@ from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.pcp_manager import PCPManager
 from vllm.v1.worker.utils import AttentionGroup
 
+from vllm_ascend.attention.context_parallel.dsa_v41_cp import build_v41_pcp_c2_metadata
+from vllm_ascend.models.deepseek_v41 import decoder_replay_state as replay_mod
+from vllm_ascend.models.deepseek_v41.decoder_replay_layers import AscendDecoderReplayLayers
 from vllm_ascend.models.deepseek_v41.engram import model_state as engram_state
 from vllm_ascend.models.glm5next.kda import Glm5NextGDNHostMetadataBuilder
 from vllm_ascend.platform import _setup_worker_and_scheduler
@@ -273,6 +276,77 @@ def test_factory_partition_decode_ownership(pcp_size, stack_dcp, kpool, query_le
         if not tokens:
             assert not local.seq_lens.any()
             assert not local.seq_lens_cpu_upper_bound.any()
+
+
+def test_pcp_replay_balances_only_the_trimmable_prefill():
+    world, window = 4, 128
+    device = torch.device("cpu")
+    config = _make_pcp_config(CUDAGraphMode.NONE)
+    config.parallel_config = ParallelConfig(prefill_context_parallel_size=world, enable_expert_parallel=True)
+    config.cache_config = SimpleNamespace(swa_bounded_replay=True)
+    batch = _make_policy_batch([1, 1024, 49, 257], [False, True, True, True])
+    global_rows = torch.arange(batch.num_tokens)
+    kept_global_rows = torch.cat((global_rows[:1], global_rows[897:]))
+    original_rows, replay_rows = [], []
+    for rank in range(world):
+        manager = _make_factory_pcp_manager(config, rank, batch_capacity=4096)
+        replay = replay_mod.DecoderReplayState(
+            config, AscendDecoderReplayLayers(window, lambda *args: args, []), device
+        )
+        replay.keeps_rows[batch.idx_mapping_np[3]] = True
+        manager.enable_replay_layout(replay.pcp_partition_window, replay.keeps_rows)
+        manager.set_dispatch_batch_req_state(batch)
+        assert manager.get_num_tokens_for_dispatch(batch.num_scheduled_tokens, batch.is_prefilling_np) == 336
+        local = _partition_batch(manager, batch)
+        manager._global_batch_slot_mappings = global_rows.unsqueeze(0)
+        manager._block_tables = SimpleNamespace(gather_block_tables=lambda *args: ())
+        context = manager.build_attention_context()
+        slots = manager._convert_to_gathered_slot_mappings(context.global_slot_mappings)
+        local_rows = context.local_token_indices
+        assert context.rank_segments is not None
+        assert local.num_tokens_after_padding == 336
+        tail_start = 897 + rank * 32
+        torch.testing.assert_close(
+            local_rows[(local_rows >= 897) & (local_rows < 1025)], torch.arange(tail_start, tail_start + 32)
+        )
+
+        inputs = replay_mod.DecoderReplayInputs(
+            local, (), slots, [], torch.zeros(local.num_reqs, dtype=torch.int32), context
+        )
+        plan = replay._build_replay_plan(inputs)
+        np.testing.assert_array_equal(plan.kept_lens[local.idx_mapping_np == batch.idx_mapping_np[1]].sum(), 32)
+        assert plan.num_tokens == 112
+        replay.num_tokens = plan.num_tokens
+        compact = replay._build_replay_pcp_context(inputs, np.array([1, 128, 49, 257]))
+        assert compact.replay_slot_mapping_is_local
+        assert compact.local_num_tokens == plan.num_tokens
+        torch.testing.assert_close(compact.global_slot_mappings[0], kept_global_rows)
+        retained_rows = local_rows[(local_rows == 0) | (local_rows >= 897)]
+        assert len(retained_rows) == plan.kept_lens.sum()
+        original_rows.append(torch.nn.functional.pad(local_rows, (0, 336 - len(local_rows)), value=-1))
+        replay_rows.append(torch.nn.functional.pad(retained_rows, (0, 112 - len(retained_rows)), value=-1))
+
+        c2 = build_v41_pcp_c2_metadata(
+            batch,
+            world,
+            rank,
+            device,
+            decode_sharded=True,
+            min_send_rows=0,
+            num_local_reqs=local.num_reqs,
+            num_ring_rows=0,
+            buffers=None,
+            buffer_capacity=0,
+            rank_segments=context.rank_segments,
+            compact_pooling=True,
+        )
+        counts = [(s.num_tokens + 1) // 2 for s in context.rank_segments[rank]]
+        assert c2.group_tasks.tolist() == [
+            (group << 32) | segment for segment, count in enumerate(counts) for group in range(count)
+        ]
+
+    torch.testing.assert_close(torch.cat(original_rows)[context.hidden_restore_idx], global_rows)
+    torch.testing.assert_close(torch.cat(replay_rows)[compact.hidden_restore_idx], kept_global_rows)
 
 
 @pytest.mark.parametrize(

@@ -594,6 +594,9 @@ class NPUModelRunner(GPUModelRunner):
         allocation_config = kv_cache_config
         if is_hisparse_ascendstore_enabled(self.vllm_config, kv_cache_config):
             allocation_config = aligned_hisparse_allocation_config(kv_cache_config)
+        replay_state = getattr(self.model_state, "decoder_replay_state", None)
+        if self.pcp_manager is not None and replay_state is not None and replay_state.pcp_partition_window:
+            self.pcp_manager.enable_replay_layout(replay_state.pcp_partition_window, replay_state.keeps_rows)
         with graph_manager_wrapper(self):
             self._initialize_kv_cache_upstream(allocation_config, kv_cache_allocation_context)
             # PCP owns the local-row capacity; FIA may append one padding

@@ -89,12 +89,18 @@ def _projected_reference(kv, scores, state, metadata, prev_rows, prev_indices):
 
 
 @pytest.mark.parametrize(
-    "width,predecessor,use_graph",
+    "width,predecessor,use_graph,compact",
     # Pair each predecessor with both widths and execution modes.
-    [(128, "ring", True), (512, "ring", False), (128, "gather", False), (512, "gather", True)],
+    [
+        (128, "ring", True, False),
+        (512, "ring", False, False),
+        (128, "gather", False, False),
+        (512, "gather", True, False),
+        pytest.param(512, "gather", False, True, id="compact-pcp-tasks"),
+    ],
 )
 @torch.inference_mode()
-def test_projected_chunks_and_replay(width, predecessor, use_graph):
+def test_projected_chunks_and_replay(width, predecessor, use_graph, compact):
     """Odd starts, long chunks, rejection-corrected starts, empty ranks and resume."""
     generator = torch.Generator().manual_seed(307)
     requests, capacity = 6, 96
@@ -114,6 +120,17 @@ def test_projected_chunks_and_replay(width, predecessor, use_graph):
     previous_indices = torch.tensor([-1, 1, -1, 3, 4, -1], dtype=torch.int64) if previous is not None else None
     device_previous = previous.npu() if previous is not None else None
     device_indices = previous_indices.npu() if previous_indices is not None else None
+    group_tasks = None
+    if compact:
+        group_tasks = torch.tensor(
+            [
+                (group << 32) | req
+                for req, length in enumerate(metadata[1].tolist())
+                for group in range((length + 1) // 2)
+            ],
+            dtype=torch.int64,
+            device="npu",
+        )
 
     def run():
         return compressor_from_projected(
@@ -126,6 +143,7 @@ def test_projected_chunks_and_replay(width, predecessor, use_graph):
             num_cores=8,
             prev_rows=device_previous,
             prev_row_indices=device_indices,
+            group_tasks=group_tasks,
         )
 
     graph = None
