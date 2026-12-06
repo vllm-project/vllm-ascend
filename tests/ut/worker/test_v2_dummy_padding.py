@@ -12,6 +12,7 @@ from vllm.v1.worker.gpu.input_batch import set_dummy_context
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 from vllm.v1.worker.utils import get_uniform_decode_token_count
 
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
@@ -116,6 +117,20 @@ def test_capture_without_dummy_scope_keeps_existing_layout(buffers):
         batch = AscendInputBatch.make_dummy(1, 16, buffers)
     assert batch.num_tokens == batch.num_tokens_after_padding == 16
     assert batch.num_scheduled_tokens.tolist() == [16]
+
+
+def test_dummy_batch_uses_upstream_active_rows_and_preserves_padding(buffers):
+    release_lane = vllm_version_is("0.34.0")
+    uniform_kwargs = {} if release_lane else {"uniform_token_count": 2}
+    with patch("vllm_ascend.worker.v2.input_batch.update_cos_sin"):
+        batch = AscendInputBatch.make_dummy(4, 7, buffers, **uniform_kwargs)
+
+    assert (batch.num_reqs, batch.num_tokens) == ((4, 7) if release_lane else (3, 6))
+    assert (batch.num_reqs_after_padding, batch.num_tokens_after_padding) == (4, 7)
+    expected_seq_lens = [1, 2, 2, 2] if release_lane else [2, 2, 2, 0]
+    np.testing.assert_array_equal(batch.seq_lens_np, expected_seq_lens)
+    np.testing.assert_array_equal(batch.seq_lens.numpy(), expected_seq_lens)
+    np.testing.assert_array_equal(batch.num_scheduled_tokens, expected_seq_lens[: batch.num_reqs])
 
 
 @pytest.mark.parametrize("is_hybrid", [False, True])
