@@ -8,6 +8,8 @@ import torch
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import next_power_of_2
 
+from vllm_ascend.ops.deep_select import topk_with_deep_select
+
 TRITON_POOL_CHUNK_SIZE = 128
 TRITON_SCORES_CHUNK_BYTES = 256 * 1024 * 1024
 TRITON_MAX_PROGRAMS = 256
@@ -323,10 +325,17 @@ def glm5_next_lightning_indexer_triton(
                 outer_pool,
                 packed_cache,
             )
-            topk_scores, pool_ids = torch.topk(scores, selected, dim=1)
-            # Ascend scalarizes Triton's int64-to-int32 vector conversion.
-            # Convert once before expanding each selected pool into tokens.
-            pool_ids = pool_ids.to(torch.int32)
+            # Packed-tail expansion overwrites columns starting at the visible
+            # pool boundary, so valid pools (> LOWEST) must precede LOWEST lanes.
+            topk_scores, pool_ids = topk_with_deep_select(
+                scores,
+                selected,
+                sorted=pack_tail,
+                indices_dtype=torch.int32,
+                return_value=True,
+                require_contiguous_output=True,
+            )
+            assert topk_scores is not None
         else:
             topk_scores = pool_ids = None
         # Wide expansion amortizes row scheduling only for large token batches.
