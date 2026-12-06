@@ -444,7 +444,12 @@ class BaseKVPoolWorker(ABC):
         # including cache dtypes outside the packed C8 path.
         architectures = getattr(self.hf_config, "architectures", None) or []
         backend_kwargs["lazy_init"] = (
-            self.use_compress or packed_c8_path or "Qwen4ExpForConditionalGeneration" in architectures
+            self.use_compress
+            or packed_c8_path
+            or any(
+                arch in architectures
+                for arch in ("Qwen4ExpForConditionalGeneration", "Qwen4MoeForConditionalGeneration")
+            )
         )
         # The connector's extra_config (with MultiConnector the child's own
         # config, not the top-level one) carries the QoS the backends inject.
