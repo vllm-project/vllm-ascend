@@ -232,8 +232,8 @@ def test_pool_exhaustion_preserves_existing_request_state():
 
 def test_prepare_resets_all_history_banks_only_for_new_slot_owners():
     states = CopySfaRequestStates()
-    target = np.full((1, 8), 8192, dtype=np.int32)
-    draft = np.full((3, 8), 8192, dtype=np.int32)
+    target: np.ndarray = np.full((1, 8), 8192, dtype=np.int32)
+    draft: np.ndarray = np.full((3, 8), 8192, dtype=np.int32)
     histories = (target, draft)
     _prepare(states, ["a"], [8320], prebound={"a": 0}, histories=histories)
     for history in histories:
@@ -253,7 +253,7 @@ def test_prepare_resets_all_history_banks_only_for_new_slot_owners():
 
 def test_invalid_binding_does_not_reset_history():
     states = CopySfaRequestStates()
-    history = np.full((3, 8), 8192, dtype=np.int32)
+    history: np.ndarray = np.full((3, 8), 8192, dtype=np.int32)
     _prepare(states, ["a"], [8320], prebound={"a": 0}, histories=(history,))
     history.fill(8192)
     with pytest.raises(RuntimeError, match="binding changed"):

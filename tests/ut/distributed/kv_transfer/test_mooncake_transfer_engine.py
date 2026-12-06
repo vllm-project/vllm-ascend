@@ -345,7 +345,7 @@ class TestGlobalTE(unittest.TestCase):
         src = np.array([0xFF00000000100000, 0xFF00000000200000], dtype=np.uint64)
         dst = np.array([0xFF00000000300000, 0xFF00000000400000], dtype=np.uint64)
         lens = np.array([256, 512], dtype=np.uint64)
-        empty = np.empty(0, dtype=np.uint64)
+        empty: np.ndarray = np.empty(0, dtype=np.uint64)
 
         cases = (
             ("callable", True, True),

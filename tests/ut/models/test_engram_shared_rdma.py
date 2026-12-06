@@ -430,7 +430,7 @@ def test_capacity_for_batch_keeps_default_and_expands_per_layer(rdma):
 
 
 def test_lookup_plan_accepts_larger_capacity_and_rejects_overflow(rdma):
-    tables = {"1": np.empty((1, 264), dtype=np.uint8)}
+    tables: dict[str, np.ndarray] = {"1": np.empty((1, 264), dtype=np.uint8)}
     plan, count = rdma._lookup_plan({"op": "lookup", "layer": "1", "count": 72000}, tables, 72000)
     assert count == 72000 and plan[0][1] == 72000
     with pytest.raises(ValueError, match="lookup shape"):
@@ -955,7 +955,7 @@ def test_native_packer_mask_order_and_no_partial_write(width):
         pytest.skip("build the CANN native library to test its actual packer")
     lib = ctypes.CDLL(path)
     lib.engram_pack_rows.argtypes = [ctypes.c_size_t] * 3 + [ctypes.c_void_p] + [ctypes.c_size_t] * 2
-    source = np.arange(4 * width, dtype=np.uint8).reshape(4, width)
+    source: np.ndarray = np.arange(4 * width, dtype=np.uint8).reshape(4, width)
     output = np.full((4, width), 33, dtype=np.uint8)
     ids = np.array([3, -1, 0, 3], dtype=np.int64)
     args = (output.ctypes.data, source.ctypes.data, width, ids.ctypes.data, len(ids), len(source))

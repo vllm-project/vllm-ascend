@@ -546,7 +546,7 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
                 input_batch.idx_mapping[: input_batch.num_reqs]
             ]
 
-            num_decode_draft_tokens_np = np.full(num_reqs, -1, dtype=np.int32)
+            num_decode_draft_tokens_np: np.ndarray = np.full(num_reqs, -1, dtype=np.int32)
             num_draft_tokens_per_req = input_batch.num_draft_tokens_per_req
             if num_draft_tokens_per_req is None:
                 num_draft_tokens_per_req = np.zeros(input_batch.num_reqs, dtype=np.int32)
