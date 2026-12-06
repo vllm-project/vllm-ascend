@@ -2606,6 +2606,9 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
             if not is_fusion_moe_shared_experts_layer:
                 loaded_params.add(name)
 
+        for module in self.modules():
+            if isinstance(module, DeepseekV41Compressor) and module.decode_weight is not None:
+                module.refresh_packed_c2()
         return loaded_params
 
     @property

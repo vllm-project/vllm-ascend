@@ -49,6 +49,7 @@ from vllm_ascend.core.kv_cache_interface import (
     get_kv_cache_compression_ratio,
 )
 from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.models.deepseek_v41.c2_projection import c2_project
 from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
 from vllm_ascend.ops.rope_dsv4 import (
     get_cos_and_sin_dsa,
@@ -633,12 +634,20 @@ class AscendDSAV41Impl:
             state_metadata = compressor_metadata.state
             if state_metadata.c2_metadata_group_id is not None:
                 wait_for_device_metadata(DeviceMetadataStage.COMPRESSOR, state_metadata.c2_metadata_group_id)
-            hidden_states_fp32 = hidden_states.float()
-            # Finish the input cast before query quantization starts on the
-            # auxiliary stream, so the WKV matmul can overlap that quantization.
-            self._quantize_indexer_query(attn, prepared_indexer, local_metadata)
-            kv = compressor.wkv(hidden_states_fp32)
-            score = compressor.wgate(hidden_states_fp32)
+            if (
+                compressor.decode_weight is not None
+                and hidden_states.shape[0] == 256
+                and hidden_states.dtype == torch.bfloat16
+            ):
+                self._quantize_indexer_query(attn, prepared_indexer, local_metadata)
+                score, kv = c2_project(hidden_states, compressor.decode_weight).split(512, dim=-1)
+            else:
+                hidden_states_fp32 = hidden_states.float()
+                # Finish the input cast before query quantization starts on the
+                # auxiliary stream, so the WKV matmul can overlap that quantization.
+                self._quantize_indexer_query(attn, prepared_indexer, local_metadata)
+                kv = compressor.wkv(hidden_states_fp32)
+                score = compressor.wgate(hidden_states_fp32)
             latent = compressor.pool_projected(kv, score, state_metadata, prev_rows=None, prev_row_indices=None)
             source_cos = state_metadata.c2_source_cos
             source_sin = state_metadata.c2_source_sin
