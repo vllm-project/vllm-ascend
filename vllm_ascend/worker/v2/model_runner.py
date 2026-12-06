@@ -677,7 +677,7 @@ class NPUModelRunner(GPUModelRunner):
         if draft_layer_names:
             self.attn_groups = target_attn_groups_without_draft_flashmla(self.attn_groups, draft_layer_names)
         self.use_fia = any(
-            (group.backend is AscendAttentionBackend or group.backend is AscendMLABackend)
+            (group.backend is AscendAttentionBackend or issubclass(group.backend, AscendMLABackend))
             and any(layer_name not in draft_layer_names for layer_name in group.layer_names)
             for groups in self.attn_groups
             for group in groups

@@ -34,7 +34,7 @@ from vllm_ascend.attention.attention_c8_mxfp import (
 )
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
-from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAImpl
+from vllm_ascend.attention.mla_v1 import AscendMLAFIABackend, AscendMLAImpl
 from vllm_ascend.model_executor.offloader import AscendPrefetchOffloader
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
@@ -941,7 +941,7 @@ def test_load_model_original_profiler_counts_post_load_weights(monkeypatch, with
     def load_attention(name):
         layer = MLAAttention.__new__(MLAAttention)
         torch.nn.Module.__init__(layer)
-        layer.attn_backend = AscendMLABackend
+        layer.attn_backend = AscendMLAFIABackend
         impl = AscendMLAImpl.__new__(AscendMLAImpl)
         impl.layer_name = name
         impl.vllm_config = runner.vllm_config
@@ -2688,7 +2688,7 @@ def test_pp_exact_counts_override_device_length_exemption(model_type):
     assert runner._can_skip_spec_cpu_length_sync() is False
 
 
-def _kimi_dflash_device_length_runner(draft_backend=AscendMLABackend):
+def _kimi_dflash_device_length_runner(draft_backend=AscendMLAFIABackend):
     from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
     from vllm_ascend.attention.sfa_v1 import AscendSFABackend
     from vllm_ascend.models.kimi_k3.model_state import AscendKimiModelState
@@ -2714,7 +2714,7 @@ def _kimi_dflash_device_length_runner(draft_backend=AscendMLABackend):
     return runner
 
 
-@pytest.mark.parametrize("draft_backend", [AscendMLABackend, AscendFlashAttentionBackend])
+@pytest.mark.parametrize("draft_backend", [AscendMLAFIABackend, AscendFlashAttentionBackend])
 def test_kimi_dflash2_device_lengths_skip_cpu_sync(draft_backend):
     runner = _kimi_dflash_device_length_runner(draft_backend)
     assert runner._can_skip_spec_cpu_length_sync() is False
@@ -2747,7 +2747,7 @@ def test_kimi_dflash2_device_length_policy_falls_back(unsupported):
     elif unsupported == "drafter_type":
         runner.speculator = SimpleNamespace(attn_groups=runner.speculator.attn_groups)
     elif unsupported == "target_backend":
-        runner.attn_groups.append([SimpleNamespace(backend=AscendMLABackend, layer_names=["other_target"])])
+        runner.attn_groups.append([SimpleNamespace(backend=AscendMLAFIABackend, layer_names=["other_target"])])
     elif unsupported == "draft_backend":
         runner.speculator.attn_backends["draft"] = AscendAttentionBackend
         runner.speculator.attn_groups[0][0].backend = AscendAttentionBackend
@@ -2866,7 +2866,7 @@ def _glm_mla_device_length_runner():
     runner, output, batch = _m3_device_length_runner()
     runner.model_config.architecture = "GlmMoeDsaForCausalLM"
     runner.speculator.use_flashmla = True
-    runner.speculator.attn_backends = {"draft.0": AscendMLABackend}
+    runner.speculator.attn_backends = {"draft.0": AscendMLAFIABackend}
     runner.speculative_config.draft_model_config.architectures = ["Glm5DSparkForCausalLM"]
     return runner, output, batch
 

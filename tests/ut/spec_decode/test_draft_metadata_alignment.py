@@ -15,7 +15,7 @@ from vllm_ascend.attention.fa_v1 import (
     AscendFlashAttentionBackend,
     AscendFlashAttentionMetadata,
 )
-from vllm_ascend.attention.mla_v1 import AscendMLABackend
+from vllm_ascend.attention.mla_v1 import AscendMLAFIABackend
 from vllm_ascend.worker.v2.spec_decode.dflash.speculator import AscendDFlashSpeculator
 from vllm_ascend.worker.v2.spec_decode.dspark.speculator import AscendDSparkSpeculator
 
@@ -33,7 +33,7 @@ def _speculator(kind, query_count):
     spec = cls.__new__(cls)
     spec.num_query_per_req = query_count
     spec.attn_architecture = "MLA" if kind == "dspark_mla" else "GQA"
-    backend = AscendMLABackend if kind == "dspark_mla" else AscendAttentionBackend
+    backend = AscendMLAFIABackend if kind == "dspark_mla" else AscendAttentionBackend
     spec.attn_backends = {name: backend for name in ("draft.2", "draft.0", "draft", "fia", "external")}
     return spec
 

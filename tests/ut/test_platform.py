@@ -2846,7 +2846,7 @@ class TestNPUPlatform(TestBase):
             use_sparse=False,
         )
         result = self.platform.get_attn_backend_cls("ascend", attn_selector_config)
-        self.assertEqual(result, "vllm_ascend.attention.mla_v1.AscendMLABackend")
+        self.assertEqual(result, "vllm_ascend.attention.mla_v1.AscendMLAFIABackend")
 
     @patch("vllm_ascend.platform.get_ascend_config")
     def test_get_attn_backend_cls_use_v1_only(self, mock_get_ascend_config):
@@ -2872,7 +2872,7 @@ class TestNPUPlatform(TestBase):
                 True,
                 True,
                 False,
-                "vllm_ascend.attention.mla_v1.AscendMLABackend",
+                "vllm_ascend.attention.mla_v1.AscendMLAFIABackend",
             ),
             (
                 False,
@@ -2884,7 +2884,7 @@ class TestNPUPlatform(TestBase):
                 True,
                 False,
                 True,
-                "vllm_ascend.attention.mla_v1.AscendMLABackend",
+                "vllm_ascend.attention.mla_v1.AscendMLAFIABackend",
             ),
             (
                 False,

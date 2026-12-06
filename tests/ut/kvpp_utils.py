@@ -162,7 +162,7 @@ def make_attention_cache_case(packed):
     from vllm.model_executor.layers.attention import MLAAttention
 
     from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
-    from vllm_ascend.attention.mla_v1 import AscendMLABackend
+    from vllm_ascend.attention.mla_v1 import AscendMLAFIABackend
 
     specs, layers = {}, {}
     for index, dims, packed_dim in ((9, (8, 4), 16), (10, (4, 4), 24), (11, (8, 4), 16)):
@@ -179,7 +179,7 @@ def make_attention_cache_case(packed):
         layer.kv_lora_rank, layer.qk_rope_head_dim = dims
         layer.num_heads = 1
         layer.kv_sharing_target_layer_name = None
-        layer.get_attn_backend = lambda: AscendMLABackend
+        layer.get_attn_backend = lambda: AscendMLAFIABackend
         layers[name] = layer
     name = indexer_name(9)
     specs[name] = AscendSFAIndexerCacheSpec(

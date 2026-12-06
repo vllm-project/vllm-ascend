@@ -55,7 +55,11 @@ class AscendKimiModelState(AscendMambaHybridModelState):
             return False
         draft_layers = getattr(drafter, "attn_backends", {})
         # MLA prepares exact draft lengths itself; CANN FlashAttn consumes device lengths.
-        if set(draft_layers.values()) not in ({AscendMLABackend}, {AscendFlashAttentionBackend}):
+        backends = set(draft_layers.values())
+        if not backends or not (
+            backends == {AscendFlashAttentionBackend}
+            or all(issubclass(backend, AscendMLABackend) for backend in backends)
+        ):
             return False
         # The runner's attention groups also include the draft layers.
         target_backends = {

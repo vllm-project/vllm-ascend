@@ -19,7 +19,7 @@ import vllm_ascend.worker.v2.spec_decode.dspark.speculator as speculator_module
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheBackend
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
-from vllm_ascend.attention.mla_v1 import AscendMLABackend
+from vllm_ascend.attention.mla_v1 import AscendMLAFIABackend
 from vllm_ascend.compilation.updatable_graph import UpdatableGraph
 from vllm_ascend.models.deepseek_v41.dspark import DeepseekV41DSparkSWACache
 from vllm_ascend.worker.v2.spec_decode.dflash.aclgraph import DFlashAclGraphManager
@@ -118,7 +118,7 @@ def test_draft_metadata_matches_full_or_actual_query_shape(monkeypatch, architec
 
     speculator = _speculator(
         attn_architecture=architecture,
-        attn_backends={"draft.0": AscendMLABackend if architecture == "MLA" else AscendAttentionBackend},
+        attn_backends={"draft.0": AscendMLAFIABackend if architecture == "MLA" else AscendAttentionBackend},
         num_query_per_req=8,
         arange_np=np.arange(5, dtype=np.int32),
         input_buffers=SimpleNamespace(positions=object()),

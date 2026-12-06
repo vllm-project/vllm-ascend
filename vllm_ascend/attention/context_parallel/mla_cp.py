@@ -16,6 +16,8 @@ from vllm_ascend.attention.mla_v1 import (
     ChunkedContextMetadata,
     DecodeMLAPreprocessResult,
     AscendMLADecodeMetadata,
+    AscendFlashMLAImpl,
+    AscendFlashMLAMetadataBuilder,
     AscendMLABackend,
     AscendMLAImpl,
     AscendMLAMetadata,
@@ -315,6 +317,10 @@ class AscendMlaDCPMetadataBuilder(
         )
         decode_metadata.dcp_mtp_attn_mask = None
         return decode_metadata
+
+
+class AscendFlashMlaDCPMetadataBuilder(AscendMlaDCPMetadataBuilder, AscendFlashMLAMetadataBuilder):
+    """Use the DCP metadata pipeline with the FlashMLA decode state."""
 
 
 class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
@@ -1030,3 +1036,7 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
         assert reorganized_k_pe.shape[0] == sum_seq_len
         assert max_seq_len_check == max_seq_len
         return reorganized_kv_c_normed, reorganized_k_pe
+
+
+class AscendFlashMlaDCPImpl(AscendMlaDCPImpl, AscendFlashMLAImpl):
+    """Use the DCP execution path with the FlashMLA implementation."""

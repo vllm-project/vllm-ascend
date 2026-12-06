@@ -384,6 +384,10 @@ class TestIndexerWrapper(TestBase):
 
 class TestAscendMultiHeadLatentAttention(TestBase):
     def setUp(self):
+        # These tests mock the inner layer and exercise the wrapper's other responsibilities.
+        select_backend = patch.object(AscendMultiHeadLatentAttention, "_select_mla_backend", return_value=(None, None))
+        select_backend.start()
+        self.addCleanup(select_backend.stop)
         self.hidden_size = 4096
         self.num_heads = 32
         self.scale = 0.123
