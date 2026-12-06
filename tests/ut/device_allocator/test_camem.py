@@ -28,6 +28,7 @@ from vllm_ascend.device_allocator.camem import (
     get_pluggable_allocator,
     unmap_and_release,
 )
+from vllm_ascend.device_allocator.host_backup import HostBackupPool
 
 
 def dummy_malloc(args):
@@ -245,6 +246,7 @@ class TestCaMem(PytestBase):
     @patch("vllm_ascend.device_allocator.camem.unmap_and_release")
     @patch("vllm_ascend.device_allocator.camem.memcpy")
     def test_sleep_offload_and_discard(self, mock_memcpy, mock_unmap):
+        mock_memcpy.return_value = 0
         allocator = CaMemAllocator.get_instance()
 
         # prepare allocation， one tag match，one not match
@@ -277,6 +279,7 @@ class TestCaMem(PytestBase):
         assert mock_unmap.call_count == 2
         assert mock_memcpy.called
         # The fixture wakes asleep allocations; these handles are fake.
+        allocator._release_cpu_backup(data1.cpu_backup_tensor)
         allocator.pointer_to_data.clear()
 
     @patch("vllm_ascend.device_allocator.camem.unmap_and_release")
@@ -284,6 +287,7 @@ class TestCaMem(PytestBase):
     def test_sleep_discards_only_parameter_allocations(
         self, mock_memcpy, mock_unmap, _npu_camem_allocator, monkeypatch
     ):
+        mock_memcpy.return_value = 0
         allocator = _npu_camem_allocator
         allocator.pointer_to_data = {
             1000: AllocationData((1, 10, 1000, 0), "weights"),
@@ -321,6 +325,9 @@ class TestCaMem(PytestBase):
         assert mock_unmap.call_count == 3
         assert mock_memcpy.call_count == 2
         # The fixture wakes asleep allocations; these handles are fake.
+        for data in allocator.pointer_to_data.values():
+            if data.cpu_backup_tensor is not None:
+                allocator._release_cpu_backup(data.cpu_backup_tensor)
         allocator.pointer_to_data.clear()
 
     def test_level2_parameter_only_skips_backup_and_preserves_non_parameter(self, _npu_camem_allocator):
@@ -344,13 +351,40 @@ class TestCaMem(PytestBase):
         allocator.wake_up(tags=["weights"])
         assert torch.equal(non_parameter, non_parameter_data)
 
+    def test_sleep_pooled_backup_roundtrip(self, _npu_camem_allocator, monkeypatch):
+        allocator = _npu_camem_allocator
+        slab_bytes = 4 * 1024 * 1024
+        monkeypatch.setattr(allocator, "_host_backup_pool", HostBackupPool(slab_bytes))
+        monkeypatch.setattr(allocator, "_cpu_backup_chunks", {})
+        expected = torch.arange(18 * 1024 * 1024, dtype=torch.uint8)
+        with allocator.use_memory_pool("weights"):
+            weights = expected.to("npu")
+        allocated_before = None
+        for _ in range(2):
+            allocator.sleep("weights")
+            backups = [data for data in allocator.pointer_to_data.values() if data.cpu_backup_tensor is not None]
+            backup_bytes = sum(data.handle[1] for data in backups)
+            storage_bytes = sum(tensor.numel() for tensor in allocator._host_backup_pool._slabs.values())
+            assert storage_bytes == ((backup_bytes + slab_bytes - 1) // slab_bytes) * slab_bytes
+            assert len(allocator._host_backup_pool._slabs) > 1
+            if allocated_before is not None:
+                assert storage_bytes == allocated_before
+            allocated_before = storage_bytes
+            allocator.wake_up()
+            assert torch.equal(weights.cpu(), expected)
+        allocator.discard("weights")
+        assert not allocator._cpu_backup_chunks
+        assert not allocator._host_backup_pool._slabs
+        allocator.wake_up()
+
     @patch("vllm_ascend.device_allocator.camem.create_and_map")
     @patch("vllm_ascend.device_allocator.camem.memcpy")
     def test_wake_up_loads_cpu_backup(self, mock_memcpy, mock_create_and_map):
+        mock_memcpy.return_value = 0
         allocator = CaMemAllocator.get_instance()
 
         handle = (1, 10, 1000, 0)
-        tensor = torch.zeros(5, dtype=torch.uint8)
+        tensor = torch.zeros(handle[1], dtype=torch.uint8)
         data = AllocationData(handle, "tag1", cpu_backup_tensor=tensor, is_asleep=True)
         allocator.pointer_to_data = {1000: data}
 
@@ -358,7 +392,7 @@ class TestCaMem(PytestBase):
 
         mock_create_and_map.assert_called_once_with(handle)
         assert data.cpu_backup_tensor is tensor
-        assert mock_memcpy.called
+        mock_memcpy.assert_called_once_with(handle[2], handle[1], tensor.data_ptr(), handle[1], 1)
 
     def test_use_memory_pool_context_manager(self):
         allocator = CaMemAllocator.get_instance()

@@ -29,6 +29,11 @@ from vllm.device_allocator.cumem import CuMemAllocator
 from vllm.logger import logger
 from vllm.utils.system_utils import find_loaded_library
 
+from vllm_ascend.device_allocator.host_backup import HostBackupPool
+
+ACL_MEMCPY_HOST_TO_DEVICE = 1
+ACL_MEMCPY_DEVICE_TO_HOST = 2
+
 camem_available = False
 try:
     from vllm_ascend.vllm_ascend_C import (  # type: ignore # noqa: F401
@@ -147,16 +152,35 @@ class CaMemAllocator(CuMemAllocator):
         )
         super().__init__()
         self.current_tag: str = CaMemAllocator.default_tag
+        self._host_backup_pool = HostBackupPool()
+        # Keep the first view in AllocationData.cpu_backup_tensor for the
+        # upstream backup-presence checks and release hook. Copies use every
+        # chunk, including views that continue in another slab.
+        self._cpu_backup_chunks: dict[int, tuple[torch.Tensor, ...]] = {}
 
-    @staticmethod
-    def _create_cpu_backup(size_in_bytes: int) -> torch.Tensor:
-        return torch.empty(size_in_bytes, dtype=torch.uint8, device="cpu", pin_memory=True)
+    def _create_cpu_backup(self, size_in_bytes: int) -> torch.Tensor:
+        chunks = self._host_backup_pool.allocate(size_in_bytes)
+        backup = chunks[0]
+        self._cpu_backup_chunks[backup.data_ptr()] = chunks
+        return backup
 
-    @staticmethod
-    def _release_cpu_backup(backup: torch.Tensor) -> None:
-        # Pin-memory backups are owned by PyTorch's host allocator. Dropping
-        # the tensor releases the block; no ACL/CUDA unregister is needed.
-        return None
+    def _release_cpu_backup(self, backup: torch.Tensor) -> None:
+        chunks = self._cpu_backup_chunks.pop(backup.data_ptr(), None)
+        if chunks is not None:
+            self._host_backup_pool.release(chunks)
+
+    def _copy_cpu_backup(self, ptr: int, backup: torch.Tensor, kind: int) -> None:
+        offset = 0
+        for chunk in self._cpu_backup_chunks.get(backup.data_ptr(), (backup,)):
+            size = chunk.numel()
+            host_ptr = chunk.data_ptr()
+            if kind == ACL_MEMCPY_DEVICE_TO_HOST:
+                result = memcpy(host_ptr, size, ptr + offset, size, kind)
+            else:
+                result = memcpy(ptr + offset, size, host_ptr, size, kind)
+            if result != 0:
+                raise RuntimeError(f"Sleep-mode memory copy failed with ACL error {result}")
+            offset += size
 
     def _python_free_callback(self, ptr: int) -> HandleType:
         """Internal method to look up the allocation data
@@ -164,6 +188,7 @@ class CaMemAllocator(CuMemAllocator):
         """
         data = self.pointer_to_data.pop(ptr)
         if data.cpu_backup_tensor is not None:
+            self._release_cpu_backup(data.cpu_backup_tensor)
             data.cpu_backup_tensor = None
         # Drain pending kernels before the C extension's aclrtUnmapMem.
         # The pluggable allocator path doesn't defer reclaim like the
@@ -248,11 +273,7 @@ class CaMemAllocator(CuMemAllocator):
         if offload:
             if data.cpu_backup_tensor is None:
                 data.cpu_backup_tensor = self._create_cpu_backup(data.handle[1])
-            size_in_bytes = data.handle[1]
-            cpu_ptr = data.cpu_backup_tensor.data_ptr()
-            ACL_MEMCPY_DEVICE_TO_HOST = 2
-            dest_max = cpu_ptr + size_in_bytes * 2
-            memcpy(cpu_ptr, dest_max, ptr, size_in_bytes, ACL_MEMCPY_DEVICE_TO_HOST)
+            self._copy_cpu_backup(ptr, data.cpu_backup_tensor, ACL_MEMCPY_DEVICE_TO_HOST)
         elif data.cpu_backup_tensor is not None:
             self._release_cpu_backup(data.cpu_backup_tensor)
             data.cpu_backup_tensor = None
@@ -275,13 +296,15 @@ class CaMemAllocator(CuMemAllocator):
             if tags is None or data.tag in tags or data.tag not in DEFERRABLE_TAGS:
                 handle = data.handle
                 create_and_map(handle)
+                try:
+                    if data.cpu_backup_tensor is not None:
+                        self._copy_cpu_backup(ptr, data.cpu_backup_tensor, ACL_MEMCPY_HOST_TO_DEVICE)
+                except Exception:
+                    # Preserve the sleeping state and host backup so a failed
+                    # chunk copy can be retried from the start.
+                    unmap_and_release(handle)
+                    raise
                 data.is_asleep = False
-                if data.cpu_backup_tensor is not None:
-                    size_in_bytes = handle[1]
-                    cpu_ptr = data.cpu_backup_tensor.data_ptr()
-                    ACL_MEMCPY_HOST_TO_DEVICE = 1
-                    dest_max = ptr + size_in_bytes * 2
-                    memcpy(ptr, dest_max, cpu_ptr, size_in_bytes, ACL_MEMCPY_HOST_TO_DEVICE)
 
     @contextmanager
     def use_memory_pool(self, tag: str | None = None):
