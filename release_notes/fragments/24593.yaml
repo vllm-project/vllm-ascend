@@ -1,0 +1,7 @@
+pr: 24593
+entries:
+  - category: bugfix
+    text: >-
+      Fixed MiniMax-M3.1 DSpark drafts on A5 falling back from FlashAttn and
+      retaining unnecessary CPU sequence-length synchronization with upstream
+      Transformers text configurations.

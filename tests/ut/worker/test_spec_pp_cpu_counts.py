@@ -14,6 +14,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from vllm_ascend.models.minimax_m3_config import supports_minimax_dspark_device_lengths
 from vllm_ascend.utils import get_mamba_cache_mode
 
 
@@ -95,6 +96,7 @@ def runner_cls(mamba_state_cls):
         "MambaHybridModelState": mamba_state_cls,
         "get_mamba_cache_mode": get_mamba_cache_mode,
         "QWEN_FA3_TARGETS": {"Qwen3_5ForConditionalGeneration"},
+        "supports_minimax_dspark_device_lengths": supports_minimax_dspark_device_lengths,
         "contextmanager": contextmanager,
     }
     utils = ast.parse((source.parents[2] / "utils.py").read_text())
@@ -221,8 +223,9 @@ def test_deferred_mamba_postprocess_restores_batch_rows(
 @pytest.mark.parametrize("architecture", ["MiniMaxM31FlashA3DSparkModel", "DSparkMiniMaxDraftModel"])
 @pytest.mark.parametrize("cpu_consumer", [False, True])
 @pytest.mark.parametrize("sync_pp", [False, True])
+@pytest.mark.parametrize("model_type", ["minimax_m3_text", "minimax_m3_vl_text", "unrelated_model"])
 def test_minimax_dspark_skips_sync_only_without_cpu_consumers(
-    runner_cls, monkeypatch, architecture, cpu_consumer, sync_pp
+    runner_cls, monkeypatch, architecture, cpu_consumer, sync_pp, model_type
 ):
     flash_backend = type("FlashBackend", (), {})
     sparse_backend = type("SparseBackend", (), {"get_name": staticmethod(lambda: "ASCEND_MINIMAX_M3_SPARSE")})
@@ -234,8 +237,9 @@ def test_minimax_dspark_skips_sync_only_without_cpu_consumers(
     runner.sync_spec_pp_cpu_counts = sync_pp
     runner.speculator = object()
     runner.model_config = SimpleNamespace(
+        architecture="MiniMaxM3SparseForCausalLM",
         hf_config=SimpleNamespace(architectures=["MiniMaxM3SparseForCausalLM"]),
-        hf_text_config=SimpleNamespace(model_type="minimax_m3_text"),
+        hf_text_config=SimpleNamespace(model_type=model_type),
     )
     runner.speculative_config = SimpleNamespace(
         method="dspark", draft_model_config=SimpleNamespace(architectures=[architecture])
@@ -243,7 +247,49 @@ def test_minimax_dspark_skips_sync_only_without_cpu_consumers(
     runner.attn_groups = [[SimpleNamespace(backend=flash_backend), SimpleNamespace(backend=sparse_backend)]]
     if cpu_consumer:
         runner.attn_groups[0].append(SimpleNamespace(backend=dense_backend))
-    assert runner._can_skip_spec_cpu_length_sync() is (not cpu_consumer and not sync_pp)
+    assert runner._can_skip_spec_cpu_length_sync() is (
+        model_type != "unrelated_model" and not cpu_consumer and not sync_pp
+    )
+
+
+@pytest.mark.parametrize("model_type", ["minimax_m3_text", "minimax_m3_vl_text"])
+def test_minimax_dspark_skips_cpu_snapshot_and_wait(runner_cls, monkeypatch, model_type):
+    flash = type("FlashBackend", (), {})
+    monkeypatch.setitem(runner_cls._can_skip_spec_cpu_length_sync.__globals__, "AscendFlashAttentionBackend", flash)
+    runner = runner_cls.__new__(runner_cls)
+    runner.sync_spec_pp_cpu_counts = False
+    runner.speculator = object()
+    runner.model_config = SimpleNamespace(
+        hf_config=SimpleNamespace(architectures=["MiniMaxM3SparseForCausalLM"]),
+        hf_text_config=SimpleNamespace(model_type=model_type),
+    )
+    runner.speculative_config = SimpleNamespace(
+        method="dspark", draft_model_config=SimpleNamespace(architectures=["DSparkMiniMaxDraftModel"])
+    )
+    runner.attn_groups = [[SimpleNamespace(backend=flash)]]
+    source = Path(__file__).resolve().parents[3] / "vllm_ascend/worker/v2/model_runner.py"
+    cls = next(
+        node
+        for node in ast.parse(source.read_text()).body
+        if isinstance(node, ast.ClassDef) and node.name == "NPUModelRunner"
+    )
+    copy = next(
+        node
+        for node in cls.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_copy_num_computed_tokens_to_cpu"
+    )
+    namespace: dict[str, Any] = {}
+    exec(compile(ast.Module(body=[copy], type_ignores=[]), str(source), "exec"), namespace)
+    # No copy stream/buffer is supplied: the real producer must return before D2H.
+    namespace[copy.name](runner)
+    runner.num_computed_tokens_event = SimpleNamespace(synchronize=lambda: pytest.fail("unexpected CPU wait"))
+    runner.req_states = SimpleNamespace(req_id_to_index={"cached": 0}, num_computed_tokens_cpu=torch.tensor([20]))
+    runner.input_buffers = SimpleNamespace(seq_lens_cpu=torch.zeros(1, dtype=torch.int32))
+    scheduler = SimpleNamespace(
+        num_scheduled_tokens={"cached": 4}, scheduled_cached_reqs=SimpleNamespace(req_ids=["cached"])
+    )
+    runner._update_seq_lens_cpu(scheduler, ["cached"])
+    assert runner.input_buffers.seq_lens_cpu.tolist() == [24]
 
 
 def test_dflash_cpu_sync_policy_is_retained(runner_cls):
