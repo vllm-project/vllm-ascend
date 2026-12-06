@@ -187,4 +187,9 @@ def test_glm53_flash_a5_memcache_ssd_130k() -> None:
         perf_shared_tokens=POOL_PERF_SHARED_TOKENS,
         perf_seed_block_tokens=POOL_LCM_BLOCK_SIZE,
         perf_assert_equal_hits=True,
+        # A 131,072-token pool hit is a DRAM-tier read over the UB data plane,
+        # while the control leg hits HBM prefix cache, so the throughput ratio
+        # is not comparable at this prefix length. Keep the sampling for trend
+        # but do not fail on it; N10 owns the throughput gate.
+        gate=False,
     )
