@@ -555,6 +555,24 @@ def test_select_moe_comm_method_a5(monkeypatch, num_tokens, world_size, top_k_ex
     assert afc.select_moe_comm_method(num_tokens, vllm_config) == expected
 
 
+@pytest.mark.parametrize("draft", [False, True], ids=["target", "bf16_draft"])
+@pytest.mark.parametrize(("tokens", "expected"), [(512, MoECommType.MC2), (513, MoECommType.ALLGATHER)])
+def test_a5_kimi_k3_top_k_at_mc2_boundary(monkeypatch, draft, tokens, expected):
+    _patch_select_moe_comm_method_deps(
+        monkeypatch, device_type=AscendDeviceType.A5, capacity=1024, ep_world_size=4, enable_fused_mc2=int(draft)
+    )
+    monkeypatch.setattr(afc, "is_mega_moe_supported", lambda: True)
+    config = _make_vllm_config(world_size=4)
+    kimi_text_config = SimpleNamespace(num_experts_per_token=4)
+    if draft:
+        config.speculative_config = SimpleNamespace(draft_model_config=SimpleNamespace(hf_text_config=kimi_text_config))
+        monkeypatch.setattr(afc, "is_drafter_moe_model", lambda _: True)
+    else:
+        config.model_config.hf_text_config = kimi_text_config
+
+    assert afc.select_moe_comm_method(tokens, config, is_draft_model=draft) is expected
+
+
 @pytest.mark.parametrize("num_tokens", [128, 4096])
 def test_select_moe_comm_method_a5_uses_megamoe_when_enabled(monkeypatch, num_tokens):
     _patch_select_moe_comm_method_deps(

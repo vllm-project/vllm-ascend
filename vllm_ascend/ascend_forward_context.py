@@ -435,7 +435,7 @@ def _select_capacity_and_world_size_moe_comm_method(
     num_experts_per_tok = getattr(
         text_config,
         "num_experts_per_tok",
-        getattr(text_config, "top_k_experts", 1),
+        getattr(text_config, "num_experts_per_token", None) or getattr(text_config, "top_k_experts", 1),
     )
     # The EP group spans DP x PCP x TP ranks and never includes PP (each PP
     # stage owns different layers), so divide out pipeline_parallel_size to get
