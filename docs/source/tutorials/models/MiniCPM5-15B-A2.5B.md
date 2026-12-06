@@ -71,6 +71,6 @@ parameters with ~2.5B active per token. Upstream vLLM added support in
 - [ ] support matrix row, tutorial finalized
 - [ ] performance profiling (EP communication, MoE kernels)
 
-For the generic deployment flow, see the
-[MiniCPM5 dense tutorial](./MiniCPM5.md) and the
+For the generic deployment flow, see the MiniCPM5 dense tutorial added in
+#24790 and the
 [Supported Models](../../user_guide/support_matrix/supported_models.md) page.
