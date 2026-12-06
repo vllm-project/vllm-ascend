@@ -673,6 +673,8 @@ def build_layer_plan(config: Any) -> DeepseekV41Topology:
     )
 
 
+_HC_MAX_LOCAL_ROWS = 65536
+
 CANDIDATES = "pp_transport_v41_candidates"
 CANDIDATE_LENGTHS = "pp_transport_v41_candidate_lengths"
 TOPK = "pp_transport_v41_topk"
@@ -1058,6 +1060,14 @@ class DeepseekV41DecoderLayer(nn.Module):
         self.hc_mult = hc_mult = config.hc_mult
         self.hc_sinkhorn_iters = config.hc_sinkhorn_iters
         self.hc_eps = config.hc_eps
+        self.use_fused_hc = (
+            hc_mult == 4
+            and config.hidden_size == 5120
+            and self.hc_sinkhorn_iters == 20
+            and not envs.VLLM_BATCH_INVARIANT
+            and hasattr(torch.ops._C_ascend, "npu_hc_post_pre_norm")
+            and torch.npu.get_device_properties(torch.npu.current_device()).cube_core_num == 20
+        )
         mix_hc = (2 + hc_mult) * hc_mult
         hc_dim = hc_mult * config.hidden_size
         self.hc_attn_fn = nn.Parameter(torch.empty(mix_hc, hc_dim, dtype=torch.float32))
@@ -1159,17 +1169,37 @@ class DeepseekV41DecoderLayer(nn.Module):
         x = self.self_attn(positions, x, llama_4_scaling)
         if use_sequence_parallel and not getattr(self, "fuse_o_proj_mm_reduce_scatter", False):
             x = sp_reduce_scatter(x)
-        hidden_states = self.hc_post(x, residual, attn_post, attn_comb)
-
-        residual = hidden_states
-        x, ffn_post, ffn_comb, ffn_pre = self.hc_pre(
-            hidden_states,
-            self.hc_ffn_fn,
-            self.hc_ffn_scale,
-            self.hc_ffn_base,
-            attn_pre,
-        )
-        x = self.post_attention_layernorm(x)
+        norm = self.post_attention_layernorm
+        if (
+            self.use_fused_hc
+            and 1 <= x.shape[0] <= _HC_MAX_LOCAL_ROWS
+            and x.dtype == torch.bfloat16
+            and residual.dtype == x.dtype
+            and norm.weight.dtype == x.dtype
+            and not getattr(norm, "bias_loaded", False)
+            and x.is_contiguous()
+            and residual.is_contiguous()
+            and norm.weight.is_contiguous()
+        ):
+            residual, x, ffn_post, ffn_comb, ffn_pre = torch.ops._C_ascend.npu_hc_post_pre_norm(
+                x,
+                residual,
+                attn_post,
+                attn_comb,
+                attn_pre,
+                self.hc_ffn_fn,
+                self.hc_ffn_scale,
+                self.hc_ffn_base,
+                norm.weight,
+                self.norm_eps,
+                self.hc_eps,
+            )
+        else:
+            residual = self.hc_post(x, residual, attn_post, attn_comb)
+            x, ffn_post, ffn_comb, ffn_pre = self.hc_pre(
+                residual, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base, attn_pre
+            )
+            x = norm(x)
         x = self.mlp(
             x,
             input_ids=input_ids,
