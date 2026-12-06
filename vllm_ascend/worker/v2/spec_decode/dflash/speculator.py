@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Iterator, Mapping
-from contextlib import ExitStack, contextmanager
+from collections.abc import Mapping
+from contextlib import ExitStack
 from dataclasses import replace
 from typing import Any, cast
 
@@ -27,22 +27,9 @@ from vllm_ascend.ops.triton.spec_decode.prepare_dflash_inputs import prepare_dfl
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.aclgraph_utils import _get_graph_update_backend
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata_factory, build_attn_metadata_wrapper
+from vllm_ascend.worker.v2.spec_decode.draft_metadata import active_draft_request_count, draft_metadata_request_count
 from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSamplingMixin
 from vllm_ascend.worker.v2.spec_decode.pcp_utils import prepare_replicated_draft_profile_inputs
-
-
-@contextmanager
-def draft_metadata_request_count(speculator: Any, num_reqs: int) -> Iterator[None]:
-    """Share the live request count and FIA lengths across builds within one proposal."""
-    previous_count = getattr(speculator, "_draft_metadata_num_reqs", None)
-    previous_lengths = getattr(speculator, "_proposal_host_lengths", None)
-    speculator._draft_metadata_num_reqs = num_reqs
-    speculator._proposal_host_lengths = {}
-    try:
-        yield
-    finally:
-        speculator._draft_metadata_num_reqs = previous_count
-        speculator._proposal_host_lengths = previous_lengths
 
 
 def prepare_draft_fia_lengths(
@@ -181,9 +168,7 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
 
     def build_draft_attn_metadatas(self, num_reqs_padded, seq_lens_cpu_upper_bound):
         assert self.input_batch is not None
-        num_reqs = getattr(self, "_draft_metadata_num_reqs", None)
-        if num_reqs is None:
-            num_reqs = self.input_batch.num_reqs
+        num_reqs = active_draft_request_count(self)
         assert 0 <= num_reqs <= num_reqs_padded, "draft requests exceed graph capacity"
         num_tokens_padded = num_reqs_padded * self.num_query_per_req
         # Core delegates the uniform build to the same _build_attn_metadata hook used in eager mode.
