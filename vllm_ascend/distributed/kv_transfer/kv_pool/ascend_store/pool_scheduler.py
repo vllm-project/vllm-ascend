@@ -662,7 +662,9 @@ class BaseKVPoolScheduler(ABC):
             request_tracker,
             self.cache_transfer_granularity,
             load_spec=load_spec,
-            skip_save=None,
+            # This path only dispatches an in-flight load; the request is not
+            # scheduled, so Core cannot expose a block table for a save job.
+            skip_save=True,
             block_hashes=request.block_hashes,
             discard_partial_chunks=self._discard_partial_chunks,
             original_block_size=self.original_block_size,
