@@ -606,7 +606,7 @@ def test_select_moe_comm_method_a5_standalone_draft_quantization(
     vllm_config.model_config.draft_moe_quant_type = draft_quant
     vllm_config.speculative_config = SimpleNamespace(draft_model_config=None) if has_speculative_config else None
 
-    assert afc.select_moe_comm_method(129, vllm_config, is_draft_model=True) == expected
+    assert afc.select_draft_moe_comm_routes(129, vllm_config) == (expected, {})
 
 
 @pytest.mark.parametrize(

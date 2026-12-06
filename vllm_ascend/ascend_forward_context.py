@@ -419,8 +419,11 @@ def _select_capacity_and_world_size_moe_comm_method(
         and (not is_draft_model or draft_moe_quant_type in A5_SUPPORT_MEGA_MOE_QUANT_TYPES)
     ):
         return MoECommType.FUSED_MC2
-    draft_config = getattr(getattr(vllm_config, "speculative_config", None), "draft_model_config", None)
-    model_config = draft_config if is_draft_model and draft_config is not None else vllm_config.model_config
+    draft_config = None
+    if is_draft_model:
+        speculative_config = getattr(vllm_config, "speculative_config", None)
+        draft_config = getattr(speculative_config, "draft_model_config", None)
+    model_config = draft_config if draft_config is not None else vllm_config.model_config
     text_config = model_config.hf_text_config
     num_experts_per_tok = getattr(
         text_config,
@@ -451,7 +454,7 @@ def select_moe_comm_method(
     num_tokens: int,
     vllm_config: VllmConfig,
     is_draft_model: bool = False,
-    draft_moe_quant_type: QuantType | None = None,
+    draft_moe_quant_type: QuantType = QuantType.NONE,
 ) -> MoECommType | None:
     """Select the MoE communication method from the active hardware policy,
     parallel settings, and token count.
@@ -460,27 +463,17 @@ def select_moe_comm_method(
         num_tokens (int): The number of tokens in the current batch.
         vllm_config (VllmConfig): Runtime configuration for the model.
         is_draft_model (bool): Whether the model runs in MTP mode.
-        draft_moe_quant_type (QuantType | None): Optional override of the
-            quantization type recorded when the draft experts are loaded.
+        draft_moe_quant_type (QuantType): Quantization type of the draft MoE experts.
     Returns:
         MoECommType | None: The selected MoE communication method.
     """
     speculative_config = getattr(vllm_config, "speculative_config", None) if is_draft_model else None
-    draft_config = getattr(speculative_config, "draft_model_config", None)
-    if draft_config is not None:
+    if getattr(speculative_config, "draft_model_config", None) is not None:
         is_moe = is_drafter_moe_model(vllm_config)
     else:
         is_moe = is_moe_model(vllm_config)
     if not is_moe:
         return None
-    if draft_moe_quant_type is None:
-        if is_draft_model and speculative_config is None:
-            draft_config = getattr(vllm_config, "model_config", None)
-        draft_moe_quant_type = getattr(draft_config, "draft_moe_quant_type", QuantType.NONE)
-        draft_types = getattr(draft_config, "draft_moe_quant_types", {})
-        if draft_types:
-            quant_types = set(draft_types.values())
-            draft_moe_quant_type = next(iter(quant_types)) if len(quant_types) == 1 else QuantType.NONE
 
     mc2_tokens_capacity = get_standard_mc2_capacity(vllm_config.parallel_config.tensor_parallel_size)
     moe_comm_policy = get_current_hardware_profile().moe_comm_policy
@@ -516,16 +509,24 @@ def select_moe_comm_method(
     return moe_comm_type
 
 
-def select_moe_comm_routes(
-    num_tokens: int, vllm_config: VllmConfig, *, is_draft_model: bool = False
+def select_draft_moe_comm_routes(
+    num_tokens: int, vllm_config: VllmConfig
 ) -> tuple[MoECommType | None, dict[str, MoECommType | None]]:
-    """Select the batch route and any per-layer routes for a mixed A5 draft."""
-    default_route = select_moe_comm_method(num_tokens, vllm_config, is_draft_model=is_draft_model)
-    if not is_draft_model:
-        return default_route, {}
-
-    layers = getattr(getattr(vllm_config, "model_config", None), "draft_moe_quant_types", {})
+    """Select the batch and layer routes from the loaded draft's quantization types."""
+    speculative_config = getattr(vllm_config, "speculative_config", None)
+    model_config = (
+        getattr(vllm_config, "model_config", None)
+        if speculative_config is None
+        else getattr(speculative_config, "draft_model_config", None)
+    )
+    layers = getattr(model_config, "draft_moe_quant_types", {})
     quant_types = set(layers.values())
+    default_quant_type = getattr(model_config, "draft_moe_quant_type", QuantType.NONE)
+    if quant_types:
+        default_quant_type = next(iter(quant_types)) if len(quant_types) == 1 else QuantType.NONE
+    default_route = select_moe_comm_method(
+        num_tokens, vllm_config, is_draft_model=True, draft_moe_quant_type=default_quant_type
+    )
     if len(quant_types) <= 1 or not get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE_MXFP):
         return default_route, {}
 

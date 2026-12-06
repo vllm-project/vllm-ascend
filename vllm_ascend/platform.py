@@ -74,6 +74,8 @@ from vllm_ascend.utils import (
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, ParallelConfig, SpeculativeConfig, VllmConfig
     from vllm.utils import FlexibleArgumentParser
+
+    from vllm_ascend.ascend_forward_context import MoECommType
     from vllm.v1.attention.backends.mla.prefill.base import MLAPrefillBackend
     from vllm.v1.attention.backends.mla.prefill.selector import MLAPrefillSelectorConfig
     from vllm_ascend.ascend_config import AscendConfig
@@ -951,7 +953,8 @@ class NPUPlatform(Platform):
             get_mc2_mask,
             get_mrv2_draft_routing_config,
             get_mrv2_in_profile_run,
-            select_moe_comm_routes,
+            select_draft_moe_comm_routes,
+            select_moe_comm_method,
             use_cann_megamoe,
         )
         from vllm_ascend.ops.fused_moe.moe_comm_method import get_moe_comm_method
@@ -1007,11 +1010,13 @@ class NPUPlatform(Platform):
         # NOTE: Must use max_tokens_across_dp instead of num_tokens for MoE comm method selection
         # to ensure consistent communication method across all DP ranks
         draft_routing_config = get_mrv2_draft_routing_config()
-        moe_comm_type, draft_moe_comm_types = select_moe_comm_routes(
-            max_tokens_across_dp,
-            draft_routing_config or vllm_config,
-            is_draft_model=draft_routing_config is not None,
-        )
+        draft_moe_comm_types: dict[str, MoECommType | None] = {}
+        if draft_routing_config is None:
+            moe_comm_type = select_moe_comm_method(max_tokens_across_dp, vllm_config)
+        else:
+            moe_comm_type, draft_moe_comm_types = select_draft_moe_comm_routes(
+                max_tokens_across_dp, draft_routing_config
+            )
         moe_comm_method = get_moe_comm_method(moe_comm_type)
 
         mc2_mask = None
