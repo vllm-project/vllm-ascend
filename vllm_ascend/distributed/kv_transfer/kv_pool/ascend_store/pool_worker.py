@@ -229,6 +229,7 @@ class BaseKVPoolWorker(ABC):
         speculative_config = getattr(vllm_config, "speculative_config", None)
         use_eagle_fn = getattr(speculative_config, "use_eagle", None)
         self.use_eagle = use_eagle_fn() is True if callable(use_eagle_fn) else False
+        self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
         self.original_block_size = infer_group_block_sizes(vllm_config.cache_config.block_size, kv_cache_groups)
         self.cacheable_group_ids = infer_cacheable_group_ids(kv_cache_groups)
         self.grouped_block_size = infer_group_block_sizes(
@@ -482,6 +483,7 @@ class BaseKVPoolWorker(ABC):
             use_eagle=self.use_eagle,
             retention_interval=retention_interval,
             enable_partial_hash_hits=self.enable_partial_hash_hits,
+            num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
         )
 
     def _infer_group_uses_align_state(self) -> list[bool]:
@@ -1534,6 +1536,7 @@ class KVPoolWorker(BaseKVPoolWorker):
                 self.kv_role,
                 group_uses_align_state=self.group_uses_align_state,
                 enable_kv_event=self.enable_kv_events,
+                num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
                 worker=self if self.tp_mismatch else None,
                 sharded_mamba_group_ids=self.sharded_mamba_group_ids,
                 host_memory_group_ids=host_memory_group_ids,

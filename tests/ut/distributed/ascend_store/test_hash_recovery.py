@@ -78,6 +78,25 @@ def test_partial_full_hit_falls_back_to_recoverable_hbm_boundary():
     assert coord.find_partial_hit_tokens(hashes, 28, pool, hbm_hit_tokens=16) == 16
 
 
+def test_partial_lookup_reserves_all_mtp_lookahead_tokens():
+    coord = coordinator.AscendStoreCoordinator(
+        groups(),
+        16,
+        4,
+        group_block_sizes=[16, 16],
+        group_cache_families=["default", "default"],
+        use_eagle=True,
+        enable_partial_hash_hits=True,
+        num_hash_lookahead_tokens=2,
+    )
+    hashes = [BlockHash(bytes([i + 1]) * 8) for i in range(7)]
+    pool = coordinator.ExternalCachedBlockPool(4, {(g, bytes(hashes[-1])) for g in range(2)})
+
+    # The checkpoint at 28 can be reused once the prompt has both proof tokens.
+    assert coord.find_partial_hit_tokens(hashes, 30, pool, hbm_hit_tokens=16) == 28
+    assert coord.find_partial_hit_tokens(hashes, 29, pool, hbm_hit_tokens=16) == 16
+
+
 class ByteStore:
     requires_exists_before_put = True
 
@@ -198,6 +217,7 @@ def test_partial_tail_non_mamba_puts_follow_upstream_prompt_checkpoint(completed
         hash_block_size=4,
         lcm_block_size=16,
         use_eagle=True,
+        num_hash_lookahead_tokens=0,
         eagle_proof_margin_by_group={0: 4},
     )
     scheduler.grouped_block_size = [4, 16]
@@ -225,6 +245,7 @@ def test_partial_tail_non_mamba_puts_follow_upstream_eagle_drop(blocks, expected
         hash_block_size=4,
         lcm_block_size=16,
         use_eagle=True,
+        num_hash_lookahead_tokens=0,
         eagle_proof_margin_by_group={},
     )
     scheduler.grouped_block_size = [16, 16]
@@ -251,6 +272,7 @@ def finishing_tail():
         hash_block_size=4,
         lcm_block_size=16,
         use_eagle=True,
+        num_hash_lookahead_tokens=0,
         eagle_proof_margin_by_group={},
     )
     scheduler.grouped_block_size = [16, 16]
