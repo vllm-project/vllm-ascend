@@ -1,0 +1,16 @@
+pr: 24790
+entries:
+  - category: feature
+    text: >-
+      Added MiniCPM5-1B support on Ascend. It is a standard LlamaForCausalLM
+      checkpoint and runs on the generic Ascend Llama path in BF16 on a single
+      NPU, with no custom kernels.
+    model: MiniCPM5-1B
+    hardware: [A2]
+  - category: feature
+    text: >-
+      Added MiniCPM5-2B support on Ascend. It is a standard LlamaForCausalLM
+      checkpoint and runs on the generic Ascend Llama path in BF16 on a single
+      NPU, with no custom kernels.
+    model: MiniCPM5-2B
+    hardware: [A2]
