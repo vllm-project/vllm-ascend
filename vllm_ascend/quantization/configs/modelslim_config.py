@@ -77,6 +77,11 @@ _MXFP_C8_UNUSED_FA_SUFFIXES = (
     ".fa_k.offset",
 )
 _HIF8_C8_LAYER_QUANT_TYPE = "QK_HIF8_PER_TENSOR"
+# QFA INT8-GQA KV cache: per-layer quant_type in the ModelSlim description
+# (Q dynamic per-token, K dynamic per-token, V static per-head). The dtype
+# is the generic "int8"; the scheme is weight-driven.
+_QFA_INT8_LAYER_QUANT_TYPE = "QK_INT8_DYNAMIC_V_INT8"
+_QFA_INT8_LAYER_QUANT_TYPE_SUFFIX = ".self_attn.quant_type"
 
 
 def _map_modelslim_moe_weight_name(weight_name: str) -> str:
@@ -618,6 +623,17 @@ class AscendModelSlimConfig(QuantizationConfig):
                 self.quant_description.get("fa_quant_type", ""),
             )
             self.enable_fa_quant = False
+        if self.enable_qfa_int8_quant and self.enable_fa_quant:
+            # Same conflict as the MXFP8 case above: a ModelSlim fa3
+            # checkpoint declares fa_quant_type (FAKQuant legacy), which
+            # installs the fa_* -> MLA submodule regex renames that this
+            # dense GQA model has no consumer for. QFA INT8 owns fa_v.scale
+            # through the suffix map; stand FAKQuant down.
+            logger.warning_once(
+                "[quantization] fa_quant_type=%s is declared alongside the INT8-GQA KV cache; ignoring FAKQuant.",
+                self.quant_description.get("fa_quant_type", ""),
+            )
+            self.enable_fa_quant = False
         if self.enable_c8_quant:
             suffix_map.update(
                 {
@@ -635,6 +651,12 @@ class AscendModelSlimConfig(QuantizationConfig):
             # The remaining FAKQuant legacy tensors have no MXFP8 consumer.
             suffix_map[".fa_v.offset"] = None
             suffix_map.update(dict.fromkeys(_MXFP_C8_UNUSED_FA_SUFFIXES, None))
+        if self.enable_qfa_int8_quant:
+            # QFA INT8 keeps K dynamic (per-token descale inside the packet
+            # cache) but V uses the static per-head FP32 scale (fa_v.scale,
+            # the calibration channel; reuses FAKQuant's key name).
+            suffix_map[".fa_v.scale"] = ".attn.v_cache_scale"
+            suffix_map[".fa_v.offset"] = None
         if self.hif8_quant_layers:
             # The HIF8 recipe's symmetric per-tensor fa scales only have a
             # consumer (the HIF8 scheme) when hif8 is the selected cache
@@ -927,6 +949,12 @@ class AscendModelSlimConfig(QuantizationConfig):
                 from ..methods.kv_cache.mxfp_c8 import AscendC8MXFPKVCacheAttentionMethod
 
                 scheme = AscendC8MXFPKVCacheAttentionMethod(self.quant_description, prefix)
+            elif self.enable_qfa_int8_quant and self._is_full_attention_layer(layer):
+                # QFA INT8 KV cache: no recipe gate (the mxfp8 precedent);
+                # the checkpoint's fa_v.scale (per-head FP32) maps onto
+                # layer.v_cache_scale, or stays ones without those keys
+                # (uncalibrated fallback).
+                scheme = create_scheme_for_layer(_QFA_INT8_LAYER_QUANT_TYPE, prefix, "attention")
             elif self.is_hif8_quant_layer(runtime_prefix):
                 scheme = create_scheme_for_layer(_HIF8_C8_LAYER_QUANT_TYPE, prefix, "attention")
             else:
@@ -1022,6 +1050,21 @@ class AscendModelSlimConfig(QuantizationConfig):
         if vllm_config is None:
             return False
         return vllm_config.cache_config.cache_dtype == C8_MXFP_KV_CACHE_DTYPE
+
+    @property
+    def enable_qfa_int8_quant(self) -> bool:
+        """QFA INT8-GQA KV cache: weight-driven scheme detection.
+
+        True when the checkpoint's quant_model_description.json declares
+        QK_INT8_DYNAMIC_V_INT8 on attention layers. The dtype check
+        (``--kv-cache-dtype int8``) is the caller's responsibility -- this
+        property intentionally has no global-config dependency so it works
+        in any execution context (planning, worker, tests).
+        """
+        return any(
+            key.endswith(_QFA_INT8_LAYER_QUANT_TYPE_SUFFIX) and value == _QFA_INT8_LAYER_QUANT_TYPE
+            for key, value in self.quant_description.items()
+        )
 
     @property
     def _has_mxfp_c8_recipe(self) -> bool:
