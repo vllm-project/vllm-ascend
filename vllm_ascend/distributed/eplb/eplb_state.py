@@ -3,6 +3,7 @@
 
 """Ascend-owned extensions for the upstream EPLB state."""
 
+import inspect
 import sys
 import threading
 import time
@@ -71,6 +72,11 @@ def _configured_upstream_policy(name: str, policy: AbstractEplbPolicy | None) ->
         yield
     finally:
         policies.pop(name)
+
+
+def _upstream_from_mapping_accepts_valid_expert_count() -> bool:
+    """Return whether the selected vLLM uses the release mapping contract."""
+    return "num_valid_physical_experts" in inspect.signature(_eplb_state.EplbState.from_mapping).parameters
 
 
 def _get_pp_topology() -> tuple[int, int, Any | None]:
@@ -994,16 +1000,22 @@ class AscendEplbState(_eplb_state.EplbState):
         device: torch.device,
         parallel_config,
         expanded_physical_to_logical: torch.Tensor,
+        num_valid_physical_experts: int | None = None,
         policy: AbstractEplbPolicy | None = None,
     ) -> "AscendEplbState":
+        from_mapping_kwargs: dict[str, Any] = {
+            "model": model,
+            "model_config": model_config,
+            "device": device,
+            "parallel_config": parallel_config,
+            "expanded_physical_to_logical": expanded_physical_to_logical,
+        }
+        if _upstream_from_mapping_accepts_valid_expert_count():
+            if num_valid_physical_experts is None:
+                raise TypeError("num_valid_physical_experts is required by the selected vLLM release mapping contract")
+            from_mapping_kwargs["num_valid_physical_experts"] = num_valid_physical_experts
         with _configured_upstream_policy(parallel_config.eplb_config.policy, policy):
-            state = super().from_mapping(
-                model=model,
-                model_config=model_config,
-                device=device,
-                parallel_config=parallel_config,
-                expanded_physical_to_logical=expanded_physical_to_logical,
-            )
+            state = super().from_mapping(**from_mapping_kwargs)
         state._configured_policy = policy
         if policy is not None:
             state.policy = policy

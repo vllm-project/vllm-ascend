@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Hashable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -28,7 +29,13 @@ from vllm.logger import logger
 from vllm.platforms import current_platform
 from vllm.v1.worker.encoder_cudagraph import BudgetGraphMetadata, EncoderCudaGraphManager
 
-from vllm_ascend.utils import vllm_version_is, weak_ref_tensors
+from vllm_ascend.utils import weak_ref_tensors
+
+_ENCODER_SUPPORTS_CAPTURE_AXES = (
+    "axis_keys" in inspect.signature(EncoderCudaGraphManager._capture_budget_graph).parameters
+)
+# The verified vLLM commit and v0.34.0 predate cumulative-buffer padding.
+_ENCODER_SUPPORTS_PADDING_LOGIC = hasattr(EncoderCudaGraphManager, "_get_padding_logic")
 
 CaptureAxisKeys = tuple[Hashable, ...]
 EncoderGraphKey = tuple[str, int] | tuple[str, int, CaptureAxisKeys]
@@ -344,14 +351,17 @@ class EncoderAclGraphManager(EncoderCudaGraphManager):
             max_frames_per_batch,
         )
 
-        capture_inputs = self.model.prepare_encoder_cudagraph_capture_inputs(
+        capture_args = (
             token_budget,
             self.max_batch_size,
             max_frames_per_batch,
             self.device,
             self.dtype,
             path,
-            axis_keys,
+        )
+        capture_inputs = self.model.prepare_encoder_cudagraph_capture_inputs(
+            *capture_args,
+            *((axis_keys,) if _ENCODER_SUPPORTS_CAPTURE_AXES else ()),
         )
 
         values = capture_inputs.values
@@ -394,7 +404,7 @@ class EncoderAclGraphManager(EncoderCudaGraphManager):
             # Unlike graph-pool intermediates, this allocation lives outside
             # the graph pool and must remain strongly referenced (see #16794).
             output_buffer=output_buffer,
-            axis_keys=axis_keys,
+            **({"axis_keys": axis_keys} if _ENCODER_SUPPORTS_CAPTURE_AXES else {}),
         )
         graph_set = self._get_graph_set(path)
         graph_map_key = token_budget if not axis_keys else (token_budget, axis_keys)
@@ -432,7 +442,6 @@ class EncoderAclGraphManager(EncoderCudaGraphManager):
                 return self.model.encoder_eager_forward(mm_kwargs, path=path)
 
         shared_keys = self._shared_input_keys.get((path, axis_keys), ())
-        release = vllm_version_is("0.34.0")
         for key, buf in graph_meta.input_buffers.items():
             src = replay.values.get(key)
             if src is None:
@@ -445,10 +454,11 @@ class EncoderAclGraphManager(EncoderCudaGraphManager):
             if src.ndim == 0:
                 buf.copy_(src)
             else:
-                if release:
-                    padding_logic = self.config.padding_logics.get(key, self._copy_padded_buffer)
-                else:
-                    padding_logic = self._get_padding_logic(self.config, key)
+                padding_logic = (
+                    self._get_padding_logic(self.config, key)
+                    if _ENCODER_SUPPORTS_PADDING_LOGIC
+                    else self.config.padding_logics.get(key, self._copy_padded_buffer)
+                )
                 padding_logic(buf, src)
 
         cu_seqlens = graph_meta.input_buffers.get("cu_seqlens")
