@@ -40,6 +40,7 @@ estimated_times:
   tests/e2e/pull_request/one_card/_310p/test_vl_model_310p.py: 340
   tests/e2e/pull_request/one_card/aclgraph/test_device_metadata.py: 100
   tests/e2e/pull_request/one_card/aclgraph/test_qli_metadata_a5.py: 50
+  tests/e2e/pull_request/one_card/compile/test_aot_cache_restart.py: 600
   tests/e2e/pull_request/one_card/compile/test_graphex_norm_quant_fusion.py: 140
   tests/e2e/pull_request/one_card/compile/test_graphex_qknorm_rope_fusion.py: 160
   tests/e2e/pull_request/one_card/compile/test_graphex_qkvnorm_rope_fusion.py: 160

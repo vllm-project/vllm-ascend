@@ -24,6 +24,25 @@ from vllm_ascend.distributed.kv_transfer.utils.utils import concat_uint64_chunks
 from .helpers import make_full_spec, make_metadata_groups, make_pp_metadata, make_sfa_indexer_spec
 
 
+@pytest.mark.parametrize("stage_layers", [("layer0",), ("layer1",)])
+def test_layerwise_push_prefill_pipeline_to_tp8(monkeypatch, stage_layers):
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_worker import MooncakePushConnectorWorker
+
+    worker = _MemFabricPushWorker.__new__(_MemFabricPushWorker)
+    worker.tp_size, worker.pcp_size, worker.pp_size, worker.dcp_size = 1, 8, 2, 1
+    worker._layer_indices = dict.fromkeys(stage_layers, 0)
+    pp = NS(hisparse_host_layers=("layer0", "layer1"), layer_names=("layer0", "layer1"))
+    remote = NS(tp_size=8, pcp_size=1, pp_size=1, dcp_size=1, metadata_by_pp_rank={0: pp})
+    monkeypatch.setattr(MooncakePushConnectorWorker, "_get_remote_metadata", lambda self, params: remote)
+    assert worker._get_remote_metadata({}) is remote
+    worker._layer_indices = {"unknown": 0}
+    with pytest.raises(ValueError, match="transfer layers differ"):
+        worker._get_remote_metadata({})
+    remote.dcp_size = 2
+    with pytest.raises(ValueError, match="DCP=1"):
+        worker._get_remote_metadata({})
+
+
 def _flatten_chunks(
     local: list[npt.NDArray[np.uint64]],
     peer: list[npt.NDArray[np.uint64]],

@@ -407,6 +407,26 @@
 #       1. Remove the prefix lookup override when v0.34.0 support is dropped.
 #       2. Remove this patch once upstream accept 46892 pr or fixed the bug by other pr.
 #
+# ** File: platform/patch_mega_aot.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `vllm.envs.environment_variables["VLLM_USE_MEGA_AOT_ARTIFACT"]`
+#    Why:
+#       vLLM enables Mega AOT artifacts by default on newer PyTorch releases,
+#       but AscendCompiler does not return serializable Inductor artifacts.
+#       Cached models can therefore reload with missing subgraph callables.
+#    How:
+#       Disable the existing Mega AOT getter for the lifetime of each Ascend
+#       process, before cache hashing and compilation. Keep ordinary FX-based
+#       AOT caching and graph execution enabled. This is a startup-only,
+#       idempotent registry override, with no per-request state or toggling.
+#    Related PR (if no, explain why):
+#       No upstream fix is linked; this provides the Ascend compatibility guard
+#       while compiler-aware fallback needs an upstream design.
+#    Future Plan:
+#       Add compiler capability checks and complete-artifact validation to
+#       upstream vLLM, then remove this override once supported versions use
+#       the FX-based fallback for compilers without Mega AOT serialization.
+#
 # ** 17. File: platform/patch_pp_mtp.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.config.model.ModelConfig.verify_with_parallel_config`

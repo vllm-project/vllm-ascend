@@ -160,6 +160,10 @@ TITLES = {
         "en": "Qwen3.8-Flash-Next",
         "zh": "Qwen3.8-Flash-Next",
     },
+    "tutorials/models/Qwen4-35B-A3B.md": {
+        "en": "Qwen4-35B-A3B (Experimental)",
+        "zh": "Qwen4-35B-A3B (实验性支持)",
+    },
     "tutorials/models/Qwen3-Omni-30B-A3B-Thinking.md": {
         "en": "Qwen3-Omni-30B-A3B-Thinking",
         "zh": "Qwen3-Omni-30B-A3B-Thinking",

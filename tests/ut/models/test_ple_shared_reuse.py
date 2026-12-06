@@ -98,10 +98,10 @@ def test_shared_config_fails_closed_and_ignores_auto_dp_sharing(monkeypatch):
 
     from vllm_ascend import ascend_config
 
-    shared = SimpleNamespace(backend="a3", endpoint="host:1")
+    shared = SimpleNamespace(backend="a3", endpoints=["host:1"])
     monkeypatch.setattr(ascend_config, "get_ascend_config", lambda: SimpleNamespace(shared_engram=shared))
     config = SimpleNamespace(
-        additional_config={"shared_engram": {"backend": "a3", "endpoint": "host:1"}},
+        additional_config={"shared_engram": {"backend": "a3", "endpoints": ["host:1"]}},
         use_v2_model_runner=True,
         shutdown_timeout=30,
         load_config=SimpleNamespace(load_format="auto"),
@@ -121,6 +121,9 @@ def test_shared_config_fails_closed_and_ignores_auto_dp_sharing(monkeypatch):
         type("Filtering", (), {"__dataclass_fields__": {"filter_unused_per_tensor": None}}),
     )
     assert ple.shared_ple_config(config) is shared
+    shared.endpoints = ["host:1", "host:2"]
+    with pytest.raises(ValueError, match="exactly one owner endpoint"):
+        ple.shared_ple_config(config)
 
 
 def test_registered_owner_closes_after_later_model_failure(monkeypatch):
@@ -379,6 +382,7 @@ def test_existing_owner_cli_selects_qwen_checkpoint(checkpoint, monkeypatch, bac
         retained = []
         pending_handlers = 0
         lock = threading.Lock()
+        shard = {"index": 0, "count": 1}
 
         def __init__(self, *args, metadata, table_loader, **kwargs):
             assert metadata == ple.PLECheckpoint(root).metadata()
@@ -425,6 +429,11 @@ def test_existing_owner_cli_selects_qwen_checkpoint(checkpoint, monkeypatch, bac
     assert events == (
         ["construct", "load", "ready", "close"] if backend == "a3" else ["construct", "shutdown", "close"]
     )
+    events.clear()
+    sys.argv += ["--shard-count", "2"]
+    with pytest.raises(ValueError, match="does not support sharded owners"):
+        cli.main()
+    assert events == []
 
 
 def test_remote_preparation_rejects_capture_before_fence_or_transfer(monkeypatch):

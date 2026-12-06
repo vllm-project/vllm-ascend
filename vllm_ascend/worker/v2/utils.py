@@ -1,6 +1,6 @@
 from collections.abc import Callable, Iterable
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
@@ -113,6 +113,20 @@ class AscendV2KVBlockZeroer(KVBlockZeroer):
             zeroer.warmup(num_kv_blocks)
 
 
+# TODO(vllm-project/vllm-ascend#24634): Remove this entry and the surrounding
+# C8 V-scale refill/zeroer workarounds once quant_flash_attn supports passing
+# static per-channel layer.v_cache_scale directly instead of reading it from
+# paged 6-D kv_cache[3] blocks.
+@dataclass(slots=True)
+class C8VScaleCacheEntry:
+    """Per-layer C8_MXFP static V-scale source, paged cache view, and host copy."""
+
+    value_scale: torch.Tensor
+    value_scale_cache: torch.Tensor
+    kernel_blocks_per_page: int
+    value_scale_cpu: torch.Tensor
+
+
 class C8KVBlockZeroer:
     """Zero recycled blocks via a delegate, then restore static C8 V scales.
 
@@ -123,7 +137,7 @@ class C8KVBlockZeroer:
     unwrapped on shutdown) and optional (restore-only when no zeroer exists).
     """
 
-    def __init__(self, delegate: Any, entries: list[tuple[Any, Any, int]], fill: Callable) -> None:
+    def __init__(self, delegate: Any, entries: list[C8VScaleCacheEntry], fill: Callable) -> None:
         self.delegate = delegate
         self.entries = entries
         self.fill = fill
@@ -141,17 +155,18 @@ class C8KVBlockZeroer:
         if not block_ids:
             return
         # Validate the whole batch before any device write.
-        for _, cache, ratio in self.entries:
-            num_blocks = cache.shape[0] // ratio
+        for entry in self.entries:
+            num_blocks = entry.value_scale_cache.shape[0] // entry.kernel_blocks_per_page
             for block_id in block_ids:
                 if block_id < 0 or block_id >= num_blocks:
                     raise IndexError(f"C8 physical block ID out of range: {block_id}")
         if self.delegate is not None:
             self.delegate.zero_block_ids(block_ids)
-        for value_scale, value_scale_cache, ratio in self.entries:
+        for entry in self.entries:
+            ratio = entry.kernel_blocks_per_page
             for block_id in block_ids:
                 start = block_id * ratio
-                self.fill(value_scale, value_scale_cache[start : start + ratio])
+                self.fill(entry.value_scale, entry.value_scale_cache[start : start + ratio])
 
 
 if TYPE_CHECKING:
