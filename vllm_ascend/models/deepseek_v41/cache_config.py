@@ -48,8 +48,44 @@ def uses_a5_packed_cache() -> bool:
     return get_current_hardware_profile().supports(HardwareCapability.DSV41_PACKED_CACHE)
 
 
-def make_swa_cache_spec(*, block_size, window_size, head_size, dtype, cache_dtype, bounded_replay=False):
-    if uses_a5_packed_cache():
+def use_v41_packed_cache(vllm_config=None) -> bool:
+    """Whether V4.1 uses the A5 packed cache ABI.
+
+    An explicit bf16 request selects the non-packed BF16 layout, matching
+    DeepSeek-V4. ``auto`` keeps the existing A5 packed behavior.
+    """
+    if vllm_config is None:
+        return uses_a5_packed_cache()
+    cache_config = getattr(vllm_config, "cache_config", None)
+    cache_dtype = str(getattr(cache_config, "cache_dtype", "auto")).lower()
+    if cache_dtype in ("bfloat16", "bf16"):
+        return False
+    return uses_a5_packed_cache()
+
+
+def get_v41_packed_cache_ops(vllm_config=None):
+    """Packed-cache device ops, or None when the non-packed BF16 layout is active."""
+    cache_config = getattr(vllm_config, "cache_config", None)
+    if cache_config is not None and not use_v41_packed_cache(vllm_config):
+        return None
+    from vllm_ascend.device.device_op import DeviceOperator
+
+    return DeviceOperator.get_dsv41_packed_cache_ops()
+
+
+def make_swa_cache_spec(
+    *,
+    block_size,
+    window_size,
+    head_size,
+    dtype,
+    cache_dtype,
+    bounded_replay=False,
+    use_packed: bool | None = None,
+):
+    if use_packed is None:
+        use_packed = uses_a5_packed_cache()
+    if use_packed:
         if head_size != MLA_HEAD_DIM:
             raise ValueError(f"A5 DeepSeek V4.1 requires head size {MLA_HEAD_DIM}, got {head_size}")
         # FP8 values followed by one BF16 scale per 32 values.
@@ -69,8 +105,10 @@ def make_swa_cache_spec(*, block_size, window_size, head_size, dtype, cache_dtyp
     )
 
 
-def make_mla_cache_spec(*, block_size, head_size, compress_ratio):
-    if uses_a5_packed_cache():
+def make_mla_cache_spec(*, block_size, head_size, compress_ratio, use_packed: bool | None = None):
+    if use_packed is None:
+        use_packed = uses_a5_packed_cache()
+    if use_packed:
         if head_size != MLA_HEAD_DIM:
             raise ValueError(f"A5 DeepSeek V4.1 requires head size {MLA_HEAD_DIM}, got {head_size}")
         # Two FP4 values per byte, followed by one BF16 scale per 16 values.
@@ -91,8 +129,10 @@ def make_mla_cache_spec(*, block_size, head_size, compress_ratio):
     )
 
 
-def make_index_cache_spec(*, block_size, head_size, compress_ratio):
-    if uses_a5_packed_cache():
+def make_index_cache_spec(*, block_size, head_size, compress_ratio, use_packed: bool | None = None):
+    if use_packed is None:
+        use_packed = uses_a5_packed_cache()
+    if use_packed:
         if head_size != INDEX_HEAD_DIM:
             raise ValueError(f"A5 DeepSeek V4.1 requires head size {INDEX_HEAD_DIM}, got {head_size}")
         scale_dim = head_size // 32
