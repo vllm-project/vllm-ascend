@@ -14,9 +14,11 @@ import random
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
+from functools import lru_cache
 from statistics import fmean
 from typing import Any
 
+import pytest
 import regex as re
 
 HITS_METRIC = "vllm:external_prefix_cache_hits"
@@ -321,6 +323,9 @@ def run_pool_hit_sequence(
     reset_local_cache: bool = False,
     check_output: bool = True,
     answer_secret: str | None = None,
+    pressure_prompts: list[list[int]] | None = None,
+    spill_device: str | None = None,
+    storage_io_strict: bool = False,
     tolerance: float = 0.9,
     tag: str = "",
 ) -> dict[str, Any]:
@@ -330,7 +335,17 @@ def run_pool_hit_sequence(
     ``answer_secret`` asserts the cold and hit answers. ``replicas`` scales with
     DP size. ``lcm_block_size`` / ``expected_hit_tokens`` enable exact hit-token
     checks. ``reset_local_cache`` is for hybrid cases. ``check_output=False``
-    skips H3 (DSpark and dummy-weight cases).
+    skips H3 (DSpark and dummy-weight cases). ``pressure_prompts`` are distinct
+    cold prompts generated between R1 and R2: tier-3 (DRAM+SSD) cases use them
+    to push the oldest pages - the shared prefix - past the pool's eviction
+    watermark and down to the storage tier, so R2/R3 keep the full expected
+    hit count only when the storage tier serves the spilled pages back. They
+    must be independent payloads, which ``assert_distinct_prompts`` enforces:
+    a prompt that repeats the cold write reuses its external keys and never
+    grows the working set. ``spill_device`` adds block-device I/O counters
+    around the pressure and hit rounds so a run reports (and, with
+    ``storage_io_strict``, asserts) that the storage tier really was written to
+    and read back.
     """
     prompt_a = prompt_ids if prompt_ids is not None else build_pool_prompts(prompt_tokens)[0]
     prompt_b = build_pool_prompts(prompt_tokens)[1]
@@ -378,8 +393,23 @@ def run_pool_hit_sequence(
         )
 
     # R1: cold start writes the pool; writes are visible when generate() returns.
+    if pressure_prompts:
+        assert_distinct_prompts(prompt_a, pressure_prompts, tag=tag)
+    spill_io_before = block_device_io_sectors(spill_device) if spill_device else None
     cold, cold_texts = _generate(prompt_a)
     snap1 = snapshot_metrics(runner)
+
+    # Tier-3 pressure (optional): distinct cold prompts between R1 and R2 push
+    # the DRAM tier past its eviction watermark, spilling the oldest pages -
+    # the shared prefix - down to the storage tier. The pressure prompts are
+    # disjoint content, so they add no external hits to the R1->R2 delta.
+    for index, pressure_ids in enumerate(pressure_prompts or []):
+        _generate(pressure_ids)
+        print(
+            f"[kv_pool_pressure] {tag} {index + 1}/{len(pressure_prompts)} tokens={len(pressure_ids)}",
+            flush=True,
+        )
+    spill_io_pressure = block_device_io_sectors(spill_device) if spill_device else None
 
     # R2: first hit
     hit_1, hit_1_texts = _generate(prompt_a)
@@ -394,6 +424,15 @@ def run_pool_hit_sequence(
     ratio_r3 = _assert_hit(snap2, snap3, "R3")
     if check_output:
         _assert_outputs(cold, hit_2, "R3")
+    if spill_device:
+        report_storage_io(
+            spill_device,
+            before=spill_io_before,
+            after_pressure=spill_io_pressure,
+            after_hits=block_device_io_sectors(spill_device),
+            strict=storage_io_strict,
+            tag=tag,
+        )
 
     if answer_secret is not None:
         for round_tag, texts in (("R1", cold_texts), ("R2", hit_1_texts), ("R3", hit_2_texts)):
@@ -432,9 +471,200 @@ def run_pool_hit_sequence(
     return summary
 
 
+# --- Tier-3 (DRAM + SSD) pool helpers ---------------------------------------
+# A tier-3 pool spills the pages its DRAM tier evicts to a raw block device
+# through UBS IO. A loop node bind-mounted into the container without a losetup
+# backing file opens fine but fails every write (HYBM ReceiveCqe cqeErrorCode
+# 261 on the 2026-11-24 A2 CI runs), so only a device with real backing storage
+# may be reported and a host without one must skip instead of failing.
+GIB = 1024**3
+BLOCK_SECTOR_BYTES = 512
+UBSIO_DISK_MIN_BYTES = 8 * GIB
+UBSIO_LOOP_CANDIDATES = 8
+
+
+def loop_device_capacity_bytes(device: str) -> int:
+    """Backing-storage capacity of a block device in bytes, 0 when it has none."""
+    name = device.rsplit("/", 1)[-1]
+    try:
+        with open(f"/sys/block/{name}/size", encoding="ascii") as handle:
+            return int(handle.read().strip()) * BLOCK_SECTOR_BYTES
+    except (OSError, ValueError):
+        return 0
+
+
+def probe_ubsio_disk() -> str | None:
+    """First /dev/loop[0-7] with at least ``UBSIO_DISK_MIN_BYTES`` of backing.
+
+    Every candidate's capacity is printed so a tier-3 outcome stays diagnosable
+    from the pytest output alone. ``None`` means the host has no usable device.
+    """
+    candidates = [f"/dev/loop{index}" for index in range(UBSIO_LOOP_CANDIDATES) if os.path.exists(f"/dev/loop{index}")]
+    usable: str | None = None
+    for device in candidates:
+        capacity = loop_device_capacity_bytes(device)
+        print(f"[kv_pool_ssd] UBS IO loop probe: {device} backing={capacity / GIB:.1f}GB", flush=True)
+        if usable is None and capacity >= UBSIO_DISK_MIN_BYTES:
+            usable = device
+    if usable is None:
+        print(
+            "[kv_pool_ssd] UBS IO loop probe: no /dev/loop[0-7] with backing storage",
+            flush=True,
+        )
+    else:
+        print(f"[kv_pool_ssd] UBS IO loop probe -> {usable}", flush=True)
+    return usable
+
+
+@lru_cache(maxsize=1)
+def get_ubsio_disk() -> str | None:
+    """Raw UBS IO block device for the storage tier, resolved once on first use.
+
+    Deferring the probe keeps pytest's collection phase free of block-device
+    I/O. ``KV_POOL_MEMCACHE_UBSIO_DISK`` overrides it; an override is trusted
+    for its path but still has to report enough capacity in ``require_ubsio_disk``.
+    """
+    override = os.environ.get("KV_POOL_MEMCACHE_UBSIO_DISK", "")
+    if override:
+        print(f"[kv_pool_ssd] UBS IO disk from KV_POOL_MEMCACHE_UBSIO_DISK: {override}", flush=True)
+        return override
+    return probe_ubsio_disk()
+
+
+DISKSTAT_SECTORS_READ = 2
+DISKSTAT_SECTORS_WRITTEN = 6
+
+
+def block_device_io_sectors(device: str) -> tuple[int, int] | None:
+    """(sectors read, sectors written) of a block device, None when unreadable."""
+    name = device.rsplit("/", 1)[-1]
+    try:
+        with open(f"/sys/block/{name}/stat", encoding="ascii") as handle:
+            fields = handle.read().split()
+        return int(fields[DISKSTAT_SECTORS_READ]), int(fields[DISKSTAT_SECTORS_WRITTEN])
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def assert_distinct_prompts(reference: Sequence[int], samples: Sequence[Sequence[int]], *, tag: str = "") -> None:
+    """Each pressure prompt must be an independent payload, not a repeat of the cold write.
+
+    A pressure prompt that repeats the cold-write token sequence reuses the same
+    external keys after the local cache reset, so it adds no KV payload and never
+    grows the working set the eviction watermark relies on.
+    """
+    reference_ids = list(reference)
+    for index, sample in enumerate(samples):
+        assert list(sample) != reference_ids, (
+            f"[{tag}] pressure prompt {index} repeats the cold-write token sequence; "
+            "it reuses the same external keys and cannot grow the working set"
+        )
+    for left in range(len(samples)):
+        for right in range(left + 1, len(samples)):
+            assert list(samples[left]) != list(samples[right]), (
+                f"[{tag}] pressure prompts {left} and {right} are identical"
+            )
+    print(
+        f"[kv_pool_ssd] {tag} {len(samples)} pressure prompts are distinct from the cold write",
+        flush=True,
+    )
+
+
+def report_storage_io(
+    device: str,
+    *,
+    before: tuple[int, int] | None,
+    after_pressure: tuple[int, int] | None,
+    after_hits: tuple[int, int] | None,
+    strict: bool = False,
+    tag: str = "",
+) -> None:
+    """Report, and with ``strict`` assert, that the storage tier was written and read back.
+
+    Counters come from ``/sys/block/<name>/stat``: sectors written have to grow
+    across the pressure prompts and sectors read across the hit rounds when the
+    pages really spilled to the device and were reloaded from it. ``strict``
+    turns the observation into a gate; it stays off until a nightly shows the
+    counters moving, because a write-back cache can hide the flush inside the
+    sampled window and the storage tier may sit behind its own memory cache.
+    """
+    if before is None or after_pressure is None or after_hits is None:
+        print(
+            f"[kv_pool_ssd] {tag} storage I/O counters unreadable for {device!r}; spill evidence skipped",
+            flush=True,
+        )
+        return
+    written = after_hits[1] - before[1]
+    read_back = after_hits[0] - after_pressure[0]
+    print(
+        f"[kv_pool_ssd] {tag} storage tier {device}: wrote {written} sectors across pressure+R2/R3, "
+        f"read {read_back} sectors across R2/R3",
+        flush=True,
+    )
+    if strict:
+        assert written > 0, f"[{tag}] storage tier {device!r} recorded no writes; the pressure prompts never spilled"
+        assert read_back > 0, (
+            f"[{tag}] storage tier {device!r} recorded no reads; the hit rounds were served from DRAM only"
+        )
+
+
+def require_ubsio_disk() -> str:
+    """Device the storage tier must use, skipping the test when it is unusable."""
+    device = get_ubsio_disk()
+    if device is None or not os.path.exists(device):
+        pytest.skip(
+            "memcache tier-3 needs a raw UBS IO block device (dedicated, no mount point, "
+            "no filesystem signature; provision a loop device on the host with losetup and "
+            f"pass it into the container, or set KV_POOL_MEMCACHE_UBSIO_DISK); probed "
+            f"{device!r}"
+        )
+    capacity = loop_device_capacity_bytes(device)
+    if capacity < UBSIO_DISK_MIN_BYTES:
+        pytest.skip(
+            f"memcache tier-3 needs at least {UBSIO_DISK_MIN_BYTES // GIB} GiB on {device!r} "
+            f"(a loop node without a losetup backing file fails every write); found "
+            f"{capacity / GIB:.1f} GiB"
+        )
+    return device
+
+
+def derive_eviction_watermarks(
+    *,
+    tier_mb: int,
+    prompt_mb_per_rank: int,
+    pressure_prompts: int = 2,
+    target_spill_fraction: float = 0.20,
+    high_env: str | None = None,
+    low_env: str | None = None,
+) -> tuple[int, int]:
+    """Eviction watermarks (percent) that make the pressure prompts, and only them, spill.
+
+    ``tier_mb`` is the DRAM tier size per rank and ``prompt_mb_per_rank`` the
+    planning estimate of one prompt's pool payload per rank, so the high
+    watermark sits just below the cold write plus ``pressure_prompts`` prompts
+    and the crossings happen inside the last pressure prompt; the low watermark
+    frees ``target_spill_fraction`` of the tier. Both are overridable through
+    ``high_env`` / ``low_env`` so a measured run can recalibrate without a code
+    change - do that when the storage tier stops spilling or the perf phase
+    starts churning.
+    """
+    derived_high = prompt_mb_per_rank * (1 + pressure_prompts) * 100 // tier_mb
+    high = int(os.environ[high_env]) if high_env and high_env in os.environ else derived_high
+    derived_low = high - max(1, round(target_spill_fraction * prompt_mb_per_rank * 100 / tier_mb))
+    low = int(os.environ[low_env]) if low_env and low_env in os.environ else derived_low
+    return high, low
+
+
 # --- A/B runner -------------------------------------------------------------
 
 AB_THROUGHPUT_LIMIT = 0.85
+# The three-tier cases pass this instead: spilled pages reload through the
+# storage tier, which costs throughput without being a pool defect. The four
+# nightly runs measured so far put the A/B ratio between 0.880 and 0.976
+# (deltas -2.4% to -12.0%), so 0.80 still leaves room for the storage tier while
+# failing a pool that gives up more than a fifth of the control leg. The
+# DRAM-only cases keep the tighter 0.85 default.
+TIER3_THROUGHPUT_LIMIT = 0.80
 # 2 warmup rounds of 2 requests, 1 s settle, then 8 waves of 16 requests. The
 # first 3 waves are discarded because pool write-back and scheduler state take
 # longer than one wave to settle, so only waves 4-8 (80 requests) are timed.
@@ -746,6 +976,7 @@ def run_pool_ab(
     perf_reset_local: bool = False,
     perf_seed_concurrency: bool = False,
     perf_assert_equal_hits: bool = False,
+    throughput_limit: float = AB_THROUGHPUT_LIMIT,
     gate: bool = True,
     pool_first: bool = False,
     acceptance_ratio: float | None = None,
@@ -831,6 +1062,13 @@ def run_pool_ab(
     empty = LegResult(False, 0.0, [], 0.0, _env_fingerprint())
     a_result = a.result or empty
     b_result = b.result or empty
+    # Cross-leg identity compares the pool leg against the local leg token for
+    # token. With speculative decoding enabled an accept/reject flip on a
+    # top-1/top-2 boundary can diverge a whole suffix without any KV problem
+    # (measured on the A2 DSV4.1 DSpark case: 9 tokens differing from index 7
+    # while the exact hit count and both semantic answers passed), so cases that
+    # may run with speculation keep this off and rely on the answer-secret and
+    # accuracy gates instead.
     token_diff = (
         token_identity and a.result is not None and b.result is not None and a_result.outputs != b_result.outputs
     )
@@ -846,10 +1084,11 @@ def run_pool_ab(
             f"B={perf_probe['b']['hits']}; the A/B throughput is not comparable",
             flush=True,
         )
+    # Tier-3 (DRAM+SSD) legs pass a looser ``throughput_limit``: spilled pages
+    # reload through the storage tier, which costs throughput without being a
+    # pool defect (the GLM tier-3 calibration in PR #23741 uses 0.25-0.50).
     perf_bad = (not perf_invalid) and (
-        a.result is not None
-        and b.result is not None
-        and a_result.throughput < b_result.throughput * AB_THROUGHPUT_LIMIT
+        a.result is not None and b.result is not None and a_result.throughput < b_result.throughput * throughput_limit
     )
     if token_diff:
         _report_token_diff(a_result, b_result)
