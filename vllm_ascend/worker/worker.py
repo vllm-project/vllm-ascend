@@ -480,6 +480,34 @@ class NPUWorker(GPUWorker):
     def _start_weight_update(self, is_draft: bool = False) -> None:
         self._check_nz_disabled()
         super()._start_weight_update(is_draft=is_draft)
+        if not is_draft and getattr(envs, "VLLM_RELOAD_MODE", None) == "direct":
+            # A fused projection can span several transport chunks. Reset only
+            # after the inherited start has accepted this new transaction.
+            begin = getattr(self.model_runner.get_model(), "begin_checkpoint_weight_update", None)
+            if callable(begin):
+                try:
+                    begin()
+                except BaseException:
+                    self._end_weight_update(refresh=False)
+                    raise
+
+    def finish_weight_update(self) -> None:
+        if (
+            self._weight_update_active
+            and not self._weight_update_is_draft
+            and getattr(envs, "VLLM_RELOAD_MODE", None) == "direct"
+        ):
+            validate = getattr(self.model_runner.get_model(), "validate_checkpoint_weight_update", None)
+            if callable(validate):
+                try:
+                    with set_current_vllm_config(self.vllm_config):
+                        validate()
+                except BaseException:
+                    # Keep the inherited incomplete-update marker, but allow
+                    # a new full transaction to repair the checkpoint.
+                    self._end_weight_update(refresh=False)
+                    raise
+        super().finish_weight_update()
 
     def finish_weight_update(self) -> None:
         super().finish_weight_update()
