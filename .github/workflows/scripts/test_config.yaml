@@ -60,6 +60,7 @@ curated_tests:
     - tests/e2e/pull_request/four_card_a5/pool/test_deepseek_v4_1_pool_mooncake.py
     - tests/e2e/pull_request/four_card_a5/pool/test_pool_ssd_hit.py
     - tests/e2e/pull_request/four_card_a5/pool/test_glm5_3_flash_pool.py
+    - tests/e2e/pull_request/one_card/kv_pool/test_qwen38_mooncake_pool_ab_a5.py
 
 # === Skipped Tests ===
 # Removed from any selection after directory scanning, so they are never
@@ -133,6 +134,9 @@ runner_mapping:
     default: a5-4
   # Match the four-device Ascend 950 PD validation environment.
   tests/e2e/pull_request/four_card/test_glm5_3_flash_pd\.py$:
+    default: a5-4
+  # A5 single-card Qwen3.8 pool: TP1 uses one die on the smallest A5 runner.
+  tests/e2e/pull_request/one_card/kv_pool/test_qwen38_mooncake_pool_ab_a5\.py$:
     default: a5-4
   # Sparse KV offload native ops require A3, even for the TP=1 runner test.
   tests/e2e/pull_request/one_card/test_sparse_kv_offload_lifecycle\.py$:
