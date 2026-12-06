@@ -260,9 +260,12 @@ class AscendLargeHeadAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
         """True for uniform decode or verify-width steps over a paged cache.
 
         These are the only layouts with a large-head graph to rebind into.
-        Pure prefills, mixed prefill/decode batches and non-causal steps keep
-        an empty strategy and use the base backend's per-request layout.
+        Pure prefills keep an empty strategy and use the base backend; other
+        decode-like shapes are routed to the eager PA path by
+        ``_attach_large_head_metadata``.
         """
+        if getattr(metadata, "num_prefills", 0) > 0 or getattr(metadata, "num_decodes", 0) == 0:
+            return False
         if not metadata.causal or metadata.block_tables is None:
             return False
         if metadata.attn_state == AscendAttentionState.PrefillNoCache:
@@ -292,7 +295,24 @@ class AscendLargeHeadAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
             return
 
         if not self._large_head_eligible(metadata):
-            # Pure prefill / mixed batch: the base backend owns these shapes.
+            if getattr(metadata, "num_decodes", 0) == 0:
+                # Pure prefill: the base backend owns the 512-dim prefill path.
+                return
+            if not metadata.causal:
+                raise RuntimeError(
+                    "Large-head layers do not support non-causal decode batches; "
+                    "this shape must not be routed to the large-head backend."
+                )
+            # Decode-like shapes FA4 cannot take (mixed batches, non-uniform
+            # verify widths, ...) go through the per-token eager PA path.
+            metadata.large_head_strategy = LARGE_HEAD_STRATEGY_PA
+            if not expand_pa_per_token_rows(metadata):
+                raise RuntimeError(
+                    "A decode batch with head_dim=512 needs the one-query-per-row PA view, "
+                    "but the metadata layout could not be expanded "
+                    f"(actual_seq_lengths_q={metadata.actual_seq_lengths_q}, "
+                    f"seq_lens_list={metadata.seq_lens_list})."
+                )
             return
 
         if self._use_fa4():
@@ -415,6 +435,10 @@ class AscendLargeHeadAttentionBackendImpl(AscendAttentionBackendImpl):
         if strategy == LARGE_HEAD_STRATEGY_FA4 and fa4_available():
             return LARGE_HEAD_STRATEGY_FA4
         if strategy == LARGE_HEAD_STRATEGY_PA:
+            return LARGE_HEAD_STRATEGY_PA
+        if getattr(attn_metadata, "num_decodes", 0) > 0:
+            # Decode-like shapes FA4 cannot take fall back to the per-token PA
+            # path instead of the base backend.
             return LARGE_HEAD_STRATEGY_PA
         return None
 

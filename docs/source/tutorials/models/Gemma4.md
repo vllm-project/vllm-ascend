@@ -344,7 +344,7 @@ Recommended tuning order:
 | Tensor parallelism | `--tensor-parallel-size` | Splits model computation across multiple NPUs. | Adjust according to model size and available devices. |
 | Expert parallelism | `--enable-expert-parallel` | Distributes experts for MoE variants. | Enable only for MoE deployment plans that use EP. |
 | MXFP4 quantization | `--quantization ascend` | Reduces weight and activation memory and uses Ascend MXFP4 operators. | Required for the MXFP4 checkpoints; omit it for BF16 weights. |
-| Large-head MTP paged verify | `--additional-config '{"large_head_paged_verify_config": {"enabled": true}}'` | Enables Gemma4 MTP speculative decoding on head_dim=512 verify layers. | FULL cudagraph uses expanded PagedAttention; other graph modes use flash-attention-npu v4. |
+| Large-head MTP paged verify | `--additional-config '{"large_head_paged_verify_config": {"enabled": true}}'` | Enables Gemma4 MTP speculative decoding on head_dim=512 verify layers. | FULL cudagraph uses expanded PagedAttention; other graph modes use flash-attention-npu v4. Validated on Atlas A2/A3 with FULL cudagraph; 950PR&950DT is not enabled by this option yet. |
 
 ## 10 FAQ
 
@@ -380,4 +380,4 @@ For common environment, installation, and general parameter issues, refer to [Pu
 
 **Cause:** The head_dim=512 global-attention layers need the opt-in large-head paged-verify backend. The default shared FIA TND path rejects this head dimension.
 
-**Solution:** Add `--additional-config '{"large_head_paged_verify_config": {"enabled": true}}'` to the serving command. When flash-attention-npu v4 is not installed, set `"backend": "pa"` to keep the PagedAttention fallback. The deprecated `b1_paged_verify_config` key is still accepted and mapped to the new option, but new deployments should use `large_head_paged_verify_config`.
+**Solution:** Add `--additional-config '{"large_head_paged_verify_config": {"enabled": true}}'` to the serving command. When flash-attention-npu v4 is not installed, set `"backend": "pa"` to keep the PagedAttention fallback; this fallback has only been validated in FULL cudagraph mode. The deprecated `b1_paged_verify_config` key is still accepted and mapped to the new option, but new deployments should use `large_head_paged_verify_config`.

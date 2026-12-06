@@ -143,6 +143,8 @@ def _metadata(**overrides):
         causal=True,
         block_tables=torch.zeros((2, 4), dtype=torch.int32),
         attn_state="decode",
+        num_prefills=0,
+        num_decodes=2,
         actual_seq_lengths_q=[1, 2],
         seq_lens=torch.tensor([3, 4], dtype=torch.int32),
         seq_lens_gpu=None,
@@ -378,6 +380,8 @@ def test_large_head_eligibility_requires_uniform_decode_or_verify_width(scope):
     assert eligible(builder, _metadata(causal=False)) is False
     assert eligible(builder, _metadata(block_tables=None)) is False
     assert eligible(builder, _metadata(attn_state=PREFILL_NO_CACHE)) is False
+    assert eligible(builder, _metadata(num_prefills=1)) is False
+    assert eligible(builder, _metadata(num_decodes=0)) is False
 
     no_spec = _builder(scope, num_speculative_tokens=None)
     no_spec.vllm_config.speculative_config = None
@@ -446,12 +450,34 @@ def test_attach_full_cudagraph_requires_expansion(scope):
         scope["_attach_large_head_metadata"](_builder(scope), _metadata(), for_capture=False)
 
 
-def test_attach_keeps_the_base_backend_for_ineligible_steps(scope):
-    metadata = _metadata(causal=False)
+def test_attach_keeps_the_base_backend_for_pure_prefill(scope):
+    metadata = _metadata(actual_seq_lengths_q=[4, 8], num_prefills=2, num_decodes=0)
 
     scope["_attach_large_head_metadata"](_builder(scope), metadata, for_capture=False)
 
     assert metadata.large_head_strategy == ""
+    scope["expand_pa_per_token_rows"].assert_not_called()
+
+
+def test_attach_routes_ineligible_decode_to_pa(scope):
+    metadata = _metadata(actual_seq_lengths_q=[1, 3])
+
+    scope["_attach_large_head_metadata"](_builder(scope), metadata, for_capture=False)
+
+    assert metadata.large_head_strategy == "pa"
+    scope["expand_pa_per_token_rows"].assert_called_once_with(metadata)
+
+
+def test_attach_ineligible_decode_requires_expansion(scope):
+    scope["expand_pa_per_token_rows"].return_value = False
+
+    with pytest.raises(RuntimeError, match="one-query-per-row PA view"):
+        scope["_attach_large_head_metadata"](_builder(scope), _metadata(actual_seq_lengths_q=[1, 3]), for_capture=False)
+
+
+def test_attach_rejects_non_causal_decode(scope):
+    with pytest.raises(RuntimeError, match="non-causal decode"):
+        scope["_attach_large_head_metadata"](_builder(scope), _metadata(causal=False), for_capture=False)
 
 
 def test_attach_fa4_populates_the_graph_tensors(scope):
@@ -655,9 +681,10 @@ def test_strategy_prefers_full_pa_then_fa4_then_pa(scope):
     assert impl._strategy(_metadata(large_head_strategy="fa4")) == "fa4"
 
     scope["fa4_available"].return_value = False
-    assert impl._strategy(_metadata(large_head_strategy="fa4")) is None
+    assert impl._strategy(_metadata(large_head_strategy="fa4")) == "pa"
     assert impl._strategy(_metadata(large_head_strategy="pa")) == "pa"
-    assert impl._strategy(_metadata(large_head_strategy="")) is None
+    assert impl._strategy(_metadata(large_head_strategy="")) == "pa"
+    assert impl._strategy(_metadata(large_head_strategy="", num_decodes=0)) is None
 
     impl.sliding_window = 128
     assert impl._strategy(_metadata(large_head_strategy="pa")) is None
