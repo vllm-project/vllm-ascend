@@ -55,6 +55,9 @@ from vllm_ascend.utils import (
     transpose_expert_weight_last_two_dims,
 )
 
+# Smaller shards lose more to route packing than they save in TopK/communication.
+MIN_TOKENS_FOR_LOCAL_TOPK = 1024
+
 
 class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
     """Unquantized MoE method with Ascend-specific kernels.
@@ -522,6 +525,14 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             router_logits=router_logits,
             input_ids=input_ids,
         )
+        return self._postprocess_experts(topk_weights, topk_ids, enable_force_load_balance)
+
+    def _postprocess_experts(
+        self,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        enable_force_load_balance: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         num_shared_experts = self.n_shared_experts
         if num_shared_experts is None:
             num_shared_experts = 0
@@ -559,6 +570,29 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             topk_ids = torch.argsort(random_matrix, dim=1)[:, : topk_ids.size(1)].to(topk_ids.dtype)
 
         return topk_weights, topk_ids
+
+    def _can_select_experts_before_gather(self, moe_comm_method) -> bool:
+        """Require an adapted communication path and token-independent routing."""
+        return (
+            isinstance(moe_comm_method, AllGatherCommImpl)
+            and (self.moe_config.pcp_size > 1 or self.moe_config.dp_size > 1)
+            and not self.moe_config.is_sequence_parallel
+            and getattr(self.router, "supports_local_routing", False)
+            and hasattr(self.router, "select_experts_locally")
+            and hasattr(self.router, "finalize_local_routing")
+        )
+
+    def _should_select_experts_before_gather(self, moe_comm_method) -> bool:
+        # A performance policy, separate from routing correctness/capability.
+        if not self._can_select_experts_before_gather(moe_comm_method):
+            return False
+        # PCP shards are bounded by max_tokens_across_pcp; the DP-only path is
+        # bounded by the per-rank DP shard size.
+        if self.moe_config.pcp_size > 1:
+            shard_tokens = _EXTRA_CTX.max_tokens_across_pcp
+        else:
+            shard_tokens = _EXTRA_CTX.max_tokens_across_dp
+        return shard_tokens >= MIN_TOKENS_FOR_LOCAL_TOPK
 
     def forward_impl(
         self,
@@ -598,26 +632,36 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             )
         ):
             prepare_quant_type = QuantType.NONE
-        prepare_output = moe_comm_method.prepare(
-            hidden_states=hidden_states,
-            router_logits=router_logits,
-            # The SP model wrapper already shards and gathers the MoE sequence.
-            replace_allreduce=self.moe_config.is_sequence_parallel,
-            quant_type=prepare_quant_type,
-        )
+        if self.router is None:
+            raise RuntimeError("AscendRoutedExperts requires a router for expert selection.")
+        if self._should_select_experts_before_gather(moe_comm_method):
+            prepare_output, topk_weights, topk_ids = moe_comm_method.prepare_finalize.prepare_with_local_topk(
+                hidden_states,
+                router_logits,
+                self.router.select_experts_locally,
+                input_ids=input_ids,
+                quant_type=prepare_quant_type,
+            )
+            topk_weights, topk_ids = self.router.finalize_local_routing(topk_weights, topk_ids)
+            topk_weights, topk_ids = self._postprocess_experts(topk_weights, topk_ids, enable_force_load_balance)
+        else:
+            prepare_output = moe_comm_method.prepare(
+                hidden_states=hidden_states,
+                router_logits=router_logits,
+                # The SP model wrapper already shards and gathers the MoE sequence.
+                replace_allreduce=self.moe_config.is_sequence_parallel,
+                quant_type=prepare_quant_type,
+            )
+            topk_weights, topk_ids = self._select_experts(
+                hidden_states=prepare_output.hidden_states,
+                router_logits=prepare_output.router_logits,
+                enable_force_load_balance=enable_force_load_balance,
+                input_ids=input_ids,
+            )
         hidden_states = prepare_output.hidden_states
-        router_logits = prepare_output.router_logits
         mc2_mask = prepare_output.mc2_mask
         padded_hidden_states_shape = prepare_output.padded_hidden_states_shape
         pertoken_scale = prepare_output.pertoken_scale
-        if self.router is None:
-            raise RuntimeError("AscendRoutedExperts requires a router for expert selection.")
-        topk_weights, topk_ids = self._select_experts(
-            hidden_states=hidden_states,
-            router_logits=router_logits,
-            enable_force_load_balance=enable_force_load_balance,
-            input_ids=input_ids,
-        )
         self.ascend_pertoken_scale = pertoken_scale
         self.ascend_mc2_mask = mc2_mask
         try:

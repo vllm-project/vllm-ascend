@@ -32,6 +32,7 @@ class AscendGroupedTopKRouter310(AscendGroupedTopKRouter):
         indices_type: torch.dtype | None,
         *,
         input_ids: torch.Tensor | None = None,
+        gather_input_ids: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if self.scoring_func != "softmax" or self.use_grouped_topk or self.e_score_correction_bias is not None:
             return super()._compute_routing(
@@ -39,6 +40,7 @@ class AscendGroupedTopKRouter310(AscendGroupedTopKRouter):
                 router_logits=router_logits,
                 indices_type=indices_type,
                 input_ids=input_ids,
+                gather_input_ids=gather_input_ids,
             )
 
         # Fallback gate paths may still produce FP32 logits.
