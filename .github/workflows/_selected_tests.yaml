@@ -292,7 +292,7 @@ jobs:
           uv pip install -r requirements-dev.txt
           uv pip install 'mooncake-transfer-engine-npu===0.3.14.post1'
           # Reinstall triton-ascend last so its files win over upstream triton in the shared triton/ dir.
-          uv pip install --force-reinstall --no-deps 'triton-ascend===3.6.0.post2'
+          uv pip install --force-reinstall --no-deps 'triton-ascend===3.6.0+dev20261202'
           # Preserve CI availability during the transition by compiling on the
           # NPU only when the new CPU-produced cache is unavailable.
           if [ "$CSRC_CACHE_HIT" = "true" ]; then
