@@ -6,13 +6,21 @@ from vllm.config import CUDAGraphMode
 from vllm.model_executor.models.diffusion_gemma import DiffusionGemmaModelState
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 
 
 class AscendDiffusionGemmaModelState(DiffusionGemmaModelState):
     def __init__(self, vllm_config, *args, **kwargs):
+        self._use_bnsd = get_current_hardware_profile().supports(HardwareCapability.FIA_BNSD_LARGE_HEADS)
+        if self._use_bnsd and not vllm_config.model_config.enforce_eager:
+            raise ValueError("DiffusionGemma on Atlas A2/A3 requires --enforce-eager.")
+
         super().__init__(vllm_config, *args, **kwargs)
-        self._token_positions = torch.arange(self.max_num_tokens, device=self.device, dtype=torch.int32)
+        position_count = self.max_num_tokens
+        if self._use_bnsd:
+            position_count = max(position_count, self.max_model_len)
+        self._token_positions = torch.arange(position_count, device=self.device, dtype=torch.int32)
         self._token_causal = torch.empty(self.max_num_tokens, device=self.device, dtype=torch.bool)
 
     def prepare_attn(
@@ -81,6 +89,8 @@ class AscendDiffusionGemmaModelState(DiffusionGemmaModelState):
                 padded_query_lengths.append(num_tokens)
         for layer_metadata in metadata.values():
             layer_metadata.diffusion_causal = mask
+            if self._use_bnsd:
+                layer_metadata.diffusion_bnsd_positions = self._token_positions
             if padded_query_lengths is not None:
                 layer_metadata.actual_seq_lengths_q = padded_query_lengths
                 if len(layer_metadata.seq_lens_list) < len(padded_query_lengths):
