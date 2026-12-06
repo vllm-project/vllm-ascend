@@ -6,6 +6,7 @@ import torch
 from vllm.triton_utils import tl, triton
 
 from vllm_ascend.device.device_config import is_950
+from vllm_ascend.device.hardware_profile import get_current_hardware_profile
 from vllm_ascend.ops.triton.triton_utils import get_ub_size_bytes
 
 RECOVERSSM_COMMIT_HEAD_TILE = 2
@@ -16,7 +17,6 @@ RECOVERSSM_COMMIT_UB_MATRICES = 2
 RECOVERSSM_BOUNDARY_COMMIT_UB_MATRICES = 6
 # Reserve tile rows for FP32 vectors and other temporary workspace.
 RECOVERSSM_COMMIT_UB_HEADROOM_ROWS = 2
-RECOVERSSM_VALUE_TILE = 64
 
 
 @triton.jit
@@ -411,7 +411,7 @@ def gdn_recoverssm_commit(
     matrix_element_size = replay.element_size()
     is_a5 = is_950()
     grouped = is_a5 and dk == dv == 128 and hv >= 2 and hv % RECOVERSSM_COMMIT_HEAD_TILE == 0
-    value_tile = RECOVERSSM_VALUE_TILE
+    value_tile = get_current_hardware_profile().gdn_recoverssm_commit_value_tile
     if grouped:
         head_groups = hv // RECOVERSSM_COMMIT_HEAD_TILE
         commit_kernel = _commit_gdn_state_grouped_kernel
