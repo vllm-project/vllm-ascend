@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """MemCache object sessions shared by bulk and layerwise Store execution."""
 
-import time
 from bisect import bisect_right
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -30,7 +29,6 @@ class MemCacheReadLeaseError(RuntimeError):
 class StoreIOSession:
     plans: tuple[PoolObject, ...]
     gvas: tuple[int, ...]
-    deadline: float
     writing: bool
     completed: tuple[bytearray, ...] = ()
     completed_ranges: int = 0
@@ -46,8 +44,7 @@ class MemcacheStoreLayoutIO:
     """Execute upstream object ranges without changing their keys or byte order.
 
     Calls are synchronous. A session retains a lease until all native copies
-    return. Deadlines bound submission; native in-flight lease protection still
-    depends on the installed SDK contract (not implied by these checks).
+    return; lease lifetime is owned by the MemCache backend TTL.
     """
 
     def __init__(self, backend, lease_ttl_ms: int = 600000, max_segments: int = 1024):
@@ -59,7 +56,6 @@ class MemcacheStoreLayoutIO:
         # A batch can restore the same immutable object into several requests.
         # MemCache leases belong to the client/key, not to each local session.
         self._references: dict[str, int] = {}
-        self._deadlines: dict[str, float] = {}
         self._pending_release: set[str] = set()
         self._read_bases: tuple[int, ...] = ()
         self._read_ends: tuple[int, ...] = ()
@@ -142,7 +138,6 @@ class MemcacheStoreLayoutIO:
         keys = [plan.key for plan in plans]
         if len(set(keys)) != len(keys):
             raise ValueError("One session must contain unique object keys")
-        deadline = time.monotonic() + self.lease_ttl_ms / 1000
         if writing:
             exists = self.batch_is_exist(keys)
             plans = tuple(plan for plan, hit in zip(plans, exists, strict=True) if not hit)
@@ -154,12 +149,9 @@ class MemcacheStoreLayoutIO:
         fresh = [key for key in keys if key not in self._references]
         if not writing:
             self.hold_keys(fresh, self.lease_ttl_ms)
-        for key in fresh:
-            self._deadlines[key] = deadline
-        deadline = min((self._deadlines[key] for key in keys), default=deadline)
         for key in keys:
             self._references[key] = self._references.get(key, 0) + 1
-        session = StoreIOSession(plans, (), deadline, writing)
+        session = StoreIOSession(plans, (), writing)
         try:
             if writing:
                 gvas = self.backend.batch_alloc(keys, [plan.size for plan in plans], self.lease_ttl_ms) if keys else []
@@ -201,8 +193,8 @@ class MemcacheStoreLayoutIO:
         session.layer_ranges = layer_ranges
 
     def _pending_ranges(self, session, layers):
-        if session.closed or session.released or time.monotonic() >= session.deadline:
-            raise RuntimeError("Store session is closed or its lease deadline elapsed")
+        if session.closed or session.released:
+            raise RuntimeError("Store session is closed or released")
         ranges = (
             (object_index, range_index, part)
             for object_index, plan in enumerate(session.plans)
@@ -234,9 +226,6 @@ class MemcacheStoreLayoutIO:
             entries.extend((session, i, j, part) for i, j, part in self._pending_ranges(session, owners))
         for start in range(0, len(entries), self.max_segments):
             batch = entries[start : start + self.max_segments]
-            deadline = min(session.deadline for session, _, _, _ in batch)
-            if time.monotonic() >= deadline:
-                raise RuntimeError("Store lease deadline elapsed before native copy")
             result = send(
                 np.fromiter(
                     (session.gvas[i] + part.offset for session, i, _, part in batch), dtype=np.uint64, count=len(batch)
@@ -248,8 +237,8 @@ class MemcacheStoreLayoutIO:
                 ),
                 np.fromiter((part.size for _, _, _, part in batch), dtype=np.int64, count=len(batch)),
             )
-            if result != 0 or time.monotonic() >= deadline:
-                raise RuntimeError(f"MemCache copy failed or expired: result={result}")
+            if result != 0:
+                raise RuntimeError(f"MemCache copy failed: result={result}")
             for session, i, j, _ in batch:
                 session.completed[i][j] = 1
                 session.completed_ranges += 1
@@ -260,8 +249,6 @@ class MemcacheStoreLayoutIO:
         coalesce = self._read_bases and not session.writing and layers is not None
         for start in range(0, len(selected), self.max_segments):
             batch = selected[start : start + self.max_segments]
-            if time.monotonic() >= session.deadline:
-                raise RuntimeError("Store lease deadline elapsed before native copy")
             if coalesce:
                 vectors = self._coalesced_read_vectors(session, batch)
             else:
@@ -271,8 +258,8 @@ class MemcacheStoreLayoutIO:
                     [part.size for _, _, part in batch],
                 )
             result = self.backend.store.batch_copy(*vectors, 0 if session.writing else 1)
-            if result != 0 or time.monotonic() >= session.deadline:
-                raise RuntimeError(f"MemCache copy failed or expired: result={result}")
+            if result != 0:
+                raise RuntimeError(f"MemCache copy failed: result={result}")
             for i, j, _ in batch:
                 completed[i][j] = 1
             session.completed_ranges += len(batch)
@@ -287,8 +274,6 @@ class MemcacheStoreLayoutIO:
             expected = sum(len(plan.segments) for plan in session.plans)
             if session.completed_ranges != expected:
                 raise RuntimeError("Cannot finish a partially copied Store object")
-            if time.monotonic() >= session.deadline:
-                raise RuntimeError("Store lease expired before publication")
             keys = [plan.key for plan in session.plans]
             if session.writing and keys:
                 results = self.backend.batch_write_finish(keys, [0] * len(keys))
@@ -315,8 +300,6 @@ class MemcacheStoreLayoutIO:
                     # remove_lease is a read-lease API, not a write rollback.
                     if not session.writing:
                         self._pending_release.add(plan.key)
-                    else:
-                        del self._deadlines[plan.key]
             session.released = True
         self.retry_cleanup()
         session.closed = True
@@ -331,5 +314,3 @@ class MemcacheStoreLayoutIO:
             keys = tuple(self._pending_release)
             self.release_keys(keys)
             self._pending_release.difference_update(keys)
-            for key in keys:
-                del self._deadlines[key]

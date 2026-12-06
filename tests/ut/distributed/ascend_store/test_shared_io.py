@@ -326,7 +326,6 @@ def test_two_readers_retain_one_lease_until_last_consumer_finishes():
     io.finish(writer)
     targets = [ctypes.create_string_buffer(8) for _ in range(2)]
     first, second = [io.begin([plan(target)], writing=False) for target in targets]
-    assert first.deadline == second.deadline
     io.copy(first)
     io.finish(first)
     assert backend.leases == {"shared-key"}
@@ -360,7 +359,7 @@ def test_cleanup_status_failure_does_not_fail_completed_transfer(monkeypatch, wr
     io.finish(session)
     assert session.closed and session.released
     assert backend.readable == {"shared-key"}
-    assert not io._references and not io._pending_release and not io._deadlines
+    assert not io._references and not io._pending_release
     if not writing:
         assert target.raw == source.raw
     # The failed old cleanup must never release a newly acquired lease.
