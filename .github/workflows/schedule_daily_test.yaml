@@ -110,7 +110,7 @@ jobs:
             echo "::error file=.github/vllm-main-verified.commit::invalid vLLM main commit: ${main_commit}"
             exit 1
           }
-          [[ "${release_tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-].*)?$ ]] || {
+          [[ "${release_tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(rc[0-9]+|[.-].*)?$ ]] || {
             echo "::error file=.github/vllm-release-tag.commit::invalid vLLM release tag: ${release_tag}"
             exit 1
           }
