@@ -2095,6 +2095,9 @@ class AscendSFAImpl(MLAAttentionImpl):
     def _before_indexer(self, attn_metadata: M) -> None:
         """Order parallel attention communication before indexer cache gathers."""
 
+    def _on_attention_skipped(self, kv_cache: tuple[torch.Tensor, ...], attn_metadata: M) -> None:
+        """Join backend communication when this rank has no local queries."""
+
     def _start_o_proj_weight_gather(self) -> None:
         """Prefetch PCP output weights after the cache-input collectives."""
         if self._parallel_o_proj is not None:
@@ -2492,6 +2495,8 @@ class AscendSFAImpl(MLAAttentionImpl):
                     actual_seq_lengths_query,
                     actual_seq_lengths_key,
                 )
+            else:
+                self._on_attention_skipped(kv_cache, attn_metadata)
 
         if has_local_query:
             attn_output = self._v_up_proj(attn_output)

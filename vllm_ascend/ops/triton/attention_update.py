@@ -37,8 +37,8 @@ def _prepare_attention_update_kernel(
     lses = (L0, L1, L2, L3, L4, L5, L6, L7, L8, L9, L10, L11, L12, L13, L14, L15)
     row = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     mask = row < ROWS
-    # The first group contains current causal attention, including each
-    # query's own key. Its anchor is finite for ordinary model inputs.
+    # Sparse chunks can be empty for a query. Keep their -inf mass neutral,
+    # including when an empty aggregate precedes the first visible chunk.
     if HAS_ANCHOR:
         previous = tl.load(PreviousAnchor + row, mask, other=0)
         anchor = previous
@@ -50,13 +50,14 @@ def _prepare_attention_update_kernel(
         # normalization; leave their scores unchanged apart from translation.
         anchor = tl.maximum(anchor, tl.where(tl.abs(score) < float("inf"), score, -float("inf")))
     tl.store(Anchor + row, anchor, mask)
+    safe_anchor = tl.where(anchor == -float("inf"), 0.0, anchor)
     for i in tl.static_range(COUNT):
         score = tl.load(lses[i] + row * Strides[i], mask, other=0).to(tl.float32)
         if HAS_ANCHOR and i == 0:
             # Keep the relative mass separate from the common offset.
-            score = score + (previous - anchor)
+            score = score + tl.where(previous == -float("inf"), 0.0, previous - safe_anchor)
         else:
-            score = score - anchor
+            score = score - safe_anchor
         tl.store(Relative + i * ROWS + row, score, mask)
 
 
@@ -65,9 +66,8 @@ def prepare_attention_update(
 ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
     """Normalize FP32 score vectors with one device launch.
 
-    The first group must contain current causal attention. Its LSE is
-    relative when previous_anchor is supplied; the remaining LSEs are
-    absolute. Every real query has a finite current-chunk prefix LSE.
+    The first LSE is relative when previous_anchor is supplied; the remaining
+    LSEs are absolute. Empty sparse chunks have -inf LSE and contribute no mass.
     """
     rows = lses[0].numel()
     relative = torch.empty((len(lses), rows), dtype=torch.float32, device=lses[0].device)
