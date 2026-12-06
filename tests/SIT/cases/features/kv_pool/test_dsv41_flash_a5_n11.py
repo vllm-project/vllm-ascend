@@ -2,10 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 """A5 N11: DeepSeek-V4.1-Flash DP8 x TP1 mooncake offload watch.
 
-N10 owns the throughput gate; N11 owns the offload/read-back path. On a pod
-without the out-of-frame UB CLOS plane, HIXL is pinned to the in-board full
-mesh (``link_priority=PEER2PEER``), and DP8 x TP1 / EP8 keeps every collective
-group at 8 ranks so the HCCL 4/2-rank Concur second-link hang is not entered.
+Both N10 and N11 keep the throughput gate; N11 additionally owns the
+offload/read-back path. On a pod without the out-of-frame UB CLOS plane, HIXL
+is pinned to the in-board full mesh (``link_priority=PEER2PEER``), and
+DP8 x TP1 / EP8 keeps every collective group at 8 ranks so the HCCL 4/2-rank
+Concur second-link hang is not entered.
 
 Offload is opt-in: with ``KV_POOL_SSD_ENABLE=0`` (default) the case runs the
 DRAM-only mooncake A/B, hit sequence and content checks. With
@@ -231,7 +232,4 @@ def test_dsv41_flash_a5_mooncake_offload() -> None:
         # reusable block sits exactly at the shared boundary.
         perf_seed_block_tokens=POOL_BLOCK_SIZE,
         perf_assert_equal_hits=True,
-        # N10 owns the throughput gate; N11 keeps perf sampling for context
-        # but does not fail on the ratio.
-        gate=False,
     )

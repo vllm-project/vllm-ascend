@@ -7,11 +7,11 @@ with ``device_uboe``, so it does not depend on rootinfo or the missing
 out-of-frame UB CLOS plane. TP8 is an 8-rank group and therefore does not enter
 the HCCL 4/2-rank Concur path.
 
-Coverage: GLM-5.3-Flash hybrid Mamba, 130K natural-language prompt, pool hit
-and A/B throughput sampling. The pool leg disables the local prefix cache so
-every R2/R3 hit is an external pool hit; the control leg serves the prefix from
-the local cache. The SSD tier is opt-in (``KV_POOL_SSD_ENABLE=1``); the default
-DRAM tier is sized to hold the 130K working set without eviction.
+Coverage: GLM-5.3-Flash hybrid Mamba, 130K natural-language prompt and the
+pool hit sequence (R1 cold write -> R2/R3 repeat hits -> R4 disjoint miss),
+with the local prefix cache off so every hit is an external pool hit. The SSD
+tier is opt-in (``KV_POOL_SSD_ENABLE=1``); the default DRAM tier is sized to
+hold the 130K working set without eviction.
 """
 
 from __future__ import annotations
@@ -32,7 +32,6 @@ from tests.e2e.pull_request.kv_pool_watch import (
     build_pool_accuracy_prompt,
     extract_pool_answer,
     resolve_model_path,
-    run_pool_ab,
     run_pool_hit_sequence,
 )
 
@@ -47,8 +46,6 @@ TENSOR_PARALLEL_SIZE = 8
 POOL_BLOCK_SIZE = 128
 POOL_LCM_BLOCK_SIZE = 128
 POOL_PROMPT_TOKENS = 130 * 1024
-POOL_PERF_PROMPT_TOKENS = 130 * 1024
-POOL_PERF_SHARED_TOKENS = 128 * 1024
 POOL_MAX_MODEL_LEN = POOL_PROMPT_TOKENS + 256
 POOL_BATCHED_TOKENS = 4096
 MIN_POOL_HIT_TOKENS = POOL_BLOCK_SIZE
@@ -109,7 +106,7 @@ def _build_memcache_config() -> MemcacheKVPoolConfig:
 
 
 @contextmanager
-def _leg(use_pool: bool, case_name: str):
+def _pool_runner(case_name: str):
     with ExitStack() as stack:
         kwargs: dict[str, Any] = dict(
             tensor_parallel_size=TENSOR_PARALLEL_SIZE,
@@ -120,19 +117,18 @@ def _leg(use_pool: bool, case_name: str):
             max_num_batched_tokens=POOL_BATCHED_TOKENS,
             gpu_memory_utilization=0.85,
             quantization="ascend",
-            # Pool leg keeps the local prefix cache off so every R2/R3 hit is
-            # an external pool hit; the control leg serves the prefix locally.
-            enable_prefix_caching=not use_pool,
+            # The pool connector is the only external cache; keep the scheduler
+            # local prefix cache off so every R2/R3 hit is a pool hit.
+            enable_prefix_caching=False,
             enable_chunked_prefill=True,
             async_scheduling=True,
             enforce_eager=True,
             disable_log_stats=False,
             seed=1024,
         )
-        if use_pool:
-            manager = stack.enter_context(SingleNodeMemcacheManager(_build_memcache_config(), case_name))
-            stack.enter_context(patch.dict(os.environ, manager.server_envs))
-            kwargs["kv_transfer_config"] = POOL_KV_TRANSFER_CONFIG
+        manager = stack.enter_context(SingleNodeMemcacheManager(_build_memcache_config(), case_name))
+        stack.enter_context(patch.dict(os.environ, manager.server_envs))
+        kwargs["kv_transfer_config"] = POOL_KV_TRANSFER_CONFIG
         yield stack.enter_context(VllmRunner(MODEL, **kwargs))
 
 
@@ -152,15 +148,13 @@ def test_glm53_flash_a5_memcache_ssd_130k() -> None:
     tokenizer = AutoTokenizer.from_pretrained(resolve_model_path(MODEL), trust_remote_code=True)
     prompt_ids = build_pool_accuracy_prompt(tokenizer, POOL_PROMPT_TOKENS, POOL_MAX_MODEL_LEN, secret="7391")
 
-    def accuracy(runner: Any) -> list[float]:
+    with _pool_runner(CASE_NAME) as runner:
         outputs = runner.generate_greedy([prompt_ids], max_tokens=32)
         answer = extract_pool_answer(outputs[0][1])
         assert answer == "7391", answer
         print(f"[kv_pool_acc] secret answer={answer} ssd={SSD_ENABLED}", flush=True)
-        return [1.0]
 
-    def hit(runner: Any) -> dict[str, Any]:
-        summary = run_pool_hit_sequence(
+        run_pool_hit_sequence(
             runner,
             block_size=POOL_BLOCK_SIZE,
             prompt_tokens=POOL_PROMPT_TOKENS,
@@ -172,24 +166,3 @@ def test_glm53_flash_a5_memcache_ssd_130k() -> None:
             check_output=False,
             tag="nightly-a5-n14",
         )
-        summary["hit_outputs"] = summary["hit_outputs"][:1]
-        return summary
-
-    run_pool_ab(
-        case_name=CASE_NAME,
-        build_leg=_leg,
-        accuracy=accuracy,
-        hit=hit,
-        prompt_ids=prompt_ids,
-        token_identity=False,
-        pool_first=True,
-        perf_prompt_tokens=POOL_PERF_PROMPT_TOKENS,
-        perf_shared_tokens=POOL_PERF_SHARED_TOKENS,
-        perf_seed_block_tokens=POOL_LCM_BLOCK_SIZE,
-        perf_assert_equal_hits=True,
-        # A 131,072-token pool hit is a DRAM-tier read over the UB data plane,
-        # while the control leg hits HBM prefix cache, so the throughput ratio
-        # is not comparable at this prefix length. Keep the sampling for trend
-        # but do not fail on it; N10 owns the throughput gate.
-        gate=False,
-    )
