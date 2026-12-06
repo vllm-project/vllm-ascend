@@ -2652,6 +2652,34 @@ class TestMooncakeConnectorSchedulerMatchedTokens(unittest.TestCase):
         self.assertEqual(len(self.scheduler._reqs_need_recv), 0)
 
 
+class TestMooncakeConnectorLocalOnly(unittest.TestCase):
+    def test_local_only_clears_pull_flags_without_delegating(self):
+        connector = MooncakeConnector.__new__(MooncakeConnector)
+        connector._local_only = True
+        connector.connector_scheduler = MagicMock()
+        request = MockRequest(
+            "req",
+            kv_transfer_params={"do_remote_prefill": True, "do_remote_decode": True},
+        )
+        connector.on_new_request(request)
+        self.assertFalse(request.kv_transfer_params["do_remote_prefill"])
+        self.assertFalse(request.kv_transfer_params["do_remote_decode"])
+        connector.connector_scheduler.on_new_request.assert_not_called()
+
+    def test_preserve_mode_delegates_to_scheduler(self):
+        connector = MooncakeConnector.__new__(MooncakeConnector)
+        connector._local_only = False
+        connector.connector_scheduler = MagicMock()
+        request = MockRequest(
+            "req",
+            kv_transfer_params={"do_remote_prefill": True, "do_remote_decode": True},
+        )
+        connector.on_new_request(request)
+        connector.connector_scheduler.on_new_request.assert_called_once_with(request)
+        self.assertTrue(request.kv_transfer_params["do_remote_prefill"])
+        self.assertTrue(request.kv_transfer_params["do_remote_decode"])
+
+
 class TestHelperFunctions(unittest.TestCase):
     def test_kv_cache_normalization_keeps_existing_state_and_kv_layouts(self):
         # A leading size of two alone does not identify a combined K/V cache.

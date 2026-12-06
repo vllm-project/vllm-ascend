@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from vllm.config import KVTransferConfig
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.request import RequestStatus
 
@@ -622,7 +623,9 @@ def test_cancelled_pd_holds_hot_row_until_all_receivers_finish(failed):
         assert not scheduler._copy_sfa_slot_allocator.bound_slots()
 
     scheduler._recving_thread.add_request.side_effect = acknowledge_after_release
-    scheduler.kv_transfer_config = SimpleNamespace(kv_load_failure_policy="fail")
+    scheduler.kv_transfer_config = KVTransferConfig(
+        kv_connector="MooncakeConnectorV2", kv_role="kv_consumer", kv_load_failure_policy="fail"
+    )
     request = heartbeat_request(request_id="cancelled", remote_num_prompt_tokens=32)
     scheduler.on_new_request(request)
     scheduler.update_state_after_alloc(request, make_blocks(), 32)

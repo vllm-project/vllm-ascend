@@ -1,0 +1,11 @@
+pr: 24168
+entries:
+  - category: feature
+    text: >-
+      MooncakeConnectorV1, MooncakeHybridConnector and the MooncakeConnectorV2 pull
+      scheduler support legacy_pull_mode=local_only in kv_connector_extra_config
+      to compute requests locally without remote KV handoff. The default preserve
+      mode retains normal P/D routing; select local_only when starting an instance
+      that should bypass remote-prefix and lease processing.
+      Declined unstarted V2 handoffs notify the producer to release its retained
+      blocks without waiting for the lease timeout.
