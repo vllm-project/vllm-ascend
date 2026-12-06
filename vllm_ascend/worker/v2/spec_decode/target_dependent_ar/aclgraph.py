@@ -4,6 +4,7 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 import torch
+import torch.distributed as dist
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import get_forward_context, set_forward_context
@@ -22,6 +23,8 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType, select_moe_comm_method
 from vllm_ascend.compilation.acl_graph import (
+    draft_graph_communicator,
+    prepare_draft_graph_communicator,
     set_draft_graph_params,
     set_draft_graph_prefill_params,
     update_full_graph_params,
@@ -102,6 +105,8 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
         # AscendTargetDependentARSpeculator attaches it after construction so replay
         # can rebuild draft metadata and update graph parameters.
         self.speculator: Any = None
+        # Each graph owns its HCCL domain; releasing this manager releases both.
+        self._draft_graph_groups: dict[BatchExecutionDescriptor, Any] = {}
         # The attention backend keys its per-size graph params by the actual
         # captured token counts (rounded up to decode_query_len when using
         # speculative decoding), so derive them from the capture descriptors
@@ -136,8 +141,11 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
         """
 
         with communicator_switch(), model_capture_wrapper(self.speculator, self.is_draft_model_prefill):
+            if not hasattr(self, "_draft_graph_groups"):
+                self._draft_graph_groups = {}
 
             def create_forward_fn(desc: BatchExecutionDescriptor, warmup: bool):
+                prepare_draft_graph_communicator(desc, self._draft_graph_groups)
                 num_tokens = desc.num_tokens
                 num_reqs = desc.num_reqs or min(num_tokens, self.max_num_reqs)
                 num_tokens_across_dp = (
@@ -161,28 +169,45 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
                     pcp_manager=pcp_manager,
                 )
                 if self.is_draft_model_prefill:
-                    return lambda cg_mode: forward_fn(
-                        num_reqs, num_tokens, attn_metadata, slot_mappings, num_tokens_across_dp, cg_mode
-                    )
+
+                    def run_prefill(cg_mode):
+                        with draft_graph_communicator(desc, self._draft_graph_groups):
+                            return forward_fn(
+                                num_reqs, num_tokens, attn_metadata, slot_mappings, num_tokens_across_dp, cg_mode
+                            )
+
+                    return run_prefill
                 seq_lens_cpu_upper_bound = input_buffers.seq_lens_cpu[:num_reqs]
-                # The parent now passes FULL while recording a full graph.
-                # Record the draft steps directly; FULL on this descriptor
-                # would make _multi_step_decode replay the unfinished graph.
-                return lambda cg_mode: forward_fn(
-                    num_reqs,
-                    cg_mode == CUDAGraphMode.PIECEWISE,
-                    BatchExecutionDescriptor(
-                        cg_mode=CUDAGraphMode.NONE if cg_mode == CUDAGraphMode.FULL else cg_mode,
-                        num_tokens=num_tokens,
-                        num_reqs=num_reqs,
-                    ),
-                    num_tokens_across_dp,
-                    seq_lens_cpu_upper_bound,
-                    # vLLM #60335 added `num_speculative_steps` on main.
-                    *(self.speculator.num_speculative_steps,),
-                )
+
+                def run_decode(cg_mode):
+                    with draft_graph_communicator(desc, self._draft_graph_groups):
+                        # The parent now passes FULL while recording a full graph.
+                        # Record the draft steps directly; FULL on this descriptor
+                        # would make _multi_step_decode replay the unfinished graph.
+                        return forward_fn(
+                            num_reqs,
+                            cg_mode == CUDAGraphMode.PIECEWISE,
+                            BatchExecutionDescriptor(
+                                cg_mode=CUDAGraphMode.NONE if cg_mode == CUDAGraphMode.FULL else cg_mode,
+                                num_tokens=num_tokens,
+                                num_reqs=num_reqs,
+                            ),
+                            num_tokens_across_dp,
+                            seq_lens_cpu_upper_bound,
+                            # vLLM #60335 added `num_speculative_steps` on main.
+                            *(self.speculator.num_speculative_steps,),
+                        )
+
+                return run_decode
 
             CudaGraphManager.capture(self, create_forward_fn, progress_bar_desc=progress_bar_desc)
+
+    def release_graphs(self) -> None:
+        super().release_graphs()
+        if getattr(self, "_draft_graph_groups", None):
+            for process_group in self._draft_graph_groups.values():
+                dist.destroy_process_group(process_group)
+            self._draft_graph_groups.clear()
 
     def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """Replay the draft ACL graph and update its attention parameters."""
@@ -208,7 +233,10 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
 
     def _graph_replay(self, desc, attn_backend, num_tokens, draft_vllm_config, draft_attn_metadatas):
         self.update_stream.wait_stream(torch.npu.current_stream())
-        ret = super().run_fullgraph(desc)
+        if not hasattr(self, "_draft_graph_groups"):
+            self._draft_graph_groups = {}
+        with draft_graph_communicator(desc, self._draft_graph_groups):
+            ret = super().run_fullgraph(desc)
         # Mirror vLLM's DP graph-replay token-count metadata.
         num_tokens_across_dp = torch.full([self.speculator.dp_size], num_tokens)
         attn_metadata = self.speculator.model_state.attn_metadata
@@ -247,6 +275,8 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
         return ret
 
     def _updatable_graph_replay(self, desc, draft_attn_metadatas):
+        if not hasattr(self, "_draft_graph_groups"):
+            self._draft_graph_groups = {}
         graph = self.graphs[desc]
         assert isinstance(graph, UpdatableGraph)
         source = self.speculator.build_param_source(
@@ -257,6 +287,7 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
         )
         resolved_tasks = graph.resolve_tasks(source)
         self.update_stream.wait_stream(torch.npu.current_stream())
-        ret = super().run_fullgraph(desc)
+        with draft_graph_communicator(desc, self._draft_graph_groups):
+            ret = super().run_fullgraph(desc)
         graph.update(self.update_stream, resolved_tasks)
         return ret

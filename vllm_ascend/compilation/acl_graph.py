@@ -4,17 +4,19 @@
 import dataclasses
 import weakref
 from collections.abc import Callable
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from typing import Any
 from unittest.mock import patch
 
 import torch
+import torch.distributed as dist
 import torch_npu
 import vllm.envs as envs
 from vllm.compilation.counter import compilation_counter
 from vllm.compilation.cuda_graph import CUDAGraphOptions
 from vllm.config import CUDAGraphMode, VllmConfig
+from vllm.distributed import get_tp_group
 from vllm.forward_context import BatchDescriptor, get_forward_context, is_forward_context_available
 from vllm.logger import logger
 from vllm.platforms import current_platform
@@ -22,7 +24,7 @@ from vllm.platforms import current_platform
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 
-from ..utils import super_kernel_scope, use_updatable_graph, weak_ref_tensors
+from ..utils import create_hccl_pg_options, super_kernel_scope, use_updatable_graph, weak_ref_tensors
 from .updatable_graph import (
     ContextSource,
     SharedSource,
@@ -30,6 +32,43 @@ from .updatable_graph import (
 )
 
 _acl_graph_wrappers: weakref.WeakSet[Any] = weakref.WeakSet()
+
+
+def prepare_draft_graph_communicator(desc: Any, graph_groups: dict[Any, Any]) -> None:
+    """Create a graph's HCCL domain during capture, never during replay."""
+    group = get_tp_group()
+    if group.device_communicator is None or group.world_size == 1 or desc in graph_groups:
+        return
+    graph_groups[desc] = dist.new_group(
+        ranks=dist.get_process_group_ranks(group.cpu_group),
+        backend="hccl",
+        pg_options=create_hccl_pg_options("draft_graph"),
+        use_local_synchronization=True,
+    )
+
+
+@contextmanager
+def draft_graph_communicator(desc: Any, graph_groups: dict[Any, Any]):
+    """Bind all TP collectives to the communicator captured for this graph."""
+    group = get_tp_group()
+    communicator = group.device_communicator
+    if communicator is None or group.world_size == 1:
+        yield
+        return
+    process_group = graph_groups[desc]
+    saved = (group.device_group, communicator.device_group)
+    quantized = getattr(communicator, "quantized_ar", None)
+    saved_quantized_group = getattr(quantized, "group", None)
+    group.device_group = process_group
+    communicator.device_group = process_group
+    if quantized is not None:
+        quantized.group = process_group
+    try:
+        yield
+    finally:
+        group.device_group, communicator.device_group = saved
+        if quantized is not None:
+            quantized.group = saved_quantized_group
 
 
 _STREAM_RESOURCE_ERROR_CODE = "207008"
