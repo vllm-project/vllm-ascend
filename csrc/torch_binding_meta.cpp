@@ -60,6 +60,9 @@ void sgmv_shrink_meta(at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Te
 void sgmv_expand_meta(at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, int64_t,
                       int64_t) {}
 
+void sgmv_expand_inplace_meta(at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&,
+                              at::Tensor&, int64_t, int64_t) {}
+
 void mla_preprocess(
     const at::Tensor &hiddenState,
     const at::Tensor &wdqkv,
@@ -1812,6 +1815,7 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("bgmv_expand", &vllm_ascend::meta::bgmv_expand_meta);
     ops.impl("sgmv_shrink", &vllm_ascend::meta::sgmv_shrink_meta);
     ops.impl("sgmv_expand", &vllm_ascend::meta::sgmv_expand_meta);
+    ops.impl("sgmv_expand_inplace", &vllm_ascend::meta::sgmv_expand_inplace_meta);
     // MLA preprocess
     ops.impl("mla_preprocess", &vllm_ascend::meta::mla_preprocess);
 #endif

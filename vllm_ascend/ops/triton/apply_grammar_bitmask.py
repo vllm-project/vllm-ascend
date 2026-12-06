@@ -22,6 +22,9 @@ from vllm_ascend.ops.triton.triton_utils import (
     get_vectorcore_num,
     init_device_properties_triton,
 )
+from vllm_ascend.utils import vllm_version_is
+
+_GRAMMAR_BITMASK_BLOCK_SIZE = 8192
 
 
 @triton.jit
@@ -90,7 +93,7 @@ def apply_grammar_bitmask_npu(
     bitmask_stride,
     vocab_size,
     MASK_STRIDE,
-    BLOCK_SIZE,
+    BLOCK_SIZE=None,
 ):
     """Plain-callable launch adapter for the kernel dispatcher.
 
@@ -99,6 +102,13 @@ def apply_grammar_bitmask_npu(
     __getitem__ is derived here from the launch arguments -- the same
     expressions the upstream caller uses for its logical grid.
     """
+    if vllm_version_is("0.34.0"):
+        assert BLOCK_SIZE is not None
+    else:
+        # vLLM main computes the grid with the launcher's block size through
+        # @triton.heuristics, which the dispatcher does not apply once it
+        # drops the launch grid.
+        BLOCK_SIZE = _GRAMMAR_BITMASK_BLOCK_SIZE
     num_masks = bitmask_ptr.shape[0]
     num_vocab_blocks = triton.cdiv(vocab_size, BLOCK_SIZE)
     total_tasks = num_masks * num_vocab_blocks

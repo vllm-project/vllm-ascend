@@ -191,6 +191,30 @@ def allow_v2_model_runner_without_triton() -> Iterator[None]:
             gpu_worker.HAS_TRITON = has_triton
 
 
+@contextmanager
+def _direct_host_submission_for_aclgraph_capture(mode: CUDAGraphMode) -> Iterator[None]:
+    if (
+        mode == CUDAGraphMode.NONE
+        or not get_current_hardware_profile().aclgraph_capture_requires_direct_host_submission
+    ):
+        yield
+        return
+
+    previous_mode = torch_npu.npu.get_task_queue_enable()
+    if previous_mode != 1:
+        yield
+        return
+
+    # TorchNPU drains pending launches when switching modes. Limit the switch
+    # to startup capture, before the worker begins accepting requests.
+    logger.info_once("Using direct host submission during ACL graph capture.")
+    torch_npu.npu.set_task_queue_enable(0)
+    try:
+        yield
+    finally:
+        torch_npu.npu.set_task_queue_enable(previous_mode)
+
+
 class NPUWorker(GPUWorker):
     def __init__(
         self,
@@ -293,7 +317,7 @@ class NPUWorker(GPUWorker):
     def checkpoint_prepare(self) -> None:
         raise NotImplementedError("GPUWorker.checkpoint_prepare is not validated on Ascend.")
 
-    def checkpoint_restore(self) -> None:
+    def checkpoint_restore(self, kv_engine_id: str | None = None) -> None:
         raise NotImplementedError("GPUWorker.checkpoint_restore is not validated on Ascend.")
 
     def _scoped_allocator_max_split(self, max_split_size_mb: int):
@@ -1121,7 +1145,8 @@ class NPUWorker(GPUWorker):
 
         npugraph_memory_bytes = 0
         if not self.model_config.enforce_eager:
-            npugraph_memory_bytes = self.model_runner.capture_model()
+            with _direct_host_submission_for_aclgraph_capture(self.vllm_config.compilation_config.cudagraph_mode):
+                npugraph_memory_bytes = self.model_runner.capture_model()
 
         # Suggest an optimal --kv-cache-memory value for future runs.
         # Only emitted when we ran full profiling (kv_cache_memory_bytes was not
@@ -1458,6 +1483,23 @@ class NPUWorker(GPUWorker):
         # Idle DP worker RPCs also need the current config for replay metadata.
         with set_current_vllm_config(self.vllm_config):
             self.model_runner._dummy_run(num_tokens, uniform_decode=True, skip_gdn_state_update=True)
+
+    def probe_forward(self) -> str | None:
+        """Probe a decode forward on the NPU without changing GDN state."""
+        try:
+            with set_current_vllm_config(self.vllm_config):
+                self.model_runner._dummy_run(
+                    self.model_runner.decode_query_len,
+                    uniform_decode=True,
+                    num_active_loras=0,
+                    skip_gdn_state_update=True,
+                )
+            self.synchronize_device()
+        except Exception as exc:
+            logger.exception("Forward probe failed")
+            self.model_runner.kv_connector.set_disabled(False)
+            return repr(exc)
+        return None
 
     def _init_worker_distributed_environment(self) -> None:
         """Initialize the distributed environment."""

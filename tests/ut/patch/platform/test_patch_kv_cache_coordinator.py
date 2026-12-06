@@ -157,7 +157,7 @@ def _make_coordinator(
     # get_kv_cache_config_from_groups builder in real engine startup.
     kv_cache_config.kv_transfer_config = kv_transfer_config
     coordinator_options: dict[str, Any] = (
-        {"use_eagle": use_eagle}
+        {"use_eagle": use_eagle, "pcp_world_size": 1}
         if vllm_version_is("0.34.0")
         else {"max_in_flight_tokens": 4096, "num_hash_lookahead_tokens": int(use_eagle)}
     )
@@ -167,7 +167,6 @@ def _make_coordinator(
         enable_caching=True,
         enable_kv_cache_events=False,
         dcp_world_size=1,
-        pcp_world_size=1,
         hash_block_size=HASH_BLOCK_SIZE,
         scheduler_block_size=HASH_BLOCK_SIZE,
         **coordinator_options,
@@ -176,6 +175,8 @@ def _make_coordinator(
 
 @pytest.mark.parametrize("retention_interval", [None, 0, 384])
 def test_coordinator_uses_resolved_retention_interval(monkeypatch, retention_interval):
+    if not vllm_version_is("0.34.0") and retention_interval not in (0, None):
+        pytest.skip("main rejects non-zero prefix_cache_retention_interval for Mamba groups")
     coordinator = _make_coordinator(monkeypatch, use_eagle=False, retention_interval=retention_interval)
     assert coordinator.retention_interval == retention_interval
 

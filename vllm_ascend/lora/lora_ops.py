@@ -107,7 +107,7 @@ def sgmv_expand(
     token_nums: int,
     add_inputs: bool = False,
 ):
-    torch.ops._C_ascend.sgmv_expand(
+    _sgmv_expand(
         inputs,
         lora_b_weights,
         lora_indices_tensor,
@@ -133,10 +133,16 @@ def sgmv_expand_slice(
     slice_size: int,
     add_inputs: bool = False,
 ):
-    torch.ops._C_ascend.sgmv_expand(
-        inputs, lora_b_weights, lora_indices_tensor, seq_len_tensor, output_tensor, slice_offset, slice_size
-    )
+    _sgmv_expand(inputs, lora_b_weights, lora_indices_tensor, seq_len_tensor, output_tensor, slice_offset, slice_size)
     return output_tensor
+
+
+def _sgmv_expand(inputs, weights, indices, seq_len, output, slice_offset, slice_size) -> torch.Tensor:
+    if torch.compiler.is_compiling():
+        # Keep the in-place update visible to AOT without returning an alias from the operator.
+        torch.ops._C_ascend.sgmv_expand_inplace(inputs, weights, indices, seq_len, output, slice_offset, slice_size)
+        return output
+    return torch.ops._C_ascend.sgmv_expand(inputs, weights, indices, seq_len, output, slice_offset, slice_size)
 
 
 _LORA_TRITON_RANKS = (8, 16, 32, 64)
