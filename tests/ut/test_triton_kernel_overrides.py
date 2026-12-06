@@ -88,19 +88,25 @@ def test_table_covers_the_retired_patch():
     assert len(TRITON_KERNEL_OVERRIDES) == EXPECTED_OVERRIDE_COUNT
 
 
-def test_register_triton_kernels_hands_over_the_whole_table(monkeypatch):
+@pytest.mark.parametrize("release", [True, False], ids=["rc0", "main"])
+def test_register_triton_kernels_hands_over_the_whole_table(monkeypatch, release):
     import vllm.triton_utils.dispatcher as dispatcher
 
     import vllm_ascend.triton_kernel_overrides as overrides
 
     seen = {}
     monkeypatch.setattr(dispatcher, "register_kernels", lambda table: seen.update(table))
+    monkeypatch.setattr(overrides, "vllm_version_is", lambda version: release and version == "0.35.0rc0")
     # Reset the cached registration: the helper may already have run in
     # this session, and the test must observe the handover itself.
     overrides.register_triton_kernels.cache_clear()
     try:
         register_triton_kernels()
-        assert seen == TRITON_KERNEL_OVERRIDES
+        expected = dict(TRITON_KERNEL_OVERRIDES)
+        if not release:
+            replacement = expected.pop(_TOPK_TOPP_KEY)
+            expected["vllm.v1.sample.ops.topk_topp_sampler.apply_top_k_top_p"] = replacement
+        assert seen == expected
     finally:
         overrides.register_triton_kernels.cache_clear()
 
