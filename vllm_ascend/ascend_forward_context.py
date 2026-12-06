@@ -516,19 +516,26 @@ def select_moe_comm_method(
     return moe_comm_type
 
 
-def select_draft_moe_comm_types(num_tokens: int, draft_config: VllmConfig) -> dict[str, MoECommType | None]:
-    """Preselect layer routes for mixed A5 drafts; uniform drafts use the scalar route."""
-    layers = getattr(getattr(draft_config, "model_config", None), "draft_moe_quant_types", {})
+def select_moe_comm_routes(
+    num_tokens: int, vllm_config: VllmConfig, *, is_draft_model: bool = False
+) -> tuple[MoECommType | None, dict[str, MoECommType | None]]:
+    """Select the batch route and any per-layer routes for a mixed A5 draft."""
+    default_route = select_moe_comm_method(num_tokens, vllm_config, is_draft_model=is_draft_model)
+    if not is_draft_model:
+        return default_route, {}
+
+    layers = getattr(getattr(vllm_config, "model_config", None), "draft_moe_quant_types", {})
     quant_types = set(layers.values())
     if len(quant_types) <= 1 or not get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE_MXFP):
-        return {}
+        return default_route, {}
+
     routes = {
         quant_type: select_moe_comm_method(
-            num_tokens, draft_config, is_draft_model=True, draft_moe_quant_type=quant_type
+            num_tokens, vllm_config, is_draft_model=True, draft_moe_quant_type=quant_type
         )
         for quant_type in quant_types
     }
-    return {layer_name: routes[quant_type] for layer_name, quant_type in layers.items()}
+    return default_route, {layer_name: routes[quant_type] for layer_name, quant_type in layers.items()}
 
 
 _MOE_LAYER_NAME: ContextVar[str | None] = ContextVar("_MOE_LAYER_NAME", default=None)

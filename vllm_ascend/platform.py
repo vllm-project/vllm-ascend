@@ -951,8 +951,7 @@ class NPUPlatform(Platform):
             get_mc2_mask,
             get_mrv2_draft_routing_config,
             get_mrv2_in_profile_run,
-            select_draft_moe_comm_types,
-            select_moe_comm_method,
+            select_moe_comm_routes,
             use_cann_megamoe,
         )
         from vllm_ascend.ops.fused_moe.moe_comm_method import get_moe_comm_method
@@ -1008,7 +1007,7 @@ class NPUPlatform(Platform):
         # NOTE: Must use max_tokens_across_dp instead of num_tokens for MoE comm method selection
         # to ensure consistent communication method across all DP ranks
         draft_routing_config = get_mrv2_draft_routing_config()
-        moe_comm_type = select_moe_comm_method(
+        moe_comm_type, draft_moe_comm_types = select_moe_comm_routes(
             max_tokens_across_dp,
             draft_routing_config or vllm_config,
             is_draft_model=draft_routing_config is not None,
@@ -1029,11 +1028,7 @@ class NPUPlatform(Platform):
         return {
             "moe_comm_type": moe_comm_type,
             "moe_comm_method": moe_comm_method,
-            "draft_moe_comm_types": (
-                select_draft_moe_comm_types(max_tokens_across_dp, draft_routing_config)
-                if draft_routing_config is not None
-                else {}
-            ),
+            "draft_moe_comm_types": draft_moe_comm_types,
             "use_mega_moe": use_cann_megamoe(vllm_config),
             "is_decode_only_node": _is_decode_only_node(vllm_config),
             "capturing": capturing,

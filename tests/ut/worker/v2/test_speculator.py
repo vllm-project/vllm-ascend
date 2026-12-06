@@ -277,21 +277,29 @@ def test_mtp_load_records_expert_layouts(monkeypatch, tmp_path, mixed, resolve_l
     target = torch.nn.Module()
     target.model = torch.nn.Module()
     loaded = speculator.load_draft_model(target, set())
+    draft_routing = speculator.draft_vllm_config
 
     route = afc.MoECommType
     assert hasattr(loaded.model[0], "cann_mega_moe_w13_weight_list")
     assert not hasattr(loaded.model[0], "w13_weight")
     if mixed:
-        assert afc.select_draft_moe_comm_types(512, speculator.draft_vllm_config) == {
+        default_route, layer_routes = afc.select_moe_comm_routes(512, draft_routing, is_draft_model=True)
+        assert default_route is route.MC2
+        assert layer_routes == {
             "mxfp8": route.FUSED_MC2,
             "bf16": route.MC2,
         }
-        assert afc.select_draft_moe_comm_types(1024, speculator.draft_vllm_config) == {
+        default_route, layer_routes = afc.select_moe_comm_routes(1024, draft_routing, is_draft_model=True)
+        assert default_route is route.ALLTOALL
+        assert layer_routes == {
             "mxfp8": route.FUSED_MC2,
             "bf16": route.ALLTOALL,
         }
     else:
-        assert afc.select_moe_comm_method(128, speculator.draft_vllm_config, is_draft_model=True) is route.FUSED_MC2
+        assert afc.select_moe_comm_routes(128, draft_routing, is_draft_model=True) == (
+            route.FUSED_MC2,
+            {},
+        )
     assert not hasattr(model, "draft_moe_quant_types")
     assert get_mrv2_draft_routing_config() is None
 

@@ -25,8 +25,7 @@ from vllm_ascend.ascend_forward_context import (
     MoECommType,
     get_mrv2_draft_routing_config,
     mrv2_draft_routing_context,
-    select_draft_moe_comm_types,
-    select_moe_comm_method,
+    select_moe_comm_routes,
 )
 from vllm_ascend.compilation.acl_graph import (
     set_draft_graph_params,
@@ -119,14 +118,9 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
         # AllToAll synchronizes on the host and cannot run in FULL graphs.
         rejected = set()
         for num_tokens in {desc.num_tokens for desc in full_descs}:
-            routes = select_draft_moe_comm_types(num_tokens, draft_config)
-            if routes:
-                has_alltoall = MoECommType.ALLTOALL in routes.values()
-            else:
-                has_alltoall = (
-                    select_moe_comm_method(num_tokens, draft_config, is_draft_model=True) == MoECommType.ALLTOALL
-                )
-            if has_alltoall:
+            default_route, layer_routes = select_moe_comm_routes(num_tokens, draft_config, is_draft_model=True)
+            routes = layer_routes.values() if layer_routes else (default_route,)
+            if MoECommType.ALLTOALL in routes:
                 rejected.add(num_tokens)
         if not rejected:
             return
