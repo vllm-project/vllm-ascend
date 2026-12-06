@@ -7,7 +7,6 @@ import torch
 
 from vllm_ascend.ops.triton.qwen4_exp.union_cache import (
     _ACTIVE_SUPERSET_LOGICAL_PAGE_LIMIT,
-    compact_current_destinations,
     prepare_union_pages,
     uses_request_superset_pages,
 )
@@ -61,7 +60,6 @@ def prepare_union_layout(
     table: torch.Tensor,
     plan: QSARequestPlan,
     dense_layouts: dict[tuple[int, int, tuple[int, ...]], UnionPageLayout] | None,
-    host_pages: tuple[int, torch.Tensor] | None = None,
     *,
     step_layouts: dict[tuple[int, int, tuple[int, ...], int, int], UnionPageLayout] | None = None,
     active_table_cols: int = 0,
@@ -90,24 +88,18 @@ def prepare_union_layout(
         if cached is not None:
             return cached
 
-    if host_pages is not None and host_pages[0] < num_pages:
-        pages = host_pages[1].pin_memory().to(device=table.device, non_blocking=True)
-        page_map = torch.full((num_pages,), -1, dtype=torch.int32, device=table.device)
-        page_map.scatter_(0, pages, torch.arange(pages.numel(), dtype=torch.int32, device=table.device))
-        current_destinations = compact_current_destinations(num_pages, slots, page_map)
-    else:
-        pages, current_destinations, page_map = prepare_union_pages(
-            num_pages,
-            slots,
-            indices,
-            positions,
-            lengths,
-            requests,
-            table,
-            table.shape[1] if dense_layouts is not None else 0,
-            active_table_cols=active_table_cols,
-            superset_page_budget_ok=superset_page_budget_ok,
-        )
+    pages, current_destinations, page_map = prepare_union_pages(
+        num_pages,
+        slots,
+        indices,
+        positions,
+        lengths,
+        requests,
+        table,
+        table.shape[1] if dense_layouts is not None else 0,
+        active_table_cols=active_table_cols,
+        superset_page_budget_ok=superset_page_budget_ok,
+    )
 
     def remap(source: torch.Tensor) -> torch.Tensor:
         return page_map[source.long().clamp(0, num_pages - 1)].clamp_min(0)

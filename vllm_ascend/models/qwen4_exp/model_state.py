@@ -154,7 +154,10 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
         drafter = getattr(runner, "speculator", None) or getattr(runner, "drafter", None)
         draft_model = getattr(drafter, "model", None)
         if isinstance(draft_model, nn.Module):
-            self.qsa_prepared_input_adapter.register_model(draft_model, is_draft=True)
+            from .qsa import AscendQwen4ExpQSAAttention
+
+            layers = (layer for layer in draft_model.modules() if isinstance(layer, AscendQwen4ExpQSAAttention))
+            self.qsa_prepared_input_adapter.register_layers(layers, is_draft=True)
         self._skip_spec_cpu_length_sync = False
         if not can_skip_qwen_cpu_length_sync(runner):
             return

@@ -8,9 +8,9 @@ from typing import Any, cast
 
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import KVCacheGroupSpec, UniformTypeKVCacheSpecs
 
 from tests.ut.models.test_qwen4_exp_cache_config import _allocate_mrv2_kv_cache, _groups
+from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, UniformTypeKVCacheSpecs
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullRecvingThread
 from vllm_ascend.models.qwen4_exp import gbsa, qsa
@@ -29,7 +29,6 @@ from vllm_ascend.models.qwen4_exp.cache_config import (
     get_qwen4_exp_kv_cache_config,
     get_qwen4_exp_pool_bytes_per_block,
 )
-from vllm_ascend.models.qwen4_exp.union_page_map import collect_union_pages
 from vllm_ascend.worker.v2 import attn_utils as attn_utils_v2
 
 
@@ -55,6 +54,76 @@ def test_unified_format_resolution_decouples_mxfp8_int8_and_bf16() -> None:
     idx_a2_a3 = resolve_qsa_indexer_format(int8_quant, "model.layers.0.self_attn", main_format=fmt_a2_a3)
     assert fmt_a2_a3 is QSAKVCacheFormat.INT8_C8
     assert idx_a2_a3 is QSAIndexerFormat.INT8_DYNAMIC
+
+
+@pytest.mark.parametrize("skip", [False, True])
+def test_qsa_construction_resolves_fp8_recipe_once(monkeypatch, skip):
+    prefix = "model.layers.0.self_attn"
+    quant = SimpleNamespace(
+        quant_description={
+            f"{prefix}.quant_type": "QK_MXFP8_DYNAMIC_V_MXFP8_PER_CHANNEL",
+            f"{prefix}.indexer.quant_type": "QK_FP8_DYNAMIC",
+        }
+    )
+    config = SimpleNamespace(
+        cache_config=SimpleNamespace(
+            cache_dtype="mxfp8", block_size=256, kv_cache_dtype_skip_layers=["0"] if skip else []
+        ),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1),
+        model_config=SimpleNamespace(dtype=torch.bfloat16),
+    )
+
+    def init_indexer(self, **kwargs):
+        torch.nn.Module.__init__(self)
+        self.index_head_dim = 128
+        self.raw_key_cache = SimpleNamespace()
+        self.compressed_key_cache = SimpleNamespace(dtype=torch.bfloat16, head_size=128)
+
+    def init_attention(self, *, prefix, quant_config, **kwargs):
+        torch.nn.Module.__init__(self)
+        self.head_dim = 256
+        self.num_kv_heads = 1
+        self.kv_cache_dtype = "auto"
+        self.kv_cache_torch_dtype = torch.bfloat16
+        self.impl = SimpleNamespace()
+        self.indexer = qsa.upstream_qsa.QSAIndexer(prefix=f"{prefix}.indexer", quant_config=quant_config)
+
+    monkeypatch.setattr(qsa.upstream_indexer.QSAIndexer, "__init__", init_indexer)
+    monkeypatch.setattr(qsa.upstream_qsa.Qwen4ExpQSAAttention, "__init__", init_attention)
+    monkeypatch.setattr(qsa, "validate_qsa_format_hardware_support", lambda *args: None)
+    layer = qsa.AscendQwen4ExpQSAAttention(vllm_config=config, prefix=prefix, quant_config=quant)
+    assert config.cache_config.cache_dtype == "mxfp8"
+    assert layer.qsa_kv_format is (QSAKVCacheFormat.BF16 if skip else QSAKVCacheFormat.MXFP8_C8)
+    assert layer.indexer.qsa_indexer_format is (QSAIndexerFormat.BF16 if skip else QSAIndexerFormat.FP8_E4M3)
+    if hasattr(qsa.upstream_qsa.Qwen4ExpQSAAttention, "get_kv_cache_config"):
+        spec = layer.get_kv_cache_config(config).spec
+        if skip:
+            assert spec.dtype == torch.bfloat16 and not isinstance(spec, QSAMXFP8Spec)
+        else:
+            assert isinstance(spec, QSAMXFP8Spec)
+            assert spec == layer.get_kv_cache_spec(config)
+            assert not spec.supports_layerwise_reuse
+    cache = layer.indexer.compressed_key_cache
+    assert (cache.dtype, cache.head_size) == ((torch.bfloat16, 128) if skip else (torch.uint8, 132))
+
+
+def test_int8_rejected_before_cache_allocation():
+    with pytest.raises(NotImplementedError, match="A2/A3 INT8"):
+        qsa.validate_qsa_format_hardware_support(QSAKVCacheFormat.INT8_C8, QSAIndexerFormat.INT8_DYNAMIC)
+
+
+def test_native_fa_mapping_is_layer_local():
+    from vllm_ascend.quantization.configs.modelslim_config import AscendModelSlimConfig
+
+    config = AscendModelSlimConfig({"fa_quant_type": "FAKQuant"})
+    config.register_native_fa_parameters("model.layers.0.self_attn")
+    mapper = config.get_cache_scale_mapper()
+    for suffix in ("fa_v.scale", "fa_v.offset"):
+        native = f"model.layers.0.self_attn.{suffix}"
+        assert mapper.map_name(native) == native
+        legacy = f"model.layers.1.self_attn.mla_attn.mla_attn.{suffix}"
+        assert mapper.map_name(f"model.layers.1.self_attn.{suffix}") == legacy
+        assert mapper.map_name(legacy) == legacy
 
 
 @pytest.mark.parametrize("head_dim", [192, 256])
@@ -92,9 +161,9 @@ def test_a5_mxfp8_scale_regions_and_mooncake_views(monkeypatch, head_dim) -> Non
         assert shape[0] == 1
         stride = src.stride(0) * src.element_size()
         dense = stride == page_bytes
-        local: list[int] = []
-        remote: list[int] = []
-        lengths: list[int] = []
+        local = []
+        remote = []
+        lengths = []
         MooncakePullRecvingThread._append_block_transfer_addresses(
             MooncakePullRecvingThread._prepare_block_transfer_ranges([4, 5], [0, 1], coalesce=dense),
             dst.data_ptr(),
@@ -107,8 +176,9 @@ def test_a5_mxfp8_scale_regions_and_mooncake_views(monkeypatch, head_dim) -> Non
             lengths,
         )
         src[:2].view(torch.uint8).fill_(tag)
-        for dst_addr, src_addr, length in zip(local, remote, lengths, strict=True):
-            ctypes.memmove(dst_addr, src_addr, length)
+        for destinations, sources, sizes in zip(local, remote, lengths, strict=True):
+            for dst_addr, src_addr, length in zip(destinations, sources, sizes, strict=True):
+                ctypes.memmove(int(dst_addr), int(src_addr), int(length))
         assert torch.all(dst[4:6].view(torch.uint8) == tag)
     assert layout.region("qsa_k_scale").page_size_bytes == 256 * head_dim // 32
 
@@ -138,8 +208,8 @@ def test_a2_a3_int8_c8_layout_and_mooncake_scale_protocol(monkeypatch) -> None:
         assert MooncakeBaseConnectorWorker._get_transfer_block_shape(int8_spec, ks) == (1, 128)
     for name in groups[2].layer_names:
         codes, scales = qsa_int8_c8_indexer_cache_views(caches[name])
-        assert codes.shape == (3, 64, 1, 128) and codes.dtype == torch.int8
-        assert scales.shape == (3, 64, 1) and scales.dtype == torch.float16
+        assert codes.shape == (6, 32, 1, 128) and codes.dtype == torch.int8
+        assert scales.shape == (6, 32, 1) and scales.dtype == torch.float16
 
     v_params = QSAStaticInt8VParameters(total_heads=2, dim=256, tp_size=2, tp_rank=1)
     v_params.load_scale(v_params.scale, torch.linspace(0.1, 1.0, 512, dtype=torch.float32))
@@ -188,7 +258,7 @@ def test_mixed_qsa_cache_keeps_c8_stride_and_private_bf16_pages(monkeypatch) -> 
         _allocate_mrv2_kv_cache(config, monkeypatch)
 
 
-def test_mxfp8_operator_attributes_and_union_pages(monkeypatch) -> None:
+def test_mxfp8_operator_attributes(monkeypatch) -> None:
     calls: list[dict[str, Any]] = []
     monkeypatch.setattr(
         gbsa,
@@ -229,8 +299,6 @@ def test_mxfp8_operator_attributes_and_union_pages(monkeypatch) -> None:
         v_scale=vs,
     )
     assert all(c["quant_mode"] == 6 and c["mask_mode"] == 1 for c in calls)
-    pages = collect_union_pages([[2, 7], [2, 4]], [257, 384], 256, 4)
-    assert pages.tolist() == [8, 9, 16, 28]
 
 
 def test_mxfp8_owner_and_reassigned_page_v_scale_restore(monkeypatch) -> None:
@@ -266,6 +334,10 @@ def test_mxfp8_owner_and_reassigned_page_v_scale_restore(monkeypatch) -> None:
     expected[4:].zero_()
     C8KVBlockZeroer(cast(Any, None), runner._c8_mxfp_v_scale_caches, fill_mxfp_v_scale_cache).zero_block_ids([1])
     assert torch.equal(cache, expected)
+    owner.attn.v_cache_scale.data.zero_()
+    cache.zero_()
+    NPUModelRunner.restore_c8_mxfp_v_scale_caches(cast(Any, runner))
+    assert torch.all(cache == 127)
 
     @dataclass
     class _Stub:

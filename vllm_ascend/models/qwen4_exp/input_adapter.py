@@ -11,13 +11,14 @@ MRoPE cache gather.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from typing import Any
 
 import torch
 
 from vllm_ascend.ops.gbsa import GBSAQuantMode, generic_block_sparse_attention_metadata
 
-from .c8_formats import QSAIndexerFormat, QSAKVCacheFormat
+from .c8_formats import QSAIndexerFormat, QSAKVCacheFormat, layer_kv_format
 from .gbsa import GBSA_COMPRESS_RATIO, GBSA_PAGE_SIZE
 from .int8_c8_backend import prepare_int8_qli_schedule
 
@@ -32,17 +33,6 @@ def _tensor_storage_signature(tensor: torch.Tensor) -> tuple[object, ...]:
         tensor.dtype,
         tensor.device,
     )
-
-
-def _layer_kv_format(layer: Any) -> QSAKVCacheFormat:
-    fmt = getattr(layer, "qsa_kv_format", None)
-    if isinstance(fmt, QSAKVCacheFormat):
-        return fmt
-    if getattr(layer, "kv_cache_dtype", None) == "mxfp8":
-        return QSAKVCacheFormat.MXFP8_C8
-    if getattr(layer, "c8_enabled", False):
-        return QSAKVCacheFormat.INT8_C8
-    return QSAKVCacheFormat.BF16
 
 
 def _layer_indexer_format(layer: Any) -> QSAIndexerFormat:
@@ -166,21 +156,17 @@ class _Qwen4ExpPreparedRotaryEmbedding(torch.nn.Module):
 class Qwen4ExpPreparedInputAdapter:
     """Prepare model-specific replay inputs without changing public MRV2."""
 
-    def __init__(self, model: torch.nn.Module) -> None:
+    def __init__(self, layers: Iterable[torch.nn.Module]) -> None:
         self._layers: tuple[Any, ...] = ()
         self._rope_buffers: dict[tuple[int, tuple[int, ...], torch.dtype, torch.device], torch.Tensor] = {}
         self._graph_query_offsets: dict[tuple[torch.device, int, int], torch.Tensor] = {}
         self._metadata_buffers: dict[tuple[object, ...], torch.Tensor] = {}
-        self.register_model(model)
+        self.register_layers(layers)
 
-    def register_model(self, model: torch.nn.Module, *, is_draft: bool = False) -> None:
+    def register_layers(self, layers: Iterable[torch.nn.Module], *, is_draft: bool = False) -> None:
         """Include QSA attention layers from the target or MTP draft model."""
         known_ids = {id(layer) for layer in self._layers}
-        added = tuple(
-            module
-            for module in model.modules()
-            if module.__class__.__name__ == "AscendQwen4ExpQSAAttention" and id(module) not in known_ids
-        )
+        added = tuple(layer for layer in layers if id(layer) not in known_ids)
         if not added:
             return
         self._layers = (*self._layers, *added)
@@ -267,7 +253,7 @@ class Qwen4ExpPreparedInputAdapter:
                 full_graph=full_graph,
                 prepared_this_step=prepared_this_step,
             )
-            kv_format = _layer_kv_format(layer)
+            kv_format = layer_kv_format(layer)
             if kv_format is QSAKVCacheFormat.INT8_C8:
                 if (
                     getattr(main, "c8_prefill_kv_length", None) is None
@@ -404,7 +390,7 @@ class Qwen4ExpPreparedInputAdapter:
         prepared_this_step: dict[tuple[object, ...], Any],
     ) -> None:
         if kv_format is None:
-            kv_format = _layer_kv_format(layer)
+            kv_format = layer_kv_format(layer)
         live_rows = int(main.num_actual_tokens)
         rows = int(raw.token_to_req.shape[0]) if full_graph else live_rows
         if rows == 0:

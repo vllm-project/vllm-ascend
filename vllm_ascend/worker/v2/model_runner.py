@@ -71,8 +71,8 @@ from vllm_ascend.ascend_forward_context import (
     set_mc2_tokens_capacity,
 )
 from vllm_ascend.attention.attention_c8_mxfp import (
+    AscendC8MXFPAttentionBackendImpl,
     fill_mxfp_v_scale_cache,
-    static_v_scale_entry,
 )
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
@@ -604,18 +604,6 @@ class NPUModelRunner(GPUModelRunner):
                 self.pcp_manager.max_num_local_reqs if self.pcp_manager is not None else self.max_num_reqs
             ) + 1
             metadata_groups = [*self.attn_groups, *getattr(self.speculator, "attn_groups", [])]
-            host_groups = tuple(
-                i
-                for i, groups in enumerate(self.attn_groups)
-                if any(
-                    wants_rows(group.kernel_block_size)
-                    for group in groups
-                    if (wants_rows := getattr(group.get_metadata_builder(0), "needs_host_block_rows", None)) is not None
-                )
-            )
-            if host_groups:
-                self.block_tables.host_block_groups = host_groups
-                self.block_tables.host_block_rows = {}
             initialize_kernel_block_table_buffers(
                 (group for groups in metadata_groups for group in groups),
                 max_metadata_reqs,
@@ -716,10 +704,16 @@ class NPUModelRunner(GPUModelRunner):
         if num_blocks <= 0:
             return
         for layer in self.compilation_config.static_forward_context.values():
-            entry = static_v_scale_entry(layer)
-            if entry is None:
-                continue
-            scale, value_scale_cache, restore_pull_tail = entry
+            if isinstance(getattr(layer, "impl", None), AscendC8MXFPAttentionBackendImpl):
+                scale, value_scale_cache = layer.v_cache_scale, layer.kv_cache[3]
+                fill_mxfp_v_scale_cache(scale, value_scale_cache)
+            else:
+                # Model-owned views are initialized when bound. Register them for page reuse and wake-up.
+                getter = getattr(type(layer), "get_mxfp_v_scale_cache_entry", None)
+                entry = getter(layer) if getter is not None else None
+                if entry is None:
+                    continue
+                scale, value_scale_cache = entry
             assert value_scale_cache.shape[0] % num_blocks == 0
             kernel_blocks_per_page = value_scale_cache.shape[0] // num_blocks
             # Keep a host copy so kv_cache wake-up does not read weights-pool
@@ -732,8 +726,6 @@ class NPUModelRunner(GPUModelRunner):
                     value_scale_cpu=scale.detach().to(device="cpu", copy=True),
                 )
             )
-            if restore_pull_tail:
-                fill_mxfp_v_scale_cache(scale, value_scale_cache)
 
     def refresh_c8_mxfp_v_scale_cpu_copies(self) -> None:
         """Refresh host CPU copies of static V scales after weight reload/update.
@@ -1284,13 +1276,6 @@ class NPUModelRunner(GPUModelRunner):
             # prompt_lens is only used in R-SWA case.
             prompt_lens = self.req_states.prompt_len.gpu[idx_mapping]
 
-        host_rows = getattr(self.block_tables, "host_block_rows", None)
-        batch_host_rows = None
-        if host_rows is not None and batch_req_state.has_prefill:
-            gathered = [host_rows.get(int(i)) for i in idx_mapping_np]
-            if all(row is not None for row in gathered):
-                batch_host_rows = [row for row in gathered if row is not None]
-
         if num_tokens_after_padding > num_tokens:
             self.input_buffers.input_ids[num_tokens:num_tokens_after_padding].zero_()
             self.input_buffers.positions[num_tokens:num_tokens_after_padding].zero_()
@@ -1300,7 +1285,6 @@ class NPUModelRunner(GPUModelRunner):
             num_reqs_after_padding=num_reqs_padded,
             idx_mapping=idx_mapping,
             idx_mapping_np=idx_mapping_np,
-            host_block_rows=batch_host_rows,
             expanded_idx_mapping=expanded_idx_mapping,
             expanded_local_pos=expanded_local_pos,
             num_scheduled_tokens=num_scheduled_tokens_upper_bound,

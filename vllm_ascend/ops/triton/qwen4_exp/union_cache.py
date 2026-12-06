@@ -174,7 +174,7 @@ def prepare_union_pages(
             )
     elif indices.shape[0] > 0 and table.shape[0] > 0 and table.shape[1] > 0 and groups > 0:
         # TODO(A2/A3): Add non-conflicting sparse fallback for extreme batches
-        # exceeding `_ACTIVE_SUPERSET_LOGICAL_PAGE_LIMIT` without `host_block_geometry`.
+        # exceeding `_ACTIVE_SUPERSET_LOGICAL_PAGE_LIMIT`.
         _mark_pages[(indices.shape[0],)](
             indices,
             positions.contiguous(),

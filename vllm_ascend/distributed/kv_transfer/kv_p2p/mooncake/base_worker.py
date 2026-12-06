@@ -64,7 +64,6 @@ from vllm_ascend.distributed.utils import (
     get_decode_context_model_parallel_rank,
     get_decode_context_model_parallel_world_size,
 )
-from vllm_ascend.models.qwen4_exp.c8_formats import QSAInt8C8Spec
 from vllm_ascend.utils import get_kv_cache_tensor_layers
 
 if TYPE_CHECKING:
@@ -515,12 +514,13 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
             if not cache[0].is_contiguous():
                 raise ValueError("MooncakeConnector packed HND requires contiguous bytes within each KV block.")
             return shape
-        if isinstance(spec, QSAInt8C8Spec) and len(shape) == 2:
-            # A2/A3 INT8 C8 K scales are stored head-major [pages, heads, 128],
-            # so per-head transfer copies them alongside K and V pages.
-            if cache.dtype != torch.float32 or shape[0] != heads or not cache[0].is_contiguous():
-                raise ValueError(f"MooncakeConnector expects dense FP32 QSA INT8 C8 scales for {heads} KV heads.")
-            return shape
+        if len(shape) == 2:
+            validate_scale = getattr(spec, "validate_head_major_scale_page", None)
+            if validate_scale is not None:
+                validate_scale(cache)
+                if shape[0] != heads or not cache[0].is_contiguous():
+                    raise ValueError("Mooncake requires contiguous head-major scale pages.")
+                return shape
         if len(shape) != 3:
             raise ValueError(f"MooncakeConnector expects a three-dimensional GQA KV block, got {shape}.")
         if shape[0] == shape[1] == heads and heads > 1:

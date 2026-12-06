@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 from vllm.v1.worker.gpu.kv_connector import KVConnector
 
-from vllm_ascend.attention.attention_c8_mxfp import static_v_scale_entry
+from vllm_ascend.attention.attention_c8_mxfp import AscendC8MXFPAttentionBackendImpl
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
@@ -110,13 +110,12 @@ class C8VScaleKVConnector(KVConnector):
             for layer_name in group.layer_names
         }
         for layer_name, layer in static_forward_context.items():
-            entry = static_v_scale_entry(layer)
-            if entry is None or not entry[2]:
+            if not isinstance(getattr(layer, "impl", None), AscendC8MXFPAttentionBackendImpl):
                 continue
             group_id = group_by_layer.get(layer_name)
             if group_id is None:
                 continue
-            scale, cache, _ = entry
+            scale, cache = layer.v_cache_scale, layer.kv_cache[3]
             assert cache.shape[0] % num_blocks == 0
             self._entries.append((scale, cache, cache.shape[0] // num_blocks, group_id))
 

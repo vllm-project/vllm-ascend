@@ -919,15 +919,3 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         # PA_NZ: QFA reads the packet-packed strided cache views directly
         # (built once at allocation) -- no transpose, no storage copy.
         return self._forward_mxfp8_attention(query_mxfp8, query_scale, kv_cache, attn_metadata, output)
-
-
-def static_v_scale_entry(layer):
-    """Return checkpoint scale, bound cache view and whether Pull must restore its tail."""
-    if isinstance(getattr(layer, "impl", None), AscendC8MXFPAttentionBackendImpl):
-        return layer.v_cache_scale, layer.kv_cache[3], True
-    getter = getattr(type(layer), "get_mxfp_v_scale_cache_entry", None)
-    entry = getter(layer) if getter is not None else None
-    if entry is None:
-        return None
-    scale, cache = entry
-    return scale, cache, False
