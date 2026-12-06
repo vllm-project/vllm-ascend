@@ -208,10 +208,7 @@ class MooncakeTransferAddressMixin:
                     mamba_type = spec.mamba_type
                     local_projection_widths: tuple[int, ...]
                     remote_projection_widths: tuple[int, ...]
-                    if mamba_type == MambaAttentionBackendEnum.MAMBA1:
-                        local_projection_widths = (local_shape[1],)
-                        remote_projection_widths = (remote_shape[1],)
-                    elif mamba_type in (MambaAttentionBackendEnum.MAMBA2, MambaAttentionBackendEnum.GDN_ATTN):
+                    if mamba_type in (MambaAttentionBackendEnum.MAMBA2, MambaAttentionBackendEnum.GDN_ATTN):
                         if len(local_shapes) < 2 or len(remote_shapes) < 2:
                             raise ValueError(
                                 f"Mooncake {mamba_type.name} conv transfer requires a temporal state shape"

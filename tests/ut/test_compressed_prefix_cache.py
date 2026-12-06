@@ -18,8 +18,6 @@ from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec, MLAAttentionSpec
 from vllm.v1.request import Request
 
-# vLLM #61183 moved `is_kv_cache_spec_uniform` to `kv_cache_planning` on main;
-# the v0.34.0 lane still ships it in `kv_cache_utils`.
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
@@ -31,7 +29,6 @@ from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import (
     AscendHybridKVCacheCoordinator,
 )
-from vllm_ascend.utils import vllm_version_is
 
 pytestmark = pytest.mark.cpu_test
 
@@ -72,7 +69,7 @@ def _make_full_manager(
         enable_caching=True,
         hash_block_size=physical_block_size,
     )
-    layout = spec if vllm_version_is("0.34.0") else KVCacheGroupSpec(["layer"], spec)
+    layout = KVCacheGroupSpec(["layer"], spec)
     manager = FullAttentionManager(
         layout,
         block_pool=block_pool,
@@ -232,8 +229,6 @@ def test_compressed_prefix_cache_hits_identical_logical_block() -> None:
 
 
 def full_cache_lookup_kwargs(spec):
-    if vllm_version_is("0.34.0"):
-        return {"kv_cache_spec": spec, "drop_eagle_block": False}
     return {"block_size": spec.block_size, "manager_config": FullAttentionManager.config()}
 
 
@@ -271,11 +266,9 @@ def test_hybrid_coordinator_rejects_partial_compressed_prefix_hit() -> None:
         ),
         max_model_len=logical_block_size,
         max_in_flight_tokens=logical_block_size,
-        **({"use_eagle": False} if vllm_version_is("0.34.0") else {}),
         enable_caching=True,
         enable_kv_cache_events=False,
         dcp_world_size=1,
-        pcp_world_size=1,
         hash_block_size=physical_block_size,
         scheduler_block_size=logical_block_size,
     )
@@ -349,13 +342,11 @@ def test_hybrid_coordinator_truncates_every_full_attention_group() -> None:
         ),
         max_model_len=8192,
         max_in_flight_tokens=8192,
-        **({"use_eagle": False} if vllm_version_is("0.34.0") else {}),
         enable_caching=True,
         enable_kv_cache_events=False,
         dcp_world_size=1,
-        pcp_world_size=1,
         hash_block_size=hash_block_size,
-        scheduler_block_size=block_size if vllm_version_is("0.34.0") else 2 * block_size,
+        scheduler_block_size=2 * block_size,
     )
     request = _make_request(
         "a",

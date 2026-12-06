@@ -30,7 +30,6 @@ from vllm_ascend.core.kv_cache_compat import get_group_layout, register_all_kvca
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import aligned_hisparse_allocation_config
 from vllm_ascend.hisparse.binding import prepare_hisparse_cache_views
-from vllm_ascend.utils import vllm_version_is
 
 BLOCK_SIZE = 16
 
@@ -103,12 +102,9 @@ def _cache_configs(
         cache_role=SparseCacheRole.INDEXER,
     )
     builder = AscendKVCacheConfigBuilder()
-    if vllm_version_is("0.34.0"):
-        groups = builder.get_kv_cache_groups(config, specs)
-    else:
-        groups = builder.get_kv_cache_groups(
-            config, {name: FullAttentionManager.layer_config(spec) for name, spec in specs.items()}
-        )
+    groups = builder.get_kv_cache_groups(
+        config, {name: FullAttentionManager.layer_config(spec) for name, spec in specs.items()}
+    )
     cache = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=device_blocks)
     if host_blocks is not None:
         # Model the number of usable Host pages left after other requests.
@@ -139,18 +135,13 @@ def test_registry_shares_the_spec_window_and_sizes_for_the_import_tail(window, s
     assert len(managers) == hot_units
     for manager in managers:
         assert type(manager) is AscendStoreHiSparseResidentManager
-        if vllm_version_is("0.34.0"):
-            spec = manager.kv_cache_spec
-            assert manager.max_admission_blocks_per_request == spec.max_admission_blocks_per_request(
-                config.max_in_flight_tokens, config.model_config.max_model_len
-            )
-            assert spec.max_memory_usage_bytes(config) == sizing_pages * spec.page_size_bytes
-        else:
-            group = cache.kv_cache_groups[manager.kv_cache_group_id]
-            assert manager.max_admission_blocks_per_request == manager.max_admission_blocks(
-                group.manager_config, group.block_size, config.max_in_flight_tokens, config.model_config.max_model_len
-            )
-            assert group.max_memory_usage_bytes(config) == sizing_pages * group.page_size_bytes
+        group = cache.kv_cache_groups[manager.kv_cache_group_id]
+        assert manager.max_admission_blocks_per_request == manager.max_admission_blocks(
+            group.manager_config, group.block_size, config.max_in_flight_tokens, config.model_config.max_model_len
+        )
+        assert group.max_allocated_blocks_per_request(config) * group.page_size_bytes == (
+            sizing_pages * group.page_size_bytes
+        )
         assert manager.max_admission_blocks_per_request == min(window, 8)
     assert not any(group.enable_kv_transfer for group in cache.kv_cache_groups if group.role == "hisparse_resident")
 

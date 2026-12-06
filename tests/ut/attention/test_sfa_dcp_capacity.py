@@ -18,7 +18,7 @@ from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
 from vllm_ascend.attention.indexer import AscendSFAIndexerMetadataBuilder
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.platform import _validate_initial_dcp_kv_interleave
-from vllm_ascend.utils import enable_sfa_dcp_sharded_indexer, vllm_version_is
+from vllm_ascend.utils import enable_sfa_dcp_sharded_indexer
 
 
 def _config(max_len, interleave):
@@ -57,10 +57,9 @@ def _create_attention_group(spec, config, indexer):
         patch("vllm_ascend.attention.indexer.enable_sfa_dcp_sharded_indexer", return_value=False),
     ):
         kwargs = {}
-        if not vllm_version_is("0.34.0"):
-            from vllm.v1.kv_cache_interface import KVCacheGroup
+        from vllm.v1.kv_cache_interface import KVCacheGroup
 
-            kwargs["kv_cache_group"] = KVCacheGroup.from_layers(make_layer_cache_configs({"layer": spec}))
+        kwargs["kv_cache_group"] = KVCacheGroup.from_layers(make_layer_cache_configs({"layer": spec}))
         group.create_metadata_builders(config, torch.device("cpu"), kernel_block_size=128, **kwargs)
     return group
 

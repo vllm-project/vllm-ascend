@@ -13,6 +13,11 @@ import torch
 
 pytest.importorskip("vllm.v1.hisparse.backend")
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.worker import HiSparseConnectorWorker
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    HiSparseHotManager,
+    HiSparseResidentManager,
+)
 from vllm.v1.hisparse.runtime import HiSparseCacheHandle
 from vllm.v1.worker.gpu import kv_connector as core_step
 from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
@@ -24,16 +29,6 @@ from vllm_ascend.hisparse.pcp import (
     prepare_pcp_query_metadata,
     prepare_pcp_query_states,
 )
-from vllm_ascend.utils import vllm_version_is
-
-if vllm_version_is("0.34.0"):
-    from vllm.v1.kv_cache_interface import HiSparseHotSpec, HiSparseResidentSpec
-else:
-    from vllm.v1.core.single_type_kv_cache_manager import (
-        FullAttentionManager,
-        HiSparseHotManager,
-        HiSparseResidentManager,
-    )
 
 
 def metadata(num_tokens=3, decode=True):
@@ -146,18 +141,11 @@ def make_connector(padded_tokens=3):
     original_slots = torch.tensor([[50, 51, 52], [100, 101, 102], [-1, -1, -1]])
     cache = handle()
     original_tables = tuple(torch.zeros(2, 1, dtype=torch.int64) for _ in range(3))
-    if vllm_version_is("0.34.0"):
-        groups = [
-            NS(kv_cache_spec=None, layer_names=[]),
-            NS(kv_cache_spec=HiSparseResidentSpec.__new__(HiSparseResidentSpec), layer_names=["layer0"]),
-            NS(kv_cache_spec=HiSparseHotSpec.__new__(HiSparseHotSpec), layer_names=["layer0"]),
-        ]
-    else:
-        groups = [
-            NS(manager_cls=FullAttentionManager, layer_names=[]),
-            NS(manager_cls=HiSparseResidentManager, layer_names=["layer0"]),
-            NS(manager_cls=HiSparseHotManager, layer_names=["layer0"]),
-        ]
+    groups = [
+        NS(manager_cls=FullAttentionManager, layer_names=[]),
+        NS(manager_cls=HiSparseResidentManager, layer_names=["layer0"]),
+        NS(manager_cls=HiSparseHotManager, layer_names=["layer0"]),
+    ]
     underlying = NS(
         connector_worker=NS(
             cache_handles=[cache],
@@ -206,7 +194,7 @@ def test_host_mirror_mapping_shared_across_groups_and_scheduling_steps(monkeypat
     worker._per_layer_mirrored = set()
     worker._submitted_mirror_layers = set()
     manager._gathered_kv_write_mask = torch.tensor([True, True, False, True, True, False])
-    scheduler = NS(kv_connector_metadata=object(), has_sync_kv_loads=True)
+    scheduler = NS(kv_connector_metadata=object(), has_sync_kv_loads=True, has_pending_kv_transfers=False)
     draft_meta = metadata(decode=False)
     for md in (meta, draft_meta):
         md.hisparse_num_write_tokens = 6
@@ -258,7 +246,7 @@ def test_capture_and_real_forward_keep_query_and_scatter_input_addresses():
     assert captured_states.shape == local.idx_mapping.shape
     captured_slots = cache.slot_mapping
     prepare_pcp_query_metadata(meta, states, local.idx_mapping, 1)
-    scheduler = NS(kv_connector_metadata=object(), has_sync_kv_loads=True)
+    scheduler = NS(kv_connector_metadata=object(), has_sync_kv_loads=True, has_pending_kv_transfers=False)
     connector.pre_forward(scheduler, local, {"layer0": meta, "indexer": NS()})
     assert captured_states.data_ptr() == meta.hisparse_request_state_indices.data_ptr()
     assert captured_states.tolist() == [7, 9]

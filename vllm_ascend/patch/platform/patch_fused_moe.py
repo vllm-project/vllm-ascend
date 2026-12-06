@@ -41,7 +41,6 @@ from vllm.model_executor.layers.fused_moe.router.fused_moe_router import FusedMo
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbLayerState
 from vllm_ascend.ops.fused_moe.eplb import use_allgather_eplb
 from vllm_ascend.ops.fused_moe.router.router_factory import create_ascend_fused_moe_router
-from vllm_ascend.utils import vllm_version_is
 
 _EPLB_ROUTER_ADAPTED = "_vllm_ascend_eplb_router_adapted"
 
@@ -141,22 +140,17 @@ def _ascend_FusedMoE(
     # Ascend-owned model callers retain the release booleans; native main
     # callers pass the enum introduced by vLLM #66859. Normalize before
     # constructing either the router or the native factory to scale once.
-    scaling_kwargs: dict[str, Any]
-    if vllm_version_is("0.34.0"):
-        scaling_kwargs = {"apply_routed_scale_to_output": apply_routed_scale_to_output}
-    else:
-        from vllm.model_executor.layers.fused_moe.config import RoutedScaleMode
+    from vllm.model_executor.layers.fused_moe.config import RoutedScaleMode
 
-        if routed_scale_mode is None:
-            routed_scale_mode = (
-                RoutedScaleMode.OUTPUT_FP16_GUARD
-                if apply_routed_scale_to_output and divide_shared_output_in_fp16
-                else RoutedScaleMode.OUTPUT
-                if apply_routed_scale_to_output
-                else RoutedScaleMode.ROUTER
-            )
-        apply_routed_scale_to_output = routed_scale_mode.scales_output
-        scaling_kwargs = {"routed_scale_mode": routed_scale_mode}
+    if routed_scale_mode is None:
+        routed_scale_mode = (
+            RoutedScaleMode.OUTPUT_FP16_GUARD
+            if apply_routed_scale_to_output and divide_shared_output_in_fp16
+            else RoutedScaleMode.OUTPUT
+            if apply_routed_scale_to_output
+            else RoutedScaleMode.ROUTER
+        )
+    apply_routed_scale_to_output = routed_scale_mode.scales_output
     if router is None:
         router = create_ascend_fused_moe_router(
             top_k=top_k,
@@ -194,7 +188,7 @@ def _ascend_FusedMoE(
         enable_eplb=enable_eplb,
         num_redundant_experts=num_redundant_experts,
         n_shared_experts=n_shared_experts,
-        **scaling_kwargs,
+        routed_scale_mode=routed_scale_mode,
         hash_indices_table=hash_indices_table,
         runner_cls=runner_cls,
         runner_args=runner_args,

@@ -23,7 +23,6 @@ from vllm_ascend.attention.dsa_v1 import AscendDSABackend, AscendDSAMetadataBuil
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend, AscendSFAIndexerMetadataBuilder
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAMetadataBuilder
 from vllm_ascend.patch.worker import patch_model_runner
-from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 from vllm_ascend.worker.v2.spec_decode.dflash import speculator as dflash_module
 from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import AscendDFlash2Speculator
@@ -143,9 +142,7 @@ def test_adaptive_draft_uses_its_own_request_count(monkeypatch, local_reqs, dp_r
     prepare_inputs_signature = signature(dflash_module.prepare_dflash_inputs_triton)
     prepare_inputs = Mock()
     monkeypatch.setattr(dflash_module, "prepare_dflash_inputs_triton", prepare_inputs)
-    prepare_entry = (
-        prepare_inputs if vllm_version_is("0.34.0") else dflash_module._prepare_dflash_inputs_with_block_stride
-    )
+    prepare_entry = dflash_module._prepare_dflash_inputs_with_block_stride
     monkeypatch.setattr(upstream_dflash, "prepare_dflash_inputs", prepare_entry)
 
     class InputsPrepared(Exception):
@@ -189,14 +186,9 @@ def test_adaptive_draft_uses_its_own_request_count(monkeypatch, local_reqs, dp_r
 @pytest.fixture
 def cpu_manager_resources(monkeypatch):
     # Replace only device resources so the real manager and budget logic still run.
-    if vllm_version_is("0.34.0"):
-        monkeypatch.setattr(torch.cuda, "Stream", Mock())
-        monkeypatch.setattr(torch.cuda, "Event", Mock())
-        monkeypatch.setattr(torch.cuda, "current_stream", Mock())
-    else:
-        monkeypatch.setattr(adaptive, "new_d2h_stream", Mock())
-        monkeypatch.setattr(torch, "Event", Mock())
-        monkeypatch.setattr(torch.accelerator, "current_stream", Mock())
+    monkeypatch.setattr(adaptive, "new_d2h_stream", Mock())
+    monkeypatch.setattr(torch, "Event", Mock())
+    monkeypatch.setattr(torch.accelerator, "current_stream", Mock())
     monkeypatch.setattr(adaptive, "stream", lambda *args: nullcontext())
     monkeypatch.setattr(adaptive, "CpuGpuBuffer", partial(adaptive.CpuGpuBuffer, pin_memory=False))
 

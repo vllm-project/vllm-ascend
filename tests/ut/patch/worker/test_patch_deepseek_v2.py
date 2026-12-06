@@ -16,7 +16,6 @@ from vllm_ascend.patch.worker.patch_deepseek_v2 import (
     _patched_forward,
     _should_skip_indexer_init,
 )
-from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.pp_transport import (
     PPTransportDataType,
     add_pp_transport_tensors,
@@ -37,15 +36,10 @@ def test_native_causal_lm_factory_uses_registered_decoder():
     from vllm.model_executor.models.interfaces import EagleModelMixin
 
     assert native.DeepseekV2ForCausalLM.model_cls is native.DeepseekV2Model
-    if not vllm_version_is("0.34.0"):
-        assert issubclass(native.DeepseekV2ForCausalLM.model_cls, EagleModelMixin)
+    assert issubclass(native.DeepseekV2ForCausalLM.model_cls, EagleModelMixin)
 
 
 def _aux_handler_fixture(model, last_rank):
-    if vllm_version_is("0.34.0"):
-        return SimpleNamespace(
-            aux_hidden_state_relay_keys=[f"aux_hidden_states_{i}" for i in range(model._aux_slot_base_cached)]
-        )
     handler = SimpleNamespace()
     PPHandler.configure_aux_hidden_state_relay(handler, SimpleNamespace(model=model))
     # Keep the existing count assertion as an alias of main's actual receive
@@ -210,11 +204,8 @@ def test_aux_relay_matches_unpartitioned_forward(monkeypatch, with_topk, boundar
                     torch.testing.assert_close(transported[0], expected_topk)
                     assert transported[0].data_ptr() == model.topk_indices_buffer.data_ptr()
                 assert set(output.tensors) == expected_keys
-            elif not vllm_version_is("0.34.0"):
+            else:
                 output = PPHandler.add_upstream_aux_hidden_states(handler, incoming, output)
-            elif not isinstance(output, tuple):
-                # v0.34.0 returns a bare tensor when no aux slots were captured.
-                output = (output, [])
             incoming = output
         return output
 

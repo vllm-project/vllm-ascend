@@ -14,8 +14,6 @@ from torch.multiprocessing.reductions import reduce_tensor
 from vllm.distributed.weight_transfer import packed_tensor as upstream
 from vllm.logger import logger
 
-from vllm_ascend.utils import vllm_version_is
-
 DEFAULT_PACKED_BUFFER_SIZE_BYTES = upstream.DEFAULT_PACKED_BUFFER_SIZE_BYTES
 DEFAULT_PACKED_NUM_BUFFERS = upstream.DEFAULT_PACKED_NUM_BUFFERS
 
@@ -268,7 +266,7 @@ def packed_broadcast_consumer(
             expected.append((shape, dtype))
             yield name, ([math.prod(shape) * dtype.itemsize], torch.uint8)
 
-    stream_count = num_buffers if vllm_version_is("0.34.0") else num_buffers + 1
+    stream_count = num_buffers + 1
     with _hccl_group(group, stream_count) as transport:
         reader_streams = [*transport.streams, torch.npu.current_stream()]
         upstream.packed_nccl_broadcast_consumer(
@@ -280,11 +278,10 @@ def packed_broadcast_consumer(
             num_buffers,
             device=f"npu:{torch.npu.current_device()}",
         )
-        if not vllm_version_is("0.34.0"):
-            # Native vLLM drains the unpack stream. Drain the HCCL slots too
-            # before another transfer can reuse the cached receive streams.
-            for stream in transport.streams[:-1]:
-                stream.synchronize()
+        # Native vLLM drains the unpack stream. Drain the HCCL slots too
+        # before another transfer can reuse the cached receive streams.
+        for stream in transport.streams[:-1]:
+            stream.synchronize()
 
 
 @dataclass(slots=True)

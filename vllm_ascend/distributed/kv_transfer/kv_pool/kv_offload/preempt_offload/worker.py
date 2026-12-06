@@ -236,7 +236,6 @@ class PreemptOffloadWorker:
         if spec.mamba_type == MambaAttentionBackendEnum.SHORT_CONV:
             return True
         if spec.mamba_type in (
-            MambaAttentionBackendEnum.MAMBA1,
             MambaAttentionBackendEnum.MAMBA2,
             MambaAttentionBackendEnum.GDN_ATTN,
         ):

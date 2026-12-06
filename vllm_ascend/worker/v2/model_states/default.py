@@ -36,7 +36,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.utils import CpuGpuBuffer
 from vllm.v1.worker.dp_utils import skip_dp_coordination
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
-from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
+from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata, ModelState
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.ascend_config import get_ascend_config
@@ -441,6 +441,20 @@ class AscendModelState(DefaultModelState):
         set_embedding_num_tokens_padded = getattr(self.model, "set_embedding_num_tokens_padded", None)
         if set_embedding_num_tokens_padded is not None:
             set_embedding_num_tokens_padded(input_batch.num_tokens_after_padding)
+        if (
+            set_embedding_num_tokens_padded is not None or getattr(self, "supports_mm_inputs", False)
+        ) and input_batch.num_tokens == 0:
+            # vLLM #64435 skips embedding lookup for empty local PCP batches.
+            # Ascend must still join the padded token exchange with busy peers.
+            empty_ids = input_batch.input_ids[:0]
+            if self.supports_mm_inputs:
+                self.execute_mm_encoder(scheduled_encoder_inputs)
+                mm_embeds, is_mm_embed = ModelState.gather_mm_embeddings(self, input_batch)
+                inputs_embeds = self.encoder_runner.get_inputs_embeds(empty_ids, mm_embeds, is_mm_embed)
+            else:
+                self.model.embed_input_ids(empty_ids)
+                inputs_embeds = self.inputs_embeds
+            return inputs_embeds[: input_batch.num_tokens_after_padding].zero_()
         return super().prepare_inputs_embeds(scheduled_encoder_inputs, input_batch, req_states)
 
     def preprocess_state(

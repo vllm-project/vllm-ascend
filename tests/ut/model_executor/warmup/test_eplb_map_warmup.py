@@ -33,7 +33,6 @@ def test_factory_registers_eplb_map_in_active_window(map_kernel):
     with (
         patch.object(owner, "_original_FusedMoE", factory),
         patch.object(owner, "_adapt_eplb_router"),
-        patch.object(owner, "vllm_version_is", return_value=True),
     ):
         owner._ascend_FusedMoE(128, 8, router=router, enable_eplb=True)
         assert len(registry) == 0

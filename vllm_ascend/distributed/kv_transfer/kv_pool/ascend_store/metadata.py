@@ -15,6 +15,7 @@ from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_utils import BlockHash, BlockHashList
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
+    KVCacheGroup,
     MambaSpec,
 )
 
@@ -24,10 +25,6 @@ from vllm_ascend.core.kv_cache_compat import (
     get_group_layout,
 )
 from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
-from vllm_ascend.utils import vllm_version_is
-
-if not vllm_version_is("0.34.0"):
-    from vllm.v1.kv_cache_interface import KVCacheGroup
 
 if TYPE_CHECKING:
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import LayerPoolKey
@@ -220,7 +217,7 @@ def _get_layer_compress_ratio(
 
 
 def _get_group_spec_ratios(group: object) -> set[int | None]:
-    if not vllm_version_is("0.34.0") and isinstance(group, KVCacheGroup):
+    if isinstance(group, KVCacheGroup):
         # Projected PP groups still need the whole group's physical layouts.
         return {getattr(spec, "compress_ratio", None) for spec in group.distinct_specs}
     kv_cache_spec = getattr(group, "kv_cache_spec", None)
@@ -323,11 +320,7 @@ def infer_cacheable_group_ids(kv_cache_groups: Sequence[Any] | None) -> list[int
     group_ids = [
         i
         for i, group in enumerate(kv_cache_groups)
-        if (
-            group.prefix_cacheable
-            if not vllm_version_is("0.34.0") and isinstance(group, KVCacheGroup)
-            else is_prefix_cacheable(get_group_layout(group))
-        )
+        if (group.prefix_cacheable if isinstance(group, KVCacheGroup) else is_prefix_cacheable(get_group_layout(group)))
     ]
     assert group_ids, "AscendStore requires at least one prefix-cacheable KV cache group"
     return group_ids

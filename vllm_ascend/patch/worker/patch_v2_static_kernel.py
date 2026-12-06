@@ -38,10 +38,9 @@ def _wrap_capture(
             )
             return capture(self, create_forward_fn, *args, **kwargs)
 
-        def create_prepared_forward(desc: BatchExecutionDescriptor, warmup: bool) -> Callable[[CUDAGraphMode], None]:
-            forward_fn = create_forward_fn(desc, warmup=warmup)
-            if not warmup:
-                return forward_fn
+        def create_prepared_forward(desc: BatchExecutionDescriptor) -> Callable[[CUDAGraphMode], None]:
+            # Main signals warmup through CUDAGraphMode.NONE on the prepared forward.
+            forward_fn = create_forward_fn(desc)
 
             def forward(mode: CUDAGraphMode) -> None:
                 if mode == CUDAGraphMode.NONE:

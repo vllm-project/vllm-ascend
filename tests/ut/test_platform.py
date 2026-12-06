@@ -42,7 +42,6 @@ from vllm_ascend.utils import (
     ASCEND_QUANTIZATION_METHOD,
     AscendDeviceType,
     dsv4_skips_indexer_topk,
-    vllm_version_is,
 )
 
 
@@ -109,7 +108,7 @@ def test_dcp_kv_transfer_resolves_default_interleave_before_cache_initialization
         SimpleNamespace(block_size=768, prefix_cacheable=True),
         SimpleNamespace(block_size=384, prefix_cacheable=True),
     ]
-    groups = [SimpleNamespace(kv_cache_spec=layout) for layout in layouts] if vllm_version_is("0.34.0") else layouts
+    groups = layouts
     local_groups = [groups[1]]
     with (
         patch.object(DefaultKVCacheConfigBuilder, "get_kv_cache_groups", side_effect=[groups, local_groups]),
@@ -194,11 +193,14 @@ def test_kimi_hybrid_pd_preserves_explicit_kernel_interleave(block_size, interle
 def test_kimi_resolves_interleave_after_backend_sizing(cache_dtype, connector):
     import vllm_ascend.core.kv_cache_dtype_handlers  # noqa: F401
 
+    cache_config = CacheConfig()
+    # This test starts after Ascend's cache dtype registration and validation.
+    cache_config.cache_dtype = cache_dtype
     config = SimpleNamespace(
         model_config=SimpleNamespace(
             architecture="KimiK31ForConditionalGeneration", hf_config=SimpleNamespace(model_type="kimi_k31")
         ),
-        cache_config=CacheConfig(cache_dtype=cache_dtype),
+        cache_config=cache_config,
         parallel_config=SimpleNamespace(
             decode_context_parallel_size=8,
             cp_kv_cache_interleave_size=1,
@@ -209,12 +211,8 @@ def test_kimi_resolves_interleave_after_backend_sizing(cache_dtype, connector):
     )
     assert config.cache_config.block_size == 64
     layout = SimpleNamespace(block_size=768, prefix_cacheable=True)
-    if vllm_version_is("0.34.0"):
-        groups = [SimpleNamespace(kv_cache_spec=layout)]
-        grouping_method = "paired_sfa_cache_groups"
-    else:
-        groups = [layout]
-        grouping_method = "AscendKVCacheConfigBuilder._get_native_groups"
+    groups = [layout]
+    grouping_method = "AscendKVCacheConfigBuilder._get_native_groups"
     with (
         patch("vllm_ascend.platform.model_uses_sfa_sparse", return_value=True),
         patch(f"vllm_ascend.core.kv_cache_config_builder.{grouping_method}", return_value=groups),

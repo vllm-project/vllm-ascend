@@ -33,7 +33,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import
     ExternalCachedBlockPool,
     _reachable_block_mask,
 )
-from vllm_ascend.utils import vllm_version_is
 # isort: on
 
 
@@ -206,12 +205,9 @@ class TestAscendStoreCoordinator(unittest.TestCase):
             dtype=torch.float32,
             tokens_per_state=128,
         )
-        if vllm_version_is("0.34.0"):
-            group = KVCacheGroupSpec(["layer.0"], spec)
-        else:
-            from vllm.v1.kv_cache_interface import KVCacheGroup
+        from vllm.v1.kv_cache_interface import KVCacheGroup
 
-            group = KVCacheGroup.from_layers({"layer.0": _FakeCompressedManager.layer_config(spec)})
+        group = KVCacheGroup.from_layers({"layer.0": _FakeCompressedManager.layer_config(spec)})
 
         with patch(
             "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator._get_manager_class",
@@ -427,7 +423,7 @@ class TestAscendStoreCoordinator(unittest.TestCase):
         ):
             masks = coord.store_mask(512)
 
-        expected_drop = True if vllm_version_is("0.34.0") else None
+        expected_drop = None
         self.assertEqual(calls, [(expected_drop, (512,)), (expected_drop, (512,))])
         self.assertEqual(masks, ([True, False, True, False], [True, False, True, False]))
 

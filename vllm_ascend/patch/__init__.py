@@ -272,54 +272,9 @@
 #
 # ** 9. File: platform/patch_kv_cache_coordinator.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.v1.core.kv_cache_coordinator.HybridKVCacheCoordinator.find_longest_cache_hit_per_group`
-#    Why:
-#       In PD disaggregation with hybrid Mamba models, the D side receives
-#       FullAttention KV blocks from the P side but has no local prefix-cache
-#       hit for Mamba groups. Upstream's min-reduction across all KV groups
-#       collapses the FullAttention hit length to 0, preventing partial
-#       FullAttention-only prefix cache reuse on the D side.
-#    How:
-#       Override the per-group lookup so the FullAttention hit length is
-#       reported directly; `num_new_local_computed_tokens` then carries the
-#       FA hit length. This value is passed to the connector's
-#       get_num_new_matched_tokens which computes:
-#       external = total - local_computed.
-#       Using the FA hit skips re-transferring FA blocks
-#       already cached on D-side. The override also injects the producer drop
-#       exemption of entry 2 into the per-group lookup.
-#    Related PR (if no, explain why):
-#       https://github.com/vllm-project/vllm/pull/42524
-#       https://github.com/vllm-project/vllm/pull/44243
-#    Future Plan:
-#       vLLM #44243 has landed in the supported upstream version, so this
-#       override is kept only for the drop exemption of entry 2; remove it
-#       together with entry 2 once upstream exposes the PD role.
-#   2. `get_kv_cache_config_from_groups` (in `vllm.v1.core.kv_cache_planning`
-#      on both supported versions, vLLM #61183),
-#      `HybridKVCacheCoordinator.find_longest_cache_hit` and
-#      `...find_longest_cache_hit_per_group`
-#    Why:
-#       On a pure PD prefill producer (`kv_transfer_config.is_kv_producer`
-#       and not `is_kv_consumer`), every content-hash match is a verified
-#       prompt block, so the EAGLE last-block drop is never needed. With
-#       hybrid Mamba align pages (1536 tokens) the drop erases the whole
-#       shared prefix of typical ~2K prompts, pinning producer prefix hits
-#       to 0 (the MTP prefix-cache "kill band").
-#    How:
-#       Attach the live `kv_transfer_config` onto KVCacheConfig while it is
-#       built (the coordinator factory never receives VllmConfig; the
-#       attribute survives the scheduler-side deepcopy and is dropped by
-#       worker pickle IPC), read the PD role back in the coordinator, and
-#       skip the EAGLE drop in both lookup entry points on a pure producer.
-#       The EAGLE-group fallback marks FullAttention groups only.
-#       Checkpoint writes apply the role-gated drop to all Mamba managers,
-#       including unmarked target groups, matching the scheduler boundary.
-#    Related PR (if no, explain why):
-#       No upstream PR; producer-side drop exemption for hybrid PD.
-#    Future Plan:
-#       Remove once upstream exposes the PD role to the coordinator or
-#       removes the EAGLE last-block drop for verified prompt blocks.
+#   Use the native coordinator and manager grouping for prefix lookups.
+#   Align cache hits to compression boundaries of non-cacheable layers, and
+#   disable prefix caching when every group is private to the request.
 #
 # ** 11. File: platform/patch_mamba_block_aligned_split.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -338,26 +293,8 @@
 #    Future Plan:
 #       Remove this compatibility patch once upstream preserves speculative
 #       window atomicity for PD-admitted requests.
-#   2. `vllm.v1.core.sched.scheduler.Scheduler._mamba_block_aligned_split`
-#    Why:
-#       Scheduler-side companion of fix 8.2: upstream backs the last cacheable
-#       mamba-align page off by one block while the EAGLE block drop is
-#       active, so the producer never ends a prefill chunk at the final full
-#       page boundary. Mamba "align" state materializes only across a chunk
-#       boundary (copy-on-write in MambaManager.allocate_new_blocks), so the
-#       final full state page stays unhashed and hybrid hits reconcile one
-#       page short (1600-token prompts -> 0 hit, 3200-token -> 1536).
-#    How:
-#       Delegate to the original method, but on a pure PD producer suppress
-#       the drop bit for the duration of that call and restore it afterwards.
-#       The gate is `_skips_eagle_block_drop(self.vllm_config.kv_transfer_config)`
-#       and is evaluated at call time, so consumers, kv_both and standalone
-#       instances pass through unchanged.
-#    Related PR (if no, explain why):
-#       No upstream PR; producer-side scheduler companion of fix 8.2.
-#    Future Plan:
-#       Remove together with fix 8.2 once upstream splits mamba-align pages
-#       without the EAGLE backoff on PD producers.
+#   Sparse index-kpool producers split at the reusable prefix length computed
+#   by the native hash lookahead and their common cache-group boundary.
 #
 # ** 10a. File: platform/patch_mamba_config.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -392,20 +329,15 @@
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.v1.core.single_type_kv_cache_manager.MambaManager`
 #    Why:
-#       1. Keep the vLLM v0.34.0 compatibility lookup for replicated Mamba state.
-#       2. Upstream MambaManager#get_num_blocks_to_allocate give the
+#       1. Upstream MambaManager#get_num_blocks_to_allocate give the
 #          wrong number of blocks when an external cache hit occurred
 #    How:
-#       1. Force the Mamba lookup DCP size to one on v0.34.0. On main, the
-#          native cache coordinator passes the Mamba manager's DCP size.
-#       2. Override the get_num_blocks_to_allocate method to fix the number of blocks
+#       1. Override the get_num_blocks_to_allocate method to fix the number of blocks
 #          when hitting the external cache and loading synchronously
 #    Related PR (if no, explain why):
-#       1. https://github.com/vllm-project/vllm/pull/40996
-#       2. https://github.com/vllm-project/vllm/pull/46892
+#       1. https://github.com/vllm-project/vllm/pull/46892
 #    Future Plan:
-#       1. Remove the prefix lookup override when v0.34.0 support is dropped.
-#       2. Remove this patch once upstream accept 46892 pr or fixed the bug by other pr.
+#       1. Remove this patch once upstream accept 46892 pr or fixed the bug by other pr.
 #
 # ** File: platform/patch_mega_aot.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -452,7 +384,7 @@
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.config.speculative.SpeculativeConfig.hf_config_override`
 #    Why:
-#       Upstream v0.34.0 remaps most MTP/DSpark draft model_types/architectures
+#       Upstream vLLM remaps most MTP/DSpark draft model_types/architectures
 #       natively (including MiniMax DSpark subfolder discovery and architecture
 #       preservation in vllm#64111). The remaining Ascend deltas are legacy
 #       checkpoint normalizations upstream does not cover (Kimi K2.5 DFlash
@@ -489,26 +421,7 @@
 #
 # ** 19. File: platform/patch_structured_output.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.sampling_params.SamplingParams._validate_structured_outputs`
-#      `vllm.v1.structured_output.StructuredOutputManager.grammar_init`
-#    Why:
-#       vLLM v0.34.0 uses one engine-level backend, while `backend=auto`
-#       resolves the backend per request. After one request initializes
-#       `xgrammar`, a later request that resolves to `guidance` can still reach
-#       the initialized `xgrammar` backend and crash during grammar compilation.
-#    How:
-#       Record the first resolved backend on the structured-output config and
-#       reject later requests that resolve to a different backend. Also guard
-#       `grammar_init` so requests that bypass API-side validation fail before
-#       backend grammar compilation.
-#    Related PR (if no, explain why):
-#       https://github.com/vllm-project/vllm/issues/43920
-#       https://github.com/vllm-project/vllm/pull/67335
-#    Future Plan:
-#       Main uses native per-request backend routing. Remove the backend locks
-#       when v0.34.0 support is dropped.
-#
-#   2. `xgrammar.GrammarCompiler.compile_json_schema`
+#   1. `xgrammar.GrammarCompiler.compile_json_schema`
 #    Why:
 #       vLLM #58067 passes `separators=(",", ":")` when `disable_any_whitespace`
 #       is set. The xgrammar releases shipped with Ascend (0.2.7/0.2.8)
@@ -1429,7 +1342,7 @@
 #
 # ** File: worker/patch_dummy_weight.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   Targets (vLLM v0.34.0 and the verified main pin):
+#   Targets:
 #       `vllm.model_executor.model_loader.weight_utils.initialize_single_dummy_weight`
 #       `vllm.model_executor.model_loader.dummy_loader.initialize_single_dummy_weight`
 #   1. NPU dtype/operator compatibility

@@ -8,8 +8,6 @@ from vllm.distributed import divide, get_pcp_group, get_tp_group
 from vllm.model_executor.layers.linear import ColumnParallelLinear, MergedColumnParallelLinear, RowParallelLinear
 from vllm.model_executor.utils import set_weight_attrs
 
-from vllm_ascend.utils import vllm_version_is
-
 
 def get_head_parallel_size(parallel_config) -> int:
     return parallel_config.tensor_parallel_size * parallel_config.prefill_context_parallel_size
@@ -64,8 +62,7 @@ class HeadParallelMergedColumnLinear(MergedColumnParallelLinear, HeadParallelCol
         # #66784 moves padding ownership to the merged layer, but this class
         # bypasses MergedColumnParallelLinear.__init__ (see below), so it must
         # append and zero the padding rows on every supported vLLM revision.
-        # v0.34.0's upstream wrapper consumes the keyword before super() and
-        # only stashes it on the instance, so recover the budget from there.
+        # Recover the padding budget when the wrapper stored it on the instance.
         padding_size = padding_size or getattr(self, "padding_size", 0)
         self.padding_size = padding_size
         self.output_sizes = output_sizes.copy()
@@ -83,14 +80,8 @@ class HeadParallelMergedColumnLinear(MergedColumnParallelLinear, HeadParallelCol
             for param in (self.weight, self.bias):
                 if param is None:
                     continue
-                if vllm_version_is("0.34.0"):
-                    # The release wrapper records its own load-completion attribute.
-                    param.data[-padding_size:].zero_()
-                else:
-                    self._zero_output_padding(param)
-                    set_weight_attrs(
-                        param, {"weight_loader_numel": param[:-padding_size].numel(), "fill_on_reload": True}
-                    )
+                self._zero_output_padding(param)
+                set_weight_attrs(param, {"weight_loader_numel": param[:-padding_size].numel(), "fill_on_reload": True})
 
 
 class HeadParallelRowLinear(RowParallelLinear):

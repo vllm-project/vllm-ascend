@@ -1337,7 +1337,7 @@ def test_pcp_offload_local_round_trip_waits_for_all_workers(pcp, tp, pp, dcp, sh
         scheduler = PreemptOffloadScheduler(
             config, kv_config, cpu_capacity_bytes=1, enable_offload_prefix_caching=False
         )
-    assert coordinator.call_args.kwargs["pcp_world_size"] == 1
+    assert "pcp_world_size" not in coordinator.call_args.kwargs
     assert coordinator.call_args.kwargs["dcp_world_size"] == dcp
     assert scheduler._expected_worker_count == tp * pp * pcp
     scheduler._gpu_block_pool = SimpleNamespace(

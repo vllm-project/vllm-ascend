@@ -23,12 +23,14 @@ class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
         *,
         shared_host_region=None,
         is_host_writer=True,
+        host_leader_rank=0,
     ):
         pool = cache_handles[0].runtime.host_pool
         manager = None
         if shared_host_region is not None or uses_memfabric_pd(pool.vllm_config.kv_transfer_config):
             manager = AscendHiSparseOffloadManager.from_host_pool(pool)
             is_host_writer = manager.is_host_writer
+        host_leader_kwargs = {"host_leader_rank": host_leader_rank}
         super().initialize(
             cache_handles,
             cache_layer_names,
@@ -38,6 +40,7 @@ class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
             pinned_host_pools,
             shared_host_region=None,
             is_host_writer=is_host_writer,
+            **host_leader_kwargs,
         )
         self.cache_layer_names = tuple(cache_layer_names)
         self.shared_host_region = manager.shared_region if manager is not None else None
