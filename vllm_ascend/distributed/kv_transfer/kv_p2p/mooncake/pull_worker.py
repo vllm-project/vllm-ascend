@@ -8,6 +8,7 @@ import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from contextlib import suppress
+from dataclasses import replace
 from typing import Any, TypeVar
 
 import msgspec
@@ -57,6 +58,8 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
 )
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import (
     batch_transfer_sync_read,
+    release_mooncake_transfer_resources,
+    restore_mooncake_transfer_resources,
 )
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
     as_uint64_transfer_array,
@@ -1501,7 +1504,9 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         remote_port: int,
     ) -> MooncakeTransferMetadataGroups:
         cached_metadata = self.remote_metadata.get(remote_engine_id)
-        if cached_metadata is not None:
+        if cached_metadata is not None and not getattr(
+            self.vllm_config.parallel_config, "enable_fault_tolerance", False
+        ):
             return cached_metadata
 
         path = make_zmq_path("tcp", remote_host, remote_port)
@@ -1599,6 +1604,33 @@ class MooncakePullConnectorWorker(MooncakeBaseConnectorWorker):
                 raise RuntimeError("Timed out starting Mooncake pull receiving thread")
             if not self._recving_thread.is_alive():
                 raise RuntimeError("Mooncake pull receiving thread failed to start")
+
+    def release_transfer_resources(self, timeout: float) -> None:
+        """Drain ordinary Mooncake pull I/O on either P or D before reset."""
+        if type(self) is not MooncakePullConnectorWorker:
+            raise RuntimeError("Transfer recovery is not implemented for this Mooncake Pull variant")
+        release_mooncake_transfer_resources(self, self._recving_thread, timeout)
+
+    def restore_transfer_resources(self) -> None:
+        recv = self._recving_thread
+        restore_mooncake_transfer_resources(
+            self,
+            recv,
+            lambda: ThreadPoolExecutor(
+                max_workers=self._get_transfer_max_workers(self.vllm_config),
+                initializer=torch.npu.set_device,
+                initargs=(recv.device,),
+            ),
+        )
+        self.transfer_metadata = replace(self.transfer_metadata, te_rpc_port=self.te_rpc_port)
+        self.xfer_handshake_metadata = self.transfer_metadata
+        if recv is not None:
+            recv.local_metadata = self.transfer_metadata
+            recv.get_and_clear_finished_requests()
+            recv.get_and_clear_invalid_block_ids()
+            recv.remote_metadata.clear()
+            recv.remote_tp_rank_groups.clear()
+            recv.remote_layer_index_pairs.clear()
 
     def start_load_kv(self, metadata: MooncakeConnectorMetadata) -> None:
         """Start the pull operations described by scheduler metadata."""
