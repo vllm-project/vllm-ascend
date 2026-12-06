@@ -25,7 +25,12 @@ if(NOT "${TORCH_VERSION}" VERSION_EQUAL "${TORCH_REQUIRED_VERSION}")
 endif()
 
 set(RUN_MODE "npu" CACHE STRING "cpu/sim/npu")
-set(SOC_VERSION ${SOC_VERSION})
+if(NOT SOC_VERSION)
+    set(SOC_VERSION "$ENV{SOC_VERSION}")
+endif()
+if(NOT SOC_VERSION)
+    message(FATAL_ERROR "SOC_VERSION is not set. Pass -DSOC_VERSION=<soc> (or set the SOC_VERSION environment variable), e.g. ascend910b1 / ascend310p1 / ascend950...")
+endif()
 message(STATUS "Detected SOC version: ${SOC_VERSION}")
 
 if (NOT CMAKE_BUILD_TYPE)
