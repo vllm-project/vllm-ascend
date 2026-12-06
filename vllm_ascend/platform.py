@@ -878,7 +878,6 @@ class NPUPlatform(Platform):
         from vllm_ascend.ascend_forward_context import (
             _is_decode_only_node,
             get_mc2_mask,
-            get_mrv2_draft_routing_config,
             get_mrv2_in_profile_run,
             select_moe_comm_method,
             use_cann_megamoe,
@@ -935,11 +934,9 @@ class NPUPlatform(Platform):
 
         # NOTE: Must use max_tokens_across_dp instead of num_tokens for MoE comm method selection
         # to ensure consistent communication method across all DP ranks
-        draft_routing_config = get_mrv2_draft_routing_config()
         moe_comm_type = select_moe_comm_method(
             max_tokens_across_dp,
-            draft_routing_config or vllm_config,
-            is_draft_model=draft_routing_config is not None,
+            vllm_config,
         )
         moe_comm_method = get_moe_comm_method(moe_comm_type)
 

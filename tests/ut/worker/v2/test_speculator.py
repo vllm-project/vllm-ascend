@@ -17,7 +17,6 @@ from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
     TargetDependentARSpeculator,
 )
 
-from vllm_ascend.ascend_forward_context import get_mrv2_draft_routing_config
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
 from vllm_ascend.attention.context_parallel.common_cp import CPKVScope
 from vllm_ascend.attention.dsa_v1 import AscendDSABackend
@@ -155,7 +154,6 @@ def test_init_cudagraph_manager_enforce_eager():
     """Test CUDA graph manager initialization in eager mode."""
     speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
     speculator.speculative_config = SimpleNamespace(enforce_eager=True)
-    speculator.draft_vllm_config = object()
     speculator.prefill_cudagraph_manager = MagicMock()
     speculator.decode_cudagraph_manager = MagicMock()
     speculator.update_stream = object()
@@ -172,35 +170,12 @@ def test_init_cudagraph_manager_keeps_graph_mode():
     """Test preserving CUDA graph mode when eager mode is disabled."""
     speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
     speculator.speculative_config = SimpleNamespace(enforce_eager=False)
-    speculator.draft_vllm_config = object()
     speculator.prefill_cudagraph_manager = MagicMock()
     speculator.decode_cudagraph_manager = MagicMock()
     speculator.update_stream = object()
-
-    def check_draft_config(_mode):
-        assert get_mrv2_draft_routing_config() is speculator.draft_vllm_config
-
-    with patch.object(
-        TargetDependentARSpeculator, "init_cudagraph_manager", side_effect=check_draft_config
-    ) as parent_init:
+    with patch.object(TargetDependentARSpeculator, "init_cudagraph_manager") as parent_init:
         speculator.init_cudagraph_manager(CUDAGraphMode.FULL)
     parent_init.assert_called_once_with(CUDAGraphMode.FULL)
-    assert get_mrv2_draft_routing_config() is None
-
-
-def test_run_model_scopes_draft_routing_before_upstream_forward():
-    speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
-    speculator.vllm_config = object()
-    speculator.draft_vllm_config = object()
-    result = (torch.empty(0), torch.empty(0))
-
-    def run_upstream(*args):
-        assert get_mrv2_draft_routing_config() is speculator.draft_vllm_config
-        return result
-
-    with patch.object(TargetDependentARSpeculator, "_run_model", side_effect=run_upstream):
-        assert speculator._run_model(8, None, None, None) is result
-    assert get_mrv2_draft_routing_config() is None
 
 
 def test_decode_updates_attn_metadata():
