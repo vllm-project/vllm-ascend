@@ -1597,6 +1597,84 @@ class _SparseSWAHitManager(SlidingWindowManager):
         return tuple([] for _ in kv_cache_group_ids), 0
 
 
+class TestShardedMambaLookup(unittest.TestCase):
+    """Lookup expansion for head-sharded Mamba/KDA under PCP + DCP.
+
+    Each rank writes one (head_or_tp_rank = idx, dcp_rank = idx % dcp_size)
+    coordinate with idx = tp_rank * pcp_size + pcp_rank, so only the diagonal
+    of the head x dcp grid ever exists in the pool. Expanding the full cross
+    product demands phantom keys and fails the all-present hit check even
+    when every written shard is stored (PR 24102 review).
+    """
+
+    @staticmethod
+    def _key_coordinates(key: str) -> tuple[int, int]:
+        head = int(key.split("@head_or_tp_rank:")[1].split("@")[0])
+        dcp = int(key.split("@dcp:")[1].split("@")[0])
+        return head, dcp
+
+    def _make_kda_worker(self, tp_size, pcp_size, dcp_size):
+        worker = make_worker(
+            self,
+            tp_size=tp_size,
+            pcp_size=pcp_size,
+            dcp_size=dcp_size,
+            use_mla=True,
+        )
+        worker.sharded_mamba_group_ids = {0}
+        worker.group_uses_align_state = [False]
+        return worker
+
+    def test_expand_covers_written_diagonal_only(self):
+        # (tp, pcp, dcp, expected (head, dcp) pairs), hand-derived from the
+        # grouping rule; covers the two layouts raised in PR 24102 review.
+        layouts = [
+            (1, 2, 2, {(0, 0), (1, 1)}),
+            (2, 2, 4, {(0, 0), (1, 1), (2, 2), (3, 3)}),
+            (2, 4, 4, {(0, 0), (1, 1), (2, 2), (3, 3), (4, 0), (5, 1), (6, 2), (7, 3)}),
+            (2, 2, 1, {(0, 0), (1, 0), (2, 0), (3, 0)}),
+        ]
+        for tp_size, pcp_size, dcp_size, expected in layouts:
+            with self.subTest(tp_size=tp_size, pcp_size=pcp_size, dcp_size=dcp_size):
+                worker = self._make_kda_worker(tp_size, pcp_size, dcp_size)
+                key = "model@dcp:0@head_or_tp_rank:0@pp_rank:0@group:0@cache_role:kv@hash0"
+                expanded = worker._expand_lookup_keys_by_rank([key], 0)
+                self.assertEqual({self._key_coordinates(k) for k in expanded}, expected)
+                self.assertEqual(len(expanded), len(expected))
+
+    def test_lookup_hits_when_all_written_shards_exist(self):
+        # TP2/PCP2/DCP4 Kimi K3: the pool holds exactly the four written
+        # shards. The legacy cross product queried 16 keys, 12 of them
+        # permanently absent, and reported a miss for every block.
+        worker = self._make_kda_worker(2, 2, 4)
+        worker.m_store.exists.side_effect = lambda keys: [
+            int(self._key_coordinates(key)[0] == self._key_coordinates(key)[1]) for key in keys
+        ]
+        self.assertEqual(worker.lookup_scheduler(32, ["h0", "h1"]), StoreLookupResult(32))
+        queried = worker.m_store.exists.call_args.args[0]
+        self.assertEqual(len(queried), 8)  # 4 written coordinates x 2 blocks
+
+    def test_mla_and_align_state_expansion_unchanged(self):
+        # MLA under DCP: the head field is always 0; expansion stays one key
+        # per dcp shard, exactly like the legacy cross product.
+        worker = make_worker(self, tp_size=2, pcp_size=2, dcp_size=4, use_mla=True)
+        key = "model@dcp:0@head_or_tp_rank:0@pp_rank:0@group:0@cache_role:kv@hash0"
+        expanded = worker._expand_lookup_keys_by_rank([key], 0)
+        self.assertEqual(
+            {self._key_coordinates(k) for k in expanded},
+            {(0, 0), (0, 1), (0, 2), (0, 3)},
+        )
+        # Align-state with dcp == pcp: the full tp x dcp grid really is
+        # written, so the legacy expansion was already correct.
+        worker = make_worker(self, tp_size=2, pcp_size=4, dcp_size=4, use_mla=True)
+        worker.group_uses_align_state = [True]
+        expanded = worker._expand_lookup_keys_by_rank([key], 0)
+        self.assertEqual(
+            {self._key_coordinates(k) for k in expanded},
+            {(head, dcp) for head in range(2) for dcp in range(4)},
+        )
+
+
 class TestKVPoolWorkerHelpers(unittest.TestCase):
     """Test the pure helper methods on KVPoolWorker without full init."""
 
