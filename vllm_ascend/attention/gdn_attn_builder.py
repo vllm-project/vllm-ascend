@@ -439,7 +439,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         has_checkpoint_blocks = (
             bool(getattr(kv_cache_spec, "num_prefill_checkpoint_blocks", 0))
             if vllm_version_is("0.34.0")
-            else get_mamba_cache_mode(vllm_config.cache_config) == "align" and self.checkpoint_alignment is not None
+            else self.checkpoint_alignment is not None and get_mamba_cache_mode(vllm_config.cache_config) == "align"
         )
         self._ascend_gdn_checkpoints = (
             bool(layer_names)
