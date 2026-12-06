@@ -4,7 +4,7 @@
 import inspect
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
-from typing import Any
+from typing import Any, Literal
 
 import torch
 from typing_extensions import Self
@@ -225,6 +225,9 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
     num_query_heads: int = 1
     kv_lora_rank: int | None = None
     qk_rope_head_dim: int | None = None
+    mla_cache_layout: Literal["component_major", "token_interleaved"] = "component_major"
+    # Split-cache RoPE storage dtype; None means spec.dtype. Fused caches use spec.dtype.
+    rope_dtype: torch.dtype | None = None
     scale_dim: int = 0
     scale_dtype: torch.dtype = torch.int8
     # Sparse C8 changes the main cache into one packed byte tensor. Keep that
@@ -296,6 +299,8 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
                 spec.num_query_heads,
                 spec.kv_lora_rank,
                 spec.qk_rope_head_dim,
+                spec.mla_cache_layout,
+                spec.rope_dtype,
                 spec.scale_dtype,
                 spec.cache_sparse_sfa_c8,
                 spec.cache_sparse_sfa_turboquant,
@@ -327,6 +332,8 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
             num_query_heads=first_spec.num_query_heads,
             kv_lora_rank=first_spec.kv_lora_rank,
             qk_rope_head_dim=first_spec.qk_rope_head_dim,
+            mla_cache_layout=first_spec.mla_cache_layout,
+            rope_dtype=first_spec.rope_dtype,
             scale_dtype=first_spec.scale_dtype,
             alignment=first_spec.alignment,
             cache_sparse_sfa_c8=first_spec.cache_sparse_sfa_c8,
