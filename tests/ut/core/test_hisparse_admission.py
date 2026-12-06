@@ -347,3 +347,20 @@ def test_hisparse_slab_padding_is_idempotent():
     repeated = aligned_hisparse_allocation_config(aligned)
     assert [t.size for t in repeated.kv_cache_tensors] == [t.size for t in aligned.kv_cache_tensors]
     assert [t.size for t in cache.kv_cache_tensors] != [t.size for t in aligned.kv_cache_tensors]
+
+
+def test_qsa_pool_uses_core_hisparse_placement(monkeypatch):
+    config, cache = _cache_configs()
+    config.model_config.hf_config.model_type = "qwen4_exp"
+
+    def reject_dense_placement(*args):
+        pytest.fail("QSA HiSparse must place Host, Resident and Hot groups together in Core")
+
+    builder = AscendKVCacheConfigBuilder()
+    monkeypatch.setattr(builder, "_get_native_pool_bytes_per_block", reject_dense_placement)
+    # The synchronized builder handles native Qwen/MTP placement in this hook.
+    monkeypatch.setattr(builder, "_materialize_cache_config", reject_dense_placement, raising=False)
+    planned = builder.get_kv_cache_config_from_groups(config, cache.kv_cache_groups, cache.num_blocks)
+    assert planned.hisparse_host_num_blocks == cache.hisparse_host_num_blocks
+    assert planned.kv_cache_tensors == cache.kv_cache_tensors
+    assert planned.kv_transfer_config is config.kv_transfer_config

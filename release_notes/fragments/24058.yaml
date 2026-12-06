@@ -1,0 +1,4 @@
+pr: 24058
+entries:
+  - category: feature
+    text: Added PCP and AscendStore support for colocated Qwen3.8-Flash-Next serving with HiSparse.

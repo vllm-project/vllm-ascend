@@ -933,9 +933,11 @@ def test_pcp_pool_keys_preserve_legacy_and_distinguish_topologies():
     assert key(groups) != original
 
 
-def test_pcp_sharding_uses_cacheable_groups():
+def test_pcp_sharding_uses_cacheable_groups(monkeypatch):
     worker = KVPoolWorker.__new__(KVPoolWorker)
     worker.pcp_size, worker.tp_size = 2, 4
+    monkeypatch.setattr(worker, "get_group_tp_size", Mock(side_effect={0: 1, 1: 2, 2: 8}.__getitem__))
+    worker.vllm_config = SimpleNamespace(attention_config=SimpleNamespace(hisparse_config=None), model_config=None)
     source_role = KVCacheGroupRole.HISPARSE_SOURCE if vllm_version_is("0.34.0") else KVCacheGroupRole.DEFAULT
     worker.kv_cache_config = SimpleNamespace(
         kv_cache_groups=[
@@ -945,8 +947,16 @@ def test_pcp_sharding_uses_cacheable_groups():
         ],
     )
     worker.cacheable_group_ids = [1, 0]
-    with patch.object(worker, "get_group_tp_size", side_effect={0: 1, 1: 2}.__getitem__):
-        assert set(worker._hisparse_pcp_group_sharding()) == {(0, 1), (1, 2)}
+    assert worker._hisparse_pcp_group_sharding() == ((1, 2), (0, 1))
     worker.cacheable_group_ids = [2]
+    with pytest.raises(ValueError, match="Invalid HiSparse PCP group 2"):
+        worker._hisparse_pcp_group_sharding()
+
+    worker.vllm_config.attention_config.hisparse_config = {}
+    worker.vllm_config.model_config = SimpleNamespace(hf_config=SimpleNamespace(model_type="qwen4_exp"))
+    worker.group_uses_align_state = [False, False, True]
+    worker.cacheable_group_ids = [0, 1, 2]
+    assert worker._hisparse_pcp_group_sharding() == ((0, 1), (1, 2), (2, 8))
+    worker.group_uses_align_state[2] = False
     with pytest.raises(ValueError, match="Invalid HiSparse PCP group 2"):
         worker._hisparse_pcp_group_sharding()
