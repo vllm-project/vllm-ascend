@@ -1739,6 +1739,7 @@ class KVPoolWorker(BaseKVPoolWorker):
             failed_requests = self._failed_requests.copy()
         for request in connector_metadata.requests:
             if request.req_id in failed_requests:
+                # Retries get fresh metadata; this step's invalid KV must not be saved.
                 request.can_save = False
                 if request.event_id is not None:
                     # A rejected checkpoint still releases its Scheduler pins.
