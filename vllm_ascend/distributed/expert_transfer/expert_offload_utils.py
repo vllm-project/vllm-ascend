@@ -111,8 +111,11 @@ def initialize(runner: NPUModelRunner) -> None:
 
 
 def prepare_batch(runner: NPUModelRunner, batch_state) -> None:
-    if (manager := get_manager(getattr(runner, "model", None))) is not None:
-        manager.prepare_batch(batch_state)
+    expert_offload_manager = get_manager(getattr(runner, "model", None))
+    if expert_offload_manager is not None:
+        # Dummy/profile forwards must not become routing history.
+        is_dummy = getattr(getattr(runner, "model_state", None), "kvpp_is_dummy_run", False)
+        expert_offload_manager.prepare_batch(batch_state, is_dummy=is_dummy)
 
 
 def prepare_inputs(model: torch.nn.Module | None, input_batch) -> None:
