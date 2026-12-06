@@ -111,6 +111,51 @@ When a PR run is detected (`is_pr_test: true`), the workflow additionally:
 3. Installs all dependencies from source.
 4. Installs the `aisbench` benchmark suite.
 
+## Merge Blocking
+
+A PR-triggered `/nightly` run is a pre-merge validation. Once one has been
+requested on a PR, the `nightly-failure` label blocks merging until the latest
+non-presmoke run of every triggered workflow succeeds:
+
+| Newest non-presmoke run per triggered workflow | Effect |
+|------------------------------------------------|--------|
+| Any `failure`, `cancelled`, `timed_out`, or `startup_failure` | Sets `nightly-failure`; `ci-gate` fails |
+| All `success`, none in flight | Removes the label; `ci-gate` re-evaluated |
+| In flight, no run yet, or another conclusion | Label state is unchanged |
+
+The bot aggregates the newest run of each workflow (`Nightly-A2`, `Nightly-A3`,
+`Nightly-A3-560T`, `Nightly-A5`, `Nightly-310P`) for the PR, so a later passing
+run of one platform cannot erase a failure on another. The `ci-gate` check reads
+the label live and fails with a message telling the author to fix the failure
+and comment `/nightly` again. Whenever the verdict is block or clear, the bot
+re-runs only the `ci-gate` job - never the NPU jobs and never the whole run - so
+unrelated code or test failures stay red and their results are not reset.
+
+Notes:
+
+- `/nightly ... --presmoke` runs are excluded: they neither set nor clear the
+  label. They also use a separate concurrency group, so starting a presmoke run
+  does not cancel a normal run (and vice versa).
+- Scheduled nightly runs carry no PR and are not tracked. A manual
+  `workflow_dispatch` is tracked only when it is given a PR number as
+  `request_id`, exactly like the `/nightly` command does.
+- `/weekly` runs are not part of this gate.
+- A run cancelled by the scheduled drain (a daily run force-cancelling
+  in-flight PR runs) carries no verdict: it keeps the current label state
+  instead of blocking. A `/nightly` run cancelled by a newer `/nightly` run of
+  the same workflow is superseded and ignored.
+- Completions for a closed or merged PR are ignored: there is no merge gate
+  left to protect, so the label is left as it is.
+- The failure comment on the PR can lag behind an in-place `ci-gate` re-run
+  (the comment bot refreshes on workflow-run completions). The required
+  `ci-gate` check is the authoritative verdict.
+- After pushing a fix, comment `/nightly` again. A later passing run clears the
+  label automatically.
+- Removing the label by hand does not by itself re-evaluate an existing
+  `ci-gate` check (the workflow does not trigger on `unlabeled`). Re-run
+  `ci-gate` from the Actions page or comment `/run` afterwards. The next
+  non-presmoke nightly completion re-applies the label if the failure persists.
+
 ## Scheduled Runs
 
 Scheduled nightly runs are dispatched by the external scheduler through

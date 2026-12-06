@@ -23,7 +23,8 @@ run-name: >-
   ${{ inputs.request_id != '' &&
       ((inputs.request_id == 'daily' || startsWith(inputs.request_id, 'daily-')) &&
         'Nightly-A3-560T (Daily)' ||
-        format('Nightly-A3-560T (PR) {0}', inputs.request_id)) ||
+        format('Nightly-A3-560T (PR) {0}{1}', inputs.request_id,
+               inputs.image_repo_suffix != '' && ' [presmoke]' || '')) ||
       'Nightly-A3-560T (scheduled)' }}
 
 on:
@@ -101,7 +102,7 @@ defaults:
     shell: bash -el {0}
 
 concurrency:
-  group: ascend-nightly-${{ github.ref }}-a3-560t${{ inputs.request_id && format('-{0}', inputs.request_id) || '' }}
+  group: ascend-nightly-${{ github.ref }}-a3-560t${{ inputs.request_id && format('-{0}', inputs.request_id) || '' }}${{ inputs.image_repo_suffix }}
   cancel-in-progress: true
 
 jobs:

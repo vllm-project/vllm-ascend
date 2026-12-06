@@ -42,6 +42,8 @@ Tests are run against both the community vLLM version and the latest release.
 
 Trigger specific nightly test cases on A2 and A3. Supports only PR comments. Test case names correspond to the `test_config.name` entries defined in `schedule_nightly_test_a2.yaml` and `schedule_nightly_test_a3.yaml`.
 
+> **Merge blocking:** a PR-triggered `/nightly` run is a pre-merge validation. A non-presmoke run that concludes `failure`, `cancelled`, `timed_out`, or `startup_failure` sets the `nightly-failure` label, and `ci-gate` blocks merging until the latest run of every triggered workflow succeeds. `/nightly --presmoke` runs do not affect the label, and `/weekly` is not part of this gate. See [Merge Blocking](../developer_guide/contribution/nightly_ci_test.md#merge-blocking).
+
 **Usage:**
 
 | Syntax | Scope |

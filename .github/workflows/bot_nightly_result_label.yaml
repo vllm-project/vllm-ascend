@@ -1,0 +1,105 @@
+#
+# Copyright (c) 2026 vLLM Ascend contributors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# This file is a part of the vllm-ascend project.
+#
+
+name: Nightly Result Label
+
+# Maintains the nightly-failure merge-gating label from PR-triggered /nightly
+# results. A /nightly comment dispatches one or more of the five Nightly-*
+# workflows through workflow_dispatch; a non-presmoke run that did not pass
+# must block the PR until a later one passes.
+#
+# Why a separate workflow_run bot: the Nightly-* runs are tied to the PR only
+# through their display title, and the write token that can change a PR label
+# is not available to a `pull_request` run of a fork. `workflow_run` always
+# executes in the base repository context with the base workflow file and a
+# writable token, for same-repo and fork PRs alike. The script comes from this
+# repository's default branch, which a PR cannot alter, and it only talks to
+# the GitHub API - it never checks out or executes PR code.
+#
+# The ci-gate job in pr_test.yaml reads the label live (never from the event
+# payload, which goes stale after an in-place job re-run), so after every
+# decisive verdict (block or clear) this bot re-runs only that job - never
+# failed jobs or the whole run - to flip the required check in place.
+
+on:
+  workflow_run:
+    workflows:
+      - "Nightly-A2"
+      - "Nightly-A3"
+      - "Nightly-A3-560T"
+      - "Nightly-A5"
+      - "Nightly-310P"
+    types:
+      - completed
+
+permissions:
+  actions: write # re-run the ci-gate job of the newest E2E pull_request run
+  contents: read # checkout this repository's default branch for the script
+  issues: write # create/add/remove the nightly-failure label
+
+concurrency:
+  # Keyed per workflow + PR (the display title names both), so the platforms
+  # of one /nightly complete concurrently instead of collapsing. That is
+  # safe: every job recomputes the same aggregate from live completed runs,
+  # and every decisive verdict re-runs the same ci-gate job, where a
+  # concurrent re-run answers 409/403 and is treated as done. A retry of the
+  # same workflow cancels an older bot job mid-flight; that is safe too,
+  # because the newer job re-projects every decisive verdict, so a nudge
+  # lost to the cancellation is re-issued instead of being lost forever.
+  group: nightly-result-${{ github.event.workflow_run.display_title }}
+  cancel-in-progress: true
+
+jobs:
+  label:
+    # Scheduled/daily dispatches carry no PR, presmoke runs are gate-exempt,
+    # and only this repository owns the PR label. The script re-validates all
+    # of this; the filter just keeps unrelated completions off the runner.
+    if: >-
+      ${{ github.repository == 'vllm-project/vllm-ascend' &&
+        github.event.workflow_run.event == 'workflow_dispatch' &&
+        contains(github.event.workflow_run.display_title, '(PR)') &&
+        !contains(github.event.workflow_run.display_title, '[presmoke]') &&
+        !contains(github.event.workflow_run.display_title, '(scheduled)') &&
+        !contains(github.event.workflow_run.display_title, '(Daily)') }}
+    runs-on: linux-amd64-cpu-1-hk
+    # Purely API-bound; a short timeout keeps a hung call from pinning a pool
+    # machine. Re-running the gate job is asynchronous, so this never waits
+    # for CI.
+    timeout-minutes: 15
+    steps:
+      - name: Checkout this repository's default branch
+        # The script must come from a tree the PR cannot alter.
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: .github
+          fetch-depth: 1
+
+      - name: Maintain the nightly-failure label
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          DISPLAY_TITLE: ${{ github.event.workflow_run.display_title }}
+        run: |
+          # Rollout window only: until the PR that introduces this bot is
+          # itself merged, the script is not on the default branch yet and
+          # there is nothing to run.
+          if [ ! -f ".github/workflows/scripts/nightly_result_label.py" ]; then
+            echo "::notice::nightly_result_label.py is not on the default branch yet; nothing to do."
+            exit 0
+          fi
+          python3 .github/workflows/scripts/nightly_result_label.py
