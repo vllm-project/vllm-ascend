@@ -1,0 +1,9 @@
+pr: 24704
+entries:
+  - category: bugfix
+    text: >-
+      Fixed corrupted outputs (such as repeated gibberish tokens) during
+      single-token decode on GLM-5.x and DeepSeek-V2/V3 models when
+      `additional_config.enable_flashcomm1` is enabled with `TP > 1` and
+      `PP == 1` (for example, when MTP is disabled in eager or PCP setups).
+    hardware: [A2, A3]

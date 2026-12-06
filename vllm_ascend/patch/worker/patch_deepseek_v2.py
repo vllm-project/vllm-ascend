@@ -373,11 +373,39 @@ def _set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
 DeepseekV2ForCausalLM.set_aux_hidden_state_layers = _set_aux_hidden_state_layers
 
 
-def _capture_aux_hidden_state(self, aux_hidden_states, layer_id, hidden_states, residual, positions):
+def _all_gather_hidden_states_and_residual(
+    hidden_states: torch.Tensor,
+    residual: torch.Tensor | None,
+    num_tokens: int,
+    hidden_size: int,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    if residual is None:
+        hidden_states = tensor_model_parallel_all_gather(hidden_states, 0)
+        return hidden_states[:num_tokens].contiguous(), None
+    combined_states = torch.cat([hidden_states, residual], dim=-1)
+    combined_states = tensor_model_parallel_all_gather(combined_states, 0)
+    combined_states = combined_states[:num_tokens]
+    hidden_states, residual = combined_states.split([hidden_size, hidden_size], dim=-1)
+    return hidden_states.contiguous(), residual.contiguous()
+
+
+def _capture_aux_hidden_state(
+    self,
+    aux_hidden_states,
+    layer_id,
+    hidden_states,
+    residual,
+    positions,
+    *,
+    is_sequence_parallel: bool | None = None,
+):
     if layer_id not in self.aux_hidden_state_layers:
         return
     aux_hidden_state = hidden_states if residual is None else hidden_states + residual
-    if aux_hidden_state.shape[0] != positions.shape[0]:
+    needs_gather = (
+        aux_hidden_state.shape[0] != positions.shape[0] if is_sequence_parallel is None else is_sequence_parallel
+    )
+    if needs_gather:
         aux_hidden_state = tensor_model_parallel_all_gather(aux_hidden_state, 0)
         aux_hidden_state = aux_hidden_state[: positions.shape[0]]
     aux_hidden_states.append(aux_hidden_state)
@@ -417,17 +445,56 @@ def _patched_forward(
     else:
         llama_4_scaling = None
 
+    hidden_states_are_sequence_parallel = False
     if pp_group.is_first_rank:
-        _capture_aux_hidden_state(self, aux_hidden_states, 0, hidden_states, residual, positions)
+        _capture_aux_hidden_state(
+            self,
+            aux_hidden_states,
+            0,
+            hidden_states,
+            residual,
+            positions,
+            is_sequence_parallel=hidden_states_are_sequence_parallel,
+        )
     for idx, layer in enumerate(
         islice(self.layers, self.start_layer, self.end_layer),
         start=self.start_layer,
     ):
+        layer_uses_sp = bool(getattr(layer, "use_sequence_parallel_moe", False))
+        # Upstream DeepseekV2DecoderLayer.forward infers SP input from
+        # `hidden_states.shape[0] != positions.shape[0]`. When T == 1 and
+        # TP > 1, `cdiv(1, TP) == 1 == positions.shape[0]`, so it treats
+        # sharded states as replicated and skips pre-attention AllGather.
+        # Gather back to replicated layout before handing off when the
+        # single-token shape is ambiguous or before a non-SP layer.
+        if hidden_states_are_sequence_parallel and (not layer_uses_sp or hidden_states.shape[0] == positions.shape[0]):
+            hidden_states, residual = _all_gather_hidden_states_and_residual(
+                hidden_states,
+                residual,
+                positions.shape[0],
+                self.hidden_size,
+            )
         hidden_states, residual = layer(positions, hidden_states, residual, llama_4_scaling)
+        hidden_states_are_sequence_parallel = layer_uses_sp
         # A boundary state belongs to the stage producing it, including end_layer.
-        _capture_aux_hidden_state(self, aux_hidden_states, idx + 1, hidden_states, residual, positions)
+        _capture_aux_hidden_state(
+            self,
+            aux_hidden_states,
+            idx + 1,
+            hidden_states,
+            residual,
+            positions,
+            is_sequence_parallel=hidden_states_are_sequence_parallel,
+        )
 
     if not pp_group.is_last_rank:
+        if hidden_states_are_sequence_parallel:
+            hidden_states, residual = _all_gather_hidden_states_and_residual(
+                hidden_states,
+                residual,
+                positions.shape[0],
+                self.hidden_size,
+            )
         pp_output = IntermediateTensors({"hidden_states": hidden_states, "residual": residual})
         # vLLM's buffer-mutation check also sees names in traced-out branches.
         # Avoid leaving "update" in the forward's co_names for PP=1.
@@ -442,13 +509,13 @@ def _patched_forward(
             )
         return pp_output
 
-    if hidden_states.shape[0] != positions.shape[0]:
-        combined_states = torch.cat([hidden_states, residual], dim=-1)
-        combined_states = tensor_model_parallel_all_gather(combined_states, 0)
-        combined_states = combined_states[: positions.shape[0]]
-        hidden_size = self.hidden_size
-        hidden_states, residual = combined_states.split([hidden_size, hidden_size], dim=-1)
-        residual = residual.contiguous()
+    if hidden_states_are_sequence_parallel:
+        hidden_states, residual = _all_gather_hidden_states_and_residual(
+            hidden_states,
+            residual,
+            positions.shape[0],
+            self.hidden_size,
+        )
 
     hidden_states, _ = self.norm(hidden_states, residual)
     if len(aux_hidden_states) > 0:
