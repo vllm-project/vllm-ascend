@@ -1165,7 +1165,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         )
         for group, block_size, ids, window in windows:
             self._validate_window_endpoint(request, group, ids, window, private_tail=private_tail)
-            mask = np.zeros(len(ids), dtype=np.bool_)
+            mask: np.ndarray = np.zeros(len(ids), dtype=np.bool_)
 
             if include_checkpoint:
                 checkpoint = masks[group]

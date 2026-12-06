@@ -17,7 +17,7 @@ def test_uva_prefix_pool_reuse(monkeypatch, dtype, source):
     monkeypatch.setattr(buffer_utils, "is_uva_available", lambda: True)
     pool = buffer_utils.UvaBufferPool(4, dtype, max_concurrency=2)
     for n in [16, 3, 8, 2, 393216, 7]:
-        values = np.arange(n, dtype=np.int64)
+        values: np.ndarray = np.arange(n, dtype=np.int64)
         if dtype == torch.uint64:
             values = values.astype(np.uint64) + np.uint64(2**63)
         cpu = torch.from_numpy(values).to(dtype)

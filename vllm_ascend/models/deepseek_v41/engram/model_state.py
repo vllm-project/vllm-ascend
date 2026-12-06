@@ -88,7 +88,7 @@ class EngramModelState(AscendModelState):
 
     def __init__(self, vllm_config, model, encoder_cache, device):
         super().__init__(vllm_config, model, encoder_cache, device)
-        self._replay_start_np = np.zeros(self.max_num_reqs, dtype=np.int32)
+        self._replay_start_np: np.ndarray = np.zeros(self.max_num_reqs, dtype=np.int32)
         # PCP represents each prefill's front/back chunks as separate local
         # requests. Only the gathered replay metadata uses that local layout.
         max_num_local_reqs = self.max_num_reqs

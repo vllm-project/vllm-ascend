@@ -3083,7 +3083,7 @@ def test_rejection_reorder_and_padding_keep_device_lengths_without_d2h(rejected,
 )
 def test_adaptive_fia_syncs_only_partial_budget(scheduled, admitted, host, device, expected_sync):
     num_reqs = len(host) - 1
-    host_queries = np.full(num_reqs + 3, -1, dtype=np.int32)
+    host_queries: np.ndarray = np.full(num_reqs + 3, -1, dtype=np.int32)
     host_queries[: num_reqs + 1] = host
     device_queries = MagicMock()
     transfer = device_queries.__getitem__.return_value.cpu

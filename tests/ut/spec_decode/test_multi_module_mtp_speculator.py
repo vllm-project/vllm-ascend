@@ -131,7 +131,7 @@ def test_build_draft_attn_metadatas_requires_input_batch():
 )
 def test_build_attn_metadata_selects_state_by_prefill(any_prefilling, expected_state):
     """Prefill-shaped windows build as ChunkedPrefill, decode as DecodeOnly."""
-    is_prefilling_np = np.zeros(4, dtype=bool)
+    is_prefilling_np: np.ndarray = np.zeros(4, dtype=bool)
     is_prefilling_np[0] = any_prefilling
     input_batch = MagicMock(spec=AscendInputBatch)
     input_batch.is_prefilling_np = is_prefilling_np

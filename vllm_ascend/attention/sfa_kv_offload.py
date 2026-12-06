@@ -438,7 +438,7 @@ class AscendSFAKVOffloadMetadataBuilder(AscendSFAMetadataBuilder):
             metadata.copy_sfa_copy_count = upload("copy_count", [descriptor_count])
 
         tokens = common_attn_metadata.num_input_tokens
-        positions_np = np.arange(tokens, dtype=np.int64)
+        positions_np: np.ndarray = np.arange(tokens, dtype=np.int64)
         rows_np = np.searchsorted(ends_np, positions_np, side="right").clip(max=count - 1)
         token_rows = upload("token_rows", rows_np)
         token_offsets = upload("token_offsets", positions_np - starts_np[rows_np])

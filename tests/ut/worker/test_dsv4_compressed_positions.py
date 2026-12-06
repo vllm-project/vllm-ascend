@@ -11,7 +11,7 @@ def _kv_cache_group(compress_ratio: int):
 
 def test_compressed_positions_depend_on_corrected_num_computed_tokens():
     scheduled_tokens = np.array([1], dtype=np.int32)
-    request_indices = np.arange(1, dtype=np.int32)
+    request_indices: np.ndarray = np.arange(1, dtype=np.int32)
     kv_cache_groups = [_kv_cache_group(compress_ratio=4)]
 
     optimistic_positions, _, optimistic_lengths = get_compressed_pos_and_indices(

@@ -196,7 +196,9 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
 
     @staticmethod
     def _reorder_host_pages(pages: dict[int, tuple[int, int, int]]) -> None:
-        scratch = np.empty(max(tokens * row_bytes for tokens, row_bytes, _ in pages.values()), dtype=np.uint8)
+        scratch: np.ndarray = np.empty(
+            max(tokens * row_bytes for tokens, row_bytes, _ in pages.values()), dtype=np.uint8
+        )
         for local_page, (tokens, row_bytes, first_component_bytes) in pages.items():
             page_bytes = tokens * row_bytes
             page = np.frombuffer((ctypes.c_uint8 * page_bytes).from_address(local_page), dtype=np.uint8)

@@ -764,8 +764,8 @@ class MembPullReadThread(threading.Thread):
             p_main_block_ids[start - main_start_block : end - main_start_block],
             dtype=np.int64,
         )
-        dst_blocks = np.arange(start, end, dtype=np.int64)
-        dst_tokens = dest.pool_slot * state.topk_row_tokens + dst_blocks * state.block_size
+        dst_blocks: np.ndarray = np.arange(start, end, dtype=np.int64)
+        dst_tokens: np.ndarray = dest.pool_slot * state.topk_row_tokens + dst_blocks * state.block_size
         partial = np.minimum(dest.kv_tokens - dst_blocks * state.block_size, state.block_size)
         for p_base, p_block_len, token_bytes, topk_base in (
             (int(layer["p_k_base"]), p_k_len, token_bytes_k, state.topk_k_bases[offload_id]),

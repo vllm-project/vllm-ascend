@@ -501,7 +501,7 @@ def update_sparse_kv_offload_metadata(
     else:
         query_start_loc_cpu = query_start_loc[: num_reqs + 1]
     query_lens = np.diff(query_start_loc_cpu).astype(np.int32, copy=False)
-    token_to_req = np.repeat(np.arange(num_reqs, dtype=np.int32), query_lens)
+    token_to_req: np.ndarray = np.repeat(np.arange(num_reqs, dtype=np.int32), query_lens)
     if token_to_req.shape[0] < num_tokens:
         raise RuntimeError(
             "KV offload token_to_req metadata is shorter than the scheduled token batch: "

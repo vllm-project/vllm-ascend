@@ -4245,7 +4245,7 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
 
     @staticmethod
     def _make_hash_save_request(block_hashes, num_groups=1, req_id="hash-save"):
-        block_ids = np.arange(len(block_hashes), dtype=np.int64)
+        block_ids: np.ndarray = np.arange(len(block_hashes), dtype=np.int64)
         return ReqMeta(
             req_id=req_id,
             token_len_chunk=16 * len(block_hashes),
@@ -5180,7 +5180,7 @@ class TestKVPoolWorkerReachableMasks(unittest.TestCase):
                 )
                 masks = [checkpoint]
                 worker._apply_sliding_window_masks(request, [(0, 16, ids, slice(5, 7))], masks, include_checkpoint=True)
-                expected = np.zeros(len(ids), dtype=np.bool_)
+                expected: np.ndarray = np.zeros(len(ids), dtype=np.bool_)
                 expected[selected] = True
                 np.testing.assert_array_equal(masks[0], expected)
                 self.assertEqual(checkpoint, [True, True, False, True, True, True])

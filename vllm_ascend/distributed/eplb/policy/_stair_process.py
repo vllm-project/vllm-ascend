@@ -8,6 +8,7 @@ import sys
 import traceback
 from io import BytesIO
 from multiprocessing.connection import Connection
+from typing import Any, cast
 
 import numpy as np
 
@@ -30,7 +31,7 @@ _REQUEST_FIELDS = (
 
 def _send_arrays(connection: Connection, arrays: dict[str, np.ndarray]) -> None:
     buffer = BytesIO()
-    np.savez(buffer, **arrays)
+    cast(Any, np.savez)(buffer, **arrays)
     connection.send_bytes(buffer.getvalue())
 
 
