@@ -712,6 +712,7 @@ def test_c8_subpage_alignment_rules(indexer_spec):
         "c8_indexer": c8_indexer,
         "non_sparse": replace(base_mla, cache_role=SparseCacheRole.INDEXER),
         "sparse_none": base_mla,
+        "sparse_one": replace(base_mla, block_stride_alignment=1),
         "sparse_mul8": replace(base_mla, block_stride_alignment=MultipleOf(8)),
         "sparse_mul32": replace(base_mla, block_stride_alignment=MultipleOf(32)),
         "sparse_int": replace(base_mla, block_stride_alignment=256),
@@ -729,6 +730,7 @@ def test_c8_subpage_alignment_rules(indexer_spec):
     assert result["non_sparse"] is specs["non_sparse"]
     assert base_mla.block_stride_alignment is None
     assert result["sparse_none"].block_stride_alignment == MultipleOf(16)
+    assert result["sparse_one"].block_stride_alignment == MultipleOf(16)
     assert result["sparse_mul8"].block_stride_alignment == MultipleOf(16)
     assert result["sparse_mul32"] is specs["sparse_mul32"]
     assert result["sparse_int"].get_block_stride_alignment() == math.lcm(256, 16 * C8_ROW_BYTES)
@@ -738,6 +740,58 @@ def test_c8_subpage_alignment_rules(indexer_spec):
         spec = specs[name]
         assert result[name].get_block_stride_alignment() == math.lcm(spec.get_block_stride_alignment(), C8_ROW_BYTES)
     assert align_hisparse_indexer_specs({"sparse": base_mla}, packed_row_bytes=None)["sparse"] is base_mla
+
+
+def test_resolve_ascend_hisparse_specs_syncs_aligned_layer_configs(monkeypatch, indexer_spec):
+    from dataclasses import dataclass
+
+    import vllm.v1.hisparse.binding as core_hisparse_binding
+
+    import vllm_ascend.hisparse.binding as ascend_binding
+
+    @dataclass(frozen=True)
+    class _LayerCfg:
+        spec: KVCacheSpec
+        tag: str
+
+    c8_source = MLAAttentionSpec(
+        block_size=128,
+        num_kv_heads=1,
+        head_size=C8_ROW_BYTES,
+        dtype=torch.int8,
+        cache_role=SparseCacheRole.SPARSE,
+    )
+    c8_indexer = replace(
+        indexer_spec,
+        block_size=128,
+        head_size=128,
+        dtype=torch.float8_e4m3fn,
+        scale_dim=1,
+        scale_dtype=torch.float32,
+        cache_sparse_li_c8=True,
+        page_size_padded=None,
+    )
+    resident = HiSparseResidentSpec(block_size=128, page_size=128 * C8_ROW_BYTES)
+    initial_configs = {
+        "src": _LayerCfg(spec=c8_source, tag="src"),
+        "idx": _LayerCfg(spec=c8_indexer, tag="idx"),
+    }
+    monkeypatch.setattr(ascend_binding, "vllm_version_is", lambda _ver: False)
+    monkeypatch.setattr(
+        core_hisparse_binding,
+        "resolve_hisparse_specs",
+        lambda _cfg, layer_cfgs, _layers: {**layer_cfgs, "res": _LayerCfg(spec=resident, tag="res")},
+    )
+
+    aligned_specs, aligned_configs = ascend_binding.resolve_ascend_hisparse_specs(
+        NS(),
+        {"src": c8_source, "idx": c8_indexer},
+        {},
+        configs=initial_configs,
+    )
+    assert {name: cfg.spec for name, cfg in aligned_configs.items()} == aligned_specs
+    assert aligned_configs["idx"].spec.page_size_padded == 128 * (128 + 4)
+    assert aligned_configs["res"].spec.get_block_stride_alignment() % C8_ROW_BYTES == 0
 
 
 @pytest.fixture

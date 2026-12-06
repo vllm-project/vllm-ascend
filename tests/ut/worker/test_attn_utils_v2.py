@@ -3855,3 +3855,198 @@ def test_kernel_block_table_covers_encoder_manager_columns(initial_rows, initial
 
     attn_utils.initialize_kernel_block_table_buffers([group], 3, manager_widths)
     assert group.kernel_block_table is buffer
+
+
+@pytest.mark.parametrize("use_c8", [False, True])
+@pytest.mark.parametrize("is_leader", [False, True])
+def test_hisparse_get_kv_cache_spec_end_to_end_characterization(monkeypatch, use_c8, is_leader):
+    """Pin HiSparse specs, page sizes, and block_stride_alignment across collection."""
+    import math
+
+    from vllm.config.attention import HiSparseConfig
+    from vllm.v1.hisparse.layout import HISPARSE_HOT_SUFFIX, HISPARSE_RESIDENT_SUFFIX
+    from vllm.v1.kv_cache_interface import SparseCacheRole
+
+    from tests.ut.kvpp_utils import make_layer_cache_configs
+    from vllm_ascend.attention.indexer import AscendHiSparseIndexerBackend
+    from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
+    from vllm_ascend.hisparse.binding import PA_BLOCK_ALIGNMENT
+    from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
+    from vllm_ascend.utils import vllm_version_is
+
+    if vllm_version_is("0.34.0"):
+        from vllm.v1.kv_cache_interface import HiSparseHotSpec, HiSparseResidentSpec
+    else:
+        from vllm.v1.kv_cache_interface import HiSparseHotPageSpec as HiSparseHotSpec
+        from vllm.v1.kv_cache_interface import HiSparsePageSpec as HiSparseResidentSpec
+
+    impl = AscendSFAImpl.__new__(AscendSFAImpl)
+    impl.enable_sparse_sfa_c8 = use_c8
+    impl.c8_cache_dtype = torch.int8
+
+    source_layer = AscendMLAAttention.__new__(AscendMLAAttention)
+    torch.nn.Module.__init__(source_layer)
+    source_layer.attn_backend = AscendSFABackend
+    source_layer.kv_cache_dtype = "int8" if use_c8 else "bfloat16"
+    source_layer.head_size = 576
+    source_layer.kv_lora_rank = 512
+    source_layer.qk_rope_head_dim = 64
+    source_layer.num_heads = 16
+    source_layer.sliding_window = None
+    source_layer.non_causal_multi_token_decode = False
+    source_layer.topk_buffer_width = 2048
+    source_layer.indexer = None
+    source_layer.impl = impl
+    source_layer.is_draft_layer = False
+    source_layer.kv_sharing_target_layer_name = None
+    source_layer.hisparse_cache = SimpleNamespace(runtime=SimpleNamespace(is_group_leader=is_leader))
+
+    indexer_spec = AscendSFAIndexerCacheSpec(
+        block_size=128,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=torch.float8_e4m3fn if use_c8 else torch.bfloat16,
+        scale_dim=1 if use_c8 else 0,
+        scale_dtype=torch.float32,
+        cache_sparse_li_c8=use_c8,
+        cache_role=SparseCacheRole.INDEXER,
+    )
+    indexer_layer = SimpleNamespace(
+        kv_sharing_target_layer_name=None,
+        is_draft_layer=False,
+        get_kv_cache_spec=lambda _cfg: indexer_spec,
+        get_kv_cache_config=lambda _cfg: make_layer_cache_configs({"layer_0.indexer": indexer_spec})["layer_0.indexer"],
+        get_attn_backend=lambda: AscendHiSparseIndexerBackend,
+    )
+
+    layers = {"layer_0.self_attn": source_layer, "layer_0.indexer": indexer_layer}
+    config = SimpleNamespace(
+        cache_config=SimpleNamespace(cache_dtype="int8" if use_c8 else "auto", block_size=128),
+        model_config=SimpleNamespace(
+            dtype=torch.bfloat16,
+            hf_text_config=SimpleNamespace(model_type="deepseek_v3", kv_lora_rank=512, qk_rope_head_dim=64),
+        ),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        attention_config=AttentionConfig(
+            indexer_kv_dtype="fp8" if use_c8 else "auto",
+            hisparse_config=HiSparseConfig(device_buffer_size=2048),
+        ),
+    )
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda _cfg, _type: layers)
+
+    specs, resolved_configs = attn_utils._collect_cache_layouts(config)
+    assert attn_utils.get_kv_cache_spec(config) == specs
+    if not vllm_version_is("0.34.0"):
+        assert {name: lc.spec for name, lc in resolved_configs.items()} == specs
+    hot_name = f"layer_0.self_attn{HISPARSE_HOT_SUFFIX}"
+    resident_name = f"layer_0.self_attn{HISPARSE_RESIDENT_SUFFIX}"
+    assert set(specs) == {"layer_0.self_attn", "layer_0.indexer", hot_name, resident_name}
+
+    src = specs["layer_0.self_attn"]
+    assert type(src) is MLAAttentionSpec
+    assert src.head_size == (C8_ROW_BYTES if use_c8 else 576)
+    assert src.dtype == (torch.int8 if use_c8 else torch.bfloat16)
+    assert src.is_index_group_leader is is_leader
+    if use_c8:
+        from vllm.v1.attention.backend import MultipleOf
+
+        assert src.block_stride_alignment == MultipleOf(PA_BLOCK_ALIGNMENT)
+        assert src.get_block_stride_alignment() == PA_BLOCK_ALIGNMENT * C8_ROW_BYTES
+    else:
+        assert src.get_block_stride_alignment() == 1
+
+    idx = specs["layer_0.indexer"]
+    assert isinstance(idx, AscendSFAIndexerCacheSpec)
+    if use_c8:
+        assert idx.page_size_padded == 128 * (128 + 4)
+        assert idx.get_block_stride_alignment() == math.lcm(128, 4)
+    else:
+        assert idx.page_size_padded is None
+        assert idx.get_block_stride_alignment() == idx.page_size_bytes
+
+    res = specs[resident_name]
+    hot = specs[hot_name]
+    assert isinstance(res, HiSparseResidentSpec)
+    assert isinstance(hot, HiSparseHotSpec)
+    assert res.page_size == hot.page_size == src.page_size_bytes
+    assert res.get_block_stride_alignment() == (C8_ROW_BYTES if use_c8 else 1)
+    if vllm_version_is("0.34.0"):
+        expected_hot_stride = hot.page_size
+    elif use_c8:
+        expected_hot_stride = PA_BLOCK_ALIGNMENT * C8_ROW_BYTES
+    else:
+        expected_hot_stride = src.page_size_bytes // src.block_size
+    assert hot.get_block_stride_alignment() == expected_hot_stride
+
+
+def test_hisparse_mla_excluded_from_mamba_page_padding(monkeypatch):
+    """HiSparse source MLAAttentionSpec must not inherit Mamba page_size_padded."""
+    from vllm.config.attention import HiSparseConfig
+    from vllm.v1.kv_cache_interface import SparseCacheRole
+
+    from tests.ut.kvpp_utils import make_layer_cache_configs
+    from vllm_ascend.hisparse import binding as hisparse_binding
+
+    hisparse_spec = MLAAttentionSpec(
+        block_size=128,
+        num_kv_heads=1,
+        head_size=576,
+        dtype=torch.bfloat16,
+        cache_role=SparseCacheRole.SPARSE,
+    )
+    dense_spec = FullAttentionSpec(
+        block_size=128,
+        num_kv_heads=1,
+        head_size=64,
+        dtype=torch.bfloat16,
+    )
+    mamba_spec = MambaSpec(
+        block_size=128,
+        shapes=((512, 128),),
+        dtypes=(torch.float32,),
+    )
+    assert mamba_spec.page_size_bytes > hisparse_spec.page_size_bytes > dense_spec.page_size_bytes
+
+    layers = {
+        "layer_0.hisparse_attn": SimpleNamespace(
+            kv_sharing_target_layer_name=None,
+            is_draft_layer=False,
+            get_kv_cache_spec=lambda _cfg: hisparse_spec,
+            get_kv_cache_config=lambda _cfg: make_layer_cache_configs({"layer_0.hisparse_attn": hisparse_spec})[
+                "layer_0.hisparse_attn"
+            ],
+            get_attn_backend=lambda: AscendSFABackend,
+        ),
+        "layer_1.dense_attn": SimpleNamespace(
+            kv_sharing_target_layer_name=None,
+            is_draft_layer=False,
+            get_kv_cache_spec=lambda _cfg: dense_spec,
+            get_kv_cache_config=lambda _cfg: make_layer_cache_configs({"layer_1.dense_attn": dense_spec})[
+                "layer_1.dense_attn"
+            ],
+            get_attn_backend=lambda: AscendAttentionBackend,
+        ),
+        "layer_2.mamba": SimpleNamespace(
+            kv_sharing_target_layer_name=None,
+            is_draft_layer=False,
+            get_kv_cache_spec=lambda _cfg: mamba_spec,
+            get_kv_cache_config=lambda _cfg: make_layer_cache_configs({"layer_2.mamba": mamba_spec})["layer_2.mamba"],
+        ),
+    }
+    config = SimpleNamespace(
+        cache_config=SimpleNamespace(cache_dtype="auto", block_size=128),
+        attention_config=AttentionConfig(
+            indexer_kv_dtype="auto",
+            hisparse_config=HiSparseConfig(device_buffer_size=2048),
+        ),
+    )
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda _cfg, _type: layers)
+    monkeypatch.setattr(
+        hisparse_binding,
+        "resolve_ascend_hisparse_specs",
+        lambda _cfg, specs, _layers, configs=None: (specs, configs or {}),
+    )
+
+    specs = attn_utils.get_kv_cache_spec(config)
+    assert specs["layer_1.dense_attn"].page_size_padded == mamba_spec.page_size_bytes
+    assert specs["layer_0.hisparse_attn"].page_size_padded is None
