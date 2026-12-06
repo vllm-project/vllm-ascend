@@ -703,6 +703,7 @@ def test_target_topk_sharing_respects_parallel_modes(monkeypatch, enable_dbo, ub
         self.layers = torch.nn.ModuleList(qsa.AscendQwen4ExpQSAAttention(vllm_config=config) for _ in range(3))
         self.start_layer, self.end_layer = 0, len(self.layers)
 
+    monkeypatch.setattr(qsa, "check_gbsa_bindings", lambda: None)
     monkeypatch.setattr(qsa.upstream_qsa.Qwen4ExpQSAAttention, "__init__", init_attention)
     # model.py replaces the upstream module global with its subclass.
     monkeypatch.setattr(model.AscendQwen4ExpModel.__bases__[0], "__init__", init_backbone)
