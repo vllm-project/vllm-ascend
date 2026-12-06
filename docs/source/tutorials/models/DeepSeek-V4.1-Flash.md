@@ -337,6 +337,9 @@ vLLM Ascend revision.
         Decode path while Prefill remains outside the captured graph.
     - `--safetensors-load-strategy lazy` avoids eagerly materializing the whole
         checkpoint during loading.
+    - On vLLM main, this single-node A3 recipe also accepts `--block-size 512`.
+        The main KV and indexer use 512-token manager blocks with 128-token kernel
+        pages, and the sliding-window caches use 128-token blocks.
     - `--no-swa-bounded-replay` disables SWA bounded replay.
     - `enable_flashcomm1: false` keeps FlashComm disabled for this A3 configuration.
     - `enable_fused_mc2` and `enable_shared_expert_dp` enable the A3 MoE and
