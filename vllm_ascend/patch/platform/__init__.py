@@ -22,6 +22,7 @@ import vllm_ascend.patch.platform.patch_kimi_k31_config  # noqa
 import vllm_ascend.patch.platform.patch_kv_cache_admission  # noqa
 import vllm_ascend.patch.platform.patch_parallel_config  # noqa
 import vllm_ascend.patch.platform.patch_pp_mtp  # noqa
+from vllm_ascend.core.kv_cache_compat import HAS_DETACHED_MAMBA_CHECKPOINTS
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.utils import vllm_version_is
 
@@ -119,3 +120,6 @@ import vllm_ascend.patch.platform.patch_example_connector  # noqa
 import vllm_ascend.patch.platform.patch_kv_cache_coordinator  # noqa: F401,E402
 
 import vllm_ascend.patch.platform.patch_mamba_manager  # noqa: F401,E402
+
+if not HAS_DETACHED_MAMBA_CHECKPOINTS:
+    import vllm_ascend.patch.platform.patch_gdn_prefill_checkpoints  # noqa: F401
