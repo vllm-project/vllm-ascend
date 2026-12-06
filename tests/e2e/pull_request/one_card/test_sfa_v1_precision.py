@@ -19,10 +19,12 @@
 import math
 import os
 import sys
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+import torch_npu
 
 from vllm_ascend.utils import enable_custom_op
 
@@ -59,6 +61,8 @@ from tests.e2e.pull_request.one_card.attention_utils import (  # noqa: E402
     create_vllm_config,
 )
 from vllm_ascend.attention.sfa_v1 import AscendSFAImpl  # noqa: E402
+from vllm_ascend.device.device_config import is_950  # noqa: E402
+from vllm_ascend.quantization.methods import AscendW8A8MXFP8DynamicLinearMethod  # noqa: E402
 
 SPARSE_COUNT = 2048  # indexer_select_post_process (sfa_v1)
 
@@ -489,3 +493,159 @@ def test_sfa_sparse_flash_attention_precision(
         vllm_config,
         tensor_parallel_size=tensor_parallel_size,
     )
+
+
+@pytest.mark.parametrize("has_indexer", [True, False])
+@pytest.mark.parametrize("kv_role", [None, "kv_producer", "kv_consumer"])
+@pytest.mark.parametrize("is_mtp", [False, True])
+def test_quant_mla_prolog_matches_v3(has_indexer, kv_role, is_mtp):
+    """Compare both prologs on the same MXFP8 projections and cross-page slots."""
+    if not is_950():
+        pytest.skip("requires Ascend 950")
+    ops = pytest.importorskip("cann_ops_transformer.ops")
+    if not hasattr(ops, "quant_mla_prolog"):
+        pytest.skip("requires CANN QuantMlaProlog")
+
+    gen = torch.Generator().manual_seed(42)
+    tokens, hidden_size, heads = 3, 6144, 8
+    rank, latent, nope, rope = 2048, 512, 192, 64
+
+    def bf16(*shape):
+        return torch.randn(shape, generator=gen).bfloat16().npu()
+
+    def projection(k, n):
+        weight = (bf16(k, n) * 0.125).to(torch.float8_e4m3fn)
+        scale = torch.randint(125, 129, (k // 64, n, 2), generator=gen, dtype=torch.uint8).npu()
+        return SimpleNamespace(weight=weight, weight_scale=scale)
+
+    layer = AscendSFAImpl.__new__(AscendSFAImpl)
+    model = SimpleNamespace(
+        dtype=torch.bfloat16,
+        hf_config=SimpleNamespace(model_type="deepseek_mtp" if is_mtp else "glm_moe_dsa", rope_interleave=True),
+    )
+    layer.vllm_config = SimpleNamespace(
+        model_config=model,
+        kv_transfer_config=SimpleNamespace(kv_role=kv_role) if kv_role else None,
+        speculative_config=SimpleNamespace(
+            target_model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="glm_moe_dsa"))
+        ),
+    )
+    layer.use_rope = layer.enable_sparse_sfa_c8 = True
+    layer._is_mtp_layer = is_mtp
+    layer.rl_weight_update_enabled = False
+    layer.is_kv_consumer = kv_role == "kv_consumer"
+    layer._nope_native_indexer_query = False
+    layer._quant_type = AscendW8A8MXFP8DynamicLinearMethod
+    layer.kv_cache_dtype, layer.c8_cache_dtype = "fp8", torch.float8_e4m3fn
+    layer.q_lora_rank, layer.kv_lora_rank, layer.qk_rope_head_dim = rank, latent, rope
+    layer.local_num_heads, layer.sfa_qsfa_tile_size = heads, 128
+    layer.has_indexer = has_indexer
+    layer.q_a_layernorm = SimpleNamespace(weight=bf16(rank), variance_epsilon=1e-5)
+    layer.kv_a_layernorm = SimpleNamespace(weight=bf16(latent), variance_epsilon=1e-5)
+    qkv_projection = projection(hidden_size, rank + latent + rope)
+    q_projection = projection(rank, heads * (nope + rope))
+    layer.W_UK_T = bf16(heads, nope, latent)
+    layer.sfa_qsfa_k_nope_clip_alpha = None
+    layer.sfa_qsfa_kr_cache_dummy = torch.empty(0, dtype=torch.bfloat16, device="npu")
+    hidden = bf16(tokens, hidden_size)
+    angle = bf16(tokens, rope // 2).repeat(1, 2)
+    slots = torch.tensor([127, 128, -1], dtype=torch.int64, device="npu")
+    rounds = 5 if is_mtp else 1
+    inputs = [
+        (
+            (hidden + step / 16).bfloat16(),
+            (angle + step / 16).cos(),
+            (angle + step / 16).sin(),
+            torch.where(slots >= 0, slots + step, slots),
+        )
+        for step in range(rounds)
+    ]
+
+    # Keep the old kernel only as a test oracle. Production MXFP8 no longer
+    # contains its weight preparation, dispatch or opt-in/fallback switch.
+    reference_weights = dict(
+        weight_dq=torch_npu.npu_format_cast(qkv_projection.weight[:, :rank].contiguous(), 29),
+        weight_dkv_kr=torch_npu.npu_format_cast(qkv_projection.weight[:, rank:].contiguous(), 29),
+        weight_uq_qr=torch_npu.npu_format_cast(q_projection.weight.contiguous(), 29),
+        weight_uk=layer.W_UK_T,
+        dequant_scale_w_dq=qkv_projection.weight_scale.transpose(0, 1)[:rank]
+        .contiguous()
+        .flatten(1)
+        .view(torch.float8_e8m0fnu),
+        dequant_scale_w_dkv_kr=qkv_projection.weight_scale.transpose(0, 1)[rank:]
+        .contiguous()
+        .flatten(1)
+        .view(torch.float8_e8m0fnu),
+        dequant_scale_w_uq_qr=q_projection.weight_scale.transpose(0, 1)
+        .contiguous()
+        .flatten(1)
+        .view(torch.float8_e8m0fnu),
+    )
+
+    def run(use_new):
+        if use_new:
+            layer.fused_qkv_a_proj, layer.q_proj = (
+                SimpleNamespace(weight=p.weight.clone(), weight_scale=p.weight_scale.clone())
+                for p in (qkv_projection, q_projection)
+            )
+            layer._process_weights_for_fused_prolog_v3()
+            assert layer._quant_mla_prolog is not None
+        cache = torch.zeros(2, 128, 1, 656, dtype=torch.uint8, device="npu").view(torch.float8_e4m3fn)
+        outputs = []
+        for step_hidden, step_cos, step_sin, step_slots in inputs:
+            if use_new:
+                _, q, qpe, qr = layer._sfa_preprocess_prolog_v3(step_hidden, (cache,), step_cos, step_sin, step_slots)
+            else:
+                x, scale = torch_npu.npu_dynamic_mx_quant(step_hidden, dst_type=torch.float8_e4m3fn)
+                q, qpe, _, qr, qr_scale = torch_npu.npu_mla_prolog_v3(
+                    token_x=x,
+                    dequant_scale_x=scale.flatten(1).view(torch.float8_e8m0fnu),
+                    rope_sin=step_sin,
+                    rope_cos=step_cos,
+                    kv_cache=cache,
+                    kr_cache=layer.sfa_qsfa_kr_cache_dummy,
+                    cache_index=step_slots,
+                    rmsnorm_gamma_cq=layer.q_a_layernorm.weight,
+                    rmsnorm_gamma_ckv=layer.kv_a_layernorm.weight,
+                    rmsnorm_epsilon_cq=1e-5,
+                    rmsnorm_epsilon_ckv=1e-5,
+                    query_norm_flag=has_indexer,
+                    qc_qr_scale=1.0,
+                    kc_scale=1.0,
+                    cache_mode="PA_BSND",
+                    query_quant_mode=0,
+                    weight_quant_mode=3,
+                    kv_cache_quant_mode=3,
+                    ckvkr_repo_mode=1,
+                    quant_scale_repo_mode=1,
+                    tile_size=128,
+                    k_nope_clip_alpha=None,
+                    **reference_weights,
+                )
+                q, qpe = q.view(tokens, heads, latent), qpe.view(tokens, heads, rope)
+                if has_indexer:
+                    qr = (qr.view(tokens, rank), qr_scale.view(tokens, -1))
+            outputs.extend((q.float().cpu(), qpe.float().cpu()))
+            if has_indexer:
+                query, scale = qr
+                outputs.append(
+                    query.float().cpu().view(tokens, -1, 32)
+                    * scale.view(torch.uint8).cpu().view(torch.float8_e8m0fnu).float().unsqueeze(-1)
+                )
+        raw = cache.view(torch.uint8).cpu().view(256, -1)
+        assert raw.any(dim=1).nonzero().flatten().tolist() == list(range(127, 128 + rounds))
+        rows = raw[127 : 128 + rounds]
+        k = rows[:, :512].contiguous().view(torch.float8_e4m3fn).float().view(-1, 4, 128)
+        k_scale = rows[:, 640:].contiguous().view(torch.float32).unsqueeze(-1)
+        outputs.extend(
+            [
+                k * k_scale,
+                rows[:, 512:640].contiguous().view(torch.bfloat16).float(),
+            ]
+        )
+        return outputs
+
+    reference, candidate = run(False), run(True)
+    for expected, actual in zip(reference, candidate, strict=True):
+        torch.testing.assert_close(actual.norm(), expected.norm(), rtol=0.02, atol=0.0)
+        assert torch.nn.functional.cosine_similarity(actual.reshape(-1), expected.reshape(-1), dim=0) > 0.999
