@@ -1,0 +1,33 @@
+model_name: "openbmb/MiniCPM5-1B"
+model_type: "vllm"
+hardware: "Atlas A2 Series"
+
+serve:
+  tensor_parallel_size: 1
+  dtype: "bfloat16"
+  max_model_len: 4096
+  # BF16 weights are ~2.1 GiB, so a single 32 GB card is enough. Keep 0.8 so
+  # the KV cache still has headroom on small cards / memory-limited containers.
+  gpu_memory_utilization: 0.8
+  # MiniCPM5-1B uses model_type=llama (LlamaForCausalLM); no custom remote code.
+  trust_remote_code: false
+
+# GSM8K is evaluated with the standard 5-shot "Question:/Answer:" prompt
+# (no chat template), which matches the checkpoint's math format and is the
+# canonical lm-eval GSM8K setup.
+# Reference run on Atlas A2 (910B2 64 GB, TP1, BF16, ACLGraph), lm-eval 0.4.13
+# GSM8K 5-shot: strict-match 0.3988, flexible-extract 0.4011.
+tasks:
+- name: "gsm8k"
+  metrics:
+  - name: "exact_match,strict-match"
+    value: 0.399
+  - name: "exact_match,flexible-extract"
+    value: 0.401
+
+num_fewshot: 5
+apply_chat_template: false
+fewshot_as_multiturn: false
+# Fixed batch size avoids lm-eval's "auto" probing, which ramps batches until
+# memory runs out on small cards / containers.
+batch_size: 8
