@@ -39,12 +39,10 @@ def _wrap_capture(
             )
             return capture(self, create_forward_fn, *args, **kwargs)
 
-        release = vllm_version_is("0.34.0")
-
         def create_prepared_forward(
             desc: BatchExecutionDescriptor, warmup: bool | None = None
         ) -> Callable[[CUDAGraphMode], None]:
-            if release:
+            if vllm_version_is("0.34.0"):
                 assert warmup is not None
                 forward_fn = create_forward_fn(desc, warmup=warmup)
                 if not warmup:
