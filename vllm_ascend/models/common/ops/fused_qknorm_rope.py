@@ -15,7 +15,6 @@ from vllm_ascend.ops.rotary_embedding import AscendRotaryEmbedding, AscendYaRNRo
 # isort: split
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.device_op import DeviceOperator
-from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.utils import enable_sp
 
 
@@ -48,8 +47,6 @@ def prepare_qknorm_rope_fusion(attention: torch.nn.Module) -> QKNormRoPEFusionSt
     if not HAS_TRITON or envs.VLLM_BATCH_INVARIANT:
         return None
     if not get_ascend_config().ascend_compilation_config.fuse_qknorm_rope:
-        return None
-    if not get_current_hardware_profile().supports(HardwareCapability.QK_NORM_ROPE_FUSION):
         return None
 
     if not getattr(attention, "qk_norm", True):

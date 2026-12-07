@@ -4,8 +4,6 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.models.common.ops import fused_qknorm_rope as fusion
 
 
@@ -51,7 +49,6 @@ def _enable_fusion(monkeypatch):
     monkeypatch.setattr(fusion, "AscendRMSNorm", AscendNorm)
     monkeypatch.setattr(fusion, "HAS_TRITON", True)
     monkeypatch.setattr(fusion, "envs", SimpleNamespace(VLLM_BATCH_INVARIANT=False))
-    monkeypatch.setattr(fusion, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
     enabled = SimpleNamespace(fuse_qknorm_rope=True)
     monkeypatch.setattr(fusion, "get_ascend_config", lambda: SimpleNamespace(ascend_compilation_config=enabled))
     return enabled
@@ -155,19 +152,15 @@ def test_qwen3_qk_fusion_falls_back_for_single_loaded_bias(monkeypatch):
     kernel.assert_not_called()
 
 
-@pytest.mark.parametrize("reason", ["no_triton", "batch_invariant", "310p"])
+@pytest.mark.parametrize("reason", ["no_triton", "batch_invariant"])
 def test_qwen3_qk_fusion_requires_supported_environment(monkeypatch, reason):
     _enable_fusion(monkeypatch)
     kernel = Mock()
     monkeypatch.setattr(fusion.DeviceOperator, "split_qkv_rmsnorm_rope", kernel)
     if reason == "no_triton":
         monkeypatch.setattr(fusion, "HAS_TRITON", False)
-    elif reason == "batch_invariant":
-        fusion.envs.VLLM_BATCH_INVARIANT = True
     else:
-        monkeypatch.setattr(
-            fusion, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType._310P)
-        )
+        fusion.envs.VLLM_BATCH_INVARIANT = True
 
     qkv, positions, q_norm, k_norm, rope, q_size, kv_size = _inputs()
     assert _prepare_and_run(qkv, positions, q_norm, k_norm, rope, q_size, kv_size, 128) is None
