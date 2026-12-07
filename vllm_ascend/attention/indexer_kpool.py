@@ -32,14 +32,14 @@ from vllm.v1.attention.backend import (
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
 from vllm_ascend.attention.context_parallel.sfa_dcp_utils import get_sfa_pcp_global_metadata
-from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
+from vllm_ascend.attention.utils import AscendCommonAttentionMetadata, has_requests_to_run_as_prefill
 from vllm_ascend.core.kv_cache_interface import (
     AscendIndexerKPoolTailSpec,
     get_kv_cache_compression_ratio,
-    get_storage_block_size,
 )
 from vllm_ascend.device.hardware_profile import AttentionBackendFamily, get_current_hardware_profile
 from vllm_ascend.distributed.utils import all_gather_async
+from vllm_ascend.utils import vllm_version_is
 
 # Below this many query rows per rank, keep every rank scoring the whole
 # batch: short batches spend more on the extra TP gather than the removed
@@ -200,7 +200,7 @@ def _get_kpool_pcp_global_metadata(
     global_batch = pcp_context.global_batch
     num_reqs = global_batch.num_reqs
     num_tokens = global_batch.num_tokens
-    if decode_sharded and not global_batch.has_prefill:
+    if decode_sharded and not has_requests_to_run_as_prefill(global_batch):
         # Capture and replay must compress the same global extent even when
         # fewer requests are scheduled. Padding has zero lengths and -1 slots.
         num_reqs = global_batch.num_reqs_after_padding
@@ -299,9 +299,6 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
         # AttentionGroup.create_metadata_builders() passes a copied spec whose
         # block_size is the final per-group kernel block size.
         self.kernel_block_size = kv_cache_spec.block_size
-        self.storage_block_size = get_storage_block_size(kv_cache_spec)
-        if self.storage_block_size <= 0:
-            raise ValueError(f"Indexer KPool storage block size must be positive, got {self.storage_block_size}.")
         self.compress_ratio = compress_ratio
         self.pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
         self.is_pcp_decode_sharded = vllm_config.parallel_config.pcp_shard_decode_requests
@@ -404,17 +401,29 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
         # visible token count; earlier rows follow from CANN's causal mask.
         local_visible = seq_lens_cpu[active] - (query_lens_cpu[active] - local_stops[active]).clamp(min=0)
         active_indices = torch.nonzero(active, as_tuple=False).flatten()
-        block_table = common_attn_metadata.block_table_tensor[:num_reqs].index_select(
-            0, active_indices.to(common_attn_metadata.block_table_tensor.device)
-        )
+        cum_query_lens = torch.cumsum(local_query_lens, dim=0)
+        seq_lens = local_visible // self.compress_ratio
+        pool_tail = local_visible % self.compress_ratio
+        block_table = common_attn_metadata.block_table_tensor[:num_reqs]
+        if self.device.type == "npu" and block_table.device == self.device:
+            # Avoid synchronizing with the preceding step's queued compute.
+            row_metadata = torch.stack((active_indices, cum_query_lens, seq_lens, pool_tail)).pin_memory()
+            device_metadata = row_metadata.to(self.device, non_blocking=True)
+            active_indices, cum_query_lens, seq_lens, pool_tail = device_metadata.unbind(0)
+            block_table = block_table.index_select(0, active_indices)
+        else:
+            block_table = block_table.index_select(0, active_indices.to(block_table.device))
+            cum_query_lens = cum_query_lens.to(self.device)
+            seq_lens = seq_lens.to(self.device)
+            pool_tail = pool_tail.to(self.device)
         return AscendIndexerKPoolRowShard(
             start=start,
             stop=stop,
             sizes=sizes,
             positions=common_attn_metadata.positions[start:stop],
-            cum_query_lens=torch.cumsum(local_query_lens, dim=0).to(self.device),
-            seq_lens=(local_visible // self.compress_ratio).to(self.device),
-            pool_tail=(local_visible % self.compress_ratio).to(self.device),
+            cum_query_lens=cum_query_lens,
+            seq_lens=seq_lens,
+            pool_tail=pool_tail,
             block_table=block_table,
         )
 
@@ -485,7 +494,9 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
         metadata = self._build_metadata(common_attn_metadata, graph_capture)
         metadata.indexer_row_shard = self._build_indexer_row_shard(common_attn_metadata, graph_capture)
         pcp_context = common_attn_metadata.pcp_context
-        if pcp_context is not None and (self.is_pcp_decode_sharded or pcp_context.global_batch.has_prefill):
+        if pcp_context is not None and (
+            self.is_pcp_decode_sharded or has_requests_to_run_as_prefill(pcp_context.global_batch)
+        ):
             cache_group_idx = common_attn_metadata.pcp_cache_group_idx
             if cache_group_idx is None:
                 raise RuntimeError("KPool PCP metadata requires the PCP cache-group index.")
@@ -697,7 +708,9 @@ class AscendIndexerKPoolTailMetadataBuilder(AttentionMetadataBuilder):
         slot_mapping = common_attn_metadata.slot_mapping[:num_input_tokens]
         pcp_context = common_attn_metadata.pcp_context
         write_common = common_attn_metadata
-        if pcp_context is not None and (self.is_pcp_decode_sharded or pcp_context.global_batch.has_prefill):
+        if pcp_context is not None and (
+            self.is_pcp_decode_sharded or has_requests_to_run_as_prefill(pcp_context.global_batch)
+        ):
             cache_group_idx = common_attn_metadata.pcp_cache_group_idx
             if cache_group_idx is None:
                 raise RuntimeError("KPool tail PCP metadata requires the PCP cache-group index.")
@@ -725,6 +738,7 @@ class AscendIndexerKPoolTailMetadataBuilder(AttentionMetadataBuilder):
             self._page_rows,
             max(1, retained_width) if self._lookahead else 0,
             self._tail_inputs[key],
+            use_slot_mapping=vllm_version_is("0.34.0"),
         )
         return AscendIndexerKPoolTailMetadata(
             block_table=block_table,

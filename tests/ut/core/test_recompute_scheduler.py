@@ -13,6 +13,7 @@ from vllm.v1.request import RequestStatus
 from tests.ut.core.test_dyntra_lb_scheduler import create_dyntra_lb_scheduler, make_dyntra_test_config
 from tests.ut.core.test_score_encoder_cache_scheduler import _request as make_mm_request
 from tests.ut.kv_offload.utils import create_model_runner_output, create_request
+from vllm_ascend.ascend_config import FinegrainedTPConfig
 from vllm_ascend.core.dyntra_lb_scheduler import DyntraLBPolicyMixin
 from vllm_ascend.core.recompute_scheduler import (
     AsyncDyntraLBRecomputeScheduler,
@@ -27,9 +28,9 @@ from vllm_ascend.ec_manager.score_ec_manager import ScoreEncoderCacheManager
 
 
 @pytest.fixture(autouse=True)
-def _oproj_tp_config(monkeypatch):
+def _finegrained_tp_config(monkeypatch):
     # _preempt_or_recompute reads the live AscendConfig singleton; default it to off.
-    finegrained_tp_config = SimpleNamespace(oproj_tensor_parallel_size=0, mlp_tensor_parallel_size=0)
+    finegrained_tp_config = FinegrainedTPConfig()
     monkeypatch.setattr(
         "vllm_ascend.core.recompute_scheduler.get_ascend_config",
         lambda: SimpleNamespace(finegrained_tp_config=finegrained_tp_config),
@@ -40,6 +41,7 @@ def _oproj_tp_config(monkeypatch):
 def _make_preempt_scheduler(*, connector=None):
     scheduler = RecomputeScheduler.__new__(RecomputeScheduler)
     scheduler.connector = connector
+    scheduler.vllm_config = SimpleNamespace(model_config=SimpleNamespace(hf_text_config=None))
     scheduler.kv_cache_manager = MagicMock()
     scheduler.kv_cache_manager.get_block_ids.return_value = ([3, 4],)
     scheduler._recomputed_reqs = []
@@ -156,11 +158,28 @@ def test_preempt_offload_failure_sends_request_back_to_p():
     scheduler.finish_requests.assert_called_once()
 
 
-def test_preempt_offload_failure_aborts_under_oproj_tp(_oproj_tp_config):
-    _oproj_tp_config.oproj_tensor_parallel_size = 2
+@pytest.mark.parametrize(
+    "size_field",
+    [
+        "oproj_tensor_parallel_size",
+        "mlp_tensor_parallel_size",
+        "shared_expert_tensor_parallel_size",
+        "qkv_iproj_tensor_parallel_size",
+        "gproj_tensor_parallel_size",
+    ],
+)
+@pytest.mark.parametrize("raises", [False, True])
+def test_preempt_offload_failure_aborts_with_graph_required(_finegrained_tp_config, size_field, raises):
+    setattr(_finegrained_tp_config, size_field, 2)
     connector = MagicMock()
+    # The hook returns False when capacity is insufficient.
     connector.update_state_before_preempt.return_value = False
+    if raises:
+        connector.update_state_before_preempt.side_effect = RuntimeError("offload failed")
     scheduler = _make_preempt_scheduler(connector=connector)
+    scheduler.vllm_config.model_config.hf_text_config = SimpleNamespace(
+        model_type="kimi_k31", linear_attn_config={"num_heads": 4}
+    )
     request = SimpleNamespace(
         request_id="req-1",
         client_index=0,
@@ -394,6 +413,17 @@ def _make_mm_recompute_scheduler():
     return scheduler
 
 
+def _capture_recompute_encoder_refs(scheduler, request, captured):
+    update = scheduler._update_after_schedule
+
+    def record(output):
+        cached = scheduler.encoder_cache_manager.request_cached_ids.get(request.request_id, set())
+        captured.append(set(cached))
+        return update(output)
+
+    return patch.object(scheduler, "_update_after_schedule", side_effect=record)
+
+
 @pytest.mark.skipif(
     not hasattr(Scheduler, "_allocate_encoder_inputs"), reason="Requires the main duplicate-reference API"
 )
@@ -403,11 +433,13 @@ def test_waiting_multimodal_duplicate_cache_tracking():
     request = make_mm_request("mm", [("shared", [True, True]), ("shared", [True, True])])
     scheduler.add_request(request)
 
-    output = scheduler.schedule()
+    refs_before_update: list[set[int]] = []
+    with _capture_recompute_encoder_refs(scheduler, request, refs_before_update):
+        output = scheduler.schedule()
 
     assert output.scheduled_encoder_inputs[request.request_id] == [0]
     manager = scheduler.encoder_cache_manager
-    assert manager.request_cached_ids[request.request_id] == {0, 1}
+    assert refs_before_update == [{0, 1}]
     assert manager.cpu_num_free_slots == 6
     # Diagnostic manager payload, not a field transported by native MRv2.
     output.ec_manager_metadata = manager.get_manager_metadata()
@@ -434,13 +466,17 @@ def test_running_multimodal_duplicate_cache_tracking():
     scheduler.update_from_output(first, runner_output)
     assert request in scheduler.running
     scheduler.max_num_scheduled_tokens = 4
-    with patch.object(scheduler, "_allocate_encoder_inputs", wraps=scheduler._allocate_encoder_inputs) as allocate:
+    refs_before_update: list[set[int]] = []
+    with (
+        patch.object(scheduler, "_allocate_encoder_inputs", wraps=scheduler._allocate_encoder_inputs) as allocate,
+        _capture_recompute_encoder_refs(scheduler, request, refs_before_update),
+    ):
         output = scheduler.schedule()
 
     assert output.scheduled_encoder_inputs[request.request_id] == [1]
     allocate.assert_called_once_with(request, [1], [2])
     manager = scheduler.encoder_cache_manager
-    assert {1, 2} <= manager.request_cached_ids[request.request_id]
+    assert {1, 2} <= refs_before_update[0]
     manager._check_invariant()
     scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
     assert request.request_id not in manager.request_cached_ids
@@ -488,7 +524,9 @@ def test_release_encoder_contract_in_both_schedule_paths(monkeypatch, running):
     scheduler.max_num_scheduled_tokens = 2 if running else 8
     request = make_mm_request("mm", [("first", [True, True]), ("second", [True, True])])
     scheduler.add_request(request)
-    output = scheduler.schedule()
+    refs_before_update: list[set[int]] = []
+    with _capture_recompute_encoder_refs(scheduler, request, refs_before_update):
+        output = scheduler.schedule()
     if running:
         assert output.scheduled_encoder_inputs[request.request_id] == [0]
         runner_output = create_model_runner_output([request])
@@ -496,10 +534,11 @@ def test_release_encoder_contract_in_both_schedule_paths(monkeypatch, running):
         scheduler.update_from_output(output, runner_output)
         assert request in scheduler.running
         scheduler.max_num_scheduled_tokens = 4
-        output = scheduler.schedule()
+        with _capture_recompute_encoder_refs(scheduler, request, refs_before_update):
+            output = scheduler.schedule()
     assert output.scheduled_encoder_inputs[request.request_id] == ([1] if running else [0, 1])
     manager = scheduler.encoder_cache_manager
-    assert 1 in manager.request_cached_ids[request.request_id]
+    assert 1 in refs_before_update[-1]
     manager._check_invariant()
     scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
     assert request.request_id not in manager.request_cached_ids

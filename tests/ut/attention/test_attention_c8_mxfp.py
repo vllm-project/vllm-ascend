@@ -9,6 +9,32 @@ from vllm_ascend.utils import uses_ascend_store_memcache, uses_mooncake_connecto
 
 
 class TestC8TransferConnector(TestBase):
+    def test_forward_waits_before_cache_write(self):
+        impl = object.__new__(AscendC8MXFPAttentionBackendImpl)
+        impl.vllm_config = SimpleNamespace(kv_transfer_config=None)
+        impl.kv_sharing_target_layer_name = None
+        layer = SimpleNamespace(layer_name="model.layers.0.attn", v_cache_scale_float_reciprocal=torch.ones(1))
+        tensor = torch.ones(1, 1, 64)
+        metadata = SimpleNamespace(num_actual_tokens=1)
+        output = torch.zeros(1)
+        calls: list[tuple[str, ...]] = []
+
+        with (
+            patch(
+                "vllm_ascend.attention.attention_c8_mxfp.wait_for_kv_layer_from_connector",
+                side_effect=lambda name: calls.append(("wait", name)),
+            ),
+            patch(
+                "vllm_ascend.attention.attention_c8_mxfp.torch_npu.npu_dynamic_mx_quant", return_value=(tensor, tensor)
+            ),
+            patch("vllm_ascend.attention.attention_c8_mxfp.torch_npu.npu_quantize", return_value=tensor, create=True),
+            patch.object(impl, "reshape_and_cache", side_effect=lambda *_args: calls.append(("write",))),
+            patch.object(impl, "_forward_mxfp8_attention", side_effect=lambda *_args: calls.append(("attention",))),
+        ):
+            impl.forward(layer, tensor, tensor, tensor, (tensor,) * 4, metadata, output=output)
+
+        self.assertEqual(calls, [("wait", layer.layer_name), ("write",), ("attention",)])
+
     def test_memcache_connector_is_separate_from_mooncake(self):
         memcache = {
             "kv_connector": "AscendStoreConnector",

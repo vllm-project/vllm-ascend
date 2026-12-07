@@ -1,29 +1,25 @@
 # Prefill-Decode Disaggregation (DeepSeek)
 
-## Getting Started
+## 1. Introduction
 
 vLLM-Ascend now supports prefill-decode (PD) disaggregation with EP (Expert Parallelism) options. This guide takes one-by-one steps to verify these features with constrained resources.
 
 Take the DeepSeek-r1-w8a8 model as an example, use 4 Atlas 800T A3 servers to deploy the "2P1D" architecture. Assume the IP of the prefiller server is 192.0.0.1 (prefill 1) and 192.0.0.2 (prefill 2), and the decoder servers are 192.0.0.3 (decoder 1) and 192.0.0.4 (decoder 2). On each server, use 8 NPUs and 16 chips to deploy one service instance.
 
-## Verify Multi-Node Communication Environment
+## 2. Network Preparation and Verification
 
-### Physical Layer Requirements
+### 2.1 Physical Layer Requirements
 
 - The physical machines must be located on the same LAN, with network connectivity.
 - All NPUs must be interconnected. On A2/A3, intra-node connectivity is via HCCS, and inter-node connectivity is via RDMA. For 950PR&950DT Products, see [950PR&950DT Products Communication Configuration](#950pr950dt-products-communication-configuration).
 
-### Verification Process
-
-The following checks apply to A2/A3 deployments.
+### 2.2 Communication Verification on A2/A3
 
 Execute the following commands on each node in sequence. The results must all be `success` and the status must be `UP`:
 
 === "A3"
 
     1. Single Node Verification:
-
-        Execute the following commands on each node in sequence. The results must all be `success` and the status must be `UP`:
 
         ```bash
         # Check the remote switch ports
@@ -77,8 +73,6 @@ Execute the following commands on each node in sequence. The results must all be
 
     1. Single Node Verification:
 
-        Execute the following commands on each node in sequence. The results must all be `success` and the status must be `UP`:
-
         ```bash
         # Check the remote switch ports
         for i in {0..7}; do hccn_tool -i $i -lldp -g | grep Ifname; done
@@ -120,19 +114,23 @@ Execute the following commands on each node in sequence. The results must all be
         for i in {0..7}; do hccn_tool -i $i -tls -g ; done | grep switch
         ```
 
-### 950PR&950DT Products Communication Configuration {: #950pr950dt-products-communication-configuration}
+### 2.3 950PR&950DT Products Communication Configuration {: #950pr950dt-products-communication-configuration}
 
-For 950PR&950DT Products, PD disaggregation uses the super plane (based on UB port and UBC protocol) by default. No additional network configuration is required for this default path.
+On 950PR&950DT Products, PD disaggregation uses the UB super plane (UBC) by default. The parameter plane supports UBG, UBoE, and Host RoCE on appropriately configured hardware.
 
-Automatic UB configuration requires HIXL 9.1.0 or later. Upgrade HIXL before using the configuration below. Set the following environment variable in both the prefiller and decoder serving environments to generate the communication configuration automatically:
+UBG and UBoE support both automatic and manual endpoint configuration. Host RoCE requires manual configuration. Also use it when HIXL cannot discover the topology of your A5 system, as can happen with custom hardware.
+
+#### Automatic configuration
+
+Automatic discovery requires HIXL 9.1.0 or later. Check the prerequisites for your CANN version in the [HIXL A5 LocalCommRes guide][hixl-localcommres]. Enable discovery in both serving environments before starting the prefiller and decoder.
 
 ```bash
 export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
 ```
 
-The parameter plane supports UBG, UBoE, and RoCE network protocols. Each protocol requires compatible hardware and network configuration completed in advance. Consult your environment provider or administrator for the required environment and configuration.
+For the default UB super plane, this setting is sufficient. On supported 950PR&950DT Products, such as Atlas 850E/850, HIXL also selects the scale-out protocol (UBG or UBoE) from the hardware interconnect type. For automatic selection, leave `HCCL_INTRA_ROCE_ENABLE` unset and omit `comm_resource_config.protocol_desc` from `ASCEND_GLOBAL_RESOURCE_CONFIG`.
 
-For UBG or UBoE network protocols, keep the automatic configuration setting above and select the corresponding protocol before starting the serving processes:
+To restrict P/D traffic to a specific protocol, set the matching value on both sides.
 
 === "UBG"
 
@@ -146,64 +144,94 @@ For UBG or UBoE network protocols, keep the automatic configuration setting abov
     export ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.protocol_desc":["uboe:device"]}'
     ```
 
-=== "RoCE"
+#### Manual configuration
 
-    Host RoCE parameter-plane configuration for 950PR&950DT Products currently requires manual endpoint files and checking the mapping between physical NPUs and host RoCE IP addresses. Prepare the endpoint configuration files under `/etc/hixlep` and set `ascend_local_comm_res_path` in `kv_connector_extra_config` on both sides. The directory is configurable; `/etc/hixlep` is only an example. For example, with `DP=4` and `TP=1` on each side:
+On each prefiller and decoder host, prepare one `ub_endpoint_npu_<physical_npu_id>.json` file per participating NPU. Use the host's physical NPU ID in the filename. For UB, UBG, and UBoE endpoint contents, follow the [HIXL A5 LocalCommRes guide][hixl-localcommres]. For Host RoCE, use the example below.
 
-    ```json
-    {
-        "kv_connector_extra_config": {
-            "prefill": {
-                "dp_size": 4,
-                "tp_size": 1
-            },
-            "decode": {
-                "dp_size": 4,
-                "tp_size": 1
-            },
-            "ascend_local_comm_res_path": "/etc/hixlep"
-        }
-    }
+Mount the endpoint directory (here `/etc/hixlep`) inside each container. Merge the corresponding prefiller example into your launch configuration, keeping your deployment's parallelism settings and KV port. On the decoder, change every `kv_role` to `kv_consumer`.
+
+=== "MooncakeConnectorV2"
+
+    ```bash
+    --kv-transfer-config '{
+      "kv_connector": "MooncakeConnectorV2",
+      "kv_role": "kv_producer",
+      "kv_port": 36000,
+      "kv_connector_extra_config": {
+        "ascend_local_comm_res_path": "/etc/hixlep"
+      }
+    }'
     ```
 
-    Merge these fields into your existing `--kv-transfer-config` and adjust the parallelism settings to your deployment.
+=== "MultiConnector"
 
-    When combining PD disaggregation with KV pooling through `MultiConnector`, place `ascend_local_comm_res_path` in the **outer** `MultiConnector`'s `kv_connector_extra_config`, alongside the `connectors` list. Do not place it in a child connector's `kv_connector_extra_config`: the worker loads the endpoint files from the outer KV transfer configuration. Keep the `prefill` and `decode` parallelism settings in the Mooncake P/D child connector's configuration.
+    For P/D with a [Mooncake KV pool](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-1-mooncake-backend), set the endpoint directory alongside `connectors`.
 
-    Create an endpoint file for each physical NPU used on the host, named `/etc/hixlep/ub_endpoint_npu_<physical_npu_id>.json`. The suffix is the host physical NPU ID, not the DP rank or the ordinal within the visible devices.
-
-    Check the host's NPU-to-RoCE-IP mapping before filling in these files. For a host whose RoCE IP addresses correspond to physical NPU IDs in ascending order, populate `ub_endpoint_npu_0.json`, `ub_endpoint_npu_1.json`, and so on in that order. **RoCE IPs can be populated in ascending numerical order**, after verifying the actual host mapping. Each file's `comm_id` must match the RoCE IP associated with that physical NPU; do not use the DP rank or visible-device order to select the address. The JSON content of each endpoint file follows this format:
-
-    ```json
-    {
-        "version": "1.3",
-        "net_instance_id": "superpod_0",
-        "endpoint_list": [
-            {
-                "protocol": "roce",
-                "comm_id": "<host_roce_ip>",
-                "placement": "host"
-            }
+    ```bash
+    --kv-transfer-config '{
+      "kv_connector": "MultiConnector",
+      "kv_role": "kv_producer",
+      "kv_port": 36000,
+      "kv_connector_extra_config": {
+        "ascend_local_comm_res_path": "/etc/hixlep",
+        "connectors": [
+          {
+            "kv_connector": "MooncakeConnectorV2",
+            "kv_role": "kv_producer",
+            "kv_port": 36000
+          },
+          {
+            "kv_connector": "AscendStoreConnector",
+            "kv_role": "kv_producer",
+            "kv_connector_extra_config": {"backend": "mooncake"}
+          }
         ]
-    }
+      }
+    }'
     ```
 
-    Replace `<host_roce_ip>` with the actual host RoCE IP address. Ensure the endpoint files are available at the configured path inside each container.
+##### Host RoCE endpoint example
 
-    !!! warning "Simplified Host RoCE configuration is NOT YET SUPPORTED"
+!!! warning "Host RoCE requires manual endpoint files"
 
-        A future configuration is intended to select Host RoCE with only the following environment variable:
+    Selecting Host RoCE with the environment variable alone is not yet supported. Use the per-NPU endpoint files and `ascend_local_comm_res_path` on both sides.
 
-        ```bash
-        # NOT YET SUPPORTED: do not use this in current deployments.
-        export ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.protocol_desc":"roce:host"}'
-        ```
+    ```bash
+    # NOT YET SUPPORTED: do not use this in current deployments.
+    # export ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.protocol_desc":"roce:host"}'
+    ```
 
-        **This configuration is not yet supported and does not replace the manual endpoint files above.** Continue to configure the per-NPU endpoint files and `ascend_local_comm_res_path` for current deployments.
+Set `net_instance_id` according to the SuperPod that the host belongs to. Use the same value within a SuperPod and different values across SuperPods. The example below uses `superpod_0` for SuperPod 0. See the [HIXL A5 LocalCommRes guide][hixl-localcommres].
 
-## Run with Docker
+To find the host RoCE IP for each physical NPU:
 
-Start a Docker container on each node. The commands need [Ascend Docker Runtime](../../getting_started/installation.md#installation-ascend-docker-runtime) on the host: it selects the NPUs, so the A3 example below asks for the 16 devices of the deployment above with `ASCEND_VISIBLE_DEVICES=0-15`. For 950PR&950DT Products, use the complete container command below.
+1. Use the host's network topology to identify the RoCE NIC and port connected to that physical NPU.
+2. Run `hiroce5 show_gids` on the host. Find the row for that NIC and port and read its RoCE IP.
+3. Set `comm_id` in `ub_endpoint_npu_<physical_npu_id>.json` to that IP. For example, if physical NPU 2 maps to `192.0.2.17`, set `"comm_id": "192.0.2.17"` in `ub_endpoint_npu_2.json`.
+
+**Use ascending numerical IP order only if you have verified that it matches physical NPU ID order on this host.** Do not use the DP rank or visible-device order to select the address.
+
+```json
+{
+    "version": "1.3",
+    "net_instance_id": "superpod_0",
+    "endpoint_list": [
+        {
+            "protocol": "roce",
+            "comm_id": "<host_roce_ip>",
+            "placement": "host"
+        }
+    ]
+}
+```
+
+[hixl-localcommres]: https://gitcode.com/cann/hixl/wiki/A5%20LocalCommRes%E9%85%8D%E7%BD%AE%E6%8C%87%E5%8D%97.md
+
+## 3. Container Environment Preparation
+
+### 3.1 Base Container
+
+Start a Docker container on each node. The commands need [Ascend Docker Runtime](../../getting_started/installation.md#installation-ascend-docker-runtime) on the host: it selects the NPUs, so the A3 example below asks for the 16 devices of the deployment above with `ASCEND_VISIBLE_DEVICES=0-15`.
 
 ```bash
 # Update the vllm-ascend image
@@ -223,7 +251,7 @@ docker run --rm \
 -it $IMAGE bash
 ```
 
-### 950PR&950DT Products Container Requirements {: #950pr950dt-products-container-requirements}
+### 3.2 950PR&950DT Products Container Requirements {: #950pr950dt-products-container-requirements}
 
 For an eight-device 950PR/950DT host, use the following command with `ASCEND_VISIBLE_DEVICES=0-7`; the runtime also mounts the UB devices that earlier commands listed as `--device`. Choose an image compatible with the host driver; for openEuler, use the `{{ vllm_ascend_version }}-a5-openeuler` tag.
 
@@ -249,7 +277,7 @@ For automatic UB configuration, set `ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'` 
 - **CANN 9.2.0 and later:** This file is no longer a dependency; omit the mount.
 - **CANN 9.1.0 and 9.1.1:** The default UB P/D configuration above uses device-only endpoints and does not require this mount. If you explicitly enable Host UB (`ub_ctp:host`), mount the file unless the driver can provide the routing information through procfs.
 
-If needed, generate the file on the host first (see the [LocalCommRes Configuration Guide](https://gitcode.com/cann/hixl/wiki/A5%20LocalCommRes%E9%85%8D%E7%BD%AE%E6%8C%87%E5%8D%97.md)) and add `-v /lib/route.conf:/lib/route.conf:ro`. Host RoCE uses the separate endpoint files described above.
+If needed, generate the file on the host first (see the [LocalCommRes Configuration Guide][hixl-localcommres]) and add `-v /lib/route.conf:/lib/route.conf:ro`.
 
 For Host RoCE, insert the following options before `-it "$IMAGE" bash` to expose the RDMA devices, provide the HRN5 shared library, and mount the endpoint directory configured by `ascend_local_comm_res_path`:
 
@@ -266,7 +294,7 @@ Both paths in the endpoint-directory mount are configurable: the left side is th
 - The Host RoCE options above explicitly map `/dev/infiniband` and add `NET_ADMIN` without granting privileged mode. Validate the device and permission requirements for your driver and workload.
 - Mounting the `hiroce5` diagnostic tool is **optional**, for example `-v /usr/local/bin/hiroce5:/usr/local/bin/hiroce5:ro` if that is its host path.
 
-## Install Mooncake
+## 4. Mooncake Component Preparation
 
 The vLLM-Ascend container images already include a matching Mooncake version. You can use the bundled version directly; **downloading and compiling Mooncake is optional and is only needed for specific workload requirements**. Follow the source-build steps below only if your workload requires a custom Mooncake build, and ensure that it is compatible with the image's vLLM-Ascend and CANN versions.
 
@@ -317,7 +345,30 @@ Set environment variables
 export LD_LIBRARY_PATH=/usr/local/lib64/python3.12/site-packages/mooncake:$LD_LIBRARY_PATH
 ```
 
-## Prefiller/Decoder Deployment
+## 5. Deployment Configuration Reference
+
+Read this section before starting any service. It collects the topology, port, connector and timeout decisions that the launch commands in Section 6 depend on.
+
+### 5.1 Port Planning
+
+Please note that each P/D node will occupy ports ranging from `kv_port` to `kv_port + num_chips` to initialize socket listeners. To avoid any issues, port conflicts should be prevented.
+
+#### Choosing `kv_port`
+
+On Ascend NPU, Mooncake uses AscendDirectTransport for RDMA data transfer, which randomly allocates ports within range `[20000, 20000 + npu_per_node × 1000)`. If `kv_port` overlaps with this range, intermittent port conflicts may occur. To avoid this, configure `kv_port` according to the table below:
+
+| NPUs per Node | Reserved Port Range | Recommended kv_port |
+|---------------|---------------------|---------------------|
+| 8             | 20000 - 27999       | >= 28000            |
+| 16            | 20000 - 35999       | >= 36000            |
+
+!!! warning
+
+    If you occasionally see `zmq.error.ZMQError: Address already in use` during startup, it may be caused by kv_port conflicting with randomly allocated AscendDirectTransport ports. Increase your kv_port value to avoid the reserved range.
+
+### 5.2 Timeouts and KV Leases
+
+#### 5.2.1 MooncakeConnectorV1 timeout
 
 !!! note "Timeout for long sequences or high concurrency"
 
@@ -334,9 +385,7 @@ export LD_LIBRARY_PATH=/usr/local/lib64/python3.12/site-packages/mooncake:$LD_LI
 
     Increasing this timeout generally does not affect inference accuracy or performance during normal operation. If a decoder (D) node fails while requests still have KV caches on the prefiller (P) node that the decoder has not received, a longer timeout delays releasing those caches. They continue to occupy HBM, reducing the memory available for other requests on the P node until they are released.
 
-We can run the following scripts to launch a server on the prefiller/decoder node, respectively. Please note that each P/D node will occupy ports ranging from kv_port to kv_port + num_chips to initialize socket listeners. To avoid any issues, port conflicts should be prevented.
-
-### MooncakeConnectorV2 KV Leases
+#### 5.2.2 MooncakeConnectorV2 KV Leases {: #mooncakeconnectorv2-kv-leases}
 
 `MooncakeConnectorV2` retains producer KV
 blocks with an initial 120-second lease. While a request is waiting on D or its
@@ -395,7 +444,7 @@ completion is reported. If the entire D process stops running or the control
 network is disconnected, heartbeats stop and the lease expires. Heartbeats
 do not replace transport completion or cancellation synchronization.
 
-### Mooncake V2 Transfer Configuration
+#### 5.2.3 Mooncake V2 Transfer Configuration
 
 Set these options in `kv_connector_extra_config`. Pull uses the decoder's
 transfer pool; Push uses the prefiller's sending pool.
@@ -404,23 +453,25 @@ transfer pool; Push uses the prefiller's sending pool.
 | --- | --- | --- |
 | `pull_transfer_mode` | `"request"` | Pull only: submit and complete each request independently. Use `"batch"` to aggregate READs and wait for the whole producer-engine batch. |
 | `transfer_max_workers` | `32` | Positive integer controlling the transfer pool size per worker: D-side READs for Pull, P-side sends for Push. Booleans and strings are rejected. |
+| `qos_priority` | Unset | Set the transfer initiator's QoS to an integer from 0 to 7. See [QoS Configuration](#qos-configuration). |
 
 ```json
 {"kv_connector_extra_config": {"pull_transfer_mode": "request", "transfer_max_workers": 32}}
 ```
 
-For Push, set only `transfer_max_workers` on the producer. The peer requires no
+For Push, set `transfer_max_workers` on the producer. The peer requires no
 matching setting. Both Pull modes prepare addresses and
 execute READs in the transfer pool, and wait for submitted READs to finish before
 reporting a failed receive. Request mode avoids the batch completion barrier but
 can increase READ call overhead; compare both modes under the same workload.
 
-### QoS Configuration
+### 5.3 QoS Configuration {: #qos-configuration}
 
 Set `qos_priority` in the transfer initiator's `kv_connector_extra_config`.
-This option is supported by `MooncakeConnectorV1`, `MooncakeHybridConnector`,
-and `MooncakeLayerwiseConnector`. The default P/D QoS is **1**; accepted values
-are integers in **[0, 4]** (booleans are not accepted).
+This option is supported by `MooncakeConnectorV1`, `MooncakeConnectorV2`, `MooncakeHybridConnector`,
+and `MooncakeLayerwiseConnector`. Accepted values are integers in **[0, 7]**
+(booleans are excluded). Values **5-7** emit a warning to verify that the
+transfer backend and switch are configured for that priority.
 
 With the HIXL Client/Server transport, the endpoint initiating the connection
 supplies the channel QoS. The peer creates its corresponding channel using
@@ -454,12 +505,12 @@ Use `kv_producer` for the prefiller and retain the other deployment-specific
 fields in your `--kv-transfer-config`.
 
 No manual QoS environment export is required. Before initializing the transfer
-engine, the connector merges its QoS into the literal top-level JSON key
+engine, the connector merges an explicitly configured QoS into the literal top-level JSON key
 `"comm_resource_config.qos"` in `ASCEND_GLOBAL_RESOURCE_CONFIG`, creating the
 environment variable if absent. Other resource settings and the `store`
-configuration are preserved. An explicit QoS value, or the default **1** when
-omitted, replaces the existing top-level QoS. Invalid QoS values or malformed
-resource JSON fail before the environment is modified.
+configuration are preserved. If `qos_priority` is omitted, the connector
+leaves the environment as configured. When `qos_priority` is set, invalid QoS
+values or malformed resource JSON fail before the environment is modified.
 
 The `Injected comm_resource_config.qos=...` log confirms that the local
 environment configuration was written successfully. It does not by itself
@@ -473,25 +524,14 @@ With `MultiConnector`, set `qos_priority` in the Mooncake P/D child connector's
 it does not configure or validate pooling backends or modify their `store`
 settings. Restart the serving processes after changing P/D QoS.
 
-### kv_port Configuration Guide
+### 5.4 Launcher Options
 
-On Ascend NPU, Mooncake uses AscendDirectTransport for RDMA data transfer, which randomly allocates ports within range `[20000, 20000 + npu_per_node × 1000)`. If `kv_port` overlaps with this range, intermittent port conflicts may occur. To avoid this, configure `kv_port` according to the table below:
-
-| NPUs per Node | Reserved Port Range | Recommended kv_port |
-|---------------|---------------------|---------------------|
-| 8             | 20000 - 27999       | >= 28000            |
-| 16            | 20000 - 35999       | >= 36000            |
-
-!!! warning
-
-    If you occasionally see `zmq.error.ZMQError: Address already in use` during startup, it may be caused by kv_port conflicting with randomly allocated AscendDirectTransport ports. Increase your kv_port value to avoid the reserved range.
-
-### launch_online_dp.py
+#### launch_online_dp.py
 
 Use `launch_online_dp.py` to launch external dp vLLM servers.
 [launch_online_dp.py](https://github.com/vllm-project/vllm-ascend/blob/main/examples/external_online_dp/launch_online_dp.py)
 
-### run_dp_template.sh
+#### run_dp_template.sh
 
 Modify `run_dp_template.sh` on each node.
 [run_dp_template.sh](https://github.com/vllm-project/vllm-ascend/blob/main/examples/external_online_dp/run_dp_template.sh)
@@ -516,7 +556,33 @@ Modify `run_dp_template.sh` on each node.
         1. Hybrid Mamba models (e.g., Qwen-Next and Qwen3.5 series): `num_speculative_tokens` should be equal on P nodes and D nodes.
         2. Other models: `num_speculative_tokens` on P nodes should be 1, and `num_speculative_tokens` on D nodes should be greater or equal to 1.
 
-#### Layerwise
+#### Manual launch of external DP ranks
+
+!!! note
+
+    If you skip the launcher and template above, run one `vllm serve` command
+    per external DP rank. For ranks on the same node, follow the
+    [upstream vLLM guidance](https://docs.vllm.ai/en/stable/serving/data_parallel_deployment/#external-load-balancing).
+
+    > assign each process a disjoint device set with `CUDA_VISIBLE_DEVICES` or
+    > `--device-ids`; devices are not partitioned automatically between processes.
+
+    On Ascend, the visibility variable is `ASCEND_RT_VISIBLE_DEVICES`.
+
+    For example, with two TP2 ranks on one node, both `vllm serve`
+    processes can inherit `ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15`.
+    Give each process only its own device IDs.
+
+    - Rank 0: `--device-ids 8,9`
+    - Rank 1: `--device-ids 0,1`
+
+## 6. Start Prefiller and Decoder
+
+We can run the following scripts to launch a server on the prefiller/decoder node, respectively.
+
+### 6.1 A3 (2P1D)
+
+#### 6.1.1 Layerwise
 
 === "Prefiller node 1"
 
@@ -727,7 +793,7 @@ Modify `run_dp_template.sh` on each node.
       }'
     ```
 
-#### Non-layerwise
+#### 6.1.2 Non-layerwise
 
 === "Prefiller node 1"
 
@@ -937,7 +1003,7 @@ Modify `run_dp_template.sh` on each node.
       }'
     ```
 
-### Start the service
+#### 6.1.3 Start the service
 
 ```bash
 # on 192.0.0.1
@@ -950,7 +1016,7 @@ python launch_online_dp.py --dp-size 32 --tp-size 1 --dp-size-local 16 --dp-rank
 python launch_online_dp.py --dp-size 32 --tp-size 1 --dp-size-local 16 --dp-rank-start 16 --dp-address 192.0.0.3 --dp-rpc-port 12321 --vllm-start-port 7100
 ```
 
-## D2RH Deployment on Atlas 850E SuperPoD (Air-Cooled) (UBoE) {: #d2rh-deployment-on-atlas-850e-superpod-air-cooled-uboe}
+### 6.2 D2RH Deployment on Atlas 850E SuperPoD (Air-Cooled) (UBoE) {: #d2rh-deployment-on-atlas-850e-superpod-air-cooled-uboe}
 
 **Validation scope:** D2RH has only been validated with the Atlas 850E SuperPoD (Air-Cooled)
 UBoE configuration shown below, using DeepSeek-V4-Flash. Other hardware,
@@ -1205,7 +1271,7 @@ The proxy points at each node's single API endpoint; the server distributes
 requests across its local DP ranks. Do not also run `launch_online_dp.py` for
 this example. Keep these unauthenticated example endpoints on a trusted network.
 
-## Example Proxy for Deployment
+## 7. Example Proxy for Deployment
 
 Run a proxy server on the same node where your prefiller service instance is deployed. You can find the proxy implementation in the repository's examples directory.
 
@@ -1214,6 +1280,20 @@ We provide two different proxy implementations with distinct request routing beh
 - **`load_balance_proxy_layerwise_server_example.py`**: Requests are first routed to the D nodes, which then forward to the P nodes as needed. This proxy is designed for use with the MooncakeLayerwiseConnector.[load\_balance\_proxy\_layerwise\_server\_example.py](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_layerwise_server_example.py)
 
 - **`load_balance_proxy_server_example.py`**: Requests are first routed to the P nodes, which then forward to the D nodes for subsequent processing. This proxy is designed for use with the MooncakeConnector.[load\_balance\_proxy\_server\_example.py](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py)
+
+!!! warning "Proxy API compatibility"
+
+    Both example proxies expose generation routes for `POST /v1/completions` and
+    `POST /v1/chat/completions` only. Neither supports the OpenAI Responses API
+    (`POST /v1/responses`) nor the Anthropic Messages API (`POST /v1/messages`).
+    These unsupported routes return HTTP 404; the proxies do not forward them
+    to the backend or translate their request and response formats.
+
+    Backend vLLM support for these APIs does not make them available through the
+    proxies. Configure clients to use Completions or Chat Completions; changing
+    only the base URL of a Responses or Messages client is insufficient.
+    The `messages` field in a Chat Completions request is distinct from the
+    unsupported `/v1/messages` endpoint.
 
 === "Layerwise"
 
@@ -1334,7 +1414,7 @@ Both proxies share the following backend options.
 
 You can get the proxy program in the repository's examples, [load\_balance\_proxy\_server\_example.py](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py).
 
-## Benchmark
+## 8. Performance Testing
 
 We recommend use aisbench tool to assess performance. [aisbench](https://github.com/AISBench/benchmark) Execute the following commands to install aisbench.
 
@@ -1387,13 +1467,7 @@ ais_bench --models vllm_api_stream_chat --datasets gsm8k_gen_0_shot_cot_str_perf
 
 - For more details for commands and parameters for aisbench, refer to [aisbench](https://github.com/AISBench/benchmark).
 
-## FAQ
-
-### 1. Prefiller nodes need to warmup
-
-Since the computation of some NPU operators requires several rounds of warm-up to achieve best performance, we recommend preheating the service with some requests before conducting performance tests to achieve the best end-to-end throughput.
-
-## Verification
+## 9. Verify the Deployment
 
 Check service health using the proxy server endpoint.
 
@@ -1407,3 +1481,27 @@ curl http://192.0.0.1:1999/v1/completions \
         "temperature": 0
     }'
 ```
+
+## 10. FAQ
+
+### 10.1. Prefiller nodes need to warmup
+
+Since the computation of some NPU operators requires several rounds of warm-up to achieve best performance, we recommend preheating the service with some requests before conducting performance tests to achieve the best end-to-end throughput.
+
+### 10.2. Network interface selection for multi-node deployments {: #2-gloo}
+
+Depending on the hardware and cluster network configuration, a node may have both a management interface for administration (for example, 1 Gb/s) and a high-speed interface for traffic between nodes (for example, 100 Gb/s). In the launch examples, some components use `nic_name` to select an interface for cross-node TCP connections. If bandwidth limits these connections, try setting `nic_name` to a higher-bandwidth interface and compare performance under the same workload.
+
+Run the following command inside the service container to list the interfaces it can see and their IP addresses.
+
+```bash
+ip -br addr
+```
+
+Set `nic_name` to the name of a listed interface that can reach the other nodes in the deployment.
+
+To check the link speed, run the following command on the host. Replace `<physical-interface>` with the name of the physical interface.
+
+    ethtool <physical-interface>
+
+Check `Speed` in the output. For example, `100000Mb/s` means 100 Gb/s.

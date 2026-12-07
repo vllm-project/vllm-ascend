@@ -14,6 +14,8 @@
 # limitations under the License.
 
 import itertools
+import weakref
+from typing import Any
 
 import torch
 from vllm.forward_context import get_forward_context, is_forward_context_available
@@ -50,7 +52,7 @@ def bgmv_expand(
     lora_indices_tensor: torch.Tensor,
     add_inputs: bool = True,
 ):
-    return torch.ops._C_ascend.bgmv_expand(
+    torch.ops._C_ascend.bgmv_expand(
         inputs,
         lora_b_weights,
         lora_indices_tensor,
@@ -58,6 +60,7 @@ def bgmv_expand(
         0,
         output_tensor.size(1),
     )
+    return output_tensor
 
 
 def bgmv_expand_slice(
@@ -69,9 +72,10 @@ def bgmv_expand_slice(
     slice_size: int,
     add_inputs: bool = True,
 ):
-    return torch.ops._C_ascend.bgmv_expand(
+    torch.ops._C_ascend.bgmv_expand(
         inputs, lora_b_weights, lora_indices_tensor, output_tensor, slice_offset, slice_size
     )
+    return output_tensor
 
 
 def sgmv_shrink(
@@ -103,7 +107,7 @@ def sgmv_expand(
     token_nums: int,
     add_inputs: bool = False,
 ):
-    return torch.ops._C_ascend.sgmv_expand(
+    torch.ops._C_ascend.sgmv_expand(
         inputs,
         lora_b_weights,
         lora_indices_tensor,
@@ -112,6 +116,7 @@ def sgmv_expand(
         0,
         output_tensor.size(1),
     )
+    return output_tensor
 
 
 def sgmv_expand_slice(
@@ -128,9 +133,10 @@ def sgmv_expand_slice(
     slice_size: int,
     add_inputs: bool = False,
 ):
-    return torch.ops._C_ascend.sgmv_expand(
+    torch.ops._C_ascend.sgmv_expand(
         inputs, lora_b_weights, lora_indices_tensor, seq_len_tensor, output_tensor, slice_offset, slice_size
     )
+    return output_tensor
 
 
 _LORA_TRITON_RANKS = (8, 16, 32, 64)
@@ -453,7 +459,7 @@ def _try_lora_linear_triton(
     return True
 
 
-_LORA_WRAPPERS: dict = {}  # wrapper_id: int -> wrapper: PunicaWrapperNPU
+_LORA_WRAPPERS: weakref.WeakValueDictionary[int, Any] = weakref.WeakValueDictionary()
 _LORA_WRAPPER_IDS = itertools.count()
 
 
@@ -470,7 +476,12 @@ def lora_linear(
     packed_lora_b: torch.Tensor | None,
     add_inputs: bool,
 ) -> None:
-    wrapper = _LORA_WRAPPERS[wrapper_id]
+    wrapper = _LORA_WRAPPERS.get(wrapper_id)
+    if wrapper is None:
+        raise RuntimeError(
+            f"LoRA Punica wrapper id {wrapper_id} is no longer registered "
+            "(the PunicaWrapperNPU instance may have been garbage-collected)."
+        )
     packed = len(lora_a_stacked) == 1 or (packed_lora_a is not None and packed_lora_b is not None)
     use_kernel = not wrapper._single_lora_slot or not packed
     if use_kernel:
