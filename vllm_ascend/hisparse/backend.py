@@ -9,8 +9,10 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import torch
 from vllm.logger import logger
+from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.hisparse.backend import HiSparseBackend
 
 if TYPE_CHECKING:
@@ -31,6 +33,46 @@ def initialize_worker_dma(worker) -> None:
             if slots.dtype == torch.int32:
                 staging.slots = torch.empty(staging.slots.shape, dtype=slots.dtype, device="cpu", pin_memory=True)
     worker._ascend_recycled_invalidator = RecycledGroupInvalidator.bind(worker)
+    _install_ascend_hisparse_runtime_hooks()
+
+
+def _ascend_update_hisparse_residency(residency, updates, request_ids, request_state_indices) -> None:
+    if not updates:
+        return
+    batch_rows = {req_id: row for row, req_id in enumerate(request_ids)}
+    num_groups = residency.shape[0]
+    rows, pages = [], []
+    block_ids = [[] for _ in range(num_groups)]
+    for req_id, update in updates.items():
+        rows.append(batch_rows[req_id])
+        pages.extend(update.pages)
+        for dst, src in zip(block_ids, update.block_ids, strict=True):
+            dst.extend(src)
+    # Row-major [2 + num_groups, num_pages] keeps each slice contiguous for aclnnIndexPutImpl.
+    host_values = np.empty((2 + num_groups, len(pages)), dtype=np.int32)
+    host_values[0] = np.repeat(rows, [len(u.pages) for u in updates.values()])
+    host_values[1] = pages
+    host_values[2:] = np.asarray(block_ids, dtype=np.int32)
+    values = async_tensor_h2d(host_values, device=request_state_indices.device, dtype=torch.int32)
+    residency[:, request_state_indices[values[0]], values[1]] = values[2:]
+
+
+def _install_ascend_hisparse_runtime_hooks() -> None:
+    """Install Ascend runtime hooks required on pinned vLLM Core.
+
+    1. Core's cached current_stream() stays on stream 0 when torch.npu.graph
+       switches to the capture stream; querying torch.npu.current_stream ensures
+       cross-stream events join graph capture.
+    2. Row-major residency staging keeps each indexed slice contiguous for
+       aclnnIndexPutImpl.
+    """
+    from vllm.distributed.kv_transfer.kv_connector.v1.hisparse import worker as hisparse_worker
+    from vllm.v1.hisparse import runtime as hisparse_runtime
+
+    if hasattr(torch, "npu"):
+        hisparse_runtime.current_stream = torch.npu.current_stream
+    hisparse_runtime.update_hisparse_residency = _ascend_update_hisparse_residency
+    hisparse_worker.update_hisparse_residency = _ascend_update_hisparse_residency
 
 
 def _allocate_resolver_workspace(runtime: HiSparseRuntime):
@@ -187,6 +229,9 @@ class AscendHiSparseBackend(HiSparseBackend):
         )
         if prepared is not None:
             del runtime._ascend_profiled_cache_ops
+        post_create_hook = getattr(runtime, "_ascend_post_create_cache_ops", None)
+        if post_create_hook is not None:
+            post_create_hook()
         return ops
 
     def validate_kv_cache_config(self, kv_cache_config: KVCacheConfig) -> None:
@@ -204,6 +249,13 @@ class AscendHiSparseBackend(HiSparseBackend):
         from .binding import prepare_hisparse_cache_views
 
         prepare_hisparse_cache_views(kv_cache_config, kv_caches, forward_context)
+        for hook in dict.fromkeys(
+            hook
+            for layer in forward_context.values()
+            if (cache := getattr(layer, "hisparse_cache", None)) is not None
+            and (hook := getattr(cache.runtime, "_ascend_prepare_cache_views", None)) is not None
+        ):
+            hook(kv_cache_config, kv_caches)
 
     def is_current_stream_capturing(self) -> bool:
         return torch.npu.is_current_stream_capturing()

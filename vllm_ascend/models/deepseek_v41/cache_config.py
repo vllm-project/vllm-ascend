@@ -12,6 +12,7 @@ from vllm.config import VllmConfig
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheTensor,
+    SparseCacheRole,
 )
 
 from vllm_ascend.core.kv_cache_compat import (
@@ -110,6 +111,7 @@ def make_index_cache_spec(*, block_size, head_size, compress_ratio):
         dtype=dtype,
         tokens_per_state=compress_ratio,
         model_version="deepseek_v41",
+        cache_role=SparseCacheRole.INDEXER,
         scale_dim=scale_dim,
         scale_dtype=scale_dtype,
     )
@@ -125,6 +127,7 @@ def make_folded_index_cache_spec(*, block_size):
         head_size=INDEX_FOLD_ROWS * (INDEX_HEAD_DIM // 2 + INDEX_HEAD_DIM // 32),
         dtype=torch.uint8,
         tokens_per_state=INDEX_FOLD_ROWS,
+        cache_role=SparseCacheRole.INDEXER,
         model_version="deepseek_v41",
     )
 
