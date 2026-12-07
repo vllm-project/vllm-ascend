@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import torch
 import torch.nn.functional as F
+from vllm import envs
 from vllm.distributed import (
     get_dp_group,
     get_ep_group,
@@ -28,6 +29,7 @@ from vllm.forward_context import ForwardContext
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig, FusedMoERouter
 from vllm.model_executor.layers.fused_moe.layer import MoERunner
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import _moe_forward_shared, _unpack
+from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_ascend.ascend_config import get_ascend_config
@@ -86,6 +88,21 @@ direct_register_custom_op(
     fake_impl=_ascend_moe_forward_shared_sp_fake,
     tags=(torch.Tag.needs_fixed_stride_order,),
 )
+
+
+def _explicit_muls_add_enabled() -> bool:
+    if (
+        not HAS_TRITON
+        or envs.VLLM_BATCH_INVARIANT
+        or not get_current_hardware_profile().supports(HardwareCapability.GRAPH_MULS_ADD_FUSION)
+    ):
+        return False
+
+    try:
+        compilation_config = get_ascend_config().ascend_compilation_config
+    except RuntimeError:
+        return False
+    return compilation_config.fuse_muls_add
 
 
 def _plain_tail_add_enabled() -> bool:
@@ -159,7 +176,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         )
         self._gate = gate
         self.hidden_size = moe_config.hidden_dim
-        self._explicit_muls_add = get_current_hardware_profile().supports(HardwareCapability.GRAPH_MULS_ADD_FUSION)
+        self._explicit_muls_add = _explicit_muls_add_enabled()
 
         # Resolved once so the hot path never reads the config. See
         # ``_plain_tail_add_enabled`` for why the graph modes keep foreach.
@@ -332,17 +349,13 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                 and self.routed_output_transform is None
                 and self.routed_scaling_factor != 1.0
                 and fused_output.dtype in (torch.bfloat16, torch.float32)
-                # and fused_output.dtype == shared_output.dtype
-                # and fused_output.device.type == "npu"
-                # and fused_output.device == shared_output.device
-                # and fused_output.ndim > 0
-                # and fused_output.numel() > 0
+                and fused_output.dtype == shared_output.dtype
+                and fused_output.device == shared_output.device
                 and fused_output.shape == shared_output.shape
                 and fused_output.numel() > 0
                 and fused_output.is_contiguous()
                 and shared_output.is_contiguous()
             ):
-                fused_output = self.apply_routed_output_transform(fused_output)
                 return torch.ops.vllm.muls_add(fused_output, shared_output, self.routed_scaling_factor)
 
             shared_output, fused_output = self._maybe_apply_routed_scale_to_output(shared_output, fused_output)
