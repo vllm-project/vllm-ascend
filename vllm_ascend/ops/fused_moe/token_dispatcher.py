@@ -40,7 +40,6 @@ from vllm_ascend.lora.fused_moe import (
     postprocess_lora_indices,
     preprocess_lora_indices,
 )
-from vllm_ascend.lora.moe_dp import lora_ids_to_slots, lora_slots_to_ids
 from vllm_ascend.lora.quant_moe import validate_quant_moe_lora_activation_input
 from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import (
     MoEAllGatherCombineMetadata,
@@ -51,7 +50,13 @@ from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import (
     MoETokenDispatchOutput,
     TMoECombineMetadata,
 )
-from vllm_ascend.ops.fused_moe.device_counts import counts_and_offsets, expert_permutation, receive_capacity
+from vllm_ascend.ops.fused_moe.device_counts import (
+    counts_and_offsets,
+    expert_permutation,
+    lora_ids_to_slots,
+    lora_slots_to_ids,
+    receive_capacity,
+)
 from vllm_ascend.ops.fused_moe.moe_utils import async_all_to_all, gather_from_sequence_parallel_region
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg, get_dynamic_mx_quant_scale_alg

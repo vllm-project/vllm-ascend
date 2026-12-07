@@ -10,8 +10,13 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from vllm_ascend.lora.moe_dp import lora_ids_to_slots, lora_slots_to_ids
-from vllm_ascend.ops.fused_moe.device_counts import counts_and_offsets, expert_permutation, receive_capacity
+from vllm_ascend.ops.fused_moe.device_counts import (
+    counts_and_offsets,
+    expert_permutation,
+    lora_ids_to_slots,
+    lora_slots_to_ids,
+    receive_capacity,
+)
 
 
 @pytest.mark.parametrize("ep_size", [2, 4])

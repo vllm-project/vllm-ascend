@@ -5,4 +5,5 @@ entries:
       Fixed graph-capture failures for BF16 MoE LoRA with expert parallelism
       and AlltoAll communication on Ascend A3 when FULL decode is enabled.
       Rebuild the native extension and custom OPP together when building from source.
+      Cross-DP LoRA deployments also require synchronized adapter residency.
     hardware: [A3]

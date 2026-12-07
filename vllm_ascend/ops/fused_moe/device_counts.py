@@ -48,3 +48,18 @@ def expert_permutation(local_counts: torch.Tensor, capacity: int) -> tuple[torch
     local_experts = local_counts.shape[1]
     experts = torch.where(valid, intervals.remainder(local_experts), local_experts)
     return torch.argsort(experts, stable=True), valid
+
+
+def lora_slots_to_ids(indices: torch.Tensor, slot_ids: torch.Tensor | None) -> torch.Tensor:
+    """Encode native AlltoAllV metadata using a caller-owned device slot table."""
+    if slot_ids is None:
+        return indices
+    return torch.where(indices >= 0, slot_ids[indices.clamp(min=0)], -1)
+
+
+def lora_ids_to_slots(adapter_ids: torch.Tensor, slot_ids: torch.Tensor | None) -> torch.Tensor:
+    """Decode native AlltoAllV metadata without changing adapter residency."""
+    if slot_ids is None:
+        return adapter_ids
+    matches = (adapter_ids.unsqueeze(-1) == slot_ids) & (adapter_ids.unsqueeze(-1) >= 0)
+    return torch.where(matches.any(dim=-1), matches.to(torch.long).argmax(dim=-1), -1)
