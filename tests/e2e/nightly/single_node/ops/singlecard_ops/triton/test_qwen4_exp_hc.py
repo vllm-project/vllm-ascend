@@ -262,6 +262,7 @@ def test_hc_combine_norm_per_branch_weights_matches_reference() -> None:
     assert_dcp_close(actual_normalized, expected_normalized)
 
 
+@pytest.mark.parametrize("block_batching_factor", (1, "auto"), ids=("f1", "auto"))
 @pytest.mark.parametrize(
     ("rows", "row_strided", "has_injection", "force_wide_offsets"),
     (
@@ -276,8 +277,28 @@ def test_hc_combine_norm_row_wise_matches_legacy_kernel(
     row_strided: bool,
     has_injection: bool,
     force_wide_offsets: bool,
+    block_batching_factor: int | str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    target = triton.runtime.driver.active.get_current_target()
+    backend = triton.compiler.compiler.make_backend(target)
+    supports_block_batching = hasattr(backend.parse_options({}), "block_batching_factor")
+    if block_batching_factor == "auto" and not supports_block_batching:
+        pytest.skip("Automatic block batching is unavailable in this Triton backend")
+
+    # Keep the F1 comparison from warming a baseline that later auto cases reuse.
+    kernel = triton.jit(_hc_combine_norm_kernel.fn)
+    original_run = kernel.run
+
+    def run(*args, **kwargs):
+        if supports_block_batching:
+            kwargs["block_batching_factor"] = block_batching_factor
+        return original_run(*args, **kwargs)
+
+    monkeypatch.setattr(kernel, "run", run)
+    # The production wrapper and the legacy helper hold separate references.
+    monkeypatch.setattr(hc_module, "_hc_combine_norm_kernel", kernel)
+    monkeypatch.setitem(globals(), "_hc_combine_norm_kernel", kernel)
     monkeypatch.setattr(
         hc_module,
         "_hc_combine_norm_needs_wide_offsets",
@@ -296,8 +317,14 @@ def test_hc_combine_norm_row_wise_matches_legacy_kernel(
     torch.npu.synchronize()
 
     for actual_output, legacy_output, expected_output in zip(actual, legacy, (expected_combined, expected_normalized)):
-        torch.testing.assert_close(actual_output, legacy_output, atol=0, rtol=0)
+        if block_batching_factor == 1:
+            # Isolate the handwritten row-wise rewrite for bitwise comparison.
+            torch.testing.assert_close(actual_output, legacy_output, atol=0, rtol=0)
+        else:
+            # Automatic batching may choose different floating-point schedules.
+            assert_dcp_close(actual_output, legacy_output)
         assert_dcp_close(actual_output, expected_output)
+        assert_dcp_close(legacy_output, expected_output)
 
 
 @torch.inference_mode()

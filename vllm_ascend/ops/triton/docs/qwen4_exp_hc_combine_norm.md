@@ -149,8 +149,12 @@ scenario.
 ## Test Cases
 
 The nightly test compares both outputs bitwise against the
-`STREAMS_PER_PROGRAM=1` specialization and also checks the PyTorch FP32
-reference using the unified BF16 accuracy criteria:
+`STREAMS_PER_PROGRAM=1` specialization with automatic block batching disabled.
+It also covers automatic batching when the backend supports it, using the
+unified BF16 accuracy criteria for schedules that can round differently.
+Both schedules are checked against the PyTorch FP32 reference. Backends without
+the batching option retain the bitwise comparison and skip only the automatic
+batching cases:
 
 ```bash
 pytest -q \

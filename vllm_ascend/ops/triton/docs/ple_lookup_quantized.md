@@ -155,9 +155,13 @@ performance result.
 - ID count changes only the launch grid. ID values do not specialize. INT32
   versus INT64 IDs, tensor alignment classes, constexpr changes, compiler flags,
   target, source/compiler changes and cache state can affect artifact reuse.
+  Backends with automatic block batching can select separate ordinary and
+  automatic cache entries when the grid crosses the available-core threshold.
 - This kernel uses normal eager Triton JIT; no custom warmup registry or global
-  runtime cache is added. The NPU test primes one real specialization, forbids
-  compiler entry points, then checks changing shapes, offsets and graph replay.
+  runtime cache is added. The NPU test primes representative single-row and
+  prefill launches to cover both cache paths, then forbids compiler entry points
+  while checking changing shapes, offsets and graph replay. Backends without
+  automatic batching can reuse the same specialization for both priming launches.
   This verifies reuse after priming, not compile-only registry warmup or absence
   of first-request compilation in a full service.
 - If real service workloads expose required variants not reached during startup,
