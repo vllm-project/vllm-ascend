@@ -111,7 +111,7 @@ def supports_a3_mla(
     # provider boundary independent of vLLM's cache/connector imports.
     if not supports_pd_layout(cfg):
         return False
-    # AscendMLABackend exposes 128-token kernel pages. Manager blocks (e.g.
+    # AscendMLABackendBase exposes 128-token kernel pages. Manager blocks (e.g.
     # K3.1's 1536) are expanded by the existing block-table/cache-view layer;
     # they are not the operator's page_size argument.
     return cfg.cache_config.block_size > 0 and cfg.cache_config.block_size % PAGE_SIZE == 0

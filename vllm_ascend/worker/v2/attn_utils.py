@@ -53,20 +53,25 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     MLAAttentionSpec,
     compute_layer_kv_cache_shape_bytes,
+    create_kv_cache_views,
 )
+from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.gpu.attn_utils import get_shared_kv_cache_layers
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.utils import AttentionGroup, customize_attention_spec, select_common_block_size
 
 from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config
 from vllm_ascend.attention.attention_c8_mxfp import (
+    AscendC8MXFPAttentionBackend,
     mxfp_cache_spec,
     mxfp_cache_views_for_spec,
 )
-from vllm_ascend.attention.attention_v1 import AscendAttentionState
+from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
 from vllm_ascend.attention.dsa_attn_kv_plan import get_dsa_attn_kv_plan
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
+from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
+from vllm_ascend.attention.mla_v1 import AscendFlashMLABackend
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
@@ -771,21 +776,10 @@ def _reshape_combined_mla_kv_cache(
         raise ValueError("Combined MLA kernel slot is smaller than its K/V components.")
     if k_shape[0] * slot_stride_bytes > raw_cache.numel() * raw_cache.element_size():
         raise ValueError("Combined MLA kernel slots exceed the layer's raw cache slice.")
-    storage_offset_bytes = raw_cache.storage_offset() * raw_cache.element_size()
-    if storage_offset_bytes % dtype_size:
+    if raw_cache.storage_offset() * raw_cache.element_size() % dtype_size:
         raise ValueError("Combined MLA raw cache offset must be dtype-aligned.")
-    typed_cache = raw_cache.view(dtype)
-
-    def component_view(shape, offset_bytes):
-        dense_strides = [math.prod(shape[dim + 1 :]) for dim in range(len(shape))]
-        return torch.as_strided(
-            typed_cache,
-            size=shape,
-            stride=(slot_stride_bytes // dtype_size, *dense_strides[1:]),
-            storage_offset=(storage_offset_bytes + offset_bytes) // dtype_size,
-        )
-
-    return component_view(k_shape, 0), component_view(v_shape, k_block_bytes)
+    k_cache, v_cache = create_cache_component_views(raw_cache, (k_shape, v_shape), (dtype, dtype), slot_stride_bytes)
+    return k_cache, v_cache
 
 
 def _reshape_combined_attention_kv_cache(
@@ -940,7 +934,7 @@ def _uses_single_raw_mla_cache(
         # PCP gathers and sharded-decode writes still use the legacy
         # preprocessing contract. Keep their allocation compatible with it.
         return False
-    if getattr(impl, "use_flashmla", False):
+    if issubclass(attn_module.get_attn_backend(), AscendFlashMLABackend):
         # The external reader retains its fused-cache contract, including
         # DCP. Native FIA continues to follow the dependency's exclusions.
         return True
@@ -1297,14 +1291,22 @@ def _allocate_kv_cache(
 
             continue
 
-        if all(
-            _uses_single_raw_mla_cache(vllm_config, layer_name, layer_kv_cache_spec[layer_name])
-            for layer_name in shared_names
-        ):
-            for layer_name in shared_names:
-                raw_size = kv_cache_config.num_blocks * layer_kv_cache_spec[layer_name].page_size_bytes
-                kv_cache_raw_tensors[layer_name] = (_allocate_int8_cache_tensor(raw_size, alignment, device),)
+        # One descriptor can contain FIA and FlashMLA layers with equal specs.
+        # Allocate the single backing required by each eligible layer before
+        # allocating the remaining layers with their existing split layout.
+        remaining_layers = []
+        for layer_name in shared_names:
+            layer_spec = layer_kv_cache_spec[layer_name]
+            if not _uses_single_raw_mla_cache(vllm_config, layer_name, layer_spec):
+                remaining_layers.append(layer_name)
+                continue
+            raw_size = kv_cache_config.num_blocks * layer_spec.page_size_bytes
+            kv_cache_raw_tensors[layer_name] = (_allocate_int8_cache_tensor(raw_size, alignment, device),)
+        if not remaining_layers:
             continue
+        shared_names = remaining_layers
+        example_layer_name = shared_names[0]
+        example_spec = layer_kv_cache_spec[example_layer_name]
 
         # vLLM #51718 packs all group layers into one tensor on main; the
         # per-layer size is the block count times this layer's own page size
@@ -1521,7 +1523,9 @@ def create_kv_cache_runtime_views(
     attn_groups: Sequence[AttentionGroup],
     kernel_block_sizes: Sequence[int],
     shared_layers: Mapping[str, str],
-    layout: Any = None,
+    layout: KVCacheLayout | None = None,
+    *,
+    is_glm: bool = False,
 ) -> dict[str, Any]:
     """Delegate component views to backends using the descriptor placements."""
     placements = {
@@ -1530,9 +1534,36 @@ def create_kv_cache_runtime_views(
         for layer_index, name in enumerate(descriptor.layers)
     }
     caches: dict[str, Any] = {}
+    runtime_layout = layout if layout is not None else KVCacheLayout.LBNHC
     for group, kernel_block_size in _runtime_cache_groups(attn_groups, kernel_block_sizes):
         spec = group.kv_cache_spec
-        uses_contiguous = getattr(group.backend, "uses_contiguous_cache_components", False)
+        backend = group.backend
+        is_dense_backend = issubclass(backend, AscendAttentionBackend)
+        backend_uses_planes = getattr(backend, "uses_contiguous_cache_components", False)
+        # Only GLM allocates separate planes for backends that request them.
+        use_component_planes = is_glm and backend_uses_planes
+        is_hidden_state_cache = is_hidden_state_cache_spec(spec)
+        is_mxfp = issubclass(backend, AscendC8MXFPAttentionBackend)
+        view_order = None
+        # SFA and Indexer kernels still consume NHD views when their components share a page.
+        use_nhd_order = backend_uses_planes and (not is_dense_backend or use_component_planes)
+        if use_nhd_order and not is_hidden_state_cache:
+            if is_dense_backend:
+                if backend is not AscendAttentionBackend and not issubclass(backend, AscendFlashAttentionBackend):
+                    raise NotImplementedError(f"{backend.__name__} does not implement contiguous runtime views.")
+                if runtime_layout.layer_view_order == KVCacheLayout.LBHNC.layer_view_order:
+                    raise ValueError("Contiguous GQA runtime views do not support HND layout.")
+            view_order = KVCacheLayout.LBNHC.layer_view_order
+        elif isinstance(spec, AttentionSpec) and not is_hidden_state_cache:
+            supported_layouts = backend.supported_kv_cache_layouts()
+            if supported_layouts is not None and runtime_layout not in supported_layouts:
+                raise ValueError(f"{backend.get_name()} does not support KV cache layout {runtime_layout.name}.")
+            if not runtime_layout.is_block_compact:
+                raise ValueError(
+                    f"Unified attention KV cache requires a block-compact layout, got {runtime_layout.name}."
+                )
+            if not is_mxfp:
+                view_order = runtime_layout.layer_view_order
         for name in group.layer_names:
             descriptor, layer_index = placements[name]
             num_blocks = kv_cache_config.num_blocks_of(descriptor)
@@ -1540,21 +1571,24 @@ def create_kv_cache_runtime_views(
             span = (num_blocks - 1) * descriptor.block_stride + spec.page_size_bytes
             if start < 0 or descriptor.block_stride < spec.page_size_bytes or start + span > backing.nbytes:
                 raise ValueError(f"KV cache placement for {name} exceeds its backing allocation.")
-            shapes = group.backend.get_runtime_shapes(
-                spec,
-                num_blocks,
-                layout,
-                kernel_block_size=kernel_block_size,
+            if is_hidden_state_cache:
+                # A single-layer descriptor also supports shared slots with a zero layer stride.
+                layer_descriptor = replace(
+                    descriptor, layers=[name], offset=start, layer_stride=descriptor.block_stride
+                )
+                (caches[name],) = create_kv_cache_views(
+                    backing, spec, num_blocks, KVCacheLayout.LBHNC, layer_descriptor
+                )
+                continue
+            cache_shapes, dtypes = backend.get_runtime_shapes_and_dtypes(
+                spec, num_blocks, kernel_block_size=kernel_block_size
             )
-            dtypes = (spec.dtype, spec.scale_dtype) if getattr(spec, "scale_dim", 0) else (spec.dtype,) * len(shapes)
-            # Backend shapes describe bytes in [B, H, N, *inner, C]; kernels
-            # consume [B, N, H, *inner, D] views in dtype elements.
-            cache_shapes = [
-                (blocks, tokens, heads, *inner, content_bytes // get_dtype_size(dtype))
-                for (blocks, heads, tokens, *inner, content_bytes), dtype in zip(shapes, dtypes, strict=True)
-            ]
+            if view_order is not None:
+                cache_shapes = tuple(
+                    (*(shape[dim] for dim in view_order), *shape[len(view_order) :]) for shape in cache_shapes
+                )
             raw = backing[start : start + span]
-            if uses_contiguous:
+            if use_component_planes:
                 if descriptor.block_stride != spec.page_size_bytes:
                     raise ValueError(
                         f"Contiguous cache components for {name} require dense layer blocks "
@@ -1562,22 +1596,40 @@ def create_kv_cache_runtime_views(
                     )
                 components = create_contiguous_cache_component_views(raw, cache_shapes, dtypes)
             else:
-                pages_per_block, rem_blocks = divmod(shapes[0][0], num_blocks)
-                if rem_blocks != 0 or descriptor.block_stride % pages_per_block != 0:
-                    raise ValueError(f"Invalid kernel page ratio for {name}.")
-                if pages_per_block > 1 and descriptor.block_stride != spec.page_size_bytes:
-                    raise ValueError(
-                        f"Multi-page blocks for {name} require unpadded block_stride "
-                        f"(block_stride={descriptor.block_stride}, page_size_bytes={spec.page_size_bytes})."
+                block_stride = descriptor.block_stride
+                if cache_shapes and cache_shapes[0][0] != num_blocks:
+                    runtime_blocks = cache_shapes[0][0]
+                    if num_blocks <= 0 or runtime_blocks < num_blocks or runtime_blocks % num_blocks:
+                        raise ValueError("Runtime blocks must be a positive multiple of manager blocks.")
+                    blocks_per_page = runtime_blocks // num_blocks
+                    # Ascend GQA splits the physical page, including padding,
+                    # into equal kernel slots.
+                    page_bytes = (
+                        spec.unpadded_page_size_bytes
+                        if type(spec) is FullAttentionSpec and not is_dense_backend
+                        else spec.page_size_bytes
                     )
-                components = create_cache_component_views(
-                    raw,
-                    cache_shapes,
-                    dtypes,
-                    descriptor.block_stride // pages_per_block,
-                )
-            wrap_views = getattr(group.backend, "wrap_kv_cache_views", None)
-            caches[name] = wrap_views(components) if wrap_views is not None else components
+                    if block_stride != page_bytes or block_stride % blocks_per_page:
+                        raise ValueError(
+                            f"Splitting manager pages requires adjacent physical kernel slots. "
+                            f"Layer {name}: block_stride={block_stride}, page_bytes={page_bytes}, "
+                            f"manager_block_size={spec.block_size}, kernel_block_size={kernel_block_size}."
+                        )
+                    block_stride //= blocks_per_page
+                    slot_payload_bytes = sum(
+                        math.prod(shape[1:]) * get_dtype_size(dtype)
+                        for shape, dtype in zip(cache_shapes, dtypes, strict=True)
+                    )
+                    if slot_payload_bytes > block_stride:
+                        raise ValueError(f"Cache components for {name} do not fit in a physical kernel slot.")
+                components = create_cache_component_views(raw, cache_shapes, dtypes, block_stride)
+
+            format_views = getattr(backend, "format_runtime_views", None)
+            wrap_views = getattr(backend, "wrap_kv_cache_views", None)
+            if format_views is not None:
+                caches[name] = format_views(spec, components)
+            else:
+                caches[name] = wrap_views(components) if wrap_views is not None else components
     for name, target in shared_layers.items():
         caches[name] = caches[target]
     return caches
@@ -1610,6 +1662,7 @@ def unified_allocate_kv_cache(
     *,
     attn_groups: Sequence[AttentionGroup] | None = None,
     shared_layers: Mapping[str, str] | None = None,
+    is_glm: bool = False,
 ) -> dict[str, Any]:
     """Materialize the shared pool described by upstream byte placements.
 
@@ -1639,6 +1692,7 @@ def unified_allocate_kv_cache(
         kernel_block_sizes,
         shared_layers,
         layout,
+        is_glm=is_glm,
     )
 
 
@@ -1668,7 +1722,7 @@ def _can_use_glm_unified_kv_cache(
         return False
     strides = {name: d.block_stride for d in kv_cache_config.kv_cache_tensors for name in d.layers}
     return all(
-        hasattr(g.backend, "get_runtime_shapes")
+        hasattr(g.backend, "get_runtime_shapes_and_dtypes")
         and (
             not getattr(g.backend, "uses_contiguous_cache_components", False)
             or (
@@ -1699,7 +1753,7 @@ def allocate_kv_cache_main(
         raise NotImplementedError("Extensible KV cache allocation is not supported on Ascend.")
     vllm_config = get_current_vllm_config()
     model_type = getattr(getattr(vllm_config.model_config, "hf_text_config", None), "model_type", None)
-    if model_type in ("deepseek_v4", "deepseek_v41", "deepseek_v41_text"):
+    if model_type in ("deepseek_v4", "deepseek_v41", "deepseek_v41_text", "kimi_linear"):
         return unified_allocate_kv_cache(kv_cache_config, device, layout, kernel_block_sizes)
 
     attn_layers, shared_layers, attn_groups = _resolve_cache_attention_groups(
@@ -1716,6 +1770,7 @@ def allocate_kv_cache_main(
             kernel_block_sizes,
             attn_groups=attn_groups,
             shared_layers=shared_layers,
+            is_glm=True,
         )
 
     raw_tensors = _allocate_kv_cache(
@@ -2069,8 +2124,7 @@ def _reshape_kv_cache_v2(
                 nope_dim, rope_dim = _get_attention_kv_cache_dims(layer_name, kv_cache_spec)
                 fused_dim = nope_dim + rope_dim
 
-                attn_impl = vllm_config.compilation_config.static_forward_context[layer_name].impl
-                if attn_impl.use_flashmla:
+                if issubclass(group.backend, AscendFlashMLABackend):
                     # FlashMLA consumes one token-fused tensor with
                     # [nope | rope] in the trailing 576 lanes of every token.
                     fused_cache = make_page_strided_cache_view(
@@ -2144,9 +2198,7 @@ def _reshape_kv_cache_v2(
                 (getattr(kv_cache_spec, "cache_dtype_str", None) or "auto") if is_draft else cache_dtype,
             )
             packed_sfa_main_cache = enable_sfa(vllm_config) and kv_cache_spec_uses_packed_sfa_main_cache(kv_cache_spec)
-            if isinstance(kv_cache_spec, (AscendMLAAttentionSpec, MLAAttentionSpec)) and (
-                get_kv_cache_compression_ratio(kv_cache_spec) > 1
-            ):
+            if isinstance(kv_cache_spec, MLAAttentionSpec) and get_kv_cache_compression_ratio(kv_cache_spec) > 1:
                 raw_single = raw_cache[0] if isinstance(raw_cache, tuple) else raw_cache
                 if isinstance(raw_cache, tuple) and len(raw_cache) != 1:
                     raise ValueError(f"Compressed indexer cache for {layer_name} must be a single tensor.")
@@ -2163,7 +2215,7 @@ def _reshape_kv_cache_v2(
                 cache = torch.as_strided(typed_slot, size=shape, stride=tuple(strides))
                 kv_caches[layer_name] = (cache,)
                 continue
-            if isinstance(kv_cache_spec, (AscendMLAAttentionSpec, MLAAttentionSpec)):
+            if isinstance(kv_cache_spec, MLAAttentionSpec):
                 num_blocks_, block_size_, num_kv_heads, _ = kv_cache_shape
                 k_dim, v_dim = _get_attention_kv_cache_dims(layer_name, kv_cache_spec)
                 k_shape: tuple[int, ...] = (num_blocks_, block_size_, num_kv_heads, k_dim)
@@ -2204,7 +2256,7 @@ def _reshape_kv_cache_v2(
             else:
                 if k_dtype != v_dtype:
                     raise ValueError("Combined hybrid K/V cache requires matching K/V dtypes.")
-                if isinstance(kv_cache_spec, (AscendMLAAttentionSpec, MLAAttentionSpec)):
+                if isinstance(kv_cache_spec, MLAAttentionSpec):
                     k_cache, v_cache = _reshape_combined_mla_kv_cache(
                         raw_cache, k_shape, v_shape, k_dtype, page_stride_bytes, num_blocks_per_kv_block
                     )

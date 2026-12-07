@@ -2103,9 +2103,9 @@ def use_updatable_graph(
 
     if issubclass(attn_backend, AscendAttentionBackend):
         return True
-    from vllm_ascend.attention.mla_v1 import AscendMLABackend
+    from vllm_ascend.attention.mla_v1 import AscendMLABackendBase
 
-    return issubclass(attn_backend, AscendMLABackend)
+    return issubclass(attn_backend, AscendMLABackendBase)
 
 
 def _is_glm_model(model_config) -> bool:

@@ -25,16 +25,23 @@ from collections.abc import Callable
 import torch
 from torch import nn
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import CacheConfig, get_current_vllm_config
+from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.forward_context import ForwardContext, get_forward_context
 from vllm.model_executor.layers.mla import MLAModules, MultiHeadLatentAttentionWrapper
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.utils.torch_utils import direct_register_custom_op
-from vllm.v1.attention.backend import AttentionMetadata  # type: ignore
+from vllm.v1.attention.backend import AttentionBackend, AttentionMetadata  # type: ignore
+from vllm.v1.attention.selector import get_attn_backend
 
-from vllm_ascend.attention.mla_v1 import AscendMLAAttention
+from vllm_ascend.attention.mla_v1 import (
+    AscendFlashMLABackend,
+    AscendMLAAttention,
+    AscendMLABackend,
+    resolve_mla_quantization,
+)
 from vllm_ascend.attention.utils import mark_fused_preprocess_weights
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
 
 class IndexerWrapper(nn.Module):
@@ -215,7 +222,8 @@ class AscendMultiHeadLatentAttention(MultiHeadLatentAttentionWrapper):
         # ShardQ eligibility is another CUDA implementation hint (#63956).
         # Ascend retains its own attention/indexer layout for both values.
         del allow_short_prefill_indexer_scoring_skip, shardq_eligible
-        hf_config = get_current_vllm_config().model_config.hf_text_config
+        vllm_config = get_current_vllm_config()
+        hf_config = vllm_config.model_config.hf_text_config
         self.tp_size = get_tensor_model_parallel_world_size()
         self.layers = hf_config.num_hidden_layers
         if mla_modules.indexer is not None:
@@ -224,6 +232,18 @@ class AscendMultiHeadLatentAttention(MultiHeadLatentAttentionWrapper):
             ascend_indexer = None
         q_projection = mla_modules.q_b_proj if q_lora_rank is not None else mla_modules.q_proj
         self.dcp_q_replicate_enabled = getattr(q_projection, "qrep_active", False) is True
+        layer_name = f"{prefix}.attn"
+        attn_backend, mla_quantization = self._select_mla_backend(
+            vllm_config,
+            num_heads=num_heads,
+            layer_name=layer_name,
+            cache_config=cache_config,
+            quant_config=quant_config,
+            use_sparse=mla_modules.is_sparse,
+            sliding_window=sliding_window,
+            dflash_draft_window=dflash_draft_window,
+        )
+        impl_args = {"mla_quantization": mla_quantization} if mla_quantization is not None else {}
         # AscendMLAAttention opts into upstream's PCP+DCP guard by setting the
         # ``supports_pcp_dcp`` ClassVar on the Ascend backend layer (see
         # vllm_ascend.attention.mla_v1) instead of mutating the shared upstream
@@ -239,7 +259,8 @@ class AscendMultiHeadLatentAttention(MultiHeadLatentAttentionWrapper):
             kv_b_proj=mla_modules.kv_b_proj,
             cache_config=cache_config,
             quant_config=quant_config,
-            prefix=f"{prefix}.attn",
+            prefix=layer_name,
+            attn_backend=attn_backend,
             dcp_q_replicate=self.dcp_q_replicate_enabled,
             sliding_window=sliding_window,
             dflash_draft_window=dflash_draft_window,
@@ -260,8 +281,9 @@ class AscendMultiHeadLatentAttention(MultiHeadLatentAttentionWrapper):
             o_proj=mla_modules.o_proj,
             g_proj=mla_modules.g_proj,
             use_mla_rope=mla_modules.rotary_emb is not None,
-            layer_name=f"{prefix}.attn",
+            layer_name=layer_name,
             layer_quant_config=quant_config,
+            **impl_args,
         )
 
         # Fused preprocessing owns transpose+NZ for these
@@ -286,11 +308,61 @@ class AscendMultiHeadLatentAttention(MultiHeadLatentAttentionWrapper):
 
         self.mla_attn.process_weights_after_loading = wrapped_process_weights
 
-        vllm_config = get_current_vllm_config()
         compilation_config = vllm_config.compilation_config
         if prefix in compilation_config.static_forward_context:
             raise ValueError(f"Duplicate layer name: {prefix}")
         compilation_config.static_forward_context[prefix] = self
+
+    def _select_mla_backend(
+        self,
+        vllm_config: VllmConfig,
+        *,
+        num_heads: int,
+        layer_name: str,
+        cache_config: CacheConfig | None,
+        quant_config: QuantizationConfig | None,
+        use_sparse: bool,
+        sliding_window: int | None,
+        dflash_draft_window: bool,
+    ) -> tuple[type[AttentionBackend] | None, tuple[bool, torch.dtype] | None]:
+        """Select a dense backend before the MLA layer constructs its impl."""
+        if use_sparse or not get_current_hardware_profile().supports(HardwareCapability.MLA_FLASH):
+            return None, None
+
+        # Match MLAAttention's effective cache dtype for the platform candidate.
+        cache_dtype = cache_config.cache_dtype if cache_config is not None else "auto"
+        if cache_config is not None and cache_config.kv_cache_dtype_skip_layers:
+            from vllm.model_executor.models.utils import extract_layer_index
+
+            if str(extract_layer_index(layer_name)) in cache_config.kv_cache_dtype_skip_layers:
+                cache_dtype = "auto"
+
+        attn_backend = get_attn_backend(
+            self.kv_lora_rank + self.qk_rope_head_dim,
+            torch.get_default_dtype(),
+            cache_dtype,
+            use_mla=True,
+            use_sparse=False,
+            num_heads=num_heads,
+            has_sliding_window=sliding_window is not None,
+        )
+        if attn_backend is not AscendMLABackend:
+            return attn_backend, None
+
+        quantization = resolve_mla_quantization(vllm_config, layer_name, quant_config)
+        fa_quant_layer, dtype = quantization
+        if AscendFlashMLABackend.supports_layer(
+            vllm_config,
+            num_heads=num_heads,
+            kv_lora_rank=self.kv_lora_rank,
+            qk_rope_head_dim=self.qk_rope_head_dim,
+            sliding_window=sliding_window,
+            dflash_draft_window=dflash_draft_window,
+            fa_quant_layer=fa_quant_layer,
+            dtype=dtype,
+        ):
+            attn_backend = AscendFlashMLABackend
+        return attn_backend, quantization
 
     def forward(
         self,

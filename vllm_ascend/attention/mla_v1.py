@@ -1,13 +1,14 @@
+from abc import abstractmethod
 from copy import copy
 from dataclasses import dataclass, fields, replace
-from typing import Any, ClassVar, NamedTuple, TypeVar
+from typing import Any, ClassVar, NamedTuple, TypeVar, cast
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 import torch_npu
 from vllm.compilation import backends
-from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.config import ModelConfig, VllmConfig, get_current_vllm_config
 from vllm.distributed.parallel_state import get_dcp_group, get_pcp_group
 from vllm.logger import logger
 from vllm.model_executor.layers.attention.mla_attention import (
@@ -19,7 +20,7 @@ from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.offloader.base import NoopOffloader, get_offloader
 from vllm.model_executor.utils import replace_parameter
 from vllm.utils.math_utils import cdiv, round_down
-from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
+from vllm.utils.torch_utils import get_dtype_size, kv_cache_dtype_str_to_dtype
 from vllm.v1.attention.backend import (
     AttentionBackend,  # type: ignore
     AttentionCGSupport,
@@ -29,6 +30,7 @@ from vllm.v1.attention.backends.utils import PAD_SLOT_ID  # type: ignore
 from vllm.v1.attention.ops.pcp import _gather_prefill_cache_inputs  # type: ignore[import-not-found]
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode, MLAAttentionSpec
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
@@ -41,7 +43,6 @@ from vllm_ascend.attention.context_parallel.common_cp import (
 from vllm_ascend.attention.flashmla import (
     FLASHMLA_BAND_MASK_MODE,
     FLASHMLA_CAUSAL_MASK_MODE,
-    FLASHMLA_NUM_KV_HEADS,
     FLASHMLA_QK_DIM,
     FLASHMLA_V_DIM,
     FlashMLADecode,
@@ -56,6 +57,7 @@ from vllm_ascend.attention.utils import (
     MLA_FLASH_SUPPORTED_Q_HEADS,
     MLAPO_MAX_SUPPORTED_TOKENS,
     AscendCommonAttentionMetadata,
+    KVCacheRuntimeShapes,
     PreprocessType,
     ascend_chunked_prefill_workspace_size,
     enabling_mlapo,
@@ -122,27 +124,20 @@ def _quantize_flashmla_kv_rows(pages, num_tokens, scale):
     return torch_npu.npu_quantize(rows.flatten(1).float(), scale, None, torch.float8_e4m3fn, -1, False).view_as(rows)
 
 
-class AscendMLABackend(AttentionBackend):
+class AscendMLABackendBase(AttentionBackend):
+    """Shared cache page geometry and capabilities for dense MLA backends."""
+
     accept_output_buffer: bool = True
 
-    @staticmethod
-    def get_name() -> str:
-        return "ASCEND_MLA"
+    @classmethod
+    def is_mla(cls) -> bool:
+        return True
 
     @classmethod
     def supports_batch_invariance(cls) -> bool:
         # vLLM #60271 added the batch-invariance support check in
         # `init_attn_backend` in both supported vLLM revisions.
         return True
-
-    @staticmethod
-    def get_builder_cls():
-        use_dcp = is_dcp_enabled()
-        if use_dcp:
-            from vllm_ascend.attention.context_parallel.mla_cp import AscendMlaDCPMetadataBuilder
-
-            return AscendMlaDCPMetadataBuilder
-        return AscendMLAMetadataBuilder
 
     @staticmethod
     def get_kv_cache_shape(
@@ -154,6 +149,86 @@ class AscendMLABackend(AttentionBackend):
     ) -> tuple[int, ...]:
         return num_blocks, block_size, num_kv_heads, head_size
 
+    @classmethod
+    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
+        return (KVCacheLayout.LBNHC,)
+
+    @staticmethod
+    def get_runtime_shapes_and_dtypes(
+        spec: AscendMLAAttentionSpec,
+        num_blocks: int,
+        kernel_block_size: int | None = None,
+    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
+        """Describe logical [B, H, N, C] components in storage dtype elements."""
+        if spec.kv_lora_rank is None or spec.qk_rope_head_dim is None:
+            raise ValueError("MLA runtime views require component dimensions in the cache spec.")
+        block_size = spec.block_size if kernel_block_size is None else kernel_block_size
+        if block_size <= 0 or spec.block_size % block_size:
+            raise ValueError("MLA kernel block size must divide the manager block size.")
+        kernel_blocks_per_manager = spec.block_size // block_size
+        prefix = (num_blocks * kernel_blocks_per_manager, spec.num_kv_heads, block_size)
+        widths: tuple[int, ...] = (spec.kv_lora_rank, spec.qk_rope_head_dim)
+        dtypes: tuple[torch.dtype, ...] = (spec.dtype, spec.rope_dtype if spec.rope_dtype is not None else spec.dtype)
+        if spec.mla_cache_layout == "token_interleaved":
+            widths = (sum(widths),)
+            dtypes = (spec.dtype,)
+        if any(spec.page_size_bytes % (kernel_blocks_per_manager * get_dtype_size(dtype)) for dtype in dtypes):
+            raise ValueError("MLA physical pages must split into dtype-aligned kernel slots.")
+        slot_bytes = spec.page_size_bytes // kernel_blocks_per_manager
+        row_bytes = sum(width * get_dtype_size(dtype) for width, dtype in zip(widths, dtypes, strict=True))
+        if spec.num_kv_heads * block_size * row_bytes > slot_bytes:
+            raise ValueError("MLA kernel slot is smaller than its cache components.")
+        return tuple((*prefix, width) for width in widths), dtypes
+
+    @staticmethod
+    def format_runtime_views(
+        spec: AscendMLAAttentionSpec, components: list[torch.Tensor]
+    ) -> torch.Tensor | tuple[torch.Tensor, ...]:
+        if spec.mla_cache_layout == "token_interleaved":
+            (cache,) = components
+            return cache
+        return tuple(components)
+
+    @staticmethod
+    def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int]:
+        return [128]
+
+    @staticmethod
+    @abstractmethod
+    def get_fa_quant_cache_head_size(
+        kv_lora_rank: int, qk_rope_head_dim: int, cache_dtype: torch.dtype, model_dtype: torch.dtype
+    ) -> int:
+        """Return the page capacity in cache-dtype elements."""
+        raise NotImplementedError
+
+
+class AscendMLABackend(AscendMLABackendBase):
+    """Default dense MLA backend using FIA. Keeps the original class path and ASCEND_MLA backend name."""
+
+    @staticmethod
+    def get_name() -> str:
+        return "ASCEND_MLA"
+
+    @staticmethod
+    def get_fa_quant_cache_head_size(
+        kv_lora_rank: int, qk_rope_head_dim: int, cache_dtype: torch.dtype, model_dtype: torch.dtype
+    ) -> int:
+        cache_dtype_bytes = get_dtype_size(cache_dtype)
+        row_bytes = kv_lora_rank * cache_dtype_bytes + qk_rope_head_dim * get_dtype_size(model_dtype)
+        head_size, remainder = divmod(row_bytes, cache_dtype_bytes)
+        if remainder:
+            raise ValueError("Split FIA cache row must be aligned to the NoPE dtype.")
+        return head_size
+
+    @staticmethod
+    def get_builder_cls():
+        use_dcp = is_dcp_enabled()
+        if use_dcp:
+            from vllm_ascend.attention.context_parallel.mla_cp import AscendMlaDCPMetadataBuilder
+
+            return AscendMlaDCPMetadataBuilder
+        return AscendMLAMetadataBuilder
+
     @staticmethod
     def get_impl_cls() -> type["MLAAttentionImpl"]:
         use_dcp = is_dcp_enabled()
@@ -163,9 +238,101 @@ class AscendMLABackend(AttentionBackend):
             return AscendMlaDCPImpl
         return AscendMLAImpl
 
+
+class AscendFlashMLABackend(AscendMLABackendBase):
     @staticmethod
-    def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int]:
-        return [128]
+    def get_name() -> str:
+        return "ASCEND_FLASHMLA"
+
+    @staticmethod
+    def get_fa_quant_cache_head_size(
+        kv_lora_rank: int, qk_rope_head_dim: int, cache_dtype: torch.dtype, model_dtype: torch.dtype
+    ) -> int:
+        # Keep the existing page reservation for the fused reader.
+        return kv_lora_rank + 2 * qk_rope_head_dim
+
+    @staticmethod
+    def get_builder_cls():
+        if is_dcp_enabled():
+            from vllm_ascend.attention.context_parallel.mla_cp import AscendFlashMlaDCPMetadataBuilder
+
+            return AscendFlashMlaDCPMetadataBuilder
+        return AscendFlashMLAMetadataBuilder
+
+    @staticmethod
+    def supports_layer(
+        config: VllmConfig,
+        *,
+        num_heads: int,
+        kv_lora_rank: int,
+        qk_rope_head_dim: int,
+        sliding_window: int | None,
+        dflash_draft_window: bool,
+        fa_quant_layer: bool,
+        dtype: torch.dtype,
+    ) -> bool:
+        supported_heads = QuantFlashMLAConfig.SUPPORTED_Q_HEADS if fa_quant_layer else MLA_FLASH_SUPPORTED_Q_HEADS
+        parallel = config.parallel_config
+        if (
+            not get_current_hardware_profile().supports(HardwareCapability.MLA_FLASH)
+            or num_heads not in supported_heads
+            or kv_lora_rank != FLASHMLA_V_DIM
+            or qk_rope_head_dim != FLASHMLA_QK_DIM - FLASHMLA_V_DIM
+            or parallel.prefill_context_parallel_size > 1
+            or get_ascend_config().enable_kv_nz
+            or not use_component_major_mla_pd_layout(config)
+        ):
+            return False
+        dcp_size = parallel.decode_context_parallel_size
+        if fa_quant_layer:
+            return (
+                _is_k3_dspark_draft(config)
+                and get_current_hardware_profile().supports(HardwareCapability.FP8_ATTENTION)
+                and dtype == torch.float8_e4m3fn
+                and config.model_config.dtype == torch.bfloat16
+                and num_heads * dcp_size in supported_heads
+                and get_quant_flashmla_ops() is not None
+            )
+        if dtype not in (torch.bfloat16, torch.float16):
+            return False
+        if config.speculative_config is not None and getattr(config.speculative_config, "method", None) not in (
+            "dspark",
+            "dflash",
+        ):
+            return False
+        if sliding_window is not None:
+            # Only DFlash supplies the valid per-request Q prefix for BAND.
+            return dflash_draft_window and sliding_window > 0 and dcp_size == 1 and get_flashmla_ops() is not None
+        # Replicated DSpark queries gather only distinct TP heads for history.
+        pcp_size = get_pcp_group().world_size if dcp_size > 1 else 1
+        return num_heads * max(1, dcp_size // pcp_size) in supported_heads and get_flashmla_ops() is not None
+
+    @staticmethod
+    def get_impl_cls() -> type["MLAAttentionImpl"]:
+        if is_dcp_enabled():
+            from vllm_ascend.attention.context_parallel.mla_cp import AscendFlashMlaDCPImpl
+
+            return AscendFlashMlaDCPImpl
+        return AscendFlashMLAImpl
+
+
+def _is_k3_dspark_draft(config: VllmConfig) -> bool:
+    draft = getattr(config.speculative_config, "draft_model_config", None)
+    return (
+        (config.model_config.runner_type == "draft" or backends.model_tag in ("eagle_head", "dspark_head"))
+        and getattr(config.speculative_config, "method", None) == "dspark"
+        and getattr(getattr(draft, "hf_config", None), "model_type", None) == "k3_dspark"
+    )
+
+
+def resolve_mla_quantization(
+    config: VllmConfig, layer_name: str | None, layer_quant_config
+) -> tuple[bool, torch.dtype]:
+    fa_quant_layer = enable_fa_quant(
+        config, layer_name, draft_quant_config=layer_quant_config if _is_k3_dspark_draft(config) else None
+    )
+    dtype = kv_cache_dtype_str_to_dtype(config.cache_config.cache_dtype, config.model_config)
+    return fa_quant_layer, dtype if fa_quant_layer else config.model_config.dtype
 
 
 class AscendMLAAttention(MLAAttention):
@@ -226,13 +393,15 @@ class AscendMLAAttention(MLAAttention):
         if model_type == "kimi_linear":
             # Preserve the existing Kimi Linear cache head-count contract.
             query_heads = spec.num_heads
-        head_size, dtype, cache_dtype_str, use_sfa_turboquant, use_sfa_c8, use_sfa_hif8 = self._get_kv_cache_format(
-            spec
-        )
         speculative_config = getattr(vllm_config, "speculative_config", None)
         draft_config = getattr(speculative_config, "draft_model_config", None)
+        is_draft = is_draft or self.is_draft_layer
+        owner_config = draft_config if is_draft and draft_config is not None else vllm_config.model_config
+        head_size, dtype, cache_dtype_str, use_sfa_turboquant, use_sfa_c8, use_sfa_hif8 = self._get_kv_cache_format(
+            spec, owner_config
+        )
         if (
-            (is_draft or self.is_draft_layer)
+            is_draft
             and getattr(speculative_config, "method", None) == "dspark"
             and getattr(getattr(draft_config, "hf_config", None), "model_type", None) == "k3_dspark"
             and not (use_sfa_turboquant or use_sfa_c8 or use_sfa_hif8 or getattr(self.impl, "fa_quant_layer", False))
@@ -245,12 +414,26 @@ class AscendMLAAttention(MLAAttention):
         if spec.cache_dtype_str == HIF8_C8_KV_CACHE_DTYPE and not use_sfa_hif8:
             values["kv_quant_mode"] = KVQuantMode.NONE
 
+        # Quantized split FIA keeps RoPE in the owning model's dtype.
+        rope_dtype = None
+        if (
+            getattr(self.impl, "fa_quant_layer", False)
+            and not getattr(self.impl, "use_flashmla", False)
+            and not (use_sfa_turboquant or use_sfa_c8)
+        ):
+            model_config = vllm_config.model_config
+            if (is_draft or self.is_draft_layer) and draft_config is not None:
+                model_config = draft_config
+            rope_dtype = model_config.dtype
+
         # Preserve upstream metadata and apply all owner fields together.
         # Reuse the physical packing selected by the execution implementation.
         values.update(
             num_query_heads=query_heads,
             kv_lora_rank=self.kv_lora_rank,
             qk_rope_head_dim=self.qk_rope_head_dim,
+            mla_cache_layout="token_interleaved" if getattr(self.impl, "use_flashmla", False) else "component_major",
+            rope_dtype=rope_dtype,
             model_version=spec.model_version or getattr(self, "model_version", None),
             indexes_kv_by_block_stride=bool(
                 getattr(spec, "indexes_kv_by_block_stride", False) or getattr(self, "indexes_kv_by_block_stride", False)
@@ -263,7 +446,7 @@ class AscendMLAAttention(MLAAttention):
                 # device-resident; an MTP head under another method has no
                 # DSPARK_DRAFT_KV path and must ride the host pipeline (the
                 # blanket is_draft exclusion broke non-dspark MTP PD).
-                not ((is_draft or self.is_draft_layer) and uses_sfa_dspark_kv_transfer(vllm_config))
+                not (is_draft and uses_sfa_dspark_kv_transfer(vllm_config))
                 and getattr(self.impl, "store_kv_cache_on_host", False)
             ),
             head_size=head_size,
@@ -272,7 +455,9 @@ class AscendMLAAttention(MLAAttention):
         )
         return AscendMLAAttentionSpec(**values)
 
-    def _get_kv_cache_format(self, spec: MLAAttentionSpec) -> tuple[int, torch.dtype, str | None, bool, bool, bool]:
+    def _get_kv_cache_format(
+        self, spec: MLAAttentionSpec, owner_config: ModelConfig
+    ) -> tuple[int, torch.dtype, str | None, bool, bool, bool]:
         """Resolve cache dimensions, dtype and SFA flags from the execution format."""
         # Keep TurboQuant's existing precedence when both SFA switches are set.
         use_sfa_turboquant = getattr(self.impl, "enable_sparse_sfa_turboquant", False)
@@ -297,8 +482,11 @@ class AscendMLAAttention(MLAAttention):
         elif use_fa_quant:
             # FA quantization is selected per layer. The backend class hook
             # must not reselect it from global configuration.
-            head_size = self.impl.head_size + self.qk_rope_head_dim
             dtype = self.impl.dtype
+            backend = cast(type[AscendMLABackendBase], self.attn_backend)
+            head_size = backend.get_fa_quant_cache_head_size(
+                self.kv_lora_rank, self.qk_rope_head_dim, dtype, owner_config.dtype
+            )
             cache_dtype_str = None
         elif use_sfa_hif8:
             dtype = torch.uint8
@@ -421,7 +609,7 @@ class AscendMLAMetadata:
 
     def __post_init__(self):
         pass
-        # supported_head_sizes = AscendMLABackend.get_supported_head_sizes()
+        # supported_head_sizes = AscendMLABackendBase.get_supported_head_sizes()
         # if self.head_dim is not None and self.head_dim \
         #         not in supported_head_sizes:
         #     raise ValueError(
@@ -462,11 +650,9 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
         self.is_pcp_decode_sharded = vllm_config.parallel_config.pcp_shard_decode_requests
         self.use_dcp = is_dcp_enabled()
 
-        scheduler_config = vllm_config.scheduler_config
-
         self.block_size = vllm_config.cache_config.block_size
         self.max_blocks = (vllm_config.model_config.max_model_len + self.block_size - 1) // self.block_size
-        self.chunked_prefill_enabled = scheduler_config.enable_chunked_prefill
+        self.chunked_prefill_enabled = vllm_config.scheduler_config.enable_chunked_prefill
 
         self.speculative_config = vllm_config.speculative_config
         self.decode_threshold = 1
@@ -510,39 +696,32 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
         self.seq_lens: torch.Tensor = None
         self.attn_mask_builder = AttentionMaskBuilder(self.device)
         self.flashmla_state = None
-        flashmla_choices = {static_forward_context[name].impl.use_flashmla for name in layer_names}
         a3_choices = {getattr(static_forward_context[name].impl, "use_a3_mla_sink", False) for name in layer_names}
         self.use_a3_mla_sink = True in a3_choices
-        if len(flashmla_choices) > 1 or len(a3_choices) > 1:
+        if len(a3_choices) > 1:
             raise ValueError("MLA layers in one attention group must use the same decode backend")
         if layer_names:
-            first_impl = static_forward_context[layer_names[0]].impl
-            backend_name = "QuantFlashMLA" if first_impl.use_quant_flashmla else "FlashMLA"
-            logger.info(
-                "MLA decode backend for group starting at %s: %s",
-                layer_names[0],
-                "A3 MLA sink" if self.use_a3_mla_sink else backend_name if True in flashmla_choices else "FIA",
-            )
-        if True in flashmla_choices or self.use_a3_mla_sink:
             impl = static_forward_context[layer_names[0]].impl
-            attn_mask = None if self.use_a3_mla_sink else self.attn_mask_builder.get_splitfuse_attn_mask()
-            adapter = None
-            if impl.use_quant_flashmla:
-                adapter = QuantFlashMLAImpl.load(
-                    QuantFlashMLAConfig(
-                        impl.num_heads,
-                        impl.scale,
-                        return_softmax_lse=vllm_config.parallel_config.decode_context_parallel_size > 1,
-                    )
-                )
-            self.flashmla_state = FlashMLAMetadataBuilder(
-                impl,
-                device,
-                scheduler_config.max_num_seqs,
-                attn_mask,
-                adapter=adapter,
-                max_query_len=self.decode_threshold,
-            )
+            self.flashmla_state = self._make_decode_state(impl, device)
+            logger.info("MLA decode backend for group starting at %s: %s", layer_names[0], self._decode_name(impl))
+
+    def _decode_name(self, impl):
+        return "A3 MLA sink" if self.use_a3_mla_sink else "FIA"
+
+    def _make_decode_state(self, impl, device):
+        if self.use_a3_mla_sink:
+            return self._make_external_decode_state(impl, device, attn_mask=None)
+        return None
+
+    def _make_external_decode_state(self, impl, device, attn_mask, *, adapter: QuantFlashMLAImpl | None = None):
+        return FlashMLAMetadataBuilder(
+            impl,
+            device,
+            self.vllm_config.scheduler_config.max_num_seqs,
+            attn_mask,
+            adapter=adapter,
+            max_query_len=self.decode_threshold,
+        )
 
     def _build_external_flashmla(self, common_prefix_len, common, *, retain_for_graph: bool = False):
         """Keep FIA prefill metadata, but build decode inputs from device state."""
@@ -1036,6 +1215,24 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
         return attn_metadata
 
 
+class AscendFlashMLAMetadataBuilder(AscendMLAMetadataBuilder):
+    def _decode_name(self, impl):
+        return "QuantFlashMLA" if impl.use_quant_flashmla else "FlashMLA"
+
+    def _make_decode_state(self, impl, device):
+        attn_mask = self.attn_mask_builder.get_splitfuse_attn_mask()
+        adapter = None
+        if impl.use_quant_flashmla:
+            adapter = QuantFlashMLAImpl.load(
+                QuantFlashMLAConfig(
+                    impl.num_heads,
+                    impl.scale,
+                    return_softmax_lse=self.vllm_config.parallel_config.decode_context_parallel_size > 1,
+                )
+            )
+        return self._make_external_decode_state(impl, device, attn_mask, adapter=adapter)
+
+
 class DecodeMLAPreprocessResult(NamedTuple):
     ql_nope: torch.Tensor | None = None
     q_pe: torch.Tensor | None = None
@@ -1095,6 +1292,8 @@ class AscendMLAImpl(MLAAttentionImpl):
     understand this class
     """
 
+    use_flashmla: ClassVar[bool] = False
+
     # ``W_UV``/``W_UK_T`` are injected during ``process_weights_after_loading``
     # through ``replace_parameter``, which is ``setattr``-based and therefore
     # invisible to static analysis. These declarations are what let mypy resolve
@@ -1116,6 +1315,7 @@ class AscendMLAImpl(MLAAttentionImpl):
         logits_soft_cap: float | None,
         attn_type: str,
         kv_sharing_target_layer_name: str | None,
+        mla_quantization: tuple[bool, torch.dtype] | None = None,
         **kwargs,
     ):
         self.vllm_config = get_current_vllm_config()
@@ -1176,14 +1376,7 @@ class AscendMLAImpl(MLAAttentionImpl):
 
         self.speculative_config = self.vllm_config.speculative_config
         self.is_draft_model = self.vllm_config.model_config.runner_type == "draft" or backends.model_tag == "eagle_head"
-        draft_config = getattr(self.speculative_config, "draft_model_config", None)
-        # V2 can construct the draft under the target config. Preserve the
-        # loader's model tag for post-load processing and later weight reloads.
-        self._is_k3_dspark_draft = (
-            (self.is_draft_model or backends.model_tag == "dspark_head")
-            and getattr(self.speculative_config, "method", None) == "dspark"
-            and getattr(getattr(draft_config, "hf_config", None), "model_type", None) == "k3_dspark"
-        )
+        self._is_k3_dspark_draft = _is_k3_dspark_draft(self.vllm_config)
         # Replicated MLA layers use ordinary, non-interleaved KV.
         if not self.use_pcp and not self.use_dcp:
             self.supports_mtp_with_cp_non_trivial_interleave_size = True
@@ -1197,17 +1390,11 @@ class AscendMLAImpl(MLAAttentionImpl):
             )
 
         self.layer_name = kwargs.get("layer_name")
-        self.fa_quant_layer = enable_fa_quant(
-            self.vllm_config,
-            self.layer_name,
-            draft_quant_config=kwargs.get("layer_quant_config") if self._is_k3_dspark_draft else None,
-        )
-        self.dtype = kv_cache_dtype_str_to_dtype(
-            self.vllm_config.cache_config.cache_dtype, self.vllm_config.model_config
-        )
-        # may be a quantization rollback layer.
-        if not self.fa_quant_layer:
-            self.dtype = self.vllm_config.model_config.dtype
+        if mla_quantization is None:
+            mla_quantization = resolve_mla_quantization(
+                self.vllm_config, self.layer_name, kwargs.get("layer_quant_config")
+            )
+        self.fa_quant_layer, self.dtype = mla_quantization
         # For models whose num_heads is not a power of 2 (e.g., GLM-4.7-Flash
         # with 20 heads), ascend attention ops require padding heads to the
         # next power of 2.
@@ -1216,11 +1403,8 @@ class AscendMLAImpl(MLAAttentionImpl):
         self.mlapo_num_heads = self.num_heads
         self.mlapo_weight_quant_mode = 3
         self._mlapo_uses_native_weights = False
-        self.use_quant_flashmla: bool = self._can_use_quant_flashmla()
+        self.use_quant_flashmla = self.use_flashmla and self.fa_quant_layer
         dflash_draft_window = kwargs.get("dflash_draft_window", False)
-        self.use_flashmla: bool = self.use_quant_flashmla or self._can_use_flashmla(
-            dflash_draft_window=dflash_draft_window
-        )
         self.a3_mla_adapter = None
         if supports_a3_mla(
             self,
@@ -1243,53 +1427,6 @@ class AscendMLAImpl(MLAAttentionImpl):
         self._flashmla_writer_buffers: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
         self._quant_flashmla_writer_scales: tuple[torch.Tensor, torch.Tensor] | None = None
         self._quant_flashmla_prolog_workspace: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
-
-    def _supports_flashmla(self, supported_q_heads: frozenset[int]) -> bool:
-        return (
-            get_current_hardware_profile().supports(HardwareCapability.MLA_FLASH)
-            and self.num_heads in supported_q_heads
-            and self.num_kv_heads == FLASHMLA_NUM_KV_HEADS
-            and self.kv_lora_rank == FLASHMLA_V_DIM
-            and self.qk_rope_head_dim == FLASHMLA_QK_DIM - FLASHMLA_V_DIM
-            and not self.enable_kv_nz
-            and not self.use_pcp
-            and use_component_major_mla_pd_layout(self.vllm_config)
-        )
-
-    def _can_use_quant_flashmla(self) -> bool:
-        config = self.vllm_config
-        supported_heads = QuantFlashMLAConfig.SUPPORTED_Q_HEADS
-        if not self._is_k3_dspark_draft or not self.support_fp8_attention:
-            return False
-        if not self._supports_flashmla(supported_heads):
-            return False
-        if not self.fa_quant_layer or self.dtype != torch.float8_e4m3fn or config.model_config.dtype != torch.bfloat16:
-            return False
-        # DCP history consumes all group heads; the current chunk keeps the
-        # local heads. Both adapters must accept their actual head counts.
-        dcp_size = config.parallel_config.decode_context_parallel_size
-        return self.num_heads * dcp_size in supported_heads and get_quant_flashmla_ops() is not None
-
-    def _can_use_flashmla(self, *, dflash_draft_window: bool = False) -> bool:
-        config = self.vllm_config
-        method = getattr(config.speculative_config, "method", None)
-        if config.speculative_config is not None and method not in ("dspark", "dflash"):
-            return False
-        if not self._supports_flashmla(MLA_FLASH_SUPPORTED_Q_HEADS):
-            return False
-        if self.fa_quant_layer or self.dtype not in (torch.bfloat16, torch.float16):
-            return False
-        dcp_size = config.parallel_config.decode_context_parallel_size
-        if self.sliding_window is not None:
-            # Only DFlash supplies the valid per-request Q prefix for BAND.
-            # DCP's history pass uses a different, non-causal mask.
-            return dflash_draft_window and self.sliding_window > 0 and dcp_size == 1 and get_flashmla_ops() is not None
-        # Replicated DSpark queries keep PCP=1 in their config, but reuse the
-        # physical PCP group. Its ranks carry the same Q heads, so history
-        # gathers only distinct TP heads, as _dcp_all_gather_fragments does.
-        pcp_size = get_pcp_group().world_size if dcp_size > 1 else 1
-        query_gather_size = max(1, dcp_size // pcp_size)
-        return self.num_heads * query_gather_size in MLA_FLASH_SUPPORTED_Q_HEADS and get_flashmla_ops() is not None
 
     def _v_up_proj(self, x):
         # Convert from (N, B, L)/(N, B, 1, L) to (N, B, L)
@@ -1456,7 +1593,7 @@ class AscendMLAImpl(MLAAttentionImpl):
         # Quantized staging follows the backend kernel geometry. Keep the
         # existing PROLOG limit for the unquantized writer.
         block_size = (
-            min(AscendMLABackend.get_supported_kernel_block_sizes())
+            min(AscendMLABackendBase.get_supported_kernel_block_sizes())
             if self.use_quant_flashmla
             else min(self.vllm_config.cache_config.block_size, PROLOG_V3_MAX_BLOCK_SIZE)
         )
@@ -2464,7 +2601,9 @@ class AscendMLAImpl(MLAAttentionImpl):
                 f"nope={tuple(nope_cache.shape)}, rope={tuple(rope_cache.shape)}, "
                 f"kv_lora_rank={self.kv_lora_rank}, rope_dim={self.qk_rope_head_dim}."
             )
-        if nope_cache.shape[:2] != rope_cache.shape[:2] or nope_cache.stride(0) != rope_cache.stride(0):
+        nope_block_bytes = nope_cache.stride(0) * nope_cache.element_size()
+        rope_block_bytes = rope_cache.stride(0) * rope_cache.element_size()
+        if nope_cache.shape[:2] != rope_cache.shape[:2] or nope_block_bytes != rope_block_bytes:
             raise RuntimeError(
                 "MLA KV caches must share block geometry: "
                 f"nope shape={tuple(nope_cache.shape)} stride={tuple(nope_cache.stride())}, "
@@ -2476,6 +2615,7 @@ class AscendMLAImpl(MLAAttentionImpl):
         fused_offset_gap = rope_cache.storage_offset() - nope_cache.storage_offset()
         token_interleaved = (
             same_storage
+            and nope_cache.dtype == rope_cache.dtype
             and fused_offset_gap == self.kv_lora_rank
             and nope_cache.stride(3) == rope_cache.stride(3) == 1
             and nope_cache.stride(2) == rope_cache.stride(2) == fused_dim
@@ -3836,3 +3976,7 @@ def _mla_nope_zero_rope(ref: torch.Tensor, rope_dim: int, cache: dict[tuple, tor
         buf = torch.zeros(shape, dtype=ref.dtype, device=ref.device)
         cache[key] = buf
     return buf
+
+
+class AscendFlashMLAImpl(AscendMLAImpl):
+    use_flashmla: ClassVar[bool] = True
