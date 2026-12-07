@@ -69,6 +69,7 @@ def validate_additional_config_bool(value: Any, path: str) -> bool:
 class HixlECConfig:
     """Scheduler-local HIXL resources; required only for ec_transport=hixl."""
 
+    # Base endpoint; each scheduler uses base_port + data_parallel_index.
     endpoint: str
     device: int = Field(ge=0)
     options: dict[str, str] = dataclasses.field(default_factory=dict)
@@ -84,7 +85,17 @@ class HixlECConfig:
     @classmethod
     def from_vllm_config(cls, vllm_config: VllmConfig) -> HixlECConfig:
         raw = (vllm_config.additional_config or {}).get("ec_hixl", {})
-        return TypeAdapter(cls).validate_python(raw)
+        config = TypeAdapter(cls).validate_python(raw)
+        parallel = vllm_config.parallel_config
+        return config.for_dp_rank(parallel.data_parallel_index, parallel.data_parallel_size)
+
+    def for_dp_rank(self, rank: int, size: int) -> HixlECConfig:
+        """Use the upstream EC side-channel base-port/rank convention."""
+        host, _, port = self.endpoint.rpartition(":")
+        base_port = int(port)
+        if not 0 <= rank < size or base_port + size - 1 > 65535:
+            raise ValueError("ec_hixl.endpoint base port and DP ranks must fit within ports 1..65535")
+        return dataclasses.replace(self, endpoint=f"{host}:{base_port + rank}")
 
 
 @config(config=ConfigDict(frozen=True))

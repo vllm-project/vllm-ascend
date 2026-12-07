@@ -70,6 +70,7 @@ class Engine:
         self.error = None
 
     def initialize(self, endpoint, options):
+        self.endpoint = endpoint
         return 0
 
     def register_mem(self, desc, kind):
@@ -299,3 +300,25 @@ def test_runtime_sets_device_before_engine_and_restores_context(monkeypatch):
     runtime = backend._Runtime(2)
     runtime.activate()
     assert events == [("device", 2), ("context", 17), ("engine", None), ("restore", 17)]
+
+
+def test_dp_ranks_initialize_and_advertise_distinct_endpoints():
+    shared = config.HixlECConfig(endpoint="127.0.0.1:24000", device=0)
+    transports = []
+    try:
+        for rank in range(2):
+            local = shared.for_dp_rank(rank, 2)
+            runtime = Runtime()
+            transport = backend.HixlDataTransport(
+                f"encoder_dp{rank}", torch.zeros(4, dtype=torch.uint8), 4, local, runtime=runtime
+            )
+            transports.append(transport)
+            metadata = msgspec.msgpack.decode(transport.get_agent_metadata(), type=backend._Metadata)
+            assert runtime.engine.endpoint == metadata.endpoint == f"127.0.0.1:{24000 + rank}"
+        assert shared.endpoint == "127.0.0.1:24000"
+        assert transports[0].add_remote_peer(transports[1].get_agent_metadata(), transports[1].get_mem_descriptor())
+        with pytest.raises(ValueError, match="DP ranks"):
+            config.HixlECConfig(endpoint="127.0.0.1:65535", device=0).for_dp_rank(0, 2)
+    finally:
+        for transport in transports:
+            transport.deregister()
