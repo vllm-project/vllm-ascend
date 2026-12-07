@@ -26,9 +26,13 @@ about 64K tokens, and the extracted secret must equal 7391. R2/R3 must satisfy
 the external-hit lower bound and the unrelated R4 must report zero hits.
 MTP remains enabled, so semantic answers are checked without token identity.
 
-Performance uses 65536-token inputs with a shared 58752-token prefix (89.65%),
-aligned to 51 hybrid blocks, and unique tails. Both legs must report the same
-probe hit count. The common helper runs two warmup rounds, eight waves of 16
+Performance uses 65536-token inputs with a shared 58753-token prefix (89.65%)
+and unique tails. The target cache hit is 58752 tokens (51 hybrid blocks);
+the extra shared token satisfies MTP's local-cache hash lookahead. Both legs
+keep the seed at 59904 tokens by shortening its unique tail to 1151 tokens;
+otherwise extending the seed shifts the retained recurrent checkpoint.
+Both legs use the same inputs and must report the same probe hit count. The common
+helper runs two warmup rounds, eight waves of 16
 requests at concurrency 16, discards three waves and times five. Pool input
 throughput must be at least 85% of the local-cache control. This replaces the
 YAML's AISBench workload with the same synthetic A/B method used previously;
@@ -36,6 +40,49 @@ the YAML remains a serving and AISBench deployment reference.
 
 Validation artifacts and hardware results are stored outside the repository
 under `/home/c00893695/glm53-memcache.*` on 26.
+
+## Validation on 28
+
+### Shared lookahead token with fixed seed length
+
+With 58753 shared tokens and a 1151-token seed tail (59904 total), the full
+Memcache A/B test passed: one passed test, 17 warnings, exit code 0, in
+478.66 seconds. Both performance probes hit 58752 tokens. Accuracy returned
+7391 in both legs; pool R2/R3 each hit 63360 tokens and unrelated R4 passed.
+All eight performance waves completed in each leg. Pool throughput was
+135619.6 input tokens/s versus 145154.9 for local prefix caching: ratio
+0.9343, above the unchanged 0.85 gate. Pool timed waves each reported
+940032 external hit tokens (16 requests times 58752).
+
+The run kept FULL_DECODE_ONLY graphs, MTP5, non-layerwise device_urma,
+FULL_MESH=1, `ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'`, and
+`HCCL_OP_EXPANSION_MODE=CCU_SCHED`. The previous HCCL timeout and event-sync
+crash did not recur in this run. Artifacts on 28:
+`/home/c00893695/glm53-memcache-28-shared1-seed.1c54ajqi/`.
+
+### Deferred investigation: divergent token after a shared prefix
+
+A diagnostic on 28 found `num_hash_lookahead_tokens=1` in the no-pool
+MTP control. With 58752 shared input tokens followed by different tokens,
+both `RequestOutput.num_cached_tokens` and the local-hit metric delta were
+zero. Keeping the next token equal restored both counts to 58752; changing
+it again returned both to zero. An exact seed repeat also hit 58752.
+AscendStore disables core lookahead hashing and retains its separate trailing
+block-drop/replay boundary rules, explaining the difference between legs.
+
+This demonstrates a limitation for the observed hybrid-cache workload;
+whether the implementation should retain or fall back to earlier recurrent
+checkpoints remains open. Sharing one extra token lets the pool comparison
+proceed; it does not resolve or validate the divergent-suffix behavior.
+Diagnostic artifacts on 28: `/home/c00893695/glm53-b-cache-diag/`, including
+`results.json`, `root_cause_analysis.json`, and `diagnose.py`.
+
+With `ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'` and
+`HCCL_OP_EXPANSION_MODE=CCU_SCHED`, the preceding complete A/B run on 28
+finished all eight waves in each leg without the previous engine crash.
+It failed the equal-hit gate (A=58752, B=0) after 1006.56 seconds, so no
+comparable throughput result is claimed for that run. Artifacts:
+`/home/c00893695/glm53-memcache-28-ccu.dqtkoxnp/` on 28.
 
 ## Validation on 26
 

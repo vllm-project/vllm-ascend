@@ -31,7 +31,12 @@ BLOCK_SIZE = 128
 CACHE_ALIGNMENT_TOKENS = 1152
 PROMPT_TOKENS = 64 * 1024 + 4
 PERF_PROMPT_TOKENS = 64 * 1024
-PERF_SHARED_TOKENS = 51 * CACHE_ALIGNMENT_TOKENS
+# MTP local-cache hashes include one token after the reusable boundary.
+# Share that token in both legs while keeping the target hit at 51 blocks.
+PERF_HASH_LOOKAHEAD_TOKENS = 1
+PERF_SHARED_TOKENS = 51 * CACHE_ALIGNMENT_TOKENS + PERF_HASH_LOOKAHEAD_TOKENS
+# Keep the seed at 52 blocks so its last reusable state stays at block 51.
+PERF_SEED_TAIL_TOKENS = CACHE_ALIGNMENT_TOKENS - PERF_HASH_LOOKAHEAD_TOKENS
 MAX_MODEL_LEN = 133120
 MAX_OUTPUT_TOKENS = 64
 SECRET = "7391"
@@ -119,6 +124,8 @@ def _memcache_leg(use_pool: bool, case_name: str):
         "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
         "PYTHONHASHSEED": "0",
         "HCCL_BUFFSIZE": "1024",
+        "ASCEND_LOCAL_COMM_RES": '{"version":"1.3"}',
+        "HCCL_OP_EXPANSION_MODE": "CCU_SCHED",
         "ASCEND_RT_VISIBLE_DEVICES": "0,1,2,3,4,5,6,7",
         # The prepared A5 host requires die1 full-mesh transport.
         "TEST_MF_TRANSPORT_FULL_MESH": "1",
@@ -162,7 +169,7 @@ def test_glm53_flash_w8a8_mxfp8_memcache_tp8() -> None:
         token_identity=False,
         perf_prompt_tokens=PERF_PROMPT_TOKENS,
         perf_shared_tokens=PERF_SHARED_TOKENS,
-        perf_seed_block_tokens=CACHE_ALIGNMENT_TOKENS,
+        perf_seed_block_tokens=PERF_SEED_TAIL_TOKENS,
         perf_reset_local=True,
         perf_seed_concurrency=True,
         perf_assert_equal_hits=True,
