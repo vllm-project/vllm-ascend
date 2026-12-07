@@ -1149,6 +1149,10 @@ Do not use a DP RPC port or Mooncake KV-transfer port as a proxy backend. If req
 
 ### 5.8 Pooled Prefill-Decode Disaggregation (950DT Products)
 
+!!! warning "Validation only"
+
+    The [model support matrix](../../user_guide/support_matrix/supported_models.md) lists layerwise MemCache KV pooling as unsupported for Qwen3.5-397B-A17B on 950DT. Use the following example only to validate this configuration.
+
 This example deploys Qwen3.5-397B-A17B W4A8C8 on two 8-NPU 950DT hosts connected over UB. It adds a shared MemCache DRAM pool to the PD workflow in [Section 5.5](#55-prefill-decode-disaggregation-950dt-products). Prefill loads reusable prefixes from the pool through AscendStore. Decode receives the current request's KV from Prefill through Mooncake.
 
 | Role | DP / TP | HTTP port | Mooncake KV port | Pool backend / layerwise | AscendStore behavior |
@@ -1424,6 +1428,10 @@ Create `run_p_pool.sh` on Prefill and `run_d_pool.sh` on Decode. Set the NIC, se
 3. Warm the pool with a long prompt. Send a second request with the same token prefix and a different suffix. Correlate the repeated request with the Prefill engine's external-cache lookup and layerwise load logs or metrics. Confirm that the request completes through the proxy with a valid response. Local prefix caching is also enabled, so a faster repeated request alone does not establish MemCache reuse.
 
 ### 5.9 Pooled Prefill-Decode Disaggregation (A3)
+
+!!! warning "Validation only"
+
+    The [model support matrix](../../user_guide/support_matrix/supported_models.md) lists non-layerwise MemCache KV pooling as unsupported for Qwen3.5-397B-A17B on A2/A3. Use the following example only to validate the A3 configuration.
 
 This example adds a shared MemCache DRAM pool to the single-host A3 deployment in [Section 5.4](#54-prefill-decode-disaggregation-a3). Both service groups run on one 16-NPU host. Use the same W4A8 checkpoint revision and tokenizer for both groups.
 
@@ -1702,10 +1710,10 @@ The table summarizes the deployment examples in [Section 5](#5-online-service-de
 | [5.5 950DT W4A8C8 PD](#55-prefill-decode-disaggregation-950dt-products) | Decode | 8 | 2 | 4/4 | 133120 | 100 per DP | 300 per DP | 3 | On |
 | [5.6 A2 PD](#56-prefill-decode-disaggregation-a2) | Prefill | 8 | 8 | 1/1 | 133120 | 64 | 16384 | 3 | On |
 | [5.6 A2 PD](#56-prefill-decode-disaggregation-a2) | Decode | 8 | 8 | 1/1 | 133120 | 200 | 300 | 3 | On |
-| [5.8 950DT W4A8C8 pooled PD](#58-pooled-prefill-decode-disaggregation-950dt-products) | Prefill | 8 | 8 | 1/1 | 133120 | 64 | 20480 | 3 | On |
-| [5.8 950DT W4A8C8 pooled PD](#58-pooled-prefill-decode-disaggregation-950dt-products) | Decode | 8 | 2 | 4/4 | 133120 | 100 per DP | 300 per DP | 3 | On |
-| [5.9 A3 pooled PD](#59-pooled-prefill-decode-disaggregation-a3) | Prefill | 8 | 8 | 1/1 | 133120 | 64 | 20480 | 3 | On |
-| [5.9 A3 pooled PD](#59-pooled-prefill-decode-disaggregation-a3) | Decode | 8 | 4 | 2/2 | 133120 | 100 per DP | 300 per DP | 3 | On |
+| [5.8 950DT W4A8C8 pooled PD](#58-pooled-prefill-decode-disaggregation-950dt-products) (validation only) | Prefill | 8 | 8 | 1/1 | 133120 | 64 | 20480 | 3 | On |
+| [5.8 950DT W4A8C8 pooled PD](#58-pooled-prefill-decode-disaggregation-950dt-products) (validation only) | Decode | 8 | 2 | 4/4 | 133120 | 100 per DP | 300 per DP | 3 | On |
+| [5.9 A3 pooled PD](#59-pooled-prefill-decode-disaggregation-a3) (validation only) | Prefill | 8 | 8 | 1/1 | 133120 | 64 | 20480 | 3 | On |
+| [5.9 A3 pooled PD](#59-pooled-prefill-decode-disaggregation-a3) (validation only) | Decode | 8 | 4 | 2/2 | 133120 | 100 per DP | 300 per DP | 3 | On |
 
 ### 9.2 Tuning Guidelines
 
