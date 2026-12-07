@@ -8,7 +8,7 @@ variants:
     vram_minimum_gb: 1024
     supported_hardware:
       - ascend_910c
-    min_vllm_version: '0.23.0rc1'
+    min_vllm_version: '0.23.0'
     tp: 16
     description: >-
       Native checkpoint served with TP16 on one Atlas 800 A3 (64 GB x 16) node,
@@ -39,7 +39,7 @@ variants:
       PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
     hardware_overrides:
       ascend_910c:
-        docker_image: quay.io/ascend/vllm-ascend:v0.23.0rc1-a3
+        docker_image: quay.io/ascend/vllm-ascend:v0.23.0.post1-a3
         docker_shm_size: 1g
         docker_serve_command: vllm serve
 
@@ -92,7 +92,7 @@ guide_sections:
   ascend: |
     ### Huawei Ascend 910C (Atlas 800 A3)
 
-    The [official tutorial](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Kimi-K2-Thinking.html)
+    The [official tutorial](https://docs.vllm.ai/projects/ascend/en/v0.23.0/tutorials/models/Kimi-K2-Thinking.html)
     deploys Kimi-K2-Thinking on one Atlas 800 A3 node (16 x 64 GB NPUs) with
     TP16. Select **BF16 (Ascend)** in the builder; other inherited variants are
     GPU-only and are not validated for Ascend.
@@ -102,7 +102,7 @@ guide_sections:
       `quantization_config.config_groups.group_0.targets` from `["Linear"]` to
       `["MoE"]` in `config.json` as the tutorial directs (see the note above
       on the nightly-image OOM issue).
-    - **Image:** use the `-a3` image tag, `quay.io/ascend/vllm-ascend:v0.23.0rc1-a3`.
+    - **Image:** use the `-a3` image tag, `quay.io/ascend/vllm-ascend:v0.23.0.post1-a3`.
     - **Served name:** the command pins `--served-model-name Kimi-K2-Thinking`;
       requests must use exactly that name (without it, short model names fail
       to resolve).
