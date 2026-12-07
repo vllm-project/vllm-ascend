@@ -629,11 +629,14 @@ def test_pull_swa_tail_covers_all_windows_in_uniform_group(extra_retained_tokens
     ]
     blocks = (list(range(100, 120)), list(range(200, 220)))
     assert scheduler._get_transfer_block_ids(blocks, 256) == (list(range(first_block, 116)), list(range(200, 216)))
-    # The shared base helper still supplies complete positional tables to push.
+    # Push and Pull share the same SWA suffix publication contract.
     assert MooncakeBaseConnectorScheduler._get_transfer_block_ids(scheduler, blocks, 256) == (
-        list(range(100, 116)),
+        list(range(first_block, 116)),
         list(range(200, 216)),
     )
+    # Intermediate P chunks still publish every allocated page.
+    partial = tuple(group[:4] for group in blocks)
+    assert scheduler._get_transfer_block_ids(partial, 256) == partial
 
 
 def test_get_num_new_matched_tokens_records_local_prefix() -> None:

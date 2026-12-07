@@ -1675,6 +1675,8 @@ Values in `kv_connector_extra_config` take precedence over environment variables
 
 ## FAQ
 
+For fault isolation, log sources, error codes, and performance checks across MemCache and Mooncake stacks, see [KV Cache Pool Troubleshooting](../../developer_guide/performance_and_debug/kv_cache_pool_troubleshooting.md).
+
 For common environment, installation, and general parameter issues, see the [Public FAQ](../../faqs.md). This chapter only covers issues specific to this feature.
 
 Public FAQ references:

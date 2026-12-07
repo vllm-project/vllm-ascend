@@ -985,6 +985,8 @@ class TestMooncakeBackendMethods(unittest.TestCase):
             backend._use_store_independent_te = False
             backend._prefetch_conf = SsdPrefetchConf.disabled()
             backend._store_init_lock = MagicMock()
+            backend._device_regions = {}
+            backend._released_regions = set()
             backend.local_seg = None
             return backend
 
@@ -1132,6 +1134,10 @@ class TestMooncakeBackendMethods(unittest.TestCase):
         ):
             b.register_buffer([BufferDescriptor(address=100, size_bytes=200)])
             mock_te.register_buffer.assert_called_once()
+            b.unregister_kv_caches()
+            b.restore_kv_caches()
+            b.store.unregister_buffer.assert_not_called()
+            b.store.register_buffer.assert_not_called()
 
     def test_layerwise_put_start_passes_replicate_config(self):
         b = self._make_backend()
@@ -1186,7 +1192,38 @@ class TestMooncakeBackendMethods(unittest.TestCase):
         b = self._make_backend()
         b._use_fabric_mem = True
         b.register_buffer([BufferDescriptor(address=100, size_bytes=200)])
+        b.unregister_kv_caches()
+        b.restore_kv_caches()
+        b.store.unregister_buffer.assert_not_called()
         b.store.register_buffer.assert_not_called()
+
+    def test_sleep_wake_retries_only_unfinished_store_registrations(self):
+        buffers = [BufferDescriptor(address=100, size_bytes=8), BufferDescriptor(address=200, size_bytes=16)]
+        for dict_setup in (False, True):
+            with self.subTest(dict_setup=dict_setup):
+                backend = self._make_backend()
+                backend._use_store_independent_te = not dict_setup
+                backend._prefetch_conf = SsdPrefetchConf(
+                    enabled=False, options=None, knobs={}, use_dict_setup=dict_setup
+                )
+                store = backend.store
+                store.register_buffer.return_value = 0
+                backend.register_buffer(buffers)
+                store.register_buffer.reset_mock()
+
+                store.unregister_buffer.side_effect = [0, -1, 0]
+                with self.assertRaisesRegex(RuntimeError, "unregister_buffer"):
+                    backend.unregister_kv_caches()
+                backend.unregister_kv_caches()
+                backend.unregister_kv_caches()
+                self.assertEqual(store.unregister_buffer.call_args_list, [call(100), call(200), call(200)])
+
+                store.register_buffer.side_effect = [0, -1, 0]
+                with self.assertRaisesRegex(RuntimeError, "register_buffer"):
+                    backend.restore_kv_caches()
+                backend.restore_kv_caches()
+                backend.restore_kv_caches()
+                self.assertEqual(store.register_buffer.call_args_list, [call(100, 8), call(200, 16), call(200, 16)])
 
     def test_setup_store_with_store_independent_te(self):
         b = self._make_backend()
@@ -1823,6 +1860,14 @@ class TestMemcacheBackendMethods(unittest.TestCase):
         b = self._make_backend()
         b.store.batch_is_exist.return_value = [1]
         self.assertEqual(b.exists(["k1"]), [1])
+
+    def test_batch_is_readable_accepts_non_first_valid_gva(self):
+        b = self._make_backend()
+        ssd_and_dram = SimpleNamespace(size=lambda: 64, type_list=lambda: [2, 1], gva_list=lambda: [0, 0x2000])
+        ssd_only = SimpleNamespace(size=lambda: 64, type_list=lambda: [2], gva_list=lambda: [0])
+        null_gvas = SimpleNamespace(size=lambda: 64, type_list=lambda: [], gva_list=lambda: None)
+        b.store.batch_get_key_info.return_value = [ssd_and_dram, ssd_only, null_gvas]
+        self.assertEqual(b.batch_is_readable(["k-both", "k-ssd", "k-null"]), [True, False, False])
 
     def test_batch_is_readable_uses_valid_gva_metadata(self):
         b = self._make_backend()

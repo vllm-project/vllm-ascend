@@ -493,6 +493,8 @@ def get_parallel_op(disable_tp, prefix, layer, direct):
         # must not force replication here.
         if shared_expert_dp_enabled():
             return None, 0, 1
+        # Shared weights never use dense MLP TP.
+        return None, get_tp_group().rank_in_group, get_tp_group().world_size
     elif disable_tp:
         return None, 0, 1
     custom_op: (
