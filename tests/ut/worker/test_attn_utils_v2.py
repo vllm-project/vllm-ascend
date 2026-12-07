@@ -1878,6 +1878,23 @@ def test_combined_attention_rejects_invalid_kernel_page_geometry(splits, page_by
         attn_utils._reshape_combined_attention_kv_cache(raw, (2, 4, 128, 1, 1), torch.float16, page_bytes, splits)
 
 
+def test_combined_attention_kv_cache_uses_v_head_size():
+    page_bytes = 128 * (64 + 128) * 2
+    raw = torch.zeros(4 * page_bytes, dtype=torch.int8)
+    key, value = attn_utils._reshape_combined_attention_kv_cache(
+        raw,
+        kv_cache_shape=(2, 4, 128, 1, 64),
+        dtype=torch.float16,
+        page_stride_bytes=page_bytes,
+        num_blocks_per_kv_block=1,
+        v_head_size=128,
+    )
+    assert key.shape == (4, 128, 1, 64)
+    assert value.shape == (4, 128, 1, 128)
+    assert key.stride(0) == value.stride(0) == page_bytes // 2
+    assert value.data_ptr() - key.data_ptr() == 128 * 64 * 2
+
+
 @pytest.mark.parametrize("for_capture", [False, True])
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
 def test_tq_batched_slots_use_builder_config_without_global_context(monkeypatch, for_capture, dtype):

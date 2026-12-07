@@ -205,6 +205,9 @@ computation for non-matching batches.
 Additional rules:
 
 - A value other than `all` requires `--enable-eplb`.
+- Phase-filtered collection is not supported with data parallelism
+  (`data_parallel_size > 1`) yet. Such deployments force the value back to
+  `all` with a startup warning.
 - Classification is performed once per batch. A batch containing any prefill
   request is classified entirely as prefill; otherwise it is decode. On
   disaggregated decode nodes, requests that recompute a prompt tail segment
