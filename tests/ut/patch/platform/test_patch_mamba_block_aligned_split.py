@@ -79,15 +79,17 @@ def _request(
     )
 
 
-@pytest.mark.parametrize(("end", "expected_end"), [(2048, 2048), (2304, 2304), (2400, 2304), (2500, 2304)])
-def test_partial_hit_caches_only_materialized_block_end(end, expected_end):
+@pytest.mark.parametrize(
+    ("start", "end", "expected_end"),
+    [(1280, 2048, 2048), (1792, 2048, 2048), (1280, 2304, 2304), (1280, 2400, 2304), (1280, 2500, 2304)],
+)
+def test_partial_hit_caches_only_materialized_block_end(start, end, expected_end):
     import torch
     from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
     from vllm.v1.core.block_pool import BlockPool
     from vllm.v1.core.single_type_kv_cache_manager import MambaManager
     from vllm.v1.kv_cache_interface import MambaSpec
 
-    start = 1280
     scheduler = _scheduler(is_kv_consumer=None)
     scheduler.cache_config.block_size = scheduler.block_size = 1152
     scheduler.hash_block_size = 128
@@ -127,6 +129,8 @@ def test_partial_hit_caches_only_materialized_block_end(end, expected_end):
         assert pool.get_cached_block(request.block_hashes[2304 // 128 - 1], [0]) == [running_block]
     assert scheduled_end == expected_end
     assert ("req" in plans) == (end <= 2304)
+    if start == 1792:
+        assert plans["req"].checkpoint_position - start == 128
 
 
 def test_pd_consumer_preserves_complete_speculative_window():
