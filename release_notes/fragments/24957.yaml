@@ -1,0 +1,10 @@
+pr: 24957
+entries:
+  - category: performance
+    text: >-
+      Accelerated Kimi RecoverSSM speculative verification on Ascend 950 with
+      BF16 activations, FP32 SSM state, and verification windows of 4 or 8.
+      Eligible workloads use Cube and Vector in parallel through CANN without
+      requiring Ascend TileLang; unsupported inputs retain the existing verifier.
+    model: kimi-k3
+    hardware: [A5]
