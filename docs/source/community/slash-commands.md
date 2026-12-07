@@ -91,7 +91,7 @@ multi-node tests, pass a compact JSON map to select paths on each node:
 `--log-path '{"node0":"logs/leader.txt","node1":"/tmp/test-logs"}'`.
 To collect multiple paths from one node, repeat that node in a single
 mapping, for example
-`--log-path '{"node1":"logs/worker.txt","node1":"/tmp/test-logs"}'`.
+`--log-path '[{"node1":"logs/worker.txt"},{"node1":"/tmp/test-logs"}]'`.
 The equivalent list of single-path entries is also supported:
 `--log-path '[{"node1":"logs/worker.txt"},{"node1":"/tmp/test-logs"}]'`.
 Multiple paths from one node are placed under `path-1/`, `path-2/`, etc.
@@ -100,6 +100,13 @@ node produces a `nodeN.tar.gz` file in the workflow run's **Artifacts** section.
 Single-node tests upload the selected paths as `download-artifact.tar.gz`. Missing
 paths are reported in the workflow log. System and credential directories
 cannot be selected.
+
+Nightly jobs can also upload paths without `--log-path`. Set a JSON array of
+files or directories in `.github/workflows/configs/log_download_defaults.json`,
+for example `["/root/ascend/log", "/tmp/test-logs"]`. Every node checks the
+same paths and archives the ones that exist locally. Missing configured paths
+are skipped on that node. A `--log-path` request adds paths for that run and
+continues to use the requested node mapping.
 
 > **Note**: When commenting on a PR, the tests run on the PR branch automatically in the triggered workflow; the `--branch` flag is primarily used in issue comments.
 
@@ -304,15 +311,14 @@ Force-cancel all workflow runs on the current PR commit. This cancels runs direc
 
 ### `/ai-review` family
 
-Trigger and manage the AI review agent on a pull request. An allowlisted
-maintainer starts review by applying `ai-review`; the PR author does not
-need to be allowlisted. See [AI Code Review](ai-review.md).
+An allowlisted operator starts AI review by applying the `ai-review` label.
+The PR author or a listed operator can then request another round. See [AI Code Review](ai-review.md).
 
 | Command | Effect |
 |---|---|
 | `/ai-review explanation` | Request one review of the latest code, using the supplied explanation and existing findings |
-| `/ai-review-waive F003 reason` or `/ai-review-waive all reason` | Waive the selected open findings for the reviewed commit, update their inline annotations and recalculate the result without calling the model (maintainer only) |
-| `/ai-review-stop` | Stop review and remove the review labels; reapply `ai-review` to restart (maintainer only) |
+| `/ai-review-waive F003 reason` or `/ai-review-waive all reason` | Waive the selected open findings for the reviewed commit, update their inline annotations and recalculate the result without calling the model (allowlisted operators only) |
+| `/ai-review-stop` | Stop review and remove the review labels; reapply `ai-review` to restart (allowlisted operators only) |
 
 Use new top-level PR comments; inline replies do not trigger these commands.
 The bot appends feedback and the Actions link directly to your command
@@ -357,8 +363,8 @@ use the general dispatcher flow:
 | `/revert` | PR author, or users with triage+ permission on the repository |
 | `/nightly` | Users with triage+ permission on the repository only |
 | `/download` | Users with triage+ permission on the repository only |
-| `/ai-review` | PR author or users with write permission, while `ai-review` is enabled |
-| `/ai-review-waive` | Users with write permission on the repository |
-| `/ai-review-stop` | Users with write permission on the repository |
+| `/ai-review` | PR author or allowlisted operators, while `ai-review` is enabled |
+| `/ai-review-waive` | Allowlisted operators |
+| `/ai-review-stop` | Allowlisted operators |
 
-Permission is verified via the GitHub API (`repos/{owner}/{repo}/collaborators/{user}/permission`).
+Commands that require a repository role verify it via the GitHub API (`repos/{owner}/{repo}/collaborators/{user}/permission`).
