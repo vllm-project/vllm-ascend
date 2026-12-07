@@ -14,12 +14,74 @@ from vllm.lora.layers import MergedColumnParallelLinearWithLoRA
 from vllm.lora.utils import from_layer
 from vllm.model_executor.custom_op import maybe_get_oot_by_class
 from vllm.model_executor.layers.linear import ColumnParallelLinear, MergedColumnParallelLinear
+from vllm.model_executor.models.deepseek_v2 import DeepSeekV2FusedQkvAProjLinear
 
 from vllm_ascend.lora.utils import (
     AscendColumnParallelLinearWithLoRA,
+    AscendUnshardedMergedSubclassWithLoRA,
     AscendVariableSliceWithLoRA,
     refresh_all_lora_classes,
 )
+from vllm_ascend.models.glm5next.kda import (
+    PCPGlm5NextMergedColumnParallelLinear,
+    _Glm5NextMergedColumnParallelLinear,
+)
+
+
+@pytest.mark.parametrize("max_loras", [1, 2])
+@pytest.mark.parametrize("kind", ["kda", "mla"])
+def test_real_glm_fused_classes_are_selected_despite_oot_registration(max_loras, kind):
+    source_type = _Glm5NextMergedColumnParallelLinear if kind == "kda" else DeepSeekV2FusedQkvAProjLinear
+    wrapper_type = AscendVariableSliceWithLoRA if kind == "kda" else AscendUnshardedMergedSubclassWithLoRA
+    base = object.__new__(source_type)
+    nn.Module.__init__(base)
+    base.tp_size = 2 if kind == "kda" else 1
+    if kind == "kda":
+        base.replicated_shard_ids = {4, 5}
+        base.output_sizes = [64, 64, 64, 16, 16, 16]
+        targets = ["q_proj", "k_proj", "v_proj", "b_proj", "f_a_proj", "g_a_proj"]
+    else:
+        targets = ["q_a_proj", "kv_a_proj_with_mqa"]
+    # Reproduce the actual service mismatch: model subclasses inherit the core
+    # class, while upstream tests against the platform's OOT replacement.
+    oot = type("PlatformMerged", (MergedColumnParallelLinear,), {})
+    original = lora_utils._all_lora_classes
+    try:
+        refresh_all_lora_classes()
+        config = LoRAConfig(max_loras=max_loras, max_lora_rank=8, lora_dtype=torch.float32)
+        with (
+            patch("vllm.lora.layers.column_parallel_linear.maybe_get_oot_by_class", return_value=oot),
+            patch("vllm_ascend.lora.utils.maybe_get_oot_by_class", return_value=oot),
+            patch.object(wrapper_type, "__init__", return_value=None),
+            patch.object(wrapper_type, "create_lora_weights"),
+        ):
+            wrapped = from_layer(base, max_loras, config, targets)
+        assert type(wrapped) is wrapper_type
+    finally:
+        lora_utils._all_lora_classes = original
+
+
+@pytest.mark.parametrize("tp_size", [2, 4])
+def test_fused_mla_sharded_subclasses_remain_unsupported(tp_size):
+    source = object.__new__(DeepSeekV2FusedQkvAProjLinear)
+    nn.Module.__init__(source)
+    source.tp_size = tp_size
+    config = LoRAConfig(max_loras=2, max_lora_rank=8, lora_dtype=torch.float32)
+    assert not AscendUnshardedMergedSubclassWithLoRA.can_replace_layer(
+        source_layer=source, lora_config=config, packed_modules_list=["q_a_proj", "kv_a_proj_with_mqa"]
+    )
+
+
+def test_kda_custom_context_parallel_forward_is_not_treated_as_plain_tp():
+    source = object.__new__(PCPGlm5NextMergedColumnParallelLinear)
+    nn.Module.__init__(source)
+    source.tp_size = 2
+    source.replicated_shard_ids = {4, 5}
+    source.output_sizes = [64, 64, 64, 16, 16, 16]
+    config = LoRAConfig(max_loras=2, max_lora_rank=8, lora_dtype=torch.float32)
+    assert not AscendVariableSliceWithLoRA.can_replace_layer(
+        source_layer=source, lora_config=config, packed_modules_list=[str(i) for i in range(6)]
+    )
 
 
 def test_single_projection_keeps_standard_column_wrapper():

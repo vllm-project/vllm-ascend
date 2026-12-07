@@ -149,6 +149,7 @@ class TestAscendEplbFreshLoadGate(unittest.TestCase):
         state.expert_load_window_step = 0
         state.expert_load_window_size = 2
         state.should_record_tensor = None
+        state._should_record_value = None
         state._has_fresh_recorded_load = False
         return state
 
@@ -257,3 +258,63 @@ class TestAscendEplbFreshLoadGate(unittest.TestCase):
                     state._has_fresh_recorded_load,
                     is_profile,
                 )
+
+
+def test_suppress_mirrors_onto_the_host_record_gate():
+    # step() reads the host mirror instead of the device tensor on the
+    # stepping hot path; suppression must keep it in lockstep with upstream's
+    # should_record_tensor clearing, including through nested scopes.
+    controller = TestEplbLoadCollectionPhase._make_controller()
+    state = MagicMock()
+    state._should_record_value = True
+    controller.state = state
+
+    with controller.suppress():
+        assert state._should_record_value is False
+        with controller.suppress():
+            assert state._should_record_value is False
+        assert state._should_record_value is False
+    assert state._should_record_value is True
+
+
+def test_suppress_clears_the_device_record_gate_for_synthetic_forwards():
+    # Warmup and capture forwards route synthetic tokens: upstream clears the
+    # device gate for the window, and the host mirror follows it.
+    controller = TestEplbLoadCollectionPhase._make_controller()
+    state = MagicMock()
+    state._should_record_value = True
+    controller.state = state
+
+    with controller.suppress():
+        state.should_record_tensor.fill_.assert_called_once_with(False)
+        assert controller.suppressed is True
+    assert controller.suppressed is False
+    assert state._should_record_value is True
+
+
+def test_idle_dummy_recording_keeps_both_record_gates():
+    # An idle DP dummy forward executes the tokens the other ranks sent; the
+    # suppression window must hold off stepping without clearing either the
+    # device gate (the kernels record under it) or the host mirror (step()
+    # reads it to keep those counts).
+    controller = TestEplbLoadCollectionPhase._make_controller()
+    state = MagicMock()
+    state._should_record_value = True
+    controller.state = state
+
+    with controller.idle_dummy_recording():
+        with controller.suppress():
+            state.should_record_tensor.fill_.assert_not_called()
+            assert state._should_record_value is True
+            assert controller.suppressed is True
+        assert controller.suppressed is False
+    assert state._should_record_value is True
+
+
+def test_suppress_without_a_state_is_a_passthrough():
+    controller = TestEplbLoadCollectionPhase._make_controller()
+    controller.state = None
+
+    with controller.suppress():
+        assert controller.suppressed is True
+    assert controller.suppressed is False

@@ -125,7 +125,7 @@ The container needs [Ascend Docker Runtime](../../getting_started/installation.m
 
 There are several principles to follow when writing unit tests:
 
-- The test file path should be consistent with the source file and start with the `test_` prefix, such as: `vllm_ascend/worker/worker.py` --> `tests/ut/worker/test_worker.py`
+- The test file path should be consistent with the source file and start with the `test_` prefix, such as: `vllm_ascend/worker/device_metadata.py` --> `tests/ut/worker/test_device_metadata.py`
 - The vLLM Ascend test uses unittest framework. See [the Python unittest documentation](https://docs.python.org/3/library/unittest.html#module-unittest) to understand how to write unit tests.
 - All unit tests can be run on CPUs, so you must mock the device-related functions on the host.
 - Example: [tests/ut/test_ascend_config.py](https://github.com/vllm-project/vllm-ascend/blob/main/tests/ut/test_ascend_config.py).
@@ -199,7 +199,7 @@ You can run tests with `pytest` as well. Typical examples:
     VLLM_USE_MODELSCOPE=true pytest -sv tests/e2e/pull_request/two_card/test_qwen3_moe_eplb.py
 
     # Run a certain case in test script
-    VLLM_USE_MODELSCOPE=true pytest -sv tests/e2e/pull_request/two_card/test_qwen3_moe_eplb.py::test_qwen3_moe_w8a8_distributed_tp2_ep_dynamic_eplb
+    VLLM_USE_MODELSCOPE=true pytest -sv tests/e2e/pull_request/two_card/test_qwen3_moe_eplb.py::test_qwen3_moe_w8a8_distributed_tp2_ep_eplb
     ```
 
 This will reproduce the E2E test behavior.
@@ -325,6 +325,12 @@ Some `schedule_*.yaml` files intentionally omit `schedule:` and are dispatched b
 the project's external automation through `workflow_dispatch` instead. This is by
 design, not a missing cron entry, because the external scheduler has more control
 over when resource-heavy NPU jobs run.
+
+No workflow outside the `schedule_` family carries a native cron trigger.
+`pr_main2main_command.yml` also patrols the open main2main auto PRs every two
+hours, but as a `repository_dispatch` event (`main2main-patrol`) that the
+project's external scheduler fires on that cadence — the same external-control
+pattern the `schedule_` family uses — so it does not appear in the table below.
 
 Workflows with a native GitHub cron trigger:
 
