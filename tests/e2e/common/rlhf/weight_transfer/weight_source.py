@@ -897,10 +897,9 @@ def prepare_step5_assets(directory: Path, case: WeightUpdateModelCase) -> None:
 
     backbone = directory / "inference"
     backbone.mkdir()
-    # The official BF16 backbone uses sibling imports. Pin its ModelScope revision.
-    revision = "adeb51d6dc1a787374d8c81234fa8dbde259145e"
+    # Fetch the sibling modules imported by the official BF16 backbone.
     for name in ("model.py", "vision_encoder.py", "kernel.py"):
-        path = f"{case.model}/resolve/{revision}/inference/{name}"
+        path = f"{case.model}/resolve/master/inference/{name}"
         (backbone / name).write_bytes(_checkpoint_http_get(path, endpoints=["https://modelscope.cn/models"]))
     # Import the backbone in a fresh interpreter, without modifying the trainers' import paths.
     with ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("spawn")) as pool:
