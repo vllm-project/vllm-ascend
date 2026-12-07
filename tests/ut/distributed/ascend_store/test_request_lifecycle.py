@@ -217,9 +217,10 @@ def test_private_only_layout_rejected(devices_and_store, role, prefix_unit):
         KVConnectorFactory.create_connector(config, role, plan)
 
 
-def test_bulk_memcache_keeps_mtp_prefix_in_hbm(devices_and_store, monkeypatch):
+@pytest.mark.parametrize("backend", ["memcache", "mooncake"])
+def test_bulk_memcache_keeps_mtp_prefix_in_hbm(devices_and_store, monkeypatch, backend):
     """Replay a one-page prefix, then verify an external load and a boundary fork."""
-    monkeypatch.setitem(backend_map, "memcache", backend_map["cpu"])
+    monkeypatch.setitem(backend_map, backend, backend_map["cpu"])
     config = create_vllm_config(
         max_num_batched_tokens=256,
         speculative_method="mtp",
@@ -228,7 +229,7 @@ def test_bulk_memcache_keeps_mtp_prefix_in_hbm(devices_and_store, monkeypatch):
             kv_connector="AscendStoreConnector",
             kv_role="kv_both",
             kv_connector_module_path="vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector",
-            kv_connector_extra_config={"backend": "memcache"},
+            kv_connector_extra_config={"backend": backend},
         ),
     )
     config.kv_events_config = KVEventsConfig(enable_kv_cache_events=True)
