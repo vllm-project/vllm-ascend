@@ -27,7 +27,6 @@ def make_config():
             ),
         ),
         speculative_config=NS(method="mtp", num_speculative_tokens=4),
-        use_v2_model_runner=True,
         cache_config=NS(
             use_replayssm=True,
             mamba_cache_mode="none",
@@ -82,7 +81,6 @@ def test_target_geometry_and_recoverssm_record_layout_agree(tp):
     [
         ("speculative_config", "num_speculative_tokens", 0, "requires speculative decoding"),
         (None, "speculative_config", None, "requires speculative decoding"),
-        (None, "use_v2_model_runner", False, "Runner V2"),
         ("cache_config", "mamba_ssm_cache_dtype", "float16", "BF16 or FP32 SSM"),
         ("cache_config", "mamba_cache_dtype", "float32", "BF16 convolution"),
         ("model_config", "dtype", torch.float16, "BF16 activations"),
@@ -168,7 +166,8 @@ def test_pd_rejects_connectors_without_the_supported_state_transfer_contract(con
 @pytest.mark.parametrize("connector", ["MooncakeConnectorV2", "MooncakePullConnector"])
 @pytest.mark.parametrize("role", ["kv_producer", "kv_consumer"])
 @pytest.mark.parametrize("cache_mode,prefix_caching", [("none", True), ("align", False)])
-def test_pd_rejects_cache_mode_prefix_caching_mismatch(connector, role, cache_mode, prefix_caching):
+def test_pd_rejects_cache_mode_prefix_caching_mismatch(connector, role, cache_mode, prefix_caching, monkeypatch):
+    monkeypatch.setitem(helpers["validate_qwen_gdn_recoverssm"].__globals__, "vllm_version_is", lambda _: True)
     config = make_config()
     config.cache_config.mamba_cache_mode = cache_mode
     config.cache_config.enable_prefix_caching = prefix_caching
@@ -212,7 +211,8 @@ def test_align_with_prefix_caching_is_supported():
 
 
 @pytest.mark.parametrize("cache_mode,prefix_caching", [("none", True), ("align", False)])
-def test_non_pd_rejects_cache_mode_prefix_caching_mismatch(cache_mode, prefix_caching):
+def test_non_pd_rejects_cache_mode_prefix_caching_mismatch(cache_mode, prefix_caching, monkeypatch):
+    monkeypatch.setitem(helpers["validate_qwen_gdn_recoverssm"].__globals__, "vllm_version_is", lambda _: True)
     config = make_config()
     config.cache_config.mamba_cache_mode = cache_mode
     config.cache_config.enable_prefix_caching = prefix_caching

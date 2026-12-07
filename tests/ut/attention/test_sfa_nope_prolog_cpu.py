@@ -33,7 +33,7 @@ def state(monkeypatch):
     dynamic = type("AscendW8A8DynamicLinearMethod", (), {})
     mx = type("AscendW8A8MXFP8DynamicLinearMethod", (), {})
     profile = SimpleNamespace(supports=lambda capability: True)
-    types = SimpleNamespace(NATIVE="native", PROLOG_V3="prolog_v3", MLAPO="mlapo")
+    types = SimpleNamespace(NATIVE="native", PROLOG_V3="prolog_v3")
     op = Mock()
     monkeypatch.setattr(
         torch.ops._C_ascend,
@@ -51,7 +51,7 @@ def state(monkeypatch):
         "HardwareCapability": SimpleNamespace(SFA_NOPE_PROLOG_V3=object()),
         "AscendW8A8DynamicLinearMethod": dynamic,
         "AscendW8A8MXFP8DynamicLinearMethod": mx,
-        "AscendW8A8LinearMethod": type("AscendW8A8LinearMethod", (), {}),
+        "OProjRowParallelOp": type("OProjRowParallelOp", (), {}),
         "logger": Mock(),
         "get_current_hardware_profile": lambda: profile,
     }
@@ -67,6 +67,7 @@ def state(monkeypatch):
         local_num_heads=2,
         fused_qkv_a_proj=SimpleNamespace(quant_method=SimpleNamespace(quant_method=dynamic())),
         q_proj=SimpleNamespace(_chunk_size=0),
+        o_proj=Mock(custom_op=None),
         enable_sparse_sfa_c8=True,
         enable_sparse_sfa_turboquant=False,
         c8_cache_dtype=torch.int8,
@@ -78,7 +79,6 @@ def state(monkeypatch):
         q_a_layernorm=SimpleNamespace(weight=torch.ones(1536), variance_epsilon=1e-5),
         kv_a_layernorm=SimpleNamespace(weight=torch.ones(512), variance_epsilon=1e-6),
         is_kv_consumer=False,
-        enable_mlapo=False,
         sfa_qsfa_tile_size=128,
         sfa_qsfa_k_nope_clip_alpha=torch.ones(1),
         sfa_qsfa_kr_cache_dummy=torch.empty(0, dtype=torch.bfloat16),
@@ -89,13 +89,14 @@ def state(monkeypatch):
     )
     for name in (
         "_resolve_preprocess_type",
-        "_get_fused_type_unsupported_reasons",
+        "_get_prolog_v3_unsupported_reasons",
         "_get_nope_prolog_unsupported_reasons",
         "_sfa_preprocess_prolog_v3",
         "_fused_preprocess_type",
-        "_try_enable_type",
+        "_try_enable_prolog_v3",
         "forward",
         "_forward_impl",
+        "_forward_dummy",
     ):
         fn = _load("vllm_ascend/attention/sfa_v1.py", name, scope, "AscendSFAImpl")
         setattr(impl, name, fn.__get__(impl))
@@ -331,3 +332,4 @@ def test_nope_empty_eager_batch_does_not_call_prolog(state):
     assert result is output
     assert output.count_nonzero() == 0
     state.op.assert_not_called()
+    state.impl.o_proj.assert_not_called()

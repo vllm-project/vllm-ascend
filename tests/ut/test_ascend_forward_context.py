@@ -17,7 +17,6 @@ from vllm_ascend.quantization.quant_type import QuantType
 @pytest.fixture(autouse=True)
 def reset_mc2_tokens_capacity(monkeypatch):
     monkeypatch.setattr(afc, "_mc2_tokens_capacity", None)
-    monkeypatch.setattr(afc, "_USE_V2_EXTRA_KWARGS", False)
     monkeypatch.setattr(
         afc,
         "get_ascend_config",
@@ -111,7 +110,6 @@ def test_deepseek_v4_forward_passes_input_ids_to_layers(monkeypatch):
 
     from vllm_ascend.models.deepseek_v4 import model as deepseek_v4
 
-    monkeypatch.setattr(afc, "_USE_V2_EXTRA_KWARGS", True)
     monkeypatch.setattr(
         deepseek_v4,
         "get_pp_group",
@@ -557,6 +555,24 @@ def test_select_moe_comm_method_a5(monkeypatch, num_tokens, world_size, top_k_ex
     assert afc.select_moe_comm_method(num_tokens, vllm_config) == expected
 
 
+@pytest.mark.parametrize("draft", [False, True], ids=["target", "bf16_draft"])
+@pytest.mark.parametrize(("tokens", "expected"), [(512, MoECommType.MC2), (513, MoECommType.ALLGATHER)])
+def test_a5_kimi_k3_top_k_at_mc2_boundary(monkeypatch, draft, tokens, expected):
+    _patch_select_moe_comm_method_deps(
+        monkeypatch, device_type=AscendDeviceType.A5, capacity=1024, ep_world_size=4, enable_fused_mc2=int(draft)
+    )
+    monkeypatch.setattr(afc, "is_mega_moe_supported", lambda: True)
+    config = _make_vllm_config(world_size=4)
+    kimi_text_config = SimpleNamespace(num_experts_per_token=4)
+    if draft:
+        config.speculative_config = SimpleNamespace(draft_model_config=SimpleNamespace(hf_text_config=kimi_text_config))
+        monkeypatch.setattr(afc, "is_drafter_moe_model", lambda _: True)
+    else:
+        config.model_config.hf_text_config = kimi_text_config
+
+    assert afc.select_moe_comm_method(tokens, config, is_draft_model=draft) is expected
+
+
 @pytest.mark.parametrize("num_tokens", [128, 4096])
 def test_select_moe_comm_method_a5_uses_megamoe_when_enabled(monkeypatch, num_tokens):
     _patch_select_moe_comm_method_deps(
@@ -589,6 +605,83 @@ def test_select_moe_comm_method_a5_preserves_draft_quant_guard(monkeypatch, num_
         afc.select_moe_comm_method(num_tokens, vllm_config, is_draft_model=True, draft_moe_quant_type=draft_quant)
         == expected
     )
+
+
+@pytest.mark.parametrize(
+    ("draft_quant", "has_speculative_config", "expected"),
+    [
+        (QuantType.W8A8MXFP, False, MoECommType.FUSED_MC2),
+        (QuantType.NONE, False, MoECommType.ALLTOALL),
+        (QuantType.W8A8MXFP, True, MoECommType.ALLTOALL),
+    ],
+)
+def test_select_moe_comm_method_a5_standalone_draft_quantization(
+    monkeypatch, draft_quant, has_speculative_config, expected
+):
+    _patch_select_moe_comm_method_deps(monkeypatch, device_type=AscendDeviceType.A5, capacity=128, enable_fused_mc2=1)
+    monkeypatch.setattr(afc, "is_mega_moe_supported", lambda: True)
+    vllm_config = _make_vllm_config(world_size=8, top_k_experts=4)
+    vllm_config.model_config.draft_moe_quant_type = draft_quant
+    vllm_config.speculative_config = SimpleNamespace(draft_model_config=None) if has_speculative_config else None
+
+    assert afc.select_draft_moe_comm_routes(129, vllm_config) == (expected, {})
+
+
+@pytest.mark.parametrize(
+    ("num_tokens", "expected"),
+    [(2048, MoECommType.MC2), (2049, MoECommType.ALLGATHER), (4096, MoECommType.ALLGATHER)],
+)
+def test_select_moe_comm_method_a5_unquantized_draft_four_cards_topk_ten(monkeypatch, num_tokens, expected):
+    _patch_select_moe_comm_method_deps(
+        monkeypatch,
+        device_type=AscendDeviceType.A5,
+        capacity=4096,
+        enable_fused_mc2=1,
+    )
+    monkeypatch.setattr(afc, "is_mega_moe_supported", lambda: True)
+    vllm_config = _make_vllm_config(world_size=4, tensor_parallel_size=4, top_k_experts=10)
+
+    assert afc.get_mc2_tokens_capacity() == 4096
+    assert afc.get_standard_mc2_capacity(4) == 2048
+    assert (
+        afc.select_moe_comm_method(num_tokens, vllm_config, is_draft_model=True, draft_moe_quant_type=QuantType.NONE)
+        == expected
+    )
+
+
+@pytest.mark.parametrize("target_is_moe", [True, False])
+def test_a5_draft_megamoe_uses_its_own_model_identity(monkeypatch, target_is_moe):
+    from vllm_ascend import utils
+
+    def model_config(is_moe):
+        fields = {"num_experts": 8} if is_moe else {}
+        return SimpleNamespace(hf_text_config=SimpleNamespace(to_dict=lambda: fields))
+
+    target = _make_vllm_config()
+    target.model_config = model_config(target_is_moe)
+    draft = _make_vllm_config()
+    draft.model_config = model_config(not target_is_moe)
+    draft.speculative_config = SimpleNamespace(method="mtp", draft_model_config=draft.model_config)
+    monkeypatch.setattr(utils, "_IS_MOE_MODEL", None)
+    monkeypatch.setattr(utils, "_IS_DRAFTER_MOE_MODEL", None)
+    monkeypatch.setattr(afc, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
+    monkeypatch.setattr(afc, "get_ascend_config", lambda: SimpleNamespace(enable_fused_mc2=1))
+    monkeypatch.setattr(afc, "is_mega_moe_supported", lambda: True)
+    monkeypatch.setattr(afc, "get_ep_group", lambda: SimpleNamespace(world_size=8))
+
+    assert afc.use_cann_megamoe(target) is target_is_moe
+    with afc.mrv2_draft_routing_context(draft):
+        assert afc.use_cann_megamoe(target) is not target_is_moe
+    assert afc.use_cann_megamoe(target) is target_is_moe
+
+
+@pytest.mark.parametrize(("device_type", "expected"), [(AscendDeviceType.A3, False), (AscendDeviceType.A5, True)])
+def test_mxfp_megamoe_weight_requirement_is_scoped_to_mrv2_draft(monkeypatch, device_type, expected):
+    monkeypatch.setattr(afc, "get_current_hardware_profile", lambda: get_hardware_profile(device_type))
+
+    assert not afc.draft_megamoe_requires_mxfp()
+    with afc.mrv2_draft_routing_context(_make_vllm_config()):
+        assert afc.draft_megamoe_requires_mxfp() is expected
 
 
 def test_select_moe_comm_method_310p_uses_allgather(monkeypatch):
@@ -628,7 +721,6 @@ def test_set_ascend_forward_context_pins_current_vllm_config(monkeypatch, model_
     monkeypatch.setattr(afc, "has_layer_idx", lambda _model: False)
     monkeypatch.setattr(afc, "select_moe_comm_method", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(afc, "get_mc2_mask", lambda: None)
-    monkeypatch.setattr(afc, "use_v2_model_runner", lambda _cfg: True)
 
     legacy_method = object()
     target_method = object()
@@ -645,32 +737,11 @@ def test_set_ascend_forward_context_pins_current_vllm_config(monkeypatch, model_
             assert seen["inside"] is True
             assert seen["config"] is vllm_config
             assert forward_context.moe_comm_method is (expected if model_owned else legacy_method)
-            assert afc._USE_V2_EXTRA_KWARGS is True
 
     assert seen["inside"] is False
 
 
-def test_sync_v2_extra_kwargs_caches_actual_bool(monkeypatch):
-    monkeypatch.setattr(afc, "use_v2_model_runner", lambda _cfg: True)
-    afc.sync_v2_extra_kwargs(SimpleNamespace())
-    assert afc._USE_V2_EXTRA_KWARGS is True
-
-    monkeypatch.setattr(afc, "use_v2_model_runner", lambda _cfg: False)
-    afc.sync_v2_extra_kwargs(SimpleNamespace())
-    assert afc._USE_V2_EXTRA_KWARGS is False
-
-    monkeypatch.setattr(afc, "use_v2_model_runner", lambda _cfg: MagicMock())
-    afc.sync_v2_extra_kwargs(SimpleNamespace())
-    assert afc._USE_V2_EXTRA_KWARGS is False
-
-
-def test_extra_ctx_getattr_does_not_call_use_v2_model_runner(monkeypatch):
-    monkeypatch.setattr(afc, "_USE_V2_EXTRA_KWARGS", True)
-
-    def _boom(_cfg=None):
-        raise AssertionError("compiled extra-ctx must not call use_v2_model_runner")
-
-    monkeypatch.setattr(afc, "use_v2_model_runner", _boom)
+def test_extra_ctx_getattr_does_not_lookup_runner_state(monkeypatch):
     forward_context = SimpleNamespace(additional_kwargs={}, capturing=True)
     monkeypatch.setattr(afc, "get_forward_context", lambda: forward_context)
 
@@ -680,9 +751,8 @@ def test_extra_ctx_getattr_does_not_call_use_v2_model_runner(monkeypatch):
 
 
 def test_extra_ctx_default_v2_hides_gpu_capturing_flag(monkeypatch):
-    # GPU V2 ForwardContext has no vllm_config. Isolation follows the
-    # eager-cached _USE_V2_EXTRA_KWARGS flag, not ctx.vllm_config.
-    monkeypatch.setattr(afc, "_USE_V2_EXTRA_KWARGS", True)
+    # GPU V2 ForwardContext has no vllm_config; Ascend extras live in
+    # additional_kwargs and must not read the GPU capturing attribute.
     forward_context = SimpleNamespace(
         additional_kwargs={},
         capturing=True,
@@ -696,55 +766,7 @@ def test_extra_ctx_default_v2_hides_gpu_capturing_flag(monkeypatch):
     assert forward_context.additional_kwargs["capturing"] is False
 
 
-def test_extra_ctx_v1_stores_capturing_on_context(monkeypatch):
-    monkeypatch.setattr(afc, "_USE_V2_EXTRA_KWARGS", False)
-    forward_context = SimpleNamespace(
-        additional_kwargs={},
-        capturing=False,
-    )
-    monkeypatch.setattr(afc, "get_forward_context", lambda: forward_context)
-
-    afc._EXTRA_CTX.capturing = True
-    assert afc._EXTRA_CTX.capturing is True
-    assert forward_context.capturing is True
-    assert "capturing" not in forward_context.additional_kwargs
-
-
-def test_extra_ctx_v1_override_uses_context_capturing_flag(monkeypatch):
-    monkeypatch.setattr(afc, "_USE_V2_EXTRA_KWARGS", False)
-    forward_context = SimpleNamespace(
-        additional_kwargs={},
-        capturing=False,
-    )
-    monkeypatch.setattr(afc, "get_forward_context", lambda: forward_context)
-
-    afc._EXTRA_CTX.capturing = True
-    assert forward_context.capturing is True
-    assert "capturing" not in forward_context.additional_kwargs
-
-
-def test_extra_ctx_magicmock_forward_context_stays_on_v1_attrs(monkeypatch):
-    monkeypatch.setattr(afc, "_USE_V2_EXTRA_KWARGS", False)
-    forward_context = MagicMock(capturing=False)
-    monkeypatch.setattr(afc, "get_forward_context", lambda: forward_context)
-
-    assert afc._EXTRA_CTX.capturing is False
-    afc._EXTRA_CTX.capturing = True
-    assert forward_context.capturing is True
-
-
-def test_extra_ctx_unset_vllm_config_stays_on_v1_attrs(monkeypatch):
-    monkeypatch.setattr(afc, "_USE_V2_EXTRA_KWARGS", False)
-    forward_context = MagicMock(capturing=False)
-    monkeypatch.setattr(afc, "get_forward_context", lambda: forward_context)
-
-    assert afc._EXTRA_CTX.capturing is False
-    afc._EXTRA_CTX.capturing = True
-    assert forward_context.capturing is True
-
-
-def test_extra_ctx_env_true_uses_additional_kwargs(monkeypatch):
-    monkeypatch.setattr(afc, "_USE_V2_EXTRA_KWARGS", True)
+def test_extra_ctx_uses_additional_kwargs(monkeypatch):
     forward_context = SimpleNamespace(
         additional_kwargs={},
         capturing=True,
@@ -759,19 +781,20 @@ def test_extra_ctx_env_true_uses_additional_kwargs(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "tp,pcp,tokens,requests,query,method,expected",
+    "tp,pcp,dcp,tokens,requests,query,method,expected",
     [
-        (1, 8, 16384, 500, 2, "mtp", 3923),
-        (8, 1, 16384, 500, 2, "mtp", 16384),
-        (3, 8, 513, 16, 1, "mtp", 111),
-        (1, 16, 16384, 512, 4, "mtp", 3968),
-        (1, 8, 16384, 64, 4, "dspark", 2400),
-        (1, 8, 16384, 64, 4, "dflash", 2400),
+        (1, 8, 1, 16384, 500, 2, "mtp", 3923),
+        (8, 1, 1, 16384, 500, 2, "mtp", 16384),
+        (3, 8, 1, 513, 16, 1, "mtp", 111),
+        (1, 16, 1, 16384, 512, 4, "mtp", 3968),
+        (1, 8, 1, 16384, 64, 4, "dspark", 2400),
+        (1, 8, 1, 16384, 64, 4, "dflash", 2400),
+        (1, 8, 8, 16384, 64, 4, "dspark", 3464),
     ],
 )
 @pytest.mark.parametrize("prefill_mc2", [True, False])
 def test_prefill_mc2_capacity_reuses_profile_budget(
-    monkeypatch, tp, pcp, tokens, requests, query, method, expected, prefill_mc2
+    monkeypatch, tp, pcp, dcp, tokens, requests, query, method, expected, prefill_mc2
 ):
     monkeypatch.setattr(
         afc, "get_ascend_config", lambda: SimpleNamespace(enable_prefill_mc2=prefill_mc2, enable_fused_mc2=1)
@@ -779,6 +802,7 @@ def test_prefill_mc2_capacity_reuses_profile_budget(
     monkeypatch.setattr(afc, "use_cann_megamoe", lambda _: True)
     config = _make_vllm_config(tensor_parallel_size=tp, max_num_batched_tokens=tokens)
     config.parallel_config.prefill_context_parallel_size = pcp
+    config.parallel_config.decode_context_parallel_size = dcp
     config.speculative_config = SimpleNamespace(method=method, num_speculative_tokens=query - 1)
     afc.set_mc2_tokens_capacity(config, requests, query)
     assert afc.get_mc2_tokens_capacity() == expected
@@ -804,13 +828,21 @@ def test_decode_mc2_capacity_keeps_local_graph_and_request_budget(monkeypatch, p
         max_cudagraph_capture_size=257 if graph else 0,
     )
     config.parallel_config.prefill_context_parallel_size = pcp
+    config.speculative_config = SimpleNamespace(num_speculative_tokens=2)
     afc.set_mc2_tokens_capacity(config, 200, 3)
-    assert afc.get_mc2_tokens_capacity() == (264 if graph else 600)
+    if mega_moe:
+        # MegaMoe has no per-forward fallback, so its symmetric buffer must
+        # cover the scheduler-sized profile batch even on decode-only nodes.
+        # PCP>1 keeps the replicated-draft bound from get_pcp_profile_num_tokens.
+        expected = 16384 if pcp == 1 else 2976
+    else:
+        expected = 264 if graph else 600
+    assert afc.get_mc2_tokens_capacity() == expected
 
 
 @pytest.mark.parametrize("device_type", [AscendDeviceType.A3, AscendDeviceType.A5])
-@pytest.mark.parametrize("shared_fusion,expected", [(False, 432), (True, 512)])
-def test_shared_expert_megamoe_capacity_covers_decode_profiling(monkeypatch, device_type, shared_fusion, expected):
+@pytest.mark.parametrize("shared_fusion", [False, True])
+def test_shared_expert_megamoe_capacity_covers_decode_profiling(monkeypatch, device_type, shared_fusion):
     monkeypatch.setattr(
         afc,
         "get_ascend_config",
@@ -833,7 +865,10 @@ def test_shared_expert_megamoe_capacity_covers_decode_profiling(monkeypatch, dev
         kv_role="kv_consumer",
     )
     afc.set_mc2_tokens_capacity(config, 432, 1)
-    assert afc.get_mc2_tokens_capacity() == expected
+    # MegaMoe always sizes the symmetric buffer from the scheduler budget so
+    # it covers the scheduler-sized profile batch, with or without shared
+    # expert fusion.
+    assert afc.get_mc2_tokens_capacity() == 512
 
 
 @pytest.mark.parametrize("fused,mega_moe,expected", [(0, False, 1024), (1, False, 1024), (1, True, 32768)])

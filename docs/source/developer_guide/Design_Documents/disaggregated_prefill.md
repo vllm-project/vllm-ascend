@@ -91,7 +91,7 @@ stripes for sequence-sharded caches. Replicated draft caches use the usual
 replica selection.
 
 The proxy sends the request to D first. After allocating blocks, D's scheduler
-submits an immutable destination snapshot to a 32-worker HTTP thread pool,
+submits an immutable destination snapshot to a background HTTP event loop,
 which posts to the proxy's `/v1/metaserver`. The scheduler continues scheduling
 without waiting for HTTP. The proxy forwards the destination parameters to P;
 no Mooncake bootstrap server or worker Ready handshake is used.
@@ -102,9 +102,19 @@ P queries D's scheduler metadata service for cache layouts. Its transfer
 pool writes each layer and sends completion to D workers. D waits for all P
 ranks, including ranks with no data to send, before reporting receive completion.
 Completions that arrive before D's worker allocation metadata are buffered.
-P waits for this step's metadata queries, WRITEs and terminal DONE callbacks
-before returning worker results. Normal prefill completion releases KV without
-delay-free; asynchronous scheduling remains enabled. This path currently assumes
+Push uses 64 transfer threads per P worker by default. Set
+`kv_connector_extra_config.transfer_max_workers` to override this limit; setting
+it to `32` restores the previous limit. Pull retains its default of 32 threads.
+Requests targeting the same D worker and sharing the same pending WRITE
+dependencies send one batched DONE and receive one ACK. No timer waits to fill
+a batch, and each request retains its own success or failure status. Deploy
+P and D with versions that both support batched completion messages; a new D
+also accepts the original single-request DONE format.
+P waits for this step's metadata queries and WRITEs before returning worker
+results. DONE/ACK continues in the background, and request bookkeeping is retired
+after every destination's notification finishes. Normal prefill completion
+releases KV without delay-free; asynchronous scheduling remains enabled. This
+path currently assumes
 successful transfer; request-level transfer failure reporting is TODO. Early
 cancellation still retains the existing delayed-release protection.
 
@@ -189,6 +199,22 @@ for staging.
 
 For startup scripts and a proxy example, see
 [D2RH Deployment on Atlas 850E SuperPoD (Air-Cooled) (UBoE)](../../tutorials/features/pd_disaggregation_mooncake_multi_node.md#d2rh-deployment-on-atlas-850e-superpod-air-cooled-uboe).
+
+#### DSA Host KV offload with MooncakeConnectorV2
+
+Mooncake V2 Pull can transfer sparse-attention KV from Prefill into the Decode
+node's existing `SparseKVOffloadManager` Host pool. Main KV lands through a
+bounded HBM staging window; indexer and hot/tail KV use direct HBM reads.
+Receive completion drains all pending Host copies before Decode uses the KV.
+
+- Use ModelRunner V2 and a direct `MooncakeConnectorV2` on both nodes.
+- Enable `sparse_kv_offload_config` only on Decode and keep `use_fused_overlap=false`.
+- Use Atlas A3; **950 DT&950PR products are not supported**.
+- Route the same original prompt to both nodes and discard Prefill's first output token.
+
+See [Mooncake V2 with SFA KV Offload](../../user_guide/feature_guide/mooncake_sfa_v2.md)
+for Prefill/Decode configuration, parameter defaults, staging options and constraints.
+The existing `SfaRemoteD2HConnector` retains its separate MemFabric transfer protocol.
 
 ### 3. Interface Design
 
