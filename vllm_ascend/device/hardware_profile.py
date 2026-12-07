@@ -452,6 +452,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             | {
                 HardwareCapability.FLASH_ATTN_NPU_3,
                 HardwareCapability.LIGHTNING_INDEXER_V2_PAGED_KEY_OFFSETS,
+                HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION,
                 HardwareCapability.MM_REDUCE_SCATTER_BF16,
                 HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
                 HardwareCapability.RMS_NORM_CAST,
