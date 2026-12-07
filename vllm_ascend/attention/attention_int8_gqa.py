@@ -23,6 +23,7 @@ per-head static V descale). One QFA call per step covers decode and
 prefill alike.
 """
 
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import torch
@@ -34,7 +35,9 @@ from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackendImpl,
     AscendMetadata,
 )
+from vllm_ascend.attention.utils import notify_kv_cache_written
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.worker.utils import make_page_strided_cache_view
 
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import FullAttentionSpec
@@ -77,8 +80,6 @@ def qfa_int8_cache_spec(spec: "FullAttentionSpec") -> "FullAttentionSpec":
     raise ``state_content_bytes`` so the packet's extra FP32 section is
     accounted for in page_size_bytes.
     """
-    from dataclasses import replace
-
     packet_bytes = qfa_int8_page_size_bytes(spec.num_kv_heads, spec.block_size, spec.head_size)
     content_bytes = packet_bytes // (spec.block_size * spec.num_kv_heads)
     return replace(spec, dtype=torch.int8, state_content_bytes=content_bytes)
@@ -120,8 +121,6 @@ def qfa_int8_paged_cache_views(
     base_offset = raw_tensor.storage_offset()
     if base_offset % 4:
         raise ValueError("QFA INT8 raw cache base offset must be 4-byte aligned for the FP32 descale view.")
-
-    from vllm_ascend.worker.utils import make_page_strided_cache_view
 
     nz_shape = (
         num_kernel_blocks,
@@ -370,8 +369,6 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         scatter_kv_payload(k_int8, k_nz, (pages, pos))
         scatter_kv_payload(v_int8, v_nz, (pages, pos))
         scatter_k_descale(k_descale_tok, k_descale, (pages, pos))
-
-        from vllm_ascend.attention.attention_v1 import notify_kv_cache_written
 
         notify_kv_cache_written()
         return query, key, value, output
