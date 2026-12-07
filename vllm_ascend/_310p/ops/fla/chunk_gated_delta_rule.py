@@ -356,7 +356,12 @@ def _wy_build_A_and_R(
 
 
 def _wy_doubling_apply(a_mat: torch.Tensor, rhs: torch.Tensor) -> torch.Tensor:
-    """Nilpotent doubling: (I−A)⁻¹ R without forming T. log2(64)=6 rounds."""
+    """CPU test reference for (I - A)^-1 R.
+
+    For a 64-token chunk, strictly lower triangular A satisfies A^64 = 0.
+    Each round doubles the number of terms, so log2(64) = 6 rounds
+    cover all powers from I to A^63.
+    """
     p = a_mat.clone()
     r = rhs.clone()
     for i in range(6):
