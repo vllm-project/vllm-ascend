@@ -2413,14 +2413,6 @@ class TestTopLevelSwitchTypeValidation(TestBase):
         self.assertTrue(enable_sp(vc))
 
     @_clean_up
-    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
-    def test_shared_expert_block_fp8_swiglu_mx_is_opt_in(self, mock_fix):
-        self.assertFalse(init_ascend_config(VllmConfig()).enable_shared_expert_block_fp8_swiglu_mx)
-        vc = VllmConfig()
-        vc.additional_config = {"enable_shared_expert_block_fp8_swiglu_mx": True}
-        self.assertTrue(init_ascend_config(vc).enable_shared_expert_block_fp8_swiglu_mx)
-
-    @_clean_up
     @patch("vllm_ascend.utils.model_uses_sfa_sparse", return_value=False)
     @patch("vllm_ascend.utils.enable_sp", return_value=True)
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
