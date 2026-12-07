@@ -210,6 +210,8 @@ class HardwareCapability(Enum):
     UNRESTRICTED_MLAPO = auto()
     # The device OPP provides the A8W4 GroupedMatmulSituQuantMsd operator.
     GMM1_SITU_QUANT_MSD = auto()
+    # Run the TileLang BF16 WholeKDA verifier with paged ReplaySSM state.
+    TILELANG_WHOLE_KDA = auto()
 
 
 class WeightFormat(Enum):
@@ -541,6 +543,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.FLA_GDN_PREFILL,
                     HardwareCapability.FLA_GDN_RECURRENT_FUSION,
                     HardwareCapability.FLA_GDN_PREFILL_CHUNK32,
+                    HardwareCapability.TILELANG_WHOLE_KDA,
                     HardwareCapability.FP8_ATTENTION,
                     HardwareCapability.INDEXER_QUANT_CACHE,
                     HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,

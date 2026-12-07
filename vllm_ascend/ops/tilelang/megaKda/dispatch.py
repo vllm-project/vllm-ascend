@@ -13,6 +13,7 @@ from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
 )
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.tilelang import HAS_TILELANG
 
 _PACKED_INPUTS_KEY = "glm53_flash_whole_kda_inputs"
@@ -23,6 +24,7 @@ _MAX_VERIFY_TOKENS = 8
 def supports_whole_kda(layer, config: VllmConfig) -> bool:
     return (
         HAS_TILELANG
+        and get_current_hardware_profile().supports(HardwareCapability.TILELANG_WHOLE_KDA)
         and layer.use_recoverssm
         and layer.tp_size == layer.pcp_size == 1
         and layer.projection_tp is None

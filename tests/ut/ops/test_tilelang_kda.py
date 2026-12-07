@@ -41,21 +41,16 @@ def kda():
 
 
 @pytest.mark.parametrize(
-    ("device_type", "soc_version", "expected"),
-    [
-        ("npu", "Ascend950DT_9581", True),
-        ("npu", "Ascend950DT_9582", True),
-        ("npu", "Ascend950PR_9579", True),
-        ("npu", "Ascend910B4", False),
-        ("npu", "Ascend910_9382", False),
-        ("cpu", "Ascend950DT_9582", False),
-    ],
+    ("device_type", "supported", "expected"),
+    [("npu", True, True), ("npu", False, False), ("cpu", True, False)],
 )
-def test_whole_kda_supports_a5_npu(kda, device_type, soc_version, expected):
-    device_config = kda.device_config
-    family = device_config.device_type_from_soc_version(soc_version)
-    with patch.object(device_config, "get_ascend_device_type", return_value=family):
+def test_whole_kda_tuned_device_requires_npu_capability(kda, device_type, supported, expected):
+    profile = Mock()
+    profile.supports.return_value = supported
+    with patch.object(kda, "get_current_hardware_profile", return_value=profile):
         assert kda.WholeKDA.supports_tuned_device(SimpleNamespace(type=device_type)) is expected
+    if device_type == "npu":
+        profile.supports.assert_called_once_with(kda.HardwareCapability.TILELANG_WHOLE_KDA)
 
 
 @pytest.fixture

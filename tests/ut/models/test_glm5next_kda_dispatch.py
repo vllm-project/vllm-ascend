@@ -9,8 +9,39 @@ import pytest
 import torch
 
 import vllm_ascend.models.glm5next.kda as model_kda
+from vllm_ascend.device.hardware import device_type_from_soc_version
+from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.ops.tilelang.megaKda import dispatch as whole_kda
 from vllm_ascend.utils import vllm_version_is
+
+
+@pytest.mark.parametrize(
+    ("soc_version", "has_tilelang", "expected"),
+    [
+        ("Ascend950DT_9581", True, True),
+        ("Ascend950DT_9582", True, True),
+        ("Ascend950PR_9579", True, True),
+        ("Ascend950DT_9582", False, False),
+        ("Ascend910B4", True, False),
+        ("Ascend910_9382", True, False),
+        ("Ascend310P3", True, False),
+    ],
+)
+def test_whole_kda_hardware_eligibility(monkeypatch, soc_version, has_tilelang, expected):
+    profile = get_hardware_profile(device_type_from_soc_version(soc_version))
+    monkeypatch.setattr(whole_kda, "get_current_hardware_profile", lambda: profile)
+    monkeypatch.setattr(whole_kda, "HAS_TILELANG", has_tilelang)
+    layer = SimpleNamespace(
+        use_recoverssm=True,
+        tp_size=1,
+        pcp_size=1,
+        projection_tp=None,
+        hidden_size=4096,
+        num_heads=64,
+        head_dim=128,
+        conv_size=4,
+    )
+    assert whole_kda.supports_whole_kda(layer, SimpleNamespace(lora_config=None)) is expected
 
 
 @pytest.mark.parametrize(

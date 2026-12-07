@@ -4,7 +4,7 @@
 from functools import lru_cache
 from types import SimpleNamespace
 
-from vllm_ascend.device import device_config
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
 from .kda_gate import GATE_TILE_ROWS, gate_projection_program
 from .kda_projection import projection_program
@@ -179,7 +179,7 @@ class WholeKDA:
 
     @staticmethod
     def supports_tuned_device(device):
-        return device.type == "npu" and device_config.is_950()
+        return device.type == "npu" and get_current_hardware_profile().supports(HardwareCapability.TILELANG_WHOLE_KDA)
 
     @staticmethod
     def allocate(x):
