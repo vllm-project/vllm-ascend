@@ -138,17 +138,6 @@ def _config_value(config: Any, name: str, default: Any = None) -> Any:
     return getattr(config, name, default)
 
 
-def _qli_candidate_parameters(text_config, compress_ratio: int) -> tuple[int, int]:
-    candidate_source = int(_config_value(text_config, "candidate_source_layer_id", -1))
-    ratios = _config_value(text_config, "compress_ratios")
-    if ratios is not None and 0 <= candidate_source < len(ratios) and int(ratios[candidate_source]) == compress_ratio:
-        return (
-            int(_config_value(text_config, "candidate_topk_blocks")),
-            int(_config_value(text_config, "candidate_block_size")),
-        )
-    return -1, -1
-
-
 def build_replay_swa_visible_lens(
     window_size: int,
     query_start_loc: torch.Tensor,
@@ -944,18 +933,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         self._cache_seq_lens = torch.zeros(max_reqs, dtype=torch.int32, device=device)
         self._cmp_residual = torch.zeros(max_reqs, dtype=torch.int32, device=device)
         self._smla_metadata = torch.zeros(query_metadata_size, dtype=torch.int32, device=device)
-        qli_metadata_size = query_metadata_size
-        if (
-            build_query_metadata
-            and self._supports_device_ops
-            and self._device_backend is not None
-            and self._cache_kind == "index_k"
-        ):
-            compress_ratio = get_kv_cache_compression_ratio(kv_cache_spec)
-            candidate_blocks, _ = _qli_candidate_parameters(text_config, compress_ratio)
-            if candidate_blocks == -1:
-                qli_metadata_size = self._device_backend.get_ordinary_qli_metadata_size(device)
-        self._qli_metadata = torch.zeros(qli_metadata_size, dtype=torch.int32, device=device)
+        self._qli_metadata = torch.zeros(query_metadata_size, dtype=torch.int32, device=device)
         if self._supports_device_ops and self._uses_a5_packed_cache and self._cache_kind == "swa":
             self._a5_causal_swa_indices = torch.empty((max_tokens, 1, window_size), dtype=torch.int32, device=device)
             self._a5_causal_swa_lengths = torch.empty((max_tokens, 1), dtype=torch.int32, device=device)
@@ -1790,7 +1768,17 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
             residual = req.cmp_residual
 
             if self._uses_a5_packed_cache:
-                candidate_blocks, candidate_block_size = _qli_candidate_parameters(text_config, req.compress_ratio)
+                candidate_source = int(_config_value(text_config, "candidate_source_layer_id", -1))
+                ratios = _config_value(text_config, "compress_ratios")
+                emits_candidates = (
+                    ratios is not None
+                    and 0 <= candidate_source < len(ratios)
+                    and int(ratios[candidate_source]) == req.compress_ratio
+                )
+                candidate_blocks = int(_config_value(text_config, "candidate_topk_blocks")) if emits_candidates else -1
+                candidate_block_size = (
+                    int(_config_value(text_config, "candidate_block_size")) if emits_candidates else -1
+                )
                 # Deferred tasks run after the build context restores the builder's mode.
                 metadata_in_graph = self._device_metadata_in_graph
 
