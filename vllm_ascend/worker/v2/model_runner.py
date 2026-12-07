@@ -22,6 +22,7 @@ import logging
 from collections.abc import Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from copy import deepcopy
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -107,7 +108,6 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 )
 from vllm_ascend.hisparse.host_mirror import HostMirrorConnector, overlap_target_host_mirror
 from vllm_ascend.hisparse.pcp import adapt_pcp_hisparse_connector
-from vllm_ascend.kv_trace.kv_trace_runner import install_trace
 from vllm_ascend.model_executor.offloader import create_offloader
 from vllm_ascend.models.deepseek_v41.cache_config import uses_a5_packed_cache
 from vllm_ascend.models.host_offload import track_host_offload_owners
@@ -121,6 +121,7 @@ from vllm_ascend.platform import QWEN_FA3_TARGETS
 from vllm_ascend.utils import (
     create_hccl_pg_options,
     enable_sfa_dcp_sharded_indexer,
+    get_mamba_cache_mode,
     get_pcp_profile_num_tokens,
     is_c8_mxfp_kv_quant,
     is_deepseek_v41,
@@ -130,15 +131,20 @@ from vllm_ascend.utils import (
     requires_lmhead_dp_sync,
     set_potential_max_tokens,
     should_skip_allreduce_across_dp_group,
+    vllm_version_is,
 )
 from vllm_ascend.worker.device_metadata import TargetDeviceMetadata
 from vllm_ascend.worker.utils import disable_compilation
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.attn_utils import (
+    _get_layer_kv_cache_specs,
     build_attn_state,
     initialize_kernel_block_table_buffers,
     skip_ring_state_update,
 )
+
+if not vllm_version_is("0.34.0"):
+    from vllm_ascend.worker.v2.attn_utils import get_kv_cache_layer_configs
 from vllm_ascend.worker.v2.eplb import AscendEPLBController
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 from vllm_ascend.worker.v2.kv_connector import MambaCopyKVConnector, needs_mamba_state_copy_after_load
@@ -150,6 +156,7 @@ from vllm_ascend.worker.v2.states import AscendRequestState
 from vllm_ascend.worker.v2.utils import (
     AscendV2KVBlockZeroer,
     C8KVBlockZeroer,
+    C8VScaleCacheEntry,
     communicator_switch,
     prepare_v41_dummy_ring_state,
     prepare_v41_source_rope,
@@ -195,6 +202,7 @@ class NPUModelRunner(GPUModelRunner):
                 )
         self.sparse_kv_offload_manager = None
         self.kvpp = KVPPRuntime()
+        self._c8_mxfp_v_scale_caches: list[C8VScaleCacheEntry] = []
         # Adaptive verification uses this flag to apply FIA-specific query
         # boundary and sequence length padding during FULL graph execution.
         self.use_fia = False
@@ -358,7 +366,6 @@ class NPUModelRunner(GPUModelRunner):
 
                 self.debugger = AclGraphDumper(dump_cfg)
         self.runtime_guard = RuntimeGuardProcessor.bind(self)
-        self._kv_trace = install_trace(self)
 
     @property
     def pcp_manager_cls(self) -> type[AscendPCPManager]:
@@ -397,6 +404,19 @@ class NPUModelRunner(GPUModelRunner):
             # device and must not outlive this call. Joining here is also before
             # memory profiling.
             join_nz_warm_thread()
+
+        if self.is_pooling_model and not vllm_version_is("0.34.0"):
+            from vllm.model_executor.models.transformers.pooling import (
+                ClassifierWithReshape,
+                SequenceClassificationMixin,
+            )
+
+            if isinstance(self.model, SequenceClassificationMixin):
+                classifier = self.model.classifier
+                if isinstance(classifier, torch.nn.Linear) and not isinstance(classifier, ClassifierWithReshape):
+                    # vLLM #69196 bypasses the reshape for linear heads. Keep
+                    # Ascend's verified GEMM input rank and the new 2D logits.
+                    classifier.__class__ = type("ClassifierWithReshape", (ClassifierWithReshape, type(classifier)), {})
 
         expert_offload.initialize(self)
 
@@ -447,7 +467,28 @@ class NPUModelRunner(GPUModelRunner):
         self._finalize_dump_data()
         return output
 
+    if not vllm_version_is("0.34.0"):
+
+        def get_kv_cache_layer_configs(self):
+            configs = get_kv_cache_layer_configs(self.vllm_config)
+            draft_names = getattr(self.speculator, "draft_attn_layer_names", None)
+            if draft_names and getattr(self.speculator, "dcp_size", None) == 1 and self.dcp_size > 1:
+                for name in configs.keys() & draft_names:
+                    config = configs[name]
+                    configs[name] = replace(config, spec=replace(config.spec, dcp_sharded=False))
+            specs = apply_dspark_resident_kv_specs(
+                {name: config.spec for name, config in configs.items()},
+                self.vllm_config,
+                self.speculator,
+                sparse_offload_enabled=self.ascend_config.sparse_kv_offload_config.enabled,
+                is_last_pp_rank=self.is_last_pp_rank,
+                shared_kv_cache_layers=getattr(self, "shared_kv_cache_layers", None),
+            )
+            return {name: replace(configs[name], spec=spec) for name, spec in specs.items()}
+
     def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
+        if not vllm_version_is("0.34.0"):
+            return {name: config.spec for name, config in self.get_kv_cache_layer_configs().items()}
         kv_cache_spec = super().get_kv_cache_spec()
 
         return apply_dspark_resident_kv_specs(
@@ -584,7 +625,7 @@ class NPUModelRunner(GPUModelRunner):
             self.model_state._offload_draft_attn_groups = (
                 [] if resident_draft_names else getattr(self.speculator, "attn_groups", [])
             )
-        if any(is_circular_kv_cache_spec(group.kv_cache_spec) for group in self.kv_cache_config.kv_cache_groups):
+        if any(is_circular_kv_cache_spec(spec) for spec in _get_layer_kv_cache_specs(self.kv_cache_config).values()):
             from vllm_ascend.models.deepseek_v41.compressor import DeepseekV41Compressor
 
             for module in self.model.modules():
@@ -653,9 +694,6 @@ class NPUModelRunner(GPUModelRunner):
         if self.vllm_config.attention_config.hisparse_config is not None:
             self.kv_connector = adapt_pcp_hisparse_connector(self)
             self.kv_connector = overlap_target_host_mirror(self)
-        guard = getattr(self, "_kv_trace", None)
-        if guard is not None:
-            guard.configure(self)
 
     def _fill_c8_mxfp_v_scale_caches(self) -> None:
         """Initialize C8 V scales and retain views for page reassignment."""
@@ -668,8 +706,37 @@ class NPUModelRunner(GPUModelRunner):
                 value_scale_cache = layer.kv_cache[3]
                 assert value_scale_cache.shape[0] % num_blocks == 0
                 kernel_blocks_per_page = value_scale_cache.shape[0] // num_blocks
-                self._c8_mxfp_v_scale_caches.append((layer.v_cache_scale, value_scale_cache, kernel_blocks_per_page))
+                # Keep a host copy so kv_cache wake-up does not read weights-pool
+                # memory that may still be unmapped or discarded (level-2 sleep).
+                self._c8_mxfp_v_scale_caches.append(
+                    C8VScaleCacheEntry(
+                        value_scale=layer.v_cache_scale,
+                        value_scale_cache=value_scale_cache,
+                        kernel_blocks_per_page=kernel_blocks_per_page,
+                        value_scale_cpu=layer.v_cache_scale.detach().to(device="cpu", copy=True),
+                    )
+                )
                 fill_mxfp_v_scale_cache(layer.v_cache_scale, value_scale_cache)
+
+    def refresh_c8_mxfp_v_scale_cpu_copies(self) -> None:
+        """Refresh host CPU copies of static V scales after weight reload/update.
+
+        Skip overwriting a snapshot if the live parameter contains zeros (e.g. a
+        level-2 discarded page untouched by a partial update or a checkpoint
+        without v_cache_scale); sanitized E8M0 scales never contain 0.
+        """
+        for entry in self._c8_mxfp_v_scale_caches:
+            refreshed = entry.value_scale.detach().to(device="cpu", copy=True)
+            if bool((refreshed != 0).all()):
+                entry.value_scale_cpu = refreshed
+
+    def restore_c8_mxfp_v_scale_caches(self) -> None:
+        """Refill C8_MXFP static V scale caches after KV cache memory is remapped."""
+        for entry in self._c8_mxfp_v_scale_caches:
+            fill_mxfp_v_scale_cache(
+                entry.value_scale_cpu.to(device=entry.value_scale_cache.device),
+                entry.value_scale_cache,
+            )
 
     def shutdown(self) -> None:
         from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
@@ -1316,6 +1383,8 @@ class NPUModelRunner(GPUModelRunner):
         )
         logits = self.model.compute_logits(hidden_states[sample_indices])
         logits = logits[:num_logits]
+        if not vllm_version_is("0.34.0") and self.masked_token_ids is not None:
+            logits.index_fill_(-1, self.masked_token_ids, float("-inf"))
 
         # A diffusion prefill has no logit rows even when a bitmask row arrived.
         if grammar_output is not None and logits.shape[0] > 0:
@@ -1555,7 +1624,7 @@ class NPUModelRunner(GPUModelRunner):
             self.use_pp
             and not self.is_last_pp_rank
             and isinstance(self.model_state, MambaHybridModelState)
-            and self.cache_config.mamba_cache_mode == "align"
+            and get_mamba_cache_mode(self.cache_config) == "align"
         ):
             # Deferred PP results belong to an older batch than input_block_tables.
             # Restore its rows before Mamba aligns the accepted recurrent state.

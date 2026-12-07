@@ -298,6 +298,7 @@ Before starting the service:
     export MODEL_PATH=Eco-Tech/Qwen3.8-27B-w8a8
     export VLLM_USE_MODELSCOPE=True
     export HCCL_BUFFSIZE=512
+    export HCCL_OP_EXPANSION_MODE="AIV"
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     sysctl -w vm.swappiness=0 || true
     sysctl -w kernel.numa_balancing=0 || true
@@ -351,6 +352,7 @@ Before starting the service:
     - `--mm-processor-cache-type` sets the cache type used by the multimodal preprocessor and mapper. `shm` uses a shared-memory FIFO cache, while the default `lru` uses a mirrored LRU cache.
     - `--additional-config` contains Ascend-specific optimization options:
         - `"enable_cpu_binding": true` enables Ascend-native CPU binding, which pins the worker process, key runtime threads, memory pages, and NPU IRQs to CPU ranges close to the driven NPU, reducing cross-NUMA traffic and thread preemption and improving latency stability. It is enabled by default starting from vllm-ascend v0.18.0rc1.
+    - `HCCL_OP_EXPANSION_MODE="AIV"` accelerates decode-side small-message collectives; unset it for long-input prefill-heavy workloads, where AIV slows down prefill.
 
 === "Atlas 300I Duo"
 
@@ -889,6 +891,16 @@ Refer to [vllm benchmark](https://docs.vllm.ai/en/latest/benchmarking/) for more
 > **950PR&950DT Products**: The `Qwen3.8-27B-w8a8c8-mxfp8` model weight easily fits in a single NPU (96 GB HBM per NPU on 950DT Products, 128 GB on 950PR Products). Following the **DP-first** principle, **TP=1 is the recommended default** for most scenarios, and the remaining NPUs should be allocated to DP for parallel request batches. The C8 weights are recommended for long-sequence scenarios and are served with `--kv-cache-dtype mxfp8`; for short-sequence scenarios (e.g., 16k input), use `Qwen3.8-27B-w8a8-mxfp8` without `--kv-cache-dtype mxfp8`. `--max-model-len` can support up to **262144** in the same TP=1 + DP=8 layout.
 
 ### 9.2 Tuning Guidelines {: #92-tuning-guidelines }
+
+**Prefix cache retention.** With prefix caching enabled, try adding [`--prefix-cache-retention-interval None`](https://docs.vllm.ai/en/latest/configuration/engine_args/#-prefix-cache-retention-interval) to the serving command (Prefill in PD)
+for cold requests that share a long prefix and have different suffixes.
+Check HBM usage, since retaining more checkpoints can increase cache use.
+
+**Hybrid block size and prefix-cache hit rate.** For hybrid models such as Qwen3.8-27B, the effective block size is derived at startup so that one attention page can index the recurrent-state (mamba) cache page: it is computed from the per-NPU ssm/conv state size and the per-token attention KV size, and the `--block-size` CLI value acts only as a lower bound. For Qwen3.8-27B the resolved value is `896` when the KV cache uses the default bf16 dtype; with `--kv-cache-dtype mxfp8` the C8 kernel block is `512` tokens, so the value is a multiple of `512` and is not `896`. The startup log line `Setting attention block size to <N> tokens to ensure that attention page size is >= mamba page size.` reports the value for the current configuration (for the default bf16 case, `<N>` is `896`). Check this log line instead of assuming the CLI value took effect.
+
+By default, prefix caching matches whole blocks only, so the resolved block size decides how much of a shared prefix is reused: a prefix aligned to the block boundary (a multiple of the resolved block size) achieves the maximum hit rate, while a prefix just inside a block boundary leaves a residual that must be recomputed on every request. When `--prefix-match-unit` is set, hits can also land inside a physical block, so aligning the shared prefix to that unit is enough and the residual can be reused. When the shared prefix is a system prompt under your control, size it to a multiple of the resolved block size (or of the configured prefix match unit).
+
+The derivation can change between releases (it depends on the mamba state size, the attention page layout, and the alignment rules of each version). When upgrading, compare the `Setting attention block size to ...` value across versions and re-baseline prefix-cache-sensitive benchmarks before drawing performance conclusions — a hit-structure change can mask or offset other optimizations.
 
 #### 9.2.1 General Tuning Reference
 
