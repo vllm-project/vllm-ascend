@@ -517,6 +517,8 @@ class RuntimeConfig:
         # Bug #11 / S8: same-second edits need a content fingerprint. File size
         # alone is insufficient (e.g. window 10→33, true→false keep st_size).
         self._content_digest: str | None = None
+        self._rejected_digest: str | None = None
+        self._reload_lock = threading.Lock()
         # Monotonic apply revision (not file mtime). Same-second NFS edits keep
         # mtime stable; detectors cache this via ``config_version``.
         self._version: float = 0.0
@@ -1275,33 +1277,44 @@ class RuntimeConfig:
 
         Hot-reload follows JSON only: ``defaults ← JSON``.
         """
-        self._last_reload_ts = time.time()
-        if not self.config_path.exists():
-            if force:
-                self._data = deepcopy(_DEFAULTS)
-                self._invalidate_hot_path_gates()
-                self._version = 0.0
-            return False
+        # Serialize polls within this instance. Other ranks only need the file lock while reading.
+        with self._reload_lock:
+            self._last_reload_ts = time.time()
+            if not self.config_path.exists():
+                if force:
+                    self._data = deepcopy(_DEFAULTS)
+                    self._invalidate_hot_path_gates()
+                    self._version = 0.0
+                    self._content_digest = None
+                    self._rejected_digest = None
+                return False
 
-        try:
-            with self._lock_config():
-                raw = self.config_path.read_bytes()
-                digest = self._digest_bytes(raw)
-                # A restored file can have changed contents and an older mtime.
-                if not force and digest == self._content_digest:
-                    return False
+            try:
+                with self._lock_config():
+                    raw = self.config_path.read_bytes()
+            except OSError as exc:
+                logger.warning("[runtime_config] read failed path=%s error=%s", self.config_path, exc)
+                return False
 
+            digest = self._digest_bytes(raw)
+            # A restored file can have changed contents and an older mtime.
+            if not force and digest in (self._content_digest, self._rejected_digest):
+                if digest == self._content_digest:
+                    self._rejected_digest = None
+                return False
+
+            self._rejected_digest = None
+            try:
                 loaded = loads_jsonc(raw.decode("utf-8"))
                 if not isinstance(loaded, dict):
-                    logger.error("[runtime_config] root must be object, got %s", type(loaded).__name__)
-                    return False
+                    raise ValueError(f"root must be object, got {type(loaded).__name__}")
                 merged = _deep_merge(_DEFAULTS, loaded)
                 return self._apply_loaded(merged, content_digest=digest)
-        except OSError as exc:
-            logger.warning("[runtime_config] read failed path=%s error=%s", self.config_path, exc)
-            return False
-        except Exception as exc:
-            logger.error("[runtime_config] reload failed path=%s error=%s", self.config_path, exc)
+            except Exception as exc:
+                if isinstance(exc, (TypeError, ValueError)) and digest != self._content_digest:
+                    # Deterministically invalid bytes can be skipped until they change.
+                    self._rejected_digest = digest
+                logger.error("[runtime_config] reload failed path=%s error=%s", self.config_path, exc)
             return False
 
     def _apply_loaded(
