@@ -266,12 +266,11 @@ def set_ascend_forward_context(
 
 
 _mc2_tokens_capacity: int | None = None
-_mc2_rank_tokens_capacity: int | None = None
 _reserved_mc2_mask: torch.Tensor | None = None
 
 
 def set_mc2_tokens_capacity(vllm_config, max_num_reqs, uniform_decode_query_len):
-    global _mc2_tokens_capacity, _mc2_rank_tokens_capacity
+    global _mc2_tokens_capacity
     if _mc2_tokens_capacity is not None:
         return
 
@@ -334,7 +333,6 @@ def set_mc2_tokens_capacity(vllm_config, max_num_reqs, uniform_decode_query_len)
     else:
         num_tokens_per_tp_rank = min(num_tokens_per_tp_rank, _MC2_TOKENS_PER_RANK_LIMIT)
     _mc2_tokens_capacity = num_tokens_per_tp_rank * tp_size
-    _mc2_rank_tokens_capacity = get_mc2_rank_tokens_capacity(vllm_config, _mc2_tokens_capacity)
 
 
 def get_mc2_tokens_capacity():
@@ -349,43 +347,13 @@ def get_standard_mc2_capacity(tp_size: int):
     return min(capacity, _MC2_TOKENS_PER_RANK_LIMIT * tp_size)
 
 
-def get_mc2_rank_tokens_capacity(vllm_config, capacity: int) -> int:
-    """Resolve a rank-invariant bound for the dispatcher's actual row layout."""
-    # Freeze from the runner's target config. Local MTP models on the last PP
-    # stage use a PP=1 config copy, but share these communication resources.
-    if _mc2_rank_tokens_capacity is not None:
-        return _mc2_rank_tokens_capacity
-    tp_size = vllm_config.parallel_config.tensor_parallel_size
-    if use_cann_megamoe(vllm_config):
-        # PP/PCP initialization may pass a full local token extent to MegaMoe,
-        # even when the MoE SP configuration property is true. Reserve the
-        # full static bound for PP/PCP; do not infer its layout from FlashComm's
-        # requested switch or change the model's SP behavior here.
-        parallel = vllm_config.parallel_config
-        if (
-            parallel.pipeline_parallel_size > 1
-            or parallel.prefill_context_parallel_size > 1
-            or not parallel.use_sequence_parallel_moe
-        ):
-            return min(capacity, _MEGA_MOE_TOKENS_PER_RANK_LIMIT)
-    return capacity // tp_size
-
-
 def set_mc2_mask(vllm_config, device):
     global _reserved_mc2_mask
     if _reserved_mc2_mask is not None:
         return
     if is_moe_model(vllm_config):
-        # Reserve INT8 only on profiles that validated the no-cast MegaMoe
-        # contract. Other profiles keep the established bool buffer: A2 casts
-        # at the CANN call boundary, while A5 MegaMoe ignores the mask.
-        mask_dtype = torch.bool
-        if use_cann_megamoe(vllm_config) and get_current_hardware_profile().supports(
-            HardwareCapability.CANN_MEGAMOE_INT8_ACTIVE_MASK
-        ):
-            mask_dtype = torch.int8
         _reserved_mc2_mask = torch.zeros(
-            vllm_config.scheduler_config.max_num_batched_tokens, dtype=mask_dtype, device=device
+            vllm_config.scheduler_config.max_num_batched_tokens, dtype=torch.bool, device=device
         )
     else:
         _reserved_mc2_mask = None

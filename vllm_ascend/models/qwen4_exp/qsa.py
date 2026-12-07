@@ -55,7 +55,12 @@ from vllm_ascend.attention.utils import (
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.ops.linear import AscendMergedColumnParallelLinear
-from vllm_ascend.ops.triton.qwen4_exp import qsa_rmsnorm_mrope as _qsa_rmsnorm_mrope  # noqa: F401
+try:
+    from vllm_ascend.ops.triton.qwen4_exp import qsa_rmsnorm_mrope as _qsa_rmsnorm_mrope  # noqa: F401
+except ModuleNotFoundError as exc:
+    if exc.name != "vllm_ascend.ops.triton.qwen4_exp.qsa_rmsnorm_mrope":
+        raise
+    from vllm_ascend.ops.triton.linearnorm import qsa_rmsnorm_mrope as _qsa_rmsnorm_mrope  # noqa: F401
 from vllm_ascend.ops.triton.linearnorm import split_qkv_rmsnorm_mrope as _qsa_split_prepare  # noqa: F401
 from vllm_ascend.ops.triton.qwen4_exp import gate as _qsa_gate  # noqa: F401
 from vllm_ascend.ops.triton.qwen4_exp.qsa import (
@@ -70,24 +75,51 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa import (
 from vllm_ascend.ops.triton.qwen4_exp.qsa import (
     qsa_store_packed_key_position_rows as qsa_store_packed_key_position_rows_fused,
 )
-from vllm_ascend.ops.triton.qwen4_exp.qsa_compressed_cache import (
-    try_qsa_compress_groups_norm_rope_store,
-)
+try:
+    from vllm_ascend.ops.triton.qwen4_exp.qsa_compressed_cache import (
+        try_qsa_compress_groups_norm_rope_store,
+    )
+except ModuleNotFoundError as exc:
+    if exc.name != "vllm_ascend.ops.triton.qwen4_exp.qsa_compressed_cache":
+        raise
+
+    def try_qsa_compress_groups_norm_rope_store(*args, **kwargs) -> bool:
+        """Keep the established unfused cache path when the cache PR is absent."""
+        return False
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 
 from .attention_dispatch import build_qsa_request_plan, dispatch_qsa_attention
 from .capabilities import use_qsa_hotpath
 from .gbsa import GBSA_PAGE_SIZE, qsa_gbsa_attention
 from .lightning_indexer import QSAIndexerMetadataProtocol, qsa_select_paged_tokens_lightning_v2
-from .qsa_projection_quant import (
-    can_fuse_qsa_mxfp8_qkv_indexer_projection,
-    can_fuse_qsa_qkv_indexer_projection,
-    can_fuse_qsa_separate_projection_prepare,
-    can_reuse_qsa_dynamic_quant,
-    can_share_qsa_quant_input,
-    prepare_qsa_dynamic_quant,
-    qsa_dynamic_quant_prefix,
-)
+try:
+    from .qsa_projection_quant import (
+        can_fuse_qsa_mxfp8_qkv_indexer_projection,
+        can_fuse_qsa_qkv_indexer_projection,
+        can_fuse_qsa_separate_projection_prepare,
+        can_reuse_qsa_dynamic_quant,
+        can_share_qsa_quant_input,
+        prepare_qsa_dynamic_quant,
+        qsa_dynamic_quant_prefix,
+    )
+except ModuleNotFoundError as exc:
+    if exc.name != "vllm_ascend.models.qwen4_exp.qsa_projection_quant":
+        raise
+
+    def _qsa_projection_optimization_unavailable(*args, **kwargs) -> bool:
+        return False
+
+    can_fuse_qsa_mxfp8_qkv_indexer_projection = _qsa_projection_optimization_unavailable
+    can_fuse_qsa_qkv_indexer_projection = _qsa_projection_optimization_unavailable
+    can_fuse_qsa_separate_projection_prepare = _qsa_projection_optimization_unavailable
+    can_reuse_qsa_dynamic_quant = _qsa_projection_optimization_unavailable
+    can_share_qsa_quant_input = _qsa_projection_optimization_unavailable
+
+    def prepare_qsa_dynamic_quant(*args, **kwargs):
+        raise RuntimeError("QSA projection optimization is unavailable")
+
+    def qsa_dynamic_quant_prefix(prepared_input, num_tokens):
+        raise RuntimeError("QSA projection optimization is unavailable")
 from .topk_buffer import share_topk_buffer
 
 if TYPE_CHECKING:
