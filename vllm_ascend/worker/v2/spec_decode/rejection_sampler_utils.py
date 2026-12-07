@@ -409,7 +409,6 @@ def rejection_sample(
     num_reqs = cu_num_logits.shape[0] - 1
     num_logits, vocab_size = target_logits.shape
     has_draft_logits = draft_logits is not None
-    release_lane = vllm_version_is("0.34.0")
     draft_vocab_size = vocab_size
 
     # Both upstream kernels detect bonus rows using the total logit count.
@@ -422,12 +421,12 @@ def rejection_sample(
         draft_logits = target_logits.new_empty(1, 1, 1)
     else:
         draft_vocab_size = draft_logits.size(-1)
-        if release_lane:
+        if vllm_version_is("0.34.0"):
             vocab_size = min(vocab_size, draft_vocab_size)
         else:
             assert draft_vocab_size <= vocab_size
     # vLLM #61152 adds the draft width to each upstream kernel launch.
-    draft_vocab_args = () if release_lane else (draft_vocab_size,)
+    draft_vocab_args = () if vllm_version_is("0.34.0") else (draft_vocab_size,)
 
     # Compute the block-level logits stats, such as target argmax
     # (for greedy requests), and target max + softmax exponential

@@ -181,7 +181,6 @@ def test_narrower_draft_vocab_launches_match_upstream_lane(inputs, launches):
     inputs["draft_logits_cache"] = torch.zeros(1, 1, 2)
     utils.rejection_sample(**inputs, use_block_verification=True, use_entropy_verify=False)
 
-    release_lane = vllm_version_is("0.34.0")
     for name, draft_width_index in (
         ("_compute_block_stats_kernel", 15),
         ("_compute_cumulative_log_p_kernel", 11),
@@ -189,10 +188,10 @@ def test_narrower_draft_vocab_launches_match_upstream_lane(inputs, launches):
     ):
         launches[name].assert_called_once()
         args = launches[name].call_args.args
-        if release_lane:
+        if vllm_version_is("0.34.0"):
             assert args[draft_width_index] is None
         else:
             assert args[draft_width_index] == 2
             assert args[draft_width_index + 1] is None
     stats_args = launches["_compute_block_stats_kernel"].call_args.args
-    assert stats_args[-2] == (2 if release_lane else 3)
+    assert stats_args[-2] == (2 if vllm_version_is("0.34.0") else 3)
