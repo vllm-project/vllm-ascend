@@ -407,7 +407,7 @@ def test_prefill_clears_recycled_slot():
         )
     assert context.replay_pending[0].item() == 2
 
-    assert context in recoverssm_module._deferred_replay_contexts
+    assert any(registered is context for registered in recoverssm_module._deferred_replay_contexts)
     context.clear_request_slots(torch.tensor([0], dtype=torch.int64, device="npu"))
     assert context.replay_pending[0].item() == 0
     assert context.replay_owner[0].item() == NULL_BLOCK_ID
