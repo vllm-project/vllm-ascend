@@ -59,19 +59,20 @@ CHECKPOINT_ASSET_PATTERNS: tuple[str, ...] = (
 )
 
 
-def _resolve_checkpoint_asset_dir(model: str, *, modelscope_only: bool = False) -> Path:
+def _resolve_checkpoint_asset_dir(
+    model: str, *, modelscope_only: bool = False, patterns: tuple[str, ...] = CHECKPOINT_ASSET_PATTERNS
+) -> Path:
     """Return a local directory holding config.json and available model assets."""
     model_dir = Path(model)
     if (model_dir / "config.json").is_file():
         return model_dir
-    patterns = list(CHECKPOINT_ASSET_PATTERNS)
     if modelscope_only or envs.VLLM_USE_MODELSCOPE:
         from modelscope import snapshot_download as ms_snapshot_download  # type: ignore[import-untyped]
 
-        return Path(ms_snapshot_download(model, allow_file_pattern=patterns))
+        return Path(ms_snapshot_download(model, allow_file_pattern=list(patterns)))
     from huggingface_hub import snapshot_download
 
-    return Path(snapshot_download(model, allow_patterns=patterns))
+    return Path(snapshot_download(model, allow_patterns=list(patterns)))
 
 
 def _copy_checkpoint_assets(asset_dir: Path, target: Path) -> None:
@@ -544,8 +545,7 @@ def sample_checkpoint_tensors(
             )
 
 
-# Official StepFun BF16 backbone, ModelScope revision matching the HF reference.
-STEP5_BACKBONE_REVISION = "adeb51d6dc1a787374d8c81234fa8dbde259145e"
+# Pin the three executable files to the verified StepFun BF16 reference.
 STEP5_BACKBONE_HASHES = {
     "inference/model.py": "330a166878910b21e37f65669033a84fcaada3b58d7903fc16ef55c496cb1ea5",  # gitleaks:allow
     "inference/kernel.py": "2cd01d57d2d135397d2fd36c203684af7564b5e6c6f5d3853b3d35bedeb548be",  # gitleaks:allow
@@ -584,9 +584,14 @@ def prepare_step5_assets(directory: Path, case: WeightUpdateModelCase) -> None:
 
     backbone = directory / "inference"
     backbone.mkdir()
-    download_modelscope_assets(
-        directory, "stepfun-ai/Step-5-Preview-BF16", STEP5_BACKBONE_REVISION, STEP5_BACKBONE_HASHES
+    source_dir = _resolve_checkpoint_asset_dir(
+        "stepfun-ai/Step-5-Preview-BF16", modelscope_only=True, patterns=tuple(STEP5_BACKBONE_HASHES)
     )
+    for name, expected in STEP5_BACKBONE_HASHES.items():
+        content = (source_dir / name).read_bytes()
+        if hashlib.sha256(content).hexdigest() != expected:
+            raise ValueError(f"Step5 backbone checksum mismatch for {name}")
+        (directory / name).write_bytes(content)
     # Import the backbone in a fresh interpreter, without modifying the trainers' import paths.
     with ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("spawn")) as pool:
         specs = pool.submit(_step5_meta_layout, backbone, config).result()
@@ -625,22 +630,6 @@ class Step5WeightSource(WeightSource):
         target.mkdir(parents=True, exist_ok=True)
         _copy_checkpoint_assets(self.asset_dir, target)
         _write_sharded_safetensors(target, self._cpu_tensors(), shard_limit=256 << 20)
-
-
-def download_modelscope_assets(output: Path, repository: str, revision: str, hashes: dict[str, str]) -> None:
-    """Fetch pinned checkpoint assets and verify their contents before writing."""
-    import requests
-
-    # ModelScope <1.38 validates SDK revisions as branch/tag names and rejects
-    # commit SHAs. Its file endpoint accepts the immutable commit directly.
-    url = f"https://modelscope.cn/api/v1/models/{repository}/repo"
-    for name, expected in hashes.items():
-        response = requests.get(url, params={"Revision": revision, "FilePath": name}, timeout=60)
-        response.raise_for_status()
-        content = response.content
-        if hashlib.sha256(content).hexdigest() != expected:
-            raise ValueError(f"{repository}@{revision}: checksum mismatch for {name}")
-        (output / name).write_bytes(content)
 
 
 def _model_file(model: str, name: str) -> Path | None:
