@@ -1343,12 +1343,24 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
         self._set_aux_hidden_state_layers(layers)
 
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
+        # Redundant EPLB slots need their own mapping entries: without them the
+        # loader never writes the replicated experts, and those physical slots
+        # keep their uninitialized memory, so routed tokens read garbage.
+        num_redundant_experts = next(
+            (
+                layer.block_sparse_moe.n_redundant_experts
+                for layer in self.layers
+                if isinstance(layer, MiniMaxM3DecoderLayer) and layer.is_layer_sparse
+            ),
+            0,
+        )
         return fused_moe_make_expert_params_mapping(
             self,
             ckpt_gate_proj_name="w1",
             ckpt_down_proj_name="w2",
             ckpt_up_proj_name="w3",
             num_experts=self.config.num_local_experts,
+            num_redundant_experts=num_redundant_experts,
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
