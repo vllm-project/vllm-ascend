@@ -19,7 +19,7 @@ from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.offloader.base import NoopOffloader, get_offloader
 from vllm.model_executor.utils import replace_parameter
 from vllm.utils.math_utils import cdiv, round_down
-from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
+from vllm.utils.torch_utils import get_dtype_size, kv_cache_dtype_str_to_dtype
 from vllm.v1.attention.backend import (
     AttentionBackend,  # type: ignore
     AttentionCGSupport,
@@ -29,6 +29,7 @@ from vllm.v1.attention.backends.utils import PAD_SLOT_ID  # type: ignore
 from vllm.v1.attention.ops.pcp import _gather_prefill_cache_inputs  # type: ignore[import-not-found]
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode, MLAAttentionSpec
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
@@ -56,6 +57,7 @@ from vllm_ascend.attention.utils import (
     MLA_FLASH_SUPPORTED_Q_HEADS,
     MLAPO_MAX_SUPPORTED_TOKENS,
     AscendCommonAttentionMetadata,
+    KVCacheRuntimeShapes,
     PreprocessType,
     ascend_chunked_prefill_workspace_size,
     enabling_mlapo,
@@ -154,6 +156,46 @@ class AscendMLABackend(AttentionBackend):
     ) -> tuple[int, ...]:
         return num_blocks, block_size, num_kv_heads, head_size
 
+    @classmethod
+    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
+        return (KVCacheLayout.LBNHC,)
+
+    @staticmethod
+    def get_runtime_shapes_and_dtypes(
+        spec: AscendMLAAttentionSpec,
+        num_blocks: int,
+        kernel_block_size: int | None = None,
+    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
+        """Describe logical [B, H, N, C] components in storage dtype elements."""
+        if spec.kv_lora_rank is None or spec.qk_rope_head_dim is None:
+            raise ValueError("MLA runtime views require component dimensions in the cache spec.")
+        block_size = spec.block_size if kernel_block_size is None else kernel_block_size
+        if block_size <= 0 or spec.block_size % block_size:
+            raise ValueError("MLA kernel block size must divide the manager block size.")
+        kernel_blocks_per_manager = spec.block_size // block_size
+        prefix = (num_blocks * kernel_blocks_per_manager, spec.num_kv_heads, block_size)
+        widths: tuple[int, ...] = (spec.kv_lora_rank, spec.qk_rope_head_dim)
+        dtypes: tuple[torch.dtype, ...] = (spec.dtype, spec.rope_dtype if spec.rope_dtype is not None else spec.dtype)
+        if spec.mla_cache_layout == "token_interleaved":
+            widths = (sum(widths),)
+            dtypes = (spec.dtype,)
+        if any(spec.page_size_bytes % (kernel_blocks_per_manager * get_dtype_size(dtype)) for dtype in dtypes):
+            raise ValueError("MLA physical pages must split into dtype-aligned kernel slots.")
+        slot_bytes = spec.page_size_bytes // kernel_blocks_per_manager
+        row_bytes = sum(width * get_dtype_size(dtype) for width, dtype in zip(widths, dtypes, strict=True))
+        if spec.num_kv_heads * block_size * row_bytes > slot_bytes:
+            raise ValueError("MLA kernel slot is smaller than its cache components.")
+        return tuple((*prefix, width) for width in widths), dtypes
+
+    @staticmethod
+    def format_runtime_views(
+        spec: AscendMLAAttentionSpec, components: list[torch.Tensor]
+    ) -> torch.Tensor | tuple[torch.Tensor, ...]:
+        if spec.mla_cache_layout == "token_interleaved":
+            (cache,) = components
+            return cache
+        return tuple(components)
+
     @staticmethod
     def get_impl_cls() -> type["MLAAttentionImpl"]:
         use_dcp = is_dcp_enabled()
@@ -245,12 +287,26 @@ class AscendMLAAttention(MLAAttention):
         if spec.cache_dtype_str == HIF8_C8_KV_CACHE_DTYPE and not use_sfa_hif8:
             values["kv_quant_mode"] = KVQuantMode.NONE
 
+        # Quantized split FIA keeps RoPE in the owning model's dtype.
+        rope_dtype = None
+        if (
+            getattr(self.impl, "fa_quant_layer", False)
+            and not getattr(self.impl, "use_flashmla", False)
+            and not (use_sfa_turboquant or use_sfa_c8)
+        ):
+            model_config = vllm_config.model_config
+            if (is_draft or self.is_draft_layer) and draft_config is not None:
+                model_config = draft_config
+            rope_dtype = model_config.dtype
+
         # Preserve upstream metadata and apply all owner fields together.
         # Reuse the physical packing selected by the execution implementation.
         values.update(
             num_query_heads=query_heads,
             kv_lora_rank=self.kv_lora_rank,
             qk_rope_head_dim=self.qk_rope_head_dim,
+            mla_cache_layout="token_interleaved" if getattr(self.impl, "use_flashmla", False) else "component_major",
+            rope_dtype=rope_dtype,
             model_version=spec.model_version or getattr(self, "model_version", None),
             indexes_kv_by_block_stride=bool(
                 getattr(spec, "indexes_kv_by_block_stride", False) or getattr(self, "indexes_kv_by_block_stride", False)

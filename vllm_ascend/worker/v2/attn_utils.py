@@ -1551,7 +1551,7 @@ def create_kv_cache_runtime_views(
                 for (blocks, heads, tokens, *inner, content_bytes), dtype in zip(shapes, dtypes, strict=True)
             ]
             raw = backing[start : start + span]
-            if uses_contiguous:
+            if getattr(descriptor, "uses_contiguous_cache_components", uses_contiguous):
                 if descriptor.block_stride != spec.page_size_bytes:
                     raise ValueError(
                         f"Contiguous cache components for {name} require dense layer blocks "
@@ -1696,7 +1696,7 @@ def allocate_kv_cache_main(
         raise NotImplementedError("Extensible KV cache allocation is not supported on Ascend.")
     vllm_config = get_current_vllm_config()
     model_type = getattr(getattr(vllm_config.model_config, "hf_text_config", None), "model_type", None)
-    if model_type in ("deepseek_v4", "deepseek_v41", "deepseek_v41_text"):
+    if model_type in ("deepseek_v4", "deepseek_v41", "deepseek_v41_text", "kimi_linear"):
         return unified_allocate_kv_cache(kv_cache_config, device, layout, kernel_block_sizes)
 
     attn_layers, shared_layers, attn_groups = _resolve_cache_attention_groups(
