@@ -833,6 +833,13 @@ def _align_up(value: int, alignment: int) -> int:
     return (value + alignment - 1) // alignment * alignment
 
 
+def _is_dsv4_model(vllm_config: VllmConfig) -> bool:
+    """A DeepSeek-V4 family model exposes compress ratios on its HF config."""
+    model_config = getattr(vllm_config, "model_config", None)
+    hf_config = getattr(model_config, "hf_config", None) if model_config else None
+    return hf_config is not None and hasattr(hf_config, "compress_ratios")
+
+
 def _deepseek_v41_owner_allocator(vllm_config: VllmConfig, layer_kv_cache_spec, device: torch.device):
     """Return the PCP owner-slab allocator, or None for the replicated path."""
     from vllm_ascend.attention.context_parallel.pcp_owner_kv import owner_sharding_enabled
@@ -1251,7 +1258,7 @@ def _allocate_kv_cache(
     # Validate all descriptors before allocating so an unsupported geometry
     # cannot partially materialize and then fall back to duplicate buffers.
     dsv4_backing: torch.Tensor | None = None
-    if is_dsv4_model:
+    if _is_dsv4_model(vllm_config):
         from vllm_ascend.ascend_config import pcp_config_from_vllm_config
         from vllm_ascend.models.deepseek_v41.cache_config import owner_capacity_shard_size
 
@@ -1276,7 +1283,7 @@ def _allocate_kv_cache(
     # K3.1 PP ranks with only recurrent or draft layers still use paired backing.
     hf_config = getattr(getattr(vllm_config, "model_config", None), "hf_config", None)
     is_paired_sfa = getattr(hf_config, "model_type", None) == "kimi_k31"
-    if (use_hybrid_layout or is_paired_sfa) and not is_dsv4_model:
+    if (use_hybrid_layout or is_paired_sfa) and not _is_dsv4_model(vllm_config):
         hybrid_backing = _allocate_int8_cache_tensor(kv_cache_config.kv_cache_tensors[0].size, alignment, device)
 
     for kv_cache_tensor in kv_cache_config.kv_cache_tensors:
@@ -1295,7 +1302,7 @@ def _allocate_kv_cache(
                 kv_cache_raw_tensors[layer_name] = raw_tensor
             continue
 
-        if is_dsv4_model:
+        if _is_dsv4_model(vllm_config):
             # DSA reshapes it with its own page-strided layout below.
             if vllm_config.kv_transfer_config is None:
                 raw_tensor = torch.zeros(kv_cache_tensor.size, dtype=torch.int8, device=device)
