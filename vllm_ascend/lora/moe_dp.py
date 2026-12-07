@@ -52,8 +52,9 @@ class MoELoRACoordinator:
         worker_manager: LRUCacheWorkerLoRAManager,
         *,
         dp_size: int,
+        require_global_ids: bool = False,
     ) -> MoELoRACoordinator | None:
-        if dp_size <= 1:
+        if dp_size <= 1 and not require_global_ids:
             return None
         # Reuse the contexts installed by the existing MoE LoRA wrapper. The
         # runner need not depend on a particular expert wrapper or quantizer.
@@ -63,6 +64,8 @@ class MoELoRACoordinator:
             if (context := getattr(module, "_ascend_moe_lora_context", None)) is not None
         }
         if not wrappers:
+            return None
+        if require_global_ids and get_ep_group().world_size <= 1:
             return None
         # EP's CPU group spans all ranks sharing experts, including flattened
         # MoE-TP execution without expert parallelism.

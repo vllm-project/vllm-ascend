@@ -164,3 +164,21 @@ def _dp_worker(rank, init_method):
 @pytest.mark.skipif(not dist.is_available() or not dist.is_gloo_available(), reason="requires CPU Gloo")
 def test_cross_dp_residency_routing_and_collective_errors(tmp_path):
     mp.spawn(_dp_worker, args=((tmp_path / "rendezvous").as_uri(),), nprocs=2, join=True)
+
+
+@pytest.mark.parametrize("ep_world_size", [1, 2])
+def test_single_dp_global_id_table_is_bound_only_for_shared_experts(ep_world_size):
+    wrapper = Mock()
+    model = torch.nn.Linear(2, 2)
+    model._ascend_moe_lora_context = SimpleNamespace(punica_wrapper=wrapper)
+    manager = ExpertAdapterManager(0)
+    group = SimpleNamespace(world_size=ep_world_size, cpu_group="cpu")
+    with patch.object(moe_dp, "get_ep_group", return_value=group):
+        coordinator = MoELoRACoordinator.from_model(model, manager, dp_size=1, require_global_ids=True)
+    if ep_world_size == 1:
+        assert coordinator is None
+    else:
+        assert coordinator is not None
+        coordinator.refresh_slot_ids()
+        assert wrapper.moe_lora_slot_ids is coordinator.slot_ids
+        assert coordinator.slot_ids.tolist() == [11, -1]
