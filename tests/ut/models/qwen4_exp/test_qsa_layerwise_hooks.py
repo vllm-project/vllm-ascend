@@ -10,6 +10,52 @@ import torch
 from vllm_ascend.models.qwen4_exp import qsa
 
 
+@pytest.mark.parametrize("fused", [False, True])
+def test_step_lengths_optional_kernel_preserves_persistent_buffers(monkeypatch, fused):
+    from vllm_ascend.ops.triton.qwen4_exp import prepare_qsa_visible_lengths_triton as ops
+
+    calls = []
+
+    def prepare(lengths, starts, compressed, residual, cumulative, requests, rows, ratio):
+        calls.append("fused")
+        compressed[:requests].copy_(lengths // ratio)
+        residual[:requests].copy_(lengths % ratio)
+        cumulative[: requests + 1].copy_(starts.clamp(max=rows))
+
+    if fused:
+        monkeypatch.setattr(ops, "prepare_qsa_lengths", prepare, raising=False)
+    else:
+        monkeypatch.delattr(ops, "prepare_qsa_lengths", raising=False)
+    layer = SimpleNamespace(
+        indexer=SimpleNamespace(
+            compressed_key_cache=SimpleNamespace(prefix="compressed"),
+            index_n_heads=2,
+            index_head_dim=128,
+            compress_ratio=4,
+        )
+    )
+    builder = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            compilation_config=SimpleNamespace(static_forward_context={"main": layer}),
+            scheduler_config=SimpleNamespace(max_num_batched_tokens=8, max_num_seqs=4),
+        )
+    )
+    compressed = SimpleNamespace(
+        seq_lens=torch.tensor([0, 5, 11], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 1, 3, 8], dtype=torch.int32),
+    )
+    metadata = {"main": SimpleNamespace(), "compressed": compressed}
+    method = qsa.AscendQSAMetadataBuilder.prepare_step_metadata
+    method(builder, metadata, ["main"], 5, set())
+    pointer = compressed.qsa_compressed_lengths.data_ptr()
+    torch.testing.assert_close(compressed.qsa_compressed_lengths[:3], torch.tensor([0, 1, 2], dtype=torch.int32))
+    torch.testing.assert_close(compressed.qsa_residual_lengths[:3], torch.tensor([0, 1, 3], dtype=torch.int32))
+    torch.testing.assert_close(compressed.qsa_cu_seqlens_q[:4], torch.tensor([0, 1, 3, 5], dtype=torch.int32))
+    method(builder, metadata, ["main"], 5, set())
+    assert compressed.qsa_compressed_lengths.data_ptr() == pointer
+    assert calls == (["fused", "fused"] if fused else [])
+
+
 def test_qsa_dispatch_only_clears_graph_padding(monkeypatch):
     seen = []
 
