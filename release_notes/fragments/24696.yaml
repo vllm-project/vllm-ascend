@@ -1,0 +1,7 @@
+pr: 24696
+entries:
+  - category: documentation
+    text: >-
+      Backported deployment and feature-guide updates to the v0.34.0 release
+      branch, including model deployment examples, speculative-decoding
+      guidance, context-parallel support tables, and KV-cache/P/D documentation.
