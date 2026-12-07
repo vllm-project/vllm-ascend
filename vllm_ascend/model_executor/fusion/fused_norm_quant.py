@@ -152,6 +152,39 @@ def get_ascend_input_quant_key(
     return key() if callable(key) else key
 
 
+def _rms_norm_dynamic_mx_quant(
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+    epsilon: float,
+    linear: LinearBase,
+) -> PreparedLinearInput:
+    scheme = linear.quant_method.quant_method
+    quantized, scale, _ = torch.ops.npu.npu_rms_norm_dynamic_mx_quant(
+        hidden_states,
+        weight,
+        epsilon=epsilon,
+        dst_type=torch.float8_e4m3fn,
+        scale_alg=scheme.dynamic_mx_quant_scale_alg,
+    )
+    return PreparedLinearInput(quantized, scale, hidden_states.dtype)
+
+
+@lru_cache(maxsize=1)
+def _fused_rms_norm_quant_producers():
+    profile = get_current_hardware_profile()
+    compilation_config = get_ascend_config().ascend_compilation_config
+
+    producers: dict[QuantKey, Callable] = {}
+    if (
+        profile.supports(HardwareCapability.GRAPH_NORM_QUANT_FUSION)
+        and compilation_config.fuse_norm_quant
+        and not envs.VLLM_BATCH_INVARIANT
+        and profile.supports(HardwareCapability.DYNAMIC_MX_QUANT_FUSION)
+    ):
+        producers[kMxfp8Dynamic] = _rms_norm_dynamic_mx_quant
+    return MappingProxyType(producers)
+
+
 def fused_rms_norm_mx_quant(
     hidden_states: torch.Tensor,
     weight: torch.Tensor,
@@ -159,8 +192,9 @@ def fused_rms_norm_mx_quant(
     linear: LinearBase,
 ) -> PreparedLinearInput | None:
     scheme = getattr(getattr(linear, "quant_method", None), "quant_method", None)
+    producer = _fused_rms_norm_quant_producers().get(kMxfp8Dynamic)
     if (
-        kMxfp8Dynamic not in _fused_norm_quant_producers()
+        producer is None
         or epsilon not in (1e-5, 1e-6)
         or get_ascend_input_quant_key(linear) != kMxfp8Dynamic
         or getattr(linear, "custom_op", None) is not None
@@ -172,11 +206,4 @@ def fused_rms_norm_mx_quant(
     ):
         return None
 
-    quantized, scale, _ = torch.ops.npu.npu_rms_norm_dynamic_mx_quant(
-        hidden_states,
-        weight,
-        epsilon=epsilon,
-        dst_type=torch.float8_e4m3fn,
-        scale_alg=scheme.dynamic_mx_quant_scale_alg,
-    )
-    return PreparedLinearInput(quantized, scale, hidden_states.dtype)
+    return producer(hidden_states, weight, epsilon, linear)
