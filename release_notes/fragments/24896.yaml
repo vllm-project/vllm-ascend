@@ -1,0 +1,7 @@
+pr: 24896
+entries:
+  - category: bugfix
+    text: >-
+      Fixed cache setup failures and excessive shared-cache block reservations
+      when running Kimi K3.1 with GQA sliding-window draft models on vLLM 0.34.0.
+      No configuration changes are required.
