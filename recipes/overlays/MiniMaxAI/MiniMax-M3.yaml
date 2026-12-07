@@ -355,7 +355,6 @@ presets:
       --additional-config:
         ascend_compilation_config: {enable_static_kernel: false}
         enable_shared_expert_dp: false
-        enable_reduce_sample: false
   ascend_mxfp8_1m_tp8:
     label: 950DT MXFP8 1M TP8
     source: *ascend_1m_source
