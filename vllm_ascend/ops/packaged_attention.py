@@ -18,8 +18,6 @@ from importlib import import_module
 
 import torch
 
-CANN_QLI_MXFP4_QUANT_MODE = 5
-
 
 @cache
 def _get_dsl_ops(name: str):
@@ -230,7 +228,7 @@ def _quant_lightning_indexer_metadata_impl(
         num_heads_k=num_heads_k,
         head_dim=head_dim,
         topk=topk,
-        quant_mode=CANN_QLI_MXFP4_QUANT_MODE,
+        quant_mode=5,  # CANN MXFP4 mode
         mask_mode=mask_mode,
         cmp_ratio=cmp_ratio,
         layout_q=layout_q,
