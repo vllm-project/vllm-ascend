@@ -631,6 +631,9 @@ def test_shared_listener_and_worker_restart(running_proxy):
         time.sleep(0.1)
         public_workers = listeners()
     assert len(public_workers) == workers
+    callback_ports = range(port + 1, port + workers + 1)
+    for callback_port in callback_ports:
+        _wait_http(callback_port, process)
     # Every callback port belongs to exactly one request worker, while the public
     # listener is shared. Callback responses must come from the advertised owner.
     with ThreadPoolExecutor(max_workers=16) as pool:
@@ -638,9 +641,13 @@ def test_shared_listener_and_worker_restart(running_proxy):
     urls = [urlsplit(response["metaserver"]) for response in responses]
     assert all(port + 1 <= url.port <= port + workers and not url.query for url in urls)
     assert all(response["callback_statuses"] == [200] for response in responses)
-    assert {url.port for url in urls} == set(range(port + 1, port + workers + 1))
-    for callback_port in range(port + 1, port + workers + 1):
-        _wait_http(callback_port, process)
+    # Shared-socket scheduling need not send this finite batch to every worker.
+    # Each dedicated listener serves the same app, so target it to verify every
+    # worker's advertised callback address and complete D -> worker -> P flow.
+    for callback_port in callback_ports:
+        response = _completion(callback_port).json()
+        assert urlsplit(response["metaserver"]).port == callback_port
+        assert response["callback_statuses"] == [200]
     previous_pids = {child.pid for child in public_workers}
     public_workers[0].kill()
     deadline = time.monotonic() + 30
@@ -650,10 +657,17 @@ def test_shared_listener_and_worker_restart(running_proxy):
         time.sleep(0.1)
     else:
         pytest.fail("worker was not replaced")
+    for callback_port in callback_ports:
+        _wait_http(callback_port, process)
     with ThreadPoolExecutor(max_workers=16) as pool:
         recovered = list(pool.map(lambda _: _completion(port).json(), range(40)))
     assert all(response["callback_statuses"] == [200] for response in recovered)
-    assert {urlsplit(response["metaserver"]).port for response in recovered} == set(range(port + 1, port + workers + 1))
+    recovered_urls = [urlsplit(response["metaserver"]) for response in recovered]
+    assert all(url.port in callback_ports and not url.query for url in recovered_urls)
+    for callback_port in callback_ports:
+        response = _completion(callback_port).json()
+        assert urlsplit(response["metaserver"]).port == callback_port
+        assert response["callback_statuses"] == [200]
 
 
 def _serve_mock_backend(port):
