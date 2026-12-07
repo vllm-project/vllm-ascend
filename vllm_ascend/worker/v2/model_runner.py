@@ -453,8 +453,8 @@ class NPUModelRunner(GPUModelRunner):
         loaded_draft_config = None
         if not is_checkpoint_format or spec is None or spec.draft_model_config is None or spec.prefill_context_kv_only:
             error = "Draft checkpoint reload requires checkpoint-format weights and an active draft model"
-        elif not draft_weights_path.strip():
-            error = "Draft checkpoint reload requires a nonempty draft_weights_path"
+        elif not isinstance(draft_weights_path, str) or not draft_weights_path.strip():
+            error = "Draft checkpoint reload requires a nonempty string draft_weights_path"
         elif self.is_last_pp_rank:
             draft = self.get_draft_model()
             loaded_draft_config = getattr(self.speculator, "draft_vllm_config", None)
@@ -476,13 +476,23 @@ class NPUModelRunner(GPUModelRunner):
             super().reload_weights(weights_iterator, weights_path, is_checkpoint_format)
             return
 
-        assert draft is not None and loaded_draft_config is not None
+        assert spec is not None and draft is not None and loaded_draft_config is not None
         # Reload updates the model path in place. Preserve the speculator's
         # config and keep its draft-specific parallelism and quantization.
-        draft_config = copy(loaded_draft_config)
+        draft_config = spec.apply_draft_eplb_overrides(copy(loaded_draft_config))
         draft_config.model_config = copy(loaded_draft_config.model_config)
         draft_config.load_config = get_draft_load_config(loaded_draft_config)
         draft_config.lora_config = None
+        # Match load_eagle_model's overrides without rebuilding VllmConfig.
+        if spec.moe_backend is not None:
+            draft_config.kernel_config = copy(draft_config.kernel_config)
+            draft_config.kernel_config.moe_backend = spec.moe_backend
+        if spec.attention_backend is not None:
+            draft_config.attention_config = copy(draft_config.attention_config)
+            draft_config.attention_config.backend = spec.attention_backend
+        if spec.kv_cache_dtype is not None:
+            draft_config.cache_config = copy(draft_config.cache_config)
+            draft_config.cache_config.cache_dtype = spec.kv_cache_dtype
         try:
             with set_current_vllm_config(config):
                 reload_weights(config, self.get_model(), weights_iterator, weights_path, is_checkpoint_format)

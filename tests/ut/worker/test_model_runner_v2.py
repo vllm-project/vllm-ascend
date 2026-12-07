@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 import torch
 from vllm import envs
-from vllm.config import CompilationMode, CUDAGraphMode, ParallelConfig, VllmConfig
+from vllm.config import CompilationMode, CUDAGraphMode, ParallelConfig, SpeculativeConfig, VllmConfig
 from vllm.config.attention import AttentionConfig
 from vllm.config.offload import OffloadConfig, PrefetchOffloadConfig
 from vllm.model_executor.layers.attention import MLAAttention
@@ -18,6 +18,7 @@ from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.offloader.base import NoopOffloader, get_offloader, set_offloader
 from vllm.model_executor.offloader.base import create_offloader as create_vllm_offloader
 from vllm.sequence import IntermediateTensors
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu import model_runner as vllm_model_runner
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
@@ -126,8 +127,10 @@ def test_reload_joint_checkpoints_rejects_vllm_release_before_loading(is_last_pp
 
 
 @pytest.mark.skipif(vllm_version_is("0.34.0"), reason="Joint reload requires verified vLLM main")
-@pytest.mark.parametrize("draft_fails", [False, True])
-def test_reload_joint_checkpoints_preserves_draft_config_and_refreshes_caches(draft_fails):
+@pytest.mark.parametrize("case", ["success", "load_failure", "draft_eplb_disabled", "draft_redundancy"])
+def test_reload_joint_checkpoints_preserves_draft_config_and_refreshes_caches(case):
+    draft_fails = case == "load_failure"
+    override_backends = case == "draft_eplb_disabled"
     runner = _make_runner()
     runner.is_last_pp_rank = True
     draft = torch.nn.Module()
@@ -137,13 +140,25 @@ def test_reload_joint_checkpoints_preserves_draft_config_and_refreshes_caches(dr
     runner.reset_encoder_cache = Mock()
     runner.reset_mm_cache = Mock()
     draft_model_config = SimpleNamespace(model="/draft")
-    runner.vllm_config.speculative_config = SimpleNamespace(
-        draft_model_config=draft_model_config,
-        prefill_context_kv_only=False,
-    )
+    spec = object.__new__(SpeculativeConfig)
+    spec.draft_model_config = draft_model_config
+    spec.prefill_context_kv_only = False
+    spec.draft_enable_eplb = not override_backends
+    spec.resolved_draft_num_redundant_experts = 2 if case == "draft_redundancy" else None
+    spec.moe_backend = "triton" if override_backends else None
+    spec.attention_backend = AttentionBackendEnum.TRITON_ATTN if override_backends else None
+    spec.kv_cache_dtype = "fp8" if override_backends else None
+    runner.vllm_config.speculative_config = spec
     loaded_draft_config = object.__new__(VllmConfig)
     loaded_draft_config.model_config = draft_model_config
-    loaded_draft_config.parallel_config = ParallelConfig()
+    loaded_draft_config.parallel_config = ParallelConfig(
+        tensor_parallel_size=2, enable_expert_parallel=True, distributed_executor_backend="mp"
+    )
+    loaded_draft_config.parallel_config.enable_eplb = True
+    loaded_draft_config.parallel_config.eplb_config.num_redundant_experts = 4
+    loaded_draft_config.kernel_config = SimpleNamespace(moe_backend="auto")
+    loaded_draft_config.attention_config = SimpleNamespace(backend=AttentionBackendEnum.FLASH_ATTN)
+    loaded_draft_config.cache_config = SimpleNamespace(cache_dtype="auto")
     loaded_draft_config.load_config = Mock()
     loaded_draft_config.quant_config = Mock()
     loaded_draft_config.lora_config = Mock()
@@ -163,6 +178,8 @@ def test_reload_joint_checkpoints_preserves_draft_config_and_refreshes_caches(dr
     ops.reload_weights.side_effect = reload_checkpoint
     with (
         patch.object(VllmConfig, "__post_init__", side_effect=AssertionError("config was reinitialized")),
+        patch("vllm.config.parallel.current_platform.supports_eplb", return_value=True),
+        patch("vllm.config.parallel.current_platform.check_and_update_eplb_config"),
         patch.object(ascend_model_runner, "set_current_vllm_config", return_value=nullcontext()),
         patch.object(ascend_model_runner, "get_draft_load_config", return_value=draft_load_config) as get_load_config,
         patch.object(ascend_model_runner, "reload_weights", ops.reload_weights),
@@ -177,7 +194,22 @@ def test_reload_joint_checkpoints_preserves_draft_config_and_refreshes_caches(dr
     assert draft_config is not loaded_draft_config
     assert draft_config.model_config.model == "/draft-B"
     assert loaded_draft_config.model_config.model == "/draft"
-    assert draft_config.parallel_config is loaded_draft_config.parallel_config
+    assert draft_config.parallel_config.enable_eplb is spec.draft_enable_eplb
+    assert draft_config.parallel_config.eplb_config.num_redundant_experts == {
+        "draft_eplb_disabled": 0,
+        "draft_redundancy": 2,
+    }.get(case, 4)
+    assert draft_config.parallel_config.tensor_parallel_size == loaded_draft_config.parallel_config.tensor_parallel_size
+    assert loaded_draft_config.parallel_config.enable_eplb
+    assert loaded_draft_config.parallel_config.eplb_config.num_redundant_experts == 4
+    assert draft_config.kernel_config.moe_backend == ("triton" if override_backends else "auto")
+    assert draft_config.attention_config.backend is (
+        AttentionBackendEnum.TRITON_ATTN if override_backends else AttentionBackendEnum.FLASH_ATTN
+    )
+    assert draft_config.cache_config.cache_dtype == ("fp8" if override_backends else "auto")
+    assert loaded_draft_config.kernel_config.moe_backend == "auto"
+    assert loaded_draft_config.attention_config.backend is AttentionBackendEnum.FLASH_ATTN
+    assert loaded_draft_config.cache_config.cache_dtype == "auto"
     assert draft_config.quant_config is loaded_draft_config.quant_config
     assert draft_config.load_config is draft_load_config
     assert draft_config.lora_config is None
@@ -190,6 +222,36 @@ def test_reload_joint_checkpoints_preserves_draft_config_and_refreshes_caches(dr
     assert runner.on_target_weights_replaced.call_count == (0 if draft_fails else 1)
     runner.reset_encoder_cache.assert_called_once_with()
     runner.reset_mm_cache.assert_called_once_with()
+
+
+@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="Joint reload requires verified vLLM main")
+@pytest.mark.parametrize(
+    ("checkpoint_format", "with_spec_config", "prefill_only", "draft_path", "message"),
+    [
+        (False, True, False, "/draft", "checkpoint-format"),
+        (True, False, False, "/draft", "active draft model"),
+        (True, True, True, "/draft", "active draft model"),
+        (True, True, False, " ", "nonempty string"),
+        (True, True, False, 1, "nonempty string"),
+    ],
+)
+def test_reload_joint_checkpoints_rejects_invalid_inputs(
+    checkpoint_format, with_spec_config, prefill_only, draft_path, message
+):
+    runner = _make_runner()
+    runner.vllm_config.speculative_config = (
+        SimpleNamespace(draft_model_config=object(), prefill_context_kv_only=prefill_only) if with_spec_config else None
+    )
+    with (
+        patch.object(GPUModelRunner, "reload_weights", autospec=True) as target_reload,
+        patch.object(ascend_model_runner, "reload_weights") as joint_reload,
+        pytest.raises(ValueError, match=message),
+    ):
+        runner.reload_weights(
+            weights_path="/target", is_checkpoint_format=checkpoint_format, draft_weights_path=draft_path
+        )
+    target_reload.assert_not_called()
+    joint_reload.assert_not_called()
 
 
 @pytest.mark.skipif(vllm_version_is("0.34.0"), reason="Joint reload requires verified vLLM main")
