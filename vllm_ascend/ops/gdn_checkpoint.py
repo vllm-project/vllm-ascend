@@ -3,6 +3,7 @@
 """GDN checkpoint export from FP32 chunk-start recurrent states."""
 
 import torch
+from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import logger
 
 from vllm_ascend.ascend_config import get_ascend_config
@@ -32,6 +33,7 @@ def initialize_gdn_checkpoints(layer) -> None:
     config = layer.vllm_config
     if (
         get_mamba_cache_mode(config.cache_config) != "align"
+        or config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL
         or config.parallel_config.prefill_context_parallel_size != 1
         or config.model_config.dtype != torch.bfloat16
         or config.parallel_config.use_ubatching
@@ -46,10 +48,7 @@ def initialize_gdn_checkpoints(layer) -> None:
         )
         return
     from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointExporter
-    from vllm.v1.kv_cache_interface import MambaSpec
 
-    if "num_prefill_checkpoint_blocks" not in MambaSpec.__dataclass_fields__:
-        raise ValueError("GDN internal checkpoints require vLLM with PR #60050")
     layer._ascend_internal_checkpoint_enabled = True
     layer.register_buffer("_ascend_checkpoint_workspace", None, persistent=False)
     layer._checkpoint_alignment = GDN_CHECKPOINT_ALIGNMENT

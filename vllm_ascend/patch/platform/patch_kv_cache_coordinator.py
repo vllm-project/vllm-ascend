@@ -269,6 +269,21 @@ class AscendHybridKVCacheCoordinator(HybridKVCacheCoordinator):
         # of typical ~2K prompts, pinning P-side prefix hits to 0.
         kv_transfer_config = getattr(kv_cache_config, "kv_transfer_config", None)
         self.skips_eagle_block_drop = _skips_eagle_block_drop(kv_transfer_config)
+        if (
+            kv_transfer_config is None
+            and self.enable_partial_hash_hits
+            and any(
+                isinstance(manager.kv_cache_spec, MambaSpec)
+                and manager.kv_cache_spec.mamba_type.name == "GDN_ATTN"
+                and manager.kv_cache_spec.num_prefill_checkpoint_blocks
+                for manager in self.single_type_managers
+            )
+        ):
+            # Standalone lookup already bypasses the EAGLE block drop.
+            # Full attention and GDN must publish the same resume boundary.
+            for manager in self.single_type_managers:
+                if isinstance(manager.kv_cache_spec, FullAttentionSpec):
+                    manager.use_eagle = False
         # Keep Mamba checkpoint writes on the same boundary as prefill split
         # and cache lookup. Only roles using EAGLE replay need the block drop.
         if use_eagle and not self.skips_eagle_block_drop:
@@ -630,34 +645,12 @@ class _NativeHybridKVCacheCoordinator(upstream.HybridKVCacheCoordinator):
 
 
 def _get_native_kv_cache_coordinator(
-    kv_cache_config,
-    max_model_len,
-    max_in_flight_tokens,
-    enable_caching,
-    enable_kv_cache_events,
-    dcp_world_size,
-    pcp_world_size,
-    scheduler_block_size,
-    hash_block_size,
-    metrics_collector=None,
-    num_hash_lookahead_tokens=0,
-    allow_partial_hash_hits=True,
+    kv_cache_config, max_model_len, max_in_flight_tokens, enable_caching, *args, **kwargs
 ):
-    # Bounded-replay SWA can allocate private pages without caching a prefix.
+    # Forward the caller's topology arguments: newer Core no longer passes pcp_world_size.
     has_cacheable_groups = any(group.prefix_cacheable for group in kv_cache_config.kv_cache_groups)
     return _native_factory(
-        kv_cache_config,
-        max_model_len,
-        max_in_flight_tokens,
-        enable_caching and has_cacheable_groups,
-        enable_kv_cache_events,
-        dcp_world_size,
-        pcp_world_size,
-        scheduler_block_size,
-        hash_block_size,
-        metrics_collector,
-        num_hash_lookahead_tokens,
-        allow_partial_hash_hits,
+        kv_cache_config, max_model_len, max_in_flight_tokens, enable_caching and has_cacheable_groups, *args, **kwargs
     )
 
 

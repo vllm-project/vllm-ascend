@@ -47,6 +47,7 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionMetadataBuilder
+from vllm_ascend.core.kv_cache_compat import HAS_DETACHED_MAMBA_CHECKPOINTS
 from vllm_ascend.utils import model_uses_kimi_kda, model_uses_kpool_indexer
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
@@ -595,12 +596,19 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         if max_query_len is None:
             max_query_len = input_batch.num_scheduled_tokens.max().item()
         build_groups, followers = attn_groups, []
-        if pcp_context is None and len(attn_groups) > 1:
+        checkpoints = getattr(input_batch, "mamba_prefill_checkpoints", None)
+        if HAS_DETACHED_MAMBA_CHECKPOINTS:
+            model_specific_metadata.mamba_prefill_checkpoints = checkpoints
+        if checkpoints:
+            if for_capture or pcp_context is not None or cudagraph_mode == CUDAGraphMode.FULL:
+                raise RuntimeError("GDN prefill checkpoint expects uncaptured standalone prefill")
+        elif pcp_context is None and len(attn_groups) > 1:
             build_groups, followers = _partition_gdn_groups(attn_groups)
         xlite_enabled = getattr(self, "_xlite_graph_enabled", False)
         decoder_replay = getattr(self, "decoder_replay", None)
         metadata = build_attn_metadata(
             attn_groups=build_groups,
+            mamba_prefill_checkpoints=None if HAS_DETACHED_MAMBA_CHECKPOINTS else checkpoints,
             num_reqs=num_reqs,
             num_actual_reqs=input_batch.num_reqs,
             num_tokens=num_tokens,

@@ -33,6 +33,8 @@ from vllm.v1.attention.backends.utils import (
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 
+from vllm_ascend.attention.mamba_checkpoint import build_mamba_prefill_checkpoints
+from vllm_ascend.core.kv_cache_compat import HAS_DETACHED_MAMBA_CHECKPOINTS
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin
 from vllm_ascend.ops.triton.fla.utils import (
@@ -439,7 +441,13 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         self._ascend_gdn_checkpoints = (
             bool(layer_names)
             and all(getattr(context.get(name), "_ascend_internal_checkpoint_enabled", False) for name in layer_names)
-            and bool(getattr(kv_cache_spec, "num_prefill_checkpoint_blocks", 0))
+            and bool(
+                self.checkpoint_alignment
+                if HAS_DETACHED_MAMBA_CHECKPOINTS
+                else getattr(
+                    kv_cache_spec, "num_prefill_checkpoint_blocks", getattr(self, "checkpoint_alignment", None)
+                )
+            )
         )
         if getattr(kv_cache_spec, "num_prefill_checkpoint_blocks", 0) and not self._ascend_gdn_checkpoints:
             raise ValueError("Internal GDN checkpoint specs require Ascend-owned checkpoint-capable layers")
@@ -1234,6 +1242,9 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         checkpoint = None
         active_prefill_rows = None
         non_spec_chunked_prefill_metadata: GDNChunkedPrefillMetadata | None = None
+        mamba_prefill_checkpoints = getattr(m, "mamba_prefill_checkpoints", None)
+        if mamba_prefill_checkpoints and (not num_prefills or not self._ascend_gdn_checkpoints):
+            raise RuntimeError("GDN prefill checkpoint has no eligible prefill rows")
         if num_prefills > 0:
             if spec_sequence_masks is None and num_decodes > 0:
                 assert non_spec_query_start_loc is not None
@@ -1267,10 +1278,12 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                         (prefill_query_start_loc_cpu[:1], prefill_query_start_loc_cpu[1:][live_rows])
                     )
                     prefill_query_start_loc = prefill_query_start_loc_cpu.to(query_start_loc.device, non_blocking=True)
-                checkpoint = self.checkpoint_builder.build(m, prefill_rows)
-                if checkpoint is not None:
-                    # Do not round at a boundary without a reserved cache page.
-                    checkpoint.checkpoint_offsets.masked_fill_(checkpoint.state_indices == NULL_BLOCK_ID, 0)
+                if HAS_DETACHED_MAMBA_CHECKPOINTS:
+                    checkpoint = self.checkpoint_builder.build(m, prefill_rows)
+                else:
+                    checkpoint = build_mamba_prefill_checkpoints(
+                        self.checkpoint_builder, m, prefill_rows, mamba_prefill_checkpoints
+                    )
             if self._USE_COMMON_KERNEL_METADATA:
                 non_spec_chunked_prefill_metadata = _build_non_spec_chunked_prefill_metadata(
                     self,
