@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from vllm.config import KVTransferConfig
 
 from vllm_ascend.distributed.kv_transfer.kv_p2p import mooncake_connector as v1
 from vllm_ascend.distributed.kv_transfer.kv_p2p import mooncake_d2rh_connector as d2rh
@@ -14,7 +15,9 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p import mooncake_d2rh_connector a
 @pytest.mark.parametrize("module", [v1, d2rh])
 @pytest.mark.parametrize("role", [v1.KVConnectorRole.SCHEDULER, v1.KVConnectorRole.WORKER])
 def test_facade_inherits_dispatch_and_selects_correct_implementation(module, role):
-    config = SimpleNamespace(kv_transfer_config=SimpleNamespace(engine_id="engine"))
+    config = SimpleNamespace(
+        kv_transfer_config=KVTransferConfig(kv_connector="MooncakeConnectorV1", kv_role="kv_both", engine_id="engine")
+    )
     cache = object()
     with (
         patch.object(module, "MooncakeConnectorScheduler") as scheduler,

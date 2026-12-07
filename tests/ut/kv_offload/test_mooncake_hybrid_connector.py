@@ -330,6 +330,32 @@ class TestHybridKVCacheRecvingThreadDispatch(unittest.TestCase):
         thread.executor.submit.assert_called_once_with(thread._handle_peer_requests, peer_key)
 
 
+class TestHybridLocalOnlyRouting(unittest.TestCase):
+    def _request(self, params):
+        return MockRequest("req", [1, 2, 3], params, RequestStatus.WAITING_FOR_REMOTE_KVS)
+
+    def test_local_only_clears_pull_flags_without_delegating(self):
+        connector = MooncakeConnector.__new__(MooncakeConnector)
+        connector._local_only = True
+        connector.connector_scheduler = MagicMock()
+        params = {"do_remote_prefill": True, "do_remote_decode": True}
+        connector.on_new_request(self._request(params))
+        self.assertFalse(params["do_remote_prefill"])
+        self.assertFalse(params["do_remote_decode"])
+        connector.connector_scheduler.on_new_request.assert_not_called()
+
+    def test_preserve_mode_delegates_to_scheduler(self):
+        connector = MooncakeConnector.__new__(MooncakeConnector)
+        connector._local_only = False
+        connector.connector_scheduler = MagicMock()
+        params = {"do_remote_prefill": True, "do_remote_decode": True}
+        request = self._request(params)
+        connector.on_new_request(request)
+        connector.connector_scheduler.on_new_request.assert_called_once_with(request)
+        self.assertTrue(params["do_remote_prefill"])
+        self.assertTrue(params["do_remote_decode"])
+
+
 class TestMooncakeHybridConnectorWorker(unittest.TestCase):
     def setUp(self):
         for patcher in (

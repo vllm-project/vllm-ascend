@@ -1292,6 +1292,9 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
         super().__init__(vllm_config, role, kv_cache_config)
         self.engine_id = vllm_config.kv_transfer_config.engine_id
         self._connector_metadata = MooncakeConnectorMetadata()
+        self._local_only = (
+            vllm_config.kv_transfer_config.get_from_extra_config("legacy_pull_mode", "preserve") == "local_only"
+        )
 
         if role == KVConnectorRole.SCHEDULER:
             self.connector_scheduler: MooncakeConnectorScheduler | None = MooncakeConnectorScheduler(
@@ -1308,6 +1311,12 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
         return self._kv_cache_config.transfer_group_ids
 
     def on_new_request(self, request: "Request") -> None:
+        if getattr(self, "_local_only", False):
+            params = request.kv_transfer_params
+            if params is not None:
+                params["do_remote_prefill"] = False
+                params["do_remote_decode"] = False
+            return
         assert self.connector_scheduler is not None
         self.connector_scheduler.on_new_request(request)
 

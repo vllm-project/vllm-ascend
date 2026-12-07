@@ -448,6 +448,22 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
 
     def on_new_request(self, request: "Request") -> None:
         """Track remote KV leases from scheduler admission until receive completion."""
+        # Test helpers build this facade with __new__ and do not set the
+        # config; a missing config means "not configured", never "local_only".
+        kv_transfer_config = getattr(self, "kv_transfer_config", None)
+        if (
+            kv_transfer_config is not None
+            and kv_transfer_config.get_from_extra_config("legacy_pull_mode", "preserve") == "local_only"
+        ):
+            # Cold-start guard: clear the pull flags before the base scheduler
+            # truncates or this class takes a lease / starts heartbeating.
+            params = request.kv_transfer_params
+            if params is not None:
+                if params.get("do_remote_prefill") and not params.get("do_virtual", False):
+                    self._ack_unstarted_remote_prefill(params)
+                params["do_remote_prefill"] = False
+                params["do_remote_decode"] = False
+            return
         super().on_new_request(request)
         params = request.kv_transfer_params
         if (
@@ -617,6 +633,19 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
             transfer_block_ids.append(blocks)
         return tuple(transfer_block_ids)
 
+    def _ack_unstarted_remote_prefill(self, params: dict[str, Any]) -> None:
+        if params.get("remote_block_ids"):
+            required_remote_fields = ("remote_host", "remote_port", "remote_request_id")
+            if all(field in params for field in required_remote_fields):
+                if self._recving_thread is None:
+                    raise RuntimeError("Producer Mooncake scheduler cannot acknowledge a receive request")
+                self._recving_thread.add_request(
+                    params["remote_host"], params["remote_port"], params["remote_request_id"]
+                )
+            else:
+                logger.warning("Got invalid KVTransferParams. params=%s.", params)
+        params["do_remote_prefill"] = False
+
     def request_finished(
         self,
         request: "Request",
@@ -646,20 +675,10 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
             # Allocation clears this flag before starting a READ. A rejected
             # or cancelled request that still has it never started receiving,
             # so notify P directly instead of leaving its blocks pinned.
-            if params.get("remote_block_ids"):
-                required_remote_fields = ("remote_host", "remote_port", "remote_request_id")
-                if all(field in params for field in required_remote_fields):
-                    if self._recving_thread is None:
-                        raise RuntimeError("Producer Mooncake scheduler cannot acknowledge a receive request")
-                    self._recving_thread.add_request(
-                        params["remote_host"], params["remote_port"], params["remote_request_id"]
-                    )
-                else:
-                    logger.warning("Got invalid KVTransferParams. params=%s.", params)
             # Make repeated finish callbacks harmless, including zero-block
             # requests. Transfers already handed to workers use their normal
             # aggregated receive-completion notification instead.
-            params["do_remote_prefill"] = False
+            self._ack_unstarted_remote_prefill(params)
             return False, None
 
         if (
