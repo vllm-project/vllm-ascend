@@ -1,0 +1,7 @@
+pr: 24834
+entries:
+  - category: performance
+    text: >-
+      Kimi K3.1 decode on Ascend A3 can pad unaligned KDA output rows in a
+      single pass before reduce-scatter when sequence parallelism is enabled
+      and the output projection and collective run separately.
