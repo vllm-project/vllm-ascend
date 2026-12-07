@@ -127,6 +127,7 @@ def test_push_advertises_the_worker_layout(configuration):
             "threading": threading,
             "queue": queue,
             "SizedDict": Mock(),
+            "TRANSFER_PARTITION_CACHE_MAX_SIZE": 160_000,
         },
         OWNER,
     )
