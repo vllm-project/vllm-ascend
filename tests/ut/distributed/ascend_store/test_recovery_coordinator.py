@@ -494,8 +494,13 @@ def test_store_mask_excludes_mamba_groups_lookup_unaffected():
     assert masks[0] == [True] * 4  # full attn stays dense
     assert masks[1] == [False] * 4
 
-    coord = _make_coord(groups, hash_block_size=16, retention_interval=32, enable_partial_hash_hits=True)
-    assert coord.store_mask(64)[1] == [False] * 4
+    periodic = _make_coord(groups, hash_block_size=16, retention_interval=32, enable_partial_hash_hits=True)
+    if vllm_version_is("0.34.0"):
+        assert periodic.store_mask(64)[1] == [False] * 4
+        assert periodic.lookup_mask(64)[1] is None
+    else:
+        with pytest.raises(ValueError, match="must be 0 or None"):
+            periodic.store_mask(64)
 
     assert coord.lookup_mask(64)[1] is None
 
