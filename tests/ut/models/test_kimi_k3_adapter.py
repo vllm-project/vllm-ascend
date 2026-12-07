@@ -823,7 +823,9 @@ def test_k3_dspark_post_process_rotates_projection_and_target_boundaries(tmp_pat
     model = AscendK3DSparkForCausalLM.__new__(AscendK3DSparkForCausalLM)
     nn.Module.__init__(model)
     model._owns_embed_tokens = False
-    model.model = nn.Module()
+    model.model = AscendK3DSparkModel.__new__(AscendK3DSparkModel)
+    nn.Module.__init__(model.model)
+    model.model.layers = nn.ModuleList()
     model.model.context_proj = nn.Linear(4, 2, bias=False)
     model.model.context_norm = nn.LayerNorm(2)
     model.model.embed_tokens = nn.Linear(2, 3, bias=False)

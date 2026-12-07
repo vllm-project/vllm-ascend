@@ -194,6 +194,36 @@ def test_dspark_lmhead_aligns_collective_rows_and_trims_logits(monkeypatch, num_
             assert model.compute_draft_logits is compute_logits
 
 
+def test_dspark_lmhead_full_capture_uses_bucket_and_restores_eager_capacity(monkeypatch):
+    spec = AscendDSparkSpeculator.__new__(AscendDSparkSpeculator)
+    spec.max_num_reqs, spec.num_speculative_steps = 4, 2
+    model = torch.nn.Module()
+    sizes = []
+
+    def logits(hidden):
+        sizes.append(hidden.shape[0])
+        return hidden
+
+    model.compute_draft_logits = logits
+    monkeypatch.setattr(dspark_module, "lmhead_tp_enable", lambda: True)
+    spec._lmhead_tp_wrap_draft_logits(model)
+    spec.model = dspark_module.ModelWithContext(model, True)
+    mode = dspark_module.CUDAGraphMode
+    spec.query_cudagraph_manager = SimpleNamespace(_capture_descs={mode.FULL: [object()]})
+    hidden = torch.ones(3, 2)
+
+    def sample(self, *args):
+        torch.testing.assert_close(self.model.compute_draft_logits(hidden), hidden)
+
+    monkeypatch.setattr(DSparkSpeculator, "_generate_draft", sample)
+    spec._generate_draft(2, 4, None, None, None)
+    spec.query_cudagraph_manager._capture_descs[mode.PIECEWISE] = [object()]
+    spec._generate_draft(2, 4, None, None, None)
+    spec.model = model
+    model.compute_draft_logits(hidden)
+    assert sizes == [4, 8, 8]
+
+
 def test_dspark_adaptive_verification_with_lmhead_tp(monkeypatch):
     spec = AscendDSparkSpeculator.__new__(AscendDSparkSpeculator)
     spec.max_num_reqs, spec.num_speculative_steps = 4, 2

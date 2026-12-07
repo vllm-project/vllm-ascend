@@ -20,7 +20,9 @@ def draft_model():
     nn.Module.__init__(model)
     model.config = SimpleNamespace(vocab_size=4, hidden_size=2)
     model.draft_model_config = SimpleNamespace(dtype=torch.float32)
-    model.model = nn.Module()
+    model.model = kimi_k3_dspark.AscendK3DSparkModel.__new__(kimi_k3_dspark.AscendK3DSparkModel)
+    nn.Module.__init__(model.model)
+    model.model.layers = nn.ModuleList()
     model.model.context_proj = nn.Linear(2, 2, bias=False)
     model.lm_head = None
     model._owns_embed_tokens = False

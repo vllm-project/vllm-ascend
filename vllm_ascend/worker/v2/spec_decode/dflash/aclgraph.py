@@ -84,30 +84,18 @@ class DFlashAclGraphManager(AscendGraphManagerMixin, DFlashCudaGraphManager):
         one the installed vLLM expects.
         """
         prepare_kwargs: dict[str, Any] = {"prepare_forward": prepare_forward}
-        full_only_capture = bool(self._capture_descs.get(CUDAGraphMode.FULL)) and not self._capture_descs.get(
-            CUDAGraphMode.PIECEWISE
-        )
-        prev_full_capture = (
-            getattr(self.speculator, "_dspark_capturing_full_graph", False) if self.speculator is not None else False
-        )
-        if self.speculator is not None:
-            self.speculator._dspark_capturing_full_graph = full_only_capture
-        try:
-            with communicator_switch(), model_capture_wrapper(self.speculator, False):
-                super().capture(
-                    forward_fn,
-                    input_buffers,
-                    block_tables,
-                    attn_groups,
-                    kv_cache_config,
-                    max_model_len,
-                    causal=causal,
-                    progress_bar_desc=progress_bar_desc,
-                    **prepare_kwargs,
-                )
-        finally:
-            if self.speculator is not None:
-                self.speculator._dspark_capturing_full_graph = prev_full_capture
+        with communicator_switch(), model_capture_wrapper(self.speculator, False):
+            super().capture(
+                forward_fn,
+                input_buffers,
+                block_tables,
+                attn_groups,
+                kv_cache_config,
+                max_model_len,
+                causal=causal,
+                progress_bar_desc=progress_bar_desc,
+                **prepare_kwargs,
+            )
 
     def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """Override run_fullgraph to update full graph params in run_fullgraph."""

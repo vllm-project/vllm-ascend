@@ -41,6 +41,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context impor
 )
 from vllm_ascend.utils import embedding_tp_enable, lmhead_tp_enable, lmhead_tp_max_num_logits, vllm_version_is
 from vllm_ascend.worker.dcp_utils import DCPManager
+from vllm_ascend.worker.v2.aclgraph_utils import ModelWithContext
 from vllm_ascend.worker.v2.attn_utils import (
     build_attn_metadata_factory,
     build_attn_metadata_wrapper,
@@ -129,9 +130,8 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         ``compute_draft_logits`` (inside upstream ``_sample_sequential`` /
         ``_sample_sequential_topk``), which bypasses the mixin's
         speculator-level logits hook. Wrap the method instead of overriding the
-        sampling loop: every rank feeds the group-agreed capacity
-        (``max_num_reqs * num_speculative_steps``) into the LM-head
-        collectives, then the logits are trimmed back to the real rows.
+        sampling loop. All ranks pad to the agreed graph bucket or the
+        full capacity, then trim the logits back to the real rows.
         """
         if not lmhead_tp_enable():
             return
@@ -141,14 +141,13 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
 
         def aligned(hidden_states: torch.Tensor) -> torch.Tensor:
             num_logits = hidden_states.shape[0]
-            pad_cap = getattr(self, "_dspark_lmhead_pad_size", None) or capacity
-            if num_logits > pad_cap:
-                pad_cap = capacity
-            if num_logits > pad_cap:
+            if num_logits > capacity:
                 raise ValueError(
                     f"lmhead TP DSpark draft rows ({num_logits}) exceed the group-agreed "
-                    f"capacity ({pad_cap} = max_num_reqs * num_speculative_steps)."
+                    f"capacity ({capacity} = max_num_reqs * num_speculative_steps)."
                 )
+            bucket = getattr(self, "_dspark_lmhead_pad_size", None)
+            pad_cap = bucket if bucket is not None and num_logits <= bucket <= capacity else capacity
             padded = hidden_states
             if num_logits < pad_cap:
                 # Zero rows carry no draft token; they are trimmed back off.
@@ -166,27 +165,16 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         num_tokens_across_dp: torch.Tensor | None,
         cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
     ) -> None:
-        # In FULL ACLGraph capture/replay, dispatch_cg_and_sync_dp guarantees every
-        # DP rank runs the identical bucket num_reqs, so lmhead_tp needs no extra
-        # padding up to max_num_reqs * num_speculative_steps. Eager keeps full cap.
         previous = getattr(self, "_dspark_lmhead_pad_size", None)
-        # CudaGraphManager.capture() invokes forward_fn(CUDAGraphMode.NONE) for
-        # both warmup and torch.npu.graph capture of FULL descriptors, so check
-        # _dspark_capturing_full_graph and is_current_stream_capturing() as well.
-        is_full_graph = (
-            cudagraph_runtime_mode == CUDAGraphMode.FULL
-            or getattr(self, "_dspark_capturing_full_graph", False)
-            or (hasattr(torch, "npu") and torch.npu.is_current_stream_capturing())
-        )
-        if lmhead_tp_enable() and is_full_graph:
-            self._dspark_lmhead_pad_size = min(
-                lmhead_tp_max_num_logits(self.max_num_reqs, self.num_speculative_steps),
-                max(1, num_reqs) * self.num_speculative_steps,
-            )
-        else:
-            self._dspark_lmhead_pad_size = None
-        # In eager/piecewise mode, _build_uniform_attn_metadata has already
-        # finished; launch any deferred KDA commit to overlap with draft forward.
+        self._dspark_lmhead_pad_size = None
+        if lmhead_tp_enable():
+            full_graph = cudagraph_runtime_mode == CUDAGraphMode.FULL
+            if cudagraph_runtime_mode == CUDAGraphMode.NONE and isinstance(self.model, ModelWithContext):
+                # The existing capture wrapper also covers warmup, when the callback receives NONE.
+                descs = self.query_cudagraph_manager._capture_descs
+                full_graph = bool(descs.get(CUDAGraphMode.FULL)) and not descs.get(CUDAGraphMode.PIECEWISE)
+            if full_graph:
+                self._dspark_lmhead_pad_size = max(1, num_reqs) * self.num_speculative_steps
         try:
             super()._generate_draft(
                 num_reqs,
