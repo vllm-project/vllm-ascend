@@ -120,7 +120,7 @@ _EXPECTED_CAPABILITIES = {
             HardwareCapability.FLA_GDN_PREFILL,
             HardwareCapability.FLA_GDN_RECURRENT_FUSION,
             HardwareCapability.FLA_GDN_PREFILL_CHUNK32,
-            HardwareCapability.TILELANG_WHOLE_KDA,
+            HardwareCapability.TILELANG_KDA_VERIFY,
             HardwareCapability.FP8_ATTENTION,
             HardwareCapability.INDEXER_QUANT_CACHE,
             HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,

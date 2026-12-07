@@ -41,7 +41,7 @@ from vllm_ascend.models.glm5next.ops.causal_conv1d import causal_conv1d
 from vllm_ascend.models.glm5next.ops.kda import KDA_MAX_RECURRENT_TOKENS, chunk_kda, recurrent_kda
 from vllm_ascend.models.glm5next.recoverssm_config import use_glm_recoverssm
 from vllm_ascend.ops.recurrent_pcp import prepare_recurrent_pcp_config
-from vllm_ascend.ops.tilelang.megaKda.dispatch import supports_whole_kda, try_whole_kda
+from vllm_ascend.ops.tilelang.megaKda.dispatch import supports_fused_kda, try_fused_kda
 from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
 
 if TYPE_CHECKING:
@@ -541,8 +541,8 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         # eager KDA op between captured segments. Other modes can return the
         # op's own output and skip a hidden_size-wide copy per layer.
         self._needs_output_buffer = compilation_config.cudagraph_mode.has_piecewise_cudagraphs()
-        self._enable_whole_kda = supports_whole_kda(self, vllm_config)
-        self._whole_kda_binding = None
+        self._enable_fused_kda = supports_fused_kda(self, vllm_config)
+        self._fused_kda_binding = None
 
     @torch.inference_mode()
     def process_weights_after_loading(self, act_dtype: torch.dtype | None = None) -> None:
@@ -564,7 +564,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             self._merged_conv_weight = merged
         else:
             self._merged_conv_weight.copy_(merged)
-        self._whole_kda_binding = None
+        self._fused_kda_binding = None
 
     def _dt_bias_weight_loader(self, param, loaded_weight):
         shard_size = param.shape[0]
@@ -598,13 +598,6 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         context = get_forward_context()
         attn_metadata_raw = context.attn_metadata
         attn_metadata = attn_metadata_raw.get(self.prefix) if isinstance(attn_metadata_raw, dict) else None
-        if getattr(self, "_enable_whole_kda", False):
-            output = try_whole_kda(self, hidden_states, attn_metadata, context)
-            if output is not None:
-                if output_buffer is None:
-                    return output
-                output_buffer.copy_(output)
-                return None
         pcp_context = getattr(attn_metadata, "pcp_context", None)
         gather_pcp_tokens = pcp_context is not None and (
             self.is_pcp_decode_sharded or pcp_context.global_batch.has_prefill
@@ -618,6 +611,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             # ranks with no local requests and requests whose owner changes.
             # State heads are sharded across the combined TP and PCP ranks.
             hidden_states = self.pcp_group.all_gather(hidden_states, dim=0)[pcp_context.hidden_restore_idx]
+        fused = False
         if self.projection_tp is not None:
             projections = self.projection_tp.project(self, hidden_states)
             if projections is None:
@@ -659,14 +653,17 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 dtype=hidden_states.dtype,
                 device=hidden_states.device,
             )
-        # Keep the layer's dispatch outside piecewise graph compilation.
-        self._forward_core(
-            qkv_proj_states=qkv,
-            g1=g1,
-            beta=beta,
-            core_attn_out=core_attn_out,
-        )
-        core_attn_out = self.o_norm(core_attn_out, g2)
+            if getattr(self, "_enable_fused_kda", False):
+                fused = try_fused_kda(self, projected, g1, g2, core_attn_out, attn_metadata, context)
+        if not fused:
+            # Keep the layer's dispatch outside piecewise graph compilation.
+            self._forward_core(
+                qkv_proj_states=qkv,
+                g1=g1,
+                beta=beta,
+                core_attn_out=core_attn_out,
+            )
+            core_attn_out = self.o_norm(core_attn_out, g2)
         core_attn_out = core_attn_out.reshape(core_attn_out.size(1), -1)
         use_pcp_reduce_scatter = False
         if gather_pcp_tokens:

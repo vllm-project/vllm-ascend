@@ -1,12 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Substitute WholeKDA at the GLM-5.3-Flash KDA operator boundary."""
+"""Dispatch projected GLM-5.3-Flash gates and QKV to the fused KDA core."""
 
 import torch
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.forward_context import ForwardContext
 from vllm.logger import logger
-from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 
 from vllm_ascend.attention.utils import (
@@ -16,15 +15,15 @@ from vllm_ascend.attention.utils import (
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.tilelang import HAS_TILELANG
 
-_PACKED_INPUTS_KEY = "glm53_flash_whole_kda_inputs"
+_PACKED_INPUTS_KEY = "glm53_flash_fused_kda_inputs"
 _MAX_BATCH = 10
 _MAX_VERIFY_TOKENS = 8
 
 
-def supports_whole_kda(layer, config: VllmConfig) -> bool:
+def supports_fused_kda(layer, config: VllmConfig) -> bool:
     return (
         HAS_TILELANG
-        and get_current_hardware_profile().supports(HardwareCapability.TILELANG_WHOLE_KDA)
+        and get_current_hardware_profile().supports(HardwareCapability.TILELANG_KDA_VERIFY)
         and layer.use_recoverssm
         and layer.tp_size == layer.pcp_size == 1
         and layer.projection_tp is None
@@ -33,33 +32,37 @@ def supports_whole_kda(layer, config: VllmConfig) -> bool:
     )
 
 
-def try_whole_kda(
-    layer, hidden_states: torch.Tensor, metadata: GDNAttentionMetadata | None, context: ForwardContext
-) -> torch.Tensor | None:
+def try_fused_kda(
+    layer,
+    projected: torch.Tensor,
+    f_gate: torch.Tensor,
+    g_gate: torch.Tensor,
+    out: torch.Tensor,
+    metadata: GDNAttentionMetadata | None,
+    context: ForwardContext,
+) -> bool:
     if (
         context.cudagraph_runtime_mode != CUDAGraphMode.NONE
         or not isinstance(metadata, GDNAttentionMetadata)
         or metadata.num_prefills
         or metadata.num_decodes
         or not 1 <= metadata.num_spec_decodes <= _MAX_BATCH
-        or metadata.num_actual_tokens != hidden_states.shape[0]
-        or hidden_states.device.type != "npu"
-        or hidden_states.dtype != torch.bfloat16
-        or not hidden_states.is_contiguous()
+        or metadata.num_actual_tokens != projected.shape[0]
+        or projected.device.type != "npu"
         or layer._merged_conv_weight is None
         or torch.npu.is_current_stream_capturing()
     ):
-        return None
+        return False
 
     batch = metadata.num_spec_decodes
     tokens, remainder = divmod(metadata.num_actual_tokens, batch)
     if remainder or not 2 <= tokens <= min(layer.num_spec + 1, _MAX_VERIFY_TOKENS):
-        return None
+        return False
     records = layer.recoverssm_records
     assert records is not None
     decay_cache, normalized_key_cache = records.decay_cache, records.normalized_key_cache
     if decay_cache is None or normalized_key_cache is None:
-        return None
+        return False
     conv, state = layer.kv_cache
     history = conv.size(-1 if layer._conv_state_dim_first else -2)
     max_accepted = history - 2
@@ -70,61 +73,60 @@ def try_whole_kda(
         or not decay_cache.is_contiguous()
         or not normalized_key_cache.is_contiguous()
     ):
-        return None
-    weights = (
-        (layer.in_proj_qkvbfg_a, (24896, 4096)),
-        (layer.f_b_proj, (8192, 128)),
-        (layer.g_b_proj, (8192, 128)),
-        (layer.o_proj, (4096, 8192)),
-    )
-    if any(
-        not isinstance(module.quant_method, UnquantizedLinearMethod)
-        or module.weight.shape != shape
-        or module.weight.dtype != torch.bfloat16
-        for module, shape in weights
+        return False
+    rows = metadata.num_actual_tokens
+    if (
+        projected.shape != (rows, 24896)
+        or f_gate.shape != (1, rows, 64, 128)
+        or g_gate.shape != (rows, 64, 128)
+        or out.shape != (1, rows, 64, 128)
+        or any(
+            t.dtype != torch.bfloat16 or t.device != conv.device or not t.is_contiguous()
+            for t in (projected, f_gate, g_gate, out)
+        )
     ):
-        return None
+        return False
 
-    from vllm_ascend.ops.tilelang.megaKda.kda import WholeKDA
+    from vllm_ascend.ops.tilelang.megaKda.kda import FusedKDAVerify
 
-    binding = layer._whole_kda_binding
+    binding = layer._fused_kda_binding
     needs_binding = binding is None or binding[0] is not conv or binding[1] is not state or binding[2] is not records
-    if needs_binding and not WholeKDA.supports_tuned_device(hidden_states.device):
-        layer._enable_whole_kda = False
-        return None
+    if needs_binding and not FusedKDAVerify.supports_tuned_device(projected.device):
+        layer._enable_fused_kda = False
+        return False
 
     cache_bounds = (conv.size(0), state.size(0), max_accepted)
-    packed = _get_whole_kda_inputs(context, metadata, tokens, cache_bounds)
+    packed = _get_fused_kda_inputs(context, metadata, tokens, cache_bounds)
     if packed is None:
-        return None
+        return False
 
     if needs_binding:
         try:
-            verify = WholeKDA(layer, records_by_request=True)
+            verify = FusedKDAVerify(layer, records_by_request=True)
         except ValueError as exc:
             logger.warning_once("GLM KDA TileLang cache binding rejected: %s", exc)
-            layer._enable_whole_kda = False
-            return None
-        binding = layer._whole_kda_binding = (conv, state, records, verify)
+            layer._enable_fused_kda = False
+            return False
+        binding = layer._fused_kda_binding = (conv, state, records, verify)
 
     wait_for_kv_layer_from_connector(layer.prefix)
-    output = binding[3](hidden_states, packed)
+    binding[3](projected, f_gate.view(rows, -1), g_gate.view(rows, -1), packed, out.view(rows, -1))
     maybe_save_kv_layer_to_connector(layer.prefix, [])
-    return output
+    return True
 
 
-def _get_whole_kda_inputs(
+def _get_fused_kda_inputs(
     context: ForwardContext, metadata: GDNAttentionMetadata, tokens: int, cache_bounds: tuple[int, int, int]
 ) -> torch.Tensor | None:
     # ForwardContext is recreated for each step, even when metadata buffers are reused.
     cache = context.additional_kwargs.setdefault(_PACKED_INPUTS_KEY, {})
     key = (id(metadata), tokens, cache_bounds)
     if key not in cache:
-        cache[key] = _prepare_whole_kda_inputs(metadata, tokens, cache_bounds)
+        cache[key] = _prepare_fused_kda_inputs(metadata, tokens, cache_bounds)
     return cache[key]
 
 
-def _prepare_whole_kda_inputs(
+def _prepare_fused_kda_inputs(
     metadata: GDNAttentionMetadata, tokens: int, cache_bounds: tuple[int, int, int]
 ) -> torch.Tensor | None:
     batch = metadata.num_spec_decodes

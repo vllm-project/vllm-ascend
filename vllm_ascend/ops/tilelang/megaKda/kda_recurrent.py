@@ -5,18 +5,16 @@
 import tilelang.ascend.language as T
 
 
-def bind_recurrent(compute, B, L, H, D, *, paged, batch_gates, records_by_request, conv_group=None):
+def bind_recurrent(compute, B, L, H, D, *, paged, records_by_request, conv_group=None):
     """Define the standalone and request-ordered TileLang signatures."""
     pitch = 3 * H * D + H + 2 * D
-    gate_shape = (B * L, H * D) if batch_gates else (H // 2, 2 * D, D)
+    gate_shape = (B * L, H * D)
     cs_shape: tuple[object, ...]
     corr_shape: tuple[object, ...]
     kg_shape: tuple[object, ...]
     metadata_shape: tuple[object, ...]
     if paged:
-        cs_shape = (
-            (T.dynamic("conv_blocks"), conv_group, D) if conv_group is not None else (T.dynamic("conv_rows"), D)
-        )
+        cs_shape = (T.dynamic("conv_blocks"), conv_group, D) if conv_group is not None else (T.dynamic("conv_rows"), D)
         state_shape = (T.dynamic("state_rows"), D)
         corr_shape = (T.dynamic("correction_rows"), D)
         kg_shape = (T.dynamic("kg_rows"), 2 * D)
@@ -34,8 +32,8 @@ def bind_recurrent(compute, B, L, H, D, *, paged, batch_gates, records_by_reques
         @T.prim_func
         def main(
             P: T.Tensor((B * L, pitch), "bfloat16"),  # type: ignore[valid-type]
-            WF: T.Tensor(gate_shape, "bfloat16"),  # type: ignore[valid-type]
-            WG: T.Tensor(gate_shape, "bfloat16"),  # type: ignore[valid-type]
+            FGate: T.Tensor(gate_shape, "bfloat16"),  # type: ignore[valid-type]
+            GGate: T.Tensor(gate_shape, "bfloat16"),  # type: ignore[valid-type]
             CW: T.Tensor((H, 3, 4, D), "bfloat16"),  # type: ignore[valid-type]
             CS: T.Tensor(cs_shape, "bfloat16"),  # type: ignore[valid-type]
             State: T.Tensor(state_shape, "float32"),  # type: ignore[valid-type]
@@ -49,15 +47,15 @@ def bind_recurrent(compute, B, L, H, D, *, paged, batch_gates, records_by_reques
             CommitDecay: T.Tensor(commit_shape, "bfloat16"),  # type: ignore[valid-type]
             CommitKey: T.Tensor(commit_shape, "bfloat16"),  # type: ignore[valid-type]
         ):
-            compute(P, WF, WG, CW, CS, State, Accepted, A, DT, NW, Y, Correction, KG, CommitDecay, CommitKey)
+            compute(P, FGate, GGate, CW, CS, State, Accepted, A, DT, NW, Y, Correction, KG, CommitDecay, CommitKey)
 
         return main
 
     @T.prim_func
     def main(
         P: T.Tensor((B * L, pitch), "bfloat16"),  # type: ignore[valid-type]
-        WF: T.Tensor(gate_shape, "bfloat16"),  # type: ignore[valid-type]
-        WG: T.Tensor(gate_shape, "bfloat16"),  # type: ignore[valid-type]
+        FGate: T.Tensor(gate_shape, "bfloat16"),  # type: ignore[valid-type]
+        GGate: T.Tensor(gate_shape, "bfloat16"),  # type: ignore[valid-type]
         CW: T.Tensor((H, 3, 4, D), "bfloat16"),  # type: ignore[valid-type]
         CS: T.Tensor(cs_shape, "bfloat16"),  # type: ignore[valid-type]
         State: T.Tensor(state_shape, "float32"),  # type: ignore[valid-type]
@@ -69,16 +67,16 @@ def bind_recurrent(compute, B, L, H, D, *, paged, batch_gates, records_by_reques
         Correction: T.Tensor(corr_shape, "float32"),  # type: ignore[valid-type]
         KG: T.Tensor(kg_shape, "bfloat16"),  # type: ignore[valid-type]
     ):
-        compute(P, WF, WG, CW, CS, State, Accepted, A, DT, NW, Y, Correction, KG, None, None)
+        compute(P, FGate, GGate, CW, CS, State, Accepted, A, DT, NW, Y, Correction, KG, None, None)
 
     return main
 
 
-def small_batch_program(
+def kda_verify_program(
     c,
     *,
+    simd_convolution=False,
     reuse_weights=False,
-    batch_gates=False,
     fast_math=False,
     precompute_keys=False,
     page_layout=None,
@@ -90,15 +88,10 @@ def small_batch_program(
     direct_history = six_token_shape and c.batch == 1
     single_wave = c.batch == 1
     vector_checkpoint = getattr(c, "vector_checkpoint", False)
-    packed_output_gate = batch_gates
     records_by_request = getattr(c, "records_by_request", False)
-    register_prefix = batch_gates or c.batch != 2
     B, L, H, D = T.dynamic("B"), c.tokens, c.heads, c.dim
     # Both query and key rows are packed into the same Cube operand.
     state_rows = 16 if L <= 8 else 32
-    stages = 3 if batch_gates else (6 if single_wave else 4)
-    taps = T.Unroll if batch_gates else T.Serial
-    PITCH = 3 * H * D + H + 2 * D
 
     # The standalone benchmark reserves row zero. Serving packs several cache fields
     # into a scheduler page and supplies distinct convolution and checkpoint IDs.
@@ -112,33 +105,20 @@ def small_batch_program(
     def jobs(core):
         if single_wave:
             return T.Unroll(1)
-        return T.Pipelined(T.ceildiv(B * (H // 2) - core, 32), num_stages=stages, annotations={"enable_offset": True})
+        return T.Pipelined(T.ceildiv(B * (H // 2) - core, 32), num_stages=3, annotations={"enable_offset": True})
 
     @T.macro
-    def compute(P, WF, WG, CW, CS, State, Accepted, A, DT, NW, Y, Correction, KG, CommitDecay, CommitKey):
+    def compute(P, FGate, GGate, CW, CS, State, Accepted, A, DT, NW, Y, Correction, KG, CommitDecay, CommitKey):
         with T.MixedKernel(32, sids=2) as (bx, sid):
-            al1 = T.alloc_l1((16, D), "bfloat16")
-            bl1 = T.alloc_l1((16, D), "bfloat16")
-            wl1 = T.alloc_l1((2 * D, D), "bfloat16")
-            vl1 = T.alloc_l1((2 * D, D), "bfloat16")
-            ga = T.alloc_l0c((16, 2 * D), "float32")
-            gb = T.alloc_l0c((16, 2 * D), "float32")
-            gf = T.alloc_shared((16, D), "float32")
-            gg = T.alloc_shared((16, D), "float32")
-            g = T.alloc_shared((16, 2 * D), "bfloat16")
             g0 = T.alloc_shared((L, D), "bfloat16")
             g1 = T.alloc_shared((L, D), "bfloat16")
             window = T.alloc_shared((3, L + 3, D), "bfloat16")
             cache = T.alloc_shared((3, L + 2, D), "bfloat16")
             cw = T.alloc_shared((3, 4, D), "bfloat16")
             conv = T.alloc_shared((3, L, D), "bfloat16")
-            cf = T.alloc_shared((3, L, D), "float32")
             gate_weights = T.alloc_shared((L, D), "float32")
-            gatef = T.alloc_shared((L, 2 * D), "float32")
-            betaf = T.alloc_shared((L,), "float32")
-            nwf = T.alloc_shared((D,), "float32")
-            coref = T.alloc_shared((L, D), "float32")
-            yf = T.alloc_shared((L, D), "float32")
+            if not simd_convolution:
+                betaf = T.alloc_shared((L,), "float32")
             beta = T.alloc_shared((L, 1), "bfloat16")
             bs = T.alloc_shared((L,), "float32")
             ac = T.alloc_shared((1,), "int32")
@@ -147,8 +127,6 @@ def small_batch_program(
             nw = T.alloc_shared((D,), "bfloat16")
             knq = T.alloc_shared((2, L, D), "float32")
             decay = T.alloc_shared((L, D), "float32")
-            val = T.alloc_shared((L, D), "float32")
-            prefix = T.alloc_shared((L, D), "float32")
             qk = T.alloc_shared((state_rows, D), "float32")
             if vector_checkpoint:
                 state_ub = T.alloc_shared((D, D), "float32")
@@ -166,16 +144,11 @@ def small_batch_program(
             kg = T.alloc_shared((L, 2 * D), "bfloat16")
             if paged and records_by_request:
                 commit_values = T.alloc_shared((2, L, D), "bfloat16")
-            of = T.alloc_shared((L, D), "float32")
-            core = T.alloc_shared((L, D), "bfloat16")
             y = T.alloc_shared((L, D), "bfloat16")
             T.copy(NW, nw)
             # Each core owns a fixed head pair across all batch items.
             if reuse_weights:
                 owner = 2 * bx + sid
-                if not batch_gates:
-                    T.copy(WF[bx, :, :], wl1)
-                    T.copy(WG[bx, :, :], vl1)
                 T.copy(CW[owner, :, :, :], cw)
                 T.copy(A[owner : owner + 1], alog)
                 T.copy(DT[owner, :], dt)
@@ -186,29 +159,12 @@ def small_batch_program(
                 hp = bx if single_wave or reuse_weights else job % (H // 2)
                 h = hp * 2 + sid
                 if vector_checkpoint:
-                    # Stage this head's checkpoint while Cube computes the inline gates.
                     first = Accepted[1, b] * state_stride + h * D
                     T.copy(State[first : first + D, :], state_ub)
                 if not direct_history and not paged:
                     T.copy(Accepted[b : b + 1], ac)
-                if batch_gates:
-                    T.copy(WF[b * L : (b + 1) * L, h * D : (h + 1) * D], g0)
-                    T.copy(WG[b * L : (b + 1) * L, h * D : (h + 1) * D], g1)
-                else:
-                    # Only the first L rows feed the gate outputs for this request.
-                    T.copy(P[b * L : (b + 1) * L, 3 * H * D + H : 3 * H * D + H + D], al1[:L, :])
-                    T.copy(P[b * L : (b + 1) * L, 3 * H * D + H + D : PITCH], bl1[:L, :])
-                    if not reuse_weights:
-                        T.copy(WF[hp, :, :], wl1)
-                        T.copy(WG[hp, :, :], vl1)
-                    T.gemm(al1, wl1, ga, transpose_B=True, clear_accum=True)
-                    T.gemm(bl1, vl1, gb, transpose_B=True, clear_accum=True)
-                    T.dual_copy(ga, gf)
-                    T.dual_copy(gb, gg)
-                    with T.SimtVF(threads=128):
-                        for t, j in T.Parallel(16, D):
-                            g[t, j] = gf[t, j]
-                            g[t, D + j] = gg[t, j]
+                T.copy(FGate[b * L : (b + 1) * L, h * D : (h + 1) * D], g0)
+                T.copy(GGate[b * L : (b + 1) * L, h * D : (h + 1) * D], g1)
                 if not reuse_weights:
                     T.copy(CW[h, :, :, :], cw)
                     T.copy(A[h : h + 1], alog)
@@ -233,15 +189,49 @@ def small_batch_program(
                     with T.SimtVF(threads=128):
                         for q, t, j in T.Parallel(3, 3, D):
                             window[q, t, j] = cache[q, ac[0] - 1 + t, j]
-                with T.SimtVF(threads=128):
-                    cv = T.alloc_fragment((3, L, D), "float32")
-                    for q, t, j in T.Parallel(3, L, D):
-                        cv[q, t, j] = 0
-                    for tap in taps(4):
+                if simd_convolution:
+                    with T.SimdVF():
+                        one = T.simd.vdup(T.float32(1), "float32")
+                        for q in T.Serial(3):
+                            for j in T.Unroll(2):
+                                kernels = T.simd.alloc_local((4,), "float32")
+                                for tap in T.Unroll(4):
+                                    kernels[tap] = T.simd.vcvt(
+                                        T.simd.vld(cw[q, tap, j * 64], dist="UNPK_B16"), "float32"
+                                    )
+                                for t in T.Serial(L):
+                                    cvreg = T.simd.alloc_local((1,), "float32")
+                                    cvreg[0] = T.simd.vdup(T.float32(0), "float32")
+                                    for tap in T.Unroll(4):
+                                        x = T.simd.vcvt(
+                                            T.simd.vld(window[q, t + tap, j * 64], dist="UNPK_B16"), "float32"
+                                        )
+                                        T.simd.vmula(cvreg[0], x, kernels[tap])
+                                    x = T.simd.vcvt(
+                                        T.simd.vdiv(
+                                            cvreg[0],
+                                            T.simd.vadd(
+                                                one, T.simd.vexp(T.simd.vneg(cvreg[0]), precision=sfu_precision)
+                                            ),
+                                            precision=sfu_precision,
+                                        ),
+                                        "bfloat16",
+                                    )
+                                    T.simd.vsts(conv[q, t, j * 64], x, dist="PK_B32", extent=64)
+                                    if q == 1:
+                                        T.simd.vsts(kg[t, j * 64], x, dist="PK_B32", extent=64)
+                else:
+                    with T.SimtVF(threads=128):
+                        cv = T.alloc_fragment((3, L, D), "float32")
                         for q, t, j in T.Parallel(3, L, D):
-                            cv[q, t, j] += T.cast(window[q, t + tap, j], "float32") * T.cast(cw[q, tap, j], "float32")
-                    for q, t, j in T.Parallel(3, L, D):
-                        conv[q, t, j] = cv[q, t, j] / (1 + T.exp(-cv[q, t, j]))
+                            cv[q, t, j] = 0
+                        for tap in T.Unroll(4):
+                            for q, t, j in T.Parallel(3, L, D):
+                                cv[q, t, j] += T.cast(window[q, t + tap, j], "float32") * T.cast(
+                                    cw[q, tap, j], "float32"
+                                )
+                        for q, t, j in T.Parallel(3, L, D):
+                            conv[q, t, j] = cv[q, t, j] / (1 + T.exp(-cv[q, t, j]))
                 for q in T.Serial(3):
                     if strided_history:
                         offset = Accepted[0, b] * conv_stride + q * H + h
@@ -255,74 +245,53 @@ def small_batch_program(
                             T.copy(window[q, row + 1, :], CS[offset, :])
                     else:
                         T.copy(window[q, 1 : L + 3, :], CS[b + 1, :, (q * H + h) * D : (q * H + h + 1) * D])
-                with T.SimtVF(threads=128):
-                    if not packed_output_gate:
-                        for q, t, j in T.Parallel(3, L, D):
-                            cf[q, t, j] = conv[q, t, j]
-                        if batch_gates:
-                            for t, j in T.Parallel(L, D):
-                                gatef[t, j] = g0[t, j]
-                                gatef[t, D + j] = g1[t, j]
-                        else:
-                            for t, j in T.Parallel(L, 2 * D):
-                                gatef[t, j] = g[t, j]
-                    for t, j in T.Parallel(L, D):
-                        kg[t, j] = conv[1, t, j]
-                        if batch_gates:
+                if not simd_convolution:
+                    with T.SimtVF(threads=128):
+                        for t, j in T.Parallel(L, D):
+                            kg[t, j] = conv[1, t, j]
                             kg[t, D + j] = g0[t, j]
-                        else:
-                            kg[t, D + j] = g[t, j]
-                        if not packed_output_gate:
-                            val[t, j] = conv[2, t, j]
-                    for t in T.Parallel(L):
-                        betaf[t] = beta[t, 0]
-                    if not packed_output_gate:
-                        for j in T.Parallel(D):
-                            nwf[j] = nw[j]
+                        for t in T.Parallel(L):
+                            betaf[t] = beta[t, 0]
                 with T.SimdVF():
                     one = T.simd.vdup(T.float32(1), "float32")
                     zero = T.simd.vdup(T.float32(0), "float32")
                     scalar_mask = T.simd.pset(32, "PAT_VL1")
                     av = T.simd.vexp(T.simd.vld(alog[0], dist="BRC_B32"), precision=sfu_precision)
-                    if register_prefix:
-                        running = T.simd.alloc_local((2,), "float32")
-                        running[0] = one
-                        running[1] = one
-                        if not vector_checkpoint:
-                            for tail in T.Serial(state_rows - 2 * L):
-                                T.simd.vsts(qk[2 * L + tail, 0], zero)
-                                T.simd.vsts(qk[2 * L + tail, 64], zero)
+                    running = T.simd.alloc_local((2,), "float32")
+                    running[0] = one
+                    running[1] = one
+                    if not vector_checkpoint:
+                        for tail in T.Serial(state_rows - 2 * L):
+                            T.simd.vsts(qk[2 * L + tail, 0], zero)
+                            T.simd.vsts(qk[2 * L + tail, 64], zero)
                     for t in T.Serial(L):
-                        if register_prefix:
-                            for j in T.Unroll(2):
-                                if packed_output_gate:
-                                    gate_input = T.simd.vcvt(T.simd.vld(g1[t, j * 64], dist="UNPK_B16"), "float32")
-                                    denominator = T.simd.vadd(
-                                        one, T.simd.vexp(T.simd.vneg(gate_input), precision=sfu_precision)
-                                    )
-                                    norm_weight = T.simd.vcvt(T.simd.vld(nw[j * 64], dist="UNPK_B16"), "float32")
-                                    weight = T.simd.vdiv(norm_weight, denominator, precision=sfu_precision)
-                                    T.simd.vsts(gate_weights[t, j * 64], weight)
-                                    gate_f = T.simd.vcvt(T.simd.vld(g0[t, j * 64], dist="UNPK_B16"), "float32")
-                                else:
-                                    gate_f = T.simd.vld(gatef[t, j * 64])
-                                gg = T.simd.vadd(gate_f, T.simd.vld(dt[j * 64]))
-                                den = T.simd.vadd(
-                                    one, T.simd.vexp(T.simd.vneg(T.simd.vmul(av, gg)), precision=sfu_precision)
-                                )
-                                gate = T.simd.vdiv(
-                                    T.simd.vdup(T.float32(c.lower_bound), "float32"), den, precision=sfu_precision
-                                )
-                                decay_value = T.simd.vexp(gate, precision=sfu_precision)
-                                T.simd.vsts(decay[t, j * 64], decay_value)
-                                running[j] = T.simd.vmul(running[j], decay_value)
-                        for q in T.Serial(2):
-                            if packed_output_gate:
-                                c0 = T.simd.vcvt(T.simd.vld(conv[q, t, 0], dist="UNPK_B16"), "float32")
-                                c1 = T.simd.vcvt(T.simd.vld(conv[q, t, 64], dist="UNPK_B16"), "float32")
+                        for j in T.Unroll(2):
+                            gate_input = T.simd.vcvt(T.simd.vld(g1[t, j * 64], dist="UNPK_B16"), "float32")
+                            denominator = T.simd.vadd(
+                                one, T.simd.vexp(T.simd.vneg(gate_input), precision=sfu_precision)
+                            )
+                            norm_weight = T.simd.vcvt(T.simd.vld(nw[j * 64], dist="UNPK_B16"), "float32")
+                            weight = T.simd.vdiv(norm_weight, denominator, precision=sfu_precision)
+                            T.simd.vsts(gate_weights[t, j * 64], weight)
+                            if simd_convolution:
+                                gate_bf = T.simd.vld(g0[t, j * 64], dist="UNPK_B16")
+                                T.simd.vsts(kg[t, D + j * 64], gate_bf, dist="PK_B32")
+                                gate_f = T.simd.vcvt(gate_bf, "float32")
                             else:
-                                c0 = T.simd.vld(cf[q, t, 0])
-                                c1 = T.simd.vld(cf[q, t, 64])
+                                gate_f = T.simd.vcvt(T.simd.vld(g0[t, j * 64], dist="UNPK_B16"), "float32")
+                            gg = T.simd.vadd(gate_f, T.simd.vld(dt[j * 64]))
+                            den = T.simd.vadd(
+                                one, T.simd.vexp(T.simd.vneg(T.simd.vmul(av, gg)), precision=sfu_precision)
+                            )
+                            gate = T.simd.vdiv(
+                                T.simd.vdup(T.float32(c.lower_bound), "float32"), den, precision=sfu_precision
+                            )
+                            decay_value = T.simd.vexp(gate, precision=sfu_precision)
+                            T.simd.vsts(decay[t, j * 64], decay_value)
+                            running[j] = T.simd.vmul(running[j], decay_value)
+                        for q in T.Serial(2):
+                            c0 = T.simd.vcvt(T.simd.vld(conv[q, t, 0], dist="UNPK_B16"), "float32")
+                            c1 = T.simd.vcvt(T.simd.vld(conv[q, t, 64], dist="UNPK_B16"), "float32")
                             ss = T.simd.vdupv(
                                 T.simd.vadd(T.simd.vcadd(T.simd.vmul(c0, c0)), T.simd.vcadd(T.simd.vmul(c1, c1)))
                             )
@@ -331,50 +300,27 @@ def small_batch_program(
                             scale = T.simd.vmuls(inv, T.if_then_else(q == 0, T.float32(D**-0.5), T.float32(1)))
                             T.simd.vsts(knq[q, t, 0], T.simd.vmul(c0, scale))
                             T.simd.vsts(knq[q, t, 64], T.simd.vmul(c1, scale))
-                            if register_prefix:
-                                if precompute_keys and q == 1:
-                                    T.simd.vsts(
-                                        adjk[t, 0],
-                                        T.simd.vdiv(T.simd.vmul(c0, scale), running[0], precision=sfu_precision),
-                                    )
-                                    T.simd.vsts(
-                                        adjk[t, 64],
-                                        T.simd.vdiv(T.simd.vmul(c1, scale), running[1], precision=sfu_precision),
-                                    )
-                                T.simd.vsts(qk[(1 - q) * L + t, 0], T.simd.vmul(T.simd.vmul(c0, scale), running[0]))
-                                T.simd.vsts(qk[(1 - q) * L + t, 64], T.simd.vmul(T.simd.vmul(c1, scale), running[1]))
-                        if not register_prefix:
-                            for j in T.Unroll(2):
-                                gg = T.simd.vadd(T.simd.vld(gatef[t, j * 64]), T.simd.vld(dt[j * 64]))
-                                den = T.simd.vadd(
-                                    one, T.simd.vexp(T.simd.vneg(T.simd.vmul(av, gg)), precision=sfu_precision)
+                            if precompute_keys and q == 1:
+                                T.simd.vsts(
+                                    adjk[t, 0],
+                                    T.simd.vdiv(T.simd.vmul(c0, scale), running[0], precision=sfu_precision),
                                 )
-                                gate = T.simd.vdiv(
-                                    T.simd.vdup(T.float32(c.lower_bound), "float32"), den, precision=sfu_precision
+                                T.simd.vsts(
+                                    adjk[t, 64],
+                                    T.simd.vdiv(T.simd.vmul(c1, scale), running[1], precision=sfu_precision),
                                 )
-                                T.simd.vsts(decay[t, j * 64], T.simd.vexp(gate, precision=sfu_precision))
-                        bv = T.simd.vld(betaf[t], dist="BRC_B32")
+                            T.simd.vsts(qk[(1 - q) * L + t, 0], T.simd.vmul(T.simd.vmul(c0, scale), running[0]))
+                            T.simd.vsts(qk[(1 - q) * L + t, 64], T.simd.vmul(T.simd.vmul(c1, scale), running[1]))
+                        if simd_convolution:
+                            bv = T.simd.vcvt(T.simd.vld(beta[t, 0], dist="BRC_B16"), "float32")
+                        else:
+                            bv = T.simd.vld(betaf[t], dist="BRC_B32")
                         bb = T.simd.vdiv(
                             one,
                             T.simd.vadd(one, T.simd.vexp(T.simd.vneg(bv), precision=sfu_precision)),
                             precision=sfu_precision,
                         )
                         T.simd.vsts(bs[t], bb, scalar_mask, dist="ONEPT_B32", extent=1)
-                if not register_prefix:
-                    with T.SimtVF(threads=128):
-                        for t in T.Serial(L):
-                            for j in T.Parallel(D):
-                                if t == 0:
-                                    prefix[t, j] = decay[t, j]
-                                else:
-                                    prefix[t, j] = prefix[t - 1, j] * decay[t, j]
-                        for t, j in T.Parallel(state_rows, D):
-                            if t < L:
-                                qk[t, j] = knq[1, t, j] * prefix[t, j]
-                            elif t < 2 * L:
-                                qk[t, j] = knq[0, t - L, j] * prefix[t - L, j]
-                            else:
-                                qk[t, j] = 0
                 if vector_checkpoint:
                     # Each timestep contributes a decay-weighted key and query vector.
                     with T.SimdVF():
@@ -454,101 +400,39 @@ def small_batch_program(
                             T.simd.vmula(acc[2], c0, q)
                             T.simd.vmula(acc[3], c1, q)
                         bet = T.simd.vld(bs[t], dist="BRC_B32")
-                        if packed_output_gate:
-                            c0 = T.simd.vmul(
-                                T.simd.vsub(T.simd.vcvt(T.simd.vld(conv[2, t, 0], dist="UNPK_B16"), "float32"), acc[0]),
-                                bet,
-                            )
-                            c1 = T.simd.vmul(
-                                T.simd.vsub(
-                                    T.simd.vcvt(T.simd.vld(conv[2, t, 64], dist="UNPK_B16"), "float32"), acc[1]
-                                ),
-                                bet,
-                            )
-                        else:
-                            c0 = T.simd.vmul(T.simd.vsub(T.simd.vld(val[t, 0]), acc[0]), bet)
-                            c1 = T.simd.vmul(T.simd.vsub(T.simd.vld(val[t, 64]), acc[1]), bet)
+                        c0 = T.simd.vmul(
+                            T.simd.vsub(T.simd.vcvt(T.simd.vld(conv[2, t, 0], dist="UNPK_B16"), "float32"), acc[0]),
+                            bet,
+                        )
+                        c1 = T.simd.vmul(
+                            T.simd.vsub(T.simd.vcvt(T.simd.vld(conv[2, t, 64], dist="UNPK_B16"), "float32"), acc[1]),
+                            bet,
+                        )
                         T.simd.vsts(corr[t, 0], c0)
                         T.simd.vsts(corr[t, 64], c1)
                         selfq = T.simd.vld(cq[t, t], dist="BRC_B32")
-                        if register_prefix:
-                            out0 = T.simd.vadd(acc[2], T.simd.vmul(c0, selfq))
-                            out1 = T.simd.vadd(acc[3], T.simd.vmul(c1, selfq))
-                            # Match the BF16 core-output boundary before RMS normalization.
-                            rr0 = T.simd.vcvt(T.simd.vcvt(out0, "bfloat16"), "float32")
-                            rr1 = T.simd.vcvt(T.simd.vcvt(out1, "bfloat16"), "float32")
-                            ss = T.simd.vdupv(
-                                T.simd.vadd(T.simd.vcadd(T.simd.vmul(rr0, rr0)), T.simd.vcadd(T.simd.vmul(rr1, rr1)))
-                            )
-                            fp32_one = T.simd.vdup(T.float32(1), "float32")
-                            inv = T.simd.vdiv(
-                                fp32_one,
-                                T.simd.vsqrt(
-                                    T.simd.vadds(T.simd.vmuls(ss, T.float32(1 / D)), T.float32(c.eps)),
-                                    precision=sfu_precision,
-                                ),
+                        out0 = T.simd.vadd(acc[2], T.simd.vmul(c0, selfq))
+                        out1 = T.simd.vadd(acc[3], T.simd.vmul(c1, selfq))
+                        # Match the BF16 core-output boundary before RMS normalization.
+                        rr0 = T.simd.vcvt(T.simd.vcvt(out0, "bfloat16"), "float32")
+                        rr1 = T.simd.vcvt(T.simd.vcvt(out1, "bfloat16"), "float32")
+                        ss = T.simd.vdupv(
+                            T.simd.vadd(T.simd.vcadd(T.simd.vmul(rr0, rr0)), T.simd.vcadd(T.simd.vmul(rr1, rr1)))
+                        )
+                        fp32_one = T.simd.vdup(T.float32(1), "float32")
+                        inv = T.simd.vdiv(
+                            fp32_one,
+                            T.simd.vsqrt(
+                                T.simd.vadds(T.simd.vmuls(ss, T.float32(1 / D)), T.float32(c.eps)),
                                 precision=sfu_precision,
-                            )
-                            if packed_output_gate:
-                                yy0 = T.simd.vmul(T.simd.vmul(rr0, inv), T.simd.vld(gate_weights[t, 0]))
-                                yy1 = T.simd.vmul(T.simd.vmul(rr1, inv), T.simd.vld(gate_weights[t, 64]))
-                                T.simd.vsts(y[t, 0], T.simd.vcvt(yy0, "bfloat16"), dist="PK_B32")
-                                T.simd.vsts(y[t, 64], T.simd.vcvt(yy1, "bfloat16"), dist="PK_B32")
-                            else:
-                                gw0 = T.simd.vld(gatef[t, D])
-                                gw1 = T.simd.vld(gatef[t, D + 64])
-                                yy0 = T.simd.vdiv(
-                                    T.simd.vmul(T.simd.vmul(rr0, inv), T.simd.vld(nwf[0])),
-                                    T.simd.vadd(fp32_one, T.simd.vexp(T.simd.vneg(gw0), precision=sfu_precision)),
-                                    precision=sfu_precision,
-                                )
-                                yy1 = T.simd.vdiv(
-                                    T.simd.vmul(T.simd.vmul(rr1, inv), T.simd.vld(nwf[64])),
-                                    T.simd.vadd(fp32_one, T.simd.vexp(T.simd.vneg(gw1), precision=sfu_precision)),
-                                    precision=sfu_precision,
-                                )
-                                T.simd.vsts(yf[t, 0], yy0)
-                                T.simd.vsts(yf[t, 64], yy1)
-                        else:
-                            T.simd.vsts(of[t, 0], T.simd.vadd(acc[2], T.simd.vmul(c0, selfq)))
-                            T.simd.vsts(of[t, 64], T.simd.vadd(acc[3], T.simd.vmul(c1, selfq)))
+                            ),
+                            precision=sfu_precision,
+                        )
+                        yy0 = T.simd.vmul(T.simd.vmul(rr0, inv), T.simd.vld(gate_weights[t, 0]))
+                        yy1 = T.simd.vmul(T.simd.vmul(rr1, inv), T.simd.vld(gate_weights[t, 64]))
+                        T.simd.vsts(y[t, 0], T.simd.vcvt(yy0, "bfloat16"), dist="PK_B32")
+                        T.simd.vsts(y[t, 64], T.simd.vcvt(yy1, "bfloat16"), dist="PK_B32")
                         T.simd.mem_bar("VST_VLD")
-                if not register_prefix:
-                    with T.SimtVF(threads=128):
-                        for t, v in T.Parallel(L, D):
-                            core[t, v] = of[t, v]
-                        for t, v in T.Parallel(L, D):
-                            coref[t, v] = core[t, v]
-                    with T.SimdVF():
-                        one = T.simd.vdup(T.float32(1), "float32")
-                        for t in T.Serial(L):
-                            c0 = T.simd.vld(coref[t, 0])
-                            c1 = T.simd.vld(coref[t, 64])
-                            ss = T.simd.vdupv(
-                                T.simd.vadd(T.simd.vcadd(T.simd.vmul(c0, c0)), T.simd.vcadd(T.simd.vmul(c1, c1)))
-                            )
-                            inv = T.simd.vdiv(
-                                one,
-                                T.simd.vsqrt(
-                                    T.simd.vadds(T.simd.vmuls(ss, T.float32(1 / D)), T.float32(c.eps)),
-                                    precision=sfu_precision,
-                                ),
-                                precision=sfu_precision,
-                            )
-                            for j in T.Unroll(2):
-                                cc = T.simd.vld(coref[t, j * 64])
-                                gw = T.simd.vld(gatef[t, D + j * 64])
-                                den = T.simd.vadd(one, T.simd.vexp(T.simd.vneg(gw), precision=sfu_precision))
-                                yy = T.simd.vdiv(
-                                    T.simd.vmul(T.simd.vmul(cc, inv), T.simd.vld(nwf[j * 64])),
-                                    den,
-                                    precision=sfu_precision,
-                                )
-                                T.simd.vsts(yf[t, j * 64], yy)
-                if not packed_output_gate:
-                    with T.SimtVF(threads=128):
-                        for t, v in T.Parallel(L, D):
-                            y[t, v] = yf[t, v]
                 T.copy(y, Y[b * L : (b + 1) * L, h * D : (h + 1) * D])
                 if paged:
                     record = b if records_by_request else Accepted[1, b]
@@ -575,7 +459,6 @@ def small_batch_program(
         H,
         D,
         paged=paged,
-        batch_gates=batch_gates,
         records_by_request=paged and records_by_request,
         conv_group=conv_row if strided_history else None,
     )

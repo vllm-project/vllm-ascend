@@ -366,8 +366,8 @@ def relative_error(actual: torch.Tensor, expected: torch.Tensor) -> float:
     ],
 )
 @torch.inference_mode()
-def test_whole_kda_matches_native_with_distinct_cache_pages(batch, tokens):
-    from vllm_ascend.ops.tilelang.megaKda.kda import WholeKDA
+def test_fused_kda_matches_native_with_distinct_cache_pages(batch, tokens):
+    from vllm_ascend.ops.tilelang.megaKda.kda import FusedKDAVerify
 
     torch.npu.set_device(0)
     config = KDAConfig(batch=batch, tokens=tokens)
@@ -377,11 +377,16 @@ def test_whole_kda_matches_native_with_distinct_cache_pages(batch, tokens):
     native.cs_base[1:, 3:] = torch.randn_like(native.cs_base[1:, 3:]) * 0.25
     native.reset()
     checkpoint = native.state.clone()
-    projection = native.project()
-    expected = native()
+    native()
 
+    def project_inputs():
+        projected = native.project()
+        fa, ga = projected[:, -2 * config.dim :].split(config.dim, -1)
+        return projected, F.linear(fa, inputs["w_f"]), F.linear(ga, inputs["w_g"])
+
+    projected, f_gate, g_gate = project_inputs()
     # The convolution and ReplaySSM pages need not have the same physical IDs.
-    # Reverse convolution page order for WholeKDA while preserving the same
+    # Reverse convolution page order for FusedKDAVerify while preserving the same
     # logical history and reference outputs for each request.
     conv_ids = native.indices.flip((0,))
     conv = torch.zeros_like(native.cs_base)
@@ -406,10 +411,6 @@ def test_whole_kda_matches_native_with_distinct_cache_pages(batch, tokens):
         kv_cache=(conv, checkpoint.clone(), correction, kg),
         _conv_state_dim_first=False,
         kda_lower_bound=config.lower_bound,
-        in_proj_qkvbfg_a=SimpleNamespace(weight=inputs["w_in"]),
-        f_b_proj=SimpleNamespace(weight=inputs["w_f"]),
-        g_b_proj=SimpleNamespace(weight=inputs["w_g"]),
-        o_proj=SimpleNamespace(weight=inputs["w_o"]),
         q_conv1d=SimpleNamespace(weight=q_conv),
         k_conv1d=SimpleNamespace(weight=k_conv),
         v_conv1d=SimpleNamespace(weight=v_conv),
@@ -418,22 +419,19 @@ def test_whole_kda_matches_native_with_distinct_cache_pages(batch, tokens):
         o_norm=SimpleNamespace(weight=inputs["norm_w"], eps=config.eps),
     )
     metadata = torch.stack((conv_ids, native.indices, native.accepted))
-    verify = WholeKDA(layer)
-    workspace = verify.allocate(native.x)
-    for scratch in workspace:
-        scratch.fill_(float("nan"))
+    verify = FusedKDAVerify(layer)
+    out = torch.full_like(f_gate, float("nan"))
 
     def check_result(output):
         torch.npu.synchronize()
-        assert output.data_ptr() == workspace[2].data_ptr()
+        assert output.data_ptr() == out.data_ptr()
+        expected = native.normalized.reshape_as(output)
         check_bf16_output(output, expected)
         check_errors(
             {
-                "in_proj": relative_error(workspace[0][: len(projection)], projection),
-                "gated_norm": relative_error(workspace[1], native.normalized.reshape_as(workspace[1])),
-                "o_proj": relative_error(output, expected),
+                "gated_norm": relative_error(output, expected),
                 "conv": relative_error(conv.index_select(0, conv_ids.long()), native.cs[1:]),
-                # The native reference stores records in request order. WholeKDA
+                # The native reference stores records in request order. FusedKDAVerify
                 # stores the same records on the explicitly supplied checkpoint pages.
                 "correction": relative_error(correction[1:, :, :tokens], native.correction[:batch]),
                 "kg": relative_error(kg[1:, :, :tokens], native.kg[:batch]),
@@ -446,18 +444,17 @@ def test_whole_kda_matches_native_with_distinct_cache_pages(batch, tokens):
         assert correction[0].isnan().all().item() and kg[0].isnan().all().item()
         assert correction[:, :, tokens:].isnan().all().item() and kg[:, :, tokens:].isnan().all().item()
 
-    check_result(verify(native.x, metadata, workspace))
+    check_result(verify(projected, f_gate, g_gate, metadata, out))
     conv.index_copy_(0, conv_ids.long(), native.cs_base[1:])
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):
-        output = verify(native.x, metadata, workspace)
+        output = verify(projected, f_gate, g_gate, metadata, out)
 
     def check_replay():
         conv.index_copy_(0, conv_ids.long(), native.cs_base[1:])
         correction.fill_(float("nan"))
         kg.fill_(float("nan"))
-        for scratch in workspace:
-            scratch.fill_(float("nan"))
+        out.fill_(float("nan"))
         graph.replay()
         check_result(output)
 
@@ -467,20 +464,20 @@ def test_whole_kda_matches_native_with_distinct_cache_pages(batch, tokens):
         native.accepted.copy_(native.accepted.remainder(tokens) + 1)
         metadata[2].copy_(native.accepted)
         native.reset()
-        projection = native.project()
-        expected = native()
+        for target, value in zip((projected, f_gate, g_gate), project_inputs()):
+            target.copy_(value)
+        native()
         check_replay()
 
 
 @pytest.mark.parametrize(("batch", "tokens"), [(1, 2), (3, 2), (2, 6), (8, 6), (10, 8)])
 @torch.inference_mode()
-def test_glm53_flash_whole_kda_serving_layout(monkeypatch, batch, tokens):
+def test_glm53_flash_fused_kda_serving_layout(monkeypatch, batch, tokens):
     from vllm.config import CUDAGraphMode
-    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
     from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 
     import vllm_ascend.models.glm5next.kda as model_kda
-    from vllm_ascend.ops.tilelang.megaKda import dispatch as whole_kda_dispatch
+    from vllm_ascend.ops.tilelang.megaKda import dispatch as fused_kda_dispatch
 
     torch.npu.set_device(0)
     config = KDAConfig(batch=batch, tokens=tokens)
@@ -503,10 +500,14 @@ def test_glm53_flash_whole_kda_serving_layout(monkeypatch, batch, tokens):
     layer = model_kda.Glm5NextLinearAttention.__new__(model_kda.Glm5NextLinearAttention)
     torch.nn.Module.__init__(layer)
     layer.prefix = "kda"
-    layer._enable_whole_kda = True
-    layer._whole_kda_binding = None
+    layer._enable_fused_kda = True
+    layer._fused_kda_binding = None
     layer._merged_conv_weight = native.cw
     layer._conv_state_dim_first = False
+    layer.projection_tp = None
+    layer.head_dim = config.dim
+    layer.local_num_heads = config.heads
+    layer.local_projection_size = config.heads * config.dim
     layer.num_spec = config.tokens - 1
     layer.kda_lower_bound = config.lower_bound
     layer.kv_cache = (conv, checkpoint)
@@ -519,7 +520,7 @@ def test_glm53_flash_whole_kda_serving_layout(monkeypatch, batch, tokens):
         ("f_b_proj", "w_f"),
         ("g_b_proj", "w_g"),
     ):
-        setattr(layer, name, SimpleNamespace(weight=inputs[key], quant_method=UnquantizedLinearMethod()))
+        setattr(layer, name, lambda x, weight=inputs[key]: (F.linear(x, weight), None))
     metadata = object.__new__(GDNAttentionMetadata)
     for name, value in dict(
         num_prefills=0,
@@ -542,11 +543,11 @@ def test_glm53_flash_whole_kda_serving_layout(monkeypatch, batch, tokens):
         additional_kwargs={},
     )
     monkeypatch.setattr(model_kda, "get_forward_context", lambda: context)
-    monkeypatch.setattr(whole_kda_dispatch, "wait_for_kv_layer_from_connector", lambda *_: None)
-    monkeypatch.setattr(whole_kda_dispatch, "maybe_save_kv_layer_to_connector", lambda *_: None)
+    monkeypatch.setattr(fused_kda_dispatch, "wait_for_kv_layer_from_connector", lambda *_: None)
+    monkeypatch.setattr(fused_kda_dispatch, "maybe_save_kv_layer_to_connector", lambda *_: None)
     output = torch.empty_like(expected)
     assert layer._forward(native.x, output) is None
-    assert layer._whole_kda_binding is not None
+    assert layer._fused_kda_binding is not None
 
     torch.npu.synchronize()
     check_bf16_output(output, expected)

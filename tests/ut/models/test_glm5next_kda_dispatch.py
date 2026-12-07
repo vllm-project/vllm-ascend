@@ -11,7 +11,7 @@ import torch
 import vllm_ascend.models.glm5next.kda as model_kda
 from vllm_ascend.device.hardware import device_type_from_soc_version
 from vllm_ascend.device.hardware_profile import get_hardware_profile
-from vllm_ascend.ops.tilelang.megaKda import dispatch as whole_kda
+from vllm_ascend.ops.tilelang.megaKda import dispatch as fused_kda
 from vllm_ascend.utils import vllm_version_is
 
 
@@ -27,10 +27,10 @@ from vllm_ascend.utils import vllm_version_is
         ("Ascend310P3", True, False),
     ],
 )
-def test_whole_kda_hardware_eligibility(monkeypatch, soc_version, has_tilelang, expected):
+def test_fused_kda_hardware_eligibility(monkeypatch, soc_version, has_tilelang, expected):
     profile = get_hardware_profile(device_type_from_soc_version(soc_version))
-    monkeypatch.setattr(whole_kda, "get_current_hardware_profile", lambda: profile)
-    monkeypatch.setattr(whole_kda, "HAS_TILELANG", has_tilelang)
+    monkeypatch.setattr(fused_kda, "get_current_hardware_profile", lambda: profile)
+    monkeypatch.setattr(fused_kda, "HAS_TILELANG", has_tilelang)
     layer = SimpleNamespace(
         use_recoverssm=True,
         tp_size=1,
@@ -41,7 +41,7 @@ def test_whole_kda_hardware_eligibility(monkeypatch, soc_version, has_tilelang, 
         head_dim=128,
         conv_size=4,
     )
-    assert whole_kda.supports_whole_kda(layer, SimpleNamespace(lora_config=None)) is expected
+    assert fused_kda.supports_fused_kda(layer, SimpleNamespace(lora_config=None)) is expected
 
 
 @pytest.mark.parametrize(
@@ -55,7 +55,7 @@ def test_whole_kda_hardware_eligibility(monkeypatch, soc_version, has_tilelang, 
         ([0, 2, 4], [5, 1], [2, 6], [1, 3], False),
     ],
 )
-def test_whole_kda_prepares_only_valid_uniform_requests(starts, pages, checkpoints, accepted, eligible):
+def test_fused_kda_prepares_only_valid_uniform_requests(starts, pages, checkpoints, accepted, eligible):
     metadata = SimpleNamespace(
         num_spec_decodes=2,
         spec_state_indices_tensor=torch.tensor(checkpoints).unsqueeze(1),
@@ -68,83 +68,96 @@ def test_whole_kda_prepares_only_valid_uniform_requests(starts, pages, checkpoin
         ),
     )
     context = SimpleNamespace(additional_kwargs={})
-    packed = whole_kda._get_whole_kda_inputs(context, metadata, 2, (6, 7, 2))
+    packed = fused_kda._get_fused_kda_inputs(context, metadata, 2, (6, 7, 2))
     if eligible:
         torch.testing.assert_close(packed, torch.tensor((pages, checkpoints, accepted), dtype=torch.int32))
     else:
         assert packed is None
-    assert whole_kda._get_whole_kda_inputs(context, metadata, 2, (6, 7, 2)) is packed
+    assert fused_kda._get_fused_kda_inputs(context, metadata, 2, (6, 7, 2)) is packed
     # The next forward can reuse the metadata object with different page IDs.
     metadata.spec_state_indices_tensor.zero_()
     next_context = SimpleNamespace(additional_kwargs={})
-    assert whole_kda._get_whole_kda_inputs(next_context, metadata, 2, (6, 7, 2)) is None
+    assert fused_kda._get_fused_kda_inputs(next_context, metadata, 2, (6, 7, 2)) is None
 
 
 @pytest.mark.parametrize("eligible", [False, True])
 @pytest.mark.parametrize("needs_output_buffer", [False, True])
-def test_whole_kda_uses_custom_op_boundary_or_falls_back(monkeypatch, eligible, needs_output_buffer):
+def test_fused_kda_uses_custom_op_boundary_or_falls_back(monkeypatch, eligible, needs_output_buffer):
     layer = model_kda.Glm5NextLinearAttention.__new__(model_kda.Glm5NextLinearAttention)
     torch.nn.Module.__init__(layer)
     layer.prefix = "kda"
-    layer._enable_whole_kda = True
-    fallback = Mock(return_value=None)
-    layer.projection_tp = SimpleNamespace(project=fallback)
-    hidden = torch.ones(2, 4)
-    fast = Mock(return_value=hidden * 3 if eligible else None)
-    monkeypatch.setattr(model_kda, "try_whole_kda", fast)
+    layer._enable_fused_kda = True
+    layer.projection_tp = None
+    layer.local_num_heads = 2
+    layer.head_dim = 2
+    layer.local_projection_size = 4
+    hidden = torch.arange(8, dtype=torch.float32).view(2, 4)
+    projected = torch.arange(36, dtype=torch.float32).view(2, 18)
+    events = []
+
+    def linear(name, fn):
+        def run(x):
+            events.append(name)
+            return (fn(x),)
+
+        return run
+
+    layer.in_proj_qkvbfg_a = linear("in", lambda x: projected)
+    layer.f_b_proj = linear("f", lambda x: x.repeat(1, 2))
+    layer.g_b_proj = linear("g", lambda x: x.repeat(1, 2))
+    layer.o_proj = linear("out", lambda x: x + 1)
+    layer._forward_core = Mock(side_effect=lambda **kwargs: kwargs["core_attn_out"].fill_(5))
+    layer.o_norm = Mock(side_effect=lambda x, g: x + 2)
     context = SimpleNamespace(attn_metadata={"kda": None})
     monkeypatch.setattr(model_kda, "get_forward_context", lambda: context)
+
+    def fast(model, merged, f_gate, g_gate, out, metadata, ctx):
+        events.append("core")
+        assert merged is projected and model is layer and ctx is context
+        torch.testing.assert_close(f_gate.reshape(2, 4), projected[:, 14:16].repeat(1, 2))
+        torch.testing.assert_close(g_gate.reshape(2, 4), projected[:, 16:].repeat(1, 2))
+        if eligible:
+            out.fill_(3)
+        return eligible
+
+    monkeypatch.setattr(model_kda, "try_fused_kda", fast)
     output_buffer = torch.zeros_like(hidden) if needs_output_buffer else None
     result = layer._forward(hidden, output_buffer)
     if needs_output_buffer:
         assert result is None
-    fast.assert_called_once_with(layer, hidden, None, context)
-    if eligible:
-        fallback.assert_not_called()
-        torch.testing.assert_close(output_buffer if needs_output_buffer else result, hidden * 3)
-    else:
-        fallback.assert_called_once_with(layer, hidden)
+    assert events == ["in", "f", "g", "core", "out"]
+    assert layer._forward_core.call_count == layer.o_norm.call_count == int(not eligible)
+    torch.testing.assert_close(
+        output_buffer if needs_output_buffer else result, torch.full_like(hidden, 4 if eligible else 8)
+    )
 
 
-def test_whole_kda_declines_graph_before_accessing_inputs():
-    context = SimpleNamespace(cudagraph_runtime_mode=whole_kda.CUDAGraphMode.FULL)
-    assert whole_kda.try_whole_kda(None, None, None, context) is None
+def test_fused_kda_declines_graph_before_accessing_inputs():
+    context = SimpleNamespace(cudagraph_runtime_mode=fused_kda.CUDAGraphMode.FULL)
+    assert fused_kda.try_fused_kda(None, None, None, None, None, None, context) is False
 
 
-def test_whole_kda_reuses_binding_and_launches_one_verifier(monkeypatch):
+def test_fused_kda_reuses_binding_and_launches_one_verifier(monkeypatch):
     events = Mock()
-    fast_output = torch.ones(2, 4)
-    events.verify.return_value = fast_output
     factory = Mock(return_value=events.verify)
     factory.supports_tuned_device.return_value = True
-    monkeypatch.setitem(sys.modules, "vllm_ascend.ops.tilelang.megaKda.kda", SimpleNamespace(WholeKDA=factory))
-    monkeypatch.setattr(whole_kda, "GDNAttentionMetadata", SimpleNamespace)
-    monkeypatch.setattr(whole_kda, "UnquantizedLinearMethod", object, raising=False)
+    monkeypatch.setitem(sys.modules, "vllm_ascend.ops.tilelang.megaKda.kda", SimpleNamespace(FusedKDAVerify=factory))
+    monkeypatch.setattr(fused_kda, "GDNAttentionMetadata", SimpleNamespace)
     monkeypatch.setattr(torch, "npu", SimpleNamespace(is_current_stream_capturing=lambda: False), raising=False)
-    monkeypatch.setattr(whole_kda, "wait_for_kv_layer_from_connector", events.wait, raising=False)
-    monkeypatch.setattr(whole_kda, "maybe_save_kv_layer_to_connector", events.save, raising=False)
-
-    def projection(shape):
-        return SimpleNamespace(quant_method=object(), weight=SimpleNamespace(shape=shape, dtype=torch.bfloat16))
+    monkeypatch.setattr(fused_kda, "wait_for_kv_layer_from_connector", events.wait, raising=False)
+    monkeypatch.setattr(fused_kda, "maybe_save_kv_layer_to_connector", events.save, raising=False)
 
     records = SimpleNamespace(
         **{name: torch.empty(1, 1, 2, 1) for name in ("correction", "key_gate", "decay_cache", "normalized_key_cache")}
     )
     layer = SimpleNamespace(
         prefix="kda",
-        _whole_kda_binding=None,
+        _fused_kda_binding=None,
         _merged_conv_weight=object(),
         _conv_state_dim_first=False,
         num_spec=1,
         recoverssm_records=records,
         kv_cache=(torch.empty(2, 4, 1), torch.empty(2, 1)),
-        in_proj_qkvbfg_a=projection((24896, 4096)),
-        f_b_proj=projection((8192, 128)),
-        g_b_proj=projection((8192, 128)),
-        o_proj=projection((4096, 8192)),
-        A_log=object(),
-        dt_bias=object(),
-        kda_lower_bound=-5.0,
     )
     metadata = SimpleNamespace(
         num_prefills=0,
@@ -160,15 +173,25 @@ def test_whole_kda_reuses_binding_and_launches_one_verifier(monkeypatch):
             )
         ),
     )
-    hidden = SimpleNamespace(
-        device=SimpleNamespace(type="npu"), dtype=torch.bfloat16, shape=(2, 4096), is_contiguous=lambda: True
-    )
-    context = SimpleNamespace(cudagraph_runtime_mode=whole_kda.CUDAGraphMode.NONE, additional_kwargs={})
-    assert whole_kda.try_whole_kda(layer, hidden, metadata, context) is fast_output
-    assert whole_kda.try_whole_kda(layer, hidden, metadata, context) is fast_output
+    device = SimpleNamespace(type="npu")
+
+    def activation(shape):
+        tensor = Mock(device=device, dtype=torch.bfloat16, shape=shape)
+        tensor.is_contiguous.return_value = True
+        return tensor
+
+    projected = activation((2, 24896))
+    f_gate = activation((1, 2, 64, 128))
+    g_gate = activation((2, 64, 128))
+    out = activation((1, 2, 64, 128))
+    conv, state = layer.kv_cache
+    layer.kv_cache = Mock(device=device, size=conv.size), state
+    context = SimpleNamespace(cudagraph_runtime_mode=fused_kda.CUDAGraphMode.NONE, additional_kwargs={})
+    for _ in range(2):
+        assert fused_kda.try_fused_kda(layer, projected, f_gate, g_gate, out, metadata, context)
     factory.assert_called_once_with(layer, records_by_request=True)
     assert [event[0] for event in events.mock_calls] == ["wait", "verify", "save"] * 2
-    assert events.verify.call_args_list[0].args[1] is events.verify.call_args_list[1].args[1]
+    assert events.verify.call_args_list[0].args[3] is events.verify.call_args_list[1].args[3]
 
 
 @pytest.mark.parametrize("needs_output_buffer", [False, True])
