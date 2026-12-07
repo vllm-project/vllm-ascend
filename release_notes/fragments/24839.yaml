@@ -1,0 +1,8 @@
+pr: 24839
+entries:
+  - category: feature
+    text: >-
+      Added opt-in hc_pre_reduction="fixed_k" for DeepSeek V4.1 target and draft
+      decoders on Ascend A2/A3 to reduce HC coefficient differences across batch
+      sizes. The default adaptive policy is unchanged; fixed K can cost latency
+      and does not guarantee complete model batch invariance.
