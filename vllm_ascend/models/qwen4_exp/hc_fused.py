@@ -275,7 +275,10 @@ class AscendTextGatedResidual(GatedResidual):
     def combine_and_mix(self, hidden_states, prev_block_output, prev_injection):
         if not getattr(self, "_textgr_enabled", True):
             return super().combine_and_mix(hidden_states, prev_block_output, prev_injection)
-        if self._can_mix_textgr_nz(hidden_states):
+        # Fused norm consumes a full row of block output for every residual row.
+        # Graph padding can leave fewer live block rows; combine_final handles
+        # that case with masked loads, followed by the existing mix path.
+        if self._can_mix_textgr_nz(hidden_states) and prev_block_output.shape[0] == hidden_states.shape[0]:
             combine_norm = _hc_combine_final_norm_segmented if hidden_states.shape[0] >= 80 else _hc_combine_final_norm
             combined, normalized = combine_norm(
                 hidden_states,

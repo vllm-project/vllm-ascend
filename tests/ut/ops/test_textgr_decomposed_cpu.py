@@ -156,3 +156,29 @@ def test_textgr_nz_gating_respects_graph_scope_and_max_rows(capturing, rows, exp
     )
     hidden = torch.ones((rows, 128), dtype=torch.bfloat16)
     assert cls._can_mix_textgr_nz(module, hidden) is expected
+
+
+@pytest.mark.parametrize("rows", [4, 80])
+def test_partial_block_rows_use_supported_combine_fallback(rows):
+    path = Path(__file__).resolve().parents[3] / "vllm_ascend/models/qwen4_exp/hc_fused.py"
+    node = next(n for n in ast.parse(path.read_text()).body if isinstance(n, ast.ClassDef) and n.name == "AscendTextGatedResidual")
+    unsupported = Mock(side_effect=AssertionError("partial block rows must not enter fused norm"))
+    scope = {"GatedResidual": object, "torch": torch, "_hc_combine_final_norm": unsupported,
+             "_hc_combine_final_norm_segmented": unsupported}
+    exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), scope)
+    layer = object.__new__(scope[node.name])
+    layer._textgr_enabled = True
+    layer._can_mix_textgr_nz = lambda x: True
+    layer._textgr_gamma = torch.ones(8)
+    layer.config = SimpleNamespace(rms_norm_eps=1e-6)
+    layer.hc_count = 4
+    residual = torch.empty(rows, 32)
+    block = torch.empty(rows - 1, 8)
+    combined = torch.empty_like(residual)
+    expected = object()
+    layer.combine = Mock(return_value=combined)
+    layer.mix = Mock(return_value=expected)
+    assert layer.combine_and_mix(residual, block, None) is expected
+    layer.combine.assert_called_once_with(residual, block, None)
+    layer.mix.assert_called_once_with(combined)
+    unsupported.assert_not_called()
