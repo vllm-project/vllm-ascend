@@ -34,6 +34,7 @@ from vllm.v1.worker.workspace import current_workspace_manager
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.attention.a3_mla_sink import A3MLAAdapter, A3MLAConfig, get_a3_mla_ops, supports_a3_mla
+from vllm_ascend.attention.attention_c8_mxfp import scatter_mxfp_pa_nz_kv_cache
 from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.context_parallel.common_cp import (
@@ -79,8 +80,11 @@ from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-from vllm_ascend.device.paged_mla_cache_read import load_mla_cache_rows_by_slots
-from vllm_ascend.device.quant_flashmla_cache import load_quant_flashmla_context_rows, store_quant_flashmla_rows
+from vllm_ascend.device.paged_mla_cache_read import (
+    load_mla_cache_context_rows,
+    load_mla_cache_rows_by_slots,
+    mla_context_slots,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     uses_sfa_dspark_kv_transfer,
 )
@@ -120,6 +124,35 @@ def _quantize_flashmla_query(q_nope, q_rope, kv_descale):
     # dynamic scale per token/head across all latent and positional channels.
     q_rope = (q_rope.float() / kv_descale).to(q_nope.dtype)
     return torch_npu.npu_dynamic_quant(torch.cat((q_nope, q_rope), dim=-1), dst_type=torch.float8_e4m3fn)
+
+
+def load_quant_flashmla_context_rows(latent, rope, block_table, seq_lens, seq_offset, num_tokens):
+    """Return stored FP8 rows in request order, reading only this chunk."""
+    if latent.ndim == 4:
+        rows = load_mla_cache_context_rows(
+            latent.view(torch.int8), rope.view(torch.int8), block_table, seq_lens, seq_offset, num_tokens
+        )
+        return rows.view(latent.dtype)
+
+    block_size, fragment = latent.shape[-2:]
+    if num_tokens == 0:
+        return latent.new_empty((0, (latent.size(2) + rope.size(2)) * fragment))
+    slots = mla_context_slots(block_table, seq_lens, seq_offset, num_tokens, block_size)
+    safe_slots = slots.clamp_min(0)
+    pages, offsets = safe_slots // block_size, safe_slots % block_size
+    latent_rows = latent.view(torch.int8)[pages, 0, :, offsets, :].flatten(1)
+    rope_rows = rope.view(torch.int8)[pages, 0, :, offsets, :].flatten(1)
+    rows = torch.cat((latent_rows, rope_rows), dim=1)
+    return rows.masked_fill_((slots < 0)[:, None], 0).view(latent.dtype)
+
+
+def store_quant_flashmla_rows(latent, rope, cache, slots):
+    if cache[0].ndim == 5:
+        scatter_mxfp_pa_nz_kv_cache(latent, rope, *cache, slots)
+    else:
+        DeviceOperator.reshape_and_cache(
+            key=latent, value=rope, key_cache=cache[0], value_cache=cache[1], slot_mapping=slots
+        )
 
 
 def _quantize_flashmla_kv_rows(pages, num_tokens, scale):

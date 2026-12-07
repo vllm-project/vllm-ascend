@@ -144,6 +144,22 @@ def split_flashmla_requests(common) -> tuple[int, int, int, int]:
     return first_prefill, request_count - first_prefill, decode_tokens, common.num_actual_tokens - decode_tokens
 
 
+def flashmla_cache_shape(impl, spec, component_shape, nope_dim, rope_dim, vllm_config):
+    pages, block_size, heads = component_shape
+    if (
+        getattr(impl, "use_quant_flashmla", False)
+        and is_950()
+        and spec.is_draft
+        and not impl.use_pcp
+        and (impl.num_heads == 96 or (impl.use_dcp and impl.num_heads == 12))
+        and spec.dtype == torch.float8_e4m3fn
+        and (heads, nope_dim, rope_dim, block_size) == (1, 512, 64, 128)
+        and vllm_config.kv_transfer_config is None
+    ):
+        return pages, heads, (nope_dim + rope_dim) // 32, block_size, 32
+    return (*component_shape, nope_dim + rope_dim)
+
+
 def split_flashmla_cache(cache: torch.Tensor, latent_dim: int, *, quantized: bool) -> tuple[torch.Tensor, torch.Tensor]:
     """Expose NoPE and RoPE slices without changing physical page strides."""
     if quantized and cache.ndim == 5 and cache.dtype == torch.float8_e4m3fn and cache.shape[1:] == (1, 18, 128, 32):
