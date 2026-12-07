@@ -9,6 +9,7 @@ import torch_npu
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.ops.cann_qli import get_cann_qli_ops, get_cann_qsli_ops
 from vllm_ascend.utils import bootstrap_custom_op_env, enable_custom_op
 
 bootstrap_custom_op_env(include_vendor_lib=True)
@@ -295,7 +296,8 @@ def test_candidate_consumer_preserves_each_query_mask(ratio, query_count):
     # first. A stale mask remains plausible but selects forbidden positions.
     masks = [torch.cat((torch.arange(256), torch.arange(512, 768))), torch.arange(256, 768)]
     candidates_cpu = torch.stack([masks[row % 2] for row in range(query_count)]).int()
-    candidates = candidates_cpu.unsqueeze(1).to(device)
+    candidates = torch.nn.functional.pad(candidates_cpu.unsqueeze(1), (0, 2048 - 512), value=-1).to(device)
+    candidate_lengths = torch.full((query_count, 1), 512, dtype=torch.int32, device=device)
     common = dict(
         cu_seqlens_q=qsl,
         seqused_k=lengths,
@@ -306,7 +308,8 @@ def test_candidate_consumer_preserves_each_query_mask(ratio, query_count):
         mask_mode=3,
         cmp_ratio=ratio,
     )
-    metadata = torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata(
+    qsli, qsli_metadata = get_cann_qsli_ops()
+    metadata = qsli_metadata(
         heads,
         1,
         width,
@@ -314,10 +317,12 @@ def test_candidate_consumer_preserves_each_query_mask(ratio, query_count):
         2,
         batch_size=1,
         max_seqlen_k=kv_len,
+        candidate_block_length=candidate_lengths,
+        candidate_block_size=8,
         device=str(query.device),
         **common,
     )
-    selected, _, _, _ = torch.ops._C_ascend.npu_quant_lightning_indexer_v3(
+    selected, _ = qsli(
         query,
         key,
         weights,
@@ -327,9 +332,8 @@ def test_candidate_consumer_preserves_each_query_mask(ratio, query_count):
         2,
         block_table=table,
         metadata=metadata,
-        candidate_topk_index=candidates,
-        candidate_mode=2,
-        candidate_topk_blocks=512,
+        candidate_block_indices=candidates,
+        candidate_block_length=candidate_lengths,
         candidate_block_size=8,
         **common,
     )
@@ -371,26 +375,51 @@ def _check_qli_candidate_vector_repeats(queries, context, ratio, mode, topk):
         mask_mode=3,
         cmp_ratio=ratio,
     )
-    metadata = torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata(
-        heads, 1, width, topk, 2, batch_size=1, max_seqlen_k=context, device="npu:0", **common
-    )
-    # The v3 Torch entry point dispatches to the QLI v2 candidate implementation.
-    selected, _, candidate_output, _ = torch.ops._C_ascend.npu_quant_lightning_indexer_v3(
-        query_cpu.npu(),
-        key,
-        weights_cpu.npu(),
-        query_scale_cpu.npu(),
-        key_scale,
-        topk,
-        2,
+    metadata_args = dict(batch_size=1, max_seqlen_k=context, device="npu:0", **common)
+    run_args = dict(
         block_table=torch.arange(context // block_size, dtype=torch.int32, device="npu").unsqueeze(0),
-        metadata=metadata,
-        candidate_topk_index=candidates,
-        candidate_mode=mode,
-        candidate_topk_blocks=2048,
-        candidate_block_size=8,
         **common,
     )
+    query = query_cpu.npu()
+    weights = weights_cpu.npu()
+    query_scale = query_scale_cpu.npu()
+    if mode == 2:
+        qsli, qsli_metadata = get_cann_qsli_ops()
+        candidate_lengths = torch.full((queries, 1), min(context // 8, 2048), dtype=torch.int32, device="npu")
+        candidate_args = dict(candidate_block_length=candidate_lengths, candidate_block_size=8)
+        metadata = qsli_metadata(heads, 1, width, topk, 2, **candidate_args, **metadata_args)
+        selected, _ = qsli(
+            query,
+            key,
+            weights,
+            query_scale,
+            key_scale,
+            topk,
+            2,
+            metadata=metadata,
+            candidate_block_indices=candidates,
+            **candidate_args,
+            **run_args,
+        )
+        candidate_output = None
+    else:
+        qli, qli_metadata = get_cann_qli_ops()
+        candidate_args = dict(candidate_topk_blocks=2048, candidate_block_size=8) if mode == 1 else {}
+        metadata = qli_metadata(heads, 1, width, topk, 2, **candidate_args, **metadata_args)
+        result = qli(
+            query,
+            key,
+            weights,
+            query_scale,
+            key_scale,
+            topk,
+            2,
+            metadata=metadata,
+            **candidate_args,
+            **run_args,
+        )
+        selected = result[0]
+        candidate_output = result[2] if mode == 1 else None
     dot = torch.einsum("qhd,kd->qhk", query_cpu.float(), key_cpu.reshape(context, width).float())
     relu = (dot / 1024).clamp_min(0).half().float()
     scores = (relu * (weights_cpu * query_scale_cpu).float().unsqueeze(-1)).sum(1)

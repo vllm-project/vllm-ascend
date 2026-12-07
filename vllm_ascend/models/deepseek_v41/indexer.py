@@ -21,6 +21,7 @@ from vllm_ascend.models.deepseek_v41.cache_config import (
     make_index_cache_spec,
     uses_a5_packed_cache,
 )
+from vllm_ascend.ops.cann_qli import get_cann_qli_ops, get_cann_qsli_ops
 from vllm_ascend.ops.triton.fold_indexer_cache import fold_indexer_cache_rows
 from vllm_ascend.ops.triton.prepare_indexer_indices import (
     prepare_indexer_indices,
@@ -327,46 +328,52 @@ class DeepseekV41Indexer(nn.Module):
             mask_mode=3,
             cmp_ratio=self.compress_ratio,
         )
-        # Sequence metadata may be staged on another stream. Candidate lengths
-        # are produced by the source in this forward and must be consumed on the
-        # current stream, including during ACL graph capture/replay.
-        op_metadata = source_metadata.qli_metadata
-        wait_for_device_metadata(DeviceMetadataStage.INDEXER, id(op_metadata))
-        mode = 1 if is_candidate_source else 2 if uses_candidate_filter else 3
-        candidate_block_length = candidate_lengths if uses_candidate_filter else None
+        indexer_inputs = (quantized_query, key, weights, query_scale, key_scale, topk, 2)
         if uses_candidate_filter:
-            if candidate_block_length is None:
-                raise ValueError("A3 QSLI consumer requires source candidate lengths")
-            op_metadata = torch.ops._C_ascend.npu_quant_sparse_lightning_indexer_metadata(
+            if candidates is None or candidate_lengths is None:
+                raise ValueError("A3 QSLI consumer requires source candidate blocks and lengths")
+            qsli, qsli_metadata = get_cann_qsli_ops()
+            # Candidate lengths are written by the source in this forward.
+            # Build QSLI metadata on the current stream for eager and graph replay.
+            op_metadata = qsli_metadata(
                 quantized_query.shape[1],
                 key.shape[2],
                 quantized_query.shape[2],
                 topk,
                 2,
-                candidate_block_length=candidate_block_length,
+                candidate_block_length=candidate_lengths,
+                candidate_block_size=candidate_block_size,
                 batch_size=seqused_k.numel(),
                 max_seqlen_k=source_metadata.max_cache_seq_len,
                 **common,
             )
-        selected, _, candidate_out, candidate_len = torch.ops._C_ascend.npu_quant_lightning_indexer_v3(
-            quantized_query,
-            key,
-            weights,
-            query_scale,
-            key_scale,
-            topk,
-            2,
-            block_table=source_metadata.block_table,
-            metadata=op_metadata,
-            candidate_topk_index=candidates if uses_candidate_filter else None,
-            candidate_block_length=candidate_block_length,
-            candidate_mode=mode,
-            candidate_topk_blocks=candidate_topk_blocks,
-            candidate_block_size=candidate_block_size,
-            **common,
-        )
-        if is_candidate_source and candidate_lengths is not None:
-            candidate_lengths.copy_(candidate_len)
+            selected, _ = qsli(
+                *indexer_inputs,
+                block_table=source_metadata.block_table,
+                metadata=op_metadata,
+                candidate_block_indices=candidates,
+                candidate_block_length=candidate_lengths,
+                candidate_block_size=candidate_block_size,
+                **common,
+            )
+        else:
+            qli, _ = get_cann_qli_ops()
+            op_metadata = source_metadata.qli_metadata
+            wait_for_device_metadata(DeviceMetadataStage.INDEXER, id(op_metadata))
+            result = qli(
+                *indexer_inputs,
+                block_table=source_metadata.block_table,
+                metadata=op_metadata,
+                candidate_topk_blocks=candidate_topk_blocks if is_candidate_source else -1,
+                candidate_block_size=candidate_block_size if is_candidate_source else -1,
+                **common,
+            )
+            selected = result[0]
+            if is_candidate_source:
+                candidates = result[2]
+                if candidate_lengths is not None:
+                    candidate_lengths.copy_(result[3])
+
         selected = prepare_indexer_indices(
             selected.squeeze(1),
             positions,
@@ -374,4 +381,4 @@ class DeepseekV41Indexer(nn.Module):
             indices_output=indices_output,
             lengths_output=topk_lengths,
         )
-        return selected, candidate_out if is_candidate_source else candidates
+        return selected, candidates

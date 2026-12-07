@@ -38,9 +38,6 @@ def _check_native_dispatch(fake):
     for name, count in (
         ("npu_quant_lightning_indexer_v2", 27),
         ("npu_quant_lightning_indexer_v2_metadata", 23),
-        ("npu_quant_lightning_indexer_v3", 31),
-        ("npu_quant_sparse_lightning_indexer_metadata", 18),
-        ("npu_quant_lightning_indexer_local_candidates", 11),
     ):
         assert len(getattr(ops, name).default._schema.arguments) == count
 
@@ -54,29 +51,6 @@ def _check_native_dispatch(fake):
         lengths = torch.empty(1, device=device, dtype=torch.int32)
         block_table = torch.empty(1, 8, device=device, dtype=torch.int32)
         args = (query, key, weights, weights, key_scale, 512, 1)
-        candidate_lengths = torch.empty(3, 1, device=device, dtype=torch.int32)
-        sparse_metadata = ops.npu_quant_sparse_lightning_indexer_metadata(
-            32,
-            1,
-            128,
-            512,
-            2,
-            candidate_block_length=candidate_lengths,
-            cu_seqlens_q=starts,
-            seqused_k=lengths,
-            batch_size=1,
-        )
-        assert sparse_metadata.shape == (1024,) and sparse_metadata.dtype == torch.int32
-        assert sparse_metadata.device.type == device
-        if fake:
-            assert isinstance(sparse_metadata, FakeTensor)
-        for invalid, message in (
-            (candidate_lengths.to(torch.int64), "int32"),
-            (candidate_lengths.squeeze(1), "shape"),
-            (torch.empty(3, 2, device=device, dtype=torch.int32)[:, :1], "contiguous"),
-        ):
-            with pytest.raises(RuntimeError, match=message):
-                ops.npu_quant_sparse_lightning_indexer_metadata(32, 1, 128, 512, 2, candidate_block_length=invalid)
         for dcp in (False, True):
             dcp_args = (
                 dict(
@@ -111,38 +85,10 @@ def _check_native_dispatch(fake):
                     return_value=return_value,
                     **dcp_args,
                 )
-                for name in ("npu_quant_lightning_indexer_v2", "npu_quant_lightning_indexer_v3"):
-                    outputs = getattr(ops, name)(*args, **kwargs)
-                    indices, scores = outputs[:2]
-                    assert indices.shape == (3, 1, 512) and indices.dtype == torch.int32
-                    assert scores.shape == ((3, 1, 512) if return_value else (0,))
-                    assert scores.dtype == (torch.float32 if return_value == 2 and not is_950() else torch.bfloat16)
-                    assert all(output.device.type == device for output in outputs)
-                    if fake:
-                        assert all(isinstance(output, FakeTensor) for output in outputs)
-                    if name.endswith("v3"):
-                        assert outputs[2].shape == (0,) and outputs[2].dtype == torch.int32
-
-
-@pytest.mark.parametrize("mode", ["meta", "fake"])
-def test_quant_sparse_lightning_indexer_metadata(mode):
-    pytest.importorskip("torch_npu")
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            # Do not prepend this test's directory: its triton/ fixtures would
-            # shadow the installed Triton package used by FakeTensor.
-            "import runpy,sys; sys.argv=sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')",
-            str(Path(__file__).resolve()),
-            mode,
-        ],
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-
-
-if __name__ == "__main__":
-    _check_native_dispatch(fake=sys.argv[1] == "fake")
+                indices, scores = ops.npu_quant_lightning_indexer_v2(*args, **kwargs)
+                assert indices.shape == (3, 1, 512) and indices.dtype == torch.int32
+                assert scores.shape == ((3, 1, 512) if return_value else (0,))
+                assert scores.dtype == (torch.float32 if return_value == 2 and not is_950() else torch.bfloat16)
+                assert indices.device.type == scores.device.type == device
+                if fake:
+                    assert isinstance(indices, FakeTensor) and isinstance(scores, FakeTensor)

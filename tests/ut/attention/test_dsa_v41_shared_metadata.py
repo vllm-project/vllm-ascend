@@ -43,9 +43,7 @@ class TestRoleMetadata:
         monkeypatch.setattr(
             torch.ops._C_ascend, "npu_sparse_flash_mla_metadata", Mock(return_value=output), raising=False
         )
-        monkeypatch.setattr(
-            torch.ops._C_ascend, "npu_quant_lightning_indexer_v2_metadata", Mock(return_value=output), raising=False
-        )
+        monkeypatch.setattr(dsa_v41, "get_cann_qli_ops", lambda: (None, Mock(return_value=output)))
         rope = ({LAYER: batch.positions.float()}, {LAYER: -batch.positions.float()})
         role_by_kind = {"swa": "SWA", "long_kv": "Attention", "index_k": "Indexer", "compressor_state": "State"}
         results = []
@@ -392,7 +390,7 @@ class TestSharedPCPMetadata:
         qli = Mock(return_value=output)
         slots = Mock(wraps=dsa_v41.compressed_slot_mapping)
         monkeypatch.setattr(torch.ops._C_ascend, "npu_sparse_flash_mla_metadata", smla, raising=False)
-        monkeypatch.setattr(torch.ops._C_ascend, "npu_quant_lightning_indexer_v2_metadata", qli, raising=False)
+        monkeypatch.setattr(dsa_v41, "get_cann_qli_ops", lambda: (None, qli))
         monkeypatch.setattr(dsa_v41, "compressed_slot_mapping", slots)
         result = _build_planes(owners, _batch(2, 0, "prefill"))
         assert smla.call_count == 2  # SWA and long-context attention.

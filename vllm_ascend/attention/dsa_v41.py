@@ -50,6 +50,7 @@ from vllm_ascend.core.kv_cache_interface import (
 )
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
+from vllm_ascend.ops.cann_qli import get_cann_qli_ops
 from vllm_ascend.ops.rope_dsv4 import (
     get_cos_and_sin_dsa,
     get_full_cos_and_sin_dsa_for_layer,
@@ -1774,18 +1775,16 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
         if self._supports_device_ops and req.cache_kind == "index_k":
             residual = req.cmp_residual
 
+            candidate_source = int(_config_value(text_config, "candidate_source_layer_id", -1))
+            ratios = _config_value(text_config, "compress_ratios")
+            emits_candidates = (
+                ratios is not None
+                and 0 <= candidate_source < len(ratios)
+                and int(ratios[candidate_source]) == req.compress_ratio
+            )
+            candidate_blocks = int(_config_value(text_config, "candidate_topk_blocks")) if emits_candidates else -1
+            candidate_block_size = int(_config_value(text_config, "candidate_block_size")) if emits_candidates else -1
             if self._uses_a5_packed_cache:
-                candidate_source = int(_config_value(text_config, "candidate_source_layer_id", -1))
-                ratios = _config_value(text_config, "compress_ratios")
-                emits_candidates = (
-                    ratios is not None
-                    and 0 <= candidate_source < len(ratios)
-                    and int(ratios[candidate_source]) == req.compress_ratio
-                )
-                candidate_blocks = int(_config_value(text_config, "candidate_topk_blocks")) if emits_candidates else -1
-                candidate_block_size = (
-                    int(_config_value(text_config, "candidate_block_size")) if emits_candidates else -1
-                )
                 # Deferred tasks run after the build context restores the builder's mode.
                 metadata_in_graph = self._device_metadata_in_graph
 
@@ -1816,7 +1815,8 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
             else:
 
                 def build_qli_metadata() -> None:
-                    value = torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata(
+                    _, qli_metadata = get_cann_qli_ops()
+                    value = qli_metadata(
                         int(_config_value(text_config, "index_n_heads")),
                         1,
                         int(_config_value(text_config, "index_head_dim")),
@@ -1832,6 +1832,8 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
                         layout_k="PA_BBND",
                         mask_mode=3,
                         cmp_ratio=req.compress_ratio,
+                        candidate_topk_blocks=candidate_blocks,
+                        candidate_block_size=candidate_block_size,
                     )
                     self._qli_metadata.copy_(value)
 
