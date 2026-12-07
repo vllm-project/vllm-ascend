@@ -23,6 +23,7 @@ def make_builder(cls, ratio=0):
     builder = cls.__new__(cls)
     builder.compressor_ratio = ratio
     builder.speculative_config = SimpleNamespace(method="dspark", num_speculative_tokens=2)
+    builder._dspark_num_query_per_req = 2
     builder.model_config = SimpleNamespace(
         hf_config=SimpleNamespace(
             sliding_window=4,

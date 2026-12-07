@@ -194,3 +194,13 @@ def test_replicated_dcp_query_gathers_key_heads_without_gathering_value_heads():
     torch.testing.assert_close(query, torch.full_like(query, 8))
     torch.testing.assert_close(value, torch.full_like(value, 10))
     assert group.all_gather.call_count == 1
+
+
+@pytest.mark.parametrize("backend_type", [AscendMLAImpl, AscendSFAImpl])
+def test_projection_initializer_preserves_no_lora_callers(backend_type):
+    query = nn.Linear(3, 4)
+    backend = object.__new__(backend_type)
+    backend.q_lora_rank = None
+    backend._init_projections({"q_proj": query})
+    assert backend.lora_enabled is False
+    assert backend.q_proj is query

@@ -66,7 +66,7 @@ class MLAProjectionMixin:
     lora_enabled: bool = False
     _query_projection_name: str = "q_proj"
 
-    def _init_projections(self, layers: dict, *, lora_enabled: bool) -> None:
+    def _init_projections(self, layers: dict, *, lora_enabled: bool = False) -> None:
         self.lora_enabled = lora_enabled
         self._query_projection_name = "q_proj" if self.q_lora_rank is None else "q_b_proj"
         self.projections = layers.get("projections")
