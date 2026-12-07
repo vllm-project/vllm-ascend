@@ -256,6 +256,42 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
             cache["lengths"] = lengths
         return lengths
 
+    def _step_qfa_options(
+        self,
+        attn_metadata: AscendMetadata,
+        cu_seqlens_q: torch.Tensor,
+        seqused_kv: torch.Tensor,
+        max_seqlen_q: int,
+        mask_mode: int,
+    ) -> dict:
+        """Keyword options shared by the metadata op and the main call.
+
+        One dict consumed by both quant_flash_attn_metadata and
+        quant_flash_attn: the plan and the kernel see the same geometry by
+        construction. layout_kv stays explicit because the flashinfer
+        default is PA_BBND, not this cache's PA_NZ.
+        """
+        cache = self._step_cache(attn_metadata)
+        options = cache.get("qfa_options")
+        if options is None:
+            options = dict(
+                quant_mode=QFA_INT8_GQA_QUANT_MODE,
+                layout_q="TND",
+                layout_q_descale="NT",
+                layout_kv="PA_NZ",
+                layout_out="TND",
+                mask_mode=mask_mode,
+                cu_seqlens_q=cu_seqlens_q,
+                seqused_kv=seqused_kv,
+                max_seqlen_q=max_seqlen_q,
+                # Contract: an int upper bound on the real max KV length; the
+                # -1 default corrupts numerics and a per-step .item() is a
+                # capture-rejected D2H sync -- pin the model-length constant.
+                max_seqlen_kv=int(self.vllm_config.model_config.max_model_len),
+            )
+            cache["qfa_options"] = options
+        return options
+
     def _step_paged_metadata(
         self,
         attn_metadata: AscendMetadata,
@@ -275,24 +311,14 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         cache = self._step_cache(attn_metadata)
         meta = cache.get("paged_metadata")
         if meta is None:
-            from cann_ops_transformer.ops import quant_flash_attn_metadata
+            import flashinfer
 
-            meta = quant_flash_attn_metadata(
-                num_heads_q=self.num_heads,
-                num_heads_kv=self.num_kv_heads,
-                head_dim=self.head_size,
-                quant_mode=QFA_INT8_GQA_QUANT_MODE,
-                cu_seqlens_q=cu_seqlens_q,
-                seqused_kv=seqused_kv,
-                max_seqlen_q=max_seqlen_q,
-                max_seqlen_kv=int(self.vllm_config.model_config.max_model_len),
-                mask_mode=mask_mode,
-                win_left=-1,
-                win_right=-1,
-                layout_q="TND",
-                layout_q_descale="NT",
-                layout_kv="PA_NZ",
-                layout_out="TND",
+            options = self._step_qfa_options(attn_metadata, cu_seqlens_q, seqused_kv, max_seqlen_q, mask_mode)
+            meta = flashinfer.quant_flash_attn_metadata(
+                self.num_heads,
+                self.num_kv_heads,
+                self.head_size,
+                **options,
             )
             cache["paged_metadata"] = meta
         return meta
@@ -426,8 +452,6 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         # The operator expects the 3-D (Bn, N, Bs) descale; the trailing
         # singleton exists only for Mooncake's per-block shape dispatch.
         k_descale = k_descale_4d.squeeze(-1)
-        self.key_cache = k_nz
-        self.value_cache = v_nz
 
         # KV-sharing consumer layers reuse another layer's cache; writing
         # their (dummy) K/V would corrupt the shared slots.
@@ -435,7 +459,7 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
             self.reshape_and_cache(query, key, value, kv_cache, attn_metadata, output)
 
         # Attention on the quantized cache.
-        from cann_ops_transformer.ops import quant_flash_attn
+        import flashinfer
 
         q_int8, q_descale = torch_npu.npu_dynamic_quant(query[:num_tokens], dst_type=torch.int8)
         q_descale_nt = q_descale.t().contiguous()  # NT: (Q_N, Q_T)
@@ -453,33 +477,21 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         # (lengths, heads, mask, layouts); both consume these slices.
         paged_metadata = self._step_paged_metadata(attn_metadata, cu_seqlens_q, seqused_kv, max_seqlen_q, mask_mode)
 
-        attn_out, _ = quant_flash_attn(
+        options = self._step_qfa_options(attn_metadata, cu_seqlens_q, seqused_kv, max_seqlen_q, mask_mode)
+        attn_out, _ = flashinfer.quant_flash_attn(
             q_int8,
             k_nz,
             v_nz,
             q_descale_nt,
             k_descale,
             v_scale,
-            QFA_INT8_GQA_QUANT_MODE,
             block_table=self._qfa_block_table(attn_metadata, batch_size),
-            cu_seqlens_q=cu_seqlens_q,
-            seqused_kv=seqused_kv,
             p_scale=p_scale,
             metadata=paged_metadata,
             softmax_scale=self.scale,
-            mask_mode=mask_mode,
             win_left=-1,
             win_right=-1,
-            max_seqlen_q=max_seqlen_q,
-            # Contract: an int upper bound on the real max KV length; the
-            # -1 default corrupts numerics and a per-step .item() is a
-            # capture-rejected D2H sync -- pin the model-length constant.
-            max_seqlen_kv=int(self.vllm_config.model_config.max_model_len),
-            layout_q="TND",
-            layout_q_descale="NT",
-            layout_kv="PA_NZ",
-            layout_out="TND",
-            return_softmax_lse=False,
+            **options,
         )
         output[:num_tokens] = attn_out.view(num_tokens, self.num_heads, self.head_size)
         return output
