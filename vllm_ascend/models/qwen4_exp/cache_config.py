@@ -238,16 +238,6 @@ def build_qwen4_kv_cache_layout(
     qsa_sources = sorted(source_sets[QSA_MAIN], key=_layer_sort_key)
     for role in (QSA_MAIN, QSA_RAW, QSA_COMPRESSED):
         role_members[role] = [qsa_by_role[role][source] for source in qsa_sources]
-    # The raw ring capacity must divide every logical main block size. All
-    # sources share these geometry values, so validate them once.
-    main_block_sizes = {qsa_by_role[QSA_MAIN][source][1].block_size for source in qsa_sources}
-    raw_capacities = {qsa_by_role[QSA_RAW][source][1].block_size for source in qsa_sources}
-    for capacity in raw_capacities:
-        if capacity and any(block_size % capacity for block_size in main_block_sizes):
-            raise ValueError(
-                f"Qwen4 QSA main block sizes {sorted(main_block_sizes)} are not divisible by "
-                f"raw ring capacity {capacity}"
-            )
     for role in (GDN, PLE, HIDDEN, DRAFT):
         role_members[role].sort(key=lambda item: _owner_sort_key(item[0]))
 
@@ -292,6 +282,13 @@ def build_qwen4_kv_cache_layout(
         if raw_spec.block_size % compress_ratio:
             raise ValueError(
                 f"{raw_name} circular capacity={raw_spec.block_size} is not aligned to ratio={compress_ratio}"
+            )
+        if raw_spec.block_size <= 0:
+            raise ValueError(f"{raw_name} has invalid ring capacity {raw_spec.block_size}")
+        if main_spec.block_size % raw_spec.block_size:
+            raise ValueError(
+                f"{main_name} block_size={main_spec.block_size} is not divisible by "
+                f"{raw_name} ring capacity={raw_spec.block_size}"
             )
     main_pages = [
         _qsa_main_page_bytes(spec) for _, spec in role_members[QSA_MAIN] if isinstance(spec, FullAttentionSpec)
