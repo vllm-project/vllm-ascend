@@ -1,0 +1,13 @@
+pr: 24645
+entries:
+  - category: feature
+    text: >-
+      `additional_config.enable_fused_mc2=3` (MegaMoe with the shared expert
+      fused into the operator) now works on Atlas A2 for the arch22 INT8
+      shared payload, so A2 no longer runs the shared expert as a separate
+      forward when the routed experts are already fused. Measured on a single
+      A2 node (TP8, eager) with Qwen3.8-Flash-Next, W4A8 routed and W8A8 int8
+      shared experts: +17-19% aggregate prefill throughput at 64K in / 1K out.
+      Other A2 quant/model combinations follow the same arch22 gates; the A3
+      and A5 paths are unchanged.
+    hardware: [A2]

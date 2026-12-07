@@ -78,7 +78,7 @@ class HardwareCapability(Enum):
     # The capability states that the platform can run the shared expert inside
     # the operator; which weight/scale family that payload uses is a property of
     # the machine, taken from its routed MegaMoe contract: A5 keeps the MXFP
-    # layouts (CANN_MEGAMOE_MXFP), A3 (arch22) uses the INT8 W8A8 layout. Both
+    # layouts (CANN_MEGAMOE_MXFP), A2 and A3 (arch22) use the INT8 W8A8 layout. Both
     # assume the shared and routed experts share a residual width.
     CANN_MEGAMOE_SHARED_EXPERT_FUSION = auto()
     # Split a mixed chunked-prefill batch into separate prefill and decode FIA calls.
