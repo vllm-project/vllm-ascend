@@ -1,0 +1,7 @@
+pr: 24942
+entries:
+  - category: dependency
+    text: >-
+      vLLM Ascend now requires mindie-motor-coord==3.3.0.dev20261201 for the
+      MindIE Motor coordinator. When installing from source, configure pip to
+      use the Ascend nightly package index so it can resolve this dependency.
