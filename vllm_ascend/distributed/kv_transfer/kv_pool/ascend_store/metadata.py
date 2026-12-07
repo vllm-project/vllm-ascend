@@ -877,6 +877,7 @@ class TailKeyBoundary(NamedTuple):
 class StoreLookupResult:
     hit_length: int
     tail_key_boundaries: tuple[TailKeyBoundary, ...] = ()
+    pool_hash_lookahead: int = 0
 
 
 class BoundaryPut(NamedTuple):
@@ -905,6 +906,7 @@ class LoadSpec:
     layerwise_previous_step: bool = False
     # Append protocol extensions to preserve legacy positional construction.
     tail_key_boundaries: tuple[TailKeyBoundary, ...] = ()
+    pool_hash_lookahead: int = 0
 
     @property
     def pool_hit_tokens(self) -> int:
@@ -1066,6 +1068,7 @@ class ReqMeta:
     block_ids_by_group: list[list[int]]
 
     block_hashes: list[BlockHash]
+    pool_hash_lookahead: int = 0
 
     # First token that has not been saved before this metadata was built.
     save_start_token: int = 0
@@ -1143,6 +1146,7 @@ class ReqMeta:
         completed_token_len: int | None = None,
         publish_partial_tail: bool = False,
         computed_prefix_tokens: int = 0,
+        pool_hash_lookahead: int = 0,
     ) -> None:
         if token_len_chunk is None:
             token_len_chunk = 0 if save_end_token is None else save_end_token
@@ -1152,6 +1156,7 @@ class ReqMeta:
         self.target_token_len = token_len_chunk if target_token_len is None else target_token_len
         self.save_start_token = save_start_token
         self.computed_prefix_tokens = computed_prefix_tokens
+        self.pool_hash_lookahead = pool_hash_lookahead
         if block_ids_by_group is None:
             block_ids_by_group = normalize_block_ids_by_group(block_ids or [])
         self.block_ids_by_group = block_ids_by_group
@@ -1251,6 +1256,7 @@ class ReqMeta:
         save_partial_block: bool = False,
         hash_block_size: int | None = None,
         enable_partial_hash_hits: bool = False,
+        pool_hash_lookahead: int = 0,
     ) -> ReqMeta | None:
         """Create the request metadata from a request tracker."""
         if block_hashes is None:
@@ -1278,6 +1284,14 @@ class ReqMeta:
         hashes_per_transfer_block = cache_transfer_granularity // hash_block_size
         full_block_count = target_token_len // cache_transfer_granularity
         available_full_block_count = len(block_hashes) // hashes_per_transfer_block
+        if pool_hash_lookahead and not (load_spec and load_spec.can_load):
+            # The hash may already cover known prompt inputs that the draft
+            # forward in this step has not reached. Cap normal puts separately
+            # from exact recurrent-state handoffs, which use the full chain.
+            available_full_block_count = min(
+                available_full_block_count,
+                max(0, target_token_len - pool_hash_lookahead) // cache_transfer_granularity,
+            )
         boundary_without_hash = (
             target_token_len > 0
             and target_token_len % cache_transfer_granularity == 0
@@ -1376,6 +1390,7 @@ class ReqMeta:
             gva_block_offset=tracker.gva_block_offset,
             kv_cache_group_ids=list(range(len(tracker.allocated_block_ids_by_group))),
             publish_partial_tail=publish_partial_tail and not skip_save,
+            pool_hash_lookahead=pool_hash_lookahead,
             completed_token_len=target_token_len,
         )
 

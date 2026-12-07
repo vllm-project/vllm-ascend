@@ -128,6 +128,7 @@ class AscendStoreCoordinator:
         use_eagle: bool = False,
         retention_interval: int | None = None,
         enable_partial_hash_hits: bool = False,
+        num_hash_lookahead_tokens: int = 0,
     ) -> None:
         assert len(kv_cache_groups) == len(group_block_sizes)
         assert len(kv_cache_groups) == len(group_cache_families)
@@ -138,7 +139,8 @@ class AscendStoreCoordinator:
         self.kv_cache_groups = kv_cache_groups
         self.hash_block_size = hash_block_size
         self.lcm_block_size = scheduler_block_size
-        self.use_eagle = use_eagle
+        self.num_hash_lookahead_tokens = num_hash_lookahead_tokens
+        self.use_eagle = use_eagle and not num_hash_lookahead_tokens
         self.retention_interval = retention_interval
         # Internal capability resolved from Core's cache plan, never an extra
         # connector option. IO still addresses physical pages.
@@ -160,7 +162,9 @@ class AscendStoreCoordinator:
             )
 
         self.eagle_group_ids = {i for i, group in enumerate(kv_cache_groups) if group.is_eagle_group}
-        if use_eagle and not self.eagle_group_ids:
+        if num_hash_lookahead_tokens:
+            self.eagle_group_ids.clear()
+        elif use_eagle and not self.eagle_group_ids:
             self.eagle_group_ids = set(range(len(kv_cache_groups)))
 
         self._verify_and_split_kv_cache_groups()
@@ -242,8 +246,26 @@ class AscendStoreCoordinator:
         cached_block_pool: ExternalCachedBlockPool,
         *,
         hbm_hit_tokens: int,
+        hash_lookahead: int = 0,
     ) -> int:
         core_hashes = _HBMPrefixBlockHashes(block_hashes, hbm_hit_tokens // self.hash_block_size)
+        lookahead = self.num_hash_lookahead_tokens or hash_lookahead
+        if lookahead:
+            max_length = self.align_lookup_length(max(0, token_len - lookahead))
+            external_hit = 0
+            if hash_lookahead:
+                # Prove the entire path from the external data. Core can then
+                # keep its local prefix and load just the rest of this hit.
+                _, external_hit = self.find_longest_cache_hit(
+                    block_hashes, max_length, cached_block_pool, apply_eagle=False
+                )
+                if not hbm_hit_tokens or external_hit == max_length:
+                    return external_hit
+            # Evicted external ancestors can still be supplied by HBM under
+            # the normal conservative EAGLE policy for a plain local prefix.
+            _, hit = self.find_longest_cache_hit(core_hashes, max_length, cached_block_pool)
+            return max(hit, external_hit)
+
         _, hit = self.find_longest_cache_hit(core_hashes, self.align_lookup_length(token_len), cached_block_pool)
         if hit >= token_len:
             # Leave the last token for recomputation at a recoverable boundary.
@@ -280,23 +302,23 @@ class AscendStoreCoordinator:
         # Stores retain the request's replay checkpoint. Lookups must probe
         # every possible checkpoint: a shorter request may have published a
         # boundary that is not the current request's replay/segment boundary.
-        reachable_boundaries = (
-            replay_boundaries(
+        reachable_boundaries: Sequence[int]
+        if num_prompt_tokens is None:
+            reachable_boundaries = range(self.lcm_block_size, aligned_token_len + 1, self.lcm_block_size)
+        elif self.num_hash_lookahead_tokens:
+            # The matched hash proves the draft KV at the block boundary.
+            reachable_boundaries = (max(0, num_prompt_tokens - self.num_hash_lookahead_tokens),)
+        else:
+            reachable_boundaries = replay_boundaries(
                 num_prompt_tokens,
                 self.lcm_block_size,
                 use_eagle=bool(self.eagle_reachable_group_ids),
                 **({"num_hash_lookahead_tokens": 0} if _REPLAY_HAS_HASH_LOOKAHEAD else {}),
             )
-            if num_prompt_tokens is not None
-            else range(self.lcm_block_size, aligned_token_len + 1, self.lcm_block_size)
-        )
-        if num_prompt_tokens is not None and not self.enable_partial_hash_hits:
-            # Whole-page lookup uses apply_eagle=False and trims the final
-            # block in the scheduler. Applying Core's replay drop here too
-            # moves sparse SWA saves one LCM below the lookup boundary.
-            # Also retain Core's lower boundary for callers doing the drop
-            # themselves; the two read entry points must both be recoverable.
-            reachable_boundaries = tuple(sorted({*reachable_boundaries, max(0, num_prompt_tokens - 1)}))
+            if not self.enable_partial_hash_hits:
+                # Whole-page lookup uses apply_eagle=False and trims the final
+                # block in the scheduler. Also retain the scheduler's boundary.
+                reachable_boundaries = tuple(sorted({*reachable_boundaries, max(0, num_prompt_tokens - 1)}))
         masks: list[tuple[int, list[bool] | None]] = []
         for group_id, spec in enumerate(self.group_effective_specs):
             if group_id not in self.cacheable_group_ids:

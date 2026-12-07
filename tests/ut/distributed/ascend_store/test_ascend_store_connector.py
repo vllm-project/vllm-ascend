@@ -161,7 +161,11 @@ class TestLookupKeyServer(unittest.TestCase):
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import StoreLookupResult, TailKeyBoundary
 
         module = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key"
-        for result in (StoreLookupResult(0), StoreLookupResult(32, (TailKeyBoundary(0, 36), TailKeyBoundary(1, 32)))):
+        for result in (
+            StoreLookupResult(0),
+            StoreLookupResult(32, (TailKeyBoundary(0, 36), TailKeyBoundary(1, 32))),
+            StoreLookupResult(32, (TailKeyBoundary(0, 32), TailKeyBoundary(1, 32)), 3),
+        ):
             with (
                 self.subTest(result=result),
                 patch(module + ".threading.Thread") as thread,
@@ -175,14 +179,26 @@ class TestLookupKeyServer(unittest.TestCase):
                 worker.lookup_scheduler.return_value = result
                 socket = make_socket.return_value
                 encoder = MsgpackEncoder()
+                options = {"hash_lookahead": result.pool_hash_lookahead} if result.pool_hash_lookahead else {}
+                extra = encoder.encode(options) if options else []
                 socket.recv_multipart.side_effect = [
-                    [b"lookup", (48).to_bytes(4, "big"), *encoder.encode([0, 1]), bytes(4), *encoder.encode(["hash"])],
+                    [
+                        b"lookup",
+                        (48).to_bytes(4, "big"),
+                        *encoder.encode([0, 1]),
+                        bytes(4),
+                        *encoder.encode(["hash"]),
+                        *extra,
+                    ],
                     [b"reset"],
                     ZMQError("receive failed"),
                 ]
                 poller.return_value.poll.return_value = [(socket, 1)]
                 LookupKeyServer(worker, config)
                 thread.call_args.kwargs["target"]()
+                worker.lookup_scheduler.assert_called_once_with(
+                    48, ["hash"], [0, 1], use_layerwise=False, hbm_hit_tokens=0, **options
+                )
                 response = socket.send_multipart.call_args_list[0].args[0]
                 self.assertEqual(
                     MsgpackDecoder().decode(response),
@@ -193,7 +209,12 @@ class TestLookupKeyServer(unittest.TestCase):
                 client = LookupKeyClient(config)
                 socket.recv_multipart.side_effect = None
                 socket.recv_multipart.return_value = response
-                self.assertEqual(client.lookup(48, [b"hash"], [0, 1]), result)
+                self.assertEqual(client.lookup(48, [b"hash"], [0, 1], **options), result)
+                frames = socket.send_multipart.call_args.args[0]
+                # An older server decodes the original prefix even when a
+                # newer caller supplies options. Old callers emit five frames.
+                self.assertEqual(MsgpackDecoder().decode(frames[4:]), [b"hash".hex()])
+                self.assertEqual(len(frames), 6 if options else 5)
                 socket.recv_multipart.return_value = [b"\x00"]
                 with self.assertRaises(ValidationError):
                     client.lookup(48, [b"hash"])
