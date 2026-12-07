@@ -154,18 +154,19 @@ class C8KVBlockZeroer:
     def zero_block_ids(self, block_ids: list[int]) -> None:
         if not block_ids:
             return
-        # Validate the whole batch before any device write. [plan_a] vectorized per-page refill:
-        # one min/max check instead of a Python loop over every block.
+        # Validate the whole batch before any device write: one range check replaces the
+        # per-block Python loop, but the error still names the offending id and the limit.
         lo, hi = min(block_ids), max(block_ids)
         for entry in self.entries:
             num_blocks = entry.value_scale_cache.shape[0] // entry.kernel_blocks_per_page
             if lo < 0 or hi >= num_blocks:
                 bad = lo if lo < 0 else hi
-                raise IndexError(f"C8 physical block ID out of range: {bad}")
+                raise IndexError(f"C8 physical block ID out of range: {bad} (num_blocks={num_blocks})")
         if self.delegate is not None:
             self.delegate.zero_block_ids(block_ids)
-        # [plan_a] one indexed copy per cache entry (same form as kv_connector._restore) instead
-        # of a Python fill() per block (each = slice + view + copy_ launch, ~28us host time).
+        # Restore every page of the batch with one indexed copy per cache entry (the same
+        # broadcast-assignment form kv_connector._restore uses) instead of a Python fill()
+        # per block, where each call costs a slice + view construction + copy_ launch.
         ids = None
         ids_device = None
         for entry in self.entries:

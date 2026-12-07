@@ -2403,15 +2403,17 @@ def test_zero_block_ids_with_empty_ids_is_noop():
     fill.assert_not_called()
 
 
-@pytest.mark.parametrize("block_ids", [[-1], [2], [0, 2]])
-def test_zero_block_ids_validates_ids_before_writes(block_ids):
+@pytest.mark.parametrize(("block_ids", "bad_id"), [([-1], -1), ([2], 2), ([0, 2], 2)])
+def test_zero_block_ids_validates_ids_before_writes(block_ids, bad_id):
     raw, _, _, runner, _ = _c8_packet(ratio=1)
     before = raw.clone()
     delegate = MagicMock()
     fill = MagicMock()
     runner.kv_block_zeroer = C8KVBlockZeroer(delegate, runner._c8_mxfp_v_scale_caches, fill)
 
-    with pytest.raises(IndexError):
+    entry = runner._c8_mxfp_v_scale_caches[0]
+    num_blocks = entry.value_scale_cache.shape[0] // entry.kernel_blocks_per_page
+    with pytest.raises(IndexError, match=f"out of range: {bad_id} \(num_blocks={num_blocks}\)"):
         runner.kv_block_zeroer.zero_block_ids(block_ids)
 
     delegate.zero_block_ids.assert_not_called()
