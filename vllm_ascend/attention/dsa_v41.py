@@ -10,7 +10,7 @@ moving cache or scheduler knowledge back into the model.
 
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any
 
 import torch
@@ -28,22 +28,28 @@ from vllm.v1.attention.backend import (
     AttentionMetadataBuilder,
     max_decode_query_len,
 )
-from vllm.v1.kv_cache_interface import AttentionSpec, CircularBufferSpec
+from vllm.v1.kv_cache_interface import AttentionSpec
 
 from vllm_ascend.ascend_config import PcpConfig, get_ascend_config
 from vllm_ascend.attention.context_parallel.pcp_owner_timing import enter as _timing_enter
 from vllm_ascend.attention.context_parallel.pcp_owner_timing import exit as _timing_exit
-from vllm_ascend.attention.dsa_v1 import AscendDSABackend, build_dspark_swa_indices, dsv4_dsa_overlap_stream
+from vllm_ascend.attention.dsa_v1 import (
+    AscendDSABackend,
+    build_dspark_swa_indices,
+    dsv4_dsa_overlap_stream,
+    get_dspark_num_query_per_req,
+)
 from vllm_ascend.attention.utils import (
     KVCacheRuntimeShapes,
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
 )
+from vllm_ascend.core.kv_cache_compat import CircularBufferSpec
 from vllm_ascend.core.kv_cache_interface import (
+    AscendCircularBufferSpec,
     AscendMLAAttentionSpec,
     AscendSlidingWindowMLASpec,
     get_kv_cache_compression_ratio,
-    get_storage_block_size,
 )
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
@@ -60,6 +66,7 @@ from vllm_ascend.utils import (
 from vllm_ascend.worker.device_metadata import (
     DeviceMetadataStage,
     DeviceMetadataTask,
+    get_device_metadata_submission,
     wait_for_device_metadata,
 )
 
@@ -1211,7 +1218,12 @@ class AscendDSAV41Impl:
         else:
             if hidden_states.shape[0]:
                 qr = attn.q_norm(attn.wq_a(hidden_states))
-                q = attn.wq_b(qr).unflatten(-1, (-1, attn.head_dim))
+                if self.role.is_index_source and attn.indexer.fused_prologue_qw is not None:
+                    projection = attn.dsa_attn.dsa_attn.impl.cv_wq_b
+                    qr = projection.quantize(qr)
+                    q = projection.matmul(*qr, bias=attn.wq_b.bias).unflatten(-1, (-1, attn.head_dim))
+                else:
+                    q = attn.wq_b(qr).unflatten(-1, (-1, attn.head_dim))
                 kv = self._project_kv(attn, hidden_states, cos, sin)
             else:
                 q = qr = None
@@ -1248,6 +1260,16 @@ class AscendDSAV41Impl:
         if not self.role.has_long_context or not self.role.is_index_source:
             return None
         indexer = attn.indexer
+        if getattr(indexer, "fused_prologue_qw", None) is not None:
+            query, query_scale, weights = indexer.project_fused(hidden_states, *qr, cos, sin)
+            # Packed Q itself carries token/head geometry; no BF16 placeholder
+            # or conversion is needed by the selection/cache-empty paths.
+            return DeepseekV41PreparedIndexer(
+                query=query,
+                weights=weights,
+                quantized_query=query,
+                query_scale=query_scale,
+            )
         main_stream = torch.npu.current_stream()
         aux_stream = dsv4_dsa_overlap_stream()
 
@@ -1349,6 +1371,8 @@ class AscendDSAV41Impl:
         main_stream.wait_stream(aux_stream)
         if write_cache_on_main:
             self._write_swa_cache(attn, swa_metadata, kv.squeeze(1), self.pcp_config)
+        if self.role.is_index_source and attn.indexer.fused_prologue_qw is not None:
+            qr = (q_b_quant, q_b_scale)
         return q, qr
 
     def _compress_and_write_caches(
@@ -1694,7 +1718,12 @@ class AscendDSAV41Impl:
         # O-projection results into it directly instead of materializing a
         # second full hidden-state tensor and copying it at the graph boundary.
         if output is None:
-            output = torch.empty_like(hidden_states)
+            shard_size = getattr(attn, "output_token_shard_size", 1)
+            if shard_size > 1:
+                num_output_tokens = (hidden_states.shape[0] + shard_size - 1) // shard_size
+                output = hidden_states.new_empty((num_output_tokens, hidden_states.shape[1]))
+            else:
+                output = torch.empty_like(hidden_states)
         forward_context = get_forward_context()
         if forward_context.attn_metadata is None:
             projector = attn.dsa_attn.dsa_attn.impl
@@ -1760,10 +1789,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         ):
             logical_block_size = vllm_config.cache_config.block_size
             if kv_cache_spec.block_size != logical_block_size:
-                updates = {"block_size": logical_block_size}
-                if "storage_block_size" in kv_cache_spec.__dataclass_fields__:
-                    updates["storage_block_size"] = logical_block_size // get_kv_cache_compression_ratio(kv_cache_spec)
-                kv_cache_spec = replace(kv_cache_spec, **updates)
+                kv_cache_spec = kv_cache_spec.copy_with_new_block_size(logical_block_size)
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         max_tokens = getattr(vllm_config.scheduler_config, "max_num_batched_tokens", 4096)
         max_reqs = getattr(vllm_config.scheduler_config, "max_num_seqs", 256)
@@ -1795,6 +1821,8 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         text_config = vllm_config.model_config.hf_text_config
         window_size = int(_config_value(text_config, "sliding_window", 0))
         self._window_size = window_size
+        spec = getattr(vllm_config, "speculative_config", None)
+        self._dspark_num_query_per_req = get_dspark_num_query_per_req(spec) if spec is not None else None
         if self._cache_kind == "swa":
             # Replay padding and query masking must use the same fixed window.
             spec_window = int(kv_cache_spec.sliding_window)
@@ -1984,7 +2012,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
             slot_mapping=(self._slot_mapping[:num_tokens] if is_state else self._slot_mapping_2d[:0]),
             flat_slot_mapping=None,
             compress_ratio=get_kv_cache_compression_ratio(self.kv_cache_spec),
-            storage_block_size=get_storage_block_size(self.kv_cache_spec),
+            storage_block_size=self.kv_cache_spec.num_states,
             logical_block_size=self.kv_cache_spec.block_size,
             is_compressor_state=is_state,
             cache_kind=self._cache_kind,
@@ -2195,6 +2223,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                 req.seq_lens,
                 req.num_actual_tokens,
                 use_logical_indices=True,
+                num_query_per_req=self._dspark_num_query_per_req,
             )
             # Full draft graphs retain these addresses from capture. Rebuild
             # the values in persistent buffers rather than returning temporary
@@ -2477,7 +2506,7 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
                 else 0
             )
             visible = None
-            needs_visible_lengths = True
+            visible_submission = None
             for plan_ratio in ratios:
                 plan_key = f"smla:a5:w{self._window_size}:mask{mask_key}:c{plan_ratio}"
                 shared_plan = self.common_v41_smla_metadata.get(plan_key)
@@ -2494,18 +2523,14 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
                     )
                 plan_buffer = self._a5_smla_plans[plan_ratio]
                 plan_ori, plan_cmp = self._a5_smla_plan_lengths[plan_ratio]
-                refresh_lengths = plan_ratio != 0 and needs_visible_lengths
-                if refresh_lengths:
-                    needs_visible_lengths = False
 
                 def build_a5_smla_metadata(
                     plan_ratio=plan_ratio,
                     plan_buffer=plan_buffer,
                     plan_ori=plan_ori,
                     plan_cmp=plan_cmp,
-                    refresh_lengths=refresh_lengths,
                 ) -> None:
-                    nonlocal visible
+                    nonlocal visible, visible_submission
                     if metadata_tokens == 0 or req.num_reqs == 0:
                         plan_buffer.zero_()
                         return
@@ -2524,15 +2549,17 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
                     if plan_ratio:
                         # Graph padding can carry position=0 with an empty KV
                         # sequence. Bound visibility by the request length too.
-                        # The first compressed task recomputes lengths on every
-                        # execution, including capture after eager warmup.
-                        if refresh_lengths:
+                        # The first task actually executed owns this submission's
+                        # visibility. A fresh scope forces warmup/capture rebuilds.
+                        submission = get_device_metadata_submission()
+                        if submission is None or visible_submission is not submission:
                             assert positions is not None
                             rows = torch.arange(metadata_tokens, device=positions.device)
                             ends = common.query_start_loc[1 : req.num_reqs + 1]
                             owners = (rows[:, None] >= ends[None, :]).sum(-1).clamp_max(req.num_reqs - 1)
                             visible = torch.minimum(positions[:metadata_tokens] + 1, req.seq_lens[owners]).clamp_min(0)
                             visible = torch.where(rows < ends[-1], visible, 0)
+                            visible_submission = submission
                         assert visible is not None
                         cmp.copy_(
                             torch.div(visible, plan_ratio, rounding_mode="floor").clamp(0, index_topk).reshape(-1, 1)
@@ -2802,6 +2829,12 @@ class DeepseekV41CacheBackend(AttentionBackend):
         """Expose NHD data/scale pages, including packed A5 byte widths."""
         return AscendDSABackend.get_runtime_shapes(spec, num_blocks, layout, kernel_block_size)
 
+    @staticmethod
+    def wrap_kv_cache_views(
+        components: list[torch.Tensor],
+    ) -> torch.Tensor | tuple[torch.Tensor, ...]:
+        return components[0] if len(components) == 1 else tuple(components)
+
 
 class _DeepseekV41RoleBackend(DeepseekV41CacheBackend):
     metadata_role = ""
@@ -2852,6 +2885,33 @@ class DeepseekV41CacheLayer(nn.Module, AttentionLayerBase):
 
     def get_kv_cache_spec(self, vllm_config):
         return self.spec
+
+    def get_kv_cache_config(self, vllm_config):
+        """Translate the existing V4.1 spec to the manager-config API."""
+        from vllm.v1.core.single_type_kv_cache_manager import (
+            CircularBufferManager,
+            FullAttentionManager,
+            SlidingWindowManager,
+        )
+
+        from vllm_ascend.core.single_type_kv_cache_manager import AscendCircularBufferManager
+
+        spec = self.get_kv_cache_spec(vllm_config)
+        if isinstance(spec, CircularBufferSpec):
+            manager = (
+                AscendCircularBufferManager if isinstance(spec, AscendCircularBufferSpec) else CircularBufferManager
+            )
+            return manager.layer_config(spec)
+        if isinstance(spec, AscendSlidingWindowMLASpec):
+            return SlidingWindowManager.layer_config(
+                spec,
+                sliding_window=spec.sliding_window,
+                extra_retained_tokens=spec.extra_retained_tokens,
+                bounded_replay=spec.bounded_replay,
+            )
+        if isinstance(spec, AscendMLAAttentionSpec):
+            return FullAttentionManager.layer_config(spec)
+        raise TypeError(f"Unsupported V4.1 cache spec: {type(spec).__name__}")
 
     def get_attn_backend(self):
         spec = self.spec

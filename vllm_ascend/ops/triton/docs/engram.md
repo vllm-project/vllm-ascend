@@ -12,7 +12,7 @@ table layout or arithmetic.
 | `engram_lookup.py`: `_decode_e8m0` | Decode unsigned exponent bytes. Code 0 represents `2^-127`, and 255 represents NaN. Mask sign extension before constructing FP32 bits. |
 | `engram_hash.py` | Map tokens to requests, read preceding tokens from the current chunk, lookback window or slot cache, then calculate per-layer n-gram hashes. Image/dead tokens stop valid history. Empty requests must not steal another request's tokens. |
 | `engram_lookback.py` | Gather the tokens preceding each request's chunk from device token history. Respect request-state reordering and fill missing history and padded requests with `-1`. |
-| `engram_gate.py` | Fuse the FP32 normalization, key/query weighting, gate and residual addition used by Engram checkpoints. Rotated inputs supply a separate FP32 scoring tensor while the residual stays in its checkpoint basis. Retain the unfused operation order rather than contracting the residual into an FMA. |
+| `engram_gate.py` | Fuse the FP32 normalization, key/query weighting, gate and residual addition used by native A5 Engram checkpoints. Retain the unfused operation order rather than contracting the residual into an FMA. |
 
 ## Current hardware usage
 
@@ -20,10 +20,7 @@ Hash generation and lookback gathering are shared model paths, including A3.
 Lookup also serves A3 BF16/INT8 tables; its MXFP8 path is selected by
 `ENGRAM_MXFP8`, currently an A5 capability. The fused `engram_gate.py` path is
 selected by `ENGRAM_UNROTATED_GATE`, also currently an A5 capability. Moving
-these kernels into `ops/triton` does not change their hardware routing.
-Rotated A3 checkpoints use `ENGRAM_ROTATED_GATE`: the FP32 rotation GEMM
-remains separate, then the fused gate consumes both restored and original hidden
-states. Other hardware retains its existing fallback for rotated checkpoints. These
+these kernels into `ops/triton` does not change their hardware routing. These
 call-path descriptions do not establish A3 runtime validation or CI coverage.
 
 ## Memory and synchronization
@@ -34,22 +31,56 @@ offset arithmetic across the whole allocation. The model must keep registrations
 alive until the consuming stream finishes. Kernel execution does not register or
 release host memory.
 
+For host lookup, `vocab_start` and `vocab_end` define the global ID range
+owned by the caller. `ROW_OFFSET` is the row offset from the first registered
+chunk in the pointer tables to the beginning of that range. For an owned ID,
+the kernel indexes row `ID - vocab_start + ROW_OFFSET`, then divides by
+`CHUNK` to select the pointer and row within the chunk. Codes and scales must
+use matching chunk boundaries and row offsets. An out-of-range ID reads the
+row at `ROW_OFFSET` and writes zeros. The caller must ensure that row is valid.
+The host lookup wrapper passes `codes.row_offset`, defaulting to zero when it
+is absent. `ROW_OFFSET` is a `tl.constexpr`, so different offsets produce
+different JIT specializations. The offset is fixed when the shared-pool view
+is created, so these specializations are bounded by the number of distinct
+view offsets rather than by token or batch shapes; the other launch arguments
+were already compile-time constants before this change. No warmup registration
+is added.
+
+### Host lookup parameters and validation
+
+`gather_dequantize_host_uva` in `models/deepseek_v41/engram/npu.py` is the
+model-specific entry point. Its host buffers contain chunk pointer tables and
+two-dimensional tensors describing row count, width and dtype; IDs have shape
+`[tokens, hash_columns]`. The caller supplies the output or the wrapper
+allocates BF16 output. The relevant kernel attributes are:
+
+| Parameter | Meaning |
+| --- | --- |
+| `CHUNK` | Rows represented by each pointer-table entry. |
+| `ROW_OFFSET` | First owned row's offset relative to the first pointer-table entry, in rows. |
+| `WIDTH`, `GROUP` | Elements per row and elements per quantization scale group. |
+| `HEAD_START`, `LOCAL_HEADS`, `PAD_HEADS` | Input head-column start, number of heads read, and output rows reserved per token. |
+| `QUANTIZED`, `MXFP8` | Select whether and how scales and codes are decoded. |
+
+**Supported modes:** Atlas A2 and Atlas A3. The shared-pool host lookup path
+has not been hardware-validated on 950PR/950DT (A5); its device test skips on
+A5.
+
+The pointer tables must cover all rows in the owned range and use the same
+chunk alignment for codes and scales. The kernel assumes a non-empty owned
+range, valid registered pointers, a supported power-of-two `WIDTH`, and a
+compatible `GROUP` when quantized. It is derived from the existing Engram
+host lookup in vLLM-Ascend; this change adds the chunk-relative row offset for
+unaligned shared-pool slices.
+
+The row-offset boundary test uses NPU-resident chunk pointers and checks BF16
+and INT8 results exactly against a PyTorch reference. It does not validate
+host registration or MemFabric. Run it on a supported Ascend device with:
+
+```bash
+pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_engram_host_lookup.py
+```
+
 Output has shape `[tokens * pad_heads, width]`. Only `local_heads` rows per token
 are written, starting at output head zero; `head_start` selects the corresponding
 input ID columns. These two offsets must not be confused.
-
-## Rotated gate validation
-
-Run on an A3 NPU with the supported PyTorch, torch_npu and Triton stack:
-
-```bash
-pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_engram_gate.py
-```
-
-The test covers the profiled `[132, 4, 5120]` shape, empty input, a non-power-of-two
-channel count, shared and per-block rotations, BF16/FP32, strided tensors and
-masked-token residual identity. A model-dispatch test also captures and replays
-the rotated path with updated inputs and masks. Kernel compilation, graph replay, model accuracy
-and latency still require NPU evidence before merging. No hardware speedup is
-claimed from reducing the number of launches alone. The rotation also retains
-its FP32 input conversion; this is not a claim of exactly three launches.

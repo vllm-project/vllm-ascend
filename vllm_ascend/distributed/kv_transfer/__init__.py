@@ -78,6 +78,11 @@ def register_connector():
         "MultiConnector", "vllm_ascend.distributed.kv_transfer.ascend_multi_connector", "AscendMultiConnector"
     )
 
+    if "HiSparseConnector" in KVConnectorFactory._registry:
+        _register_with_class_name_alias(
+            "HiSparseConnector", "vllm_ascend.hisparse.connector", "HiSparseConnector", override=True
+        )
+
     KVConnectorFactory.register_connector(
         "MooncakeConnectorV1", "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector", "MooncakeConnector"
     )
@@ -88,16 +93,16 @@ def register_connector():
         "MooncakeD2RHConnectorV1",
     )
 
-    KVConnectorFactory.register_connector(
+    _register_with_class_name_alias(
         "MooncakeConnectorV2",
-        "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector",
-        "MooncakeConnectorV2",
+        "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.connector",
+        "MooncakeSFACompatibleConnector",
     )
 
     KVConnectorFactory.register_connector(
         "MooncakePullConnector",
-        "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector",
-        "MooncakePullConnector",
+        "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.connector",
+        "MooncakeSFACompatibleConnector",
     )
 
     KVConnectorFactory.register_connector(

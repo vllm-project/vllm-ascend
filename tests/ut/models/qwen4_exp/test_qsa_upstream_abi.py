@@ -1,26 +1,31 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import Mock
 
 import pytest
 import torch
-from vllm.v1.attention.backend import AttentionType
+from vllm.config import ParallelConfig
+from vllm.config.compilation import CUDAGraphMode
+from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.ops import metadata as upstream_metadata_ops
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
 from vllm.v1.worker import cp_utils
+from vllm.v1.worker.utils import AttentionGroup
 
+from tests.ut.models.qwen4_exp.test_gbsa_preparation import load_cpu_preparation
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
-from vllm_ascend.models.qwen4_exp import qsa
-from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.models.qwen4_exp import gbsa, input_adapter, model, qsa
+from vllm_ascend.models.qwen4_exp.model_state import AscendQwen4ExpModelState
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
+from vllm_ascend.worker.v2.input_batch import AscendInputBatch
+from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridModelState
+from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 
 
 def test_replicated_qsa_draft_passes_pcp_compatibility(monkeypatch) -> None:
-    if vllm_version_is("0.33.0"):
-        impl = qsa.AscendQSAImpl(2, 256, 0.0625, 1, None, None, "auto", None, AttentionType.DECODER)
-    else:
-        impl = qsa.AscendQSAImpl(2, 256, 0.0625, 1, "auto")
+    impl = qsa.AscendQSAImpl(2, 256, 0.0625, 1, "auto")
     layers = {"mtp.layers.0.self_attn": SimpleNamespace(impl=impl)}
     monkeypatch.setattr(cp_utils, "get_layers_from_vllm_config", lambda *_: layers)
     config = SimpleNamespace(
@@ -33,12 +38,6 @@ def test_replicated_qsa_draft_passes_pcp_compatibility(monkeypatch) -> None:
     cp_utils.check_attention_cp_compatibility(config, target_layer_names=set())
 
 
-def test_main_and_draft_qkv_projection_use_upstream_path() -> None:
-    assert "_project_qkv_gate" not in qsa.AscendQwen4ExpQSAAttention.__dict__
-    assert qsa.AscendQwen4ExpQSAAttention._project_qkv_gate is qsa.upstream_qsa.Qwen4ExpQSAAttention._project_qkv_gate
-
-
-@pytest.mark.skipif(vllm_version_is("0.33.0"), reason="Packed Indexer arguments are part of the main ABI")
 def test_indexer_accepts_main_packed_inputs_without_fused_preparation() -> None:
     layer = qsa.AscendQSAIndexer.__new__(qsa.AscendQSAIndexer)
     torch.nn.Module.__init__(layer)
@@ -51,7 +50,9 @@ def test_indexer_accepts_main_packed_inputs_without_fused_preparation() -> None:
     layer._update_and_compress = Mock()
     selected = torch.zeros((2, 3), dtype=torch.int32)
     layer._select = Mock(return_value=selected)
-    hidden_states = torch.empty((4, 8))
+    # Deterministic input: assert_close treats NaN as unequal to itself, so
+    # uninitialized memory would make the slice comparison below flaky.
+    hidden_states = torch.arange(32, dtype=torch.float32).reshape(4, 8)
     positions = torch.arange(4)
     gate = torch.full((2, 2, 4), 7.0)
 
@@ -75,7 +76,7 @@ def test_indexer_accepts_main_packed_inputs_without_fused_preparation() -> None:
 
 
 @pytest.mark.parametrize("axes", [1, 3])
-def test_indexer_rotary_gathers_clamped_cache_before_kernel(monkeypatch, axes) -> None:
+def test_indexer_rotary_passes_full_cache_and_strided_positions(monkeypatch, axes) -> None:
     layer = qsa.AscendQSAIndexer.__new__(qsa.AscendQSAIndexer)
     torch.nn.Module.__init__(layer)
     cache = torch.arange(5 * 64, dtype=torch.float32).reshape(5, 64)
@@ -84,21 +85,19 @@ def test_indexer_rotary_gathers_clamped_cache_before_kernel(monkeypatch, axes) -
         mrope_section=[11, 11, 10],
         rotary_dim=64,
     )
-    positions = torch.tensor([-1, 2, 8])
-    if axes == 3:
-        positions = torch.stack((positions, positions + 1, positions - 1))
+    storage = torch.tensor([[-1, 0, 2, 0, 8, 0]]).expand(3, -1).clone()
+    positions = storage[:, ::2] if axes == 3 else storage[0, ::2]
     tensor = torch.empty((3, 4, 128), dtype=torch.bfloat16)
     norm = SimpleNamespace(weight=torch.ones(128), variance_epsilon=1e-6)
     kernel = Mock(return_value=tensor)
     monkeypatch.setattr(torch.ops.vllm, "triton_qsa_rmsnorm_mrope", kernel)
 
     assert layer._fused_norm_rope(tensor, norm, positions) is tensor
-
     arguments = kernel.call_args.kwargs
-    torch.testing.assert_close(arguments["cos_sin"], cache[positions.clamp(0, 4)])
+    assert arguments["cos_sin"] is cache
+    assert arguments["positions"] is positions
     assert arguments["tensor"] is tensor
     assert arguments["weight"] is norm.weight
-    assert "positions" not in arguments
 
 
 def test_main_falls_back_when_fused_projection_abi_is_not_satisfied(monkeypatch) -> None:
@@ -184,7 +183,8 @@ def test_text_only_indexer_uses_fused_rope_without_mrope_sections(monkeypatch) -
     assert fused.call_count == 2
     for call in fused.call_args_list:
         assert call.kwargs["mrope_section"] == []
-        torch.testing.assert_close(call.kwargs["cos_sin"], cache[positions])
+        assert call.kwargs["cos_sin"] is cache
+        torch.testing.assert_close(call.kwargs["positions"], positions)
 
 
 @pytest.mark.parametrize("pcp", [False, True])
@@ -232,7 +232,7 @@ def test_fused_prepare_upstream_abi_materializes_qkv_and_gate(monkeypatch, pcp) 
 
     selected = torch.zeros((2, 3), dtype=torch.int32)
     # Main's indexer returns (selection, prepared main outputs).
-    indexer = Mock(return_value=selected if vllm_version_is("0.33.0") else (selected, None))
+    indexer = Mock(return_value=(selected, None))
     indexer.output_width = 3
     indexer.raw_key_cache = SimpleNamespace(prefix=side_prefix)
     layer.indexer = indexer
@@ -275,7 +275,7 @@ def test_fused_prepare_upstream_abi_materializes_qkv_and_gate(monkeypatch, pcp) 
     torch.testing.assert_close(update_args[2], expected_value)
     torch.testing.assert_close(update_args[4], main_metadata.slot_mapping)
     assert layer.impl.forward_qsa.call_count + layer.impl.forward.call_count == 1
-    forward_call = layer.impl.forward_qsa if vllm_version_is("0.33.0") else layer.impl.forward
+    forward_call = layer.impl.forward
     forward_args = forward_call.call_args.args
     torch.testing.assert_close(forward_args[1], projected_q.view(2, 2, 4))
 
@@ -310,6 +310,7 @@ def test_pcp_indexer_compresses_complete_groups_across_ranks(monkeypatch) -> Non
     indexer = qsa.AscendQSAIndexer.__new__(qsa.AscendQSAIndexer)
     torch.nn.Module.__init__(indexer)
     indexer.compress_ratio = 4
+    indexer._fused_norm_rope_eligible = Mock(return_value=False)
     indexer.raw_key_cache = SimpleNamespace(key_cache=torch.empty(1), rope_position_cache=None)
     indexer.compressed_key_cache = SimpleNamespace(kv_cache=torch.empty(1))
     indexer.normalize_compressed_keys = lambda keys, positions: keys
@@ -336,7 +337,7 @@ def test_pcp_indexer_compresses_complete_groups_across_ranks(monkeypatch) -> Non
     all_gather = Mock(return_value=(gathered, None))
     monkeypatch.setattr(qsa, "get_pcp_group", lambda: group)
     monkeypatch.setattr(qsa, "all_gather_async", all_gather)
-    monkeypatch.setattr(qsa, "_compress_qsa_groups", compress)
+    monkeypatch.setattr(qsa, "qsa_compress_groups_with_ratio", compress)
     monkeypatch.setattr(qsa, "_store_qsa_cache_rows", store)
 
     indexer._update_and_compress(local_keys, torch.tensor([0, 3, 0]), raw, compressed)
@@ -425,15 +426,108 @@ def test_pcp_indexer_global_write_invalidates_the_local_layout(monkeypatch) -> N
     assert common._token_to_req_indices_cache is local_mapping
 
 
+@pytest.fixture
+def cpu_token_to_req(monkeypatch):
+    def token_to_req(query_starts, out, num_mapped, num_tokens):
+        tokens = torch.arange(num_tokens, dtype=query_starts.dtype)
+        requests = torch.searchsorted(query_starts[1:], tokens, right=True)
+        out[:num_tokens].copy_(torch.where(tokens < num_mapped, requests, 0))
+        return out[:num_tokens]
+
+    monkeypatch.setattr(upstream_metadata_ops, "compute_token_to_req_indices", token_to_req)
+
+
+def test_qwen_model_state_scopes_full_graph_to_parent_build(monkeypatch):
+    state = AscendQwen4ExpModelState.__new__(AscendQwen4ExpModelState)
+    adapter = Mock()
+    state.qsa_prepared_input_adapter = adapter
+    observed = []
+
+    def build(*args, **kwargs):
+        observed.append(qsa._qsa_full_graph_replay.get())
+        return {}
+
+    monkeypatch.setattr(AscendMambaHybridModelState, "prepare_attn", build)
+    state.prepare_attn(None, CUDAGraphMode.FULL)
+    assert not qsa._qsa_full_graph_replay.get()
+    state.prepare_attn(None, cudagraph_mode=CUDAGraphMode.NONE)
+    assert observed == [True, False]
+    assert [call.kwargs["full_graph"] for call in adapter.prepare_attention_metadata.call_args_list] == observed
+
+
+@pytest.mark.parametrize("full_graph", [True, False])
+@pytest.mark.parametrize("live_reqs", [13, 14])
+def test_qsa_decode_maps_only_live_rows(cpu_token_to_req, full_graph, live_reqs):
+    live_tokens = live_reqs * 4
+    expected_rows = 56 if full_graph else live_tokens
+    spec = MLAAttentionSpec(block_size=16, num_kv_heads=1, head_size=128, dtype=torch.bfloat16, tokens_per_state=4)
+    config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_seqs=14, max_num_batched_tokens=56),
+        speculative_config=SimpleNamespace(
+            num_speculative_tokens=3, parallel_drafting=False, max_num_new_slots_for_drafting=0
+        ),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+    )
+    device = torch.device("cpu")
+    indexer = qsa.QSAIndexerMetadataBuilder(spec, ["indexer"], config, device)
+    main = qsa.AscendQSAMetadataBuilder(spec, ["main"], config, device)
+    other = Mock()
+    other.build.side_effect = lambda common_prefix_len, common_attn_metadata: common_attn_metadata
+    groups = [
+        AttentionGroup(
+            backend=backend, layer_names=[name], kv_cache_spec=spec, kv_cache_group_id=0, metadata_builders=[builder]
+        )
+        for name, backend, builder in (
+            ("indexer", qsa.QSAIndexerBackend, indexer),
+            ("main", qsa.AscendQSABackend, main),
+            ("other", AttentionBackend, other),
+        )
+    ]
+    starts = torch.arange(0, 57, 4, dtype=torch.int32)
+    with qsa.qsa_metadata_build_scope(full_graph=full_graph):
+        metadata = build_attn_metadata(
+            attn_groups=[groups],
+            num_reqs=14,
+            num_actual_reqs=live_reqs,
+            num_tokens=56,
+            num_actual_tokens=live_tokens,
+            query_start_loc_gpu=starts,
+            query_start_loc_cpu=starts,
+            max_query_len=4,
+            seq_lens=torch.full((14,), 100, dtype=torch.int32),
+            max_seq_len=100,
+            is_prefilling=torch.zeros(14, dtype=torch.bool),
+            block_tables=(torch.zeros((14, 7), dtype=torch.int32),),
+            slot_mappings=(torch.arange(56),),
+            kv_cache_config=SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)]),
+            full_graph_mode=full_graph,
+            skip_ring_state_update=False,
+        )
+    assert metadata["indexer"].num_actual_tokens == metadata["main"].num_actual_tokens == expected_rows
+    assert metadata["indexer"].logical_positions.tolist() == [96, 97, 98, 99] * live_reqs + [-1] * (
+        expected_rows - live_tokens
+    )
+    assert metadata["other"].num_actual_tokens == live_tokens
+    if full_graph:
+        assert metadata["main"].qsa_graph_query_offsets is starts
+    if live_reqs == 14 and not full_graph:
+        torch.testing.assert_close(metadata["main"].qsa_request_cu_q, starts.long())
+    else:
+        assert getattr(metadata["main"], "qsa_request_cu_q", None) is None
+
+
 @pytest.mark.parametrize("local_live_tokens", [0, 1, 2])
-def test_pcp_qsa_full_graph_keeps_capture_and_replay_extents(monkeypatch, local_live_tokens) -> None:
+def test_pcp_qsa_full_graph_keeps_capture_and_replay_extents(monkeypatch, cpu_token_to_req, local_live_tokens) -> None:
     local_table = torch.tensor([[3], [0]], dtype=torch.int32)
     global_table = torch.tensor([[3], [4], [0], [0]], dtype=torch.int32)
     global_slots = torch.full((1, 4), -1, dtype=torch.long)
     restore = torch.arange(4)
     main_builder = object.__new__(qsa.AscendQSAMetadataBuilder)
+    kv_cache_spec = MLAAttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=128, dtype=torch.bfloat16, tokens_per_state=4
+    )
     indexer_builder = qsa.AscendPCPQSAIndexerMetadataBuilder(
-        MLAAttentionSpec(block_size=16, num_kv_heads=1, head_size=128, dtype=torch.bfloat16, tokens_per_state=4),
+        kv_cache_spec,
         ["indexer"],
         SimpleNamespace(
             scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=4),
@@ -443,13 +537,6 @@ def test_pcp_qsa_full_graph_keeps_capture_and_replay_extents(monkeypatch, local_
         torch.device("cpu"),
     )
 
-    def token_to_req(query_starts, out, num_mapped, num_tokens):
-        tokens = torch.arange(num_tokens, dtype=query_starts.dtype)
-        requests = torch.searchsorted(query_starts[1:], tokens, right=True)
-        out[:num_tokens].copy_(torch.where(tokens < num_mapped, requests, 0))
-        return out[:num_tokens]
-
-    monkeypatch.setattr(upstream_metadata_ops, "compute_token_to_req_indices", token_to_req)
     monkeypatch.setattr(
         qsa.upstream_qsa.Qwen4ExpQSAMetadataBuilder,
         "build",
@@ -458,10 +545,17 @@ def test_pcp_qsa_full_graph_keeps_capture_and_replay_extents(monkeypatch, local_
     monkeypatch.setattr(qsa, "get_pcp_group", lambda: object())
     monkeypatch.setattr(qsa, "all_gather_async", lambda rows, *_args, **_kwargs: (torch.cat((rows, rows + 2)), None))
     groups = [
-        SimpleNamespace(
-            layer_names=["main"], backend=qsa.AscendQSABackend, get_metadata_builder=lambda _: main_builder
-        ),
-        SimpleNamespace(layer_names=["indexer"], get_metadata_builder=lambda _: indexer_builder),
+        AttentionGroup(
+            backend=backend,
+            layer_names=[name],
+            kv_cache_spec=kv_cache_spec,
+            kv_cache_group_id=0,
+            metadata_builders=[builder],
+        )
+        for name, backend, builder in (
+            ("main", qsa.AscendQSABackend, main_builder),
+            ("indexer", qsa.AscendPCPQSAIndexerBackend, indexer_builder),
+        )
     ]
     cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=None)])
 
@@ -474,21 +568,22 @@ def test_pcp_qsa_full_graph_keeps_capture_and_replay_extents(monkeypatch, local_
             global_slots[0, :global_live_tokens] = torch.arange(10, 10 + global_live_tokens)
             restore[:global_live_tokens] = torch.arange(2, 2 + global_live_tokens)
             restore[global_live_tokens:] = 0
-        context = SimpleNamespace(
+        global_batch = SimpleNamespace(
+            num_reqs=global_live_tokens,
+            num_reqs_after_padding=4,
+            num_tokens=global_live_tokens,
+            num_tokens_after_padding=4,
+            query_start_loc=global_starts,
+            query_start_loc_np=global_starts.numpy(),
+            seq_lens=(torch.arange(4) < global_live_tokens).to(torch.int32) * 8,
+            positions=torch.arange(4),
+            num_scheduled_tokens=torch.ones(global_live_tokens, dtype=torch.int32).numpy(),
+        )
+        context = AscendPCPAttentionContext(
             local_num_tokens=2,
             local_token_indices=None if capture else torch.arange(local_live),
             hidden_restore_idx=restore,
-            global_batch=SimpleNamespace(
-                num_reqs=global_live_tokens,
-                num_reqs_after_padding=4,
-                num_tokens=global_live_tokens,
-                num_tokens_after_padding=4,
-                query_start_loc=global_starts,
-                query_start_loc_np=global_starts.numpy(),
-                seq_lens=(torch.arange(4) < global_live_tokens).to(torch.int32) * 8,
-                positions=torch.arange(4),
-                num_scheduled_tokens=torch.ones(global_live_tokens, dtype=torch.int32).numpy(),
-            ),
+            global_batch=cast(AscendInputBatch, global_batch),
             global_block_tables=(global_table,),
             global_slot_mappings=global_slots,
         )
@@ -550,10 +645,7 @@ def test_pcp_indexer_projects_padding_for_collective_but_selects_only_live_queri
     hidden = torch.arange(3).view(3, 1)
     positions = torch.arange(3)
 
-    if vllm_version_is("0.33.0"):
-        selected = indexer(hidden, positions)
-    else:
-        selected, _ = indexer(hidden, positions, attn=object())
+    selected, _ = indexer(hidden, positions, attn=object())
 
     key_rows, write_positions = indexer._update_and_compress.call_args.args[:2]
     torch.testing.assert_close(key_rows, hidden)
@@ -570,8 +662,199 @@ def test_qsa_kv_store_keeps_page_stride_with_multiple_heads(monkeypatch) -> None
     def store(cache_view, slot_mapping, flat_rows):
         cache_view[slot_mapping // 4, slot_mapping % 4, 0] = flat_rows
 
-    monkeypatch.setattr(qsa, "qsa_store_cache_rows_fused", store)
+    monkeypatch.setattr(qsa, "qsa_store_cache_rows", store)
     qsa._store_qsa_cache_rows(cache, slots, rows)
 
     torch.testing.assert_close(cache[1, 1], rows[0])
     assert not backing[:, 1].any()
+
+
+@pytest.mark.parametrize(
+    "enable_dbo,ubatch_size,pcp_size,expected_sharing",
+    [
+        pytest.param(False, 0, 1, True, id="ordinary-decode"),
+        pytest.param(False, 2, 1, False, id="explicit-ubatching"),
+        pytest.param(True, 0, 1, False, id="dbo"),
+        pytest.param(False, 0, 2, False, id="pcp"),
+    ],
+)
+def test_target_topk_sharing_respects_parallel_modes(monkeypatch, enable_dbo, ubatch_size, pcp_size, expected_sharing):
+    # Bypass unrelated distributed config validation while retaining the real
+    # upstream use_ubatching property used by the target constructor.
+    parallel_config = object.__new__(ParallelConfig)
+    parallel_config.enable_dbo = enable_dbo
+    parallel_config.ubatch_size = ubatch_size
+    parallel_config.prefill_context_parallel_size = pcp_size
+    parallel_config.decode_context_parallel_size = 1
+    parallel_config.tensor_parallel_size = 1
+    config = SimpleNamespace(
+        parallel_config=parallel_config,
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(linear_num_key_heads=4, linear_num_value_heads=4)),
+    )
+
+    def init_attention(self, *, vllm_config, **kwargs):
+        torch.nn.Module.__init__(self)
+        assert vllm_config.parallel_config.prefill_context_parallel_size == 1
+        self.indexer = SimpleNamespace(configure_pcp_cache_backends=Mock())
+        self.register_buffer("topk_indices_buffer", torch.empty(8, 4, dtype=torch.int32), persistent=False)
+
+    def init_backbone(self, **kwargs):
+        torch.nn.Module.__init__(self)
+        self.layers = torch.nn.ModuleList(qsa.AscendQwen4ExpQSAAttention(vllm_config=config) for _ in range(3))
+        self.start_layer, self.end_layer = 0, len(self.layers)
+
+    monkeypatch.setattr(qsa.upstream_qsa.Qwen4ExpQSAAttention, "__init__", init_attention)
+    # model.py replaces the upstream module global with its subclass.
+    monkeypatch.setattr(model.AscendQwen4ExpModel.__bases__[0], "__init__", init_backbone)
+    first = model.AscendQwen4ExpModel(vllm_config=config)
+    buffers = [attention.topk_indices_buffer for attention in first.layers]
+    assert config.parallel_config.prefill_context_parallel_size == pcp_size
+    for layer in first.layers:
+        if pcp_size > 1:
+            layer.indexer.configure_pcp_cache_backends.assert_called_once_with(config)
+        else:
+            layer.indexer.configure_pcp_cache_backends.assert_not_called()
+
+    if not expected_sharing:
+        assert len({buffer.data_ptr() for buffer in buffers}) == len(buffers)
+        first.to_empty(device="cpu")
+        assert len({attention.topk_indices_buffer.data_ptr() for attention in first.layers}) == len(buffers)
+        return
+
+    assert all(buffer is buffers[0] for buffer in buffers)
+    assert not hasattr(first, "topk_indices_buffer")
+    second = model.AscendQwen4ExpModel(vllm_config=config)
+    draft = [qsa.AscendQwen4ExpQSAAttention(vllm_config=config) for _ in range(2)]
+    assert all(attention.topk_indices_buffer is not buffers[0] for attention in [*second.layers, *draft])
+    assert draft[0].topk_indices_buffer is not draft[1].topk_indices_buffer
+
+    # Parent conversion must preserve Top-K aliasing and still move ordinary buffers.
+    first.register_buffer("ordinary_buffer", torch.zeros(1), persistent=False)
+    parent = torch.nn.ModuleList([first, second, *draft])
+    parent.to(device="meta")
+    assert first.ordinary_buffer.device.type == "meta"
+    parent.to_empty(device="cpu")
+    assert first.ordinary_buffer.device.type == "cpu"
+    moved = [attention.topk_indices_buffer for attention in first.layers]
+    assert all(buffer.device.type == "cpu" and buffer is moved[0] for buffer in moved)
+    assert moved[0] is not buffers[0]
+    assert all(
+        attention.topk_indices_buffer.data_ptr() != moved[0].data_ptr() for attention in [*second.layers, *draft]
+    )
+    assert draft[0].topk_indices_buffer is not draft[1].topk_indices_buffer
+    assert not parent.state_dict()
+
+
+def test_main_qkv_projection_falls_back_when_fused_abi_is_ineligible(
+    monkeypatch,
+) -> None:
+    layer = qsa.AscendQwen4ExpQSAAttention.__new__(qsa.AscendQwen4ExpQSAAttention)
+    torch.nn.Module.__init__(layer)
+    layer.layer_name = "model.layers.0.self_attn.attn"
+    monkeypatch.setattr(
+        layer,
+        "_main_fused_norm_rope_eligible",
+        Mock(return_value=False),
+    )
+    expected = (
+        torch.empty(1),
+        torch.empty(1),
+        torch.empty(1),
+        torch.empty(1),
+    )
+    fallback = Mock(return_value=expected)
+    monkeypatch.setattr(
+        qsa.upstream_qsa.Qwen4ExpQSAAttention,
+        "_project_qkv_gate",
+        fallback,
+    )
+    qkv = torch.empty((2, 8))
+    positions = torch.arange(2)
+
+    assert layer._project_qkv_gate(qkv, positions) is expected
+    fallback.assert_called_once_with(qkv, positions)
+
+
+@pytest.mark.parametrize("layout", ["contiguous", "row_stride", "column_stride"])
+def test_main_fused_norm_rope_requires_contiguous_qkv(layout) -> None:
+    layer = SimpleNamespace(
+        attn_output_gate=True,
+        q_size=512,
+        kv_size=256,
+        num_heads=2,
+        num_kv_heads=1,
+        head_dim=256,
+        rotary_emb=SimpleNamespace(
+            mrope_section=[11, 11, 10],
+            rotary_dim=64,
+            is_neox_style=True,
+            mrope_interleaved=True,
+        ),
+    )
+    width = 2 * layer.q_size + 2 * layer.kv_size
+    if layout == "row_stride":
+        qkv = torch.empty((4, width), dtype=torch.bfloat16)[::2]
+    elif layout == "column_stride":
+        qkv = torch.empty((2, 2 * width), dtype=torch.bfloat16)[:, ::2]
+    else:
+        qkv = torch.empty((2, width), dtype=torch.bfloat16)
+
+    eligible = qsa.AscendQwen4ExpQSAAttention._main_fused_norm_rope_eligible(layer, qkv, torch.arange(2))
+    assert eligible == (layout == "contiguous")
+
+
+def test_packed_qsa_dispatch_consumes_prepared_request_metadata(monkeypatch):
+    starts = torch.tensor([0, 3, 5], dtype=torch.int32)
+    seq_lens = torch.tensor([6, 9], dtype=torch.int32)
+    pages = torch.tensor([[1], [0]], dtype=torch.int32)
+    common = AscendCommonAttentionMetadata(
+        query_start_loc=starts,
+        query_start_loc_cpu=starts,
+        seq_lens=seq_lens,
+        num_reqs=2,
+        num_actual_tokens=5,
+        max_query_len=3,
+        max_seq_len=9,
+        block_table_tensor=pages,
+        slot_mapping=torch.arange(5),
+        is_prefilling=torch.zeros(2, dtype=torch.bool),
+    )
+    builder = qsa.AscendQSAMetadataBuilder.__new__(qsa.AscendQSAMetadataBuilder)
+    main = builder.build(0, common)
+    raw = SimpleNamespace(
+        token_to_req=torch.tensor([0, 0, 0, 1, 1]),
+        logical_positions=torch.tensor([3, 4, 5, 7, 8]),
+        seq_lens=seq_lens,
+    )
+    layer = SimpleNamespace(
+        num_heads=2,
+        num_kv_heads=1,
+        head_dim=128,
+        indexer=SimpleNamespace(token_topk=2048, compress_ratio=4),
+        topk_indices_buffer=torch.zeros((5, 515), dtype=torch.int32),
+    )
+    query = torch.zeros(5, 2, 128, dtype=torch.bfloat16)
+    cache = torch.zeros(2, 128, 1, 128, dtype=query.dtype)
+    schedule = torch.tensor([17], dtype=torch.int32)
+    generate = Mock(return_value=schedule)
+    attention = Mock(return_value=(query, None))
+    monkeypatch.setattr(input_adapter, "generic_block_sparse_attention_metadata", generate)
+    monkeypatch.setattr(gbsa, "generic_block_sparse_attention", attention)
+    monkeypatch.setattr(gbsa, "prepare_qsa_gbsa_inputs", load_cpu_preparation())
+    adapter = input_adapter.Qwen4ExpPreparedInputAdapter([])
+    adapter._prepare_gbsa(layer, main, raw, full_graph=False, prepared_this_step={})
+    impl = qsa.AscendQSAImpl(2, 128, 128**-0.5, 1, "auto")
+    impl._dispatch_qsa(
+        layer, query, (cache, cache), main, torch.empty_like(query), raw.token_to_req, raw.logical_positions, seq_lens
+    )
+
+    generate.assert_called_once()
+    attention.assert_called_once()
+    prepared = generate.call_args.kwargs
+    executed = attention.call_args.kwargs
+    torch.testing.assert_close(prepared["cu_seqlens_q"], starts.long())
+    assert prepared["max_seqlen_q"] == 3
+    assert executed["cu_seqlens_q"] is prepared["cu_seqlens_q"]
+    assert executed["seqused_kv"] is prepared["seqused_kv"] is seq_lens
+    assert executed["block_table"] is pages
+    assert executed["metadata"] is schedule

@@ -108,6 +108,9 @@ on:
       SYNC_TOOLS_TOKEN:
         required: false
 
+permissions:
+  contents: read
+
 jobs:
   generate-matrix:
     runs-on: linux-amd64-cpu-1-hk
@@ -338,7 +341,7 @@ jobs:
 
   merge-image:
     name: Merge multi-arch nightly-${{ inputs.target }}
-    runs-on: linux-amd64-cpu-2-hk
+    runs-on: linux-amd64-cpu-4
     needs: [generate-matrix, build]
     # Run even if some matrix instances failed. Each OS variant is merged
     # independently, only when BOTH arch images exist. An isolated (/presmoke)

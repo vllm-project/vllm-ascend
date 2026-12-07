@@ -18,9 +18,10 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig
 
 from tests.ut.kv_offload.mooncake_v2.helpers import make_kv_cache_tensor
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker, pull_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import ReqMeta
@@ -96,6 +97,7 @@ def make_vllm_config(sharing_targets: Mapping[str, str]) -> SimpleNamespace:
         name: SimpleNamespace(kv_sharing_target_layer_name=sharing_targets.get(name)) for name in ALL_LAYERS
     }
     return SimpleNamespace(
+        kv_transfer_config=SimpleNamespace(get_from_extra_config=lambda name, default: default),
         compilation_config=SimpleNamespace(static_forward_context=forward_context),
         parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=1),
         model_config=SimpleNamespace(
@@ -242,10 +244,13 @@ def pull_one_request(
         local_full_block_ids=(CONSUMER_BLOCKS,),
     )
     try:
-        failed = thread._handle_requests("engine-p", "127.0.0.1", 6000, {"request-d": request})
+        thread.add_requests("engine-p", {"request-d": request})
+        thread._process_next()
     finally:
         thread.executor.shutdown(wait=True)
-    assert failed == set()
+    results = thread.get_and_clear_finished_requests()
+    assert results.finished_recving == {"request-d"}
+    assert not results.failed_recving
     return engine
 
 
