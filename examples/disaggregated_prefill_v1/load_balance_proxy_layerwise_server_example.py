@@ -233,7 +233,6 @@ class IncompleteNonStreamResponseError(RuntimeError):
     complete JSON document (empty, sentinel-only or truncated body)."""
 
 
-
 # Add uvloop for faster event loop if available
 try:
     import uvloop

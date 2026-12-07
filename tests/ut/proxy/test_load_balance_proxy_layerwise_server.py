@@ -660,7 +660,7 @@ def _serve_mock_backend(port):
             callbacks = await asyncio.gather(*posts)
         result = {
             "uvicorn_version": uvicorn.__version__,
-            "choices": [],
+            "choices": [{"index": 0, "text": "ok", "finish_reason": "stop"}],
             "metaserver": kv["metaserver"],
             "callback_statuses": [response.status_code for response in callbacks],
             "prefill_calls": calls[parent],
