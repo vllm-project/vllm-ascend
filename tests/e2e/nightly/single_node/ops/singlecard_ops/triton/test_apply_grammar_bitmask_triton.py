@@ -27,9 +27,11 @@ def _build_reference(
     active: torch.Tensor,
     bitmask: torch.Tensor,
 ) -> torch.Tensor:
+    num_masks = bitmask.shape[0]
+    vocab_size = logits.shape[-1]
     bit_values = torch.ones(32, dtype=torch.int64) << torch.arange(32, dtype=torch.int64)
     blocked = (bitmask.to(torch.int64)[:, :, None] & bit_values[None, None, :]) == 0
-    blocked = blocked.reshape(ROWS, -1)[:, :VOCAB_SIZE]
+    blocked = blocked.reshape(num_masks, -1)[:, :vocab_size]
     # Inactive mapping entries must not touch the logits.
     blocked &= active[:, None]
 
@@ -117,3 +119,139 @@ def test_apply_grammar_bitmask_business_shape():
     torch.npu.synchronize()
 
     assert torch.equal(actual.cpu(), expected)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.parametrize("num_masks", [1, 2, 3, 16, 17, 64])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize(
+    ("vocab_size", "padded_vocab", "mask_stride"),
+    [
+        (151643, 151680, 1),  # non-multiple of BLOCK_SIZE & 32, padded LM-head pitch
+        (151643, 151680, 8),
+        (8192, 8192, 1),  # exact BLOCK_SIZE multiple; total_tasks == 1 when num_masks == 1
+    ],
+)
+def test_apply_grammar_bitmask_shapes_and_padded_stride(num_masks, dtype, vocab_size, padded_vocab, mask_stride):
+    generator = torch.Generator(device="cpu")
+    generator.manual_seed(42 + num_masks + vocab_size)
+
+    bitmask_words = (vocab_size + 31) // 32
+    num_reqs = num_masks + 2
+    logits_per_req = 1 if mask_stride == 1 else 4
+    total_rows = num_reqs * logits_per_req
+
+    full_logits = torch.randn((total_rows, padded_vocab), dtype=torch.float32, generator=generator).to(dtype)
+    logits_view = full_logits[:, :vocab_size]
+    sentinel_pad = full_logits[:, vocab_size:].clone()
+
+    cu_num_logits = torch.arange(0, (num_reqs + 1) * logits_per_req, logits_per_req, dtype=torch.int32)
+    req_idx = torch.flip(torch.arange(num_masks, dtype=torch.int32), dims=[0])
+    position = torch.zeros(num_masks, dtype=torch.int32)
+    if mask_stride > 1 and num_masks >= 2:
+        position[-1] = logits_per_req  # inactive position
+    mapping = req_idx * mask_stride + position
+    logit_rows = req_idx * logits_per_req + torch.clamp(position, max=logits_per_req - 1)
+    active = position < logits_per_req
+
+    bitmask = torch.randint(-(2**31), 2**31 - 1, (num_masks, bitmask_words), dtype=torch.int32, generator=generator)
+    expected = _build_reference(logits_view, logit_rows, active, bitmask)
+
+    device = torch.device("npu:0")
+    full_npu = full_logits.to(device)
+    logits_npu = full_npu[:, :vocab_size]
+    apply_grammar_bitmask_npu(
+        logits_npu,
+        logits_npu.stride(0),
+        mapping.to(device),
+        cu_num_logits.to(device),
+        bitmask.to(device),
+        bitmask.stride(0),
+        vocab_size,
+        MASK_STRIDE=mask_stride,
+    )
+    torch.npu.synchronize()
+
+    assert torch.equal(logits_npu.cpu(), expected)
+    assert torch.equal(full_npu[:, vocab_size:].cpu(), sentinel_pad)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+def test_apply_grammar_bitmask_no_recompile_across_num_masks(monkeypatch):
+    import triton
+    import triton.compiler
+
+    device = torch.device("npu:0")
+    vocab_size = VOCAB_SIZE
+    bitmask_words = (vocab_size + 31) // 32
+    logits = torch.randn((64, vocab_size), dtype=torch.bfloat16, device=device)
+    cu_num_logits = torch.arange(0, 65, dtype=torch.int32, device=device)
+
+    compile_calls = 0
+    orig_compile = triton.compiler.compile
+
+    def _counting_compile(*args, **kwargs):
+        nonlocal compile_calls
+        compile_calls += 1
+        return orig_compile(*args, **kwargs)
+
+    # Warm the single specialization with num_masks=1.
+    mapping_1 = torch.zeros((1,), dtype=torch.int32, device=device)
+    bitmask_1 = torch.full((1, bitmask_words), -1, dtype=torch.int32, device=device)
+    apply_grammar_bitmask_npu(
+        logits,
+        logits.stride(0),
+        mapping_1,
+        cu_num_logits,
+        bitmask_1,
+        bitmask_1.stride(0),
+        vocab_size,
+        MASK_STRIDE=MASK_STRIDE,
+        BLOCK_SIZE=BLOCK_SIZE,
+    )
+    torch.npu.synchronize()
+
+    # Patch both entry points; the positive control below verifies patch effectiveness.
+    monkeypatch.setattr(triton.compiler, "compile", _counting_compile)
+    if getattr(triton, "compile", None) is orig_compile:
+        monkeypatch.setattr(triton, "compile", _counting_compile)
+
+    for num_masks in (2, 3, 4, 16, 17, 64, 1):
+        mapping = torch.arange(num_masks, dtype=torch.int32, device=device) * MASK_STRIDE
+        bitmask = torch.full((num_masks, bitmask_words), -1, dtype=torch.int32, device=device)
+        apply_grammar_bitmask_npu(
+            logits,
+            logits.stride(0),
+            mapping,
+            cu_num_logits,
+            bitmask,
+            bitmask.stride(0),
+            vocab_size,
+            MASK_STRIDE=MASK_STRIDE,
+            BLOCK_SIZE=BLOCK_SIZE,
+        )
+    torch.npu.synchronize()
+
+    assert compile_calls == 0
+
+    # Positive control: changing MASK_STRIDE to a fresh constexpr must trigger compilation
+    # (guards against false-green patching if Triton changes its compile entry point).
+    apply_grammar_bitmask_npu(
+        logits,
+        logits.stride(0),
+        mapping_1,
+        cu_num_logits,
+        bitmask_1,
+        bitmask_1.stride(0),
+        vocab_size,
+        MASK_STRIDE=MASK_STRIDE + 1,
+        BLOCK_SIZE=BLOCK_SIZE,
+    )
+    torch.npu.synchronize()
+    assert compile_calls >= 1

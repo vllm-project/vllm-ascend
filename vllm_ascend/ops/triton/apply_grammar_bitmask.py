@@ -24,7 +24,7 @@ from vllm_ascend.ops.triton.triton_utils import (
 )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["total_tasks"])
 def _apply_grammar_bitmask_kernel_impl(
     logits_ptr,
     logits_stride,
@@ -34,15 +34,15 @@ def _apply_grammar_bitmask_kernel_impl(
     bitmask_stride,
     vocab_size,
     total_tasks,
-    NUM_PROGRAMS: tl.constexpr,
     NUM_VOCAB_BLOCKS: tl.constexpr,
     MASK_STRIDE: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     pid = tl.program_id(0)
+    num_programs = tl.num_programs(0)
 
-    tasks_per_program = total_tasks // NUM_PROGRAMS
-    remainder = total_tasks % NUM_PROGRAMS
+    tasks_per_program = total_tasks // num_programs
+    remainder = total_tasks % num_programs
     task_start = pid * tasks_per_program + tl.minimum(pid, remainder)
     task_end = task_start + tasks_per_program + tl.where(pid < remainder, 1, 0)
 
@@ -101,17 +101,19 @@ def apply_grammar_bitmask_npu(
     matches the upstream Triton heuristic when the caller omits the block size.
     """
     num_masks = bitmask_ptr.shape[0]
-    num_vocab_blocks = triton.cdiv(vocab_size, BLOCK_SIZE)
-    total_tasks = num_masks * num_vocab_blocks
-
-    init_device_properties_triton()
-    num_programs = min(get_vectorcore_num(), total_tasks)
-
     # An empty bitmask would launch a coreDim=0 grid, which NPU rejects.
     # The upstream caller returns before any launch when there are no
     # grammar requests, so this guard is defensive only.
     if num_masks == 0:
         return None
+
+    num_vocab_blocks = triton.cdiv(vocab_size, BLOCK_SIZE)
+    total_tasks = num_masks * num_vocab_blocks
+    if total_tasks == 0:
+        return None
+
+    init_device_properties_triton()
+    num_programs = min(get_vectorcore_num(), total_tasks)
 
     # Disable MULTIBUFFER to better utilize the UB buffer, which gives
     # a significant performance improvement on A2/A3. It can be enabled
@@ -125,7 +127,6 @@ def apply_grammar_bitmask_npu(
         bitmask_stride,
         vocab_size,
         total_tasks,
-        NUM_PROGRAMS=num_programs,
         NUM_VOCAB_BLOCKS=num_vocab_blocks,
         MASK_STRIDE=MASK_STRIDE,
         BLOCK_SIZE=BLOCK_SIZE,
