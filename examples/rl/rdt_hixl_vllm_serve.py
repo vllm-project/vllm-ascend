@@ -81,6 +81,11 @@ def launch_vllm_serve(
     )
     if os.getenv("RDT_CHECKPOINT_VERIFY_DIR"):
         env["PYTHONPATH"] = os.pathsep.join((os.path.dirname(os.path.abspath(__file__)), env.get("PYTHONPATH", "")))
+        # DP inference actors start in a separate Ray job and need the example worker on their import path.
+        copy_vars = env.get("VLLM_RAY_EXTRA_ENV_VARS_TO_COPY", "")
+        env["VLLM_RAY_EXTRA_ENV_VARS_TO_COPY"] = ",".join(
+            filter(None, (copy_vars, "PYTHONPATH", "RDT_CHECKPOINT_VERIFY_DIR"))
+        )
     # Pin the child to THIS Ray cluster. vLLM's ray DP backend reaches Ray
     # through a bare ``ray.init()``, which STARTS a cluster rather than
     # attaching, so wherever we started Ray ourselves (a bare CI runner) the
