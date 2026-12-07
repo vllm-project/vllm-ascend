@@ -78,18 +78,45 @@ _ORIGINAL_ALLOCATE_SLOTS = KVCacheManager.allocate_slots
 
 
 @functools.wraps(_ORIGINAL_ALLOCATE_SLOTS)
-def _allocate_slots_with_checkpoint_pages(self, request, num_new_tokens, *args, **kwargs):
+def _allocate_slots_with_checkpoint_pages(
+    self,
+    request,
+    num_new_tokens,
+    num_new_computed_tokens=0,
+    new_computed_blocks=None,
+    num_lookahead_tokens=0,
+    num_external_computed_tokens=0,
+    delay_cache_blocks=False,
+    num_encoder_tokens=0,
+    full_sequence_must_fit=False,
+    reserved_blocks=0,
+    has_scheduled_reqs=True,
+    skip_zeroing_group_ids=(),
+):
     plans = getattr(self, "_mamba_prefill_checkpoint_plans", None)
-    if plans is None or (plan := plans.pop(request.request_id, None)) is None:
-        return _ORIGINAL_ALLOCATE_SLOTS(self, request, num_new_tokens, *args, **kwargs)
-    if kwargs.get("num_new_computed_tokens") != plan.query_start or num_new_tokens != plan.query_end - plan.query_start:
-        raise RuntimeError("Prefill checkpoint admission geometry changed")
-    # Keep the upstream estimator, allocation, and running-state CoW intact.
-    kwargs["reserved_blocks"] = kwargs.get("reserved_blocks", 0) + plan.num_pages
-    blocks = _ORIGINAL_ALLOCATE_SLOTS(self, request, num_new_tokens, *args, **kwargs)
-    if blocks is None:
-        return None
-    prepare_prefill_checkpoint(plan, request)
+    plan = plans.pop(request.request_id, None) if plans is not None else None
+    if plan is not None:
+        if num_new_computed_tokens != plan.query_start or num_new_tokens != plan.query_end - plan.query_start:
+            raise RuntimeError("Prefill checkpoint admission geometry changed")
+        reserved_blocks += plan.num_pages
+
+    blocks = _ORIGINAL_ALLOCATE_SLOTS(
+        self,
+        request,
+        num_new_tokens,
+        num_new_computed_tokens=num_new_computed_tokens,
+        new_computed_blocks=new_computed_blocks,
+        num_lookahead_tokens=num_lookahead_tokens,
+        num_external_computed_tokens=num_external_computed_tokens,
+        delay_cache_blocks=delay_cache_blocks,
+        num_encoder_tokens=num_encoder_tokens,
+        full_sequence_must_fit=full_sequence_must_fit,
+        reserved_blocks=reserved_blocks,
+        has_scheduled_reqs=has_scheduled_reqs,
+        skip_zeroing_group_ids=skip_zeroing_group_ids,
+    )
+    if blocks is not None and plan is not None:
+        prepare_prefill_checkpoint(plan, request)
     return blocks
 
 
