@@ -488,8 +488,6 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
         assert metadata.external_flashmla is not None
         if not isinstance(fused_cache, torch.Tensor) and not getattr(self, "use_a3_mla_sink", False):
             raise RuntimeError("DCP FlashMLA requires the original fused paged cache")
-        cache = fused_cache[0] if isinstance(fused_cache, tuple) else fused_cache
-        page_size = cache.size(-2) if cache.ndim == 5 else cache.size(1)
         # The framework owns stream ordering, exchange, reduction and V-up.
         return self._forward_decode_split_attention(
             preprocessed.ql_nope,
@@ -498,7 +496,7 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
             None,
             preprocessed.current_k_nope,
             preprocessed.current_k_pe,
-            page_size,
+            0,  # Only the FIA history path consumes an explicit block size.
             metadata,
             q_descale=preprocessed.dequant_scale_q_nope,
         )

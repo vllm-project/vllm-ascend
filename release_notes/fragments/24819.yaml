@@ -1,8 +1,0 @@
-pr: 24819
-entries:
-  - category: performance
-    text: >-
-      Kimi K3.1 DSpark C8 on Ascend 950 can read persistent FP8 draft history in
-      NZ layout through the stock CANN attention operator and generate draft
-      attention schedules on the vector cores.
-    hardware: [A5]

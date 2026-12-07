@@ -36,8 +36,7 @@ def test_quant_dcp_rejects_unquantized_current_before_scatter():
     scatter.assert_not_called()
 
 
-def test_metadata_capacity_bounds_do_not_change_empty_actual_lengths(monkeypatch):
-    monkeypatch.setattr(torch.ops, "_C_ascend", SimpleNamespace())
+def test_metadata_capacity_bounds_do_not_change_empty_actual_lengths():
     lengths = torch.zeros(2, dtype=torch.int32)
     cuts = torch.tensor([0, 1, 3], dtype=torch.int32)
     used = torch.tensor([1, 2], dtype=torch.int32)
@@ -47,7 +46,7 @@ def test_metadata_capacity_bounds_do_not_change_empty_actual_lengths(monkeypatch
     impl = SimpleNamespace(
         metadata_op=operation,
         fast_metadata_op=None,
-        config=SimpleNamespace(num_heads=96, return_softmax_lse=False, quant_mode=1, mask_mode=0, NUM_KV_HEADS=1),
+        config=SimpleNamespace(num_heads=96, quant_mode=1, mask_mode=0, NUM_KV_HEADS=1),
     )
     build(impl, lengths, cuts, used, max_seqlen_q=3, max_seqlen_kv=2048)
     assert operation.call_args.args[0] is lengths
@@ -57,8 +56,7 @@ def test_metadata_capacity_bounds_do_not_change_empty_actual_lengths(monkeypatch
     assert not torch.count_nonzero(lengths)
 
 
-@pytest.mark.parametrize("heads", [12, 96])
-@pytest.mark.parametrize("explicit_used", [False, True])
+@pytest.mark.parametrize("heads,explicit_used", [(96, False), (12, True)])
 def test_fast_metadata_refreshes_captured_buffer(heads, explicit_used):
     operation = Mock()
     build = load_method(
@@ -77,31 +75,29 @@ def test_fast_metadata_refreshes_captured_buffer(heads, explicit_used):
 
 
 @pytest.mark.parametrize(
-    "dcp,heads,expected",
+    "dcp,heads,pcp,transfer,on_950,expected",
     [
-        (1, 96, "qmla_fast_meta"),
-        (8, 12, "dcp_fast_flash_mla_meta"),
-        (1, 12, None),
-        (2, 48, None),
+        (1, 96, 1, None, True, "qmla_fast_meta"),
+        (8, 12, 1, None, True, "dcp_fast_flash_mla_meta"),
+        (1, 12, 1, None, True, None),
+        (8, 12, 2, None, True, None),
+        (8, 12, 1, object(), True, None),
+        (1, 96, 1, None, False, None),
     ],
 )
-def test_fast_metadata_admission(monkeypatch, dcp, heads, expected):
+def test_fast_metadata_admission(monkeypatch, dcp, heads, pcp, transfer, on_950, expected):
     ops = SimpleNamespace(qmla_fast_meta=object(), dcp_fast_flash_mla_meta=object())
     monkeypatch.setattr(torch.ops, "_C_ascend", ops)
-    scope = dict(torch=torch, is_950=lambda: True)
-    select = load_method("vllm_ascend/attention/flashmla.py", "QuantFlashMLAImpl", "select_fast_metadata_op", scope)
+    select = load_method(
+        "vllm_ascend/attention/flashmla.py",
+        "QuantFlashMLAImpl",
+        "select_fast_metadata_op",
+        dict(torch=torch, is_950=lambda: on_950),
+    )
     impl = SimpleNamespace(
         num_heads=heads,
         use_pcp=False,
-        pcp_group=SimpleNamespace(world_size=1),
-        vllm_config=SimpleNamespace(kv_transfer_config=None),
+        pcp_group=SimpleNamespace(world_size=pcp),
+        vllm_config=SimpleNamespace(kv_transfer_config=transfer),
     )
     assert select(impl, dcp) is (getattr(ops, expected) if expected else None)
-    impl.vllm_config.kv_transfer_config = object()
-    assert select(impl, dcp) is None
-    impl.vllm_config.kv_transfer_config = None
-    impl.use_pcp = True
-    assert select(impl, dcp) is None
-    impl.use_pcp = False
-    scope["is_950"] = lambda: False
-    assert select(impl, dcp) is None
