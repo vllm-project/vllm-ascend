@@ -447,49 +447,19 @@ def _compute_kernel_inputs_from_doubling_wy(
     return q_kernel, k_kernel, w_kernel, u_kernel, g_kernel
 
 
-def _can_use_npu_compute_wy(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    g: torch.Tensor,
-    beta: torch.Tensor,
-    chunk_size: int,
-) -> bool:
+def _can_use_npu_compute_wy(q: torch.Tensor, v: torch.Tensor) -> bool:
+    """Select native WY for its supported shapes; inputs are already prepared."""
     if not enable_custom_op():
         return False
     ascend_ops = getattr(torch.ops, "_C_ascend", None)
     if ascend_ops is None or not hasattr(ascend_ops, "chunk_gated_delta_rule_compute_wy"):
         return False
-    if (
-        q.device.type != "npu"
-        or k.device != q.device
-        or v.device != q.device
-        or g.device != q.device
-        or beta.device != q.device
-    ):
-        return False
-    if chunk_size != CHUNK_SIZE:
-        return False
-    if q.dtype != torch.float16 or k.dtype != torch.float16 or v.dtype != torch.float16 or beta.dtype != torch.float16:
-        return False
-    if g.dtype != torch.float32:
-        return False
-    if q.ndim != 4 or k.shape != q.shape or v.ndim != 4 or g.ndim != 3 or beta.shape != g.shape:
-        return False
-    if q.shape[1] % chunk_size != 0 or v.shape[0] != q.shape[0] or v.shape[1] != q.shape[1]:
-        return False
-    if g.shape != (q.shape[0], q.shape[1], v.shape[2]):
-        return False
-    if q.shape[2] <= 0 or v.shape[2] <= 0:
-        return False
-    # Must mirror the binding and tiler. The Cube path uses static 64-wide
-    # slices, with one slice for 64 and two slices for 128.
+    # The Cube path uses static 64-wide slices, with one slice for 64 and
+    # two slices for 128. Other widths use Torch WY in the native pipeline.
     if q.shape[3] not in SUPPORTED_COMPUTE_WY_HEAD_DIMS or v.shape[3] not in SUPPORTED_COMPUTE_WY_HEAD_DIMS:
         return False
     # Mirror host tiling: B<=32, Hv<=64.
-    if q.shape[0] > 32 or v.shape[2] > 64:
-        return False
-    return v.shape[2] % q.shape[2] == 0
+    return q.shape[0] <= 32 and v.shape[2] <= 64
 
 
 def _compute_kernel_inputs_from_npu_wy(
@@ -500,7 +470,7 @@ def _compute_kernel_inputs_from_npu_wy(
     beta: torch.Tensor,
     chunk_size: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    if not _can_use_npu_compute_wy(q, k, v, g, beta, chunk_size):
+    if g.dtype != torch.float32 or beta.dtype != torch.float16 or not _can_use_npu_compute_wy(q, v):
         return _compute_kernel_inputs_from_torch_wy(q, k, v, g, beta, chunk_size)
     return torch.ops._C_ascend.chunk_gated_delta_rule_compute_wy(
         q.contiguous(),

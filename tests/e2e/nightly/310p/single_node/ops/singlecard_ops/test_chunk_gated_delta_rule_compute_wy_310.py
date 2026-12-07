@@ -121,24 +121,37 @@ def _run_cgdr_310(
 def test_compute_wy_matches_torch_reference_grouped_heads():
     enable_custom_op()
     q, k, v, g, beta = _make_inputs(q_heads=2, v_heads=4)
-    assert chunk_mod._can_use_npu_compute_wy(q, k, v, g, beta, CHUNK_SIZE)
+    assert chunk_mod._can_use_npu_compute_wy(q, v)
 
     ref = _torch_wy_reference_cpu(q, k, v, g, beta, CHUNK_SIZE)
     out = torch.ops._C_ascend.chunk_gated_delta_rule_compute_wy(q, k, v, g, beta, CHUNK_SIZE)
     _assert_compute_wy_close(out, ref)
 
 
-def test_compute_wy_rejects_head_dim_above_kernel_limit():
-    """Head dimensions above 128 are unsupported by the 310P kernel."""
+@pytest.mark.parametrize("k_dim,v_dim", [(144, 128), (128, 144), (256, 128), (128, 256), (32, 64), (64, 32)])
+def test_compute_wy_rejects_unsupported_head_dims(k_dim, v_dim):
+    """Widths outside 64/128 require Torch WY, including native FwdH/O widths."""
     enable_custom_op()
-    q, k, v, g, beta = _make_inputs(k_dim=144, v_dim=144)
-    assert not chunk_mod._can_use_npu_compute_wy(q, k, v, g, beta, CHUNK_SIZE)
+    q, k, v, g, beta = _make_inputs(k_dim=k_dim, v_dim=v_dim)
+    assert not chunk_mod._can_use_npu_compute_wy(q, v)
+
+
+@pytest.mark.parametrize("g_dtype,beta_dtype", [(torch.float16, torch.float16), (torch.float32, torch.float32)])
+def test_compute_wy_falls_back_for_unsupported_gate_dtype(g_dtype, beta_dtype):
+    enable_custom_op()
+    q, k, v, g, beta = _make_inputs(tokens=64, k_dim=128, v_dim=128)
+    assert chunk_mod._can_use_npu_compute_wy(q, v)
+    args = (q, k, v, g.to(g_dtype), beta.to(beta_dtype), CHUNK_SIZE)
+    actual = chunk_mod._compute_kernel_inputs_from_npu_wy(*args)
+    expected = chunk_mod._compute_kernel_inputs_from_torch_wy(*args)
+    for result, reference in zip(actual, expected):
+        torch.testing.assert_close(result.cpu(), reference.cpu(), rtol=0, atol=0)
 
 
 def test_compute_wy_matches_torch_reference_qwen35_heads():
     enable_custom_op()
     q, k, v, g, beta = _make_inputs(batch=1, tokens=64, q_heads=8, v_heads=16, k_dim=64, v_dim=64)
-    assert chunk_mod._can_use_npu_compute_wy(q, k, v, g, beta, CHUNK_SIZE)
+    assert chunk_mod._can_use_npu_compute_wy(q, v)
 
     ref = _torch_wy_reference_cpu(q, k, v, g, beta, CHUNK_SIZE)
     out = torch.ops._C_ascend.chunk_gated_delta_rule_compute_wy(q, k, v, g, beta, CHUNK_SIZE)
@@ -154,7 +167,7 @@ def test_compute_wy_qwen35_production_shape_is_deterministic():
     """Regression: production-like long prefill must be bitwise deterministic."""
     enable_custom_op()
     q, k, v, g, beta = _make_inputs(batch=1, tokens=1536, q_heads=8, v_heads=16, k_dim=64, v_dim=64)
-    assert chunk_mod._can_use_npu_compute_wy(q, k, v, g, beta, CHUNK_SIZE)
+    assert chunk_mod._can_use_npu_compute_wy(q, v)
 
     baseline = torch.ops._C_ascend.chunk_gated_delta_rule_compute_wy(q, k, v, g, beta, CHUNK_SIZE)
     expected = tuple(tensor.cpu() for tensor in baseline)
@@ -180,7 +193,7 @@ def test_cgdr_310_npu_wy_matches_torch_wy_e2e(monkeypatch, batch, tokens, q_head
     q, k, v, g, beta = _make_inputs(
         batch=batch, tokens=tokens, q_heads=q_heads, v_heads=v_heads, k_dim=k_dim, v_dim=v_dim
     )
-    assert chunk_mod._can_use_npu_compute_wy(q, k, v, g, beta, CHUNK_SIZE)
+    assert chunk_mod._can_use_npu_compute_wy(q, v)
     initial_state = torch.zeros(batch, v.shape[2], v.shape[-1], k.shape[-1], dtype=torch.float32, device=q.device)
 
     out_npu, state_npu = _run_cgdr_310(q, k, v, g, beta, initial_state)
@@ -239,7 +252,7 @@ def test_compute_wy_qwen35_2b_l2norm_matches_torch():
     q = l2norm_310p(q)
     k = l2norm_310p(k)
     q_pad, k_pad, v_pad, g_pad, beta_pad, _, _ = chunk_mod._pad_bthd_to_chunk(q, k, v, g, beta, CHUNK_SIZE)
-    assert chunk_mod._can_use_npu_compute_wy(q_pad, k_pad, v_pad, g_pad, beta_pad, CHUNK_SIZE)
+    assert chunk_mod._can_use_npu_compute_wy(q_pad, v_pad)
 
     inputs_cpu = tuple(tensor.cpu() for tensor in (q_pad, k_pad, v_pad, g_pad, beta_pad))
     ref = chunk_mod._compute_kernel_inputs_from_torch_wy(*inputs_cpu, CHUNK_SIZE)
@@ -346,7 +359,7 @@ def test_cgdr_310_colleague_shape_npu_wy_vs_torch_wy(monkeypatch):
     # After pad_bthd, T becomes 128 and NPU compute_wy must be eligible.
     q_pad, k_pad, v_pad, g_pad, beta_pad, _, _ = chunk_mod._pad_bthd_to_chunk(q, k, v, g, beta, CHUNK_SIZE)
     assert q_pad.shape[1] == 128
-    assert chunk_mod._can_use_npu_compute_wy(q_pad, k_pad, v_pad, g_pad, beta_pad, CHUNK_SIZE)
+    assert chunk_mod._can_use_npu_compute_wy(q_pad, v_pad)
 
     out_npu, state_npu = _run_cgdr_310(
         q,
@@ -385,7 +398,7 @@ def test_cgdr_310_colleague_shape_vs_pytorch_reference():
     enable_custom_op()
     q, k, v, g, beta, initial_state = _colleague_precision_inputs(dim=128)
     q_pad, k_pad, v_pad, g_pad, beta_pad, _, _ = chunk_mod._pad_bthd_to_chunk(q, k, v, g, beta, CHUNK_SIZE)
-    assert chunk_mod._can_use_npu_compute_wy(q_pad, k_pad, v_pad, g_pad, beta_pad, CHUNK_SIZE)
+    assert chunk_mod._can_use_npu_compute_wy(q_pad, v_pad)
 
     q_cpu, k_cpu, v_cpu, g_cpu, beta_cpu, initial_state_cpu = (
         tensor.cpu() for tensor in (q, k, v, g, beta, initial_state)
