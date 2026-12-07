@@ -103,10 +103,13 @@ Select the image for your target hardware.
       -v /root/host:/root/host \
       -v /usr/local/sbin:/usr/local/sbin \
       -v /var/log/npu:/usr/slog \
+      -v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json \
       -v /etc/hixlep:/etc/hixlep \
       -v /root/.cache:/root/.cache \
       -it $IMAGE bash
     ```
+
+For 950DT products, prepare the platform-generated HCCL configuration at `/etc/hccl_rootinfo.json` and the UB link topology at `/etc/hixlep` on the host before starting the container. If the pool uses `device_urma`, also expose `/dev/ummu` and `/dev/uburma` with `--device`; on CANN 9.1.x, mount `/lib/route.conf` as well, which is no longer required on CANN 9.2 and later.
 
 The A2/A3 `/etc/hccn.conf` mount supplies the communication configuration for the PD examples; check that the host file exists, and omit this mount if running only colocated deployment.
 
@@ -257,6 +260,7 @@ Verify that all host device and file paths exist before running Docker.
       -v /root/host:/root/host \
       -v /usr/local/sbin:/usr/local/sbin \
       -v /var/log/npu:/usr/slog \
+      -v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json \
       -v /etc/hixlep:/etc/hixlep \
       -v /etc/hccn.conf:/etc/hccn.conf:ro \
       -v /usr/bin/urma_admin:/usr/bin/urma_admin:ro \
