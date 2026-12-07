@@ -187,6 +187,10 @@ returns. Set `background_pd_receive=false` to run PD reads on the step thread.
 Decode cache writes still complete through the step's normal save path. The ordinary pool
 prefix path still supports either read timing.
 
+Producer tail-allocation and handoff soft-pin failures propagate as worker
+exceptions after cleanup. They are not converted into per-request handoff
+errors, and the connector does not install a custom Core scheduler.
+
 PD read failures are reported per request, without hybrid block-ID rollback.
 The existing Ascend platform rejects hybrid `kv_load_failure_policy=recompute`;
 this connector does not remove that guard. Ordinary synchronous pool reads

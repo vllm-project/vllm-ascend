@@ -5,6 +5,8 @@ entries:
       Added experimental LayerwisePoolConnector and opt-in Ascend Store shared
       objects for prefix pooling and pool-backed PD. Existing deployments opt in by selecting the connector or explicitly
       enabling the shared layout on AscendStoreConnector with store_tp_size.
+      Producer tail-allocation and handoff soft-pin failures raise worker errors;
+      failed handoffs are not isolated to individual requests.
 
   - category: bugfix
     text: >-

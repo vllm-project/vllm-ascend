@@ -9,12 +9,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorTransfe
 from vllm.logger import logger
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import block_hash_to_str
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_io import (
-    MemCacheAllocationError,
-)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_mtp import draft_block_digest
 from vllm_ascend.distributed.kv_transfer.pd_pool.handoff import HandoffReleases, pin
-from vllm_ascend.distributed.kv_transfer.pd_pool.metadata import PoolPDWorkerMetadata
 
 
 class PoolPDWorker:
@@ -27,8 +23,6 @@ class PoolPDWorker:
         self.handoff_requests = []
         self.handoff_releases = HandoffReleases(self.transfer.io.backend)
         self.handoff_store_tp = 0
-        self.handoff_result: PoolPDWorkerMetadata | None = None
-        self.pending_handoff_result: PoolPDWorkerMetadata | None = None
         self.results = KVConnectorTransferResults()
         self.receives: dict[str, Future[None]] = {}
         self.receiver = None
@@ -129,31 +123,16 @@ class PoolPDWorker:
     def _protect_handoffs(self):
         if not self.handoff_requests:
             return
-        result = self.handoff_result
-        assert result is not None
         for request in self.handoff_requests:
-            if request.request_id in result.failed_handoffs:
-                continue
             ttl_ms = int(request.handoff_ttl_s * 1000)
             keys = self._plans(request, tail_only=False, writing=True, keys_only=True)
-            try:
-                pin(self.transfer.io.backend, keys, ttl_ms)
-            except Exception:
-                # An SDK error on one handoff must not suppress its healthy siblings.
-                result.failed_handoffs.add(request.request_id)
-                logger.exception("Pool PD handoff soft pin acquisition failed req=%s", request.request_id)
-                continue
-            result.ready_ranks[request.request_id] = 1 << self.pool.tp_rank
+            pin(self.transfer.io.backend, keys, ttl_ms)
             logger.info(
                 "Pool PD SOFT_PIN req=%s objects=%d ttl_s=%s", request.request_id, len(keys), request.handoff_ttl_s
             )
 
     def prepare(self, metadata):
         self.handoff_requests = [r for r in metadata.tails if r.handoff_ttl_s]
-        # MRV2 with a drafter collects connector output before finalize_step.
-        # The runner serializes it only after the deferred publication finishes.
-        self.handoff_result = PoolPDWorkerMetadata() if self.handoff_requests else None
-        self.pending_handoff_result = self.handoff_result
         if self.tails:
             raise RuntimeError("Previous PD tail saves have not drained")
         self.transfer.prepare_step(metadata.pool, skip_unallocated=True)
@@ -163,15 +142,7 @@ class PoolPDWorker:
                 plans = tuple(
                     plan for plan in self._plans(request, tail_only=True, writing=True) if plan.key not in seen
                 )
-                try:
-                    session = self.transfer.io.begin(plans, writing=True)
-                except MemCacheAllocationError:
-                    if not request.handoff_ttl_s:
-                        raise
-                    assert self.handoff_result is not None
-                    self.handoff_result.failed_handoffs.add(request.request_id)
-                    logger.warning("Pool PD tail allocation failed req=%s", request.request_id)
-                    continue
+                session = self.transfer.io.begin(plans, writing=True)
                 seen.update(plan.key for plan in plans)
                 self.tails.append(session)
         except Exception:
@@ -265,7 +236,6 @@ class PoolPDWorker:
                 errors.append(error)
         self.tails.clear()
         self.handoff_requests.clear()
-        self.handoff_result = None
         if errors:
             raise RuntimeError("PD tail lease cleanup failed") from errors[0]
 

@@ -7,14 +7,11 @@ from hashlib import sha256
 
 import cbor2
 import numpy as np
-from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata, KVConnectorWorkerMetadata
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
 from vllm.utils.hashing import sha256_cbor
 from vllm.v1.core.kv_cache_utils import generate_block_hash_extra_keys
 
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
-    AscendConnectorMetadata,
-    AscendStoreKVConnectorWorkerMetadata,
-)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import AscendConnectorMetadata
 
 POOL_PD_PROTOCOL = "ascend_shared_softpin_v1"
 POOL_PD_MTP_PROTOCOL = "ascend_shared_mtp_softpin_v2"
@@ -78,17 +75,3 @@ class PoolPDMetadata(KVConnectorMetadata):
     receives: list[PoolPDRequest] = field(default_factory=list)
     tails: list[PoolPDRequest] = field(default_factory=list)
     releases: list[PoolPDRequest] = field(default_factory=list)
-
-
-@dataclass
-class PoolPDWorkerMetadata(AscendStoreKVConnectorWorkerMetadata):
-    failed_handoffs: set[str] = field(default_factory=set)
-    ready_ranks: dict[str, int] = field(default_factory=dict)
-
-    def aggregate(self, other: KVConnectorWorkerMetadata) -> KVConnectorWorkerMetadata:
-        assert isinstance(other, PoolPDWorkerMetadata)
-        events = super().aggregate(other)
-        ranks = self.ready_ranks.copy()
-        for rid, mask in other.ready_ranks.items():
-            ranks[rid] = ranks.get(rid, 0) | mask
-        return PoolPDWorkerMetadata(events.completed_events, self.failed_handoffs | other.failed_handoffs, ranks)

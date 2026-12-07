@@ -1884,12 +1884,6 @@ def _setup_worker_and_scheduler(
                 "vllm_ascend.core.batch_job_aware_scheduler.BatchJobAwareScheduler"
             )
 
-    transfer = vllm_config.kv_transfer_config
-    if transfer and transfer.has_connector("LayerwisePoolConnector"):
-        from vllm_ascend.distributed.kv_transfer.pd_pool.producer_scheduler import configure_producer_scheduler
-
-        configure_producer_scheduler(vllm_config)
-
     _downgrade_swa_bounded_replay(vllm_config, ascend_config)
 
 

@@ -7,11 +7,11 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
-from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs, FinishReason
 from vllm.v1.request import RequestStatus
 
 from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolTailSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import KeyMetadata, ReqMeta
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_io import MemCacheAllocationError
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_layout import RequestStateLayout
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_mtp import draft_key_suffixes
 from vllm_ascend.distributed.kv_transfer.pd_pool import scheduler as pd_scheduler
@@ -21,12 +21,7 @@ from vllm_ascend.distributed.kv_transfer.pd_pool.metadata import (
     POOL_PD_PROTOCOL,
     PoolPDMetadata,
     PoolPDRequest,
-    PoolPDWorkerMetadata,
     prompt_digest,
-)
-from vllm_ascend.distributed.kv_transfer.pd_pool.producer_scheduler import (
-    PoolPDProducerScheduler,
-    configure_producer_scheduler,
 )
 from vllm_ascend.distributed.kv_transfer.pd_pool.scheduler import PoolPDScheduler
 from vllm_ascend.distributed.kv_transfer.pd_pool.worker import PoolPDWorker
@@ -150,7 +145,7 @@ def test_pd_forwards_pool_checkpoint_completion_and_releases_pins():
     for rank in range(8):
         worker = object.__new__(KVPoolWorker)
         worker.shared_pool = SimpleNamespace(completed_events={meta.event_id: 1})
-        connector.worker = SimpleNamespace(pool=worker, pending_handoff_result=None)
+        connector.worker = SimpleNamespace(pool=worker)
         ack = connector.build_connector_worker_meta()
         assert connector.build_connector_worker_meta() is None
         connector.update_connector_output(
@@ -834,7 +829,7 @@ def test_consumer_accepts_readable_handoff(monkeypatch):
 
 
 @pytest.mark.parametrize("full", [False, True])
-def test_pd_allocation_failure_does_not_abort_forward_or_ack_missing_handoff(monkeypatch, full):
+def test_pd_allocation_failure_propagates_and_cleans_up(monkeypatch, full):
     monkeypatch.setattr(torch, "npu", SimpleNamespace(Event=MagicMock), raising=False)
     backend = MemoryBackend()
     common, _ = transfer(backend, 2, 0, False, True)
@@ -869,17 +864,22 @@ def test_pd_allocation_failure_does_not_abort_forward_or_ack_missing_handoff(mon
         if full
         else []
     )
-    worker.prepare(PoolPDMetadata(step(*saves), tails=[bad, good]))
-    worker.finish()
-    assert worker.pending_handoff_result.failed_handoffs == {"bad"}
-    assert worker.pending_handoff_result.ready_ranks == {"good": 1}
-    assert not bad_keys.intersection(backend.readable)
+    metadata = PoolPDMetadata(step(*saves), tails=[good, bad])
     if full:
-        assert common.completed_events == {1: 1, 2: 1}
+        worker.prepare(metadata)
+        with pytest.raises(RuntimeError, match="MemCache handoff soft pin failed"):
+            worker.finish()
+    else:
+        with pytest.raises(MemCacheAllocationError):
+            worker.prepare(metadata)
+    assert not bad_keys.intersection(backend.readable)
     assert not backend.leases
+    assert not worker.tails
+    assert not worker.handoff_requests
 
 
-def test_handoff_acquisition_failure_does_not_stop_other_handoffs(monkeypatch):
+@pytest.mark.parametrize("sdk_exception", [False, True])
+def test_handoff_pin_failure_propagates_and_cleans_up(monkeypatch, sdk_exception):
     monkeypatch.setattr(torch, "npu", SimpleNamespace(Event=MagicMock), raising=False)
     backend = MemoryBackend()
     common, _ = transfer(backend, 2, 0, False, True)
@@ -897,73 +897,20 @@ def test_handoff_acquisition_failure_does_not_stop_other_handoffs(monkeypatch):
     add_pin = backend.soft_pin_add
 
     def evict_before_protection(keys, ttl):
+        if sdk_exception:
+            raise RuntimeError("injected pin SDK error")
         # Both requests publish. One object is evicted before the hold.
         backend.readable.difference_update(missing_keys)
         return [-3102 if result else 0 for result in add_pin(keys, ttl)]
 
     monkeypatch.setattr(backend, "soft_pin_add", evict_before_protection)
-    worker.finish()
-    assert worker.pending_handoff_result.failed_handoffs == {"missing"}
-    assert worker.pending_handoff_result.ready_ranks == {"healthy": 1}
-    assert set(backend.soft_pins) == {p.key for p in worker._plans(healthy, tail_only=False, writing=True)}
+    error = "injected pin SDK error" if sdk_exception else "MemCache handoff soft pin failed"
+    with pytest.raises(RuntimeError, match=error):
+        worker.finish()
+    assert not backend.soft_pins
     assert not backend.leases
-    assert not backend.leases
-
-
-def test_aggregated_rank_failure_is_finished_before_handoff(monkeypatch):
-    from vllm.v1.core.sched.scheduler import Scheduler
-
-    healthy = request([1, 2, 3], request_id="healthy")
-    missing = request([1, 2, 3], request_id="missing")
-    missing.client_index = 0
-    missing.get_finished_reason = lambda: FinishReason.ERROR
-    missing.take_events = lambda: None
-    missing.trace_headers = None
-    active = {r.request_id: r for r in (healthy, missing)}
-
-    def finish_requests(request_ids, status):
-        assert status == RequestStatus.FINISHED_ERROR
-        assert request_ids == {"missing"}
-        return [active.pop(rid) for rid in request_ids]
-
-    def update_from_output(scheduler, scheduler_output, runner_output):
-        assert active == {"healthy": healthy}
-        return {0: EngineCoreOutputs(outputs=[EngineCoreOutput(request_id="healthy", new_token_ids=[1])])}
-
-    monkeypatch.setattr(Scheduler, "update_from_output", update_from_output)
-    meta = PoolPDWorkerMetadata({1: 1}).aggregate(PoolPDWorkerMetadata({1: 1}, {"missing"}))
-    assert meta.completed_events == {1: 2}
-    model_output = SimpleNamespace(kv_connector_output=SimpleNamespace(kv_connector_worker_meta=meta))
-    scheduler = PoolPDProducerScheduler.__new__(PoolPDProducerScheduler)
-    scheduler.finish_requests = finish_requests
-    scheduler.connector = SimpleNamespace(scheduler=PoolPDScheduler(MagicMock()))
-    outputs = scheduler.update_from_output(SimpleNamespace(kv_connector_metadata=PoolPDMetadata(step())), model_output)
-    assert Scheduler.update_from_output is update_from_output
-    healthy_output, failed_output = outputs[0].outputs
-    assert healthy_output.request_id == "healthy"
-    assert failed_output.request_id == "missing"
-    assert failed_output.finish_reason == FinishReason.ERROR
-    assert failed_output.kv_transfer_params is None
-
-
-@pytest.mark.parametrize("asynchronous", [True, False])
-def test_producer_scheduler_selection_is_scoped_and_idempotent(asynchronous):
-    from vllm.config import KVTransferConfig, SchedulerConfig
-
-    sched = SchedulerConfig(max_model_len=2048, is_encoder_decoder=False, async_scheduling=asynchronous)
-    base = sched.get_scheduler_cls()
-    for name, role in (("LayerwisePoolConnector", "kv_consumer"), ("AscendStoreConnector", "kv_producer")):
-        config = SimpleNamespace(
-            scheduler_config=sched, kv_transfer_config=KVTransferConfig(kv_connector=name, kv_role=role)
-        )
-        configure_producer_scheduler(config)
-        assert sched.get_scheduler_cls() is base
-    config.kv_transfer_config = KVTransferConfig(kv_connector="LayerwisePoolConnector", kv_role="kv_producer")
-    configure_producer_scheduler(config)
-    selected = sched.get_scheduler_cls()
-    assert selected is not base and issubclass(selected, base)
-    configure_producer_scheduler(config)
-    assert sched.get_scheduler_cls() is selected
+    assert not worker.tails
+    assert not worker.handoff_requests
 
 
 def test_shared_read_leases_roll_back_only_confirmed_acquisitions():
@@ -984,21 +931,6 @@ def test_shared_read_leases_roll_back_only_confirmed_acquisitions():
     backend.batch_remove_lease.assert_called_with(["acquired"])
 
 
-def test_multi_connector_routes_only_the_pool_producer_failures():
-    from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
-        MultiKVConnectorMetadata,
-        MultiKVConnectorWorkerMetadata,
-    )
-
-    from vllm_ascend.distributed.kv_transfer.pd_pool.producer_scheduler import _failed_handoffs
-
-    scheduler = PoolPDScheduler(MagicMock(), handoff_ttl_s=600)
-    pool_step = PoolPDMetadata(step(), tails=[PoolPDRequest("late", 2, "d", [[1]], [], handoff_ttl_s=600)])
-    root = SimpleNamespace(sub_connectors=[MagicMock(), SimpleNamespace(scheduler=scheduler)])
-    output = MultiKVConnectorWorkerMetadata((None, PoolPDWorkerMetadata({}, {"missing"})))
-    assert _failed_handoffs(root, MultiKVConnectorMetadata((None, pool_step)), output) == {"late", "missing"}
-
-
 def test_cleanup_exception_cannot_turn_a_completed_copy_into_request_failure():
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_io import MemcacheStoreLayoutIO
 
@@ -1008,41 +940,39 @@ def test_cleanup_exception_cannot_turn_a_completed_copy_into_request_failure():
     backend.batch_remove_lease.assert_called_once_with(["drained"])
 
 
-def test_deferred_draft_publication_updates_same_step_output_and_requires_every_rank(monkeypatch):
-    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorWorkerMetadata
+@pytest.mark.parametrize("fail_pin", [False, True])
+def test_deferred_draft_publication_propagates_pin_failure(monkeypatch, fail_pin):
     from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
 
-    from vllm_ascend.distributed.kv_transfer.pd_pool.producer_scheduler import _failed_handoffs
-
     monkeypatch.setattr(torch, "npu", SimpleNamespace(Event=MagicMock), raising=False)
-    request = PoolPDRequest("r", 3, "ok", [[1]], [], handoff_ttl_s=60)
-    metadata = PoolPDMetadata(step(), tails=[request])
-    sched = SimpleNamespace(scheduler=PoolPDScheduler(MagicMock(), handoff_ttl_s=60, local_tp=2))
-    combined: KVConnectorWorkerMetadata | None = None
-    for rank in (0, 1):
-        common, _ = transfer(MemoryBackend(), 2, rank, False, True)
-        worker = PoolPDWorker(
-            SimpleNamespace(shared_pool=common, tp_rank=rank, build_connector_worker_meta=lambda: None)
-        )
-        worker.prepare(metadata)
-        connector = object.__new__(LayerwisePoolConnector)
-        connector.worker = worker
-        connector._connector_metadata = metadata
-        runtime = object.__new__(ActiveKVConnector)
-        runtime._mrope_position_deltas = {}
-        runtime._disabled = False
-        runtime._pending_load_kwargs = None
-        runtime.kv_connector = connector
-        out = runtime.post_forward(set(), defer_finalize=True)
-        report = out.kv_connector_worker_meta
-        assert report is not None and not report.ready_ranks
+    backend = MemoryBackend()
+    common, _ = transfer(backend, 2, 0, False, True)
+    worker = PoolPDWorker(SimpleNamespace(shared_pool=common, tp_rank=0, build_connector_worker_meta=lambda: None))
+    worker.handoff_store_tp = 4
+    metadata = PoolPDMetadata(step(), tails=[PoolPDRequest("r", 3, "ok", [[1]], [], handoff_ttl_s=60)])
+    worker.prepare(metadata)
+    connector = object.__new__(LayerwisePoolConnector)
+    connector.worker = worker
+    connector._connector_metadata = metadata
+    runtime = object.__new__(ActiveKVConnector)
+    runtime._mrope_position_deltas = {}
+    runtime._disabled = False
+    runtime._pending_load_kwargs = None
+    runtime.kv_connector = connector
+    if fail_pin:
+        monkeypatch.setattr(backend, "soft_pin_add", lambda keys, ttl: [-3102] * len(keys))
+
+    runtime.post_forward(set(), defer_finalize=True)
+    assert not backend.soft_pins
+    if fail_pin:
+        with pytest.raises(RuntimeError, match="MemCache handoff soft pin failed"):
+            runtime.finalize_step()
+    else:
         runtime.finalize_step()
-        assert report.ready_ranks == {"r": 1 << rank}
-        assert connector.build_connector_worker_meta() is None
-        assert _failed_handoffs(sched, metadata, report.aggregate(report)) == {"r"}
-        combined = report if combined is None else combined.aggregate(report)
-    assert _failed_handoffs(sched, metadata, combined) == set()
-    assert _failed_handoffs(sched, metadata, None) == {"r"}
+        assert backend.soft_pins
+    assert not backend.leases
+    assert not worker.tails
+    assert not worker.handoff_requests
 
 
 @pytest.mark.parametrize(

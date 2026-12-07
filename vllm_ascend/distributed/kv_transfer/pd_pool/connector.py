@@ -18,7 +18,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer im
     shared_pool_uses_layerwise,
     validate_shared_pool,
 )
-from vllm_ascend.distributed.kv_transfer.pd_pool.metadata import PoolPDMetadata, PoolPDWorkerMetadata
+from vllm_ascend.distributed.kv_transfer.pd_pool.metadata import PoolPDMetadata
 from vllm_ascend.distributed.kv_transfer.pd_pool.scheduler import PoolPDScheduler
 from vllm_ascend.distributed.kv_transfer.pd_pool.worker import PoolPDWorker
 
@@ -134,15 +134,7 @@ class LayerwisePoolConnector(KVConnectorBase_V1, SupportsHMA):
         # Pool saves pin committed Mamba checkpoints until every worker has
         # acknowledged publication. Forward the existing event protocol so
         # those references are released even after a request is cancelled.
-        worker = self._get_worker()
-        pool_meta = worker.pool.build_connector_worker_meta()
-        result = worker.pending_handoff_result
-        worker.pending_handoff_result = None
-        if pool_meta is not None:
-            if result is None:
-                return PoolPDWorkerMetadata(pool_meta.completed_events)
-            result.completed_events = pool_meta.completed_events
-        return result
+        return self._get_worker().pool.build_connector_worker_meta()
 
     def has_pending_push_work(self):
         return bool(self.scheduler and self.scheduler.pool.has_pending_push_work())

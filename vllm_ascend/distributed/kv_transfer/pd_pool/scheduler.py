@@ -39,7 +39,6 @@ class PoolPDScheduler:
         self.handoff_schema = handoff_schema
         self.local_tp = local_tp
         self.store_tp = local_tp if store_tp is None else store_tp
-        self.producer_rank_mask = (1 << local_tp) - 1
         self.handoff_ids = {}
         self.pool = pool
         self.mtp_tokens = mtp_tokens
