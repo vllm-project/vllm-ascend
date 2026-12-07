@@ -96,6 +96,18 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         super().__init__(vllm_config, device)
         self._lmhead_tp_validate_draft_sampling()
 
+        self._enable_hisparse_draft_paged = False
+        self._resident_draft_graph_active = False
+        if (
+            vllm_config.attention_config.hisparse_config is not None
+            and vllm_config.cache_config.cache_dtype == "int8"
+            and self.speculative_config.method in ("mtp", "deepseek_mtp")
+            and self.num_speculative_steps == 5
+        ):
+            from vllm_ascend.attention.sfa_hisparse import supports_hisparse_resident_decode_graph
+
+            self._enable_hisparse_draft_paged = supports_hisparse_resident_decode_graph(vllm_config)
+
         self.attn_architecture: str | None = None
         self.attn_backend: type[AttentionBackend] | None = None
         self.draft_vllm_config = self._create_draft_vllm_config()
@@ -273,6 +285,67 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             if not self._eplb_dummy_run:
                 source_mask[:num_reqs].fill_(False)
 
+    def _hisparse_draft_caches(self):
+        layers = self.vllm_config.compilation_config.static_forward_context
+        caches = tuple(
+            cache
+            for name in self.draft_attn_layer_names
+            if (cache := getattr(layers.get(name), "hisparse_cache", None)) is not None
+        )
+        if not all(
+            cache.draft_layer
+            and cache.view is not None
+            and cache.runtime.is_group_leader
+            and len(cache.index_group_caches) == 1
+            for cache in caches
+        ):
+            return ()
+
+        return caches
+
+    def _resident_draft_caches(self, batch: InputBatch, num_speculative_tokens: int | None):
+        if (
+            not self._enable_hisparse_draft_paged
+            or not batch.num_reqs
+            or batch.has_prefill
+            or not batch.decode_graph_eligible
+            or self.enable_adaptive_verification
+            or num_speculative_tokens not in (None, self.num_speculative_steps)
+            or self.vllm_config.num_lookahead_tokens < self.num_speculative_steps
+            or batch.num_reqs != batch.num_reqs_after_padding
+            or batch.num_tokens != batch.num_tokens_after_padding
+            or not (batch.num_scheduled_tokens == self.num_speculative_steps + 1).all()
+        ):
+            return ()
+
+        caches = self._hisparse_draft_caches()
+        if not caches or not all(cache.all_context_pages_resident for cache in caches):
+            return ()
+
+        # The connector certifies only the pages used by this target step.
+        # Keep the maximum draft length inside those same pages without reading
+        # rejected-token counts back from the device.
+        ends = batch.num_computed_tokens_np + batch.num_scheduled_tokens
+        block_size = caches[0].view.block_size
+        if (ends <= 0).any() or ((-ends % block_size) < self.num_speculative_steps - 1).any():
+            return ()
+        return caches
+
+    @contextmanager
+    def _resident_draft_graph(self, caches, *, capture: bool = False):
+        # The capture flag selects kernels only while recording the alternate
+        # graph. At runtime the residency proof selects an existing graph.
+        capture_caches = caches if capture else ()
+        self._resident_draft_graph_active = bool(caches) and not capture
+        for cache in capture_caches:
+            cache._ascend_resident_draft_paged = True
+        try:
+            yield
+        finally:
+            for cache in capture_caches:
+                cache._ascend_resident_draft_paged = False
+            self._resident_draft_graph_active = False
+
     def propose(
         self,
         input_batch: InputBatch,
@@ -316,9 +389,13 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             sync_state = replace(sync_state, uniform_token_count=None)
         if attn_metadata is not None:
             attn_metadata = self._get_draft_prefill_metadata(attn_metadata)
+        draft_caches = ()
+        if not dummy_run and not is_profile:
+            draft_caches = self._resident_draft_caches(input_batch, num_speculative_tokens)
         # wrap build_attn_metadata to use Ascend attention metadata building.
         # so we can call super().propose() directly.
         with (
+            self._resident_draft_graph(draft_caches),
             build_attn_metadata_wrapper(),
             torch_gather_wrapper(),
             self._lmhead_pad_size_context(

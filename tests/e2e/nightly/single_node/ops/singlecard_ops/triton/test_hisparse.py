@@ -179,7 +179,7 @@ def test_invalidate_hot_capacity_graph(hot_capacity):
     expected[1, -1] = expected[0, 0] = expected[0, -1] = -1
 
     def forward():
-        HiSparseNPUOps.hisparse_invalidate_written_slots(group_table, states, requests, written, *dgi.shape)
+        HiSparseNPUOps(None).hisparse_invalidate_written_slots(group_table, states, requests, written, *dgi.shape)
 
     forward()
     torch.npu.synchronize()

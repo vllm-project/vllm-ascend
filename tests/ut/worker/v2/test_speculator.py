@@ -955,6 +955,7 @@ def test_propose_accepts_main_dp_sync_state_and_num_speculative_tokens(
     speculator.pcp_manager = None
     speculator.enable_adaptive_verification = adaptive
     speculator.speculative_config = SimpleNamespace(enforce_eager=enforce_eager)
+    speculator._enable_hisparse_draft_paged = False
     input_batch = object()
     attn_metadata = {"draft": object()}
     args = [object() for _ in range(9)]
@@ -992,6 +993,46 @@ def test_propose_accepts_main_dp_sync_state_and_num_speculative_tokens(
     assert (forwarded.num_reqs, forwarded.eager, forwarded.skip_drafts) == (1, False, True)
     assert forwarded.max_query_len == 6
     assert parent_propose.call_args.kwargs.get("num_speculative_tokens") == 2
+
+
+@pytest.mark.parametrize(
+    ("second_end", "resident", "eligible"),
+    [(252, True, True), (253, True, False), (256, True, False), (252, False, False)],
+    ids=["last-draft-slot-fits", "draft-crosses-page", "target-ends-at-page-boundary", "cold-context"],
+)
+def test_resident_draft_caches_require_all_draft_tokens_to_fit(second_end, resident, eligible):
+    draft_cache = SimpleNamespace(
+        draft_layer=True,
+        all_context_pages_resident=resident,
+        view=SimpleNamespace(block_size=128),
+        runtime=SimpleNamespace(is_group_leader=True),
+    )
+    draft_cache.index_group_caches = [draft_cache]
+    speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
+    speculator._enable_hisparse_draft_paged = True
+    speculator.enable_adaptive_verification = False
+    speculator.num_speculative_steps = 5
+    speculator.draft_attn_layer_names = {"draft"}
+    speculator.vllm_config = SimpleNamespace(
+        num_lookahead_tokens=5,
+        compilation_config=SimpleNamespace(
+            static_forward_context={"draft": SimpleNamespace(hisparse_cache=draft_cache)},
+        ),
+    )
+    batch = SimpleNamespace(
+        num_reqs=2,
+        num_reqs_after_padding=2,
+        num_tokens=12,
+        num_tokens_after_padding=12,
+        has_prefill=False,
+        decode_graph_eligible=True,
+        num_scheduled_tokens=np.array([6, 6], dtype=np.int32),
+        num_computed_tokens_np=np.array([118, second_end - 6], dtype=np.int32),
+    )
+
+    # With no rejections, the last draft forward can read four extra tokens.
+    # Both requests must stay within the pages certified by the target step.
+    assert speculator._resident_draft_caches(batch, num_speculative_tokens=5) == ((draft_cache,) if eligible else ())
 
 
 def test_eager_mtp_dummy_reuses_sp_padded_dp_agreement():

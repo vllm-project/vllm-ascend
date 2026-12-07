@@ -44,7 +44,7 @@ def test_hisparse_invalidate_written_slots_hot_capacity_graph(hot_capacity):
     expected[1, -1] = expected[0, 0] = expected[0, -1] = -1
 
     def forward():
-        HiSparseNPUOps.hisparse_invalidate_written_slots(group_table, states, requests, written, *dgi.shape)
+        HiSparseNPUOps(None).hisparse_invalidate_written_slots(group_table, states, requests, written, *dgi.shape)
 
     forward()
     torch.npu.synchronize()
@@ -85,7 +85,7 @@ def test_hisparse_invalidate_written_slots_batched_dynamic_graph(dtype, hot_capa
     requests, writes = requests_cpu.npu(), writes_cpu.npu()
 
     def forward():
-        HiSparseNPUOps.hisparse_invalidate_written_slots(groups, states, requests, writes, 4, hot_capacity)
+        HiSparseNPUOps(None).hisparse_invalidate_written_slots(groups, states, requests, writes, 4, hot_capacity)
 
     with _graph_replay(forward) as (graph, stream):
         with torch.npu.graph(graph, stream=stream):
@@ -124,7 +124,7 @@ def test_hisparse_invalidate_written_slots_empty_inputs(empty, empty_view):
     elif empty == "writes":
         requests, written = make_empty(requests), make_empty(written)
     state_count, region = (0 if empty == "state_count" else 1), (0 if empty == "region" else 7)
-    invalidate = HiSparseNPUOps.hisparse_invalidate_written_slots
+    invalidate = HiSparseNPUOps(None).hisparse_invalidate_written_slots
     invalidate(groups, states, requests, written, state_count, region)
     torch.testing.assert_close(table.cpu(), torch.arange(7, dtype=torch.int32)[None])
     # Empty work must not hide an invalid tensor shape.
@@ -140,7 +140,7 @@ def test_hisparse_invalidate_written_slots_write_count(count):
     states = torch.zeros(1, dtype=torch.int32, device="npu")
     requests = torch.zeros(count, dtype=torch.int32, device="npu")
     written = torch.arange(count, dtype=torch.int32, device="npu")
-    HiSparseNPUOps.hisparse_invalidate_written_slots(groups, states, requests, written, 1, count)
+    HiSparseNPUOps(None).hisparse_invalidate_written_slots(groups, states, requests, written, 1, count)
     assert torch.all(table.cpu() == -1)
 
 
@@ -163,7 +163,7 @@ def test_hisparse_invalidate_written_slots_prefill_sorted_graph(num_tokens):
     device_states, device_requests, device_written = (value.to("npu") for value in (states, requests, written))
 
     def forward():
-        HiSparseNPUOps.hisparse_invalidate_written_slots(
+        HiSparseNPUOps(None).hisparse_invalidate_written_slots(
             pointers, device_states, device_requests, device_written, num_states, hot_capacity
         )
 

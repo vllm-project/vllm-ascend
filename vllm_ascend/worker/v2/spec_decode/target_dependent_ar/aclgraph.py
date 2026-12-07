@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -56,6 +57,11 @@ def get_draft_prefill_cudagraph_mode(vllm_config: VllmConfig, cudagraph_mode: CU
     if vllm_config.parallel_config.prefill_context_parallel_size <= 1:
         return cudagraph_mode
     return CUDAGraphMode.PIECEWISE if cudagraph_mode.has_piecewise_cudagraphs() else CUDAGraphMode.NONE
+
+
+@dataclass(frozen=True)
+class _ResidentDraftDescriptor(BatchExecutionDescriptor):
+    """Select a paged draft graph without replacing the resolver graph."""
 
 
 class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraphManager):
@@ -209,10 +215,57 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
                     *(self.speculator.num_speculative_steps,),
                 )
 
-            CudaGraphManager.capture(self, create_forward_fn, progress_bar_desc=progress_bar_desc)
+            # Record an additional variant for exact small-batch shapes. The
+            # normal graph remains addressable for cold and page-crossing batches.
+            if not getattr(self.speculator, "_enable_hisparse_draft_paged", False):
+                CudaGraphManager.capture(self, create_forward_fn, progress_bar_desc=progress_bar_desc)
+                return
+
+            base_descs = self._capture_descs
+            full_descs = base_descs.get(CUDAGraphMode.FULL, [])
+            resident_caches = self.speculator._hisparse_draft_caches()
+            query_len = self.decode_query_len
+
+            def create_variant(desc, warmup):
+                forward = create_forward_fn(desc, warmup)
+                if not isinstance(desc, _ResidentDraftDescriptor):
+                    return forward
+
+                def forward_resident(cg_mode):
+                    with self.speculator._resident_draft_graph(resident_caches, capture=True):
+                        return forward(cg_mode)
+
+                return forward_resident
+
+            if resident_caches and full_descs:
+                variants = [
+                    _ResidentDraftDescriptor(**vars(desc))
+                    for desc in full_descs
+                    if desc.num_reqs is not None
+                    and desc.num_reqs <= 8
+                    and desc.num_tokens == desc.num_reqs * query_len
+                    and not desc.num_active_loras
+                ]
+                self._capture_descs = {
+                    **base_descs,
+                    CUDAGraphMode.FULL: sorted(
+                        [*full_descs, *variants], key=lambda desc: desc.num_tokens, reverse=True
+                    ),
+                }
+            try:
+                CudaGraphManager.capture(self, create_variant, progress_bar_desc=progress_bar_desc)
+            finally:
+                self._capture_descs = base_descs
 
     def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """Replay the draft ACL graph and update its attention parameters."""
+        if (
+            getattr(self.speculator, "_resident_draft_graph_active", False)
+            and desc.num_reqs == self.speculator.input_batch.num_reqs
+        ):
+            resident = _ResidentDraftDescriptor(**vars(desc))
+            if resident in self.graphs:
+                desc = resident
         num_tokens = desc.num_tokens
         logger.info_once(
             "ACL graph replay is active for the V2 draft model (%s, logged once per phase).",
