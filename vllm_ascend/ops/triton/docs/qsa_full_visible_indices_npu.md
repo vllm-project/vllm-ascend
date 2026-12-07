@@ -20,11 +20,11 @@
 
 ## Constraints
 
-All tensors share an NPU device. The caller must prove every request's total visible length is at most `K+r-1`; the wrapper does not synchronize device values to check this. Production integration supports only `K=2048,r=4`. At 2052 tokens it retains native LightningIndexerV2. CPU upper bounds come from the current runner batch, including cached prefixes and prior chunks. Missing metadata, dummy/profile, capture, graph execution, mixed batches, decode, speculation and context parallelism retain the baseline.
+All tensors share an NPU device. The caller must prove every request's total visible length is at most `K+r-1`; the wrapper does not synchronize device values to check this. The bound is derived from each actual indexer's model configuration as `K+r-1`; if layer budgets differ, the smallest bound is used for whole-step eligibility. There is no optimization-specific fixed budget. The compression ratio must match the existing GBSA consumer contract (`GBSA_COMPRESS_RATIO`, currently 4); this change does not extend consumer support. With `K=2048,r=4`, 2052 tokens retain native LightningIndexerV2. CPU upper bounds come from the current runner batch, including cached prefixes and prior chunks. Missing metadata, dummy/profile, capture, graph execution, mixed batches, decode, speculation and context parallelism retain the baseline.
 
 Only the output tensor is mutated. Raw/compressed index K, main KV, projection, normalization, RoPE, output gate and connector transactions stay on the existing path. No cross-step selection cache is introduced. Shared TopK reuse still takes precedence.
 
-The launch has a power-of-two column tile, fixed at 4096 for the production geometry. Budget, ratio and tile are constexpr; lengths and request contents are runtime values. Row count affects the grid, while scalar strides and request count may induce normal Triton alignment specializations. There is no autotuning or new warmup registry. First eligible eager prefill may compile the kernel; compilation counts and steady-state impact need hardware measurement.
+The launch has a power-of-two column tile derived from `K+r-1` (4096 for `K=2048,r=4`). Budget, ratio and tile are constexpr; lengths and request contents are runtime values. Row count affects the grid, while scalar strides and request count may induce normal Triton alignment specializations. There is no autotuning or new warmup registry. First eligible eager prefill may compile the kernel; compilation counts and steady-state impact need hardware measurement.
 
 ## Origin and Differences
 

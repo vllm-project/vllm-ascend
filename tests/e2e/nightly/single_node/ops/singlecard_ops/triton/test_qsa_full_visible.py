@@ -25,23 +25,27 @@ def _assert_bf16_close(actual, expected):
     assert error.max().item() <= 1
 
 
+@pytest.mark.parametrize("budget", [512, 1024, 2048, 4096])
 @torch.inference_mode()
-def test_all_lengths_padding_and_stable_strided_output():
-    positions = torch.cat((torch.arange(2051), torch.tensor([-1, -2, 7, 7]))).to("npu", torch.int64)
-    mapping = torch.cat((torch.zeros(2051), torch.tensor([0, -1, -1, 99]))).to("npu", torch.int32)
-    lengths = torch.tensor([2051, 0], dtype=torch.int32, device="npu")[::2]
+def test_all_lengths_padding_and_stable_strided_output(budget):
+    width = budget + 3
+    groups_count = budget // 4
+    compact_width = groups_count + 3
+    positions = torch.cat((torch.arange(width), torch.tensor([-1, -2, 7, 7]))).to("npu", torch.int64)
+    mapping = torch.cat((torch.zeros(width), torch.tensor([0, -1, -1, 99]))).to("npu", torch.int32)
+    lengths = torch.tensor([width, 0], dtype=torch.int32, device="npu")[::2]
     rows = positions.numel()
-    storage = torch.full((rows + 2, 2058), 42, dtype=torch.int32, device="npu")
-    out = storage[1:-1, 3:2054]
+    storage = torch.full((rows + 2, width + 7), 42, dtype=torch.int32, device="npu")
+    out = storage[1:-1, 3 : 3 + width]
     pointer = out.data_ptr()
-    actual = qsa_full_visible_indices_npu(positions, lengths, mapping, 4, 2048, out)
+    actual = qsa_full_visible_indices_npu(positions, lengths, mapping, 4, budget, out)
     assert actual is out and actual.data_ptr() == pointer
-    groups = torch.arange(512, dtype=torch.int32, device="npu").repeat(rows, 1)
-    packed = pack_qsa_group_indices_npu(groups, positions, lengths, mapping, 4, 2048)
-    torch.testing.assert_close(actual[:, :515], packed, atol=0, rtol=0)
-    assert torch.all(actual[:, 515:] == -1)
+    groups = torch.arange(groups_count, dtype=torch.int32, device="npu").repeat(rows, 1)
+    packed = pack_qsa_group_indices_npu(groups, positions, lengths, mapping, 4, budget)
+    torch.testing.assert_close(actual[:, :compact_width], packed, atol=0, rtol=0)
+    assert torch.all(actual[:, compact_width:] == -1)
     assert torch.all(storage[0] == 42) and torch.all(storage[-1] == 42)
-    assert torch.all(storage[1:-1, :3] == 42) and torch.all(storage[1:-1, 2054:] == 42)
+    assert torch.all(storage[1:-1, :3] == 42) and torch.all(storage[1:-1, 3 + width :] == 42)
 
 
 @pytest.mark.parametrize(

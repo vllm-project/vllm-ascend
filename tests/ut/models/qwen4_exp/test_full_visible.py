@@ -36,7 +36,11 @@ def _config():
 
 def _eligible(batch, config=None, **kwargs):
     return POLICY["qsa_full_visible_prefill_eligible"](
-        batch, config or _config(), eager=kwargs.get("eager", True), for_capture=kwargs.get("for_capture", False)
+        batch,
+        config or _config(),
+        eager=kwargs.get("eager", True),
+        for_capture=kwargs.get("for_capture", False),
+        max_visible_length=kwargs.get("max_visible_length", 2051),
     )
 
 
@@ -209,7 +213,7 @@ def test_model_state_passes_current_step_eligibility(monkeypatch, mode, capture,
     exec(compile(ast.fix_missing_locations(module), str(source), "exec"), namespace)
     state = namespace["AscendQwen4ExpModelState"]()
     state.vllm_config = _config()
-    state.qsa_prepared_input_adapter = Mock()
+    state.qsa_prepared_input_adapter = Mock(full_visible_limit=2051)
     if keyword_args:
         result = state.prepare_attn(input_batch=_batch(), cudagraph_mode=mode, for_capture=capture)
     else:
@@ -239,3 +243,20 @@ def test_unknown_query_layout_keeps_native_selector(pcp_active, query_rows):
     torch.testing.assert_close(selected_query, query)
     assert selected_metadata is metadata and selected_out is out
     layer._update_and_compress.assert_called_once()
+
+
+@pytest.mark.parametrize("budget,ratio", [(512, 4), (1024, 4), (2048, 4), (4096, 4), (1024, 2), (2048, 8), (12, 3)])
+def test_configured_budget_and_ratio_determine_boundary(budget, ratio):
+    limit = POLICY["qsa_full_visible_limit"](budget, ratio)
+    assert limit == budget + ratio - 1
+    assert (limit // ratio) == budget // ratio
+    assert ((limit + 1) // ratio) > budget // ratio
+    assert _eligible(_batch(limit), max_visible_length=limit)
+    assert not _eligible(_batch(limit + 1), max_visible_length=limit)
+
+
+@pytest.mark.parametrize("budget,ratio", [(0, 4), (-4, 4), (2048, 0), (2048, -4), (2047, 4)])
+def test_invalid_geometry_disables_optimization(budget, ratio):
+    limit = POLICY["qsa_full_visible_limit"](budget, ratio)
+    assert limit == 0
+    assert not _eligible(_batch(3), max_visible_length=limit)

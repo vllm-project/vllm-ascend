@@ -6,12 +6,17 @@ from typing import Any
 import numpy as np
 import torch
 
-QSA_FULL_VISIBLE_TOKEN_TOPK = 2048
-QSA_FULL_VISIBLE_COMPRESS_RATIO = 4
-QSA_FULL_VISIBLE_LIMIT = QSA_FULL_VISIBLE_TOKEN_TOPK + QSA_FULL_VISIBLE_COMPRESS_RATIO - 1
+
+def qsa_full_visible_limit(token_topk: int, compress_ratio: int) -> int:
+    """Derive the full-selection bound from the indexer's model configuration."""
+    if token_topk <= 0 or compress_ratio <= 0 or token_topk % compress_ratio:
+        return 0
+    return token_topk + compress_ratio - 1
 
 
-def qsa_full_visible_prefill_eligible(batch: Any, config: Any, *, eager: bool, for_capture: bool) -> bool:
+def qsa_full_visible_prefill_eligible(
+    batch: Any, config: Any, *, eager: bool, for_capture: bool, max_visible_length: int
+) -> bool:
     """Use the runner's current CPU upper bound, never its historical lengths.
 
     MRV2 constructs seq_lens_cpu_upper_bound from num_computed_tokens plus
@@ -19,7 +24,7 @@ def qsa_full_visible_prefill_eligible(batch: Any, config: Any, *, eager: bool, f
     optimism can only overestimate it. Missing/unknown layouts fail closed.
     This function is called once per step, outside every QSA layer forward.
     """
-    if batch is None or config is None or not eager or for_capture:
+    if batch is None or config is None or not eager or for_capture or max_visible_length <= 0:
         return False
     if getattr(batch, "is_dummy", True) or getattr(batch, "is_cpp_profile", False):
         return False
@@ -52,6 +57,6 @@ def qsa_full_visible_prefill_eligible(batch: Any, config: Any, *, eager: bool, f
         return False
     bounds = lengths[:n].tolist()
     return all(
-        0 < end - start <= bound <= QSA_FULL_VISIBLE_LIMIT
+        0 < end - start <= bound <= max_visible_length
         for start, end, bound in zip(starts[:n], starts[1 : n + 1], bounds)
     )

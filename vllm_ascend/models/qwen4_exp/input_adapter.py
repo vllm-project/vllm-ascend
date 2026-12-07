@@ -18,7 +18,7 @@ import torch
 
 from vllm_ascend.ops.gbsa import generic_block_sparse_attention_metadata
 
-from .full_visible import QSA_FULL_VISIBLE_COMPRESS_RATIO, QSA_FULL_VISIBLE_TOKEN_TOPK
+from .full_visible import qsa_full_visible_limit
 from .gbsa import GBSA_COMPRESS_RATIO, GBSA_PAGE_SIZE
 
 
@@ -144,6 +144,12 @@ class Qwen4ExpPreparedInputAdapter:
 
     def __init__(self, layers: Iterable[torch.nn.Module]) -> None:
         self._layers = tuple(layers)
+        # These indexer attributes already come from indexer_budget and
+        # indexer_compress_ratio. Use the smallest bound if layer budgets differ.
+        self.full_visible_limit = min(
+            (qsa_full_visible_limit(layer.indexer.token_topk, layer.indexer.compress_ratio) for layer in self._layers),
+            default=0,
+        )
         self._rope_buffers: dict[tuple[int, tuple[int, ...], torch.dtype, torch.device], torch.Tensor] = {}
         self._graph_query_offsets: dict[tuple[torch.device, int, int], torch.Tensor] = {}
         self._metadata_buffers: dict[tuple[object, ...], torch.Tensor] = {}
@@ -232,13 +238,19 @@ class Qwen4ExpPreparedInputAdapter:
                 full_visible_prefill
                 and not full_graph
                 and not layer.layer_name.startswith("mtp.")
-                and layer.indexer.token_topk == QSA_FULL_VISIBLE_TOKEN_TOPK
-                and layer.indexer.compress_ratio == QSA_FULL_VISIBLE_COMPRESS_RATIO
+                # Match the existing consumer contract rather than imposing a
+                # second, optimization-specific compression-ratio constant.
+                and layer.indexer.compress_ratio == GBSA_COMPRESS_RATIO
                 and isinstance(caches, tuple)
                 and len(caches) == 2
-                and all(cache.dtype == torch.bfloat16 and cache.numel() > 0 for cache in caches)
+                and all(
+                    isinstance(cache, torch.Tensor) and cache.dtype == torch.bfloat16 and cache.numel() > 0
+                    for cache in caches
+                )
                 and getattr(raw, "pcp_context", None) is None
                 and main.num_actual_tokens == raw.num_actual_tokens == compressed.num_actual_tokens
+                and isinstance(getattr(compressed, "logical_positions", None), torch.Tensor)
+                and isinstance(getattr(compressed, "token_to_req", None), torch.Tensor)
                 and compressed.logical_positions.ndim == compressed.token_to_req.ndim == 1
                 and compressed.logical_positions.stride(0) == compressed.token_to_req.stride(0) == 1
                 and compressed.logical_positions.numel() >= compressed.num_actual_tokens

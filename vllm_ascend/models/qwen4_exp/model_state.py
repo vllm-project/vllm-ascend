@@ -131,6 +131,7 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
             getattr(self, "vllm_config", None),
             eager=cudagraph_mode == CUDAGraphMode.NONE,
             for_capture=for_capture,
+            max_visible_length=self.qsa_prepared_input_adapter.full_visible_limit,
         )
         self.qsa_prepared_input_adapter.prepare_attention_metadata(
             metadata, full_graph=full_graph, full_visible_prefill=full_visible_prefill
