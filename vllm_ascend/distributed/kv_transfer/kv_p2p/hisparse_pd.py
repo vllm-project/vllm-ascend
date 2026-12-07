@@ -62,6 +62,10 @@ def _contiguous_page_ranges(
     return local[low], remote[low], (stops - starts).astype(np.uint64)
 
 
+def _strided_indexer_page_ids(block_ids: list[int], pages: int, stride: int) -> list[int]:
+    return [(block_id // pages) * stride + block_id % pages for block_id in block_ids]
+
+
 class _HiSparsePullThread(MooncakePullRecvingThread):
     @override
     def _append_spec_transfer_addresses(
@@ -88,6 +92,17 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
             if self.kv_cache_config.kv_cache_groups[self.group_indices[pair[0]]].host_resident
         }
         ordinary = {pair: entries for pair, entries in transfer_entries_by_layer.items() if pair not in host_layers}
+        if ordinary and isinstance(self.kv_cache_specs[spec_index], AscendSFAIndexerCacheSpec):
+            context = self.vllm_config.compilation_config.static_forward_context
+            for pair, entries in ordinary.items():
+                layer = context.get(self.layer_names[pair[0]])
+                pages = getattr(layer, "hisparse_pages_per_block", 1)
+                stride = getattr(layer, "hisparse_block_stride", 1)
+                if pages > 1 and stride != pages:
+                    ordinary[pair] = [
+                        (request_id, _strided_indexer_page_ids(local_ids, pages, stride), remote_ids)
+                        for request_id, local_ids, remote_ids in entries
+                    ]
         if ordinary:
             super()._append_spec_transfer_addresses(
                 spec_index,
@@ -314,6 +329,7 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
             for name in group.layer_names
         }
         caches = {name: cache for name, cache in kv_caches.items() if name not in excluded_layers}
+        self._indexer_pages: dict[str, int] = {}
         if self.kv_transfer_config.is_kv_consumer:
             self._prepare_destination_caches(caches, transfer_group_ids)
 
@@ -326,6 +342,10 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
                 continue
             logical_blocks = config.num_blocks_of(tensor)
             for name in layers:
+                if name in self._indexer_pages:
+                    # The bound indexer views include holes between manager blocks.
+                    # _prepare_destination_caches already validated their extent.
+                    continue
                 for cache in as_kv_cache_tensors(caches.get(name)):
                     if cache.shape[0] % logical_blocks:
                         raise ValueError(
@@ -362,7 +382,16 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
             if group.role == "hisparse_indexer":
                 for name in group.layer_names:
                     stride = getattr(context[name], "hisparse_block_stride", 1)
-                    if stride > 1:
+                    pages = getattr(context[name], "hisparse_pages_per_block", 1)
+                    if pages > 1:
+                        if not isinstance(self, _HiSparsePDWorker):
+                            raise ValueError("Multi-page HiSparse indexer transfer requires Mooncake Pull")
+                        parts = as_kv_cache_tensors(caches[name])
+                        physical_pages = (config.num_blocks - 1) * stride + pages
+                        if stride < pages or any(cache.shape[0] != physical_pages for cache in parts):
+                            raise ValueError(f"Invalid HiSparse multi-page indexer layout for {name}")
+                        self._indexer_pages[name] = pages
+                    elif stride > 1:
                         caches[name] = [cache[::stride] for cache in as_kv_cache_tensors(caches[name])]
 
     def _set_host_handshake_layout(self) -> None:
@@ -377,6 +406,9 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
             if group_id in host_groups:
                 parts = as_kv_cache_tensors(self.kv_caches[name])
                 scales[index] = [cache.shape[0] // host_blocks for cache in parts[: len(scales[index])]]
+            elif name in self._indexer_pages:
+                # Advertise scheduler subpages, excluding the holes in the alias.
+                scales[index] = [self._indexer_pages[name]] * len(scales[index])
         host_layers = tuple(sorted(name for i in host_groups for name in config.kv_cache_groups[i].layer_names))
         self.xfer_handshake_metadata = replace(
             metadata,

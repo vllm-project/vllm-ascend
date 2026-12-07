@@ -287,15 +287,16 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
             attention_layer_names.append(layer_name)
             continue
 
-    # Recurrent layers with a dedicated planner preserve their native pages until placement.
-    if mamba_specs and not any(
-        getattr(attn_layers[name], "defer_hybrid_cache_alignment", False) is True for name in mamba_specs
+    # Kimi keeps native recurrent, indexer and draft pages. HiSparse still
+    # resolves its Source, Indexer, Resident and Hot specs below.
+    paired_sfa_layout = mamba_specs and any(
+        isinstance(spec, AscendSFAIndexerCacheSpec) for spec in kv_cache_spec.values()
+    )
+    if (
+        mamba_specs
+        and not paired_sfa_layout
+        and not any(getattr(attn_layers[name], "defer_hybrid_cache_alignment", False) is True for name in mamba_specs)
     ):
-        if any(isinstance(spec, AscendSFAIndexerCacheSpec) for spec in kv_cache_spec.values()):
-            # K3.1 recurrent padding is settled by NPUPlatform before the
-            # layers construct their specs. Keep indexer/draft pages native.
-            kv_cache_spec.update(mamba_specs)
-            return kv_cache_spec, configs
         # QSA/CSA hybrid models (descriptor-native cache owners) need
         # the descriptor-native cache alignment: every align_kv_cache_with_mamba
         # attention layer (including the QSA main owners) pads its page up

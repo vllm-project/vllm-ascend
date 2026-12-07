@@ -21,6 +21,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import (
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import transport
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import (
     MooncakePullConnectorWorker,
+    MooncakePullRecvingThread,
     _MemFabricPullWorker,
 )
 from vllm_ascend.distributed.kv_transfer.utils.utils import concat_uint64_chunks
@@ -155,6 +156,48 @@ def test_hisparse_pd_worker_slices_indexer_and_keeps_host_address():
     assert torch.equal(register.call_args.args[0]["indexer"][0], indexer[::2])
     assert register.call_args.args[0]["source"].data_ptr() == source.data_ptr()
     assert worker._host_pool_regions == {source_backing.data_ptr(): source_backing.nbytes}
+
+
+def test_hisparse_pull_registers_every_subpage_without_transferring_slab_padding(monkeypatch):
+    pages, stride = 3, 7
+    indexer = torch.zeros((stride + pages, 128, 1, 8), dtype=torch.float16)
+    spec = make_sfa_indexer_spec(block_size=128 * pages, replication_size=1)
+    config = KVCacheConfig(
+        num_blocks=2,
+        hisparse_host_num_blocks=5,
+        kv_cache_tensors=[KVCacheTensor(indexer.nbytes, ["indexer"], indexer.nbytes, spec.page_size_bytes)],
+        kv_cache_groups=[KVCacheGroupSpec(["indexer"], spec, role="hisparse_indexer")],
+    )
+    worker = make_pd_worker(config, 128)
+    layer = worker.vllm_config.compilation_config.static_forward_context["indexer"]
+    layer.hisparse_block_stride = stride
+    layer.hisparse_pages_per_block = pages
+    monkeypatch.setattr(transport, "global_memfabric_te", MagicMock())
+    receiver = MagicMock()
+
+    def build_thread(thread_cls, ready_event):
+        assert thread_cls is _HiSparsePullThread
+        receiver.start.side_effect = ready_event.set
+        return receiver
+
+    monkeypatch.setattr(worker, "_build_recving_thread", build_thread)
+    worker.register_kv_caches({"indexer": indexer})
+    metadata = worker.xfer_handshake_metadata
+    assert metadata.block_size_scales == [[pages]]
+    assert metadata.block_lens == [[indexer[0].nbytes]]
+    assert metadata.block_strides == [[indexer[0].nbytes]]
+
+    thread = _HiSparsePullThread.__new__(_HiSparsePullThread)
+    thread.pcp_size = thread.dcp_size = 1
+    thread.kv_cache_config = config
+    thread.group_indices = [0]
+    thread.kv_cache_specs = [spec]
+    thread.layer_names = ["indexer"]
+    thread.vllm_config = worker.vllm_config
+    entries = {(0, 0): [("request", [3, 4, 5], [10, 11, 12])]}
+    with patch.object(MooncakePullRecvingThread, "_append_spec_transfer_addresses") as append:
+        thread._append_spec_transfer_addresses(0, 0, 0, 16, 1, 1, entries, NS(), [], [], [])
+    assert append.call_args.args[5] == {(0, 0): [("request", [7, 8, 9], [10, 11, 12])]}
 
 
 def pull_layout():
@@ -313,6 +356,7 @@ def test_dcp_pull_rejects_subpage_host_mapping():
     with pytest.raises(ValueError, match="one kernel block per Host Source page"):
         thread._append_spec_transfer_addresses(0, 0, 0, 1, 2, 2, {(0, 0): [("r", [1], [1])]}, remote, [], [], [])
 
+
 def test_dcp_pull_builds_host_address_plan_for_each_prefill_rank():
     thread, remote = pull_layout()
     thread.dcp_size = 1
@@ -342,7 +386,6 @@ def test_dcp_pull_builds_host_address_plan_for_each_prefill_rank():
         [4, 2, 4, 2],
     )
     assert _flatten_chunks(local_r1, peer_r1, sizes_r1) == ([166, 170], [3080, 4040], [4, 2])
-
 
 
 def test_pull_uses_selected_prefill_pcp_rank():

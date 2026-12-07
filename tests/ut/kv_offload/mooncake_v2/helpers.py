@@ -37,8 +37,12 @@ def make_kv_cache_tensor(
     *, size: int, layers: list[str], layer_stride: int, block_stride: int, offset: int = 0, host_resident: bool = False
 ) -> KVCacheTensor:
     return KVCacheTensor(
-        size=size, layers=layers, layer_stride=layer_stride, block_stride=block_stride,
-        offset=offset, host_resident=host_resident,
+        size=size,
+        layers=layers,
+        layer_stride=layer_stride,
+        block_stride=block_stride,
+        offset=offset,
+        host_resident=host_resident,
     )
 
 

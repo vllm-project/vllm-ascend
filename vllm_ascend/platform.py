@@ -696,6 +696,24 @@ class NPUPlatform(Platform):
             HybridAttentionMambaModelConfig.verify_and_update_config(vllm_config)
             return
 
+        if (
+            vllm_config.model_config.use_mla
+            and vllm_config.model_config.hf_config.model_type == "kimi_k31"
+            and getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None
+        ):
+            from vllm_ascend.models.kimi_k3.hisparse_kimi_cache import KIMI_HISPARSE_BLOCK_SIZE
+
+            cache_config = vllm_config.cache_config
+            cache_config.block_size = KIMI_HISPARSE_BLOCK_SIZE
+            cache_config.mamba_page_size_padded = None
+            if cache_config.mamba_block_size is None:
+                cache_config.mamba_block_size = (
+                    vllm_config.model_config.max_model_len
+                    if cache_config.mamba_cache_mode == "none"
+                    else KIMI_HISPARSE_BLOCK_SIZE
+                )
+            return
+
         super()._align_hybrid_block_size(vllm_config, backend_cls)
 
         if vllm_config.model_config.use_mla and vllm_config.model_config.hf_config.model_type == "kimi_k31":

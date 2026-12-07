@@ -246,6 +246,7 @@ def test_dcp_pull_transfers_tail_page_for_host_import(host_resident: bool) -> No
         (0, 1): {0: {(0, 0): [("r", [11], [20])]}},
     }
 
+
 def test_p_dcp_d_hisparse_bucketing_with_prefix_and_replicated_indexer() -> None:
     main_spec = make_full_spec(block_size=16)
     indexer_spec = make_sfa_indexer_spec(block_size=16, replication_size=1)
@@ -299,7 +300,6 @@ def test_p_dcp_d_hisparse_bucketing_with_prefix_and_replicated_indexer() -> None
         },
     }
     assert request_ids == {(0, 0): {"r"}, (0, 1): {"r"}}
-
 
 
 def test_pcp2_tp4_full_dcp_block_order_matches_vllm_rank_order() -> None:

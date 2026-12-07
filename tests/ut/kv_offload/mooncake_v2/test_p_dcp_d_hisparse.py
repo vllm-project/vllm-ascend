@@ -92,9 +92,7 @@ class _TestDCPToHiSparsePullEngine(CopyingTransferEngine):
         self._failed_session = self.producer_sessions[failed_rank] if failed_rank is not None else None
 
         d_config = make_kv_cache_config(DEVICE_BLOCKS, d_groups, destinations, host_num_blocks=HOST_BLOCKS)
-        model_config = NS(
-            is_deepseek_mla=True, hf_text_config=NS(kv_lora_rank=NOPE_WIDTH, qk_rope_head_dim=ROPE_WIDTH)
-        )
+        model_config = NS(is_deepseek_mla=True, hf_text_config=NS(kv_lora_rank=NOPE_WIDTH, qk_rope_head_dim=ROPE_WIDTH))
         self._consumer = make_pd_worker(d_config, main_spec.block_size, model_config=model_config, pull_mode=pull_mode)
         monkeypatch.setattr("torch.npu.set_device", lambda _device: None)
         monkeypatch.setattr("torch.npu.current_device", lambda: 0)
@@ -208,9 +206,7 @@ class PullCase:
         main_planes: list[tuple[int, torch.dtype]],
         indexer_planes: list[tuple[int, torch.dtype]],
     ) -> _LayerCaches:
-        payloads = {
-            f"layer.{i}.main": self._allocate_planes(pages, main_planes) for i in range(self.main_layers)
-        }
+        payloads = {f"layer.{i}.main": self._allocate_planes(pages, main_planes) for i in range(self.main_layers)}
         payloads[INDEXER] = self._allocate_planes(pages, indexer_planes)
         for layer_idx, parts in enumerate(payloads.values()):
             for comp_idx, tensor in enumerate(parts):
@@ -227,15 +223,13 @@ class PullCase:
     ) -> list[_LayerCaches]:
         layers = [name for name in payloads if name != INDEXER]
         pages = payloads[INDEXER][0].shape[0]
-        indexer_ids = [
-            block * self.dcp_size + page for block in P_INDEXER_BLOCKS for page in range(self.dcp_size)
-        ][:pages]
+        indexer_ids = [block * self.dcp_size + page for block in P_INDEXER_BLOCKS for page in range(self.dcp_size)][
+            :pages
+        ]
         packed_indexer = self.indexer_layout == "packed-to-packed"
         sources = []
         for rank in range(self.dcp_size):
-            indexer = self._allocate_planes(
-                DEVICE_BLOCKS * self.dcp_size, indexer_planes, packed=packed_indexer
-            )
+            indexer = self._allocate_planes(DEVICE_BLOCKS * self.dcp_size, indexer_planes, packed=packed_indexer)
             for dst, src in zip(indexer, payloads[INDEXER], strict=True):
                 dst.view(torch.uint8)[indexer_ids] = src.view(torch.uint8)
             caches = {INDEXER: indexer}

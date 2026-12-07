@@ -644,6 +644,37 @@ def test_expanded_indexer_alias_preserves_shared_slab_offsets(indexer_spec, bloc
     assert original[-1, 0, 1, 2] == -73
 
 
+def test_int8_indexer_binding_covers_subpages_in_a_shared_slab(indexer_spec):
+    kernel_tokens, pages, stride_pages = 128, 3, 8
+    spec = replace(
+        indexer_spec,
+        block_size=kernel_tokens * pages,
+        head_size=128,
+        dtype=torch.int8,
+        scale_dim=1,
+        scale_dtype=torch.float16,
+        cache_sparse_li_c8=True,
+    )
+    page_bytes = kernel_tokens * spec.state_content_size_bytes
+    stride_bytes, offset = stride_pages * page_bytes, 256
+    raw = torch.zeros(offset + 2 * stride_bytes, dtype=torch.int8)
+    cache = raw.as_strided((2, 1, spec.block_size, 130), (stride_bytes, spec.page_size_bytes, 130, 1), offset)
+    layer = NS()
+    caches = {"indexer": cache}
+    _bind_indexer_views(caches, {"indexer": spec}, {"indexer": layer})
+
+    key, scale = caches["indexer"]
+    assert layer.hisparse_pages_per_block == pages
+    assert layer.hisparse_block_stride == stride_pages
+    assert key.shape[0] == scale.shape[0] == stride_pages + pages
+    key[stride_pages + 2, 0, 0, 0] = 7
+    scale[stride_pages + 2, 0, 0, 0] = 1.5
+    start = offset + (stride_pages + 2) * page_bytes
+    assert raw[start].item() == 7
+    assert raw[start + kernel_tokens * 128 : start + kernel_tokens * 128 + 2].view(torch.float16).item() == 1.5
+    assert not raw[offset + pages * page_bytes : offset + stride_bytes].any()
+
+
 @pytest.mark.parametrize("c8", [False, True])
 def test_indexer_page_alignment_preserves_input_specs(indexer_spec, c8):
     source = MLAAttentionSpec(block_size=4, num_kv_heads=1, head_size=4, dtype=torch.float32)

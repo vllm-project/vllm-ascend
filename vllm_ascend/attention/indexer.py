@@ -1990,6 +1990,13 @@ class AscendHiSparseIndexerMetadataBuilder(AscendSFAIndexerMetadataBuilder):
         context = vllm_config.compilation_config.static_forward_context
         self._cache_layers = [context[name] for name in layer_names]
         self._physical_metadata_buffers: dict[object, tuple[torch.Tensor, torch.Tensor]] = {}
+        self._sub_page_offsets: dict[tuple[int, torch.dtype], torch.Tensor] = {}
+        # When AttentionGroup sets kernel_block_size < manager block_size, it
+        # constructs this builder with kv_cache_spec.block_size == kernel_block_size
+        # and pre-expands block_table_tensor via _with_kernel_block_table before
+        # every _build() call (entry = manager_block * pages_per_block + sub_page).
+        # Track that so _build() remaps in-place instead of expanding a second time.
+        self._block_table_pre_expanded = kv_cache_spec.block_size == self.kernel_block_size
         max_capture = vllm_config.compilation_config.max_cudagraph_capture_size or 0
         self._table_capacity = (
             max(get_cp_max_num_reqs(vllm_config), max_capture + 1),
@@ -1999,26 +2006,78 @@ class AscendHiSparseIndexerMetadataBuilder(AscendSFAIndexerMetadataBuilder):
     def _build(self, common_attn_metadata, buffer_key, use_cached_rope, copy_rope, **kwargs):
         metadata = super()._build(common_attn_metadata, buffer_key, use_cached_rope, copy_rope, **kwargs)
         strides = {getattr(layer, "hisparse_block_stride", 1) for layer in self._cache_layers}
-        if len(strides) != 1:
-            raise RuntimeError("HiSparse indexers sharing metadata must have the same physical block stride")
+        pages_per_blocks = {getattr(layer, "hisparse_pages_per_block", 1) for layer in self._cache_layers}
+        if len(strides) != 1 or len(pages_per_blocks) != 1:
+            raise RuntimeError("HiSparse indexers sharing metadata must have the same physical block geometry")
         stride = strides.pop()
-        if stride == 1:
+        pages_per_block = pages_per_blocks.pop()
+        if stride == 1 and pages_per_block == 1:
             return metadata
+        rows, columns = metadata.block_table.shape
+        pre_expanded = pages_per_block > 1 and getattr(self, "_block_table_pre_expanded", False)
+        target_cols = columns if (pages_per_block == 1 or pre_expanded) else columns * pages_per_block
         if buffer_key not in self._physical_metadata_buffers:
             self._physical_metadata_buffers[buffer_key] = (
-                torch.empty(self._table_capacity, dtype=metadata.block_table.dtype, device=self.device),
+                torch.empty(
+                    (max(self._table_capacity[0], rows), max(self._table_capacity[1], target_cols)),
+                    dtype=metadata.block_table.dtype,
+                    device=self.device,
+                ),
                 torch.empty(self._slot_capacity, dtype=metadata.slot_mapping.dtype, device=self.device),
             )
         table_buffer, slot_buffer = self._physical_metadata_buffers[buffer_key]
-        rows, columns = metadata.block_table.shape
-        table = table_buffer[:rows, :columns]
+        if rows > table_buffer.shape[0] or target_cols > table_buffer.shape[1]:
+            # Keep pre-allocated capacity sufficient for rounded manager-block tails.
+            table_buffer = torch.empty(
+                (max(table_buffer.shape[0], rows), max(table_buffer.shape[1], target_cols)),
+                dtype=metadata.block_table.dtype,
+                device=self.device,
+            )
+            self._physical_metadata_buffers[buffer_key] = (table_buffer, slot_buffer)
         slots = slot_buffer[: metadata.slot_mapping.numel()]
-        torch.mul(metadata.block_table, stride, out=table)
         logical = metadata.slot_mapping
         nonnegative = logical.clamp_min(0)
-        physical = (nonnegative // self.kernel_block_size) * (self.kernel_block_size * stride)
-        physical += nonnegative % self.kernel_block_size
+        if pages_per_block == 1:
+            table = table_buffer[:rows, :columns]
+            torch.mul(metadata.block_table, stride, out=table)
+            physical = (nonnegative // self.kernel_block_size) * (self.kernel_block_size * stride)
+            physical += nonnegative % self.kernel_block_size
+        else:
+            table = table_buffer[:rows, :target_cols]
+            if pre_expanded:
+                # AttentionGroup._with_kernel_block_table already produced dense
+                # kernel-page IDs (manager_block * pages_per_block + sub_page).
+                # Remap to strided physical pages (manager_block * stride + sub_page).
+                if stride == pages_per_block:
+                    table.copy_(metadata.block_table)
+                else:
+                    manager_blocks = metadata.block_table // pages_per_block
+                    torch.add(
+                        metadata.block_table,
+                        manager_blocks * (stride - pages_per_block),
+                        out=table,
+                    )
+            else:
+                offset_key = (pages_per_block, metadata.block_table.dtype)
+                sub_offsets = self._sub_page_offsets.get(offset_key)
+                if sub_offsets is None:
+                    sub_offsets = torch.arange(pages_per_block, dtype=metadata.block_table.dtype, device=self.device)
+                    self._sub_page_offsets[offset_key] = sub_offsets
+                torch.add(
+                    metadata.block_table.unsqueeze(-1) * stride,
+                    sub_offsets,
+                    out=table.view(rows, columns, pages_per_block),
+                )
+            manager_block_size = self.kernel_block_size * pages_per_block
+            manager_block = nonnegative // manager_block_size
+            token_in_manager = nonnegative % manager_block_size
+            sub_page = token_in_manager // self.kernel_block_size
+            token_in_page = token_in_manager % self.kernel_block_size
+            physical = (manager_block * stride + sub_page) * self.kernel_block_size + token_in_page
         slots.copy_(torch.where(logical >= 0, physical, -1))
+        scatter_indices = getattr(metadata, "cache_scatter_indices", None)
+        if scatter_indices is not None and scatter_indices.shape[0] == slots.numel():
+            torch.stack((slots // self.kernel_block_size, slots % self.kernel_block_size), dim=-1, out=scatter_indices)
         metadata.block_table = table
         metadata.slot_mapping = slots
         return metadata

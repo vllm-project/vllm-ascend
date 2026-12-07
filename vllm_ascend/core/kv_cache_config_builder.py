@@ -129,10 +129,20 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         mixed-page-size shared slots, then the Kimi-K3 DSpark mixed grouping,
         then vLLM's generic grouping.
         """
-        if vllm_version_is("0.34.0"):
+        legacy_planner = vllm_version_is("0.34.0")
+        if (
+            getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None
+            and vllm_config.model_config.hf_config.model_type == "kimi_k31"
+        ):
+            from vllm_ascend.models.kimi_k3.hisparse_kimi_cache import get_kimi_k31_hisparse_kv_cache_groups
+
+            groups = get_kimi_k31_hisparse_kv_cache_groups(vllm_config, kv_cache_spec)
+            groups = _apply_hisparse_ascendstore_admission(vllm_config, groups)
+        elif legacy_planner:
             groups = self._get_release_groups(vllm_config, kv_cache_spec)
         else:
             groups = self._get_native_groups(vllm_config, kv_cache_spec)
+        if not legacy_planner:
             speculative = getattr(vllm_config, "speculative_config", None)
             if speculative is not None and speculative.method == "dspark":
                 groups = _annotate_dspark_groups(groups, kv_cache_spec)
@@ -242,7 +252,8 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             if is_deepseek_v41_cache(kv_cache_groups):
                 config = place_deepseek_v41_cache(vllm_config, kv_cache_groups, num_blocks)
             elif vllm_config.model_config.hf_config.model_type == "kimi_k31":
-                config = paired_sfa_cache_config(vllm_config, legacy_groups, num_blocks)
+                if vllm_config.attention_config.hisparse_config is None:
+                    config = paired_sfa_cache_config(vllm_config, legacy_groups, num_blocks)
             elif _get_glm5_next_cache_layout(legacy_groups) is not None:
                 config = get_glm5_next_kv_cache_config(vllm_config, legacy_groups, num_blocks)
             elif is_step5_groups(legacy_groups):
@@ -301,6 +312,8 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         native_groups = kv_cache_groups
         kv_cache_groups = [legacy_group_view(group) for group in kv_cache_groups]
         if vllm_config.model_config.hf_config.model_type == "kimi_k31":
+            if getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None:
+                return None
             return paired_sfa_pool_bytes(kv_cache_groups)
         pools = _get_replicated_draft_pools(kv_cache_groups) if vllm_version_is("0.34.0") else None
         if pools is not None:
