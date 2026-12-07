@@ -1,6 +1,6 @@
 # Slash Commands
 
-vLLM Ascend supports slash commands in pull request comments to trigger CI workflows. See the [Permission](#permission) section for who can trigger each command.
+vLLM Ascend supports slash commands in pull request and issue comments to trigger CI workflows. See the [Permission](#permission) section for who can trigger each command.
 
 ## Available Commands
 
@@ -40,7 +40,7 @@ Tests are run against both the community vLLM version and the latest release.
 
 ### /nightly
 
-Trigger specific nightly test cases on A2 and A3. Supports only PR comments. Test case names correspond to the `test_config.name` entries defined in `schedule_nightly_test_a2.yaml` and `schedule_nightly_test_a3.yaml`.
+Trigger specific nightly test cases on A2 and A3. Supports only PR comments. Test case names correspond to the `test_config.name` entries defined in `.github/workflows/configs/nightly_config.yaml`.
 
 **Usage:**
 
@@ -170,9 +170,64 @@ continues to use the requested node mapping.
 /nightly test_custom_op --branch releases/v0.24.0 --vllm-ref 84030bbe3d74d99bad477a3d2e37a973ccd8865c
 ```
 
-This triggers `workflow_dispatch` on both `schedule_nightly_test_a2.yaml` and `schedule_nightly_test_a3.yaml`.
+This triggers `workflow_dispatch` on the `schedule_nightly_test_*.yaml` workflows that carry the selected test cases.
 
 > **Note**: These `schedule_*` workflows do not declare a GitHub Actions `schedule:` (cron) trigger; they are dispatched externally via `workflow_dispatch`. See [CI workflow triggers and the schedule_ prefix](../developer_guide/contribution/testing.md#ci-workflow-triggers-and-the-schedule_-prefix).
+
+### /presmoke
+
+Build a "pre-merge" smoke image of this PR by dispatching the nightly image-build workflow (`schedule_nightly_image_build_with_base.yaml`). Both image layers are built from the PR head ref, so the code and Dockerfiles under review are the ones actually built — image-build breakage is caught before merging.
+
+**Usage:**
+
+| Syntax | Description |
+|---|---|
+| `/presmoke <chip>...` | Build the selected chips: `a2`, `a3`, `310p`, `a5` |
+| `/presmoke all` | Build every chip |
+| `/presmoke ... --branch <name>` | Choose the branch whose standard tag is built (default `main`) |
+| `/presmoke ... --publish` | Also publish into the standard nightly image repositories (maintain/admin only) |
+
+**Examples:**
+
+```text
+# Build the PR image for two chips
+/presmoke a2 a3
+
+# Build every chip
+/presmoke all
+
+# Publish into the standard nightly image repositories (maintain/admin only)
+/presmoke all --publish
+```
+
+Chip names are the only accepted positional arguments — any other positional value is rejected with a bot reply, and a bare `/presmoke` dispatches nothing. The build is full-scale (ubuntu and openEuler on amd64 and arm64). Pass `--branch <name>` to choose the branch whose standard tag is used (default `main`), so the tag names match the standard nightly images.
+
+By default the images stay in the isolated `-presmoke` CI repositories — the standard nightly image repositories and the quay.io / cn-north-4 syncs are never touched — so a presmoke build cannot leak into nightly test results. `--publish` overrides that and writes the build into the standard image repositories, which is why it requires maintain/admin on top of the triage+ the command itself needs.
+
+To run nightly tests on top of the presmoke images, add the nightly-only `--presmoke` flag to `/nightly` (for example `/nightly test_custom_op --presmoke`); the flag only switches the image source, and `/presmoke` is the command that builds those images.
+
+### /weekly
+
+Trigger specific weekly test cases. The syntax for test case names and the `--branch`, `--aop_enabled`, and `--vllm-ref` options is the same as `/nightly`; see the [`/nightly`](#nightly) section for that syntax. `--log-path` and `--profile` are not supported by `/weekly`. The differences:
+
+| `/nightly` | `/weekly` |
+|---|---|
+| Test case names come from `nightly_config.yaml` | Test case names come from `weekly_config.yaml` |
+| Dispatches the `schedule_nightly_test_*.yaml` workflows | Dispatches the `schedule_weekly_test_*.yaml` workflows |
+
+**Examples:**
+
+```text
+# Run one weekly test case
+/weekly Kimi-K3-W4A8-A3-1M-PD
+
+# All weekly tests on a release branch
+/weekly all --branch releases/v0.24.0
+```
+
+**Permission:** users with triage+ permission on the repository only, like `/nightly`.
+
+> **Note**: `/nightly`, `/presmoke` and `/weekly` are all blocked during the nightly maintenance window (a Beijing-time `HH:MM-HH:MM` window, when enabled via the `NIGHTLY_COMMAND_BLOCK_WINDOW` repository variable). The bot replies that the command is temporarily disabled; retry after the window ends.
 
 ### `/download`
 
@@ -309,6 +364,44 @@ Force-cancel all workflow runs on the current PR commit. This cancels runs direc
 
 > Note: This uses the `force-cancel` API endpoint, which can cancel runs even when they are in a pending or queued state waiting for runners.
 
+### /ignore-owner
+
+Waive files from the [CODEOWNERS approval gate](../developer_guide/contribution/testing.md#codeowners-approval-gate) (the `ci-gate` job). This is a maintainer escape hatch for changes an owner approval would not add value for — for example small docs fixes a maintainer can judge directly — so use it sparingly: a waived file gets no owner review at all.
+
+**Usage:**
+
+| Syntax | Description |
+|---|---|
+| `/ignore-owner <path>...` | Waive the matching files. Arguments are paths — a file, directory, or glob with CODEOWNERS pattern semantics — not an owner's `@handle` |
+| `/ignore-owner` | Waives the whole PR |
+| `/ignore-owner-clear` | Revokes the waiver |
+
+**Examples:**
+
+```text
+# Waive two files
+/ignore-owner docs/a.md docs/b.md
+
+# Waive a directory
+/ignore-owner vllm_ascend/ops/
+
+# Waive the whole PR
+/ignore-owner
+
+# Revoke the waiver
+/ignore-owner-clear
+```
+
+Use a new top-level PR comment with the command on its first line — inline review replies do not trigger it, and anything after the first line is ignored. Semantics:
+
+- Only users with **write** permission or above can use it. Unlike `/run`, the PR-author exemption does not apply: an author without write+ cannot waive their own reviewers.
+- The newest valid command replaces earlier ones. A command from a user without write+ is skipped rather than counted, so a drive-by comment can neither grant nor revoke a waiver.
+- The waiver persists for the lifetime of the PR, across pushes, and the commenter's permission is re-validated on every CI run — a waiver never outlives its author's access.
+- The handler re-runs only the gate — normally the single `ci-gate` job, never the NPU UT/E2E matrix — so a finished gate re-judges in both directions: a waiver turns a red gate green, and `/ignore-owner-clear` or a narrower command turns a stale green gate red again. Failures caused by code or tests stay red.
+- Every waived file is reported as a warning in the gate comment and the job log, so waivers stay visible. The CODEOWNERS health check (entries pointing at deleted paths) is never waivable.
+
+The authoritative decision is made by the `ci-gate` job itself (`.github/workflows/scripts/codeowner_gate.py`), which re-reads the PR comments on every run; the command handler only confirms and triggers the re-run. See the [CODEOWNERS approval gate](../developer_guide/contribution/testing.md#codeowners-approval-gate) section of the testing guide for the full gate rules.
+
 ### `/ai-review` family
 
 An allowlisted operator starts AI review by applying the `ai-review` label.
@@ -325,6 +418,26 @@ The bot appends feedback and the Actions link directly to your command
 comment. Rejections explain the reason there, including permissions and
 round limits. These messages do not count as review rounds. Review results
 update the bot's separate summary comment.
+
+### /wait-feedback
+
+The only issue-comment command: label an issue that is waiting for the reporter's reply. PR comments do not trigger it.
+
+**Usage:**
+
+| Syntax | Description |
+|---|---|
+| `/wait-feedback` | Add the `wait-feedback` label to this issue (no arguments) |
+
+**Example:**
+
+```text
+/wait-feedback
+```
+
+The label drives stale management (`schedule_stale_manage.yaml`): when the issue receives a new comment, the label is removed automatically; if no feedback arrives for 7 days the issue is marked `stale`, and stale issues are closed after 14 more days of inactivity.
+
+**Permission:** a fixed allowlist of users maintained in the handler workflow, not repository roles — unauthorized users get a rejection reply.
 
 ## Behavior
 
@@ -350,6 +463,11 @@ use the general dispatcher flow:
 | `/ai-review-waive` | ✅ | ❌ |
 | `/ai-review-stop` | ✅ | ❌ |
 | `/download` | ✅ | ❌ |
+| `/presmoke` | ✅ | ❌ |
+| `/weekly` | ✅ | ❌ |
+| `/ignore-owner` | ✅ | ❌ |
+| `/ignore-owner-clear` | ✅ | ❌ |
+| `/wait-feedback` | ❌ | ✅ |
 
 ## Permission
 
@@ -363,6 +481,10 @@ use the general dispatcher flow:
 | `/revert` | PR author, or users with triage+ permission on the repository |
 | `/nightly` | Users with triage+ permission on the repository only |
 | `/download` | Users with triage+ permission on the repository only |
+| `/presmoke` | Users with triage+ permission on the repository only |
+| `/weekly` | Users with triage+ permission on the repository only |
+| `/ignore-owner` / `/ignore-owner-clear` | Users with write+ permission on the repository only (no PR-author exception) |
+| `/wait-feedback` | Allowlisted users only (a fixed list in the handler workflow, not repository roles) |
 | `/ai-review` | PR author or allowlisted operators, while `ai-review` is enabled |
 | `/ai-review-waive` | Allowlisted operators |
 | `/ai-review-stop` | Allowlisted operators |
