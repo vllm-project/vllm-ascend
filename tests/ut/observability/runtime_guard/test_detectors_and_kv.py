@@ -28,6 +28,7 @@ import torch
 
 from vllm_ascend.observability.runtime_guard.action.actions import ActionContext
 from vllm_ascend.observability.runtime_guard.detector.manager import AfterSampleCpuSnapshot, DetectorManager
+from vllm_ascend.observability.runtime_guard.detector.spec_acceptance import SpecAcceptanceDetector
 from vllm_ascend.observability.runtime_guard.detector.token_repeat import (
     TokenRepeatDetector,
     TokenRepeatState,
@@ -1786,6 +1787,8 @@ def test_token_repeat_empty_chunk_leaves_no_orphan_state(tmp_path: Path):
 
     RequestGuardStore.reset_for_tests()
     RequestIoSnapshotManager.reset_for_tests()
+
+
 def _spec_detector(tmp_path: Path, *, window: int = 4) -> SpecAcceptanceDetector:
     from vllm_ascend.observability.runtime_config.config import RuntimeConfig
     from vllm_ascend.observability.runtime_guard.io import RequestIoSnapshotManager
@@ -1865,6 +1868,8 @@ def test_spec_acceptance_clamps_corrupt_accepted_count(tmp_path: Path, monkeypat
     alert = det.check_one(0, "r", None, accepted_token_num=10, sampled_ids=[1, 2, 3, 4], draft_len_hint=3)
     assert alert is not None
     assert alert.detail["accepted_count"] == 4
+    assert alert.detail["accepted_count_raw"] == 10
+    assert alert.detail["accepted_count_clamped"] is True
     assert alert.detail["accepted_draft_count"] == 3
     assert alert.detail["acceptance_rate"] == 1.0
 
@@ -1893,3 +1898,49 @@ def test_spec_acceptance_rejects_contradictory_thresholds(tmp_path: Path):
 
     RequestGuardStore.reset_for_tests()
     RequestIoSnapshotManager.reset_for_tests()
+
+
+def test_spec_acceptance_config_rejects_contradictory_thresholds():
+    """validate_runtime_config rejects contradictory spec_acceptance thresholds.
+
+    Major 1 / zhaochuang001 review on #24781: the rejection happens at the
+    config layer, so the whole update is atomic — a detector stays disabled
+    (or keeps prior thresholds) instead of being enabled with stale values.
+    """
+    from vllm_ascend.observability.runtime_config.config import validate_runtime_config
+    from vllm_ascend.observability.runtime_config.detector_catalog import build_detector_defaults
+
+    def _runtime_config(low=None, high=None, len_low=None, len_high=None):
+        """A complete runtime config (validate requires every top section)."""
+        detector = {k: dict(v) for k, v in build_detector_defaults().items()}
+        sa = detector["spec_acceptance"]
+        sa["enabled"] = True
+        if low is not None:
+            sa["low_threshold"], sa["high_threshold"] = low, high
+        if len_low is not None:
+            sa["len_low_threshold"], sa["len_high_threshold"] = len_low, len_high
+        return {
+            "dump": {},
+            "ascend_log": {},
+            "metrics": {},
+            "report": {},
+            "actions": {},
+            "detector": detector,
+        }
+
+    try:
+        validate_runtime_config(_runtime_config(low=0.9, high=0.5))
+        raise SystemExit("contradictory rate thresholds must raise")
+    except ValueError as exc:
+        assert "low_threshold" in str(exc)
+
+    try:
+        validate_runtime_config(_runtime_config(len_low=2.9, len_high=1.0))
+        raise SystemExit("contradictory length thresholds must raise")
+    except ValueError as exc:
+        assert "len_low_threshold" in str(exc)
+
+    # Healthy thresholds pass validation untouched.
+    ok = _runtime_config(low=0.2, high=0.9)
+    validate_runtime_config(ok)
+    assert ok["detector"]["spec_acceptance"]["low_threshold"] == 0.2
