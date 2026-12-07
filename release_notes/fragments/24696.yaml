@@ -1,5 +1,7 @@
-pr: 24178
+pr: 24696
 entries:
+  - category: documentation
+    text: Added a structured decision models guide with verified vLLM revisions, Ascend hardware, and a Clef-Omni serving example.
   - category: documentation
     text: >-
       The DeepSeek-V4.1-Flash deployment guide now shows how to configure
