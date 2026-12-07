@@ -242,6 +242,7 @@ RUN python3 -m pip install --no-cache-dir -U pip setuptools wheel && \
 
 # 3) CANN：toolkit -> nnal -> A3-ops
 #    包名按 uname -m 选架构；NNAL 必须先 source toolkit 的 set_env.sh，否则退出码 4。
+#    下载统一用 curl（麒麟自带 wget 在该网络下不可用），并带 Referer 头，否则 OBS 拒绝。
 ARG CANN_BASE_URL=https://ascend-repo.obs.cn-east-2.myhuaweicloud.com/CANN/CANN%209.1.0
 ARG CANN_VERSION=9.1.0
 ARG CANN_PKG_ARCH=""
@@ -249,13 +250,20 @@ RUN set -e; \
     ARCH="${CANN_PKG_ARCH:-$(uname -m)}"; \
     case "$ARCH" in aarch64|x86_64) ;; *) echo "ERROR: 不支持的架构 $ARCH"; exit 1 ;; esac; \
     report() { echo "INFO: $1 失败 (rc=$2)，尾部日志："; tail -n 20 "$3" 2>/dev/null || true; }; \
+    echo "INFO: CANN 包架构 ${ARCH}，下载源 ${CANN_BASE_URL}"; \
     fetch() { \
         name="$1"; \
-        for url in "${CANN_BASE_URL}/${name}" "${CANN_BASE_URL}/$(echo "$name" | sed 's/A3-ops/a3-ops/')"; do \
-            if wget -q --no-check-certificate --header="Referer: https://www.hiascend.com/" \
-                    -O "/tmp/${name}" "$url" 2>/dev/null && [ -s "/tmp/${name}" ]; then \
+        alt="$(echo "$name" | sed 's/A3-ops/a3-ops/')"; \
+        for url in "${CANN_BASE_URL}/${name}" "${CANN_BASE_URL}/${alt}"; do \
+            echo "INFO: 下载 ${url}"; \
+            if code=$(curl -fL --retry 3 --retry-delay 5 --connect-timeout 30 \
+                        -H "Referer: https://www.hiascend.com/" \
+                        -o "/tmp/${name}" -w '%{http_code}' "$url" 2>/tmp/fetch.err) \
+                    && [ -s "/tmp/${name}" ]; then \
                 return 0; \
             fi; \
+            echo "INFO: 下载失败 http=${code:-N/A}"; \
+            tail -n 3 /tmp/fetch.err 2>/dev/null | cut -c1-200 || true; \
         done; \
         return 1; \
     }; \
@@ -263,12 +271,12 @@ RUN set -e; \
     NN="Ascend-cann-nnal_${CANN_VERSION}_linux-${ARCH}.run"; \
     OP="Ascend-cann-A3-ops_${CANN_VERSION}_linux-${ARCH}.run"; \
     for f in "$TK" "$NN" "$OP"; do \
-        echo "INFO: 下载 CANN 包 $f"; \
         fetch "$f" || { echo "ERROR: CANN 包下载失败 $f"; exit 1; }; \
         chmod +x "/tmp/${f}"; \
     done; \
+    ls -lh /tmp/*.run; \
     echo "INFO: 安装 Toolkit"; \
-    "/tmp/${TK}" --install --quiet --install-for-all >/tmp/tk.log 2>&1 \
+    "/tmp/${TK}" --install --quiet >/tmp/tk.log 2>&1 \
         || { report Toolkit $? /tmp/tk.log; exit 1; }; \
     rm -f "/tmp/${TK}"; \
     TOOLKIT_ENV=""; \
@@ -278,11 +286,11 @@ RUN set -e; \
     if [ -z "$TOOLKIT_ENV" ]; then echo "ERROR: 未找到 CANN set_env.sh"; exit 1; fi; \
     echo "INFO: 安装 NNAL（依赖 $TOOLKIT_ENV）"; \
     set +u; . "$TOOLKIT_ENV"; set -u; \
-    "/tmp/${NN}" --install --quiet --install-for-all >/tmp/nnal.log 2>&1 \
+    "/tmp/${NN}" --install --quiet >/tmp/nnal.log 2>&1 \
         || { report NNAL $? /tmp/nnal.log; exit 1; }; \
     rm -f "/tmp/${NN}"; \
     echo "INFO: 安装 A3 ops"; \
-    "/tmp/${OP}" --install --quiet --install-for-all >/tmp/ops.log 2>&1 \
+    "/tmp/${OP}" --install --quiet >/tmp/ops.log 2>&1 \
         || { report A3-ops $? /tmp/ops.log; exit 1; }; \
     rm -f "/tmp/${OP}"; \
     ls /usr/local/Ascend/ && echo "INFO: CANN 安装完成"
