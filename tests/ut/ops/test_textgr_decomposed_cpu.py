@@ -161,7 +161,11 @@ def test_textgr_nz_gating_respects_graph_scope_and_max_rows(capturing, rows, exp
 @pytest.mark.parametrize("rows", [4, 80])
 def test_partial_block_rows_use_supported_combine_fallback(rows):
     path = Path(__file__).resolve().parents[3] / "vllm_ascend/models/qwen4_exp/hc_fused.py"
-    node = next(n for n in ast.parse(path.read_text()).body if isinstance(n, ast.ClassDef) and n.name == "AscendTextGatedResidual")
+    node = next(
+        n
+        for n in ast.parse(path.read_text()).body
+        if isinstance(n, ast.ClassDef) and n.name == "AscendTextGatedResidual"
+    )
     unsupported = Mock(side_effect=AssertionError("partial block rows must not enter fused norm"))
     scope = {"GatedResidual": object, "torch": torch, "_hc_combine_final_norm": unsupported,
              "_hc_combine_final_norm_segmented": unsupported}
