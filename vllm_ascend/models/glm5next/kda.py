@@ -41,6 +41,7 @@ from vllm_ascend.models.glm5next.ops.causal_conv1d import causal_conv1d
 from vllm_ascend.models.glm5next.ops.kda import KDA_MAX_RECURRENT_TOKENS, chunk_kda, recurrent_kda
 from vllm_ascend.models.glm5next.recoverssm_config import use_glm_recoverssm
 from vllm_ascend.ops.recurrent_pcp import prepare_recurrent_pcp_config
+from vllm_ascend.ops.tilelang.megaKda.dispatch import supports_whole_kda, try_whole_kda
 from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
 
 if TYPE_CHECKING:
@@ -542,6 +543,8 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         # eager KDA op between captured segments. Other modes can return the
         # op's own output and skip a hidden_size-wide copy per layer.
         self._needs_output_buffer = compilation_config.cudagraph_mode.has_piecewise_cudagraphs()
+        self._enable_whole_kda = supports_whole_kda(self, vllm_config)
+        self._whole_kda_binding = None
 
     @torch.inference_mode()
     def process_weights_after_loading(self, act_dtype: torch.dtype | None = None) -> None:
@@ -563,6 +566,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             self._merged_conv_weight = merged
         else:
             self._merged_conv_weight.copy_(merged)
+        self._whole_kda_binding = None
 
     def _dt_bias_weight_loader(self, param, loaded_weight):
         shard_size = param.shape[0]
@@ -593,8 +597,16 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         return torch.ops.vllm.glm5next_kda_forward(hidden_states, self.prefix)
 
     def _forward(self, hidden_states: torch.Tensor, output_buffer: torch.Tensor | None) -> torch.Tensor | None:
-        attn_metadata_raw = get_forward_context().attn_metadata
+        context = get_forward_context()
+        attn_metadata_raw = context.attn_metadata
         attn_metadata = attn_metadata_raw.get(self.prefix) if isinstance(attn_metadata_raw, dict) else None
+        if getattr(self, "_enable_whole_kda", False):
+            output = try_whole_kda(self, hidden_states, attn_metadata, context)
+            if output is not None:
+                if output_buffer is None:
+                    return output
+                output_buffer.copy_(output)
+                return None
         pcp_context = getattr(attn_metadata, "pcp_context", None)
         gather_pcp_tokens = pcp_context is not None and (
             self.is_pcp_decode_sharded or pcp_context.global_batch.has_prefill

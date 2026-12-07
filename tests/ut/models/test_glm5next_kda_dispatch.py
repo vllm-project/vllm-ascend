@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -8,7 +9,135 @@ import pytest
 import torch
 
 import vllm_ascend.models.glm5next.kda as model_kda
+from vllm_ascend.ops.tilelang.megaKda import dispatch as whole_kda
 from vllm_ascend.utils import vllm_version_is
+
+
+@pytest.mark.parametrize(
+    ("starts", "pages", "checkpoints", "accepted", "eligible"),
+    [
+        ([0, 2, 4], [5, 1], [2, 6], [1, 2], True),
+        ([0, 1, 4], [5, 1], [2, 6], [1, 2], False),
+        ([0, 2, 4, 4], [5, 1], [2, 6], [1, 2], False),
+        ([0, 2, 4], [5, 0], [2, 6], [1, 2], False),
+        ([0, 2, 4], [5, 1], [2, 7], [1, 2], False),
+        ([0, 2, 4], [5, 1], [2, 6], [1, 3], False),
+    ],
+)
+def test_whole_kda_prepares_only_valid_uniform_requests(starts, pages, checkpoints, accepted, eligible):
+    metadata = SimpleNamespace(
+        num_spec_decodes=2,
+        spec_state_indices_tensor=torch.tensor(checkpoints).unsqueeze(1),
+        spec_query_start_loc=torch.tensor(starts),
+        spec_decode_metadata=SimpleNamespace(
+            spec_causal_conv1d=SimpleNamespace(
+                cache_indices=torch.tensor(pages),
+                num_accepted_tokens=torch.tensor(accepted),
+            )
+        ),
+    )
+    context = SimpleNamespace(additional_kwargs={})
+    packed = whole_kda._get_whole_kda_inputs(context, metadata, 2, (6, 7, 2))
+    if eligible:
+        torch.testing.assert_close(packed, torch.tensor((pages, checkpoints, accepted), dtype=torch.int32))
+    else:
+        assert packed is None
+    assert whole_kda._get_whole_kda_inputs(context, metadata, 2, (6, 7, 2)) is packed
+    # The next forward can reuse the metadata object with different page IDs.
+    metadata.spec_state_indices_tensor.zero_()
+    next_context = SimpleNamespace(additional_kwargs={})
+    assert whole_kda._get_whole_kda_inputs(next_context, metadata, 2, (6, 7, 2)) is None
+
+
+@pytest.mark.parametrize("eligible", [False, True])
+@pytest.mark.parametrize("needs_output_buffer", [False, True])
+def test_whole_kda_uses_custom_op_boundary_or_falls_back(monkeypatch, eligible, needs_output_buffer):
+    layer = model_kda.Glm5NextLinearAttention.__new__(model_kda.Glm5NextLinearAttention)
+    torch.nn.Module.__init__(layer)
+    layer.prefix = "kda"
+    layer._enable_whole_kda = True
+    fallback = Mock(return_value=None)
+    layer.projection_tp = SimpleNamespace(project=fallback)
+    hidden = torch.ones(2, 4)
+    fast = Mock(return_value=hidden * 3 if eligible else None)
+    monkeypatch.setattr(model_kda, "try_whole_kda", fast)
+    context = SimpleNamespace(attn_metadata={"kda": None})
+    monkeypatch.setattr(model_kda, "get_forward_context", lambda: context)
+    output_buffer = torch.zeros_like(hidden) if needs_output_buffer else None
+    result = layer._forward(hidden, output_buffer)
+    if needs_output_buffer:
+        assert result is None
+    fast.assert_called_once_with(layer, hidden, None, context)
+    if eligible:
+        fallback.assert_not_called()
+        torch.testing.assert_close(output_buffer if needs_output_buffer else result, hidden * 3)
+    else:
+        fallback.assert_called_once_with(layer, hidden)
+
+
+def test_whole_kda_declines_graph_before_accessing_inputs():
+    context = SimpleNamespace(cudagraph_runtime_mode=whole_kda.CUDAGraphMode.FULL)
+    assert whole_kda.try_whole_kda(None, None, None, context) is None
+
+
+def test_whole_kda_reuses_binding_and_launches_one_verifier(monkeypatch):
+    events = Mock()
+    fast_output = torch.ones(2, 4)
+    events.verify.return_value = fast_output
+    factory = Mock(return_value=events.verify)
+    factory.supports_tuned_device.return_value = True
+    monkeypatch.setitem(sys.modules, "vllm_ascend.ops.tilelang.megaKda.kda", SimpleNamespace(WholeKDA=factory))
+    monkeypatch.setattr(whole_kda, "GDNAttentionMetadata", SimpleNamespace)
+    monkeypatch.setattr(whole_kda, "UnquantizedLinearMethod", object, raising=False)
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(is_current_stream_capturing=lambda: False), raising=False)
+    monkeypatch.setattr(whole_kda, "wait_for_kv_layer_from_connector", events.wait, raising=False)
+    monkeypatch.setattr(whole_kda, "maybe_save_kv_layer_to_connector", events.save, raising=False)
+
+    def projection(shape):
+        return SimpleNamespace(quant_method=object(), weight=SimpleNamespace(shape=shape, dtype=torch.bfloat16))
+
+    records = SimpleNamespace(
+        **{name: torch.empty(1, 1, 2, 1) for name in ("correction", "key_gate", "decay_cache", "normalized_key_cache")}
+    )
+    layer = SimpleNamespace(
+        prefix="kda",
+        _whole_kda_binding=None,
+        _merged_conv_weight=object(),
+        _conv_state_dim_first=False,
+        num_spec=1,
+        recoverssm_records=records,
+        kv_cache=(torch.empty(2, 4, 1), torch.empty(2, 1)),
+        in_proj_qkvbfg_a=projection((24896, 4096)),
+        f_b_proj=projection((8192, 128)),
+        g_b_proj=projection((8192, 128)),
+        o_proj=projection((4096, 8192)),
+        A_log=object(),
+        dt_bias=object(),
+        kda_lower_bound=-5.0,
+    )
+    metadata = SimpleNamespace(
+        num_prefills=0,
+        num_decodes=0,
+        num_spec_decodes=1,
+        num_actual_tokens=2,
+        spec_state_indices_tensor=torch.tensor([[1]]),
+        spec_query_start_loc=torch.tensor([0, 2]),
+        spec_decode_metadata=SimpleNamespace(
+            spec_causal_conv1d=SimpleNamespace(
+                cache_indices=torch.tensor([1]),
+                num_accepted_tokens=torch.tensor([1]),
+            )
+        ),
+    )
+    hidden = SimpleNamespace(
+        device=SimpleNamespace(type="npu"), dtype=torch.bfloat16, shape=(2, 4096), is_contiguous=lambda: True
+    )
+    context = SimpleNamespace(cudagraph_runtime_mode=whole_kda.CUDAGraphMode.NONE, additional_kwargs={})
+    assert whole_kda.try_whole_kda(layer, hidden, metadata, context) is fast_output
+    assert whole_kda.try_whole_kda(layer, hidden, metadata, context) is fast_output
+    factory.assert_called_once_with(layer, records_by_request=True)
+    assert [event[0] for event in events.mock_calls] == ["wait", "verify", "save"] * 2
+    assert events.verify.call_args_list[0].args[1] is events.verify.call_args_list[1].args[1]
 
 
 @pytest.mark.parametrize("needs_output_buffer", [False, True])
