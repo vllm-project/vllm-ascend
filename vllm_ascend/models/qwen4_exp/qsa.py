@@ -68,6 +68,7 @@ except ModuleNotFoundError as exc:
 
 from vllm_ascend.ops.triton.linearnorm import split_qkv_rmsnorm_mrope as _qsa_split_prepare  # noqa: F401
 from vllm_ascend.ops.triton.qwen4_exp import gate as _qsa_gate  # noqa: F401
+
 try:
     from vllm_ascend.ops.triton.qwen4_exp.qsa_compressed_cache import (
         try_qsa_compress_groups_norm_rope_store,
@@ -116,9 +117,9 @@ except ModuleNotFoundError as exc:
 
     def qsa_dynamic_quant_prefix(prepared_input, num_tokens):
         raise RuntimeError("QSA projection optimization is unavailable")
-from .topk_buffer import share_topk_buffer
-
 from vllm_ascend.ops.triton.qwen4_exp import qsa as _qsa_kernels
+
+from .topk_buffer import share_topk_buffer
 
 qsa_compress_groups_with_ratio_fused = _qsa_kernels.qsa_compress_groups_with_ratio
 qsa_store_cache_rows_fused = _qsa_kernels.qsa_store_cache_rows
