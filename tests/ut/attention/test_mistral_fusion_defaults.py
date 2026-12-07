@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Exercise production fusion selection without importing device operators."""
+"""Exercise production fusion selection without loading NPU dependencies."""
 
 import ast
+import sys
 from enum import Enum
 from pathlib import Path
 from types import MethodType, SimpleNamespace
@@ -30,7 +31,7 @@ def load_method(relative, class_name, method_name, scope):
 
 
 @pytest.mark.parametrize(
-    "mode,has_triton,prefills,decode_tokens,use_rope,query_fused,key_fused",
+    "mode,supports_fusions,prefills,decode_tokens,use_rope,query_fused,key_fused",
     [
         (GraphMode.FULL, True, 0, 1, True, True, True),
         (GraphMode.NONE, True, 0, 1, True, True, False),
@@ -44,14 +45,14 @@ def load_method(relative, class_name, method_name, scope):
     ],
 )
 def test_query_and_key_preserve_native_fallbacks(
-    mode, has_triton, prefills, decode_tokens, use_rope, query_fused, key_fused
+    mode, supports_fusions, prefills, decode_tokens, use_rope, query_fused, key_fused
 ):
     decide = load_method(
         "vllm_ascend/attention/sfa_v1.py",
         "AscendSFAImpl",
         "_use_mistral_decode_fusion",
         {
-            "HAS_TRITON": has_triton,
+            "DeviceOperator": SimpleNamespace(supports_mistral_fusions=supports_fusions),
             "get_forward_context": lambda: SimpleNamespace(cudagraph_runtime_mode=mode),
             "CUDAGraphMode": GraphMode,
         },
@@ -86,23 +87,21 @@ def test_query_and_key_preserve_native_fallbacks(
 
 
 @pytest.mark.parametrize(
-    "has_triton,hardware,dcp,pcp,sparse,cache_dtype,rope_dim,ssmax_kind,expected",
+    "supports_fusions,dcp,pcp,sparse,cache_dtype,rope_dim,ssmax_kind,expected",
     [
-        (True, "A5", 1, False, True, torch.float8_e4m3fn, 64, "plain", True),
-        (False, "A5", 1, False, True, torch.float8_e4m3fn, 64, "plain", False),
-        (True, "A3", 1, False, True, torch.float8_e4m3fn, 64, "plain", False),
-        (True, "A2", 1, False, True, torch.float8_e4m3fn, 64, "plain", False),
-        (True, "A5", 2, False, True, torch.float8_e4m3fn, 64, "plain", False),
-        (True, "A5", 1, True, True, torch.float8_e4m3fn, 64, "plain", False),
-        (True, "A5", 1, False, False, torch.float8_e4m3fn, 64, "plain", False),
-        (True, "A5", 1, False, True, torch.bfloat16, 64, "plain", False),
-        (True, "A5", 1, False, True, torch.float8_e4m3fn, 32, "plain", False),
-        (True, "A5", 1, False, True, torch.float8_e4m3fn, 64, "none", False),
-        (True, "A5", 1, False, True, torch.float8_e4m3fn, 64, "fused", False),
+        (True, 1, False, True, torch.float8_e4m3fn, 64, "plain", True),
+        (False, 1, False, True, torch.float8_e4m3fn, 64, "plain", False),
+        (True, 2, False, True, torch.float8_e4m3fn, 64, "plain", False),
+        (True, 1, True, True, torch.float8_e4m3fn, 64, "plain", False),
+        (True, 1, False, False, torch.float8_e4m3fn, 64, "plain", False),
+        (True, 1, False, True, torch.bfloat16, 64, "plain", False),
+        (True, 1, False, True, torch.float8_e4m3fn, 32, "plain", False),
+        (True, 1, False, True, torch.float8_e4m3fn, 64, "none", False),
+        (True, 1, False, True, torch.float8_e4m3fn, 64, "fused", False),
     ],
 )
 def test_indexer_default_preserves_existing_eligibility(
-    has_triton, hardware, dcp, pcp, sparse, cache_dtype, rope_dim, ssmax_kind, expected
+    supports_fusions, dcp, pcp, sparse, cache_dtype, rope_dim, ssmax_kind, expected
 ):
     class Backend:
         def __init__(self, _indexer, dimension):
@@ -123,9 +122,7 @@ def test_indexer_default_preserves_existing_eligibility(
         "Backend": Backend,
         "AscendMistralIndexer": object,
         "torch": torch,
-        "HAS_TRITON": has_triton,
-        "AscendDeviceType": SimpleNamespace(A5="A5"),
-        "get_ascend_device_type": lambda: hardware,
+        "DeviceOperator": SimpleNamespace(supports_mistral_fusions=supports_fusions),
         "get_current_vllm_config": lambda: SimpleNamespace(
             parallel_config=SimpleNamespace(decode_context_parallel_size=dcp)
         ),
@@ -136,3 +133,61 @@ def test_indexer_default_preserves_existing_eligibility(
         SimpleNamespace(q_input_norm=None, ssmax=ssmax, indexer_use_rope=True), rope_dim
     )
     assert backend._enable_indexer_query_fusion is expected
+
+
+@pytest.mark.parametrize(
+    "adaptor_name,has_triton,expected",
+    [
+        ("BaseDeviceAdaptor", True, False),
+        ("Ascend310PDeviceAdaptor", True, False),
+        ("A5DeviceAdaptor", False, False),
+        ("A5DeviceAdaptor", True, True),
+    ],
+)
+def test_mistral_device_operator_dispatch(monkeypatch, adaptor_name, has_triton, expected):
+    wrappers = {
+        "try_mistral_mla_query": ("mla_q", "try_ssmax_split_rope", 6),
+        "try_mistral_mla_key_rope": ("mla_k_rope", "try_slice_k_rope", 3),
+        "try_mistral_indexer_query": ("indexer_q", "try_fused_indexer_query", 7),
+    }
+    path = ROOT / "vllm_ascend/device/device_op.py"
+    adaptors = []
+    for node in ast.parse(path.read_text(encoding="utf-8")).body:
+        if isinstance(node, ast.ClassDef) and node.name in (
+            "BaseDeviceAdaptor",
+            "A5DeviceAdaptor",
+            "Ascend310PDeviceAdaptor",
+        ):
+            node.body = [
+                member
+                for member in node.body
+                if (isinstance(member, ast.FunctionDef) and member.name in wrappers)
+                or (
+                    isinstance(member, ast.Assign)
+                    and any(
+                        isinstance(target, ast.Name) and target.id == "supports_mistral_fusions"
+                        for target in member.targets
+                    )
+                )
+            ] or [ast.Pass()]
+            adaptors.append(node)
+    scope = {"torch": torch, "HAS_TRITON": has_triton}
+    exec(compile(ast.fix_missing_locations(ast.Module(body=adaptors, type_ignores=[])), str(path), "exec"), scope)
+    adaptor = scope[adaptor_name]
+    assert adaptor.supports_mistral_fusions is expected
+
+    for method, (module, wrapper, arg_count) in wrappers.items():
+        fused = object()
+        kernel = Mock(side_effect=[fused, None])
+        monkeypatch.setitem(
+            sys.modules, f"vllm_ascend.ops.triton.mistral.{module}", SimpleNamespace(**{wrapper: kernel})
+        )
+        args = tuple(object() for _ in range(arg_count))
+        execute = getattr(adaptor, method)
+        if expected:
+            assert execute(*args) is fused
+            kernel.assert_called_once_with(*args)
+            assert execute(*args) is None
+        else:
+            assert execute(*args) is None
+            kernel.assert_not_called()
