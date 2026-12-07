@@ -1,0 +1,8 @@
+pr: 24995
+entries:
+  - category: bugfix
+    text: >-
+      Fixed graph-capture failures for BF16 MoE LoRA with expert parallelism
+      and AlltoAll communication on Ascend A3 when FULL decode is enabled.
+      Rebuild the native extension and custom OPP together when building from source.
+    hardware: [A3]
