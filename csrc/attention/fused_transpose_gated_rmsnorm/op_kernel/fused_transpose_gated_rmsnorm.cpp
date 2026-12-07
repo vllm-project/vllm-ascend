@@ -213,25 +213,41 @@ __aicore__ inline void ComputeGatedRmsNorm128Regbase(__ubuf__ bfloat16_t* xAddr,
 //     T=8 (cap=32): 8 ranks * 8 chunks = 64 blocks, 4 tokens/core (48 heads = 12KB contiguous gate/out!)
 //     T=4 (cap=16): 8 ranks * 8 chunks = 64 blocks, 2 tokens/core (24 heads = 6KB contiguous gate/out!)
 // =========================================================================
-template <bool kIsSilu, bool kWeightFp32>
-static __aicore__ inline void fused_transpose_gated_rmsnorm_kernel(GM_ADDR x, GM_ADDR receivedGate, GM_ADDR weight,
-                                                                GM_ADDR sendBuf, int32_t tpSize, int32_t capacity,
-                                                                int32_t numActualTokens, int32_t rankHeads,
-                                                                int32_t chunksPerRank, int32_t tokPerChunk, float eps,
-                                                                int32_t gateStride) {
+class FusedTransposeGatedRmsnormKernel {
+ public:
+  template <bool kWeightFp32>
+  __aicore__ inline void Init(GM_ADDR x, GM_ADDR receivedGate, GM_ADDR weight, GM_ADDR sendBuf) {
+    xGm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(x));
+    gGm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(receivedGate));
+    yGm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(sendBuf));
+    if constexpr (kWeightFp32) {
+      wGmF.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(weight));
+    } else {
+      wGmB.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(weight));
+    }
+  }
 
+  template <bool kIsSilu, bool kWeightFp32>
+  __aicore__ inline void Process(TPipe& pipe, int32_t tpSize, int32_t capacity, int32_t numActualTokens,
+                                int32_t rankHeads, int32_t chunksPerRank, int32_t tokPerChunk, float eps,
+                                int32_t gateStride);
+  __aicore__ inline void ProcessFp32Bs12(TPipe& pipe, float eps);
+
+ private:
+  GlobalTensor<bfloat16_t> xGm, gGm, yGm, wGmB;
+  GlobalTensor<float> wGmF;
+};
+
+template <bool kIsSilu, bool kWeightFp32>
+__aicore__ inline void FusedTransposeGatedRmsnormKernel::Process(
+    TPipe& pipe, int32_t tpSize, int32_t capacity, int32_t numActualTokens, int32_t rankHeads,
+    int32_t chunksPerRank, int32_t tokPerChunk, float eps, int32_t gateStride) {
   const uint32_t blockIdx = GetBlockIdx();
   const uint32_t blockNum = GetBlockNum();
   const uint32_t totalTasks = static_cast<uint32_t>(tpSize) * static_cast<uint32_t>(chunksPerRank);
   const int32_t chunkWidth = rankHeads * HEAD_DIM;  // 12 * 128 = 1536
   const int32_t fullWidth = tpSize * chunkWidth;    // 8 * 1536 = 12288
 
-  GlobalTensor<bfloat16_t> xGm, gGm, yGm;
-  xGm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(x));
-  gGm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(receivedGate));
-  yGm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(sendBuf));
-
-  TPipe pipe;
   TBuf<TPosition::VECCALC> ubBuf;
   pipe.InitBuffer(ubBuf, UB_BYTES_NORM);
   LocalTensor<bfloat16_t> ubAll = ubBuf.Get<bfloat16_t>();
@@ -250,13 +266,9 @@ static __aicore__ inline void fused_transpose_gated_rmsnorm_kernel(GM_ADDR x, GM
 
   // Load weight[128] ONCE into UB[0]
   if constexpr (kWeightFp32) {
-    GlobalTensor<float> wGmF;
-    wGmF.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(weight));
     LocalTensor<float> wUbF = ubBuf.Get<float>();
     DataCopy(wUbF, wGmF, HEAD_DIM);
   } else {
-    GlobalTensor<bfloat16_t> wGmB;
-    wGmB.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(weight));
     DataCopy(ubAll, wGmB, HEAD_DIM);
   }
   SetFlag<HardEvent::MTE2_V>(EVENT_ID1);
@@ -336,8 +348,7 @@ static __aicore__ inline void fused_transpose_gated_rmsnorm_kernel(GM_ADDR x, GM
 }
 
 // The full BS12 production layout assigns six adjacent tokens of one rank to each AIV.
-static __aicore__ inline void fused_transpose_gated_rmsnorm_kernel_bs12(GM_ADDR x, GM_ADDR receivedGate, GM_ADDR weight,
-                                                                     GM_ADDR sendBuf, float eps) {
+__aicore__ inline void FusedTransposeGatedRmsnormKernel::ProcessFp32Bs12(TPipe& pipe, float eps) {
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
   constexpr int32_t kRanks = 8;
   constexpr int32_t kCapacity = 48;
@@ -351,13 +362,6 @@ static __aicore__ inline void fused_transpose_gated_rmsnorm_kernel_bs12(GM_ADDR 
   const uint32_t token = (worker & 7U) * kRows;
   const uint32_t xOffset = (token * kRanks + rank) * kWidth;
   const uint32_t gateOffset = (rank * kCapacity + token) * kWidth;
-  GlobalTensor<bfloat16_t> xGm, gGm, yGm;
-  GlobalTensor<float> wGm;
-  xGm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(x));
-  gGm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(receivedGate));
-  wGm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(weight));
-  yGm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(sendBuf));
-  TPipe pipe;
   TBuf<TPosition::VECCALC> buffer;
   pipe.InitBuffer(buffer, (kWeightSpace + kTile * 3U) * sizeof(bfloat16_t));
   auto ub = buffer.Get<bfloat16_t>();
@@ -366,7 +370,7 @@ static __aicore__ inline void fused_transpose_gated_rmsnorm_kernel_bs12(GM_ADDR 
   auto yUb = ub[kWeightSpace + kTile * 2U];
   constexpr uint16_t kRowBlocks = kWidth * sizeof(bfloat16_t) / 32U;
   const DataCopyParams xParams{kRows, kRowBlocks, (kRanks - 1U) * kRowBlocks, 0};
-  DataCopy(buffer.Get<float>(), wGm, HEAD_DIM);
+  DataCopy(buffer.Get<float>(), wGmF, HEAD_DIM);
   DataCopy(xUb, xGm[xOffset], xParams);
   DataCopy(gUb, gGm[gateOffset], kTile);
   SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
@@ -385,20 +389,27 @@ extern "C" __global__ __aicore__ void fused_transpose_gated_rmsnorm(
     GM_ADDR x, GM_ADDR gate, GM_ADDR weight, GM_ADDR output, GM_ADDR workspace, GM_ADDR tiling) {
   KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
   REGISTER_TILING_DEFAULT(FusedTransposeGatedRmsnormTilingData);
+  TPipe pipe;
+  FusedTransposeGatedRmsnormKernel op;
   GET_TILING_DATA(data, tiling);
   if (TILING_KEY_IS(4)) {
-    fused_transpose_gated_rmsnorm_kernel_bs12(x, gate, weight, output, data.eps);
+    op.Init<true>(x, gate, weight, output);
+    op.ProcessFp32Bs12(pipe, data.eps);
   } else if (TILING_KEY_IS(0)) {
-    fused_transpose_gated_rmsnorm_kernel<false, false>(x, gate, weight, output, data.tpSize, data.capacity,
+    op.Init<false>(x, gate, weight, output);
+    op.Process<false, false>(pipe, data.tpSize, data.capacity,
         data.tokens, data.rankHeads, data.chunksPerRank, data.tokensPerChunk, data.eps, data.gateStride);
   } else if (TILING_KEY_IS(1)) {
-    fused_transpose_gated_rmsnorm_kernel<false, true>(x, gate, weight, output, data.tpSize, data.capacity,
+    op.Init<true>(x, gate, weight, output);
+    op.Process<false, true>(pipe, data.tpSize, data.capacity,
         data.tokens, data.rankHeads, data.chunksPerRank, data.tokensPerChunk, data.eps, data.gateStride);
   } else if (TILING_KEY_IS(2)) {
-    fused_transpose_gated_rmsnorm_kernel<true, false>(x, gate, weight, output, data.tpSize, data.capacity,
+    op.Init<false>(x, gate, weight, output);
+    op.Process<true, false>(pipe, data.tpSize, data.capacity,
         data.tokens, data.rankHeads, data.chunksPerRank, data.tokensPerChunk, data.eps, data.gateStride);
   } else if (TILING_KEY_IS(3)) {
-    fused_transpose_gated_rmsnorm_kernel<true, true>(x, gate, weight, output, data.tpSize, data.capacity,
+    op.Init<true>(x, gate, weight, output);
+    op.Process<true, true>(pipe, data.tpSize, data.capacity,
         data.tokens, data.rankHeads, data.chunksPerRank, data.tokensPerChunk, data.eps, data.gateStride);
   }
 }
