@@ -16,7 +16,6 @@
 # This file is a part of the vllm-ascend project.
 #
 import os
-from collections.abc import Callable
 from functools import lru_cache
 from importlib import import_module
 from typing import TYPE_CHECKING, Any
@@ -43,16 +42,6 @@ if TYPE_CHECKING:
     from vllm_ascend.attention.indexer import QLIMetadataConfig
     from vllm_ascend.models.deepseek_v41.mixed_quant_attention import MixedQuantPackedCacheOps
 
-MistralMLAQueryOp = Callable[
-    [torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None],
-    tuple[torch.Tensor, torch.Tensor] | None,
-]
-MistralMLAKeyRoPEOp = Callable[[torch.Tensor, torch.Tensor | None, torch.Tensor | None], torch.Tensor | None]
-MistralIndexerQueryOp = Callable[
-    [torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
-    tuple[torch.Tensor, torch.Tensor] | None,
-]
-
 ACL_HOST_REG_MAPPED = 0x2
 ACL_HOST_REG_PINNED = 0x10000000
 INT64_MAX = torch.iinfo(torch.int64).max
@@ -68,22 +57,57 @@ else:
 
 class BaseDeviceAdaptor:
     native_dcp_indexer = False
+    supports_mistral_fusions = False
 
     @staticmethod
     def get_indexer_metadata_config(cache_spec, hf_config) -> "QLIMetadataConfig | None":
         return None
 
-    @staticmethod
-    def get_mistral_mla_query_op() -> MistralMLAQueryOp | None:
-        return None
+    @classmethod
+    def try_mistral_mla_query(
+        cls,
+        query: torch.Tensor,
+        log_positions: torch.Tensor,
+        weight: torch.Tensor,
+        bias: torch.Tensor,
+        cos: torch.Tensor | None,
+        sin: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        if not cls.supports_mistral_fusions:
+            return None
 
-    @staticmethod
-    def get_mistral_mla_key_rope_op() -> MistralMLAKeyRoPEOp | None:
-        return None
+        from vllm_ascend.ops.triton.mistral.mla_q import try_ssmax_split_rope
 
-    @staticmethod
-    def get_mistral_indexer_query_op() -> MistralIndexerQueryOp | None:
-        return None
+        return try_ssmax_split_rope(query, log_positions, weight, bias, cos, sin)
+
+    @classmethod
+    def try_mistral_mla_key_rope(
+        cls, kv: torch.Tensor, cos: torch.Tensor | None, sin: torch.Tensor | None
+    ) -> torch.Tensor | None:
+        if not cls.supports_mistral_fusions:
+            return None
+
+        from vllm_ascend.ops.triton.mistral.mla_k_rope import try_slice_k_rope
+
+        return try_slice_k_rope(kv, cos, sin)
+
+    @classmethod
+    def try_mistral_indexer_query(
+        cls,
+        query: torch.Tensor,
+        weights: torch.Tensor,
+        log_positions: torch.Tensor,
+        scale_weight: torch.Tensor,
+        scale_bias: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        if not cls.supports_mistral_fusions:
+            return None
+
+        from vllm_ascend.ops.triton.mistral.indexer_q import try_fused_indexer_query
+
+        return try_fused_indexer_query(query, weights, log_positions, scale_weight, scale_bias, cos, sin)
 
     @staticmethod
     def get_indexer_metadata_op():
@@ -1179,34 +1203,8 @@ class BaseDeviceAdaptor:
 
 
 class A5DeviceAdaptor(BaseDeviceAdaptor):
+    supports_mistral_fusions = HAS_TRITON
     native_dcp_indexer = True
-
-    @staticmethod
-    def get_mistral_mla_query_op() -> MistralMLAQueryOp | None:
-        if not HAS_TRITON:
-            return None
-
-        from vllm_ascend.ops.triton.mistral.mla_q import try_ssmax_split_rope
-
-        return try_ssmax_split_rope
-
-    @staticmethod
-    def get_mistral_mla_key_rope_op() -> MistralMLAKeyRoPEOp | None:
-        if not HAS_TRITON:
-            return None
-
-        from vllm_ascend.ops.triton.mistral.mla_k_rope import try_slice_k_rope
-
-        return try_slice_k_rope
-
-    @staticmethod
-    def get_mistral_indexer_query_op() -> MistralIndexerQueryOp | None:
-        if not HAS_TRITON:
-            return None
-
-        from vllm_ascend.ops.triton.mistral.indexer_q import try_fused_indexer_query
-
-        return try_fused_indexer_query
 
     @staticmethod
     def get_indexer_metadata_config(cache_spec, hf_config) -> "QLIMetadataConfig | None":
