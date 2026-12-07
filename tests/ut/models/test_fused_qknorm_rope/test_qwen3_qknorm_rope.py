@@ -1,5 +1,3 @@
-import ast
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -7,16 +5,10 @@ import pytest
 import torch
 from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
 
-PATCH_PATH = Path(__file__).resolve().parents[4] / "vllm_ascend/patch/worker/patch_qwen3vl.py"
+from vllm_ascend.models import qwen3, qwen3_vl
 
 
-def test_qwen3_loader_finalization_refreshes_fusion_state():
-    class DenseAttention(torch.nn.Module):
-        pass
-
-    class MoeAttention(torch.nn.Module):
-        pass
-
+def test_qwen3_loader_finalization_refreshes_fusion_state(monkeypatch):
     class Norm(torch.nn.Module):
         def process_weights_after_loading(self):
             self.bias_loaded = True
@@ -27,23 +19,14 @@ def test_qwen3_loader_finalization_refreshes_fusion_state():
         assert attention.q_norm.bias_loaded
         return prepared_state if attention.qk_norm else None
 
-    hook_name = "_prepare_qknorm_rope_after_loading"
-    source = ast.parse(PATCH_PATH.read_text(encoding="utf-8"))
-    hook_code: list[ast.stmt] = [
-        node
-        for node in source.body
-        if (isinstance(node, ast.FunctionDef) and node.name == hook_name)
-        or (isinstance(node, ast.Assign) and isinstance(node.value, ast.Name) and node.value.id == hook_name)
-    ]
     prepare_mock = Mock(side_effect=prepare)
-    namespace = {
-        "Qwen3Attention": DenseAttention,
-        "Qwen3MoeAttention": MoeAttention,
-        "prepare_qknorm_rope_fusion": prepare_mock,
-    }
-    exec(compile(ast.Module(body=hook_code, type_ignores=[]), str(PATCH_PATH), "exec"), namespace)
-
-    model = torch.nn.ModuleList([DenseAttention(), MoeAttention(), torch.nn.Identity()])
+    monkeypatch.setattr(qwen3, "prepare_qknorm_rope_fusion", prepare_mock)
+    attentions = []
+    for cls in (qwen3.AscendQwen3Attention, qwen3.AscendQwen3MoeAttention):
+        attention = cls.__new__(cls)
+        torch.nn.Module.__init__(attention)
+        attentions.append(attention)
+    model = torch.nn.ModuleList([*attentions, torch.nn.Identity()])
     for attention in model[:2]:
         attention.q_norm = Norm()
         attention.qk_norm = True
@@ -60,24 +43,8 @@ def test_qwen3_loader_finalization_refreshes_fusion_state():
     assert prepare_mock.call_count == 4
 
 
-def _load_qwen3_forward(helper, mrope_type=None):
-    source = ast.parse(PATCH_PATH.read_text(encoding="utf-8"))
-    forward = next(
-        node
-        for node in source.body
-        if isinstance(node, ast.FunctionDef) and node.name == "forward_with_split_qkv_rmsnorm_mrope"
-    )
-    namespace = {
-        "torch": torch,
-        "AscendMRotaryEmbedding": mrope_type or type("MRoPE", (), {}),
-        "maybe_fused_qknorm_rope": helper,
-    }
-    exec(compile(ast.Module(body=[forward], type_ignores=[]), str(PATCH_PATH), "exec"), namespace)
-    return namespace[forward.name]
-
-
 @pytest.mark.parametrize("prepared, use_fusion", [(True, True), (True, False), (False, False)])
-def test_qwen3_attention_explicit_qknorm_rope_and_fallback(prepared, use_fusion):
+def test_qwen3_attention_explicit_qknorm_rope_and_fallback(monkeypatch, prepared, use_fusion):
     qkv = torch.arange(32, dtype=torch.bfloat16).reshape(2, 16)
     q, k, v = qkv.split((8, 4, 4), dim=-1)
     positions = torch.arange(2)
@@ -100,7 +67,8 @@ def test_qwen3_attention_explicit_qknorm_rope_and_fallback(prepared, use_fusion)
     if prepared:
         attention._qknorm_rope_fusion_state = prepared_state
 
-    output = _load_qwen3_forward(helper)(attention, positions, torch.empty(2, 8))
+    monkeypatch.setattr(qwen3, "maybe_fused_qknorm_rope", helper)
+    output = qwen3.AscendQwen3Attention.forward(attention, positions, torch.empty(2, 8))
 
     torch.testing.assert_close(output, q)
     if prepared:
@@ -118,7 +86,7 @@ def test_qwen3_attention_explicit_qknorm_rope_and_fallback(prepared, use_fusion)
 
 
 @pytest.mark.parametrize("use_mrope", [False, True])
-def test_qwen3_attention_skips_qk_norm_when_disabled(use_mrope):
+def test_qwen3_attention_skips_qk_norm_when_disabled(monkeypatch, use_mrope):
     qkv = torch.arange(32, dtype=torch.bfloat16).reshape(2, 16)
     q, k, v = qkv.split((8, 4, 4), dim=-1)
     positions = torch.arange(2)
@@ -140,7 +108,9 @@ def test_qwen3_attention_skips_qk_norm_when_disabled(use_mrope):
         o_proj=Mock(side_effect=lambda output: (output, None)),
     )
 
-    output = _load_qwen3_forward(helper, MRoPE)(attention, positions, torch.empty(2, 8))
+    monkeypatch.setattr(qwen3, "maybe_fused_qknorm_rope", helper)
+    monkeypatch.setattr(qwen3, "AscendMRotaryEmbedding", MRoPE)
+    output = qwen3.AscendQwen3MoeAttention.forward(attention, positions, torch.empty(2, 8))
 
     helper.assert_not_called()
     rotary.assert_called_once()
@@ -150,3 +120,25 @@ def test_qwen3_attention_skips_qk_norm_when_disabled(use_mrope):
     torch.testing.assert_close(rotary_k, k)
     torch.testing.assert_close(attention.attn.call_args.args[2], v)
     torch.testing.assert_close(output, q + 1)
+
+
+@pytest.mark.parametrize("use_sp", [False, True])
+@pytest.mark.parametrize(
+    "model_cls",
+    [qwen3_vl.AscendQwen3VLForConditionalGeneration, qwen3_vl.AscendQwen3VLMoeForConditionalGeneration],
+)
+def test_qwen3_vl_deepstack_sequence_parallel(monkeypatch, model_cls, use_sp):
+    model = model_cls.__new__(model_cls)
+    torch.nn.Module.__init__(model)
+    monkeypatch.setattr(qwen3_vl, "enable_sp", lambda: use_sp)
+    monkeypatch.setattr(qwen3_vl, "get_tensor_model_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(qwen3_vl, "get_tensor_model_parallel_rank", lambda: 1)
+
+    assert model._get_deepstack_input_embeds(4) is None
+    buffer = torch.arange(8).reshape(4, 2)
+    model.deepstack_input_embeds = [buffer]
+    model.deepstack_num_level = 1
+    model.deepstack_input_embeds_num_tokens = 4
+
+    result = model._get_deepstack_input_embeds(4)
+    torch.testing.assert_close(result["deepstack_input_embeds_0"], buffer[2:] if use_sp else buffer)

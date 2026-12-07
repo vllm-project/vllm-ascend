@@ -1,7 +1,21 @@
 from vllm import ModelRegistry
 
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+
 
 def register_model():
+    if get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PATCHES):
+        ModelRegistry.register_model("Qwen3ForCausalLM", "vllm_ascend.models.qwen3:AscendQwen3ForCausalLM")
+        ModelRegistry.register_model("Qwen3MoeForCausalLM", "vllm_ascend.models.qwen3:AscendQwen3MoeForCausalLM")
+        ModelRegistry.register_model(
+            "Qwen3VLForConditionalGeneration",
+            "vllm_ascend.models.qwen3_vl:AscendQwen3VLForConditionalGeneration",
+        )
+        ModelRegistry.register_model(
+            "Qwen3VLMoeForConditionalGeneration",
+            "vllm_ascend.models.qwen3_vl:AscendQwen3VLMoeForConditionalGeneration",
+        )
+
     ModelRegistry.register_model(
         "Lfm2VlForConditionalGeneration",
         "vllm_ascend.models.lfm2_vl:AscendLfm2VLForConditionalGeneration",
