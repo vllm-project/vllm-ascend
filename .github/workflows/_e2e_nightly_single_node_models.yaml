@@ -190,11 +190,9 @@ jobs:
         working-directory: /vllm-workspace/vllm-ascend
         env:
           MAX_JOBS: ${{ env.MAX_JOBS }}
-          PIP_EXTRA_INDEX_URL: "https://repo.huaweicloud.com/ascend/repos/pypi https://triton-ascend.osinfra.cn/pypi/simple https://download.pytorch.org/whl/cpu/"
         run: |
           git config --global --add safe.directory /vllm-workspace/vllm-ascend
-          pip install uc-manager
-          uv pip install -r requirements-nightly.txt
+          uv pip install --reinstall-package uc-manager -r requirements-nightly.txt
           # Keep the packages shipped by the image (torch/torch-npu/
           # torchvision/torchaudio, triton-ascend, memfabric/memcache) while still
           # installing the other runtime dependencies declared by requirements.txt.
