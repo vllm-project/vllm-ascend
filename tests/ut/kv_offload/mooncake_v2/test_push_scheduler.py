@@ -27,7 +27,11 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_scheduler import (
     DONE_RECVING_MSG,
     MooncakeSchedulerSendingThread,
 )
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_scheduler import MooncakePushConnectorScheduler
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_scheduler import (
+    ENGINE_CORE_REQUEST_ID_SUFFIX_LEN,
+    MooncakePushConnectorScheduler,
+    get_external_request_id,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import MooncakeMetaserverClient
 
 
@@ -320,6 +324,66 @@ def test_abort_before_dispatch_preserves_routing_without_pinning_blocks(producer
         remote_engine_id="d",
         remote_worker_addresses=((0, 0, 0, "tcp://127.0.0.1:9001"),),
     )
+
+
+@pytest.mark.parametrize(
+    ("request_id", "expected"),
+    [
+        ("", ""),
+        ("short", "short"),
+        # Exactly the suffix length: no complete suffix can be appended, so the id
+        # is returned unchanged rather than emptied.
+        ("123456789", "123456789"),
+        ("0123456789", "0"),
+        ("cmpl-parent-0-12345678", "cmpl-parent-0"),
+    ],
+)
+def test_external_request_id_strips_only_a_complete_engine_core_suffix(request_id: str, expected: str) -> None:
+    assert get_external_request_id(request_id) == expected
+    if len(request_id) > ENGINE_CORE_REQUEST_ID_SUFFIX_LEN:
+        assert get_external_request_id(request_id)
+
+
+@pytest.mark.parametrize(
+    ("request_id", "expected_external_id"),
+    [
+        # 9-character EngineCore suffix (dash plus 8 hex characters).
+        ("cmpl-parent-0-12345678", "cmpl-parent-0"),
+        # Malformed or short ids must reach the proxy unchanged, never as "".
+        ("short-7", "short-7"),
+        ("123456789", "123456789"),
+    ],
+)
+def test_metaserver_dispatch_guards_malformed_request_ids(
+    scheduler, metaserver, request_id: str, expected_external_id: str
+) -> None:
+    messages = []
+    received = threading.Event()
+
+    def handle(http_request):
+        messages.append(json.loads(http_request.content))
+        received.set()
+        return httpx.Response(200, json={"status": "ok"})
+
+    scheduler.metaserver_client = metaserver(handle)
+    request = SimpleNamespace(
+        request_id=request_id,
+        num_prompt_tokens=32,
+        kv_transfer_params={
+            "do_remote_prefill": True,
+            "metaserver": "http://proxy/v1/metaserver",
+            "num_computed_tokens": 16,
+        },
+    )
+    blocks = ([1, 2], [3, 4])
+    scheduler.update_state_after_alloc(request, SimpleNamespace(get_block_ids=lambda: blocks), 16)
+    assert received.wait(3)
+    scheduler.metaserver_client.executor.shutdown(wait=True)
+
+    assert len(messages) == 1
+    assert messages[0]["request_id"] == expected_external_id
+    # Workers retain the full D request ID for transfer and DONE routing.
+    assert messages[0]["remote_request_id"] == request_id
 
 
 @pytest.mark.parametrize("external_tokens", [0, 16])
