@@ -14,6 +14,13 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import moo
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import BatchResultShapeError
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend import MooncakeBackend
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import BufferDescriptor, MemoryLocation
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import KVCacheStoreRecvingThread
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
+    ChunkedTokenDatabase,
+    KeyMetadata,
+    LoadSpec,
+    ReqMeta,
+)
 
 
 def make_backend(store, staging=None):
@@ -104,8 +111,9 @@ def test_get_preserves_key_order_and_does_not_publish_short_host_read(registered
 def test_get_rejects_malformed_sdk_results(registered):
     bulk, sdk, host, _ = registered
     sdk.batch_get_into_multi_buffers.return_value = []
-    with pytest.raises(BatchResultShapeError, match="0 results for 1"):
+    with pytest.raises(mooncake_staging.MooncakeStoreUnavailableError, match="0 results for 1") as error:
         bulk.get(["bad"], [[ctypes.addressof(host)]], [[8]], memory_location=MemoryLocation.HOST)
+    assert isinstance(error.value.__cause__, BatchResultShapeError)
     assert host.raw[:8] == b"........"
     sdk.close.assert_called_once_with()
 
@@ -241,8 +249,7 @@ def test_backend_close_waits_for_timeout_shutdown_and_host_copy(registered, monk
             assert not staging._recv.buffer.closed
 
             finish_close.set()
-            with pytest.raises(RuntimeError, match="completion unconfirmed"):
-                failed_get.result(timeout=5)
+            assert failed_get.result(timeout=5) is None
             with pytest.raises(TimeoutError):
                 shutdown.result(timeout=0.1)
             assert not staging._recv.buffer.closed
@@ -361,8 +368,7 @@ def test_forward_after_timeout_preserves_failed_receipt_without_reinitializing_s
     connector.connector_worker.get_finished.return_value = (set(), set())
     connector.connector_worker.get_failed_requests.side_effect = [{"failed"}, set()]
     try:
-        with pytest.raises(RuntimeError, match="completion unconfirmed"):
-            staging.get(["page"], [[ctypes.addressof(device)]], [[8]], memory_location=MemoryLocation.DEVICE)
+        assert backend.get(["page"], [[ctypes.addressof(device)]], [[8]], memory_location=MemoryLocation.DEVICE) is None
         assert backend.store is None
         assert backend.transfers_disabled
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
@@ -382,6 +388,70 @@ def test_forward_after_timeout_preserves_failed_receipt_without_reinitializing_s
         sdk.close.assert_called_once_with()
     finally:
         staging.close()
+
+
+def test_retired_store_fails_queued_reads_without_stopping_receiver(registered, monkeypatch):
+    staging, sdk, host, device = registered
+    backend = make_backend(sdk, staging)
+    monkeypatch.setattr(backend, "set_device", Mock())
+    monkeypatch.setattr(backend, "_build_replicate_config", Mock(return_value=object()))
+    db = ChunkedTokenDatabase([KeyMetadata("m", 0, 0, 0, group) for group in (0, 1)], [16, 16], None)
+    db.set_group_buffers(
+        {0: [ctypes.addressof(host)], 1: [ctypes.addressof(device)]}, {0: [8], 1: [8]}, {0: [8], 1: [8]}
+    )
+    receiver = KVCacheStoreRecvingThread(backend, db, 16, tp_rank=0, host_memory_group_ids=frozenset({0}))
+    draining = threading.Event()
+    release_shutdown = threading.Event()
+    completions = {name: threading.Event() for name in ("current", "queued", "after")}
+
+    def close_store():
+        draining.set()
+        assert release_shutdown.wait(5)
+
+    def add_request(name):
+        receiver.add_request(
+            ReqMeta(
+                req_id=name,
+                token_len_chunk=16,
+                block_ids_by_group=[[1], [1]],
+                kv_cache_group_ids=[0, 1],
+                block_hashes=[b"h0"],
+                load_spec=LoadSpec(0, 16, can_load=True, token_len=16),
+            )
+        )
+
+    finish_failed = receiver._finish_failed_receives
+
+    def record_completion(requests):
+        finish_failed(requests)
+        for request in requests:
+            completions[request.req_id].set()
+
+    sdk.close.side_effect = close_store
+    sdk.batch_get_into_multi_buffers.return_value = [-800]
+    monkeypatch.setattr(receiver, "_finish_failed_receives", record_completion)
+    receiver.start()
+    try:
+        add_request("current")
+        assert draining.wait(5)
+        add_request("queued")
+        assert backend.put(["page"], [[ctypes.addressof(host)]], [[8]], memory_location=MemoryLocation.HOST) is False
+        assert not completions["current"].is_set()
+        release_shutdown.set()
+        assert completions["queued"].wait(5)
+        add_request("after")
+        assert completions["after"].wait(5)
+        assert receiver.is_alive()
+        receiver.raise_if_failed()
+        request_ids = set(completions)
+        assert receiver.get_and_clear_receive_results(request_ids, set()) == (request_ids, request_ids)
+        sdk.batch_get_into_multi_buffers.assert_called_once()
+        sdk.batch_put_from_multi_buffers.assert_not_called()
+        sdk.close.assert_called_once_with()
+    finally:
+        release_shutdown.set()
+        receiver.stop()
+        receiver.join(timeout=5)
 
 
 def test_missing_object_does_not_disable_store(registered):
@@ -631,8 +701,8 @@ def test_registration_rollback_keeps_mappings_until_store_closes(
 
     def fail_device_registration(ptr, size):
         assert backend.exists(["key"]) == [0]
-        with pytest.raises(RuntimeError, match="Store disabled"):
-            backend.get(["key"], [[200]], [[8]], memory_location=MemoryLocation.DEVICE)
+        assert backend.get(["key"], [[200]], [[8]], memory_location=MemoryLocation.DEVICE) is None
+        sdk.batch_get_into_multi_buffers.assert_not_called()
         return -600 if ptr == device_buffers[-1].address else 0
 
     def close_store():

@@ -843,20 +843,34 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
             addrs, sizes, _ = self._prepare_value(0, page, [], kv_cache_group_id=group, block_id=block)
             if not addrs or len(addrs) != len(sizes):
                 raise ValueError("Boundary state has no transferable buffers")
-            boundary_values[key] = (addrs, sizes)
+            boundary_values[key] = (group, addrs, sizes)
         keys = list(boundary_values)
         missing_indices = self._get_missing_indices(keys)
         if not missing_indices:
             return True
-        keys = [keys[index] for index in missing_indices]
-        adds = [boundary_values[key][0] for key in keys]
-        sizes = [boundary_values[key][1] for key in keys]
-        result = self.m_store.put(keys, adds, sizes)
-        if isinstance(result, list):
-            if len(result) != len(keys) or not all(result):
+        batches: dict[MemoryLocation | None, tuple[list[str], list[list[int]], list[list[int]]]] = {}
+        for index in missing_indices:
+            key = keys[index]
+            group, addrs, sizes = boundary_values[key]
+            location = None
+            if self.host_memory_group_ids:
+                location = MemoryLocation.HOST if group in self.host_memory_group_ids else MemoryLocation.DEVICE
+            batch_keys, batch_addrs, batch_sizes = batches.setdefault(location, ([], [], []))
+            batch_keys.append(key)
+            batch_addrs.append(addrs)
+            batch_sizes.append(sizes)
+        for location, (batch_keys, batch_addrs, batch_sizes) in batches.items():
+            if location is None:
+                result = self.m_store.put(batch_keys, batch_addrs, batch_sizes)
+            else:
+                result = self.m_store.put(batch_keys, batch_addrs, batch_sizes, memory_location=location)
+                if result is None:
+                    return False
+            if isinstance(result, list):
+                if len(result) != len(batch_keys) or not all(result):
+                    return False
+            elif result is False:
                 return False
-        elif result is False:
-            return False
         return True
 
     def _build_cpu_stored_events(

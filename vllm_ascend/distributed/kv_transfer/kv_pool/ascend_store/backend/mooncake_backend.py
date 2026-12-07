@@ -29,7 +29,10 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base impor
     set_scheduler_device,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import LayerwiseKeyBuilder
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_staging import MooncakeHostStaging
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_staging import (
+    MooncakeHostStaging,
+    MooncakeStoreUnavailableError,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
     BufferDescriptor,
     MemoryLocation,
@@ -828,7 +831,10 @@ class MooncakeBackend(Backend):
         if staging is not None:
             if memory_location is None:
                 raise ValueError("Mooncake mixed bulk PUT requires an explicit memory location")
-            return staging.put(keys, addrs, sizes, self._build_replicate_config(), memory_location=memory_location)
+            try:
+                return staging.put(keys, addrs, sizes, self._build_replicate_config(), memory_location=memory_location)
+            except MooncakeStoreUnavailableError:
+                return False
         if memory_location is MemoryLocation.HOST:
             raise RuntimeError("Mooncake Host buffers have not been registered")
         self.ensure_initialized()
@@ -876,7 +882,12 @@ class MooncakeBackend(Backend):
         if staging is not None:
             if memory_location is None:
                 raise ValueError("Mooncake mixed bulk GET requires an explicit memory location")
-            return staging.get(keys, addrs, sizes, memory_location=memory_location)
+            try:
+                return staging.get(keys, addrs, sizes, memory_location=memory_location)
+            except MooncakeStoreUnavailableError:
+                # The triggering call has drained the SDK. Unsubmitted calls
+                # also reach this path, including while the SDK is still draining.
+                return None
         if memory_location is MemoryLocation.HOST:
             raise RuntimeError("Mooncake Host buffers have not been registered")
         if self._lazy_init and not self._store_initialized:

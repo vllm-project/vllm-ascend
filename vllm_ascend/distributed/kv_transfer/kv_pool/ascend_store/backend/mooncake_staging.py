@@ -36,8 +36,8 @@ class _StoreState(Enum):
     CLOSE_FAILED = auto()
 
 
-class _StoreUnavailableError(RuntimeError):
-    pass
+class MooncakeStoreUnavailableError(RuntimeError):
+    """A staged Store is unavailable or retired after a failed transfer."""
 
 
 class _HostStaging:
@@ -157,7 +157,7 @@ class MooncakeHostStaging:
 
     def _require_open(self) -> None:
         if self.transfers_disabled:
-            raise _StoreUnavailableError("Mooncake Store disabled")
+            raise MooncakeStoreUnavailableError("Mooncake Store disabled")
 
     def _call_store(self, call: Callable[[], _Result], *, transfer: bool = False) -> _Result:
         with self._store_state_changed:
@@ -166,9 +166,12 @@ class MooncakeHostStaging:
         transfer_unconfirmed = False
         try:
             return call()
-        except Exception:
-            transfer_unconfirmed = transfer
-            raise
+        except Exception as exc:
+            if not transfer:
+                raise
+            transfer_unconfirmed = True
+            logger.warning("Retiring Mooncake Store after an unconfirmed transfer: %s", exc)
+            raise MooncakeStoreUnavailableError(str(exc)) from exc
         finally:
             self._finish_store_call(transfer_unconfirmed)
 
@@ -213,7 +216,7 @@ class MooncakeHostStaging:
     def exists(self, keys: list[str]) -> list[int]:
         try:
             return self._call_store(lambda: self.store.batch_is_exist(keys))
-        except _StoreUnavailableError:
+        except MooncakeStoreUnavailableError:
             return [0] * len(keys)
 
     def remove_all(self) -> int:

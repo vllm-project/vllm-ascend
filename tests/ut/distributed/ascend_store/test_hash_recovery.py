@@ -4,16 +4,18 @@
 import ctypes
 import importlib
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import pytest
 import torch
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.sched.output import KVConnectorBlockState
 from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec, MambaSpec
+from vllm.v1.outputs import KVConnectorOutput
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import coordinator, metadata
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import MemoryLocation
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.in_flight_save_blocks import InFlightSaveBlockTracker
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import KVCacheStoreSendingThread
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import KVPoolScheduler
@@ -317,6 +319,38 @@ def test_finished_partial_tail_rejects_unusable_handoff(finishing_tail, offloads
     scheduler._block_pool.touch.assert_not_called()
 
 
+def test_store_retirement_releases_only_unsubmitted_tail(finishing_tail):
+    scheduler, request = finishing_tail
+    tables = ([1, 2, 3, 4], [50])
+    tracker = scheduler._in_flight_save_blocks
+    dispatched = metadata.ReqMeta("dispatched", can_save=True, boundary_puts=[metadata.BoundaryPut(1, 51, 44)])
+    tracker.retain(dispatched, scheduler._block_pool)
+    scheduler.register_finished_partial_tail(request, tables, [(1, 50, 44)])
+    queued_event = scheduler._finished_partial_tail_metas["tail"].event_id
+    scheduler.update_connector_output(
+        KVConnectorOutput(
+            kv_connector_worker_meta=metadata.AscendStoreKVConnectorWorkerMetadata(
+                {dispatched.event_id: 1}, transfers_disabled=True
+            )
+        )
+    )
+    assert not scheduler._finished_partial_tail_metas
+    assert queued_event not in tracker.sending_events
+    assert tracker.sending_events == {dispatched.event_id: 1}
+    scheduler._block_pool.free_blocks.assert_called_once_with([50, 3])
+
+    scheduler.register_finished_partial_tail(request, tables, [(1, 50, 44)])
+    assert not scheduler._finished_partial_tail_metas
+    assert scheduler._block_pool.touch.call_count == 2
+    scheduler.update_connector_output(
+        KVConnectorOutput(
+            kv_connector_worker_meta=metadata.AscendStoreKVConnectorWorkerMetadata({dispatched.event_id: 1})
+        )
+    )
+    assert not tracker.has_pending_work()
+    scheduler._block_pool.free_blocks.assert_called_with([51])
+
+
 def test_current_save_tables_are_refreshed_without_mamba_offloads():
     scheduler = object.__new__(KVPoolScheduler)
     req_meta = metadata.ReqMeta(req_id="dense", token_len_chunk=16, can_save=True)
@@ -445,6 +479,7 @@ def test_aligned_boundary_put_uses_exact_state_without_positional_mamba_save(par
 )
 def test_boundary_put_reuses_backend_exists_policy_and_deduplicates(requires_exists, exists, expected_keys):
     send = object.__new__(KVCacheStoreSendingThread)
+    send.host_memory_group_ids = frozenset()
     send.token_database = SimpleNamespace(hash_block_size=4, _get_key_prefix=lambda group: f"g{group}-")
     send.m_store = SimpleNamespace(
         requires_exists_before_put=requires_exists,
@@ -468,3 +503,23 @@ def test_boundary_put_reuses_backend_exists_policy_and_deduplicates(requires_exi
         send.m_store.put.assert_not_called()
     if not requires_exists:
         send.m_store.exists.assert_not_called()
+
+
+@pytest.mark.parametrize("device_result", [[True], [False], [], None])
+def test_mixed_boundary_put_routes_host_and_device_and_checks_results(device_result):
+    send = object.__new__(KVCacheStoreSendingThread)
+    send.host_memory_group_ids = frozenset({0})
+    send.token_database = SimpleNamespace(hash_block_size=4, _get_key_prefix=lambda group: f"g{group}-")
+    send.m_store = SimpleNamespace(requires_exists_before_put=False, put=Mock(side_effect=[[True], device_result]))
+    send._get_block_size = Mock(return_value=16)
+    send._prepare_value = Mock(side_effect=lambda *args, block_id, **kwargs: ([block_id * 100], [16], block_id))
+    req = metadata.ReqMeta(
+        "boundary",
+        block_hashes=[BlockHash(bytes([1]) * 8), BlockHash(bytes([2]) * 8)],
+        boundary_puts=[metadata.BoundaryPut(0, 1, 4), metadata.BoundaryPut(1, 2, 8)],
+    )
+    assert send._store_boundary_puts(req) is (device_result == [True])
+    assert send.m_store.put.call_args_list == [
+        call(["g0-0101010101010101"], [[100]], [[16]], memory_location=MemoryLocation.HOST),
+        call(["g1-0202020202020202"], [[200]], [[16]], memory_location=MemoryLocation.DEVICE),
+    ]

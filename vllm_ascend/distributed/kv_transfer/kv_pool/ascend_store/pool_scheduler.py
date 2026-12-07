@@ -904,6 +904,11 @@ class KVPoolScheduler(BaseKVPoolScheduler):
             if meta.transfers_disabled and not self._store_transfers_disabled:
                 self._store_transfers_disabled = True
                 logger.warning("Disabling HiSparse AscendStore transfers because a worker's Store is unavailable.")
+                # These saves hold source refs but have never reached a worker.
+                for req_meta in self._finished_partial_tail_metas.values():
+                    assert req_meta.event_id is not None and self._block_pool is not None
+                    self._in_flight_save_blocks.cancel_unsubmitted(req_meta.event_id, self._block_pool)
+                self._finished_partial_tail_metas.clear()
             if self._block_pool is not None:
                 self._in_flight_save_blocks.complete(meta.completed_events, self._block_pool)
 
@@ -1015,7 +1020,7 @@ class KVPoolScheduler(BaseKVPoolScheduler):
         partial_tail_offloads: list[tuple[int, int, int]],
     ) -> bool:
         """Queue and pin a finish-time tail for the next connector step."""
-        if not self.can_put or not partial_tail_offloads:
+        if self._store_transfers_disabled or not self.can_put or not partial_tail_offloads:
             return False
         tracker = self._request_trackers.get(request.request_id)
         if tracker is None or not any(block_ids):

@@ -61,12 +61,20 @@ class InFlightSaveBlockTracker:
                 self.sending_events[event_id] = total
                 continue
 
-            block_ids = self.sending_blocks.pop(event_id, [])
-            del self.sending_events[event_id]
-            if block_ids:
-                logger.debug("event %s free blocks: %s", event_id, block_ids)
-                # Release the tail first so a shared prefix reaches the eviction queue last.
-                block_pool.free_blocks([block_pool.blocks[block_id] for block_id in reversed(block_ids)])
+            self._release(event_id, block_pool)
+
+    def cancel_unsubmitted(self, event_id: int, block_pool: BlockPool) -> None:
+        """Release a save that the scheduler owns and has never sent to workers."""
+        assert self.sending_events[event_id] == 0
+        self._release(event_id, block_pool)
+
+    def _release(self, event_id: int, block_pool: BlockPool) -> None:
+        block_ids = self.sending_blocks.pop(event_id, [])
+        del self.sending_events[event_id]
+        if block_ids:
+            logger.debug("event %s free blocks: %s", event_id, block_ids)
+            # Release the tail first so a shared prefix reaches the eviction queue last.
+            block_pool.free_blocks([block_pool.blocks[block_id] for block_id in reversed(block_ids)])
 
     def has_pending_work(self) -> bool:
         return bool(self.sending_events)
