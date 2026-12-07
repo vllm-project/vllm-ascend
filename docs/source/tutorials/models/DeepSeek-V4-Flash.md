@@ -284,7 +284,7 @@ Single-node deployment completes both Prefill and Decode within the same node. T
         --max-model-len 800000 \
         --max-num-batched-tokens 8192 \
         --served-model-name dsv4 \
-        --gpu-memory-utilization 0.9 \
+        --gpu-memory-utilization 0.95 \
         --max-num-seqs 32 \
         --data-parallel-size 1 \
         --tensor-parallel-size 8 \
