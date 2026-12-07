@@ -25,6 +25,7 @@ from vllm_ascend.attention.utils import (
     get_flashmla_ops,
     get_quant_flashmla_ops,
 )
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
 
 from .a3_mla_sink import A3MLAAdapter
@@ -143,9 +144,9 @@ def split_flashmla_requests(common) -> tuple[int, int, int, int]:
     return first_prefill, request_count - first_prefill, decode_tokens, common.num_actual_tokens - decode_tokens
 
 
-def split_flashmla_cache(cache: torch.Tensor, latent_dim: int) -> tuple[torch.Tensor, torch.Tensor]:
+def split_flashmla_cache(cache: torch.Tensor, latent_dim: int, *, quantized: bool) -> tuple[torch.Tensor, torch.Tensor]:
     """Expose NoPE and RoPE slices without changing physical page strides."""
-    if cache.ndim == 5 and cache.dtype == torch.float8_e4m3fn and cache.shape[1:] == (1, 18, 128, 32):
+    if quantized and cache.ndim == 5 and cache.dtype == torch.float8_e4m3fn and cache.shape[1:] == (1, 18, 128, 32):
         return cache[:, :, : latent_dim // 32], cache[:, :, latent_dim // 32 :]
     return cache[..., :latent_dim], cache[..., latent_dim:]
 
@@ -382,6 +383,7 @@ class QuantFlashMLAImpl:
     config: QuantFlashMLAConfig
     attention_op: Callable
     metadata_op: Callable
+    fast_metadata_op: Callable | None = None
 
     @classmethod
     def load(cls, config: QuantFlashMLAConfig) -> "QuantFlashMLAImpl":
@@ -395,6 +397,17 @@ class QuantFlashMLAImpl:
         attention_op, metadata_op = available_ops
         return cls(config, attention_op, metadata_op)
 
+    @staticmethod
+    def select_fast_metadata_op(impl, dcp_size):
+        """Admit the validated local draft topologies independently of the attention kernel."""
+        if not is_950() or impl.use_pcp or impl.vllm_config.kv_transfer_config is not None:
+            return None
+        if (dcp_size, impl.num_heads) == (1, 96):
+            return getattr(torch.ops._C_ascend, "qmla_fast_meta", None)
+        if (dcp_size, impl.num_heads) == (8, 12) and impl.pcp_group.world_size == 1:
+            return getattr(torch.ops._C_ascend, "dcp_fast_flash_mla_meta", None)
+        return None
+
     def build_metadata(
         self,
         cache_seqlens: torch.Tensor,
@@ -407,21 +420,19 @@ class QuantFlashMLAImpl:
     ) -> torch.Tensor:
         """Build the AICPU/device tiling schedule for the current batch."""
         _check_lengths(cache_seqlens, cu_seqlens_q, seqused_q)
-        if self.config.num_heads in (12, 96) and seqused_q is not None:
-            name = "dcp_fast_flash_mla_meta" if self.config.return_softmax_lse else "qmla_fast_meta"
-            op = getattr(torch.ops._C_ascend, name, None)
-            if op is not None:
-                args = (
-                    cache_seqlens.contiguous(),
-                    cu_seqlens_q.contiguous(),
-                    seqused_q.contiguous(),
-                    self.config.num_heads,
-                )
-                if out is not None and hasattr(op, "out"):
-                    op.out(*args, out=out)
-                    return out
-                schedule = op(*args)
-                return schedule if out is None else out.copy_(schedule)
+        op = self.fast_metadata_op
+        if op is not None:
+            args = (
+                cache_seqlens.contiguous(),
+                cu_seqlens_q.contiguous(),
+                seqused_q.contiguous() if seqused_q is not None else None,
+                self.config.num_heads,
+            )
+            if out is not None and hasattr(op, "out"):
+                op.out(*args, out=out)
+                return out
+            schedule = op(*args)
+            return schedule if out is None else out.copy_(schedule)
         schedule = self.metadata_op(
             cache_seqlens,
             self.config.num_heads,
@@ -576,6 +587,8 @@ class FlashMLAMetadataBuilder:
                     sliding_window=window,
                 )
             )
+        elif isinstance(adapter, QuantFlashMLAImpl) and device.type == "npu":
+            adapter = replace(adapter, fast_metadata_op=adapter.select_fast_metadata_op(impl, self.dcp_size))
         self._query_position_limit: tuple[torch.Tensor, int] | None = None
         self.current_adapter = adapter
         self.adapters = {True: adapter}

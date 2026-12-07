@@ -528,7 +528,7 @@ def store_mla_draft_context_kv(
             if isinstance(cache, torch.Tensor):
                 rank = attn.impl.kv_lora_rank
                 assert rank is not None
-                cache = split_flashmla_cache(cache, rank)
+                cache = split_flashmla_cache(cache, rank, quantized=getattr(attn.impl, "use_quant_flashmla", False))
             if attn.impl._cache_requires_prolog_v3_writer(cache):
                 attn.impl.exec_context_kv_prolog_v3(context_states, cos, sin, cache, slots)
                 continue

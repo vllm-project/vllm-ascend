@@ -94,7 +94,7 @@ from vllm_ascend.core.kv_cache_interface import (
     get_kv_cache_compression_ratio,
     requires_padded_page_layout,
 )
-from vllm_ascend.device.device_config import is_950
+from vllm_ascend.device.quant_flashmla_cache import flashmla_cache_shape
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import KV_CACHE_BUFFER_ALIGNMENT
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     allocate_cache_backing,
@@ -1974,27 +1974,15 @@ def _reshape_kv_cache_v2(
                     kv_cache_spec.num_kv_heads,
                 )
                 nope_dim, rope_dim = _get_attention_kv_cache_dims(layer_name, kv_cache_spec)
-                fused_dim = nope_dim + rope_dim
 
                 attn_impl = vllm_config.compilation_config.static_forward_context[layer_name].impl
                 if attn_impl.use_flashmla:
-                    cache_shape: tuple[int, ...] = (*component_shape, fused_dim)
-                    if (
-                        getattr(attn_impl, "use_quant_flashmla", False)
-                        and is_950()
-                        and kv_cache_spec.is_draft
-                        and not attn_impl.use_pcp
-                        and (attn_impl.num_heads == 96 or (attn_impl.use_dcp and attn_impl.num_heads == 12))
-                        and kv_cache_spec.dtype == torch.float8_e4m3fn
-                        and (kv_cache_spec.num_kv_heads, nope_dim, rope_dim) == (1, 512, 64)
-                        and vllm_config.kv_transfer_config is None
-                        and kernel_block_size == 128
-                    ):
-                        # Persist each FP8 row in 32-byte fragments consumed directly by the Cube.
-                        cache_shape = (component_shape[0], 1, fused_dim // 32, kernel_block_size, 32)
+                    shape = flashmla_cache_shape(
+                        attn_impl, kv_cache_spec, component_shape, nope_dim, rope_dim, vllm_config
+                    )
                     fused_cache = make_page_strided_cache_view(
                         single_raw_mla_cache,
-                        cache_shape,
+                        shape,
                         kv_cache_spec.dtype,
                         slot_bytes,
                     )
