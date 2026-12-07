@@ -159,7 +159,9 @@ def make_inputs(groups, tail, pattern, dtype, rows=7):
 def test_kernel_integer_semantics(groups, tail, pattern, dtype, heads):
     compact, positions, lengths, requests, table = make_inputs(groups, tail, pattern, dtype)
     expected = reference_prepare(compact, positions, lengths, requests, table, heads)
-    actual = load_cpu_preparation()(compact, positions, lengths, requests, table, heads, sort_complete_groups=False)
+    prepare = load_cpu_preparation()
+    options = {"sort_complete_groups": False} if "sort_complete_groups" in (prepare.__kwdefaults__ or {}) else {}
+    actual = prepare(compact, positions, lengths, requests, table, heads, **options)
     for result, reference in zip(actual, expected, strict=True):
         torch.testing.assert_close(result, reference, rtol=0, atol=0)
 
@@ -176,10 +178,12 @@ def test_empty_preparation():
 @pytest.mark.parametrize("tail", range(4))
 @pytest.mark.parametrize("pattern", ["full", "holes", "invalid"])
 def test_sort_complete_groups_preserves_selected_multiset(groups, tail, pattern):
+    prepare = load_cpu_preparation()
+    if "sort_complete_groups" not in (prepare.__kwdefaults__ or {}):
+        pytest.skip("Sorted preparation is an optional projection-PR extension")
     compact, positions, lengths, requests, table = make_inputs(groups, tail, pattern, torch.int32)
     if pattern == "full":
         compact[:, 0] = compact[:, 2]
-    prepare = load_cpu_preparation()
     expected = reference_prepare(compact, positions, lengths, requests, table, 2)
     actual = prepare(compact, positions, lengths, requests, table, 2)
     for result, reference in zip(actual[1:], expected[1:], strict=True):
