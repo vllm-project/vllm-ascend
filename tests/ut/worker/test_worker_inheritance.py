@@ -263,9 +263,10 @@ def worker_constructor(monkeypatch):
         "get_ascend_config",
         Mock(
             return_value=SimpleNamespace(
+                enable_cpu_binding=False,
                 ascend_compilation_config=SimpleNamespace(
                     enable_npugraph_ex=False, enable_static_kernel=False, enable_super_kernel=False
-                )
+                ),
             )
         ),
     )

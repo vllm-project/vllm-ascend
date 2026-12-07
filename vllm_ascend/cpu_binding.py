@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 
+import ctypes
 import os
 import platform
 import shutil
@@ -26,6 +27,8 @@ ASCEND_RT_VISIBLE_DEVICES = os.getenv("ASCEND_RT_VISIBLE_DEVICES")
 
 TOPO_AFFINITY_MODE = CPUBindingMode.TOPO_AFFINITY.value
 GLOBAL_SLICE_MODE = CPUBindingMode.GLOBAL_SLICE.value
+MPOL_PREFERRED = 1
+MAX_MEMPOLICY_NODES = 64
 
 
 def is_arm_cpu() -> bool:
@@ -39,6 +42,10 @@ def is_arm_cpu() -> bool:
         arch,
     )
     return False
+
+
+def is_x86_cpu() -> bool:
+    return platform.machine().lower() in {"x86_64", "amd64"}
 
 
 def execute_command(cmd: list[str]) -> tuple[str, int]:
@@ -534,6 +541,16 @@ class CpuAlloc:
 
     def build_cpu_pools(self) -> bool:
         self.build_cpu_node_map()
+        if is_x86_cpu():
+            allowed_cpu_set = set(self.device_info.allowed_cpus)
+            target_cpus = [
+                cpu for cpu in self.device_info.npu_affinity.get(self.current_npu, []) if cpu in allowed_cpu_set
+            ]
+            if not target_cpus:
+                logger.warning("Skipping x86_64 host NUMA binding: no allowed CPUs for npu=%s.", self.current_npu)
+                return False
+            self.npu_cpu_pool[self.current_npu] = target_cpus
+            return True
 
         mode = self._binding_mode()
         logger.info(
@@ -590,7 +607,7 @@ class CpuAlloc:
         self.npu_cpu_pool = {npu: final[npu] for npu in self.device_info.running_npu_list}
 
     def allocate(self) -> None:
-        if self._uses_cluster_cpu_topology():
+        if self._uses_cluster_cpu_topology() or is_x86_cpu():
             self._allocate_ascend_950_roles()
             return
         self._allocate_default_roles()
@@ -621,6 +638,11 @@ class CpuAlloc:
 
     def print_plan(self) -> None:
         logger.info("The CPU allocation plan is as follows:")
+        if is_x86_cpu():
+            logger.info(
+                "x86_64 NPU%s: worker=[%s]", self.current_npu, " ".join(map(str, self.assign_main[self.current_npu]))
+            )
+            return
         if self._uses_cluster_cpu_topology():
             self._print_ascend_950_plan(self.current_npu)
             return
@@ -636,6 +658,20 @@ class CpuAlloc:
         rel = str(self.assign_rel[current_npu]) if self.assign_rel[current_npu] else ""
         logger.info("NPU%s: main=[%s]  acl=[%s]  release=[%s]", current_npu, main, acl, rel)
 
+    @staticmethod
+    def _set_preferred_mempolicy(numa_node: int) -> None:
+        if not 0 <= numa_node < MAX_MEMPOLICY_NODES:
+            return
+        try:
+            libnuma = ctypes.CDLL("libnuma.so.1", use_errno=True)
+            libnuma.set_mempolicy.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_ulong), ctypes.c_ulong]
+            libnuma.set_mempolicy.restype = ctypes.c_long
+            mask = ctypes.c_ulong(1 << numa_node)
+            rc = int(libnuma.set_mempolicy(MPOL_PREFERRED, ctypes.byref(mask), MAX_MEMPOLICY_NODES))
+            logger.info("[mempolicy] NUMA [%s] MPOL_PREFERRED (rc=%s)", numa_node, rc)
+        except (OSError, AttributeError):
+            logger.info("libnuma.so.1 is not available, skipping NUMA mempolicy binding.")
+
     def bind_memory(self, pid: str, npu: int) -> None:
         def _get_npu_numa_node(npu_id: int) -> int | None:
             cpu_pool = self.npu_cpu_pool.get(npu_id, [])
@@ -643,6 +679,12 @@ class CpuAlloc:
                 return None
             anchor_cpu = cpu_pool[0]
             return self.cpu_node.get(anchor_cpu)
+
+        if is_x86_cpu():
+            target_numa = _get_npu_numa_node(npu)
+            if target_numa is not None:
+                self._set_preferred_mempolicy(target_numa)
+            return
 
         if not shutil.which("migratepages"):
             logger.info("The 'migratepages' command is not available, skipping memory binding.")
@@ -671,7 +713,7 @@ class CpuAlloc:
         )
 
     def bind_threads(self) -> None:
-        if self._uses_cluster_cpu_topology():
+        if self._uses_cluster_cpu_topology() or is_x86_cpu():
             self.bind_ascend_950_threads()
             return
         self._bind_default_threads()
@@ -691,6 +733,8 @@ class CpuAlloc:
         self.bind(main_pid, self.assign_main[self.current_npu], True)
 
     def bind_npu_irq(self) -> None:
+        if is_x86_cpu():
+            return
         if not self._reserve_irq_cpus():
             logger.info("[irq] IRQ binding skipped on Ascend 950.")
             return
@@ -795,9 +839,11 @@ class CpuAlloc:
         self.bind_npu_irq()
 
 
-def bind_cpus(rank_id: int, npu_id: int, *, migrate_memory: bool = True) -> None:
-    if not is_arm_cpu():
-        logger.info("CPU binding skipped: non-ARM CPU detected.")
+def bind_cpus(rank_id: int, npu_id: int, *, migrate_memory: bool = True, early: bool = False) -> None:
+    if early and not is_x86_cpu():
+        return
+    if not (is_arm_cpu() or is_x86_cpu()):
+        logger.info_once("CPU binding skipped: unsupported CPU architecture (%s).", platform.machine())
         return
     binder = CpuAlloc(rank_id, npu_id=npu_id)
     binder.run_all(migrate_memory=migrate_memory)

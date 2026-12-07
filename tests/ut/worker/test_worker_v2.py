@@ -160,9 +160,10 @@ class TestNPUWorkerV2(TestBase):
             patch(
                 "vllm_ascend.worker.worker.get_ascend_config",
                 return_value=SimpleNamespace(
+                    enable_cpu_binding=False,
                     ascend_compilation_config=SimpleNamespace(
                         enable_static_kernel=False, enable_super_kernel=False, enable_npugraph_ex=False
-                    )
+                    ),
                 ),
             ),
             patch("vllm_ascend.worker.worker.init_workspace_manager"),

@@ -818,9 +818,10 @@ class TestNPUWorker(TestBase):
             patch(
                 "vllm_ascend.worker.worker.get_ascend_config",
                 return_value=SimpleNamespace(
+                    enable_cpu_binding=False,
                     ascend_compilation_config=SimpleNamespace(
                         enable_static_kernel=False, enable_super_kernel=False, enable_npugraph_ex=False
-                    )
+                    ),
                 ),
             ),
             patch("vllm_ascend.worker.worker.init_workspace_manager"),
@@ -839,6 +840,31 @@ class TestNPUWorker(TestBase):
         mm_encoder_runner.assert_called_once_with(worker.vllm_config, device)
         self.assertIs(worker.model_runner, mm_encoder_runner.return_value)
         report_usage_stats.assert_not_called()
+
+    def test_bind_cpus_early_and_post_warmup(self):
+        from vllm_ascend.worker.worker import NPUWorker
+
+        worker = NPUWorker.__new__(NPUWorker)
+        worker.local_rank = 1
+        worker.vllm_config = SimpleNamespace(engram_config=SimpleNamespace(cpu_offload=True))
+
+        with (
+            patch(
+                "vllm_ascend.worker.worker.current_platform.device_id_to_physical_device_id",
+                return_value=5,
+            ),
+            patch("vllm_ascend.worker.worker.bind_cpus") as mock_bind_cpus,
+        ):
+            worker._bind_cpus(early=True)
+            worker._bind_cpus()
+
+        self.assertEqual(
+            mock_bind_cpus.call_args_list,
+            [
+                unittest.mock.call(1, npu_id=5, migrate_memory=False, early=True),
+                unittest.mock.call(1, npu_id=5, migrate_memory=False, early=False),
+            ],
+        )
 
     def test_memory_utilization_resolves_default_and_preserves_explicit_budget(self):
         from vllm_ascend.worker.worker import NPUWorker
