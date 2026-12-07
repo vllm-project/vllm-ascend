@@ -82,7 +82,67 @@ class AscendKDARecoverSSMMetadataBuilder(KimiK3KDAMetadataBuilder):
             )
         self._build_conv_metadata(m, metadata, num_decode_draft_tokens_cpu)
         metadata.pcp_context = getattr(common_attn_metadata, "pcp_context", None)
+        self._stage_deferred_replay(m, metadata, num_decode_draft_tokens_cpu)
         return metadata
+
+    def _stage_deferred_replay(self, m, metadata, num_decode_draft_tokens_cpu):
+        """Stage the fused-replay plan the captured verify folds in place.
+
+        A prefilling row builds its state from scratch (a newcomer, resume or
+        recompute), so its request slot's leftover deferral belongs to a
+        departed request and is dropped; continuous decodes never prefill, so
+        a merely starved request keeps its pending count.
+        """
+        context = self._get_recoverssm_context()
+        if m.is_prefilling is not None and m.req_idx is not None and bool(m.is_prefilling.any()):
+            slots = torch.as_tensor(m.req_idx)[m.is_prefilling].unique()
+            context.clear_request_slots(slots.to(context.replay_pending.device))
+        commit = metadata.recoverssm_commit
+        if commit is None:
+            return
+        eager = self._eager_boundary_mask(m, metadata, num_decode_draft_tokens_cpu)
+        context.stage_replay(
+            metadata.num_spec_decodes,
+            commit.request_indices,
+            commit.state_indices[:, 0],
+            eager,
+        )
+
+    def _eager_boundary_mask(self, m, metadata, num_decode_draft_tokens_cpu):
+        """Rows that must fold on the commit path instead of deferring.
+
+        With prefix caching, the fused replay folds in place and writes no
+        boundary snapshot, so rows whose window may reach a mamba block
+        boundary — through the next step, with a margin for rejected drafts —
+        keep the stock commit. Ported from vLLM main's deferred RecoverSSM
+        (`recoverssm/state.py`).
+        """
+        if not self.vllm_config.cache_config.enable_prefix_caching:
+            return None
+        num_spec = metadata.num_spec_decodes
+        if num_spec == 0:
+            return None
+        block = self.kv_cache_spec.block_size
+        margin = 2 * (self.num_spec + 1)
+        upper = getattr(m, "seq_lens_cpu_upper_bound", None)
+        query_lens = m.query_start_loc_cpu.diff()
+        if num_decode_draft_tokens_cpu is not None:
+            masks = num_decode_draft_tokens_cpu >= 0
+        else:
+            masks = torch.zeros_like(query_lens, dtype=torch.bool)
+        masks |= (~m.is_prefilling) & (query_lens > 0)
+        masks &= query_lens <= self.num_spec + 1
+        spec_rows = masks.nonzero(as_tuple=True)[0]
+        if upper is None or spec_rows.numel() != num_spec:
+            # Without a host upper bound (or if the row selection disagrees
+            # with the commit plan's) conservatively keep every row eager.
+            near = torch.ones(num_spec, dtype=torch.bool)
+        else:
+            end = upper[spec_rows].to(torch.int64)
+            low = end - query_lens[spec_rows].to(torch.int64) - margin
+            high = end + margin
+            near = (low < 0) | (low.clamp(min=0) // block != high // block)
+        return near.to(torch.int32)
 
     def _normalize_graph_padding(self, m, num_actual_reqs, num_decode_draft_tokens_cpu):
         # Exclude graph-padded requests from sampler rows and accepted-state commit metadata.
