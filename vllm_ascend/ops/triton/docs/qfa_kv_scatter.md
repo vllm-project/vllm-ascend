@@ -82,6 +82,7 @@ The suite covers:
 - Empty source/index batches preserving the complete cache allocation.
 - Mismatched source sizes rejected with `ValueError` before kernel launch, leaving the cache unchanged.
 - Padded rows clamped to the null slot matching the clamped reference exactly, and back-to-back launches where the last write wins.
+- A batch past the 65535 1D-grid cap (16384 tokens x 4 heads) exercising the grid-stride loop in the payload kernel, scattered byte-exact against the reference.
 
 CPU dispatch tests live in the unit-test suite with a mocked kernel entry point:
 

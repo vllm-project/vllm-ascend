@@ -20,6 +20,10 @@ def _is_pow2(n: int) -> bool:
 # the kernel body (a plain Python int global raises NameError on Triton
 # Ascend 3.6.0post2's name resolution).
 _LANE_BYTES = tl.constexpr(32)
+# A2/A3 Triton caps a 1D launch grid at 65535 programs. Prefill batches can
+# exceed that (16384 tokens x 4 heads), so the wrappers cap the grid and the
+# kernels stride over the remaining work (review finding).
+_MAX_GRID_0 = 65535
 
 
 @triton.jit(do_not_specialize=["num_tokens"])
@@ -41,26 +45,31 @@ def _scatter_kv_payload_kernel(
     # One program moves one (token, head) payload: num_frags lanes of
     # _LANE_BYTES. Source bytes are contiguous; the destination breaks into
     # num_frags fragments at frag_stride apart. num_warps=4 lets four warps
-    # cover the tile's loads/stores (head_dim bytes per program).
+    # cover the tile's loads/stores (head_dim bytes per program). The grid
+    # is capped at _MAX_GRID_0, so each program strides over the (token,
+    # head) pairs beyond the cap.
     pid = tl.program_id(0)
-    token = pid // num_heads
-    head = pid % num_heads
-    frag_offs = tl.arange(0, num_frags)
-    lane_offs = tl.arange(0, _LANE_BYTES)
-    block = tl.load(block_ids_ptr + token * block_index_stride).to(tl.int64)
-    pos = tl.load(pos_ids_ptr + token * pos_index_stride).to(tl.int64)
-    src_offs = (
-        (token * num_heads + head) * (num_frags * _LANE_BYTES) + frag_offs[:, None] * _LANE_BYTES + lane_offs[None, :]
-    )
-    value = tl.load(source_ptr + src_offs)
-    dst_offs = (
-        block * block_stride
-        + head.to(tl.int64) * head_stride
-        + pos * pos_stride
-        + frag_offs[:, None].to(tl.int64) * frag_stride
-        + lane_offs[None, :]
-    )
-    tl.store(cache_ptr + dst_offs, value)
+    stride = tl.num_programs(0)
+    total = num_tokens * num_heads
+    for work in range(pid, total, stride):
+        token = work // num_heads
+        head = work % num_heads
+        frag_offs = tl.arange(0, num_frags)
+        lane_offs = tl.arange(0, _LANE_BYTES)
+        block = tl.load(block_ids_ptr + token * block_index_stride).to(tl.int64)
+        pos = tl.load(pos_ids_ptr + token * pos_index_stride).to(tl.int64)
+        src_offs = (token * num_heads + head) * (num_frags * _LANE_BYTES) + (
+            frag_offs[:, None] * _LANE_BYTES + lane_offs[None, :]
+        )
+        value = tl.load(source_ptr + src_offs)
+        dst_offs = (
+            block * block_stride
+            + head.to(tl.int64) * head_stride
+            + pos * pos_stride
+            + frag_offs[:, None].to(tl.int64) * frag_stride
+            + lane_offs[None, :]
+        )
+        tl.store(cache_ptr + dst_offs, value)
 
 
 @triton.jit(do_not_specialize=["num_tokens"])
@@ -79,13 +88,18 @@ def _scatter_k_descale_kernel(
 ):
     # One program scatters one token's per-head FP32 descale row [N] into
     # (blocks, N, Bs); a single [num_heads] row fits one warp (num_warps=1).
-    token = tl.program_id(0)
-    head_offs = tl.arange(0, num_heads)
-    block = tl.load(block_ids_ptr + token * block_index_stride).to(tl.int64)
-    pos = tl.load(pos_ids_ptr + token * pos_index_stride).to(tl.int64)
-    value = tl.load(source_ptr + token * num_heads + head_offs)
-    dst_offs = block * block_stride + head_offs.to(tl.int64) * head_stride + pos * pos_stride
-    tl.store(cache_ptr + dst_offs, value)
+    # The grid is capped at _MAX_GRID_0 and the program strides over the
+    # remaining tokens.
+    pid = tl.program_id(0)
+    stride = tl.num_programs(0)
+    for work in range(pid, num_tokens, stride):
+        token = work
+        head_offs = tl.arange(0, num_heads)
+        block = tl.load(block_ids_ptr + token * block_index_stride).to(tl.int64)
+        pos = tl.load(pos_ids_ptr + token * pos_index_stride).to(tl.int64)
+        value = tl.load(source_ptr + token * num_heads + head_offs)
+        dst_offs = block * block_stride + head_offs.to(tl.int64) * head_stride + pos * pos_stride
+        tl.store(cache_ptr + dst_offs, value)
 
 
 def scatter_kv_payload(
@@ -119,7 +133,7 @@ def scatter_kv_payload(
     expected_elements = num_tokens * num_heads * num_frags * 32
     if num_elements != expected_elements:
         raise ValueError(f"KV payload contains {num_elements} elements; expected {expected_elements}.")
-    _scatter_kv_payload_kernel[(num_tokens * num_heads,)](
+    _scatter_kv_payload_kernel[(min(num_tokens * num_heads, _MAX_GRID_0),)](
         source,
         cache,
         block_ids,
@@ -158,7 +172,7 @@ def scatter_k_descale(
     source = k_descale_tok.contiguous()
     if source.numel() != num_tokens * num_heads:
         raise ValueError(f"K descale contains {source.numel()} elements; expected {num_tokens * num_heads}.")
-    _scatter_k_descale_kernel[(num_tokens,)](
+    _scatter_k_descale_kernel[(min(num_tokens, _MAX_GRID_0),)](
         source,
         cache,
         block_ids,

@@ -297,21 +297,20 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
             cache["paged_metadata"] = meta
         return meta
 
-    def _step_slot_index(self, attn_metadata: AscendMetadata, slot_mapping: torch.Tensor):
-        """slot -> (page, pos) index tensors for the packet writes, once."""
+    def _step_slot_index(self, attn_metadata: AscendMetadata, slot_mapping: torch.Tensor, block_size: int):
+        """slot -> (page, pos) index tensors for the packet writes, once.
+
+        ``block_size`` comes from the step's own cache view (the NZ shape's
+        4th axis), not from the forward-bound references, so the helper has
+        no dependence on which path ran first.
+        """
         cache = self._step_cache(attn_metadata)
         slot_index = cache.get("slot_index")
         if slot_index is None:
             safe = slot_mapping.to(torch.long).clamp(min=0)
-            block_size = self._kernel_block_size()
             slot_index = (safe // block_size, safe % block_size)
             cache["slot_index"] = slot_index
         return slot_index
-
-    def _kernel_block_size(self) -> int:
-        if self.key_cache is None:
-            raise RuntimeError("A3 QFA INT8 requires bound caches before slot indexing.")
-        return self.key_cache.shape[3]  # NZ view (Bn, N, Df, Bs, 32)
 
     # ------------------------------------------------------------------
     # write path
@@ -353,7 +352,7 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         ).to(torch.int8)
 
         slot_mapping = attn_metadata.slot_mapping[:num_actual_tokens]
-        pages, pos = self._step_slot_index(attn_metadata, slot_mapping)
+        pages, pos = self._step_slot_index(attn_metadata, slot_mapping, k_nz.shape[3])
 
         # Padded rows arrive clamped to slot 0 (null block), keeping shapes
         # static for aclgraph capture.

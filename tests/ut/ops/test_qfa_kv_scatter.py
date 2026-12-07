@@ -73,6 +73,26 @@ class TestQfaScatterDispatch(PytestBase):
         launch_args = kernel.__getitem__.return_value.call_args.args
         assert torch.equal(launch_args[0], source)
 
+    def test_payload_grid_is_capped_at_65535(self, monkeypatch):
+        # A2/A3 caps a 1D grid at 65535 programs; 40000 tokens x 2 heads
+        # exceeds it, so the wrapper clamps the grid and the kernel strides.
+        kernel = MagicMock()
+        monkeypatch.setattr(f"{MODULE}._scatter_kv_payload_kernel", kernel)
+        tokens = 40000
+        payload = torch.zeros(tokens, HEADS, DIM, dtype=torch.int8)
+        cache = _payload_cache(HEADS, BLOCKS)
+        scatter_kv_payload(payload, cache, _slot_index(tokens))
+        kernel.__getitem__.assert_called_once_with((65535,))
+
+    def test_descale_grid_is_capped_at_65535(self, monkeypatch):
+        kernel = MagicMock()
+        monkeypatch.setattr(f"{MODULE}._scatter_k_descale_kernel", kernel)
+        tokens = 70000
+        source = torch.zeros(tokens, HEADS, dtype=torch.float32)
+        cache = _descale_cache(HEADS, BLOCKS)
+        scatter_k_descale(source, cache, _slot_index(tokens))
+        kernel.__getitem__.assert_called_once_with((65535,))
+
     @pytest.mark.parametrize("wrapper", ["payload", "descale"])
     def test_empty_batch_returns_without_launch(self, wrapper, monkeypatch):
         kernel = MagicMock()
