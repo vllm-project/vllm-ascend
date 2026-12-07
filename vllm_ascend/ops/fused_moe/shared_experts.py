@@ -47,6 +47,7 @@ from vllm_ascend.ops.fused_moe.dataclass.shared_experts import (
 )
 from vllm_ascend.ops.fused_moe.moe_utils import _pad_tokens_with_cat
 from vllm_ascend.ops.linear_op import SharedExpertColumnParallelOp, SharedExpertRowParallelOp
+from vllm_ascend.ops.triton.pad_rows import pad_rows
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import (
@@ -883,7 +884,12 @@ class AscendSharedExperts:
         gathered = tensor_model_parallel_all_gather(hidden_states, dim=0)
         return gathered[: _EXTRA_CTX.num_tokens]
 
-    def _pad_and_reduce_scatter(self, shared_out: torch.Tensor) -> torch.Tensor:
+    def _pad_and_reduce_scatter(
+        self,
+        shared_out: torch.Tensor,
+        *,
+        milestones: RoutedMoEMilestones | None = None,
+    ) -> torch.Tensor:
         """Pad the full output to a TP multiple, then reduce-scatter to the SP shard.
 
         Called on exit of the SP-only path (TP-sharded weights) to convert the
@@ -893,13 +899,18 @@ class AscendSharedExperts:
         TP all-reduce.
         """
         finegrained_tp_group = getattr(self, "finegrained_tp_group", None)
+        if finegrained_tp_group is None:
+            tp_size = self.moe_config.tp_group.world_size
+            original_num_tokens = shared_out.shape[0]
+            pad_size = (tp_size - original_num_tokens % tp_size) % tp_size
+            if pad_size > 0:
+                shared_out = pad_rows(shared_out, pad_size)
+        if milestones is not None:
+            # Padding can overlap routed work. Wait before the collective to
+            # preserve HCCL execution order across the routed and shared groups.
+            self._wait_for_milestone(milestones.routed_finalize_done, "routed_finalize_done")
         if finegrained_tp_group is not None:
             return finegrained_tp_group.reduce_scatter(shared_out, dim=0)
-        tp_size = self.moe_config.tp_group.world_size
-        original_num_tokens = shared_out.shape[0]
-        pad_size = (tp_size - original_num_tokens % tp_size) % tp_size
-        if pad_size > 0:
-            shared_out = F.pad(shared_out, (0, 0, 0, pad_size))
         return tensor_model_parallel_reduce_scatter(shared_out, dim=0)
 
     def prepare_input_async(
@@ -1442,11 +1453,7 @@ class AscendSharedExperts:
                 SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY,
                 SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL,
             ):
-                self._wait_for_milestone(
-                    milestones.routed_finalize_done,
-                    "routed_finalize_done",
-                )
-                shared_out = self._pad_and_reduce_scatter(shared_out)
+                shared_out = self._pad_and_reduce_scatter(shared_out, milestones=milestones)
 
         if self.multistream_overlap and (
             mode
