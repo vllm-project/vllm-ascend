@@ -463,3 +463,24 @@ def test_a3_int8_c8_framework_hooks_and_todo_stubs(monkeypatch) -> None:
         li_mod.qsa_select_paged_tokens_int8_v2(t, t, cast(Any, decode_common), 2048, 4)
     with pytest.raises(NotImplementedError, match="TODO"):
         materialize_int8_union_pages((t, t, t), (t, t), t, t, v_scale=t)
+
+
+def test_request_layout_uses_raw_lengths_and_ignores_sparse_indices(monkeypatch):
+    calls = []
+    monkeypatch.setattr(qsa, "prepare_union_layout", lambda *args, **kwargs: calls.append(args))
+    layer = SimpleNamespace(
+        kv_cache=(torch.empty(8),),
+        indexer=SimpleNamespace(raw_key_cache=SimpleNamespace(prefix="raw"), compress_ratio=4, token_topk=8),
+        topk_indices_buffer=torch.empty(1, 5),
+    )
+    side = SimpleNamespace(seq_lens=torch.tensor([128]), logical_positions=None, token_to_req=None)
+    metadata = SimpleNamespace(
+        qsa_step_union_layouts={}, qsa_step_union_active_cols=1, num_actual_tokens=1,
+        block_table=torch.tensor([[3]]), slot_mapping=None, qsa_request_plan=None,
+    )
+    prepare = qsa.AscendQSAMetadataBuilder._prepare_request_layout
+    prepare(layer, metadata, {"raw": side})
+    assert not calls
+    metadata.qsa_dense_page_layouts = {}
+    prepare(layer, metadata, {"raw": side})
+    assert len(calls) == 1 and calls[0][4] is side.seq_lens

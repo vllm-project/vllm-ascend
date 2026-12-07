@@ -134,6 +134,13 @@ def uses_request_superset_pages(
     )
 
 
+@triton.jit
+def _invert_page_map(mapping, pages, count, TILE: tl.constexpr):
+    physical = tl.program_id(0) * TILE + tl.arange(0, TILE)
+    compact = tl.load(mapping + physical, physical < count, other=-1)
+    tl.store(pages + tl.maximum(compact, 0), physical, compact >= 0)
+
+
 def prepare_union_pages(
     num_pages,
     slots,
@@ -191,8 +198,15 @@ def prepare_union_pages(
             GROUPS=groups,
             TILE=triton.next_power_of_2(groups),
         )
-    pages = torch.nonzero(used).flatten()
     page_map = torch.where(used.bool(), used.cumsum(0, dtype=torch.int32) - 1, -1)
+    # Bound padding for shared-prefix batches. Only the compact prefix is
+    # addressable through page_map. Unused restore rows safely read page zero.
+    capacity = min(num_pages, table.shape[0] * active_table_cols)
+    if use_request_superset and 0 < capacity <= 2048 and table.device.type == "npu":
+        pages = torch.zeros(capacity, dtype=torch.int64, device=table.device)
+        _invert_page_map[(triton.cdiv(num_pages, 256),)](page_map, pages, num_pages, TILE=256)
+    else:
+        pages = torch.nonzero(used).flatten()
     return pages, compact_current_destinations(num_pages, slots, page_map), page_map
 
 
