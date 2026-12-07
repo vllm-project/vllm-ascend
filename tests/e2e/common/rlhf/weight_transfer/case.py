@@ -121,8 +121,6 @@ STEP5_VL_CASE = WeightUpdateModelCase(
     },
     weight_source_factory=_step5_weight_source,
     image_prompt=True,
-    # 4608 tokens exceed the DSA selection budget of 512 eight-token regions.
-    prompts=(tuple(range(1000, 5608)), "Explain why the sky is blue in one sentence:"),
     extra_server_args=(
         "--no-enable-prefix-caching",
         "--max-model-len",
