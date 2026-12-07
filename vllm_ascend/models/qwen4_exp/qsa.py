@@ -564,6 +564,24 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         value_cache = canonicalize_singleton_dim_strides(value_cache)
         packed_width = layer.indexer.token_topk // layer.indexer.compress_ratio + layer.indexer.compress_ratio - 1
         compact_indices = selected_indices[:, :packed_width]
+        fia_capacity = getattr(attn_metadata, "qsa_fia_capacity", None)
+        if fia_capacity is not None:
+            from .fp8_fia import fused_qsa
+
+            logger.info_once("Qwen4 native block FP8 is using paged FIA on Ascend 950DT.")
+            fused_qsa(
+                query[:num_tokens],
+                key_cache,
+                value_cache,
+                compact_indices,
+                attn_metadata.block_table,
+                token_to_req[:num_tokens],
+                logical_positions[:num_tokens],
+                seq_lens,
+                output[:num_tokens],
+                fia_capacity,
+            )
+            return output
         request_plan = getattr(attn_metadata, "qsa_request_plan", None)
         if request_plan is None:
             logger.info_once("QSA attention is using the CANN GBSA backend.")
@@ -629,9 +647,49 @@ def qsa_metadata_build_scope(*, full_graph: bool) -> Iterator[None]:
         _qsa_full_graph_replay.reset(token)
 
 
+def _use_native_fp8_fia(vllm_config: VllmConfig, spec: AttentionSpec, device: torch.device) -> bool:
+    """Select the validated 950DT profile once, before any graph capture."""
+    if (
+        device.type != "npu"
+        or spec.head_size != 256
+        or spec.block_size != GBSA_PAGE_SIZE
+        or spec.dtype != torch.bfloat16
+    ):
+        return False
+    draft = vllm_config.speculative_config
+    if draft is not None and (draft.method != "mtp" or draft.num_speculative_tokens > 3):
+        return False
+    # MTP can replace the draft HF config. Eligibility follows the target checkpoint.
+    target = (draft.target_model_config if draft else None) or vllm_config.model_config
+    quant = getattr(target.hf_config, "quantization_config", None) or {}
+    parallel = vllm_config.parallel_config
+    if not (
+        target.architecture == "Qwen4MoeForConditionalGeneration"
+        and quant.get("quant_method") == "fp8"
+        and quant.get("weight_block_size") == [128, 128]
+        and getattr(target.hf_text_config, "indexer_compress_ratio", None) == 4
+        and target.dtype == torch.bfloat16
+        and target.max_model_len <= 4096
+        and vllm_config.scheduler_config.max_num_seqs == 1
+        and parallel.tensor_parallel_size == parallel.pipeline_parallel_size == parallel.data_parallel_size == 1
+        and parallel.prefill_context_parallel_size == parallel.decode_context_parallel_size == 1
+        and vllm_config.kv_transfer_config is None
+    ):
+        return False
+    from vllm_ascend.ascend_config import get_ascend_config
+
+    return get_ascend_config().fp8_mode == "native" and torch.npu.get_device_name(device).split("_")[0] == "Ascend950DT"
+
+
 class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
     # FULL_DECODE_ONLY captures the standard GBSA path.
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
+
+    _use_fp8_fia = False
+
+    def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        self._use_fp8_fia = _use_native_fp8_fia(vllm_config, kv_cache_spec, device)
 
     def prepare_step_metadata(
         self,
@@ -708,6 +766,14 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
             num_write_tokens = batch.num_tokens_after_padding if full_pcp_graph else batch.num_tokens
             metadata.slot_mapping = pcp_context.global_slot_mappings[group, :num_write_tokens]
         metadata.qsa_request_plan = None
+        if self._use_fp8_fia and metadata.block_table.shape[0] == 1:
+            # Draft steps can enter capture without the target runner's graph flag.
+            # Keep all decode and MTP row buffers independent of the warmup length.
+            if for_capture or full_graph_mode or metadata.num_actual_tokens <= 4:
+                metadata.qsa_fia_capacity = metadata.block_table.shape[1] * GBSA_PAGE_SIZE
+            else:
+                metadata.qsa_fia_capacity = common_attn_metadata.max_seq_len
+            return metadata
         if pcp_context is None and (for_capture or full_graph_mode):
             if for_capture:
                 metadata.qsa_graph_query_offsets = common_attn_metadata.query_start_loc

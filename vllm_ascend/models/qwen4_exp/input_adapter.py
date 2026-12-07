@@ -230,7 +230,7 @@ class Qwen4ExpPreparedInputAdapter:
             # Mixed Prefill/Decode dispatch slices GBSA rows dynamically.  Keep
             # its existing per-span fallback; the hot decode-only path has no
             # host request plan and can safely reuse one prepared schedule.
-            if getattr(main, "qsa_request_plan", None) is None:
+            if getattr(main, "qsa_request_plan", None) is None and getattr(main, "qsa_fia_capacity", None) is None:
                 self._prepare_gbsa(
                     layer,
                     main,

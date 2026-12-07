@@ -858,3 +858,55 @@ def test_packed_qsa_dispatch_consumes_prepared_request_metadata(monkeypatch):
     assert executed["seqused_kv"] is prepared["seqused_kv"] is seq_lens
     assert executed["block_table"] is pages
     assert executed["metadata"] is schedule
+
+
+@pytest.mark.parametrize(
+    ("arch", "quant", "fp8_mode", "soc", "seqs", "draft_steps", "expected"),
+    [
+        ("Qwen4MoeForConditionalGeneration", "fp8", "native", "Ascend950DT_9582", 1, 0, True),
+        ("Qwen4MoeForConditionalGeneration", "fp8", "native", "Ascend950DT_9582", 1, 3, True),
+        ("Qwen4MoeForConditionalGeneration", None, "native", "Ascend950DT_9582", 1, 3, False),
+        ("Qwen4MoeForConditionalGeneration", "fp8", "mxfp8", "Ascend950DT_9582", 1, 3, False),
+        ("Qwen4MoeForConditionalGeneration", "fp8", "native", "Ascend950PR", 1, 3, False),
+        ("Qwen4MoeForConditionalGeneration", "fp8", "native", "Ascend950DT_9582", 2, 3, False),
+        ("Qwen4MoeForConditionalGeneration", "fp8", "native", "Ascend950DT_9582", 1, 4, False),
+        ("Qwen4ExpForConditionalGeneration", "fp8", "native", "Ascend950DT_9582", 1, 3, False),
+    ],
+)
+def test_native_fp8_fia_profile(monkeypatch, arch, quant, fp8_mode, soc, seqs, draft_steps, expected):
+    target = SimpleNamespace(
+        architecture=arch,
+        hf_text_config=SimpleNamespace(indexer_compress_ratio=4),
+        max_model_len=4096,
+        dtype=torch.bfloat16,
+        hf_config=SimpleNamespace(
+            quantization_config={"quant_method": quant, "weight_block_size": [128, 128]} if quant else None
+        ),
+    )
+    # A draft model uses its target's checkpoint to decide whether FIA is eligible.
+    draft = (
+        SimpleNamespace(method="mtp", num_speculative_tokens=draft_steps, target_model_config=target)
+        if draft_steps
+        else None
+    )
+    config = SimpleNamespace(
+        model_config=SimpleNamespace() if draft else target,
+        speculative_config=draft,
+        scheduler_config=SimpleNamespace(max_num_seqs=seqs),
+        kv_transfer_config=None,
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=1,
+            pipeline_parallel_size=1,
+            data_parallel_size=1,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+        ),
+    )
+    spec = SimpleNamespace(head_size=256, block_size=128, dtype=torch.bfloat16)
+    monkeypatch.setattr("vllm_ascend.ascend_config.get_ascend_config", lambda: SimpleNamespace(fp8_mode=fp8_mode))
+    monkeypatch.setattr(torch.npu, "get_device_name", lambda _: soc)
+    assert qsa._use_native_fp8_fia(config, spec, SimpleNamespace(type="npu")) is expected
+
+    if expected:
+        target.hf_text_config.indexer_compress_ratio = 8
+        assert not qsa._use_native_fp8_fia(config, spec, SimpleNamespace(type="npu"))
