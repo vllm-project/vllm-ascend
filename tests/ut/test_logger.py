@@ -648,7 +648,6 @@ class TestLoggerModule(TestBase):
                 handler.close()
 
 
-
 def test_configure_console_after_file_logging(tmp_path, monkeypatch, capsys):
     from vllm_ascend import logger as logger_module
 
