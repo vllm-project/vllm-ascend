@@ -98,13 +98,6 @@ output-gate projections. It uses the same Kimi graph-decode conditions, and its
 size must divide the corresponding KDA and DSA head counts. Both projection
 sizes default to `1`. A value of `0` also disables a split.
 
-On A5, Kimi local-TP MXFP8 KDA QKV projections use two-dimensional KN NZ
-weights for graph decode when `weight_nz_mode` is `1` or `2`. Startup profiling
-uses the same matrix QMM path; other Kimi projections retain the eager GMM layout.
-With `weight_nz_mode=2`, BF16 KDA local-TP and DSA output-gate projections also
-use KN NZ weights. These layout changes preserve checkpoint shapes and graph
-buffer addresses across weight reloads and do not change stream scheduling.
-
 #### LM Head TP and Speculative Decoding
 
 LM head TP works with EAGLE, DFlash, DFlash2, and DSpark draft models. DFlash2 aligns hidden-state rows across the LM-head group before scoring vocabulary shards, then exchanges only TopK candidates back to each request's DP rank. This also handles idle ranks and unequal request counts. For QuaRot targets, DFlash2 and Qwen3/K3 DSpark retain configured fine-grained LM-head sharding when rebuilding unrotated weights. Draft-owned LM heads are preserved, and unrotated targets keep the existing LM-head sharing behavior. The draft embedding is unchanged.
