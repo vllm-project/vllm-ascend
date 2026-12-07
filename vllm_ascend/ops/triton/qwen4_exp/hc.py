@@ -909,7 +909,9 @@ def _hc_combine_norm_impl(
         tensors = (block_output, norm_weight) if injection is None else (block_output, norm_weight, injection)
         if any(t.device != residual.device for t in tensors):
             raise ValueError("HC combine norm inputs must be on the same NPU device")
-        rows, group_dim = _validate_combine_final_inputs(residual, block_output, injection, hc_count)
+        rows, group_dim, block_rows = _validate_combine_final_inputs(residual, block_output, injection, hc_count)
+        if block_rows != rows:
+            raise ValueError("HC combine norm requires one block-output row per residual row")
     else:
         rows, group_dim = _validate_combine_inputs(residual, block_output, injection, hc_count)
     if not norm_weight.is_contiguous():
