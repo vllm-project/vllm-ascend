@@ -4,6 +4,7 @@ from unittest import mock
 
 import pytest
 import torch
+import torch_npu
 
 from vllm_ascend.attention.indexer import QLIMetadataBuffers, QLIMetadataConfig
 from vllm_ascend.device.device_op import A5DeviceAdaptor, Ascend310PDeviceAdaptor, BaseDeviceAdaptor
@@ -636,3 +637,38 @@ def test_c4_selector_metadata_config_uses_logical_head_dim(topk):
         spec, SimpleNamespace(index_n_heads=32, index_head_dim=128, index_topk=topk)
     )
     assert config == QLIMetadataConfig(32, 128, 5, topk=topk)
+
+
+@pytest.mark.parametrize(
+    ("act_quant_type", "arch", "expected_scale_alg"),
+    [
+        ("fp4", "MiniMaxM3SparseForCausalLM", 2),
+        ("fp8", "MiniMaxM3SparseForCausalLM", 1),
+        ("fp4", "DeepseekV3ForCausalLM", 0),
+    ],
+)
+def test_a5_npu_dynamic_quant_passes_scale_alg_for_mxfp(act_quant_type, arch, expected_scale_alg):
+    dst_type = torch_npu.float4_e2m1fn_x2 if act_quant_type == "fp4" else torch.float8_e4m3fn
+    cfg = SimpleNamespace(
+        model_config=SimpleNamespace(architectures=[arch], hf_text_config=SimpleNamespace(model_type=None))
+    )
+    x = torch.randn(2, 64)
+    quantized = torch.empty(2, 32, dtype=torch.uint8)
+    raw_scale = torch.empty(2, 2, dtype=torch.uint8)
+    with (
+        mock.patch("vllm.forward_context.is_forward_context_available", return_value=False),
+        mock.patch("vllm.config.get_current_vllm_config_or_none", return_value=cfg),
+        mock.patch(
+            "vllm_ascend.quantization.utils.get_current_hardware_profile",
+            return_value=get_hardware_profile(AscendDeviceType.A5),
+        ),
+        mock.patch(
+            "vllm_ascend.device.device_op.torch_npu.npu_dynamic_mx_quant", return_value=(quantized, raw_scale)
+        ) as mock_mx_quant,
+        mock.patch.object(A5DeviceAdaptor, "maybe_normalize_mxfp_scale_layout", side_effect=lambda s: s),
+    ):
+        out_x, out_scale = A5DeviceAdaptor.npu_dynamic_quant(x, act_quant_type=dst_type, use_mxfp_quant=True)
+
+    assert out_x is quantized
+    assert out_scale is raw_scale
+    mock_mx_quant.assert_called_once_with(x, dst_type=dst_type, scale_alg=expected_scale_alg)

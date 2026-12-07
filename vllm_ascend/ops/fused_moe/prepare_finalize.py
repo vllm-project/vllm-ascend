@@ -475,6 +475,7 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
                 hidden_states,
                 dst_type=torch_npu.float4_e2m1fn_x2,
                 round_mode="round",
+                scale_alg=get_dynamic_mx_quant_scale_alg(dst_type=torch_npu.float4_e2m1fn_x2),
             )
 
         hidden_states = torch.ops.vllm.maybe_all_gather_and_maybe_unpad(hidden_states)

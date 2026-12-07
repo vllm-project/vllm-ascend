@@ -28,6 +28,7 @@ from vllm_ascend.device.hardware_profile import WeightFormat, get_current_hardwa
 from vllm_ascend.ops.fused_moe.moe_utils import maybe_normalize_mxfp_scale_layout
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 from vllm_ascend.quantization.quant_type import QuantType
+from vllm_ascend.quantization.utils import get_dynamic_mx_quant_scale_alg
 from vllm_ascend.weight_switch import (
     WeightLoadPartition,
     WeightSwitchConfig,
@@ -364,6 +365,8 @@ class AscendMoEScheme(ABC):
         self,
         hidden_states: torch.Tensor,
         dynamic_scale: torch.Tensor = None,
+        *,
+        scale_alg: int | None = None,
     ) -> torch.Tensor:
         if self.quant_type in [QuantType.W4A16, QuantType.W4A16MXFP]:
             # A16 quantization doesn't need to quant hidden_states
@@ -381,8 +384,12 @@ class AscendMoEScheme(ABC):
         if dynamic_scale is None:
             # When hidden_states haven't been quanted, we need to quant hidden_states.
             if use_mxfp_quant:
+                if scale_alg is None:
+                    scale_alg = get_dynamic_mx_quant_scale_alg(dst_type=self.act_quant_type)
                 hidden_states, dynamic_scale = torch_npu.npu_dynamic_mx_quant(
-                    hidden_states, dst_type=self.act_quant_type
+                    hidden_states,
+                    dst_type=self.act_quant_type,
+                    scale_alg=scale_alg,
                 )
                 return hidden_states, maybe_normalize_mxfp_scale_layout(dynamic_scale)
             return torch_npu.npu_dynamic_quant(hidden_states, dst_type=self.act_quant_type)
