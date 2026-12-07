@@ -1722,6 +1722,25 @@ void npu_indexer_region_score_ids_out_meta(
     }
 }
 
+std::tuple<at::Tensor, at::Tensor> gmm_swiglu_oai_mx_quant_meta(
+    const at::Tensor& x, at::TensorList weight, at::TensorList, const at::Tensor&,
+    const at::Tensor&, c10::optional<int64_t>, c10::optional<double>,
+    c10::optional<double>, c10::optional<double>, c10::optional<double>)
+{
+    TORCH_CHECK(!weight.empty(), "weight must not be empty");
+    bool fp4 = x.scalar_type() == at::ScalarType::Float4_e2m1fn_x2 || x.scalar_type() == at::kByte;
+    auto m = x.sym_size(0);
+    auto n = weight[0].sym_size(fp4 ? 1 : 2);
+    c10::SymDimVector output_shape = {m, n / (fp4 ? 4 : 2)};
+    c10::SymDimVector scale_shape = {m, n / 128, 2};
+    auto output = at::empty_symint(output_shape, x.options().dtype(fp4 ? at::kByte : at::ScalarType::Float8_e4m3fn));
+    if (fp4) {
+        output = output.view(at::ScalarType::Float4_e2m1fn_x2);
+    }
+    auto scale = at::empty_symint(scale_shape, x.options().dtype(at::kByte));
+    return {output, scale.view(at::ScalarType::Float8_e8m0fnu)};
+}
+
 } // namespace meta
 } // namespace vllm_ascend
 
@@ -1751,6 +1770,7 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("npu_gemma_rms_norm", &vllm_ascend::meta::npu_gemma_rms_norm_meta);
     ops.impl("dequant_situ_quant", &vllm_ascend::meta::dequant_situ_quant_meta);
     ops.impl("situ_mx_quant", &vllm_ascend::meta::situ_mx_quant_meta);
+    ops.impl("gmm_swiglu_oai_mx_quant", &vllm_ascend::meta::gmm_swiglu_oai_mx_quant_meta);
 
     ops.impl("grouped_matmul_situ_quant", &vllm_ascend::meta::grouped_matmul_situ_quant_meta);
     ops.impl("grouped_matmul_situ_quant.list", &vllm_ascend::meta::grouped_matmul_situ_quant_list_meta);
