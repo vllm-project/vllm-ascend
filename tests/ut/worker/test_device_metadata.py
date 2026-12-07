@@ -38,6 +38,9 @@ class _FakeStream:
     def wait_event(self, event: "_FakeEvent") -> None:
         self.calls.append((self.name, "wait", event.name))
 
+    def wait_stream(self, stream: "_FakeStream") -> None:
+        self.calls.append((self.name, "wait_stream", stream.name))
+
 
 class _FakeEvent:
     def __init__(self, name: str, calls: list[tuple]) -> None:
@@ -222,13 +225,14 @@ def test_external_events_are_reused_per_batch_descriptor(executor_env):
     assert allocations[-3:] == ["external-3", "external-4", "external-5"]
 
 
-@pytest.mark.parametrize("changed_task", ["added", "replaced"])
-def test_external_event_frontiers_reject_new_producers(executor_env, changed_task):
-    """Only new producers change a captured descriptor's wait set.
+def test_external_frontiers_grow_with_prefill_added_producers(executor_env):
+    """A first prefill after capture adds producers to a live descriptor.
 
-    The in-graph waits were fixed when the descriptor was first captured, so
-    a submission containing a frontier the descriptor never saw is still a
-    protocol change and fails loudly.
+    A capture-time step carries no prefill, so a captured descriptor can
+    meet a later submission with an extra producer (the global C2 metadata
+    when PCP decode sharding is disabled). No captured in-graph wait binds
+    the addition, so it must run graph-externally and grow the descriptor's
+    frontier set; the next capture-shaped step may drop it again.
     """
     executor, calls, allocations = executor_env
     descriptor = BatchDescriptor(num_tokens=4, num_reqs=4)
@@ -236,16 +240,58 @@ def test_external_event_frontiers_reject_new_producers(executor_env, changed_tas
     executor.submit(_tasks(calls), descriptor)
     executor.release()
     calls.clear()
-    allocations_before = list(allocations)
 
-    tasks = _tasks(calls) if changed_task == "added" else _tasks(calls)[:-1]
-    tasks += (DeviceMetadataTask(DeviceMetadataStage.ATTENTION, lambda: None, 99),)
-    with pytest.raises(RuntimeError, match="frontiers changed"):
-        executor.submit(tasks, descriptor)
+    global_c2 = DeviceMetadataTask(
+        DeviceMetadataStage.COMPRESSOR,
+        lambda: calls.append(("task", "global-c2")),
+        99,
+    )
+    executor.submit((*_tasks(calls), global_c2), descriptor)
 
-    assert calls == []
-    assert allocations == allocations_before
-    assert not executor.submission_in_flight
+    assert executor.submission_in_flight
+    # The addition gets its own external event recorded on the executor
+    # stream; the captured producers reuse theirs.
+    assert allocations[-1:] == ["external-3"]
+    assert ("task", "global-c2") in calls
+    assert ("metadata", "record", "external-3") in calls
+    assert executor._external_frontiers[descriptor] == {
+        (DeviceMetadataStage.COMPRESSOR, 1),
+        (DeviceMetadataStage.ATTENTION, 3),
+        (DeviceMetadataStage.INDEXER, 2),
+        (DeviceMetadataStage.COMPRESSOR, 99),
+    }
+    executor.release()
+
+    # The next decode-shaped step drops the addition: its event completes on
+    # the caller's stream while the captured producers keep the executor
+    # stream protocol.
+    calls.clear()
+    executor.submit(_tasks(calls), descriptor)
+    completions = {call for call in calls if call[:2] == ("model", "record") and call[2].startswith("external-")}
+    assert completions == {("model", "record", "external-3")}
+    assert ("metadata", "record", "external-2") in calls
+    executor.release()
+
+
+def test_join_fences_submission_without_touching_shared_events(executor_env):
+    """finish() on the external path must fence producer completion.
+
+    Producers the captured pieces do not consume can still be reading the
+    step's inputs when the replay ends; join() orders the caller's stream
+    behind the executor stream without waiting or resetting the shared
+    external events a pending replay still holds.
+    """
+    executor, calls, _ = executor_env
+
+    with pytest.raises(RuntimeError, match="No device metadata submission"):
+        executor.join()
+
+    descriptor = BatchDescriptor(num_tokens=4, num_reqs=4)
+    executor.submit(_tasks(calls), descriptor)
+    executor.join()
+    assert calls[-1] == ("model", "wait_stream", "metadata")
+    assert not any(call[1] in ("external_wait", "reset") for call in calls)
+    executor.release()
 
 
 def test_external_frontiers_allow_pcp_empty_rank_subset_replay(executor_env):
@@ -462,6 +508,9 @@ class Executor:
     def wait(self, stage, group_id):
         self.calls.append("wait")
 
+    def join(self):
+        self.calls.append("join")
+
     def release(self):
         self.calls.append("release")
         self.submission_in_flight = False
@@ -654,6 +703,29 @@ def test_run_build_consumes_piecewise_defer_flag(state):
     )
     assert state.executor.calls == ["submit", "wait", "release", "submit"]
     state.finish()
+
+
+def test_piecewise_finish_fences_unconsumed_producers(state, monkeypatch):
+    """External submissions retire through a stream fence, not event waits.
+
+    The in-graph external waits only join producers the captured pieces
+    consume; producers left unconsumed (a prefill-added global C2, or one
+    behind an indexer early return) still read this step's inputs, so
+    finish() must fence the whole submission into the caller's stream
+    before the next batch rebuilds those inputs.
+    """
+    descriptor = BatchDescriptor(num_tokens=4, num_reqs=4)
+    monkeypatch.setattr(device_metadata, "_forward_batch_descriptor", lambda: descriptor)
+
+    builder = Builder()
+    groups = [[SimpleNamespace(get_metadata_builder=lambda _: builder)]]
+    with state.build(groups, False, defer_submission=True):
+        builder.tasks = (DeviceMetadataTask(DeviceMetadataStage.ATTENTION, lambda: None, 1),)
+
+    state.begin_forward()  # run_pw_graph entry: descriptor-keyed submission
+    assert state.executor.calls == ["submit"]
+    state.finish()
+    assert state.executor.calls == ["submit", "join", "release"]
 
 
 def test_begin_forward_completes_captured_frontiers_without_local_tasks(state, monkeypatch):

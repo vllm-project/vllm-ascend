@@ -116,9 +116,14 @@ class DeviceMetadataExecutor:
         expected_frontiers = self._external_frontiers.get(batch_descriptor) if batch_descriptor is not None else None
         if expected_frontiers is not None:
             if not submitted_frontiers <= expected_frontiers:
-                # Producers may never appear for a descriptor whose graph was
-                # already captured: its in-graph wait set is fixed.
-                raise RuntimeError("Device metadata frontiers changed for an existing full-graph batch descriptor")
+                # A capture-time step runs no prefill, so the first prefill
+                # after capture can legitimately add producers to a captured
+                # descriptor (e.g. the global C2 metadata when PCP decode
+                # sharding is disabled): no captured in-graph wait binds the
+                # additions, so the captured wait set is unchanged. Grow the
+                # descriptor's frontier set monotonically; later steps may
+                # drop the additions again.
+                self._external_frontiers[batch_descriptor] = expected_frontiers | submitted_frontiers
             # A PCP rank replaying a padded bucket can hold zero local tokens:
             # the runtime builder drops that rank's local producers while the
             # captured in-graph waits still bind to every captured frontier.
@@ -171,6 +176,20 @@ class DeviceMetadataExecutor:
             self._waited_stages.add(frontier)
             if stage == DeviceMetadataStage.ATTENTION:
                 self._attention_order.setdefault(group_id, len(self._attention_order))
+
+    def join(self) -> None:
+        """Order the caller's stream behind every producer of the submission.
+
+        A completion fence for producers the captured pieces do not consume:
+        one added by the first prefill after capture, or one whose consumer
+        early-returns. Such a producer can still be reading this step's
+        inputs when the replay finishes, so the next batch must not rebuild
+        them first. Stream-ordered only: no host synchronization, and no
+        external-event wait or reset that a pending replay still holds.
+        """
+        if not self._submission_in_flight:
+            raise RuntimeError("No device metadata submission is in flight")
+        torch.npu.current_stream().wait_stream(self.stream)
 
     def release(self) -> None:
         if not self._submission_in_flight:
@@ -336,9 +355,14 @@ class TargetDeviceMetadata:
                 # device/host.
                 for task in self._tasks:
                     self.executor.wait(task.stage, task.group_id)
-            # External submissions already joined through their in-graph
-            # external waits; a host-side wait would reset the shared events
-            # twice per step. Release only.
+            else:
+                # In-graph external waits only join the producers the
+                # captured pieces consume. A producer without one (added by
+                # the first prefill after capture, or left unconsumed by an
+                # indexer early return) may still be reading this step's
+                # inputs, so fence the whole submission into the caller's
+                # stream before the next batch rebuilds them.
+                self.executor.join()
             self.executor.release()
             # One prepare_attn can feed multiple forwards: the non-breakable
             # PIECEWISE capture runs warmup and capture on a single
