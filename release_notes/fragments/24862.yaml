@@ -1,0 +1,7 @@
+pr: 24862
+entries:
+  - category: performance
+    text: >-
+      MiniMax-M3/M3.1 decode on 950DT Products with --kv-cache-dtype fp8
+      now avoids separate main-query clipping and conversion launches on
+      eligible FP8 KV layers. No new configuration is required.
