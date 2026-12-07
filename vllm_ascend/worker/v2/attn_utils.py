@@ -24,7 +24,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 import torch
@@ -1522,7 +1522,7 @@ def create_kv_cache_runtime_views(
     shared_layers: Mapping[str, str],
     layout: Any = None,
     *,
-    contiguous_components: bool = False,
+    component_layout: Literal["page_strided", "component_major"] = "page_strided",
 ) -> dict[str, Any]:
     """Delegate component views to backends using the descriptor placements."""
     placements = {
@@ -1539,7 +1539,10 @@ def create_kv_cache_runtime_views(
             mla_layout = layout if layout is not None else KVCacheLayout.LBNHC
             if mla_layout not in backend.supported_kv_cache_layouts():
                 raise ValueError(f"{backend.get_name()} does not support KV cache layout {mla_layout.name}.")
-        uses_contiguous = contiguous_components and getattr(backend, "uses_contiguous_cache_components", False)
+        # In component-major mode, only opted-in cache groups use separate planes.
+        use_component_planes = component_layout == "component_major" and getattr(
+            backend, "uses_contiguous_cache_components", False
+        )
         for name in group.layer_names:
             descriptor, layer_index = placements[name]
             num_blocks = kv_cache_config.num_blocks_of(descriptor)
@@ -1569,7 +1572,7 @@ def create_kv_cache_runtime_views(
                     for (blocks, heads, tokens, *inner, content_bytes), dtype in zip(shapes, dtypes, strict=True)
                 ]
             raw = backing[start : start + span]
-            if uses_contiguous:
+            if use_component_planes:
                 if descriptor.block_stride != spec.page_size_bytes:
                     raise ValueError(
                         f"Contiguous cache components for {name} require dense layer blocks "
@@ -1628,7 +1631,7 @@ def unified_allocate_kv_cache(
     *,
     attn_groups: Sequence[AttentionGroup] | None = None,
     shared_layers: Mapping[str, str] | None = None,
-    contiguous_components: bool = False,
+    component_layout: Literal["page_strided", "component_major"] = "page_strided",
 ) -> dict[str, Any]:
     """Materialize the shared pool described by upstream byte placements.
 
@@ -1658,7 +1661,7 @@ def unified_allocate_kv_cache(
         kernel_block_sizes,
         shared_layers,
         layout,
-        contiguous_components=contiguous_components,
+        component_layout=component_layout,
     )
 
 
@@ -1736,7 +1739,7 @@ def allocate_kv_cache_main(
             kernel_block_sizes,
             attn_groups=attn_groups,
             shared_layers=shared_layers,
-            contiguous_components=True,
+            component_layout="component_major",
         )
 
     raw_tensors = _allocate_kv_cache(
