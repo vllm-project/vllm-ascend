@@ -179,7 +179,9 @@ def _prune_unlaunchable_registrations(registry) -> int:
     ``_set_up_drafter`` window; compiling those would fail
     ``registry.warmup()``.
     """
-    supported_types: tuple[type, ...] = ()
+    from vllm_ascend.ops.ascendc.kda_recoverssm import VerifyKernel
+
+    supported_types: tuple[type, ...] = (VerifyKernel,)
     if HAS_TRITON:
         from vllm_ascend.ops.triton.ascend_jit_warmup import AscendTritonJitKernel
 
@@ -208,6 +210,9 @@ def kernel_warmup(worker: NPUWorker) -> None:
     registry = worker.model_runner.jit_warmup_registry
 
     dspark_registered = 0
+    from vllm_ascend.ops.ascendc.kda_recoverssm import register_kda_verify_warmup
+
+    register_kda_verify_warmup(worker)
     if HAS_TRITON:
         # Cache-dependent keys are unavailable during model construction.
         from vllm_ascend.attention.indexer import AscendSFAIndexerBackend

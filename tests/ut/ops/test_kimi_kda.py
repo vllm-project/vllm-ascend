@@ -664,7 +664,8 @@ def test_kda_forward_preserves_live_rows_with_nan_padding(mode, source_layout):
 
 
 @pytest.mark.parametrize("mixed", [False, True])
-def test_recoverssm_dispatches_without_spec_mask_and_sigmoids_beta_once(mixed):
+@pytest.mark.parametrize("backend", ["disabled", "selected", "declined"])
+def test_recoverssm_dispatches_without_spec_mask_and_sigmoids_beta_once(mixed, backend):
     num_tokens, dim = 4, 2
     spec_tokens = torch.tensor([0, 2]) if mixed else None
     non_spec_tokens = torch.tensor([1, 3]) if mixed else None
@@ -717,6 +718,7 @@ def test_recoverssm_dispatches_without_spec_mask_and_sigmoids_beta_once(mixed):
         num_spec=3,
         use_recoverssm=True,
         recoverssm_records=records,
+        parallel_verify=None if backend == "disabled" else object(),
         A_log=torch.zeros(1),
         dt_bias=torch.zeros(dim),
         gate_lower_bound=-5.0,
@@ -734,12 +736,23 @@ def test_recoverssm_dispatches_without_spec_mask_and_sigmoids_beta_once(mixed):
             return_value=SimpleNamespace(attn_metadata={"kda": metadata}),
         ),
         patch("vllm_ascend.ops.kimi_kda.kda_recoverssm_verify", side_effect=verify) as recover,
+        patch(
+            "vllm_ascend.ops.kimi_kda.ascendc_kda_recoverssm_verify",
+            side_effect=verify if backend == "selected" else None,
+            return_value=None,
+        ) as ascendc_verify,
     ):
         attention._forward_core = AscendKimiK3DeltaAttention._forward_core.__get__(attention)
         AscendKimiK3DeltaAttention._forward(
             attention, qkv, torch.zeros(1, num_tokens, 1, dim), torch.zeros(num_tokens, 1, dim), raw_beta, output
         )
-    assert recover.call_count == 1
+    assert recover.call_count == int(backend != "selected")
+    assert ascendc_verify.call_count == int(backend != "disabled")
+    if backend != "disabled":
+        assert ascendc_verify.call_args.kwargs["parallel_verify"] is attention.parallel_verify
+    if backend == "declined":
+        assert recover.call_args.kwargs["out"] is ascendc_verify.call_args.kwargs["out"]
+    assert not recover.call_args or "parallel_verify" not in recover.call_args.kwargs
     assert native.call_count == int(mixed)
     v = qkv[:, 2 * dim :].reshape(1, num_tokens, 1, dim)
     expected = v * 2
