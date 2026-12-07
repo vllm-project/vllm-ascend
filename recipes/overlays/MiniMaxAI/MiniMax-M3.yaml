@@ -35,7 +35,7 @@ variants:
       - '{"enable_cpu_binding":true,"enable_flashcomm1":true,"ascend_compilation_config":{"fuse_norm_quant":false},"multistream_overlap_shared_expert":true,"weight_nz_mode":2}'
     hardware_overrides:
       ascend_910c:
-        docker_image: quay.io/ascend/vllm-ascend:v0.30.0-a3
+        docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a3
         docker_serve_command: "vllm serve"
         docker_shm_size: 100g
         install:
@@ -81,7 +81,7 @@ variants:
       - '{"enable_cpu_binding":true,"enable_flashcomm1":true,"ascend_compilation_config":{"fuse_norm_quant":false},"multistream_overlap_shared_expert":true,"enable_shared_expert_dp":true,"weight_nz_mode":2}'
     hardware_overrides:
       ascend_910c:
-        docker_image: quay.io/ascend/vllm-ascend:v0.30.0-a3
+        docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a3
         docker_serve_command: "vllm serve"
         docker_shm_size: 100g
         install:
@@ -132,7 +132,7 @@ variants:
       HCCL_BUFFSIZE: '512'
     hardware_overrides:
       ascend_950dt_8x:
-        docker_image: quay.io/ascend/vllm-ascend:v0.30.0-a5
+        docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
         docker_serve_command: "vllm serve"
         docker_shm_size: 60g
         install:
@@ -174,11 +174,12 @@ guide_sections:
     `ASCEND_VISIBLE_DEVICES=0-7` and 60g on 950DT. The generated Docker
     command uses privileged device mounts. For the tutorial setup, run the
     generated shell command inside the tutorial container.
-    These are the release tags used by this recipe.
+    The [installation guide](https://docs.vllm.ai/projects/ascend/en/latest/getting_started/installation.html#installation-prebuilt-image)
+    uses the following release candidate images for A3 and 950DT.
 
     ```bash
-    docker pull quay.io/ascend/vllm-ascend:v0.30.0-a3   # Atlas 800 A3 (910C)
-    docker pull quay.io/ascend/vllm-ascend:v0.30.0-a5   # 950DT
+    docker pull quay.io/ascend/vllm-ascend:v0.34.0rc1-a3   # Atlas 800 A3 (910C)
+    docker pull quay.io/ascend/vllm-ascend:v0.34.0rc1-a5   # 950DT
     ```
 
     The Ascend variants enable `VLLM_USE_MODELSCOPE=True`. To use local
@@ -286,13 +287,13 @@ hardware_overrides:
 hardware_notes:
   ascend_910c:
     title: vLLM Ascend A3 image required
-    body: Use ascend_w8a8 for the recommended single-node layout. The tutorial recommends two nodes for BF16. Single-node layouts fill all 16 NPUs - BF16 at TP8 + DP2, W8A8 at TP4 + DP4, and the 1M layout at TP4 + PP4 + DP1. Pin quay.io/ascend/vllm-ascend:v0.30.0-a3; the NVIDIA pip wheel cannot run here. Weights come from ModelScope, and --quantization ascend applies to W8A8 only - the BF16 checkpoint takes no quant flag at all, and a second or wrong value aborts the load.
+    body: Use ascend_w8a8 for the recommended single-node layout. The tutorial recommends two nodes for BF16. Single-node layouts fill all 16 NPUs - BF16 at TP8 + DP2, W8A8 at TP4 + DP4, and the 1M layout at TP4 + PP4 + DP1. Pin quay.io/ascend/vllm-ascend:v0.34.0rc1-a3; the NVIDIA pip wheel cannot run here. Weights come from ModelScope, and --quantization ascend applies to W8A8 only - the BF16 checkpoint takes no quant flag at all, and a second or wrong value aborts the load.
     link:
       href: https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/MiniMax-M3.html
       label: MiniMax-M3 on vLLM-Ascend
   ascend_950dt_8x:
     title: vLLM Ascend A5 image required
-    body: This profile is the tutorial's 950DT products - pick ascend_mxfp8 for 128K (TP4 + DP2) or one of the two 1M presets (TP8 or TP4 + PP2). Pin quay.io/ascend/vllm-ascend:v0.30.0-a5; the MXFP8 checkpoint needs --quantization mxfp8 and --kv-cache-dtype fp8, the 1M presets also skip KV layers 0-2. The single-node presets use HCCL_BUFFSIZE=256 for 1M and the 128K baseline uses 512.
+    body: This profile is the tutorial's 950DT products - pick ascend_mxfp8 for 128K (TP4 + DP2) or one of the two 1M presets (TP8 or TP4 + PP2). Pin quay.io/ascend/vllm-ascend:v0.34.0rc1-a5; the MXFP8 checkpoint needs --quantization mxfp8 and --kv-cache-dtype fp8, the 1M presets also skip KV layers 0-2. The single-node presets use HCCL_BUFFSIZE=256 for 1M and the 128K baseline uses 512.
     link:
       href: https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/MiniMax-M3.html
       label: MiniMax-M3 on vLLM-Ascend
