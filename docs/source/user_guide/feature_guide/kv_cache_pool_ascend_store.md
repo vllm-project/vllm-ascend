@@ -84,6 +84,8 @@ on the same instances that previously exported the environment variable.
 
 ## Scenario 1: Mooncake Backend
 
+With whole-block Mooncake pooling (`use_layerwise: false`), MTP can reuse HBM blocks whose cache hashes include the draft model's lookahead tokens. The pool can restore the remaining prefix on an HBM miss. In P/D deployments, use matching hash and drafter settings on both sides. Existing pool entries written with legacy MTP hashes miss and are repopulated as requests run.
+
 ### Configuration Examples
 
 #### Environment Preparation
