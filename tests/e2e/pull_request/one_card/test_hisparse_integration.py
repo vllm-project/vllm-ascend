@@ -36,6 +36,92 @@ def test_native_resolver_validates_ub_before_allocating_workspace():
         validate(16, 17)
 
 
+def test_urma_prefetch_graph_refills_three_followers():
+    from types import SimpleNamespace
+
+    from vllm.v1.hisparse.runtime import HiSparseHostPool
+
+    from vllm_ascend.compilation.updatable_graph import UpdatableGraph
+    from vllm_ascend.hisparse.urma_prefetch import prefetch_followers, prepare_prefetch, shutdown
+    from vllm_ascend.hisparse.urma_sync import capture_scope
+
+    sdk = pytest.importorskip("memfabric_hybrid")
+    if not hasattr(sdk.offload, "OFFLOAD_FLAG_A5_URMA_8"):
+        pytest.skip("MemFabric lacks the optional Ascend 950 eight-lane URMA extension")
+
+    # One leader and three followers have different KV in the same rank-local slab.
+    layers, pages, block, width = 4, 2, 16, 656
+    rows = pages * block
+    pool = HiSparseHostPool(
+        SimpleNamespace(kv_transfer_config=None, additional_config={"enable_hisparse_urma_prefetch": True}),
+        SimpleNamespace(hisparse_shared_host_pool=False),
+    )
+    payload = pool.allocate(layers * rows * width)
+    registered = pool.registered
+    assert registered is not None
+    mapping = registered._hisparse_registration
+    graph = None
+    try:
+        assert mapping._urma_pool is not None
+        cpu = torch.arange(layers * rows * width, dtype=torch.int32).view(layers, rows, width)
+        pattern = (cpu + 19 * (cpu // width)).to(torch.uint8)
+        host = payload.view(torch.uint8).view_as(pattern)
+        host.copy_(pattern)
+        device = mapping.device
+        # Protect the padding after every Hot page, including the last page.
+        backing = torch.empty((layers, pages, block + 1, width), dtype=torch.uint8, device=device)
+        src = torch.zeros((1, 16), dtype=torch.int32, device=device)
+        dst, counts = torch.zeros_like(src), torch.zeros(1, dtype=torch.int32, device=device)
+        stream = torch.npu.Stream(device=device)
+        group = SimpleNamespace(shared_topk=SimpleNamespace(swap_host_physical_rows=src), copy_stream=stream)
+        runtimes = tuple(
+            SimpleNamespace(
+                device=device,
+                index_group=group,
+                registered_host_pool=registered,
+                host_cache=layer_host,
+                hot=SimpleNamespace(cache=layer_hot[:, :block]),
+            )
+            for layer_host, layer_hot in zip(host, backing, strict=True)
+        )
+        leader, *followers = runtimes
+        leader.cache_ops = HiSparseNPUOps(mapping)
+        leader.cache_ops.urma_prefetch_resources = prepare_prefetch(leader)
+        leader.cache_ops.hisparse_gather_compact(leader.host_cache, leader.hot.cache, src, dst, counts)
+        torch.npu.synchronize()
+        graph = UpdatableGraph()
+        with capture_scope(graph, require_arm_hook=True), torch.npu.graph(graph, stream=stream):
+            ticket = prefetch_followers(leader, tuple(followers), src, dst, counts, stream)
+            leader.cache_ops.hisparse_gather_compact(leader.host_cache, leader.hot.cache, src, dst, counts)
+            for index in range(len(followers)):
+                ticket.wait_layer(index, stream)
+        assert graph._arm_urma_replay is not None
+
+        # Reuse the captured addresses with full, partial and empty resolver plans.
+        columns = torch.arange(src.shape[1], dtype=torch.int32)
+        for iteration, active in enumerate((16, 3, 0, 11)):
+            sources = (columns * 5 + iteration) % rows
+            destinations = (columns * 3 + iteration + 1) % rows
+            expected = torch.full(backing.shape, 251, dtype=torch.uint8)
+            for source, destination in zip(sources[:active].tolist(), destinations[:active].tolist(), strict=True):
+                page, offset = divmod(destination, block)
+                expected[:, page, offset] = pattern[:, source]
+            with torch.npu.stream(stream):
+                src.copy_(sources.unsqueeze(0))
+                dst.copy_(destinations.unsqueeze(0))
+                counts.fill_(active)
+                backing.fill_(251)
+                graph.replay()
+            stream.synchronize()
+            torch.testing.assert_close(backing.cpu(), expected, rtol=0, atol=0)
+    finally:
+        torch.npu.synchronize()
+        if graph is not None:
+            graph.reset()
+        shutdown()
+        mapping.close()
+
+
 @pytest.mark.parametrize("descriptor_count", [0, 1, 16, 17, 312])
 @pytest.mark.parametrize("graph_producer", [False, True])
 def test_private_host_pool_retains_pinned_storage_for_dma_writeback(descriptor_count, graph_producer):

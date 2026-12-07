@@ -1,5 +1,5 @@
 from collections.abc import Callable, Iterable
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -220,10 +220,16 @@ def torch_npu_graph_wrapper(*args, **kwargs):
     # MRV2-specific cleanup hook: intentionally reuse the graph context
     # manager's exit to weak-ref graph workspaces after each capture,
     # without adding another upstream monkey patch.
-    enable_super_kernel = get_ascend_config().ascend_compilation_config.enable_super_kernel
+    config = get_ascend_config()
+    enable_super_kernel = config.ascend_compilation_config.enable_super_kernel
     graph = args[0] if args else (kwargs.get("cuda_graph") or kwargs.get("graph"))
     try:
-        with torch.npu.graph(*args, **kwargs), super_kernel_scope("full_model", enable_super_kernel):
+        capture = nullcontext()
+        if isinstance(graph, UpdatableGraph) and getattr(config, "enable_hisparse_urma_prefetch", False):
+            from vllm_ascend.hisparse.urma_sync import capture_scope
+
+            capture = capture_scope(graph, require_arm_hook=True)
+        with capture, torch.npu.graph(*args, **kwargs), super_kernel_scope("full_model", enable_super_kernel):
             yield
         if enable_super_kernel and graph is not None:
             graph.super_kernel_optimize(

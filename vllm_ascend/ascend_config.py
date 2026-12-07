@@ -65,6 +65,14 @@ def validate_additional_config_bool(value: Any, path: str) -> bool:
         raise ValueError(f"{path} must be a boolean, got {value!r}.") from exc
 
 
+def hisparse_urma_prefetch_requested(vllm_config: VllmConfig) -> bool:
+    """Read the opt-in before AscendConfig is published, during Host pool setup."""
+    options = getattr(vllm_config, "additional_config", None) or {}
+    return validate_additional_config_bool(
+        options.get("enable_hisparse_urma_prefetch", False), "additional_config.enable_hisparse_urma_prefetch"
+    )
+
+
 @config(config=ConfigDict(frozen=True))
 class KVPPConfig:
     """Configuration for KV layer parallelism on Ascend."""
@@ -696,6 +704,7 @@ class AscendConfig:
     kv_pool_range_debug: bool = False
     sfa_dcp_force_tmajor_restore: bool = False
     enable_force_eplb: bool = False
+    enable_hisparse_urma_prefetch: bool = False
     enable_pcp_o_proj_weight_sharding: bool = True
     enable_pcp_embedding_lmhead_weight_sharding: bool = True
     mix_placement: bool = False
@@ -824,6 +833,10 @@ class AscendConfig:
         from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 
         vc = vllm_config
+        if self.enable_hisparse_urma_prefetch and not get_current_hardware_profile().supports(
+            HardwareCapability.HISPARSE_URMA_PREFETCH
+        ):
+            raise ValueError("enable_hisparse_urma_prefetch requires Ascend 950.")
         validate_expert_offload_config(self.expert_offload_config, vc, self)
         if self.shared_engram is not None and self.shared_engram.backend in ("a2", "a5"):
             if getattr(vc, "shutdown_timeout", 0) <= 0:

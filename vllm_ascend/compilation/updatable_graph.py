@@ -77,12 +77,27 @@ class GraphUpdateTask:
 
 
 class UpdatableGraph(torch.npu.NPUGraph):
+    _urma_prefetch_replay_hook = True
+
     def __init__(self) -> None:
         super().__init__()
+        self._arm_urma_replay: Callable[[UpdatableGraph], None] | None = None
         self.tasks: list[GraphUpdateTask] = []
         self.provider_sizes: dict[ParamProvider, int] = {}
         self.capture_resources: dict[Hashable, Any] = {}
         self.capture_token: Token[UpdatableGraph | None] | None = None
+
+    def replay(self):
+        if self._arm_urma_replay is not None:
+            self._arm_urma_replay(self)
+        return super().replay()
+
+    def reset(self):
+        super().reset()
+        if self._arm_urma_replay is not None:
+            from vllm_ascend.hisparse.urma_sync import close_graph
+
+            close_graph(self)
 
     def capture_begin(self, pool=None, capture_error_mode: str = "global") -> None:
         super().capture_begin(pool=pool, capture_error_mode=capture_error_mode)
