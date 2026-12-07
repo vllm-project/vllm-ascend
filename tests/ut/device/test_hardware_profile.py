@@ -71,6 +71,7 @@ _EXPECTED_CAPABILITIES = {
         HardwareCapability.GMM1_SITU_QUANT_MSD,
         HardwareCapability.ENGRAM_LOCAL_HOST_VMM,
         HardwareCapability.ENGRAM_ROTATED_GATE,
+        HardwareCapability.MHC_BOUNDARY_FUSION,
         HardwareCapability.KDA_INT8_QUANT_OVERLAP,
         HardwareCapability.NATIVE_INT8_SPARSE,
         HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,

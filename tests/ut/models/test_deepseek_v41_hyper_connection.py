@@ -24,6 +24,7 @@ def _layer() -> DeepseekV41DecoderLayer:
     layer.hc_sinkhorn_iters = 3
     layer.norm_eps = 1e-6
     layer.hc_eps = 1e-6
+    layer.mhc_boundary_fusion_configured = False
     return layer
 
 
@@ -104,6 +105,105 @@ def test_v41_forward_threads_pre_mix_through_fused_hc_pre():
         input_ids=input_ids,
         already_sequence_parallel=False,
     )
+
+
+def test_v41_forward_fuses_the_attention_boundary_and_keeps_coefficients(monkeypatch):
+    layer = _layer()
+    layer.mhc_boundary_fusion_configured = True
+    hidden_states = torch.randn(2, 4, 8, dtype=torch.bfloat16)
+    incoming_pre = torch.randn(2, 4, dtype=torch.float32)
+    attn_pre = torch.randn(2, 4, dtype=torch.float32)
+    ffn_pre = torch.randn(2, 4, dtype=torch.float32)
+    post = torch.randn(2, 4, dtype=torch.float32)
+    comb = torch.randn(2, 4, 4, dtype=torch.float32)
+    collapsed = torch.randn(2, 8, dtype=torch.bfloat16)
+    updated = torch.randn(2, 4, 8, dtype=torch.bfloat16)
+    normalized = torch.randn(2, 8, dtype=torch.bfloat16)
+    layer.post_attention_layernorm = MagicMock(weight=torch.randn(8, dtype=torch.bfloat16), bias=None)
+    layer.hc_attn_fn = torch.nn.Parameter(torch.empty(24, 32))
+    layer.hc_attn_scale = torch.nn.Parameter(torch.empty(3))
+    layer.hc_attn_base = torch.nn.Parameter(torch.empty(24))
+    layer.hc_ffn_fn = torch.nn.Parameter(torch.empty(24, 32))
+    layer.hc_ffn_scale = torch.nn.Parameter(torch.empty(3))
+    layer.hc_ffn_base = torch.nn.Parameter(torch.empty(24))
+    layer.hc_pre = MagicMock(
+        side_effect=[
+            (collapsed, post, comb, attn_pre),
+            (collapsed, post, comb, ffn_pre),
+        ]
+    )
+    layer.input_layernorm = MagicMock(side_effect=lambda value: value)
+    layer.self_attn = MagicMock(side_effect=lambda _positions, value, _scaling: value)
+    layer.mlp = MagicMock(side_effect=lambda value, **_kwargs: value)
+    layer.hc_post = MagicMock(side_effect=lambda _x, residual, _post, _comb: residual)
+    boundary = MagicMock(return_value=(updated, normalized))
+    monkeypatch.setattr(deepseek_v41_module, "mhc_boundary_norm", boundary)
+
+    output, next_pre = layer.forward(torch.arange(2), hidden_states, incoming_pre)
+
+    assert output is updated
+    assert next_pre is ffn_pre
+    boundary.assert_called_once()
+    assert boundary.call_args.args[1] is hidden_states
+    assert boundary.call_args.args[2] is post
+    assert boundary.call_args.args[3] is comb
+    assert boundary.call_args.args[4] is attn_pre
+    assert boundary.call_args.args[5] is layer.post_attention_layernorm.weight
+    assert boundary.call_args.args[6] == layer.norm_eps
+    # The fused kernel already normalized the MoE input.
+    layer.post_attention_layernorm.assert_not_called()
+    layer.mlp.assert_called_once_with(normalized, input_ids=None, already_sequence_parallel=False)
+    # The FFN coefficients still come from the unchanged HC pre operator.
+    assert layer.hc_pre.call_args_list[1].args[0] is updated
+
+
+def test_v41_attention_boundary_falls_back_when_the_norm_bias_is_loaded():
+    layer = _layer()
+    layer.mhc_boundary_fusion_configured = True
+    layer.post_attention_layernorm = MagicMock(bias=torch.zeros(8), bias_loaded=True)
+    assert layer._fuse_attention_boundary() is False
+
+    layer.post_attention_layernorm = MagicMock(bias=torch.zeros(8), bias_loaded=False)
+    assert layer._fuse_attention_boundary() is True
+
+
+def test_v41_attention_boundary_falls_back_for_a_noncontiguous_residual(monkeypatch):
+    layer = _layer()
+    layer.mhc_boundary_fusion_configured = True
+    normalized = torch.randn(2, 8, dtype=torch.bfloat16)
+    layer.post_attention_layernorm = MagicMock(
+        weight=torch.randn(8, dtype=torch.bfloat16),
+        bias=None,
+        return_value=normalized,
+    )
+    layer.hc_ffn_fn = torch.nn.Parameter(torch.empty(24, 32))
+    layer.hc_ffn_scale = torch.nn.Parameter(torch.empty(3))
+    layer.hc_ffn_base = torch.nn.Parameter(torch.empty(24))
+    updated = torch.randn(2, 4, 8, dtype=torch.bfloat16)
+    layer.hc_post = MagicMock(return_value=updated)
+    ffn_pre = torch.randn(2, 4)
+    layer.hc_pre = MagicMock(
+        return_value=(torch.randn(2, 8, dtype=torch.bfloat16), torch.randn(2, 4), torch.randn(2, 4, 4), ffn_pre)
+    )
+    boundary = MagicMock()
+    monkeypatch.setattr(deepseek_v41_module, "mhc_boundary_norm", boundary)
+    residual = torch.randn(2, 8, 4, dtype=torch.bfloat16).transpose(1, 2)
+
+    out_residual, out_norm, _, _, out_pre = layer.hc_attention_boundary(
+        torch.randn(2, 8, dtype=torch.bfloat16),
+        residual,
+        torch.randn(2, 4),
+        torch.randn(2, 4, 4),
+        torch.randn(2, 4),
+    )
+
+    assert not residual.is_contiguous()
+    boundary.assert_not_called()
+    layer.hc_post.assert_called_once()
+    layer.post_attention_layernorm.assert_called_once()
+    assert out_residual is updated
+    assert out_norm is normalized
+    assert out_pre is ffn_pre
 
 
 @pytest.mark.parametrize("o_proj_owns_rs", [False, True], ids=["decoder_rs", "o_proj_mmrs"])
