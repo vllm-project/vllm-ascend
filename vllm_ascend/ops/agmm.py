@@ -26,7 +26,7 @@ class SequenceParallelW8A8AllGatherMMOp(CustomColumnParallelOp):
     weight and per-channel scale. The model installs this op only on full-
     attention QKV and trims padding after projection. FFN uses plain AllGather.
 
-    Fusion is restricted to pure prefill.
+    Like the existing W8A8 MMRS path, fusion is restricted to pure prefill.
     Decode, mixed batches and dummy/graph warmup use the original quantized
     projection after a plain AllGather. No FULL-graph support is implied.
     """

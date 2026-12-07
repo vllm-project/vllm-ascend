@@ -1,18 +1,19 @@
 # Qwen3.8 W8A8 QKV AGMM 接入
 
-仅为 Full Attention `qkv_proj` 接入量化 AllGather+Matmul。接线参考
+在已有 MMRS 的基础上，仅为 Full Attention `qkv_proj` 接入量化
+AllGather+Matmul。接线参考
 [PR #21715](https://github.com/vllm-project/vllm-ascend/pull/21715)，保留原有
 动态 W8A8 量化方法、列切分权重及 SP token 顺序。
 
-2026-12-04 将生产接线收窄为 QKV：FFN `gate_up_proj` 使用独立 AG 后
-QuantMatmul。GDN 输入投影保持原路径。
-原有开关名称和默认值不变，开启 AGMM 时只安装 QKV 输入投影。
+当前部署建议只开启量化 MMRS，保持 QKV AGMM 关闭。2026-12-07 已恢复此前
+误回滚的 MMRS 接入；两个配置项的默认值仍为 `false`，需按下面的配置显式选择。
+此前 MMRS 的高并发纯 Prefill 整模吞吐提升约 2%–3%；本次仅 QKV AGMM 的补测
+提升约 0.3%–0.6%，不足以支持默认开启。两次测试的设备和调度配置不同，不能
+将结果视为同配置对照或相加。FFN AGMM 继续不安装。
 
-2026-12-05 按要求回滚量化 MMRS，输出投影恢复为 QuantMatmul 后独立
-ReduceScatter，同时移除 `fuse_quantized_mm_reduce_scatter` 配置项；启动配置
-需删除该字段。QKV AGMM 保留，默认关闭。用户实际 Prefill 部署未观察到
-QKV AGMM 收益，不能将下面的单算子结果作为整模型收益依据。
-本次回滚未重跑测试、格式检查或模型评测。
+2026-12-04 将生产接线收窄为 QKV：FFN `gate_up_proj` 使用独立 AG 后
+QuantMatmul，`down_proj` 仍由原 MMRS 开关独立控制。GDN 输入投影保持原路径。
+原有开关名称和默认值不变，开启 AGMM 时只安装 QKV 输入投影。
 
 此前 NZ、包含动态量化的独立进程复测中，QKV 的全局 M=4096/16384 分别为
 1.198×/1.186×；FFN gate/up 同点为 0.993×/0.948×，因此取消 FFN AGMM。
@@ -21,7 +22,8 @@ QKV 的 ND 或较小 token shape 仍不保证加速；该开关默认关闭。
 ## 开关与适用范围
 
 新增类型化配置 `ascend_compilation_config.fuse_quantized_all_gather_mm`，
-默认 `false`，只作用于 Full Attention QKV，用于比较原始 AG 与融合 AGMM。
+默认 `false`，只作用于 Full Attention QKV。已有 `fuse_quantized_mm_reduce_scatter` 只控制输出投影的 RS，
+不能表达输入 AG 的选择；独立开关用于比较基线、仅 AGMM、仅 MMRS 及两者组合。
 不新增环境变量，不依赖上游 `PassConfig`。
 
 运行条件为 A2/A3、TP=2/4/8、PP=1、dense `qwen3_5_text`、
@@ -43,26 +45,25 @@ AGMM 聚合 INT8 行及本地 token scale，与本 rank 的 `[K, N_local]` INT8
 
 QKV 输入投影在融合和回退时都接管 AG，外层不再重复通信。QKV 输出按 `positions`
 裁剪尾部 padding 后才进入 RoPE/Attention；FFN 保留独立 AG 和补齐行直至 RS。
-输出投影继续由 decoder 和 MLP helper 执行独立 RS。collective 报错后直接传播，
-避免重试额外通信。GDN 的多个输入投影继续共用原 AllGather。
+AG 与 RS 分别判断归属，不要求成对安装。collective 报错后直接传播，避免重试
+额外通信。GDN 的多个输入投影继续共用原 AllGather。
 
 ## 启动与验证
 
-沿用 [Qwen3.8-27B 部署指南](../../tutorials/models/Qwen3.8-27B.md) 的模型、设备
-和启动参数。仅在需要对照测试 AGMM 时启用：
+沿用 [MMRS 运行手册](qwen38_w8a8_mmrs.md) 的模型、设备和启动参数，推荐配置为：
 
 ```bash
---additional-config '{"enable_flashcomm1":true,"ascend_compilation_config":{"fuse_quantized_all_gather_mm":true}}'
+--additional-config '{"enable_flashcomm1":true,"ascend_compilation_config":{"fuse_quantized_mm_reduce_scatter":true,"fuse_quantized_all_gather_mm":false}}'
 ```
 
-将 AGMM 开关分别设为 `false/true`，保持其他参数一致进行两组对照。
+仅在需要对照测试时将 AGMM 设为 `true`。分别测试两个开关时保持其他参数一致。
 日志 `Layer W8A8 AGMM fused path active for ...` 表示已选择融合分支。
 prefill 吞吐以真实权重、输出长度 1 的 input tokens/s、TTFT 和显存为准；
 日志和单算子结果不能代替端到端测量。
 
 ```bash
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -q \
-  tests/ut/ops/test_agmm.py \
+  tests/ut/ops/test_agmm.py tests/ut/ops/test_mmrs.py \
   tests/ut/patch/worker/test_patch_qwen3_5_sp.py \
   tests/ut/device/test_hardware_profile.py tests/ut/test_ascend_config.py
 
@@ -72,9 +73,22 @@ VLLM_USE_MODELSCOPE=true pytest -q \
 ```
 
 当前算子测试覆盖 ND/NZ、不同 rank 的输入/权重/scale、padding 和 Qwen TP2
-QKV 形状；模型测试覆盖 QKV AGMM 的 eager/decode graph 配置。
+QKV 形状；模型测试覆盖仅 QKV AGMM、仅 MMRS、组合开关及 eager/decode graph。
 本路径沿用已有纯 prefill 判定，不使用未量化 PR 的 128-token 性能阈值，
 不宣称支持 FULL ACLGraph。NPU 正确性、真实权重 logprobs 与吞吐需分别验证。
+
+## 2026-12-07 补测与恢复范围
+
+在 `199.203.1.3` 的 A3 同卡双 die、TP2、eager 环境中，使用真实
+Qwen3.8-27B-w8a8，关闭 MMRS 和 prefix cache，输出长度为 1，
+`max_num_batched_tokens=16384`，按基线、AGMM、缓存 scale 的 AGMM、基线顺序测试。
+输入长度 2048/8192/16384、并发 8 时，仅 QKV AGMM 的吞吐提升约 0.3%–0.6%；
+缓存 scale 未带来稳定额外收益。720 个正式请求全部成功。5 个 smoke 的生成
+token 相同，但 AGMM 相对基线存在 logprobs 差异，不能作为完整模型精度通过的结论。
+
+MMRS 约 2%–3% 的收益来自此前的独立实验，见
+[MMRS Prefill 报告](qwen38_w8a8_mmrs_prefill.md)。本次代码恢复没有重跑测试、
+格式检查或模型评测，也没有修改服务器运行配置。
 
 ## 原算子版本的验证记录
 
@@ -93,7 +107,7 @@ QKV 形状；模型测试覆盖 QKV AGMM 的 eager/decode graph 配置。
 | Windows 隔离框架导入后的 CPU 张量/接线回归 | 205 项通过；不替代 Linux/NPU 验证 |
 | A3 TP2 BF16 输出，随机 INT8 权重，ND/NZ | 6/6 通过，包含原生接口和生产投影封装 |
 | 全模型真实权重 eager/decode graph logprobs | 已扩展测试，尚未执行 |
-| 纯 prefill 整模型吞吐 | 本项目未执行；用户实际部署反馈未观察到 QKV AGMM 收益 |
+| 纯 prefill 整模型吞吐 | 尚未执行；所有设备均被现有大模型任务占用 |
 
 NPU 用例使用逻辑设备 4、5（同一物理卡的两个 die），本地形状为
 `[M_local,K,N_local]`：`[9,256,256]`、`[129,5120,7168]` 和

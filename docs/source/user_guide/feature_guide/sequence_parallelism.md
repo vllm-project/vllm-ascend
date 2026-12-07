@@ -145,23 +145,46 @@ The current eligibility matrix is:
 | **Forward context** | Must exist with nonempty `attn_metadata` | Must exist with nonempty SWA `attn_metadata` | Must satisfy the pure-prefill check |
 | **Underlying interface** | `npu_mm_reduce_scatter_base` | `npu_mm_reduce_scatter_base` | `npu_quant_mm_reduce_scatter` |
 
-#### Qwen3.8 W8A8 QKV AllGather fusion
+#### Qwen3.8 W8A8 projection fusion
 
 On Atlas A2/A3, Qwen3.8-27B and other dense `qwen3_5_text` models can fuse
-AllGather with dynamic W8A8 full-attention QKV projections. Enable
-`additional_config.enable_flashcomm1` and
-`additional_config.ascend_compilation_config.fuse_quantized_all_gather_mm`.
-The fusion switch defaults to `false` and enables INT8 AllGather+Matmul only
-for full-attention `qkv_proj` on the pure-prefill TP=2/4/8 A2/A3 SP layout.
-Activations are quantized on the local token shard; the AIV operator
+dynamic W8A8 output projections with their sequence-parallel reduce-scatter.
+Enable both `additional_config.enable_flashcomm1` and
+`additional_config.ascend_compilation_config.fuse_quantized_mm_reduce_scatter`.
+The latter defaults to `false` and also applies to eager prefill. This covers GDN `out_proj`,
+full-attention `o_proj`, and dense FFN `down_proj` when their quantization
+scheme is `W8A8_DYNAMIC` with INT8 activations and weights.
+
+Pure-prefill batches use INT8 MMRS with per-token activation scales,
+per-channel weight scales, and explicit AIV communication. Decode and mixed
+batches retain quantized matmul followed by reduce-scatter. The layer returns
+the same SP token shard on both paths; the decoder does not reduce it again.
+TP sizes 2, 4, and 8 are supported. LoRA, context parallelism, layer scaling,
+static W8A8, and other quantization schemes retain the existing path. A
+torch_npu build exposing the INT8 MMRS scale arguments is required.
+
+The independent switch
+`additional_config.ascend_compilation_config.fuse_quantized_all_gather_mm`
+defaults to `false` and enables INT8 AllGather+Matmul only for full-attention
+`qkv_proj` on the same pure-prefill TP=2/4/8 A2/A3 SP
+layout. Activations are quantized on the local token shard; the AIV operator
 gathers those INT8 rows and their per-token scales before multiplying by
 the rank-local column weight. Both fusion and fallback return the padded
 full-token layout. Attention trims padding after QKV projection. FFN gate/up
-and GDN input projections keep plain AllGather. Output projections use the
-original quantized matmul followed by an independent ReduceScatter.
-Decode, mixed batches and unsupported inputs use the original unfused path.
-This path does not establish FULL ACLGraph support or a throughput gain.
+and GDN input projections keep plain AllGather; FFN down can still use MMRS.
+AG and RS ownership are independent, so this switch works with or without
+quantized MMRS. This path follows the existing W8A8 MMRS prefill
+policy and does not establish FULL ACLGraph support or a throughput gain.
 See the [AGMM validation guide](qwen38_w8a8_agmm.md) for commands and limits.
+
+For the measured Qwen3.8-27B W8A8 A3 prefill workload, keep quantized MMRS
+enabled and quantized AGMM disabled. The switches are independent and both
+default to `false`; set `fuse_quantized_mm_reduce_scatter=true` and
+`fuse_quantized_all_gather_mm=false` in `ascend_compilation_config`.
+
+See the [Qwen3.8 W8A8 MMRS runbook](qwen38_w8a8_mmrs.md) for configuration,
+correctness tests, and the hardware validation status. Throughput gains must
+be measured on the target workload.
 
 ### FlashComm switch (Ascend only)
 
