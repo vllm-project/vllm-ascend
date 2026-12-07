@@ -646,8 +646,18 @@ class MooncakeBackend(Backend):
             raise RuntimeError("Mooncake mixed bulk buffers are already registered")
         self.ensure_initialized()
         assert self.store is not None
-        if not callable(getattr(self.store, "close", None)):
-            raise RuntimeError("Mooncake Host staging requires an SDK with Store shutdown support")
+        required_methods = (
+            "register_buffer",
+            "unregister_buffer",
+            "batch_put_from_multi_buffers",
+            "batch_get_into_multi_buffers",
+            "batch_is_exist",
+            "remove_all",
+            "close",
+        )
+        missing_methods = [name for name in required_methods if not callable(getattr(self.store, name, None))]
+        if missing_methods:
+            raise RuntimeError(f"Mooncake Host staging requires Store methods: {', '.join(missing_methods)}")
         staging = MooncakeHostStaging(self.store, self._close_store)
         self._host_staging = staging
         try:

@@ -98,7 +98,7 @@ class MooncakeHostStaging:
             raise RuntimeError(f"Mooncake bulk buffer registration failed: {size} bytes, status={rc}")
         self._registered.append(ptr)
 
-    def unregister(self) -> None:
+    def _unregister_buffers(self) -> None:
         if self._store_state is _StoreState.CLOSED:
             return
         failures = []
@@ -116,7 +116,7 @@ class MooncakeHostStaging:
             # Keep the buffers alive until their owner has closed the Store.
             raise RuntimeError(f"Mooncake could not unregister {len(failures)} bulk buffers")
 
-    def close(self) -> None:
+    def _release_buffers(self) -> None:
         """Release memory after successful deregistration or backend Store shutdown."""
         with self._recv.lock, self._send.lock:
             self._registered.clear()
@@ -141,14 +141,14 @@ class MooncakeHostStaging:
                     self._shutdown_store(retiring=True)
                 else:
                     try:
-                        self.unregister()
+                        self._unregister_buffers()
                     finally:
                         self._shutdown_store(retiring=False)
         finally:
             # A Host copy may still be finishing after its SDK call. Wait for
             # its lock only once SDK waiters have been released.
             if self._store_state is _StoreState.CLOSED:
-                self.close()
+                self._release_buffers()
 
     def _wait_for_shutdown(self) -> None:
         self._store_state_changed.wait_for(lambda: self._store_state is not _StoreState.DRAINING)

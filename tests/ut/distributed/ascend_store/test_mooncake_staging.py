@@ -10,7 +10,7 @@ from unittest.mock import Mock, call
 import pytest
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import mooncake_staging
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import mooncake_backend, mooncake_staging
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import BatchResultShapeError
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend import MooncakeBackend
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import BufferDescriptor, MemoryLocation
@@ -56,12 +56,16 @@ def registered(monkeypatch):
         ]
         yield bulk, sdk, host, device
     finally:
-        bulk.unregister()
-        bulk.close()
-    if sdk.close.called:
-        sdk.unregister_buffer.assert_not_called()
-    else:
-        assert sdk.unregister_buffer.call_args_list == [call(device_ptr), call(bulk._recv.base), call(bulk._send.base)]
+        retired = sdk.close.called
+        bulk.shutdown(registration_failed=True)
+        if retired:
+            sdk.unregister_buffer.assert_not_called()
+        else:
+            assert sdk.unregister_buffer.call_args_list == [
+                call(device_ptr),
+                call(bulk._recv.base),
+                call(bulk._send.base),
+            ]
 
 
 def test_host_put_packs_payload_without_copying_gaps_and_reuses_bounded_buffer(registered):
@@ -387,7 +391,7 @@ def test_forward_after_timeout_preserves_failed_receipt_without_reinitializing_s
         setup_store.assert_not_called()
         sdk.close.assert_called_once_with()
     finally:
-        staging.close()
+        staging.shutdown(registration_failed=True)
 
 
 def test_retired_store_fails_queued_reads_without_stopping_receiver(registered, monkeypatch):
@@ -480,7 +484,8 @@ def test_failed_store_close_terminates_worker_before_reporting_completion(monkey
         terminate_worker.assert_called_once_with(1)
         assert not staging._recv.buffer.closed
     finally:
-        staging.close()
+        # The real worker exits on this branch. The patched exit leaves the test process alive.
+        staging._release_buffers()
 
 
 def test_unknown_memory_location_rejected_before_copy_or_sdk(registered, monkeypatch):
@@ -526,16 +531,31 @@ def test_mixed_registration_rejects_unsupported_store_modes(monkeypatch, async_f
     backend.store.register_buffer.assert_not_called()
 
 
-def test_mixed_registration_requires_store_shutdown_support(monkeypatch):
-    register = Mock()
-    backend = make_backend(SimpleNamespace(register_buffer=register))
+@pytest.mark.parametrize(
+    "missing_method",
+    [
+        "close",
+        "register_buffer",
+        "unregister_buffer",
+        "batch_put_from_multi_buffers",
+        "batch_get_into_multi_buffers",
+        "batch_is_exist",
+        "remove_all",
+    ],
+)
+def test_mixed_registration_rejects_incomplete_sdk_before_allocating_staging(monkeypatch, missing_method):
+    sdk = Mock()
+    setattr(sdk, missing_method, None)
+    backend = make_backend(sdk)
     backend._use_store_independent_te = True
     backend.config = SimpleNamespace(enable_ssd_offload=False, enable_ssd_prefetch=False)
     monkeypatch.delenv("ASCEND_USE_ASYNC_TRANSFER", raising=False)
 
-    with pytest.raises(RuntimeError, match="Store shutdown support"):
+    allocate_staging = Mock()
+    monkeypatch.setattr(mooncake_backend, "MooncakeHostStaging", allocate_staging)
+    with pytest.raises(RuntimeError, match=f"Store methods: {missing_method}"):
         backend.register_buffer([BufferDescriptor(address=100, size_bytes=32, memory_location=MemoryLocation.HOST)])
-    register.assert_not_called()
+    allocate_staging.assert_not_called()
     assert backend._host_staging is None
 
 
@@ -670,9 +690,8 @@ def test_staging_pages_are_faulted_and_zeroed_before_registration(monkeypatch):
     try:
         bulk.register([BufferDescriptor(address=100, size_bytes=32, memory_location=MemoryLocation.HOST)])
     finally:
-        bulk.unregister()
-        bulk.close()
-    sdk.close.assert_not_called()
+        bulk.shutdown(registration_failed=True)
+    sdk.close.assert_called_once_with()
 
 
 @pytest.mark.parametrize(
