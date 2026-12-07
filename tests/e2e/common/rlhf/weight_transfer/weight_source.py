@@ -22,13 +22,17 @@ import contextlib
 import hashlib
 import json
 import math
+import multiprocessing
 import os
 import shutil
 import struct
+import sys
 import tempfile
 from collections.abc import Iterator
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from functools import cache, cached_property
+from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -550,6 +554,14 @@ STEP5_ASSET_HASHES = {
     "chat_template.jinja": "9d459a466e9648721ef6dda4cd168d921c2b6b4e7c0a82e032d261ea9854ef2e",
 }
 
+# Official StepFun BF16 backbone, ModelScope revision matching the HF reference.
+STEP5_BACKBONE_REVISION = "adeb51d6dc1a787374d8c81234fa8dbde259145e"
+STEP5_BACKBONE_HASHES = {
+    "inference/model.py": "330a166878910b21e37f65669033a84fcaada3b58d7903fc16ef55c496cb1ea5",  # gitleaks:allow
+    "inference/kernel.py": "2cd01d57d2d135397d2fd36c203684af7564b5e6c6f5d3853b3d35bedeb548be",  # gitleaks:allow
+    "inference/vision_encoder.py": "8943ee555ffd2a32213f6f9f0a7146d1f49566c65c8b7691c37055208cdb6b53",  # gitleaks:allow
+}
+
 
 def _update_checkpoint_config(config: dict, overrides: dict) -> None:
     """Apply nested HF overrides to config.json, preserving sibling fields."""
@@ -560,98 +572,34 @@ def _update_checkpoint_config(config: dict, overrides: dict) -> None:
             config[key] = value
 
 
-def _step5_tensor_specs(config: dict) -> Iterator[TensorSpec]:
-    """Checkpoint layout for the reduced Step5 VL model, including its DSA/MoE block."""
-
-    def params(
-        prefix: str, shape: tuple[int, ...], *names: str, dtype: torch.dtype = torch.bfloat16
-    ) -> Iterator[TensorSpec]:
-        for name in names:
-            yield TensorSpec(prefix + name, dtype, shape)
-
-    text = config["text_config"]
-    hidden = text["hidden_size"]
-    heads, kv_heads, head_dim = text["num_attention_heads"], text["num_attention_groups"], text["head_dim"]
-    yield from params("", (text["vocab_size"], hidden), "lm_head.weight", "model.embed_tokens.weight")
-    yield from params("model.", (hidden,), "norm.weight", dtype=torch.float32)
-
-    for layer, layer_type in enumerate(text["layer_types"]):
-        block = f"model.layers.{layer}."
-        attn = block + "self_attn."
-        yield from params(
-            block, (hidden,), "input_layernorm.weight", "post_attention_layernorm.weight", dtype=torch.float32
-        )
-        yield from params(attn, (head_dim,), "k_norm.weight", "q_norm.weight", dtype=torch.float32)
-        yield from params(attn, (heads, hidden), "g_proj.weight")
-        yield from params(attn, (heads * head_dim, hidden), "q_proj.weight")
-        yield from params(attn, (kv_heads * head_dim, hidden), "k_proj.weight", "v_proj.weight")
-        yield from params(attn, (hidden, heads * head_dim), "o_proj.weight")
-        if layer_type == "full_attention":
-            sparse = text["sparse_config"]
-            dim, index_heads = sparse["proxy_dim"], sparse["sparse_indexer_num_heads"]
-            indexer = attn + "sparse_indexer_"
-            yield from params(indexer, (dim,), "k_norm.bias", "k_norm.weight", "q_norm.weight", dtype=torch.float32)
-            yield from params(indexer, (index_heads, hidden), "w.weight", dtype=torch.float32)
-            yield from params(indexer, (dim, hidden), "k.weight", "z.weight")
-            yield from params(indexer, (index_heads * dim, hidden), "q.weight")
-            yield from params(attn, (heads,), "ssmax_s", dtype=torch.float32)
-
-        if layer in text["moe_layer_list"]:
-            experts, size = text["moe_num_experts"], text["moe_intermediate_size"]
-            moe = block + "moe."
-            yield from params(moe, (experts,), "router_bias", dtype=torch.float32)
-            yield from params(moe, (experts, hidden), "gate.weight")
-            yield from params(moe, (experts, size, hidden), "gate_proj.weight", "up_proj.weight")
-            yield from params(moe, (experts, hidden, size), "down_proj.weight")
-            mlp, inner = block + "share_expert.", text["share_expert_dim"]
-        else:
-            mlp, inner = block + "mlp.", text["intermediate_size"]
-        yield from params(mlp, (inner, hidden), "gate_proj.weight", "up_proj.weight")
-        yield from params(mlp, (hidden, inner), "down_proj.weight")
-
-    vision = config["vision_config"]
-    width, patch = vision["width"], vision["patch_size"]
-    prefix = "vision_model."
-    yield from params(prefix, (width, 3, patch, patch), "conv1.weight")
-    yield from params(prefix, (width,), "ln_pre.bias", "ln_pre.weight")
-    yield from params(prefix, ((vision["image_size"] // patch) ** 2, width), "positional_embedding")
-    # The published vision tower's MLP width is absent from vision_config.
-    vision_mlp_width = 8960
-    for layer in range(vision["layers"]):
-        block = f"{prefix}transformer.resblocks.{layer}."
-        yield from params(block, (3 * width,), "attn.in_proj_bias")
-        yield from params(block, (3 * width, width), "attn.in_proj_weight")
-        yield from params(block, (width, width), "attn.out_proj.weight")
-        yield from params(
-            block,
-            (width,),
-            "attn.out_proj.bias",
-            "ln_1.bias",
-            "ln_1.weight",
-            "ln_2.bias",
-            "ln_2.weight",
-            "ls_1.gamma",
-            "ls_2.gamma",
-            "mlp.c_proj.bias",
-        )
-        yield from params(block, (vision_mlp_width,), "mlp.c_fc.bias")
-        yield from params(block, (vision_mlp_width, width), "mlp.c_fc.weight")
-        yield from params(block, (width, vision_mlp_width), "mlp.c_proj.weight")
-    for stage in (1, 2):
-        downsampler = f"{prefix}vit_downsampler{stage}."
-        yield from params(downsampler, (2 * width,), "bias")
-        yield from params(downsampler, (2 * width, width, 3, 3), "weight")
-        width *= 2
-    yield from params("", (hidden, width), "vit_large_projector.weight")
+def _step5_meta_layout(backbone_dir: Path, reduced_config: dict) -> list[tuple[str, tuple[int, ...], str]]:
+    # The official scripts use absolute sibling imports (model, kernel and vision_encoder).
+    sys.path.insert(0, str(backbone_dir))
+    backbone = import_module("model")
+    # TP1 gives the full checkpoint shapes. state_dict includes the persistent FP32 ssmax_s buffer.
+    config = backbone.Step5VLConfig(**(reduced_config | {"tp_size": 1}))
+    with torch.device("meta"):
+        state = backbone.Step5ForConditionalGeneration(config).state_dict()
+    return [(name, tuple(t.shape), str(t.dtype).removeprefix("torch.")) for name, t in sorted(state.items())]
 
 
 def prepare_step5_assets(directory: Path, case: WeightUpdateModelCase) -> None:
-    """Prepare the reduced config and pinned tokenizer shared by both servers."""
+    """Prepare the reduced assets and enumerate full checkpoint tensors once for both trainers."""
     download_modelscope_assets(directory, case.model, STEP5_ASSET_REVISION, STEP5_ASSET_HASHES)
     config_path = directory / "config.json"
     config = json.loads(config_path.read_text())
     _update_checkpoint_config(config, case.hf_overrides)
     config_path.write_text(json.dumps(config))
+
+    backbone = directory / "inference"
+    backbone.mkdir()
+    download_modelscope_assets(
+        directory, "stepfun-ai/Step-5-Preview-BF16", STEP5_BACKBONE_REVISION, STEP5_BACKBONE_HASHES
+    )
+    # Import the backbone in a fresh interpreter, without modifying the trainers' import paths.
+    with ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("spawn")) as pool:
+        specs = pool.submit(_step5_meta_layout, backbone, config).result()
+    (backbone / "tensor_specs.json").write_text(json.dumps(specs))
 
 
 class Step5WeightSource(WeightSource):
@@ -663,8 +611,8 @@ class Step5WeightSource(WeightSource):
         self.case_id = case.id
         self.device = device
         self.asset_dir = Path(case.model)
-        config = json.loads((self.asset_dir / "config.json").read_text())
-        self.specs = sorted(_step5_tensor_specs(config), key=lambda spec: spec.name)
+        metadata = json.loads((self.asset_dir / "inference" / "tensor_specs.json").read_text())
+        self.specs = [TensorSpec(name, getattr(torch, dtype), tuple(shape)) for name, shape, dtype in metadata]
 
     @cached_property
     def metadata(self) -> list[ParamMeta]:
