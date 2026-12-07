@@ -1,6 +1,5 @@
 import ast
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,7 +10,7 @@ import numpy as np
 import pytest
 import torch
 from vllm import envs
-from vllm.config import CompilationMode, CUDAGraphMode, ParallelConfig
+from vllm.config import CompilationMode, CUDAGraphMode, ParallelConfig, VllmConfig
 from vllm.config.attention import AttentionConfig
 from vllm.config.offload import OffloadConfig, PrefetchOffloadConfig
 from vllm.model_executor.layers.attention import MLAAttention
@@ -25,7 +24,7 @@ from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.model_runner import BatchReqState, ExecuteModelState, GPUModelRunner
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 
-from vllm_ascend.ascend_config import FinegrainedTPConfig
+from vllm_ascend.ascend_config import FinegrainedTPConfig, is_draft_config_context
 from vllm_ascend.ascend_forward_context import MoECommType
 from vllm_ascend.attention.attention_c8_mxfp import (
     AscendC8MXFPAttentionBackendImpl,
@@ -37,6 +36,7 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAImpl
 from vllm_ascend.model_executor.offloader import AscendPrefetchOffloader
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2 import model_runner as ascend_model_runner
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
@@ -108,18 +108,26 @@ def test_reload_without_draft_uses_upstream_runner():
     reload.assert_called_once_with(runner, None, "/target", True)
 
 
-def test_reload_joint_checkpoints_preserves_draft_config_and_refreshes_caches():
-    @dataclass
-    class ModelConfig:
-        model: str
+@pytest.mark.skipif(not vllm_version_is("0.34.0"), reason="Requires the vLLM release API")
+@pytest.mark.parametrize("is_last_pp_rank", [False, True])
+def test_reload_joint_checkpoints_rejects_vllm_release_before_loading(is_last_pp_rank):
+    runner = _make_runner()
+    runner.is_last_pp_rank = is_last_pp_rank
+    assert not hasattr(runner, "draft_context")
+    assert not hasattr(runner, "on_target_weights_replaced")
+    with (
+        patch.object(GPUModelRunner, "reload_weights", autospec=True) as target_reload,
+        patch.object(ascend_model_runner, "reload_weights") as joint_reload,
+        pytest.raises(NotImplementedError, match="vLLM v0.34.0"),
+    ):
+        runner.reload_weights(weights_path="/target", draft_weights_path="/draft")
+    target_reload.assert_not_called()
+    joint_reload.assert_not_called()
 
-    @dataclass
-    class Config:
-        speculative_config: object
-        model_config: ModelConfig
-        load_config: object
-        lora_config: object
 
+@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="Joint reload requires verified vLLM main")
+@pytest.mark.parametrize("draft_fails", [False, True])
+def test_reload_joint_checkpoints_preserves_draft_config_and_refreshes_caches(draft_fails):
     runner = _make_runner()
     runner.is_last_pp_rank = True
     draft = torch.nn.Module()
@@ -128,27 +136,49 @@ def test_reload_joint_checkpoints_preserves_draft_config_and_refreshes_caches():
     runner.on_target_weights_replaced = Mock()
     runner.reset_encoder_cache = Mock()
     runner.reset_mm_cache = Mock()
-    spec = SimpleNamespace(
-        draft_model_config=ModelConfig("/draft"),
+    draft_model_config = SimpleNamespace(model="/draft")
+    runner.vllm_config.speculative_config = SimpleNamespace(
+        draft_model_config=draft_model_config,
         prefill_context_kv_only=False,
-        apply_draft_overrides=lambda config: config,
     )
-    runner.vllm_config = Config(spec, ModelConfig("/target"), object(), object())
+    loaded_draft_config = object.__new__(VllmConfig)
+    loaded_draft_config.model_config = draft_model_config
+    loaded_draft_config.parallel_config = ParallelConfig()
+    loaded_draft_config.load_config = Mock()
+    loaded_draft_config.quant_config = Mock()
+    loaded_draft_config.lora_config = Mock()
+    runner.speculator = SimpleNamespace(draft_vllm_config=loaded_draft_config)
     draft_load_config = object()
     ops = Mock()
 
+    def reload_checkpoint(config, model, iterator, path, checkpoint_format):
+        if model is draft:
+            assert is_draft_config_context()
+            config.model_config.model = path
+            if draft_fails:
+                raise OSError("draft checkpoint unavailable")
+        else:
+            assert not is_draft_config_context()
+
+    ops.reload_weights.side_effect = reload_checkpoint
     with (
+        patch.object(VllmConfig, "__post_init__", side_effect=AssertionError("config was reinitialized")),
         patch.object(ascend_model_runner, "set_current_vllm_config", return_value=nullcontext()),
-        patch.object(ascend_model_runner, "get_draft_load_config", return_value=draft_load_config),
+        patch.object(ascend_model_runner, "get_draft_load_config", return_value=draft_load_config) as get_load_config,
         patch.object(ascend_model_runner, "reload_weights", ops.reload_weights),
         patch.object(ascend_model_runner, "share_source_lm_heads", ops.share_source_lm_heads),
         patch.object(ascend_model_runner, "restore_quantized_lm_heads", ops.restore_quantized_lm_heads),
+        pytest.raises(OSError, match="draft checkpoint unavailable") if draft_fails else nullcontext(),
     ):
         runner.reload_weights(weights_path="/target-B", draft_weights_path="/draft-B")
 
+    get_load_config.assert_called_once_with(loaded_draft_config)
     draft_config = ops.reload_weights.call_args.args[0]
-    assert draft_config.model_config == spec.draft_model_config
-    assert draft_config.model_config is not spec.draft_model_config
+    assert draft_config is not loaded_draft_config
+    assert draft_config.model_config.model == "/draft-B"
+    assert loaded_draft_config.model_config.model == "/draft"
+    assert draft_config.parallel_config is loaded_draft_config.parallel_config
+    assert draft_config.quant_config is loaded_draft_config.quant_config
     assert draft_config.load_config is draft_load_config
     assert draft_config.lora_config is None
     assert ops.mock_calls == [
@@ -157,9 +187,37 @@ def test_reload_joint_checkpoints_preserves_draft_config_and_refreshes_caches():
         call.reload_weights(draft_config, draft, None, "/draft-B", True),
         call.restore_quantized_lm_heads(draft, refresh=False),
     ]
-    runner.on_target_weights_replaced.assert_called_once_with()
+    assert runner.on_target_weights_replaced.call_count == (0 if draft_fails else 1)
     runner.reset_encoder_cache.assert_called_once_with()
     runner.reset_mm_cache.assert_called_once_with()
+
+
+@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="Joint reload requires verified vLLM main")
+@pytest.mark.parametrize("draft_error", [None, "No loaded draft configuration"])
+def test_reload_joint_checkpoints_checks_last_pp_stage_before_loading(draft_error):
+    runner = _make_runner()
+    runner.use_pp = True
+    runner.vllm_config.speculative_config = SimpleNamespace(draft_model_config=object(), prefill_context_kv_only=False)
+    pp_group = SimpleNamespace(world_size=2, cpu_group=object())
+    singleton_group = SimpleNamespace(world_size=1)
+
+    def gather_errors(errors, local_error, *, group):
+        errors[:] = [local_error, draft_error]
+
+    with (
+        patch.object(ascend_model_runner, "get_pp_group", return_value=pp_group),
+        patch.object(ascend_model_runner, "get_tp_group", return_value=singleton_group),
+        patch.object(ascend_model_runner, "get_pcp_group", return_value=singleton_group),
+        patch("torch.distributed.all_gather_object", side_effect=gather_errors) as gather,
+        patch.object(GPUModelRunner, "reload_weights", autospec=True) as target_reload,
+        pytest.raises(ValueError, match=draft_error) if draft_error else nullcontext(),
+    ):
+        runner.reload_weights(weights_path="/target", draft_weights_path="/draft")
+    gather.assert_called_once_with([None, draft_error], None, group=pp_group.cpu_group)
+    if draft_error:
+        target_reload.assert_not_called()
+    else:
+        target_reload.assert_called_once_with(runner, None, "/target", True)
 
 
 @pytest.mark.parametrize(
