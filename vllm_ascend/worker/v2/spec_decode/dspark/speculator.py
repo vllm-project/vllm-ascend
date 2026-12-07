@@ -141,18 +141,63 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
 
         def aligned(hidden_states: torch.Tensor) -> torch.Tensor:
             num_logits = hidden_states.shape[0]
-            if num_logits > capacity:
+            pad_cap = getattr(self, "_dspark_lmhead_pad_size", None) or capacity
+            if num_logits > pad_cap:
+                pad_cap = capacity
+            if num_logits > pad_cap:
                 raise ValueError(
                     f"lmhead TP DSpark draft rows ({num_logits}) exceed the group-agreed "
-                    f"capacity ({capacity} = max_num_reqs * num_speculative_steps)."
+                    f"capacity ({pad_cap} = max_num_reqs * num_speculative_steps)."
                 )
             padded = hidden_states
-            if num_logits < capacity:
+            if num_logits < pad_cap:
                 # Zero rows carry no draft token; they are trimmed back off.
-                padded = torch.nn.functional.pad(hidden_states, (0, 0, 0, capacity - num_logits))
+                padded = torch.nn.functional.pad(hidden_states, (0, 0, 0, pad_cap - num_logits))
             return original(padded)[:num_logits]
 
         model.compute_draft_logits = aligned
+
+    def _generate_draft(
+        self,
+        num_reqs: int,
+        num_tokens_padded: int,
+        attn_metadata: dict[str, Any] | None,
+        slot_mappings: dict[str, torch.Tensor] | None,
+        num_tokens_across_dp: torch.Tensor | None,
+        cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
+    ) -> None:
+        # In FULL ACLGraph capture/replay, dispatch_cg_and_sync_dp guarantees every
+        # DP rank runs the identical bucket num_reqs, so lmhead_tp needs no extra
+        # padding up to max_num_reqs * num_speculative_steps. Eager keeps full cap.
+        previous = getattr(self, "_dspark_lmhead_pad_size", None)
+        # CudaGraphManager.capture() invokes forward_fn(CUDAGraphMode.NONE) for
+        # both warmup and torch.npu.graph capture of FULL descriptors, so check
+        # _dspark_capturing_full_graph and is_current_stream_capturing() as well.
+        is_full_graph = (
+            cudagraph_runtime_mode == CUDAGraphMode.FULL
+            or getattr(self, "_dspark_capturing_full_graph", False)
+            or (hasattr(torch, "npu") and torch.npu.is_current_stream_capturing())
+        )
+        if lmhead_tp_enable() and is_full_graph:
+            self._dspark_lmhead_pad_size = min(
+                lmhead_tp_max_num_logits(self.max_num_reqs, self.num_speculative_steps),
+                max(1, num_reqs) * self.num_speculative_steps,
+            )
+        else:
+            self._dspark_lmhead_pad_size = None
+        # In eager/piecewise mode, _build_uniform_attn_metadata has already
+        # finished; launch any deferred KDA commit to overlap with draft forward.
+        try:
+            super()._generate_draft(
+                num_reqs,
+                num_tokens_padded,
+                attn_metadata,
+                slot_mappings,
+                num_tokens_across_dp,
+                cudagraph_runtime_mode,
+            )
+        finally:
+            self._dspark_lmhead_pad_size = previous
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         if self.speculative_config.enforce_eager:
