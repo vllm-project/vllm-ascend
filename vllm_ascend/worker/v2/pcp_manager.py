@@ -245,6 +245,9 @@ class AscendPCPManager(PCPManager):
         prefill lifecycle. With DCP, their queries are replicated across PCP
         ranks, including any speculative lookahead slots.
         """
+        # Memory profiling supplies no request state before config binding.
+        if batch_state is None:
+            return None
         if self.dcp_world_size == 1 and not self.is_decode_sharded:
             return batch_state
         return prepare_cp_batch_req_state(batch_state)

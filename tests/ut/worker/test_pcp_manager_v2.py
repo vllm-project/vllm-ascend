@@ -112,6 +112,45 @@ def _partition_batch(manager, batch, *, padded_num_tokens=None, batch_desc=None)
     return manager.partition_batch(batch, batch_desc)
 
 
+@pytest.mark.parametrize("dcp_size", [1, 2])
+@pytest.mark.parametrize("entrypoint", ["prepare_pcp_batch_req_state", "prepare_mla_batch_req_state"])
+def test_profile_request_state_does_not_require_bound_pcp_config(dcp_size, entrypoint):
+    manager = AscendPCPManager.__new__(AscendPCPManager)
+    manager.dcp_world_size = dcp_size
+    assert not hasattr(manager, "vllm_config")
+
+    assert getattr(manager, entrypoint)(None) is None
+
+    assert not hasattr(manager, "vllm_config")
+
+
+@pytest.mark.parametrize("dcp_size", [1, 2])
+@pytest.mark.parametrize("uniform_token_count", [1, 6])
+def test_profile_gather_preserves_dummy_dispatch_before_pcp_config_binding(dcp_size, uniform_token_count):
+    manager = AscendPCPManager.__new__(AscendPCPManager)
+    manager.dcp_world_size = dcp_size
+    manager._dispatch_prefill_runs_as_decode_np = np.array([True])
+    runner = NPUModelRunner.__new__(NPUModelRunner)
+    runner.pcp_manager = manager
+    runner.dcp_size = dcp_size
+    scheduler_output = SimpleNamespace()
+
+    with (
+        patch.object(
+            vllm_model_runner.GPUModelRunner,
+            "gather_batch_req_state",
+            return_value=(None, uniform_token_count),
+        ) as parent,
+        patch("vllm_ascend.worker.v2.model_runner.expert_offload.prepare_batch") as prepare_offload,
+    ):
+        assert runner.gather_batch_req_state(scheduler_output, True) == (None, uniform_token_count)
+
+    parent.assert_called_once_with(scheduler_output, True)
+    prepare_offload.assert_called_once_with(runner, None)
+    assert manager._dispatch_prefill_runs_as_decode_np is None
+    assert not hasattr(manager, "vllm_config")
+
+
 @pytest.mark.parametrize(
     "cudagraph_mode,speculative,pcp_size,dcp_size,expected_sharding",
     [
