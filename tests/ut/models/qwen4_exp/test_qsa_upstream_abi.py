@@ -934,7 +934,9 @@ def test_main_qkv_projection_falls_back_when_fused_abi_is_ineligible(
 
 
 @pytest.mark.parametrize("layout", ["contiguous", "row_stride", "column_stride"])
-def test_main_fused_norm_rope_requires_contiguous_qkv(layout) -> None:
+@pytest.mark.parametrize("bundle_available", [False, True])
+def test_main_fused_norm_rope_requires_contiguous_qkv(monkeypatch, layout, bundle_available) -> None:
+    monkeypatch.setattr(qsa, "use_qsa_hotpath", lambda: bundle_available)
     layer = SimpleNamespace(
         attn_output_gate=True,
         q_size=512,
@@ -958,7 +960,7 @@ def test_main_fused_norm_rope_requires_contiguous_qkv(layout) -> None:
         qkv = torch.empty((2, width), dtype=torch.bfloat16)
 
     eligible = qsa.AscendQwen4ExpQSAAttention._main_fused_norm_rope_eligible(layer, qkv, torch.arange(2))
-    assert eligible == (layout == "contiguous")
+    assert eligible == (bundle_available and layout == "contiguous")
 
 
 def test_packed_qsa_dispatch_consumes_prepared_request_metadata(monkeypatch):
