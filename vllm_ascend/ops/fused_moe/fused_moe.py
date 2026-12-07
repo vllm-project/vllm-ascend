@@ -116,6 +116,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
     # construct runners via ``__new__`` to exercise single helpers); ``__init__``
     # overrides it with the mode resolved from the compilation config.
     _plain_tail_add: bool = False
+    _explicit_muls_add: bool = False
 
     def __init__(
         self,
