@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from collections.abc import Callable
 from typing import Any, Literal
 
 FieldKind = Literal["bool", "int", "float", "list_int"]
@@ -43,6 +44,10 @@ class DetectorSchema:
     fields: tuple[ConfigField, ...]
     help: str = ""
     stage: str = ""  # e.g. before_sample / after_sample / after_spec (panel hint)
+    # Optional cross-field validation, run by ``validate_registered_detectors``
+    # AFTER single-field coercion. Raise to reject the whole runtime-config
+    # update atomically (revision is not advanced, detectors keep prior state).
+    cross_field_validate: Callable[[dict[str, Any]], None] | None = None
 
     def defaults_dict(self) -> dict[str, Any]:
         return {f.name: f.default for f in self.fields}
