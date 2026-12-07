@@ -84,6 +84,8 @@ else:
         sliding_window: int
         extra_retained_tokens: int = 0
         bounded_replay: bool = False
+        # Consumed by the V2 reshape draft-dtype path, not by role
+        # classification (which keys off the SlidingWindowSpec type).
         is_draft: bool = field(default=False, compare=False)
 
         @property

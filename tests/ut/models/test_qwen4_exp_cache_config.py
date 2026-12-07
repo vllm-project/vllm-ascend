@@ -282,23 +282,26 @@ def test_qsa_source_prefixes_are_normalized() -> None:
 
 
 def test_sliding_window_attn_owners_are_private_even_without_draft_tag() -> None:
-    groups = _many_qsa_groups(target_count=2, draft_count=0)
-    groups.append(
-        KVCacheGroupSpec(
-            ["model.layers.99.self_attn.attn"],
-            SlidingWindowSpec(
-                block_size=256,
-                num_kv_heads=1,
-                head_size=64,
-                dtype=torch.bfloat16,
-                sliding_window=2048,
-            ),
-        )
+    base_groups = _many_qsa_groups(target_count=2, draft_count=0)
+    sliding_group = KVCacheGroupSpec(
+        ["model.layers.99.self_attn.attn"],
+        SlidingWindowSpec(
+            block_size=256,
+            num_kv_heads=1,
+            head_size=64,
+            dtype=torch.bfloat16,
+            sliding_window=2048,
+        ),
     )
+    groups = base_groups + [sliding_group]
     layout = build_qwen4_kv_cache_layout(groups, num_blocks=2)
     assert layout is not None
     assert layout.owner("model.layers.99.self_attn.attn").role == DRAFT
     assert layout.slot_count == 2
+    # The sliding owner gets its own bank instead of a shared slot.
+    assert get_qwen4_exp_pool_bytes_per_block(groups) == (
+        get_qwen4_exp_pool_bytes_per_block(base_groups) + sliding_group.kv_cache_spec.page_size_bytes
+    )
 
 
 def test_draft_layers_do_not_inflate_qsa_slot_count() -> None:
