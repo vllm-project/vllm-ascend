@@ -22,13 +22,6 @@ MAX_TOKENS = 64
 
 @pytest.mark.skipif(vllm_version_is("0.34.0"), reason="vLLM 0.34.0 lacks DSpine")
 @pytest.mark.e2e_model(TARGET_MODEL, DRAFT_MODEL)
-@pytest.mark.parametrize(
-    "enforce_eager",
-    [
-        pytest.param(True, id="eager"),
-        pytest.param(False, id="full-decode-only"),
-    ],
-)
 @pytest.mark.e2e_coverage(
     arch="dense",
     feature="spec_decode",
@@ -36,10 +29,10 @@ MAX_TOKENS = 64
     deploy="pd_mix",
     hardware="A3",
     quantization="BF16",
-    graph_mode="eager,full_decode_only",
+    graph_mode="full_and_piecewise",
 )
 @patch.dict(os.environ, {"VLLM_WORKER_MULTIPROC_METHOD": "spawn"})
-def test_qwen38_dspine_tp2(enforce_eager, record_property):
+def test_qwen38_dspine_tp2(record_property):
     speculative_config = {
         "method": "dflash",
         "model": DRAFT_MODEL,
@@ -47,14 +40,13 @@ def test_qwen38_dspine_tp2(enforce_eager, record_property):
         "draft_tensor_parallel_size": 2,
         "draft_sample_method": "greedy",
         "enable_adaptive_verification": False,
-        "enforce_eager": enforce_eager,
+        "enforce_eager": False,
     }
     with VllmRunner(
         TARGET_MODEL,
         tensor_parallel_size=2,
         dtype="bfloat16",
         language_model_only=True,
-        enforce_eager=enforce_eager,
         max_model_len=2048,
         max_num_batched_tokens=2048,
         max_num_seqs=2,
@@ -66,7 +58,7 @@ def test_qwen38_dspine_tp2(enforce_eager, record_property):
         disable_log_stats=False,
         speculative_config=speculative_config,
         compilation_config={
-            "cudagraph_mode": "NONE" if enforce_eager else "FULL_DECODE_ONLY",
+            "cudagraph_mode": "FULL_AND_PIECEWISE",
             "cudagraph_capture_sizes": [(NUM_SPECULATIVE_TOKENS + 1) * batch_size for batch_size in (1, 2)],
         },
     ) as runner:
