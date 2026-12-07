@@ -618,15 +618,11 @@ class NPUPlatform(Platform):
     def apply_config_platform_defaults(cls, vllm_config: VllmConfig) -> None:
         """Apply Ascend-specific defaults."""
 
-        # Record whether the user chose a base mode before vLLM adds its own.
-        # Let vLLM use its base mode to compute optimization-level defaults first.
-        compilation_config = vllm_config.compilation_config
-        if (
-            get_current_hardware_profile().supports(HardwareCapability.AUTO_ENABLE_CUSTOM_OPS)
-            and "all" not in compilation_config.custom_ops
-            and "none" not in compilation_config.custom_ops
-        ):
-            vllm_config.__dict__["_ascend_default_custom_ops"] = True
+        if get_current_hardware_profile().supports(HardwareCapability.AUTO_ENABLE_CUSTOM_OPS):
+            compilation_config = vllm_config.compilation_config
+            custom_ops = compilation_config.custom_ops
+            if "all" not in custom_ops and "none" not in custom_ops:
+                compilation_config.custom_ops = ["all", *custom_ops]
 
         # TODO: Remove this memory-saving capture-size override and its ceiling
         # restoration once MC2 is no longer used.
@@ -913,7 +909,7 @@ class NPUPlatform(Platform):
             enable_shared_expert_dp=ascend_config.enable_shared_expert_dp,
         )
 
-        # 8.Setup worker class, custom ops and scheduler (ascend_config -> vllm_config).
+        # 8.Setup worker class and scheduler (ascend_config -> vllm_config).
         _setup_worker_and_scheduler(vllm_config, ascend_config)
 
         # 9.Validate DCP KV interleave and sequence parallelism (vllm_config).
@@ -1871,11 +1867,6 @@ def _setup_worker_and_scheduler(
             parallel_config.worker_cls = hardware_profile.default_worker_cls
 
     refresh_block_size(vllm_config)
-
-    # Apply the Ascend base mode after vLLM resolves its optimization defaults.
-    if vllm_config.__dict__.pop("_ascend_default_custom_ops", False):
-        custom_ops = vllm_config.compilation_config.custom_ops
-        custom_ops[:] = ["all", *(op for op in custom_ops if op not in ("all", "none"))]
 
     # Select specialized scheduler class
     scheduler_config = ascend_config.scheduler_config

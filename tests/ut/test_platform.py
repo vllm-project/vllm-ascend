@@ -9,14 +9,7 @@ from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 import torch
-from vllm.config import (
-    CacheConfig,
-    CompilationConfig,
-    DeviceConfig,
-    KVTransferConfig,
-    VllmConfig,
-    set_current_vllm_config,
-)
+from vllm.config import CacheConfig, CompilationConfig, KVTransferConfig, VllmConfig, set_current_vllm_config
 from vllm.config.attention import AttentionConfig, HiSparseConfig
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.platforms import PlatformEnum
@@ -37,7 +30,6 @@ from vllm_ascend.platform import (
     _narrow_visible_devices_to_device_ids,
     _normalize_sleep_backend,
     _setup_compile_backend,
-    _setup_worker_and_scheduler,
     _validate_deepseek_v4_tp_config,
     _validate_deepseek_v41_adaptive_config,
     _validate_draft_decode_context_parallel_config,
@@ -1276,83 +1268,6 @@ class TestNPUPlatform(TestBase):
 
         self.assertIsNone(vllm_config.compilation_config.max_cudagraph_capture_size)
         self.assertEqual(vllm_config.compilation_config.cudagraph_capture_sizes, [1, 2, 4])
-
-    def test_custom_op_defaults_preserve_user_settings(self):
-        cases = [
-            ("", [], ["all"], True, True),
-            ("eager", [], ["all"], True, True),
-            ("inductor", [], ["all"], True, False),
-            ("inductor", ["all"], ["all"], True, True),
-            ("inductor", ["none"], ["none"], False, False),
-            ("inductor", ["-SiluAndMul"], ["all", "-SiluAndMul"], False, False),
-            ("inductor", ["all", "-SiluAndMul"], ["all", "-SiluAndMul"], False, True),
-            ("inductor", ["none", "+SiluAndMul"], ["none", "+SiluAndMul"], True, False),
-            ("eager", ["+SiluAndMul", "-RotaryEmbedding"], ["all", "+SiluAndMul", "-RotaryEmbedding"], True, True),
-        ]
-
-        ascend_config = self.mock_vllm_ascend_config()
-        for device_type in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5):
-            with (
-                patch("vllm.config.vllm.current_platform", self.platform),
-                patch(
-                    "vllm_ascend.platform.get_current_hardware_profile",
-                    return_value=get_hardware_profile(device_type),
-                ),
-            ):
-                for backend, custom_ops, expected, silu_and_mul_enabled, expect_fusion in cases:
-                    with self.subTest(device_type=device_type, backend=backend, custom_ops=custom_ops):
-                        vllm_config = VllmConfig(
-                            device_config=DeviceConfig(device="npu"),
-                            compilation_config=CompilationConfig(backend=backend, custom_ops=list(custom_ops)),
-                        )
-                        # With no model, VllmConfig skips the Ascend worker setup.
-                        _setup_worker_and_scheduler(vllm_config, ascend_config)
-                        config = vllm_config.compilation_config
-                        self.assertEqual(config.custom_ops, expected)
-                        self.assertEqual(config.is_custom_op_enabled("SiluAndMul"), silu_and_mul_enabled)
-                        self.assertEqual(config.pass_config.fuse_norm_quant, expect_fusion)
-                        self.assertEqual(config.pass_config.fuse_act_quant, expect_fusion)
-
-    def test_custom_op_defaults_idempotent(self):
-        ascend_config = self.mock_vllm_ascend_config()
-        with (
-            patch("vllm.config.vllm.current_platform", self.platform),
-            patch(
-                "vllm_ascend.platform.get_current_hardware_profile",
-                return_value=get_hardware_profile(AscendDeviceType.A2),
-            ),
-        ):
-            config = VllmConfig(device_config=DeviceConfig(device="npu"))
-            _setup_worker_and_scheduler(config, ascend_config)
-            config.__post_init__()
-            _setup_worker_and_scheduler(config, ascend_config)
-        self.assertEqual(config.compilation_config.custom_ops, ["all"])
-
-    def test_custom_op_defaults_skip_310p(self):
-        cases: list[tuple[str, CompilationMode, list[str], list[str]]] = [
-            ("inductor", CompilationMode.VLLM_COMPILE, [], ["none"]),
-            ("inductor", CompilationMode.NONE, [], ["all"]),
-            ("eager", CompilationMode.VLLM_COMPILE, [], ["all"]),
-            ("eager", CompilationMode.VLLM_COMPILE, ["none", "+SiluAndMul"], ["none", "+SiluAndMul"]),
-        ]
-        ascend_config = self.mock_vllm_ascend_config()
-        with (
-            patch("vllm.config.vllm.current_platform", self.platform),
-            patch(
-                "vllm_ascend.platform.get_current_hardware_profile",
-                return_value=get_hardware_profile(AscendDeviceType._310P),
-            ),
-        ):
-            for backend, mode, custom_ops, expected in cases:
-                with self.subTest(backend=backend, mode=mode, custom_ops=custom_ops):
-                    vllm_config = VllmConfig(
-                        device_config=DeviceConfig(device="npu"),
-                        compilation_config=CompilationConfig(backend=backend, mode=mode, custom_ops=list(custom_ops)),
-                    )
-                    config = vllm_config.compilation_config
-                    self.assertEqual(config.custom_ops, expected)
-                    _setup_worker_and_scheduler(vllm_config, ascend_config)
-                    self.assertEqual(config.custom_ops, expected)
 
     def test_apply_config_platform_defaults_respects_explicit_split_sizes(self):
         for name, value in (

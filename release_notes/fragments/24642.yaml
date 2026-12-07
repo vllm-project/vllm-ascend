@@ -1,6 +1,0 @@
-pr: 24642
-entries:
-  - category: bugfix
-    text: >
-      Fixed Ascend A2, A3, and A5 ignoring `custom_ops` in `--compilation-config`.
-      Explicit `all` and `none` settings and per-operator overrides now take effect.
