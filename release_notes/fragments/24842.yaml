@@ -1,0 +1,4 @@
+pr: 24842
+entries:
+  - category: bugfix
+    text: Do not persist auxiliary npugraph_ex graphs into a subgraph's compilation cache entry; a polluted entry could replay with a different argument count and fail engine startup with "too many values to unpack" under FULL_AND_PIECEWISE.
