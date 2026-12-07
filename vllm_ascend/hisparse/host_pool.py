@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING
 import torch
 from vllm.triton_utils import triton
 
+from vllm_ascend.hisparse import avsg_enabled
 if TYPE_CHECKING:
     from vllm.config import KVTransferConfig
 
@@ -501,11 +502,12 @@ def install() -> None:
             return original(pool, size)
         from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device_type
 
-        avsg = pool.vllm_config.attention_config.hisparse_config.enable_avsg
+        avsg = avsg_enabled(pool.vllm_config.attention_config.hisparse_config)
         a2_pd = (
-            (shared or (avsg and pool.vllm_config.parallel_config.tensor_parallel_size == 1))
+            avsg
+            and (shared or pool.vllm_config.parallel_config.tensor_parallel_size == 1)
             and uses_memfabric_pd(pool.vllm_config.kv_transfer_config)
-            and get_ascend_device_type() == AscendDeviceType.A2
+            and get_ascend_device_type() in (AscendDeviceType.A2, AscendDeviceType.A3)
         )
         manager = AscendHiSparseOffloadManager(
             size, shared=shared, a2_pd=a2_pd,

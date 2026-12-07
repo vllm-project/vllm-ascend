@@ -19,8 +19,7 @@ class AVSGImpl(AscendHiSparseImpl):
         cfg = ResolvedHiSparseConfig.from_vllm_config(self.vllm_config, indices.shape[-1], page)
         self.avsg_layer = DirectLayer(self.index_group, self.index_group_index == 0,
             self.vllm_config.scheduler_config.max_num_seqs, cfg.device_buffer_size,
-            row_width, self.c8_cache_dtype, indices.device)
-        self.avsg_hot = self.avsg_layer.allocate_hot(page)
+            row_width, self.c8_cache_dtype, indices.device, page)
 
     def _sfa_preprocess_prolog_v3(self, hidden_states, kv_cache, cos, sin, slot_mapping, *, attn_metadata=None):
         if attn_metadata is None:

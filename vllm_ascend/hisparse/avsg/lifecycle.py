@@ -5,7 +5,7 @@ import triton.language as tl
 
 @triton.jit
 def _update_plan_rows(previous, previous_source, old_state, old_epochs, old_capture,
-                    new_source, state, epochs, capture, first, active, saved_active, status,
+                    new_source, state, epochs, capture, first, status,
                     cols: tl.constexpr, src_stride: tl.constexpr, src_col_stride: tl.constexpr, saved_stride: tl.constexpr,
                     page: tl.constexpr, tile: tl.constexpr, status_width: tl.constexpr, status_tile: tl.constexpr):
     row = tl.program_id(0)
@@ -30,16 +30,15 @@ def _update_plan_rows(previous, previous_source, old_state, old_epochs, old_capt
     tl.store(previous + row, start + 1)
     tl.store(old_state + row, state_id)
     tl.store(old_epochs + row, epoch)
-    tl.store(saved_active + row, tl.load(active + row))
 
 
-def update_plan_rows(group, source, state, epochs, capture, first, active):
+def update_plan_rows(group, source, state, epochs, capture, first):
     rows, cols = source.shape
     width = group.status.size(1)
     tile = min(triton.next_power_of_2(cols), 1024)
     _update_plan_rows[(rows,)](group.previous, group.previous_source, group.state, group.epochs,
-                            group.last_epoch, source, state, epochs, capture, first, active,
-                            group.active, group.status, cols, source.stride(0), source.stride(1), group.previous_source.stride(0),
+                            group.last_epoch, source, state, epochs, capture, first,
+                            group.status, cols, source.stride(0), source.stride(1), group.previous_source.stride(0),
                             group.page_size, tile, width, min(triton.next_power_of_2(width), 1024))
     # All rows must have read the old scalar epoch before it changes.
     group.last_epoch.copy_(capture)

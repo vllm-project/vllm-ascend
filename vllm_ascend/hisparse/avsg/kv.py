@@ -18,22 +18,21 @@ class AVSGPlanGroup:
         self.table = hot_table
         self.page_size = page_size
         self.status = hot_table.new_full((hot_table.size(0), 2 * hot_table.size(1) * page_size), -1)
-        self.active = hot_table.new_zeros((hot_table.size(0),), dtype=torch.bool)
 
-    def plan(self, indices, source_table, lengths, ends):
+    def plan(self, private_topk, source_table, lengths, ends, active):
         rows = ends.size(0)
-        active = self.active[:rows]
         lengths = torch.where(active, lengths, 0)
-        remapped = indices.clone(memory_format=torch.contiguous_format)
+        # Match overwrites its input. The caller owns this masked TopK temporary.
+        remapped = private_topk.contiguous()
         _, mapping, count = torch.ops.custom.npu_avsg_match(
             self.table[:rows], self.status[:rows], remapped, source_table, lengths, ends,
             selection_topk_block_size=1, kv_block_size=self.page_size,
         )
         # Zero work for graph padding. The Match kernel owns all live MTP tags.
-        padded = torch.arange(indices.size(0), device=ends.device) >= torch.where(active, ends, 0).amax()
+        padded = torch.arange(remapped.size(0), device=ends.device) >= torch.where(active, ends, 0).amax()
         count.masked_fill_(padded[:, None], 0)
         remapped.masked_fill_(padded[:, None, None], -1)
-        return remapped, mapping, count, lengths
+        return remapped, mapping, count
 
 
 class ReceivedKV:

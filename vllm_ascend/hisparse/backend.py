@@ -104,6 +104,9 @@ class AscendHiSparseBackend(HiSparseBackend):
         finally:
             self._dma_restore.reset(token)
 
+    def fixed_hot_handle(self, layer: Any) -> Any:
+        return getattr(getattr(layer, "impl", None), "avsg_layer", None)
+
     def check_available(self) -> None:
         from vllm.config import get_current_vllm_config_or_none
 

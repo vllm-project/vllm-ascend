@@ -5,71 +5,34 @@
 from __future__ import annotations
 
 import torch
-from vllm.config import VllmConfig
-from vllm.distributed.parallel_state import get_tensor_model_parallel_rank, get_tp_group
-from vllm.v1.hisparse.backend import get_hisparse_backend
-from vllm.v1.hisparse.runtime import drop_hisparse_host_pool, release_pinned_state
-from vllm.v1.kv_cache_interface import KVCacheConfig
-from vllm.v1.worker.utils import copy_kv_cache_blocks_inplace
+from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.worker import HiSparseConnectorWorker
+from vllm.distributed.parallel_state import get_tp_group
+from vllm.v1.hisparse.runtime import get_hisparse_host_pool
 
 from .runner import configure_direct, set_owners, validate_batch
 
 
-class AVSGConnectorWorker:
+class AVSGConnectorWorker(HiSparseConnectorWorker):
     """Own the per-worker AVSG hot pool and shared Host bindings."""
 
-    def __init__(self, vllm_config: VllmConfig, kv_cache_config: KVCacheConfig) -> None:
-        self.backend = get_hisparse_backend()
-        self.vllm_config = vllm_config
-        self.kv_cache_config = kv_cache_config
-        self._initialized = False
-
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
-        if self._initialized:
-            raise RuntimeError("AVSG worker is already initialized")
-        forward_context = self.vllm_config.compilation_config.static_forward_context
-        (source_id,) = self.kv_cache_config.host_group_ids
-        cache_layer_names = self.kv_cache_config.kv_cache_groups[source_id].layer_names
-        impls = [forward_context[name].impl for name in cache_layer_names]
-        handles = [impl.avsg_layer for impl in impls]
-        pool = handles[0].host_pool
-        if pool is None or any(h.host_pool is not pool for h in handles):
-            raise ValueError("AVSG requires one registered Host pool per worker")
-        self.pool = pool
-        self.impls = impls
-        try:
-            for impl in impls:
-                if impl.avsg_hot is None:
-                    impl.avsg_hot = impl.avsg_layer.allocate_hot(self.vllm_config.cache_config.block_size)
+        pool = get_hisparse_host_pool(self.vllm_config, self.kv_cache_config)
+        bindings = pool.fixed_hot_bindings
+        handles = [handle for _, handle in bindings.values()]
+        with self._register_host_pool(pool, handles):
+            pool.fixed_hot_bindings = {}
             states = handles[0].request_state_indices
             if (states is None or states.numel() != self.vllm_config.scheduler_config.max_num_seqs
                     or any(h.request_state_indices is not states for h in handles)):
                 raise ValueError("AVSG requires one shared request-state mapping")
             self.request_state_indices = states
-            self._group_leaders = [(name, h) for name, h in zip(cache_layer_names, handles, strict=True)
+            self._group_leaders = [(name, h) for name, (_, h) in bindings.items()
                                    if h.is_group_leader]
-            self.host_num_blocks = self.kv_cache_config.hisparse_host_num_blocks
+            self._pending_invalid_block_ids = []
             self.host_caches = tuple(h.avsg_host_rows for h in handles)
-            self.is_host_writer = pool.shared_region is None or get_tensor_model_parallel_rank() == 0
             self._completed_host_copy_dst_ids = []
-            self.runtime = configure_direct(handles, impls, self.vllm_config)
+            self.runtime = configure_direct(handles, [layer.impl for layer, _ in bindings.values()], self.vllm_config)
             self._initialized = True
-        except Exception:
-            self._release()
-            raise
-
-    def set_request_state_indices(self, indices: torch.Tensor) -> None:
-        if indices.numel() > self.request_state_indices.numel():
-            raise ValueError(
-                "HiSparse request-state mapping exceeds max_num_seqs: "
-                f"{indices.numel()} > {self.request_state_indices.numel()}."
-            )
-        if self.backend.is_current_stream_capturing():
-            return
-        # Attention indexes persistent request state by input-batch row. Refresh
-        # that indirection after every batch compaction or reorder.
-        self.request_state_indices.fill_(-1)
-        self.request_state_indices[: indices.numel()].copy_(indices)
 
     def start_step(
         self,
@@ -80,9 +43,11 @@ class AVSGConnectorWorker:
     ) -> None:
         if metadata.command and metadata.command.page_transfers:
             raise RuntimeError("AVSG direct worker received an unexpected resident transfer")
-        if self.pool.shared_region is not None and not num_tokens:
+        if self.shared_host_region is not None and not num_tokens:
             get_tp_group().barrier()
-        self._copy_host_blocks(metadata.host_block_copies)
+        if metadata.host_block_copies:
+            # Both target and draft publish on the compute stream before Host copies.
+            self._copy_host_blocks(metadata.host_block_copies, torch.accelerator.current_stream())
         if request_state_indices is not None:
             self.set_request_state_indices(request_state_indices)
         set_owners(self.runtime, request_ids)
@@ -96,26 +61,6 @@ class AVSGConnectorWorker:
             if not handle.draft_layer:
                 validate_batch(handle, attn_metadata.get(name))
 
-    def _copy_host_blocks(
-        self,
-        host_block_copies,
-    ) -> None:
-        if not host_block_copies:
-            return
-        self._completed_host_copy_dst_ids.extend(
-            copy.dst_block_id for copy in host_block_copies
-        )
-        if self.is_host_writer:
-            # TP0's target and draft can both write Host before this CPU copy.
-            torch.accelerator.current_stream().synchronize()
-            copy_kv_cache_blocks_inplace(
-                self.host_caches,
-                self.host_num_blocks,
-                host_block_copies,
-            )
-        if self.pool.shared_region is not None:
-            get_tp_group().barrier()
-
     def reset_hot_state(self) -> None:
         for _, runtime in self._group_leaders:
             runtime.avsg_epoch.add_(1)
@@ -127,30 +72,18 @@ class AVSGConnectorWorker:
     def finish_forward(self) -> None:
         pass
 
-    def take_completed_host_copies(self) -> list[int]:
-        """Drain host copies this worker has enqueued for this step."""
-        completed = self._completed_host_copy_dst_ids
-        self._completed_host_copy_dst_ids = []
-        return completed
-
     def take_transfer_updates(self) -> tuple[list[int], list[int]]:
         return [], []
 
-    def _release(self):
-        if self.impls and self.impls[0].avsg_layer.runtime is not None:
-            self.impls[0].avsg_layer.runtime.clear()
-        for impl in self.impls:
-            h = impl.avsg_layer
-            h.unbind_cache()
-            impl.avsg_hot = None
-        self.runtime = self.request_state_indices = None
-        self.host_caches = self.impls = self._group_leaders = ()
-        release_pinned_state(self.pool.pinned, self.pool.shared_region)
-        drop_hisparse_host_pool(self.vllm_config)
-        self.pool = None
-        self._initialized = False
+    def _release_caches(self) -> None:
+        for handle in self.cache_handles:
+            handle.binding = None  # Drop device views before unregistering Host memory.
+        super()._release_caches()
+        self.runtime = self.request_state_indices = self.shared_host_region = None
+        self.host_caches = self.cache_handles = self._group_leaders = ()
+        self.pinned_host_pools = []
 
     def shutdown(self) -> None:
         if self._initialized:
             torch.accelerator.synchronize()
-            self._release()
+            self._release_caches()

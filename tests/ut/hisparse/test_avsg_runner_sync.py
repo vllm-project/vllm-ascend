@@ -12,9 +12,9 @@ def test_decode_sync_before_copy_only_for_tp_peers(tp_size, rank):
     hot = torch.empty(2, 4, 4)
     ends = torch.tensor([4])
     group = NS(table=torch.zeros(1, 1), attention_args=(None, ends, None), copy_args=(None, None))
-    h = Mock(is_group_leader=False, host_pool=NS(registered=NS(_hisparse_registration=None)))
-    h.runtime = NS(layers={}, groups={id(h.index_group): group})
-    impl = Mock(avsg_layer=h, avsg_hot=hot)
+    h = Mock(binding=None, hot=hot, is_group_leader=False, host_pool=NS(registered=NS(_hisparse_registration=None)))
+    h.runtime = NS(groups={id(h.index_group): group})
+    impl = Mock(avsg_layer=h)
     binding = NS(group=group, empty_dst=None, hot=hot, empty_src=None, source=None)
     events = []
     impl._attention_hot_pages.side_effect = lambda *args: events.append("sfa")
@@ -29,3 +29,25 @@ def test_decode_sync_before_copy_only_for_tp_peers(tp_size, rank):
     assert events == (["publish"] if tp_size > 1 else []) + ["copy", "sfa"]
     assert binding.writer == (rank == 0)
     assert (binding.marker is None) == (tp_size == 1)
+
+
+def test_layers_share_plan_and_reuse_their_own_binding():
+    group = NS(previous=torch.tensor([5]))
+    index_group = object()
+    runtime = NS(groups={id(index_group): group})
+    def layer():
+        return NS(binding=None, hot=torch.zeros(3, 4, 4), index_group=index_group,
+                  is_group_leader=False, runtime=runtime, avsg_host_rows=None,
+                  host_pool=NS(registered=NS(_hisparse_registration=None)))
+
+    first, second = layer(), layer()
+    tp = NS(world_size=1, rank_in_group=0)
+    with patch.object(runner, "get_tp_group", return_value=tp), patch.object(
+        runner, "ReceivedKV", side_effect=lambda rows, reg, hot, plan: NS(hot=hot, group=plan)
+    ) as create:
+        original = runner.bind(first)
+        other = runner.bind(second)
+        assert original is not other and original.group is other.group is group
+        assert runner.bind(first) is original and group.previous.item() == 5
+        assert original.hot is first.hot and other.hot is second.hot
+        assert runner.bind(second) is other and create.call_count == 2
