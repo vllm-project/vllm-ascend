@@ -1452,6 +1452,34 @@ def _validate_direct_reload_config(vllm_config: VllmConfig, ascend_config: Ascen
         )
 
 
+def _supports_single_sequence_hisparse_pd(vllm_config: VllmConfig) -> bool:
+    """Allow serialized Kimi HiSparse decode with the existing fail-closed preemption path."""
+    transfer = vllm_config.kv_transfer_config
+    scheduler = vllm_config.scheduler_config
+    if (
+        transfer is None
+        or transfer.kv_connector != "MultiConnector"
+        or transfer.kv_role != "kv_consumer"
+        or scheduler.max_num_seqs != 1
+        or not scheduler.scheduler_reserve_full_isl
+        or vllm_config.attention_config.hisparse_config is None
+        or vllm_config.cache_config.cache_dtype != "int8"
+        or vllm_config.model_config is None
+        or vllm_config.model_config.hf_config.model_type != "kimi_k31"
+    ):
+        return False
+
+    children = (transfer.kv_connector_extra_config or {}).get("connectors", ())
+    if [child.get("kv_connector") for child in children] != ["HiSparseConnector", "MooncakeConnectorV2"]:
+        return False
+    mooncake = children[1].get("kv_connector_extra_config") or {}
+    return (
+        mooncake.get("transfer_backend") == "memfabric"
+        and not mooncake.get("use_layerwise", False)
+        and get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE)
+    )
+
+
 def _check_ascend_config(vllm_config: VllmConfig, ascend_config) -> None:
     """Validate Ascend-specific options.
 
@@ -1579,13 +1607,16 @@ def _check_ascend_config(vllm_config: VllmConfig, ascend_config) -> None:
     # with per-child copies that cannot see sibling connectors.
     kv_transfer_config = vllm_config.kv_transfer_config
     offload_missing = kv_transfer_config is None or not kv_transfer_config.has_connector("PreemptOffloadConnector")
-    # Only a real split (size > 1) needs the offload guarantee, mirroring the runner gate.
+    # The recompute scheduler aborts a fine-grained TP request if its KV cannot
+    # be preserved. Serialized HiSparse decode keeps that behavior and does not
+    # need PreemptOffloadConnector to register its Host Source backing as NPU KV.
     ftpc = ascend_config.finegrained_tp_config
-    if offload_missing and ftpc.requires_graph(vllm_config):
+    if offload_missing and ftpc.requires_graph(vllm_config) and not _supports_single_sequence_hisparse_pd(vllm_config):
         raise AssertionError(
             "Fine-grained projection / MLP TP require PreemptOffloadConnector "
             "(via MultiConnector): a preempted request must not return to the prefill node, "
-            "whose recomputed KV loses precision."
+            "whose recomputed KV loses precision. Single-sequence Kimi INT8 HiSparse PD "
+            "with full prompt reservation and MemFabric Pull is supported without this connector."
         )
 
 
