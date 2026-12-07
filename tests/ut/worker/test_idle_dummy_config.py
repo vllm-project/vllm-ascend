@@ -23,6 +23,7 @@ def test_idle_dummy_batch_scopes_and_restores_config(fails):
         assert kwargs == {
             "uniform_decode": True,
             "skip_gdn_state_update": True,
+            "num_active_loras": 0,
             "keep_eplb_recording": True,
         }
         if fails:
