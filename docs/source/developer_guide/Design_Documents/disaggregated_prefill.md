@@ -91,7 +91,7 @@ stripes for sequence-sharded caches. Replicated draft caches use the usual
 replica selection.
 
 The proxy sends the request to D first. After allocating blocks, D's scheduler
-submits an immutable destination snapshot to a 32-worker HTTP thread pool,
+submits an immutable destination snapshot to a background HTTP event loop,
 which posts to the proxy's `/v1/metaserver`. The scheduler continues scheduling
 without waiting for HTTP. The proxy forwards the destination parameters to P;
 no Mooncake bootstrap server or worker Ready handshake is used.
@@ -102,11 +102,27 @@ P queries D's scheduler metadata service for cache layouts. Its transfer
 pool writes each layer and sends completion to D workers. D waits for all P
 ranks, including ranks with no data to send, before reporting receive completion.
 Completions that arrive before D's worker allocation metadata are buffered.
-P waits for this step's metadata queries, WRITEs and terminal DONE callbacks
-before returning worker results. Normal prefill completion releases KV without
-delay-free; asynchronous scheduling remains enabled. This path currently assumes
-successful transfer; request-level transfer failure reporting is TODO. Early
-cancellation still retains the existing delayed-release protection.
+Push uses 64 transfer threads per P worker by default. Set
+`kv_connector_extra_config.transfer_max_workers` to override this limit; setting
+it to `32` restores the previous limit. Pull retains its default of 32 threads.
+Requests targeting the same D worker and sharing the same pending WRITE
+dependencies send one batched DONE and receive one ACK. No timer waits to fill
+a batch, and each request retains its own success or failure status. Deploy
+P and D with versions that both support batched completion messages; a new D
+also accepts the original single-request DONE format.
+Standalone Push enables delay-free: P waits for this step's metadata queries,
+but WRITEs and DONE/ACK may continue across step boundaries. Both normal prefill
+completion and cancellation of published requests retain source KV blocks until
+workers report `finished_sending`, after all WRITEs and destination notification
+attempts finish. A failed DONE/ACK attempt does not retain source blocks
+indefinitely. Asynchronous scheduling remains enabled.
+
+When Push runs inside `AscendMultiConnector`, delay-free is disabled and
+`wait_for_save()` drains WRITEs before returning worker results. Normally
+completed requests can then release source KV blocks immediately; DONE/ACK and
+worker bookkeeping cleanup continue in the background. Cancellation of published
+requests still uses delayed release. Request-level transfer failure reporting
+remains TODO.
 
 P follows this lifecycle:
 
@@ -114,19 +130,24 @@ P follows this lifecycle:
    appends new chunk blocks and snapshots the scheduled prompt token range.
 2. `start_load_kv()` installs the chunk metadata and starts or reuses the D
    metadata query. Destination topology is checked once per request after the
-   query completes. The previous step's sends have already been drained.
+   query completes. Standalone Push may still have sends from previous steps
+   in flight.
 3. `save_kv_layer()` records a device event for the layer's caches and submits
    available ranges to the transfer pool. SWA, circular and Mamba caches wait
    for the final chunk; non-owner ranks send DONE without a WRITE.
-4. The runner calls `wait_for_save()` to publish remaining cache ranges and
-   drain this step's transfers. With speculative decoding, this happens during
-   finalization after draft execution. `get_transfer_results()` polls results
-   without invoking this barrier or marking unfinished caches ready.
-5. `request_finished()` releases normally completed requests immediately and
-   sends a worker bookkeeping cleanup notice on the next step. Published
-   requests cancelled before completion keep their blocks until workers report
-   `finished_sending`; only those cancellations are forwarded to core for
-   delayed release. P preemption remains unsupported and is a TODO.
+4. The runner calls `wait_for_save()` to resolve metadata queries, publish
+   remaining cache ranges and submit ready transfers. Standalone Push returns
+   without draining WRITEs; Push inside `AscendMultiConnector` drains them.
+   With speculative decoding, this happens during finalization after draft
+   execution. `get_transfer_results()` polls results without invoking this
+   barrier or marking unfinished caches ready.
+5. For published requests, standalone Push's `request_finished()` requests
+   delayed release for both normal completion and cancellation. Source blocks
+   remain pinned until workers report `finished_sending`. Inside
+   `AscendMultiConnector`, normal completion releases blocks immediately and
+   sends a worker bookkeeping cleanup notice on the next step; cancellation
+   retains delayed-release protection. P preemption remains unsupported and
+   is a TODO.
 
 Layer cache grouping uses the name prefix before the first numeric component
 and the extracted layer index. For example, `model.layers.0.attn` and
