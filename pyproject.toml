@@ -24,6 +24,7 @@ requires = [
     "wheel",
     "msgpack",
     "quart",
+    "mindie-motor-coord==3.3.0.dev20261201",
     "numba",
     "xgrammar>=0.1.30",
     "fastapi>=0.133.0,<0.137.0",
