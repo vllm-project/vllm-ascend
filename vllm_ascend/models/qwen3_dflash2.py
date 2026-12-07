@@ -134,6 +134,9 @@ class DFlash2Qwen3DecoderLayer(DFlashQwen3DecoderLayer):
         )
         self._init_convs(vllm_config, config, quant_config, prefix)
 
+    def attend(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
+        return self.self_attn(positions=positions, hidden_states=hidden_states)
+
     def _init_convs(
         self, vllm_config: VllmConfig, config, quant_config: QuantizationConfig | None, prefix: str
     ) -> None:
@@ -164,7 +167,7 @@ class DFlash2Qwen3DecoderLayer(DFlashQwen3DecoderLayer):
             hidden_states = self.input_layernorm(hidden_states)
 
         hidden_states, coefficients = self.attention_conv.prepare(hidden_states)
-        hidden_states = self.self_attn(positions=positions, hidden_states=hidden_states)
+        hidden_states = self.attend(positions, hidden_states)
         hidden_states = self.attention_conv.finish(hidden_states, coefficients)
 
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)

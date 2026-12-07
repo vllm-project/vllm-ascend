@@ -333,6 +333,21 @@ speculative config to the matching assistant checkpoint. See the
 Set `method` to `dflash` and `model` to a checkpoint trained for the target.
 The checkpoint's architecture selects the DFlash variant.
 
+##### Qwen3.6 DMTP
+
+Use the standalone `draft/` exported with architecture `DFlash2T1ResidualDraftModel` and its matching Qwen3.6 target. Both a newly trained draft and one initialized from DFlash or DFlash2 use this export format. The target supplies its native MTP weights, token embeddings, and full-vocabulary LM head. The native MTP predicts T1 from the final pre-norm target state. The draft uses its configured auxiliary layers and the T1 residual to propose the remaining tokens.
+
+For an eight-slot export, run the target with seven speculative tokens. Set the paths to the complete target checkpoint (including its `mtp.*` tensors) and the exported draft directory.
+
+```bash
+export VLLM_USE_V2_MODEL_RUNNER=1
+vllm serve /models/Qwen3.6-35B-A3B \
+  --tensor-parallel-size 2 \
+  --speculative-config '{"method":"dflash","model":"/models/run/draft","num_speculative_tokens":7,"draft_sample_method":"greedy","enforce_eager":true}'
+```
+
+The residual draft reads the live KV page tables eagerly. Use a single pipeline and data-parallel rank, PCP=DCP=1, and an unquantized LM head and draft KV cache. To compare acceptance across checkpoints, send the same prompts with `temperature=0` and compare the per-position acceptance reported by the server.
+
 ##### DFlash2
 
 Use a `DFlash2DraftModel` checkpoint and the target's unquantized,
