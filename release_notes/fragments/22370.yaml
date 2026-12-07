@@ -1,8 +1,0 @@
-pr: 22370
-entries:
-  - category: performance
-    text: >-
-      GLM-5.3-Flash ReplaySSM on Ascend A5 supports fused TileLang KDA
-      verification for MTP5 and MTP7 with up to 100 requests. Set
-      `enable_tilelang_kda_sequences=true` to enable decode graph replay
-      and ordinary decode. Batches containing prefill use native KDA.

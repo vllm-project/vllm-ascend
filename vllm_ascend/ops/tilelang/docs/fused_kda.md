@@ -37,17 +37,10 @@ It requires 64 heads of width 128, TP=PCP=1 and no LoRA or projection TP.
 
 Uniform eager verification uses TileLang for 1–10 requests with 2–8 tokens
 per request. MTP5 and MTP7 verify 6 and 8 positions per request and support
-up to 100 requests. To enable ordinary decode and decode graph replay on
-eligible layers, add the following option to the GLM-5.3-Flash ReplaySSM
-launch configuration.
-
-```shell
---additional-config '{"enable_tilelang_kda_sequences": true}'
-```
-
-The option defaults to false. The engine uses native KDA for a batch containing
-any prefill request, including chunked or resumed prefill. Eligible decode
-batches can use ACL Graph replay with the engine's uniform decode graph mode.
+up to 100 requests. When TileLang is installed, eligible A5 ReplaySSM layers
+automatically use it for ordinary decode and for ACL Graph replay in uniform
+decode graph mode. Layers with incompatible cache layouts use native KDA.
+Any batch containing prefill, including chunked or resumed prefill, uses native KDA.
 
 Ordinary decode updates the FP32 checkpoint. Speculative verification writes
 request-ordered records for the commit step. Each replay reads the current

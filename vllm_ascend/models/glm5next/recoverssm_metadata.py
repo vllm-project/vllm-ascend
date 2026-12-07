@@ -8,7 +8,6 @@ from dataclasses import replace
 import torch
 from vllm.config import CUDAGraphMode
 
-from vllm_ascend.ascend_config import tilelang_kda_sequences_enabled
 from vllm_ascend.ops.tilelang.fused_kda import bind_fused_kda, stage_kda_sequences
 from vllm_ascend.utils import get_mamba_cache_mode, vllm_version_is
 
@@ -212,14 +211,12 @@ class Glm5NextRecoverSSMMetadataBuilder(Glm5NextPCPMetadataMixin, AscendKDARecov
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self._init_pcp_permutation(vllm_config, device, self.decode_cudagraph_max_bs)
         self._sequence_table = None
-        if not tilelang_kda_sequences_enabled(vllm_config):
-            return
         layers = vllm_config.compilation_config.static_forward_context
         self._fused_layers = [
             layers[name] for name in layer_names if getattr(layers.get(name), "_enable_fused_kda", False)
         ]
-        self._prepare_graph_kernels = vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.NONE
         if self._fused_layers:
+            self._prepare_graph_kernels = vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.NONE
             self._sequence_table = torch.empty(
                 (vllm_config.scheduler_config.max_num_seqs + 1, 8), dtype=torch.int32, device=device
             )
@@ -228,8 +225,6 @@ class Glm5NextRecoverSSMMetadataBuilder(Glm5NextPCPMetadataMixin, AscendKDARecov
         metadata = super().build_for_cudagraph_capture(common_attn_metadata)
         if metadata.num_prefills or self._sequence_table is None:
             return metadata
-        if any(layer._fused_kda_binding is None for layer in self._fused_layers):
-            raise ValueError("TileLang KDA graph capture requires bound BF16 convolution and FP32 recurrent caches")
         if not metadata.num_spec_decodes or metadata.num_decodes:
             return metadata
         spec = self.vllm_config.speculative_config
@@ -240,7 +235,7 @@ class Glm5NextRecoverSSMMetadataBuilder(Glm5NextPCPMetadataMixin, AscendKDARecov
             tokens, remainder = divmod(common_attn_metadata.num_actual_tokens, batch)
             if not remainder and tokens == 1 + spec.num_speculative_tokens:
                 for layer in self._fused_layers:
-                    if layer._fused_kda_binding is not None:
+                    if layer._enable_fused_kda and layer._fused_kda_binding is not None:
                         layer._fused_kda_binding[3].prepare_uniform_graph(batch, tokens)
         return metadata
 

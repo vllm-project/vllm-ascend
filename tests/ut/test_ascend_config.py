@@ -53,7 +53,6 @@ from vllm_ascend.ascend_config import (
     get_ascend_config,
     init_ascend_config,
     is_mega_moe_supported,
-    tilelang_kda_sequences_enabled,
 )
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
@@ -2032,27 +2031,6 @@ class TestTopLevelSwitchTypeValidation(TestBase):
         vc = VllmConfig()
         vc.additional_config = {"enable_prefill_mc2": "false"}
         self.assertFalse(init_ascend_config(vc).enable_prefill_mc2)
-
-    @_clean_up
-    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
-    def test_tilelang_kda_sequence_opt_in_matches_graph_capability(self, mock_fix):
-        for additional_config, expected in (
-            ({}, False),
-            ({"enable_tilelang_kda_sequences": True}, True),
-            ({"enable_tilelang_kda_sequences": "false"}, False),
-        ):
-            with self.subTest(additional_config=additional_config):
-                vc = VllmConfig()
-                vc.additional_config = additional_config
-                self.assertIs(init_ascend_config(vc).enable_tilelang_kda_sequences, expected)
-                self.assertIs(tilelang_kda_sequences_enabled(vc), expected)
-
-        vc = VllmConfig()
-        vc.additional_config = {"enable_tilelang_kda_sequences": "invalid"}
-        with self.assertRaisesRegex(ValueError, "enable_tilelang_kda_sequences"):
-            init_ascend_config(vc)
-        with self.assertRaisesRegex(ValueError, "enable_tilelang_kda_sequences"):
-            tilelang_kda_sequences_enabled(vc)
 
     @_clean_up
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")

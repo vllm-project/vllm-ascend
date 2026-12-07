@@ -65,15 +65,6 @@ def validate_additional_config_bool(value: Any, path: str) -> bool:
         raise ValueError(f"{path} must be a boolean, got {value!r}.") from exc
 
 
-def tilelang_kda_sequences_enabled(vllm_config: VllmConfig) -> bool:
-    """Read the typed sequence opt-in before the graph capability is selected."""
-    additional_config = getattr(vllm_config, "additional_config", None) or {}
-    return validate_additional_config_bool(
-        additional_config.get("enable_tilelang_kda_sequences", False),
-        "additional_config.enable_tilelang_kda_sequences",
-    )
-
-
 @config(config=ConfigDict(frozen=True))
 class KVPPConfig:
     """Configuration for KV layer parallelism on Ascend."""
@@ -549,7 +540,6 @@ class AscendConfig:
             "multistream_dsv4_dsa_overlap": true,
             "multistream_engram_overlap": true,
             "enable_prefill_mc2": false,
-            "enable_tilelang_kda_sequences": false,
             "multistream_overlap_shared_expert": false,
             "enable_kv_nz": false,
             "kv_pool_range_debug": false,
@@ -684,7 +674,6 @@ class AscendConfig:
         )
     )
     enable_prefill_mc2: bool = False
-    enable_tilelang_kda_sequences: bool = False
     multistream_overlap_shared_expert: bool = False
     enable_kv_nz: bool = False
     kv_pool_range_debug: bool = False

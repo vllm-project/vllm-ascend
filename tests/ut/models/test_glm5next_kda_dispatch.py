@@ -850,7 +850,8 @@ def test_plain_decode_writes_padded_destination_directly(monkeypatch, empty):
 @pytest.mark.parametrize(
     "mode", [fused_kda.CUDAGraphMode.NONE, fused_kda.CUDAGraphMode.PIECEWISE, fused_kda.CUDAGraphMode.FULL_DECODE_ONLY]
 )
-def test_fused_kda_metadata_builder_prepares_graph_before_capture(monkeypatch, mode):
+@pytest.mark.parametrize("eligible", [False, True])
+def test_fused_kda_metadata_builder_prepares_graph_before_capture(monkeypatch, mode, eligible):
     from vllm_ascend.models.glm5next import recoverssm_metadata as builders
 
     base = builders.AscendKDARecoverSSMMetadataBuilder
@@ -860,11 +861,10 @@ def test_fused_kda_metadata_builder_prepares_graph_before_capture(monkeypatch, m
 
     monkeypatch.setattr(base, "__init__", init)
     layer = SimpleNamespace(
-        _enable_fused_kda=True, _merged_conv_weight=object(), _fused_kda_binding=None, kv_cache=(object(), object())
+        _enable_fused_kda=eligible, _merged_conv_weight=object(), _fused_kda_binding=None, kv_cache=(object(), object())
     )
     config = SimpleNamespace(
         parallel_config=SimpleNamespace(prefill_context_parallel_size=1, pcp_shard_decode_requests=False),
-        additional_config={"enable_tilelang_kda_sequences": True},
         compilation_config=SimpleNamespace(static_forward_context={"kda": layer}, cudagraph_mode=mode),
         scheduler_config=SimpleNamespace(max_num_seqs=4),
     )
@@ -891,7 +891,7 @@ def test_fused_kda_metadata_builder_prepares_graph_before_capture(monkeypatch, m
         ),
     )
     monkeypatch.setattr(base, "build", lambda *args, **kwargs: metadata)
-    assert builder.build(0, None).fused_kda_sequences is None
+    assert getattr(builder.build(0, None), "fused_kda_sequences", None) is None
     assert layer._fused_kda_binding is None
     metadata.num_prefills = metadata.num_prefill_tokens = 0
     metadata.num_decodes = metadata.num_decode_tokens = 1
@@ -899,6 +899,11 @@ def test_fused_kda_metadata_builder_prepares_graph_before_capture(monkeypatch, m
     metadata.non_spec_decode_metadata = SimpleNamespace(
         causal_conv1d=SimpleNamespace(cache_indices=torch.tensor([3]), query_start_loc=None)
     )
+    if not eligible:
+        assert builder._sequence_table is None
+        assert getattr(builder.build(0, None), "fused_kda_sequences", None) is None
+        assert layer._fused_kda_binding is None
+        return
     first = builder.build(0, None).fused_kda_sequences
     assert first[1, :7].tolist() == [0, 1, 3, 5, 1, 1, -1]
     metadata.non_spec_state_indices_tensor[0] = 7
@@ -907,18 +912,31 @@ def test_fused_kda_metadata_builder_prepares_graph_before_capture(monkeypatch, m
     assert verify.sequence_kernel.call_count == int(mode != fused_kda.CUDAGraphMode.NONE)
 
 
-@pytest.mark.parametrize("enabled", [False, True])
-def test_fused_kda_full_graph_capability(enabled):
+def test_fused_kda_capture_prepares_only_bound_layers(monkeypatch):
+    from vllm_ascend.models.glm5next import recoverssm_metadata as builders
+
+    metadata = SimpleNamespace(num_prefills=0, num_spec_decodes=11, num_decodes=0)
+    monkeypatch.setattr(builders.AscendKDARecoverSSMMetadataBuilder, "build_for_cudagraph_capture", lambda *_: metadata)
+    builder = object.__new__(builders.Glm5NextRecoverSSMMetadataBuilder)
+    builder.vllm_config = SimpleNamespace(speculative_config=SimpleNamespace(num_speculative_tokens=5))
+    builder._sequence_table = torch.empty((12, 8), dtype=torch.int32)
+    verify = Mock()
+    builder._fused_layers = [
+        SimpleNamespace(_enable_fused_kda=False, _fused_kda_binding=None),
+        SimpleNamespace(_enable_fused_kda=True, _fused_kda_binding=None),
+        SimpleNamespace(_enable_fused_kda=True, _fused_kda_binding=(None, None, None, verify)),
+    ]
+    common = SimpleNamespace(num_reqs=11, num_actual_tokens=66)
+    assert builder.build_for_cudagraph_capture(common) is metadata
+    verify.prepare_uniform_graph.assert_called_once_with(11, 6)
+
+
+def test_fused_kda_full_graph_capability():
     from vllm.v1.attention.backend import AttentionCGSupport
 
     from vllm_ascend.models.glm5next.recoverssm_metadata import Glm5NextRecoverSSMMetadataBuilder
 
-    layer = Mock(spec=model_kda.Glm5NextLinearAttention)
-    layer._enable_fused_kda = True
-    config = SimpleNamespace(
-        additional_config={"enable_tilelang_kda_sequences": enabled},
-        compilation_config=SimpleNamespace(static_forward_context={"kda": layer}),
-    )
+    config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={}))
     cache = SimpleNamespace(dtypes=(torch.bfloat16, torch.float32))
     support = Glm5NextRecoverSSMMetadataBuilder.get_cudagraph_support(config, cache)
     assert support == AttentionCGSupport.UNIFORM_BATCH
