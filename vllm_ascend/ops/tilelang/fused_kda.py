@@ -20,16 +20,18 @@ from vllm_ascend.ops.tilelang import HAS_TILELANG
 
 _PACKED_INPUTS_KEY = "glm53_flash_fused_kda_inputs"
 _MAX_BATCH = 10
+_MAX_MTP_GRAPH_BATCH = 100
 _MAX_VERIFY_TOKENS = 8
 WEIGHT_REUSE_BATCHES_BY_TOKENS = {2: range(3, 6), 5: range(2, 5)}
 
 
-def bind_recurrent(compute, B, L, H, D, *, paged, records_by_request, conv_group=None, graph_batch=0):
+def bind_recurrent(compute, B, L, H, D, *, paged, records_by_request, conv_group=None, graph_batch=0, graph_rows=None):
     """Define the standalone and request-ordered TileLang signatures."""
     import tilelang.ascend.language as T
 
     pitch = 3 * H * D + H + 2 * D
-    gate_shape = (B * L, H * D)
+    rows = B * L if graph_rows is None else graph_rows
+    gate_shape = (rows, H * D)
     cs_shape: tuple[object, ...]
     corr_shape: tuple[object, ...]
     kg_shape: tuple[object, ...]
@@ -39,7 +41,7 @@ def bind_recurrent(compute, B, L, H, D, *, paged, records_by_request, conv_group
         state_shape = (T.dynamic("state_rows"), D)
         corr_shape = (T.dynamic("correction_rows"), D)
         kg_shape = (T.dynamic("kg_rows"), 2 * D)
-        metadata_shape = (T.dynamic("slots"), 8) if graph_batch else (3, B)
+        metadata_shape = (T.dynamic("slots"), 8) if graph_batch != 0 else (3, B)
     else:
         cs_shape = (B + 1, L + 2, 3 * H * D)
         state_shape = ((B + 1) * H * D, D)
@@ -52,7 +54,7 @@ def bind_recurrent(compute, B, L, H, D, *, paged, records_by_request, conv_group
 
         @T.prim_func
         def main(
-            P: T.Tensor((B * L, pitch), "bfloat16"),  # type: ignore[valid-type]
+            P: T.Tensor((rows, pitch), "bfloat16"),  # type: ignore[valid-type]
             FGate: T.Tensor(gate_shape, "bfloat16"),  # type: ignore[valid-type]
             GGate: T.Tensor(gate_shape, "bfloat16"),  # type: ignore[valid-type]
             CW: T.Tensor((H, 3, 4, D), "bfloat16"),  # type: ignore[valid-type]
@@ -74,7 +76,7 @@ def bind_recurrent(compute, B, L, H, D, *, paged, records_by_request, conv_group
 
     @T.prim_func
     def main(
-        P: T.Tensor((B * L, pitch), "bfloat16"),  # type: ignore[valid-type]
+        P: T.Tensor((rows, pitch), "bfloat16"),  # type: ignore[valid-type]
         FGate: T.Tensor(gate_shape, "bfloat16"),  # type: ignore[valid-type]
         GGate: T.Tensor(gate_shape, "bfloat16"),  # type: ignore[valid-type]
         CW: T.Tensor((H, 3, 4, D), "bfloat16"),  # type: ignore[valid-type]
@@ -114,6 +116,11 @@ def kda_verify_program(
     records_by_request = getattr(c, "records_by_request", False)
     graph_batch = getattr(c, "graph_batch", 0)
     B, L, H, D = graph_batch or T.dynamic("B"), c.tokens, c.heads, c.dim
+    # Wide graphs share one JIT program per token window. Read the physical
+    # row count from the activation tensor; the metadata table may be padded.
+    graph_rows = T.dynamic("graph_rows") if graph_batch is None else None
+    if graph_rows is not None:
+        B = graph_rows // L
     # Both query and key rows are packed into the same Cube operand.
     state_rows = 16 if L <= 8 else 32
 
@@ -127,10 +134,10 @@ def kda_verify_program(
         corr_head_stride = kg_head_stride = L
 
     def field(metadata, column, req):
-        return metadata[1 + req, column + 2] if graph_batch else metadata[column, req]
+        return metadata[1 + req, column + 2] if graph_batch != 0 else metadata[column, req]
 
     def active(metadata, req, cs, state, corr, kg):
-        if not graph_batch:
+        if graph_batch == 0:
             return True
         cp, sp, accepted = field(metadata, 0, req), field(metadata, 1, req), field(metadata, 2, req)
         cs_rows = cs.shape[0] * conv_row if strided_history else cs.shape[0]
@@ -534,7 +541,7 @@ def kda_verify_program(
                     else:
                         T.copy(corr, Correction[b + 1, h, :, :])
                         T.copy(kg, KG[b + 1, h, :, :])
-                elif graph_batch:
+                elif graph_batch != 0:
                     with T.SimdVF():
                         z = T.simd.vdup(T.float32(0), "float32")
                         for j in T.unroll(2):
@@ -552,6 +559,7 @@ def kda_verify_program(
         records_by_request=paged and records_by_request,
         conv_group=conv_row if strided_history else None,
         graph_batch=graph_batch,
+        graph_rows=graph_rows,
     )
 
 
@@ -930,7 +938,8 @@ class FusedKDAVerify:
         )
 
     def prepare_uniform_graph(self, batch, tokens):
-        if 1 <= batch <= min(_MAX_BATCH, self._record_capacity) and 2 <= tokens <= min(
+        limit = _MAX_MTP_GRAPH_BATCH if self.tuned_a5 and tokens in (6, 8) else _MAX_BATCH
+        if 1 <= batch <= min(limit, self._record_capacity) and 2 <= tokens <= min(
             _MAX_VERIFY_TOKENS, self.tokens_capacity
         ):
             key = (batch, tokens)
@@ -1032,7 +1041,11 @@ class FusedKDAVerify:
             reuse_weights=reuse_weights,
             records_by_request=self._records_by_request,
             strided_history=strided_history,
-            **({"graph_batch": batch, "history_capacity": self.tokens_capacity} if graph else {}),
+            **(
+                {"graph_batch": batch if batch <= _MAX_BATCH else None, "history_capacity": self.tokens_capacity}
+                if graph
+                else {}
+            ),
         )
         return middle, conv
 
@@ -1045,8 +1058,11 @@ def stage_kda_sequences(table, metadata):
     has initial state, speculative record index, reserved]. A negative record
     index commits the final state directly. Request groups may be interleaved.
     """
+    if metadata.num_prefills:
+        metadata.fused_kda_sequences = None
+        return
     spec = metadata.num_spec_decodes
-    ordinary = metadata.num_decodes + metadata.num_prefills
+    ordinary = metadata.num_decodes
     count = spec + ordinary
     if count >= table.shape[0]:
         raise ValueError("KDA request metadata exceeds the scheduler capacity")
@@ -1094,9 +1110,7 @@ def stage_kda_sequences(table, metadata):
             True,
         )
     if ordinary:
-        conv = (
-            metadata.non_spec_prefill_metadata if metadata.num_prefills else metadata.non_spec_decode_metadata
-        ).causal_conv1d
+        conv = metadata.non_spec_decode_metadata.causal_conv1d
         group(
             spec,
             ordinary,
@@ -1109,7 +1123,7 @@ def stage_kda_sequences(table, metadata):
             False,
         )
     table[0, 0] = count
-    table[0, 1] = metadata.num_spec_decode_tokens + metadata.num_decode_tokens + metadata.num_prefill_tokens
+    table[0, 1] = metadata.num_spec_decode_tokens + metadata.num_decode_tokens
     metadata.fused_kda_sequences = table
 
 
@@ -1154,13 +1168,14 @@ def try_fused_kda(
 ) -> bool:
     if (
         not isinstance(metadata, GDNAttentionMetadata)
+        or metadata.num_prefills
         or projected.device.type != "npu"
         or layer._merged_conv_weight is None
     ):
         return False
     graph = context.cudagraph_runtime_mode != CUDAGraphMode.NONE or torch.npu.is_current_stream_capturing()
     sequences = getattr(metadata, "fused_kda_sequences", None)
-    streaming = graph or metadata.num_prefills > 0 or metadata.num_decodes > 0
+    streaming = graph or metadata.num_decodes > 0
     if streaming and sequences is None:
         return False
     rows = projected.shape[0]
@@ -1212,13 +1227,19 @@ def try_fused_kda(
 
 
 def _uniform_kda_inputs(layer, metadata, context, rows):
-    if metadata.num_decodes or not 1 <= metadata.num_spec_decodes <= _MAX_BATCH or metadata.num_actual_tokens != rows:
+    if (
+        metadata.num_decodes
+        or not 1 <= metadata.num_spec_decodes <= _MAX_MTP_GRAPH_BATCH
+        or metadata.num_actual_tokens != rows
+    ):
         return None
 
     conv, state = layer.kv_cache
     batch = metadata.num_spec_decodes
     tokens, remainder = divmod(metadata.num_actual_tokens, batch)
     if remainder or not 2 <= tokens <= min(layer.num_spec + 1, _MAX_VERIFY_TOKENS):
+        return None
+    if batch > _MAX_BATCH and tokens not in (6, 8):
         return None
     records = layer.recoverssm_records
     assert records is not None

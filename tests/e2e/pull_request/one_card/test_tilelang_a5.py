@@ -470,7 +470,7 @@ def test_fused_kda_matches_native_with_distinct_cache_pages(batch, tokens):
         check_replay()
 
 
-@pytest.mark.parametrize(("batch", "tokens"), [(1, 2), (3, 2), (2, 6), (8, 6), (10, 8)])
+@pytest.mark.parametrize(("batch", "tokens"), [(1, 2), (3, 2), (2, 6), (8, 6), (10, 8), (11, 6), (100, 8)])
 @torch.inference_mode()
 def test_glm53_flash_fused_kda_serving_layout(monkeypatch, batch, tokens):
     from vllm.config import CUDAGraphMode
@@ -608,7 +608,7 @@ def test_fused_kda_sequence_replay(monkeypatch, length):
     from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 
     from vllm_ascend.models.glm5next.ops.causal_conv1d import causal_conv1d
-    from vllm_ascend.models.glm5next.ops.kda import chunk_kda, recurrent_kda
+    from vllm_ascend.models.glm5next.ops.kda import recurrent_kda
     from vllm_ascend.ops.tilelang import fused_kda
     from vllm_ascend.ops.triton.kda.kda import rms_norm_gated
     from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
@@ -654,41 +654,41 @@ def test_fused_kda_sequence_replay(monkeypatch, length):
     context = SimpleNamespace(cudagraph_runtime_mode=CUDAGraphMode.NONE)
     before = [cache.clone() for cache in (conv, state, *vars(records).values())]
 
-    def stage(prefill_len, verify_len, prefill_first, initial, cp, sp):
-        prefill_tokens = list(range(prefill_len))
-        spec_tokens = list(range(prefill_len, prefill_len + verify_len))
-        if not prefill_first:
+    def stage(decode_len, verify_len, decode_first, initial, cp, sp):
+        ordinary_tokens = list(range(decode_len))
+        spec_tokens = list(range(decode_len, decode_len + verify_len))
+        if not decode_first:
             spec_tokens = list(range(verify_len))
-            prefill_tokens = list(range(verify_len, verify_len + prefill_len))
-        metadata.num_prefills = int(prefill_len > 1)
-        metadata.num_prefill_tokens = prefill_len if prefill_len > 1 else 0
-        metadata.num_decodes = int(prefill_len == 1)
-        metadata.num_decode_tokens = int(prefill_len == 1)
+            ordinary_tokens = list(range(verify_len, verify_len + decode_len))
+        metadata.num_prefills = 0
+        metadata.num_prefill_tokens = 0
+        metadata.num_decodes = int(decode_len == 1)
+        metadata.num_decode_tokens = int(decode_len == 1)
         metadata.num_spec_decodes = int(verify_len > 0)
         metadata.num_spec_decode_tokens = verify_len
-        metadata.num_actual_tokens = prefill_len + verify_len
+        metadata.num_actual_tokens = decode_len + verify_len
         metadata.has_initial_state = ids([initial]).bool()
-        metadata.non_spec_token_indx, metadata.spec_token_indx = ids(prefill_tokens), ids(spec_tokens)
+        metadata.non_spec_token_indx, metadata.spec_token_indx = ids(ordinary_tokens), ids(spec_tokens)
         metadata.non_spec_state_indices_tensor = ids([sp])
         ordinary = SimpleNamespace(
-            causal_conv1d=SimpleNamespace(query_start_loc=ids([0, prefill_len]), cache_indices=ids([cp]))
+            causal_conv1d=SimpleNamespace(query_start_loc=ids([0, decode_len]), cache_indices=ids([cp]))
         )
-        metadata.non_spec_prefill_metadata = metadata.non_spec_decode_metadata = ordinary
+        metadata.non_spec_decode_metadata = ordinary
         metadata.spec_state_indices_tensor = ids([[cp]])
         metadata.spec_query_start_loc = ids([0, verify_len])
         metadata.spec_decode_metadata = SimpleNamespace(
             spec_causal_conv1d=SimpleNamespace(cache_indices=ids([sp]), num_accepted_tokens=ids([2]))
         )
         fused_kda.stage_kda_sequences(table, metadata)
-        return prefill_tokens, spec_tokens
+        return ordinary_tokens, spec_tokens
 
     def launch():
         assert fused_kda.try_fused_kda(layer, p, f, g, out, metadata, context)
 
-    def check(prefill_len, verify_len, prefill_first, initial, cp, sp, replay=None):
+    def check(decode_len, verify_len, decode_first, initial, cp, sp, replay=None):
         for cache, src in zip((conv, state, *vars(records).values()), before):
             cache.copy_(src)
-        ordinary, speculative = stage(prefill_len, verify_len, prefill_first, initial, cp, sp)
+        ordinary, speculative = stage(decode_len, verify_len, decode_first, initial, cp, sp)
         expected_conv, expected_state = before[0].clone(), before[1].clone()
         correction, kg, decay, key = [x.clone() for x in before[2:]]
         expected = torch.zeros_like(out)
@@ -704,7 +704,7 @@ def test_fused_kda_sequence_replay(monkeypatch, length):
                 expected_conv,
                 starts,
                 ids([conv_id]),
-                run_mode=int(spec or n == 1),
+                run_mode=1,
                 initial_state_mode=ids([initial]).bool() if not spec else None,
                 num_accepted_tokens=ids([2]) if spec else None,
             )
@@ -729,28 +729,10 @@ def test_fused_kda_sequence_replay(monkeypatch, length):
                     decay_cache=decay,
                     normalized_key_cache=key,
                 )
-            elif n == 1:
+            else:
+                assert n == 1
                 core = recurrent_kda(
                     q, k, v, f[:, sl], beta, expected_state, starts, ids([state_id]), layer.A_log, layer.dt_bias, -5.0
-                )
-            else:
-                chunks = tuple(i for block in range((n + 63) // 64) for i in (0, block))
-                chunk = SimpleNamespace(
-                    keep_meta=None, cu_seqlens_host=(0, n), cu_seqlens_kern=None, chunk_indices_chunk64_host=chunks
-                )
-                core = chunk_kda(
-                    q,
-                    k,
-                    v,
-                    f[:, sl],
-                    beta,
-                    expected_state,
-                    ids([state_id]),
-                    ids([initial]).bool(),
-                    chunk,
-                    layer.A_log,
-                    layer.dt_bias,
-                    -5.0,
                 )
             expected[:, sl] = rms_norm_gated(core, g[sl], layer.o_norm.weight, None, activation="sigmoid", eps=1e-5)
         out.fill_(float("nan"))
@@ -759,7 +741,7 @@ def test_fused_kda_sequence_replay(monkeypatch, length):
         check_bf16_output(out, expected)
         assert relative_error(out, expected) < 0.012
         torch.testing.assert_close(
-            out[:, prefill_len + verify_len :], expected[:, prefill_len + verify_len :], rtol=0, atol=0
+            out[:, decode_len + verify_len :], expected[:, decode_len + verify_len :], rtol=0, atol=0
         )
         torch.testing.assert_close(conv, expected_conv, rtol=0, atol=0)
         torch.testing.assert_close(state[sp], expected_state[sp], rtol=0.035, atol=0.003)
@@ -772,15 +754,15 @@ def test_fused_kda_sequence_replay(monkeypatch, length):
             if verify_len:
                 assert relative_error(actual[0, :, :verify_len], reference[0, :, :verify_len]) < 0.004
 
-    check(length, 2, True, False, 1, 3)
+    check(1, 2, True, True, 1, 3)
     context.cudagraph_runtime_mode = CUDAGraphMode.FULL
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):
         launch()
-    check(length, 3, False, True, 3, 2, graph.replay)
+    check(1, 3, False, True, 3, 2, graph.replay)
     check(1, 0, True, True, 2, 1, graph.replay)
-    check(2, 0, True, False, 1, 2, graph.replay)
-    # Continue from the just-committed prefill pages on the next decode step.
+    check(0, 2, True, True, 1, 2, graph.replay)
+    # Continue from the previously updated cache pages on the next decode step.
     before = [cache.clone() for cache in (conv, state, *vars(records).values())]
     check(1, 0, True, True, 1, 2, graph.replay)
     before = [cache.clone() for cache in (conv, state, *vars(records).values())]

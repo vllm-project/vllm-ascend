@@ -136,6 +136,18 @@ def test_fused_kda_graph_warmup_without_metadata():
     assert fused_kda.try_fused_kda(None, None, None, None, None, None, context) is False
 
 
+@pytest.mark.parametrize("mode", [fused_kda.CUDAGraphMode.NONE, fused_kda.CUDAGraphMode.FULL])
+@pytest.mark.parametrize(("ordinary", "spec"), [(0, 0), (1, 0), (0, 1)])
+def test_prefill_uses_native_kda_with_or_without_decode(monkeypatch, mode, ordinary, spec):
+    monkeypatch.setattr(fused_kda, "GDNAttentionMetadata", SimpleNamespace)
+    metadata = SimpleNamespace(
+        num_prefills=1, num_decodes=ordinary, num_spec_decodes=spec, fused_kda_sequences=object()
+    )
+    assert not fused_kda.try_fused_kda(
+        None, None, None, None, None, metadata, SimpleNamespace(cudagraph_runtime_mode=mode)
+    )
+
+
 def test_fused_kda_reuses_binding_and_launches_one_verifier(monkeypatch):
     events = Mock()
     factory = Mock(return_value=events.verify)
@@ -879,35 +891,34 @@ def test_fused_kda_metadata_builder_prepares_graph_before_capture(monkeypatch, m
         ),
     )
     monkeypatch.setattr(base, "build", lambda *args, **kwargs: metadata)
+    assert builder.build(0, None).fused_kda_sequences is None
+    assert layer._fused_kda_binding is None
+    metadata.num_prefills = metadata.num_prefill_tokens = 0
+    metadata.num_decodes = metadata.num_decode_tokens = 1
+    metadata.has_initial_state = torch.tensor([True])
+    metadata.non_spec_decode_metadata = SimpleNamespace(
+        causal_conv1d=SimpleNamespace(cache_indices=torch.tensor([3]), query_start_loc=None)
+    )
     first = builder.build(0, None).fused_kda_sequences
-    assert first[1, :7].tolist() == [0, 4, 3, 5, 1, 0, -1]
-    metadata.num_prefill_tokens = 7
-    metadata.non_spec_prefill_metadata.causal_conv1d.query_start_loc[-1] = 7
+    assert first[1, :7].tolist() == [0, 1, 3, 5, 1, 1, -1]
+    metadata.non_spec_state_indices_tensor[0] = 7
     assert builder.build(0, None).fused_kda_sequences is first
-    assert first[0, :2].tolist() == [1, 7] and first[1, 1].item() == 7
+    assert first[0, :2].tolist() == [1, 1] and first[1, 3].item() == 7
     assert verify.sequence_kernel.call_count == int(mode != fused_kda.CUDAGraphMode.NONE)
 
 
-@pytest.mark.parametrize(
-    ("enabled", "eligible", "dtype", "full"),
-    [
-        (False, True, torch.float32, False),
-        (True, False, torch.float32, False),
-        (True, True, torch.bfloat16, False),
-        (True, True, torch.float32, True),
-    ],
-)
-def test_fused_kda_full_graph_capability(enabled, eligible, dtype, full):
+@pytest.mark.parametrize("enabled", [False, True])
+def test_fused_kda_full_graph_capability(enabled):
     from vllm.v1.attention.backend import AttentionCGSupport
 
     from vllm_ascend.models.glm5next.recoverssm_metadata import Glm5NextRecoverSSMMetadataBuilder
 
     layer = Mock(spec=model_kda.Glm5NextLinearAttention)
-    layer._enable_fused_kda = eligible
+    layer._enable_fused_kda = True
     config = SimpleNamespace(
         additional_config={"enable_tilelang_kda_sequences": enabled},
         compilation_config=SimpleNamespace(static_forward_context={"kda": layer}),
     )
-    cache = SimpleNamespace(dtypes=(torch.bfloat16, dtype))
+    cache = SimpleNamespace(dtypes=(torch.bfloat16, torch.float32))
     support = Glm5NextRecoverSSMMetadataBuilder.get_cudagraph_support(config, cache)
-    assert support == (AttentionCGSupport.ALWAYS if full else AttentionCGSupport.UNIFORM_BATCH)
+    assert support == AttentionCGSupport.UNIFORM_BATCH

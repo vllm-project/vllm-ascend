@@ -180,6 +180,33 @@ def test_request_record_capacity(kda, operator):
     compiler.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("batch", "tokens", "capacity", "tuned", "prepared"),
+    [
+        (10, 6, 100, True, True),
+        (11, 6, 100, True, True),
+        (100, 8, 100, True, True),
+        (101, 8, 101, True, False),
+        (11, 5, 100, True, False),
+        (11, 6, 10, True, False),
+        (11, 6, 100, False, False),
+    ],
+)
+def test_uniform_graph_batch_limits(kda, operator, batch, tokens, capacity, tuned, prepared):
+    operator._record_capacity = capacity
+    operator._uniform_graphs = {}
+    operator.tuned_a5 = tuned
+    with patch.object(kda, "compile_verify") as compiler:
+        operator.prepare_uniform_graph(batch, tokens)
+        operator.prepare_uniform_graph(batch, tokens)
+    assert ((batch, tokens) in operator._uniform_graphs) == prepared
+    if prepared:
+        compiler.assert_called_once()
+        assert compiler.call_args.kwargs["graph_batch"] == (batch if batch <= 10 else None)
+    else:
+        compiler.assert_not_called()
+
+
 def check_bf16_output(actual: torch.Tensor, expected: torch.Tensor) -> None:
     assert actual.shape == expected.shape and actual.dtype == expected.dtype == torch.bfloat16
     expected_fp32 = expected.float()
@@ -231,27 +258,32 @@ def test_sequence_metadata_reuses_table_for_interleaved_and_padded_batches(kda):
     metadata = SimpleNamespace(
         num_spec_decodes=2,
         num_spec_decode_tokens=5,
-        num_decodes=0,
-        num_decode_tokens=0,
-        num_prefills=1,
-        num_prefill_tokens=4,
+        num_decodes=2,
+        num_decode_tokens=2,
+        num_prefills=0,
+        num_prefill_tokens=0,
         spec_query_start_loc=ids(0, 2, 5),
-        spec_token_indx=ids(0, 1, 6, 7, 8),
-        non_spec_token_indx=ids(2, 3, 4, 5),
+        spec_token_indx=ids(0, 1, 4, 5, 6),
+        non_spec_token_indx=ids(2, 3),
         spec_state_indices_tensor=ids(7, 8).view(-1, 1),
-        non_spec_state_indices_tensor=ids(9),
-        has_initial_state=ids(0).bool(),
+        non_spec_state_indices_tensor=ids(9, 10),
+        has_initial_state=ids(1, 1).bool(),
         spec_decode_metadata=SimpleNamespace(
             spec_causal_conv1d=SimpleNamespace(cache_indices=ids(3, 2), num_accepted_tokens=ids(1, 3))
         ),
-        non_spec_prefill_metadata=SimpleNamespace(
-            causal_conv1d=SimpleNamespace(cache_indices=ids(4), query_start_loc=ids(0, 4))
+        non_spec_decode_metadata=SimpleNamespace(
+            causal_conv1d=SimpleNamespace(cache_indices=ids(4, 5), query_start_loc=None)
         ),
     )
     kda.stage_kda_sequences(table, metadata)
     assert metadata.fused_kda_sequences is table
-    assert table[0, :2].tolist() == [3, 9]
-    assert table[1:4, :7].tolist() == [[0, 2, 3, 7, 1, 1, 0], [6, 9, 2, 8, 3, 1, 1], [2, 6, 4, 9, 1, 0, -1]]
+    assert table[0, :2].tolist() == [4, 7]
+    assert table[1:5, :7].tolist() == [
+        [0, 2, 3, 7, 1, 1, 0],
+        [4, 7, 2, 8, 3, 1, 1],
+        [2, 3, 4, 9, 1, 1, -1],
+        [3, 4, 5, 10, 1, 1, -1],
+    ]
     metadata.num_spec_decodes = metadata.num_spec_decode_tokens = metadata.num_prefills = (
         metadata.num_prefill_tokens
     ) = 0
