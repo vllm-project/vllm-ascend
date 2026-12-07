@@ -15,7 +15,8 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import Buff
 # QoS range supported by the pooled KV store backends. A larger value
 # means a higher transfer priority.
 QOS_VALUE_MIN = 0
-QOS_VALUE_MAX = 4
+QOS_VALUE_MAX = 7
+QOS_WARNING_THRESHOLD = 4
 
 
 def parse_qos_from_extra_config(extra_config: dict[str, Any] | None) -> int | None:
@@ -68,6 +69,9 @@ def get_scheduler_device_id(parallel_config: ParallelConfig) -> int:
     DP schedulers on one device exhausts that address space at DP>8.
     """
     assigned_ids = parallel_config.assigned_physical_gpu_ids
+    # Both None and an empty list mean the platform did not pin a per-shard
+    # device range. Indexing an empty range would be meaningless, so both fall
+    # back to the process's current device.
     if assigned_ids:
         set_assigned_physical_gpu_ids(assigned_ids)
         dp_rank = getattr(parallel_config, "data_parallel_rank_local", None)
@@ -161,7 +165,7 @@ class Backend(ABC):
         """
         raise NotImplementedError(f"{type(self).__name__} does not support batch_is_readable")
 
-    def batch_get_key_info(self, keys: list[str], *, for_load: bool = False):
+    def batch_get_key_info(self, keys: list[str]):
         raise NotImplementedError(f"{type(self).__name__} does not support batch_get_key_info")
 
     def batch_alloc(self, keys: list[str], sizes: list[int], lease_ttl_ms: int = 0) -> list[int]:

@@ -44,6 +44,7 @@ from vllm_ascend.attention.utils import (
     MLAPO_MAX_SUPPORTED_TOKENS,
     SFA_QSFA_TILE_SIZE,
     AscendCommonAttentionMetadata,
+    KVCacheRuntimeShapes,
     PreprocessType,
     ascend_chunked_prefill_workspace_size,
     get_sfa_qsfa_packed_head_dim,
@@ -70,6 +71,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     OFFLOAD_V_CACHE_NPU_INDEX,
 )
 from vllm_ascend.distributed.utils import all_gather_async
+from vllm_ascend.ops.linear import AscendRowParallelLinear
 from vllm_ascend.ops.linear_op import OProjRowParallelOp
 from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
 from vllm_ascend.ops.triton.flash_attention_output import flash_attention_gate, register_flash_attention_gate_warmup
@@ -400,6 +402,39 @@ def _get_config_bool(configs: tuple[Any, ...], attr: str) -> bool:
 
 class AscendSFABackend(AttentionBackend):
     accept_output_buffer: bool = True
+    # Current Ascend SFA preprocess and attention kernels require each main
+    # cache component (NoPE / RoPE, or packed rows) to stay contiguous across
+    # blocks within its layer slice.
+    uses_contiguous_cache_components: ClassVar[bool] = True
+
+    @staticmethod
+    def wrap_kv_cache_views(components: list[torch.Tensor]) -> tuple[torch.Tensor, ...]:
+        return tuple(components)
+
+    @staticmethod
+    def get_runtime_shapes(
+        spec: AscendMLAAttentionSpec,
+        num_blocks: int,
+        layout: Any,
+        kernel_block_size: int | None = None,
+    ) -> KVCacheRuntimeShapes:
+        """Describe the main SFA cache as [kernel_blocks, heads, tokens, bytes]."""
+        tokens = kernel_block_size or spec.num_states
+        blocks = num_blocks * (spec.num_states // tokens)
+        if spec.uses_packed_sfa_main_cache:
+            widths: tuple[int, ...] = (spec.head_size,)
+        else:
+            if spec.qk_rope_head_dim is None:
+                raise ValueError("Unpacked SFA runtime views require qk_rope_head_dim on AscendMLAAttentionSpec.")
+            rope_dim = spec.qk_rope_head_dim
+            nope_dim = spec.kv_lora_rank if spec.kv_lora_rank is not None else spec.head_size - rope_dim
+            if nope_dim < 0 or nope_dim + rope_dim != spec.head_size:
+                raise ValueError(
+                    f"Invalid split SFA cache widths: nope={nope_dim}, rope={rope_dim}, head_size={spec.head_size}."
+                )
+            widths = (nope_dim, rope_dim)
+        elem_size = get_dtype_size(spec.dtype)
+        return tuple((blocks, spec.num_kv_heads, tokens, width * elem_size) for width in widths)
 
     @staticmethod
     def get_name() -> str:
@@ -856,6 +891,8 @@ class AscendSFAImpl(MLAAttentionImpl):
     # value. With DCP disabled it does not change the draft KV-cache layout.
     supports_mtp_with_cp_non_trivial_interleave_size: bool = True
 
+    _decode_o_proj_out: bool = False
+
     # HIF8 C8 is per-layer (ModelSlim QK_HIF8_PER_TENSOR recipe): the flag is
     # flipped on in process_weights_after_loading once the weights are loaded.
     enable_sparse_sfa_hif8: bool = False
@@ -938,6 +975,12 @@ class AscendSFAImpl(MLAAttentionImpl):
         hf_config = self.vllm_config.model_config.hf_config
         hf_text_config = getattr(self.vllm_config.model_config, "hf_text_config", None)
         self.is_kimi_k31 = hf_config.model_type == "kimi_k31" or getattr(type(hf_config), "is_kimi_k31", False)
+        self._decode_o_proj_out = (
+            self.is_kimi_k31
+            and not self.pcp_enabled
+            and self.vllm_config.lora_config is None
+            and get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE)
+        )
         self.use_rope = not (self.is_kimi_k31 and getattr(hf_text_config, "mla_use_nope", False))
         config_candidates = (hf_config, hf_text_config)
         index_cache_enabled = _get_config_bool(
@@ -2462,11 +2505,19 @@ class AscendSFAImpl(MLAAttentionImpl):
             else:
                 gate = self.g_proj(gate_hidden_states.contiguous())[0]
             flash_attention_gate(attn_output, gate)
+        dst = output[:num_input_tokens]
         if o_capacity is not None:
-            self._project_finegrained_o(attn_output, output[:num_input_tokens], o_capacity)
-        else:
-            self._finalize_o_proj(attn_output, output[:num_input_tokens])
+            self._project_finegrained_o(attn_output, dst, o_capacity)
+        elif not (
+            self._decode_o_proj_out
+            and attn_metadata.attn_state == AscendAttentionState.DecodeOnly
+            and isinstance(self.o_proj, AscendRowParallelLinear)
+            and self.o_proj.try_forward_into(attn_output, dst)
+        ):
+            self._finalize_o_proj(attn_output, dst)
 
+        # Save after O projection for every layer, including shared-index
+        # layers. AscendStore records the compute-stream event in save_kv_layer.
         maybe_save_kv_layer_to_connector(layer_name, list(kv_cache))
 
         return output

@@ -113,7 +113,12 @@ def _iter_config_nodes(value):
 
 
 def _has_truthy_option(config, key: str) -> bool:
-    """Find a truthy option anywhere in a connector extra-config tree."""
+    """Find ``key`` anywhere in a connector extra-config tree.
+
+    Connector option names are not normalized across backends and nested
+    connector groups, so the owner gate must not rely on a fixed depth. A
+    truthy value anywhere in the tree is treated as "layerwise requested".
+    """
     return any(bool(node.get(key, False)) for node in _iter_config_nodes(config))
 
 
@@ -135,7 +140,7 @@ def validate_owner_connector(vllm_config) -> tuple[bool, str]:
     leaves = _iter_connector_specs(name, extra)
     if not leaves or any(not leaf_name for leaf_name, _ in leaves):
         return False, "KV-transfer configuration does not name every connector"
-    if _has_truthy_option(extra, "use_layerwise"):
+    if name in _PCP_TRANSFER_CONNECTORS and _has_truthy_option(extra, "use_layerwise"):
         return (
             False,
             f"connector {name} layerwise transfer has not been validated with owner-sharded KV",

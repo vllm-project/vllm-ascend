@@ -215,6 +215,14 @@ def build_stage_tables_fixed(
     the sequence length).
     """
     rows, max_blocks = block_table.shape
+    if rows == 0:
+        # Empty batches (dummy/profiling steps) have nothing to stage; the
+        # comprehension below would hand torch.cat an empty list.
+        return (
+            block_table.new_empty((0, max_blocks)),
+            block_table.new_empty((0,), dtype=torch.int64),
+            0,
+        )
     device = block_table.device
     counts_t = torch.tensor(counts[:rows], dtype=torch.int64, device=device)
     positions = torch.arange(max_blocks, dtype=torch.int64, device=device)

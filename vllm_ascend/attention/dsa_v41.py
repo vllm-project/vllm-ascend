@@ -28,18 +28,25 @@ from vllm.v1.attention.backend import (
     AttentionMetadataBuilder,
     max_decode_query_len,
 )
-from vllm.v1.kv_cache_interface import AttentionSpec, CircularBufferSpec
+from vllm.v1.kv_cache_interface import AttentionSpec
 
 from vllm_ascend.ascend_config import PcpConfig, get_ascend_config
 from vllm_ascend.attention.context_parallel.pcp_owner_timing import enter as _timing_enter
 from vllm_ascend.attention.context_parallel.pcp_owner_timing import exit as _timing_exit
-from vllm_ascend.attention.dsa_v1 import AscendDSABackend, build_dspark_swa_indices, dsv4_dsa_overlap_stream
+from vllm_ascend.attention.dsa_v1 import (
+    AscendDSABackend,
+    build_dspark_swa_indices,
+    dsv4_dsa_overlap_stream,
+    get_dspark_num_query_per_req,
+)
 from vllm_ascend.attention.utils import (
     KVCacheRuntimeShapes,
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
 )
+from vllm_ascend.core.kv_cache_compat import CircularBufferSpec
 from vllm_ascend.core.kv_cache_interface import (
+    AscendCircularBufferSpec,
     AscendMLAAttentionSpec,
     AscendSlidingWindowMLASpec,
     get_kv_cache_compression_ratio,
@@ -1037,7 +1044,6 @@ class AscendDSAV41Impl:
         from vllm_ascend.attention.context_parallel.pcp_owner_stage import (
             compressed_stage_counts,
         )
-
         cpu = getattr(cmp_metadata, "seq_lens_cpu", None)
         block = int(getattr(cmp_metadata, "storage_block_size", 0) or 0)
         if cpu is None or block <= 0:
@@ -1578,7 +1584,7 @@ class AscendDSAV41Impl:
             # sparse ori indices. Compressed KV retains its causal coordinates.
             timing = _timing_enter("swa_gather", self.pcp_config.enable_timing)
             swa_cache = swa_cache[metadata.swa.replay_cache_blocks, metadata.swa.replay_cache_offsets]
-            # Replay rows bypass the bounded stage cache.  Keeping the gathered
+# Replay rows bypass the bounded stage cache.  Keeping the gathered
             # row count next to the other staging counters makes a direct
             # peer-read regression on this path visible.
             _pcp_stage_count("swa", "replay_gather_calls")
@@ -1623,7 +1629,6 @@ class AscendDSAV41Impl:
                     get_swa_chunk_stage_cache,
                     swa_chunk_staging_supported,
                 )
-
                 eligible = (
                     # A negative from the overlapped path means this step's
                     # plan/metadata/overflow already failed; retrying the same
@@ -1744,7 +1749,12 @@ class AscendDSAV41Impl:
         # O-projection results into it directly instead of materializing a
         # second full hidden-state tensor and copying it at the graph boundary.
         if output is None:
-            output = torch.empty_like(hidden_states)
+            shard_size = getattr(attn, "output_token_shard_size", 1)
+            if shard_size > 1:
+                num_output_tokens = (hidden_states.shape[0] + shard_size - 1) // shard_size
+                output = hidden_states.new_empty((num_output_tokens, hidden_states.shape[1]))
+            else:
+                output = torch.empty_like(hidden_states)
         forward_context = get_forward_context()
         if forward_context.attn_metadata is None:
             projector = attn.dsa_attn.dsa_attn.impl
@@ -1842,6 +1852,8 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         text_config = vllm_config.model_config.hf_text_config
         window_size = int(_config_value(text_config, "sliding_window", 0))
         self._window_size = window_size
+        spec = getattr(vllm_config, "speculative_config", None)
+        self._dspark_num_query_per_req = get_dspark_num_query_per_req(spec) if spec is not None else None
         if self._cache_kind == "swa":
             # Replay padding and query masking must use the same fixed window.
             spec_window = int(kv_cache_spec.sliding_window)
@@ -2242,6 +2254,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                 req.seq_lens,
                 req.num_actual_tokens,
                 use_logical_indices=True,
+                num_query_per_req=self._dspark_num_query_per_req,
             )
             # Full draft graphs retain these addresses from capture. Rebuild
             # the values in persistent buffers rather than returning temporary
@@ -2847,6 +2860,12 @@ class DeepseekV41CacheBackend(AttentionBackend):
         """Expose NHD data/scale pages, including packed A5 byte widths."""
         return AscendDSABackend.get_runtime_shapes(spec, num_blocks, layout, kernel_block_size)
 
+    @staticmethod
+    def wrap_kv_cache_views(
+        components: list[torch.Tensor],
+    ) -> torch.Tensor | tuple[torch.Tensor, ...]:
+        return components[0] if len(components) == 1 else tuple(components)
+
 
 class _DeepseekV41RoleBackend(DeepseekV41CacheBackend):
     metadata_role = ""
@@ -2897,6 +2916,33 @@ class DeepseekV41CacheLayer(nn.Module, AttentionLayerBase):
 
     def get_kv_cache_spec(self, vllm_config):
         return self.spec
+
+    def get_kv_cache_config(self, vllm_config):
+        """Translate the existing V4.1 spec to the manager-config API."""
+        from vllm.v1.core.single_type_kv_cache_manager import (
+            CircularBufferManager,
+            FullAttentionManager,
+            SlidingWindowManager,
+        )
+
+        from vllm_ascend.core.single_type_kv_cache_manager import AscendCircularBufferManager
+
+        spec = self.get_kv_cache_spec(vllm_config)
+        if isinstance(spec, CircularBufferSpec):
+            manager = (
+                AscendCircularBufferManager if isinstance(spec, AscendCircularBufferSpec) else CircularBufferManager
+            )
+            return manager.layer_config(spec)
+        if isinstance(spec, AscendSlidingWindowMLASpec):
+            return SlidingWindowManager.layer_config(
+                spec,
+                sliding_window=spec.sliding_window,
+                extra_retained_tokens=spec.extra_retained_tokens,
+                bounded_replay=spec.bounded_replay,
+            )
+        if isinstance(spec, AscendMLAAttentionSpec):
+            return FullAttentionManager.layer_config(spec)
+        raise TypeError(f"Unsupported V4.1 cache spec: {type(spec).__name__}")
 
     def get_attn_backend(self):
         spec = self.spec

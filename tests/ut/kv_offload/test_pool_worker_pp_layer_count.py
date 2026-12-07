@@ -14,8 +14,9 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig
 
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes import make_data_plane
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker import (
     LayerwiseKVPoolWorker,
@@ -96,6 +97,7 @@ def _make_pp_layer_count_worker(pp_rank, pp_size=2, initial_num_layers=4, use_la
     # _is_layerwise_save_owner gates the save path; attention groups never use
     # align state, and a bare producer owns every save.
     worker.kv_role = "kv_producer"
+    worker.can_put = True
     worker.save_decode_cache = False
     worker.group_uses_align_state = [False] * num_groups
     worker.sharded_mamba_group_ids = set()
@@ -127,7 +129,7 @@ def _make_pp_layer_count_worker(pp_rank, pp_size=2, initial_num_layers=4, use_la
     ids=["existing-non-layerwise", "gva-no-expansion", "gva-physical-expansion"],
 )
 def test_pp_stage_maps_multiple_cache_groups_to_local_layers(
-    pp_rank, is_save, initial_num_layers, use_layerwise_transfer, monkeypatch
+    pp_rank, is_save, initial_num_layers, use_layerwise_transfer
 ):
     worker, layer_offset = _make_pp_layer_count_worker(
         pp_rank, initial_num_layers=initial_num_layers, use_layerwise_transfer=use_layerwise_transfer
@@ -177,15 +179,17 @@ def test_pp_stage_maps_multiple_cache_groups_to_local_layers(
         worker._attention_saved_layers = set()
         worker.block_key_hybrid = False
         worker._wait_for_final_layer_save = Mock()
-        monkeypatch.setitem(LayerwiseKVPoolWorker.save_kv_layer.__globals__, "_LW_DEFER_LAST_SAVE", False)
 
         worker.save_kv_layer(None)
 
         worker.sync_save_events[-1].record.assert_called_once_with()
         worker.kv_send_thread.add_stored_request.assert_called_once_with(request.req_id)
         worker.kv_send_thread.add_request.assert_called_once_with(tasks_by_layer[-1])
-        worker._wait_for_final_layer_save.assert_called_once_with(worker.num_layers)
+        worker._wait_for_final_layer_save.assert_not_called()
+        assert worker._attention_saved_layers == {worker.num_layers - 1}
         assert worker.current_layer == worker.num_layers
+        worker.wait_for_previous_save()
+        worker._wait_for_final_layer_save.assert_called_once_with(worker.num_layers)
 
 
 @pytest.mark.parametrize(
