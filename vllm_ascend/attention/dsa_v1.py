@@ -1250,7 +1250,10 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
         buffer = self.dspark_swa_indices_buffer
         assert buffer is not None
         if num_rows > buffer.shape[0]:
-            raise ValueError(f"DSpark needs {num_rows} rows but its buffer holds {buffer.shape[0]}")
+            raise ValueError(
+                "DSpark SWA metadata rows exceed the persistent buffer capacity: "
+                f"active={num_rows}, capacity={buffer.shape[0]}"
+            )
         if self.dspark_topk_length_buffer is None or self.dspark_topk_length_buffer.shape[0] < buffer.shape[0]:
             self.dspark_topk_length_buffer = buffer.new_empty((buffer.shape[0], 1))
         indices = buffer[:num_rows]
