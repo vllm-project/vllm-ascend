@@ -632,7 +632,6 @@ HTTP health checks confirm only that the processes are ready; they do not verify
       --additional-config '{
         "enable_cpu_binding": true,
         "enable_fused_mc2": 0,
-        "enable_flashcomm1": true,
         "multistream_overlap_shared_expert": true,
         "ascend_compilation_config": {
           "enable_npugraph_ex": true,
@@ -735,7 +734,6 @@ HTTP health checks confirm only that the processes are ready; they do not verify
       --additional-config '{
         "enable_cpu_binding": true,
         "enable_fused_mc2": 0,
-        "enable_flashcomm1": true,
         "multistream_overlap_shared_expert": true,
         "ascend_compilation_config": {
           "enable_npugraph_ex": true,
@@ -819,6 +817,7 @@ HTTP health checks confirm only that the processes are ready; they do not verify
     - P and D each use DP=1 and TP=2, so both `kv_connector_extra_config` blocks specify `prefill: DP1/TP2` and `decode: DP1/TP2`. P is the `kv_producer`; D is the `kv_consumer`.
     - Both use `--max-num-batched-tokens 16384` as a starting point inherited from the colocated configuration, not a measured PD optimum. Both enable prefix caching. Tune batching against request lengths, concurrency, KV cache use, and TTFT/TPOT.
     - Both use Model Runner V2 and MTP. Both retain the colocated `FULL_AND_PIECEWISE` mode with `enable_npugraph_ex=true` and the hybrid KV cache manager enabled.
+    - Neither service enables expert parallelism or FlashComm1. For this MoE model, FlashComm1 requires expert parallelism with TP greater than 1; see the [sequence parallelism guide](../../user_guide/feature_guide/sequence_parallelism.md).
 
     Profiling is optional. To collect traces, export `VLLM_SERVER_DEV_MODE=1` and add `--profiler-config` to the relevant service command with a writable, service-specific `torch_profiler_dir`. Mount that output directory into the container. Validate this example on A3 hardware before relying on it; no PD performance result is implied by the starting parameters.
 

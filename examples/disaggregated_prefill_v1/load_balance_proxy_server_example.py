@@ -827,7 +827,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--workers",
         type=int,
-        default=1,
+        default=4,
         help="Number of uvicorn worker processes. Scheduling state is shared across workers.",
     )
     parser.add_argument(
