@@ -9,6 +9,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 from torch import nn
+from vllm.lora.layers import MergedColumnParallelLinearWithLoRA
 from vllm.lora.model_manager import LoRAModelManager
 from vllm.lora.utils import get_supported_lora_modules
 from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
@@ -21,7 +22,6 @@ from vllm_ascend.attention.indexer_kpool import (
 )
 from vllm_ascend.lora.utils import (
     AscendColumnParallelLinearWithLoRA,
-    AscendMergedColumnParallelLinearWithLoRA,
 )
 from vllm_ascend.models.glm5next.model import Glm5NextForCausalLM, Glm5NextForConditionalGeneration, Glm5NextModel
 
@@ -150,13 +150,14 @@ def test_indexer_key_and_fp32_head_preserve_base_precision(zero):
 @pytest.mark.parametrize("compute_topk", [False, True])
 @pytest.mark.parametrize("target_slot,request_slot", [(None, 0), (0, None), (0, 1), (0, 0)])
 @pytest.mark.parametrize("target_slices", [(0,), (1,), (0, 1)])
-def test_indexer_selects_only_live_key_adapters_and_preserves_cache_and_tp(
+def test_indexer_upstream_slots_and_target_filters_preserve_cache_and_tp(
     cache_dtype, sharded, compute_topk, target_slot, request_slot, target_slices
 ):
-    # All tokens belong to one prompt; only its requested adapter changes.
+    # Use the real upstream missing-slice/reset contract. The CPU executor is
+    # an explicit tensor reference; native kernels have separate NPU coverage.
+    torch.manual_seed(5318)
     count, heads, dim = 4, 3, 2
     hidden, query = torch.randn(count, heads * dim), torch.randn(count, heads * dim)
-    keys, head_weights = torch.randn(count, dim), torch.randn(count, heads)
     cache = torch.empty(1, 4, 1, dim, dtype=cache_dtype)
     scale = (
         None
@@ -194,46 +195,70 @@ def test_indexer_selects_only_live_key_adapters_and_preserves_cache_and_tp(
     )
     backend = object.__new__(Glm5NextKPoolIndexerBackend)
     nn.Module.__init__(backend)
-    projection = object.__new__(AscendMergedColumnParallelLinearWithLoRA)
+    projection = object.__new__(MergedColumnParallelLinearWithLoRA)
     nn.Module.__init__(projection)
-    projection.lora_slots_by_slice = [set(), set()]
+    projection.n_slices, projection.tp_size = 2, 1
+    projection.output_slices = (dim, heads)
+    projection.base_layer = TupleLinear(hidden.shape[1], dim + heads, bias=False)
+    projection.lora_a_stacked = tuple(torch.zeros(2, 1, 2, hidden.shape[1]) for _ in range(2))
+    projection.lora_b_stacked = tuple(torch.zeros(2, 1, size, 2) for size in (dim, heads))
+    aa = [torch.randn(2, hidden.shape[1]) if i in target_slices else None for i in range(2)]
+    bb = [torch.randn(size, 2) if i in target_slices else None for i, size in enumerate((dim, heads))]
     if target_slot is not None:
-        for target_slice in target_slices:
-            projection.lora_slots_by_slice[target_slice].add(target_slot)
-    projection.punica_wrapper = SimpleNamespace(
-        active_lora_slots=frozenset() if request_slot is None else frozenset({request_slot})
-    )
+        projection.set_lora(target_slot, aa, bb)
+
+    def add_lora(output, inputs, a, b, scale, slices):
+        if request_slot is None:
+            return
+        offset = 0
+        for a_slice, b_slice, size in zip(a, b, slices):
+            output[:, offset : offset + size].add_((inputs @ a_slice[request_slot, 0].T) @ b_slice[request_slot, 0].T)
+            offset += size
+
+    projection.punica_wrapper = SimpleNamespace(no_lora=request_slot is None, add_lora_linear=add_lora)
     backend.wk_weights_proj = projection
     backend.wq_b = TupleIdentity()
     backend.head_dim, backend.n_head, backend.softmax_scale = dim, heads, 0.5
     backend._head_weight_f32 = torch.ones(heads, hidden.shape[1])
+    backend.k_norm = nn.LayerNorm(dim)
+    backend.lora_key_target_enabled = 0 in target_slices
+    backend.lora_head_target_enabled = 1 in target_slices
     backend.k_cache = SimpleNamespace(kv_cache=(cache,) if scale is None else (cache, scale))
     backend.tail_cache = SimpleNamespace(kv_cache=(tail,), prefix="tail")
-    backend._project_lora = Mock(
-        side_effect=lambda hidden, project_keys, head_rows: (keys if project_keys else None, head_weights[start:stop])
-    )
+    backend._project_lora = Mock(wraps=backend._project_lora)
     backend._forward_cann = Mock(return_value="original" if compute_topk else None)
     with patch(
         "vllm_ascend.attention.indexer_kpool.get_forward_context",
         return_value=SimpleNamespace(attn_metadata={"tail": tail_metadata}),
     ):
         result = backend(hidden, query, hidden, metadata, compute_topk)
-    active_key = target_slot is not None and target_slot == request_slot
+    matching_slot = target_slot is not None and target_slot == request_slot
+    expected_delta = torch.cat(
+        [
+            hidden @ a.T @ b.T if matching_slot and a is not None else torch.zeros(count, size)
+            for a, b, size in zip(aa, bb, (dim, heads))
+        ],
+        dim=-1,
+    )
     assert result == ("original" if compute_topk else None)
-    assert backend._forward_cann.call_args.kwargs["key_delta"] is (keys if active_key and 0 in target_slices else None)
+    key_delta = backend._forward_cann.call_args.kwargs["key_delta"]
+    if request_slot is not None and 0 in target_slices:
+        base_key = F.linear(hidden, projection.base_layer.weight[:dim])
+        expected_key = backend.k_norm(base_key + expected_delta[:, :dim]) - backend.k_norm(base_key)
+        torch.testing.assert_close(key_delta, expected_key)
+    else:
+        assert key_delta is None
     assert backend._forward_cann.call_args.kwargs["indexer_scale_cache"] is scale
-    if active_key and (0 in target_slices or (1 in target_slices and compute_topk)):
+    assert backend._forward_cann.call_args.args[3] is cache
+    assert backend._forward_cann.call_args.args[4] is tail
+    if request_slot is not None and (0 in target_slices or (1 in target_slices and compute_topk)):
         backend._project_lora.assert_called_once()
     else:
         backend._project_lora.assert_not_called()
     if compute_topk:
         args = backend._forward_cann.call_args.args
         torch.testing.assert_close(args[1], query[start:stop].reshape(-1, heads, dim))
-        expected_head = (
-            head_weights[start:stop]
-            if active_key and 1 in target_slices
-            else F.linear(hidden[start:stop], backend._head_weight_f32)
-        )
+        expected_head = F.linear(hidden[start:stop], backend._head_weight_f32) + expected_delta[start:stop, dim:]
         torch.testing.assert_close(args[2], expected_head * (0.5 * heads**-0.5))
 
 

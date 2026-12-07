@@ -1,0 +1,13 @@
+pr: 24869
+entries:
+  - category: documentation
+    text: >-
+      The Qwen3.6-35B-A3B tutorial now documents the hybrid block-size
+      derivation: the effective block size is computed at startup (the
+      `--block-size` CLI value is only a lower bound), it is 1152 with the
+      default bf16 KV cache and a multiple of 512 with
+      `--kv-cache-dtype mxfp8` (C8 kernel block), and the startup log is
+      the authority per configuration. It also explains prefix-cache
+      alignment (whole blocks by default, or the configured
+      `--prefix-match-unit`) and the need to re-baseline
+      prefix-cache-sensitive benchmarks across releases.

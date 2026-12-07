@@ -23,6 +23,7 @@ from vllm.distributed import (
 from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 from vllm.lora.layers.base_linear import BaseLinearLayerWithLoRA
+from vllm.lora.utils import is_in_target_modules
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
@@ -40,10 +41,7 @@ from vllm_ascend.core.kv_cache_interface import (
 )
 from vllm_ascend.device.hardware_profile import AttentionBackendFamily, get_current_hardware_profile
 from vllm_ascend.distributed.utils import all_gather_async
-from vllm_ascend.lora.utils import AscendMergedColumnParallelLinearWithLoRA
-
-INDEXER_KEY_SLICE = 0
-INDEXER_HEAD_SLICE = 1
+from vllm_ascend.utils import vllm_version_is
 
 # Below this many query rows per rank, keep every rank scoring the whole
 # batch: short batches spend more on the extra TP gather than the removed
@@ -405,17 +403,29 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
         # visible token count; earlier rows follow from CANN's causal mask.
         local_visible = seq_lens_cpu[active] - (query_lens_cpu[active] - local_stops[active]).clamp(min=0)
         active_indices = torch.nonzero(active, as_tuple=False).flatten()
-        block_table = common_attn_metadata.block_table_tensor[:num_reqs].index_select(
-            0, active_indices.to(common_attn_metadata.block_table_tensor.device)
-        )
+        cum_query_lens = torch.cumsum(local_query_lens, dim=0)
+        seq_lens = local_visible // self.compress_ratio
+        pool_tail = local_visible % self.compress_ratio
+        block_table = common_attn_metadata.block_table_tensor[:num_reqs]
+        if self.device.type == "npu" and block_table.device == self.device:
+            # Avoid synchronizing with the preceding step's queued compute.
+            row_metadata = torch.stack((active_indices, cum_query_lens, seq_lens, pool_tail)).pin_memory()
+            device_metadata = row_metadata.to(self.device, non_blocking=True)
+            active_indices, cum_query_lens, seq_lens, pool_tail = device_metadata.unbind(0)
+            block_table = block_table.index_select(0, active_indices)
+        else:
+            block_table = block_table.index_select(0, active_indices.to(block_table.device))
+            cum_query_lens = cum_query_lens.to(self.device)
+            seq_lens = seq_lens.to(self.device)
+            pool_tail = pool_tail.to(self.device)
         return AscendIndexerKPoolRowShard(
             start=start,
             stop=stop,
             sizes=sizes,
             positions=common_attn_metadata.positions[start:stop],
-            cum_query_lens=torch.cumsum(local_query_lens, dim=0).to(self.device),
-            seq_lens=(local_visible // self.compress_ratio).to(self.device),
-            pool_tail=(local_visible % self.compress_ratio).to(self.device),
+            cum_query_lens=cum_query_lens,
+            seq_lens=seq_lens,
+            pool_tail=pool_tail,
             block_table=block_table,
         )
 
@@ -730,6 +740,7 @@ class AscendIndexerKPoolTailMetadataBuilder(AttentionMetadataBuilder):
             self._page_rows,
             max(1, retained_width) if self._lookahead else 0,
             self._tail_inputs[key],
+            use_slot_mapping=vllm_version_is("0.34.0"),
         )
         return AscendIndexerKPoolTailMetadata(
             block_table=block_table,
@@ -834,6 +845,12 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
         self.index_kpool: int = vllm_indexer.index_kpool
         self.wq_b = vllm_indexer.wq_b
         self.wk_weights_proj = vllm_indexer.wk_weights_proj
+        lora_config = vllm_indexer.vllm_config.lora_config
+        targets = lora_config.target_modules if lora_config is not None else []
+        projection_prefix = self.wk_weights_proj.prefix.rsplit(".", 1)[0]
+        packed = {"wk_weights_proj": ["wk", "weights_proj"]}
+        self.lora_key_target_enabled = is_in_target_modules(f"{projection_prefix}.wk", targets, packed)
+        self.lora_head_target_enabled = is_in_target_modules(f"{projection_prefix}.weights_proj", targets, packed)
         # Linear post-processing runs before the attention backend's hook.
         # Keep the fused source in ND for slicing and FP32 head-weight casts:
         # ACLNN-only devices cannot cast NZ weights to FP32. The key slice is
@@ -970,9 +987,12 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
         assert self._head_weight_f32 is not None
         key_projection = self.wk_weights_proj
         use_lora_keys = use_lora_head = False
-        if isinstance(key_projection, AscendMergedColumnParallelLinearWithLoRA):
-            use_lora_keys = key_projection.has_active_lora(INDEXER_KEY_SLICE)
-            use_lora_head = key_projection.has_active_lora(INDEXER_HEAD_SLICE)
+        if isinstance(key_projection, BaseLinearLayerWithLoRA) and not key_projection.punica_wrapper.no_lora:
+            # Missing adapter slices are zeroed by the upstream wrapper. Do not
+            # maintain a second per-slot lifecycle alongside its loader/reset.
+            # Deployment filters keep unrelated adapters on native compression.
+            use_lora_keys = self.lora_key_target_enabled
+            use_lora_head = self.lora_head_target_enabled
         project_lora = use_lora_keys or (use_lora_head and compute_topk)
         q_values = None
         weights = None
