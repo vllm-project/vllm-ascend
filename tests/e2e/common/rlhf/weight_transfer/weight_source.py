@@ -589,26 +589,13 @@ STEP5_ASSET_HASHES = {
 }
 
 
-def _reduce_step5_vl_config(config: dict) -> None:
-    text = config["text_config"]
-    depth = 4  # Three sliding-attention layers followed by one DSA/MoE layer.
-    for key in ("layer_types", "rope_theta", "partial_rotary_factors", "swiglu_limits", "swiglu_limits_shared"):
-        text[key] = text[key][:depth]
-    text.update(
-        num_hidden_layers=depth,
-        num_nextn_predict_layers=0,
-        moe_num_experts=16,
-        moe_layer_list=[3],
-        moe_layers_enum="3",
-        num_attention_heads=32,
-        num_sliding_attention_heads=32,
-        num_attention_groups=2,
-        num_attention_groups_full_attention=2,
-        num_attention_groups_sliding_attention=2,
-    )
-    text["attention_other_setting"].update(num_attention_heads=32, num_attention_groups=2)
-    text["sparse_config"].update(sparse_indexer_num_heads=8, num_provider_groups=2)
-    config["vision_config"]["layers"] = 2
+def _update_checkpoint_config(config: dict, overrides: dict) -> None:
+    """Apply nested HF overrides to config.json, preserving sibling fields."""
+    for key, value in overrides.items():
+        if isinstance(value, dict) and isinstance(config.get(key), dict):
+            _update_checkpoint_config(config[key], value)
+        else:
+            config[key] = value
 
 
 def _step5_tensor_specs(config: dict) -> Iterator[TensorSpec]:
@@ -696,12 +683,12 @@ def _step5_tensor_specs(config: dict) -> Iterator[TensorSpec]:
     yield from params("", (hidden, width), "vit_large_projector.weight")
 
 
-def write_step5_checkpoint(directory: Path, repository: str) -> None:
+def write_step5_checkpoint(directory: Path, case: WeightUpdateModelCase) -> None:
     """Materialize the reduced checkpoint in this test's temporary directory."""
-    download_modelscope_assets(directory, repository, STEP5_ASSET_REVISION, STEP5_ASSET_HASHES)
+    download_modelscope_assets(directory, case.model, STEP5_ASSET_REVISION, STEP5_ASSET_HASHES)
     config_path = directory / "config.json"
     config = json.loads(config_path.read_text())
-    _reduce_step5_vl_config(config)
+    _update_checkpoint_config(config, case.hf_overrides)
     config_path.write_text(json.dumps(config))
     tensors = sample_checkpoint_tensors(
         _step5_tensor_specs(config),

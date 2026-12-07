@@ -95,7 +95,30 @@ def _step5_checkpoint_source(case: WeightUpdateModelCase, device: torch.device) 
 STEP5_VL_CASE = WeightUpdateModelCase(
     id="step5-vl-tp2",
     model="Eco-Tech/Step-5-Preview-w8a8-mxfp8",
-    hf_overrides={},
+    hf_overrides={
+        "text_config": {
+            # Keep three sliding-attention layers and one full-attention DSA/MoE layer.
+            "num_hidden_layers": 4,
+            "layer_types": ["sliding_attention"] * 3 + ["full_attention"],
+            "rope_theta": [10_000.0] * 3 + [10_000_000.0],
+            "partial_rotary_factors": [1.0] * 3 + [1 / 3],
+            "swiglu_limits": [7.0] * 4,
+            "swiglu_limits_shared": [7.0] * 4,
+            "num_nextn_predict_layers": 0,
+            "moe_num_experts": 16,
+            "moe_layer_list": [3],
+            "moe_layers_enum": "3",
+            # TP2 leaves one local KV head per rank in the DSA layer.
+            "num_attention_heads": 32,
+            "num_sliding_attention_heads": 32,
+            "num_attention_groups": 2,
+            "num_attention_groups_full_attention": 2,
+            "num_attention_groups_sliding_attention": 2,
+            "attention_other_setting": {"num_attention_heads": 32, "num_attention_groups": 2},
+            "sparse_config": {"sparse_indexer_num_heads": 8, "num_provider_groups": 2},
+        },
+        "vision_config": {"layers": 2},
+    },
     weight_source_factory=_step5_checkpoint_source,
     image_prompt=True,
     # 4608 tokens exceed the DSA selection budget of 512 eight-token regions.
