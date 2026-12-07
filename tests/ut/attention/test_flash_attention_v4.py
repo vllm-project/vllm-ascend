@@ -126,7 +126,9 @@ def test_lookup_returns_precreated_buffers(fa4):
 
 def _scheduler_args():
     return {
-        "block_table": torch.zeros((2, 4), dtype=torch.int32),
+        "num_heads": 8,
+        "num_kv_heads": 2,
+        "head_size": 512,
         "seqused_k": torch.tensor([3, 4], dtype=torch.int32),
         "cu_seqlens_q": torch.tensor([0, 1, 2], dtype=torch.int32),
         "max_seqlen_q": 1,
@@ -150,37 +152,60 @@ def test_scheduler_metadata_forwards_host_lengths(fa4, ctx, monkeypatch):
 
     assert result == "metadata"
     kwargs = fake_fa4.get_scheduler_metadata.call_args.kwargs
-    assert kwargs["batch_size"] == 2
+    assert kwargs["nheads"] == 8
+    assert kwargs["nheads_kv"] == 2
+    assert kwargs["headdim"] == 512
+    assert kwargs["num_splits"] == 1
     assert kwargs["max_seqlen_q"] == 1
     assert kwargs["max_seqlen_k"] == 9
+    assert kwargs["causal"] is True
+
+
+def test_scheduler_metadata_allows_missing_forward_context(fa4, monkeypatch):
+    class _NoForwardContext:
+        @property
+        def capturing(self):
+            raise AssertionError("Forward context is not set")
+
+    monkeypatch.setattr(fa4, "_EXTRA_CTX", _NoForwardContext())
+    fake_fa4 = types.SimpleNamespace(get_scheduler_metadata=Mock(return_value="metadata"))
+    monkeypatch.setattr(fa4, "_load_fa4", lambda: fake_fa4)
+
+    assert fa4.get_fa4_scheduler_metadata(**_scheduler_args()) == "metadata"
 
 
 def test_varlen_op_forwards_paged_arguments(fa4, monkeypatch):
-    expected = torch.zeros((2, 8, 512), dtype=torch.float16)
-    fake_fa4 = types.SimpleNamespace(flash_attn_varlen_func=Mock(return_value=expected))
+    op_result = torch.ones((2, 8, 512), dtype=torch.float16)
+    fake_fa4 = types.SimpleNamespace(flash_attn_varlen_func=Mock(return_value=op_result))
     monkeypatch.setattr(fa4, "_load_fa4", lambda: fake_fa4)
     query = torch.zeros((2, 8, 512), dtype=torch.float16)
     key_cache = torch.zeros((16, 128, 2, 512), dtype=torch.float16)
     value_cache = torch.zeros_like(key_cache)
+    out = torch.zeros((2, 8, 512), dtype=torch.float16)
+    block_table = torch.zeros((2, 4), dtype=torch.int32)
 
     result = fa4.fa4_varlen_paged_attention(
         query=query,
         key_cache=key_cache,
         value_cache=value_cache,
-        block_table=torch.zeros((2, 4), dtype=torch.int32),
+        block_table=block_table,
         seqused_k=torch.tensor([3, 4], dtype=torch.int32),
         cu_seqlens_q=torch.tensor([0, 1, 2], dtype=torch.int32),
         max_seqlen_q=1,
         max_seqlen_k=7,
-        out=expected,
+        out=out,
         softmax_scale=0.125,
         scheduler_metadata="metadata",
     )
 
-    assert result is expected
+    assert result is out
+    assert torch.equal(out, op_result)
     kwargs = fake_fa4.flash_attn_varlen_func.call_args.kwargs
     assert kwargs["max_seqlen_q"] == 1
     assert kwargs["max_seqlen_k"] == 7
     assert kwargs["seqused_k"].tolist() == [3, 4]
+    assert kwargs["page_table"] is block_table
     assert kwargs["causal"] is True
+    assert kwargs["num_splits"] == 1
     assert kwargs["scheduler_metadata"] == "metadata"
+    assert "out" not in kwargs

@@ -184,11 +184,14 @@ def clear_fa4_buffer_cache() -> None:
 
 def get_fa4_scheduler_metadata(
     *,
-    block_table: torch.Tensor,
+    num_heads: int,
+    num_kv_heads: int,
+    head_size: int,
     seqused_k: torch.Tensor,
     cu_seqlens_q: torch.Tensor,
     max_seqlen_q: int,
     max_seqlen_k: int,
+    causal: bool = True,
 ) -> torch.Tensor:
     """Build the static scheduler metadata for a paged varlen capture.
 
@@ -197,20 +200,28 @@ def get_fa4_scheduler_metadata(
     and allocates workspace. The max lengths are passed in from host metadata so
     the call never synchronizes a device tensor.
     """
-    if _EXTRA_CTX.capturing:
+    try:
+        capturing = _EXTRA_CTX.capturing
+    except AssertionError:
+        # Graph-capture metadata is built before any forward context exists,
+        # and that build is exactly where this helper must run.
+        capturing = False
+    if capturing:
         raise RuntimeError(
             "get_fa4_scheduler_metadata() must be called outside the capture stream; "
             "build it in the metadata builder before torch.npu.graph() opens."
         )
     fa4 = _load_fa4()
-    # TODO(fa4-api): align the scheduler metadata signature with the operator.
     return fa4.get_scheduler_metadata(
-        batch_size=block_table.shape[0],
         max_seqlen_q=max_seqlen_q,
         max_seqlen_k=max_seqlen_k,
+        nheads=num_heads,
+        nheads_kv=num_kv_heads,
+        headdim=head_size,
+        num_splits=1,
+        causal=causal,
         cu_seqlens_q=cu_seqlens_q,
         seqused_k=seqused_k,
-        block_table=block_table,
     )
 
 
@@ -237,22 +248,27 @@ def fa4_varlen_paged_attention(
     stays valid inside a capture stream.
     """
     fa4 = _load_fa4()
-    # TODO(fa4-api): replace with the confirmed v4 varlen paged entry point.
-    return fa4.flash_attn_varlen_func(
+    # FA4 takes the paged KV cache as (num_pages, page_size, num_kv_heads,
+    # head_dim) plus ``page_table``; it returns a freshly allocated output, so
+    # copy it into the static buffer captured by the graph when one is given.
+    result = fa4.flash_attn_varlen_func(
         q=query,
         k=key_cache,
         v=value_cache,
         cu_seqlens_q=cu_seqlens_q,
-        cu_seqlens_k=None,
-        seqused_k=seqused_k,
         max_seqlen_q=max_seqlen_q,
         max_seqlen_k=max_seqlen_k,
-        block_table=block_table,
+        page_table=block_table,
+        seqused_k=seqused_k,
         softmax_scale=softmax_scale,
         causal=causal,
-        out=out,
+        num_splits=1,
         scheduler_metadata=scheduler_metadata,
     )
+    if out is None:
+        return result
+    out.copy_(result)
+    return out
 
 
 __all__ = [

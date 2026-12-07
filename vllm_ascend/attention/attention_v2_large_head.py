@@ -237,10 +237,20 @@ class AscendLargeHeadAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
 
     def _use_fa4(self) -> bool:
         # Imported lazily: ascend_config pulls in the vLLM config graph.
+        from vllm.config import CUDAGraphMode
         from vllm_ascend.ascend_config import get_ascend_config
 
         config = get_ascend_config().large_head_paged_verify_config
         if config.backend == "pa":
+            return False
+        mode = getattr(
+            getattr(self.vllm_config, "compilation_config", None),
+            "cudagraph_mode",
+            None,
+        )
+        if mode is not None and mode != CUDAGraphMode.NONE:
+            # FA4's runtime tiling kernel does stream-bound work that cannot be
+            # captured, so every graph mode keeps the large-head group on PA.
             return False
         available = fa4_available()
         if config.backend == "fa4" and not available:
@@ -279,17 +289,18 @@ class AscendLargeHeadAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
     def _attach_large_head_metadata(self, metadata: AscendLargeHeadMetadata, *, for_capture: bool) -> None:
         if not self._is_large_head():
             return
-        if in_full_cudagraph_mode(self.vllm_config):
-            # FULL cudagraph captures this group through full_graph_pa: the
-            # decode-only PA op needs one query per row, so re-lay multi-query
-            # steps into the separate PA view.
+        if in_full_cudagraph_mode(self.vllm_config) or for_capture:
+            # Captured graphs (FULL and FULL_DECODE_ONLY alike) go through
+            # full_graph_pa: FA4's runtime tiling kernel is not capturable, and
+            # the decode-only PA op needs one query per row, so re-lay
+            # multi-query steps into the separate PA view.
             metadata.large_head_strategy = LARGE_HEAD_STRATEGY_PA
             metadata.b1_pa_graph = True
             if not expand_pa_per_token_rows(metadata):
                 raise RuntimeError(
-                    "FULL cudagraph mode captures the large-head group through full_graph_pa, "
-                    "which needs one query per PA row, but the metadata layout could not be "
-                    f"expanded (actual_seq_lengths_q={metadata.actual_seq_lengths_q}, "
+                    "Captured large-head PA graphs need one query per PA row, but the "
+                    "metadata layout could not be expanded "
+                    f"(actual_seq_lengths_q={metadata.actual_seq_lengths_q}, "
                     f"seq_lens_list={metadata.seq_lens_list})."
                 )
             return
@@ -316,10 +327,15 @@ class AscendLargeHeadAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
             return
 
         if self._use_fa4():
-            device = metadata.seq_lens.device
+            # The capture path can carry host-side seq_lens; FA4 needs int32
+            # tensors on the same device as the paged cache.
+            device = metadata.block_tables.device
             metadata.large_head_strategy = LARGE_HEAD_STRATEGY_FA4
             metadata.fa4_block_table = metadata.block_tables
-            metadata.fa4_seqused_k = metadata.seq_lens_gpu if metadata.seq_lens_gpu is not None else metadata.seq_lens
+            if metadata.seq_lens_gpu is not None:
+                metadata.fa4_seqused_k = metadata.seq_lens_gpu.to(torch.int32)
+            else:
+                metadata.fa4_seqused_k = metadata.seq_lens.to(device=device, dtype=torch.int32)
             # query_start_loc_gpu can be shorter than the padded block-table
             # rows; the cumulative query list always matches the rows.
             metadata.fa4_cu_seqlens_q = _cumulative_q_lens(metadata.actual_seq_lengths_q, device)
@@ -328,7 +344,11 @@ class AscendLargeHeadAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
                 # Must run outside the capture stream; build_for_cudagraph_capture
                 # is called before torch.npu.graph() opens.
                 metadata.fa4_scheduler_metadata = get_fa4_scheduler_metadata(
-                    block_table=metadata.fa4_block_table,
+                    num_heads=self.model_config.get_num_attention_heads(
+                        self.vllm_config.parallel_config
+                    ),
+                    num_kv_heads=self.model_config.get_num_kv_heads(self.vllm_config.parallel_config),
+                    head_size=self.kv_cache_spec.head_size,
                     seqused_k=metadata.fa4_seqused_k,
                     cu_seqlens_q=metadata.fa4_cu_seqlens_q,
                     max_seqlen_q=metadata.fa4_max_qlen,
@@ -410,7 +430,11 @@ class AscendLargeHeadAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
         )
         if metadata.large_head_strategy == LARGE_HEAD_STRATEGY_FA4:
             metadata.fa4_scheduler_metadata = get_fa4_scheduler_metadata(
-                block_table=metadata.fa4_block_table,
+                num_heads=self.model_config.get_num_attention_heads(
+                    self.vllm_config.parallel_config
+                ),
+                num_kv_heads=self.model_config.get_num_kv_heads(self.vllm_config.parallel_config),
+                head_size=self.kv_cache_spec.head_size,
                 seqused_k=metadata.fa4_seqused_k,
                 cu_seqlens_q=metadata.fa4_cu_seqlens_q,
                 max_seqlen_q=metadata.fa4_max_qlen,
@@ -623,7 +647,7 @@ class AscendLargeHeadAttentionBackendImpl(AscendAttentionBackendImpl):
                 "max_seqlen_q": attn_metadata.fa4_max_qlen,
                 # Static upper bound: the captured graph must stay valid as
                 # context lengths grow, and a device-side max would sync.
-                "max_seqlen_k": self.vllm_config.scheduler_config.max_model_len,
+                "max_seqlen_k": self.vllm_config.model_config.max_model_len,
                 "out": output,
                 "softmax_scale": self.scale,
                 "causal": True,

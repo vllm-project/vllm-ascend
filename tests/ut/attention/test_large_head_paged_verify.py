@@ -168,7 +168,14 @@ def _metadata(**overrides):
 def _builder(scope, *, head_size=512, num_speculative_tokens=1, use_fa4=False):
     builder = SimpleNamespace(
         kv_cache_spec=SimpleNamespace(head_size=head_size),
-        vllm_config=SimpleNamespace(speculative_config=SimpleNamespace(num_speculative_tokens=num_speculative_tokens)),
+        model_config=SimpleNamespace(
+            get_num_attention_heads=lambda parallel_config: 8,
+            get_num_kv_heads=lambda parallel_config: 2,
+        ),
+        vllm_config=SimpleNamespace(
+            speculative_config=SimpleNamespace(num_speculative_tokens=num_speculative_tokens),
+            parallel_config=object(),
+        ),
         speculative_config=None,
     )
     builder._is_large_head = types.MethodType(scope["_is_large_head"], builder)
@@ -494,19 +501,32 @@ def test_attach_fa4_populates_the_graph_tensors(scope):
     scope["get_fa4_scheduler_metadata"].assert_not_called()
 
 
-def test_attach_fa4_builds_scheduler_metadata_before_capture(scope):
+def test_attach_capture_routes_to_pa_without_fa4_metadata(scope):
     seq_lens_gpu = torch.tensor([7, 8], dtype=torch.int32)
     builder = _builder(scope, use_fa4=True)
     metadata = _metadata(actual_seq_lengths_q=[1, 2], seq_lens_gpu=seq_lens_gpu, seq_lens_list=[7, 8])
 
     scope["_attach_large_head_metadata"](builder, metadata, for_capture=True)
 
-    assert metadata.fa4_seqused_k is seq_lens_gpu
-    assert metadata.fa4_scheduler_metadata == "scheduler-metadata"
-    scope["get_fa4_scheduler_metadata"].assert_called_once()
-    kwargs = scope["get_fa4_scheduler_metadata"].call_args.kwargs
-    assert kwargs["max_seqlen_q"] == 1
-    assert kwargs["max_seqlen_k"] == 8
+    assert metadata.large_head_strategy == "pa"
+    assert metadata.b1_pa_graph is True
+    scope["get_fa4_scheduler_metadata"].assert_not_called()
+
+
+def test_attach_fa4_materializes_host_seq_lens_on_cache_device(scope):
+    builder = _builder(scope, use_fa4=True)
+    metadata = _metadata(
+        actual_seq_lengths_q=[1, 2],
+        seq_lens_gpu=None,
+        seq_lens=torch.tensor([3, 4], dtype=torch.int64),
+    )
+
+    scope["_attach_large_head_metadata"](builder, metadata, for_capture=False)
+
+    assert metadata.fa4_seqused_k.dtype == torch.int32
+    assert metadata.fa4_seqused_k.device == metadata.block_tables.device
+    assert metadata.fa4_seqused_k.tolist() == [3, 4]
+    assert metadata.fa4_cu_seqlens_q.device == metadata.block_tables.device
 
 
 def test_attach_pa_rollback_expands_the_view(scope):
@@ -752,7 +772,7 @@ def _fa4_impl(scope):
     impl.num_heads = 8
     impl.head_size = 512
     impl.scale = 0.125
-    impl.vllm_config = SimpleNamespace(scheduler_config=SimpleNamespace(max_model_len=4096))
+    impl.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=4096))
     impl._fa4_kv_caches = Mock(return_value=("k", "v"))
     impl._fa4_scheduler_metadata = Mock(return_value="scheduler")
     impl.full_graph_pa = Mock(return_value="pa-output")
