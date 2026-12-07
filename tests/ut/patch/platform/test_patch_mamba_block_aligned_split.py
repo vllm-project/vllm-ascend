@@ -19,6 +19,7 @@ import pytest
 import vllm.v1.core.sched.scheduler as scheduler_module
 
 import vllm_ascend.patch.platform.patch_mamba_block_aligned_split as mod
+from vllm_ascend.core.kv_cache.mamba_prefill_checkpoint_manager import MambaPrefillCheckpointPlan
 from vllm_ascend.patch.platform.patch_mamba_block_aligned_split import (
     _mamba_block_aligned_split,
     _original_mamba_block_aligned_split,
@@ -103,7 +104,7 @@ def test_partial_hit_caches_only_materialized_block_end(end, expected_end):
     )
     pool = BlockPool(16, enable_caching=True, hash_block_size=128)
     group = MambaManager(spec, pool, enable_caching=True, kv_cache_group_id=0, scheduler_block_size=1152)
-    plans = {}
+    plans: dict[str, MambaPrefillCheckpointPlan] = {}
     scheduler.kv_cache_manager = SimpleNamespace(
         coordinator=SimpleNamespace(single_type_managers=[group]),
         block_pool=pool,
