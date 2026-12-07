@@ -109,7 +109,7 @@ def _add_rms_norm_dynamic_mx_quant(
 
 
 @lru_cache(maxsize=1)
-def _fused_norm_quant_producers():
+def _fused_add_norm_quant_producers():
     profile = get_current_hardware_profile()
     compilation_config = get_ascend_config().ascend_compilation_config
 
@@ -128,7 +128,7 @@ def _fused_norm_quant_producers():
     return MappingProxyType(producers)
 
 
-def fused_norm_quant(
+def fused_add_norm_quant(
     key: QuantKey,
     norm: torch.nn.Module,
     hidden_states: torch.Tensor,
@@ -136,7 +136,7 @@ def fused_norm_quant(
     linear: LinearBase,
     weight: torch.Tensor,
 ) -> tuple[QuantizedActivation | torch.Tensor, torch.Tensor]:
-    producer = _fused_norm_quant_producers().get(key)
+    producer = _fused_add_norm_quant_producers().get(key)
     if producer is not None:
         return producer(norm, hidden_states, residual, linear, weight)
     return norm(hidden_states, residual)
