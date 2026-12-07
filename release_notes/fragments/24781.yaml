@@ -1,0 +1,9 @@
+pr: 24781
+entries:
+  - category: bugfix
+    text: >-
+      Hardened the `detector.spec_acceptance` thresholds: contradictory
+      values (low >= high, either axis) are now rejected as a whole at
+      config load / reload instead of half-applying and leaving the
+      detector enabled with stale thresholds. Documented the hard
+      constraints in the runtime-config guide.

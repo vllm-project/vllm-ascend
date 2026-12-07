@@ -98,6 +98,11 @@ Each nested detector section supports:
 | `high_threshold` | float | `0.96` | High acceptance rate threshold |
 | `len_high_threshold` | float | `2.8` | Length ratio at high rate |
 
+Hard constraints: `low_threshold < high_threshold` and
+`len_low_threshold < len_high_threshold`. A config update that violates
+either is **rejected as a whole** at load / reload (previous values are
+kept, an error is logged, and the update is not half-applied).
+
 Per-req INFO short-log throttle is a fixed internal interval (2s), not a JSON field.
 
 ### token_repeat
