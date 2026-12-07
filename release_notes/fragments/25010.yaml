@@ -1,0 +1,10 @@
+pr: 25010
+entries:
+  - category: feature
+    text: >-
+      Kimi K3.1 INT8 deployments on Ascend A3 can use fine-grained tensor
+      parallelism with HiSparse and MemFabric Pull for single-sequence
+      disaggregated decode. Set max_num_seqs to 1, enable full prompt
+      reservation, and list HiSparseConnector before MooncakeConnectorV2.
+      This configuration supports keeping the BF16 DSpark draft enabled.
+    hardware: [A3]
