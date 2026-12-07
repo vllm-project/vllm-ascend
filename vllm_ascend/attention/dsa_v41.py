@@ -1676,6 +1676,7 @@ class AscendDSAV41Impl:
                 _PCP_STAGE_STEP["swa_sync_host_s"] += time.perf_counter() - sync_host_started
             if staged is not None:
                 swa_cache, ori_block_table = staged
+                assert plan is not None
                 seq_lens = plan.replay_seq_lens
                 op_metadata = rebuilt
         timing = _timing_enter("kernel", self.pcp_config.enable_timing)
