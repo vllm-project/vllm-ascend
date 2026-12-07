@@ -27,8 +27,8 @@ from typing import TYPE_CHECKING
 
 import torch
 import torch_npu
-from vllm.v1.attention.backend import AttentionType  # type: ignore[import-not-found]
 from vllm.logger import logger
+from vllm.v1.attention.backend import AttentionType  # type: ignore[import-not-found]
 
 from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackendImpl,
@@ -369,9 +369,7 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         # (probe-verified bit-exact on in-range values; out-of-range tokens
         # saturate to the int8 domain edge instead of the +/-127 clamp).
         v_scale = self._layer_v_scale(attn_metadata)
-        v_int8 = torch_npu.npu_quantize(
-            value[:num_actual_tokens], v_scale, None, torch.int8, axis=1, div_mode=True
-        )
+        v_int8 = torch_npu.npu_quantize(value[:num_actual_tokens], v_scale, None, torch.int8, axis=1, div_mode=True)
 
         slot_mapping = attn_metadata.slot_mapping[:num_actual_tokens]
         pages, pos = self._step_slot_index(attn_metadata, slot_mapping, k_nz.shape[3])
