@@ -628,9 +628,20 @@ class NPUModelRunner(GPUModelRunner):
         if any(is_circular_kv_cache_spec(spec) for spec in _get_layer_kv_cache_specs(self.kv_cache_config).values()):
             from vllm_ascend.models.deepseek_v41.compressor import DeepseekV41Compressor
 
+            # One stream owned by this worker/model lifetime, shared by the
+            # sequential C2 layers. Every invocation captures a matching join.
+            pool_stream = None
+            if (
+                self.ascend_config.context_parallel_overlap_config.compressor_pooling
+                and self.vllm_config.parallel_config.prefill_context_parallel_size > 1
+            ):
+                pool_stream = torch.npu.Stream(device=self.device)
             for module in self.model.modules():
                 if isinstance(module, DeepseekV41Compressor) and module.ratio == 2:
-                    module.prepare_ring_compressor(self.max_num_tokens, self.device)
+                    if pool_stream is None:
+                        module.prepare_ring_compressor(self.max_num_tokens, self.device)
+                    else:
+                        module.prepare_ring_compressor(self.max_num_tokens, self.device, pool_stream=pool_stream)
         prepare_v41_source_rope(self)
         # Recreate along with KV initialization: profiling capture owns a
         # throwaway model state and must not leak event/buffer bindings.

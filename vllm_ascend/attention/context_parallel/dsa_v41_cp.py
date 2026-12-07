@@ -12,6 +12,7 @@ from vllm.distributed import get_pcp_group
 from vllm.forward_context import get_forward_context
 from vllm.v1.worker.gpu.pcp_manager import PCPManager
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention import dsa_v41 as v41
 from vllm_ascend.attention.context_parallel.dsa_cp import (
     AscendDSAPCPMetadataBuilder,
@@ -650,6 +651,12 @@ class AscendDSAV41PCPImpl(_ReplicatedCacheImpl):
 
     supports_pcp: ClassVar[bool] = True
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._experimental_c2_overlap = (
+            get_ascend_config().context_parallel_overlap_config.compressor_pooling
+        )
+
     def _prepare_inputs_and_caches(self, attn, hidden_states, metadata, metadata_by_prefix):
         if not isinstance(metadata.swa, AscendDSAV41PCPMetadata):
             return super()._prepare_inputs_and_caches(attn, hidden_states, metadata, metadata_by_prefix)
@@ -683,21 +690,31 @@ class AscendDSAV41PCPImpl(_ReplicatedCacheImpl):
             )
             valid_send_rows = c2_metadata.send_valid_mask & (c2_metadata.send_token_indices < hidden_states.shape[0])
             send_kv_scores.masked_fill_(~valid_send_rows[:, None], 0)
-        gathered_kv_scores = get_pcp_group().all_gather(send_kv_scores, dim=0)
         ring_state = compressor.state_cache.kv_cache.squeeze(-2)
-        if hidden_states.shape[0]:
-            local_state_metadata = local_metadata.compressor.state
-            if local_state_metadata.c2_metadata_group_id is not None:
-                wait_for_device_metadata(DeviceMetadataStage.COMPRESSOR, local_state_metadata.c2_metadata_group_id)
-            latent = compressor.pool_projected(
-                kv,
-                scores,
-                local_state_metadata,
-                prev_rows=gathered_kv_scores,
-                prev_row_indices=c2_metadata.prev_token_row_indices,
+        if getattr(self, "_experimental_c2_overlap", False):
+            from vllm_ascend.ops.pcp_c2_overlap import gather_and_pool_pcp_c2
+
+            state = local_metadata.compressor.state if hidden_states.shape[0] else None
+            if state is not None and state.c2_metadata_group_id is not None:
+                wait_for_device_metadata(DeviceMetadataStage.COMPRESSOR, state.c2_metadata_group_id)
+            latent, gathered_kv_scores = gather_and_pool_pcp_c2(
+                compressor, kv, scores, state, send_kv_scores,
+                c2_metadata.prev_token_row_indices,
+                lambda rows: get_pcp_group().all_gather(rows, dim=0),
             )
         else:
-            latent = hidden_states.new_empty((0, compressor.width), dtype=torch.bfloat16)
+            gathered_kv_scores = get_pcp_group().all_gather(send_kv_scores, dim=0)
+            if hidden_states.shape[0]:
+                state = local_metadata.compressor.state
+                if state.c2_metadata_group_id is not None:
+                    wait_for_device_metadata(DeviceMetadataStage.COMPRESSOR, state.c2_metadata_group_id)
+                latent = compressor.pool_projected(
+                    kv, scores, state,
+                    prev_rows=gathered_kv_scores,
+                    prev_row_indices=c2_metadata.prev_token_row_indices,
+                )
+            else:
+                latent = hidden_states.new_empty((0, compressor.width), dtype=torch.bfloat16)
         global_state_metadata = global_metadata.compressor.state
         if global_state_metadata.c2_metadata_group_id is not None:
             wait_for_device_metadata(DeviceMetadataStage.COMPRESSOR, global_state_metadata.c2_metadata_group_id)
