@@ -1188,7 +1188,7 @@ def _unregister_slabs(runtime: PcpOwnerSlabRuntime) -> None:
 
 def owner_slab_for_tensor(tensor: torch.Tensor | None) -> PcpOwnerSlabRuntime | None:
     """Return the owner runtime backing ``tensor``, or ``None`` for local tensors."""
-    if tensor is None or tensor.device.type != "npu":
+    if not isinstance(tensor, torch.Tensor) or tensor.device.type != "npu":
         return None
     pointer = int(tensor.data_ptr())
     for base, size, runtime in _slab_registry:
