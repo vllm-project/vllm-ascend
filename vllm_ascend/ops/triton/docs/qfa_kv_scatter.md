@@ -76,7 +76,7 @@ pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qfa_kv_s
 
 The suite covers:
 
-- Byte-exact parity against a strided index_put_ reference over the complete raw allocation (sentinel-filled, including the leading strip, per-page padding, and unrelated sections), parametrized over heads 1/2/4, page padding 0/256 bytes, storage offset 0/4096 bytes, contiguous/noncontiguous sources, and token counts 1/64/65/257.
+- Byte-exact parity against a strided index_put_ reference over the complete raw allocation (sentinel-filled, including the leading strip, per-page padding, and unrelated sections). The baseline matrix covers every head-count (1/2/4) x token-boundary (1/64/65/257) combination on the contiguous layout; page padding, storage offset, and noncontiguous sources appear as single-factor and combined representative cases plus a full-factor stress case, instead of the full Cartesian product (review feedback).
 - NPU graph capture and replay in each combination, changing the source values and slot indices in the captured buffers before replay.
 - Compilation reuse across varying token counts (a JIT hook verifies that changing only the token count does not recompile either kernel).
 - Empty source/index batches preserving the complete cache allocation.
