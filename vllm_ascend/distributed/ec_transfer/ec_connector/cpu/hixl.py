@@ -89,7 +89,6 @@ class HixlDataTransport(DataTransport):
         self._transfers = []
         self._closed = False
         self._retained = False
-        self._exported = False
         self._registered = None
         self._initialized = False
         self._ctx = zmq.Context()
@@ -137,7 +136,6 @@ class HixlDataTransport(DataTransport):
             raise RuntimeError(f"HIXL {operation} failed: {status}")
 
     def get_agent_metadata(self):
-        self._exported = True
         return msgspec.msgpack.encode(self._metadata)
 
     def get_mem_descriptor(self):
@@ -324,15 +322,9 @@ class HixlDataTransport(DataTransport):
             self._retain()
             logger.error("HIXL shutdown retains engine and registered mmap: DMA may still be active")
             return
-        # The producer protocol does not expose inbound HIXL request handles.
-        # Once metadata has escaped, even an empty local request list cannot
-        # prove that remote READs have stopped. Retain source registration on
-        # shutdown rather than relying on a pin lease as DMA cancellation.
-        if self._exported and self._registered is not None:
-            self._retain()
-            self._close_notifications()
-            logger.warning("HIXL exported source mmap retained until process exit")
-            return
+        # As required by HIXL, source owners must drain/disconnect remote
+        # consumers before shutdown. Local handles cannot prove inbound READs
+        # have stopped; exporting metadata alone is not a reason to leak memory.
         try:
             self._activate()
             for name in list(self._peers):
@@ -348,6 +340,9 @@ class HixlDataTransport(DataTransport):
             logger.exception("HIXL teardown incomplete; keeping mmap and engine alive")
             return
         self._close_notifications()
+        if self._retained:
+            _RETAINED.remove(self)
+            self._retained = False
 
     def _close_notifications(self):
         for peer in [*self._peers.values(), *self._retired]:
@@ -359,7 +354,6 @@ class HixlDataTransport(DataTransport):
             self._ctx.term()
 
     def region_in_use(self):
-        # Once shutdown was uncertain, keep the owner from unmapping even if
-        # a later native status happens to settle. Cleanup needs an explicit
-        # subsequent deregister, and process-lifetime retention is conservative.
+        # Only a successful subsequent deregister can release retained memory;
+        # observing a terminal request by itself is not sufficient.
         return self._retained

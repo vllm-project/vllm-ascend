@@ -68,6 +68,7 @@ class Engine:
         self.finalized = False
         self.query_count = 0
         self.error = None
+        self.deregister_error = False
 
     def initialize(self, endpoint, options):
         self.endpoint = endpoint
@@ -79,6 +80,8 @@ class Engine:
         return 0, desc.addr
 
     def deregister_mem(self, handle):
+        if self.deregister_error:
+            return API.FAILED
         assert not any(state == Status.WAITING for _, state in self.pending.values())
         self.registrations.remove(handle)
         return 0
@@ -241,6 +244,8 @@ def test_release_and_shutdown_preserve_active_mapping(pair):
     c.deregister()
     assert not runtime.engine.registrations
     assert runtime.engine.finalized
+    assert not c.region_in_use()
+    assert c not in backend._RETAINED
 
 
 def test_peer_restart_generation_and_inflight(pair):
@@ -261,12 +266,27 @@ def test_peer_restart_generation_and_inflight(pair):
         c.post_read([0], peer, [0], b"stale")
 
 
-def test_exported_source_shutdown_retains_registration(pair):
-    p, _, _, src, _, _ = pair
+@pytest.mark.parametrize("deregister_error", [False, True])
+def test_source_shutdown_cleans_after_consumers_disconnect(pair, deregister_error):
+    p, c, runtime, _, _, peer = pair
+    handle = c.post_read([0], peer, [0], b"session:source")
+    runtime.engine.complete(handle.native)
+    assert c.check_xfer_state(handle) == "DONE"
+    c.release_xfer_handle(handle)
+    assert notifications(p, c) == [b"session:source"]
+    c.remove_remote_peer(peer)
+    assert not runtime.engine.connected
+    source_engine = p._runtime.engine
+    source_engine.deregister_error = deregister_error
     p.deregister()
-    assert p.region_in_use()
-    assert src.data_ptr() in p._runtime.engine.registrations
-    assert not p._runtime.engine.finalized
+    assert p.region_in_use() == deregister_error
+    assert bool(source_engine.registrations) == deregister_error
+    assert source_engine.finalized != deregister_error
+    source_engine.deregister_error = False
+    p.deregister()
+    assert not p.region_in_use()
+    assert not source_engine.registrations
+    assert source_engine.finalized
 
 
 def test_runtime_sets_device_before_engine_and_restores_context(monkeypatch):
