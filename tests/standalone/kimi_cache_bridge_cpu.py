@@ -114,6 +114,34 @@ def main(args) -> int:
     sys.modules[name] = model
     sys.modules["vllm_ascend.models"].qwen3_dspark = model
 
+    # Exercise the released factory body while mocking coordinator construction.
+    # Allocator admission itself remains covered by the Core-integrated UTs.
+    name = "vllm_ascend.patch.platform.patch_kv_cache_coordinator"
+    coordinator = types.ModuleType(name)
+    coordinator.__dict__.update(
+        AscendHybridKVCacheCoordinator=MagicMock(),
+        _orig_get_kv_cache_coordinator=MagicMock(),
+        KVCacheGroupRole=types.SimpleNamespace(HISPARSE_SOURCE="hisparse_source"),
+        UniformTypeKVCacheSpecs=type("UniformTypeKVCacheSpecs", (), {}),
+    )
+    selected(
+        ROOT / "vllm_ascend/core/kv_cache_interface.py",
+        ["is_prefix_cacheable"],
+        coordinator.__dict__,
+    )
+    selected(
+        ROOT / "vllm_ascend/patch/platform/patch_kv_cache_coordinator.py",
+        [
+            "_select_kv_token_budget",
+            "_is_deepseek_v4_kv_cache_spec",
+            "_is_deepseek_v4_kv_cache_config",
+            "get_kv_cache_coordinator",
+        ],
+        coordinator.__dict__,
+    )
+    sys.modules[name] = coordinator
+    sys.modules["vllm_ascend.patch.platform"].patch_kv_cache_coordinator = coordinator
+
     # Exercise the actual upstream dataclass definitions, without importing the engine.
     from dataclasses import dataclass, field
     from functools import cached_property
@@ -154,6 +182,7 @@ def main(args) -> int:
             "tests/ut/core/test_independent_cache_planning.py",
             "tests/ut/core/test_hybrid_cache_recovery.py",
             "tests/ut/core/test_independent_cache_metadata.py",
+            "tests/ut/core/test_independent_cache_factory.py",
             "tests/ut/spec_decode/test_dspark_context_weight_format.py",
         ]
     return pytest.main(["--noconftest", "-q", "--tb=short", "-o", "addopts=", *paths])

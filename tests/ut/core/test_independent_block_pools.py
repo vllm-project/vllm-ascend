@@ -28,7 +28,10 @@ from vllm_ascend.models.kimi_k3.paired_sfa_cache import (
     paired_sfa_fixed_pool_bytes,
     paired_sfa_pool_bytes,
 )
-from vllm_ascend.patch.platform.patch_kv_cache_coordinator import AscendHybridKVCacheCoordinator
+from vllm_ascend.patch.platform.patch_kv_cache_coordinator import (
+    AscendHybridKVCacheCoordinator,
+    get_kv_cache_coordinator,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -61,7 +64,7 @@ def test_offset_ids_preserve_capacity_lookup_and_mixed_pool_free():
     assert pools.reset_prefix_cache()
 
 
-def _coordinator(main_blocks=64, draft_blocks=3):
+def _coordinator(main_blocks=64, draft_blocks=3, *, enable_caching=True, use_factory=False, dcp_world_size=1):
     full = FullAttentionSpec(block_size=128, num_kv_heads=1, head_size=64, dtype=torch.bfloat16)
     window = SlidingWindowSpec(
         block_size=128,
@@ -77,18 +80,46 @@ def _coordinator(main_blocks=64, draft_blocks=3):
         kv_cache_groups=[KVCacheGroupSpec(["full"], full), KVCacheGroupSpec(["draft"], window)],
         independent_pool_ranges={1: (main_blocks, main_blocks + draft_blocks)},
     )
-    return AscendHybridKVCacheCoordinator(
+    coordinator_factory = get_kv_cache_coordinator if use_factory else AscendHybridKVCacheCoordinator
+    return coordinator_factory(
         config,
         max_model_len=2048,
         max_in_flight_tokens=128,
         use_eagle=False,
-        enable_caching=True,
+        enable_caching=enable_caching,
         enable_kv_cache_events=False,
-        dcp_world_size=1,
+        dcp_world_size=dcp_world_size,
         pcp_world_size=1,
         hash_block_size=128,
         scheduler_block_size=128,
     )
+
+
+@pytest.mark.parametrize("enable_caching", [False, True])
+@pytest.mark.parametrize("dcp_world_size", [1, 8])
+def test_factory_keeps_window_admission_separate_from_target_pool(enable_caching, dcp_world_size):
+    coordinator = _coordinator(
+        draft_blocks=20, enable_caching=enable_caching, use_factory=True, dcp_world_size=dcp_world_size
+    )
+    args = dict(
+        request_id="new",
+        num_tokens=128,
+        new_computed_blocks=([], []),
+        num_encoder_tokens=0,
+        total_computed_tokens=0,
+        num_local_computed_tokens=0,
+        num_tokens_main_model=128,
+    )
+    # Only the target page is charged to the primary allocator. The window
+    # still limits admission independently when prefix lookup is disabled.
+    assert coordinator.get_num_blocks_to_allocate(**args) == 1
+    target_pool = coordinator.single_type_managers[0].block_pool
+    window_pool = coordinator.single_type_managers[1].block_pool
+    held = window_pool.get_new_blocks(20)
+    assert target_pool.get_num_free_blocks() == 63
+    assert coordinator.get_num_blocks_to_allocate(**args) > coordinator.block_pool.get_num_free_blocks()
+    window_pool.free_blocks(held)
+    assert coordinator.get_num_blocks_to_allocate(**args) == 1
 
 
 def test_offset_pool_hash_lookup_and_eviction_after_cached_block_reuse():
