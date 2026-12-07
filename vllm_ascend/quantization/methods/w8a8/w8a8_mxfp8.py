@@ -949,6 +949,11 @@ class AscendW8A8MXFP8DSDynamicLinearMethod(AscendW8A8MXFP8DynamicLinearMethod):
             layer.weight_scale.data = layer.weight_scale.data.repeat_interleave(self.block_size, dim=0)
 
         n_dim, k_dim = layer.weight_scale.data.shape
+        if modelslim_wo_a and not hasattr(layer, "_mxfp8_original_shapes"):
+            layer._mxfp8_original_shapes = {
+                "weight": tuple(layer.weight.shape),
+                "weight_scale": tuple(layer.weight_scale.shape),
+            }
         if modelslim_wo_a and k_dim % 2:
             layer.weight_scale.data = F.pad(layer.weight_scale.data, (0, 1))
             k_dim += 1
@@ -985,3 +990,17 @@ class AscendW8A8MXFP8DSDynamicLinearMethod(AscendW8A8MXFP8DynamicLinearMethod):
             # dimension, which requires contiguous HCCL inputs.
             layer.weight.data = layer.weight.data.contiguous()
             layer.weight_scale.data = layer.weight_scale.data.contiguous()
+
+    def restore_weights_for_rl_loading(self, layer):
+        if self.quant_method != ASCEND_QUANTIZATION_METHOD or not layer.prefix.endswith("wo_a"):
+            return super().restore_weights_for_rl_loading(layer)
+        if not getattr(layer, "_already_called_process_weights_after_loading", False):
+            return
+
+        shapes = layer._mxfp8_original_shapes
+        layer.weight.data = layer.weight.data.transpose(1, 2).reshape(shapes["weight"]).contiguous()
+        rows, groups = shapes["weight_scale"]
+        # Undo grouping before removing each row's optional E8M0 padding byte.
+        scale = layer.weight_scale.data.transpose(1, 2).reshape(rows, -1)
+        layer.weight_scale.data = scale[:, :groups].contiguous()
+        layer._already_called_process_weights_after_loading = False

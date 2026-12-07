@@ -419,6 +419,36 @@ class TestAscendW8A8MXFP8DSLinearMethod(TestBase):
                 torch.testing.assert_close(layer.weight.float(), expected_weight.float())
                 torch.testing.assert_close(layer.weight_scale, expected_scale)
 
+    def test_wo_a_manual_reload_round_trip(self):
+        self.scheme.o_lora_rank = 4
+        for groups in (2, 3):
+            with self.subTest(groups=groups):
+                hidden = groups * self.scheme.group_size
+                weight = torch.arange(8 * hidden).reshape(8, hidden).remainder(32).to(torch.float8_e4m3fn)
+                scale = torch.arange(8 * groups, dtype=torch.uint8).reshape(8, groups)
+                layer = nn.Module()
+                layer.prefix = "model.layers.0.self_attn.wo_a"
+                layer.weight = nn.Parameter(weight.clone(), requires_grad=False)
+                layer.weight_scale = nn.Parameter(scale.clone(), requires_grad=False)
+                self.scheme.process_weights_after_loading(layer)
+                pointers = (layer.weight.data_ptr(), layer.weight_scale.data_ptr())
+
+                self.scheme.restore_weights_for_rl_loading(layer)
+                self.assertFalse(layer._already_called_process_weights_after_loading)
+                torch.testing.assert_close(layer.weight.float(), weight.float())
+                torch.testing.assert_close(layer.weight_scale, scale)
+
+                new_weight = (-weight.float()).to(weight.dtype)
+                new_scale = scale + 1
+                layer.weight.data.copy_(new_weight)
+                layer.weight_scale.data.copy_(new_scale)
+                self.scheme.process_weights_after_loading(layer)
+                padded_scale = torch.nn.functional.pad(new_scale, (0, groups % 2))
+                expected_weight = new_weight.float().reshape(2, 4, hidden).transpose(1, 2)
+                torch.testing.assert_close(layer.weight.float(), expected_weight)
+                torch.testing.assert_close(layer.weight_scale, padded_scale.reshape(2, 4, -1, 2).transpose(1, 2))
+                self.assertEqual((layer.weight.data_ptr(), layer.weight_scale.data_ptr()), pointers)
+
     def test_output_sharded_full_weight_prefill_gather(self):
         # Two PCP ranks. 3D wo_a groups live on dim 0 after post-processing, so
         # a dim-1 gather would expand K ([1, 64, 4] -> [1, 128, 4]) instead of
