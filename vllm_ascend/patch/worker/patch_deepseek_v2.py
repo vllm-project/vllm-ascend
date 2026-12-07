@@ -50,6 +50,7 @@ from vllm.v1.attention.backends.mla.index_group import SparseMLAIndexGroupBuilde
 
 from vllm_ascend.attention.context_parallel.common_cp import use_dcp_q_replicate
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.models.common.ops.fused_norm_quant import maybe_fused_add_norm_quant
 from vllm_ascend.ops.layernorm import AscendRMSNorm
 from vllm_ascend.ops.linear import AscendDCPGroupColumnParallelLinear, AscendMergedColumnParallelLinear
 from vllm_ascend.quantization.method_adapters import AscendLinearMethod
@@ -538,8 +539,8 @@ def _decoder_forward_with_norm_quant(self, positions, hidden_states, residual, l
         and hidden_states.is_contiguous()
         and residual.is_contiguous()
     ):
-        hidden_states, residual = self.post_attention_layernorm.forward_fused(
-            hidden_states, residual, self.mlp.gate_up_proj
+        hidden_states, residual = maybe_fused_add_norm_quant(
+            hidden_states, residual, self.post_attention_layernorm, self.mlp.gate_up_proj
         )
     else:
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)

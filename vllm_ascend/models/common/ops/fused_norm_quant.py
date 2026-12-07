@@ -17,6 +17,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.ops.layernorm import AscendGemmaRMSNorm
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 
 
@@ -34,7 +35,7 @@ def _add_rms_norm_quant(
         linear.aclnn_input_scale,
         linear.aclnn_input_offset,
         epsilon=norm.variance_epsilon,
-        beta=getattr(norm, "bias", None),
+        beta=getattr(norm, "bias", None) if getattr(norm, "bias_loaded", False) else None,
     )
     quantized_output = output[0]
     out1 = output[2]
@@ -60,7 +61,7 @@ def _add_rms_norm_dynamic_quant(
         weight,
         epsilon=norm.variance_epsilon,
         output_mask=[True, False],
-        beta=getattr(norm, "bias", None),
+        beta=getattr(norm, "bias", None) if getattr(norm, "bias_loaded", False) else None,
     )
     return QuantizedActivation(
         data=output[0],
@@ -128,16 +129,22 @@ def _fused_add_norm_quant_producers():
     return MappingProxyType(producers)
 
 
-def fused_add_norm_quant(
-    key: QuantKey,
-    norm: torch.nn.Module,
+def maybe_fused_add_norm_quant(
     hidden_states: torch.Tensor,
     residual: torch.Tensor,
+    norm: torch.nn.Module,
     linear: LinearBase,
-    weight: torch.Tensor,
 ) -> tuple[QuantizedActivation | torch.Tensor, torch.Tensor]:
+    key = get_ascend_input_quant_key(linear)
     producer = _fused_add_norm_quant_producers().get(key)
-    if producer is not None:
+    if (
+        hidden_states.dtype in (torch.bfloat16, torch.float16)
+        and hidden_states.ndim == 2
+        and getattr(linear, "custom_op", None) is None
+        and key is not None
+        and producer is not None
+    ):
+        weight = 1.0 + norm.weight if isinstance(norm, AscendGemmaRMSNorm) else norm.weight
         return producer(norm, hidden_states, residual, linear, weight)
     return norm(hidden_states, residual)
 

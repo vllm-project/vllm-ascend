@@ -81,7 +81,7 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
-from vllm_ascend.model_executor.fusion.fused_norm_quant import (
+from vllm_ascend.models.common.ops.fused_norm_quant import (
     fused_norm_quant,
     get_ascend_input_quant_key,
 )
