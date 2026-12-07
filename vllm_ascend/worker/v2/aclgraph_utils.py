@@ -124,9 +124,7 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         self.update_stream = self.model_runner.update_stream
         expert_offload.prepare_graph_capture(self, super().needs_capture)
         self.capture_sizes = collect_sorted_captured_token_sizes(self._capture_descs)
-        self.sleep_reuse_capture_ready = False
-        self.sleep_graph_capture_count = 0
-        self.sleep_graph_replay_count = 0
+        self.sleep_graph_pool_id: tuple[int, int] | None = None
         if super().needs_capture():
             set_graph_params(self.capture_sizes)
 
@@ -157,13 +155,10 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
                 ):
                     prepare_engram()
             if use_updatable_graph(attn_backend):
-                result = self._updatable_graph_replay(desc, attn_metadata)
+                return self._updatable_graph_replay(desc, attn_metadata)
             else:
                 # This will be removed once the refactoring is fully complete.
-                result = self._graph_relay(attn_backend, desc, num_tokens, attn_metadata)
-            if graph_offload_requested(self.vllm_config):
-                self.sleep_graph_replay_count += 1
-            return result
+                return self._graph_relay(attn_backend, desc, num_tokens, attn_metadata)
         finally:
             if metadata is not None:
                 metadata.finish_replay()
@@ -236,8 +231,11 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
             and not getattr(self.model_runner, "_sleep_graph_profile_only", False)
             and reuse_unsupported_reason(self.vllm_config, self.model_runner) is None
         )
+        # The pinned vLLM capture-pool predicate selects cuMem only on CUDA.
+        # Supply the NPU pool ID to the existing capture implementation.
         pool_context = CaMemAllocator.get_instance().cudagraph_pool() if reusable else nullcontext(self.pool)
         original_pool = self.pool
+        self.sleep_graph_pool_id = None
         try:
             with pool_context as pool, communicator_switch():
                 self.pool = pool
@@ -254,8 +252,8 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
                     lora_capture_hook=lora_capture_hook,
                     progress_bar_desc=progress_bar_desc,
                 )
-                self.sleep_reuse_capture_ready = reusable and bool(self.graphs)
-                self.sleep_graph_capture_count += len(self.graphs)
+                if reusable and self.graphs:
+                    self.sleep_graph_pool_id = pool
                 return result
         finally:
             self.pool = original_pool

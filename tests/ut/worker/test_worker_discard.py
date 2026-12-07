@@ -117,8 +117,8 @@ def test_kv_wake_after_discard_skips_extra_cleanup(monkeypatch, worker, calls):
     calls.global_te.reregister_buffer.assert_called_once_with()
 
 
-@pytest.mark.parametrize("fail_before_discard", [False, True])
-def test_kv_only_wake_keeps_ready_graphs_after_discard(monkeypatch, worker, calls, fail_before_discard):
+@pytest.mark.parametrize("failure", [None, "unregister", "allocator"])
+def test_kv_only_wake_keeps_ready_graphs_after_discard(monkeypatch, worker, calls, failure):
     monkeypatch.setattr(worker_module, "has_kv_transfer_group", lambda: True)
     monkeypatch.setattr(worker_module, "get_kv_transfer_group", lambda: calls.connector)
     manager = SleepWakeupManager.__new__(SleepWakeupManager)
@@ -130,12 +130,17 @@ def test_kv_only_wake_keeps_ready_graphs_after_discard(monkeypatch, worker, call
     worker._sleep_mode_backend = backend
     set_extra_cleanup(monkeypatch, enabled=True, weight_nz_mode=1)
 
-    if fail_before_discard:
+    if failure == "unregister":
         calls.global_te.unregister_buffer.side_effect = RuntimeError("Mooncake unregister failed")
-        with pytest.raises(RuntimeError, match="Mooncake unregister failed"):
-            worker.discard(("kv_cache",))
-    else:
+    elif failure == "allocator":
+        calls.allocator.discard.side_effect = RuntimeError("CaMem discard failed")
+
+    if failure is None:
         worker.discard(("kv_cache",))
+    else:
+        with pytest.raises(RuntimeError, match="failed"):
+            worker.discard(("kv_cache",))
+        assert backend.state() == "RUNNING"
     calls.reset_mock()
 
     worker.wake_up(["kv_cache"])

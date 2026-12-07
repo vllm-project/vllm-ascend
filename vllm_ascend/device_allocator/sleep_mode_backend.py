@@ -46,8 +46,8 @@ class CaMemBackend(CuMemBackend):
         self._state = "RUNNING"
 
     def discard(self, tags: tuple[str, ...]) -> None:
-        self._state = "SUSPENDED"
         self._allocator().discard(tags)
+        self._state = "SUSPENDED"
 
     @classmethod
     def preserves_communicators(cls) -> bool:

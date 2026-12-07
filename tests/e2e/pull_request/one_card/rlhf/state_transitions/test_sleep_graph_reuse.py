@@ -7,8 +7,10 @@ import json
 import os
 import time
 from collections.abc import Callable
+from functools import wraps
 from pathlib import Path
 from typing import Any
+from weakref import ref
 
 import pytest
 import torch
@@ -32,6 +34,23 @@ class SleepGraphReuseProbe:
     execute_model: Callable[..., Any]
     sleep: Callable[..., None]
 
+    def sleep_graph_reuse_install_probe(self):
+        self._sleep_graph_calls = {"capture_model": 0, "run_fullgraph": 0}
+        self._count_calls(self.model_runner, "capture_model")
+        self._count_calls(self.model_runner.cudagraph_manager, "run_fullgraph")
+
+    def _count_calls(self, owner, method_name):
+        method = getattr(type(owner), method_name)
+        owner_ref = ref(owner)
+        counts = self._sleep_graph_calls
+
+        @wraps(method)
+        def count(*args, **kwargs):
+            counts[method_name] += 1
+            return method(owner_ref(), *args, **kwargs)
+
+        setattr(owner, method_name, count)
+
     def sleep_graph_reuse_snapshot(self):
         manager = self.model_runner.cudagraph_manager
         reuse = self.sleep_wakeup_manager.graph_reuse
@@ -40,11 +59,10 @@ class SleepGraphReuseProbe:
         ]
         return {
             "graphs": [(desc.num_tokens, id(graph)) for desc, graph in manager.graphs.items()],
-            "capture_calls": self.model_runner.sleep_capture_model_calls,
+            "capture_calls": self._sleep_graph_calls["capture_model"],
             "lower_captures": compilation_counter.num_cudagraph_captured,
-            "replays": manager.sleep_graph_replay_count,
+            "replays": self._sleep_graph_calls["run_fullgraph"],
             "state": reuse.state if reuse else None,
-            "reuses": reuse.reuses if reuse else 0,
             "decision": reuse.reason if reuse else None,
             "pool_bytes": sum(data.handle[1] for data in graph_allocations),
             "pool_addresses": sorted(data.handle[2] for data in graph_allocations),
@@ -55,9 +73,9 @@ class SleepGraphReuseProbe:
             "free_bytes": torch.npu.mem_get_info()[0],
         }
 
-    def sleep_graph_reuse_reject_uncertified_capture(self):
-        self.model_runner.cudagraph_manager.sleep_reuse_capture_ready = False
-        with pytest.raises(RuntimeError, match="Cannot certify sleep graph resources"):
+    def sleep_graph_reuse_reject_invalid_pool(self):
+        self.model_runner.cudagraph_manager.sleep_graph_pool_id = None
+        with pytest.raises(RuntimeError, match="Cannot verify the ACL graph pool"):
             self.sleep(level=1)
 
     def sleep_graph_reuse_probe_inference(self):
@@ -165,6 +183,7 @@ def test_mrv2_reuses_graphs_after_sleep(monkeypatch, level):
     sampling = SamplingParams(temperature=0, max_tokens=16, ignore_eos=True)
 
     try:
+        model.collective_rpc("sleep_graph_reuse_install_probe")
         baseline = {size: _generate(model, size, sampling) for size in (1, 2, 4, 8)}
         for cycle in range(10):
             before = model.collective_rpc("sleep_graph_reuse_snapshot")[0]
@@ -189,14 +208,14 @@ def test_mrv2_reuses_graphs_after_sleep(monkeypatch, level):
             assert after["capture_calls"] == before["capture_calls"]
             assert after["lower_captures"] == before["lower_captures"]
             assert after["replays"] > before["replays"]
-            assert after["state"] == "READY" and after["reuses"] == before["reuses"] + 1
+            assert after["state"] == "READY"
             print(
                 "SLEEP_GRAPH_REGRESSION", json.dumps({"level": level, "cycle": cycle, "before": before, "after": after})
             )
         if level == 1:
             _check_request_boundary(model, sampling, baseline)
             before = model.collective_rpc("sleep_graph_reuse_snapshot")[0]
-            model.collective_rpc("sleep_graph_reuse_reject_uncertified_capture")
+            model.collective_rpc("sleep_graph_reuse_reject_invalid_pool")
             rejected = model.collective_rpc("sleep_graph_reuse_snapshot")[0]
             assert rejected["state"] == "ERROR"
             assert rejected["mapped_bytes"] == before["pool_bytes"] > 0
@@ -213,6 +232,7 @@ def test_mrv2_unsupported_capture_sizes_keep_graphs_resident(monkeypatch):
     model = _make_model(monkeypatch, capture_sizes=(1, 2, 4, 8, 16))
     sampling = SamplingParams(temperature=0, max_tokens=16, ignore_eos=True)
     try:
+        model.collective_rpc("sleep_graph_reuse_install_probe")
         baseline = _generate(model, 4, sampling)
         for level in (1, 2):
             before = model.collective_rpc("sleep_graph_reuse_snapshot")[0]

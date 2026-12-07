@@ -59,8 +59,7 @@ void create_and_map(unsigned long long device, ssize_t size, void* d_mem,
   prop.reserve = 0;
 
   // Allocate memory using aclrtMallocPhysical
-  aclrtDrvMemHandle physical = nullptr;
-  aclError error_code = aclrtMallocPhysical(&physical, size, &prop, 0);
+  aclError error_code = aclrtMallocPhysical(p_memHandle, size, &prop, 0);
   if (error_code != 0) {
     if (error_code == ACL_ERROR_RT_MEMORY_ALLOCATION) {
       throw std::runtime_error("aclrtMallocPhysical failed with acl error code: " + 
@@ -73,13 +72,11 @@ void create_and_map(unsigned long long device, ssize_t size, void* d_mem,
   }
 
   // Map memory
-  error_code = aclrtMapMem(d_mem, size, 0, physical, 0);
+  error_code = aclrtMapMem(d_mem, size, 0, *p_memHandle, 0);
   if (error_code != 0) {
-    aclrtFreePhysical(physical);
     throw std::runtime_error("aclrtMapMem failed with acl error code: " +
                             std::to_string(error_code) + " " + __FILE__ + ":" + std::to_string(__LINE__));
   }
-  *p_memHandle = physical;
 }
 
 void unmap_and_release(unsigned long long device, ssize_t size,
@@ -304,12 +301,7 @@ static PyObject* python_unmap_and_release(PyObject* self, PyObject* args) {
   aclrtDrvMemHandle* p_memHandle =
       (aclrtDrvMemHandle*)recv_p_memHandle;
 
-  try {
-    unmap_and_release(recv_device, recv_size, d_mem_ptr, p_memHandle);
-  } catch (const std::exception& error) {
-    PyErr_SetString(PyExc_RuntimeError, error.what());
-    return nullptr;
-  }
+  unmap_and_release(recv_device, recv_size, d_mem_ptr, p_memHandle);
 
   Py_RETURN_NONE;
 }
@@ -333,12 +325,7 @@ static PyObject* python_create_and_map(PyObject* self, PyObject* args) {
   aclrtDrvMemHandle* p_memHandle =
       (aclrtDrvMemHandle*)recv_p_memHandle;
 
-  try {
-    create_and_map(recv_device, recv_size, d_mem_ptr, p_memHandle);
-  } catch (const std::exception& error) {
-    PyErr_SetString(PyExc_RuntimeError, error.what());
-    return nullptr;
-  }
+  create_and_map(recv_device, recv_size, d_mem_ptr, p_memHandle);
 
   Py_RETURN_NONE;
 }

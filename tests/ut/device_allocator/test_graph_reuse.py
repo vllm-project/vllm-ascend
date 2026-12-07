@@ -1,12 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
-"""CPU certificates/state-machine tests; these do not establish NPU correctness."""
+"""CPU tests for the ACL graph pool checks and sleep transitions."""
 
-import gc
-import weakref
 from threading import Event, Thread
 from types import SimpleNamespace
-from unittest.mock import MagicMock, PropertyMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -16,17 +14,13 @@ from vllm_ascend.device_allocator import graph_reuse as module
 from vllm_ascend.device_allocator.graph_reuse import (
     SleepGraphReuse,
     graph_offload_requested,
-    graph_resource_signature,
     reuse_unsupported_reason,
 )
 from vllm_ascend.device_allocator.sleep_mem_optimized import SleepWakeupManager, serialized_model_execution
 from vllm_ascend.device_allocator.sleep_mode_backend import CaMemBackend
 
-
-class _DeclaredModel(torch.nn.Linear):
-    @classmethod
-    def supports_sleep_graph_offload(cls, config):
-        return config.hf_text_config.model_type == "qwen2"
+_QWEN2_MODULE = "vllm.model_executor.models.qwen2"
+_QWEN2 = type("Qwen2ForCausalLM", (), {"__module__": _QWEN2_MODULE})
 
 
 @pytest.fixture
@@ -56,23 +50,21 @@ def case(monkeypatch):
         kv_transfer_config=None,
     )
     backend = type("AscendAttentionBackend", (), {"__module__": "vllm_ascend.attention.attention_v1"})
-    graph = SimpleNamespace(
-        capture_resources={"workspace": torch.zeros(4)}, tasks=[SimpleNamespace(handle=object(), event=object())]
-    )
+    graph = object()
     runner = SimpleNamespace(
-        model=_DeclaredModel(4, 4, bias=False, dtype=torch.bfloat16),
+        model=_QWEN2(),
         attn_groups=[[SimpleNamespace(backend=backend)]],
         cudagraph_manager=SimpleNamespace(
             graphs={1: graph},
             capture_sizes=[1, 2, 4, 8],
-            sleep_reuse_capture_ready=True,
+            sleep_graph_pool_id=(0, 7),
             hidden_states=None,
             aux_hidden_states=[],
         ),
     )
     allocator = SimpleNamespace(
         allocator_and_pools={"cudagraph": [(SimpleNamespace(id=(0, 7)), object())]},
-        pointer_to_data={},
+        pointer_to_data={128: SimpleNamespace(tag="cudagraph", handle=(0, 256, 128, 0), is_asleep=False)},
     )
     monkeypatch.setattr(module.CaMemAllocator, "get_instance", lambda: allocator)
     monkeypatch.setattr(
@@ -85,7 +77,7 @@ def case(monkeypatch):
     )
     monkeypatch.setattr(SleepGraphReuse, "unanimous", staticmethod(lambda local: local))
     group = SimpleNamespace(device_group=object())
-    yield SimpleNamespace(config=config, runner=runner, graph=graph, allocator=allocator, group=group)
+    yield SimpleNamespace(config=config, runner=runner, allocator=allocator, group=group)
 
 
 def controller(case):
@@ -93,12 +85,13 @@ def controller(case):
 
 
 def test_undeclared_model_keeps_graphs_resident(case, monkeypatch):
-    # The checkpoint still reports Qwen2, but the loaded model has not opted in.
-    case.runner.model = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
-    case.runner.cudagraph_manager.sleep_reuse_capture_ready = False
+    # A plugin subclass does not inherit the application's validation.
+    case.runner.model = type("ExtendedQwen2", (_QWEN2,), {})()
+    case.runner.cudagraph_manager.sleep_graph_pool_id = None
     case.allocator.allocator_and_pools.clear()
+    case.allocator.pointer_to_data.clear()
     inventory = MagicMock()
-    monkeypatch.setattr(module, "graph_resource_signature", inventory)
+    monkeypatch.setattr(module, "_mapped_graph_resources", inventory)
     reuse = controller(case)
     assert not reuse.prepare_sleep(2, (case.group,))
     assert reuse.reason == "model_not_validated"
@@ -117,7 +110,7 @@ def test_partial_wake_and_repeated_sleep_are_explicit(case):
     reuse.note_restored(["kv_cache"])
     assert reuse.can_replay((case.group,))
     reuse.finish()
-    assert reuse.state == "READY" and reuse.reuses == 1
+    assert reuse.state == "READY" and reuse.resources is None
     assert reuse.allow_sleep(1)
 
 
@@ -131,15 +124,14 @@ def test_reverse_tag_order_waits_for_all_pools(case):
 
 
 @pytest.mark.parametrize(
-    "change", ["graph", "event", "communicator", "pool", "extra_pool", "missing_pool", "capture_sizes", "backend"]
+    "change",
+    ["graph", "communicator", "pool", "extra_pool", "missing_pool", "address", "unmapped", "backend"],
 )
 def test_changed_resource_cannot_replay(case, change):
     reuse = controller(case)
     reuse.prepare_sleep(1, (case.group,))
     if change == "graph":
-        case.runner.cudagraph_manager.graphs = {1: SimpleNamespace(capture_resources={}, tasks=[])}
-    elif change == "event":
-        case.graph.tasks[0].event = object()
+        case.runner.cudagraph_manager.graphs[1] = object()
     elif change == "communicator":
         case.group.device_group = object()
     elif change == "pool":
@@ -148,43 +140,39 @@ def test_changed_resource_cannot_replay(case, change):
         case.allocator.allocator_and_pools["cudagraph"].append((SimpleNamespace(id=(0, 8)), object()))
     elif change == "missing_pool":
         case.allocator.allocator_and_pools.pop("cudagraph")
-    elif change == "capture_sizes":
-        case.config.compilation_config.cudagraph_capture_sizes = [1]
+    elif change == "address":
+        data = case.allocator.pointer_to_data.pop(128)
+        data.handle = (0, 256, 384, 0)
+        case.allocator.pointer_to_data[384] = data
+    elif change == "unmapped":
+        case.allocator.pointer_to_data[128].is_asleep = True
     else:
         case.runner.attn_groups[0][0].backend = type("OtherBackend", (), {})
     assert not reuse.can_replay((case.group,))
 
 
-def test_workspace_replacement_invalidates_but_weight_values_may_change(case):
-    # Read the actual CPU tensor's address/layout through a simulated NPU device
-    # property, without running any NPU kernels.
-    with patch.object(torch.Tensor, "device", new_callable=PropertyMock, return_value=SimpleNamespace(type="npu")):
-        before = graph_resource_signature(case.config, case.runner, ())
-        with torch.no_grad():
-            case.runner.model.weight.add_(1)
-        assert before == graph_resource_signature(case.config, case.runner, ())
-        case.graph.capture_resources["workspace"] = torch.zeros(8)
-        assert before != graph_resource_signature(case.config, case.runner, ())
-
-
-def test_parameter_replacement_invalidates(case):
-    with patch.object(torch.Tensor, "device", new_callable=PropertyMock, return_value=SimpleNamespace(type="npu")):
-        before = graph_resource_signature(case.config, case.runner, ())
-        case.runner.model.weight = torch.nn.Parameter(case.runner.model.weight.detach().clone())
-        assert before != graph_resource_signature(case.config, case.runner, ())
+def test_qwen_config_must_match_loaded_implementation(case):
+    case.config.model_config.hf_text_config.model_type = "qwen3"
+    assert reuse_unsupported_reason(case.config, case.runner) == "model_not_validated"
+    case.config.model_config.hf_text_config.model_type = "qwen2"
+    # The newer upstream pin uses this implementation for Qwen2.
+    transformers_model = type("TransformersForCausalLM", (), {"__module__": "vllm.model_executor.models.transformers"})
+    case.runner.model = transformers_model()
+    assert reuse_unsupported_reason(case.config, case.runner) is None
 
 
 @pytest.mark.parametrize("captured", [False, True])
 def test_ranks_with_different_capture_decisions_fail_closed(case, monkeypatch, captured):
     if not captured:
         case.config.compilation_config.cudagraph_capture_sizes = [16]
-        case.runner.cudagraph_manager.sleep_reuse_capture_ready = False
+        case.runner.cudagraph_manager.sleep_graph_pool_id = None
         case.allocator.allocator_and_pools.clear()
+        case.allocator.pointer_to_data.clear()
     monkeypatch.setattr(SleepGraphReuse, "unanimous", staticmethod(lambda local: False))
     reuse = controller(case)
     with pytest.raises(RuntimeError, match="restart all workers"):
         reuse.prepare_sleep(1, ())
-    assert reuse.state == "ERROR" and reuse.cycles == 0
+    assert reuse.state == "ERROR" and reuse.resources is None
 
 
 def test_inventory_exception_votes_against_offload(case, monkeypatch):
@@ -201,13 +189,12 @@ def test_inventory_exception_votes_against_offload(case, monkeypatch):
         reuse.prepare_sleep(1, (case.group,))
     assert votes == [False, False]
     assert reuse.state == "ERROR"
-    assert reuse.reason == "resource_inventory_failed"
+    assert reuse.reason == "graph_pool_check_failed"
 
 
 @pytest.mark.parametrize(
     "feature,reason",
     [
-        ("mrv1", "requires_mrv2"),
         ("eplb", "dynamic_eplb_or_super_kernel_not_validated"),
         ("ep", "expert_parallel_not_validated"),
         ("lora", "speculation_or_lora_not_validated"),
@@ -216,9 +203,7 @@ def test_inventory_exception_votes_against_offload(case, monkeypatch):
     ],
 )
 def test_unsupported_combination_has_reason(case, feature, reason):
-    if feature == "mrv1":
-        case.config.use_v2_model_runner = False
-    elif feature == "eplb":
+    if feature == "eplb":
         case.config.parallel_config.enable_eplb = True
     elif feature == "ep":
         case.config.parallel_config.enable_expert_parallel = True
@@ -244,10 +229,10 @@ def test_manager_keeps_communicators_and_skips_capture(case):
     manager.hccl.sleep.assert_not_called()
     manager.hccl.wakeup.assert_not_called()
     manager.acl_graph.wakeup.assert_not_called()
-    assert manager.graph_reuse.reuses == 1
+    assert manager.graph_reuse.state == "READY"
 
 
-@pytest.mark.parametrize("failure", ["local_mapping", "peer_mapping", "asleep_allocation", "signature"])
+@pytest.mark.parametrize("failure", ["local_mapping", "peer_mapping", "asleep_allocation", "graph_resources"])
 def test_failed_wake_rejects_inference_without_capture(case, failure):
     manager = SleepWakeupManager(case.config, object(), lambda: case.runner, graph_reuse_enabled=True)
     manager.hccl.iter_alive_group_coordinators = lambda: iter((case.group,))
@@ -265,7 +250,7 @@ def test_failed_wake_rejects_inference_without_capture(case, failure):
     elif failure == "asleep_allocation":
         case.allocator.pointer_to_data[1] = SimpleNamespace(is_asleep=True)
     else:
-        case.graph.tasks[0].event = object()
+        case.runner.cudagraph_manager.graphs[1] = object()
 
     reregister = MagicMock()
     with pytest.raises(RuntimeError, match="restart all workers") as raised:
@@ -294,28 +279,6 @@ def test_failed_transaction_requires_restart(case):
     reuse.state = "ERROR"
     with pytest.raises(RuntimeError, match="restart the worker"):
         reuse.allow_sleep(1)
-
-
-def test_sleep_pins_communicator_identity_until_collective_recovery_finishes(case):
-    class Communicator:
-        pass
-
-    owner = Communicator()
-    reference = weakref.ref(owner)
-    case.group.device_group = owner
-    reuse = controller(case)
-    assert reuse.prepare_sleep(1, (case.group,))
-    case.group.device_group = Communicator()
-    del owner
-    gc.collect()
-    assert reference() is not None
-    reuse.note_restored(None)
-    assert not reuse.can_replay((case.group,))
-    manager = SleepWakeupManager(case.config, object(), lambda: case.runner, graph_reuse_enabled=True)
-    manager.graph_reuse = reuse
-    manager.shutdown()
-    gc.collect()
-    assert reference() is None
 
 
 def test_shutdown_closes_reuse_and_retires_graphs(case):
@@ -407,13 +370,14 @@ def test_ineligible_graphs_and_communicators_stay_resident(case):
     manager = SleepWakeupManager(case.config, object(), lambda: case.runner, graph_reuse_enabled=True)
     manager.hccl = MagicMock()
     manager.acl_graph = MagicMock()
-    case.runner.cudagraph_manager.sleep_reuse_capture_ready = False
+    case.runner.cudagraph_manager.sleep_graph_pool_id = None
     allocator = MagicMock()
     case.config.compilation_config.cudagraph_capture_sizes = [16]
     case.allocator.allocator_and_pools.clear()
+    case.allocator.pointer_to_data.clear()
     backend = CaMemBackend(lambda: allocator)
     manager.sleep(2, backend=backend)
-    assert not manager.graph_reuse.offloading
+    assert manager.graph_reuse.resources is None
     backend.suspend()
     allocator.sleep.assert_called_once_with(("weights", "runtime", "cudagraph"), ())
     manager.restore_graph_resources(backend, None, MagicMock())
@@ -425,19 +389,19 @@ def test_ineligible_graphs_and_communicators_stay_resident(case):
 
 
 @pytest.mark.parametrize("drift", ["capture_marker", "missing_pool", "new_exclusion", "orphan_pages"])
-def test_managed_graphs_must_be_certified_before_suspend(case, drift):
+def test_managed_graph_pool_must_be_valid_before_suspend(case, drift):
     manager = SleepWakeupManager(case.config, object(), lambda: case.runner, graph_reuse_enabled=True)
     manager.hccl.iter_alive_group_coordinators = lambda: iter((case.group,))
     allocator = MagicMock()
     if drift in ("capture_marker", "orphan_pages"):
-        case.runner.cudagraph_manager.sleep_reuse_capture_ready = False
+        case.runner.cudagraph_manager.sleep_graph_pool_id = None
     if drift in ("missing_pool", "orphan_pages"):
         case.allocator.allocator_and_pools.clear()
     if drift in ("new_exclusion", "orphan_pages"):
         case.config.compilation_config.cudagraph_capture_sizes = [16]
-    case.allocator.pointer_to_data[1] = SimpleNamespace(tag="cudagraph", is_asleep=False)
+    case.allocator.pointer_to_data[128] = SimpleNamespace(tag="cudagraph", handle=(0, 256, 128, 0), is_asleep=False)
     with pytest.raises(RuntimeError, match="restart all workers"):
         manager.sleep(2, backend=CaMemBackend(lambda: allocator))
     assert manager.graph_reuse.state == "ERROR"
-    assert manager.graph_reuse.cycles == 0
+    assert manager.graph_reuse.resources is None
     allocator.sleep.assert_not_called()

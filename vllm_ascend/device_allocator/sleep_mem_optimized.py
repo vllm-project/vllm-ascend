@@ -98,8 +98,7 @@ class SleepWakeupManager:
         """Retire graph owners before the worker releases the allocator's pools."""
         if self.graph_reuse is not None:
             self.graph_reuse.state = "CLOSED"
-            self.graph_reuse.signature = None
-            self.graph_reuse.resource_owners = ()
+            self.graph_reuse.resources = None
         torch.npu.synchronize()
         self.acl_graph.sleep()
         manager = getattr(self._model_runner_getter(), "cudagraph_manager", None)
@@ -157,7 +156,7 @@ class SleepWakeupManager:
             reuse.note_restored(tags)
             if reuse.pending_tags:
                 return
-            if reuse.offloading and not reuse.can_replay(self.hccl.iter_alive_group_coordinators()):
+            if reuse.resources is not None and not reuse.can_replay(self.hccl.iter_alive_group_coordinators()):
                 reuse.state = "ERROR"
                 raise RuntimeError("Restored ACL graph resources changed; restart all workers before inference")
             reuse.finish()
