@@ -243,7 +243,7 @@ def _categorical_sample_kernel(
             tl.where(valid_block_mask & (block_ids < selected_block), block_mass, 0.0),
             axis=0,
         )
-        block_threshold = threshold - prefix_before_block
+        block_threshold = tl.maximum(threshold - prefix_before_block, 0.0)
 
         # Use prepared 1K fine-block masses to avoid rescanning the selected 8K block.
         fine_block_ids = tl.arange(0, NUM_FINE_BLOCKS)
@@ -275,7 +275,7 @@ def _categorical_sample_kernel(
             tl.where(fine_block_ids < selected_fine_block, fine_mass_values, 0.0),
             axis=0,
         )
-        token_threshold = block_threshold - prefix_before_fine
+        token_threshold = tl.maximum(block_threshold - prefix_before_fine, 0.0)
 
         fine_offsets = tl.arange(0, FINE_BLOCK_SIZE)
         fine_base = selected_block * COARSE_BLOCK_SIZE + selected_fine_block * FINE_BLOCK_SIZE
