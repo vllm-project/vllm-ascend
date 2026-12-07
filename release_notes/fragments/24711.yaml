@@ -1,0 +1,7 @@
+pr: 24711
+entries:
+  - category: performance
+    text: >-
+      On Atlas A3, GLM DSA models with compatible packed INT8 KV cache and
+      64-dimensional RoPE automatically use the custom sparse attention kernel
+      for prefill and decode when the operator is available.
