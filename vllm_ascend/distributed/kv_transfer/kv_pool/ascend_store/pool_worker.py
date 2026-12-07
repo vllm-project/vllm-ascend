@@ -912,6 +912,7 @@ class BaseKVPoolWorker(ABC):
             else [BufferDescriptor(address=start, size_bytes=end - start) for start, end in registered_regions.values()]
         )
         self.m_store.register_buffer(buffers)
+        self._registered_buffers = buffers
         self._start_kv_transfer_threads()
 
     def _record_kv_connector_operation(self, operation: str, duration_seconds: float, num_keys: int) -> None:

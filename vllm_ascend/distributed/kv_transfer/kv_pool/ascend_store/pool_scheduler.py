@@ -693,11 +693,15 @@ class BaseKVPoolScheduler(ABC):
             self._unfinished_requests.pop(finished_req_id, None)
             self._preempted_req_ids.discard(finished_req_id)
 
-        for req_id in scheduler_output.preempted_req_ids:
-            self._preempted_req_ids.update(scheduler_output.preempted_req_ids)
-            self._request_trackers.pop(req_id, None)
-            self._unfinished_requests.pop(req_id, None)
-            self._async_loading_req_ids.discard(req_id)
+        if scheduler_output.preempted_req_ids:
+            rescheduled_req_ids = {request.req_id for request in scheduler_output.scheduled_new_reqs}
+            for req_id in scheduler_output.preempted_req_ids:
+                self._preempted_req_ids.add(req_id)
+                self._request_trackers.pop(req_id, None)
+                # Same-step V2 resumption has already registered its new allocation.
+                if req_id not in rescheduled_req_ids:
+                    self._unfinished_requests.pop(req_id, None)
+                    self._async_loading_req_ids.discard(req_id)
 
         meta = AscendConnectorMetadata(
             scheduler_output.preempted_req_ids,

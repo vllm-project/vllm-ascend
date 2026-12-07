@@ -172,6 +172,29 @@ def _release_pull_transfers(self, timeout: float) -> None:
     release_mooncake_transfer_resources(self, self._recving_thread, timeout)
 
 
+def _restore_pool_transfers(self) -> None:
+    """Rebind pool buffers and threads to the rebuilt backend."""
+    self.m_store.ensure_initialized()
+    self.m_store.register_buffer(self._registered_buffers)
+    self._start_kv_transfer_threads()
+
+
+def _release_pool_transfers(self, timeout: float) -> None:
+    """Stop pool I/O before releasing a store that may share the PD engine."""
+    threads = [thread for thread in (self.kv_send_thread, self.kv_recv_thread) if thread is not None]
+    for thread in threads:
+        thread.stop()
+    deadline = time.monotonic() + timeout
+    for thread in threads:
+        thread.join(timeout=max(0, deadline - time.monotonic()))
+        if thread.is_alive():
+            raise RuntimeError("KV pool transfers did not exit after device stop")
+    self.m_store.close()
+    self.kv_send_thread = self.kv_recv_thread = None
+    self._transfer_threads_started = False
+    self._previous_save_batch = None
+
+
 def restore_mooncake_transfer_resources(worker: Any, receiver: Any, executor_factory: Callable) -> None:
     """Rebind a drained worker and publish its new transfer endpoint."""
     engine = global_te.transfer_engine
@@ -223,6 +246,11 @@ def _transfer_recovery_handlers(worker, require_supported: bool = True):
 
         if type(worker) is MooncakePullConnectorWorker:
             return _release_pull_transfers, _restore_pull_transfers
+    elif any(cls.__module__.endswith(".ascend_store.pool_worker") for cls in type(worker).__mro__):
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import BaseKVPoolWorker
+
+        if isinstance(worker, BaseKVPoolWorker):
+            return _release_pool_transfers, _restore_pool_transfers
     if require_supported:
         raise RuntimeError(f"Transfer recovery is unsupported for {type(worker).__name__}")
     return None
@@ -317,7 +345,8 @@ class WorkerSentinel(GPUWorkerSentinel):
                 # rebuild an engine that an unhandled client may still own.
                 return []
             workers.append(worker)
-        return workers
+        # Pool clients must release their shared engine before the PD owner.
+        return sorted(workers, key=lambda worker: not hasattr(worker, "m_store"))
 
     def clear_cancelled_transfer_requests(self):
         """Drop producer completions after an abort retry has drained old I/O."""
