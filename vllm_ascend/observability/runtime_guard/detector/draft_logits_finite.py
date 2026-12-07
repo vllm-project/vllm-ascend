@@ -533,8 +533,14 @@ class DraftLogitsFiniteDetector(ConfigBackedDetector):
 
     def _build_alerts_flat(self, pending: _PendingDraftGate, skip: set[str]) -> list[Incident]:
         """Attribute bad flat rows to requests via the cumulative boundaries."""
-        if pending.row_finite is None or pending.cu_draft is None:
-            return []  # flat gates always carry both; guard for mypy
+        if (
+            pending.row_finite is None
+            or pending.nan_row is None
+            or pending.pos_row is None
+            or pending.neg_row is None
+            or pending.cu_draft is None
+        ):
+            return []  # flat gates always carry all five; guard for mypy
         # Kind flags are launch-time snapshots already hosted (Minor 3,
         # #24755) — the live tensor is never read during the drain.
         try:

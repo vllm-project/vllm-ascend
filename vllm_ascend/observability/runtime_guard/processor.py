@@ -648,7 +648,7 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
             # Host boundaries for the flat path (packed layout: per request
             # one target row + ``draft_count`` draft rows).
             cu_num_draft_tokens: list[int] | None = None
-            if cu_ok:
+            if cu is not None and len(cu) == num_reqs + 1:
                 draft_counts = [int(cu[i + 1]) - int(cu[i]) - 1 for i in range(num_reqs)]
                 cu_num_draft_tokens = []
                 total = 0
