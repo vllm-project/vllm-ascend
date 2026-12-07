@@ -4,6 +4,7 @@
 import sys
 from contextlib import contextmanager
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -605,7 +606,7 @@ def test_async_worker_logs_cycle_statistics_after_consumption(monkeypatch, rank,
     cycles = iter(
         [True, True, False] if scenario in ("complete", "counts", "missing_topology", "plain") else [True, False]
     )
-    state.wait_for_rearrangement = lambda _stream: next(cycles)
+    state.wait_for_rearrangement = lambda _stream: next(cycles)  # type: ignore[method-assign, assignment]
     call_order: list[int | str | None] = []
     log_info = MagicMock(side_effect=lambda *_args: call_order.append("log"))
     monkeypatch.setattr(patch_eplb.logger, "info", log_info)
@@ -756,7 +757,7 @@ def test_hixl_worker_consumption_events_are_scoped_to_model_cycle_and_layer(monk
     state = AscendEplbState.__new__(AscendEplbState)
     state.model_states = model_states
     state._hixl_session = session
-    state.wait_for_rearrangement = wait_for_rearrangement
+    state.wait_for_rearrangement = wait_for_rearrangement  # type: ignore[method-assign, assignment]
 
     def original_worker(state, stream, is_profile=False):
         raise AssertionError("Ascend state must use the patched worker")
@@ -803,7 +804,7 @@ def test_hixl_async_failure_outside_execute_exits_rpc_and_retains_shared_storage
     state._hixl_session = session
     state._close_error = None
     state.model_states = {"main": model_state}
-    state.wait_for_rearrangement = lambda _stream: True
+    state.wait_for_rearrangement = lambda _stream: True  # type: ignore[method-assign, assignment]
     monkeypatch.setattr(
         patch_eplb._async_worker,
         "get_eplb_group",
@@ -829,8 +830,9 @@ def test_hixl_async_failure_outside_execute_exits_rpc_and_retains_shared_storage
         with pytest.raises(RuntimeError, match="HIXL EPLB session is closed or failed"):
             communicator.set_stream(stream)
     rpc = SimpleNamespace(rank=0, worker=SimpleNamespace(step=state.step), handle_output=MagicMock())
+    rpc_request: Any = ("step", (), {}, None) if vllm_version_is("0.34.0") else (0, "step", (), {}, None)
     with pytest.raises(SystemExit, match="worker must terminate") as fatal:
-        WorkerProc._execute_worker_rpc(rpc, ("step", (), {}, None))
+        WorkerProc._execute_worker_rpc(rpc, rpc_request)
     assert fatal.value.__cause__ is failure.value
     rpc.handle_output.assert_not_called()
     assert session._storage_refs == storage_refs

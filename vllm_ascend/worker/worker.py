@@ -70,7 +70,6 @@ from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 from vllm.v1.utils import report_usage_stats
 from vllm.v1.worker import gpu_worker
 from vllm.v1.worker.gpu.async_utils import AsyncOutput
-from vllm.v1.worker.gpu_worker import AsyncIntermediateTensors
 from vllm.v1.worker.gpu_worker import Worker as GPUWorker
 from vllm.v1.worker.startup_plan import (
     maybe_apply_startup_plan,
@@ -134,6 +133,12 @@ from vllm_ascend.utils import (
 )
 from vllm_ascend.worker.sentinel.npu_worker_sentinel import WorkerSentinel, fault_barrier_wrapper
 
+# vLLM main moved AsyncIntermediateTensors from gpu_worker to pp_transport.
+if not vllm_version_is("0.34.0"):
+    from vllm.distributed.pp_transport import AsyncIntermediateTensors  # type: ignore[import-not-found]
+else:
+    from vllm.v1.worker.gpu_worker import AsyncIntermediateTensors
+
 if TYPE_CHECKING:
     from vllm.model_executor.model_loader.tensorizer import TensorizerConfig
 
@@ -189,6 +194,30 @@ def allow_v2_model_runner_without_triton() -> Iterator[None]:
             yield
         finally:
             gpu_worker.HAS_TRITON = has_triton
+
+
+@contextmanager
+def _direct_host_submission_for_aclgraph_capture(mode: CUDAGraphMode) -> Iterator[None]:
+    if (
+        mode == CUDAGraphMode.NONE
+        or not get_current_hardware_profile().aclgraph_capture_requires_direct_host_submission
+    ):
+        yield
+        return
+
+    previous_mode = torch_npu.npu.get_task_queue_enable()
+    if previous_mode != 1:
+        yield
+        return
+
+    # TorchNPU drains pending launches when switching modes. Limit the switch
+    # to startup capture, before the worker begins accepting requests.
+    logger.info_once("Using direct host submission during ACL graph capture.")
+    torch_npu.npu.set_task_queue_enable(0)
+    try:
+        yield
+    finally:
+        torch_npu.npu.set_task_queue_enable(previous_mode)
 
 
 class NPUWorker(GPUWorker):
@@ -250,6 +279,10 @@ class NPUWorker(GPUWorker):
             )
         vllm_config.parallel_config.enable_fault_tolerance = ft_enabled
 
+        # Ascend's execute_model owns the PP send handles. GPUWorker set this in
+        # 0.34.0, but main moved PP transport out of the worker, so keep it here.
+        self._pp_send_work: list = []
+
         if self.cache_config.cache_dtype == "auto":
             self.cache_dtype = self.model_config.dtype
         else:
@@ -293,7 +326,7 @@ class NPUWorker(GPUWorker):
     def checkpoint_prepare(self) -> None:
         raise NotImplementedError("GPUWorker.checkpoint_prepare is not validated on Ascend.")
 
-    def checkpoint_restore(self) -> None:
+    def checkpoint_restore(self, kv_engine_id: str | None = None) -> None:
         raise NotImplementedError("GPUWorker.checkpoint_restore is not validated on Ascend.")
 
     def _scoped_allocator_max_split(self, max_split_size_mb: int):
@@ -1121,7 +1154,8 @@ class NPUWorker(GPUWorker):
 
         npugraph_memory_bytes = 0
         if not self.model_config.enforce_eager:
-            npugraph_memory_bytes = self.model_runner.capture_model()
+            with _direct_host_submission_for_aclgraph_capture(self.vllm_config.compilation_config.cudagraph_mode):
+                npugraph_memory_bytes = self.model_runner.capture_model()
 
         # Suggest an optimal --kv-cache-memory value for future runs.
         # Only emitted when we ran full profiling (kv_cache_memory_bytes was not

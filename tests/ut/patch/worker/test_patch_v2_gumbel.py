@@ -13,9 +13,22 @@ from unittest.mock import MagicMock, create_autospec
 
 import pytest
 import torch
+from vllm.v1.sample.ops import topk_topp_sampler
+from vllm.v1.worker.gpu.sample import sampler, states
 from vllm.v1.worker.gpu.spec_decode.dspark import speculator as dspark_speculator
 
 from vllm_ascend.ops.triton.sample.categorical_sample import categorical_sample
+from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.worker.v2.sample.apply_top_k_top_p import apply_top_k_top_p
+
+
+def test_top_k_top_p_patch_preserves_platform_dispatch():
+    if vllm_version_is("0.34.0"):
+        assert topk_topp_sampler.apply_top_k_top_p_triton is apply_top_k_top_p
+    else:
+        assert topk_topp_sampler.apply_top_k_top_p is apply_top_k_top_p
+        assert sampler.apply_top_k_top_p is apply_top_k_top_p
+        assert states.apply_top_k_top_p is apply_top_k_top_p
 
 
 def test_dspark_sample_logits_is_not_patched():
