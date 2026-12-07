@@ -555,6 +555,15 @@ def test_select_moe_comm_method_a5(monkeypatch, num_tokens, world_size, top_k_ex
     assert afc.select_moe_comm_method(num_tokens, vllm_config) == expected
 
 
+@pytest.mark.parametrize("num_tokens", [1, 256])
+def test_select_moe_comm_method_ergo_keeps_staged_dispatch(monkeypatch, num_tokens):
+    _patch_select_moe_comm_method_deps(monkeypatch, device_type=AscendDeviceType.A5, enable_fused_mc2=1)
+    vllm_config = _make_vllm_config(world_size=8, top_k_experts=4)
+    vllm_config.model_config.hf_text_config.model_type = "ergo"
+
+    assert afc.select_moe_comm_method(num_tokens, vllm_config) == MoECommType.ALLGATHER
+
+
 @pytest.mark.parametrize("num_tokens", [128, 4096])
 def test_select_moe_comm_method_a5_uses_megamoe_when_enabled(monkeypatch, num_tokens):
     _patch_select_moe_comm_method_deps(

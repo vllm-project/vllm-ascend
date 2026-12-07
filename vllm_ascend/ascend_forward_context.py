@@ -454,6 +454,10 @@ def select_moe_comm_method(
         # is a single fused C++ op. This covers both normal model
         # forward and _dummy_run during profile_run.
         moe_comm_type = MoECommType.ALLTOALL
+    elif _needs_staged_moe(vllm_config):
+        # Ergo normalizes each expert route before combine. Use the staged
+        # collective path because MC2 decode replay can fail with an HCCL CQE error.
+        moe_comm_type = MoECommType.ALLGATHER
     elif moe_comm_policy is MoECommPolicy.ALLGATHER:
         moe_comm_type = MoECommType.ALLGATHER
     else:

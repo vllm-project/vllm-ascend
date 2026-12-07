@@ -2535,9 +2535,19 @@ def _validate_parallel_config(vllm_config: VllmConfig) -> None:
 
 def _validate_target_dcp_config(vllm_config: VllmConfig) -> None:
     """Validate DCP support for the target model."""
-    if vllm_config.parallel_config.decode_context_parallel_size > 1 and not model_supports_dcp(
-        vllm_config.model_config
-    ):
+    parallel = vllm_config.parallel_config
+    if parallel.decode_context_parallel_size == 1:
+        return
+    model = vllm_config.model_config
+    if getattr(getattr(model, "hf_text_config", None), "model_type", None) == "ergo":
+        if not model.enforce_eager or parallel.prefill_context_parallel_size != 1:
+            raise ValueError("Ergo DCP requires eager execution and PCP1.")
+        if vllm_config.speculative_config is not None or vllm_config.kv_transfer_config is not None:
+            raise ValueError("Ergo DCP currently serves colocated generation without speculative decoding.")
+        if vllm_config.cache_config.cache_dtype not in ("auto", "float16", "bfloat16"):
+            raise ValueError("Ergo DCP requires an unquantized KV cache.")
+        return
+    if not model_supports_dcp(model):
         raise ValueError(
             "Decode Context Parallelism (DCP) is not supported for GQA/MQA models. Only MLA and SFA models support DCP."
         )

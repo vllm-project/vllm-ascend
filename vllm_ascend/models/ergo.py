@@ -9,12 +9,15 @@ from vllm.models.ergo.nvidia import model as ergo_model
 from vllm.models.ergo.nvidia.attention import ErgoAttention
 from vllm.models.ergo.nvidia.moe import ErgoMoE
 
+from vllm_ascend.attention.context_parallel.ergo_dcp import AscendErgoAttentionLayer
 from vllm_ascend.quantization.configs.modelopt_mxfp8_config import AscendModelOptMxFp8Config
 from vllm_ascend.quantization.method_adapters import AscendFusedMoEMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicFusedMoEMethod
 
 
 class AscendErgoAttention(ErgoAttention):
+    attention_cls = AscendErgoAttentionLayer
+
     def forward(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
         qkv, _ = self.wqkv(x)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)

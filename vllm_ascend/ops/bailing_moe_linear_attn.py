@@ -23,20 +23,31 @@ registered via the ``PluggableLayer`` mechanism so that the upstream class is
 transparently replaced at instantiation time when running on Ascend NPU.
 """
 
+from importlib.util import find_spec
+
 import torch
 import torch.nn.functional as F
 from vllm.forward_context import get_forward_context
-from vllm.model_executor.layers.mamba.linear.minimax_linear_attn import (  # type: ignore[import-not-found]
-    clear_linear_attention_cache_for_new_sequences,
-    linear_attention_decode,
-    linear_attention_prefill_and_mix,
-)
-from vllm.model_executor.models.bailing_moe_linear import BailingMoELinearAttention
 from vllm.third_party.flash_linear_attention.ops.layernorm_guard import layernorm_fn
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.attention.backends.linear_attn import LinearAttentionMetadata
 
 from vllm_ascend.ops.triton.mamba.lightning_attn import AscendLightningAttentionKernel
+
+if find_spec("vllm.model_executor.layers.mamba.linear.bailing_linear_attn") is not None:
+    from vllm.model_executor.layers.mamba.linear.bailing_linear_attn import (
+        BailingMoELinearAttention,
+        clear_linear_attention_cache_for_new_sequences,
+        linear_attention_decode,
+        linear_attention_prefill_and_mix,
+    )
+else:
+    from vllm.model_executor.layers.mamba.linear.minimax_linear_attn import (
+        clear_linear_attention_cache_for_new_sequences,
+        linear_attention_decode,
+        linear_attention_prefill_and_mix,
+    )
+    from vllm.model_executor.models.bailing_moe_linear import BailingMoELinearAttention
 
 
 class AscendBailingMoELinearAttention(BailingMoELinearAttention):

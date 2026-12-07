@@ -87,6 +87,7 @@ class AscendInputBatch(InputBatch):
         input_buffers: AscendInputBuffers,
         max_query_len: int | None = None,
         is_padding: bool = True,
+        uniform_token_count: int | None = None,
     ) -> "AscendInputBatch":
         """Override the make_dummy method to calculate seq_lens_np."""
         # The incoming count includes graph padding. Save it for the model input
@@ -99,12 +100,14 @@ class AscendInputBatch(InputBatch):
             # PIECEWISE pads model inputs without adding scheduled queries.
             num_tokens = input_buffers.dummy_num_tokens
             assert num_tokens <= num_tokens_after_padding
+        uniform_kwargs = {"uniform_token_count": uniform_token_count} if uniform_token_count is not None else {}
         input_batch = InputBatch.make_dummy(
             num_reqs,
             num_tokens,
             input_buffers,
             max_query_len=max_query_len,
             is_padding=is_padding,
+            **uniform_kwargs,
         )
         if num_tokens_after_padding != num_tokens:
             input_batch.num_tokens_after_padding = num_tokens_after_padding
@@ -114,12 +117,9 @@ class AscendInputBatch(InputBatch):
             input_batch.input_ids = input_buffers.input_ids[:num_tokens_after_padding]
             input_batch.positions = input_buffers.positions[:num_tokens_after_padding]
             input_batch.is_padding = input_buffers.is_padding[:num_tokens_after_padding]
-        base_tokens = num_tokens // num_reqs
-        num_extra = num_tokens % num_reqs
-        input_buffers.seq_lens_np[: num_reqs - num_extra] = base_tokens
-        input_buffers.seq_lens_np[num_reqs - num_extra : num_reqs] = base_tokens + 1
-        input_buffers.seq_lens_np[num_reqs:] = 0
-        seq_lens_np = input_buffers.seq_lens_np[:num_reqs]
+        input_buffers.seq_lens_np[: input_batch.num_reqs] = input_batch.num_scheduled_tokens
+        input_buffers.seq_lens_np[input_batch.num_reqs :] = 0
+        seq_lens_np = input_buffers.seq_lens_np[: input_batch.num_reqs_after_padding]
         update_cos_sin(input_batch.positions)
         base_fields = {field.name: getattr(input_batch, field.name) for field in fields(InputBatch)}
         return cls(

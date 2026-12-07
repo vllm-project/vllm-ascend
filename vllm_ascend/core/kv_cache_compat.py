@@ -14,6 +14,9 @@ from vllm.v1 import kv_cache_interface as kvi
 
 from vllm_ascend.utils import vllm_version_is
 
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+
 if not TYPE_CHECKING and vllm_version_is("0.34.0"):
     from vllm.v1.kv_cache_interface import ChunkedLocalAttentionSpec as ChunkedLocalAttentionSpec
     from vllm.v1.kv_cache_interface import (
@@ -388,6 +391,12 @@ if not vllm_version_is("0.34.0"):
         if config.manager_cls is CircularBufferManager:
             return CircularBufferSpec(**layout)
         return spec
+
+
+def may_override_num_blocks(vllm_config: "VllmConfig", num_blocks: int) -> int:
+    """Apply the configured block count in Ascend-owned cache planners."""
+    override = vllm_config.cache_config.num_gpu_blocks_override
+    return num_blocks if override is None else override
 
 
 def register_all_kvcache_specs(vllm_config) -> None:

@@ -256,9 +256,11 @@ def initialize_kv_cache(
     self.model_state.initialize_kv_cache(self.kv_cache_config, self.block_tables)
     # Model-state initialization may allocate ReplaySSM trackers. Collect the
     # final tensors after that binding so scheduler copies keep live references.
-    self.replayssm_block_copy_tensors = upstream.get_replayssm_block_copy_tensors(
-        self.compilation_config.static_forward_context
-    )
+    get_replayssm_block_copy_tensors = getattr(upstream, "get_replayssm_block_copy_tensors", None)
+    if get_replayssm_block_copy_tensors is not None:
+        self.replayssm_block_copy_tensors = get_replayssm_block_copy_tensors(
+            self.compilation_config.static_forward_context
+        )
     if is_profiling:
         self.kv_connector = upstream.NO_OP_KV_CONNECTOR
     else:

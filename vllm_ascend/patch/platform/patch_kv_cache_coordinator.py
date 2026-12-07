@@ -6,6 +6,8 @@ import sys
 from collections.abc import Mapping
 from copy import copy
 from dataclasses import replace
+from functools import wraps
+from inspect import signature
 from math import lcm
 
 import vllm.v1.core.kv_cache_coordinator as upstream
@@ -628,36 +630,16 @@ class _NativeHybridKVCacheCoordinator(upstream.HybridKVCacheCoordinator):
         return lcm(super()._cache_hit_alignment_tokens, tail_alignment)
 
 
-def _get_native_kv_cache_coordinator(
-    kv_cache_config,
-    max_model_len,
-    max_in_flight_tokens,
-    enable_caching,
-    enable_kv_cache_events,
-    dcp_world_size,
-    pcp_world_size,
-    scheduler_block_size,
-    hash_block_size,
-    metrics_collector=None,
-    num_hash_lookahead_tokens=0,
-    allow_partial_hash_hits=True,
-):
+_native_factory_signature = signature(_native_factory)
+
+
+@wraps(_native_factory)
+def _get_native_kv_cache_coordinator(*args, **kwargs):
+    arguments = _native_factory_signature.bind(*args, **kwargs)
+    kv_cache_config = arguments.arguments["kv_cache_config"]
     # Bounded-replay SWA can allocate private pages without caching a prefix.
-    has_cacheable_groups = any(group.prefix_cacheable for group in kv_cache_config.kv_cache_groups)
-    return _native_factory(
-        kv_cache_config,
-        max_model_len,
-        max_in_flight_tokens,
-        enable_caching and has_cacheable_groups,
-        enable_kv_cache_events,
-        dcp_world_size,
-        pcp_world_size,
-        scheduler_block_size,
-        hash_block_size,
-        metrics_collector,
-        num_hash_lookahead_tokens,
-        allow_partial_hash_hits,
-    )
+    arguments.arguments["enable_caching"] &= any(group.prefix_cacheable for group in kv_cache_config.kv_cache_groups)
+    return _native_factory(*arguments.args, **arguments.kwargs)
 
 
 if vllm_version_is("0.34.0"):
