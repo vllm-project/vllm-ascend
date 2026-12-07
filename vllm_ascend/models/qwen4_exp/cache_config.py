@@ -122,11 +122,12 @@ def _classify_spec(layer_name: str, spec: KVCacheSpec) -> str | None:
         and get_kv_cache_compression_ratio(spec) > 1
     ):
         return QSA_COMPRESSED
-    if layer_name.endswith(".attn") and isinstance(spec, SlidingWindowSpec) and getattr(spec, "is_draft", False):
-        # DRAFT_PRIVATE: a draft layer is pure sliding-window attention without
-        # QSA raw/compressed ring partners. Give it a private bank instead of a
-        # shared QSA ring slot so the QSA one-to-one owner mapping stays intact.
-        return DRAFT
+    if layer_name.endswith(".attn") and isinstance(spec, SlidingWindowSpec):
+        # Target sliding layers still share QSA main K/V; only draft layers
+        # need a private bank because they have no raw/compressed partner.
+        if getattr(spec, "is_draft", False):
+            return DRAFT
+        return QSA_MAIN
     if layer_name.endswith(".attn") and isinstance(spec, FullAttentionSpec):
         return QSA_MAIN
     if isinstance(spec, MambaSpec):
@@ -222,6 +223,10 @@ def build_qwen4_kv_cache_layout(
         qsa_owners: dict[str, tuple[str, KVCacheSpec]] = {}
         for layer_name, spec in role_members[role]:
             source = _qsa_source_name(layer_name, role)
+            # Some checkpoints register QSA owners without the language_model
+            # prefix. Normalize before the one-to-one source comparison.
+            if not source.startswith("language_model."):
+                source = "language_model." + source
             if source in qsa_owners:
                 raise ValueError(f"Duplicate {role} owner for source {source}")
             qsa_owners[source] = (layer_name, spec)
@@ -276,6 +281,11 @@ def build_qwen4_kv_cache_layout(
         if raw_spec.block_size % compress_ratio:
             raise ValueError(
                 f"{raw_name} circular capacity={raw_spec.block_size} is not aligned to ratio={compress_ratio}"
+            )
+        if raw_spec.block_size and main_spec.block_size % raw_spec.block_size:
+            raise ValueError(
+                f"{main_name} block_size={main_spec.block_size} is not divisible by "
+                f"{raw_name} ring capacity={raw_spec.block_size}"
             )
     main_pages = [
         _qsa_main_page_bytes(spec) for _, spec in role_members[QSA_MAIN] if isinstance(spec, FullAttentionSpec)

@@ -1910,11 +1910,9 @@ def _reshape_kv_cache_v2(
                         )
                     ]
                     continue
-                if owner.role == DRAFT:
-                    # Draft sliding-window layers own a private bank and build
-                    # the standard attention K/V view from it below.
-                    pass
-                elif owner.role != HIDDEN:
+                # HIDDEN and DRAFT owners use private banks; their views are
+                # built below from the per-layer raw tensor.
+                if owner.role not in (HIDDEN, DRAFT):
                     raise RuntimeError(f"Unsupported Qwen4 hybrid owner {owner}.")
 
             raw_cache = kv_cache_raw_tensors[layer_name]

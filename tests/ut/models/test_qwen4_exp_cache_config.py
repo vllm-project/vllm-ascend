@@ -125,6 +125,33 @@ def _draft_group() -> KVCacheGroupSpec:
     )
 
 
+def _many_qsa_groups(target_count: int = 10, draft_count: int = 5) -> list[KVCacheGroupSpec]:
+    sources = [f"model.layers.{index * 4 + 3}.self_attn" for index in range(target_count)]
+    main = FullAttentionSpec(block_size=256, num_kv_heads=1, head_size=64, head_size_v=64, dtype=torch.bfloat16)
+    raw = CircularBufferSpec(block_size=8, num_kv_heads=1, head_size=32, head_size_v=0, dtype=torch.bfloat16)
+    compressed = MLAAttentionSpec(
+        block_size=256, num_kv_heads=1, head_size=32, dtype=torch.bfloat16, tokens_per_state=4
+    )
+    gdn = MambaSpec(block_size=128, shapes=((64, 4), (128, 128)), dtypes=(torch.bfloat16, torch.bfloat16))
+    return [
+        KVCacheGroupSpec([f"{source}.attn" for source in sources], main),
+        KVCacheGroupSpec([f"{source}.indexer.raw_key_cache" for source in sources], raw),
+        KVCacheGroupSpec([f"{source}.indexer.compressed_key_cache" for source in sources], compressed),
+        KVCacheGroupSpec(["model.layers.0.linear_attn"], gdn),
+        KVCacheGroupSpec(
+            [f"model.draft.layers.{index}.self_attn.attn" for index in range(draft_count)],
+            SlidingWindowSpec(
+                block_size=256,
+                num_kv_heads=1,
+                head_size=64,
+                dtype=torch.bfloat16,
+                sliding_window=2048,
+                is_draft=True,
+            ),
+        ),
+    ]
+
+
 def _ungrouped_qwen_specs() -> dict[str, KVCacheSpec]:
     main = FullAttentionSpec(
         block_size=256,
@@ -241,6 +268,27 @@ def test_draft_sliding_window_layers_use_a_private_bank() -> None:
     assert descriptor.offset == 0
     assert descriptor.layer_stride == descriptor.size == 2 * draft_page_bytes
     assert descriptor.block_stride == draft_page_bytes
+
+
+def test_qsa_source_prefixes_are_normalized() -> None:
+    groups = _groups()
+    # Real checkpoints can register only some QSA owners with the
+    # language_model prefix; the source comparison must normalize them.
+    groups[1] = KVCacheGroupSpec(
+        [f"language_model.{name}" for name in groups[1].layer_names],
+        groups[1].kv_cache_spec,
+    )
+    assert build_qwen4_kv_cache_layout(groups, num_blocks=2) is not None
+
+
+def test_draft_layers_do_not_inflate_qsa_slot_count() -> None:
+    layout = build_qwen4_kv_cache_layout(_many_qsa_groups(), num_blocks=2)
+    assert layout is not None
+    assert layout.slot_count == 10
+    assert sum(owner.role == DRAFT for owner in layout.owners) == 5
+    shared_slot = layout.owner("model.layers.3.self_attn.attn").slot
+    draft_names = {owner.layer_name for owner in layout.owners if owner.role == DRAFT}
+    assert draft_names.isdisjoint(layout.slot_shared_by(shared_slot))
 
 
 def test_qwen4_cache_views_are_contiguous_and_advanced_index_is_bounded() -> None:
