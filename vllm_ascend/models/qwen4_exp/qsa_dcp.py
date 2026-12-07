@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Validate QSA DCP settings and build global read views for sharded pages."""
 
+from collections.abc import Callable
 from copy import copy
 from dataclasses import dataclass
 from math import lcm
@@ -67,11 +68,18 @@ def _page_budget(config, page: int, ratio: int) -> int:
     )
 
 
-def _workspace(count, world, unit, page, components, heads, width, dtype):
+def _workspace(count, world, unit, page, components, heads, width, dtype, page_budget):
     send = components * count
     receive = world * send
     scratch = send if unit % page == 0 else receive
-    (buffer,) = current_workspace_manager().get_simultaneous(((receive + scratch, page, heads, width), dtype))
+    manager = current_workspace_manager()
+    if components == 1:
+        # TopK reads compressed keys while the main gather reuses scratch.
+        shape = (world * page_budget, page, heads, width)
+        keys = manager.get_persistent(("qsa_dcp_keys", shape, dtype), shape, dtype)[:receive]
+        (temp,) = manager.get_simultaneous(((scratch, page, heads, width), dtype))
+        return (keys, temp) if unit % page == 0 else (temp, keys)
+    (buffer,) = manager.get_simultaneous(((receive + scratch, page, heads, width), dtype))
     return buffer.split((receive, scratch))
 
 
@@ -88,8 +96,9 @@ def reserve_qsa_gather_workspace(layer) -> None:
         (1, main_page, 2, layer.num_kv_heads, layer.head_dim, layer.kv_cache_torch_dtype),
         (compressed.compress_ratio, index_page, 1, 1, compressed.head_size, compressed.dtype),
     ):
+        budget = _page_budget(config, page, ratio)
         _workspace(
-            _page_budget(config, page, ratio),
+            budget,
             parallel.decode_context_parallel_size,
             parallel.cp_kv_cache_interleave_size // ratio,
             page,
@@ -97,6 +106,7 @@ def reserve_qsa_gather_workspace(layer) -> None:
             heads,
             width,
             dtype,
+            budget,
         )
 
 
@@ -107,19 +117,40 @@ class QSAGatherBatch:
     # Even a rank with no local queries contributes its owned history.
     views: list[tuple[slice, slice, Any]]
     interleave: int
+    page_budget: int
+    kv_blocks: torch.Tensor | None = None
 
-    def gather(self, *caches: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    def gather(self, *caches: torch.Tensor, topk: Callable[[], None] | None = None) -> tuple[torch.Tensor, ...]:
         group = get_dcp_group()
         page, heads, width = caches[0].shape[1:]
-        # Pack descriptor-backed pages directly, never flatten the persistent pool.
         count = self.blocks.numel()
         received, scratch = _workspace(
-            count, group.world_size, self.interleave, page, len(caches), heads, width, caches[0].dtype
+            count, group.world_size, self.interleave, page, len(caches), heads, width, caches[0].dtype, self.page_budget
         )
         send = scratch[: count * len(caches)]
-        for cache, dst in zip(caches, send.split(count), strict=True):
-            torch.index_select(as_byte_view(cache), 0, self.blocks, out=as_byte_view(dst))
-        all_gather_async(as_byte_view(send), group, output=as_byte_view(received), async_op=False)
+        # make_qsa_kernel_page_cache stores K0,V0,K1,V1,... in a single slab.
+        # Selecting from either strided plane repacks the whole layer on NPU.
+        key = caches[0]
+        size = page * heads * width
+        if (
+            self.kv_blocks is not None
+            and len(caches) == 2
+            and key.stride() == caches[1].stride() == (2 * size, heads * width, width, 1)
+            and key.untyped_storage().data_ptr() == caches[1].untyped_storage().data_ptr()
+            and caches[1].storage_offset() == key.storage_offset() + size
+        ):
+            pages = key.as_strided((2 * key.size(0), page, heads, width), (size, heads * width, width, 1))
+            torch.index_select(as_byte_view(pages), 0, self.kv_blocks, out=as_byte_view(send))
+        else:
+            for cache, dst in zip(caches, send.split(count), strict=True):
+                torch.index_select(as_byte_view(cache), 0, self.blocks, out=as_byte_view(dst))
+        _, work = all_gather_async(as_byte_view(send), group, output=as_byte_view(received), async_op=topk is not None)
+        if topk is not None:
+            try:
+                topk()
+            finally:
+                # Join before reading received pages or reusing either buffer.
+                work.wait()
         if self.interleave % page == 0:
             # Each view starts at its component, and the read table skips other
             # components between ranks. No copy after AllGather.
@@ -157,7 +188,8 @@ def qsa_gather_batches(common, config, metadata, page: int, ratio: int = 1) -> l
     alignment = lcm(unit, page)
     pages = ((largest.clamp_min(1) + alignment - 1) // alignment * (alignment // page)).numpy()
     used = ((largest + page - 1) // page).numpy()
-    groups = split_prefill_chunks(torch.from_numpy(pages), _page_budget(config, page, ratio))
+    page_budget = _page_budget(config, page, ratio)
+    groups = split_prefill_chunks(torch.from_numpy(pages), page_budget)
     device = table.device
     offsets = common.query_start_loc_cpu
     plans = []
@@ -207,5 +239,10 @@ def qsa_gather_batches(common, config, metadata, page: int, ratio: int = 1) -> l
             else:
                 view.query_start_loc = view.query_start_loc.long()
             views.append((slice(first, end), tokens, view))
-        plans.append(QSAGatherBatch(blocks, views, unit))
+        kv_blocks = None
+        if ratio == 1:
+            # Reuse the component-major send order across all main layers.
+            key_blocks = blocks * 2
+            kv_blocks = torch.cat((key_blocks, key_blocks + 1))
+        plans.append(QSAGatherBatch(blocks, views, unit, page_budget, kv_blocks))
     return plans
