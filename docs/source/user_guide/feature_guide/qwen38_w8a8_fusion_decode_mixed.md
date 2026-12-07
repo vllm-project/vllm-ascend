@@ -9,6 +9,10 @@
 另外完成 eager 对照，其中 AGMM 低并发和部分短混合负载有正收益，
 不能直接外推到 Full Decode 图。下文分开保留各组结果。
 
+后续按三类口径完成同机七组、3,171 个请求的补测，并从本节原始数据重算纯 decode
+稳定窗口，见 [纯 prefill、纯 decode 与自然文本 E2E 报告](qwen38_w8a8_fusion_three_scenarios.md)。
+新报告单独比较只放开 mixed 与全相位放开，避免把 Full Decode 的退化归因于 mixed。
+
 **当前分支仍只对纯 prefill 选择融合。** 下文的 decode/mixed 融合来自独立实验容器，
 临时放开相位判断，未修改分支的生产接线。算子可执行、性能收益和模型精度是分别验证的事项。
 
@@ -34,7 +38,11 @@
 此前 `199.203.1.3` 的不完整 decode 实验已停止并单独归档，不纳入本报告统计。
 [纯 prefill 性能](qwen38_w8a8_mmrs_prefill.md)是另一组实验。
 
-## FULL_DECODE_ONLY 正式性能对照
+## FULL_DECODE_ONLY 短输入完整请求对照
+
+本节的吞吐包含初始 prefill 与整批完成时间，属于短输入完整请求指标，
+不能直接称为纯 decode 吞吐。请求平均 TPOT 与排除首尾后的稳定窗口 ITL 分别报告，
+后者见上述三类报告中的历史独立算子表。
 
 所有模式使用相同 `FULL_DECODE_ONLY`、`compilation_config.mode=0`、
 `enable_npugraph_ex=false`，捕获尺寸为 2/8/32；没有启用 `enforce-eager`。
@@ -47,7 +55,7 @@ MMRS 组每图 80 个 MMRS，AGMM 组每图 16 个 AGMM，组合每图分别 16/
 真实请求观察到 `v2_replay:decode:FULL`；混合批次在本模式下执行 eager，
 metadata 与原生调用前日志确认相应融合实际命中 mixed。
 
-Decode 输入 32、输出 128，并发 1/8/32，每点三轮种子 42/43/44，
+短输入请求为输入 32、输出 128，并发 1/8/32，每点三轮种子 42/43/44，
 每轮先做同 shape 的 8-token 请求预热。共 45 个正式批次、615 个请求。
 混合负载使用下文长 anchor 定义：8 个输入 128/输出 256 的 anchor，
 16 个输入 4096/输出 128 的到达请求，间隔 100ms。每模式先完整预热一轮，
@@ -241,7 +249,7 @@ decode 输入 32、输出 16，并发 8/32，各一轮；三个 8-token smoke；
 均无这两类融合 kernel，不能声称已验证 PIECEWISE 融合性能。
 
 以上图模式结果属于执行与命中验证，尚未进行完整任务精度评测。
-`FULL_DECODE_ONLY` 正式性能对照见本文前部，所有对照使用相同编译配置。
+`FULL_DECODE_ONLY` 短输入完整请求对照见本文前部，所有对照使用相同编译配置。
 
 ## 原始证据与复现
 

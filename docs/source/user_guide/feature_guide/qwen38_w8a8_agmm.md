@@ -20,6 +20,11 @@ AllGather+Matmul。接线参考
 默认编译图未实际命中融合；eager 的部分正收益不能外推到 Full 图，且仍有模型数值差异。
 详见 [Decode 与混合批次实验](qwen38_w8a8_fusion_decode_mixed.md)。生产分支仍保留纯 prefill 限制。
 
+随后按纯 prefill、纯 decode 稳定窗口和自然文本 E2E 完成同机七组、3,171 个请求对照，
+见 [三类性能报告](qwen38_w8a8_fusion_three_scenarios.md)。当前 PR 组合的 E2E 基本持平；
+实验只放开 mixed、decode 仍回退时，C32 吞吐相对当前组合提升约 1.14%，
+Full Decode 融合则明显退化。该 mixed 小幅收益未改变生产接线，完整任务精度仍未验证。
+
 2026-12-04 将生产接线收窄为 QKV：FFN `gate_up_proj` 使用独立 AG 后
 QuantMatmul，`down_proj` 仍由原 MMRS 开关独立控制。GDN 输入投影保持原路径。
 原有开关名称和默认值不变，开启 AGMM 时只安装 QKV 输入投影。
