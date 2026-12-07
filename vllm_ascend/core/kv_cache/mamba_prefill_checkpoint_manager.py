@@ -49,7 +49,7 @@ def prepare_prefill_checkpoint(plan: MambaPrefillCheckpointPlan, request: Reques
 def take_mamba_prefill_checkpoints(
     manager: KVCacheManager, scheduled: dict[str, int]
 ) -> tuple[dict[int, dict[str, tuple[int, int]]], list[KVCacheBlock]]:
-    checkpoints = {}
+    checkpoints: dict[int, dict[str, tuple[int, int]]] = {}
     retained = []
     for group in manager.coordinator.single_type_managers:
         pending = getattr(group, "_pending_prefill_checkpoints", None)
