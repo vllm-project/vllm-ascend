@@ -25,25 +25,25 @@ from vllm.utils.hashing import sha256
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash, resolve_kv_cache_block_sizes
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
-from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
-    KVCacheConfig,
-    KVCacheGroupSpec,
-    MambaSpec,
-    SlidingWindowSpec,
-    UniformTypeKVCacheSpecs,
-)
+from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 from vllm.v1.structured_output import StructuredOutputManager
 
 from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config
 from tests.ut.kv_offload.utils import create_model_runner_output, create_vllm_config
+from vllm_ascend.core.kv_cache_compat import (
+    FullAttentionSpec,
+    KVCacheGroupSpec,
+    LegacyMambaSpec,
+    SlidingWindowSpec,
+    UniformTypeKVCacheSpecs,
+    register_all_kvcache_specs,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import pool_worker
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
     attention_transfer_window,
-    record_attention_compute_start,
+    record_attention_load_kv,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import AscendStoreCoordinator
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import (
@@ -184,7 +184,7 @@ def test_raw_tokens_hybrid_roundtrip(memory_store, recurrent_type, wrapped):
 
     full = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=8, dtype=torch.float32)
     recurrent = (
-        MambaSpec(
+        LegacyMambaSpec(
             block_size=32,
             shapes=((8,), (8,)),
             dtypes=(torch.float32, torch.float32),
@@ -310,6 +310,9 @@ def test_raw_tokens_hybrid_roundtrip(memory_store, recurrent_type, wrapped):
                     spec = specs[name]
                     group_id = layer % 2
                     worker.wait_for_layer_load(name)
+                    # This test bypasses wait_for_kv_layer_from_connector, which
+                    # normally releases the next layer's prefetch after the load.
+                    record_attention_load_kv()
                     # Validate restored bytes BEFORE simulating the next model operation.
                     if load_meta is not None:
                         stored_prefix = load_meta.load_spec.kvpool_store_skip_tokens or start
@@ -321,19 +324,16 @@ def test_raw_tokens_hybrid_roundtrip(memory_store, recurrent_type, wrapped):
                                     )
 
                     if isinstance(spec, MambaSpec):
-                        record_attention_compute_start()
-                        # Let an incorrectly early PUT finish before the state
-                        # update, so the warm request deterministically sees it.
-                        if layer in pool._attention_saved_layers:
-                            wait_until(pool.layer_save_finished_events[layer].is_set, pool)
                         # Conv/SSM updates happen inside recurrent attention.
                         compute(layer, blocks[group_id], start, end)
                     else:
                         # Full attention's cache scatter precedes the kernel.
                         compute(layer, blocks[group_id], start, end)
                         with attention_transfer_window():
-                            assert layer in pool._attention_saved_layers
+                            assert layer not in pool._attention_saved_layers
                     worker.save_kv_layer(name, caches[name], None)
+                    assert layer in pool._attention_saved_layers
+                pool.wait_for_previous_save()
                 assert pool.kv_send_thread.request_queue.unfinished_tasks == 0
             sending, recving = worker.get_finished(output.finished_req_ids)
             result = create_model_runner_output([request] if scheduled else [])

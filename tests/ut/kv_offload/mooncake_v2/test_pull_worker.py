@@ -1654,17 +1654,7 @@ def test_merged_mla_spans_copy_internal_padding_and_coalesce_only_full_pages(
     dst_chunks: list[npt.NDArray[np.uint64]] = []
     length_chunks: list[npt.NDArray[np.uint64]] = []
     thread._append_spec_transfer_addresses(
-        0,
-        0,
-        0,
-        1,
-        1,
-        1,
-        {(0, 0): [("request", [2, 3], [0, 1])]},
-        remote,
-        src_chunks,
-        dst_chunks,
-        length_chunks,
+        0, 0, 0, 1, 1, 1, {(0, 0): [("request", [2, 3], [0, 1])]}, remote, src_chunks, dst_chunks, length_chunks
     )
     src, dst, lengths = _flatten_chunks(src_chunks, dst_chunks, length_chunks)
     if local_stride == remote_stride == block_len:
