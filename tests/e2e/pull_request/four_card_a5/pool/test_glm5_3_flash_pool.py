@@ -70,8 +70,7 @@ POOL_ENV = {
     "OMP_NUM_THREADS": "10",
     "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
 }
-# The 8-die pod exposes the on-board UBOE plane even though the out-of-frame
-# CLOS plane is not usable on a single node.
+# No full-mesh override: the local DMA data plane needs no peer mesh.
 MEMCACHE_ENV: dict[str, str] = {}
 MOONCAKE_ENV = {
     "ASCEND_GLOBAL_RESOURCE_CONFIG": '{"comm_resource_config.link_priority":"PEER2PEER"}',
@@ -100,8 +99,9 @@ def _build_pool_config(backend: str) -> MemcacheKVPoolConfig | MooncakeKVPoolCon
             "local": {
                 "ock.mmc.log_level": "error",
                 "ock.mmc.local_service.world_size": 256,
-                # 950PR/950DT reach the pool over UBOE; CLOS is unreachable.
-                "ock.mmc.local_service.protocol": "device_uboe",
+                # The A5 CI image rejects device_uboe and CLOS is unreachable;
+                # use the local DMA data plane.
+                "ock.mmc.local_service.protocol": "device_sdma",
                 "ock.mmc.local_service.dram.size": "4GB",
             },
         },
