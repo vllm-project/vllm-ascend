@@ -334,19 +334,28 @@ RUN set -e; \
     export PIP_EXTRA_INDEX_URL="${ASCEND_INDEX_URL}"; \
     export VLLM_BATCH_INVARIANT=1; \
     set +u; for f in /usr/local/Ascend/cann/set_env.sh /usr/local/Ascend/ascend-toolkit/set_env.sh; do if [ -f "$f" ]; then . "$f"; fi; done; set -u; \
-    echo "INFO: ASCEND_HOME_PATH=${ASCEND_HOME_PATH:-<unset>} MAX_JOBS=${MAX_JOBS:-<unset>} SOC_VERSION=${SOC_VERSION}"; \
+    export PATH=/usr/local/bin:$PATH; \
+    if [ -x /usr/local/bin/g++ ]; then \
+        ln -sf /usr/local/bin/gcc /usr/local/bin/cc; \
+        ln -sf /usr/local/bin/g++ /usr/local/bin/c++; \
+        export CC=/usr/local/bin/gcc CXX=/usr/local/bin/g++; \
+        export CMAKE_C_COMPILER=/usr/local/bin/gcc CMAKE_CXX_COMPILER=/usr/local/bin/g++; \
+    fi; \
+    NPROC="$(nproc)"; \
+    echo "INFO: SOC_VERSION=${SOC_VERSION} ASCEND_HOME_PATH=${ASCEND_HOME_PATH:-<unset>} c++=$(c++ -dumpversion 2>/dev/null || echo '?') nproc=${NPROC} MAX_JOBS=${MAX_JOBS:-<unset>} mem=$(awk '/MemTotal/{printf "%d", $2/1024}' /proc/meminfo)MB"; \
     LOG=/tmp/vllm_ascend_install.log; \
-    if ! python3 -m pip install -e /vllm-workspace/vllm-ascend/ \
-            --extra-index-url "${PYTORCH_INDEX_URL}" >"$LOG" 2>&1; then \
-        echo "ERROR: vllm-ascend 安装/算子编译失败，关键错误："; \
-        grep -inE "error:|fatal error|undefined reference|No such file|cannot find|Killed|Segmentation|CMake Error" "$LOG" \
-            | tail -n 8 | cut -c1-200; \
-        echo "--- 日志尾部 ---"; \
-        tail -n 12 "$LOG" | cut -c1-200; \
+    if ! { python3 -m pip install -e /vllm-workspace/vllm-ascend/ \
+                --extra-index-url "${PYTORCH_INDEX_URL}" && \
+           python3 -m pip install concurrent-log-handler; } >"$LOG" 2>&1; then \
+        echo "ERROR: vllm-ascend 安装/算子编译失败"; \
+        echo "ERR_HITS=$(grep -c -iE 'error:|fatal error|undefined reference|CMake Error|Killed' "$LOG" || true)"; \
+        grep -n -iE 'error:|fatal error|undefined reference|CMake Error|Killed' "$LOG" \
+            | tail -n 3 | cut -c1-220 || true; \
+        tail -n 2 "$LOG" | cut -c1-220; \
         exit 1; \
     fi; \
-    python3 -m pip install concurrent-log-handler >>"$LOG" 2>&1; \
-    python3 -m pip cache purge || true
+    python3 -m pip cache purge || true; \
+    echo "INFO: vllm-ascend 安装完成"
 
 # 7) Rust 前端（vLLM 0.30 新增）：可选，构建失败不阻塞镜像（只缺 _rust_tool_parser）
 ENV RUSTUP_HOME=/usr/local/rustup \
