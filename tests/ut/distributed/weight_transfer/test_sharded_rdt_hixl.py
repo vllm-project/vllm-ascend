@@ -1,9 +1,11 @@
 """CPU contract tests; these do not establish CANN/NPU correctness."""
 
+import ast
 import importlib.util
 import sys
+import threading
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import pytest
@@ -215,3 +217,125 @@ def test_wait_polls_pending_then_consumes_completed_handle(session, monkeypatch)
     request = transport.read("source:2000", target, 4 * ALIGNMENT, 16)
     transport.wait(request)
     assert not transport._requests
+
+
+@pytest.mark.parametrize("close_fails", [False, True])
+def test_producer_shutdown_releases_ipc_only_after_safe_close(close_fails):
+    # Execute the actual producer lease/close methods without importing the
+    # device-only module. A live reader must block teardown before HIXL close.
+    tree = ast.parse((MODULE_DIR / "sharded_rdt_trainer.py").read_text(encoding="utf-8"))
+    server = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "_HixlProducerServer")
+    names = {"hixl_add_consumer", "hixl_remove_consumer", "shutdown"}
+    body: list[ast.stmt] = [node for node in server.body if isinstance(node, ast.FunctionDef) and node.name in names]
+    namespace: dict[str, Any] = {}
+    exec(compile(ast.Module(body=body, type_ignores=[]), "producer_lifecycle", "exec"), namespace)
+    producer_type = type("Producer", (), {name: namespace[name] for name in names})
+    producer = producer_type()
+    calls = []
+    producer._cache_cond = threading.Condition()
+    producer._serve_lock = threading.Lock()
+    producer._hixl_consumers = set()
+    producer._hixl_closing = False
+    cached_mapping = object()
+    producer._base_cache = {"ipc_handle": cached_mapping}
+
+    def close():
+        assert producer._base_cache == {"ipc_handle": cached_mapping}
+        calls.append("close")
+        if close_fails:
+            raise RuntimeError("HIXL disconnect failed")
+
+    producer._hixl = SimpleNamespace(close=close)
+    for name in ("_cache", "_gens", "_sharers", "_serve_rings", "_pack_dsts"):
+        setattr(producer, name, {})
+    producer.hixl_add_consumer("reader:1000")
+    with pytest.raises(RuntimeError, match="inference"):
+        producer.shutdown()
+    assert not calls
+    assert producer._base_cache == {"ipc_handle": cached_mapping}
+    producer.hixl_remove_consumer("reader:1000")
+    if close_fails:
+        with pytest.raises(RuntimeError, match="disconnect failed"):
+            producer.shutdown()
+        assert calls == ["close"]
+        assert producer._base_cache == {"ipc_handle": cached_mapping}
+        return
+    producer.shutdown()
+    assert calls == ["close"]
+    assert not producer._base_cache
+    with pytest.raises(RuntimeError, match="shutting down"):
+        producer.hixl_add_consumer("late-reader:2000")
+
+
+@pytest.mark.parametrize("active", [True, False])
+def test_ipc_export_resolves_current_npu_reducer(active):
+    tree = ast.parse((MODULE_DIR / "sharded_rdt_trainer.py").read_text(encoding="utf-8"))
+    reducer = next(
+        node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "_reduce_npu_tensor"
+    )
+    rebuild = object()
+    reductions = SimpleNamespace(reduce_tensor=lambda tensor: (object(), ()))
+    namespace: dict[str, Any] = {
+        "torch": SimpleNamespace(multiprocessing=SimpleNamespace(reductions=reductions)),
+        "rebuild_npu_tensor": rebuild,
+    }
+    exec(compile(ast.Module(body=[reducer], type_ignores=[]), "npu_reducer", "exec"), namespace)
+    # Simulate torch_npu replacing the reducer after this module was imported.
+    if active:
+        reductions.reduce_tensor = lambda tensor: (rebuild, ("npu handle",))
+        assert namespace["_reduce_npu_tensor"](object()) == (rebuild, ("npu handle",))
+    else:
+        with pytest.raises(RuntimeError, match="not active"):
+            namespace["_reduce_npu_tensor"](object())
+
+
+@pytest.mark.parametrize("supports_nixl,retry_fails", [(True, False), (False, False), (False, True)])
+def test_cpu_trainer_import_scopes_ray_transport_patch(monkeypatch, supports_nixl, retry_fails):
+    helper = load_file("hixl_cpu_import_test", Path(__file__).with_name("conftest.py"))
+    calls = []
+    imports = []
+
+    def method(*args, **kwargs):
+        if kwargs.get("tensor_transport") == "nixl" and not supports_nixl:
+            raise ValueError("Invalid tensor transport NIXL, must be one of ['OBJECT_STORE']")
+        calls.append(kwargs)
+        return lambda function: function
+
+    fake_ray = SimpleNamespace(method=method)
+    monkeypatch.setitem(sys.modules, "ray", fake_ray)
+    original_import = helper.importlib.import_module
+
+    def import_module(name, *args, **kwargs):
+        if name != "vllm.distributed.weight_transfer.sharded_rdt_trainer":
+            return original_import(name, *args, **kwargs)
+        imports.append(name)
+        fake_ray.method(tensor_transport="nixl", num_returns=1)(lambda: None)
+        fake_ray.method(tensor_transport="gloo", num_returns=2)(lambda: None)
+        if retry_fails:
+            raise RuntimeError("unrelated import failure")
+        return ModuleType(name)
+
+    monkeypatch.setattr(helper.importlib, "import_module", import_module)
+    if retry_fails:
+        with pytest.raises(RuntimeError, match="unrelated import failure"):
+            helper._import_trainer_without_nixl_transport()
+    else:
+        helper._import_trainer_without_nixl_transport()
+    assert fake_ray.method is method
+    assert len(imports) == (1 if supports_nixl else 2)
+    assert calls == [
+        {"tensor_transport": "nixl", "num_returns": 1} if supports_nixl else {"num_returns": 1},
+        {"tensor_transport": "gloo", "num_returns": 2},
+    ]
+
+
+def test_cpu_trainer_import_does_not_hide_other_value_errors(monkeypatch):
+    helper = load_file("hixl_cpu_import_error_test", Path(__file__).with_name("conftest.py"))
+    monkeypatch.setitem(sys.modules, "ray", SimpleNamespace())
+
+    def import_module(*args, **kwargs):
+        raise ValueError("invalid ownership metadata")
+
+    monkeypatch.setattr(helper.importlib, "import_module", import_module)
+    with pytest.raises(ValueError, match="invalid ownership metadata"):
+        helper._import_trainer_without_nixl_transport()
