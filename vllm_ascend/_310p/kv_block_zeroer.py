@@ -31,9 +31,8 @@ try:
     import torch_npu
 except ImportError:  # pragma: no cover - CPU-only test environments
     torch_npu = None
-
-_ACL_FORMAT_ND = 2
-_ACL_FORMAT_FRACTAL_NZ = 29
+else:
+    from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND, ACL_FORMAT_FRACTAL_NZ
 
 
 @cache
@@ -57,13 +56,13 @@ def _can_use_direct_memset(kv: torch.Tensor) -> tuple[bool, int]:
     if kv.storage_offset() != 0 or not kv.is_contiguous():
         return False, 0
     fmt = torch_npu.get_npu_format(kv)
-    if fmt == _ACL_FORMAT_FRACTAL_NZ:
+    if fmt == ACL_FORMAT_FRACTAL_NZ:
         # FRACTAL_NZ tiles the last two dims in 16x16 blocks; restricting to the
         # verified 4D 310P KV layout guarantees dim-0 is strictly outside the
         # fractalized axes, and 16-alignment avoids cross-block padding.
         if kv.ndim != 4 or kv.shape[-1] % 16 != 0 or kv.shape[-2] % 16 != 0:
             return False, 0
-    elif fmt != _ACL_FORMAT_ND:
+    elif fmt != ACL_FORMAT_FRACTAL_ND:
         return False, 0
     block_bytes = (kv.numel() // kv.shape[0]) * kv.element_size()
     if block_bytes <= 0 or kv.untyped_storage().nbytes() != kv.shape[0] * block_bytes:
