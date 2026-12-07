@@ -60,6 +60,41 @@ at::Tensor sgmv_expand_meta(at::Tensor &x, at::Tensor &weight, at::Tensor &lora_
     return y_out;
 }
 
+void gdn_recoverssm_compact_meta(
+    const at::Tensor &, const at::Tensor &, const at::Tensor &, const at::Tensor &,
+    const at::Tensor &, const at::Tensor &, const at::Tensor &, const at::Tensor &,
+    int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, bool) {}
+
+void gdn_recoverssm_verify_fp32_meta(
+    const at::Tensor &, const at::Tensor &, const at::Tensor &, const at::Tensor &,
+    const at::Tensor &, const at::Tensor &, const at::Tensor &, const at::Tensor &,
+    at::Tensor &, const at::Tensor &, const at::Tensor &, at::Tensor &,
+    int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t) {}
+
+void gdn_recoverssm_commit_fp32_meta(
+    at::Tensor &, const at::Tensor &, const at::Tensor &, const at::Tensor &,
+    const at::Tensor &, const at::Tensor &, const at::Tensor &, const at::Tensor &,
+    int64_t, int64_t, int64_t, int64_t, bool) {}
+
+void gdn_recoverssm_step_meta_meta(
+    const at::Tensor &, const at::Tensor &, at::Tensor &,
+    int64_t, int64_t, int64_t, int64_t, int64_t, int64_t) {}
+
+void gdn_recoverssm_pack_verify_meta(
+    const at::Tensor &, const at::Tensor &, const at::Tensor &, const at::Tensor &,
+    const at::Tensor &, const at::Tensor &, const at::Tensor &, at::Tensor &, at::Tensor &,
+    int64_t, int64_t, int64_t, int64_t, bool) {}
+
+void gdn_recoverssm_verify_bf16_cube_meta(
+    const at::Tensor &, const at::Tensor &, const at::Tensor &, const at::Tensor &,
+    at::Tensor &, at::Tensor &, const at::Tensor &, at::Tensor &, at::Tensor &,
+    const at::Tensor &, const at::Tensor &, int64_t, int64_t, int64_t, double, bool, int64_t) {}
+
+void gdn_recoverssm_commit_bf16_meta(
+    at::Tensor &, const at::Tensor &, const at::Tensor &, const at::Tensor &,
+    const at::Tensor &, const at::Tensor &, const at::Tensor &, const at::Tensor &,
+    int64_t, int64_t, int64_t, bool) {}
+
 std::tuple<at::Tensor &, at::Tensor &, at::Tensor &, at::Tensor &, at::Tensor &> mla_preprocess(
     const at::Tensor &hiddenState,
     const at::Tensor &wdqkv,
@@ -1815,6 +1850,14 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("bgmv_expand", &vllm_ascend::meta::bgmv_expand_meta);
     // Sgmv expand
     ops.impl("sgmv_expand", &vllm_ascend::meta::sgmv_expand_meta);
+    // GDN RecoverSSM pure AscendC kernels
+    ops.impl("gdn_recoverssm_compact", &vllm_ascend::meta::gdn_recoverssm_compact_meta);
+    ops.impl("gdn_recoverssm_verify_fp32", &vllm_ascend::meta::gdn_recoverssm_verify_fp32_meta);
+    ops.impl("gdn_recoverssm_commit_fp32", &vllm_ascend::meta::gdn_recoverssm_commit_fp32_meta);
+    ops.impl("gdn_recoverssm_step_meta", &vllm_ascend::meta::gdn_recoverssm_step_meta_meta);
+    ops.impl("gdn_recoverssm_pack_verify", &vllm_ascend::meta::gdn_recoverssm_pack_verify_meta);
+    ops.impl("gdn_recoverssm_verify_bf16_cube", &vllm_ascend::meta::gdn_recoverssm_verify_bf16_cube_meta);
+    ops.impl("gdn_recoverssm_commit_bf16", &vllm_ascend::meta::gdn_recoverssm_commit_bf16_meta);
     // MLA preprocess
     ops.impl("mla_preprocess", &vllm_ascend::meta::mla_preprocess);
 #endif
