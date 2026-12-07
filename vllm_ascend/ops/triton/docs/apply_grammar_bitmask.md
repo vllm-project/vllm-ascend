@@ -111,7 +111,12 @@
   按 `num_programs` 均分，每个 program 的任务数最多相差 1。当调用方省略 `BLOCK_SIZE`
   时默认取 `8192`。
 
-- 当前实现使用 `multibuffer=False`。
+- 当前实现使用 `multibuffer=False`，并由 `ApplyGrammarBitmaskKernel`（继承自
+  `AscendTritonJitKernel`）在 `kernel_warmup()` 阶段随 `kernel_config.enable_jit_warmup`
+  开关完成启动期预编译（自动按 `head_dtype` 回退 `model_config.dtype`、LM head padded
+  `logits_stride`、`vocab_size`、`bitmask_stride` 与
+  `structured_outputs_worker.mask_stride` 推导唯一编译键，跳过 310P 及未构造
+  `structured_outputs_worker` 的 runner）。
 
 - 当前 PR 的功能与性能验证范围为 Ascend A2 / A3；Ascend 950PR&950DT 系列产品的进一步 grid / tile 优化不在
   当前 PR 范围内。

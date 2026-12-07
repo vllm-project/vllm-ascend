@@ -16,12 +16,25 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 
+from dataclasses import dataclass
+from typing import Any
+
+import torch
+from vllm.model_executor.warmup.jit_warmup import kernel_launcher
+from vllm.model_executor.warmup.jit_warmup_triton_helper import (
+    LaunchSpec,
+    TritonWarmupTensor,
+    triton_scalar_specialization_rep,
+)
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend.ops.triton.ascend_jit_warmup import AscendTritonJitKernel
 from vllm_ascend.ops.triton.triton_utils import (
     get_vectorcore_num,
     init_device_properties_triton,
 )
+
+_DEFAULT_GRAMMAR_BITMASK_BLOCK_SIZE = 8192
 
 
 @triton.jit(do_not_specialize=["total_tasks"])
@@ -81,6 +94,152 @@ def _apply_grammar_bitmask_kernel_impl(
         tl.store(ptrs, tl.where(blocked, negative_inf, values), mask=valid)
 
 
+class ApplyGrammarBitmaskKernel(AscendTritonJitKernel["ApplyGrammarBitmaskKernel.CompileKey"]):
+    kernel = _apply_grammar_bitmask_kernel_impl
+    # Bind explicitly to avoid signature inspection on the eager hot path.
+    bind_launch_inputs = False
+
+    @dataclass(frozen=True)
+    class CompileKey:
+        logits_dtype: torch.dtype
+        logits_stride_rep: int
+        bitmask_stride_rep: int
+        vocab_size_rep: int
+        num_vocab_blocks: int
+        mask_stride: int
+        block_size: int
+
+    def dispatch(
+        self,
+        *,
+        logits_dtype: torch.dtype,
+        logits_stride: int,
+        bitmask_stride: int,
+        vocab_size: int,
+        mask_stride: int,
+        block_size: int,
+    ) -> CompileKey:
+        return self.CompileKey(
+            logits_dtype=logits_dtype,
+            logits_stride_rep=triton_scalar_specialization_rep(logits_stride),
+            bitmask_stride_rep=triton_scalar_specialization_rep(bitmask_stride),
+            vocab_size_rep=triton_scalar_specialization_rep(vocab_size),
+            num_vocab_blocks=triton.cdiv(vocab_size, block_size),
+            mask_stride=mask_stride,
+            block_size=block_size,
+        )
+
+    def get_warmup_keys(
+        self,
+        *,
+        logits_dtype: torch.dtype,
+        logits_stride: int,
+        bitmask_stride: int,
+        vocab_size: int,
+        mask_stride: int,
+        block_size: int = _DEFAULT_GRAMMAR_BITMASK_BLOCK_SIZE,
+    ) -> list[CompileKey]:
+        if vocab_size <= 0 or logits_stride <= 0 or bitmask_stride <= 0 or mask_stride <= 0 or block_size <= 0:
+            return []
+        return self._trace_dispatch(self.dispatch)(
+            logits_dtype=logits_dtype,
+            logits_stride=logits_stride,
+            bitmask_stride=bitmask_stride,
+            vocab_size=vocab_size,
+            mask_stride=mask_stride,
+            block_size=block_size,
+        )
+
+    def warmup_inputs(self, compile_key: CompileKey) -> dict[str, Any]:
+        # Compile-only metadata tensors (passed only to kernel.warmup, never launched).
+        # Upstream StructuredOutputsWorker allocates logits_indices, cu_num_logits, and
+        # grammar_bitmask as int32 tensors.
+        return dict(
+            logits_ptr=TritonWarmupTensor(
+                compile_key.logits_dtype,
+                aligned=True,
+                shape=(1, compile_key.vocab_size_rep),
+                strides=(compile_key.logits_stride_rep, 1),
+            ),
+            logits_stride=compile_key.logits_stride_rep,
+            logits_indices_ptr=TritonWarmupTensor(torch.int32, aligned=True, shape=(1,)),
+            cu_num_logits_ptr=TritonWarmupTensor(torch.int32, aligned=True, shape=(2,)),
+            bitmask_ptr=TritonWarmupTensor(
+                torch.int32,
+                aligned=True,
+                shape=(1, compile_key.bitmask_stride_rep),
+                strides=(compile_key.bitmask_stride_rep, 1),
+            ),
+            bitmask_stride=compile_key.bitmask_stride_rep,
+            vocab_size=compile_key.vocab_size_rep,
+            total_tasks=1,
+            NUM_VOCAB_BLOCKS=compile_key.num_vocab_blocks,
+            MASK_STRIDE=compile_key.mask_stride,
+            BLOCK_SIZE=compile_key.block_size,
+            grid=(1,),
+        )
+
+    @kernel_launcher
+    def __call__(
+        self,
+        logits_ptr: torch.Tensor,
+        logits_stride: int,
+        logits_indices_ptr: torch.Tensor,
+        cu_num_logits_ptr: torch.Tensor,
+        bitmask_ptr: torch.Tensor,
+        bitmask_stride: int,
+        vocab_size: int,
+        total_tasks: int,
+        NUM_VOCAB_BLOCKS: int,
+        MASK_STRIDE: int,
+        BLOCK_SIZE: int,
+        grid: tuple[int, ...],
+    ) -> LaunchSpec:
+        # Disable MULTIBUFFER to better utilize the UB buffer, which gives
+        # a significant performance improvement on A2/A3. It can be enabled
+        # again on A5.
+        return grid, dict(
+            logits_ptr=logits_ptr,
+            logits_stride=logits_stride,
+            logits_indices_ptr=logits_indices_ptr,
+            cu_num_logits_ptr=cu_num_logits_ptr,
+            bitmask_ptr=bitmask_ptr,
+            bitmask_stride=bitmask_stride,
+            vocab_size=vocab_size,
+            total_tasks=total_tasks,
+            NUM_VOCAB_BLOCKS=NUM_VOCAB_BLOCKS,
+            MASK_STRIDE=MASK_STRIDE,
+            BLOCK_SIZE=BLOCK_SIZE,
+            multibuffer=False,
+        )
+
+
+_APPLY_GRAMMAR_BITMASK_KERNEL = ApplyGrammarBitmaskKernel()
+
+
+def register_apply_grammar_bitmask_warmup(
+    *,
+    logits_dtype: torch.dtype,
+    logits_stride: int,
+    bitmask_stride: int,
+    vocab_size: int,
+    mask_stride: int,
+    block_size: int = _DEFAULT_GRAMMAR_BITMASK_BLOCK_SIZE,
+) -> None:
+    """Register the structured-output grammar bitmask kernel for startup JIT warmup.
+
+    No-op outside an active ``JitWarmupRegistry`` window or when any dimension is non-positive.
+    """
+    _APPLY_GRAMMAR_BITMASK_KERNEL.register_warmup(
+        logits_dtype=logits_dtype,
+        logits_stride=logits_stride,
+        bitmask_stride=bitmask_stride,
+        vocab_size=vocab_size,
+        mask_stride=mask_stride,
+        block_size=block_size,
+    )
+
+
 def apply_grammar_bitmask_npu(
     logits_ptr,
     logits_stride,
@@ -90,7 +249,7 @@ def apply_grammar_bitmask_npu(
     bitmask_stride,
     vocab_size,
     MASK_STRIDE,
-    BLOCK_SIZE=8192,
+    BLOCK_SIZE=_DEFAULT_GRAMMAR_BITMASK_BLOCK_SIZE,
 ):
     """Plain-callable launch adapter for the kernel dispatcher.
 
@@ -115,20 +274,17 @@ def apply_grammar_bitmask_npu(
     init_device_properties_triton()
     num_programs = min(get_vectorcore_num(), total_tasks)
 
-    # Disable MULTIBUFFER to better utilize the UB buffer, which gives
-    # a significant performance improvement on A2/A3. It can be enabled
-    # again on A5.
-    return _apply_grammar_bitmask_kernel_impl[(num_programs,)](
-        logits_ptr,
-        logits_stride,
-        logits_indices_ptr,
-        cu_num_logits_ptr,
-        bitmask_ptr,
-        bitmask_stride,
-        vocab_size,
-        total_tasks,
+    return _APPLY_GRAMMAR_BITMASK_KERNEL(
+        logits_ptr=logits_ptr,
+        logits_stride=logits_stride,
+        logits_indices_ptr=logits_indices_ptr,
+        cu_num_logits_ptr=cu_num_logits_ptr,
+        bitmask_ptr=bitmask_ptr,
+        bitmask_stride=bitmask_stride,
+        vocab_size=vocab_size,
+        total_tasks=total_tasks,
         NUM_VOCAB_BLOCKS=num_vocab_blocks,
         MASK_STRIDE=MASK_STRIDE,
         BLOCK_SIZE=BLOCK_SIZE,
-        multibuffer=False,
+        grid=(num_programs,),
     )
