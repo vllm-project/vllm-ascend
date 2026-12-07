@@ -727,11 +727,9 @@ if vllm_version_is("0.32.0"):
         full_mla_spec = kv_cache_groups[0].kv_cache_spec
         assert isinstance(full_mla_spec, UniformTypeKVCacheSpecs)
         layer_tuple_bytes = sum(_page_sizes(full_mla_spec))
-        num_layer_tuples = max(
-            _get_max_layers_per_page_size(group.kv_cache_spec)
-            for group in kv_cache_groups
-            if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs)
-        )
+        # Reuse the planner geometry so admission and pool sizing cannot drift:
+        # bucket slots plus the trailing MTP (draft) slots.
+        _, _, _, _, num_layer_tuples = _get_deepseek_v4_cache_layout(kv_cache_groups)
         return sum(
             num_layer_tuples * group.kv_cache_spec.max_memory_usage_pages(vllm_config) * layer_tuple_bytes
             for group in kv_cache_groups
@@ -771,11 +769,9 @@ else:
         full_mla_spec = kv_cache_groups[0].kv_cache_spec
         assert isinstance(full_mla_spec, UniformTypeKVCacheSpecs)
         layer_tuple_bytes = sum(_page_sizes(full_mla_spec))
-        num_layer_tuples = max(
-            _get_max_layers_per_page_size(group.kv_cache_spec)
-            for group in kv_cache_groups
-            if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs)
-        )
+        # Reuse the planner geometry so admission and pool sizing cannot drift:
+        # bucket slots plus the trailing MTP (draft) slots.
+        _, _, _, _, num_layer_tuples = _get_deepseek_v4_cache_layout(kv_cache_groups)
         return sum(
             num_layer_tuples * group.kv_cache_spec.max_memory_usage_pages(vllm_config) * layer_tuple_bytes
             for group in kv_cache_groups
