@@ -1,0 +1,8 @@
+pr: 24820
+entries:
+  - category: performance
+    text: >-
+      Eligible Kimi K3.1 DSpark C8 drafts on Ascend 950 can project historical
+      KV for five layers in a single matrix multiplication. Full-graph decode
+      with fine-grained LMHead TP can also reduce padded vocabulary projection rows.
+    hardware: [A5]
