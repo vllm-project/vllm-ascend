@@ -48,6 +48,9 @@ void ensure_context(unsigned long long device) {
 
 void create_and_map(unsigned long long device, ssize_t size, void* d_mem,
                     aclrtDrvMemHandle* p_memHandle) {
+  if (p_memHandle == nullptr) {
+    throw std::invalid_argument("CaMem physical handle storage is null");
+  }
   ensure_context(device);
   // Define memory allocation properties
   aclrtPhysicalMemProp prop = {};
@@ -160,9 +163,15 @@ __attribute__ ((visibility("default"))) void* my_malloc(ssize_t size, int device
                             std::to_string(error_code) + " " + __FILE__ + ":" + std::to_string(__LINE__));
   }
   size_t alignedSize = ((size + granularity - 1) / granularity) * granularity;
+  auto* p_memHandle = static_cast<aclrtDrvMemHandle*>(malloc(sizeof(aclrtDrvMemHandle)));
+  if (p_memHandle == nullptr) {
+    return nullptr;
+  }
+
   void *d_mem;
   error_code = aclrtReserveMemAddress(&d_mem, alignedSize, 0, nullptr, 0);
   if (error_code != 0) {
+    free(p_memHandle);
     if (error_code == ACL_ERROR_RT_MEMORY_ALLOCATION) {
       throw std::runtime_error("aclrtReserveMemAddress failed with acl error code: " + 
                               std::to_string(error_code) + "(OOM: Out of Memory, allocation failed) " + 
@@ -172,10 +181,6 @@ __attribute__ ((visibility("default"))) void* my_malloc(ssize_t size, int device
                               std::to_string(error_code) + " " + __FILE__ + ":" + std::to_string(__LINE__));
     }
   }
-  // allocate the aclrtDrvMemHandle
-  aclrtDrvMemHandle* p_memHandle =
-      (aclrtDrvMemHandle*)malloc(sizeof(aclrtDrvMemHandle));
-
   if (!g_python_malloc_callback) {
     throw std::runtime_error("my_malloc ERROR: g_python_malloc_callback not set." +
                             std::string(" ") + __FILE__ + ":" + std::to_string(__LINE__));
