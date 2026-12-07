@@ -14,7 +14,7 @@
 
 """Ascend QSA owner for Qwen3.8-Flash-Next with unified C8 format dispatch."""
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy
@@ -80,7 +80,7 @@ from .lightning_indexer import (
     qsa_select_paged_tokens_lightning_v2,
     quantize_indexer_rows,
 )
-from .qsa_dcp import qsa_gather_batches, reserve_qsa_gather_workspace
+from .qsa_dcp import QSAGatherBatch, qsa_gather_batches, reserve_qsa_gather_workspace
 from .topk_buffer import share_topk_buffer
 from .union_layout import UnionPageLayout, active_superset_page_bounds, fits_dense_page_budget, prepare_union_layout
 
@@ -348,6 +348,15 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
         """Run separate Ascend preparation with main's packed-input ABI."""
         del attn, qkv, slot_mapping, gate_out
+        selected, topk = self.prepare_topk(hidden_states, positions, out)
+        if topk is not None:
+            topk()
+        return selected, None
+
+    def prepare_topk(
+        self, hidden_states: torch.Tensor, positions: torch.Tensor, out: torch.Tensor | None
+    ) -> tuple[torch.Tensor, Callable[[], None] | None]:
+        """Prepare the shared selection buffer, deferring only the last DCP selection."""
         metadata = self._metadata()
         if metadata is None:
             if self.skip_topk and out is not None:
@@ -380,7 +389,14 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
             if out is None:
                 raise RuntimeError("QSA top-k reuse requires an output buffer")
             return out, None
-        return self._select(query[:num_tokens] if pcp_active else query, compressed_metadata, out), None
+        if pcp_active:
+            query = query[:num_tokens]
+        batches = getattr(compressed_metadata, "qsa_dcp_batches", None)
+        if batches is None:
+            return self._select(query, compressed_metadata, out), None
+        if out is None:
+            out = query.new_empty((query.shape[0], self.output_width), dtype=torch.int32)
+        return out, self._prepare_dcp_topk(query, batches, out)
 
     def project_qk(
         self,
@@ -485,24 +501,31 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
                 position_rows,
             )
 
+    def _prepare_dcp_topk(
+        self, query: torch.Tensor, batches: list[QSAGatherBatch], out: torch.Tensor
+    ) -> Callable[[], None] | None:
+        out.fill_(-1)
+        for batch in batches:
+            (keys,) = batch.gather(self.compressed_key_cache.kv_cache)
+
+            def select(batch=batch, keys=keys):
+                for _, tokens, view in batch.views:
+                    qsa_select_paged_tokens_lightning_v2(
+                        query[tokens], keys, view, self.token_topk, self.compress_ratio, out[tokens]
+                    )
+
+            # Earlier selections must finish before the next gather reuses keys.
+            if batch is batches[-1] and batch.views:
+                return select
+            select()
+        return None
+
     def _select(
         self,
         query: torch.Tensor,
         metadata: QSAIndexerMetadataProtocol,
         out: torch.Tensor | None,
     ) -> torch.Tensor:
-        batches = getattr(metadata, "qsa_dcp_batches", None)
-        if batches is not None:
-            if out is None:
-                out = query.new_empty((query.shape[0], self.output_width), dtype=torch.int32)
-            out.fill_(-1)
-            for batch in batches:
-                (keys,) = batch.gather(self.compressed_key_cache.kv_cache)
-                for _, tokens, view in batch.views:
-                    qsa_select_paged_tokens_lightning_v2(
-                        query[tokens], keys, view, self.token_topk, self.compress_ratio, out[tokens]
-                    )
-            return out
         keys = self.compressed_key_cache.kv_cache
         indexer_format = getattr(self, "qsa_indexer_format", None)
         if indexer_format is None:
@@ -629,6 +652,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         logical_positions: torch.Tensor | None = None,
         seq_lens: torch.Tensor | None = None,
         current_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+        dcp_topk: Callable[[], None] | None = None,
     ) -> torch.Tensor:
         if logical_positions is None or seq_lens is None:
             raise NotImplementedError(
@@ -644,6 +668,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
             logical_positions,
             seq_lens,
             current_kv,
+            dcp_topk,
         )
 
     def _dispatch_qsa(
@@ -657,6 +682,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         logical_positions: torch.Tensor,
         seq_lens: torch.Tensor,
         current_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+        dcp_topk: Callable[[], None] | None = None,
     ) -> torch.Tensor:
         """Run Union for planned prefill batches and format-specific GBSA otherwise."""
         num_tokens = attn_metadata.num_actual_tokens
@@ -670,7 +696,8 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         value_cache = canonicalize_singleton_dim_strides(value_cache)
         if batches is not None:
             for batch in batches:
-                keys, values = batch.gather(key_cache, value_cache)
+                keys, values = batch.gather(key_cache, value_cache, topk=dcp_topk)
+                dcp_topk = None
                 for reqs, tokens, view in batch.views:
                     qsa_gbsa_attention(
                         query[tokens],
@@ -1512,12 +1539,12 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 raise RuntimeError("Fused QSA preparation requires an output gate")
             gate.copy_(projected_gate.view_as(gate))
 
-        selected = self.indexer(
-            hidden_states,
-            positions,
-            self.topk_indices_buffer[:num_tokens],
-            attn=self,  # type: ignore[call-arg]
-        )[0]
+        selected = self.topk_indices_buffer[:num_tokens]
+        dcp_topk = None
+        if getattr(main_metadata, "qsa_dcp_batches", None):
+            selected, dcp_topk = self.indexer.prepare_topk(hidden_states, positions, selected)
+        else:
+            selected = self.indexer(hidden_states, positions, selected, attn=self)[0]  # type: ignore[call-arg]
         if selected.shape != (num_tokens, self.indexer.output_width):
             raise RuntimeError("QSA indexer returned an invalid selection shape")
         if query is None or key is None or value is None:
@@ -1552,6 +1579,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 logical_positions=side_metadata.logical_positions,
                 seq_lens=side_metadata.seq_lens,
                 current_kv=(write_key, write_value),
+                dcp_topk=dcp_topk,
             )
         maybe_save_kv_layer_to_connector(self.layer_name, list(self.kv_cache))
 
