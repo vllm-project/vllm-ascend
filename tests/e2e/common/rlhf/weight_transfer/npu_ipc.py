@@ -5,8 +5,8 @@
 
 Each trainer generates the full checkpoint locally; Gloo merges both devices'
 IPC handles. Full-target updates use level-2 sleep to free producer memory.
-Draft/target updates retain both models and pause scheduling during transfer,
-then compare each round with an independent startup-load reference.
+Draft updates retain both models and pause scheduling during transfer, then
+compare D1 with a cold load and restored D0 with the initial startup state.
 """
 
 import os
@@ -274,7 +274,7 @@ def _draft_ipc_trainer_peer(local_rank, speculative_case, update_plan, server_ur
 
 @contextmanager
 def _draft_ipc_transfer_context(server, updates, *, speculative_case):
-    """Keep both producer ranks alive through all three complete IPC transactions."""
+    """Keep both producer ranks alive through all complete IPC transactions."""
     rendezvous = f"tcp://127.0.0.1:{get_open_port()}"
     update_plan = tuple((role, source.seed) for role, source, _ in updates)
     peer = mp.spawn(
@@ -297,7 +297,7 @@ def _draft_ipc_transfer_context(server, updates, *, speculative_case):
 
         yield partial(_send_draft_ipc_update, client, engine)
         if not peer.join(timeout=CONTROL_TIMEOUT):
-            raise TimeoutError("Draft IPC trainer peer did not exit after D1/T1/D2")
+            raise TimeoutError("Draft IPC trainer peer did not exit after weight updates")
     finally:
         try:
             if engine is not None:
@@ -329,4 +329,5 @@ def run_draft_npu_ipc_weight_transfer(tmp_path, monkeypatch, speculative_case):
         inference_device_index=INFERENCE_DEVICE_INDEX,
         trainer_device_index=INFERENCE_DEVICE_INDEX,
         transfer_context=partial(_draft_ipc_transfer_context, speculative_case=speculative_case),
+        draft_only=True,
     )

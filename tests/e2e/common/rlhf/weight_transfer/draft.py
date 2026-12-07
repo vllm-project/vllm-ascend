@@ -145,8 +145,9 @@ def run_draft_weight_transfer(
     trainer_device_index: int,
     transfer_context: TransferContext,
     reload_mode: str = "layerwise",
+    draft_only: bool = False,
 ) -> None:
-    """Compare draft D1 -> target T1 -> draft D2 with three cold references."""
+    """Check updates against cold loading; draft-only runs restore the initial state."""
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
     torch.npu.set_device(trainer_device_index)
     device = torch.device("npu", trainer_device_index)
@@ -156,15 +157,23 @@ def run_draft_weight_transfer(
         snapshot_download(case.model, allow_file_pattern=["*.json"], local_files_only=False)
     initial_source = FixedRandomWeightSource(case, device, seed=0, draft_case=draft_case, draft_seed=0)
     first_draft_updated = FixedRandomWeightSource(case, device, seed=0, draft_case=draft_case, draft_seed=1)
-    target_updated = FixedRandomWeightSource(case, device, seed=1, draft_case=draft_case, draft_seed=1)
-    second_draft_updated = FixedRandomWeightSource(case, device, seed=1, draft_case=draft_case, draft_seed=2)
+    assert initial_source.draft_source is not None
     assert first_draft_updated.draft_source is not None
-    assert second_draft_updated.draft_source is not None
-    updates = (
-        ("draft", first_draft_updated.draft_source, "draft-1"),
-        ("target", target_updated, "target"),
-        ("draft", second_draft_updated.draft_source, "draft-2"),
-    )
+    reference_sources = (("draft-1", first_draft_updated),)
+    updates: DraftUpdates = (("draft", first_draft_updated.draft_source, "draft-1"),)
+    if draft_only:
+        # Normal startup already provides an independent oracle for restoring D0.
+        # One additional cold load covers D1; target updates have their own lanes.
+        updates += (("draft", initial_source.draft_source, "initial"),)
+    else:
+        target_updated = FixedRandomWeightSource(case, device, seed=1, draft_case=draft_case, draft_seed=1)
+        second_draft_updated = FixedRandomWeightSource(case, device, seed=1, draft_case=draft_case, draft_seed=2)
+        assert second_draft_updated.draft_source is not None
+        reference_sources += (("target", target_updated), ("draft-2", second_draft_updated))
+        updates += (
+            ("target", target_updated, "target"),
+            ("draft", second_draft_updated.draft_source, "draft-2"),
+        )
     env_dict = {
         "VLLM_SERVER_DEV_MODE": "1",
         "VLLM_RELOAD_MODE": reload_mode,
@@ -199,11 +208,7 @@ def run_draft_weight_transfer(
             yield server
 
     references = {}
-    for role, source in (
-        ("draft-1", first_draft_updated),
-        ("target", target_updated),
-        ("draft-2", second_draft_updated),
-    ):
+    for role, source in reference_sources:
         with start_server(source) as server:
             _, references[role], _ = collect_draft_observation(server, case, tensor_parallel_size=tensor_parallel_size)
             (tmp_path / f"{role}-reference.json").write_text(json.dumps(references[role], indent=2))
@@ -217,7 +222,7 @@ def run_draft_weight_transfer(
         if not enforce_eager:
             previous_graph_execution = _worker_results(server, "start_graph_execution_capture", tensor_parallel_size)
         try:
-            before, _, original_runtime = collect_draft_observation(
+            before, references["initial"], original_runtime = collect_draft_observation(
                 server, case, tensor_parallel_size=tensor_parallel_size, capture_graphs=not enforce_eager
             )
             if not enforce_eager:

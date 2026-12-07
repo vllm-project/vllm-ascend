@@ -4,6 +4,7 @@
 """CPU checks for the two IPC producers used by draft weight-transfer E2E tests."""
 
 import os
+from contextlib import contextmanager, nullcontext
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call
@@ -11,9 +12,10 @@ from unittest.mock import MagicMock, call
 import pytest
 import torch
 
-from tests.e2e.common.rlhf.weight_transfer import npu_ipc
+from tests.e2e.common.rlhf.weight_transfer import draft, npu_ipc
+from tests.e2e.common.rlhf.weight_transfer.case import QWEN3_EAGLE3_CASE
 
-UPDATE_PLAN = (("draft", 101), ("target", 202), ("draft", 303))
+UPDATE_PLAN = (("draft", 101), ("draft", 202))
 
 
 def test_draft_ipc_sets_serialization_and_graph_mode(monkeypatch, tmp_path):
@@ -24,13 +26,92 @@ def test_draft_ipc_sets_serialization_and_graph_mode(monkeypatch, tmp_path):
         npu_ipc,
         "run_draft_weight_transfer",
         lambda *args, **kwargs: observed.append(
-            (os.environ["VLLM_ALLOW_INSECURE_SERIALIZATION"], kwargs["enforce_eager"])
+            (os.environ["VLLM_ALLOW_INSECURE_SERIALIZATION"], kwargs["enforce_eager"], kwargs["draft_only"])
         ),
     )
 
     npu_ipc.run_draft_npu_ipc_weight_transfer(tmp_path, monkeypatch, object())
 
-    assert observed == [("1", False)]
+    assert observed == [("1", False, True)]
+
+
+@pytest.mark.parametrize("stale_restore", [False, True])
+def test_draft_only_runner_checks_restoration_with_two_server_starts(monkeypatch, tmp_path, stale_restore):
+    checkpoints, started, sent = {}, [], []
+
+    def make_source(case, device, *, seed, draft_case, draft_seed):
+        return SimpleNamespace(seed=seed, draft_source=SimpleNamespace(seed=draft_seed))
+
+    @contextmanager
+    def checkpoint(source):
+        path = str(tmp_path / f"checkpoint-{source.seed}-{source.draft_source.seed}")
+        checkpoints[path] = source
+        yield path
+
+    @contextmanager
+    def server(checkpoint, **kwargs):
+        model = SimpleNamespace(seed=checkpoints[checkpoint].draft_source.seed)
+        started.append(model.seed)
+        yield model
+
+    def observe(server, case, **kwargs):
+        snapshots = [
+            {
+                role: {"weight": {"digest": str(server.seed if role == "draft" else 0), "data_ptr": rank}}
+                for role in ("target", "draft")
+            }
+            for rank in range(2)
+        ]
+        observation = {
+            "parameters": [draft.parameter_digests(snapshot) for snapshot in snapshots],
+            "generation": [server.seed],
+            "draft_outputs": [[server.seed]],
+            "context_projections": [{}, {}],
+        }
+        return snapshots, observation, {"projection_addresses": [{}, {}]}
+
+    @contextmanager
+    def transfer_context(server, updates):
+        def send(role, source):
+            assert role == "draft"
+            sent.append(source.seed)
+            if not (stale_restore and source.seed == 0):
+                server.seed = source.seed
+
+        yield send
+
+    monkeypatch.setattr(draft.envs, "VLLM_USE_MODELSCOPE", False)
+    monkeypatch.setattr(
+        draft,
+        "torch",
+        SimpleNamespace(npu=SimpleNamespace(set_device=MagicMock()), device=lambda *_: torch.device("cpu")),
+    )
+    monkeypatch.setattr(draft, "FixedRandomWeightSource", make_source)
+    monkeypatch.setattr(draft, "fixed_startup_checkpoint", checkpoint)
+    monkeypatch.setattr(draft, "rlhf_server", server)
+    monkeypatch.setattr(draft, "draft_serve_args", MagicMock(return_value=[]))
+    monkeypatch.setattr(draft, "wait_for_free_device_memory", MagicMock())
+    monkeypatch.setattr(draft, "collect_draft_observation", observe)
+    monkeypatch.setattr(draft, "post_control", MagicMock())
+    monkeypatch.setattr(draft, "_worker_results", MagicMock(return_value=[QWEN3_EAGLE3_CASE.draft_architecture] * 2))
+    expected = (
+        pytest.raises(AssertionError, match="draft update 2 differs from startup") if stale_restore else nullcontext()
+    )
+    with expected:
+        draft.run_draft_weight_transfer(
+            tmp_path,
+            monkeypatch,
+            enforce_eager=True,
+            speculative_case=QWEN3_EAGLE3_CASE,
+            backend="npu_ipc",
+            tensor_parallel_size=2,
+            inference_device_index=0,
+            trainer_device_index=0,
+            transfer_context=transfer_context,
+            draft_only=True,
+        )
+    assert started == [1, 0]
+    assert sent == [1, 0]
 
 
 @pytest.fixture
@@ -82,7 +163,7 @@ def ipc_runtime(monkeypatch):
         cpu_device=cpu_device,
         case=SimpleNamespace(draft=object(), target=object()),
         updates=tuple(
-            (role, SimpleNamespace(seed=seed), label) for (role, seed), label in zip(UPDATE_PLAN, ("D1", "T1", "D2"))
+            (role, SimpleNamespace(seed=seed), label) for (role, seed), label in zip(UPDATE_PLAN, ("D1", "D0"))
         ),
         server=SimpleNamespace(url_root="http://unused-server"),
         rendezvous=f"tcp://127.0.0.1:{port}",
@@ -109,9 +190,7 @@ def test_draft_ipc_peer_rebuilds_each_update_on_its_rollout_device(monkeypatch, 
     runtime.torch.npu.set_device.assert_called_once_with(device_index)
     assert runtime.torch.device.call_args_list == [call("npu", device_index)] * len(UPDATE_PLAN)
     assert source_factory.call_args_list == [
-        call(runtime.case.draft, runtime.cpu_device, seed=UPDATE_PLAN[0][1]),
-        call(runtime.case.target, runtime.cpu_device, seed=UPDATE_PLAN[1][1]),
-        call(runtime.case.draft, runtime.cpu_device, seed=UPDATE_PLAN[2][1]),
+        call(runtime.case.draft, runtime.cpu_device, seed=seed) for _, seed in UPDATE_PLAN
     ]
     runtime.distributed.init_process_group.assert_called_once_with(
         "gloo",
