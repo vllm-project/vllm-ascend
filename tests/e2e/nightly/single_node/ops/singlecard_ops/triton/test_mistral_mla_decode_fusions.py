@@ -14,7 +14,6 @@ from vllm_ascend.ops.triton.mistral.mla_q import try_ssmax_split_rope
 pytestmark = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Production fusion requires A5")
 
 
-
 def assert_bf16_accuracy(actual, expected):
     """Apply both BF16 criteria in the Triton contribution guide."""
     assert actual.shape == expected.shape and actual.dtype == expected.dtype == torch.bfloat16
@@ -129,7 +128,19 @@ def test_mla_layouts_and_input_immutability(tokens, heads, scalar_dtype, padded)
         torch.testing.assert_close(value, snapshot, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("kind", ["empty", "too_many_tokens", "query_dtype", "query_layout", "rope_shape"])
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "empty",
+        "too_many_tokens",
+        "query_dtype",
+        "query_layout",
+        "rope_shape",
+        "logs_dtype",
+        "slope_dtype",
+        "bias_dtype",
+    ],
+)
 def test_mla_query_fallback_preserves_inputs(kind):
     query, _, logs, slope, bias, cosine, sine = mla_inputs(
         9 if kind == "too_many_tokens" else 3, 8, torch.float32, False
@@ -142,6 +153,12 @@ def test_mla_query_fallback_preserves_inputs(kind):
         query = query.transpose(0, 1)
     elif kind == "rope_shape":
         cosine = cosine[..., :32]
+    elif kind == "logs_dtype":
+        logs = logs.half()
+    elif kind == "slope_dtype":
+        slope = slope.half()
+    elif kind == "bias_dtype":
+        bias = bias.half()
     args = (query, logs, slope, bias, cosine, sine)
     snapshots = [x.clone() for x in args]
     assert try_ssmax_split_rope(*args) is None
@@ -239,7 +256,9 @@ def test_indexer_fallback_has_no_side_effects(kind):
     elif kind == "dtype":
         args[0] = args[0].half()
     elif kind == "query_layout":
-        args[0] = args[0].transpose(0, 1)
+        query = args[0]
+        args[0] = query.transpose(0, 1).contiguous().transpose(0, 1)
+        assert args[0].shape == query.shape and not args[0].is_contiguous()
     elif kind == "heads":
         args[0] = args[0][:, :16]
     elif kind == "weights_layout":

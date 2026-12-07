@@ -70,7 +70,10 @@ def try_ssmax_split_rope(query, log_positions, weight, bias, cos, sin):
         or log_positions.shape != (tokens,)
         or weight.shape != (heads,)
         or bias.shape != (heads,)
-        or not all(x.device == query.device and x.is_contiguous() for x in (log_positions, weight, bias))
+        or not all(
+            x.device == query.device and x.is_contiguous() and x.dtype in (torch.float32, torch.bfloat16)
+            for x in (log_positions, weight, bias)
+        )
         or not all(
             x is not None
             and x.shape == (tokens, 1, 1, 64)
