@@ -52,6 +52,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     SizedDict,
     ensure_zmq_recv,
     ensure_zmq_send,
+    resolve_transfer_kernel_block_split,
     worker_rank_to_dcp_rank,
     zmq_ctx,
 )
@@ -795,19 +796,37 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                 transfer_block_ids = request_block_ids_by_spec.get(cache_key)
                 if transfer_block_ids is None:
                     group_index = self.group_indices[local_layer_index]
+                    local_block_size_scale = self.block_size_scales[local_layer_index][0]
+                    remote_block_size_scale = remote_metadata.block_size_scales[remote_layer_index][0]
                     if not isinstance(spec, MambaSpec):
-                        local_kernel_block_size = (
-                            self.layer_block_sizes[local_layer_index] // self.block_size_scales[local_layer_index][0]
-                        )
+                        local_kernel_block_size = self.layer_block_sizes[local_layer_index] // local_block_size_scale
                         remote_kernel_block_size = (
-                            remote_metadata.layer_block_sizes[remote_layer_index]
-                            // remote_metadata.block_size_scales[remote_layer_index][0]
+                            remote_metadata.layer_block_sizes[remote_layer_index] // remote_block_size_scale
                         )
-                        assert local_kernel_block_size == remote_kernel_block_size, (
+                        allow_split = isinstance(
+                            spec, (MLAAttentionSpec, SlidingWindowMLASpec, AscendSFAIndexerCacheSpec)
+                        ) and not is_circular_kv_cache_spec(spec)
+                        split = resolve_transfer_kernel_block_split(
+                            local_layer_block_size=self.layer_block_sizes[local_layer_index],
+                            local_block_size_scale=local_block_size_scale,
+                            remote_layer_block_size=remote_metadata.layer_block_sizes[remote_layer_index],
+                            remote_block_size_scale=remote_block_size_scale,
+                            local_block_strides=self.block_strides[local_layer_index],
+                            local_block_lens=self.block_lens[local_layer_index],
+                            local_block_shapes=self.block_shapes[local_layer_index],
+                            remote_block_strides=remote_metadata.block_strides[remote_layer_index],
+                            remote_block_lens=remote_metadata.block_lens[remote_layer_index],
+                            remote_block_shapes=remote_metadata.block_shapes[remote_layer_index],
+                            allow_split=allow_split,
+                        )
+                        assert split is not None, (
                             "MooncakeConnector does not support different local and remote kernel block size %s | %s.",
                             local_kernel_block_size,
                             remote_kernel_block_size,
                         )
+                        _, local_sub_blocks, remote_sub_blocks = split
+                        local_block_size_scale *= local_sub_blocks
+                        remote_block_size_scale *= remote_sub_blocks
                     transfer_block_ids = self._compute_group_block_ids(
                         request_id,
                         remote_tp_rank_groups,
@@ -821,8 +840,8 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                         request_metadata.local_num_prompt_tokens,
                         request_metadata.remote_num_prompt_tokens,
                         request_metadata.num_computed_tokens,
-                        self.block_size_scales[local_layer_index][0],
-                        remote_metadata.block_size_scales[remote_layer_index][0],
+                        local_block_size_scale,
+                        remote_block_size_scale,
                         spec,
                         selection_index,
                         remote_metadata.cp_kv_cache_interleave_size,
@@ -1188,6 +1207,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             (MLAAttentionSpec, SlidingWindowMLASpec, AscendSFAIndexerCacheSpec),
         )
         if transfer_whole_block:
+            allow_split = not is_circular_kv_cache_spec(spec)
             for (local_layer_index, remote_layer_index), transfer_entries in transfer_entries_by_layer.items():
                 local_base_addrs = self.kv_caches_base_addr[local_layer_index]
                 remote_base_addrs = remote_tp_metadata.kv_caches_base_addr[remote_layer_index]
@@ -1196,6 +1216,20 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                         f"Mooncake KV tensor count mismatch for layer {self.layer_names[local_layer_index]!r}: "
                         f"local={len(local_base_addrs)}, remote={len(remote_base_addrs)}"
                     )
+                split = resolve_transfer_kernel_block_split(
+                    local_layer_block_size=self.layer_block_sizes[local_layer_index],
+                    local_block_size_scale=self.block_size_scales[local_layer_index][0],
+                    remote_layer_block_size=remote_metadata.layer_block_sizes[remote_layer_index],
+                    remote_block_size_scale=remote_metadata.block_size_scales[remote_layer_index][0],
+                    local_block_strides=self.block_strides[local_layer_index],
+                    local_block_lens=self.block_lens[local_layer_index],
+                    local_block_shapes=self.block_shapes[local_layer_index],
+                    remote_block_strides=remote_metadata.block_strides[remote_layer_index],
+                    remote_block_lens=remote_metadata.block_lens[remote_layer_index],
+                    remote_block_shapes=remote_metadata.block_shapes[remote_layer_index],
+                    allow_split=allow_split,
+                )
+                _, local_sub_blocks, remote_sub_blocks = split if split is not None else (0, 1, 1)
                 for cache_index, (local_base_addr, remote_base_addr) in enumerate(
                     zip(local_base_addrs, remote_base_addrs)
                 ):
@@ -1208,10 +1242,12 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                                 f"{self.layer_names[local_layer_index]!r}, cache {cache_index}: "
                                 f"local={local_shape}, remote={remote_shape}"
                             )
-                    local_block_stride = self.block_strides[local_layer_index][cache_index]
-                    remote_block_stride = remote_metadata.block_strides[remote_layer_index][cache_index]
-                    local_block_len = self.block_lens[local_layer_index][cache_index]
-                    remote_block_len = remote_metadata.block_lens[remote_layer_index][cache_index]
+                    local_block_stride = self.block_strides[local_layer_index][cache_index] // local_sub_blocks
+                    remote_block_stride = (
+                        remote_metadata.block_strides[remote_layer_index][cache_index] // remote_sub_blocks
+                    )
+                    local_block_len = self.block_lens[local_layer_index][cache_index] // local_sub_blocks
+                    remote_block_len = remote_metadata.block_lens[remote_layer_index][cache_index] // remote_sub_blocks
                     if local_block_len != remote_block_len:
                         raise ValueError(
                             f"Mooncake whole-block length mismatch for layer "

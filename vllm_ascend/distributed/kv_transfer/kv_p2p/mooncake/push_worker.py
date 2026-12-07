@@ -43,6 +43,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     SizedDict,
     ensure_zmq_recv,
     ensure_zmq_send,
+    resolve_transfer_kernel_block_split,
     worker_rank_to_dcp_rank,
     zmq_ctx,
 )
@@ -587,9 +588,27 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         else:
             local_scale = self.transfer_metadata.block_size_scales[local_index][0]
             remote_scale = pp.block_size_scales[remote_index][0]
-            block_size = self.transfer_metadata.layer_block_sizes[local_index] // local_scale
-            if block_size != pp.layer_block_sizes[remote_index] // remote_scale:
+            allow_split = isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec)) and not is_circular_kv_cache_spec(
+                spec
+            )
+            split = resolve_transfer_kernel_block_split(
+                local_layer_block_size=self.transfer_metadata.layer_block_sizes[local_index],
+                local_block_size_scale=local_scale,
+                remote_layer_block_size=pp.layer_block_sizes[remote_index],
+                remote_block_size_scale=remote_scale,
+                local_block_strides=self.transfer_metadata.block_strides[local_index],
+                local_block_lens=self.transfer_metadata.block_lens[local_index],
+                local_block_shapes=self.transfer_metadata.block_shapes[local_index],
+                remote_block_strides=pp.block_strides[remote_index],
+                remote_block_lens=pp.block_lens[remote_index],
+                remote_block_shapes=pp.block_shapes[remote_index],
+                allow_split=allow_split,
+            )
+            if split is None:
                 raise ValueError("Push requires equal P/D kernel block sizes")
+            block_size, local_sub_blocks, remote_sub_blocks = split
+            local_scale *= local_sub_blocks
+            remote_scale *= remote_sub_blocks
             local_dcp_size, remote_dcp_size = self._get_layer_dcp_sizes(
                 layer_name, remote, tuple(params["consumer_rank"])
             )
@@ -658,6 +677,21 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         local_offset, remote_offset, heads = partition
         whole = isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec)) or is_circular_kv_cache_spec(spec)
         local = self.transfer_metadata
+        allow_split = isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec)) and not is_circular_kv_cache_spec(spec)
+        split = resolve_transfer_kernel_block_split(
+            local_layer_block_size=local.layer_block_sizes[local_index],
+            local_block_size_scale=local.block_size_scales[local_index][0],
+            remote_layer_block_size=pp.layer_block_sizes[remote_index],
+            remote_block_size_scale=pp.block_size_scales[remote_index][0],
+            local_block_strides=local.block_strides[local_index],
+            local_block_lens=local.block_lens[local_index],
+            local_block_shapes=local.block_shapes[local_index],
+            remote_block_strides=pp.block_strides[remote_index],
+            remote_block_lens=pp.block_lens[remote_index],
+            remote_block_shapes=pp.block_shapes[remote_index],
+            allow_split=allow_split,
+        )
+        _, local_sub_blocks, remote_sub_blocks = split if split is not None else (0, 1, 1)
 
         for req in batch.requests:
             if len(req.local_block_ids) != len(req.remote_block_ids):
@@ -674,8 +708,10 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         for cache_index, (local_addr, remote_addr) in enumerate(
             zip(local.kv_caches_base_addr[local_index], worker.kv_caches_base_addr[remote_index], strict=True)
         ):
-            local_len = local.block_lens[local_index][cache_index]
-            remote_len = pp.block_lens[remote_index][cache_index]
+            local_stride = local.block_strides[local_index][cache_index] // local_sub_blocks
+            remote_stride = pp.block_strides[remote_index][cache_index] // remote_sub_blocks
+            local_len = local.block_lens[local_index][cache_index] // local_sub_blocks
+            remote_len = pp.block_lens[remote_index][cache_index] // remote_sub_blocks
             if not whole:
                 local_len //= local.block_shapes[local_index][cache_index][0]
                 remote_len //= pp.block_shapes[remote_index][cache_index][0]
@@ -683,13 +719,9 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                 raise ValueError("P/D cache slice lengths differ")
             if not local_blocks.size:
                 continue
-            src_chunks.append(
-                local_blocks * np.uint64(local.block_strides[local_index][cache_index])
-                + np.uint64(local_addr + local_offset * local_len)
-            )
+            src_chunks.append(local_blocks * np.uint64(local_stride) + np.uint64(local_addr + local_offset * local_len))
             dst_chunks.append(
-                remote_blocks * np.uint64(pp.block_strides[remote_index][cache_index])
-                + np.uint64(remote_addr + remote_offset * remote_len)
+                remote_blocks * np.uint64(remote_stride) + np.uint64(remote_addr + remote_offset * remote_len)
             )
             length_chunks.append(np.full(local_blocks.size, local_len * heads, dtype=np.uint64))
         return concat_uint64_chunks(src_chunks), concat_uint64_chunks(dst_chunks), concat_uint64_chunks(length_chunks)
