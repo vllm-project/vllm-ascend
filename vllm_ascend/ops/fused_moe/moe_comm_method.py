@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from typing import cast
 
 import torch
+from vllm.config import get_current_vllm_config_or_none
 from vllm.distributed import get_ep_group
 from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig
@@ -46,6 +47,7 @@ from vllm_ascend.ops.fused_moe.token_dispatcher import (
     MoETokenDispatcher,
     TokenDispatcherWithAll2AllV,
     TokenDispatcherWithAllGather,
+    TokenDispatcherWithDeviceCounts,
     TokenDispatcherWithMC2,
 )
 from vllm_ascend.quantization.quant_type import QuantType
@@ -265,7 +267,15 @@ class AlltoAllCommImpl(MoECommMethod):
         return self.prepare_finalize.pad_and_split_input_ids(input_ids)  # type: ignore[attr-defined]
 
     def _get_token_dispatcher(self):
-        return TokenDispatcherWithAll2AllV(
+        config = get_current_vllm_config_or_none()
+        device_counts = (
+            config is not None
+            and config.lora_config is not None
+            and config.compilation_config.cudagraph_mode.has_full_cudagraphs()
+            and get_current_hardware_profile().supports(HardwareCapability.MOE_DEVICE_COUNT_ALLTOALLV)
+        )
+        dispatcher = TokenDispatcherWithDeviceCounts if device_counts else TokenDispatcherWithAll2AllV
+        return dispatcher(
             top_k=self.moe_config.experts_per_token,
             num_experts=self.moe_config.num_experts,
             num_local_experts=self.moe_config.num_local_experts,

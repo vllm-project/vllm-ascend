@@ -43,6 +43,7 @@ from vllm.model_executor.layers.fused_moe.experts.lora_context import MoELoRACon
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.lora.moe_dp import lora_ids_to_slots, lora_slots_to_ids
 from vllm_ascend.ops.fused_moe.moe_utils import async_all_to_all
 from vllm_ascend.utils import vllm_version_is
 
@@ -58,7 +59,13 @@ def has_lora(lora_context) -> bool:
     return lora_context is not None and not lora_context.punica_wrapper.no_lora
 
 
+def get_lora_indices(lora_context, num_tokens: int) -> torch.Tensor:
+    indices = lora_context.punica_wrapper.token_lora_indices[:num_tokens]
+    return torch.nn.functional.pad(indices, (0, num_tokens - indices.numel()), value=-1)
+
+
 def reset_lora_indices(lora_context) -> None:
+    lora_context.capacity_lora_indices = False
     for field in _MOE_LORA_INDEX_FIELDS:
         if hasattr(lora_context, field):
             delattr(lora_context, field)
@@ -77,8 +84,7 @@ def prepare_lora_indices(
 
     Caller must ensure ``lora_context`` is not ``None``.
     """
-    token_indices = lora_context.punica_wrapper.token_lora_indices
-    token_indices = token_indices[:num_tokens]
+    token_indices = get_lora_indices(lora_context, num_tokens)
     if pad_size > 0:
         token_indices = torch.nn.functional.pad(token_indices, (0, pad_size), value=-1)
     if tp_size > 1:
@@ -154,9 +160,11 @@ def all2all_lora_indices(
     if permuted is None:
         return
     lora_dtype = permuted.dtype
-    _, exchanged, handle = async_all_to_all(permuted, output_splits, input_splits, ep_group)
+    slot_ids = getattr(getattr(lora_context, "punica_wrapper", None), "moe_lora_slot_ids", None)
+    wire_indices = lora_slots_to_ids(permuted, slot_ids)
+    _, exchanged, handle = async_all_to_all(wire_indices, output_splits, input_splits, ep_group)
     handle.wait()
-    lora_context.exchanged_lora_indices = exchanged.to(lora_dtype)
+    lora_context.exchanged_lora_indices = lora_ids_to_slots(exchanged, slot_ids).to(lora_dtype)
 
 
 def sync_lora_context(quant_method, lora_context):
@@ -244,19 +252,17 @@ def _recover_moe_lora_routing_all2all(
     if exchanged_lora_indices is None:
         raise AssertionError("AlltoAll MoE LoRA requires exchanged_lora_indices in lora_context.")
 
-    # Build per-token expert IDs
-    expert_per_row = torch.repeat_interleave(
-        torch.arange(num_local_experts, device=group_list.device),
-        group_list,
-    )
-
     lora_per_row = exchanged_lora_indices.reshape(-1).to(torch.long)
-    if expert_per_row.numel() != lora_per_row.numel():
-        raise AssertionError(
-            "AlltoAll MoE LoRA routing metadata is misaligned: "
-            f"group_list describes {expert_per_row.numel()} rows, but "
-            f"received {lora_per_row.numel()} LoRA indices."
-        )
+    if not getattr(lora_context, "capacity_lora_indices", False):
+        expert_per_row = torch.repeat_interleave(torch.arange(num_local_experts, device=group_list.device), group_list)
+        if expert_per_row.numel() != lora_per_row.numel():
+            raise AssertionError("AlltoAll MoE LoRA routing metadata is misaligned.")
+        return expert_per_row, lora_per_row
+    # Physical rows belong to the capture bucket; counts describe its valid prefix.
+    rows = torch.arange(lora_per_row.numel(), device=group_list.device)
+    boundaries = group_list.cumsum(0)
+    expert_per_row = torch.searchsorted(boundaries, rows, right=True).clamp(max=num_local_experts - 1)
+    lora_per_row = torch.where(rows < boundaries[-1], lora_per_row, -1)
 
     return expert_per_row, lora_per_row
 
@@ -317,6 +323,7 @@ def moe_lora_apply_w2(lora_context, *, down_out, silu_out, lora_routing):
 @dataclass(slots=True)
 class AscendMoELoRAContext(MoELoRAContext):
     use_ep: bool = False
+    capacity_lora_indices: bool = False
     split_lora_indices: torch.Tensor | None = None
     permuted_lora_indices: torch.Tensor | None = None
     exchanged_lora_indices: torch.Tensor | None = None

@@ -38,6 +38,7 @@
 #include "mla_preprocess/mla_preprocess_torch_adpt.h"
 #endif
 #include "mc2/dispatch_ffn_combine/dispatch_ffn_combine_torch_adpt.h"
+#include "mc2/device_all_to_all_v/device_all_to_all_v_torch_adpt.h"
 #include "gmm/grouped_matmul_swiglu_quant_weight_nz_tensor_list/grouped_matmul_swiglu_quant_torch_adpt.h"
 #include "gmm/grouped_matmul_swiglu_quant_v2/grouped_matmul_swiglu_quant_v2_torch_adpt.h"
 #include "attention/sparse_flash_attention_vllm/sparse_flash_attention_vllm_torch_adpt.h"
@@ -3720,6 +3721,10 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     );
     ops.impl("npu_fused_sparse_attention_overlap", torch::kPrivateUse1,
              &vllm_ascend::npu_fused_sparse_attention_overlap);
+
+    ops.def("device_all_to_all_v(Tensor send, Tensor counts_and_offsets, Tensor(a!) recv, str group, int rank_size) -> ()");
+    ops.impl("device_all_to_all_v", torch::kPrivateUse1, &vllm_ascend::npu_device_all_to_all_v);
+    ops.impl("device_all_to_all_v", torch::kMeta, &vllm_ascend::meta_device_all_to_all_v);
 
     // Write logical region IDs into the caller-owned buffer without a dense score output.
     ops.def(

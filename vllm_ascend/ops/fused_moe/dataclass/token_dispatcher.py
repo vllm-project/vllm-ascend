@@ -64,6 +64,16 @@ class MoEAllToAllCombineMetadata:
 
 
 @dataclass(frozen=True, slots=True)
+class MoEDeviceAllToAllCombineMetadata:
+    counts_and_offsets: torch.Tensor
+    local_inverse: torch.Tensor
+    expert_inverse: torch.Tensor
+    valid_rows: torch.Tensor
+    topk_weights: torch.Tensor
+    hidden_shape: torch.Size
+
+
+@dataclass(frozen=True, slots=True)
 class MoETokenDispatchInput:
     """Input to token dispatch."""
 

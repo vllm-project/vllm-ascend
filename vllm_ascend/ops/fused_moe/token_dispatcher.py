@@ -30,7 +30,7 @@ from vllm.distributed.parallel_state import get_ep_group
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.ascend_forward_context import get_mc2_tokens_capacity
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX, get_mc2_tokens_capacity
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_mc2_group
@@ -40,15 +40,18 @@ from vllm_ascend.lora.fused_moe import (
     postprocess_lora_indices,
     preprocess_lora_indices,
 )
+from vllm_ascend.lora.moe_dp import lora_ids_to_slots, lora_slots_to_ids
 from vllm_ascend.lora.quant_moe import validate_quant_moe_lora_activation_input
 from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import (
     MoEAllGatherCombineMetadata,
     MoEAllToAllCombineMetadata,
+    MoEDeviceAllToAllCombineMetadata,
     MoEMC2CombineMetadata,
     MoETokenDispatchInput,
     MoETokenDispatchOutput,
     TMoECombineMetadata,
 )
+from vllm_ascend.ops.fused_moe.device_counts import counts_and_offsets, expert_permutation, receive_capacity
 from vllm_ascend.ops.fused_moe.moe_utils import async_all_to_all, gather_from_sequence_parallel_region
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg, get_dynamic_mx_quant_scale_alg
@@ -809,3 +812,100 @@ class TokenDispatcherWithAll2AllV(MoETokenDispatcher[MoEAllToAllCombineMetadata]
         )
         output = output.view(combine_metadata.hidden_shape)
         return output
+
+
+class TokenDispatcherWithDeviceCounts(TokenDispatcherWithAll2AllV):
+    """AlltoAllV with graph-sized storage and device-sized communication.
+
+    Selection is fixed by the shared model configuration, so eager prefill,
+    captured decode and locally idle ranks use the same wire protocol.
+    """
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.attention_tp_size = get_current_vllm_config().parallel_config.tensor_parallel_size
+        if not hasattr(torch.ops._C_ascend, "device_all_to_all_v"):
+            raise RuntimeError("Device-count AlltoAllV requires rebuilding the vLLM-Ascend custom operators.")
+
+    def token_dispatch(self, token_dispatch_input: MoETokenDispatchInput):
+        if token_dispatch_input.quant.is_quant:
+            raise NotImplementedError("Device-count AlltoAllV FULL graphs currently support unquantized MoE weights.")
+        hidden = token_dispatch_input.hidden_states
+        topk_ids = token_dispatch_input.topk_ids
+        # This CPU bucket metadata is coordinated before model execution;
+        # no layer reads NPU routing counts to establish receive capacity.
+        max_tokens = _EXTRA_CTX.max_tokens_across_dp
+        if max_tokens is None:
+            raise RuntimeError("Device-count AlltoAllV requires a coordinated DP token bucket.")
+        max_source_tokens = max(hidden.shape[0], (max_tokens + self.attention_tp_size - 1) // self.attention_tp_size)
+        capacity = receive_capacity(max_source_tokens, self.ep_size, self.top_k, self.num_local_experts)
+        histogram = torch.histc(topk_ids, bins=self.num_experts, min=0, max=self.num_experts).to(torch.int64)
+        histograms = gather_from_sequence_parallel_region(histogram, group=self.ep_group).reshape(
+            self.ep_size, self.num_experts
+        )
+        counts, local_counts = counts_and_offsets(histograms, self.ep_rank, self.num_local_experts)
+        if topk_ids.numel() > 0:
+            send, local_inverse = torch_npu.npu_moe_token_permute(
+                hidden.reshape(-1, hidden.shape[-1]), topk_ids, num_out_tokens=topk_ids.numel()
+            )
+        else:
+            send = hidden.new_empty((1, hidden.shape[-1]))
+            local_inverse = torch.empty(0, dtype=torch.int32, device=hidden.device)
+        recv = hidden.new_empty((capacity, hidden.shape[-1]))
+        torch.ops._C_ascend.device_all_to_all_v(send, counts, recv, self.moe_all_to_all_group_name, self.ep_size)
+        order, valid = expert_permutation(local_counts, capacity)
+        recv = torch.where(valid.unsqueeze(1), recv, 0)[order]
+
+        if self.lora_context is not None:
+            split = self.lora_context.split_lora_indices
+            if split is None or split.numel() != hidden.shape[0]:
+                raise AssertionError("LoRA token metadata must match the source hidden-state rows.")
+            slot_ids = getattr(self.lora_context.punica_wrapper, "moe_lora_slot_ids", None)
+            if self.ep_size > self.attention_tp_size and slot_ids is None:
+                raise RuntimeError("Cross-DP AlltoAllV requires the MoE LoRA residency coordinator.")
+            source_rows = torch.argsort(local_inverse.reshape(-1).long()) // self.top_k
+            wire = lora_slots_to_ids(split, slot_ids)[source_rows].reshape(-1, 1).contiguous()
+            if wire.shape[0] == 0:
+                wire = torch.full((1, 1), -1, dtype=torch.int64, device=hidden.device)
+            received_ids = torch.empty((capacity, 1), dtype=torch.int64, device=hidden.device)
+            torch.ops._C_ascend.device_all_to_all_v(
+                wire, counts, received_ids, self.moe_all_to_all_group_name, self.ep_size
+            )
+            received_ids = torch.where(valid, received_ids.reshape(-1), -1)
+            self.lora_context.exchanged_lora_indices = lora_ids_to_slots(received_ids, slot_ids)[order]
+            self.lora_context.capacity_lora_indices = True
+
+        return MoETokenDispatchOutput(
+            hidden_states=recv,
+            group_list=local_counts.sum(dim=0),
+            group_list_type=1,
+            combine_metadata=MoEDeviceAllToAllCombineMetadata(
+                counts_and_offsets=counts,
+                local_inverse=local_inverse,
+                expert_inverse=torch.argsort(order),
+                valid_rows=valid,
+                topk_weights=token_dispatch_input.topk_weights,
+                hidden_shape=hidden.shape,
+            ),
+        )
+
+    def token_combine(self, hidden_states, combine_metadata, bias=None):
+        assert bias is None, "Bias is not supported in device-count AlltoAllV."
+        hidden = hidden_states[combine_metadata.expert_inverse]
+        hidden = torch.where(combine_metadata.valid_rows.unsqueeze(1), hidden, 0)
+        counts = combine_metadata.counts_and_offsets
+        reverse_counts = torch.cat((counts[2:], counts[:2]))
+        local_rows = combine_metadata.local_inverse.numel()
+        recv = hidden.new_empty((max(1, local_rows), hidden.shape[-1]))
+        torch.ops._C_ascend.device_all_to_all_v(
+            hidden, reverse_counts, recv, self.moe_all_to_all_group_name, self.ep_size
+        )
+        if local_rows == 0:
+            return recv[:0].reshape(combine_metadata.hidden_shape)
+        output = torch_npu.npu_moe_token_unpermute(
+            recv[:local_rows],
+            combine_metadata.local_inverse.to(torch.int32),
+            probs=combine_metadata.topk_weights.to(recv.dtype),
+            restore_shape=combine_metadata.hidden_shape,
+        )
+        return output.reshape(combine_metadata.hidden_shape)

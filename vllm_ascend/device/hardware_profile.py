@@ -63,6 +63,9 @@ class HardwareCapability(Enum):
     ATB_WARMUP = auto()
     # Register fake/meta implementations for the custom BGMV and SGMV LoRA ops.
     BGMV_SGMV_META_REGISTRATION = auto()
+    # CANN 9.3 AscendC AlltoAllV consumes device counts during full graph replay.
+    # Requires the packaged DeviceAllToAllV custom operator; validated on A3.
+    MOE_DEVICE_COUNT_ALLTOALLV = auto()
     # SK scatter kernel for paged cache writes (A2/A3/A5 ABI).
     SCATTER_ND_CACHE_STORE = auto()
     # Extend SK cache writes to non-overlapping row-strided destinations.
@@ -410,6 +413,7 @@ _STANDARD_CAPABILITIES = frozenset(
     }
 )
 _A3_CAPABILITIES = _STANDARD_CAPABILITIES | {
+    HardwareCapability.MOE_DEVICE_COUNT_ALLTOALLV,
     HardwareCapability.GMM1_SITU_QUANT_MSD,
     HardwareCapability.ENGRAM_LOCAL_HOST_VMM,
     HardwareCapability.KDA_INT8_QUANT_OVERLAP,
