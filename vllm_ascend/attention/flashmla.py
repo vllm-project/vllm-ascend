@@ -143,6 +143,13 @@ def split_flashmla_requests(common) -> tuple[int, int, int, int]:
     return first_prefill, request_count - first_prefill, decode_tokens, common.num_actual_tokens - decode_tokens
 
 
+def split_flashmla_cache(cache: torch.Tensor, latent_dim: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Expose NoPE and RoPE slices without changing physical page strides."""
+    if cache.ndim == 5 and cache.dtype == torch.float8_e4m3fn and cache.shape[1:] == (1, 18, 128, 32):
+        return cache[:, :, : latent_dim // 32], cache[:, :, latent_dim // 32 :]
+    return cache[..., :latent_dim], cache[..., latent_dim:]
+
+
 def _check_mask_and_kv_layout(mask_mode: int, layout_kv: str, sliding_window: int | None = None) -> None:
     if sliding_window is not None:
         if mask_mode != FLASHMLA_BAND_MASK_MODE or not 1 <= sliding_window <= 2**31:
@@ -237,7 +244,11 @@ def _check_attention_inputs(
     batch_size = _check_lengths(cache_seqlens, cu_seqlens_q, seqused_q)
     if q.ndim != 3 or q.shape[0] == 0 or q.shape[1:] != (config.num_heads, FLASHMLA_QK_DIM):
         raise ValueError(f"FlashMLA q must be nonempty TND with configured heads and head dimension {FLASHMLA_QK_DIM}")
-    cache_tail = (FLASHMLA_BLOCK_SIZE, FLASHMLA_NUM_KV_HEADS, FLASHMLA_QK_DIM)
+    cache_tail: tuple[int, ...] = (FLASHMLA_BLOCK_SIZE, FLASHMLA_NUM_KV_HEADS, FLASHMLA_QK_DIM)
+    if isinstance(config, QuantFlashMLAConfig) and k_cache.ndim == 5:
+        cache_tail = (FLASHMLA_NUM_KV_HEADS, FLASHMLA_QK_DIM // 32, FLASHMLA_BLOCK_SIZE, 32)
+        if k_cache.stride()[2:] != (FLASHMLA_BLOCK_SIZE * 32, 32, 1):
+            raise ValueError("PA_NZ requires packed 32-byte fragments in each physical page")
     if k_cache.ndim != len(cache_tail) + 1 or k_cache.shape[1:] != cache_tail or k_cache.shape[0] == 0:
         raise ValueError(f"FlashMLA {config.layout_kv} cache must have shape (pages, {cache_tail})")
     if k_cache.dtype != q.dtype:
@@ -392,10 +403,26 @@ class QuantFlashMLAImpl:
         *,
         max_seqlen_q: int = -1,
         max_seqlen_kv: int = -1,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Build the AICPU/device tiling schedule for the current batch."""
         _check_lengths(cache_seqlens, cu_seqlens_q, seqused_q)
-        return self.metadata_op(
+        if self.config.num_heads in (12, 96) and seqused_q is not None:
+            name = "dcp_fast_flash_mla_meta" if self.config.return_softmax_lse else "qmla_fast_meta"
+            op = getattr(torch.ops._C_ascend, name, None)
+            if op is not None:
+                args = (
+                    cache_seqlens.contiguous(),
+                    cu_seqlens_q.contiguous(),
+                    seqused_q.contiguous(),
+                    self.config.num_heads,
+                )
+                if out is not None and hasattr(op, "out"):
+                    op.out(*args, out=out)
+                    return out
+                schedule = op(*args)
+                return schedule if out is None else out.copy_(schedule)
+        schedule = self.metadata_op(
             cache_seqlens,
             self.config.num_heads,
             self.config.NUM_KV_HEADS,
@@ -409,6 +436,7 @@ class QuantFlashMLAImpl:
             mask_mode=self.config.mask_mode,
             layout_q="TND",
         )
+        return schedule if out is None else out.copy_(schedule)
 
     def attention(
         self,
@@ -454,7 +482,7 @@ class QuantFlashMLAImpl:
             max_seqlen_q=-1,
             max_seqlen_kv=-1,
             layout_q="TND",
-            layout_kv=self.config.layout_kv,
+            layout_kv="PA_NZ" if k_cache.ndim == 5 else self.config.layout_kv,
             layout_out="NTD",
             return_softmax_lse=self.config.return_softmax_lse,
         )
@@ -620,8 +648,13 @@ class FlashMLAMetadataBuilder:
         )
         return adapter, torch.empty_like(schedule_meta, device=self.device)
 
-    def _refresh_schedule(self, batch, lengths, cu, used):
-        schedule = batch.adapter.build_metadata(lengths, cu, used, **self._metadata_bounds())
+    def _refresh_schedule(self, batch, lengths, cu, used, *, current=False):
+        if isinstance(batch.adapter, QuantFlashMLAImpl) and batch.schedule is not None:
+            batch.adapter.build_metadata(
+                lengths, cu, used, out=batch.schedule, **self._metadata_bounds(current=current)
+            )
+            return
+        schedule = batch.adapter.build_metadata(lengths, cu, used, **self._metadata_bounds(current=current))
         if batch.schedule is None:
             # The first real A3 schedule provides the buffer retained by graph capture.
             batch.schedule = schedule
@@ -819,13 +852,7 @@ class FlashMLAMetadataBuilder:
                     requests = torch.searchsorted(flash.cu[1:], indices.to(torch.int32), right=True)
                 current.slots.copy_(page_starts[requests] * FLASHMLA_BLOCK_SIZE + indices - flash.cu[requests])
                 current.slots.masked_fill_(padding, -1)
-                schedule = current.adapter.build_metadata(
-                    flash.used_q, flash.cu, flash.used_q, **self._metadata_bounds(current=True)
-                )
-                if current.schedule is None:
-                    current.schedule = schedule
-                else:
-                    current.schedule.copy_(schedule)
+                self._refresh_schedule(current, flash.used_q, flash.cu, flash.used_q, current=True)
 
         # Refresh on the caller's stream before return; captured buffer caching
         # preserves the addresses used by graph replay.

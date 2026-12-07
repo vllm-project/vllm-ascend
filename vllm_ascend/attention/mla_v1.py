@@ -34,6 +34,7 @@ from vllm.v1.worker.workspace import current_workspace_manager
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.attention.a3_mla_sink import A3MLAAdapter, A3MLAConfig, get_a3_mla_ops, supports_a3_mla
+from vllm_ascend.attention.attention_c8_mxfp import scatter_mxfp_pa_nz_kv_cache
 from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.context_parallel.common_cp import (
@@ -50,6 +51,7 @@ from vllm_ascend.attention.flashmla import (
     QuantFlashMLAConfig,
     QuantFlashMLAImpl,
     get_flashmla_ops,
+    split_flashmla_cache,
     split_flashmla_requests,
 )
 from vllm_ascend.attention.utils import (
@@ -1763,8 +1765,9 @@ class AscendMLAImpl(MLAAttentionImpl):
         iters = len(prefill_metadata.chunked_context.seq_tot)
         cache_kv_c = kv_c_and_k_pe_cache[0]
         cache_k_pe = kv_c_and_k_pe_cache[1]
-        num_heads = cache_k_pe.size(2)
-        latent_kv_dim = kv_c_and_k_pe_cache[0].size(-1)
+        nz_cache = self.use_quant_flashmla and cache_kv_c.ndim == 5
+        num_heads = self.num_kv_heads if nz_cache else cache_k_pe.size(2)
+        latent_kv_dim = self.kv_lora_rank if nz_cache else cache_kv_c.size(-1)
 
         actual_seq_lengths_q = prefill_metadata.actual_seq_lengths_q
 
@@ -2018,13 +2021,12 @@ class AscendMLAImpl(MLAAttentionImpl):
                 kv_cache[0].dtype
             )
             cache_k_pe = k_pe.to(kv_cache[1].dtype)
-        DeviceOperator.reshape_and_cache(
-            key=cache_k_nope,
-            value=cache_k_pe,
-            key_cache=kv_cache[0],
-            value_cache=kv_cache[1],
-            slot_mapping=slots,
-        )
+        if kv_cache[0].ndim == 5 and self.use_quant_flashmla:
+            scatter_mxfp_pa_nz_kv_cache(cache_k_nope, cache_k_pe, *kv_cache, slots)
+        else:
+            DeviceOperator.reshape_and_cache(
+                key=cache_k_nope, value=cache_k_pe, key_cache=kv_cache[0], value_cache=kv_cache[1], slot_mapping=slots
+            )
         if return_quantized_current:
             return cache_k_pe, cache_k_nope
         return k_pe, kv_c_normed
@@ -2072,7 +2074,11 @@ class AscendMLAImpl(MLAAttentionImpl):
         slots: torch.Tensor,
         return_current_kv: bool = False,
     ):
-        if self._uses_strided_kv_adapter() and any(not cache.is_contiguous() for cache in kv_cache):
+        if (
+            kv_cache[0].ndim == 4
+            and self._uses_strided_kv_adapter()
+            and any(not cache.is_contiguous() for cache in kv_cache)
+        ):
             current_k_pe, current_k_nope = self._exec_strided_kv_writer(kv_no_split, cos, sin, kv_cache, slots)
             if return_current_kv:
                 return kv_cache[1], kv_cache[0], current_k_pe, current_k_nope
@@ -2087,7 +2093,7 @@ class AscendMLAImpl(MLAAttentionImpl):
             if return_current_kv:
                 return kv_cache[1], kv_cache[0], current_k_pe, current_k_nope
             return kv_cache[1], kv_cache[0]
-        if self.use_quant_flashmla and any(not cache.is_contiguous() for cache in kv_cache):
+        if self.use_quant_flashmla and (kv_cache[0].ndim == 5 or any(not cache.is_contiguous() for cache in kv_cache)):
             current_k_pe, current_k_nope = self._exec_quant_flashmla_kv_writer(
                 kv_no_split, cos, sin, kv_cache, slots, return_quantized_current=return_current_kv
             )
@@ -2297,7 +2303,8 @@ class AscendMLAImpl(MLAAttentionImpl):
             if return_bf16_kv:
                 return current_rope.to(kv_no_split.dtype), current_nope.to(kv_no_split.dtype)
             return current_rope, current_nope
-        self._validate_mla_cache_layout(kv_cache)
+        if kv_cache[0].ndim != 5:
+            self._validate_mla_cache_layout(kv_cache)
         scales = self._quant_flashmla_writer_scales
         if scales is None:
             raise RuntimeError("QuantFlashMLA writer scales were not prepared during weight loading")
@@ -2320,13 +2327,14 @@ class AscendMLAImpl(MLAAttentionImpl):
         )
         # is_output_kv returns unquantized BF16 tensors for prefill. Only
         # the dense staging caches contain the scaled FP8 values to persist.
-        DeviceOperator.reshape_and_cache(
-            key=nope.flatten(0, 1)[:num_tokens],
-            value=rope.flatten(0, 1)[:num_tokens],
-            key_cache=kv_cache[0],
-            value_cache=kv_cache[1],
-            slot_mapping=slots,
-        )
+        latent_rows = nope.flatten(0, 1)[:num_tokens]
+        rope_rows = rope.flatten(0, 1)[:num_tokens]
+        if kv_cache[0].ndim == 5:
+            scatter_mxfp_pa_nz_kv_cache(latent_rows, rope_rows, *kv_cache, slots)
+        else:
+            DeviceOperator.reshape_and_cache(
+                key=latent_rows, value=rope_rows, key_cache=kv_cache[0], value_cache=kv_cache[1], slot_mapping=slots
+            )
         if return_quantized_current:
             # DCP's replicated current cache must consume the same FP8 rows
             # as the persistent history cache, including rank-unowned slots.
@@ -2713,7 +2721,10 @@ class AscendMLAImpl(MLAAttentionImpl):
         scales = self._quant_flashmla_writer_scales
         assert scales is not None
         assert self.layer_name is not None
-        self._validate_mla_cache_layout(kv_cache)
+        flash = attn_metadata.external_flashmla
+        nz_pages = kv_cache[0].ndim == 5
+        if not nz_pages:
+            self._validate_mla_cache_layout(kv_cache)
         wait_for_kv_layer_from_connector(self.layer_name)
         if self.layerwise_kv_cache_hook is not None:
             self.layerwise_kv_cache_hook.wait_for_layer(self.layer_name)
@@ -2741,13 +2752,16 @@ class AscendMLAImpl(MLAAttentionImpl):
         rope_scale, latent_scale = scales
         current_nope = _quantize_flashmla_kv_rows(nope, num_tokens, latent_scale)
         current_rope = _quantize_flashmla_kv_rows(rope, num_tokens, rope_scale)
-        DeviceOperator.reshape_and_cache(
-            key=current_nope,
-            value=current_rope,
-            key_cache=kv_cache[0],
-            value_cache=kv_cache[1],
-            slot_mapping=attn_metadata.external_flashmla.slots,
-        )
+        if nz_pages:
+            scatter_mxfp_pa_nz_kv_cache(current_nope, current_rope, *kv_cache, flash.slots)
+        else:
+            DeviceOperator.reshape_and_cache(
+                key=current_nope,
+                value=current_rope,
+                key_cache=kv_cache[0],
+                value_cache=kv_cache[1],
+                slot_mapping=flash.slots,
+            )
         notify_kv_cache_written(self.layer_name)
         if self.use_dcp:
             # The history cache only owns this rank's slots. Causal current
@@ -2770,7 +2784,7 @@ class AscendMLAImpl(MLAAttentionImpl):
         """Read the current token KV rows back from a strided paged cache."""
         packed = load_mla_cache_rows_by_slots(kv_cache[0], kv_cache[1], slots)
         # Only materialize current rows in the dense TND layout consumers need.
-        nope_dim = kv_cache[0].shape[-1]
+        nope_dim = kv_cache[0].size(2) * 32 if kv_cache[0].ndim == 5 else kv_cache[0].size(-1)
         nope = packed[:, :nope_dim].contiguous().unsqueeze(1)
         rope = packed[:, nope_dim:].contiguous().unsqueeze(1)
         return nope, rope
@@ -2788,7 +2802,7 @@ class AscendMLAImpl(MLAAttentionImpl):
         assert dcp_current_kv_buffers is not None
         current_nope_cache, current_pe_cache, current_indices = dcp_current_kv_buffers
         assert num_tokens <= current_indices.numel()
-        block_size = kv_cache[0].shape[1]
+        block_size = kv_cache[0].size(-2) if kv_cache[0].ndim == 5 else kv_cache[0].size(1)
         num_current_blocks = cdiv(num_tokens, block_size)
         current_nope_cache = current_nope_cache[:num_current_blocks]
         current_pe_cache = current_pe_cache[:num_current_blocks]
@@ -3044,7 +3058,9 @@ class AscendMLAImpl(MLAAttentionImpl):
 
         if not self.use_mla_rope:
             k_pe, k_nope = self._exec_kv_no_rope(kv_no_split, kv_cache, slots)
-        elif self.use_quant_flashmla and any(not cache.is_contiguous() for cache in kv_cache):
+        elif self.use_quant_flashmla and (
+            kv_cache[0].ndim == 5 or any(not cache.is_contiguous() for cache in kv_cache)
+        ):
             k_pe, k_nope = self._exec_quant_flashmla_kv_writer(
                 kv_no_split, cos, sin, kv_cache, slots, return_bf16_kv=return_bf16_kv
             )
@@ -3351,7 +3367,7 @@ class AscendMLAImpl(MLAAttentionImpl):
         assert flash is not None
         if not isinstance(fused_cache, torch.Tensor) and not getattr(self, "use_a3_mla_sink", False):
             raise RuntimeError(
-                "External FlashMLA requires the original fused BBND cache; component-major tuples are invalid"
+                "External FlashMLA requires the original fused paged cache; component-major tuples are invalid"
             )
         query: torch.Tensor | tuple[torch.Tensor, torch.Tensor]
         quant_kwargs = {}
@@ -3402,7 +3418,7 @@ class AscendMLAImpl(MLAAttentionImpl):
             assert self._dcp_current_kv_buffers is not None
             current_nope_cache, current_pe_cache, current_indices = self._dcp_current_kv_buffers
             assert bsz <= current_indices.numel()
-            block_size = kv_cache[0].shape[1]
+            block_size = kv_cache[0].size(-2) if kv_cache[0].ndim == 5 else kv_cache[0].size(1)
             num_blocks = cdiv(bsz, block_size)
             current_nope_cache = current_nope_cache[:num_blocks]
             current_pe_cache = current_pe_cache[:num_blocks]
@@ -3841,10 +3857,7 @@ class AscendMLAImpl(MLAAttentionImpl):
         fused_mla_cache = isinstance(kv_cache, torch.Tensor)
         external_flash_cache = kv_cache if fused_mla_cache or getattr(self, "use_a3_mla_sink", False) else None
         if isinstance(kv_cache, torch.Tensor):
-            kv_cache = (
-                kv_cache[..., : self.kv_lora_rank],
-                kv_cache[..., self.kv_lora_rank :],
-            )
+            kv_cache = split_flashmla_cache(kv_cache, self.kv_lora_rank)
 
         # Inputs and outputs may be padded for CUDA graphs
         output_padded = output
