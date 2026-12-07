@@ -66,8 +66,10 @@ class AscendHiSparseCacheHandle:
         assert ops.workspace is not None and cache.view is not None
         host = self._mapped_host_cache()
         rows, topk = logical_topk.shape
-        shared_rows = runtime._step_rows(rows)
         group = runtime.index_group
+        if prefetch_followers and getattr(group, "_ascend_pending_follower_rows", None) is not None:
+            raise RuntimeError("HiSparse follower prefetch tail was not released")
+        shared_rows = runtime._step_rows(rows)
         shared = group.shared_topk
         physical = shared.physical_topk_indices[shared_rows]
         plan_width = topk + HOST_PLAN_BITMAP_WORDS
@@ -100,13 +102,45 @@ class AscendHiSparseCacheHandle:
                 overlap_plan=plan,
             )
             if prefetch_followers:
-                # Wait for the resolver once, before the leader queues attention.
-                group.copy_stream.wait_stream(torch.accelerator.current_stream())
-                with group.copy_stream:
-                    for follower in group.followers:
-                        follower._swap_rows(shared_rows)
-                        if follower._layer_ready_event is None:
-                            follower._layer_ready_event = torch.Event()
-                        follower._layer_ready_event.record(group.copy_stream)
-                        follower._swap_staged = True
+                self._stage_followers(shared_rows, first=True)
+                if len(group.followers) > 1:
+                    group._ascend_pending_follower_rows = shared_rows
         return physical, plan, host
+
+    def release_prefetch_tail(self, rows: int, *, after_f1_pack: bool = False) -> None:
+        runtime = self.cache.runtime
+        group = runtime.index_group
+        shared_rows = getattr(group, "_ascend_pending_follower_rows", None)
+        if shared_rows is None:
+            return
+        if after_f1_pack:
+            step = group.leader._swap_step
+            valid_step = (
+                runtime is group.followers[0]
+                and runtime._swap_step == step
+                and not runtime._swap_staged
+                and shared_rows == slice(rows * (step - 1), rows * step)
+                and all(
+                    follower._swap_step + 1 == step and not follower._swap_staged for follower in group.followers[1:]
+                )
+            )
+        else:
+            valid_step = (
+                shared_rows.stop - shared_rows.start == rows and group.leader._swap_step == runtime._swap_step + 1
+            )
+        if not valid_step:
+            raise RuntimeError("HiSparse follower prefetch tail has a different decode step")
+        group._ascend_pending_follower_rows = None
+        self._stage_followers(shared_rows, first=False)
+
+    def _stage_followers(self, shared_rows: slice, *, first: bool) -> None:
+        group = self.cache.runtime.index_group
+        followers = group.followers[:1] if first else group.followers[1:]
+        group.copy_stream.wait_stream(torch.accelerator.current_stream())
+        with group.copy_stream:
+            for follower in followers:
+                follower._swap_rows(shared_rows)
+                if follower._layer_ready_event is None:
+                    follower._layer_ready_event = torch.Event()
+                follower._layer_ready_event.record(group.copy_stream)
+                follower._swap_staged = True

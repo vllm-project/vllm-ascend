@@ -33,6 +33,11 @@ from vllm_ascend.hisparse.ascend_hisparse_cache_handle import AscendHiSparseCach
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.hisparse.pcp import hisparse_write_target, prepare_pcp_query_metadata, prepare_pcp_query_states
 from vllm_ascend.ops.triton.hisparse import _TRITON_SCATTER_MIN_REPRESENTATIVES, scatter_min_representatives
+from vllm_ascend.utils import parse_layer_idx
+
+# IndexShare owners with measured slack for a post-Q-pack tail release.
+_POST_PACK_PREFETCH_OWNER_LAYERS = frozenset((2, 6, 10, 14, 18, 22, 26, 30, 34, 38, 46, 50, 54, 58, 66, 70, 74))
+_POST_PACK_PREFETCH_ROWS = 16
 
 # Bound the temporary D2D packing workspace independently of prefill length.
 _ATTENTION_CHUNK_ROWS = 32
@@ -246,6 +251,10 @@ class AscendHiSparseImpl(AscendSFAImpl):
         )
         if not isinstance(self.index_group, HiSparseMLAIndexGroup):
             raise RuntimeError("Ascend HiSparse was initialized without a HiSparse index group")
+        if self.index_group_index == 0:
+            self.index_group._ascend_tail_after_f1_pack = (
+                not self._is_mtp_layer and parse_layer_idx(self.layer_name or "") in _POST_PACK_PREFETCH_OWNER_LAYERS
+            )
         self.hisparse_cache = self.index_group.cache(self.index_group_index)
         self.topk = self.index_group.logical_topk_indices.shape[-1]
         if self.topk % 128:
@@ -434,6 +443,20 @@ class AscendHiSparseImpl(AscendSFAImpl):
         )
         finish_hisparse_kv_update(cache, attn_metadata)
 
+    def _tail_after_f1_pack(self, metadata) -> bool:
+        overlap = self.ascend_hisparse_cache_handle
+        return (
+            self.index_group_index == 1
+            and self.num_heads == 8
+            and getattr(self.index_group, "_ascend_tail_after_f1_pack", False)
+            and not metadata.num_prefills
+            and metadata.num_decode_tokens == metadata.num_decodes == _POST_PACK_PREFETCH_ROWS
+            and overlap is not None
+            and overlap.leader_only
+            and overlap.fuse_prefetched_followers
+            and getattr(self.hisparse_cache.runtime.index_group, "_ascend_pending_follower_rows", None) is not None
+        )
+
     def forward(self, layer_name, hidden_states, kv_cache, attn_metadata, output=None):
         if self.enable_sparse_sfa_c8:
             self._c8_length_workspace()
@@ -448,6 +471,12 @@ class AscendHiSparseImpl(AscendSFAImpl):
         self.index_group.prepare_for_batch(self.index_group_index, attn_metadata)
         if self.index_group_index == 0:
             prepare_pcp_query_states(self.hisparse_cache, attn_metadata)
+        elif self.index_group_index == 1 and attn_metadata is not None:
+            overlap = self.ascend_hisparse_cache_handle
+            if overlap is not None and overlap.leader_only and not self._tail_after_f1_pack(attn_metadata):
+                # The owner layer has finished submitting its attention, MoE
+                # and collectives. Prefetch the tail during this layer's work.
+                overlap.release_prefetch_tail(attn_metadata.num_decode_tokens)
         return super().forward(layer_name, hidden_states, kv_cache, attn_metadata, output)
 
     def exec_kv(self, kv_no_split, cos, sin, kv_cache, slots, attn_metadata, *, defer_wait=False):
@@ -834,6 +863,10 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 attention_kwargs = {}
                 if leader_only and overlap is not None and overlap.fuse_prefetched_followers:
                     attention = self._c8_physical_attention
+                    if self._tail_after_f1_pack(metadata):
+                        attention_kwargs["packed_query"] = torch.cat((decode_query, decode_rope), dim=-1)
+                        # The side stream waits for this pack before it issues the uncapped tail Gathers.
+                        overlap.release_prefetch_tail(num_decode, after_f1_pack=True)
                     attention_kwargs["overlap_inputs"] = overlap.all_hit_inputs(num_decode)
                 outputs.append(
                     attention(
