@@ -28,7 +28,7 @@ AscendRowParallelLinear and AscendColumnParallelLinear.
 import torch
 import torch.nn as nn
 from torch.nn.parameter import Parameter
-from vllm.config import get_current_vllm_config
+from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.distributed import divide, get_tensor_model_parallel_rank
 from vllm.model_executor.layers.linear import (  # noqa
     WEIGHT_LOADER_V2_SUPPORTED,
@@ -47,7 +47,12 @@ from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, WeightLayoutPolicy, get_current_hardware_profile
 from vllm_ascend.ops.linear_op import get_parallel_op, get_replicated_op
-from vllm_ascend.utils import is_internal_npu_format, maybe_trans_nz, vllm_version_is
+from vllm_ascend.utils import (
+    ASCEND_QUANTIZATION_METHOD,
+    is_internal_npu_format,
+    maybe_trans_nz,
+    vllm_version_is,
+)
 from vllm_ascend.weight_switch import WeightSwitchGatherSpec, WeightSwitchMixin
 
 
@@ -116,9 +121,12 @@ class AscendUnquantizedLinearMethod(WeightSwitchMixin, UnquantizedLinearMethod):
         # a subsequent contiguous() would otherwise materialize ND again.
         # This also covers dummy loading, where weight_loader never runs.
         if _should_reshape_wo_a_to_3d(layer.prefix, layer.weight.data.dtype) and layer.weight.data.ndim == 2:
-            layer.weight.data = (
-                layer.weight.data.view(layer.n_local_groups, layer.o_lora_rank, -1).transpose(2, 1).contiguous()
-            )
+            weight = layer.weight.data.view(layer.n_local_groups, layer.o_lora_rank, -1).transpose(2, 1).contiguous()
+            if vllm_version_is("0.34.0"):
+                layer.weight.data = weight
+            else:
+                # Direct reload restores the 2D view on the storage captured by ACLGraph.
+                replace_parameter(layer, "weight", weight)
 
         keep_nd_weight = _should_keep_nd_for_compatibility_weight(layer.weight.data)
         skip_weight_nz_conversion = getattr(layer, "skip_weight_nz_conversion", False)
@@ -308,12 +316,12 @@ class AscendMergedColumnParallelLinear(MergedColumnParallelLinear):
         )
         # vLLM #63752: custom allocation bypasses the stacked initializer.
         self.loaded_shard_ids: dict[str, set[str | int]] = {}
-        # #66784's pad-fill helpers only exist on the verified main revision.
-        if not vllm_version_is("0.34.0"):
-            for name in self.padding_fill_params():
-                param = getattr(self, name)
+        if padding_size:
+            for param in (self.weight, self.bias):
+                if param is None:
+                    continue
                 self._zero_output_padding(param)
-                set_weight_attrs(param, {"weight_loader_numel": param[:-padding_size].numel()})
+                set_weight_attrs(param, {"weight_loader_numel": param[:-padding_size].numel(), "fill_on_reload": True})
 
     def forward(
         self,
@@ -631,6 +639,55 @@ class AscendDCPGroupColumnParallelLinear(AscendColumnParallelLinear):
         return out[..., start : start + local_num_heads, :].contiguous()
 
 
+_MOE_SHARED_EXPERT_GATE_SUFFIX = ".shared_expert_gate"
+
+
+def _is_moe_shared_expert_gate(prefix: str) -> bool:
+    """Whether ``prefix`` names a MoE shared-expert gate projection."""
+    return prefix.endswith(_MOE_SHARED_EXPERT_GATE_SUFFIX)
+
+
+def _quantized_gate_config(layer: LinearBase, prefix: str) -> QuantizationConfig | None:
+    """Return the model's quantization config if it quantizes this gate.
+
+    The config answers per tensor from the checkpoint description, so a
+    floating-point gate, a checkpoint without a description entry for it and
+    every other quantization method all yield ``None``.
+    """
+    vllm_config = get_current_vllm_config_or_none()
+    model_quant_config = None if vllm_config is None else vllm_config.quant_config
+    if model_quant_config is None or model_quant_config.get_name() != ASCEND_QUANTIZATION_METHOD:
+        return None
+    gate_quant_method = model_quant_config.get_quant_method(layer, prefix=prefix)
+    if isinstance(gate_quant_method, AscendUnquantizedLinearMethod):
+        return None
+    return model_quant_config
+
+
+# TODO: Remove this fallback once https://github.com/vllm-project/vllm/pull/71445
+# lands in the pinned vLLM release; the gate then gets the block config upstream.
+def _resolve_moe_shared_expert_gate_quant_config(
+    layer: LinearBase, prefix: str, quant_config: QuantizationConfig | None
+) -> QuantizationConfig | None:
+    """Use the model's quantization config for a MoE shared-expert gate.
+
+    Upstream builds this ``hidden -> 1`` gate with ``quant_config=None``, so a
+    ModelSlim checkpoint that stores it quantized fails to load (no
+    ``weight_scale`` / ``weight_offset`` slots).  The config of the model being
+    built supplies them; it is read per construction, so the MTP draft head
+    follows its own config, including a checkpoint that exempts the head from
+    quantization.
+    """
+    if quant_config is not None:
+        # The caller made an explicit choice.
+        return quant_config
+    if not _is_moe_shared_expert_gate(prefix):
+        # Only the shared-expert gate needs the fallback.
+        return quant_config
+    gate_quant_config = _quantized_gate_config(layer, prefix)
+    return quant_config if gate_quant_config is None else gate_quant_config
+
+
 class AscendReplicatedLinear(ReplicatedLinear):
     """Ascend Replicated linear layer.
 
@@ -660,6 +717,8 @@ class AscendReplicatedLinear(ReplicatedLinear):
         return_bias: bool = True,
         disable_tp: bool = False,
     ):
+        # Upstream builds the MoE shared-expert gate without a quantization config.
+        quant_config = _resolve_moe_shared_expert_gate_quant_config(self, prefix, quant_config)
         self.custom_op, self.tp_rank, self.tp_size = get_replicated_op(disable_tp, prefix, self)
         # If MergedReplicatedLinear, use output size of each partition.
         if hasattr(self, "output_sizes"):

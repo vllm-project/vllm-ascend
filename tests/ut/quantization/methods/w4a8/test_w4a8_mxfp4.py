@@ -166,6 +166,18 @@ class TestAscendW4A8MXFP4MoEMethod(TestBase):
         self.mock_nz_npu.float4_e2m1fn_x2 = 296
         self.mock_nz_npu.npu_format_cast.side_effect = lambda tensor, *args, **kwargs: tensor
 
+    def test_validate_weight_shapes_for_routed_mxfp4(self):
+        layer = nn.Module()
+        self.scheme.group_size = 32
+
+        for activation in (MoEActivation.SILU, MoEActivation.SITU):
+            with self.subTest(activation=activation):
+                layer.activation = activation
+                with self.assertRaisesRegex(ValueError, r"divisible by 64.*got 288.*--enable-expert-parallel"):
+                    self.scheme.validate_weight_shapes(layer, 288)
+                self.scheme.validate_weight_shapes(layer, 320)
+                self.scheme.validate_weight_shapes(layer, 2304)
+
     def test_v2_eplb_uses_expert_weight_list(self):
         vllm_config = create_mock_vllm_config()
         vllm_config.parallel_config.enable_eplb = True

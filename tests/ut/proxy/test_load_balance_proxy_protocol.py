@@ -271,6 +271,7 @@ def exchange(monkeypatch):
         max_retries=2,
         reselect=False,
         disconnect_at_headers=False,
+        raise_app_exceptions=True,
     ):
         payload = dict(payload)
         if api == "/messages":
@@ -350,7 +351,10 @@ def exchange(monkeypatch):
                     )
                     runtime._clients[role][proxy.server_key(host, selected_port)] = backend_client
             client = await stack.enter_async_context(
-                httpx.AsyncClient(base_url="http://proxy", transport=httpx.ASGITransport(app=app))
+                httpx.AsyncClient(
+                    base_url="http://proxy",
+                    transport=httpx.ASGITransport(app=app, raise_app_exceptions=raise_app_exceptions),
+                )
             )
             try:
                 response = await client.post("/v1" + api, json=payload, headers=headers)
@@ -519,6 +523,7 @@ def test_native_passthrough_and_prefill_payload(exchange, api, streaming):
         expected_result = json.loads(raw)
         expected_result["usage"] = expected_usage
         assert response.json() == expected_result
+        assert response.headers["content-length"] == str(len(response.content))
     assert response.headers["content-type"].startswith("text/event-stream" if streaming else "application/json")
     assert stream.closed
     assert len(calls["prefill"]) == len(calls["decode"]) == 1
@@ -698,12 +703,13 @@ def test_recompute_leaves_budget_validation_to_backend(exchange, caplog, api, st
             httpx.Response(400, json={"error": {"message": "output token limit must be positive"}}),
         ],
     )
-    assert response.status_code == 200
     if streaming:
+        assert response.status_code == 200
         assert b"message_stop" not in response.content
         assert b"response.completed" not in response.content
     else:
-        assert response.content == b""
+        assert response.status_code == 400
+        assert response.json()["error"]["message"] == "output token limit must be positive"
     assert len(calls["decode"]) == len(calls["prefill"]) == 2
     assert calls["decode"][1]["body"][limit] == 0
     assert "Error during streaming" in caplog.text
@@ -715,16 +721,17 @@ def test_recompute_requires_usage_for_explicit_budget(exchange, caplog, api, str
     limit = "max_tokens" if api == "/messages" else "max_output_tokens"
     result = {"text": "partial", "stop_reason": "recomputed", "usage": None}
     response, calls = exchange(
-        api, {limit: 10, "stream": streaming}, [httpx.Response(200, content=wire(api, result, streaming))]
+        api,
+        {limit: 10, "stream": streaming},
+        [httpx.Response(200, content=wire(api, result, streaming))],
+        raise_app_exceptions=False,
     )
-    assert response.status_code == 200
+    assert response.status_code == (200 if streaming else 500)
     assert len(calls["prefill"]) == len(calls["decode"]) == 1
     assert "valid output_tokens count" in caplog.text
     if streaming:
         assert b"message_stop" not in response.content
         assert b"response.completed" not in response.content
-    else:
-        assert response.content == b""
 
 
 @pytest.mark.parametrize("streaming", [False, True])
@@ -782,8 +789,9 @@ def test_responses_recompute_does_not_append_text_to_non_message_input(exchange,
         "/responses",
         {"input": [first_item]},
         [httpx.Response(200, content=wire("/responses", {"text": "prefix", "stop_reason": "recomputed"}, False))],
+        raise_app_exceptions=False,
     )
-    assert response.content == b""
+    assert response.status_code == 500
     assert "first input message with content" in caplog.text
     assert len(calls["decode"]) == 1
 
@@ -796,14 +804,17 @@ def test_recompute_stops_on_nontext_output(exchange, caplog, api, streaming):
         stopped["content"] = [{"type": "tool_use", "id": "tool", "name": "f", "input": {}}]
     else:
         stopped["output"] = [{"type": "function_call", "id": "tool", "name": "f", "arguments": "{}"}]
-    response, calls = exchange(api, {"stream": streaming}, [httpx.Response(200, content=wire(api, stopped, streaming))])
-    assert response.status_code == 200
+    response, calls = exchange(
+        api,
+        {"stream": streaming},
+        [httpx.Response(200, content=wire(api, stopped, streaming))],
+        raise_app_exceptions=False,
+    )
+    assert response.status_code == (200 if streaming else 500)
     assert "text-only" in caplog.text
     if streaming:
         assert b"message_stop" not in response.content
         assert b"response.completed" not in response.content
-    else:
-        assert response.content == b""
     assert len(calls["decode"]) == 1
 
 
@@ -910,18 +921,22 @@ def test_stream_interruption_preserves_existing_close_behavior(exchange, api, re
 @pytest.mark.parametrize("streaming", [False, True])
 def test_interrupted_decode_closes_backend_without_transport_retry(exchange, api, streaming):
     stream = Body(b'{"partial":', httpx.ReadError("connection lost"))
-    response, calls = exchange(api, {"stream": streaming}, [httpx.Response(200, stream=stream)])
-    assert response.status_code == 200
-    assert response.content == b""
+    response, calls = exchange(
+        api, {"stream": streaming}, [httpx.Response(200, stream=stream)], raise_app_exceptions=False
+    )
+    assert response.status_code == (200 if streaming else 500)
+    if streaming:
+        assert response.content == b""
     assert stream.closed
     assert len(calls["decode"]) == 1
 
 
-def test_incomplete_json_uses_existing_log_and_close_behavior(exchange, caplog):
-    response, _ = exchange("/messages", {}, [httpx.Response(200, content=b'{"partial":')])
-    assert response.status_code == 200
-    assert response.content == b""
-    assert "Error during streaming" in caplog.text
+@pytest.mark.parametrize("api", ["/messages", "/responses"])
+def test_native_incomplete_json_returns_error(exchange, api):
+    response, calls = exchange(api, {}, [httpx.Response(200, content=b'{"partial":')])
+    assert response.status_code == 502
+    assert response.json()["error"]["code"] == "decode_backend_incomplete"
+    assert len(calls["prefill"]) == len(calls["decode"]) == 1
 
 
 def test_releases_preopened_decode_on_client_disconnect(exchange):
@@ -943,9 +958,8 @@ def test_recompute_failure_releases_load(exchange, stage, error):
         with pytest.raises(asyncio.CancelledError):
             exchange(*args, **kwargs)
     else:
-        response, calls = exchange(*args, **kwargs)
-        assert response.status_code == 200
-        assert response.content == b""
+        response, calls = exchange(*args, **kwargs, raise_app_exceptions=False)
+        assert response.status_code == 500
         if stage == "decode":
             assert len(calls["prefill"]) == 1
     assert stream.closed

@@ -200,9 +200,14 @@ class SSEFrameParser:
         if not raw.strip():
             return None
         if not self._is_sse:
-            payload = json.loads(raw)
+            # A truncated or non-object plain JSON body is not a complete
+            # document; the caller decides what an EOF without one means.
+            try:
+                payload = json.loads(raw)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                return None
             if not isinstance(payload, dict):
-                raise ValueError("Decoder response must be a JSON object")
+                return None
             return SSEFrame(payload, False, raw)
         # Preserve the existing tolerance for a valid final event without a
         # blank line, but never expose a partial JSON event to the client.
@@ -296,6 +301,11 @@ def update_cached_tokens_in_chunk(chunk_json: dict, cached_tokens: int | None) -
 def encode_response_chunk(chunk_json: dict, is_sse: bool) -> bytes:
     chunk = json.dumps(chunk_json, ensure_ascii=False).encode("utf-8")
     return b"data: " + chunk + b"\n\n" if is_sse else chunk
+
+
+class IncompleteNonStreamResponseError(RuntimeError):
+    """Raised when a non-streaming decode backend ends its response without a
+    complete JSON document (empty, sentinel-only or truncated body)."""
 
 
 def extract_cached_tokens_for_api(api: str, response_json: dict) -> int | None:
@@ -827,16 +837,19 @@ def manager_config_path(proxy_port: int) -> Path:
 
 
 def write_manager_config(proxy_port: int, host: str, manager_port: int, authkey: bytes) -> None:
-    manager_config_path(proxy_port).write_text(
-        json.dumps(
+    path = manager_config_path(proxy_port)
+    # The config carries the multiprocessing manager authkey; create it
+    # owner-readable only instead of relying on the process umask default.
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(
             {
                 "host": host,
                 "port": manager_port,
                 "authkey": base64.b64encode(authkey).decode("ascii"),
-            }
-        ),
-        encoding="utf-8",
-    )
+            },
+            f,
+        )
 
 
 def read_manager_config(proxy_port: int) -> dict[str, Any]:
@@ -1320,11 +1333,14 @@ async def handle_completions_impl(api: str, request: Request):
         except httpx.RequestError as exc:
             await _finish_instance(runtime, instance_info, release_prefill_kv=True)
             request_released = True
+            # Log details server-side only: the exception text can carry
+            # request-controlled data and must not be echoed to the client.
+            logger.warning("Decode backend request to %s failed: %s", api, exc)
             return JSONResponse(
                 status_code=502,
                 content={
                     "error": {
-                        "message": f"Decode backend request to {api} failed: {exc}",
+                        "message": f"Decode backend request to {api} failed",
                         "type": "upstream_error",
                         "code": "decode_backend_unavailable",
                     }
@@ -1366,6 +1382,8 @@ async def handle_completions_impl(api: str, request: Request):
                     completed_items: dict[int, dict] = {}
                     index_offset = next_index
                     structured_output = False
+                    final_document: dict | None = None
+                    final_body: bytes | None = None
                     if preopened_gen is not None:
                         backend_gen = preopened_gen
                         gen = _replay_first_chunk(preopened_first, preopened_gen)
@@ -1494,11 +1512,18 @@ async def handle_completions_impl(api: str, request: Request):
                                     )
                                     token_credit = retry_count + 1
                                 else:
+                                    if not stream_flag:
+                                        # Keep metadata and usage without replacing existing choices.
+                                        if final_document is None:
+                                            final_document = dict(chunk_json)
+                                        else:
+                                            for key, value in chunk_json.items():
+                                                if key != "choices":
+                                                    final_document[key] = value
+                                        continue
                                     rewrite = update_cached_tokens_in_chunk(
                                         chunk_json, reported_prefiller_cached_tokens
                                     )
-                                if not stream_flag:
-                                    rewrite = True
 
                             generated_token += content
                             if stop_reason == "recomputed":
@@ -1572,21 +1597,32 @@ async def handle_completions_impl(api: str, request: Request):
                                     req_data.get(token_limit),
                                 )
                                 break
-                            if retry_count and not stream_flag and api == "/chat/completions" and choices:
-                                choice["message"]["content"] = generated_token
-                                rewrite = True
-                            elif retry_count and not stream_flag and api == "/completions" and choices:
-                                choice["text"] = generated_token
-                                rewrite = True
+                            if native:
+                                rewrite |= write_cached_tokens_for_api(
+                                    api, chunk_json, instance_info.prefiller_cached_tokens
+                                )
+                            if not stream_flag:
+                                if native:
+                                    if not is_sse:
+                                        final_body = encode_response_chunk(chunk_json, False) if rewrite else chunk
+                                else:
+                                    if retry_count:
+                                        if chat_flag:
+                                            choice["message"]["content"] = generated_token
+                                        else:
+                                            choice["text"] = generated_token
+                                    if final_document is None:
+                                        final_document = dict(chunk_json)
+                                    else:
+                                        final_document["choices"] = choices
+                                        if "usage" in chunk_json:
+                                            final_document["usage"] = chunk_json["usage"]
+                                continue
                             if "sequence_number" in chunk_json:
                                 if retry_count:
                                     chunk_json["sequence_number"] = sequence_number
                                     rewrite = True
                                 sequence_number = chunk_json["sequence_number"] + 1
-                            if native:
-                                rewrite |= write_cached_tokens_for_api(
-                                    api, chunk_json, instance_info.prefiller_cached_tokens
-                                )
                             if rewrite:
                                 chunk = (
                                     _replace_sse_data(chunk, chunk_json)
@@ -1594,6 +1630,16 @@ async def handle_completions_impl(api: str, request: Request):
                                     else encode_response_chunk(chunk_json, False)
                                 )
                             yield chunk
+                    if not stream_flag and not retry:
+                        if final_document is not None and final_document.get("choices"):
+                            update_cached_tokens_in_chunk(final_document, reported_prefiller_cached_tokens)
+                            final_body = encode_response_chunk(final_document, False)
+                        if final_body is None:
+                            raise IncompleteNonStreamResponseError(
+                                f"decode backend returned no complete non-streaming response "
+                                f"for request {instance_info.request_id}"
+                            )
+                        yield final_body
             except asyncio.CancelledError:
                 logger.warning(
                     "Streaming from decoder %s:%s was cancelled; releasing request %s resources",
@@ -1601,6 +1647,10 @@ async def handle_completions_impl(api: str, request: Request):
                     instance_info.decoder_port,
                     instance_info.request_id,
                 )
+                raise
+            except IncompleteNonStreamResponseError:
+                # Propagate so the caller can answer with a 502 instead of an
+                # empty 200 body.
                 raise
             except Exception as exc:
                 logger.error(
@@ -1610,6 +1660,12 @@ async def handle_completions_impl(api: str, request: Request):
                     exc,
                     instance_info.request_id,
                 )
+                if not stream_flag:
+                    # A non-streaming reply is one assembled document: swallowing
+                    # the error here would answer with a truncated JSON body, or
+                    # an empty 200 when the response never started. Let the
+                    # caller surface the upstream status code or a 5xx instead.
+                    raise
             finally:
                 with CancelScope(shield=True):
                     try:
@@ -1619,10 +1675,15 @@ async def handle_completions_impl(api: str, request: Request):
                         await _finish_instance(runtime, instance_info, release_prefill_kv=not released_kv)
                         request_released = True
 
-        media_type = "text/event-stream; charset=utf-8" if stream_flag else "application/json"
         frames = generate_stream()
-        await anext(frames)
-        return DecodeStreamingResponse(frames, media_type)
+        if stream_flag:
+            await anext(frames)
+            return DecodeStreamingResponse(frames, "text/event-stream; charset=utf-8")
+        # Non-streaming: assemble the single JSON document and return it with a
+        # Content-Length instead of a chunked streaming response.
+        async with aclosing(frames):
+            full_response = b"".join([chunk async for chunk in frames])
+        return Response(content=full_response, media_type="application/json")
     except Exception as e:
         import traceback
 
@@ -1632,6 +1693,17 @@ async def handle_completions_impl(api: str, request: Request):
         if not request_released and "instance_info" in locals():
             await _finish_instance(runtime, instance_info, release_prefill_kv=True)
             request_released = True
+        if isinstance(e, IncompleteNonStreamResponseError):
+            return JSONResponse(
+                status_code=502,
+                content={
+                    "error": {
+                        "message": str(e),
+                        "type": "upstream_error",
+                        "code": "decode_backend_incomplete",
+                    }
+                },
+            )
         if isinstance(e, httpx.HTTPStatusError) and e.response is not None:
             try:
                 err_body = e.response.json()
