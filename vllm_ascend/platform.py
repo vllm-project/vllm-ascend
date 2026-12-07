@@ -291,10 +291,28 @@ class NPUPlatform(Platform):
 
     @classmethod
     def register_triton_kernel_overrides(cls) -> None:
+        # 310P (the compatibility adaptor family) runs its own MRV1-aligned
+        # sampler post-processing instead of the Triton dispatcher table;
+        # register that path and stop there.
         if get_current_hardware_profile().device_adaptor_family is DeviceAdaptorFamily.COMPATIBILITY:
             from vllm_ascend._310p.worker.v2.sample.dispatch import register_sampling_kernel_overrides
 
             register_sampling_kernel_overrides()
+            return
+
+        # Upstream platform hook (called from init_worker before any Triton
+        # kernel launch). Installs the NPU kernel overrides through the
+        # official dispatcher, replacing the retired
+        # patch/worker/patch_triton.py monkey patch. The HAS_TRITON guard
+        # mirrors the old import guard in patch/worker/__init__.py.
+        from vllm.triton_utils import HAS_TRITON
+
+        if not HAS_TRITON:
+            return
+
+        from vllm_ascend.triton_kernel_overrides import register_triton_kernels
+
+        register_triton_kernels()
 
     @classmethod
     def visible_device_id_to_physical_device_id(cls, device_id: int) -> int:
@@ -931,7 +949,9 @@ class NPUPlatform(Platform):
         from vllm_ascend.ascend_forward_context import (
             _is_decode_only_node,
             get_mc2_mask,
+            get_mrv2_draft_routing_config,
             get_mrv2_in_profile_run,
+            select_draft_moe_comm_routes,
             select_moe_comm_method,
             use_cann_megamoe,
         )
@@ -987,10 +1007,14 @@ class NPUPlatform(Platform):
 
         # NOTE: Must use max_tokens_across_dp instead of num_tokens for MoE comm method selection
         # to ensure consistent communication method across all DP ranks
-        moe_comm_type = select_moe_comm_method(
-            max_tokens_across_dp,
-            vllm_config,
-        )
+        draft_routing_config = get_mrv2_draft_routing_config()
+        draft_moe_comm_types = None
+        if draft_routing_config is None:
+            moe_comm_type = select_moe_comm_method(max_tokens_across_dp, vllm_config)
+        else:
+            moe_comm_type, draft_moe_comm_types = select_draft_moe_comm_routes(
+                max_tokens_across_dp, draft_routing_config
+            )
         moe_comm_method = get_moe_comm_method(moe_comm_type)
 
         mc2_mask = None
@@ -1004,7 +1028,7 @@ class NPUPlatform(Platform):
                 mc2_mask = reserved_mc2_mask[:padded_num_tokens]
                 mc2_mask[:num_actual_tokens] = True
                 mc2_mask[num_actual_tokens:] = False
-        return {
+        extras = {
             "moe_comm_type": moe_comm_type,
             "moe_comm_method": moe_comm_method,
             "use_mega_moe": use_cann_megamoe(vllm_config),
@@ -1023,6 +1047,9 @@ class NPUPlatform(Platform):
             "sinks": sinks,
             "dynamic_mx_quant_scale_alg": dynamic_mx_quant_scale_alg,
         }
+        if draft_moe_comm_types:
+            extras["draft_moe_comm_types"] = draft_moe_comm_types
+        return extras
 
 
 def _configure_minimax_m3_a5_mixed_kv_cache(vllm_config: VllmConfig) -> None:
@@ -1784,6 +1811,7 @@ def _setup_compile_backend(
             [
                 "vllm::mla_forward",
                 "vllm::dsa_forward",
+                "vllm::dsa_v41_forward",
                 "vllm::minimax_m3_fused_sparse_forward",
                 "vllm::glm5next_kda_forward_with_output",
                 "vllm::step5_sparse_attention_forward",

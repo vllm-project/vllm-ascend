@@ -28,11 +28,10 @@ from vllm_ascend.distributed.device_communicators.mxfp8_all_reduce import Mxfp8A
 
 
 class _NpuAll2AllManager:
-    """All2All-manager adapter for MC2 fault tolerance.
+    """All2All-manager adapter for MC2 and MegaMoe fault tolerance.
 
-    Owns the dead-rank mask, encoded into the ``elastic_info`` tensor consumed
-    by the MC2 dispatch/combine operators. The public interface mirrors the
-    upstream All2AllManagerBase mask API.
+    MC2 encodes the dead ranks in ``elastic_info``. MegaMoe keeps the original
+    rank order and uses a mask in each captured symmetric buffer.
     """
 
     # MC2 kernels do not detect faults themselves; the mask is written
@@ -44,6 +43,7 @@ class _NpuAll2AllManager:
         self._device = device
         self._dead: set[int] = set()
         self._num_local_experts: int = 0
+        self._mega_moe_buffers: list = []
 
         # elastic_info layout: [is_scaling_down, dense ep world size,
         #  shared_expert_rank_num, num_physical_experts] + table1(orig->dense)
@@ -54,13 +54,41 @@ class _NpuAll2AllManager:
             self._elastic_info_host = torch.zeros(size, dtype=torch.int32)
             self._elastic_info = torch.zeros(size, dtype=torch.int32, device=device)
 
+    @property
+    def has_mega_moe_buffer(self) -> bool:
+        return bool(self._mega_moe_buffers)
+
+    @torch.inference_mode()
+    def bind_mega_moe_buffer(self, buffer) -> None:
+        """Initialize the mask before a graph captures the buffer's address."""
+        if any(bound is buffer for bound in self._mega_moe_buffers):
+            return
+        if buffer.ep_world_size != self._ep_world_size:
+            raise ValueError("[FT] MegaMoe and EP group sizes must match.")
+        if not all(
+            callable(getattr(buffer, method, None))
+            for method in ("clean_mask_buffer", "update_mask_buffer", "get_local_buffer_tensor")
+        ):
+            raise RuntimeError("[FT] MegaMoe requires a cann_ops_transformer build with rank-mask support.")
+        buffer.clean_mask_buffer()
+        for rank in sorted(self._dead):
+            buffer.update_mask_buffer(rank, True)
+        self._mega_moe_buffers.append(buffer)
+
+    @torch.inference_mode()
     def update_mask(self, rank: int, masked: bool = True) -> None:
-        """Mark an EP rank dead/alive and rebuild elastic_info in place."""
+        """Update the live-rank state and the backend's captured mask in place."""
+        if isinstance(rank, bool) or not isinstance(rank, int) or not 0 <= rank < self._ep_world_size:
+            raise ValueError(f"EP rank must be in [0, {self._ep_world_size}), got {rank}.")
         if masked:
             self._dead.add(rank)
         else:
             self._dead.discard(rank)
-        self._rebuild_elastic_info()
+        if self.has_mega_moe_buffer:
+            for buffer in self._mega_moe_buffers:
+                buffer.update_mask_buffer(rank, masked)
+        else:
+            self._rebuild_elastic_info()
 
     def query_active_mask(self) -> torch.Tensor:
         """Per-EP-rank mask (1=dead, 0=live) as a CPU tensor, matching the
@@ -78,8 +106,14 @@ class _NpuAll2AllManager:
         # MC2 has no in-kernel fault detection; faults surface as aborted ops.
         return torch.tensor(False)
 
+    @torch.inference_mode()
     def clean_buffers(self) -> None:
-        """No-op, kept for the upstream retry flow which calls it unconditionally."""
+        """Clear MegaMoe windows before the upstream retry replays dead ranks."""
+        if self.has_mega_moe_buffer:
+            for buffer in self._mega_moe_buffers:
+                buffer.get_local_buffer_tensor(torch.uint8).zero_()
+                buffer.clean_mask_buffer()
+            self._dead.clear()
 
     def get_elastic_info(self) -> torch.Tensor:
         """The device elastic_info tensor for the next MC2 dispatch/combine."""
@@ -168,6 +202,9 @@ class NPUCommunicator(DeviceCommunicatorBase):
                     )
 
     def all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
+        if self.world_size == 1:
+            return input_
         if self.quantized_ar is not None and self.world_size > 1:
             return self.quantized_ar.all_reduce(input_)
-        return super().all_reduce(input_)
+        # vLLM registers all_reduce as an out-of-place custom op.
+        return super().all_reduce(input_.clone())

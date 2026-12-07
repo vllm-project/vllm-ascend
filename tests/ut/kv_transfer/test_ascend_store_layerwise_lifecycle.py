@@ -333,6 +333,7 @@ def test_raw_tokens_hybrid_roundtrip(memory_store, recurrent_type, wrapped):
                             assert layer not in pool._attention_saved_layers
                     worker.save_kv_layer(name, caches[name], None)
                     assert layer in pool._attention_saved_layers
+                pool.wait_for_previous_save()
                 assert pool.kv_send_thread.request_queue.unfinished_tasks == 0
             sending, recving = worker.get_finished(output.finished_req_ids)
             result = create_model_runner_output([request] if scheduled else [])

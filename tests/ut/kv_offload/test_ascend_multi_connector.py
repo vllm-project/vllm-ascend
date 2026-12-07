@@ -485,6 +485,37 @@ def test_update_state_after_alloc_forwards_observer_without_chosen_connector():
     assert blocks.new_empty_calls == 0
 
 
+def test_layerwise_store_does_not_receive_sibling_hit_length():
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import BaseKVPoolScheduler
+
+    request = SimpleNamespace(request_id="req-0")
+    blocks = MagicMock()
+    blocks.get_block_ids.return_value = ([7, 8],)
+    load_spec = SimpleNamespace(vllm_cached_tokens=0, kvpool_cached_tokens=16, can_load=False)
+    scheduler = SimpleNamespace(
+        kv_cache_group_ids=[0],
+        _unfinished_requests={},
+        load_specs={request.request_id: load_spec},
+    )
+    update = BaseKVPoolScheduler.update_state_after_alloc
+    scheduler.update_state_after_alloc = MagicMock(wraps=lambda *args: update(scheduler, *args))
+    store = AscendStoreConnector.__new__(AscendStoreConnector)
+    store.use_layerwise = True
+    store.connector_scheduler = scheduler
+    chosen = _make_connector()
+    connector = AscendMultiConnector.__new__(AscendMultiConnector)
+    connector._connectors = [chosen, store]
+    connector._requests_to_connector = {request.request_id: 0}
+
+    connector.update_state_after_alloc(request, blocks, num_external_tokens=32)
+
+    chosen.update_state_after_alloc.assert_called_once_with(request, blocks, 32)
+    scheduler.update_state_after_alloc.assert_called_once_with(request, blocks, 0)
+    assert scheduler.load_specs[request.request_id] is load_spec
+    assert not load_spec.can_load
+
+
 def test_update_state_after_alloc_tracks_offloading_blocks_when_sibling_chosen():
     """A sibling connector's allocation must reach the offloading scheduler.
 

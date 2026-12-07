@@ -146,6 +146,70 @@ def _reference_gdn_recurrent(q, k, v, g, beta, state, slots, lengths, accepted):
     return output
 
 
+@pytest.mark.parametrize("states", [4, (4, torch.bfloat16)], indirect=True)
+def test_native_recurrent_2d_slots_with_short_last_query(states):
+    """Uniform capture replays short queries with full prior-state rows."""
+    _, _, ssm, _, _ = states
+    device = ssm.device
+    tokens = 8
+    block_table = torch.cat(
+        [
+            torch.arange(1, 9, dtype=torch.int32, device=device).reshape(2, 4),
+            torch.zeros((2, 4), dtype=torch.int32, device=device),
+        ],
+        dim=1,
+    )
+    # Include a padded zero-length row and retain a non-contiguous row stride.
+    block_table = torch.cat([block_table, torch.zeros((1, 8), dtype=torch.int32, device=device)])
+    slots = block_table[:, :4]
+    q = torch.nn.functional.normalize(torch.randn((1, tokens, 4, 128), device=device), dim=-1).bfloat16()
+    k = torch.nn.functional.normalize(torch.randn((1, tokens, 4, 128), device=device), dim=-1).bfloat16()
+    v = torch.randn((1, tokens, 12, 128), dtype=torch.bfloat16, device=device) * 0.01
+    g = -torch.rand((1, tokens, 12), device=device)
+    beta = torch.rand((1, tokens, 12), dtype=torch.bfloat16, device=device)
+    initial_state = ssm.clone()
+    actual_lengths = torch.tensor([0, 4, 4, 0], dtype=torch.int32, device=device)
+    accepted_gpu = torch.ones(3, dtype=torch.int32, device=device)
+
+    def run():
+        return native_recurrent_gated_delta_rule(
+            q[0],
+            k[0],
+            v[0],
+            ssm,
+            g=g[0],
+            beta=beta[0],
+            scale=128**-0.5,
+            actual_seq_lengths=actual_lengths,
+            ssm_state_indices=slots,
+            num_accepted_tokens=accepted_gpu,
+        )
+
+    run()
+    torch.npu.synchronize()
+    ssm.copy_(initial_state)
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        captured = run()
+    for lengths, accepted in (([4, 2, 0], [1, 3, 1]), ([1, 1, 0], [4, 3, 1]), ([4, 4, 0], [2, 1, 1])):
+        # Request order changes without changing the captured table address.
+        slots[:2].copy_(slots[:2].flip(0))
+        actual_lengths.copy_(torch.tensor([0, *lengths], dtype=torch.int32, device=device))
+        accepted_gpu.copy_(torch.tensor(accepted, dtype=torch.int32, device=device))
+        reference_state = initial_state.clone()
+        expected = _reference_gdn_recurrent(q, k, v, g, beta, reference_state, slots, lengths, accepted)
+        live = sum(lengths)
+        ssm.copy_(initial_state)
+        eager = run()
+        torch.testing.assert_close(eager[:live], expected[0, :live], rtol=1e-2, atol=1e-3)
+        torch.testing.assert_close(ssm, reference_state, rtol=1e-2, atol=1e-3)
+        ssm.copy_(initial_state)
+        graph.replay()
+        torch.npu.synchronize()
+        torch.testing.assert_close(captured[:live], expected[0, :live], rtol=1e-2, atol=1e-3)
+        torch.testing.assert_close(ssm, reference_state, rtol=1e-2, atol=1e-3)
+
+
 @pytest.mark.parametrize(
     "states",
     [4, 9, 10, (10, torch.bfloat16)],
