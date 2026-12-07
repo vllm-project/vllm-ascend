@@ -1,0 +1,5 @@
+pr: 24943
+entries:
+  - category: performance
+    text: Kimi K3.1 DFlash2 inference with target decode context parallelism now reuses device-side sequence lengths on supported configurations, avoiding unnecessary CPU synchronization. The sliding-window draft continues to run without DCP.
+    model: Kimi-K3.1
