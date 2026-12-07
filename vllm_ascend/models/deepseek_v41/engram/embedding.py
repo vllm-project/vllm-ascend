@@ -579,7 +579,10 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
     def wait_lookup(done, external: bool = False) -> None:
         """Make the current stream wait for an asynchronous table lookup."""
         stream = torch.npu.current_stream()
-        if external:
+        # A region replayed under another graph mode may carry a trace-time
+        # external flag while the runtime supplies per-step plain events.
+        # Route by the event's protocol instead of trusting the flag alone.
+        if external and isinstance(done, torch.npu.ExternalEvent):
             done.wait(stream)
             done.reset(stream)
         else:
