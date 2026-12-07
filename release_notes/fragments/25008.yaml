@@ -1,0 +1,15 @@
+pr: 25008
+entries:
+  - category: performance
+    text: >-
+      Enabled automatic host NUMA CPU and preferred memory binding on `x86_64`
+      hosts when `additional_config={"enable_cpu_binding": true}` (on by
+      default, and also enabled by `--numa-bind`; set
+      `additional_config={"enable_cpu_binding": false}` to disable). On a
+      dual-socket `x86_64` server with 16 Ascend 910B2C (A2) NPUs, concurrent
+      16-NPU pinned H2D/D2H bandwidth improved by 1.65x/1.44x, and
+      `Qwen3-235B-A22B` BF16 serving (`DP4/TP4/EP16`) with
+      `--offload-backend prefetch` achieved 5.0%-25.5% higher output token
+      throughput and 6.0%-20.6% lower median decode ITL across concurrencies
+      1-64.
+    hardware: [A2]
