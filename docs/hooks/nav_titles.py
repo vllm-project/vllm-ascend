@@ -53,6 +53,10 @@ TITLES = {
     "developer_guide/contribution/multi_node_test.md": {"en": "Multi-Node Test", "zh": "多节点测试"},
     "developer_guide/contribution/nightly_ci_test.md": {"en": "Nightly CI Test", "zh": "夜间 CI 测试"},
     "developer_guide/contribution/testing.md": {"en": "Testing", "zh": "测试"},
+    "developer_guide/Design_Documents/tilelang_jit_warmup.md": {
+        "en": "TileLang JIT warmup on Ascend",
+        "zh": "昇腾 TileLang JIT 预热",
+    },
     "developer_guide/contribution/contributing_tilelang_operators.md": {
         "en": "Contributing TileLang operators",
         "zh": "TileLang 算子贡献指南",
