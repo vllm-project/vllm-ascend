@@ -496,7 +496,6 @@ setup(
     ],
     packages=find_packages(exclude=("docs", "examples", "tests*", "csrc")),
     package_data={
-        "vllm_ascend.ops.ascendc": ["kernels/*.asc", "kernels/*.h"],
         "vllm_ascend.observability.ms_metrics": ["config/*.yaml"],
     },
     python_requires=">=3.10",

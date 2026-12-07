@@ -94,7 +94,11 @@ def benchmark(args):
             end.synchronize()
             samples[name].append(begin.elapsed_time(end) * 1000 / (args.graph_calls * args.replays))
     medians = {name: statistics.median(values) for name, values in samples.items()}
-    source_root = Path(__file__).resolve().parents[1] / "vllm_ascend/ops/ascendc"
+    repository = Path(__file__).resolve().parents[1]
+    source_roots = (
+        repository / "vllm_ascend/ops/ascendc",
+        repository / "csrc/attention/kda_recoverssm_verify",
+    )
     result = dict(
         batch=batch,
         heads=heads,
@@ -109,9 +113,10 @@ def benchmark(args):
         torch_version=torch.__version__,
         torch_npu_version=torch_npu.__version__,
         source_sha256={
-            str(path.relative_to(source_root)): hashlib.sha256(path.read_bytes()).hexdigest()
+            str(path.relative_to(repository)): hashlib.sha256(path.read_bytes()).hexdigest()
+            for source_root in source_roots
             for path in sorted(source_root.rglob("*"))
-            if path.suffix in (".py", ".asc", ".h")
+            if path.suffix in (".py", ".asc", ".h", ".cpp", ".txt")
         },
     )
     # Retain owners and graph buffers until all device work has completed.

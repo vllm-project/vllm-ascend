@@ -45,6 +45,8 @@ def worker_workspace():
         (8, 96, 4, -5.0, True, True, False, True, 1.0),
         (1, 3, 4, None, False, False, True, False, 1e-18),
         (4, 12, 8, None, True, True, True, True, 1e-3),
+        (2, 128, 8, -5.0, False, True, False, True, 1.0),
+        (1, 1, 4, -5.0, False, False, False, False, 1.0),
     ],
 )
 @torch.inference_mode()
@@ -365,3 +367,58 @@ def test_multilayer_shared_workspace_graph_replay(window, worker_workspace, reco
         assert all(tuple(t.data_ptr() for t in owner._workspace()) == pointers for owner in owners)
         assert len(owners[0].kernel._compiled_cache) == 1
     graph.reset()
+
+
+@pytest.mark.parametrize("heads", [3, 96])
+@pytest.mark.parametrize("window", [4, 8])
+@pytest.mark.parametrize("lower", [None, -5.0])
+@pytest.mark.parametrize("store_raw", [False, True])
+def test_all_packaged_aot_modes(heads, window, lower, store_raw, record_property):
+    # Exercise every fixed-head/generic, window, gate and record-storage binary
+    # against FP64 and production Commit, not merely successful binary loading.
+    test_parallel_verify_and_commit(1, heads, window, lower, False, True, store_raw, False, 1.0, False, record_property)
+
+
+@pytest.mark.parametrize("window", [4, 8])
+def test_native_meta_dispatch_returns_no_tensors(window, monkeypatch):
+    def unexpected_runtime(*_args):
+        raise AssertionError("Meta must not initialize/launch an NPU kernel")
+
+    monkeypatch.setattr(torch.npu, "current_stream", unexpected_runtime)
+    heads, dim, batch = 96, 128, 2
+    q = torch.empty(1, batch * window, heads, dim, device="meta", dtype=torch.bfloat16)
+    beta = torch.empty(1, batch * window, heads, device="meta", dtype=q.dtype)
+    state = torch.empty(3, heads, dim, dim, device="meta")
+    correction = torch.empty(batch, heads, window, dim, device="meta")
+    kg = torch.empty(batch, heads, window, 2 * dim, device="meta", dtype=q.dtype)
+    cache = torch.empty_like(correction, dtype=q.dtype)
+    indices = torch.empty(batch, device="meta", dtype=torch.int32)
+    starts = torch.empty(batch + 1, device="meta", dtype=torch.int32)
+    scratch = torch.empty(72, 2, 16, dim, device="meta")
+    assert (
+        torch.ops._C_ascend.kda_recoverssm_verify(
+            q,
+            q,
+            q,
+            q,
+            beta,
+            torch.empty(heads, device="meta"),
+            torch.empty(heads * dim, device="meta"),
+            state,
+            correction,
+            kg,
+            q,
+            cache,
+            cache,
+            starts,
+            indices,
+            scratch,
+            scratch,
+            window,
+            True,
+            False,
+            -5.0,
+            0,
+        )
+        is None
+    )

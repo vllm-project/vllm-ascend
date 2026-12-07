@@ -21,6 +21,9 @@
 #include <torch/torch.h>
 #include <ATen/core/Formatting.h>
 #include "acl/acl.h"
+#ifdef VLLM_ASCEND_KDA_VERIFY_AOT
+#include "attention/kda_recoverssm_verify/op_host/kda_verify.h"
+#endif
 #include "acl/acl_rt.h"
 #include <torch_npu/csrc/core/npu/NPUStream.h>
 #include <torch_npu/csrc/framework/OpCommand.h>
@@ -2904,6 +2907,9 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
 // Pybind on other platform
 TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
 {
+#ifdef VLLM_ASCEND_KDA_VERIFY_AOT
+    vllm_ascend::register_kda_verify_ops(ops);
+#endif
     ops.def("hisparse_resolve_residency(Tensor logical, Tensor hot_table, Tensor? requests, Tensor? states, Tensor? source, "
             "Tensor? resident, Tensor? valid_rows, Tensor(a!) dgi, Tensor(a!) lru, Tensor(a!) output, "
             "Tensor(a!) resolved, Tensor(a!) errors, Tensor(a!)? attention, Tensor(a!)? counts, "

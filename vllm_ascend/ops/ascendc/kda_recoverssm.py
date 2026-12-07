@@ -6,7 +6,7 @@ BF16 activations/records, FP32 checkpoints and windows 4/8 use Cube checkpoint
 projections and Vector corrections. Checkpoints are read-only; Commit retains
 its existing record ABI. Unsupported layouts and capture-time cache misses
 return None before writing outputs, allowing the Kimi caller's Triton fallback.
-Required native variants are compiled before capture through worker warmup.
+Device binaries are built with the wheel; worker warmup prepares dispatch only.
 """
 
 from __future__ import annotations
@@ -22,8 +22,6 @@ from vllm.v1.worker.workspace import current_workspace_manager
 
 from vllm_ascend.ops.ascendc.kda_verify_runtime import (
     NativeVerifyExecutable,
-    build_binary,
-    find_toolchain,
     get_cube_core_count,
 )
 
@@ -33,6 +31,7 @@ VERIFY_SLOTS = 2
 VERIFY_SUBCORES = 2
 VERIFY_QKV_PROJECTIONS = 3
 VERIFY_WINDOWS = (4, 8)
+VERIFY_MAX_HEADS = 128
 MAX_INDEX = torch.iinfo(torch.int32).max
 
 
@@ -48,10 +47,6 @@ class VerifyLayout:
 
 @dataclass(frozen=True)
 class VerifyCompileKey:
-    batch: int
-    packed: bool
-    index_stride: int
-    gate_stride: int
     bounded: bool
     store_raw_gate: bool
 
@@ -69,26 +64,9 @@ class VerifyKernel(VllmJitKernel[VerifyCompileKey]):
     def compile(self, key: VerifyCompileKey) -> None:
         if key in self._compiled_cache:
             return
-        toolchain = find_toolchain()
-        if toolchain is None:
-            raise RuntimeError("KDA Verify requires the Ascend 950 CANN C API toolchain")
-        layout = self.layout
-        spec = dict(
-            KDA_BATCH=key.batch,
-            KDA_HEADS=layout.heads,
-            KDA_WINDOW=layout.window,
-            KDA_BOUNDED=int(key.bounded),
-            KDA_STORE_RAW=int(key.store_raw_gate),
-            KDA_TOKEN_STRIDE=(VERIFY_QKV_PROJECTIONS if key.packed else 1) * layout.heads * VERIFY_DIM,
-            KDA_GATE_STRIDE=key.gate_stride,
-            KDA_INDEX_STRIDE=key.index_stride,
-            KDA_STATE_STRIDE=layout.state_row_stride * VERIFY_DIM,
-            KDA_CUBE_CORES=layout.cube_cores,
-        )
-        with torch.npu.device(layout.device):
-            binary = build_binary(toolchain, spec)
-            blocks = min(layout.cube_cores, (key.batch * layout.heads + 1) // VERIFY_SUBCORES)
-            self._compiled_cache[key] = NativeVerifyExecutable(toolchain, binary, blocks)
+        # The framework calls this method "compile". It only prepares a Python
+        # dispatch object here: every device variant was built into the wheel.
+        self._compiled_cache[key] = NativeVerifyExecutable(self.layout.window, key.bounded, key.store_raw_gate)
 
     def executor(self, key: VerifyCompileKey):
         if key not in self._compiled_cache:
@@ -133,7 +111,7 @@ class KDAParallelVerify:
     def layout(self, state: torch.Tensor) -> VerifyLayout | None:
         if (
             self.window not in VERIFY_WINDOWS
-            or self.heads <= 0
+            or not 0 < self.heads <= VERIFY_MAX_HEADS
             or self.capacity <= 0
             or state.device != self.device
             or state.dtype != torch.float32
@@ -164,15 +142,9 @@ class KDAParallelVerify:
     def register_warmup(self, bounded: bool) -> None:
         if self.kernel is None:
             return
-        # Kimi conv1d produces packed QKV; staged state rows have one column.
-        # The window-strided view also covers eager/spec metadata variants.
-        self.kernel.register_warmup(
-            tuple(
-                VerifyCompileKey(batch, True, stride, self.heads * VERIFY_DIM, bounded, False)
-                for batch in range(1, self.capacity + 1)
-                for stride in dict.fromkeys((1, self.window))
-            )
-        )
+        # Batch, packing and metadata strides are runtime arguments. Only the
+        # gate/storage mode selects a prepared wrapper for this window/layout.
+        self.kernel.register_warmup((VerifyCompileKey(bounded, False),))
 
     def __call__(
         self,
@@ -204,10 +176,7 @@ class KDAParallelVerify:
                 return None
             self.bind(state, {})
         batch = indices.shape[0]
-        packed = q.stride(1) == VERIFY_QKV_PROJECTIONS * self.heads * VERIFY_DIM
-        key = VerifyCompileKey(
-            batch, packed, indices.stride(0), raw_g.stride(1), lower_bound is not None, store_raw_gate
-        )
+        key = VerifyCompileKey(lower_bound is not None, store_raw_gate)
         assert self.kernel is not None
         executor = self.kernel.executor(key)
         if executor is None:
@@ -245,6 +214,8 @@ class KDAParallelVerify:
         batch, heads, window = indices.shape[0], self.heads, self.window
         if (
             not 0 < batch <= self.capacity
+            or batch * heads * window * 2 * VERIFY_DIM > MAX_INDEX
+            or not 0 < indices.stride(0) <= MAX_INDEX
             or heads != q.shape[2]
             or q.shape[-1] != VERIFY_DIM
             or k.shape != q.shape
@@ -260,6 +231,8 @@ class KDAParallelVerify:
             or out is None
             or out.shape != v.shape
         ):
+            return False
+        if not 0 < raw_g.stride(1) <= MAX_INDEX:
             return False
         tensors = (q, k, v, raw_g, beta, kg, out, decay, normalized_key)
         if any(t is None or t.device != self.device or t.dtype != torch.bfloat16 for t in tensors):

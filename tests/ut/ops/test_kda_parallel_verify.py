@@ -121,10 +121,8 @@ def test_worker_owns_one_kernel_per_layout_and_shared_layer_scratch(owner, monke
 
     monkeypatch.setattr(parallel.VerifyKernel, "compile", compile_key)
     registry.warmup()
-    assert len(compiled) == 2 * owner.capacity
-    assert {key.batch for key in compiled} == {1, 2, 3}
-    assert {key.index_stride for key in compiled} == {1, owner.window}
-    assert all(key.packed and key.bounded and not key.store_raw_gate for key in compiled)
+    assert len(compiled) == 1
+    assert all(key.bounded and not key.store_raw_gate for key in compiled)
 
 
 def test_workspace_reserves_full_core_bound_for_different_layers(owner):
@@ -153,7 +151,7 @@ def test_native_warmup_survives_without_dsl_backends(owner, monkeypatch):
     compiled = []
     monkeypatch.setattr(parallel.VerifyKernel, "compile", lambda _kernel, key: compiled.append(key))
     registry.warmup()
-    assert len(compiled) == 2 * owner.capacity
+    assert len(compiled) == 1
     assert all(not key.bounded for key in compiled)
 
 
@@ -188,12 +186,39 @@ def test_workspace_isolates_execution_slots(owner, monkeypatch):
 
 def test_capture_miss_keeps_existing_verify_fallback(owner, monkeypatch):
     owner.bind(torch.empty(5, owner.heads, 128, 128), {})
-    key = parallel.VerifyCompileKey(2, True, 1, owner.heads * 128, True, False)
+    key = parallel.VerifyCompileKey(True, False)
     monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: True)
     assert owner.kernel.executor(key) is None
     sentinel = object()
     owner.kernel._compiled_cache[key] = sentinel
     assert owner.kernel.executor(key) is sentinel
+
+
+def test_batch_and_index_stride_reuse_one_native_dispatch(owner, monkeypatch):
+    created, launched = [], []
+
+    def executable(*mode):
+        created.append(mode)
+        return lambda *args: launched.append(args)
+
+    monkeypatch.setattr(parallel, "NativeVerifyExecutable", executable)
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: False)
+    state = torch.empty(5, owner.heads, 128, 128)
+    values = inputs(owner)
+    assert launch_ascendc(owner, values, state) is values["out"]
+    for name in ("q", "k", "v", "raw_g", "beta", "out"):
+        values[name] = values[name][:, :4]
+    values["out"] = torch.empty_like(values["v"])
+    values["indices"] = torch.zeros(1, dtype=torch.int32)
+    values["starts"] = torch.tensor([0, 4], dtype=torch.int32)
+    assert launch_ascendc(owner, values, state) is values["out"]
+    assert len(created) == 1 and len(launched) == 2
+    assert len(owner.kernel._compiled_cache) == 1
+
+
+def test_generic_native_head_bound_declines(owner):
+    owner.heads = parallel.VERIFY_MAX_HEADS + 1
+    assert owner.layout(torch.empty(1, owner.heads, 128, 128)) is None
 
 
 @pytest.mark.parametrize(

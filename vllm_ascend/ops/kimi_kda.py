@@ -42,7 +42,7 @@ from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.models.glm5next.kda_input_projection_tp import KDAInputProjectionTPLayout
 from vllm_ascend.ops.ascendc.kda_recoverssm import KDAParallelVerify
 from vllm_ascend.ops.ascendc.kda_recoverssm import kda_recoverssm_verify as ascendc_kda_recoverssm_verify
-from vllm_ascend.ops.ascendc.kda_verify_runtime import find_toolchain
+from vllm_ascend.ops.ascendc.kda_verify_runtime import native_available
 from vllm_ascend.ops.head_parallel import (
     HeadParallelColumnLinear,
     HeadParallelMergedColumnLinear,
@@ -291,7 +291,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             if (
                 self.conv1d.weight.device.type == "npu"
                 and is_950()
-                and find_toolchain() is not None
+                and native_available()
                 and self.head_dim == 128
                 and self.spec_query_len in (4, 8)
                 and vllm_config.model_config.dtype == torch.bfloat16
