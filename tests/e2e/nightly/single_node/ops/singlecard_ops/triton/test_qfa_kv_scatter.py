@@ -156,6 +156,29 @@ def test_scatter_matches_reference_and_graph_replay(heads, padding, offset, nonc
 
 
 @ASCEND_ONLY
+def test_scatter_grid_stride_large_batch():
+    """Batches beyond the 65535 1D-grid cap must still scatter byte-exact.
+
+    16384 tokens x 4 heads = 65536 programs, one past the A2/A3 Triton
+    grid cap, so the payload kernel runs its grid-stride loop (review
+    finding).
+    """
+    heads, blocks, tokens = 4, 128, 16384
+    raw = torch.full((blocks * _pitch(heads),), 13, dtype=torch.int8, device="npu")
+    views = _views_on(raw, heads, blocks)
+    expected = raw.cpu()
+    cpu_views = _views_on(expected, heads, blocks)
+    slots = torch.arange(tokens, dtype=torch.int64) * 73 % (blocks * BLOCK_SIZE)
+    k, v, kd = _payloads(tokens, heads, 0xA7)
+    _write_reference(cpu_views, slots, k, v, kd)
+
+    slot_index = tuple(index.npu() for index in (slots // BLOCK_SIZE, slots % BLOCK_SIZE))
+    _scatter(views, k.npu(), v.npu(), kd.npu(), slot_index)
+    torch.npu.synchronize()
+    torch.testing.assert_close(raw.cpu(), expected, rtol=0, atol=0)
+
+
+@ASCEND_ONLY
 @pytest.mark.parametrize("heads", [1, 2])
 def test_token_counts_reuse_compilation(heads, monkeypatch):
     """Changing token counts must preserve bytes and reuse the compiled kernels."""
