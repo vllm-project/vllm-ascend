@@ -426,6 +426,15 @@ class AscendRowParallelLinear(RowParallelLinear):
         input_,
         **kwargs,
     ) -> torch.Tensor | tuple[torch.Tensor, Parameter | None]:
+        if isinstance(input_, tuple):
+            # W4A8MXFP shared-expert overlap pre-quantizes the activation and
+            # passes (quantized, scale); the quant scheme already understands
+            # that pair, while the generic row-linear path only takes a tensor.
+            if self.custom_op is not None:
+                return self.custom_op.apply(input_)
+            bias = None if self.skip_bias_add else self.bias
+            output = self.quant_method.apply(self, input_, bias)
+            return (output, self.bias if self.skip_bias_add else None) if self.return_bias else output
         if self.custom_op is not None:
             return self.custom_op.apply(input_)
 
