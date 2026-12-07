@@ -239,6 +239,7 @@ def _pool_kernel(
     NO_PAD: tl.constexpr,
     HAS_PREV_ROWS: tl.constexpr,
     TOKEN_ALIGNED: tl.constexpr = False,
+    POOL_PHASE: tl.constexpr = 0,  # 0=all, 1=gather-independent, 2=gather-dependent
 ):
     pid = tl.program_id(0)
     offs_h = tl.arange(0, HEAD_DIM)
@@ -256,6 +257,16 @@ def _pool_kernel(
         valid = local_group < groups_in_batch
         if TOKEN_ALIGNED:
             valid = valid & (cache_row > 0) & (cache_row < num_cache_blocks)
+        if POOL_PHASE != 0:
+            # A predecessor is needed only by the first completed pair
+            # of an odd-start segment. -1 denotes the old ring, which
+            # is safe to read before this batch writes its tails.
+            prev_index = tl.load(prev_row_indices_ptr + batch).to(tl.int64)
+            needs_gather = (local_group == 0) & (start_pos % RATIO != 0) & (prev_index >= 0)
+            if POOL_PHASE == 1:
+                valid = valid & ~needs_gather
+            else:
+                valid = valid & needs_gather
         if valid:
             group_idx = start_pos // RATIO + local_group
             seg_row_base = tl.load(meta_ptr + 3 * num_batch + batch)  # [3*num_batch, 4*num_batch)
@@ -735,7 +746,17 @@ def write_pcp_ring_rows(
 
 
 def compressor_from_projected(
-    kv, scores, state_cache, metadata, out, *, max_query_len, num_cores, prev_rows, prev_row_indices
+    kv,
+    scores,
+    state_cache,
+    metadata,
+    out,
+    *,
+    max_query_len,
+    num_cores,
+    prev_rows,
+    prev_row_indices,
+    pool_phase=0,
 ):
     """Pool C2 into token-aligned BF16 rows; PCP updates the ring after gathering.
 
@@ -774,14 +795,44 @@ def compressor_from_projected(
         raise ValueError("Compressor tensors must share one device")
     if num_cores <= 0 or not 0 <= max_query_len <= tokens:
         raise ValueError("Invalid compressor launch bounds")
-    out.zero_()
+    if pool_phase not in (0, 1, 2):
+        raise ValueError("Expected pool_phase 0, 1 or 2")
+    if pool_phase and prev_rows is None:
+        raise ValueError("Split pooling requires PCP gathered-row controls")
+    # Phase 2 completes phase 1 in the SAME output allocation.
+    # Clearing it here would erase every already-computed interior row.
+    if pool_phase != 2:
+        out.zero_()
     batches = metadata.shape[1]
     if tokens == 0 or batches == 0 or max_query_len == 0:
         return out
     if kv.device.type != "npu":
         raise ValueError("Projected Triton compressor requires an NPU")
-    groups = (max_query_len + 1) // 2
+    groups = 1 if pool_phase == 2 else (max_query_len + 1) // 2
     writes = min(max_query_len, STATE_RING_ROWS)
+    if pool_phase:
+        # Worker-local lazy import also avoids the wrapper/kernel import cycle.
+        from vllm_ascend.ops.triton.compressor.pcp_pool_warmup import _PROJECTED_C2_POOL_KERNEL
+
+        _PROJECTED_C2_POOL_KERNEL(
+            out_ptr=out,
+            kv_ptr=kv,
+            score_ptr=scores,
+            cache_ptr=state_cache,
+            prev_rows_ptr=prev_rows,
+            prev_row_indices_ptr=prev_row_indices,
+            norm_w_ptr=out,
+            meta_ptr=metadata,
+            block_table_ptr=metadata[4],
+            total_group_slots=batches * groups,
+            group_slots_per_batch=groups,
+            num_batch=batches,
+            num_cache_blocks=state_cache.shape[0],
+            HEAD_DIM=width,
+            POOL_PHASE=pool_phase,
+            num_cores=num_cores,
+        )
+        return out
     # Same-stream launch order is required: residual reads precede ring writes.
     _pool_kernel[(min(num_cores, batches * groups),)](
         out,
@@ -807,6 +858,7 @@ def compressor_from_projected(
         NO_PAD=True,
         HAS_PREV_ROWS=prev_rows is not None,
         TOKEN_ALIGNED=True,
+        POOL_PHASE=pool_phase,
     )
     if prev_rows is not None:
         return out

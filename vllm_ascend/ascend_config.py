@@ -523,6 +523,13 @@ class ExpertOffloadConfig:
         return self
 
 
+@config(config=ConfigDict(frozen=True))
+class ContextParallelOverlapConfig:
+    """Opt-in communication overlap for context-parallel cache preparation."""
+
+    compressor_pooling: bool = False
+
+
 @config
 class AscendConfig:
     """Configuration Object for additional_config from vllm.configs.
@@ -754,6 +761,9 @@ class AscendConfig:
     eplb_config: EplbConfig = dataclasses.field(default_factory=EplbConfig)
     rejection_sampler_config: RejectionSamplerConfig = dataclasses.field(default_factory=RejectionSamplerConfig)
     rl_config: RlConfig = dataclasses.field(default_factory=RlConfig)
+    context_parallel_overlap_config: ContextParallelOverlapConfig = dataclasses.field(
+        default_factory=ContextParallelOverlapConfig
+    )
     quantized_all_reduce_config: QuantizedAllReduceConfig = dataclasses.field(default_factory=QuantizedAllReduceConfig)
 
     # ---- sub-configs declared later in this module ----
