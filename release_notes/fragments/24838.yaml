@@ -1,0 +1,8 @@
+pr: 24838
+entries:
+  - category: performance
+    text: >-
+      Qwen QSA models automatically skip unnecessary scoring and TopK for eager
+      pure-prefill steps whose complete visible contexts fit within 2051 tokens,
+      with BF16 main KV and PCP/DCP size 1. Existing sparse attention and cache
+      updates are retained; no new configuration is required.
