@@ -2068,8 +2068,7 @@ Prepare the container and weights as described in Sections 3 and 4. Replace `<MO
             "multistream_overlap_shared_expert": true,
             "enable_shared_expert_dp": false,
             "weight_nz_mode": 2,
-            "enable_flashcomm1": true,
-            "enable_reduce_sample": false
+            "enable_flashcomm1": true
         }' > ./minimax-m3-1m-a3.log 2>&1 &
     ```
 
