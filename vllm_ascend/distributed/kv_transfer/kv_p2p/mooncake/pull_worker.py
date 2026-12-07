@@ -828,6 +828,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                         remote_metadata.cp_kv_cache_interleave_size,
                         local_dcp_size,
                         remote_metadata.indexer_replication_sizes[remote_layer_index],
+                        include_last_prompt_token=self.kv_cache_config.kv_cache_groups[group_index].host_resident,
                     )
                     request_block_ids_by_spec[cache_key] = transfer_block_ids
 
@@ -877,6 +878,8 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         remote_interleave_size: int,
         local_dcp_size: int | None = None,
         remote_indexer_replication_size: int = 1,
+        *,
+        include_last_prompt_token: bool = False,
     ) -> list[tuple[int, list[int], list[int]]]:
         """Pair remote TP ranks with local and remote kernel block IDs."""
         if local_dcp_size is None:
@@ -958,7 +961,9 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                             f"interleave={interleave}, page_size={page_size}"
                         )
 
-                end_token = min(local_num_prompt_tokens - 1, remote_num_prompt_tokens)
+                # Host imports restore the tail page before decode replays its last token.
+                local_end = local_num_prompt_tokens if include_last_prompt_token else local_num_prompt_tokens - 1
+                end_token = min(local_end, remote_num_prompt_tokens)
                 if end_token <= num_computed_tokens:
                     return []
                 start_token = num_computed_tokens // kernel_block_size * kernel_block_size

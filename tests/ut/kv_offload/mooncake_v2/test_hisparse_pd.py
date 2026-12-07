@@ -8,6 +8,7 @@ import numpy as np
 import numpy.typing as npt
 import pytest
 import torch
+from vllm.config import KVTransferConfig
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor, MLAAttentionSpec
 
 from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
@@ -18,7 +19,10 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import (
     validate_hisparse_pd_config,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import transport
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullConnectorWorker
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import (
+    MooncakePullConnectorWorker,
+    _MemFabricPullWorker,
+)
 from vllm_ascend.distributed.kv_transfer.utils.utils import concat_uint64_chunks
 
 from .helpers import make_full_spec, make_metadata_groups, make_pp_metadata, make_sfa_indexer_spec
@@ -55,21 +59,48 @@ def _flatten_chunks(
     )
 
 
+def make_pd_worker(
+    config: KVCacheConfig,
+    block_size: int,
+    *,
+    tp_rank: int = 0,
+    tp_size: int = 1,
+    producer: bool = False,
+    model_config: NS | None = None,
+    pull_mode: str = "request",
+) -> _MemFabricPullWorker:
+    cls = _MemFabricPullWorker if producer else _HiSparsePDWorker
+    worker = cls.__new__(cls)
+    worker.kv_cache_config = config
+    worker.engine_id = "engine-p" if producer else "engine-d"
+    worker.kv_transfer_config = KVTransferConfig(
+        kv_connector="MooncakeConnectorV2",
+        kv_role="kv_producer" if producer else "kv_consumer",
+        engine_id=worker.engine_id,
+        kv_connector_extra_config={"pull_transfer_mode": pull_mode},
+    )
+    worker.vllm_config = NS(
+        parallel_config=NS(cp_kv_cache_interleave_size=block_size),
+        compilation_config=NS(static_forward_context={"indexer": NS()}),
+        kv_transfer_config=worker.kv_transfer_config,
+        model_config=model_config,
+        speculative_config=None,
+    )
+    worker.ascend_config = NS(kvpp_config=NS(size=1))
+    worker.tp_rank, worker.tp_size = tp_rank, tp_size
+    worker.dcp_rank, worker.dcp_size = (tp_rank, tp_size) if producer else (0, 1)
+    worker.pp_rank = worker.dp_rank = worker.pcp_rank = 0
+    worker.pp_size = worker.dp_size = worker.pcp_size = 1
+    worker.block_size, worker.side_channel_host = block_size, "127.0.0.1"
+    worker.handshake_port = worker.te_rpc_port = (9000 if producer else 9100) + tp_rank
+    return worker
+
+
 @pytest.mark.parametrize("shared,rank,expected", [(True, 0, [0, 1]), (True, 1, [1]), (False, 1, [0, 1])])
 def test_shared_host_is_imported_once_while_each_rank_keeps_indexer(monkeypatch, shared, rank, expected):
     source = torch.zeros((5, 1, 16, 8), dtype=torch.float16)
     indexer = torch.zeros((2, 1, 16, 8), dtype=torch.float16)
     spec = make_full_spec()
-    worker = _HiSparsePDWorker.__new__(_HiSparsePDWorker)
-    worker.kv_transfer_config = NS(is_kv_consumer=True)
-    worker.tp_rank, worker.tp_size, worker.pcp_rank = rank, 2, 0
-    worker.vllm_config = NS(
-        parallel_config=NS(cp_kv_cache_interleave_size=16),
-        compilation_config=NS(static_forward_context={"indexer": NS()}),
-    )
-    worker.ascend_config = NS(kvpp_config=NS(size=1))
-    worker.engine_id, worker.te_rpc_port = "consumer", 9000
-    worker.block_size, worker.side_channel_host, worker.handshake_port = 16, "127.0.0.1", 5000
     config = KVCacheConfig(
         num_blocks=2,
         hisparse_host_num_blocks=5,
@@ -85,7 +116,7 @@ def test_shared_host_is_imported_once_while_each_rank_keeps_indexer(monkeypatch,
             KVCacheGroupSpec(["local_only"], spec, enable_kv_transfer=False),
         ],
     )
-    worker.kv_cache_config = config
+    worker = make_pd_worker(config, 16, tp_rank=rank, tp_size=2)
     engine, thread = MagicMock(), MagicMock()
     monkeypatch.setattr(transport, "global_memfabric_te", engine)
 
@@ -275,6 +306,45 @@ def test_pull_reads_one_descriptor_per_packed_mla_page():
     assert _flatten_chunks(local, peer, sizes) == ([108, 124], [1020, 1050], [6, 6])
 
 
+def test_dcp_pull_rejects_subpage_host_mapping():
+    thread, remote = pull_layout()
+    thread.dcp_size = 1
+    thread.block_size_scales = [[2]]
+    with pytest.raises(ValueError, match="one kernel block per Host Source page"):
+        thread._append_spec_transfer_addresses(0, 0, 0, 1, 2, 2, {(0, 0): [("r", [1], [1])]}, remote, [], [], [])
+
+def test_dcp_pull_builds_host_address_plan_for_each_prefill_rank():
+    thread, remote = pull_layout()
+    thread.dcp_size = 1
+    thread.block_size_scales = [[1]]
+    remote.layer_block_sizes = [2]
+    remote.block_size_scales = [[1]]
+    remote.metadata_by_pcp_rank[0].metadata_by_tp_rank[1] = NS(kv_caches_base_addr=[[3000, 4000]])
+
+    local_r0: list[npt.NDArray[np.uint64]] = []
+    peer_r0: list[npt.NDArray[np.uint64]] = []
+    sizes_r0: list[npt.NDArray[np.uint64]] = []
+    reorder_r0 = thread._append_spec_transfer_addresses(
+        0, 0, 0, 1, 2, 2, {(0, 0): [("r", [10, 12], [20, 21])]}, remote, local_r0, peer_r0, sizes_r0
+    )
+
+    local_r1: list[npt.NDArray[np.uint64]] = []
+    peer_r1: list[npt.NDArray[np.uint64]] = []
+    sizes_r1: list[npt.NDArray[np.uint64]] = []
+    reorder_r1 = thread._append_spec_transfer_addresses(
+        0, 0, 1, 1, 2, 2, {(0, 0): [("r", [11], [20])]}, remote, local_r1, peer_r1, sizes_r1
+    )
+
+    assert reorder_r0 is not None and reorder_r1 is not None
+    assert _flatten_chunks(local_r0, peer_r0, sizes_r0) == (
+        [160, 164, 172, 176],
+        [1080, 2040, 1084, 2042],
+        [4, 2, 4, 2],
+    )
+    assert _flatten_chunks(local_r1, peer_r1, sizes_r1) == ([166, 170], [3080, 4040], [4, 2])
+
+
+
 def test_pull_uses_selected_prefill_pcp_rank():
     thread, remote = pull_layout()
     remote.metadata_by_pcp_rank[1] = NS(metadata_by_tp_rank={0: NS(kv_caches_base_addr=[[3000, 4000]])})
@@ -297,6 +367,13 @@ def test_pull_rejects_decode_pcp():
     thread.pcp_size = 2
     with pytest.raises(ValueError, match="D PCP=1"):
         thread._append_spec_transfer_addresses(0, 0, 0, 1, 2, 1, {}, remote, [], [], [])
+
+
+def test_pull_rejects_decode_dcp_from_dcp_producer():
+    thread, remote = pull_layout()
+    thread.dcp_size = 2
+    with pytest.raises(ValueError, match="HiSparse Pull from a DCP producer requires D DCP=1"):
+        thread._append_spec_transfer_addresses(0, 0, 0, 1, 2, 2, {}, remote, [], [], [])
 
 
 def test_pull_registers_producer_sources_and_consumer_destinations():
