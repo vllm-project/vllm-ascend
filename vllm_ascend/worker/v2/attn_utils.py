@@ -54,6 +54,7 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
     compute_layer_kv_cache_shape_bytes,
 )
+from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.gpu.attn_utils import get_shared_kv_cache_layers
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.utils import AttentionGroup, customize_attention_spec, select_common_block_size
@@ -67,7 +68,7 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.dsa_attn_kv_plan import get_dsa_attn_kv_plan
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
-from vllm_ascend.attention.mla_v1 import AscendFlashMLABackend
+from vllm_ascend.attention.mla_v1 import AscendFlashMLABackend, AscendMLABackendBase
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
@@ -1529,7 +1530,13 @@ def create_kv_cache_runtime_views(
     caches: dict[str, Any] = {}
     for group, kernel_block_size in _runtime_cache_groups(attn_groups, kernel_block_sizes):
         spec = group.kv_cache_spec
-        uses_contiguous = contiguous_components and getattr(group.backend, "uses_contiguous_cache_components", False)
+        backend = group.backend
+        is_mla = isinstance(backend, type) and issubclass(backend, AscendMLABackendBase)
+        if is_mla:
+            mla_layout = layout if layout is not None else KVCacheLayout.LBNHC
+            if mla_layout not in backend.supported_kv_cache_layouts():
+                raise ValueError(f"{backend.get_name()} does not support KV cache layout {mla_layout.name}.")
+        uses_contiguous = contiguous_components and getattr(backend, "uses_contiguous_cache_components", False)
         for name in group.layer_names:
             descriptor, layer_index = placements[name]
             num_blocks = kv_cache_config.num_blocks_of(descriptor)
@@ -1537,19 +1544,27 @@ def create_kv_cache_runtime_views(
             span = (num_blocks - 1) * descriptor.block_stride + spec.page_size_bytes
             if start < 0 or descriptor.block_stride < spec.page_size_bytes or start + span > backing.nbytes:
                 raise ValueError(f"KV cache placement for {name} exceeds its backing allocation.")
-            shapes = group.backend.get_runtime_shapes(
-                spec,
-                num_blocks,
-                layout,
-                kernel_block_size=kernel_block_size,
-            )
-            dtypes = (spec.dtype, spec.scale_dtype) if getattr(spec, "scale_dim", 0) else (spec.dtype,) * len(shapes)
-            # Backend shapes describe bytes in [B, H, N, *inner, C]; kernels
-            # consume [B, N, H, *inner, D] views in dtype elements.
-            cache_shapes = [
-                (blocks, tokens, heads, *inner, content_bytes // get_dtype_size(dtype))
-                for (blocks, heads, tokens, *inner, content_bytes), dtype in zip(shapes, dtypes, strict=True)
-            ]
+            if is_mla:
+                shapes, dtypes = backend.get_runtime_shapes_and_dtypes(
+                    spec, num_blocks, kernel_block_size=kernel_block_size
+                )
+                cache_shapes = [tuple(shape[dim] for dim in mla_layout.layer_view_order) for shape in shapes]
+            else:
+                shapes = backend.get_runtime_shapes(
+                    spec,
+                    num_blocks,
+                    layout,
+                    kernel_block_size=kernel_block_size,
+                )
+                dtypes = (
+                    (spec.dtype, spec.scale_dtype) if getattr(spec, "scale_dim", 0) else (spec.dtype,) * len(shapes)
+                )
+                # Backend shapes describe bytes in [B, H, N, *inner, C]; kernels
+                # consume [B, N, H, *inner, D] views in dtype elements.
+                cache_shapes = [
+                    (blocks, tokens, heads, *inner, content_bytes // get_dtype_size(dtype))
+                    for (blocks, heads, tokens, *inner, content_bytes), dtype in zip(shapes, dtypes, strict=True)
+                ]
             raw = backing[start : start + span]
             if uses_contiguous:
                 if descriptor.block_stride != spec.page_size_bytes:
@@ -1559,7 +1574,7 @@ def create_kv_cache_runtime_views(
                     )
                 components = create_contiguous_cache_component_views(raw, cache_shapes, dtypes)
             else:
-                pages_per_block, rem_blocks = divmod(shapes[0][0], num_blocks)
+                pages_per_block, rem_blocks = divmod(cache_shapes[0][0], num_blocks)
                 if rem_blocks != 0 or descriptor.block_stride % pages_per_block != 0:
                     raise ValueError(f"Invalid kernel page ratio for {name}.")
                 if pages_per_block > 1 and descriptor.block_stride != spec.page_size_bytes:
@@ -1573,8 +1588,11 @@ def create_kv_cache_runtime_views(
                     dtypes,
                     descriptor.block_stride // pages_per_block,
                 )
-            wrap_views = getattr(group.backend, "wrap_kv_cache_views", None)
-            caches[name] = wrap_views(components) if wrap_views is not None else components
+            if is_mla:
+                caches[name] = backend.format_runtime_views(spec, components)
+            else:
+                wrap_views = getattr(backend, "wrap_kv_cache_views", None)
+                caches[name] = wrap_views(components) if wrap_views is not None else components
     for name, target in shared_layers.items():
         caches[name] = caches[target]
     return caches

@@ -223,6 +223,7 @@ def test_mla_runtime_uses_rope_dtype(monkeypatch, cache_dtype, fused, kernel_blo
         raise AssertionError("Runtime component dtypes must come from the spec")
 
     monkeypatch.setattr(mla_v1, "get_current_vllm_config", unexpected_config_lookup)
+    backend = AscendFlashMLABackend if fused else AscendMLABackend
     widths = (576,) if fused else (512, 64)
     dtypes = (cache_dtype,) if fused else (cache_dtype, torch.float16 if is_draft else torch.bfloat16)
     row_bytes = sum(width * dtype.itemsize for width, dtype in zip(widths, dtypes, strict=True))
@@ -239,7 +240,7 @@ def test_mla_runtime_uses_rope_dtype(monkeypatch, cache_dtype, fused, kernel_blo
     )
     merged = AscendMLAAttentionSpec.merge([spec, spec])
     assert merged.rope_dtype == spec.rope_dtype
-    shapes, actual_dtypes = AscendMLABackend.get_runtime_shapes_and_dtypes(merged, 2, kernel_block_size=128)
+    shapes, actual_dtypes = backend.get_runtime_shapes_and_dtypes(merged, 2, kernel_block_size=128)
     assert actual_dtypes == dtypes
     assert shapes == tuple((2 * kernel_blocks_per_manager, 1, 128, width) for width in widths)
     slot_bytes = spec.page_size_bytes // kernel_blocks_per_manager
@@ -252,7 +253,7 @@ def test_mla_runtime_uses_rope_dtype(monkeypatch, cache_dtype, fused, kernel_blo
         ],
         kv_cache_groups=[KVCacheGroupSpec(layer_names=[name], kv_cache_spec=merged)],
     )
-    group = AttentionGroup(AscendMLABackend, [name], merged, 0)
+    group = AttentionGroup(backend, [name], merged, 0)
     if layout == KVCacheLayout.BLNHC:
         with pytest.raises(ValueError, match="does not support KV cache layout BLNHC"):
             create_kv_cache_runtime_views(config, raw, [group], [128], {}, layout)
@@ -266,12 +267,12 @@ def test_mla_runtime_uses_rope_dtype(monkeypatch, cache_dtype, fused, kernel_blo
     if not fused:
         assert views[1].data_ptr() - views[0].data_ptr() == 128 * 512
         with pytest.raises(ValueError, match="smaller than its cache components"):
-            AscendMLABackend.get_runtime_shapes_and_dtypes(replace(spec, head_size=576), 2, kernel_block_size=128)
+            backend.get_runtime_shapes_and_dtypes(replace(spec, head_size=576), 2, kernel_block_size=128)
     with pytest.raises(AssertionError, match="same Ascend KV cache layout"):
         AscendMLAAttentionSpec.merge([spec, replace(spec, rope_dtype=torch.float32)])
     if not fused:
         floating_spec = replace(spec, dtype=torch.bfloat16, head_size=576, rope_dtype=None)
-        _, floating_dtypes = AscendMLABackend.get_runtime_shapes_and_dtypes(floating_spec, 2, kernel_block_size=128)
+        _, floating_dtypes = backend.get_runtime_shapes_and_dtypes(floating_spec, 2, kernel_block_size=128)
         assert floating_dtypes == (torch.bfloat16, torch.bfloat16)
 
 
