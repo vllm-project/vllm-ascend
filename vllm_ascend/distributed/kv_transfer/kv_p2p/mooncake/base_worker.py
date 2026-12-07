@@ -491,7 +491,7 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
 
     @staticmethod
     def _get_transfer_block_shape(spec: KVCacheSpec, cache: torch.Tensor) -> tuple[int, ...]:
-        """Describe the byte layout of one physical cache page for transfer."""
+        """Describe single-head NHD as byte-equivalent HND without changing the cache."""
         shape = tuple(cache.shape[1:])
         if (
             not isinstance(spec, (FullAttentionSpec, SlidingWindowSpec))
@@ -514,13 +514,6 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
             if not cache[0].is_contiguous():
                 raise ValueError("MooncakeConnector packed HND requires contiguous bytes within each KV block.")
             return shape
-        if len(shape) == 2:
-            validate_scale = getattr(spec, "validate_head_major_scale_page", None)
-            if validate_scale is not None:
-                validate_scale(cache)
-                if shape[0] != heads or not cache[0].is_contiguous():
-                    raise ValueError("Mooncake requires contiguous head-major scale pages.")
-                return shape
         if len(shape) != 3:
             raise ValueError(f"MooncakeConnector expects a three-dimensional GQA KV block, got {shape}.")
         if shape[0] == shape[1] == heads and heads > 1:

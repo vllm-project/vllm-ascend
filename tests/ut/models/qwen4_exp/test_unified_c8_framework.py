@@ -183,7 +183,7 @@ def test_a5_mxfp8_scale_regions_and_mooncake_views(monkeypatch, head_dim) -> Non
     assert layout.region("qsa_k_scale").page_size_bytes == 256 * head_dim // 32
 
 
-def test_a2_a3_int8_c8_layout_and_mooncake_scale_protocol(monkeypatch) -> None:
+def test_a2_a3_int8_c8_layout(monkeypatch) -> None:
     groups = _groups()
     int8_spec = QSAInt8C8Spec(
         block_size=256,
@@ -205,7 +205,7 @@ def test_a2_a3_int8_c8_layout_and_mooncake_scale_protocol(monkeypatch) -> None:
         k, v, ks = caches[name]
         assert k.dtype == v.dtype == torch.int8
         assert ks.dtype == torch.float32 and ks.shape == (6, 1, 128)
-        assert MooncakeBaseConnectorWorker._get_transfer_block_shape(int8_spec, ks) == (1, 128)
+        int8_spec.validate_head_major_scale_page(ks)
     for name in groups[2].layer_names:
         codes, scales = qsa_int8_c8_indexer_cache_views(caches[name])
         assert codes.shape == (6, 32, 1, 128) and codes.dtype == torch.int8
