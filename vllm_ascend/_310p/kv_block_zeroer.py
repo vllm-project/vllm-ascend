@@ -102,10 +102,8 @@ class AscendKVBlockZeroer310(KVBlockZeroer):
     def __init__(self, device: torch.device, pin_memory: bool) -> None:
         self.device = device
         self.pin_memory = pin_memory
-        self._kv_tensors: list[torch.Tensor] = []
-        # Parallel metadata aligned with _kv_tensors: (page_ratio, base_ptr, block_bytes, can_memset)
-        self._kv_meta: list[tuple[int, int, int, bool]] = []
-        self._logical_page_ratio: int = 1
+        # Each entry stores the tensor, page ratio, base pointer, block bytes, and memset eligibility.
+        self._kv_meta: list[tuple[torch.Tensor, int, int, int, bool]] = []
 
     def init_meta(
         self,
@@ -116,9 +114,7 @@ class AscendKVBlockZeroer310(KVBlockZeroer):
         static_forward_context: dict[str, Any],
     ) -> None:
         seen_ptrs: set[int] = set()
-        self._kv_tensors = []
         self._kv_meta = []
-        self._logical_page_ratio = 1
 
         for group in attn_groups_iter:
             spec = group.kv_cache_spec
@@ -130,8 +126,6 @@ class AscendKVBlockZeroer310(KVBlockZeroer):
             # not group.kernel_block_size which can hold the pre-adjustment metadata value.
             kernel_bs = kernel_block_sizes[group.kv_cache_group_id][0]
             ratio = spec.block_size // kernel_bs
-            if not self._kv_tensors:
-                self._logical_page_ratio = ratio
 
             for layer_name in group.layer_names:
                 if layer_name in runner_only_attn_layers:
@@ -144,25 +138,16 @@ class AscendKVBlockZeroer310(KVBlockZeroer):
                         continue
                     seen_ptrs.add(dp)
                     can_memset, block_bytes = _can_use_direct_memset(kv)
-                    self._kv_tensors.append(kv)
-                    self._kv_meta.append((ratio, dp, block_bytes, can_memset))
+                    self._kv_meta.append((kv, ratio, dp, block_bytes, can_memset))
 
     def zero_block_ids(self, block_ids: list[int]) -> None:
-        if not block_ids or not self._kv_tensors:
+        if not block_ids or not self._kv_meta:
             return
 
-        # Compatibility fallback when tests populate _kv_tensors directly without init_meta().
-        if len(self._kv_meta) != len(self._kv_tensors):
-            fallback_ranges = _coalesce_block_ranges(block_ids, self._logical_page_ratio)
-            for start, end in fallback_ranges:
-                for kv in self._kv_tensors:
-                    kv[start:end].zero_()
-            return
-
-        memset = _get_acl_memset() if any(can_memset for _, _, _, can_memset in self._kv_meta) else None
+        memset = _get_acl_memset() if any(can_memset for _, _, _, _, can_memset in self._kv_meta) else None
         stream = torch.npu.current_stream(self.device).npu_stream if memset is not None else 0
         ranges_by_ratio: dict[int, list[tuple[int, int]]] = {}
-        for kv, (ratio, base_ptr, block_bytes, can_memset) in zip(self._kv_tensors, self._kv_meta):
+        for kv, ratio, base_ptr, block_bytes, can_memset in self._kv_meta:
             ranges = ranges_by_ratio.get(ratio)
             if ranges is None:
                 ranges = _coalesce_block_ranges(block_ids, ratio)

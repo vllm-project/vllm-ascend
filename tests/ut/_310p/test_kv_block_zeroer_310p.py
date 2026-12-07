@@ -19,6 +19,7 @@ from unittest.mock import patch
 import torch
 
 from tests.ut.base import TestBase
+from vllm_ascend._310p import kv_block_zeroer
 from vllm_ascend._310p.kv_block_zeroer import AscendKVBlockZeroer310
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 
@@ -27,35 +28,51 @@ class TestAscendKVBlockZeroer310(TestBase):
     def setUp(self):
         self.zeroer = AscendKVBlockZeroer310(torch.device("cpu"), pin_memory=False)
 
+    def _init_kv_cache(self, k_cache, v_cache):
+        spec = FullAttentionSpec(
+            block_size=128,
+            num_kv_heads=2,
+            head_size=64,
+            dtype=torch.float16,
+        )
+        group = SimpleNamespace(kv_cache_spec=spec, kv_cache_group_id=0, layer_names=["layer_0"])
+        self.zeroer.init_meta(
+            attn_groups_iter=[group],
+            kernel_block_sizes=[[64]],
+            cache_dtype="float16",
+            runner_only_attn_layers=set(),
+            static_forward_context={"layer_0": SimpleNamespace(kv_cache=(k_cache, v_cache))},
+        )
+
     def test_zero_block_ids_noop_when_empty(self):
         kv = torch.ones(4, 2, 3)
-        self.zeroer._kv_tensors = [kv]
-        self.zeroer._logical_page_ratio = 1
+        self._init_kv_cache(kv, kv)
 
         self.zeroer.zero_block_ids([])
         self.assertTrue(torch.all(kv == 1))
 
     def test_zero_block_ids_zeros_target_slices(self):
-        kv = torch.ones(6, 2, 3)
-        self.zeroer._kv_tensors = [kv]
-        self.zeroer._logical_page_ratio = 2
+        k_cache = torch.ones(6, 2, 3)
+        v_cache = torch.ones_like(k_cache)
+        self._init_kv_cache(k_cache, v_cache)
 
         self.zeroer.zero_block_ids([1])
 
-        self.assertTrue(torch.all(kv[:2] == 1))
-        self.assertTrue(torch.all(kv[2:4] == 0))
-        self.assertTrue(torch.all(kv[4:] == 1))
+        for kv in (k_cache, v_cache):
+            self.assertTrue(torch.all(kv[:2] == 1))
+            self.assertTrue(torch.all(kv[2:4] == 0))
+            self.assertTrue(torch.all(kv[4:] == 1))
 
     def test_zero_block_ids_enqueues_one_memset_for_adjacent_pages(self):
         kv = torch.ones(8, 2, 3)
         block_bytes = kv[0].numel() * kv.element_size()
-        self.zeroer._kv_tensors = [kv]
-        self.zeroer._kv_meta = [(2, kv.data_ptr(), block_bytes, True)]
 
         with (
-            patch("vllm_ascend._310p.kv_block_zeroer._get_acl_memset") as get_memset,
+            patch.object(kv_block_zeroer, "_can_use_direct_memset", return_value=(True, block_bytes)),
+            patch.object(kv_block_zeroer, "_get_acl_memset") as get_memset,
             patch("torch.npu.current_stream", return_value=SimpleNamespace(npu_stream=123)) as current_stream,
         ):
+            self._init_kv_cache(kv, kv)
             memset = get_memset.return_value
             memset.return_value = 0
             self.zeroer.zero_block_ids([2, 1, 2])
@@ -67,13 +84,13 @@ class TestAscendKVBlockZeroer310(TestBase):
     def test_zero_block_ids_falls_back_after_acl_error(self):
         kv = torch.ones(6, 2, 3)
         block_bytes = kv[0].numel() * kv.element_size()
-        self.zeroer._kv_tensors = [kv]
-        self.zeroer._kv_meta = [(2, kv.data_ptr(), block_bytes, True)]
 
         with (
-            patch("vllm_ascend._310p.kv_block_zeroer._get_acl_memset") as get_memset,
+            patch.object(kv_block_zeroer, "_can_use_direct_memset", return_value=(True, block_bytes)),
+            patch.object(kv_block_zeroer, "_get_acl_memset") as get_memset,
             patch("torch.npu.current_stream", return_value=SimpleNamespace(npu_stream=123)),
         ):
+            self._init_kv_cache(kv, kv)
             get_memset.return_value.return_value = 1
             self.zeroer.zero_block_ids([1])
 
@@ -82,28 +99,8 @@ class TestAscendKVBlockZeroer310(TestBase):
         self.assertTrue(torch.all(kv[4:] == 1))
 
     def test_init_meta_deduplicates_kv_pointers(self):
-        k_cache = torch.zeros(4, 2, 3)
-        v_cache = k_cache
-        layer_context = SimpleNamespace(kv_cache=(k_cache, v_cache))
-        spec = FullAttentionSpec(
-            block_size=128,
-            num_kv_heads=2,
-            head_size=64,
-            dtype=torch.float16,
-        )
-        group = SimpleNamespace(
-            kv_cache_spec=spec,
-            kv_cache_group_id=0,
-            layer_names=["layer_0"],
-        )
+        kv = torch.zeros(4, 2, 3)
+        with patch.object(kv_block_zeroer, "_can_use_direct_memset", return_value=(False, 0)) as can_memset:
+            self._init_kv_cache(kv, kv)
 
-        self.zeroer.init_meta(
-            attn_groups_iter=[group],
-            kernel_block_sizes=[[64]],
-            cache_dtype="float16",
-            runner_only_attn_layers=set(),
-            static_forward_context={"layer_0": layer_context},
-        )
-
-        self.assertEqual(len(self.zeroer._kv_tensors), 1)
-        self.assertEqual(self.zeroer._logical_page_ratio, 2)
+        can_memset.assert_called_once_with(kv)
