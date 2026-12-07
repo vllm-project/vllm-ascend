@@ -699,8 +699,8 @@ class AscendHiSparseImpl(AscendSFAImpl):
             not metadata.hisparse_for_capture
             or cache.draft_layer
             or not self.enable_sparse_sfa_c8
-            or self.c8_cache_dtype != torch.float8_e4m3fn
             or self.qk_rope_head_dim != 0
+            or self.c8_cache_dtype != torch.float8_e4m3fn
             or metadata.num_prefills
             or metadata.num_decode_tokens != query.shape[0]
             or states is None
@@ -736,8 +736,8 @@ class AscendHiSparseImpl(AscendSFAImpl):
         cache = self.hisparse_cache
         if (
             not self.enable_sparse_sfa_c8
-            or self.c8_cache_dtype != torch.float8_e4m3fn
             or self.qk_rope_head_dim != 0
+            or self.c8_cache_dtype != torch.float8_e4m3fn
             or metadata.hisparse_for_capture
             or not cache.all_context_pages_resident
             or cache.dummy_batch
