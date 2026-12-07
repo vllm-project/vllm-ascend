@@ -611,7 +611,7 @@ def test_a3_static_warmed_signature_matches_reference(monkeypatch):
 
     ranks, head_dim, tokens, heads = 16, 512, 16, 4
     packed, local, local_lse, history, history_lse = _rank_tiled_inputs(ranks, head_dim, tokens, heads)
-    signature = (heads, tokens, head_dim, ranks, *local.stride(), *local_lse.stride()[:2])
+    signature = (heads, tokens, head_dim, ranks, *local.stride(), *local_lse.stride()[:2], False)
     monkeypatch.setattr(dcp_a2a, "_A3_STATIC_SIGNATURES", frozenset({signature}))
 
     static_kernel = dcp_a2a._fused_dcp_lse_combine_rank_tiled_static_kernel

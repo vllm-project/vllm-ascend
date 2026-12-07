@@ -12,10 +12,7 @@ import pytest
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise import pool_worker as module
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import LayerBatchBuilder
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.gva import (
-    MEMCACHE_UNMATCHED_STATE,
-    GvaDataPlane,
-)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.gva import GvaDataPlane
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import LoadSpec, ReqMeta, RequestTracker
 
 
@@ -34,7 +31,7 @@ class Store:
     def batch_is_exist(self, keys):
         return [int(key in self.committed) for key in keys]
 
-    def batch_get_key_info(self, keys, **kwargs):
+    def batch_get_key_info(self, keys):
         self.queries.extend(keys)
         return [
             SimpleNamespace(size=lambda: 4096, gva_list=lambda k=k: [self.data[k]])
@@ -44,8 +41,7 @@ class Store:
         ]
 
     def batch_add_lease(self, keys, ttl):
-        assert all(key in self.committed for key in keys)
-        return [0] * len(keys)
+        return [0 if key in self.committed else -1 for key in keys]
 
 
 def worker():
@@ -76,7 +72,6 @@ def worker():
     w._make_layerwise_partial_key = lambda r, group, block, end: f"{r.req_id}:snapshot:{block}:{end}"
     w._invalid_block_ids, w._invalid_block_ids_lock = set(), threading.Lock()
     w._save_disabled = threading.Event()
-    w.layerwise_max_transfer_blocks = 0
     w.m_store = Store()
     w._data_plane = GvaDataPlane(w)
     reset(w)
@@ -131,11 +126,11 @@ def save(w, meta):
 
 
 @pytest.mark.parametrize(
-    "previous_step,public_ready",
-    [(True, False), (False, False), (True, True)],
-    ids=["continuation-fallback", "external-prefix", "public-preferred"],
+    "previous_step,public_state",
+    [(True, "missing"), (False, "missing"), (True, "ready"), (True, "incomplete")],
+    ids=["continuation-fallback", "external-prefix", "public-preferred", "incomplete-public-response"],
 )
-def test_window_private_snapshot_only_falls_back_on_continuation(previous_step, public_ready):
+def test_window_private_snapshot_only_falls_back_on_continuation(previous_step, public_state):
     w = worker()
     t = RequestTracker("r", 0, allocated_block_ids_by_group=[[11, 12]], num_prompt_tokens=130)
     save(w, step(t, 128, []))
@@ -144,20 +139,28 @@ def test_window_private_snapshot_only_falls_back_on_continuation(previous_step, 
     del w._compute_reachable_load_masks
     reset(w)
     w.m_store.missing_info = SimpleNamespace(size=lambda: 0)
-    if public_ready:
+    if public_state == "ready":
         w.m_store.data["full:h0"] = 999
         w.m_store.committed.add("full:h0")
     m = step(t, 129, ["h0"], cached=128)
     m.load_spec.layerwise_previous_step = previous_step
-    w._data_plane._prepare_load_gvas([m])
+    query = w.m_store.batch_get_key_info
+
+    def get_key_info(keys):
+        if public_state == "incomplete" and keys == ["full:h0"]:
+            return []
+        return query(keys)
+
+    with patch.object(w.m_store, "batch_get_key_info", side_effect=get_key_info):
+        w._data_plane._prepare_load_gvas([m])
 
     assert m.load_spec.can_load == previous_step
-    key = "full:h0" if public_ready else private_key
+    key = "full:h0" if public_state == "ready" else private_key
     assert w._step_load_keys == ({key} if previous_step else set())
     if previous_step:
         w._process_load_for_layer_batch([m], 1)
         assert transferred(w, False) == {11: w.m_store.data[key]}
-    if public_ready or not previous_step:
+    if public_state == "ready" or not previous_step:
         assert private_key not in w.m_store.queries
 
 
@@ -179,7 +182,8 @@ def test_mixed_public_and_private_pages_preserve_logical_positions():
 @pytest.mark.parametrize("owner", [True, False], ids=["writer", "replica"])
 def test_window_continuation_uses_native_full_keys_and_private_unhashed_pages(owner):
     import torch
-    from vllm.v1.kv_cache_interface import SlidingWindowSpec
+
+    from vllm_ascend.core.kv_cache_compat import SlidingWindowSpec
 
     w = worker()
     num_hashes = 32
@@ -367,31 +371,21 @@ class SnapshotTests(unittest.TestCase):
         self.assertFalse(m.can_save)
         self.assertFalse(m.load_keys)
 
-    def test_partial_lease_retry_is_bounded(self):
-        for recover in (False, True):
-            with self.subTest(recover=recover):
-                w = worker()
-                t = RequestTracker("r", 0, allocated_block_ids_by_group=[[0, 1]])
-                save(w, step(t, 127, []))
-                reset(w)
-                m = step(t, 129, [], 127)
-                results = [[MEMCACHE_UNMATCHED_STATE], [0]] if recover else None
-                with (
-                    patch.object(
-                        w.m_store,
-                        "batch_add_lease",
-                        return_value=[MEMCACHE_UNMATCHED_STATE],
-                        side_effect=results,
-                    ) as lease,
-                    patch.object(time, "sleep") as sleep,
-                ):
-                    w._data_plane._prepare_load_gvas([m])
-                expected_retries = 1 if recover else 10
-                self.assertEqual(lease.call_count, 1 + expected_retries)
-                self.assertEqual(sleep.call_count, expected_retries)
-                self.assertTrue(all(call.args == (0.001,) for call in sleep.call_args_list))
-                self.assertEqual(w._invalid_block_ids, set() if recover else {1})
-                self.assertEqual(bool(m.load_keys), recover)
+    def test_unpublished_partial_lease_fails_without_retry(self):
+        w = worker()
+        t = RequestTracker("r", 0, allocated_block_ids_by_group=[[0, 1]])
+        save(w, step(t, 127, []))
+        reset(w)
+        m = step(t, 129, [], 127)
+        pending = SimpleNamespace(size=lambda: 4096, gva_list=lambda: [0])
+        with (
+            patch.object(w.m_store, "batch_add_lease", side_effect=[[-3101], [0]]) as lease,
+            patch.object(w.m_store, "batch_get_key_info", return_value=[pending]),
+        ):
+            w._data_plane._prepare_load_gvas([m])
+        lease.assert_called_once()
+        self.assertEqual(w._invalid_block_ids, {1})
+        self.assertFalse(m.load_keys)
 
     def test_other_data_planes_keep_their_save_range(self):
         w = worker()
