@@ -236,6 +236,8 @@ class MiniMaxM3SparseForConditionalGeneration(
 
         self.vision_tower = self.model.vision_tower
         self.language_model = self.model.language_model
+        if hasattr(self.language_model, "packed_modules_mapping"):
+            self.packed_modules_mapping = dict(self.language_model.packed_modules_mapping)
         self.make_empty_intermediate_tensors = self.language_model.make_empty_intermediate_tensors
         self._sync_moe_parameters()
 
