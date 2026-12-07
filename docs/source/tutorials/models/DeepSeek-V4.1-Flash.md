@@ -1784,7 +1784,7 @@ Select the tab for the target hardware.
     Local Prefill hits can bypass the external pool; use the verification
     procedure below to distinguish them.
 
-    ##### 5.3.1.1 Prepare Memcache
+    ##### 5.3.1.1 Prepare Memcache {: #5321-prepare-the-memcache-services }
 
     On both nodes, create a separate working directory for the pooled deployment:
 
