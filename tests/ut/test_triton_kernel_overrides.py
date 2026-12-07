@@ -410,3 +410,104 @@ def test_topk_topp_default_mask_value_masks_with_neg_inf(monkeypatch):
     impl = TRITON_KERNEL_OVERRIDES[_TOPK_TOPP_KEY]
     out = impl(logits.clone(), k, None, has_topp_only_rows=False)
     assert out.tolist() == [[4.0, float("-inf"), 3.0, float("-inf")]]
+
+
+# ---- vllm.v1.worker.gpu.structured_outputs._apply_grammar_bitmask_kernel ----
+_GRAMMAR_BITMASK_KEY = "vllm.v1.worker.gpu.structured_outputs._apply_grammar_bitmask_kernel"
+
+
+@pytest.mark.parametrize("pass_block_size", [False, True])
+def test_apply_grammar_bitmask_override_dispatcher_call_shape(pass_block_size, monkeypatch):
+    """Verify KernelOverride forwards MRV2 positional + keyword launches cleanly.
+
+    Upstream vLLM may omit ``BLOCK_SIZE`` when injecting it via
+    ``@triton.heuristics``, which ``KernelOverride`` bypasses. The adapter must
+    default ``BLOCK_SIZE`` to ``8192``, keep explicit values, skip empty grids,
+    and avoid passing a ``NUM_PROGRAMS`` constexpr into the Triton kernel.
+    """
+    from vllm.triton_utils.dispatcher import KernelOverride
+
+    import vllm_ascend.ops.triton.apply_grammar_bitmask as grammar_mod
+
+    launches: list[tuple[tuple[int, ...], tuple[Any, ...], dict[str, Any]]] = []
+
+    class _FakeKernel:
+        def __getitem__(self, grid):
+            def _launch(*args, **kwargs):
+                launches.append((grid, args, kwargs))
+                return "launched"
+
+            return _launch
+
+    monkeypatch.setattr(grammar_mod, "init_device_properties_triton", lambda: None)
+    monkeypatch.setattr(grammar_mod, "get_vectorcore_num", lambda: 48)
+    monkeypatch.setattr(grammar_mod, "_apply_grammar_bitmask_kernel_impl", _FakeKernel())
+
+    host, attr, _ = _resolve(_GRAMMAR_BITMASK_KEY)
+    override = KernelOverride(getattr(host, attr), TRITON_KERNEL_OVERRIDES[_GRAMMAR_BITMASK_KEY])
+
+    vocab_size = 151936
+    bitmask_words = (vocab_size + 31) // 32
+    logits = torch.zeros((4, vocab_size), dtype=torch.bfloat16)
+    logits_indices = torch.arange(2, dtype=torch.int32)
+    cu_num_logits = torch.tensor([0, 2, 4], dtype=torch.int32)
+    bitmask = torch.full((2, bitmask_words), -1, dtype=torch.int32)
+
+    grid = lambda meta: (bitmask.shape[0], (vocab_size + meta["BLOCK_SIZE"] - 1) // meta["BLOCK_SIZE"])
+    kwargs: dict[str, Any] = {"MASK_STRIDE": 4}
+    if pass_block_size:
+        kwargs["BLOCK_SIZE"] = 4096
+
+    result = override[grid](
+        logits,
+        logits.stride(0),
+        logits_indices,
+        cu_num_logits,
+        bitmask,
+        bitmask.stride(0),
+        vocab_size,
+        **kwargs,
+    )
+    assert result == "launched"
+    assert len(launches) == 1
+    launch_grid, launch_args, launch_kwargs = launches[0]
+    expected_block = 4096 if pass_block_size else 8192
+    expected_blocks = (vocab_size + expected_block - 1) // expected_block
+    expected_tasks = 2 * expected_blocks
+    assert launch_grid == (min(48, expected_tasks),)
+    assert launch_args[-1] == expected_tasks
+    assert "NUM_PROGRAMS" not in launch_kwargs
+    assert launch_kwargs == {
+        "NUM_VOCAB_BLOCKS": expected_blocks,
+        "MASK_STRIDE": 4,
+        "BLOCK_SIZE": expected_block,
+        "multibuffer": False,
+    }
+
+    # Empty bitmask must be a no-op (no coreDim=0 launch or device init on NPU).
+    def _fail_init():
+        raise AssertionError("init must not run for empty bitmask")
+
+    monkeypatch.setattr(grammar_mod, "init_device_properties_triton", _fail_init)
+    empty_bitmask = torch.empty((0, bitmask_words), dtype=torch.int32)
+    assert (
+        override[grid](
+            logits,
+            logits.stride(0),
+            logits_indices[:0],
+            cu_num_logits,
+            empty_bitmask,
+            empty_bitmask.stride(0),
+            vocab_size,
+            **kwargs,
+        )
+        is None
+    )
+    assert len(launches) == 1
+
+    # Keep the default BLOCK_SIZE aligned with upstream's heuristic when present.
+    orig_kernel = getattr(host, attr)
+    heuristics = getattr(orig_kernel, "values", None)
+    if isinstance(heuristics, dict) and "BLOCK_SIZE" in heuristics:
+        default_block = inspect.signature(grammar_mod.apply_grammar_bitmask_npu).parameters["BLOCK_SIZE"].default
+        assert heuristics["BLOCK_SIZE"]({}) == default_block
