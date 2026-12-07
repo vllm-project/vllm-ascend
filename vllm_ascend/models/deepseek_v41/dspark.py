@@ -55,6 +55,7 @@ from vllm_ascend.models.deepseek_v41.model import (
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa
 from vllm_ascend.utils import normalize_deepseek_v41_config
 
+from .cache_config import uses_int8_packed_cache
 from .model import DeepseekV41MixtureOfExperts, DeepseekV41MoE
 
 
@@ -91,6 +92,10 @@ class DeepseekV41DSparkSWACache(AscendDeepseekV41SWACache):
     # TODO: Extract DeepseekV41DraftSWASpec construction from this cache subclass.
     def get_kv_cache_spec(self, vllm_config):
         spec = super().get_kv_cache_spec(vllm_config)
+        # Rebuild rather than mutate the upstream spec, but keep the A3 INT8
+        # packed role: the draft SWA cache uses the same 608-byte record as a
+        # pure-SWA target layer, and dropping the marker here would silently
+        # send it back to the model dtype.
         return AscendSlidingWindowMLASpec(
             block_size=spec.block_size,
             num_kv_heads=spec.num_kv_heads,
@@ -98,6 +103,7 @@ class DeepseekV41DSparkSWACache(AscendDeepseekV41SWACache):
             dtype=spec.dtype,
             sliding_window=spec.sliding_window,
             cache_dtype_str=spec.cache_dtype_str,
+            packed_int8_compress_ratio=getattr(spec, "packed_int8_compress_ratio", 0),
             model_version=spec.model_version,
             bounded_replay=spec.bounded_replay,
         )
@@ -112,8 +118,20 @@ class DeepseekV41DSparkAttention(DeepseekV41SWAAttention):
     swa_cache_cls = DeepseekV41DSparkSWACache
 
     def __init__(self, *args, **kwargs):
+        # The draft layer is a pure SWA consumer, so it must join the INT8
+        # packed ABI whenever the target stack runs with --kv-cache-dtype int8.
+        # Its role is always compress_ratio 0, which is the pure-SWA marker.
+        vllm_config = kwargs.get("vllm_config")
+        if vllm_config is not None:
+            kwargs.setdefault(
+                "swa_packed_int8",
+                uses_int8_packed_cache(vllm_config.cache_config.cache_dtype),
+            )
+            kwargs.setdefault("swa_packed_int8_compress_ratio", 0)
         super().__init__(*args, **kwargs)
-        self.packed_cache_ops = DeviceOperator.get_dsv41_packed_cache_ops()
+        self.packed_cache_ops = DeviceOperator.get_dsv41_packed_cache_ops(
+            kwargs["vllm_config"].cache_config.cache_dtype
+        )
         self.softmax_scale = self.scale
         self.shared_state = None
         prefix = kwargs["prefix"]
@@ -223,7 +241,8 @@ class DeepseekV41DSparkModel(torch.nn.Module):
             quant_method = vllm_config.quant_config.get_name()
         main_proj_quant_config = (
             vllm_config.quant_config
-            if DeviceOperator.get_dsv41_packed_cache_ops() is not None and quant_method in ("fp8", "ascend")
+            if DeviceOperator.get_dsv41_packed_cache_ops(vllm_config.cache_config.cache_dtype) is not None
+            and quant_method in ("fp8", "ascend")
             else None
         )
         self.main_proj = ColumnParallelLinear(
@@ -263,12 +282,24 @@ class DeepseekV41DSparkModel(torch.nn.Module):
             return
         cache = attn.dsa_attn.swa_cache_layer
         values = shared_kv.squeeze(1)
-        if attn.packed_cache_ops is not None:
+        cache_tensor = cache.kv_cache[0]
+        backend = attn.packed_cache_ops
+        use_packed_backend = backend is not None and (
+            getattr(backend, "uses_a5_packed_cache", False)
+            or (
+                getattr(backend, "uses_int8_packed_cache", False)
+                and cache_tensor.dtype == torch.int8
+                and cache_tensor.shape[-1] == 608
+            )
+        )
+        if use_packed_backend:
             # A5's cache is physically packed and must be updated through the
             # device-routed writer.  The draft proposer already supplies linear
             # physical slots, so keep them in that form for the native kernel.
-            attn.packed_cache_ops.write_attention_cache(
-                cache.kv_cache,
+            # The draft SWA cache stays standard BF16, so only its packed
+            # 608-byte target caches take this branch.
+            backend.write_attention_cache(
+                cache_tensor,
                 slot_mapping,
                 values,
                 kind="win",
