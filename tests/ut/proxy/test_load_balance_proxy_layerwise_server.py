@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -434,7 +435,7 @@ def test_cancelled_callback_does_not_duplicate_prefill(monkeypatch):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("port,workers", [(8000, 0), (65536, 2), (0, 2)])
+@pytest.mark.parametrize("port,workers", [(8000, 0), (65536, 2), (0, 2), (65532, 4), (65535, 2)])
 def test_invalid_worker_ports(monkeypatch, port, workers):
     monkeypatch.setattr(sys, "argv", ["proxy", "--port", str(port), "--workers", str(workers)])
     with pytest.raises(SystemExit):
@@ -442,8 +443,10 @@ def test_invalid_worker_ports(monkeypatch, port, workers):
 
 
 def test_ipv6_metaserver_url():
-    args = proxy.argparse.Namespace(host="::1", port=19000, worker_id=3)
-    assert proxy.metaserver_url(args) == "http://[::1]:19000/v1/metaserver?worker=3"
+    args = proxy.argparse.Namespace(host="::1", port=19000, metaserver_port=19004)
+    assert proxy.metaserver_url(args) == "http://[::1]:19004/v1/metaserver"
+    del args.metaserver_port
+    assert proxy.metaserver_url(args) == "http://[::1]:19000/v1/metaserver"
 
 
 def _available_ports(count=1):
@@ -461,6 +464,22 @@ def _available_ports(count=1):
                 continue
             return port
     raise RuntimeError("No free test port range")
+
+
+@pytest.mark.parametrize("offset", [0, 1, 4])
+def test_worker_port_conflict_releases_reserved_sockets(monkeypatch, offset):
+    port = _available_ports(5)
+    monkeypatch.setattr(sys, "argv", ["proxy", "--host", "127.0.0.1", "--port", str(port), "--workers", "4"])
+    args = proxy.parse_args()
+    with socket.socket() as occupied:
+        occupied.bind((args.host, port + offset))
+        occupied.listen()
+        with pytest.raises(SystemExit):
+            proxy.run_workers(args)
+    # A failed reservation must close every socket acquired before the conflict.
+    with contextlib.ExitStack() as stack:
+        for available_port in range(port, port + 5):
+            stack.enter_context(socket.socket()).bind((args.host, available_port))
 
 
 def _wait_http(port, process):
@@ -565,7 +584,8 @@ def test_callbacks_reach_request_owner(running_proxy, batch, stream):
     response = _completion(port, batch=batch, stream=stream, model="duplicate")
     payload = json.loads(response.text.split("data: ")[1].split("\n\n")[0]) if stream else response.json()
     callback_port = urlsplit(payload["metaserver"]).port
-    assert callback_port == port
+    assert callback_port == port if workers == 1 else port + 1 <= callback_port <= port + workers
+    assert not urlsplit(payload["metaserver"]).query
     assert payload["callback_statuses"] == [200] * (4 if batch else 2)
     assert payload["prefill_calls"] == 1
     assert payload["uvicorn_version"] == uvicorn.__version__
@@ -579,26 +599,21 @@ def test_metaserver_failure_and_unknown_request(running_proxy):
     port, workers, *_ = running_proxy
     response = _completion(port, model="fail-prefill").json()
     assert response["callback_statuses"] == [502]
-    callback_port = port
+    callback_port = port if workers == 1 else port + 1
     response = httpx.post(f"http://127.0.0.1:{callback_port}/v1/metaserver", json={"request_id": "missing"})
     assert response.status_code == 404
 
 
 def test_shared_listener_and_worker_restart(running_proxy):
-    port, workers, process, _, _, _ = running_proxy
+    port, workers, process, _, _, directory = running_proxy
     if workers == 1:
         pytest.skip("Worker replacement is a multi-process scenario")
 
     def listeners():
-        result: list[psutil.Process] = []
-        for child in psutil.Process(process.pid).children():
-            with contextlib.suppress(psutil.NoSuchProcess):
-                result.extend(
-                    child
-                    for conn in child.net_connections(kind="tcp")
-                    if conn.status == "LISTEN" and conn.laddr.port == port
-                )
-        return result
+        # Windows reports inherited sockets under the parent PID, so identify
+        # live Uvicorn children from their startup log instead of socket ownership.
+        started = set(re.findall(r"Started server process \[(\d+)\]", (directory / "proxy.log").read_text()))
+        return [child for child in psutil.Process(process.pid).children() if str(child.pid) in started]
 
     deadline = time.monotonic() + 30
     public_workers = listeners()
@@ -606,15 +621,16 @@ def test_shared_listener_and_worker_restart(running_proxy):
         time.sleep(0.1)
         public_workers = listeners()
     assert len(public_workers) == workers
-    adjacent_port = socket.socket()
-    with adjacent_port:
-        adjacent_port.bind(("127.0.0.1", port + 1))
-        adjacent_port.listen()
-        with ThreadPoolExecutor(max_workers=16) as pool:
-            responses = list(pool.map(lambda _: _completion(port).json(), range(40)))
-        urls = [urlsplit(response["metaserver"]) for response in responses]
-        assert all(url.port == port and url.query.startswith("worker=") for url in urls)
-        assert all(response["callback_statuses"] == [200] for response in responses)
+    # Every callback port belongs to exactly one request worker, while the public
+    # listener is shared. Callback responses must come from the advertised owner.
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        responses = list(pool.map(lambda _: _completion(port).json(), range(40)))
+    urls = [urlsplit(response["metaserver"]) for response in responses]
+    assert all(port + 1 <= url.port <= port + workers and not url.query for url in urls)
+    assert all(response["callback_statuses"] == [200] for response in responses)
+    assert {url.port for url in urls} == set(range(port + 1, port + workers + 1))
+    for callback_port in range(port + 1, port + workers + 1):
+        _wait_http(callback_port, process)
     previous_pids = {child.pid for child in public_workers}
     public_workers[0].kill()
     deadline = time.monotonic() + 30
@@ -624,7 +640,10 @@ def test_shared_listener_and_worker_restart(running_proxy):
         time.sleep(0.1)
     else:
         pytest.fail("worker was not replaced")
-    assert _completion(port).json()["callback_statuses"] == [200]
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        recovered = list(pool.map(lambda _: _completion(port).json(), range(40)))
+    assert all(response["callback_statuses"] == [200] for response in recovered)
+    assert {urlsplit(response["metaserver"]).port for response in recovered} == set(range(port + 1, port + workers + 1))
 
 
 def _serve_mock_backend(port):

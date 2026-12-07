@@ -1281,6 +1281,14 @@ With the Mooncake layerwise push connector, send one prompt per HTTP request;
 multi-prompt requests can hang waiting for KV transfer. Concurrent requests are
 supported with any worker count.
 
+In layerwise multi-worker mode, clients use `--port`, while D nodes send callbacks
+directly to the owning worker on ports `--port + 1` through `--port + --workers`.
+For example, `--port 1999 --workers 4` requires port `1999` for clients and ports
+`2000`–`2003` reachable from D nodes. All five ports must be free on the proxy
+host, including when P/D services run on the same host. The highest callback port
+must not exceed `65535`. With `--workers 1`, callbacks use `--port` and no additional
+ports are needed. The proxy supplies the callback URL to D automatically.
+
 Run a proxy server on the same node where your prefiller service instance is deployed. You can find the proxy implementation in the repository's examples directory.
 
 We provide two different proxy implementations with distinct request routing behaviors:

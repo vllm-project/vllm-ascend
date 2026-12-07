@@ -44,7 +44,7 @@
 #     --decoder-ports 8200 8201
 #
 # This will start the proxy on port 9000, load balancing between two prefiller
-# and two decoder servers. D callbacks use the same port.
+# and two decoder servers. D must also reach callback ports 9001 through 9004.
 #
 # Step 3: Send a Request to the Proxy
 # -----------------------------------
@@ -96,9 +96,7 @@ import logging
 import multiprocessing
 import os
 import signal
-import socket
 import sys
-import tempfile
 import threading
 import time
 import uuid
@@ -107,7 +105,6 @@ from contextlib import ExitStack, aclosing, asynccontextmanager
 from dataclasses import dataclass
 from enum import Enum
 from multiprocessing.managers import BaseManager
-from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
 import httpx
@@ -543,6 +540,8 @@ def parse_args():
         parser.error("--workers must be positive")
     if not 0 < args.port <= MAX_PORT:
         parser.error("--port must be between 1 and 65535")
+    if args.workers > 1 and args.port + args.workers > MAX_PORT:
+        parser.error("Multi-worker mode requires --port + --workers <= 65535")
     # Wildcard address is not allowed for layerwise connector
     if args.host in ["0.0.0.0", "::", "0:0:0:0:0:0:0:0"]:
         raise ValueError(
@@ -572,14 +571,6 @@ async def lifespan(app: FastAPI):
         getattr(app.state, "scheduler", None),
         getattr(app.state, "worker_token", None),
     )
-    socket_dir = getattr(global_args, "socket_dir", None)
-    app.state.callback_clients = {
-        worker: httpx.AsyncClient(
-            transport=httpx.AsyncHTTPTransport(uds=str(socket_dir / f"{worker}.sock")), timeout=None
-        )
-        for worker in range(global_args.workers)
-        if socket_dir is not None and worker != global_args.worker_id
-    }
     print(f"Initialized {len(proxy_state.prefillers)} prefill clients and {len(proxy_state.decoders)} decode clients.")
     try:
         yield
@@ -590,8 +581,6 @@ async def lifespan(app: FastAPI):
         await asyncio.gather(*tasks, return_exceptions=True)
         for server in proxy_state.prefillers + proxy_state.decoders:
             await server.client.aclose()
-        for client in app.state.callback_clients.values():
-            await client.aclose()
         proxy_state.scheduler.release_worker(proxy_state.worker_token)
 
 
@@ -1035,19 +1024,8 @@ async def dispatch_prefill_batch(
 
 
 @app.post("/v1/metaserver")
-async def metaserver(request: Request, worker: int | None = None):
+async def metaserver(request: Request):
     kv_transfer_params = await request.json()
-    if worker is not None and worker != getattr(global_args, "worker_id", None):
-        client = request.app.state.callback_clients.get(worker)
-        if client is None:
-            raise HTTPException(status_code=404, detail="Unknown metaserver worker")
-        try:
-            response = await client.post("http://localhost/v1/metaserver", json=kv_transfer_params)
-        except httpx.RequestError as error:
-            raise HTTPException(status_code=502, detail="Metaserver worker unavailable") from error
-        if response.is_error:
-            return JSONResponse(response.json(), status_code=response.status_code)
-        return response.json()
     request_id = kv_transfer_params.get("request_id")
     request_record = proxy_state.req_data_dict.get(request_id)
     if request_record is None:
@@ -1094,9 +1072,7 @@ async def metaserver(request: Request, worker: int | None = None):
 
 def metaserver_url(args):
     host = f"[{args.host}]" if ":" in args.host else args.host
-    worker = getattr(args, "worker_id", None)
-    query = f"?worker={worker}" if worker is not None else ""
-    return f"http://{host}:{args.port}/v1/metaserver{query}"
+    return f"http://{host}:{getattr(args, 'metaserver_port', args.port)}/v1/metaserver"
 
 
 class WorkerServer(uvicorn.Server):
@@ -1110,31 +1086,31 @@ class WorkerServer(uvicorn.Server):
             self.ready.set()
 
 
-def run_worker(args, scheduler, worker_id, worker_token, ready, public_socket):
+def run_worker(args, scheduler, worker_id, worker_token, ready, public_socket, callback_socket):
+    """Serve requests and owner-specific callbacks on the same event loop."""
     global global_args
     global_args = args
-    args.worker_id = worker_id
+    args.metaserver_port = args.port + 1 + worker_id
     app.state.scheduler = scheduler
     app.state.worker_token = worker_token
     logging.basicConfig(level=logging.INFO)
-    socket_path = args.socket_dir / f"{worker_id}.sock"
-    socket_path.unlink(missing_ok=True)
-    try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as callback_socket:
-            callback_socket.bind(str(socket_path))
-            server = WorkerServer(
-                uvicorn.Config(app, host=args.host, port=args.port, timeout_graceful_shutdown=WORKER_STOP_TIMEOUT),
-                ready,
-            )
-            server.run(sockets=[public_socket, callback_socket])
-    finally:
-        socket_path.unlink(missing_ok=True)
+    logger.info("Worker %s metaserver: %s", worker_id, metaserver_url(args))
+    server = WorkerServer(
+        # Uvicorn needs the worker count for Windows socket sharing and event-loop setup.
+        uvicorn.Config(
+            app, host=args.host, port=args.port, workers=args.workers, timeout_graceful_shutdown=WORKER_STOP_TIMEOUT
+        ),
+        ready,
+    )
+    server.run(sockets=[public_socket, callback_socket])
 
 
-def start_worker(ctx, args, scheduler, worker_id, stopping, shared_public):
+def start_worker(ctx, args, scheduler, worker_id, stopping, shared_public, callback_socket):
     ready = ctx.Event()
     worker_token = scheduler.register_worker()
-    process = ctx.Process(target=run_worker, args=(args, scheduler, worker_id, worker_token, ready, shared_public))
+    process = ctx.Process(
+        target=run_worker, args=(args, scheduler, worker_id, worker_token, ready, shared_public, callback_socket)
+    )
     process.start()
     deadline = time.monotonic() + WORKER_START_TIMEOUT
     while not ready.wait(WORKER_POLL_INTERVAL):
@@ -1165,19 +1141,29 @@ def run_workers(args):
     processes = []
     try:
         with ExitStack() as stack:
-            args.socket_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="layerwise-")))
             shared_public = stack.enter_context(uvicorn.Config(app, host=args.host, port=args.port).bind_socket())
+            # Reserve all ports before spawning workers; keep callback sockets for replacements.
+            callback_sockets = [
+                stack.enter_context(uvicorn.Config(app, host=args.host, port=args.port + 1 + worker).bind_socket())
+                for worker in range(args.workers)
+            ]
             manager = stack.enter_context(LayerwiseManager(ctx=ctx))
             scheduler = manager.Scheduler(args.prefiller_instances, args.decoder_instances)
             try:
                 for worker_id in range(args.workers):
-                    processes.append(start_worker(ctx, args, scheduler, worker_id, stopping, shared_public))
+                    processes.append(
+                        start_worker(
+                            ctx, args, scheduler, worker_id, stopping, shared_public, callback_sockets[worker_id]
+                        )
+                    )
                 while not stopping.wait(WORKER_POLL_INTERVAL):
                     for worker_id, (process, worker_token) in enumerate(processes):
                         if process.exitcode is not None:
                             process.join()
                             scheduler.release_worker(worker_token)
-                            replacement = start_worker(ctx, args, scheduler, worker_id, stopping, shared_public)
+                            replacement = start_worker(
+                                ctx, args, scheduler, worker_id, stopping, shared_public, callback_sockets[worker_id]
+                            )
                             process.close()
                             processes[worker_id] = replacement
             finally:

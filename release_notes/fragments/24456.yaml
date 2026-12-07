@@ -6,5 +6,6 @@ entries:
       forwarded 95.86 requests/s versus 9.37 requests/s for the previous
       single-worker proxy with 64K-token prompts, 128 concurrent requests,
       and mock P/D backends. Both PD example proxies now default to four workers;
-      use --workers 1 for single-worker mode. Layerwise decode callbacks use
-      the proxy's inference port.
+      use --workers 1 for single-worker mode. In layerwise multi-worker mode,
+      allow D nodes to reach callback ports --port + 1 through --port + --workers
+      on the proxy host; single-worker callbacks use --port.
