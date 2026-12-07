@@ -59,6 +59,10 @@ class _Language:
         return _value(np.sum(value, axis=axis, dtype=value.dtype))
 
     @staticmethod
+    def max(value, axis):
+        return _value(np.max(value, axis=axis))
+
+    @staticmethod
     def cumsum(value, axis):
         return _value(np.cumsum(value, axis=axis, dtype=value.dtype))
 
@@ -98,7 +102,7 @@ class _Kernel:
 
 
 def load_cpu_preparation():
-    source = Path(__file__).resolve().parents[4] / "vllm_ascend/ops/triton/qwen4_exp/gbsa.py"
+    source = Path(__file__).resolve().parents[4] / "vllm_ascend/ops/triton/qwen4_exp/gbsa_input_preparation.py"
     module = ast.parse(source.read_text())
     module.body = [node for node in module.body if not isinstance(node, (ast.Import, ast.ImportFrom))]
     language = _Language()
@@ -130,6 +134,12 @@ def make_inputs(groups, tail, pattern, dtype, rows=7):
     lengths = torch.tensor([groups * 4 + tail, 0, 3, 17], dtype=dtype).repeat_interleave(2)[::2]
     requests = torch.tensor([0, 1, 2, 3, -1, 0, 0], dtype=dtype)[:rows].repeat_interleave(2)[::2]
     positions = (lengths[requests.long()] - 1).repeat_interleave(2)[::2]
+    for row, (position, request) in enumerate(zip(positions.tolist(), requests.tolist())):
+        length = int(lengths[request])
+        visible = min(max(position + 1, 0), length)
+        tail_start = visible // 4 * 4
+        tail = torch.arange(tail_start, visible, dtype=dtype)
+        compact[row, groups : groups + tail.numel()] = tail
     table = torch.randint(0, 100, (4, 86), dtype=dtype, generator=generator)[:, ::2]
     return compact, positions, lengths, requests, table
 
@@ -205,3 +215,18 @@ def test_pack_wide_positions_and_strided_buffers(dtype):
                 if offset < (position + 1) - start and start + offset < length:
                     expected[row, 512 + offset] = start + offset
         torch.testing.assert_close(storage, expected, rtol=0, atol=0)
+
+
+def test_request_layout_reuses_pages_and_preserves_per_token_tail():
+    prepare = load_cpu_preparation()
+    positions = torch.tensor([3, 4, 5, 7, 8])
+    lengths = torch.tensor([6, 9], dtype=torch.int32)
+    requests = torch.tensor([0, 0, 0, 1, 1])
+    boundaries = torch.tensor([0, 3, 5], dtype=torch.int64)
+    table = torch.tensor([[17], [3]], dtype=torch.int32)
+    indices = torch.tensor([[0, 1, -1, -1, -1]] * 5)
+    old = prepare(indices, positions, lengths, requests, table, 1)
+    idx, count, kv_lens, cu_q, pages = prepare(indices, positions, lengths, requests, table, 1, boundaries)
+    torch.testing.assert_close(idx, old[0])
+    torch.testing.assert_close(count, old[1])
+    assert kv_lens is lengths and cu_q is boundaries and pages is table

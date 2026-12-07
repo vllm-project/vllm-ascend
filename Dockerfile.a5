@@ -15,7 +15,7 @@
 # This file is a part of the vllm-ascend project.
 #
 
-FROM swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261128161700-950-ubuntu22.04-py3.12
+FROM swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261203200000-950-ubuntu22.04-py3.12
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -113,7 +113,21 @@ RUN export PIP_EXTRA_INDEX_URL="${ASCEND_INDEX_URL}" && \
     python3 -m pip install "mooncake-transfer-engine-npu===0.3.14.post1" && \
     python3 -m pip cache purge
 
+RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
+    tilelang_packages=('tilelang==0.1.15' 'apache-tvm-ffi==0.1.12') && \
+    mkdir -p /opt/tilelang && \
+    python3 -m pip install --force-reinstall --no-deps --only-binary=:all: \
+        --index-url https://pypi.org/simple --report /opt/tilelang/manifest.json \
+        "${tilelang_packages[@]}" && \
+    python3 -m pip install "${tilelang_packages[@]}" \
+        "torch==$(python3 -c 'from importlib.metadata import version; print(version("torch"))')" \
+        "numpy==$(python3 -c 'from importlib.metadata import version; print(version("numpy"))')" && \
+    python3 -m pip cache purge
+
 # Append `libascend_hal.so` path (devlib) to LD_LIBRARY_PATH
 RUN echo 'export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/usr/local/lib' >> ~/.bashrc
+
+RUN --mount=type=bind,source=tools/image_versions,target=/run/vllm-image-versions \
+    python3 -B /run/vllm-image-versions/collect.py Dockerfile.a5
 
 CMD ["/bin/bash"]

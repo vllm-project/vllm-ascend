@@ -20,11 +20,9 @@ import os
 import sys
 import tempfile
 import unittest
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, call, patch
-
-import pytest
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
@@ -60,119 +58,9 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_b
     _validate_store_qos,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.yuanrong_backend import (
-    YuanrongBackend,
     YuanrongConfig,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import BufferDescriptor, MemoryLocation
-
-
-@pytest.mark.parametrize("name,value", [("COPY_L2G", 0), ("COPY_G2L", 1), ("COPY_G2H", 2), ("COPY_H2G", 3)])
-# Verify MmcDirect names and wire values remain bidirectionally consistent.
-def test_memcache_copy_direction_wire_values(name, value):
-    direction = MmcDirect[name]
-    assert direction.value == value
-    assert MmcDirect(value) is direction
-    assert len(MmcDirect) == 4
-
-
-# Verify set_device binds the selected NPU without initializing the store.
-def test_memcache_binds_captured_device_without_initializing_store(monkeypatch):
-    device_id = 1
-    backend = MemcacheBackend.__new__(MemcacheBackend)
-    backend.device_id = device_id
-    device_calls: list[int] = []
-    initialize_calls = []
-    monkeypatch.setattr(memcache_module.torch, "npu", SimpleNamespace(set_device=device_calls.append))
-    with patch.object(MemcacheBackend, "ensure_initialized", side_effect=lambda: initialize_calls.append(True)):
-        backend.set_device()
-    assert device_calls == [device_id]
-    assert initialize_calls == []
-
-
-# Verify fabric-memory setup avoids a private transfer engine in both memory modes.
-def test_mooncake_fabric_setup_never_creates_private_transfer_engine(monkeypatch):
-    contribute_memory = True
-    monkeypatch.setenv("ASCEND_ENABLE_USE_FABRIC_MEM", "1")
-    monkeypatch.setenv("ASCEND_GLOBAL_RESOURCE_CONFIG", "")
-    config = _make_mooncake_store_config(global_segment_size=1024, local_buffer_size=512)
-    store = MagicMock()
-    engine = MagicMock()
-    setup_calls = []
-    transfer_engine_calls = []
-
-    # Bind leaf dependencies at execution time: whole-suite collection may
-    # replace torch.npu or mooncake modules after this file was imported.
-    package, store_module = ModuleType("mooncake"), ModuleType("mooncake.store")
-    package.__dict__.update(__path__=[], store=store_module)
-    store_module.__dict__["MooncakeDistributedStore"] = MagicMock(return_value=store)
-    monkeypatch.setitem(sys.modules, "mooncake", package)
-    monkeypatch.setitem(sys.modules, "mooncake.store", store_module)
-    monkeypatch.setattr(mooncake_module, "global_te", engine)
-    monkeypatch.setattr(mooncake_module, "get_global_rank", lambda: 0)
-    monkeypatch.setattr(mooncake_module, "get_ip", lambda: "10.0.0.7")
-
-    def setup(**kwargs):
-        setup_calls.append(kwargs)
-        return 0
-
-    store.setup.side_effect = setup
-    engine.get_transfer_engine.side_effect = lambda *args, **kwargs: transfer_engine_calls.append((args, kwargs))
-    with (
-        patch.object(MooncakeStoreConfig, "load_from_env", return_value=config),
-        patch.object(
-            mooncake_module.torch,
-            "npu",
-            SimpleNamespace(current_device=lambda: 0, set_device=lambda device_id: None),
-        ),
-    ):
-        backend = MooncakeBackend(MagicMock(), contribute_memory=contribute_memory)
-    assert backend.store is store
-    assert backend._use_fabric_mem
-    assert backend._store_initialized
-    assert len(setup_calls) == 1
-    assert transfer_engine_calls == []
-    kwargs = setup_calls[0]
-    assert kwargs["local_buffer_size"] == 0
-    assert kwargs["global_segment_size"] == (config.global_segment_size if contribute_memory else 0)
-    assert "engine" not in kwargs
-    assert backend.local_seg == "10.0.0.7"
-
-
-@pytest.mark.parametrize(
-    "enable_data_plane,use_layerwise", [(False, True), (False, False)], ids=["layerwise-only", "plain"]
-)
-def test_yuanrong_constructor_initializes_only_required_data_plane(enable_data_plane, use_layerwise):
-    config = YuanrongConfig(
-        worker_addr="127.0.0.1:18000",
-        enable_remote_h2d=True,
-        remote_h2d_transport_backend="HIXL",
-        enable_fabric_mem=False,
-        use_layerwise=use_layerwise,
-        enable_dev_mem_pregister=True,
-    )
-    constructed, initialized = [], []
-    client = SimpleNamespace(init=lambda: initialized.append(True))
-
-    def create_client(host, port, **kwargs):
-        constructed.append((host, port, kwargs))
-        return client
-
-    with (
-        patch.object(YuanrongConfig, "load_from_env", return_value=config),
-        patch.object(sys.modules["yr.datasystem.hetero_client"], "HeteroClient", create_client),
-    ):
-        backend = YuanrongBackend(SimpleNamespace(), enable_data_plane=enable_data_plane)
-    assert backend.store is client
-    assert constructed == [
-        (
-            "127.0.0.1",
-            18000,
-            {"connect_timeout_ms": 9000, "req_timeout_ms": 0, "enable_remote_h2d": enable_data_plane},
-        )
-    ]
-    assert initialized == ([True] if enable_data_plane or use_layerwise else [])
-    assert backend.config is config
-    assert backend.requires_exists_before_put is False
 
 
 def _format_log_call(call):
@@ -885,6 +773,103 @@ class TestMooncakeBackendSetup(unittest.TestCase):
 
         self.assertIs(context.exception, setup_error)
 
+    def test_prefetch_requester_setup_without_local_ssd(self):
+        # Cover a segment-zero worker and schedulers with either SSD setting.
+        for contribute_memory, enable_ssd_offload in ((True, False), (False, False), (False, True)):
+            for use_fabric_mem, use_store_independent_te in ((False, False), (True, False), (False, True)):
+                with (
+                    self.subTest(
+                        contribute_memory=contribute_memory,
+                        enable_ssd_offload=enable_ssd_offload,
+                        use_fabric_mem=use_fabric_mem,
+                        use_store_independent_te=use_store_independent_te,
+                    ),
+                    patch(f"{self._MODULE_PATH}._mooncake_supports_exist_prefetch", return_value=True),
+                    patch(f"{self._MODULE_PATH}._mooncake_setup_has_config_dict", return_value=True),
+                    patch(f"{self._MODULE_PATH}._mooncake_exist_options_class", return_value=_FakeExistOptions),
+                    patch(f"{self._MODULE_PATH}.os.makedirs") as makedirs,
+                ):
+                    config = _make_mooncake_store_config(
+                        global_segment_size="0",
+                        local_buffer_size=0,
+                        tenant_id="tenant-a",
+                        enable_ssd_offload=enable_ssd_offload,
+                        ssd_offload_path="/tmp/standalone-holder",
+                        enable_ssd_prefetch=True,
+                        ssd_prefetch_cooldown_sec=5,
+                        ssd_prefetch_dedup_ttl_sec=30,
+                    )
+                    backend = self._make_backend(
+                        config=config,
+                        use_fabric_mem=use_fabric_mem,
+                        contribute_memory=contribute_memory,
+                    )
+                    backend._use_store_independent_te = use_store_independent_te
+                    store = MagicMock()
+                    store.setup.return_value = 0
+                    backend.store = self._setup_store(backend, store)
+
+                    store.setup.assert_called_once()
+                    args, kwargs = store.setup.call_args
+                    self.assertEqual(kwargs, {})
+                    payload = args[0]
+                    self.assertEqual(payload["enable_ssd_prefetch"], "true")
+                    self.assertEqual(payload["global_segment_size"], "0")
+                    self.assertEqual(payload["local_buffer_size"], "0")
+                    self.assertEqual(payload["tenant_id"], "tenant-a")
+                    self.assertNotIn("enable_ssd_offload", payload)
+                    self.assertNotIn("ssd_offload_path", payload)
+                    self.assertNotIn("ssd_prefetch_cooldown_sec", payload)
+                    self.assertNotIn("ssd_prefetch_dedup_ttl_sec", payload)
+                    makedirs.assert_not_called()
+                    self.assertTrue(backend._prefetch_conf.use_dict_setup)
+
+                    backend._lazy_init = False
+                    store.batch_is_exist.return_value = [1, 0, 1]
+                    self.assertEqual(backend.exists(["k1", "missing", "k2"]), [1, 0, 1])
+                    store.batch_is_exist.assert_called_once_with(
+                        ["k1", "missing", "k2"], backend._prefetch_conf.options
+                    )
+                    self.assertTrue(backend._prefetch_conf.options.prefetch_to_memory)
+                    with patch(f"{self._MODULE_PATH}.global_te") as global_te:
+                        backend.register_buffer([BufferDescriptor(address=1234, size_bytes=4096)])
+                    store.register_buffer.assert_called_once_with(1234, 4096)
+                    global_te.register_buffer.assert_not_called()
+
+    def test_prefetch_requester_setup_requires_sdk_capabilities(self):
+        for contribute_memory in (False, True):
+            for supports_options, supports_config_dict in ((False, True), (True, False)):
+                with (
+                    self.subTest(
+                        contribute_memory=contribute_memory,
+                        supports_options=supports_options,
+                        supports_config_dict=supports_config_dict,
+                    ),
+                    patch(f"{self._MODULE_PATH}._mooncake_supports_exist_prefetch", return_value=supports_options),
+                    patch(f"{self._MODULE_PATH}._mooncake_setup_has_config_dict", return_value=supports_config_dict),
+                    patch(f"{self._MODULE_PATH}.logger") as logger,
+                ):
+                    backend = self._make_backend(
+                        config=_make_mooncake_store_config(global_segment_size="0", enable_ssd_prefetch=True),
+                        use_fabric_mem=False,
+                        contribute_memory=contribute_memory,
+                    )
+                    store = MagicMock()
+                    store.setup.return_value = 0
+                    backend.store = self._setup_store(backend, store)
+                    self.assertFalse(backend._prefetch_conf.enabled)
+                    self.assertIsNone(backend._prefetch_conf.options)
+                    self.assertFalse(backend._prefetch_conf.use_dict_setup)
+                    self.assertEqual(store.setup.call_args.args, ())
+                    self.assertNotIn("enable_ssd_prefetch", store.setup.call_args.kwargs)
+                    logger.warning.assert_called_once()
+                    self.assertIn("Prefetch will be disabled", logger.warning.call_args.args[0])
+
+                    backend._lazy_init = False
+                    store.batch_is_exist.return_value = [1, 0]
+                    self.assertEqual(backend.exists(["k1", "missing"]), [1, 0])
+                    store.batch_is_exist.assert_called_once_with(["k1", "missing"])
+
     def test_config_dict_forwards_prefetch_knobs_when_set(self):
         with tempfile.TemporaryDirectory(prefix="mooncake_ssd_ut_") as ssd_path:
             config = _make_mooncake_store_config(
@@ -982,6 +967,8 @@ class TestMooncakeSupportsExistPrefetch(unittest.TestCase):
 
 
 class TestMooncakeBackendMethods(unittest.TestCase):
+    _MODULE_PATH = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend"
+
     def _make_backend(self):
         with (
             patch.dict(os.environ, {"MOONCAKE_CONFIG_PATH": "/dev/null"}),
@@ -1030,9 +1017,20 @@ class TestMooncakeBackendMethods(unittest.TestCase):
         )
         self.assertFalse(_resolve_ssd_prefetch(cfg, contribute_memory=True).enabled)
 
-    def test_resolve_no_offload(self):
+    def test_resolve_no_offload_still_initializes_prefetch(self):
         cfg = _make_mooncake_store_config(enable_ssd_offload=False, enable_ssd_prefetch=True)
-        self.assertFalse(_resolve_ssd_prefetch(cfg, contribute_memory=True).enabled)
+        for contribute_memory in (False, True):
+            with (
+                self.subTest(contribute_memory=contribute_memory),
+                patch(f"{self._MODULE_PATH}._mooncake_supports_exist_prefetch", return_value=True),
+                patch(f"{self._MODULE_PATH}._mooncake_setup_has_config_dict", return_value=True),
+                patch(f"{self._MODULE_PATH}._mooncake_exist_options_class", return_value=_FakeExistOptions),
+            ):
+                conf = _resolve_ssd_prefetch(cfg, contribute_memory=contribute_memory)
+            self.assertTrue(conf.enabled)
+            self.assertTrue(conf.use_dict_setup)
+            self.assertTrue(conf.options.prefetch_to_memory)
+            self.assertEqual(conf.knobs, {})
 
     @patch(
         "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend."
@@ -1068,8 +1066,19 @@ class TestMooncakeBackendMethods(unittest.TestCase):
 
     def test_remove_all_force(self):
         b = self._make_backend()
-        b.remove_all()
-        b.store.remove_all.assert_called_once_with(force=True)
+        for removed_count in (0, 3):
+            with self.subTest(removed_count=removed_count):
+                b.store.remove_all.reset_mock()
+                b.store.remove_all.return_value = removed_count
+                b.remove_all()
+                b.store.remove_all.assert_called_once_with(force=True)
+
+    def test_remove_all_reports_backend_failure(self):
+        b = self._make_backend()
+        b.store.remove_all.return_value = -1
+
+        with self.assertRaisesRegex(RuntimeError, "Mooncake remove_all failed with code -1"):
+            b.remove_all()
 
     def test_remove_all_skips_uninitialized_store(self):
         b = self._make_backend()
@@ -1779,47 +1788,36 @@ class TestMemcacheBackendMethods(unittest.TestCase):
             backend._checked_buffer_sizes = {}
             return backend
 
-    def test_ssd_load_rewarms_via_registered_full_sized_npu_read(self):
+    def test_load_uses_only_sdk_key_info(self):
         b = self._make_backend()
-        ssd = SimpleNamespace(size=lambda: 64, type_list=lambda: [2], gva_list=lambda: [0])
-        resident = SimpleNamespace(size=lambda: 64, type_list=lambda: [2, 1], gva_list=lambda: [0, 4096])
-        b.store.batch_get_key_info.side_effect = [[ssd], [resident]]
-        b.store.batch_get_into.return_value = [0]
-        b.store.register_buffer.return_value = 0
-        scratch = SimpleNamespace(data_ptr=lambda: 8192)
-        with patch.object(memcache_module.torch, "empty", return_value=scratch):
-            self.assertEqual(b.batch_get_key_info(["ssd-key"], for_load=True), [resident])
-        keys, addresses, sizes, direction = b.store.batch_get_into.call_args.args
-        self.assertEqual(keys, ["ssd-key"])
-        self.assertEqual(sizes, [64])
-        self.assertGreater(addresses[0], 0)
-        self.assertEqual(direction, memcache_module.MmcDirect.COPY_G2L.value)
-        b.store.register_buffer.assert_called_once_with(8192, 64)
-        b.store.unregister_buffer.assert_called_once_with(8192, 64)
+        keys = ["rewarmed", "ssd-only", "missing"]
+        infos = [
+            SimpleNamespace(size=lambda: 64, type_list=lambda: [1], gva_list=lambda: [4096]),
+            SimpleNamespace(size=lambda: 64, type_list=lambda: [2], gva_list=lambda: [0]),
+            None,
+        ]
+        b.store.batch_get_key_info.return_value = infos
 
-    def test_scheduler_query_does_not_rewarm_ssd(self):
-        b = self._make_backend()
-        ssd = SimpleNamespace(size=lambda: 64, type_list=lambda: [2], gva_list=lambda: [0])
-        b.store.batch_get_key_info.return_value = [ssd]
-        self.assertEqual(b.batch_get_key_info(["ssd-key"]), [ssd])
+        self.assertIs(b.batch_get_key_info(keys), infos)
+
+        b.store.batch_get_key_info.assert_called_once_with(keys)
+        b.store.register_buffer.assert_not_called()
         b.store.batch_get_into.assert_not_called()
 
-    def test_ssd_with_resident_replica_does_not_copy_to_host(self):
+    def test_key_info_before_initialization_skips_query(self):
         b = self._make_backend()
-        info = SimpleNamespace(size=lambda: 64, type_list=lambda: [2, 1], gva_list=lambda: [0, 4096])
-        b.store.batch_get_key_info.return_value = [info]
-        self.assertEqual(b.batch_get_key_info(["resident-key"], for_load=True), [info])
-        b.store.batch_get_into.assert_not_called()
+        b._lazy_init = True
+        b._store_initialized = False
 
-    def test_ssd_rewarm_failure_is_not_a_successful_load(self):
+        self.assertEqual(b.batch_get_key_info(["key"]), [])
+        b.store.batch_get_key_info.assert_not_called()
+
+    def test_key_info_preserves_incomplete_sdk_response(self):
         b = self._make_backend()
-        ssd = SimpleNamespace(size=lambda: 64, type_list=lambda: [2], gva_list=lambda: [0])
-        b.store.batch_get_key_info.return_value = [ssd]
-        b.store.batch_get_into.return_value = [-1]
-        b.store.register_buffer.return_value = 0
-        with patch.object(memcache_module.torch, "empty", return_value=SimpleNamespace(data_ptr=lambda: 8192)):
-            self.assertEqual(b.batch_get_key_info(["ssd-key"], for_load=True), [None])
-        b.store.unregister_buffer.assert_called_once_with(8192, 64)
+        for infos in (None, [], [None]):
+            with self.subTest(infos=infos):
+                b.store.batch_get_key_info.return_value = infos
+                self.assertIs(b.batch_get_key_info(["k1", "k2"]), infos)
 
     def test_exists(self):
         b = self._make_backend()

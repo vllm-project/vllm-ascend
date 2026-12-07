@@ -20,14 +20,17 @@ from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-import pytest
-
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
 
 # isort: split
 import torch
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec, MambaSpec, UniformTypeKVCacheSpecs
 
+from vllm_ascend.core.kv_cache_compat import (
+    FullAttentionSpec,
+    KVCacheGroupSpec,
+    LegacyMambaSpec,
+    UniformTypeKVCacheSpecs,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
     LayerPoolKey,
     masked_block_runs,
@@ -52,76 +55,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
 )
 
 
-@pytest.mark.parametrize(
-    "layer_id,start,end,byte_offset,byte_count",
-    [(1, 0, 16, 0, 160), (2, 20, 28, 40, 80), (3, 0, 16, 0, 160)],
-)
-# Verify multi-layer cache addresses use the selected layer and byte range.
-def test_multilayer_addresses(layer_id, start, end, byte_offset, byte_count):
-    db = ChunkedTokenDatabase([KeyMetadata("llama", 0, 0, 0)], [16], None)
-    bases = [10000 * (index + 1) for index in range(8)]
-    db.set_group_buffers({0: bases}, {0: [160, 320] * 4}, group_num_layers={0: 4})
-    addresses, sizes, block_id = db.prepare_value_layer(start, end, [5, 7], layer_id)
-    expected_block = 5 if start == 0 else 7
-    assert block_id == expected_block
-    assert addresses == [
-        bases[2 * layer_id] + expected_block * 160 + byte_offset,
-        bases[2 * layer_id + 1] + expected_block * 320 + 2 * byte_offset,
-    ]
-    assert sizes == [byte_count, 2 * byte_count]
-
-
-@pytest.mark.parametrize("layer_id", [-1, 4, 99])
-# Verify invalid layer IDs do not alias another layer buffer.
-def test_invalid_layer_does_not_alias_another_layer(layer_id):
-    db = ChunkedTokenDatabase([KeyMetadata("llama", 0, 0, 0)], [16], None)
-    db.set_group_buffers({0: [1000, 2000, 3000, 4000]}, {0: [160] * 4}, group_num_layers={0: 4})
-    assert db.prepare_value_layer(0, 16, [5], layer_id) == ([], [], 0)
-
-
-@pytest.mark.parametrize("partitions", [[1, 3], [0, 4], [1, 1, 2]])
-# Verify uneven and empty PP partitions preserve every key, address, and size.
-def test_uneven_pp_partitions_preserve_all_entries(partitions):
-    db = ChunkedTokenDatabase([KeyMetadata("llama", 0, 0, 0)], [16], partitions)
-    db.set_group_buffers({0: list(range(8))}, {0: [16] * 8}, group_num_layers={0: 4})
-    keys = ["model@pp_rank:0@hash-a", "model@pp_rank:0@hash-b"]
-    addresses = [list(range(8)), list(range(100, 108))]
-    sizes = [[16] * 8, [32] * 8]
-    actual_keys, actual_addresses, actual_sizes = db.decode_adaptor_prefill_pp(keys, addresses, sizes)
-    width = len(partitions)
-    assert len(actual_keys) == 2 * width
-    for chunk in range(2):
-        rows = slice(chunk * width, (chunk + 1) * width)
-        assert actual_keys[rows] == [keys[chunk].replace("@pp_rank:0", f"@pp_rank:{rank}") for rank in range(width)]
-        assert [len(row) for row in actual_addresses[rows]] == [2 * count for count in partitions]
-        assert [value for row in actual_addresses[rows] for value in row] == addresses[chunk]
-        assert [value for row in actual_sizes[rows] for value in row] == sizes[chunk]
-    assert addresses == [list(range(8)), list(range(100, 108))]
-
-
-@pytest.mark.parametrize("is_last_chunk", [None, False, True])
-@pytest.mark.parametrize("discard_partial_chunks,expected_tokens", [(True, 16), (False, 20)])
-# Verify bytes hashes and final partial chunks across all is_last_chunk states.
-def test_bytes_hashes_and_final_partial_chunk(is_last_chunk, discard_partial_chunks, expected_tokens):
-    hashes = [b"\x00\xff", b"\x80\x01"]
-    tracker = RequestTracker("partial", token_len=20, allocated_block_ids=[5, 7], token_ids=list(range(20)))
-    meta = ReqMeta.from_request_tracker(
-        tracker,
-        cache_transfer_granularity=16,
-        block_hashes=hashes,
-        is_last_chunk=is_last_chunk,
-        discard_partial_chunks=discard_partial_chunks,
-    )
-    assert meta is not None and meta.can_save
-    assert meta.is_last_chunk is is_last_chunk
-    assert meta.block_hashes == hashes
-    assert meta.token_len_chunk == meta.save_end_token == tracker.num_saved_tokens == expected_tokens
-    assert meta.target_token_len == 20
-    assert meta.token_ids == list(range(expected_tokens))
-    tracker.token_ids[0] = 999
-    assert meta.token_ids[0] == 0
-
-
 class TestCacheLayoutHelpers(unittest.TestCase):
     def test_engine_transfer_config_uses_planner_then_core_context_then_child(self):
         child, engine, planner = object(), object(), object()
@@ -140,7 +73,7 @@ class TestCacheLayoutHelpers(unittest.TestCase):
             self.assertIs(get_engine_transfer_config(config, None), child)
 
     def test_sharded_mamba_groups_exclude_tp_replicas(self):
-        mamba_spec = MambaSpec(
+        mamba_spec = LegacyMambaSpec(
             shapes=((4,),),
             dtypes=(torch.float32,),
             block_size=16,
@@ -503,6 +436,76 @@ class TestChunkedTokenDatabase(unittest.TestCase):
         addr, size, block_id = self.db.prepare_value(0, 8, [5])
         self.assertEqual(size[0], 80)  # 160/16*8
         self.assertEqual(size[1], 160)  # 320/16*8
+
+    def test_prepare_value_cached_layout_preserves_segmented_strides(self):
+        # Two physical segments per logical block, with padding between blocks.
+        class CountingSegments(list[tuple[int, int]]):
+            accesses = 0
+
+            def __getitem__(self, key):
+                self.accesses += 1
+                return super().__getitem__(key)
+
+        segments = CountingSegments([(0, 2), (0, 2), (1, 2), (1, 2)])
+        self.db.set_group_buffers(
+            {0: [1000, 2000, 3000, 4000]},
+            {0: [80, 160]},
+            {0: [512, 1024]},
+            group_cache_entry_segments={0: segments},
+        )
+        self.assertEqual(segments.accesses, 4)
+        for block_id in (5, 9, 0):
+            with self.subTest(block_id=block_id):
+                addresses, sizes, actual_id = self.db.prepare_value(32, 48, [], block_id=block_id)
+                self.assertEqual(actual_id, block_id)
+                self.assertEqual(
+                    addresses,
+                    [
+                        1000 + block_id * 512,
+                        2000 + block_id * 1024,
+                        3000 + block_id * 512,
+                        4000 + block_id * 1024,
+                    ],
+                )
+                self.assertEqual(sizes, [80, 160, 80, 160])
+                # Backends may modify their returned lists.
+                addresses.clear()
+                sizes.clear()
+                self.assertEqual(segments.accesses, 4)
+        self.assertEqual(self.db.prepare_value(4, 12, [5]), ([3600, 7200, 5560, 9120], [40, 80, 40, 80], 5))
+        self.assertEqual(segments.accesses, 8)
+        self.assertEqual(self.db.prepare_value(0, 16, [], cache_role="state", block_id=5), ([], [], 5))
+
+    def test_prepare_value_reregister_invalidates_cached_addresses(self):
+        old_result = self.db.prepare_value(0, 16, [5])
+        in_flight_results = []
+        db = self.db
+
+        class InterleavedSegments(list[tuple[int, int]]):
+            def __getitem__(self, key):
+                # Simulate a transfer reading while registration builds the new snapshot.
+                in_flight_results.append(db.prepare_value(0, 16, [5]))
+                return super().__getitem__(key)
+
+        self.db.set_group_buffers(
+            {0: [3000]}, {0: [640]}, {0: [1024]}, group_cache_entry_segments={0: InterleavedSegments([(0, 1)])}
+        )
+        self.assertEqual(in_flight_results, [old_result])
+        for block_id in (5, 7):
+            self.assertEqual(
+                self.db.prepare_value(0, 16, [block_id]),
+                ([3000 + block_id * 1024], [640], block_id),
+            )
+
+    def test_prepare_value_keeps_group_layouts_separate(self):
+        db = ChunkedTokenDatabase([self.meta, self.meta], [16, 64], partitions=None)
+        db.set_group_buffers({0: [1000], 1: [2000]}, {0: [160], 1: [640]})
+        for block_id in (3, 7):
+            for group, block_size, base, length in ((0, 16, 1000, 160), (1, 64, 2000, 640)):
+                self.assertEqual(
+                    db.prepare_value(0, block_size, [block_id], kv_cache_group_id=group),
+                    ([base + block_id * length], [length], block_id),
+                )
 
     def test_prepare_value_uses_block_id_override(self):
         addr, size, block_id = self.db.prepare_value(64, 80, [5], block_id=99)

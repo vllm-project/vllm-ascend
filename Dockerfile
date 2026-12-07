@@ -14,7 +14,7 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
-FROM swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261128161700-910b-ubuntu22.04-py3.12
+FROM swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261203200000-910b-ubuntu22.04-py3.12
 
 WORKDIR /workspace
 
@@ -97,5 +97,8 @@ RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
 
 # Append `libascend_hal.so` path (devlib) to LD_LIBRARY_PATH
 RUN echo 'export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/usr/local/lib' >> ~/.bashrc
+
+RUN --mount=type=bind,source=tools/image_versions,target=/run/vllm-image-versions \
+    python3 -B /run/vllm-image-versions/collect.py Dockerfile
 
 CMD ["/bin/bash"]

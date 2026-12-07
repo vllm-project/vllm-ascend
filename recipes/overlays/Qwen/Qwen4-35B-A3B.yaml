@@ -1,0 +1,177 @@
+# Source: https://github.com/vllm-project/vllm/blob/ced30cf1d3a4d60a51f687a62614e0d345b44972/recipes/models/Qwen/Qwen4-35B-A3B.yaml
+# Ascend lane extracted from a measured vLLM-Ascend deployment (hardware-scoped overrides only).
+# Source: https://github.com/vllm-project/vllm/blob/main/recipes/models/Qwen/Qwen4-35B-A3B.yaml
+meta:
+  hardware:
+    ascend_910b: verified
+  default_variant:
+    ascend_910b: ascend_w4a8
+hardware_notes:
+  ascend_910b:
+    title: vLLM Ascend A2 image required
+    body: |-
+      Pin quay.io/ascend/vllm-ascend:qwen4-35b-a3b (A2) - the NVIDIA pip wheel cannot run on Ascend NPU.
+      W4A8 (ModelSlim) served on Ascend NPU with TP2, checkpoint via ModelScope.
+      Set HCCL_BUFFSIZE=1024 before launch.
+features:
+  spec_decoding:
+    hardware_overrides:
+      ascend_910b:
+        args:
+          - '--speculative-config'
+          - '{"method":"mtp","num_speculative_tokens":3}'
+hardware_opt_in_features:
+  ascend_910b:
+    - reasoning
+    - tool_calling
+presets:
+  ascend_910b_measured:
+    label: "Measured config - single-node TP2 + EP (MTP, W4A8)"
+    hardware: ascend_910b
+    strategy: single_node_tp
+    default: true
+    variants: [ascend_w4a8]
+    select:
+      frontend: python
+      features:
+        reasoning: true
+        tool_calling: true
+        spec_decoding: true
+    env:
+      ASCEND_RT_VISIBLE_DEVICES: '0,1'
+  ascend_910b_bf16_measured:
+    label: "Measured config - single-node TP2 + EP (MTP, BF16)"
+    hardware: ascend_910b
+    strategy: single_node_tp
+    variants: [bf16]
+    select:
+      frontend: python
+      features:
+        reasoning: true
+        tool_calling: true
+        spec_decoding: true
+    env:
+      ASCEND_RT_VISIBLE_DEVICES: '0,1'
+variants:
+  ascend_w4a8:
+    model_id: Eco-Tech/Qwen4-35B-A3B-w4a8
+    hub: modelscope
+    precision: int4
+    vram_minimum_gb: 48
+    label: W4A8 (Ascend)
+    supported_hardware: [ascend_910b]
+    supported_frontends: [python]
+    tp:
+      ascend_910b: 2
+    extra_args:
+      - '--quantization'
+      - ascend
+      - '--mamba-cache-mode'
+      - align
+      - '--engram-config'
+      - '{"cpu_offload":true,"dp_shared_memory":false}'
+      - '--enable-expert-parallel'
+      - '--max-num-seqs'
+      - '32'
+      - '--max-model-len'
+      - '1048576'
+      - '--max-num-batched-tokens'
+      - '4096'
+      - '--gpu-memory-utilization'
+      - '0.90'
+      - '--compilation-config'
+      - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+      - '--additional-config'
+      - '{"enable_cpu_binding":true,"multistream_overlap_shared_expert":true,"enable_shared_expert_dp":true}'
+    extra_env:
+      PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
+      HCCL_BUFFSIZE: '1024'
+      HCCL_OP_EXPANSION_MODE: 'AIV'
+      OMP_PROC_BIND: 'false'
+      TASK_QUEUE_ENABLE: '1'
+      OMP_NUM_THREADS: '1'
+      VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '3000'
+      OPENBLAS_NUM_THREADS: '1'
+    hardware_overrides:
+      ascend_910b:
+        docker_image: quay.io/ascend/vllm-ascend:qwen4-35b-a3b
+        docker_serve_command: vllm serve
+        docker_shm_size: "128g"
+        install:
+          pip: false
+  bf16:
+    # BF16 (unquantized) lane - measured on the same A2 deployment as ascend_w4a8
+    # (same parameter set). No supported_hardware restriction: universal weights are
+    # selectable on every hardware; the measured overrides are scoped to ascend_910b
+    # via the exact hardware key. W4A8-specific args (--quantization ascend,
+    # --mamba-cache-mode, --engram-config) do not apply to BF16.
+    tp:
+      ascend_910b: 2
+    hardware_overrides:
+      ascend_910b:
+        extra_args:
+          - '--enable-expert-parallel'
+          - '--max-num-seqs'
+          - '32'
+          - '--max-model-len'
+          - '1048576'
+          - '--max-num-batched-tokens'
+          - '4096'
+          - '--gpu-memory-utilization'
+          - '0.90'
+          - '--compilation-config'
+          - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+          - '--additional-config'
+          - '{"enable_cpu_binding":true,"multistream_overlap_shared_expert":true,"enable_shared_expert_dp":true}'
+        extra_env:
+          PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
+          HCCL_BUFFSIZE: '1024'
+          HCCL_OP_EXPANSION_MODE: 'AIV'
+          OMP_PROC_BIND: 'false'
+          TASK_QUEUE_ENABLE: '1'
+          OMP_NUM_THREADS: '1'
+          VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '3000'
+          OPENBLAS_NUM_THREADS: '1'
+        docker_image: quay.io/ascend/vllm-ascend:qwen4-35b-a3b
+        docker_serve_command: vllm serve
+        docker_shm_size: "128g"
+        install:
+          pip: false
+guide_sections:
+  ascend: |-
+    ### Huawei Atlas 800I A2 (Ascend 910B) W4A8 (vLLM Ascend)
+
+    Verified with `quay.io/ascend/vllm-ascend:qwen4-35b-a3b` (A2 image) on Atlas 800I A2 (Ascend 910B), TP2, W4A8 (ModelSlim) checkpoint via ModelScope. Reference: official A2 deployment tutorial.
+
+    ```bash
+    export VLLM_USE_MODELSCOPE=True
+    export ASCEND_RT_VISIBLE_DEVICES=0,1
+    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+    export HCCL_BUFFSIZE=1024
+    export HCCL_OP_EXPANSION_MODE=AIV
+    export OMP_PROC_BIND=false
+    export TASK_QUEUE_ENABLE=1
+    export OMP_NUM_THREADS=1
+    export OPENBLAS_NUM_THREADS=1
+    export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
+    vllm serve Eco-Tech/Qwen4-35B-A3B-w4a8 \
+      --quantization ascend \
+      --enable-auto-tool-choice \
+      --tool-call-parser qwen4 \
+      --reasoning-parser qwen4 \
+      --data-parallel-size 1 \
+      --tensor-parallel-size 2 \
+      --enable-expert-parallel \
+      --served-model-name qwen4-35B \
+      --max-num-seqs 32 \
+      --max-model-len 1048576 \
+      --max-num-batched-tokens 4096 \
+      --trust-remote-code \
+      --gpu-memory-utilization 0.90 \
+      --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
+      --enable-prefix-caching \
+      --mamba-cache-mode align \
+      --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
+      --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
+      --additional-config '{"enable_cpu_binding": true, "multistream_overlap_shared_expert": true, "enable_shared_expert_dp": true}'
+    ```
