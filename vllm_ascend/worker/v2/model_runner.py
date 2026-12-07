@@ -156,6 +156,7 @@ from vllm_ascend.worker.v2.states import AscendRequestState
 from vllm_ascend.worker.v2.utils import (
     AscendV2KVBlockZeroer,
     C8KVBlockZeroer,
+    C8VScaleCacheEntry,
     communicator_switch,
     prepare_v41_dummy_ring_state,
     prepare_v41_source_rope,
@@ -201,6 +202,7 @@ class NPUModelRunner(GPUModelRunner):
                 )
         self.sparse_kv_offload_manager = None
         self.kvpp = KVPPRuntime()
+        self._c8_mxfp_v_scale_caches: list[C8VScaleCacheEntry] = []
         # Adaptive verification uses this flag to apply FIA-specific query
         # boundary and sequence length padding during FULL graph execution.
         self.use_fia = False
@@ -704,8 +706,37 @@ class NPUModelRunner(GPUModelRunner):
                 value_scale_cache = layer.kv_cache[3]
                 assert value_scale_cache.shape[0] % num_blocks == 0
                 kernel_blocks_per_page = value_scale_cache.shape[0] // num_blocks
-                self._c8_mxfp_v_scale_caches.append((layer.v_cache_scale, value_scale_cache, kernel_blocks_per_page))
+                # Keep a host copy so kv_cache wake-up does not read weights-pool
+                # memory that may still be unmapped or discarded (level-2 sleep).
+                self._c8_mxfp_v_scale_caches.append(
+                    C8VScaleCacheEntry(
+                        value_scale=layer.v_cache_scale,
+                        value_scale_cache=value_scale_cache,
+                        kernel_blocks_per_page=kernel_blocks_per_page,
+                        value_scale_cpu=layer.v_cache_scale.detach().to(device="cpu", copy=True),
+                    )
+                )
                 fill_mxfp_v_scale_cache(layer.v_cache_scale, value_scale_cache)
+
+    def refresh_c8_mxfp_v_scale_cpu_copies(self) -> None:
+        """Refresh host CPU copies of static V scales after weight reload/update.
+
+        Skip overwriting a snapshot if the live parameter contains zeros (e.g. a
+        level-2 discarded page untouched by a partial update or a checkpoint
+        without v_cache_scale); sanitized E8M0 scales never contain 0.
+        """
+        for entry in self._c8_mxfp_v_scale_caches:
+            refreshed = entry.value_scale.detach().to(device="cpu", copy=True)
+            if bool((refreshed != 0).all()):
+                entry.value_scale_cpu = refreshed
+
+    def restore_c8_mxfp_v_scale_caches(self) -> None:
+        """Refill C8_MXFP static V scale caches after KV cache memory is remapped."""
+        for entry in self._c8_mxfp_v_scale_caches:
+            fill_mxfp_v_scale_cache(
+                entry.value_scale_cpu.to(device=entry.value_scale_cache.device),
+                entry.value_scale_cache,
+            )
 
     def shutdown(self) -> None:
         from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
@@ -1419,6 +1450,11 @@ class NPUModelRunner(GPUModelRunner):
         steps via ``step_eplb_after`` (#17233). The lmhead TP join lives in the
         ``execute_model`` tail — joining after ``super()._dummy_run`` deadlocks."""
         skip_ring = bool(kwargs.pop("skip_gdn_state_update", False))
+        # An idle DP lockstep forward must keep recording: its experts
+        # execute the tokens the other ranks dispatched, and gate-clearing
+        # the forward would drop exactly that load from the rearrangement.
+        keep_eplb_recording = bool(kwargs.pop("keep_eplb_recording", False))
+        recording_ctx = self.eplb.idle_dummy_recording() if keep_eplb_recording else nullcontext()
         # Adaptive verification profiles eager tail sizes after graph capture.
         # Use balanced dummy routing, as the initial memory profile does, so a
         # synthetic router hotspot cannot exhaust one EP rank during startup.
@@ -1435,6 +1471,7 @@ class NPUModelRunner(GPUModelRunner):
             self._preserve_dummy_query_tokens(num_tokens, uniform_decode),
             skip_ring_state_update(skip_ring),
             load_balance_ctx,
+            recording_ctx,
         ):
             output = super()._dummy_run(
                 num_tokens,
@@ -1631,6 +1668,19 @@ class NPUModelRunner(GPUModelRunner):
             )
             self.num_computed_tokens_event.record()
 
+    def _sync_num_computed_tokens(self):
+        """Block until the num_computed_tokens D2H copy has landed.
+
+        Stable symbol contract: ``async_scheduling_metrics.yaml`` mounts
+        ``async_scheduling_d2h_sync_handler`` on this method by qualified
+        name, so renaming or inlining it silently drops the
+        ``async_scheduling:d2h_sync_ms`` metric. Keep the yaml entry in
+        sync when refactoring (``test_provider_yaml_symbols_exist_in_current_vllm_ascend_source``
+        fails first). Retire the method together with its yaml entry once
+        the v2 model runner pipeline is stable.
+        """
+        self.num_computed_tokens_event.synchronize()
+
     def _update_seq_lens_cpu(
         self,
         scheduler_output: SchedulerOutput,
@@ -1642,7 +1692,7 @@ class NPUModelRunner(GPUModelRunner):
         # req_states.num_computed_tokens_cpu also backs the NumPy view used by PCP.
         if (self.speculator is not None or self.sync_spec_pp_cpu_counts) and not self._can_skip_spec_cpu_length_sync():
             # Blocks CPU submission until D2H completes; may stall the async pipeline.
-            self.num_computed_tokens_event.synchronize()
+            self._sync_num_computed_tokens()
             for req_id in scheduler_output.scheduled_cached_reqs.req_ids:
                 req_index = self.req_states.req_id_to_index[req_id]
                 self.req_states.num_computed_tokens_cpu[req_index] = self.num_computed_tokens_cpu[req_index]

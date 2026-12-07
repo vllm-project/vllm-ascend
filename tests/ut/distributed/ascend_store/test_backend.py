@@ -1798,26 +1798,26 @@ class TestMemcacheBackendMethods(unittest.TestCase):
         ]
         b.store.batch_get_key_info.return_value = infos
 
-        self.assertIs(b.batch_get_key_info(keys, for_load=True), infos)
+        self.assertIs(b.batch_get_key_info(keys), infos)
 
         b.store.batch_get_key_info.assert_called_once_with(keys)
         b.store.register_buffer.assert_not_called()
         b.store.batch_get_into.assert_not_called()
 
-    def test_load_key_info_before_initialization_skips_query(self):
+    def test_key_info_before_initialization_skips_query(self):
         b = self._make_backend()
         b._lazy_init = True
         b._store_initialized = False
 
-        self.assertEqual(b.batch_get_key_info(["key"], for_load=True), [])
+        self.assertEqual(b.batch_get_key_info(["key"]), [])
         b.store.batch_get_key_info.assert_not_called()
 
-    def test_load_key_info_treats_incomplete_batch_as_missing(self):
+    def test_key_info_preserves_incomplete_sdk_response(self):
         b = self._make_backend()
         for infos in (None, [], [None]):
             with self.subTest(infos=infos):
                 b.store.batch_get_key_info.return_value = infos
-                self.assertEqual(b.batch_get_key_info(["k1", "k2"], for_load=True), [None, None])
+                self.assertIs(b.batch_get_key_info(["k1", "k2"]), infos)
 
     def test_exists(self):
         b = self._make_backend()

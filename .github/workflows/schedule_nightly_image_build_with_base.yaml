@@ -72,6 +72,11 @@ on:
         required: false
         default: ''
         type: string
+      publish:
+        description: "Only meaningful with isolated_build=true (presmoke). When true, publish the presmoke build as a standard nightly: use the normal repositories and tags, push to atlas_inference, trigger quay/cn-north-4 sync and collect build-info. Default false keeps the isolated -presmoke behaviour."
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   actions: read
@@ -127,7 +132,9 @@ jobs:
       source_ref: ${{ inputs.source_ref }}
       # The standard nightly pipeline builds both architectures for every OS,
       # keeping the fixed runner mapping (and therefore the build cache).
-      isolated_build: ${{ inputs.isolated_build }}
+      # publish is an explicit opt-out of the presmoke isolation: it reuses the
+      # standard repositories and the existing sync/build-info paths.
+      isolated_build: ${{ !inputs.publish && inputs.isolated_build }}
       should_push: ${{ github.repository == 'vllm-project/vllm-ascend' }}
       skip_base: ${{ inputs.skip_base || false }}
       swr_registry: 'swr.cn-north-12.myhuaweicloud.com'
@@ -145,7 +152,7 @@ jobs:
     # missing nightly reports still make the collector fail.
     # Isolated builds (published to the '-presmoke' repositories) are not part of
     # the standard nightly artifacts and must not be collected.
-    if: ${{ always() && needs.setup-matrix.result == 'success' && needs.setup-matrix.outputs.has_matrix == 'true' && github.repository == 'vllm-project/vllm-ascend' && !inputs.isolated_build }}
+    if: ${{ always() && needs.setup-matrix.result == 'success' && needs.setup-matrix.outputs.has_matrix == 'true' && github.repository == 'vllm-project/vllm-ascend' && (!inputs.isolated_build || inputs.publish) }}
     uses: ./.github/workflows/_collect_build_info.yaml
     with:
       branch: ${{ inputs.vllm_ascend_branch }}
