@@ -116,8 +116,9 @@ def _torch_chunk_gated_delta_rule_chunked(
     """
     initial_dtype = query.dtype
     if use_qk_l2norm_in_kernel:
-        query = _torch_l2norm(query)
-        key = _torch_l2norm(key)
+        normalize = l2norm_310p if query.device.type == "npu" else _torch_l2norm
+        query = normalize(query)
+        key = normalize(key)
 
     query, key, value, beta, g = [
         x.transpose(1, 2).contiguous().to(torch.float32) for x in (query, key, value, beta, g)
