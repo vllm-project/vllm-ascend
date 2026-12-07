@@ -3,16 +3,21 @@
 """Startup guard coverage for the QFA INT8 backend (review findings)."""
 
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
 
 from vllm_ascend.attention.attention_int8_gqa import AscendQFA3Int8Impl
-from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.quantization.methods.kv_cache.kv_c8 import AscendQFAKVCacheAttentionMethod
 
-DEVICE_PATCH = "vllm_ascend.attention.attention_int8_gqa.get_ascend_device_type"
+PROFILE_PATCH = "vllm_ascend.attention.attention_int8_gqa.get_current_hardware_profile"
+
+
+def _profile(supported: bool):
+    profile = MagicMock()
+    profile.supports.return_value = supported
+    return profile
 
 
 def _impl_with(vllm_config):
@@ -31,13 +36,13 @@ def _config(pcp=1, skip_layers=()):
 
 
 def test_supported_config_passes():
-    with patch(DEVICE_PATCH, return_value=AscendDeviceType.A3):
+    with patch(PROFILE_PATCH, return_value=_profile(True)):
         _impl_with(_config())._validate_supported_config()
 
 
 def test_rejects_prefill_context_parallelism():
     with (
-        patch(DEVICE_PATCH, return_value=AscendDeviceType.A3),
+        patch(PROFILE_PATCH, return_value=_profile(True)),
         pytest.raises(NotImplementedError, match="prefill context parallelism"),
     ):
         _impl_with(_config(pcp=2))._validate_supported_config()
@@ -45,7 +50,7 @@ def test_rejects_prefill_context_parallelism():
 
 def test_rejects_skip_layers():
     with (
-        patch(DEVICE_PATCH, return_value=AscendDeviceType.A3),
+        patch(PROFILE_PATCH, return_value=_profile(True)),
         pytest.raises(NotImplementedError, match="skip-layers"),
     ):
         _impl_with(_config(skip_layers=["model.layers.3.self_attn"]))._validate_supported_config()
@@ -53,7 +58,7 @@ def test_rejects_skip_layers():
 
 def test_rejects_unsupported_device():
     with (
-        patch(DEVICE_PATCH, return_value=AscendDeviceType.A5),
+        patch(PROFILE_PATCH, return_value=_profile(False)),
         pytest.raises(NotImplementedError, match="A2/A3 hardware"),
     ):
         _impl_with(_config())._validate_supported_config()
