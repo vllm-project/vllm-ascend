@@ -246,6 +246,8 @@ class EngramModelState(AscendModelState):
                     attn_groups,
                     replay_start,
                     self.pcp_context,
+                    pcp_manager=self.pcp_manager,
+                    global_replay_start=self._global_replay_start.gpu,
                     metadata_producer_stream=(
                         self.device_metadata.executor.stream if self.device_metadata is not None else None
                     ),
