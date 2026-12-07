@@ -1576,6 +1576,30 @@ def _check_ascend_config(vllm_config: VllmConfig, ascend_config) -> None:
             "whose recomputed KV loses precision."
         )
 
+    # PrefixWindowScheduler: static dual-threshold prefix window
+    # (additional_config.prefix_recompute_window; disabled by default).
+    # Applied LAST so another specialized scheduler cannot silently override it;
+    # combining the window with one is rejected explicitly instead.
+    prefix_window_config = getattr(ascend_config, "prefix_recompute_window", None)
+    if (prefix_window_config is not None
+            and getattr(prefix_window_config, "enabled", False)):
+        _sched_conflicts = []
+        if scheduler_config.dyntra_lb_config.enabled:
+            _sched_conflicts.append("dyntra_lb_config")
+        if scheduler_config.recompute_scheduler_enable:
+            _sched_conflicts.append("recompute_scheduler_enable")
+        if scheduler_config.profiling_chunk_config.enabled:
+            _sched_conflicts.append("profiling_chunk_config")
+        if scheduler_config.batch_job_sched_config.enabled:
+            _sched_conflicts.append("batch_job_sched_config")
+        if _sched_conflicts:
+            raise ValueError(
+                "prefix_recompute_window cannot be combined with other "
+                "specialized schedulers: " + ", ".join(_sched_conflicts))
+        vllm_config.scheduler_config.scheduler_cls = (
+            "vllm_ascend.core.prefix_window_scheduler.AsyncPrefixWindowScheduler"
+            if vllm_config.scheduler_config.async_scheduling
+            else "vllm_ascend.core.prefix_window_scheduler.PrefixWindowScheduler")
 
 def _validate_kv_load_failure_policy(vllm_config: VllmConfig) -> None:
     kv_transfer_config = vllm_config.kv_transfer_config
@@ -1854,25 +1878,7 @@ def _setup_worker_and_scheduler(
     if get_current_hardware_profile().supports(HardwareCapability.AUTO_ENABLE_CUSTOM_OPS):
         vllm_config.compilation_config.custom_ops = ["all"]
 
-    # PrefixWindowScheduler: static dual-threshold prefix window
-    # (additional_config.prefix_recompute_window; disabled by default).
-    prefix_window_config = getattr(ascend_config, "prefix_recompute_window", None)
-    if (prefix_window_config is not None
-            and getattr(prefix_window_config, "enabled", False)):
-        vllm_config.scheduler_config.scheduler_cls = (
-            "vllm_ascend.core.prefix_window_scheduler.AsyncPrefixWindowScheduler"
-            if vllm_config.scheduler_config.async_scheduling
-            else "vllm_ascend.core.prefix_window_scheduler.PrefixWindowScheduler")
 
-    # PrefixWindowScheduler: static dual-threshold prefix window
-    # (additional_config.prefix_recompute_window; disabled by default).
-    prefix_window_config = getattr(ascend_config, "prefix_recompute_window", None)
-    if (prefix_window_config is not None
-            and getattr(prefix_window_config, "enabled", False)):
-        vllm_config.scheduler_config.scheduler_cls = (
-            "vllm_ascend.core.prefix_window_scheduler.AsyncPrefixWindowScheduler"
-            if vllm_config.scheduler_config.async_scheduling
-            else "vllm_ascend.core.prefix_window_scheduler.PrefixWindowScheduler")
     # Select specialized scheduler class
     scheduler_config = ascend_config.scheduler_config
     if scheduler_config.dyntra_lb_config.enabled and not scheduler_config.recompute_scheduler_enable:

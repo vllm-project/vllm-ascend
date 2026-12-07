@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""P0 unit tests: PrefixWindowScheduler (static dual-threshold window).
+"""P0 unit tests: PrefixWindowScheduler (thin subclass + connector proxy).
 
-Uses the in-repo scheduler test fixtures (tests/ut/core/test_dyntra_lb_scheduler.py
-+ tests/ut/kv_offload/utils.py) so no real model/NPU is needed.
+Uses the in-repo scheduler test fixtures so no real model/NPU is needed.
 """
 
 from types import SimpleNamespace
@@ -10,6 +9,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.request import RequestStatus
 
 from tests.ut.core.test_dyntra_lb_scheduler import (
     create_dyntra_lb_scheduler,
@@ -20,6 +20,7 @@ from vllm_ascend.core.prefix_window_scheduler import (
     AsyncPrefixWindowScheduler,
     PrefixWindowScheduler,
     PrefixWindowSchedulerConfig,
+    _WindowedConnector,
 )
 
 TAU1, TAU2 = 1024, 23296
@@ -72,7 +73,7 @@ def test_window_hit_forces_recompute(monkeypatch):
     assert call is not None
     assert call.args[2] == 0, f"expected 0 external tokens, got {call.args[2]}"
     assert out.num_scheduled_tokens[req.request_id] == 9000
-    # the whole prompt is scheduled (recompute from 0), not just the tail\n    assert req.num_computed_tokens == 9000
+    assert req.num_computed_tokens == 9000
     assert _saw_window(lg), "window decision log missing"
 
 
@@ -141,7 +142,13 @@ def test_no_connector_matches_base(monkeypatch):
 
 # ---------------------------------------------------------------- P0-e
 def test_window_reapplies_after_preemption(monkeypatch):
-    """preempt -> re-schedule: window decision fires again, same result."""
+    """Deterministic preemption + re-dispatch: the window decision re-fires.
+
+    Engine preemption resets num_computed_tokens to 0 and re-queues the request;
+    the proxy is rebuilt on every schedule() call and is stateless, so the
+    re-dispatched request goes through the window decision again (the LMCache
+    lookup is idempotent by design). Asserted at both levels below.
+    """
     lg = _patched_logger(monkeypatch)
     connector = MagicMock()
     connector.get_num_new_matched_tokens.return_value = (8192, False)
@@ -149,19 +156,81 @@ def test_window_reapplies_after_preemption(monkeypatch):
     req = create_request(7, num_tokens=9000, block_size=128)
     _add(sched, req)
     sched.schedule()
+    assert req.status == RequestStatus.RUNNING, req.status
     n_first = sum(1 for c in connector.update_state_after_alloc.call_args_list
                   if c.args[2] == 0)
-    if hasattr(sched, "_preempt_request"):
-        try:
-            sched._preempt_request(req, getattr(sched, "current_step", 0))
-        except Exception:
-            pass
-    if getattr(req, "num_preemptions", 0) > 0 or req.status.name == "PREEMPTED":
-        sched.schedule()
-        n_second = sum(1 for c in connector.update_state_after_alloc.call_args_list
-                       if c.args[2] == 0)
-        assert n_second >= n_first
+    assert n_first == 1, n_first
+    # engine preemption: caller pops from running, then _preempt_request re-queues
+    sched.running.remove(req)
+    sched._preempt_request(req, getattr(sched, "current_step", 0))
+    assert req.status == RequestStatus.PREEMPTED, req.status
+    assert req.num_preemptions == 1
+    assert req.num_computed_tokens == 0
+    # re-dispatch: the proxy must take the window decision again (level 1: proxy)
+    q_before = connector.get_num_new_matched_tokens.call_count
+    proxy = _WindowedConnector(connector, TAU1, TAU2)
+    ext, load_async = proxy.get_num_new_matched_tokens(req, 0)
+    assert (ext, load_async) == (0, False)
+    assert connector.get_num_new_matched_tokens.call_count == q_before + 1
+    # level 2: a fresh schedule() rebuilds the proxy and restores the connector
+    sched.schedule()
+    assert sched.connector is connector
     assert _saw_window(lg)
+
+# ---------------------------------------------------------------- P0-f
+def test_window_hit_with_async_load_flag(monkeypatch):
+    """connector returns (H, True): the window must clear load_kv_async too."""
+    connector = MagicMock()
+    connector.get_num_new_matched_tokens.return_value = (8192, True)
+    sched = _make_scheduler(monkeypatch, enabled=True, connector=connector)
+    req = create_request(8, num_tokens=9000, block_size=128)
+    _add(sched, req)
+    out = sched.schedule()
+    call = connector.update_state_after_alloc.call_args
+    assert call.args[2] == 0, call.args[2]
+    assert out.num_scheduled_tokens[req.request_id] == 9000
+    assert req.num_computed_tokens == 9000
+
+
+# ---------------------------------------------------------------- P0-g proxy
+def test_disabled_window_does_not_replace_connector(monkeypatch):
+    connector = MagicMock()
+    connector.get_num_new_matched_tokens.return_value = (8192, False)
+    sched = _make_scheduler(monkeypatch, enabled=False, connector=connector)
+    req = create_request(9, num_tokens=9000, block_size=128)
+    _add(sched, req)
+    sched.schedule()
+    assert sched.connector is connector
+    connector.get_num_new_matched_tokens.assert_called_once_with(req, 0)
+
+
+def test_connector_restored_after_schedule(monkeypatch):
+    connector = MagicMock()
+    connector.get_num_new_matched_tokens.return_value = (8192, False)
+    sched = _make_scheduler(monkeypatch, enabled=True, connector=connector)
+    req = create_request(10, num_tokens=9000, block_size=128)
+    _add(sched, req)
+    seen = {}
+
+    def _spy(*args, **kwargs):
+        seen["proxy"] = sched.connector
+        return (8192, False)
+
+    connector.get_num_new_matched_tokens.side_effect = _spy
+    sched.schedule()
+    assert isinstance(seen["proxy"], _WindowedConnector)
+    assert sched.connector is connector
+
+
+def test_none_lookup_passes_through(monkeypatch):
+    connector = MagicMock()
+    connector.get_num_new_matched_tokens.return_value = (None, False)
+    sched = _make_scheduler(monkeypatch, enabled=True, connector=connector)
+    req = create_request(11, num_tokens=9000, block_size=128)
+    _add(sched, req)
+    sched.schedule()
+    # the connector's None answer must be forwarded untouched (request skipped)
+    assert connector.get_num_new_matched_tokens.called
 
 
 # ---------------------------------------------------------------- config class
