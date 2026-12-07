@@ -5,6 +5,8 @@ import pytest
 import torch
 
 from vllm_ascend.ops.triton.fla.fused_gdn_prepare import fused_gdn_prepare
+
+
 @pytest.mark.parametrize("rows", [0, 1, 31, 32, 33, 128, 307, 1792, 3892])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @torch.inference_mode()
