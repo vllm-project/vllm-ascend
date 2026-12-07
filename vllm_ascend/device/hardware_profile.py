@@ -65,6 +65,8 @@ class HardwareCapability(Enum):
     BGMV_SGMV_META_REGISTRATION = auto()
     # SK scatter kernel for paged cache writes (A2/A3/A5 ABI).
     SCATTER_ND_CACHE_STORE = auto()
+    # Packaged serial MLA normalization/cache and Qc/QR split kernels.
+    SERIAL_MLA_PROLOG = auto()
     # Extend SK cache writes to non-overlapping row-strided destinations.
     # A5 is excluded until arch35 handles their storage bounds correctly.
     SCATTER_ND_STRIDED_CACHE_STORE = auto()
@@ -402,6 +404,7 @@ _STANDARD_CAPABILITIES = frozenset(
         HardwareCapability.RUNTIME_CUSTOM_OPS,
         HardwareCapability.SFA_NOPE_PROLOG_V3,
         HardwareCapability.SCATTER_ND_CACHE_STORE,
+        HardwareCapability.SERIAL_MLA_PROLOG,
         HardwareCapability.SCATTER_ND_STRIDED_CACHE_STORE,
         HardwareCapability.STANDARD_MAMBA_PATCH,
         HardwareCapability.STANDARD_WORKER_PATCHES,
@@ -524,6 +527,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                 {
                     HardwareCapability.AUTO_ENABLE_CUSTOM_OPS,
                     HardwareCapability.SCATTER_ND_CACHE_STORE,
+                    HardwareCapability.SERIAL_MLA_PROLOG,
                     HardwareCapability.SCATTER_ND_FP8_CACHE_STORE,
                     HardwareCapability.CANN_MEGAMOE,
                     HardwareCapability.CANN_MEGAMOE_MXFP,
