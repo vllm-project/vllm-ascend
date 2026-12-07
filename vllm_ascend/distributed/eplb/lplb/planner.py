@@ -352,7 +352,9 @@ class LplbPlanner:
             self.gate_reject,
             kernel_info,
             (f" relief_groups={self.replica_groups} max_k={self.max_replica_k}"
-             f" out_of_scope_relief={self.out_of_scope_relief_experts}")
+             f" out_of_scope_relief={self.out_of_scope_relief_experts}"
+             f" pruned_groups={self.pruned_replica_groups}"
+             f" pruned_load_aware={self.pruned_load_aware}")
             if self._route_solver == "relief" else "",
             self._host_sum_ms / max(self._host_n, 1),
             self._host_max_ms,
