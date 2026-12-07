@@ -33,6 +33,7 @@ from tests.e2e.common.single_node.kv_pool_runtime import (
 )
 from tests.e2e.conftest import VllmRunner, wait_until_npu_memory_free
 from tests.e2e.pull_request.kv_pool_watch import (
+    ensure_memcache_transfer,
     run_pool_hit_sequence,
 )
 
@@ -70,9 +71,9 @@ POOL_ENV = {
     "OMP_NUM_THREADS": "10",
     "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
 }
-# The 8-die pod exposes the on-board UBOE plane even though the out-of-frame
-# CLOS plane is not usable on a single node.
-MEMCACHE_ENV: dict[str, str] = {}
+# The 8-die pod exposes only the in-board mesh/FM ports; the out-of-frame
+# parameter-plane path is not usable on a single node.
+MEMCACHE_ENV = {"TEST_MF_TRANSPORT_FULL_MESH": "1"}
 MOONCAKE_ENV = {
     "ASCEND_GLOBAL_RESOURCE_CONFIG": '{"comm_resource_config.link_priority":"PEER2PEER"}',
 }
@@ -100,8 +101,7 @@ def _build_pool_config(backend: str) -> MemcacheKVPoolConfig | MooncakeKVPoolCon
             "local": {
                 "ock.mmc.log_level": "error",
                 "ock.mmc.local_service.world_size": 256,
-                # 950PR/950DT reach the pool over UBOE; CLOS is unreachable.
-                "ock.mmc.local_service.protocol": "device_uboe",
+                "ock.mmc.local_service.protocol": "device_urma",
                 "ock.mmc.local_service.dram.size": "4GB",
             },
         },
@@ -149,6 +149,11 @@ def _pool_runner(backend: str, use_layerwise: bool):
     env.update(MEMCACHE_ENV if backend == "memcache" else MOONCAKE_ENV)
     with ExitStack() as stack:
         stack.enter_context(patch.dict(os.environ, env))
+        if backend == "memcache":
+            # Probe the in-board data plane before starting the pool; a broken
+            # transport otherwise hangs during KV registration instead of
+            # skipping. The gate inherits TEST_MF_TRANSPORT_FULL_MESH here.
+            ensure_memcache_transfer("device_urma", TENSOR_PARALLEL_SIZE)
         # mooncake needs no urma_admin topology gate: PEER2PEER deliberately
         # avoids the out-of-frame CLOS topology that urma_admin cannot report.
         manager = stack.enter_context(_build_manager(backend, case_name))

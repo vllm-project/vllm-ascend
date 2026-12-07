@@ -5,9 +5,8 @@
 The A5 nightly suite already serves ``Eco-Tech/Qwen3.6-27B-w8a8c8-mxfp8`` on
 the a5-8 runner with TP1, so this watch reuses that checkpoint and only claims
 one die. C8 MXFP8 KV cache is only transferable through the memcache-backed
-``AscendStoreConnector``. The A5 CI hosts expose no usable out-of-frame CLOS
-plane, so the pool runs over the on-board UBOE plane instead of ``device_urma``
-and needs no full-mesh override.
+``AscendStoreConnector``; the single-node 950 pod uses the in-board full mesh
+selected by ``TEST_MF_TRANSPORT_FULL_MESH=1``.
 """
 
 import os
@@ -26,6 +25,7 @@ from tests.e2e.conftest import VllmRunner, wait_until_npu_memory_free
 from tests.e2e.pull_request.kv_pool_watch import (
     POOL_SECRET,
     build_pool_accuracy_prompt,
+    ensure_memcache_transfer,
     run_pool_ab,
     run_pool_hit_sequence,
 )
@@ -44,6 +44,10 @@ POOL_MAX_MODEL_LEN = max(POOL_PROMPT_TOKENS, POOL_PERF_PROMPT_TOKENS) + 128
 # Pilot floor: the exact C8 hit-token count is calibrated after the first run.
 MIN_POOL_HIT_TOKENS = 8 * POOL_BLOCK_SIZE
 CASE_NAME = "qwen36_27b_w8a8c8_tp1_memcache"
+# Probe the whole on-board full mesh: the pool's data plane is board-wide even
+# when the engine claims one die, and a missing data plane hangs LocalService
+# startup instead of failing.
+MEMCACHE_PROBE_RANKS = 8
 
 POOL_KV_TRANSFER_CONFIG = {
     "kv_connector": "AscendStoreConnector",
@@ -65,9 +69,8 @@ def _build_pool_config() -> MemcacheKVPoolConfig:
             "local": {
                 "ock.mmc.log_level": "error",
                 "ock.mmc.local_service.world_size": 256,
-                # 950PR/950DT reach the pool over UBOE: the on-board UBOE
-                # plane is reachable even though the CLOS plane is not.
-                "ock.mmc.local_service.protocol": "device_uboe",
+                # A5 targets the UB path; device_sdma is A3-only.
+                "ock.mmc.local_service.protocol": "device_urma",
                 "ock.mmc.local_service.dram.size": "4GB",
             },
         },
@@ -118,11 +121,15 @@ def _leg(use_pool: bool, case_name: str):
         "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
         "PYTHONHASHSEED": "0",
         "ASCEND_LOCAL_COMM_RES": '{"version":"1.3"}',
+        # The single-node 950 pod exposes only the in-board mesh; HYBM must
+        # select that full-mesh path instead of the out-of-frame CLOS plane.
+        "TEST_MF_TRANSPORT_FULL_MESH": "1",
         "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
     },
 )
 @wait_until_npu_memory_free(target_free_percentage=0.8)
 def test_qwen36_27b_w8a8c8_tp1_memcache_pool_ab_a5() -> None:
+    ensure_memcache_transfer("device_urma", MEMCACHE_PROBE_RANKS)
     tokenizer = AutoTokenizer.from_pretrained(MODEL, trust_remote_code=True)
     prompt_ids = build_pool_accuracy_prompt(tokenizer, POOL_PROMPT_TOKENS, POOL_MAX_MODEL_LEN)
 
