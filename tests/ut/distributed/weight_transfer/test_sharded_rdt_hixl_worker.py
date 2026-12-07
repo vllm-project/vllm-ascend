@@ -107,20 +107,15 @@ def test_public_backend_name_dispatches_both_factories(monkeypatch, platform):
 
 
 def test_registered_in_trainer_factory(monkeypatch):
-    from vllm.distributed.weight_transfer import WeightTransferTrainerFactory
-    from vllm_ascend.distributed.weight_transfer.sharded_rdt_trainer import (
-        ShardedRDTHixlTrainerWeightTransferEngine as ShardedRDTTrainerWeightTransferEngine,
-    )
-
-    from vllm_ascend.distributed.weight_transfer import _register_sharded_rdt
-
-    monkeypatch.setattr(WeightTransferTrainerFactory, "_registry", dict(WeightTransferTrainerFactory._registry))
-    from vllm.distributed.weight_transfer import WeightTransferEngineFactory
-
-    monkeypatch.setattr(WeightTransferEngineFactory, "_registry", dict(WeightTransferEngineFactory._registry))
+    from vllm.distributed.weight_transfer import WeightTransferEngineFactory, WeightTransferTrainerFactory
     from vllm.platforms import current_platform
 
+    from vllm_ascend.distributed.weight_transfer import _register_sharded_rdt
+    from vllm_ascend.distributed.weight_transfer.sharded_rdt_trainer import ShardedRDTHixlTrainerWeightTransferEngine
+
+    for factory in (WeightTransferEngineFactory, WeightTransferTrainerFactory):
+        monkeypatch.setattr(factory, "_registry", dict(factory._registry))
     monkeypatch.setattr(current_platform, "device_type", "npu")
     _register_sharded_rdt()
-    cls = WeightTransferTrainerFactory._registry["sharded_rdt"]()
-    assert cls is ShardedRDTTrainerWeightTransferEngine
+
+    assert WeightTransferTrainerFactory._registry["sharded_rdt"]() is ShardedRDTHixlTrainerWeightTransferEngine
