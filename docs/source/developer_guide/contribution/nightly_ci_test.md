@@ -1,7 +1,7 @@
 # Nightly CI Test
 
 This document explains how to trigger nightly hardware CI tests against your own PR code
-on the supported Ascend CI platforms and resource pools (A2, A3, A3-560T, 310P, and A5),
+on the supported Ascend CI platforms and resource pools (A2, A3, A3-560T, 310P, and 950PR&950DT products),
 without waiting for the scheduled nightly run.
 
 ## Background
