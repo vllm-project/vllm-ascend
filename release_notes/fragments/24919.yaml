@@ -1,0 +1,14 @@
+pr: 24919
+entries:
+  - category: performance
+    text: >-
+      Added optional dynamic INT8 W8A8 MMRS and Full Attention QKV AGMM fusion for
+      Qwen dense pure-prefill workloads, enabled through enable_flashcomm1=true
+      and ascend_compilation_config.fuse_quantized_mm_reduce_scatter or
+      ascend_compilation_config.fuse_quantized_all_gather_mm, both defaulting to false.
+      Enabling both improved input throughput by approximately 3.0%-3.3% on the
+      tested Qwen3.8-27B W8A8 A3 TP2 eager configuration with 2K-16K inputs,
+      one output token and concurrency 32.
+      Decode and mixed batches retain the existing projection and communication paths.
+    model: Qwen3.8-27B-w8a8
+    hardware: [A3]
