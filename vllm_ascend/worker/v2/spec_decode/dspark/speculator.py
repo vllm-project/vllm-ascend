@@ -274,6 +274,8 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             self.attn_architecture, self.use_flashmla, self.use_a3_mla_sink = detect_draft_attn_architecture(
                 self.attn_groups, inspect_mla_builders=vllm_version_is("0.34.0") or not self.context_kv_only
             )
+            if not vllm_version_is("0.34.0") and self.context_kv_only:
+                self.use_flashmla = False
             install_ascend_dflash_input_preparation()
 
     def _prepare_draft_dcp_metadata_inputs(

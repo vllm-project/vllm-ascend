@@ -390,7 +390,7 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
                 block_tables,
                 target_input_buffers,
                 target_attn_groups,
-                **({} if vllm_version_is("0.34.0") else {"kernel_block_sizes": kernel_block_sizes}),
+                *((kernel_block_sizes,) if kernel_block_sizes is not None else ()),
             )
 
             # Use the first executable draft attention layer as the architecture
