@@ -5436,22 +5436,73 @@ class TestKVPoolWorkerReachableMasks(unittest.TestCase):
 
 
 class TestKVPoolWorkerResetStore(unittest.TestCase):
-    def test_joins_send_queue_before_remove_all(self):
+    def _make_worker(self):
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
 
         worker = KVPoolWorker.__new__(KVPoolWorker)
-        order: list[str] = []
-        send_queue = MagicMock()
-        send_queue.join.side_effect = lambda: order.append("join")
-        send_thread = MagicMock()
-        send_thread.request_queue = send_queue
-        worker.kv_send_thread = send_thread
         worker.m_store = MagicMock()
-        worker.m_store.remove_all.side_effect = lambda: order.append("remove_all")
+        return worker
+
+    def _make_send_thread(self, request_queue: queue.Queue, *, alive: bool = True, fatal_error=None):
+        send_thread = MagicMock(spec=KVCacheStoreSendingThread)
+        send_thread.name = "KVCacheSendingThread"
+        send_thread.request_queue = request_queue
+        send_thread._fatal_error = fatal_error
+        send_thread.is_alive.return_value = alive
+        return send_thread
+
+    def test_waits_for_send_queue_before_remove_all(self):
+        worker = self._make_worker()
+        request_queue: queue.Queue[str] = queue.Queue()
+        request_queue.put("batch")
+        worker.kv_send_thread = self._make_send_thread(request_queue)
+        removed = threading.Event()
+        worker.m_store.remove_all.side_effect = removed.set
+
+        threading.Thread(target=worker.reset_store, daemon=True).start()
+        self.assertFalse(removed.wait(0.3))
+        request_queue.get()
+        request_queue.task_done()
+        self.assertTrue(removed.wait(2))
+        worker.m_store.remove_all.assert_called_once_with()
+
+    def test_raises_without_remove_all_when_live_sender_stays_blocked(self):
+        worker = self._make_worker()
+        request_queue: queue.Queue[str] = queue.Queue()
+        request_queue.put("batch")
+        worker.kv_send_thread = self._make_send_thread(request_queue)
+
+        with (
+            patch(
+                "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.DRAIN_QUEUED_SAVES_TIMEOUT_S",
+                0.2,
+            ),
+            self.assertRaisesRegex(RuntimeError, "unacknowledged saves"),
+        ):
+            worker.reset_store()
+
+        worker.m_store.remove_all.assert_not_called()
+
+    def test_raises_without_remove_all_when_dead_sender_leaves_work(self):
+        worker = self._make_worker()
+        request_queue: queue.Queue[str] = queue.Queue()
+        request_queue.put("batch")
+        worker.kv_send_thread = self._make_send_thread(request_queue, alive=False)
+
+        with self.assertRaisesRegex(RuntimeError, "unacknowledged saves"):
+            worker.reset_store()
+
+        worker.m_store.remove_all.assert_not_called()
+
+    def test_removes_all_when_failed_sender_has_no_unfinished_saves(self):
+        worker = self._make_worker()
+        worker.kv_send_thread = self._make_send_thread(
+            queue.Queue(), alive=False, fatal_error=RuntimeError("put failed")
+        )
 
         worker.reset_store()
 
-        self.assertEqual(order, ["join", "remove_all"])
+        worker.m_store.remove_all.assert_called_once_with()
 
     def test_remove_all_without_send_thread(self):
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker

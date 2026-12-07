@@ -1038,14 +1038,46 @@ class BaseKVPoolWorker(ABC):
         if ensure_initialized is not None:
             ensure_initialized()
 
+    def _wait_for_send_queue_idle(self, timeout: float) -> bool:
+        """Wait up to ``timeout`` for the send thread to acknowledge every queued item.
+
+        ``DRAIN_QUEUED_SAVES_POLL_INTERVAL_S`` only rechecks the thread; ``timeout``
+        is the total deadline. Raises when the send thread recorded a fatal error
+        while items are still unacknowledged. Returns False at the deadline, or as
+        soon as the send thread is found to have exited, with items still
+        unacknowledged.
+        """
+        send_thread = self.kv_send_thread
+        assert send_thread is not None
+        queue = send_thread.request_queue
+        deadline = time.monotonic() + timeout
+        with queue.all_tasks_done:
+            while queue.unfinished_tasks:
+                send_thread.raise_if_failed()
+                if not send_thread.is_alive():
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                queue.all_tasks_done.wait(timeout=min(DRAIN_QUEUED_SAVES_POLL_INTERVAL_S, remaining))
+        return queue.unfinished_tasks == 0
+
     def reset_store(self) -> None:
         """Drain queued puts, then wipe the backend.
 
-        Join first so a put already on the send thread cannot land after
-        ``remove_all`` and repopulate the pool with the previous weights.
+        The drain is bounded. A put stuck in the backend, or a send thread that
+        exited with unacknowledged puts, would otherwise block the lookup server
+        forever because ``reset_store`` runs on its only request thread. The
+        pool is left untouched when the drain cannot be confirmed: a put already
+        on the send thread could then land after ``remove_all`` and repopulate
+        the pool with the previous weights.
         """
-        if self.kv_send_thread is not None:
-            self.kv_send_thread.request_queue.join()
+        send_thread = self.kv_send_thread
+        if send_thread is not None and not self._wait_for_send_queue_idle(DRAIN_QUEUED_SAVES_TIMEOUT_S):
+            raise RuntimeError(
+                f"AscendStore reset_store refused; {send_thread.name} still has "
+                f"{send_thread.request_queue.unfinished_tasks} unacknowledged saves; leaving the pool untouched"
+            )
         self.m_store.remove_all()
 
     def lookup(
@@ -1767,17 +1799,7 @@ class KVPoolWorker(BaseKVPoolWorker):
         if not isinstance(send_thread, KVCacheStoreSendingThread):
             return
         queue = send_thread.request_queue
-        deadline = time.monotonic() + timeout
-        with queue.all_tasks_done:
-            while queue.unfinished_tasks:
-                send_thread.raise_if_failed()
-                if not send_thread.is_alive():
-                    break
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                queue.all_tasks_done.wait(timeout=min(DRAIN_QUEUED_SAVES_POLL_INTERVAL_S, remaining))
-        if queue.unfinished_tasks:
+        if not self._wait_for_send_queue_idle(timeout):
             if send_thread.is_alive():
                 raise RuntimeError(
                     f"{send_thread.name} still blocked with {queue.unfinished_tasks} unfinished saves "
