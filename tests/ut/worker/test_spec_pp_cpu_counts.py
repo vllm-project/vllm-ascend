@@ -5,16 +5,26 @@
 import __future__
 
 import ast
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
+from unittest.mock import Mock
 
 import pytest
 import torch
 
+from vllm_ascend.utils import get_mamba_cache_mode
+
 
 @pytest.fixture
 def mamba_state_cls():
-    return type("MambaHybridModelState", (), {})
+    class MambaHybridModelState:
+        # The early-copy context manager wraps this RecoverSSM stand-in.
+        def postprocess_state(self, *args, **kwargs):
+            pass
+
+    return MambaHybridModelState
 
 
 @pytest.fixture
@@ -22,6 +32,11 @@ def runner_cls(mamba_state_cls):
     source = Path(__file__).resolve().parents[3] / "vllm_ascend/worker/v2/model_runner.py"
     tree = ast.parse(source.read_text())
     cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "NPUModelRunner")
+    copy_ctx = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "early_num_computed_tokens_copy"
+    )
     init = next(node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == "__init__")
     assignment = next(
         node
@@ -38,21 +53,34 @@ def runner_cls(mamba_state_cls):
         in {
             "__init__",
             "_can_skip_spec_cpu_length_sync",
+            "initialize_spec_cpu_length_sync",
             "postprocess_sampled",
             "postprocess_num_computed_tokens",
             "_update_seq_lens_cpu",
+            "_sync_num_computed_tokens",
         }
     ]
     cls.bases = [ast.Name(id="Parent", ctx=ast.Load())]
 
     class Parent:
+        model_state: Any
         device_count: int
         events: list[str]
         num_computed_tokens_cpu: torch.Tensor
 
-        def postprocess_sampled(self, idx_mapping, sampled_tokens, num_sampled, num_rejected, query_start_loc=None):
+        def postprocess_sampled(
+            self,
+            idx_mapping,
+            sampled_tokens,
+            num_sampled,
+            num_rejected,
+            query_start_loc=None,
+            draft_tokens=None,
+        ):
             self.last_idx_mapping = idx_mapping
             self.device_count -= num_rejected
+            # Mirror the upstream post_update -> postprocess_state order.
+            self.model_state.postprocess_state(idx_mapping, num_sampled, self.device_count)
             self.events.append("reject")
 
         def postprocess_num_computed_tokens(self, batch):
@@ -63,12 +91,18 @@ def runner_cls(mamba_state_cls):
             self.num_computed_tokens_cpu[0] = self.device_count
             self.events.append("copy")
 
-    namespace = {"Parent": Parent, "MambaHybridModelState": mamba_state_cls}
+    namespace = {
+        "Parent": Parent,
+        "MambaHybridModelState": mamba_state_cls,
+        "get_mamba_cache_mode": get_mamba_cache_mode,
+        "QWEN_FA3_TARGETS": {"Qwen3_5ForConditionalGeneration"},
+        "contextmanager": contextmanager,
+    }
     utils = ast.parse((source.parents[2] / "utils.py").read_text())
     predicate = next(
         node for node in utils.body if isinstance(node, ast.FunctionDef) and node.name == "is_deepseek_v41"
     )
-    module = ast.fix_missing_locations(ast.Module(body=[predicate, cls], type_ignores=[]))
+    module = ast.fix_missing_locations(ast.Module(body=[predicate, copy_ctx, cls], type_ignores=[]))
     exec(compile(module, str(source), "exec", flags=__future__.annotations.compiler_flag), namespace)
     return namespace["NPUModelRunner"]
 
@@ -93,7 +127,7 @@ def test_exact_counts_after_rejection_or_chunk(
     runner = runner_cls.__new__(runner_cls)
     runner.use_pp = use_pp
     runner.is_last_pp_rank = False
-    runner.model_state = object()
+    runner.model_state = SimpleNamespace(postprocess_state=lambda *args, **kwargs: None)
     runner.num_speculative_steps = steps
     runner.model_config = SimpleNamespace(
         architecture=architecture, hf_config=SimpleNamespace(architectures=[architecture])
@@ -122,9 +156,14 @@ def test_exact_counts_after_rejection_or_chunk(
     runner._update_seq_lens_cpu(scheduler, ["cached", "new"])
     needs_sync = owns_speculator or runner.sync_spec_pp_cpu_counts
     copies = runner.sync_spec_pp_cpu_counts if prefill_chunk else needs_sync
-    expected_events = ["advance" if prefill_chunk else "reject"]
-    if copies:
-        expected_events.append("copy")
+    if prefill_chunk:
+        expected_events = ["advance"]
+        if copies:
+            expected_events.append("copy")
+    else:
+        # The early D2H copy precedes the parent's post_update bookkeeping.
+        expected_events = ["copy"] if copies else []
+        expected_events.append("reject")
     if needs_sync:
         expected_events.append("wait")
     assert runner.events == expected_events
@@ -150,8 +189,9 @@ def test_deferred_mamba_postprocess_restores_batch_rows(
     runner = runner_cls.__new__(runner_cls)
     runner.use_pp = use_pp
     runner.is_last_pp_rank = last_rank
-    runner.model_state = mamba_state_cls() if hybrid else object()
-    runner.cache_config = SimpleNamespace(mamba_cache_mode=cache_mode)
+    plain_state = SimpleNamespace(postprocess_state=lambda *args, **kwargs: None)
+    runner.model_state = mamba_state_cls() if hybrid else plain_state
+    runner.cache_config = SimpleNamespace(mamba_cache_mode=cache_mode, enable_prefix_caching=cache_mode == "align")
     runner.speculator = None
     runner.sync_spec_pp_cpu_counts = False
     runner.events = []
@@ -253,3 +293,91 @@ def test_original_m3_dspark_cpu_sync_guards_are_retained(runner_cls, monkeypatch
         sparse_kv_offload_config=SimpleNamespace(enabled=blocked == "sparse_offload")
     )
     assert runner._can_skip_spec_cpu_length_sync() is (blocked is None)
+
+
+@pytest.fixture
+def fa3_runner(runner_cls):
+    fa3 = type(
+        "AscendFlashAttentionBackend",
+        (),
+        {
+            "__module__": "vllm_ascend.attention.flash_attention_v3",
+            "full_cls_name": Mock(
+                return_value=("vllm_ascend.attention.flash_attention_v3", "AscendFlashAttentionBackend")
+            ),
+        },
+    )
+    runner = runner_cls.__new__(runner_cls)
+    runner.sync_spec_pp_cpu_counts = False
+    runner.model_config = SimpleNamespace(hf_config=SimpleNamespace(architectures=["OtherModel"]))
+    runner.speculative_config = SimpleNamespace(method="mtp")
+    runner.model_state = SimpleNamespace(initialize_spec_cpu_length_sync=Mock())
+    # set_attn initializes nested draft groups, not an attn_backends mapping.
+    runner.speculator = SimpleNamespace(attn_groups=[[SimpleNamespace(backend=fa3)], [SimpleNamespace(backend=fa3)]])
+    return runner
+
+
+@pytest.mark.parametrize(
+    "case", ["fa3", "empty", "empty_group", "missing", "cann", "mixed", "no_speculator", "sync_pp"]
+)
+def test_fa3_draft_cpu_sync_policy(fa3_runner, case):
+    runner = fa3_runner
+    cann = type(
+        "AscendFlashAttentionBackend",
+        (),
+        {
+            "__module__": "vllm_ascend.attention.fa_v1",
+            "full_cls_name": Mock(return_value=("vllm_ascend.attention.fa_v1", "AscendFlashAttentionBackend")),
+        },
+    )
+    if case == "empty":
+        runner.speculator.attn_groups = []
+    elif case == "empty_group":
+        runner.speculator.attn_groups = [[]]
+    elif case == "missing":
+        del runner.speculator.attn_groups
+    elif case == "cann":
+        runner.speculator.attn_groups = [[SimpleNamespace(backend=cann)]]
+    elif case == "mixed":
+        runner.speculator.attn_groups[1][0].backend = cann
+    elif case == "no_speculator":
+        runner.speculator = None
+    elif case == "sync_pp":
+        runner.sync_spec_pp_cpu_counts = True
+    # No target groups or model-specific draft config: only draft backends matter.
+    assert not runner._can_skip_spec_cpu_length_sync()
+    runner.initialize_spec_cpu_length_sync()
+    runner.model_state.initialize_spec_cpu_length_sync.assert_called_once_with(runner)
+    assert runner._can_skip_spec_cpu_length_sync() is (case == "fa3")
+
+
+def test_fa3_skips_cpu_snapshot_and_wait(fa3_runner):
+    runner = fa3_runner
+    runner.initialize_spec_cpu_length_sync()
+    backend = runner.speculator.attn_groups[0][0].backend
+    backend.full_cls_name.reset_mock()
+    source = Path(__file__).resolve().parents[3] / "vllm_ascend/worker/v2/model_runner.py"
+    cls = next(
+        node
+        for node in ast.parse(source.read_text()).body
+        if isinstance(node, ast.ClassDef) and node.name == "NPUModelRunner"
+    )
+    copy = next(
+        node
+        for node in cls.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_copy_num_computed_tokens_to_cpu"
+    )
+    namespace: dict[str, Any] = {}
+    exec(compile(ast.Module(body=[copy], type_ignores=[]), str(source), "exec"), namespace)
+    # No stream/buffer dependencies are supplied: taking the D2H path fails.
+    namespace[copy.name](runner)
+    runner.num_computed_tokens_event = SimpleNamespace(synchronize=lambda: pytest.fail("unexpected CPU wait"))
+    runner.req_states = SimpleNamespace(req_id_to_index={"cached": 0}, num_computed_tokens_cpu=torch.tensor([20]))
+    runner.input_buffers = SimpleNamespace(seq_lens_cpu=torch.zeros(1, dtype=torch.int32))
+    scheduler = SimpleNamespace(
+        num_scheduled_tokens={"cached": 4}, scheduled_cached_reqs=SimpleNamespace(req_ids=["cached"])
+    )
+    runner._update_seq_lens_cpu(scheduler, ["cached"])
+    assert runner.input_buffers.seq_lens_cpu.tolist() == [24]
+
+    backend.full_cls_name.assert_not_called()

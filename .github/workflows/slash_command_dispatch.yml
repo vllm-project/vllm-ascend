@@ -1,4 +1,4 @@
-#
+﻿#
 # Copyright (c) 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -21,30 +21,22 @@ on:
   issue_comment:
     types: [created]
 
+permissions:
+  contents: read
+
 jobs:
   slashCommandDispatch:
-    if: (github.event.issue.pull_request != null || startsWith(github.event.comment.body, '/wait-feedback')) && github.event.comment.user.type == 'User'
-    runs-on: linux-amd64-cpu-2-hk
+    if: github.event.comment.user.type == 'User'
+    # Adds emoji reactions to the triggering comment via the GITHUB_TOKEN.
+    permissions:
+      issues: write
+    runs-on: linux-amd64-cpu-1-hk
     steps:
       - name: Slash Command Dispatch
         uses: peter-evans/slash-command-dispatch@v5
         with:
           token: ${{ secrets.PAT_TOKEN }}
           reaction-token: ${{ secrets.GITHUB_TOKEN }}
-          commands: |
-            e2e
-            rerun
-            run
-            cancel
-            nightly
-            presmoke
-            cherry-pick
-            revert
-            weekly
-            wait-feedback
-          permission: none
-          issue-type: both
-          dispatch-type: repository
           config: >
             [
               {
@@ -78,6 +70,11 @@ jobs:
                 "issue_type": "pull-request"
               },
               {
+                "command": "download",
+                "permission": "triage",
+                "issue_type": "pull-request"
+              },
+              {
                 "command": "cherry-pick",
                 "permission": "none",
                 "issue_type": "pull-request"
@@ -96,5 +93,15 @@ jobs:
                 "command": "wait-feedback",
                 "permission": "none",
                 "issue_type": "issue"
+              },
+              {
+                "command": "ignore-owner",
+                "permission": "none",
+                "issue_type": "pull-request"
+              },
+              {
+                "command": "ignore-owner-clear",
+                "permission": "none",
+                "issue_type": "pull-request"
               }
             ]
