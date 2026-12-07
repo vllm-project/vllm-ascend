@@ -4,11 +4,11 @@
 meta:
   hardware:
     ascend_910b: verified
-    ascend_910c: supported
-    ascend_950dt: supported
+    ascend_910c: verified
+    ascend_950dt: verified
   default_variant:
     ascend_910b: ascend_w4a8
-    ascend_910c: ascend_a3_w4a8
+    ascend_910c: ascend_w4a8
     ascend_950dt: ascend_a5_w4a8_mxfp
 hardware_notes:
   ascend_910b:
@@ -80,7 +80,7 @@ presets:
     label: A3 single service (W4A8, TP2)
     hardware: ascend_910c
     strategy: single_node_tp
-    variants: [ascend_a3_w4a8]
+    variants: [ascend_w4a8]
     default: true
     select:
       frontend: python
@@ -96,7 +96,7 @@ presets:
     label: A3 single-host P/D (W4A8, reference)
     hardware: ascend_910c
     strategy: single_node_tp
-    variants: [ascend_a3_w4a8]
+    variants: [ascend_w4a8]
     select:
       frontend: python
       features:
@@ -223,40 +223,106 @@ variants:
     precision: int4
     vram_minimum_gb: 48
     label: W4A8 (Ascend)
-    supported_hardware: [ascend_910b]
+    supported_hardware: [ascend_910b, ascend_910c]
     supported_frontends: [python]
     tp:
       ascend_910b: 2
-    extra_args:
-      - '--quantization'
-      - ascend
-      - '--engram-config'
-      - '{"cpu_offload":true,"dp_shared_memory":false}'
-      - '--enable-expert-parallel'
-      - '--max-num-seqs'
-      - '32'
-      - '--max-model-len'
-      - '1048576'
-      - '--max-num-batched-tokens'
-      - '4096'
-      - '--gpu-memory-utilization'
-      - '0.90'
-      - '--compilation-config'
-      - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
-      - '--additional-config'
-      - '{"enable_cpu_binding":true,"multistream_overlap_shared_expert":true,"enable_shared_expert_dp":true}'
-    extra_env:
-      PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
-      HCCL_BUFFSIZE: '1024'
-      HCCL_OP_EXPANSION_MODE: 'AIV'
-      OMP_PROC_BIND: 'false'
-      TASK_QUEUE_ENABLE: '1'
-      OMP_NUM_THREADS: '1'
-      VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '3000'
-      OPENBLAS_NUM_THREADS: '1'
+      ascend_910c: 2
     hardware_overrides:
       ascend_910b:
+        extra_args:
+          - '--quantization'
+          - ascend
+          - '--engram-config'
+          - '{"cpu_offload":true,"dp_shared_memory":false}'
+          - '--enable-expert-parallel'
+          - '--max-num-seqs'
+          - '32'
+          - '--max-model-len'
+          - '1048576'
+          - '--max-num-batched-tokens'
+          - '4096'
+          - '--gpu-memory-utilization'
+          - '0.90'
+          - '--compilation-config'
+          - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+          - '--additional-config'
+          - '{"enable_cpu_binding":true,"multistream_overlap_shared_expert":true,"enable_shared_expert_dp":true}'
+        extra_env:
+          PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
+          HCCL_BUFFSIZE: '1024'
+          HCCL_OP_EXPANSION_MODE: 'AIV'
+          OMP_PROC_BIND: 'false'
+          TASK_QUEUE_ENABLE: '1'
+          OMP_NUM_THREADS: '1'
+          VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '3000'
+          OPENBLAS_NUM_THREADS: '1'
         docker_image: quay.io/ascend/vllm-ascend:qwen4-35b-a3b
+        docker_serve_command: vllm serve
+        docker_shm_size: "128g"
+        install:
+          pip: false
+      ascend_910c:
+        extra_args:
+          - '--host'
+          - '127.0.0.1'
+          - '--port'
+          - '18440'
+          - '--served-model-name'
+          - 'Qwen4-35B-A3B'
+          - '--quantization'
+          - 'ascend'
+          - '--dtype'
+          - 'bfloat16'
+          - '--limit-mm-per-prompt'
+          - '{"image":{"count":1,"width":448,"height":448},"video":0}'
+          - '--data-parallel-size'
+          - '1'
+          - '--pipeline-parallel-size'
+          - '1'
+          - '--enable-expert-parallel'
+          - '--data-parallel-address'
+          - '$LOCAL_SERVICE_IP'
+          - '--data-parallel-rpc-port'
+          - '19850'
+          - '--master-addr'
+          - '$LOCAL_SERVICE_IP'
+          - '--master-port'
+          - '29950'
+          - '--block-size'
+          - '1024'
+          - '--max-model-len'
+          - '1048576'
+          - '--max-num-seqs'
+          - '8'
+          - '--max-num-batched-tokens'
+          - '8192'
+          - '--gpu-memory-utilization'
+          - '0.9'
+          - '--enable-chunked-prefill'
+          - '--engram-config'
+          - '{"cpu_offload":true,"dp_shared_memory":false}'
+          - '--compilation-config'
+          - '{"cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1,2,4,8,16,32,64]}'
+          - '--additional-config'
+          - '{"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":true,"enable_fused_mc2":0,"ascend_compilation_config":{"enable_static_kernel":false,"enable_super_kernel":false}}'
+        extra_env:
+          PYTHONHASHSEED: '0'
+          ASCEND_RT_VISIBLE_DEVICES: '0,1'
+          VLLM_HOST_IP: '$LOCAL_SERVICE_IP'
+          HCCL_IF_IP: '$LOCAL_SERVICE_IP'
+          GLOO_SOCKET_IFNAME: '$SERVICE_NIC'
+          TP_SOCKET_IFNAME: '$SERVICE_NIC'
+          HCCL_SOCKET_IFNAME: '$SERVICE_NIC'
+          HCCL_NPU_SOCKET_PORT_RANGE: '61300-61399'
+          ASCEND_ENABLE_USE_FABRIC_MEM: '1'
+          HCCL_BUFFSIZE: '768'
+          HCCL_BUFFSIZE_EP: '768'
+          VLLM_USE_V2_MODEL_RUNNER: '1'
+          PYTORCH_NPU_ALLOC_CONF: 'pinned_mem_register:True'
+          VLLM_ENGINE_READY_TIMEOUT_S: '2400'
+          VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '1800'
+        docker_image: quay.io/ascend/vllm-ascend:qwen4-35b-a3b-a3
         docker_serve_command: vllm serve
         docker_shm_size: "128g"
         install:
@@ -310,81 +376,6 @@ variants:
         docker_image: quay.io/ascend/vllm-ascend:qwen4-35b-a3b-a5
         docker_serve_command: vllm serve
         docker_shm_size: "500g"
-        install:
-          pip: false
-  ascend_a3_w4a8:
-    model_id: Eco-Tech/Qwen4-35B-A3B-w4a8
-    hub: modelscope
-    label: W4A8 (Ascend A3)
-    precision: int4
-    vram_minimum_gb: 48
-    supported_hardware: [ascend_910c]
-    supported_frontends: [python]
-    tp: 2
-    extra_args:
-      - '--host'
-      - '127.0.0.1'
-      - '--port'
-      - '18440'
-      - '--served-model-name'
-      - 'Qwen4-35B-A3B'
-      - '--quantization'
-      - 'ascend'
-      - '--dtype'
-      - 'bfloat16'
-      - '--limit-mm-per-prompt'
-      - '{"image":{"count":1,"width":448,"height":448},"video":0}'
-      - '--data-parallel-size'
-      - '1'
-      - '--pipeline-parallel-size'
-      - '1'
-      - '--enable-expert-parallel'
-      - '--data-parallel-address'
-      - '$LOCAL_SERVICE_IP'
-      - '--data-parallel-rpc-port'
-      - '19850'
-      - '--master-addr'
-      - '$LOCAL_SERVICE_IP'
-      - '--master-port'
-      - '29950'
-      - '--block-size'
-      - '1024'
-      - '--max-model-len'
-      - '1048576'
-      - '--max-num-seqs'
-      - '8'
-      - '--max-num-batched-tokens'
-      - '8192'
-      - '--gpu-memory-utilization'
-      - '0.9'
-      - '--enable-chunked-prefill'
-      - '--engram-config'
-      - '{"cpu_offload":true,"dp_shared_memory":false}'
-      - '--compilation-config'
-      - '{"cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1,2,4,8,16,32,64]}'
-      - '--additional-config'
-      - '{"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":true,"enable_fused_mc2":0,"ascend_compilation_config":{"enable_static_kernel":false,"enable_super_kernel":false}}'
-    extra_env:
-      PYTHONHASHSEED: '0'
-      ASCEND_RT_VISIBLE_DEVICES: '0,1'
-      VLLM_HOST_IP: '$LOCAL_SERVICE_IP'
-      HCCL_IF_IP: '$LOCAL_SERVICE_IP'
-      GLOO_SOCKET_IFNAME: '$SERVICE_NIC'
-      TP_SOCKET_IFNAME: '$SERVICE_NIC'
-      HCCL_SOCKET_IFNAME: '$SERVICE_NIC'
-      HCCL_NPU_SOCKET_PORT_RANGE: '61300-61399'
-      ASCEND_ENABLE_USE_FABRIC_MEM: '1'
-      HCCL_BUFFSIZE: '768'
-      HCCL_BUFFSIZE_EP: '768'
-      VLLM_USE_V2_MODEL_RUNNER: '1'
-      PYTORCH_NPU_ALLOC_CONF: 'pinned_mem_register:True'
-      VLLM_ENGINE_READY_TIMEOUT_S: '2400'
-      VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '1800'
-    hardware_overrides:
-      ascend_910c:
-        docker_image: quay.io/ascend/vllm-ascend:qwen4-35b-a3b-a3
-        docker_serve_command: vllm serve
-        docker_shm_size: "128g"
         install:
           pip: false
   ascend_a5_w4a8_mxfp:
