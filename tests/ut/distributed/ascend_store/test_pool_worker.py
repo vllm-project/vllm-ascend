@@ -34,6 +34,7 @@ from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved
 
 # isort: split
 import torch
+from vllm.config.model import ModelConfig
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateCopyFuncCalculator
 from vllm.v1.core.kv_cache_utils import maybe_convert_block_hash
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
@@ -369,7 +370,7 @@ class TestPCPPoolWorker(unittest.TestCase):
         self.assertTrue(worker.enable_partial_hash_hits)
         self.assertFalse(worker.load_async)
 
-    def test_pp_pcp_layer_range_uses_actual_pp_group(self):
+    def test_pp_pcp_layer_range_uses_model_config(self):
         module = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker"
         start_patch(self, f"{module}.get_tensor_model_parallel_rank", return_value=0)
         start_patch(self, f"{module}.get_tensor_model_parallel_world_size", return_value=1)
@@ -379,25 +380,22 @@ class TestPCPPoolWorker(unittest.TestCase):
         pcp_group.world_size = 16
         model = MagicMock(model="test/model", use_mla=False, hf_text_config=SimpleNamespace())
         model.get_total_num_hidden_layers.return_value = 78
-        parallel = SimpleNamespace(pipeline_parallel_size=2, tensor_parallel_size=1)
+        model.get_layers_start_end_indices.side_effect = ModelConfig.get_layers_start_end_indices.__get__(model)
+        model.get_num_layers.side_effect = ModelConfig.get_num_layers.__get__(model)
+        parallel = SimpleNamespace(pipeline_parallel_size=2, tensor_parallel_size=1, prefill_context_parallel_size=16)
         ranges = [(0, 42), (42, 78)]
-        # Reproduce the PCP-blind v0.33.0 model-config APIs. The worker must
-        # instead use its PP process group and the real partition helper.
-        model.get_layers_start_end_indices.side_effect = lambda config: ranges[config.rank % 2]
-        model.get_num_layers.side_effect = lambda config: (42, 36)[config.rank % 2]
         with patch.dict("os.environ", {"VLLM_PP_LAYER_PARTITION": "42,36"}):
-            for rank in range(32):
+            for rank in range(64):
                 with self.subTest(rank=rank):
                     parallel.rank = rank
-                    pp_group.rank_in_group = rank // 16
+                    pp_group.rank_in_group = (rank // 16) % 2
                     pcp_group.rank_in_group = rank % 16
                     worker = LayerwiseKVPoolWorker.__new__(LayerwiseKVPoolWorker)
                     worker._init_parallelism_info(model, parallel)
-                    start, end = ranges[rank // 16]
-                    self.assertEqual((worker.pp_layer_offset, worker.num_layers), (start, end - start))
+                    start, end = ranges[pp_group.rank_in_group]
+                    self.assertEqual((worker.pp_layer_offset, worker.pp_layer_end), (start, end))
+                    self.assertEqual(worker.num_layers, end - start)
                     self.assertEqual(worker.total_layers, 78)
-        model.get_layers_start_end_indices.assert_not_called()
-        model.get_num_layers.assert_not_called()
 
     def test_nonzero_pcp_rank_keeps_dcp_save_leader(self):
         for dcp_size, tp_rank, expected in ((1, 0, False), (2, 1, True), (2, 3, False)):
