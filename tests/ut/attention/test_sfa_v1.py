@@ -859,7 +859,6 @@ class TestAscendSFAMetadataBuilder(TestBase):
         self.patcher.start()
 
         mock_ascend_config = MagicMock()
-        mock_ascend_config.enable_mlapo = True
         mock_ascend_config.enable_shared_expert_dp = False
         self.ascend_config_patcher = patch(
             "vllm_ascend.attention.sfa_v1.get_ascend_config",
@@ -1068,9 +1067,8 @@ class TestAscendSFAImpl(TestBase):
 
         mock_enable_sp.return_value = False
 
-        # Default ascend config (non-MLAPO, non-C8)
+        # Default ascend config (non-C8)
         mock_ascend_config = MagicMock()
-        mock_ascend_config.enable_mlapo = False
         mock_ascend_config.enable_sparse_sfa_c8 = False
         mock_ascend_config.enable_sparse_sfa_turboquant = False
         mock_ascend_config.enable_sparse_li_c8 = False
@@ -1168,7 +1166,6 @@ class TestAscendSFAImpl(TestBase):
             (PreprocessType.NATIVE, True, False),
             (PreprocessType.NATIVE, False, False),
             (PreprocessType.PROLOG_V3, True, False),
-            (PreprocessType.MLAPO, True, False),
             # MTP skip_topk layers keep a runtime indexer cache, so their k
             # path and cache write must still follow the KVPP wait.
             (PreprocessType.NATIVE, True, True),
@@ -1206,7 +1203,6 @@ class TestAscendSFAImpl(TestBase):
                 self.impl._sfa_preprocess_prolog_v3 = lambda **_kwargs: record_event(
                     "cache", (hidden, hidden, hidden, hidden)
                 )
-                self.impl._sfa_preprocess_mlapo = self.impl._sfa_preprocess_prolog_v3
                 self.impl._get_indexcache_topk_indices = lambda _: torch.zeros(2, 1, dtype=torch.int64)
                 self.impl._execute_sparse_flash_attention_process = lambda *_args: torch.ones(2, 4)
                 self.impl._v_up_proj = lambda x: x
@@ -1214,7 +1210,6 @@ class TestAscendSFAImpl(TestBase):
                 output = torch.empty_like(hidden)
                 with (
                     patch.object(sfa_v1, "wait_for_kv_layer_from_connector"),
-                    patch.object(sfa_v1, "notify_kv_cache_written"),
                     patch.object(sfa_v1, "attention_transfer_window"),
                     patch.object(sfa_v1, "maybe_save_kv_layer_to_connector"),
                 ):
@@ -1513,7 +1508,7 @@ class TestAscendSFAImpl(TestBase):
         quant_method = qt.__new__(qt) if qt is not None else None
         self.impl.fused_qkv_a_proj.quant_method = SimpleNamespace(quant_method=quant_method)
         # setUp's @patch stops at setUp exit; re-patch so the routing decision
-        # sees self.mock_ascend_config (e.g. enable_mlapo) at call time.
+        # sees self.mock_ascend_config at call time.
         patcher_cfg = patch("vllm_ascend.attention.sfa_v1.get_ascend_config", return_value=self.mock_ascend_config)
         patcher_cfg.start()
         self.addCleanup(patcher_cfg.stop)
@@ -1522,7 +1517,7 @@ class TestAscendSFAImpl(TestBase):
         self.impl.kv_a_proj_with_mqa = None
         # Path resolution tests: mock weight processing so only the routing
         # decision is exercised, not tensor operations.
-        patcher = patch.object(self.impl, "_try_enable_type", return_value=True)
+        patcher = patch.object(self.impl, "_try_enable_prolog_v3", return_value=True)
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -1579,13 +1574,12 @@ class TestAscendSFAImpl(TestBase):
         self.impl.enable_sparse_sfa_turboquant = False
         self.assertEqual(self.impl._resolve_preprocess_type(torch.bfloat16), PreprocessType.NATIVE)
 
-    def test_resolve_path_w8a8_mlapo_enabled_goes_mlapo(self):
-        """W8A8 + enable_mlapo → MLAPO."""
+    def test_resolve_path_static_w8a8_goes_native(self):
         self._set_quant(AscendW8A8LinearMethod)
-        self.impl.enable_mlapo = True
 
         path = self.impl._resolve_preprocess_type(torch.bfloat16)
-        self.assertEqual(path, PreprocessType.MLAPO)
+        self.assertEqual(path, PreprocessType.NATIVE)
+        self.assertIs(self.impl._quant_type, AscendW8A8LinearMethod)
 
     def test_resolve_path_mxfp_c8_goes_prolog_v3(self):
         """MXFP + is_kv_consumer + C8 → PROLOG_V3."""
@@ -1605,27 +1599,17 @@ class TestAscendSFAImpl(TestBase):
         self.impl.enable_sparse_sfa_turboquant = False
 
         path = self.impl._resolve_preprocess_type(torch.bfloat16)
-        # The candidate is blocked by _get_fused_type_unsupported_reasons
+        # The candidate is blocked by _get_prolog_v3_unsupported_reasons
         # (unquantized + C8), so the path must fall back to NATIVE even when
-        # _try_enable_type is mocked to True.
+        # _try_enable_prolog_v3 is mocked to True.
         self.assertEqual(path, PreprocessType.NATIVE)
 
-    def test_resolve_path_no_mlapo_goes_native(self):
-        """No quant + MLAPO disabled → NATIVE."""
+    def test_resolve_path_unquantized_non_pd_goes_native(self):
+        """Unquantized non-PD layers use native preprocessing."""
         self._set_quant(None)
 
         path = self.impl._resolve_preprocess_type(torch.bfloat16)
         self.assertEqual(path, PreprocessType.NATIVE)
-
-    def test_resolve_path_w8a8dynamic_c8_no_mlapo_still_prolog_v3(self):
-        """W8A8Dynamic+C8 enters PROLOG_V3 even when enable_mlapo=False."""
-        self._set_quant(AscendW8A8DynamicLinearMethod)
-        self.impl.is_kv_consumer = True
-        self.impl.enable_sparse_sfa_c8 = True
-        self.impl.enable_sparse_sfa_turboquant = False
-
-        path = self.impl._resolve_preprocess_type(torch.bfloat16)
-        self.assertEqual(path, PreprocessType.PROLOG_V3)
 
     def test_resolve_path_non_pd_w8a8dynamic_c8_goes_prolog_v3(self):
         """Non-PD + W8A8Dynamic + C8 -> PROLOG_V3 (default, no opt-in)."""
@@ -1688,7 +1672,7 @@ class TestAscendSFAImpl(TestBase):
         path = self.impl._resolve_preprocess_type(torch.bfloat16)
         self.assertEqual(path, PreprocessType.NATIVE)
 
-    # ============ _get_fused_type_unsupported_reasons ============
+    # ============ _get_prolog_v3_unsupported_reasons ============
 
     def _setup_prolog_v3_state(self):
         """Minimal setup so unsupported-reasons checks can run."""
@@ -1710,7 +1694,7 @@ class TestAscendSFAImpl(TestBase):
         self._setup_prolog_v3_state()
         self.impl.is_kv_producer = True
 
-        reasons = self.impl._get_fused_type_unsupported_reasons(PreprocessType.PROLOG_V3)
+        reasons = self.impl._get_prolog_v3_unsupported_reasons()
         self.assertFalse(any("KV producer" in r for r in reasons))
 
     def test_reasons_unquantized_c8_blocked(self):
@@ -1720,17 +1704,8 @@ class TestAscendSFAImpl(TestBase):
         self.impl.enable_sparse_sfa_c8 = True
         self.impl.enable_sparse_sfa_turboquant = False
 
-        reasons = self.impl._get_fused_type_unsupported_reasons(PreprocessType.PROLOG_V3)
+        reasons = self.impl._get_prolog_v3_unsupported_reasons()
         self.assertTrue(any("C8 sparse requires quantized" in r for r in reasons))
-
-    def test_reasons_mlapo_c8_blocked(self):
-        self._setup_prolog_v3_state()
-        self.impl.preprocess_type = PreprocessType.MLAPO
-        self.impl.enable_sparse_sfa_c8 = True
-        self.impl.enable_sparse_sfa_turboquant = False
-
-        reasons = self.impl._get_fused_type_unsupported_reasons(PreprocessType.MLAPO)
-        self.assertTrue(any("sparse C8" in r for r in reasons))
 
     def test_nope_preserves_learned_query_tail(self):
         self.impl.use_rope = False
@@ -1802,8 +1777,6 @@ class TestAscendSFAImpl(TestBase):
                 torch.testing.assert_close(result[2], tail)
                 self.assertEqual(result[3][0].data_ptr(), query_norm.data_ptr())
                 self.assertEqual(result[3][1].data_ptr(), query_scale.data_ptr())
-
-    # (MLAPO runtime path requires NPU hardware; covered by integration tests.)
 
 
 class TestAscendSFATurboQuantLatentCache(TestBase):

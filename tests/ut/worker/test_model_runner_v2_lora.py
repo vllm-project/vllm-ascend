@@ -45,12 +45,21 @@ def test_real_and_idle_dp_forward_synchronize_once(dummy_run):
     )
 
 
-def test_model_loading_delegates_to_upstream_before_coordinator_binding():
+@pytest.mark.parametrize(
+    "expert_parallel,quantization,requires_global_ids",
+    [(True, None, True), (False, None, False), (True, "w8a8", False)],
+)
+def test_model_loading_delegates_to_upstream_before_coordinator_binding(
+    expert_parallel, quantization, requires_global_ids
+):
     original_model = torch.nn.Linear(2, 2)
     wrapped_model = torch.nn.Sequential(original_model)
     runner = object.__new__(NPUModelRunner)
     runner.lora_manager = object()
-    config = SimpleNamespace(parallel_config=SimpleNamespace(data_parallel_size=2))
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(data_parallel_size=2, enable_expert_parallel=expert_parallel),
+        model_config=SimpleNamespace(quantization=quantization),
+    )
     device = torch.device("cpu")
     with (
         patch.object(GPUModelRunner, "load_lora_model", return_value=wrapped_model) as load,
@@ -58,5 +67,5 @@ def test_model_loading_delegates_to_upstream_before_coordinator_binding():
     ):
         assert runner.load_lora_model(original_model, config, device) is wrapped_model
     load.assert_called_once_with(original_model, config, device)
-    bind.assert_called_once_with(wrapped_model, runner.lora_manager, dp_size=2)
+    bind.assert_called_once_with(wrapped_model, runner.lora_manager, dp_size=2, require_global_ids=requires_global_ids)
     assert runner._moe_lora_coordinator is bind.return_value

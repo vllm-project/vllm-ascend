@@ -29,18 +29,23 @@ the MoE wrapper is mapped.
 
 from __future__ import annotations
 
+from dataclasses import dataclass, fields
+
 import torch
 from torch import nn
 from vllm import envs
+from vllm.config import get_current_vllm_config_or_none
 from vllm.logger import logger
 from vllm.lora.layers.base import BaseLayerWithLoRA
 from vllm.lora.layers.fused_moe import FusedMoE3DWithLoRA, FusedMoEWithLoRA
 from vllm.lora.layers.utils import _get_lora_device
+from vllm.model_executor.layers.fused_moe.experts.lora_context import MoELoRAContext
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.lora.moe_dp import lora_ids_to_slots, lora_slots_to_ids
 from vllm_ascend.ops.fused_moe.moe_utils import async_all_to_all
+from vllm_ascend.utils import vllm_version_is
 
 _MOE_LORA_INDEX_FIELDS = (
     "gathered_lora_indices",
@@ -175,7 +180,7 @@ def all2all_lora_indices(
     if permuted is None:
         return
     lora_dtype = permuted.dtype
-    slot_ids = getattr(lora_context.punica_wrapper, "moe_lora_slot_ids", None)
+    slot_ids = getattr(getattr(lora_context, "punica_wrapper", None), "moe_lora_slot_ids", None)
     wire_indices = lora_slots_to_ids(permuted, slot_ids)
     _, exchanged, handle = async_all_to_all(wire_indices, output_splits, input_splits, ep_group)
     handle.wait()
@@ -198,10 +203,16 @@ def sync_lora_context(quant_method, lora_context):
 
 
 def _assert_ascend_moe_lora_supported(base_layer: nn.Module) -> None:
-    if getattr(base_layer, "dynamic_eplb", False):
+    vllm_config = get_current_vllm_config_or_none()
+    enable_eplb = bool(
+        (vllm_config is not None and vllm_config.parallel_config.enable_eplb)
+        or getattr(getattr(base_layer, "moe_config", None), "enable_eplb", False)
+    )
+    if enable_eplb:
         raise AssertionError(
-            "Ascend MoE LoRA is incompatible with dynamic EPLB "
-            "(expert migration would break the per-expert LoRA layout)."
+            "Ascend MoE LoRA is incompatible with EPLB "
+            "(expert placement and migration do not rearrange per-expert LoRA weights). "
+            "Disable --enable-eplb when using MoE LoRA."
         )
     if get_ascend_config().enable_fused_mc2 != 0:
         raise AssertionError(
@@ -333,6 +344,14 @@ def moe_lora_apply_w2(lora_context, *, down_out, silu_out, lora_routing):
     reset_lora_indices(lora_context)
 
 
+@dataclass(slots=True)
+class AscendMoELoRAContext(MoELoRAContext):
+    use_ep: bool = False
+    split_lora_indices: torch.Tensor | None = None
+    permuted_lora_indices: torch.Tensor | None = None
+    exchanged_lora_indices: torch.Tensor | None = None
+
+
 class AscendFusedMoEWithLoRA(FusedMoEWithLoRA):
     """Ascend-native MoE-LoRA wrapper.
 
@@ -380,8 +399,13 @@ class AscendFusedMoEWithLoRA(FusedMoEWithLoRA):
 
     def _build_lora_context(self):
         lora_context = super()._build_lora_context()
-        lora_context.use_ep = self.use_ep
-        return lora_context
+        if vllm_version_is("0.34.0"):
+            lora_context.use_ep = self.use_ep
+            return lora_context
+        # Keep the LoRA weight tensors and Punica wrapper shared with the upstream
+        # context. dataclasses.asdict() would deep-copy them.
+        upstream_fields = {field.name: getattr(lora_context, field.name) for field in fields(MoELoRAContext)}
+        return AscendMoELoRAContext(**upstream_fields, use_ep=self.use_ep)
 
     # ------------------------------------------------------------------
     # Mapping

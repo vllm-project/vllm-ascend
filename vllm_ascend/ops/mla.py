@@ -192,6 +192,9 @@ class AscendMultiHeadLatentAttention(MultiHeadLatentAttentionWrapper):
         # accepted for signature compatibility only.
         fuse_qkv_rmsnorm: bool = False,
         shardq_eligible: bool = False,
+        *,
+        sliding_window: int | None = None,
+        dflash_draft_window: bool = False,
     ) -> None:
         nn.Module.__init__(self)
         self.hidden_size = hidden_size
@@ -238,6 +241,8 @@ class AscendMultiHeadLatentAttention(MultiHeadLatentAttentionWrapper):
             quant_config=quant_config,
             prefix=f"{prefix}.attn",
             dcp_q_replicate=self.dcp_q_replicate_enabled,
+            sliding_window=sliding_window,
+            dflash_draft_window=dflash_draft_window,
             use_sparse=mla_modules.is_sparse,
             indexer=ascend_indexer,
             index_group_builder=mla_modules.index_group_builder,
@@ -259,7 +264,7 @@ class AscendMultiHeadLatentAttention(MultiHeadLatentAttentionWrapper):
             layer_quant_config=quant_config,
         )
 
-        # Fused preprocess (mlapo/prolog_v3) owns transpose+NZ for these
+        # Fused preprocessing owns transpose+NZ for these
         # layers, so quant methods must skip their own NZ conversion.
         # Mark before VLLM calls process_weights_after_loading on submodules.
         mark_fused_preprocess_weights(self.mla_attn.impl)
