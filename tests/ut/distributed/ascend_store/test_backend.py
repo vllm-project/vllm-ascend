@@ -1861,6 +1861,14 @@ class TestMemcacheBackendMethods(unittest.TestCase):
         b.store.batch_is_exist.return_value = [1]
         self.assertEqual(b.exists(["k1"]), [1])
 
+    def test_batch_is_readable_accepts_non_first_valid_gva(self):
+        b = self._make_backend()
+        ssd_and_dram = SimpleNamespace(size=lambda: 64, type_list=lambda: [2, 1], gva_list=lambda: [0, 0x2000])
+        ssd_only = SimpleNamespace(size=lambda: 64, type_list=lambda: [2], gva_list=lambda: [0])
+        null_gvas = SimpleNamespace(size=lambda: 64, type_list=lambda: [], gva_list=lambda: None)
+        b.store.batch_get_key_info.return_value = [ssd_and_dram, ssd_only, null_gvas]
+        self.assertEqual(b.batch_is_readable(["k-both", "k-ssd", "k-null"]), [True, False, False])
+
     def test_batch_is_readable_uses_valid_gva_metadata(self):
         b = self._make_backend()
         readable = MagicMock()
