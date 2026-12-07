@@ -85,7 +85,6 @@ memory against same-version eager AlltoAllV with identical models, adapters,
 topology and inputs. Successful capture alone does not establish a performance
 improvement. A3/BF16 device evidence does not establish A5 or quantized support.
 
-
 ## Recorded A3 functional acceptance
 
 The initial standalone patch was validated on vLLM-Ascend `6c6c551857` with
