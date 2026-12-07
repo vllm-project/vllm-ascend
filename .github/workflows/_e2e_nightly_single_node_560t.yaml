@@ -273,7 +273,7 @@ jobs:
           MAX_JOBS: ${{ env.MAX_JOBS }}
         run: |
           git config --global --add safe.directory /vllm-workspace/vllm-ascend
-          uv pip install --reinstall-package uc-manager -r requirements-nightly.txt
+          uv pip install -r requirements-nightly.txt
           # Keep the packages shipped by the image (torch/torch-npu/
           # torchvision/torchaudio, triton-ascend, memfabric/memcache) while still
           # installing the other runtime dependencies declared by requirements.txt.
