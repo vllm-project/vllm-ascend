@@ -3,7 +3,6 @@
 """Whole-block transfers from registered HiSparse tensors through a Store-owned TENT engine."""
 
 import os
-from bisect import bisect_right
 from typing import Any
 
 from vllm.logger import logger
@@ -26,7 +25,6 @@ class MooncakeMemFabricBackend(MooncakeBackend):
         self._use_store_independent_te = True
         self._use_fabric_mem = False
         self._buffers: list[BufferDescriptor] = []
-        self._starts: list[int] = []
         if self.config.enable_ssd_offload or self.config.enable_ssd_prefetch:
             raise ValueError("MemFabric whole-block transfers require a memory-only Store")
 
@@ -49,7 +47,6 @@ class MooncakeMemFabricBackend(MooncakeBackend):
                 if result != 0:
                     raise RuntimeError(f"Registering {b.memory_location.value} with MemFabric failed: {result}")
                 self._buffers.append(b)
-            self._starts = [b.address for b in ordered]
         except Exception:
             try:
                 self.close()
@@ -70,35 +67,19 @@ class MooncakeMemFabricBackend(MooncakeBackend):
             store = self.store
             self.store = None
             self._buffers.clear()
-            self._starts.clear()
             result = store.close()
             if result != 0:
                 raise RuntimeError(f"Closing the MemFabric Store failed: {result}")
-
-    def _check_slices(
-        self, keys: list[str], addrs: list[list[int]], sizes: list[list[int]], location: MemoryLocation | None
-    ) -> None:
-        for key, addresses, lengths in zip(keys, addrs, sizes, strict=True):
-            if not addresses:
-                raise ValueError(f"Expected at least one transfer range for {key}")
-            for ptr, length in zip(addresses, lengths, strict=True):
-                index = bisect_right(self._starts, ptr) - 1
-                if index < 0:
-                    raise ValueError("Transfer starts outside registered memory")
-                b = self._buffers[index]
-                if b.memory_location is not location or length <= 0 or ptr + length > b.address + b.size_bytes:
-                    raise ValueError("Transfer exceeds the registered range for its memory location")
 
     def _transfer(
         self,
         keys: list[str],
         addrs: list[list[int]],
         sizes: list[list[int]],
-        location: MemoryLocation | None,
         *,
         put: bool,
     ) -> list[int]:
-        self._check_slices(keys, addrs, sizes, location)
+        """Submit one address/size vector per key, using ranges from the caller's registered buffers."""
         if not keys:
             return []
         try:
@@ -117,9 +98,9 @@ class MooncakeMemFabricBackend(MooncakeBackend):
         return values
 
     def put(self, keys, addrs, sizes, *, memory_location: MemoryLocation | None = None) -> list[bool]:
-        values = self._transfer(keys, addrs, sizes, memory_location, put=True)
+        values = self._transfer(keys, addrs, sizes, put=True)
         return [True] * len(values)
 
     def get(self, keys, addrs, sizes, *, memory_location: MemoryLocation | None = None) -> list[int]:
-        values = self._transfer(keys, addrs, sizes, memory_location, put=False)
+        values = self._transfer(keys, addrs, sizes, put=False)
         return [0 if size == sum(parts) else -1 for size, parts in zip(values, sizes)]

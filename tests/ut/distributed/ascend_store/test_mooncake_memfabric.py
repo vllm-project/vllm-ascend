@@ -91,49 +91,12 @@ def test_partial_registration_releases_only_owned_ranges(sdk):
     sdk.close.assert_called_once()
 
 
-def test_transfers_require_a_registered_range(sdk):
+def test_empty_batch_skips_store_transfer(sdk):
     backend = MooncakeMemFabricBackend(MagicMock())
     assert backend.get([], [], [], memory_location=MemoryLocation.HOST) == []
-    with pytest.raises(ValueError, match="outside registered memory"):
-        backend.get(["a"], [[PAGE]], [[8]], memory_location=MemoryLocation.HOST)
-    backend.register_buffer(buffers())
-    with pytest.raises(ValueError, match="exceeds the registered range"):
-        backend.get(["a"], [[2 * PAGE - 4]], [[8]], memory_location=MemoryLocation.HOST)
-    backend.close()
-    with pytest.raises(ValueError, match="outside registered memory"):
-        backend.get(["a"], [[PAGE]], [[8]], memory_location=MemoryLocation.HOST)
+    assert backend.put([], [], [], memory_location=MemoryLocation.DEVICE) == []
     sdk.batch_get_into_multi_buffers.assert_not_called()
-
-
-@pytest.mark.parametrize("location", [MemoryLocation.HOST, None])
-def test_rejects_mismatched_or_missing_memory_location(sdk, location):
-    backend = MooncakeMemFabricBackend(MagicMock())
-    backend.register_buffer(buffers())
-    with pytest.raises(ValueError):
-        backend.get(["a"], [[4 * PAGE + 8]], [[32]], memory_location=location)
-    sdk.batch_get_into_multi_buffers.assert_not_called()
-
-
-@pytest.mark.parametrize(
-    "keys,addrs,sizes",
-    [
-        (["a", "b"], [[PAGE]], [[8]]),
-        (["a"], [[PAGE], [PAGE]], [[8], [8]]),
-        (["a"], [], [[8]]),
-        (["a"], [[PAGE]], []),
-        (["a"], [[PAGE, PAGE + 8]], [[8]]),
-        (["a"], [[PAGE]], [[8, 8]]),
-        (["a"], [[]], [[]]),
-    ],
-    ids=["extra-key", "extra-vectors", "missing-addrs", "missing-sizes", "extra-addr", "extra-size", "empty-range"],
-)
-def test_transfer_rejects_malformed_vectors_before_sdk(sdk, keys, addrs, sizes):
-    backend = MooncakeMemFabricBackend(MagicMock())
-    backend.register_buffer(buffers())
-    sdk.batch_get_into_multi_buffers.return_value = [8] * len(keys)
-    with pytest.raises(ValueError):
-        backend.get(keys, addrs, sizes, memory_location=MemoryLocation.HOST)
-    sdk.batch_get_into_multi_buffers.assert_not_called()
+    sdk.batch_put_from_multi_buffers.assert_not_called()
 
 
 @pytest.mark.parametrize("operation,reply", [("put", [-800]), ("get", [-1]), ("get", []), ("put", OSError())])
