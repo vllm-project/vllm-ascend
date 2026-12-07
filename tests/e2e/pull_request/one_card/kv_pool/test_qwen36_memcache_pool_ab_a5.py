@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
-"""A5 single-card memcache KV-pool A/B watch for Qwen3.6-27B W8A8C8.
+"""A5 memcache KV-pool A/B watch for Qwen3.6-27B W8A8C8 on two dies.
 
 The A5 nightly suite already serves ``Eco-Tech/Qwen3.6-27B-w8a8c8-mxfp8`` on
-the a5-8 runner with TP1, so this watch reuses that checkpoint and only claims
-one die. C8 MXFP8 KV cache is only transferable through the memcache-backed
-``AscendStoreConnector``; the single-node 950 pod uses the in-board full mesh
-selected by ``TEST_MF_TRANSPORT_FULL_MESH=1``.
+the a5-8 runner, so this watch reuses that checkpoint and claims the smallest
+full-mesh-capable die pair (TP2). C8 MXFP8 KV cache is only transferable
+through the memcache-backed ``AscendStoreConnector``; the single-node 950 pod
+uses the in-board full mesh selected by ``TEST_MF_TRANSPORT_FULL_MESH=1``.
 """
 
 import os
@@ -43,9 +43,9 @@ POOL_PERF_PROMPT_TOKENS = 10 * POOL_LCM_BLOCK_SIZE
 POOL_MAX_MODEL_LEN = max(POOL_PROMPT_TOKENS, POOL_PERF_PROMPT_TOKENS) + 128
 # Pilot floor: the exact C8 hit-token count is calibrated after the first run.
 MIN_POOL_HIT_TOKENS = 8 * POOL_BLOCK_SIZE
-CASE_NAME = "qwen36_27b_w8a8c8_tp1_memcache"
+CASE_NAME = "qwen36_27b_w8a8c8_tp2_memcache"
 # Probe the whole on-board full mesh: the pool's data plane is board-wide even
-# when the engine claims one die, and a missing data plane hangs LocalService
+# when the engine claims two dies, and a missing data plane hangs LocalService
 # startup instead of failing.
 MEMCACHE_PROBE_RANKS = 8
 
@@ -82,7 +82,7 @@ def _leg(use_pool: bool, case_name: str):
     """Leg A enables the memcache pool; leg B keeps everything else identical."""
     with ExitStack() as stack:
         kwargs: dict[str, Any] = dict(
-            tensor_parallel_size=1,
+            tensor_parallel_size=2,
             quantization="ascend",
             kv_cache_dtype="mxfp8",
             block_size=POOL_BLOCK_SIZE,
@@ -128,7 +128,7 @@ def _leg(use_pool: bool, case_name: str):
     },
 )
 @wait_until_npu_memory_free(target_free_percentage=0.8)
-def test_qwen36_27b_w8a8c8_tp1_memcache_pool_ab_a5() -> None:
+def test_qwen36_27b_w8a8c8_tp2_memcache_pool_ab_a5() -> None:
     ensure_memcache_transfer("device_urma", MEMCACHE_PROBE_RANKS)
     tokenizer = AutoTokenizer.from_pretrained(MODEL, trust_remote_code=True)
     prompt_ids = build_pool_accuracy_prompt(tokenizer, POOL_PROMPT_TOKENS, POOL_MAX_MODEL_LEN)
