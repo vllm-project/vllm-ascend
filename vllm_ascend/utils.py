@@ -1540,6 +1540,22 @@ def is_c8_mxfp_kv_quant(vllm_config: VllmConfig) -> bool:
     return cache_config is not None and cache_config.cache_dtype == C8_MXFP_KV_CACHE_DTYPE
 
 
+def is_qfa_int8_kv_quant(vllm_config: VllmConfig | None) -> bool:
+    """Weight-driven: the ModelSlim config detects QK_INT8_DYNAMIC_V_INT8.
+
+    Combines the ``--kv-cache-dtype int8`` switch (checked from the
+    parameter, not the global config context) with the checkpoint's
+    per-layer quant_type declaration.
+    """
+    if vllm_config is None:
+        return False
+    cache_config = getattr(vllm_config, "cache_config", None)
+    if cache_config is None or cache_config.cache_dtype != "int8":
+        return False
+    quant_config = getattr(vllm_config, "quant_config", None)
+    return bool(getattr(quant_config, "enable_qfa_int8_quant", False))
+
+
 # HIF8 C8 for sparse-attention MLA models (e.g. GLM-5.3-Flash): both the latent
 # KV cache and the absorbed query are quantized to HIF8 with per-tensor scales (Ascend
 # 950PR/950DT). Enabled with ``--kv-cache-dtype hif8``; the ModelSlim
