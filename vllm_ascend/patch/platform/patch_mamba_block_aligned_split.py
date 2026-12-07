@@ -86,6 +86,10 @@ def _select_mamba_prefill_checkpoint(
         end, hash_size, drop_eagle_block=False, num_hash_lookahead_tokens=scheduler.num_hash_lookahead_tokens
     )
     block_size = scheduler.cache_config.block_size
+    # Release caches the partial-hit CoW slot under the full-block hash once
+    # this boundary is crossed. Stop there so the worker writes its state.
+    if start % block_size and end > (start // block_size + 1) * block_size:
+        return None
     if (
         _original_is_mamba_prefill_checkpoint_valid is None
         or not alignment
