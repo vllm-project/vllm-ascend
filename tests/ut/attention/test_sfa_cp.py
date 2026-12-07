@@ -2267,6 +2267,7 @@ def _make_initialized_sfa_impl(pcp_size, dcp_size, physical_pcp_size=None):
                 enable_sparse_sfa_c8=False,
                 enable_sparse_sfa_turboquant=False,
                 enable_mlapo=False,
+                enable_sfa_kv_q_multistream=False,
                 sparse_kv_offload_config=SimpleNamespace(enabled=False),
             ),
         ),

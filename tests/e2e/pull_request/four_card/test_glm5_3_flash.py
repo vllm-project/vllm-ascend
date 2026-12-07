@@ -230,7 +230,13 @@ def test_glm53flash_tp4(tmp_path, monkeypatch, enforce_eager, use_replayssm, pre
             "enforce_eager": enforce_eager,
         },
         use_replayssm=use_replayssm,
-        additional_config={"enable_cpu_binding": False, "enable_fused_mc2": 0, "enable_flashcomm1": True},
+        # Keep the overlapped SFA KV pre-processing path under test.
+        additional_config={
+            "enable_cpu_binding": False,
+            "enable_fused_mc2": 0,
+            "enable_flashcomm1": True,
+            "enable_sfa_kv_q_multistream": True,
+        },
     )
     if not enforce_eager:
         settings["compilation_config"] = {

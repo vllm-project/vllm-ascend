@@ -319,6 +319,7 @@ def test_sparse_mla_full_forward_uses_real_rows_and_latent_values(graph_mode, em
         enable_sparse_sfa_c8=enable_c8,
         enable_sparse_sfa_turboquant=False,
         enable_mlapo=False,
+        enable_sfa_kv_q_multistream=False,
         rl_config=SimpleNamespace(enabled=False),
         sparse_kv_offload_config=SimpleNamespace(enabled=False),
     )
