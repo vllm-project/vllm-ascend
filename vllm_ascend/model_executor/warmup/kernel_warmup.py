@@ -171,6 +171,85 @@ def _register_dcp_warmup(worker: NPUWorker) -> None:
             )
 
 
+def _resolve_grammar_bitmask_logits_stride(model: Any, vocab_size: int) -> int:
+    """Resolve the physical row stride of ``compute_logits`` outputs.
+
+    Parallel LM heads slice ``logits[..., :org_vocab_size]`` out of a padded
+    buffer, leaving ``logits.stride(0)`` equal to ``num_embeddings_padded``
+    (or ``logits_processor.vocab_size``). Inspect both top-level causal LMs
+    and nested ``language_model`` VLM wrappers, falling back to ``vocab_size``.
+    """
+    for holder in (model, getattr(model, "language_model", None)):
+        if holder is None:
+            continue
+        lm_head = getattr(holder, "lm_head", None)
+        padded = getattr(lm_head, "num_embeddings_padded", None)
+        if isinstance(padded, int) and padded >= vocab_size:
+            return padded
+        logits_processor = getattr(holder, "logits_processor", None)
+        lp_vocab = getattr(logits_processor, "vocab_size", None)
+        if isinstance(lp_vocab, int) and lp_vocab >= vocab_size:
+            return lp_vocab
+    return vocab_size
+
+
+def _register_grammar_bitmask_warmup(worker: NPUWorker) -> bool:
+    """Late-register the MRV2 structured-output grammar bitmask kernel.
+
+    Uses ``structured_outputs_worker`` presence as the proxy for generative
+    MRV2 runners on the last pipeline stage, and skips Ascend 310P (which uses
+    a pure-Torch implementation instead of the Triton kernel).
+    """
+    runner = worker.model_runner
+    if not hasattr(runner, "jit_warmup_registry"):
+        return False
+    so_worker = getattr(runner, "structured_outputs_worker", None)
+    if so_worker is None:
+        return False
+
+    from vllm_ascend.device.device_config import get_ascend_device_type
+    from vllm_ascend.device.hardware import AscendDeviceType
+
+    if get_ascend_device_type() == AscendDeviceType._310P:
+        return False
+
+    import torch
+
+    from vllm_ascend.ops.triton.apply_grammar_bitmask import (
+        register_apply_grammar_bitmask_warmup,
+    )
+
+    model_config = worker.vllm_config.model_config
+    vocab_size = getattr(runner, "vocab_size", None)
+    if not isinstance(vocab_size, int) or vocab_size <= 0:
+        vocab_size = int(model_config.get_vocab_size())
+    if vocab_size <= 0:
+        return False
+    mask_stride = getattr(so_worker, "mask_stride", None)
+    grammar_bitmask = getattr(so_worker, "grammar_bitmask", None)
+    if not isinstance(mask_stride, int) or mask_stride <= 0 or grammar_bitmask is None:
+        return False
+    if grammar_bitmask.ndim < 2 or grammar_bitmask.shape[1] <= 0:
+        return False
+    bitmask_stride = int(grammar_bitmask.stride(0))
+    if bitmask_stride <= 0:
+        return False
+
+    head_dtype = getattr(model_config, "head_dtype", None)
+    logits_dtype = head_dtype if isinstance(head_dtype, torch.dtype) else model_config.dtype
+    logits_stride = _resolve_grammar_bitmask_logits_stride(getattr(runner, "model", None), vocab_size)
+
+    with runner.jit_warmup_registry.activate():
+        register_apply_grammar_bitmask_warmup(
+            logits_dtype=logits_dtype,
+            logits_stride=logits_stride,
+            bitmask_stride=bitmask_stride,
+            vocab_size=vocab_size,
+            mask_stride=mask_stride,
+        )
+    return True
+
+
 def _prune_unlaunchable_registrations(registry) -> int:
     """Drop registrations whose kernels cannot compile on NPU.
 
@@ -208,6 +287,7 @@ def kernel_warmup(worker: NPUWorker) -> None:
     registry = worker.model_runner.jit_warmup_registry
 
     dspark_registered = 0
+    grammar_registered = False
     if HAS_TRITON:
         # Cache-dependent keys are unavailable during model construction.
         from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
@@ -220,11 +300,14 @@ def kernel_warmup(worker: NPUWorker) -> None:
 
         _register_dcp_warmup(worker)
         dspark_registered = _register_dspark_swa_indices_warmup(worker)
+        grammar_registered = _register_grammar_bitmask_warmup(worker)
     pruned = _prune_unlaunchable_registrations(registry)
-    if dspark_registered or pruned:
+    if dspark_registered or grammar_registered or pruned:
         logger.info(
-            "JIT warmup registrations adjusted: %d dspark group(s) added, %d non-Ascend registration(s) pruned.",
+            "JIT warmup registrations adjusted: %d dspark group(s) and %d grammar bitmask kernel(s) added, "
+            "%d non-Ascend registration(s) pruned.",
             dspark_registered,
+            int(grammar_registered),
             pruned,
         )
 

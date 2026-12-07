@@ -30,6 +30,8 @@ def test_apply_grammar_bitmask_launch_invariance_across_num_masks(vectorcore_num
     launches: list[tuple[tuple[int, ...], tuple[Any, ...], dict[str, Any]]] = []
 
     class _FakeKernel:
+        arg_names = grammar_mod._apply_grammar_bitmask_kernel_impl.arg_names
+
         def __getitem__(self, grid):
             def _launch(*args, **kwargs):
                 launches.append((grid, args, kwargs))
@@ -39,7 +41,7 @@ def test_apply_grammar_bitmask_launch_invariance_across_num_masks(vectorcore_num
 
     monkeypatch.setattr(grammar_mod, "init_device_properties_triton", lambda: None)
     monkeypatch.setattr(grammar_mod, "get_vectorcore_num", lambda: vectorcore_num)
-    monkeypatch.setattr(grammar_mod, "_apply_grammar_bitmask_kernel_impl", _FakeKernel())
+    monkeypatch.setattr(grammar_mod._APPLY_GRAMMAR_BITMASK_KERNEL, "kernel", _FakeKernel())
 
     vocab_size = 151936
     padded_vocab = 152000  # distinct from vocab_size to verify logits_stride forwarding
@@ -65,7 +67,7 @@ def test_apply_grammar_bitmask_launch_invariance_across_num_masks(vectorcore_num
         )
 
     assert len(launches) == 6
-    expected_kwargs = {
+    expected_constexpr_kwargs = {
         "NUM_VOCAB_BLOCKS": num_vocab_blocks,
         "MASK_STRIDE": 4,
         "BLOCK_SIZE": block_size,
@@ -73,12 +75,15 @@ def test_apply_grammar_bitmask_launch_invariance_across_num_masks(vectorcore_num
     }
     for num_masks, (grid, args, kwargs) in zip((1, 2, 3, 16, 17, 64), launches):
         total_tasks = num_masks * num_vocab_blocks
+        assert args == ()
         assert grid == (min(vectorcore_num, total_tasks),)
-        assert args[1] == padded_vocab
-        assert args[5] == bitmask_words
-        assert args[6] == vocab_size
-        assert args[7] == total_tasks
-        assert kwargs == expected_kwargs
+        assert kwargs["logits_stride"] == padded_vocab
+        assert kwargs["bitmask_stride"] == bitmask_words
+        assert kwargs["vocab_size"] == vocab_size
+        assert kwargs["total_tasks"] == total_tasks
+        assert "NUM_PROGRAMS" not in kwargs
+        for k, v in expected_constexpr_kwargs.items():
+            assert kwargs[k] == v
 
 
 def test_apply_grammar_bitmask_empty_guards_skip_launch(monkeypatch):

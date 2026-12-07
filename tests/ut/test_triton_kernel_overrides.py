@@ -432,16 +432,18 @@ def test_apply_grammar_bitmask_override_dispatcher_call_shape(pass_block_size, m
     launches: list[tuple[tuple[int, ...], tuple[Any, ...], dict[str, Any]]] = []
 
     class _FakeKernel:
+        arg_names = grammar_mod._apply_grammar_bitmask_kernel_impl.arg_names
+
         def __getitem__(self, grid):
             def _launch(*args, **kwargs):
                 launches.append((grid, args, kwargs))
-                return "launched"
+                return None
 
             return _launch
 
     monkeypatch.setattr(grammar_mod, "init_device_properties_triton", lambda: None)
     monkeypatch.setattr(grammar_mod, "get_vectorcore_num", lambda: 48)
-    monkeypatch.setattr(grammar_mod, "_apply_grammar_bitmask_kernel_impl", _FakeKernel())
+    monkeypatch.setattr(grammar_mod._APPLY_GRAMMAR_BITMASK_KERNEL, "kernel", _FakeKernel())
 
     host, attr, _ = _resolve(_GRAMMAR_BITMASK_KEY)
     override = KernelOverride(getattr(host, attr), TRITON_KERNEL_OVERRIDES[_GRAMMAR_BITMASK_KEY])
@@ -468,21 +470,20 @@ def test_apply_grammar_bitmask_override_dispatcher_call_shape(pass_block_size, m
         vocab_size,
         **kwargs,
     )
-    assert result == "launched"
+    assert result is None
     assert len(launches) == 1
     launch_grid, launch_args, launch_kwargs = launches[0]
     expected_block = 4096 if pass_block_size else 8192
     expected_blocks = (vocab_size + expected_block - 1) // expected_block
     expected_tasks = 2 * expected_blocks
+    assert launch_args == ()
     assert launch_grid == (min(48, expected_tasks),)
-    assert launch_args[-1] == expected_tasks
+    assert launch_kwargs["total_tasks"] == expected_tasks
     assert "NUM_PROGRAMS" not in launch_kwargs
-    assert launch_kwargs == {
-        "NUM_VOCAB_BLOCKS": expected_blocks,
-        "MASK_STRIDE": 4,
-        "BLOCK_SIZE": expected_block,
-        "multibuffer": False,
-    }
+    assert launch_kwargs["NUM_VOCAB_BLOCKS"] == expected_blocks
+    assert launch_kwargs["MASK_STRIDE"] == 4
+    assert launch_kwargs["BLOCK_SIZE"] == expected_block
+    assert launch_kwargs["multibuffer"] is False
 
     # Empty bitmask must be a no-op (no coreDim=0 launch or device init on NPU).
     def _fail_init():
