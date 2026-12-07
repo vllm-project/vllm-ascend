@@ -1039,10 +1039,7 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
     ) -> None:
         """Prepare shared QSA inputs after all cache metadata has been built."""
         from vllm_ascend.models.qwen4_exp.attention_dispatch import prepare_qsa_union_batches
-        from vllm_ascend.ops.triton.qwen4_exp.prepare_qsa_visible_lengths_triton import (
-            prepare_qsa_lengths,
-            prepare_qsa_visible_lengths,
-        )
+        from vllm_ascend.ops.triton.qwen4_exp import prepare_qsa_visible_lengths_triton as lengths_ops
 
         if not layer_names:
             return
@@ -1090,16 +1087,30 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
             buffer_cache[signature] = buffers
 
         requests = compressed_metadata.seq_lens.shape[0]
-        prepare_qsa_lengths(
-            compressed_metadata.seq_lens,
-            compressed_metadata.query_start_loc,
-            buffers["compressed_lengths"],
-            buffers["residual_lengths"],
-            buffers["cu_seqlens_q"],
-            requests,
-            rows,
-            int(layer.indexer.compress_ratio),
-        )
+        prepare_lengths = getattr(lengths_ops, "prepare_qsa_lengths", None)
+        if prepare_lengths is not None:
+            prepare_lengths(
+                compressed_metadata.seq_lens,
+                compressed_metadata.query_start_loc,
+                buffers["compressed_lengths"],
+                buffers["residual_lengths"],
+                buffers["cu_seqlens_q"],
+                requests,
+                rows,
+                int(layer.indexer.compress_ratio),
+            )
+        else:
+            # Metadata is prepared before graph replay. Keep persistent buffers
+            # and the same integer semantics when the optional fused op is absent.
+            lengths = compressed_metadata.seq_lens[:requests]
+            ratio = int(layer.indexer.compress_ratio)
+            torch.div(lengths, ratio, rounding_mode="floor", out=buffers["compressed_lengths"][:requests])
+            torch.remainder(lengths, ratio, out=buffers["residual_lengths"][:requests])
+            torch.clamp(
+                compressed_metadata.query_start_loc[: requests + 1],
+                max=rows,
+                out=buffers["cu_seqlens_q"][: requests + 1],
+            )
         compressed_metadata.qsa_num_live_tokens = rows
         compressed_metadata.qsa_compressed_lengths = buffers["compressed_lengths"]
         compressed_metadata.qsa_residual_lengths = buffers["residual_lengths"]
@@ -1111,7 +1122,7 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
             prepared_metadata_ids.add(id(main_metadata))
             return
 
-        prepare_qsa_visible_lengths(
+        lengths_ops.prepare_qsa_visible_lengths(
             compressed_metadata.logical_positions,
             compressed_metadata.seq_lens,
             compressed_metadata.token_to_req,
