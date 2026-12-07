@@ -48,7 +48,6 @@ def initialize_kv_cache(
     if extensible:
         raise NotImplementedError("Extensible KV cache allocation is not supported on Ascend.")
 
-    release_lane = vllm_version_is("0.34.0")
     # GPUWorker finalizes the PD interleave before KV cache initialization.
     self.cp_interleave = self.parallel_config.cp_kv_cache_interleave_size
     kv_cache_config = upstream.deepcopy(kv_cache_config)
@@ -70,7 +69,7 @@ def initialize_kv_cache(
     dcp_sharded = []
     sliding_window_reach = []
     for kv_cache_group in kv_cache_config.kv_cache_groups:
-        if not release_lane:
+        if not vllm_version_is("0.34.0"):
             block_sizes.append(kv_cache_group.block_size)
             slot_mapping_enabled.append(kv_cache_group.uses_slot_mapping)
             dcp_sharded.append(kv_cache_group.dcp_sharded)
@@ -209,7 +208,7 @@ def initialize_kv_cache(
             self.block_tables,
             self.input_buffers,
             self.attn_groups,
-            **({} if release_lane else {"kernel_block_sizes": self.kernel_block_sizes}),
+            **({} if vllm_version_is("0.34.0") else {"kernel_block_sizes": self.kernel_block_sizes}),
         )
     if self.speculator is not None:
         # After set_attn, so the speculator can size its cudagraph mode
@@ -255,7 +254,7 @@ def initialize_kv_cache(
         # Mirror upstream core: consumers (e.g. xlite) need layer names to filter caches by spec.
         self.kv_caches_by_layer = kv_caches_dict
     self.model_state.initialize_kv_cache(self.kv_cache_config, self.block_tables)
-    if release_lane:
+    if vllm_version_is("0.34.0"):
         # The release keeps trackers separate. Main includes them in the
         # Mamba cache views already held by self.kv_caches (vLLM #65510).
         self.replayssm_block_copy_tensors = upstream.get_replayssm_block_copy_tensors(
