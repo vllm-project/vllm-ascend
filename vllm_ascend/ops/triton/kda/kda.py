@@ -268,10 +268,9 @@ def layer_norm_gated_fwd_kernel(
 
     # swish/sigmoid output gate
     if PACKED_GATE:
-        beta_width = H
-        gate_width = H * D
-        packed_row_width = beta_width + gate_width + gate_width
-        g_rows = (rows // H) * packed_row_width + (rows % H) * D
+        # A packed gate advances by a token stride, then by a head offset.
+        token_stride = G_ROW_STRIDE if STRIDED_GATE else H + 2 * H * D
+        g_rows = (rows // H) * token_stride + (rows % H) * D
         g_offsets = g_rows[:, None] + o_d[None, :]
     elif STRIDED_GATE:
         g_offsets = rows[:, None] * G_ROW_STRIDE + o_d[None, :] * G_COL_STRIDE
@@ -477,6 +476,33 @@ def _packed_bfg_row_width(num_heads: int, head_dim: int) -> int:
     return num_heads + gate_width + gate_width
 
 
+def _can_use_packed_gate(
+    x: torch.Tensor,
+    g: torch.Tensor,
+    padded_out: torch.Tensor | None,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+) -> bool:
+    if g.stride(-1) != 1 or g.stride(-2) != x.shape[-1]:
+        return False
+    token_stride = g.stride(-3)
+    if token_stride == _packed_bfg_row_width(x.shape[-2], x.shape[-1]):
+        return True
+    tokens, heads, features = g.shape[-3:]
+    if padded_out is None or g.shape[-3:] != x.shape[-3:] or token_stride < heads * features:
+        return False
+    # Packed gate offsets are computed with signed 32-bit indices.
+    if (tokens - 1) * token_stride + heads * features > 2**31:
+        return False
+
+    # The fallback computes into a temporary before writing to out. A direct
+    # write can share x's starting offset, but must avoid cross-row aliases.
+    out_storage = padded_out.untyped_storage().data_ptr()
+    return (x.untyped_storage().data_ptr() != out_storage or x.storage_offset() == padded_out.storage_offset()) and all(
+        t is None or t.untyped_storage().data_ptr() != out_storage for t in (g, weight, bias)
+    )
+
+
 def rms_norm_gated(
     x: torch.Tensor,
     g: torch.Tensor,
@@ -493,6 +519,7 @@ def rms_norm_gated(
 
     For [T,H,D] or [1,T,H,D] inputs, out may have a larger token dimension.
     Only input tokens read x/g; all extra output tokens are explicitly zero.
+    A padded output supports packed gate views with gaps between tokens.
     Residual and prenorm modes retain the original equal-shape contract.
     """
     x_shape_og = x.shape
@@ -512,7 +539,7 @@ def rms_norm_gated(
             raise ValueError(
                 "Padded norm output requires a contiguous token-extended output without residual or prenorm."
             )
-    # K3 gates are views into the packed BFG projection. Flattening their
+    # K3 gates can be views into packed projections. Flattening their
     # token/head dimensions would materialize the projection gaps each layer.
     if (
         residual is None
@@ -523,14 +550,7 @@ def rms_norm_gated(
         and (x.ndim == 3 or x.shape[0] == 1)
         and (g.ndim == 3 or g.shape[0] == 1)
         and x.is_contiguous()
-        and (
-            g.is_contiguous()
-            or (
-                g.stride(-1) == 1
-                and g.stride(-2) == x.shape[-1]
-                and g.stride(-3) == _packed_bfg_row_width(x.shape[-2], x.shape[-1])
-            )
-        )
+        and (g.is_contiguous() or _can_use_packed_gate(x, g, out if padded_output else None, weight, bias))
     ):
         if g.shape[-3:] != x.shape[-3:]:
             raise ValueError("The norm input and gate must have matching rows and features.")
@@ -547,6 +567,7 @@ def rms_norm_gated(
         output_rows = y.numel() // x.shape[-1]
         if output_rows:
             packed_gate = not g.is_contiguous()
+            strided_packed_gate = packed_gate and g.stride(-3) != _packed_bfg_row_width(x.shape[-2], x.shape[-1])
             # Spread small decode batches over the vector cores, while keeping
             # the original per-program row count for chunked prefill.
             if rows <= _KIMI_NORM_SMALL_BATCH_MAX_ROWS:
@@ -570,13 +591,13 @@ def rms_norm_gated(
                 eps=eps,
                 T=rows,
                 Y_ROWS=output_rows,
-                G_ROW_STRIDE=x.shape[-1],
+                G_ROW_STRIDE=g.stride(-3) if strided_packed_gate else x.shape[-1],
                 G_COL_STRIDE=1,
                 D=x.shape[-1],
                 H=x.shape[-2],
                 PAD_OUTPUT=padded_output,
                 PACKED_GATE=packed_gate,
-                STRIDED_GATE=False,
+                STRIDED_GATE=strided_packed_gate,
                 STORE_RSTD=False,
                 BD=next_power_of_2(x.shape[-1]),
                 BT=block_rows,

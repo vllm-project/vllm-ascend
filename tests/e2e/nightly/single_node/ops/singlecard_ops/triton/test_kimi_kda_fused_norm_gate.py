@@ -317,6 +317,49 @@ def test_kimi_norm_gate_zero_padded_output(tokens, capacity, dtype, packed_gate,
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
 )
 @torch.inference_mode()
+def test_kimi_norm_gate_padded_qkvg_view(monkeypatch):
+    tokens, capacity, heads, dim = 40, 48, 6, 128
+    projection_width = heads * dim
+    dtype = torch.bfloat16
+    # QKV, output gate, forget projection and beta share one aligned token row.
+    token_stride = 3216
+    storage = torch.full((tokens, token_stride), torch.nan, dtype=dtype, device="npu")
+    gate = storage[:, 3 * projection_width : 4 * projection_width].view(tokens, heads, dim)
+    out = torch.empty((1, capacity, heads, dim), dtype=dtype, device="npu")
+    x = out[:, :tokens]
+    ref_out = torch.empty_like(out)
+    weight = torch.randn(dim, dtype=dtype, device="npu")
+
+    def unexpected_fallback(*args, **kwargs):
+        pytest.fail("The padded packed gate should use direct fused writeback")
+
+    monkeypatch.setattr("vllm_ascend.ops.triton.kda.kda.layer_norm_gated_fwd", unexpected_fallback)
+    x.normal_()
+    gate.normal_()
+    out[:, tokens:].fill_(torch.nan)
+    expected = rms_norm_gated(x, gate.contiguous(), weight, None, "sigmoid", out=ref_out)
+    actual = rms_norm_gated(x, gate, weight, None, "sigmoid", out=out)
+    assert actual is out
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        rms_norm_gated(x, gate, weight, None, "sigmoid", out=out)
+    for _ in range(2):
+        x.normal_()
+        gate.normal_()
+        out[:, tokens:].fill_(torch.nan)
+        expected = rms_norm_gated(x, gate.contiguous(), weight, None, "sigmoid", out=ref_out)
+        graph.replay()
+        torch.npu.synchronize()
+        torch.testing.assert_close(out[:, :tokens], expected[:, :tokens], rtol=0, atol=0)
+        torch.testing.assert_close(out[:, tokens:], torch.zeros_like(out[:, tokens:]), rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+)
+@torch.inference_mode()
 @pytest.mark.parametrize("dim", [128, 1024])
 @pytest.mark.parametrize("layout", ["contiguous", "feature_gap"])
 def test_norm_gate_padded_three_dimensional_output(dim, layout):
