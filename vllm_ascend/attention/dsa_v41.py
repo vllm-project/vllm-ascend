@@ -1703,6 +1703,7 @@ class AscendDSAV41Impl:
                 _PCP_STAGE_STEP["swa_sync_host_s"] += time.perf_counter() - sync_host_started
             if staged is not None:
                 swa_cache, ori_block_table = staged
+                assert plan is not None
                 seq_lens = plan.replay_seq_lens
                 op_metadata = rebuilt
         # Split the kernel by step class: with owner-shaped staging the
