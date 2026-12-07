@@ -227,7 +227,7 @@ class TestKVPoolProfileCPU(unittest.TestCase):
                 drain = Mock(side_effect=RuntimeError("save failed"))
                 worker = types.SimpleNamespace(
                     _pool_profile=self.Profile.from_config({"backend": backend}, False),
-                    _drain_deferred_last_save=drain,
+                    wait_for_previous_save=drain,
                 )
                 with self.assertRaises(AssertionError):
                     namespace["prepare_layerwise_step"](worker, None)
@@ -320,7 +320,9 @@ class TestKVPoolProfileCPU(unittest.TestCase):
     def test_offload_planner_keeps_model_restrictions_and_delayed_validation(self):
         namespace = {
             "get_layerwise_offload_config": lambda config: config,
-            "get_spec_reuse_rules": lambda config: {},
+            "get_cache_reuse_policy": lambda config: types.SimpleNamespace(
+                spec_reuse_rules={}, supported_backends=("memcache", "mooncake")
+            ),
             "MambaSpec": type("MambaSpec", (), {}),
         }
         _definitions("layerwise/cache_planner.py", {"plan_layerwise_cache_reuse"}, namespace)
@@ -328,7 +330,8 @@ class TestKVPoolProfileCPU(unittest.TestCase):
             (" memcache ", "deepseek_v4", True),
             ("mooncake", "glm5_next_text", True),
             ("mooncake", "glm_moe_dsa", True),
-            ("mooncake", "deepseek_v4", False),
+            ("mooncake", "deepseek_v4", True),
+            ("mooncake", "qwen4_exp", True),
             ("yuanrong", "glm5_next_text", False),
             ("unknown", "glm5_next_text", False),
         ):

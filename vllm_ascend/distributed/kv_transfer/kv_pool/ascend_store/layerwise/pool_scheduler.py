@@ -35,7 +35,6 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         pool_profile: KVPoolProfile,
         kv_cache_config: KVCacheConfig | None = None,
     ) -> None:
-        extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
         self.dspark_prefix_keys: DSparkPrefixKeys | None = None
         self.dspark_draft_only_group_ids = frozenset(getattr(kv_cache_config, "dspark_draft_only_group_ids", ()))
         super().__init__(vllm_config, pool_profile, kv_cache_config)

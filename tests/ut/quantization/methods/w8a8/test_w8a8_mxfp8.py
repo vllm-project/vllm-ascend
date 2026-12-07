@@ -378,12 +378,10 @@ class TestAscendW8A8MXFP8DSLinearMethod(TestBase):
         layer.weight = nn.Parameter(weight.clone(), requires_grad=False)
         layer.weight_scale = nn.Parameter(scale.clone(), requires_grad=False)
         layer.prefix = "model.layers.0.attn.wo_a"
-        layer.skip_weight_nz_conversion = True
-        layer.o_lora_rank = o_lora_rank
 
-        with patch("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.maybe_trans_nz") as mock_nz:
-            self.scheme.process_weights_after_loading(layer)
-        mock_nz.assert_not_called()
+        self.scheme.o_lora_rank = o_lora_rank
+        self.scheme.process_weights_after_loading(layer)
+
         self.assertEqual(layer.weight.shape, (n_local_groups, hidden, o_lora_rank))
         self.assertEqual(layer.weight_scale.shape, (n_local_groups, scale_k_dim // 2, o_lora_rank, 2))
         self.assertTrue(layer.weight.data.is_contiguous())
@@ -432,9 +430,8 @@ class TestAscendW8A8MXFP8DSLinearMethod(TestBase):
         layer.input_size_per_partition = hidden
         layer.output_size = local_output * 2
         layer.output_size_per_partition = local_output
-        layer.skip_weight_nz_conversion = True
         layer.prefix = "model.layers.0.attn.wo_a"
-        layer.o_lora_rank = local_output
+        self.scheme.o_lora_rank = local_output
         self.scheme.process_weights_after_loading(layer)
         return layer
 
@@ -844,8 +841,6 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
 
 class TestDSMXFP8OProjLayout(TestBase):
     def test_wo_a_layout_uses_loaded_shard(self):
-        from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DSDynamicLinearMethod
-
         for local_groups in (1, 2, 8):
             scheme = AscendW8A8MXFP8DSDynamicLinearMethod.__new__(AscendW8A8MXFP8DSDynamicLinearMethod)
             scheme.quant_method = None
