@@ -60,6 +60,7 @@ _EXPECTED_CAPABILITIES = {
     AscendDeviceType.A2: _STANDARD_CAPABILITIES
     | {
         HardwareCapability.CANN_MEGAMOE,
+        HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION,
         HardwareCapability.MM_REDUCE_SCATTER_BF16,
         HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
         HardwareCapability.RMS_NORM_CAST,
@@ -93,6 +94,7 @@ _EXPECTED_CAPABILITIES = {
             HardwareCapability.FUSED_SWIGLU_TUNING_ARGS,
             HardwareCapability.GDN_COMPATIBILITY,
             HardwareCapability.IRQ_CPU_RESERVATION,
+            HardwareCapability.NPU_TOP_K_TOP_P,
             HardwareCapability.RC_DEVICE_DISCOVERY,
             HardwareCapability.RUNTIME_CUSTOM_OPS,
         }

@@ -8,13 +8,9 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import (
-    KVCacheConfig,
-    KVCacheGroupSpec,
-    MLAAttentionSpec,
-    UniformTypeKVCacheSpecs,
-)
+from vllm.v1.kv_cache_interface import KVCacheConfig, MLAAttentionSpec
 
+from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, UniformTypeKVCacheSpecs
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import (
     MooncakeBaseConnectorWorker,
@@ -28,6 +24,7 @@ def test_transfer_max_workers() -> None:
     options: dict[str, int] = {}
     config = SimpleNamespace(kv_transfer_config=SimpleNamespace(get_from_extra_config=options.get))
     assert MooncakeBaseConnectorWorker._get_transfer_max_workers(config) == 32
+    assert MooncakeBaseConnectorWorker._get_transfer_max_workers(config, default=64) == 64
     options["transfer_max_workers"] = 64
     assert MooncakeBaseConnectorWorker._get_transfer_max_workers(config) == 64
     for value in (0, True):

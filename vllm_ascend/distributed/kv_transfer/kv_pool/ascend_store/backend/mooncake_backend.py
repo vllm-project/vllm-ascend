@@ -157,10 +157,14 @@ _SSD_PREFETCH_KNOB_KEYS = ("ssd_prefetch_cooldown_sec", "ssd_prefetch_dedup_ttl_
 
 
 def _resolve_ssd_prefetch(config: "MooncakeStoreConfig", contribute_memory: bool) -> SsdPrefetchConf:
-    """Decide everything about SSD prefetch in one place; every gate warns and
-    disables instead of failing service startup."""
-    # A node that never prefetches may still run a promotion delegated by a
-    # remote peer, so the knobs go whenever this node contributes SSD.
+    """Resolve prefetch for both requesting clients and local SSD holders.
+
+    A requester needs its own prefetch runtime to find and contact remote SSD
+    holders, even when it contributes no segment or local SSD storage. Every
+    enabled client must use config-dict setup to initialize that runtime.
+    """
+    # Only local SSD holders receive throttle overrides. Requesting clients
+    # without local SSD offload retain Mooncake's per-client defaults.
     knobs: dict[str, object] = {}
     if contribute_memory and config.enable_ssd_offload and _mooncake_supports_exist_prefetch():
         for key in _SSD_PREFETCH_KNOB_KEYS:
@@ -168,13 +172,8 @@ def _resolve_ssd_prefetch(config: "MooncakeStoreConfig", contribute_memory: bool
             if value is not None:
                 knobs[key] = value
 
-    enabled = contribute_memory and getattr(config, "enable_ssd_prefetch", False)
-    if enabled and not config.enable_ssd_offload:
-        logger.warning(
-            "enable_ssd_prefetch is true but SSD offload is disabled; prefetch has no effect without SSD offload."
-        )
-        enabled = False
-    elif enabled and not _mooncake_supports_exist_prefetch():
+    enabled = bool(getattr(config, "enable_ssd_prefetch", False))
+    if enabled and not _mooncake_supports_exist_prefetch():
         logger.warning(
             "enable_ssd_prefetch is true, but the installed Mooncake does not support ExistOptions on "
             "batch_is_exist / is_exist (kvcache-ai/Mooncake#4272; concept from RFC #2213). Upgrade Mooncake "
@@ -430,6 +429,10 @@ class MooncakeBackend(Backend):
         self.device_id = torch.npu.current_device()
 
         self.store: Any | None = None
+        # Only device regions registered directly with this store. GlobalTE
+        # releases and restores its own registrations in the worker hooks.
+        self._device_regions: dict[int, int] = {}
+        self._released_regions: set[int] = set()
         self.local_seg: str | None = None
         self._use_fabric_mem = os.getenv("ASCEND_ENABLE_USE_FABRIC_MEM", "0") == "1"
         # ASCEND_GLOBAL_RESOURCE_CONFIG: dual-protocol / RoCE Store path where the store
@@ -688,6 +691,8 @@ class MooncakeBackend(Backend):
                         size,
                         ret,
                     )
+                else:
+                    self._device_regions[ptr] = size
         elif not self._use_fabric_mem:
             local_hostname = get_ip()
             global_te.get_transfer_engine(local_hostname, device_name=None)
@@ -697,6 +702,26 @@ class MooncakeBackend(Backend):
     def transfers_disabled(self) -> bool:
         staging = self._host_staging
         return staging is not None and staging.transfers_disabled
+
+    def unregister_kv_caches(self) -> None:
+        for ptr in self._device_regions:
+            if ptr in self._released_regions:
+                continue
+            assert self.store is not None
+            ret = self.store.unregister_buffer(ptr)
+            if ret != 0:
+                raise RuntimeError(f"Mooncake unregister_buffer failed for {ptr:#x} with code {ret}")
+            self._released_regions.add(ptr)
+
+    def restore_kv_caches(self) -> None:
+        for ptr, size in self._device_regions.items():
+            if ptr not in self._released_regions:
+                continue
+            assert self.store is not None
+            ret = self.store.register_buffer(ptr, size)
+            if ret != 0:
+                raise RuntimeError(f"Mooncake register_buffer failed for {ptr:#x} with code {ret}")
+            self._released_regions.remove(ptr)
 
     def exists(self, keys: list[str]) -> list[int]:
         if self._host_staging is not None:

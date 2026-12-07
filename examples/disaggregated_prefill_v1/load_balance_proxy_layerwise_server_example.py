@@ -15,9 +15,10 @@
 # - Streams responses from backend servers to clients.
 #
 # Prerequisites:
-# - Python 3.8+
+# - Python 3.10+
 # - Install dependencies:
-#     pip install fastapi<0.124.0 httpx uvicorn vllm
+#     pip install fastapi httpx regex uvicorn
+# - Copy this script alone; no other repository Python files are required.
 #
 # Step 1: Start Your Backend Servers
 # ----------------------------------
@@ -35,15 +36,15 @@
 # ------------------------------
 # Run the proxy server, specifying the host/port for each prefiller and decoder:
 #
-#   python load_balance_proxy_server_example.py \
-#     --host 0.0.0.0 --port 9000 \
+#   python load_balance_proxy_layerwise_server_example.py \
+#     --host 127.0.0.1 --port 9000 --workers 4 \
 #     --prefiller-hosts 127.0.0.1 127.0.0.1 \
 #     --prefiller-ports 8100 8101 \
 #     --decoder-hosts 127.0.0.1 127.0.0.1 \
 #     --decoder-ports 8200 8201
 #
 # This will start the proxy on port 9000, load balancing between two prefiller
-# and two decoder servers.
+# and two decoder servers. D must also reach callback ports 9001 through 9004.
 #
 # Step 3: Send a Request to the Proxy
 # -----------------------------------
@@ -79,7 +80,7 @@
 #
 # Notes:
 # - You can scale the number of prefiller and decoder servers as needed.
-# - The proxy will round-robin requests to balance load.
+# - The proxy selects backends by their estimated load.
 # - For production, ensure your backend servers are robust and secure.
 #
 # For more details, see the code and comments in this file.
@@ -91,22 +92,36 @@ import functools
 import heapq
 import ipaddress
 import json
+import logging
+import multiprocessing
 import os
+import signal
 import sys
+import threading
+import time
 import uuid
 from collections.abc import AsyncGenerator
-from contextlib import aclosing, asynccontextmanager
-from typing import NamedTuple
+from contextlib import ExitStack, aclosing, asynccontextmanager
+from dataclasses import dataclass
+from enum import Enum
+from multiprocessing.managers import BaseManager
+from typing import TYPE_CHECKING, NamedTuple
 
 import httpx
 import regex as re
+import uvicorn
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import StreamingResponse
-from vllm.logger import init_logger
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 
-from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.protocol import (
-    BATCH_KV_TRANSFER_PARAMS,
-)
+logger = logging.getLogger(__name__)
+
+# Wire key consumed by the connector's per-prompt metadata selection.
+BATCH_KV_TRANSFER_PARAMS = "batch_kv_transfer_params"
+WORKER_START_TIMEOUT = 30
+WORKER_STOP_TIMEOUT = 10
+WORKER_POLL_INTERVAL = 0.1
+MAX_PORT = 65535
+PREFILL_KV_WEIGHT = 0.3
 
 SSE_FRAME_SEPARATOR = re.compile(rb"\r?\n\r?\n")
 
@@ -164,9 +179,14 @@ class SSEFrameParser:
         if not raw.strip():
             return None
         if not self._is_sse:
-            payload = json.loads(raw)
+            # A truncated or non-object plain JSON body is not a complete
+            # document; the caller decides what an EOF without one means.
+            try:
+                payload = json.loads(raw)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                return None
             if not isinstance(payload, dict):
-                raise ValueError("Decoder response must be a JSON object")
+                return None
             return SSEFrame(payload, False, raw)
         # Preserve the existing tolerance for a valid final event without a
         # blank line, but never expose a partial JSON event to the client.
@@ -205,7 +225,10 @@ async def iter_response_frames(source: AsyncGenerator[bytes, None]) -> AsyncGene
             yield final_frame
 
 
-logger = init_logger(__name__)
+class IncompleteNonStreamResponseError(RuntimeError):
+    """Raised when a non-streaming decode backend ends its response without a
+    complete JSON document (empty, sentinel-only or truncated body)."""
+
 
 # Add uvloop for faster event loop if available
 try:
@@ -214,6 +237,25 @@ try:
     asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
 except ImportError:
     pass
+
+
+class ServerRole(str, Enum):
+    PREFILL = "prefill"
+    DECODE = "decode"
+
+
+def server_key(host: str, port: int) -> str:
+    if host in ("localhost", "127.0.0.1"):
+        host = "0.0.0.0"
+    return f"{host}:{int(port)}"
+
+
+@dataclass
+class BackendLoad:
+    ordinal: int
+    active_tokens: float = 0.0
+    active_kv_cache: float = 0.0
+    heap_seq: int = 0
 
 
 class ServerState:
@@ -240,21 +282,119 @@ class ServerState:
         # Removed individual server lock - will use global locks instead
 
 
-class ProxyState:
+class LayerwiseScheduler:
+    """Share backend load, retaining ownership so a dead worker can release it."""
+
     def __init__(self, prefiller_instances, decoder_instances):
+        self._lock = threading.RLock()
+        self.prefillers = {server_key(h, p): BackendLoad(i) for i, (h, p) in enumerate(prefiller_instances)}
+        self.decoders = {server_key(h, p): BackendLoad(i) for i, (h, p) in enumerate(decoder_instances)}
+        self._servers = {ServerRole.PREFILL: self.prefillers, ServerRole.DECODE: self.decoders}
+        self._heaps: dict[ServerRole, list[tuple[float, int, int, str]]] = {role: [] for role in ServerRole}
+        for role, servers in self._servers.items():
+            for key in servers:
+                self._push_heap(role, key)
+        self.worker_loads = {}
+
+    def register_worker(self):
+        """Give each process incarnation an identity independent of its port slot."""
+        with self._lock:
+            worker_token = uuid.uuid4().hex
+            self.worker_loads[worker_token] = {}
+            return worker_token
+
+    def _heap_entry(self, role, key):
+        server = self._servers[role][key]
+        priority = server.active_tokens
+        if role is ServerRole.PREFILL:
+            priority += server.active_kv_cache * PREFILL_KV_WEIGHT
+        return priority, server.ordinal, server.heap_seq, key
+
+    def _push_heap(self, role, key):
+        servers = self._servers[role]
+        servers[key].heap_seq += 1
+        heapq.heappush(self._heaps[role], self._heap_entry(role, key))
+        # Discard stale entries periodically so completed requests do not grow the heap.
+        if len(self._heaps[role]) > 2 * len(servers):
+            self._heaps[role] = [self._heap_entry(role, key) for key in servers]
+            heapq.heapify(self._heaps[role])
+
+    def _release_load(self, role, key, load, *, active_tokens=False, kv_cache=False):
+        server = self._servers[role][key]
+        if active_tokens:
+            server.active_tokens = max(0.0, server.active_tokens - load)
+        if kv_cache:
+            server.active_kv_cache = max(0.0, server.active_kv_cache - load)
+        self._push_heap(role, key)
+
+    def reserve(self, worker_token, role, load):
+        role = ServerRole(role)
+        with self._lock:
+            worker_loads = self.worker_loads.get(worker_token)
+            if worker_loads is None:
+                raise RuntimeError("Worker incarnation is no longer active")
+            heap = self._heaps[role]
+            while heap:
+                _, _, seq, key = heapq.heappop(heap)
+                server = self._servers[role][key]
+                if seq == server.heap_seq:
+                    break
+            else:
+                raise RuntimeError(f"No available {role.value} servers")
+            server.active_tokens += load
+            if role is ServerRole.PREFILL:
+                server.active_kv_cache += load
+            self._push_heap(role, key)
+            loads = worker_loads.setdefault((role, key), [0.0, 0.0])
+            loads[0] += load
+            if role is ServerRole.PREFILL:
+                loads[1] += load
+            return key
+
+    def release(self, worker_token, role, key, load, kv_cache=False):
+        role = ServerRole(role)
+        with self._lock:
+            worker_loads = self.worker_loads.get(worker_token)
+            if worker_loads is None:
+                return  # Cleanup already released this incarnation's reservations.
+            loads = worker_loads[role, key]
+            loads[int(kv_cache)] -= load
+            self._release_load(role, key, load, active_tokens=not kv_cache, kv_cache=kv_cache)
+
+    def release_worker(self, worker_token):
+        with self._lock:
+            # Removing the identity under the same lock fences already-received
+            # Manager RPCs that execute after cleanup, even after process.join().
+            for (role, key), (tokens, kv_cache) in self.worker_loads.pop(worker_token, {}).items():
+                self._release_load(role, key, tokens, active_tokens=True)
+                self._release_load(role, key, kv_cache, kv_cache=True)
+
+
+class LayerwiseManager(BaseManager):
+    """Own the scheduler without moving HTTP clients or asyncio state across processes."""
+
+    if TYPE_CHECKING:
+        # BaseManager.register creates this factory at runtime.
+        def Scheduler(self, prefiller_instances, decoder_instances) -> LayerwiseScheduler: ...
+
+
+LayerwiseManager.register("Scheduler", LayerwiseScheduler)
+
+
+class ProxyState:
+    def __init__(self, prefiller_instances, decoder_instances, scheduler=None, worker_token=None):
         self.prefillers: list[ServerState] = [ServerState(h, p) for h, p in prefiller_instances]
         self.decoders: list[ServerState] = [ServerState(h, p) for h, p in decoder_instances]
+        self.scheduler = (
+            scheduler if scheduler is not None else LayerwiseScheduler(prefiller_instances, decoder_instances)
+        )
+        self.worker_token = worker_token if worker_token is not None else self.scheduler.register_worker()
+        self.prefiller_indices = {server_key(h, p): i for i, (h, p) in enumerate(prefiller_instances)}
+        self.decoder_indices = {server_key(h, p): i for i, (h, p) in enumerate(decoder_instances)}
         self.req_to_prefiller = {}
         self.req_id_lock = asyncio.Lock()
         # Removed selection locks - no longer needed for synchronous methods
 
-        # Initialize priority queues for efficient server selection
-        # Each entry is (priority_score, server_index, server_reference)
-        # Lower priority score = higher priority (less loaded)
-        self.prefiller_heap = [(0, i, server) for i, server in enumerate(self.prefillers)]
-        self.decoder_heap = [(0, i, server) for i, server in enumerate(self.decoders)]
-        heapq.heapify(self.prefiller_heap)
-        heapq.heapify(self.decoder_heap)
         self.req_id_future = {}
         self.req_data_dict = {}
         self.metaserver_expected_ids = {}
@@ -262,23 +402,6 @@ class ProxyState:
         self.metaserver_ready_events = {}
         self.metaserver_dispatch_tasks = {}
         self.metaserver_lock = asyncio.Lock()
-
-    def _update_prefiller_priority(self, server_idx: int):
-        """Update the priority of a prefiller server in the heap."""
-        server = self.prefillers[server_idx]
-        # Priority based on active_tokens and active_kv_cache
-        priority = server.active_tokens + server.active_kv_cache * 0.3
-        # Remove old entry and add new one
-        self.prefiller_heap = [(p, i, s) for p, i, s in self.prefiller_heap if i != server_idx]
-        heapq.heappush(self.prefiller_heap, (priority, server_idx, server))  # type: ignore
-
-    def _update_decoder_priority(self, server_idx: int):
-        """Update the priority of a decoder server in the heap."""
-        server = self.decoders[server_idx]
-        priority = server.active_tokens
-        # Remove old entry and add new one
-        self.decoder_heap = [(p, i, s) for p, i, s in self.decoder_heap if i != server_idx]
-        heapq.heappush(self.decoder_heap, (priority, server_idx, server))  # type: ignore
 
     def abort_prefiller_request(self, server_idx: int, request_id):  # Changed to synchronous
         """
@@ -303,7 +426,14 @@ class ProxyState:
             return str(uuid.uuid4())
 
     def register_request_batch(self, parent_request_id, request_ids, req_data, request_length, api):
-        request_record = (copy.deepcopy(req_data), request_length, api, parent_request_id)
+        prompt = req_data.get("prompt")
+        if isinstance(prompt, list) and all(isinstance(token, int) for token in prompt):
+            # Integers are immutable. Seed deepcopy's memo so nested request
+            # options keep their isolation without walking the token list.
+            snapshot = copy.deepcopy(req_data, {id(prompt): prompt.copy()})
+        else:
+            snapshot = copy.deepcopy(req_data)
+        request_record = (snapshot, request_length, api, parent_request_id)
         for request_id in request_ids:
             self.req_data_dict[request_id] = request_record
         self.metaserver_expected_ids[parent_request_id] = tuple(request_ids)
@@ -320,55 +450,27 @@ class ProxyState:
             self.metaserver_dispatch_tasks.pop(parent_request_id, None)
             self.req_to_prefiller.pop(parent_request_id, None)
 
-    def select_prefiller(self, token_count):  # Changed to synchronous
-        # No lock needed - entire function is atomic
-        if not self.prefiller_heap:
-            raise RuntimeError("No prefiller servers available")
+    def select_prefiller(self, token_count):
+        key = self.scheduler.reserve(self.worker_token, ServerRole.PREFILL, token_count)
+        return self.prefiller_indices[key]
 
-        priority, chosen, server = heapq.heappop(self.prefiller_heap)
+    def release_prefiller(self, idx, token_count):
+        server = self.prefillers[idx]
+        self.scheduler.release(self.worker_token, ServerRole.PREFILL, server_key(server.host, server.port), token_count)
 
-        # Update the chosen server atomically
-        self.prefillers[chosen].active_tokens += token_count
-        self.prefillers[chosen].active_kv_cache += token_count
+    def release_prefiller_kv(self, idx, token_count):
+        server = self.prefillers[idx]
+        self.scheduler.release(
+            self.worker_token, ServerRole.PREFILL, server_key(server.host, server.port), token_count, kv_cache=True
+        )
 
-        # Update priority and re-add to heap
-        self._update_prefiller_priority(chosen)
+    def select_decoder(self, token_count):
+        key = self.scheduler.reserve(self.worker_token, ServerRole.DECODE, token_count)
+        return self.decoder_indices[key]
 
-        return chosen
-
-    def release_prefiller(self, idx, token_count):  # Changed to synchronous
-        # No lock needed - atomic operation
-        self.prefillers[idx].active_tokens -= token_count
-        # Update priority queue after releasing
-        self._update_prefiller_priority(idx)
-
-    def release_prefiller_kv(self, idx, token_count):  # Changed to synchronous
-        # No lock needed - atomic operation
-        if self.prefillers[idx].active_kv_cache > 0:
-            self.prefillers[idx].active_kv_cache -= token_count
-        # Update priority queue after releasing
-        self._update_prefiller_priority(idx)
-
-    def select_decoder(self, token_count):  # Changed to synchronous
-        # No lock needed - entire function is atomic
-        if not self.decoder_heap:
-            raise RuntimeError("No decoder servers available")
-
-        priority, chosen, server = heapq.heappop(self.decoder_heap)
-
-        # Update the chosen server atomically
-        self.decoders[chosen].active_tokens += token_count
-
-        # Update priority and re-add to heap
-        self._update_decoder_priority(chosen)
-
-        return chosen
-
-    def release_decoder(self, idx, token_count):  # Changed to synchronous
-        # No lock needed - atomic operation
-        self.decoders[idx].active_tokens -= token_count
-        # Update priority queue after releasing
-        self._update_decoder_priority(idx)
+    def release_decoder(self, idx, token_count):
+        server = self.decoders[idx]
+        self.scheduler.release(self.worker_token, ServerRole.DECODE, server_key(server.host, server.port), token_count)
 
     # Omni_infer's calculate_input_scores function
     def calculate_prefill_scores(self, request_length: int) -> float:
@@ -417,8 +519,14 @@ def _validate_hosts(hosts: list, arg_name: str) -> None:
 
 def parse_args():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--port", type=int, default=9000)
     parser.add_argument("--host", type=str, default="localhost")
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=4,
+        help="Number of proxy worker processes (default: 4).",
+    )
     parser.add_argument("--prefiller-hosts", type=str, nargs="+", default=["localhost"])
     parser.add_argument("--prefiller-ports", type=int, nargs="+", default=[8001])
     parser.add_argument("--decoder-hosts", type=str, nargs="+", default=["localhost"])
@@ -428,12 +536,12 @@ def parse_args():
         "--retry-delay", type=float, default=0.001, help="Base delay (seconds) for exponential backoff retries"
     )
     args = parser.parse_args()
-    logger.info(
-        "Decoder hosts will access Proxy host:port/metaserver, ensure that %s can access %s:%s/metaserver",
-        set(args.decoder_hosts),
-        args.host,
-        args.port,
-    )
+    if args.workers < 1:
+        parser.error("--workers must be positive")
+    if not 0 < args.port <= MAX_PORT:
+        parser.error("--port must be between 1 and 65535")
+    if args.workers > 1 and args.port + args.workers > MAX_PORT:
+        parser.error("Multi-worker mode requires --port + --workers <= 65535")
     # Wildcard address is not allowed for layerwise connector
     if args.host in ["0.0.0.0", "::", "0:0:0:0:0:0:0:0"]:
         raise ValueError(
@@ -457,13 +565,23 @@ def parse_args():
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global proxy_state
-    proxy_state = ProxyState(global_args.prefiller_instances, global_args.decoder_instances)
+    proxy_state = ProxyState(
+        global_args.prefiller_instances,
+        global_args.decoder_instances,
+        getattr(app.state, "scheduler", None),
+        getattr(app.state, "worker_token", None),
+    )
     print(f"Initialized {len(proxy_state.prefillers)} prefill clients and {len(proxy_state.decoders)} decode clients.")
-    yield
-    for p in proxy_state.prefillers:
-        await p.client.aclose()
-    for d in proxy_state.decoders:
-        await d.client.aclose()
+    try:
+        yield
+    finally:
+        tasks = list(proxy_state.metaserver_dispatch_tasks.values())
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        for server in proxy_state.prefillers + proxy_state.decoders:
+            await server.client.aclose()
+        proxy_state.scheduler.release_worker(proxy_state.worker_token)
 
 
 async def listen_for_disconnect(request: Request) -> None:
@@ -600,7 +718,7 @@ async def _handle_completions(api: str, request: Request):
         req_data["kv_transfer_params"] = {
             "do_remote_decode": False,
             "do_remote_prefill": True,
-            "metaserver": f"http://{global_args.host}:{global_args.port}/v1/metaserver",
+            "metaserver": metaserver_url(global_args),
         }
         # Select decoder
         decoder_score = proxy_state.calculate_decode_scores(request_length)
@@ -636,9 +754,19 @@ async def _handle_completions(api: str, request: Request):
             retry_count = 0
             retry = True
             completion_tokens = 0
+            # Non-streaming replies are assembled into one document instead of
+            # one JSON object per frame, so the accumulated document and whether
+            # a frame with choices ever arrived are tracked per decoder attempt.
+            received_document = False
+            final_document = None
             try:
                 while retry:
                     retry = False
+                    # Each decoder attempt emits a self-contained stream, so the
+                    # partially merged non-streaming document must be reset at
+                    # every attempt boundary.
+                    received_document = False
+                    final_document = None
                     gen = stream_service_response_with_retry(
                         decoder.client,
                         api,
@@ -657,8 +785,21 @@ async def _handle_completions(api: str, request: Request):
                             chunk = frame.raw
                             choices = chunk_json.get("choices", [])
                             if not choices:
+                                if not stream_flag:
+                                    # Non-streaming: merge usage and other
+                                    # non-choice fields into the final document
+                                    # instead of emitting a second JSON body.
+                                    if final_document is None:
+                                        final_document = dict(chunk_json)
+                                    else:
+                                        for k, v in chunk_json.items():
+                                            if k != "choices":
+                                                final_document[k] = v
+                                    continue
                                 yield chunk
                                 continue
+                            if not stream_flag:
+                                received_document = True
 
                             choice = choices[0]
                             delta = choice.get("delta") or {}
@@ -703,13 +844,43 @@ async def _handle_completions(api: str, request: Request):
                                     req_data["max_tokens"],
                                 )
                                 break
-                            if retry_count > 0 and not stream_flag:
-                                if chat_flag:
-                                    choice["message"]["content"] = generated_token
+                            if not stream_flag:
+                                # Non-streaming: merge into final_document instead
+                                # of yielding a separate JSON object per frame.
+                                if retry_count > 0:
+                                    if chat_flag:
+                                        choice["message"]["content"] = generated_token
+                                    else:
+                                        choice["text"] = generated_token
+                                if final_document is None:
+                                    final_document = dict(chunk_json)
                                 else:
-                                    choice["text"] = generated_token
-                                chunk = json.dumps(chunk_json).encode("utf-8")
+                                    final_document["choices"] = choices
+                                    if "usage" in chunk_json:
+                                        final_document["usage"] = chunk_json["usage"]
+                                continue
                             yield chunk
+                    if not stream_flag and not retry:
+                        # A frame that only becomes complete at EOF (no trailing
+                        # blank line) is flushed by iter_response_frames, so its
+                        # content and retry signal are merged by the loop above.
+                        # The merged reply is complete only when a frame with
+                        # choices was received: a choices-less body (metadata or
+                        # usage only) still means the decode backend never
+                        # produced a document, so it goes down the 502 path below.
+                        if received_document and final_document is not None:
+                            yield json.dumps(final_document).encode("utf-8")
+                        else:
+                            # EOF arrived before any complete document: the decode
+                            # backend returned an empty, sentinel-only or truncated
+                            # body. Surface an upstream error instead of an empty 200.
+                            raise IncompleteNonStreamResponseError(
+                                f"decode backend returned no complete non-streaming response for request {request_id}"
+                            )
+            except IncompleteNonStreamResponseError:
+                # Propagate so the caller can answer with a 502 instead of an
+                # empty 200 body.
+                raise
             except Exception as e:
                 logger.error(
                     "Error during streaming from decoder %s: %s the aborted request %s "
@@ -723,6 +894,11 @@ async def _handle_completions(api: str, request: Request):
                     completion_tokens,
                     retry_count > 0,
                 )
+                if not stream_flag:
+                    # A non-streaming reply is one assembled document: swallowing
+                    # the error here would answer with a truncated JSON body, or
+                    # an empty 200 when the response never started, so surface it.
+                    raise
             finally:
                 # After streaming done, release tokens
                 logger.debug(
@@ -736,8 +912,12 @@ async def _handle_completions(api: str, request: Request):
 
         if stream_flag:
             return StreamingResponse(generate_stream(), media_type="text/event-stream")
-        else:
-            return StreamingResponse(generate_stream(), media_type="application/json")
+        # Non-streaming: assemble the single JSON document and return it with a
+        # Content-Length instead of a chunked streaming response.
+        full_response = b""
+        async for chunk in generate_stream():
+            full_response += chunk
+        return Response(content=full_response, media_type="application/json")
     except Exception as e:
         import traceback
 
@@ -745,6 +925,17 @@ async def _handle_completions(api: str, request: Request):
         print(f"Error occurred in disagg prefill proxy server - {api} endpoint")
         print(e)
         print("".join(traceback.format_exception(*exc_info)))
+        if isinstance(e, IncompleteNonStreamResponseError):
+            return JSONResponse(
+                status_code=502,
+                content={
+                    "error": {
+                        "message": str(e),
+                        "type": "upstream_error",
+                        "code": "decode_backend_incomplete",
+                    }
+                },
+            )
         raise
 
 
@@ -783,8 +974,6 @@ async def reset_prefix_cache(request: Request):
             logger.error("reset_prefix_cache failed for %s: %s", base_url, e)
             failures.append(base_url)
     if failures:
-        from fastapi.responses import JSONResponse
-
         return JSONResponse(status_code=500, content={"failed": failures})
     from fastapi.responses import Response as FastAPIResponse
 
@@ -807,7 +996,7 @@ async def dispatch_prefill_batch(
         # Remember which prefiller serves this attempt, so the recompute log can
         # name it when the decoder reports stop_reason="recomputed".
         proxy_state.req_to_prefiller[parent_request_id] = f"{prefiller.host}:{prefiller.port}"
-        req_data = copy.deepcopy(req_data)
+        req_data = req_data.copy()
         if len(expected_request_ids) == 1:
             req_data["kv_transfer_params"] = params_by_request_id[expected_request_ids[0]]
         else:
@@ -881,9 +1070,113 @@ async def metaserver(request: Request):
     return {"status": "ok"}
 
 
-if __name__ == "__main__":
-    global global_args
-    global_args = parse_args()
-    import uvicorn
+def metaserver_url(args):
+    host = f"[{args.host}]" if ":" in args.host else args.host
+    return f"http://{host}:{getattr(args, 'metaserver_port', args.port)}/v1/metaserver"
 
-    uvicorn.run(app, host=global_args.host, port=global_args.port)
+
+class WorkerServer(uvicorn.Server):
+    def __init__(self, config, ready):
+        super().__init__(config)
+        self.ready = ready
+
+    async def startup(self, sockets=None):
+        await super().startup(sockets=sockets)
+        if self.started:
+            self.ready.set()
+
+
+def run_worker(args, scheduler, worker_id, worker_token, ready, public_socket, callback_socket):
+    """Serve requests and owner-specific callbacks on the same event loop."""
+    global global_args
+    global_args = args
+    args.metaserver_port = args.port + 1 + worker_id
+    app.state.scheduler = scheduler
+    app.state.worker_token = worker_token
+    logging.basicConfig(level=logging.INFO)
+    logger.info("Worker %s metaserver: %s", worker_id, metaserver_url(args))
+    server = WorkerServer(
+        # Uvicorn needs the worker count for Windows socket sharing and event-loop setup.
+        uvicorn.Config(
+            app, host=args.host, port=args.port, workers=args.workers, timeout_graceful_shutdown=WORKER_STOP_TIMEOUT
+        ),
+        ready,
+    )
+    server.run(sockets=[public_socket, callback_socket])
+
+
+def start_worker(ctx, args, scheduler, worker_id, stopping, shared_public, callback_socket):
+    ready = ctx.Event()
+    worker_token = scheduler.register_worker()
+    process = ctx.Process(
+        target=run_worker, args=(args, scheduler, worker_id, worker_token, ready, shared_public, callback_socket)
+    )
+    process.start()
+    deadline = time.monotonic() + WORKER_START_TIMEOUT
+    while not ready.wait(WORKER_POLL_INTERVAL):
+        if process.exitcode is not None or stopping.is_set() or time.monotonic() >= deadline:
+            stop_workers([process])
+            scheduler.release_worker(worker_token)
+            raise RuntimeError(f"Layerwise proxy worker {worker_id} failed to start")
+    return process, worker_token
+
+
+def stop_workers(processes):
+    for process in processes:
+        if process.is_alive():
+            process.terminate()
+    deadline = time.monotonic() + WORKER_STOP_TIMEOUT
+    for process in processes:
+        process.join(timeout=max(0, deadline - time.monotonic()))
+        if process.is_alive():
+            process.kill()
+            process.join()
+        process.close()
+
+
+def run_workers(args):
+    ctx = multiprocessing.get_context("spawn")
+    stopping = threading.Event()
+    previous_handlers = {sig: signal.signal(sig, lambda *_: stopping.set()) for sig in (signal.SIGINT, signal.SIGTERM)}
+    processes = []
+    try:
+        with ExitStack() as stack:
+            shared_public = stack.enter_context(uvicorn.Config(app, host=args.host, port=args.port).bind_socket())
+            # Reserve all ports before spawning workers; keep callback sockets for replacements.
+            callback_sockets = [
+                stack.enter_context(uvicorn.Config(app, host=args.host, port=args.port + 1 + worker).bind_socket())
+                for worker in range(args.workers)
+            ]
+            manager = stack.enter_context(LayerwiseManager(ctx=ctx))
+            scheduler = manager.Scheduler(args.prefiller_instances, args.decoder_instances)
+            try:
+                for worker_id in range(args.workers):
+                    processes.append(
+                        start_worker(
+                            ctx, args, scheduler, worker_id, stopping, shared_public, callback_sockets[worker_id]
+                        )
+                    )
+                while not stopping.wait(WORKER_POLL_INTERVAL):
+                    for worker_id, (process, worker_token) in enumerate(processes):
+                        if process.exitcode is not None:
+                            process.join()
+                            scheduler.release_worker(worker_token)
+                            replacement = start_worker(
+                                ctx, args, scheduler, worker_id, stopping, shared_public, callback_sockets[worker_id]
+                            )
+                            process.close()
+                            processes[worker_id] = replacement
+            finally:
+                stop_workers([process for process, _ in processes])
+    finally:
+        for sig, handler in previous_handlers.items():
+            signal.signal(sig, handler)
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO)
+    global_args = parse_args()
+    if global_args.workers > 1:
+        run_workers(global_args)
+    else:
+        uvicorn.run(app, host=global_args.host, port=global_args.port)

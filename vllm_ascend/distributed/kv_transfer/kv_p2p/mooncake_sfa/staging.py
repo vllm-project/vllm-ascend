@@ -15,7 +15,6 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.transfer_targets im
     DSAPDMooncakeTransferTarget,
     MooncakeKVRegistry,
 )
-from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 
 _STAGING_WINDOW_CHUNKS = 16
 _STAGING_BANK_COUNT = 4
@@ -98,7 +97,7 @@ class MooncakeSFAStagingReader:
         bank_count = min(self._staging_bank_count, self._get_dsa_pd_mooncake_staging_window())
         self._landing_streams = [torch.npu.Stream() for _ in range(bank_count)]
         self._landing_stream = self._landing_streams[0]
-        # Host-only KV still needs a registered HBM region before ADXL connects.
+        # The worker includes this allocation in the first physical registration.
         self._ensure_dsa_pd_mooncake_staging_tensor()
 
     @staticmethod
@@ -136,11 +135,14 @@ class MooncakeSFAStagingReader:
         chunk_bytes = self._get_dsa_pd_mooncake_staging_chunk_bytes()
         staging_window = self._get_dsa_pd_mooncake_staging_window()
         required_bytes = chunk_bytes * staging_window
-        if self._dsa_pd_mooncake_staging_tensor is not None and self._dsa_pd_mooncake_staging_bytes >= required_bytes:
+        if self._dsa_pd_mooncake_staging_tensor is not None:
+            if self._dsa_pd_mooncake_staging_bytes < required_bytes:
+                raise RuntimeError(
+                    "Mooncake SFA staging capacity is fixed after initialization; "
+                    "restart the worker for a larger KV layout."
+                )
             return self._dsa_pd_mooncake_staging_tensor
 
-        # Preserve the old allocation if a previous request could not drain it.
-        self._drain_dsa_pd_mooncake_staging_banks(getattr(self, "_dsa_pd_mooncake_staging_banks", ()))
         alignment = 2 * 1024 * 1024
         device = self._get_dsa_pd_mooncake_staging_device()
         storage = torch.empty((required_bytes + alignment,), dtype=torch.int8, device=device)
@@ -149,7 +151,6 @@ class MooncakeSFAStagingReader:
         if staging.data_ptr() % alignment != 0:
             raise RuntimeError("DSA PD Mooncake NPU staging tensor is not 2MB aligned.")
 
-        global_te.register_buffer([int(staging.data_ptr())], [required_bytes])
         self._dsa_pd_mooncake_staging_storage = storage
         self._dsa_pd_mooncake_staging_tensor = staging
         self._dsa_pd_mooncake_staging_bytes = required_bytes
@@ -161,6 +162,11 @@ class MooncakeSFAStagingReader:
             staging.device,
         )
         return staging
+
+    def get_register_region(self) -> tuple[int, int]:
+        """Return the fixed allocation included in the worker's first registration."""
+        staging = self._ensure_dsa_pd_mooncake_staging_tensor()
+        return int(staging.data_ptr()), self._dsa_pd_mooncake_staging_bytes
 
     def _get_dsa_pd_mooncake_staging_banks(
         self, bank_count: int, bank_window: int, pipeline_active: bool

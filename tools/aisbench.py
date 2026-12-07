@@ -381,7 +381,7 @@ class AisbenchRunner:
         if not results:
             raise RuntimeError(f"AISBench exited without a {self.task_type} result; log: {self.stdout_file}")
         self.result_line = results[-1]
-        print(self.result_line)
+        print(output, end="" if output.endswith("\n") else "\n", flush=True)
 
     def _check_runtime_stdout(self):
         output = self.stdout_file.read_text(encoding="utf-8", errors="replace")
