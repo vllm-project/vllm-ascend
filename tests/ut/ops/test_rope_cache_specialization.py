@@ -12,7 +12,12 @@ import torch
 def wrapper(request):
     # Execute the real host wrapper with a recorded launch, without Triton/NPU.
     name = request.param
-    path = Path(__file__).resolve().parents[3] / f"vllm_ascend/ops/triton/linearnorm/{name}.py"
+    root = Path(__file__).resolve().parents[3] / "vllm_ascend/ops/triton"
+    path = (
+        root / "qwen4_exp/qsa_rmsnorm_mrope.py"
+        if name == "qsa_rmsnorm_mrope"
+        else root / f"linearnorm/{name}.py"
+    )
     tree = ast.parse(path.read_text(encoding="utf-8"))
     functions: list[ast.stmt] = [
         node
@@ -122,7 +127,12 @@ def test_direct_cache_keeps_actual_table_and_position_strides(wrapper, rows, axe
 
 @pytest.mark.parametrize("name", ["qsa_rmsnorm_mrope", "split_qkv_rmsnorm_mrope"])
 def test_dynamic_cache_metadata_uses_runtime_parameters_without_specialization(name):
-    path = Path(__file__).resolve().parents[3] / f"vllm_ascend/ops/triton/linearnorm/{name}.py"
+    root = Path(__file__).resolve().parents[3] / "vllm_ascend/ops/triton"
+    path = (
+        root / "qwen4_exp/qsa_rmsnorm_mrope.py"
+        if name == "qsa_rmsnorm_mrope"
+        else root / f"linearnorm/{name}.py"
+    )
     tree = ast.parse(path.read_text(encoding="utf-8"))
     kernel_name = "_qsa_rmsnorm_mrope_kernel" if name == "qsa_rmsnorm_mrope" else "split_qkv_rmsnorm_mrope_kernel"
     kernel = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == kernel_name)
