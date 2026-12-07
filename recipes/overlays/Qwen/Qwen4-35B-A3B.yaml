@@ -17,18 +17,19 @@ hardware_notes:
       Pin quay.io/ascend/vllm-ascend:qwen4-35b-a3b (A2) - the NVIDIA pip wheel cannot run on Ascend NPU.
       W4A8 (ModelSlim) served on Ascend NPU with TP2, checkpoint via ModelScope.
       Set HCCL_BUFFSIZE=1024 before launch.
-  ascend_910c:
+notes:
+  - when: {hardware: [ascend_910c], variants: [ascend_w4a8]}
     title: A3 W4A8 setup
     body: |-
-      Start the [tutorial container](https://github.com/vllm-project/vllm-ascend/blob/a11c6e82cd8d9f203d703f2a0daba670a4b3425f/docs/source/tutorials/models/Qwen4-35B-A3B.md#L72) with 128g of shared memory. Keep the tutorial's host mounts and run the QSA/GBSA import check in section 4.3 before serving.
-      Select [W4A8](https://modelscope.cn/models/Eco-Tech/Qwen4-35B-A3B-w4a8) for the tutorial presets. Set `LOCAL_SERVICE_IP` to the host IP and `SERVICE_NIC` to its interface, then unset http_proxy, https_proxy, ALL_PROXY and their case variants.
-      Devices 0 and 1 are two dies on one A3 card. The API listens on loopback and accepts text or one 448×448 image, with video disabled.
-  ascend_950dt:
+      Prepare the [tutorial container](https://github.com/vllm-project/vllm-ascend/blob/a11c6e82cd8d9f203d703f2a0daba670a4b3425f/docs/source/tutorials/models/Qwen4-35B-A3B.md#L72-L87) with 128g shared memory and run the [QSA/GBSA import check](https://github.com/vllm-project/vllm-ascend/blob/a11c6e82cd8d9f203d703f2a0daba670a4b3425f/docs/source/tutorials/models/Qwen4-35B-A3B.md#L127-L133).
+      Set `LOCAL_SERVICE_IP` to the host IP and `SERVICE_NIC` to the host interface in the serving shell. Unset `http_proxy`, `https_proxy`, `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `all_proxy`.
+      The single-service example uses two dies on one A3 card. It accepts text or one 448×448 image, with video disabled.
+  - when: {hardware: [ascend_950dt], variants: [ascend_a5_w4a8_mxfp]}
     title: 950DT W4A8-MXFP setup
     body: |-
-      Start the [tutorial container](https://github.com/vllm-project/vllm-ascend/blob/a11c6e82cd8d9f203d703f2a0daba670a4b3425f/docs/source/tutorials/models/Qwen4-35B-A3B.md#L90) with 500g of shared memory. Keep the tutorial's host mounts and run the QSA/GBSA import check in section 4.3 before serving.
-      Select [W4A8-MXFP](https://modelscope.cn/models/Eco-Tech/Qwen4-35B-A3B-w4a8-mxfp) for the tutorial presets. Set `LOCAL_SERVICE_IP` to the host IP.
-      The single-service example uses device 2. For P/D, replace `<HIXL_LOCAL_COMM_RES_PATH>` with the directory containing the endpoint files for devices 2 and 3.
+      Prepare the [tutorial container](https://github.com/vllm-project/vllm-ascend/blob/a11c6e82cd8d9f203d703f2a0daba670a4b3425f/docs/source/tutorials/models/Qwen4-35B-A3B.md#L90-L110) with 500g shared memory and run the [QSA/GBSA import check](https://github.com/vllm-project/vllm-ascend/blob/a11c6e82cd8d9f203d703f2a0daba670a4b3425f/docs/source/tutorials/models/Qwen4-35B-A3B.md#L127-L133).
+      Set `LOCAL_SERVICE_IP` to the host IP in the serving shell.
+      The single-service example uses device 2.
 features:
   spec_decoding:
     hardware_overrides:
@@ -107,11 +108,34 @@ presets:
       label: Qwen4-35B-A3B deployment tutorial
       href: https://github.com/vllm-project/vllm-ascend/blob/a11c6e82cd8d9f203d703f2a0daba670a4b3425f/docs/source/tutorials/models/Qwen4-35B-A3B.md#L474
       revision: a11c6e82cd8d9f203d703f2a0daba670a4b3425f
-    runbook: >-
-      Reference deployment only. Install Mooncake as described in section 5.2.
-      In each shell, run `export LD_LIBRARY_PATH="$(python -c 'import mooncake; print(next(iter(mooncake.__path__)))'):${LD_LIBRARY_PATH:-}"`.
-      Run Prefill and Decode in separate terminals in the same container.
-      Check /v1/models on ports 18511 and 18513 before starting the tutorial proxy on port 18510.
+    runbook: |-
+      Reference deployment only.
+
+      1. Start one tutorial container with the host `/etc/hccn.conf` mounted read-only. Prepare [Mooncake](https://github.com/vllm-project/vllm-ascend/blob/a11c6e82cd8d9f203d703f2a0daba670a4b3425f/docs/source/tutorials/models/Qwen4-35B-A3B.md#L319-L321) in that container.
+      2. Run `docker exec -it "$NAME" bash` in two terminals to open a shell for each role in the same container. Initialize CANN and ATB in each new serving shell before running the import check and starting vLLM. Set `LOCAL_SERVICE_IP` and `SERVICE_NIC`, clear the proxy variables as described in the A3 setup note, and set the Mooncake library path in each shell:
+
+         ```bash
+         export LD_LIBRARY_PATH="$(python -c 'import mooncake; print(next(iter(mooncake.__path__)))'):${LD_LIBRARY_PATH:-}"
+         ```
+
+         Use the Prefill and Decode points' shell `vllm serve` commands. The generic Docker block is a standalone service template.
+      3. Check that both backends list `Qwen4-35B-A3B`:
+
+         ```bash
+         curl --fail "http://127.0.0.1:18511/v1/models"
+         curl --fail "http://127.0.0.1:18513/v1/models"
+         ```
+
+      4. In a third shell, start the [tutorial proxy](https://github.com/vllm-project/vllm-ascend/blob/a11c6e82cd8d9f203d703f2a0daba670a4b3425f/docs/source/tutorials/models/Qwen4-35B-A3B.md#L604-L618) from the vLLM-Ascend repository root on port `18510`, then send this request from another shell once the proxy is ready.
+
+         ```bash
+         curl --fail "http://127.0.0.1:18510/v1/chat/completions" \
+           -H 'Content-Type: application/json' \
+           -d '{"model":"Qwen4-35B-A3B","messages":[{"role":"user","content":"Hello"}],"max_tokens":32}'
+         ```
+
+      5. Check that the response contains a non-empty `choices` array and that the first choice contains the generated reply.
+      6. During hardware validation, record logs or metrics for the same request on both backends to confirm that Prefill sent the KV cache and Decode received it.
     args:
       - '--max-num-seqs'
       - '64'
@@ -180,11 +204,34 @@ presets:
       label: Qwen4-35B-A3B deployment tutorial
       href: https://github.com/vllm-project/vllm-ascend/blob/a11c6e82cd8d9f203d703f2a0daba670a4b3425f/docs/source/tutorials/models/Qwen4-35B-A3B.md#L637
       revision: a11c6e82cd8d9f203d703f2a0daba670a4b3425f
-    runbook: >-
-      Reference deployment only. Install Mooncake as described in section 5.2.
-      In each shell, run `export LD_LIBRARY_PATH="$(python -c 'import mooncake; print(next(iter(mooncake.__path__)))'):${LD_LIBRARY_PATH:-}"`.
-      Run Prefill and Decode in separate terminals in the same container.
-      Check /v1/models on ports 8111 and 8112 before starting the tutorial proxy on port 8110.
+    runbook: |-
+      Reference deployment only.
+
+      1. Start one tutorial container with `/etc/hixlep` mounted as in the tutorial. Bind-mount the HIXL resource directory as well if you use a different host path. Replace `<HIXL_LOCAL_COMM_RES_PATH>` in both commands with the path inside the container where `ub_endpoint_npu_2.json` and `ub_endpoint_npu_3.json` are readable. Prepare [Mooncake](https://github.com/vllm-project/vllm-ascend/blob/a11c6e82cd8d9f203d703f2a0daba670a4b3425f/docs/source/tutorials/models/Qwen4-35B-A3B.md#L319-L321) in that container.
+      2. Run `docker exec -it "$NAME" bash` in two terminals to open a shell for each role in the same container. Initialize CANN and ATB in each new serving shell before running the import check and starting vLLM. Set `LOCAL_SERVICE_IP` and the Mooncake library path in each shell:
+
+         ```bash
+         export LD_LIBRARY_PATH="$(python -c 'import mooncake; print(next(iter(mooncake.__path__)))'):${LD_LIBRARY_PATH:-}"
+         ```
+
+         Use the Prefill and Decode points' shell `vllm serve` commands. The generic Docker block is a standalone service template.
+      3. Check that both backends list `Qwen4-35B-A3B-W4A8-PLE-MXFP8`:
+
+         ```bash
+         curl --fail "http://${LOCAL_SERVICE_IP}:8111/v1/models"
+         curl --fail "http://${LOCAL_SERVICE_IP}:8112/v1/models"
+         ```
+
+      4. In a third shell, start the [tutorial proxy](https://github.com/vllm-project/vllm-ascend/blob/a11c6e82cd8d9f203d703f2a0daba670a4b3425f/docs/source/tutorials/models/Qwen4-35B-A3B.md#L734-L749) from the vLLM-Ascend repository root on port `8110`. Once the proxy is ready, set `LOCAL_SERVICE_IP` in another shell and send this request.
+
+         ```bash
+         curl --fail "http://${LOCAL_SERVICE_IP}:8110/v1/chat/completions" \
+           -H 'Content-Type: application/json' \
+           -d '{"model":"Qwen4-35B-A3B-W4A8-PLE-MXFP8","messages":[{"role":"user","content":"Hello"}],"max_tokens":32}'
+         ```
+
+      5. Check that the response contains a non-empty `choices` array and that the first choice contains the generated reply.
+      6. During hardware validation, record logs or metrics for the same request on both backends to confirm that Prefill sent the KV cache and Decode received it.
     args:
       - '--hf-overrides'
       - '{"text_config":{"rope_parameters":{"mrope_interleaved":true,"mrope_section":[11,11,10],"rope_type":"yarn","rope_theta":10000000,"partial_rotary_factor":0.25,"factor":4.0,"original_max_position_embeddings":262144}}}'
@@ -331,8 +378,8 @@ variants:
     # BF16 (unquantized) lane - measured on the same A2 deployment as ascend_w4a8
     # (same parameter set). No supported_hardware restriction: universal weights are
     # selectable on every hardware; the measured overrides are scoped to ascend_910b
-    # via the exact hardware key. W4A8-specific args (--quantization ascend,
-    # --mamba-cache-mode, --engram-config) do not apply to BF16.
+    # via the exact hardware key. W4A8-specific args (--quantization ascend and
+    # --engram-config) do not apply to BF16.
     tp:
       ascend_910b: 2
     hardware_overrides:
