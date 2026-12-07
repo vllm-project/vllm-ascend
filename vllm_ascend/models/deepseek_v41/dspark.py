@@ -95,6 +95,12 @@ class DeepseekV41DSparkSWACache(AscendDeepseekV41SWACache):
     # TODO: Extract DeepseekV41DraftSWASpec construction from this cache subclass.
     def get_kv_cache_spec(self, vllm_config):
         spec = super().get_kv_cache_spec(vllm_config)
+        # The draft SWA cache must stay in the model dtype (bf16), never the A3
+        # INT8 packed record.  A draft layer predicts what the target will emit,
+        # so any KV quantization error feeds straight back into its accuracy: with
+        # a packed 608-byte INT8 window the draft acceptance rate collapsed to
+        # ~0.5% (mean acceptance length ~1.0).  Only the target's pure-SWA caches
+        # take the packed path.
         return AscendSlidingWindowMLASpec(
             block_size=spec.block_size,
             num_kv_heads=spec.num_kv_heads,
@@ -136,7 +142,7 @@ class DeepseekV41DSparkAttention(DeepseekV41SWAAttention):
         super().__init__(*args, **kwargs)
         self.is_native_flashmla_draft = use_flashmla
         self.packed_cache_ops = DeviceOperator.get_dsv41_packed_cache_ops(
-            kwargs["vllm_config"].cache_config.cache_dtype
+            vllm_config.cache_config.cache_dtype
         )
         self.softmax_scale = self.scale
         self.shared_state = None
@@ -162,7 +168,7 @@ class DeepseekV41DSparkAttention(DeepseekV41SWAAttention):
             index_k_source_prefix=None,
         )
         self.v41_layer_name = f"{prefix}.v41_attn"
-        context = kwargs["vllm_config"].compilation_config.static_forward_context
+        context = vllm_config.compilation_config.static_forward_context
         self.kv_transfer_cache_names = tuple(
             name
             for name, cache in context.items()

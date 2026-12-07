@@ -132,6 +132,7 @@ from .cache_config import (
     make_swa_cache_spec,
     uses_a5_packed_cache,
     uses_int8_packed_cache,
+    uses_int8_packed_ratio,
 )
 from .compressor import DeepseekV41Compressor
 from .decoder_replay_layers import make_decoder_replay
@@ -902,6 +903,7 @@ class AscendDeepseekV41SWACache(DeepseekV41CacheLayer):
         *,
         use_flashmla=False,
         packed_int8=False,
+        packed_int8_compress_ratio=0,
     ):
         block_size = cache_config.block_size
         spec = make_swa_cache_spec(
@@ -913,6 +915,7 @@ class AscendDeepseekV41SWACache(DeepseekV41CacheLayer):
             bounded_replay=bounded_replay,
             use_flashmla=use_flashmla,
             packed_int8=packed_int8,
+            packed_int8_compress_ratio=packed_int8_compress_ratio,
         )
         super().__init__(get_current_vllm_config(), prefix, spec)
         self.head_dim = head_dim
@@ -949,6 +952,7 @@ class DeepseekV41SWAAttention(nn.Module):
         use_flashmla=False,
         register_inner_attention=True,
         swa_packed_int8=False,
+        swa_packed_int8_compress_ratio=0,
     ):
         super().__init__()
         self.layer_idx = int(prefix.split(".")[-2])
@@ -975,8 +979,9 @@ class DeepseekV41SWAAttention(nn.Module):
         )
         kv_cache_dtype = kv_cache_dtype_str_to_dtype(vllm_config.cache_config.cache_dtype, vllm_config.model_config)
         if str(vllm_config.cache_config.cache_dtype).lower() == "int8" and not swa_packed_int8:
-            # --kv-cache-dtype int8 selects the CSA packed ABI; standard SWA
-            # caches (SWA-only layers and the DSpark draft) stay on model dtype.
+            # --kv-cache-dtype int8 selects the C8 packed ABI. Target SWA-only
+            # layers are packed in as well; only the DSpark draft keeps the
+            # standard model-dtype cache.
             kv_cache_dtype = vllm_config.model_config.dtype
         swa_cache_layer = self.swa_cache_cls(
             head_dim=self.head_dim,
@@ -991,6 +996,7 @@ class DeepseekV41SWAAttention(nn.Module):
             bounded_replay=resolve_bounded_replay(vllm_config, cache_config),
             **({"use_flashmla": True} if use_flashmla else {}),
             packed_int8=swa_packed_int8,
+            packed_int8_compress_ratio=swa_packed_int8_compress_ratio,
         )
 
         dsa_modules = DSAModules(
@@ -1079,8 +1085,9 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
             register_inner_attention=vllm_config.parallel_config.decode_context_parallel_size == 1,
             swa_packed_int8=(
                 uses_int8_packed_cache(vllm_config.cache_config.cache_dtype)
-                and role.compress_ratio in (1, 2)
+                and uses_int8_packed_ratio(role.compress_ratio)
             ),
+            swa_packed_int8_compress_ratio=role.compress_ratio,
         )
         block_size = vllm_config.cache_config.block_size
         self.role = role
@@ -1091,7 +1098,7 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
         if (
             backend is not None
             and getattr(backend, "uses_int8_packed_cache", False)
-            and role.compress_ratio not in (1, 2)
+            and not uses_int8_packed_ratio(role.compress_ratio)
         ):
             backend = None
         self.packed_cache_ops = backend
