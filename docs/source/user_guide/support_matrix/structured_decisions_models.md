@@ -17,6 +17,18 @@ The revision columns identify the software used for each run. The Doc column lin
 | `LiquidAI/d1-3B` | Verified | One Ascend 950DT | [`ba15685ab`](https://github.com/vllm-project/vllm/commit/ba15685ab) | [`f1f1ba4a44`](https://github.com/vllm-project/vllm-ascend/commit/f1f1ba4a44eec466096cc7c7138d72fab55beab3) | BF16 text and image decisions in eager and `FULL_DECODE_ONLY` modes | [Liquid d1 validation](https://github.com/vllm-project/vllm-ascend/pull/22324) |
 | `google/diffusiongemma-26B-A4B-it` | Verified | One Ascend 950DT | [`c410543`](https://github.com/vllm-project/vllm/commit/c410543d9ffff03f5f6c4a8c0ae1d3ad082c4a15) | [`0e23e1a`](https://github.com/vllm-project/vllm-ascend/commit/0e23e1abb37648e59864b4cef9f49a172db9fd61) | BF16, TP=1, with text and image decisions through the structured diffusion server | [DiffusionGemma validation](https://github.com/vllm-project/vllm-ascend/pull/22665) |
 
+### Experimental validation
+
+**Experimental** means the decision inputs passed on the listed patched or prototype build only. These results do not establish support on a stock vLLM Ascend release.
+Elephant-1 and Mammoth-1 require the local PrefixLM prototype used for these tests. The prototype is unavailable in released artifacts, and both models returned HTTP 500 on their first `/v1/systemone` request on the unpatched revision.
+The Gemma 4 run used an older snapshot with the ModelSlim fix applied. The fix has since merged into `main`, and the full configuration has yet to be verified on a stock release.
+
+| Model | Status | Test hardware | Tested vLLM revision | Tested vLLM Ascend build | Validation scope | Doc |
+| --- | --- | --- | --- | --- | --- | --- |
+| `Eco-Tech/gemma-4-31B-it-w4a4-mxfp4` | Experimental | Four Ascend 950DTs | [`62d4bc3c7e`](https://github.com/vllm-project/vllm/commit/62d4bc3c7e) | [`43fd43d181`](https://github.com/vllm-project/vllm-ascend/commit/43fd43d18185e4b503c0081f83a33b02e80874af) with the ModelSlim fix from [#24164](https://github.com/vllm-project/vllm-ascend/pull/24164), since merged into `main` | MXFP4 eager, TP=4, text and image decisions through `/v1/systemone` using `Gemma4ForConditionalGeneration` and `NextTokenStrategy` | [Validation results](https://github.com/vllm-project/vllm-ascend/pull/24247#gemma-4-31b-mxfp4-validation) |
+| `baselabs/elephant-1` | Experimental | One Ascend 950DT | [`65ada0c4`](https://github.com/vllm-project/vllm/commit/65ada0c40e18d1100deee9c3deb351326a309e82) | [`10b4de08`](https://github.com/vllm-project/vllm-ascend/commit/10b4de08cd394e1ed64045c828c9c23b610055a6) with an unreleased local PrefixLM prototype | BF16 eager, TP=1, text decisions through `/v1/systemone`, prefix cache disabled | [Validation results](https://github.com/vllm-project/vllm-ascend/pull/24247) |
+| `baselabs/mammoth-1` | Experimental | One Ascend 950DT | [`65ada0c4`](https://github.com/vllm-project/vllm/commit/65ada0c40e18d1100deee9c3deb351326a309e82) | [`10b4de08`](https://github.com/vllm-project/vllm-ascend/commit/10b4de08cd394e1ed64045c828c9c23b610055a6) with an unreleased local PrefixLM prototype | BF16 eager, TP=1, text decisions through `/v1/systemone`, prefix cache disabled | [Validation results](https://github.com/vllm-project/vllm-ascend/pull/24247) |
+
 ## Online serving
 
 The [upstream System One endpoint guide](https://docs.vllm.ai/en/latest/models/structured_decisions_models/#typesafe-system-one-endpoint)

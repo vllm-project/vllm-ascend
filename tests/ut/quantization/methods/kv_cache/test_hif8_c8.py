@@ -117,6 +117,38 @@ class TestAscendHIF8KVCacheAttentionMethod(TestBase):
         self.assertEqual(layer.hif8_q_scale_reciprocal.item(), 2.0)
         self.assertEqual(layer.hif8_kv_scale_reciprocal.item(), 2.0)
 
+    def test_process_weights_reuses_derived_parameters_on_reload(self):
+        layer = nn.Module()
+        self.method.create_weights(layer)
+        with torch.no_grad():
+            layer.fa_q.scale.copy_(torch.tensor([2.0]))
+            layer.fa_k.scale.copy_(torch.tensor([8.0]))
+        self.method.process_weights_after_loading(layer)
+
+        names = (
+            "hif8_q_descale",
+            "hif8_kv_descale",
+            "hif8_q_scale_reciprocal",
+            "hif8_kv_scale_reciprocal",
+        )
+        orig_params = {name: getattr(layer, name) for name in names}
+        orig_ptrs = {name: param.data_ptr() for name, param in orig_params.items()}
+        self.assertNotEqual(orig_ptrs["hif8_q_descale"], layer.fa_q.scale.data_ptr())
+        self.assertNotEqual(orig_ptrs["hif8_kv_descale"], layer.fa_k.scale.data_ptr())
+
+        with torch.no_grad():
+            layer.fa_q.scale.copy_(torch.tensor([4.0]))
+            layer.fa_k.scale.copy_(torch.tensor([16.0]))
+        self.method.process_weights_after_loading(layer)
+
+        for name in names:
+            self.assertIs(getattr(layer, name), orig_params[name], name)
+            self.assertEqual(getattr(layer, name).data_ptr(), orig_ptrs[name], name)
+        self.assertEqual(layer.hif8_q_descale.item(), 4.0)
+        self.assertEqual(layer.hif8_kv_descale.item(), 16.0)
+        self.assertEqual(layer.hif8_q_scale_reciprocal.item(), 0.25)
+        self.assertEqual(layer.hif8_kv_scale_reciprocal.item(), 0.0625)
+
 
 class TestValidateSparseSfaHif8(TestBase):
     """Startup guards for ``--kv-cache-dtype hif8``."""

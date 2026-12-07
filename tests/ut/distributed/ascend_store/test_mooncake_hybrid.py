@@ -357,10 +357,7 @@ class TestMooncakeHybrid(unittest.TestCase):
                 assert worker.layer_save_finished_events is not None
                 self.assertTrue(worker.layer_save_finished_events[layer].wait(timeout=2))
                 self.assertEqual(len(store.complete), 4, "Group 0 completes before the last physical layer")
-        # The deferred last-layer drain (see PERF-TUNE(2) in pool_worker)
-        # normally runs at the next step's start_load_kv; synchronize here so
-        # the final group commits are observable.
-        worker._drain_deferred_last_save()
+        worker.wait_for_previous_save()
         self.assertEqual(len(store.complete), 7)
         self.assertFalse(worker._put_started_keys)
         for array in arrays.values():
@@ -469,7 +466,6 @@ class TestMooncakeHybrid(unittest.TestCase):
                 use_hybrid=True,
                 grouped_block_size=scheduler.grouped_block_size,
             )
-        scheduler.layerwise_max_transfer_blocks = 1
         scheduler.store_scheduler = MagicMock()
         scheduler.cache_coordinator = MagicMock()
 
@@ -505,10 +501,7 @@ class TestMooncakeHybrid(unittest.TestCase):
             with attention_transfer_window():
                 pass
             worker.save_kv_layer(meta)
-        # The deferred last-layer drain (see PERF-TUNE(2) in pool_worker)
-        # normally runs at the next step's start_load_kv; synchronize here so
-        # callers observe the fully committed saves.
-        worker._drain_deferred_last_save()
+        worker.wait_for_previous_save()
         return request
 
     def test_unequal_cache_entries_in_one_physical_layer(self):
