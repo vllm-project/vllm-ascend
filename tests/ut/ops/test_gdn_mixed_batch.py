@@ -697,7 +697,18 @@ def test_prefill_gathers_only_selected_rows_from_padded_state(padded_state) -> N
 
 
 @pytest.mark.parametrize(
-    "mode", ["decode", "spec", "mixed", "spec_fallback", "spec_eight", "spec_wide", "spec_recover", "decode_no_bias"]
+    "mode",
+    [
+        "decode",
+        "spec",
+        "spec_short_native",
+        "mixed",
+        "spec_fallback",
+        "spec_eight",
+        "spec_wide",
+        "spec_recover",
+        "decode_no_bias",
+    ],
 )
 def test_fused_recurrent_raw_inputs_and_prefill_boundary(mode):
     """Only the native fused kernel may consume raw gates and unnormalized Q/K."""
@@ -720,9 +731,9 @@ def test_fused_recurrent_raw_inputs_and_prefill_boundary(mode):
     _pack_conv_weights(layer.conv1d)
     layer.kv_cache = (torch.zeros(4, 1, 384), torch.zeros(4, 1, 128, 128))
     meta = _make_mixed_metadata()
-    tokens = 3 if mode == "mixed" else 2 * query_len if is_spec else 4
+    tokens = 3 if mode in ("mixed", "spec_short_native") else 2 * query_len if is_spec else 4
     if is_spec:
-        layer.kv_cache = (torch.zeros(2, 1, 384), torch.zeros(tokens, 1, 128, 128))
+        layer.kv_cache = (torch.zeros(2, 1, 384), torch.zeros(2 * query_len, 1, 128, 128))
     if mode != "mixed":
         meta.num_prefills = meta.num_prefill_tokens = 0
         meta.num_decodes = 4 if mode in ("decode", "decode_no_bias") else 0
@@ -735,12 +746,13 @@ def test_fused_recurrent_raw_inputs_and_prefill_boundary(mode):
         meta.spec_state_indices_tensor = torch.arange(2 * query_len, dtype=torch.int32).reshape(2, query_len)
         meta.spec_decode_metadata = GDNSpecDecodeMetadata(
             spec_causal_conv1d=GDNSpecCausalConv1dMetadata(
-                query_start_loc=torch.tensor([0, query_len, 2 * query_len], dtype=torch.int32),
+                query_start_loc=torch.tensor([0, query_len, tokens], dtype=torch.int32),
                 cache_indices=torch.tensor([0, 1], dtype=torch.int32),
                 num_accepted_tokens=torch.tensor([1, 2], dtype=torch.int32),
             ),
-            actual_seq_lengths=torch.tensor([0, query_len, query_len], dtype=torch.int32),
+            actual_seq_lengths=torch.tensor([0, query_len, tokens - query_len], dtype=torch.int32),
             use_upstream_recurrent=mode == "spec_fallback",
+            use_native_2d_state_indices=mode == "spec_short_native",
         )
     if use_recovery:
         layer.kv_cache = (*layer.kv_cache, torch.empty(1))
@@ -881,7 +893,10 @@ def test_fused_recurrent_raw_inputs_and_prefill_boundary(mode):
     for flag in ("use_qk_l2norm_in_kernel", "use_gate_in_kernel", "use_beta_sigmoid_in_kernel"):
         assert kwargs[flag] is True
     if is_spec:
-        torch.testing.assert_close(kwargs["ssm_state_indices"], torch.arange(tokens, dtype=torch.int32))
+        if mode == "spec_short_native":
+            assert kwargs["ssm_state_indices"] is meta.spec_state_indices_tensor
+        else:
+            torch.testing.assert_close(kwargs["ssm_state_indices"], torch.arange(tokens, dtype=torch.int32))
         torch.testing.assert_close(kwargs["num_accepted_tokens"], torch.tensor([1, 2], dtype=torch.int32))
     if mode == "mixed":
         gate.assert_called_once()
