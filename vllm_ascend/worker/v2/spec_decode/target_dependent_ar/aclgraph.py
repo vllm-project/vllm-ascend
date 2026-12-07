@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -162,7 +163,17 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
         forwards ``pcp_manager`` to ``prepare_inputs_to_capture``.
         """
 
-        with communicator_switch(), model_capture_wrapper(self.speculator, self.is_draft_model_prefill):
+        dsa_metadata = getattr(model_state, "target_dsa_metadata", None)
+        prefill_scope = (
+            dsa_metadata.draft_prefill_capture()
+            if self.is_draft_model_prefill and dsa_metadata is not None
+            else nullcontext()
+        )
+        with (
+            communicator_switch(),
+            model_capture_wrapper(self.speculator, self.is_draft_model_prefill),
+            prefill_scope,
+        ):
 
             def create_forward_fn(desc: BatchExecutionDescriptor, warmup: bool):
                 num_tokens = desc.num_tokens

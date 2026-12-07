@@ -280,7 +280,9 @@ def test_capture_draft_prefill_prepares_pcp_inputs_and_runs_forward(warmup):
     manager.max_num_reqs = 4
     manager.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(data_parallel_size=1))
     forward_fn = MagicMock()
-    model_state, input_buffers, block_tables, kv_cache_config = (object() for _ in range(4))
+    draft_scope = MagicMock()
+    model_state = SimpleNamespace(target_dsa_metadata=SimpleNamespace(draft_prefill_capture=lambda: draft_scope))
+    input_buffers, block_tables, kv_cache_config = (object() for _ in range(3))
     attn_groups: Any = object()
     pcp_manager = MagicMock()
     metadata, slots = object(), object()
@@ -288,6 +290,7 @@ def test_capture_draft_prefill_prepares_pcp_inputs_and_runs_forward(warmup):
 
     def capture_side_effect(manager_arg, create_forward_fn, progress_bar_desc=None):
         assert manager_arg is manager
+        draft_scope.__enter__.assert_called_once_with()
         create_forward_fn(desc, warmup)(CUDAGraphMode.FULL)
 
     with (
