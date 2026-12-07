@@ -28,7 +28,9 @@ def test_scale_down_validates_draft_before_retry(tmp_path, monkeypatch, draft_ep
     save_file({"model.layers.0.mlp.experts.0.gate_proj.weight": torch.ones(1)}, main_path / "model.safetensors")
     save_file({draft_key: torch.ones(1)}, draft_path / "model.safetensors")
 
-    main_state = SimpleNamespace(model=torch.nn.Module())
+    main_model = torch.nn.Module()
+    main_model.moe_layers = []
+    main_state = SimpleNamespace(model=main_model)
     draft_model = torch.nn.Module()
     draft_model.moe_layers = [SimpleNamespace(moe_config=SimpleNamespace(ep_size=draft_ep_size))]
     draft_state = SimpleNamespace(model=draft_model)
@@ -56,6 +58,10 @@ def test_scale_down_validates_draft_before_retry(tmp_path, monkeypatch, draft_ep
         execute_dummy_batch=Mock(),
     )
     monkeypatch.setattr(sentinel_module, "_sentinel", None)
+    monkeypatch.setattr(sentinel_module, "is_950", lambda: False)
+    monkeypatch.setattr(sentinel_module, "use_cann_megamoe", lambda config: False)
+    # The fixture exercises checkpoint layout and EP size, without a real quantized MoE layer.
+    monkeypatch.setattr(sentinel_module, "validate_expert_reload_methods", Mock())
     monkeypatch.setattr(sentinel_module, "get_mixture_of_experts_model", lambda model: model)
     monkeypatch.setattr(sentinel_module, "get_ep_group", lambda: SimpleNamespace(world_size=2))
     monkeypatch.setattr(
