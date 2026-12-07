@@ -64,7 +64,6 @@ def expert_factory(load_hook_class, monkeypatch):
         top_k=2,
         slots=2,
         layer_name="model.layers.0.mlp.experts",
-        cache_policy="slot_order",
         **cache_options,
     ):
         is_fp8 = kind == "mxfp8"
@@ -114,7 +113,7 @@ def expert_factory(load_hook_class, monkeypatch):
         layer._expert_offload_binding = LayerOffloadBinding(
             layer,
             scheme,
-            ExpertOffloadConfig(enabled=True, num_device_experts=slots, cache_policy=cache_policy, **cache_options),
+            ExpertOffloadConfig(enabled=True, num_device_experts=slots, **cache_options),
         )
         for name, param in layer.named_parameters():
             for expert_id in range(experts):

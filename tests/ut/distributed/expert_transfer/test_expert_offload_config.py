@@ -192,21 +192,18 @@ def test_pool_validation_runs_during_config_derivation():
         AscendConfig.derive_and_validate(ac, vc)
 
 
-@pytest.mark.parametrize("policy", ["slot_order", "lrc"])
-def test_cache_policy_selection_and_typed_defaults(policy):
+def test_lrc_tuning_typed_defaults():
     config = TypeAdapter(ExpertOffloadConfig).validate_python(
-        {"enabled": True, "num_device_experts": 4, "cache_policy": policy, "cache_recent_window": "8"}
+        {"enabled": True, "num_device_experts": 4, "cache_recent_window": "8"}
     )
-    assert config.cache_policy == policy and config.cache_recent_window == 8
+    assert config.cache_recent_window == 8
     assert config.cache_ema_beta == 0.9
-    assert ExpertOffloadConfig().cache_policy == "slot_order"
+    assert ExpertOffloadConfig().cache_recent_window == 32
 
 
 @pytest.mark.parametrize(
     "field,value",
     [
-        ("cache_policy", "lru"),
-        ("cache_policy", "cpp"),
         ("cache_recent_window", 0),
         ("cache_ema_beta", -0.1),
         ("cache_ema_beta", 1),

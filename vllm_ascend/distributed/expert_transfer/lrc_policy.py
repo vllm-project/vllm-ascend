@@ -172,7 +172,7 @@ class LRCExpertCachePolicy:
         age = 0 if state.last_used[expert_id] < 0 else state.step - state.last_used[expert_id]
         return float(
             self.recent_weight * state.freq[expert_id]
-            + self.ema_weight * state.ema[expert_id]
+            + self.ema_weight * float(state.ema[expert_id])
             + self.router_weight * state.router_score[expert_id]
             - self.age_weight * age
         )

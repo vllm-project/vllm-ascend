@@ -174,22 +174,27 @@ def test_choose_victims_preserves_score_age_and_id_ties(count):
     assert policy.choose_victims(0, {}, set(), count) == []
 
 
-def test_choose_victims_preserves_scalar_precision():
+@pytest.mark.parametrize("ema_weight, ema_contribution", [(0.0, 0.0), (0.37, 0.185)])
+def test_choose_victims_preserves_scalar_precision(ema_weight, ema_contribution):
     policy = LRCExpertCachePolicy(
         num_layers=1,
         num_experts=8,
         cache_size=2,
         topk=2,
         recent_weight=0.0,
-        ema_weight=0.0,
+        ema_weight=ema_weight,
         router_weight=1.0,
         age_weight=0.0,
     )
     state = policy.layer_states[0]
+    state.ema[[6, 7]] = 0.5
     state.router_score[6] = 1.0 + 2.0**-29
     state.router_score[7] = 1.0 + 2.0**-30
     slot_owner = {0: 6, 1: 7}
-    expected = sorted(slot_owner.values(), key=lambda eid: policy._victim_key(0, eid))
+    expected = [7, 6]
+    assert policy.hotness(0, 6) == ema_contribution + state.router_score[6]
+    assert policy.hotness(0, 7) == ema_contribution + state.router_score[7]
+    assert sorted(slot_owner.values(), key=lambda eid: policy._victim_key(0, eid)) == expected
     assert policy.choose_victims(0, slot_owner, set(), 1) == expected[:1]
     assert policy.choose_victims(0, slot_owner, set(), 2) == expected
 
