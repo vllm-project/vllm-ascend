@@ -4,18 +4,14 @@
 
 ``ParallelConfig`` validation rejects a non-zero ``num_redundant_experts`` once
 ``enable_eplb`` is off, so the dense EAGLE draft has to zero the count when it
-turns EPLB off. Two wrinkles make the naive ``replace(eplb_config, ...)`` fail:
+turns EPLB off. The draft config is rebuilt with ``vllm.config.replace``, which
+feeds every current value back through ``ParallelConfig.__post_init__``, and
+``replace`` also walks ``__dict__`` and raises for keys that are not dataclass
+fields. The helper under test therefore copies only the dataclass fields.
 
-1. The draft config is rebuilt with ``vllm.config.replace``, which feeds every
-   current value back through ``ParallelConfig.__post_init__``. Ascend's
-   post-init hook stamps ``_vllm_ascend_eplb_auto_selected`` onto the *shared*
-   ``EPLBConfig`` instance so the worker-stage communicator consensus can tell
-   an auto-selected communicator from an explicit one.
-2. ``vllm.config.replace`` walks ``__dict__`` and raises ``ValueError`` for keys
-   that are not dataclass fields, so that marker blows up the rebuild.
-
-The helper below therefore copies only the dataclass fields, which both keeps
-the target's object untouched and stays immune to bookkeeping attributes.
+These tests drive the real ``_create_draft_vllm_config`` path and compare the
+resulting draft config against the target, rather than re-deriving the copy in
+the test body.
 """
 
 import dataclasses
@@ -62,6 +58,10 @@ MODEL_INFO = SimpleNamespace(
     supports_transcription_only=False,
     supported_video_pruning_methods=(),
 )
+
+
+def _eplb_field_names():
+    return [f.name for f in dataclasses.fields(EPLBConfig)]
 
 
 def _target_parallel_config(*, num_redundant_experts, **eplb_overrides):
@@ -154,6 +154,14 @@ def make_speculator(tmp_path):
     return _make
 
 
+def _with_auto_selected(speculator):
+    """Mirror the config-stage tag that dynamic EPLB leaves on ``EPLBConfig``."""
+    speculator.vllm_config.parallel_config.eplb_config.__dict__[
+        AUTO_SELECTED_ATTR
+    ] = True
+    return speculator
+
+
 def test_draft_parallel_config_zeroes_redundant_experts(make_speculator):
     """EPLB is off for the dense draft and no redundant experts survive."""
     speculator = make_speculator(num_redundant_experts=16)
@@ -177,9 +185,7 @@ def test_target_parallel_config_is_not_mutated(make_speculator):
     assert target_parallel.enable_expert_parallel is True
     assert target_parallel.eplb_config is target_eplb_config
     assert target_eplb_config.num_redundant_experts == 16
-    # A distinct object that differs from the target's only in the count.
     assert draft_parallel.eplb_config is not target_eplb_config
-    assert draft_parallel.eplb_config.window_size == 777
 
 
 def test_disabling_eplb_without_zeroing_redundant_experts_raises(make_speculator):
@@ -218,10 +224,7 @@ def test_draft_config_survives_bookkeeping_attribute_on_eplb_config(
     ``_vllm_ascend_eplb_auto_selected`` onto the shared ``EPLBConfig`` when the
     target has dynamic EPLB, and ``vllm.config.replace`` rejects such keys.
     """
-    speculator = make_speculator(num_redundant_experts=16)
-    speculator.vllm_config.parallel_config.eplb_config.__dict__[
-        AUTO_SELECTED_ATTR
-    ] = True
+    speculator = _with_auto_selected(make_speculator(num_redundant_experts=16))
 
     draft_parallel = _build_draft_config(speculator).parallel_config
 
@@ -231,25 +234,37 @@ def test_draft_config_survives_bookkeeping_attribute_on_eplb_config(
     assert AUTO_SELECTED_ATTR not in draft_parallel.eplb_config.__dict__
 
 
-def test_zeroed_eplb_config_preserves_every_other_field():
-    """Rebuilding the draft EPLB config keeps the target's tuning."""
-    target = _target_parallel_config(
+def test_draft_eplb_config_preserves_every_other_field(make_speculator):
+    """Compare the real draft config against the target, field by field.
+
+    Driving ``_build_draft_config`` here (rather than rebuilding the copy
+    inside the test) means a setting dropped by the draft builder fails this
+    test instead of passing silently.
+    """
+    speculator = make_speculator(
         num_redundant_experts=16,
         window_size=777,
         step_interval=888,
         log_balancedness=True,
+        policy="default",
     )
-    target.eplb_config.__dict__[AUTO_SELECTED_ATTR] = True
-
-    fields = {
-        f.name: getattr(target.eplb_config, f.name)
-        for f in dataclasses.fields(EPLBConfig)
+    target_eplb_config = speculator.vllm_config.parallel_config.eplb_config
+    # Pin every field away from its default so a dropped setting is visible.
+    target_eplb_config.log_balancedness_interval = 7
+    target_eplb_config.use_async = False
+    target_eplb_config.communicator = "torch_gloo"
+    target_eplb_config.enable_migration_batching = True
+    before = {
+        name: getattr(target_eplb_config, name) for name in _eplb_field_names()
     }
-    fields["num_redundant_experts"] = 0
-    zeroed = EPLBConfig(**fields)
 
-    assert zeroed.num_redundant_experts == 0
-    assert zeroed.window_size == 777
-    assert zeroed.step_interval == 888
-    assert zeroed.log_balancedness is True
-    assert AUTO_SELECTED_ATTR not in zeroed.__dict__
+    draft_eplb_config = _build_draft_config(speculator).parallel_config.eplb_config
+
+    after = {
+        name: getattr(draft_eplb_config, name) for name in _eplb_field_names()
+    }
+    before["num_redundant_experts"] = 0
+    assert after == before
+    # The target keeps its own count; only the draft copy was zeroed.
+    assert target_eplb_config.num_redundant_experts == 16
+    assert AUTO_SELECTED_ATTR not in draft_eplb_config.__dict__
