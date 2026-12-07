@@ -337,8 +337,9 @@ class State:
         lines.append("Human review is still required.")
         lines.append(
             "**Review commands**\n\n"
-            f"[Allowlisted users only]({repo_url}/blob/main/.github/agent-review/allowlist.txt) · "
-            "Post a new top-level PR comment.\n\n"
+            "Post a new top-level PR comment. The PR author or an "
+            f"[allowlisted operator]({repo_url}/blob/main/.github/agent-review/allowlist.txt) "
+            "can request another review. Only listed operators can waive findings or stop the review.\n\n"
             "- `/ai-review` — Request another review of the current PR.\n"
             "- `/ai-review F001 F002 fixed in this commit` — Include notes about findings. "
             "The whole PR stays in scope.\n"
@@ -711,21 +712,35 @@ class Orchestrator:
             return False
 
         repo_url = f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}"
+        enabled = AI_REVIEW_LABEL in {label["name"] for label in pull["labels"]}
         # Pushes and label removals sync changes that already happened on GitHub.
         if command == "start" or event_name == "issue_comment":
             allowlist = (self.workspace / ".github/agent-review/allowlist.txt").read_text()
-            if actor not in parse_allowlist(allowlist):
-                detail = (
-                    f"[Pilot allowlist]({repo_url}/blob/main/.github/agent-review/allowlist.txt) required. "
-                    "Request access on [RFC #21451](https://github.com/vllm-project/vllm-ascend/issues/21451)."
-                )
+            author_request = command == "/ai-review" and actor == pull["user"]["login"]
+            listed_operator = actor in parse_allowlist(allowlist)
+            if not listed_operator and not author_request:
+                operators = f"[allowlisted operators]({repo_url}/blob/main/.github/agent-review/allowlist.txt)"
+                detail = f"Only {operators} can use this command."
                 if command == "start":
                     self.remove_labels(pull, AI_REVIEW_LABEL)
-                    detail = "Label removed. " + detail
+                    detail = f"Label removed. Only {operators} can start AI review."
+                elif command == "/ai-review":
+                    detail = f"Only the PR author or {operators} can request another review."
+                detail += " Request access on [RFC #21451](https://github.com/vllm-project/vllm-ascend/issues/21451)."
                 self.feedback(event, format_status("🔒", "Permission denied", detail))
                 return False
+            if author_request and not listed_operator and enabled:
+                # The label is visible before its operator has been authorized.
+                self.load_state()
+                if self.summary_comment_id is None:
+                    self.feedback(
+                        event,
+                        format_status(
+                            "⏳", "Waiting for the first review", "Retry after the AI review summary appears."
+                        ),
+                    )
+                    return False
 
-        enabled = AI_REVIEW_LABEL in {label["name"] for label in pull["labels"]}
         if command == "stop" and enabled:
             return False
         if command not in ("stop", "/ai-review-stop") and not enabled:
