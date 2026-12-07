@@ -81,7 +81,10 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
-from vllm_ascend.model_executor.fusion.fused_norm_quant import fused_rms_norm_mx_quant
+from vllm_ascend.model_executor.fusion.fused_norm_quant import (
+    fused_rms_norm_quant,
+    get_ascend_input_quant_key,
+)
 from vllm_ascend.ops.linear import AscendMergedColumnParallelLinear
 from vllm_ascend.quantization.method_adapters import AscendLinearMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
@@ -578,9 +581,16 @@ class Glm5NextDecoderLayer(nn.Module):
         if self.mhc_post_mult_value != 2.0:
             post_mix = post_mix * (self.mhc_post_mult_value / 2.0)
         if norm_weight is not None:
+            key = get_ascend_input_quant_key(norm_linear) if norm_linear is not None else None
             quantized = (
-                fused_rms_norm_mx_quant(layer_input, norm_weight, norm_eps, norm_linear)
-                if norm_linear is not None
+                fused_rms_norm_quant(key, layer_input, norm_weight, norm_eps, norm_linear)
+                if (
+                    norm_linear is not None
+                    and key is not None
+                    and getattr(norm_linear, "custom_op", None) is None
+                    and norm_eps in (1e-5, 1e-6)
+                    and layer_input.ndim == 2
+                )
                 else None
             )
             layer_input = (

@@ -157,8 +157,14 @@ def _rms_norm_dynamic_mx_quant(
     weight: torch.Tensor,
     epsilon: float,
     linear: LinearBase,
-) -> PreparedLinearInput:
-    scheme = linear.quant_method.quant_method
+) -> PreparedLinearInput | None:
+    scheme = getattr(getattr(linear, "quant_method", None), "quant_method", None)
+    if (
+        getattr(scheme, "group_size", None) != 32
+        or hidden_states.dtype not in (torch.bfloat16, torch.float16)
+        or any(getattr(linear, "mxfp8_tp_padding", (0, 0)))
+    ):
+        return None
     quantized, scale, _ = torch.ops.npu.npu_rms_norm_dynamic_mx_quant(
         hidden_states,
         weight,
@@ -179,31 +185,21 @@ def _fused_rms_norm_quant_producers():
         profile.supports(HardwareCapability.GRAPH_NORM_QUANT_FUSION)
         and compilation_config.fuse_norm_quant
         and not envs.VLLM_BATCH_INVARIANT
-        and profile.supports(HardwareCapability.DYNAMIC_MX_QUANT_FUSION)
     ):
-        producers[kMxfp8Dynamic] = _rms_norm_dynamic_mx_quant
+        if profile.supports(HardwareCapability.DYNAMIC_MX_QUANT_FUSION):
+            producers[kMxfp8Dynamic] = _rms_norm_dynamic_mx_quant
     return MappingProxyType(producers)
 
 
-def fused_rms_norm_mx_quant(
+def fused_rms_norm_quant(
+    key: QuantKey,
     hidden_states: torch.Tensor,
     weight: torch.Tensor,
     epsilon: float,
     linear: LinearBase,
 ) -> PreparedLinearInput | None:
-    scheme = getattr(getattr(linear, "quant_method", None), "quant_method", None)
-    producer = _fused_rms_norm_quant_producers().get(kMxfp8Dynamic)
-    if (
-        producer is None
-        or epsilon not in (1e-5, 1e-6)
-        or get_ascend_input_quant_key(linear) != kMxfp8Dynamic
-        or getattr(linear, "custom_op", None) is not None
-        or getattr(scheme, "group_size", None) != 32
-        or hidden_states.dtype != torch.bfloat16
-        or hidden_states.ndim != 2
-        or hidden_states.shape[-1] % 64 != 0
-        or any(getattr(linear, "mxfp8_tp_padding", (0, 0)))
-    ):
+    producer = _fused_rms_norm_quant_producers().get(key)
+    if producer is None:
         return None
 
     return producer(hidden_states, weight, epsilon, linear)
