@@ -13,27 +13,23 @@ import torch
 
 @pytest.fixture(scope="module")
 def kda():
-    # Load the real binding and its relative imports without initializing vLLM's
-    # accelerator plugins or requiring an Ascend TileLang compiler in CPU CI.
-    directory = Path(__file__).resolve().parents[3] / "vllm_ascend" / "ops" / "tilelang" / "megaKda"
-    package = ModuleType("_test_mega_kda")
-    package.__path__ = [str(directory)]
+    # Exercise the binding in CPU CI without loading accelerator plugins or the optional TileLang compiler.
+    root = Path(__file__).resolve().parents[3] / "vllm_ascend"
     ascend = ModuleType("vllm_ascend")
-    ascend.__path__ = [str(directory.parents[2])]
+    ascend.__path__ = [str(root)]
     ascend._build_info = SimpleNamespace(__device_type__="A5")
-    placeholders = {
-        name: Mock()
-        for name in (
-            "tilelang",
-            "tilelang.ascend",
-            "tilelang.ascend.language",
-        )
+    modules = {
+        "vllm_ascend": sys.modules.get("vllm_ascend", ascend),
+        "vllm.config": Mock(),
+        "vllm.forward_context": Mock(),
+        "vllm.logger": Mock(),
+        "vllm.v1.attention.backends.gdn_attn": SimpleNamespace(GDNAttentionMetadata=SimpleNamespace),
+        "vllm_ascend.attention.utils": Mock(),
+        "vllm_ascend.ops.tilelang": SimpleNamespace(HAS_TILELANG=False),
+        "tilelang": None,
     }
-    with patch.dict(
-        sys.modules,
-        {package.__name__: package, "vllm_ascend": sys.modules.get("vllm_ascend", ascend), **placeholders},
-    ):
-        spec = importlib.util.spec_from_file_location(f"{package.__name__}.kda", directory / "kda.py")
+    with patch.dict(sys.modules, modules):
+        spec = importlib.util.spec_from_file_location("_test_fused_kda", root / "ops" / "tilelang" / "fused_kda.py")
         assert spec is not None and spec.loader is not None
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)

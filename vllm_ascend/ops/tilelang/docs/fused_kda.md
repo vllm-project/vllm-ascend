@@ -16,7 +16,7 @@ during verification.
 ## Calling the kernel
 
 ```python
-from vllm_ascend.ops.tilelang.megaKda.kda import FusedKDAVerify
+from vllm_ascend.ops.tilelang.fused_kda import FusedKDAVerify
 
 verify = FusedKDAVerify(layer)
 verify(projected, f_gate, g_gate, metadata, out)

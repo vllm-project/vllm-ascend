@@ -1,12 +1,33 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Contiguous-window KDA verify schedules for BF16 speculative requests on Ascend 950."""
+"""Fused TileLang convolution, recurrent verification and gated RMSNorm for GLM KDA."""
 
-import tilelang.ascend.language as T
+from functools import lru_cache
+from types import SimpleNamespace
+
+import torch
+from vllm.config import CUDAGraphMode, VllmConfig
+from vllm.forward_context import ForwardContext
+from vllm.logger import logger
+from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+
+from vllm_ascend.attention.utils import (
+    maybe_save_kv_layer_to_connector,
+    wait_for_kv_layer_from_connector,
+)
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.ops.tilelang import HAS_TILELANG
+
+_PACKED_INPUTS_KEY = "glm53_flash_fused_kda_inputs"
+_MAX_BATCH = 10
+_MAX_VERIFY_TOKENS = 8
+WEIGHT_REUSE_BATCHES_BY_TOKENS = {2: range(3, 6), 5: range(2, 5)}
 
 
 def bind_recurrent(compute, B, L, H, D, *, paged, records_by_request, conv_group=None):
     """Define the standalone and request-ordered TileLang signatures."""
+    import tilelang.ascend.language as T
+
     pitch = 3 * H * D + H + 2 * D
     gate_shape = (B * L, H * D)
     cs_shape: tuple[object, ...]
@@ -82,6 +103,8 @@ def kda_verify_program(
     page_layout=None,
     strided_history=False,
 ):
+    import tilelang.ascend.language as T
+
     # Use the hardware FP32 SFU on the measured verify schedules.
     six_token_shape = (c.tokens, c.hidden, c.heads, c.dim) == (6, 4096, 64, 128)
     sfu_precision = "ftz_true" if six_token_shape or fast_math else None
@@ -462,3 +485,343 @@ def kda_verify_program(
         records_by_request=paged and records_by_request,
         conv_group=conv_row if strided_history else None,
     )
+
+
+def _compile(program):
+    import tilelang
+
+    return tilelang.compile(program, target="ascend", execution_backend="tvm_ffi")
+
+
+@lru_cache(maxsize=128)
+def compile_verify(
+    eps,
+    lower_bound,
+    layout,
+    tokens,
+    *,
+    single_request,
+    simd,
+    vector_checkpoint,
+    reuse_weights,
+    records_by_request,
+    strided_history=False,
+):
+    config = SimpleNamespace(
+        eps=eps,
+        lower_bound=lower_bound,
+        batch=1 if single_request else 2,
+        tokens=tokens,
+        heads=64,
+        hidden=4096,
+        dim=128,
+        vector_checkpoint=vector_checkpoint,
+        records_by_request=records_by_request,
+    )
+    return _compile(
+        kda_verify_program(
+            config,
+            page_layout=layout,
+            simd_convolution=simd,
+            fast_math=True,
+            reuse_weights=reuse_weights,
+            strided_history=strided_history,
+        )
+    )
+
+
+class FusedKDAVerify:
+    """Bind the convolution, recurrent verification and gated RMSNorm kernel.
+
+    metadata contains conv page IDs, checkpoint page IDs, and accepted lengths.
+    Each column describes one request. All requests in a call must have the
+    same verification length T in [1, 16]. Prepare metadata with the scheduler.
+    Request-ordered records include BF16 decay and normalized-key commit caches.
+    """
+
+    def __init__(self, layer, *, records_by_request=False):
+        if records_by_request:
+            conv, state = layer.kv_cache
+            records = layer.recoverssm_records
+            corr, kg = records.correction, records.key_gate
+        else:
+            conv, state, corr, kg = layer.kv_cache
+        if layer._conv_state_dim_first:
+            conv = conv.transpose(-1, -2)
+        if (
+            conv.ndim != 3
+            or conv.shape[2] != 3 * 64 * 128
+            or conv.stride(2) != 1
+            or state.shape[1:] != (64, 128, 128)
+            or corr.ndim != 4
+            or corr.shape[1] != 64
+            or corr.shape[3] != 128
+            or kg.ndim != 4
+            or kg.shape[1] != 64
+            or kg.shape[3] != 256
+            or any(not t.size(0) or not t[0].is_contiguous() for t in (state, corr, kg))
+            or conv.dtype != torch.bfloat16
+            or state.dtype != torch.float32
+            or corr.dtype != torch.float32
+            or kg.dtype != torch.bfloat16
+        ):
+            raise ValueError("Unsupported ReplaySSM page layout")
+        strides = (conv.stride(0), conv.stride(1), state.stride(0), corr.stride(0), kg.stride(0))
+        widths = (128, 128, 128, 128, 256)
+        if any(stride % width for stride, width in zip(strides, widths)):
+            raise ValueError("Cache strides must be multiples of the corresponding head width")
+        # Record pages can be sized for a longer window than the current request.
+        layout = tuple(stride // width for stride, width in zip(strides, widths)) + (corr.shape[2], kg.shape[2])
+        self.tokens_capacity = min(conv.shape[1] - 2, corr.shape[2], kg.shape[2])
+        self.tuned_a5 = self.supports_tuned_device(conv.device)
+        self._records_by_request = records_by_request
+        self._record_capacity = min(corr.shape[0], kg.shape[0])
+        self.config = (layer.o_norm.eps, layer.kda_lower_bound, layout)
+
+        def flat(t, width):
+            size = 1 + sum((n - 1) * s for n, s in zip(t.shape, t.stride()))
+            if size % width:
+                raise ValueError("Cache ends in an incomplete head row")
+            return t.as_strided((size // width, width), (width, 1))
+
+        if records_by_request:
+            commit_caches = (records.decay_cache, records.normalized_key_cache)
+            commit_shape = (*kg.shape[:-1], kg.size(-1) // 2)
+            # Match the key/gate row numbering and use the same JIT shape parameter.
+            if not kg.is_contiguous() or any(
+                cache is None
+                or cache.shape != commit_shape
+                or cache.dtype != torch.bfloat16
+                or cache.device != kg.device
+                or not cache.is_contiguous()
+                for cache in commit_caches
+            ):
+                raise ValueError("Unsupported ReplaySSM commit cache layout")
+            self._commit_caches = tuple(flat(cache, commit_shape[-1]) for cache in commit_caches)
+
+        if records_by_request:
+            self.cw = layer._merged_conv_weight.view(4, 3, 64, 128).permute(2, 1, 0, 3).contiguous()
+        else:
+            self.cw = (
+                torch.stack(
+                    [m.weight.reshape(64, 128, 4) for m in (layer.q_conv1d, layer.k_conv1d, layer.v_conv1d)], dim=1
+                )
+                .permute(0, 1, 3, 2)
+                .bfloat16()
+                .contiguous()
+            )
+        self.a = layer.A_log.reshape(64).float().contiguous()
+        self.dt = layer.dt_bias.reshape(64, 128).float().contiguous()
+        self.nw = layer.o_norm.weight.reshape(128).bfloat16().contiguous()
+        self.conv, self.state, self.corr, self.kg = [
+            flat(t, w) for t, w in zip((conv, state, corr, kg), (128, 128, 128, 256))
+        ]
+
+    @staticmethod
+    def supports_tuned_device(device):
+        return device.type == "npu" and get_current_hardware_profile().supports(HardwareCapability.TILELANG_KDA_VERIFY)
+
+    def __call__(self, projected, f_gate, g_gate, metadata, out):
+        if projected.ndim != 2 or projected.shape[1] != 24896:
+            raise ValueError("Expected merged QKV, beta, and low-rank gate projections with width 24896")
+        rows = projected.shape[0]
+        if any(t.shape != (rows, 8192) for t in (f_gate, g_gate, out)):
+            raise ValueError("Expected projected gates and output with shape [rows, 8192]")
+        if any(
+            t.dtype != torch.bfloat16 or t.device != self.conv.device or not t.is_contiguous()
+            for t in (projected, f_gate, g_gate, out)
+        ):
+            raise ValueError("Expected contiguous BF16 inputs and output on the bound cache device")
+        if metadata.ndim != 2 or metadata.shape[0] != 3 or not metadata.shape[1]:
+            raise ValueError("Expected three metadata fields per request")
+        if metadata.dtype != torch.int32 or not metadata.is_contiguous() or metadata.device != projected.device:
+            raise ValueError("Expected contiguous int32 metadata on the input device")
+        batch = metadata.shape[1]
+        tokens, remainder = divmod(rows, batch)
+        if remainder or not 1 <= tokens <= min(16, self.tokens_capacity):
+            raise ValueError("Expected 1–16 uniform tokens per request within the bound cache capacity")
+        if self._records_by_request and batch > self._record_capacity:
+            raise ValueError("Verification batch exceeds the request record capacity")
+        tuned_six_token_batch = self.tuned_a5 and 7 <= batch <= 10 and tokens == 6
+        small_long_window = 2 <= batch <= 10 and 9 <= tokens <= 11
+        simd = batch >= 10 or tuned_six_token_batch or small_long_window
+
+        # Each core can keep its convolution, decay and bias weights across requests.
+        reuse_weights = self.tuned_a5 and batch in WEIGHT_REUSE_BATCHES_BY_TOKENS.get(tokens, ())
+        conv = self.conv
+        conv_row = self.config[2][1]
+        # Group complete history rows so TileLang can transfer a head across several rows at once.
+        strided_history = self.tuned_a5 and batch > 1 and conv_row > 0 and conv.shape[0] % conv_row == 0
+        if strided_history:
+            conv = conv.view(-1, conv_row, 128)
+        middle = compile_verify(
+            *self.config,
+            tokens,
+            single_request=batch == 1,
+            simd=simd,
+            vector_checkpoint=self.tuned_a5 and batch == 1 and tokens <= 4,
+            reuse_weights=reuse_weights,
+            records_by_request=self._records_by_request,
+            strided_history=strided_history,
+        )
+        commit_caches = self._commit_caches if self._records_by_request else ()
+        middle(
+            projected,
+            f_gate,
+            g_gate,
+            self.cw,
+            conv,
+            self.state,
+            metadata,
+            self.a,
+            self.dt,
+            self.nw,
+            out,
+            self.corr,
+            self.kg,
+            *commit_caches,
+        )
+
+        return out
+
+
+def supports_fused_kda(layer, config: VllmConfig) -> bool:
+    return (
+        HAS_TILELANG
+        and get_current_hardware_profile().supports(HardwareCapability.TILELANG_KDA_VERIFY)
+        and layer.use_recoverssm
+        and layer.tp_size == layer.pcp_size == 1
+        and layer.projection_tp is None
+        and (layer.hidden_size, layer.num_heads, layer.head_dim, layer.conv_size) == (4096, 64, 128, 4)
+        and config.lora_config is None
+    )
+
+
+def try_fused_kda(
+    layer,
+    projected: torch.Tensor,
+    f_gate: torch.Tensor,
+    g_gate: torch.Tensor,
+    out: torch.Tensor,
+    metadata: GDNAttentionMetadata | None,
+    context: ForwardContext,
+) -> bool:
+    if (
+        context.cudagraph_runtime_mode != CUDAGraphMode.NONE
+        or not isinstance(metadata, GDNAttentionMetadata)
+        or metadata.num_prefills
+        or metadata.num_decodes
+        or not 1 <= metadata.num_spec_decodes <= _MAX_BATCH
+        or metadata.num_actual_tokens != projected.shape[0]
+        or projected.device.type != "npu"
+        or layer._merged_conv_weight is None
+        or torch.npu.is_current_stream_capturing()
+    ):
+        return False
+
+    batch = metadata.num_spec_decodes
+    tokens, remainder = divmod(metadata.num_actual_tokens, batch)
+    if remainder or not 2 <= tokens <= min(layer.num_spec + 1, _MAX_VERIFY_TOKENS):
+        return False
+    records = layer.recoverssm_records
+    assert records is not None
+    decay_cache, normalized_key_cache = records.decay_cache, records.normalized_key_cache
+    if decay_cache is None or normalized_key_cache is None:
+        return False
+    conv, state = layer.kv_cache
+    history = conv.size(-1 if layer._conv_state_dim_first else -2)
+    max_accepted = history - 2
+    if (
+        tokens > min(max_accepted, records.correction.size(2), records.key_gate.size(2))
+        or batch > min(records.correction.size(0), records.key_gate.size(0))
+        or not records.key_gate.is_contiguous()
+        or not decay_cache.is_contiguous()
+        or not normalized_key_cache.is_contiguous()
+    ):
+        return False
+    rows = metadata.num_actual_tokens
+    if (
+        projected.shape != (rows, 24896)
+        or f_gate.shape != (1, rows, 64, 128)
+        or g_gate.shape != (rows, 64, 128)
+        or out.shape != (1, rows, 64, 128)
+        or any(
+            t.dtype != torch.bfloat16 or t.device != conv.device or not t.is_contiguous()
+            for t in (projected, f_gate, g_gate, out)
+        )
+    ):
+        return False
+
+    binding = layer._fused_kda_binding
+    needs_binding = binding is None or binding[0] is not conv or binding[1] is not state or binding[2] is not records
+    if needs_binding and not FusedKDAVerify.supports_tuned_device(projected.device):
+        layer._enable_fused_kda = False
+        return False
+
+    cache_bounds = (conv.size(0), state.size(0), max_accepted)
+    packed = _get_fused_kda_inputs(context, metadata, tokens, cache_bounds)
+    if packed is None:
+        return False
+
+    if needs_binding:
+        try:
+            verify = FusedKDAVerify(layer, records_by_request=True)
+        except ValueError as exc:
+            logger.warning_once("GLM KDA TileLang cache binding rejected: %s", exc)
+            layer._enable_fused_kda = False
+            return False
+        binding = layer._fused_kda_binding = (conv, state, records, verify)
+
+    wait_for_kv_layer_from_connector(layer.prefix)
+    binding[3](projected, f_gate.view(rows, -1), g_gate.view(rows, -1), packed, out.view(rows, -1))
+    maybe_save_kv_layer_to_connector(layer.prefix, [])
+    return True
+
+
+def _get_fused_kda_inputs(
+    context: ForwardContext, metadata: GDNAttentionMetadata, tokens: int, cache_bounds: tuple[int, int, int]
+) -> torch.Tensor | None:
+    # ForwardContext is recreated for each step, even when metadata buffers are reused.
+    cache = context.additional_kwargs.setdefault(_PACKED_INPUTS_KEY, {})
+    key = (id(metadata), tokens, cache_bounds)
+    if key not in cache:
+        cache[key] = _prepare_fused_kda_inputs(metadata, tokens, cache_bounds)
+    return cache[key]
+
+
+def _prepare_fused_kda_inputs(
+    metadata: GDNAttentionMetadata, tokens: int, cache_bounds: tuple[int, int, int]
+) -> torch.Tensor | None:
+    batch = metadata.num_spec_decodes
+    indices = metadata.spec_state_indices_tensor
+    spec = getattr(metadata, "spec_decode_metadata", None)
+    if indices is None or spec is None:
+        return None
+    conv = spec.spec_causal_conv1d
+    pages = conv.cache_indices
+    if pages.ndim == 2:
+        pages = pages[:, 0]
+    positions = metadata.spec_query_start_loc
+    if (
+        positions is None
+        or positions.numel() != batch + 1
+        or indices.size(0) != batch
+        or pages.numel() != batch
+        or conv.num_accepted_tokens.numel() != batch
+    ):
+        return None
+    checkpoint = indices[:, 0]
+    accepted = conv.num_accepted_tokens
+    max_conv, max_state, max_accepted = cache_bounds
+    # Only real, uniform requests with allocated pages can enter this kernel.
+    # Check once per cache group, whose metadata is shared across its layers.
+    valid = (
+        ((pages > 0) & (pages < max_conv)).all()
+        & ((checkpoint > 0) & (checkpoint < max_state)).all()
+        & ((accepted >= 1) & (accepted <= max_accepted)).all()
+        & (positions[0] == 0)
+        & ((positions[1:] - positions[:-1]) == tokens).all()
+    )
+    if not valid.item():
+        return None
+    return torch.stack((pages, checkpoint, accepted)).to(torch.int32)

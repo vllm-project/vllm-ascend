@@ -367,7 +367,7 @@ def relative_error(actual: torch.Tensor, expected: torch.Tensor) -> float:
 )
 @torch.inference_mode()
 def test_fused_kda_matches_native_with_distinct_cache_pages(batch, tokens):
-    from vllm_ascend.ops.tilelang.megaKda.kda import FusedKDAVerify
+    from vllm_ascend.ops.tilelang.fused_kda import FusedKDAVerify
 
     torch.npu.set_device(0)
     config = KDAConfig(batch=batch, tokens=tokens)
@@ -477,7 +477,7 @@ def test_glm53_flash_fused_kda_serving_layout(monkeypatch, batch, tokens):
     from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 
     import vllm_ascend.models.glm5next.kda as model_kda
-    from vllm_ascend.ops.tilelang.megaKda import dispatch as fused_kda_dispatch
+    from vllm_ascend.ops.tilelang import fused_kda
 
     torch.npu.set_device(0)
     config = KDAConfig(batch=batch, tokens=tokens)
@@ -543,8 +543,8 @@ def test_glm53_flash_fused_kda_serving_layout(monkeypatch, batch, tokens):
         additional_kwargs={},
     )
     monkeypatch.setattr(model_kda, "get_forward_context", lambda: context)
-    monkeypatch.setattr(fused_kda_dispatch, "wait_for_kv_layer_from_connector", lambda *_: None)
-    monkeypatch.setattr(fused_kda_dispatch, "maybe_save_kv_layer_to_connector", lambda *_: None)
+    monkeypatch.setattr(fused_kda, "wait_for_kv_layer_from_connector", lambda *_: None)
+    monkeypatch.setattr(fused_kda, "maybe_save_kv_layer_to_connector", lambda *_: None)
     output = torch.empty_like(expected)
     assert layer._forward(native.x, output) is None
     assert layer._fused_kda_binding is not None

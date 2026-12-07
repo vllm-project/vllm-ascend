@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -11,7 +10,7 @@ import torch
 import vllm_ascend.models.glm5next.kda as model_kda
 from vllm_ascend.device.hardware import device_type_from_soc_version
 from vllm_ascend.device.hardware_profile import get_hardware_profile
-from vllm_ascend.ops.tilelang.megaKda import dispatch as fused_kda
+from vllm_ascend.ops.tilelang import fused_kda
 from vllm_ascend.utils import vllm_version_is
 
 
@@ -141,7 +140,7 @@ def test_fused_kda_reuses_binding_and_launches_one_verifier(monkeypatch):
     events = Mock()
     factory = Mock(return_value=events.verify)
     factory.supports_tuned_device.return_value = True
-    monkeypatch.setitem(sys.modules, "vllm_ascend.ops.tilelang.megaKda.kda", SimpleNamespace(FusedKDAVerify=factory))
+    monkeypatch.setattr(fused_kda, "FusedKDAVerify", factory)
     monkeypatch.setattr(fused_kda, "GDNAttentionMetadata", SimpleNamespace)
     monkeypatch.setattr(torch, "npu", SimpleNamespace(is_current_stream_capturing=lambda: False), raising=False)
     monkeypatch.setattr(fused_kda, "wait_for_kv_layer_from_connector", events.wait, raising=False)
