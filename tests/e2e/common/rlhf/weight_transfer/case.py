@@ -86,10 +86,10 @@ class WeightUpdateModelCase:
         ]
 
 
-def _step5_checkpoint_source(case: WeightUpdateModelCase, device: torch.device) -> WeightSource:
-    from tests.e2e.common.rlhf.weight_transfer.weight_source import IndexedCheckpointSource
+def _step5_weight_source(case: WeightUpdateModelCase, device: torch.device) -> WeightSource:
+    from tests.e2e.common.rlhf.weight_transfer.weight_source import Step5WeightSource
 
-    return IndexedCheckpointSource(case, device)
+    return Step5WeightSource(case, device)
 
 
 STEP5_VL_CASE = WeightUpdateModelCase(
@@ -119,7 +119,7 @@ STEP5_VL_CASE = WeightUpdateModelCase(
         },
         "vision_config": {"layers": 2},
     },
-    weight_source_factory=_step5_checkpoint_source,
+    weight_source_factory=_step5_weight_source,
     image_prompt=True,
     # 4608 tokens exceed the DSA selection budget of 512 eight-token regions.
     prompts=(tuple(range(1000, 5608)), "Explain why the sky is blue in one sentence:"),

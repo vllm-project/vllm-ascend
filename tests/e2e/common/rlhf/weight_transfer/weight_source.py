@@ -14,8 +14,8 @@ Synthetic model sources share the seeding scheme and tensor sampler:
     because Transformers has no ``deepseek_v41`` to enumerate; see the class
     docstring and ``_dsv41_fetch_header``.
 
-``IndexedCheckpointSource``
-    Reads tensors from an existing indexed safetensors checkpoint.
+``Step5WeightSource``
+    Generates the Step5 VL tensors from the reduced model configuration.
 """
 
 import contextlib
@@ -35,7 +35,6 @@ from typing import Any
 
 import regex as re
 import torch
-from safetensors import safe_open
 from transformers import AutoModelForCausalLM
 from vllm import envs
 from vllm.distributed.weight_transfer.base import ParamMeta, WeightSource
@@ -254,43 +253,6 @@ def _sampled_tensor(
     else:
         tensor = tensor.uniform_(-0.02, 0.02, generator=generator)
     return tensor.to(device=device, dtype=dtype)
-
-
-class IndexedCheckpointSource(WeightSource):
-    """Read an indexed safetensors checkpoint for the shared transfer transaction."""
-
-    case_id = "indexed-checkpoint"
-    seed = 0  # The case identifies the immutable, already materialised checkpoint.
-
-    def __init__(self, case: WeightUpdateModelCase, device: torch.device) -> None:
-        self.directory = Path(case.model).resolve()
-        self.device = device
-        index = self.directory / "model.safetensors.index.json"
-        self.entries = sorted(json.loads(index.read_text())["weight_map"].items())
-
-    def __iter__(self) -> Iterator[tuple[str, torch.Tensor]]:
-        return self.iter_full()
-
-    def iter_full(self) -> Iterator[tuple[str, torch.Tensor]]:
-        for name, shard in self.entries:
-            with safe_open(self.directory / shard, framework="pt") as handle:
-                yield name, handle.get_tensor(name).to(self.device)
-
-    @cached_property
-    def metadata(self) -> list[ParamMeta]:
-        result = []
-        for name, shard in self.entries:
-            with safe_open(self.directory / shard, framework="pt") as handle:
-                tensor = handle.get_slice(name)
-                result.append(ParamMeta(name, SAFETENSORS_DTYPES[tensor.get_dtype()], tuple(tensor.get_shape())))
-        return result
-
-    def write_checkpoint(self, directory: str | Path) -> None:
-        """Let the startup reference load the original files independently of iter_full."""
-        target = Path(directory).resolve()
-        target.mkdir(parents=True, exist_ok=True)
-        for entry in self.directory.iterdir():
-            (target / entry.name).symlink_to(entry.resolve(), target_is_directory=entry.is_dir())
 
 
 class FixedRandomWeightSource(WeightSource):
@@ -683,19 +645,47 @@ def _step5_tensor_specs(config: dict) -> Iterator[TensorSpec]:
     yield from params("", (hidden, width), "vit_large_projector.weight")
 
 
-def write_step5_checkpoint(directory: Path, case: WeightUpdateModelCase) -> None:
-    """Materialize the reduced checkpoint in this test's temporary directory."""
+def prepare_step5_assets(directory: Path, case: WeightUpdateModelCase) -> None:
+    """Prepare the reduced config and pinned tokenizer shared by both servers."""
     download_modelscope_assets(directory, case.model, STEP5_ASSET_REVISION, STEP5_ASSET_HASHES)
     config_path = directory / "config.json"
     config = json.loads(config_path.read_text())
     _update_checkpoint_config(config, case.hf_overrides)
     config_path.write_text(json.dumps(config))
-    tensors = sample_checkpoint_tensors(
-        _step5_tensor_specs(config),
-        norm_suffixes=("norm.weight", "ln_pre.weight", "ln_1.weight", "ln_2.weight"),
-        constant_suffixes={".gamma": 0.1, ".ssmax_s": 1.0, ".bias": 0.0},
-    )
-    _write_sharded_safetensors(directory, tensors, shard_limit=256 << 20)
+
+
+class Step5WeightSource(WeightSource):
+    """Generate identical CPU-sampled weights for startup loading and IPC."""
+
+    seed = FIXED_WEIGHT_SEED
+
+    def __init__(self, case: WeightUpdateModelCase, device: torch.device) -> None:
+        self.case_id = case.id
+        self.device = device
+        self.asset_dir = Path(case.model)
+        config = json.loads((self.asset_dir / "config.json").read_text())
+        self.specs = sorted(_step5_tensor_specs(config), key=lambda spec: spec.name)
+
+    @cached_property
+    def metadata(self) -> list[ParamMeta]:
+        return [ParamMeta(spec.name, spec.dtype, spec.shape) for spec in self.specs]
+
+    def _cpu_tensors(self) -> Iterator[tuple[str, torch.Tensor]]:
+        return sample_checkpoint_tensors(
+            iter(self.specs),
+            norm_suffixes=("norm.weight", "ln_pre.weight", "ln_1.weight", "ln_2.weight"),
+            constant_suffixes={".gamma": 0.1, ".ssmax_s": 1.0, ".bias": 0.0},
+        )
+
+    def iter_full(self) -> Iterator[tuple[str, torch.Tensor]]:
+        for name, tensor in self._cpu_tensors():
+            yield name, tensor.to(self.device)
+
+    def write_checkpoint(self, directory: str | Path) -> None:
+        target = Path(directory)
+        target.mkdir(parents=True, exist_ok=True)
+        _copy_checkpoint_assets(self.asset_dir, target)
+        _write_sharded_safetensors(target, self._cpu_tensors(), shard_limit=256 << 20)
 
 
 def download_modelscope_assets(output: Path, repository: str, revision: str, hashes: dict[str, str]) -> None:

@@ -4,12 +4,22 @@
 
 from dataclasses import replace
 
-from tests.e2e.common.rlhf.weight_transfer.case import STEP5_VL_CASE
+import pytest
+
+from tests.e2e.common.rlhf.weight_transfer.case import STEP5_VL_CASE, WeightUpdateModelCase, pytest_model_cases
 from tests.e2e.common.rlhf.weight_transfer.npu_ipc import run_npu_ipc_weight_transfer_transaction
-from tests.e2e.common.rlhf.weight_transfer.weight_source import write_step5_checkpoint
+from tests.e2e.common.rlhf.weight_transfer.weight_source import prepare_step5_assets
 
 
-def test_step5_vl_ipc_unpacked(tmp_path):
-    write_step5_checkpoint(tmp_path, STEP5_VL_CASE)
-    case = replace(STEP5_VL_CASE, model=str(tmp_path), id=f"{STEP5_VL_CASE.id}:{tmp_path}")
-    run_npu_ipc_weight_transfer_transaction(case, packed=False, reload_mode="layerwise")
+@pytest.fixture
+def case(request, tmp_path) -> WeightUpdateModelCase:
+    model_case = request.param
+    prepare_step5_assets(tmp_path, model_case)
+    return replace(model_case, model=str(tmp_path))
+
+
+@pytest.mark.parametrize(
+    ("case", "packed"), pytest_model_cases("npu_ipc", model_cases=(STEP5_VL_CASE,)), indirect=["case"]
+)
+def test_step5_vl_ipc_unpacked(case: WeightUpdateModelCase, packed: bool):
+    run_npu_ipc_weight_transfer_transaction(case, packed, reload_mode="layerwise")
