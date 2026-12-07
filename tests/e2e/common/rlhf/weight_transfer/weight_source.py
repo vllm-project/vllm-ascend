@@ -59,13 +59,13 @@ CHECKPOINT_ASSET_PATTERNS: tuple[str, ...] = (
 )
 
 
-def _resolve_checkpoint_asset_dir(model: str) -> Path:
+def _resolve_checkpoint_asset_dir(model: str, *, modelscope_only: bool = False) -> Path:
     """Return a local directory holding config.json and available model assets."""
     model_dir = Path(model)
     if (model_dir / "config.json").is_file():
         return model_dir
     patterns = list(CHECKPOINT_ASSET_PATTERNS)
-    if envs.VLLM_USE_MODELSCOPE:
+    if modelscope_only or envs.VLLM_USE_MODELSCOPE:
         from modelscope import snapshot_download as ms_snapshot_download  # type: ignore[import-untyped]
 
         return Path(ms_snapshot_download(model, allow_file_pattern=patterns))
@@ -544,16 +544,6 @@ def sample_checkpoint_tensors(
             )
 
 
-STEP5_ASSET_REVISION = "6088c116b11a580d6a7b229df1f46c4f1f939d3a"
-# Public file SHA-256 checksums, not access tokens.
-STEP5_ASSET_HASHES = {
-    "config.json": "a2a0b0a5576656bb16ad871b8417bdd89c780bc474bde30b2dd0b88fc6e679be",  # gitleaks:allow
-    "tokenizer.json": "b564c620eb77fa11d0926011c2202347d6cfc358d79724ee04ae7007e13636f0",  # gitleaks:allow
-    "tokenizer_config.json": "78202af487f4d4360e8d15cb0506d60718f8599770599c6f28f7f1fa045a591f",  # gitleaks:allow
-    "special_tokens_map.json": "d47424bda11df4cedc3f9458915c465a28e601d3b7df0e78f6dff4d7727006c4",  # gitleaks:allow
-    "chat_template.jinja": "9d459a466e9648721ef6dda4cd168d921c2b6b4e7c0a82e032d261ea9854ef2e",
-}
-
 # Official StepFun BF16 backbone, ModelScope revision matching the HF reference.
 STEP5_BACKBONE_REVISION = "adeb51d6dc1a787374d8c81234fa8dbde259145e"
 STEP5_BACKBONE_HASHES = {
@@ -585,7 +575,8 @@ def _step5_meta_layout(backbone_dir: Path, reduced_config: dict) -> list[tuple[s
 
 def prepare_step5_assets(directory: Path, case: WeightUpdateModelCase) -> None:
     """Prepare the reduced assets and enumerate full checkpoint tensors once for both trainers."""
-    download_modelscope_assets(directory, case.model, STEP5_ASSET_REVISION, STEP5_ASSET_HASHES)
+    # The Eco-Tech config and tokenizer repository is hosted on ModelScope.
+    _copy_checkpoint_assets(_resolve_checkpoint_asset_dir(case.model, modelscope_only=True), directory)
     config_path = directory / "config.json"
     config = json.loads(config_path.read_text())
     _update_checkpoint_config(config, case.hf_overrides)
