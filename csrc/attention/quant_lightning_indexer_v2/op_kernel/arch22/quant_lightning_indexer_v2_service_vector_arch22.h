@@ -1331,8 +1331,7 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::ProcessLD()
     AscendC::DataCopyExtParams indexValueParams;
     // P3: 每列表搬运/间距按实际 topk 对宽 (vec1ResGm 内相邻列表间距 = 3 对宽)
     indexValueParams.blockLen = topkPairWidth_ * sizeof(int32_t); // bytes
-    // For a GM source, srcStride is the byte gap between consecutive copied blocks.
-    indexValueParams.srcStride = (s1BaseSize_ - 1U) * topkPairWidth_ * sizeof(int32_t);
+    indexValueParams.srcStride = 0;
     indexValueParams.dstStride = 0;
 
     uint32_t ldProWorkspaceNum = ldInfo_.workspaceNum;
@@ -1384,8 +1383,8 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::ProcessLD()
             srcList.src4 = curValueIdxUb[3 * topkPairWidth_];
             MrgSort(tmpUb, srcList, params);
             PipeBarrier<PIPE_V>();
-            DataCopy(curValueIdxUb, tmpUb, topkPairWidth_);
-            PipeBarrier<PIPE_V>();
+            // Keep the accumulator copy on the vector pipe for the next merge.
+            QLIV2ServiceVec::VecCopyExact(curValueIdxUb, tmpUb, topkPairWidth_);
         }
 
         // 处理不等于4的部分
@@ -1395,10 +1394,13 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::ProcessLD()
                 static_cast<uint64_t>(ldInfo_.workspaceIdx) * s1BaseSize_ * topkPairWidth_ +
                 static_cast<uint64_t>(ldProcessNum * (ldProcessLen - 1) + 1) * s1BaseSize_ * topkPairWidth_ +
                 static_cast<uint64_t>(ldInfo_.mStart + j) * topkPairWidth_;
-            indexValueParams.blockCount = ldTailLen;
             SetWaitFlag<HardEvent::V_MTE2>(HardEvent::V_MTE2);
-            AscendC::DataCopyPad(curValueIdxUb[valueOffset], vec1ResGm[wsOffsetTail], indexValueParams,
-                                 indexValuePadParams);
+            // Read each non-contiguous workspace slot into the next merge input.
+            for (uint32_t k = 0; k < ldTailLen; k++) {
+                uint64_t segSlot = wsOffsetTail + static_cast<uint64_t>(k) * s1BaseSize_ * topkPairWidth_;
+                AscendC::DataCopyPad(curValueIdxUb[valueOffset + k * topkPairWidth_], vec1ResGm[segSlot],
+                                     indexValueParams, indexValuePadParams);
+            }
             SetWaitFlag<HardEvent::MTE2_V>(HardEvent::MTE2_V);
             AscendC::MrgSort4Info params;
             params.elementLengths[0] = topkWidth_;
@@ -1421,8 +1423,8 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::ProcessLD()
             PipeBarrier<PIPE_V>();
             MrgSort(tmpUb, srcList, params);
             PipeBarrier<PIPE_V>();
-            DataCopy(curValueIdxUb, tmpUb, topkPairWidth_);
-            PipeBarrier<PIPE_V>();
+            // Keep the accumulator copy on the vector pipe for the next merge.
+            QLIV2ServiceVec::VecCopyExact(curValueIdxUb, tmpUb, topkPairWidth_);
         }
 
         // 搬出 (P3: Extract repeat = topkWidth_/32, 每 repeat 消费 32 对)

@@ -92,3 +92,18 @@ def _check_native_dispatch(fake):
                 assert indices.device.type == scores.device.type == device
                 if fake:
                     assert isinstance(indices, FakeTensor) and isinstance(scores, FakeTensor)
+
+
+@pytest.mark.parametrize("mode", ["meta", "fake"])
+def test_qli_v2_native_dispatch(mode):
+    result = subprocess.run(
+        [sys.executable, __file__, mode],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+if __name__ == "__main__":
+    _check_native_dispatch(sys.argv[1] == "fake")
