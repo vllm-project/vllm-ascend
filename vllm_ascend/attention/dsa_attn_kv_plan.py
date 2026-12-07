@@ -78,7 +78,6 @@ def is_a5_bf16_kv_enabled(vllm_config) -> bool:
 
 DSA_COMPRESSOR_SLOT_MAPPING_FLAT = 1
 DSA_COMPRESSOR_SLOT_MAPPING_BLOCK_OFFSET = 2
-CANN_SHARED_KV_WINDOW_SIZE = 128
 
 
 @triton.jit(do_not_specialize=["tokens", "width"])
@@ -232,7 +231,7 @@ class DsaAttnKvPlan:
         )
 
 
-def get_dsa_attn_kv_plan(vllm_config, compress_ratio: int = 1, *, legacy_sharedkv: bool = False) -> DsaAttnKvPlan:
+def get_dsa_attn_kv_plan(vllm_config, compress_ratio: int = 1) -> DsaAttnKvPlan:
     """Select a cache plan by hardware, dtype and the layer compression ratio."""
     if is_turboquant(vllm_config) and compress_ratio == 4:
         return DsaAttnKvPlan(
@@ -249,12 +248,7 @@ def get_dsa_attn_kv_plan(vllm_config, compress_ratio: int = 1, *, legacy_sharedk
             applies_sparse_attn_runtime_kwargs=True,
         )
     if not _supports_dsv4_compressed_cache():
-        hf_config = getattr(getattr(vllm_config, "model_config", None), "hf_config", None)
-        use_cann = (
-            not legacy_sharedkv
-            and get_current_hardware_profile().supports(HardwareCapability.DSA_CANN_SHARED_KV)
-            and getattr(hf_config, "sliding_window", CANN_SHARED_KV_WINDOW_SIZE) == CANN_SHARED_KV_WINDOW_SIZE
-        )
+        use_cann = get_current_hardware_profile().supports(HardwareCapability.DSA_CANN_SHARED_KV)
         return DsaAttnKvPlan(
             uses_sparse_flash_mla=False,
             uses_kv_compress_epilog=False,

@@ -100,21 +100,16 @@ def test_non_a5_plan_preserves_shared_kv_runtime_kwargs():
 
 
 @pytest.mark.parametrize("device", [AscendDeviceType.A2, AscendDeviceType.A3])
-def test_sharedkv_switches_attention_and_metadata_together(device):
+@pytest.mark.parametrize("window", [128, 129])
+@pytest.mark.parametrize("ratio", [1, 4, 128])
+def test_sharedkv_switches_attention_and_metadata_together(device, window, ratio):
     with _on(device):
         config = _config(True)
-        config.model_config = SimpleNamespace(hf_config=SimpleNamespace(sliding_window=128))
-        plan = get_dsa_attn_kv_plan(config)
-        fallback = get_dsa_attn_kv_plan(config, legacy_sharedkv=True)
-        config.model_config.hf_config.sliding_window = 129
-        assert get_dsa_attn_kv_plan(config) == fallback
+        config.model_config = SimpleNamespace(hf_config=SimpleNamespace(sliding_window=window))
+        plan = get_dsa_attn_kv_plan(config, ratio)
     assert (plan.sparse_attn_op, plan.sparse_attn_metadata_op) == (sharedkv_flash_mla, sharedkv_flash_mla_metadata)
-    assert (fallback.sparse_attn_op, fallback.sparse_attn_metadata_op) == (
-        torch.ops._C_ascend.npu_sparse_attn_sharedkv,
-        torch.ops._C_ascend.npu_sparse_attn_sharedkv_metadata,
-    )
-    assert plan.layout_kv == "PA_BBND" and fallback.layout_kv == "PA_ND"
-    assert plan.requires_block_offset_slots and fallback.requires_block_offset_slots
+    assert plan.layout_kv == "PA_BBND"
+    assert plan.requires_block_offset_slots
 
 
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])

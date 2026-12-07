@@ -368,7 +368,7 @@ def test_draft_swa_and_sas_share_attention_task():
     builder = _make_builder(1, num_speculative_tokens=3)
     builder.enable_dspark_device_metadata(max_num_tokens=16)
     assert builder.dspark_swa_indices_buffer is not None
-    sas_result = torch.arange(SAS_METADATA_BUFFER_SIZE, dtype=torch.int32)
+    sas_result = torch.arange(builder.sas_metadata_buffer_size, dtype=torch.int32)
     metadata_op = MagicMock(return_value=sas_result)
     plan = _mock_dsa_kv_plan(
         get_dsa_sparse_attn_metadata_kwargs={},
@@ -875,7 +875,6 @@ def test_sharedkv_draft_uses_request_positions_and_full_sequence_length(deferred
                 for task in builder.take_device_metadata_tasks():
                     task.run()
     kwargs = raw_metadata.call_args.kwargs
-    assert req.sharedkv_plan is plan
     assert kwargs["ori_mask_mode"] == 0
     assert kwargs["ori_topk_length"] is req.ori_topk_length
     assert kwargs["ori_topk"] == req.dspark_swa_indices.shape[-1]
@@ -884,32 +883,6 @@ def test_sharedkv_draft_uses_request_positions_and_full_sequence_length(deferred
     expected = torch.arange(128, 261, dtype=torch.int32).expand(5, -1)
     torch.testing.assert_close(req.dspark_swa_indices[:, 0, :133], expected)
     assert torch.all(req.dspark_swa_indices[:, 0, 133:] == -1)
-
-
-@pytest.mark.parametrize(
-    ("vision_ranges", "causal", "ratio", "expected_legacy"),
-    [
-        (None, True, 4, False),
-        ({0: [(0, 1)]}, True, 4, True),
-        (None, False, 1, False),
-        (None, False, 128, True),
-    ],
-)
-def test_sharedkv_batch_picks_one_compatible_pair(vision_ranges, causal, ratio, expected_legacy):
-    common = SimpleNamespace(causal=causal, mm_req_doc_ranges=vision_ranges)
-    cann = _mock_dsa_kv_plan(get_dsa_sparse_attn_metadata_op=sharedkv_flash_mla_metadata)
-    legacy = _mock_dsa_kv_plan()
-    with patch(
-        "vllm_ascend.attention.dsa_v1.get_dsa_attn_kv_plan",
-        side_effect=lambda config, ratio=1, *, legacy_sharedkv=False: legacy if legacy_sharedkv else cann,
-    ):
-        builder = _make_builder(ratio)
-        hf_config = builder.model_config.hf_config
-        hf_config.sliding_window = 128
-        hf_config.vision_n_layers = 1
-        hf_config.vision_max_n_token = 8
-        selected = builder._sharedkv_plan_for_batch(common, has_prefill=causal)
-    assert selected is (legacy if expected_legacy else cann)
 
 
 def test_build_reuses_batched_slot_values_in_persistent_buffer():
