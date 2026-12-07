@@ -96,17 +96,17 @@ jobs:
     env:
       GH_TOKEN: ${{ secrets.PAT_TOKEN }}
     steps:
-      - name: Checkout the install action
+      - name: Checkout the install script
         uses: actions/checkout@v7
         with:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
           sparse-checkout: |
-            .github/actions/install-main2main-flow
+            .github/workflows/scripts/install_main2main_flow.sh
           sparse-checkout-cone-mode: false
 
       - name: Install main2main_flow
-        uses: ./.github/actions/install-main2main-flow
+        run: bash .github/workflows/scripts/install_main2main_flow.sh
 
       - name: Find conflicting submitter-dev main2main PRs
         id: discover
@@ -133,17 +133,17 @@ jobs:
       ACTOR: ${{ github.event.client_payload.github.payload.comment.user.login }}
       ARGS: ${{ github.event.client_payload.slash_command.args.all }}
     steps:
-      - name: Checkout the install action
+      - name: Checkout the install script
         uses: actions/checkout@v7
         with:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
           sparse-checkout: |
-            .github/actions/install-main2main-flow
+            .github/workflows/scripts/install_main2main_flow.sh
           sparse-checkout-cone-mode: false
 
       - name: Install main2main_flow
-        uses: ./.github/actions/install-main2main-flow
+        run: bash .github/workflows/scripts/install_main2main_flow.sh
 
       - name: Authorize and validate
         id: auth
