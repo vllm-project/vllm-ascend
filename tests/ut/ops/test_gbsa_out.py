@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
+import sys
 from pathlib import Path
 from types import ModuleType
-import sys
 from unittest.mock import Mock
 
 import pytest
