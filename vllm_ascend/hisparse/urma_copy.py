@@ -19,10 +19,12 @@ class Frame:
         self.capacity = capacity
         bins = (capacity + MAX_BATCH - 1) // MAX_BATCH
         used = 20 * capacity + 4 * bins
-        self.cpu, self.npu = cpu[:used], npu[:used]
-        self.sources, self.destinations, self.lengths, self.counts = (
-            tensor.numpy() for tensor in self.columns(self.cpu)
-        )
+        self.npu = npu[:used]
+        if cpu is not None:
+            self.cpu = cpu[:used]
+            self.sources, self.destinations, self.lengths, self.counts = (
+                tensor.numpy() for tensor in self.columns(self.cpu)
+            )
         src, dst, sizes, counts = self.columns(self.npu)
         self.batches = [
             (src[i : i + MAX_BATCH], dst[i : i + MAX_BATCH], sizes[i : i + MAX_BATCH], counts[j : j + 1])
@@ -67,16 +69,18 @@ class Resources:
         if len(set(pointers)) != len(pointers):
             raise RuntimeError("AICPU prefetch requires distinct ACL streams for its transport lanes")
         self.frames = {}
+        self.device_banks = {}
         self.workspaces = set()
         self.device = device
 
     def close(self):
-        if self.workspaces:
+        if self.workspaces or self.device_banks:
             torch.npu.synchronize(self.device)
             for workspace in self.workspaces:
                 workspace.mapping.close()
             self.workspaces.clear()
         self.frames.clear()
+        self.device_banks.clear()
 
     def reserve(self, capacity):
         if capacity not in self.frames:
@@ -92,6 +96,19 @@ class Resources:
                 ]
                 for _ in range(3)
             ]
+
+    def device_bank(self, stream, capacity):
+        # Every group waits for all three payloads on its producer stream
+        # before a later producer task on that stream can overwrite the bank.
+        # Distinct producers have distinct banks. Model graph replays are ordered.
+        key = (sync._pointer(stream), capacity)
+        if key not in self.device_banks:
+            slots = _lane_capacity(capacity, sync.SHARDS)
+            packet_bytes = 20 * slots + 4 * ((slots + MAX_BATCH - 1) // MAX_BATCH)
+            packet_stride = (packet_bytes + 63) // 64 * 64
+            bank = torch.empty((3, sync.SHARDS, packet_stride), dtype=torch.uint8, device=self.device)
+            self.device_banks[key] = bank
+        return self.device_banks[key]
 
 
 def _lane_capacity(rows, lanes):
@@ -143,5 +160,37 @@ def capture(ws, rows, k, layouts, bindings, stream, prepare_spans):
                 event = torch.npu.Event()
                 event.record(lane)
                 events[layer].append(event)
+    ticket.payload_events = events
+    return ticket
+
+
+def capture_device(ws, rows, topk, bindings, stream, build):
+    """Build all packets once on the producer, then launch the existing eight lanes."""
+    streams = ws.payload.streams
+    producer = sync._pointer(stream)
+    if any(sync._pointer(lane) == producer for lane in streams):
+        raise RuntimeError("The plan producer shares an ACL stream with an AICPU prefetch lane")
+    if producer != ws.bank_producer:
+        raise RuntimeError("The producer differs from the stream that owns the descriptor bank")
+    bank = ws.bank
+    slots = _lane_capacity(rows * topk, len(streams))
+    build(bank, slots)
+    descriptor_ready = torch.npu.Event()
+    descriptor_ready.record(stream)
+    ticket = sync.capture_device_waits(stream)
+    ticket.descriptor_ready = descriptor_ready
+    events = [[] for _ in bindings]
+    for shard, lane in enumerate(streams):
+        lane.wait_event(descriptor_ready)
+        with torch.npu.stream(lane):
+            for layer, (arena, *_addresses) in enumerate(bindings):
+                frame = Frame(None, bank[layer, shard], slots)
+                for args in frame.batches:
+                    rc = arena.sparse_copy(*args, frame.npu.device)
+                    if rc != 0:
+                        raise RuntimeError(f"A5 AICPU follower {layer + 2} lane {shard} sparse_copy returned {rc}")
+                finished = torch.npu.Event()
+                finished.record(lane)
+                events[layer].append(finished)
     ticket.payload_events = events
     return ticket

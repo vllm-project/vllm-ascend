@@ -94,7 +94,7 @@ class UpdatableGraph(torch.npu.NPUGraph):
 
     def reset(self):
         super().reset()
-        if self._arm_urma_replay is not None:
+        if self._arm_urma_replay is not None or hasattr(self, "_urma_device_waits"):
             from vllm_ascend.hisparse.urma_sync import close_graph
 
             close_graph(self)

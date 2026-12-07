@@ -22,6 +22,23 @@ int a5_export_compact_plan(void* stream, void* source, void* destination,
                            void* counts, void* mapped_host, uint64_t mailbox_bytes,
                            uint32_t rows, uint32_t topk);
 
+struct UrmaLayerLayout {
+    uint64_t host_base;
+    uint64_t hot_base;
+    uint64_t host_rows;
+    uint64_t hot_rows;
+    uint64_t hot_stride;
+    uint32_t width;
+    uint32_t page;
+};
+
+// bank contains 24 packets in [layer][lane] order, each packet_stride bytes.
+// Within a packet the columns are uint64 src[slots], uint64 dst[slots],
+// uint32 len[slots], and one uint32 count per 65536 records.
+int a5_build_urma_descriptors(void* stream, void* source, void* destination, void* counts, void* bank,
+                              uint32_t rows, uint32_t topk, uint32_t slots, uint64_t packet_stride,
+                              uint64_t zero_base, const struct UrmaLayerLayout* layouts);
+
 // The launch returns submission status. Order Host access after a
 // completion event and wait for the Host reader before reusing the mailbox.
 

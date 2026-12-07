@@ -187,18 +187,61 @@ class CapturedCopyTest(unittest.TestCase):
     def test_join_covers_every_lane_for_each_consumer(self):
         from vllm_ascend.hisparse import urma_sync as fs
 
-        ticket = object.__new__(fs.Ticket)
         producer = NS(stream_id=1, device="npu:0", wait_event=lambda e: waits.append(e))
-        ticket._recorded = 0
-        ticket.layers = 3
-        ticket._copy_stream_id = 1
-        ticket.flags = NS(device=producer.device)
+        ticket = fs.LayerWaits(producer)
         waits = []
         ticket.payload_events = [[(layer, lane) for lane in range(8)] for layer in range(3)]
         with patch.object(fs, "capturing", return_value=True):
             for layer in range(3):
                 ticket.wait_layer(layer, producer)
                 self.assertEqual(waits[layer * 8 :], ticket.payload_events[layer])
+
+    def test_device_packets_need_no_host_replay_hook(self):
+        from vllm_ascend.hisparse import urma_sync as fs
+
+        class Event:
+            def record(self, stream):
+                self.stream = stream.index
+                trace.append(("record", stream.index))
+
+        trace = []
+        device = torch.device("cpu")
+        producer = NS(
+            npu_stream=99,
+            stream_id=99,
+            index=99,
+            device=device,
+            wait_event=lambda event: trace.append(("join", event.stream)),
+        )
+        lanes = tuple(
+            NS(npu_stream=i + 1, index=i, wait_event=lambda event: trace.append(("ready", event.stream)))
+            for i in range(8)
+        )
+        bank = torch.empty((3, 8, 64), dtype=torch.uint8)
+        resources = NS(streams=lanes)
+        arena = NS(sparse_copy=lambda *_: trace.append(("copy",)) or 0)
+        graph = NS(_arm_urma_replay=None)
+        npu = NS(Event=Event, stream=lambda _: contextlib.nullcontext())
+        with (
+            patch.object(torch, "npu", npu, create=True),
+            patch.object(fs, "_acl", side_effect=AssertionError("unexpected Host handshake")),
+            fs.capture_scope(graph, require_arm_hook=True),
+        ):
+            build = lambda memory, slots: trace.append(("build", memory.data_ptr(), slots))
+            workspace = NS(payload=resources, bank=bank, bank_producer=99)
+            ticket = cc.capture_device(workspace, 2, 8, [(arena,)] * 3, producer, build)
+            for layer in range(3):
+                ticket.wait_layer(layer, producer)
+        self.assertIsNone(graph._arm_urma_replay)
+        self.assertEqual(graph._urma_device_waits, (ticket,))
+        self.assertEqual(ticket.descriptor_ready.stream, 99)
+        fs.close_graph(graph)
+        self.assertFalse(hasattr(graph, "_urma_device_waits"))
+        self.assertEqual(trace[:2], [("build", bank.data_ptr(), 2), ("record", 99)])
+        for lane in range(8):
+            offset = 2 + 7 * lane
+            self.assertEqual(trace[offset : offset + 7], [("ready", 99)] + [("copy",), ("record", lane)] * 3)
+        self.assertEqual(trace[-24:], [("join", lane) for lane in range(8)] * 3)
 
 
 if __name__ == "__main__":

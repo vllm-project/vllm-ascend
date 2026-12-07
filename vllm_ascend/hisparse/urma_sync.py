@@ -23,6 +23,7 @@ import torch
 
 _SCOPE = threading.local()
 _GRAPH_ATTR = "_urma_prefetch_slots"
+_DEVICE_WAITS_ATTR = "_urma_device_waits"
 _FLAG_STRIDE = 64  # Give each independently updated uint64 its own line.
 _EQ = 1  # ACL_STREAM_WAIT_VALUE_EQ, as defined in acl_rt.h.
 _TIMEOUT_MS = 120_000
@@ -87,38 +88,47 @@ def _pointer(stream) -> int:
     return ptr
 
 
-class Ticket:
-    def __init__(self, copy_stream, prepare: Callable, layers: int) -> None:
-        if layers != 3 or not callable(prepare):
-            raise ValueError("Expected three followers and a per-replay plan callback")
-        self.prepare = prepare
-        self.layers = layers
-        self._recorded = 0
-        self.context = _acl().get_pointer("aclrtGetCurrentContext")
-        self.payload_events = None
-        self.flags = torch.empty(
-            (1 + (layers + 1) * SHARDS) * _FLAG_STRIDE, dtype=torch.uint8, device=copy_stream.device
-        )
-        self.base = self.flags.data_ptr()
-        self._copy_stream_id = copy_stream.stream_id
-        if self.base % 8:
-            raise RuntimeError("Unaligned follower synchronization flags")
+class LayerWaits:
+    """Use the same per-layer completion waits for either descriptor backend."""
 
-    def completion_flag(self, layer: int, shard: int) -> int:
-        # Three host descriptor-ready flags and one device reuse acknowledgement per lane.
-        return self.base + (1 + layer * SHARDS + shard) * _FLAG_STRIDE
+    layers = 3
+
+    def __init__(self, copy_stream) -> None:
+        self._recorded = 0
+        self.payload_events = None
+        self._copy_stream_id = copy_stream.stream_id
+        self._device = copy_stream.device
 
     def wait_layer(self, layer: int, copy_stream) -> None:
         """Capture H2D completion immediately before the existing layer-ready event."""
         if not capturing() or layer != self._recorded or not 0 <= layer < self.layers:
             raise RuntimeError(f"Unexpected follower stage {layer}, expected {self._recorded}")
-        if copy_stream.stream_id != self._copy_stream_id or copy_stream.device != self.flags.device:
+        if copy_stream.stream_id != self._copy_stream_id or copy_stream.device != self._device:
             raise RuntimeError("The follower stage must use its group's producer stream")
         if self.payload_events is None:
             raise RuntimeError("Missing AICPU follower payload events")
         for event in self.payload_events[layer]:
             copy_stream.wait_event(event)
         self._recorded += 1
+
+
+class Ticket(LayerWaits):
+    def __init__(self, copy_stream, prepare: Callable, layers: int) -> None:
+        if layers != self.layers or not callable(prepare):
+            raise ValueError("Expected three followers and a per-replay plan callback")
+        super().__init__(copy_stream)
+        self.prepare = prepare
+        self.context = _acl().get_pointer("aclrtGetCurrentContext")
+        self.flags = torch.empty(
+            (1 + (layers + 1) * SHARDS) * _FLAG_STRIDE, dtype=torch.uint8, device=copy_stream.device
+        )
+        self.base = self.flags.data_ptr()
+        if self.base % 8:
+            raise RuntimeError("Unaligned follower synchronization flags")
+
+    def completion_flag(self, layer: int, shard: int) -> int:
+        # Three host descriptor-ready flags and one device reuse acknowledgement per lane.
+        return self.base + (1 + layer * SHARDS + shard) * _FLAG_STRIDE
 
     def _transfer(self, stream: int, lanes) -> None:
         acl = _acl()
@@ -134,7 +144,7 @@ class Ticket:
 class _Captured:
     def __init__(self, graph) -> None:
         self.graph = graph
-        self.tickets: list[Ticket] = []
+        self.tickets: list[LayerWaits] = []
 
 
 def capturing() -> bool:
@@ -149,7 +159,7 @@ def capture_scope(graph, *, require_arm_hook: bool = False) -> Iterator[None]:
             raise RuntimeError("Nested follower captures on different graphs")
         yield
         return
-    if getattr(graph, _GRAPH_ATTR, None) is not None:
+    if hasattr(graph, _GRAPH_ATTR) or hasattr(graph, _DEVICE_WAITS_ATTR):
         raise RuntimeError("The follower graph already has a capture")
     group = _Captured(graph)
     _SCOPE.active = group
@@ -157,12 +167,16 @@ def capture_scope(graph, *, require_arm_hook: bool = False) -> Iterator[None]:
         yield
         if any(t._recorded != t.layers for t in group.tickets):
             raise RuntimeError("Missing follower completion wait during graph capture")
-        if group.tickets:
+        host_tickets = tuple(ticket for ticket in group.tickets if isinstance(ticket, Ticket))
+        device_waits = tuple(ticket for ticket in group.tickets if not isinstance(ticket, Ticket))
+        if host_tickets:
             if require_arm_hook and not getattr(graph, "_urma_prefetch_replay_hook", False):
                 raise RuntimeError(f"Missing follower replay hook on {type(graph).__qualname__}")
-            setattr(graph, _GRAPH_ATTR, (tuple(group.tickets), False))
+            setattr(graph, _GRAPH_ATTR, (host_tickets, False))
             if getattr(graph, "_urma_prefetch_replay_hook", False):
                 graph._arm_urma_replay = arm_replay
+        if device_waits:
+            setattr(graph, _DEVICE_WAITS_ATTR, device_waits)
     finally:
         del _SCOPE.active
 
@@ -174,6 +188,14 @@ def publish_group(copy_stream, *, prepare: Callable, layers: int = 3) -> Ticket:
     ticket = Ticket(copy_stream, prepare, layers)
     _SCOPE.active.tickets.append(ticket)
     _acl().write(ticket.base, 1, _pointer(copy_stream))
+    return ticket
+
+
+def capture_device_waits(copy_stream) -> LayerWaits:
+    if not capturing():
+        raise RuntimeError("Device descriptor prefetch requires a tracked FULL capture")
+    ticket = LayerWaits(copy_stream)
+    _SCOPE.active.tickets.append(ticket)
     return ticket
 
 
@@ -299,6 +321,8 @@ def close_graph(graph) -> None:
         delattr(graph, _GRAPH_ATTR)
         if getattr(graph, "_urma_prefetch_replay_hook", False):
             graph._arm_urma_replay = None
+    if hasattr(graph, _DEVICE_WAITS_ATTR):
+        delattr(graph, _DEVICE_WAITS_ATTR)
 
 
 def close_workers() -> None:

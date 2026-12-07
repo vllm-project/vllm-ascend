@@ -12,13 +12,37 @@ import numpy as np
 import torch
 
 from vllm_ascend.hisparse import urma_sync
-from vllm_ascend.hisparse.urma_copy import Resources, capture
+from vllm_ascend.hisparse.urma_copy import Resources, capture, capture_device
 
 _transports = weakref.WeakSet()
 _ZERO = np.iinfo(np.uintp).max
 _EMPTY = np.empty(0, dtype=np.uintp)
 _EMPTY.flags.writeable = False
 _EMPTY_SHARD = (_EMPTY, _EMPTY, _EMPTY)
+
+
+class _LayerLayout(C.Structure):
+    _fields_ = [
+        ("host_base", C.c_uint64),
+        ("hot_base", C.c_uint64),
+        ("host_rows", C.c_uint64),
+        ("hot_rows", C.c_uint64),
+        ("hot_stride", C.c_uint64),
+        ("width", C.c_uint32),
+        ("page", C.c_uint32),
+    ]
+
+
+@lru_cache(maxsize=1)
+def _device_builder():
+    try:
+        launch = library().a5_build_urma_descriptors
+    except AttributeError as exc:
+        raise RuntimeError("Rebuild libhisparse_urma_plan.so with the SIMT descriptor kernel") from exc
+    p, u, q = C.c_void_p, C.c_uint32, C.c_uint64
+    launch.argtypes = [p, p, p, p, p, u, u, u, q, q, C.POINTER(_LayerLayout)]
+    launch.restype = C.c_int
+    return launch
 
 
 @lru_cache(maxsize=1)
@@ -77,25 +101,37 @@ def shard_spans(src, dst, sizes, width):
 
 
 class Workspace:
-    """One mapped mailbox and span scratch area per bound index group."""
+    """Keep the Host mailbox or device packets alive for this index group."""
 
-    def __init__(self, pool, rows, topk):
+    def __init__(self, pool, rows, topk, copy_stream):
         from vllm_ascend.hisparse.host_pool import allocate_mapped_host
 
         if torch.npu.is_current_stream_capturing():
-            raise RuntimeError("Allocate the URMA mailbox before graph capture")
+            raise RuntimeError("Allocate the URMA workspace before graph capture")
         if pool.device != torch.device("npu", torch.npu.current_device()):
             raise ValueError("URMA requires the local pool's active NPU context")
         self.pool = pool
         self.topk = topk
         self.capacity = rows * topk
-        self.size = library().a5_plan_mailbox_bytes(rows, topk)
-        if not self.size:
-            raise ValueError("Invalid URMA plan mailbox geometry")
+        self.device_descriptors = pool.descriptor_backend == "device"
         if pool.transport is None:
             pool.transport = Resources(pool.device)
             _transports.add(pool.transport)
         self.payload = pool.transport
+        if self.device_descriptors:
+            if rows > 1024:
+                raise ValueError("The HiSparse SIMT descriptor backend supports at most 1024 decode rows")
+            _device_builder()
+            # Core can supply a generic torch.Stream. Bind its ACL pointer
+            # through the torch_npu wrapper while it is current.
+            with copy_stream:
+                producer = torch.npu.current_stream()
+                self.bank = self.payload.device_bank(producer, self.capacity)
+                self.bank_producer = urma_sync._pointer(producer)
+            return
+        self.size = library().a5_plan_mailbox_bytes(rows, topk)
+        if not self.size:
+            raise ValueError("Invalid URMA plan mailbox geometry")
         self.payload.reserve(self.capacity)
         mail = allocate_mapped_host((self.size // 4,), torch.int32)
         self.mapping = mail._hisparse_registration
@@ -111,8 +147,9 @@ class Workspace:
 
 def prepare_prefetch(runtime):
     mapping = runtime.registered_host_pool._hisparse_registration
-    rows, topk = runtime.index_group.shared_topk.swap_host_physical_rows.shape
-    return Workspace(mapping._urma_pool, rows, topk)
+    group = runtime.index_group
+    rows, topk = group.shared_topk.swap_host_physical_rows.shape
+    return Workspace(mapping._urma_pool, rows, topk, group.copy_stream)
 
 
 def shutdown():
@@ -165,10 +202,8 @@ def prefetch_followers(runtime, followers, source, destination, counts, copy_str
         raise ValueError("URMA plan differs from the bound three-follower index group")
     for tensor, shape in ((source, (rows, topk)), (destination, (rows, topk)), (counts, (rows,))):
         _check_tensor(tensor, "URMA plan", pool.device, (torch.int32,), shape=shape)
-    lib = library()
-    needed = lib.a5_plan_mailbox_bytes(rows, topk)
-    if not needed or needed > ws.size or ws.mapping.closed:
-        raise ValueError("URMA mailbox is closed or too small for this plan")
+    if rows * topk > ws.capacity:
+        raise ValueError("URMA workspace is too small for this plan")
     layouts = []
     bindings = []
     for follower in followers:
@@ -182,6 +217,42 @@ def prefetch_followers(runtime, followers, source, destination, counts, copy_str
         mapping.address_of(host)  # Check bounds and lifetime. The SDK takes the original Host VA.
         layouts.append((host.shape[0], hot_rows, width, page, stride))
         bindings.append((pool.arena, host.data_ptr(), hot.data_ptr(), pool.zero_address))
+    if ws.device_descriptors:
+        # Core calls compact gather from the group's producer stream.
+        producer = torch.npu.current_stream()
+        if (producer.stream_id, producer.device) != (copy_stream.stream_id, copy_stream.device):
+            raise RuntimeError("Record device descriptors on the group's producer stream")
+        # Core's resolver assigns a distinct slot to each first-reference miss.
+        # HiSparseHotManager owns private writable pages for each request.
+        geometry = (_LayerLayout * 3)(
+            *(
+                _LayerLayout(host, hot, host_rows, hot_rows, stride, width, page)
+                for (_, host, hot, _), (host_rows, hot_rows, width, page, stride) in zip(bindings, layouts, strict=True)
+            )
+        )
+
+        def build(bank, slots):
+            status = _device_builder()(
+                urma_sync._pointer(producer),
+                source.data_ptr(),
+                destination.data_ptr(),
+                counts.data_ptr(),
+                bank.data_ptr(),
+                rows,
+                topk,
+                slots,
+                bank.shape[-1],
+                pool.zero_address,
+                geometry,
+            )
+            if status:
+                raise RuntimeError(f"SIMT URMA descriptor build returned ACL error {status}")
+
+        return capture_device(ws, rows, topk, bindings, producer, build)
+    lib = library()
+    needed = lib.a5_plan_mailbox_bytes(rows, topk)
+    if not needed or needed > ws.size or ws.mapping.closed:
+        raise ValueError("URMA mailbox is closed or too small for this plan")
     status = lib.a5_export_compact_plan(
         copy_stream.npu_stream,
         source.data_ptr(),

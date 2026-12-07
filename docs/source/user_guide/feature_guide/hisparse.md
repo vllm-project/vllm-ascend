@@ -133,9 +133,18 @@ all three followers, including untouched Hot rows and page padding.
 pytest -q -rs tests/e2e/pull_request/one_card/test_hisparse_integration.py::test_urma_prefetch_graph_refills_three_followers
 ```
 
-Measure decode performance separately on the target deployment. Compare the
-same model, tensor parallel size, graph mode, input/output lengths and request
-concurrency with the option disabled and enabled. Report prefetch duration and
+Set `"hisparse_urma_descriptor_backend":"device"` in the same additional
+configuration to generate all three followers' descriptors in one Ascend C
+SIMT launch. The default `"host"` uses the Host plan mailbox and descriptor
+workers. In the device mode, each valid refill row produces one descriptor.
+The eight lanes consume the packets after a device event, and each follower
+keeps its original completion waits. The device backend supports up to 1024
+decode rows in the resolver workspace. It needs a SIMT-capable CANN build and
+the same eight-lane MemFabric SDK as the Host descriptor backend.
+
+Measure decode performance on the target deployment. Compare the Host and
+device descriptor backends with the same model, tensor parallel size, graph mode,
+input/output lengths and request concurrency. Report prefetch duration and
 decode time per output token separately.
 
 ### Combining HiSparse with AscendStore

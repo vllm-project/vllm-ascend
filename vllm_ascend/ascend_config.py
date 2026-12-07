@@ -73,6 +73,13 @@ def hisparse_urma_prefetch_requested(vllm_config: VllmConfig) -> bool:
     )
 
 
+def hisparse_urma_descriptor_backend(vllm_config: VllmConfig) -> Literal["host", "device"]:
+    """Read the descriptor backend during Host pool setup."""
+    options = getattr(vllm_config, "additional_config", None) or {}
+    backend = options.get("hisparse_urma_descriptor_backend", "host")
+    return TypeAdapter(Literal["host", "device"]).validate_python(backend)
+
+
 @config(config=ConfigDict(frozen=True))
 class KVPPConfig:
     """Configuration for KV layer parallelism on Ascend."""
@@ -705,6 +712,7 @@ class AscendConfig:
     sfa_dcp_force_tmajor_restore: bool = False
     enable_force_eplb: bool = False
     enable_hisparse_urma_prefetch: bool = False
+    hisparse_urma_descriptor_backend: Literal["host", "device"] = "host"
     enable_pcp_o_proj_weight_sharding: bool = True
     enable_pcp_embedding_lmhead_weight_sharding: bool = True
     mix_placement: bool = False

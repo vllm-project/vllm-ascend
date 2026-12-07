@@ -36,7 +36,8 @@ def test_native_resolver_validates_ub_before_allocating_workspace():
         validate(16, 17)
 
 
-def test_urma_prefetch_graph_refills_three_followers():
+@pytest.mark.parametrize("descriptor_backend", ["host", "device"])
+def test_urma_prefetch_graph_refills_three_followers(descriptor_backend):
     from types import SimpleNamespace
 
     from vllm.v1.hisparse.runtime import HiSparseHostPool
@@ -50,10 +51,16 @@ def test_urma_prefetch_graph_refills_three_followers():
         pytest.skip("MemFabric lacks the optional Ascend 950 eight-lane URMA extension")
 
     # One leader and three followers have different KV in the same rank-local slab.
-    layers, pages, block, width = 4, 2, 16, 656
+    layers, pages, block, width = 4, 64, 16, 656
     rows = pages * block
     pool = HiSparseHostPool(
-        SimpleNamespace(kv_transfer_config=None, additional_config={"enable_hisparse_urma_prefetch": True}),
+        SimpleNamespace(
+            kv_transfer_config=None,
+            additional_config={
+                "enable_hisparse_urma_prefetch": True,
+                "hisparse_urma_descriptor_backend": descriptor_backend,
+            },
+        ),
         SimpleNamespace(hisparse_shared_host_pool=False),
     )
     payload = pool.allocate(layers * rows * width)
@@ -70,10 +77,18 @@ def test_urma_prefetch_graph_refills_three_followers():
         device = mapping.device
         # Protect the padding after every Hot page, including the last page.
         backing = torch.empty((layers, pages, block + 1, width), dtype=torch.uint8, device=device)
-        src = torch.zeros((1, 16), dtype=torch.int32, device=device)
-        dst, counts = torch.zeros_like(src), torch.zeros(1, dtype=torch.int32, device=device)
-        stream = torch.npu.Stream(device=device)
-        group = SimpleNamespace(shared_topk=SimpleNamespace(swap_host_physical_rows=src), copy_stream=stream)
+        # Cross a 32-row warp boundary in the SIMT prefix scan.
+        src = torch.zeros((33, 16), dtype=torch.int32, device=device)
+        dst, counts = torch.zeros_like(src), torch.zeros(src.shape[0], dtype=torch.int32, device=device)
+        if descriptor_backend == "device":
+            # Core creates a generic stream, while the graph and ACL APIs
+            # need its torch_npu view.
+            copy_stream = torch.Stream(device=device)
+            with copy_stream:
+                stream = torch.npu.current_stream()
+        else:
+            copy_stream = stream = torch.npu.Stream(device=device)
+        group = SimpleNamespace(shared_topk=SimpleNamespace(swap_host_physical_rows=src), copy_stream=copy_stream)
         runtimes = tuple(
             SimpleNamespace(
                 device=device,
@@ -91,25 +106,36 @@ def test_urma_prefetch_graph_refills_three_followers():
         torch.npu.synchronize()
         graph = UpdatableGraph()
         with capture_scope(graph, require_arm_hook=True), torch.npu.graph(graph, stream=stream):
-            ticket = prefetch_followers(leader, tuple(followers), src, dst, counts, stream)
+            ticket = prefetch_followers(leader, tuple(followers), src, dst, counts, copy_stream)
             leader.cache_ops.hisparse_gather_compact(leader.host_cache, leader.hot.cache, src, dst, counts)
             for index in range(len(followers)):
-                ticket.wait_layer(index, stream)
-        assert graph._arm_urma_replay is not None
+                ticket.wait_layer(index, copy_stream)
+        assert (graph._arm_urma_replay is not None) == (descriptor_backend == "host")
 
         # Reuse the captured addresses with full, partial and empty resolver plans.
-        columns = torch.arange(src.shape[1], dtype=torch.int32)
-        for iteration, active in enumerate((16, 3, 0, 11)):
+        columns = torch.arange(src.numel(), dtype=torch.int32).view(src.shape)
+        plans = (tuple([16] * 33), tuple([3, 0, 8, 1] * 8 + [7]), tuple([0] * 33), tuple([0] * 32 + [11]))
+        for iteration, active in enumerate(plans):
             sources = (columns * 5 + iteration) % rows
             destinations = (columns * 3 + iteration + 1) % rows
+            if iteration == 1:
+                sources[0, 0] = -1
+                sources[0, 1] = rows
+                destinations[-1, 0] = rows
             expected = torch.full(backing.shape, 251, dtype=torch.uint8)
-            for source, destination in zip(sources[:active].tolist(), destinations[:active].tolist(), strict=True):
-                page, offset = divmod(destination, block)
-                expected[:, page, offset] = pattern[:, source]
+            for row, live in enumerate(active):
+                for source, destination in zip(sources[row, :live].tolist(), destinations[row, :live].tolist()):
+                    if source < 0 or destination < 0 or destination >= rows:
+                        continue
+                    page, offset = divmod(destination, block)
+                    if source < rows:
+                        expected[:, page, offset] = pattern[:, source]
+                    else:
+                        expected[:, page, offset] = 0
             with torch.npu.stream(stream):
-                src.copy_(sources.unsqueeze(0))
-                dst.copy_(destinations.unsqueeze(0))
-                counts.fill_(active)
+                src.copy_(sources)
+                dst.copy_(destinations)
+                counts.copy_(torch.tensor(active, dtype=torch.int32))
                 backing.fill_(251)
                 graph.replay()
             stream.synchronize()

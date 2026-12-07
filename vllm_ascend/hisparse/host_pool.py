@@ -163,6 +163,7 @@ class UrmaPool:
     arena: Any
     zero_address: int
     device: torch.device
+    descriptor_backend: str
     transport: Any = None
 
 
@@ -252,7 +253,7 @@ class MappedHostTensor:
         self._urma_pool = None
 
 
-def allocate_urma_host(size: int) -> MappedHostTensor:
+def allocate_urma_host(size: int, *, descriptor_backend: str = "host") -> MappedHostTensor:
     """Own one LOCAL AICPU allocation and retain its AIV alias for ordinary gathers."""
     from vllm.v1.hisparse.runtime import check_hisparse_host_memory
 
@@ -300,7 +301,7 @@ def allocate_urma_host(size: int) -> MappedHostTensor:
         ctypes.memset(zero, 0, page)
         payload = torch.frombuffer((ctypes.c_int8 * size).from_address(host), dtype=torch.int8)
         mapping = MappedHostTensor(payload, memfabric_device_ptr=alias)
-        mapping._urma_pool = UrmaPool(arena, zero, mapping.device)
+        mapping._urma_pool = UrmaPool(arena, zero, mapping.device, descriptor_backend)
         mapping._memfabric_cleanup = cleanup.pop_all()
         return mapping
 
@@ -460,7 +461,9 @@ def install() -> None:
         if ascend_config.hisparse_urma_prefetch_requested(pool.vllm_config):
             if shared or pd:
                 raise ValueError("HiSparse URMA prefetch requires a rank-local Host KV pool")
-            registration = allocate_urma_host(size)
+            registration = allocate_urma_host(
+                size, descriptor_backend=ascend_config.hisparse_urma_descriptor_backend(pool.vllm_config)
+            )
             registered = registration.tensor
             registered._hisparse_registration = registration
             pool.registered = registered
