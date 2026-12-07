@@ -337,7 +337,6 @@ class MixedQuantPackedCacheOps:
     qsmla = staticmethod(qsmla)
     run_a5_indexer = staticmethod(run_a5_indexer)
     write_attention_cache = staticmethod(write_attention_cache)
-    get_ordinary_qli_metadata_size = staticmethod(ops.get_ordinary_qli_metadata_size)
     write_index_cache = staticmethod(write_index_cache)
     mixed_quant_sparse_flash_mla_metadata = staticmethod(ops.mixed_quant_sparse_flash_mla_metadata)
     quant_lightning_indexer_metadata = staticmethod(ops.quant_lightning_indexer_metadata)
