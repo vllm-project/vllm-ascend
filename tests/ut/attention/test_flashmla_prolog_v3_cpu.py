@@ -450,9 +450,7 @@ def test_quant_flashmla_decode_prolog_writes_c8_cache_and_passes_packed_q(fallba
         "wait_for_kv_layer_from_connector": Mock(),
         "DecodeMLAPreprocessResult": SimpleNamespace,
     }
-    scope["store_quant_flashmla_rows"] = load(
-        "vllm_ascend/device/quant_flashmla_cache.py", "store_quant_flashmla_rows", scope
-    )
+    scope["store_quant_flashmla_rows"] = load(MLA, "store_quant_flashmla_rows", scope)
     weights = dict.fromkeys(("weight_dq", "weight_uq_qr", "weight_uk", "weight_dkv_kr"), object())
     norm = SimpleNamespace(weight=SimpleNamespace(data=object()), variance_epsilon=1e-6)
     impl = SimpleNamespace(
@@ -562,7 +560,7 @@ def test_split_nz_cache_preserves_page_stride_and_channel_fragments():
 def test_quant_flashmla_prefill_reads_strided_nz_pages(num_tokens):
     scope = {"torch": torch}
     scope["mla_context_slots"] = load("vllm_ascend/device/paged_mla_cache_read.py", "mla_context_slots", scope)
-    read = load("vllm_ascend/device/quant_flashmla_cache.py", "load_quant_flashmla_context_rows", scope)
+    read = load(MLA, "load_quant_flashmla_context_rows", scope)
     raw = torch.arange(3 * 20 * 128 * 32, dtype=torch.int64).byte().reshape(3, 1, 20, 128, 32)
     raw.bitwise_xor_(torch.tensor([13, 42, 71], dtype=torch.uint8).view(3, 1, 1, 1, 1))
     fp8 = raw[:, :, :18].view(torch.float8_e4m3fn)
@@ -577,7 +575,7 @@ def test_quant_flashmla_prefill_reads_strided_nz_pages(num_tokens):
 @pytest.mark.parametrize("heads,dcp,expected_nz", [(96, False, True), (12, True, True), (12, False, False)])
 def test_quant_flashmla_page_allocation_is_opt_in(heads, dcp, expected_nz):
     scope = {"torch": torch, "is_950": lambda: True}
-    shape = load("vllm_ascend/device/quant_flashmla_cache.py", "flashmla_cache_shape", scope)
+    shape = load("vllm_ascend/attention/flashmla.py", "flashmla_cache_shape", scope)
     impl = SimpleNamespace(use_quant_flashmla=True, num_heads=heads, use_pcp=False, use_dcp=dcp)
     spec = SimpleNamespace(is_draft=True, dtype=torch.float8_e4m3fn)
     config = SimpleNamespace(kv_transfer_config=None)
