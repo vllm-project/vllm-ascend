@@ -32,6 +32,7 @@ from vllm.model_executor.layers.activation import (
     SwigluOAIAndMul,
 )
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig, FusedMoEMethodBase
+
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
 from vllm_ascend.device.device_config import get_ascend_device_type
@@ -40,6 +41,7 @@ from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_
 from vllm_ascend.distributed.parallel_state import get_shared_expert_tp_group
 from vllm_ascend.lora.fused_moe import has_lora
 from vllm_ascend.ops.activation import AscendSiluAndMul
+from vllm_ascend.ops.fused_moe import moe_utils
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MegamoeSharedExpertFusion, MegamoeSharedWeights
 from vllm_ascend.ops.fused_moe.dataclass.shared_experts import (
     PreparedSharedExpertInput,
@@ -58,8 +60,6 @@ from vllm_ascend.utils import (
     shared_expert_tp_enable,
     shared_experts_calculation_stream,
 )
-
-from vllm_ascend.ops.fused_moe import moe_utils
 
 # CANN uses 36 to select FP8 E4M3FN output for situ_mx_quant.
 SITU_MX_DST_TYPE_E4M3FN = 36
