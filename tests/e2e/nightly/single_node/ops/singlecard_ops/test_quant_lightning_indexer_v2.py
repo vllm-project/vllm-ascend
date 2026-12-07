@@ -319,7 +319,6 @@ def test_candidate_consumer_preserves_each_query_mask(ratio, query_count):
         max_seqlen_k=kv_len,
         candidate_block_length=candidate_lengths,
         candidate_block_size=8,
-        device=str(query.device),
         **common,
     )
     selected, _ = qsli(
@@ -375,7 +374,7 @@ def _check_qli_candidate_vector_repeats(queries, context, ratio, mode, topk):
         mask_mode=3,
         cmp_ratio=ratio,
     )
-    metadata_args = dict(batch_size=1, max_seqlen_k=context, device="npu:0", **common)
+    metadata_args = dict(batch_size=1, max_seqlen_k=context, **common)
     run_args = dict(
         block_table=torch.arange(context // block_size, dtype=torch.int32, device="npu").unsqueeze(0),
         **common,
