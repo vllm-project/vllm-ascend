@@ -2420,7 +2420,7 @@ To preserve preempted KV on the Decode node, optionally wrap `MooncakeConnectorV
         --kv-transfer-config '{
             "kv_connector": "MooncakeConnectorV2",
             "kv_role": "kv_consumer",
-            "kv_port": "30300",
+            "kv_port": 30300,
             "kv_connector_extra_config": {
                 "prefill": {
                     "dp_size": 1,
