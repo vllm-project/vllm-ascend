@@ -458,6 +458,11 @@ class AscendSlidingWindowMLASpec(SlidingWindowMLASpec):
     cache_dtype_str: str | None = None
     # DeepseekV4-only: see MLAAttentionSpec.model_version.
     alignment: int | None = None  # Default to None for no padding.
+    # A3 INT8 packed SWA role: 0 for a pure SWA layer, otherwise the layer's
+    # CSA compression ratio. It participates in spec equality so pure-SWA and
+    # CSA-layer SWA caches get separate metadata builders even though both use
+    # the same 608-byte record layout.
+    packed_int8_compress_ratio: int = 0
     model_version: str | None = None
     indexes_kv_by_block_stride: bool = False
     bounded_replay: bool = False

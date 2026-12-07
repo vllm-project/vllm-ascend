@@ -55,6 +55,7 @@ from vllm_ascend.models.deepseek_v41.model import (
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa
 from vllm_ascend.utils import normalize_deepseek_v41_config
 
+from .cache_config import uses_int8_packed_cache
 from .model import DeepseekV41MixtureOfExperts, DeepseekV41MoE
 
 
@@ -91,6 +92,10 @@ class DeepseekV41DSparkSWACache(AscendDeepseekV41SWACache):
     # TODO: Extract DeepseekV41DraftSWASpec construction from this cache subclass.
     def get_kv_cache_spec(self, vllm_config):
         spec = super().get_kv_cache_spec(vllm_config)
+        # Rebuild rather than mutate the upstream spec, but keep the A3 INT8
+        # packed role: the draft SWA cache uses the same 608-byte record as a
+        # pure-SWA target layer, and dropping the marker here would silently
+        # send it back to the model dtype.
         return AscendSlidingWindowMLASpec(
             block_size=spec.block_size,
             num_kv_heads=spec.num_kv_heads,
@@ -98,6 +103,7 @@ class DeepseekV41DSparkSWACache(AscendDeepseekV41SWACache):
             dtype=spec.dtype,
             sliding_window=spec.sliding_window,
             cache_dtype_str=spec.cache_dtype_str,
+            packed_int8_compress_ratio=getattr(spec, "packed_int8_compress_ratio", 0),
             model_version=spec.model_version,
             bounded_replay=spec.bounded_replay,
         )
@@ -112,6 +118,16 @@ class DeepseekV41DSparkAttention(DeepseekV41SWAAttention):
     swa_cache_cls = DeepseekV41DSparkSWACache
 
     def __init__(self, *args, **kwargs):
+        # The draft layer is a pure SWA consumer, so it must join the INT8
+        # packed ABI whenever the target stack runs with --kv-cache-dtype int8.
+        # Its role is always compress_ratio 0, which is the pure-SWA marker.
+        vllm_config = kwargs.get("vllm_config")
+        if vllm_config is not None:
+            kwargs.setdefault(
+                "swa_packed_int8",
+                uses_int8_packed_cache(vllm_config.cache_config.cache_dtype),
+            )
+            kwargs.setdefault("swa_packed_int8_compress_ratio", 0)
         super().__init__(*args, **kwargs)
         self.packed_cache_ops = DeviceOperator.get_dsv41_packed_cache_ops(
             kwargs["vllm_config"].cache_config.cache_dtype

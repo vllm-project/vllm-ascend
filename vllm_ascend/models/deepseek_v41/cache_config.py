@@ -71,6 +71,7 @@ def make_swa_cache_spec(
     cache_dtype,
     bounded_replay=False,
     packed_int8=False,
+    packed_int8_compress_ratio=0,
 ):
     if uses_a5_packed_cache():
         if head_size != MLA_HEAD_DIM:
@@ -94,6 +95,7 @@ def make_swa_cache_spec(
         dtype=dtype,
         sliding_window=window_size,
         cache_dtype_str=cache_dtype,
+        packed_int8_compress_ratio=packed_int8_compress_ratio if packed_int8 else 0,
         model_version="deepseek_v41",
         alignment=None,
         **declared_kwarg(AscendSlidingWindowMLASpec, "bounded_replay", bounded_replay),

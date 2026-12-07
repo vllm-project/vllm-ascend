@@ -742,25 +742,37 @@ class AscendDSAV41Impl:
             source_cache = get_forward_context().no_compile_layers[self.long_kv_source_prefix].kv_cache
         backend = getattr(attn, "packed_cache_ops", None)
         swa_cache = attn.dsa_attn.swa_cache_layer.kv_cache
-
-        if _packed_cache_ready(backend, swa_cache, source_cache):
+        has_compressed = self.role.compress_ratio in (1, 2)
+        # Pure SWA layers only own the ori cache; CSA layers need both sides.
+        packed_ready = (
+            _packed_cache_ready(backend, swa_cache, source_cache)
+            if has_compressed
+            else _packed_cache_ready(backend, swa_cache)
+        )
+        if packed_ready:
             compressed_lengths = None
-            if self.role.has_long_context and attn.shared_state.topk_lengths is not None:
+            if has_compressed and attn.shared_state.topk_lengths is not None:
                 compressed_lengths = attn.shared_state.topk_lengths[: q.shape[0]]
             return backend.qsmla(
                 q,
                 swa_cache,
-                source_cache,
+                source_cache if has_compressed else None,
                 metadata,
-                compressed_indices,
+                compressed_indices if has_compressed else None,
                 compressed_lengths=compressed_lengths,
                 window_size=attn.window_size,
                 sinks=attn.attn_sink,
                 softmax_scale=attn.softmax_scale,
-                compress_ratio=self.role.compress_ratio,
-                index_topk=self.topology.index_topk,
+                compress_ratio=self.role.compress_ratio if has_compressed else 1,
+                # index_topk is only consumed by the compressed branch; a pure
+                # SWA layer may have no topology at all (the DSpark draft
+                # constructs its impl with topology=None).
+                index_topk=(
+                    self.topology.index_topk
+                    if has_compressed and self.topology is not None
+                    else None
+                ),
             )
-        has_compressed = self.role.compress_ratio in (1, 2)
         ratio = self.role.compress_ratio if has_compressed else 0
         num_reqs = metadata.swa.num_reqs
         query_start_loc = metadata.swa.query_start_loc[: num_reqs + 1]
@@ -775,7 +787,7 @@ class AscendDSAV41Impl:
             cmp_block_table = metadata.attention.block_table[:num_reqs]
             cmp_seq_lens = metadata.attention.cache_seq_lens[:num_reqs]
             cmp_residual = metadata.attention.cmp_residual
-            cmp_topk = self.topology.index_topk
+            cmp_topk = self.topology.index_topk if self.topology is not None else 0
             cmp_indices = pad_sparse_indices(compressed_indices, cmp_topk)
 
         operator_metadata = metadata.attention if has_compressed else metadata.swa
@@ -1733,9 +1745,13 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
         if (
             self._uses_int8_packed_cache
             and req.cache_kind == "swa"
-            and self._v41_layer_compress_ratio in (1, 2)
+            and self._v41_layer_compress_ratio in (0, 1, 2)
             and self._packed_smla_metadata is not None
         ):
+
+            # ratio 0 marks a pure SWA layer: the cache is the same 608-byte
+            # record but the operator runs the ori-only contract.
+            a3_packed_ratio = int(getattr(self.kv_cache_spec, "packed_int8_compress_ratio", 0))
 
             def build_int8_smla_metadata() -> None:
                 if metadata_tokens == 0 or req.num_reqs == 0:
@@ -1743,10 +1759,15 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
                     return
                 assert self._device_backend is not None
                 seq_lens = req.seq_lens[: req.num_reqs]
-                cmp_seq_lens = torch.div(
-                    seq_lens, self._v41_layer_compress_ratio, rounding_mode="floor"
-                ).to(torch.int32)
-                cmp_residual = torch.remainder(seq_lens, self._v41_layer_compress_ratio).to(torch.int32)
+                has_cmp = a3_packed_ratio in (1, 2)
+                if has_cmp:
+                    cmp_seq_lens = torch.div(
+                        seq_lens, a3_packed_ratio, rounding_mode="floor"
+                    ).to(torch.int32)
+                    cmp_residual = torch.remainder(seq_lens, a3_packed_ratio).to(torch.int32)
+                else:
+                    cmp_seq_lens = None
+                    cmp_residual = None
                 value = self._device_backend.build_smla_metadata(
                     num_heads_q=n_local_heads,
                     head_dim=head_dim,
@@ -1757,12 +1778,13 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
                     cmp_residual=cmp_residual,
                     max_seqlen_q=int(getattr(common, "max_query_len", 0)),
                     max_seqlen_ori_kv=max_ori_seq_len,
-                    max_seqlen_cmp_kv=int(req.max_cache_seq_len) // self._v41_layer_compress_ratio,
-                    index_topk=index_topk,
-                    compress_ratio=self._v41_layer_compress_ratio,
+                    max_seqlen_cmp_kv=int(req.max_cache_seq_len) // a3_packed_ratio if has_cmp else 0,
+                    index_topk=index_topk if has_cmp else 0,
+                    compress_ratio=a3_packed_ratio if has_cmp else 1,
                     ori_mask_mode=req.ori_mask_mode,
                     ori_win_left=req.ori_win_left,
                     ori_win_right=req.ori_win_right,
+                    has_cmp_kv=has_cmp,
                 )
                 self._packed_smla_metadata.copy_(value)
 
@@ -1780,7 +1802,7 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
             and not (
                 self._uses_int8_packed_cache
                 and req.cache_kind == "swa"
-                and self._v41_layer_compress_ratio in (1, 2)
+                and self._v41_layer_compress_ratio in (0, 1, 2)
             )
             and req.cache_kind in {"swa", "long_kv"}
         ):
