@@ -61,13 +61,13 @@ class TestCacheLayoutHelpers(unittest.TestCase):
         config = SimpleNamespace(kv_transfer_config=child)
         current = SimpleNamespace(kv_transfer_config=engine)
         with patch(
-            "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata.get_current_vllm_config_or_none",
+            "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.topology.get_current_vllm_config_or_none",
             return_value=current,
         ):
             self.assertIs(get_engine_transfer_config(config, SimpleNamespace(kv_transfer_config=planner)), planner)
             self.assertIs(get_engine_transfer_config(config, SimpleNamespace()), engine)
         with patch(
-            "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata.get_current_vllm_config_or_none",
+            "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.topology.get_current_vllm_config_or_none",
             return_value=None,
         ):
             self.assertIs(get_engine_transfer_config(config, None), child)
