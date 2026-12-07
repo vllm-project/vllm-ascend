@@ -11,15 +11,19 @@ from torch import nn
 
 import vllm_ascend.ops.kimi_kda as projection_module
 from vllm_ascend.ascend_forward_context import override_mrv2_in_profile_run
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.models.glm5next import kda_input_projection_tp as common_projection
 from vllm_ascend.ops.kimi_kda import (
     _PACKED_CONV_WEIGHT_NAME,
     AscendKimiK3DeltaAttention,
     KimiKDAHostMetadataBackend,
     KimiKDARecoverSSMMetadataBackend,
+    _KDAAlignedBFGLinearMethod,
     _KDAFusedBFGLinear,
     _prepare_beta,
 )
+from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import (
     AscendW4A8MXFPDynamicLinearMethod,
 )
@@ -27,6 +31,56 @@ from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import (
     AscendW8A8MXFP8DynamicLinearMethod,
 )
 from vllm_ascend.utils import vllm_version_is
+
+
+@pytest.mark.parametrize(
+    "device_type,nz_mode,shape,expect_padding",
+    [
+        (AscendDeviceType.A3, 2, (1542, 7168), True),
+        (AscendDeviceType.A3, 1, (1542, 7168), False),
+        (AscendDeviceType.A3, 2, (1536, 7168), False),
+        (AscendDeviceType.A5, 2, (1542, 7168), False),
+    ],
+)
+def test_fused_bfg_aligned_nz_dispatch(monkeypatch, device_type, nz_mode, shape, expect_padding):
+    def init_projection(layer, **kwargs):
+        nn.Module.__init__(layer)
+        layer.tp_size = 16
+        layer.weight = nn.Parameter(torch.empty(shape, device="meta", dtype=torch.bfloat16), requires_grad=False)
+        layer.quant_method = AscendUnquantizedLinearMethod()
+
+    monkeypatch.setattr(projection_module.MergedColumnParallelLinear, "__init__", init_projection)
+    monkeypatch.setattr(projection_module, "get_ascend_config", lambda: SimpleNamespace(weight_nz_mode=nz_mode))
+    monkeypatch.setattr(projection_module, "get_current_hardware_profile", lambda: get_hardware_profile(device_type))
+    layer = _KDAFusedBFGLinear(7168, 96, 128, 16, quant_config=None, prefix="model.layers.0.self_attn.in_proj_gfab")
+    assert isinstance(layer.quant_method, _KDAAlignedBFGLinearMethod) is expect_padding
+    assert layer.weight.shape == shape
+
+
+def test_fused_bfg_aligns_weight_after_loading_and_slices_projection(monkeypatch):
+    weight = torch.zeros(1542, 7168, dtype=torch.bfloat16)
+    weight[:6, 0] = 1
+    weight[6:774, 0] = 2
+    weight[774:, 0] = 3
+    layer = nn.Module()
+    layer.weight = nn.Parameter(weight, requires_grad=False)
+    method = _KDAAlignedBFGLinearMethod()
+    # The parent converts to the device layout and launches the GEMM.
+    # Exercise padding and slicing with ordinary CPU storage.
+    convert = MagicMock()
+    monkeypatch.setattr(AscendUnquantizedLinearMethod, "process_weights_after_loading", convert)
+    monkeypatch.setattr(
+        AscendUnquantizedLinearMethod,
+        "apply",
+        lambda self, layer, x, bias=None: nn.functional.linear(x, layer.weight, bias),
+    )
+    method.process_weights_after_loading(layer)
+    convert.assert_called_once_with(layer)
+    assert layer.weight.shape == (1552, 7168)
+    torch.testing.assert_close(layer.weight[:1542], weight, rtol=0, atol=0)
+    assert torch.count_nonzero(layer.weight[1542:]) == 0
+    x = torch.ones(2, 7168, dtype=torch.bfloat16)
+    torch.testing.assert_close(method.apply(layer, x), nn.functional.linear(x, weight), rtol=0, atol=0)
 
 
 def test_fused_bfg_head_parallel_keeps_unpadded_checkpoint_layout():

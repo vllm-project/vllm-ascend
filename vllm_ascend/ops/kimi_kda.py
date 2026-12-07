@@ -29,6 +29,7 @@ from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import get_mrv2_in_profile_run
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNHostMetadataBackend, AscendGDNHostMetadataBuilder
 from vllm_ascend.attention.utils import (
@@ -48,6 +49,7 @@ from vllm_ascend.ops.head_parallel import (
 )
 from vllm_ascend.ops.kda import run_chunk_kda, run_recurrent_kda
 from vllm_ascend.ops.kda_recoverssm_records import AscendKDARecords
+from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin
 from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
 from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import (
@@ -62,6 +64,9 @@ from vllm_ascend.utils import npu_stream_switch
 
 _PACKED_CONV_WEIGHT_NAME = "ascend_conv1d_weight"
 _F_PROJ_SHARD_ID = 1
+_BF16_BFG_TP_SIZE = 16
+_BF16_BFG_LOCAL_WEIGHT_SHAPE = (1542, 7168)
+_BF16_NZ_OUT_ALIGNMENT = 16
 _KDA_BFG_STREAM: torch.npu.Stream | None = None
 
 
@@ -78,6 +83,22 @@ class KimiKDAInputParallelLinear(_KimiGDNMergedColumnParallelLinear, HeadParalle
         # Keep upstream replication/padding setup; the next MRO class allocates
         # its merged projection using the combined TP/PCP rank.
         super().__init__(input_size, output_sizes, replicated_shard_id=4, tp_size=tp_size, **kwargs)
+
+
+class _KDAAlignedBFGLinearMethod(AscendUnquantizedLinearMethod):
+    """Pad only the runtime weight. Checkpoint sharding still uses B/F/G."""
+
+    def process_weights_after_loading(self, layer: nn.Module) -> None:
+        if layer.weight.shape == _BF16_BFG_LOCAL_WEIGHT_SHAPE:
+            # Each rank owns all three local shards. Append zeros after G, so
+            # the checkpoint offsets and the B/F/G slices stay the same.
+            padding = -layer.weight.shape[0] % _BF16_NZ_OUT_ALIGNMENT
+            layer.weight.data = nn.functional.pad(layer.weight.data, (0, 0, 0, padding))
+        super().process_weights_after_loading(layer)
+
+    def apply(self, layer: nn.Module, x: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
+        output = super().apply(layer, x, bias)
+        return output[..., : _BF16_BFG_LOCAL_WEIGHT_SHAPE[0]]
 
 
 class _KDAFusedBFGLinear(MergedColumnParallelLinear):
@@ -121,6 +142,16 @@ class _KDAFusedBFGLinear(MergedColumnParallelLinear):
             )
         if self.tp_size != tp_size:
             raise ValueError(f"KDA fused BFG TP mismatch: layer={self.tp_size}, attention={tp_size}")
+        if (
+            tp_size == _BF16_BFG_TP_SIZE
+            and not head_parallel
+            and type(self.quant_method) is AscendUnquantizedLinearMethod
+            and self.weight.dtype == torch.bfloat16
+            and self.weight.shape == _BF16_BFG_LOCAL_WEIGHT_SHAPE
+            and get_ascend_config().weight_nz_mode == 2
+            and get_current_hardware_profile().supports(HardwareCapability.KDA_BF16_BFG_NZ_PADDING)
+        ):
+            self.quant_method = _KDAAlignedBFGLinearMethod()
         local_projection_size = projection_size // tp_size
         self.f_a_weight = nn.Parameter(
             self.weight.new_empty((head_dim, hidden_size)),
