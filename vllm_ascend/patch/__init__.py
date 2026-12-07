@@ -300,6 +300,18 @@
 #       model types or resolves MLA from the config contents instead of a
 #       model_type whitelist.
 #
+# ** File: platform/patch_kimi_k3_reasoning.py**
+#    Why:
+#       The v0.30.0 Kimi-K3 parser exposes truncated reasoning as content
+#       after a consumed generation prefix and inherits a zero token count.
+#    How:
+#       Backport XTML channel extraction and count generated reasoning tokens.
+#    Related PRs:
+#       https://github.com/vllm-project/vllm/pull/57098
+#       https://github.com/vllm-project/vllm/pull/58372
+#    Future Plan:
+#       Remove when the pinned vLLM includes both fixes.
+#
 # ** 9. File: platform/patch_kv_cache_coordinator.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.v1.core.kv_cache_coordinator.HybridKVCacheCoordinator.find_longest_cache_hit_per_group`
