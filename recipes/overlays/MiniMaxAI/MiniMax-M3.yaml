@@ -1,5 +1,6 @@
 # Source: https://github.com/vllm-project/vllm/blob/c5d1d77d2bd50c985c16bc11bcacd0dabab52024/recipes/models/MiniMaxAI/MiniMax-M3.yaml
 # Extracted with vllm-project/recipes@8509229176ba2d1837339ffc4cbb4f34c1bf5e66.
+# Deployment settings: https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/MiniMax-M3.html
 variants:
   ascend_bf16:
     hub: modelscope
@@ -137,41 +138,52 @@ variants:
         install:
           pip: false
 meta:
+  default_variant:
+    ascend_910c: ascend_w8a8
+    ascend_950dt_8x: ascend_mxfp8
   hardware:
     ascend_910c: verified
     ascend_950dt_8x: verified
+hardware_opt_in_features:
+  ascend_910c: [tool_calling]
+  ascend_950dt_8x: [tool_calling]
 guide_sections:
   ascend: |
     ### Huawei Ascend (vLLM Ascend)
 
     The single-node and distributed layouts below come from the
     [MiniMax-M3 tutorial](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/MiniMax-M3.html).
-    **Pick the variant explicitly** - the GPU variants on this page (`default`,
-    `mxfp8`, `nvfp4`, `mxfp4`) still appear when an Ascend card is selected, but
-    they are NVIDIA/AMD checkpoints and their commands do not apply here.
+    A3 defaults to W8A8 for single-node serving. For BF16 on A3, the
+    tutorial recommends two nodes. A5 defaults to MXFP8. Use the Ascend
+    variants below for NPU commands. Tool calling is optional (section 5.6.3).
 
     | Layout | Weights | Variant or preset |
     | --- | --- | --- |
-    | A3, 128K, TP4 / DP4 | W8A8 | [ascend_w8a8](https://recipes.vllm.ai/MiniMaxAI/MiniMax-M3?hardware=ascend_910c&variant=ascend_w8a8) |
-    | A3, 128K, TP8 / DP2 | BF16 | [ascend_bf16](https://recipes.vllm.ai/MiniMaxAI/MiniMax-M3?hardware=ascend_910c&variant=ascend_bf16) |
-    | A5, 128K, TP4 / DP2 | MXFP8 | [ascend_mxfp8](https://recipes.vllm.ai/MiniMaxAI/MiniMax-M3?hardware=ascend_950dt_8x&variant=ascend_mxfp8) |
-    | A3, 1M, TP4 / PP4 | W8A8 | [ascend_w8a8_1m](?hardware=ascend_910c&variant=ascend_w8a8&strategy=single_node_tp&preset=ascend_w8a8_1m) |
-    | A5, 1M, TP8 / PP1 | MXFP8 | [ascend_mxfp8_1m_tp8](?hardware=ascend_950dt_8x&variant=ascend_mxfp8&strategy=single_node_tp&preset=ascend_mxfp8_1m_tp8) |
-    | A5, 1M, TP4 / PP2 | MXFP8 | [ascend_mxfp8_1m_pp2](?hardware=ascend_950dt_8x&variant=ascend_mxfp8&strategy=single_node_tp&preset=ascend_mxfp8_1m_pp2) |
+    | A3, 128K, TP4 / DP4 | W8A8 | [ascend_w8a8](?hardware=ascend_910c&variant=ascend_w8a8&strategy=single_node_tp&nodes=1) |
+    | A3, 128K, TP8 / DP2 | BF16 | [ascend_bf16](?hardware=ascend_910c&variant=ascend_bf16&strategy=single_node_tp&nodes=1) |
+    | A5, 128K, TP4 / DP2 | MXFP8 | [ascend_mxfp8](?hardware=ascend_950dt_8x&variant=ascend_mxfp8&strategy=single_node_tp&nodes=1) |
+    | A3, 1M, TP4 / PP4 | W8A8 | [ascend_w8a8_1m](?hardware=ascend_910c&variant=ascend_w8a8&strategy=single_node_tp&nodes=1&preset=ascend_w8a8_1m) |
+    | A5, 1M, TP8 / PP1 | MXFP8 | [ascend_mxfp8_1m_tp8](?hardware=ascend_950dt_8x&variant=ascend_mxfp8&strategy=single_node_tp&nodes=1&preset=ascend_mxfp8_1m_tp8) |
+    | A5, 1M, TP4 / PP2 | MXFP8 | [ascend_mxfp8_1m_pp2](?hardware=ascend_950dt_8x&variant=ascend_mxfp8&strategy=single_node_tp&nodes=1&preset=ascend_mxfp8_1m_pp2) |
 
     #### Install
 
-    The Ascend images ship vLLM, vLLM-Ascend, the matching CANN user space and
-    the NPU kernels; the NVIDIA pip wheel cannot run here.
+    Follow [section 4.1](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/MiniMax-M3.html#41-docker-image-installation)
+    to set up Ascend Docker Runtime. Use its container launch command with
+    `ASCEND_VISIBLE_DEVICES=0-15` and 100g shared memory on A3, or
+    `ASCEND_VISIBLE_DEVICES=0-7` and 60g on 950DT. The generated Docker
+    command uses privileged device mounts. For the tutorial setup, run the
+    generated shell command inside the tutorial container.
+    These are the release tags used by this recipe.
 
     ```bash
     docker pull quay.io/ascend/vllm-ascend:v0.30.0-a3   # Atlas 800 A3 (910C)
     docker pull quay.io/ascend/vllm-ascend:v0.30.0-a5   # 950DT
     ```
 
-    Weights come from ModelScope, not Hugging Face. Download them on the host and
-    pass the local directory to `vllm serve`, or keep `VLLM_USE_MODELSCOPE=True`,
-    which is preset for every variant:
+    The Ascend variants enable `VLLM_USE_MODELSCOPE=True`. To use local
+    weights, mount the download directories in the container and replace
+    the target and draft model IDs with their respective paths.
 
     ```bash
     pip install modelscope
@@ -184,10 +196,18 @@ guide_sections:
     `--quantization` must match the checkpoint: `ascend` for W8A8, `mxfp8` for
     MXFP8, and no value for BF16 - a stray quant method aborts the load.
 
+    Send requests to `minimax-m3`. The [single-node examples](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/MiniMax-M3.html#51-single-node-online-deployment)
+    and dual-node examples listen on port 11223. For 1M single-node serving,
+    use port 8000 on A3 or 31050 on 950DT. Set `VLLM_PORT` accordingly
+    when using client examples.
+
     #### 1M context
 
-    The three single-node 1M presets reuse the W8A8 or MXFP8 checkpoint.
-    Select a layout from the table above to apply its context and parallelism settings.
+    Before starting a [1M single-node preset](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/MiniMax-M3.html#541-single-node-deployment),
+    set `IFACE_NAME` to the local communication interface for HCCL and Gloo.
+    Source the CANN environment on A3 or the matching `experimental_950_transformer`
+    vendor environment on 950DT. Adjust the installation paths in section 5.4.1
+    for your container.
 
     | Layout | `--max-model-len` | Batched tokens | KV cache |
     | --- | --- | --- | --- |
@@ -203,9 +223,8 @@ guide_sections:
     and a `8192` long-prefill threshold, and needs
     `VLLM_ALLOW_LONG_MAX_MODEL_LEN=1`. The 950DT presets keep layers 0-2 in the
     default KV dtype (`--kv-cache-dtype-skip-layers 0 1 2`) and prefetch
-    safetensors; the TP8 one also disables multimodal inputs, while the TP4/PP2
-    layout keeps the tutorial's defaults. The 950DT 1M layouts also need the `experimental_950_transformer`
-    vendor package.
+    safetensors. TP8 also disables multimodal inputs. TP4/PP2 keeps the
+    tutorial's multimodal defaults.
 
     #### Multi-node and prefill/decode layouts
 
@@ -253,7 +272,7 @@ guide_sections:
     Check the reported KV token capacity on your hardware before serving a 1M
     request.
 
-    Source: https://github.com/vllm-project/vllm-ascend/blob/b64139a5ec48d36f22c63f5d14e774cc1fcdf644/docs/source/tutorials/models/MiniMax-M3.md
+    [Tutorial revision used for these settings](https://github.com/vllm-project/vllm-ascend/blob/ae51b78c2e47542089b98437a80ba874cce8100c/docs/source/tutorials/models/MiniMax-M3.md)
 hardware_overrides:
   npu:
     extra_args:
@@ -267,7 +286,7 @@ hardware_overrides:
 hardware_notes:
   ascend_910c:
     title: vLLM Ascend A3 image required
-    body: Pick one of the ascend_* variants - the GPU variants on this page are NVIDIA/AMD checkpoints and their commands do not apply. Single-node layouts fill all 16 NPUs - BF16 at TP8 + DP2, W8A8 at TP4 + DP4, and the 1M layout at TP4 + PP4 + DP1. Pin quay.io/ascend/vllm-ascend:v0.30.0-a3; the NVIDIA pip wheel cannot run here. Weights come from ModelScope, and --quantization ascend applies to W8A8 only - the BF16 checkpoint takes no quant flag at all, and a second or wrong value aborts the load.
+    body: Use ascend_w8a8 for the recommended single-node layout. The tutorial recommends two nodes for BF16. Single-node layouts fill all 16 NPUs - BF16 at TP8 + DP2, W8A8 at TP4 + DP4, and the 1M layout at TP4 + PP4 + DP1. Pin quay.io/ascend/vllm-ascend:v0.30.0-a3; the NVIDIA pip wheel cannot run here. Weights come from ModelScope, and --quantization ascend applies to W8A8 only - the BF16 checkpoint takes no quant flag at all, and a second or wrong value aborts the load.
     link:
       href: https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/MiniMax-M3.html
       label: MiniMax-M3 on vLLM-Ascend
@@ -306,15 +325,18 @@ features:
 presets:
   ascend_w8a8_1m:
     label: A3 W8A8 1M TP4 / PP4
+    source: &ascend_1m_source
+      label: MiniMax-M3 tutorial 5.4.1
+      href: https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/MiniMax-M3.html#541-single-node-deployment
     hardware: ascend_910c
     strategy: single_node_tp
     variants: [ascend_w8a8]
     select: &ascend_single_1m_select
-      features: {spec_decoding: false}
+      features: {reasoning: true, tool_calling: false, spec_decoding: false}
     remove_args: &ascend_w8a8_1m_remove
       [--api-server-count, --limit-mm-per-prompt, --enable-prefix-caching]
     args: [
-      --pipeline-parallel-size, '4', --data-parallel-size, '1',
+      --port, '8000', --pipeline-parallel-size, '4', --data-parallel-size, '1',
       --max-model-len, '1049600', --max-num-seqs, '1',
       --max-num-batched-tokens, '8192', --long-prefill-token-threshold, '8192',
       --gpu-memory-utilization, '0.95', --language-model-only,
@@ -324,6 +346,9 @@ presets:
       VLLM_ALLOW_LONG_MAX_MODEL_LEN: '1'
       VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '7200'
       HCCL_BUFFSIZE: '256'
+      HCCL_SOCKET_IFNAME: $IFACE_NAME
+      GLOO_SOCKET_IFNAME: $IFACE_NAME
+      ASCEND_RT_VISIBLE_DEVICES: '0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15'
       VLLM_PP_LAYER_PARTITION: '15,15,15,15'
     json_args:
       --additional-config:
@@ -332,6 +357,7 @@ presets:
         enable_reduce_sample: false
   ascend_mxfp8_1m_tp8:
     label: 950DT MXFP8 1M TP8
+    source: *ascend_1m_source
     hardware: ascend_950dt_8x
     strategy: single_node_tp
     variants: [ascend_mxfp8]
@@ -339,11 +365,16 @@ presets:
     select: *ascend_single_1m_select
     remove_args: [--enable-expert-parallel, --async-scheduling, --enable-prefix-caching]
     args: [
+      --port, '31050', --pipeline-parallel-size, '1',
       --data-parallel-size, '1', --kv-cache-dtype-skip-layers, '0', '1', '2',
       --max-model-len, '1048576', --max-num-seqs, '1', --max-num-batched-tokens, '2048',
       --no-enable-prefix-caching, --no-async-scheduling,
     ]
-    env: &ascend_mxfp8_1m_env {HCCL_BUFFSIZE: '256'}
+    env: &ascend_mxfp8_1m_env
+      HCCL_BUFFSIZE: '256'
+      HCCL_SOCKET_IFNAME: $IFACE_NAME
+      GLOO_SOCKET_IFNAME: $IFACE_NAME
+      ASCEND_RT_VISIBLE_DEVICES: '0,1,2,3,4,5,6,7'
     json_args:
       --limit-mm-per-prompt: {image: 0, video: 0}
       --additional-config: &ascend_mxfp8_1m_config
@@ -353,6 +384,7 @@ presets:
         enable_flashcomm1: false
   ascend_mxfp8_1m_pp2:
     label: 950DT MXFP8 1M TP4 / PP2
+    source: *ascend_1m_source
     hardware: ascend_950dt_8x
     strategy: single_node_tp
     variants: [ascend_mxfp8]
@@ -360,7 +392,7 @@ presets:
     select: *ascend_single_1m_select
     remove_args: [--enable-expert-parallel, --async-scheduling, --enable-prefix-caching, --limit-mm-per-prompt]
     args: [
-      --pipeline-parallel-size, '2', --data-parallel-size, '1',
+      --port, '31050', --pipeline-parallel-size, '2', --data-parallel-size, '1',
       --kv-cache-dtype-skip-layers, '0', '1', '2', --max-model-len, '1048576',
       --max-num-seqs, '1', --max-num-batched-tokens, '8192',
       --no-enable-prefix-caching, --no-async-scheduling,
@@ -370,6 +402,9 @@ presets:
       --additional-config: *ascend_mxfp8_1m_config
   ascend_bf16_dual_node:
     label: A3 BF16 dual-node
+    source: &ascend_dual_node_source
+      label: MiniMax-M3 tutorial 5.2
+      href: https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/MiniMax-M3.html#52-multi-node-deployment
     hardware: ascend_910c
     strategy: multi_node_tp_dp
     data_parallel_lb: internal
@@ -396,6 +431,7 @@ presets:
         enable_shared_expert_dp: true
   ascend_w8a8_dual_node:
     label: A3 W8A8 dual-node
+    source: *ascend_dual_node_source
     hardware: ascend_910c
     strategy: multi_node_tp_dp
     data_parallel_lb: internal
@@ -421,6 +457,9 @@ presets:
       - --long-prefill-token-threshold
   ascend_w8a8_pd:
     label: A3 W8A8 PD (3 nodes)
+    source: &ascend_pd_source
+      label: MiniMax-M3 tutorial 5.3.1
+      href: https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/MiniMax-M3.html#531-prefill-decode-disaggregation
     hardware: ascend_910c
     strategy: pd_cluster
     router_port: 8009
@@ -490,6 +529,7 @@ presets:
             kv_connector_extra_config: *ascend_a3_pd_link
   ascend_mxfp8_pd:
     label: 950DT MXFP8 PD (2 nodes)
+    source: *ascend_pd_source
     hardware: ascend_950dt_8x
     strategy: pd_cluster
     router_port: 8009
@@ -556,6 +596,9 @@ presets:
             kv_connector_extra_config: {use_ascend_direct: true}
   ascend_w8a8_1m_pd:
     label: A3 W8A8 1M PD (3 nodes)
+    source:
+      label: MiniMax-M3 tutorial 5.4.2
+      href: https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/MiniMax-M3.html#542-prefill-decode-disaggregation
     hardware: ascend_910c
     strategy: pd_cluster
     router_port: 18919
@@ -644,6 +687,11 @@ presets:
           --additional-config: {multistream_overlap_shared_expert: false}
           --kv-transfer-config: *ascend_a3_1m_pd_link
 strategy_overrides:
+  single_node_tp:
+    hardware_overrides:
+      ascend_910c: &ascend_single_endpoint
+        extra_args: [--host, 0.0.0.0, --port, '11223', --served-model-name, minimax-m3]
+      ascend_950dt_8x: *ascend_single_endpoint
   multi_node_tp_dp:
     hardware_overrides:
       ascend_910c:
