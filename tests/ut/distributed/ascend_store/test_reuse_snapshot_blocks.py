@@ -31,7 +31,7 @@ class Store:
     def batch_is_exist(self, keys):
         return [int(key in self.committed) for key in keys]
 
-    def batch_get_key_info(self, keys, **kwargs):
+    def batch_get_key_info(self, keys):
         self.queries.extend(keys)
         return [
             SimpleNamespace(size=lambda: 4096, gva_list=lambda k=k: [self.data[k]])
@@ -147,10 +147,10 @@ def test_window_private_snapshot_only_falls_back_on_continuation(previous_step, 
     m.load_spec.layerwise_previous_step = previous_step
     query = w.m_store.batch_get_key_info
 
-    def get_key_info(keys, *, for_load=False):
+    def get_key_info(keys):
         if public_state == "incomplete" and keys == ["full:h0"]:
             return []
-        return query(keys, for_load=for_load)
+        return query(keys)
 
     with patch.object(w.m_store, "batch_get_key_info", side_effect=get_key_info):
         w._data_plane._prepare_load_gvas([m])

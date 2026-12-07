@@ -3699,7 +3699,7 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
             return [0]
 
         worker.m_store.batch_add_lease.side_effect = lease
-        worker.m_store.batch_get_key_info.side_effect = lambda keys, *, for_load=False: [
+        worker.m_store.batch_get_key_info.side_effect = lambda keys: [
             SimpleNamespace(size=lambda: 64, gva_list=lambda: [0, address])
         ]
         request = self._make_gva_request(load_spec=LoadSpec(0, 16, True))
