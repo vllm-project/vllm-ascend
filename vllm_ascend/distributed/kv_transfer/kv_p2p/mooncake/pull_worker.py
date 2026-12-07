@@ -1501,7 +1501,9 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         remote_port: int,
     ) -> MooncakeTransferMetadataGroups:
         cached_metadata = self.remote_metadata.get(remote_engine_id)
-        if cached_metadata is not None:
+        if cached_metadata is not None and not getattr(
+            self.vllm_config.parallel_config, "enable_fault_tolerance", False
+        ):
             return cached_metadata
 
         path = make_zmq_path("tcp", remote_host, remote_port)

@@ -1,0 +1,15 @@
+pr: 22274
+entries:
+  - category: feature
+    text: >-
+      Ascend fault-tolerant retry can recover supported KV-cache HBM UCE faults
+      with ACL graphs and KV pooling disabled. HBM retry requires abort=true;
+      affected DPs release cancelled-batch blocks and discard cached prefixes.
+      Non-KV faults require an engine restart. Workers report faults before
+      device reset, which waits for a coordinated recovery command.
+      Only workers with confirmed KV-cache UCE rebuild PD transfer resources;
+      non-HBM retry and scale-down leave connectors unchanged.
+      MooncakeHybridConnector, MooncakeConnectorV1 and MooncakeConnectorV2
+      ordinary pull mode support recovery. Fault-tolerant pulls refresh peer
+      endpoints, adding metadata queries. MoE decode retains DP batch coordination,
+      adding a per-step DP synchronization.

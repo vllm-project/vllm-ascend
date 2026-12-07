@@ -1452,6 +1452,7 @@ class NPUWorker(GPUWorker):
     # Lockstep wave sync for idle DP ranks (never burns manual_dump);
     # lives in the runtime_guard hook, see runtime_guard_idle_step.
     @runtime_guard_idle_step
+    @fault_barrier_wrapper
     def execute_dummy_batch(self) -> None:
         self.log_memory_stats()
         num_tokens = self.model_runner.decode_query_len

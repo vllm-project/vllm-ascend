@@ -129,6 +129,20 @@ class GlobalTE:
                     self.transfer_engine = engine
         return self.transfer_engine
 
+    def release_engine_and_registrations(self) -> list[tuple[int, int]]:
+        """After clients stop I/O and release engine references, reset state and return regions to re-register."""
+        with self.transfer_engine_lock, self.register_buffer_lock:
+            if self.transfer_engine is None or not self.registered_buffers:
+                raise RuntimeError("Expected registered Mooncake transfer engine before release")
+            self.transfer_engine = None
+            regions = self.registered_buffers
+            self.registered_buffers = []
+            self._unregistered_ptrs.clear()
+            self.supports_write_arrays = False
+            self.supports_read_arrays = False
+            self._initialization_attempted = False
+            return regions
+
     def register_buffer(self, ptrs: list[int], sizes: list[int]):
         with self.register_buffer_lock:
             assert self.transfer_engine is not None, "Transfer engine must be initialized"

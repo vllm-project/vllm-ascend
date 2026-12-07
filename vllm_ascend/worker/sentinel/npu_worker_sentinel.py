@@ -1,9 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import json
 import threading
+import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch_npu
@@ -19,6 +23,7 @@ from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
 from vllm.model_executor.model_loader.utils import get_draft_load_config
 from vllm.model_executor.models.interfaces import get_mixture_of_experts_model
+from vllm.utils.network_utils import get_ip
 from vllm.v1.fault_tolerance.utils import FaultToleranceRequest
 from vllm.v1.worker.sentinel.eplb_redistribute import (
     mark_dead_expert_slots_inplace,
@@ -37,6 +42,7 @@ from vllm_ascend.ascend_forward_context import (
 )
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.distributed.eplb.eplb_state import refresh_model_routing_tables
+from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.platform import NPUPlatform
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.sentinel.eplb_redistribute import (
@@ -44,6 +50,11 @@ from vllm_ascend.worker.sentinel.eplb_redistribute import (
     reload_experts_from_disk,
     validate_expert_checkpoint_layout,
     validate_expert_reload_methods,
+)
+from vllm_ascend.worker.sentinel.uce_fault import (
+    HbmUceNonKvFault,
+    HbmUceUnrecoverableFault,
+    classify_uce_after_stop,
 )
 
 if TYPE_CHECKING:
@@ -53,22 +64,176 @@ if TYPE_CHECKING:
 _sentinel: "WorkerSentinel | None" = None
 
 
+def _agree_retry(
+    store: torch.distributed.Store, rank_key: str, members: list[str], report: str, timeout: timedelta
+) -> bytes:
+    """Agree before restart so no rank rebuilds collectives while a peer rejects retry.
+
+    compare_set prevents late reports from reversing a timeout or rejection.
+    """
+    store.set(rank_key, report)
+    if store.check(members):
+        reports = store.multi_get(members)
+        if b"non_kv" in reports:
+            result = "non_kv"
+        else:
+            statuses = [json.loads(value) for value in reports]
+            if not any(hit for hit, _ in statuses):
+                result = "normal"
+            elif all(abort for _, abort in statuses):
+                result = "kv"
+            else:
+                result = "HBM prefix recovery requires retry with abort=True on every worker"
+        return store.compare_set("decision", "", result)
+    try:
+        store.wait(["decision"], timeout)
+    except torch.distributed.DistStoreError:
+        return store.compare_set("decision", "", "HBM retry classification timed out")
+    return store.get("decision")
+
+
 def _num_local_experts(model_state: EplbModelState) -> int:
     """How many per-expert weight tensors each original EP rank hosts (dead ranks keep theirs)."""
     return model_state.physical_to_logical_map.shape[1] // get_ep_group().world_size
 
 
-def fault_barrier_wrapper(method: Callable):
-    """Wrap a worker method so a device fault is handled where it happens.
+def _restore_hybrid_transfers(self) -> None:
+    """Restore the engine and receive executor before accepting new requests."""
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector import KVCacheTaskTracker
 
-    If the wrapped method raises (for example, an EP all-reduce times out
-    because a peer died), mark the worker as faulted, stop and restart its
-    device, then re-raise the error. While the flag is set, wrapped calls fail
-    immediately instead of touching the broken device; ``retry`` clears it once
-    the process groups have been rebuilt. Only the first handler quarantines the
-    device; concurrent handlers wait for that quarantine and re-raise their own
-    error.
-    """
+    recv = self.kv_recv_thread
+    restore_mooncake_transfer_resources(
+        self,
+        recv,
+        lambda: ThreadPoolExecutor(
+            max_workers=32,
+            initializer=torch.npu.set_device,
+            initargs=(next(iter(recv.kv_caches.values()))[0].device,),
+        ),
+    )
+    self.xfer_handshake_metadata.te_rpc_port = self.te_rpc_port
+    if recv is not None:
+        recv.task_tracker = KVCacheTaskTracker()
+        recv.request_task_counts.clear()
+        recv.finished_request_markers.clear()
+
+
+def _release_hybrid_transfers(self, timeout: float) -> None:
+    """Release P/D transport references after interrupted receives finish."""
+    release_mooncake_transfer_resources(self, self.kv_recv_thread, timeout)
+
+
+def _restore_v1_transfers(self) -> None:
+    """Restore the engine and receive executor before accepting new requests."""
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector import KVCacheTaskTracker
+
+    recv = self.kv_recv_thread
+    restore_mooncake_transfer_resources(
+        self,
+        recv,
+        lambda: ThreadPoolExecutor(
+            max_workers=32,
+            initializer=torch.npu.set_device,
+            initargs=(next(iter(recv.kv_caches.values()))[0].device,),
+        ),
+    )
+    self.xfer_handshake_metadata.te_rpc_port = self.te_rpc_port
+    if recv is not None:
+        recv.task_tracker = KVCacheTaskTracker()
+        recv.request_task_counts.clear()
+        recv.finished_request_markers.clear()
+        recv.failed_recv_requests.clear()
+        recv.invalid_block_ids.clear()
+
+
+def _release_v1_transfers(self, timeout: float) -> None:
+    """Release P/D transport references after interrupted receives finish."""
+    release_mooncake_transfer_resources(self, self.kv_recv_thread, timeout)
+
+
+def _restore_pull_transfers(self) -> None:
+    recv = self._recving_thread
+    restore_mooncake_transfer_resources(
+        self,
+        recv,
+        lambda: ThreadPoolExecutor(
+            max_workers=self._get_transfer_max_workers(self.vllm_config),
+            initializer=torch.npu.set_device,
+            initargs=(recv.device,),
+        ),
+    )
+    self.transfer_metadata = replace(self.transfer_metadata, te_rpc_port=self.te_rpc_port)
+    self.xfer_handshake_metadata = self.transfer_metadata
+    if recv is not None:
+        recv.local_metadata = self.transfer_metadata
+        recv.get_and_clear_finished_requests()
+        recv.get_and_clear_invalid_block_ids()
+        recv.remote_metadata.clear()
+        recv.remote_tp_rank_groups.clear()
+        recv.remote_layer_index_pairs.clear()
+
+
+def _release_pull_transfers(self, timeout: float) -> None:
+    """Drain ordinary Mooncake pull I/O on either P or D before reset."""
+    release_mooncake_transfer_resources(self, self._recving_thread, timeout)
+
+
+def restore_mooncake_transfer_resources(worker: Any, receiver: Any, executor_factory: Callable) -> None:
+    """Rebind a drained worker and publish its new transfer endpoint."""
+    engine = global_te.transfer_engine
+    if engine is None or worker.engine is not None:
+        raise RuntimeError("Expected a rebuilt Mooncake engine and a released connector")
+    worker.engine = engine
+    worker.te_rpc_port = engine.get_rpc_port()
+    if receiver is not None:
+        receiver.engine = engine
+        receiver.executor = executor_factory()
+
+
+def release_mooncake_transfer_resources(worker: Any, receiver: Any, timeout: float) -> None:
+    """Drain queue submissions and executor callbacks before dropping the shared engine."""
+    if worker.engine is not global_te.transfer_engine:
+        raise RuntimeError("Recovery requires the shared Mooncake transfer engine")
+    if receiver is not None:
+        deadline = time.monotonic() + timeout
+        pending = receiver.request_queue
+        with pending.all_tasks_done:
+            if not pending.all_tasks_done.wait_for(lambda: pending.unfinished_tasks == 0, timeout=timeout):
+                raise RuntimeError("Mooncake KV receives did not exit after device stop")
+        # V2 queue completion only fences submission; its futures and callbacks
+        # must finish too. A stalled native transfer must fail recovery on timeout.
+        drain = threading.Thread(target=receiver.executor.shutdown, kwargs={"wait": True}, daemon=True)
+        drain.start()
+        drain.join(timeout=max(0, deadline - time.monotonic()))
+        if drain.is_alive():
+            raise RuntimeError("Mooncake KV transfer executor did not exit after device stop")
+        receiver.engine = None
+    worker.engine = None
+
+
+def _transfer_recovery_handlers(worker):
+    """Select recovery for supported workers without importing unused connectors."""
+    module = type(worker).__module__
+    if module.endswith(".mooncake_hybrid_connector"):
+        from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector import MooncakeConnectorWorker
+
+        if type(worker) is MooncakeConnectorWorker:
+            return _release_hybrid_transfers, _restore_hybrid_transfers
+    elif module.endswith(".mooncake_connector"):
+        from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector import MooncakeConnectorWorker
+
+        if type(worker) is MooncakeConnectorWorker:
+            return _release_v1_transfers, _restore_v1_transfers
+    elif module.endswith(".mooncake.pull_worker"):
+        from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullConnectorWorker
+
+        if type(worker) is MooncakePullConnectorWorker:
+            return _release_pull_transfers, _restore_pull_transfers
+    raise RuntimeError(f"Transfer recovery is unsupported for {type(worker).__name__}")
+
+
+def fault_barrier_wrapper(method: Callable):
+    """Mark the worker faulted and report it; reset only after a recovery command."""
 
     def wrapped(self, *args, **kwargs):
         sentinel = _sentinel
@@ -81,8 +246,7 @@ def fault_barrier_wrapper(method: Callable):
         except Exception as exc:
             rank = getattr(self, "rank", None)
             rank_desc = f"rank {rank}" if isinstance(rank, int) else "worker"
-            # The lock is held through the quarantine; concurrent handlers
-            # block here and propagate only after the reset completes.
+            # Serialize fault marking; device recovery belongs to the command path.
             with sentinel._fault_lock:
                 if sentinel.worker_faulted:
                     exc.__traceback__ = None
@@ -90,10 +254,6 @@ def fault_barrier_wrapper(method: Callable):
                 sentinel.worker_faulted = True
                 sentinel.fault_info = f"{type(exc).__name__}: {exc}"
                 logger.warning("[FT] Marking %s faulted after: %s", rank_desc, exc)
-                try:
-                    sentinel.reset_device()
-                except Exception:
-                    logger.exception("[FT] device reset failed on %s.", rank_desc)
                 # Drop the frames that pin device tensors of the broken stream.
                 exc.__traceback__ = None
                 raise RuntimeError(f"[FT] worker faulted: {sentinel.fault_info}")
@@ -121,6 +281,11 @@ class WorkerSentinel(GPUWorkerSentinel):
         self.worker_faulted = False
         self.fault_info: str | None = None
         self._fault_lock = threading.Lock()
+        # Remains set on any recovery failure, including connector failure.
+        self._recovery_in_progress = False
+        self._recovery_connectors = []
+        self._recovery_regions = []
+        self.prefix_reset_required = False
         _sentinel = self
 
     def query_mask(self, ft_request: FaultToleranceRequest) -> dict:
@@ -135,17 +300,148 @@ class WorkerSentinel(GPUWorkerSentinel):
         torch_npu.distributed.reinit_process_group(None, False)
         torch.npu.synchronize()
 
+    def _recovery_connector_workers(self):
+        # The runner retains its connector even if a failed dummy batch disabled it.
+        runner_connector = getattr(self.worker.model_runner, "kv_connector", None)
+        # MRv2 may wrap the runner connector for Mamba copies or C8 scales.
+        while hasattr(runner_connector, "_connector"):
+            runner_connector = runner_connector._connector
+        connector = getattr(runner_connector, "kv_connector", None)
+        if connector is None:
+            from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
+
+            connector = get_kv_transfer_group() if has_kv_transfer_group() else None
+        workers = []
+        for child in getattr(connector, "sub_connectors", (connector,)):
+            worker = getattr(child, "connector_worker", None)
+            if child is None:
+                continue
+            _transfer_recovery_handlers(worker)
+            workers.append(worker)
+        return workers
+
     def retry(self, ft_request: FaultToleranceRequest):
-        # Reset first so hung device collectives are aborted, then run the
-        # upstream retry and clear the fault flag once the groups are rebuilt.
+        """Coordinate device, worker and transfer recovery before leaving quarantine."""
+        if self._recovery_in_progress or self.prefix_reset_required:
+            raise RuntimeError("Previous recovery incomplete; engine restart required")
+        self._recovery_in_progress = self.worker_faulted = True
+        logger.info(
+            "[FT] Worker recovery received: request_id=%s instruction=%s rank=%s",
+            ft_request.request_id,
+            ft_request.instruction,
+            self.worker.rank,
+        )
+        # Upstream scale_down also calls retry with its original instruction.
+        is_retry = ft_request.instruction == "retry"
+        if is_retry:
+            self._prepare_retry(ft_request)
         self.reset_device()
         super().retry(ft_request)
         if use_cann_megamoe(self.worker.vllm_config):
-            # Publish the mask and buffer cleanup before a different stream
-            # can replay the captured graph.
+            # Publish mask and buffer cleanup before graph replay on another stream.
             torch.npu.synchronize()
-        self.worker_faulted = False
+        logger.info("[FT] Recovery groups rebuilt: request_id=%s rank=%s", ft_request.request_id, self.worker.rank)
+        if is_retry and self.prefix_reset_required:
+            self._restore_kv_connector_after_retry()
+        self._complete_worker_recovery(ft_request.request_id)
+
+    def _prepare_retry(self, ft_request: FaultToleranceRequest) -> None:
+        """Classify UCE and agree on recovery before restarting devices.
+
+        EngineCore separately votes on recovery completion and prefix reset.
+        """
+        params = ft_request.params
+        round_id = params["recovery_round"]
+        dp_rank, dp_size = int(params["dp_group_rank"]), int(params["dp_group_size"])
+        parallel = self.worker.parallel_config
+        timeout = timedelta(seconds=parallel.fault_tolerance_config.engine_recovery_timeout_sec)
+        if not round_id or round_id != ft_request.request_id or not 0 <= dp_rank < dp_size or timeout <= timedelta(0):
+            raise ValueError("Invalid HBM retry round, membership or timeout")
+        client = torch.distributed.TCPStore(
+            params["dp_master_ip"],
+            params["recovery_store_port"],
+            is_master=False,
+            wait_for_workers=False,
+            timeout=timeout,
+        )
+        store = torch.distributed.PrefixStore(f"ascend_hbm/{round_id}", client)
+        local_size = parallel.world_size
+        rank_key = f"{dp_rank}/{self.worker.rank % local_size}"
+        members = [f"{dp}/{rank}" for dp in range(dp_size) for rank in range(local_size)]
+        try:
+            NPUPlatform.set_device(self.device)
+            torch_npu.npu.stop_device(self.device.index)
+            self.prefix_reset_required = classify_uce_after_stop(self.worker.model_runner.kv_caches, self.device)
+            if self.prefix_reset_required:
+                self._release_kv_transfer_resources(timeout.total_seconds())
+            report = json.dumps((self.prefix_reset_required, bool(params.get("abort"))))
+        except HbmUceNonKvFault:
+            report = "non_kv"
+        except Exception as exc:
+            store.compare_set("decision", "", f"Worker {rank_key}: {exc}")
+            raise
+
+        decision = _agree_retry(store, rank_key, members, report, timeout)
+        if rank_key == "0/0":
+            logger.info(
+                "[FT] HBM retry decision: request_id=%s classification=%s retry_allowed=%s",
+                ft_request.request_id,
+                decision.decode(),
+                decision in (b"normal", b"kv"),
+            )
+        if decision == b"non_kv":
+            self.reset_device()
+            raise HbmUceUnrecoverableFault("Non-KV UCE repair completed; engine restart required")
+        if decision not in (b"normal", b"kv"):
+            raise RuntimeError(f"HBM retry classification failed: {decision.decode()}")
+
+    def _release_kv_transfer_resources(self, timeout: float) -> None:
+        """Release clients before their shared engine, retaining regions for registration."""
+        self._recovery_connectors = self._recovery_connector_workers()
+        for connector in self._recovery_connectors:
+            release, _ = _transfer_recovery_handlers(connector)
+            release(connector, timeout)
+        self._recovery_regions = []
+        if self._recovery_connectors and global_te.transfer_engine is not None:
+            self._recovery_regions = global_te.release_engine_and_registrations()
+
+    def _restore_kv_connector_after_retry(self) -> None:
+        if self._recovery_regions:
+            host = next(
+                (
+                    connector.side_channel_host
+                    for connector in self._recovery_connectors
+                    if hasattr(connector, "side_channel_host")
+                ),
+                get_ip(),
+            )
+            global_te.get_transfer_engine(host, device_name=str(self.device.index))
+            ptrs, lengths = zip(*self._recovery_regions)
+            global_te.register_buffer(list(ptrs), list(lengths))
+        for connector in reversed(self._recovery_connectors):
+            _, restore = _transfer_recovery_handlers(connector)
+            restore(connector)
+        # An interrupted dummy run can disable any V2 connector.
+        runner_connector = getattr(self.worker.model_runner, "kv_connector", None)
+        if hasattr(runner_connector, "set_disabled"):
+            runner_connector.set_disabled(False)
+
+    def _complete_worker_recovery(self, request_id: str) -> None:
+        """Clear temporary recovery state and leave quarantine after all stages succeed."""
+        self._recovery_connectors = []
+        self._recovery_regions = []
+        self._recovery_in_progress = False
         self.fault_info = None
+        self.worker_faulted = False
+        # EngineCore still needs prefix_reset_required for its post-worker vote.
+        logger.info("[FT] Worker recovery complete: request_id=%s rank=%s", request_id, self.worker.rank)
+
+    def _clean_worker_state(self):
+        """Reset device metadata and delegate remaining worker cleanup to the existing FT implementation."""
+        metadata = getattr(self.worker.model_runner.model_state, "device_metadata", None)
+        if metadata is not None:
+            metadata.reset_after_recovery()
+        super()._clean_worker_state()
 
     def init_num_local_experts(self) -> None:
         """Record how many per-expert weight tensors this rank hosts after model load."""
