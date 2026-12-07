@@ -19,8 +19,6 @@ from dataclasses import dataclass, replace
 import torch
 from vllm.config import VllmConfig, get_current_vllm_config_or_none
 from vllm.distributed import get_pcp_group
-from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointMetadata
-from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import AttentionCGSupport, CommonAttentionMetadata
 from vllm.v1.attention.backends.gdn_attn import (
     GDNAttentionBackend,
@@ -35,6 +33,7 @@ from vllm.v1.attention.backends.utils import (
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 
+from vllm_ascend.attention.mamba_checkpoint import build_mamba_prefill_checkpoints
 from vllm_ascend.core.kv_cache_compat import HAS_DETACHED_MAMBA_CHECKPOINTS
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin
@@ -55,45 +54,6 @@ _GDN_CUMSUM_WORKING_SET = 2**18
 # Accepted-token counts are one-based. The zero-length query segment makes
 # graph-padding rows no-ops, while 1 keeps their count valid for GDN kernels.
 _GDN_GRAPH_DUMMY_ACCEPTED_TOKEN_COUNT = 1
-
-
-def _bind_prefill_checkpoint_blocks(
-    common: CommonAttentionMetadata,
-    prefill_rows: list[int],
-    native: MambaPrefillCheckpointMetadata | None,
-    targets: dict[int, tuple[int, int]],
-) -> MambaPrefillCheckpointMetadata:
-    """Bind physical destinations without changing block-table row addressing."""
-    if not targets.keys() <= set(prefill_rows):
-        raise RuntimeError("GDN prefill checkpoint target has no active prefill row")
-    device = common.query_start_loc.device
-    query_lens_all = common.query_start_loc_cpu.diff().tolist()
-    query_lens = [query_lens_all[row] for row in prefill_rows]
-    offsets = list(native.offsets) if native is not None else [0] * len(prefill_rows)
-    page_ids = [NULL_BLOCK_ID] * len(prefill_rows)
-    for index, row in enumerate(prefill_rows):
-        target = targets.get(row)
-        if target is None:
-            continue
-        offset, block_id = target
-        if not 0 < offset < query_lens[index]:
-            raise RuntimeError("GDN prefill checkpoint offset outside the query")
-        if block_id == NULL_BLOCK_ID:
-            raise RuntimeError("GDN prefill checkpoint target has no reserved block")
-        offsets[index] = offset
-        page_ids[index] = block_id
-
-    checkpoint_offsets, state_indices = async_tensor_h2d([offsets, page_ids], dtype=torch.int32, device=device).unbind(
-        0
-    )
-    if native is not None:
-        state_indices = torch.where(state_indices != NULL_BLOCK_ID, state_indices, native.state_indices)
-    return MambaPrefillCheckpointMetadata(
-        checkpoint_offsets=checkpoint_offsets,
-        state_indices=state_indices,
-        offsets=offsets,
-        query_lens=query_lens,
-    )
 
 
 def _stable_argsort_for_npu(tensor: torch.Tensor) -> torch.Tensor:
@@ -318,7 +278,7 @@ def _compact_empty_segments(cu_seqlens_host, initial_state, device=None):
     initial state).
 
     When *device* is given, ``keep_meta`` is moved to that device so that
-    callers can index NPU tensors without an extra host鈫抎evice sync.
+    callers can index NPU tensors without an extra host→device sync.
     """
     if cu_seqlens_host is None:
         return None, initial_state, None
@@ -1318,15 +1278,12 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                         (prefill_query_start_loc_cpu[:1], prefill_query_start_loc_cpu[1:][live_rows])
                     )
                     prefill_query_start_loc = prefill_query_start_loc_cpu.to(query_start_loc.device, non_blocking=True)
-                legacy_targets = None if HAS_DETACHED_MAMBA_CHECKPOINTS else mamba_prefill_checkpoints
-                if not legacy_targets or len(legacy_targets) != len(prefill_rows):
+                if HAS_DETACHED_MAMBA_CHECKPOINTS:
                     checkpoint = self.checkpoint_builder.build(m, prefill_rows)
-                if not HAS_DETACHED_MAMBA_CHECKPOINTS:
-                    has_native_rows = checkpoint is not None
-                    if legacy_targets:
-                        checkpoint = _bind_prefill_checkpoint_blocks(m, prefill_rows, checkpoint, legacy_targets)
-                    if has_native_rows:
-                        checkpoint.checkpoint_offsets.masked_fill_(checkpoint.state_indices == NULL_BLOCK_ID, 0)
+                else:
+                    checkpoint = build_mamba_prefill_checkpoints(
+                        self.checkpoint_builder, m, prefill_rows, mamba_prefill_checkpoints
+                    )
             if self._USE_COMMON_KERNEL_METADATA:
                 non_spec_chunked_prefill_metadata = _build_non_spec_chunked_prefill_metadata(
                     self,

@@ -67,6 +67,7 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.dsa_attn_kv_plan import get_dsa_attn_kv_plan
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
+from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionMetadataBuilder
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
@@ -530,7 +531,12 @@ def build_attn_metadata(
                 dsa_builder.tq_group_block_sizes = block_sizes
             plan = get_dsa_attn_kv_plan(dsa_builder.vllm_config, dsa_builder.compressor_ratio)
             formatted_slot_mappings = plan.format_dsa_slot_mapping(slot_mappings[:, :num_input_tokens], block_sizes)
-    bound_checkpoint_groups: set[int] = set()
+    if mamba_prefill_checkpoints:
+        for group_id in mamba_prefill_checkpoints:
+            if not 0 <= group_id < len(kv_cache_groups) or not attn_groups[group_id]:
+                raise RuntimeError(f"Mamba checkpoint group {group_id} has no attention metadata consumer")
+        if for_cudagraph_capture:
+            raise RuntimeError("Mamba checkpoint targets require an execution batch")
     for i, kv_cache_spec in enumerate(kv_cache_groups):
         # Resident/hot storage groups have no Attention metadata consumer.
         if not attn_groups[i]:
@@ -678,8 +684,10 @@ def build_attn_metadata(
                 else:
                     if isinstance(attn_metadata_builder, GDNAttentionMetadataBuilder):
                         attn_metadata_extra_kwargs["num_actual_reqs"] = num_actual_reqs
-                        if mamba_prefill_checkpoints and i in mamba_prefill_checkpoints:
-                            bound_checkpoint_groups.add(i)
+                    if getattr(variant_common, "mamba_prefill_checkpoints", None) and not isinstance(
+                        attn_metadata_builder, AscendGDNAttentionMetadataBuilder
+                    ):
+                        raise RuntimeError(f"Metadata builder cannot consume Mamba checkpoint targets for group {i}")
                     metadata = attn_group.build_metadata(
                         common_prefix_len=0,
                         common_attn_metadata=variant_common,
@@ -691,8 +699,6 @@ def build_attn_metadata(
                     common_ratio_to_sas_metadata = attn_metadata_builder.common_ratio_to_sas_metadata  # type: ignore[assignment]
                 for layer_name in variant_names:
                     attn_metadata[layer_name] = metadata
-    if mamba_prefill_checkpoints and bound_checkpoint_groups != mamba_prefill_checkpoints.keys():
-        raise RuntimeError("GDN checkpoint pages were not consumed by every target group")
     if step_metadata_builders:
         rows = min(num_actual_tokens, int(query_start_loc_cpu[num_actual_reqs]))
         prepared_metadata_ids: set[int] = set()
