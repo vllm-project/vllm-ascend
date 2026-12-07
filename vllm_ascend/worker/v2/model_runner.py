@@ -225,8 +225,14 @@ class NPUModelRunner(GPUModelRunner):
                 set_offloader(create_offloader(offload_config))
         if self.use_pp:
             assert self.pp_handler is not None
-            old_broadcast_group = self.pp_handler.broadcast_group
-            if torch.distributed.get_backend(old_broadcast_group) == "hccl":
+            if vllm_version_is("0.34.0"):
+                old_broadcast_group = self.pp_handler.broadcast_group
+            else:
+                # Main replaced the single `broadcast_group` with per-spec
+                # `broadcasts` that share one NcclBroadcast group.
+                first_broadcast = next(iter(self.pp_handler.broadcasts.values()), None)
+                old_broadcast_group = first_broadcast.group if first_broadcast is not None else None
+            if old_broadcast_group is not None and torch.distributed.get_backend(old_broadcast_group) == "hccl":
                 broadcast_group, _ = torch.distributed.new_subgroups_by_enumeration(
                     get_pp_group().group_ranks,
                     timeout=get_distributed_timeout_or_none(),
@@ -235,7 +241,11 @@ class NPUModelRunner(GPUModelRunner):
                     group_desc="pp_broadcast",
                 )
                 assert broadcast_group is not None
-                self.pp_handler.broadcast_group = broadcast_group
+                if vllm_version_is("0.34.0"):
+                    self.pp_handler.broadcast_group = broadcast_group
+                else:
+                    for broadcast in self.pp_handler.broadcasts.values():
+                        broadcast.group = broadcast_group
                 torch.distributed.destroy_process_group(old_broadcast_group)
         # These FIA models need post-rejection host counts on every PP stage.
         # TODO: Remove this extra PP sync when FIA and its metadata builders
@@ -867,7 +877,9 @@ class NPUModelRunner(GPUModelRunner):
 
         # Preemption stores must complete before the parent updates states and
         # reuses or zeroes the preempted requests' physical KV cache blocks.
-        if has_kv_transfer_group():
+        # Main drains them in the parent's execute_model through the runner
+        # connector; 0.34.0 has no such hook, so drain the group here.
+        if vllm_version_is("0.34.0") and has_kv_transfer_group():
             kv_connector_metadata = scheduler_output.kv_connector_metadata
             assert kv_connector_metadata is not None
             get_kv_transfer_group().handle_preemptions(kv_connector_metadata)
@@ -1630,7 +1642,7 @@ class NPUModelRunner(GPUModelRunner):
             self.use_pp
             and not self.is_last_pp_rank
             and isinstance(self.model_state, MambaHybridModelState)
-            and get_mamba_cache_mode(self.cache_config) == "align"
+            and get_mamba_cache_mode(self.cache_config, getattr(self, "vllm_config", None)) == "align"
         ):
             # Deferred PP results belong to an older batch than input_block_tables.
             # Restore its rows before Mamba aligns the accepted recurrent state.

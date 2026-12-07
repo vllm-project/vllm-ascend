@@ -180,6 +180,8 @@ def _make_coordinator(
 
 @pytest.mark.parametrize("retention_interval", [None, 0, 384])
 def test_coordinator_uses_resolved_retention_interval(monkeypatch, retention_interval):
+    if not vllm_version_is("0.34.0") and retention_interval not in (0, None):
+        pytest.skip("main rejects non-zero prefix_cache_retention_interval for Mamba groups")
     coordinator = _make_coordinator(monkeypatch, use_eagle=False, retention_interval=retention_interval)
     assert coordinator.retention_interval == retention_interval
 

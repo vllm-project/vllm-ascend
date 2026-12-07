@@ -8,6 +8,7 @@ import torch
 from vllm.v1.worker.gpu.kv_connector import KVConnector
 
 from vllm_ascend.attention.attention_c8_mxfp import AscendC8MXFPAttentionBackendImpl
+from vllm_ascend.utils import vllm_version_is
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
@@ -58,6 +59,17 @@ class MambaCopyKVConnector(KVConnector):
     def __init__(self, connector: KVConnector, copy_mamba_state: Callable[[], None]) -> None:
         self._connector = connector
         self._copy_mamba_state = copy_mamba_state
+        if not vllm_version_is("0.34.0"):
+            # The runner reads this on the outermost connector to order the
+            # async output copy after the drafter's KV writes; keep the wrapped
+            # connector's value visible through this wrapper.
+            self.requires_step_completion = getattr(connector, "requires_step_completion", False)
+
+    def handle_preemptions(self, scheduler_output: "SchedulerOutput") -> None:
+        # Main drains preemptions through the runner's outermost connector;
+        # 0.34.0 drains the transfer group directly in the NPU runner.
+        if not vllm_version_is("0.34.0"):
+            self._connector.handle_preemptions(scheduler_output)  # type: ignore[attr-defined]
 
     def pre_forward(self, scheduler_output: "SchedulerOutput", *args: Any, **kwargs: Any) -> None:
         self._connector.pre_forward(scheduler_output, *args, **kwargs)
@@ -98,6 +110,10 @@ class C8VScaleKVConnector(KVConnector):
         static_forward_context: dict[str, Any],
     ) -> None:
         self._connector = connector
+        if not vllm_version_is("0.34.0"):
+            # Surface the wrapped connector's step-completion requirement, which
+            # the runner reads on the outermost connector for async output.
+            self.requires_step_completion = getattr(connector, "requires_step_completion", False)
         self._entries: list[tuple[torch.Tensor, torch.Tensor, int, int]] = []
         num_blocks = kv_cache_config.num_blocks
         if num_blocks <= 0:
@@ -116,6 +132,12 @@ class C8VScaleKVConnector(KVConnector):
             cache = layer.kv_cache[3]
             assert cache.shape[0] % num_blocks == 0
             self._entries.append((layer.v_cache_scale, cache, cache.shape[0] // num_blocks, group_id))
+
+    def handle_preemptions(self, scheduler_output: "SchedulerOutput") -> None:
+        # Main drains preemptions through the runner's outermost connector;
+        # 0.34.0 drains the transfer group directly in the NPU runner.
+        if not vllm_version_is("0.34.0"):
+            self._connector.handle_preemptions(scheduler_output)  # type: ignore[attr-defined]
 
     def pre_forward(self, scheduler_output: "SchedulerOutput", *args: Any, **kwargs: Any) -> None:
         self._connector.pre_forward(scheduler_output, *args, **kwargs)

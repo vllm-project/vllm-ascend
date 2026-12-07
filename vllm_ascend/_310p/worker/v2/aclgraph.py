@@ -66,6 +66,7 @@ class ModelAclGraphManager310(ModelAclGraphManager):
         lora_capture_hook: Callable[[int, int, int], None] | None = None,
         progress_bar_desc: str = "Capturing CUDA graphs",
         pcp_manager: Any = None,
+        pp_handler: Any = None,
     ) -> None:
         speculative = self.vllm_config.speculative_config is not None
         if not speculative or not self.cudagraph_mode.has_full_cudagraphs():
@@ -81,6 +82,7 @@ class ModelAclGraphManager310(ModelAclGraphManager):
                 lora_capture_hook=lora_capture_hook,
                 progress_bar_desc=progress_bar_desc,
                 pcp_manager=pcp_manager,
+                pp_handler=pp_handler,
             )
 
         # Lazy import: attention_v1 pulls DeviceOperator and circularizes at module load.
@@ -120,6 +122,7 @@ class ModelAclGraphManager310(ModelAclGraphManager):
                 lora_capture_hook=lora_capture_hook,
                 progress_bar_desc=progress_bar_desc,
                 pcp_manager=pcp_manager,
+                pp_handler=pp_handler,
             )
         finally:
             AscendInputBatch.make_dummy = orig_make_dummy  # type: ignore[method-assign]

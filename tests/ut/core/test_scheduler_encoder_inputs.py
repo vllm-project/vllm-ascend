@@ -28,6 +28,7 @@ from vllm_ascend.core.recompute_scheduler import (
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.connector import AscendECMooncakeConnector
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.scheduler import AscendECMooncakeScheduler
 from vllm_ascend.patch.platform.patch_balance_schedule import BalanceScheduler
+from vllm_ascend.utils import vllm_version_is
 
 PROMPT_TOKENS = 32
 MAX_NUM_BATCHED_TOKENS = 64
@@ -235,7 +236,10 @@ def test_running_duplicate_encoder_input_keeps_cache_reference(scheduler_cls):
         output = scheduler.schedule()
 
     assert output.scheduled_encoder_inputs == {request.request_id: [1]}
-    allocate.assert_called_once_with(request, [1], [2])
+    if vllm_version_is("0.34.0"):
+        allocate.assert_called_once_with(request, [1], [2])
+    else:
+        allocate.assert_called_once_with(request, [1], [], [2], [])
     assert {1, 2} <= refs_before_update[0]
 
 

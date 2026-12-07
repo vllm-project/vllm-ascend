@@ -36,6 +36,7 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAImpl
 from vllm_ascend.model_executor.offloader import AscendPrefetchOffloader
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
@@ -1259,7 +1260,15 @@ def test_default_model_state_preserves_varlen_capture_query_bound(monkeypatch, p
     build = Mock(return_value={})
     monkeypatch.setattr(default, "build_attn_metadata", build)
     monkeypatch.setattr(default, "get_ascend_config", lambda: SimpleNamespace(xlite_graph_config=None))
-    state.prepare_attn(batch, CUDAGraphMode.FULL, (), torch.empty(0), [], None, for_capture=True)
+    state.prepare_attn(
+        batch,  # type: ignore[arg-type]
+        CUDAGraphMode.FULL,
+        (),
+        torch.empty(0),
+        [],
+        None,
+        for_capture=True,
+    )
     assert build.call_args.kwargs["max_query_len"] == expected
 
 
@@ -1470,7 +1479,11 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
     # The old group exposes no private backend API.
     old_group = object()
     new_group = object()
-    pp_handler = SimpleNamespace(broadcast_group=old_group)
+    old_broadcast = SimpleNamespace(group=old_group)
+    if vllm_version_is("0.34.0"):
+        pp_handler = SimpleNamespace(broadcast_group=old_group)
+    else:
+        pp_handler = SimpleNamespace(broadcast_group=old_group, broadcasts={"layer": old_broadcast})
     group_ranks = [[0, 2], [1, 3]]
     timeout = timedelta(seconds=30)
 
@@ -1481,7 +1494,10 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
 
     def destroy_old_group(group):
         assert group is old_group
-        assert pp_handler.broadcast_group is new_group
+        if vllm_version_is("0.34.0"):
+            assert pp_handler.broadcast_group is new_group
+        else:
+            assert old_broadcast.group is new_group
 
     get_backend = Mock(return_value=backend_name)
     new_subgroups = Mock(return_value=(new_group, [new_group, torch.distributed.GroupMember.NON_GROUP_MEMBER]))
@@ -1538,11 +1554,17 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
         )
         assert options.hccl_config == {"group_name": "pp_broadcast", "hccl_buffer_size": 200}
         destroy_group.assert_called_once_with(old_group)
-        assert runner.pp_handler.broadcast_group is new_group
+        if vllm_version_is("0.34.0"):
+            assert pp_handler.broadcast_group is new_group
+        else:
+            assert old_broadcast.group is new_group
     else:
         new_subgroups.assert_not_called()
         destroy_group.assert_not_called()
-        assert pp_handler.broadcast_group is old_group
+        if vllm_version_is("0.34.0"):
+            assert pp_handler.broadcast_group is old_group
+        else:
+            assert old_broadcast.group is old_group
     if use_pp:
         get_backend.assert_called_once_with(old_group)
         assert runner.pp_handler is pp_handler
@@ -1573,7 +1595,10 @@ def test_init_spec_pp_full_graph_and_speculator(method):
     def parent_init(self, cfg, dev):
         _parent_init(self, cfg, dev, full_graph=True, speculative=True, use_pp=True)
         self.speculative_config.method = method
-        self.pp_handler.broadcast_group = broadcast_group
+        if vllm_version_is("0.34.0"):
+            self.pp_handler.broadcast_group = broadcast_group
+        else:
+            self.pp_handler.broadcasts = {"layer": SimpleNamespace(group=broadcast_group)}
 
     with (
         patch("vllm_ascend.worker.v2.model_runner.get_ascend_config", return_value=ascend_config),
@@ -1616,7 +1641,10 @@ def test_init_spec_pp_full_graph_and_speculator(method):
     assert request_state_cls.call_args.kwargs["use_dense_all_token_ids"] is (method in ("ngram", "ngram_gpu"))
     assert speculator.update_stream is runner.update_stream
     assert runner.sync_spec_pp_cpu_counts is True
-    assert runner.pp_handler.broadcast_group is broadcast_group
+    if vllm_version_is("0.34.0"):
+        assert runner.pp_handler.broadcast_group is broadcast_group
+    else:
+        assert runner.pp_handler.broadcasts["layer"].group is broadcast_group
     assert runner.update_stream is not None
     assert runner.decode_query_len == 2
 
@@ -2479,12 +2507,13 @@ def test_init_kv_zero_meta_excludes_only_registered_topk_components():
     runner.kv_cache_config = SimpleNamespace(num_blocks=5856)
     runner.cache_config = SimpleNamespace(cache_dtype="auto")
     exclusions = {("target", 4), ("target", 5), ("draft", 4), ("draft", 5)}
-    runner.sparse_kv_offload_manager = SimpleNamespace(get_topk_cache_components=Mock(return_value=exclusions))
+    manager = SimpleNamespace(get_topk_cache_components=Mock(return_value=exclusions))
+    runner.sparse_kv_offload_manager = manager  # type: ignore[assignment]
 
     with patch.object(model_runner_mod, "AscendV2KVBlockZeroer") as cls:
         runner._init_kv_zero_meta()
 
-    runner.sparse_kv_offload_manager.get_topk_cache_components.assert_called_once_with()
+    manager.get_topk_cache_components.assert_called_once_with()
     assert cls.call_args.kwargs["excluded_cache_components"] == exclusions
     assert "runner_only_attn_layers" not in cls.call_args.kwargs
 

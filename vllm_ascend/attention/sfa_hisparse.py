@@ -31,6 +31,7 @@ from vllm_ascend.hisparse.binding import PA_BLOCK_ALIGNMENT
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, c8_storage_view
 from vllm_ascend.hisparse.pcp import hisparse_write_target, prepare_pcp_query_metadata, prepare_pcp_query_states
 from vllm_ascend.ops.triton.hisparse import _TRITON_SCATTER_MIN_REPRESENTATIVES, scatter_min_representatives
+from vllm_ascend.utils import vllm_version_is
 
 # Bound the temporary D2D packing workspace independently of prefill length.
 _ATTENTION_CHUNK_ROWS = 32
@@ -109,14 +110,29 @@ def build_hisparse_prefill_staging_plan(
     seq_lens: torch.Tensor,
     block_size: int,
     staging_block_capacity: int,
+    first_request: int = 0,
 ) -> AscendHiSparsePrefillStagingPlan:
-    plan = build_core_prefill_plan(block_table, seq_lens, block_size, staging_block_capacity)
-    return AscendHiSparsePrefillStagingPlan(
+    if vllm_version_is("0.34.0"):
+        plan = build_core_prefill_plan(block_table, seq_lens, block_size, staging_block_capacity)
+        return AscendHiSparsePrefillStagingPlan(
+            block_table=plan.block_table,
+            row_ids=plan.row_ids,
+            dst_rows=plan.dst_rows,
+            miss_mask=plan.miss_mask,
+            block_size=plan.block_size,
+        )
+    # Main plans only one panel's requests at a time and records the first
+    # request index the staged rows belong to.
+    plan = build_core_prefill_plan(  # type: ignore[call-arg]
+        block_table, seq_lens, block_size, staging_block_capacity, first_request
+    )
+    return AscendHiSparsePrefillStagingPlan(  # type: ignore[call-arg]
         block_table=plan.block_table,
         row_ids=plan.row_ids,
         dst_rows=plan.dst_rows,
         miss_mask=plan.miss_mask,
         block_size=plan.block_size,
+        first_request=plan.first_request,
     )
 
 
@@ -204,6 +220,7 @@ class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
                     metadata.seq_lens[metadata.num_decodes :],
                     metadata.block_size,
                     capacity,
+                    metadata.num_decodes,
                 )
             )
         return metadata
