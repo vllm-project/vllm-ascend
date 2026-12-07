@@ -174,6 +174,9 @@ def main():
         Path(verify_dir).mkdir(parents=True, exist_ok=True)
         verify_dir = tempfile.mkdtemp(prefix="hixl-", dir=Path(verify_dir).resolve())
         os.environ["RDT_CHECKPOINT_VERIFY_DIR"] = verify_dir
+        # The serve subprocess starts its own Ray job for inference workers.
+        copy_vars = os.environ.get("VLLM_RAY_EXTRA_ENV_VARS_TO_COPY", "")
+        os.environ["VLLM_RAY_EXTRA_ENV_VARS_TO_COPY"] = ",".join(filter(None, (copy_vars, "RDT_CHECKPOINT_VERIFY_DIR")))
         print(f"[verify] per-rank checkpoint reports in {verify_dir}", flush=True)
     # Ship a minimal working_dir (this example dir) so Ray actors do NOT inherit
     # a workspace snapshot that shadows the editable vLLM install.
@@ -242,9 +245,6 @@ def main():
     ray.get([w.get_rank.remote() for w in workers])
     print(f"[init] {FSDP_WORLD_SIZE} FSDP trainer workers ready (seeded weights).")
 
-    additional_config: dict[str, object] = {"weight_nz_mode": 0}
-    if verify_dir:
-        additional_config["hixl_checkpoint_verify_dir"] = verify_dir
     server = launch_vllm_serve(
         MODEL_NAME,
         tensor_parallel_size=INFERENCE_TP_SIZE,
@@ -265,7 +265,7 @@ def main():
             "--all2all-backend",
             "allgather_reducescatter",
             "--additional-config",
-            json.dumps(additional_config),
+            json.dumps({"weight_nz_mode": 0}),
         ],
     )
     try:

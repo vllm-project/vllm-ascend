@@ -4,6 +4,7 @@
 
 import hashlib
 import json
+import os
 from pathlib import Path
 
 import torch
@@ -48,7 +49,7 @@ class CheckpointWorker(NPUWorker):
         }
         self._verified_round += 1
         rank = self.parallel_config.data_parallel_index
-        path = Path(self.vllm_config.additional_config["hixl_checkpoint_verify_dir"]) / f"rank-{rank}.json"
+        path = Path(os.environ["RDT_CHECKPOINT_VERIFY_DIR"]) / f"rank-{rank}.json"
         path.write_text(
             json.dumps(
                 {
