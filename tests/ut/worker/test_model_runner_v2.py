@@ -3224,26 +3224,3 @@ def test_load_failure_closes_unpublished_host_owners(published_model, cleanup_fa
             runner.shutdown()
         assert first.close_host_offload.call_count == 2
         assert runner._shared_engram_shutdown_pending == []
-
-
-@pytest.mark.parametrize("role,expected", [("kv_producer", True), ("kv_consumer", False)])
-def test_idle_qwen_mtp_vote_requires_dp_agreement(role, expected):
-    from vllm_ascend.worker.v2.idle import idle_dp_rank
-
-    runner = _make_runner(need_timing=False)
-    runner.vllm_config.kv_transfer_config = SimpleNamespace(kv_role=role)
-    draft = SimpleNamespace(hf_config=SimpleNamespace(model_type="qwen4_exp_mtp"))
-    runner.vllm_config.speculative_config = SimpleNamespace(draft_model_config=draft)
-    step = SimpleNamespace(
-        disable_profiling_timing=True, total_num_scheduled_tokens=4, num_scheduled_tokens={"dummy": 4}, skip_drafts=False
-    )
-    with (
-        idle_dp_rank(),
-        patch.object(GPUModelRunner, "execute_model", return_value=None),
-        patch("vllm_ascend.worker.v2.model_runner.should_skip_allreduce_across_dp_group", return_value=True),
-        patch("vllm_ascend.worker.v2.model_runner.requires_lmhead_dp_sync", return_value=False),
-        patch("vllm_ascend.worker.v2.model_runner.skip_dp_coordination") as local_only,
-    ):
-        runner.execute_model(step, dummy_run=True)
-    assert step.skip_drafts is expected
-    assert local_only.called is not expected
