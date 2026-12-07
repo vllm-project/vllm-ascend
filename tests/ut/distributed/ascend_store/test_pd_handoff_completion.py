@@ -47,14 +47,14 @@ def test_each_consumer_releases_its_logical_share_including_local_hits(consumer_
         result.handoff_store_tp = 8
         return result
 
-    produced = Counter()
+    produced: Counter[str] = Counter()
     for rank in range(8):
         keys = worker(8, rank)._plans(req, tail_only=False, writing=True, keys_only=True)
         produced.update(keys)
         backend.readable.update(keys)
         pin(backend, keys, 90000)
     assert produced and backend.soft_pins == produced
-    consumed = Counter()
+    consumed: Counter[str] = Counter()
     for rank in range(consumer_tp):
         consumer = worker(consumer_tp, rank)
         keys = consumer._plans(req, tail_only=False, writing=False, keys_only=True)

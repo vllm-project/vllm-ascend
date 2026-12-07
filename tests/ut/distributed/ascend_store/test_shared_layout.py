@@ -273,7 +273,7 @@ def test_flash_kda_allocated_page_layout(monkeypatch, layerwise):
 @pytest.mark.parametrize("valid_tokens", [3, 4])
 def test_pd_eight_writers_hnd_replica_ownership(kv_heads, reader_tp, valid_tokens):
     backend = MemoryBackend()
-    written_keys = set()
+    written_keys: set[str] = set()
     digest = "prompt"
 
     def rank_layout(tp, rank):

@@ -60,7 +60,7 @@ def test_pd_live_state_waits_for_copy_before_finish_or_cancel(monkeypatch, cance
         assert proceed.wait(5)
         return native_copy(*args)
 
-    backend.batch_copy = blocked_copy
+    monkeypatch.setattr(backend, "batch_copy", blocked_copy)
     errors = []
 
     def finish():
@@ -395,10 +395,10 @@ def test_group_lookup_requires_contiguous_mtp_and_common_state(suffixes, expecte
     assert executor.lookup(16, hashes, lookahead) == expected
 
 
-def test_parallel_attention_scans_share_prefix_boundary():
+def test_parallel_attention_scans_share_prefix_boundary(monkeypatch):
     backend = MemoryBackend()
     initialized = set()
-    backend.set_device = lambda: initialized.add(threading.get_ident())
+    monkeypatch.setattr(backend, "set_device", lambda: initialized.add(threading.get_ident()))
     executor, _ = transfer(backend, 2, 0, False, False, kv_role="kv_producer", parallel_lookup=True)
     executor.worker.cache_transfer_granularity = 4
 

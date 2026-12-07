@@ -989,6 +989,7 @@ def test_cleanup_exception_cannot_turn_a_completed_copy_into_request_failure():
 
 
 def test_deferred_draft_publication_updates_same_step_output_and_requires_every_rank(monkeypatch):
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorWorkerMetadata
     from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
 
     from vllm_ascend.distributed.kv_transfer.pd_pool.producer_scheduler import _failed_handoffs
@@ -997,7 +998,7 @@ def test_deferred_draft_publication_updates_same_step_output_and_requires_every_
     request = PoolPDRequest("r", 3, "ok", [[1]], [], handoff_ttl_s=60)
     metadata = PoolPDMetadata(step(), tails=[request])
     sched = SimpleNamespace(scheduler=PoolPDScheduler(MagicMock(), handoff_ttl_s=60, local_tp=2))
-    combined = None
+    combined: KVConnectorWorkerMetadata | None = None
     for rank in (0, 1):
         common, _ = transfer(MemoryBackend(), 2, rank, False, True)
         worker = PoolPDWorker(
