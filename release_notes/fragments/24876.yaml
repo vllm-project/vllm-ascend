@@ -1,0 +1,8 @@
+pr: 24876
+entries:
+  - category: performance
+    text: >-
+      Qwen QSA models automatically skip unnecessary scoring and TopK for eager
+      pure-prefill steps that fit the configured selection budget plus compression
+      ratio minus one, with BF16 main KV and PCP/DCP size 1. Existing sparse
+      attention and cache updates are retained; no new configuration is required.
