@@ -44,7 +44,7 @@ from vllm_ascend.core.kv_cache_interface import (
 )
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
-from vllm_ascend.models.deepseek_v41.dcp_prefill import DCPReadLayout
+from vllm_ascend.models.deepseek_v41.dcp_prefill import DCPReadLayout, PackedPageReadLayout
 from vllm_ascend.ops.rope_dsv4 import (
     get_cos_and_sin_dsa,
     get_full_cos_and_sin_dsa_for_layer,
@@ -200,6 +200,7 @@ class AscendDSAV41Metadata(AttentionMetadata):
     is_compressor_state: bool
     flat_slot_mapping: torch.Tensor | None = None
     dcp_read_layout: DCPReadLayout | None = None
+    packed_read_layout: PackedPageReadLayout | None = None
     cache_kind: str = "unknown"
     # MRV2 producer ownership follows this forward's metadata, including capture.
     device_metadata_executor: Any = None
@@ -672,6 +673,9 @@ class AscendDSAV41Impl:
             group = get_dcp_group()
             source_cache = tuple(layout.gather(plane, group) for plane in source_cache)
             read_metadata = replace(read_metadata, block_table=layout.block_table)
+        if (ordered := getattr(read_metadata, "packed_read_layout", None)) is not None:
+            source_cache = tuple(ordered.gather(plane) for plane in source_cache)
+            read_metadata = replace(read_metadata, block_table=ordered.block_table)
         return source_cache, read_metadata
 
     def _select_sparse_indices(self, attn, positions, metadata, *, prepared_indexer):
@@ -725,9 +729,16 @@ class AscendDSAV41Impl:
             compressed_lengths = None
             if self.role.has_long_context and attn.shared_state.topk_lengths is not None:
                 compressed_lengths = attn.shared_state.topk_lengths[: q.shape[0]]
+            swa_cache = attn.dsa_attn.swa_cache_layer.kv_cache
+            if (ordered := getattr(metadata.swa, "packed_read_layout", None)) is not None:
+                swa_cache = ordered.gather(swa_cache)
+                metadata = replace(metadata, swa=replace(metadata.swa, block_table=ordered.block_table))
+            if attention is not None and (ordered := getattr(attention, "packed_read_layout", None)) is not None:
+                source_cache = ordered.gather(source_cache)
+                metadata = replace(metadata, attention=replace(attention, block_table=ordered.block_table))
             return backend.qsmla(
                 q,
-                attn.dsa_attn.swa_cache_layer.kv_cache,
+                swa_cache,
                 source_cache,
                 metadata,
                 compressed_indices,
@@ -1096,7 +1107,11 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         read_layout = None
         if self.dcp_size > 1 and self._cache_kind in {"long_kv", "index_k"}:
             read_layout = DCPReadLayout.build(
-                block_table, values["seq_lens"], values["max_cache_seq_len"], self.kv_cache_spec.block_size, self.dcp_size
+                block_table,
+                values["seq_lens"],
+                values["max_cache_seq_len"],
+                self.kv_cache_spec.block_size,
+                self.dcp_size,
             )
 
         return AscendDSAV41Metadata(
