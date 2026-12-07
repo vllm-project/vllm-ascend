@@ -431,53 +431,6 @@ Omitting `quant_dtype` selects MXFP8 on 950DT Products:
 }
 ```
 
-### A3 V2 asynchronous target metadata (experimental)
-
-Model Runner V2 automatically overlaps DeepSeek V4.1 target SAS
-(`ATTENTION`) and QLI (`INDEXER`) metadata with independent model computation
-on A3. Each step prepares these tasks on the worker-owned metadata stream.
-Compressor tasks run on the current stream.
-
-This path requires `DeepseekV41ForCausalLM`, PP/DCP size one, and a
-configuration without LoRA or packed cache. It supports all KV transfer
-roles and PCP sizes. Other configurations use their existing metadata path.
-
-With SWA bounded replay, eager PCP compaction can overlap with the original
-batch's SAS and QLI preparation. After gathering the compact inputs, replay
-SAS and QLI run on the same metadata stream and can overlap with model
-computation before the decoder switches to the compact batch.
-With multiple DP replicas, eager SWA bounded replay starts DP coordination
-before preparing the original metadata and joins it before choosing the
-replay layout.
-
-A PCP rank can have no local query work. In a non-FULL step, it runs any
-synchronous metadata tasks and skips the auxiliary submission if no asynchronous
-tasks are present. FULL capture and replay still require a non-empty, stable set
-of asynchronous task keys per token bucket.
-
-A3 producers read dynamic Python scalar arguments and therefore stay outside
-the FULL graph. Each step rebuilds and submits its tasks; captured consumers
-wait/reset the corresponding group's event at first use. After replay is
-submitted, a main-stream fence protects the persistent buffers from the next
-step's producer. Events are keyed by actual capture-descriptor token counts,
-which may differ from the raw requested capture sizes with DSpark. Warmup,
-capture, and replay must use the same bucket and group-buffer frontier set.
-
-The initial NPU experiments used ND1M caches, decode DP8/TP2, and DSpark with
-actual graph buckets 6 through 48. This does not validate other cache layouts,
-all graph sizes, or a universal performance improvement. Capture/producer/
-replay failures invalidate the A3 metadata state; recreate the worker instead
-of retrying the same state.
-
-Before deploying in production, validate numerical results and per-step scalar
-consistency across changing batch lengths, request arrival/completion, dummy
-inputs, and compression remainders. In particular,
-[#20193](https://github.com/vllm-project/vllm-ascend/pull/20193) discusses
-`max_seqlen_q` consistency with device `query_start_loc` in deferred metadata
-tasks. That proposal is separate from this scheduling behavior. Also verify
-FULL capture/replay, sustained load, and the existing A5 path on real NPUs;
-CPU event-order tests do not establish those properties.
-
 ## GDN internal prefill checkpoints
 
 Enable with `--additional-config '{"gdn_internal_prefill_checkpoints": true}'`.
