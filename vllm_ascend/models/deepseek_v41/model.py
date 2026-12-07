@@ -70,7 +70,7 @@ from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 
-from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.ascend_config import EngramOffloadConfig, SharedEngramConfig, get_ascend_config
 from vllm_ascend.ascend_forward_context import MoECommType, select_moe_comm_method
 from vllm_ascend.attention.dsa_v1 import AscendDSAImpl, OProjBufferPool
 from vllm_ascend.attention.dsa_v41 import (
@@ -139,8 +139,9 @@ from .engram.local_shared_vmm import (
     LocalSharedVmmBuffer,
     retain_failed_initialization,
 )
+from .engram.offload import EngramOffloadPool
 from .engram.parallel import gather_engram_hashes, resolve_dp_shared_memory
-from .engram.shared_pool import rollback_shared_engram
+from .engram.shared_pool import checkpoint_identity, rollback_shared_engram
 from .engram_lifecycle import close_engram_on_init_failure
 from .indexer import DeepseekV41Indexer
 
@@ -1187,7 +1188,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
     AUX_HIDDEN_STATE_KEY = "pp_transport_aux_hidden_states_"
     decoder_layer_cls = DeepseekV41DecoderLayer
 
-    @close_engram_on_init_failure(("_engram_remote_reader",))
+    @close_engram_on_init_failure(("_engram_remote_reader",), ("engram_offload_pool",))
     def __init__(self, *, vllm_config, prefix=""):
         super().__init__()
         config = normalize_deepseek_v41_config(vllm_config.model_config.hf_config)
@@ -1308,7 +1309,10 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
             bool(vllm_config.engram_config and vllm_config.engram_config.dp_shared_memory)
         )
         self.engram_layout = EngramLayout.from_config(config) if self.has_engram else None
+        self.engram_offload_pool = None
         shared_config = get_ascend_config().shared_engram
+        offload_config = shared_config if isinstance(shared_config, EngramOffloadConfig) else None
+        shared_config = shared_config if isinstance(shared_config, SharedEngramConfig) else None
         remote_engram = shared_config if shared_config is not None and shared_config.backend in ("a2", "a5") else None
         remote_reader: RemoteReader | ShardedRemoteReader | None = None
         if remote_engram is not None and self.has_engram:
@@ -1335,6 +1339,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                 library_path=remote_engram.library_path,
                 listen_port=remote_engram.listen_port,
                 local_comm_res=remote_engram.local_comm_res,
+                timeout_seconds=remote_engram.timeout_seconds,
             )
             if len(remote_engram.endpoints) > 1:
                 remote_reader = ShardedRemoteReader(self.engram_weight_root, remote_engram.endpoints, **reader_kwargs)
@@ -1349,8 +1354,6 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
         )
         shared_pool_identity = None
         if shared_pool_endpoint:
-            from .engram.shared_pool import checkpoint_identity
-
             shared_pool_identity = checkpoint_identity(self.engram_weight_root)
         with ExitStack() as rollback:
             if self.engram_layout is not None:
@@ -1365,10 +1368,9 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                         self.engram_weight_root, self.local_engram_layer_ids, AscendParallelEngramEmbedding
                     )
                 native_mxfp8 = get_current_hardware_profile().supports(HardwareCapability.ENGRAM_MXFP8)
-                for slot, (layer_id, rows) in enumerate(zip(config.engram_layer_ids, config.engram_num_embeddings)):
-                    if layer_id not in self.local_engram_layer_ids:
-                        continue
-                    head_sizes = tuple(size for order in self.engram_layout.primes[slot] for size in order)
+                is_dummy_load = vllm_config.load_config.load_format == "dummy"
+                storage_dtypes = {}
+                for layer_id in self.local_engram_layer_ids:
                     storage_dtype = torch.bfloat16 if vllm_config.quant_config is None else torch.int8
                     if vllm_config.load_config.load_format != "dummy":
                         storage_dtype = engram_storage_dtype(self.engram_weight_root, layer_id)
@@ -1376,14 +1378,23 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                             storage_dtype = torch.int8
                     elif native_mxfp8 and vllm_config.quant_config is not None:
                         storage_dtype = torch.float8_e4m3fn
-                    is_dummy_load = vllm_config.load_config.load_format == "dummy"
-                    local_vmm = (
-                        cpu_offload
-                        and self.engram_dp_shared_memory
-                        and shared_config is None
-                        and storage_dtype == torch.int8
-                        and get_current_hardware_profile().supports(HardwareCapability.ENGRAM_LOCAL_HOST_VMM)
+                    storage_dtypes[layer_id] = storage_dtype
+                if offload_config is not None:
+                    if len(set(storage_dtypes.values())) != 1:
+                        raise ValueError("Engram offload requires a uniform storage dtype across tables")
+                    self.engram_offload_pool = EngramOffloadPool(
+                        offload_config,
+                        list(config.engram_num_embeddings),
+                        config.engram_head_dim,
+                        next(iter(storage_dtypes.values())),
+                        torch.device("npu", torch.npu.current_device()),
                     )
+                    self.engram_dp_shared_memory = True
+                for slot, (layer_id, rows) in enumerate(zip(config.engram_layer_ids, config.engram_num_embeddings)):
+                    if layer_id not in self.local_engram_layer_ids:
+                        continue
+                    head_sizes = tuple(size for order in self.engram_layout.primes[slot] for size in order)
+                    storage_dtype = storage_dtypes[layer_id]
                     try:
                         embed = AscendParallelEngramEmbedding(
                             rows,
@@ -1394,19 +1405,18 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                             storage_dtype=storage_dtype,
                             cpu_offload=cpu_offload,
                             dp_shared_memory=self.engram_dp_shared_memory,
-                            local_vmm=local_vmm,
+                            # Mapped storage requires an explicit pool backend.
+                            local_vmm=False,
+                            offload_pool=self.engram_offload_pool,
                             remote_reader=remote_reader,
                             shared_pool_endpoint=shared_pool_endpoint,
+                            shared_pool_timeout=shared_config.timeout_seconds if shared_config is not None else None,
                             shared_pool_identity=shared_pool_identity,
                             shared_pool_key=f"layers.{layer_id}.engram.embed" if shared_pool_endpoint else None,
                             dummy=is_dummy_load,
                         )
                     except EngramSharedInitError as init_error:
                         _rollback_local_engram_tables(self, init_error)
-                        raise
-                    except Exception:
-                        if local_vmm:
-                            _retain_local_engram_tables(self)
                         raise
                     if shared_pool_endpoint:
                         rollback.callback(rollback_shared_engram, embed.close_host_offload)
@@ -1701,7 +1711,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
         )
 
     def can_capture_engram_producer(self) -> bool:
-        """MRV2 slotless, local/shared tables need no graph-side collectives."""
+        """MRV2 slotless lookup; MemFabric also permits TP-sharded producers."""
         return (
             self.has_engram
             and getattr(self, "_engram_remote_reader", None) is None
@@ -1712,7 +1722,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
             and get_pp_group().world_size == 1
             and all(
                 self.layers[layer].engram.embed_tokens.dp_size == 1
-                and self.layers[layer].engram.embed_tokens.tp_size == 1
+                and (self.layers[layer].engram.embed_tokens.tp_size == 1 or self.engram_offload_pool is not None)
                 for layer in self.local_engram_layer_ids
             )
         )
@@ -2149,6 +2159,15 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
         reader = getattr(self.model, "_engram_remote_reader", None)
         if reader is not None:
             reader.close()
+        pool = self.model.engram_offload_pool
+        if pool is not None:
+            pool.close()
+            for layer_id in self.model.local_engram_layer_ids:
+                table = self.model.layers[layer_id].engram.embed_tokens
+                table._offload_pool = None
+                table.weight = None
+                table.weight_scale_inv = None
+            self.model.engram_offload_pool = None
 
     def is_unused_checkpoint_weight(self, name: str) -> bool:
         return self.filter_unused_checkpoint_weights and any(
@@ -2157,7 +2176,7 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
             for suffix in ("weight", "scale")
         )
 
-    @close_engram_on_init_failure(("model", "_engram_remote_reader"))
+    @close_engram_on_init_failure(("model", "_engram_remote_reader"), ("model", "engram_offload_pool"))
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
         config = normalize_deepseek_v41_config(vllm_config.model_config.hf_config)
@@ -2165,7 +2184,9 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
         self.config = config
         self.quant_config = quant_config
         shared_config = get_ascend_config().shared_engram
-        self.filter_unused_checkpoint_weights = shared_config is not None and shared_config.backend in ("a2", "a5")
+        self.filter_unused_checkpoint_weights = isinstance(
+            shared_config, SharedEngramConfig
+        ) and shared_config.backend in ("a2", "a5")
         # A5's packaged cache operators are qualified for eager prefill and
         # full-graph decode. Runtime NONE must bypass the compiled model rather
         # than entering a piecewise torch.compile path.
