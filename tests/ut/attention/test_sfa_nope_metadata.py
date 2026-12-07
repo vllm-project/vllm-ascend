@@ -43,9 +43,6 @@ def _builder(
     config_flags = SimpleNamespace(enable_sparse_sfa_c8=False, enable_sparse_sfa_turboquant=False)
     monkeypatch.setattr(sfa, "get_ascend_config", lambda: config_flags)
     monkeypatch.setattr(
-        sfa, "AttentionMaskBuilder", lambda device: SimpleNamespace(get_attention_mask=lambda *args: None)
-    )
-    monkeypatch.setattr(
         sfa, "get_cos_and_sin_mla", lambda *args, **kwargs: pytest.fail("NoPE must not build rotary tables")
     )
 

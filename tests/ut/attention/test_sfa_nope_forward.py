@@ -134,14 +134,15 @@ class _RecordingIndexer:
         self.call: tuple | None = None
         self.k_cache = SimpleNamespace(prefix="model.layers.0.self_attn.indexer.k_cache")
 
-    def __call__(self, hidden, q_c, k_hidden, metadata, compute_topk):
+    def __call__(self, hidden, q_c, metadata, compute_topk, *, finish_pcp_hidden=None):
+        k_hidden = hidden if finish_pcp_hidden is None else finish_pcp_hidden()
         self.call = (hidden.clone(), q_c.clone(), k_hidden.clone(), metadata, compute_topk)
         return self.indices
 
 
 class _PrefetchRecordingIndexer(_RecordingIndexer):
     def prepare_pcp_hidden(self, hidden, metadata):
-        return hidden
+        return None
 
 
 def _rms_norm(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
@@ -375,7 +376,7 @@ def test_sparse_mla_full_forward_uses_real_rows_and_latent_values(graph_mode, em
         # BF16 stores main KV here; packed C8 defers its cache write.
         if not enable_c8:
             assert not torch.equal(kv_cache[0], initial_cache)
-        return hidden.clone()
+        return hidden.clone
 
     prepare_pcp_hidden = MagicMock(side_effect=prepare_hidden)
     project_query = impl._q_proj_and_k_up_proj

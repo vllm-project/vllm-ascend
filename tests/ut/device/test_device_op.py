@@ -411,7 +411,6 @@ def test_a5_c8_indexer_uses_v2_quantization_contract(query_lengths, weights_dtyp
             key_lengths,
             True,
             False,
-            True,
             topk=topk,
         )
     assert result is indices
@@ -471,19 +470,22 @@ def test_a5_c8_indexer_rejects_non_fp8_inputs_before_launch(query_dtype, cache_d
             torch.tensor([128]),
             True,
             False,
-            True,
+            topk=2048,
         )
     loader.assert_not_called()
 
 
-def test_a5_c8_indexer_without_scale_preserves_unquantized_fallback():
+@pytest.mark.parametrize("enable_sparse_li_c8", [False, True], ids=["unquantized", "c8-without-scale"])
+def test_a5_indexer_uses_unquantized_operator_without_scale(enable_sparse_li_c8):
     query = torch.zeros(1, 32, 128, dtype=torch.bfloat16)
     key = torch.zeros(1, 128, 1, 128, dtype=torch.bfloat16)
     weights = torch.ones(1, 32)
     query_ends = torch.tensor([1], dtype=torch.int32)
     key_lengths = torch.tensor([128], dtype=torch.int32)
     block_table = torch.zeros(1, 1, dtype=torch.int32)
-    indices = torch.full((1, 1, 2048), -1, dtype=torch.int32)
+    topk = 1024
+    indices = torch.full((1, 1, topk), -1, dtype=torch.int32)
+    cache = (key, None) if enable_sparse_li_c8 else (key,)
     with (
         mock.patch.object(A5DeviceAdaptor, "_load_cann_quant_lightning_indexer_ops") as loader,
         mock.patch(
@@ -497,20 +499,21 @@ def test_a5_c8_indexer_without_scale_preserves_unquantized_fallback():
             None,
             query.shape,
             weights,
-            (key, None),
+            cache,
             0,
             1,
             SimpleNamespace(block_table=block_table),
             query_ends,
             key_lengths,
-            True,
+            enable_sparse_li_c8,
             False,
-            True,
+            topk=topk,
         )
     assert result is indices
     loader.assert_not_called()
     assert op.call_args.kwargs["actual_seq_lengths_query"] is query_ends
     assert op.call_args.kwargs["actual_seq_lengths_key"] is key_lengths
+    assert op.call_args.kwargs["sparse_count"] == topk
 
 
 @pytest.mark.parametrize("topk", [1024, 2048])
@@ -544,7 +547,6 @@ def test_c8_selector_reuses_builder_metadata_across_layers(topk):
                 torch.tensor([32, 64]),
                 True,
                 False,
-                True,
                 topk=topk,
             )
     metadata_op.assert_called_once()
@@ -603,7 +605,6 @@ def test_c4_selector_preserves_packed_layout_and_reuses_metadata(
                 query_ends,
                 lengths,
                 False,
-                True,
                 True,
                 topk=topk,
             )

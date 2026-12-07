@@ -152,10 +152,8 @@ def test_sfa_indexer_metadata_builder_builds_kernel_metadata(mock_cos_sin, mock_
     assert torch.equal(metadata.cum_query_lens, common.query_start_loc[1:3])
     assert torch.equal(metadata.block_table, common.block_table_tensor[:2])
     assert metadata.block_size == _KERNEL_BLOCK_SIZE
-    assert torch.equal(metadata.actual_seq_lengths_query, common.query_start_loc[1:3])
     assert torch.equal(metadata.query_start_loc, common.query_start_loc[:3])
     assert metadata.query_start_loc.data_ptr() == common.query_start_loc.data_ptr()
-    assert torch.equal(metadata.actual_seq_lengths_key, common.seq_lens[:2])
     assert metadata.num_decode_tokens == 0
 
     positions = mock_cos_sin.call_args.args[0]
@@ -222,7 +220,7 @@ def test_sharded_indexer_pcp_request_capacity(mock_cos_sin, native, rows):
             ops.build_local_lengths.assert_not_called()
         else:
             metadata = builder.build(0, common)
-            torch.testing.assert_close(metadata.actual_seq_lengths_key, expected_lengths)
+            torch.testing.assert_close(metadata.local_seq_lens, expected_lengths)
 
 
 @patch("vllm_ascend.attention.indexer.get_ascend_config")
@@ -612,7 +610,6 @@ def test_c4_a5_selector_operator_contract(monkeypatch, query_lengths, key_length
         key_lengths,
         False,
         True,
-        False,
         topk=topk,
     )
 
@@ -905,7 +902,7 @@ def test_sharded_pcp_prefill_uses_global_history_and_local_query_rows(
         )
     assert metadata.kv_gather_block_ids.tolist() == list(range(12)) + list(range(18, 24))
     assert metadata.slot_mapping is common.slot_mapping
-    assert metadata.actual_seq_lengths_key is metadata.seq_lens
+    assert metadata.local_seq_lens is None
     assert metadata.block_table.shape == (8, 12 * world)
     assert metadata.local_visible_lengths is None
     assert metadata.qli_metadata is None and metadata.qli_metadata_group_id is None

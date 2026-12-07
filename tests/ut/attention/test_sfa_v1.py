@@ -32,7 +32,7 @@ from vllm_ascend.attention.sfa_v1 import (
     custom_kv_rmsnorm_rope,
     turboquant_kv_rmsnorm_rope,
 )
-from vllm_ascend.attention.utils import get_sfa_qsfa_packed_head_dim, get_tq_packed_bytes
+from vllm_ascend.attention.utils import MLAPO_MAX_SUPPORTED_TOKENS, get_sfa_qsfa_packed_head_dim, get_tq_packed_bytes
 from vllm_ascend.device.device_op import BaseDeviceAdaptor, DeviceOperator
 from vllm_ascend.quantization.methods import (
     AscendW8A8DynamicLinearMethod,
@@ -425,7 +425,7 @@ class TestAscendSFACacheComposition(TestBase):
             torch.tensor([2], dtype=torch.int32),
             False,
             False,
-            False,
+            topk=expected_topk.shape[-1],
         )
 
         self.assertIs(result, expected_topk)
@@ -433,6 +433,7 @@ class TestAscendSFACacheComposition(TestBase):
         self.assertIs(call_kwargs["key"], indexer_k_cache)
         self.assertEqual(call_kwargs["layout_query"], "TND")
         self.assertEqual(call_kwargs["layout_key"], "PA_BSND")
+        self.assertEqual(call_kwargs["sparse_count"], expected_topk.shape[-1])
 
     @patch(
         "vllm_ascend.device.device_op.torch_npu.npu_quant_lightning_indexer",
@@ -465,12 +466,13 @@ class TestAscendSFACacheComposition(TestBase):
             torch.tensor([2], dtype=torch.int32),
             True,
             False,
-            False,
+            topk=expected_topk.shape[-1],
         )
 
         self.assertIs(result, expected_topk)
         call_kwargs = mock_indexer.call_args.kwargs
         self.assertIs(call_kwargs["key"], indexer_k_cache)
+        self.assertEqual(call_kwargs["sparse_count"], expected_topk.shape[-1])
         self.assertEqual(call_kwargs["pre_tokens"], torch.iinfo(torch.int64).max)
         self.assertEqual(call_kwargs["next_tokens"], torch.iinfo(torch.int64).max)
         self.assertEqual(
@@ -726,7 +728,6 @@ class TestAscendSFAKPathFusion(TestBase):
         indexer.enable_sparse_li_c4 = False
         indexer.n_head = n_head
         indexer.wq_b = MagicMock(return_value=(torch.randn(num_tokens, n_head * head_dim), None))
-        indexer.use_torch_npu_lightning_indexer = False
         indexer.k_cache = SimpleNamespace(kv_cache=torch.zeros(2, 16, 1, 128))
         indexer.use_pcp = False
         indexer._use_fused_cache_store = False
@@ -746,8 +747,8 @@ class TestAscendSFAKPathFusion(TestBase):
             cache_scatter_indices=torch.stack(
                 (torch.zeros(num_tokens, dtype=torch.int64), torch.arange(num_tokens)), dim=-1
             ),
-            actual_seq_lengths_query=torch.tensor([num_tokens], dtype=torch.int32),
-            actual_seq_lengths_key=torch.tensor([num_tokens], dtype=torch.int32),
+            cum_query_lens=torch.tensor([num_tokens], dtype=torch.int32),
+            seq_lens=torch.tensor([num_tokens], dtype=torch.int32),
         )
 
         k_li, k_li_scale, indexer_weights = indexer.forward_k(hidden_states, cos, sin)
@@ -756,16 +757,13 @@ class TestAscendSFAKPathFusion(TestBase):
         self.assertTrue(torch.equal(indexer_weights, kw[:, head_dim:]))
         self.assertEqual(wk_weights_proj.call_count, 1)
 
-        # forward runs forward_k internally; when the top-k stage is handed
-        # the same hidden states, it reuses the weights tail instead of
-        # re-running the wk_weights_proj GEMM.
+        # The top-k stage reuses the weights tail produced by forward_k.
         wk_weights_proj.reset_mock()
         expected_topk = torch.zeros(num_tokens, 1, 4, dtype=torch.int32)
         mock_devop.return_value = expected_topk
         topk = indexer.forward(
             hidden_states,
             torch.randn(num_tokens, 64),
-            hidden_states,
             indexer_metadata,
             compute_topk=True,
         )
@@ -773,17 +771,6 @@ class TestAscendSFAKPathFusion(TestBase):
         self.assertIs(topk, expected_topk)
         self.assertEqual(wk_weights_proj.call_count, 1)
         self.assertTrue(torch.equal(mock_devop.call_args.args[3], kw[:, head_dim:]))
-
-        # A distinct top-k input must fall back to recomputing the weights:
-        # one GEMM inside forward_k plus one for the top-k stage.
-        indexer.forward(
-            torch.randn(num_tokens, head_dim + weights_dim),
-            torch.randn(num_tokens, 64),
-            hidden_states,
-            indexer_metadata,
-            compute_topk=True,
-        )
-        self.assertEqual(wk_weights_proj.call_count, 3)
 
 
 class TestAscendSFAMetadata(TestBase):
@@ -800,8 +787,6 @@ class TestAscendSFAMetadata(TestBase):
         cos = torch.randn(max_seq_len, rope_dim)
 
         num_input_tokens = 2
-        head_dim = None
-        attn_mask = None
         attn_state = AscendAttentionState.ChunkedPrefill
 
         metadata = AscendSFAMetadata(
@@ -814,8 +799,6 @@ class TestAscendSFAMetadata(TestBase):
             sin=sin,
             cos=cos,
             num_input_tokens=num_input_tokens,
-            head_dim=head_dim,
-            attn_mask=attn_mask,
             attn_state=attn_state,
         )
 
@@ -827,8 +810,6 @@ class TestAscendSFAMetadata(TestBase):
         self.assertIs(metadata.sin, sin)
         self.assertIs(metadata.cos, cos)
         self.assertEqual(metadata.num_input_tokens, num_input_tokens)
-        self.assertIs(metadata.head_dim, head_dim)
-        self.assertIs(metadata.attn_mask, attn_mask)
         self.assertEqual(metadata.attn_state, attn_state)
 
 
@@ -970,7 +951,6 @@ class TestAscendSFAMetadataBuilder(TestBase):
         common_attn_metadata.seq_lens_cpu = common_attn_metadata.seq_lens.cpu()
         common_attn_metadata._seq_lens_cpu = None
         common_attn_metadata.positions = torch.randn(100)
-        common_attn_metadata.attn_mask = None
         common_attn_metadata.attn_state = AscendAttentionState.ChunkedPrefill
         common_attn_metadata.block_table_tensor = torch.randn(100, 4)
         common_attn_metadata.cos = None
@@ -1033,7 +1013,6 @@ class TestAscendSFAMetadataBuilder(TestBase):
         common_attn_metadata.seq_lens_cpu = common_attn_metadata.seq_lens.cpu()
         common_attn_metadata._seq_lens_cpu = None
         common_attn_metadata.positions = torch.randn(100)
-        common_attn_metadata.attn_mask = None
         common_attn_metadata.attn_state = AscendAttentionState.ChunkedPrefill
         common_attn_metadata.block_table_tensor = torch.randn(100, 4)
         common_attn_metadata.cos = None
@@ -1461,6 +1440,53 @@ class TestAscendSFAImpl(TestBase):
 
         mock_dispose.assert_not_called()
 
+    @patch("torch_npu.npu_format_cast", side_effect=lambda tensor, _: tensor)
+    @patch("torch.npu.empty_cache")
+    @patch("vllm_ascend.attention.sfa_v1.get_ascend_config")
+    def test_mlapo_kv_consumer_source_weights(self, mock_get_config, mock_empty_cache, _mock_format_cast):
+        def projection(in_features, out_features):
+            layer = torch.nn.Module()
+            layer.weight = torch.nn.Parameter(torch.ones(in_features, out_features), requires_grad=False)
+            layer.deq_scale = torch.nn.Parameter(torch.ones(out_features), requires_grad=False)
+            layer.quant_bias = torch.nn.Parameter(torch.zeros(out_features), requires_grad=False)
+            layer.input_scale = torch.nn.Parameter(torch.ones(1), requires_grad=False)
+            layer.input_offset = torch.nn.Parameter(torch.zeros(1), requires_grad=False)
+            return layer
+
+        self.impl.is_kv_consumer = True
+        self.impl.vllm_config.kv_transfer_config = SimpleNamespace(is_kv_consumer=True)
+        self.impl.kv_a_proj_with_mqa = None
+        self.impl.q_lora_rank = 32
+        self.impl.kv_lora_rank = self.impl.qk_rope_head_dim = self.impl.qk_nope_head_dim = 16
+        self.impl.num_heads = 1
+        self.impl.q_a_layernorm = torch.nn.LayerNorm(32)
+        self.impl.kv_a_layernorm = torch.nn.LayerNorm(16)
+        for rl_enabled, keep_prefill, needs_fallback in (
+            (False, False, False),
+            (True, False, False),
+            (False, True, False),
+            (False, False, True),
+        ):
+            with self.subTest(rl_enabled=rl_enabled, keep_prefill=keep_prefill, needs_fallback=needs_fallback):
+                self.impl.fused_qkv_a_proj = projection(32, 64)
+                self.impl.q_proj = projection(32, 32)
+                self.impl.rl_weight_update_enabled = rl_enabled
+                mock_get_config.return_value.mlapo_keep_prefill_weights = keep_prefill
+                self.impl.vllm_config.scheduler_config.max_num_batched_tokens = MLAPO_MAX_SUPPORTED_TOKENS + int(
+                    needs_fallback
+                )
+                mock_empty_cache.reset_mock()
+
+                self.impl._process_weights_for_fused_mlapo(torch.bfloat16)
+
+                keep_weights = rl_enabled or keep_prefill or needs_fallback
+                for layer in (self.impl.fused_qkv_a_proj, self.impl.q_proj):
+                    for param in layer.parameters():
+                        self.assertEqual(param.numel() > 0, keep_weights)
+                self.assertEqual(mock_empty_cache.call_count, int(not keep_weights))
+                torch.testing.assert_close(self.impl.quant_scale0, torch.ones(1))
+                torch.testing.assert_close(self.impl.quant_scale1, torch.ones(1))
+
     # ============ exec_kv: sparse C8 uses custom_kv_rmsnorm_rope ============
 
     @patch("vllm_ascend.attention.sfa_v1.custom_kv_rmsnorm_rope")
@@ -1603,11 +1629,11 @@ class TestAscendSFAImpl(TestBase):
         self.impl.enable_sparse_sfa_c8 = True
         self.impl.enable_sparse_sfa_turboquant = False
 
-        path = self.impl._resolve_preprocess_type(torch.bfloat16)
-        # The candidate is blocked by _get_fused_type_unsupported_reasons
-        # (unquantized + C8), so the path must fall back to NATIVE even when
-        # _try_enable_type is mocked to True.
+        with patch("vllm_ascend.attention.sfa_v1.logger.warning_once") as warn:
+            path = self.impl._resolve_preprocess_type(torch.bfloat16)
+
         self.assertEqual(path, PreprocessType.NATIVE)
+        warn.assert_called_once_with("PROLOG_V3: C8 sparse requires quantized MLAPO.")
 
     def test_resolve_path_no_mlapo_goes_native(self):
         """No quant + MLAPO disabled → NATIVE."""
