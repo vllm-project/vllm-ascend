@@ -35,9 +35,11 @@ def setup():
     exec(compile(ast.Module(body=[selector], type_ignores=[]), str(path), "exec"), scope)
     x = SimpleNamespace(device=SimpleNamespace(type="npu"), dtype=torch.bfloat16, shape=output.shape)
     gate = torch.zeros_like(output[0])
+    run_selector = scope[selector.name]
+    assert callable(run_selector)
 
     def run():
-        return scope[selector.name](layer, x, gate, output)
+        return run_selector(layer, x, gate, output)
 
     return SimpleNamespace(run=run, fused=fused, ops=ops, layer=layer, meta=meta, x=x, gate=gate, output=output)
 
