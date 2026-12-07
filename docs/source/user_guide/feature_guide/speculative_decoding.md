@@ -699,7 +699,11 @@ RecoverSSM reconstructs
 the accepted recurrent state from compact replay records during speculative
 decoding. This substantially reduces NPU memory use and can slightly speed up
 Mamba layers in compute-bound workloads. The examples below use
-Qwen3.6-35B-A3B with MTP.
+Qwen3.6-35B-A3B with MTP. Qwen GDN and GLM/Kimi KDA use separate
+Ascend RecoverSSM paths; their constraints are model-specific. For KDA
+deployment settings, see the [GLM-5.3-Flash](../../tutorials/models/GLM5.3-Flash.md),
+[Kimi-K3](../../tutorials/models/Kimi-K3.md), and
+[Kimi-K3.1-Pro](../../tutorials/models/Kimi-K3.1-Pro.md) tutorials.
 
 **Offline inference**
 
@@ -751,6 +755,29 @@ vllm serve Qwen/Qwen3.6-35B-A3B \
     Enable RecoverSSM on both roles and match the model weights, speculative
     method and window, draft checkpoint if used, prefix-caching settings,
     state dtypes, and convolution layout.
+
+##### Qwen GDN Requirements
+
+The Qwen GDN path enforces the following constraints at startup:
+
+- Ascend 310P is unsupported.
+- Set pipeline parallelism (PP), prefill context parallelism (PCP), and
+  decode context parallelism (DCP) to `1`.
+- Use BF16 activations (`--dtype bfloat16`) and BF16 convolution state
+  (`--mamba-cache-dtype auto` or `bfloat16`). SSM state must be BF16 or FP32
+  (`--mamba-ssm-cache-dtype auto`, `bfloat16`, or `float32`).
+- The TP size must divide both `linear_num_key_heads` and
+  `linear_num_value_heads`. The key-head count must be positive, and the
+  value-head count must be a multiple of the key-head count.
+- Enable speculative decoding with at least one speculative token and
+  disable stochastic rounding. Use Mamba cache mode `align` with prefix
+  caching, or `none` without it, as described above.
+
+For Qwen GDN direct P/D transfer, use `MooncakePullConnector` or
+`MooncakeConnectorV2` in its default pull mode (`use_layerwise=false`).
+In addition to the shared P/D requirements above, use the same TP size on
+both roles. These Qwen GDN parallelism constraints do not describe the
+GLM/Kimi KDA paths; follow their model-specific tutorials.
 
 #### Dynamic Speculative Decoding
 
