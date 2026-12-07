@@ -238,28 +238,27 @@ class AscendK3DSparkModel(UpstreamK3DSparkModel):
                 or ln is None
                 or not isinstance(getattr(proj, "quant_method", None), UnquantizedLinearMethod)
                 or getattr(proj, "bias", None) is not None
-                or proj.weight.is_meta
-                or proj.weight.data.ndim != 2
-                or proj.weight.data.dtype != torch.bfloat16
-                or proj.weight.data.device.type != "npu"
+                or proj.weight.ndim != 2
+                or proj.weight.dtype != torch.bfloat16
+                or proj.weight.device.type != "npu"
                 or attn.q_lora_rank is None
                 or attn.impl.kv_lora_rank != 512
                 or attn.impl.qk_rope_head_dim != 64
-                or ln.weight.data.dtype != torch.bfloat16
-                or ln.weight.data.shape != (512,)
+                or ln.weight.dtype != torch.bfloat16
+                or ln.weight.shape != (512,)
             ):
                 return
-            w_raw = proj.weight.data
+            w_raw = proj.weight
             w_nd = (
                 torch_npu.npu_format_cast(w_raw.t(), ACL_FORMAT_FRACTAL_ND).t()
-                if w_raw.ndim == 2 and not w_raw.is_contiguous() and w_raw.stride(0) == 1
+                if not w_raw.is_contiguous() and w_raw.stride(0) == 1
                 else torch_npu.npu_format_cast(w_raw, ACL_FORMAT_FRACTAL_ND)
             )
             if w_nd.shape[0] != attn.q_lora_rank + 576:
                 return
-            w_slices.append(w_nd[attn.q_lora_rank :, :].t().contiguous())
+            w_slices.append(w_nd[attn.q_lora_rank :].t())
 
-        w_5l_kn_nz = torch_npu.npu_format_cast(torch.cat(w_slices, dim=1).contiguous(), ACL_FORMAT_FRACTAL_NZ)
+        w_5l_kn_nz = torch_npu.npu_format_cast(torch.cat(w_slices, dim=1), ACL_FORMAT_FRACTAL_NZ)
         if hasattr(self, "_ctx_kv_w_kn_nz") and self._ctx_kv_w_kn_nz.shape == w_5l_kn_nz.shape:
             self._ctx_kv_w_kn_nz.copy_(w_5l_kn_nz)
         else:
@@ -278,7 +277,7 @@ class AscendK3DSparkModel(UpstreamK3DSparkModel):
         if context_states.numel() == 0:
             return
         cos, sin = get_cos_and_sin_mla(context_positions)
-        if not hasattr(self, "_ctx_kv_prolog_ready"):
+        if context_slot_mapping is not None and not hasattr(self, "_ctx_kv_prolog_ready"):
             self._prepare_context_kv_prolog()
 
         # Project all layers in one GEMM. Each layer retains its own normalization and scale.
@@ -292,25 +291,20 @@ class AscendK3DSparkModel(UpstreamK3DSparkModel):
             shared_slots: torch.Tensor | None = None
             if isinstance(context_slot_mapping, torch.Tensor):
                 shared_slots = context_slot_mapping
-            elif (
-                isinstance(context_slot_mapping, (list, tuple))
-                and len(context_slot_mapping) == num_layers
-                and context_slot_mapping[0] is not None
-                and all(
-                    s is not None
-                    and (
-                        s is context_slot_mapping[0]
-                        or (
-                            s.data_ptr() == context_slot_mapping[0].data_ptr()
-                            and s.shape == context_slot_mapping[0].shape
-                            and s.stride() == context_slot_mapping[0].stride()
-                            and s.dtype == context_slot_mapping[0].dtype
-                        )
+            elif isinstance(context_slot_mapping, (list, tuple)) and len(context_slot_mapping) == num_layers:
+                first = context_slot_mapping[0]
+                if first is not None and all(
+                    slots is first
+                    or (
+                        slots is not None
+                        and slots.data_ptr() == first.data_ptr()
+                        and slots.shape == first.shape
+                        and slots.stride() == first.stride()
+                        and slots.dtype == first.dtype
                     )
-                    for s in context_slot_mapping
-                )
-            ):
-                shared_slots = context_slot_mapping[0]
+                    for slots in context_slot_mapping[1:]
+                ):
+                    shared_slots = first
             if shared_slots is not None and shared_slots.dim() == 1 and shared_slots.numel() == context_states.shape[0]:
                 raw_caches = [layer.self_attn.kv_cache for layer in self.layers]
                 if all(
