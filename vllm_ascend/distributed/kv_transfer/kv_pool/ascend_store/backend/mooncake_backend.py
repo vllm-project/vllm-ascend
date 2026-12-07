@@ -421,7 +421,7 @@ class MooncakeBackend(Backend):
             raise NotImplementedError(f"MooncakeBackend does not support protocol {self.config.protocol!r}.")
         self.store: Any | None = None
         self.local_seg: str | None = None
-        self._configure_transfer_engine(extra_config, contribute_memory)
+        self._configure_transfer_engine(extra_config)
         self.device_id = torch.npu.current_device()
         self._lazy_init = lazy_init and self._use_fabric_mem
         self._contribute_memory = contribute_memory
@@ -433,7 +433,7 @@ class MooncakeBackend(Backend):
             self.store = self._setup_store()
             self._store_initialized = True
 
-    def _configure_transfer_engine(self, extra_config: dict[str, Any] | None, contribute_memory: bool) -> None:
+    def _configure_transfer_engine(self, extra_config: dict[str, Any] | None) -> None:
         _inject_store_qos(extra_config)
         _validate_store_qos()
         self._use_fabric_mem = os.getenv("ASCEND_ENABLE_USE_FABRIC_MEM", "0") == "1"

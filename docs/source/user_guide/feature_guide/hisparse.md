@@ -152,10 +152,8 @@ Use MemFabric Trans for the existing HiSparse allocations. If your Mooncake
 build supports GVA, leave `transports.memfabric.gva.enabled` unset or false.
 GVA publishes whole buffers allocated by its own context.
 
-In the TENT `policy` list, include an unconditional `memory` rule with
-`transports: ["memfabric"]`. Any earlier `memory` rules must also select
-only MemFabric. TENT uses the first matching rule, so file rules can
-appear anywhere and later rules may select other transports.
+Mooncake reads the TENT configuration and selects the transport. The example
+below routes both Host Source and Indexer transfers exclusively through MemFabric.
 
 ```bash
 export MC_USE_TENT=1 MF_STORE_PROTOCOL=device_rdma MC_STORE_MEMCPY=0

@@ -4,7 +4,6 @@
 import json
 import os
 import sys
-from pathlib import Path
 from unittest.mock import ANY, MagicMock, call
 
 import pytest
@@ -19,9 +18,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
 )
 
 PAGE = DEVICE_BUFFER_ALIGNMENT
-MEMORY_RULE = {"name": "default_memory", "segment_type": "memory", "transports": ["memfabric"]}
-CPU_RULE = {**MEMORY_RULE, "name": "cpu_memory", "local_memory": "cpu"}
-TCP_RULE = {"name": "tcp_memory", "segment_type": "memory", "transports": ["tcp"]}
 
 
 @pytest.fixture
@@ -30,27 +26,7 @@ def sdk(monkeypatch, tmp_path):
     config_path.write_text(
         json.dumps({"protocol": "ascend", "global_segment_size": 0, "master_server_address": "host:1"})
     )
-    tent = tmp_path / "tent.json"
-    tent.write_text(
-        json.dumps(
-            {
-                "transports": {"memfabric": {"enable": True}},
-                "policy": [MEMORY_RULE],
-            }
-        )
-    )
-    for name, value in {
-        "MOONCAKE_CONFIG_PATH": str(config_path),
-        "MC_TENT_CONF": str(tent),
-        "MC_USE_TENT": "1",
-        "MF_STORE_PROTOCOL": "device_urma",
-        "MC_STORE_MEMCPY": "0",
-    }.items():
-        monkeypatch.setenv(name, value)
-    monkeypatch.delenv("MC_FORCE_TCP", raising=False)
-    engine = sys.modules["mooncake.engine"]
-    monkeypatch.setattr(engine, "SUPPORT_TENT", True, raising=False)
-    monkeypatch.setattr(sys.modules["mooncake"], "engine", engine, raising=False)
+    monkeypatch.setenv("MOONCAKE_CONFIG_PATH", str(config_path))
     store = MagicMock()
     store.setup.return_value = store.register_buffer.return_value = store.unregister_buffer.return_value = 0
     store.close.return_value = 0
@@ -67,7 +43,8 @@ def buffers():
     ]
 
 
-def test_direct_transfer_and_release(sdk):
+def test_direct_transfer_and_release(sdk, monkeypatch):
+    monkeypatch.delenv("MC_TENT_CONF", raising=False)
     assert get_backend_class("mooncake_memfabric") is MooncakeMemFabricBackend
     backend = MooncakeMemFabricBackend(MagicMock())
     assert sdk.setup.call_args.kwargs["protocol"] == "ascend"
@@ -112,52 +89,6 @@ def test_partial_registration_releases_only_owned_ranges(sdk):
         backend.register_buffer(buffers())
     sdk.unregister_buffer.assert_called_once_with(PAGE)
     sdk.close.assert_called_once()
-
-
-def set_policy(rules):
-    path = Path(os.environ["MC_TENT_CONF"])
-    config = json.loads(path.read_text())
-    if rules is None:
-        del config["policy"]
-    else:
-        config["policy"] = rules
-    path.write_text(json.dumps(config))
-
-
-def test_transport_policy_allows_file_rules_and_respects_first_memory_match(sdk):
-    file_rule = {"name": "file_io", "segment_type": "file", "transports": ["io_uring"]}
-    set_policy([file_rule, CPU_RULE, MEMORY_RULE, TCP_RULE])
-    MooncakeMemFabricBackend(MagicMock())
-    sdk.setup.assert_called_once()
-
-
-@pytest.mark.parametrize(
-    "rules",
-    [
-        None,
-        [{**MEMORY_RULE, "transports": ["memfabric", "tcp"]}],
-        [{**TCP_RULE, "local_memory": "cpu"}, MEMORY_RULE],
-        [CPU_RULE],
-    ],
-    ids=["no-policy", "tcp-fallback", "earlier-cpu-tcp", "cpu-only"],
-)
-def test_transport_policy_rejects_incomplete_memory_routing_before_setup(sdk, rules):
-    set_policy(rules)
-    with pytest.raises(ValueError):
-        MooncakeMemFabricBackend(MagicMock())
-    sdk.setup.assert_not_called()
-
-
-@pytest.mark.parametrize(
-    "settings,message",
-    [({"enable": False}, "memfabric.enable=true"), ({"enable": True, "gva": {"enabled": True}}, "GVA")],
-)
-def test_external_buffers_require_memfabric_trans(sdk, monkeypatch, settings, message):
-    config = {"transports": {"memfabric": settings}, "policy": [MEMORY_RULE]}
-    monkeypatch.setenv("MC_TENT_CONF", json.dumps(config))
-    with pytest.raises(ValueError, match=message):
-        MooncakeMemFabricBackend(MagicMock())
-    sdk.setup.assert_not_called()
 
 
 def test_transfers_require_a_registered_range(sdk):

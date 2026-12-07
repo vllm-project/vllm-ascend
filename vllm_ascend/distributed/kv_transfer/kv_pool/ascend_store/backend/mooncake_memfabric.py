@@ -2,10 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """Whole-block transfers from registered HiSparse tensors through a Store-owned TENT engine."""
 
-import json
 import os
 from bisect import bisect_right
-from pathlib import Path
 from typing import Any
 
 from vllm.logger import logger
@@ -19,44 +17,11 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
 )
 
 
-def _validate_trans_config() -> None:
-    from mooncake import engine
-
-    if os.getenv("MC_USE_TENT") != "1" or not getattr(engine, "SUPPORT_TENT", False):
-        raise ValueError("MemFabric requires a TENT build and MC_USE_TENT=1")
-    protocol = os.getenv("MF_STORE_PROTOCOL") or os.getenv("MF_PROTOCOL")
-    if protocol not in {"device_rdma", "device_urma"} or "MC_FORCE_TCP" in os.environ:
-        raise ValueError("Select device_rdma or device_urma for the Store and unset MC_FORCE_TCP")
-    source = os.getenv("MC_TENT_CONF")
-    if not source:
-        raise ValueError("Set MC_TENT_CONF to a MemFabric Trans configuration")
-    config = json.loads(source if source.lstrip().startswith("{") else Path(source).read_text(encoding="utf-8"))
-    transports = config.get("transports", {})
-    fabric = transports.get("memfabric", {})
-    if fabric.get("enable") is not True:
-        raise ValueError("Set transports.memfabric.enable=true in MC_TENT_CONF")
-    if fabric.get("gva", {}).get("enabled", False):
-        raise ValueError("Set transports.memfabric.gva.enabled=false. GVA only registers its own allocations.")
-    if config.get("use_legacy_transport_selection") or transports.get("force_tcp") or transports.get("force_fabric"):
-        raise ValueError("TENT transport overrides conflict with MemFabric selection")
-    # TENT uses the first matching rule. An unconditional memory rule covers both DDR and HBM.
-    policies = config.get("policy")
-    if isinstance(policies, list):
-        for rule in policies:
-            if not isinstance(rule, dict) or rule.get("segment_type") != "memory":
-                continue
-            if rule.get("transports") != ["memfabric"]:
-                break
-            if rule.keys() <= {"name", "segment_type", "transports"}:
-                return
-    raise ValueError("Select only memfabric in the catch-all memory rule and all earlier memory rules")
-
-
 class MooncakeMemFabricBackend(MooncakeBackend):
     direct_registration_alignment = DEVICE_BUFFER_ALIGNMENT
     layerwise_data_plane = None
 
-    def _configure_transfer_engine(self, extra_config: dict[str, Any] | None, contribute_memory: bool) -> None:
+    def _configure_transfer_engine(self, extra_config: dict[str, Any] | None) -> None:
         # Store setup sets the engine role that selects MF_STORE_PROTOCOL.
         self._use_store_independent_te = True
         self._use_fabric_mem = False
@@ -64,8 +29,6 @@ class MooncakeMemFabricBackend(MooncakeBackend):
         self._starts: list[int] = []
         if self.config.enable_ssd_offload or self.config.enable_ssd_prefetch:
             raise ValueError("MemFabric whole-block transfers require a memory-only Store")
-        if contribute_memory:
-            _validate_trans_config()
 
     def register_buffer(self, buffers: list[BufferDescriptor]) -> None:
         if self.store is None or self._buffers:
