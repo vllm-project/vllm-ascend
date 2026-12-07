@@ -70,6 +70,7 @@ def state(monkeypatch):
         q_proj=SimpleNamespace(_chunk_size=0),
         o_proj=Mock(custom_op=None),
         enable_sparse_sfa_c8=True,
+        enable_sparse_sfa_fp4=False,
         enable_sparse_sfa_turboquant=False,
         c8_cache_dtype=torch.int8,
         has_indexer=True,

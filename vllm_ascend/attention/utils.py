@@ -140,11 +140,14 @@ def supports_strided_mla_cache(
         or getattr(kv_cache_spec, "indexes_kv_by_block_stride", False)
         or getattr(attn_module, "indexes_kv_by_block_stride", False)
         or getattr(kv_cache_spec, "cache_sparse_sfa_c8", False)
+        or getattr(kv_cache_spec, "cache_sparse_sfa_fp4", False)
         or not use_component_major_mla_pd_layout(vllm_config)
         or getattr(attn_module, "indexer", None) is not None
     ):
         return False
     impl = getattr(attn_module, "impl", None)
+    if getattr(impl, "enable_sparse_sfa_fp4", False):
+        return False
     if getattr(impl, "use_pcp", False) or getattr(impl, "is_pcp_decode_sharded", False):
         return False
     if getattr(impl, "use_dcp", False):

@@ -108,7 +108,12 @@ def verify_and_update_config(cls, vllm_config) -> None:
             attn_token_page_size = 2 * attn_head_size * attn_num_kv_heads * get_dtype_size(kv_cache_dtype)
 
         sfa_c8_packed = model_config.use_mla and _using_sparse_sfa_c8(vllm_config, model_config)
-        if sfa_c8_packed:
+        sfa_fp4_packed = model_config.use_mla and cache_config.cache_dtype == "fp4"
+        if sfa_fp4_packed:
+            from vllm_ascend.quantization.methods.kv_cache.sfa_fp4 import fp4_sfa_packed_head_dim
+
+            attn_token_page_size = fp4_sfa_packed_head_dim(kv_lora_rank, qk_rope_head_dim)
+        elif sfa_c8_packed:
             # A C8-packed SFA page holds one token in kv_lora_rank int8 bytes
             # plus fp32 scale metadata, roughly half the bf16 page. Size the
             # shared mamba page from the packed page, otherwise it stays at
@@ -127,16 +132,16 @@ def verify_and_update_config(cls, vllm_config) -> None:
         min_block_size = cdiv(mamba_raw_page_size, attn_token_page_size)
         requested_block_size = cache_config.block_size or kernel_block_size
         attn_block_size = alignment_tokens * cdiv(max(requested_block_size, min_block_size), alignment_tokens)
-        if sfa_c8_packed:
-            # The packed C8 page must cover the mamba state page, otherwise
+        if sfa_c8_packed or sfa_fp4_packed:
+            # The packed SFA page must cover the mamba state page, otherwise
             # the page-strided KV view gains a per-block hole and the CANN
             # operator's AutoContiguous copies the whole KV pool once per
             # layer per decode step. The covering size is what the alignment
             # formula derives from min_block_size alone (544 -> 640 for
             # GLM-5.3-Flash); cap larger requests at it, since they only
             # coarsen scheduling granularity without adding coverage.
-            c8_block_size = alignment_tokens * cdiv(min_block_size, alignment_tokens)
-            attn_block_size = min(attn_block_size, c8_block_size)
+            packed_block_size = alignment_tokens * cdiv(min_block_size, alignment_tokens)
+            attn_block_size = min(attn_block_size, packed_block_size)
         if cache_config.block_size != attn_block_size:
             cache_config.block_size = attn_block_size
             logger.info(

@@ -564,6 +564,26 @@
 # ========#
 # Entries are listed in alphabetical order by file name.
 #
+# ** 1. File: worker/patch_decode_bench_connector.py**
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `vllm.distributed.kv_transfer.kv_connector.v1.decode_bench_connector.DecodeBenchConnectorWorker._fill_tensor`
+#    Why:
+#       Upstream fills non-floating-point packed KV caches (e.g. `torch.uint8`
+#       FP4 KV caches) via `view.fill_(0)`, which falls back to `AI_CPU`
+#       (`aclnnInplaceFillScalar_FillAiCpu_Fill`, ~50 ms per 1.65 GiB layer on
+#       Ascend 950DT) when hybrid models re-fill attention groups per request.
+#    How:
+#       Route packed `uint8` caches through `view.zero_()`, which executes
+#       on `AI_VECTOR_CORE` (~0.57 ms per layer, ~89x faster), while keeping the
+#       upstream warning. Other dtypes use the original fill method.
+#    Related PR (if no, explain why):
+#       No upstream PR yet; Ascend-specific CANN `uint8` `fill_(0)` AI_CPU
+#       fallback.
+#    Future Plan:
+#       Remove this patch once upstream `DecodeBenchConnectorWorker._fill_tensor`
+#       uses `view.zero_()` for packed `uint8` caches or CANN implements an
+#       AI_VECTOR_CORE kernel for `uint8` scalar fill.
+#
 # ** 2. File: worker/patch_deepseek_v2.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.model_executor.models.deepseek_v2.DeepseekV2MLAAttention.__init__`

@@ -555,6 +555,13 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         assert destination.metadata_future is not None
         remote = destination.metadata_future.result()
         pp = remote.metadata_by_pp_rank[params["consumer_rank"][0]]
+        local_identity = self.transfer_metadata.fp4_cache_identities.get(layer_name)
+        remote_identity = pp.fp4_cache_identities.get(layer_name)
+        if local_identity != remote_identity:
+            raise ValueError(
+                f"Mooncake FP4 cache identity mismatch for layer {layer_name!r}: "
+                f"local {local_identity}, consumer {remote_identity}"
+            )
         local_index = self._layer_indices[layer_name]
         remote_index = pp.layer_names.index(layer_name)
         spec = self.kv_cache_specs[self.layer_name_to_spec_index[layer_name]]

@@ -156,6 +156,9 @@ constexpr uint32_t PRE_LOAD_NUM = 2;
 constexpr uint32_t MLA_NOPE_HEAD_DIM = 512;
 constexpr uint32_t MLA_ROPE_HEAD_DIM = 64;
 constexpr uint32_t MLA_QUANT_SCALE_BYTES = 4 * sizeof(float);
+constexpr uint32_t MLA_FP4_TILE_SIZE = 16;
+constexpr uint32_t MLA_FP4_NOPE_BYTES = MLA_NOPE_HEAD_DIM / 2 + MLA_NOPE_HEAD_DIM / MLA_FP4_TILE_SIZE;
+constexpr int32_t MLA_FP4_QUANT_MODE = 3;
 constexpr uint32_t BLOCK_TABLE_ELEM_BYTE = 4;
 constexpr int32_t SPARSE_MODE_BAND = 4;
 
@@ -168,8 +171,8 @@ static const std::string ATTEN_OUT_NAME = "attention_out";
 
 const std::map<std::string, std::vector<ge::DataType>> DTYPE_SUPPORT_MAP = {
     {QUERY_NAME,                  {ge::DT_FLOAT16, ge::DT_BF16}},
-    {KEY_NAME,                    {ge::DT_INT8, ge::DT_FLOAT8_E4M3FN, ge::DT_HIFLOAT8}},
-    {VALUE_NAME,                  {ge::DT_INT8, ge::DT_FLOAT8_E4M3FN, ge::DT_HIFLOAT8}},
+    {KEY_NAME,                    {ge::DT_INT8, ge::DT_FLOAT8_E4M3FN, ge::DT_HIFLOAT8, ge::DT_UINT8}},
+    {VALUE_NAME,                  {ge::DT_INT8, ge::DT_FLOAT8_E4M3FN, ge::DT_HIFLOAT8, ge::DT_UINT8}},
     {ATTEN_OUT_NAME,              {ge::DT_FLOAT16, ge::DT_BF16}},
     {SPARSE_INDICES_NAME,         {ge::DT_INT32}}
 };
@@ -562,10 +565,12 @@ void QSFAMlaTiling::GetWorkspaceSize()
             workspaceSize_ += (S2_BASE_SIZE * dSize * GetTypeSize(qsfaInfo_->inputQType) \
                 * TRIPLE_BUFFER_NUM * (aicNum >> 1));
         }
-        const bool noRope = qsfaInfo_->dSizeVInput == qsfa_a5::kNoRopePackedBytes;
+        const bool isFp4 = qsfaInfo_->inputKvType == ge::DT_UINT8;
+        const bool noRope =
+            qsfaInfo_->dSizeVInput == (isFp4 ? qsfa_a5::kFp4NoRopePackedBytes : qsfa_a5::kNoRopePackedBytes);
         if (qsfaInfo_->kvLayout == QSFALayout::PA_BSND &&
             qsfa_a5::SupportsAddressPrecomputeKv(qsfaInfo_->inputKvType == ge::DT_INT8,
-                qsfaInfo_->inputKvType == ge::DT_FLOAT8_E4M3FN, noRope) &&
+                qsfaInfo_->inputKvType == ge::DT_FLOAT8_E4M3FN, noRope, isFp4) &&
             qsfa_a5::CanPrecomputeAddresses(qsfaInfo_->blockSize, qsfaInfo_->maxBlockNumPerBatch,
                 qsfaInfo_->sparseBlockCount, qsfaInfo_->sparseMode,
                 qsfaInfo_->gSize > 64, noRope)) {
@@ -909,7 +914,7 @@ ge::graphStatus QSFATilingCheck::CheckSinglePara() const
 
 ge::graphStatus QSFATilingCheck::CheckDequantScaleNotExistence()
 {
-    if (quantScaleRepoMode_ == 1) {
+    if (quantScaleRepoMode_ == 1 && inputKvType_ != ge::DT_UINT8) {
         OP_CHECK_IF((opParamInfo_.keyDequantScale.tensor == nullptr ||
                      opParamInfo_.valueDequantScale.tensor == nullptr),
             OP_LOGE_WITH_INVALID_INPUT(opName_, "key_dequant_scale and value_dequant_scale"),
@@ -1312,8 +1317,9 @@ ge::graphStatus QSFATilingCheck::CheckFeatureMlaAntiquantShapeSparseAndHeadDim()
     }
 
     const uint32_t expectedQHeadDim = MLA_NOPE_HEAD_DIM + ropeHeadDim_;
-    // Packed KV stores INT8/FP8 NoPE, optional FP16/BF16 RoPE, then four FP32 scales.
-    const uint32_t expectedKHeadDim = MLA_NOPE_HEAD_DIM + ropeHeadDim_ * sizeof(uint16_t) + MLA_QUANT_SCALE_BYTES;
+    const bool fp4 = inputKvType_ == ge::DT_UINT8;
+    const uint32_t expectedKHeadDim = fp4 ? MLA_FP4_NOPE_BYTES + ropeHeadDim_ :
+        MLA_NOPE_HEAD_DIM + ropeHeadDim_ * sizeof(uint16_t) + MLA_QUANT_SCALE_BYTES;
     OP_CHECK_IF(qHeadDim_ != expectedQHeadDim,
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(opName_, "qHeadDim_",
             std::to_string(qHeadDim_).c_str(),
@@ -1326,6 +1332,10 @@ ge::graphStatus QSFATilingCheck::CheckFeatureMlaAntiquantShapeSparseAndHeadDim()
             std::to_string(kHeadDim_).c_str(),
             "packed k_head_dim should be " + std::to_string(expectedKHeadDim) +
                 " for rope_head_dim=" + std::to_string(ropeHeadDim_)),
+        return ge::GRAPH_FAILED);
+    OP_CHECK_IF(fp4 && vHeadDim_ != expectedKHeadDim,
+        OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(opName_, "vHeadDim_",
+            std::to_string(vHeadDim_).c_str(), "packed value must have the same row width as key."),
         return ge::GRAPH_FAILED);
 
     return ge::GRAPH_SUCCESS;
@@ -1357,13 +1367,18 @@ ge::graphStatus QSFATilingCheck::CheckFeatureMlaAntiquantDtype() const
     if (isA5_) {
         OP_CHECK_IF(inputKvType_ != ge::DT_FLOAT8_E4M3FN &&
                     inputKvType_ != ge::DT_HIFLOAT8 &&
-                    inputKvType_ != ge::DT_INT8,
+                    inputKvType_ != ge::DT_INT8 && inputKvType_ != ge::DT_UINT8,
             OP_LOGE_FOR_INVALID_DTYPES_WITH_REASON(opName_, "key and value",
                 QSFADataTypeToSerialString(inputKvType_).c_str(),
                 "The dtype of key and value must be " +
                 QSFADataTypeToSerialString(ge::DT_FLOAT8_E4M3FN) + ", " +
                 QSFADataTypeToSerialString(ge::DT_HIFLOAT8) + ", " +
-                QSFADataTypeToSerialString(ge::DT_INT8)),
+                QSFADataTypeToSerialString(ge::DT_INT8) + ", " +
+                QSFADataTypeToSerialString(ge::DT_UINT8)),
+            return ge::GRAPH_FAILED);
+        OP_CHECK_IF(inputKvType_ == ge::DT_UINT8 && inputQType_ != ge::DT_BF16,
+            OP_LOGE_FOR_INVALID_DTYPE_WITH_REASON(opName_, "query",
+                QSFADataTypeToSerialString(inputQType_).c_str(), "FP4 KV requires BF16 query."),
             return ge::GRAPH_FAILED);
     } else {
         OP_CHECK_IF(inputKvType_ != ge::DT_INT8,
@@ -1383,14 +1398,17 @@ ge::graphStatus QSFATilingCheck::CheckFeatureMlaAntiquantAttr() const
             std::to_string(attentionMode_).c_str(), "attention_mode should be 2(MLA-absorb)."),
         return ge::GRAPH_FAILED);
 
-    OP_CHECK_IF(keyQuantMode_ != 2, // 2:per-tile
+    const bool fp4 = inputKvType_ == ge::DT_UINT8;
+    const int32_t expectedQuantMode = fp4 ? MLA_FP4_QUANT_MODE : 2;
+    const uint32_t expectedTileSize = fp4 ? MLA_FP4_TILE_SIZE : 128;
+    OP_CHECK_IF(keyQuantMode_ != expectedQuantMode,
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(opName_, "key_quant_mode",
-            std::to_string(keyQuantMode_).c_str(), "key_quant_mode should be 2(per-tile)."),
+            std::to_string(keyQuantMode_).c_str(), "key_quant_mode should be " + std::to_string(expectedQuantMode)),
         return ge::GRAPH_FAILED);
 
-    OP_CHECK_IF(valueQuantMode_ != 2, // 2:per-tile
+    OP_CHECK_IF(valueQuantMode_ != expectedQuantMode,
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(opName_, "value_quant_mode",
-            std::to_string(valueQuantMode_).c_str(), "value_quant_mode should be 2(per-tile)."),
+            std::to_string(valueQuantMode_).c_str(), "value_quant_mode should be " + std::to_string(expectedQuantMode)),
         return ge::GRAPH_FAILED);
 
     OP_CHECK_IF(quantScaleRepoMode_ != 1, // 1:combine
@@ -1408,9 +1426,9 @@ ge::graphStatus QSFATilingCheck::CheckFeatureMlaAntiquantAttr() const
             std::to_string(nextTokens_).c_str(), "nextTokens_ should be INT64_MAX."),
         return ge::GRAPH_FAILED);
 
-    OP_CHECK_IF(tileSize_ != 128, // 128:当前不泛化
+    OP_CHECK_IF(tileSize_ != expectedTileSize,
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(opName_, "tile_size",
-            std::to_string(tileSize_).c_str(), "tile_size should be 128."),
+            std::to_string(tileSize_).c_str(), "tile_size should be " + std::to_string(expectedTileSize)),
         return ge::GRAPH_FAILED);
 
     OP_CHECK_IF(ropeHeadDim_ != static_cast<int32_t>(MLA_ROPE_HEAD_DIM) && ropeHeadDim_ != 0,
@@ -1419,10 +1437,9 @@ ge::graphStatus QSFATilingCheck::CheckFeatureMlaAntiquantAttr() const
             "rope_head_dim should be 0 or 64."),
         return ge::GRAPH_FAILED);
 
-    OP_CHECK_IF(isA5_ && ropeHeadDim_ == 0 &&
-                    inputKvType_ != ge::DT_INT8 && inputKvType_ != ge::DT_FLOAT8_E4M3FN,
+    OP_CHECK_IF(isA5_ && ropeHeadDim_ == 0 && inputKvType_ == ge::DT_HIFLOAT8,
         OP_LOGE_FOR_INVALID_VALUE_WITH_REASON(opName_, "rope_head_dim", "0",
-            "A5 rope_head_dim=0 supports INT8 or FLOAT8_E4M3FN key and value."),
+            "A5 rope_head_dim=0 supports INT8, FLOAT8_E4M3FN, or packed FP4 key and value."),
         return ge::GRAPH_FAILED);
 
     return ge::GRAPH_SUCCESS;
