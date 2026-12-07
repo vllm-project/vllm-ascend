@@ -451,7 +451,16 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
             kv_c, k_pe = kv.split((self.latent_dim, self.rope_dim), -1)
             q_nope, q_pe = q.split((self.nope_dim, self.rope_dim), dim=-1)
         kv_c = self.kv_a_layernorm(kv_c)
-        q_pe, k_pe = self._rotate_qk(positions, q_pe.reshape(q.shape[0], -1).contiguous(), k_pe.contiguous())
+        from .rope import pack_decode_rotary_inputs
+
+        rotary_inputs = (
+            pack_decode_rotary_inputs(q_pe, k_pe)
+            if getattr(self, "decode_data_fusions", False) and graph_decode and torch.npu.is_current_stream_capturing()
+            else None
+        )
+        if rotary_inputs is None:
+            rotary_inputs = q_pe.reshape(q.shape[0], -1).contiguous(), k_pe.contiguous()
+        q_pe, k_pe = self._rotate_qk(positions, *rotary_inputs)
         q_pe = q_pe.reshape(-1, self.local_heads, self.rope_dim)
         out_shape = (q.shape[0], self.local_heads * self.v_dim)
         out = hidden_states.new_empty(out_shape) if full_prefill else hidden_states.new_zeros(out_shape)

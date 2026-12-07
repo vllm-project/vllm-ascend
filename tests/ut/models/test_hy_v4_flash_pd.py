@@ -111,6 +111,7 @@ def test_nonfirst_stage_uses_global_engram_index_and_its_own_layers(monkeypatch)
             return hidden * 2, None
 
     stage = SimpleNamespace(
+        pipeline_parallel=True,
         start_layer=1,
         end_layer=2,
         layers=[None, StageLayer(), None],

@@ -67,12 +67,18 @@ def _read_c8_rows(
     ROPE: tl.constexpr,
     SCALE_TILE: tl.constexpr,
     ROWS: tl.constexpr,
+    TABLE_ROW_STRIDE: tl.constexpr = 0,
+    TABLE_COLUMN_STRIDE: tl.constexpr = 1,
+    POSITIONS_PER_REQUEST: tl.constexpr = 1,
 ):
     i = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
     in_bounds = i < count
     position = tl.load(positions + i, in_bounds, -1)
     live = in_bounds & (position >= 0)
-    page = tl.load(block_table + position // PAGE_SIZE, live, 0).to(tl.int64)
+    table_offset = (position // PAGE_SIZE) * TABLE_COLUMN_STRIDE
+    if TABLE_ROW_STRIDE:
+        table_offset += (i // POSITIONS_PER_REQUEST) * TABLE_ROW_STRIDE
+    page = tl.load(block_table + table_offset, live, 0).to(tl.int64)
     slot = page * PAGE_SIZE + position % PAGE_SIZE
     lane = tl.arange(0, LATENT)
     bits = tl.load(cache + slot[:, None] * ROW_BYTES + lane[None, :], live[:, None], 0)
@@ -1004,3 +1010,163 @@ def read_index_history(cache, table, block_size, first_token, count, key_offset,
         64,
     )
     return keys, positions[:, 0] if position_ndim == 1 else positions.T
+
+
+@triton.jit
+def _gather_packed_c8_rows(
+    cache,
+    table,
+    positions,
+    output,
+    ROWS: tl.constexpr,
+    ROWS_PER_REQUEST: tl.constexpr,
+    CACHE_ROW_STRIDE: tl.constexpr,
+    CACHE_COLUMN_STRIDE: tl.constexpr,
+    TABLE_ROW_STRIDE: tl.constexpr,
+    TABLE_COLUMN_STRIDE: tl.constexpr,
+    POSITION_ROW_STRIDE: tl.constexpr,
+    POSITION_COLUMN_STRIDE: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    FIELD_BYTES: tl.constexpr,
+    ROW_TILE: tl.constexpr,
+    COLUMN_TILE: tl.constexpr,
+):
+    row = tl.program_id(0) * ROW_TILE + tl.arange(0, ROW_TILE)
+    column = tl.arange(0, COLUMN_TILE)
+    request = row // ROWS_PER_REQUEST
+    offset = row % ROWS_PER_REQUEST
+    position = tl.load(
+        positions + request * POSITION_ROW_STRIDE + offset * POSITION_COLUMN_STRIDE,
+        row < ROWS,
+        other=0,
+    )
+    # Match the caller's clamp before page lookup, including padded candidates.
+    position = tl.maximum(position, 0).to(tl.int64)
+    page = position // BLOCK_SIZE
+    block = tl.load(
+        table + request * TABLE_ROW_STRIDE + page * TABLE_COLUMN_STRIDE,
+        row < ROWS,
+        other=0,
+    ).to(tl.int64)
+    slot = block * BLOCK_SIZE + position % BLOCK_SIZE
+    live = (row[:, None] < ROWS) & (column[None, :] < FIELD_BYTES)
+    value = tl.load(
+        cache + slot[:, None] * CACHE_ROW_STRIDE + column[None, :] * CACHE_COLUMN_STRIDE,
+        live,
+        other=0,
+    )
+    tl.store(output + row[:, None] * FIELD_BYTES + column[None, :], value, live)
+
+
+def gather_packed_c8_rows(cache, table, block_size, positions):
+    """Copy CANN's raw C8 field directly from paged rows into its final layout."""
+    batch = 1 if table.ndim == 1 else positions.shape[0]
+    selected = positions.reshape(batch, -1)
+    output = torch.empty((*positions.shape, C8_ROW_BYTES), device=cache.device, dtype=cache.dtype)
+    row_tile = 64
+    _gather_packed_c8_rows[(triton.cdiv(selected.numel(), row_tile),)](
+        cache,
+        table,
+        selected,
+        output,
+        selected.numel(),
+        selected.shape[1],
+        *cache.stride(),
+        0 if table.ndim == 1 else table.stride(0),
+        table.stride(-1),
+        *selected.stride(),
+        block_size,
+        C8_ROW_BYTES,
+        row_tile,
+        triton.next_power_of_2(C8_ROW_BYTES),
+        num_warps=4,
+    )
+    return output
+
+
+def gather_compact_c8_batch(cache, block_table, block_size, positions, queries_per_request, *, output):
+    """Stable-compact each query and read request-specific paged BF16 KV in two launches.
+
+    Retain the single-request reader for unsupported layouts or oversized rows.
+    Existing FP32 dequantization and the final BF16 store stay unchanged.
+    """
+    from .fia_lengths import PackedC8KV
+
+    queries, candidates = positions.shape
+    values, mask = output
+    if queries_per_request <= 0 or queries % queries_per_request or block_table.ndim != 2:
+        raise ValueError("Batched C8 rows require equal query counts and a rank-wide page table")
+    batch = queries // queries_per_request
+    if block_table.shape[0] != batch:
+        raise ValueError("Batched C8 page table does not match the query batch")
+    if (
+        values.shape != (queries, candidates, _LATENT + _ROPE)
+        or mask.shape != (queries, 1, 1, candidates)
+        or values.dtype != torch.bfloat16
+        or mask.dtype != torch.bool
+        or values.device != cache.device
+        or mask.device != cache.device
+        or not values.is_contiguous()
+        or not mask.is_contiguous()
+    ):
+        raise ValueError("Batched C8 output must be contiguous BF16 KV and a matching boolean mask")
+    direct = (
+        cache.device.type == "npu"
+        and cache.ndim == 2
+        and cache.dtype == torch.uint8
+        and cache.is_contiguous()
+        and cache.storage_offset() % 4 == 0
+        and cache.shape[-1] >= _LATENT + 2 * _ROPE + 4 * (_LATENT // SFA_QSFA_TILE_SIZE)
+        and cache.shape[-1] % 4 == 0
+        and block_size > 0
+        and block_table.dtype in (torch.int32, torch.int64)
+        and block_table.device == cache.device
+        and positions.device == cache.device
+        and positions.dtype in (torch.int32, torch.int64)
+        and candidates <= _MAX_COMPACT_CANDIDATES
+    )
+    if not direct:
+        for request in range(batch):
+            slots = slice(request * queries_per_request, (request + 1) * queries_per_request)
+            gather_compact_c8_packed_rows(
+                cache,
+                block_table[request],
+                block_size,
+                positions[slots],
+                output=PackedC8KV(values[slots], mask[slots]),
+            )
+        return PackedC8KV(values, mask)
+    contiguous = positions.contiguous()
+    packed = torch.empty_like(contiguous)
+    if queries and candidates:
+        _compact_c8_positions_and_mask[(queries,)](
+            contiguous,
+            packed,
+            mask,
+            candidates,
+            contiguous.stride(0),
+            triton.next_power_of_2(candidates),
+            num_warps=1,
+        )
+        _read_c8_rows[(triton.cdiv(packed.numel(), _ROWS_PER_PROGRAM),)](
+            cache,
+            cache.view(torch.bfloat16),
+            cache.view(torch.float32),
+            block_table,
+            packed,
+            values,
+            packed.numel(),
+            cache.shape[-1],
+            block_size,
+            _LATENT,
+            _ROPE,
+            SFA_QSFA_TILE_SIZE,
+            _ROWS_PER_PROGRAM,
+            block_table.stride(0),
+            block_table.stride(1),
+            queries_per_request * candidates,
+            num_warps=1,
+            enable_fp_fusion=False,
+            enable_graph_optimize=False,
+        )
+    return PackedC8KV(values, mask)

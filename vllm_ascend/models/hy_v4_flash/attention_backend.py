@@ -733,7 +733,7 @@ def _attend_eager(layer, meta, cache, block_size, hidden, q_c, positions, query,
     return out
 
 
-def _compact_c8_context(layer, query, cache, table, block_size, selected):
+def _compact_c8_context(layer, query, cache, table, block_size, selected, prepared_metadata=None):
     from .attention_ops import attend_compact_c8
 
     batch, queries, width = selected.shape
@@ -742,7 +742,13 @@ def _compact_c8_context(layer, query, cache, table, block_size, selected):
         size = requests.stop - requests.start
         slots = slice(requests.start * queries, requests.stop * queries)
         ids = selected[requests].reshape(size, queries * width)
-        packed = layer._gather(cache, table[requests], block_size, ids.clamp_min(0), slice(C8_ROW_BYTES))
+        if getattr(layer, "decode_data_fusions", False):
+            from .cache import gather_packed_c8_rows
+
+            packed = gather_packed_c8_rows(cache, table[requests], block_size, ids)
+        else:
+            packed = layer._gather(cache, table[requests], block_size, ids.clamp_min(0), slice(C8_ROW_BYTES))
+        metadata = None if prepared_metadata is None else tuple(value[slots] for value in prepared_metadata)
         contexts.append(
             attend_compact_c8(
                 query[slots],
@@ -750,6 +756,8 @@ def _compact_c8_context(layer, query, cache, table, block_size, selected):
                 ids.view(-1, width),
                 layer.learnable_sink_param,
                 layer.scale,
+                fuse_metadata=getattr(layer, "decode_data_fusions", False),
+                prepared_metadata=metadata,
             )
         )
     return contexts[0] if len(contexts) == 1 else torch.cat(contexts, dim=0)
@@ -779,7 +787,7 @@ def _attend_decode_request(
         groups = seq_len // ratio
         pool = torch.empty(
             (groups, INDEX_DIM),
-            dtype=torch.bfloat16 if layer.decode_data_fusions else torch.float32,
+            dtype=torch.bfloat16 if getattr(layer, "decode_data_fusions", False) else torch.float32,
             device=query.device,
         )
         layer.ops.copy_pool_keys(cache, table, pool, 0, block_size, ratio, write=False)
@@ -788,7 +796,7 @@ def _attend_decode_request(
             index_weight[start:stop],
             pool,
             visible,
-            fuse_postprocess=layer.decode_data_fusions,
+            fuse_postprocess=getattr(layer, "decode_data_fusions", False),
         )
         dense = _dense_decode_candidates(visible, selected.shape[-1])
         selected = torch.where((visible // ratio > layer.indexer.budget)[:, None], selected, dense)
@@ -866,11 +874,19 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
         and query.dtype == torch.bfloat16
         and query.device.type == "npu"
     ):
-        lane = torch.arange(window, device=query.device)
-        lengths = (logical + 1).clamp(0, window)
-        selected = (logical + 1 - window).clamp_min(0)[..., None] + lane
-        selected.masked_fill_(lane >= lengths[..., None], -1)
-        context = _compact_c8_context(layer, query, cache, meta.block_table[:batch_size], block_size, selected)
+        if getattr(layer, "decode_data_fusions", False):
+            from .attention_ops import window_c8_selection
+
+            selected, metadata = window_c8_selection(logical, window)
+        else:
+            lane = torch.arange(window, device=query.device)
+            lengths = (logical + 1).clamp(0, window)
+            selected = (logical + 1 - window).clamp_min(0)[..., None] + lane
+            selected.masked_fill_(lane >= lengths[..., None], -1)
+            metadata = None
+        context = _compact_c8_context(
+            layer, query, cache, meta.block_table[:batch_size], block_size, selected, metadata
+        )
         selected = selected.flatten(0, 1)
         value = _head_bmm(context, wv)
         out[:num_tokens].copy_(value.reshape_as(out[:num_tokens]))
@@ -902,16 +918,11 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
         direct_rows = _can_gather_decode_rows(layer, cache, query.dtype)
         if direct_rows:
             rows = empty_packed_c8_rows(num_tokens, window, query.device)
-            for request in range(batch_size):
-                start = request * num_queries
-                stop = start + num_queries
-                gather_compact_c8_packed_rows(
-                    cache,
-                    meta.block_table[request],
-                    block_size,
-                    selected[start:stop],
-                    output=tuple(tensor[start:stop] for tensor in rows),
-                )
+            from .cache import gather_compact_c8_batch
+
+            rows = gather_compact_c8_batch(
+                cache, meta.block_table[:batch_size], block_size, selected, num_queries, output=rows
+            )
         else:
             rows = torch.empty(
                 (num_tokens, window, query.shape[-1]),
@@ -1019,6 +1030,7 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
                         meta.block_table[requests],
                         logical[requests],
                         max_groups,
+                        fuse_postprocess=getattr(layer, "decode_data_fusions", False),
                     )
                 )
             batched_selected = parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
@@ -1081,7 +1093,7 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
                     pool,
                     visible,
                     selection_state,
-                    fuse_postprocess=layer.decode_data_fusions,
+                    fuse_postprocess=getattr(layer, "decode_data_fusions", False),
                 )
                 candidate_key = ("dense_candidates", selected.shape[-1])
                 dense = geometry.get(candidate_key)
@@ -1122,8 +1134,20 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
         ):
             from .attention_ops import attend_compact_c8
 
-            packed = layer._gather(cache, table, block_size, selected.clamp_min(0), slice(C8_ROW_BYTES))
-            context = attend_compact_c8(query[start:stop], packed, selected, layer.learnable_sink_param, layer.scale)
+            if getattr(layer, "decode_data_fusions", False):
+                from .cache import gather_packed_c8_rows
+
+                packed = gather_packed_c8_rows(cache, table, block_size, selected)
+            else:
+                packed = layer._gather(cache, table, block_size, selected.clamp_min(0), slice(C8_ROW_BYTES))
+            context = attend_compact_c8(
+                query[start:stop],
+                packed,
+                selected,
+                layer.learnable_sink_param,
+                layer.scale,
+                fuse_metadata=getattr(layer, "decode_data_fusions", False),
+            )
             value = _head_bmm(context, wv)
             out[start:stop].copy_(value.reshape_as(out[start:stop]))
             logger.info_once("HYV4 Flash uses compact CANN C8 attention for sparse Decode verification.")
@@ -1185,7 +1209,7 @@ def _read_decode_pool(layer, cache, table, block_size, seq_len, position_ndim):
     if layer.incremental_index_pool:
         keys = torch.empty(
             (groups, INDEX_DIM),
-            dtype=torch.bfloat16 if layer.decode_data_fusions else torch.float32,
+            dtype=torch.bfloat16 if getattr(layer, "decode_data_fusions", False) else torch.float32,
             device=cache.device,
         )
         layer.ops.copy_pool_keys(cache, table, keys, 0, block_size, ratio, write=False, end_group=end)

@@ -184,9 +184,12 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         text_config = getattr(model_config, "hf_text_config", None)
         self.fused_clamped_silu = False
         if self.group_size == 32 and getattr(text_config, "model_type", None) == "hy_v4_flash":
-            from vllm_ascend.models.hy_v4_flash.config import uses_prefill_ops
+            from vllm_ascend.models.hy_v4_flash.config import (
+                uses_decode_fusions,
+                uses_prefill_ops,
+            )
 
-            self.fused_clamped_silu = uses_prefill_ops(vllm_config)
+            self.fused_clamped_silu = uses_prefill_ops(vllm_config) or uses_decode_fusions(vllm_config)
         self.use_expert_weight_list = vllm_config.parallel_config.enable_eplb is True
         text = getattr(getattr(vllm_config, "model_config", None), "hf_text_config", None)
         # This adapter owns the checkpoint layout used by V4.1 target and DSpark.
