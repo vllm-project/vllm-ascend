@@ -9,7 +9,6 @@ from collections import deque
 from typing import TYPE_CHECKING, Any
 
 from vllm.config import VllmConfig
-from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorMetadata
 from vllm.logger import logger
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -30,6 +29,7 @@ from vllm.v1.request import Request, RequestStatus
 from vllm.v1.utils import record_function_or_nullcontext
 
 from vllm_ascend.ascend_config import DyntraLBConfig
+from vllm_ascend.core.encoder_cache import allocate_encoder_inputs, build_encoder_connector_meta, plan_encoder_inputs
 from vllm_ascend.core.scheduler_output import make_cached_request_data
 from vllm_ascend.utils import scheduler_collects_stats, vllm_version_is
 
@@ -453,6 +453,7 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
 
         # Encoder-related.
         scheduled_encoder_inputs: dict[str, list[int]] = {}
+        running_encoder_evictions: dict[str, list[tuple[str, int]]] = {}
         num_scheduled_encoder_inputs = 0
         encoder_compute_budget = self.max_num_encoder_input_tokens
         # Spec decode-related.
@@ -469,9 +470,10 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
 
         # DP prefill balancing: on a throttled (non-cadence-aligned) step, defer
         # all prefill compute unless saturated.
-        defer_prefills = (throttle_prefills and not self.prefill_capacity_bound) and any(
-            not r.is_prefill_chunk for r in self.running
-        )
+        hold = None if vllm_version_is("0.34.0") else self.prefill_hold
+        defer_prefills = (
+            hold.hold if hold is not None else throttle_prefills and not self.prefill_capacity_bound
+        ) and any(not r.is_prefill_chunk for r in self.running)
 
         # First, schedule the RUNNING requests.
         req_index = 0
@@ -534,6 +536,7 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
             encoder_inputs_to_schedule = None
             external_load_encoder_input: list[int] = []
             duplicate_encoder_inputs: list[int] = []
+            encoder_evictions: list[tuple[str, int]] = []
             new_encoder_compute_budget = encoder_compute_budget
             if request.has_encoder_inputs:
                 (
@@ -542,7 +545,9 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                     new_encoder_compute_budget,
                     external_load_encoder_input,
                     duplicate_encoder_inputs,
-                ) = self._try_schedule_encoder_inputs(
+                    encoder_evictions,
+                ) = plan_encoder_inputs(
+                    self,
                     request,
                     request.num_computed_tokens,
                     num_new_tokens,
@@ -606,6 +611,14 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                         self.running.remove(preempted_req)
                         if preempted_req in scheduled_running_reqs:
                             preempted_req_id = preempted_req.request_id
+                            if (
+                                not vllm_version_is("0.34.0")
+                                and self.ec_connector is not None
+                                and not self.is_encoder_decoder
+                            ):
+                                self.encoder_cache_manager.rollback_pending_loads(
+                                    preempted_req, self.ec_connector.cancel_pending_load
+                                )
                             scheduled_running_reqs.remove(preempted_req)
                             token_budget += num_scheduled_tokens.pop(preempted_req_id)
                             req_to_new_blocks.pop(preempted_req_id)
@@ -679,11 +692,16 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                     num_scheduled_encoder_inputs += len(encoder_inputs_to_schedule)
                 encoder_compute_budget = new_encoder_compute_budget
             if encoder_inputs_to_schedule or external_load_encoder_input:
-                self._allocate_encoder_inputs(
+                allocate_encoder_inputs(
+                    self,
                     request,
-                    (encoder_inputs_to_schedule or []) + external_load_encoder_input,
+                    encoder_inputs_to_schedule or [],
+                    external_load_encoder_input,
                     duplicate_encoder_inputs,
+                    encoder_evictions,
                 )
+                if self.policy == SchedulingPolicy.PRIORITY and encoder_evictions:
+                    running_encoder_evictions[request.request_id] = encoder_evictions
 
         # Record the LoRAs of all running requests, including those not
         # scheduled in this step, which can join a later batch.
@@ -696,6 +714,7 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
             )
             assert len(scheduled_loras) <= self.lora_config.max_loras
 
+        stopped_on_kv = bool(preempted_reqs)
         # Next, schedule the WAITING requests.
         if not preempted_reqs and self._pause_state == PauseState.UNPAUSED:
             step_skipped_waiting: deque[Request] = deque()
@@ -879,6 +898,7 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                 encoder_inputs_to_schedule = None
                 external_load_encoder_input = []
                 duplicate_encoder_inputs = []
+                encoder_evictions = []
                 new_encoder_compute_budget = encoder_compute_budget
                 pad_spec_decode = False
 
@@ -938,7 +958,9 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                             new_encoder_compute_budget,
                             external_load_encoder_input,
                             duplicate_encoder_inputs,
-                        ) = self._try_schedule_encoder_inputs(
+                            encoder_evictions,
+                        ) = plan_encoder_inputs(
+                            self,
                             request,
                             num_computed_tokens,
                             num_new_tokens,
@@ -1000,6 +1022,7 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                 )
 
                 if new_blocks is None:
+                    stopped_on_kv = True
                     # The request cannot be scheduled.
 
                     # NOTE: we need to untouch the request from the encode cache
@@ -1088,10 +1111,13 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                         num_scheduled_encoder_inputs += len(encoder_inputs_to_schedule)
                     encoder_compute_budget = new_encoder_compute_budget
                 if encoder_inputs_to_schedule or external_load_encoder_input:
-                    self._allocate_encoder_inputs(
+                    allocate_encoder_inputs(
+                        self,
                         request,
-                        (encoder_inputs_to_schedule or []) + external_load_encoder_input,
+                        encoder_inputs_to_schedule or [],
+                        external_load_encoder_input,
                         duplicate_encoder_inputs,
+                        encoder_evictions,
                     )
 
             # re-queue requests skipped in this pass ahead of older skipped items.
@@ -1105,6 +1131,17 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
             if not defer_prefills:
                 _, num_waiting = self.get_request_counts()
                 self.prefill_capacity_bound = num_waiting > len(self.deferred_waiting)
+        if hold is not None and not defer_prefills:
+            self.prefill_kv_stopped = stopped_on_kv
+
+        if not vllm_version_is("0.34.0"):
+            self.encoder_cache_manager.restore_unused_evictions(
+                {
+                    mm_hash: size
+                    for request in preempted_reqs
+                    for mm_hash, size in running_encoder_evictions.get(request.request_id, ())
+                }
+            )
 
         # Check if the scheduling constraints are satisfied.
         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
@@ -1179,6 +1216,12 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                 self._free_cow_retained_blocks(cow_retained_blocks, self.sched_step_seq + 1)
             pending_kv_cache_block_copies = kv_cache_block_copies or None
 
+        if not vllm_version_is("0.34.0"):
+            checkpoints, checkpoint_blocks = self.kv_cache_manager.take_mamba_prefill_checkpoints()
+            if checkpoint_blocks:
+                self._free_cow_retained_blocks(checkpoint_blocks, self.sched_step_seq + 1)
+            schedule_metadata["mamba_prefill_checkpoints"] = checkpoints or None
+
         # Dynamic speculative decoding: compute optimal K
         num_spec_tokens_to_schedule = self.num_spec_tokens
         if self.dynamic_sd_lookup is not None and len(num_scheduled_tokens) > 0:
@@ -1235,10 +1278,7 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
             meta = self._build_kv_connector_meta(self.connector, scheduler_output)
             scheduler_output.kv_connector_metadata = meta
 
-        # Build the connector meta for ECConnector
-        if self.ec_connector is not None:
-            ec_meta: ECConnectorMetadata = self.ec_connector.build_connector_meta(scheduler_output)
-            scheduler_output.ec_connector_metadata = ec_meta
+        build_encoder_connector_meta(self, scheduler_output)
         scheduler_output.kv_connector_block_state = None
 
         # Advance the fence only for non-empty steps (those that actually
@@ -1246,6 +1286,8 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
         if self.defer_block_free and total_num_scheduled_tokens > 0:
             self.sched_step_seq += 1
 
+        if hold is not None:
+            hold.on_scheduled(scheduler_output, self.requests)
         with record_function_or_nullcontext("schedule: update_after_schedule"):
             self._update_after_schedule(scheduler_output)
         # delta for dyntra_lb: print optional scheduler diagnostics.

@@ -159,7 +159,7 @@ def _make_coordinator(
     # get_kv_cache_config_from_groups builder in real engine startup.
     kv_cache_config.kv_transfer_config = kv_transfer_config
     coordinator_options: dict[str, Any] = (
-        {"use_eagle": use_eagle}
+        {"use_eagle": use_eagle, "pcp_world_size": 1}
         if vllm_version_is("0.34.0")
         else {"max_in_flight_tokens": 4096, "num_hash_lookahead_tokens": int(use_eagle)}
     )
@@ -169,7 +169,6 @@ def _make_coordinator(
         enable_caching=True,
         enable_kv_cache_events=False,
         dcp_world_size=1,
-        pcp_world_size=1,
         hash_block_size=HASH_BLOCK_SIZE,
         scheduler_block_size=HASH_BLOCK_SIZE,
         **coordinator_options,
@@ -178,6 +177,10 @@ def _make_coordinator(
 
 @pytest.mark.parametrize("retention_interval", [None, 0, 384])
 def test_coordinator_uses_resolved_retention_interval(monkeypatch, retention_interval):
+    if retention_interval == 384 and not vllm_version_is("0.34.0"):
+        with pytest.raises(ValueError, match="must be 0 or None"):
+            _make_coordinator(monkeypatch, use_eagle=False, retention_interval=retention_interval)
+        return
     coordinator = _make_coordinator(monkeypatch, use_eagle=False, retention_interval=retention_interval)
     assert coordinator.retention_interval == retention_interval
 

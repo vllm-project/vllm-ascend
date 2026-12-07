@@ -28,6 +28,7 @@ from vllm_ascend.core.recompute_scheduler import (
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.connector import AscendECMooncakeConnector
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.scheduler import AscendECMooncakeScheduler
 from vllm_ascend.patch.platform.patch_balance_schedule import BalanceScheduler
+from vllm_ascend.utils import vllm_version_is
 
 PROMPT_TOKENS = 32
 MAX_NUM_BATCHED_TOKENS = 64
@@ -151,6 +152,27 @@ def _finish_prefill_chunk(scheduler: Scheduler, request: Request, scheduler_outp
     scheduler.update_from_output(scheduler_output, runner_output)
 
 
+@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="Prefill hold is a vLLM main scheduler option")
+@pytest.mark.parametrize("scheduler_cls", [DyntraLBScheduler, RecomputeScheduler, BalanceScheduler])
+def test_dp_prefill_hold_defers_waiting_prefill_and_records_the_step(scheduler_cls):
+    scheduler = _make_scheduler(scheduler_cls)
+    running = _image_request([], request_id="running")
+    scheduler.add_request(running)
+    first = scheduler.schedule()
+    scheduler.update_from_output(first, create_model_runner_output([running]))
+    assert running in scheduler.running and not running.is_prefill_chunk
+
+    scheduler.prefill_hold = MagicMock(hold=True)
+    waiting = _image_request([], request_id="waiting")
+    scheduler.add_request(waiting)
+
+    output = scheduler.schedule()
+
+    assert running.request_id in output.num_scheduled_tokens
+    assert waiting.request_id not in output.num_scheduled_tokens
+    scheduler.prefill_hold.on_scheduled.assert_called_once_with(output, scheduler.requests)
+
+
 @pytest.mark.parametrize("scheduler_cls", SCHEDULER_CLASSES)
 @pytest.mark.parametrize("path", ["waiting", "running"])
 @pytest.mark.parametrize(
@@ -235,7 +257,10 @@ def test_running_duplicate_encoder_input_keeps_cache_reference(scheduler_cls):
         output = scheduler.schedule()
 
     assert output.scheduled_encoder_inputs == {request.request_id: [1]}
-    allocate.assert_called_once_with(request, [1], [2])
+    if vllm_version_is("0.34.0"):
+        allocate.assert_called_once_with(request, [1], [2])
+    else:
+        allocate.assert_called_once_with(request, [1], [], [2], [])
     assert {1, 2} <= refs_before_update[0]
 
 
