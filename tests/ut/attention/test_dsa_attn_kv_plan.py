@@ -15,7 +15,7 @@ from vllm_ascend.attention.dsa_attn_kv_plan import (
     is_a5_bf16_kv_enabled,
     resolve_dsv4_cache_dtype,
 )
-from vllm_ascend.attention.sparse_flash_mla import sparse_flash_mla
+from vllm_ascend.attention.sparse_flash_mla import sharedkv_flash_mla, sharedkv_flash_mla_metadata, sparse_flash_mla
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.utils import AscendDeviceType
 
@@ -97,6 +97,24 @@ def test_non_a5_plan_preserves_shared_kv_runtime_kwargs():
         kwargs: dict[str, Any] = {}
         plan.add_dsa_sparse_attn_extra_kwargs(kwargs, cu_seqlens_ori_kv=torch.tensor([0, 1]))
         assert "cu_seqlens_ori_kv" in kwargs
+
+
+@pytest.mark.parametrize("device", [AscendDeviceType.A2, AscendDeviceType.A3])
+def test_sharedkv_switches_attention_and_metadata_together(device):
+    with _on(device):
+        config = _config(True)
+        config.model_config = SimpleNamespace(hf_config=SimpleNamespace(sliding_window=128))
+        plan = get_dsa_attn_kv_plan(config)
+        fallback = get_dsa_attn_kv_plan(config, legacy_sharedkv=True)
+        config.model_config.hf_config.sliding_window = 129
+        assert get_dsa_attn_kv_plan(config) == fallback
+    assert (plan.sparse_attn_op, plan.sparse_attn_metadata_op) == (sharedkv_flash_mla, sharedkv_flash_mla_metadata)
+    assert (fallback.sparse_attn_op, fallback.sparse_attn_metadata_op) == (
+        torch.ops._C_ascend.npu_sparse_attn_sharedkv,
+        torch.ops._C_ascend.npu_sparse_attn_sharedkv_metadata,
+    )
+    assert plan.layout_kv == "PA_BBND" and fallback.layout_kv == "PA_ND"
+    assert plan.requires_block_offset_slots and fallback.requires_block_offset_slots
 
 
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])

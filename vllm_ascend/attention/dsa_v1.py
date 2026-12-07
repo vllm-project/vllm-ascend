@@ -37,7 +37,7 @@ from vllm_ascend.attention.mixed_quant_sparse_flash_mla import (
     mixed_quant_sparse_flash_mla_metadata_fp8,
     mixed_quant_sparse_flash_mla_metadata_turboquant,
 )
-from vllm_ascend.attention.sparse_flash_mla import sparse_flash_mla_metadata
+from vllm_ascend.attention.sparse_flash_mla import sharedkv_flash_mla_metadata, sparse_flash_mla_metadata
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
     KVCacheRuntimeShapes,
@@ -243,10 +243,6 @@ def _is_w8a8_dynamic(linear) -> bool:
 
 def _has_weight_scale(linear) -> bool:
     return getattr(linear, "weight_scale", None) is not None
-
-
-def _dsa_layout_kv(vllm_config: VllmConfig) -> str:
-    return get_dsa_attn_kv_plan(vllm_config).layout_kv
 
 
 def _dsa_swa_only_cmp_ratio(compress_ratio: int, vllm_config: VllmConfig) -> int:
@@ -506,6 +502,8 @@ class AscendDSAReqMetadata:
     ori_win_right: int | None = None
     dspark_swa_indices: torch.Tensor | None = None
     vision_swa_indices: torch.Tensor | None = None
+    ori_topk_length: torch.Tensor | None = None
+    sharedkv_plan: DsaAttnKvPlan | None = None
 
 
 @dataclass
@@ -784,6 +782,7 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
     """
 
     _request_capacity_factor: ClassVar[int] = 1
+    _supports_sharedkv_cann: bool = False
 
     def _use_specialized_metadata(self) -> bool:
         # Deferred device tasks and vision models keep their existing metadata path.
@@ -822,11 +821,13 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
         self.storage_block_size = kv_cache_spec.num_states
         self.compressor_ratio = kv_cache_spec.tokens_per_state
         sas_plan = get_dsa_attn_kv_plan(vllm_config, self.compressor_ratio)
+        self._supports_sharedkv_cann = sas_plan.get_dsa_sparse_attn_metadata_op() is sharedkv_flash_mla_metadata
         # Size the buffer for the metadata operator selected by the cache plan.
         self.sas_metadata_buffer_size = (
             get_sparse_flash_mla_plan_buffer_size(self.device)
             if sas_plan.get_dsa_sparse_attn_metadata_op()
             in (
+                sharedkv_flash_mla_metadata,
                 sparse_flash_mla_metadata,
                 mixed_quant_sparse_flash_mla_metadata_fp8,
                 mixed_quant_sparse_flash_mla_metadata_turboquant,
@@ -838,6 +839,7 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
         self.decode_threshold = 1
         self.spec_slot_mapping = None
         self.dspark_swa_indices_buffer: torch.Tensor | None = None
+        self.dspark_topk_length_buffer: torch.Tensor | None = None
         self._dspark_num_query_per_req = 0
         kv_plan = get_dsa_attn_kv_plan(vllm_config)
         max_num_batched_tokens = vllm_config.scheduler_config.max_num_batched_tokens
@@ -1082,6 +1084,7 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
         ori_win_left: int,
         ori_win_right: int,
         dspark_swa: bool,
+        req: AscendDSAReqMetadata,
     ) -> torch.Tensor:
         """Compatibility entry for generic and drafting metadata consumers."""
         return AscendDSAAttentionMetadataBuilder._build_sas_metadata(
@@ -1097,6 +1100,7 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
             ori_win_left=ori_win_left,
             ori_win_right=ori_win_right,
             dspark_swa=dspark_swa,
+            req=req,
         )
 
     def _build_qli_metadata(
@@ -1241,6 +1245,63 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
             buffer=buffer,
             num_query_per_req=self.dspark_num_query_per_req(),
         )
+
+    def _sharedkv_plan_for_batch(
+        self, common: AscendCommonAttentionMetadata, has_prefill: bool
+    ) -> DsaAttnKvPlan | None:
+        if not self._supports_sharedkv_cann:
+            return None
+        plan = get_dsa_attn_kv_plan(self.vllm_config, self.compressor_ratio)
+        if plan.get_dsa_sparse_attn_metadata_op() is not sharedkv_flash_mla_metadata:
+            return None
+
+        config = self.model_config.hf_config
+        has_vision = getattr(config, "vision_n_layers", 0) > 0 and getattr(config, "vision_max_n_token", 0) > 0
+        # A full mixed-batch graph may replay with vision spans absent at capture.
+        # A decode-only graph never consumes vision prefill indices.
+        vision_indices = has_vision and (
+            self.vllm_config.compilation_config.cudagraph_mode.mixed_mode() == CUDAGraphMode.FULL
+            or (has_prefill and bool(getattr(common, "mm_req_doc_ranges", None)))
+        )
+        local_heads = config.num_attention_heads // self.vllm_config.parallel_config.tensor_parallel_size
+        if (
+            vision_indices
+            or local_heads > 128
+            or (self.compressor_ratio > 1 and not common.causal and not is_turboquant(self.vllm_config))
+        ):
+            return get_dsa_attn_kv_plan(self.vllm_config, self.compressor_ratio, legacy_sharedkv=True)
+        return plan
+
+    def _logical_draft_inputs(
+        self, args: tuple, num_rows: int
+    ) -> tuple[torch.Tensor, torch.Tensor, Callable[[], None]]:
+        """Keep both CANN inputs at stable addresses across deferred builds and graph replays."""
+        buffer = self.dspark_swa_indices_buffer
+        assert buffer is not None
+        if num_rows > buffer.shape[0]:
+            raise ValueError(f"DSpark needs {num_rows} rows but its buffer holds {buffer.shape[0]}")
+        if self.dspark_topk_length_buffer is None or self.dspark_topk_length_buffer.shape[0] < buffer.shape[0]:
+            self.dspark_topk_length_buffer = buffer.new_empty((buffer.shape[0], 1))
+        indices = buffer[:num_rows]
+        lengths = self.dspark_topk_length_buffer[:num_rows]
+
+        def build() -> None:
+            if indices.device.type == "npu" and build_dspark_swa_indices_triton is not None:
+                _, _, window, _, query_start_loc, seq_lens, _ = args
+                build_dspark_swa_indices_triton(
+                    query_start_loc, seq_lens, num_rows, indices.shape[-1], window, out=(indices, lengths)
+                )
+                return
+            _, valid = build_dspark_swa_indices(
+                *args,
+                index_width=indices.shape[-1],
+                use_logical_indices=True,
+                num_query_per_req=self.dspark_num_query_per_req(),
+                indices_output=indices,
+            )
+            lengths.copy_(valid.reshape(-1, 1))
+
+        return indices, lengths, build
 
     def take_device_metadata_tasks(self) -> tuple[DeviceMetadataTask, ...]:
         tasks = self._device_metadata_tasks
@@ -1485,6 +1546,10 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
         has_prefill = self.num_prefills > 0
 
         dspark_swa_indices = None
+        ori_topk_length = None
+        sharedkv_plan = self._sharedkv_plan_for_batch(common_attn_metadata, has_prefill)
+        kv_plan = sharedkv_plan or get_dsa_attn_kv_plan(self.vllm_config)
+        metadata_op = kv_plan.get_dsa_sparse_attn_metadata_op()
         build_dspark_swa = None
         ori_win_left = self.model_config.hf_config.sliding_window - 1
         ori_win_right = 0
@@ -1500,7 +1565,15 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
                 seq_lens,
                 self.num_actual_tokens,
             )
-            if self._device_metadata_enabled and not has_prefill:
+            if metadata_op is sharedkv_flash_mla_metadata:
+                dspark_swa_indices, ori_topk_length, build_indices = self._logical_draft_inputs(
+                    dspark_swa_args, self.num_actual_tokens
+                )
+                if self._device_metadata_enabled and not has_prefill:
+                    build_dspark_swa = build_indices
+                else:
+                    build_indices()
+            elif self._device_metadata_enabled and not has_prefill:
                 if self.dspark_swa_indices_buffer is None:
                     raise RuntimeError(
                         "DSpark device metadata buffers must be initialized before building draft attention metadata"
@@ -1574,9 +1647,9 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
             None if has_prefill else DeviceOperator.get_dsa_decode_cu_seqlens_cmp_kv(self.cu_seqlens_cmp_kv)
         )
 
-        kv_plan = get_dsa_attn_kv_plan(self.vllm_config)
-        metadata_op = kv_plan.get_dsa_sparse_attn_metadata_op()
         metadata_kwargs = kv_plan.get_dsa_sparse_attn_metadata_kwargs(self.seqused_q.device)
+        if ori_topk_length is not None:
+            metadata_kwargs.update(ori_topk=dspark_swa_indices.shape[-1], ori_topk_length=ori_topk_length)
         tp_size = self.vllm_config.parallel_config.tensor_parallel_size
         n_local_heads = self.model_config.hf_config.num_attention_heads // tp_size
 
@@ -1584,7 +1657,7 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
             if build_dspark_swa is not None:
                 build_dspark_swa()
             sas_seq_lens = seq_lens
-            if dspark_swa_indices is not None:
+            if dspark_swa_indices is not None and ori_topk_length is None:
                 sas_seq_lens = torch.minimum(seq_lens, seq_lens_q + self.model_config.hf_config.sliding_window)
             result = metadata_op(
                 **metadata_kwargs,
@@ -1605,15 +1678,13 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
                 ori_win_left=ori_win_left,
                 ori_win_right=ori_win_right,
                 layout_q="TND",
-                layout_kv=_dsa_layout_kv(self.vllm_config),
+                layout_kv=kv_plan.layout_kv,
                 has_ori_kv=True,
                 has_cmp_kv=False,
             )
             if not has_prefill:
                 assert self.spec_sas_metadata is not None
-                self.spec_sas_metadata[draft_index - 1][: self.sas_metadata_buffer_size].copy_(
-                    result[: self.sas_metadata_buffer_size]
-                )
+                self.spec_sas_metadata[draft_index - 1][: result.numel()].copy_(result)
                 return self.spec_sas_metadata[draft_index - 1]
             return result
 
@@ -1651,6 +1722,8 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
             ori_win_left=ori_win_left,
             ori_win_right=ori_win_right,
             dspark_swa_indices=dspark_swa_indices,
+            ori_topk_length=ori_topk_length,
+            sharedkv_plan=sharedkv_plan,
         )
 
     def build_for_graph_capture(
@@ -1715,12 +1788,15 @@ class AscendDSAAttentionMetadataBuilder(AscendDSAMetadataBuilder):
         ori_win_left: int,
         ori_win_right: int,
         dspark_swa: bool,
+        req: AscendDSAReqMetadata,
     ) -> torch.Tensor:
         # DSpark widens the SWA window to include the whole draft block.
         # Metadata and execution must use the same window so split-G cores
         # agree on the number of KV iterations and synchronization events.
         # These values change attention semantics even for the same ratio.
-        key = ("sas", layer_name, ori_win_left, ori_win_right, dspark_swa)
+        kv_plan = req.sharedkv_plan or get_dsa_attn_kv_plan(self.vllm_config, self.compressor_ratio)
+        metadata_op = kv_plan.get_dsa_sparse_attn_metadata_op()
+        key = ("sas", layer_name, ori_win_left, ori_win_right, dspark_swa, metadata_op is sharedkv_flash_mla_metadata)
         use_specialized_metadata = self._use_specialized_metadata()
         output_key = ("sas_output", key)
         if use_specialized_metadata and output_key in metadata_cache:
@@ -1737,14 +1813,14 @@ class AscendDSAAttentionMetadataBuilder(AscendDSAMetadataBuilder):
                 if self.compressor_ratio == 4
                 else 128
             )
-            kv_plan = get_dsa_attn_kv_plan(self.vllm_config, self.compressor_ratio)
-            metadata_op = kv_plan.get_dsa_sparse_attn_metadata_op()
             metadata_kwargs = kv_plan.get_dsa_sparse_attn_metadata_kwargs(self.seqused_q.device)
             # Explicit DSpark indices give every query in a draft block the
             # same visible KV set. Plan it as non-causal attention over that
             # set, including when a short context crosses an S2 tile boundary.
             sas_seq_lens = seq_lens
-            if dspark_swa:
+            if req.ori_topk_length is not None:
+                metadata_kwargs.update(ori_topk=req.dspark_swa_indices.shape[-1], ori_topk_length=req.ori_topk_length)
+            elif dspark_swa:
                 query_lens = query_start_loc[1:] - query_start_loc[:-1]
                 sas_seq_lens = torch.minimum(seq_lens, query_lens + self.model_config.hf_config.sliding_window)
             sas_metadata = metadata_op(
@@ -1767,7 +1843,7 @@ class AscendDSAAttentionMetadataBuilder(AscendDSAMetadataBuilder):
                 ori_win_left=ori_win_left,
                 ori_win_right=ori_win_right,
                 layout_q="TND",
-                layout_kv=_dsa_layout_kv(self.vllm_config),
+                layout_kv=kv_plan.layout_kv,
                 has_ori_kv=True,
                 has_cmp_kv=self.compressor_ratio > 1,
             )
@@ -1780,7 +1856,7 @@ class AscendDSAAttentionMetadataBuilder(AscendDSAMetadataBuilder):
             if key not in self._sas_variant_buffers:
                 self._sas_variant_buffers[key] = torch.empty_like(output)
             output = self._sas_variant_buffers[key]
-        output[: self.sas_metadata_buffer_size] = sas_metadata
+        output[: sas_metadata.numel()].copy_(sas_metadata)
         if use_specialized_metadata:
             metadata_cache[output_key] = output
         return output
@@ -1828,6 +1904,7 @@ class AscendDSAAttentionMetadataBuilder(AscendDSAMetadataBuilder):
         cu_seqlens_cmp_kv = None
         dspark_swa_indices = None
         vision_swa_indices = None
+        req.sharedkv_plan = self._sharedkv_plan_for_batch(common_attn_metadata, has_prefill)
         ori_win_left, ori_win_right = self.model_config.hf_config.sliding_window - 1, 0
         if (
             not has_prefill
@@ -1840,18 +1917,27 @@ class AscendDSAAttentionMetadataBuilder(AscendDSAMetadataBuilder):
             # current step's block table / sequence lengths, so they must be
             # rebuilt whenever a DSpark draft step runs.
             assert self.speculative_config is not None
-            dspark_swa_indices, _ = self._build_dspark_swa_indices_eager(
-                (
-                    self.block_table[: self.num_decodes],
-                    self.speculative_config.num_speculative_tokens,
-                    self.model_config.hf_config.sliding_window,
-                    self.storage_block_size,
-                    query_start_loc[: self.num_decodes + 1],
-                    self.seq_lens[: self.num_decodes],
-                    self.num_decode_tokens,
-                ),
-                buffer=self.dspark_swa_indices_buffer,
+            args = (
+                self.block_table[: self.num_decodes],
+                self.speculative_config.num_speculative_tokens,
+                self.model_config.hf_config.sliding_window,
+                self.storage_block_size,
+                query_start_loc[: self.num_decodes + 1],
+                self.seq_lens[: self.num_decodes],
+                self.num_decode_tokens,
             )
+            if (
+                req.sharedkv_plan is not None
+                and req.sharedkv_plan.sparse_attn_metadata_op is sharedkv_flash_mla_metadata
+            ):
+                dspark_swa_indices, req.ori_topk_length, build_indices = self._logical_draft_inputs(
+                    args, self.num_decode_tokens
+                )
+                build_indices()
+            else:
+                dspark_swa_indices, _ = self._build_dspark_swa_indices_eager(
+                    args, buffer=self.dspark_swa_indices_buffer
+                )
             ori_win_left += self.dspark_num_query_per_req()
         # Text-only requests and lightweight metadata fixtures do not carry
         # multimodal document ranges. Treat those as having no vision spans.
@@ -1908,8 +1994,10 @@ class AscendDSAAttentionMetadataBuilder(AscendDSAMetadataBuilder):
                 ori_win_left=ori_win_left,
                 ori_win_right=ori_win_right,
                 dspark_swa=dspark_swa_indices is not None,
+                req=req,
             )
 
+        req.dspark_swa_indices = dspark_swa_indices
         if self._device_metadata_enabled:
             self._device_metadata_tasks += (
                 DeviceMetadataTask(DeviceMetadataStage.ATTENTION, build_sas_metadata, id(self.sas_metadata_buffer)),
@@ -1919,7 +2007,6 @@ class AscendDSAAttentionMetadataBuilder(AscendDSAMetadataBuilder):
             req.sas_metadata = build_sas_metadata()
         req.cu_cmp_seqlen_list = cu_seqlens_cmp_kv
         req.ori_win_left, req.ori_win_right = ori_win_left, ori_win_right
-        req.dspark_swa_indices = dspark_swa_indices
         req.vision_swa_indices = vision_swa_indices
 
     def _build_compressed_cache(
@@ -2953,7 +3040,7 @@ class AscendDSAImpl(AttentionImplBase[Any]):
 
         notify_kv_cache_written(layer_name)
         wait_for_device_metadata(DeviceMetadataStage.ATTENTION, id(common_metadata.sas_metadata))
-        kv_plan = self.get_kv_plan()
+        kv_plan = common_metadata.sharedkv_plan or self.get_kv_plan()
         attn_op = kv_plan.get_dsa_sparse_attn_op()
         attn_kwargs = kv_plan.get_dsa_sparse_attn_base_kwargs()
         if has_prefill:
@@ -2974,8 +3061,12 @@ class AscendDSAImpl(AttentionImplBase[Any]):
             ori_win_left=ori_win_left,
             ori_win_right=ori_win_right,
             layout_q="TND",
-            layout_kv=_dsa_layout_kv(self.vllm_config),
+            layout_kv=kv_plan.layout_kv,
         )
+        if common_metadata.sharedkv_plan is not None and kv_plan.layout_kv == "PA_ND":
+            # The legacy consumer checks for exactly 1024 words. A builder can
+            # reserve a larger buffer for a CANN plan on the same device.
+            attn_kwargs["metadata"] = common_metadata.sas_metadata[:SAS_METADATA_BUFFER_SIZE]
 
         # Vision prefill uses explicit original-KV indices so tokens inside an
         # image span can see the complete span bidirectionally. Compressed KV
@@ -2986,6 +3077,8 @@ class AscendDSAImpl(AttentionImplBase[Any]):
         if self.compress_ratio <= 1:
             if swa_req_metadata.dspark_swa_indices is not None:
                 attn_kwargs["ori_sparse_indices"] = swa_req_metadata.dspark_swa_indices
+                if swa_req_metadata.ori_topk_length is not None:
+                    attn_kwargs.update(ori_mask_mode=0, ori_topk_length=swa_req_metadata.ori_topk_length)
         else:
             assert compressor_metadata is not None
             attn_kwargs.update(

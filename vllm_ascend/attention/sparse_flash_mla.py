@@ -18,7 +18,7 @@ def _get_sparse_flash_mla_ops() -> tuple[Callable, Callable]:
         return namespace.sparse_flash_mla, namespace.sparse_flash_mla_metadata
     except (ImportError, AttributeError) as exc:
         raise RuntimeError(
-            "DeepSeek-V4 BF16 KV on Ascend A5 requires SparseFlashMla from a matching CANN 9.2 toolkit."
+            "DeepSeek-V4 paged KV requires SparseFlashMla and its Metadata op from the matching CANN toolkit."
         ) from exc
 
 
@@ -58,6 +58,26 @@ def sparse_flash_mla_metadata(**kwargs):
     _add_compressed_kv_lengths(kwargs)
     _, metadata_op = _get_sparse_flash_mla_ops()
     return metadata_op(**kwargs)
+
+
+def sharedkv_flash_mla_metadata(**kwargs):
+    """Build the A2/A3 plan using the TND query offsets supplied by DSA."""
+    # DSA's seqused_q is an empty placeholder. cu_seqlens_q carries the
+    # actual lengths; do not pass a second, empty query description.
+    kwargs.pop("seqused_q", None)
+    return sparse_flash_mla_metadata(**kwargs)
+
+
+def sharedkv_flash_mla(q: torch.Tensor, **kwargs):
+    """Run A2/A3 paged attention with logical indices and its matching plan."""
+    kwargs["layout_kv"] = "PA_BBND"
+    kwargs["topk_value_mode"] = 1
+    kwargs["seqused_ori_kv"] = kwargs.pop("seqused_kv")
+    _drop_paged_kv_cu_seqlens(kwargs)
+    _add_compressed_kv_lengths(kwargs)
+    _ensure_sinks(kwargs)
+    attention_op, _ = _get_sparse_flash_mla_ops()
+    return attention_op(q, **kwargs)
 
 
 def _ensure_sinks(kwargs: dict[str, Any]) -> None:

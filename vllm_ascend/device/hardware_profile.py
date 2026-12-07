@@ -98,6 +98,7 @@ class HardwareCapability(Enum):
     DSA_C128_STATE_SMALL_BLOCK_SIZES = auto()
     # Use the DeepSeek-V4/DSA compressed-KV-cache layout and compressor/indexer flow.
     DSV4_COMPRESSED_CACHE = auto()
+    DSA_CANN_SHARED_KV = auto()
     # Use the DeepSeek-V4.1 mixed-quant cache and packaged QLI/QSMLA ABI.
     DSV41_PACKED_CACHE = auto()
     # Triton RMS/dot/gate/residual fusion for unrotated Engram inputs.
@@ -380,6 +381,7 @@ _FP8_WEIGHT_FORMATS = _INT4_WEIGHT_FORMATS | {
 
 _STANDARD_CAPABILITIES = frozenset(
     {
+        HardwareCapability.DSA_CANN_SHARED_KV,
         HardwareCapability.AUTO_ENABLE_CUSTOM_OPS,
         HardwareCapability.ATB_EXTENSIONS,
         HardwareCapability.ATB_WARMUP,

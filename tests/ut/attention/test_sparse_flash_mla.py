@@ -6,9 +6,54 @@ import torch
 
 from vllm_ascend.attention.sparse_flash_mla import (
     _ensure_sinks,
+    sharedkv_flash_mla,
+    sharedkv_flash_mla_metadata,
     sparse_flash_mla,
     sparse_flash_mla_metadata,
 )
+
+
+@pytest.mark.parametrize("ratio", [1, 4, 128])
+def test_sharedkv_pair_uses_same_paged_lengths(ratio):
+    used = torch.tensor([133, 261], dtype=torch.int32)
+    cu_q = torch.tensor([0, 2, 3], dtype=torch.int32)
+    args = dict(cmp_ratio=ratio, seqused_kv=used, cu_seqlens_q=cu_q, cu_seqlens_ori_kv=cu_q)
+    plan = torch.arange(1024, dtype=torch.int32)
+    attention = mock.Mock()
+    metadata = mock.Mock(return_value=plan)
+    with mock.patch(
+        "vllm_ascend.attention.sparse_flash_mla._get_sparse_flash_mla_ops", return_value=(attention, metadata)
+    ):
+        result = sharedkv_flash_mla_metadata(**args, seqused_q=torch.empty(0), max_seqlen_kv=261)
+        sharedkv_flash_mla(torch.empty(0), **args, sinks=torch.ones(4), metadata=result)
+    for call in (metadata.call_args, attention.call_args):
+        kwargs = call.kwargs
+        assert kwargs["cu_seqlens_q"] is cu_q and kwargs["seqused_ori_kv"] is used
+        assert kwargs["layout_kv"] == "PA_BBND"
+        assert "cu_seqlens_ori_kv" not in kwargs and "seqused_q" not in kwargs
+        if ratio > 1:
+            torch.testing.assert_close(kwargs["seqused_cmp_kv"], used // ratio)
+            torch.testing.assert_close(kwargs["cmp_residual_kv"], used % ratio)
+        else:
+            assert "seqused_cmp_kv" not in kwargs and "cmp_residual_kv" not in kwargs
+    assert attention.call_args.kwargs["metadata"] is plan
+    assert attention.call_args.kwargs["topk_value_mode"] == 1
+
+
+def test_sharedkv_dspark_keeps_logical_indices_and_lengths():
+    indices = torch.tensor([[[4, 5, -1]]], dtype=torch.int32)
+    lengths = torch.tensor([[2]], dtype=torch.int32)
+    args = dict(cmp_ratio=1, seqused_kv=torch.tensor([6], dtype=torch.int32), ori_mask_mode=0, ori_topk_length=lengths)
+    attention, metadata = mock.Mock(), mock.Mock()
+    with mock.patch(
+        "vllm_ascend.attention.sparse_flash_mla._get_sparse_flash_mla_ops", return_value=(attention, metadata)
+    ):
+        plan = sharedkv_flash_mla_metadata(**args, ori_topk=indices.shape[-1])
+        sharedkv_flash_mla(torch.empty(0), **args, ori_sparse_indices=indices, sinks=torch.ones(4), metadata=plan)
+    assert metadata.call_args.kwargs["ori_topk"] == 3
+    assert attention.call_args.kwargs["ori_sparse_indices"] is indices
+    for call in (metadata.call_args, attention.call_args):
+        assert call.kwargs["ori_mask_mode"] == 0 and call.kwargs["ori_topk_length"] is lengths
 
 
 def test_adapter_enforces_bf16_paged_layout():
