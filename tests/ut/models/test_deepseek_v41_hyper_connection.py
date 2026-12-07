@@ -84,6 +84,7 @@ def test_v41_decoder_selects_hc_operator_at_initialization(monkeypatch, policy, 
     monkeypatch.setattr(deepseek_v41_module, "get_ascend_config", lambda: SimpleNamespace(hc_pre_reduction=policy))
     monkeypatch.setattr(DeepseekV41DecoderLayer, "attention_cls", MagicMock())
     monkeypatch.setattr(deepseek_v41_module, "DeepseekV41MoE", MagicMock())
+    monkeypatch.setattr(deepseek_v41_module, "RMSNorm", lambda *_args, **_kwargs: torch.nn.Identity())
     monkeypatch.setattr(deepseek_v41_module, "_engram_enabled_for_runtime", lambda *_args: False)
     monkeypatch.setattr(DeepseekV41DecoderLayer, "_enable_wo_b_mm_reduce_scatter", lambda _self: False)
     with patch.object(torch.ops._C_ascend, op_name, create=True) as op:
