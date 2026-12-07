@@ -141,8 +141,6 @@ def validate_shared_pool(config, cache_config, *, worker=True):
         for size in (p.pipeline_parallel_size, p.prefill_context_parallel_size, p.decode_context_parallel_size)
     ):
         raise ValueError("Shared pool currently requires PP=PCP=DCP=1")
-    if not config.use_v2_model_runner:
-        raise ValueError("Shared pool currently requires MRV2")
     if extra.get("backend", "mooncake").lower() != "memcache" or extra.get("load_async", False):
         raise ValueError("Shared pool currently requires MemCache with synchronous reads")
     if extra.get("discard_partial_chunks", True) is not True:
@@ -386,7 +384,9 @@ class SharedPoolTransfer:
                     self.draft_request_states,
                     draft=True,
                 )
-        worker.m_store.register_buffer(list(self.regions), list(self.regions.values()))
+        worker.m_store.register_buffer(
+            [BufferDescriptor(address=address, size_bytes=size) for address, size in self.regions.items()]
+        )
         if self._coalesce_prefix_reads:
             self.io.set_coalesced_read_regions(self.regions)
         layouts = [layout for _, layout, _ in self.prefix_layouts()] + [
@@ -507,19 +507,38 @@ class SharedPoolTransfer:
                 # draft page already received from P has no verified suffix.
                 first = max(first, request.published_prompt_end // layout.chunk_size)
             last = length // layout.chunk_size if writing else math.ceil(length / layout.chunk_size)
-            blocks = request.block_ids_by_group[gid]
+            # Core can move an aligned checkpoint off the request's live page
+            # during CoW and report it in a later, boundary-only save.
+            checkpoints = (
+                {
+                    put.num_tokens // layout.chunk_size - 1: put.block_id
+                    for put in request.boundary_puts or ()
+                    if put.group_id == gid and put.num_tokens > 0 and put.num_tokens % layout.chunk_size == 0
+                }
+                if writing and layout.state
+                else {}
+            )
+            if first >= last and not checkpoints:
+                continue
             if layout.state and not writing:
                 # A recurrent checkpoint replaces all earlier states. Loading
                 # historical checkpoints is unnecessary and their allocator
                 # slots may already be null in align mode.
                 first = max(first, last - 1)
-            for index in range(first, last):
+            indices = range(first, last)
+            for index in sorted(set(indices).union(checkpoints)) if checkpoints else indices:
                 end = (index + 1) * layout.chunk_size
                 hash_index = end // layout.hash_block_size - 1
-                if hash_index >= len(request.block_hashes) or index >= len(blocks):
-                    raise ValueError("Shared object has no committed prefix hash or allocated block")
-                if blocks[index] <= 0:
-                    if layout.state and writing and blocks[index] == 0:
+                block = checkpoints.get(index)
+                if block is None:
+                    blocks = request.block_ids_by_group[gid]
+                    if index >= len(blocks):
+                        raise ValueError("Shared object has no allocated block")
+                    block = blocks[index]
+                if hash_index >= len(request.block_hashes):
+                    raise ValueError("Shared object has no committed prefix hash")
+                if block <= 0:
+                    if layout.state and writing and block == 0:
                         # Align mode retains only materialized checkpoints.
                         # A null historical slot must never be published using
                         # the bytes of the current live state.
@@ -533,7 +552,7 @@ class SharedPoolTransfer:
                         raise ValueError("Shared MTP prefix is missing its prefill lookahead")
                 else:
                     digest = block_hash_to_str(request.block_hashes[hash_index])
-                yield layout, index * layout.chunk_size, blocks[index], digest
+                yield layout, index * layout.chunk_size, block, digest
 
     def _plans(self, request, *, writing):
         return tuple(
@@ -662,15 +681,13 @@ class SharedPoolTransfer:
                 worker.token_database,
                 worker.block_size,
                 worker.tp_rank,
-                worker.tp_size,
                 worker.dcp_size,
-                0,
-                threading.Event(),
-                threading.Event(),
-                [threading.Event() for _ in groups],
-                [],
-                [],
-                len(groups),
+                page_size_bytes=0,
+                ready_event=threading.Event(),
+                layer_load_finished_events=[threading.Event() for _ in groups],
+                layer_save_finished_events=[],
+                sync_save_events=[],
+                num_layers=len(groups),
                 group_builders=[],
             )
             self._receiver.start()
@@ -787,7 +804,6 @@ class SharedPoolTransfer:
                 worker.token_database,
                 worker.block_size,
                 worker.tp_rank,
-                worker.tp_size,
                 worker.dcp_size,
                 0,
                 threading.Event(),

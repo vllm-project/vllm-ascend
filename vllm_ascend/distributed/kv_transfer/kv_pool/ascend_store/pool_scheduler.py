@@ -50,6 +50,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.request_state impo
     normalize_block_ids_by_group,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_mtp import draft_key_suffixes, transfers_mtp_cache
+from vllm_ascend.utils import vllm_version_is
 
 
 def _new_req_prefill_tokens(request: NewRequestData) -> list[int]:
@@ -60,7 +61,15 @@ def _new_req_prefill_tokens(request: NewRequestData) -> list[int]:
     return request.prompt_token_ids
 
 
-class KVPoolScheduler:
+if vllm_version_is("0.34.0"):
+    from vllm.v1.kv_cache_interface import get_mamba_prefill_checkpoint_position
+else:
+    from vllm.v1.kv_cache_interface import get_reusable_prefix_length
+
+
+class BaseKVPoolScheduler(ABC):
+    """Shared request tracking, metadata, and cache lifecycle for pool schedulers."""
+
     shared_pool_enabled = False
     shared_mtp_lookahead: int | None = None
 
@@ -81,9 +90,8 @@ class KVPoolScheduler:
             from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key import get_shared_groups
 
             self.shared_groups = get_shared_groups(vllm_config, kv_cache_config)
-        backend_name = str(extra_config.get("backend", "mooncake"))
-        self.backend_name = backend_name.lower()
-        self.layerwise_offload = False
+        self.backend_name, backend_class = resolve_backend(extra_config)
+        self.layerwise_offload: bool = False
         hf_text_config = getattr(vllm_config.model_config, "hf_text_config", None)
         hf_config = getattr(vllm_config.model_config, "hf_config", hf_text_config)
         self.hf_config = hf_text_config or hf_config
@@ -129,14 +137,18 @@ class KVPoolScheduler:
         self.cacheable_group_ids = infer_cacheable_group_ids(kv_cache_groups)
         if self.shared_groups is not None:
             self.cacheable_group_ids = self.shared_groups["prefix_groups"]
-        cacheable_block_sizes = [self.original_block_size[i] for i in self.cacheable_group_ids]
-        self.grouped_block_size = [block_size * self.dcp_size for block_size in self.original_block_size]
-        requested_hash_block_size = vllm_config.cache_config.prefix_match_unit
-        if not isinstance(requested_hash_block_size, int):
-            requested_hash_block_size = None
-        self.hash_block_size = (
-            requested_hash_block_size if requested_hash_block_size is not None else min(cacheable_block_sizes)
-        ) * self.dcp_size
+        self.swa_group_ids: set[int] = set()
+        if kv_cache_groups is not None:
+            for group_id in self.cacheable_group_ids:
+                layout = get_group_layout(kv_cache_groups[group_id])
+                specs = layout.kv_cache_specs.values() if isinstance(layout, UniformTypeKVCacheSpecs) else (layout,)
+                if any(isinstance(spec, (SlidingWindowSpec, RSWASpec)) for spec in specs):
+                    self.swa_group_ids.add(group_id)
+        self.grouped_block_size = infer_group_block_sizes(
+            vllm_config.cache_config.block_size, kv_cache_groups, dcp_size=self.dcp_size
+        )
+        assert kv_cache_config is not None, "AscendStore requires Core's resolved KV cache configuration"
+        self.hash_block_size = kv_cache_config.hash_block_size
         for group_id in self.cacheable_group_ids:
             group_block_size = self.grouped_block_size[group_id]
             assert group_block_size % self.hash_block_size == 0, "block_size must be divisible by hash_block_size"
@@ -145,6 +157,7 @@ class KVPoolScheduler:
         # Layerwise and HiSparse external transfers use complete pages.
         self.enable_partial_hash_hits = (
             not use_layerwise
+            and self.shared_groups is None
             and not has_hisparse_cache_layout(kv_cache_config)
             and kv_cache_config.cache_hit_alignment_tokens < self.lcm_block_size
         )
@@ -682,7 +695,7 @@ class KVPoolScheduler:
 
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput, *, writeback_starts: dict[str, int] | None = None
-    ) -> KVConnectorMetadata:
+    ) -> AscendConnectorMetadata:
         """Attach the connector metadata to the request object.
 
         This function should NOT modify other fields in the scheduler_output

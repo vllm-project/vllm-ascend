@@ -182,6 +182,7 @@ def test_draft_indexer_inherits_exact_main_owner_without_runner_changes():
         dtype=torch.float32,
         sliding_window=4,
         compress_ratio=4,
+        ring_capacity=4,
     )
     groups = [
         SimpleNamespace(layer_names=["draft.layers.0.self_attn.attn"], kv_cache_spec=main),

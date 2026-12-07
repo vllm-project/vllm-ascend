@@ -234,6 +234,24 @@ def step(*requests):
     return meta
 
 
+def test_shared_registration_uses_native_memcache_buffer_interface():
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import MemcacheBackend
+
+    backend = MemcacheBackend.__new__(MemcacheBackend)
+    backend.store = MagicMock()
+    backend._store_initialized = True
+    backend._checked_buffer_sizes = {}
+    pool, caches = transfer(backend, 1, 0, False, True)
+    regions = {
+        (tensor.untyped_storage().data_ptr(), tensor.untyped_storage().nbytes())
+        for tensors in caches.values()
+        for tensor in tensors
+    }
+    assert sorted(call.args for call in backend.store.register_buffer.call_args_list) == sorted(regions)
+    pool.close()
+    assert sorted(call.args for call in backend.store.unregister_buffer.call_args_list) == sorted(regions)
+
+
 def saved_request():
     tracker = RequestTracker(
         req_id="writer",
@@ -474,6 +492,14 @@ def test_state_plans_skip_null_history_and_load_only_final_checkpoint():
     )
     assert [p[:2] for p in executor._plans(request, writing=True)] == [(4, 1), (8, 2)]
     assert [p[:2] for p in executor._plans(request, writing=False)] == [(8, 2)]
+    # Core moved the middle checkpoint off the live page. It can report
+    # the same page again in a later job with no regular save range.
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import BoundaryPut
+
+    request.boundary_puts = [BoundaryPut(0, 7, 8)]
+    assert [p[:2] for p in executor._plans(request, writing=True)] == [(4, 7), (8, 2)]
+    request.save_start_token = request.save_end_token = 0
+    assert [p[:2] for p in executor._plans(request, writing=True)] == [(4, 7)]
     request.block_ids_by_group = [[0, 1, 0]]
     with pytest.raises(ValueError, match="null"):
         executor._plans(request, writing=False)
@@ -915,7 +941,6 @@ def test_supported_contract_and_fail_fast_on_unsupported_features():
             prefill_context_parallel_size=1,
             decode_context_parallel_size=1,
         ),
-        use_v2_model_runner=True,
         model_config=SimpleNamespace(enforce_eager=True),
         speculative_config=None,
         kv_events_config=None,
@@ -942,10 +967,6 @@ def test_supported_contract_and_fail_fast_on_unsupported_features():
     # Speculators without a draft model (e.g. n-gram) have no draft KV owners.
     config.speculative_config = SimpleNamespace(use_eagle=lambda: False)
     validate_shared_pool(config, cache_config)
-    config.use_v2_model_runner = False
-    with pytest.raises(ValueError, match="MRV2"):
-        validate_shared_pool(config, cache_config)
-    config.use_v2_model_runner = True
     config.speculative_config = None
     config.kv_transfer_config.kv_connector_extra_config["store_tp_size"] = 2
     state_spec = MambaSpec(

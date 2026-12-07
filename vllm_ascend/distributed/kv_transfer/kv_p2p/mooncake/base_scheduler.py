@@ -32,7 +32,15 @@ from vllm_ascend.core.kv_cache_compat import (
     get_group_layout,
 )
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import truncate_request_for_prefill
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
+    MooncakePCPTransferMetadata,
+    MooncakePPTransferMetadata,
+    MooncakeTPTransferMetadata,
+    MooncakeTransferMetadata,
+    MooncakeTransferMetadataGroups,
+)
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import truncate_request_for_prefill, zmq_ctx
+from vllm_ascend.utils import vllm_version_is
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -534,7 +542,11 @@ class MooncakeBaseConnectorScheduler:
         # consistent with the prompt length used by the scheduler.
         params = request.kv_transfer_params
         if params is not None and params.get("do_remote_decode") and self.need_truncate:
-            truncate_request_for_prefill(request)
+            truncate_request_for_prefill(
+                request,
+                hash_block_size=self.kv_cache_config.hash_block_size,
+                lookahead=self.vllm_config.num_hash_lookahead_tokens,
+            )
 
     def shutdown(self) -> None:
         """Release scheduler-side resources when the engine shuts down."""

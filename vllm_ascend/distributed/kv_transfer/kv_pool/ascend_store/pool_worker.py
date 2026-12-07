@@ -102,8 +102,9 @@ DRAIN_QUEUED_SAVES_TIMEOUT_S = 60.0
 DRAIN_QUEUED_SAVES_POLL_INTERVAL_S = 1.0
 
 
-class KVPoolWorker:
-    # The main class for the cache engine.
+class BaseKVPoolWorker(ABC):
+    """Common cache registration, metadata, lookup, and lifecycle for pool workers."""
+
     shared_pool = None
 
     def __init__(
@@ -477,56 +478,7 @@ class KVPoolWorker:
         if kv_event_config and kv_event_config.enable_kv_cache_events:
             self.enable_kv_events = True
 
-    def _init_state_vars(self) -> None:
-        self.kv_send_thread: KVTransferThread | None = None
-        self.kv_recv_thread: KVTransferThread | None = None
-        self._previous_save_batch: KVCacheStoreBatch | None = None
-        self._transfer_threads_started = False
-        self.external_slot_release_waiter: Callable[[int], None] | None = None
-
-    def _init_cache_layout(self) -> None:
-        self.physical_layer_to_group_layers: dict[int, list[tuple[int, int]]] = {}
-        self._global_to_local_layer: dict[int, int] = {}
-        if self.kv_cache_config is None:
-            return
-        physical_layers = {
-            self._extract_physical_layer_index(layer_name)
-            for group in self.kv_cache_config.kv_cache_groups
-            for layer_name in group.layer_names
-        }
-        self._global_to_local_layer = {
-            global_layer: local_layer for local_layer, global_layer in enumerate(sorted(physical_layers))
-        }
-        self.num_layers = max(self.num_layers, len(physical_layers))
-        if self.num_kv_cache_groups > 1:
-            for group_id, group in enumerate(self.kv_cache_config.kv_cache_groups):
-                if group_id not in self.cacheable_group_ids:
-                    continue
-                local_layers = sorted(
-                    {
-                        self._global_to_local_layer[self._extract_physical_layer_index(name)]
-                        for name in group.layer_names
-                    }
-                )
-                for layer_index, local_layer in enumerate(local_layers):
-                    self.physical_layer_to_group_layers.setdefault(local_layer, []).append((group_id, layer_index))
-
-    def _group_pp_byte_offset(self, group_id: int) -> int:
-        """Keep GVA allocation and transfer origins on the same PP layout."""
-        if getattr(self, "pp_size", 1) == 1 or getattr(self, "use_block_key_layerwise", False):
-            return 0
-        block_lens = self.group_block_len.get(group_id) or []
-        num_layers = int(self.group_num_layers.get(group_id, 0))
-        if not block_lens or num_layers <= 0:
-            return 0
-        per_layer = sum(block_lens) // num_layers
-        return int(getattr(self, "layerwise_key_layer_offset", 0)) * per_layer
-
-    def shutdown(self) -> None:
-        if self._closed:
-            return
-        if self.shared_pool is not None:
-            self.shared_pool.close()
+    def _stop_transfer_threads(self) -> None:
         threads = [thread for thread in (self.kv_send_thread, self.kv_recv_thread) if thread is not None]
         for thread in threads:
             thread.stop()
@@ -537,6 +489,8 @@ class KVPoolWorker:
     def shutdown(self) -> None:
         if self._closed:
             return
+        if self.shared_pool is not None:
+            self.shared_pool.close()
         self._stop_transfer_threads()
         self.m_store.close()
         self._closed = True
@@ -858,11 +812,36 @@ class KVPoolWorker:
         if self.shared_pool is not None:
             self.shared_pool.register(kv_caches)
             return
-        draft_names = getattr(self, "_dspark_draft_layer_names", ())
-        draft_caches = {name: cache for name, cache in kv_caches.items() if name in draft_names}
-        if draft_names:
-            kv_caches = {name: cache for name, cache in kv_caches.items() if name not in draft_names}
-        _, first_kv_cache_tuple = next(iter(kv_caches.items()))
+        if self.use_recoverssm:
+            kv_caches = self._recoverssm_store_caches(kv_caches)
+        excluded_layer_names = None
+        self._transfer_layout = None
+        if has_hisparse_cache_layout(self.kv_cache_config):
+            assert self.kv_cache_config is not None
+            self._transfer_layout, kv_caches, excluded_layer_names = plan_hisparse_store_views(
+                self.kv_cache_config,
+                kv_caches,
+                self.vllm_config.compilation_config.static_forward_context,
+                self._as_cache_tuple,
+                self._get_storage_key,
+            )
+        self._set_num_blocks(kv_caches)
+        self._register_kv_caches(kv_caches, excluded_layer_names=excluded_layer_names)
+
+    def _set_num_blocks(self, kv_caches: dict[str, torch.Tensor]) -> None:
+        if self.kv_cache_config is not None:
+            self.num_blocks = self.kv_cache_config.num_blocks
+        else:
+            first_cache = self._as_cache_tuple(next(iter(kv_caches.values())))[0]
+            self.num_blocks = first_cache.shape[0]
+
+    def _register_kv_caches(
+        self,
+        kv_caches: dict[str, torch.Tensor],
+        auxiliary_caches: dict[str, torch.Tensor] | None = None,
+        excluded_layer_names: set[str] | None = None,
+    ) -> None:
+        first_name, first_kv_cache_tuple = next(iter(kv_caches.items()))
         first_kv_cache_tuple = self._as_cache_tuple(first_kv_cache_tuple)
         first_kv_cache = first_kv_cache_tuple[0]
         logger.info("num_blocks: %s", self.num_blocks)
@@ -1106,6 +1085,8 @@ class KVPoolWorker:
         Join first so a put already on the send thread cannot land after
         ``remove_all`` and repopulate the pool with the previous weights.
         """
+        if self.shared_pool is not None:
+            raise RuntimeError("Shared pool reset requires a new cache_prefix; global deletion is not allowed")
         if self.kv_send_thread is not None:
             self.kv_send_thread.request_queue.join()
         self.m_store.remove_all()
@@ -1540,6 +1521,10 @@ class KVPoolWorker:
         return []
 
     def build_connector_worker_meta(self) -> AscendStoreKVConnectorWorkerMetadata | None:
+        if self.shared_pool is not None:
+            events = self.shared_pool.completed_events
+            self.shared_pool.completed_events = {}
+            return AscendStoreKVConnectorWorkerMetadata(events) if events else None
         if isinstance(self.kv_send_thread, KVCacheStoreSendingThread):
             if ce := self.kv_send_thread.get_completed_events():
                 return AscendStoreKVConnectorWorkerMetadata(ce)
@@ -2126,65 +2111,6 @@ class KVPoolWorker(BaseKVPoolWorker):
             return False
         return True
 
-    def get_finished(self, finished_req_ids: set[str], meta: AscendConnectorMetadata) -> tuple[set[str], set[str]]:
-        if self.kv_send_thread is not None:
-            send_thread = self.kv_send_thread
-            for req_id in meta.preempted_req_ids:
-                if isinstance(send_thread, (KVCacheStoreSendingThread, KVCacheStoreLayerSendingThread)):
-                    send_thread.delete_finished_stored_request(req_id)
-                if isinstance(send_thread, KVCacheStoreSendingThread):
-                    send_thread.reset_saved_request(req_id)
-                    self._retired_store_req_ids.discard(req_id)
-            if isinstance(send_thread, KVCacheStoreSendingThread):
-                for req_id in finished_req_ids:
-                    if send_thread.is_stored_request(req_id):
-                        self._retired_store_req_ids.add(req_id)
-                    else:
-                        send_thread.reset_saved_request(req_id)
-                        self._retired_store_req_ids.discard(req_id)
-                for req_id in self._retired_store_req_ids.copy():
-                    if not send_thread.is_stored_request(req_id):
-                        send_thread.reset_saved_request(req_id)
-                        self._retired_store_req_ids.discard(req_id)
-            self.kv_send_thread.discard_finished_requests(meta.preempted_req_ids)
-            # Saves complete synchronously in wait_for_save(), so the scheduler
-            # never waits for a request-level finished_sending notification.
-            self.kv_send_thread.get_and_clear_finished_requests()
-            done_sending: set[str] = set()
-        else:
-            done_sending = set()
-
-        done_recving = set()
-        if self.kv_recv_thread is not None:
-            self.kv_recv_thread.discard_finished_requests(meta.preempted_req_ids)
-            if self.load_async and not self.use_layerwise:
-                done_recving = self.kv_recv_thread.get_and_clear_finished_requests(meta.loading_req_ids)
-
-        logger.debug(
-            "Number of completed KV cache send requests: %d, receive requests: %d, tp_rank:%d",
-            len(done_sending),
-            len(done_recving),
-            self.tp_rank,
-        )
-        return done_sending, done_recving
-
-    def ensure_store_initialized(self) -> None:
-        ensure_initialized = getattr(self.m_store, "ensure_initialized", None)
-        if ensure_initialized is not None:
-            ensure_initialized()
-
-    def reset_store(self) -> None:
-        """Drain queued puts, then wipe the backend.
-
-        Join first so a put already on the send thread cannot land after
-        ``remove_all`` and repopulate the pool with the previous weights.
-        """
-        if self.shared_pool is not None:
-            raise RuntimeError("Shared pool reset requires a new cache_prefix; global deletion is not allowed")
-        if self.kv_send_thread is not None:
-            self.kv_send_thread.request_queue.join()
-        self.m_store.remove_all()
-
     def _build_lookup_keys(
         self,
         token_len: int,
@@ -2201,359 +2127,3 @@ class KVPoolWorker(BaseKVPoolWorker):
             starts.append(start)
             ends.append(end)
         return keys, starts, ends
-
-    def lookup(
-        self,
-        token_len: int,
-        block_hashes: list[BlockHash],
-        kv_cache_group_ids: list[int] | None = None,
-        use_layerwise: bool = False,
-    ) -> int:
-        """
-        Checks the existence of KV cache of the tokens from the cache engine.
-        :param tokens: the input tokens, with shape [seq_len]
-        :return: An int indicating how many prefix tokens are cached.
-        """
-        try:
-            hits = []
-            kv_cache_group_ids = kv_cache_group_ids or [0]
-            coordinator_hit = (
-                None
-                if use_layerwise
-                else self._lookup_with_coordinator(
-                    token_len,
-                    block_hashes,
-                    kv_cache_group_ids,
-                    include_all_ranks=False,
-                )
-            )
-            if coordinator_hit is not None:
-                return coordinator_hit
-            for group_id in kv_cache_group_ids:
-                keys, starts, ends = self._build_lookup_keys(token_len, block_hashes, group_id)
-
-                if not keys:
-                    hits.append(0)
-                    continue
-
-                res = self.m_store.exists(keys)  # type: ignore[assignment]
-
-                if use_layerwise:
-                    res = self.check_all_layers_exists(
-                        res,
-                        getattr(self, "layerwise_key_layers", 0) or self.num_layers,
-                    )
-                if group_id < len(self.group_uses_align_state) and self.group_uses_align_state[group_id]:
-                    hit_end = 0
-                    for index in range(len(ends) - 1, -1, -1):
-                        if (
-                            res[index] == 1  # type: ignore[index]
-                            and ends[index] % self.cache_transfer_granularity == 0
-                        ):
-                            hit_end = ends[index]
-                            break
-                else:
-                    hit_end = ends[-1]
-                    for index, value in enumerate(res):  # type: ignore[arg-type]
-                        if value != 1:
-                            hit_end = 0
-                            for hit_index in range(index, 0, -1):
-                                if starts[hit_index] % self.cache_transfer_granularity == 0:
-                                    hit_end = starts[hit_index]
-                                    break
-                            break
-                hits.append(hit_end)
-        except Exception as e:
-            logger.error(
-                "Remote connection failed in get_common_prefix_length. type=%s, error=%s. "
-                "Check network and remote store.",
-                type(e).__name__,
-                e,
-            )
-            return 0
-        return min(hits) if hits else 0
-
-    def _get_group_num_kv_heads(self, group_id: int) -> int:
-        if self.use_mla or self.use_sparse:
-            return 1
-        if group_id < len(self.group_uses_align_state) and self.group_uses_align_state[group_id]:
-            return 1
-        return self.num_kv_head
-
-    def get_group_tp_size(self, kv_cache_group_id: int):
-        if self.use_kvpp:
-            return self.tp_size * self.pcp_size
-        if self.tp_mismatch:
-            return self.effective_tp_size
-        if self.group_uses_align_state[kv_cache_group_id]:
-            return self.tp_size
-        return min(self.tp_size, self._get_group_num_kv_heads(kv_cache_group_id))
-
-    @staticmethod
-    def _replace_key_field(key: str, field: str, value: int) -> str:
-        marker = f"@{field}:"
-        start = key.find(marker)
-        if start < 0:
-            return key
-        value_start = start + len(marker)
-        value_end = key.find("@", value_start)
-        if value_end < 0:
-            value_end = len(key)
-        return f"{key[:value_start]}{value}{key[value_end:]}"
-
-    def _expand_lookup_keys_by_rank(self, keys: list[str], group_id: int) -> list[str]:
-        # PCP replicas share keys; expand only the physical KV partitions.
-        expanded: list[str] = []
-        num_head_or_tp_ranks = self.get_group_tp_size(group_id)
-        # Keep each rank shard's block/layer keys contiguous to match
-        # lookup_scheduler()'s [rank_shard][block] result slicing.
-        for pp_rank in range(self.pp_size):
-            for dcp_rank in range(self.dcp_size):
-                for head_or_tp_rank in range(num_head_or_tp_ranks):
-                    for key in keys:
-                        rank_key = self._replace_key_field(key, "dcp", dcp_rank)
-                        rank_key = self._replace_key_field(rank_key, "head_or_tp_rank", head_or_tp_rank)
-                        expanded.append(self._replace_key_field(rank_key, "pp_rank", pp_rank))
-        return expanded
-
-    def _expand_lookup_key_variants(self, key: str, group_id: int, include_all_ranks: bool) -> list[str]:
-        if not include_all_ranks:
-            return [key]
-        return self._expand_lookup_keys_by_rank([key], group_id)
-
-    def _lookup_with_coordinator(
-        self,
-        token_len: int,
-        block_hashes: list[BlockHash],
-        kv_cache_group_ids: list[int],
-        include_all_ranks: bool,
-        hbm_hit_tokens: int = 0,
-    ) -> int | None:
-        if self.cache_coordinator is None:
-            return None
-        if sorted(kv_cache_group_ids) != list(range(self.num_kv_cache_groups)):
-            return None
-        coordinator = self.cache_coordinator
-
-        def query_group_hits(
-            group_id: int,
-            group_block_hashes: Sequence[BlockHash | str],
-            lookup_mask: Sequence[bool] | None,
-        ) -> list[BlockHash | str]:
-            group_block_size = coordinator.group_effective_block_sizes[group_id]
-            present: list[BlockHash | str] = []
-            lookup_start = hbm_hit_tokens // group_block_size * group_block_size
-
-            keys: list[str] = []
-            chunk_hashes: list[BlockHash | str] = []
-            variant_counts: list[int] = []
-            for _, _, key_string, chunk_hash in self.token_database.process_token_key_strings(
-                token_len,
-                block_hashes,
-                mask_num=lookup_start,
-                kv_cache_group_id=group_id,
-                chunk_mask=lookup_mask,
-            ):
-                variants = self._expand_lookup_key_variants(key_string, group_id, include_all_ranks)
-                keys.extend(variants)
-                chunk_hashes.append(chunk_hash)
-                variant_counts.append(len(variants))
-
-            if keys:
-                res = self.m_store.exists(keys)  # type: ignore[assignment]
-                offset = 0
-                for chunk_hash, count in zip(chunk_hashes, variant_counts, strict=True):
-                    values = res[offset : offset + count]  # type: ignore[index]
-                    if values and all(value == 1 for value in values):
-                        present.append(chunk_hash)
-                    offset += count
-
-            logger.debug(
-                "KV pool coordinator lookup group=%d token_len=%d keys=%d exists_chunks=%d sample_keys=%s",
-                group_id,
-                token_len,
-                len(keys),
-                len(present),
-                keys[:3],
-            )
-            return present
-
-        return coordinator.find_reachable_hit_tokens(
-            block_hashes,
-            token_len,
-            query_group_hits,
-            log_context="KV pool coordinator lookup",
-            hbm_hit_tokens=hbm_hit_tokens,
-        )
-
-    def lookup_scheduler(
-        self,
-        token_len: int,
-        block_hashes: list[BlockHash],
-        kv_cache_group_ids: list[int] | None = None,
-        use_layerwise: bool = False,
-        hbm_hit_tokens: int = 0,
-    ) -> int:
-        """
-        Checks the existence of KV cache of the tokens from the cache engine.
-        :param tokens: the input tokens, with shape [seq_len]
-        :return: An int indicating how many prefix tokens are cached.
-        """
-        if self.shared_pool is not None:
-            return self.shared_pool.lookup(token_len, block_hashes)
-        try:
-            hits: list[list[int]] = []
-            max_hit_position = self.max_model_len
-            kv_cache_group_ids = kv_cache_group_ids or [0]
-            coordinator_hit = (
-                None
-                if use_layerwise
-                else self._lookup_with_coordinator(
-                    token_len,
-                    block_hashes,
-                    kv_cache_group_ids,
-                    include_all_ranks=True,
-                    hbm_hit_tokens=hbm_hit_tokens,
-                )
-            )
-            if coordinator_hit is not None:
-                return coordinator_hit
-            for group_id in kv_cache_group_ids:
-                keys, starts, ends = self._build_lookup_keys(token_len, block_hashes, group_id)
-
-                if not keys:
-                    return 0
-
-                multi_tp_keys = self._expand_lookup_keys_by_rank(keys, group_id)
-                num_ranks = len(multi_tp_keys) // len(keys)
-                res = self.m_store.exists(multi_tp_keys)  # type: ignore[assignment]
-                num_block = len(keys)
-                if use_layerwise:
-                    res = self.check_all_layers_exists(
-                        res,
-                        getattr(self, "layerwise_key_layers", 0) or self.num_layers,
-                    )
-                    num_block = len(keys) // (getattr(self, "layerwise_key_layers", 0) or self.num_layers)
-                multi_tp_values = [
-                    res[i * num_block : (i + 1) * num_block]  # type: ignore[index]
-                    for i in range(num_ranks)
-                ]
-                logger.debug(
-                    "KV pool lookup request token_len=%d group=%d keys=%d multi_tp_keys=%d "
-                    "exists_count=%d/%d exists_sample=%s sample_keys=%s",
-                    token_len,
-                    group_id,
-                    len(keys),
-                    len(multi_tp_keys),
-                    sum(1 for value in res if value == 1),  # type: ignore[union-attr]
-                    len(res),
-                    list(res[: min(12, len(res))]),  # type: ignore[index]
-                    multi_tp_keys[:3],
-                )
-                if group_id < len(self.group_uses_align_state) and self.group_uses_align_state[group_id]:
-                    group_hits = self.find_all_discontinuous_hit_positions(
-                        multi_tp_values, ends, num_block, max_hit_position, self.cache_transfer_granularity
-                    )
-                else:
-                    group_hits = self.find_all_continuous_hit_positions(
-                        multi_tp_values, ends, num_block, max_hit_position, self.cache_transfer_granularity
-                    )
-                if not group_hits:
-                    return 0
-                max_hit_position = min(max_hit_position, group_hits[-1])
-                hits.append(group_hits)
-                logger.debug(
-                    "KV pool scheduler lookup group=%d keys=%d hit=%d token_len=%d",
-                    group_id,
-                    len(keys),
-                    max_hit_position,
-                    token_len,
-                )
-        except Exception as e:
-            logger.error(
-                "Remote connection failed in lookup. type=%s, error=%s. Check network and remote store.",
-                type(e).__name__,
-                e,
-            )
-            return 0
-        final_hits = self._max_intersection_hit_position(hits)
-        logger.debug(
-            "KV pool scheduler lookup final token_len=%d groups=%s hit=%d",
-            token_len,
-            kv_cache_group_ids,
-            final_hits,
-        )
-        return final_hits
-
-    @staticmethod
-    def _max_intersection_hit_position(hits: list[list[int]]) -> int:
-        """
-        For all attention groups, treat the position of the maximum common hit as the final hit position
-        """
-        if not hits:
-            return 0
-        common_elements = set(hits[0]).intersection(*hits[1:])
-        if not common_elements:
-            return 0
-        return max(common_elements)
-
-    def check_all_layers_exists(self, res: list[int], num_layers: int) -> list[int]:
-        total_chunks = len(res) // num_layers
-        result = []
-
-        for chunk_idx in range(total_chunks):
-            start = chunk_idx * num_layers
-            end = start + num_layers
-            chunk = res[start:end]
-            result.append(1 if all(x == 1 for x in chunk) else 0)
-
-        return result
-
-    @staticmethod
-    def find_all_discontinuous_hit_positions(
-        arr, ends, num_blocks: int, max_hit_position: int, cache_transfer_granularity: int
-    ) -> list[int]:
-        """
-        For mamba attn, there will be some uncached null blocks, we just collect all hit positions,
-        and use the last position as final hit position
-        """
-        hits: list[int] = []
-        for i in range(num_blocks):
-            if ends[i] > max_hit_position:
-                break
-            if all(row[i] == 1 for row in arr):
-                if ends[i] % cache_transfer_granularity == 0:
-                    hits.append(ends[i])
-        return hits
-
-    @staticmethod
-    def find_all_continuous_hit_positions(
-        arr, ends, num_blocks: int, max_hit_position: int, cache_transfer_granularity: int
-    ) -> list[int]:
-        hits: list[int] = []
-        for i in range(num_blocks):
-            if ends[i] > max_hit_position:
-                break
-            if all(row[i] == 1 for row in arr):
-                if ends[i] % cache_transfer_granularity == 0:
-                    hits.append(ends[i])
-            else:
-                break
-        return hits
-
-    def get_kv_events(self) -> list[BlockStored]:
-        if self.enable_kv_events and self.kv_send_thread is not None:
-            # collect store kv events form sending thread
-            events = self.kv_send_thread.get_kv_events()
-            return events
-        return []
-
-    def build_connector_worker_meta(self) -> AscendStoreKVConnectorWorkerMetadata | None:
-        if self.shared_pool is not None:
-            events = self.shared_pool.completed_events
-            self.shared_pool.completed_events = {}
-            return AscendStoreKVConnectorWorkerMetadata(events) if events else None
-        if isinstance(self.kv_send_thread, KVCacheStoreSendingThread):
-            if ce := self.kv_send_thread.get_completed_events():
-                return AscendStoreKVConnectorWorkerMetadata(ce)
-        return None

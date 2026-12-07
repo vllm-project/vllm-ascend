@@ -242,12 +242,12 @@ class LookupKeyServer:
                                 kv_group_ids,
                                 result.hit_length,
                             )
-                            response = result.to_bytes(4, "big")
+                            response = self.encoder.encode((result.hit_length, result.tail_key_boundaries))
                         elif msg_type == DESCRIBE_SHARED_GROUPS_MSG:
                             shared = self.pool_worker.shared_pool
                             if shared is None:
                                 raise ValueError("Shared pool is not enabled")
-                            response = json.dumps(shared.describe_groups()).encode()
+                            response = [json.dumps(shared.describe_groups()).encode()]
                         elif msg_type == RESET_MSG:
                             self.pool_worker.reset_store()
                             logger.info("AscendStore reset via remove_all succeeded.")

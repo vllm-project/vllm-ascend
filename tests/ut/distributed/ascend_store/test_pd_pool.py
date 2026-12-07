@@ -114,14 +114,11 @@ def test_pd_forwards_pool_checkpoint_completion_and_releases_pins():
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
 
     scheduler = object.__new__(KVPoolScheduler)
-    scheduler.use_hybrid = True
-    scheduler.use_layerwise = False
-    scheduler.num_speculative_blocks_by_group = {0: 1}
-    scheduler.sending_event_id = 0
-    scheduler.sending_events = {}
-    scheduler.sending_blocks = {}
-    scheduler._expected_worker_count = 8
-    scheduler._loading_req_ids = set()
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.in_flight_save_blocks import InFlightSaveBlockTracker
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import BoundaryPut, ReqMeta
+
+    scheduler.cache_coordinator = None
+    scheduler._in_flight_save_blocks = InFlightSaveBlockTracker(8)
     blocks = [SimpleNamespace(ref_cnt=1) for _ in range(3)]
 
     def touch(items):
@@ -133,8 +130,14 @@ def test_pd_forwards_pool_checkpoint_completion_and_releases_pins():
             block.ref_cnt -= 1
 
     scheduler._block_pool = SimpleNamespace(blocks=blocks, touch=touch, free_blocks=free)
-    meta = SimpleNamespace(can_save=True, block_ids_by_group=[[1, 2]], event_id=None)
-    scheduler.touch_sending_mamba_blocks(meta)
+    meta = ReqMeta(
+        req_id="checkpoint",
+        token_len_chunk=0,
+        can_save=True,
+        block_ids_by_group=[[1, 2]],
+        boundary_puts=[BoundaryPut(0, 1, 16)],
+    )
+    scheduler.retain_blocks_for_save(meta)
     assert blocks[1].ref_cnt == 2
     assert blocks[2].ref_cnt == 1  # speculative scratch must stay exclusive
     connector = object.__new__(LayerwisePoolConnector)
@@ -154,7 +157,7 @@ def test_pd_forwards_pool_checkpoint_completion_and_releases_pins():
         )
         assert blocks[1].ref_cnt == (0 if rank == 7 else 1)
     assert not connector.has_pending_push_work()
-    assert scheduler.sending_blocks == {}
+    assert not scheduler._in_flight_save_blocks.has_tracked_blocks()
 
 
 def request(tokens, **overrides):
@@ -326,7 +329,7 @@ def test_pd_adopts_per_group_attention_hits_and_restores_state():
     config = SimpleNamespace(kv_role="kv_consumer", kv_connector_extra_config={})
     connector._kv_transfer_config = config
     assert connector.supports_divergent_local_hybrid_hits
-    config.kv_connector_extra_config["consumer_is_to_load"] = True
+    config.kv_connector_extra_config["enable_lookup"] = True
     assert not connector.supports_divergent_local_hybrid_hits
     config.kv_role = "kv_producer"
     config.kv_connector_extra_config.clear()
@@ -465,12 +468,17 @@ def test_digest_includes_prefix_salt_and_lora():
 
 def test_scheduler_cpd_contract_and_last_token_recompute():
     pool = MagicMock()
-    pool._request_trackers = {"r": SimpleNamespace(allocated_block_ids_by_group=[[1]])}
+    core_blocks = [[1]]
     pool.build_connector_meta.return_value = step()
     scheduler = PoolPDScheduler(pool)
     req = request([1, 2, 3])
     scheduler.requests["r"] = req
-    output = SimpleNamespace(finished_req_ids=set(), preempted_req_ids=set(), num_scheduled_tokens={"r": 2})
+    output = SimpleNamespace(
+        finished_req_ids=set(),
+        preempted_req_ids=set(),
+        num_scheduled_tokens={"r": 2},
+        kv_connector_block_state=SimpleNamespace(get_block_ids=lambda rid: core_blocks),
+    )
     assert not scheduler.build_connector_meta(output).tails
     req.num_computed_tokens = 2
     output.num_scheduled_tokens["r"] = 1
@@ -513,7 +521,7 @@ def test_scheduler_rejects_unpublished_or_different_handoff():
 def test_preempted_producer_republishes_from_new_blocks_without_retruncating(monkeypatch):
     pool = MagicMock()
     pool.build_connector_meta.return_value = step()
-    pool._request_trackers = {"r": SimpleNamespace(allocated_block_ids_by_group=[[1]])}
+    core_blocks = [[1]]
     scheduler = PoolPDScheduler(pool, need_truncate=True)
     req = request(
         [1, 2, 3], num_prompt_tokens=3, _all_token_ids=[1, 2, 3], update_block_hashes=MagicMock(), max_tokens=1
@@ -523,7 +531,12 @@ def test_preempted_producer_republishes_from_new_blocks_without_retruncating(mon
     monkeypatch.setattr("vllm_ascend.distributed.kv_transfer.pd_pool.scheduler.prompt_digest", digest_fn)
     scheduler.on_new_request(req)
     scheduler.get_num_new_matched_tokens(req, 0)
-    output = SimpleNamespace(finished_req_ids=set(), preempted_req_ids=set(), num_scheduled_tokens={"r": 2})
+    output = SimpleNamespace(
+        finished_req_ids=set(),
+        preempted_req_ids=set(),
+        num_scheduled_tokens={"r": 2},
+        kv_connector_block_state=SimpleNamespace(get_block_ids=lambda rid: core_blocks),
+    )
     first = scheduler.build_connector_meta(output).tails[0]
     assert first.block_ids == [[1]]
     output.preempted_req_ids = {"r"}
@@ -534,7 +547,7 @@ def test_preempted_producer_republishes_from_new_blocks_without_retruncating(mon
     scheduler.on_new_request(req)
     assert req.prompt_token_ids == [1, 2]
     assert req.update_block_hashes.call_count == 1
-    pool._request_trackers["r"].allocated_block_ids_by_group = [[5]]
+    core_blocks = [[5]]
     output.preempted_req_ids = set()
     output.num_scheduled_tokens = {"r": 2}
     retry = scheduler.build_connector_meta(output).tails[0]
@@ -623,6 +636,7 @@ def test_stateful_prefill_reuses_complete_chain_hashes(length, monkeypatch):
         num_tokens=length,
         block_hashes=[],
         update_block_hashes=MagicMock(),
+        _prompt_embeds_per_block_hashes={},
         max_tokens=32,
     )
     req.block_hashes.extend(hasher(req))
@@ -634,6 +648,7 @@ def test_stateful_prefill_reuses_complete_chain_hashes(length, monkeypatch):
     req.update_block_hashes.assert_not_called()
     full_recompute = request(
         req.prompt_token_ids,
+        _all_token_ids=req.prompt_token_ids,
         num_tokens=req.num_tokens,
         block_hashes=[],
     )
@@ -649,6 +664,7 @@ def test_stateful_prefill_preserves_original_identity_and_is_idempotent(length):
         num_prompt_tokens=length,
         _all_token_ids=tokens.copy(),
         update_block_hashes=MagicMock(),
+        _prompt_embeds_per_block_hashes={},
         max_tokens=32,
     )
     digest = prompt_digest(req)
@@ -696,6 +712,7 @@ def test_pd_circular_state_copies_payload_without_padding(monkeypatch, layerwise
             dtype=torch.float32,
             sliding_window=4,
             compress_ratio=4,
+            ring_capacity=4,
         )
         backing = torch.full((3, 40), -9.0)
         cache = backing.as_strided((3, 4, 6), (40, 6, 1))
@@ -958,10 +975,12 @@ def test_shared_read_leases_roll_back_only_confirmed_acquisitions():
     with pytest.raises(RuntimeError, match="incomplete"):
         io.hold_keys(("acquired", "missing", "unknown"), 60000)
     backend.batch_remove_lease.assert_called_once_with(["acquired"])
-    backend.batch_add_lease.side_effect = [[0, -3101, -3102], [0]]
+    backend.batch_add_lease.reset_mock()
+    backend.batch_add_lease.return_value = [0, -3101, -3102]
     with pytest.raises(RuntimeError, match="-3102"):
         io.hold_keys(("acquired", "k@partial_45_x", "missing"), 60000)
-    backend.batch_remove_lease.assert_called_with(["acquired", "k@partial_45_x"])
+    backend.batch_add_lease.assert_called_once_with(["acquired", "k@partial_45_x", "missing"], 60000)
+    backend.batch_remove_lease.assert_called_with(["acquired"])
 
 
 def test_multi_connector_routes_only_the_pool_producer_failures():

@@ -31,6 +31,7 @@ class PoolPDScheduler:
         store_tp=None,
         handoff_schema=None,
         request_hash_block_size=None,
+        hash_lookahead=0,
     ):
         if type(mtp_tokens) is not int or mtp_tokens < 0:
             raise ValueError("Pool PD requires a nonnegative speculative token count")
@@ -46,6 +47,7 @@ class PoolPDScheduler:
         self.transfer_mtp = transfer_mtp
         self.need_truncate = need_truncate
         self.request_hash_block_size = request_hash_block_size
+        self.hash_lookahead = hash_lookahead
         self.original_prompts = {}
         self.requests = {}
         self.receives = {}
@@ -60,7 +62,9 @@ class PoolPDScheduler:
         if self.need_truncate and params.get("do_remote_decode"):
             if request.request_id not in self.original_prompts:
                 self.original_prompts[request.request_id] = (len(request.prompt_token_ids), prompt_digest(request))
-            truncate_request_for_prefill(request, hash_block_size=self.request_hash_block_size)
+            truncate_request_for_prefill(
+                request, hash_block_size=self.request_hash_block_size, lookahead=self.hash_lookahead
+            )
 
     def get_num_new_matched_tokens(self, request, num_computed_tokens):
         self.requests[request.request_id] = request

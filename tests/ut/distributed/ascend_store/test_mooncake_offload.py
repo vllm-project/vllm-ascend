@@ -590,6 +590,7 @@ def test_layerwise_prefill_keeps_checkpoint_for_partial_tail(monkeypatch, offloa
     )
     scheduler = SimpleNamespace(
         layerwise_offload=offload,
+        shared_pool_enabled=False,
         _get_last_chunk_tokens_num=lambda tokens: len(tokens) // 128 * 128,
         cache_transfer_granularity=128,
         _discard_partial_chunks=True,

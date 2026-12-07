@@ -224,21 +224,10 @@ class KVTransferThread(threading.Thread):
 
         # direction: 0/SMEMB_COPY_L2G = save (write), 1/SMEMB_COPY_G2L = load (read)
         dir_name = "save(L2G)" if direction == 0 else "load(G2L)" if direction == 1 else f"dir{direction}"
-        logger.debug(
-            "[KVPOOL] batch_copy %s gvas=%d total_bytes=%d",
-            dir_name,
-            len(gvas),
-            int(sizes.sum()) if len(sizes) else 0,
-        )
-
-        max_transfer_addrs = 0
-        if max_transfer_blocks > 0:
-            # Shared StoreLayerTask uses planned ranges and has no legacy group 0.
-            # Resolve legacy address counts only when this copy path needs them.
-            max_transfer_addrs = max_transfer_blocks * len(self.token_database.group_block_len[0])
-        if max_transfer_addrs <= 0:
-            max_transfer_addrs = len(gvas)
-
+        gva_list, size_list = gvas.tolist(), sizes.tolist()
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug("[KVPOOL] batch_copy %s gvas=%d total_bytes=%d", dir_name, len(gvas), sizes.sum())
+            logger.debug("[KVPOOL] batch_copy %s gvas=%s sizes=%s", dir_name, gva_list, size_list)
         assert self.m_store.store is not None
         res = self.m_store.store.batch_copy(gva_list, addrs.tolist(), size_list, direction)
         if res != 0:

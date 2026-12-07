@@ -757,14 +757,7 @@ class KVCacheStoreLayerSendingThread(KVCacheStoreLayerSendingThreadBase):
             self.request_queue.task_done()
 
     def _send_layer_vectors(self, gvas, addresses, sizes):
-        return self._batch_copy_with_limits(
-            gvas,
-            addresses,
-            sizes,
-            0,
-            self.max_transfer_blocks,
-            self.max_transfer_bytes,
-        )
+        return self._batch_copy(gvas, addresses, sizes, 0)
 
     def _copy_gva_layers(self, transfer_tasks: list[LayerTransferTask]) -> bool:
         if self.save_disabled.is_set():
@@ -795,7 +788,7 @@ class KVCacheStoreLayerSendingThread(KVCacheStoreLayerSendingThreadBase):
             gvas_array = np.concatenate(all_gvas) if len(all_gvas) > 1 else all_gvas[0]
             addr_array = np.concatenate(all_addrs) if len(all_addrs) > 1 else all_addrs[0]
             size_array = np.concatenate(all_sizes) if len(all_sizes) > 1 else all_sizes[0]
-            res = self._send_layer_vectors(gvas_array, addr_array, size_array)
+            res = self._batch_copy(gvas_array, addr_array, size_array, 0)
             if res != 0:
                 return False
             if self.save_disabled.is_set():
@@ -1029,7 +1022,6 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
             finally:
                 self.layer_load_finished_events[data.layer_id].set()
                 self.request_queue.task_done()
-                self.get_event.set()
             return
         if data.transfer_tasks and data.transfer_tasks[0].use_key_major_ranges:
             self._handle_range_layer_task(data)

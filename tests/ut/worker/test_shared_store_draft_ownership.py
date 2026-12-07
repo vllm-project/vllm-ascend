@@ -21,7 +21,13 @@ def test_actual_ascend_spec_builder_preserves_module_ownership(monkeypatch, kind
         )
     elif kind == "ring":
         source = AscendIndexerKPoolTailSpec(
-            block_size=5, num_kv_heads=1, head_size=256, dtype=torch.float32, sliding_window=4, compress_ratio=4
+            block_size=4,
+            num_kv_heads=1,
+            head_size=256,
+            dtype=torch.float32,
+            sliding_window=4,
+            compress_ratio=4,
+            ring_capacity=5,
         )
     else:
         source = FullAttentionSpec(block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16)
@@ -48,7 +54,7 @@ def test_actual_ascend_spec_builder_preserves_module_ownership(monkeypatch, kind
         parallel_config=SimpleNamespace(
             tensor_parallel_size=1, prefill_context_parallel_size=1, decode_context_parallel_size=1
         ),
-        attention_config=SimpleNamespace(indexer_kv_dtype="auto"),
+        attention_config=SimpleNamespace(indexer_kv_dtype="auto", hisparse_config=None),
         cache_config=SimpleNamespace(cache_dtype="auto", block_size=128),
     )
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_args, **_kwargs: {"owner": layer})

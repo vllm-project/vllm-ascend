@@ -944,15 +944,15 @@ def test_truncate_request_for_prefill_is_idempotent_for_token_ids() -> None:
     )
 
     request.block_hashes = ["full-prompt-hash"]
-    truncate_request_for_prefill(request)
-    truncate_request_for_prefill(request)
+    truncate_request_for_prefill(request, hash_block_size=2)
+    truncate_request_for_prefill(request, hash_block_size=2)
 
     assert request.prompt_token_ids == [1, 2]
     assert request._all_token_ids == [1, 2]
     assert request.num_prompt_tokens == 2
     assert request.max_tokens == 1
     assert request.kv_transfer_params["_p_side_truncated"] is True
-    assert request.block_hashes == [(1, 2)]
+    request.truncate_block_hashes.assert_called_once_with(2, 0)
 
 
 def test_truncate_request_for_prefill_supports_prompt_embeddings() -> None:
@@ -965,7 +965,7 @@ def test_truncate_request_for_prefill_supports_prompt_embeddings() -> None:
         kv_transfer_params={},
     )
 
-    truncate_request_for_prefill(request)
+    truncate_request_for_prefill(request, hash_block_size=2)
 
     assert torch.equal(request.prompt_embeds, prompt_embeds[:2])
     assert request.num_prompt_tokens == 2

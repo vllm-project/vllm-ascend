@@ -56,6 +56,7 @@ class LayerwisePoolConnector(KVConnectorBase_V1, SupportsHMA):
                 pool_scheduler,
                 need_truncate=groups["stateful"],
                 request_hash_block_size=hash_block_size,
+                hash_lookahead=vllm_config.num_hash_lookahead_tokens,
                 handoff_ttl_s=handoff_ttl_s,
                 local_tp=vllm_config.parallel_config.tensor_parallel_size,
                 store_tp=vllm_config.kv_transfer_config.kv_connector_extra_config["store_tp_size"],
@@ -87,9 +88,7 @@ class LayerwisePoolConnector(KVConnectorBase_V1, SupportsHMA):
         # when attention has a longer local hit. Ordinary pool prefix loads
         # still require the cache groups to agree on a common boundary.
         config = self._kv_transfer_config
-        return config.kv_role == "kv_consumer" and not config.kv_connector_extra_config.get(
-            "consumer_is_to_load", False
-        )
+        return config.kv_role == "kv_consumer" and not config.kv_connector_extra_config.get("enable_lookup", False)
 
     @classmethod
     def requires_piecewise_for_cudagraph(cls, extra_config):
