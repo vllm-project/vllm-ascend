@@ -742,14 +742,28 @@ class AscendIndexerKPoolTailMetadataBuilder(AttentionMetadataBuilder):
         # FULL decode replay uses a descriptor with a bounded query width.
         # The kernel reserves R - 1 slots for history before the first query.
         safe_query_bound = self.block_size - self._pool_size + 1
+        # A short prefill chunk can satisfy the query-width bound too. The
+        # fused update writes the speculative rollback ring and is only
+        # validated for decode batches, so mixed/prefill batches use CANN.
+        # Use the per-request phase mask instead of attn_state: MRv2 tags
+        # MTP verify batches as ChunkedPrefill when chunked prefill is on.
+        if pcp_context is not None:
+            has_prefill = has_requests_to_run_as_prefill(pcp_context.global_batch)
+        else:
+            is_prefilling = getattr(common_attn_metadata, "is_prefilling", None)
+            has_prefill = bool(is_prefilling is not None and is_prefilling[:num_reqs].any())
+        decode_query_bound = (
+            safe_query_bound
+            if not has_prefill
+            and getattr(write_common, "max_query_len", self.block_size) <= safe_query_bound
+            else 0
+        )
         return AscendIndexerKPoolTailMetadata(
             block_table=block_table,
             slot_mapping=slot_mapping,
             block_size=self.block_size,
             cann_inputs=cann_inputs,
-            decode_query_bound=(
-                safe_query_bound if getattr(write_common, "max_query_len", self.block_size) <= safe_query_bound else 0
-            ),
+            decode_query_bound=decode_query_bound,
             write_block_table=write_common.block_table_tensor[: write_common.num_reqs, :1],
             write_slot_mapping=write_common.slot_mapping[: write_common.num_input_tokens],
         )

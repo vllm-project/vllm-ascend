@@ -344,6 +344,47 @@ def test_bound_cache_resolves_complete_tuple_for_virtual_engine(monkeypatch):
 
 
 @pytest.mark.parametrize(
+    "max_query_len,is_prefilling,expected",
+    [
+        pytest.param(4, torch.zeros(2, dtype=torch.bool), 5, id="decode-only"),
+        pytest.param(4, torch.tensor([False, True]), 0, id="mixed-prefill-decode"),
+        pytest.param(4, torch.ones(2, dtype=torch.bool), 0, id="prefill"),
+        pytest.param(4, torch.tensor([False, False, True, True]), 5, id="padded-prefill-ignored"),
+        pytest.param(9, torch.zeros(2, dtype=torch.bool), 0, id="above-query-bound"),
+    ],
+)
+def test_tail_builder_gates_fused_keypool_on_request_phase(
+    monkeypatch, max_query_len, is_prefilling, expected
+):
+    builder = backend_module.AscendIndexerKPoolTailMetadataBuilder.__new__(
+        backend_module.AscendIndexerKPoolTailMetadataBuilder
+    )
+    builder.block_size = 8
+    builder._pool_size = 4
+    builder._page_rows = 1
+    builder._lookahead = True
+    builder._max_num_metadata_reqs = 4
+    builder._tail_inputs = {}
+    builder.device = torch.device("cpu")
+    builder.is_pcp_decode_sharded = False
+    slot_mapping = torch.full((8,), -1, dtype=torch.int64)
+    common = SimpleNamespace(
+        num_reqs=2,
+        num_input_tokens=8,
+        num_actual_tokens=8,
+        slot_mapping=slot_mapping,
+        block_table_tensor=torch.tensor([[0], [1]], dtype=torch.int32),
+        pcp_context=None,
+        max_query_len=max_query_len,
+        is_prefilling=is_prefilling,
+    )
+    fused_module = SimpleNamespace(build_tail_inputs=MagicMock(return_value=SimpleNamespace()))
+    with patch.dict("sys.modules", {"vllm_ascend.ops.triton.glm5_next_cann_keypool": fused_module}):
+        metadata = builder.build(0, common)
+    assert metadata.decode_query_bound == expected
+
+
+@pytest.mark.parametrize(
     "device,batch,query,padding,cache_dtype,safe_ring,expect_fused",
     [
         pytest.param(AscendDeviceType.A2, 1, 8, 0, torch.bfloat16, True, True, id="a2-bf16"),
