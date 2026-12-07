@@ -101,8 +101,10 @@ For the CANN fused TopK producer, sparse indices are already contiguous int32,
 with an ascending valid prefix and -1 padding. The metadata builder prepares
 each row's count as `min(topk, ceil((context_length + query_offset + 1) / 128))`
 from existing CPU sequence metadata. It copies counts into persistent device
-buffers once per batch and reuses them across layers. Different TopK widths
-have separate buffers. There is no additional device-to-host read or per-layer
+buffers once per batch and reuses them across layers. When pinned memory is
+available, each batch owns a distinct pinned host allocation retained by its
+metadata until the asynchronous copy can finish. Different TopK widths have
+separate device buffers. There is no additional device-to-host read or per-layer
 count reduction. Host count construction and its once-per-batch host-to-device
 copy must be included when benchmarking the complete path.
 
@@ -113,9 +115,10 @@ existing count/normalization fallback. The fast path does not sort or count
 indices between IndexScore and UnionSparseGen. UnionSparseGen remains necessary
 to build the union and its exact per-query causal mask before GBSA.
 
-The following A5 tests check the real CANN count/sorting contract, unchanged
-Union indices/counts/masks, attention output, and warmed graph replay. They are
-hardware tests; CPU mocks alone do not establish that contract or a speedup.
+The Union tests check the real CANN count/sorting contract, unchanged Union
+indices/counts/masks, attention output, and warmed graph replay on supported
+NPUs. BF16 coverage runs on A3 and A5; FP8 coverage and the FP8-query producer
+tests require A5. CPU mocks alone do not establish that contract or a speedup.
 
 ```bash
 pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_minimax_union_prefill.py

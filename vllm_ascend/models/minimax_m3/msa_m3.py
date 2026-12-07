@@ -23,6 +23,7 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.parameter import BasevLLMParameter, BlockQuantScaleParameter
+from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backend import (
     AttentionBackend,
@@ -829,6 +830,7 @@ class AscendMiniMaxM3SparsePrefillMetadata:
     cu_seqlens_q_int64: torch.Tensor | None = None
     union_gbsa_metadata: dict[tuple[int, int], torch.Tensor] | None = None
     union_topk_counts: dict[int, torch.Tensor] | None = None
+    union_topk_counts_cpu: dict[int, torch.Tensor] | None = None
 
 
 @dataclass
@@ -898,6 +900,7 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
             for topk in {topk for _, topk in union_configs}
             if _USE_ASCENDC_INDEX_SCORE_PREFILL and _can_use_index_score_topk_fusion(topk)
         }
+        self.pin_union_topk_counts = device.type != "cpu" and is_pin_memory_available()
         # Retain buffers for the builder lifetime: captured graphs keep these
         # addresses. Different speculative query lengths must not overwrite one
         # another's prefix. Uniform padding follows the previous decode path.
@@ -1074,8 +1077,14 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
                 prefill_metadata.cu_seqlens_q_int64 = cu_q_int64
                 prefill_metadata.union_gbsa_metadata = self.union_gbsa_metadata_buffers
                 prefill_metadata.union_topk_counts = {}
+                prefill_metadata.union_topk_counts_cpu = {}
                 for topk, counts_buffer in self.union_topk_count_buffers.items():
                     counts_cpu = prefill_topk_counts_cpu(prefill_query_lens_cpu, prefill_kv_lens_cpu, topk)
+                    # A distinct pinned allocation per batch avoids blocking
+                    # pageable H2D and concurrent reuse of a mutable host buffer.
+                    if self.pin_union_topk_counts:
+                        counts_cpu = counts_cpu.pin_memory()
+                    prefill_metadata.union_topk_counts_cpu[topk] = counts_cpu
                     counts = counts_buffer[:, : counts_cpu.shape[1]]
                     counts.copy_(counts_cpu, non_blocking=True)
                     prefill_metadata.union_topk_counts[topk] = counts

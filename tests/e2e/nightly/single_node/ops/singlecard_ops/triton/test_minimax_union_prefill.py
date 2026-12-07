@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CANN TopK/Union prefill contracts and fast-path equivalence on Ascend A5."""
+"""CANN TopK/Union prefill contracts and fast-path equivalence on Ascend."""
 
 import math
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -9,7 +10,9 @@ import torch
 import torch_npu  # noqa: F401
 
 from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
-from vllm_ascend.models.minimax_m3.msa_m3 import _can_use_union_attention
+from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
+from vllm_ascend.models.minimax_m3.msa_m3 import AscendMiniMaxM3SparseMetadataBuilder, _can_use_union_attention
 from vllm_ascend.models.minimax_m3.ops.msa_m3_npu import (
     _can_use_index_score_topk_fusion,
     _minimax_m3_index_score_topk,
@@ -28,13 +31,13 @@ HEAD_DIM = 128
 TOPK = 16
 
 
-def make_case(query_lens, seq_lens, dtype):
+def make_case(query_lens, seq_lens, dtype, min_table_blocks=1):
     if not _can_use_index_score_topk_fusion(TOPK) or not _can_use_union_attention(dtype, 16, 1, HEAD_DIM, BLOCK_SIZE):
-        pytest.skip("Requires A5 CANN fused TopK and Union extensions")
+        pytest.skip("Requires CANN fused TopK and Union extensions for this dtype")
     lengths = torch.tensor(seq_lens, dtype=torch.int32)
     queries = torch.tensor(query_lens, dtype=torch.int32)
     prefix = torch.cat((torch.zeros(1, dtype=torch.int32), queries.cumsum(0).int()))
-    width = math.ceil(max(seq_lens) / BLOCK_SIZE)
+    width = max(min_table_blocks, math.ceil(max(seq_lens) / BLOCK_SIZE))
     blocks = width * len(seq_lens)
     table = torch.arange(blocks, dtype=torch.int32, device="npu").reshape(len(seq_lens), width)
     q = torch.randn(sum(query_lens), 1, HEAD_DIM, device="npu", dtype=torch.bfloat16)
@@ -62,7 +65,7 @@ def make_case(query_lens, seq_lens, dtype):
 @torch.inference_mode()
 def test_cann_prefill_topk_matches_metadata_counts(dtype, init_blocks, local_blocks, query_lens, seq_lens):
     torch.manual_seed(24863)
-    operands, counts, _ = make_case(query_lens, seq_lens, dtype)
+    operands, counts, _ = make_case(query_lens, seq_lens, dtype, max(1, init_blocks, local_blocks))
     indices, returned_counts = _minimax_m3_index_score_topk(
         *operands, topk=TOPK, init_blocks=init_blocks, local_blocks=local_blocks, need_counts=False
     )
@@ -137,3 +140,99 @@ def test_union_fastpath_preserves_indices_masks_and_attention(dtype, num_heads, 
     graph.replay()
     torch.npu.synchronize()
     torch.testing.assert_close(fast, baseline, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@torch.inference_mode()
+def test_union_graph_reads_refreshed_builder_counts(dtype):
+    # Keep the same query shape and two-block capacity, but change the prefix
+    # from 127 tokens to zero. Most rows' valid counts change from two to one.
+    query_len, num_heads = 129, 16
+    operands, _, prefix_cpu = make_case([query_len], [256], dtype)
+    index_q, index_key, table, prefix, lengths, start, mask = operands
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(dtype=torch.bfloat16),
+        compilation_config=SimpleNamespace(
+            static_forward_context={
+                "attn": SimpleNamespace(num_heads=num_heads, num_kv_heads=1, head_dim=128, topk_blocks=TOPK)
+            }
+        ),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=256),
+        speculative_config=None,
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1, tensor_parallel_size=1),
+    )
+    spec = FullAttentionSpec(block_size=128, num_kv_heads=1, head_size=128, dtype=dtype)
+    builder = AscendMiniMaxM3SparseMetadataBuilder(spec, ["attn"], config, torch.device("npu"))
+    common = AscendCommonAttentionMetadata(
+        query_start_loc=prefix,
+        query_start_loc_cpu=prefix_cpu,
+        seq_lens=lengths,
+        _seq_lens_cpu=torch.tensor([256], dtype=torch.int32),
+        _num_computed_tokens_cpu=torch.tensor([127], dtype=torch.int32),
+        num_reqs=1,
+        num_actual_tokens=query_len,
+        max_query_len=query_len,
+        max_seq_len=256,
+        block_table_tensor=table,
+        slot_mapping=torch.arange(query_len, dtype=torch.int64, device="npu"),
+        causal=True,
+    )
+    prepared = builder.build(0, common).prefill
+    assert prepared.union_topk_counts is not None and TOPK in prepared.union_topk_counts
+    counts = prepared.union_topk_counts[TOPK]
+    assert prepared.union_topk_counts_cpu[TOPK].is_pinned()
+    host_before = prepared.union_topk_counts_cpu[TOPK].clone()
+    before = counts.clone()
+    kv = tuple(torch.randn(2, 128, 1, 128, device="npu", dtype=torch.bfloat16).to(dtype) for _ in range(2))
+    q = torch.randn(query_len, num_heads, 128, dtype=torch.bfloat16, device="npu")
+    q = _to_fp8_e4m3(q) if dtype == torch.float8_e4m3fn else q
+    output = torch.empty(query_len, num_heads, 128, dtype=torch.bfloat16, device="npu")
+
+    def run(fast, destination):
+        indices, _ = _minimax_m3_index_score_topk(
+            index_q, index_key, table, prefix, lengths, start, mask, topk=TOPK, local_blocks=1, need_counts=False
+        )
+        minimax_m3_sparse_attn_union(
+            q,
+            kv,
+            indices,
+            table,
+            prepared.cu_seqlens_q_int64,
+            lengths,
+            prepared.num_union_groups,
+            2,
+            query_len,
+            256,
+            HEAD_DIM**-0.5,
+            destination,
+            prepared.union_gbsa_metadata[(num_heads, TOPK)],
+            select_num_idx=counts if fast else None,
+            indices_are_sorted=fast,
+        )
+
+    run(True, output)
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        run(True, output)
+    graph.replay()
+    reference = torch.empty_like(output)
+    run(False, reference)
+    torch.testing.assert_close(output, reference, rtol=0, atol=0)
+    lengths.fill_(query_len)
+    common.max_seq_len = query_len
+    common._seq_lens_cpu.fill_(query_len)
+    common._num_computed_tokens_cpu.zero_()
+    rebuilt = builder.build(0, common).prefill
+    assert rebuilt.union_topk_counts_cpu[TOPK].is_pinned()
+    torch.testing.assert_close(prepared.union_topk_counts_cpu[TOPK], host_before, rtol=0, atol=0)
+    assert rebuilt.union_topk_counts[TOPK].data_ptr() == counts.data_ptr()
+    assert (
+        rebuilt.union_gbsa_metadata[(num_heads, TOPK)].data_ptr()
+        == prepared.union_gbsa_metadata[(num_heads, TOPK)].data_ptr()
+    )
+    assert not torch.equal(counts, before)
+    graph.replay()
+    run(False, reference)
+    torch.npu.synchronize()
+    torch.testing.assert_close(output, reference, rtol=0, atol=0)

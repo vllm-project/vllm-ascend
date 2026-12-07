@@ -868,6 +868,8 @@ def test_union_counts_prepared_once_per_batch_and_reused(monkeypatch, mock_union
         assert md.prefill.union_topk_counts == {}
         return
     counts = md.prefill.union_topk_counts[16]
+    host_counts = md.prefill.union_topk_counts_cpu[16]
+    original_host_counts = host_counts.clone()
     torch.testing.assert_close(counts, torch.tensor([[2] * 128 + [3] + [16] * 9], dtype=torch.int32))
     assert counts.data_ptr() == builder.union_topk_count_buffers[16].data_ptr()
     assert counts.is_contiguous()
@@ -897,6 +899,8 @@ def test_union_counts_prepared_once_per_batch_and_reused(monkeypatch, mock_union
     rebuilt = builder.build(0, _create_common_attn_metadata(BatchSpec([129], [129]), 128, torch.device("cpu")))
     refreshed = rebuilt.prefill.union_topk_counts[16]
     assert refreshed.data_ptr() == counts.data_ptr()
+    assert rebuilt.prefill.union_topk_counts_cpu[16] is not host_counts
+    torch.testing.assert_close(host_counts, original_host_counts)
     torch.testing.assert_close(refreshed, torch.tensor([[1] * 128 + [2]], dtype=torch.int32))
 
 
