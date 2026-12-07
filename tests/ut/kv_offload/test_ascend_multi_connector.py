@@ -16,6 +16,10 @@ from vllm_ascend.distributed.kv_transfer.ascend_multi_connector import (  # noqa
     AscendMultiConnector,
     MultiConnector,
 )
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_scheduler import (
+    MooncakePushConnectorScheduler,  # noqa: E402
+)
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_worker import MooncakePushConnectorWorker  # noqa: E402
 
 
 def _hisparse_store_multi_config(*, with_hisparse=True, nnodes=1):
@@ -476,6 +480,20 @@ def test_update_state_after_alloc_forwards_observer_without_chosen_connector():
         blocks,
         0,
     )
+
+
+@pytest.mark.parametrize("role", [KVConnectorRole.SCHEDULER, KVConnectorRole.WORKER])
+def test_multi_connector_disables_push_delay_free(role):
+    config = _hisparse_store_multi_config(with_hisparse=False)
+    config.kv_transfer_config.kv_connector_extra_config["connectors"].append({"kv_connector": "MooncakePushConnector"})
+    scheduler = MooncakePushConnectorScheduler.__new__(MooncakePushConnectorScheduler)
+    worker = MooncakePushConnectorWorker.__new__(MooncakePushConnectorWorker)
+    push = SimpleNamespace(connector_scheduler=scheduler, connector_worker=worker)
+    children = [SimpleNamespace(), push]
+    assert scheduler.delay_free and worker.delay_free
+    with patch.object(MultiConnector, "__init__", lambda self, **_: setattr(self, "_connectors", children)):
+        AscendMultiConnector(config, role, None)
+    assert not (scheduler if role == KVConnectorRole.SCHEDULER else worker).delay_free
 
 
 @pytest.mark.parametrize(("has_layout", "has_fence"), [(True, False), (True, True), (False, False)])

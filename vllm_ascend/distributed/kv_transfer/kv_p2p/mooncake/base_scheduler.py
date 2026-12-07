@@ -485,11 +485,11 @@ class MooncakeBaseConnectorScheduler:
         return specs
 
     def _get_transfer_block_ids(self, block_ids: BlockIds, prompt_len: int) -> BlockIds:
-        """Return prompt blocks while retaining evicted-block padding.
+        """Return transfer blocks clipped to the specified token endpoint.
 
-        Attention groups are clipped by their block size. Circular groups keep
-        their single state page. Mamba groups are not prompt-block aligned, so
-        only their speculative tail blocks are removed.
+        SWA groups retain only their window suffix, including null slots and an
+        unaligned boundary page. Circular groups keep their single state page.
+        Mamba groups only remove speculative tail blocks.
         """
         if not block_ids:
             return block_ids
@@ -516,7 +516,15 @@ class MooncakeBaseConnectorScheduler:
             else:
                 cp_size = max(1, self.dcp_size) if any(spec.dcp_sharded for spec in group_specs) else 1
                 num_prompt_blocks = cdiv(prompt_len, block_size * cp_size)
-                transfer_block_ids.append(blocks[:num_prompt_blocks])
+                end = min(len(blocks), num_prompt_blocks)
+                start = 0
+                if all(isinstance(spec, SlidingWindowSpec) for spec in group_specs):
+                    # Cover every layer's window and replay history in a uniform
+                    # group, plus one CP cycle for an unaligned boundary page.
+                    window = max(spec.sliding_window + spec.extra_retained_tokens for spec in group_specs)
+                    keep = cdiv(window, block_size * cp_size) + 1
+                    start = max(0, end - keep)
+                transfer_block_ids.append(blocks[start:end])
         return tuple(transfer_block_ids)
 
     def _state_prefill_token_count(self, num_prompt_tokens: int) -> int:
