@@ -102,7 +102,7 @@ from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
 )
 from vllm_ascend.core.kv_cache_interface import AscendMiniMaxM3Int8CacheSpec
-from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.device.hardware_profile import WeightFormat, get_current_hardware_profile
 from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_padding_mask,
@@ -122,7 +122,9 @@ from vllm_ascend.models.minimax_m3.msa_m3 import (
     _use_fused_qkv_indexer,
 )
 from vllm_ascend.models.minimax_m3.ops.msa_m3_npu import _quantize_index_int8
+from vllm_ascend.ops.fused_moe.moe_utils import maybe_normalize_mxfp_scale_layout
 from vllm_ascend.ops.mmrs import SequenceParallelMMReduceScatterOp
+from vllm_ascend.quantization.utils import get_dynamic_mx_quant_scale_alg
 from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type, vllm_version_is
 from vllm_ascend.worker.v2.pp_transport import (
     make_empty_intermediate_tensors as make_pp_empty_intermediate_tensors,
@@ -701,20 +703,19 @@ class MiniMaxM3SwiGLUOAI(nn.Module):
         self.use_mx_quant = use_mx_quant
 
     def forward(self, x: torch.Tensor) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        if self.use_mx_quant or get_ascend_device_type() == AscendDeviceType.A5:
-            d = x.shape[-1] // 2
-            gate = torch.clamp(x[..., :d], max=self.limit)
-            up = torch.clamp(x[..., d:], min=-self.limit, max=self.limit)
-            activated = gate * torch.sigmoid(self.alpha * gate) * (up + self.beta)
-            if self.use_mx_quant:
-                quantized_x, scale = DeviceOperator.npu_dynamic_quant(
-                    activated,
-                    act_quant_type=torch.float8_e4m3fn,
-                    use_mxfp_quant=True,
-                )
-                assert scale is not None
-                return quantized_x, scale
-            return activated
+        if self.use_mx_quant:
+            quantized_x, scale = torch_npu.npu_swiglu_mx_quant(
+                x,
+                activate_left=True,
+                swiglu_mode=2,
+                clamp_limit=self.limit,
+                glu_alpha=self.alpha,
+                glu_bias=self.beta,
+                dst_type=torch.float8_e4m3fn,
+                scale_alg=get_dynamic_mx_quant_scale_alg(),
+            )
+            return quantized_x, maybe_normalize_mxfp_scale_layout(scale)
+
         return torch.ops.npu.npu_clipped_swiglu(
             x,
             dim=-1,
@@ -761,7 +762,7 @@ class MiniMaxM3MLP(nn.Module):
         # gate/up projection still uses the SwiGLU-OAI clamp and scale.
         if hidden_act == "swigluoai" or (hidden_act == "silu" and getattr(config, "mlp_layer_types", None) is not None):
             use_mx_quant = (
-                get_ascend_device_type() == AscendDeviceType.A5
+                get_current_hardware_profile().supports_weight_format(WeightFormat.MXFP8)
                 and _is_w8a8_mxfp8_linear(self.gate_up_proj)
                 and _is_w8a8_mxfp8_linear(self.down_proj)
             )
