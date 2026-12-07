@@ -16,7 +16,7 @@ MiniMax-M3.1-Flash is supported on the vLLM Ascend `main` branch and in `v0.32.0
 
 The features described below are those enabled by the deployment commands in this guide. Refer to [Supported Features](#2-supported-features) for the model support matrix.
 
-## 2 Supported Features
+## 2 Supported Features {: #2-supported-features }
 
 Refer to the [Supported Models](../../user_guide/support_matrix/supported_models.md) page for the support matrix and the [Feature Guide](../../user_guide/feature_guide/index.md) for feature configuration.
 
@@ -28,94 +28,78 @@ The official release of MiniMax-M3.1-Flash is available on [Hugging Face](https:
 
 | Weight Version | Deployment | Model Path |
 | --- | --- | --- |
-| MiniMax-M3.1-Flash-W8A8 | Atlas 800I A2, two-node PD colocation <br> Atlas 800I A3, single-node deployment or three-host PD disaggregation (1P1D, Decode spans two hosts) | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Minimax-M3.1-Flash-w8a8) |
+| MiniMax-M3.1-Flash-W4A8 | Atlas 800I A2, two-node PD colocation <br> Atlas 800I A3, single-node deployment or three-host PD disaggregation (1P1D, Decode spans two hosts) | [ModelScope](https://www.modelscope.cn/models/vllm-ascend/MiniMax-M3.1-Flash-W4A8) |
 | MiniMax-M3.1-Flash-MXFP8 | 950DT products, single-node deployment or three-host PD disaggregation (1P1D, Decode spans two hosts) | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Minimax-M3.1-Flash-w8a8-mxfp8) |
 
 Download the weight variant used by the serving commands to the same model directory on all participating nodes. It is recommended to place the model weight in a shared cache directory.
 
-The Ascend-adapted W8A8 and W8A8-MXFP8 weights above are published on ModelScope only; the Hugging Face repository contains the original NVFP4 checkpoint, which cannot be loaded on Ascend.
+The Ascend-adapted weights above are available through the ModelScope links; the Hugging Face repository contains the original NVFP4 checkpoint, which cannot be loaded on Ascend.
 
-Record the downloaded model directories, for example `/models/MiniMax-M3.1-Flash-W8A8` and `/models/MiniMax-M3.1-Flash-W8A8-MXFP8`, and ensure they are accessible inside the container. The commands in this guide use the placeholders `<MINIMAX_M31_FLASH_W8A8_PATH>` and `<MINIMAX_M31_FLASH_W8A8_MXFP8_PATH>` in Section 4.1, and the `MODEL_PATH` variable in Section 5. Replace them with the paths you recorded.
+Record the downloaded model directories, for example `/models/MiniMax-M3.1-Flash-W4A8` and `/models/MiniMax-M3.1-Flash-W8A8-MXFP8`, and ensure they are accessible inside the container. The commands in this guide use the placeholders `<MINIMAX_M31_FLASH_W4A8_PATH>` and `<MINIMAX_M31_FLASH_W8A8_MXFP8_PATH>` in Section 4.1, and the `MODEL_PATH` variable in Section 5. Replace them with the paths you recorded.
 
-### 3.2 Verify Multi-node Communication
+### 3.2 Verify Multi-node Communication {: #32-verify-multi-node-communication }
 
 Prepare the business network and the NPU interconnect by following
 [Verify inter-node connectivity](../../getting_started/installation.md#installation-multi-node-interconnect).
 
 On each host, use `ip addr` or `ifconfig` to identify the host communication IP and the interface that owns it. Set `LOCAL_IP` to that IP and `NIC_NAME` to the interface name; for example, if the IP is assigned to `eth0`, set `NIC_NAME="eth0"`. The scripts use this interface for both `HCCL_SOCKET_IFNAME` and `GLOO_SOCKET_IFNAME`. See [multi-node host configuration](../../developer_guide/contribution/multi_node_test.md#2-test-without-kubernetes) for selecting mutually reachable host IPs.
 
-## 4 Installation
+### 3.3 MegaMoE Dependency
+
+For A3 and 950DT configurations that set `enable_fused_mc2=3`, ensure that `cann_ops_transformer` is available inside every container running that configuration. The PD launchers in [Section 5.3](#53-pd-disaggregation-1p1d) and [Section 5.4](#54-prefill-decode-disaggregation-with-kv-cache-pool) use this mode on Prefill and both Decode hosts, so all three containers require the package.
+
+## 4 Installation {: #4-installation }
 
 ### 4.1 Docker Image Installation
+
+{% include "getting_started/installation/ascend_docker_runtime.inc.md" %}
 
 Choose the tab for your hardware and run the commands on each participating host.
 
 The image tags below are fixed to the release that matches this guide. If your vLLM-Ascend version differs, replace the tag with the one for your release; see [Using Docker](../../getting_started/installation.md#installation-prebuilt-image).
 
-=== "A2 series (W8A8)"
+=== "A2 series (W4A8)"
 
-    Run the following on each A2 host. Set the model path to the W8A8 checkpoint.
+    Run the following on each A2 host. Set the model path to the W4A8 checkpoint.
 
     ```bash
     export IMAGE="quay.io/ascend/vllm-ascend:minimax-m3.1-flash"
     export CONTAINER_NAME=minimax_m31_flash
-    export MODEL_DIR="<MINIMAX_M31_FLASH_W8A8_PATH>"
+    export MODEL_DIR="<MINIMAX_M31_FLASH_W4A8_PATH>"
     export WORK_DIR="<DEPLOYMENT_DIRECTORY>"
     mkdir -p "$WORK_DIR"
 
     docker run -it --name "$CONTAINER_NAME" \
-        --network host --privileged --shm-size=100g \
-        --device /dev/davinci_manager \
-        --device /dev/devmm_svm \
-        --device /dev/hisi_hdc \
-        --device /dev/davinci0 --device /dev/davinci1 \
-        --device /dev/davinci2 --device /dev/davinci3 \
-        --device /dev/davinci4 --device /dev/davinci5 \
-        --device /dev/davinci6 --device /dev/davinci7 \
+        -e ASCEND_VISIBLE_DEVICES=0-7 \
+        --network host --shm-size=100g \
         -v /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro \
         -v /usr/local/Ascend/firmware:/usr/local/Ascend/firmware:ro \
         -v /usr/local/sbin:/usr/local/sbin:ro \
         -v /etc/hccn.conf:/etc/hccn.conf:ro \
-        -v /usr/local/dcmi:/usr/local/dcmi:ro \
-        -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi:ro \
-        -v /etc/ascend_install.info:/etc/ascend_install.info:ro \
-        -v "$MODEL_DIR":/models/MiniMax-M3.1-Flash-W8A8:ro \
+        -v "$MODEL_DIR":/models/MiniMax-M3.1-Flash-W4A8:ro \
         -v "$WORK_DIR":/workspace \
         -w /workspace "$IMAGE" bash
     ```
 
-=== "A3 series (W8A8)"
+=== "A3 series (W4A8)"
 
-    Run the following on each A3 host. Set the model path to the W8A8 checkpoint.
+    Run the following on each A3 host. Set the model path to the W4A8 checkpoint.
 
     ```bash
     export IMAGE="quay.io/ascend/vllm-ascend:minimax-m3.1-flash-a3-openeuler"
     export CONTAINER_NAME=minimax_m31_flash
-    export MODEL_DIR="<MINIMAX_M31_FLASH_W8A8_PATH>"
+    export MODEL_DIR="<MINIMAX_M31_FLASH_W4A8_PATH>"
     export WORK_DIR="<DEPLOYMENT_DIRECTORY>"
     mkdir -p "$WORK_DIR"
 
     docker run -it --name "$CONTAINER_NAME" \
-        --network host --privileged --shm-size=100g \
-        --device /dev/davinci_manager \
-        --device /dev/devmm_svm \
-        --device /dev/hisi_hdc \
-        --device /dev/davinci0 --device /dev/davinci1 \
-        --device /dev/davinci2 --device /dev/davinci3 \
-        --device /dev/davinci4 --device /dev/davinci5 \
-        --device /dev/davinci6 --device /dev/davinci7 \
-        --device /dev/davinci8 --device /dev/davinci9 \
-        --device /dev/davinci10 --device /dev/davinci11 \
-        --device /dev/davinci12 --device /dev/davinci13 \
-        --device /dev/davinci14 --device /dev/davinci15 \
+        -e ASCEND_VISIBLE_DEVICES=0-15 \
+        --network host --shm-size=100g \
         -v /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro \
         -v /usr/local/Ascend/firmware:/usr/local/Ascend/firmware:ro \
         -v /usr/local/sbin:/usr/local/sbin:ro \
         -v /etc/hccn.conf:/etc/hccn.conf:ro \
-        -v /usr/local/dcmi:/usr/local/dcmi:ro \
-        -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi:ro \
-        -v /etc/ascend_install.info:/etc/ascend_install.info:ro \
-        -v "$MODEL_DIR":/models/MiniMax-M3.1-Flash-W8A8:ro \
+        -v "$MODEL_DIR":/models/MiniMax-M3.1-Flash-W4A8:ro \
         -v "$WORK_DIR":/workspace \
         -w /workspace "$IMAGE" bash
     ```
@@ -131,20 +115,12 @@ The image tags below are fixed to the release that matches this guide. If your v
     export WORK_DIR="<DEPLOYMENT_DIRECTORY>"
 
     docker run -it --name "$CONTAINER_NAME" \
-        --network host --ipc host --privileged --shm-size=100g \
-        --device /dev/davinci_manager --device /dev/hisi_hdc \
-        --device /dev/ummu --device /dev/uburma \
-        --device /dev/davinci0 --device /dev/davinci1 \
-        --device /dev/davinci2 --device /dev/davinci3 \
-        --device /dev/davinci4 --device /dev/davinci5 \
-        --device /dev/davinci6 --device /dev/davinci7 \
+        -e ASCEND_VISIBLE_DEVICES=0-7 \
+        --network host --ipc host --shm-size=100g \
         -v /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro \
         -v /usr/local/Ascend/firmware:/usr/local/Ascend/firmware:ro \
         -v /usr/local/sbin:/usr/local/sbin:ro \
         -v /etc/hccn.conf:/etc/hccn.conf:ro \
-        -v /usr/local/dcmi:/usr/local/dcmi:ro \
-        -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi:ro \
-        -v /etc/ascend_install.info:/etc/ascend_install.info:ro \
         -v /etc/hixlep:/etc/hixlep:ro \
         -v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json:ro \
         -v "$MODEL_DIR":/models/MiniMax-M3.1-Flash-W8A8-MXFP8:ro \
@@ -192,7 +168,7 @@ If you prefer not to use the Docker image, build both packages from source. Mini
 
 When the service spans multiple nodes, install the same vLLM and vLLM Ascend revisions in every container so that the distributed group uses identical code.
 
-## 5 Online Service Deployment
+## 5 Online Service Deployment {: #5-online-service-deployment }
 
 Use the container and model weights for your hardware from [Section 4](#4-installation).
 
@@ -208,7 +184,7 @@ For descriptions of the standard `vllm serve` arguments used in the deployment e
 | PD colocation, A2 | 133000 |
 | PD disaggregation, A3 | 133000 |
 | PD disaggregation, 950DT products | 133000 |
-| 1M PD disaggregation, A3 ([Section 5.5](#55-1m-token-context-deployment)) | 1050624 |
+| 1M PD disaggregation, A3 or 950DT products ([Section 5.5](#55-1m-token-context-deployment)) | 1050624 |
 
 These values belong to different deployment profiles. Weights, communication buffers, parallelism, and KV caches share device memory, so a context budget that fits one profile may not fit another. Select a value that covers the prompt and generated tokens together, and check available KV cache capacity at the intended concurrency. The `1M` model limit in the support matrix does not mean every example configuration reserves enough memory for 1M-token requests. To use the `263000` setting reported in [Text Evaluation](#72-text-evaluation), update `MAX_MODEL_LEN` in the serving scripts, including both roles for PD deployment, and recheck memory capacity before evaluation.
 
@@ -216,18 +192,20 @@ For text-only deployment, `--limit-mm-per-prompt` can be omitted. For multimodal
 
 ### 5.1 Single-Node Online Deployment
 
-Single-node deployment runs Prefill and Decode on the same host. The A3 example uses W8A8 weights on all 16 NPUs, and the 950DT products example uses W8A8-MXFP8 weights on all eight NPUs. Both use [DSpark speculative decoding](../../user_guide/feature_guide/speculative_decoding.md#speculating-using-dspark), which generates draft tokens and verifies them with the target model.
+Single-node deployment runs Prefill and Decode on the same host. The A3 example uses W4A8 weights on all 16 NPUs, and the 950DT products example uses W8A8-MXFP8 weights on all eight NPUs. Both use [DSpark speculative decoding](../../user_guide/feature_guide/speculative_decoding.md#dspark), which generates draft tokens and verifies them with the target model.
 
-=== "A3 series (W8A8)"
+The examples enable graph execution for the target model on both platforms. A3 also enables DSpark draft graphs; 950DT products keep the draft eager. See [DSpark and KV Cache Configuration](#921-dspark-and-kv-cache-configuration) for the platform-specific settings.
+
+=== "A3 series (W4A8)"
 
     **Start the Service**
 
-    Run the following inside the A3 container. It starts one API service with DP4 × TP4 / EP16 across all 16 NPUs, using W8A8 weights and DSpark speculative decoding with seven draft tokens.
+    Run the following inside the A3 container. It starts one API service with DP4 × TP4 / EP16 across all 16 NPUs, using W4A8 weights and DSpark speculative decoding with seven draft tokens.
 
     Set `MODEL_PATH` to your model weight directory; the following example uses the container mount path configured in [Section 4](#4-installation). Set `HCCL_IF_IP` to the communication IP of the current host, that is, the IP used as `LOCAL_IP` in [Section 3.2](#32-verify-multi-node-communication).
 
     ```bash
-    export MODEL_PATH="/models/MiniMax-M3.1-Flash-W8A8"
+    export MODEL_PATH="/models/MiniMax-M3.1-Flash-W4A8"
     export MAX_MODEL_LEN=133000
     export HCCL_IF_IP="<CURRENT_NODE_IP>"
 
@@ -267,7 +245,7 @@ Single-node deployment runs Prefill and Decode on the same host. The A3 example 
       --speculative-config '{
           "method":"dspark",
           "num_speculative_tokens":7,
-          "enforce_eager":true,
+          "enforce_eager":false,
           "kv_cache_dtype":"bfloat16"
       }' \
       --safetensors-load-strategy prefetch
@@ -326,7 +304,7 @@ Single-node deployment runs Prefill and Decode on the same host. The A3 example 
       --additional-config '{
           "enable_cpu_binding": true,
           "enable_flashcomm1": true,
-          "multistream_overlap_shared_expert": true,
+          "multistream_overlap_shared_expert": false,
           "enable_shared_expert_dp":true
       }' \
       --speculative-config '{
@@ -369,7 +347,7 @@ There are two A2 nodes, DP4 × TP4 / EP16 in total. The following values match t
 | Tool-call parsing | Enabled | — |
 | max-num-seqs | 32 | 32 |
 
-=== "A2 series (W8A8)"
+=== "A2 series (W4A8)"
 
     **Node 0**
 
@@ -380,7 +358,7 @@ There are two A2 nodes, DP4 × TP4 / EP16 in total. The following values match t
     set -e
 
     # Configure these values for the current host.
-    MODEL_PATH="/models/MiniMax-M3.1-Flash-W8A8"
+    MODEL_PATH="/models/MiniMax-M3.1-Flash-W4A8"
     LOCAL_IP="<CURRENT_NODE_IP>"
     NIC_NAME="<CURRENT_NODE_NIC>"
     SERVICE_PORT=11223
@@ -454,7 +432,7 @@ There are two A2 nodes, DP4 × TP4 / EP16 in total. The following values match t
     set -e
 
     # Configure these values for the current host.
-    MODEL_PATH="/models/MiniMax-M3.1-Flash-W8A8"
+    MODEL_PATH="/models/MiniMax-M3.1-Flash-W4A8"
     LOCAL_IP="<CURRENT_NODE_IP>"
     HEAD_NODE_IP="<NODE0_IP>"
     NIC_NAME="<CURRENT_NODE_NIC>"
@@ -535,17 +513,23 @@ There are two A2 nodes, DP4 × TP4 / EP16 in total. The following values match t
 
     Expected result: `200`. Send requests to port `11223` on node 0 with model name `minimax-m3.1-flash`.
 
-### 5.3 PD Disaggregation (1P1D)
+### 5.3 PD Disaggregation (1P1D) {: #53-pd-disaggregation-1p1d }
 
 Both platforms use a 1P1D topology: one Prefill service on one host and one distributed Decode service spanning two hosts. The two Decode hosts share one global data-parallel group; D1 and D2 identify physical hosts within that service. Multiple Decode API endpoints represent ranks or local rank groups within the same distributed service. Prefill processes the prompt, Decode generates tokens, and a proxy forwards requests between them while Mooncake transfers the KV cache. For the general workflow, refer to [Mooncake](../features/pd_disaggregation_mooncake_multi_node.md). Both platforms use DSpark speculative decoding with seven draft tokens. Configure the host-specific values at the beginning of each Prefill and Decode script before starting the service.
+
+The scripts keep Prefill and its DSpark draft eager, and enable target graph execution on Decode. A3 Decode also enables draft graphs; 950DT Decode keeps the draft eager on both Decode nodes. See [DSpark and KV Cache Configuration](#921-dspark-and-kv-cache-configuration).
+
+The A3 Decode scripts use the default capture cap of 512 tokens. With seven draft tokens, that covers up to 64 uniform decode requests per replica per step (`64 × (1 + 7) = 512`). If your actual decode batches exceed 512 tokens per replica and need graph coverage, set `max_cudagraph_capture_size` on both A3 Decode hosts to cover the observed batch size. For example, a full batch of 128 requests requires a cap of 1024 tokens (`128 × (1 + 7) = 1024`).
+
+Capturing larger decode shapes can increase HBM usage and reduce the memory available for KV cache. CPU dispatch tests verified graph selection at the two caps. The additional HBM cost and performance impact were not measured on A3 hardware.
 
 Start Prefill, D1, and D2 within a few seconds of each other, and start the proxy only after every engine prints `Application startup complete`. Do not wait for one role to become ready before starting the next: a role that is still missing blocks the distributed rendezvous, and the roles started earlier fail when `VLLM_ENGINE_READY_TIMEOUT_S` expires before the group is complete.
 
 Monitor the role logs while weights load and graph capture completes. Startup duration depends on storage, hardware, and the selected configuration; use continuing log progress to monitor initialization, and wait for `Application startup complete` on every HTTP-serving instance to judge readiness. If logs stop progressing or report an error, follow [Startup Troubleshooting](#102-model-loading-is-still-in-progress-or-startup-fails) before starting the proxy.
 
-**A3 series (W8A8) deployment configuration**
+**A3 series (W4A8) deployment configuration**
 
-Use one Prefill host and two hosts for the distributed Decode service (1P1D), each with all 16 NPUs and the W8A8 weights. Prefill uses DP1 × TP4 × PP4. Decode uses one global DP8 × TP4 × PP1 group across the two hosts: D1 runs global DP ranks 0–3 and D2 runs ranks 4–7, and each rank starts one TP4 replica on four local NPUs. Every Decode rank exposes its own HTTP API, and the proxy registers all eight Decode endpoints. Use the same image and weights on all three hosts.
+Use one Prefill host and two hosts for the distributed Decode service (1P1D), each with all 16 NPUs and the W4A8 weights. Prefill uses DP1 × TP4 × PP4. Decode uses one global DP8 × TP4 × PP1 group across the two hosts: D1 runs global DP ranks 0–3 and D2 runs ranks 4–7, and each rank starts one TP4 replica on four local NPUs. Every Decode rank exposes its own HTTP API, and the proxy registers all eight Decode endpoints. Use the same image and weights on all three hosts.
 
 The following values match the configurations in the Prefill and Decode scripts below and summarize the differences between the two roles.
 
@@ -556,12 +540,14 @@ The following values match the configurations in the Prefill and Decode scripts 
 | API port | 19100 | D1: 19200–19203; D2: 19300–19303 |
 | DP RPC port | 16920 | 16920, D1 is the DP master |
 | KV port | 24000 | 25000 + rank × 32 (D1); 26000 + local rank × 32 (D2) |
-| PP layer partition | 15,15,15,15 | — |
-| max-num-seqs | 8 | 128 per replica |
-| max-num-batched-tokens | 8192 | 2048 |
-| gpu-memory-utilization | 0.85 | 0.92 |
-| Execution mode | Eager | FULL_DECODE_ONLY |
-| HCCL_BUFFSIZE (MB) | 512 | 1024 |
+| PP layer partition | 17,15,15,13 | — |
+| max-num-seqs | 16 | 128 per replica |
+| max-num-batched-tokens | 32768 | 2048 |
+| max-num-scheduled-tokens | 32768 | vLLM default |
+| long-prefill-token-threshold | 32768 | vLLM default |
+| gpu-memory-utilization | 0.86 | 0.92 |
+| Execution mode | Eager | FULL_DECODE_ONLY with the default 512-token capture cap |
+| HCCL_BUFFSIZE (MB) | 2048 | 1024 |
 
 **950DT products deployment configuration**
 
@@ -577,49 +563,56 @@ The following values match the configurations in the Prefill and Decode scripts 
 | DP RPC port | 6884 | 6885, D1 is the DP master |
 | KV port | 30000 | 26900 |
 | max-num-seqs | 128 | 128 per DP engine |
-| max-num-batched-tokens | 8000 | 8000 |
+| max-num-batched-tokens | 8192 | 8192 |
+| long-prefill-token-threshold | 2048 | vLLM default |
 | gpu-memory-utilization | 0.85 | 0.92 |
 | HCCL_BUFFSIZE (MB) | 512 | 1024 |
-| Main-model execution | Eager | FULL_DECODE_ONLY with 1024-token graph capture |
+| Main-model execution | Eager | FULL_DECODE_ONLY with the default 512-token capture cap |
 | KV cache dtype | fp8 | fp8 (DSpark draft uses bfloat16) |
 
-All three scripts use `MAX_MODEL_LEN=133000`, which covers a 128k prompt plus 1K generated tokens. For 16K input workloads, only the Decode side changes: lower the sequence limit and fall back to the default graph capture size, which is enough for 64 sequences × (1 + 7 draft tokens) = 512 tokens per step.
+All three scripts use `MAX_MODEL_LEN=133000`, which covers a 128k prompt plus 1K generated tokens. For 16K input workloads, lower the Decode sequence limit to 64 and keep the compilation configuration unchanged.
 
 | Parameter | 128k input / 1K output | 16K input / 1K output |
 | --- | --- | --- |
 | Decode `MAX_NUM_SEQS` | 128 | 64 |
-| Decode `--compilation-config` | `{"cudagraph_mode":"FULL_DECODE_ONLY","max_cudagraph_capture_size":1024}` | `{"cudagraph_mode":"FULL_DECODE_ONLY"}` |
-| All other parameters | Unchanged | Unchanged; keep `MAX_MODEL_LEN=133000` and `MAX_BATCHED_TOKENS=8000` |
+| Decode `--compilation-config` | `{"cudagraph_mode":"FULL_DECODE_ONLY"}` | `{"cudagraph_mode":"FULL_DECODE_ONLY"}` |
+| All other parameters | Unchanged | Unchanged; keep `MAX_MODEL_LEN=133000` and `MAX_BATCHED_TOKENS=8192` |
 
-The capture size is not cosmetic: with 128 sequences and seven draft tokens, one decode step holds 1024 tokens, and the default capture limit of 512 makes the scheduler fall back to eager execution for the oversized batch, which raises TPOT by an order of magnitude. With 64 sequences the default limit is sufficient.
+**950DT Decode graph capture sizing**
+
+As with the A3 Decode scripts, the 950DT Decode scripts leave `max_cudagraph_capture_size` unset. With `MAX_NUM_SEQS=128` and seven draft tokens, the default cap is 512 tokens, covering up to 64 uniform decode requests per DP engine per step (`64 × (1 + 7) = 512`). Each Decode host runs two local DP engines; size the graphs for one engine's actual batch, rather than the combined DP group. Keeping the DSpark draft eager (`"enforce_eager":true`) does not disable the target model's `FULL_DECODE_ONLY` graphs.
+
+If observed decode batches exceed 512 tokens per DP engine and need graph coverage, increase `max_cudagraph_capture_size` on both 950DT Decode hosts to cover the actual batch. A full batch of 128 requests per engine requires a cap of 1024 tokens (`128 × (1 + 7) = 1024`). Larger captures can increase HBM usage and leave less memory for KV cache. The additional HBM cost and performance impact have not been measured on 950DT hardware.
 
 **Deployment scripts**
 
-=== "A3 series (W8A8)"
+=== "A3 series (W4A8)"
 
     **Prefill Node (P)**
 
-    Save the following as `run_prefill.sh` on the Prefill node.
+    Save the following as `run_prefill.sh` on the Prefill node. The A3 Prefill and Decode scripts select CANN MegaMoE with shared-expert fusion (`enable_fused_mc2=3`) and require `cann_ops_transformer` in every Prefill and Decode container.
 
     ```bash
     #!/usr/bin/env bash
     set -e
 
     # Configure these values for the current host.
-    MODEL_PATH="/models/MiniMax-M3.1-Flash-W8A8"
+    MODEL_PATH="/models/MiniMax-M3.1-Flash-W4A8"
     LOCAL_IP="<CURRENT_NODE_IP>"
     NIC_NAME="<CURRENT_NODE_NIC>"
     SERVICE_PORT=19100
     KV_PORT=24000
-    MAX_NUM_SEQS=8
+    MAX_NUM_SEQS=16
     MAX_MODEL_LEN=133000
-    MAX_BATCHED_TOKENS=8192
-    GPU_MEMORY_UTILIZATION=0.85
+    MAX_BATCHED_TOKENS=32768
+    MAX_SCHEDULED_TOKENS=32768
+    LONG_PREFILL_TOKEN_THRESHOLD=32768
+    GPU_MEMORY_UTILIZATION=0.86
 
     # Fixed runtime configuration.
-    export VLLM_PP_LAYER_PARTITION=15,15,15,15
+    export VLLM_PP_LAYER_PARTITION=17,15,15,13
     export VLLM_USE_V2_MODEL_RUNNER=1
-    export HCCL_BUFFSIZE=512
+    export HCCL_BUFFSIZE=2048
     export HCCL_IF_IP="$LOCAL_IP"
     unset HCCL_INTRA_ROCE_ENABLE
     export HCCL_OP_EXPANSION_MODE=AIV
@@ -647,6 +640,7 @@ The capture size is not cosmetic: with 128 sequences and seven draft tokens, one
         --max-model-len "$MAX_MODEL_LEN" \
         --max-num-seqs "$MAX_NUM_SEQS" \
         --max-num-batched-tokens "$MAX_BATCHED_TOKENS" \
+        --max-num-scheduled-tokens "$MAX_SCHEDULED_TOKENS" \
         --gpu-memory-utilization "$GPU_MEMORY_UTILIZATION" \
         --block-size 128 \
         --kv-cache-dtype bfloat16 \
@@ -657,27 +651,39 @@ The capture size is not cosmetic: with 128 sequences and seven draft tokens, one
         --reasoning-parser minimax_m3 \
         --data-parallel-size 1 \
         --enforce-eager \
-        --long-prefill-token-threshold 2048 \
+        --long-prefill-token-threshold "$LONG_PREFILL_TOKEN_THRESHOLD" \
         --additional-config '{
             "enable_cpu_binding":true,
-            "multistream_overlap_shared_expert":true,
+            "multistream_overlap_shared_expert":false,
             "enable_shared_expert_dp":true,
             "weight_nz_mode":1,
             "enable_flashcomm1":true,
-            "enable_fused_mc2":0
+            "enable_fused_mc2":3
         }' \
         --kv-transfer-config '{
-            "kv_connector":"MooncakeConnectorV1",
+            "kv_connector":"MooncakeConnectorV2",
             "kv_role":"kv_producer",
             "kv_port":'"$KV_PORT"',
             "engine_id":"m31flash-p-dp0",
             "kv_connector_extra_config":{
                 "use_ascend_direct":true,
-                "prefill":{"dp_size":1,"tp_size":4,"pp_size":4,"pp_layer_partition":"15,15,15,15"},
+                "prefill":{"dp_size":1,"tp_size":4,"pp_size":4,"pp_layer_partition":"17,15,15,13"},
                 "decode":{"dp_size":8,"tp_size":4,"pp_size":1}
             }
         }'
     ```
+
+    **A3 Prefill with 4K inputs**
+
+    For 4K inputs, set `MAX_BATCHED_TOKENS`, `MAX_SCHEDULED_TOKENS`, and `LONG_PREFILL_TOKEN_THRESHOLD` to `2048`. Replace the standalone `--enforce-eager` flag in `run_prefill.sh` with the following option to enable piecewise graph capture.
+
+    ```bash
+    --compilation-config '{"cudagraph_mode":"PIECEWISE","max_cudagraph_capture_size":2048}' \
+    ```
+
+    **A3 Prefill with 16K inputs**
+
+    For 16K inputs, set `MAX_BATCHED_TOKENS`, `MAX_SCHEDULED_TOKENS`, and `LONG_PREFILL_TOKEN_THRESHOLD` to `8192` in `run_prefill.sh`. These variables configure `--max-num-batched-tokens`, `--max-num-scheduled-tokens`, and `--long-prefill-token-threshold`, respectively.
 
     Start the Prefill engine:
 
@@ -694,7 +700,7 @@ The capture size is not cosmetic: with 128 sequences and seven draft tokens, one
     set -e
 
     # Configure these values for the current host.
-    MODEL_PATH="/models/MiniMax-M3.1-Flash-W8A8"
+    MODEL_PATH="/models/MiniMax-M3.1-Flash-W4A8"
     LOCAL_IP="<CURRENT_NODE_IP>"
     NIC_NAME="<CURRENT_NODE_NIC>"
     DP_RANK=${1:-0}
@@ -741,29 +747,30 @@ The capture size is not cosmetic: with 128 sequences and seven draft tokens, one
         --enable-chunked-prefill \
         --enable-prefix-caching \
         --disable-hybrid-kv-cache-manager \
-        --speculative-config '{"method":"dspark","num_speculative_tokens":7,"enforce_eager":true,"kv_cache_dtype":"bfloat16"}' \
+        --speculative-config '{"method":"dspark","num_speculative_tokens":7,"enforce_eager":false,"kv_cache_dtype":"bfloat16"}' \
         --reasoning-parser minimax_m3 \
         --data-parallel-size 8 \
         --data-parallel-size-local 1 \
         --data-parallel-rank "$DP_RANK" \
         --data-parallel-address "$LOCAL_IP" \
         --data-parallel-rpc-port "$DP_RPC_PORT" \
-        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","max_cudagraph_capture_size":512}' \
+        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --additional-config '{
             "enable_cpu_binding":true,
-            "multistream_overlap_shared_expert":true,
+            "multistream_overlap_shared_expert":false,
             "enable_shared_expert_dp":true,
             "enable_flashcomm1":true,
-            "weight_nz_mode":1
+            "weight_nz_mode":1,
+            "enable_fused_mc2":3
         }' \
         --kv-transfer-config '{
-            "kv_connector":"MooncakeConnectorV1",
+            "kv_connector":"MooncakeConnectorV2",
             "kv_role":"kv_consumer",
             "kv_port":'"$KV_PORT"',
             "engine_id":"m31flash-d-dp'"$DP_RANK"'",
             "kv_connector_extra_config":{
                 "use_ascend_direct":true,
-                "prefill":{"dp_size":1,"tp_size":4,"pp_size":4,"pp_layer_partition":"15,15,15,15"},
+                "prefill":{"dp_size":1,"tp_size":4,"pp_size":4,"pp_layer_partition":"17,15,15,13"},
                 "decode":{"dp_size":8,"tp_size":4,"pp_size":1}
             }
         }'
@@ -786,7 +793,7 @@ The capture size is not cosmetic: with 128 sequences and seven draft tokens, one
     set -e
 
     # Configure these values for the current host.
-    MODEL_PATH="/models/MiniMax-M3.1-Flash-W8A8"
+    MODEL_PATH="/models/MiniMax-M3.1-Flash-W4A8"
     LOCAL_IP="<CURRENT_NODE_IP>"
     NIC_NAME="<CURRENT_NODE_NIC>"
     DECODE_HEAD_IP="<DECODE1_NODE_IP>"
@@ -835,29 +842,30 @@ The capture size is not cosmetic: with 128 sequences and seven draft tokens, one
         --enable-chunked-prefill \
         --enable-prefix-caching \
         --disable-hybrid-kv-cache-manager \
-        --speculative-config '{"method":"dspark","num_speculative_tokens":7,"enforce_eager":true,"kv_cache_dtype":"bfloat16"}' \
+        --speculative-config '{"method":"dspark","num_speculative_tokens":7,"enforce_eager":false,"kv_cache_dtype":"bfloat16"}' \
         --reasoning-parser minimax_m3 \
         --data-parallel-size 8 \
         --data-parallel-size-local 1 \
         --data-parallel-rank "$DP_RANK" \
         --data-parallel-address "$DECODE_HEAD_IP" \
         --data-parallel-rpc-port "$DP_RPC_PORT" \
-        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","max_cudagraph_capture_size":512}' \
+        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --additional-config '{
             "enable_cpu_binding":true,
-            "multistream_overlap_shared_expert":true,
+            "multistream_overlap_shared_expert":false,
             "enable_shared_expert_dp":true,
             "enable_flashcomm1":true,
-            "weight_nz_mode":1
+            "weight_nz_mode":1,
+            "enable_fused_mc2":3
         }' \
         --kv-transfer-config '{
-            "kv_connector":"MooncakeConnectorV1",
+            "kv_connector":"MooncakeConnectorV2",
             "kv_role":"kv_consumer",
             "kv_port":'"$KV_PORT"',
             "engine_id":"m31flash-d-dp'"$DP_RANK"'",
             "kv_connector_extra_config":{
                 "use_ascend_direct":true,
-                "prefill":{"dp_size":1,"tp_size":4,"pp_size":4,"pp_layer_partition":"15,15,15,15"},
+                "prefill":{"dp_size":1,"tp_size":4,"pp_size":4,"pp_layer_partition":"17,15,15,13"},
                 "decode":{"dp_size":8,"tp_size":4,"pp_size":1}
             }
         }'
@@ -926,7 +934,8 @@ The capture size is not cosmetic: with 128 sequences and seven draft tokens, one
     KV_PORT=30000
     MAX_NUM_SEQS=128
     MAX_MODEL_LEN=133000
-    MAX_BATCHED_TOKENS=8000
+    MAX_BATCHED_TOKENS=8192
+    LONG_PREFILL_TOKEN_THRESHOLD=2048
     GPU_MEMORY_UTILIZATION=0.85
 
     # Fixed runtime configuration.
@@ -952,9 +961,9 @@ The capture size is not cosmetic: with 128 sequences and seven draft tokens, one
         --pipeline-parallel-size 2 \
         --served-model-name minimax-m3.1-flash \
         --trust-remote-code \
-        --dtype bfloat16 \
         --max-num-seqs "$MAX_NUM_SEQS" \
         --max-num-batched-tokens "$MAX_BATCHED_TOKENS" \
+        --long-prefill-token-threshold "$LONG_PREFILL_TOKEN_THRESHOLD" \
         --max-model-len "$MAX_MODEL_LEN" \
         --disable-hybrid-kv-cache-manager \
         --enable-expert-parallel \
@@ -972,10 +981,10 @@ The capture size is not cosmetic: with 128 sequences and seven draft tokens, one
         --enable-prefix-caching \
         --additional-config '{
             "enable_cpu_binding": true,
-            "multistream_overlap_shared_expert": true,
+            "multistream_overlap_shared_expert": false,
             "enable_shared_expert_dp": true,
             "enable_flashcomm1": true,
-            "enable_fused_mc2": 0
+            "enable_fused_mc2": 3
         }' \
         --speculative-config '{
             "method":"dspark",
@@ -984,7 +993,7 @@ The capture size is not cosmetic: with 128 sequences and seven draft tokens, one
             "kv_cache_dtype":"bfloat16"
         }' \
         --kv-transfer-config '{
-            "kv_connector": "MooncakeConnectorV1",
+            "kv_connector": "MooncakeConnectorV2",
             "kv_role": "kv_producer",
             "kv_port": "'"$KV_PORT"'",
             "kv_connector_extra_config": {
@@ -1028,7 +1037,7 @@ The capture size is not cosmetic: with 128 sequences and seven draft tokens, one
     KV_PORT=26900
     MAX_NUM_SEQS=128
     MAX_MODEL_LEN=133000
-    MAX_BATCHED_TOKENS=8000
+    MAX_BATCHED_TOKENS=8192
     GPU_MEMORY_UTILIZATION=0.92
 
     # Fixed runtime configuration.
@@ -1054,7 +1063,6 @@ The capture size is not cosmetic: with 128 sequences and seven draft tokens, one
         --pipeline-parallel-size 1 \
         --served-model-name minimax-m3.1-flash \
         --trust-remote-code \
-        --dtype bfloat16 \
         --max-num-seqs "$MAX_NUM_SEQS" \
         --max-num-batched-tokens "$MAX_BATCHED_TOKENS" \
         --max-model-len "$MAX_MODEL_LEN" \
@@ -1071,16 +1079,16 @@ The capture size is not cosmetic: with 128 sequences and seven draft tokens, one
         --safetensors-load-strategy prefetch \
         --enable-prefix-caching \
         --seed 1024 \
-        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","max_cudagraph_capture_size":1024}' \
+        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --additional-config '{
             "enable_cpu_binding": true,
             "ascend_compilation_config": {
-                "fuse_norm_quant": false,
-                "fuse_qknorm_rope": true
+                "fuse_qknorm_rope": false
             },
-            "multistream_overlap_shared_expert": true,
+            "multistream_overlap_shared_expert": false,
             "enable_shared_expert_dp": true,
-            "enable_flashcomm1": true
+            "enable_flashcomm1": true,
+            "enable_fused_mc2": 3
         }' \
         --speculative-config '{
             "method":"dspark",
@@ -1089,7 +1097,7 @@ The capture size is not cosmetic: with 128 sequences and seven draft tokens, one
             "kv_cache_dtype":"bfloat16"
         }' \
         --kv-transfer-config '{
-            "kv_connector": "MooncakeConnectorV1",
+            "kv_connector": "MooncakeConnectorV2",
             "kv_role": "kv_consumer",
             "kv_port": "'"$KV_PORT"'",
             "kv_connector_extra_config": {
@@ -1132,7 +1140,7 @@ The capture size is not cosmetic: with 128 sequences and seven draft tokens, one
     KV_PORT=26900
     MAX_NUM_SEQS=128
     MAX_MODEL_LEN=133000
-    MAX_BATCHED_TOKENS=8000
+    MAX_BATCHED_TOKENS=8192
     GPU_MEMORY_UTILIZATION=0.92
 
     # Fixed runtime configuration.
@@ -1158,7 +1166,6 @@ The capture size is not cosmetic: with 128 sequences and seven draft tokens, one
         --pipeline-parallel-size 1 \
         --served-model-name minimax-m3.1-flash \
         --trust-remote-code \
-        --dtype bfloat16 \
         --max-num-seqs "$MAX_NUM_SEQS" \
         --max-num-batched-tokens "$MAX_BATCHED_TOKENS" \
         --max-model-len "$MAX_MODEL_LEN" \
@@ -1175,16 +1182,16 @@ The capture size is not cosmetic: with 128 sequences and seven draft tokens, one
         --safetensors-load-strategy prefetch \
         --enable-prefix-caching \
         --seed 1024 \
-        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","max_cudagraph_capture_size":1024}' \
+        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --additional-config '{
             "enable_cpu_binding": true,
             "ascend_compilation_config": {
-                "fuse_norm_quant": false,
-                "fuse_qknorm_rope": true
+                "fuse_qknorm_rope": false
             },
-            "multistream_overlap_shared_expert": true,
+            "multistream_overlap_shared_expert": false,
             "enable_shared_expert_dp": true,
-            "enable_flashcomm1": true
+            "enable_flashcomm1": true,
+            "enable_fused_mc2": 3
         }' \
         --speculative-config '{
             "method":"dspark",
@@ -1193,7 +1200,7 @@ The capture size is not cosmetic: with 128 sequences and seven draft tokens, one
             "kv_cache_dtype":"bfloat16"
         }' \
         --kv-transfer-config '{
-            "kv_connector": "MooncakeConnectorV1",
+            "kv_connector": "MooncakeConnectorV2",
             "kv_role": "kv_consumer",
             "kv_port": "'"$KV_PORT"'",
             "kv_connector_extra_config": {
@@ -1258,7 +1265,7 @@ The capture size is not cosmetic: with 128 sequences and seven draft tokens, one
 
 This section builds on [Section 5.3](#53-pd-disaggregation-1p1d) and keeps its 1P1D topology, role scripts, proxy mapping, and MiniMax-M3.1-Flash `vllm serve` settings on both platforms. On Atlas 800I A3, one Prefill service runs with `DP1 × TP4 × PP4` and one distributed Decode service runs with a global `DP8 × TP4 × PP1` group spanning two hosts, with four local ranks per host. On 950DT products, one Prefill service runs with `DP1 × TP4 × PP2` and one distributed Decode service runs with a global `DP4 × TP4 × PP1` group spanning two hosts, with two local ranks per host. Prefill and Decode switch to `MultiConnector` so live P→D KV transfer and Mooncake KV Cache Pool work together:
 
-- `MooncakeConnectorV1` transfers KV from Prefill to Decode in real time (same role as Section 5.3).
+- `MooncakeConnectorV2` transfers KV from Prefill to Decode in real time (same role as Section 5.3).
 - `AscendStoreConnector` stores KV in the Mooncake KV Cache Pool so later Prefills with the same prefix can hit the pool instead of recomputing.
 - By default the Prefill node performs pool lookup, load, and write.
 
@@ -1270,7 +1277,7 @@ For backend selection, `mooncake.json`, Mooncake Master, eviction, tenant option
 
 | Item | Normal PD (5.3) | Pooled PD (this section) |
 | ---- | --------------- | ------------------------ |
-| Connector | Single `MooncakeConnectorV1` | `MultiConnector` wrapping `MooncakeConnectorV1` + `AscendStoreConnector` |
+| Connector | Single `MooncakeConnectorV2` | `MultiConnector` wrapping `MooncakeConnectorV2` + `AscendStoreConnector` |
 | Mooncake Master | Not required | Start `mooncake_master --enable_offload=true` before Decode / Prefill |
 | `mooncake.json` | Not required | Required on every rank; A3 P and both D nodes use `4GB`, 950DT P and both D nodes use `64GB`; enable SSD offload on all nodes |
 | `lookup_rpc_port` | Not used | **Must be unique per DP rank** (`37000/37100 + DP_RANK`); on 950DT products use one distinct base port per host (D1 `37100`, D2 `37102`) to avoid IPC endpoint collisions |
@@ -1383,7 +1390,7 @@ The 950DT examples use `64GB` per worker rank on Prefill and both Decode hosts. 
 
 #### 5.4.2 Environment Variables
 
-Start from the Section 5.3 environment block for your platform (`HCCL_IF_IP`, `HCCL`/`GLOO` socket IFNAME, `HCCL_BUFFSIZE`, `PYTORCH_NPU_ALLOC_CONF`, `ASCEND_RT_VISIBLE_DEVICES`, and, on A3 Prefill, `VLLM_PP_LAYER_PARTITION="15,15,15,15"`). Then add the pooling-required variables below. Choose the hardware/communication exports from the [Mooncake backend startup examples](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#step-4-start-vllm-inference-service) according to your machine and link type.
+Start from the Section 5.3 environment block for your platform (`HCCL_IF_IP`, `HCCL`/`GLOO` socket IFNAME, `HCCL_BUFFSIZE`, `PYTORCH_NPU_ALLOC_CONF`, `ASCEND_RT_VISIBLE_DEVICES`). For the A3 pooling profile in this section, set `VLLM_PP_LAYER_PARTITION="17,15,15,13"`. Then add the pooling-required variables below. Choose the hardware/communication exports from the [Mooncake backend startup examples](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#step-4-start-vllm-inference-service) according to your machine and link type.
 
 Common pooling exports on Prefill node and DP ranks:
 
@@ -1436,16 +1443,18 @@ Adjust both values to the workload and usable SSD space, allowing for all worker
 
 | Child connector | Port configuration in this example |
 | --- | --- |
-| `MooncakeConnectorV1` | Set `kv_port` explicitly for the P→D connection, using the role-specific `KV_PORT` from Section 5.3. |
+| `MooncakeConnectorV2` | Set `kv_port` explicitly for the P→D connection, using the role-specific `KV_PORT` from Section 5.3. |
 | `AscendStoreConnector` | No explicit `kv_port` is needed: this connector does not use it. Set `kv_connector_extra_config.lookup_rpc_port` for its lookup IPC endpoint and `backend` to `mooncake`; configure the Mooncake Master address separately in `mooncake.json`. |
 
 The shared `KVTransferConfig` schema provides a default `kv_port`, so omitting it is not equivalent to omitting `kv_role`. In particular, `AscendStoreConnector` still requires its own `kv_role`; do not remove that field from either child.
 
 Reuse the Section 5.3 role scripts and launch commands. Replace each role script with the pooled version below. Keep the Section 5.3 `vllm serve` flag style; only `--kv-transfer-config` switches to `MultiConnector`. Derive the Decode `lookup_rpc_port` from `DP_RANK` so each rank uses a distinct IPC endpoint; Prefill has one DP rank and uses `37000`. On 950DT products, one `vllm serve` process per host serves two local DP ranks and the lookup endpoint is namespaced per local DP rank from the base port, so each host uses one distinct base port (D1 `37100`, D2 `37102`).
 
-**A3 series (W8A8) deployment configuration**
+The Decode graph capture sizing guidance in [Section 5.3](#53-pd-disaggregation-1p1d) also applies to the pooled launchers below. Keep `max_cudagraph_capture_size` unset unless observed decode batches need a larger capture cap.
 
-Prefill-Decode disaggregation with KV Cache Pool on 3 Atlas 800I A3 (64GB × 16) for `MiniMax-M3.1-Flash-W8A8` with DSpark speculative decoding.
+**A3 series (W4A8) deployment configuration**
+
+Prefill-Decode disaggregation with KV Cache Pool on 3 Atlas 800I A3 (64GB × 16) for `MiniMax-M3.1-Flash-W4A8` with DSpark speculative decoding.
 
 The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP4` on one host and one distributed Decode service with a global `DP8 × TP4 × PP1` group spanning two hosts, with four local ranks per Decode host. Service settings match Section 5.3; `MultiConnector` adds the KV pool.
 
@@ -1457,31 +1466,33 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
 
 **Deployment scripts**
 
-=== "A3 series (W8A8)"
+=== "A3 series (W4A8)"
 
     **1. Prefill node**
 
-    Save as `run_prefill.sh` alongside `mooncake.json`.
+    Save as `run_prefill.sh` alongside `mooncake.json`. The A3 Prefill and Decode pooling scripts select CANN MegaMoE with shared-expert fusion (`enable_fused_mc2=3`) and require `cann_ops_transformer` in every Prefill and Decode container. Apply the same 4K and 16K input overrides from [Section 5.3](#53-pd-disaggregation-1p1d). For 16K inputs, set `MAX_BATCHED_TOKENS`, `MAX_SCHEDULED_TOKENS`, and `LONG_PREFILL_TOKEN_THRESHOLD` to `8192` in this script.
 
     ```bash
     #!/usr/bin/env bash
     set -e
 
     # Configure these values for the current host.
-    MODEL_PATH="/models/MiniMax-M3.1-Flash-W8A8"
+    MODEL_PATH="/models/MiniMax-M3.1-Flash-W4A8"
     LOCAL_IP="<CURRENT_NODE_IP>"
     NIC_NAME="<CURRENT_NODE_NIC>"
     SERVICE_PORT=19100
     KV_PORT=24000
-    MAX_NUM_SEQS=8
+    MAX_NUM_SEQS=16
     MAX_MODEL_LEN=133000
-    MAX_BATCHED_TOKENS=8192
-    GPU_MEMORY_UTILIZATION=0.85
+    MAX_BATCHED_TOKENS=32768
+    MAX_SCHEDULED_TOKENS=32768
+    LONG_PREFILL_TOKEN_THRESHOLD=32768
+    GPU_MEMORY_UTILIZATION=0.86
 
     # Fixed runtime configuration.
-    export VLLM_PP_LAYER_PARTITION=15,15,15,15
+    export VLLM_PP_LAYER_PARTITION=17,15,15,13
     export VLLM_USE_V2_MODEL_RUNNER=1
-    export HCCL_BUFFSIZE=512
+    export HCCL_BUFFSIZE=2048
     export HCCL_IF_IP="$LOCAL_IP"
     unset HCCL_INTRA_ROCE_ENABLE
     export HCCL_OP_EXPANSION_MODE=AIV
@@ -1526,6 +1537,7 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
         --max-model-len "$MAX_MODEL_LEN" \
         --max-num-seqs "$MAX_NUM_SEQS" \
         --max-num-batched-tokens "$MAX_BATCHED_TOKENS" \
+        --max-num-scheduled-tokens "$MAX_SCHEDULED_TOKENS" \
         --gpu-memory-utilization "$GPU_MEMORY_UTILIZATION" \
         --block-size 128 \
         --kv-cache-dtype bfloat16 \
@@ -1536,14 +1548,14 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
         --reasoning-parser minimax_m3 \
         --data-parallel-size 1 \
         --enforce-eager \
-        --long-prefill-token-threshold 2048 \
+        --long-prefill-token-threshold "$LONG_PREFILL_TOKEN_THRESHOLD" \
         --additional-config '{
             "enable_cpu_binding":true,
-            "multistream_overlap_shared_expert":true,
+            "multistream_overlap_shared_expert":false,
             "enable_shared_expert_dp":true,
             "weight_nz_mode":1,
             "enable_flashcomm1":true,
-            "enable_fused_mc2":0
+            "enable_fused_mc2":3
         }' \
         --kv-transfer-config '{
             "kv_connector": "MultiConnector",
@@ -1551,13 +1563,13 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
             "kv_connector_extra_config": {
                 "connectors": [
                     {
-                        "kv_connector": "MooncakeConnectorV1",
+                        "kv_connector": "MooncakeConnectorV2",
                         "kv_buffer_device": "npu",
                         "kv_role": "'"$KV_ROLE"'",
                         "kv_port": '"$KV_PORT"',
                         "kv_connector_extra_config": {
                             "use_ascend_direct": true,
-                            "prefill": {"dp_size": 1, "tp_size": 4, "pp_size": 4, "pp_layer_partition": "15,15,15,15"},
+                            "prefill": {"dp_size": 1, "tp_size": 4, "pp_size": 4, "pp_layer_partition": "17,15,15,13"},
                             "decode": {"dp_size": 8, "tp_size": 4, "pp_size": 1}
                         }
                     },
@@ -1583,7 +1595,7 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
     set -e
 
     # Configure these values for the current host.
-    MODEL_PATH="/models/MiniMax-M3.1-Flash-W8A8"
+    MODEL_PATH="/models/MiniMax-M3.1-Flash-W4A8"
     LOCAL_IP="<CURRENT_NODE_IP>"
     NIC_NAME="<CURRENT_NODE_NIC>"
     DP_RANK=${1:-0}
@@ -1647,20 +1659,21 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
         --enable-chunked-prefill \
         --enable-prefix-caching \
         --disable-hybrid-kv-cache-manager \
-        --speculative-config '{"method":"dspark","num_speculative_tokens":7,"enforce_eager":true,"kv_cache_dtype":"bfloat16"}' \
+        --speculative-config '{"method":"dspark","num_speculative_tokens":7,"enforce_eager":false,"kv_cache_dtype":"bfloat16"}' \
         --reasoning-parser minimax_m3 \
         --data-parallel-size 8 \
         --data-parallel-size-local 1 \
         --data-parallel-rank "$DP_RANK" \
         --data-parallel-address "$LOCAL_IP" \
         --data-parallel-rpc-port "$DP_RPC_PORT" \
-        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","max_cudagraph_capture_size":512}' \
+        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --additional-config '{
             "enable_cpu_binding":true,
-            "multistream_overlap_shared_expert":true,
+            "multistream_overlap_shared_expert":false,
             "enable_shared_expert_dp":true,
             "enable_flashcomm1":true,
-            "weight_nz_mode":1
+            "weight_nz_mode":1,
+            "enable_fused_mc2":3
         }' \
         --kv-transfer-config '{
             "kv_connector": "MultiConnector",
@@ -1668,13 +1681,13 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
             "kv_connector_extra_config": {
                 "connectors": [
                     {
-                        "kv_connector": "MooncakeConnectorV1",
+                        "kv_connector": "MooncakeConnectorV2",
                         "kv_buffer_device": "npu",
                         "kv_role": "'"$KV_ROLE"'",
                         "kv_port": '"$KV_PORT"',
                         "kv_connector_extra_config": {
                             "use_ascend_direct": true,
-                            "prefill": {"dp_size": 1, "tp_size": 4, "pp_size": 4, "pp_layer_partition": "15,15,15,15"},
+                            "prefill": {"dp_size": 1, "tp_size": 4, "pp_size": 4, "pp_layer_partition": "17,15,15,13"},
                             "decode": {"dp_size": 8, "tp_size": 4, "pp_size": 1}
                         }
                     },
@@ -1700,7 +1713,7 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
     set -e
 
     # Configure these values for the current host.
-    MODEL_PATH="/models/MiniMax-M3.1-Flash-W8A8"
+    MODEL_PATH="/models/MiniMax-M3.1-Flash-W4A8"
     LOCAL_IP="<CURRENT_NODE_IP>"
     NIC_NAME="<CURRENT_NODE_NIC>"
     DECODE_HEAD_IP="<DECODE1_NODE_IP>"
@@ -1766,20 +1779,21 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
         --enable-chunked-prefill \
         --enable-prefix-caching \
         --disable-hybrid-kv-cache-manager \
-        --speculative-config '{"method":"dspark","num_speculative_tokens":7,"enforce_eager":true,"kv_cache_dtype":"bfloat16"}' \
+        --speculative-config '{"method":"dspark","num_speculative_tokens":7,"enforce_eager":false,"kv_cache_dtype":"bfloat16"}' \
         --reasoning-parser minimax_m3 \
         --data-parallel-size 8 \
         --data-parallel-size-local 1 \
         --data-parallel-rank "$DP_RANK" \
         --data-parallel-address "$DECODE_HEAD_IP" \
         --data-parallel-rpc-port "$DP_RPC_PORT" \
-        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","max_cudagraph_capture_size":512}' \
+        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --additional-config '{
             "enable_cpu_binding":true,
-            "multistream_overlap_shared_expert":true,
+            "multistream_overlap_shared_expert":false,
             "enable_shared_expert_dp":true,
             "enable_flashcomm1":true,
-            "weight_nz_mode":1
+            "weight_nz_mode":1,
+            "enable_fused_mc2":3
         }' \
         --kv-transfer-config '{
             "kv_connector": "MultiConnector",
@@ -1787,13 +1801,13 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
             "kv_connector_extra_config": {
                 "connectors": [
                     {
-                        "kv_connector": "MooncakeConnectorV1",
+                        "kv_connector": "MooncakeConnectorV2",
                         "kv_buffer_device": "npu",
                         "kv_role": "'"$KV_ROLE"'",
                         "kv_port": '"$KV_PORT"',
                         "kv_connector_extra_config": {
                             "use_ascend_direct": true,
-                            "prefill": {"dp_size": 1, "tp_size": 4, "pp_size": 4, "pp_layer_partition": "15,15,15,15"},
+                            "prefill": {"dp_size": 1, "tp_size": 4, "pp_size": 4, "pp_layer_partition": "17,15,15,13"},
                             "decode": {"dp_size": 8, "tp_size": 4, "pp_size": 1}
                         }
                     },
@@ -1829,7 +1843,8 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
     KV_PORT=30000
     MAX_NUM_SEQS=128
     MAX_MODEL_LEN=133000
-    MAX_BATCHED_TOKENS=8000
+    MAX_BATCHED_TOKENS=8192
+    LONG_PREFILL_TOKEN_THRESHOLD=2048
     GPU_MEMORY_UTILIZATION=0.85
 
     # Fixed runtime configuration.
@@ -1874,9 +1889,9 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
         --pipeline-parallel-size 2 \
         --served-model-name minimax-m3.1-flash \
         --trust-remote-code \
-        --dtype bfloat16 \
         --max-num-seqs "$MAX_NUM_SEQS" \
         --max-num-batched-tokens "$MAX_BATCHED_TOKENS" \
+        --long-prefill-token-threshold "$LONG_PREFILL_TOKEN_THRESHOLD" \
         --max-model-len "$MAX_MODEL_LEN" \
         --disable-hybrid-kv-cache-manager \
         --enable-expert-parallel \
@@ -1894,10 +1909,10 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
         --enable-prefix-caching \
         --additional-config '{
             "enable_cpu_binding": true,
-            "multistream_overlap_shared_expert": true,
+            "multistream_overlap_shared_expert": false,
             "enable_shared_expert_dp": true,
             "enable_flashcomm1": true,
-            "enable_fused_mc2": 0
+            "enable_fused_mc2": 3
         }' \
         --speculative-config '{
             "method":"dspark",
@@ -1911,7 +1926,7 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
             "kv_connector_extra_config": {
                 "connectors": [
                     {
-                        "kv_connector": "MooncakeConnectorV1",
+                        "kv_connector": "MooncakeConnectorV2",
                         "kv_buffer_device": "npu",
                         "kv_role": "'"$KV_ROLE"'",
                         "kv_port": '"$KV_PORT"',
@@ -1954,7 +1969,7 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
     KV_PORT=26900
     MAX_NUM_SEQS=128
     MAX_MODEL_LEN=133000
-    MAX_BATCHED_TOKENS=8000
+    MAX_BATCHED_TOKENS=8192
     GPU_MEMORY_UTILIZATION=0.92
 
     # Fixed runtime configuration.
@@ -2000,7 +2015,6 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
         --pipeline-parallel-size 1 \
         --served-model-name minimax-m3.1-flash \
         --trust-remote-code \
-        --dtype bfloat16 \
         --max-num-seqs "$MAX_NUM_SEQS" \
         --max-num-batched-tokens "$MAX_BATCHED_TOKENS" \
         --max-model-len "$MAX_MODEL_LEN" \
@@ -2017,16 +2031,16 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
         --safetensors-load-strategy prefetch \
         --enable-prefix-caching \
         --seed 1024 \
-        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","max_cudagraph_capture_size":1024}' \
+        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --additional-config '{
             "enable_cpu_binding": true,
             "ascend_compilation_config": {
-                "fuse_norm_quant": false,
-                "fuse_qknorm_rope": true
+                "fuse_qknorm_rope": false
             },
-            "multistream_overlap_shared_expert": true,
+            "multistream_overlap_shared_expert": false,
             "enable_shared_expert_dp": true,
-            "enable_flashcomm1": true
+            "enable_flashcomm1": true,
+            "enable_fused_mc2": 3
         }' \
         --speculative-config '{
             "method":"dspark",
@@ -2040,7 +2054,7 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
             "kv_connector_extra_config": {
                 "connectors": [
                     {
-                        "kv_connector": "MooncakeConnectorV1",
+                        "kv_connector": "MooncakeConnectorV2",
                         "kv_buffer_device": "npu",
                         "kv_role": "'"$KV_ROLE"'",
                         "kv_port": '"$KV_PORT"',
@@ -2082,7 +2096,7 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
     KV_PORT=26900
     MAX_NUM_SEQS=128
     MAX_MODEL_LEN=133000
-    MAX_BATCHED_TOKENS=8000
+    MAX_BATCHED_TOKENS=8192
     GPU_MEMORY_UTILIZATION=0.92
 
     # Fixed runtime configuration.
@@ -2128,7 +2142,6 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
         --pipeline-parallel-size 1 \
         --served-model-name minimax-m3.1-flash \
         --trust-remote-code \
-        --dtype bfloat16 \
         --max-num-seqs "$MAX_NUM_SEQS" \
         --max-num-batched-tokens "$MAX_BATCHED_TOKENS" \
         --max-model-len "$MAX_MODEL_LEN" \
@@ -2145,16 +2158,16 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
         --safetensors-load-strategy prefetch \
         --enable-prefix-caching \
         --seed 1024 \
-        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","max_cudagraph_capture_size":1024}' \
+        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --additional-config '{
             "enable_cpu_binding": true,
             "ascend_compilation_config": {
-                "fuse_norm_quant": false,
-                "fuse_qknorm_rope": true
+                "fuse_qknorm_rope": false
             },
-            "multistream_overlap_shared_expert": true,
+            "multistream_overlap_shared_expert": false,
             "enable_shared_expert_dp": true,
-            "enable_flashcomm1": true
+            "enable_flashcomm1": true,
+            "enable_fused_mc2": 3
         }' \
         --speculative-config '{
             "method":"dspark",
@@ -2168,7 +2181,7 @@ The 1P1D topology uses one Prefill service with `DP1 × TP4 × PP2` on one host 
             "kv_connector_extra_config": {
                 "connectors": [
                     {
-                        "kv_connector": "MooncakeConnectorV1",
+                        "kv_connector": "MooncakeConnectorV2",
                         "kv_buffer_device": "npu",
                         "kv_role": "'"$KV_ROLE"'",
                         "kv_port": '"$KV_PORT"',
@@ -2293,37 +2306,88 @@ Proxy (:19080)
 5. Confirm Decode logs still show a normal Mooncake P→D KV transfer.
 6. Confirm SSD storage initializes under `ssd_offload_path` for each contributing worker. Use a working set larger than the memory pool to verify SSD offload and subsequent reads; a memory-pool hit alone does not exercise the SSD tier.
 
-### 5.5 1M-Token Context Deployment
+### 5.5 1M-Token Context Deployment {: #55-1m-token-context-deployment }
 
-This text-only W8A8 profile uses a 1P1D topology: one Prefill service on one host and one distributed Decode service spanning two hosts. The two Decode hosts share one global DP4 × TP8 × PP1 group. All three hosts are Atlas 800I A3 machines, each with 16 visible 64 GB NPU devices. Here, 1M means **1,048,576 input tokens**. The total context limit is `1050624`, reserving 2048 positions for generation; the verification request below caps generation at 256 tokens. Use the model image and W8A8 checkpoint from Sections 3 and 4 on every node. The validated runtime uses vLLM 0.32.0, torch_npu 2.10.0.post7, and CANN 9.2.0, with the M3.1 operators and selected-parameter prefetch options shown below available in the image.
+Both platforms use a text-only 1P1D topology: one Prefill service on one host and one distributed Decode service spanning two hosts. Here, 1M means **1,048,576 input tokens**. Both profiles set `--max-model-len 1050624`, reserving 2048 positions for generation, and disable local prefix caching on all roles. Select the hardware tab for its topology, scripts, launch commands, and verification workload.
 
-| Host | Global DP / TP / PP | Local DP ranks | API ports | Batched-token budget |
-| --- | --- | --- | --- | --- |
-| Prefill host | 1 / 8 / 2 | 0 | 31050 | 8192 |
-| Decode host 1 | 4 / 8 / 1 | 0–1 | 31260, 31261 | 1 |
-| Decode host 2 | 4 / 8 / 1 | 2–3 | 31260, 31261 | 1 |
+=== "Atlas 800I A3 (W4A8)"
 
-This is a functional long-context configuration with one sequence per Decode replica. Both roles use eager execution, Model Runner V2, BF16 KV caches, and chunked prefill. Speculative decoding, prefix caching, asynchronous scheduling, and static kernels are disabled. The batched-token budget limits each iteration; it does not limit the total input length.
+    ```text
+    Client → Proxy (:19080) → Prefill (DP1 × TP8 × PP2, :31050)
+                                 │ Mooncake KV transfer
+                                 ▼
+                         Distributed Decode (DP4 × TP8 / EP32)
+                         ├─ D1: ranks 0–1 (:31260, :31261)
+                         └─ D2: ranks 2–3 (:31260, :31261)
+    ```
 
-Decode reserves about 45.1 GiB of KV cache per worker. To retain workspace for the attention operators, it prefetches router and attention-projection weights from CPU using `gate.weight`, `qkv_proj.weight`, and `o_proj.weight`. Other weights remain on NPU. Decode uses `weight_nz_mode=0` so the selected projection weights use ordinary layouts for prefetching. Allow for these CPU-to-NPU transfers when evaluating latency; tune performance separately.
+    This text-only W4A8 profile uses a 1P1D topology: one Prefill service on one host and one distributed Decode service spanning two hosts. The two Decode hosts share one global DP4 × TP8 × PP1 group. All three hosts are Atlas 800I A3 machines, each with 16 visible 64 GB NPU devices. Here, 1M means **1,048,576 input tokens**. The total context limit is `1050624`, reserving 2048 positions for generation; the verification request below caps generation at 256 tokens. Use the model image and shared W4A8 checkpoint from Sections 3 and 4 on every node.
+
+    | Host | Global DP / TP / PP | Local DP ranks | API ports | Batched-token budget |
+    | --- | --- | --- | --- | --- |
+    | Prefill host | 1 / 8 / 2 | 0 | 31050 | 8192 |
+    | Decode host 1 | 4 / 8 / 1 | 0–1 | 31260, 31261 | 1 |
+    | Decode host 2 | 4 / 8 / 1 | 2–3 | 31260, 31261 | 1 |
+
+    The scripts configure one sequence per Decode replica. Both roles use eager execution, Model Runner V2, BF16 KV caches, and chunked prefill. Speculative decoding, prefix caching, asynchronous scheduling, and static kernels are disabled. The batched-token budget limits each iteration; it does not limit the total input length.
+
+    The Decode template prefetches router and attention-projection weights from CPU using `gate.weight`, `qkv_proj.weight`, and `o_proj.weight`. Other weights remain on NPU. Decode uses `weight_nz_mode=0` so the selected projection weights use ordinary layouts for prefetching. Allow for these CPU-to-NPU transfers when evaluating latency; tune performance separately.
+
+=== "950DT products"
+
+    This text-only W8A8-MXFP8 profile uses three 950DT products hosts, each with eight 96 GB NPUs (24 NPUs in total). One Prefill service uses DP1 × TP4 × PP2 on the first host. One distributed Decode service uses a global DP4 × TP4 × PP1 / EP16 group across the other two hosts: D1 serves ranks 0–1 and D2 serves ranks 2–3. Each Decode host exposes one HTTP API for its two local ranks; D2 also serves HTTP and must not use `--headless`.
+
+    ```text
+    Client → Proxy (:19080) → Prefill (DP1 × TP4 × PP2, :31050)
+                                 │ Mooncake KV transfer
+                                 ▼
+                         Distributed Decode (DP4 × TP4 / EP16)
+                         ├─ D1: ranks 0–1 (:31060)
+                         └─ D2: ranks 2–3 (:31060)
+    ```
+
+    | Host | Global DP / TP / PP | Local DP ranks | API port | Batched-token budget |
+    | --- | --- | --- | --- | --- |
+    | Prefill host | 1 / 4 / 2 | 0 | 31050 | 8192 |
+    | Decode host 1 | 4 / 4 / 1 | 0–1 | 31060 | 8192 |
+    | Decode host 2 | 4 / 4 / 1 | 2–3 | 31060 | 8192 |
+
+    All roles use Model Runner V2, FP8 main-model KV cache, `MAX_MODEL_LEN=1050624`, `MAX_NUM_SEQS=1`, and disabled local prefix caching. DSpark uses seven draft tokens with BF16 draft KV cache and `enforce_eager=true` on all three hosts. Prefill is eager; Decode keeps target graph mode `FULL_DECODE_ONLY` and `fuse_qknorm_rope=true`, with graph capture size left to the runtime default. For DSpark graph settings on shorter contexts, see [Section 5.3](#53-pd-disaggregation-1p1d).
+
+    Prefill uses `gpu-memory-utilization=0.85` and `HCCL_BUFFSIZE=512`; both Decode hosts use `0.92` and `1024`, respectively. KV memory is allocated from that budget, without an explicit `--kv-cache-memory-bytes` or CPU weight offload.
 
 #### 5.5.1 Preparation
 
-Complete the communication checks in [Section 3.2](#32-verify-multi-node-communication), and prepare the containers, W8A8 weights, and Mooncake dependencies from Sections 4 and 5.3. Replace the IP/NIC placeholders with each host's communication-network IP and matching interface. Adjust the CANN environment-script path if needed. The templates set `VLLM_HOST_IP` as well as the HCCL/GLOO interfaces so KV-transfer endpoints advertise the intended network.
+Complete the communication checks in [Section 3.2](#32-verify-multi-node-communication), and prepare the containers, platform-specific weights, and Mooncake dependencies from Sections 4 and 5.3. Replace the IP/NIC placeholders with each host's communication-network IP and matching interface. Adjust the CANN environment-script path if needed. Both profiles use `MooncakeConnectorV2` for direct P→D KV transfer, without a KV cache pool.
 
-Use the same `launch_online_dp.py` as [MiniMax-M3 Section 5.3.1](MiniMax-M3.md#531-prefill-decode-disaggregation): copy that section's complete Python launcher, including its `--pp-size` option. Create separate role directories inside the containers:
+=== "Atlas 800I A3 (W4A8)"
 
-```bash
-mkdir -p /workspace/m31-1m/prefill /workspace/m31-1m/decode
-```
+    Use W4A8 weights. The templates set `VLLM_HOST_IP` as well as the HCCL/GLOO interfaces so KV-transfer endpoints advertise the intended network.
 
-Save a copy of `launch_online_dp.py` in each role directory that will be used. Save the Prefill template below as `/workspace/m31-1m/prefill/run_dp_template.sh` on P, and the Decode template as `/workspace/m31-1m/decode/run_dp_template.sh` on both D hosts. Keep P and D directories separate even on shared storage: the launcher reads `./run_dp_template.sh` from its working directory.
+    Use the same `launch_online_dp.py` as [MiniMax-M3 Section 5.3.1](MiniMax-M3.md#531-prefill-decode-disaggregation): copy that section's complete Python launcher, including its `--pp-size` option. Create separate role directories inside the containers:
 
-The templates use named environment variables. Set host-specific values in the launch blocks in Section 5.5.3; the launcher supplies each engine's `DP_RANK`, `SERVICE_PORT`, and `VISIBLE_DEVICES`. Each engine occupies `TP_SIZE × PP_SIZE` NPUs. Each Decode engine serves one DP rank with `--data-parallel-size-local 1`; the launcher's `--dp-size-local 2` starts two engines per D host. Both D hosts use the first D host's IP as `DP_ADDRESS` and share one global DP4 group.
+    ```bash
+    mkdir -p /workspace/m31-1m/prefill /workspace/m31-1m/decode
+    ```
+
+    Save a copy of `launch_online_dp.py` in each role directory that will be used. Save the Prefill template below as `/workspace/m31-1m/prefill/run_dp_template.sh` on P, and the Decode template as `/workspace/m31-1m/decode/run_dp_template.sh` on both D hosts. Keep P and D directories separate even on shared storage: the launcher reads `./run_dp_template.sh` from its working directory.
+
+    The templates use named environment variables. Set host-specific values in the launch blocks in Section 5.5.3; the launcher supplies each engine's `DP_RANK`, `SERVICE_PORT`, and `VISIBLE_DEVICES`. Each engine occupies `TP_SIZE × PP_SIZE` NPUs. Each Decode engine serves one DP rank with `--data-parallel-size-local 1`; the launcher's `--dp-size-local 2` starts two engines per D host. Both D hosts use the first D host's IP as `DP_ADDRESS` and share one global DP4 group.
+
+=== "950DT products"
+
+    Use the W8A8-MXFP8 weights and the 950DT container from Section 4. For this profile, keep the host's `/etc/hixlep` mount and omit the `/etc/hccl_rootinfo.json` bind mount. The scripts use the installed communication SDK's resource discovery and leave `ascend_local_comm_res_path` unset in the connector. Keep each host's own fabric configuration; do not copy another host's identity files. Verify NPU-buffer transfer among all three hosts as well as the cross-host Decode HCCL group before loading the model. TCP reachability alone does not verify the NPU data path.
+
+    ```bash
+    mkdir -p /workspace/m31-1m
+    cd /workspace/m31-1m
+    ```
+
+    Save the following role scripts in that directory on their respective hosts. This profile uses native local-DP launch: one `vllm serve` command per host, with two local DP ranks on each Decode host. It does not use the A3 `launch_online_dp.py` launcher. Keep `DECODE_HEAD_IP` set to D1's communication IP on both Decode hosts, with DP RPC port `6885` and KV port `26900`.
 
 #### 5.5.2 Service Scripts
 
-=== "Atlas 800I A3 (W8A8)"
+=== "Atlas 800I A3 (W4A8)"
 
     **1. Prefill node: `prefill/run_dp_template.sh`**
 
@@ -2334,10 +2398,10 @@ The templates use named environment variables. Set host-specific values in the l
     unset http_proxy https_proxy ftp_proxy all_proxy HTTP_PROXY HTTPS_PROXY FTP_PROXY ALL_PROXY
     source /usr/local/Ascend/ascend-toolkit/set_env.sh
 
-    # Set this host's communication IP, NIC and W8A8 weight path.
+    # Set this host's communication IP, NIC and W4A8 weight path.
     export LOCAL_IP="${LOCAL_IP:-<CURRENT_NODE_IP>}"
     export NIC_NAME="${NIC_NAME:-<CURRENT_NODE_NIC>}"
-    export MODEL_PATH="${MODEL_PATH:-/models/MiniMax-M3.1-Flash-W8A8}"
+    export MODEL_PATH="${MODEL_PATH:-/models/MiniMax-M3.1-Flash-W4A8}"
 
     # The launcher supplies these values for the Prefill engine.
     export DP_SIZE=${DP_SIZE:-1}
@@ -2355,7 +2419,7 @@ The templates use named environment variables. Set host-specific values in the l
     export HCCL_IF_IP="$LOCAL_IP"
     export VLLM_HOST_IP="$LOCAL_IP"
     export HCCL_CONNECT_TIMEOUT=120
-    export HCCL_EXEC_TIMEOUT=1800
+    export HCCL_EXEC_TIMEOUT=3600
     export HCCL_SOCKET_IFNAME="$NIC_NAME"
     export ASCEND_ENABLE_USE_FABRIC_MEM=1
     export ASCEND_RT_VISIBLE_DEVICES="$VISIBLE_DEVICES"
@@ -2405,7 +2469,7 @@ The templates use named environment variables. Set host-specific values in the l
         "enable_flashcomm1": true
     }' \
         --kv-transfer-config '{
-        "kv_connector": "MooncakeConnectorV1",
+        "kv_connector": "MooncakeConnectorV2",
         "kv_buffer_device": "npu",
         "kv_role": "kv_producer",
         "kv_port": 20000,
@@ -2436,10 +2500,10 @@ The templates use named environment variables. Set host-specific values in the l
     unset http_proxy https_proxy ftp_proxy all_proxy HTTP_PROXY HTTPS_PROXY FTP_PROXY ALL_PROXY
     source /usr/local/Ascend/ascend-toolkit/set_env.sh
 
-    # Set this host's communication IP, NIC and W8A8 weight path.
+    # Set this host's communication IP, NIC and W4A8 weight path.
     export LOCAL_IP="${LOCAL_IP:-<CURRENT_NODE_IP>}"
     export NIC_NAME="${NIC_NAME:-<CURRENT_NODE_NIC>}"
-    export MODEL_PATH="${MODEL_PATH:-/models/MiniMax-M3.1-Flash-W8A8}"
+    export MODEL_PATH="${MODEL_PATH:-/models/MiniMax-M3.1-Flash-W4A8}"
 
     # Both D hosts use the first D host's IP as the global DP coordinator.
     export DP_SIZE=${DP_SIZE:-4}
@@ -2460,7 +2524,7 @@ The templates use named environment variables. Set host-specific values in the l
     export HCCL_IF_IP="$LOCAL_IP"
     export VLLM_HOST_IP="$LOCAL_IP"
     export HCCL_CONNECT_TIMEOUT=120
-    export HCCL_EXEC_TIMEOUT=1800
+    export HCCL_EXEC_TIMEOUT=3600
     export HCCL_OP_EXPANSION_MODE="AIV"
     export HCCL_SOCKET_IFNAME="$NIC_NAME"
     export ASCEND_ENABLE_USE_FABRIC_MEM=1
@@ -2523,7 +2587,7 @@ The templates use named environment variables. Set host-specific values in the l
         "enable_flashcomm1": false
     }' \
         --kv-transfer-config '{
-        "kv_connector": "MooncakeConnectorV1",
+        "kv_connector": "MooncakeConnectorV2",
         "kv_buffer_device": "npu",
         "kv_role": "kv_consumer",
         "kv_port": '"$KV_PORT"',
@@ -2545,189 +2609,632 @@ The templates use named environment variables. Set host-specific values in the l
     }'
     ```
 
-Keep the tested Decode settings on both hosts: `HCCL_BUFFSIZE=8`, token budget and long-prefill threshold `1`, and `48421142528` bytes of KV cache per worker. The KV handshake port is `21000 + DP_RANK × 64`, giving `21000`, `21064`, `21128`, and `21192`; Prefill uses `20000`. These ports are separate from the HTTP and DP RPC ports. If changing TP/PP/DP, update both roles' KV-transfer layouts and all launch mappings together.
+    Keep the tested Decode settings on both hosts: `HCCL_BUFFSIZE=8`, token budget and long-prefill threshold `1`, and `48421142528` bytes of KV cache per worker. The KV handshake port is `21000 + DP_RANK × 64`, giving `21000`, `21064`, `21128`, and `21192`; Prefill uses `20000`. These ports are separate from the HTTP and DP RPC ports. If changing TP/PP/DP, update both roles' KV-transfer layouts and all launch mappings together.
+
+=== "950DT products"
+
+    **1. Prefill node: `run_prefill.sh`**
+
+    ```bash
+    #!/usr/bin/env bash
+    set -e
+    unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY
+    source /usr/local/Ascend/ascend-toolkit/set_env.sh
+    export TRITON_ALLOW_NON_CONSTEXPR_GLOBALS=1
+    export VLLM_WORKER_MULTIPROC_METHOD=spawn
+    export TORCH_DEVICE_BACKEND_AUTOLOAD=0
+    export HCCL_CONNECT_TIMEOUT=180
+    export HCCL_EXEC_TIMEOUT=3600
+    export VLLM_ALLOW_LONG_MAX_MODEL_LEN=1
+
+    # Configure these values for the current host.
+    MODEL_PATH="/models/MiniMax-M3.1-Flash-W8A8-MXFP8"
+    LOCAL_IP="<PREFILL_NODE_IP>"
+    NIC_NAME="<CURRENT_NODE_NIC>"
+    SERVICE_PORT=31050
+    DP_RPC_PORT=6884
+    KV_PORT=30000
+    MAX_NUM_SEQS=1
+    MAX_MODEL_LEN=1050624
+    MAX_BATCHED_TOKENS=8192
+    GPU_MEMORY_UTILIZATION=0.85
+
+    # Fixed runtime configuration.
+    export VLLM_USE_FASTOKENS=1
+    export VLLM_USE_V2_MODEL_RUNNER=1
+    export VLLM_ENGINE_READY_TIMEOUT_S=1800
+    export HCCL_BUFFSIZE=512
+    export HCCL_IF_IP="$LOCAL_IP"
+    export HCCL_OP_EXPANSION_MODE="CCU_SCHED"
+    export HCCL_SOCKET_IFNAME="$NIC_NAME"
+    export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+    export GLOO_SOCKET_IFNAME="$NIC_NAME"
+    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+
+    vllm serve "$MODEL_PATH" \
+        --host 0.0.0.0 \
+        --port "$SERVICE_PORT" \
+        --data-parallel-size 1 \
+        --data-parallel-size-local 1 \
+        --data-parallel-address "$LOCAL_IP" \
+        --data-parallel-rpc-port "$DP_RPC_PORT" \
+        --tensor-parallel-size 4 \
+        --pipeline-parallel-size 2 \
+        --served-model-name minimax-m3.1-flash \
+        --trust-remote-code \
+        --dtype bfloat16 \
+        --max-num-seqs "$MAX_NUM_SEQS" \
+        --max-num-batched-tokens "$MAX_BATCHED_TOKENS" \
+        --max-model-len "$MAX_MODEL_LEN" \
+        --disable-hybrid-kv-cache-manager \
+        --enable-expert-parallel \
+        --quantization ascend \
+        --gpu-memory-utilization "$GPU_MEMORY_UTILIZATION" \
+        --distributed-executor-backend mp \
+        --kv-cache-dtype fp8 \
+        --reasoning-parser minimax_m3 \
+        --enable-auto-tool-choice \
+        --tool-call-parser minimax_m3 \
+        --language-model-only \
+        --safetensors-load-strategy prefetch \
+        --enforce-eager \
+        --enable-chunked-prefill \
+        --no-enable-prefix-caching \
+        --additional-config '{
+            "enable_cpu_binding": true,
+            "multistream_overlap_shared_expert": false,
+            "enable_shared_expert_dp": true,
+            "enable_flashcomm1": true,
+            "enable_fused_mc2": 3
+        }' \
+        --speculative-config '{
+            "method":"dspark",
+            "num_speculative_tokens":7,
+            "enforce_eager":true,
+            "kv_cache_dtype":"bfloat16"
+        }' \
+        --kv-transfer-config '{
+            "kv_connector": "MooncakeConnectorV2",
+            "kv_role": "kv_producer",
+            "kv_port": "'"$KV_PORT"'",
+            "kv_connector_extra_config": {
+                "use_ascend_direct": true,
+                "prefill": {
+                    "dp_size": 1,
+                    "tp_size": 4,
+                    "pp_size": 2
+                },
+                "decode": {
+                    "dp_size": 4,
+                    "tp_size": 4,
+                    "pp_size": 1
+                }
+            }
+        }'
+    ```
+
+    **2. First Decode node: `run_decode_head.sh` (DP ranks 0–1)**
+
+    ```bash
+    #!/usr/bin/env bash
+    set -e
+    unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY
+    source /usr/local/Ascend/ascend-toolkit/set_env.sh
+    export TRITON_ALLOW_NON_CONSTEXPR_GLOBALS=1
+    export VLLM_WORKER_MULTIPROC_METHOD=spawn
+    export TORCH_DEVICE_BACKEND_AUTOLOAD=0
+    export HCCL_CONNECT_TIMEOUT=180
+    export HCCL_EXEC_TIMEOUT=3600
+    export VLLM_ALLOW_LONG_MAX_MODEL_LEN=1
+
+    # Configure these values for the current host.
+    MODEL_PATH="/models/MiniMax-M3.1-Flash-W8A8-MXFP8"
+    LOCAL_IP="<FIRST_DECODE_NODE_IP>"
+    NIC_NAME="<CURRENT_NODE_NIC>"
+    # D1 is the Data Parallel master; D2 must use the same value.
+    DECODE_HEAD_IP="$LOCAL_IP"
+    SERVICE_PORT=31060
+    DP_RPC_PORT=6885
+    KV_PORT=26900
+    MAX_NUM_SEQS=1
+    MAX_MODEL_LEN=1050624
+    MAX_BATCHED_TOKENS=8192
+    GPU_MEMORY_UTILIZATION=0.92
+
+    # Fixed runtime configuration.
+    export VLLM_USE_V2_MODEL_RUNNER=1
+    export VLLM_ENGINE_READY_TIMEOUT_S=1800
+    export HCCL_BUFFSIZE=1024
+    export HCCL_IF_IP="$LOCAL_IP"
+    export HCCL_OP_EXPANSION_MODE="CCU_SCHED"
+    export HCCL_SOCKET_IFNAME="$NIC_NAME"
+    export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+    export GLOO_SOCKET_IFNAME="$NIC_NAME"
+    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+
+    vllm serve "$MODEL_PATH" \
+        --host 0.0.0.0 \
+        --port "$SERVICE_PORT" \
+        --data-parallel-size 4 \
+        --data-parallel-size-local 2 \
+        --data-parallel-start-rank 0 \
+        --data-parallel-address "$DECODE_HEAD_IP" \
+        --data-parallel-rpc-port "$DP_RPC_PORT" \
+        --tensor-parallel-size 4 \
+        --pipeline-parallel-size 1 \
+        --served-model-name minimax-m3.1-flash \
+        --trust-remote-code \
+        --dtype bfloat16 \
+        --max-num-seqs "$MAX_NUM_SEQS" \
+        --max-num-batched-tokens "$MAX_BATCHED_TOKENS" \
+        --max-model-len "$MAX_MODEL_LEN" \
+        --disable-hybrid-kv-cache-manager \
+        --enable-expert-parallel \
+        --quantization ascend \
+        --gpu-memory-utilization "$GPU_MEMORY_UTILIZATION" \
+        --distributed-executor-backend mp \
+        --kv-cache-dtype fp8 \
+        --reasoning-parser minimax_m3 \
+        --enable-auto-tool-choice \
+        --tool-call-parser minimax_m3 \
+        --language-model-only \
+        --safetensors-load-strategy prefetch \
+        --no-enable-prefix-caching \
+        --seed 1024 \
+        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+        --additional-config '{
+            "enable_cpu_binding": true,
+            "ascend_compilation_config": {
+                "fuse_norm_quant": false,
+                "fuse_qknorm_rope": true
+            },
+            "multistream_overlap_shared_expert": false,
+            "enable_shared_expert_dp": true,
+            "enable_flashcomm1": true
+        }' \
+        --speculative-config '{
+            "method":"dspark",
+            "num_speculative_tokens":7,
+            "enforce_eager":true,
+            "kv_cache_dtype":"bfloat16"
+        }' \
+        --kv-transfer-config '{
+            "kv_connector": "MooncakeConnectorV2",
+            "kv_role": "kv_consumer",
+            "kv_port": "'"$KV_PORT"'",
+            "kv_connector_extra_config": {
+                "use_ascend_direct": true,
+                "prefill": {
+                    "dp_size": 1,
+                    "tp_size": 4,
+                    "pp_size": 2
+                },
+                "decode": {
+                    "dp_size": 4,
+                    "tp_size": 4,
+                    "pp_size": 1
+                }
+            }
+        }'
+    ```
+
+    **3. Second Decode node: `run_decode_worker.sh` (DP ranks 2–3)**
+
+    ```bash
+    #!/usr/bin/env bash
+    set -e
+    unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY
+    source /usr/local/Ascend/ascend-toolkit/set_env.sh
+    export TRITON_ALLOW_NON_CONSTEXPR_GLOBALS=1
+    export VLLM_WORKER_MULTIPROC_METHOD=spawn
+    export TORCH_DEVICE_BACKEND_AUTOLOAD=0
+    export HCCL_CONNECT_TIMEOUT=180
+    export HCCL_EXEC_TIMEOUT=3600
+    export VLLM_ALLOW_LONG_MAX_MODEL_LEN=1
+
+    # Configure these values for the current host.
+    MODEL_PATH="/models/MiniMax-M3.1-Flash-W8A8-MXFP8"
+    LOCAL_IP="<SECOND_DECODE_NODE_IP>"
+    NIC_NAME="<CURRENT_NODE_NIC>"
+    DECODE_HEAD_IP="<FIRST_DECODE_NODE_IP>"
+    SERVICE_PORT=31060
+    DP_RPC_PORT=6885
+    KV_PORT=26900
+    MAX_NUM_SEQS=1
+    MAX_MODEL_LEN=1050624
+    MAX_BATCHED_TOKENS=8192
+    GPU_MEMORY_UTILIZATION=0.92
+
+    # Fixed runtime configuration.
+    export VLLM_USE_V2_MODEL_RUNNER=1
+    export VLLM_ENGINE_READY_TIMEOUT_S=1800
+    export HCCL_BUFFSIZE=1024
+    export HCCL_IF_IP="$LOCAL_IP"
+    export HCCL_OP_EXPANSION_MODE="CCU_SCHED"
+    export HCCL_SOCKET_IFNAME="$NIC_NAME"
+    export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+    export GLOO_SOCKET_IFNAME="$NIC_NAME"
+    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+
+    vllm serve "$MODEL_PATH" \
+        --host 0.0.0.0 \
+        --port "$SERVICE_PORT" \
+        --data-parallel-size 4 \
+        --data-parallel-size-local 2 \
+        --data-parallel-start-rank 2 \
+        --data-parallel-address "$DECODE_HEAD_IP" \
+        --data-parallel-rpc-port "$DP_RPC_PORT" \
+        --tensor-parallel-size 4 \
+        --pipeline-parallel-size 1 \
+        --served-model-name minimax-m3.1-flash \
+        --trust-remote-code \
+        --dtype bfloat16 \
+        --max-num-seqs "$MAX_NUM_SEQS" \
+        --max-num-batched-tokens "$MAX_BATCHED_TOKENS" \
+        --max-model-len "$MAX_MODEL_LEN" \
+        --disable-hybrid-kv-cache-manager \
+        --enable-expert-parallel \
+        --quantization ascend \
+        --gpu-memory-utilization "$GPU_MEMORY_UTILIZATION" \
+        --distributed-executor-backend mp \
+        --kv-cache-dtype fp8 \
+        --reasoning-parser minimax_m3 \
+        --enable-auto-tool-choice \
+        --tool-call-parser minimax_m3 \
+        --language-model-only \
+        --safetensors-load-strategy prefetch \
+        --no-enable-prefix-caching \
+        --seed 1024 \
+        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+        --additional-config '{
+            "enable_cpu_binding": true,
+            "ascend_compilation_config": {
+                "fuse_norm_quant": false,
+                "fuse_qknorm_rope": true
+            },
+            "multistream_overlap_shared_expert": false,
+            "enable_shared_expert_dp": true,
+            "enable_flashcomm1": true
+        }' \
+        --speculative-config '{
+            "method":"dspark",
+            "num_speculative_tokens":7,
+            "enforce_eager":true,
+            "kv_cache_dtype":"bfloat16"
+        }' \
+        --kv-transfer-config '{
+            "kv_connector": "MooncakeConnectorV2",
+            "kv_role": "kv_consumer",
+            "kv_port": "'"$KV_PORT"'",
+            "kv_connector_extra_config": {
+                "use_ascend_direct": true,
+                "prefill": {
+                    "dp_size": 1,
+                    "tp_size": 4,
+                    "pp_size": 2
+                },
+                "decode": {
+                    "dp_size": 4,
+                    "tp_size": 4,
+                    "pp_size": 1
+                }
+            }
+        }'
+    ```
+
+    Keep the topology declarations identical in all three connectors. Prefill uses DP RPC port `6884` and KV port `30000`; Decode uses `6885` and `26900`. These are separate from the HTTP ports. Prefix caching remains disabled on P and both D hosts, including when repeating an identical prompt.
 
 #### 5.5.3 Start the Services
 
-**1. Prefill node**
+=== "Atlas 800I A3 (W4A8)"
 
-```bash
-cd /workspace/m31-1m/prefill
+    **1. Prefill node**
 
-export LOCAL_IP="<PREFILL_NODE_IP>"
-export NIC_NAME="<PREFILL_NODE_NIC>"
-export MODEL_PATH="/models/MiniMax-M3.1-Flash-W8A8"
-export DP_SIZE=1
-export TP_SIZE=8
-export PP_SIZE=2
-export LOCAL_DP_SIZE=1
-export DP_RANK_START=0
-export DP_ADDRESS="$LOCAL_IP"
-export DP_RPC_PORT=6884
-export SERVICE_PORT=31050
+    ```bash
+    cd /workspace/m31-1m/prefill
 
-python launch_online_dp.py \
-    --dp-size "$DP_SIZE" --tp-size "$TP_SIZE" --pp-size "$PP_SIZE" \
-    --dp-size-local "$LOCAL_DP_SIZE" --dp-rank-start "$DP_RANK_START" \
-    --dp-address "$DP_ADDRESS" --dp-rpc-port "$DP_RPC_PORT" \
-    --vllm-start-port "$SERVICE_PORT"
-```
+    export LOCAL_IP="<PREFILL_NODE_IP>"
+    export NIC_NAME="<PREFILL_NODE_NIC>"
+    export MODEL_PATH="/models/MiniMax-M3.1-Flash-W4A8"
+    export DP_SIZE=1
+    export TP_SIZE=8
+    export PP_SIZE=2
+    export LOCAL_DP_SIZE=1
+    export DP_RANK_START=0
+    export DP_ADDRESS="$LOCAL_IP"
+    export DP_RPC_PORT=6884
+    export SERVICE_PORT=31050
 
-**2. First Decode node: global DP ranks 0–1**
+    python launch_online_dp.py \
+        --dp-size "$DP_SIZE" --tp-size "$TP_SIZE" --pp-size "$PP_SIZE" \
+        --dp-size-local "$LOCAL_DP_SIZE" --dp-rank-start "$DP_RANK_START" \
+        --dp-address "$DP_ADDRESS" --dp-rpc-port "$DP_RPC_PORT" \
+        --vllm-start-port "$SERVICE_PORT"
+    ```
 
-```bash
-cd /workspace/m31-1m/decode
+    **2. First Decode node: global DP ranks 0–1**
 
-export LOCAL_IP="<FIRST_DECODE_NODE_IP>"
-export NIC_NAME="<FIRST_DECODE_NODE_NIC>"
-export MODEL_PATH="/models/MiniMax-M3.1-Flash-W8A8"
-export DP_SIZE=4
-export TP_SIZE=8
-export PP_SIZE=1
-export LOCAL_DP_SIZE=2
-export DP_RANK_START=0
-export DP_ADDRESS="$LOCAL_IP"
-export DP_RPC_PORT=31422
-export SERVICE_PORT=31260
+    ```bash
+    cd /workspace/m31-1m/decode
 
-python launch_online_dp.py \
-    --dp-size "$DP_SIZE" --tp-size "$TP_SIZE" --pp-size "$PP_SIZE" \
-    --dp-size-local "$LOCAL_DP_SIZE" --dp-rank-start "$DP_RANK_START" \
-    --dp-address "$DP_ADDRESS" --dp-rpc-port "$DP_RPC_PORT" \
-    --vllm-start-port "$SERVICE_PORT"
-```
+    export LOCAL_IP="<FIRST_DECODE_NODE_IP>"
+    export NIC_NAME="<FIRST_DECODE_NODE_NIC>"
+    export MODEL_PATH="/models/MiniMax-M3.1-Flash-W4A8"
+    export DP_SIZE=4
+    export TP_SIZE=8
+    export PP_SIZE=1
+    export LOCAL_DP_SIZE=2
+    export DP_RANK_START=0
+    export DP_ADDRESS="$LOCAL_IP"
+    export DP_RPC_PORT=31422
+    export SERVICE_PORT=31260
 
-This starts the DP coordinator and the first two engines. Keep this command running and start the second D host from another shell; do not wait for the first D host to become fully healthy before starting the second.
+    python launch_online_dp.py \
+        --dp-size "$DP_SIZE" --tp-size "$TP_SIZE" --pp-size "$PP_SIZE" \
+        --dp-size-local "$LOCAL_DP_SIZE" --dp-rank-start "$DP_RANK_START" \
+        --dp-address "$DP_ADDRESS" --dp-rpc-port "$DP_RPC_PORT" \
+        --vllm-start-port "$SERVICE_PORT"
+    ```
 
-**3. Second Decode node: global DP ranks 2–3**
+    This starts the DP coordinator and the first two engines. Keep this command running and start the second D host from another shell; do not wait for the first D host to become fully healthy before starting the second.
 
-```bash
-cd /workspace/m31-1m/decode
+    **3. Second Decode node: global DP ranks 2–3**
 
-export LOCAL_IP="<SECOND_DECODE_NODE_IP>"
-export NIC_NAME="<SECOND_DECODE_NODE_NIC>"
-export MODEL_PATH="/models/MiniMax-M3.1-Flash-W8A8"
-export DP_SIZE=4
-export TP_SIZE=8
-export PP_SIZE=1
-export LOCAL_DP_SIZE=2
-export DP_RANK_START=2
-export DP_ADDRESS="<FIRST_DECODE_NODE_IP>"
-export DP_RPC_PORT=31422
-export SERVICE_PORT=31260
+    ```bash
+    cd /workspace/m31-1m/decode
 
-python launch_online_dp.py \
-    --dp-size "$DP_SIZE" --tp-size "$TP_SIZE" --pp-size "$PP_SIZE" \
-    --dp-size-local "$LOCAL_DP_SIZE" --dp-rank-start "$DP_RANK_START" \
-    --dp-address "$DP_ADDRESS" --dp-rpc-port "$DP_RPC_PORT" \
-    --vllm-start-port "$SERVICE_PORT"
-```
+    export LOCAL_IP="<SECOND_DECODE_NODE_IP>"
+    export NIC_NAME="<SECOND_DECODE_NODE_NIC>"
+    export MODEL_PATH="/models/MiniMax-M3.1-Flash-W4A8"
+    export DP_SIZE=4
+    export TP_SIZE=8
+    export PP_SIZE=1
+    export LOCAL_DP_SIZE=2
+    export DP_RANK_START=2
+    export DP_ADDRESS="<FIRST_DECODE_NODE_IP>"
+    export DP_RPC_PORT=31422
+    export SERVICE_PORT=31260
 
-The launcher's device assignment is:
+    python launch_online_dp.py \
+        --dp-size "$DP_SIZE" --tp-size "$TP_SIZE" --pp-size "$PP_SIZE" \
+        --dp-size-local "$LOCAL_DP_SIZE" --dp-rank-start "$DP_RANK_START" \
+        --dp-address "$DP_ADDRESS" --dp-rpc-port "$DP_RPC_PORT" \
+        --vllm-start-port "$SERVICE_PORT"
+    ```
 
-| Host / DP rank | Local logical NPUs | API port |
-| --- | --- | --- |
-| Prefill / 0 | 0–15 | 31050 |
-| First D / 0 | 0–7 | 31260 |
-| First D / 1 | 8–15 | 31261 |
-| Second D / 2 | 0–7 | 31260 |
-| Second D / 3 | 8–15 | 31261 |
+    The launcher's device assignment is:
 
-Wait for all five APIs to report `Application startup complete` and return HTTP 200 from `/health`. Run the two D launch commands concurrently until their shared initialization completes.
+    | Host / DP rank | Local logical NPUs | API port |
+    | --- | --- | --- |
+    | Prefill / 0 | 0–15 | 31050 |
+    | First D / 0 | 0–7 | 31260 |
+    | First D / 1 | 8–15 | 31261 |
+    | Second D / 2 | 0–7 | 31260 |
+    | Second D / 3 | 8–15 | 31261 |
 
-Check that each engine reports enough KV-cache tokens for `1050624` total tokens and that Decode logs confirm weight prefetching. Cache capacity alone does not establish functional readiness: retain operator workspace and complete the long-input test below when using a different image, checkpoint, or memory budget.
+    Wait for all five APIs to report `Application startup complete` and return HTTP 200 from `/health`. Run the two D launch commands concurrently until their shared initialization completes.
 
-**4. Proxy: one Prefill endpoint and four Decode endpoints**
+    Check that each engine reports enough KV-cache tokens for `1050624` total tokens and that Decode logs confirm weight prefetching. Cache capacity alone does not establish functional readiness: retain operator workspace and complete the long-input test below when using a different image, checkpoint, or memory budget.
 
-Reuse the proxy prepared in Section 5.3. Set the three host IPs and start it inside the Prefill container:
+    **4. Proxy: one Prefill endpoint and four Decode endpoints**
 
-```bash
-PREFILL_IP="<PREFILL_NODE_IP>"
-DECODE1_IP="<FIRST_DECODE_NODE_IP>"
-DECODE2_IP="<SECOND_DECODE_NODE_IP>"
-python3 /workspace/load_balance_proxy_server_example.py \
-    --host 0.0.0.0 --port 19080 \
-    --prefiller-hosts "$PREFILL_IP" --prefiller-ports 31050 \
-    --decoder-hosts "$DECODE1_IP" "$DECODE1_IP" "$DECODE2_IP" "$DECODE2_IP" \
-    --decoder-ports 31260 31261 31260 31261 \
-    --workers 1
-```
+    Reuse the proxy prepared in Section 5.3. Set the three host IPs and start it inside the Prefill container:
+
+    ```bash
+    PREFILL_IP="<PREFILL_NODE_IP>"
+    DECODE1_IP="<FIRST_DECODE_NODE_IP>"
+    DECODE2_IP="<SECOND_DECODE_NODE_IP>"
+    python3 /workspace/load_balance_proxy_server_example.py \
+        --host 0.0.0.0 --port 19080 \
+        --prefiller-hosts "$PREFILL_IP" --prefiller-ports 31050 \
+        --decoder-hosts "$DECODE1_IP" "$DECODE1_IP" "$DECODE2_IP" "$DECODE2_IP" \
+        --decoder-ports 31260 31261 31260 31261 \
+        --workers 1
+    ```
+
+=== "950DT products"
+
+    Run the following in `/workspace/m31-1m` on each respective host, from separate shells. Start all three roles within a few seconds of each other; both Decode hosts must join the global DP group before initialization can complete.
+
+    **1. Prefill node**
+
+    ```bash
+    nohup bash run_prefill.sh > prefill.log 2>&1 &
+    ```
+
+    **2. First Decode node**
+
+    ```bash
+    nohup bash run_decode_head.sh > decode-head.log 2>&1 &
+    ```
+
+    **3. Second Decode node**
+
+    ```bash
+    nohup bash run_decode_worker.sh > decode-worker.log 2>&1 &
+    ```
+
+    Wait for all three APIs to print `Application startup complete` and return HTTP 200 from `/health`: P on `31050`, D1 and D2 on `31060`. Check KV-token capacity on P and every Decode replica before sending the long prompt.
+
+    **4. Proxy: one Prefill endpoint and two Decode endpoints**
+
+    Reuse the proxy prepared in Section 5.3. Start it inside the Prefill container after setting the host IPs:
+
+    ```bash
+    PREFILL_IP="<PREFILL_NODE_IP>"
+    DECODE1_IP="<FIRST_DECODE_NODE_IP>"
+    DECODE2_IP="<SECOND_DECODE_NODE_IP>"
+    python3 /workspace/load_balance_proxy_server_example.py \
+        --host 0.0.0.0 --port 19080 \
+        --prefiller-hosts "$PREFILL_IP" --prefiller-ports 31050 \
+        --decoder-hosts "$DECODE1_IP" "$DECODE2_IP" \
+        --decoder-ports 31060 31060 \
+        --max-retries 0 --workers 1
+    ```
+
+    The two Decode endpoints front four DP ranks in one distributed service. Register each host once, keeping the API enabled on D2. Send requests to the proxy on port `19080` with model name `minimax-m3.1-flash`.
 
 #### 5.5.4 Verify the 1M Input
 
-Send requests to the proxy so that the test exercises KV transfer. First run the text request in Section 6.1 and check that the response is coherent. Then generate an exact 1M-token input with three distinct records near 5%, 50%, and 95% of the context. Run the following from `/workspace/m31-1m` in a container with the checkpoint tokenizer:
+=== "Atlas 800I A3 (W4A8)"
 
-```bash
-export MODEL_PATH="/models/MiniMax-M3.1-Flash-W8A8"
-export SERVED_MODEL_NAME=minimax-m3.1-flash
-python3 - <<'PYCODE'
-import json
-import os
-import random
-from pathlib import Path
-from transformers import AutoTokenizer
+    Send requests to the proxy so that the test exercises KV transfer. First run the text request in Section 6.1 and check that the response is coherent. Then generate an exact 1M-token input with three distinct records near 5%, 50%, and 95% of the context. Run the following from `/workspace/m31-1m` in a container with the checkpoint tokenizer:
 
-n = 1048576
-tokenizer = AutoTokenizer.from_pretrained(
-    os.environ["MODEL_PATH"], trust_remote_code=True, local_files_only=True)
-marker = "UNIQUE_LONG_ARCHIVE_PLACEHOLDER_741b"
-rendered = tokenizer.apply_chat_template(
-    [{"role": "user", "content": marker}], tokenize=False,
-    add_generation_prompt=True, thinking_mode="disabled")
-prefix, suffix = rendered.split(marker)
-encode = lambda text: tokenizer.encode(text, add_special_tokens=False)
-values = {"alpha": "8f3a31a57f3ea87f", "beta": "5c4af4dc5228aa06",
-          "gamma": "5345ade0b95e93dc"}
-head = encode(prefix) + encode(
-    "Read the archive. Retrieve the exact secret values for alpha, beta, gamma.\n")
-tail = encode("\nReturn only a JSON object with keys alpha, beta, gamma.\n") + encode(suffix)
-needles = [encode(f"\nUNIQUE SECRET RECORD: {key} = {value}\n")
-           for key, value in values.items()]
-rng = random.Random(1104)
-pool = encode("".join(
-    f"Ordinary archive record {i:06d}: storage code {rng.randrange(10**8):08d}; "
-    "this record contains no secret value.\n" for i in range(4096)))
-budget = n - len(head) - len(tail) - sum(map(len, needles))
-body, previous = [], 0
-for index, stop in enumerate([budget // 20, budget // 2, budget * 19 // 20, budget]):
-    size = stop - previous
-    body.extend((pool * (size // len(pool) + 1))[:size])
-    if index < len(needles):
-        body.extend(needles[index])
-    previous = stop
-ids = head + body + tail
-assert len(ids) == n
-Path("request-1m.json").write_text(json.dumps({
-    "model": os.environ["SERVED_MODEL_NAME"], "prompt": ids,
-    "max_tokens": 256, "temperature": 0, "stream": False,
-    "add_special_tokens": False,
-}))
-Path("expected-1m.json").write_text(json.dumps(values))
-print(f"Prepared {len(ids)} input tokens")
-PYCODE
+    ```bash
+    export MODEL_PATH="/models/MiniMax-M3.1-Flash-W4A8"
+    export SERVED_MODEL_NAME=minimax-m3.1-flash
+    python3 - <<'PYCODE'
+    import json
+    import os
+    import random
+    from pathlib import Path
+    from transformers import AutoTokenizer
 
-curl --noproxy '*' --fail-with-body --max-time 1800 \
-    "http://<PROXY_IP>:19080/v1/completions" \
-    -H 'Content-Type: application/json' \
-    --data-binary @request-1m.json -o response-1m.json
+    n = 1048576
+    tokenizer = AutoTokenizer.from_pretrained(
+        os.environ["MODEL_PATH"], trust_remote_code=True, local_files_only=True)
+    marker = "UNIQUE_LONG_ARCHIVE_PLACEHOLDER_741b"
+    rendered = tokenizer.apply_chat_template(
+        [{"role": "user", "content": marker}], tokenize=False,
+        add_generation_prompt=True, thinking_mode="disabled")
+    prefix, suffix = rendered.split(marker)
+    encode = lambda text: tokenizer.encode(text, add_special_tokens=False)
+    values = {"alpha": "8f3a31a57f3ea87f", "beta": "5c4af4dc5228aa06",
+              "gamma": "5345ade0b95e93dc"}
+    head = encode(prefix) + encode(
+        "Read the archive. Retrieve the exact secret values for alpha, beta, gamma.\n")
+    tail = encode("\nReturn only a JSON object with keys alpha, beta, gamma.\n") + encode(suffix)
+    needles = [encode(f"\nUNIQUE SECRET RECORD: {key} = {value}\n")
+               for key, value in values.items()]
+    rng = random.Random(1104)
+    pool = encode("".join(
+        f"Ordinary archive record {i:06d}: storage code {rng.randrange(10**8):08d}; "
+        "this record contains no secret value.\n" for i in range(4096)))
+    budget = n - len(head) - len(tail) - sum(map(len, needles))
+    body, previous = [], 0
+    for index, stop in enumerate([budget // 20, budget // 2, budget * 19 // 20, budget]):
+        size = stop - previous
+        body.extend((pool * (size // len(pool) + 1))[:size])
+        if index < len(needles):
+            body.extend(needles[index])
+        previous = stop
+    ids = head + body + tail
+    assert len(ids) == n
+    Path("request-1m.json").write_text(json.dumps({
+        "model": os.environ["SERVED_MODEL_NAME"], "prompt": ids,
+        "max_tokens": 256, "temperature": 0, "stream": False,
+        "add_special_tokens": False,
+    }))
+    Path("expected-1m.json").write_text(json.dumps(values))
+    print(f"Prepared {len(ids)} input tokens")
+    PYCODE
 
-python3 - <<'PYCODE'
-import json
-from pathlib import Path
-response = json.loads(Path("response-1m.json").read_text())
-expected = json.loads(Path("expected-1m.json").read_text())
-text = response["choices"][0]["text"]
-assert response["usage"]["prompt_tokens"] == 1048576
-assert response["choices"][0]["finish_reason"] == "stop"
-assert all(value in text for value in expected.values())
-assert "\ufffd" not in text
-print("PASS: 1,048,576 input tokens; all three records retrieved")
-PYCODE
-```
+    curl --noproxy '*' --fail-with-body --max-time 1800 \
+        "http://<PROXY_IP>:19080/v1/completions" \
+        -H 'Content-Type: application/json' \
+        --data-binary @request-1m.json -o response-1m.json
 
-Also compare backend `/metrics` snapshots before and after the request: the Prefill `vllm:prompt_tokens_total` counter and the receiving Decode `vllm:external_prefix_cache_hits_total` counter should both increase by `1048576`. Repeat against a replica on the other Decode host when validating a new deployment.
+    python3 - <<'PYCODE'
+    import json
+    from pathlib import Path
+    response = json.loads(Path("response-1m.json").read_text())
+    expected = json.loads(Path("expected-1m.json").read_text())
+    text = response["choices"][0]["text"]
+    assert response["usage"]["prompt_tokens"] == 1048576
+    assert response["choices"][0]["finish_reason"] == "stop"
+    assert all(value in text for value in expected.values())
+    assert "\ufffd" not in text
+    print("PASS: 1,048,576 input tokens; all three records retrieved")
+    PYCODE
+    ```
 
-## 6 Functional Verification
+    Also compare backend `/metrics` snapshots before and after the request: the Prefill `vllm:prompt_tokens_total` counter and the receiving Decode `vllm:external_prefix_cache_hits_total` counter should both increase by `1048576`. Repeat against a replica on the other Decode host when validating a new deployment.
+
+=== "950DT products"
+
+    First check a short request through the proxy as in Section 6.1. Then generate the same exact-token retrieval input with the W8A8-MXFP8 tokenizer. The streaming request below sends 1,048,576 input tokens and requests 1024 generated tokens at concurrency one, with `ignore_eos=true`.
+
+    ```bash
+    cd /workspace/m31-1m
+    export MODEL_PATH="/models/MiniMax-M3.1-Flash-W8A8-MXFP8"
+    export SERVED_MODEL_NAME=minimax-m3.1-flash
+    python3 - <<'PYCODE'
+    import json
+    import os
+    import random
+    from pathlib import Path
+    from transformers import AutoTokenizer
+
+    n = 1048576
+    tokenizer = AutoTokenizer.from_pretrained(
+        os.environ["MODEL_PATH"], trust_remote_code=True, local_files_only=True)
+    marker = "UNIQUE_LONG_ARCHIVE_PLACEHOLDER_741b"
+    rendered = tokenizer.apply_chat_template(
+        [{"role": "user", "content": marker}], tokenize=False,
+        add_generation_prompt=True, thinking_mode="disabled")
+    prefix, suffix = rendered.split(marker)
+    encode = lambda text: tokenizer.encode(text, add_special_tokens=False)
+    values = {"alpha": "8f3a31a57f3ea87f", "beta": "5c4af4dc5228aa06",
+              "gamma": "5345ade0b95e93dc"}
+    head = encode(prefix) + encode(
+        "Read the archive. Retrieve the exact secret values for alpha, beta, gamma.\n")
+    tail = encode("\nReturn only a JSON object with keys alpha, beta, gamma.\n") + encode(suffix)
+    needles = [encode(f"\nUNIQUE SECRET RECORD: {key} = {value}\n")
+               for key, value in values.items()]
+    rng = random.Random(1104)
+    pool = encode("".join(
+        f"Ordinary archive record {i:06d}: storage code {rng.randrange(10**8):08d}; "
+        "this record contains no secret value.\n" for i in range(4096)))
+    budget = n - len(head) - len(tail) - sum(map(len, needles))
+    body, previous = [], 0
+    for index, stop in enumerate([budget // 20, budget // 2, budget * 19 // 20, budget]):
+        size = stop - previous
+        body.extend((pool * (size // len(pool) + 1))[:size])
+        if index < len(needles):
+            body.extend(needles[index])
+        previous = stop
+    ids = head + body + tail
+    assert len(ids) == n
+    Path("request-1m.json").write_text(json.dumps({
+        "model": os.environ["SERVED_MODEL_NAME"], "prompt": ids,
+        "max_tokens": 1024, "temperature": 0, "seed": 1024,
+        "ignore_eos": True, "stream": True, "stream_options": {"include_usage": True},
+        "add_special_tokens": False,
+    }))
+    Path("expected-1m.json").write_text(json.dumps(values))
+    print(f"Prepared {len(ids)} input tokens")
+    PYCODE
+
+    curl --noproxy '*' --fail-with-body --no-buffer --max-time 1800 \
+        "http://<PROXY_IP>:19080/v1/completions" \
+        -H 'Content-Type: application/json' \
+        --data-binary @request-1m.json -D response-1m.headers -o response-1m.sse
+
+    python3 - <<'PYCODE'
+    import json
+    from pathlib import Path
+
+    lines = Path("response-1m.sse").read_text().splitlines()
+    assert "data: [DONE]" in lines
+    events = [json.loads(line[5:].strip()) for line in lines
+              if line.startswith("data:") and line[5:].strip() != "[DONE]"]
+    usage = [event["usage"] for event in events if event.get("usage")][-1]
+    text = "".join(choice.get("text", "") for event in events
+                   for choice in event.get("choices", []))
+    expected = json.loads(Path("expected-1m.json").read_text())
+    assert usage["prompt_tokens"] == 1048576
+    assert usage["completion_tokens"] == 1024
+    assert usage["prompt_tokens_details"]["cached_tokens"] == 0
+    assert all(value in text for value in expected.values())
+    assert "\ufffd" not in text
+    Path("response-1m.txt").write_text(text)
+    print("PASS: 1,048,576 input tokens; 1024 output tokens; all three records retrieved")
+    PYCODE
+    ```
+
+    Compare `/metrics` snapshots around each request: Prefill `vllm:prompt_tokens_total` and the receiving Decode rank's `vllm:external_prefix_cache_hits_total` must each increase by `1048576`; local `vllm:prefix_cache_hits_total` must have zero increment on all three hosts. The external-prefix hit measures this request's live P→D KV transfer, not reuse from an earlier request. Check that `vllm:num_preemptions_total` does not increase. Repeat validation through the other Decode host when reproducing the deployment.
+
+## 6 Functional Verification {: #6-functional-verification }
 
 Replace `{ip}` and `{port}` with the service endpoint. All examples use `minimax-m3.1-flash` as the served model name.
 
@@ -2852,7 +3359,7 @@ Expected result: HTTP 200 response with a JSON body containing non-empty `choice
 
 For detailed instructions, refer to [Using AISBench for accuracy evaluation](../../developer_guide/evaluation/using_ais_bench.md).
 
-### 7.2 Text Evaluation
+### 7.2 Text Evaluation {: #72-text-evaluation }
 
 | Dataset | Hardware | Score | max-model-len | max-num-seqs | max_out_len | batch_size | generation_kwargs |
 |---------|----------|-------|---------------|--------------|-------------|------------|-------------------|
@@ -2923,13 +3430,25 @@ Use the commands in [Section 5](#5-online-service-deployment) as starting config
 
 ### 9.2 Tuning Guidelines
 
-#### 9.2.1 DSpark and KV Cache Configuration
+#### 9.2.1 DSpark and KV Cache Configuration {: #921-dspark-and-kv-cache-configuration }
+
+The single-node examples in Section 5.1 and Decode examples in Sections 5.3 and 5.4 use platform-specific DSpark draft execution modes:
+
+| Setting | A3 | 950DT products |
+| --- | --- | --- |
+| Target `--compilation-config` | `"cudagraph_mode":"FULL_DECODE_ONLY"` | `"cudagraph_mode":"FULL_DECODE_ONLY"` |
+| Draft `--speculative-config` | `"enforce_eager":false` | `"enforce_eager":true` |
+| `ascend_compilation_config` inside `--additional-config` | Keep the existing fusion settings. | Keep the original fusion settings. |
+
+For this release, 950DT products keep DSpark drafts eager to avoid the draft graph performance regression.
+
+For the PD deployments in Sections 5.3 and 5.4, keep Prefill's `--enforce-eager` and draft `"enforce_eager":true` on both platforms. Only A3 Decode enables draft graphs; 950DT Decode keeps its draft eager. To run the A3 draft eagerly again, set `"enforce_eager":true` inside `--speculative-config`. Draft execution mode is independent of the target model's `FULL_DECODE_ONLY` setting. The A2 multi-node and 950DT KV cache pool / 1M examples retain their eager draft configuration; the A3 1M profile disables speculative decoding.
 
 The examples explicitly enable FlashComm1 and seven-token DSpark. On 950DT products, the PD main model uses FP8 KV cache while the DSpark draft uses BF16 KV cache. Preserve that distinction when tuning; the draft cache dtype is configured inside `--speculative-config`.
 
 #### 9.2.2 Workload-Specific Tuning
 
-Change one parameter at a time and retain the command and benchmark result for each run. For general methods, refer to [Optimization and Tuning](../../developer_guide/performance_and_debug/optimization_and_tuning.md). For feature descriptions and configuration constraints, refer to the [Feature Matrix](../../user_guide/support_matrix/feature_matrix.md) and [Speculative Decoding Guide](../../user_guide/feature_guide/speculative_decoding.md#speculating-using-dspark).
+Change one parameter at a time and retain the command and benchmark result for each run. For general methods, refer to [Optimization and Tuning](../../developer_guide/performance_and_debug/optimization_and_tuning.md). For feature descriptions and configuration constraints, refer to the [Feature Matrix](../../user_guide/support_matrix/feature_matrix.md) and [Speculative Decoding Guide](../../user_guide/feature_guide/speculative_decoding.md#dspark).
 
 #### 9.2.3 Tool-Assisted Tuning with msmodeling
 
@@ -2937,7 +3456,7 @@ The msmodeling tool (MindStudio-Modeling) optimizes serving and benchmark parame
 
 For the complete, step-by-step usage guide please refer to **[Optix-for-PD-disaggregation](https://gitcode.com/Ascend/msmodeling/blob/master/docs/en/quick_start/optix_agent_pd_disaggregation.md)**.
 
-## 10 FAQ
+## 10 FAQ {: #10-faq }
 
 For common environment, installation, and general parameter issues, refer to the [Public FAQs](../../faqs.md). This section covers MiniMax-M3.1-Flash-specific deployment issues.
 
@@ -2953,14 +3472,13 @@ For common environment, installation, and general parameter issues, refer to the
 {
     "method": "dspark",
     "num_speculative_tokens": 7,
-    "enforce_eager": true,
     "kv_cache_dtype": "bfloat16"
 }
 ```
 
-The scripts in Section 5.3 already include this setting. It changes only the draft KV cache dtype.
+The scripts in Section 5.3 already include this setting. It changes only the draft KV cache dtype; keep the draft execution mode appropriate to the deployment role, as described in [DSpark and KV Cache Configuration](#921-dspark-and-kv-cache-configuration).
 
-### 10.2 Model Loading Is Still in Progress or Startup Fails
+### 10.2 Model Loading Is Still in Progress or Startup Fails {: #102-model-loading-is-still-in-progress-or-startup-fails }
 
 **Symptom:** The API is not ready while loading the approximately 428B-parameter checkpoint or capturing graphs.
 

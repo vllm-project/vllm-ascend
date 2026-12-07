@@ -42,8 +42,10 @@ def test_gbsa_batch_and_physical_page_invariance(monkeypatch, dtype, length, sel
     for row in range(BATCH_SIZE):
         blocks = torch.randperm(length // BLOCK_SIZE, generator=generator)[: selected_blocks - row]
         compact[row, : len(blocks)] = blocks.int()
+        residual = torch.arange(length // BLOCK_SIZE * BLOCK_SIZE, length)
+        compact[row, selected_blocks : selected_blocks + len(residual)] = residual.int()
         tokens = (blocks[:, None] * BLOCK_SIZE + torch.arange(BLOCK_SIZE)).flatten()
-        selected_tokens.append(torch.cat((tokens, torch.arange(length // BLOCK_SIZE * BLOCK_SIZE, length))))
+        selected_tokens.append(torch.cat((tokens, residual)))
 
     # Independent dense attention over exactly the selected logical tokens.
     golden = []

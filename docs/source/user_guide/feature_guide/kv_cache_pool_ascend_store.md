@@ -27,7 +27,7 @@ KV Cache supports the following three external storage backends, choose the stor
 | Hardware | Supported hardware A2/A3/950PR&950DT Products. |
 | Software Dependencies | For HDK/CANN requirements of each series, see the [HDK and CANN Version Compatibility Reference](#hdk-and-cann-version-compatibility-reference). |
 | Model | `kv_load_failure_policy=recompute` does not yet support hybrid attention models (e.g., DeepSeekV4, Qwen 3.5). |
-| Feature Mutex | `use_layerwise` only supported on the Prefill node of the Mooncake/Memcache backends. |
+| Feature Mutex | On Mooncake and Memcache, `use_layerwise` on Decode requires `save_decode_cache=true`; otherwise, `use_layerwise` is supported only on Prefill. |
 
 **Backend-specific**
 
@@ -87,6 +87,8 @@ on the same instances that previously exported the environment variable.
 ### Configuration Examples
 
 #### Environment Preparation
+
+You can optionally use [kvpool_envcheck](https://github.com/vllm-project/vllm-ascend/tree/main/examples/kvpool_envcheck) to validate the environment before deployment.
 
 1. Verify that `hccn.conf` exists in the environment. When using Docker, mount it into the container:
 
@@ -149,29 +151,48 @@ on the same instances that previously exported the environment variable.
     | `protocol` | str | No default | Yes | ascend | Must be set to `ascend` on NPU. |
     | `device_name` | str | "" (empty string) | No | Empty string | The ascend protocol does not use device names; leave empty. |
     | `master_server_address` | str | No default | Yes | <ip>:<port> | Master service IP and port. Can be overridden by the `MOONCAKE_MASTER` environment variable (takes precedence, useful for injecting the master address through Kubernetes). |
-    | `global_segment_size` | str | No default | Yes | Must align to 1GB (1024MB / 1048576KB / 1073741824B) | Registered memory size per card to the KV Pool. Can be overridden by the `MOONCAKE_GLOBAL_SEGMENT_SIZE` environment variable (takes precedence). |
+    | `global_segment_size` | str | No default | Yes | `"0"`, or a positive size aligned to 1GB (1024MB / 1048576KB / 1073741824B) | Registered KV Pool DRAM per worker. Use `"0"` when standalone clients provide the pool memory. Can be overridden by `MOONCAKE_GLOBAL_SEGMENT_SIZE` (takes precedence). |
     | `preferred_segment` | bool | false | No | true / false | Whether to prefer storing KV on the local segment. |
     | `prefer_alloc_in_same_node` | bool | true | No | true / false | Whether to prefer allocating KV on the same node. |
-    | `enable_ssd_offload` | bool | false | No | true / false | Whether to enable SSD offload. Environment variables are not supported. |
+    | `enable_ssd_offload` | bool | false | No | true / false | Enable local SSD offload in vLLM workers. Keep false when standalone clients own the SSD tier. Environment variables are not supported. |
     | `ssd_offload_path` | str | No default | Required when SSD offload enabled | Absolute path | Absolute path for SSD offload data storage (for example, /nvme/mooncake_offload). The directory must exist and be writable by the vLLM process; create it before startup (`mkdir -p <path>`). Relative paths, symlinks, and paths containing `..` are rejected. |
-    | `enable_ssd_prefetch` | bool | false | No | true / false | Master switch for SSD-to-DRAM prefetch on exist queries. Implemented by [Mooncake PR 4272](https://github.com/kvcache-ai/Mooncake/pull/4272); the idea comes from [RFC 2213](https://github.com/kvcache-ai/Mooncake/issues/2213). When true, `batch_is_exist` passes `ExistOptions(prefetch_to_memory=True)` so Mooncake promotes SSD-only objects into DRAM during the cache probe. Requires `enable_ssd_offload=true` and a Mooncake build that exposes `ExistOptions`. If `ExistOptions` is missing, prefetch is disabled and a warning is logged. |
-    | `ssd_prefetch_cooldown_sec` | int | omitted | No | Integer seconds; 0 disables | DRAM-pressure backoff. After promotion fails with `NO_AVAILABLE_HANDLE`, prefetch pauses for this many seconds so eviction and offload can free DRAM. Mooncake's built-in default is 5 when this field is omitted. vLLM-Ascend forwards it only when `mooncake.json` sets it. |
-    | `ssd_prefetch_dedup_ttl_sec` | int | omitted | No | Integer seconds; 0 disables | Per-key trigger dedup TTL. The same key is prefetched at most once per this period, which suppresses duplicate probes across TP ranks. Mooncake's built-in default is 30 when this field is omitted. Forwarded only when set. |
+    | `enable_ssd_prefetch` | bool | false | No | true / false | Enable SSD-to-DRAM prefetch on exist queries, including clients with no local SSD or contributed DRAM segment. Requires local Mooncake `ExistOptions` and config-dict `setup()`; if either API is missing, prefetch is disabled with a warning. Ascend standalone deployments also require [Mooncake PR 5598](https://github.com/kvcache-ai/Mooncake/pull/5598) and [PR 5938](https://github.com/kvcache-ai/Mooncake/pull/5938). |
+    | `ssd_prefetch_cooldown_sec` | int | omitted | No | Non-negative integer seconds; 0 disables | DRAM-pressure backoff after `NO_AVAILABLE_HANDLE`. Forwarded only when explicitly set for a worker owning local SSD offload. Query-only clients retain the Mooncake default of 5 seconds; configure standalone holders separately. |
+    | `ssd_prefetch_dedup_ttl_sec` | int | omitted | No | Non-negative integer seconds; 0 disables | Per-client key deduplication window. Forwarded only when explicitly set for a worker owning local SSD offload. Query-only clients retain the Mooncake default of 30 seconds; configure standalone holders separately. |
     | `tenant_id` | str | default | No | String | Mooncake tenant namespace. Missing, `null`, empty, or whitespace-only values use `default`; surrounding whitespace is removed. All Prefill, Decode, scheduler, and replica instances that share KV entries must use the same tenant ID. |
 
     </details>
 
-    SSD offload and SSD prefetch are separate. After `enable_ssd_offload` is true, add the following fields to the same `mooncake.json` to prefetch SSD-only objects back into DRAM on exist. Semantics match [Mooncake SSD prefetch](https://github.com/kvcache-ai/Mooncake/blob/main/docs/source/design/store/ssd-prefetch.md) ([Mooncake PR 4272](https://github.com/kvcache-ai/Mooncake/pull/4272); concept from [RFC 2213](https://github.com/kvcache-ai/Mooncake/issues/2213)):
+    SSD offload and SSD prefetch are separate. Set `enable_ssd_prefetch=true` in `mooncake.json` for the processes that issue existence probes. The requesting Mooncake RealClient initializes its own prefetch runtime to query replica metadata and delegate SSD-only objects to their holders. It can do this without contributing a DRAM segment or owning local SSD storage. See [Mooncake SSD prefetch](https://github.com/kvcache-ai/Mooncake/blob/main/docs/source/design/store/ssd-prefetch.md) ([Mooncake PR 4272](https://github.com/kvcache-ai/Mooncake/pull/4272)).
+
+    Enabling prefetch uses the config-dict form of `MooncakeDistributedStore.setup()`, even when no throttle override is set. This overload cannot take an engine, so the store creates its own TransferEngine instead of sharing the global one. Both `ExistOptions` and this setup overload are required; if either is unavailable, the connector logs a warning and leaves prefetch disabled.
+
+    These startup checks inspect only the local Python SDK interfaces. They cannot verify that a standalone holder includes PR 5598 or that the Ascend transport includes PR 5938. A build can pass both API checks and still fail during asynchronous prefetch; these missing changes do not trigger automatic disabling. Deploy Mooncake builds with both required changes.
+
+    For standalone storage, keep the existing connection and transport settings and use these fields in the vLLM `mooncake.json`:
 
     ```json
     {
-        "enable_ssd_prefetch": true,
-        "ssd_prefetch_cooldown_sec": 5,
-        "ssd_prefetch_dedup_ttl_sec": 30
+        "global_segment_size": "0",
+        "enable_ssd_offload": false,
+        "enable_ssd_prefetch": true
     }
     ```
 
-    `ssd_prefetch_cooldown_sec` and `ssd_prefetch_dedup_ttl_sec` are forwarded to `MooncakeDistributedStore.setup()` only when the field is present in `mooncake.json`. Omitting a field leaves Mooncake's default (5 seconds and 30 seconds). When `mooncake.json` sets any prefetch knob, the connector uses the config-dict form of `setup()`; that overload cannot take an engine, so the store creates its own TransferEngine instead of sharing the global one. On a Mooncake build without `ExistOptions`, the knobs are not passed and prefetch stays off.
+    Whole-block mode sends the scheduler lookup to the rank-0 worker, which calls Mooncake. Layerwise mode queries Mooncake directly from the scheduler. The client that calls Mooncake must receive `enable_ssd_prefetch=true` during setup and pass `ExistOptions(prefetch_to_memory=True)` during the probe. Queries return their existence results without waiting for promotion to complete.
+
+    Standalone holders need a Mooncake build containing [PR 5598](https://github.com/kvcache-ai/Mooncake/pull/5598), which adds the prefetch CLI options and the delegated RPC entry points. Ascend deployments also need [PR 5938](https://github.com/kvcache-ai/Mooncake/pull/5938), which routes transfers by registered memory so background prefetch threads can select the correct transfer engine without a current ACL context. Set `MOONCAKE_OFFLOAD_FILE_STORAGE_PATH` to each holder's SSD directory and add these flags to its `mooncake_client` launch command:
+
+    ```text
+    --enable_offload=true
+    --enable_ssd_prefetch=true
+    --ssd_prefetch_cooldown_sec=5
+    --ssd_prefetch_dedup_ttl_sec=30
+    ```
+
+    With `--start_offload_rpc_server=true` (the default), delegated requests use the dedicated offload RPC listener. With it set to false, PR 5598 serves disk reads and prefetch requests on the main client RPC listener. Enable prefetch on each SSD holder whose objects should be prefetched; a holder with prefetch disabled continues serving normal reads but rejects prefetch requests.
+
+    Requesting clients and holders maintain independent throttle state. vLLM forwards `ssd_prefetch_cooldown_sec` and `ssd_prefetch_dedup_ttl_sec` from `mooncake.json` only to workers owning local SSD offload. Query-only clients use Mooncake's defaults (5 seconds and 30 seconds), while standalone holders use their own CLI settings. Configuring a holder's TTL does not change the requesting client's deduplication window.
 
 2. Start `mooncake_master` (only needs to run on one node):
 
@@ -379,7 +400,7 @@ on the same instances that previously exported the environment variable.
             --decoder-ports 8200
         ```
   
-    3. To enable Decode node KV Cache storage for Prefill use with MLA models, add `consumer_is_to_put: true` to `AscendStoreConnector`; if Prefill enables PP, also set `prefill_pp_size` or `prefill_pp_layer_partition`:
+    3. To save complete Decode KV blocks from the Decode node, set `save_decode_cache: true` on `AscendStoreConnector`. KV received from Prefill is not saved during the Prefill phase. On the first Decode save, missing Prefill ancestor blocks are filled so the new Decode blocks form a reusable prefix. If Prefill enables PP, also set `prefill_pp_size` or `prefill_pp_layer_partition`:
 
         ```json
         {
@@ -389,29 +410,14 @@ on the same instances that previously exported the environment variable.
             "kv_connector_extra_config": {
                 "lookup_rpc_port": "'$LOOKUP_RPC_PORT'",
                 "backend": "mooncake",
-                "consumer_is_to_put": true,
+                "save_decode_cache": true,
                 "prefill_pp_size": 2,
                 "prefill_pp_layer_partition": "30,31"
             }
         }
         ```
 
-    4. To publish complete Decode blocks while keeping Prefill writes disabled, set `save_decode_cache: true` on the consumer. The first Decode save checks the aligned, reachable Prefill prefix and fills missing ancestor blocks. Later saves resume from the worker's last successful offset; failed ranges are checked again at the next completed-block boundary. This mode requires non-layerwise transfer. It writes KV to the Store for reuse and does not free the active request's NPU KV.
-
-        ```json
-        {
-            "kv_connector": "AscendStoreConnector",
-            "kv_role": "kv_consumer",
-            "kv_load_failure_policy": "recompute",
-            "kv_connector_extra_config": {
-                "lookup_rpc_port": "'$LOOKUP_RPC_PORT'",
-                "backend": "mooncake",
-                "save_decode_cache": true
-            }
-        }
-        ```
-
-        When Prefill uses PP, configure `prefill_pp_size` or `prefill_pp_layer_partition` as in the preceding example so Decode writes compatible partition keys.
+        Later saves resume from the last successful offset; failed ranges are checked again at the next completed-block boundary. `save_decode_cache` supports blockwise and layerwise transfer. It writes KV to the Store for reuse and does not free the active request's NPU KV.
 
 === "PD-Mixed Scenario"
 
@@ -663,6 +669,8 @@ For MooncakeStore with `ASCEND_BUFFER_POOL` enabled, perform a warm-up phase bef
 
 #### Environment Preparation
 
+You can optionally use [kvpool_envcheck](https://github.com/vllm-project/vllm-ascend/tree/main/examples/kvpool_envcheck) to validate the environment before deployment.
+
 1. Verify that `hccn.conf` exists in the environment. When using Docker, mount it into the container:
 
     ```bash
@@ -711,13 +719,11 @@ For MooncakeStore with `ASCEND_BUFFER_POOL` enabled, perform a warm-up phase bef
     for i in {0..7}; do npu-smi set -t custom-op-secverify-mode -i $i -d 0; done;
     ```
 
-    Docker containers need to mount key paths. Example command:
+    Docker containers need to mount key paths. Example command (the command needs [Ascend Docker Runtime](../../getting_started/installation.md#installation-ascend-docker-runtime) on the host and selects the NPUs with `ASCEND_VISIBLE_DEVICES`):
 
     ```shell
-    docker run -u root -it -d --name ${NAME} --net=host --privileged=true \
-        --device=/dev/davinci_manager --device=/dev/hisi_hdc --device=/dev/ummu --device=/dev/uburma \
-        --device=/dev/davinci0 --device=/dev/davinci1 --device=/dev/davinci2 --device=/dev/davinci3 \
-        --device=/dev/davinci4 --device=/dev/davinci5 --device=/dev/davinci6 --device=/dev/davinci7 \
+    docker run -u root -it -d --name ${NAME} --net=host \
+        -e ASCEND_VISIBLE_DEVICES=0-7 \
         -v /usr/bin/urma_admin:/usr/bin/urma_admin \
         -v /lib/route.conf:/lib/route.conf \
         -v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json \
@@ -805,7 +811,7 @@ ock.mmc.log_level = info
 ock.mmc.local_service.world_size = 256
 ock.mmc.local_service.protocol = device_sdma
 ock.mmc.local_service.dram.size = 1GB
-ock.mmc.local_service.max.dram.size = 1024GB
+ock.mmc.local_service.max.dram.size = 1TB
 # SSD feature related parameters below
 ock.mmc.local_service.storage.enabled = false
 ubsio.disk.path = /dev/nvmexn1:/dev/nvmexn2p1:/dev/loopX
@@ -967,7 +973,7 @@ Expected output: MetaService starts successfully with no errors.
     echo "vLLM started. Log file: log_${ROLE}.log"
     ```
 
-    `use_layerwise` can be set to `true` to enable per-layer KV access, supported by both the Mooncake and Memcache backends; it is only supported on the Prefill node. `consumer_is_to_put` and `consumer_is_to_load` can also be configured via `kv_connector_extra_config`.
+    `use_layerwise` can be set to `true` to enable per-layer KV access, supported by both the Mooncake and Memcache backends. Decode nodes can use it with `save_decode_cache` to save generated KV. Set `enable_lookup: true` separately if Decode should load from the pool.
 
     To start proxy_server and run inference, refer to the corresponding sub-steps in "PD Disaggregation Scenario" of [Scenario 1: Mooncake Backend](#scenario-1-mooncake-backend).
 
@@ -1075,7 +1081,7 @@ Steps:
 
     ```ini
     ock.mmc.local_service.dram.size = 600GB
-    ock.mmc.local_service.max.dram.size = 1024GB
+    ock.mmc.local_service.max.dram.size = 1TB
     ```
 
 3. Wait for all nodes to report successful initialization.
@@ -1083,7 +1089,7 @@ Steps:
 
     ```ini
     ock.mmc.local_service.dram.size = 0GB
-    ock.mmc.local_service.max.dram.size = 1024GB
+    ock.mmc.local_service.max.dram.size = 1TB
     ```
 
 Startup script reference: [Memcache + vLLM + A3 Separated Deployment Case](https://gitcode.com/Ascend/memcache/wiki/MemCache+vLLM+A3%E5%88%86%E7%A6%BB%E9%83%A8%E7%BD%B2%E6%A1%88%E4%BE%8B.md)
@@ -1101,7 +1107,7 @@ ock.mmc.log_level = info
 ock.mmc.local_service.world_size = 256
 ock.mmc.local_service.protocol = device_sdma
 ock.mmc.local_service.dram.size = 0GB
-ock.mmc.local_service.max.dram.size = 1024GB
+ock.mmc.local_service.max.dram.size = 1TB
 ```
 
 ##### mmc-local-standalone.conf (used by the standalone Memcache process)
@@ -1113,7 +1119,7 @@ ock.mmc.log_level = info
 ock.mmc.local_service.world_size = 256
 ock.mmc.local_service.protocol = device_sdma
 ock.mmc.local_service.dram.size = 600GB
-ock.mmc.local_service.max.dram.size = 1024GB
+ock.mmc.local_service.max.dram.size = 1TB
 # SSD feature related parameters below
 ock.mmc.local_service.storage.enabled = true
 ubsio.disk.path = /dev/nvmexn1:/dev/nvmexn2p1:/dev/loopX
@@ -1218,6 +1224,8 @@ done
 ### Configuration Examples
 
 #### Environment Preparation
+
+You can optionally use [kvpool_envcheck](https://github.com/vllm-project/vllm-ascend/tree/main/examples/kvpool_envcheck) to validate the environment before deployment.
 
 1. Verify that `hccn.conf` exists in the environment. When using Docker, mount it into the container:
 
@@ -1413,6 +1421,7 @@ dscli stop --coordinator_address "${COORDINATOR_ADDRESS}"
 export PYTHONHASHSEED=0
 export DS_WORKER_ADDR="${WORKER_IP}:31501"
 export DATASYSTEM_CLIENT_LOG_DIR="/var/log/yuanrong/client"
+export YR_CONFIG_PATH="<config_dir>/yuanrong.json"
 export DS_ENABLE_EXCLUSIVE_CONNECTION=0
 export DS_ENABLE_REMOTE_H2D=0
 
@@ -1435,7 +1444,7 @@ sudo chown "$(id -u):$(id -g)" "${DATASYSTEM_CLIENT_LOG_DIR}"
 
 Set `DATASYSTEM_CLIENT_LOG_DIR` before starting vLLM because the Yuanrong client reads it during logging initialization. Client SDK logs, whose base name is normally `ds_client`, are written to this directory. Use a directory separate from the worker logs.
 
-Configure `yuanrong.json` (pointed to by `YR_CONFIG_PATH`):
+Configure `yuanrong.json` and point `YR_CONFIG_PATH` to its full path:
 
 ```json
 {
@@ -1609,13 +1618,14 @@ Refer to the verification operations in Steps 1-5 of Configuration Examples.
 | `lookup_rpc_port` | str | No default | Yes | Distinct service identifier (e.g., "0", "1") | Local IPC identifier between pooling scheduler and worker processes. DP replicas within a service are isolated automatically; independently launched services sharing the RPC base directory need unique values. The legacy name `mooncake_rpc_port` is deprecated; use `lookup_rpc_port`. |
 | `load_async` | bool | false | No | true / false | Whether to enable asynchronous loading. |
 | `backend` | str | mooncake | No | mooncake / memcache / yuanrong | KV Pool storage backend. |
-| `consumer_is_to_put` | bool | false | No | true / false | Whether Decode node puts KV Cache into KV Pool. |
-| `save_decode_cache` | bool | false | No | true / false | Save complete Decode KV blocks. A consumer can enable this without `consumer_is_to_put`, keeping Prefill writes disabled; this consumer mode requires `use_layerwise=false`. |
-| `consumer_is_to_load` | bool | false | No | true / false | Whether Decode node loads KV Cache from KV Pool. |
-| `use_layerwise` | bool | false | No | true / false | Layer-by-layer KV save/load, supported by both Mooncake and Memcache backends. Only supported on the Prefill node. |
+| `save_decode_cache` | bool | false | No | true / false | Save complete Decode KV blocks on a consumer. Prefill writes are skipped until Decode saving starts, when missing Prefill ancestors can be filled. Supports blockwise and layerwise transfer. |
+| `enable_lookup` | bool | true on `kv_producer` and `kv_both`; false on `kv_consumer` | No | true / false | Whether this node queries KV Pool for reusable KV. |
+| `use_layerwise` | bool | false | No | true / false | Layer-by-layer KV save/load, supported by both Mooncake and Memcache backends. Decode saving requires `save_decode_cache=true`. |
 | `prefill_pp_size` | int | 1 | Required when Prefill PP + consumer writes | Positive integer | Prefill PP size. |
 | `prefill_pp_layer_partition` | str | No default | No | Comma-separated layer numbers, e.g., "30,31" | Prefill PP layer partition. If not configured, layers are evenly divided by `prefill_pp_size`. |
-| `qos_priority` | int | 0 | No | [0, 4] (integer, larger = higher priority) | KV Pool transfer QoS priority. |
+| `qos_priority` | int | Unset | No | [0, 7] (integer, larger = higher priority) | KV Pool transfer QoS priority. |
+
+Existing configurations must replace `consumer_is_to_load` with `enable_lookup` and `consumer_is_to_put` with `save_decode_cache`. The latter saves complete Decode KV blocks and fills missing Prefill ancestors when Decode saving starts; it does not save transferred Prefill KV during Prefill. The old options raise an error at startup.
 
 **NOTE:** When using `AscendStoreConnector` together with `MooncakeConnector` (V1) or `MooncakeConnectorV2`, the current TCP port allocations may still overlap ports reserved by other workers or components. This includes V1 worker handshake ports and V2 scheduler control ports. Distinct DP indices do not guarantee disjoint TCP port ranges; check these allocations against worker and component port reservations before deployment. `lookup_rpc_port` only identifies the local IPC endpoint and does not resolve these TCP port conflicts.
 
@@ -1640,7 +1650,7 @@ Refer to the verification operations in Steps 1-5 of Configuration Examples.
 
 ### QoS Configuration
 
-Both the Mooncake and Memcache backends support configuring the transfer QoS. The valid range is **0-4 (integers only)**, and the default value is 0 when not configured. A larger value means a higher transfer priority. Invalid values (non-integer, out of range) cause startup to fail fast with a validation error.
+Both the Mooncake and Memcache backends support configuring the transfer QoS. The valid range is **0-7 (integers only)**. If `qos_priority` is omitted, the connector leaves the backend environment as configured. Values **5-7** emit a warning to verify that the transfer backend and switch are configured for that priority. Invalid values (non-integer or out of range) cause startup to fail with a validation error.
 
 QoS can be configured through `kv_connector_extra_config`, which is injected into the backend-specific configuration automatically:
 
@@ -1659,11 +1669,13 @@ QoS can be configured through `kv_connector_extra_config`, which is injected int
 
 | Parameter | Type | Default | Required | Value Range | Description |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `qos_priority` | int | 0 | No | [0, 4] (integer, larger = higher priority) | Supported by both Mooncake and Memcache backends. Invalid values (non-integer, out of range) cause fast startup failure. |
+| `qos_priority` | int | Unset | No | [0, 7] (integer, larger = higher priority) | Supported by both Mooncake and Memcache backends. Invalid values (non-integer, out of range) cause fast startup failure. |
 
-Values in `kv_connector_extra_config` take precedence over environment variables; a WARN log is emitted on override. For the Mooncake backend, `qos_priority` is merged into existing `ASCEND_GLOBAL_RESOURCE_CONFIG` (other fields preserved). When `ASCEND_GLOBAL_RESOURCE_CONFIG` was not set, configuring `qos_priority` also creates it.
+Values in `kv_connector_extra_config` take precedence over environment variables; a WARN log is emitted on override. For the Mooncake backend, `qos_priority` is merged into existing `ASCEND_GLOBAL_RESOURCE_CONFIG` (other fields preserved). Configuring `qos_priority` creates `ASCEND_GLOBAL_RESOURCE_CONFIG` if it is absent. For Memcache, an explicit `qos_priority` sets `MF_DEVICE_UB_QOS`.
 
 ## FAQ
+
+For fault isolation, log sources, error codes, and performance checks across MemCache and Mooncake stacks, see [KV Cache Pool Troubleshooting](../../developer_guide/performance_and_debug/kv_cache_pool_troubleshooting.md).
 
 For common environment, installation, and general parameter issues, see the [Public FAQ](../../faqs.md). This chapter only covers issues specific to this feature.
 

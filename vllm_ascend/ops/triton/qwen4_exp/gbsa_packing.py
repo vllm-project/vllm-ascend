@@ -45,16 +45,10 @@ def _pack_selected_blocks(
     head = tl.program_id(2)
     count = tl.load(counts + head * count_head_stride + row * count_row_stride)
     visible = tl.load(visible_lens + row)
-    # QSA's prepared indices end with the partial tail group, when there is one.
-    last = tl.load(
-        indices + head * idx_head_stride + row * idx_row_stride + tl.maximum(count - 1, 0) * idx_group_stride,
-        mask=count > 0,
-        other=-1,
-    )
+    # CANN takes complete groups explicitly and reads the residual from the end of KV.
+    tail = visible % 4
     if tile == 0 and head == 0:
-        tail = visible % 4
-        missing = tl.where((count > 0) & (tail > 0) & (last == visible // 4), 4 - tail, 0)
-        tl.store(packed_lens + row, count * 4 - missing)
+        tl.store(packed_lens + row, count * 4 + tail)
 
     groups = tile * GROUP_TILE + tl.arange(0, GROUP_TILE)
     tl.store(
@@ -70,6 +64,7 @@ def _pack_selected_blocks(
         mask=(slot < count) & (slot < GROUPS),
         other=-1,
     )
+    group = tl.where((slot == count) & (tokens % 4 < tail), visible // 4, group)
     # Keep masked lanes within the source allocation as Triton may form pointer
     # offsets before applying the load mask.
     safe_group = tl.where(group >= 0, group, 0)
@@ -98,7 +93,7 @@ def pack_selected_kv(key, value, source_table, indices, counts, visible_lens):
     """
     heads, rows, groups = indices.shape
     dim = key.shape[-1]
-    pages = triton.cdiv(groups * 4, 128)
+    pages = triton.cdiv(groups * 4 + 3, 128)
     capacity = pages * 128
     shape = (rows * pages, 128, heads, dim)
     packed_key = torch.empty(shape, dtype=key.dtype, device=key.device)

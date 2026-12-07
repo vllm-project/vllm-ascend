@@ -16,6 +16,11 @@ from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
+# Scale in the upstream HC injection formula: 2 * sigmoid(logit / hc_count).
+_HC_INJECTION_SIGMOID_SCALE = tl.constexpr(2.0)
+_HC_COMBINE_FINAL_BLOCK_SIZE = 1024
+_HC_COMBINE_NORM_ROW_WISE_MIN_ROWS = 512
+
 
 @triton.jit
 def _grouped_gemma_rmsnorm_kernel(
@@ -206,6 +211,27 @@ def _hc_gate_mix_needs_wide_offsets(
         _row_major_offset_exceeds_int32(rows, dim, stride_x_row)
         or _row_major_offset_exceeds_int32(rows, dim, stride_gate_row)
         or _row_major_offset_exceeds_int32(rows, group_dim, stride_output_row)
+    )
+
+
+def _hc_combine_norm_needs_wide_offsets(
+    rows: int,
+    residual_dim: int,
+    group_dim: int,
+    hc_count: int,
+    stride_residual_row: int,
+    stride_block_row: int,
+    stride_injection_row: int,
+    stride_combined_row: int,
+    stride_normalized_row: int,
+    has_injection: bool,
+) -> bool:
+    return (
+        _row_major_offset_exceeds_int32(rows, residual_dim, stride_residual_row)
+        or _row_major_offset_exceeds_int32(rows, group_dim, stride_block_row)
+        or _row_major_offset_exceeds_int32(rows, residual_dim, stride_combined_row)
+        or _row_major_offset_exceeds_int32(rows, residual_dim, stride_normalized_row)
+        or (has_injection and _row_major_offset_exceeds_int32(rows, hc_count, stride_injection_row))
     )
 
 
@@ -407,6 +433,200 @@ def _hc_combine(
     return output
 
 
+def _validate_combine_final_inputs(
+    residual: torch.Tensor,
+    block_output: torch.Tensor,
+    injection: torch.Tensor | None,
+    hc_count: int,
+) -> tuple[int, int]:
+    hc_count = int(hc_count)
+    if residual.ndim != 2:
+        raise ValueError("residual must be [rows, HC * hidden_size]")
+    rows, dim = residual.shape
+    dim = int(dim)
+    if hc_count <= 0 or dim % hc_count:
+        raise ValueError("HC residual width must be divisible by a positive channel count")
+    group_dim = dim // hc_count
+    if block_output.shape != (rows, group_dim):
+        raise ValueError(f"block output must have shape {(rows, group_dim)}")
+    if residual.stride(1) != 1 or block_output.stride(1) != 1:
+        raise ValueError("HC combine requires unit inner strides")
+    if injection is not None:
+        if injection.shape != (rows, hc_count):
+            raise ValueError(f"final injection must have shape {(rows, hc_count)}")
+        if injection.stride(1) != 1:
+            raise ValueError("HC combine requires unit inner strides")
+    return rows, group_dim
+
+
+@triton.jit
+def _hc_combine_final_kernel(
+    residual_ptr,
+    block_output_ptr,
+    injection_ptr,
+    output_ptr,
+    stride_residual_row,
+    stride_block_row,
+    stride_injection_row,
+    stride_output_row,
+    GROUP_DIM: tl.constexpr,
+    HC_COUNT: tl.constexpr,
+    HAS_INJECTION: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+) -> None:
+    row = tl.program_id(0)
+    stream = tl.program_id(1)
+    tile = tl.program_id(2)
+    inner_offsets = tile * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = inner_offsets < GROUP_DIM
+    offsets = stream * GROUP_DIM + inner_offsets
+    residual = tl.load(
+        residual_ptr + row * stride_residual_row + offsets,
+        mask=mask,
+        other=0.0,
+    ).to(tl.float32)
+    block_output = tl.load(
+        block_output_ptr + row * stride_block_row + inner_offsets,
+        mask=mask,
+        other=0.0,
+    ).to(tl.float32)
+    if HAS_INJECTION:
+        injection = tl.load(injection_ptr + row * stride_injection_row + stream).to(tl.float32)
+        block_output *= injection
+    tl.store(
+        output_ptr + row * stride_output_row + offsets,
+        residual + block_output,
+        mask=mask,
+    )
+
+
+def _hc_combine_final(
+    residual: torch.Tensor,
+    block_output: torch.Tensor,
+    injection: torch.Tensor | None,
+    hc_count: int,
+) -> torch.Tensor:
+    hc_count = int(hc_count)
+    if block_output.device != residual.device or (injection is not None and injection.device != residual.device):
+        raise ValueError("HC combine inputs must be on the same NPU device")
+    rows, group_dim = _validate_combine_final_inputs(residual, block_output, injection, hc_count)
+    output = residual.new_empty(residual.shape)
+    if rows:
+        _hc_combine_final_kernel[(rows, hc_count, triton.cdiv(group_dim, _HC_COMBINE_FINAL_BLOCK_SIZE))](
+            residual,
+            block_output,
+            residual if injection is None else injection,
+            output,
+            residual.stride(0),
+            block_output.stride(0),
+            0 if injection is None else injection.stride(0),
+            output.stride(0),
+            GROUP_DIM=group_dim,
+            HC_COUNT=hc_count,
+            HAS_INJECTION=injection is not None,
+            BLOCK_SIZE=_HC_COMBINE_FINAL_BLOCK_SIZE,
+        )
+    return output
+
+
+def _hc_combine_final_fake(
+    residual: torch.Tensor,
+    block_output: torch.Tensor,
+    injection: torch.Tensor | None,
+    hc_count: int,
+) -> torch.Tensor:
+    del block_output, injection, hc_count
+    return residual.new_empty(residual.shape)
+
+
+direct_register_custom_op(
+    op_name="qwen4_exp_ascend_hc_combine_final",
+    op_func=_hc_combine_final,
+    fake_impl=_hc_combine_final_fake,
+    mutates_args=[],
+    dispatch_key="PrivateUse1",
+)
+
+
+def _fallback_hc_combine_final(
+    residual: torch.Tensor,
+    block_output: torch.Tensor,
+    injection: torch.Tensor | None,
+    hc_count: int,
+) -> torch.Tensor:
+    group_dim = residual.shape[-1] // hc_count
+    residual_grouped = residual.unflatten(-1, (hc_count, group_dim)).float()
+    block = block_output.float().unsqueeze(-2)
+    if injection is not None:
+        block = block * injection.float().unsqueeze(-1)
+    return (residual_grouped + block).flatten(-2).to(residual.dtype)
+
+
+def combine_final(
+    residual: torch.Tensor,
+    block_output: torch.Tensor,
+    injection: torch.Tensor | None,
+    hc_count: int,
+) -> torch.Tensor:
+    """Write back final injection weights without applying another sigmoid."""
+    if residual.device.type != "npu":
+        return _fallback_hc_combine_final(residual, block_output, injection, hc_count)
+    return torch.ops.vllm.qwen4_exp_ascend_hc_combine_final(residual, block_output, injection, hc_count)
+
+
+@triton.jit
+def _hc_combine_norm_stream(
+    residual_ptr,
+    injection_ptr,
+    weight_ptr,
+    combined_ptr,
+    normalized_ptr,
+    block_output,
+    row,
+    stream,
+    inner_offsets,
+    mask,
+    stride_residual_row,
+    stride_injection_row,
+    stride_combined_row,
+    stride_normalized_row,
+    GROUP_DIM: tl.constexpr,
+    HC_COUNT: tl.constexpr,
+    HAS_INJECTION: tl.constexpr,
+    WEIGHT_SHARED: tl.constexpr,
+    EPS: tl.constexpr,
+) -> None:
+    offsets = stream * GROUP_DIM + inner_offsets
+    weight_offsets = inner_offsets if WEIGHT_SHARED else offsets
+
+    residual = tl.load(
+        residual_ptr + row * stride_residual_row + offsets,
+        mask=mask,
+        other=0.0,
+    ).to(tl.float32)
+    if HAS_INJECTION:
+        injection = tl.load(injection_ptr + row * stride_injection_row + stream).to(tl.float32)
+        block_output *= _HC_INJECTION_SIGMOID_SCALE * tl.sigmoid(injection / HC_COUNT)
+
+    # Preserve the unfused combine -> BF16 materialization -> RMSNorm boundary.
+    combined = (residual + block_output).to(combined_ptr.dtype.element_ty)
+    tl.store(
+        combined_ptr + row * stride_combined_row + offsets,
+        combined,
+        mask=mask,
+    )
+    combined_fp32 = combined.to(tl.float32)
+    reciprocal_rms = tl.rsqrt(tl.sum(combined_fp32 * combined_fp32) / GROUP_DIM + EPS)
+    weights = tl.load(weight_ptr + weight_offsets, mask=mask, other=0.0)
+    normalized = combined_fp32 * reciprocal_rms
+    normalized += normalized * weights.to(tl.float32)
+    tl.store(
+        normalized_ptr + row * stride_normalized_row + offsets,
+        normalized,
+        mask=mask,
+    )
+
+
 @triton.jit
 def _hc_combine_norm_kernel(
     residual_ptr,
@@ -426,46 +646,46 @@ def _hc_combine_norm_kernel(
     WEIGHT_SHARED: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     EPS: tl.constexpr,
+    STREAMS_PER_PROGRAM: tl.constexpr,
+    WIDE_OFFSETS: tl.constexpr,
 ) -> None:
     program = tl.program_id(0)
-    row = program // HC_COUNT
-    stream = program % HC_COUNT
+    stream_groups = HC_COUNT // STREAMS_PER_PROGRAM
+    row = program // stream_groups
+    stream_group = program % stream_groups
+    if WIDE_OFFSETS:
+        row = row.to(tl.int64)
+    first_stream = stream_group * STREAMS_PER_PROGRAM
     inner_offsets = tl.arange(0, BLOCK_SIZE)
     mask = inner_offsets < GROUP_DIM
-    offsets = stream * GROUP_DIM + inner_offsets
-    weight_offsets = inner_offsets if WEIGHT_SHARED else offsets
-
-    residual = tl.load(
-        residual_ptr + row * stride_residual_row + offsets,
-        mask=mask,
-        other=0.0,
-    ).to(tl.float32)
     block_output = tl.load(
         block_output_ptr + row * stride_block_row + inner_offsets,
         mask=mask,
         other=0.0,
     ).to(tl.float32)
-    if HAS_INJECTION:
-        injection = tl.load(injection_ptr + row * stride_injection_row + stream).to(tl.float32)
-        block_output *= 2.0 * tl.sigmoid(injection / HC_COUNT)
-
-    # Preserve the unfused combine -> BF16 materialization -> RMSNorm boundary.
-    combined = (residual + block_output).to(combined_ptr.dtype.element_ty)
-    tl.store(
-        combined_ptr + row * stride_combined_row + offsets,
-        combined,
-        mask=mask,
-    )
-    combined_fp32 = combined.to(tl.float32)
-    reciprocal_rms = tl.rsqrt(tl.sum(combined_fp32 * combined_fp32) / GROUP_DIM + EPS)
-    weights = tl.load(weight_ptr + weight_offsets, mask=mask, other=0.0)
-    normalized = combined_fp32 * reciprocal_rms
-    normalized += normalized * weights.to(tl.float32)
-    tl.store(
-        normalized_ptr + row * stride_normalized_row + offsets,
-        normalized,
-        mask=mask,
-    )
+    for stream_offset in tl.static_range(STREAMS_PER_PROGRAM):
+        stream = first_stream + stream_offset
+        _hc_combine_norm_stream(
+            residual_ptr,
+            injection_ptr,
+            weight_ptr,
+            combined_ptr,
+            normalized_ptr,
+            block_output,
+            row,
+            stream,
+            inner_offsets,
+            mask,
+            stride_residual_row,
+            stride_injection_row,
+            stride_combined_row,
+            stride_normalized_row,
+            GROUP_DIM,
+            HC_COUNT,
+            HAS_INJECTION,
+            WEIGHT_SHARED,
+            EPS,
+        )
 
 
 def _hc_combine_norm(
@@ -491,7 +711,25 @@ def _hc_combine_norm(
     if rows:
         injection_ptr = residual if injection_logits is None else injection_logits
         injection_stride = 0 if injection_logits is None else injection_logits.stride(0)
-        _hc_combine_norm_kernel[(rows * hc_count,)](
+        # One program handles the historical single stream or all streams on
+        # the row-wise path while loading the block-output row only once.
+        streams_per_program = 1
+        if rows >= _HC_COMBINE_NORM_ROW_WISE_MIN_ROWS and norm_weight_numel != group_dim:
+            streams_per_program = hc_count
+        stream_groups = hc_count // streams_per_program
+        wide_offsets = _hc_combine_norm_needs_wide_offsets(
+            rows,
+            residual_dim,
+            group_dim,
+            hc_count,
+            residual.stride(0),
+            block_output.stride(0),
+            injection_stride,
+            combined.stride(0),
+            normalized.stride(0),
+            injection_logits is not None,
+        )
+        _hc_combine_norm_kernel[(rows * stream_groups,)](
             residual,
             block_output,
             injection_ptr,
@@ -509,6 +747,8 @@ def _hc_combine_norm(
             WEIGHT_SHARED=norm_weight_numel == group_dim,
             BLOCK_SIZE=block_size,
             EPS=eps,
+            STREAMS_PER_PROGRAM=streams_per_program,
+            WIDE_OFFSETS=wide_offsets,
         )
     return combined, normalized
 
@@ -696,6 +936,7 @@ def hc_combine_norm(
 __all__ = [
     "grouped_gemma_rmsnorm",
     "hc_combine",
+    "combine_final",
     "hc_combine_norm",
     "hc_gate_mix",
     "hc_silu",

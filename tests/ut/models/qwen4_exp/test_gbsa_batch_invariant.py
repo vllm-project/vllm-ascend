@@ -92,10 +92,8 @@ def make_packing_inputs(length, groups, heads, dim, dtype):
     counts = torch.zeros(heads, rows * 2, dtype=torch.int32)[:, ::2]
     visible = torch.full((rows,), length, dtype=torch.int32)
     for row in range(rows):
-        full_count = max(0, min(length // 4, groups - int(length % 4 != 0)) - row)
+        full_count = max(0, min(length // 4, groups) - row)
         selected = torch.randperm(length // 4, generator=generator)[:full_count].tolist()
-        if length % 4:
-            selected.append(length // 4)
         indices[:, row, : len(selected)] = torch.tensor(selected, dtype=torch.int32)
         counts[:, row] = len(selected)
     return backing, table, indices, counts, visible
@@ -109,6 +107,7 @@ def assert_packed_values(packed, backing, table, indices, counts, visible):
     for row in range(rows):
         selected = indices[0, row, : counts[0, row]].tolist()
         tokens = [token for block in selected for token in range(block * 4, block * 4 + 4) if token < visible[row]]
+        tokens.extend(range(int(visible[row]) // 4 * 4, int(visible[row])))
         assert lengths[row].item() == len(tokens)
         for head in range(indices.shape[0]):
             expected_indices = torch.full((indices.shape[-1],), -1, dtype=indices.dtype)
@@ -234,3 +233,33 @@ def test_adapter_routes_all_rows_and_uses_matching_metadata(enabled, precomputed
     assert len(generated) == (0 if precomputed and not enabled else len(calls))
     if prepared is not None:
         torch.testing.assert_close(prepared, metadata, rtol=0, atol=0)
+
+
+def test_packed_prefill_keeps_each_rows_visible_tail():
+    namespace = load_cpu_adapter(True)
+    namespace["generic_block_sparse_attention_metadata"] = lambda *args, **kwargs: make_metadata()
+    calls = []
+
+    def attention(query, keys, values, indices, counts, block_shape, **kwargs):
+        calls.append(kwargs["seqused_kv"].tolist())
+        assert kwargs["cu_seqlens_q"].tolist() == [0, 1, 2, 3]
+        assert counts.tolist() == [[0, 1, 0]]
+        return query, None
+
+    namespace["generic_block_sparse_attention"] = attention
+    query = torch.zeros(3, 1, 8, dtype=torch.bfloat16)
+    keys = torch.zeros(2, 128, 1, 8, dtype=query.dtype)
+    namespace["qsa_gbsa_attention"](
+        query,
+        keys,
+        keys,
+        torch.tensor([[-1, 0, 1, 2], [0, -1, -1, -1], [-1, 0, -1, -1]], dtype=torch.int32),
+        torch.tensor([[1], [0]], dtype=torch.int32),
+        torch.tensor([0, 0, 1]),
+        torch.tensor([2, 3, 0]),
+        torch.tensor([4, 1]),
+        torch.empty_like(query),
+        query_start_loc=torch.tensor([0, 2, 3]),
+        max_query_len=2,
+    )
+    assert calls == [[3, 4, 1]]

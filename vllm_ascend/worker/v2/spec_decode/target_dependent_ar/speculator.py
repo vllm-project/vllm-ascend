@@ -26,8 +26,10 @@ import numpy as np
 import torch
 from vllm.config import VllmConfig, replace, set_current_vllm_config
 from vllm.config.compilation import CUDAGraphMode
+from vllm.config.utils import hash_config_cached
 from vllm.distributed import get_dcp_group
 from vllm.v1.attention.backend import AttentionBackend
+from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
@@ -39,11 +41,15 @@ from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.ascend_config import draft_config_context, get_ascend_config
+from vllm_ascend.ascend_forward_context import mrv2_draft_routing_context
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
+from vllm_ascend.attention.context_parallel.common_cp import CPKVScope
 from vllm_ascend.attention.dsa_v1 import AscendDSABackend
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAMetadata
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
+from vllm_ascend.compilation.updatable_graph import ContextSource, SharedSource
+from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
 from vllm_ascend.utils import model_supports_dcp, vllm_version_is
 from vllm_ascend.worker.dcp_utils import DCPManager
 from vllm_ascend.worker.v2.aclgraph_utils import _get_graph_update_backend
@@ -52,11 +58,9 @@ from vllm_ascend.worker.v2.attn_utils import (
     build_attn_metadata_wrapper,
 )
 from vllm_ascend.worker.v2.input_batch import AscendInputBuffers
+from vllm_ascend.worker.v2.spec_decode.draft_metadata import active_draft_request_count, draft_metadata_request_count
 from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSamplingMixin
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.sparse_kv_offload import SparseKVOffloadMetadata
-
-if not vllm_version_is("0.33.0"):
-    from vllm.config.utils import hash_config_cached
 
 if TYPE_CHECKING:
     from vllm_ascend.worker.v2.model_states.default import AscendModelState
@@ -78,11 +82,9 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
 
     model_state: "AscendModelState"
 
-    if not vllm_version_is("0.33.0"):
-
-        def supports_batch_sharded_draft_logits(self) -> bool:
-            # NPU draft-logits kernels index the cache by request state.
-            return False
+    def supports_batch_sharded_draft_logits(self) -> bool:
+        # NPU draft-logits kernels index the cache by request state.
+        return False
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         """Override the upstream __init__ for Ascend NPUs.
@@ -204,19 +206,29 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         loading_config.parallel_config = self.draft_vllm_config.parallel_config
         self.vllm_config = loading_config
         try:
-            draft_model = super().load_draft_model(
-                target_model,
-                target_attn_layer_names,
-            )
+            # Upstream passes the draft ModelConfig separately to the loader,
+            # so the active VllmConfig can still identify the target runner.
+            with mrv2_draft_routing_context(self.draft_vllm_config):
+                draft_model = super().load_draft_model(
+                    target_model,
+                    target_attn_layer_names,
+                )
         finally:
             self.vllm_config = target_config
+        # Weight post-processing can determine the final quantization type.
+        self.draft_vllm_config.model_config.__dict__["draft_moe_quant_types"] = {
+            layer.layer_name: layer.quant_type
+            for layer in draft_model.modules()
+            if isinstance(layer, AscendRoutedExperts)
+        }
         self._maybe_remove_d2t(draft_model)
         return draft_model
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         if self.speculative_config.enforce_eager:
             cudagraph_mode = CUDAGraphMode.NONE
-        super().init_cudagraph_manager(cudagraph_mode)
+        with mrv2_draft_routing_context(self.draft_vllm_config):
+            super().init_cudagraph_manager(cudagraph_mode)
         assert self.prefill_cudagraph_manager is not None
         assert self.decode_cudagraph_manager is not None
         # The Ascend graph managers are patched onto the upstream module and
@@ -234,12 +246,7 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         # Only graph-external phase hooks update draft source validity.
         if self._eplb_source_is_padding is None:
             self._eplb_source_is_padding = torch.ones_like(self.input_buffers.is_padding)
-        model_config = self.speculative_config.draft_model_config
-        if vllm_version_is("0.33.0"):
-            key = model_config.compute_hash()
-        else:
-            key = hash_config_cached(model_config)
-        model_state = eplb_state.model_states[key]
+        model_state = eplb_state.model_states[hash_config_cached(self.speculative_config.draft_model_config)]
         for layer in model_state.model.moe_layers:
             layer.eplb_state.allgather_source_is_padding = self._eplb_source_is_padding
 
@@ -299,11 +306,12 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         # TODO: Remove this workaround once the supported vLLM version preserves
         # uniform query lengths when rebuilding idle DP dummy batches:
         # https://github.com/vllm-project/vllm/pull/64878.
+        # An eager drafter only needs the agreed padded token count.
         if (
             dummy_run
-            and self.enable_adaptive_verification
             and sync_state is not None
             and sync_state.uniform_token_count is not None
+            and (self.enable_adaptive_verification or self.speculative_config.enforce_eager)
         ):
             sync_state = replace(sync_state, uniform_token_count=None)
         if attn_metadata is not None:
@@ -369,15 +377,20 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         block_tables: BlockTables,
         target_input_buffers: InputBuffers,
         target_attn_groups: list[list[AttentionGroup]],
+        kernel_block_sizes: list[int] | None = None,
     ) -> None:
         # Initialize the draft attention backend with its PCP=1 config.
         with set_current_vllm_config(self.attn_vllm_config):
+            assert kernel_block_sizes is not None or vllm_version_is("0.34.0"), (
+                "kernel_block_sizes is required by vLLM main"
+            )
             super().set_attn(
                 model_state,
                 kv_cache_config,
                 block_tables,
                 target_input_buffers,
                 target_attn_groups,
+                **({} if vllm_version_is("0.34.0") else {"kernel_block_sizes": kernel_block_sizes}),
             )
 
             # Use the first executable draft attention layer as the architecture
@@ -450,7 +463,23 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             )
         self.on_multi_step_decode_end(self.max_num_reqs)
 
-    def _generate_draft(
+    def _run_model(
+        self,
+        num_tokens: int,
+        attn_metadata: dict[str, Any] | None,
+        slot_mappings: dict[str, torch.Tensor] | None,
+        num_tokens_across_dp: torch.Tensor | None,
+        cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
+        mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # Upstream uses the target config to build its forward context, including
+        # during graph capture. Supply the draft config to the routing hook only.
+        with mrv2_draft_routing_context(self.draft_vllm_config):
+            return super()._run_model(
+                num_tokens, attn_metadata, slot_mappings, num_tokens_across_dp, cudagraph_runtime_mode, mm_inputs
+            )
+
+    def _decode(
         self,
         num_reqs: int,
         num_tokens_padded: int,
@@ -460,36 +489,21 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
         num_speculative_steps: int | None = None,
     ) -> None:
-        """Thin override: delegate to upstream single-step ``_generate_draft``,
-        then apply Ascend-specific attention-metadata updates required by the
-        FIA operator."""
-        # vLLM #60335 added `num_speculative_steps` on main.
+        """Thin override: delegate to upstream single-step ``_decode``, then
+        apply Ascend-specific attention-metadata updates required by the FIA
+        operator."""
         with self._lmhead_pad_size_context(capture_num_reqs=num_reqs):
-            if vllm_version_is("0.33.0"):
-                super()._generate_draft(
-                    num_reqs,
-                    num_tokens_padded,
-                    attn_metadata,
-                    slot_mappings,
-                    num_tokens_across_dp,
-                    cudagraph_runtime_mode,
-                    num_speculative_steps,
-                )
-            else:
-                super()._decode(
-                    num_reqs,
-                    num_tokens_padded,
-                    attn_metadata,
-                    slot_mappings,
-                    num_tokens_across_dp,
-                    cudagraph_runtime_mode,
-                    num_speculative_steps,
-                )
+            super()._decode(
+                num_reqs,
+                num_tokens_padded,
+                attn_metadata,
+                slot_mappings,
+                num_tokens_across_dp,
+                cudagraph_runtime_mode,
+                num_speculative_steps,
+            )
         if attn_metadata is not None:
             self._update_decode_attn_metadata(attn_metadata, 1, num_reqs)
-
-    # #60989 invokes _decode through the new shared AR loop.
-    _decode = _generate_draft
 
     def _multi_step_decode(
         self,
@@ -510,7 +524,10 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         """
         if batch_desc.cg_mode == CUDAGraphMode.FULL:
             assert self.decode_cudagraph_manager is not None
-            self.decode_cudagraph_manager.run_fullgraph(batch_desc)
+            # An idle-DP dummy batch carries more target rows than the draft
+            # decode prepared; publish the prepared count for the replay.
+            with draft_metadata_request_count(self, num_reqs, reset_fia_lengths=False):
+                self.decode_cudagraph_manager.run_fullgraph(batch_desc)
             return
         # vLLM #60335 added `num_speculative_steps` on main.
         super()._multi_step_decode(
@@ -540,6 +557,11 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
                 name: metadata for name, metadata in attn_metadata.items() if name in self.draft_attn_layer_names
             }
 
+        # Runtime dummy sampling must fit the outer DP bound; keep the padded
+        # forward token count and capture descriptor's request count unchanged.
+        pad_size = getattr(self, "_lmhead_pad_size", None)
+        if pad_size is not None and self._eplb_dummy_run:
+            num_reqs = min(num_reqs, pad_size)
         with self._lmhead_pad_size_context(capture_num_reqs=num_reqs):
             # vLLM main forwards `skip_sample` so the drafter KV stays in sync
             # without sampling when num_speculative_tokens == 0.
@@ -632,12 +654,14 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         if is_draft_model_prefill:
             return [attn_metadata]
 
+        assert self.input_batch is not None
+        num_reqs = active_draft_request_count(self)
+
         draft_attn_metadatas = self._init_decode_draft_attn_metadatas(attn_metadata, num_reqs_padded)
 
         for i, per_step_attn_metadata in enumerate(draft_attn_metadatas):
             step = i + 1
-            assert self.input_batch is not None
-            self._update_decode_attn_metadata(per_step_attn_metadata, step, self.input_batch.num_reqs)
+            self._update_decode_attn_metadata(per_step_attn_metadata, step, num_reqs)
 
         return draft_attn_metadatas
 
@@ -659,13 +683,14 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         # and query layout describe the same padded batch as the sequence lengths.
         if self.attn_architecture in ("GQA", "MLA"):
             assert self.input_batch is not None
+            num_reqs = active_draft_request_count(self)
             attn_metadata = self._build_uniform_attn_metadata(
                 batch_desc=BatchExecutionDescriptor(
                     cg_mode=CUDAGraphMode.FULL,
                     num_tokens=num_reqs_padded,  # decode: 1 token/req
                     num_reqs=num_reqs_padded,
                 ),
-                num_reqs=self.input_batch.num_reqs,
+                num_reqs=num_reqs,
                 num_query_per_req=1,
                 seq_lens_cpu_upper_bound=self.input_batch.seq_lens_cpu_upper_bound,
                 step=1,
@@ -739,15 +764,33 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
 
             metadata.seq_lens_cpu.copy_(next_seq_lens_cpu)
 
-    # TODO: Move build_fia_params out of the
+    def build_param_source(
+        self,
+        num_reqs_padded: int,
+        draft_attn_metadata: dict[str, Any],
+        is_draft_model_prefill: bool,
+        *,
+        num_tokens: int | None = None,
+    ) -> ContextSource | SharedSource:
+        if self.use_dcp and self.attn_architecture == "MLA" and is_draft_model_prefill:
+            return ContextSource(draft_attn_metadata)
+        return SharedSource(
+            self.build_fia_params(num_reqs_padded, draft_attn_metadata, is_draft_model_prefill, num_tokens=num_tokens)
+        )
+
+    # TODO: Move build_fia_params and build_fia_params_dcp out of the
     # speculator into the attention backend's graph-parameter helpers.
     def build_fia_params(
         self,
         num_reqs_padded: int,
         draft_attn_metadata: dict[str, Any],
         is_draft_model_prefill: bool,
+        *,
+        num_tokens: int | None = None,
     ) -> list[dict[str, Any]]:
         """Build all draft steps' FIA parameters for a single graph update."""
+        if self.use_dcp and self.attn_architecture == "MLA":
+            return self.build_fia_params_dcp(num_reqs_padded, draft_attn_metadata, is_draft_model_prefill)
         block_table = next(iter(draft_attn_metadata.values())).block_tables
         if is_draft_model_prefill:
             prefill_fia_params: list[dict[str, Any]] = []
@@ -768,7 +811,7 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
                 )
             return prefill_fia_params
         assert self.input_batch is not None
-        num_reqs = self.input_batch.num_reqs
+        num_reqs = active_draft_request_count(self)
         query_start_loc = list(range(1, num_reqs_padded + 1))
         fia_params: list[dict[str, Any]] = []
         for step in range(1, self.num_speculative_steps):
@@ -787,6 +830,42 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
                         "block_table": block_table,
                     }
                 )
+        return fia_params
+
+    def build_fia_params_dcp(
+        self,
+        num_reqs_padded: int,
+        draft_attn_metadata: dict[str, Any],
+        is_draft_model_prefill: bool,
+    ) -> list[dict[str, Any]]:
+        """Build MLA DCP draft decode attention parameters."""
+        assert self.dcp_manager is not None
+        assert not is_draft_model_prefill
+        assert self.input_batch is not None
+        parallel_config = self.draft_vllm_config.parallel_config
+        num_reqs = active_draft_request_count(self)
+        fia_params: list[dict[str, Any]] = []
+        for step in range(1, self.num_speculative_steps):
+            seq_lens = [
+                min(int(seq_len) + step, self.max_model_len) for seq_len in self.input_batch.seq_lens_np[:num_reqs]
+            ]
+            seq_lens.extend([0] * (num_reqs_padded - num_reqs))
+            kv_lens_cpu = torch.tensor(seq_lens, dtype=torch.int32)
+            local_kv_lens = get_dcp_local_seq_lens(
+                kv_lens_cpu,
+                dcp_size=parallel_config.decode_context_parallel_size,
+                dcp_rank=self.dcp_manager.dcp_world_rank,
+                cp_kv_cache_interleave_size=parallel_config.cp_kv_cache_interleave_size,
+            ).tolist()
+            for layer_name in self.draft_attn_layer_names:
+                metadata = draft_attn_metadata[layer_name]
+                if metadata.decode is None or metadata.external_flashmla is not None:
+                    continue
+                params = {
+                    "layer_name": (layer_name, CPKVScope.FULL),
+                    "actual_seq_kvlen": local_kv_lens,
+                }
+                fia_params.append(params)
         return fia_params
 
     def _calc_next_seq_lens_cpu(self, seq_lens_cpu, num_reqs, num_reqs_padded, step):
