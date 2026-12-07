@@ -2,8 +2,8 @@
 #pragma once
 
 #include "../../aclnn_torch_adapter/op_api_common.h"
-#include "../aiv_resource.h"
 #include "kda_partition.h"
+#include <acl/acl_rt.h>
 #include <torch_npu/csrc/core/npu/NPUGuard.h>
 #include <torch_npu/csrc/core/npu/NPUStream.h>
 #include <torch_npu/csrc/framework/OpCommand.h>
@@ -70,7 +70,10 @@ inline Tensor fusedTransposeGatedRmsnormImpl(const Tensor& x, const Tensor& rece
     return sendBuf;
   }
 
-  const int64_t availableAiv = getAvailableAivCores();
+  uint32_t vectorCores = 0;
+  const auto status = aclrtGetResInCurrentThread(ACL_RT_DEV_RES_VECTOR_CORE, &vectorCores);
+  TORCH_CHECK(status == ACL_SUCCESS && vectorCores > 0, "Could not query available AIV cores: ", status);
+  const int64_t availableAiv = vectorCores;
   const auto partition = partitionKdaTokens(capacity, tpSize, availableAiv);
   const float epsF = static_cast<float>(eps);
   const bool weightFp32 = wContig.scalar_type() == at::kFloat;

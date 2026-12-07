@@ -1,0 +1,4 @@
+pr: 24596
+entries:
+  - category: performance
+    text: Reduced Kimi KDA decode latency on Ascend 950 by fusing gated RMSNorm with output packing.

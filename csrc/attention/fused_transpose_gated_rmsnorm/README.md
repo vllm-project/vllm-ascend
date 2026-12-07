@@ -7,6 +7,11 @@ multiplies it by the normalization weight and the activated gate, and packs
 the result in rank-major order for the output projection. Padded token rows
 are written as exact BF16 zeros.
 
+The operator reads the token-major KDA output and the rank-major received
+gate directly. It combines the layout conversion, gated RMSNorm and packing
+of the output-TP send buffer. A caller with these layouts can use the
+allocation overload or provide a rank-local output with `.out`.
+
 ## Torch interface
 
 ```python
