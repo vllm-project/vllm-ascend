@@ -148,6 +148,11 @@ MemFabric support. Use the same TENT settings on the remote holder and
 test client. Set `MF_STORE_PROTOCOL` to the transport supported by both
 endpoints (`device_rdma` or `device_urma`).
 
+In the TENT `policy` list, include an unconditional `memory` rule with
+`transports: ["memfabric"]`. Any earlier `memory` rules must also select
+only MemFabric. TENT uses the first matching rule, so file rules can
+appear anywhere and later rules may select other transports.
+
 ```bash
 export MC_USE_TENT=1 MF_STORE_PROTOCOL=device_rdma MC_STORE_MEMCPY=0
 unset MC_FORCE_TCP

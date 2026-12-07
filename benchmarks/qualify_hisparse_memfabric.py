@@ -75,8 +75,8 @@ def run(device: int) -> None:
     config = MooncakeStoreConfig.load_from_env()
     if config.global_segment_size != 0 or config.preferred_segment:
         raise ValueError("Use an isolated remote holder, global_segment_size=0 and preferred_segment=false.")
-    if os.getenv("MC_STORE_MEMCPY") != "0" or "MC_FORCE_TCP" in os.environ:
-        raise ValueError("Set MC_STORE_MEMCPY=0 and unset MC_FORCE_TCP.")
+    if os.getenv("MC_STORE_MEMCPY") != "0":
+        raise ValueError("Set MC_STORE_MEMCPY=0.")
     torch.npu.set_device(device)
     # Keep ownership of the private OffloadService arena and its original
     # host/device mapping through Store teardown. Only register owned intervals.

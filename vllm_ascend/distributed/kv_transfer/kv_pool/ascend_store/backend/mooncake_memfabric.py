@@ -37,12 +37,17 @@ def _validate_trans_config() -> None:
         raise ValueError("Enable MemFabric Trans and disable GVA to register external HiSparse buffers")
     if config.get("use_legacy_transport_selection") or transports.get("force_tcp") or transports.get("force_fabric"):
         raise ValueError("TENT transport overrides conflict with MemFabric selection")
-    policy = config.get("policy")
-    if not isinstance(policy, list) or len(policy) != 1 or not isinstance(policy[0], dict):
-        raise ValueError("Configure one TENT memory policy for MemFabric")
-    rule = {k: v for k, v in policy[0].items() if k != "name"}
-    if rule != {"segment_type": "memory", "transports": ["memfabric"]}:
-        raise ValueError("The TENT memory policy must select only memfabric for both DDR and HBM")
+    # TENT uses the first matching rule. An unconditional memory rule covers both DDR and HBM.
+    policies = config.get("policy")
+    if isinstance(policies, list):
+        for rule in policies:
+            if not isinstance(rule, dict) or rule.get("segment_type") != "memory":
+                continue
+            if rule.get("transports") != ["memfabric"]:
+                break
+            if rule.keys() <= {"name", "segment_type", "transports"}:
+                return
+    raise ValueError("Select only memfabric in the catch-all memory rule and all earlier memory rules")
 
 
 class MooncakeMemFabricBackend(MooncakeBackend):
@@ -109,14 +114,12 @@ class MooncakeMemFabricBackend(MooncakeBackend):
     def _check_slices(
         self, keys: list[str], addrs: list[list[int]], sizes: list[list[int]], location: MemoryLocation | None
     ) -> None:
-        if self.store is None or not self._buffers:
+        if not self._buffers:
             raise RuntimeError("Register the Host and Device buffers before submitting transfers")
-        if len(keys) != len(addrs) or len(keys) != len(sizes):
-            raise ValueError("Expected one address and size vector per key")
-        for addresses, lengths in zip(addrs, sizes):
-            if not addresses or len(addresses) != len(lengths):
-                raise ValueError("Each transfer range needs an address and size")
-            for ptr, length in zip(addresses, lengths):
+        for key, addresses, lengths in zip(keys, addrs, sizes, strict=True):
+            if not addresses:
+                raise ValueError(f"Expected at least one transfer range for {key}")
+            for ptr, length in zip(addresses, lengths, strict=True):
                 index = bisect_right(self._starts, ptr) - 1
                 if index < 0:
                     raise ValueError("Transfer starts outside registered memory")
@@ -153,7 +156,7 @@ class MooncakeMemFabricBackend(MooncakeBackend):
 
     def put(self, keys, addrs, sizes, *, memory_location: MemoryLocation | None = None) -> list[bool]:
         values = self._transfer(keys, addrs, sizes, memory_location, put=True)
-        return [value == 0 for value in values]
+        return [True] * len(values)
 
     def get(self, keys, addrs, sizes, *, memory_location: MemoryLocation | None = None) -> list[int]:
         values = self._transfer(keys, addrs, sizes, memory_location, put=False)

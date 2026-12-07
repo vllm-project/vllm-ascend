@@ -19,6 +19,9 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
 )
 
 PAGE = DEVICE_BUFFER_ALIGNMENT
+MEMORY_RULE = {"name": "default_memory", "segment_type": "memory", "transports": ["memfabric"]}
+CPU_RULE = {**MEMORY_RULE, "name": "cpu_memory", "local_memory": "cpu"}
+TCP_RULE = {"name": "tcp_memory", "segment_type": "memory", "transports": ["tcp"]}
 
 
 @pytest.fixture
@@ -32,7 +35,7 @@ def sdk(monkeypatch, tmp_path):
         json.dumps(
             {
                 "transports": {"memfabric": {"enable": True}},
-                "policy": [{"name": "default_memory", "segment_type": "memory", "transports": ["memfabric"]}],
+                "policy": [MEMORY_RULE],
             }
         )
     )
@@ -111,11 +114,35 @@ def test_partial_registration_releases_only_owned_ranges(sdk):
     sdk.close.assert_called_once()
 
 
-def test_transport_policy_rejects_fallback_before_setup(sdk):
+def set_policy(rules):
     path = Path(os.environ["MC_TENT_CONF"])
     config = json.loads(path.read_text())
-    config["policy"][0]["transports"].append("tcp")
+    if rules is None:
+        del config["policy"]
+    else:
+        config["policy"] = rules
     path.write_text(json.dumps(config))
+
+
+def test_transport_policy_allows_file_rules_and_respects_first_memory_match(sdk):
+    file_rule = {"name": "file_io", "segment_type": "file", "transports": ["io_uring"]}
+    set_policy([file_rule, CPU_RULE, MEMORY_RULE, TCP_RULE])
+    MooncakeMemFabricBackend(MagicMock())
+    sdk.setup.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "rules",
+    [
+        None,
+        [{**MEMORY_RULE, "transports": ["memfabric", "tcp"]}],
+        [{**TCP_RULE, "local_memory": "cpu"}, MEMORY_RULE],
+        [CPU_RULE],
+    ],
+    ids=["no-policy", "tcp-fallback", "earlier-cpu-tcp", "cpu-only"],
+)
+def test_transport_policy_rejects_incomplete_memory_routing_before_setup(sdk, rules):
+    set_policy(rules)
     with pytest.raises(ValueError):
         MooncakeMemFabricBackend(MagicMock())
     sdk.setup.assert_not_called()
@@ -127,6 +154,28 @@ def test_rejects_mismatched_or_missing_memory_location(sdk, location):
     backend.register_buffer(buffers())
     with pytest.raises(ValueError):
         backend.get(["a"], [[4 * PAGE + 8]], [[32]], memory_location=location)
+    sdk.batch_get_into_multi_buffers.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "keys,addrs,sizes",
+    [
+        (["a", "b"], [[PAGE]], [[8]]),
+        (["a"], [[PAGE], [PAGE]], [[8], [8]]),
+        (["a"], [], [[8]]),
+        (["a"], [[PAGE]], []),
+        (["a"], [[PAGE, PAGE + 8]], [[8]]),
+        (["a"], [[PAGE]], [[8, 8]]),
+        (["a"], [[]], [[]]),
+    ],
+    ids=["extra-key", "extra-vectors", "missing-addrs", "missing-sizes", "extra-addr", "extra-size", "empty-range"],
+)
+def test_transfer_rejects_malformed_vectors_before_sdk(sdk, keys, addrs, sizes):
+    backend = MooncakeMemFabricBackend(MagicMock())
+    backend.register_buffer(buffers())
+    sdk.batch_get_into_multi_buffers.return_value = [8] * len(keys)
+    with pytest.raises(ValueError):
+        backend.get(keys, addrs, sizes, memory_location=MemoryLocation.HOST)
     sdk.batch_get_into_multi_buffers.assert_not_called()
 
 
