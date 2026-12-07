@@ -9,7 +9,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 import torch_npu
-from vllm.config import ModelConfig, VllmConfig, set_current_vllm_config
+from vllm.config import ModelConfig, VllmConfig, WeightTransferConfig, set_current_vllm_config
 from vllm.model_executor.model_loader.reload import direct
 from vllm.model_executor.model_loader.utils import process_weights_after_loading
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
@@ -101,7 +101,11 @@ def _load_checkpoint(layer, values):
 
 
 @pytest.mark.parametrize("layout", ["moe-nz", "moe-list", "moe-a5-fallback"])
-def test_direct_reload_matches_cold_start(config, monkeypatch, layout):
+@pytest.mark.parametrize("reload_mode", ["direct", "auto"])
+def test_direct_reload_matches_cold_start(config, monkeypatch, layout, reload_mode):
+    monkeypatch.setenv("VLLM_RELOAD_MODE", reload_mode)
+    if reload_mode == "auto":
+        config.weight_transfer_config = WeightTransferConfig(backend="hccl")
     monkeypatch.setattr(torch_npu, "npu_format_cast", lambda tensor, *_: tensor.clone())
     layer, _ = _build_fused_layer(layout, 1, config, monkeypatch)
     if layout == "moe-list":

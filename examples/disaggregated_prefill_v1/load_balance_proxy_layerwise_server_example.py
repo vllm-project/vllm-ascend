@@ -94,25 +94,129 @@ import json
 import os
 import sys
 import uuid
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator
+from contextlib import aclosing, asynccontextmanager
+from typing import NamedTuple
 
 import httpx
+import regex as re
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from vllm.logger import init_logger
 
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.protocol import (
     BATCH_KV_TRANSFER_PARAMS,
 )
 
-try:
-    # Imported as a package module (tests).
-    from examples.disaggregated_prefill_v1.sse_frame_parser import SSEFrameParser
-except ImportError:
-    # Run as a standalone script: the script's own directory is on sys.path.
-    from sse_frame_parser import SSEFrameParser
+SSE_FRAME_SEPARATOR = re.compile(rb"\r?\n\r?\n")
+
+
+class SSEFrame(NamedTuple):
+    payload: dict | None
+    is_sse: bool
+    raw: bytes
+
+
+class SSEFrameParser:
+    def __init__(self) -> None:
+        self._buffer = bytearray()
+        self._is_sse: bool | None = None
+        self._done = False
+
+    @property
+    def pending(self) -> bytes:
+        return bytes(self._buffer)
+
+    def feed(self, chunk: bytes) -> list[SSEFrame]:
+        if self._done:
+            return []
+        self._buffer.extend(chunk)
+        if self._is_sse is None:
+            prefix = self._buffer.lstrip()
+            if not prefix:
+                return []
+            # JSON responses start with an object/array. All other prefixes
+            # may be partial SSE field names (data, event, id, or a comment).
+            self._is_sse = prefix[:1] not in (b"{", b"[")
+        if not self._is_sse:
+            return []
+
+        frames = []
+        start = 0
+        while match := SSE_FRAME_SEPARATOR.search(self._buffer, start):
+            raw = bytes(self._buffer[start : match.end()])
+            start = match.end()
+            frame = self._decode_frame(raw)
+            if frame is not None:
+                frames.append(frame)
+            if self._done:
+                self._buffer.clear()
+                return frames
+        # Compact once per network chunk, rather than copying the remaining
+        # buffer for every frame in a coalesced read.
+        if start:
+            del self._buffer[:start]
+        return frames
+
+    def flush(self) -> SSEFrame | None:
+        raw = bytes(self._buffer)
+        self._buffer.clear()
+        if not raw.strip():
+            return None
+        if not self._is_sse:
+            # A truncated or non-object plain JSON body is not a complete
+            # document; the caller decides what an EOF without one means.
+            try:
+                payload = json.loads(raw)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                return None
+            if not isinstance(payload, dict):
+                return None
+            return SSEFrame(payload, False, raw)
+        # Preserve the existing tolerance for a valid final event without a
+        # blank line, but never expose a partial JSON event to the client.
+        return self._decode_frame(raw.rstrip(b"\r\n") + b"\n\n")
+
+    def _decode_frame(self, raw: bytes) -> SSEFrame | None:
+        data = []
+        for line in raw.splitlines():
+            if line.startswith(b"data:"):
+                value = line[5:]
+                data.append(value[1:] if value.startswith(b" ") else value)
+        if not data:
+            return SSEFrame(None, True, raw)
+        value = b"\n".join(data).strip()
+        if value == b"[DONE]":
+            self._done = True
+            return SSEFrame(None, True, raw)
+        try:
+            payload = json.loads(value)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return None
+        if not isinstance(payload, dict):
+            return None
+        return SSEFrame(payload, True, raw)
+
+
+async def iter_response_frames(source: AsyncGenerator[bytes, None]) -> AsyncGenerator[SSEFrame, None]:
+    """Yield complete events, and flush non-streaming JSON at clean EOF only."""
+    parser = SSEFrameParser()
+    async with aclosing(source):
+        async for chunk in source:
+            for frame in parser.feed(chunk):
+                yield frame
+        final_frame = parser.flush()
+        if final_frame is not None:
+            yield final_frame
+
 
 logger = init_logger(__name__)
+
+
+class IncompleteNonStreamResponseError(RuntimeError):
+    """Raised when a non-streaming decode backend ends its response without a
+    complete JSON document (empty, sentinel-only or truncated body)."""
+
 
 # Add uvloop for faster event loop if available
 try:
@@ -543,41 +647,52 @@ async def _handle_completions(api: str, request: Request):
             retry_count = 0
             retry = True
             completion_tokens = 0
-            frame_parser = SSEFrameParser()
-            # Only one await per chunk, minimal logic in loop
+            # Non-streaming replies are assembled into one document instead of
+            # one JSON object per frame, so the accumulated document and whether
+            # a frame with choices ever arrived are tracked per decoder attempt.
+            received_document = False
+            final_document = None
             try:
                 while retry:
                     retry = False
                     # Each decoder attempt emits a self-contained stream, so the
-                    # frame buffer must be reset at every attempt boundary.
-                    frame_parser = SSEFrameParser()
-                    async for chunk in stream_service_response_with_retry(
+                    # partially merged non-streaming document must be reset at
+                    # every attempt boundary.
+                    received_document = False
+                    final_document = None
+                    gen = stream_service_response_with_retry(
                         decoder.client,
                         api,
                         req_data,
                         request_id=request_id,
                         max_retries=global_args.max_retries,
                         base_delay=global_args.retry_delay,
-                    ):
-                        # The decode backend speaks SSE, but the network does
-                        # not respect frame boundaries: one frame can arrive
-                        # split across two chunks, and two frames can be
-                        # coalesced into one chunk. Reassemble frames before
-                        # decoding them, so no frame is dropped.
-                        frames = frame_parser.feed(chunk)
-                        if not frames:
-                            # No complete frame yet; forward the raw bytes so
-                            # the client still sees them, and wait for the
-                            # rest of the frame.
-                            if chunk:
-                                yield chunk
-                            continue
-                        for frame in frames:
+                    )
+                    async with aclosing(iter_response_frames(gen)) as frames:
+                        async for frame in frames:
+                            if frame.payload is None:
+                                if stream_flag:
+                                    yield frame.raw
+                                continue
                             chunk_json = frame.payload
+                            chunk = frame.raw
                             choices = chunk_json.get("choices", [])
                             if not choices:
+                                if not stream_flag:
+                                    # Non-streaming: merge usage and other
+                                    # non-choice fields into the final document
+                                    # instead of emitting a second JSON body.
+                                    if final_document is None:
+                                        final_document = dict(chunk_json)
+                                    else:
+                                        for k, v in chunk_json.items():
+                                            if k != "choices":
+                                                final_document[k] = v
+                                    continue
                                 yield chunk
                                 continue
+                            if not stream_flag:
+                                received_document = True
 
                             choice = choices[0]
                             delta = choice.get("delta") or {}
@@ -590,7 +705,7 @@ async def _handle_completions(api: str, request: Request):
                             completion_tokens = (
                                 (completion_tokens + 1)
                                 if stream_flag
-                                else (completion_tokens + usage.get("completion_tokens"))
+                                else (completion_tokens + usage.get("completion_tokens", 0))
                             )
                             if stop_reason == "recomputed":
                                 retry = True
@@ -622,15 +737,43 @@ async def _handle_completions(api: str, request: Request):
                                     req_data["max_tokens"],
                                 )
                                 break
-                            if retry_count > 0 and not stream_flag:
-                                if chat_flag:
-                                    choice["message"]["content"] = generated_token
+                            if not stream_flag:
+                                # Non-streaming: merge into final_document instead
+                                # of yielding a separate JSON object per frame.
+                                if retry_count > 0:
+                                    if chat_flag:
+                                        choice["message"]["content"] = generated_token
+                                    else:
+                                        choice["text"] = generated_token
+                                if final_document is None:
+                                    final_document = dict(chunk_json)
                                 else:
-                                    choice["text"] = generated_token
-                                chunk = json.dumps(chunk_json).encode("utf-8")
+                                    final_document["choices"] = choices
+                                    if "usage" in chunk_json:
+                                        final_document["usage"] = chunk_json["usage"]
+                                continue
                             yield chunk
-                        if retry:
-                            break
+                    if not stream_flag and not retry:
+                        # A frame that only becomes complete at EOF (no trailing
+                        # blank line) is flushed by iter_response_frames, so its
+                        # content and retry signal are merged by the loop above.
+                        # The merged reply is complete only when a frame with
+                        # choices was received: a choices-less body (metadata or
+                        # usage only) still means the decode backend never
+                        # produced a document, so it goes down the 502 path below.
+                        if received_document and final_document is not None:
+                            yield json.dumps(final_document).encode("utf-8")
+                        else:
+                            # EOF arrived before any complete document: the decode
+                            # backend returned an empty, sentinel-only or truncated
+                            # body. Surface an upstream error instead of an empty 200.
+                            raise IncompleteNonStreamResponseError(
+                                f"decode backend returned no complete non-streaming response for request {request_id}"
+                            )
+            except IncompleteNonStreamResponseError:
+                # Propagate so the caller can answer with a 502 instead of an
+                # empty 200 body.
+                raise
             except Exception as e:
                 logger.error(
                     "Error during streaming from decoder %s: %s the aborted request %s "
@@ -644,6 +787,11 @@ async def _handle_completions(api: str, request: Request):
                     completion_tokens,
                     retry_count > 0,
                 )
+                if not stream_flag:
+                    # A non-streaming reply is one assembled document: swallowing
+                    # the error here would answer with a truncated JSON body, or
+                    # an empty 200 when the response never started, so surface it.
+                    raise
             finally:
                 # After streaming done, release tokens
                 logger.debug(
@@ -657,8 +805,12 @@ async def _handle_completions(api: str, request: Request):
 
         if stream_flag:
             return StreamingResponse(generate_stream(), media_type="text/event-stream")
-        else:
-            return StreamingResponse(generate_stream(), media_type="application/json")
+        # Non-streaming: assemble the single JSON document and return it with a
+        # Content-Length instead of a chunked streaming response.
+        full_response = b""
+        async for chunk in generate_stream():
+            full_response += chunk
+        return Response(content=full_response, media_type="application/json")
     except Exception as e:
         import traceback
 
@@ -666,6 +818,17 @@ async def _handle_completions(api: str, request: Request):
         print(f"Error occurred in disagg prefill proxy server - {api} endpoint")
         print(e)
         print("".join(traceback.format_exception(*exc_info)))
+        if isinstance(e, IncompleteNonStreamResponseError):
+            return JSONResponse(
+                status_code=502,
+                content={
+                    "error": {
+                        "message": str(e),
+                        "type": "upstream_error",
+                        "code": "decode_backend_incomplete",
+                    }
+                },
+            )
         raise
 
 

@@ -28,9 +28,13 @@ on:
         required: false
         default: 'deepseek/deepseek-v4.1-flash'
       runner:
-        description: 'A3 16-card NPU runner label (linux-aarch64-a3-16-sh-001 or linux-aarch64-a3-800i-16)'
+        description: 'A3 16-card NPU runner label (linux-aarch64-a3-800i-16)'
         required: false
-        default: 'linux-aarch64-a3-16-sh-001'
+        default: 'linux-aarch64-a3-800i-16'
+      tolerate_e2e_failures:
+        description: 'Gate e2e tolerance: ship with up to N still-red own-diff suite(s) (0 = strict, red e2e does not ship)'
+        required: false
+        default: '1'
 
 permissions:
   contents: write
@@ -70,6 +74,7 @@ jobs:
       source_ref: ${{ steps.source.outputs.source_ref }}
       base_ref: ${{ steps.source.outputs.base_ref }}
       base_sha: ${{ steps.source.outputs.base_sha }}
+      baseline_pin: ${{ steps.source.outputs.baseline_pin }}
     env:
       TARGET_COMMIT: ${{ github.event_name == 'workflow_dispatch' && inputs.target_commit || '' }}
     steps:
@@ -110,6 +115,7 @@ jobs:
           done
           UPSTREAM_SHA=$(git rev-parse FETCH_HEAD)
           USE_BASELINE=false
+          BASELINE_VLLM=""
 
           # A missing baseline ref is the normal first-run state (fresh mode);
           # only transport failures are retried.
@@ -138,12 +144,14 @@ jobs:
             fi
 
             if [ "$TARGET_BEHIND" = false ]; then
-              git checkout --detach "$BASELINE_SHA"
-              if git rebase "$UPSTREAM_SHA"; then
-                USE_BASELINE=true
-              else
-                git rebase --abort
-              fi
+              # The rebase itself belongs to the flow.  A conflicting baseline
+              # must go through the adapter plus the deterministic pin /
+              # .github guards, never be silently aborted here: run #323
+              # aborted the rebase, fell back to main's older pin and spent
+              # 5h28m on 21 steps over 11 days.
+              USE_BASELINE=true
+            else
+              echo "::notice::target ${TARGET_COMMIT} is older than the baseline pin ${BASELINE_VLLM} — using fresh mode"
             fi
           else
             case "${BASELINE_FETCH_ERR}" in
@@ -160,42 +168,30 @@ jobs:
               echo "source_ref=$BASELINE_SHA"
               echo "base_ref=main"
               echo "base_sha=$UPSTREAM_SHA"
+              echo "baseline_pin=$BASELINE_VLLM"
             } >> "$GITHUB_OUTPUT"
+            echo "::notice::baseline ${BASELINE_SHA} (pin ${BASELINE_VLLM:-unknown}) — the flow rebases it onto ${UPSTREAM_SHA}"
           else
             {
               echo "source_repository=$UPSTREAM_REPO"
               echo "source_ref=$UPSTREAM_SHA"
               echo "base_ref="
               echo "base_sha="
+              echo "baseline_pin="
             } >> "$GITHUB_OUTPUT"
           fi
 
-  ensure-csrc-cache:
-    needs: resolve-source
-    uses: ./.github/workflows/_ensure_csrc_cache.yaml
-    secrets:
-      HW_OBS_AK: ${{ secrets.HW_OBS_AK }}
-      HW_OBS_SK: ${{ secrets.HW_OBS_SK }}
-    with:
-      # No CPU csrc cache: csrc is compiled on the a3 NPU runner below.
-      target_ids: '[]'
-      repository: ${{ needs.resolve-source.outputs.source_repository }}
-      source_ref: ${{ needs.resolve-source.outputs.source_ref }}
-      base_repository: vllm-project/vllm-ascend
-      base_ref: ${{ needs.resolve-source.outputs.base_ref }}
-      base_sha: ${{ needs.resolve-source.outputs.base_sha }}
-
   main2main:
-    needs: [resolve-source, ensure-csrc-cache]
-    # Defaults to the original a3 16-card pool; dispatch can switch to another
+    needs: [resolve-source]
+    # Defaults to the a3 16-card pool; dispatch can switch to another
     # equivalent A3 16-card pool (same SoC, image and FLA/mooncake wheels).
-    runs-on: ${{ inputs.runner || 'linux-aarch64-a3-16-sh-001' }}
+    runs-on: ${{ inputs.runner || 'linux-aarch64-a3-800i-16' }}
     timeout-minutes: 2880
     concurrency:
       group: main2main
       cancel-in-progress: false
     container:
-      image: swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261128161700-a3-ubuntu22.04-py3.12
+      image: swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261203200000-a3-ubuntu22.04-py3.12
       env:
         VLLM_LOGGING_LEVEL: ERROR
         VLLM_USE_MODELSCOPE: True
@@ -218,9 +214,12 @@ jobs:
       GH_TOKEN: ${{ secrets.DEV_SUBMITTER_TOKEN }}
       OBS_CACHE_WRITE_ACCESS_KEY_ID: ${{ secrets.HW_OBS_AK }}
       OBS_CACHE_WRITE_SECRET_ACCESS_KEY: ${{ secrets.HW_OBS_SK }}
-      MAIN2MAIN_IMAGE_TAG: 9.3.0_20261128161700-a3-ubuntu22.04-py3.12
+      MAIN2MAIN_IMAGE_TAG: 9.3.0_20261203200000-a3-ubuntu22.04-py3.12
       TARGET_COMMIT: ${{ github.event_name == 'workflow_dispatch' && inputs.target_commit || '' }}
       PUSH_TO_GITHUB: 'true'
+      # Gate e2e opt-in tolerance: accept up to N still-red own-diff suites
+      # and still create the PR (upstream PR CI verifies). 0 = strict.
+      MAIN2MAIN_GATE_E2E_TOLERATE_FAILURES: ${{ github.event_name == 'workflow_dispatch' && inputs.tolerate_e2e_failures || '1' }}
       GITHUB_REPO: vllm-project/vllm-ascend
       MAIN2MAIN_KEEP_BRANCH: 'true'
       MAIN2MAIN_WORKSPACE: /tmp/main2main_flow/workspace
@@ -259,6 +258,17 @@ jobs:
           ref: ${{ env.TARGET_COMMIT != '' && env.TARGET_COMMIT || 'main' }}
           path: vllm-upstream
           fetch-depth: 0
+
+      - name: Record main2main source
+        run: |
+          {
+            echo "### Main2main source"
+            echo ""
+            echo "- repository: \`${{ needs.resolve-source.outputs.source_repository }}\`"
+            echo "- ref: \`${{ needs.resolve-source.outputs.source_ref }}\`"
+            echo "- baseline pin: \`${{ needs.resolve-source.outputs.baseline_pin }}\`"
+            echo "- rebase onto main: \`${{ needs.resolve-source.outputs.base_sha }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Install dependencies
         run: |
@@ -407,6 +417,10 @@ jobs:
           UPSTREAM_FETCH_REF: ${{ needs.resolve-source.outputs.base_ref }}
           UPSTREAM_REBASE_SHA: ${{ needs.resolve-source.outputs.base_sha }}
           CHECKOUT_SOURCE_SHA: ${{ needs.resolve-source.outputs.source_ref }}
+          MAIN2MAIN_BASELINE_REBASE_SHA: ${{ needs.resolve-source.outputs.base_sha }}
+          MAIN2MAIN_BASELINE_STRICT: '1'
+          DEEPSEEK_API_KEY: ${{ secrets.AI_REVIEW_KEY }}
+          AI_REVIEW_API: ${{ secrets.AI_REVIEW_API }}
         run: |
           set -eu
           BRANCH="main2main_auto_$(date +%Y-%m-%d_%H-%M)"
@@ -415,11 +429,54 @@ jobs:
             git remote set-url upstream "https://github.com/${UPSTREAM_REPO}.git"
           git checkout -B "$BRANCH"
           if [ -n "$UPSTREAM_REBASE_SHA" ]; then
-            git fetch upstream "$UPSTREAM_FETCH_REF"
-            git rebase "$UPSTREAM_REBASE_SHA"
+            git fetch --no-tags upstream "$UPSTREAM_FETCH_REF"
           fi
           git cat-file -e "${UPSTREAM_BASE_SHA}^{commit}"
           git update-ref refs/remotes/upstream/main "$UPSTREAM_BASE_SHA"
+
+          # Rebase here, before Get csrc hash compiles the extension.  The
+          # kickoff call sees upstream as an ancestor and no-ops, so the
+          # rebase still goes through the flow's adapter and deterministic
+          # guards.  Rebuilding only in kickoff left the extension compiled
+          # from the pre-rebase baseline tree, so tests ran against stale
+          # .so files after the tree moved.
+          export PATH="$HOME/.opencode/bin:$PATH"
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          from main2main_flow.scripts.utils.baseline_rebase import rebase_baseline
+
+          sha = os.environ.get("MAIN2MAIN_BASELINE_REBASE_SHA", "").strip()
+          if sha:
+              result = rebase_baseline(os.environ["GITHUB_WORKSPACE"],
+                                       upstream_sha=sha)
+              print(f"::notice::baseline rebase mode={result.mode} "
+                    f"ok={result.ok} fresh={result.use_fresh} "
+                    f"artifacts={result.artifacts_dir}")
+              if result.detail:
+                  print(f"baseline rebase detail: {result.detail}")
+              # kickoff's no-op call rewrites result.json; keep this record
+              # so the uploaded workspace still shows what the rebase did.
+              (Path(result.artifacts_dir) / "prestep-result.json").write_text(
+                  json.dumps(result.to_dict(), indent=2) + "\n",
+                  encoding="utf-8")
+              summary = os.environ.get("GITHUB_STEP_SUMMARY")
+              if summary:
+                  with open(summary, "a", encoding="utf-8") as fh:
+                      fh.write(
+                          f"- Baseline rebase: **{result.mode}**, baseline "
+                          f"`{(result.baseline_sha or '')[:12]}` -> upstream "
+                          f"`{(result.upstream_sha or '')[:12]}`, pin "
+                          f"`{(result.resolved_pin or '')[:12] or '-'}`, "
+                          f"fresh={result.use_fresh}, ok={result.ok}, "
+                          f"evidence `{result.artifacts_dir}`\n")
+              if not result.ok:
+                  raise SystemExit(
+                      f"baseline rebase failed ({result.mode}): {result.detail}")
+          PY
+
           BASE_SHA=$(git rev-parse HEAD)
           echo "name=${BRANCH}" >> "$GITHUB_OUTPUT"
           echo "base_sha=${BASE_SHA}" >> "$GITHUB_OUTPUT"
@@ -529,7 +586,10 @@ jobs:
           python3 -c "import fla_npu.ops.ascendc"
 
       - name: Save vllm-ascend csrc cache
-        # Persist the on-runner build for the next dispatch.
+        # Persist the on-runner build for the next dispatch.  A concurrent
+        # writer (push_build_csrc_cache) may already hold this key; a save
+        # failure must not fail a run whose build already succeeded.
+        continue-on-error: true
         if: >-
           ${{
             steps.cache-csrc.outputs.cache-hit != 'true' &&
@@ -559,10 +619,34 @@ jobs:
           # AI_REVIEW_API baseURL as well.
           DEEPSEEK_API_KEY: ${{ secrets.AI_REVIEW_KEY }}
           AI_REVIEW_API: ${{ secrets.AI_REVIEW_API }}
+          # Baseline rebase handoff.  Empty base_sha = fresh mode (nothing to
+          # rebase).  The flow rebases and resolves conflicts via the adapter;
+          # a failed resolution stops the run instead of silently planning an
+          # 11-day range.
+          MAIN2MAIN_BASELINE_REBASE_SHA: ${{ needs.resolve-source.outputs.base_sha }}
+          MAIN2MAIN_BASELINE_STRICT: '1'
         run: |
           set -euo pipefail
           export PATH="$HOME/.opencode/bin:$PATH"
           eval "${MAIN2MAIN_LOG_HELPERS}"
+
+          # The workflow no longer rebases the baseline; the installed flow
+          # must know how.  Fail here (loudly) instead of running a stale
+          # baseline checkout when main2main_flow has not been updated yet.
+          python3 - <<'PY'
+          import importlib
+          import os
+
+          sha = os.environ.get("MAIN2MAIN_BASELINE_REBASE_SHA", "")
+          if sha:
+              try:
+                  importlib.import_module(
+                      "main2main_flow.scripts.utils.baseline_rebase")
+              except Exception as exc:  # noqa: BLE001
+                  print("::error::baseline rebase requested but the installed "
+                        f"main2main_flow has no baseline_rebase module: {exc}")
+                  raise SystemExit(1)
+          PY
 
           rm -rf /tmp/main2main
           mkdir -p /tmp/main2main

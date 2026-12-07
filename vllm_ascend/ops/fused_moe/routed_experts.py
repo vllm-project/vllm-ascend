@@ -18,7 +18,6 @@ from collections.abc import Iterable
 
 import torch
 import torch_npu
-from vllm import envs
 from vllm.config import get_current_vllm_config
 from vllm.distributed.utils import is_weak_contiguous
 from vllm.forward_context import get_forward_context
@@ -29,7 +28,12 @@ from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import Un
 from vllm.model_executor.utils import replace_parameter
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
+from vllm_ascend.ascend_forward_context import (
+    _EXTRA_CTX,
+    bind_draft_moe_layer,
+    get_mrv2_draft_routing_config,
+    use_cann_megamoe,
+)
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.expert_transfer.expert_offload_utils import expert_offload_weights
 from vllm_ascend.lora.fused_moe import sync_lora_context
@@ -49,7 +53,12 @@ from vllm_ascend.ops.fused_moe.router.fused_topk_router import AscendFusedTopKRo
 from vllm_ascend.ops.fused_moe.router.grouped_topk_router import AscendGroupedTopKRouter
 from vllm_ascend.quantization.nz import NzCastSpec
 from vllm_ascend.quantization.quant_type import QuantType
-from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, _should_trans_nz, maybe_trans_nz
+from vllm_ascend.utils import (
+    ACL_FORMAT_FRACTAL_NZ,
+    _should_trans_nz,
+    maybe_trans_nz,
+    transpose_expert_weight_last_two_dims,
+)
 
 
 class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
@@ -109,8 +118,9 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
             stage.finish()
             self._process_expert_weights(layer, [name for name in names if name not in stage.names])
             return
+        fused_direct = get_ascend_config().enable_fused_mc2 and hasattr(layer.w13_weight, "_ckpt")
         self._process_expert_weights(layer, names)
-        if get_ascend_config().enable_fused_mc2 and getattr(envs, "VLLM_RELOAD_MODE", None) == "direct":
+        if fused_direct:
             from vllm_ascend.model_loader.weight_reload import ExpertModuleStaging
 
             if not ExpertModuleStaging.supports(layer):
@@ -128,7 +138,9 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
         if not names:
             return
         enable_fused_mc2 = get_ascend_config().enable_fused_mc2
-        fused_direct = enable_fused_mc2 and getattr(envs, "VLLM_RELOAD_MODE", None) == "direct"
+        # Upstream records checkpoint layout only for models that reload directly,
+        # including eligible models under VLLM_RELOAD_MODE=auto.
+        fused_direct = enable_fused_mc2 and any(hasattr(getattr(layer, name), "_ckpt") for name in names)
         if fused_direct:
             from vllm.model_executor.utils import retire_parameter
 
@@ -154,7 +166,7 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
                 refill_expert_planes(weight)
                 continue
             pending.append(name)
-            transposed = self._maybe_pad_weight(weight.data).transpose(1, 2).contiguous()
+            transposed = transpose_expert_weight_last_two_dims(self._maybe_pad_weight(weight.data))
             # The BF16 fallback on MXFP-only MegaMoE follows the ordinary
             # format policy and can keep the ND allocation in direct mode.
             if weight.shape != transposed.shape and (needs_fresh_storage or _should_trans_nz(transposed)):
@@ -493,10 +505,9 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         runner_type = getattr(vllm_config.model_config, "runner_type", None)
         if runner_type is None:
             logger.warning_once("The runner_type is not set when initializing the model config in the prefill stage")
-        else:
-            if vllm_config.model_config.runner_type == "draft":
-                draft_model_config = vllm_config.speculative_config.draft_model_config
-                draft_model_config.draft_moe_quant_type = self.quant_type
+        elif runner_type == "draft" and get_mrv2_draft_routing_config() is None:
+            draft_model_config = vllm_config.speculative_config.draft_model_config
+            draft_model_config.draft_moe_quant_type = self.quant_type
 
     def get_expert_weights(self) -> Iterable[torch.Tensor | EplbExpertTensorList]:
         try:
@@ -628,6 +639,15 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         hidden_states: torch.Tensor,
         router_logits: torch.Tensor,
         input_ids: torch.Tensor | None = None,
+    ):
+        routes = getattr(_EXTRA_CTX, "draft_moe_comm_types", None)
+        if routes and self.layer_name in routes:
+            with bind_draft_moe_layer(self.layer_name):
+                return self._forward_with_preselected_comm(hidden_states, router_logits, input_ids)
+        return self._forward_with_preselected_comm(hidden_states, router_logits, input_ids)
+
+    def _forward_with_preselected_comm(
+        self, hidden_states: torch.Tensor, router_logits: torch.Tensor, input_ids: torch.Tensor | None
     ):
         forward_context = get_forward_context()
         # When static kernels are enabled, the forward pass runs twice
