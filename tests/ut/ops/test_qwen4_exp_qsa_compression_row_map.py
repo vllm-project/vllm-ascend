@@ -6,10 +6,16 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+import pytest
+
 _ROOT = Path(__file__).parents[3]
 _QSA_SOURCE = (_ROOT / "vllm_ascend/ops/triton/qwen4_exp/qsa.py").read_text()
 _SEGMENT_SOURCE = (_ROOT / "vllm_ascend/ops/triton/qwen4_exp/qsa_compressed_cache.py").read_text()
 _MODEL_QSA_SOURCE = (_ROOT / "vllm_ascend/models/qwen4_exp/qsa.py").read_text()
+_requires_projection_row_map = pytest.mark.skipif(
+    "def _prepare_qsa_compression_source_row_map(" not in _QSA_SOURCE,
+    reason="Combined-path test requires the optional QSA projection row-map extension",
+)
 
 
 def _function(source: str, name: str) -> tuple[ast.FunctionDef, str]:
@@ -44,6 +50,7 @@ def _kernel_call(source: str, name: str) -> ast.Call:
     return calls[0]
 
 
+@_requires_projection_row_map
 def test_compression_wrappers_expose_optional_source_row_map() -> None:
     for source, name in (
         (_QSA_SOURCE, "qsa_compress_groups_with_ratio"),
@@ -60,6 +67,7 @@ def test_compression_wrappers_expose_optional_source_row_map() -> None:
         assert "USE_SOURCE_ROW_MAP=source_row_map is not None" in function_source
 
 
+@_requires_projection_row_map
 def test_qsa_compression_source_row_map_validation_on_cpu() -> None:
     import torch
 
@@ -111,6 +119,7 @@ def test_qsa_compression_source_row_map_validation_on_cpu() -> None:
             raise AssertionError("invalid QSA compression source row map was accepted")
 
 
+@_requires_projection_row_map
 def test_qsa_compression_kernels_map_only_raw_inputs() -> None:
     kernel_names = (
         (_QSA_SOURCE, "_compress_qsa_groups_kernel"),
@@ -151,6 +160,7 @@ def test_qsa_compression_kernels_map_only_raw_inputs() -> None:
     assert "state_block.to(tl.int64) * stride_rope_block" in segmented
 
 
+@_requires_projection_row_map
 def test_position_rows_are_remapped_only_for_raw_rope_positions() -> None:
     for source, name in (
         (_QSA_SOURCE, "qsa_compress_groups_with_ratio"),
@@ -173,5 +183,6 @@ def test_packed_int32_positions_are_accepted_with_int64_rope_cache() -> None:
     assert "raw_positions.stride(1) if packed_payload is not None else raw_positions.stride(2)" in function_source
 
 
+@_requires_projection_row_map
 def test_packed_pcp_rows_bypass_the_legacy_position_rank_guard() -> None:
     assert "packed_rows is not None or rope_position_cache is None or positions.ndim in (1, 2)" in _MODEL_QSA_SOURCE

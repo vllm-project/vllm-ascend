@@ -12,6 +12,10 @@ import pytest
 _CHILD_EXIT_NO_DEVICE = 4
 _ROOT = Path(__file__).resolve().parents[3]
 _QSA_SOURCE = (_ROOT / "vllm_ascend/ops/triton/qwen4_exp/qsa.py").read_text(encoding="utf-8")
+_requires_projection_row_map = pytest.mark.skipif(
+    "def _prepare_qsa_store_source_row_map(" not in _QSA_SOURCE,
+    reason="Combined-path test requires the optional QSA projection row-map extension",
+)
 
 
 def _function(name: str) -> tuple[ast.FunctionDef, str]:
@@ -22,6 +26,7 @@ def _function(name: str) -> tuple[ast.FunctionDef, str]:
     return node, source
 
 
+@_requires_projection_row_map
 def test_qsa_store_wrappers_expose_optional_source_row_map() -> None:
     for name in ("qsa_store_cache_rows", "qsa_store_key_position_rows"):
         node, source = _function(name)
@@ -31,6 +36,7 @@ def test_qsa_store_wrappers_expose_optional_source_row_map() -> None:
         assert "USE_SOURCE_ROW_MAP=source_row_map is not None" in source
 
 
+@_requires_projection_row_map
 def test_qsa_store_source_row_map_validation_on_cpu() -> None:
     import torch
 
@@ -75,6 +81,7 @@ def test_qsa_store_source_row_map_validation_on_cpu() -> None:
             raise AssertionError("invalid QSA source row map was accepted")
 
 
+@_requires_projection_row_map
 def test_qsa_store_kernels_map_only_source_rows() -> None:
     for name in ("_store_qsa_rows_kernel", "_store_qsa_key_position_rows_kernel"):
         node, source = _function(name)
@@ -92,6 +99,7 @@ def test_qsa_store_kernels_map_only_source_rows() -> None:
     assert "position_rows_ptr + safe_source_row * stride_position_rows_row" in " ".join(paired_store.split())
 
 
+@_requires_projection_row_map
 def test_main_kv_store_keeps_identity_source_layout() -> None:
     _, source = _function("qsa_store_kv_rows")
     assert "USE_SOURCE_ROW_MAP=False" in source

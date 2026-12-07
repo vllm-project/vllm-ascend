@@ -22,7 +22,8 @@ def wrapper(request):
     functions: list[ast.stmt] = [
         node
         for node in tree.body
-        if isinstance(node, ast.FunctionDef) and node.name in ("_validate_rope_positions", f"triton_{name}")
+        if isinstance(node, ast.FunctionDef)
+        and node.name in ("_validate_rope_positions", f"triton_{name}", f"_triton_{name}")
     ]
     launches = []
 
