@@ -123,11 +123,10 @@ def _classify_spec(layer_name: str, spec: KVCacheSpec) -> str | None:
     ):
         return QSA_COMPRESSED
     if layer_name.endswith(".attn") and isinstance(spec, SlidingWindowSpec):
-        # Target sliding layers still share QSA main K/V; only draft layers
-        # need a private bank because they have no raw/compressed partner.
-        if getattr(spec, "is_draft", False):
-            return DRAFT
-        return QSA_MAIN
+        # A sliding-window .attn owner is ring-less attention without the
+        # QSA raw/compressed partner set; draft or target, it uses a private
+        # bank. Qwen4 QSA main owners are full attention.
+        return DRAFT
     if layer_name.endswith(".attn") and isinstance(spec, FullAttentionSpec):
         return QSA_MAIN
     if isinstance(spec, MambaSpec):

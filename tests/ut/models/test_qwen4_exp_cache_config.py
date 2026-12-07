@@ -281,6 +281,26 @@ def test_qsa_source_prefixes_are_normalized() -> None:
     assert build_qwen4_kv_cache_layout(groups, num_blocks=2) is not None
 
 
+def test_sliding_window_attn_owners_are_private_even_without_draft_tag() -> None:
+    groups = _many_qsa_groups(target_count=2, draft_count=0)
+    groups.append(
+        KVCacheGroupSpec(
+            ["model.layers.99.self_attn.attn"],
+            SlidingWindowSpec(
+                block_size=256,
+                num_kv_heads=1,
+                head_size=64,
+                dtype=torch.bfloat16,
+                sliding_window=2048,
+            ),
+        )
+    )
+    layout = build_qwen4_kv_cache_layout(groups, num_blocks=2)
+    assert layout is not None
+    assert layout.owner("model.layers.99.self_attn.attn").role == DRAFT
+    assert layout.slot_count == 2
+
+
 def test_draft_layers_do_not_inflate_qsa_slot_count() -> None:
     layout = build_qwen4_kv_cache_layout(_many_qsa_groups(), num_blocks=2)
     assert layout is not None
