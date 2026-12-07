@@ -216,7 +216,8 @@ check_and_config() {
     git config --global http.lowSpeedTime 30
     pip config set global.index-url https://mirrors.huaweicloud.com/repository/pypi/simple/
     pip config set global.trusted-host mirrors.huaweicloud.com
-    export PIP_EXTRA_INDEX_URL="https://mirrors.huaweicloud.com/ascend/repos/pypi"
+    export PIP_EXTRA_INDEX_URL="https://repo.huaweicloud.com/ascend/repos/pypi \
+        https://repo.huaweicloud.com/ascend/repos/pypi/nightly"
     pip config set global.timeout 120
 }
 
@@ -298,6 +299,10 @@ checkout_src() {
         if [ -n "$PR_REF" ]; then
             git fetch --depth 1 origin "$PR_REF"
             git checkout FETCH_HEAD
+        elif [[ "$VLLM_ASCEND_REF" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            # A historical commit may be absent from the shallow clone.
+            git fetch --depth 1 origin "$VLLM_ASCEND_REF"
+            git checkout --detach "$VLLM_ASCEND_REF"
         else
             git fetch origin '+refs/pull/*/head:refs/remotes/pull/*' 2>/dev/null || true
             git checkout "$VLLM_ASCEND_REF"

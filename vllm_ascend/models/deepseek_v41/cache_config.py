@@ -10,15 +10,16 @@ from vllm.config import VllmConfig
 from vllm.logger import logger
 
 # Both supported versions expose planning helpers in kv_cache_planning.
-from vllm.v1.core.kv_cache_planning import may_override_num_blocks
 from vllm.v1.kv_cache_interface import (
-    CircularBufferSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
     KVCacheTensor,
-    UniformTypeKVCacheSpecs,
 )
 
+from vllm_ascend.core.kv_cache_compat import (
+    CircularBufferSpec,
+    KVCacheGroupSpec,
+    UniformTypeKVCacheSpecs,
+)
 from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSlidingWindowMLASpec,
@@ -28,6 +29,10 @@ from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
     get_current_hardware_profile,
 )
+from vllm_ascend.utils import vllm_version_is
+
+if not vllm_version_is("0.34.0"):
+    from vllm.v1.kv_cache_interface import KVCacheGroup
 
 STATE_RING_ROWS = 32
 
@@ -153,8 +158,6 @@ def make_mla_cache_spec(*, block_size, head_size, compress_ratio):
         dtype=dtype,
         tokens_per_state=compress_ratio,
         model_version="deepseek_v41",
-        # Both supported vLLM lanes (#57169) omit MLA `storage_block_size`.
-        **{},
         scale_dtype=scale_dtype,
     )
 
@@ -178,8 +181,6 @@ def make_index_cache_spec(*, block_size, head_size, compress_ratio):
         dtype=dtype,
         tokens_per_state=compress_ratio,
         model_version="deepseek_v41",
-        # Both supported vLLM lanes (#57169) omit MLA `storage_block_size`.
-        **{},
         scale_dim=scale_dim,
         scale_dtype=scale_dtype,
     )
@@ -196,8 +197,6 @@ def make_folded_index_cache_spec(*, block_size):
         dtype=torch.uint8,
         tokens_per_state=INDEX_FOLD_ROWS,
         model_version="deepseek_v41",
-        # Both supported vLLM lanes (#57169) omit MLA `storage_block_size`.
-        **{},
     )
 
 
@@ -207,6 +206,9 @@ def is_deepseek_v41_cache(specs_or_groups):
     else:
         specs = []
         for item in specs_or_groups:
+            if not vllm_version_is("0.34.0") and isinstance(item, KVCacheGroup):
+                specs.extend(item.kv_cache_specs.values())
+                continue
             spec = getattr(item, "kv_cache_spec", item)
             if isinstance(spec, UniformTypeKVCacheSpecs):
                 specs.extend(spec.kv_cache_specs.values())
@@ -273,10 +275,10 @@ def get_layer_tuples(specs, pcp_config=None):
     return page_sizes, layer_tuples
 
 
-def group_cache_specs(specs, pcp_config=None):
+def _group_layer_specs(specs, pcp_config=None):
     """Merge full-context resources and pad layer tuples without mutating inputs."""
     if specs and all(isinstance(spec, AscendSlidingWindowMLASpec) for spec in specs.values()):
-        return [UniformTypeKVCacheSpecs.from_specs({name: spec}) for name, spec in specs.items()]
+        return [{name: spec} for name, spec in specs.items()]
     page_sizes, layer_tuples = get_layer_tuples(specs, pcp_config)
     padded = {}
     for page_size, layer_tuple in zip(page_sizes, layer_tuples):
@@ -310,11 +312,7 @@ def group_cache_specs(specs, pcp_config=None):
     mla_names = [name for name, spec in padded.items() if isinstance(spec, AscendMLAAttentionSpec)]
     state_names = [name for name, spec in padded.items() if isinstance(spec, CircularBufferSpec)]
     # A decoder-only PP stage has no compression state buffers.
-    groups = [
-        UniformTypeKVCacheSpecs.from_specs({name: padded[name] for name in names})
-        for names in (mla_names, state_names)
-        if names
-    ]
+    groups = [{name: padded[name] for name in names} for names in (mla_names, state_names) if names]
 
     # Transpose the physical tuples. Each scheduler SWA group takes one layer
     # from every tuple, so its members use distinct slots at the same block ID.
@@ -330,7 +328,7 @@ def group_cache_specs(specs, pcp_config=None):
     # zip_longest also absorbs the empty column contributed by an index-only
     # tuple (pcp_config.local_index).
     for names in zip_longest(*swa_columns):
-        groups.append(UniformTypeKVCacheSpecs.from_specs({name: padded[name] for name in names if name is not None}))
+        groups.append({name: padded[name] for name in names if name is not None})
 
     draft_names = [
         name
@@ -339,8 +337,22 @@ def group_cache_specs(specs, pcp_config=None):
         if isinstance(padded[name], AscendSlidingWindowMLASpec) and ".mtp." in f".{name}"
     ]
     if draft_names:
-        groups.append(UniformTypeKVCacheSpecs.from_specs({name: padded[name] for name in draft_names}))
+        groups.append({name: padded[name] for name in draft_names})
     return groups
+
+
+def group_cache_specs(specs, pcp_config=None):
+    return [UniformTypeKVCacheSpecs.from_specs(group) for group in _group_layer_specs(specs, pcp_config)]
+
+
+def group_layer_configs(layer_configs, pcp_config=None):
+    """Reuse the V4.1 slot topology with native block-table groups."""
+    specs = {name: config.spec for name, config in layer_configs.items()}
+    return [
+        KVCacheGroup.from_layers({name: replace(layer_configs[name], spec=spec) for name, spec in group.items()})
+        for group in _group_layer_specs(specs, pcp_config)
+        if group
+    ]
 
 
 def make_cache_groups(grouped_specs):
@@ -350,6 +362,9 @@ def make_cache_groups(grouped_specs):
 def _specs_from_groups(groups):
     specs = {}
     for group in groups:
+        if not vllm_version_is("0.34.0") and not isinstance(group, KVCacheGroupSpec):
+            specs.update(group.kv_cache_specs)
+            continue
         for name in group.layer_names:
             group_spec = group.kv_cache_spec
             specs[name] = (
@@ -406,8 +421,12 @@ def get_deepseek_v41_pool_bytes_per_block(groups, vllm_config: VllmConfig | None
 def get_deepseek_v41_kv_cache_config(
     vllm_config: VllmConfig,
     groups: list[KVCacheGroupSpec],
-    available_memory: int,
+    num_blocks: int,
 ) -> KVCacheConfig:
+    return place_deepseek_v41_cache(vllm_config, groups, num_blocks)
+
+
+def place_deepseek_v41_cache(vllm_config: VllmConfig, groups, num_blocks: int) -> KVCacheConfig:
     """Place stage-local resource pages within one shared backing pool."""
     from vllm_ascend.ascend_config import pcp_config_from_vllm_config
 
@@ -416,25 +435,14 @@ def get_deepseek_v41_kv_cache_config(
     page_sizes, layer_tuples = _get_worker_layer_tuples(groups, pcp_config)
     shard_size = owner_capacity_shard_size(vllm_config)
     physical_page_sizes = _physical_page_sizes(page_sizes, layer_tuples, shard_size)
-    capacity = max(available_memory // sum(physical_page_sizes), 0)
-    num_blocks = may_override_num_blocks(vllm_config, capacity)
     if shard_size > 1:
-        # Do not subtract the staging scratch here: vLLM re-plans the smaller
-        # ranks by passing ``min_num_blocks * pool_bytes_per_block`` and the
-        # divisor must stay linear, otherwise the re-planned ranks end up with
-        # fewer blocks and fail the scheduler's equal-size assertion. The
-        # scratch comes from the gpu-memory-utilization headroom instead.
-        from vllm_ascend.attention.context_parallel.pcp_owner_stage import owner_stage_reserve_bytes
-
         logger.info(
-            "DSV41 owner KV capacity: num_blocks=%d shard=%d nominal_bytes_per_block=%d "
-            "physical_bytes_per_block=%d staging_scratch=%.3f GiB (utilization headroom) available=%.3f GiB",
+            "DSV41 owner KV placement: num_blocks=%d shard=%d nominal_bytes_per_block=%d "
+            "physical_bytes_per_block=%d",
             num_blocks,
             shard_size,
             sum(page_sizes),
             sum(physical_page_sizes),
-            owner_stage_reserve_bytes(pcp_config) / (1024**3),
-            available_memory / (1024**3),
         )
     # pcp_config.local_index gives the indexer K plane its own tuple so it
     # can stay replicated while long KV is owner-sharded. A replicated tuple

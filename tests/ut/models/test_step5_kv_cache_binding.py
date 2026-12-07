@@ -9,15 +9,15 @@ reshape (attn_utils._reshape_kv_cache_v2) -> bind (patch_bind_kv_cache).
 from types import SimpleNamespace
 
 import torch
-from vllm.v1.kv_cache_interface import (
+
+import vllm_ascend.worker.v2.attn_utils as attn_utils_v2
+from vllm_ascend.core.kv_cache_compat import (
     CircularBufferSpec,
     FullAttentionSpec,
     KVCacheGroupSpec,
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
-
-import vllm_ascend.worker.v2.attn_utils as attn_utils_v2
 from vllm_ascend.models.step5.cache_config import (
     get_step5_kv_cache_config_from_groups,
     get_step5_kv_cache_groups,
@@ -101,7 +101,7 @@ def _plan(num_blocks: int = 3):
             )
         ),
         groups,
-        10**9,
+        num_blocks=num_blocks,
     )
     return vllm_config, groups, config
 
@@ -132,6 +132,7 @@ def _reshape(config, raw, monkeypatch):
     )
     groups = [
         SimpleNamespace(
+            kernel_block_size=None,
             kv_cache_group_id=index,
             kv_cache_spec=group.kv_cache_spec,
             layer_names=group.layer_names,

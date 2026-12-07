@@ -12,6 +12,8 @@ from vllm.exceptions import VLLMValidationError
 from vllm.sampling_params import SamplingParams
 from vllm.v1.structured_output import StructuredOutputManager
 
+from vllm_ascend.utils import vllm_version_is
+
 _BACKEND_ATTR = "_vllm_ascend_structured_output_backend"
 _ORIGINAL_GRAMMAR_INIT_ATTR = "_vllm_ascend_original_grammar_init"
 _ORIGINAL_VALIDATE_ATTR = "_vllm_ascend_original_validate_structured_outputs"
@@ -117,7 +119,7 @@ def _patch_structured_output_manager() -> None:
 
         initialized_backend = getattr(self, _BACKEND_ATTR, None)
         if initialized_backend is None:
-            initialized_backend = _backend_name_from_instance(getattr(self, "backend", None))
+            initialized_backend = _backend_name_from_instance(self.backend)
             if initialized_backend is not None:
                 setattr(self, _BACKEND_ATTR, initialized_backend)
 
@@ -125,7 +127,7 @@ def _patch_structured_output_manager() -> None:
             _raise_mixed_backend(initialized_backend, request_backend)
 
         result = original_grammar_init(self, request)
-        if getattr(self, "backend", None) is not None:
+        if self.backend is not None:
             setattr(self, _BACKEND_ATTR, request_backend)
         return result
 
@@ -135,8 +137,8 @@ def _patch_structured_output_manager() -> None:
 def _patch_xgrammar_disable_any_whitespace() -> None:
     """Ignore xgrammar's ``separators`` argument on both supported vLLM lanes.
 
-    vLLM #58067 (present in v0.33.0 and verified main) passes
-    ``separators=(",", ":")`` to ``GrammarCompiler.compile_json_schema`` when
+    vLLM #58067 passes ``separators=(",", ":")`` to
+    ``GrammarCompiler.compile_json_schema`` when
     ``disable_any_whitespace`` is set. The xgrammar releases shipped with
     Ascend (0.2.7/0.2.8) mishandle it: the resulting grammar lets small models
     loop on ``","`` until ``max_tokens`` and emit truncated, invalid JSON
@@ -167,7 +169,10 @@ def _patch_xgrammar_disable_any_whitespace() -> None:
     GrammarCompiler.compile_json_schema = compile_json_schema
 
 
-_patch_sampling_params_validation()
-_patch_structured_output_manager()
-# vLLM #58067 is present in both v0.33.0 and verified main.
+# vLLM main routes each request to its own backend after #67335.
+if vllm_version_is("0.34.0"):
+    _patch_sampling_params_validation()
+    _patch_structured_output_manager()
+
+# vLLM #58067 is present in all supported vLLM versions.
 _patch_xgrammar_disable_any_whitespace()

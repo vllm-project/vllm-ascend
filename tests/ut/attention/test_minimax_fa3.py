@@ -8,7 +8,6 @@ import ast
 import sys
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from enum import Enum
 from pathlib import Path
 from types import SimpleNamespace as NS
 from typing import Any
@@ -143,13 +142,21 @@ def selection(monkeypatch, profiles):
         "_MINIMAX_M3_ARCHITECTURES": frozenset(
             {"MiniMaxM3SparseForCausalLM", "MiniMaxM3SparseForConditionalGeneration"}
         ),
+        "_uses_qwen_fa3": lambda _: False,
         "_validate_fa3_backend": lambda *args: False,
         "_validate_flash_attn_backend": lambda *args: False,
     }
     path = ROOT / "vllm_ascend/platform.py"
     execute_nodes(
         path,
-        {"_validate_flash_attn_npu_3", "_uses_minimax_fa3", "_uses_step5_fa3", "_is_supported_flash_attn_draft"},
+        {
+            "_validate_flash_attn_npu_3",
+            "_validate_fa3_common_constraints",
+            "_validate_fa3_global_constraints",
+            "_uses_minimax_fa3",
+            "_uses_step5_fa3",
+            "_is_supported_flash_attn_draft",
+        },
         namespace,
     )
     cls = next(n for n in ast.parse(path.read_text()).body if isinstance(n, ast.ClassDef) and n.name == "NPUPlatform")
@@ -183,6 +190,19 @@ def test_hardware_and_model_routing(selection, device, installed, arch):
         assert actual == "vllm_ascend.attention.flash_attention_v3.AscendFlashAttentionBackend"
     else:
         assert "flash_attention_v3" not in actual
+
+
+@pytest.mark.parametrize("tag", [None, "backbone", "dspark_head", "other"])
+def test_minimax_routing_uses_explicit_model_config(selection, monkeypatch, tag):
+    r = selection
+    r.device = r.profiles.AscendDeviceType.A3
+    backends = NS() if tag is None else NS(model_tag=tag)
+    monkeypatch.setitem(sys.modules, "vllm.compilation", NS(backends=backends))
+    target = r.config.speculative_config.target_model_config
+    draft = NS(hf_config=NS(architectures=["DSparkMiniMaxDraftModel"]))
+    for model in (target, draft, target):
+        r.config.model_config = model
+        assert ("flash_attention_v3" in r.select()) == (model is draft)
 
 
 @pytest.mark.parametrize(
@@ -261,7 +281,6 @@ def fa3(monkeypatch):
         "torch": torch,
         "dataclass": dataclass,
         "field": field,
-        "Enum": Enum,
         "AttentionBackend": Base,
         "AttentionMetadata": Base,
         "AttentionMetadataBuilder": Base,
@@ -361,6 +380,7 @@ def test_cache_write_precedes_attention_and_transfer_completion(fa3):
         for fault in [
             "target_tag",
             "other_target",
+            "missing_text_config",
             "other_draft",
             "use_pcp",
             "use_dcp",
@@ -371,10 +391,12 @@ def test_cache_write_precedes_attention_and_transfer_completion(fa3):
         ]
     ],
 )
-def test_glm_dflash_local_draft_routing(selection, device, eager, fault):
+@pytest.mark.parametrize("model_type", ["glm_moe_dsa", "glm5_next_text"])
+def test_glm_dflash_local_draft_routing(selection, device, eager, fault, model_type):
     r = selection
     r.device = getattr(r.profiles.AscendDeviceType, device)
-    target = NS(hf_text_config=NS(model_type="glm_moe_dsa"), hf_config=NS(architectures=["GlmMoeDsaForCausalLM"]))
+    target_arch = "GlmMoeDsaForCausalLM" if model_type == "glm_moe_dsa" else "Glm5NextForCausalLM"
+    target = NS(hf_text_config=NS(model_type=model_type), hf_config=NS(architectures=[target_arch]))
     r.config.model_config = target
     r.config.speculative_config = NS(
         method="dflash",
@@ -395,6 +417,8 @@ def test_glm_dflash_local_draft_routing(selection, device, eager, fault):
         backends.model_tag = "backbone"
     elif fault == "other_target":
         target.hf_text_config.model_type = "other"
+    elif fault == "missing_text_config":
+        target.hf_text_config = None
     elif fault == "other_draft":
         r.config.speculative_config.draft_model_config.architectures = ["Other"]
     elif fault in ("use_pcp", "use_dcp"):
@@ -409,10 +433,10 @@ def test_glm_dflash_local_draft_routing(selection, device, eager, fault):
     elif fault == "no_model":
         r.config.model_config = None
     actual = r.select()
-    assert ("flash_attention_v3" in actual) == (fault is None and eager)
+    assert ("flash_attention_v3" in actual) == (fault is None)
 
 
-@pytest.mark.parametrize("layout", ["NHD", "HND"])
+@pytest.mark.parametrize("layout", ["NHD", "HND", "LBHNC", "BLHNC"])
 @pytest.mark.parametrize("heads", [1, 8])
 def test_physical_cache_layout_write_and_fa3_view(fa3, monkeypatch, layout, heads):
     _check_cache_layout(fa3, monkeypatch, layout, heads, "env", True, None)
@@ -442,6 +466,8 @@ def _check_cache_layout(fa3, monkeypatch, layout, heads, layout_source, runtime_
     # Model construction precedes the layout RPC/cache initialization.
     from vllm.config import CacheConfig, replace
 
+    if hasattr(torch, "npu"):
+        monkeypatch.setattr(torch.npu, "is_available", lambda: False)
     config = NS(cache_config=CacheConfig(), speculative_config=None)
     # Match load_dflash_model: even "auto" creates an independent cache config.
     draft_cache_config = (
@@ -474,7 +500,7 @@ def _check_cache_layout(fa3, monkeypatch, layout, heads, layout_source, runtime_
     fa3.AscendFlashAttentionMetadataBuilder(
         NS(block_size=128, dtype=torch.bfloat16), ["draft"], config, torch.device("cpu")
     )
-    hnd = layout in ("HND", "LBHNC")
+    hnd = layout in ("HND", "LBHNC", "BLHNC")
     assert impl.use_hnd_kv_cache is hnd
     shape = fa3.AscendFlashAttentionBackend.get_kv_cache_shape(2, 128, heads, 16)
     assert shape == ((2, 2, heads, 128, 16) if hnd else (2, 2, 128, heads, 16))
@@ -664,6 +690,45 @@ def test_minimax_fa3_scheduler_api(fa3, causal, padded, softcap):
     assert metadata.scheduler_metadata[spec].tolist() == [1]
     assert metadata.query_start_loc.numel() == (2 if padded else 3)
     assert metadata.block_tables.shape[0] == (1 if padded else 2)
+
+
+def test_fa3_draft_capture_registers_actual_token_bucket(fa3):
+    builder = object.__new__(fa3.AscendFlashAttentionMetadataBuilder)
+    builder.device = torch.device("cpu")
+    # DSpark uses seven query tokens; four requests capture 28 tokens even
+    # though the target's configured token buckets do not include 28.
+    builder.capture_sizes = {1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64}
+    builder.capture_query_len = 8
+    builder.max_num_reqs, builder.block_size = 4, 128
+    spec = (16, 1, 128, torch.bfloat16, 0.1, 0.0, 4096)
+    builder.scheduler_specs, builder.scheduler_buffers = {spec}, {}
+    offsets = torch.arange(5, dtype=torch.int32) * 7
+    common = NS(
+        num_reqs=4,
+        num_actual_tokens=28,
+        num_input_tokens=28,
+        max_query_len=7,
+        query_start_loc=offsets,
+        query_start_loc_cpu=offsets,
+        seq_lens=torch.full((4,), 7, dtype=torch.int32),
+        block_table_tensor=torch.zeros(4, 1026, dtype=torch.int32),
+        slot_mapping=torch.arange(28),
+        causal=False,
+    )
+
+    def scheduler(**kwargs):
+        return torch.full((64,), int(kwargs["cache_seqlens"][0]), dtype=torch.int32)
+
+    with patch.object(fa3, "get_scheduler_metadata", side_effect=scheduler):
+        captured = builder.build_for_cudagraph_capture(common)
+        captured_tiling = captured.scheduler_metadata[spec]
+        captured_address = captured_tiling.data_ptr()
+        for live_length in (131071, 131078, 4097):
+            common.seq_lens.fill_(live_length)
+            replay = builder.build(0, common)
+            assert replay.scheduler_metadata[spec].data_ptr() == captured_address
+            assert torch.all(captured_tiling == live_length)
+    assert 28 in builder.capture_sizes
 
 
 def test_minimax_fa3_graph_metadata_keeps_storage_across_batch_sizes(fa3):

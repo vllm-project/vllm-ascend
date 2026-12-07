@@ -1,5 +1,14 @@
 # KVPP (Experimental)
 
+**Image availability.** KVPP was added after vLLM Ascend `v0.23.0` and is available in the stable
+[`v0.30.0` release](https://docs.vllm.ai/projects/ascend/en/v0.30.0/user_guide/feature_guide/kvpp.html).
+For 950DT Products (A5) on Ubuntu, the `v0.30.0` image is
+`quay.io/ascend/vllm-ascend:v0.30.0-a5`.
+The [vLLM Ascend `v0.34.0rc1` release candidate](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.34.0rc1)
+pairs with upstream vLLM `v0.34.0`.
+This page follows `main`. Check the KVPP guide for your image's release to confirm which models and
+feature combinations it supports.
+
 ## Overview
 
 KVPP (KV pipeline parallelism) distributes historical KV caches that would otherwise be replicated across TP ranks by layer for non-hybrid MLA/SFA models. This reduces persistent cache storage per rank, allowing the same HBM capacity to accommodate more context tokens or concurrent requests.
@@ -130,7 +139,7 @@ The example uses `kv_producer`; you can also set `kv_role` to `kv_both`. Both ro
 
 ### Mooncake Layerwise Pooling
 
-Experimental layerwise pooling is available with KVPP for the Mooncake block-key data plane. Each TP rank owns a contiguous share of the layers, loads only those layers from the pool, and the KVPP broadcast supplies the other ranks when a layer executes. `layerwise_prefetch_layers` sets the prefetch distance: the load of layer `L` is submitted at model layer `max(0, L - layerwise_prefetch_layers)`.
+Experimental layerwise pooling is available with KVPP for the Mooncake block-key data plane. Each KVPP owner (TP x PCP rank) owns a contiguous share of the layers, loads only those layers from the pool, and the KVPP broadcast supplies the other ranks when a layer executes. Every owner persists its layer shard, including owners on PCP ranks greater than zero. `layerwise_prefetch_layers` sets the prefetch distance: the load of layer `L` is submitted at model layer `max(0, L - layerwise_prefetch_layers)`.
 
 Configure Mooncake as described in the [Mooncake layerwise guide](mooncake_layerwise_adaptation_and_optimization.md), then add:
 
@@ -138,11 +147,11 @@ Configure Mooncake as described in the [Mooncake layerwise guide](mooncake_layer
 --kv-transfer-config '{"kv_connector":"AscendStoreConnector","kv_role":"kv_both","kv_connector_extra_config":{"backend":"mooncake","use_layerwise":true,"load_async":false}}'
 ```
 
-Mooncake layerwise pooling requires `load_async=false` (loads are submitted layer by layer) and does not enable cross-layer reuse of persistent owner caches. It was validated on a single node with TP8 and eager execution; PP, PCP, and DCP were not part of that validation.
+Mooncake layerwise pooling requires `load_async=false` (loads are submitted layer by layer) and does not enable cross-layer reuse of persistent owner caches. PCP is supported. It was validated on a single node with TP8 and eager execution; PP and DCP were not part of that validation.
 
 Each owner waits for the layer's pool load to complete before starting its KVPP broadcast. Attention and the broadcast worker share the completion signal until the next step binds metadata. This ordering also applies when the store is a child of `MultiConnector`.
 
-KVPP Mooncake objects use a separate topology namespace: ordinary replicated cache objects have different layer ranges and cannot be reused by KVPP. Enabling KVPP therefore starts a separate pool cache. Existing Mooncake restrictions on PCP, DCP, and producer/consumer topology mismatch still apply.
+KVPP Mooncake objects use a separate topology namespace: ordinary replicated cache objects have different layer ranges and cannot be reused by KVPP. Enabling KVPP therefore starts a separate pool cache. Existing Mooncake restrictions on DCP and producer/consumer topology mismatch still apply.
 
 ### Combining Connectors
 
