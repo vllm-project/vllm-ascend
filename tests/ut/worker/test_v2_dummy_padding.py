@@ -301,7 +301,8 @@ def test_context_dummy_keeps_capture_and_tail_layouts(buffers, runner, num_token
             kernel_block_sizes=[16],
             blocks_per_kv_block=[1],
         )
-        set_dummy_context(batch, blocks, kwargs["context_len"], 64, 128)
+        num_kv_blocks = 64 if vllm_version_is("0.34.0") else [64]
+        set_dummy_context(batch, blocks, kwargs["context_len"], num_kv_blocks, 128)
         expected_positions = context_len + np.tile(np.arange(num_tokens // num_reqs), num_reqs)
         np.testing.assert_array_equal(batch.positions.numpy(), expected_positions)
         np.testing.assert_array_equal(batch.seq_lens.numpy(), batch.num_scheduled_tokens + context_len)
