@@ -1055,6 +1055,11 @@ class DeepseekV41DecoderLayer(nn.Module):
         self.input_layernorm = RMSNorm(config.hidden_size, eps=self.norm_eps)
         self.post_attention_layernorm = RMSNorm(config.hidden_size, eps=self.norm_eps)
         self.routed_scaling_factor = getattr(config, "routed_scaling_factor", 1.0)
+        self._hc_pre_op = (
+            torch.ops._C_ascend.npu_hc_pre_fixed_k
+            if get_ascend_config().hc_pre_reduction == "fixed_k"
+            else torch.ops._C_ascend.npu_hc_pre_v3
+        )
         self.hc_mult = hc_mult = config.hc_mult
         self.hc_sinkhorn_iters = config.hc_sinkhorn_iters
         self.hc_eps = config.hc_eps
@@ -1102,7 +1107,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         return (pre_mix.unsqueeze(-1) * x.float()).sum(-2).to(x.dtype)
 
     def hc_pre(self, x, hc_fn, hc_scale, hc_base, pre_mix=None):
-        return torch.ops._C_ascend.npu_hc_pre_v3(
+        return self._hc_pre_op(
             x,
             hc_fn,
             hc_scale,

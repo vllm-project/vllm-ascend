@@ -123,6 +123,7 @@ TILING_DATA_FIELD_DEF(int64_t, sinkhornTailRowFactorOfTailBlock);
 END_TILING_DATA_DEF;
 
 REGISTER_TILING_DATA_CLASS(HcPre, HcPreTilingData)
+REGISTER_TILING_DATA_CLASS(HcPreFixedK, HcPreTilingData)
 
 // ----------算子CompileInfo定义----------
 struct HcPreCompileInfo {
@@ -133,7 +134,8 @@ struct HcPreCompileInfo {
 // ----------算子Tiling入参信息解析及check类----------
 class HcPreTiling {
 public:
-    explicit HcPreTiling(gert::TilingContext* tilingContext) : context_(tilingContext)
+    explicit HcPreTiling(gert::TilingContext* tilingContext, bool fixedK = false)
+        : context_(tilingContext), fixedK_(fixedK)
         {
         }
     ~HcPreTiling() = default;
@@ -151,6 +153,7 @@ public:
 
 private:
     gert::TilingContext *context_ = nullptr;
+    bool fixedK_ = false;
     uint64_t tilingKey_ = 0;
     HcPreTilingData tilingData_;
     uint64_t aivCoreNum_ = 0;

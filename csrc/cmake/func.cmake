@@ -501,6 +501,10 @@ function(add_bin_compile_target)
         get_filename_component(_op_name "${_op_info}" NAME)
         set(${_op_name}_dir ${_op_info})
         set(${_op_name}_apt_dir ${_op_info})
+        # Both HC entry points share the hc_pre source directory.
+        if (_op_name STREQUAL "hc_pre")
+            set(hc_pre_fixed_k_dir ${_op_info})
+        endif()
         # The custom QLI GE type has a distinct generated file name, but its
         # kernel sources and ASCEND_OP_NAME selection retain the old directory name.
         if (_op_name STREQUAL "quant_lightning_indexer_v2")
