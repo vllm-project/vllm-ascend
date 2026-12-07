@@ -30,10 +30,12 @@ enum { ACL_SUCCESS=0, ACL_MEM_HANDLE_TYPE_NONE=0,
        ACL_MEM_LOCATION_TYPE_DEVICE=0, ACL_RT_MEM_ALLOC_GRANULARITY_MINIMUM=0,
        ACL_ERROR_RT_MEMORY_ALLOCATION=100 };
 static int fake_allocated=0, fake_mapped=0, fake_reserved=0;
-static int fake_fail_alloc=0, fake_fail_map=0;
+static int fake_fail_alloc=0, fake_fail_map=0, fake_fail_unmap=0, fake_fail_host=0;
 void fake_fail(int op) {
   if(op==1) fake_fail_alloc=1;
   if(op==2) fake_fail_map=1;
+  if(op==3) fake_fail_unmap=1;
+  if(op==4) fake_fail_host=1;
 }
 int fake_balance(int kind) {
   return kind==1 ? fake_allocated : kind==2 ? fake_mapped : fake_reserved;
@@ -59,12 +61,18 @@ aclError aclrtMapMem(void*, size_t, size_t, aclrtDrvMemHandle, int) {
   ++fake_mapped; return 0;
 }
 aclError aclrtUnmapMem(void*) {
+  if(fake_fail_unmap) { fake_fail_unmap=0; return 103; }
   if(fake_mapped<=0) return 104;
   --fake_mapped; return 0;
 }
 aclError aclrtFreePhysical(aclrtDrvMemHandle p) {
   free(p); --fake_allocated; return 0;
 }
+static void* fake_host_malloc(size_t size) {
+  if(fake_fail_host) { fake_fail_host=0; return nullptr; }
+  return malloc(size);
+}
+#define malloc fake_host_malloc
 """
 
 
@@ -133,6 +141,37 @@ if case.startswith("repeat-"):
     lib.my_free(ptr, 100, 0, None)
     assert not allocations
     assert [lib.fake_balance(i) for i in (1, 2, 3)] == [0, 0, 0]
+elif case == "host-storage":
+    lib.fake_fail(4)
+    assert lib.my_malloc(100, 0, None) is None
+    assert not allocations and [lib.fake_balance(i) for i in (1, 2, 3)] == [0, 0, 0]
+elif case == "null-handle":
+    ptr = lib.my_malloc(100, 0, None)
+    handle = allocations[ptr]
+    module.python_unmap_and_release(*handle)
+    try:
+        module.python_create_and_map(*handle[:3], 0)
+    except RuntimeError as error:
+        assert "physical handle storage is null" in str(error)
+    else:
+        raise AssertionError("null handle storage was accepted")
+    assert [lib.fake_balance(i) for i in (1, 2, 3)] == [0, 0, 1]
+    lib.my_free(ptr, 100, 0, None)
+    assert not allocations and lib.fake_balance(3) == 0
+elif case == "unmap":
+    ptr = lib.my_malloc(100, 0, None)
+    handle = allocations[ptr]
+    lib.fake_fail(3)
+    try:
+        module.python_unmap_and_release(*handle)
+    except RuntimeError as error:
+        assert "aclrtUnmapMem" in str(error)
+    else:
+        raise AssertionError("unmap error was not propagated")
+    assert [lib.fake_balance(i) for i in (1, 2, 3)] == [1, 1, 1]
+    module.python_unmap_and_release(*handle)
+    lib.my_free(ptr, 100, 0, None)
+    assert not allocations and [lib.fake_balance(i) for i in (1, 2, 3)] == [0, 0, 0]
 else:
     ptr = lib.my_malloc(100, 0, None)
     handle = allocations[ptr]
@@ -145,8 +184,10 @@ else:
     else:
         raise AssertionError("restore error was not propagated")
     assert [lib.fake_balance(i) for i in (1, 2)] == [0, 0]
+    module.python_create_and_map(*handle)
+    assert [lib.fake_balance(i) for i in (1, 2)] == [1, 1]
     lib.my_free(ptr, 100, 0, None)
-    assert not allocations and lib.fake_balance(3) == 0
+    assert not allocations and [lib.fake_balance(i) for i in (1, 2, 3)] == [0, 0, 0]
 print("native isolated case passed: " + case, flush=True)
 """
 
@@ -168,5 +209,10 @@ def test_free_after_repeated_sleep_wake(native_extension, asleep):
 
 
 @pytest.mark.parametrize("operation", [1, 2])
-def test_failed_restore_propagates_and_allows_teardown(native_extension, operation):
+def test_failed_restore_propagates_and_can_retry(native_extension, operation):
     _run_native_child(native_extension, f"restore-{operation}")
+
+
+@pytest.mark.parametrize("case", ["host-storage", "null-handle", "unmap"])
+def test_fails_safely_with_no_handle_storage_or_unmap_error(native_extension, case):
+    _run_native_child(native_extension, case)
