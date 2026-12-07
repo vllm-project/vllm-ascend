@@ -123,7 +123,7 @@ TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -q \
   tests/ut/patch/worker/test_triton_gate.py \
   tests/ut/model_executor/warmup/test_kernel_warmup_gate.py \
   tests/ut/model_executor/warmup/test_kernel_warmup.py \
-  tests/ut/model_executor/warmup/test_jit_warmup_tilelang.py
+  tests/ut/model_executor/warmup/test_ascend_tilelang_jit_warmup.py
 ```
 
 For hardware validation, record the plugin and vLLM revisions, CANN, Torch,
