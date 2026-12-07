@@ -60,6 +60,62 @@ void sgmv_shrink_meta(at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Te
 void sgmv_expand_meta(at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, int64_t,
                       int64_t) {}
 
+at::Tensor dcp_pack_output_lse_meta(
+    const at::Tensor &partial_output,
+    const at::Tensor &softmax_lse,
+    int64_t dcp_size,
+    const c10::optional<at::Tensor> &softmax_sum,
+    const c10::optional<at::Tensor> &output_mask)
+{
+    (void)softmax_lse;
+    (void)softmax_sum;
+    (void)output_mask;
+    const c10::SymInt num_tokens = partial_output.sym_size(0);
+    const c10::SymInt num_heads = partial_output.sym_size(1);
+    const c10::SymInt head_dim = partial_output.sym_size(2);
+    return at::empty_symint(
+        c10::SymDimVector{c10::SymInt(dcp_size), num_heads / dcp_size, num_tokens, head_dim + 4},
+        partial_output.options());
+}
+
+at::Tensor dcp_lse_combine_meta(
+    const at::Tensor &recv,
+    int64_t head_dim,
+    const c10::optional<at::Tensor> &local_output,
+    const c10::optional<at::Tensor> &local_lse,
+    const c10::optional<at::Tensor> &local_mask)
+{
+    (void)local_output;
+    (void)local_lse;
+    (void)local_mask;
+    return at::empty_symint(
+        c10::SymDimVector{recv.sym_size(2), recv.sym_size(1), c10::SymInt(head_dim)}, recv.options());
+}
+
+void sharded_indexer_merge_owner_meta(
+    const at::Tensor &packed,
+    at::Tensor &output,
+    int64_t rows,
+    int64_t world_size,
+    int64_t local_rank,
+    int64_t interleave,
+    int64_t topk)
+{
+    (void)packed;
+    (void)output;
+    (void)rows;
+    (void)world_size;
+    (void)local_rank;
+    (void)interleave;
+    (void)topk;
+}
+
+at::Tensor tiny_m_bf16_gemv_meta(const at::Tensor &x, const at::Tensor &w, bool out_fp32)
+{
+    auto out_opts = out_fp32 ? x.options().dtype(torch::kFloat32) : x.options();
+    return at::empty_symint(c10::SymDimVector{x.sym_size(0), w.sym_size(0)}, out_opts);
+}
+
 #endif
 
 void device_print_meta(c10::string_view msg)
@@ -1794,6 +1850,10 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("bgmv_expand", &vllm_ascend::meta::bgmv_expand_meta);
     ops.impl("sgmv_shrink", &vllm_ascend::meta::sgmv_shrink_meta);
     ops.impl("sgmv_expand", &vllm_ascend::meta::sgmv_expand_meta);
+    ops.impl("dcp_pack_output_lse", &vllm_ascend::meta::dcp_pack_output_lse_meta);
+    ops.impl("dcp_lse_combine", &vllm_ascend::meta::dcp_lse_combine_meta);
+    ops.impl("sharded_indexer_merge_owner", &vllm_ascend::meta::sharded_indexer_merge_owner_meta);
+    ops.impl("tiny_m_bf16_gemv", &vllm_ascend::meta::tiny_m_bf16_gemv_meta);
 #endif
     // grouped_matmul_swiglu_quant_weight_nz meta implementation
     ops.impl("grouped_matmul_swiglu_quant_weight_nz", &vllm_ascend::meta::grouped_matmul_swiglu_quant);

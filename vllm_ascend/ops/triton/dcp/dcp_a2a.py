@@ -65,6 +65,14 @@ def end_a3_static_warmup() -> None:
     _A3_WARMING_SHAPES = frozenset()
 
 
+def _use_ascendc_dcp_kernels() -> bool:
+    """Use direct AscendC DCP pack/combine kernels on A2/A3 when compiled in."""
+    if is_950():
+        return False
+    ops_ns = getattr(torch.ops, "_C_ascend", None)
+    return ops_ns is not None and hasattr(ops_ns, "dcp_pack_output_lse") and hasattr(ops_ns, "dcp_lse_combine")
+
+
 def _rank_tiled_mode() -> str:
     """How this backend lowers the [rank, feature] tile.
 
@@ -387,6 +395,15 @@ def pack_dcp_output_lse(
         ):
             raise ValueError("softmax_sum must match the FP32 softmax_max shape and device")
     _validate_output_mask(output_mask, partial_output)
+    if (
+        _use_ascendc_dcp_kernels()
+        and scatter_dim == 1
+        and partial_output.dtype == torch.bfloat16
+        and partial_output.stride(-1) == 1
+        and 0 < head_dim <= 1024
+        and head_dim % 16 == 0
+    ):
+        return torch.ops._C_ascend.dcp_pack_output_lse(partial_output, softmax_lse, dcp_size, softmax_sum, output_mask)
     lse_pack_dim = _lse_pack_dim(partial_output.dtype)
     send = torch.empty(
         (dcp_size, local_scatter_size, replicated_size, head_dim + lse_pack_dim),
@@ -524,6 +541,17 @@ def fused_dcp_lse_combine(
         if local_output.device != recv.device:
             raise RuntimeError("Local contribution and receive buffer must be on the same device.")
         _lse_pack_dim(local_output.dtype)
+    if (
+        _use_ascendc_dcp_kernels()
+        and scatter_dim == 1
+        and not return_lse
+        and recv.dtype == torch.bfloat16
+        and 1 <= recv.shape[0] <= 16
+        and 0 < head_dim <= 1024
+        and head_dim % 16 == 0
+        and (local_output is None or (local_output.dtype == torch.bfloat16 and local_output.stride(-1) == 1))
+    ):
+        return torch.ops._C_ascend.dcp_lse_combine(recv, head_dim, local_output, local_lse, local_output_mask)
     output = torch.empty(
         (num_tokens, num_heads, head_dim + int(return_lse)),
         dtype=recv.dtype,

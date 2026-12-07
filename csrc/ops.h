@@ -88,4 +88,68 @@ namespace vllm_ascend {
         uint32_t slice_offset,
         uint32_t output_full_dim);
 
+    extern void dcp_pack_output_lse_bf16_impl(
+        void *stream,
+        void *partial_output,
+        void *lse,
+        void *sum,
+        void *mask,
+        void *send,
+        uint32_t num_tokens,
+        uint32_t num_heads,
+        uint32_t head_dim,
+        uint64_t out_st,
+        uint64_t out_sh,
+        uint64_t lse_st,
+        uint64_t lse_sh,
+        uint64_t sum_st,
+        uint64_t sum_sh,
+        uint32_t from_stats,
+        uint32_t has_mask,
+        uint32_t aiv_num);
+
+    extern void dcp_lse_combine_bf16_impl(
+        void *stream,
+        void *recv,
+        void *local_out,
+        void *local_lse,
+        void *local_mask,
+        void *out,
+        uint32_t dcp_size,
+        uint32_t num_tokens,
+        uint32_t num_heads,
+        uint32_t head_dim,
+        uint64_t recv_sr,
+        uint64_t recv_sh,
+        uint64_t recv_st,
+        uint64_t loc_st,
+        uint64_t loc_sh,
+        uint64_t loc_lse_st,
+        uint64_t loc_lse_sh,
+        uint32_t has_local,
+        uint32_t has_local_mask,
+        uint32_t aiv_num);
+
+    extern void sharded_indexer_merge_owner_impl(
+        void *stream,
+        void *packed,
+        void *output,
+        uint32_t rows,
+        uint32_t world,
+        uint32_t owner,
+        uint32_t interleave,
+        uint32_t k,
+        uint32_t aiv_num);
+
+    extern void tiny_m_bf16_gemv_impl(
+        void *stream,
+        void *x,
+        void *w,
+        void *y,
+        uint32_t M,
+        uint32_t K,
+        uint32_t N,
+        uint32_t aic_num,
+        bool out_fp32);
+
 }
