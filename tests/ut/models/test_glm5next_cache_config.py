@@ -136,7 +136,8 @@ def test_flash_hisparse_budgets_dspark_bf16_sliding_window(monkeypatch):
     }
     draft = SlidingWindowSpec(block_size=128, num_kv_heads=8, head_size=64, dtype=torch.bfloat16, sliding_window=2048)
     draft_layer = replace(SlidingWindowManager.layer_config(draft, sliding_window=draft.sliding_window), is_draft=True)
-    draft_layers = {f"draft.layers.{index}.self_attn.attn": draft_layer for index in range(5)}
+    # The DSpark model numbers its layers after the target model's 45 layers.
+    draft_layers = {f"model.layers.{index}.self_attn.attn": draft_layer for index in range(45, 50)}
     kda = MambaSpec(block_size=128, shapes=((8, 3072), (8, 128, 128)), dtypes=(torch.bfloat16, torch.float32))
     layers = {
         **source,
@@ -150,6 +151,7 @@ def test_flash_hisparse_budgets_dspark_bf16_sliding_window(monkeypatch):
     plan = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=17)
     draft_groups = [group for group in plan.kv_cache_groups if set(draft_layers) & set(group.layer_names)]
     assert {name for group in draft_groups for name in group.layer_names} == set(draft_layers)
+    assert tuple(plan.kv_cache_groups[index] for index in plan.dspark_draft_only_group_ids) == tuple(draft_groups)
     for group in draft_groups:
         assert group.role is KVCacheGroupRole.DEFAULT
         assert not group.host_resident

@@ -348,8 +348,8 @@ def test_cann_tail_views_keep_interleaved_rows_and_shared_page_stride(monkeypatc
 def test_hisparse_compact_kpool_views_keep_manager_pages_and_neighbor_layers_separate():
     from vllm.v1.kv_cache_interface import KVCacheTensor, SparseCacheRole
 
+    from vllm_ascend.core.kv_cache_config_builder import _place_compact_hisparse_kpool
     from vllm_ascend.hisparse.binding import view_hisparse_kpool_cache
-    from vllm_ascend.hisparse.layout import place_compact_kpool
 
     spec = AscendMLAAttentionSpec(
         block_size=1152,
@@ -374,7 +374,7 @@ def test_hisparse_compact_kpool_views_keep_manager_pages_and_neighbor_layers_sep
             KVCacheTensor(shared_bytes, list(layer_names), page_bytes, 2 * page_bytes),
         ],
     )
-    place_compact_kpool(plan, dict.fromkeys(layer_names, page_bytes))
+    _place_compact_hisparse_kpool(plan, dict.fromkeys(layer_names, page_bytes))
     draft, bundle = plan.kv_cache_tensors
     storage = torch.zeros(bundle.size, dtype=torch.uint8)
     backing = storage.view(spec.dtype)

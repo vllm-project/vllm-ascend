@@ -212,9 +212,10 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                 groups = self._get_release_groups(vllm_config, kv_cache_spec)
             else:
                 groups = self._get_native_groups(vllm_config, kv_cache_spec)
-                speculative = getattr(vllm_config, "speculative_config", None)
-                if speculative is not None and speculative.method == "dspark":
-                    groups = _annotate_dspark_groups(groups, kv_cache_spec)
+
+        speculative = getattr(vllm_config, "speculative_config", None)
+        if not vllm_version_is("0.34.0") and speculative is not None and speculative.method == "dspark":
+            groups = _annotate_dspark_groups(groups, kv_cache_spec)
 
         if resolve_dcp_interleave:
             adjust_dcp_kv_cache_interleave_size(vllm_config, groups)
