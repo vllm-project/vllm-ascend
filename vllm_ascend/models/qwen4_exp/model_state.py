@@ -27,6 +27,7 @@ from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 
 from vllm_ascend.models.qwen4_exp.input_adapter import (
     Qwen4ExpPreparedInputAdapter,
+    qsa_full_visible_prefill_eligible,
 )
 from vllm_ascend.worker.v2.model_states.mamba_hybrid import (
     AscendMambaHybridModelState,
@@ -123,7 +124,18 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
         full_graph = cudagraph_mode == CUDAGraphMode.FULL
         with qsa_metadata_build_scope(full_graph=full_graph):
             metadata = super().prepare_attn(*args, **kwargs)
-        self.qsa_prepared_input_adapter.prepare_attention_metadata(metadata, full_graph=full_graph)
+        input_batch = kwargs.get("input_batch", args[0] if args else None)
+        for_capture = kwargs.get("for_capture", args[6] if len(args) > 6 else False)
+        full_visible_prefill = qsa_full_visible_prefill_eligible(
+            input_batch,
+            getattr(self, "vllm_config", None),
+            eager=cudagraph_mode == CUDAGraphMode.NONE,
+            for_capture=for_capture,
+            max_visible_length=self.qsa_prepared_input_adapter.full_visible_limit,
+        )
+        self.qsa_prepared_input_adapter.prepare_attention_metadata(
+            metadata, full_graph=full_graph, full_visible_prefill=full_visible_prefill
+        )
         return metadata
 
     def _uses_global_mamba_pcp(self) -> bool:

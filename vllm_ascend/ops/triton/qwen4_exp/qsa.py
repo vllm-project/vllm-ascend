@@ -29,9 +29,10 @@ def _pack_qsa_group_indices_kernel(
     BLOCK_TOPK: tl.constexpr,
     COMPRESS_RATIO: tl.constexpr,
     OUTPUT_WIDTH: tl.constexpr,
+    FULL_VISIBLE: tl.constexpr = False,
 ) -> None:
     row = tl.program_id(0)
-    columns = tl.arange(0, OUTPUT_WIDTH)
+    columns = tl.arange(0, triton.next_power_of_2(OUTPUT_WIDTH) if FULL_VISIBLE else OUTPUT_WIDTH)
     query_position = tl.load(query_positions_ptr + row)
     request = tl.load(token_to_req_ptr + row)
     safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
@@ -49,12 +50,15 @@ def _pack_qsa_group_indices_kernel(
     )
     complete_groups = tl.maximum(complete_groups, 0).to(tl.int32)
     is_group = columns < BLOCK_TOPK
-    safe_group_column = tl.minimum(columns, BLOCK_TOPK - 1)
-    group = tl.load(
-        block_indices_ptr + row * stride_blocks_row + safe_group_column * stride_blocks_column,
-        mask=is_group & (columns < complete_groups),
-        other=-1,
-    )
+    if FULL_VISIBLE:
+        group = tl.where(columns < complete_groups, columns, -1)
+    else:
+        safe_group_column = tl.minimum(columns, BLOCK_TOPK - 1)
+        group = tl.load(
+            block_indices_ptr + row * stride_blocks_row + safe_group_column * stride_blocks_column,
+            mask=is_group & (columns < complete_groups),
+            other=-1,
+        )
     tail_offset = columns - BLOCK_TOPK
     tail_start = ((query_position + 1) // COMPRESS_RATIO) * COMPRESS_RATIO
     tail_count = tl.minimum((query_position + 1) - tail_start, COMPRESS_RATIO - 1)
@@ -304,7 +308,7 @@ def _compress_qsa_groups_kernel(
 
 
 def pack_qsa_group_indices_npu(
-    block_indices: torch.Tensor,
+    block_indices: torch.Tensor | None,
     query_positions: torch.Tensor,
     sequence_lengths: torch.Tensor,
     token_to_req: torch.Tensor,
@@ -318,45 +322,51 @@ def pack_qsa_group_indices_npu(
     Sequence lengths may be a strided one-dimensional view.
     The compact output width is token_topk // compress_ratio + compress_ratio - 1;
     the caller supplies group IDs selected by the indexer, not Q/K vectors.
+    With block_indices=None, generate all groups directly and overwrite the full
+    token_topk + compress_ratio - 1 output. The caller must prove every request
+    fits this full-visible bound. Cache updates and output ownership are unchanged.
     """
-    if block_indices.device.type != "npu" or not HAS_TRITON:
+    if query_positions.device.type != "npu" or not HAS_TRITON:
         raise RuntimeError("QSA NPU compact packing requires Triton")
     if sequence_lengths.ndim != 1:
         raise ValueError("QSA group packing requires one-dimensional sequence lengths")
-    if token_topk % compress_ratio:
+    if compress_ratio <= 0 or token_topk <= 0 or token_topk % compress_ratio:
         raise ValueError("QSA token top-k must be divisible by compression ratio")
     block_topk = token_topk // compress_ratio
-    output_width = block_topk + compress_ratio - 1
-    if block_indices.shape != (query_positions.numel(), block_topk):
+    full_visible = block_indices is None
+    rows = query_positions.numel()
+    output_width = (token_topk if full_visible else block_topk) + compress_ratio - 1
+    if block_indices is not None and block_indices.shape != (rows, block_topk):
         raise ValueError("QSA compressed top-k has an invalid shape")
     if token_to_req.shape != query_positions.shape:
         raise ValueError("QSA request mapping must match query positions")
     if out is None:
         out = torch.empty(
-            (block_indices.shape[0], output_width),
+            (rows, output_width),
             dtype=torch.int32,
-            device=block_indices.device,
+            device=query_positions.device,
         )
-    elif out.shape != (block_indices.shape[0], output_width):
+    elif out.shape != (rows, output_width):
         raise ValueError("QSA compact selection output has an invalid shape")
-    if not block_indices.shape[0]:
+    if not rows:
         return out
-    _pack_qsa_group_indices_kernel[(block_indices.shape[0],)](
-        block_indices,
+    _pack_qsa_group_indices_kernel[(rows,)](
+        out if full_visible else block_indices,
         query_positions,
         sequence_lengths,
         token_to_req,
         out,
-        block_indices.stride(0),
-        block_indices.stride(1),
+        0 if full_visible else block_indices.stride(0),
+        0 if full_visible else block_indices.stride(1),
         sequence_lengths.stride(0),
         out.stride(0),
         out.stride(1),
-        block_indices.shape[0],
+        rows,
         sequence_lengths.shape[0],
         BLOCK_TOPK=block_topk,
         COMPRESS_RATIO=compress_ratio,
         OUTPUT_WIDTH=output_width,
+        FULL_VISIBLE=full_visible,
         num_warps=1,
     )
     return out

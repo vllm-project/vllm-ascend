@@ -21,6 +21,44 @@ from vllm_ascend.ops.gbsa import generic_block_sparse_attention_metadata
 from .gbsa import GBSA_COMPRESS_RATIO, GBSA_PAGE_SIZE
 
 
+def qsa_full_visible_prefill_eligible(
+    batch: Any, config: Any, *, eager: bool, for_capture: bool, max_visible_length: int
+) -> bool:
+    """Use current CPU length upper bounds, including prefix and chunk history.
+
+    Request packing and side-tensor layouts are validated by the existing QSA
+    builders. Only eager, non-dummy, non-speculative pure prefill is eligible.
+    """
+    if batch is None or config is None or not eager or for_capture or max_visible_length <= 0:
+        return False
+    parallel = config.parallel_config
+    if (
+        getattr(batch, "is_dummy", True)
+        or getattr(batch, "is_cpp_profile", False)
+        or config.speculative_config is not None
+        or batch.num_reqs <= 0
+        or batch.num_tokens <= 0
+        or parallel.prefill_context_parallel_size != 1
+        or parallel.decode_context_parallel_size != 1
+    ):
+        return False
+    n = batch.num_reqs
+    phases = getattr(batch, "is_prefilling_np", None)
+    lengths = getattr(batch, "seq_lens_cpu_upper_bound", None)
+    as_decode = getattr(batch, "prefill_runs_as_decode_np", None)
+    return bool(
+        phases is not None
+        and len(phases) >= n
+        and all(phases[:n])
+        and (as_decode is None or not any(as_decode[:n]))
+        and isinstance(lengths, torch.Tensor)
+        and lengths.device.type == "cpu"
+        and lengths.ndim == 1
+        and lengths.numel() >= n
+        and all(0 < length <= max_visible_length for length in lengths[:n].tolist())
+    )
+
+
 def _tensor_storage_signature(tensor: torch.Tensor) -> tuple[object, ...]:
     """Identify the exact tensor view that supplies dynamic metadata values."""
     return (
@@ -143,6 +181,9 @@ class Qwen4ExpPreparedInputAdapter:
 
     def __init__(self, layers: Iterable[torch.nn.Module]) -> None:
         self._layers = tuple(layers)
+        self.full_visible_limit = min(
+            (layer.indexer.token_topk + layer.indexer.compress_ratio - 1 for layer in self._layers), default=0
+        )
         self._rope_buffers: dict[tuple[int, tuple[int, ...], torch.dtype, torch.device], torch.Tensor] = {}
         self._graph_query_offsets: dict[tuple[torch.device, int, int], torch.Tensor] = {}
         self._metadata_buffers: dict[tuple[object, ...], torch.Tensor] = {}
@@ -213,6 +254,7 @@ class Qwen4ExpPreparedInputAdapter:
         metadata: dict[str, Any],
         *,
         full_graph: bool,
+        full_visible_prefill: bool = False,
     ) -> None:
         """Attach QSA schedules to model metadata before graph replay."""
         prepared_this_step: dict[tuple[object, ...], torch.Tensor] = {}
@@ -220,13 +262,31 @@ class Qwen4ExpPreparedInputAdapter:
             main = metadata.get(layer.layer_name)
             raw = metadata.get(layer.indexer.raw_key_cache.prefix)
             compressed = metadata.get(layer.indexer.compressed_key_cache.prefix)
+            # Reset on every step, including missing metadata and graph capture.
+            # The flag belongs to this layer; metadata can alias across layers.
+            layer.indexer.qsa_full_visible_prefill = False
             if main is None or raw is None or compressed is None:
                 continue
-            self._prepare_lightning(
-                layer,
-                compressed,
-                prepared_this_step=prepared_this_step,
+            caches = getattr(layer, "kv_cache", None)
+            eligible = (
+                full_visible_prefill
+                and not full_graph
+                and layer.indexer.compress_ratio == GBSA_COMPRESS_RATIO
+                and isinstance(caches, tuple)
+                and len(caches) == 2
+                and all(
+                    isinstance(cache, torch.Tensor) and cache.dtype == torch.bfloat16 and cache.numel()
+                    for cache in caches
+                )
+                and getattr(main, "qsa_request_plan", None) is not None
             )
+            layer.indexer.qsa_full_visible_prefill = eligible
+            if not eligible:
+                self._prepare_lightning(
+                    layer,
+                    compressed,
+                    prepared_this_step=prepared_this_step,
+                )
             # Mixed Prefill/Decode dispatch slices GBSA rows dynamically.  Keep
             # its existing per-span fallback; the hot decode-only path has no
             # host request plan and can safely reuse one prepared schedule.

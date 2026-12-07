@@ -49,6 +49,7 @@ from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.ops.triton.linearnorm import qsa_rmsnorm_mrope as _qsa_rmsnorm_mrope  # noqa: F401
 from vllm_ascend.ops.triton.qwen4_exp.qsa import (
     can_fuse_qsa_compress_norm_store,
+    pack_qsa_group_indices_npu,
     qsa_compress_groups_with_ratio,
     qsa_store_cache_rows,
 )
@@ -352,6 +353,16 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
             if out is None:
                 raise RuntimeError("QSA top-k reuse requires an output buffer")
             return out, None
+        if getattr(self, "qsa_full_visible_prefill", False) and not pcp_active and query.shape[0] == num_tokens:
+            return pack_qsa_group_indices_npu(
+                None,
+                compressed_metadata.logical_positions[:num_tokens],
+                compressed_metadata.seq_lens,
+                compressed_metadata.token_to_req[:num_tokens],
+                self.compress_ratio,
+                self.token_topk,
+                out,
+            ), None
         return self._select(query[:num_tokens] if pcp_active else query, compressed_metadata, out), None
 
     def project_qk(

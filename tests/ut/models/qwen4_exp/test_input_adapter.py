@@ -70,6 +70,39 @@ class AscendQwen4ExpQSAAttention:
         )
 
 
+@pytest.mark.parametrize("budget", [512, 1024, 2048, 4096])
+@pytest.mark.parametrize("full_graph", [False, True])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.int8])
+def test_full_visible_skips_only_lightning_and_resets_each_step(monkeypatch, full_graph, dtype, budget):
+    adapter_cls, calls = _load_adapter(monkeypatch)
+    layer = AscendQwen4ExpQSAAttention()
+    layer.kv_cache = (torch.zeros(1, dtype=dtype), torch.zeros(1, dtype=dtype))
+    layer.indexer.token_topk = budget
+    adapter = adapter_cls([layer])
+    assert adapter.full_visible_limit == budget + layer.indexer.compress_ratio - 1
+    raw = SimpleNamespace(
+        num_actual_tokens=3,
+        token_to_req=torch.zeros(3, dtype=torch.int32),
+        logical_positions=torch.arange(budget, budget + 3),
+        seq_lens=torch.tensor([budget + 3], dtype=torch.int32),
+    )
+    compressed = SimpleNamespace(**vars(raw), query_start_loc=torch.tensor([0, 3], dtype=torch.int32))
+    main = SimpleNamespace(num_actual_tokens=3, qsa_request_plan=object())
+    metadata = {layer.layer_name: main, "raw": raw, "compressed": compressed}
+    adapter.prepare_attention_metadata(metadata, full_graph=full_graph, full_visible_prefill=True)
+    eligible = not full_graph and dtype == torch.bfloat16
+    assert layer.indexer.qsa_full_visible_prefill == eligible
+    assert calls["li"] == (0 if eligible else 1)
+    assert calls["gbsa"] == 0  # Existing prefill plan/Union path remains in charge.
+    adapter.prepare_attention_metadata(metadata, full_graph=False, full_visible_prefill=False)
+    assert not layer.indexer.qsa_full_visible_prefill
+    assert calls["li"] == (1 if eligible else 2)
+    # Missing metadata cannot retain a previous eligible flag.
+    layer.indexer.qsa_full_visible_prefill = True
+    adapter.prepare_attention_metadata({}, full_graph=False, full_visible_prefill=True)
+    assert not layer.indexer.qsa_full_visible_prefill
+
+
 class _RotaryDelegate(torch.nn.Module):
     def __init__(self) -> None:
         super().__init__()
@@ -542,3 +575,43 @@ def test_prepare_gbsa_skips_empty_local_rank(monkeypatch):
 
     assert calls["gbsa"] == 0
     assert main.qsa_gbsa_metadata is None
+
+
+def test_full_visible_limit_uses_actual_layer_configuration(monkeypatch):
+    adapter_cls, _ = _load_adapter(monkeypatch)
+    layers = [AscendQwen4ExpQSAAttention(), AscendQwen4ExpQSAAttention()]
+    layers[0].indexer.token_topk = 4096
+    layers[1].indexer.token_topk = 1024
+    assert adapter_cls(layers).full_visible_limit == 1027
+    layers[1].indexer.token_topk = 2048
+    layers[1].indexer.compress_ratio = 8
+    assert adapter_cls(layers).full_visible_limit == 2055
+    assert adapter_cls([]).full_visible_limit == 0
+
+
+def test_full_visible_keeps_existing_consumer_ratio_rejection(monkeypatch):
+    adapter_cls, calls = _load_adapter(monkeypatch)
+    layer = AscendQwen4ExpQSAAttention()
+    layer.indexer.compress_ratio = 8
+    layer.kv_cache = (torch.zeros(1, dtype=torch.bfloat16), torch.zeros(1, dtype=torch.bfloat16))
+    adapter = adapter_cls([layer])
+    assert adapter.full_visible_limit == 2055  # The model-derived arithmetic is not fixed to 4.
+    raw = SimpleNamespace(num_actual_tokens=3)
+    compressed = SimpleNamespace(
+        num_actual_tokens=3,
+        logical_positions=torch.arange(3),
+        token_to_req=torch.zeros(3, dtype=torch.int32),
+        seq_lens=torch.tensor([3]),
+        query_start_loc=torch.tensor([0, 3]),
+    )
+    main = SimpleNamespace(num_actual_tokens=3, qsa_request_plan=object())
+    # Reading the configured ratio must not suppress the existing backend's
+    # validation error and silently produce indices its consumer cannot decode.
+    with pytest.raises(ValueError, match="requires compression ratio 4"):
+        adapter.prepare_attention_metadata(
+            {layer.layer_name: main, "raw": raw, "compressed": compressed},
+            full_graph=False,
+            full_visible_prefill=True,
+        )
+    assert not layer.indexer.qsa_full_visible_prefill
+    assert calls["li"] == 0
