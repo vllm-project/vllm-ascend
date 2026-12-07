@@ -1609,8 +1609,8 @@ class TestMooncakeLayerwiseConnectorWorker(unittest.TestCase):
                 "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_layerwise_connector.get_pcp_group",
             ),
             patch(
-                "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_layerwise_connector.get_decode_context_model_parallel_rank",
-                return_value=0,
+                "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_layerwise_connector.get_dcp_group",
+                return_value=SimpleNamespace(world_size=1, rank_in_group=0),
             ),
         ]
 

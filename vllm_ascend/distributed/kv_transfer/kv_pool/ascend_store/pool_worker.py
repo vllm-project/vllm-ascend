@@ -11,6 +11,7 @@ import torch
 import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.distributed import (
+    get_dcp_group,
     get_pcp_group,
     get_pp_group,
     get_tensor_model_parallel_rank,
@@ -89,10 +90,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.token_database import (
     ChunkedTokenDatabase,
-)
-from vllm_ascend.distributed.utils import (
-    get_decode_context_model_parallel_rank,
-    get_decode_context_model_parallel_world_size,
 )
 from vllm_ascend.utils import vllm_version_is
 
@@ -191,8 +188,9 @@ class BaseKVPoolWorker(ABC):
         self.pcp_size = get_pcp_group().world_size
         self.pcp_rank = get_pcp_group().rank_in_group if self.pcp_size > 1 else 0
         self.kvpp_rank = self.pcp_rank * self.tp_size + self.tp_rank
-        self.dcp_size = get_decode_context_model_parallel_world_size()
-        self.dcp_rank = get_decode_context_model_parallel_rank() if self.dcp_size > 1 else 0
+        dcp_group = get_dcp_group()
+        self.dcp_size = dcp_group.world_size
+        self.dcp_rank = dcp_group.rank_in_group if self.dcp_size > 1 else 0
         self.model_name = model_config.model.split("/")[-1]
 
         self.pp_layer_offset = 0

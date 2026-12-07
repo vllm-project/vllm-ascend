@@ -1,17 +1,6 @@
 import torch
 import torch.distributed as dist
-from vllm.distributed import get_dcp_group
 from vllm.distributed.parallel_state import GroupCoordinator
-
-
-def get_decode_context_model_parallel_world_size() -> int:
-    """Return DCP world size (v0.21.0 helper removed on vLLM main)."""
-    return get_dcp_group().world_size
-
-
-def get_decode_context_model_parallel_rank() -> int:
-    """Return DCP rank within group (v0.21.0 helper removed on vLLM main)."""
-    return get_dcp_group().rank_in_group
 
 
 def all_gather_async(

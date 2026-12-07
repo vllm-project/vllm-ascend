@@ -166,8 +166,7 @@ def memory_store(monkeypatch, tmp_path):
     monkeypatch.setattr(pool_worker, "get_tensor_model_parallel_rank", lambda: 0)
     monkeypatch.setattr(pool_worker, "get_tensor_model_parallel_world_size", lambda: 1)
     monkeypatch.setattr(pool_worker, "get_pcp_group", lambda: SimpleNamespace(world_size=1))
-    monkeypatch.setattr(pool_worker, "get_decode_context_model_parallel_world_size", lambda: 1)
-    monkeypatch.setattr(pool_worker, "get_decode_context_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(pool_worker, "get_dcp_group", lambda: SimpleNamespace(world_size=1, rank_in_group=0))
     register_all_kvcache_specs(None)
     init_none_hash(sha256)
     return store

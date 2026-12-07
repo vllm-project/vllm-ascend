@@ -25,7 +25,7 @@ import torch_npu
 import zmq
 from mooncake.engine import TransferEngine  # type: ignore
 from vllm.config import VllmConfig
-from vllm.distributed import get_pcp_group
+from vllm.distributed import get_dcp_group, get_pcp_group
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
     KVConnectorMetadata,
@@ -74,7 +74,6 @@ from vllm_ascend.distributed.kv_transfer.utils.utils import (
     parallel_info,
     validate_register_region_count,
 )
-from vllm_ascend.distributed.utils import get_decode_context_model_parallel_rank
 from vllm_ascend.utils import (
     get_kv_cache_tensor_layers,
     get_mamba_cache_mode,
@@ -1229,7 +1228,7 @@ class MooncakeLayerwiseConnectorWorker:
         self.pcp_size: int = vllm_config.parallel_config.prefill_context_parallel_size
         self.pcp_rank: int = get_pcp_group().rank_in_group if self.pcp_size > 1 else 0
         self.dcp_size: int = vllm_config.parallel_config.decode_context_parallel_size
-        self.dcp_rank: int = get_decode_context_model_parallel_rank() if self.dcp_size > 1 else 0
+        self.dcp_rank: int = get_dcp_group().rank_in_group if self.dcp_size > 1 else 0
         self.tp_group = get_tp_group()
         self.kv_caches: dict[str, torch.Tensor] = {}
         self.side_channel_host = get_ip()
