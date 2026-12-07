@@ -94,6 +94,7 @@ def test_external_forward_reuses_upstream_dcp_prolog(dcp, causal, speculative, h
     scope = {
         "torch": torch,
         "torch_npu": SimpleNamespace(npu_mla_prolog_v3=Mock()),
+        "split_flashmla_cache": load("vllm_ascend/attention/flashmla.py", "split_flashmla_cache", {"torch": torch}),
         "_EXTRA_CTX": SimpleNamespace(num_tokens=tokens),
         "notify_kv_cache_written": notify,
         "cdiv": lambda x, y: (x + y - 1) // y,
@@ -440,6 +441,7 @@ def test_quant_flashmla_decode_prolog_writes_c8_cache_and_passes_packed_q(fallba
     scope = {
         "torch": torch,
         "torch_npu": npu,
+        "split_flashmla_cache": load("vllm_ascend/attention/flashmla.py", "split_flashmla_cache", {"torch": torch}),
         "_EXTRA_CTX": SimpleNamespace(num_tokens=tokens),
         "notify_kv_cache_written": Mock(),
         "cdiv": lambda x, y: (x + y - 1) // y,
@@ -539,3 +541,14 @@ def test_quant_flashmla_decode_prolog_writes_c8_cache_and_passes_packed_q(fallba
     torch.testing.assert_close(history[0, 1, 0].float(), torch.cat((torch.full((512,), 2.0), torch.full((64,), 4.0))))
     torch.testing.assert_close(history[1, 0, 0].float(), torch.cat((torch.full((512,), 4.0), torch.full((64,), 5.0))))
     torch.testing.assert_close(history[0, 0, 0].float(), torch.full((576,), -8.0))
+
+
+def test_split_nz_cache_preserves_page_stride_and_channel_fragments():
+    split = load("vllm_ascend/attention/flashmla.py", "split_flashmla_cache", {"torch": torch})
+    backing = torch.zeros(2, 1, 20, 128, 32, dtype=torch.uint8)
+    cache = backing[:, :, :18].view(torch.float8_e4m3fn)
+    latent, rope = split(cache, 512)
+    assert latent.shape == (2, 1, 16, 128, 32)
+    assert rope.shape == (2, 1, 2, 128, 32)
+    rope.view(torch.uint8)[1, 0, 0, 127, 0] = 7
+    assert backing[1, 0, 16, 127, 0] == 7
