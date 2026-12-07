@@ -21,7 +21,10 @@ from vllm.model_executor.models.qwen3_dflash import (
     DFlashQwen3Model,
     _resolve_layer_attention,
 )
-from vllm.model_executor.models.qwen3_dflash2 import DFlashGroupedConv as UpstreamDFlashGroupedConv
+from vllm.model_executor.models.qwen3_dflash2 import (
+    DFlashGroupedConv as UpstreamDFlashGroupedConv,
+    dflash2_grouped_conv,
+)
 from vllm.model_executor.models.utils import maybe_prefix
 from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
@@ -50,6 +53,10 @@ def _grouped_conv(
     group_size: int,
     taps: int,
 ) -> torch.Tensor:
+    if hidden_states.device.type == "npu":
+        return dflash2_grouped_conv(
+            hidden_states, delta, base, block_size, group_size
+        )
     blocks = hidden_states.unflatten(-1, (num_groups, group_size))
     coefficients = base.view(1, taps, num_groups, group_size) + delta.unsqueeze(-1)
     output = coefficients[:, 0] * blocks
