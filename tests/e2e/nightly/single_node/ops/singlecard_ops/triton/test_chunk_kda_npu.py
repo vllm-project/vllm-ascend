@@ -88,10 +88,11 @@ def assert_close(
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
 )
 @pytest.mark.parametrize(
-    ("H", "D", "cu_seqlens", "dtype"),
+    ("H", "D", "cu_seqlens", "dtype", "chunk_size"),
     [
         pytest.param(
             *test,
+            64,
             id="H{}-D{}-cu{}-{}".format(*test),
         )
         for test in [
@@ -105,6 +106,13 @@ def assert_close(
             (32, 128, [0, 256, 500, 1000], torch.bfloat16),
             (32, 128, [0, 4096], torch.float16),
         ]
+    ]
+    + [
+        pytest.param(
+            32, 128, [0, 31, 63, 96, 159, 223, 288], dtype, chunk_size, id=f"boundaries-bt{chunk_size}-{dtype}"
+        )
+        for dtype in (torch.float16, torch.bfloat16)
+        for chunk_size in (32, 64)
     ],
 )
 @pytest.mark.skip_global_cleanup
@@ -114,6 +122,7 @@ def test_chunk_kda(
     D: int,
     cu_seqlens: list[int],
     dtype: torch.dtype,
+    chunk_size: int,
 ):
     T = cu_seqlens[-1]
     torch.manual_seed(42)
@@ -159,6 +168,7 @@ def test_chunk_kda(
         output_final_state=True,
         cu_seqlens=cu_seqlens_t,
         use_qk_l2norm_in_kernel=True,
+        chunk_size=chunk_size,
     )
 
     assert not torch.isnan(tri_o).any(), "Triton output o contains NaN"

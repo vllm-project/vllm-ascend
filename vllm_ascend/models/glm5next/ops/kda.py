@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""GLM bounded-gate contracts for the AscendC KDA operators."""
+"""GLM bounded-gate contracts for Ascend KDA."""
+
+import torch
+from vllm.logger import logger
 
 from vllm_ascend.models.glm5next.ops.state_ops import gather_initial_states, scatter_states
 from vllm_ascend.ops.kda import run_chunk_kda, run_recurrent_kda
@@ -64,25 +67,50 @@ def chunk_kda(
     dt_bias,
     lower_bound,
 ):
-    """Run prefill with CPU chunk descriptors prepared by the GDN builder."""
+    """Run prefill with chunk descriptors prepared by the GDN builder."""
     if metadata.keep_meta is not None:
         state_indices = state_indices[metadata.keep_meta]
         has_initial_state = has_initial_state[metadata.keep_meta]
     initial_state = gather_initial_states(state, state_indices, has_initial_state).float().contiguous()
-    cu_seqlens = metadata.cu_seqlens_host if metadata.cu_seqlens_kern is None else metadata.cu_seqlens_kern
-    output, final_state = run_chunk_kda(
-        q,
-        k,
-        v,
-        raw_gate,
-        raw_beta.float().sigmoid(),
-        initial_state,
-        cu_seqlens,
-        metadata.chunk_indices_chunk64_host,
-        a_log,
-        dt_bias,
-        lower_bound=lower_bound,
-        use_qk_l2norm_in_kernel=True,
-    )
+    beta = raw_beta.float().sigmoid()
+    if metadata.kda_chunk32 is not None:
+        from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd
+
+        from vllm_ascend.ops.triton.kda.kda import KDA_CHUNK32_SIZE, chunk_kda_with_fused_gate
+
+        logger.info_once("GLM KDA prefill using experimental Triton chunk32.")
+        output, final_state = chunk_kda_with_fused_gate(
+            q=l2norm_fwd(q.contiguous()),
+            k=l2norm_fwd(k.contiguous()),
+            # Triton reuses the supplied V buffer for output.
+            v=v.clone(memory_format=torch.contiguous_format),
+            raw_g=raw_gate,
+            beta=beta,
+            A_log=a_log,
+            g_bias=dt_bias,
+            initial_state=initial_state,
+            output_final_state=True,
+            cu_seqlens=metadata.kda_chunk32.cu_seqlens,
+            safe_gate=lower_bound is not None,
+            lower_bound=lower_bound if lower_bound is not None else -5.0,
+            chunk_size=KDA_CHUNK32_SIZE,
+            prebuilt_meta=metadata.kda_chunk32,
+        )
+    else:
+        cu_seqlens = metadata.cu_seqlens_host if metadata.cu_seqlens_kern is None else metadata.cu_seqlens_kern
+        output, final_state = run_chunk_kda(
+            q,
+            k,
+            v,
+            raw_gate,
+            beta,
+            initial_state,
+            cu_seqlens,
+            metadata.chunk_indices_chunk64_host,
+            a_log,
+            dt_bias,
+            lower_bound=lower_bound,
+            use_qk_l2norm_in_kernel=True,
+        )
     scatter_states(state, final_state.to(state.dtype), state_indices)
     return output

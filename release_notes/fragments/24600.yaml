@@ -1,0 +1,7 @@
+pr: 24600
+entries:
+  - category: feature
+    text: >-
+      Added experimental Triton KDA prefill with 32-token chunks for GLM-5.3-Flash on Ascend A2 and A3.
+      Set `kda_prefill_chunk_size` to `32` in `--additional-config` to enable it.
+      The default uses the existing AscendC path with 64-token chunks.
