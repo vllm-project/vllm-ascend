@@ -504,6 +504,90 @@ class TestMooncakeHybrid(unittest.TestCase):
         worker.wait_for_previous_save()
         return request
 
+    def test_batches_put_start_across_requests_and_groups(self):
+        worker, store, _, _, errors = self.make_hybrid()
+        existing_key = worker._make_layerwise_full_key(0, b"h0".hex())
+        shared_key = worker._make_layerwise_full_key(0, b"h1".hex())
+        store.objects[existing_key] = bytearray(sum(worker.group_block_len[0]))
+        store.complete.add(existing_key)
+
+        meta = AscendConnectorMetadata(set())
+        meta.add_request(
+            ReqMeta(
+                "first",
+                token_len_chunk=64,
+                block_ids_by_group=[[1, 2, 3, 4], [1, 2], [1, 2, 3, 4]],
+                block_hashes=[b"h0", b"h1", b"h2", b"h3"],
+                can_save=True,
+                is_last_chunk=False,
+            )
+        )
+        meta.add_request(
+            ReqMeta(
+                "second",
+                token_len_chunk=64,
+                block_ids_by_group=[[4, 5, 6, 7], [4, 5], [4, 5, 6, 7]],
+                block_hashes=[b"h0", b"h1", b"h4", b"h5"],
+                can_save=True,
+                is_last_chunk=False,
+            )
+        )
+        with (
+            patch.object(store, "batch_is_exist", wraps=store.batch_is_exist) as exists,
+            patch.object(store, "batch_put_start", wraps=store.batch_put_start) as start,
+        ):
+            worker.prepare_layerwise_step(meta)
+
+        exists.assert_called_once()
+        start.assert_called_once()
+        candidates = exists.call_args.args[0]
+        keys, sizes = start.call_args.args
+        self.assertEqual(len(candidates), len(set(candidates)))
+        self.assertEqual(keys, [key for key in candidates if key != existing_key])
+        self.assertIn(shared_key, keys)
+        self.assertEqual(set(sizes), {sum(worker.group_block_len[group]) for group in worker.cacheable_group_ids})
+        for key, size in zip(keys, sizes, strict=True):
+            group = int(key.split("@group:", 1)[1].split("@", 1)[0])
+            self.assertEqual(size, sum(worker.group_block_len[group]))
+
+        worker.start_load_kv(meta)
+        for _ in range(4):
+            worker.wait_for_layer_load()
+            with attention_transfer_window():
+                pass
+            worker.save_kv_layer(meta)
+        worker.wait_for_previous_save()
+
+        self.assertEqual(store.complete, {existing_key, *keys})
+        tracker = worker._layerwise_session_tracker
+        for req_id in ("first", "second"):
+            self.assertIn((shared_key, 1), tracker.prepare_load_entries(req_id, [], group_id=0))
+        self.assertFalse(errors)
+
+    def test_rejected_put_key_is_left_to_its_existing_writer(self):
+        worker, store, _, _, errors = self.make_hybrid()
+        rejected_key = worker._make_layerwise_full_key(0, b"h0".hex())
+        peer_payload = bytearray(sum(worker.group_block_len[0]))
+        store.objects[rejected_key] = peer_payload
+        real_start = store.batch_put_start
+
+        def start(keys, sizes):
+            accepted = [(key, size) for key, size in zip(keys, sizes, strict=True) if key != rejected_key]
+            real_start([key for key, _ in accepted], [size for _, size in accepted])
+            return [-1 if key == rejected_key else 0 for key in keys]
+
+        with (
+            patch.object(store, "batch_put_start", side_effect=start),
+            patch.object(store, "batch_revoke", wraps=store.batch_revoke) as revoke,
+        ):
+            self.save_prefix(worker)
+
+        revoke.assert_not_called()
+        self.assertIs(store.objects[rejected_key], peer_payload)
+        self.assertEqual(store.complete, set(store.objects) - {rejected_key})
+        self.assertTrue(store.complete)
+        self.assertFalse(errors)
+
     def test_unequal_cache_entries_in_one_physical_layer(self):
         worker, store, arrays, jobs, errors = self.make_hybrid(extra_entry=True)
         request = self.save_prefix(worker)
@@ -674,19 +758,21 @@ class TestMooncakeHybrid(unittest.TestCase):
         self.assertTrue(worker.get_block_ids_with_load_errors())
         self.assertFalse(store.open_reads)
 
-    def test_put_start_failure_rolls_back_earlier_groups(self):
+    def test_failed_put_start_revokes_partially_opened_batch(self):
         worker, store, arrays, jobs, errors = self.make_hybrid()
         real_start = store.batch_put_start
 
         def start(keys, sizes):
-            real_start(keys, sizes)
-            if any("@group:1@" in key for key in keys):
-                raise RuntimeError("allocator disconnected")
-            return [0] * len(keys)
+            opened = [(key, size) for key, size in zip(keys, sizes, strict=True) if "@group:0@" in key]
+            real_start([key for key, _ in opened], [size for _, size in opened])
+            raise RuntimeError("allocator disconnected")
 
-        store.batch_put_start = start
-        with self.assertRaisesRegex(RuntimeError, "allocator disconnected"):
+        with (
+            patch.object(store, "batch_put_start", side_effect=start) as put_start,
+            self.assertRaisesRegex(RuntimeError, "allocator disconnected"),
+        ):
             self.save_prefix(worker)
+        put_start.assert_called_once()
         for job in jobs:
             job.join(timeout=2)
             self.assertFalse(job.is_alive())
