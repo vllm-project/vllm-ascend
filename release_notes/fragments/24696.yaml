@@ -1,8 +1,7 @@
 pr: 24696
 entries:
   - category: documentation
-    text: Added a structured decision models guide with verified vLLM revisions, Ascend hardware, and a Clef-Omni serving example.
-  - category: documentation
     text: >-
-      The DeepSeek-V4.1-Flash deployment guide now shows how to configure
-      DSpark adaptive verification and draft ACL Graph execution on Ascend A3.
+      Backported deployment and feature-guide updates to the v0.34.0 release
+      branch, including model deployment examples, speculative-decoding
+      guidance, context-parallel support tables, and KV-cache/P/D documentation.
