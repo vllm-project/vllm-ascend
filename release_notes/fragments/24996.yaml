@@ -1,0 +1,7 @@
+pr: 24996
+entries:
+  - category: bugfix
+    text: >-
+      Restored fine-grained local prefix hits on the first replay of page-aligned
+      prompts for eligible hybrid models on vLLM v0.34.0 with speculative decoding
+      and lookahead hashing disabled.
