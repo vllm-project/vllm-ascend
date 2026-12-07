@@ -702,6 +702,14 @@ class NPUModelRunner(GPUModelRunner):
             for groups in self.attn_groups
             for group in groups
         )
+        # QSA metadata builders also consume CPU query_start_loc when adaptive
+        # verification redistributes admitted drafts on device.
+        self._sync_adaptive_query_start_loc = self.use_fia or any(
+            group.backend.get_name() == "QWEN4_EXP_QSA_ASCEND"
+            and any(layer_name not in draft_layer_names for layer_name in group.layer_names)
+            for groups in self.attn_groups
+            for group in groups
+        )
 
         self.kvpp = KVPPRuntime.create_from_kv_cache(
             vllm_config=self.vllm_config,
@@ -1232,8 +1240,9 @@ class NPUModelRunner(GPUModelRunner):
                 batch_desc.cg_mode,
             )
 
-            # Non-fia backends skip padding query boundary when using adaptive verification
-            if self.use_fia:
+            # Non-fia backends skip padding query boundary when using adaptive verification,
+            # but FIA and QSA still consume host query_start_loc_np during metadata build.
+            if getattr(self, "_sync_adaptive_query_start_loc", self.use_fia):
                 self._sync_adaptive_fia_query_start_loc(
                     query_start_loc_np,
                     query_start_loc,

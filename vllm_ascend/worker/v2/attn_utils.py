@@ -306,6 +306,11 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
         if descriptor_native_attn:
             mamba_page_size = max(spec.page_size_bytes for spec in mamba_specs.values())
             for layer_name in attention_layer_names:
+                if getattr(attn_layers[layer_name], "is_draft_layer", False) and layer_name not in descriptor_native_attn:
+                    # Qwen4 QSA places draft caches in private unshared K/V
+                    # banks; padding them to the shared GDN Mamba page wastes
+                    # device memory and breaks dense K/V tuple views.
+                    continue
                 spec = kv_cache_spec[layer_name]
                 if spec.page_size_bytes < mamba_page_size:
                     kv_cache_spec[layer_name] = replace(spec, page_size_padded=mamba_page_size)
