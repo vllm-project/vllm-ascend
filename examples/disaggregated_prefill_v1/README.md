@@ -2,7 +2,9 @@
 
 Both example proxies default to four request-handling workers sharing the proxy port. Use `--workers N` to change the worker count, or `--workers 1` for single-worker mode.
 
-The layerwise proxy additionally listens on one metaserver TCP port per worker:
+The layerwise proxy defaults to port `9000` (the non-layerwise proxy uses `8000`),
+leaving the default P/D ports `8001`/`8002` available. It additionally listens on
+one metaserver TCP port per worker:
 `--port + 1` through `--port + --workers`. For `--port 9000 --workers 4`, clients use
 `9000` and D nodes must reach `9001`–`9004` on the proxy host. Reserve the full port
 range without overlapping backend services and open the callback ports in the

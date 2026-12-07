@@ -1417,7 +1417,7 @@ Both proxies share the following backend options.
 
 | Parameter | Applies to | Default | Example value | Meaning and constraints |
 | --- | --- | --- | --- | --- |
-| `--port` | Both | `8000` | `1999` | Proxy listen port. Must be free, reachable, and between `1` and `65535`. |
+| `--port` | Both | Layerwise: `9000`, non-layerwise: `8000` | `1999` | Proxy listen port. Must be free, reachable, and between `1` and `65535`. Layerwise defaults reserve `9000`–`9004`, avoiding the default P/D ports `8001`/`8002`. |
 | `--host` | Both | `localhost` | `192.0.0.1` | Proxy listen address. Layerwise mode requires a non-wildcard address reachable by D nodes. |
 | `--workers` | Both | `4` | `4` | Number of request-handling worker processes. Set to `1` for single-worker mode. |
 | `--prefiller-hosts` | Both | `localhost` | `192.0.0.1 192.0.0.1 192.0.0.2 192.0.0.2` | P-instance hosts. Count must equal the number of `--prefiller-ports`. |

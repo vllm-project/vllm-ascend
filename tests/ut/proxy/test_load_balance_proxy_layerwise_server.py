@@ -11,7 +11,6 @@ import asyncio
 import contextlib
 import json
 import os
-import re
 import shutil
 import socket
 import subprocess
@@ -26,6 +25,7 @@ from urllib.parse import urlsplit
 import httpx
 import psutil
 import pytest
+import regex as re
 import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -433,6 +433,16 @@ def test_cancelled_callback_does_not_duplicate_prefill(monkeypatch):
             await backend.client.aclose()
 
     asyncio.run(run())
+
+
+def test_default_proxy_ports_do_not_overlap_backends(monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["proxy"])
+    args = proxy.parse_args()
+    assert args.port == 9000
+    assert args.workers == 4
+    proxy_ports = set(range(args.port, args.port + args.workers + 1))
+    backend_ports = set(args.prefiller_ports + args.decoder_ports)
+    assert proxy_ports.isdisjoint(backend_ports)
 
 
 @pytest.mark.parametrize("port,workers", [(8000, 0), (65536, 2), (0, 2), (65532, 4), (65535, 2)])

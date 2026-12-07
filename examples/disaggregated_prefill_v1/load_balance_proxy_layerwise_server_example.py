@@ -519,7 +519,7 @@ def _validate_hosts(hosts: list, arg_name: str) -> None:
 
 def parse_args():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--port", type=int, default=9000)
     parser.add_argument("--host", type=str, default="localhost")
     parser.add_argument(
         "--workers",

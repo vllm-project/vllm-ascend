@@ -8,4 +8,7 @@ entries:
       and mock P/D backends. Both PD example proxies now default to four workers;
       use --workers 1 for single-worker mode. In layerwise multi-worker mode,
       allow D nodes to reach callback ports --port + 1 through --port + --workers
-      on the proxy host; single-worker callbacks use --port.
+      on the proxy host; single-worker callbacks use --port. The layerwise proxy
+      now defaults to --port 9000, leaving the default P/D ports 8001/8002 free.
+      Clients using the previous default port 8000 must switch to 9000 or set
+      --port explicitly and reserve a callback range that avoids backend ports.
