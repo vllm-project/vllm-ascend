@@ -134,6 +134,7 @@ def test_head_sharded_gdn_projects_global_tokens_and_returns_local_rows():
         out.copy_(qkv.view_as(out) + 1)
 
     with (
+        patch("vllm_ascend.attention.gdn.get_forward_context", return_value=SimpleNamespace(attn_metadata={})),
         patch.object(torch.ops.vllm, "pcp_gather_tokens", gather),
         patch.object(
             torch.ops.vllm,

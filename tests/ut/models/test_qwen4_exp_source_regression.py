@@ -40,7 +40,7 @@ def test_qwen4_exp_ascend_wrapper_reuses_upstream_pp_sp_control_flow() -> None:
     assert "output.tensors" in model
     assert "pp_intermediate_tensors_are_full_tokens = True" in model
     assert "upstream_model.sp_all_gather = sp_all_gather" in model
-    assert "upstream_model.sp_reduce_scatter = sp_reduce_scatter" in model
+    assert "upstream_model.sp_reduce_scatter = _qwen4_exp_sp_reduce_scatter" in model
     assert "upstream_model.sp_shard = sp_shard" in model
     assert "upstream_ple.sp_all_gather = sp_all_gather" in model
     assert "upstream_ple.sp_reduce_scatter = sp_reduce_scatter" in model
@@ -152,15 +152,15 @@ def test_qsa_uses_fused_sparse_backends_and_qkv_projection() -> None:
         assert fallback not in qsa
 
 
-def test_qsa_fuses_main_kv_store_only_for_supported_non_pcp_batches() -> None:
+def test_qsa_fuses_main_kv_store_only_for_supported_batches() -> None:
     qsa = _source("vllm_ascend/models/qwen4_exp/qsa.py")
 
-    assert "if not use_qsa_hotpath() or pcp_context is not None or skip_topk:" in qsa
-    assert "key.ndim != 3 or value.shape != key.shape or key.shape[1] != 1" in qsa
+    assert "if not use_qsa_hotpath() or skip_topk:" in qsa
+    assert "key.ndim not in (2, 3) or value.shape != key.shape" in qsa
     assert "slot_mapping.numel()) < num_tokens" in qsa
-    assert "key_cache.shape[2] != 1 or key_cache.shape[3] != key.shape[2]" in qsa
+    assert "key_cache.shape[2] != 1 or key_cache.shape[3] != row_width" in qsa
     assert "key.dtype == value.dtype == key_cache.dtype == value_cache.dtype" in qsa
     assert "key.device == value.device == key_cache.device == value_cache.device == slot_mapping.device" in qsa
-    assert "main_key=key if can_fuse_main_store else None" in qsa
+    assert "main_key=write_key if can_fuse_main_store else None" in qsa
     assert "main_key_cache=fused_key_cache if can_fuse_main_store else None" in qsa
     assert "if not can_fuse_main_store:" in qsa
