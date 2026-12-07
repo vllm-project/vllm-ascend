@@ -39,13 +39,11 @@ import inspect
 from vllm.v1.core.sched import scheduler as upstream_scheduler
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.kv_cache_interface import MambaSpec, get_mamba_prefill_checkpoint_position
-from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request
 
 from vllm_ascend.core.kv_cache.mamba_prefill_checkpoint_manager import (
     MambaPrefillCheckpointPlan,
-    MambaPrefillCheckpointScheduleState,
-    checkpoint_pages,
+    take_mamba_prefill_checkpoints,
 )
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import (
     _skips_eagle_block_drop,
@@ -66,7 +64,6 @@ _EXPECTED_PARAMETERS = (
 
 _original_mamba_block_aligned_split = Scheduler._mamba_block_aligned_split
 _original_schedule = Scheduler.schedule
-_original_update_from_output = Scheduler.update_from_output
 _original_is_mamba_prefill_checkpoint_valid = getattr(upstream_scheduler, "is_mamba_prefill_checkpoint_valid", None)
 
 
@@ -118,49 +115,28 @@ def _schedule_with_checkpoint_pages(self: Scheduler, *args, **kwargs):
         self, "mamba_has_prefill_checkpoint_blocks", False
     ):
         return _original_schedule(self, *args, **kwargs)
-    schedule_state = MambaPrefillCheckpointScheduleState()
-    # Keep the original list for cleanup if handing off the drained targets fails.
-    reservations = schedule_state.reservations
-    pages = checkpoint_pages(self.kv_cache_manager)
-    pages.schedule_state = schedule_state
+    manager = self.kv_cache_manager
+    manager._mamba_prefill_checkpoint_plans = {}
+    # Release advances sched_step_seq inside schedule() for deferred frees.
+    fence_seq = self.sched_step_seq + 1
     try:
         output = _original_schedule(self, *args, **kwargs)
-        if schedule_state.reservations:
-            checkpoints, retained = pages.take_mamba_prefill_checkpoints(schedule_state, output.num_scheduled_tokens)
-            if retained:
-                # This vLLM release carries Ascend checkpoint metadata as a dynamic attribute.
+        checkpoints, retained = take_mamba_prefill_checkpoints(manager, output.num_scheduled_tokens)
+        if retained:
+            try:
                 setattr(output, "mamba_prefill_checkpoints", checkpoints)  # noqa: B010
-                pages.step_reservations[id(output)] = retained
+            except BaseException:
+                for block in retained:
+                    manager.block_pool._maybe_evict_cached_block(block)
+                manager.block_pool.free_blocks(retained)
+                raise
+            self._free_cow_retained_blocks(retained, fence_seq)
         return output
     except BaseException:
-        for reservation in reservations:
-            pages.discard(reservation)
+        take_mamba_prefill_checkpoints(manager, {})
         raise
     finally:
-        pages.schedule_state = None
-
-
-@functools.wraps(_original_update_from_output)
-def _update_with_checkpoint_pages(self: Scheduler, scheduler_output, model_runner_output: ModelRunnerOutput):
-    # As for upstream deferred block free, the output confirms all writes
-    # in this step have completed.
-    pages = getattr(self.kv_cache_manager, "_ascend_mamba_prefill_checkpoint_blocks", None)
-    if pages is not None and (retained := pages.step_reservations.pop(id(scheduler_output), None)):
-        completed = set(model_runner_output.req_ids)
-        for reservation in retained:
-            request_id = reservation.plan.request_id
-            request = self.requests.get(request_id)
-            # Upstream may defer KVCacheManager.free after preemption. Its
-            # stale-token counter still identifies the preempted step here.
-            if (
-                request is None
-                or request.is_finished()
-                or request_id not in completed
-                or getattr(request, "num_stale_output_tokens", 0) > 0
-            ):
-                request = None
-            pages.finish(reservation, request)
-    return _original_update_from_output(self, scheduler_output, model_runner_output)
+        manager._mamba_prefill_checkpoint_plans = None
 
 
 @functools.wraps(_original_mamba_block_aligned_split)
@@ -267,16 +243,15 @@ def _mamba_block_aligned_split(
     for name in drop_attrs:
         setattr(self, name, False)
     try:
-        pages = getattr(self.kv_cache_manager, "_ascend_mamba_prefill_checkpoint_blocks", None)
-        schedule_state = pages.schedule_state if pages is not None else None
-        if schedule_state is not None and not num_external_computed_tokens:
+        plans = getattr(self.kv_cache_manager, "_mamba_prefill_checkpoint_plans", None)
+        if plans is not None and not num_external_computed_tokens:
             plan = _select_mamba_prefill_checkpoint(
                 self, request, num_new_local_computed_tokens, num_new_local_computed_tokens + num_new_tokens
             )
             if plan is not None:
                 # This final prompt chunk has no shared-prefix stop. Export its internal
                 # boundary into a detached page instead of ending the chunk there.
-                schedule_state.plans[request.request_id] = plan
+                plans[request.request_id] = plan
                 return num_new_tokens
         result = _original_mamba_block_aligned_split(
             self, request, num_new_tokens, num_new_local_computed_tokens, num_external_computed_tokens
@@ -317,4 +292,3 @@ Scheduler._mamba_block_aligned_split = _mamba_block_aligned_split
 
 if _original_is_mamba_prefill_checkpoint_valid is not None:
     Scheduler.schedule = _schedule_with_checkpoint_pages
-    Scheduler.update_from_output = _update_with_checkpoint_pages

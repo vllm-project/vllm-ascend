@@ -9,101 +9,87 @@ from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.sched.output import SchedulerOutput
 
 from vllm_ascend.core.kv_cache.mamba_prefill_checkpoint_manager import (
-    MambaPrefillCheckpointBlocks,
     MambaPrefillCheckpointPlan,
-    MambaPrefillCheckpointScheduleState,
+    prepare_prefill_checkpoint,
+    take_mamba_prefill_checkpoints,
 )
-from vllm_ascend.worker.v2.input_batch import align_mamba_prefill_checkpoints
 
 
-def plan(request_id, group_ids, checkpoint_position, start=1280, end=2048):
-    return MambaPrefillCheckpointPlan(
-        request_id,
-        start,
-        end,
-        checkpoint_position,
-        tuple(SimpleNamespace(kv_cache_group_id=group_id, block_size=1152) for group_id in group_ids),
-    )
-
-
-def test_prefill_checkpoint_is_serialized_and_published_only_after_completion():
+def checkpoint_case():
     pool = BlockPool(8, enable_caching=True, hash_block_size=128)
-    pages = MambaPrefillCheckpointBlocks(pool)
-    initial_free = pool.get_num_free_blocks()
-    group_sizes = {1: 1152, 2: 1152, 3: 1152}
-    request = SimpleNamespace(
-        request_id="prefill",
-        block_hashes=[i.to_bytes(32, "little") for i in range(15)],
+    groups = tuple(
+        SimpleNamespace(kv_cache_group_id=i, block_size=1152, block_pool=pool, cached_blocks_this_step=set())
+        for i in (1, 2, 3)
     )
-    key = request.block_hashes[-1]
+    manager = SimpleNamespace(coordinator=SimpleNamespace(single_type_managers=groups))
+    request = SimpleNamespace(request_id="req", block_hashes=[i.to_bytes(32, "little") for i in range(15)])
+    plan = MambaPrefillCheckpointPlan(request.request_id, 1280, 2048, 1920, groups)
+    return pool, manager, request, plan
 
-    reservation = pages.reserve(plan(request.request_id, group_sizes, 1920))
-    assert {group.kv_cache_group_id for group in reservation.plan.groups} == group_sizes.keys()
-    assert len({block.block_id for block in reservation.blocks}) == len(group_sizes)
-    assert pool.get_num_free_blocks() == initial_free - len(group_sizes)
-    assert pool.get_cached_block(key, list(group_sizes)) is None
 
+def test_checkpoint_registration_and_worker_handoff():
+    pool, manager, request, plan = checkpoint_case()
+    free = pool.get_num_free_blocks()
+    prepare_prefill_checkpoint(plan, request)
+    blocks = pool.get_cached_block(request.block_hashes[-1], [1, 2, 3])
+    assert blocks is not None
+    assert all(b.block_hash in g.cached_blocks_this_step for b, g in zip(blocks, plan.groups))
+    assert pool.get_num_free_blocks() == free - len(blocks)
     output = SchedulerOutput.make_empty()
     output.num_scheduled_tokens[request.request_id] = 768
-    schedule_state = MambaPrefillCheckpointScheduleState(reservations=[reservation])
-    output.mamba_prefill_checkpoints, retained = pages.take_mamba_prefill_checkpoints(
-        schedule_state, output.num_scheduled_tokens
-    )
-    assert pages.take_mamba_prefill_checkpoints(schedule_state, output.num_scheduled_tokens) == ({}, [])
+    output.mamba_prefill_checkpoints, retained = take_mamba_prefill_checkpoints(manager, output.num_scheduled_tokens)
+    assert retained == list(blocks)
     wire = pickle.loads(pickle.dumps(output)).mamba_prefill_checkpoints
-    aligned = align_mamba_prefill_checkpoints(wire, ["other", request.request_id])
-    assert aligned == {gid: {1: (640, block.block_id)} for gid, block in zip(group_sizes, reservation.blocks)}
-    assert align_mamba_prefill_checkpoints(wire, ["other"]) is None
-    assert retained == [reservation]
-
-    pages.finish(reservation, request)
-    cached = pool.get_cached_block(key, list(group_sizes))
-    assert cached is not None
-    assert [block.block_id for block in cached] == [block.block_id for block in reservation.blocks]
-    assert all(block.ref_cnt == 0 for block in cached)
-    assert pool.get_num_free_blocks() == initial_free
-
-    reused = pool.get_new_blocks(initial_free)
-    assert pool.get_cached_block(key, list(group_sizes)) is None
-    pool.free_blocks(reused)
+    assert wire == {
+        group.kv_cache_group_id: {"req": (640, block.block_id)} for group, block in zip(plan.groups, blocks)
+    }
+    assert take_mamba_prefill_checkpoints(manager, output.num_scheduled_tokens) == ({}, [])
+    pool.free_blocks(retained)
+    assert pool.get_num_free_blocks() == free
 
 
-def test_prefill_checkpoint_admission_is_all_or_nothing_and_cancellation_does_not_publish():
-    pool = BlockPool(3, enable_caching=True, hash_block_size=128)
-    pages = MambaPrefillCheckpointBlocks(pool)
-    initial_free = pool.get_num_free_blocks()
-    assert initial_free == 2
-    assert pages.reserve(plan("prefill", (1, 2, 3), 1792, 1152, 1800)) is None
-    assert pool.get_num_free_blocks() == initial_free
+def test_same_step_checkpoint_hit_is_deferred():
+    from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+    from vllm.v1.kv_cache_interface import MambaSpec
 
-    reservation = pages.reserve(plan("prefill", (1, 2), 1792, 1152, 1800))
-    pages.finish(reservation)
-    for block in reservation.blocks:
-        assert block.ref_cnt == 0
-        assert block.block_hash is None
-    assert pool.get_num_free_blocks() == initial_free
+    pool, manager, request, plan = checkpoint_case()
+    prepare_prefill_checkpoint(plan, request)
+    group = plan.groups[0]
+    group.kv_cache_spec = MambaSpec(block_size=1152, shapes=((8,),), dtypes=(torch.float32,))
+    blocks = pool.get_cached_block(request.block_hashes[-1], [group.kv_cache_group_id])
+    assert blocks is not None
+    needed = MambaManager.get_num_blocks_to_allocate(group, "other", 2048, blocks, 1920, 1920, 2048)
+    assert needed > pool.num_gpu_blocks
+    take_mamba_prefill_checkpoints(manager, {})
 
 
-def test_failed_publication_rolls_back_every_group(monkeypatch):
-    pool = BlockPool(8, enable_caching=True, hash_block_size=128)
-    pages = MambaPrefillCheckpointBlocks(pool)
+def test_checkpoint_alignment_uses_worker_row():
+    from vllm_ascend.worker.v2.input_batch import align_mamba_prefill_checkpoints
+
+    assert align_mamba_prefill_checkpoints({2: {"req": (640, 7)}}, ["other", "req"]) == {2: {1: (640, 7)}}
+    assert align_mamba_prefill_checkpoints({2: {"req": (640, 7)}}, ["other"]) is None
+
+
+@pytest.mark.parametrize("fail_second", [False, True])
+def test_undispatched_checkpoint_rollback(monkeypatch, fail_second):
+    pool, manager, request, plan = checkpoint_case()
     free = pool.get_num_free_blocks()
-    request = SimpleNamespace(request_id="req", block_hashes=[bytes([i]) * 32 for i in range(15)])
-    key = request.block_hashes[-1]
-    reservation = pages.reserve(plan("req", (1, 2, 3), 1920))
-    original = pool.cache_partial_block
+    if fail_second:
+        original = pool.cache_partial_block
 
-    def fail_second(req, block, position, group_id, block_size):
-        if group_id == 2:
-            raise RuntimeError("test publication failure")
-        return original(req, block, position, group_id, block_size)
+        def cache(req, block, pos, group_id, size):
+            if group_id == 2:
+                raise RuntimeError("publication failed")
+            return original(req, block, pos, group_id, size)
 
-    monkeypatch.setattr(pool, "cache_partial_block", fail_second)
-    with pytest.raises(RuntimeError, match="test publication failure"):
-        pages.finish(reservation, request)
-    for group, block in zip(reservation.plan.groups, reservation.blocks):
-        assert pool.get_cached_block(key, [group.kv_cache_group_id]) is None
-        assert block.ref_cnt == 0
+        monkeypatch.setattr(pool, "cache_partial_block", cache)
+        with pytest.raises(RuntimeError, match="publication failed"):
+            prepare_prefill_checkpoint(plan, request)
+    else:
+        prepare_prefill_checkpoint(plan, request)
+    assert take_mamba_prefill_checkpoints(manager, {}) == ({}, [])
+    for group in plan.groups:
+        assert pool.get_cached_block(request.block_hashes[-1], [group.kv_cache_group_id]) is None
     assert pool.get_num_free_blocks() == free
 
 
@@ -115,8 +101,7 @@ def test_group_addresses_preserve_native_rows_and_do_not_gather_from_the_block_t
 
     monkeypatch.setattr(mamba_checkpoint, "async_tensor_h2d", host_tensor)
     pool = BlockPool(12, enable_caching=True, hash_block_size=128)
-    pages = MambaPrefillCheckpointBlocks(pool)
-    reservation = pages.reserve(plan("req", (1, 2, 3), 1920))
+    blocks = pool.get_new_blocks(3)
     common = SimpleNamespace(
         query_start_loc=torch.tensor([0, 768, 1668]),
         query_start_loc_cpu=torch.tensor([0, 768, 1668]),
@@ -128,37 +113,19 @@ def test_group_addresses_preserve_native_rows_and_do_not_gather_from_the_block_t
         offsets=[0, 128],
         query_lens=[768, 900],
     )
-    for block in reservation.blocks:
+    for block in blocks:
         meta = mamba_checkpoint.bind_mamba_prefill_checkpoint_blocks(common, [0, 1], native, {0: (640, block.block_id)})
         assert meta.state_indices.tolist() == [block.block_id, 11]
         assert meta.checkpoint_offsets.tolist() == [640, 128]
         assert meta.block_cols is None
     assert native.state_indices.tolist() == [0, 11]
-    block = reservation.blocks[0]
+    block = blocks[0]
     dedicated = mamba_checkpoint.bind_mamba_prefill_checkpoint_blocks(common, [0, 1], None, {0: (640, block.block_id)})
     assert dedicated.state_indices.tolist() == [block.block_id, 0]
     assert dedicated.checkpoint_offsets.tolist() == [640, 0]
     with pytest.raises(RuntimeError, match="no reserved block"):
         mamba_checkpoint.bind_mamba_prefill_checkpoint_blocks(common, [0], None, {0: (640, 0)})
-    pages.finish(reservation)
-
-
-def test_stale_completion_after_preemption_does_not_touch_new_reservation():
-    pool = BlockPool(6, enable_caching=True, hash_block_size=128)
-    pages = MambaPrefillCheckpointBlocks(pool)
-    free = pool.get_num_free_blocks()
-    request = SimpleNamespace(request_id="req", block_hashes=[bytes([i]) * 32 for i in range(15)])
-    key = request.block_hashes[-1]
-    old = pages.reserve(plan("req", (1,), 1920))
-    pages.cancel_request("req")
-    new = pages.reserve(plan("req", (1,), 1920))
-    assert old.blocks[0].block_id != new.blocks[0].block_id
-    assert not pages.finish(old, request)
-    assert pool.get_cached_block(key, [1]) is None
-    assert pool.blocks[new.blocks[0].block_id].ref_cnt == 1
-    assert pages.finish(new, request)
-    assert pool.get_cached_block(key, [1])[0].block_id == new.blocks[0].block_id
-    assert pool.get_num_free_blocks() == free
+    pool.free_blocks(blocks)
 
 
 @pytest.mark.parametrize(
