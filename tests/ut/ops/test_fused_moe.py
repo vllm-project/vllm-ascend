@@ -3107,6 +3107,55 @@ def test_forward_impl_keeps_full_width_input_for_shared_experts(monkeypatch):
     assert result[1] is routed_out
 
 
+@pytest.mark.parametrize("disabled_by", [None, "triton", "batch_invariant", "hardware", "config", "uninitialized"])
+def test_explicit_muls_add_enabled(monkeypatch, disabled_by):
+    monkeypatch.setattr(fused_moe_module, "HAS_TRITON", disabled_by != "triton")
+    monkeypatch.setattr(fused_moe_module, "envs", SimpleNamespace(VLLM_BATCH_INVARIANT=disabled_by == "batch_invariant"))
+    profile = SimpleNamespace(supports=lambda capability: disabled_by != "hardware")
+    monkeypatch.setattr(fused_moe_module, "get_current_hardware_profile", lambda: profile)
+
+    def get_config():
+        if disabled_by == "uninitialized":
+            raise RuntimeError("Ascend config is not initialized")
+        return SimpleNamespace(ascend_compilation_config=SimpleNamespace(fuse_muls_add=disabled_by != "config"))
+
+    monkeypatch.setattr(fused_moe_module, "get_ascend_config", get_config)
+    assert fused_moe_module._explicit_muls_add_enabled() is (disabled_by is None)
+
+
+@pytest.mark.parametrize("case", ["fused", "disabled", "fp16", "dtype_mismatch", "transform", "megamoe"])
+def test_maybe_fused_muls_add_dispatch(monkeypatch, case):
+    fused_op = MagicMock(side_effect=lambda routed, shared, scale: routed * scale + shared)
+    monkeypatch.setattr(torch.ops.vllm, "muls_add", fused_op, raising=False)
+    routed = torch.full((2, 4), 2.0, dtype=torch.float16 if case == "fp16" else torch.bfloat16)
+    shared = torch.ones((2, 4), dtype=torch.float32 if case == "dtype_mismatch" else routed.dtype)
+    transform = (lambda x: x + 1) if case == "transform" else None
+    runner = SimpleNamespace(
+        _explicit_muls_add=case != "disabled",
+        _megamoe_shared_expert_fused=case == "megamoe",
+        routed_output_transform=transform,
+        routed_scaling_factor=2.5,
+        _maybe_apply_routed_scale_to_output=MagicMock(side_effect=lambda s, r: (s, r * 2.5)),
+        apply_routed_output_transform=MagicMock(side_effect=lambda x: transform(x) if transform else x),
+        _combine_shared_and_routed_output=lambda s, r: s + r,
+    )
+
+    result = AscendMoERunner._maybe_fused_muls_add(runner, shared, routed)
+    expected_routed = routed if case == "megamoe" else routed * 2.5
+    expected = shared + (transform(expected_routed) if transform else expected_routed)
+    torch.testing.assert_close(result, expected)
+    if case == "fused":
+        fused_op.assert_called_once_with(routed, shared, 2.5)
+        runner._maybe_apply_routed_scale_to_output.assert_not_called()
+        runner.apply_routed_output_transform.assert_not_called()
+    else:
+        fused_op.assert_not_called()
+        if case == "megamoe":
+            runner._maybe_apply_routed_scale_to_output.assert_not_called()
+        else:
+            runner._maybe_apply_routed_scale_to_output.assert_called_once()
+
+
 def _stub_moe_runner_init(
     monkeypatch,
     *,

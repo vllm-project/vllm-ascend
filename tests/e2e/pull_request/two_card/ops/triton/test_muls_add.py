@@ -16,6 +16,8 @@ from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
         ((1, 2048), torch.float16, 1.25),
         ((4000, 2048), torch.float16, 0.75),
         ((4, 2048), torch.bfloat16, 1.0),
+        ((4, 2048), torch.bfloat16, 2.5),
+        ((4, 2048), torch.float32, 2.5),
     ],
 )
 @torch.inference_mode()
