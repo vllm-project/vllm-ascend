@@ -3,6 +3,7 @@
 """Ascend Kimi K3 delta attention with TP x PCP head-sharded state."""
 
 from functools import wraps
+from importlib.util import find_spec
 from os import getenv
 
 import torch
@@ -35,6 +36,7 @@ from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
 )
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_gproj_tp_group, get_qkv_iproj_tp_group
 from vllm_ascend.distributed.utils import all_gather_async
@@ -49,6 +51,9 @@ from vllm_ascend.ops.head_parallel import (
 from vllm_ascend.ops.kda import run_chunk_kda, run_recurrent_kda
 from vllm_ascend.ops.kda_recoverssm_records import AscendKDARecords
 from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin
+from vllm_ascend.ops.tilelang import HAS_TILELANG
+from vllm_ascend.ops.tilelang.kda_recoverssm import KDAParallelVerify
+from vllm_ascend.ops.tilelang.kda_recoverssm import kda_recoverssm_verify as tilelang_kda_recoverssm_verify
 from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
 from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import (
     AscendW4A8MXFPDynamicLinearMethod,
@@ -250,6 +255,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
 
     conv1d: ColumnParallelLinear
     recoverssm_records: AscendKDARecords | None
+    parallel_verify: KDAParallelVerify | None
 
     # Worker startup prepares this layer after KV-cache binding.
     _requires_kda_state_copy = True
@@ -272,6 +278,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         self.pcp_rank = self.pcp_group.rank_in_group if self.pcp_group is not None else 0
         if self.pcp_size > 1:
             self._init_pcp_projections(vllm_config, prefix)
+        self.parallel_verify = None
         if self.recoverssm_records is not None:
             del self.recoverssm_records
             self.recoverssm_records = AscendKDARecords.allocate(
@@ -282,6 +289,21 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                 vllm_config.model_config.dtype,
                 self.conv1d.weight.device,
             )
+            if (
+                self.conv1d.weight.device.type == "npu"
+                and is_950()
+                and HAS_TILELANG
+                and find_spec("tilelang.ascend") is not None
+                and self.head_dim == 128
+                and self.spec_query_len in (4, 8)
+                and vllm_config.model_config.dtype == torch.bfloat16
+            ):
+                self.parallel_verify = KDAParallelVerify(
+                    vllm_config.scheduler_config.max_num_seqs,
+                    self.local_num_heads,
+                    self.spec_query_len,
+                    self.conv1d.weight.device,
+                )
         self.uses_mixed_projection = uses_mixed_projection
         self._ascend_kda_state_copy = None
         self.qkv_layout: KDAInputProjectionTPLayout | None = None
@@ -965,7 +987,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                 records = self.recoverssm_records
                 if records is None:
                     raise RuntimeError("Kimi RecoverSSM verify records are not initialized")
-                core_spec = kda_recoverssm_verify(
+                verify_args = (
                     q_spec,
                     k_spec,
                     v_spec,
@@ -980,10 +1002,20 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                     attn_metadata.spec_query_start_loc,
                     attn_metadata.spec_state_indices_tensor[:, 0],
                     self.num_spec + 1,
+                )
+                verify_kwargs = dict(
+                    out=torch.empty_like(v_spec),
                     decay_cache=records.decay_cache,
                     normalized_key_cache=records.normalized_key_cache,
                     store_raw_gate=records.decay_cache is None,
                 )
+                parallel_verify = getattr(self, "parallel_verify", None)
+                if parallel_verify is not None:
+                    core_spec = tilelang_kda_recoverssm_verify(
+                        *verify_args, **verify_kwargs, parallel_verify=parallel_verify
+                    )
+                if core_spec is None:
+                    core_spec = kda_recoverssm_verify(*verify_args, **verify_kwargs)
             else:
                 core_spec = self._run_recurrent(
                     q_spec,
