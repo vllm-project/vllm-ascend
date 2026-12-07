@@ -251,7 +251,7 @@ def test_registration_merges_offset_aliases_within_one_storage(direct, hisparse)
     worker._transfer_layout = SimpleNamespace(host_storage_base_ptrs=set()) if hisparse else None
     slab = aligned_tensor(2 * SLAB_ALIGNMENT)
     first, second = slab[13:30], slab[SLAB_ALIGNMENT + 29 : SLAB_ALIGNMENT + 63]
-    regions = {}
+    regions: dict[int, tuple[int, int]] = {}
     for view in (first, second):
         worker._include_registration_range(regions, view, view.data_ptr(), view.numel())
     if direct and hisparse:
@@ -278,7 +278,7 @@ def test_direct_registration_rejects_padding_outside_storage(trim_start, trim_en
     # set_ retains precisely the sliced owner, as in the Runner's device layout.
     owner = slab.untyped_storage()[start + trim_start : start + SLAB_ALIGNMENT - trim_end]
     view = torch.empty(0, dtype=torch.int8).set_(owner, 17, (32,), (1,))
-    regions = {}
+    regions: dict[int, tuple[int, int]] = {}
     with pytest.raises(ValueError, match="owning cache storage"):
         worker._include_registration_range(regions, view, view.data_ptr(), view.numel())
     assert regions == {}
