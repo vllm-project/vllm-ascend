@@ -5,11 +5,11 @@ from typing import Any
 
 from vllm.logger import logger
 
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, get_group_layout
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, get_group_layer_layouts, get_group_layout
 from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
-from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.common.compat import is_vllm_034
 
-if not vllm_version_is("0.34.0"):
+if not is_vllm_034():
     from vllm.v1.kv_cache_interface import KVCacheGroup
 
 
@@ -38,9 +38,10 @@ def _get_layer_compress_ratio(
 
 
 def _get_group_spec_ratios(group: object) -> set[int | None]:
-    if not vllm_version_is("0.34.0") and isinstance(group, KVCacheGroup):
-        # Projected PP groups still need the whole group's physical layouts.
-        return {getattr(spec, "compress_ratio", None) for spec in group.distinct_specs}
+    if not is_vllm_034() and isinstance(group, KVCacheGroup):
+        # A PP projection may omit some or all layers of the group on this stage.
+        specs = group.unprojected_specs or get_group_layer_layouts(group).values()
+        return {getattr(spec, "compress_ratio", None) for spec in specs}
     kv_cache_spec = getattr(group, "kv_cache_spec", None)
     if kv_cache_spec is None:
         return set()
@@ -103,7 +104,7 @@ def infer_cacheable_group_ids(kv_cache_groups: Sequence[Any] | None) -> list[int
         for i, group in enumerate(kv_cache_groups)
         if (
             group.prefix_cacheable
-            if not vllm_version_is("0.34.0") and isinstance(group, KVCacheGroup)
+            if not is_vllm_034() and isinstance(group, KVCacheGroup)
             else is_prefix_cacheable(get_group_layout(group))
         )
     ]

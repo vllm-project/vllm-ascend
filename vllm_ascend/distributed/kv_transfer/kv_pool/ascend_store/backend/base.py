@@ -79,6 +79,8 @@ class Backend(ABC):
     # Whether the connector must filter existing keys before calling put().
     requires_exists_before_put: bool = True
     strict_get_results: bool = False
+    supports_early_tail_save: bool = False
+    supports_running_prefix_retention: bool = False
 
     @classmethod
     def validate_hisparse_colocated_config(cls) -> None:
@@ -145,65 +147,6 @@ class Backend(ABC):
 
     def batch_is_exist(self, keys: list[str]) -> list[int]:
         return self.exists(keys)
-
-    def batch_is_readable(self, keys: list[str]) -> list[bool]:
-        """Return whether each key is committed and readable.
-
-        Layerwise backends may use different metadata and data planes to
-        determine readiness, so each supporting backend owns this mapping.
-        """
-        raise NotImplementedError(f"{type(self).__name__} does not support batch_is_readable")
-
-    def batch_get_key_info(self, keys: list[str]):
-        raise NotImplementedError(f"{type(self).__name__} does not support batch_get_key_info")
-
-    def batch_alloc(self, keys: list[str], sizes: list[int], lease_ttl_ms: int = 0) -> list[int]:
-        raise NotImplementedError(f"{type(self).__name__} does not support batch_alloc")
-
-    def batch_add_lease(self, keys: list[str], lease_ttl_ms: int = 0) -> list[int]:
-        raise NotImplementedError(f"{type(self).__name__} does not support batch_add_lease")
-
-    def batch_remove_lease(self, keys: list[str]) -> int:
-        raise NotImplementedError(f"{type(self).__name__} does not support batch_remove_lease")
-
-    def batch_write_finish(self, keys: list[str], results: list[int]) -> list[int]:
-        raise NotImplementedError(f"{type(self).__name__} does not support batch_write_finish")
-
-    def validate_layerwise_support(self) -> None:
-        raise NotImplementedError(f"{type(self).__name__} does not support block-key layerwise transfer")
-
-    def batch_put_start(self, keys: list[str], sizes: list[int]) -> list[int]:
-        raise NotImplementedError(f"{type(self).__name__} does not support batch_put_start")
-
-    def batch_copy_put(
-        self,
-        keys: list[str],
-        all_buffers: list[list[int]],
-        all_sizes: list[list[int]],
-        all_dst_offsets: list[list[int]],
-    ) -> list[int]:
-        raise NotImplementedError(f"{type(self).__name__} does not support batch_copy_put")
-
-    def batch_commit(self, keys: list[str]) -> list[int]:
-        raise NotImplementedError(f"{type(self).__name__} does not support batch_commit")
-
-    def batch_revoke(self, keys: list[str]) -> list[int]:
-        raise NotImplementedError(f"{type(self).__name__} does not support batch_revoke")
-
-    def batch_get_start(self, keys: list[str]) -> list[int]:
-        raise NotImplementedError(f"{type(self).__name__} does not support batch_get_start")
-
-    def batch_copy_get(
-        self,
-        keys: list[str],
-        all_buffers: list[list[int]],
-        all_sizes: list[list[int]],
-        all_src_offsets: list[list[int]],
-    ) -> list[int]:
-        raise NotImplementedError(f"{type(self).__name__} does not support batch_copy_get")
-
-    def batch_get_end(self, keys: list[str]) -> int:
-        raise NotImplementedError(f"{type(self).__name__} does not support batch_get_end")
 
     @abstractmethod
     def put(

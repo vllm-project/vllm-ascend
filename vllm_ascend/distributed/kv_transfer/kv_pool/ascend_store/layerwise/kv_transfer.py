@@ -5,7 +5,7 @@ import threading
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import torch
@@ -16,6 +16,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base impor
     Backend,
     require_aligned_batch_results,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.protocols import BlockKeyBatch, GvaBatch
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.session_tracker import (
     LayerwiseSessionTracker,
 )
@@ -617,7 +618,9 @@ class KVCacheStoreLayerSendingThread(KVCacheStoreLayerSendingThreadBase):
         if not keys:
             return
         try:
-            results = require_aligned_batch_results("batch_revoke", keys, self.m_store.batch_revoke(keys))
+            results = require_aligned_batch_results(
+                "batch_revoke", keys, cast(BlockKeyBatch, self.m_store).batch_revoke(keys)
+            )
             if any(result != 0 for result in results):
                 logger.error("Layerwise backend revoke failed keys=%s results=%s", keys, results)
         except Exception as exc:
@@ -645,7 +648,7 @@ class KVCacheStoreLayerSendingThread(KVCacheStoreLayerSendingThreadBase):
             results = require_aligned_batch_results(
                 "batch_copy_put",
                 active_keys,
-                self.m_store.batch_copy_put(active_keys, buffers, sizes, offsets),
+                cast(BlockKeyBatch, self.m_store).batch_copy_put(active_keys, buffers, sizes, offsets),
             )
             _emit_range_debug_event("save", layer_id, active_sizes, active_offsets, results)
             failed_keys = [key for key, result in zip(active_keys, results, strict=True) if result < 0]
@@ -661,7 +664,7 @@ class KVCacheStoreLayerSendingThread(KVCacheStoreLayerSendingThreadBase):
         if active_keys:
             try:
                 commit_results = require_aligned_batch_results(
-                    "batch_commit", active_keys, self.m_store.batch_commit(active_keys)
+                    "batch_commit", active_keys, cast(BlockKeyBatch, self.m_store).batch_commit(active_keys)
                 )
                 _emit_commit_debug_event(layer_id, len(active_keys), commit_results)
             except Exception:
@@ -803,7 +806,7 @@ class KVCacheStoreLayerSendingThread(KVCacheStoreLayerSendingThreadBase):
                 # remotely. Never compensate it with WRITE_FAIL (key removal).
                 for task in transfer_tasks:
                     task.write_finish_keys.clear()
-                finish_results = self.m_store.batch_write_finish(finish_keys, [0] * len(finish_keys))
+                finish_results = cast(GvaBatch, self.m_store).batch_write_finish(finish_keys, [0] * len(finish_keys))
                 if (
                     finish_results is None
                     or len(finish_results) != len(finish_keys)
@@ -933,7 +936,7 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
             with self._load_session_lock:
                 if self._load_abort_event.is_set():
                     return
-                batch_results = self.m_store.batch_copy_get(active_keys, buffers, sizes, offsets)
+                batch_results = cast(BlockKeyBatch, self.m_store).batch_copy_get(active_keys, buffers, sizes, offsets)
             results = require_aligned_batch_results("batch_copy_get", active_keys, batch_results)
             _emit_range_debug_event("load", layer_id, active_sizes, active_offsets, results)
             failed_indices = [index for index, result in zip(active_indices, results, strict=True) if result < 0]

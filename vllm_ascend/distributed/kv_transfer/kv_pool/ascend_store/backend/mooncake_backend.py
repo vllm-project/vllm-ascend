@@ -319,6 +319,7 @@ def _inject_store_qos(extra_config: dict[str, Any] | None) -> None:
 
 class MooncakeBackend(Backend):
     layerwise_data_plane = "block_key"
+    supports_running_prefix_retention = True
     LAYERWISE_SEND_FENCE_BACKLOG = 8
 
     @classmethod

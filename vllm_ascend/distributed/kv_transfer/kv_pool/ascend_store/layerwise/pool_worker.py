@@ -113,7 +113,8 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         # Limit early submission to eager forward with independent KV sources.
         self._enable_early_tail_save = (
             use_layerwise
-            and backend_name == "memcache"
+            and self.layerwise_backend is not None
+            and self.layerwise_backend.supports_early_tail_save
             and not self.has_shared_kv
             and vllm_config.model_config.enforce_eager
         )
@@ -132,7 +133,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         )
         self._dflash_save_pending = False
         if (
-            self.backend_name != "memcache"
+            not self.use_layerwise_transfer
             and not self.use_block_key_layerwise
             and len(self.cacheable_group_ids) != len(self.original_block_size)
         ):

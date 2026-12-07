@@ -58,7 +58,8 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
         if not (
             worker.block_key_hybrid
             and worker.kv_role == "kv_producer"
-            and worker.backend_name == "mooncake"
+            and worker.layerwise_backend is not None
+            and worker.layerwise_backend.supports_running_prefix_retention
             and worker.kv_cache_config is not None
             and worker.cacheable_group_ids
             and supports_bounded_replay(worker.vllm_config.model_config)

@@ -25,6 +25,10 @@ from vllm_ascend.core.kv_cache_compat import (
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     resolve_backend,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.common.compat import (
+    get_num_hash_lookahead_tokens,
+    is_vllm_034,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import AscendStoreCoordinator
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import has_hisparse_cache_layout
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.in_flight_save_blocks import InFlightSaveBlockTracker
@@ -45,7 +49,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     normalize_block_ids_by_group,
     uses_hybrid_kv_cache,
 )
-from vllm_ascend.utils import vllm_version_is
 
 
 def _new_req_prefill_tokens(request: NewRequestData) -> list[int]:
@@ -56,7 +59,7 @@ def _new_req_prefill_tokens(request: NewRequestData) -> list[int]:
     return request.prompt_token_ids
 
 
-if vllm_version_is("0.34.0"):
+if is_vllm_034():
     from vllm.v1.kv_cache_interface import get_mamba_prefill_checkpoint_position
 else:
     from vllm.v1.kv_cache_interface import get_reusable_prefix_length
@@ -110,7 +113,7 @@ class BaseKVPoolScheduler(ABC):
         speculative_config = getattr(vllm_config, "speculative_config", None)
         self.use_eagle = False
         self.use_eagle_block_drop = False
-        if vllm_version_is("0.34.0"):
+        if is_vllm_034():
             use_eagle_fn = getattr(speculative_config, "use_eagle", None)
             self.use_eagle = use_eagle_fn() is True if callable(use_eagle_fn) else False
             use_eagle_block_drop_fn = getattr(speculative_config, "use_eagle_block_drop", None)
@@ -232,7 +235,7 @@ class BaseKVPoolScheduler(ABC):
             use_eagle=self.use_eagle,
             retention_interval=self.retention_interval,
             enable_partial_hash_hits=self.enable_partial_hash_hits,
-            num_hash_lookahead_tokens=0 if vllm_version_is("0.34.0") else self.vllm_config.num_hash_lookahead_tokens,
+            num_hash_lookahead_tokens=get_num_hash_lookahead_tokens(self.vllm_config),
         )
 
     def _floor_to_cache_transfer_granularity(self, token_len: int) -> int:
@@ -251,7 +254,7 @@ class BaseKVPoolScheduler(ABC):
             if not isinstance(kv_cache_spec, MambaSpec):
                 continue
             if getattr(kv_cache_spec, "mamba_cache_mode", None) != "align":
-                if not vllm_version_is("0.34.0"):
+                if not is_vllm_034():
                     raise NotImplementedError(
                         "AscendStore requires prefix caching for Mamba layers. Start vLLM with --enable-prefix-caching."
                     )
@@ -263,7 +266,7 @@ class BaseKVPoolScheduler(ABC):
         return num_mamba_speculative_blocks_by_group
 
     def _max_pool_prefix_tokens(self, num_prompt_tokens: int) -> int:
-        if vllm_version_is("0.34.0"):
+        if is_vllm_034():
             return num_prompt_tokens
         # The lookup may read the final complete stored page and reuse a
         # partial prefix. Reserve the final logit token after the page is found.
@@ -990,7 +993,7 @@ class KVPoolScheduler(BaseKVPoolScheduler):
         hash_block_size = coord.hash_block_size
         # Core drops the Mamba checkpoint whenever EAGLE block drop is on,
         # whichever groups carry the eagle flag.
-        if vllm_version_is("0.34.0"):
+        if is_vllm_034():
             boundary = get_mamba_prefill_checkpoint_position(prompt_tokens, hash_block_size, coord.use_eagle)
         else:
             boundary = get_reusable_prefix_length(prompt_tokens, coord.num_hash_lookahead_tokens, hash_block_size)

@@ -1245,7 +1245,7 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
             if (
                 memory_locations is not None
                 or len(req_meta.block_ids_by_group) > 1
-                or getattr(self.m_store, "strict_get_results", False) is True
+                or self.m_store.strict_get_results is True
             ):
                 if ret is None or len(ret) != len(key_list) or any(r != 0 for r in ret):
                     self._finish_failed_receives([req_meta])

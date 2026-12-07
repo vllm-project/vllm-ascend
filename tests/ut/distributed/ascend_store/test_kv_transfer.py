@@ -66,6 +66,8 @@ from vllm_ascend.utils import vllm_version_is
 
 
 class FakeStore:
+    strict_get_results = False
+
     def __init__(self, exists_result=None):
         self.requires_exists_before_put = True
         self.exists_result = exists_result or []
