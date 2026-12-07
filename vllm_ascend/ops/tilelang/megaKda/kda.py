@@ -4,6 +4,8 @@
 from functools import lru_cache
 from types import SimpleNamespace
 
+from vllm_ascend.device import device_config
+
 from .kda_gate import GATE_TILE_ROWS, gate_projection_program
 from .kda_projection import projection_program
 from .kda_recurrent import small_batch_program
@@ -42,7 +44,17 @@ def compile_gates():
 
 @lru_cache(maxsize=128)
 def compile_middle(
-    eps, lower_bound, layout, tokens, *, single_request, simd, vector_checkpoint, reuse_weights, records_by_request
+    eps,
+    lower_bound,
+    layout,
+    tokens,
+    *,
+    single_request,
+    simd,
+    vector_checkpoint,
+    reuse_weights,
+    records_by_request,
+    strided_history=False,
 ):
     config = SimpleNamespace(
         eps=eps,
@@ -63,6 +75,7 @@ def compile_middle(
             batch_gates=not (single_request and tokens <= 8),
             fast_math=True,
             reuse_weights=reuse_weights,
+            strided_history=strided_history,
         )
     )
 
@@ -166,9 +179,7 @@ class WholeKDA:
 
     @staticmethod
     def supports_tuned_device(device):
-        import torch
-
-        return torch.npu.get_device_name(device) == "Ascend950DT_9581"
+        return device.type == "npu" and device_config.is_950()
 
     @staticmethod
     def allocate(x):
@@ -234,6 +245,12 @@ class WholeKDA:
 
         # Each core can keep its convolution, decay and bias weights across requests.
         reuse_weights = self.atlas_850e and batch in WEIGHT_REUSE_BATCHES_BY_TOKENS.get(tokens, ())
+        conv = self.conv
+        conv_row = self.config[2][1]
+        # Group complete history rows so TileLang can transfer a head across several rows at once.
+        strided_history = self.atlas_850e and batch > 1 and conv_row > 0 and conv.shape[0] % conv_row == 0
+        if strided_history:
+            conv = conv.view(-1, conv_row, 128)
         middle = compile_middle(
             *self.config,
             tokens,
@@ -242,6 +259,7 @@ class WholeKDA:
             vector_checkpoint=self.atlas_850e and batch == 1 and tokens <= 4,
             reuse_weights=reuse_weights,
             records_by_request=self._records_by_request,
+            strided_history=strided_history,
         )
         commit_caches = self._commit_caches if self._records_by_request else ()
         middle(
@@ -249,7 +267,7 @@ class WholeKDA:
             wf,
             wg,
             self.cw,
-            self.conv,
+            conv,
             self.state,
             metadata,
             self.a,
@@ -266,8 +284,11 @@ class WholeKDA:
             compile_projection(8192, 4096, m, 128, 512)(y, self.wo, out)
         else:
             k_group = 0
-            if self.atlas_850e and batch <= 10 and tokens in (1, 6, 10):
-                k_group = 1 if tuned_six_token_batch else 4
+            if self.atlas_850e and batch <= 10:
+                if tuned_six_token_batch:
+                    k_group = 1
+                elif tokens in (1, 6, 10) or (batch >= 9 and tokens == 8):
+                    k_group = 4
             compile_projection(8192, 4096, m, 128, 256 if m <= 304 else 128, k_group=k_group)(y, self.wo, out)
         return out[:rows]
 

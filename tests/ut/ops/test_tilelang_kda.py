@@ -18,6 +18,9 @@ def kda():
     directory = Path(__file__).resolve().parents[3] / "vllm_ascend" / "ops" / "tilelang" / "megaKda"
     package = ModuleType("_test_mega_kda")
     package.__path__ = [str(directory)]
+    ascend = ModuleType("vllm_ascend")
+    ascend.__path__ = [str(directory.parents[2])]
+    ascend._build_info = SimpleNamespace(__device_type__="A5")
     placeholders = {
         name: Mock()
         for name in (
@@ -26,12 +29,33 @@ def kda():
             "tilelang.ascend.language",
         )
     }
-    with patch.dict(sys.modules, {package.__name__: package, **placeholders}):
+    with patch.dict(
+        sys.modules,
+        {package.__name__: package, "vllm_ascend": sys.modules.get("vllm_ascend", ascend), **placeholders},
+    ):
         spec = importlib.util.spec_from_file_location(f"{package.__name__}.kda", directory / "kda.py")
         assert spec is not None and spec.loader is not None
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
     return module
+
+
+@pytest.mark.parametrize(
+    ("device_type", "soc_version", "expected"),
+    [
+        ("npu", "Ascend950DT_9581", True),
+        ("npu", "Ascend950DT_9582", True),
+        ("npu", "Ascend950PR_9579", True),
+        ("npu", "Ascend910B4", False),
+        ("npu", "Ascend910_9382", False),
+        ("cpu", "Ascend950DT_9582", False),
+    ],
+)
+def test_whole_kda_supports_a5_npu(kda, device_type, soc_version, expected):
+    device_config = kda.device_config
+    family = device_config.device_type_from_soc_version(soc_version)
+    with patch.object(device_config, "get_ascend_device_type", return_value=family):
+        assert kda.WholeKDA.supports_tuned_device(SimpleNamespace(type=device_type)) is expected
 
 
 @pytest.fixture
@@ -41,8 +65,9 @@ def operator(kda):
     op.tokens_capacity = 16
     op.atlas_850e = True
     op._records_by_request = False
-    for field in ("win", "wo", "cw", "conv", "state", "a", "dt", "nw", "corr", "kg"):
+    for field in ("win", "wo", "cw", "state", "a", "dt", "nw", "corr", "kg"):
         setattr(op, field, object())
+    op.conv = torch.empty(21, 128, device="meta", dtype=torch.bfloat16)
     op.wf, op.wg = (torch.empty(32, 256, 128, device="meta", dtype=torch.bfloat16) for _ in range(2))
     return op
 
@@ -81,7 +106,11 @@ def operator(kda):
         (7, 4, True, 32, False, 0),
         (7, 6, True, 64, True, 1),
         (9, 6, True, 64, True, 1),
-        (9, 8, True, 80, False, 0),
+        (8, 8, True, 64, False, 0),
+        (9, 8, True, 80, False, 4),
+        (10, 8, True, 80, True, 4),
+        (10, 8, False, 80, True, 0),
+        (11, 8, True, 96, True, 0),
         (10, 6, True, 64, True, 1),
         (10, 6, False, 64, True, 0),
         (11, 6, True, 80, True, 0),
@@ -124,6 +153,7 @@ def test_whole_kda_dispatch(kda, operator, batch, tokens, atlas_850e, tile_rows,
         vector_checkpoint=atlas_850e and batch == 1 and tokens <= 4,
         reuse_weights=reuse_weights,
         records_by_request=False,
+        strided_history=False,
     )
     assert projection.call_count == 2
     assert projection.call_args_list[0].args[:3] == (4096, 24896, tile_rows)
@@ -159,6 +189,30 @@ def test_whole_kda_dispatch(kda, operator, batch, tokens, atlas_850e, tile_rows,
         if workspace_size == 5:
             assert gf._base is workspace[3] and gg._base is workspace[4]
     assert result.shape == (rows, 4096) and result._base is out
+
+
+@pytest.mark.parametrize(
+    ("batch", "atlas_850e", "conv_rows", "strided_history"),
+    [(2, True, 20, True), (2, True, 21, False), (1, True, 20, False), (2, False, 20, False)],
+)
+def test_convolution_history_dispatch(kda, operator, batch, atlas_850e, conv_rows, strided_history):
+    operator.atlas_850e = atlas_850e
+    operator.conv = torch.empty(conv_rows, 128, device="meta", dtype=torch.bfloat16)
+    x = torch.empty(batch * 2, 4096, device="meta", dtype=torch.bfloat16)
+    metadata = torch.empty(3, batch, device="meta", dtype=torch.int32)
+    with (
+        patch.object(kda, "compile_projection"),
+        patch.object(kda, "compile_gates"),
+        patch.object(kda, "compile_middle") as middle,
+    ):
+        operator(x, metadata)
+
+    conv_arg = middle.return_value.call_args.args[4]
+    assert middle.call_args.kwargs["strided_history"] is strided_history
+    if strided_history:
+        assert conv_arg.shape == (conv_rows // 2, 2, 128) and conv_arg._base is operator.conv
+    else:
+        assert conv_arg is operator.conv
 
 
 @pytest.mark.parametrize("records_by_request", [False, True])
@@ -235,6 +289,7 @@ def test_middle_compiles_tilelang_program(kda, single_request, tokens, simd):
         batch_gates=not (single_request and tokens <= 8),
         fast_math=True,
         reuse_weights=not single_request,
+        strided_history=False,
     )
     unselected.assert_not_called()
     compile_tilelang.assert_called_once_with(selected.return_value, target="ascend", execution_backend="tvm_ffi")

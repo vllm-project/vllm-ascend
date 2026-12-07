@@ -39,7 +39,7 @@ Correction and key/gate records are written on the checkpoint page.
 
 ## GLM-5.3-Flash serving
 
-The GLM-5.3-Flash KDA layer uses the verifier on Ascend 950DT (9581) when
+The GLM-5.3-Flash KDA layer uses the verifier on Ascend A5 when
 TileLang and ReplaySSM are enabled. The serving path requires eager
 execution, TP=1, PCP=1, unquantized BF16 KDA projections, and a compatible
 BF16 convolution cache and FP32 checkpoint. It handles pure speculative
@@ -52,8 +52,8 @@ normalized keys and decays used by the Ascend 950 ReplaySSM commit. Packed input
 are reused across layers for the lifetime of one forward context.
 
 The endpoint and gate projections use shared TileLang GEMM kernels. The recurrent
-kernel specializes for the verification length and cache strides. The Ascend
-950DT schedule reuses recurrent weights across requests for batches of 3–5 with
+kernel specializes for the verification length and cache strides. The A5
+schedule reuses recurrent weights across requests for batches of 3–5 with
 2 tokens per request and batches of 2–4 with 5 tokens per request.
 
 ## Graph replay

@@ -481,11 +481,8 @@ def test_glm53_flash_whole_kda_serving_layout(monkeypatch, batch, tokens):
 
     import vllm_ascend.models.glm5next.kda as model_kda
     from vllm_ascend.ops.tilelang.megaKda import dispatch as whole_kda_dispatch
-    from vllm_ascend.ops.tilelang.megaKda.kda import WholeKDA
 
     torch.npu.set_device(0)
-    if not WholeKDA.supports_tuned_device(torch.device("npu", 0)):
-        pytest.skip("The GLM-5.3-Flash verifier is selected on Ascend 950DT")
     config = KDAConfig(batch=batch, tokens=tokens)
     inputs = make_inputs(config, device="npu", seed=2026)
     native = NativeKDAReference(config, inputs)

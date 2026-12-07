@@ -5,7 +5,7 @@
 import tilelang.ascend.language as T
 
 
-def bind_recurrent(compute, B, L, H, D, *, paged, batch_gates, records_by_request):
+def bind_recurrent(compute, B, L, H, D, *, paged, batch_gates, records_by_request, conv_group=None):
     """Define the standalone and request-ordered TileLang signatures."""
     pitch = 3 * H * D + H + 2 * D
     gate_shape = (B * L, H * D) if batch_gates else (H // 2, 2 * D, D)
@@ -14,7 +14,9 @@ def bind_recurrent(compute, B, L, H, D, *, paged, batch_gates, records_by_reques
     kg_shape: tuple[object, ...]
     metadata_shape: tuple[object, ...]
     if paged:
-        cs_shape = (T.dynamic("conv_rows"), D)
+        cs_shape = (
+            (T.dynamic("conv_blocks"), conv_group, D) if conv_group is not None else (T.dynamic("conv_rows"), D)
+        )
         state_shape = (T.dynamic("state_rows"), D)
         corr_shape = (T.dynamic("correction_rows"), D)
         kg_shape = (T.dynamic("kg_rows"), 2 * D)
@@ -80,6 +82,7 @@ def small_batch_program(
     fast_math=False,
     precompute_keys=False,
     page_layout=None,
+    strided_history=False,
 ):
     # Use the hardware FP32 SFU on the measured verify schedules.
     six_token_shape = (c.tokens, c.hidden, c.heads, c.dim) == (6, 4096, 64, 128)
@@ -213,7 +216,10 @@ def small_batch_program(
                 T.copy(P[b * L : (b + 1) * L, 3 * H * D + h : 3 * H * D + h + 1], beta)
                 for q in T.Serial(3):
                     T.copy(P[b * L : (b + 1) * L, (q * H + h) * D : (q * H + h + 1) * D], window[q, 3 : L + 3, :])
-                    if paged:
+                    if strided_history:
+                        offset = Accepted[0, b] * conv_stride + (Accepted[2, b] - 1) * conv_row + q * H + h
+                        T.copy(CS[offset // conv_row : offset // conv_row + 3, offset % conv_row, :], window[q, :3, :])
+                    elif paged:
                         for tap in T.Unroll(3):
                             offset = Accepted[0, b] * conv_stride + (Accepted[2, b] - 1 + tap) * conv_row + q * H + h
                             T.copy(CS[offset, :], window[q, tap, :])
@@ -237,7 +243,13 @@ def small_batch_program(
                     for q, t, j in T.Parallel(3, L, D):
                         conv[q, t, j] = cv[q, t, j] / (1 + T.exp(-cv[q, t, j]))
                 for q in T.Serial(3):
-                    if paged:
+                    if strided_history:
+                        offset = Accepted[0, b] * conv_stride + q * H + h
+                        T.copy(
+                            window[q, 1 : L + 3, :],
+                            CS[offset // conv_row : offset // conv_row + L + 2, offset % conv_row, :],
+                        )
+                    elif paged:
                         for row in T.Unroll(L + 2):
                             offset = Accepted[0, b] * conv_stride + row * conv_row + q * H + h
                             T.copy(window[q, row + 1, :], CS[offset, :])
@@ -557,5 +569,13 @@ def small_batch_program(
                     T.copy(kg, KG[b + 1, h, :, :])
 
     return bind_recurrent(
-        compute, B, L, H, D, paged=paged, batch_gates=batch_gates, records_by_request=paged and records_by_request
+        compute,
+        B,
+        L,
+        H,
+        D,
+        paged=paged,
+        batch_gates=batch_gates,
+        records_by_request=paged and records_by_request,
+        conv_group=conv_row if strided_history else None,
     )
