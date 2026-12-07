@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from contextlib import nullcontext
+from dataclasses import fields
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -26,7 +27,8 @@ def _check_tail(rank, pcp_device_group, tp_device_group, device, kept, num_reqs)
     pcp_group = SimpleNamespace(world_size=2, rank_in_group=pcp, device_group=pcp_device_group)
     base = InputBatch.make_dummy(num_reqs, 16, InputBuffers(2, 16, device), is_padding=False)
     ends = base.query_start_loc_np[1:].copy()
-    global_batch = AscendInputBatch(**vars(base), seq_lens_np=ends)
+    base_fields = {field.name: getattr(base, field.name) for field in fields(InputBatch)}
+    global_batch = AscendInputBatch(**base_fields, seq_lens_np=ends)
     global_batch.has_prefill = True
     global_batch.decode_graph_eligible = False
     # With two requests, the second has eight cached tokens. Absolute positions
