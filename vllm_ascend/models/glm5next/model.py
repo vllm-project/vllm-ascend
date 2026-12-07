@@ -82,7 +82,7 @@ from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
 from vllm_ascend.model_executor.fusion.fused_norm_quant import (
-    fused_rms_norm_quant,
+    fused_norm_quant,
     get_ascend_input_quant_key,
 )
 from vllm_ascend.ops.linear import AscendMergedColumnParallelLinear
@@ -583,7 +583,7 @@ class Glm5NextDecoderLayer(nn.Module):
         if norm_weight is not None:
             key = get_ascend_input_quant_key(norm_linear) if norm_linear is not None else None
             quantized = (
-                fused_rms_norm_quant(key, layer_input, norm_weight, norm_eps, norm_linear)
+                fused_norm_quant(key, layer_input, norm_weight, norm_eps, norm_linear)
                 if (
                     norm_linear is not None
                     and key is not None

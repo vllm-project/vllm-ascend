@@ -176,7 +176,7 @@ def _rms_norm_dynamic_mx_quant(
 
 
 @lru_cache(maxsize=1)
-def _fused_rms_norm_quant_producers():
+def _fused_norm_quant_producers():
     profile = get_current_hardware_profile()
     compilation_config = get_ascend_config().ascend_compilation_config
 
@@ -191,14 +191,14 @@ def _fused_rms_norm_quant_producers():
     return MappingProxyType(producers)
 
 
-def fused_rms_norm_quant(
+def fused_norm_quant(
     key: QuantKey,
     hidden_states: torch.Tensor,
     weight: torch.Tensor,
     epsilon: float,
     linear: LinearBase,
 ) -> PreparedLinearInput | None:
-    producer = _fused_rms_norm_quant_producers().get(key)
+    producer = _fused_norm_quant_producers().get(key)
     if producer is None:
         return None
 
