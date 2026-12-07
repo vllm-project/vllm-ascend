@@ -700,7 +700,7 @@ class PcpOwnerSlabRuntime:
                 "tgid": tgid,
             }
         )
-        failures = [entry.get("error") for entry in endpoints if not entry.get("ok")]
+        failures = [str(entry.get("error", "")) for entry in endpoints if not entry.get("ok")]
         local_error = None
         if failures:
             local_error = PcpOwnerVmmUnavailable("PCP endpoint exchange failed: " + "; ".join(map(str, failures)))
