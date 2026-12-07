@@ -204,6 +204,10 @@ TITLES = {
     "user_guide/deployment_guide/using_mindie_motor.md": {"en": "Using MindIE Motor", "zh": "使用 MindIE Motor"},
     "user_guide/deployment_guide/using_volcano_kthena.md": {"en": "Using Volcano Kthena", "zh": "使用 Volcano Kthena"},
     "user_guide/feature_guide/Ai_QoS_introduction_en.md": {"en": "AI QoS", "zh": "AI QoS"},
+    "user_guide/feature_guide/test.md": {
+        "en": "Short Request First Scheduling",
+        "zh": "短请求优先调度",
+    },
     "user_guide/feature_guide/Fine_grained_TP.md": {"en": "Fine-grained TP", "zh": "细粒度 TP"},
     "user_guide/feature_guide/batch_invariance.md": {"en": "Batch Invariance", "zh": "批次不变性"},
     "user_guide/feature_guide/context_parallel.md": {"en": "Context Parallel", "zh": "上下文并行"},

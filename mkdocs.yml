@@ -304,6 +304,7 @@ nav:
         - user_guide/feature_guide/graph_mode.md
         - user_guide/feature_guide/cpu_binding.md
         - user_guide/feature_guide/Ai_QoS_introduction_en.md
+        - user_guide/feature_guide/test.md
         - user_guide/feature_guide/quantization.md
         - user_guide/feature_guide/sleep_mode.md
         - user_guide/feature_guide/runtime_guard.md
