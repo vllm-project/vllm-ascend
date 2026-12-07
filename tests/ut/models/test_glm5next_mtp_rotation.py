@@ -56,6 +56,23 @@ def test_mtp_rejects_missing_required_rotation():
         model.load_weights(weights)
 
 
+@pytest.mark.parametrize("send_rotation", [False, True])
+def test_mtp_incremental_reload_checks_rotation_at_finish(send_rotation):
+    model = make_mtp(True)
+    rotation = torch.eye(4)
+    model.begin_incremental_checkpoint_load()
+    with patch.object(mtp_module, "fused_moe_make_expert_params_mapping", return_value=[]):
+        model.load_weights([("model.layers.45.enorm.weight", torch.ones(4))])
+        if send_rotation:
+            model.load_weights([("rot.weight", rotation)])
+    if send_rotation:
+        model.process_weights_after_loading()
+        torch.testing.assert_close(model.rot.weight, rotation)
+    else:
+        with pytest.raises(ValueError, match="requires rot.weight"):
+            model.process_weights_after_loading()
+
+
 @pytest.mark.parametrize("use_rotation", [False, True])
 def test_mtp_transforms_target_and_recycled_hidden_states(use_rotation):
     model = make_mtp(use_rotation)

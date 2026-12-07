@@ -480,10 +480,35 @@ class NPUWorker(GPUWorker):
         if is_draft:
             begin_checkpoint = getattr(self.get_draft_model(), "begin_incremental_checkpoint_load", None)
             if begin_checkpoint is not None:
-                begin_checkpoint()
+                try:
+                    begin_checkpoint()
+                except BaseException:
+                    self._end_weight_update(refresh=False)
+                    raise
+
+    def _end_weight_update(self, refresh: bool) -> None:
+        try:
+            super()._end_weight_update(refresh=refresh)
+        finally:
+            if self._weight_update_is_draft:
+                cancel_checkpoint = getattr(self.get_draft_model(), "cancel_incremental_checkpoint_load", None)
+                if cancel_checkpoint is not None:
+                    cancel_checkpoint()
 
     def finish_weight_update(self) -> None:
-        super().finish_weight_update()
+        try:
+            super().finish_weight_update()
+        except BaseException:
+            # v0.34.0 can leave a failed layerwise session open after the
+            # GLM checkpoint validator has already finished.
+            if (
+                self._weight_update_active
+                and self._weight_update_is_draft
+                and vllm_version_is("0.34.0")
+                and getattr(self.get_draft_model(), "cancel_incremental_checkpoint_load", None) is not None
+            ):
+                self._end_weight_update(refresh=False)
+            raise
         self._refresh_recurrent_gate_biases()
 
     def shutdown(self) -> None:

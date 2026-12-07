@@ -333,11 +333,27 @@ class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
         self._incrementally_loaded_weights: set[str] = set()
         self._pending_indexer_wk_fp8 = {}
 
+    def cancel_incremental_checkpoint_load(self) -> None:
+        if hasattr(self, "_incrementally_loaded_weights"):
+            del self._incrementally_loaded_weights
+            self._pending_indexer_wk_fp8.clear()
+
     def process_weights_after_loading(self) -> None:
         # vLLM calls this once all buckets have been applied, for both direct
         # and layerwise reload. Startup has already validated its full load.
-        if (loaded := self.__dict__.pop("_incrementally_loaded_weights", None)) is not None:
+        loaded = getattr(self, "_incrementally_loaded_weights", None)
+        if loaded is None:
+            return
+        try:
+            if self._pending_indexer_wk_fp8:
+                missing = [
+                    f"{layer}.wk.{('weight_scale_inv' if 'weight' in pair else 'weight')}"
+                    for layer, pair in sorted(self._pending_indexer_wk_fp8.items())
+                ]
+                raise ValueError(f"GLM5-Next MTP is missing FP8 indexer checkpoint tensors: {missing}")
             self._validate_checkpoint(loaded)
+        finally:
+            self.cancel_incremental_checkpoint_load()
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         if (quant_config := getattr(self, "quant_config", None)) is not None:
