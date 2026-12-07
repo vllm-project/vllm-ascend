@@ -1,0 +1,4 @@
+pr: 24979
+entries:
+  - category: performance
+    text: Eligible MoE workloads can use fused routed-expert scaling and shared-expert addition even when graph fusion passes do not run.
