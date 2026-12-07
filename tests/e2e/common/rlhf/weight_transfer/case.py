@@ -123,8 +123,6 @@ STEP5_VL_CASE = WeightUpdateModelCase(
     image_prompt=True,
     extra_server_args=(
         "--no-enable-prefix-caching",
-        "--max-model-len",
-        "8192",
         "--max-num-seqs",
         "1",
         "--mm-processor-cache-gb",
