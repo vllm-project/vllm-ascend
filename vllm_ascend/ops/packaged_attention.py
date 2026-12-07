@@ -17,10 +17,6 @@ from functools import cache
 from importlib import import_module
 
 import torch
-from vllm.utils.math_utils import round_up
-
-_QLI_METADATA_ENTRIES_PER_CORE = 8
-_QLI_METADATA_ALIGNMENT = 1024
 
 
 @cache
@@ -36,14 +32,6 @@ def _get_dsl_ops(name: str):
 def _get_cann_qli_ops():
     cann_ops = import_module("cann_ops_transformer.ops")
     return cann_ops.quant_lightning_indexer, cann_ops.quant_lightning_indexer_metadata
-
-
-@cache
-def get_ordinary_qli_metadata_size(device: torch.device) -> int:
-    """Return the ordinary CANN QLI metadata length in int32 elements."""
-    properties = torch.npu.get_device_properties(device)
-    entries = _QLI_METADATA_ENTRIES_PER_CORE * (properties.cube_core_num + properties.vector_core_num)
-    return round_up(entries, _QLI_METADATA_ALIGNMENT)
 
 
 torch.library.define(
@@ -95,8 +83,7 @@ def _quant_lightning_indexer_metadata_fake(
     )
     if device is None:
         device = torch.device("npu", torch.npu.current_device())
-    size = get_ordinary_qli_metadata_size(device) if device.type == "npu" and candidate_topk_blocks == -1 else 1024
-    return torch.empty((size,), dtype=torch.int32, device=device)
+    return torch.empty((1024,), dtype=torch.int32, device=device)
 
 
 @torch.library.register_fake("vllm_ascend::quant_lightning_indexer")
