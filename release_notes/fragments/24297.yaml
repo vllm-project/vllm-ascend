@@ -1,0 +1,6 @@
+pr: 24297
+entries:
+  - category: bugfix
+    text: >-
+      The batch-job-aware scheduler can now admit a fitting first request
+      when its KV reserve covers all free blocks.

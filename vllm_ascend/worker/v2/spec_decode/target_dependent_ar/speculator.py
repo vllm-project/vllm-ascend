@@ -48,7 +48,7 @@ from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAMetadata
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 from vllm_ascend.compilation.updatable_graph import ContextSource, SharedSource
-from vllm_ascend.utils import model_supports_dcp
+from vllm_ascend.utils import model_supports_dcp, vllm_version_is
 from vllm_ascend.worker.dcp_utils import DCPManager
 from vllm_ascend.worker.v2.aclgraph_utils import _get_graph_update_backend
 from vllm_ascend.worker.v2.attn_utils import (
@@ -56,6 +56,7 @@ from vllm_ascend.worker.v2.attn_utils import (
     build_attn_metadata_wrapper,
 )
 from vllm_ascend.worker.v2.input_batch import AscendInputBuffers
+from vllm_ascend.worker.v2.spec_decode.draft_metadata import active_draft_request_count, draft_metadata_request_count
 from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSamplingMixin
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.sparse_kv_offload import SparseKVOffloadMetadata
 
@@ -293,11 +294,12 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         # TODO: Remove this workaround once the supported vLLM version preserves
         # uniform query lengths when rebuilding idle DP dummy batches:
         # https://github.com/vllm-project/vllm/pull/64878.
+        # An eager drafter only needs the agreed padded token count.
         if (
             dummy_run
-            and self.enable_adaptive_verification
             and sync_state is not None
             and sync_state.uniform_token_count is not None
+            and (self.enable_adaptive_verification or self.speculative_config.enforce_eager)
         ):
             sync_state = replace(sync_state, uniform_token_count=None)
         if attn_metadata is not None:
@@ -363,15 +365,20 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         block_tables: BlockTables,
         target_input_buffers: InputBuffers,
         target_attn_groups: list[list[AttentionGroup]],
+        kernel_block_sizes: list[int] | None = None,
     ) -> None:
         # Initialize the draft attention backend with its PCP=1 config.
         with set_current_vllm_config(self.attn_vllm_config):
+            assert kernel_block_sizes is not None or vllm_version_is("0.34.0"), (
+                "kernel_block_sizes is required by vLLM main"
+            )
             super().set_attn(
                 model_state,
                 kv_cache_config,
                 block_tables,
                 target_input_buffers,
                 target_attn_groups,
+                **({} if vllm_version_is("0.34.0") else {"kernel_block_sizes": kernel_block_sizes}),
             )
 
             # Use the first executable draft attention layer as the architecture
@@ -489,7 +496,10 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         """
         if batch_desc.cg_mode == CUDAGraphMode.FULL:
             assert self.decode_cudagraph_manager is not None
-            self.decode_cudagraph_manager.run_fullgraph(batch_desc)
+            # An idle-DP dummy batch carries more target rows than the draft
+            # decode prepared; publish the prepared count for the replay.
+            with draft_metadata_request_count(self, num_reqs, reset_fia_lengths=False):
+                self.decode_cudagraph_manager.run_fullgraph(batch_desc)
             return
         # vLLM #60335 added `num_speculative_steps` on main.
         super()._multi_step_decode(
@@ -616,12 +626,14 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         if is_draft_model_prefill:
             return [attn_metadata]
 
+        assert self.input_batch is not None
+        num_reqs = active_draft_request_count(self)
+
         draft_attn_metadatas = self._init_decode_draft_attn_metadatas(attn_metadata, num_reqs_padded)
 
         for i, per_step_attn_metadata in enumerate(draft_attn_metadatas):
             step = i + 1
-            assert self.input_batch is not None
-            self._update_decode_attn_metadata(per_step_attn_metadata, step, self.input_batch.num_reqs)
+            self._update_decode_attn_metadata(per_step_attn_metadata, step, num_reqs)
 
         return draft_attn_metadatas
 
@@ -643,13 +655,14 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         # and query layout describe the same padded batch as the sequence lengths.
         if self.attn_architecture in ("GQA", "MLA"):
             assert self.input_batch is not None
+            num_reqs = active_draft_request_count(self)
             attn_metadata = self._build_uniform_attn_metadata(
                 batch_desc=BatchExecutionDescriptor(
                     cg_mode=CUDAGraphMode.FULL,
                     num_tokens=num_reqs_padded,  # decode: 1 token/req
                     num_reqs=num_reqs_padded,
                 ),
-                num_reqs=self.input_batch.num_reqs,
+                num_reqs=num_reqs,
                 num_query_per_req=1,
                 seq_lens_cpu_upper_bound=self.input_batch.seq_lens_cpu_upper_bound,
                 step=1,
@@ -770,7 +783,7 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
                 )
             return prefill_fia_params
         assert self.input_batch is not None
-        num_reqs = self.input_batch.num_reqs
+        num_reqs = active_draft_request_count(self)
         query_start_loc = list(range(1, num_reqs_padded + 1))
         fia_params: list[dict[str, Any]] = []
         for step in range(1, self.num_speculative_steps):
@@ -802,7 +815,7 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         assert not is_draft_model_prefill
         assert self.input_batch is not None
         parallel_config = self.draft_vllm_config.parallel_config
-        num_reqs = self.input_batch.num_reqs
+        num_reqs = active_draft_request_count(self)
         fia_params: list[dict[str, Any]] = []
         for step in range(1, self.num_speculative_steps):
             seq_lens = [

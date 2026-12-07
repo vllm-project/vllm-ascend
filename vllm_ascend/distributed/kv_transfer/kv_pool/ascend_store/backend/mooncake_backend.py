@@ -152,10 +152,14 @@ _SSD_PREFETCH_KNOB_KEYS = ("ssd_prefetch_cooldown_sec", "ssd_prefetch_dedup_ttl_
 
 
 def _resolve_ssd_prefetch(config: "MooncakeStoreConfig", contribute_memory: bool) -> SsdPrefetchConf:
-    """Decide everything about SSD prefetch in one place; every gate warns and
-    disables instead of failing service startup."""
-    # A node that never prefetches may still run a promotion delegated by a
-    # remote peer, so the knobs go whenever this node contributes SSD.
+    """Resolve prefetch for both requesting clients and local SSD holders.
+
+    A requester needs its own prefetch runtime to find and contact remote SSD
+    holders, even when it contributes no segment or local SSD storage. Every
+    enabled client must use config-dict setup to initialize that runtime.
+    """
+    # Only local SSD holders receive throttle overrides. Requesting clients
+    # without local SSD offload retain Mooncake's per-client defaults.
     knobs: dict[str, object] = {}
     if contribute_memory and config.enable_ssd_offload and _mooncake_supports_exist_prefetch():
         for key in _SSD_PREFETCH_KNOB_KEYS:
@@ -163,13 +167,8 @@ def _resolve_ssd_prefetch(config: "MooncakeStoreConfig", contribute_memory: bool
             if value is not None:
                 knobs[key] = value
 
-    enabled = contribute_memory and getattr(config, "enable_ssd_prefetch", False)
-    if enabled and not config.enable_ssd_offload:
-        logger.warning(
-            "enable_ssd_prefetch is true but SSD offload is disabled; prefetch has no effect without SSD offload."
-        )
-        enabled = False
-    elif enabled and not _mooncake_supports_exist_prefetch():
+    enabled = bool(getattr(config, "enable_ssd_prefetch", False))
+    if enabled and not _mooncake_supports_exist_prefetch():
         logger.warning(
             "enable_ssd_prefetch is true, but the installed Mooncake does not support ExistOptions on "
             "batch_is_exist / is_exist (kvcache-ai/Mooncake#4272; concept from RFC #2213). Upgrade Mooncake "
@@ -346,10 +345,8 @@ class MooncakeBackend(Backend):
                 "Mooncake block-key layerwise supports PCP or DCP, not both; unsupported "
                 f"prefill_context_parallel_size={pcp_size}, decode_context_parallel_size={dcp_size}"
             )
-        if (pcp_size > 1 or dcp_size > 1) and (getattr(vllm_config, "additional_config", None) or {}).get(
-            "enable_kvpp", False
-        ):
-            raise ValueError("Mooncake layerwise context parallelism does not support enable_kvpp layer-sharded caches")
+        if dcp_size > 1 and (getattr(vllm_config, "additional_config", None) or {}).get("enable_kvpp", False):
+            raise ValueError("Mooncake layerwise DCP does not support enable_kvpp layer-sharded caches")
         if dcp_size > 1:
             mooncake_layerwise.validate_dcp_groups(kv_cache_config)
             model_config = getattr(vllm_config, "model_config", None)
@@ -663,7 +660,9 @@ class MooncakeBackend(Backend):
         """Delete every object on the Mooncake master. The client stays open."""
         if not self._store_initialized or self.store is None:
             return
-        self.store.remove_all(force=True)
+        removed_count = self.store.remove_all(force=True)
+        if removed_count < 0:
+            raise RuntimeError(f"Mooncake remove_all failed with code {removed_count}")
 
     def batch_is_readable(self, keys: list[str]) -> list[bool]:
         """Map committed Mooncake objects to the common readability contract."""
