@@ -1,20 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
-"""Ascend capture eligibility and per-rank checks for replay after sleep."""
+"""Capture eligibility for sleep-managed ACL graphs."""
 
-from collections.abc import Callable, Hashable, Iterable
-from dataclasses import dataclass
 from typing import Any
 
 import torch
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
-from vllm.distributed.parallel_state import get_world_group
-from vllm.logger import logger
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-from vllm_ascend.device_allocator.camem import CaMemAllocator
 
 # Keep the default off for other model implementations, including subclasses
 # registered by external plugins. Qwen2 uses Transformers on newer vLLM pins.
@@ -89,141 +84,3 @@ def reuse_unsupported_reason(config: VllmConfig, runner: Any) -> str | None:
     if backends != {"vllm_ascend.attention.attention_v1"}:
         return "attention_backend_not_validated"
     return None
-
-
-@dataclass(frozen=True)
-class _GraphResources:
-    model_id: int
-    graphs: dict[Hashable, int]
-    pool_id: tuple[int, int]
-    allocations: dict[int, int]
-    communicators: frozenset[tuple[int, int]]
-
-
-def _mapped_graph_resources(runner: Any, allocator: CaMemAllocator, groups: Iterable) -> _GraphResources | None:
-    """Read the live graph pool and its mapped virtual addresses."""
-    manager = getattr(runner, "cudagraph_manager", None)
-    if manager is None:
-        return None
-    pool_id = getattr(manager, "sleep_graph_pool_id", None)
-    pools = allocator.allocator_and_pools.get("cudagraph", ())
-    if pool_id is None or len(pools) != 1 or pools[0][0].id != pool_id or not manager.graphs:
-        return None
-
-    allocations = {}
-    for address, data in allocator.pointer_to_data.items():
-        if data.tag == "cudagraph":
-            if data.is_asleep or data.handle[2] != address or data.handle[1] <= 0:
-                return None
-            allocations[address] = data.handle[1]
-    if not allocations:
-        return None
-
-    return _GraphResources(
-        model_id=id(runner.model),
-        graphs={desc: id(graph) for desc, graph in manager.graphs.items()},
-        pool_id=pool_id,
-        allocations=allocations,
-        communicators=frozenset((id(group), id(group.device_group)) for group in groups),
-    )
-
-
-class SleepGraphReuse:
-    """Own the sleep transaction; never expose a partly restored graph for replay."""
-
-    def __init__(self, config: VllmConfig, runner_getter: Callable[[], Any]):
-        self.config = config
-        self.runner_getter = runner_getter
-        self.state = "READY"
-        self.pending_tags: set[str] = set()
-        self.resources: _GraphResources | None = None
-        self.level: int | None = None
-        self.reason: str | None = "not_slept"
-
-    @staticmethod
-    def unanimous(local: bool) -> bool:
-        if not torch.distributed.is_initialized() or torch.distributed.get_world_size() == 1:
-            return local
-        world = get_world_group()
-        votes = [None] * torch.distributed.get_world_size(group=world.cpu_group)
-        torch.distributed.all_gather_object(votes, local, group=world.cpu_group)
-        return all(vote is True for vote in votes)
-
-    def allow_sleep(self, level: int) -> bool:
-        self.require_healthy()
-        if self.state == "ASLEEP" and self.level == level:
-            return False
-        if self.state != "READY":
-            raise RuntimeError(f"Cannot sleep from graph-reuse state {self.state}")
-        return True
-
-    def require_healthy(self) -> None:
-        if self.state == "CLOSED":
-            raise RuntimeError("Sleep graph worker is closed; restart the worker before inference")
-        if self.state == "ERROR":
-            raise RuntimeError("Sleep graph recovery failed; restart the worker before inference")
-
-    def prepare_sleep(self, level: int, groups: Iterable) -> bool:
-        resources = None
-        resident = False
-        try:
-            runner = self.runner_getter()
-            self.reason = reuse_unsupported_reason(self.config, runner)
-            allocator = CaMemAllocator.get_instance()
-            if self.reason is None:
-                resources = _mapped_graph_resources(runner, allocator, groups)
-                if resources is None:
-                    self.reason = "graph_pool_not_ready"
-            else:
-                manager = getattr(runner, "cudagraph_manager", None)
-                # Unvalidated configurations use the ordinary capture pool.
-                resident = (
-                    getattr(manager, "sleep_graph_pool_id", None) is None
-                    and not allocator.allocator_and_pools.get("cudagraph")
-                    and not any(data.tag == "cudagraph" for data in allocator.pointer_to_data.values())
-                )
-        except Exception:
-            logger.exception("Could not check the ACL graph pool before sleep")
-            self.reason = "graph_pool_check_failed"
-        offloading = self.unanimous(resources is not None)
-        if offloading:
-            self.reason = "eligible"
-        elif not self.unanimous(resident):
-            self.reason = self.reason or "peer_graph_pool_not_ready"
-            self.state = "ERROR"
-            raise RuntimeError(f"Cannot verify the ACL graph pool on every rank ({self.reason}); restart all workers")
-        self.resources = resources if offloading else None
-        self.level = level
-        self.pending_tags = {"weights", "kv_cache"}
-        self.state = "ASLEEP"
-        logger.info("Sleep graph decision=%s reason=%s", "offload" if offloading else "keep_resident", self.reason)
-        return offloading
-
-    def complete_after(self, tags: list[str] | None) -> bool:
-        return tags is None or not self.pending_tags.difference(tags)
-
-    def note_restored(self, tags: list[str] | None) -> None:
-        if tags is None:
-            self.pending_tags.clear()
-        else:
-            self.pending_tags.difference_update(tags)
-        self.state = "PARTIAL" if self.pending_tags else "RESTORING"
-
-    def can_replay(self, groups: Iterable) -> bool:
-        try:
-            runner = self.runner_getter()
-            resources = _mapped_graph_resources(runner, CaMemAllocator.get_instance(), groups)
-            valid = (
-                resources is not None
-                and self.resources == resources
-                and reuse_unsupported_reason(self.config, runner) is None
-            )
-        except Exception:
-            logger.exception("Could not check the restored ACL graph pool")
-            valid = False
-        return self.unanimous(valid)
-
-    def finish(self) -> None:
-        self.state = "READY"
-        self.resources = None
-        logger.info("Sleep graph wake completed: decision=%s", self.reason)

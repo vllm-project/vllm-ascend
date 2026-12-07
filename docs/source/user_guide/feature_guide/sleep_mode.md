@@ -108,17 +108,12 @@ their HCCL communicators alive. The capture pool lives until worker shutdown.
 
 - **At capture**, supported configurations allocate their graph pages in the
   CaMem graph pool. Other configurations use the ordinary resident pool.
-- **Before sleep**, all ranks agree on the capture decision. Each rank checks
-  its captured graphs, CaMem pool and mapped virtual addresses before CaMem
-  copies the graph pages to pinned host memory and unmaps them. A failed check
-  or a disagreement stops sleep before buffers are unregistered.
-- **On wake**, CaMem restores the requested allocations. With a staged level-2
-  wake, restore weights, reload them in place, then wake KV. Inference resumes
-  after all ranks confirm that the existing graphs, graph pool, virtual
-  addresses and communicators are ready. The next decode replays those graphs.
-- **If restoration or verification fails**, wake raises an error. Restart the
-  worker before serving further requests. Wake never captures a replacement graph
-  in this mode.
+- **During sleep**, CaMem copies eligible graph pages to pinned host memory and
+  releases their NPU mappings. Graphs captured in the ordinary pool stay resident.
+- **On wake**, CaMem restores allocations at their original virtual addresses.
+  For a staged level-2 wake, restore weights, reload them in place, then wake
+  KV. The next decode replays the original graphs. Restore exceptions propagate
+  through the worker RPC.
 
 Graph offload requires both a Qwen2, Qwen3 or Qwen3 MoE text configuration and
 its matching validated runtime implementation. Custom model implementations use
@@ -126,7 +121,7 @@ the resident pool. Eligible runs use A5 MRV2, BF16, the Ascend `attention_v1` ba
 `[1, 2, 4, 8]`, and tensor parallel size 1 or 2. Expert parallelism, MLA,
 multimodal models, speculative decoding, LoRA, quantization, weight offload,
 transfer connectors, PP/CP/DP parallelism, dynamic EPLB and super kernels keep
-graph pages resident. The decision and its reason are logged at sleep.
+graph pages resident.
 
 ## Prepare Model Weights
 

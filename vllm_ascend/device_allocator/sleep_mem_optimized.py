@@ -20,72 +20,23 @@ from __future__ import annotations
 
 from collections.abc import Callable, MutableMapping
 from dataclasses import fields
-from functools import wraps
-from threading import RLock
 from typing import Any
 
 import torch
 from vllm.config import VllmConfig, set_current_vllm_config
-from vllm.device_allocator.sleep_mode_backend import SleepModeBackend
 from vllm.distributed.parallel_state import _groups, get_world_group, init_model_parallel_group
 from vllm.logger import logger
 from vllm.utils.mem_constants import GiB_bytes
 
 from vllm_ascend.compilation import acl_graph
-from vllm_ascend.device_allocator.camem import CaMemAllocator
-from vllm_ascend.device_allocator.graph_reuse import SleepGraphReuse
-from vllm_ascend.device_allocator.sleep_mode_backend import CaMemBackend
 from vllm_ascend.utils import SLEEP_LIFECYCLE_ANCHOR_GROUP_NAME
 
 
-def serialized_sleep_transition(method):
-    """Serialize control RPCs, including allocator and buffer restoration."""
-
-    @wraps(method)
-    def wrapped(worker, *args, **kwargs):
-        manager = getattr(worker, "sleep_wakeup_manager", None)
-        if not isinstance(manager, SleepWakeupManager) or manager.graph_reuse is None:
-            return method(worker, *args, **kwargs)
-        with manager.transition_lock:
-            try:
-                return method(worker, *args, **kwargs)
-            except Exception:
-                manager.graph_reuse.state = "ERROR"
-                raise
-
-    return wrapped
-
-
-def serialized_model_execution(method):
-    """Drain enqueued work before sleep and reject work during partial wake."""
-
-    @wraps(method)
-    def wrapped(worker, *args, **kwargs):
-        manager = getattr(worker, "sleep_wakeup_manager", None)
-        if not isinstance(manager, SleepWakeupManager) or manager.graph_reuse is None:
-            return method(worker, *args, **kwargs)
-        with manager.transition_lock:
-            if manager.graph_reuse.state != "READY":
-                raise RuntimeError(f"Inference is unavailable during sleep graph state {manager.graph_reuse.state}")
-            return method(worker, *args, **kwargs)
-
-    return wrapped
-
-
 class SleepWakeupManager:
-    def __init__(
-        self,
-        vllm_config: VllmConfig,
-        worker: Any,
-        model_runner_getter: Callable[[], Any],
-        *,
-        graph_reuse_enabled: bool = False,
-    ):
+    def __init__(self, vllm_config: VllmConfig, worker: Any, model_runner_getter: Callable[[], Any]):
         self.acl_graph = AclGraphSleepWakeupManager(vllm_config, model_runner_getter)
         self.hccl = HcclSleepWakeupManager(vllm_config, worker)
         self._model_runner_getter = model_runner_getter
-        self.transition_lock = RLock()
-        self.graph_reuse = SleepGraphReuse(vllm_config, model_runner_getter) if graph_reuse_enabled else None
 
     @staticmethod
     def _measure_memory_released(cleanup: Callable[[], None]) -> int:
@@ -94,26 +45,8 @@ class SleepWakeupManager:
         free_bytes_after_cleanup = torch.npu.mem_get_info()[0]
         return max(free_bytes_after_cleanup - free_bytes_before_cleanup, 0)
 
-    def shutdown(self) -> None:
-        """Retire graph owners before the worker releases the allocator's pools."""
-        if self.graph_reuse is not None:
-            self.graph_reuse.state = "CLOSED"
-            self.graph_reuse.resources = None
-        torch.npu.synchronize()
-        self.acl_graph.sleep()
-        manager = getattr(self._model_runner_getter(), "cudagraph_manager", None)
-        if manager is not None:
-            manager.hidden_states = None
-            manager.aux_hidden_states = []
-
-    def sleep(self, level: int = 1, *, backend: SleepModeBackend | None = None) -> None:
+    def sleep(self) -> None:
         model_runner = self._model_runner_getter()
-        if self.graph_reuse is not None:
-            if not isinstance(backend, CaMemBackend):
-                raise RuntimeError("ACL graph offload requires the CaMem sleep backend")
-            # Both offloaded and resident graphs retain their captured HCCL groups.
-            self.graph_reuse.prepare_sleep(level, self.hccl.iter_alive_group_coordinators())
-            return
         free_bytes_before_cleanup = torch.npu.mem_get_info()[0]
         if model_runner.use_aclgraph:
             self.acl_graph.sleep()
@@ -125,42 +58,7 @@ class SleepWakeupManager:
             free_mem / GiB_bytes,
         )
 
-    def restore_graph_resources(
-        self, backend: SleepModeBackend, tags: list[str] | None, reregister_buffer: Callable[[], None]
-    ) -> None:
-        reuse = self.graph_reuse
-        assert reuse is not None
-        if not isinstance(backend, CaMemBackend):
-            raise RuntimeError("ACL graph offload requires the CaMem sleep backend")
-        final = reuse.complete_after(tags)
-        restore_error = None
-        try:
-            backend.resume(tags)
-            if final and any(data.is_asleep for data in CaMemAllocator.get_instance().pointer_to_data.values()):
-                raise RuntimeError("CaMem still has asleep allocations after final resume")
-            if tags is None or "kv_cache" in tags:
-                reregister_buffer()
-        except Exception as error:
-            restore_error = error
-            logger.exception("Sleep allocation restore failed on this rank")
-        if not reuse.unanimous(restore_error is None):
-            reuse.state = "ERROR"
-            raise RuntimeError(
-                "Sleep allocation restore failed on at least one rank; restart all workers"
-            ) from restore_error
-        self.wakeup(tags)
-
     def wakeup(self, tags: list[str] | None = None) -> None:
-        reuse = self.graph_reuse
-        if reuse is not None:
-            reuse.note_restored(tags)
-            if reuse.pending_tags:
-                return
-            if reuse.resources is not None and not reuse.can_replay(self.hccl.iter_alive_group_coordinators()):
-                reuse.state = "ERROR"
-                raise RuntimeError("Restored ACL graph resources changed; restart all workers before inference")
-            reuse.finish()
-            return
         self.hccl.wakeup()
         model_runner = self._model_runner_getter()
         if model_runner.use_aclgraph:

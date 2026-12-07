@@ -271,8 +271,7 @@ def worker_constructor(monkeypatch):
     )
     sleep_manager = SimpleNamespace()
 
-    def make_sleep_manager(config, worker, getter, *, graph_reuse_enabled=False):
-        assert not graph_reuse_enabled
+    def make_sleep_manager(config, worker, getter):
         events.append("sleep_manager")
         sleep_manager.worker = worker
         sleep_manager.get_runner = getter
@@ -310,7 +309,7 @@ def construct_worker(setup, worker_class=None, cache_dtype="auto"):
     import torch
 
     config = SimpleNamespace(
-        model_config=SimpleNamespace(dtype=torch.float16, enable_sleep_mode=False),
+        model_config=SimpleNamespace(dtype=torch.float16),
         cache_config=SimpleNamespace(cache_dtype=cache_dtype),
         parallel_config=SimpleNamespace(
             enable_fault_tolerance=False, world_size=1, tensor_parallel_size=1, prefill_context_parallel_size=1

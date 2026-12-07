@@ -1,5 +1,5 @@
 pr: 20427
 entries:
   - category: feature
-    text: Added opt-in in-place ACL graph restoration after sleep for validated A5 MRV2 BF16 Qwen configurations, with capture-time pool selection, resident graphs on unsupported configurations, and a restart required if graph pool validation or restoration fails.
+    text: Added opt-in in-place ACL graph restoration after sleep for validated A5 MRV2 BF16 Qwen configurations, with capture-time pool selection, resident graphs on unsupported configurations.
     hardware: [A5]

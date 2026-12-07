@@ -124,7 +124,6 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         self.update_stream = self.model_runner.update_stream
         expert_offload.prepare_graph_capture(self, super().needs_capture)
         self.capture_sizes = collect_sorted_captured_token_sizes(self._capture_descs)
-        self.sleep_graph_pool_id: tuple[int, int] | None = None
         if super().needs_capture():
             set_graph_params(self.capture_sizes)
 
@@ -235,11 +234,10 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         # Supply the NPU pool ID to the existing capture implementation.
         pool_context = CaMemAllocator.get_instance().cudagraph_pool() if reusable else nullcontext(self.pool)
         original_pool = self.pool
-        self.sleep_graph_pool_id = None
         try:
             with pool_context as pool, communicator_switch():
                 self.pool = pool
-                result = super().capture(
+                return super().capture(
                     model,
                     model_state,
                     input_buffers,
@@ -252,9 +250,6 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
                     lora_capture_hook=lora_capture_hook,
                     progress_bar_desc=progress_bar_desc,
                 )
-                if reusable and self.graphs:
-                    self.sleep_graph_pool_id = pool
-                return result
         finally:
             self.pool = original_pool
             # Input preparation can fail before ModelWithContext.forward runs.
