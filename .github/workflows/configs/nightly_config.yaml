@@ -298,7 +298,7 @@ a5:
         config_file_path: Kimi-K3-W4A8-E256-A5.yaml
         config_base_path: tests/SIT/cases/models/configs/Kimi
       - name: qwen3.6-27B-w8a8c8-A5
-        os: linux-aarch64-a5-8
+        os: linux-aarch64-a5-wlcb002-8
         config_file_path: qwen3.6-27B-w8a8c8-A5.yaml
         config_base_path: tests/SIT/cases/models/configs/Qwen
       - name: qwen3.6-35B-W4A8-A5
