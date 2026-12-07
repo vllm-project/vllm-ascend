@@ -337,6 +337,8 @@ def _fused_qkv_conv1d(
 
 
 class Glm5NextLinearAttention(GatedDeltaNetAttention):
+    # The cache planner sizes the physical pages shared by KDA and MLA.
+    defer_hybrid_cache_alignment = True
     use_contiguous_conv_indices = True
     use_shared_conv_output = True
     # Ascend RecoverSSM only implements the Triton commit path; the upstream

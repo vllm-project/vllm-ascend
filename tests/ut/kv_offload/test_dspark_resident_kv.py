@@ -245,7 +245,10 @@ def test_worker_registers_draft_ownership_before_sfa_or_layerwise_connector_cons
     worker.model_runner = SimpleNamespace(
         speculator=SimpleNamespace(draft_attn_layer_names={"draft.attn"}), initialize_kv_cache=Mock()
     )
-    cache_config = SimpleNamespace(has_mamba_layers=False, needs_kv_cache_zeroing=False)
+    worker.cache_config = SimpleNamespace()
+    cache_config = SimpleNamespace(
+        has_mamba_layers=False, needs_kv_cache_zeroing=False, hash_block_size=128, cache_hit_alignment_tokens=128
+    )
     enabled = method == "dspark" and (
         connector == "SfaRemoteD2HConnector"
         or connector in ("AscendStoreConnector", "MooncakeConnectorStoreV1", "MultiConnector")
