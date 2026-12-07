@@ -31,12 +31,6 @@ if not vllm_version_is("0.34.0"):
     from vllm.v1.kv_cache_interface import KVCacheGroup
 
 
-class PairedSFACacheTensor(KVCacheTensor):
-    """Each block ID owns all its components within one physical page."""
-
-    uses_contiguous_cache_components = False
-
-
 def _draft_layer_specs(groups):
     """Return local draft specs; empty PP-local groups allocate no tensors."""
     result = {}
@@ -204,7 +198,7 @@ def paired_sfa_cache_config(
     # Recurrent groups overlay the target MLA region. Their block IDs are
     # disjoint, while indexer and draft layers always own separate regions.
     tensors = [
-        PairedSFACacheTensor(
+        KVCacheTensor(
             size=backing_size,
             layers=main_mla_names,
             offset=0,
@@ -225,7 +219,7 @@ def paired_sfa_cache_config(
     offset = num_main_slots * main_layer_size
     indexer_layer_size = indexer_page_size * num_blocks
     tensors.append(
-        PairedSFACacheTensor(
+        KVCacheTensor(
             size=backing_size,
             layers=indexer_names,
             offset=offset,
