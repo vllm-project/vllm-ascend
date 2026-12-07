@@ -448,6 +448,17 @@ def _find_path(default: Path, relative_candidates: tuple[str, ...]) -> Path | No
     return None
 
 
+def _find_executable(default: Path, relative_candidates: tuple[str, ...]) -> Path | None:
+    if default.is_file() and os.access(default, os.X_OK):
+        return default
+    for root in _candidate_roots():
+        for relative in relative_candidates:
+            candidate = root / relative
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return candidate
+    return None
+
+
 def _ascend_driver_dir() -> Path | None:
     default = Path("/usr/local/Ascend/driver")
     if default.is_dir():
@@ -505,13 +516,7 @@ def find_hccn_tool() -> str | None:
     executable = shutil.which("hccn_tool")
     if executable:
         return executable
-    driver_dir = _ascend_driver_dir()
-    if driver_dir:
-        for relative in ("tools/hccn_tool", "bin/hccn_tool"):
-            candidate = driver_dir / relative
-            if candidate.is_file() and os.access(candidate, os.X_OK):
-                return str(candidate)
-    resolved_candidate = _find_path(
+    resolved_candidate = _find_executable(
         Path("/usr/local/Ascend/driver/tools/hccn_tool"),
         ("driver/tools/hccn_tool", "driver/bin/hccn_tool"),
     )
@@ -1184,7 +1189,7 @@ def probe_yuanrong_runtime() -> dict[str, Any]:
     dscli_error = "dscli is not available"
     if dscli:
         dscli_rc, dscli_output, dscli_error = run_cmd([dscli, "--version"], timeout=15)
-    import_text = import_output or import_error
+    import_text = (import_error or import_output) if import_rc != 0 else (import_output or import_error)
     import_diagnostic = next(
         (line.strip() for line in reversed(import_text.splitlines()) if line.strip()),
         import_text,
@@ -1247,7 +1252,16 @@ def probe_ssd_storage(path_text: str, backend: str) -> dict[str, Any]:
         return result
     try:
         data = json.loads(out)
-        devices = data.get("blockdevices", [])
+        devices: list[dict[str, Any]] = []
+        stack = list(data.get("blockdevices", []))
+        while stack:
+            item = stack.pop()
+            if not isinstance(item, dict):
+                continue
+            devices.append(item)
+            children = item.get("children")
+            if isinstance(children, list):
+                stack.extend(children)
         expected_path = os.path.realpath(path)
         selected = next(
             (item for item in devices if item.get("path") and os.path.realpath(item["path"]) == expected_path),

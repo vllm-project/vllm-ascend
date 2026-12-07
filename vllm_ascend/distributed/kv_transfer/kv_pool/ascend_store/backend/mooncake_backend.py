@@ -424,6 +424,10 @@ class MooncakeBackend(Backend):
         self.device_id = torch.npu.current_device()
 
         self.store: Any | None = None
+        # Only device regions registered directly with this store. GlobalTE
+        # releases and restores its own registrations in the worker hooks.
+        self._device_regions: dict[int, int] = {}
+        self._released_regions: set[int] = set()
         self.local_seg: str | None = None
         self._use_fabric_mem = os.getenv("ASCEND_ENABLE_USE_FABRIC_MEM", "0") == "1"
         # ASCEND_GLOBAL_RESOURCE_CONFIG: dual-protocol / RoCE Store path where the store
@@ -638,10 +642,32 @@ class MooncakeBackend(Backend):
                         size,
                         ret,
                     )
+                else:
+                    self._device_regions[ptr] = size
         elif not self._use_fabric_mem:
             local_hostname = get_ip()
             global_te.get_transfer_engine(local_hostname, device_name=None)
             global_te.register_buffer(ptrs, sizes)
+
+    def unregister_kv_caches(self) -> None:
+        for ptr in self._device_regions:
+            if ptr in self._released_regions:
+                continue
+            assert self.store is not None
+            ret = self.store.unregister_buffer(ptr)
+            if ret != 0:
+                raise RuntimeError(f"Mooncake unregister_buffer failed for {ptr:#x} with code {ret}")
+            self._released_regions.add(ptr)
+
+    def restore_kv_caches(self) -> None:
+        for ptr, size in self._device_regions.items():
+            if ptr not in self._released_regions:
+                continue
+            assert self.store is not None
+            ret = self.store.register_buffer(ptr, size)
+            if ret != 0:
+                raise RuntimeError(f"Mooncake register_buffer failed for {ptr:#x} with code {ret}")
+            self._released_regions.remove(ptr)
 
     def exists(self, keys: list[str]) -> list[int]:
         if self._lazy_init and not self._store_initialized:
