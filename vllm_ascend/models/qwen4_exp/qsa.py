@@ -14,6 +14,7 @@
 
 """Ascend QSA owner for Qwen3.8-Flash-Next."""
 
+import importlib
 import math
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
@@ -57,7 +58,9 @@ from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.ops.linear import AscendMergedColumnParallelLinear
 
 try:
-    from vllm_ascend.ops.triton.qwen4_exp import qsa_rmsnorm_mrope as _qsa_rmsnorm_mrope  # noqa: F401
+    _qsa_rmsnorm_mrope = importlib.import_module(
+        "vllm_ascend.ops.triton.qwen4_exp.qsa_rmsnorm_mrope"
+    )
 except ModuleNotFoundError as exc:
     if exc.name != "vllm_ascend.ops.triton.qwen4_exp.qsa_rmsnorm_mrope":
         raise
