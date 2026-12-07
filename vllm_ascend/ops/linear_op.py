@@ -474,7 +474,7 @@ def get_parallel_op(disable_tp, prefix, layer, direct):
         # must not force replication here.
         if shared_expert_dp_enabled():
             return None, 0, 1
-        return None, get_tp_group().rank_in_group, get_tp_group().world_size
+        # Otherwise the shared expert uses the standard TP group below.
     elif disable_tp:
         return None, 0, 1
     elif direct == "row":
