@@ -1465,3 +1465,19 @@
 #       to it and remove this guard. Verify preserved bytes and owner/follower
 #       initialization, including when dummy_weight_value is also set.
 #
+# * worker/patch_engram_reload_skip.py:
+#   Target: vllm.model_executor.model_loader.reload.meta.SKIP_MODULES.
+#   Why: A CPU-offloaded DeepSeek-V4.1 Engram table lives in registered host memory.
+#        The layerwise reload captures it to the meta device and materializes it on
+#        the device again, which is a 22.89 GiB-per-rank allocation on top of the
+#        host range - an OOM at the released table sizes. The released pins have no
+#        per-module opt-out flag, so the table's class is registered in the skip set
+#        the reload already applies to `HadamardTransform`.
+#   How: Add `AscendParallelEngramEmbedding` to `meta.SKIP_MODULES` at import time;
+#        capture, restore and materialize then return early for the table and its
+#        rows stay in the host range.
+#   Related PR: https://github.com/vllm-project/vllm-ascend/pull/24647
+#   Future plan: Remove once every supported pin honours a per-module or
+#        per-parameter opt-out coming from the model itself (upstream #68048
+#        extended to parameters), which makes the registration redundant.
+# --------------------------------

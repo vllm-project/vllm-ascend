@@ -1,0 +1,7 @@
+pr: 24647
+entries:
+  - category: bugfix
+    text: >-
+      DeepSeek-V4.1 Engram tables served from CPU memory are no longer materialized
+      on the device during a weight reload or update, which could exhaust device
+      memory with released-size tables.

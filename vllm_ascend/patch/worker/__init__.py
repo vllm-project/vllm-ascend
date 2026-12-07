@@ -18,7 +18,10 @@
 from vllm.triton_utils import HAS_TRITON
 
 import vllm_ascend.patch.worker.patch_worker_profiler  # noqa
-from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.device.hardware_profile import (
+    HardwareCapability,
+    get_current_hardware_profile,
+)
 
 # patch_ascend_ops rebinds causal_conv1d to the AscendC wrappers; the NPU
 # Triton kernel overrides are installed through the official vLLM Triton
@@ -52,6 +55,7 @@ else:
 
 import vllm_ascend.patch.worker.patch_kimi_k25  # noqa
 import vllm_ascend.patch.worker.patch_deepseek_v2  # noqa
+import vllm_ascend.patch.worker.patch_engram_reload_skip  # noqa
 
 import vllm_ascend.patch.worker.patch_fused_moe  # noqa
 
@@ -69,9 +73,15 @@ import vllm_ascend.patch.worker.patch_dspark  # noqa
 
 # 310P: draft FULL must use AutoRegressiveAclGraphManager310 (no FIA graph_task).
 # patch_eagle_speculator above installs the 910 manager; re-override here.
-if not get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PATCHES):
-    from vllm.v1.worker.gpu.spec_decode.autoregressive import speculator as _shared_ar_spec
-    from vllm.v1.worker.gpu.spec_decode.target_dependent_ar import speculator as _ar_spec
+if not get_current_hardware_profile().supports(
+    HardwareCapability.STANDARD_WORKER_PATCHES
+):
+    from vllm.v1.worker.gpu.spec_decode.autoregressive import (
+        speculator as _shared_ar_spec,
+    )
+    from vllm.v1.worker.gpu.spec_decode.target_dependent_ar import (
+        speculator as _ar_spec,
+    )
 
     from vllm_ascend._310p.worker.v2.spec_decode.aclgraph import (
         AutoRegressiveAclGraphManager310,
