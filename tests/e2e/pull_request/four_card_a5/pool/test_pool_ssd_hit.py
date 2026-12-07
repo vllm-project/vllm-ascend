@@ -72,9 +72,9 @@ def _build_memcache_pool_config() -> MemcacheKVPoolConfig:
                 "local": {
                     "ock.mmc.log_level": "error",
                     "ock.mmc.local_service.world_size": 256,
-                    # The A5 CI image rejects device_uboe and cannot reach
-                    # CLOS, so use the local DMA data plane.
-                    "ock.mmc.local_service.protocol": "device_sdma",
+                    # 950PR/950DT reach the pool over UBOE: the on-board UBOE
+                    # plane is reachable even though CLOS is not.
+                    "ock.mmc.local_service.protocol": "device_uboe",
                     # Per engine; 16K/36K prompts need well under 1GB of KV, and
                     # 8 DP engines each reserve this much host memory.
                     "ock.mmc.local_service.dram.size": "4GB",

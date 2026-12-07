@@ -5,10 +5,9 @@
 The A5 nightly suite already serves ``Eco-Tech/Qwen3.6-27B-w8a8c8-mxfp8`` on
 the a5-8 runner with TP1, so this watch reuses that checkpoint and only claims
 one die. C8 MXFP8 KV cache is only transferable through the memcache-backed
-``AscendStoreConnector``. The current A5 CI image cannot reach the out-of-frame
-CLOS plane and its memcache build does not accept ``device_uboe``, so the pool
-uses the local ``device_sdma`` data plane; this case watches the connector and
-hit path, not the UB transport.
+``AscendStoreConnector``. The A5 CI hosts expose no usable out-of-frame CLOS
+plane, so the pool runs over the on-board UBOE plane instead of ``device_urma``
+and needs no full-mesh override.
 """
 
 import os
@@ -66,9 +65,9 @@ def _build_pool_config() -> MemcacheKVPoolConfig:
             "local": {
                 "ock.mmc.log_level": "error",
                 "ock.mmc.local_service.world_size": 256,
-                # The A5 CI image rejects device_uboe and cannot reach CLOS,
-                # so use the local DMA data plane.
-                "ock.mmc.local_service.protocol": "device_sdma",
+                # 950PR/950DT reach the pool over UBOE: the on-board UBOE
+                # plane is reachable even though the CLOS plane is not.
+                "ock.mmc.local_service.protocol": "device_uboe",
                 "ock.mmc.local_service.dram.size": "4GB",
             },
         },
