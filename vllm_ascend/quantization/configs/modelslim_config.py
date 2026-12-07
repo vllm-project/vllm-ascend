@@ -517,6 +517,11 @@ class AscendModelSlimConfig(QuantizationConfig):
     indexer_quant_layers: list[int]
     enable_c8_quant: bool
     c8_quant_layers: list[int]
+    # Backing fields of the quant_description property (the derived QFA flag
+    # is recomputed on every assignment so the hot read stays a scan-free
+    # attribute lookup).
+    _quant_description: dict[str, Any]
+    _qfa_int8_quant: bool
 
     def __init__(self, quant_config: dict[str, Any] | None = None):
         super().__init__()
@@ -529,6 +534,27 @@ class AscendModelSlimConfig(QuantizationConfig):
         self.hf_to_vllm_mapper: WeightsMapper | None = None
         self._mapper_applied = False
         self._add_kvcache_quant_metadata()
+
+    @property
+    def quant_description(self) -> dict[str, Any]:
+        return self._quant_description
+
+    @quant_description.setter
+    def quant_description(self, value: dict[str, Any]) -> None:
+        self._quant_description = value
+        self._qfa_int8_quant = self._scan_qfa_int8_quant(value)
+
+    @staticmethod
+    def _scan_qfa_int8_quant(description: dict[str, Any]) -> bool:
+        return any(
+            key.endswith(_QFA_INT8_LAYER_QUANT_TYPE_SUFFIX) and value == _QFA_INT8_LAYER_QUANT_TYPE
+            for key, value in description.items()
+        )
+
+    def _update_quant_description(self, extra: dict[str, Any]) -> None:
+        """In-place extend that keeps the derived QFA flag in sync."""
+        self._quant_description.update(extra)
+        self._qfa_int8_quant = self._scan_qfa_int8_quant(self._quant_description)
 
     def __repr__(self) -> str:
         return "AscendModelSlimConfig:\n" + super().__repr__()
@@ -1060,11 +1086,13 @@ class AscendModelSlimConfig(QuantizationConfig):
         (``--kv-cache-dtype int8``) is the caller's responsibility -- this
         property intentionally has no global-config dependency so it works
         in any execution context (planning, worker, tests).
+
+        Computed once when quant_description is assigned (and refreshed on
+        every in-place extension) so hot-path readers -- the per-step
+        ``get_impl_cls`` resolution during graph replay -- pay an attribute
+        lookup instead of a full description scan.
         """
-        return any(
-            key.endswith(_QFA_INT8_LAYER_QUANT_TYPE_SUFFIX) and value == _QFA_INT8_LAYER_QUANT_TYPE
-            for key, value in self.quant_description.items()
-        )
+        return self._qfa_int8_quant
 
     @property
     def _has_mxfp_c8_recipe(self) -> bool:
@@ -1227,7 +1255,7 @@ class AscendModelSlimConfig(QuantizationConfig):
                 if not name.startswith("model"):
                     new_name = f"model.{name}"
                 extra_quant_dict[new_name] = self.quant_description[name]
-            self.quant_description.update(extra_quant_dict)
+            self._update_quant_description(extra_quant_dict)
 
             extra_quant_dict = {}
             for name in self.quant_description:
@@ -1235,7 +1263,7 @@ class AscendModelSlimConfig(QuantizationConfig):
                 if "attn" in name and "self_attn" not in name:
                     new_name = name.replace(".attn.", ".self_attn.")
                 extra_quant_dict[new_name] = self.quant_description[name]
-            self.quant_description.update(extra_quant_dict)
+            self._update_quant_description(extra_quant_dict)
 
             extra_quant_dict = {}
             for name in self.quant_description:
@@ -1243,7 +1271,7 @@ class AscendModelSlimConfig(QuantizationConfig):
                 if "ffn" in name:
                     new_name = name.replace("ffn", "mlp")
                 extra_quant_dict[new_name] = self.quant_description[name]
-            self.quant_description.update(extra_quant_dict)
+            self._update_quant_description(extra_quant_dict)
 
             extra_quant_dict = {}
             for name in self.quant_description:
@@ -1260,7 +1288,7 @@ class AscendModelSlimConfig(QuantizationConfig):
                 if "embed" in name and "embed_tokens" not in name:
                     new_name = name.replace("embed", "embed_tokens")
                 extra_quant_dict[new_name] = self.quant_description[name]
-            self.quant_description.update(extra_quant_dict)
+            self._update_quant_description(extra_quant_dict)
 
         extra_quant_dict = {}
         for k in self.quant_description:
@@ -1285,7 +1313,7 @@ class AscendModelSlimConfig(QuantizationConfig):
             if "weight_packed" in k:
                 new_k = k.replace("weight_packed", "weight")
                 extra_quant_dict[new_k] = self.quant_description[k]
-        self.quant_description.update(extra_quant_dict)
+        self._update_quant_description(extra_quant_dict)
 
     def _add_kvcache_quant_metadata(self):
         fa_quant_type = self.quant_description.get("fa_quant_type", "")
