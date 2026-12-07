@@ -106,7 +106,6 @@ def _constructor_config(*, target_vocab=6, confidence=True):
         hidden_act="swigluoai",
         dspark_hybrid_context_fusion=False,
         vocab_size=6,
-        draft_vocab_size=6,
         hidden_size=4,
         enable_confidence_head=confidence,
     )
@@ -124,15 +123,18 @@ def _constructor_config(*, target_vocab=6, confidence=True):
 def test_constructor_delegates_to_dspark_parent(constructor_model_module, confidence, activation):
     module = constructor_model_module
     vllm_config = _constructor_config(confidence=confidence)
-    vllm_config.speculative_config.draft_model_config.hf_config.hidden_act = activation
+    draft_config = vllm_config.speculative_config.draft_model_config.hf_config
+    draft_config.hidden_act = activation
     model = module.model_cls(vllm_config=vllm_config, prefix="draft")
 
-    assert module.parent_calls == [(vllm_config, "draft")]
+    [(parent_config, prefix)] = module.parent_calls
+    assert prefix == "draft"
     assert isinstance(model.model, module.backbone_cls)
-    assert model.model.init_kwargs["vllm_config"] is vllm_config
+    assert model.model.init_kwargs["vllm_config"] is parent_config
     assert model.model.init_kwargs["prefix"] == "draft.model"
     assert model.model.init_kwargs["start_layer_id"] == 12
-    assert model.config is vllm_config.speculative_config.draft_model_config.hf_config
+    assert not hasattr(draft_config, "draft_vocab_size")
+    assert model.config.draft_vocab_size == draft_config.vocab_size
     assert model.target_vocab_size == 6
     assert model.draft_id_to_target_id is None
     assert model.enable_confidence_head is confidence
@@ -146,7 +148,6 @@ def test_constructor_rejects_mismatched_vocab(constructor_model_module, target_v
     vllm_config = _constructor_config(target_vocab=target_vocab)
     with pytest.raises(ValueError, match="must match target vocabulary"):
         module.model_cls(vllm_config=vllm_config)
-    assert module.parent_calls == [(vllm_config, "")]
 
 
 @pytest.mark.parametrize("fail", [False, True])
