@@ -133,6 +133,7 @@ estimated_times:
   tests/e2e/pull_request/two_card/test_data_parallel.py: 420
   tests/e2e/pull_request/two_card/test_cpu_offloading.py: 130
   tests/e2e/pull_request/two_card/test_deepseek_multistream_moe.py: 160
+  tests/e2e/pull_request/two_card/test_deepseek_v41_replay_sp.py: 30
   tests/e2e/pull_request/two_card/test_disaggregated_encoder.py: 150
   tests/e2e/pull_request/two_card/test_ec_mooncake_encoder_output.py: 250
   tests/e2e/pull_request/two_card/test_gpt_oss_distributed.py: 160
