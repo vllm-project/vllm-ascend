@@ -25,8 +25,16 @@ from vllm.v1.kv_offload.base import (
     OffloadingWorker,
     TransferResult,
 )
-from vllm.v1.kv_offload.cpu.gpu_worker import compute_sub_block_ptrs
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
+
+from vllm_ascend.utils import vllm_version_is
+
+if vllm_version_is("0.34.0"):
+    from vllm.v1.kv_offload.cpu.gpu_worker import (
+        compute_sub_block_ptrs as compute_release_sub_block_ptrs,
+    )
+else:
+    from vllm.v1.kv_offload.cpu.worker import TensorRows, compute_sub_block_ptrs
 
 if TYPE_CHECKING:
     from vllm.v1.kv_offload.base import DevicePointers
@@ -244,13 +252,15 @@ class SingleDirectionNPUOffloadingHandler:
             assert len(group_blocks) == num_chunks
             for ref in refs:
                 end = op_offset + group_size
-                compute_sub_block_ptrs(
-                    group_blocks,
-                    blocks_per_chunk,
-                    cpu_out[op_offset:end],
-                    (self.dst_tensors if self.npu_to_cpu else self.src_tensors)[ref.tensor_idx],
-                    skip_count=skip,
-                )
+                tensor = (self.dst_tensors if self.npu_to_cpu else self.src_tensors)[ref.tensor_idx]
+                if vllm_version_is("0.34.0"):
+                    compute_release_sub_block_ptrs(
+                        group_blocks, blocks_per_chunk, cpu_out[op_offset:end], tensor, skip_count=skip
+                    )
+                else:
+                    compute_sub_block_ptrs(
+                        group_blocks, blocks_per_chunk, cpu_out[op_offset:end], TensorRows.of(tensor), skip_count=skip
+                    )
                 op_offset = end
             cpu_offset += num_chunks
         assert cpu_offset == len(cpu_blocks)
