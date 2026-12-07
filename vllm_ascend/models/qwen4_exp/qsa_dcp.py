@@ -1,21 +1,62 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Build global read views for DCP-sharded QSA pages."""
+"""Validate QSA DCP settings and build global read views for sharded pages."""
 
 from copy import copy
 from dataclasses import dataclass
 from math import lcm
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
 from vllm.distributed import get_dcp_group
 from vllm.utils.math_utils import cdiv
-from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens, split_prefill_chunks
-from vllm.v1.worker.utils import select_common_block_size
 from vllm.v1.worker.workspace import current_workspace_manager
 
 from vllm_ascend.attention.context_parallel.sfa_dcp_utils import as_byte_view
 from vllm_ascend.distributed.utils import all_gather_async
+
+if TYPE_CHECKING:
+    from vllm.config import ModelConfig, ParallelConfig, VllmConfig
+
+
+def supports_dcp(model_config: "ModelConfig") -> bool:
+    if getattr(model_config, "architecture", None) not in (
+        "Qwen4ExpForCausalLM",
+        "Qwen4ExpForConditionalGeneration",
+        "Qwen4ExpMTP",
+    ):
+        return False
+    config = model_config.hf_text_config
+    layer_types = getattr(config, "layer_types", None) or ()
+    return getattr(config, "indexer_n_heads", None) is not None and (
+        "indexed_attention" in layer_types or "qwen_sparse_attention" in layer_types
+    )
+
+
+def validate_topology(parallel_config: "ParallelConfig") -> None:
+    if parallel_config.decode_context_parallel_size > parallel_config.prefill_context_parallel_size:
+        raise ValueError("QSA DCP must not exceed PCP size (only the PCP axis may be sharded).")
+
+
+def uses_replicated_kv_heads(parallel_config: "ParallelConfig") -> bool:
+    """Only a DCP group spanning the PCP axis keeps the same TP head shard."""
+    return parallel_config.decode_context_parallel_size == parallel_config.prefill_context_parallel_size
+
+
+def validate_kv_interleave(model_config: "ModelConfig", interleave: int) -> None:
+    # A compression group and its original tokens must have the same DCP owner.
+    ratio = model_config.hf_text_config.indexer_compress_ratio
+    if interleave % ratio:
+        raise ValueError(f"QSA DCP interleave ({interleave}) must be divisible by compression ratio {ratio}")
+
+
+def resolve_kv_interleave(vllm_config: "VllmConfig", block_size: int) -> None:
+    parallel = vllm_config.parallel_config
+    interleave = parallel.cp_kv_cache_interleave_size
+    if interleave == 1 and parallel._allow_auto_resolve_cp_interleave_size:
+        interleave = block_size
+    validate_kv_interleave(vllm_config.model_config, interleave)
+    parallel.cp_kv_cache_interleave_size = interleave
 
 
 def _page_budget(config, page: int, ratio: int) -> int:
@@ -35,6 +76,8 @@ def _workspace(count, world, unit, page, components, heads, width, dtype):
 
 
 def reserve_qsa_gather_workspace(layer) -> None:
+    from vllm.v1.worker.utils import select_common_block_size
+
     config = layer.vllm_config
     parallel = config.parallel_config
     compressed = layer.indexer.compressed_key_cache
@@ -92,6 +135,8 @@ class QSAGatherBatch:
 
 def qsa_gather_batches(common, config, metadata, page: int, ratio: int = 1) -> list[QSAGatherBatch]:
     """Plan collectives in global request order and bound each by one maximum context."""
+    from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens, split_prefill_chunks
+
     parallel = config.parallel_config
     world = parallel.decode_context_parallel_size
     unit = parallel.cp_kv_cache_interleave_size // ratio
