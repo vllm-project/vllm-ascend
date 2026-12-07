@@ -961,9 +961,10 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
                     metadata.qsa_graph_query_offsets = common_attn_metadata.query_start_loc
         if for_capture or full_pcp_graph:
             return metadata
-        from vllm_ascend.worker.v2.idle import is_idle_dp_rank
+        from vllm_ascend.worker.v2.attn_utils import ring_state_update_skipped
 
-        metadata.qsa_idle_eager = is_idle_dp_rank() and not full_graph_mode and not for_capture
+        # MRV2 scopes ring-state suppression to execute_dummy_batch on idle DP ranks.
+        metadata.qsa_idle_eager = ring_state_update_skipped() and not full_graph_mode
         phases = common_attn_metadata.is_prefilling
         if phases is None or phases.device.type != "cpu":
             raise ValueError("QSA phase dispatch requires scheduler CPU is_prefilling metadata")

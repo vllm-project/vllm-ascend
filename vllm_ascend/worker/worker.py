@@ -133,7 +133,6 @@ from vllm_ascend.utils import (
     vllm_version_is,
 )
 from vllm_ascend.worker.sentinel.npu_worker_sentinel import WorkerSentinel, fault_barrier_wrapper
-from vllm_ascend.worker.v2.idle import idle_dp_rank
 
 if TYPE_CHECKING:
     from vllm.model_executor.model_loader.tensorizer import TensorizerConfig
@@ -1457,7 +1456,7 @@ class NPUWorker(GPUWorker):
         self.log_memory_stats()
         num_tokens = self.model_runner.decode_query_len
         # Idle DP worker RPCs also need the current config for replay metadata.
-        with set_current_vllm_config(self.vllm_config), idle_dp_rank():
+        with set_current_vllm_config(self.vllm_config):
             # The dummy forward still dispatches the tokens the busy ranks
             # sent; its experts execute them and the operator counts them.
             # Keeping the record gate alive feeds that load to the
