@@ -3,7 +3,7 @@
 
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import Mock, call, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 import pytest
 import torch
@@ -247,7 +247,8 @@ class _DirectStore:
 def test_registration_merges_offset_aliases_within_one_storage(direct, hisparse):
     worker = KVPoolWorker.__new__(KVPoolWorker)
     worker.m_store = _DirectStore() if direct else Mock()
-    worker._transfer_layout = object() if hisparse else None
+    worker.use_hybrid = True
+    worker._transfer_layout = SimpleNamespace(host_storage_base_ptrs=set()) if hisparse else None
     slab = aligned_tensor(2 * SLAB_ALIGNMENT)
     first, second = slab[13:30], slab[SLAB_ALIGNMENT + 29 : SLAB_ALIGNMENT + 63]
     regions = {}
@@ -258,6 +259,13 @@ def test_registration_merges_offset_aliases_within_one_storage(direct, hisparse)
     else:
         start, end = first.data_ptr(), second.data_ptr() + second.numel()
     assert regions == {slab.untyped_storage().data_ptr(): (start, end)}
+    if direct and hisparse:
+        tracked = MagicMock(spec=dict, wraps=regions)
+        worker._align_kv_ptrs(tracked)
+        tracked.__iter__.assert_not_called()
+    else:
+        worker._align_kv_ptrs(regions)
+        assert regions == {slab.untyped_storage().data_ptr(): (slab.data_ptr(), end)}
 
 
 @pytest.mark.parametrize("trim_start,trim_end", [(1, 0), (0, 1)])

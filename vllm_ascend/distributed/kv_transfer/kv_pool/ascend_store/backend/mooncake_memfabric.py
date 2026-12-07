@@ -33,8 +33,10 @@ def _validate_trans_config() -> None:
     config = json.loads(source if source.lstrip().startswith("{") else Path(source).read_text(encoding="utf-8"))
     transports = config.get("transports", {})
     fabric = transports.get("memfabric", {})
-    if fabric.get("enable") is not True or fabric.get("gva", {}).get("enabled", False):
-        raise ValueError("Enable MemFabric Trans and disable GVA to register external HiSparse buffers")
+    if fabric.get("enable") is not True:
+        raise ValueError("Set transports.memfabric.enable=true in MC_TENT_CONF")
+    if fabric.get("gva", {}).get("enabled", False):
+        raise ValueError("Set transports.memfabric.gva.enabled=false. GVA only registers its own allocations.")
     if config.get("use_legacy_transport_selection") or transports.get("force_tcp") or transports.get("force_fabric"):
         raise ValueError("TENT transport overrides conflict with MemFabric selection")
     # TENT uses the first matching rule. An unconditional memory rule covers both DDR and HBM.
@@ -52,7 +54,6 @@ def _validate_trans_config() -> None:
 
 class MooncakeMemFabricBackend(MooncakeBackend):
     direct_registration_alignment = DEVICE_BUFFER_ALIGNMENT
-    strict_get_results = True
     layerwise_data_plane = None
 
     def _configure_transfer_engine(self, extra_config: dict[str, Any] | None, contribute_memory: bool) -> None:
@@ -114,8 +115,6 @@ class MooncakeMemFabricBackend(MooncakeBackend):
     def _check_slices(
         self, keys: list[str], addrs: list[list[int]], sizes: list[list[int]], location: MemoryLocation | None
     ) -> None:
-        if not self._buffers:
-            raise RuntimeError("Register the Host and Device buffers before submitting transfers")
         for key, addresses, lengths in zip(keys, addrs, sizes, strict=True):
             if not addresses:
                 raise ValueError(f"Expected at least one transfer range for {key}")

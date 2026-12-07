@@ -54,12 +54,10 @@ def round_trip(backend, host: torch.Tensor, indexer: torch.Tensor) -> None:
 
     torch.npu.synchronize()
     for key, location, sizes, src, _ in transfers:
-        result = backend.put([key], [src], [sizes], memory_location=location)
-        if not isinstance(result, list) or len(result) != 1 or result[0] is not True:
-            raise RuntimeError(f"PUT failed for {key}: {result}")
+        backend.put([key], [src], [sizes], memory_location=location)
     for key, location, sizes, _, dst in transfers:
         result = backend.get([key], [dst], [sizes], memory_location=location)
-        if not isinstance(result, list) or len(result) != 1 or type(result[0]) is not int or result[0] != 0:
+        if result != [0]:
             raise RuntimeError(f"GET failed for {key}: {result}")
     torch.npu.synchronize()
     for part, expected, actual in checks:

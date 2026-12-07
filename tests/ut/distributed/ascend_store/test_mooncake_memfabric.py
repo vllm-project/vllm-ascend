@@ -148,6 +148,32 @@ def test_transport_policy_rejects_incomplete_memory_routing_before_setup(sdk, ru
     sdk.setup.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "settings,message",
+    [({"enable": False}, "memfabric.enable=true"), ({"enable": True, "gva": {"enabled": True}}, "GVA")],
+)
+def test_external_buffers_require_memfabric_trans(sdk, monkeypatch, settings, message):
+    config = {"transports": {"memfabric": settings}, "policy": [MEMORY_RULE]}
+    monkeypatch.setenv("MC_TENT_CONF", json.dumps(config))
+    with pytest.raises(ValueError, match=message):
+        MooncakeMemFabricBackend(MagicMock())
+    sdk.setup.assert_not_called()
+
+
+def test_transfers_require_a_registered_range(sdk):
+    backend = MooncakeMemFabricBackend(MagicMock())
+    assert backend.get([], [], [], memory_location=MemoryLocation.HOST) == []
+    with pytest.raises(ValueError, match="outside registered memory"):
+        backend.get(["a"], [[PAGE]], [[8]], memory_location=MemoryLocation.HOST)
+    backend.register_buffer(buffers())
+    with pytest.raises(ValueError, match="exceeds the registered range"):
+        backend.get(["a"], [[2 * PAGE - 4]], [[8]], memory_location=MemoryLocation.HOST)
+    backend.close()
+    with pytest.raises(ValueError, match="outside registered memory"):
+        backend.get(["a"], [[PAGE]], [[8]], memory_location=MemoryLocation.HOST)
+    sdk.batch_get_into_multi_buffers.assert_not_called()
+
+
 @pytest.mark.parametrize("location", [MemoryLocation.HOST, None])
 def test_rejects_mismatched_or_missing_memory_location(sdk, location):
     backend = MooncakeMemFabricBackend(MagicMock())

@@ -739,6 +739,12 @@ class BaseKVPoolWorker(ABC):
         if not self.use_hybrid:
             return
         alignment = DEVICE_BUFFER_ALIGNMENT
+        if (
+            self._transfer_layout is not None
+            and getattr(type(self.m_store), "direct_registration_alignment", None) == alignment
+        ):
+            # _include_registration_range already aligned both ends within the owning storage.
+            return
         for storage_key in registered_regions:
             if self._transfer_layout is not None and storage_key in self._transfer_layout.host_storage_base_ptrs:
                 continue

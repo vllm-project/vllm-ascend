@@ -148,6 +148,10 @@ MemFabric support. Use the same TENT settings on the remote holder and
 test client. Set `MF_STORE_PROTOCOL` to the transport supported by both
 endpoints (`device_rdma` or `device_urma`).
 
+Use MemFabric Trans for the existing HiSparse allocations. If your Mooncake
+build supports GVA, leave `transports.memfabric.gva.enabled` unset or false.
+GVA publishes whole buffers allocated by its own context.
+
 In the TENT `policy` list, include an unconditional `memory` rule with
 `transports: ["memfabric"]`. Any earlier `memory` rules must also select
 only MemFabric. TENT uses the first matching rule, so file rules can
