@@ -2306,3 +2306,36 @@ def test_draft_logits_finite_nan_with_neg_inf_mask_reports_nan(tmp_path: Path):
 
     RequestGuardStore.reset_for_tests()
     RequestIoSnapshotManager.reset_for_tests()
+
+
+def test_draft_logits_finite_negative_slots_excluded(tmp_path: Path):
+    """Negative slots (upstream skipped-request marker) are never attributed.
+
+    wenjinhust Major 1 on #24755: upstream post_update marks skipped
+    requests with req_state_idx < 0. A naive gather reads the LAST cache
+    row via negative indexing, so a NaN sitting there would be falsely
+    attributed to the skipped request whenever its draft count is positive.
+    """
+    import torch
+
+    det = _draft_detector(tmp_path)
+    values = torch.zeros(6, 3, 5)
+    cache = SimpleNamespace(values=values, row_mapping=None)
+    # r_neg is a skipped request (slot -1) whose draft count is 2 — without
+    # the valid-slot mask the gather would read cache row 5 (= -1 index).
+    slots = torch.tensor([-1, 2])
+    cu_logits = torch.tensor([3, 6, 9])  # counts = [2, 2]
+    values[5, 0, 0] = float("nan")  # "another request's" NaN in the last row
+    values[2, 1, 1] = float("nan")  # real NaN inside r1's drafted steps
+
+    assert (
+        det.check_all(draft_logits=cache, req_ids=["r_neg", "r1"], draft_row_slots=slots, cu_num_logits_dev=cu_logits)
+        == []
+    )
+    alerts = det.check_deferred()
+    assert len(alerts) == 1
+    assert alerts[0].req_id == "r1"
+    assert alerts[0].detail["finite_kind"] == "nan"
+
+    RequestGuardStore.reset_for_tests()
+    RequestIoSnapshotManager.reset_for_tests()

@@ -621,6 +621,7 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
                 slots_dev = slots_dev[:num_reqs]
             if cu_dev is not None:
                 cu_dev = cu_dev[: num_reqs + 1]
+            device_ok = slots_dev is not None and cu_dev is not None
             # Flat (legacy tensor) mode: host cu boundaries, from the host np
             # mirror that already exists on the batch — no new device sync.
             # ``Any`` annotation: getattr with a None default yields
@@ -632,20 +633,28 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
                     cu = [int(x) for x in list(raw_cu[: num_reqs + 1])]
                 except Exception:
                     cu = None
-            if cu is None or len(cu) != num_reqs + 1:
+            cu_ok = cu is not None and len(cu) == num_reqs + 1
+            if not device_ok and not cu_ok:
+                # Neither attribution source is usable — flat mode needs the
+                # host boundaries, cache mode needs the device tensors. Note
+                # cache mode does NOT depend on the host mirror (Major 4,
+                # #24755): when the device tensors exist but the host mirror
+                # is missing/unshaped, the cache path proceeds and only the
+                # flat path skips inside the detector.
                 logger.warning_once(
-                    "[runtime_guard] draft gate skipped: unusable cu_num_logits boundaries (never guessed)",
+                    "[runtime_guard] draft gate skipped: unusable slot/logits metadata (never guessed)",
                 )
                 return
-            # Packed layout: per request one target row + ``draft_count``
-            # draft rows, so the draft-row blocks are the cumulative sums
-            # of the per-request draft counts.
-            draft_counts = [int(cu[i + 1]) - int(cu[i]) - 1 for i in range(num_reqs)]
-            cu_num_draft_tokens: list[int] = []
-            total = 0
-            for count in draft_counts:
-                total += max(0, count)
-                cu_num_draft_tokens.append(total)
+            # Host boundaries for the flat path (packed layout: per request
+            # one target row + ``draft_count`` draft rows).
+            cu_num_draft_tokens: list[int] | None = None
+            if cu_ok:
+                draft_counts = [int(cu[i + 1]) - int(cu[i]) - 1 for i in range(num_reqs)]
+                cu_num_draft_tokens = []
+                total = 0
+                for count in draft_counts:
+                    total += max(0, count)
+                    cu_num_draft_tokens.append(total)
 
             self.detectors.check_before_verify_draft(
                 draft_logits=draft_logits,
