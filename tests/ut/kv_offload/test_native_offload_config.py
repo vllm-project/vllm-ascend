@@ -8,8 +8,9 @@ import pytest
 import torch
 from vllm.config import CacheConfig, KVTransferConfig, ParallelConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import build_offloading_config
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig
 
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.utils import refresh_block_size
 
 UPSTREAM_BLOCK_SIZE = 16
@@ -39,7 +40,6 @@ def test_offloading_chunk_matches_effective_npu_block_size() -> None:
         ),
         kv_events_config=None,
         speculative_config=None,
-        use_v2_model_runner=False,
     )
     refresh_block_size(vllm_config)
     assert cache_config.block_size == NPU_BLOCK_SIZE

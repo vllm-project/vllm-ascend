@@ -21,9 +21,15 @@ on:
   issue_comment:
     types: [created]
 
+permissions:
+  contents: read
+
 jobs:
   slashCommandDispatch:
-    if: (github.event.issue.pull_request != null || startsWith(github.event.comment.body, '/wait-feedback')) && github.event.comment.user.type == 'User'
+    if: github.event.comment.user.type == 'User'
+    # Adds emoji reactions to the triggering comment via the GITHUB_TOKEN.
+    permissions:
+      issues: write
     runs-on: linux-amd64-cpu-1-hk
     steps:
       - name: Slash Command Dispatch
@@ -31,23 +37,6 @@ jobs:
         with:
           token: ${{ secrets.PAT_TOKEN }}
           reaction-token: ${{ secrets.GITHUB_TOKEN }}
-          commands: |
-            e2e
-            rerun
-            run
-            cancel
-            nightly
-            presmoke
-            download
-            cherry-pick
-            revert
-            weekly
-            wait-feedback
-            ignore-owner
-            ignore-owner-clear
-          permission: none
-          issue-type: both
-          dispatch-type: repository
           config: >
             [
               {
@@ -97,6 +86,11 @@ jobs:
               },
               {
                 "command": "weekly",
+                "permission": "none",
+                "issue_type": "pull-request"
+              },
+              {
+                "command": "main2main",
                 "permission": "none",
                 "issue_type": "pull-request"
               },
