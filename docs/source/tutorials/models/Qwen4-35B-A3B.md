@@ -14,10 +14,6 @@ This tutorial covers preparation, deployment, verification, and evaluation on A2
 
 `Qwen4-35B-A3B` is currently provided as an initial 0-day experimental adaptation for evaluation and validation rather than a production support commitment. Use the dedicated Qwen4 0-day container images and matching software versions listed in [Section 4.1](#41-docker-image-installation).
 
-!!! warning
-
-    Automatic prefix caching is experimental. For the A2 series colocated deployment, enable it with `--enable-prefix-caching --mamba-cache-mode align` and revalidate NPU memory capacity for the target context length and concurrency.
-
 ## 2 Supported Features
 
 See [supported features](../../user_guide/support_matrix/supported_features.md) for feature availability and the [Feature Guide](../../user_guide/feature_guide/index.md) for configuration details.
@@ -146,7 +142,6 @@ Before starting:
 **Common settings:**
 
 - All three examples use Ascend quantized checkpoints (`--quantization ascend`), `--trust-remote-code`, prefix caching (`--enable-prefix-caching`), decode graph capture (`FULL_DECODE_ONLY`), three-token MTP (`--speculative-config`), Engram CPU offload (`--engram-config`), tool calling (`--tool-call-parser qwen4`), and reasoning parsing (`--reasoning-parser qwen4`).
-- For the A2 colocated deployment, `--mamba-cache-mode align` aligns GDN and PLE state checkpoints for prefix caching.
 - `cpu_offload=true` in `--engram-config` places the n-gram embedding table in host memory; ensure sufficient host RAM.
 - Multimodal requests require a vision encoder; add `--language-model-only` for text-only serving.
 
@@ -180,7 +175,6 @@ Before starting:
         --max-num-batched-tokens 4096 \
         --gpu-memory-utilization 0.90 \
         --enable-prefix-caching \
-        --mamba-cache-mode align \
         --enable-auto-tool-choice \
         --tool-call-parser qwen4 \
         --reasoning-parser qwen4 \
