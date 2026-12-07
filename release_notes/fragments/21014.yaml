@@ -10,6 +10,11 @@ entries:
   - category: performance
     text: Added FlashComm1 sequence parallelism and optimized MLA, indexer, and DSpARK execution.
     model: mistral-large-4
+  - category: performance
+    text: >-
+      Enable fused SwiGLU and MXFP8 activation quantization for eligible block-FP8
+      shared experts with `--additional-config '{"enable_shared_expert_block_fp8_swiglu_mx": true}'`.
+    model: mistral-large-4
   - category: bugfix
     text: >-
       Windowed Mistral Large 4 DSpARK drafts require draft decode context parallelism

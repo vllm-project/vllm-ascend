@@ -33,7 +33,6 @@ from vllm.model_executor.layers.activation import (
 )
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig, FusedMoEMethodBase
 
-from vllm_ascend import envs
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
@@ -165,6 +164,7 @@ class AscendSharedExperts:
         self.lora_context = None
         ascend_config = get_ascend_config()
         self.multistream_overlap = ascend_config.multistream_overlap_shared_expert
+        self.enable_block_fp8_swiglu_mx = ascend_config.enable_shared_expert_block_fp8_swiglu_mx
         self.weights_replicated = ascend_config.enable_shared_expert_dp
         self.finegrained_tp_group = None
         if shared_expert_tp_enable():
@@ -1256,13 +1256,13 @@ class AscendSharedExperts:
         return self.part2(submitted_gate_up.hidden_states, (quantized_x, swiglu_out_scale))
 
     def _block_fp8_down_mx_scheme(self):
-        if not envs.VLLM_ASCEND_MISTRAL_SHARED_SWIGLU_MX:
+        if not self.enable_block_fp8_swiglu_mx:
             return None
         # FP8 block quantization imports the MoE implementation.
         from vllm_ascend.quantization.methods.w8a8.fp8_block import AscendFp8BlockLinearMethod
 
         scheme = getattr(getattr(self.layer.down_proj, "quant_method", None), "quant_method", None)
-        return scheme.mxfp8_method if type(scheme) is AscendFp8BlockLinearMethod else None
+        return scheme.mxfp8_method if type(scheme) is AscendFp8BlockLinearMethod and scheme.use_mxfp8 else None
 
     def _can_fuse_w8a8_mxfp_activation(self, gate_up: torch.Tensor) -> bool:
         if has_lora(self.lora_context) or (
