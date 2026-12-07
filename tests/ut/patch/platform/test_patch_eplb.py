@@ -829,7 +829,7 @@ def test_hixl_async_failure_outside_execute_exits_rpc_and_retains_shared_storage
         with pytest.raises(RuntimeError, match="HIXL EPLB session is closed or failed"):
             communicator.set_stream(stream)
     rpc = SimpleNamespace(rank=0, worker=SimpleNamespace(step=state.step), handle_output=MagicMock())
-    payload = ("step", (), {}, None)
+    payload: tuple[str, tuple[()], dict[str, object], None] = ("step", (), {}, None)
     with pytest.raises(SystemExit, match="worker must terminate") as fatal:
         WorkerProc._execute_worker_rpc(rpc, payload if vllm_version_is("0.34.0") else (1, *payload))
     assert fatal.value.__cause__ is failure.value
