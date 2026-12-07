@@ -203,6 +203,25 @@ class TestLookupKeyCoordinates(unittest.TestCase):
             [(0, 0), (1, 0)],
         )
 
+    def test_multi_head_pairs_with_dcp(self):
+        # put_step > 1 and dcp > 1 together (review scenario: 2 KV heads over
+        # TP4 with DCP active).
+        # TP4/PCP2/DCP2/put_step=2: idx = tp*2+pcp, dcp = idx%2; each tp pair
+        # spans both dcp shards, so the result is the full 2x2 grid -- the same
+        # set the legacy cross product produced.
+        self.assertEqual(
+            group_lookup_key_coordinates(KeyHeadMode.TP_STEP, 4, 2, 2, put_step=2),
+            [(0, 0), (1, 0), (0, 1), (1, 1)],
+        )
+        # TP4/PCP2/DCP8/put_step=2 (dcp == pcp * tp / 2): idx = tp*2+pcp covers
+        # dcp {0,1,2,3} for tp {0,1} (head 0) and {4,5,6,7} for tp {2,3}
+        # (head 1). The legacy cross product demanded 16 pairs, 8 of them
+        # phantom.
+        self.assertEqual(
+            group_lookup_key_coordinates(KeyHeadMode.TP_STEP, 4, 2, 8, put_step=2),
+            [(0, 0), (0, 1), (0, 2), (0, 3), (1, 4), (1, 5), (1, 6), (1, 7)],
+        )
+
     def test_sharded_mamba_pairs_follow_the_write_diagonal(self):
         # TP1/PCP2/DCP2 (minimal reproducer from PR 24102 review): the two
         # writers publish exactly (0, 0) and (1, 1); the legacy cross product
