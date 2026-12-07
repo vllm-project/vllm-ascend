@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Experimental registered-host READ backend. All calls belong to one thread.
 
-Unknown native status is deliberately quarantined, never treated as cancelled.
+Unknown native status requires successful disconnection before blocks are freed.
 The retained list is process-lifetime ownership of engines and mmap views whose
 DMA could not be proven stopped. It must not be cleared during normal shutdown.
 """
@@ -38,6 +38,7 @@ class _Metadata(msgspec.Struct, forbid_unknown_fields=True):
 class _Peer:
     metadata: _Metadata
     socket: Any
+    connected: bool = True
 
 
 @dataclass(eq=False)
@@ -189,6 +190,12 @@ class HixlDataTransport(DataTransport):
         self._peers[meta.agent] = _Peer(meta, sock)
         return meta.agent
 
+    def _disconnect_peer(self, peer):
+        if peer.connected:
+            self._activate()
+            self._ok(self._engine.disconnect(peer.metadata.endpoint), "disconnect")
+            peer.connected = False
+
     def _busy(self, peer):
         return any(h.peer is peer and h.state == "PROC" for h in self._transfers)
 
@@ -226,6 +233,9 @@ class HixlDataTransport(DataTransport):
         request = None
         if segments:
             self._activate()
+            if not peer.connected:
+                self._ok(self._engine.connect(peer.metadata.endpoint), "reconnect")
+                peer.connected = True
             code, request = self._engine.transfer_async(
                 peer.metadata.endpoint, self._api.TransferOp.READ, [self._api.TransferOpDesc(*s) for s in segments]
             )
@@ -253,10 +263,22 @@ class HixlDataTransport(DataTransport):
                 elif status != self._api.TransferStatus.WAITING:
                     raise RuntimeError(f"Unconfirmed HIXL DMA state: {status}")
             except Exception:
-                if not handle.uncertain:
-                    logger.exception("HIXL READ status uncertain; retaining blocks until DMA settles or process exits")
-                handle.uncertain = True
-                return
+                # HIXL has no per-request cancellation API. Disconnect cleans
+                # up the peer's asynchronous tasks, so every pending READ on
+                # that connection must fail together before blocks are freed.
+                try:
+                    self._disconnect_peer(handle.peer)
+                except Exception:
+                    if not handle.uncertain:
+                        logger.exception(
+                            "HIXL READ cleanup failed; retaining blocks until DMA settles or disconnect succeeds"
+                        )
+                    handle.uncertain = True
+                    return
+                logger.warning("HIXL READ query failed; disconnected peer and failing its pending READs", exc_info=True)
+                for pending in self._transfers:
+                    if pending.peer is handle.peer and pending.state == "PROC":
+                        pending.state = "ERR: HIXL peer disconnected after READ query failure"
         if handle.state == "DONE" and not handle.notified:
             # Match upstream MoRI-IO: one nonblocking completion notification;
             # producer pin lease is the fallback when notification fails.
@@ -287,8 +309,7 @@ class HixlDataTransport(DataTransport):
         self._transfers = [h for h in self._transfers if not h.released or h.state == "PROC"]
         for peer in list(self._retired):
             if not self._busy(peer):
-                self._activate()
-                self._ok(self._engine.disconnect(peer.metadata.endpoint), "disconnect")
+                self._disconnect_peer(peer)
                 peer.socket.close(0)
                 self._retired.remove(peer)
 

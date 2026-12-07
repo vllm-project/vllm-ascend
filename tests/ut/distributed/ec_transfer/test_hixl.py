@@ -62,6 +62,8 @@ class Engine:
     def __init__(self):
         self.pending = {}
         self.consumed = set()
+        self.request_peers = {}
+        self.disconnect_error = False
         self.next = 0
         self.registrations = set()
         self.connected = set()
@@ -92,12 +94,20 @@ class Engine:
         return 0
 
     def disconnect(self, endpoint):
+        if self.disconnect_error:
+            return API.FAILED
         self.connected.remove(endpoint)
+        for handle, peer in list(self.request_peers.items()):
+            if peer == endpoint:
+                self.pending.pop(handle, None)
+                self.consumed.add(handle)
+                del self.request_peers[handle]
         return 0
 
     def transfer_async(self, endpoint, op, segments):
         assert endpoint in self.connected and op == Op.READ
         self.next += 1
+        self.request_peers[self.next] = endpoint
         self.pending[self.next] = segments, Status.WAITING
         return 0, self.next
 
@@ -111,6 +121,8 @@ class Engine:
     def get_transfer_status(self, handle):
         assert handle not in self.consumed, "native terminal queried twice"
         self.query_count += 1
+        if isinstance(self.error, Exception):
+            raise self.error
         if self.error:
             return self.error, Status.WAITING
         _, state = self.pending[handle]
@@ -208,25 +220,46 @@ def test_failed_consumed_terminal(pair):
     assert not p.get_new_notifs()
 
 
-def test_unknown_query_quarantine_with_real_session_and_cache(pair):
-    _, c, runtime, _, _, peer = pair
+@pytest.mark.parametrize("disconnect_error", [False, True])
+def test_query_failure_disconnects_before_upstream_cleanup(pair, disconnect_error):
+    p, c, runtime, _, dst, peer = pair
     blocks = cache.EmbeddingCache(1)
     entry = blocks.alloc("hash", 1)
     xfer = session.ConsumerXfer("hash", list(entry.block_ids), ("host", 1), 0, c, "session")
     ack = protocol.XferAck("hash", protocol.XferStatus.OK, src_block_indices=[0])
     assert xfer.handle_ack(ack, peer)
-    handle = xfer.transfer_handle
-    runtime.engine.error = 103902
-    assert xfer.poll(xfer.deadline + 1) == session.XferState.QUARANTINED
-    assert xfer.poll(xfer.deadline + 1) == session.XferState.QUARANTINED
-    assert blocks.alloc("replacement", 1) is None
-    assert blocks.has_held_entries()
-    assert not blocks.get("hash").ready
-    runtime.engine.error = None
-    runtime.engine.complete(handle.native)
-    assert xfer.poll(time.monotonic()) == session.XferState.SETTLED
+    other = c.post_read([1], peer, [1], b"never notify")
+    runtime.engine.error = RuntimeError("query failed") if disconnect_error else 103902
+    runtime.engine.disconnect_error = disconnect_error
+    if disconnect_error:
+        assert xfer.poll(xfer.deadline + 1) == session.XferState.QUARANTINED
+        assert blocks.alloc("replacement", 1) is None
+        assert blocks.has_held_entries()
+        assert not blocks.get("hash").ready
+        assert c.xfer_in_flight(other)
+        assert runtime.engine.pending
+        # A later successful disconnect must also settle quarantined requests.
+        runtime.engine.disconnect_error = False
+        assert xfer.poll(time.monotonic()) == session.XferState.SETTLED
+    else:
+        assert xfer.poll(time.monotonic()) == session.XferState.READ_FAILED
+        assert xfer.transfer_handle is None
+    assert not runtime.engine.pending
+    assert c.check_xfer_state(other).startswith("ERR")
+    assert not c.xfer_in_flight(other)
+    c.release_xfer_handle(other)
+    assert not runtime.engine.connected
+    assert dst.count_nonzero() == 0
+    assert not p.get_new_notifs()
     blocks.discard("hash")
     assert blocks.alloc("replacement", 1) is not None
+    # Upstream may reuse its cached peer identity on the next request.
+    runtime.engine.error = None
+    retry = c.post_read([0], peer, [0], b"retry")
+    runtime.engine.complete(retry.native)
+    assert c.check_xfer_state(retry) == "DONE"
+    c.release_xfer_handle(retry)
+    assert notifications(p, c) == [b"retry"]
 
 
 def test_release_and_shutdown_preserve_active_mapping(pair):
