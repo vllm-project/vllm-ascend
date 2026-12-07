@@ -35,7 +35,6 @@ from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import record_attention_compute_start
 from vllm_ascend.distributed.parallel_state import get_qkv_iproj_tp_group
 from vllm_ascend.models.glm5next.kda_input_projection_tp import KDAInputProjectionTP
 from vllm_ascend.models.glm5next.ops.causal_conv1d import causal_conv1d
@@ -45,7 +44,7 @@ from vllm_ascend.ops.recurrent_pcp import prepare_recurrent_pcp_config
 from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
 
 if TYPE_CHECKING:
-    from vllm.models.kimi_k3.nvidia.ops.recoverssm import KDARecoverSSMRecords
+    from vllm_ascend.ops.kda_recoverssm_records import AscendKDARecords
 
 
 def prepare_glm_pcp_config(vllm_config):
@@ -338,6 +337,8 @@ def _fused_qkv_conv1d(
 
 
 class Glm5NextLinearAttention(GatedDeltaNetAttention):
+    # The cache planner sizes the physical pages shared by KDA and MLA.
+    defer_hybrid_cache_alignment = True
     use_contiguous_conv_indices = True
     use_shared_conv_output = True
     # Ascend RecoverSSM only implements the Triton commit path; the upstream
@@ -485,11 +486,11 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
 
         self.A_log = nn.Parameter(torch.empty(1, 1, self.local_num_heads, 1, dtype=torch.float32))
         set_weight_attrs(self.A_log, {"weight_loader": self._a_log_weight_loader})
-        self.recoverssm_records: KDARecoverSSMRecords | None = None
+        self.recoverssm_records: AscendKDARecords | None = None
         if self.use_recoverssm:
             # Importing Kimi's package can load FLA and initialize an NPU.
             # Defer it until the worker has selected its device.
-            from vllm.models.kimi_k3.nvidia.ops.recoverssm import KDARecoverSSMRecords as KDARecords
+            from vllm_ascend.ops.kda_recoverssm_records import AscendKDARecords as KDARecords
 
             self.recoverssm_records = KDARecords.allocate(
                 vllm_config.scheduler_config.max_num_seqs,
@@ -711,7 +712,6 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             return
         assert isinstance(attn_metadata_narrowed, GDNAttentionMetadata)
         wait_for_kv_layer_from_connector(self.prefix)
-        record_attention_compute_start()
         non_spec_query_start_loc = attn_metadata_narrowed.non_spec_query_start_loc
         non_spec_state_indices_tensor = attn_metadata_narrowed.non_spec_state_indices_tensor  # noqa: E501
         num_actual_tokens = attn_metadata_narrowed.num_actual_tokens
@@ -849,6 +849,9 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                     spec_query_start_loc,
                     spec_state_indices_tensor[:, 0],
                     self.num_spec + 1,
+                    decay_cache=records.decay_cache,
+                    normalized_key_cache=records.normalized_key_cache,
+                    store_raw_gate=records.decay_cache is None,
                 )
             else:
                 spec_output = recurrent_kda(

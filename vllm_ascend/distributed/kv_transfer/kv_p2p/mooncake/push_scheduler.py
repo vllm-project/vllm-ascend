@@ -281,7 +281,9 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
             thread.shutdown()
             raise
         self._metadata_thread = thread
-        groups = msgspec.msgpack.decode(thread.encoded_metadata, type=MooncakeTransferMetadataGroups)
+        groups: MooncakeTransferMetadataGroups = msgspec.msgpack.decode(
+            thread.encoded_metadata, type=MooncakeTransferMetadataGroups
+        )
         self._remote_worker_addresses = tuple(
             (pp_rank, pcp_rank, tp_rank, make_zmq_path("tcp", worker.local_ip, worker.handshake_port))
             for pp_rank, pp in groups.metadata_by_pp_rank.items()
