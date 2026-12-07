@@ -1745,7 +1745,7 @@ class KVPoolWorker(BaseKVPoolWorker):
                     "d_load_enqueue",
                     request.req_id,
                     token_len=token_len,
-                    groups=load_group_ids,
+                    groups=requested_group_ids,
                     load_async=self.load_async,
                 )
             if self.load_async:
