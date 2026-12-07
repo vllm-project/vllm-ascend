@@ -38,4 +38,4 @@ vllm serve <model> \
     }'
 ```
 
-`--chunk-size` and `--l1-size-gb` depend on the model and the workload; see [Running vLLM-Ascend with LMCache](https://docs.lmcache.ai/platform/devices/npu/index.html#running-vllm-ascend-with-lmcache) for how to choose them and how to verify a cache hit.
+`--chunk-size` and `--l1-size-gb` depend on the model and the workload; see [Running vLLM-Ascend with LMCache](https://docs.lmcache.ai/platform/devices/npu/index.html#running-vllm-ascend-with-lmcache) for how to choose them.
