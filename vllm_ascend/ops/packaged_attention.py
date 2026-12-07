@@ -7,7 +7,7 @@
 # See the upstream CANN software repository for the full text of the License.
 
 
-"""Torch dispatcher contracts for the packaged A5 DSV4.1 DSL operators.
+"""Torch dispatcher contracts for the packaged A5 DSV4.1 operators.
 
 Load the operator package lazily so tracing can use fake implementations
 without importing the DSL compiler.
@@ -17,15 +17,34 @@ from functools import cache
 from importlib import import_module
 
 import torch
+from vllm.utils.math_utils import round_up
+
+CANN_QLI_MXFP4_QUANT_MODE = 5
+_QLI_METADATA_ENTRIES_PER_CORE = 8
+_QLI_METADATA_ALIGNMENT = 1024
 
 
 @cache
 def _get_dsl_ops(name: str):
     """Load matching compute and metadata APIs from the operator package."""
-    suffix = "_dsl" if name in ("quant_lightning_indexer", "quant_sparse_lightning_indexer") else ""
+    suffix = "_dsl" if name == "quant_sparse_lightning_indexer" else ""
     compute = import_module(f"ops.{name}{suffix}")
     metadata = import_module(f"ops.{name}_metadata{suffix}")
     return getattr(compute, name), getattr(metadata, f"{name}_metadata")
+
+
+@cache
+def _get_cann_qli_ops():
+    cann_ops = import_module("cann_ops_transformer.ops")
+    return cann_ops.quant_lightning_indexer, cann_ops.quant_lightning_indexer_metadata
+
+
+@cache
+def get_ordinary_qli_metadata_size(device: torch.device) -> int:
+    """Return the ordinary CANN QLI metadata length in int32 elements."""
+    properties = torch.npu.get_device_properties(device)
+    entries = _QLI_METADATA_ENTRIES_PER_CORE * (properties.cube_core_num + properties.vector_core_num)
+    return round_up(entries, _QLI_METADATA_ALIGNMENT)
 
 
 torch.library.define(
@@ -77,7 +96,8 @@ def _quant_lightning_indexer_metadata_fake(
     )
     if device is None:
         device = torch.device("npu", torch.npu.current_device())
-    return torch.empty((1024,), dtype=torch.int32, device=device)
+    size = get_ordinary_qli_metadata_size(device) if device.type == "npu" and candidate_topk_blocks == -1 else 1024
+    return torch.empty((size,), dtype=torch.int32, device=device)
 
 
 @torch.library.register_fake("vllm_ascend::quant_lightning_indexer")
@@ -154,15 +174,16 @@ def _quant_lightning_indexer_impl(
     candidate_topk_blocks=-1,
     candidate_block_size=-1,
 ):
-    """Run the CANNBotDSL QLI kernel through the Torch NPU dispatcher."""
-    dsl_quant_lightning_indexer, _ = _get_dsl_ops("quant_lightning_indexer")
+    """Run QLI through the Torch NPU dispatcher."""
+    compute, _ = _get_cann_qli_ops()
 
-    return dsl_quant_lightning_indexer(
+    # The CANN QLI API expects E8M0 scales as typed tensors.
+    return compute(
         q,
         k,
         w,
-        descale_q,
-        descale_k,
+        descale_q.view(torch.float8_e8m0fnu),
+        descale_k.view(torch.float8_e8m0fnu),
         cu_seqlens_q=cu_seqlens_q,
         cu_seqlens_k=cu_seqlens_k,
         seqused_q=seqused_q,
@@ -206,14 +227,14 @@ def _quant_lightning_indexer_metadata_impl(
     candidate_topk_blocks=-1,
     candidate_block_size=-1,
 ):
-    _, dsl_metadata = _get_dsl_ops("quant_lightning_indexer")
+    _, build_metadata = _get_cann_qli_ops()
 
-    return dsl_metadata(
-        cu_seqlens_q,
-        cu_seqlens_k,
-        seqused_q,
-        seqused_k,
-        cmp_residual_k,
+    return build_metadata(
+        cu_seqlens_q=cu_seqlens_q,
+        cu_seqlens_k=cu_seqlens_k,
+        seqused_q=seqused_q,
+        seqused_k=seqused_k,
+        cmp_residual_k=cmp_residual_k,
         batch_size=batch_size,
         max_seqlen_q=max_seqlen_q,
         max_seqlen_k=max_seqlen_k,
@@ -221,6 +242,7 @@ def _quant_lightning_indexer_metadata_impl(
         num_heads_k=num_heads_k,
         head_dim=head_dim,
         topk=topk,
+        quant_mode=CANN_QLI_MXFP4_QUANT_MODE,
         mask_mode=mask_mode,
         cmp_ratio=cmp_ratio,
         layout_q=layout_q,
