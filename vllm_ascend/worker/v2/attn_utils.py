@@ -81,6 +81,7 @@ from vllm_ascend.attention.utils import (
 from vllm_ascend.core.kv_cache_interface import (
     AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
+    AscendPackedAttentionSpec,
     AscendSFAIndexerCacheSpec,
     get_kv_cache_compression_ratio,
     requires_padded_page_layout,
@@ -1282,7 +1283,9 @@ def _allocate_kv_cache(
             k_size = kv_cache_tensor_size
             for layer_name in shared_names:
                 kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(k_size, alignment, device)
-        elif type(example_spec) is FullAttentionSpec and not enable_sfa(vllm_config):
+        elif (
+            type(example_spec) is FullAttentionSpec or isinstance(example_spec, AscendPackedAttentionSpec)
+        ) and not enable_sfa(vllm_config):
             for layer_name in shared_names:
                 layer_spec = layer_kv_cache_spec[layer_name]
                 layer_size = kv_cache_config.num_blocks * layer_spec.page_size_bytes
@@ -1598,6 +1601,21 @@ def _reshape_mamba_kv_cache(
     )
 
 
+def _reshape_packed_attention_cache(
+    raw_cache: torch.Tensor, spec: AscendPackedAttentionSpec, kernel_block_size: int
+) -> tuple[torch.Tensor, ...]:
+    kernel_pages = spec.block_size // kernel_block_size
+    num_blocks = raw_cache.numel() // spec.page_size_bytes * kernel_pages
+    shapes, dtypes = spec.get_packed_cache_layout(kernel_block_size)
+    views = create_cache_component_views(
+        raw_cache,
+        [(num_blocks, *shape) for shape in shapes],
+        dtypes,
+        spec.page_size_bytes // kernel_pages,
+    )
+    return tuple(views)
+
+
 def _reshape_kv_cache_v2(
     attn_groups: Sequence[AttentionGroup],
     kv_cache_raw_tensors: dict[str, Any],
@@ -1642,6 +1660,12 @@ def _reshape_kv_cache_v2(
                 continue
 
             kv_cache_spec = layer_kv_cache_spec[layer_name]
+
+            if isinstance(kv_cache_spec, AscendPackedAttentionSpec):
+                kv_caches[layer_name] = _reshape_packed_attention_cache(
+                    kv_cache_raw_tensors[layer_name], kv_cache_spec, kernel_block_size
+                )
+                continue
 
             if type(kv_cache_spec) is FullAttentionSpec and is_c8_mxfp_kv_quant(vllm_config):
                 raw_cache = kv_cache_raw_tensors[layer_name]
