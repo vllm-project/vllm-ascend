@@ -450,5 +450,5 @@ def test_quant_flashmla_prefill_reads_fp8_history_across_pages(monkeypatch):
     actual = prefill()
     raw = fp8.view(torch.int8)
     expected_rows = torch.cat((raw[2, 126:, 0], raw[0, :2, 0])).to(device)
-    monkeypatch.setattr(mla_v1, "load_mla_cache_context_rows", lambda *_: expected_rows)
+    monkeypatch.setattr(mla_v1, "load_quant_flashmla_context_rows", lambda *_: expected_rows.view(fp8.dtype))
     torch.testing.assert_close(actual, prefill(), rtol=0, atol=0)

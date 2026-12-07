@@ -450,6 +450,9 @@ def test_quant_flashmla_decode_prolog_writes_c8_cache_and_passes_packed_q(fallba
         "wait_for_kv_layer_from_connector": Mock(),
         "DecodeMLAPreprocessResult": SimpleNamespace,
     }
+    scope["store_quant_flashmla_rows"] = load(
+        "vllm_ascend/device/quant_flashmla_cache.py", "store_quant_flashmla_rows", scope
+    )
     weights = dict.fromkeys(("weight_dq", "weight_uq_qr", "weight_uk", "weight_dkv_kr"), object())
     norm = SimpleNamespace(weight=SimpleNamespace(data=object()), variance_epsilon=1e-6)
     impl = SimpleNamespace(
@@ -547,8 +550,44 @@ def test_split_nz_cache_preserves_page_stride_and_channel_fragments():
     split = load("vllm_ascend/attention/flashmla.py", "split_flashmla_cache", {"torch": torch})
     backing = torch.zeros(2, 1, 20, 128, 32, dtype=torch.uint8)
     cache = backing[:, :, :18].view(torch.float8_e4m3fn)
-    latent, rope = split(cache, 512)
+    latent, rope = split(cache, 512, quantized=True)
+    assert split(cache, 512, quantized=False)[0].shape == cache.shape
     assert latent.shape == (2, 1, 16, 128, 32)
     assert rope.shape == (2, 1, 2, 128, 32)
     rope.view(torch.uint8)[1, 0, 0, 127, 0] = 7
     assert backing[1, 0, 16, 127, 0] == 7
+
+
+@pytest.mark.parametrize("num_tokens", [0, 3])
+def test_quant_flashmla_prefill_reads_strided_nz_pages(num_tokens):
+    scope = {"torch": torch}
+    scope["mla_context_slots"] = load("vllm_ascend/device/paged_mla_cache_read.py", "mla_context_slots", scope)
+    read = load("vllm_ascend/device/quant_flashmla_cache.py", "load_quant_flashmla_context_rows", scope)
+    raw = torch.arange(3 * 20 * 128 * 32, dtype=torch.int64).byte().reshape(3, 1, 20, 128, 32)
+    raw.bitwise_xor_(torch.tensor([13, 42, 71], dtype=torch.uint8).view(3, 1, 1, 1, 1))
+    fp8 = raw[:, :, :18].view(torch.float8_e4m3fn)
+    lengths = torch.tensor([2, 1]) if num_tokens else torch.zeros(2, dtype=torch.int64)
+    result = read(
+        fp8[:, :, :16], fp8[:, :, 16:], torch.tensor([[1, 0], [2, 1]]), lengths, torch.tensor([127, 5]), num_tokens
+    )
+    expected = torch.stack([raw[page, 0, :18, offset].flatten() for page, offset in [(1, 127), (0, 0), (2, 5)]])
+    torch.testing.assert_close(result.view(torch.uint8), expected[:num_tokens])
+
+
+@pytest.mark.parametrize("heads,dcp,expected_nz", [(96, False, True), (12, True, True), (12, False, False)])
+def test_quant_flashmla_page_allocation_is_opt_in(heads, dcp, expected_nz):
+    scope = {"torch": torch, "is_950": lambda: True}
+    shape = load("vllm_ascend/device/quant_flashmla_cache.py", "flashmla_cache_shape", scope)
+    impl = SimpleNamespace(use_quant_flashmla=True, num_heads=heads, use_pcp=False, use_dcp=dcp)
+    spec = SimpleNamespace(is_draft=True, dtype=torch.float8_e4m3fn)
+    config = SimpleNamespace(kv_transfer_config=None)
+    args = (impl, spec, (2, 128, 1), 512, 64, config)
+    bbnd = (2, 128, 1, 576)
+    assert shape(*args) == ((2, 1, 18, 128, 32) if expected_nz else bbnd)
+    spec.is_draft = False
+    assert shape(*args) == bbnd
+    spec.is_draft = True
+    config.kv_transfer_config = object()
+    assert shape(*args) == bbnd
+    impl.use_quant_flashmla = False
+    assert shape(impl, spec, (2, 128, 1), 512, 64, None) == bbnd

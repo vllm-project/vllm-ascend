@@ -15,20 +15,6 @@ def load_mla_cache_rows_by_slots(cache_k, cache_v, slots):
     """Read selected ND MLA rows without making the source cache contiguous."""
     slots = slots.reshape(-1).to(torch.int64)
     num_tokens = slots.numel()
-    if cache_k.ndim == 5:
-        # The indexed result contains only the requested FP8 rows, even for a padded page stride.
-        block_size = cache_k.size(-2)
-        valid = slots >= 0
-        safe_slots = slots.clamp_min(0)
-        pages = safe_slots // block_size
-        offsets = safe_slots % block_size
-
-        def read_fragments(cache):
-            rows = cache.view(torch.int8)[pages, 0, :, offsets, :]
-            return rows.flatten(1)
-
-        rows = torch.cat((read_fragments(cache_k), read_fragments(cache_v)), dim=1)
-        return rows.masked_fill_(~valid[:, None], 0).view(cache_k.dtype)
     # The existing A3 batched copy can raise MTE errors on a partial final tile.
     # Repeat the first slot to fill the tile; the kernel zero-fills negative
     # slots and clamps their addresses, including when every slot is -1.
@@ -41,10 +27,13 @@ def load_mla_cache_rows_by_slots(cache_k, cache_v, slots):
 def load_mla_cache_context_rows(cache_k, cache_v, block_table, seq_lens, seq_offset, num_tokens):
     """Read the requested history rows in request order, preserving source strides."""
     if num_tokens == 0:
-        width = cache_k.size(-1) + cache_v.size(-1)
-        if cache_k.ndim == 5:
-            width = (cache_k.size(2) + cache_v.size(2)) * cache_k.size(-1)
-        return cache_k.new_empty((0, width))
+        return cache_k.new_empty((0, cache_k.shape[-1] + cache_v.shape[-1]))
+    slots = mla_context_slots(block_table, seq_lens, seq_offset, num_tokens, cache_k.shape[1])
+    return load_mla_cache_rows_by_slots(cache_k, cache_v, slots)
+
+
+def mla_context_slots(block_table, seq_lens, seq_offset, num_tokens, block_size):
+    """Map local chunk positions to physical token slots for either page layout."""
     # Device lengths describe local rows for both base and DCP paths.
     # Do not use global cumulative lengths from the CPU.
     lengths = seq_lens.to(torch.int64)
@@ -58,11 +47,8 @@ def load_mla_cache_context_rows(cache_k, cache_v, block_table, seq_lens, seq_off
     positions = positions - prefix_starts.index_select(0, requests)
     if seq_offset is not None:
         positions = positions + seq_offset.to(torch.int64).index_select(0, requests)
-    block_size = cache_k.size(-2) if cache_k.ndim == 5 else cache_k.size(1)
     physical_blocks = block_table[requests, positions // block_size].to(torch.int64)
-    slots = physical_blocks * block_size + positions % block_size
-
-    return load_mla_cache_rows_by_slots(cache_k, cache_v, slots)
+    return physical_blocks * block_size + positions % block_size
 
 
 def try_load_strided_mla_cache(cache_k, cache_v, block_table, seq_lens, seq_offset, key, value) -> bool:
