@@ -2,24 +2,36 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Kimi sliding drafts share the allocator without sharing target ownership."""
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from math import lcm
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import MambaSpec
+from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
 
 from tests.ut.core.test_paired_sfa_cache import make_config, make_specs
 from vllm_ascend.core.kv_cache_compat import SlidingWindowSpec
+from vllm_ascend.models.kimi_k3 import paired_sfa_cache
 from vllm_ascend.models.kimi_k3.paired_sfa_cache import (
     paired_sfa_cache_config,
     paired_sfa_cache_groups,
     paired_sfa_pool_bytes,
 )
-from vllm_ascend.utils import vllm_version_is
 
-pytestmark = pytest.mark.skipif(not vllm_version_is("0.34.0"), reason="Released vLLM 0.34 cache grouping")
+
+@dataclass(frozen=True, kw_only=True)
+class DraftWindowSpec(SlidingWindowSpec):
+    """Represent the spec-owned draft role on either cache API's layouts."""
+
+    is_draft: bool = True
+
+
+@dataclass(frozen=True)
+class LayerCacheConfig:
+    spec: KVCacheSpec
+    is_draft: bool
 
 
 def window_config(target_block=12288, *, dcp=1):
@@ -47,7 +59,7 @@ def window_spec(**overrides):
         is_draft=True,
         dcp_sharded=False,
     )
-    return SlidingWindowSpec(**(kwargs | overrides))
+    return DraftWindowSpec(**(kwargs | overrides))
 
 
 @pytest.mark.parametrize(
@@ -145,3 +157,46 @@ def test_one_kernel_page_larger_than_target_is_not_shrunk_or_padded():
     resized = groups[-1].kv_cache_spec.kv_cache_specs["model.layers.93.attn"]
     assert resized == original
     assert groups[0].kv_cache_spec.block_size == 1536
+
+
+@pytest.mark.parametrize("reported_version", ["0.34.0", "0.34.1", "0.35.0"])
+def test_spec_owned_window_sizing_is_independent_of_version(monkeypatch, reported_version):
+    config, target = window_config()
+    name = "model.layers.93.attn"
+    original = window_spec()
+    monkeypatch.setattr(paired_sfa_cache, "vllm_version_is", lambda version: version == reported_version)
+
+    groups = paired_sfa_cache_groups(config, target | {name: original})
+
+    resized = groups[-1].kv_cache_spec.kv_cache_specs[name]
+    assert groups[-1].layer_names == [name]
+    assert resized.block_size == 1536
+    assert resized.sliding_window == original.sliding_window
+    assert original.block_size == 128
+
+
+def test_layer_config_window_policy_is_not_rewritten(monkeypatch):
+    config, target = window_config()
+    name = "model.layers.93.attn"
+    original = window_spec()
+    specs = target | {name: original}
+    layer_configs = {key: LayerCacheConfig(spec, key == name) for key, spec in specs.items()}
+    # The native manager supplies coverage independently of spec geometry.
+    # Stub this API plumbing so the contract also runs on released vLLM.
+    native_group = Mock()
+    native_group.max_num_blocks_per_req.return_value = 12
+    monkeypatch.setattr(
+        paired_sfa_cache,
+        "KVCacheGroup",
+        SimpleNamespace(from_layers=Mock(return_value=native_group)),
+        raising=False,
+    )
+
+    groups = paired_sfa_cache_groups(config, specs, layer_configs=layer_configs)
+
+    assert groups[:-1] == paired_sfa_cache_groups(config, target)
+    assert groups[-1].layer_names == [name]
+    assert groups[-1].kv_cache_spec.kv_cache_specs[name] is original
+    assert specs[name] is original
+    assert original.block_size == 128
+    assert layer_configs[name].spec is original

@@ -113,7 +113,10 @@ def paired_sfa_cache_groups(config, specs, *, layer_configs=None):
     windowed = {
         name: spec
         for name, spec in ordered.items()
-        if vllm_version_is("0.34.0")
+        # Spec-owned draft metadata identifies the legacy allocation API.
+        # Native layer configs carry manager policy that this rewrite does
+        # not update.
+        if layer_configs is None
         and isinstance(spec, SlidingWindowSpec)
         and not isinstance(spec, SlidingWindowMLASpec)
         and spec.tokens_per_state == 1
