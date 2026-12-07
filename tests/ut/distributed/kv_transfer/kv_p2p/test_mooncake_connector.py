@@ -4265,6 +4265,56 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "Insufficient remote KV blocks for PD transfer"):
                     worker._get_kernel_block_ids([0], cast(ReqMeta, meta), 0, group_spec)
 
+    def test_small_swa_pages_preserve_producer_geometry_in_handoff(self):
+        producer = MooncakeConnectorScheduler.__new__(MooncakeConnectorScheduler)
+        producer.block_size = 128
+        producer.group_transfer_info = [
+            GroupTransferInfo(128, 0, False),
+            GroupTransferInfo(8, 2, False),
+        ]
+        producer.dcp_size = producer.pcp_size = producer.tp_size = 1
+        producer.engine_id = "producer"
+        producer.side_channel_host = "127.0.0.1"
+        producer.side_channel_port = 9000
+        producer.multi_nodes_meta_mapping = {}
+        producer._reqs_need_send = {}
+        producer._reqs_need_recv = {}
+        request = types.SimpleNamespace(
+            request_id="small-swa",
+            prompt_token_ids=list(range(63)),
+            output_token_ids=[1],
+            status=RequestStatus.FINISHED_LENGTH_CAPPED,
+            kv_transfer_params={"do_remote_decode": True},
+        )
+        delayed, params = producer.request_finished(request, ([9, 99], [0] * 6 + [36, 37, 999]))
+        self.assertTrue(delayed)
+        self.assertIsNotNone(params)
+        assert params is not None
+        self.assertEqual(params["remote_block_ids"], ([9], [36, 37]))
+        self.assertEqual(params["remote_group_page_tokens"], [128, 8])
+        self.assertEqual(params["remote_group_first_pages"], [0, 6])
+        metadata = MooncakeConnectorMetadata()
+        metadata.add_new_req(
+            request.request_id,
+            ([49], [5, 6]),
+            63,
+            params,
+            local_full_block_ids=([49], [0] * 6 + [5, 6]),
+        )
+        worker = self._build_non_cp_worker()
+        worker.block_size = 128
+        worker.block_size_scale = [[1]]
+        group_spec = {
+            "kv_cache_spec_type": "UniformTypeKVCacheSpecs",
+            "kv_cache_group_id": 1,
+            "block_size": 8,
+            "kv_cache_spec": {"layer_0": {"sliding_window": 8}},
+        }
+        self.assertEqual(
+            worker._get_kernel_block_ids([0], metadata.requests[request.request_id], 0, group_spec),
+            ([5, 6], [36, 37]),
+        )
+
     def test_get_kv_split_metadata_non_cp_uses_compress_ratio(self):
         """No-CP: the per-group compress_ratio scales the prefix-skip offset."""
         worker = self._build_non_cp_worker()
