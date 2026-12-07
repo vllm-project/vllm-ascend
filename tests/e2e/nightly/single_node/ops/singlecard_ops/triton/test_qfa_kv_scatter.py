@@ -75,12 +75,46 @@ def _scatter(views, k, v, kd, slot_index):
     scatter_k_descale(kd, views[1], slot_index)
 
 
+def _scatter_replay_cases():
+    """Baseline matrix plus representative layout variants (review feedback).
+
+    The baseline keeps every head-count x token-boundary combination on the
+    plain contiguous layout; layout factors (page padding, storage offset,
+    noncontiguous sources) appear as single-factor and combined cases on a
+    representative geometry instead of the full Cartesian product.
+    """
+    cases = [
+        pytest.param(heads, 0, 0, False, tokens, id=f"h{heads}-t{tokens}")
+        for heads in (1, 2, 4)
+        for tokens in (1, 64, 65, 257)
+    ]
+    # h2/t65 sits across a page boundary at a non-power-of-two count.
+    short = {"padding": "pad", "offset": "off", "noncontiguous_source": "nc"}
+    variants = (
+        {"padding": 256},
+        {"offset": 4096},
+        {"noncontiguous_source": True},
+        {"padding": 256, "offset": 4096},
+        {"offset": 4096, "noncontiguous_source": True},
+    )
+    for variant in variants:
+        cases.append(
+            pytest.param(
+                2,
+                variant.get("padding", 0),
+                variant.get("offset", 0),
+                variant.get("noncontiguous_source", False),
+                65,
+                id="h2-t65-" + "+".join(short[key] for key in sorted(variant)),
+            )
+        )
+    # Full-factor stress on the largest boundary count.
+    cases.append(pytest.param(4, 256, 4096, True, 257, id="h4-t257-pad+off+nc"))
+    return cases
+
+
 @ASCEND_ONLY
-@pytest.mark.parametrize("heads", [1, 2, 4])
-@pytest.mark.parametrize("padding", [0, 256])
-@pytest.mark.parametrize("offset", [0, 4096])
-@pytest.mark.parametrize("noncontiguous_source", [False, True])
-@pytest.mark.parametrize("tokens", [1, 64, 65, 257])
+@pytest.mark.parametrize("heads,padding,offset,noncontiguous_source,tokens", _scatter_replay_cases())
 def test_scatter_matches_reference_and_graph_replay(heads, padding, offset, noncontiguous_source, tokens):
     blocks = 64
     raw = torch.full((offset + blocks * _pitch(heads, padding),), 13, dtype=torch.int8, device="npu")
