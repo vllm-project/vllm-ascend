@@ -539,6 +539,48 @@ def test_wait_for_save_returns_before_write_but_release_waits(worker, aborted):
     assert worker.get_transfer_results().finished_sending == {"p-request"}
 
 
+@pytest.mark.parametrize("aborted", [False, True])
+def test_multi_connector_drains_write_and_only_reports_cancelled_requests(worker, monkeypatch, aborted):
+    worker.delay_free = False
+    release = threading.Event()
+    waiting = threading.Event()
+
+    def blocked_write(*args):
+        assert release.wait(5)
+        return 0
+
+    def observe_wait(futures):
+        futures = list(futures)
+        if any(future is write for future in futures):
+            waiting.set()
+        return wait(futures)
+
+    worker.engine.batch_transfer_sync_write.side_effect = blocked_write
+    worker.start_load_kv(source_meta(0, 8))
+    worker.save_kv_layer("model.layers.0.attn")
+    drive(worker, lambda: bool(worker._pending_sends))
+    write = worker._pending_sends[0][1]
+    monkeypatch.setattr(push_worker, "wait_futures", observe_wait)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        save = executor.submit(worker.wait_for_save)
+        try:
+            assert waiting.wait(3)
+            assert not save.done()
+        finally:
+            release.set()
+        save.result(timeout=3)
+    assert not worker._pending_sends
+    meta = MooncakeConnectorMetadata()
+    meta.requests_to_send = {"p-request": time.monotonic()}
+    if aborted:
+        meta.push_aborted_requests = {"p-request": target_params()}
+    worker.start_load_kv(meta)
+    worker.wait_for_save()
+    wait_for_completions(worker)
+    assert worker.get_transfer_results().finished_sending == ({"p-request"} if aborted else set())
+    assert not worker._reqs_send_state
+
+
 def test_done_socket_timeout_is_bounded(worker, monkeypatch):
     monkeypatch.setattr(
         worker, "_send_done_batch", push_worker.MooncakePushConnectorWorker._send_done_batch.__get__(worker)

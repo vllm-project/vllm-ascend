@@ -53,6 +53,8 @@ class MooncakePushMetadataThread(MooncakeMetadataThread):
 class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
     """Publish D allocations through the layerwise proxy; track P sends."""
 
+    delay_free = True
+
     def __init__(self, vllm_config: VllmConfig, engine_id: str, kv_cache_config: "KVCacheConfig") -> None:
         super().__init__(vllm_config, engine_id, kv_cache_config)
         self._metadata_thread: MooncakePushMetadataThread | None = None
@@ -223,9 +225,15 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
         if req_id not in self._reqs_sent_to_worker:
             self._reqs_need_send_layerwise.pop(req_id)
             return False, None
-        # Pin dispatched source blocks until the workers report finished_sending.
-        self._reqs_need_send[req_id] = time.monotonic()
-        self._reqs_pending_send[req_id] = self._reqs_need_send[req_id]
+        self._reqs_pending_send[req_id] = time.monotonic()
+        if normal_finish and not self.delay_free:
+            # The worker drained WRITEs before returning this output. Notify it
+            # to retire the send state without requesting another free.
+            self._reqs_sent_to_worker.remove(req_id)
+            self._reqs_need_send_layerwise.pop(req_id)
+            return False, None
+        # Cancellation can precede the worker's step barrier.
+        self._reqs_need_send[req_id] = self._reqs_pending_send[req_id]
         return True, None
 
     def update_connector_output(self, connector_output: "KVConnectorOutput") -> None:
@@ -240,7 +248,8 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
                 self._reqs_need_send_layerwise.pop(req_id)
                 self._reqs_pending_send.pop(req_id, None)
                 self._reqs_aborted.pop(req_id, None)
-        connector_output.finished_sending = finished_sending or None
+        if self.delay_free:
+            connector_output.finished_sending = finished_sending or None
 
     def set_xfer_handshake_metadata_from_workers(
         self, metadata: Mapping[int | tuple[int, ...], KVConnectorHandshakeMetadata]

@@ -282,15 +282,17 @@ def test_prefix_hit_publishes_cached_prefix_and_new_token_range(producer_schedul
     assert chunk.local_block_ids == ((1, 2, 3), (11, 12, 13))
 
 
+@pytest.mark.parametrize("delay_free", [False, True])
 @pytest.mark.parametrize("aborted", [False, True])
-def test_producer_delays_release_until_finished_sending(producer_scheduler, aborted):
+def test_producer_release_after_dispatch(producer_scheduler, aborted, delay_free):
     scheduler = producer_scheduler
+    scheduler.delay_free = delay_free
     request = prefill_request()
     allocate(scheduler, request)
     scheduler.build_connector_meta(step(request, ([1], [11])))
     if aborted:
         request.status = RequestStatus.FINISHED_ABORTED
-    assert scheduler.request_finished(request, ([1], [11])) == (True, None)
+    assert scheduler.request_finished(request, ([1], [11])) == (delay_free or aborted, None)
     terminal_step = step(request, None, computed=16, scheduled=0)
     meta = scheduler.build_connector_meta(terminal_step)
     assert set(meta.requests_to_send) == {request.request_id}
@@ -298,14 +300,23 @@ def test_producer_delays_release_until_finished_sending(producer_scheduler, abor
     assert set(meta.push_aborted_requests) == ({request.request_id} if aborted else set())
     assert not meta.push_send_requests
     assert not scheduler.build_connector_meta(terminal_step).requests_to_send
+    if not delay_free and not aborted:
+        assert not scheduler._reqs_need_send
+        assert not scheduler._reqs_sent_to_worker
+        assert not scheduler._reqs_need_send_layerwise
+        output = SimpleNamespace(finished_sending={"sibling"})
+        scheduler.update_connector_output(output)
+        assert output.finished_sending == {"sibling"}
+        return
     output = SimpleNamespace(finished_sending={request.request_id}, finished_recving=None)
     scheduler.update_connector_output(output)
     assert output.finished_sending == {request.request_id}
     assert not scheduler._reqs_need_send
     assert not scheduler._reqs_need_send_layerwise
-    # A duplicate completion cannot cause core to free an already-freed request.
-    scheduler.update_connector_output(output)
-    assert not output.finished_sending
+    if delay_free:
+        # A duplicate completion cannot cause core to free an already-freed request.
+        scheduler.update_connector_output(output)
+        assert not output.finished_sending
 
 
 @pytest.mark.parametrize("allocated", [False, True])

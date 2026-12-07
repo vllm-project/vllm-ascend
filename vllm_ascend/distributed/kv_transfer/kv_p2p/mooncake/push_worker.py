@@ -268,11 +268,14 @@ class SendReqInfo:
     expected_ranks: set[WorkerRank] | None = None
     consumer_engine_id: str | None = None
     inference_finished: bool = False
+    report_finished_sending: bool = True
     error: str | None = None
 
 
 class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
     """Coordinate P layer batches and D completion accounting."""
+
+    delay_free = True
 
     def __init__(self, vllm_config, engine_id, kv_cache_config) -> None:
         super().__init__(vllm_config, engine_id, kv_cache_config)
@@ -389,12 +392,14 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             for state in self._reqs_send_state.values():
                 if state.local_request_id in metadata.requests_to_send:
                     state.inference_finished = True
+                    state.report_finished_sending = self.delay_free
             for local_request_id, params in metadata.push_aborted_requests.items():
                 request_id = params["remote_request_id"]
                 state = self._reqs_send_state.get(request_id)
                 if state is None:
                     state = self._reqs_send_state[request_id] = SendReqInfo(local_request_id)
                 state.inference_finished = True
+                state.report_finished_sending = self.delay_free or local_request_id in metadata.requests_to_send
                 state.error = "P request aborted"
                 if not state.destinations:
                     # No WRITE was dispatched: notify D without querying cache
@@ -1220,9 +1225,12 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             }
         )
         self._process_sending_requests(finish_step=True)
+        if not self.delay_free:
+            # Collect completed WRITEs and drain any tail they unblocked.
+            while self._pending_sends:
+                wait_futures(future for _, future in self._pending_sends)
+                self._process_sending_requests(finish_step=True)
         self._send_completions()
-        # DONE waits for outstanding WRITEs in the sending pool. The scheduler
-        # keeps the source blocks until finished_sending.
         self._prefilling_request_ids = ()
 
     def maybe_raise_thread_error(self) -> None:
@@ -1251,7 +1259,8 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                     not dest.pending_layers and dest.completion is not None and dest.completion.done()
                     for dest in send_state.destinations.values()
                 ):
-                    results.finished_sending.add(send_state.local_request_id)
+                    if send_state.report_finished_sending:
+                        results.finished_sending.add(send_state.local_request_id)
                     del self._reqs_send_state[request_id]
         else:
             for kind, request_id, payload in self._drain_completion_events():
