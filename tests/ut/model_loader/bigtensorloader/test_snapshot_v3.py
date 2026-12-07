@@ -39,6 +39,7 @@ from vllm.model_executor.utils import (
 )
 
 from vllm_ascend.model_loader.bigtensorloader.bigtensorloader import BigTensorLoader
+from vllm_ascend.model_loader.bigtensorloader.config import BigTensorConfig
 
 
 class _Carrier:
@@ -571,11 +572,14 @@ class TestSnapshotParamLifecycle(unittest.TestCase):
 
     def setUp(self):
         self._tmpdir = tempfile.mkdtemp(prefix="snapshot_v3_param_lifecycle_")
-        self.loader = BigTensorLoader(
-            LoadConfig(
-                load_format="bigtensorloader",
-                model_loader_extra_config={"checkpoint_path": self._tmpdir, "bulk_h2d": True, "bulk_chunk_mb": 1},
-            )
+        # DefaultModelLoader.__init__ rejects BigTensorLoader-specific extra_config
+        # keys on upstream main/v0.34.0 (pre-existing); construct with an empty
+        # extra_config and assign BigTensorConfig directly for snapshot v3 tests.
+        self.loader = BigTensorLoader(LoadConfig(load_format="bigtensorloader"))
+        self.loader._config = BigTensorConfig(
+            checkpoint_path=self._tmpdir,
+            bulk_h2d=True,
+            bulk_chunk_mb=1,
         )
 
     def tearDown(self):
