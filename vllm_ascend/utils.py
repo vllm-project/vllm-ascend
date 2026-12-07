@@ -148,22 +148,18 @@ def get_pcp_profile_num_tokens(vllm_config: VllmConfig, max_num_tokens: int, max
     return profile_tokens
 
 
-def model_uses_qwen4_exp_qsa(model_config: Any) -> bool:
-    config = getattr(model_config, "hf_text_config", None)
-    layer_types = getattr(config, "layer_types", None) or ()
-    return (
-        getattr(model_config, "architecture", None)
-        in ("Qwen4ExpForCausalLM", "Qwen4ExpForConditionalGeneration", "Qwen4ExpMTP")
-        and getattr(config, "indexer_n_heads", None) is not None
-        and ("indexed_attention" in layer_types or "qwen_sparse_attention" in layer_types)
-    )
+def get_model_dcp_validator(model_config: Any):
+    """Look up model-specific DCP checks without loading the model implementation."""
+    from vllm_ascend.models.qwen4_exp import qsa_dcp
+
+    return qsa_dcp if qsa_dcp.supports_dcp(model_config) else None
 
 
 def model_supports_dcp(model_config: Any) -> bool:
     return (
         getattr(model_config, "use_mla", False)
         or model_uses_sfa_sparse(model_config)
-        or model_uses_qwen4_exp_qsa(model_config)
+        or get_model_dcp_validator(model_config) is not None
     )
 
 
