@@ -1,0 +1,4 @@
+pr: 24955
+entries:
+  - category: bugfix
+    text: CaMem releases newly allocated physical memory when mapping fails and reports native map and unmap failures as Python exceptions.
