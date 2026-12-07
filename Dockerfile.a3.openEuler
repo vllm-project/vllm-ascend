@@ -324,6 +324,8 @@ RUN set -e; \
     python3 -m pip cache purge
 
 # 6) vllm-ascend：SOC_VERSION 决定自定义算子编译目标（A3: ascend910_9391）
+#    editable 安装会触发 csrc 算子编译，耗时很长；输出写入日志文件，
+#    失败时只回显关键行，避免被 GitHub 失败注解截断而看不到真正原因。
 COPY . /vllm-workspace/vllm-ascend/
 ENV SOC_VERSION=$SOC_VERSION \
     TASK_QUEUE_ENABLE=1 \
@@ -332,10 +334,19 @@ RUN set -e; \
     export PIP_EXTRA_INDEX_URL="${ASCEND_INDEX_URL}"; \
     export VLLM_BATCH_INVARIANT=1; \
     set +u; for f in /usr/local/Ascend/cann/set_env.sh /usr/local/Ascend/ascend-toolkit/set_env.sh; do if [ -f "$f" ]; then . "$f"; fi; done; set -u; \
-    python3 -m pip install -e /vllm-workspace/vllm-ascend/ \
-        --extra-index-url ${PYTORCH_INDEX_URL} && \
-    python3 -m pip install concurrent-log-handler && \
-    python3 -m pip cache purge
+    echo "INFO: ASCEND_HOME_PATH=${ASCEND_HOME_PATH:-<unset>} MAX_JOBS=${MAX_JOBS:-<unset>} SOC_VERSION=${SOC_VERSION}"; \
+    LOG=/tmp/vllm_ascend_install.log; \
+    if ! python3 -m pip install -e /vllm-workspace/vllm-ascend/ \
+            --extra-index-url "${PYTORCH_INDEX_URL}" >"$LOG" 2>&1; then \
+        echo "ERROR: vllm-ascend 安装/算子编译失败，关键错误："; \
+        grep -inE "error:|fatal error|undefined reference|No such file|cannot find|Killed|Segmentation|CMake Error" "$LOG" \
+            | tail -n 8 | cut -c1-200; \
+        echo "--- 日志尾部 ---"; \
+        tail -n 12 "$LOG" | cut -c1-200; \
+        exit 1; \
+    fi; \
+    python3 -m pip install concurrent-log-handler >>"$LOG" 2>&1; \
+    python3 -m pip cache purge || true
 
 # 7) Rust 前端（vLLM 0.30 新增）：可选，构建失败不阻塞镜像（只缺 _rust_tool_parser）
 ENV RUSTUP_HOME=/usr/local/rustup \
