@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import asyncio
 import json
 import socket
 import threading
@@ -15,6 +16,7 @@ from vllm.v1.request import RequestStatus
 from zmq.constants import SocketOption, SocketType
 from zmq.sugar.context import Context
 
+from tests.ut.kv_offload.mooncake_v2.helpers import make_sliding_spec
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import utils
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_scheduler import GET_META_MSG
@@ -89,8 +91,8 @@ def scheduler():
 @pytest.fixture
 def metaserver(monkeypatch):
     def create(handler):
-        client = httpx.Client(transport=httpx.MockTransport(handler))
-        monkeypatch.setattr(utils.httpx, "Client", lambda **kwargs: client)
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        monkeypatch.setattr(utils.httpx, "AsyncClient", lambda **kwargs: client)
         return MooncakeMetaserverClient()
 
     return create
@@ -114,6 +116,10 @@ def test_d_serves_all_ranks_and_snapshot_is_stable(scheduler):
     groups: MooncakeTransferMetadataGroups = msgspec.msgpack.decode(response, type=MooncakeTransferMetadataGroups)
     assert groups.engine_id == "d"
     assert (groups.pp_size, groups.pcp_size, groups.tp_size, groups.dcp_size) == (2, 2, 2, 4)
+    encoded = msgspec.msgpack.encode(groups)
+    for pp_metadata in groups.metadata_by_pp_rank.values():
+        assert pp_metadata.layer_name_to_index == {name: i for i, name in enumerate(pp_metadata.layer_names)}
+    assert msgspec.msgpack.encode(groups) == encoded
     for (pp, pcp, tp), worker in metadata.items():
         actual = groups.metadata_by_pp_rank[pp].metadata_by_pcp_rank[pcp].metadata_by_tp_rank[tp]
         assert actual.kv_caches_base_addr == worker.kv_caches_base_addr
@@ -276,15 +282,17 @@ def test_prefix_hit_publishes_cached_prefix_and_new_token_range(producer_schedul
     assert chunk.local_block_ids == ((1, 2, 3), (11, 12, 13))
 
 
+@pytest.mark.parametrize("delay_free", [False, True])
 @pytest.mark.parametrize("aborted", [False, True])
-def test_producer_delays_release_only_for_unfinished_abort(producer_scheduler, aborted):
+def test_producer_release_after_dispatch(producer_scheduler, aborted, delay_free):
     scheduler = producer_scheduler
+    scheduler.delay_free = delay_free
     request = prefill_request()
     allocate(scheduler, request)
     scheduler.build_connector_meta(step(request, ([1], [11])))
     if aborted:
         request.status = RequestStatus.FINISHED_ABORTED
-    assert scheduler.request_finished(request, ([1], [11])) == (aborted, None)
+    assert scheduler.request_finished(request, ([1], [11])) == (delay_free or aborted, None)
     terminal_step = step(request, None, computed=16, scheduled=0)
     meta = scheduler.build_connector_meta(terminal_step)
     assert set(meta.requests_to_send) == {request.request_id}
@@ -292,14 +300,23 @@ def test_producer_delays_release_only_for_unfinished_abort(producer_scheduler, a
     assert set(meta.push_aborted_requests) == ({request.request_id} if aborted else set())
     assert not meta.push_send_requests
     assert not scheduler.build_connector_meta(terminal_step).requests_to_send
+    if not delay_free and not aborted:
+        assert not scheduler._reqs_need_send
+        assert not scheduler._reqs_sent_to_worker
+        assert not scheduler._reqs_need_send_layerwise
+        output = SimpleNamespace(finished_sending={"sibling"})
+        scheduler.update_connector_output(output)
+        assert output.finished_sending == {"sibling"}
+        return
     output = SimpleNamespace(finished_sending={request.request_id}, finished_recving=None)
     scheduler.update_connector_output(output)
-    assert output.finished_sending == ({request.request_id} if aborted else None)
+    assert output.finished_sending == {request.request_id}
     assert not scheduler._reqs_need_send
     assert not scheduler._reqs_need_send_layerwise
-    # A duplicate completion cannot cause core to free an already-freed request.
-    scheduler.update_connector_output(output)
-    assert not output.finished_sending
+    if delay_free:
+        # A duplicate completion cannot cause core to free an already-freed request.
+        scheduler.update_connector_output(output)
+        assert not output.finished_sending
 
 
 @pytest.mark.parametrize("allocated", [False, True])
@@ -323,23 +340,24 @@ def test_abort_before_dispatch_preserves_routing_without_pinning_blocks(producer
 
 
 @pytest.mark.parametrize("external_tokens", [0, 16])
-def test_metaserver_dispatch_is_concurrent_and_snapshots_blocks(scheduler, external_tokens, metaserver):
+@pytest.mark.parametrize("num_requests", [2, 512])
+def test_metaserver_dispatch_is_concurrent_and_snapshots_blocks(scheduler, external_tokens, num_requests, metaserver):
     scheduler.dcp_size = 1
     scheduler.set_xfer_handshake_metadata_from_workers(workers())
-    entered = [threading.Event(), threading.Event()]
-    release = threading.Event()
+    entered = [threading.Event() for _ in range(num_requests)]
+    release = asyncio.Event()
     messages = []
 
-    def handle(http_request):
+    async def handle(http_request):
         message = json.loads(http_request.content)
         messages.append(message)
         entered[int(message["request_id"].rsplit("-", 1)[1])].set()
-        assert release.wait(3)
+        await asyncio.wait_for(release.wait(), timeout=3)
         return httpx.Response(200, json={"status": "ok"})
 
     scheduler.metaserver_client = metaserver(handle)
     try:
-        for i in range(2):
+        for i in range(num_requests):
             request = SimpleNamespace(
                 request_id=f"cmpl-parent-{i}-12345678",
                 num_prompt_tokens=32,
@@ -355,21 +373,23 @@ def test_metaserver_dispatch_is_concurrent_and_snapshots_blocks(scheduler, exter
             )
             blocks[0][0] = 99
         assert all(event.wait(3) for event in entered)
-        # Both HTTP calls are blocked, while scheduler metadata can still progress.
+        # All HTTP calls are waiting, while scheduler metadata can still progress.
         output = SimpleNamespace()
         meta = scheduler.build_connector_meta(output)
-        assert len(meta.push_requests) == (2 if external_tokens else 0)
-        assert {message["request_id"] for message in messages} == {"cmpl-parent-0", "cmpl-parent-1"}
+        assert len(meta.push_requests) == (num_requests if external_tokens else 0)
+        assert {message["request_id"] for message in messages} == {f"cmpl-parent-{i}" for i in range(num_requests)}
         for message in messages:
-            assert message["remote_block_ids"] == [[1, 2], [3, 4]]
+            assert message["remote_block_ids"] == ([[1, 2], [3, 4]] if external_tokens else [[1], [3]])
             assert message["remote_request_id"] == message["request_id"] + "-12345678"
             assert len(message["remote_worker_addresses"]) == 8
             assert message["remote_num_external_tokens"] == external_tokens
             assert message["remote_num_computed_tokens"] == 16
     finally:
-        release.set()
+        scheduler.metaserver_client._loop.call_soon_threadsafe(release.set)
         scheduler.metaserver_client.shutdown()
     assert scheduler.metaserver_client.client.is_closed
+    assert not scheduler.metaserver_client._thread.is_alive()
+    assert not scheduler.metaserver_client._tasks
     assert not scheduler.metaserver_client.get_failed_requests()
 
 
@@ -387,7 +407,7 @@ def test_metaserver_failure_is_propagated_without_redispatch(scheduler, failure,
 
     scheduler.metaserver_client = metaserver(handle)
     scheduler.metaserver_client.submit("request", "http://proxy/v1/metaserver", {})
-    scheduler.metaserver_client.executor.shutdown(wait=True)
+    scheduler.metaserver_client.shutdown()
     assert len(calls) == (3 if failure == "connect" else 1)
     # The next metadata-only step carries failures; other scheduler hooks
     # neither raise nor consume the result before the worker can see it.
@@ -463,7 +483,7 @@ def test_metaserver_mamba_blocks_exclude_only_speculative_tail(scheduler, use_re
     )
     blocks = ([1, 2], [10, 11, 12])
     scheduler.update_state_after_alloc(request, SimpleNamespace(get_block_ids=lambda: blocks), 32)
-    scheduler.metaserver_client.executor.shutdown(wait=True)
+    scheduler.metaserver_client.shutdown()
     assert messages[0]["remote_block_ids"] == [[1, 2], [10, 11, 12] if use_replayssm else [10]]
     assert "remote_num_speculative_tokens" not in messages[0]
     assert blocks == ([1, 2], [10, 11, 12])
@@ -482,19 +502,18 @@ def test_invalid_metaserver_url_fails_before_http(scheduler, metaserver, url):
     handler.assert_not_called()
 
 
-def test_executor_rejection_cannot_publish_enqueued_metadata(scheduler, metaserver, monkeypatch):
+@pytest.mark.parametrize("closed", [False, True])
+def test_metaserver_submission_rejection_does_not_publish_metadata(scheduler, metaserver, monkeypatch, closed):
     handler = Mock(return_value=httpx.Response(200))
     scheduler.metaserver_client = metaserver(handler)
-    enqueued = []
-
-    def reject_after_enqueue(task):
-        enqueued.append(task)
-        raise RuntimeError("cannot start new thread")
-
-    monkeypatch.setattr(scheduler.metaserver_client.executor, "submit", reject_after_enqueue)
-    scheduler.metaserver_client.submit("d-request", "http://proxy/v1/metaserver", {})
-    # Simulate another pool thread picking up the rejected work item later.
-    enqueued[0]()
+    if closed:
+        scheduler.metaserver_client.shutdown()
+    with monkeypatch.context() as patch:
+        if not closed:
+            patch.setattr(
+                scheduler.metaserver_client._loop, "call_soon_threadsafe", Mock(side_effect=RuntimeError("closed"))
+            )
+        scheduler.metaserver_client.submit("d-request", "http://proxy/v1/metaserver", {})
     handler.assert_not_called()
     assert scheduler.build_connector_meta(None).push_failed_requests == {"d-request": True}
 
@@ -509,3 +528,22 @@ def test_scheduler_shutdown_stops_metadata_even_if_client_cleanup_fails(schedule
     thread.shutdown.assert_called_once_with()
     assert scheduler.metaserver_client is None
     assert scheduler._metadata_thread is None
+
+
+@pytest.mark.parametrize("cp", [1, 4])
+def test_swa_destination_table_ends_before_replayed_token(scheduler, cp):
+    scheduler.dcp_size = cp
+    scheduler.group_block_size = [16]
+    scheduler.group_unique_specs = [[replace(make_sliding_spec(), sliding_window=16)]]
+    scheduler.metaserver_client = Mock()
+    # The replay token starts a new page; publishing it would shift the suffix.
+    request = SimpleNamespace(
+        request_id="cmpl-test-12345678",
+        num_prompt_tokens=129,
+        kv_transfer_params={"do_remote_prefill": True, "num_computed_tokens": 16},
+    )
+    scheduler.update_state_after_alloc(request, SimpleNamespace(get_block_ids=lambda: ([0] * 7 + [108, 109],)), 112)
+    message = scheduler.metaserver_client.submit.call_args.args[2]
+    # Window clipping preserves the boundary null page for the worker to skip.
+    assert message["remote_block_ids"] == ((0, 108),)
+    assert message["remote_num_computed_tokens"] + message["remote_num_external_tokens"] == 128
