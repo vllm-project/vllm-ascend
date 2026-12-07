@@ -874,8 +874,7 @@ def patch_worker_runtime(
         "get_tp_group": MagicMock(return_value=tp_group),
         "get_pp_group": MagicMock(return_value=SimpleNamespace(rank_in_group=1)),
         "get_pcp_group": MagicMock(return_value=SimpleNamespace(rank_in_group=0, world_size=pcp_size)),
-        "get_decode_context_model_parallel_world_size": MagicMock(return_value=2),
-        "get_decode_context_model_parallel_rank": MagicMock(return_value=1),
+        "get_dcp_group": MagicMock(return_value=SimpleNamespace(world_size=2, rank_in_group=1)),
         "get_ip": MagicMock(return_value="10.0.0.2"),
         "global_te": global_te,
     }
@@ -927,7 +926,7 @@ def test_dp_workers_publish_distinct_handshake_ports(monkeypatch, independent_dp
 @pytest.mark.parametrize("tp", [2, 4])
 def test_indexer_cp_keeps_connector_dcp_rank_and_size_ordinary(monkeypatch, tp):
     patch_worker_runtime(monkeypatch)
-    monkeypatch.setattr(base_worker, "get_decode_context_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(base_worker, "get_dcp_group", lambda: SimpleNamespace(world_size=1, rank_in_group=0))
     monkeypatch.setattr(base_worker, "get_tensor_model_parallel_rank", lambda: tp - 1)
     config = make_worker_config()
     config.parallel_config.tensor_parallel_size = tp
