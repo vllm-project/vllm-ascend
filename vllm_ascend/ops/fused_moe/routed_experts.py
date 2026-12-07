@@ -592,6 +592,10 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             shard_tokens = _EXTRA_CTX.max_tokens_across_pcp
         else:
             shard_tokens = _EXTRA_CTX.max_tokens_across_dp
+        if shard_tokens is None:
+            # Early setup paths and non-runner call sites may not populate the
+            # padded shard size yet; keep the original full-logit gather.
+            return False
         return shard_tokens >= MIN_TOKENS_FOR_LOCAL_TOPK
 
     def forward_impl(

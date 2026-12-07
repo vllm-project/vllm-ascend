@@ -329,6 +329,22 @@ def test_local_routing_capability_is_independent_of_dp_and_features(dp_size, dis
     assert AscendRoutedExperts._can_select_experts_before_gather(layer, comm) == (disabled_by is None)
 
 
+@pytest.mark.parametrize("pcp_size,metric", [(1, "max_tokens_across_dp"), (8, "max_tokens_across_pcp")])
+@pytest.mark.parametrize("shard_tokens,expected", [(None, False), (1023, False), (1024, True), (2048, True)])
+def test_local_topk_gate_falls_back_when_shard_size_is_unset(monkeypatch, pcp_size, metric, shard_tokens, expected):
+    # Focus on the threshold policy: capability checks are covered separately.
+    layer = SimpleNamespace(
+        moe_config=SimpleNamespace(dp_size=2, pcp_size=pcp_size),
+        _can_select_experts_before_gather=lambda method: True,
+    )
+    comm = MagicMock(spec=routed_experts_module.AllGatherCommImpl)
+    context = SimpleNamespace(max_tokens_across_dp=None, max_tokens_across_pcp=None)
+    setattr(context, metric, shard_tokens)
+    monkeypatch.setattr(routed_experts_module, "_EXTRA_CTX", context)
+
+    assert AscendRoutedExperts._should_select_experts_before_gather(layer, comm) is expected
+
+
 @pytest.mark.parametrize("tokens", [48, 1023, 1024, 2000])
 @pytest.mark.parametrize("dp_size", [1, 2])
 @pytest.mark.parametrize("feature", ["plain", "capture_mapping", "mix", "dynamic", "profile", "force", "lora"])
