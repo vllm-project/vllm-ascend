@@ -406,6 +406,22 @@ class AscendC8MXFPAttentionBackend(AscendAttentionBackend):
     def customize_spec(cls, spec: "AttentionSpec") -> "AttentionSpec":
         return mxfp_cache_spec(spec)
 
+    @classmethod
+    def get_runtime_shapes_and_dtypes(
+        cls,
+        spec: "AttentionSpec",
+        num_blocks: int,
+        kernel_block_size: int | None = None,
+    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
+        """Describe the four PA_NZ components in physical packet order."""
+        block_size = spec.block_size if kernel_block_size is None else kernel_block_size
+        if block_size <= 0 or spec.block_size % block_size:
+            raise ValueError("Attention kernel block size must divide the manager block size.")
+        runtime_blocks = num_blocks * (spec.block_size // block_size)
+        return mxfp_packet_shapes_and_dtypes(
+            runtime_blocks, spec.num_kv_heads, spec.head_size, spec.head_size_v, block_size
+        )
+
     @staticmethod
     def get_impl_cls() -> type["AscendC8MXFPAttentionBackendImpl"]:
         if is_pcp_enabled() or is_dcp_enabled():
