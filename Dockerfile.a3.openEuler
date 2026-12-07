@@ -31,7 +31,7 @@
 # 可选参数：
 #   --build-arg KYLIN_REPO_URL=<麒麟 dnf 源 .repo 地址>   基础镜像已内置源，缺省即用镜像内配置
 #   --build-arg CANN_BASE_URL=<内网 CANN 包地址>          外网不可达时改为内网镜像
-#   --build-arg CANN_VERSION=9.1.0                        CANN 版本
+#   --build-arg CANN_VERSION=9.2.1                        CANN 版本（v0.30.0 要求）
 #   --build-arg CANN_PKG_ARCH=aarch64|x86_64              缺省按构建架构自动选择
 #   --build-arg ETCD_VERSION=v3.5.21                      内置 etcd 版本
 #   --build-arg GCC_VERSION=12.3.0                        软件源无 C++20 工具链时源码编译的 GCC 版本
@@ -42,7 +42,7 @@ ARG OS_IMAGE=cr.kylinos.cn/kylin/kylin-server-init:v10sp3-2403
 # CI（.github/workflows/_nightly_image_build.yaml 的 read_cann_version）从首个 FROM
 # 行里解析 "cann:<version>-" 来生成 nightly 镜像 tag。麒麟基座镜像名不含 CANN 版本，
 # 这里放一个只用于版本提取的占位阶段：没有任何阶段引用它，BuildKit 不会构建/拉取。
-FROM swr.cn-north-12.myhuaweicloud.com/base_image/ascend-ci/cann:9.1.0-a3-openeuler24.03-py3.12
+FROM swr.cn-north-12.myhuaweicloud.com/base_image/ascend-ci/cann:9.2.1-a3-openeuler24.03-py3.12
 FROM ${OS_IMAGE}
 
 ARG PYTHON_VERSION=3.12.4
@@ -62,8 +62,8 @@ ARG TARGETPLATFORM
 
 # CANN 包（内外网可整体替换 CANN_BASE_URL）
 # A3 系列 ops 包名中的 "A3" 为大写：Ascend-cann-A3-ops_<ver>_linux-<arch>.run
-ARG CANN_BASE_URL=https://ascend-repo.obs.cn-east-2.myhuaweicloud.com/CANN/CANN%209.1.0
-ARG CANN_VERSION=9.1.0
+ARG CANN_BASE_URL=https://ascend-repo.obs.cn-east-2.myhuaweicloud.com/CANN/CANN%209.2.1
+ARG CANN_VERSION=9.2.1
 ARG CANN_PKG_ARCH=""
 ARG ETCD_VERSION=v3.5.21
 ARG MOTOR_REQUIRED=0
@@ -243,8 +243,8 @@ RUN python3 -m pip install --no-cache-dir -U pip setuptools wheel && \
 # 3) CANN：toolkit -> nnal -> A3-ops
 #    包名按 uname -m 选架构；NNAL 必须先 source toolkit 的 set_env.sh，否则退出码 4。
 #    下载统一用 curl（麒麟自带 wget 在该网络下不可用），并带 Referer 头，否则 OBS 拒绝。
-ARG CANN_BASE_URL=https://ascend-repo.obs.cn-east-2.myhuaweicloud.com/CANN/CANN%209.1.0
-ARG CANN_VERSION=9.1.0
+ARG CANN_BASE_URL=https://ascend-repo.obs.cn-east-2.myhuaweicloud.com/CANN/CANN%209.2.1
+ARG CANN_VERSION=9.2.1
 ARG CANN_PKG_ARCH=""
 RUN set -e; \
     ARCH="${CANN_PKG_ARCH:-$(uname -m)}"; \
@@ -348,10 +348,14 @@ RUN set -e; \
                 --extra-index-url "${PYTORCH_INDEX_URL}" && \
            python3 -m pip install concurrent-log-handler; } >"$LOG" 2>&1; then \
         echo "ERROR: vllm-ascend 安装/算子编译失败"; \
+        echo "INFO: catlass_files=$(find /vllm-workspace/vllm-ascend/csrc/third_party/catlass -type f 2>/dev/null | wc -l) disk_free=$(df -h / | awk 'NR==2{print $4}') nofile=$(ulimit -n)"; \
         echo "ERR_HITS=$(grep -c -iE 'error:|fatal error|undefined reference|CMake Error|Killed' "$LOG" || true)"; \
+        echo "--- 真实编译错误（排除 ld.lld 级联噪音，取前 5 条）---"; \
         grep -n -iE 'error:|fatal error|undefined reference|CMake Error|Killed' "$LOG" \
-            | tail -n 3 | cut -c1-220 || true; \
-        tail -n 2 "$LOG" | cut -c1-220; \
+            | grep -v 'ld\.lld' | head -n 5 | cut -c1-400 || true; \
+        echo "--- 末 2 条错误 ---"; \
+        grep -n -iE 'error:|fatal error|undefined reference|CMake Error|Killed' "$LOG" \
+            | tail -n 2 | cut -c1-400 || true; \
         exit 1; \
     fi; \
     python3 -m pip cache purge || true; \
