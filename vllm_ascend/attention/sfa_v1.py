@@ -50,6 +50,8 @@ from vllm_ascend.attention.utils import (
     get_tq_fused_slot_bytes,
     get_tq_packed_bytes,
     has_requests_to_run_as_prefill,
+    is_pcp_sharded_metadata,
+    is_replicated_draft_model_tag,
     maybe_save_kv_layer_to_connector,
     notify_kv_cache_written,
     split_decodes_and_prefills,
@@ -606,7 +608,7 @@ def needs_pcp_kv_gather(attn_metadata: AscendSFAMetadata, is_decode_sharded: boo
     gather when another rank has one. A step built without a PCP context
     (e.g. a replicated draft decode) keeps an unexpanded slot mapping.
     """
-    if not attn_metadata.uses_pcp_sharded_layout:
+    if not is_pcp_sharded_metadata(attn_metadata):
         return False
     return is_decode_sharded or attn_metadata.num_prefills > 0 or attn_metadata.pcp_has_global_prefill
 
@@ -798,6 +800,7 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
         else:
             cos, sin = get_cos_and_sin_mla(input_positions, use_cache=(draft_index is None), use_rope=self.use_rope)
 
+        is_pcp_sharded = pcp_context is not None and uses_pcp_sharded_layout(common_attn_metadata, self.use_pcp)
         metadata = self.metadata_cls(  # type: ignore
             num_input_tokens=num_input_tokens,
             num_actual_tokens=num_actual_tokens,
@@ -806,9 +809,7 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
             seq_lens_cpu=seq_lens_cpu,
             slot_mapping=slot_mapping,
             pcp_slot_mapping=pcp_slot_mapping,
-            uses_pcp_sharded_layout=(
-                pcp_context is not None and uses_pcp_sharded_layout(common_attn_metadata, self.use_pcp)
-            ),
+            uses_pcp_sharded_layout=is_pcp_sharded,
             pcp_has_global_prefill=bool(
                 pcp_context is not None and has_requests_to_run_as_prefill(pcp_context.global_batch)
             ),
@@ -832,7 +833,7 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
         ) = split_decodes_and_prefills(
             common_attn_metadata,
             decode_threshold=self.decode_threshold,
-            treat_short_extends_as_decodes=not self.use_pcp,
+            treat_short_extends_as_decodes=not is_pcp_sharded,
         )
         if self.nope:
             self._prepare_nope_metadata(metadata, draft_index)
@@ -954,8 +955,11 @@ class AscendSFAImpl(MLAAttentionImpl):
 
         ascend_config = get_ascend_config()
         self.vllm_config = get_current_vllm_config()
-        self.pcp_enabled = self.vllm_config.parallel_config.prefill_context_parallel_size > 1
-        self.is_pcp_decode_sharded = self.vllm_config.parallel_config.pcp_shard_decode_requests
+        self._is_replicated_draft = is_replicated_draft_model_tag()
+        self.pcp_enabled = (not self._is_replicated_draft) and (
+            self.vllm_config.parallel_config.prefill_context_parallel_size > 1
+        )
+        self.is_pcp_decode_sharded = self.pcp_enabled and self.vllm_config.parallel_config.pcp_shard_decode_requests
         # SFA absorbs kv_b_proj (and, for KV consumers on PROLOG_V3, the fused
         # qkv/q projections) and disposes the source parameters. A disposed
         # parameter is no longer a valid destination for the in-place weight
@@ -1405,7 +1409,9 @@ class AscendSFAImpl(MLAAttentionImpl):
         defer_wait: bool = False,
     ) -> tuple | Callable[[], tuple]:
         """Prepare KV once; optionally defer completion until after Q projection."""
-        gather_kv = self.pcp_enabled and needs_pcp_kv_gather(attn_metadata, self.is_pcp_decode_sharded)
+        is_pcp_sharded = getattr(self, "pcp_enabled", False) and is_pcp_sharded_metadata(attn_metadata)
+        is_pcp_decode_sharded = getattr(self, "is_pcp_decode_sharded", False)
+        gather_kv = is_pcp_sharded and needs_pcp_kv_gather(attn_metadata, is_pcp_decode_sharded)
         if gather_kv and self.qk_rope_head_dim == 0:
             # NoPE projects actual tokens, but slots retain the padded rank stride.
             pad = attn_metadata.num_input_tokens - kv_no_split.shape[0]
@@ -1439,7 +1445,7 @@ class AscendSFAImpl(MLAAttentionImpl):
                     slots = torch.cat((rank_slots[0, :replicated], rank_slots[:, replicated:].flatten()))
                 if defer_wait:
                     logger.info_once("SFA PCP main KV AllGather overlaps MLA Q projection.")
-        elif self.pcp_enabled:
+        elif is_pcp_sharded:
             slots = slots[:local_rows]
 
         def finish():
@@ -1864,14 +1870,13 @@ class AscendSFAImpl(MLAAttentionImpl):
         assert k_pe is not None
         assert k_nope is not None
         assert knope_scale is not None
+        is_pcp_decode_sharded = getattr(self, "is_pcp_decode_sharded", False)
         if (
-            self.pcp_enabled
+            getattr(self, "pcp_enabled", False)
             and slot_mapping_sfa.numel() != k_nope.shape[0]
-            and needs_pcp_kv_gather(attn_metadata, self.is_pcp_decode_sharded)
+            and needs_pcp_kv_gather(attn_metadata, is_pcp_decode_sharded)
         ):
-            replicated_tokens = get_pcp_num_replicated_tokens(
-                attn_metadata.num_decode_tokens, self.is_pcp_decode_sharded
-            )
+            replicated_tokens = get_pcp_num_replicated_tokens(attn_metadata.num_decode_tokens, is_pcp_decode_sharded)
             if replicated_tokens:
                 pcp_size = get_pcp_group().world_size
                 local_tokens = attn_metadata.num_input_tokens
@@ -1983,7 +1988,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         self,
         attn_metadata: M,
     ) -> torch.Tensor:
-        if self.pcp_enabled:
+        if getattr(self, "pcp_enabled", False) and is_pcp_sharded_metadata(attn_metadata):
             assert attn_metadata.pcp_slot_mapping is not None
             return attn_metadata.pcp_slot_mapping
         return attn_metadata.slot_mapping
@@ -2100,7 +2105,8 @@ class AscendSFAImpl(MLAAttentionImpl):
             return self._forward_impl(layer_name, hidden_states, kv_cache, attn_metadata, output)
         # A short prefill shard can look like decode locally. Preserve the
         # global prefill decision so every PCP rank selects the same mode.
-        has_prefill = attn_metadata is not None and (
+        is_pcp_sharded = getattr(self, "pcp_enabled", False) and is_pcp_sharded_metadata(attn_metadata)
+        has_prefill = is_pcp_sharded and (
             attn_metadata.pcp_has_global_prefill
             or attn_metadata.attn_state
             not in {
@@ -2108,7 +2114,7 @@ class AscendSFAImpl(MLAAttentionImpl):
                 AscendAttentionState.SpecDecoding,
             }
         )
-        needs_global_metadata = attn_metadata is not None and (has_prefill or self.is_pcp_decode_sharded)
+        needs_global_metadata = is_pcp_sharded and (has_prefill or getattr(self, "is_pcp_decode_sharded", False))
         with self._parallel_o_proj.batch(needs_global_metadata=needs_global_metadata, has_prefill=has_prefill):
             return self._forward_impl(layer_name, hidden_states, kv_cache, attn_metadata, output)
 
@@ -2137,12 +2143,11 @@ class AscendSFAImpl(MLAAttentionImpl):
         if attn_metadata is None:
             return self._forward_dummy(hidden_states, output, project_gate, o_capacity)
 
+        pcp_enabled = getattr(self, "pcp_enabled", False)
         if self.qk_rope_head_dim == 0:
             num_tokens = min(hidden_states.shape[0], attn_metadata.slot_mapping.shape[0])
             if get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.FULL:
-                if self.vllm_config.parallel_config.prefill_context_parallel_size > 1 and needs_pcp_kv_gather(
-                    attn_metadata, self.is_pcp_decode_sharded
-                ):
+                if pcp_enabled and needs_pcp_kv_gather(attn_metadata, getattr(self, "is_pcp_decode_sharded", False)):
                     # Empty and uneven PCP ranks must keep the same padded
                     # rows for KV gathers and O-projection collectives.
                     num_tokens = min(num_tokens, attn_metadata.num_input_tokens)
@@ -2196,14 +2201,16 @@ class AscendSFAImpl(MLAAttentionImpl):
                 # update the paged SFA and LI caches.
                 self.layerwise_kv_cache_hook.wait_for_layer(layer_name)
 
-            gather_pcp_kv = self.pcp_enabled and needs_pcp_kv_gather(attn_metadata, self.is_pcp_decode_sharded)
+            gather_pcp_kv = pcp_enabled and needs_pcp_kv_gather(
+                attn_metadata, getattr(self, "is_pcp_decode_sharded", False)
+            )
             fused_slots = slot_mapping_sfa
             if gather_pcp_kv:
                 fused_slots = attn_metadata.pcp_prolog_local_slots
                 assert fused_slots is not None and attn_metadata.pcp_prolog_global_slots is not None, (
                     "PCP fused preprocessing requires slots prepared by the metadata builder."
                 )
-            if self.pcp_enabled and not gather_pcp_kv:
+            if pcp_enabled and is_pcp_sharded_metadata(attn_metadata) and not gather_pcp_kv:
                 # Reuse the builder's local view to cache the int64 conversion across layers.
                 fused_slots = attn_metadata.slot_mapping
             hidden_states, ql_nope, q_pe, q_c = self._sfa_preprocess_prolog_v3(
@@ -2245,7 +2252,11 @@ class AscendSFAImpl(MLAAttentionImpl):
             kv_outputs: Callable[[], tuple] | tuple
             kv_args = (kv_no_split, cos, sin, kv_cache, slot_mapping_sfa, attn_metadata)
             # Preserve immediate non-PCP writes, including offload subclass commits.
-            kv_outputs = self.exec_kv(*kv_args, defer_wait=True) if self.pcp_enabled else self.exec_kv(*kv_args)
+            kv_outputs = (
+                self.exec_kv(*kv_args, defer_wait=True)
+                if pcp_enabled and is_pcp_sharded_metadata(attn_metadata)
+                else self.exec_kv(*kv_args)
+            )
             # Prioritize cache inputs before weights consumed after attention.
             if self.runtime_has_indexer and hasattr(type(self.indexer), "prepare_pcp_hidden"):
                 assert k_hidden_states is not None and indexer_attn_metadata is not None

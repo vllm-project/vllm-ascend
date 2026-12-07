@@ -4,7 +4,7 @@
 
 import json
 from contextlib import nullcontext
-from copy import copy, deepcopy
+from copy import deepcopy
 from dataclasses import replace as dataclass_replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -176,20 +176,20 @@ def validate_eplb_on_cpu(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("tp_size", "pcp_size", "dp_size", "enabled", "redundant", "expected", "phase"),
+    ("tp_size", "pcp_size", "dp_size", "enabled", "redundant", "phase"),
     [
-        (1, 8, 1, True, 0, False, "prefill"),
-        (1, 8, 1, True, 0, False, "decode"),
-        (1, 8, 1, True, 8, False, "prefill"),
-        (2, 8, 1, True, 0, True, "prefill"),
-        (2, 8, 1, True, 0, True, "decode"),
-        (1, 8, 2, True, 0, True, "decode"),
-        (2, 1, 1, True, 0, True, "prefill"),
-        (1, 8, 1, False, 0, False, "all"),
+        (1, 8, 1, True, 0, "prefill"),
+        (1, 8, 1, True, 0, "decode"),
+        (1, 8, 1, True, 8, "prefill"),
+        (2, 8, 1, True, 0, "prefill"),
+        (2, 8, 1, True, 0, "decode"),
+        (1, 8, 2, True, 0, "decode"),
+        (2, 1, 1, True, 0, "prefill"),
+        (1, 8, 1, False, 0, "all"),
     ],
 )
 def test_dspark_draft_eplb_policy(
-    eplb_worker_config, validate_eplb_on_cpu, tp_size, pcp_size, dp_size, enabled, redundant, expected, phase
+    eplb_worker_config, validate_eplb_on_cpu, tp_size, pcp_size, dp_size, enabled, redundant, phase
 ):
     config = replace(
         eplb_worker_config,
@@ -207,24 +207,17 @@ def test_dspark_draft_eplb_policy(
     )
     original_additional_config = deepcopy(config.additional_config)
     draft = build_dspark_draft_config(config)
-    # Upstream DFlash derives PCP=1 later; the Ascend builder keeps topology.
+    # Physical PCP topology and EPLB settings remain intact on the draft config.
+    assert draft is config
     assert draft.parallel_config.prefill_context_parallel_size == pcp_size
-    assert (draft is config) == (pcp_size == 1)
     assert draft.parallel_config.enable_expert_parallel
-    assert draft.parallel_config.enable_eplb == expected
-    assert draft.parallel_config.eplb_config.num_redundant_experts == (redundant if expected else 0)
+    assert draft.parallel_config.enable_eplb == enabled
+    assert draft.parallel_config.eplb_config.num_redundant_experts == redundant
     assert draft.additional_config == config.additional_config == original_additional_config
-    assert config.parallel_config.prefill_context_parallel_size == pcp_size
-    assert config.parallel_config.enable_eplb == enabled
-    assert config.parallel_config.eplb_config.num_redundant_experts == redundant
 
 
-def test_dspark_draft_config_leaves_dcp_to_upstream(eplb_worker_config):
-    """PCP=2/DCP=2 on TP=1 is valid for the target; the draft copy keeps it.
-
-    Re-validating PCP=1 with DCP=2 on TP=1 would fail, so the Ascend builder
-    must not change the PCP/DCP sizes; upstream DFlash derives them.
-    """
+def test_dspark_draft_config_preserves_pcp_dcp_and_clears_only_engram_dp_shared_memory(eplb_worker_config):
+    """PCP=2/DCP=2 on TP=1 is valid for the target; the draft keeps it intact."""
     config = replace(
         eplb_worker_config,
         parallel_config=replace(
@@ -234,14 +227,13 @@ def test_dspark_draft_config_leaves_dcp_to_upstream(eplb_worker_config):
         ),
     )
     draft = build_dspark_draft_config(config)
-    assert draft is not config
+    assert draft is config
     assert draft.parallel_config.prefill_context_parallel_size == 2
     assert draft.parallel_config.decode_context_parallel_size == 2
-    assert not draft.parallel_config.enable_eplb
-    assert config.parallel_config.enable_eplb
+    assert draft.parallel_config.enable_eplb
 
 
-def test_dspark_loader_reconstructs_physical_topology_then_exposes_query_view(eplb_worker_config, monkeypatch):
+def test_dspark_loader_preserves_physical_pcp_dcp_topology(eplb_worker_config, monkeypatch):
     parallel = replace(
         eplb_worker_config.parallel_config,
         decode_context_parallel_size=8,
@@ -258,9 +250,7 @@ def test_dspark_loader_reconstructs_physical_topology_then_exposes_query_view(ep
     assert spec.draft_parallel_config.prefill_context_parallel_size == 1
     assert spec.draft_parallel_config.decode_context_parallel_size == 1
 
-    # The loader receives the PCP=1 query view created by DFlash's constructor.
-    config.parallel_config = copy(parallel)
-    config.parallel_config.prefill_context_parallel_size = 1
+    # The loader receives the unmodified physical ParallelConfig directly.
     with (
         patch(
             "vllm.model_executor.model_loader.get_model", side_effect=RuntimeError("reached model construction")
@@ -270,12 +260,11 @@ def test_dspark_loader_reconstructs_physical_topology_then_exposes_query_view(ep
         patch_dspark.speculator_module.load_dspark_model(torch.nn.Module(), config)
 
     loaded = get_model.call_args.kwargs["vllm_config"].parallel_config
-    assert loaded.pipeline_parallel_size == loaded.prefill_context_parallel_size == 1
+    assert loaded.pipeline_parallel_size == 1
+    assert loaded.prefill_context_parallel_size == 8
     assert loaded.decode_context_parallel_size == 8
     assert loaded.cp_kv_cache_interleave_size == loaded.dcp_kv_cache_interleave_size == 4
     assert parallel.prefill_context_parallel_size == parallel.decode_context_parallel_size == 8
-    with pytest.raises(ValueError, match="must be divisible"):
-        patch_dspark.dspark_utils.replace(parallel, prefill_context_parallel_size=1)
 
 
 @pytest.mark.parametrize("speculator_cls", [AscendMultiModuleMTPSpeculator, AscendMTPSpeculator310])

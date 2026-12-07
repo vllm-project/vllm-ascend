@@ -50,6 +50,7 @@ from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
     KVCacheRuntimeShapes,
     _select_seq_lens,
+    is_replicated_draft_model_tag,
     needs_layer_aware_fia_graph_replay,
     notify_kv_cache_written,
     split_decodes_and_prefills,
@@ -323,11 +324,15 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
     def _split_decodes_and_prefills(
         self,
         common_attn_metadata: AscendCommonAttentionMetadata,
+        *,
+        is_pcp_sharded: bool | None = None,
     ) -> tuple[int, int, int, int]:
+        if is_pcp_sharded is None:
+            is_pcp_sharded = uses_pcp_sharded_layout(common_attn_metadata, self.use_pcp)
         return split_decodes_and_prefills(
             common_attn_metadata,
             decode_threshold=self.decode_threshold,
-            treat_short_extends_as_decodes=not self.use_pcp,
+            treat_short_extends_as_decodes=not is_pcp_sharded,
         )
 
     def build(
@@ -336,15 +341,15 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
         common_attn_metadata: AscendCommonAttentionMetadata,
         fast_build: bool = False,
     ) -> AscendMetadata:
-        pcp_shard_slot_mapping = (
-            common_attn_metadata.slot_mapping if uses_pcp_sharded_layout(common_attn_metadata, self.use_pcp) else None
-        )
+        is_pcp_sharded = uses_pcp_sharded_layout(common_attn_metadata, self.use_pcp)
+        pcp_shard_slot_mapping = common_attn_metadata.slot_mapping if is_pcp_sharded else None
         num_reqs = common_attn_metadata.num_reqs
         num_actual_tokens = common_attn_metadata.num_actual_tokens
         query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu[: num_reqs + 1]
 
         num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = self._split_decodes_and_prefills(
-            common_attn_metadata
+            common_attn_metadata,
+            is_pcp_sharded=is_pcp_sharded,
         )
 
         block_table = common_attn_metadata.block_table_tensor
@@ -590,11 +595,13 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 "PCP rank only holds its slice of the prompt and the encoder attention path does not gather the "
                 "other ranks' K/V, so the result would silently be wrong. Set --prefill-context-parallel-size to 1."
             )
+        is_replicated_draft = is_replicated_draft_model_tag()
         self.use_pcp = (
             type(self) is AscendAttentionBackendImpl
+            and not is_replicated_draft
             and self.vllm_config.parallel_config.prefill_context_parallel_size > 1
         )
-        self.is_pcp_decode_sharded = self.vllm_config.parallel_config.pcp_shard_decode_requests
+        self.is_pcp_decode_sharded = self.use_pcp and self.vllm_config.parallel_config.pcp_shard_decode_requests
         self.num_heads = num_heads
         self.head_size = head_size
         self.scale = float(scale)

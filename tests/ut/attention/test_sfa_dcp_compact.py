@@ -117,17 +117,19 @@ def test_pcp_dcp_history_view_preserves_causal_topk_and_attention(world, interle
 @pytest.mark.parametrize("history_gather", [False, True])
 @pytest.mark.parametrize("pending", [False, True])
 @pytest.mark.parametrize("pcp", [False, True])
-def test_pcp_indexer_waits_for_history_before_cache_collectives(history_gather, pending, pcp):
+@pytest.mark.parametrize("sharded_layout", [False, True])
+def test_pcp_indexer_waits_for_history_before_cache_collectives(history_gather, pending, pcp, sharded_layout):
     impl = AscendSFADCPImpl.__new__(AscendSFADCPImpl)
     impl.pcp_enabled = pcp
     handle = Mock()
     metadata = AscendSFADCPMetadata.__new__(AscendSFADCPMetadata)
+    metadata.uses_pcp_sharded_layout = sharded_layout
     metadata.dcp_context = SimpleNamespace(
         kv_gather_block_ids=torch.arange(2) if history_gather else None,
         gather_context=SimpleNamespace(handle=handle) if pending else None,
     )
     impl._before_indexer(metadata)
-    assert handle.wait.call_count == int(pcp and history_gather and pending)
+    assert handle.wait.call_count == int(pcp and sharded_layout and history_gather and pending)
 
 
 @pytest.mark.parametrize(

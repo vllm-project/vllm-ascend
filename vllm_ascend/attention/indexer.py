@@ -51,6 +51,8 @@ from vllm_ascend.attention.utils import (
     KVCacheRuntimeShapes,
     RuntimeComponentShape,
     has_requests_to_run_as_prefill,
+    is_pcp_sharded_metadata,
+    is_replicated_draft_model_tag,
     split_decodes_and_prefills,
     uses_pcp_sharded_layout,
 )
@@ -488,8 +490,9 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         # Cache-write gathers for parallel layouts: PCP all-gathers every
         # non-replicated token across the CP group. Base layout is a no-op.
         parallel_config = get_current_vllm_config().parallel_config
-        self.use_pcp = parallel_config.prefill_context_parallel_size > 1
-        self._is_pcp_decode_sharded = parallel_config.pcp_shard_decode_requests
+        is_replicated_draft = is_replicated_draft_model_tag()
+        self.use_pcp = (not is_replicated_draft) and (parallel_config.prefill_context_parallel_size > 1)
+        self._is_pcp_decode_sharded = self.use_pcp and parallel_config.pcp_shard_decode_requests
         self._use_fused_cache_store = (
             type(self) is AscendSFAIndexerBackend
             and not self.use_pcp  # Keep PCP cache gathering and slot remapping on the existing path.
@@ -878,6 +881,14 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         slot_mapping = indexer_metadata.slot_mapping
         if not self.use_pcp:
             return k_li, k_li_scale, slot_mapping
+        if not is_pcp_sharded_metadata(indexer_metadata):
+            # Replicated draft decode keeps rank-local slots; trim to the live prefix.
+            num_tokens = indexer_metadata.num_actual_tokens
+            return (
+                k_li[:num_tokens],
+                k_li_scale[:num_tokens] if k_li_scale is not None else None,
+                slot_mapping[:num_tokens],
+            )
 
         tensors = (k_li,) if k_li_scale is None else (k_li, k_li_scale)
         tensor_dtypes = tuple(tensor.dtype for tensor in tensors)
@@ -888,20 +899,10 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         num_replicated_tokens = get_pcp_num_replicated_tokens(
             indexer_metadata.num_decode_tokens, self._is_pcp_decode_sharded
         )
-        if not indexer_metadata.uses_pcp_sharded_layout:
-            # An unexpanded slot mapping (e.g. a replicated draft decode)
-            # means every rank holds the same tokens: write them locally.
-            num_replicated_tokens = indexer_metadata.num_actual_tokens
-
         local_rows = tensors[0].shape[0]
         # Without a replicated decode prefix (pure prefill or sharded PCP batches),
         # gather all local rows asynchronously and let forward() overlap Q compute.
-        if (
-            indexer_metadata.uses_pcp_sharded_layout
-            and num_replicated_tokens == 0
-            and local_rows > 0
-            and slot_mapping.shape[0] > local_rows
-        ):
+        if num_replicated_tokens == 0 and local_rows > 0 and slot_mapping.shape[0] > local_rows:
             group = get_pcp_group()
             if group.world_size > 1:
                 assert all(tensor.shape[0] == local_rows for tensor in tensors)
@@ -1855,20 +1856,21 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
     ) -> torch.Tensor:
         slots = slot_mapping
         if self.use_pcp:
-            # Match _gather_cache_inputs / _gather_prefill_cache_inputs without
-            # gathering data: replicated decodes occur once, followed by each
-            # rank's prefill rows. PCP-only sharded decode gathers all rows.
-            replicated = get_pcp_num_replicated_tokens(num_decode_tokens, self._is_pcp_decode_sharded)
             if not is_pcp_sharded:
-                replicated = num_actual_tokens
-            if slots.shape[0] <= num_input_tokens or replicated == num_input_tokens:
-                slots = slots[:replicated]
+                slots = slots[:num_actual_tokens]
             else:
-                pcp_size = self.vllm_config.parallel_config.prefill_context_parallel_size
-                slots = slots[: pcp_size * num_input_tokens]
-                if replicated:
-                    rank_slots = slots.view(pcp_size, num_input_tokens)
-                    slots = torch.cat((rank_slots[0, :replicated], rank_slots[:, replicated:].flatten()))
+                # Match _gather_cache_inputs / _gather_prefill_cache_inputs without
+                # gathering data: replicated decodes occur once, followed by each
+                # rank's prefill rows. PCP-only sharded decode gathers all rows.
+                replicated = get_pcp_num_replicated_tokens(num_decode_tokens, self._is_pcp_decode_sharded)
+                if slots.shape[0] <= num_input_tokens or replicated == num_input_tokens:
+                    slots = slots[:replicated]
+                else:
+                    pcp_size = self.vllm_config.parallel_config.prefill_context_parallel_size
+                    slots = slots[: pcp_size * num_input_tokens]
+                    if replicated:
+                        rank_slots = slots.view(pcp_size, num_input_tokens)
+                        slots = torch.cat((rank_slots[0, :replicated], rank_slots[:, replicated:].flatten()))
         slots = slots.view(-1)
         if slots.numel() > self._slot_capacity:
             raise ValueError(f"Indexer cache-write rows {slots.numel()} exceed capacity {self._slot_capacity}")

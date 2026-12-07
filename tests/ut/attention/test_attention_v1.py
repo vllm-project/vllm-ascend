@@ -363,6 +363,7 @@ def test_pcp_builder_keeps_short_extend_in_prefill() -> None:
     builder.decode_threshold = 1
     builder.use_pcp = True
     common_metadata = SimpleNamespace(
+        pcp_context=object(),
         max_query_len=4,
         num_reqs=2,
         num_actual_tokens=5,
@@ -371,6 +372,9 @@ def test_pcp_builder_keeps_short_extend_in_prefill() -> None:
     )
 
     assert builder._split_decodes_and_prefills(common_metadata) == (0, 2, 0, 5)
+    # Without a PCP context (e.g. replicated draft or capture), short extends stay on the decode path.
+    common_metadata.pcp_context = None
+    assert builder._split_decodes_and_prefills(common_metadata) == (1, 1, 1, 4)
 
 
 def test_pcp_replicated_draft_decode_writes_cache_locally() -> None:

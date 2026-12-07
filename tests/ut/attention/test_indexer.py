@@ -1063,3 +1063,28 @@ def test_sharded_pcp_prefill_uses_global_history_and_local_query_rows(
 def test_hisparse_indexer_remap_capacity(capture_size, expected_rows):
     builder = _make_builder(pcp_size=2, hisparse_stride=3, capture_size=capture_size)
     assert builder._table_capacity[0] == expected_rows
+
+
+def test_indexer_non_sharded_layout_bypasses_upstream_pcp_gather(monkeypatch):
+    """Non-PCP metadata must bypass _gather_prefill_cache_inputs even when use_pcp=True."""
+    indexer = AscendSFAIndexerBackend.__new__(AscendSFAIndexerBackend)
+    indexer.use_pcp = True
+    indexer.enable_sparse_li_c4 = False
+    indexer._is_pcp_decode_sharded = True
+    key = torch.arange(24, dtype=torch.float32).reshape(4, 6)
+    scale = torch.ones(4, 1)
+    slots = torch.tensor([10, 11, 12, -1])
+    metadata = SimpleNamespace(
+        slot_mapping=slots,
+        num_decode_tokens=2,
+        num_actual_tokens=3,
+        uses_pcp_sharded_layout=False,
+    )
+    gather = Mock(side_effect=AssertionError("Non-PCP metadata must not call _gather_prefill_cache_inputs"))
+    monkeypatch.setattr(indexer_module, "_gather_prefill_cache_inputs", gather)
+
+    out_k, out_scale, out_slots = indexer._gather_cache_inputs(key, scale, metadata)
+    gather.assert_not_called()
+    torch.testing.assert_close(out_k, key[:3])
+    torch.testing.assert_close(out_scale, scale[:3])
+    torch.testing.assert_close(out_slots, slots[:3])

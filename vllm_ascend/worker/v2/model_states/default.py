@@ -537,11 +537,12 @@ class AscendModelState(DefaultModelState):
             # Piecewise cudagraphs and eager use the actual request count.
             num_reqs = input_batch.num_reqs
 
+        is_pcp_step = self.pcp_manager is not None and self.pcp_manager.is_target_attn_groups(attn_groups)
         # TODO: Remove the PIECEWISE dummy condition once the common metadata
         # path handles padded attention inputs separately from logical queries.
         if (
             cudagraph_mode == CUDAGraphMode.FULL
-            or self.vllm_config.parallel_config.prefill_context_parallel_size > 1
+            or is_pcp_step
             or (cudagraph_mode == CUDAGraphMode.PIECEWISE and input_batch.is_dummy)
         ):
             # Token-shaped metadata must match the padded model inputs.
@@ -669,7 +670,7 @@ class AscendModelState(DefaultModelState):
             max_query_len = input_batch.num_scheduled_tokens.max().item()
         pcp_context = (
             self.pcp_manager.build_attention_context(input_batch, block_tables, slot_mappings)
-            if self.pcp_manager is not None and self.pcp_manager.is_target_attn_groups(attn_groups)
+            if is_pcp_step and self.pcp_manager is not None
             else None
         )
         # attn_metadata is needed when update_full_graph_params, but no way can get it now.

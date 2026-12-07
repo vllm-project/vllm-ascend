@@ -555,6 +555,7 @@ def test_mla_pcp_prefill_gathers_padded_cache_inputs() -> None:
 
     pcp_group = SimpleNamespace(world_size=2, rank_in_group=1)
     metadata = _make_pcp_metadata(num_actual_tokens=3, num_decode_tokens=1)
+    metadata.uses_pcp_sharded_layout = True
     metadata.slot_mapping = torch.tensor(
         [5, 10, 11, -1, -1, 20, 21, -1],
         dtype=torch.int64,
@@ -625,6 +626,7 @@ def test_mla_pcp_nope_prefill_trims_gathered_outputs() -> None:
 
     pcp_group = SimpleNamespace(world_size=2, rank_in_group=1)
     metadata = _make_pcp_metadata(num_actual_tokens=3, num_decode_tokens=1)
+    metadata.uses_pcp_sharded_layout = True
     metadata.slot_mapping = torch.tensor(
         [5, 10, 11, -1, -1, 20, 21, -1],
         dtype=torch.int64,
@@ -686,6 +688,7 @@ def test_mla_pcp_no_rope_gathers_before_cache_write() -> None:
 
     pcp_group = SimpleNamespace(world_size=2, rank_in_group=0)
     metadata = _make_pcp_metadata(num_actual_tokens=2, num_decode_tokens=2)
+    metadata.uses_pcp_sharded_layout = True
     metadata.slot_mapping = torch.tensor([5, -1, 7, -1], dtype=torch.int64)
     impl.use_pcp = True
     impl.use_mla_rope = False
@@ -3140,6 +3143,7 @@ class TestAscendMLAImpl(TestBase):
                 q_c = torch.zeros(padded_tokens, self.impl.q_lora_rank)
                 kv = torch.zeros(padded_tokens, self.impl.kv_lora_rank + self.impl.qk_rope_head_dim)
                 metadata = SimpleNamespace(
+                    uses_pcp_sharded_layout=True,
                     num_decode_tokens=0,
                     num_actual_tokens=num_tokens,
                     slot_mapping=torch.arange(2 * padded_tokens),
@@ -3614,3 +3618,170 @@ def test_split_fused_qkv_lora_peels_kimi_output_gate():
     torch.testing.assert_close(q_c, qkv_lora[:, :4])
     torch.testing.assert_close(kv_no_split, qkv_lora[:, 4:9])
     torch.testing.assert_close(gate, qkv_lora[:, 9:])
+
+
+@pytest.mark.parametrize(
+    ("model_tag", "expected_use_pcp"),
+    [
+        ("backbone", True),
+        ("dflash_head", False),
+        ("dspark_head", False),
+    ],
+)
+def test_mla_impl_init_disables_pcp_for_replicated_draft_tags(model_tag: str, expected_use_pcp: bool) -> None:
+    from contextlib import nullcontext
+
+    from vllm.compilation.backends import set_model_tag
+
+    mock_tp = MagicMock(spec=GroupCoordinator)
+    mock_tp.world_size = 1
+    mock_tp.rank_in_group = 0
+    mock_tp.device_group = MagicMock()
+
+    vllm_config = MagicMock()
+    vllm_config.parallel_config = MagicMock(
+        prefill_context_parallel_size=4,
+        decode_context_parallel_size=4,
+        pcp_shard_decode_requests=False,
+        tensor_parallel_size=1,
+        cp_kv_cache_interleave_size=128,
+        enable_expert_parallel=False,
+    )
+    vllm_config.model_config = MagicMock(
+        dtype=torch.bfloat16,
+        runner_type="generate",
+        is_hybrid=False,
+        use_mla=True,
+        max_model_len=4096,
+    )
+    vllm_config.model_config.hf_config = SimpleNamespace(model_type="deepseek_v3")
+    vllm_config.model_config.hf_text_config = SimpleNamespace()
+    vllm_config.cache_config = MagicMock(cache_dtype="auto", block_size=128)
+    vllm_config.speculative_config = MagicMock(method="dspark", num_speculative_tokens=4)
+    vllm_config.speculative_config.draft_model_config.quantization = None
+    vllm_config.kv_transfer_config = None
+    vllm_config.additional_config = {}
+    ascend_config = SimpleNamespace(
+        enable_kv_nz=False,
+        multistream_overlap_shared_expert=False,
+        mla_config=SimpleNamespace(enable_shared_expert_dp=False),
+        finegrained_tp_config=SimpleNamespace(oproj_tensor_parallel_size=0),
+        sparse_kv_offload_config=SimpleNamespace(enabled=False),
+        recompute_scheduler_enable=False,
+        enable_prefetch_mlp_weight=False,
+        prolog_config=None,
+    )
+
+    tag_ctx = nullcontext() if model_tag == "backbone" else set_model_tag(model_tag)
+    with (
+        tag_ctx,
+        patch("vllm.distributed.parallel_state._TP", mock_tp),
+        patch("vllm_ascend.attention.mla_v1.get_current_vllm_config", return_value=vllm_config),
+        patch("vllm_ascend.attention.utils.get_current_vllm_config", return_value=vllm_config),
+        patch("vllm_ascend.attention.mla_v1.get_ascend_config", return_value=ascend_config),
+        patch("vllm_ascend.attention.mla_v1.get_ascend_device_type", return_value=AscendDeviceType.A3),
+        patch("vllm_ascend.attention.mla_v1.enabling_mlapo", return_value=False),
+    ):
+        impl = AscendMLAImpl(
+            num_heads=8,
+            head_size=576,
+            scale=1.0,
+            num_kv_heads=1,
+            alibi_slopes=None,
+            sliding_window=None,
+            kv_cache_dtype="auto",
+            blocksparse_params=None,
+            logits_soft_cap=None,
+            attn_type=None,
+            kv_sharing_target_layer_name=None,
+            q_lora_rank=1536,
+            kv_lora_rank=512,
+            qk_nope_head_dim=128,
+            qk_rope_head_dim=64,
+            qk_head_dim=192,
+            v_head_dim=128,
+            kv_b_proj=MagicMock(),
+            o_proj=MagicMock(),
+            q_proj=MagicMock(),
+            q_b_proj=MagicMock(),
+            fused_qkv_a_proj=None,
+            kv_a_proj_with_mqa=MagicMock(),
+            kv_a_layernorm=MagicMock(),
+            q_a_layernorm=MagicMock(),
+            rotary_emb=MagicMock(),
+            g_proj=None,
+            use_mla_rope=True,
+        )
+    assert impl.use_pcp is expected_use_pcp
+    assert impl._is_replicated_draft is (not expected_use_pcp)
+    assert impl.use_dcp is True
+    assert impl.is_pcp_decode_sharded is False
+
+
+def test_mla_runtime_pcp_paths_follow_metadata_layout_and_guard_replicated_draft() -> None:
+    from vllm_ascend.attention.context_parallel.mla_cp import AscendMlaDCPImpl, DCPChunkedContextMetadata
+
+    # 1. exec_kv_prefill & _get_num_prefill_kv_tokens stay local when uses_pcp_sharded_layout=False
+    impl = AscendMLAImpl.__new__(AscendMLAImpl)
+    impl.use_pcp = True
+    impl.is_pcp_decode_sharded = False
+    impl.use_mla_rope = False
+    impl.use_quant_flashmla = False
+    impl.num_kv_heads = 1
+    impl.kv_lora_rank = 2
+    impl.qk_rope_head_dim = 1
+    impl._exec_kv_no_rope = MagicMock(return_value=(torch.zeros(2, 1), torch.zeros(2, 2)))
+    metadata = _make_pcp_metadata(num_actual_tokens=3, num_decode_tokens=1)
+    metadata.uses_pcp_sharded_layout = False
+    metadata.prefill.pcp_local_num_input_tokens = 8
+    slots = torch.tensor([10, 11], dtype=torch.int64)
+    with patch(
+        "vllm_ascend.attention.mla_v1._gather_prefill_cache_inputs",
+        side_effect=AssertionError("non-PCP metadata must not gather KV"),
+    ):
+        impl.exec_kv_prefill(
+            torch.zeros(2, 3),
+            torch.zeros(2, 1),
+            torch.zeros(2, 1),
+            (torch.empty(0), torch.empty(0)),
+            slots,
+            attn_metadata=metadata,
+        )
+    assert impl._get_num_prefill_kv_tokens(metadata) == 2
+    impl._exec_kv_no_rope.assert_called_once()
+
+    # 2. AscendMlaDCPImpl.get_context_block_table switches between local and global table by uses_pcp_sharded_layout
+    dcp_impl = AscendMlaDCPImpl.__new__(AscendMlaDCPImpl)
+    dcp_impl.use_pcp = True
+    local_table = torch.tensor([[1, 2]], dtype=torch.int32)
+    global_table = torch.tensor([[9, 10]], dtype=torch.int32)
+    chunked_context = DCPChunkedContextMetadata.__new__(DCPChunkedContextMetadata)
+    chunked_context.pcp_global_block_table = global_table
+    metadata.prefill.block_table = local_table
+    metadata.prefill.chunked_context = chunked_context
+    metadata.uses_pcp_sharded_layout = False
+    assert dcp_impl.get_context_block_table(metadata) is local_table
+    metadata.uses_pcp_sharded_layout = True
+    assert dcp_impl.get_context_block_table(metadata) is global_table
+
+    # 3. Replicated draft MLA layer rejects PCP-sharded metadata at forward entry
+    draft_impl = AscendMLAImpl.__new__(AscendMLAImpl)
+    draft_impl._is_replicated_draft = True
+    draft_impl.use_output_gate = False
+    draft_impl.g_proj = None
+    draft_impl.num_heads = 2
+    draft_impl.v_head_dim = 4
+    draft_impl.o_proj = MagicMock()
+    draft_meta = _make_pcp_metadata(num_actual_tokens=2, num_decode_tokens=0)
+    draft_meta.uses_pcp_sharded_layout = True
+    with (
+        patch("vllm_ascend.attention.mla_v1._EXTRA_CTX", SimpleNamespace(num_tokens=2)),
+        pytest.raises(RuntimeError, match="Replicated draft MLA layer cannot execute PCP-sharded metadata"),
+    ):
+        draft_impl.forward(
+            layer_name="draft.attn",
+            hidden_states=torch.zeros(2, 8),
+            kv_cache=(),
+            attn_metadata=draft_meta,
+            output=torch.zeros(2, 8),
+        )

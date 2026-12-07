@@ -395,9 +395,30 @@ def is_dcp_enabled():
     return parallel_config.decode_context_parallel_size > 1
 
 
+REPLICATED_DRAFT_MODEL_TAGS = frozenset(("dflash_head", "dspark_head"))
+
+
+def is_replicated_draft_model_tag(model_tag: str | None = None) -> bool:
+    """Return whether the active model tag belongs to a replicated draft model.
+
+    DFlash and DSpark drafts keep the physical PCP topology in ParallelConfig
+    while executing rank-local (never PCP-partitioned) forwards.
+    """
+    if model_tag is None:
+        from vllm.compilation import backends
+
+        model_tag = getattr(backends, "model_tag", None)
+    return model_tag in REPLICATED_DRAFT_MODEL_TAGS
+
+
 def is_pcp_enabled():
     parallel_config = get_current_vllm_config().parallel_config
     return parallel_config.prefill_context_parallel_size > 1
+
+
+def is_pcp_sharded_metadata(attn_metadata: Any) -> bool:
+    """Return whether runtime attention metadata uses a PCP-sharded layout."""
+    return getattr(attn_metadata, "uses_pcp_sharded_layout", False) is True
 
 
 def uses_pcp_sharded_layout(common_attn_metadata: "AscendCommonAttentionMetadata", use_pcp: bool) -> bool:
@@ -409,10 +430,13 @@ def uses_pcp_sharded_layout(common_attn_metadata: "AscendCommonAttentionMetadata
     """
     if not use_pcp:
         return False
-    if common_attn_metadata.pcp_context is None:
-        assert common_attn_metadata.slot_mapping.shape[0] <= common_attn_metadata.num_input_tokens, (
-            "PCP metadata without a PCP context must keep a rank-local slot mapping."
-        )
+    if getattr(common_attn_metadata, "pcp_context", None) is None:
+        slot_mapping = getattr(common_attn_metadata, "slot_mapping", None)
+        num_input_tokens = getattr(common_attn_metadata, "num_input_tokens", None)
+        if slot_mapping is not None and num_input_tokens is not None:
+            assert slot_mapping.shape[0] <= num_input_tokens, (
+                "PCP metadata without a PCP context must keep a rank-local slot mapping."
+            )
         return False
     return True
 

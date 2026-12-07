@@ -1532,6 +1532,7 @@ def test_sfa_pcp_forward_selects_mode_and_gathers_weight_for_global_prefill(
     output = torch.empty(1, 3)
     metadata = SimpleNamespace(
         attn_state=attn_state,
+        uses_pcp_sharded_layout=True,
         pcp_has_global_prefill=global_has_prefill,
     )
     with (
@@ -1941,17 +1942,40 @@ def test_sfa_split_counts_with_and_without_pcp(
 ):
     builder = _make_sfa_split_builder(use_pcp, threshold)
     common = _make_sfa_split_common(query_lens, flags, actual, threshold, capture)
+    local_slots = common.slot_mapping
+    if use_pcp and not capture:
+        common.pcp_context = SimpleNamespace(
+            global_batch=SimpleNamespace(is_prefilling_np=torch.tensor(flags, dtype=torch.bool))
+        )
+        common.slot_mapping = torch.cat((local_slots, local_slots))
     with (
         patch("vllm_ascend.attention.utils.is_pd_decode_recompute_scheduler_enabled", return_value=False),
         patch(
             "vllm_ascend.attention.sfa_v1.get_cos_and_sin_mla",
             return_value=(torch.ones(common.num_input_tokens, 64), torch.zeros(common.num_input_tokens, 64)),
         ),
+        patch(
+            "vllm_ascend.attention.sfa_v1.get_pcp_group",
+            return_value=SimpleNamespace(world_size=2, rank_in_group=0),
+        ),
     ):
         meta = builder.build_for_cudagraph_capture(common) if capture else builder.build(0, common)
     assert (meta.num_decodes, meta.num_prefills, meta.num_decode_tokens) == (
         expected_with if use_pcp else expected_without
     )
+    if use_pcp and not capture:
+        common.pcp_context = None
+        common.slot_mapping = local_slots
+        with (
+            patch("vllm_ascend.attention.utils.is_pd_decode_recompute_scheduler_enabled", return_value=False),
+            patch(
+                "vllm_ascend.attention.sfa_v1.get_cos_and_sin_mla",
+                return_value=(torch.ones(common.num_input_tokens, 64), torch.zeros(common.num_input_tokens, 64)),
+            ),
+        ):
+            non_pcp_meta = builder.build(0, common)
+        assert not non_pcp_meta.uses_pcp_sharded_layout
+        assert (non_pcp_meta.num_decodes, non_pcp_meta.num_prefills, non_pcp_meta.num_decode_tokens) == expected_without
 
 
 @pytest.mark.parametrize("global_has_prefill", [False, True])
