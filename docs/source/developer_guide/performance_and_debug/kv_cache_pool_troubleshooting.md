@@ -124,7 +124,7 @@ python examples/kvpool_envcheck/kvpool_envcheck.py \
   --output-dir /home/envcheck_results
 ```
 
-Set `--hardware` to `A2`, `A3`, or `"950PR&950DT Products"`. Set `--backend` to `memcache`, `mooncake`, or `yuanrong`. Set `--link-type` to `roce`, `hccs`, or `ub`.
+Set `--hardware` to `A2`, `A3`, or `A5` (select `A5` for 950PR/950DT Products). Set `--backend` to `memcache`, `mooncake`, or `yuanrong`. Set `--link-type` to `roce` on A2, `roce` or `hccs` on A3, or `ub` on A5.
 
 Check the exit code and the generated files in `--output-dir`:
 
@@ -390,7 +390,7 @@ grep -rnE 'HixlServer|HixlClient|UbMemEndpoint|AdxlInnerEngine|Connect statistic
 
 3. **Port collisions and same-card `EI0014` (CANN host `plog` / `vllm serve` stderr / MemFabric `HCOM`)**:
     - Two HIXL engines on one card require distinct `comm_resource_config.listen_port` values to avoid `EI0014` (`Ranktable_Check_Failed`).
-    - Keep `kv_port` outside HIXL's dynamic listen range `[20000, 20000 + N * 1000)`. Assign non-overlapping `kv_port`, `lookup_rpc_port`, `HCCL_IF_BASE_PORT`, `HCCL_NPU_SOCKET_PORT_RANGE`, and (for D2RH) `d2rh_zmq_port` and `d2rh_scheduler_ready_port`.
+    - Keep `kv_port` outside HIXL's dynamic listen range `[20000, 20000 + N * 1000)`, where `N` is the NPU count per node. Assign non-overlapping `kv_port`, `lookup_rpc_port`, `HCCL_IF_BASE_PORT`, `HCCL_NPU_SOCKET_PORT_RANGE`, and (for D2RH) `d2rh_zmq_port` and `d2rh_scheduler_ready_port`.
     - When running `mfcli benchmark --protocol host_tcp`, pass a routable interface IP via `--nic tcp://<host_ip>:<port>`. Passing `0.0.0.0` causes `[HCOM] Driver start failed, res:101`.
 
 ### 3.5 Runtime Transfer, Hang, and Accuracy Checks (L1 to L4)
@@ -433,7 +433,7 @@ When the store is healthy (`Clients > 0` and stored keys `> 0`) but `vllm:extern
 1. **`PYTHONHASHSEED` mismatch**: Export the same `PYTHONHASHSEED=0` on every worker process and across restarts.
 2. **Prompt shorter than `lcm_block_size`**: Read `lcm_block_size` from the `vllm serve` startup log. Hybrid attention and linear/Mamba models can compute an `lcm_block_size` larger than the base attention block size. Prompts shorter than one aligned block produce zero KV pool lookups. See [Prefix Cache Retention](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#prefix-cache-retention).
 3. **Key format mismatch**: Pool keys encode model name, cache group, PP rank, block hash, and TP rank. Changing `--served-model-name`, TP, PP, or strided-MLA settings invalidates existing keys.
-4. **Role and load flags**: Verify `--enable-prefix-caching` is active. In PD + Pool (`MultiConnector`) setups where only Prefill uses the external KV pool, verify Prefill sets `kv_role="kv_producer"` and Decode sets `consumer_is_to_load=false` intentionally.
+4. **Role and load flags**: Verify `--enable-prefix-caching` is active. In PD + Pool (`MultiConnector`) setups where only Prefill uses the external KV pool, verify Prefill sets `kv_role="kv_producer"` and Decode sets `enable_lookup=false` intentionally.
 5. **Eviction before reuse**: Check `memcache_evict_operations_total` (MetaService `/metrics`) or `Eviction` (Mooncake `/metrics/summary`). If capacity is smaller than the working set, keys evict before Turn 2 arrives.
 
 #### 5. Wrong Output, Integrity Checks, and PD Isolation
@@ -649,7 +649,7 @@ This section lists recurring mechanism-level issues across `vllm-ascend`, `MemCa
 - **Log source**: `vllm serve` stderr.
 - **Symptom**: Worker fails to bind a ZMQ or Mooncake control port when multiple instances share a host.
 - **Cause**: Two workers or P/D instances use overlapping `kv_port`, `lookup_rpc_port`, or HIXL listen ports.
-- **Fix and verify**: Run `ss -tulpn` to list active ports. Separate `kv_port` bases by at least `dp_size * tp_size * pcp_size + 100`, and keep them outside `[20000, 20000 + N * 1000)`.
+- **Fix and verify**: Run `ss -tulpn` to list active ports. Separate `kv_port` bases by at least `dp_size * pp_size * tp_size * pcp_size + dp_size + 100`. Keep `kv_port` outside `[20000, 20000 + N * 1000)`, where `N` is the NPU count per node.
 
 ---
 
