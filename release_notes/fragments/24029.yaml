@@ -1,4 +1,4 @@
 pr: 24029
 entries:
   - category: bugfix
-    text: Fixed a startup and inference RuntimeError when running DeepSeek-V4 DSA on CANN 9.2.x where the SparseFlashMla metadata operator returns a 1024-entry plan.
+    text: Fixed a startup and inference RuntimeError when running DeepSeek-V4 DSA where the SparseFlashMla metadata operator plan size (1024 or 2048) differs from the device-core buffer formula.

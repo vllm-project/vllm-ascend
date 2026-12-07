@@ -100,24 +100,54 @@ else:
 
 
 SAS_METADATA_BUFFER_SIZE = 1024
+SAS_SPARSE_FLASH_MLA_METADATA_SIZE = 2048
+SAS_SPARSE_FLASH_MLA_METADATA_SIZES = (
+    SAS_METADATA_BUFFER_SIZE,
+    SAS_SPARSE_FLASH_MLA_METADATA_SIZE,
+)
 QLI_METADATA_BUFFER_SIZE = 1024
 
 
-def _validate_sas_metadata_size(sas_metadata: torch.Tensor, max_buffer_size: int) -> int:
+def _allowed_sas_metadata_sizes(
+    max_buffer_size: int,
+    *,
+    uses_sparse_flash_mla: bool = False,
+    formula_size: int | None = None,
+) -> tuple[int, ...]:
+    sizes = [SAS_METADATA_BUFFER_SIZE, max_buffer_size]
+    if uses_sparse_flash_mla:
+        sizes.extend(SAS_SPARSE_FLASH_MLA_METADATA_SIZES)
+    if formula_size is not None:
+        sizes.append(formula_size)
+    return tuple(sorted(size for size in set(sizes) if size <= max_buffer_size))
+
+
+def _validate_sas_metadata_size(
+    sas_metadata: torch.Tensor,
+    max_buffer_size: int,
+    *,
+    uses_sparse_flash_mla: bool = False,
+    formula_size: int | None = None,
+    device: torch.device | None = None,
+) -> int:
     plan_size = sas_metadata.numel()
-    if (
-        sas_metadata.ndim != 1
-        or sas_metadata.dtype != torch.int32
-        or plan_size not in (SAS_METADATA_BUFFER_SIZE, max_buffer_size)
-    ):
-        expected = (
-            str(SAS_METADATA_BUFFER_SIZE)
-            if max_buffer_size == SAS_METADATA_BUFFER_SIZE
-            else f"{SAS_METADATA_BUFFER_SIZE} or {max_buffer_size}"
-        )
+    allowed_sizes = _allowed_sas_metadata_sizes(
+        max_buffer_size,
+        uses_sparse_flash_mla=uses_sparse_flash_mla,
+        formula_size=formula_size,
+    )
+    if sas_metadata.ndim != 1 or sas_metadata.dtype != torch.int32 or plan_size not in allowed_sizes:
+        expected = " or ".join(str(size) for size in allowed_sizes)
+        details = [f"allocated buffer size={max_buffer_size}"]
+        if formula_size is not None:
+            details.append(f"device-core formula size={formula_size}")
+        if device is not None:
+            details.append(f"device={device}")
+        detail_str = ", ".join(details)
         raise ValueError(
-            f"DSA SAS metadata plan must be a 1D tensor of {expected} int32 values, "
-            f"got shape {tuple(sas_metadata.shape)} and dtype {sas_metadata.dtype}."
+            f"DSA SAS metadata plan size/type mismatch: expected a 1D int32 tensor of {expected} "
+            f"values ({detail_str}), but operator returned shape {tuple(sas_metadata.shape)} "
+            f"and dtype {sas_metadata.dtype}."
         )
     return plan_size
 
@@ -126,12 +156,35 @@ def _copy_sas_metadata_into_buffer(
     buffer: torch.Tensor,
     sas_metadata: torch.Tensor,
     max_buffer_size: int,
+    *,
+    uses_sparse_flash_mla: bool = False,
+    formula_size: int | None = None,
+    device: torch.device | None = None,
 ) -> torch.Tensor:
-    plan_size = _validate_sas_metadata_size(sas_metadata, max_buffer_size)
+    plan_size = _validate_sas_metadata_size(
+        sas_metadata,
+        max_buffer_size,
+        uses_sparse_flash_mla=uses_sparse_flash_mla,
+        formula_size=formula_size,
+        device=device,
+    )
+    buffer_capacity = buffer.untyped_storage().nbytes() // buffer.element_size() - buffer.storage_offset()
+    if plan_size > buffer_capacity:
+        details = [f"buffer capacity={buffer_capacity}"]
+        if formula_size is not None:
+            details.append(f"device-core formula size={formula_size}")
+        if device is not None:
+            details.append(f"device={device}")
+        detail_str = ", ".join(details)
+        raise ValueError(
+            f"DSA SAS metadata plan of {plan_size} int32 values exceeds persistent buffer storage "
+            f"({detail_str}); cannot grow in place without invalidating ACLGraph pointers."
+        )
     if buffer.numel() != plan_size:
-        # CANN 9.2.x SparseFlashMla metadata ops return 1024 entries even when
-        # the device-core formula allocates a larger buffer. Resize in place so
-        # deferred DeviceMetadataTask ids and ACLGraph pointers stay unchanged.
+        # SparseFlashMla metadata ops can emit 1024 entries (CANN 9.2.x) even when
+        # the persistent buffer is allocated for 2048 or a larger device-core plan.
+        # Resize in place within existing storage so deferred DeviceMetadataTask ids
+        # and ACLGraph pointers stay unchanged.
         buffer.resize_((plan_size,))
     buffer.copy_(sas_metadata)
     return buffer
@@ -857,14 +910,23 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
         self.compressor_ratio = kv_cache_spec.tokens_per_state
         sas_plan = get_dsa_attn_kv_plan(vllm_config, self.compressor_ratio)
         # Size the buffer for the metadata operator selected by the cache plan.
-        self.sas_metadata_buffer_size = (
+        # SparseFlashMla metadata ops emit 1024 or 2048 entries depending on CANN
+        # version and kernel config even when the device-core formula returns 1024
+        # (e.g. A3), so allocate at least SAS_SPARSE_FLASH_MLA_METADATA_SIZE so
+        # persistent buffers never have to grow past their backing storage.
+        self._uses_sparse_flash_mla_metadata = sas_plan.get_dsa_sparse_attn_metadata_op() in (
+            sparse_flash_mla_metadata,
+            mixed_quant_sparse_flash_mla_metadata_fp8,
+            mixed_quant_sparse_flash_mla_metadata_turboquant,
+        )
+        self._sas_metadata_formula_size = (
             get_sparse_flash_mla_plan_buffer_size(self.device)
-            if sas_plan.get_dsa_sparse_attn_metadata_op()
-            in (
-                sparse_flash_mla_metadata,
-                mixed_quant_sparse_flash_mla_metadata_fp8,
-                mixed_quant_sparse_flash_mla_metadata_turboquant,
-            )
+            if self._uses_sparse_flash_mla_metadata
+            else SAS_METADATA_BUFFER_SIZE
+        )
+        self.sas_metadata_buffer_size = (
+            max(self._sas_metadata_formula_size, *SAS_SPARSE_FLASH_MLA_METADATA_SIZES)
+            if self._uses_sparse_flash_mla_metadata
             else SAS_METADATA_BUFFER_SIZE
         )
         scheduler_config = vllm_config.scheduler_config
@@ -1649,8 +1711,17 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
                     self.spec_sas_metadata[draft_index - 1],
                     result,
                     self.sas_metadata_buffer_size,
+                    uses_sparse_flash_mla=getattr(self, "_uses_sparse_flash_mla_metadata", False),
+                    formula_size=getattr(self, "_sas_metadata_formula_size", None),
+                    device=getattr(self, "device", None),
                 )
-            _validate_sas_metadata_size(result, self.sas_metadata_buffer_size)
+            _validate_sas_metadata_size(
+                result,
+                self.sas_metadata_buffer_size,
+                uses_sparse_flash_mla=getattr(self, "_uses_sparse_flash_mla_metadata", False),
+                formula_size=getattr(self, "_sas_metadata_formula_size", None),
+                device=getattr(self, "device", None),
+            )
             return result
 
         if build_dspark_swa is not None:
@@ -1809,15 +1880,35 @@ class AscendDSAAttentionMetadataBuilder(AscendDSAMetadataBuilder):
             )
             metadata_cache[key] = sas_metadata
 
-        _validate_sas_metadata_size(sas_metadata, self.sas_metadata_buffer_size)
+        uses_sparse_flash_mla = getattr(self, "_uses_sparse_flash_mla_metadata", False)
+        formula_size = getattr(self, "_sas_metadata_formula_size", None)
+        device = getattr(self, "device", None)
+        _validate_sas_metadata_size(
+            sas_metadata,
+            self.sas_metadata_buffer_size,
+            uses_sparse_flash_mla=uses_sparse_flash_mla,
+            formula_size=formula_size,
+            device=device,
+        )
         output = self.sas_metadata_buffer
         if use_specialized_metadata:
             # A single builder can encounter both causal and DSpark groups.
             # Each variant needs its own capture-stable output address.
             if key not in self._sas_variant_buffers:
-                self._sas_variant_buffers[key] = torch.empty_like(sas_metadata)
+                self._sas_variant_buffers[key] = torch.empty(
+                    self.sas_metadata_buffer_size,
+                    dtype=torch.int32,
+                    device=sas_metadata.device,
+                )
             output = self._sas_variant_buffers[key]
-        output = _copy_sas_metadata_into_buffer(output, sas_metadata, self.sas_metadata_buffer_size)
+        output = _copy_sas_metadata_into_buffer(
+            output,
+            sas_metadata,
+            self.sas_metadata_buffer_size,
+            uses_sparse_flash_mla=uses_sparse_flash_mla,
+            formula_size=formula_size,
+            device=device,
+        )
         if use_specialized_metadata:
             metadata_cache[output_key] = output
         return output
