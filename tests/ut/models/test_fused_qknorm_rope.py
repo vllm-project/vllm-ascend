@@ -6,7 +6,7 @@ import torch
 
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
-from vllm_ascend.model_executor.fusion import fused_qknorm_rope as fusion
+from vllm_ascend.models.common.ops import fused_qknorm_rope as fusion
 
 
 class Rotary:
