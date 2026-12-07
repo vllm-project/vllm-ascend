@@ -692,9 +692,7 @@ def test_context_kv_reuses_normalized_storage(monkeypatch, num_tokens, dtype, pr
     assert actual.untyped_storage().data_ptr() == normalized_kv.untyped_storage().data_ptr()
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     torch.testing.assert_close(kv, input_snapshot, rtol=0, atol=0)
-    torch.testing.assert_close(
-        normalized_kv[:, :nope_head_dim], normalized_snapshot[:, :nope_head_dim], rtol=0, atol=0
-    )
+    torch.testing.assert_close(normalized_kv[:, :nope_head_dim], normalized_snapshot[:, :nope_head_dim], rtol=0, atol=0)
     torch.testing.assert_close(
         normalized_kv[:, nope_head_dim:], normalized_snapshot[:, nope_head_dim:] * 2 + 1, rtol=0, atol=0
     )
