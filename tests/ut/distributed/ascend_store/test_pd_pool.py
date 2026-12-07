@@ -14,6 +14,7 @@ from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolTailSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import KeyMetadata, ReqMeta
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_layout import RequestStateLayout
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_mtp import draft_key_suffixes
+from vllm_ascend.distributed.kv_transfer.pd_pool import scheduler as pd_scheduler
 from vllm_ascend.distributed.kv_transfer.pd_pool.connector import LayerwisePoolConnector
 from vllm_ascend.distributed.kv_transfer.pd_pool.metadata import (
     POOL_PD_MTP_PROTOCOL,
@@ -528,7 +529,7 @@ def test_preempted_producer_republishes_from_new_blocks_without_retruncating(mon
     )
     digest = prompt_digest(req)
     digest_fn = MagicMock(wraps=prompt_digest)
-    monkeypatch.setattr("vllm_ascend.distributed.kv_transfer.pd_pool.scheduler.prompt_digest", digest_fn)
+    monkeypatch.setattr(pd_scheduler, "prompt_digest", digest_fn)
     scheduler.on_new_request(req)
     scheduler.get_num_new_matched_tokens(req, 0)
     output = SimpleNamespace(
