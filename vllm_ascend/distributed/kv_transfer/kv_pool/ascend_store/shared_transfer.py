@@ -12,7 +12,7 @@ import hashlib
 import math
 import threading
 from concurrent.futures import ThreadPoolExecutor, wait
-from contextlib import nullcontext
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
 
 import torch
@@ -109,7 +109,9 @@ def _head_ownership(specs, config, *, draft=False):
                 tp = config.parallel_config.tensor_parallel_size
                 if total < 1 or max(tp, total) % min(tp, total) or max(1, total // tp) != spec.num_kv_heads:
                     raise ValueError(f"{name}: model KV head ownership disagrees with the local HND spec")
-                spec = replace(spec, max_tp_shards=total)
+                # The field is inherited from vLLM's AttentionSpec, whose
+                # dataclass fields mypy cannot see with --follow-imports=skip.
+                spec = replace(spec, max_tp_shards=total)  # type: ignore[call-arg]
             elif spec.num_kv_heads == 1 and config.parallel_config.tensor_parallel_size > 1:
                 raise ValueError(f"{name}: a single local HND head needs its global head count or max_tp_shards")
         resolved[name] = spec
@@ -222,7 +224,7 @@ def _certified_shared_slots(config, caches):
     from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import KV_CACHE_BUFFER_ALIGNMENT, as_kv_cache_tensors
 
     owner_groups = {name: gid for gid, group in enumerate(config.kv_cache_groups) for name in group.layer_names}
-    slots = {}
+    slots: dict[str, _SharedSlot] = {}
     for index, descriptor in enumerate(getattr(config, "kv_cache_tensors", ())):
         names = descriptor.layers
         groups = {owner_groups.get(name) for name in names}
@@ -272,7 +274,7 @@ def _uses_slot_pages(tensor, base, page_stride, blocks):
 
 
 def _exclusive_group_blocks(requests):
-    owners = {}
+    owners: dict[int, int] = {}
     for request in requests:
         for gid, blocks in enumerate(request.block_ids_by_group):
             for block in blocks:
@@ -298,7 +300,7 @@ def _disjoint_buffer_owners(caches, shared_slots=None):
             width = 1 + sum((count - 1) * stride for count, stride in zip(tensor.shape, strides, strict=True))
             intervals.append((start, start + width * tensor.element_size(), owner))
     intervals.sort()
-    overlapping = set()
+    overlapping: set[str] = set()
     for i, (_, stop, owner) in enumerate(intervals):
         for j in range(i + 1, len(intervals)):
             start, _, other = intervals[j]
@@ -340,17 +342,17 @@ class SharedPoolTransfer:
             and self.layerwise
             and worker.vllm_config.kv_transfer_config.kv_role == "kv_producer"
         )
-        self._prefetch_groups = ()
+        self._prefetch_groups: tuple[frozenset[str], ...] = ()
         self._prefetch_depth = 2
-        self._prefetch_order = ()
+        self._prefetch_order: tuple[frozenset[str], ...] = ()
         self._prefetch_position = {}
-        self._prefetch_work = ()
+        self._prefetch_work: tuple[tuple[frozenset[str], frozenset[str]], ...] = ()
         self._prefetch_next = 0
-        self._prefetch_tasks = ()
+        self._prefetch_tasks: tuple[StoreLayerLoadTask, ...] = ()
         self._prefetch_sync = set()
         self._prefetch_pending = set()
-        self._prefetch_shared_slots = {}
-        self._receiver = None
+        self._prefetch_shared_slots: dict[str, _SharedSlot] = {}
+        self._receiver: KVCacheStoreLayerRecvingThread | None = None
         self._prefetch_events = {}
         self._prefetch_copy_lock = threading.Lock()
         self._lookup_executor = None
@@ -577,7 +579,7 @@ class SharedPoolTransfer:
         if self.loads or self.saves:
             raise RuntimeError("Previous shared pool step is not drained")
         self.step = metadata
-        seen = set()
+        seen: set[str] = set()
         try:
             for request in metadata.requests:
                 if request.can_save and self.worker.can_put:
@@ -622,8 +624,8 @@ class SharedPoolTransfer:
 
     def _start_prefetch(self, requests):
         sessions = tuple(session for _, session in self.loads)
-        pending = set()
-        unsafe = set()
+        pending: set[str] = set()
+        unsafe: set[str] = set()
         slots = self._prefetch_shared_slots
         if slots and not _exclusive_group_blocks(requests):
             unsafe.update(slots)
@@ -708,9 +710,11 @@ class SharedPoolTransfer:
                 return False
             bundle, owners = self._prefetch_work[index]
             if not self._prefetch_pending.isdisjoint(owners):
-                self._receiver.raise_if_failed()
-                self._receiver.add_request(self._prefetch_tasks[index])
-                self._prefetch_events.update(dict.fromkeys(bundle, self._receiver.layer_load_finished_events[index]))
+                receiver = self._receiver
+                assert receiver is not None
+                receiver.raise_if_failed()
+                receiver.add_request(self._prefetch_tasks[index])
+                self._prefetch_events.update(dict.fromkeys(bundle, receiver.layer_load_finished_events[index]))
             return True
 
         self._prefetch_next = submit_layer_load_window(
@@ -728,6 +732,7 @@ class SharedPoolTransfer:
         self._prefetch_pending.clear()
         self._prefetch_events.clear()
         if active:
+            assert self._receiver is not None
             self._receiver.drain()
 
     def load_layer(self, owner, *, execution=True):
@@ -741,6 +746,7 @@ class SharedPoolTransfer:
                 self._submit_prefetch_window(current)
         event = self._prefetch_events.get(owner)
         if event is not None:
+            assert self._receiver is not None
             while not event.wait(timeout=0.1):
                 self._receiver.raise_if_failed()
                 if not self._receiver.is_alive():
@@ -751,7 +757,8 @@ class SharedPoolTransfer:
         if self._prefetch_work and self._prefetch_pending.isdisjoint(owners):
             return
         # Demand loads and the background worker share the read session.
-        with self._prefetch_copy_lock if self._prefetch_work else nullcontext():
+        copy_lock: AbstractContextManager[object] = self._prefetch_copy_lock
+        with copy_lock if self._prefetch_work else nullcontext():
             for _, session in self.loads:
                 self.io.copy(session, frozenset(owners))
         if current in self._prefetch_sync:

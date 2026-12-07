@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Handle producer lease failures before Core constructs the prefill response."""
 
+from typing import TYPE_CHECKING
+
 from vllm.config import KVTransferConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiKVConnectorMetadata
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
@@ -52,7 +54,14 @@ def _failed_handoffs(connector, scheduled, worker_meta):
     return failed
 
 
-class PoolPDProducerSchedulerMixin:
+if TYPE_CHECKING:
+    # The concrete scheduler supplies the next implementation in the runtime MRO.
+    from vllm.v1.core.sched.scheduler import Scheduler as _ProducerSchedulerBase
+else:
+    _ProducerSchedulerBase = object
+
+
+class PoolPDProducerSchedulerMixin(_ProducerSchedulerBase):
     def update_from_output(self, scheduler_output, model_runner_output):
         # Core calls update_connector_output after it has built terminal outputs.
         # Use its scheduler extension point on the producer engine only.

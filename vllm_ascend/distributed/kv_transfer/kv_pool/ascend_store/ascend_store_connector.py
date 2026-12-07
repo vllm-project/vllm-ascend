@@ -63,6 +63,8 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import
 if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorHandshakeMetadata
 
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer import SharedPoolTransfer
+
 
 def create_kv_pool_scheduler(
     vllm_config: VllmConfig, use_layerwise: bool, kv_cache_config: KVCacheConfig | None = None
@@ -338,7 +340,10 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
 
     def get_loaded_kv_cache_group_ids(self, request):
         if self.shared_pool_enabled:
-            return tuple(self.connector_scheduler.shared_groups["prefix_groups"])
+            assert self.connector_scheduler is not None
+            groups = self.connector_scheduler.shared_groups
+            assert groups is not None
+            return tuple(groups["prefix_groups"])
         return super().get_loaded_kv_cache_group_ids(request)
 
     def set_xfer_handshake_metadata_pp_aware(
@@ -458,10 +463,16 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_worker is not None
         self.connector_worker.wait_for_previous_save()
 
+    def _get_shared_transfer(self) -> "SharedPoolTransfer":
+        assert self.connector_worker is not None
+        transfer = self.connector_worker.shared_pool
+        assert transfer is not None
+        return transfer
+
     def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
         super().bind_connector_metadata(connector_metadata)
         if self.shared_pool_enabled:
-            self.connector_worker.shared_pool.prepare_step(connector_metadata)
+            self._get_shared_transfer().prepare_step(connector_metadata)
             return
         if self.use_layerwise:
             assert self.connector_worker is not None
@@ -498,7 +509,7 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
             return
         assert self.connector_worker is not None
         if self.shared_pool_enabled:
-            self.connector_worker.shared_pool.load_layer(layer_name, execution=False)
+            self._get_shared_transfer().load_layer(layer_name, execution=False)
             return
         cast(LayerwiseKVPoolWorker, self.connector_worker).wait_for_layer_load_ready(layer_name)
 
@@ -512,7 +523,7 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
             return
         assert self.connector_worker is not None
         if self.shared_pool_enabled:
-            self.connector_worker.shared_pool.load_layer(layer_name)
+            self._get_shared_transfer().load_layer(layer_name)
             if self._mamba_state is not None:
                 self._mamba_state.do_mamba_copy_for_layer(layer_name)
             return
@@ -558,13 +569,13 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
             return
         assert self.connector_worker is not None
         if self.shared_pool_enabled:
-            self.connector_worker.shared_pool.save_layer(layer_name)
+            self._get_shared_transfer().save_layer(layer_name)
             return
         cast(LayerwiseKVPoolWorker, self.connector_worker).save_kv_layer(self._get_connector_metadata())
 
     def wait_for_save(self):
         if self.shared_pool_enabled:
-            self.connector_worker.shared_pool.finish_step()
+            self._get_shared_transfer().finish_step()
             return
         if not self.can_put:
             # A load-only consumer has no store thread to wait for.

@@ -27,8 +27,8 @@ class PoolPDWorker:
         self.handoff_requests = []
         self.handoff_releases = HandoffReleases(self.transfer.io.backend)
         self.handoff_store_tp = 0
-        self.handoff_result = None
-        self.pending_handoff_result = None
+        self.handoff_result: PoolPDWorkerMetadata | None = None
+        self.pending_handoff_result: PoolPDWorkerMetadata | None = None
         self.results = KVConnectorTransferResults()
         self.receives: dict[str, Future[None]] = {}
         self.receiver = None
@@ -127,8 +127,12 @@ class PoolPDWorker:
         return tuple(plans)
 
     def _protect_handoffs(self):
+        if not self.handoff_requests:
+            return
+        result = self.handoff_result
+        assert result is not None
         for request in self.handoff_requests:
-            if request.request_id in self.handoff_result.failed_handoffs:
+            if request.request_id in result.failed_handoffs:
                 continue
             ttl_ms = int(request.handoff_ttl_s * 1000)
             keys = self._plans(request, tail_only=False, writing=True, keys_only=True)
@@ -136,10 +140,10 @@ class PoolPDWorker:
                 pin(self.transfer.io.backend, keys, ttl_ms)
             except Exception:
                 # An SDK error on one handoff must not suppress its healthy siblings.
-                self.handoff_result.failed_handoffs.add(request.request_id)
+                result.failed_handoffs.add(request.request_id)
                 logger.exception("Pool PD handoff soft pin acquisition failed req=%s", request.request_id)
                 continue
-            self.handoff_result.ready_ranks[request.request_id] = 1 << self.pool.tp_rank
+            result.ready_ranks[request.request_id] = 1 << self.pool.tp_rank
             logger.info(
                 "Pool PD SOFT_PIN req=%s objects=%d ttl_s=%s", request.request_id, len(keys), request.handoff_ttl_s
             )
@@ -153,7 +157,7 @@ class PoolPDWorker:
         if self.tails:
             raise RuntimeError("Previous PD tail saves have not drained")
         self.transfer.prepare_step(metadata.pool, skip_unallocated=True)
-        seen = set()
+        seen: set[str] = set()
         try:
             for request in metadata.tails:
                 plans = tuple(
@@ -164,6 +168,7 @@ class PoolPDWorker:
                 except MemCacheAllocationError:
                     if not request.handoff_ttl_s:
                         raise
+                    assert self.handoff_result is not None
                     self.handoff_result.failed_handoffs.add(request.request_id)
                     logger.warning("Pool PD tail allocation failed req=%s", request.request_id)
                     continue

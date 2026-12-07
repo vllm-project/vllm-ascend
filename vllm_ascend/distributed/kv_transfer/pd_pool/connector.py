@@ -33,8 +33,8 @@ class LayerwisePoolConnector(KVConnectorBase_V1, SupportsHMA):
                 "LayerwisePoolConnector is experimental. MemCache handoff soft pins are currently mocked."
             )
         validate_shared_pool(vllm_config, kv_cache_config, worker=role != KVConnectorRole.SCHEDULER)
-        self.scheduler = None
-        self.worker = None
+        self.scheduler: PoolPDScheduler | None = None
+        self.worker: PoolPDWorker | None = None
         self.lookup_server = None
         self._mamba_state = None
         handoff_ttl_s = vllm_config.kv_transfer_config.kv_connector_extra_config.get("handoff_ttl_s", 600)
@@ -48,6 +48,7 @@ class LayerwisePoolConnector(KVConnectorBase_V1, SupportsHMA):
         if role == KVConnectorRole.SCHEDULER:
             pool_scheduler = KVPoolScheduler(vllm_config, False, kv_cache_config)
             groups = pool_scheduler.shared_groups
+            assert groups is not None
             self.target_groups = tuple(groups["target_groups"])
             self.prefix_groups = tuple(groups["prefix_groups"])
             _, hash_block_size = resolve_kv_cache_block_sizes(kv_cache_config, vllm_config)
@@ -72,6 +73,14 @@ class LayerwisePoolConnector(KVConnectorBase_V1, SupportsHMA):
             if vllm_config.parallel_config.rank == 0:
                 self.lookup_server = LookupKeyServer(pool, vllm_config)
 
+    def _get_scheduler(self) -> PoolPDScheduler:
+        assert self.scheduler is not None
+        return self.scheduler
+
+    def _get_worker(self) -> PoolPDWorker:
+        assert self.worker is not None
+        return self.worker
+
     @property
     def supports_divergent_local_hybrid_hits(self) -> bool:
         # A PD handoff supplies the exact recurrent and circular state even
@@ -94,41 +103,42 @@ class LayerwisePoolConnector(KVConnectorBase_V1, SupportsHMA):
         # Ordinary prefix loads do not restore request-lifetime rings. Retain
         # the selected PD load kind after allocation clears do_remote_prefill;
         # the scheduler also queries this contract when async receive ends.
-        if request.request_id in self.scheduler.pd_load_requests:
+        if request.request_id in self._get_scheduler().pd_load_requests:
             return self.target_groups
         return self.prefix_groups
 
     def get_num_new_matched_tokens(self, request, num_computed_tokens):
-        return self.scheduler.get_num_new_matched_tokens(request, num_computed_tokens)
+        return self._get_scheduler().get_num_new_matched_tokens(request, num_computed_tokens)
 
     def on_new_request(self, request):
-        self.scheduler.on_new_request(request)
+        self._get_scheduler().on_new_request(request)
 
     def update_state_after_alloc(self, request, blocks, num_external_tokens):
-        self.scheduler.update_state_after_alloc(request, blocks, num_external_tokens)
+        self._get_scheduler().update_state_after_alloc(request, blocks, num_external_tokens)
 
     def build_connector_meta(self, scheduler_output):
-        return self.scheduler.build_connector_meta(scheduler_output)
+        return self._get_scheduler().build_connector_meta(scheduler_output)
 
     def request_finished(self, request, block_ids):
-        return self.scheduler.request_finished(request, (block_ids,))
+        return self._get_scheduler().request_finished(request, (block_ids,))
 
     def request_finished_all_groups(self, request, block_ids):
-        return self.scheduler.request_finished(request, block_ids)
+        return self._get_scheduler().request_finished(request, block_ids)
 
     def bind_gpu_block_pool(self, block_pool):
-        self.scheduler.pool.bind_gpu_block_pool(block_pool)
+        self._get_scheduler().pool.bind_gpu_block_pool(block_pool)
 
     def update_connector_output(self, output):
-        self.scheduler.update_connector_output(output)
+        self._get_scheduler().update_connector_output(output)
 
     def build_connector_worker_meta(self):
         # Pool saves pin committed Mamba checkpoints until every worker has
         # acknowledged publication. Forward the existing event protocol so
         # those references are released even after a request is cancelled.
-        pool_meta = self.worker.pool.build_connector_worker_meta()
-        result = self.worker.pending_handoff_result
-        self.worker.pending_handoff_result = None
+        worker = self._get_worker()
+        pool_meta = worker.pool.build_connector_worker_meta()
+        result = worker.pending_handoff_result
+        worker.pending_handoff_result = None
         if pool_meta is not None:
             if result is None:
                 return PoolPDWorkerMetadata(pool_meta.completed_events)
@@ -139,22 +149,23 @@ class LayerwisePoolConnector(KVConnectorBase_V1, SupportsHMA):
         return bool(self.scheduler and self.scheduler.pool.has_pending_push_work())
 
     def register_kv_caches(self, caches):
-        self.worker.pool.register_kv_caches(caches)
+        self._get_worker().pool.register_kv_caches(caches)
 
     def bind_connector_metadata(self, connector_metadata):
         if not isinstance(connector_metadata, PoolPDMetadata):
             raise TypeError("LayerwisePoolConnector requires PoolPDMetadata")
         super().bind_connector_metadata(connector_metadata)
-        self.worker.prepare(connector_metadata)
+        self._get_worker().prepare(connector_metadata)
 
     def start_load_kv(self, forward_context, **kwargs):
-        self.worker.start_load(self._connector_metadata)
+        self._get_worker().start_load(self._connector_metadata)
 
     def wait_for_layer_load(self, layer_name):
         # PD receives gate admission of the new request. Only ordinary P
         # prefix loads have per-layer work on the current forward.
-        if self.worker.transfer.layerwise:
-            self.worker.transfer.load_layer(layer_name)
+        transfer = self._get_worker().transfer
+        if transfer.layerwise:
+            transfer.load_layer(layer_name)
             if self._mamba_state is not None:
                 self._mamba_state.do_mamba_copy_for_layer(layer_name)
 
@@ -170,17 +181,18 @@ class LayerwisePoolConnector(KVConnectorBase_V1, SupportsHMA):
         self._mamba_state = None
 
     def save_kv_layer(self, layer_name, kv_layer, attn_metadata, **kwargs):
-        if self.worker.transfer.layerwise:
-            self.worker.save_layer(layer_name)
+        worker = self._get_worker()
+        if worker.transfer.layerwise:
+            worker.save_layer(layer_name)
 
     def wait_for_save(self):
-        self.worker.finish()
+        self._get_worker().finish()
 
     def get_transfer_results(self, finished_req_ids):
-        return self.worker.take_results(finished_req_ids)
+        return self._get_worker().take_results(finished_req_ids)
 
     def get_finished(self, finished_req_ids):
-        result = self.worker.take_results(finished_req_ids)
+        result = self._get_worker().take_results(finished_req_ids)
         return result.finished_sending, result.finished_recving
 
     def get_block_ids_with_load_errors(self):

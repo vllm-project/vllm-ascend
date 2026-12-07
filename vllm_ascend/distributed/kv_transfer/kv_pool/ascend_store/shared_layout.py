@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING
 
 import torch
 from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec
@@ -20,10 +21,10 @@ from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import KeyMetadata, PoolKey
 from vllm_ascend.utils import vllm_version_is
 
-if vllm_version_is("0.34.0"):
-    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store import layout as store_layout
-else:
+if TYPE_CHECKING or not vllm_version_is("0.34.0"):
     from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import layout as store_layout
+else:
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store import layout as store_layout
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,7 +82,7 @@ class _ShardTemplate:
     @classmethod
     def from_pages(cls, first, last, last_block):
         segments = []
-        bounds = {}
+        bounds: dict[tuple[str, int], tuple[int, int]] = {}
         offset = 0
         for (owner, base, size), (last_owner, address, last_size) in zip(first, last, strict=True):
             stride, remainder = divmod(address - base, last_block or 1)
@@ -322,6 +323,9 @@ class SharedPoolLayout:
             raise ValueError("Each group needs a common block size divisible by its Store chunk")
         self.block_size = next(iter(blocks))
         self.state = all(isinstance(spec, MambaSpec) for spec in specs.values())
+        self.component_views: dict[str, list[tuple[FullAttentionSpec | MambaSpec, torch.Tensor]]] = {}
+        self.num_blocks = 0
+        self._refs: list[torch.Tensor] = []
         if self.state:
             if chunk_size != self.block_size:
                 raise ValueError("Recurrent checkpoints cannot be sliced along tokens")
@@ -330,9 +334,6 @@ class SharedPoolLayout:
         elif self.mla:
             # Actual Ascend views carry split and mixed-dtype component sizes.
             self.layout_cls = store_layout.HeadMajorStoreLayout
-            self.component_views = {}
-            self.num_blocks = 0
-            self._refs = []
             return
         elif all(type(spec) is FullAttentionSpec for spec in specs.values()):
             layout_cls = store_layout.HeadMajorStoreLayout
@@ -346,9 +347,6 @@ class SharedPoolLayout:
             raise ValueError("Unsupported shared cache family; use an explicit component adapter")
         self.layout_cls = layout_cls
         self._initialize_layout(layout_specs)
-        self.component_views = {}
-        self.num_blocks = 0
-        self._refs = []
 
     def _initialize_layout(self, layout_specs):
         args = (layout_specs, self.local_tp, self.store_tp)
@@ -357,7 +355,7 @@ class SharedPoolLayout:
             if self.state
             else self.layout_cls.schema_fingerprint(*args, self.chunk_size)
         )
-        schema = (
+        schema: tuple[object, ...] = (
             "ascend_shared_v1",
             tuple(self.specs),
             fingerprint,
@@ -464,7 +462,7 @@ class SharedPoolLayout:
     def _layer_ranges(self, layer_layouts, chunks, block_id):
         # The public StoreLayout API supplies the physical addresses. Check that
         # concatenating its per-layer descriptors preserves the full object order.
-        grouped = [[] for _ in self.local_shards]
+        grouped: list[list[tuple[str, int, int]]] = [[] for _ in self.local_shards]
         for owner, layout in layer_layouts.items():
             addresses, sizes, _ = layout.prepare_values(chunks, [block_id], self.local_shards)
             for shard, bases, lengths in zip(grouped, addresses, sizes, strict=True):

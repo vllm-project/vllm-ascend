@@ -3,7 +3,7 @@
 """MemCache object sessions shared by bulk and layerwise Store execution."""
 
 from bisect import bisect_right
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from heapq import merge
 
@@ -66,7 +66,8 @@ class MemcacheStoreLayoutIO:
         self._read_ends = tuple(end for _, end in spans)
 
     def _coalesced_read_vectors(self, session, batch):
-        gvas, addresses, sizes = [], [], []
+        gvas, addresses = [], []
+        sizes: list[int] = []
         previous_object = -1
         previous_owner = None
         previous_offset_end = previous_address_end = registered_end = 0
@@ -174,13 +175,13 @@ class MemcacheStoreLayoutIO:
         except Exception as error:
             try:
                 self.abort(session)
-            except Exception as cleanup:
-                error.add_note(f"Lease cleanup also failed: {cleanup}")
+            except Exception as cleanup_error:
+                raise error from cleanup_error
             raise
 
     def prepare_layer_reads(self, session: StoreIOSession, bundles: tuple[frozenset[str], ...]) -> None:
         by_owner = {owner: bundle for bundle in bundles for owner in bundle}
-        layer_ranges = {bundle: [] for bundle in bundles}
+        layer_ranges: dict[frozenset[str], list[tuple[int, int, PoolRange]]] = {bundle: [] for bundle in bundles}
         for object_index, plan in enumerate(session.plans):
             segments = plan.segments
             index = plan.range_index or PoolRangeIndex.from_owners(part.owner for part in segments)
@@ -192,10 +193,12 @@ class MemcacheStoreLayoutIO:
                 ranges.sort()
         session.layer_ranges = layer_ranges
 
-    def _pending_ranges(self, session, layers):
+    def _pending_ranges(
+        self, session: StoreIOSession, layers: set[str] | frozenset[str] | None
+    ) -> list[tuple[int, int, PoolRange]]:
         if session.closed or session.released:
             raise RuntimeError("Store session is closed or released")
-        ranges = (
+        ranges: Iterable[tuple[int, int, PoolRange]] = (
             (object_index, range_index, part)
             for object_index, plan in enumerate(session.plans)
             for range_index, part in enumerate(plan.segments)
@@ -219,7 +222,7 @@ class MemcacheStoreLayoutIO:
 
     def copy_save_layer(self, sessions, owners, send):
         """Combine writes for one physical layer. Publication stays with the step owner."""
-        entries = []
+        entries: list[tuple[StoreIOSession, int, int, PoolRange]] = []
         for session in sessions:
             if not session.writing:
                 raise ValueError("Expected a write session on the layer send queue")
@@ -282,8 +285,8 @@ class MemcacheStoreLayoutIO:
         except Exception as error:
             try:
                 self.abort(session)
-            except Exception as cleanup:
-                error.add_note(f"Lease cleanup also failed: {cleanup}")
+            except Exception as cleanup_error:
+                raise error from cleanup_error
             raise
         self.abort(session)
 

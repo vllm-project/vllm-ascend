@@ -119,8 +119,10 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
             )
         return None
 
-    def build_connector_meta(self, scheduler_output: SchedulerOutput) -> AscendConnectorMetadata:
-        metadata = super().build_connector_meta(scheduler_output)
+    def build_connector_meta(
+        self, scheduler_output: SchedulerOutput, *, writeback_starts: dict[str, int] | None = None
+    ) -> AscendConnectorMetadata:
+        metadata = super().build_connector_meta(scheduler_output, writeback_starts=writeback_starts)
         if self.use_block_key_layerwise and self.layerwise_offload and metadata.requests:
             # All ranks need the same keys, including ranks that share a writer.
             metadata.snapshot_batch_id = uuid4().hex
