@@ -9,15 +9,15 @@
  */
 
 /*!
- * \file inplace_partial_rotary_mul_def.cpp
+ * \file vllm_ascend_inplace_partial_rotary_mul_def.cpp
  * \brief
  */
 #include "register/op_def_registry.h"
 
 namespace ops {
-class InplacePartialRotaryMul : public OpDef {
+class VllmAscendInplacePartialRotaryMul : public OpDef {
 public:
-    explicit InplacePartialRotaryMul(const char *name) : OpDef(name)
+    explicit VllmAscendInplacePartialRotaryMul(const char *name) : OpDef(name)
     {
         this->Input("x")
             .ParamType(REQUIRED)
@@ -76,10 +76,10 @@ public:
         config950.DynamicCompileStaticFlag(true)
             .DynamicRankSupportFlag(true)
             .DynamicShapeSupportFlag(true)
-            .ExtendCfgInfo("opFile.value", "inplace_partial_rotary_mul");
+            .ExtendCfgInfo("opFile.value", "vllm_ascend_inplace_partial_rotary_mul");
         this->AICore().AddConfig("ascend950", config950);
     }
 };
 
-OP_ADD(InplacePartialRotaryMul);
+OP_ADD(VllmAscendInplacePartialRotaryMul);
 }  // namespace ops
