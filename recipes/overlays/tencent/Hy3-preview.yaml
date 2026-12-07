@@ -1,9 +1,12 @@
 meta:
+  default_variant:
+    ascend_910c: ascend_bf16_a3
   hardware:
     ascend_910c: supported
 variants:
   ascend_bf16_a3:
-    model_id: tencent/Hy3-preview
+    hub: modelscope
+    model_id: Tencent-Hunyuan/Hy3-preview
     precision: bf16
     label: BF16 (Ascend A3)
     vram_minimum_gb: 708
@@ -74,9 +77,8 @@ hardware_notes:
   ascend_910c:
     title: Tested A3 deployment
     body: >-
-      Use the Guide to serve the pinned checkpoint from /models.
-      The generated Docker command uses the Hugging Face cache mount.
-      For the pinned local checkpoint under /models, use the Guide commands.
+      The generated A3 BF16 Docker command mounts the ModelScope cache.
+      Use the Guide commands to serve the pinned checkpoint from /models.
     link:
       href: '#single-node-a3-release-retest'
       label: Open tested A3 Guide

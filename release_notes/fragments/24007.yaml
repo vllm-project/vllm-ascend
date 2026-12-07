@@ -1,0 +1,8 @@
+pr: 24007
+entries:
+  - category: feature
+    model: DeepSeek-V4-Flash
+    text: >-
+      Added Mooncake Store layerwise KV offload for DeepSeek-V4-Flash sliding-window
+      caches during chunked prefill. This can be used with layerwise D2D KV handoff
+      in prefill/decode disaggregated deployments.

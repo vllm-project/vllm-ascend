@@ -33,7 +33,9 @@ from vllm_ascend.ascend_forward_context import (
     MoECommType,
     get_mc2_tokens_capacity,
     select_moe_comm_method,
+    use_cann_megamoe,
 )
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.distributed.eplb.eplb_state import refresh_model_routing_tables
 from vllm_ascend.platform import NPUPlatform
 from vllm_ascend.utils import vllm_version_is
@@ -41,6 +43,7 @@ from vllm_ascend.worker.sentinel.eplb_redistribute import (
     densify_routing_tables,
     reload_experts_from_disk,
     validate_expert_checkpoint_layout,
+    validate_expert_reload_methods,
 )
 
 if TYPE_CHECKING:
@@ -103,7 +106,7 @@ class WorkerSentinel(GPUWorkerSentinel):
 
     Handles commands dispatched from EngineCoreSentinel via collective_rpc,
     including device restart and DP group re-initialization on retry, and
-    MC2 elastic_info masking + expert redistribution on scale_down.
+    MC2 or MegaMoe rank masking and expert redistribution on scale_down.
     """
 
     def __init__(self, worker: "Worker", device: torch.device):
@@ -137,6 +140,10 @@ class WorkerSentinel(GPUWorkerSentinel):
         # upstream retry and clear the fault flag once the groups are rebuilt.
         self.reset_device()
         super().retry(ft_request)
+        if use_cann_megamoe(self.worker.vllm_config):
+            # Publish the mask and buffer cleanup before a different stream
+            # can replay the captured graph.
+            torch.npu.synchronize()
         self.worker_faulted = False
         self.fault_info = None
 
@@ -176,34 +183,50 @@ class WorkerSentinel(GPUWorkerSentinel):
         torch.npu.synchronize()
 
     def _validate_scale_down_preconditions(self) -> None:
-        """Check the config and kernel preconditions scale_down requires."""
+        """Validate scale-down support before the worker starts recovery."""
+        if is_950():
+            # TODO: Enable A5 scale-down once CANN supports rank masks and the shared MegaMoE buffer owner is bound.
+            raise ValueError("[FT] Fault-tolerant scale-down is not supported on Ascend 950 (A5).")
+
+        config = self.worker.vllm_config
         model_runner = self.worker.model_runner
         eplb_config = self.worker.parallel_config.eplb_config
         if model_runner.eplb_state is None or eplb_config.num_redundant_experts <= 0:
             raise ValueError(
                 "[FT] scale_down requires EPLB with num_redundant_experts > 0 to re-host the dead rank's experts."
             )
-        self._get_drafter_reload_info()
-        ascend_config = get_ascend_config()
-        if ascend_config.enable_fused_mc2:
-            raise ValueError(
-                "[FT] scale_down is not supported with enable_fused_mc2: the "
-                "fused dispatch_ffn_combine operators take no elastic_info."
-            )
-        if ascend_config.get_mc2_comm_alg() == "hierarchy":
-            raise ValueError(
-                "[FT] scale_down (elastic_info) is mutually exclusive with mc2 hierarchy comm (comm_alg='hierarchy')."
-            )
+
         self._check_comm_method_supports_scale_down(raise_on_error=True)
-        if not hasattr(torch_npu, "npu_moe_distribute_dispatch_v2"):
-            raise ValueError(
-                "[FT] scale_down requires npu_moe_distribute_dispatch_v2 "
-                "(aclnn V3+); please upgrade the CANN/torch_npu version."
-            )
+
+        if use_cann_megamoe(config):
+            if not get_ep_all2all_manager().has_mega_moe_buffer:
+                raise ValueError("[FT] MegaMoe fault-tolerance buffer was not initialized during warmup.")
+        else:
+            ascend_config = get_ascend_config()
+            # Fused MC2 can change the loaded weight layout even when the selector falls back to MC2.
+            if ascend_config.enable_fused_mc2:
+                raise ValueError(
+                    "[FT] scale_down with MC2 requires enable_fused_mc2=0. "
+                    "Expert reload does not support the fused MC2 weight layout in this fallback."
+                )
+            if ascend_config.get_mc2_comm_alg() == "hierarchy":
+                raise ValueError("[FT] scale_down with MC2 does not support hierarchy communication.")
+            if not hasattr(torch_npu, "npu_moe_distribute_dispatch_v2"):
+                raise ValueError(
+                    "[FT] scale_down with MC2 requires npu_moe_distribute_dispatch_v2 (aclnn V3+). "
+                    "Please upgrade the CANN/torch_npu version."
+                )
+
+        drafter_info = self._get_drafter_reload_info()
+        target_model = self._eplb_model_state().model
+        validate_expert_reload_methods(target_model.moe_layers)
+        if drafter_info is not None:
+            draft_state, _, _ = drafter_info
+            validate_expert_reload_methods(draft_state.model.moe_layers)
         validate_expert_checkpoint_layout(
-            self._eplb_model_state().model,
-            self.worker.vllm_config.model_config,
-            self.worker.vllm_config.load_config,
+            target_model,
+            config.model_config,
+            config.load_config,
         )
 
     def _max_reachable_num_tokens(self) -> int:
@@ -214,11 +237,8 @@ class WorkerSentinel(GPUWorkerSentinel):
     def _check_comm_method_supports_scale_down(self, *, raise_on_error: bool) -> None:
         """Check that every reachable batch uses a MoE communication method that scale-down supports.
 
-        Scale-down currently supports MC2 (MegaMoE is planned): the MC2
-        dispatch/combine kernels take the ``elastic_info`` tensor (a per-EP-rank
-        live/dead mask passed on every call) and skip dead ranks. Dead ranks
-        stay in the device EP group, so AllToAll/AllGather would keep targeting
-        the stopped rank.
+        Dead ranks stay in the device EP group. MC2 skips them through
+        ``elastic_info`` and MegaMoe uses its symmetric buffer's rank mask.
         """
         capacity = get_mc2_tokens_capacity()
         if capacity is None:
@@ -226,14 +246,21 @@ class WorkerSentinel(GPUWorkerSentinel):
         else:
             max_tokens = self._max_reachable_num_tokens()
             comm_type = select_moe_comm_method(max_tokens, self.worker.vllm_config)
-            if comm_type is MoECommType.MC2:
+            expected_comm_type = MoECommType.FUSED_MC2 if use_cann_megamoe(self.worker.vllm_config) else MoECommType.MC2
+            if comm_type is expected_comm_type:
                 return
-            # TODO: accept MegaMoE/fused MC2 once dispatch_ffn_combine takes elastic_info.
-            message = (
-                f"[FT] scale_down requires MC2 for every reachable batch, but a "
-                f"{max_tokens}-token batch selects {comm_type} (MC2 capacity: {capacity}); "
-                f"lower --max-num-batched-tokens."
-            )
+            if comm_type is MoECommType.FUSED_MC2:
+                message = (
+                    "[FT] scale_down does not support fused MC2 without MegaMoe: "
+                    "dispatch_ffn_combine does not accept elastic_info. "
+                    "Set enable_fused_mc2=0 for MC2 or enable_fused_mc2=2 with a compatible cann_ops_transformer build."
+                )
+            else:
+                message = (
+                    f"[FT] scale_down requires MC2 or MegaMoe for every reachable batch, but a "
+                    f"{max_tokens}-token batch selects {comm_type} (MC2 capacity: {capacity}); "
+                    f"lower --max-num-batched-tokens."
+                )
         if raise_on_error:
             raise ValueError(message)
         logger.warning("[FT] scale_down will be rejected at recovery time: %s", message)
@@ -304,11 +331,13 @@ class WorkerSentinel(GPUWorkerSentinel):
         if dead_rank_experts:
             reload_experts_from_disk(model, model_state.model.moe_layers, model_config, load_config, dead_rank_experts)
         refresh_model_routing_tables(model_state)
-        densify_routing_tables(
-            model_state.model.moe_layers,
-            get_ep_all2all_manager().orig_to_dense_rank_table(),
-            num_local_experts,
-        )
+        manager = get_ep_all2all_manager()
+        if not manager.has_mega_moe_buffer:
+            densify_routing_tables(
+                model_state.model.moe_layers,
+                manager.orig_to_dense_rank_table(),
+                num_local_experts,
+            )
 
     def _get_drafter_reload_info(self) -> tuple[EplbModelState, ModelConfig, LoadConfig] | None:
         """Return the drafter's EPLB state and draft checkpoint config; reject an unregistered drafter."""
