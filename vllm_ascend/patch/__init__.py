@@ -1313,10 +1313,12 @@
 # ** File: worker/patch_v2_static_kernel.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 # Targets: CudaGraphManager.capture and BreakableCUDAGraphCapture._end_segment.
-# Why: upstream has no device callback for capture warmup or segment optimization.
-# How: wrap the existing warmup input factory and optimize completed graph segments.
-# Related PR: none; the device extension points are still a local design proposal.
-# Future Plan: remove when upstream exposes device warmup and segment-finalization hooks.
+# Why: v0.34.0 lacks a graph warmup hook. Both versions need the segment optimization patch.
+# How: wrap the warmup factory on v0.34.0 and optimize completed graph segments.
+#       Main uses AscendGraphManagerMixin._warmup_for_capture instead.
+# Related PR: https://github.com/vllm-project/vllm/pull/70190
+# Future Plan: When support for vLLM v0.34.0 ends, remove _wrap_capture and its registration.
+#              Keep _wrap_end_segment until segment optimization moves to an upstream hook.
 #
 # ** 35. File: platform/patch_parallel_config.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

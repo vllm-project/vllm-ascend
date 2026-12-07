@@ -18,7 +18,7 @@
 #
 from collections.abc import Callable, Hashable, Mapping
 from contextlib import contextmanager
-from typing import Any
+from typing import Any, cast
 
 import torch
 import torch.nn as nn
@@ -30,24 +30,26 @@ from vllm.sequence import IntermediateTensors
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.block_table import BlockTables
-from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor, ModelCudaGraphManager
+from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor, CudaGraphManager, ModelCudaGraphManager
 from vllm.v1.worker.gpu.input_batch import InputBuffers
 from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.ubatch_utils import UBatchRunner
 from vllm.v1.worker.utils import AttentionGroup
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.compilation.acl_graph import (
     set_graph_params,
     update_full_graph_params,
 )
 from vllm_ascend.compilation.breakable_aclgraph import BreakableACLGraphWrapper
+from vllm_ascend.compilation.static_kernel import prepare_static_kernels
 from vllm_ascend.compilation.updatable_graph import (
     ContextSource,
     UpdatableGraph,
 )
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
-from vllm_ascend.utils import use_updatable_graph
+from vllm_ascend.utils import use_updatable_graph, vllm_version_is
 from vllm_ascend.worker.v2.utils import communicator_switch
 
 
@@ -84,6 +86,25 @@ def _get_graph_update_backend(
 class AscendGraphManagerMixin:
     vllm_config: VllmConfig
     breakable_cg_runner: BreakableACLGraphWrapper | None
+
+    if not vllm_version_is("0.34.0"):
+
+        def _warmup_for_capture(self, forward_fn: Callable[[CUDAGraphMode], None]) -> None:
+            config = get_ascend_config().ascend_compilation_config
+            manager_name = type(self).__name__
+            if not config.enable_static_kernel or config.enable_npugraph_ex:
+                logger.debug(
+                    "Skipping static kernel warmup for %s: static_kernel=%s, npugraph_ex=%s",
+                    manager_name,
+                    config.enable_static_kernel,
+                    config.enable_npugraph_ex,
+                )
+                # Every concrete Ascend manager inherits CudaGraphManager after this mixin.
+                return cast(CudaGraphManager, super())._warmup_for_capture(forward_fn)
+
+            logger.debug("Static kernel warmup started: manager=%s", manager_name)
+            prepare_static_kernels(forward_fn, config)
+            logger.debug("Static kernel warmup finished: manager=%s", manager_name)
 
     def init_breakable_cg_runner(self, model: nn.Module, key_fn: Callable[..., Hashable] | None = None) -> None:
         if self.breakable_cg_runner is None:
