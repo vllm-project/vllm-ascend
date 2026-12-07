@@ -46,8 +46,9 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
     get_layerwise_reuse_layout,
 )
 
-_DONE_ACK_MAX_ATTEMPTS = 5
-_DONE_ACK_ATTEMPT_TIMEOUT_MS = 3000
+# Match the V1 control channel's three attempts and one-second socket scale.
+_DONE_ACK_MAX_ATTEMPTS = 3
+_DONE_ACK_ATTEMPT_TIMEOUT_MS = 1000
 
 
 # Rank tuples are (PP, PCP, TP), matching scheduler handshake keys.
@@ -405,8 +406,13 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                 sock = make_zmq_socket(self._zmq_context, path, SocketType.REQ, bind=False)
                 try:
                     sock.setsockopt(SocketOption.SNDTIMEO, timeout_ms)
-                    sock.setsockopt(SocketOption.RCVTIMEO, timeout_ms)
+                    deadline = time.monotonic() + timeout_ms / 1000
                     sock.send(payload)
+                    # Give the ACK only the time left in this attempt.
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise Again()
+                    sock.setsockopt(SocketOption.RCVTIMEO, int(remaining * 1000))
                     if msgspec.msgpack.decode(sock.recv()) != expected_ack:
                         raise ValueError("Invalid DONE ACK")
                     return True

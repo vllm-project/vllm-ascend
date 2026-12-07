@@ -111,6 +111,39 @@ def test_done_accepts_only_matching_ack_without_retry(producer, done_params, mon
     socket.close.assert_called_once_with(linger=0)
 
 
+@pytest.mark.parametrize(
+    ("connector_timeout", "send_elapsed", "send_timeout_ms", "recv_timeout_ms"),
+    [(30.0, 0.625, 1000, 375), (0.25, 0.125, 250, 125)],
+)
+def test_done_shares_timeout_between_send_and_ack(
+    producer, done_params, monkeypatch, connector_timeout, send_elapsed, send_timeout_ms, recv_timeout_ms
+):
+    monkeypatch.setattr(push_worker.envs, "VLLM_MOONCAKE_CONNECTOR_TIMEOUT", connector_timeout)
+    monkeypatch.setattr(push_worker, "time", SimpleNamespace(monotonic=Mock(side_effect=[0.0, send_elapsed])))
+    socket = Mock()
+    socket.recv.return_value = msgspec.msgpack.encode({"kind": "done_ack", "request_id": done_params["request_id"]})
+    monkeypatch.setattr(push_worker, "make_zmq_socket", Mock(return_value=socket))
+
+    assert producer._send_done(done_params, None)
+    socket.setsockopt.assert_any_call(SocketOption.SNDTIMEO, send_timeout_ms)
+    socket.setsockopt.assert_any_call(SocketOption.RCVTIMEO, recv_timeout_ms)
+
+
+def test_done_retries_when_send_exhausts_attempt_budget(producer, done_params, monkeypatch):
+    monkeypatch.setattr(push_worker.envs, "VLLM_MOONCAKE_CONNECTOR_TIMEOUT", 30.0)
+    monkeypatch.setattr(push_worker, "time", SimpleNamespace(monotonic=Mock(side_effect=[0.0, 1.0, 2.0, 2.25])))
+    first, second = Mock(), Mock()
+    second.recv.return_value = msgspec.msgpack.encode({"kind": "done_ack", "request_id": done_params["request_id"]})
+    monkeypatch.setattr(push_worker, "make_zmq_socket", Mock(side_effect=[first, second]))
+
+    assert producer._send_done(done_params, None)
+    first.send.assert_called_once()
+    first.recv.assert_not_called()
+    first.close.assert_called_once_with(linger=0)
+    second.send.assert_called_once()
+    second.setsockopt.assert_any_call(SocketOption.RCVTIMEO, 750)
+
+
 def test_done_stops_after_bounded_attempts(producer, done_params, monkeypatch):
     sockets = [Mock() for _ in range(push_worker._DONE_ACK_MAX_ATTEMPTS)]
     for socket in sockets:
