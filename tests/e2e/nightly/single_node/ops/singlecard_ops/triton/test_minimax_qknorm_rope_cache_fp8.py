@@ -20,9 +20,13 @@ def require_fp8_device():
 
 
 def make_fp8_case(tokens=136, q_heads=16, blocks=4, layout="dense", index_fp8=True, saturation=False):
+    blocks = max(blocks, (tokens + 127) // 128)
     args, kwargs = make_compile_case(
         tokens=tokens, actual=max(0, tokens - 3), blocks=blocks, layout=layout, q_heads=q_heads
     )
+    if tokens > 1024:
+        rope_rows = tokens * (2 if layout == "positions" else 1)
+        args[1] = torch.randn((rope_rows, 64), dtype=args[1].dtype, device=args[1].device)
     for position in (7, 8):
         args[position] = args[position].to(torch.float8_e4m3fn)
     if index_fp8:
@@ -52,6 +56,8 @@ def assert_same_bytes(actual, expected):
         (200, 16, "index_input", False, False),
         (256, 8, "positions", True, False),
         (136, 16, "input", True, True),
+        (8000, 16, "dense", True, False),
+        (8192, 8, "dense", True, False),
     ],
 )
 @torch.inference_mode()

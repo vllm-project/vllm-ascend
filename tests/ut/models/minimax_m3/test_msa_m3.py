@@ -817,6 +817,162 @@ def test_sparse_decode_prefix_keeps_captured_buffers_alive() -> None:
     torch.testing.assert_close(captured, expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("topk", [8, 16, 32])
+@pytest.mark.parametrize(
+    "query_lens,seq_lens",
+    [([], []), ([0], [0]), ([1], [1]), ([129], [129]), ([7, 9, 129], [127, 136, 2177]), ([8000], [131072])],
+)
+def test_union_topk_counts_include_causal_boundary_and_prefix(query_lens, seq_lens, topk):
+    counts = union_module.prefill_topk_counts_cpu(torch.tensor(query_lens), torch.tensor(seq_lens), topk)
+    # Independent scalar reference: enumerate blocks containing visible tokens.
+    expected = []
+    for query_len, seq_len in zip(query_lens, seq_lens):
+        for offset in range(query_len):
+            last_visible_token = seq_len - query_len + offset
+            expected.append(min(topk, last_visible_token // 128 + 1))
+    assert counts.dtype == torch.int32
+    assert counts.is_contiguous()
+    torch.testing.assert_close(counts, torch.tensor([expected], dtype=torch.int32), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "query_lens,seq_lens,topk",
+    [([2], [1], 16), ([-1], [2], 16), ([1], [1], 0), ([1], [1, 2], 16), ([[1]], [[1]], 16)],
+)
+def test_union_topk_counts_reject_invalid_metadata(query_lens, seq_lens, topk):
+    with pytest.raises(ValueError):
+        union_module.prefill_topk_counts_cpu(torch.tensor(query_lens), torch.tensor(seq_lens), topk)
+
+
+def test_union_topk_counts_reject_device_metadata():
+    with pytest.raises(ValueError, match="CPU metadata"):
+        union_module.prefill_topk_counts_cpu(torch.empty(1, device="meta"), torch.ones(1), 16)
+
+
+@pytest.mark.parametrize("fused_topk", [False, True])
+@pytest.mark.parametrize("ascendc_prefill", [False, True])
+def test_union_counts_prepared_once_per_batch_and_reused(monkeypatch, mock_union_ops, fused_topk, ascendc_prefill):
+    monkeypatch.setattr(
+        msa_m3_module, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5)
+    )
+    monkeypatch.setattr(msa_m3_module, "_USE_ASCENDC_INDEX_SCORE_PREFILL", ascendc_prefill)
+    monkeypatch.setattr(msa_m3_module, "_can_use_index_score_topk_fusion", lambda topk: fused_topk)
+    impl = AscendMiniMaxM3SparseImpl(16, 128, 0.5, 1, "bfloat16", topk_blocks=16, sparse_block_size=128)
+    builder = _make_sparse_builder(torch.device("cpu"), impl=impl)
+    batch = BatchSpec(seq_lens=[50, 257, 2057], query_lens=[1, 129, 9])
+    with patch.object(msa_m3_module, "prefill_topk_counts_cpu", wraps=union_module.prefill_topk_counts_cpu) as prepare:
+        md = builder.build(0, _create_common_attn_metadata(batch, 128, torch.device("cpu")))
+        assert prepare.call_count == int(fused_topk and ascendc_prefill)
+    if not (fused_topk and ascendc_prefill):
+        assert not builder.union_topk_count_buffers
+        assert md.prefill.union_topk_counts == {}
+        return
+    counts = md.prefill.union_topk_counts[16]
+    torch.testing.assert_close(counts, torch.tensor([[2] * 128 + [3] + [16] * 9], dtype=torch.int32))
+    assert counts.data_ptr() == builder.union_topk_count_buffers[16].data_ptr()
+    assert counts.is_contiguous()
+    # Layer calls share the tensor and perform no per-layer count derivation.
+    monkeypatch.setattr(msa_m3_module, "get_forward_context", lambda: SimpleNamespace(attn_metadata={"attn": md}))
+    union = MagicMock()
+    monkeypatch.setattr(msa_m3_module, "minimax_m3_sparse_attn_union", union)
+    monkeypatch.setattr(msa_m3_module, "minimax_m3_sparse_attn_decode", MagicMock())
+    query = torch.empty(sum(batch.query_lens), 16 * 128)
+    indices = torch.zeros((1, 138, 16), dtype=torch.int32)
+    selection = (torch.zeros((1, 1, 16), dtype=torch.int32), indices, torch.ones((1, 1), dtype=torch.int32))
+    kv = (torch.empty(1, 128, 1, 128), torch.empty(1, 128, 1, 128))
+    for _ in range(2):
+        impl.forward(SimpleNamespace(layer_name="attn"), query, kv, selection, torch.empty_like(query))
+        assert union.call_args.kwargs["select_num_idx"] is counts
+        assert union.call_args.kwargs["indices_are_sorted"] is True
+    # A different selector-head geometry must keep the original fallback.
+    impl.forward(
+        SimpleNamespace(layer_name="attn"),
+        query,
+        kv,
+        (selection[0], indices.expand(2, -1, -1), selection[2]),
+        torch.empty_like(query),
+    )
+    assert union.call_args.kwargs["select_num_idx"] is None
+    assert union.call_args.kwargs["indices_are_sorted"] is False
+    rebuilt = builder.build(0, _create_common_attn_metadata(BatchSpec([129], [129]), 128, torch.device("cpu")))
+    refreshed = rebuilt.prefill.union_topk_counts[16]
+    assert refreshed.data_ptr() == counts.data_ptr()
+    torch.testing.assert_close(refreshed, torch.tensor([[1] * 128 + [2]], dtype=torch.int32))
+
+
+@pytest.mark.parametrize("ordered", [False, True])
+def test_union_passes_ordered_indices_and_counts_without_preparation(monkeypatch, mock_union_ops, ordered):
+    union_gen, _, attention, _ = mock_union_ops
+    q = torch.zeros(2, 8, 128)
+    attention.return_value = (q.clone(), None)
+    counts = torch.tensor([[2, 1]], dtype=torch.int32)
+    indices = torch.tensor([[[0, 2, -1, -1], [1, -1, -1, -1]]], dtype=torch.int32)
+    if not ordered:
+        indices = indices.flip(-1)
+    normalize = MagicMock(wraps=union_module._sort_valid_gbsa_prefix)
+    monkeypatch.setattr(union_module, "_sort_valid_gbsa_prefix", normalize)
+    with patch.object(torch.Tensor, "sum", side_effect=AssertionError("provided counts must be reused")):
+        union_module.minimax_m3_sparse_attn_union(
+            q,
+            (torch.zeros(3, 128, 1, 128), torch.zeros(3, 128, 1, 128)),
+            indices,
+            torch.tensor([[0, 1, 2]], dtype=torch.int32),
+            torch.tensor([0, 2], dtype=torch.int64),
+            torch.tensor([257], dtype=torch.int32),
+            1,
+            3,
+            2,
+            257,
+            0.5,
+            torch.empty_like(q),
+            torch.zeros(1024, dtype=torch.int32),
+            select_num_idx=counts,
+            indices_are_sorted=ordered,
+        )
+    assert union_gen.call_args.args[1] is counts
+    if ordered:
+        normalize.assert_not_called()
+        assert union_gen.call_args.args[0] is indices
+    else:
+        normalize.assert_called_once_with(indices, counts)
+
+
+@pytest.mark.parametrize("invalid", ["count_dtype", "count_shape", "count_stride", "index_dtype", "index_stride"])
+def test_union_rejects_invalid_ordered_input_before_launch(mock_union_ops, invalid):
+    indices = torch.zeros((1, 2, 16), dtype=torch.int32)
+    counts = torch.ones((1, 2), dtype=torch.int32)
+    if invalid == "count_dtype":
+        counts = counts.long()
+    elif invalid == "count_shape":
+        counts = counts[:, :1]
+    elif invalid == "count_stride":
+        counts = torch.ones((1, 4), dtype=torch.int32)[:, ::2]
+    elif invalid == "index_dtype":
+        indices = indices.long()
+    else:
+        indices = indices[..., ::2]
+    q = torch.zeros((2, 8, 128))
+    with pytest.raises(ValueError, match="(counts|indices)"):
+        union_module.minimax_m3_sparse_attn_union(
+            q,
+            (torch.empty(2, 128, 1, 128), torch.empty(2, 128, 1, 128)),
+            indices,
+            torch.zeros((1, 2), dtype=torch.int32),
+            torch.tensor([0, 2], dtype=torch.int64),
+            torch.tensor([256], dtype=torch.int32),
+            1,
+            2,
+            2,
+            256,
+            0.5,
+            q,
+            torch.empty(1024, dtype=torch.int32),
+            select_num_idx=counts,
+            indices_are_sorted=True,
+        )
+    mock_union_ops[0].assert_not_called()
+
+
 @pytest.mark.parametrize("batch_size,query_len", [(-1, 4), (8193, 4), (1, 0), (1, 9)])
 def test_sparse_decode_prefix_rejects_invalid_dimensions(batch_size: int, query_len: int) -> None:
     builder = _make_sparse_builder(torch.device("cpu"))

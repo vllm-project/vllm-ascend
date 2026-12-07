@@ -50,6 +50,7 @@ from vllm_ascend.device.hardware_profile import (
 )
 from vllm_ascend.models.minimax_m3.ops.msa_m3_npu import (
     _MSA_INDEX_BLOCK_SIZE,
+    _can_use_index_score_topk_fusion,
     _decode_gbsa_metadata_key,
     minimax_m3_sparse_attn,
     minimax_m3_sparse_attn_decode,
@@ -64,6 +65,7 @@ from vllm_ascend.models.minimax_m3.ops.msa_m3_npu import (
 from vllm_ascend.models.minimax_m3.ops.msa_m3_union import (
     UNION_SIZE,
     minimax_m3_sparse_attn_union,
+    prefill_topk_counts_cpu,
     prepare_union_gbsa_metadata,
 )
 from vllm_ascend.ops.linear import AscendColumnParallelLinear
@@ -826,6 +828,7 @@ class AscendMiniMaxM3SparsePrefillMetadata:
     num_union_groups: int = 0
     cu_seqlens_q_int64: torch.Tensor | None = None
     union_gbsa_metadata: dict[tuple[int, int], torch.Tensor] | None = None
+    union_topk_counts: dict[int, torch.Tensor] | None = None
 
 
 @dataclass
@@ -887,6 +890,13 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
         # All layers with matching head count/topk share a schedule per build.
         self.union_gbsa_metadata_buffers = {
             config: torch.empty(_GBSA_METADATA_SIZE, dtype=torch.int32, device=device) for config in union_configs
+        }
+        # The CANN fused TopK has a layer-independent number of causally visible
+        # blocks per row. Prepare it once per batch, outside the layer hot path.
+        self.union_topk_count_buffers = {
+            topk: torch.empty((1, self.context_len_buffer.numel()), dtype=torch.int32, device=device)
+            for topk in {topk for _, topk in union_configs}
+            if _USE_ASCENDC_INDEX_SCORE_PREFILL and _can_use_index_score_topk_fusion(topk)
         }
         # Retain buffers for the builder lifetime: captured graphs keep these
         # addresses. Different speculative query lengths must not overwrite one
@@ -1063,6 +1073,12 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
                 cu_q_int64.copy_(cu_seqlens_q)
                 prefill_metadata.cu_seqlens_q_int64 = cu_q_int64
                 prefill_metadata.union_gbsa_metadata = self.union_gbsa_metadata_buffers
+                prefill_metadata.union_topk_counts = {}
+                for topk, counts_buffer in self.union_topk_count_buffers.items():
+                    counts_cpu = prefill_topk_counts_cpu(prefill_query_lens_cpu, prefill_kv_lens_cpu, topk)
+                    counts = counts_buffer[:, : counts_cpu.shape[1]]
+                    counts.copy_(counts_cpu, non_blocking=True)
+                    prefill_metadata.union_topk_counts[topk] = counts
                 for (num_heads, topk), buffer in self.union_gbsa_metadata_buffers.items():
                     buffer.copy_(
                         prepare_union_gbsa_metadata(
@@ -1223,6 +1239,11 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
             # Prefill priority: Union -> native GBSA.
             if self.use_union_attention:
                 assert p.union_gbsa_metadata is not None
+                counts = p.union_topk_counts.get(self.topk_blocks) if p.union_topk_counts is not None else None
+                # The reusable counts describe the supported single-selector
+                # CANN output. Preserve normalization for every other producer.
+                if counts is not None and counts.shape != prefill_topk.shape[:-1]:
+                    counts = None
                 minimax_m3_sparse_attn_union(
                     q[num_decode_tokens:],
                     kv_cache,
@@ -1237,6 +1258,8 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
                     self.scale,
                     out[num_decode_tokens:],
                     p.union_gbsa_metadata[(self.num_heads, self.topk_blocks)],
+                    select_num_idx=counts,
+                    indices_are_sorted=counts is not None,
                 )
             else:
                 minimax_m3_sparse_attn(

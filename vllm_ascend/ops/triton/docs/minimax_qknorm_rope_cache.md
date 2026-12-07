@@ -32,7 +32,7 @@
 - Cache writes use the actual tensor strides, including block padding.
 - Slots outside `num_actual_tokens`, and negative slots, do not update a cache. The caller must keep valid slots in range and must not write the same destination twice in one call.
 - Normalization accumulates in FP32 and rounds back to BF16 before RoPE. Main K is rounded to the model dtype before the cache store. FP8 E4M3 caches are clamped to ±448 before the store.
-- FP8 main-query output preserves the former post-RoPE BF16 rounding, then clamps to ±448 before the E4M3 store. The production caller enables it only for pure Decode with an actual FP8 main cache. Prefill and mixed batches retain BF16 queries. Index-query dtype and all cache writes are independent of this option.
+- FP8 main-query output preserves the former post-RoPE BF16 rounding, then clamps to ±448 before the E4M3 store. With an actual FP8 main cache, the production caller enables it for pure decode and for batches whose prefill consumer is Union. Other prefill backends retain BF16 queries. Index-query dtype and all cache writes are independent of this option.
 - The GBSA wrapper reuses an already-FP8 query without another clamp or cast. This is independent of the compiler `fuse_qknorm_rope` pass.
 - A forward without attention metadata only zeroes the attention output and does not touch the cache.
 - No new environment variable. MoE, FlashComm, and speculative-decoding policy are unchanged.
@@ -89,3 +89,41 @@ query followed by native clamp and cast. They also check unchanged index query,
 cache writes, saturation, empty/padded inputs, and graph replay with changed
 positions. The `QUERY_FP8` constexpr and query pointer dtype introduce two
 intentional output variants; request counts remain runtime bounds.
+
+## Union prefill integration
+
+Union prefill can consume the producer's FP8 main query directly. This moves
+its clamp/cast into the existing producer store; it does not change the rounding
+or quantization scheme. An unfused producer can still supply BF16 Q and use the
+existing conversion in the attention wrapper.
+
+For the CANN fused TopK producer, sparse indices are already contiguous int32,
+with an ascending valid prefix and -1 padding. The metadata builder prepares
+each row's count as `min(topk, ceil((context_length + query_offset + 1) / 128))`
+from existing CPU sequence metadata. It copies counts into persistent device
+buffers once per batch and reuses them across layers. Different TopK widths
+have separate buffers. There is no additional device-to-host read or per-layer
+count reduction. Host count construction and its once-per-batch host-to-device
+copy must be included when benchmarking the complete path.
+
+Only the enabled CANN prefill producer with a supported fused TopK width and
+matching single-selector output shape uses this contract. Older CANN packages,
+unaligned TopK widths, Triton producers, and other selector shapes retain the
+existing count/normalization fallback. The fast path does not sort or count
+indices between IndexScore and UnionSparseGen. UnionSparseGen remains necessary
+to build the union and its exact per-query causal mask before GBSA.
+
+The following A5 tests check the real CANN count/sorting contract, unchanged
+Union indices/counts/masks, attention output, and warmed graph replay. They are
+hardware tests; CPU mocks alone do not establish that contract or a speedup.
+
+```bash
+pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_minimax_union_prefill.py
+pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_minimax_qknorm_rope_cache_fp8.py
+```
+
+Before merging, compare the baseline and optimized full prefill path on the same
+A5 workload, including metadata preparation and producer overhead. Capture a
+trace to verify that the supported fused path has only UnionSparseGen between
+IndexScore and GBSA. Separate model accuracy and end-to-end performance runs
+remain necessary; this structural reduction is not an end-to-end speedup claim.

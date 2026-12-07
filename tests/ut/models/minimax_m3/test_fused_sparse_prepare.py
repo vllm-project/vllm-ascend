@@ -201,7 +201,8 @@ def test_fused_cache_insert_precedes_indexer_and_attention(use_dspark):
 @pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.float8_e4m3fn])
 @pytest.mark.parametrize("num_prefills", [0, 1])
 @pytest.mark.parametrize("index_dtype", [torch.bfloat16, torch.float8_e4m3fn])
-def test_fused_query_precision_follows_actual_decode_cache(cache_dtype, num_prefills, index_dtype):
+@pytest.mark.parametrize("use_union", [False, True])
+def test_fused_query_precision_follows_actual_cache_and_consumer(cache_dtype, num_prefills, index_dtype, use_union):
     layer = make_layer()
     layer.layer_name = "main"
     layer.num_heads, layer.num_kv_heads, layer.num_idx_heads = 8, 1, 1
@@ -212,7 +213,7 @@ def test_fused_query_precision_follows_actual_decode_cache(cache_dtype, num_pref
     layer.rotary_emb.cos_sin_cache = torch.empty(32, 64)
     layer.indexer = Mock(return_value="topk")
     layer.indexer.index_cache = SimpleNamespace(prefix="index", kv_cache=[torch.empty(2, 16, 128, dtype=index_dtype)])
-    layer.impl = SimpleNamespace(forward=Mock())
+    layer.impl = SimpleNamespace(forward=Mock(), use_union_attention=use_union)
     slots = torch.arange(4)
     context = SimpleNamespace(
         attn_metadata={
@@ -220,7 +221,7 @@ def test_fused_query_precision_follows_actual_decode_cache(cache_dtype, num_pref
             "index": SimpleNamespace(slot_mapping=slots),
         }
     )
-    query_fp8 = cache_dtype == torch.float8_e4m3fn and num_prefills == 0
+    query_fp8 = cache_dtype == torch.float8_e4m3fn and (num_prefills == 0 or use_union)
     query = torch.empty(4, 1024, dtype=torch.float8_e4m3fn if query_fp8 else torch.bfloat16)
     index_query = torch.empty(4, 128, dtype=index_dtype)
     kernel = Mock(return_value=(query, index_query))
