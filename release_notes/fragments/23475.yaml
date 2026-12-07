@@ -1,0 +1,9 @@
+pr: 23475
+entries:
+  - category: bugfix
+    text: >-
+      Fixed incorrect or missing expert LoRA results across data-parallel ranks,
+      including idle ranks, adapter slot reuse, and W8A8 communication.
+      Unquantized expert-parallel workers also publish adapter identities within a single DP rank.
+      For shared MoE execution, set --max-loras to cover the adapters scheduled
+      across the communication group at the same time.

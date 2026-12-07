@@ -1090,6 +1090,7 @@ class TestNPUWorker(TestBase):
                 mock_uniform_decode_query_len,
                 uniform_decode=True,
                 skip_gdn_state_update=True,
+                num_active_loras=0,
                 keep_eplb_recording=True,
             )
 
