@@ -237,7 +237,7 @@ class AscendDSAV41PCPMetadata(AscendDSAV41Metadata):
     def from_local_metadata(
         cls,
         local: AscendDSAV41Metadata,
-        global_metadata: AscendDSAV41Metadata,
+        global_metadata: AscendDSAV41Metadata | None,
         local_num_tokens_after_padding: int,
         hidden_restore_idx: torch.Tensor,
         c2_metadata: V41PCPC2Metadata | None,

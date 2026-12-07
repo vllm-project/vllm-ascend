@@ -113,3 +113,55 @@ def gather_replay_batch(
         grid=(query_start_loc.numel() - 1,),
         warmup=warmup,
     )
+
+
+@triton.jit(do_not_specialize=["num_tokens", "group_stride", "token_stride"])
+def _build_replay_swa_slots_kernel(
+    slots_ptr,
+    specs_ptr,
+    coords_ptr,
+    flat_ptr,
+    num_tokens,
+    group_stride,
+    token_stride,
+    BLOCK: tl.constexpr,
+):
+    group = tl.program_id(0)
+    tokens = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    active = tokens < num_tokens
+    src_group = tl.load(specs_ptr + group * 2)
+    page_size = tl.load(specs_ptr + group * 2 + 1).to(tl.int64)
+    slots = tl.load(slots_ptr + src_group * group_stride + tokens * token_stride, mask=active, other=-1)
+    valid = slots >= 0
+    physical = tl.maximum(slots, 0).to(tl.int64)
+    page = physical // page_size
+    row = physical - page * page_size
+    dest = group * num_tokens + tokens
+    tl.store(coords_ptr + 2 * dest, tl.where(valid, page, -1), mask=active)
+    tl.store(coords_ptr + 2 * dest + 1, tl.where(valid, row, -1), mask=active)
+    tl.store(flat_ptr + dest, tl.where(valid, slots, -1), mask=active)
+
+
+def build_replay_swa_slots(
+    global_slots: torch.Tensor, group_specs: torch.Tensor, *, warmup: bool = False
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Prepare global SWA writes for all selected compact PCP groups in one launch."""
+    num_groups = group_specs.shape[0]
+    num_tokens = global_slots.shape[1]
+    coords = global_slots.new_empty((num_groups, num_tokens, 2), dtype=torch.int32)
+    flat = global_slots.new_empty((num_groups, num_tokens), dtype=torch.int64)
+    if num_groups and num_tokens:
+        block = 256
+        _build_replay_swa_slots_kernel.run(
+            global_slots,
+            group_specs,
+            coords,
+            flat,
+            num_tokens,
+            global_slots.stride(0),
+            global_slots.stride(1),
+            BLOCK=block,
+            grid=(num_groups, triton.cdiv(num_tokens, block)),
+            warmup=warmup,
+        )
+    return coords, flat

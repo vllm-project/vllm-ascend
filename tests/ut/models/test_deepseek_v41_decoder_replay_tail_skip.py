@@ -53,6 +53,7 @@ def _chunk(
     batch = SimpleNamespace(
         num_reqs=1,
         num_tokens_after_padding=padded,
+        num_scheduled_tokens=np.array([q], dtype=np.int32),
         query_start_loc=torch.tensor([0, q], dtype=torch.int32),
         query_start_loc_np=np.array([0, q], dtype=np.int32),
         is_prefilling_np=np.array([prefilling], dtype=np.bool_),
@@ -194,6 +195,28 @@ def test_dp_skip_coordination(state, monkeypatch, peer_flags, local_dummy, expec
     assert (state.num_actual_tokens, state.num_tokens, state.dp_tokens.tolist()) == (1, 4, [4, 4])
     assert state.layers.rows is not None and state.layers.rows.numel() == 4
     assert state._gather.call_args.kwargs["decoder_replay_floor"].tolist() == [199]
+
+
+def test_sp_keeps_tail_floor_when_tp_rounding_erases_savings(state, monkeypatch):
+    state.layers.sequence_parallel = True
+    state.config.parallel_config.tensor_parallel_size = 4
+    monkeypatch.setattr(
+        replay_mod, "get_tp_group", lambda: SimpleNamespace(world_size=4, rank_in_group=0, device_group=None)
+    )
+    # With a two-token window the decoder tail starts at 7. Skip [0, 4),
+    # then move row 3 of [4, 8) from TP3 to TP0 despite the unchanged padded width.
+    state.prepare(_chunk(4, 4, 11), CUDAGraphMode.NONE)
+    assert state.layers.skip_decoder and not state.layers.exchange_plans
+    inputs = _chunk(4, 8, 11)
+    inputs.batch.input_ids = torch.arange(4, 8)
+    inputs.batch.is_padding = None
+    state._gather.side_effect = lambda *args, **kwargs: state.rows[:4].copy_(torch.tensor([3, 0, 0, 0]))
+    state.prepare(inputs, CUDAGraphMode.NONE)
+    assert not state.layers.skip_decoder
+    assert (state.num_actual_tokens, state.num_tokens) == (1, 4)
+    assert state._gather.call_args.kwargs["decoder_replay_floor"].tolist() == [7]
+    assert state.layers.exchange_plans[0].recv_counts == [0, 0, 0, 1]
+    assert state.layers.sp_replay_input_ids.tolist() == [7]
 
 
 @pytest.mark.parametrize(("q", "seq", "padded", "runs_as_decode"), [(5, 305, 8, None), (1, 301, 4, True)])
