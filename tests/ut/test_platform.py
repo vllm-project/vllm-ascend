@@ -21,7 +21,7 @@ from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
 from tests.ut.base import TestBase
 from tests.ut.graph_dispatch_fixture import CudagraphDispatcher
 from vllm_ascend.ascend_config import EplbConfig
-from vllm_ascend.ascend_forward_context import MoECommType, override_mrv2_in_profile_run
+from vllm_ascend.ascend_forward_context import MoECommType, mrv2_draft_routing_context, override_mrv2_in_profile_run
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.platform import (
@@ -38,6 +38,7 @@ from vllm_ascend.platform import (
     _validate_parallel_config,
     _validate_target_dcp_config,
 )
+from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import (
     ASCEND_QUANTIZATION_METHOD,
     AscendDeviceType,
@@ -1649,6 +1650,78 @@ class TestNPUPlatform(TestBase):
         dummy_comm_method._apply_cann_mega_moe.assert_called_once_with(
             fused_input, fused_input.weights, is_decode_only_node=False
         )
+
+    def test_v2_draft_context_selects_moe_route_from_dp_max_and_draft_quantization(self):
+        from vllm_ascend.device.hardware_profile import MoECommPolicy
+
+        target_config = TestNPUPlatform.mock_vllm_config()
+        target_config.parallel_config.prefill_context_parallel_size = 1
+        target_config.parallel_config.tensor_parallel_size = 2
+        target_config.parallel_config.enable_expert_parallel = True
+        target_config.lora_config = None
+        draft_model = SimpleNamespace(hf_text_config=SimpleNamespace(num_experts_per_tok=4))
+        draft_config = SimpleNamespace(
+            speculative_config=SimpleNamespace(draft_model_config=draft_model),
+            parallel_config=SimpleNamespace(
+                tensor_parallel_size=1, enable_expert_parallel=True, world_size_across_dp=8, pipeline_parallel_size=1
+            ),
+        )
+        comm_methods = {route: object() for route in MoECommType}
+
+        def build_context(dp_max):
+            return self.platform.set_additional_forward_context(
+                attn_metadata=None,
+                vllm_config=target_config,
+                dp_metadata=SimpleNamespace(num_tokens_across_dp_cpu=torch.tensor([8, dp_max])),
+                num_tokens=8,
+            )
+
+        with (
+            patch("vllm.distributed.get_tensor_model_parallel_world_size", return_value=2),
+            patch("vllm.distributed.get_dp_group", return_value=SimpleNamespace(world_size=2)),
+            patch("vllm_ascend.platform.is_moe_model", return_value=True),
+            patch("vllm_ascend.ascend_forward_context.is_moe_model", return_value=True),
+            patch("vllm_ascend.ascend_forward_context.is_drafter_moe_model", return_value=True),
+            patch("vllm_ascend.ascend_forward_context.get_ep_group", return_value=SimpleNamespace(world_size=8)),
+            patch(
+                "vllm_ascend.ascend_forward_context.get_ascend_config", return_value=SimpleNamespace(enable_fused_mc2=1)
+            ),
+            patch(
+                "vllm_ascend.ascend_forward_context.get_current_hardware_profile",
+                return_value=SimpleNamespace(
+                    moe_comm_policy=MoECommPolicy.CAPACITY_AND_WORLD_SIZE, supports=lambda _: True
+                ),
+            ),
+            patch("vllm_ascend.ascend_forward_context.is_mega_moe_supported", return_value=True),
+            patch("vllm_ascend.ascend_forward_context._mc2_tokens_capacity", 1024),
+            patch("vllm_ascend.ascend_forward_context.get_mc2_mask", return_value=None),
+            patch("vllm_ascend.ascend_forward_context.use_cann_megamoe", return_value=True),
+            patch("vllm_ascend.quantization.utils.get_dynamic_mx_quant_scale_alg", return_value=0),
+            patch(
+                "vllm_ascend.ops.fused_moe.moe_comm_method.get_moe_comm_method", side_effect=comm_methods.__getitem__
+            ),
+        ):
+            target_context = build_context(513)
+            self.assertIs(target_context["moe_comm_type"], MoECommType.FUSED_MC2)
+            self.assertNotIn("draft_moe_comm_types", target_context)
+            with mrv2_draft_routing_context(draft_config):
+                for quant_type, dp_max, expected in (
+                    (QuantType.NONE, 512, MoECommType.MC2),
+                    (QuantType.NONE, 513, MoECommType.ALLTOALL),
+                    (QuantType.W8A8MXFP, 513, MoECommType.FUSED_MC2),
+                ):
+                    with self.subTest(quant_type=quant_type, dp_max=dp_max):
+                        draft_model.draft_moe_quant_type = quant_type
+                        context = build_context(dp_max)
+                        self.assertIs(context["moe_comm_type"], expected)
+                        self.assertIs(context["moe_comm_method"], comm_methods[expected])
+                        self.assertNotIn("draft_moe_comm_types", context)
+                draft_model.draft_moe_quant_types = {"quantized": QuantType.W8A8MXFP, "bf16": QuantType.NONE}
+                self.assertEqual(
+                    build_context(513)["draft_moe_comm_types"],
+                    {"quantized": MoECommType.FUSED_MC2, "bf16": MoECommType.ALLTOALL},
+                )
+            self.assertIs(build_context(513)["moe_comm_type"], MoECommType.FUSED_MC2)
 
     def test_set_additional_forward_context_v2_without_tp_falls_back(self):
         vllm_config = TestNPUPlatform.mock_vllm_config()
