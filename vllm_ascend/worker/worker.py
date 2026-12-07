@@ -1456,7 +1456,9 @@ class NPUWorker(GPUWorker):
         self.log_memory_stats()
         num_tokens = self.model_runner.decode_query_len
         # Idle DP worker RPCs also need the current config for replay metadata.
-        with set_current_vllm_config(self.vllm_config):
+        from vllm_ascend.worker.v2.idle import idle_dp_rank
+
+        with set_current_vllm_config(self.vllm_config), idle_dp_rank():
             self.model_runner._dummy_run(num_tokens, uniform_decode=True, skip_gdn_state_update=True)
 
     def _init_worker_distributed_environment(self) -> None:

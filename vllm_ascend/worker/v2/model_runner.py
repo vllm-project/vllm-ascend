@@ -897,6 +897,20 @@ class NPUModelRunner(GPUModelRunner):
         skip_dp_metadata_sync = should_skip_allreduce_across_dp_group(self.vllm_config) and not requires_lmhead_dp_sync(
             self.vllm_config
         )
+        transfer = getattr(self.vllm_config, "kv_transfer_config", None)
+        spec = getattr(self.vllm_config, "speculative_config", None)
+        draft = getattr(spec, "draft_model_config", None)
+        if (
+            getattr(transfer, "kv_role", None) == "kv_producer"
+            and getattr(getattr(draft, "hf_config", None), "model_type", None) == "qwen4_exp_mtp"
+        ):
+            from vllm_ascend.worker.v2.idle import is_idle_dp_rank
+
+            # The local-only shortcut cannot establish agreement about draft
+            # collectives. All ranks must participate, including busy peers.
+            skip_dp_metadata_sync = False
+            if dummy_run and not is_profile and is_idle_dp_rank():
+                scheduler_output.skip_drafts = True
         dp_coordination_context = skip_dp_coordination() if skip_dp_metadata_sync else nullcontext()
         profile_kwargs = {"randomize_inputs": randomize_inputs}
         forward_failed = True

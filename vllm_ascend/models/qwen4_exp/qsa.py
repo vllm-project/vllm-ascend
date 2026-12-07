@@ -727,6 +727,10 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         scales: dict[str, torch.Tensor] = {}
         query = query[:num_tokens]
         if kv_format is QSAKVCacheFormat.MXFP8_C8:
+            # Idle ranks need the downstream MoE collectives, but consume no
+            # attention result. Never specialize a reusable graph to dummy data.
+            if getattr(attn_metadata, "qsa_idle_eager", False):
+                return output
             query, q_scale = torch_npu.npu_dynamic_mx_quant(query.contiguous(), dst_type=torch.float8_e4m3fn)
             scales = dict(
                 q_scale=q_scale.view(torch.float8_e8m0fnu),
@@ -877,7 +881,47 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
             compressed_metadata.seq_lens,
             main_metadata.block_table,
         )
+        self._prepare_request_layout(layer, main_metadata, attn_metadata)
         prepared_metadata_ids.add(id(main_metadata))
+
+    @staticmethod
+    def _prepare_request_layout(layer, metadata, attn_metadata) -> None:
+        """Prime the dispatch cache only when indices are irrelevant to page selection."""
+        from vllm_ascend.ops.triton.qwen4_exp.union_cache import uses_request_superset_pages
+
+        dense = getattr(metadata, "qsa_dense_page_layouts", None)
+        step = getattr(metadata, "qsa_step_union_layouts", None)
+        cols = getattr(metadata, "qsa_step_union_active_cols", 0)
+        if not cols or (dense is None and step is None):
+            return
+        cache = getattr(layer, "kv_cache", None)
+        if not _qsa_cache_is_bound(cache) or not cache:
+            return
+        # Match the raw indexer lengths used by _run_qsa, including their storage identity.
+        side = attn_metadata.get(layer.indexer.raw_key_cache.prefix)
+        if side is None:
+            return
+        ratio = layer.indexer.compress_ratio
+        width = layer.indexer.token_topk // ratio + ratio - 1
+        indices = layer.topk_indices_buffer[: metadata.num_actual_tokens, :width]
+        table = metadata.block_table
+        bounded = getattr(metadata, "qsa_step_union_superset_ok", False)
+        if dense is None and not uses_request_superset_pages(indices, table, superset_page_budget_ok=bounded):
+            return
+        prepare_union_layout(
+            cache[0].shape[0],
+            metadata.slot_mapping,
+            indices,
+            side.logical_positions,
+            side.seq_lens,
+            side.token_to_req,
+            table,
+            metadata.qsa_request_plan,
+            dense,
+            step_layouts=step,
+            active_table_cols=cols,
+            superset_page_budget_ok=bounded,
+        )
 
     def build(
         self,
@@ -917,6 +961,9 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
                     metadata.qsa_graph_query_offsets = common_attn_metadata.query_start_loc
         if for_capture or full_pcp_graph:
             return metadata
+        from vllm_ascend.worker.v2.idle import is_idle_dp_rank
+
+        metadata.qsa_idle_eager = is_idle_dp_rank() and not full_graph_mode and not for_capture
         phases = common_attn_metadata.is_prefilling
         if phases is None or phases.device.type != "cpu":
             raise ValueError("QSA phase dispatch requires scheduler CPU is_prefilling metadata")
