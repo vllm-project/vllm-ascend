@@ -59,6 +59,8 @@ from vllm_ascend.distributed.kv_transfer.utils.utils import (
     validate_uint64_transfer_columns,
 )
 
+TRANSFER_PARTITION_CACHE_MAX_SIZE = 160_000
+
 # Rank tuples are (PP, PCP, TP), matching scheduler handshake keys.
 WorkerRank = tuple[int, int, int]
 
@@ -298,7 +300,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         self._remote_metadata: SizedDict = SizedDict(max_size=128)
         self._transfer_partition_cache: SizedDict[
             tuple[str, WorkerRank, str], tuple[MooncakeTransferMetadataGroups, tuple[int, int, int] | None]
-        ] = SizedDict()
+        ] = SizedDict(max_size=TRANSFER_PARTITION_CACHE_MAX_SIZE)
         self._sender_executor: ThreadPoolExecutor | None = None
         self._zmq_context: Context | None = None
 

@@ -110,13 +110,19 @@ dependencies send one batched DONE and receive one ACK. No timer waits to fill
 a batch, and each request retains its own success or failure status. Deploy
 P and D with versions that both support batched completion messages; a new D
 also accepts the original single-request DONE format.
-P waits for this step's metadata queries and WRITEs before returning worker
-results. DONE/ACK continues in the background, and request bookkeeping is retired
-after every destination's notification finishes. Normal prefill completion
-releases KV without delay-free; asynchronous scheduling remains enabled. This
-path currently assumes
-successful transfer; request-level transfer failure reporting is TODO. Early
-cancellation still retains the existing delayed-release protection.
+Standalone Push enables delay-free: P waits for this step's metadata queries,
+but WRITEs and DONE/ACK may continue across step boundaries. Both normal prefill
+completion and cancellation of published requests retain source KV blocks until
+workers report `finished_sending`, after all WRITEs and destination notification
+attempts finish. A failed DONE/ACK attempt does not retain source blocks
+indefinitely. Asynchronous scheduling remains enabled.
+
+When Push runs inside `AscendMultiConnector`, delay-free is disabled and
+`wait_for_save()` drains WRITEs before returning worker results. Normally
+completed requests can then release source KV blocks immediately; DONE/ACK and
+worker bookkeeping cleanup continue in the background. Cancellation of published
+requests still uses delayed release. Request-level transfer failure reporting
+remains TODO.
 
 P follows this lifecycle:
 
@@ -124,19 +130,24 @@ P follows this lifecycle:
    appends new chunk blocks and snapshots the scheduled prompt token range.
 2. `start_load_kv()` installs the chunk metadata and starts or reuses the D
    metadata query. Destination topology is checked once per request after the
-   query completes. The previous step's sends have already been drained.
+   query completes. Standalone Push may still have sends from previous steps
+   in flight.
 3. `save_kv_layer()` records a device event for the layer's caches and submits
    available ranges to the transfer pool. SWA, circular and Mamba caches wait
    for the final chunk; non-owner ranks send DONE without a WRITE.
-4. The runner calls `wait_for_save()` to publish remaining cache ranges and
-   drain this step's transfers. With speculative decoding, this happens during
-   finalization after draft execution. `get_transfer_results()` polls results
-   without invoking this barrier or marking unfinished caches ready.
-5. `request_finished()` releases normally completed requests immediately and
-   sends a worker bookkeeping cleanup notice on the next step. Published
-   requests cancelled before completion keep their blocks until workers report
-   `finished_sending`; only those cancellations are forwarded to core for
-   delayed release. P preemption remains unsupported and is a TODO.
+4. The runner calls `wait_for_save()` to resolve metadata queries, publish
+   remaining cache ranges and submit ready transfers. Standalone Push returns
+   without draining WRITEs; Push inside `AscendMultiConnector` drains them.
+   With speculative decoding, this happens during finalization after draft
+   execution. `get_transfer_results()` polls results without invoking this
+   barrier or marking unfinished caches ready.
+5. For published requests, standalone Push's `request_finished()` requests
+   delayed release for both normal completion and cancellation. Source blocks
+   remain pinned until workers report `finished_sending`. Inside
+   `AscendMultiConnector`, normal completion releases blocks immediately and
+   sends a worker bookkeeping cleanup notice on the next step; cancellation
+   retains delayed-release protection. P preemption remains unsupported and
+   is a TODO.
 
 Layer cache grouping uses the name prefix before the first numeric component
 and the extracted layer index. For example, `model.layers.0.attn` and
