@@ -18,10 +18,12 @@
 #
 
 
+import functools
 import inspect
 import math
+import weakref
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from copy import copy
 from dataclasses import replace
@@ -379,41 +381,78 @@ def initialize_kernel_block_table_buffers(
         group.kernel_block_table = expanded
 
 
-_BUILDER_NUM_ACTUAL_REQS_CACHE: dict[type, bool] = {}
+_BUILDER_NUM_ACTUAL_REQS_CACHE: weakref.WeakKeyDictionary[type, bool | None] = weakref.WeakKeyDictionary()
+_CALLABLE_NUM_ACTUAL_REQS_CACHE: weakref.WeakKeyDictionary[Any, bool | None] = weakref.WeakKeyDictionary()
 
 
-def _callable_accepts_num_actual_reqs(build_fn: Callable[..., Any]) -> bool:
+def _signature_num_actual_reqs_support(build_fn: Any) -> bool | None:
+    """Inspect ``build_fn`` for keyword ``num_actual_reqs`` support.
+
+    Returns ``True`` when the signature explicitly accepts ``num_actual_reqs``
+    as a keyword argument, ``False`` when it rejects it or cannot be inspected,
+    and ``None`` when it only exposes ``**kwargs`` and needs an MRO check.
+    """
+    if isinstance(build_fn, (classmethod, staticmethod)):
+        build_fn = build_fn.__func__
+    elif isinstance(build_fn, functools.partialmethod):
+        build_fn = functools.partial(build_fn.func, *build_fn.args, **build_fn.keywords)
     try:
+        # inspect.signature follows __wrapped__ by default.
         params = inspect.signature(build_fn).parameters
     except (TypeError, ValueError):
         return False
-    if "num_actual_reqs" in params:
+    param = params.get("num_actual_reqs")
+    if param is not None and param.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    ):
         return True
-    return any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values())
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return None
+    return False
 
 
-def _builder_cls_accepts_num_actual_reqs(builder_cls: type) -> bool:
-    cached = _BUILDER_NUM_ACTUAL_REQS_CACHE.get(builder_cls)
-    if cached is not None:
-        return cached
-    result = True
+def _cached_signature_num_actual_reqs_support(build_fn: Any) -> bool | None:
+    try:
+        if build_fn in _CALLABLE_NUM_ACTUAL_REQS_CACHE:
+            return _CALLABLE_NUM_ACTUAL_REQS_CACHE[build_fn]
+    except TypeError:
+        return _signature_num_actual_reqs_support(build_fn)
+    support = _signature_num_actual_reqs_support(build_fn)
+    with suppress(TypeError):
+        _CALLABLE_NUM_ACTUAL_REQS_CACHE[build_fn] = support
+    return support
+
+
+def _builder_cls_num_actual_reqs_support(builder_cls: type) -> bool | None:
+    if builder_cls in _BUILDER_NUM_ACTUAL_REQS_CACHE:
+        return _BUILDER_NUM_ACTUAL_REQS_CACHE[builder_cls]
+    # Default to False unless a build() in the MRO explicitly declares
+    # num_actual_reqs, so an unresolved **kwargs chain cannot trigger TypeError.
+    # Return None when a dynamic descriptor (e.g. property) is encountered so
+    # instance-level inspection can resolve the bound callable.
+    result: bool | None = False
     for cls in builder_cls.__mro__:
         if "build" not in cls.__dict__:
             continue
-        build_fn = inspect.unwrap(cls.__dict__["build"])
-        try:
-            params = inspect.signature(build_fn).parameters
-        except (TypeError, ValueError):
-            result = False
+        raw = cls.__dict__["build"]
+        if (
+            not callable(raw)
+            and not isinstance(raw, (classmethod, staticmethod, functools.partialmethod))
+            and hasattr(raw, "__get__")
+        ):
+            result = None
             break
-        if "num_actual_reqs" in params:
-            result = True
-            break
-        if not any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()):
-            result = False
+        support = _signature_num_actual_reqs_support(raw)
+        if support is not None:
+            result = support
             break
     _BUILDER_NUM_ACTUAL_REQS_CACHE[builder_cls] = result
     return result
+
+
+def _builder_cls_accepts_num_actual_reqs(builder_cls: type) -> bool:
+    return bool(_builder_cls_num_actual_reqs_support(builder_cls))
 
 
 def _gdn_builder_accepts_num_actual_reqs(attn_metadata_builder: GDNAttentionMetadataBuilder) -> bool:
@@ -425,8 +464,13 @@ def _gdn_builder_accepts_num_actual_reqs(attn_metadata_builder: GDNAttentionMeta
     """
     instance_dict = getattr(attn_metadata_builder, "__dict__", None)
     if instance_dict and "build" in instance_dict:
-        return _callable_accepts_num_actual_reqs(attn_metadata_builder.build)
-    return _builder_cls_accepts_num_actual_reqs(type(attn_metadata_builder))
+        support = _cached_signature_num_actual_reqs_support(instance_dict["build"])
+        if support is not None:
+            return support
+    cls_support = _builder_cls_num_actual_reqs_support(type(attn_metadata_builder))
+    if cls_support is not None:
+        return cls_support
+    return bool(_cached_signature_num_actual_reqs_support(attn_metadata_builder.build))
 
 
 def build_attn_metadata(
@@ -705,6 +749,10 @@ def build_attn_metadata(
                 if group_pcp_context is not pcp_context:
                     variant_common = replace(variant_common, pcp_context=group_pcp_context)
                 if for_cudagraph_capture:
+                    # GDN builders (both upstream and Ascend/RecoverSSM) define
+                    # build_for_cudagraph_capture(self, common_attn_metadata)
+                    # without keyword args and must capture the full padded
+                    # extent, so num_actual_reqs is only added for build() below.
                     metadata = attn_metadata_builder.build_for_cudagraph_capture(
                         attn_group._with_kernel_block_table(variant_common),
                         **attn_metadata_extra_kwargs,

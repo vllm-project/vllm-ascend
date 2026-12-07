@@ -4126,6 +4126,11 @@ class _AscendSignatureGDNBuilder(GDNAttentionMetadataBuilder):
         return SimpleNamespace(common=common_attn_metadata)
 
 
+class _AscendForwardingWrapperGDNBuilder(_AscendSignatureGDNBuilder):
+    def build(self, *args, **kwargs):
+        return super().build(*args, **kwargs)
+
+
 @pytest.fixture
 def gdn_padded_batch():
     accepted = torch.tensor([1, 2, 1, 1], dtype=torch.int32)
@@ -4155,20 +4160,27 @@ def gdn_padded_batch():
 
 
 @pytest.mark.parametrize(
-    ("builder_cls", "expected_extra_kwargs"),
+    ("builder_cls", "instance_wrap", "expected_extra_kwargs"),
     [
-        pytest.param(_UpstreamSignatureGDNBuilder, {}, id="upstream"),
-        pytest.param(_ForwardingWrapperGDNBuilder, {}, id="forwarding_wrapper"),
-        pytest.param(_AscendSignatureGDNBuilder, {"num_actual_reqs": 2}, id="ascend"),
+        pytest.param(_UpstreamSignatureGDNBuilder, False, {}, id="upstream"),
+        pytest.param(_ForwardingWrapperGDNBuilder, False, {}, id="upstream_cls_kwargs_wrapper"),
+        pytest.param(_UpstreamSignatureGDNBuilder, True, {}, id="upstream_instance_kwargs_wrapper"),
+        pytest.param(_AscendSignatureGDNBuilder, False, {"num_actual_reqs": 2}, id="ascend"),
+        pytest.param(_AscendForwardingWrapperGDNBuilder, False, {"num_actual_reqs": 2}, id="ascend_cls_kwargs_wrapper"),
+        pytest.param(_AscendSignatureGDNBuilder, True, {"num_actual_reqs": 2}, id="ascend_instance_kwargs_wrapper"),
     ],
 )
 def test_build_attn_metadata_gdn_num_actual_reqs_forwarding(
     gdn_padded_batch,
     builder_cls,
+    instance_wrap,
     expected_extra_kwargs,
 ):
     accepted, drafts, batch_kwargs = gdn_padded_batch
     builder = builder_cls()
+    if instance_wrap:
+        orig_build = builder.build
+        builder.build = lambda *args, **kwargs: orig_build(*args, **kwargs)
     group = _metadata_test_group(["gdn.layer"], builder)
     metadata = attn_utils.build_attn_metadata(
         attn_groups=[[group]],
@@ -4182,6 +4194,95 @@ def test_build_attn_metadata_gdn_num_actual_reqs_forwarding(
     torch.testing.assert_close(call["num_decode_draft_tokens_cpu"], drafts)
     extra_kwargs = {k: v for k, v in call.items() if k == "num_actual_reqs"}
     assert extra_kwargs == expected_extra_kwargs
+
+
+def test_gdn_builder_unresolved_kwargs_defaults_false_and_instance_check_is_cached(monkeypatch):
+    import functools
+    import inspect
+
+    class _UnresolvedKwargsOnlyBuilder:
+        def build(self, *args, **kwargs):
+            return None
+
+    class _DecoratedAscendBuilder(_UpstreamSignatureGDNBuilder):
+        @functools.wraps(_AscendSignatureGDNBuilder.build)
+        def build(self, *args, **kwargs):
+            return None
+
+    class _VarargsNamedBuilder(_UpstreamSignatureGDNBuilder):
+        def build(self, *num_actual_reqs):
+            return None
+
+    class _PartialMethodAscendBuilder(_UpstreamSignatureGDNBuilder):
+        build = functools.partialmethod(_AscendSignatureGDNBuilder.build)
+
+    class _PropertyAscendBuilder(_UpstreamSignatureGDNBuilder):
+        @property
+        def build(self):
+            def _bound(common_prefix_len, common_attn_metadata, num_actual_reqs=None):
+                return num_actual_reqs
+
+            return _bound
+
+    assert not attn_utils._builder_cls_accepts_num_actual_reqs(_UnresolvedKwargsOnlyBuilder)
+    assert attn_utils._builder_cls_accepts_num_actual_reqs(_DecoratedAscendBuilder)
+    assert not attn_utils._builder_cls_accepts_num_actual_reqs(_VarargsNamedBuilder)
+    assert attn_utils._builder_cls_accepts_num_actual_reqs(_PartialMethodAscendBuilder)
+    assert attn_utils._gdn_builder_accepts_num_actual_reqs(_PropertyAscendBuilder())
+
+    builder = _UpstreamSignatureGDNBuilder()
+    orig_build = builder.build
+
+    def _instance_wrapper(*args, **kwargs):
+        return orig_build(*args, **kwargs)
+
+    builder.build = _instance_wrapper
+
+    sig_calls = 0
+    real_signature = inspect.signature
+
+    def _counting_signature(obj, *args, **kwargs):
+        nonlocal sig_calls
+        sig_calls += 1
+        return real_signature(obj, *args, **kwargs)
+
+    # Pre-warm class cache so only instance inspection is counted.
+    assert not attn_utils._builder_cls_accepts_num_actual_reqs(_UpstreamSignatureGDNBuilder)
+    monkeypatch.setattr(attn_utils.inspect, "signature", _counting_signature)
+
+    assert not attn_utils._gdn_builder_accepts_num_actual_reqs(builder)
+    assert not attn_utils._gdn_builder_accepts_num_actual_reqs(builder)
+    assert sig_calls == 1
+
+
+@pytest.mark.parametrize(
+    "builder_cls",
+    [_UpstreamSignatureGDNBuilder, _AscendSignatureGDNBuilder],
+    ids=["upstream", "ascend"],
+)
+def test_build_attn_metadata_gdn_cudagraph_capture_omits_num_actual_reqs(
+    gdn_padded_batch,
+    builder_cls,
+):
+    _, _, batch_kwargs = gdn_padded_batch
+    builder = builder_cls()
+    capture_calls = []
+
+    def _capture(common_attn_metadata):
+        capture_calls.append(common_attn_metadata)
+        return SimpleNamespace(common=common_attn_metadata)
+
+    builder.build_for_cudagraph_capture = _capture
+    group = _metadata_test_group(["gdn.layer"], builder)
+    metadata = attn_utils.build_attn_metadata(
+        attn_groups=[[group]],
+        for_cudagraph_capture=True,
+        **batch_kwargs,
+    )
+
+    assert len(capture_calls) == 1
+    assert metadata["gdn.layer"].common is capture_calls[0]
+    assert capture_calls[0].num_reqs == 4
 
 
 def test_gdn_builder_cls_accepts_num_actual_reqs():
