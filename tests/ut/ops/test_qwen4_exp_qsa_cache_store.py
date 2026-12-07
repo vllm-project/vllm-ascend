@@ -88,8 +88,8 @@ def test_qsa_store_kernels_map_only_source_rows() -> None:
     _, single_store = _function("_store_qsa_rows_kernel")
     assert "rows_ptr + safe_source_row * stride_rows_row" in single_store
     _, paired_store = _function("_store_qsa_key_position_rows_kernel")
-    assert "key_rows_ptr + safe_source_row * stride_key_rows_row" in paired_store
-    assert "position_rows_ptr + safe_source_row * stride_position_rows_row" in paired_store
+    assert "key_rows_ptr + safe_source_row * stride_key_rows_row" in " ".join(paired_store.split())
+    assert "position_rows_ptr + safe_source_row * stride_position_rows_row" in " ".join(paired_store.split())
 
 
 def test_main_kv_store_keeps_identity_source_layout() -> None:

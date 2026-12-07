@@ -1,10 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
+from pathlib import Path
+from types import ModuleType
+import sys
 from unittest.mock import Mock
 
 import pytest
 import torch
 
 from vllm_ascend.ops.gbsa import generic_block_sparse_attention
+
+
+@pytest.fixture(autouse=True)
+def cann_python_boundary(monkeypatch):
+    # Do not import/JIT-compile CANN's unrelated backward extension in CPU UT.
+    module = ModuleType("cann_ops_transformer.ops.attention.generic_block_sparse_attention")
+    module.generic_block_sparse_attention = Mock(side_effect=AssertionError("out path used allocating fallback"))
+    monkeypatch.setitem(sys.modules, module.__name__, module)
 
 
 @pytest.mark.parametrize("tokens", [1, 32, 128])
@@ -16,12 +27,13 @@ def test_qsa_gbsa_writes_caller_output(monkeypatch, tokens):
     counts = torch.ones(1, tokens, dtype=torch.int32)
     metadata = torch.zeros(1024, dtype=torch.int32)
 
-    def write(*args):
-        assert args[11] is out
+    def write(*args, **kwargs):
+        assert args[6] is out and kwargs["metadata"] is metadata
         out.fill_(3)
+        return torch.empty(0, dtype=torch.float32)
 
     kernel = Mock(side_effect=write)
-    monkeypatch.setattr(torch.ops._C_ascend, "npu_qsa_gbsa_out", kernel, raising=False)
+    monkeypatch.setattr(torch.ops._C_ascend, "npu_generic_block_sparse_attention_out", kernel, raising=False)
     result, lse = generic_block_sparse_attention(
         q,
         k,
@@ -39,8 +51,11 @@ def test_qsa_gbsa_writes_caller_output(monkeypatch, tokens):
     kernel.assert_called_once()
 
 
-def test_gbsa_rejects_noncontiguous_output():
-    q = torch.empty(2, 4, 128, dtype=torch.bfloat16)
-    output = torch.empty(2, 4, 256, dtype=q.dtype)[..., ::2]
-    with pytest.raises(ValueError, match="contiguous"):
-        generic_block_sparse_attention(q, q, q, q, q, [1, 4], metadata=q, out=output)
+def test_gbsa_native_out_contract_requires_contiguous_buffer():
+    # Validation moved to the native out binding. CPU boundary tests above do
+    # not execute a PrivateUse1 kernel; separately guard its actual check.
+    source = (Path(__file__).resolve().parents[3] / "csrc/torch_binding.cpp").read_text()
+    start = source.index("at::Tensor npu_generic_block_sparse_attention_out(")
+    binding = source[start:source.index("\n}\n", start)]
+    assert "TORCH_CHECK(attention_out.is_contiguous()," in binding
+    assert "attention_out must be contiguous" in binding

@@ -174,4 +174,4 @@ def test_packed_int32_positions_are_accepted_with_int64_rope_cache() -> None:
 
 
 def test_packed_pcp_rows_bypass_the_legacy_position_rank_guard() -> None:
-    assert "packed_rows is not None or rope_position_cache is None or positions.ndim == 2" in _MODEL_QSA_SOURCE
+    assert "packed_rows is not None or rope_position_cache is None or positions.ndim in (1, 2)" in _MODEL_QSA_SOURCE
