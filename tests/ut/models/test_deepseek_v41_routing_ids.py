@@ -93,7 +93,7 @@ def test_cache_setup_supports_dp_pcp_and_graph_capacity(capture_tokens, expected
 def test_cache_setup_requires_reachable_allgather(monkeypatch, device, ep_size, max_tokens, expected_buffer):
     monkeypatch.setattr(afc, "get_current_hardware_profile", lambda: get_hardware_profile(device))
     monkeypatch.setattr(afc, "get_ep_group", lambda: SimpleNamespace(world_size=ep_size))
-    monkeypatch.setattr(afc, "_mc2_tokens_capacity", 8)
+    monkeypatch.setattr(afc, "get_mc2_tokens_capacity", lambda: 8)
     monkeypatch.setattr(afc, "is_mega_moe_supported", lambda: False)
     monkeypatch.setattr(afc, "get_ascend_config", lambda: SimpleNamespace(enable_fused_mc2=0))
 

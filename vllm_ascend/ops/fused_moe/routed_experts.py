@@ -28,7 +28,12 @@ from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import Un
 from vllm.model_executor.utils import replace_parameter
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
+from vllm_ascend.ascend_forward_context import (
+    _EXTRA_CTX,
+    bind_draft_moe_layer,
+    get_mrv2_draft_routing_config,
+    use_cann_megamoe,
+)
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.expert_transfer.expert_offload_utils import expert_offload_weights
 from vllm_ascend.lora.fused_moe import sync_lora_context
@@ -426,10 +431,9 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         runner_type = getattr(vllm_config.model_config, "runner_type", None)
         if runner_type is None:
             logger.warning_once("The runner_type is not set when initializing the model config in the prefill stage")
-        else:
-            if vllm_config.model_config.runner_type == "draft":
-                draft_model_config = vllm_config.speculative_config.draft_model_config
-                draft_model_config.draft_moe_quant_type = self.quant_type
+        elif runner_type == "draft" and get_mrv2_draft_routing_config() is None:
+            draft_model_config = vllm_config.speculative_config.draft_model_config
+            draft_model_config.draft_moe_quant_type = self.quant_type
 
     def get_expert_weights(self) -> Iterable[torch.Tensor | EplbExpertTensorList]:
         try:
@@ -561,6 +565,15 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         hidden_states: torch.Tensor,
         router_logits: torch.Tensor,
         input_ids: torch.Tensor | None = None,
+    ):
+        routes = getattr(_EXTRA_CTX, "draft_moe_comm_types", None)
+        if routes and self.layer_name in routes:
+            with bind_draft_moe_layer(self.layer_name):
+                return self._forward_with_preselected_comm(hidden_states, router_logits, input_ids)
+        return self._forward_with_preselected_comm(hidden_states, router_logits, input_ids)
+
+    def _forward_with_preselected_comm(
+        self, hidden_states: torch.Tensor, router_logits: torch.Tensor, input_ids: torch.Tensor | None
     ):
         forward_context = get_forward_context()
         # When static kernels are enabled, the forward pass runs twice
