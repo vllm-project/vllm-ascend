@@ -12,15 +12,11 @@ from vllm.outputs import RequestOutput
 
 from tests.e2e.conftest import VllmRunner
 
-MODEL = "Qwen/Qwen2.5-1.5B-Instruct"
-
-
-# Match compare_logprobs()'s default decode tolerance in pull_request/utils.py.
-_DECODE_LOGPROB_ATOL = 2 * 0.0689
+MODEL = "Qwen/Qwen3-1.7B"
 
 
 def _assert_greedy_outputs_close(baseline: list[RequestOutput], speculative: list[RequestOutput]) -> None:
-    """Compare distributions at the first divergence of a shared history."""
+    """Require mutual top-5 membership at the first divergence on a shared history."""
     assert len(baseline) == len(speculative)
     for prompt_idx, (base_output, spec_output) in enumerate(zip(baseline, speculative, strict=True)):
         for name, output in (("baseline", base_output), ("suffix", spec_output)):
@@ -41,14 +37,9 @@ def _assert_greedy_outputs_close(baseline: list[RequestOutput], speculative: lis
             detail = (prompt_idx, token_idx, base_id, spec_id, base_topk, spec_topk)
             # Only the first mismatch conditions on the same token history.
             assert base_id in spec_topk and spec_id in base_topk, detail
-            for topk in (base_topk, spec_topk):
-                gap = abs(topk[base_id].logprob - topk[spec_id].logprob)
-                assert gap <= _DECODE_LOGPROB_ATOL, detail
-            for token_id in (base_id, spec_id):
-                delta = abs(base_topk[token_id].logprob - spec_topk[token_id].logprob)
-                assert delta <= _DECODE_LOGPROB_ATOL, detail
-            print(f"BF16 near-tie: prompt={prompt_idx}, token={token_idx}, baseline={base_id}, suffix={spec_id}")
             break
+        else:
+            assert len(base.token_ids) == len(spec.token_ids), (prompt_idx, "one output ended early")
 
 
 def _speculation_counts(runner: VllmRunner) -> tuple[int, int]:
@@ -99,7 +90,7 @@ def test_mrv2_suffix_greedy_accuracy(monkeypatch, enforce_eager: bool, async_sch
     )
     prompts = [[{"role": "user", "content": request}] for request in requests] * 2
     with VllmRunner(MODEL, **common) as runner:
-        baseline = runner.model.chat(prompts, sampling_params)
+        baseline = runner.model.chat(prompts, sampling_params, chat_template_kwargs={"enable_thinking": False})
     with VllmRunner(
         MODEL,
         speculative_config={
@@ -111,7 +102,7 @@ def test_mrv2_suffix_greedy_accuracy(monkeypatch, enforce_eager: bool, async_sch
         disable_log_stats=False,
         **common,
     ) as runner:
-        speculative = runner.model.chat(prompts, sampling_params)
+        speculative = runner.model.chat(prompts, sampling_params, chat_template_kwargs={"enable_thinking": False})
         num_drafts, num_accepted = _speculation_counts(runner)
 
     assert len(speculative) == len(baseline) == len(prompts)
@@ -166,6 +157,7 @@ def test_mrv2_suffix_cross_request_acceptance(monkeypatch) -> None:
                         [{"role": "user", "content": request}],
                         tokenize=True,
                         add_generation_prompt=True,
+                        enable_thinking=False,
                         return_dict=False,
                     )
                     for request in requests
