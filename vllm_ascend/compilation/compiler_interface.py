@@ -191,10 +191,22 @@ def npugraph_ex_compile(
         import npugraph_ex.npu_fx_compiler as nfx
 
         _original_get_compiled_gm = nfx._NpuFxCompiler._get_compiled_gm
+        outer_arity = len(example_inputs)
 
         def patched_get_compiled_gm(self, graph, example_inputs):
             compiled_gm = _original_get_compiled_gm(self, graph, example_inputs)
-            if cache_path:
+            if cache_path and len(example_inputs) != outer_arity:
+                # npugraph_ex may compile auxiliary graphs while building this
+                # subgraph. Their code does not belong to this cache entry and
+                # must not overwrite it; the Triton check below cannot catch
+                # them because their code carries no Triton marker.
+                logger.info(
+                    "Skipping npugraph_ex cache for a different compiled graph (inputs %d != subgraph %d): %s",
+                    len(example_inputs),
+                    outer_arity,
+                    cache_path,
+                )
+            elif cache_path:
                 py_code = compiled_gm.get_code()
                 if py_code:
                     # Triton kernel indices (kernel_side_table) are registered in-process
