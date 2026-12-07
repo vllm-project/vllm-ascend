@@ -28,15 +28,20 @@ def _gather_pages(
     D: tl.constexpr,
     TILE: tl.constexpr,
 ):
-    pos = tl.program_id(0) * TILE + tl.arange(0, TILE)
+    # Each aligned tile maps to one physical page. Validate it before forming K/V addresses.
+    tl.static_assert(PAGE % TILE == 0)
+    tile_start = tl.program_id(0) * TILE
+    pos = tile_start + tl.arange(0, TILE)
     h = tl.program_id(1)
     dim = tl.arange(0, D)
     # Descriptor cache pages for different layers can be interleaved in one pool.
-    page = tl.load(TABLE + pos // PAGE).to(tl.int64)
-    active = (pos < tl.load(LENGTH)) & (page >= 0) & (page < PAGES)
+    page = tl.load(TABLE + tile_start // PAGE)
+    valid_page = (page >= 0) & (page < PAGES)
+    safe_page = tl.where(valid_page, page, 0).to(tl.int64)
+    active = valid_page & (pos < tl.load(LENGTH))
     slot = pos % PAGE
-    k_base = page * K0 + slot * K1 + h * K2
-    v_base = page * V0 + slot * V1 + h * V2
+    k_base = safe_page * K0 + slot * K1 + h * K2
+    v_base = safe_page * V0 + slot * V1 + h * V2
     key = tl.load(K + k_base[:, None] + dim[None, :] * K3, active[:, None], other=0.0)
     val = tl.load(V + v_base[:, None] + dim[None, :] * V3, active[:, None], other=0.0)
     dst = ((h * CAP + pos) * D)[:, None] + dim[None, :]

@@ -54,6 +54,7 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa import (
 )
 
 from .attention_dispatch import build_qsa_request_plan, dispatch_qsa_attention
+from .fp8_fia import fused_qsa
 from .gbsa import GBSA_PAGE_SIZE, qsa_gbsa_attention
 from .lightning_indexer import QSAIndexerMetadataProtocol, qsa_select_paged_tokens_lightning_v2
 from .topk_buffer import share_topk_buffer
@@ -566,8 +567,6 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         compact_indices = selected_indices[:, :packed_width]
         fia_capacity = getattr(attn_metadata, "qsa_fia_capacity", None)
         if fia_capacity is not None:
-            from .fp8_fia import fused_qsa
-
             logger.info_once("Qwen4 native block FP8 is using paged FIA on Ascend 950DT.")
             fused_qsa(
                 query[:num_tokens],

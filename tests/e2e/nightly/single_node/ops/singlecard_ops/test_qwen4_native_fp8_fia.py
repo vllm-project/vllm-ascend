@@ -92,7 +92,14 @@ def test_replay_reads_new_length_and_physical_pages():
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):
         fused_qsa(*args, output, capacity)
-    for live, order in [(131, [2, 0, 1]), (268, [1, 2, 0])]:
+    num_pages = k[::2].shape[0]
+    for live, order in [
+        (131, [2, 0, 1]),
+        (268, [1, 2, 0]),
+        (267, [2, -1, num_pages]),  # Only the first logical page is valid.
+        (267, [-1, num_pages, -1]),  # No selected K/V rows remain.
+        (267, [0, 2, 1]),  # Restore live pages on the same captured graph.
+    ]:
         length.fill_(live)
         position.fill_(live - 1)
         new_table = torch.tensor([order], dtype=torch.int32)

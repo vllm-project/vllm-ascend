@@ -1,0 +1,8 @@
+pr: 24906
+entries:
+  - category: performance
+    text: >-
+      Qwen4-35B-A3B-FP8 on a single Ascend 950DT can use paged fused attention
+      with `fp8_mode=native`, one active request, and up to 4,096 context tokens.
+      This avoids gathering the same keys and values for each query row during
+      prefill and enables decode graph replay with up to three MTP draft tokens.
