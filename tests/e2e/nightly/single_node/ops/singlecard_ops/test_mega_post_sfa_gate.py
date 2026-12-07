@@ -35,22 +35,25 @@ def test_mega_post_sfa_gate(ranks, tokens, gate_cap, out_cap, width):
     assert op(x.to("meta"), gate.to("meta"), *params).shape == actual.shape
 
 
-def test_mega_post_sfa_gate_dcp_graph():
+@pytest.mark.parametrize("width", [1536, 126, 2050])
+def test_mega_post_sfa_gate_dcp_graph(width):
     op = torch.ops._C_ascend.mega_post_sfa_gate
-    x = torch.ones((48, 1536), device="npu", dtype=torch.bfloat16)
-    gate = torch.zeros((1, 48, 1536), device="npu", dtype=torch.bfloat16)
-    args = (48, 1, 1536, 48, 48)
+    generator = torch.Generator().manual_seed(117)
+    x_cpu = torch.randn((48, width), generator=generator).bfloat16()
+    gate_cpu = torch.randn((1, 48, width), generator=generator).bfloat16()
+    x, gate = x_cpu.npu(), gate_cpu.npu()
+    args = (48, 1, width, 48, 48)
     op(x, gate, *args)
     torch.npu.synchronize()
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):
         result = op(x, gate, *args)
     for value in (1, -2):
-        gate.fill_(value)
+        updated_gate = gate_cpu + value
+        gate.copy_(updated_gate)
         graph.replay()
-        torch.testing.assert_close(
-            result.cpu().view_as(gate), gate.cpu().float().sigmoid().bfloat16(), rtol=2e-3, atol=2e-3
-        )
+        expected = x_cpu.unsqueeze(0) * updated_gate.float().sigmoid().bfloat16()
+        torch.testing.assert_close(result.cpu().view_as(expected), expected, rtol=2e-3, atol=2e-3)
 
 
 def test_mega_post_sfa_gate_invalid_capacity():

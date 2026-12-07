@@ -2,7 +2,7 @@
 #pragma once
 
 #include "../../aclnn_torch_adapter/op_api_common.h"
-#include "../aiv_resource.h"
+#include <acl/acl_rt.h>
 #include <algorithm>
 #include <limits>
 #include <torch_npu/csrc/core/npu/NPUGuard.h>
@@ -40,7 +40,10 @@ inline at::Tensor megaPostSfaGate(const at::Tensor& attnOut, const at::Tensor& g
     return sendBuf;
   }
 
-  const int64_t availableAiv = getAvailableAivCores();
+  uint32_t vectorCores = 0;
+  const auto status = aclrtGetResInCurrentThread(ACL_RT_DEV_RES_VECTOR_CORE, &vectorCores);
+  TORCH_CHECK(status == ACL_SUCCESS && vectorCores > 0, "Could not query available AIV cores: ", status);
+  const int64_t availableAiv = vectorCores;
   const int64_t rows = tpSize * oCap;
   const int64_t tilesPerRow = (chunkSize + 2047) / 2048;
   TORCH_CHECK(rows * tilesPerRow <= std::numeric_limits<uint32_t>::max() - std::min(rows, availableAiv),

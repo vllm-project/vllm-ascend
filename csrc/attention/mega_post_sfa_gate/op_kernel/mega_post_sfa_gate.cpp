@@ -75,6 +75,7 @@ __aicore__ inline void ComputeSigmoidGateVF(__ubuf__ bfloat16_t* aPtr, __ubuf__ 
     if constexpr (HAS_TAIL) {
       while (rem > 0U) {
         uint32_t cur = (rem > 64U) ? 64U : rem;
+        // UpdateMask consumes one vector from rem. Keep cur for the pointer advances.
         AscendC::MicroAPI::MaskReg mCur = AscendC::MicroAPI::UpdateMask<float>(rem);
         AscendC::MicroAPI::DataCopy<bfloat16_t, AscendC::MicroAPI::PostLiteral::POST_MODE_UPDATE,
                                     AscendC::MicroAPI::LoadDist::DIST_UNPACK_B16>(vA0, aPtr, cur);

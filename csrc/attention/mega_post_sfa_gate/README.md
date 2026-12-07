@@ -7,6 +7,12 @@ result for the output-TP projection. It rounds the sigmoid to BF16 before
 multiplication, preserving the rounding order of the unfused gate. Output
 rows past the valid token count are zero-filled.
 
+The operator replaces the gate layout conversion, Triton
+`flash_attention_gate` and output packing before the output-TP projection.
+The kernel reads the token-major attention output and the rank-major gate
+directly and writes the packed, rank-major result. A caller with the same
+layouts, capacities and BF16 rounding order can reuse this interface.
+
 ## Torch interface
 
 ```python
