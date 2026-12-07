@@ -163,7 +163,7 @@ def test_identical_signatures_share_one_metadata_op(monkeypatch):
 
 
 def test_metadata_cache_shares_the_fresh_operator_output(monkeypatch):
-    outputs = []
+    outputs: list[torch.Tensor] = []
 
     def output(*_args, **_kwargs):
         tensor = torch.full((4,), len(outputs) + 1, dtype=torch.int32)
