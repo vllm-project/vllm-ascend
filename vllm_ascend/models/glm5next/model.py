@@ -102,14 +102,6 @@ _MHC_POST_MULT_VALUE = 2.0
 _LOGIT_SCALE = 1.0
 
 
-def _model_uses_w4a4_quant(vllm_config: VllmConfig) -> bool:
-    quant_description = getattr(vllm_config.quant_config, "quant_description", None) or {}
-    return any(
-        isinstance(quant_type, str) and quant_type in ("W4A4_DYNAMIC", "W4A4_FLATQUANT_DYNAMIC")
-        for quant_type in quant_description.values()
-    )
-
-
 def _is_moe(config: Glm5NextTextConfig) -> bool:
     return config.n_routed_experts is not None
 
@@ -396,7 +388,6 @@ class Glm5NextDecoderLayer(nn.Module):
         self._fuse_mhc_dense_norm_quant = (
             not self._mlp_is_moe
             and vllm_config.lora_config is None
-            and not _model_uses_w4a4_quant(vllm_config)
         )
         # In SP, the attention output projection leaves a partial sum; the
         # decoder-layer reduce_scatter after attention completes it (DSv4 pattern).
