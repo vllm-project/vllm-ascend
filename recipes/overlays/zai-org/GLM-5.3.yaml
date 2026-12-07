@@ -71,6 +71,7 @@ variants:
         install:
           pip: false
   ascend_w8a8c8:
+    hub: modelscope
     model_id: Eco-Tech/GLM-5.3-w8a8c8
     label: W8A8C8
     precision: int8

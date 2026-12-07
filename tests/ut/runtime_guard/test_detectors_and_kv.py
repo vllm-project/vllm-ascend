@@ -1230,6 +1230,34 @@ def test_dump_kv_skips_when_free_below_payload_plus_headroom(tmp_path, monkeypat
     )
     DumpKvAction().run(ctx)
     quota.try_consume.assert_not_called()
+    assert not (tmp_path / "token_repeat" / "r1").exists()
+    assert ctx.detail.get("dump_skip_reason") == "insufficient_free_space"
+
+
+def test_dump_kv_quota_block_does_not_create_dump_tree(tmp_path, monkeypatch):
+    """Pre-arm quota/cooldown skip must not mkdir chatcmpl trees."""
+    from vllm_ascend.observability.runtime_guard.action.actions import DumpKvAction
+
+    monkeypatch.setattr(
+        "vllm_ascend.observability.runtime_guard.action.actions.request_manager_blocks",
+        lambda *_a, **_k: [[0]],
+    )
+    monkeypatch.setattr(
+        "vllm_ascend.observability.runtime_guard.action.actions.runner_tp_world_size",
+        lambda _runner: 1,
+    )
+    quota = MagicMock()
+    quota.try_consume_reason.return_value = (False, "quota_exceeded")
+    ctx = _dump_ctx(
+        tmp_path=tmp_path,
+        incident=Incident(incident_type="token_repeat", req_id="chatcmpl-x", block_ids=[0], wave=7),
+        quota=quota,
+        rank_tag="dp0_tp0_pp0_pcp0_dcp0",
+    )
+    DumpKvAction().run(ctx)
+    assert ctx.detail.get("dump_skip_reason") == "quota_exceeded"
+    assert not (tmp_path / "token_repeat").exists()
+    assert list(tmp_path.rglob("dump_skipped.json")) == []
 
 
 def test_dump_kv_arms_when_request_finished_stamps_flag(tmp_path):
@@ -1304,12 +1332,11 @@ def test_dump_kv_skips_when_request_reaped(tmp_path):
         )
         DumpKvAction().run(ctx)
         quota.try_consume.assert_not_called()
+        # Arm-time skip (#24116): no directory tree, no dump_skipped.json
+        # marker; the warning log line and report detail carry the evidence.
         markers = list(tmp_path.glob("**/dump_skipped.json"))
-        assert len(markers) == 1
-        data = json.loads(markers[0].read_text(encoding="utf-8"))
-        assert data["reason"] == "reaped"
-        assert data["stage"] == "arm"
-        assert data["req_id"] == "r1"
+        assert markers == []
+        assert ctx.detail["dump_skip_reason"] == "reaped"
     finally:
         RequestGuardStore.reset_for_tests()
 
@@ -1400,7 +1427,7 @@ def test_write_kv_dump_skipped_arm_reasons(tmp_path):
     assert data["detail"]["scope"] == "all_requests"
 
 
-def test_dump_kv_writes_skipped_when_no_targets(tmp_path, monkeypatch):
+def test_dump_kv_no_targets_skips_without_marker(tmp_path, monkeypatch):
     from vllm_ascend.observability.runtime_guard.action.actions import DumpKvAction
     from vllm_ascend.observability.runtime_guard.state import MANUAL_TRIGGER_TYPE, RequestGuardStore
 
@@ -1421,11 +1448,11 @@ def test_dump_kv_writes_skipped_when_no_targets(tmp_path, monkeypatch):
             action_overrides={"dump_kv": {"scope": "all_requests"}},
         )
         DumpKvAction().run(ctx)
+        # Arm-time skip (#24116): no directory tree, no dump_skipped.json
+        # marker; the warning log line and report detail carry the evidence.
         markers = list(tmp_path.glob("**/dump_skipped.json"))
-        assert len(markers) == 1
-        marker = markers[0]
-        assert "wave_9" in str(marker)
-        assert json.loads(marker.read_text(encoding="utf-8"))["reason"] == "no_dump_targets"
+        assert markers == []
+        assert ctx.detail["dump_skip_reason"] == "no_dump_targets"
     finally:
         RequestGuardStore.reset_for_tests()
 
