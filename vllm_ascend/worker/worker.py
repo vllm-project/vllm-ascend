@@ -133,6 +133,7 @@ from vllm_ascend.utils import (
     vllm_version_is,
 )
 from vllm_ascend.worker.sentinel.npu_worker_sentinel import WorkerSentinel, fault_barrier_wrapper
+from vllm_ascend.worker.signal_utils import preserve_termination_handlers
 
 if TYPE_CHECKING:
     from vllm.model_executor.model_loader.tensorizer import TensorizerConfig
@@ -370,6 +371,7 @@ class NPUWorker(GPUWorker):
 
         return apply_process_metrics_level(level)
 
+    @preserve_termination_handlers()
     def sleep(self, level: int = 1) -> None:
         # Resolve the backend before cleanup or KV unregistration so a bad
         # backend configuration leaves the worker state intact.
@@ -426,6 +428,7 @@ class NPUWorker(GPUWorker):
             if drain is not None:
                 drain()
 
+    @preserve_termination_handlers()
     def wake_up(self, tags: list[str] | None = None) -> None:
         # Weights stay resident across a KV-only release/wake, so FRACTAL_NZ
         # weights are unaffected and only weight-bearing wakes reject NZ.
@@ -668,6 +671,7 @@ class NPUWorker(GPUWorker):
 
         return device
 
+    @preserve_termination_handlers()
     def init_device(self):
         # NOTE: KEEP device the member of `NPUWorker`, as it will be checked
         # in ray scenario. see https://github.com/vllm-project/vllm/pull/26845
@@ -764,6 +768,7 @@ class NPUWorker(GPUWorker):
         num_blocks = plan.get_num_blocks(available_bytes)
         return num_blocks * sum(spec.page_size_bytes for spec in plan.logical_cache_spec.values())
 
+    @preserve_termination_handlers()
     @torch.inference_mode()
     def determine_available_memory(self) -> int:
         """Profiles the peak memory usage of the model to determine how much
@@ -1040,6 +1045,7 @@ class NPUWorker(GPUWorker):
             output.__class__ = AscendAsyncOutput
         return output
 
+    @preserve_termination_handlers()
     def load_model(self) -> None:
         if self.vllm_config.model_config.enable_sleep_mode:
             allocator = CaMemAllocator.get_instance()
@@ -1091,6 +1097,7 @@ class NPUWorker(GPUWorker):
                 self.model_runner.get_model(),
             )
 
+    @preserve_termination_handlers()
     def compile_or_warm_up_model(self) -> CompilationTimes:
         # Note: need to adapt for graph mode.
         warmup_sizes = (self.vllm_config.compilation_config.compile_sizes or []).copy()
