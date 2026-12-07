@@ -109,6 +109,7 @@ def _runner(dspark=False):
         dcp_world_size=1,
         _is_draft_prefill_sharded=False,
         global_batch=batch,
+        _global_batch=batch,
         compact_sampling_enabled=False,
         prepare_sample_restore=lambda width: True,
     )
@@ -155,6 +156,7 @@ def _runner(dspark=False):
     ],
 )
 def test_full_restore_consumers_are_excluded(monkeypatch, dspark, blocked):
+    monkeypatch.setattr("vllm_ascend.worker.v2.model_runner.AscendInputBatch", NS)
     monkeypatch.setattr("vllm_ascend.worker.v2.model_runner.lmhead_tp_enable", lambda: blocked == "lmhead")
     runner = _runner(dspark)
     state, batch = runner.execute_model_state, runner.pcp_manager.global_batch
@@ -190,14 +192,25 @@ def test_full_restore_consumers_are_excluded(monkeypatch, dspark, blocked):
 
 @pytest.mark.parametrize("missing", [None, []])
 def test_dspark_requires_full_auxiliary_states(monkeypatch, missing):
+    monkeypatch.setattr("vllm_ascend.worker.v2.model_runner.AscendInputBatch", NS)
     monkeypatch.setattr("vllm_ascend.worker.v2.model_runner.lmhead_tp_enable", lambda: False)
     runner = _runner(True)
     runner.execute_model_state.aux_hidden_states = missing
     assert not NPUModelRunner._can_use_compact_pcp_sampling(runner, runner.execute_model_state)
 
 
+@pytest.mark.parametrize("invalid_batch", [None, object()])
+def test_compact_sampling_falls_back_without_global_ascend_batch(monkeypatch, invalid_batch):
+    monkeypatch.setattr("vllm_ascend.worker.v2.model_runner.AscendInputBatch", NS)
+    monkeypatch.setattr("vllm_ascend.worker.v2.model_runner.lmhead_tp_enable", lambda: False)
+    runner = _runner()
+    runner.pcp_manager._global_batch = invalid_batch
+    assert not NPUModelRunner._can_use_compact_pcp_sampling(runner, runner.execute_model_state)
+
+
 @pytest.mark.parametrize("dspark", [False, True])
 def test_compact_sample_preserves_global_metadata(monkeypatch, dspark):
+    monkeypatch.setattr("vllm_ascend.worker.v2.model_runner.AscendInputBatch", NS)
     monkeypatch.setattr("vllm_ascend.worker.v2.model_runner.lmhead_tp_enable", lambda: False)
     runner = _runner(dspark)
     assert NPUModelRunner._can_use_compact_pcp_sampling(runner, runner.execute_model_state)
