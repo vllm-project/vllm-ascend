@@ -1,0 +1,10 @@
+pr: 24937
+entries:
+  - category: bugfix
+    text: >-
+      Fixed quantized Ascend models (block-wise and native FP8, W4A4 FlatQuant,
+      and W8A8 MXFP8 MoE) dropping renamed or consumed checkpoint parameters or
+      moving native FP8 weight storage during online weight reloads, and fixed
+      BigTensorLoader snapshot restore losing parameter aliases, empty-parameter
+      isolation, or retired-parameter state across roundtrips. No configuration
+      changes are required.
