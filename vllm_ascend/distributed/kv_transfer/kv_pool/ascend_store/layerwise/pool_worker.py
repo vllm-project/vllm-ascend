@@ -537,8 +537,6 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 invalid_block_ids=self._invalid_block_ids,
                 invalid_block_ids_lock=self._invalid_block_ids_lock,
             )
-            self.kv_send_thread.start()
-            ready_event_sending.wait()
         ready_event = threading.Event()
         self.kv_recv_thread = KVCacheStoreLayerRecvingThread(
             self.m_store,
@@ -563,9 +561,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self.kv_recv_thread.save_disabled = self._save_disabled
         if self.kv_send_thread is not None:
             self.kv_send_thread.save_disabled = self._save_disabled
-        self.kv_recv_thread.start()
-        ready_event.wait()
-        self._transfer_threads_started = True
+        self._start_transfer_threads()
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
         if self.use_recoverssm:

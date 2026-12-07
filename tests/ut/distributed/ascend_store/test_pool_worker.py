@@ -2271,8 +2271,20 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
     def test_receive_startup_failure_releases_sender_and_allows_retry(self):
         worker = self._make_worker(kv_role="kv_both", extra_config={"backend": "mooncake", "load_async": True})
         worker.token_database.set_group_buffers({0: [1000]}, {0: [160]})
-        error = RuntimeError("cannot bind receiver to device")
-        worker.m_store.set_device.side_effect = [None, error]
+        self._check_transfer_startup_failure(worker, fail_sender=False)
+
+    def test_layerwise_startup_failure_stops_threads_and_allows_retry(self):
+        for fail_sender in (True, False):
+            with self.subTest(fail_sender=fail_sender):
+                worker = self._make_worker(kv_role="kv_both", extra_config={"backend": "memcache"}, use_layerwise=True)
+                cache = torch.empty((4, 16, 2, 8), dtype=torch.float16)
+                with patch.object(worker, "_start_kv_transfer_threads"):
+                    worker.register_kv_caches({"layer.0": cache})
+                self._check_transfer_startup_failure(worker, fail_sender=fail_sender)
+
+    def _check_transfer_startup_failure(self, worker, *, fail_sender):
+        error = RuntimeError("cannot bind transfer thread to device")
+        worker.m_store.set_device.side_effect = [error] if fail_sender else [None, error]
         errors = []
 
         def start_threads():
@@ -2285,12 +2297,15 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
         registration.start()
         try:
             registration.join(timeout=5)
-            self.assertFalse(registration.is_alive(), "registration hung on the failed receiver")
+            self.assertFalse(registration.is_alive(), "registration hung on the failed transfer thread")
             self.assertEqual(len(errors), 1)
             self.assertIs(errors[0].__cause__, error)
             self.assertFalse(worker._transfer_threads_started)
             self.assertFalse(worker.kv_send_thread.is_alive())
-            self.assertFalse(worker.kv_recv_thread.is_alive())
+            if fail_sender:
+                self.assertIsNone(worker.kv_recv_thread.ident)
+            else:
+                self.assertFalse(worker.kv_recv_thread.is_alive())
 
             worker.m_store.set_device.side_effect = None
             worker._start_kv_transfer_threads()
@@ -2298,8 +2313,10 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
             self.assertTrue(worker.kv_send_thread.is_alive())
             self.assertTrue(worker.kv_recv_thread.is_alive())
         finally:
-            if registration.is_alive() and worker.kv_recv_thread is not None:
-                worker.kv_recv_thread.ready_event.set()
+            if registration.is_alive():
+                for thread in (worker.kv_send_thread, worker.kv_recv_thread):
+                    if thread is not None:
+                        thread.ready_event.set()
                 registration.join(timeout=5)
             worker.shutdown()
 
