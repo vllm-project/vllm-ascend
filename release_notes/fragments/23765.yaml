@@ -1,0 +1,4 @@
+pr: 23765
+entries:
+  - category: performance
+    text: DeepSeek V4.1 eager execution uses the main stream for batches of up to 512 tokens to avoid auxiliary-stream event overhead. Larger batches and graph capture retain overlap, and disabling multistream_dsv4_dsa_overlap applies to indexer preparation and quantization as well.
