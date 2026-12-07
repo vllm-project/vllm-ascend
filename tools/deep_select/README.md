@@ -51,25 +51,21 @@ COMPILE_CUSTOM_KERNELS=1 SOC_VERSION=ascend950dt_9582 \
 - `SOC_VERSION` must be a concrete CANN SoC (for example the value reported by
   `npu-smi info -t board`). CANN's `host_config.cmake` rejects the `ascend950`
   family alias; use the actual `ascend950dt_*`/`ascend950pr_*` target.
-- In containers where `nproc` is constrained by `OMP_NUM_THREADS=1`, set
-  `MAX_JOBS` and `CMAKE_BUILD_PARALLEL_LEVEL` explicitly instead of using
-  `$(nproc)`.
 - `DEEP_SELECT_SRC_DIR` (CMake variable or environment variable) builds from a
   local checkout instead of `FetchContent`.
-- `tools/deep_select/build.py` copies the source into the CMake build directory,
-  applies `ascend-toolchain-compatibility.patch` to the copy, and runs the upstream
-  `setup.py build` there, so the checkout stays clean. The pinned DeepSelect
-  revision targets aarch64 Ascend hosts.
-- `ascend-toolchain-compatibility.patch` avoids two toolchain limitations in the pinned
-  revision: the host `csrc/api.cpp` uses C++20 `std::format` (replaced with
-  `<sstream>`), and bisheng 15's AscendC frontend mis-parses the libstdc++ 12+
-  `pair` concepts (`__cpp_concepts` is undefined in the `.asc` entry points).
-  The patch is a candidate for the upstream DeepSelect repository.
+- `tools/deep_select/build.py` builds DeepSelect without the upstream
+  `setup.py`: it compiles `csrc/api.cpp` with a host `g++-13+`, compiles the two
+  `.asc` kernels with `bisheng` (including `-U__cpp_concepts`), links the
+  extension, and stages the `deep_select` package under the CMake build
+  directory.
+- The host compiler needs GCC 13+ for C++20 `std::format`. The A5 Dockerfiles
+  and CI run `tools/deep_select/install_build_deps.sh` (g++-13 on Ubuntu,
+  gcc-toolset-14 on openEuler); a custom toolchain can be selected by putting it
+  first on `PATH`.
 - `ASCEND_NPU_ARCH` defaults to `dav-3510` (Ascend 950) and can be overridden.
-- Build with `--no-build-isolation`: DeepSelect's `setup.py` imports `torch`,
-  `torch_npu` and `tests.kernelkit` (triton) at build time. Use versions
-  matching the runtime environment; there is no separate
-  `requirements-build.txt`.
+- Build with `--no-build-isolation`: the builder imports `torch` and `torch_npu`
+  to locate headers and libraries. Use versions matching the runtime
+  environment; there is no separate `requirements-build.txt`.
 
 ## Verify
 
