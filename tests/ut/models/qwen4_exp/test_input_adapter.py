@@ -39,6 +39,8 @@ def _load_adapter(monkeypatch, *, load_wrapper: bool = False):
         "torch": torch,
         "os": os,
         "Any": object,
+        "QSA_FULL_VISIBLE_TOKEN_TOPK": 2048,
+        "QSA_FULL_VISIBLE_COMPRESS_RATIO": 4,
         "GBSA_COMPRESS_RATIO": 4,
         "GBSA_PAGE_SIZE": 128,
         "generic_block_sparse_attention_metadata": gbsa_metadata,
@@ -68,6 +70,36 @@ class AscendQwen4ExpQSAAttention:
             raw_key_cache=SimpleNamespace(prefix="raw"),
             compressed_key_cache=SimpleNamespace(prefix="compressed"),
         )
+
+
+@pytest.mark.parametrize("full_graph", [False, True])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.int8])
+def test_full_visible_skips_only_lightning_and_resets_each_step(monkeypatch, full_graph, dtype):
+    adapter_cls, calls = _load_adapter(monkeypatch)
+    layer = AscendQwen4ExpQSAAttention()
+    layer.kv_cache = (torch.zeros(1, dtype=dtype), torch.zeros(1, dtype=dtype))
+    adapter = adapter_cls([layer])
+    raw = SimpleNamespace(
+        num_actual_tokens=3,
+        token_to_req=torch.zeros(3, dtype=torch.int32),
+        logical_positions=torch.arange(2048, 2051),
+        seq_lens=torch.tensor([2051], dtype=torch.int32),
+    )
+    compressed = SimpleNamespace(**vars(raw), query_start_loc=torch.tensor([0, 3], dtype=torch.int32))
+    main = SimpleNamespace(num_actual_tokens=3, qsa_request_plan=object())
+    metadata = {layer.layer_name: main, "raw": raw, "compressed": compressed}
+    adapter.prepare_attention_metadata(metadata, full_graph=full_graph, full_visible_prefill=True)
+    eligible = not full_graph and dtype == torch.bfloat16
+    assert layer.indexer.qsa_full_visible_prefill == eligible
+    assert calls["li"] == (0 if eligible else 1)
+    assert calls["gbsa"] == 0  # Existing prefill plan/Union path remains in charge.
+    adapter.prepare_attention_metadata(metadata, full_graph=False, full_visible_prefill=False)
+    assert not layer.indexer.qsa_full_visible_prefill
+    assert calls["li"] == (1 if eligible else 2)
+    # Missing metadata cannot retain a previous eligible flag.
+    layer.indexer.qsa_full_visible_prefill = True
+    adapter.prepare_attention_metadata({}, full_graph=False, full_visible_prefill=True)
+    assert not layer.indexer.qsa_full_visible_prefill
 
 
 class _RotaryDelegate(torch.nn.Module):

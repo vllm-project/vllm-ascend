@@ -71,6 +71,57 @@ def _pack_qsa_group_indices_kernel(
 
 
 @triton.jit
+def _qsa_full_visible_indices_kernel(
+    query_positions_ptr,
+    sequence_lengths_ptr,
+    token_to_req_ptr,
+    output_ptr,
+    stride_sequence_lengths,
+    stride_output_row,
+    stride_output_column,
+    rows,
+    num_requests,
+    BLOCK_TOPK: tl.constexpr,
+    COMPRESS_RATIO: tl.constexpr,
+    OUTPUT_WIDTH: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+) -> None:
+    row = tl.program_id(0)
+    columns = tl.arange(0, BLOCK_SIZE)
+    query_position = tl.load(query_positions_ptr + row)
+    request = tl.load(token_to_req_ptr + row)
+    safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
+    sequence_length = tl.load(
+        sequence_lengths_ptr + safe_request * stride_sequence_lengths,
+        mask=(request >= 0) & (request < num_requests),
+        other=0,
+    )
+    complete_groups = tl.minimum(
+        tl.minimum(
+            (query_position + 1) // COMPRESS_RATIO,
+            sequence_length // COMPRESS_RATIO,
+        ),
+        BLOCK_TOPK,
+    )
+    complete_groups = tl.maximum(complete_groups, 0).to(tl.int32)
+    is_group = columns < BLOCK_TOPK
+    group = tl.where(columns < complete_groups, columns, -1)
+    tail_offset = columns - BLOCK_TOPK
+    tail_start = ((query_position + 1) // COMPRESS_RATIO) * COMPRESS_RATIO
+    tail_count = tl.minimum((query_position + 1) - tail_start, COMPRESS_RATIO - 1)
+    # Keep wide scalar position arithmetic, but use bounded int32 vectors.
+    valid_tail_count = tl.maximum(tl.minimum(tail_count, sequence_length - tail_start), 0).to(tl.int32)
+    tail = tail_start.to(tl.int32) + tail_offset
+    valid_tail = (~is_group) & (tail_offset >= 0) & (tail_offset < valid_tail_count)
+    packed = tl.where(is_group, group, tl.where(valid_tail, tail, -1))
+    tl.store(
+        output_ptr + row * stride_output_row + columns * stride_output_column,
+        packed,
+        mask=(row < rows) & (columns < OUTPUT_WIDTH),
+    )
+
+
+@triton.jit
 def _store_qsa_rows_kernel(
     cache_ptr,
     slots_ptr,
@@ -362,6 +413,64 @@ def pack_qsa_group_indices_npu(
     return out
 
 
+def qsa_full_visible_indices_npu(
+    query_positions: torch.Tensor,
+    sequence_lengths: torch.Tensor,
+    token_to_req: torch.Tensor,
+    compress_ratio: int,
+    token_topk: int,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Write all QSA groups and tail IDs, including unused ABI columns, once.
+
+    Caller must prove the entire step's visible lengths <= token_topk +
+    compress_ratio - 1 before entering this wrapper. No device values are read
+    on the host. The full INT32 output is overwritten in place; its address,
+    storage offset and row stride are preserved. Invalid request/position rows
+    use the same masks and arithmetic as pack_qsa_group_indices_npu.
+    """
+    if query_positions.device.type != "npu" or not HAS_TRITON:
+        raise RuntimeError("QSA full-visible selection requires NPU Triton")
+    if compress_ratio <= 0 or token_topk <= 0 or token_topk % compress_ratio:
+        raise ValueError("QSA token top-k must be positive and divisible by compression ratio")
+    for tensor in (query_positions, sequence_lengths, token_to_req):
+        if tensor.ndim != 1 or tensor.dtype not in (torch.int32, torch.int64):
+            raise ValueError("QSA full-visible metadata must be one-dimensional integer tensors")
+        if tensor.device != query_positions.device:
+            raise ValueError("QSA full-visible metadata must share a device")
+    if query_positions.stride(0) != 1 or token_to_req.stride(0) != 1:
+        raise ValueError("QSA full-visible positions and request mapping must be contiguous")
+    if token_to_req.shape != query_positions.shape:
+        raise ValueError("QSA request mapping must match query positions")
+    rows = query_positions.numel()
+    output_width = token_topk + compress_ratio - 1
+    if out is None:
+        out = torch.empty((rows, output_width), dtype=torch.int32, device=query_positions.device)
+    if out.shape != (rows, output_width) or out.dtype != torch.int32 or out.device != query_positions.device:
+        raise ValueError("QSA full-visible output has an invalid shape, dtype or device")
+    if out.stride(1) != 1 or out.stride(0) < output_width:
+        raise ValueError("QSA full-visible output rows must not overlap")
+    if not rows:
+        return out
+    _qsa_full_visible_indices_kernel[(rows,)](
+        query_positions,
+        sequence_lengths,
+        token_to_req,
+        out,
+        sequence_lengths.stride(0),
+        out.stride(0),
+        out.stride(1),
+        rows,
+        sequence_lengths.shape[0],
+        BLOCK_TOPK=token_topk // compress_ratio,
+        COMPRESS_RATIO=compress_ratio,
+        OUTPUT_WIDTH=output_width,
+        BLOCK_SIZE=triton.next_power_of_2(output_width),
+        num_warps=1,
+    )
+    return out
+
+
 def qsa_store_cache_rows(
     cache: torch.Tensor,
     slot_mapping: torch.Tensor,
@@ -586,6 +695,7 @@ def qsa_compress_groups_with_ratio(
 __all__ = [
     "can_fuse_qsa_compress_norm_store",
     "pack_qsa_group_indices_npu",
+    "qsa_full_visible_indices_npu",
     "qsa_compress_groups_with_ratio",
     "qsa_store_cache_rows",
 ]
