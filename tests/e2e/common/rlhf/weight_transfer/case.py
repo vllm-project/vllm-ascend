@@ -92,7 +92,7 @@ def _step5_weight_source(case: WeightUpdateModelCase, device: torch.device) -> W
     return Step5WeightSource(case, device)
 
 
-STEP5_VL_CASE = WeightUpdateModelCase(
+STEP5_CASE = WeightUpdateModelCase(
     id="step5-vl-tp2",
     model="stepfun-ai/Step-5-Preview-BF16",
     hf_overrides={
