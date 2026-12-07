@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from copy import copy
 from dataclasses import replace
 from math import lcm
+from types import MethodType
 
 import vllm.v1.core.kv_cache_coordinator as upstream
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
@@ -34,7 +35,8 @@ if vllm_version_is("0.34.0"):
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 
 if vllm_version_is("0.34.0"):
-    from vllm.v1.core.single_type_kv_cache_manager import get_manager_for_kv_cache_spec
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, get_manager_for_kv_cache_spec
+    from vllm.v1.request import Request
 
 if vllm_version_is("0.34.0"):
     from vllm.v1.kv_cache_interface import (
@@ -75,6 +77,31 @@ def _skips_eagle_block_drop(kv_transfer_config) -> bool:
 
 def _select_kv_token_budget(max_model_len: int, max_in_flight_tokens: int | None) -> int:
     return max_in_flight_tokens if max_in_flight_tokens is not None else max_model_len
+
+
+def _cache_fa_partial_tail_for_resend(manager: FullAttentionManager, request: Request, num_tokens: int) -> None:
+    prompt_end = request.num_prompt_tokens
+    if prompt_end % manager.block_size:
+        FullAttentionManager._cache_partial_tail_block(manager, request, num_tokens)
+        return
+
+    # The role skips the EAGLE drop, so its resend stops one hash unit before
+    # a page-aligned prompt end. Publish that key after the normal full-page
+    # registration so promoting the page cannot remove the shorter alias.
+    hash_block_size = manager.block_pool.hash_block_size
+    boundary = prompt_end - hash_block_size
+    if boundary <= 0 or boundary > min(num_tokens, len(request.block_hashes) * hash_block_size):
+        return
+    blocks = manager.req_to_blocks[request.request_id]
+    block_idx = boundary // manager.block_size
+    if block_idx < len(blocks):
+        manager.block_pool.cache_partial_block(
+            request=request,
+            block=blocks[block_idx],
+            num_tokens=boundary,
+            kv_cache_group_id=manager.kv_cache_group_id,
+            block_size=manager.block_size,
+        )
 
 
 def _is_deepseek_v4_kv_cache_spec(kv_cache_spec: KVCacheSpec) -> bool:
@@ -269,6 +296,20 @@ class AscendHybridKVCacheCoordinator(HybridKVCacheCoordinator):
         # of typical ~2K prompts, pinning P-side prefix hits to 0.
         kv_transfer_config = getattr(kv_cache_config, "kv_transfer_config", None)
         self.skips_eagle_block_drop = _skips_eagle_block_drop(kv_transfer_config)
+        if self.skips_eagle_block_drop and num_hash_lookahead_tokens == 0:
+            # Local cache_blocks uses these IDs for replay retention. Keep the
+            # checkpoint that lookup and prefill splitting can actually reuse.
+            self.drop_eagle_group_ids = set()
+            if self.enable_partial_hash_hits:
+                for manager in self.single_type_managers:
+                    if (
+                        type(manager) is FullAttentionManager
+                        and manager.use_eagle
+                        and manager.block_size > hash_block_size
+                    ):
+                        manager._cache_partial_tail_block = MethodType(  # type: ignore[method-assign]
+                            _cache_fa_partial_tail_for_resend, manager
+                        )
         # Keep Mamba checkpoint writes on the same boundary as prefill split
         # and cache lookup. Only roles using EAGLE replay need the block drop.
         if use_eagle and not self.skips_eagle_block_drop:

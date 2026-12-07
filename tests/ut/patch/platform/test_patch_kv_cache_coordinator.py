@@ -36,6 +36,7 @@ scheduler wrapper is exercised against one-off scheduler double classes.
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -147,6 +148,7 @@ def _make_coordinator(
     mamba_eagle: bool = False,
     retention_interval: int | None = None,
     extra_mamba: bool = False,
+    num_hash_lookahead_tokens: int = 0,
 ):
     if vllm_version_is("0.34.0"):
         monkeypatch.setattr(mod, "BlockPool", _FakeBlockPool)
@@ -159,7 +161,7 @@ def _make_coordinator(
     # get_kv_cache_config_from_groups builder in real engine startup.
     kv_cache_config.kv_transfer_config = kv_transfer_config
     coordinator_options: dict[str, Any] = (
-        {"use_eagle": use_eagle}
+        {"use_eagle": use_eagle, "num_hash_lookahead_tokens": num_hash_lookahead_tokens}
         if vllm_version_is("0.34.0")
         else {"max_in_flight_tokens": 4096, "num_hash_lookahead_tokens": int(use_eagle)}
     )
@@ -312,6 +314,70 @@ def test_coordinator_reads_standalone_drop_exemption(monkeypatch):
 )
 def test_skips_eagle_block_drop_role_semantics(kv_transfer_config, expected):
     assert mod._skips_eagle_block_drop(kv_transfer_config) is expected
+
+
+@pytest.mark.skipif(not vllm_version_is("0.34.0"), reason="Newer Core has no legacy block drop")
+def test_aligned_fa_resend_key_survives_full_block_promotion():
+    pool = mod.BlockPool(num_gpu_blocks=4, enable_caching=True, hash_block_size=128)
+    manager = mod.FullAttentionManager(
+        kv_cache_spec=replace(FA_SPEC, block_size=1152),
+        block_pool=pool,
+        enable_caching=True,
+        kv_cache_group_id=0,
+        scheduler_block_size=1152,
+    )
+    manager.use_eagle = True
+    manager._cache_partial_tail_block = mod.MethodType(  # type: ignore[method-assign]
+        mod._cache_fa_partial_tail_for_resend, manager
+    )
+    hashes = [mod.BlockHash(bytes([i]) * 32) for i in range(9)]
+    request = Mock(request_id="aligned", num_prompt_tokens=1152, block_hashes=hashes, shared_prefix_boundary=0)
+    block = pool.get_new_blocks(1)[0]
+    manager.req_to_blocks[request.request_id] = [block]
+
+    manager.cache_blocks(request, 896, replay_boundaries=(1151,))
+    assert pool.get_cached_block(hashes[7], [0]) is None
+    manager.cache_blocks(request, 1024, replay_boundaries=(1151,))
+    assert pool.get_cached_block(hashes[7], [0]) == [block]
+    manager.cache_blocks(request, 1152, replay_boundaries=(1151,))
+    assert pool.get_cached_block(hashes[8], [0]) == [block]
+    assert pool.get_cached_block(hashes[7], [0]) == [block]
+
+
+@pytest.mark.skipif(not vllm_version_is("0.34.0"), reason="Newer Core has no legacy block drop")
+@pytest.mark.parametrize(
+    ("kv_transfer_config", "use_eagle", "lookahead", "expected_boundary"),
+    [
+        pytest.param(None, True, 0, 1024, id="standalone"),
+        pytest.param(_kv_transfer_config(is_kv_producer=True, is_kv_consumer=False), True, 0, 1024, id="producer"),
+        pytest.param(_kv_transfer_config(is_kv_producer=False, is_kv_consumer=True), True, 0, 896, id="consumer"),
+        pytest.param(_kv_transfer_config(is_kv_producer=True, is_kv_consumer=True), True, 0, 896, id="both"),
+        pytest.param(None, False, 1, 1024, id="lookahead"),
+    ],
+)
+def test_local_replay_retention_follows_legacy_drop_policy(
+    monkeypatch, kv_transfer_config, use_eagle, lookahead, expected_boundary
+):
+    coordinator = _make_coordinator(
+        monkeypatch,
+        use_eagle=use_eagle,
+        kv_transfer_config=kv_transfer_config,
+        mamba_eagle=True,
+        retention_interval=0,
+        num_hash_lookahead_tokens=lookahead,
+    )
+    assert coordinator.eagle_group_ids == {1}
+    mamba = coordinator.single_type_managers[1]
+    cache_blocks = Mock()
+    monkeypatch.setattr(coordinator.single_type_managers[0], "enable_caching", False, raising=False)
+    monkeypatch.setattr(mamba, "enable_caching", True, raising=False)
+    monkeypatch.setattr(mamba, "block_size", HASH_BLOCK_SIZE, raising=False)
+    monkeypatch.setattr(mamba, "cache_blocks", cache_blocks, raising=False)
+    request = Mock(num_prompt_tokens=1025)
+
+    coordinator.cache_blocks(request, 1025)
+
+    cache_blocks.assert_called_once_with(request, 1025, retention_interval=0, replay_boundaries=(expected_boundary,))
 
 
 @pytest.mark.parametrize(
