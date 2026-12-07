@@ -693,9 +693,11 @@ def test_placement_export_setup_and_pp_stitching(monkeypatch, tmp_path: Path):
             st.setup_pp_placement_export()
         assert same_node_calls == [0, 0]
         assert stages[0]._exporter is not None and stages[1]._exporter is not None
+        included_steps = torch.tensor([0])
 
         def eval_stage(idx: int, target_ratio: float, draft_ratio: float | None = None) -> None:
-            def fake_stats(ms, _steps=None):
+            def fake_stats(ms, steps):
+                assert steps is included_steps
                 if ms is stages[idx].model_states.get("t"):
                     return (target_ratio, 1)
                 if ms is stages[idx].model_states.get("d") and draft_ratio is not None:
@@ -703,7 +705,7 @@ def test_placement_export_setup_and_pp_stitching(monkeypatch, tmp_path: Path):
                 return None
 
             monkeypatch.setattr(stages[idx], "_compute_model_window_ratio_stats", fake_stats)
-            stages[idx]._maybe_evaluate_and_export_placement()
+            stages[idx]._maybe_evaluate_and_export_placement(included_steps)
 
         # 1. Baseline requires all active PP stages (1.4 and 1.8 -> global 1.6); no file written.
         eval_stage(1, 1.8, 1.5)
@@ -761,8 +763,10 @@ def test_ratio_gated_export_lifecycle_and_rank0_only_write(monkeypatch, tmp_path
 
     def fake_reduce(tensor: torch.Tensor, op=torch.distributed.ReduceOp.SUM, group=None):
         if tensor.dtype == torch.int32:
-            tensor.fill_(1)
+            tensor[0] = 1
         else:
+            assert tensor.shape == (1, 1)
+            assert tensor.item() == (2 if ep_rank == 0 else 0)
             tensor.fill_(max(loads) if op == torch.distributed.ReduceOp.MAX else sum(loads))
 
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
@@ -772,19 +776,17 @@ def test_ratio_gated_export_lifecycle_and_rank0_only_write(monkeypatch, tmp_path
         eplb_state, "get_eplb_group", lambda: SimpleNamespace(cpu_group=object(), device_group=object())
     )
     monkeypatch.setattr(eplb_state, "all_reduce", fake_reduce)
-    monkeypatch.setattr(
-        upstream_eplb_state.EplbState, "rearrange", lambda self, is_profile=False, rank_mapping=None: None
-    )
-    monkeypatch.setattr(eplb_state, "refresh_model_routing_tables", MagicMock())
+    upstream_rearrange = MagicMock(return_value=None)
+    monkeypatch.setattr(upstream_eplb_state.EplbState, "rearrange", upstream_rearrange)
 
     ms = SimpleNamespace(
         model=SimpleNamespace(num_logical_experts=3, num_physical_experts=4, num_moe_layers=1),
         physical_to_logical_map=torch.tensor([[0, 1, 0, 2]]),
-        expert_load_window=torch.tensor([[[1, 1, 1, 1]], [[0, 0, 0, 0]]], dtype=torch.int64),
+        expert_load_window=torch.tensor([[[1, 1, 1, 1]], [[9, 9, 9, 9]]], dtype=torch.int64),
         _placement_export_map=torch.tensor([[0, 1, 0, 2]]),
     )
     state = AscendEplbState.__new__(AscendEplbState)
-    state._suspended, state.is_async, state.policy = False, False, None
+    state._suspended, state.is_async, state.policy = False, True, None
     state.expert_load_window_size = 2
     state.parallel_config = SimpleNamespace(enable_elastic_ep=False)
     monkeypatch.setattr(state, "_has_global_fresh_recorded_load", lambda: True)
@@ -829,5 +831,18 @@ def test_ratio_gated_export_lifecycle_and_rank0_only_write(monkeypatch, tmp_path
     exporter.mark_committed()
     loads[:] = [75.0, 25.0]
     state.rearrange()
+    if ep_rank == 0:
+        assert json.loads(path.read_text(encoding="utf-8")) == expected
+
+    # Missing or empty sample selection must skip export while EPLB still rearranges.
+    upstream_rearrange.reset_mock()
+    loads[:] = [50.0, 50.0]
+    with monkeypatch.context() as missing_selection:
+        missing_selection.delattr(state, "_local_load_collection_mask")
+        state.rearrange()
+    state._num_recorded_load_steps = 0
+    state.rearrange()
+    assert upstream_rearrange.call_count == 2
+    assert exporter.min_peak_to_mean_ratio == pytest.approx(1.04)
     if ep_rank == 0:
         assert json.loads(path.read_text(encoding="utf-8")) == expected
