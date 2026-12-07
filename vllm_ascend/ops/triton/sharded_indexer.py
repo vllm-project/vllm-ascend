@@ -5,6 +5,7 @@
 import torch
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend.device.hardware_profile import get_current_hardware_profile
 from vllm_ascend.ops.triton.sparse_index_remap import _sort
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
 
@@ -15,6 +16,7 @@ PACK_COL_BLOCK = 256
 MERGE_RANKS_PER_GROUP = 4
 MIN_GROUPED_MERGE_SAVING_PERCENT = 10
 MIN_FUSED_SORT_ROW_PERCENT = 75
+SMALL_BATCH_FUSED_SORT_WORLD_SIZES = (8, 16)
 
 
 @triton.jit
@@ -534,11 +536,11 @@ def pack_local_candidates(
             log_block = MAX_FUSED_TOPK.bit_length() - 1
             local_sort_levels = log_block * (log_block + 1) // 2
             serial_merge_levels = (world_size - 1) * log_block
-            # The A3/A5 sweep finds that fused sorting needs both row
-            # occupancy and enough downstream merge work to pay off.
-            # Small workloads retain native preparation but still use the
-            # exact owner-prefix merge. No device-model whitelist is needed.
-            if rows * 100 >= cores * MIN_FUSED_SORT_ROW_PERCENT and serial_merge_levels >= local_sort_levels:
+            min_row_percent = MIN_FUSED_SORT_ROW_PERCENT
+            if world_size in SMALL_BATCH_FUSED_SORT_WORLD_SIZES:
+                profile = get_current_hardware_profile()
+                min_row_percent = profile.sharded_indexer_small_batch_fused_sort_min_row_percent or min_row_percent
+            if rows * 100 >= cores * min_row_percent and serial_merge_levels >= local_sort_levels:
                 _pack_sorted_candidates[(min(rows, cores),)](
                     indices,
                     scores,

@@ -4,12 +4,14 @@
 import sys
 from types import ModuleType, SimpleNamespace
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
 
 from vllm_ascend.attention.context_parallel import sharded_indexer as indexer
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
 
 
 @pytest.mark.parametrize("rows,expected_tiles", [(0, []), (1, [1]), (256, [256]), (257, [256, 1])])
@@ -39,6 +41,40 @@ def test_distributed_topk_collective_boundaries(monkeypatch, rows, expected_tile
 @pytest.mark.parametrize("world,expected", [(8, 2048), (16, 1024)])
 def test_candidate_memory_budget(world, expected):
     assert indexer.gathered_candidate_row_tile(4096, world, 2048) == expected
+
+
+@pytest.mark.parametrize(
+    "device_type,world,rows,expect_fused",
+    [
+        (AscendDeviceType.A3, 16, 32, True),
+        (AscendDeviceType.A3, 8, 24, True),
+        (AscendDeviceType.A3, 16, 16, True),
+        (AscendDeviceType.A3, 16, 15, False),
+        (AscendDeviceType.A3, 4, 48, False),
+        (AscendDeviceType.A3, 32, 32, False),
+        (AscendDeviceType.A5, 16, 32, False),
+        (AscendDeviceType.A5, 16, 48, True),
+    ],
+)
+def test_fused_candidate_sort_occupancy(monkeypatch, device_type, world, rows, expect_fused):
+    from vllm_ascend.ops.triton import sharded_indexer as ops
+
+    monkeypatch.setattr(ops, "get_current_hardware_profile", lambda: get_hardware_profile(device_type))
+    monkeypatch.setattr(ops, "init_device_properties_triton", Mock())
+    monkeypatch.setattr(ops, "get_vectorcore_num", lambda: 64)
+    fused = MagicMock()
+    separate = MagicMock()
+    sort = Mock(side_effect=lambda ids, scores, lengths: (ids, scores))
+    monkeypatch.setattr(ops, "_pack_sorted_candidates", fused)
+    monkeypatch.setattr(ops, "_pack_candidates", separate)
+    monkeypatch.setattr(ops, "_sort_local_candidates", sort)
+    ids = torch.empty(rows, 1, 2048, dtype=torch.int32)
+    scores = torch.empty_like(ids, dtype=torch.bfloat16)
+    ops.pack_local_candidates(ids, scores, world, 0, 128, sort_candidates=True, fuse_sort=True)
+
+    assert fused.__getitem__.call_count == int(expect_fused)
+    assert separate.__getitem__.call_count == int(not expect_fused)
+    assert sort.call_count == int(not expect_fused)
 
 
 @pytest.mark.parametrize(

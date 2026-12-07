@@ -46,7 +46,7 @@ Each least-significant-digit pass extracts ID bits first, followed by the encode
 
 Local IDs use a fixed 20-bit field under the input contract above. The logical key is `[descending score key | ascending local ID]`: 36 bits for BF16 and 52 bits for FP32. With K2048, the shared compile-time radix loop therefore takes three passes for BF16 or four for FP32. No per-row maximum-ID reduction, ID-width selection or large-ID comparison fallback is needed. `SCORE_BITS` is supplied by the wrapper, so dtype selection adds no per-row branch.
 
-The wrapper keeps grid selection and routing outside the kernel. Fusion requires K2048, at least 75% as many rows as vector cores, and enough downstream merge levels to amortize local sorting. Other workloads keep separate sorting and packing. Runtime `num_rows` does not specialize the fused kernel; score width, strides, topology and block size do. This change adds no new warmup entry or routing policy.
+The wrapper keeps grid selection and routing outside the kernel. Fusion requires K2048, a minimum ratio of rows to vector cores, and enough downstream merge levels to amortize local sorting. The minimum is 25% for A3 context-parallel groups of size 8 or 16 and 75% for other configurations. Workloads below the minimum or the merge-work gate keep separate sorting and packing. Runtime `num_rows` does not specialize the fused kernel. Score width, strides, topology and block size do.
 
 ## Test Cases
 

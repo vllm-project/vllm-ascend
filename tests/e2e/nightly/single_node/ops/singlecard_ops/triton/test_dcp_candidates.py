@@ -104,7 +104,7 @@ def test_candidate_pipeline_and_changed_graph_inputs(world, rows, topk, local_k,
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("world,rows", [(8, 128), (16, 48)])
+@pytest.mark.parametrize("world,rows", [(8, 24), (8, 128), (16, 32), (16, 48)])
 def test_sorted_pack_preserves_score_bits_at_local_id_limit(dtype, world, rows):
     torch.npu.set_device(0)
     k, rank, interleave = 2048, world - 1, 768
