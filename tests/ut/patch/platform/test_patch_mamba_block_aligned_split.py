@@ -50,6 +50,7 @@ def _scheduler(
                 hf_text_config=SimpleNamespace(**indexer_config),
             ),
         ),
+        kv_cache_manager=SimpleNamespace(),
         cache_config=SimpleNamespace(block_size=384),
         block_size=128,
         use_eagle=True,

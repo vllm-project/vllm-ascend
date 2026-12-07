@@ -7,6 +7,8 @@ import torch
 from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointMetadata
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.kv_cache_interface import MambaSpec
 
 from vllm_ascend.core.kv_cache.mamba_prefill_checkpoint_manager import (
     MambaPrefillCheckpointPlan,
@@ -17,8 +19,9 @@ from vllm_ascend.core.kv_cache.mamba_prefill_checkpoint_manager import (
 
 def checkpoint_case():
     pool = BlockPool(8, enable_caching=True, hash_block_size=128)
+    spec = MambaSpec(block_size=1152, shapes=((8,),), dtypes=(torch.float32,), mamba_cache_mode="align")
     groups = tuple(
-        SimpleNamespace(kv_cache_group_id=i, block_size=1152, block_pool=pool, cached_blocks_this_step=set())
+        MambaManager(spec, pool, enable_caching=True, kv_cache_group_id=i, scheduler_block_size=spec.block_size)
         for i in (1, 2, 3)
     )
     manager = SimpleNamespace(coordinator=SimpleNamespace(single_type_managers=groups))
@@ -52,16 +55,12 @@ def test_checkpoint_registration_and_worker_handoff():
 
 
 def test_same_step_checkpoint_hit_is_deferred():
-    from vllm.v1.core.single_type_kv_cache_manager import MambaManager
-    from vllm.v1.kv_cache_interface import MambaSpec
-
     pool, manager, request, plan = checkpoint_case()
     prepare_prefill_checkpoint(plan, request)
     group = plan.groups[0]
-    group.kv_cache_spec = MambaSpec(block_size=1152, shapes=((8,),), dtypes=(torch.float32,))
     blocks = pool.get_cached_block(request.block_hashes[-1], [group.kv_cache_group_id])
     assert blocks is not None
-    needed = MambaManager.get_num_blocks_to_allocate(group, "other", 2048, blocks, 1920, 1920, 2048)
+    needed = group.get_num_blocks_to_allocate("other", 2048, blocks, 1920, 1920, 2048)
     assert needed > pool.num_gpu_blocks
     take_mamba_prefill_checkpoints(manager, {})
 
@@ -137,7 +136,6 @@ def test_group_addresses_preserve_native_rows_and_do_not_gather_from_the_block_t
 )
 def test_detached_checkpoint_uses_native_mamba_spec(backend, pages, expected):
     from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
-    from vllm.v1.kv_cache_interface import MambaSpec
 
     from vllm_ascend.patch.platform.patch_kv_cache_coordinator import _supports_detached_checkpoint
 
