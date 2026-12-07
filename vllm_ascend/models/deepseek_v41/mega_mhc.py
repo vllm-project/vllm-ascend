@@ -55,7 +55,7 @@ def mega_mhc_into(
         raise ValueError("MegaMHC FP8 output accepts only one scale destination")
     if (out_fp8 is None) != (out_scale is None and out_gemm_scale is None):
         raise ValueError("MegaMHC FP8 output requires both activation and scale destinations")
-    new_residual, y, new_post, new_comb, new_pre = _new_outputs(x, residual, pre, post, comb)
+    new_residual, y, new_post, new_comb, new_pre = _new_outputs(residual, x, post, comb, pre)
     load_deepgemm().mega_mhc(
         x.contiguous(),
         residual.contiguous(),
@@ -88,10 +88,14 @@ def mega_mhc_into(
 
 @mega_mhc.register_fake
 def _fake_mega_mhc(x, residual, pre, post, comb, projection, scale, base, gamma, norm_eps, hc_eps, iterations):
-    return _new_outputs(x, residual, pre, post, comb)
+    return _new_outputs(residual, x, post, comb, pre)
 
 
-def _new_outputs(x, residual, pre, post, comb):
-    return tuple(
-        torch.empty_like(value, memory_format=torch.contiguous_format) for value in (residual, x, post, comb, pre)
+def _new_outputs(residual, x, post, comb, pre):
+    return (
+        torch.empty_like(residual, memory_format=torch.contiguous_format),
+        torch.empty_like(x, memory_format=torch.contiguous_format),
+        torch.empty_like(post, memory_format=torch.contiguous_format),
+        torch.empty_like(comb, memory_format=torch.contiguous_format),
+        torch.empty_like(pre, memory_format=torch.contiguous_format),
     )
