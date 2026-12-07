@@ -62,6 +62,32 @@ def uses_int8_packed_cache(cache_dtype: str | None = None) -> bool:
     )
 
 
+# A3 INT8 packed SWA caches cover pure SWA (ratio 0) and the CSA ratios 1/2.
+# C4 (ratio 4) keeps the FP4/bf16 overlap compressor and must stay out of it.
+INT8_PACKED_RATIOS = (0, 1, 2)
+# Ratios that own a compressed KV side; only these feed cmp_* operator inputs.
+CSA_RATIOS = (1, 2)
+
+
+def uses_int8_packed_ratio(compress_ratio: int) -> bool:
+    """Whether a layer's SWA cache joins the A3 INT8 packed cache ABI."""
+    return compress_ratio in INT8_PACKED_RATIOS
+
+
+def has_compressed_cache(compress_ratio: int) -> bool:
+    """Whether a layer owns a compressed KV side, not just the ori window."""
+    return compress_ratio in CSA_RATIOS
+
+
+def operator_compress_ratio(compress_ratio: int) -> int:
+    """Normalize the ratio handed to the operator.
+
+    A pure SWA layer has no compressed side, so the operator runs the ori-only
+    contract with ``cmp_ratio=1``.
+    """
+    return compress_ratio if has_compressed_cache(compress_ratio) else 1
+
+
 def make_swa_cache_spec(
     *,
     block_size,
@@ -71,6 +97,7 @@ def make_swa_cache_spec(
     cache_dtype,
     bounded_replay=False,
     packed_int8=False,
+    packed_int8_compress_ratio=0,
 ):
     if uses_a5_packed_cache():
         if head_size != MLA_HEAD_DIM:
@@ -94,6 +121,7 @@ def make_swa_cache_spec(
         dtype=dtype,
         sliding_window=window_size,
         cache_dtype_str=cache_dtype,
+        packed_int8_compress_ratio=packed_int8_compress_ratio if packed_int8 else 0,
         model_version="deepseek_v41",
         alignment=None,
         **declared_kwarg(AscendSlidingWindowMLASpec, "bounded_replay", bounded_replay),

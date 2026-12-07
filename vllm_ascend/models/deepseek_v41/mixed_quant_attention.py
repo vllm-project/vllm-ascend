@@ -356,7 +356,39 @@ INT8_ROPE_HEAD_DIM = 64
 INT8_KV_RECORD_BYTES = 608
 INT8_QUANT_GROUP_SIZE = 64
 INT8_NOPE_GROUPS = INT8_NOPE_HEAD_DIM // INT8_QUANT_GROUP_SIZE
-INT8_METADATA_SIZE = 2048
+# CANN moved from a fixed 2048-int32 SMLA metadata record to
+# ``align_up(aic_num * 9 + aiv_num * 8, 1024)``, which is 1024 on A3. The
+# operator allocates with that width, so mirror it here rather than pinning
+# the historical 2048.
+INT8_METADATA_SIZE_LEGACY = 2048
+_INT8_METADATA_SIZE_CACHE: int | None = None
+
+
+def get_int8_metadata_size(device=None) -> int:
+    """Return the SMLA metadata element count the installed CANN allocates."""
+    global _INT8_METADATA_SIZE_CACHE
+    if _INT8_METADATA_SIZE_CACHE is not None:
+        return _INT8_METADATA_SIZE_CACHE
+    size = INT8_METADATA_SIZE_LEGACY
+    try:
+        from cann_ops_transformer.ops.attention.mixed_quant_sparse_flash_mla.mixed_quant_sparse_flash_mla import (
+            _get_smla_metadata_size,
+        )
+
+        if device is None:
+            device = torch.device("npu:0")
+        probed = int(_get_smla_metadata_size(device))
+        if probed > 0:
+            size = probed
+    except Exception:  # pragma: no cover - older CANN has no probe helper
+        size = INT8_METADATA_SIZE_LEGACY
+    _INT8_METADATA_SIZE_CACHE = size
+    return size
+
+
+INT8_METADATA_SIZE = INT8_METADATA_SIZE_LEGACY
+
+
 def pack_int8_kv(values: torch.Tensor) -> torch.Tensor:
     """Quantize one RoPE-applied latent row set into 608-byte INT8 records."""
     if values.ndim != 2 or values.shape[-1] != INT8_NOPE_HEAD_DIM + INT8_ROPE_HEAD_DIM:
@@ -413,10 +445,28 @@ def _int8_write_packed_cache(
             tl.store(cache + address, value, columns_idx < width)
 
 
+def _smla_window(ori_mask_mode: int, win_left: int, win_right: int) -> tuple[int, int]:
+    """Sliding bounds handed to the operator; only mask 4 uses a real window."""
+    if ori_mask_mode != 4:
+        return -1, -1
+    return win_left, win_right
+
+
 def _int8_write_packed_cache_tensor(cache: torch.Tensor, updates: torch.Tensor, slots: torch.Tensor) -> None:
-    """Write packed rows while preserving the allocator's physical-page stride."""
-    if cache.ndim != 4 or cache.shape[2] != 1 or cache.stride(-1) != 1:
+    """Write packed rows while preserving the allocator's physical-page stride.
+
+    Target SWA caches arrive as ``[pages, page_size, 1, width]``. A DSpark draft
+    cache is a single-batch view whose trailing head axis has already been
+    dropped, so it shows up as ``[pages, page_size, width]``. Normalize both to
+    the same kernel contract instead of rejecting the draft shape.
+    """
+    if cache.stride(-1) != 1:
+        raise ValueError("Cache rows must be contiguous in the last dimension")
+    if cache.ndim not in (3, 4):
+        raise ValueError("Cache must be [pages, page_size, (1,) width] with contiguous rows")
+    if cache.ndim == 4 and cache.shape[2] != 1:
         raise ValueError("Cache must be [pages, page_size, 1, width] with contiguous rows")
+    pages, page_size = cache.shape[:2]
     if updates.ndim != 2 or updates.shape[-1] != cache.shape[-1]:
         raise ValueError("Packed updates must be [tokens, cache_width]")
     if updates.dtype != cache.dtype or updates.stride(-1) != 1:
@@ -432,8 +482,8 @@ def _int8_write_packed_cache_tensor(cache: torch.Tensor, updates: torch.Tensor, 
         slots,
         tokens,
         cache.shape[-1],
-        cache.shape[0],
-        cache.shape[1],
+        pages,
+        page_size,
         cache.stride(0),
         cache.stride(1),
         updates.stride(0),
@@ -470,7 +520,7 @@ def int8_qsmla(
     ori_kv: torch.Tensor,
     cmp_kv: torch.Tensor | None,
     metadata,
-    compressed_indices: torch.Tensor,
+    compressed_indices: torch.Tensor | None,
     *,
     window_size: int,
     sinks: torch.Tensor | None,
@@ -479,17 +529,24 @@ def int8_qsmla(
     compress_ratio: int = 1,
     index_topk: int | None = None,
 ) -> torch.Tensor:
-    """Run the INT8 CSA operator for one layer."""
+    """Run the INT8 CSA operator for one layer.
+
+    ``window_size`` and ``compressed_lengths`` keep the packed-backend signature
+    shared with A5; this path reads its window from ``metadata.swa`` and never
+    consumes compressed lengths.
+
+    ``cmp_kv=None`` is a pure SWA layer: it owns only the ori cache, so the
+    operator runs the ori-only contract with ``cmp_ratio=1`` and no cmp tensors
+    (``cmp_mask_mode`` 0 instead of 3).
+    """
     import cann_ops_transformer  # noqa: F401
 
-    if cmp_kv is None:
-        raise ValueError("INT8 CSA requires a compressed KV cache")
-    topk = index_topk if index_topk is not None else compressed_indices.shape[-1]
-    cmp_indices = _int8_pad_sparse_indices(compressed_indices, topk)
     task_metadata = metadata.swa.smla_metadata
     if task_metadata is None:
         raise RuntimeError("INT8 CSA metadata was not built")
     wait_for_device_metadata(DeviceMetadataStage.ATTENTION, id(task_metadata))
+
+    has_cmp = cmp_kv is not None
     num_reqs = metadata.swa.num_reqs
     ori_block_table = metadata.swa.block_table[:num_reqs]
     ori_seq_lens = metadata.swa.seq_lens[:num_reqs]
@@ -500,37 +557,46 @@ def int8_qsmla(
         ori_kv = ori_kv.reshape(-1, metadata.swa.storage_block_size, 1, ori_kv.shape[-1])
         ori_block_table = metadata.swa.replay_block_table[:num_reqs]
         ori_seq_lens = metadata.swa.replay_seq_lens[:num_reqs]
+
+    cmp_kwargs = {"cmp_ratio": 1}
+    if has_cmp:
+        if compressed_indices is None:
+            raise ValueError("INT8 CSA requires compressed indices")
+        topk = index_topk if index_topk is not None else compressed_indices.shape[-1]
+        cmp_residual = metadata.attention.cmp_residual
+        cmp_kwargs = {
+            "cmp_kv": cmp_kv,
+            "cmp_sparse_indices": _int8_pad_sparse_indices(compressed_indices, topk),
+            "cmp_block_table": metadata.attention.block_table[:num_reqs],
+            "seqused_cmp_kv": metadata.attention.cache_seq_lens[:num_reqs],
+            "cmp_residual_kv": (
+                None if compress_ratio == 1 or cmp_residual is None else cmp_residual[:num_reqs]
+            ),
+            "cmp_ratio": compress_ratio,
+            "cmp_mask_mode": 3,
+        }
+
     ori_mask_mode = metadata.swa.ori_mask_mode
-    win_left = metadata.swa.ori_win_left if ori_mask_mode == 4 else -1
-    win_right = metadata.swa.ori_win_right if ori_mask_mode == 4 else -1
-    cmp_residual = metadata.attention.cmp_residual
+    win_left, win_right = _smla_window(ori_mask_mode, metadata.swa.ori_win_left, metadata.swa.ori_win_right)
     output, _ = torch.ops.cann_ops_transformer.mixed_quant_sparse_flash_mla(
         q,
         quant_mode=1,
         ori_kv=ori_kv,
-        cmp_kv=cmp_kv,
-        cmp_sparse_indices=cmp_indices,
         ori_block_table=ori_block_table,
-        cmp_block_table=metadata.attention.block_table[:num_reqs],
         cu_seqlens_q=metadata.swa.query_start_loc[: num_reqs + 1],
         seqused_ori_kv=ori_seq_lens,
-        seqused_cmp_kv=metadata.attention.cache_seq_lens[:num_reqs],
-        cmp_residual_kv=(
-            None if compress_ratio == 1 or cmp_residual is None else cmp_residual[:num_reqs]
-        ),
         sinks=None if sinks is None else sinks.detach().float().contiguous(),
         metadata=task_metadata,
         rope_head_dim=INT8_ROPE_HEAD_DIM,
         softmax_scale=softmax_scale,
-        cmp_ratio=compress_ratio,
         ori_mask_mode=ori_mask_mode,
-        cmp_mask_mode=3,
         ori_win_left=win_left,
         ori_win_right=win_right,
         layout_q="TND",
         layout_kv="PA_BBND",
         topk_value_mode=1,
         return_softmax_lse=False,
+        **cmp_kwargs,
     )
     return output
 
@@ -542,20 +608,47 @@ def int8_build_smla_metadata(
     num_reqs: int,
     cu_seqlens_q: torch.Tensor,
     seq_lens: torch.Tensor,
-    cmp_seq_lens: torch.Tensor,
-    cmp_residual: torch.Tensor,
+    cmp_seq_lens: torch.Tensor | None = None,
+    cmp_residual: torch.Tensor | None = None,
     max_seqlen_q: int,
     max_seqlen_ori_kv: int,
-    max_seqlen_cmp_kv: int,
-    index_topk: int,
-    compress_ratio: int,
+    max_seqlen_cmp_kv: int = 0,
+    index_topk: int = 0,
+    compress_ratio: int = 1,
     ori_mask_mode: int,
     ori_win_left: int,
     ori_win_right: int,
+    has_cmp_kv: bool = True,
 ) -> torch.Tensor:
-    """Build the fixed 2048-int32 launch metadata for the INT8 CSA path."""
+    """Build the fixed launch metadata for the A3 INT8 path.
+
+    ``has_cmp_kv=False`` is the ori-only contract a pure SWA layer uses: no cmp
+    tensors, ``cmp_ratio=1`` and ``cmp_mask_mode=0``.
+    """
     import cann_ops_transformer  # noqa: F401
 
+    # The compressed side is the only difference between the two contracts, so
+    # both collapse into one launch with a swapped kwarg bundle.
+    cmp_kwargs = (
+        {
+            "seqused_cmp_kv": cmp_seq_lens,
+            "cmp_residual_kv": None if compress_ratio == 1 else cmp_residual,
+            "max_seqlen_cmp_kv": max_seqlen_cmp_kv,
+            "cmp_topk": index_topk,
+            "cmp_ratio": compress_ratio,
+            "cmp_mask_mode": 3,
+            "has_cmp_kv": True,
+        }
+        if has_cmp_kv
+        else {
+            "max_seqlen_cmp_kv": 0,
+            "cmp_topk": 0,
+            "cmp_ratio": 1,
+            "cmp_mask_mode": 0,
+            "has_cmp_kv": False,
+        }
+    )
+    win_left, win_right = _smla_window(ori_mask_mode, ori_win_left, ori_win_right)
     return torch.ops.cann_ops_transformer.mixed_quant_sparse_flash_mla_metadata(
         num_heads_q,
         1,
@@ -563,23 +656,17 @@ def int8_build_smla_metadata(
         1,
         cu_seqlens_q=cu_seqlens_q,
         seqused_ori_kv=seq_lens,
-        seqused_cmp_kv=cmp_seq_lens,
-        cmp_residual_kv=cmp_residual if compress_ratio != 1 else None,
         batch_size=num_reqs,
         max_seqlen_q=max_seqlen_q,
         max_seqlen_ori_kv=max_seqlen_ori_kv,
-        max_seqlen_cmp_kv=max_seqlen_cmp_kv,
-        cmp_topk=index_topk,
         rope_head_dim=INT8_ROPE_HEAD_DIM,
-        cmp_ratio=compress_ratio,
         ori_mask_mode=ori_mask_mode,
-        cmp_mask_mode=3,
-        ori_win_left=ori_win_left if ori_mask_mode == 4 else -1,
-        ori_win_right=ori_win_right if ori_mask_mode == 4 else -1,
+        ori_win_left=win_left,
+        ori_win_right=win_right,
         layout_q="TND",
         layout_kv="PA_BBND",
         has_ori_kv=True,
-        has_cmp_kv=True,
+        **cmp_kwargs,
     )
 
 
@@ -588,7 +675,19 @@ class Int8MixedQuantPackedCacheOps:
 
     uses_a5_packed_cache = False
     uses_int8_packed_cache = True
-    metadata_size = INT8_METADATA_SIZE
+
+    class _MetadataSize:
+        """Resolve the SMLA metadata width on first access.
+
+        A plain class attribute is read before the NPU is initialized, and the
+        value depends on the installed CANN, so resolve lazily through both
+        ``Cls.metadata_size`` and ``instance.metadata_size``.
+        """
+
+        def __get__(self, instance, owner=None):
+            return get_int8_metadata_size()
+
+    metadata_size = _MetadataSize()
     pack_int8_kv = staticmethod(pack_int8_kv)
     write_attention_cache = staticmethod(int8_write_attention_cache)
     qsmla = staticmethod(int8_qsmla)

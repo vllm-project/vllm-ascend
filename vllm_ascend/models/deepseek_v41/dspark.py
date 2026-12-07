@@ -91,6 +91,12 @@ class DeepseekV41DSparkSWACache(AscendDeepseekV41SWACache):
     # TODO: Extract DeepseekV41DraftSWASpec construction from this cache subclass.
     def get_kv_cache_spec(self, vllm_config):
         spec = super().get_kv_cache_spec(vllm_config)
+        # The draft SWA cache must stay in the model dtype (bf16), never the A3
+        # INT8 packed record.  A draft layer predicts what the target will emit,
+        # so any KV quantization error feeds straight back into its accuracy: with
+        # a packed 608-byte INT8 window the draft acceptance rate collapsed to
+        # ~0.5% (mean acceptance length ~1.0).  Only the target's pure-SWA caches
+        # take the packed path.
         return AscendSlidingWindowMLASpec(
             block_size=spec.block_size,
             num_kv_heads=spec.num_kv_heads,
@@ -112,9 +118,15 @@ class DeepseekV41DSparkAttention(DeepseekV41SWAAttention):
     swa_cache_cls = DeepseekV41DSparkSWACache
 
     def __init__(self, *args, **kwargs):
+        # Deliberately do NOT set swa_packed_int8 here.  The draft layer keeps a
+        # bf16 SWA cache even when the target runs --kv-cache-dtype int8: the
+        # draft's job is to predict the target's next tokens, so an INT8-packed
+        # (608-byte) draft window destroys its acceptance rate.  See
+        # DeepseekV41DSparkSWACache.get_kv_cache_spec.
+        vllm_config = kwargs.get("vllm_config")
         super().__init__(*args, **kwargs)
         self.packed_cache_ops = DeviceOperator.get_dsv41_packed_cache_ops(
-            kwargs["vllm_config"].cache_config.cache_dtype
+            vllm_config.cache_config.cache_dtype
         )
         self.softmax_scale = self.scale
         self.shared_state = None
@@ -138,7 +150,7 @@ class DeepseekV41DSparkAttention(DeepseekV41SWAAttention):
             index_k_source_prefix=None,
         )
         self.v41_layer_name = f"{prefix}.v41_attn"
-        context = kwargs["vllm_config"].compilation_config.static_forward_context
+        context = vllm_config.compilation_config.static_forward_context
         self.kv_transfer_cache_names = tuple(
             name
             for name, cache in context.items()
