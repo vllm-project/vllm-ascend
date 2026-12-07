@@ -1,4 +1,0 @@
-pr: 24893
-entries:
-  - category: bugfix
-    text: The example PD proxy now favors less frequently selected backends when prefill or decode load scores tie.
