@@ -60,44 +60,6 @@ void sgmv_shrink_meta(at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Te
 void sgmv_expand_meta(at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, int64_t,
                       int64_t) {}
 
-void mla_preprocess(
-    const at::Tensor &hiddenState,
-    const at::Tensor &wdqkv,
-    const c10::optional<at::Tensor> &descale0,
-    const at::Tensor &gamma1,
-    const c10::optional<at::Tensor> &beta1,
-    const at::Tensor &wuq,
-    const c10::optional<at::Tensor> &descale1,
-    const at::Tensor &gamma2,
-    const c10::optional<at::Tensor> &cos,
-    const c10::optional<at::Tensor> &sin,
-    const at::Tensor &wuk,
-    const at::Tensor &kv_cache,
-    const at::Tensor &kv_cache_rope,
-    const at::Tensor &slotmapping,
-    const c10::optional<at::Tensor> &quant_scale0,
-    const c10::optional<at::Tensor> &quant_offset0,
-    const c10::optional<at::Tensor> &bias0,
-    const c10::optional<at::Tensor> &quant_scale1,
-    const c10::optional<at::Tensor> &quant_offset1,
-    const c10::optional<at::Tensor> &bias1,
-    const c10::optional<at::Tensor> &ctkv_scale,
-    const c10::optional<at::Tensor> &q_nope_scale,
-    c10::optional<c10::string_view> cache_mode,
-    c10::optional<c10::string_view> quant_mode,
-    c10::optional<bool> enable_inner_out,
-    at::Tensor &,
-    at::Tensor &,
-    at::Tensor &,
-    at::Tensor &,
-    at::Tensor &
-    )
-{
-    TORCH_CHECK(
-        cos.has_value() == sin.has_value(),
-        "mla_preprocess requires cos and sin to both be tensors or both be None.");
-}
-
 #endif
 
 void device_print_meta(c10::string_view msg)
@@ -1812,8 +1774,6 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("bgmv_expand", &vllm_ascend::meta::bgmv_expand_meta);
     ops.impl("sgmv_shrink", &vllm_ascend::meta::sgmv_shrink_meta);
     ops.impl("sgmv_expand", &vllm_ascend::meta::sgmv_expand_meta);
-    // MLA preprocess
-    ops.impl("mla_preprocess", &vllm_ascend::meta::mla_preprocess);
 #endif
     // grouped_matmul_swiglu_quant_weight_nz meta implementation
     ops.impl("grouped_matmul_swiglu_quant_weight_nz", &vllm_ascend::meta::grouped_matmul_swiglu_quant);

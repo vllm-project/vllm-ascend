@@ -600,9 +600,7 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
     def _resolve_preprocess_type(self, act_dtype: torch.dtype) -> PreprocessType:
         if self.use_fused_copy_sfa and not get_ascend_config().sparse_kv_offload_config.keep_device_kv_cache:
             return super()._resolve_preprocess_type(act_dtype)
-        logger.warning_once(
-            "Sparse KV offload requires the native SFA preprocessing path; sfa_prolog_v3/mlapo is disabled."
-        )
+        logger.warning_once("Sparse KV offload requires the native SFA preprocessing path; PROLOG_V3 is disabled.")
         return PreprocessType.NATIVE
 
     @staticmethod
@@ -898,35 +896,6 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
             cos=cos,
             sin=sin,
             slot_mapping=slot_mapping,
-            attn_metadata=attn_metadata,
-        )
-
-    def _sfa_preprocess_mlapo(  # type: ignore[override]
-        self,
-        hidden_states: torch.Tensor,
-        kv_cache: tuple[torch.Tensor, ...],
-        cos: torch.Tensor,
-        sin: torch.Tensor,
-        slot_mapping: torch.Tensor,
-        *,
-        num_input_tokens: int = 0,
-        attn_metadata: M | None = None,
-    ) -> tuple[
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None,
-    ]:
-        if attn_metadata is not None and self._is_decode_only(attn_metadata):
-            kv_cache = self._get_current_layer_resident_cache_tensors()
-            slot_mapping = attn_metadata.copy_sfa_device_slots
-        return super()._sfa_preprocess_mlapo(
-            hidden_states=hidden_states,
-            kv_cache=kv_cache,
-            cos=cos,
-            sin=sin,
-            slot_mapping=slot_mapping,
-            num_input_tokens=num_input_tokens,
             attn_metadata=attn_metadata,
         )
 
