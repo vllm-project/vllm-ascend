@@ -2403,6 +2403,13 @@ layerwise setting and topology.
 
 #### 5.1.4 MemCache KV Cache Pool Deployment {: #514-memcache-kv-cache-pool-deployment }
 
+!!! note "Pair PCP with DCP when a KV cache pool is enabled"
+    Running this recipe with `--decode-context-parallel-size 1` (PCP without DCP) keeps a full
+    KV-cache replica on every PCP rank. The pool then sees roughly `pcp_size` times the
+    lookup/get/put traffic, and the "keep less KV locally, reuse from the pool" benefit is
+    cancelled out. When the pool is enabled, pair PCP with DCP the way `Kimi-K3.1-Pro.md` does
+    (PCP16 + DCP16); the exact DCP value depends on the host topology.
+
 Shared parameter meanings are listed in [Common Parameter Descriptions](#glm-common-parameters).
 Topology, role-specific limits and connector settings are explained in each
 hardware tab; apply only the settings for the selected platform.
