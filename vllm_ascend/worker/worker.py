@@ -293,7 +293,7 @@ class NPUWorker(GPUWorker):
     def checkpoint_prepare(self) -> None:
         raise NotImplementedError("GPUWorker.checkpoint_prepare is not validated on Ascend.")
 
-    def checkpoint_restore(self) -> None:
+    def checkpoint_restore(self, kv_engine_id: str | None = None) -> None:
         raise NotImplementedError("GPUWorker.checkpoint_restore is not validated on Ascend.")
 
     def _scoped_allocator_max_split(self, max_split_size_mb: int):
