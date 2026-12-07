@@ -33,6 +33,7 @@ from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor, ModelCudaGraphManager
 from vllm.v1.worker.gpu.input_batch import InputBuffers
 from vllm.v1.worker.gpu.model_states.interface import ModelState
+from vllm.v1.worker.gpu.pp_utils import PPHandler
 from vllm.v1.worker.gpu.ubatch_utils import UBatchRunner
 from vllm.v1.worker.utils import AttentionGroup
 
@@ -217,10 +218,13 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         progress_bar_desc: str = "Capturing CUDA graphs",
         # vLLM #53869 supplies PCP slot mappings during graph capture.
         pcp_manager: Any = None,
+        pp_handler: PPHandler | None = None,
     ) -> None:
         """Capture CUDA graphs for model forward pass."""
         metadata = getattr(model_state, "device_metadata", None)
         model = ModelWithContext(model, device_metadata=metadata)
+        # vLLM main supplies a handler for layout-aware PP capture.
+        capture_kwargs: dict[str, Any] = {"pp_handler": pp_handler} if pp_handler is not None else {}
         try:
             with communicator_switch():
                 return super().capture(
@@ -235,6 +239,7 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
                     use_aux_hidden_state_outputs=use_aux_hidden_state_outputs,
                     lora_capture_hook=lora_capture_hook,
                     progress_bar_desc=progress_bar_desc,
+                    **capture_kwargs,
                 )
         finally:
             # Input preparation can fail before ModelWithContext.forward runs.
