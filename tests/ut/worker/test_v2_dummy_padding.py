@@ -47,6 +47,7 @@ def runner(buffers):
 
 def _make_graph_manager(buffers, mode, uniform, capture_size):
     manager = ModelAclGraphManager.__new__(ModelAclGraphManager)
+    manager.force_eager_target = False
     manager.model_runner = SimpleNamespace(model=None)
     manager.vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(max_model_len=buffers.input_ids.numel()),
