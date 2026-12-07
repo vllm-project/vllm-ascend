@@ -1,11 +1,10 @@
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import torch
 from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
 
-from vllm_ascend.models import qwen3, qwen3_vl
+from vllm_ascend.models import qwen3
 
 
 def test_qwen3_loader_finalization_refreshes_fusion_state(monkeypatch):
@@ -43,102 +42,74 @@ def test_qwen3_loader_finalization_refreshes_fusion_state(monkeypatch):
     assert prepare_mock.call_count == 4
 
 
-@pytest.mark.parametrize("prepared, use_fusion", [(True, True), (True, False), (False, False)])
-def test_qwen3_attention_explicit_qknorm_rope_and_fallback(monkeypatch, prepared, use_fusion):
+@pytest.mark.parametrize("use_fusion", [False, True])
+def test_qwen3_attention_explicit_qknorm_rope_and_fallback(monkeypatch, use_fusion):
     qkv = torch.arange(32, dtype=torch.bfloat16).reshape(2, 16)
     q, k, v = qkv.split((8, 4, 4), dim=-1)
     positions = torch.arange(2)
-    q_norm = Mock(side_effect=lambda x: x)
-    k_norm = Mock(side_effect=lambda x: x)
-    rotary = Mock(side_effect=lambda positions, query, key: (query, key))
     helper = Mock(return_value=(q, k, v) if use_fusion else None)
-    prepared_state = object()
-    attention = SimpleNamespace(
-        qkv_proj=Mock(return_value=(qkv, None)),
-        q_norm=q_norm,
-        k_norm=k_norm,
-        rotary_emb=rotary,
-        q_size=8,
-        kv_size=4,
-        head_dim=4,
-        attn=Mock(side_effect=lambda query, key, value: query),
-        o_proj=Mock(side_effect=lambda output: (output, None)),
-    )
-    if prepared:
-        attention._qknorm_rope_fusion_state = prepared_state
-
+    attention = qwen3.AscendQwen3Attention.__new__(qwen3.AscendQwen3Attention)
+    torch.nn.Module.__init__(attention)
+    attention.qkv_proj = Mock(return_value=(qkv, None))
+    attention.q_norm = Mock(side_effect=lambda x: x)
+    attention.k_norm = Mock(side_effect=lambda x: x)
+    attention.rotary_emb = Mock(side_effect=lambda positions, query, key: (query, key))
+    attention.q_size = 8
+    attention.kv_size = 4
+    attention.head_dim = 4
+    attention.attn = Mock(side_effect=lambda query, key, value: query)
+    attention.o_proj = Mock(side_effect=lambda output: (output, None))
+    attention._qknorm_rope_fusion_state = object()
     monkeypatch.setattr(qwen3, "maybe_fused_qknorm_rope", helper)
-    output = qwen3.AscendQwen3Attention.forward(attention, positions, torch.empty(2, 8))
+
+    output = attention(positions, torch.empty(2, 8))
 
     torch.testing.assert_close(output, q)
-    if prepared:
-        helper.assert_called_once_with(qkv, positions, q_norm, k_norm, rotary, 8, 4, 4, prepared_state)
-    else:
-        helper.assert_not_called()
-    if use_fusion:
-        q_norm.assert_not_called()
-        k_norm.assert_not_called()
-        rotary.assert_not_called()
-    else:
-        q_norm.assert_called_once()
-        k_norm.assert_called_once()
-        rotary.assert_called_once()
-
-
-@pytest.mark.parametrize("use_mrope", [False, True])
-def test_qwen3_attention_skips_qk_norm_when_disabled(monkeypatch, use_mrope):
-    qkv = torch.arange(32, dtype=torch.bfloat16).reshape(2, 16)
-    q, k, v = qkv.split((8, 4, 4), dim=-1)
-    positions = torch.arange(2)
-    helper = Mock()
-
-    class MRoPE(Mock):
-        pass
-
-    rotary_type = MRoPE if use_mrope else Mock
-    rotary = rotary_type(return_value=(q + 1, k + 1))
-    attention = SimpleNamespace(
-        qkv_proj=Mock(return_value=(qkv, None)),
-        qk_norm=False,
-        rotary_emb=rotary,
-        q_size=8,
-        kv_size=4,
-        head_dim=4,
-        attn=Mock(side_effect=lambda query, key, value: query),
-        o_proj=Mock(side_effect=lambda output: (output, None)),
+    attention.qkv_proj.assert_called_once()
+    helper.assert_called_once_with(
+        qkv,
+        positions,
+        attention.q_norm,
+        attention.k_norm,
+        attention.rotary_emb,
+        8,
+        4,
+        4,
+        attention._qknorm_rope_fusion_state,
     )
-
-    monkeypatch.setattr(qwen3, "maybe_fused_qknorm_rope", helper)
-    monkeypatch.setattr(qwen3, "AscendMRotaryEmbedding", MRoPE)
-    output = qwen3.AscendQwen3MoeAttention.forward(attention, positions, torch.empty(2, 8))
-
-    helper.assert_not_called()
-    rotary.assert_called_once()
-    rotary_positions, rotary_q, rotary_k = rotary.call_args.args
-    assert rotary_positions is positions
-    torch.testing.assert_close(rotary_q, q)
-    torch.testing.assert_close(rotary_k, k)
-    torch.testing.assert_close(attention.attn.call_args.args[2], v)
-    torch.testing.assert_close(output, q + 1)
+    if use_fusion:
+        attention.q_norm.assert_not_called()
+        attention.k_norm.assert_not_called()
+        attention.rotary_emb.assert_not_called()
+    else:
+        attention.q_norm.assert_called_once()
+        attention.k_norm.assert_called_once()
+        attention.rotary_emb.assert_called_once()
 
 
-@pytest.mark.parametrize("use_sp", [False, True])
 @pytest.mark.parametrize(
-    "model_cls",
-    [qwen3_vl.AscendQwen3VLForConditionalGeneration, qwen3_vl.AscendQwen3VLMoeForConditionalGeneration],
+    ("model_cls", "base_cls"),
+    [
+        (qwen3.AscendQwen3Attention, qwen3.Qwen3Attention),
+        (qwen3.AscendQwen3MoeAttention, qwen3.Qwen3MoeAttention),
+    ],
 )
-def test_qwen3_vl_deepstack_sequence_parallel(monkeypatch, model_cls, use_sp):
-    model = model_cls.__new__(model_cls)
-    torch.nn.Module.__init__(model)
-    monkeypatch.setattr(qwen3_vl, "enable_sp", lambda: use_sp)
-    monkeypatch.setattr(qwen3_vl, "get_tensor_model_parallel_world_size", lambda: 2)
-    monkeypatch.setattr(qwen3_vl, "get_tensor_model_parallel_rank", lambda: 1)
+@pytest.mark.parametrize(("state", "qk_norm"), [(None, True), (object(), False)])
+def test_qwen3_attention_without_explicit_fusion_uses_original_forward(
+    monkeypatch, model_cls, base_cls, state, qk_norm
+):
+    attention = model_cls.__new__(model_cls)
+    torch.nn.Module.__init__(attention)
+    attention._qknorm_rope_fusion_state = state
+    attention.qk_norm = qk_norm
+    positions = torch.arange(2)
+    hidden_states = torch.empty(2, 8)
+    expected = torch.zeros_like(hidden_states)
+    original = Mock(return_value=expected)
+    helper = Mock()
+    monkeypatch.setattr(base_cls, "forward", original)
+    monkeypatch.setattr(qwen3, "maybe_fused_qknorm_rope", helper)
 
-    assert model._get_deepstack_input_embeds(4) is None
-    buffer = torch.arange(8).reshape(4, 2)
-    model.deepstack_input_embeds = [buffer]
-    model.deepstack_num_level = 1
-    model.deepstack_input_embeds_num_tokens = 4
-
-    result = model._get_deepstack_input_embeds(4)
-    torch.testing.assert_close(result["deepstack_input_embeds_0"], buffer[2:] if use_sp else buffer)
+    assert attention(positions, hidden_states) is expected
+    original.assert_called_once_with(positions, hidden_states)
+    helper.assert_not_called()

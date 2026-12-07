@@ -24,56 +24,34 @@ from vllm.transformers_utils.config import set_default_rope_theta
 from vllm.v1.attention.backend import AttentionType
 
 from vllm_ascend.models.common.ops.fused_qknorm_rope import maybe_fused_qknorm_rope, prepare_qknorm_rope_fusion
-from vllm_ascend.ops.rotary_embedding import AscendMRotaryEmbedding
 from vllm_ascend.utils import vllm_version_is
 
 
 class _AscendQwen3AttentionMixin:
     def forward(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
+        state = getattr(self, "_qknorm_rope_fusion_state", None)
+        if state is None or not getattr(self, "qk_norm", True):
+            return super().forward(positions, hidden_states)
+
         qkv, _ = self.qkv_proj(hidden_states)
-        use_qk_norm = getattr(self, "qk_norm", True)
-        if use_qk_norm and isinstance(self.rotary_emb, AscendMRotaryEmbedding):
-            cos_sin = self.rotary_emb.cos_sin_cache[positions]
-            if cos_sin.device != qkv.device:
-                cos_sin = cos_sin.to(qkv.device)
-            if cos_sin.dtype != qkv.dtype:
-                cos_sin = cos_sin.to(qkv.dtype)
-            q, k, v, _ = torch.ops.vllm.triton_split_qkv_rmsnorm_mrope(
-                qkv=qkv,
-                q_weight=self.q_norm.weight,
-                k_weight=self.k_norm.weight,
-                cos_sin=cos_sin,
-                num_q_heads=self.num_heads,
-                num_kv_heads=self.num_kv_heads,
-                head_size=self.head_dim,
-                eps=self.q_norm.variance_epsilon,
-                mrope_section=self.rotary_emb.mrope_section,
-                is_interleaved=self.rotary_emb.mrope_interleaved,
-                rope_dim=self.rotary_emb.rotary_dim,
-            )
+        fused = maybe_fused_qknorm_rope(
+            qkv,
+            positions,
+            self.q_norm,
+            self.k_norm,
+            self.rotary_emb,
+            self.q_size,
+            self.kv_size,
+            self.head_dim,
+            state,
+        )
+        if fused is None:
+            q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+            q = self.q_norm(q.view(*q.shape[:-1], -1, self.head_dim)).view(q.shape)
+            k = self.k_norm(k.view(*k.shape[:-1], -1, self.head_dim)).view(k.shape)
+            q, k = self.rotary_emb(positions, q, k)
         else:
-            fused = None
-            fusion_state = getattr(self, "_qknorm_rope_fusion_state", None)
-            if use_qk_norm and fusion_state is not None:
-                fused = maybe_fused_qknorm_rope(
-                    qkv,
-                    positions,
-                    self.q_norm,
-                    self.k_norm,
-                    self.rotary_emb,
-                    self.q_size,
-                    self.kv_size,
-                    self.head_dim,
-                    fusion_state,
-                )
-            if fused is not None:
-                q, k, v = fused
-            else:
-                q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
-                if use_qk_norm:
-                    q = self.q_norm(q.view(*q.shape[:-1], -1, self.head_dim)).view(q.shape)
-                    k = self.k_norm(k.view(*k.shape[:-1], -1, self.head_dim)).view(k.shape)
-                q, k = self.rotary_emb(positions, q, k)
+            q, k, v = fused
         attn_output = self.attn(q, k, v)
         output, _ = self.o_proj(attn_output)
         return output
