@@ -75,3 +75,18 @@ def test_failed_reassignment_releases_previous_decoder_once(monkeypatch, failure
     decoder_state = scheduler.decoders[decoder["key"]]
     assert decoder_state.active_tokens == 0.0
     assert scheduler.request_num == 0
+
+
+def test_equal_load_balances_serial_requests_across_heap_rebuilds():
+    scheduler = proxy.SharedProxyScheduler(
+        prefiller_instances=[("127.0.0.1", 19001), ("127.0.0.1", 19002)],
+        decoder_instances=[("127.0.0.1", 19003), ("127.0.0.1", 19004)],
+    )
+    ports = []
+    for _ in range(8):
+        prefill = scheduler.begin_request(100.0)
+        decode = scheduler.pick_decoder(1000.0)
+        ports.append((prefill["port"], decode["port"]))
+        scheduler.finish_request(prefill["key"], 100.0, decode["key"], 1000.0, True)
+
+    assert ports == [(19001, 19003), (19002, 19004)] * 4

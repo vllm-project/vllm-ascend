@@ -317,6 +317,7 @@ class BackendServer:
     active_tokens: float = 0.0
     active_kv_cache: float = 0.0
     heap_seq: int = 0
+    assignments: int = 0
 
 
 @dataclass
@@ -324,7 +325,7 @@ class RolePools:
     """Per-role scheduling state: live servers, priority heap, and drain-isolated keys."""
 
     servers: dict[str, BackendServer] = field(default_factory=dict)
-    heap: list[tuple[float, int, int, str]] = field(default_factory=list)
+    heap: list[tuple[float, tuple[int, int], int, str]] = field(default_factory=list)
     tainted: set[str] = field(default_factory=set)
 
 
@@ -439,7 +440,8 @@ class SharedProxyScheduler:
         pool = self._pool(role)
         entry = pool.servers[key]
         entry.heap_seq += 1
-        heapq.heappush(pool.heap, (self._priority(role, entry, key), entry.ordinal, entry.heap_seq, key))
+        tie_break = (entry.assignments, entry.ordinal)
+        heapq.heappush(pool.heap, (self._priority(role, entry, key), tie_break, entry.heap_seq, key))
         if len(pool.heap) > 2 * len(pool.servers):
             self._reset_heap(role)
 
@@ -460,7 +462,8 @@ class SharedProxyScheduler:
         for key, entry in pool.servers.items():
             if bump_seq:
                 entry.heap_seq += 1
-            heap.append((self._priority(role, entry, key), entry.ordinal, entry.heap_seq, key))
+            tie_break = (entry.assignments, entry.ordinal)
+            heap.append((self._priority(role, entry, key), tie_break, entry.heap_seq, key))
         heapq.heapify(heap)
         pool.heap = heap
 
@@ -528,6 +531,8 @@ class SharedProxyScheduler:
         else:
             key = self._pop_valid(role)
         entry = self._pool(role).servers[key]
+        # Break equal-load ties by assignment count, including after heap rebuilds.
+        entry.assignments += 1
         if active_tokens:
             entry.active_tokens += load
         if kv_cache:
