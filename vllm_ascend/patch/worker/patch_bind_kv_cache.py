@@ -72,12 +72,14 @@ def bind_kv_cache_to_layers(
     matching the Ascend bind_kv_cache patch above.
     """
     unpacking_layers = (DeepseekV41CacheLayer, AscendStep5CSATailRing, AscendStep5SparseSummaryCacheLayer)
+    has_hisparse = any(getattr(layer, "hisparse_cache", None) is not None for layer in forward_context.values())
     for layer_name, kv_cache in kv_caches.items():
         layer = forward_context[layer_name]
         if isinstance(layer, unpacking_layers):
             layer.bind_kv_cache(kv_cache)
         elif (
-            isinstance(layer, MambaBase)
+            has_hisparse
+            and isinstance(layer, MambaBase)
             and isinstance(kv_cache, torch.Tensor)
             and kv_cache.dtype == torch.int8
             and kv_cache.ndim == 4

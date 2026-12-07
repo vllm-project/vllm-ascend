@@ -660,13 +660,19 @@ class AscendHiSparseImpl(AscendSFAImpl):
 
     def _can_use_paged_prefill(self, query, query_rope, logical_topk, metadata, query_ends, key_lengths) -> bool:
         num_prefill_tokens = metadata.num_actual_tokens - metadata.num_decode_tokens
+        if self.qk_rope_head_dim:
+            valid_rows = (
+                query_rope is not None
+                and min(query.shape[0], query_rope.shape[0], logical_topk.shape[0]) >= num_prefill_tokens
+            )
+        else:
+            # The NoPE fast path is qualified only without padded prefill rows.
+            valid_rows = query.shape[0] == logical_topk.shape[0] == num_prefill_tokens
         return (
-            (query_rope is not None or not self.qk_rope_head_dim)
-            and not metadata.hisparse_for_capture
+            not metadata.hisparse_for_capture
             and num_prefill_tokens > 0
             and metadata.num_reqs == metadata.num_decodes + metadata.num_prefills
-            and min(query.shape[0], logical_topk.shape[0]) >= num_prefill_tokens
-            and (query_rope is None or query_rope.shape[0] >= num_prefill_tokens)
+            and valid_rows
             and query_ends.shape == key_lengths.shape == (metadata.num_reqs,)
         )
 
@@ -723,7 +729,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
             return None
         sub_pages = block // pa_block_size
         page_stride = stride_rows // pa_block_size
-        storage = flat_view.view(-1, pa_block_size, 1, flat_view.shape[-1])
+        storage = flat_view.view(-1, pa_block_size, 1, self.sfa_qsfa_packed_kv_head_dim)
 
         num_decodes = metadata.num_decodes
         prefill_states = state_indices[num_decodes : metadata.num_reqs].clamp_min(0).to(torch.long)
@@ -805,7 +811,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
                     self.index_group_index, host, metadata
                 )
                 if (
-                    (self.enable_sparse_sfa_c8 or self.qk_rope_head_dim)
+                    self.qk_rope_head_dim
                     and staged.shape[1] % PA_BLOCK_ALIGNMENT == 0
                     and self._can_use_paged_prefill(*prefill_args)
                 ):
@@ -819,6 +825,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
                     nonnegative = selected.clamp_min(0)
                     block_ids = nonnegative.to(torch.int64) // metadata.block_size
                     if metadata.num_actual_tokens < logical.shape[0]:
+                        # Padded rows have masked TopK and may have negative request IDs.
                         req_ids = req_ids.clamp_min(0)
                     request_tables = staged_table[req_ids.to(torch.int64)]
                     physical = torch.gather(request_tables, 1, block_ids) * metadata.block_size

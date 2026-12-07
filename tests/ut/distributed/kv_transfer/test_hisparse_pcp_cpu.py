@@ -367,7 +367,7 @@ def test_builder_padding_uses_safe_prefill_request_without_forward_ops(
     monkeypatch.setattr(
         sfa_hisparse,
         "build_hisparse_prefill_staging_plan",
-        lambda table, *args: NS(block_table=table, block_size=128),
+        lambda table, *args, **kwargs: NS(block_table=table, block_size=128),
     )
     built = builder._build(common, pcp_context=context)
     assert calls == [(padded, padded)]
@@ -571,6 +571,7 @@ def _make_prefill_case(
     impl = sfa_hisparse.AscendHiSparseImpl.__new__(sfa_hisparse.AscendHiSparseImpl)
     impl.enable_sparse_sfa_c8 = c8
     impl.kv_lora_rank, impl.qk_rope_head_dim, impl.index_group_index = 8, 4, 0
+    impl.sfa_qsfa_packed_kv_head_dim = row_width
 
     backing = torch.zeros(offset_rows + pages * stride_rows, row_width, dtype=dtype)
     cache_view = torch.as_strided(

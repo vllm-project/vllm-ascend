@@ -25,16 +25,15 @@ from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCap
 from vllm_ascend.hisparse import supports_hybrid_hisparse_core
 from vllm_ascend.utils import vllm_version_is
 
-# These patches operate on the old spec-based planning and scheduler APIs.
 if vllm_version_is("0.34.0"):
     import vllm_ascend.patch.platform.patch_mamba_block_aligned_split  # noqa
 
 if (
-    not vllm_version_is("0.34.0")
-    and get_current_hardware_profile().device_adaptor_family is DeviceAdaptorFamily.FP8_OPTIMIZED
+    get_current_hardware_profile().device_adaptor_family is DeviceAdaptorFamily.FP8_OPTIMIZED
     and supports_hybrid_hisparse_core()
 ):
     import vllm_ascend.patch.platform.patch_flash_hisparse  # noqa
+    import vllm_ascend.patch.platform.patch_mamba_block_aligned_split  # noqa
 
 if get_current_hardware_profile().supports(HardwareCapability.STANDARD_MAMBA_PATCH):
     import vllm_ascend.patch.platform.patch_mamba_config  # noqa

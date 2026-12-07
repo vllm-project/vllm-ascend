@@ -8,7 +8,6 @@ from dataclasses import replace
 from typing import Any
 
 import torch
-from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec, MLAAttentionSpec, SparseCacheRole
 
@@ -292,6 +291,7 @@ def view_hisparse_kpool_cache(cache: torch.Tensor, spec: AscendMLAAttentionSpec)
     """Expose HiSparse pooled keys and scales in PA_BBND layout."""
     width = spec.head_size
     rows = spec.num_states
+    # Core reports the full packed row, including the scale bytes.
     row_elements = spec.state_content_size_bytes // cache.element_size()
     if (
         cache.ndim != 4
@@ -309,7 +309,7 @@ def view_hisparse_kpool_cache(cache: torch.Tensor, spec: AscendMLAAttentionSpec)
     pages = cache.shape[0]
     stride = cache.stride(0)
     key_bytes = rows * width
-    scale_size = get_dtype_size(spec.scale_dtype)
+    scale_size = spec.scale_dtype.itemsize
     scale_offset = cache.storage_offset() + key_bytes
     if (
         cache.element_size() != 1
