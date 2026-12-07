@@ -6,17 +6,17 @@
 
 On the Ascend NPU, LMCache runs in multiprocess (MP) mode: a standalone `lmcache server` process owns the KV cache, and each vLLM instance attaches to it through the `LMCacheMPConnector`. The connector ships with vLLM, so vLLM Ascend needs no extra configuration beyond `--kv-transfer-config`.
 
-See the [prerequisites](https://docs.lmcache.ai/platform/devices/npu/index.html#prerequisites) in the LMCache documentation for the supported hardware and software versions.
+For more information about using LMCache on Ascend, such as the prerequisites, the installation, and the deployment guides, see the [Ascend NPU](https://docs.lmcache.ai/platform/devices/npu/index.html) page in the LMCache documentation.
 
 ## Getting Started
 
 ### Start a vLLM Ascend container
 
-Start a container as described in the [Installation Guide](../../getting_started/installation.md). The [MP mode on Ascend NPU](https://docs.lmcache.ai/platform/devices/npu/mp_mode.html) page in the LMCache documentation covers the transfer modes, supported models, limitations, the changes its deployment guides make to the `docker run` command, and the guides themselves.
+Start a container as described in the [Installation Guide](../../getting_started/installation.md).
 
 ### Install LMCache
 
-Inside the container, install LMCache in the same Python environment as vLLM Ascend, following the [installation steps](https://docs.lmcache.ai/platform/devices/npu/index.html#installation) in the LMCache documentation.
+Inside the container, install LMCache in the same Python environment as vLLM Ascend, as described in the LMCache documentation.
 
 ### Start LMCache and vLLM
 
@@ -38,4 +38,4 @@ vllm serve <model> \
     }'
 ```
 
-`--chunk-size` and `--l1-size-gb` depend on the model and the workload; see [Running vLLM-Ascend with LMCache](https://docs.lmcache.ai/platform/devices/npu/index.html#running-vllm-ascend-with-lmcache) for how to choose them.
+`--chunk-size` and `--l1-size-gb` depend on the model and the workload; the LMCache documentation explains how to choose them.
