@@ -323,7 +323,7 @@ async def lifespan(app: FastAPI):
     )
     print(
         f"Initialized {len(proxy_state.encoders)} encode clients, {len(proxy_state.prefillers)} prefill clients "
-            f"and {len(proxy_state.decoders)} decode clients, {len(proxy_state.pds)} pd clients."
+        f"and {len(proxy_state.decoders)} decode clients, {len(proxy_state.pds)} pd clients."
     )
     yield
     for e in proxy_state.encoders:
