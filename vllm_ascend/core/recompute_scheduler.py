@@ -102,7 +102,7 @@ class RecomputeScheduler(Scheduler):
     This keeps a local copy of vLLM's schedule() only to pad the first decode
     request for stable Ascend speculative-decode graph shapes. Preempted KV is
     offloaded when possible; otherwise the request returns to P to redo
-    prefill, or is aborted under o_proj TP.
+    prefill, or is aborted when fine-grained TP requires graph dispatch.
     """
 
     prefill_capacity_bound: bool
@@ -155,12 +155,13 @@ class RecomputeScheduler(Scheduler):
                 )
 
         if not offloaded:
-            # Mirror the config gate: only a real split (size > 1) forbids the return to P.
+            # Graph-only fine-grained TP forbids returning to P even when
+            # CPU offload is optional in the deployment.
             ftpc = get_ascend_config().finegrained_tp_config
             if ftpc.requires_graph(self.vllm_config):
                 logger.error(
-                    "KV offload failed with fine-grained TP enabled; aborting the request instead "
-                    "of returning it to P for recomputation: request_id=%s, "
+                    "KV offload was unavailable or failed with fine-grained TP enabled; "
+                    "aborting the request instead of returning it to P for recomputation: request_id=%s, "
                     "num_computed_tokens=%d",
                     request.request_id,
                     request.num_computed_tokens,

@@ -168,13 +168,15 @@ def test_preempt_offload_failure_sends_request_back_to_p():
         "gproj_tensor_parallel_size",
     ],
 )
-@pytest.mark.parametrize("raises", [False, True])
-def test_preempt_offload_failure_aborts_with_graph_required(_finegrained_tp_config, size_field, raises):
+@pytest.mark.parametrize("offload", ["missing", "no_capacity", "raises"])
+def test_preempt_without_saved_kv_aborts_with_graph_required(_finegrained_tp_config, size_field, offload):
     setattr(_finegrained_tp_config, size_field, 2)
     connector = MagicMock()
     # The hook returns False when capacity is insufficient.
     connector.update_state_before_preempt.return_value = False
-    if raises:
+    if offload == "missing":
+        connector = object()
+    elif offload == "raises":
         connector.update_state_before_preempt.side_effect = RuntimeError("offload failed")
     scheduler = _make_preempt_scheduler(connector=connector)
     scheduler.vllm_config.model_config.hf_text_config = SimpleNamespace(

@@ -70,9 +70,11 @@ Within a qualifying MoE model, `mlp_tensor_parallel_size` shards the dense MLP l
 - a MoE model with `tensor_parallel_size == 1` (and a `data_parallel_size` that the TP size evenly divides);
 - a P/D-disaggregated deployment, on the decode (D) node only (`kv_role = kv_consumer`);
 - the recompute scheduler: `scheduler_config.recompute_scheduler_enable = true` in `--additional-config` (it keeps decode-node steps decode-shaped);
-- `PreemptOffloadConnector` in the KV connector chain — combine the P/D transfer connector (e.g. `MooncakeConnectorV1`) and `PreemptOffloadConnector` via `MultiConnector` (a preempted request must not return to the prefill node: the recomputed KV loses precision); see the [Preempt Offload Guide](preempt_offload_connector.md);
+- `PreemptOffloadConnector` in the KV connector chain for models other than Kimi K3.1. Combine it with the P/D transfer connector (e.g. `MooncakeConnectorV1`) via `MultiConnector`. See the [Preempt Offload Guide](preempt_offload_connector.md);
 - a graph mode: do not start the instance with `--enforce-eager`;
 - `prefill_context_parallel_size == 1`.
+
+Kimi K3.1 can use just the P/D transfer connector with all seven fine-grained TP sizes enabled. Keep the recompute scheduler enabled to preserve decode-shaped steps. Add `PreemptOffloadConnector` through `MultiConnector` to allow requests with successfully offloaded KV to resume on Decode. If offload is unavailable or fails, Decode aborts the preempted request to avoid a lossy KV recomputation on Prefill.
 
 If the largest cudagraph capture size does not cover the largest decode-shaped step (`min(max_num_batched_tokens, max_num_seqs * (1 + num_speculative_tokens))`), both `oproj_tensor_parallel_size` and `mlp_tensor_parallel_size` are **disabled automatically at startup with a warning**, and the deployment still starts without them; raise `max_cudagraph_capture_size` to re-enable. At runtime, a step dispatched outside the captured graphs fails loudly with an explicit error instead of silently hanging the cross-DP collectives.
 
@@ -89,8 +91,9 @@ Set `qkv_iproj_tensor_parallel_size` above `1` when the deployment meets these c
 GLM QKV TP pads to a DP-agreed capacity and supports eager execution.
 Kimi's mixed QKV/BF16-gate pipeline targets full-graph decode,
 `decode_context_parallel_size == 1`, full-rank output gates, capture capacity
-covering every decode step including speculative slots, the recompute scheduler,
-and `PreemptOffloadConnector` in the connector chain. Kimi validates its checkpoint
+covering every decode step including speculative slots, and the recompute scheduler.
+The [same optional preempt offload policy](#preconditions-for-o_proj-mlp-tp) applies.
+Kimi validates its checkpoint
 and head layout in the model constructor; these conditions do not restrict GLM QKV TP.
 
 `gproj_tensor_parallel_size` independently shards Kimi's full-rank KDA and DSA
@@ -331,8 +334,7 @@ Requirements:
 - P/D decode deployment with graph mode and capture capacity covering every
   decode step, including speculative-token slots. Idle ranks still participate
   with the graph's padded token capacity. Eager runtime dispatch is rejected.
-- Recompute scheduler and `PreemptOffloadConnector` in the connector chain,
-  configured as in the [preempt offload guide](preempt_offload_connector.md).
+- Recompute scheduler and the [same model-specific preempt offload policy](#preconditions-for-o_proj-mlp-tp).
 - `enable_shared_expert_dp=false`; replicated shared weights and this sharding
   mode are mutually exclusive. LoRA is not supported by this mode.
 
@@ -374,8 +376,8 @@ To evaluate the effectiveness of fine-grained TP in large-scale serving, we depl
 
 ### Startup fails on an o_proj / MLP precondition error
 
-**Problem Description**: With `oproj_tensor_parallel_size > 1` or `mlp_tensor_parallel_size > 1`, configuration load raises an error about one of the preconditions (graph mode, the PD scenario, the recompute scheduler, `PreemptOffloadConnector`, `tensor_parallel_size`, or PCP).
+**Problem Description**: With `oproj_tensor_parallel_size > 1` or `mlp_tensor_parallel_size > 1`, configuration load raises an error about one of the deployment preconditions.
 
 **Cause Analysis**: One or more of the [preconditions for o_proj / MLP TP](#preconditions-for-o_proj-mlp-tp) are not met.
 
-**Solution Steps**: Follow the preconditions checklist; the most commonly missed items are `scheduler_config.recompute_scheduler_enable = true` and the `PreemptOffloadConnector` entry in the `MultiConnector` chain (see Scenario 2 above).
+**Solution Steps**: Follow the preconditions checklist. Enable `scheduler_config.recompute_scheduler_enable` on Decode, and check whether your model requires `PreemptOffloadConnector`.
