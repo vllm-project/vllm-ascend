@@ -520,7 +520,6 @@ def test_glm_with_flash_attention_draft_uses_unified_pool(
         "kimi_linear",
         "glm5_next_text",
         "store_on_host",
-        "kvpp",
         "blhnc_non_dense_main",
         "unmigrated_draft_backend",
         "padded_overlay_draft",
@@ -531,7 +530,7 @@ def test_specialized_or_incompatible_layouts_route_to_legacy_allocator(monkeypat
 
     model_type = scenario if scenario in ("kimi_linear", "glm5_next_text") else "glm_moe_dsa"
     layout = KVCacheLayout.BLHNC if scenario == "blhnc_non_dense_main" else KVCacheLayout.LBNHC
-    runtime = _make_glm_runtime(model_type=model_type, layout=layout, enable_kvpp=(scenario == "kvpp"))
+    runtime = _make_glm_runtime(model_type=model_type, layout=layout)
     main = AscendMLAAttentionSpec(
         block_size=4,
         num_kv_heads=1,
@@ -578,6 +577,38 @@ def test_specialized_or_incompatible_layouts_route_to_legacy_allocator(monkeypat
     sizes = [get_group_layout(group).block_size for group in config.kv_cache_groups]
     assert attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), layout, sizes) is legacy.return_value
     legacy.assert_called_once()
+
+
+def test_kvpp_plan_rejects_fallback_to_legacy_allocator(monkeypatch):
+    from vllm_ascend.core.kv_cache_placement import apply_kvpp_kv_cache_plan, create_kvpp_cache_allocation_plan
+
+    runtime = _make_glm_runtime(enable_kvpp=True)
+    runtime.speculative_config = None
+    main = AscendMLAAttentionSpec(
+        block_size=4,
+        num_kv_heads=1,
+        head_size=12,
+        num_query_heads=16,
+        dtype=torch.float16,
+        kv_lora_rank=8,
+        qk_rope_head_dim=4,
+        store_on_host=True,
+    )
+    specs = {"main.0": main, "main.1": main}
+    layers = {
+        name: SimpleNamespace(get_attn_backend=lambda: AscendSFABackend, num_heads=1, _kvpp_is_draft=False)
+        for name in specs
+    }
+    runtime.compilation_config = SimpleNamespace(static_forward_context=layers)
+    logical_config = _build_glm_plan(runtime, specs, num_blocks=3)
+    plan = create_kvpp_cache_allocation_plan(runtime, specs, kvpp_rank=0)
+    worker_config = apply_kvpp_kv_cache_plan(logical_config, plan)
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
+
+    sizes = [get_group_layout(group).block_size for group in worker_config.kv_cache_groups]
+    with pytest.raises(ValueError, match="KVPP requires unified KV cache allocation"):
+        attn_utils.allocate_kv_cache_main(worker_config, torch.device("cpu"), KVCacheLayout.LBNHC, sizes)
 
 
 @pytest.mark.parametrize("model_type", ["deepseek_v41", "glm_moe_dsa"])
@@ -817,7 +848,7 @@ def test_glm_kvpp_unified_allocation_binds_runtime_mooncake_and_ascend_store(mon
     from vllm_ascend.worker.v2 import kvpp as kvpp_mod
 
     runtime = _make_glm_runtime(connector="MooncakePullConnector", enable_kvpp=True)
-    spec_cfg = SimpleNamespace(method="mtp", use_eagle=lambda: True)
+    spec_cfg = SimpleNamespace(method="mtp", use_eagle=lambda: True, uses_target_hidden_states=True)
     runtime.speculative_config = spec_cfg
     runtime.model_config.hf_config = SimpleNamespace(
         model_type="glm_moe_dsa",
@@ -907,7 +938,7 @@ def test_glm_kvpp_unified_allocation_binds_runtime_mooncake_and_ascend_store(mon
         "_reshape_kv_cache_v2",
         MagicMock(side_effect=AssertionError("KVPP must not use legacy reshape")),
     )
-    sizes = [group.kv_cache_spec.block_size for group in worker_config.kv_cache_groups]
+    sizes = [get_group_layout(group).block_size for group in worker_config.kv_cache_groups]
     caches = attn_utils.allocate_kv_cache_main(worker_config, torch.device("cpu"), None, sizes)
     assert len(allocations) == 1
     assert allocations[0].numel() == backing_size

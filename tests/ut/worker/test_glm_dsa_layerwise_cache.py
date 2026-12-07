@@ -13,6 +13,7 @@ from vllm.config import KVTransferConfig
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
+from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 from vllm_ascend.core.kv_cache_compat import get_group_layout, register_all_kvcache_specs
@@ -227,7 +228,7 @@ def _register_push_worker(runtime, config, caches, engine_id):
     worker = push_worker.MooncakePushConnectorWorker.__new__(push_worker.MooncakePushConnectorWorker)
     worker.vllm_config = runtime
     worker.kv_cache_config = config
-    worker.ascend_config = SimpleNamespace(kvpp_config=attn_utils.KVPPConfig.from_vllm_config(runtime))
+    worker.ascend_config = SimpleNamespace(kvpp_config=KVPPConfig.from_vllm_config(runtime))
     worker.block_size = get_group_layout(config.kv_cache_groups[0]).block_size
     worker.tp_size = worker.pcp_size = worker.dcp_size = 1
     worker.tp_rank = worker.pcp_rank = 0

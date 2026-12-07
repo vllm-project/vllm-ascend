@@ -101,6 +101,7 @@ from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_
 from vllm_ascend.device_allocator.camem import CaMemAllocator
 from vllm_ascend.device_allocator.sleep_mem_optimized import SleepWakeupManager
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import KV_CACHE_BUFFER_ALIGNMENT
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import uses_sfa_dspark_kv_transfer
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import DEVICE_BUFFER_ALIGNMENT
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
@@ -762,7 +763,10 @@ class NPUWorker(GPUWorker):
         plan = self._kvpp_cache_allocation_plan
         if plan is None:
             return available_bytes
-        num_blocks = plan.get_num_blocks(available_bytes)
+        physical_budget = available_bytes
+        if getattr(self.vllm_config, "kv_transfer_config", None) is not None:
+            physical_budget = max(0, physical_budget - KV_CACHE_BUFFER_ALIGNMENT)
+        num_blocks = plan.get_num_blocks(physical_budget)
         return num_blocks * sum(spec.page_size_bytes for spec in plan.logical_cache_spec.values())
 
     @torch.inference_mode()

@@ -89,6 +89,7 @@ from vllm_ascend.core.kv_cache_interface import (
     get_kv_cache_compression_ratio,
     requires_padded_page_layout,
 )
+from vllm_ascend.core.kv_cache_placement import get_kvpp_allocation_plan
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import KV_CACHE_BUFFER_ALIGNMENT
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     allocate_cache_backing,
@@ -1703,6 +1704,9 @@ def allocate_kv_cache_main(
             attn_groups=attn_groups,
             shared_layers=shared_layers,
         )
+
+    if get_kvpp_allocation_plan(kv_cache_config) is not None:
+        raise ValueError("KVPP requires unified KV cache allocation.")
 
     raw_tensors = _allocate_kv_cache(
         kv_cache_config,

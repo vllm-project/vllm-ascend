@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -30,9 +32,12 @@ def _attach_kvpp_backends(context, specs, drafts=()):
         context[name].num_heads = 1
 
 
+@pytest.mark.parametrize("with_transfer", [False, True])
 @pytest.mark.parametrize("num_blocks,total_bytes", [(3, 1176), (2, 784)])
-def test_physical_allocations_and_scratch_aliases(monkeypatch, num_blocks, total_bytes):
+def test_physical_allocations_and_scratch_aliases(monkeypatch, num_blocks, total_bytes, with_transfer):
     config = make_kvpp_config()
+    if with_transfer:
+        config.kv_transfer_config = SimpleNamespace(kv_connector="MooncakeConnectorV2")
     specs = make_kvpp_specs()
     context = config.compilation_config.static_forward_context
     _attach_kvpp_backends(context, specs)
@@ -48,7 +53,11 @@ def test_physical_allocations_and_scratch_aliases(monkeypatch, num_blocks, total
     }
     assert len(storages) == 1
     backing_storage = next(iter(storages.values()))
-    assert backing_storage.nbytes() == total_bytes + KV_CACHE_BUFFER_ALIGNMENT
+    expected_nbytes = total_bytes + (KV_CACHE_BUFFER_ALIGNMENT if with_transfer else 0)
+    assert backing_storage.nbytes() == expected_nbytes
+    if with_transfer:
+        min_ptr = min(part.data_ptr() for parts in caches.values() for part in parts)
+        assert min_ptr % KV_CACHE_BUFFER_ALIGNMENT == 0
     assert all(torch.count_nonzero(part).item() == 0 for parts in caches.values() for part in parts)
 
     def base_ptr(index):

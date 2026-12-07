@@ -87,10 +87,12 @@ def register_kvpp_draft_layers(
         draft_names = set(speculator.draft_attn_layer_names)
     shared = getattr(model_runner, "shared_kv_cache_layers", {})
     context = vllm_config.compilation_config.static_forward_context
-    for name in cache_names:
+    cache_names = tuple(cache_names)
+    for name in dict.fromkeys((*cache_names, *draft_names)):
         target = shared.get(name) or getattr(context.get(name), "kv_sharing_target_layer_name", None)
         if (name in draft_names) != (target in draft_names) and target is not None:
             raise ValueError(f"KVPP does not support draft layers sharing target KV caches ({name} -> {target}).")
+    for name in cache_names:
         layer = context.get(name)
         if layer is not None:
             layer._kvpp_is_draft = name in draft_names

@@ -2485,6 +2485,11 @@ class TestKVPPWorkerBudget(TestBase):
             with self.subTest(available=available):
                 self.assertEqual(worker._apply_kvpp_memory_budget(available), expected)
                 self.assertEqual(worker.available_kv_cache_memory_bytes, available)
+        from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import KV_CACHE_BUFFER_ALIGNMENT
+
+        worker.vllm_config.kv_transfer_config = SimpleNamespace(kv_connector="MooncakeConnectorV2")
+        self.assertEqual(worker._apply_kvpp_memory_budget(1175 + KV_CACHE_BUFFER_ALIGNMENT), 952)
+        self.assertEqual(worker._apply_kvpp_memory_budget(1176 + KV_CACHE_BUFFER_ALIGNMENT), 1428)
         worker._kvpp_cache_allocation_plan = None
         self.assertEqual(worker._apply_kvpp_memory_budget(1176), 1176)
         self.assertEqual(worker.available_kv_cache_memory_bytes, 1176)
