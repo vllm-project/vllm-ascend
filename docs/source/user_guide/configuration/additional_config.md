@@ -12,6 +12,29 @@ Starting from [PR #9064](https://github.com/vllm-project/vllm-ascend/pull/9064),
 - **Recommendation**: Use `--additional-config` for new deployments and migrate existing configurations
 - **Future Plan**: Environment variables will be **removed** in a future release; only `--additional-config` will be supported
 
+## DeepGEMM MegaMoE
+
+On Ascend 950 (A5), use TP1, linear expert placement, and at least two expert-parallel
+ranks with a DeepSeek V4.1 checkpoint that uses routed MXFP4 experts.
+
+```bash
+--enable-expert-parallel --kernel-config '{"moe_backend":"deep_gemm_mega_moe"}'
+```
+
+On eligible target and DSpark layers, MegaMHC writes BF16 for MegaGate and
+writes MXFP8 activations and packed E8M0 scales directly to the MegaMoE input
+buffer. MegaGate writes expert IDs and routing weights into the same buffer.
+The direct handoff uses unchanged local rows. Execution paths that pad or
+repartition the rows use the standard quantization path.
+
+A decode-only KV consumer uses low latency when its configured
+`max_num_batched_tokens` is below 4096. Prefill, colocated, and larger decode
+instances use DeepGEMM's automatic mode selection.
+
+The backend selects fused MC2 mode 3 automatically and requires linear expert
+placement. For forced expert balancing during profiling, MegaGate still
+computes the routing weights and deterministic expert IDs are applied before dispatch.
+
 ## How to use
 
 With either online mode or offline mode, users can use additional configuration. Take Qwen3 as an example:

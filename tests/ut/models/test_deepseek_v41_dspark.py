@@ -227,6 +227,7 @@ def test_v41_draft_sequence_parallel_shards_inputs_and_restores_output(monkeypat
     monkeypatch.setattr(deepseek_v41_dspark_module.envs, "VLLM_MOE_SKIP_PADDING", skip_padding)
 
     model = SimpleNamespace(
+        config=SimpleNamespace(),
         embed_tokens=MagicMock(return_value=hidden),
         hc_mult=4,
         use_sequence_parallel_moe=True,
@@ -283,6 +284,9 @@ def test_v41_draft_shard_before_hc_expansion(
     expanded = hidden.unsqueeze(-2).repeat(1, hc_mult, 1)
     expected_hidden = sp._ascend_sp_shard_impl(expanded) if sequence_parallel else expanded
     expected_ids = sp._ascend_sp_shard_impl(input_ids) if sequence_parallel else input_ids
+    image_mask = expected_ids == expected_ids[-1]
+    prepare_image_mask = MagicMock(return_value=image_mask)
+    monkeypatch.setattr(module, "prepare_mega_gate_image_mask", prepare_image_mask)
     expected_padding = padding
     if sequence_parallel:
         expected_padding = sp._ascend_sp_padding_mask_impl(
@@ -303,6 +307,7 @@ def test_v41_draft_shard_before_hc_expansion(
             assert_bits(actual_hidden, expected_hidden)
             assert actual_hidden.is_contiguous()
             assert_bits(input_ids, expected_ids)
+            assert kwargs["mhc_state"].image_token_mask is image_mask
             assert_bits(pre_mix, expected_mix)
             if expected_padding is None:
                 assert context.is_padding is None
@@ -342,6 +347,7 @@ def test_v41_draft_shard_before_hc_expansion(
     monkeypatch.setattr(module, "sp_all_gather", gather_mock)
     monkeypatch.setattr(module, "sp_padding_mask", mask_mock)
     model = SimpleNamespace(
+        config=SimpleNamespace(),
         embed_tokens=MagicMock(return_value=hidden),
         hc_mult=hc_mult,
         use_sequence_parallel_moe=sequence_parallel,
@@ -350,6 +356,10 @@ def test_v41_draft_shard_before_hc_expansion(
     output = DeepseekV41DSparkModel.forward(model, input_ids, positions)
     assert_bits(output, hidden)
     model.embed_tokens.assert_called_once_with(input_ids)
+    prepare_image_mask.assert_called_once()
+    actual_ids, config = prepare_image_mask.call_args.args
+    assert_bits(actual_ids, expected_ids)
+    assert config is model.config
     assert shard_mock.call_count == (2 if sequence_parallel else 0)
     assert gather_mock.call_count == int(sequence_parallel)
     assert mask_mock.call_count == int(sequence_parallel)
