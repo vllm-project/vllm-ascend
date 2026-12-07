@@ -17,7 +17,6 @@
 # This file is a part of the vllm-ascend project.
 #
 
-import inspect
 import logging
 from collections.abc import Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
@@ -841,10 +840,6 @@ class NPUModelRunner(GPUModelRunner):
         # type check expects the CUDA symbol. Temporarily bind that symbol to
         # NPUCommunicator, as is already done for decoder ACL graph capture.
         with torch_cuda_wrapper(), communicator_switch():
-            if "profile_only" not in inspect.signature(GPUModelRunner.capture_model).parameters:
-                if profile_only:
-                    raise NotImplementedError("Graph memory profiling is unavailable in this vLLM version.")
-                return super().capture_model()
             return super().capture_model(profile_only=profile_only)
 
     # runtime_guard_step must stay INNER (below @torch.inference_mode()) so the
