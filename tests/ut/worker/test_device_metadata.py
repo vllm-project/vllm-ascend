@@ -754,7 +754,7 @@ def test_begin_forward_completes_captured_frontiers_without_local_tasks(state, m
         builder.tasks = (DeviceMetadataTask(DeviceMetadataStage.ATTENTION, lambda: None, 1),)
     state.begin_forward()
     state.finish()
-    assert state.executor.calls == ["submit", "release"]
+    assert state.executor.calls == ["submit", "join", "release"]
 
     # Runtime replay on the empty local rank: the PCP builder drops all
     # local tasks, yet the replayed graph still waits on the captured
@@ -764,7 +764,7 @@ def test_begin_forward_completes_captured_frontiers_without_local_tasks(state, m
     with state.build(empty_groups, False, defer_submission=True):
         pass  # zero local tokens: no task is registered
     state.begin_forward()
-    assert state.executor.calls == ["submit", "release", "complete_frontiers"]
+    assert state.executor.calls == ["submit", "join", "release", "complete_frontiers"]
     state.finish()
 
 
