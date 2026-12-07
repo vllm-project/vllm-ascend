@@ -29,13 +29,6 @@ A2 and A3 support W4A8 and W8A8 weights; W4A8 is recommended for
 performance and used in the examples below. The 950DT examples use the
 official MXFP checkpoint.
 
-On Ascend 950 devices with 32 Cube cores, eligible BF16 target and DSpark
-draft layers automatically use the bundled DeepGEMM MegaMHC kernel. It
-combines the preceding hyper-connection output, the next hyper-connection
-input and RMSNorm. Source and wheel installations can install the optional
-runtime with `pip install 'vllm-ascend[deepgemm]'`. When the bundled backend
-or its runtime dependency is absent, the model uses its existing HC path.
-
 DeepSeek-V4.1-Flash is supported in **vLLM Ascend v0.30.0rc1 and later**.
 The examples below follow vLLM Ascend `main`. For source builds, use the
 upstream vLLM revision recorded in `.github/vllm-main-verified.commit`

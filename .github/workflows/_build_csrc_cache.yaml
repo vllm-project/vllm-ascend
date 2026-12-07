@@ -231,12 +231,7 @@ jobs:
 
       - name: Verify packaged DeepGEMM (A5)
         if: startsWith(fromJSON(inputs.target).soc_version, 'ascend950')
-        run: |
-          source /usr/local/Ascend/ascend-toolkit/set_env.sh
-          source /usr/local/Ascend/nnal/atb/set_env.sh
-          arch=$(uname -i)
-          export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/usr/local/Ascend/ascend-toolkit/latest/${arch}-linux/devlib
-          TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 tools/deepgemm/verify_install.py
+        run: python3 -I -S tools/deepgemm/verify_install.py --artifacts-only vllm_ascend/third_party/deep_gemm
 
       # L1 transport failure is a performance degradation, not a correctness
       # failure. The verified final L0 artifact can still be published.

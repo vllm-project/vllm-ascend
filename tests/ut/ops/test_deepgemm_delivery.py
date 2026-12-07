@@ -4,11 +4,14 @@
 
 import importlib.util
 import os
+import subprocess
 import sys
+from importlib.machinery import EXTENSION_SUFFIXES
 from pathlib import Path
 from shlex import split
 from types import SimpleNamespace
 from unittest.mock import patch
+from zipfile import ZipFile
 
 import pytest
 
@@ -155,7 +158,7 @@ def test_sdk_toolchain_is_scoped_to_build_and_recordable(tmp_path, monkeypatch):
     monkeypatch.setattr(builder.Path, "is_file", lambda path: path == compiler)
     env = builder.native_build_env()
     assert env["CXX"] == str(compiler)
-    compat = ROOT / "csrc/deepgemm/gemm_syrk_compat.h"
+    compat = ROOT / "cmake/deepgemm/gemm_syrk_compat.h"
     assert split(env["CFLAGS"]) == ["-g1", "-idirafter", "/usr/include", "-include", str(compat)]
     assert "-static-libstdc++" in env["LDFLAGS"]
     assert "DG_JIT_CACHE_DIR" not in env
@@ -170,6 +173,82 @@ def test_explicit_native_toolchain_is_preserved(monkeypatch):
     monkeypatch.setenv("LDFLAGS", "-Wl,--as-needed")
     env = builder.native_build_env()
     assert env["CXX"] == "/custom/bin/clang++"
-    compat = ROOT / "csrc/deepgemm/gemm_syrk_compat.h"
+    compat = ROOT / "cmake/deepgemm/gemm_syrk_compat.h"
     assert split(env["CFLAGS"]) == ["-O2", "-include", str(compat)]
     assert env["LDFLAGS"] == "-Wl,--as-needed"
+
+
+def test_native_rebuild_replaces_package_only_after_success(tmp_path, monkeypatch):
+    builder = load_file("test_builder", ROOT / "tools/deepgemm/build.py")
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "LICENSE").write_text("test license")
+    build_dir = tmp_path / "build"
+    installed = build_dir / "python" / "deep_gemm"
+    installed.mkdir(parents=True)
+    extension = f"_C{builder.EXTENSION_SUFFIXES[0]}"
+    (installed / extension).write_text("old extension")
+    (installed / "old_header.hpp").touch()
+    monkeypatch.setenv("DG_SKIP_BUILD", "1")
+
+    def fake_build(args, *, cwd, env, check):
+        assert cwd == source and check
+        assert "DG_SKIP_BUILD" not in env
+        package = Path(args[args.index("--build-lib") + 1]) / "deep_gemm"
+        assert not package.exists()
+        package.mkdir(parents=True)
+        return package
+
+    with (
+        patch.object(builder.subprocess, "run", side_effect=fake_build),
+        pytest.raises(RuntimeError, match="did not produce its native extension"),
+    ):
+        builder.build(source, build_dir)
+    assert (installed / extension).read_text() == "old extension"
+
+    def build_extension(*args, **kwargs):
+        (fake_build(*args, **kwargs) / extension).write_text("new extension")
+
+    with patch.object(builder.subprocess, "run", side_effect=build_extension):
+        builder.build(source, build_dir)
+    assert (installed / extension).read_text() == "new extension"
+    assert (installed / "LICENSE").is_file()
+    assert not (installed / "old_header.hpp").exists()
+
+
+@pytest.mark.parametrize("missing", [None, "native extension", "JIT header"])
+@pytest.mark.parametrize("source", ["directory", "wheel"])
+def test_verify_artifacts_without_runtime(tmp_path, missing, source):
+    for kind, filename in (
+        ("native extension", f"_C{EXTENSION_SUFFIXES[0]}"),
+        ("JIT header", "include/deep_gemm/mega_mhc.hpp"),
+        ("", "include/deep_gemm/fp8_gemm.hpp"),
+    ):
+        if kind != missing:
+            artifact = tmp_path / filename
+            artifact.parent.mkdir(parents=True, exist_ok=True)
+            artifact.touch()
+
+    if source == "wheel":
+        package_path = "vllm_ascend/third_party/deep_gemm"
+        artifact = tmp_path / "test.whl"
+        with ZipFile(artifact, "w") as wheel:
+            for file in tmp_path.rglob("*"):
+                if file.is_file() and file != artifact:
+                    wheel.write(file, f"{package_path}/{file.relative_to(tmp_path).as_posix()}")
+        mode = "--wheel"
+    else:
+        artifact = tmp_path
+        mode = "--artifacts-only"
+
+    result = subprocess.run(
+        [sys.executable, "-I", "-S", str(ROOT / "tools/deepgemm/verify_install.py"), mode, str(artifact)],
+        capture_output=True,
+        text=True,
+    )
+    if missing is None:
+        result.check_returncode()
+        assert "Verified bundled DeepGEMM files" in result.stdout
+    else:
+        assert result.returncode != 0
+        assert missing in result.stderr

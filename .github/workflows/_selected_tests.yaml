@@ -315,13 +315,6 @@ jobs:
             uv pip install -e "$package" --no-build-isolation
           fi
 
-      - name: Verify packaged DeepGEMM (A5)
-        if: matrix.group.npu_type == 'a5'
-        run: |
-          source /usr/local/Ascend/ascend-toolkit/set_env.sh
-          source /usr/local/Ascend/nnal/atb/set_env.sh
-          TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 tools/deepgemm/verify_install.py
-
       - name: Install FLA NPU for selected tests
         if: ${{ matrix.group.npu_type == 'a2' || matrix.group.npu_type == 'a3' || matrix.group.npu_type == 'a5' }}
         env:

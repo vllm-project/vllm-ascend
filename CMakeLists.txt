@@ -270,5 +270,5 @@ else()
 endif()
 
 if(SOC_VERSION MATCHES "ascend950")
-  include(cmake/external_projects/deepgemm.cmake)
+  include(cmake/deepgemm/build.cmake)
 endif()

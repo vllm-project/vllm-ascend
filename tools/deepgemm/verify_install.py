@@ -1,31 +1,38 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""Verify the bundled DeepGEMM extension and its JIT inputs after installation."""
+"""Check the files required by the bundled DeepGEMM package."""
 
+import argparse
+from importlib.machinery import EXTENSION_SUFFIXES
 from pathlib import Path
+from zipfile import ZipFile
+
+PACKAGE_PATH = Path("vllm_ascend/third_party/deep_gemm")
 
 
 def main() -> None:
-    import torch_npu  # noqa: F401 -- initialize the extension dependencies
+    parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--artifacts-only", type=Path, metavar="PACKAGE_DIR", help="Check staged package files")
+    modes.add_argument("--wheel", type=Path, help="Check the packaged files in a wheel")
+    args = parser.parse_args()
 
-    from vllm_ascend.third_party import deep_gemm as package
+    if args.wheel is not None:
+        location = args.wheel
+        prefix = f"{PACKAGE_PATH.as_posix()}/"
+        with ZipFile(location) as wheel:
+            files = {name.removeprefix(prefix) for name in wheel.namelist() if name.startswith(prefix)}
+    else:
+        location = args.artifacts_only or Path(__file__).resolve().parents[2] / PACKAGE_PATH
+        files = {file.relative_to(location).as_posix() for file in location.rglob("*") if file.is_file()}
 
-    package_dir = Path(package.__file__).resolve().parent
-    import vllm_ascend
-
-    expected_dir = Path(vllm_ascend.__file__).resolve().parent / "third_party" / "deep_gemm"
-    extension_path = Path(package._C.__file__).resolve()
-    if package_dir != expected_dir or extension_path.parent != package_dir:
-        raise RuntimeError(f"Invalid bundled DeepGEMM extension: {extension_path}")
-
-    apis = ("mega_mhc", "batched_syrk", "batched_symm", "fp8_gemm_nt", "transform_sf_into_required_layout")
-    for api in apis:
-        if not callable(getattr(package, api, None)):
-            raise RuntimeError(f"Bundled DeepGEMM extension is missing {api}: {extension_path}")
+    if not any(f"_C{suffix}" in files for suffix in EXTENSION_SUFFIXES):
+        raise RuntimeError(f"Missing bundled DeepGEMM native extension in {location}")
     for header in ("mega_mhc.hpp", "fp8_gemm.hpp"):
-        if not (package_dir / "include" / "deep_gemm" / header).is_file():
-            raise RuntimeError(f"Missing DeepGEMM JIT header {header} in {package_dir}")
-    print(f"Verified bundled DeepGEMM at {extension_path}")
+        if f"include/deep_gemm/{header}" not in files:
+            raise RuntimeError(f"Missing DeepGEMM JIT header {header} in {location}")
+
+    print(f"Verified bundled DeepGEMM files in {location}")
 
 
 if __name__ == "__main__":

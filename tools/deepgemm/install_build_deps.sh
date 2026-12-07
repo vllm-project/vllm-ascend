@@ -24,7 +24,7 @@ case "$ID" in
         if have_sdk_compiler || [[ -n "${CXX:-}" ]]; then
             yum install -y elfutils-devel
         else
-            yum install -y gcc-toolset-14-gcc-c++ elfutils-devel
+            yum install -y gcc-toolset-14-gcc-c++ gcc-toolset-14-libgcc elfutils-devel
         fi
         ;;
     *)

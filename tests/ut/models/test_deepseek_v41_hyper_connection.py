@@ -170,6 +170,9 @@ def test_cross_layer_mega_mhc_preserves_residual_and_delayed_mix(monkeypatch, dr
 
 
 def test_cross_layer_mega_mhc_carry_is_local_to_compiled_forward(monkeypatch):
+    # Dynamo initializes accelerator streams even though this test only uses CPU tensors.
+    monkeypatch.setattr(torch.accelerator, "is_available", lambda: False)
+
     class Attention(torch.nn.Module):
         def forward(self, positions, value, scaling):
             return value
