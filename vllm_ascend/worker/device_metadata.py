@@ -114,8 +114,17 @@ class DeviceMetadataExecutor:
         # Graph waits bind to event keys, independently of producer order.
         submitted_frontiers = {(task.stage, task.group_id) for task in ordered_tasks}
         expected_frontiers = self._external_frontiers.get(batch_descriptor) if batch_descriptor is not None else None
-        if expected_frontiers is not None and expected_frontiers != submitted_frontiers:
-            raise RuntimeError("Device metadata frontiers changed for an existing full-graph batch descriptor")
+        if expected_frontiers is not None:
+            if not submitted_frontiers <= expected_frontiers:
+                # Producers may never appear for a descriptor whose graph was
+                # already captured: its in-graph wait set is fixed.
+                raise RuntimeError("Device metadata frontiers changed for an existing full-graph batch descriptor")
+            # A PCP rank replaying a padded bucket can hold zero local tokens:
+            # the runtime builder drops that rank's local producers while the
+            # captured in-graph waits still bind to every captured frontier.
+            # Their metadata is vacuously ready with no local work, so signal
+            # the dropped frontiers instead of failing a valid replay.
+            self._complete_external_frontiers(batch_descriptor, expected_frontiers - submitted_frontiers)
         for task in ordered_tasks:
             frontier = (task.stage, task.group_id)
             external_frontier = (batch_descriptor, *frontier) if batch_descriptor is not None else None
@@ -173,6 +182,25 @@ class DeviceMetadataExecutor:
         # event follows all consumers on the main stream and fences reuse.
         self._submission_in_flight = False
         self._batch_descriptor = None
+
+    def _complete_external_frontiers(
+        self,
+        batch_descriptor: BatchDescriptor,
+        frontiers: Iterable[tuple[DeviceMetadataStage, int]],
+    ) -> None:
+        # Recording on the caller's stream signals the events before the
+        # replayed graph launches, so its captured waits pass immediately.
+        for frontier in frontiers:
+            self._external_stage_ready[(batch_descriptor, *frontier)].record(torch.npu.current_stream())
+
+    def complete_frontiers(self, batch_descriptor: BatchDescriptor) -> None:
+        """Signal every captured frontier of a descriptor without producers.
+
+        A PCP rank with no local tokens builds no tasks, yet its padded-bucket
+        replay still waits on the descriptor's captured in-graph frontiers;
+        with no local tokens their metadata is vacuously ready.
+        """
+        self._complete_external_frontiers(batch_descriptor, self._external_frontiers.get(batch_descriptor, ()))
 
 
 def wait_for_device_metadata(stage: DeviceMetadataStage, group_id: int) -> None:
@@ -273,10 +301,17 @@ class TargetDeviceMetadata:
 
     def begin_forward(self):
         """Called inside target graph warmup/capture, or after eager prepare."""
-        if not self._tasks or self.executor.submission_in_flight:
+        if self.executor.submission_in_flight:
+            return
+        batch_descriptor = _forward_batch_descriptor()
+        if not self._tasks:
+            # An empty PCP rank replays a padded bucket whose captured
+            # in-graph waits still bind to the descriptor's frontiers even
+            # though the runtime builder produced no local tasks.
+            if batch_descriptor is not None:
+                self.executor.complete_frontiers(batch_descriptor)
             return
         self._deferred_pending = False
-        batch_descriptor = _forward_batch_descriptor()
         try:
             if batch_descriptor is None:
                 self.executor.submit(self._tasks)
