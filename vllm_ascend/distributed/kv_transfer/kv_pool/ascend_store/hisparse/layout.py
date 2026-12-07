@@ -22,11 +22,13 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
     BufferDescriptor,
     MemoryLocation,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import infer_group_block_sizes
 
 if TYPE_CHECKING:
     from vllm.config import LoadConfig, ModelConfig, VllmConfig
 
 _HISPARSE_POOL_KEY_NAMESPACE = "hisparse-ascendstore-v1"
+_CP_SPAN_POOL_KEY_NAMESPACE = "cp-span-v2"
 _HF_CONFIG_METADATA = frozenset({"_name_or_path", "transformers_version"})
 
 
@@ -84,7 +86,15 @@ def build_pool_key_namespace(
     """Build the external key namespace for the model and its cache layout."""
     model = vllm_config.model_config
     if not has_hisparse_cache_layout(config):
-        return model.model.rstrip("/").split("/")[-1]
+        name = model.model.rstrip("/").split("/")[-1]
+        groups = config.kv_cache_groups if config is not None else None
+        raw_sizes = infer_group_block_sizes(vllm_config.cache_config.block_size, groups)
+        sizes = infer_group_block_sizes(vllm_config.cache_config.block_size, groups, dcp_size=dcp_size)
+        if sizes != [size * dcp_size for size in raw_sizes]:
+            # Bulk objects can also contain state written at the old wrong
+            # token boundary. Layerwise backends bind their own namespace.
+            return f"{name}@{_CP_SPAN_POOL_KEY_NAMESPACE}"
+        return name
     assert config is not None
     speculative = vllm_config.speculative_config
     draft = speculative.draft_model_config if speculative is not None else None
