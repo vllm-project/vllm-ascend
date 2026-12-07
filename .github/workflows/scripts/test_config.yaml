@@ -89,6 +89,7 @@ skip_tests:
 # so this list no longer changes routing; it is kept as the canonical record
 # of the accuracy-critical suite.
 accuracy_tests:
+  - tests/e2e/pull_request/one_card/spec_decode/test_suffix.py
   - tests/e2e/pull_request/one_card/test_mla_prolog_head_padding.py
   - tests/e2e/pull_request/two_card/model_runner_v2/test_qwen3_8_lilicorr.py
   - tests/e2e/pull_request/two_card/model_runner_v2/test_qwen3_6_dflash.py
@@ -120,7 +121,7 @@ accuracy_tests:
 # for files whose name contains ``_310p``.
 # Patterns are evaluated longest first (most specific wins).
 runner_mapping:
-  # Suffix MRV2 model E2E uses the A3 ModelScope cache, not one_card's A2 default.
+  # Run the single-card Qwen3-1.7B suffix accuracy tests on A3.
   tests/e2e/pull_request/one_card/spec_decode/test_suffix\.py$:
     default: a3-2
   # CANN V2 QLI selection and graph replay require A5.
