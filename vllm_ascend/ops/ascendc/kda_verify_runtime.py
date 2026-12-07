@@ -41,18 +41,23 @@ class Toolchain:
 def find_toolchain() -> Toolchain | None:
     home = Path(envs.ASCEND_HOME_PATH or "/usr/local/Ascend/ascend-toolkit/latest").resolve()
     compiler = home / "bin/bisheng"
-    linker = home / "tools/bisheng_compiler/bin/ld.lld"
     if not compiler.is_file():
         executable = shutil.which("bisheng")
         if executable is None:
             return None
         compiler = Path(executable).resolve()
-        # The real binary lives in tools/bisheng_compiler/bin.
-        home = compiler.parents[3]
-        linker = compiler.with_name("ld.lld")
-    if not linker.is_file() or not (home / "asc/include/c_api/asc_simd.h").is_file():
-        return None
-    return Toolchain(home, compiler, linker)
+    # CANN layouts include both bin/bisheng wrappers and a compiler under
+    # tools/bisheng_compiler/bin. PATH can also contain a shallow wrapper;
+    # inspect candidate roots instead of assuming a fixed parent depth.
+    for candidate in dict.fromkeys((home, *compiler.parents)):
+        if not (candidate / "asc/include/c_api/asc_simd.h").is_file():
+            continue
+        linker = candidate / "tools/bisheng_compiler/bin/ld.lld"
+        if not linker.is_file():
+            linker = compiler.with_name("ld.lld")
+        if linker.is_file():
+            return Toolchain(candidate, compiler, linker)
+    return None
 
 
 def get_cube_core_count(device: torch.device) -> int:

@@ -6,9 +6,30 @@ import ctypes
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from vllm_ascend.ops.ascendc import kda_verify_runtime as runtime
+
+
+@pytest.mark.parametrize("compiler_path", ["bin/bisheng", "tools/bisheng_compiler/bin/bisheng"])
+def test_find_toolchain_accepts_installed_layouts(tmp_path, monkeypatch, compiler_path):
+    home = tmp_path / "cann"
+    compiler = home / compiler_path
+    header = home / "asc/include/c_api/asc_simd.h"
+    linker = home / "tools/bisheng_compiler/bin/ld.lld"
+    for path in (compiler, header, linker):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    monkeypatch.setattr(runtime.envs, "ASCEND_HOME_PATH", str(tmp_path / "missing"))
+    monkeypatch.setattr(runtime.shutil, "which", lambda _name: str(compiler))
+    assert runtime.find_toolchain() == runtime.Toolchain(home, compiler, linker)
+
+
+def test_shallow_path_wrapper_without_cann_headers_declines(tmp_path, monkeypatch):
+    monkeypatch.setattr(runtime.envs, "ASCEND_HOME_PATH", str(tmp_path / "missing"))
+    monkeypatch.setattr(runtime.shutil, "which", lambda _name: "/bisheng")
+    assert runtime.find_toolchain() is None
 
 
 def test_binary_cache_changes_with_specialization_and_source(tmp_path, monkeypatch):
