@@ -449,6 +449,14 @@ jobs:
             echo "ERROR: --module must be a lowercase tag fragment (letters, digits, hyphens)"
             exit 1
           fi
+          # The openEuler OS mark occupies the same tag position as --module, so
+          # allowing it here would publish an image whose tag collides with the
+          # openEuler variant (nightly-ci-<branch>-<target>-openeuler) and
+          # silently overwrite it.
+          if [ "$MODULE" = "openeuler" ]; then
+            echo "ERROR: --module 'openeuler' is reserved for the openEuler image variant"
+            exit 1
+          fi
 
           if [ -n "$BISECT_GOOD_COMMIT" ] &&
              ! [[ "$BISECT_GOOD_COMMIT" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
