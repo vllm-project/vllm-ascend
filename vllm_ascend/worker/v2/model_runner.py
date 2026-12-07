@@ -146,12 +146,13 @@ from vllm_ascend.worker.v2.attn_utils import (
 if not vllm_version_is("0.34.0"):
     from vllm_ascend.worker.v2.attn_utils import get_kv_cache_layer_configs
 from vllm_ascend.worker.v2.eplb import AscendEPLBController
+from vllm_ascend.worker.v2.idle import is_idle_dp_rank
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 from vllm_ascend.worker.v2.kv_connector import MambaCopyKVConnector, needs_mamba_state_copy_after_load
 from vllm_ascend.worker.v2.kvpp import KVPPRuntime
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.pp_transport import resolve_spec_pp_support
-from vllm_ascend.worker.v2.spec_decode import init_speculator
+from vllm_ascend.worker.v2.spec_decode import init_speculator, requires_producer_draft_dp_agreement
 from vllm_ascend.worker.v2.states import AscendRequestState
 from vllm_ascend.worker.v2.utils import (
     AscendV2KVBlockZeroer,
@@ -889,14 +890,8 @@ class NPUModelRunner(GPUModelRunner):
             self.vllm_config
         )
         transfer = getattr(self.vllm_config, "kv_transfer_config", None)
-        spec = getattr(self.vllm_config, "speculative_config", None)
-        draft = getattr(spec, "draft_model_config", None)
-        if (
-            getattr(transfer, "kv_role", None) == "kv_producer"
-            and getattr(getattr(draft, "hf_config", None), "model_type", None) == "qwen4_exp_mtp"
-        ):
-            from vllm_ascend.worker.v2.idle import is_idle_dp_rank
-
+        producer = getattr(transfer, "kv_role", None) == "kv_producer"
+        if producer and requires_producer_draft_dp_agreement(self.vllm_config):
             # The local-only shortcut cannot establish agreement about draft
             # collectives. All ranks must participate, including busy peers.
             skip_dp_metadata_sync = False
