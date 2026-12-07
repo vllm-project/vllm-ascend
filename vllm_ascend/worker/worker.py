@@ -1474,6 +1474,7 @@ class NPUWorker(GPUWorker):
                     uniform_decode=True,
                     num_active_loras=0,
                     skip_gdn_state_update=True,
+                    skip_eplb=True,
                 )
             self.synchronize_device()
         except Exception as exc:
