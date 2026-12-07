@@ -456,6 +456,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                 # x_active_mask handling to a convention the A2 operator does
                 # not implement.
                 HardwareCapability.CANN_MEGAMOE,
+                HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION,
             },
         ),
         AscendDeviceType.A3: HardwareProfile(

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import groupby
 from typing import Final
 
@@ -965,8 +965,27 @@ def get_qwen4_exp_kv_cache_groups(
     owners = _prepare_qsa_composite_groups(kv_cache_spec)
     if owners is None:
         return None
-    groups = get_default_groups(vllm_config, kv_cache_spec)
-    groups = _merge_qsa_composite_groups(groups, kv_cache_spec, *owners)
+    # Platform._align_hybrid_block_size only aligns the main FullAttentionSpec
+    # with MambaSpec. Upstream QSA side caches (CircularBufferSpec and
+    # QSACompressedKeyCache's MLAAttentionSpec) remain smaller than
+    # mamba_page_size; pad them here before upstream get_default_groups runs
+    # unify_kv_cache_spec_page_size (which rejects non-divisible MLA padding
+    # with NotImplementedError and would scale a circular buffer's block_size).
+    # No-op when specs are already padded.
+    mamba_page_size = max(
+        (spec.page_size_bytes for spec in kv_cache_spec.values() if isinstance(spec, MambaSpec)),
+        default=0,
+    )
+    aligned_specs = {
+        name: (
+            replace(spec, page_size_padded=mamba_page_size)
+            if isinstance(spec, AttentionSpec) and spec.page_size_bytes < mamba_page_size
+            else spec
+        )
+        for name, spec in kv_cache_spec.items()
+    }
+    groups = get_default_groups(vllm_config, aligned_specs)
+    groups = _merge_qsa_composite_groups(groups, aligned_specs, *owners)
     groups = _merge_mamba_state_groups(groups, len(owners[0]))
     logger.info(
         "Using Qwen4 cache grouping: %d main/compressed owners, %d raw circular owners, %d total cache groups",
