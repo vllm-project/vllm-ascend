@@ -1,0 +1,8 @@
+pr: 24924
+entries:
+  - category: breaking
+    text: >-
+      Renamed the bundled Sparse Flash MLA ACLNN operator to avoid CANN symbol
+      collisions. Direct ACLNN callers must include `aclnn_sparse_flash_mla_vllm.h`
+      and call `aclnnSparseFlashMlaVllmGetWorkspaceSize` and `aclnnSparseFlashMlaVllm`;
+      the PyTorch `torch.ops._C_ascend.npu_sparse_flash_mla` interface remains unchanged.
