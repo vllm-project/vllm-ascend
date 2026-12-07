@@ -40,23 +40,26 @@ def test_preserves_default_and_ignored_handlers():
     assert handlers == {signal.SIGTERM: signal.SIG_DFL, signal.SIGINT: signal.SIG_IGN}
 
 
-def test_leaves_unchanged_handlers_and_unknown_native_handlers_alone():
-    handlers = {signal.SIGTERM: object(), signal.SIGINT: None}
+def test_leaves_unknown_native_handlers_alone():
+    handlers = {signal.SIGTERM: signal.SIG_DFL, signal.SIGINT: None}
     with patch("signal.getsignal", side_effect=handlers.__getitem__), patch("signal.signal") as install:
         with preserve_termination_handlers():
             handlers[signal.SIGINT] = object()
-        install.assert_not_called()
+        install.assert_called_once_with(signal.SIGTERM, signal.SIG_DFL)
 
 
-def test_reinstalls_python_handler_even_when_registry_is_unchanged():
+@pytest.mark.parametrize("os_disposition", [signal.SIG_DFL, signal.SIG_IGN])
+def test_reinstalls_handlers_even_when_registry_is_unchanged(os_disposition):
     def handle_term(signum, frame):
         pass
 
-    handlers = {signal.SIGTERM: handle_term, signal.SIGINT: signal.SIG_DFL}
+    handlers = {signal.SIGTERM: handle_term, signal.SIGINT: os_disposition}
     with patch("signal.getsignal", side_effect=handlers.__getitem__), patch("signal.signal") as install:
         with preserve_termination_handlers():
             pass
-        install.assert_called_once_with(signal.SIGTERM, handle_term)
+        assert install.call_count == 2
+        install.assert_any_call(signal.SIGTERM, handle_term)
+        install.assert_any_call(signal.SIGINT, os_disposition)
 
 
 def test_non_main_thread_does_not_touch_process_handlers():
