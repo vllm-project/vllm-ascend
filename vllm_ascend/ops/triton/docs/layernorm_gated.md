@@ -13,7 +13,7 @@
   2. BASE processes one row tile per program. HOIST loads weight and optional bias once per program and reuses them in a grid-stride row loop.
   3. Normalize, apply affine transformation and optional gating, then store masked outputs and group-major statistics. LayerNorm masks padded columns before reduction and divides by the actual group width.
 - **Callers**: `AscendRMSNormGated` in `vllm_ascend/ops/layernorm.py` uses `LayerNormFn` to flatten leading dimensions, call this wrapper and restore the output shape. GDN output normalization flattens `[T,H_local,D_v]` to `[T*H_local,D_v]`; model heads are rows, not normalization groups. FLA's separately registered `FusedRMSNormGated` is a different path.
-- **Supported modes**: Ascend NPU forward inference, LayerNorm or RMSNorm, optional gate/bias and both gate orders. Recorded adaptive-route device validation uses Ascend910B3; graph replay and additional-device coverage remain pending.
+- **Supported modes**: Ascend NPU forward inference, LayerNorm or RMSNorm, optional gate/bias and both gate orders. Recorded adaptive-route device validation uses Ascend910B3, including a limited Qwen3.5-4B model capture/replay check; additional-device coverage remains pending.
 
 ## Parameters
 
@@ -84,7 +84,11 @@ TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 -m unittest discover -s tests/ut/ops -p 
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_layernorm_gated.py
 ```
 
-Reported B3 public-wrapper checks pass the numerical criteria and expected launches, including model-selected BASE/HOIST through BN8192. Full-width N8192 and column-tail N4097 cases include no-gate/no-bias HOIST/BM1 in all three activation dtypes. Tested-source attribution, performance results and remaining model-level validation are recorded in [PR #17602](https://github.com/vllm-project/vllm-ascend/pull/17602); compile-only checks are separate from device numerics.
+Reported B3 public-wrapper checks pass the numerical criteria and expected launches, including model-selected BASE/HOIST through BN8192. Full-width N8192 and column-tail N4097 cases include no-gate/no-bias HOIST/BM1 in all three activation dtypes. Compile-only checks are separate from device numerics; performance measurements retain their tested-source attribution.
+
+The finite model regression uses Qwen3.5-4B BF16/TP1 on B3 with v0.30.0, against the unmodified image implementation. Greedy outputs match token-for-token on the first 16 GSM8K test samples (zero-shot, thinking disabled, temperature 0, seed 0): all requests stop without truncation. This fixed-subset equivalence is the proposed model-regression criterion; benchmark scoring has not been performed. Limited eager and FULL_DECODE_ONLY model timing comparisons do not establish a stable end-to-end speedup.
+
+The graph diagnostic records the target kernel during capture and successful wrapper-level replay calls for batch sizes 1 and 16. Replay reuses the captured kernel configuration rather than rerunning the Python selector. Per-key equivalence to eager routing is not established. In-tree NPU CI/Nightly and broader device/workload coverage remain separate from these offline checks. See [PR #17602](https://github.com/vllm-project/vllm-ascend/pull/17602) for the submitted results and their scope.
 
 ## JIT specialization and recompilation
 
@@ -95,4 +99,6 @@ Reported B3 public-wrapper checks pass the numerical criteria and expected launc
 | `BLOCK_M`, `BLOCK_N` | Compile-time tile sizes derived from shape and resource estimates. |
 | `NORM_BEFORE_GATE`, `IS_RMS_NORM`, `ACTIVATION` | Compile-time mathematical modes; `swish`/`silu` share ID0, `sigmoid` uses ID1. |
 
-Changing only the launch grid does not create a specialization, but shape-dependent tile selection, compiler/target/source changes and cache state can require compilation. No autotuning or warmup registration is added. This is white-box analysis; workload-based startup/serving compilation counts and model-level accuracy/performance remain pending under the [Triton contribution guide](../../../../docs/source/developer_guide/contribution/triton_operators.md).
+Changing only the launch grid does not create a specialization, but shape-dependent tile selection, compiler/target/source changes and cache state can require compilation. No autotuning or warmup registration is added.
+
+The finite eager Qwen3.5-4B workload observed BASE/BM16/BN128 and HOIST/BM32/BN128 specializations. With a cold Triton cache, startup compiled HOIST once and the first request compiled BASE once; subsequent repeats and tested input-length/batch changes added no backend compilations. A new process using the same disk cache loaded both artifacts without backend compilation. These observations do not imply that all variants compile at startup or that arbitrary workloads cannot recompile; the [Triton contribution guide](../../../../docs/source/developer_guide/contribution/triton_operators.md) describes the reporting requirements.
