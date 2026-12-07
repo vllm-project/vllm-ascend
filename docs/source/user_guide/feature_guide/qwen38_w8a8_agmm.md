@@ -5,11 +5,15 @@ AllGather+Matmul。接线参考
 [PR #21715](https://github.com/vllm-project/vllm-ascend/pull/21715)，保留原有
 动态 W8A8 量化方法、列切分权重及 SP token 顺序。
 
-当前部署建议只开启量化 MMRS，保持 QKV AGMM 关闭。2026-12-07 已恢复此前
-误回滚的 MMRS 接入；两个配置项的默认值仍为 `false`，需按下面的配置显式选择。
-此前 MMRS 的高并发纯 Prefill 整模吞吐提升约 2%–3%；本次仅 QKV AGMM 的补测
-提升约 0.3%–0.6%，不足以支持默认开启。两次测试的设备和调度配置不同，不能
-将结果视为同配置对照或相加。FFN AGMM 继续不安装。
+两个配置项的默认值仍为 `false`，需按下面的配置显式选择。2026-12-07 已恢复
+此前误回滚的 MMRS 接入，FFN AGMM 继续不安装。
+
+随后在最新 A3 Nightly 的同一环境、同一负载下，完成仅 MMRS、仅 QKV AGMM、
+两者组合和首尾全关基线对照。并发 32、输入 2048–16384 时，MMRS 提升约
+2.4%–2.8%，AGMM 约 0.45%–0.56%，组合约 3.0%–3.3%；组合相对仅 MMRS
+额外提升约 0.47%–0.56%。完整数据、代码基线与精度限制见
+[最新四组 Prefill 报告](qwen38_w8a8_mmrs_prefill.md)。QKV AGMM 的整模增量较小，
+是否开启需按目标负载评估；本轮 smoke 的 logprobs 有差异，尚未通过完整任务精度评测。
 
 2026-12-04 将生产接线收窄为 QKV：FFN `gate_up_proj` 使用独立 AG 后
 QuantMatmul，`down_proj` 仍由原 MMRS 开关独立控制。GDN 输入投影保持原路径。
@@ -56,7 +60,7 @@ AG 与 RS 分别判断归属，不要求成对安装。collective 报错后直�
 --additional-config '{"enable_flashcomm1":true,"ascend_compilation_config":{"fuse_quantized_mm_reduce_scatter":true,"fuse_quantized_all_gather_mm":false}}'
 ```
 
-仅在需要对照测试时将 AGMM 设为 `true`。分别测试两个开关时保持其他参数一致。
+需要组合路径时将 AGMM 设为 `true`。分别测试两个开关时保持其他参数一致。
 日志 `Layer W8A8 AGMM fused path active for ...` 表示已选择融合分支。
 prefill 吞吐以真实权重、输出长度 1 的 input tokens/s、TTFT 和显存为准；
 日志和单算子结果不能代替端到端测量。
@@ -77,7 +81,7 @@ QKV 形状；模型测试覆盖仅 QKV AGMM、仅 MMRS、组合开关及 eager/d
 本路径沿用已有纯 prefill 判定，不使用未量化 PR 的 128-token 性能阈值，
 不宣称支持 FULL ACLGraph。NPU 正确性、真实权重 logprobs 与吞吐需分别验证。
 
-## 2026-12-07 补测与恢复范围
+## 2026-12-07 旧 r148 补测与恢复范围
 
 在 `199.203.1.3` 的 A3 同卡双 die、TP2、eager 环境中，使用真实
 Qwen3.8-27B-w8a8，关闭 MMRS 和 prefix cache，输出长度为 1，
@@ -89,6 +93,8 @@ token 相同，但 AGMM 相对基线存在 logprobs 差异，不能作为完整�
 MMRS 约 2%–3% 的收益来自此前的独立实验，见
 [MMRS Prefill 报告](qwen38_w8a8_mmrs_prefill.md)。本次代码恢复没有重跑测试、
 格式检查或模型评测，也没有修改服务器运行配置。
+此段记录恢复代码当时的状态；其后完成的新镜像四组测试见上述最新报告，
+与这里的旧 r148、`max_num_batched_tokens=16384` 实验分别报告。
 
 ## 原算子版本的验证记录
 
