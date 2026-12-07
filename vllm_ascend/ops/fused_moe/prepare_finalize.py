@@ -65,18 +65,19 @@ def _pad_scale_rows(pertoken_scale: torch.Tensor, target_rows: int) -> torch.Ten
     pad_rows = target_rows - pertoken_scale.shape[0]
     if pad_rows <= 0:
         return pertoken_scale
-    scale_pad = pertoken_scale.new_full((pad_rows, *pertoken_scale.shape[1:]), _SCALE_PAD_VALUE)
-    return torch.cat((pertoken_scale, scale_pad), dim=0)
+    pad_spec = [0, 0] * (pertoken_scale.dim() - 1) + [0, pad_rows]
+    return torch.nn.functional.pad(pertoken_scale, pad_spec, value=_SCALE_PAD_VALUE)
 
 
 def _neutralize_scale_padding(pertoken_scale: torch.Tensor, num_real_tokens: int) -> torch.Tensor:
     """Replace the scale rows produced for padding with the neutral value."""
     if num_real_tokens >= pertoken_scale.shape[0]:
         return pertoken_scale
-    scale_pad = pertoken_scale.new_full(
-        (pertoken_scale.shape[0] - num_real_tokens, *pertoken_scale.shape[1:]), _SCALE_PAD_VALUE
-    )
-    return torch.cat((pertoken_scale[:num_real_tokens], scale_pad), dim=0)
+    # ``pertoken_scale`` is freshly allocated by the quantizer and has no
+    # other consumer at this point, so overwrite the padding tail in place
+    # instead of allocating and concatenating a replacement tensor.
+    pertoken_scale[num_real_tokens:].fill_(_SCALE_PAD_VALUE)
+    return pertoken_scale
 
 
 class PrepareAndFinalize(ABC):

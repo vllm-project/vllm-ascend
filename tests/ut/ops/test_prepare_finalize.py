@@ -13,6 +13,8 @@ from vllm_ascend.ops.fused_moe.prepare_finalize import (
     PrepareAndFinalizeWithAll2All,
     PrepareAndFinalizeWithAllGather,
     PrepareAndFinalizeWithMC2,
+    _neutralize_scale_padding,
+    _pad_scale_rows,
 )
 from vllm_ascend.quantization.quant_type import QuantType
 
@@ -609,3 +611,24 @@ class TestAllGatherActivationPrequant(unittest.TestCase):
                 self.int_quant.assert_not_called()
                 self.mx_quant.assert_not_called()
                 self.assertEqual(self.moe_config.dp_group.all_gather.call_count, 2)
+
+
+class TestScalePaddingHelpers(unittest.TestCase):
+    def test_pad_scale_rows_uses_neutral_value(self):
+        scale_1d = torch.tensor([0.5, 0.25], dtype=torch.float32)
+        torch.testing.assert_close(_pad_scale_rows(scale_1d, 4), torch.tensor([0.5, 0.25, 1.0, 1.0]))
+
+        scale_2d = torch.tensor([[0.5], [0.25]], dtype=torch.float32)
+        torch.testing.assert_close(_pad_scale_rows(scale_2d, 3), torch.tensor([[0.5], [0.25], [1.0]]))
+
+        already_long_enough = torch.tensor([1.0])
+        self.assertIs(_pad_scale_rows(already_long_enough, 1), already_long_enough)
+
+    def test_neutralize_scale_padding_overwrites_tail_in_place(self):
+        scale = torch.tensor([0.5, 0.25, 0.0, 0.0], dtype=torch.float32)
+        neutralized = _neutralize_scale_padding(scale, 2)
+        torch.testing.assert_close(neutralized, torch.tensor([0.5, 0.25, 1.0, 1.0]))
+        self.assertIs(neutralized, scale)
+
+        no_padding = torch.tensor([0.5])
+        self.assertIs(_neutralize_scale_padding(no_padding, 1), no_padding)
