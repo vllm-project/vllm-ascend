@@ -3187,21 +3187,25 @@ def test_m3_impls_provide_update_graph_params_protocol():
         assert params["speculative_config"].default is None
 
 
+@pytest.mark.parametrize("prequantized", [False, True])
 def test_sparse_attn_decode_npu_uses_fp8_inputs_without_unsupported_scales(
     mock_gbsa_ops: tuple[MagicMock, MagicMock],
     monkeypatch: pytest.MonkeyPatch,
+    prequantized: bool,
 ) -> None:
     monkeypatch.setattr(
         msa_m3_npu_module, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5)
     )
     q = torch.tensor([[[500.0, -500.0, 1.0, -1.0]]], dtype=torch.bfloat16)
+    if prequantized:
+        q = q.float().clamp(-448, 448).to(torch.float8_e4m3fn)
     kv_cache = torch.zeros(2, 1, 128, 1, 4, dtype=torch.float8_e4m3fn)
     topk_idx = torch.tensor([[[0]]], dtype=torch.int32)
     select_num_idx = torch.ones(1, 1, dtype=torch.int32)
     block_table = torch.zeros(1, 1, dtype=torch.int32)
     seq_lens = torch.ones(1, dtype=torch.int32)
     dequant_scale = torch.ones((1, 1, 1, 1), dtype=torch.float32)
-    output = torch.empty_like(q)
+    output = torch.empty(q.shape, dtype=torch.bfloat16)
     metadata = torch.empty(1024, dtype=torch.int32)
     gbsa_metadata_op, gbsa_attention_op = mock_gbsa_ops
     gbsa_metadata_op.return_value = metadata
@@ -3235,6 +3239,8 @@ def test_sparse_attn_decode_npu_uses_fp8_inputs_without_unsupported_scales(
     assert args[0].dtype == torch.float8_e4m3fn
     assert args[1].dtype == torch.float8_e4m3fn
     assert args[2].dtype == torch.float8_e4m3fn
+    if prequantized:
+        assert args[0] is q
     assert torch.equal(args[4], select_num_idx)
     assert kwargs["quant_mode"] == 5
     assert kwargs["softmax_precision"] == 1
@@ -3243,6 +3249,14 @@ def test_sparse_attn_decode_npu_uses_fp8_inputs_without_unsupported_scales(
     assert "v_dequant_scale" not in kwargs
     assert kwargs["attention_out_dtype"] == torch.bfloat16
     assert torch.equal(output, torch.ones_like(output))
+
+
+def test_prequantized_fp8_query_bypasses_clamp_and_preserves_storage():
+    query = torch.tensor([-448.0, -1.0, 0.0, 1.0, 448.0]).to(torch.float8_e4m3fn)
+    with patch.object(torch.Tensor, "clamp", side_effect=AssertionError("FP8 clamp must not run")):
+        actual = msa_m3_npu_module._to_fp8_e4m3(query)
+    assert actual is query
+    assert actual.data_ptr() == query.data_ptr()
 
 
 @patch.object(torch.ops._C_ascend, "npu_sparse_attention_score_prefill", create=True)

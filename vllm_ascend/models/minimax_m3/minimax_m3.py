@@ -551,6 +551,8 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             self.num_idx_heads,
             self.q_norm.variance_epsilon,
             index_packed=index_qk,
+            # Prefill consumers retain their existing BF16 query contract.
+            query_fp8=main_meta.num_prefills == 0 and key_cache.dtype == torch.float8_e4m3fn,
         )
         topk_idx = self.indexer(index_query)
         self.impl.forward(self, query, self.kv_cache, topk_idx, attn_output)

@@ -22,7 +22,8 @@
 | `key_cache`, `value_cache` | Output | Main cache `[num_blocks, block_size, heads, head_dim]` | bfloat16 or float8_e4m3fn |
 | `index_cache` | Output | Index cache `[num_blocks, block_size, head_dim]` | bfloat16 or float8_e4m3fn |
 | `slot_mapping`, `index_slot_mapping` | Input | Independent main and index slots. Negative slots are not written | integer |
-| query, index query | Output | Materialized queries only | bfloat16 / index cache dtype |
+| `query_fp8` | Attribute | Saturate and store the main query as FP8; defaults to false | bool |
+| query, index query | Output | Main query follows `query_fp8`; index query follows its cache | bfloat16 or float8_e4m3fn / index cache dtype |
 
 ## Constraints
 
@@ -31,6 +32,8 @@
 - Cache writes use the actual tensor strides, including block padding.
 - Slots outside `num_actual_tokens`, and negative slots, do not update a cache. The caller must keep valid slots in range and must not write the same destination twice in one call.
 - Normalization accumulates in FP32 and rounds back to BF16 before RoPE. Main K is rounded to the model dtype before the cache store. FP8 E4M3 caches are clamped to ±448 before the store.
+- FP8 main-query output preserves the former post-RoPE BF16 rounding, then clamps to ±448 before the E4M3 store. The production caller enables it only for pure Decode with an actual FP8 main cache. Prefill and mixed batches retain BF16 queries. Index-query dtype and all cache writes are independent of this option.
+- The GBSA wrapper reuses an already-FP8 query without another clamp or cast. This is independent of the compiler `fuse_qknorm_rope` pass.
 - A forward without attention metadata only zeroes the attention output and does not touch the cache.
 - No new environment variable. MoE, FlashComm, and speculative-decoding policy are unchanged.
 
@@ -80,3 +83,9 @@ The 8/16-head cases cover 1, 4, 8, 16, 32, 64, 128, 192, 256 and 512 tokens with
 5392 cache blocks. JSON records and JUnit properties include both timings and
 the percentage change; no hardware-independent microsecond threshold is imposed.
 Performance coverage lives in e2e rather than a separate `benchmarks/` script.
+
+FP8-query tests compare the fused output byte-for-byte with the original BF16
+query followed by native clamp and cast. They also check unchanged index query,
+cache writes, saturation, empty/padded inputs, and graph replay with changed
+positions. The `QUERY_FP8` constexpr and query pointer dtype introduce two
+intentional output variants; request counts remain runtime bounds.
