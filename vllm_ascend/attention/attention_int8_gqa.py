@@ -121,25 +121,7 @@ def qfa_int8_paged_cache_views(
     if base_offset % 4:
         raise ValueError("QFA INT8 raw cache base offset must be 4-byte aligned for the FP32 descale view.")
 
-    def _strided_view(shape, offset_bytes, elem_dtype, elem_size):
-        # Per-axis strides in elements: dims 1.. contiguous, dim0 = packet pitch.
-        tail = []
-        inner = 1
-        for dim in reversed(shape[1:]):
-            tail.append(inner)
-            inner *= dim
-        tail.reverse()
-        strides = (pitch // elem_size, *tail)
-        # ``as_strided`` takes an absolute offset in ``elem_dtype`` units,
-        # while the base and section offsets are both in bytes: combine in
-        # bytes, then convert once.
-        storage_offset = (base_offset + offset_bytes) // elem_size
-        return torch.as_strided(
-            raw_tensor.view(torch.uint8).view(elem_dtype),
-            shape,
-            strides,
-            storage_offset=storage_offset,
-        )
+    from vllm_ascend.worker.utils import make_page_strided_cache_view
 
     nz_shape = (
         num_kernel_blocks,
@@ -150,9 +132,9 @@ def qfa_int8_paged_cache_views(
     )
     kd_shape = (num_kernel_blocks, num_kv_heads, block_size, 1)
     return (
-        _strided_view(nz_shape, 0, torch.int8, 1),  # K payload
-        _strided_view(kd_shape, k_elems, torch.float32, 4),  # K descale
-        _strided_view(nz_shape, k_elems + 4 * kd_elems, torch.int8, 1),  # V payload
+        make_page_strided_cache_view(raw_tensor, nz_shape, torch.int8, pitch, 0),
+        make_page_strided_cache_view(raw_tensor, kd_shape, torch.float32, pitch, k_elems),
+        make_page_strided_cache_view(raw_tensor, nz_shape, torch.int8, pitch, k_elems + 4 * kd_elems),
     )
 
 
@@ -368,7 +350,11 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         # fused npu_quantize replaces the manual round/clamp/cast chain
         # (probe-verified bit-exact on in-range values; out-of-range tokens
         # saturate to the int8 domain edge instead of the +/-127 clamp).
-        v_scale = self._layer_v_scale(attn_metadata)
+        # forward resolves the scale once and passes it here; a bare caller
+        # without one falls back to the per-layer resolution.
+        v_scale = kwargs.get("v_scale")
+        if v_scale is None:
+            v_scale = self._layer_v_scale(None)
         v_int8 = torch_npu.npu_quantize(value[:num_actual_tokens], v_scale, None, torch.int8, axis=1, div_mode=True)
 
         slot_mapping = attn_metadata.slot_mapping[:num_actual_tokens]
@@ -390,14 +376,13 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         notify_kv_cache_written()
         return query, key, value, output
 
-    def _layer_v_scale(self, attn_metadata: AscendMetadata) -> torch.Tensor:
-        """Static per-head V scale for the current layer.
+    def _layer_v_scale(self, layer) -> torch.Tensor:
+        """Static per-head V scale for the given attention layer.
 
         Reads layer.v_cache_scale (the fa_v.scale calibration channel) and
         falls back to a capture-safe cached ones tensor when the checkpoint
         carries no calibrated keys.
         """
-        layer = getattr(attn_metadata, "qfa_int8_current_layer", None)
         scale = getattr(layer, "v_cache_scale", None) if layer is not None else None
         if scale is not None and scale.numel() == self.num_kv_heads:
             return scale.data.to(torch.float32)
@@ -435,9 +420,6 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
                 f"A3 QFA INT8 requires a (k, k_descale, v) packet cache tuple, got length {len(kv_cache)}."
             )
 
-        # Expose the layer for the write path's V scale resolution.
-        attn_metadata.qfa_int8_current_layer = layer
-
         num_tokens = attn_metadata.num_actual_tokens
         if num_tokens <= 0:
             return output
@@ -447,10 +429,14 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         # singleton exists only for Mooncake's per-block shape dispatch.
         k_descale = k_descale_4d.squeeze(-1)
 
+        # One resolution per step: the write path and the attention call
+        # consume the same per-layer V scale.
+        v_scale = self._layer_v_scale(layer)
+
         # KV-sharing consumer layers reuse another layer's cache; writing
         # their (dummy) K/V would corrupt the shared slots.
         if key is not None and value is not None and self.kv_sharing_target_layer_name is None:
-            self.reshape_and_cache(query, key, value, kv_cache, attn_metadata, output)
+            self.reshape_and_cache(query, key, value, kv_cache, attn_metadata, output, v_scale=v_scale)
 
         # Attention on the quantized cache.
         import flashinfer
@@ -458,7 +444,6 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         q_int8, q_descale = torch_npu.npu_dynamic_quant(query[:num_tokens], dst_type=torch.int8)
         q_descale_nt = q_descale.t().contiguous()  # NT: (Q_N, Q_T)
 
-        v_scale = self._layer_v_scale(attn_metadata)
         p_scale = self._capture_safe_constants(query.device)
 
         cu_seqlens_q, seqused_kv = self._step_lengths(attn_metadata, num_tokens)
