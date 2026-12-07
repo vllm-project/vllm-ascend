@@ -10,7 +10,88 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 from vllm.v1.worker.workspace import WorkspaceManager
 
-from vllm_ascend.models.qwen4_exp import qsa_dcp
+from vllm_ascend.models.qwen4_exp import qsa, qsa_dcp
+
+
+@pytest.mark.parametrize("layout", ["paired", "padded", "separate"])
+def test_main_page_pack(monkeypatch, layout):
+    manager = WorkspaceManager(torch.device("cpu"))
+    monkeypatch.setattr(qsa_dcp, "current_workspace_manager", lambda: manager)
+    monkeypatch.setattr(qsa_dcp, "get_dcp_group", lambda: SimpleNamespace(world_size=2))
+    # A layer can start partway through a shared allocation.
+    planes = 3 if layout == "padded" else 2
+    slab = torch.arange(6 * planes * 8, dtype=torch.uint8).view(6, planes, 4, 1, 2)[1:]
+    key, value = slab[:, 0], slab[:, 1]
+    if layout == "separate":
+        value = slab.clone()[:, 1]
+        value.add_(1)
+    blocks = torch.tensor([4, 0, 0, 2])
+    ids = torch.cat((blocks * 2, blocks * 2 + 1))
+    batch = qsa_dcp.QSAGatherBatch(blocks, [], 4, 4, ids)
+    expected = torch.cat((key[blocks], value[blocks]))
+
+    def gather(send, group, *, output, async_op):
+        torch.testing.assert_close(send, expected)
+        return output, None
+
+    monkeypatch.setattr(qsa_dcp, "all_gather_async", gather)
+    with patch.object(torch, "index_select", wraps=torch.index_select) as select:
+        batch.gather(key, value)
+    assert select.call_count == (1 if layout == "paired" else 2)
+    if layout == "paired":
+        source = select.call_args.args[0]
+        assert source.is_contiguous() and source.data_ptr() == key.data_ptr()
+
+
+@pytest.mark.parametrize("interleave", [2, 4])
+def test_topk_overlaps_first_main_gather(monkeypatch, interleave):
+    manager = WorkspaceManager(torch.device("cpu"))
+    monkeypatch.setattr(qsa_dcp, "current_workspace_manager", lambda: manager)
+    monkeypatch.setattr(qsa_dcp, "get_dcp_group", lambda: SimpleNamespace(world_size=2))
+    for components in (1, 2):
+        qsa_dcp._workspace(2, 2, interleave, 4, components, 1, 1, torch.int32, 2)
+    manager.lock()
+    calls = []
+
+    def gather(send, group, *, output, async_op):
+        def finish():
+            calls.append("wait")
+            output.copy_(send.repeat(2, 1, 1, 1))
+
+        if async_op:
+            calls.append("start")
+            return output, SimpleNamespace(wait=finish)
+        calls.append("compressed" if send.shape[0] == 1 else "main")
+        output.copy_(send.repeat(2, 1, 1, 1))
+        return output, None
+
+    def select(query, keys, view, topk, ratio, out):
+        calls.append("topk")
+        out.copy_(keys[0, 0, 0, 0])
+
+    monkeypatch.setattr(qsa_dcp, "all_gather_async", gather)
+    monkeypatch.setattr(qsa, "qsa_select_paged_tokens_lightning_v2", select)
+    monkeypatch.setattr(qsa, "qsa_gbsa_attention", lambda *args, **kwargs: calls.append("gbsa"))
+    view = SimpleNamespace(block_table=torch.zeros(1, 1), query_start_loc=torch.arange(2))
+    batches = [
+        qsa_dcp.QSAGatherBatch(torch.tensor([i]), [(slice(0, 1), slice(i, i + 1), view)], interleave, 2)
+        for i in range(2)
+    ]
+    cache = torch.arange(8, dtype=torch.int32).reshape(2, 4, 1, 1)
+    indexer = SimpleNamespace(
+        compressed_key_cache=SimpleNamespace(kv_cache=cache), token_topk=4, compress_ratio=4, skip_topk=False
+    )
+    query = torch.zeros(2, 1, 1)
+    out = torch.empty(2, 4, dtype=torch.int32)
+    topk = qsa.AscendQSAIndexer._prepare_dcp_topk(indexer, query, batches, out)
+    layer = SimpleNamespace(indexer=indexer, topk_indices_buffer=out)
+    metadata = SimpleNamespace(qsa_dcp_batches=batches, num_actual_tokens=2, max_query_len=2)
+    kv = (cache + 10, cache + 20)
+    qsa.AscendQSAImpl._dispatch_qsa(
+        None, layer, query, kv, metadata, query.clone(), torch.zeros(2), torch.arange(2), torch.ones(1), topk
+    )
+    assert calls == ["compressed", "topk", "compressed", "start", "topk", "wait", "gbsa", "main", "gbsa"]
+    assert out[:, 0].tolist() == [0, 4]
 
 
 def _check_gather(rank, interleave, ratio, pure_decode):
@@ -60,7 +141,9 @@ def _check_gather(rank, interleave, ratio, pure_decode):
     assert len(plans) > 1
     seen = []
     for plan in plans:
-        gathered = plan.gather(*caches)
+        # A rank without local queries still participates synchronously.
+        topk = (lambda: None) if ratio == 1 and plan.views and not pure_decode else None
+        gathered = plan.gather(*caches, topk=topk)
         for rows, tokens, view in plan.views:
             seen.extend(range(rows.start, rows.stop))
             for row, request in enumerate(local[rows]):
