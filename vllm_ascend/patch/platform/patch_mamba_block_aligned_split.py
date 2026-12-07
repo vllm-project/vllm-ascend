@@ -39,11 +39,7 @@ import inspect
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.request import Request
 
-from vllm_ascend.utils import vllm_version_is
-
-if not vllm_version_is("0.34.0"):
-    from vllm.v1.kv_cache_interface import get_reusable_prefix_length
-
+from vllm_ascend.hisparse import supports_pooled_hisparse
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import (
     _skips_eagle_block_drop,
 )
@@ -51,6 +47,7 @@ from vllm_ascend.patch.platform.patch_mamba_config import (
     _get_sparse_index_kpool,
     _using_kv_store,
 )
+from vllm_ascend.utils import vllm_version_is
 
 _EXPECTED_PARAMETERS = (
     "self",
@@ -106,12 +103,21 @@ def _mamba_block_aligned_split(
     the split off would only erase cacheable hit length.
     """
     kv_transfer_config = self.vllm_config.kv_transfer_config
+    local_pooled_hisparse = getattr(
+        kv_transfer_config, "kv_connector", None
+    ) == "HiSparseConnector" and supports_pooled_hisparse(self.vllm_config)
+    legacy_scheduler = vllm_version_is("0.34.0")
+    if not legacy_scheduler and not local_pooled_hisparse:
+        return _original_mamba_block_aligned_split(
+            self, request, num_new_tokens, num_new_local_computed_tokens, num_external_computed_tokens
+        )
     # Extra verifier or asynchronous output rows need an unsplit window.
     # Ordinary prefills must still stop at reusable checkpoints.
     num_computed_tokens = request.num_computed_tokens + num_new_local_computed_tokens + num_external_computed_tokens
     remaining_tokens = max(request.num_tokens - num_computed_tokens, 0)
     if (
         kv_transfer_config is not None
+        and not local_pooled_hisparse
         and kv_transfer_config.is_kv_consumer
         and num_computed_tokens > 0
         and num_new_tokens > remaining_tokens
@@ -128,14 +134,13 @@ def _mamba_block_aligned_split(
             request.num_tokens - 1,
         ):
             block_size = self.block_size
-            if vllm_version_is("0.34.0"):
-                last_cache_position = request.num_tokens - request.num_tokens % block_size
-                if self.use_eagle and not _skips_eagle_block_drop(kv_transfer_config):
-                    last_cache_position = max(last_cache_position - block_size, 0)
-            else:
-                last_cache_position = get_reusable_prefix_length(
-                    request.num_tokens, self.num_hash_lookahead_tokens, alignment_tokens=block_size
-                )
+            last_cache_position = request.num_tokens - request.num_tokens % block_size
+            # Pooled HiSparse mirrors local prefill pages across the final checkpoint.
+            if not local_pooled_hisparse and self.use_eagle and not _skips_eagle_block_drop(kv_transfer_config):
+                last_cache_position = max(last_cache_position - block_size, 0)
+            if not legacy_scheduler and (offset := num_computed_tokens % block_size):
+                # Native Core must publish the first checkpoint after a short chunk.
+                num_new_tokens = min(num_new_tokens, block_size - offset)
             scheduled_end = num_computed_tokens + num_new_tokens
             if scheduled_end < last_cache_position:
                 chunked_tokens = num_new_tokens // block_size * block_size
@@ -155,7 +160,7 @@ def _mamba_block_aligned_split(
                     num_new_tokens = replay_boundary - num_computed_tokens
         return num_new_tokens
 
-    if not vllm_version_is("0.34.0") or not _skips_eagle_block_drop(kv_transfer_config):
+    if not legacy_scheduler or not _skips_eagle_block_drop(kv_transfer_config):
         return _original_mamba_block_aligned_split(
             self,
             request,
