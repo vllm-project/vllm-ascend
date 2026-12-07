@@ -311,15 +311,14 @@ Force-cancel all workflow runs on the current PR commit. This cancels runs direc
 
 ### `/ai-review` family
 
-Trigger and manage the AI review agent on a pull request. An allowlisted
-maintainer starts review by applying `ai-review`; the PR author does not
-need to be allowlisted. See [AI Code Review](ai-review.md).
+An allowlisted operator starts AI review by applying the `ai-review` label.
+The PR author or a listed operator can then request another round. See [AI Code Review](ai-review.md).
 
 | Command | Effect |
 |---|---|
 | `/ai-review explanation` | Request one review of the latest code, using the supplied explanation and existing findings |
-| `/ai-review-waive F003 reason` or `/ai-review-waive all reason` | Waive the selected open findings for the reviewed commit, update their inline annotations and recalculate the result without calling the model (maintainer only) |
-| `/ai-review-stop` | Stop review and remove the review labels; reapply `ai-review` to restart (maintainer only) |
+| `/ai-review-waive F003 reason` or `/ai-review-waive all reason` | Waive the selected open findings for the reviewed commit, update their inline annotations and recalculate the result without calling the model (allowlisted operators only) |
+| `/ai-review-stop` | Stop review and remove the review labels; reapply `ai-review` to restart (allowlisted operators only) |
 
 Use new top-level PR comments; inline replies do not trigger these commands.
 The bot appends feedback and the Actions link directly to your command
@@ -364,8 +363,8 @@ use the general dispatcher flow:
 | `/revert` | PR author, or users with triage+ permission on the repository |
 | `/nightly` | Users with triage+ permission on the repository only |
 | `/download` | Users with triage+ permission on the repository only |
-| `/ai-review` | PR author or users with write permission, while `ai-review` is enabled |
-| `/ai-review-waive` | Users with write permission on the repository |
-| `/ai-review-stop` | Users with write permission on the repository |
+| `/ai-review` | PR author or allowlisted operators, while `ai-review` is enabled |
+| `/ai-review-waive` | Allowlisted operators |
+| `/ai-review-stop` | Allowlisted operators |
 
-Permission is verified via the GitHub API (`repos/{owner}/{repo}/collaborators/{user}/permission`).
+Commands that require a repository role verify it via the GitHub API (`repos/{owner}/{repo}/collaborators/{user}/permission`).
