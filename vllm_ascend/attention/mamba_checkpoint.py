@@ -12,7 +12,18 @@ def build_mamba_prefill_checkpoints(
     prefill_rows: list[int],
     targets: dict[int, tuple[int, int]] | None,
 ) -> MambaPrefillCheckpointMetadata | None:
-    """Build checkpoint metadata for native and dedicated destinations in active prefill row order."""
+    """Build checkpoint metadata for native and dedicated destinations in active prefill row order.
+
+    Example: merge native and explicit destinations in prefill_rows order.
+    Each pair is (query-relative offset, physical block ID)::
+
+        batch row    native       explicit     output (prefill index)
+            1        (128, 11)    --        -> (128, 11)  [0]
+            3        --           (640, 42) -> (640, 42)  [1]
+
+        checkpoint_offsets = [128, 640]
+        state_indices      = [ 11,  42]
+    """
     if targets and len(targets) == len(prefill_rows):
         return bind_mamba_prefill_checkpoint_blocks(common, prefill_rows, None, targets)
 
@@ -32,7 +43,22 @@ def bind_mamba_prefill_checkpoint_blocks(
     native: MambaPrefillCheckpointMetadata | None,
     targets: dict[int, tuple[int, int]],
 ) -> MambaPrefillCheckpointMetadata:
-    """Bind physical destinations without changing block-table row addressing."""
+    """Bind physical destinations without changing block-table row addressing.
+
+    Example: prefill_rows=[1, 3], targets={3: (640, 42)}::
+
+        batch row:          1       3
+                            |       |
+        prefill index:      0       1  <- write offsets[1]=640, page_ids[1]=42
+
+        row 3 query:     1280                    1920       2048
+                           |------ 640 tokens -----|--- 128 --|
+                                                   |
+                                            checkpoint -> block 42
+
+    The query starts at 1280, so the offset at 1920 is 640. Row 1 keeps
+    its native destination at prefill index 0.
+    """
     if not targets.keys() <= set(prefill_rows):
         raise RuntimeError("Mamba prefill checkpoint target has no active prefill row")
     device = common.query_start_loc.device
