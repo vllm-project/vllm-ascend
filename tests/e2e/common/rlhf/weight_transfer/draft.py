@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeAlias
 
@@ -99,14 +99,15 @@ def collect_draft_observation(
     """Observe every worker's parameters, derived state and draft proposals."""
     metrics_before = draft_metrics(server)
     signature, draft_outputs = [], []
-    for prompt in case.prompts:
-        _worker_results(server, "start_draft_output_capture", tensor_parallel_size)
-        try:
-            signature.extend(generation_signature(server.get_client(), case.id, prompts=(prompt,)))
-        finally:
-            outputs = _worker_results(server, "finish_draft_output_capture", tensor_parallel_size)
-        assert all(outputs), "No draft proposal was captured on one or more workers"
-        draft_outputs.append(outputs)
+    with server.get_client() as client:
+        for prompt in case.prompts:
+            _worker_results(server, "start_draft_output_capture", tensor_parallel_size)
+            try:
+                signature.extend(generation_signature(client, case.id, prompts=(prompt,)))
+            finally:
+                outputs = _worker_results(server, "finish_draft_output_capture", tensor_parallel_size)
+            assert all(outputs), "No draft proposal was captured on one or more workers"
+            draft_outputs.append(outputs)
 
     # Random weights need not have a useful acceptance rate, but the real draft
     # must participate and produce tokens before target verification.
@@ -171,19 +172,11 @@ def run_draft_weight_transfer(
         "ASCEND_RT_VISIBLE_DEVICES": server_visible_devices(inference_device_index, tensor_parallel_size),
     }
 
-    # Every TP worker must release its previous model before starting the next
-    # cold reference or live server; otherwise one busy rank can fail admission.
-    def wait_for_workers() -> None:
+    @contextmanager
+    def start_server(source, *, live=False):
+        # Gate every TP worker and keep cold/live launch settings identical.
         for rank in range(tensor_parallel_size):
             wait_for_free_device_memory(inference_device_index + rank, 0.2)
-
-    references = {}
-    for role, source in (
-        ("draft-1", first_draft_updated),
-        ("target", target_updated),
-        ("draft-2", second_draft_updated),
-    ):
-        wait_for_workers()
         port = get_open_port()
         with (
             fixed_startup_checkpoint(source) as checkpoint,
@@ -194,7 +187,7 @@ def run_draft_weight_transfer(
                     speculative_case,
                     port,
                     enforce_eager=enforce_eager,
-                    live=False,
+                    live=live,
                     backend=backend,
                     tensor_parallel_size=tensor_parallel_size,
                 ),
@@ -203,39 +196,27 @@ def run_draft_weight_transfer(
                 env_dict=env_dict,
             ) as server,
         ):
+            yield server
+
+    references = {}
+    for role, source in (
+        ("draft-1", first_draft_updated),
+        ("target", target_updated),
+        ("draft-2", second_draft_updated),
+    ):
+        with start_server(source) as server:
             _, references[role], _ = collect_draft_observation(server, case, tensor_parallel_size=tensor_parallel_size)
             (tmp_path / f"{role}-reference.json").write_text(json.dumps(references[role], indent=2))
 
-    wait_for_workers()
-    port = get_open_port()
     with (
-        fixed_startup_checkpoint(initial_source) as initial_path,
-        rlhf_server(
-            initial_path,
-            vllm_serve_args=draft_serve_args(
-                Path(initial_path),
-                speculative_case,
-                port,
-                enforce_eager=enforce_eager,
-                live=True,
-                backend=backend,
-                tensor_parallel_size=tensor_parallel_size,
-            ),
-            server_host="127.0.0.1",
-            server_port=port,
-            env_dict=env_dict,
-        ) as server,
+        start_server(initial_source, live=True) as server,
         transfer_context(server, updates) as send_update,
     ):
-        graph_capture_started = False
+        architectures = _worker_results(server, "draft_model_architecture", tensor_parallel_size)
+        assert all(name.endswith(speculative_case.draft_architecture) for name in architectures), architectures
+        if not enforce_eager:
+            previous_graph_execution = _worker_results(server, "start_graph_execution_capture", tensor_parallel_size)
         try:
-            architectures = _worker_results(server, "draft_model_architecture", tensor_parallel_size)
-            assert all(name.endswith(speculative_case.draft_architecture) for name in architectures), architectures
-            if not enforce_eager:
-                previous_graph_execution = _worker_results(
-                    server, "start_graph_execution_capture", tensor_parallel_size
-                )
-                graph_capture_started = True
             before, _, original_runtime = collect_draft_observation(
                 server, case, tensor_parallel_size=tensor_parallel_size, capture_graphs=not enforce_eager
             )
@@ -293,5 +274,5 @@ def run_draft_weight_transfer(
                     f"{speculative_case.id}: {role} update {update_round} changed parameter storage"
                 )
         finally:
-            if graph_capture_started:
+            if not enforce_eager:
                 _worker_results(server, "finish_graph_execution_capture", tensor_parallel_size)

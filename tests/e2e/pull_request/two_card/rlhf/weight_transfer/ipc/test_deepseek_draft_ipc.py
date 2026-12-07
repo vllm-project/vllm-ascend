@@ -19,4 +19,4 @@ pytestmark = pytest.mark.skip(reason="DeepSeek draft IPC coverage is pending nat
     ],
 )
 def test_npu_ipc_draft_then_target_update(tmp_path, monkeypatch, speculative_case):
-    run_draft_npu_ipc_weight_transfer(tmp_path, monkeypatch, enforce_eager=False, speculative_case=speculative_case)
+    run_draft_npu_ipc_weight_transfer(tmp_path, monkeypatch, speculative_case)

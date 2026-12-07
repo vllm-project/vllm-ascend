@@ -16,19 +16,21 @@ from tests.e2e.common.rlhf.weight_transfer import npu_ipc
 UPDATE_PLAN = (("draft", 101), ("target", 202), ("draft", 303))
 
 
-def test_draft_ipc_enables_handle_deserialization_for_server(monkeypatch, tmp_path):
+def test_draft_ipc_sets_serialization_and_graph_mode(monkeypatch, tmp_path):
     monkeypatch.setattr(npu_ipc.torch.npu, "device_count", lambda: 2)
     monkeypatch.setattr(npu_ipc, "INFERENCE_DEVICE_INDEX", 0)
     observed = []
     monkeypatch.setattr(
         npu_ipc,
         "run_draft_weight_transfer",
-        lambda *args, **kwargs: observed.append(os.environ["VLLM_ALLOW_INSECURE_SERIALIZATION"]),
+        lambda *args, **kwargs: observed.append(
+            (os.environ["VLLM_ALLOW_INSECURE_SERIALIZATION"], kwargs["enforce_eager"])
+        ),
     )
 
-    npu_ipc.run_draft_npu_ipc_weight_transfer(tmp_path, monkeypatch, True, object())
+    npu_ipc.run_draft_npu_ipc_weight_transfer(tmp_path, monkeypatch, object())
 
-    assert observed == ["1"]
+    assert observed == [("1", False)]
 
 
 @pytest.fixture

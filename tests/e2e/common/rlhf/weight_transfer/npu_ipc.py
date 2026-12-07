@@ -225,6 +225,16 @@ def _create_draft_ipc_trainer(client, source, *, rank: int):
     )
 
 
+def _send_draft_ipc_update(client, engine, role, source):
+    client.is_draft = role == "draft"
+    engine.source = source
+    # Both producers export from their local NPU before generation resumes.
+    dist.barrier()
+    engine.send_weights()
+    torch.npu.empty_cache()
+    dist.barrier()
+
+
 def _draft_ipc_trainer_peer(local_rank, speculative_case, update_plan, server_url, rendezvous):
     """Export matching payloads from the second rollout worker's physical NPU."""
     rank = local_rank + 1
@@ -253,12 +263,7 @@ def _draft_ipc_trainer_peer(local_rank, speculative_case, update_plan, server_ur
         client = WeightUpdateClient(server_url)
         engine = _create_draft_ipc_trainer(client, sources[0][1], rank=rank)
         for role, source in sources:
-            client.is_draft = role == "draft"
-            engine.source = source
-            dist.barrier()
-            engine.send_weights()
-            torch.npu.empty_cache()
-            dist.barrier()
+            _send_draft_ipc_update(client, engine, role, source)
     finally:
         try:
             if engine is not None:
@@ -290,17 +295,7 @@ def _draft_ipc_transfer_context(server, updates, *, speculative_case):
         client = WeightUpdateClient(server.url_root)
         engine = _create_draft_ipc_trainer(client, updates[0][1], rank=0)
 
-        def send_update(role, source):
-            client.is_draft = role == "draft"
-            engine.source = source
-            # Both producers must export from their local NPU, after pause and
-            # before the receiver is allowed to resume generation.
-            dist.barrier()
-            engine.send_weights()
-            torch.npu.empty_cache()
-            dist.barrier()
-
-        yield send_update
+        yield partial(_send_draft_ipc_update, client, engine)
         if not peer.join(timeout=CONTROL_TIMEOUT):
             raise TimeoutError("Draft IPC trainer peer did not exit after D1/T1/D2")
     finally:
@@ -316,7 +311,7 @@ def _draft_ipc_transfer_context(server, updates, *, speculative_case):
                 dist.destroy_process_group()
 
 
-def run_draft_npu_ipc_weight_transfer(tmp_path, monkeypatch, enforce_eager, speculative_case):
+def run_draft_npu_ipc_weight_transfer(tmp_path, monkeypatch, speculative_case):
     if INFERENCE_DEVICE_INDEX < 0 or torch.npu.device_count() < INFERENCE_DEVICE_INDEX + INFERENCE_WORLD_SIZE:
         pytest.skip("Draft NPU IPC weight transfer requires 2 consecutive NPUs for TP=2.")
     # The HTTP client pickles IPC handles; the server inherits this opt-in.
@@ -327,8 +322,8 @@ def run_draft_npu_ipc_weight_transfer(tmp_path, monkeypatch, enforce_eager, spec
     run_draft_weight_transfer(
         tmp_path,
         monkeypatch,
-        enforce_eager,
-        speculative_case,
+        enforce_eager=False,
+        speculative_case=speculative_case,
         backend="npu_ipc",
         tensor_parallel_size=INFERENCE_WORLD_SIZE,
         inference_device_index=INFERENCE_DEVICE_INDEX,
