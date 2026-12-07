@@ -123,6 +123,7 @@ from vllm_ascend.models.minimax_m3.msa_m3 import (
 )
 from vllm_ascend.models.minimax_m3.ops.msa_m3_npu import _quantize_index_int8
 from vllm_ascend.ops.mmrs import SequenceParallelMMReduceScatterOp
+from vllm_ascend.quantization.mx_scale_policy import DynamicMXQuantScaleAlg, MXQuantScalePolicy
 from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type, vllm_version_is
 from vllm_ascend.worker.v2.pp_transport import (
     make_empty_intermediate_tensors as make_pp_empty_intermediate_tensors,
@@ -1544,6 +1545,11 @@ class MiniMaxM3SparseForCausalLM(
     SupportsEagle3,
     MixtureOfExperts,
 ):
+    mx_quant_scale_policy = MXQuantScalePolicy(
+        fp8_scale_alg=DynamicMXQuantScaleAlg.CEIL,
+        mc2_scale_alg=DynamicMXQuantScaleAlg.CEIL,
+    )
+
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
         "indexer_proj": ["index_q_proj", "index_k_proj"],
