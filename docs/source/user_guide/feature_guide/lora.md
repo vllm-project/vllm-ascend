@@ -206,3 +206,21 @@ and expert layout coverage. Request count does not change the declared TP/EP
 layout. Compare logprobs against a reference with the same LoRA configuration,
 input, and token history. Record multi-request batch invariance as not tested;
 it is outside this adaptation acceptance.
+
+### Recorded GLM5.3-Flash reduced-model validation
+
+The 2026-12-07 combined source completed 13 LoRA target groups on eight real
+BF16 layers at TP2/DP2/EP4, without MTP. Each of eager and FULL decode completed
+513 requests and 255 controls, including 16000-token inputs. All 513 paired
+responses had identical tokens and zero selected-token logprob difference.
+These results include the separate layout, MLA, MoE residency and native
+AlltoAllV prerequisites; they are not standalone acceptance of this model PR.
+The KDA Prepare PIPE_V fix is also required by the tested package.
+
+The [reproduction bundle](https://github.com/Annarine/vllm-ascend/tree/codex/b7-functional-validation-20261207/validation/b7-20261207/reproduce)
+contains the complete serving recipe, deterministic diagnostic-fixture
+preparation, per-DP load/unload matrix and eager/FULL comparison command.
+Its newly generated fixtures have their own hashes; the historical result
+retains the original fixture/source provenance in
+[RFC #23427](https://github.com/vllm-project/vllm-ascend/issues/23427).
+Original 45-layer, quantized FULL and HF/dataset acceptance remain separate.
