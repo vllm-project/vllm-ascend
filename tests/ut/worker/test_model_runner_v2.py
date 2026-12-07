@@ -3235,7 +3235,10 @@ def test_idle_qwen_mtp_vote_requires_dp_agreement(role, expected):
     draft = SimpleNamespace(hf_config=SimpleNamespace(model_type="qwen4_exp_mtp"))
     runner.vllm_config.speculative_config = SimpleNamespace(draft_model_config=draft)
     step = SimpleNamespace(
-        disable_profiling_timing=True, total_num_scheduled_tokens=4, num_scheduled_tokens={"dummy": 4}, skip_drafts=False
+        disable_profiling_timing=True,
+        total_num_scheduled_tokens=4,
+        num_scheduled_tokens={"dummy": 4},
+        skip_drafts=False,
     )
     with (
         idle_dp_rank(),
