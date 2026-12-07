@@ -102,8 +102,12 @@ def make_swiglu_quant_inputs(
     pack_weight = torch_npu.npu_quantize(weight_nz, torch.tensor([1.0], device="npu"), None, torch.quint4x2, -1, False)
 
     weight_scale = torch.randn(E, 1, N, dtype=torch.float32, device="npu")
-    # Reinterpret the fp32 scale bits as int64 in-place (pure PyTorch, no NumPy).
-    scale_uint64 = weight_scale.view(torch.int32).to(torch.int64)
+    # Reinterpret the fp32 scale bits as uint64 in-place (pure PyTorch, no NumPy).
+    # Cast via uint32 so negative float32 bit patterns are *zero*-extended into
+    # int64 — matching the np.uint32 -> np.int64 packing in the reference test.
+    # grouped_matmul_swiglu_quant reads weightScaleGM as uint64_t, so the upper
+    # 32 bits must stay clear (a direct int32 -> int64 cast would sign-extend).
+    scale_uint64 = weight_scale.view(torch.int32).to(torch.uint32).to(torch.int64)
 
     pertoken_scale = torch.randn(M, dtype=torch.float32, device="npu")
     group_list = generate_group_list(E, M).npu()
