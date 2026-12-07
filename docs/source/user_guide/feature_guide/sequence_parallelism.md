@@ -164,3 +164,6 @@ vllm serve <moe-model> \
 
 !!! note "Upgrading from FlashComm2 or FlashComm3"
     [vLLM Ascend v0.26.0rc1](../release_notes.md#deprecation-and-breaking-changes) removed FlashComm2 and the FlashComm3 multistream overlap gate. Remove `enable_flashcomm2_parallel_size` and `multistream_overlap_gate` from `--additional-config` and unset `VLLM_ASCEND_FLASHCOMM2_PARALLEL_SIZE` if present. The `enable_flashcomm1` switch controls sequence parallelism and does not restore either optimization.
+
+!!! note "Version requirement"
+    FlashComm1 requires the fix in #15500 (first release v0.27.1rc1). On older builds, do not enable FlashComm1 together with `multistream_overlap_shared_expert=true`; disable multistream first, or upgrade.
