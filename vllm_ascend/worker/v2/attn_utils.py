@@ -100,6 +100,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 )
 from vllm_ascend.models.glm5next.cache_views import view_compressed_indexer_cache, view_kpool_tail_cache
 from vllm_ascend.models.qwen4_exp.cache_config import (
+    DRAFT,
     GDN,
     HIDDEN,
     PLE,
@@ -1119,7 +1120,7 @@ def _allocate_kv_cache(
 
     # Qwen4 QSA hybrids (Qwen3.8 Flash Next): use the model-owned planner and
     # build the layout from the cache groups themselves. Allocate
-    # slot_count shared slabs plus one dense bank per PLE/hidden owner.
+    # slot_count shared slabs plus one dense bank per PLE/hidden/draft owner.
     # Reshape must preserve the physical byte strides used by this planner.
     qwen4_cache_layout = build_qwen4_kv_cache_layout(
         kv_cache_config.kv_cache_groups,
@@ -1132,7 +1133,7 @@ def _allocate_kv_cache(
             device,
         )
         for cache_owner in qwen4_cache_layout.owners:
-            if cache_owner.role in (PLE, HIDDEN):
+            if cache_owner.role in (PLE, HIDDEN, DRAFT):
                 # PLE indexed updates require dense blocks; r2's larger
                 # stride would materialize the entire state pool.
                 size = (
@@ -1812,7 +1813,7 @@ def _reshape_kv_cache_v2(
                 if not isinstance(raw_slab, torch.Tensor):
                     raise ValueError(f"Qwen4 hybrid cache for {layer_name} must use one raw tensor.")
                 slot_offset = owner.slot * qwen4_cache_layout.slot_backing_size
-                if get_layerwise_reuse_layout(kv_cache_config) is not None and owner.role not in (PLE, HIDDEN):
+                if get_layerwise_reuse_layout(kv_cache_config) is not None and owner.role not in (PLE, HIDDEN, DRAFT):
                     # Reuse allocation already returns this owner's byte window.
                     # Keep component offsets relative to that window.
                     region_name = qwen4_cache_layout.region_name_for_owner(layer_name)
@@ -1909,7 +1910,11 @@ def _reshape_kv_cache_v2(
                         )
                     ]
                     continue
-                if owner.role != HIDDEN:
+                if owner.role == DRAFT:
+                    # Draft sliding-window layers own a private bank and build
+                    # the standard attention K/V view from it below.
+                    pass
+                elif owner.role != HIDDEN:
                     raise RuntimeError(f"Unsupported Qwen4 hybrid owner {owner}.")
 
             raw_cache = kv_cache_raw_tensors[layer_name]

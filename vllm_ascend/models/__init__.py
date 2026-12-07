@@ -18,6 +18,12 @@ def register_model():
         "Qwen4ExpMTP",
         "vllm_ascend.models.qwen4_exp:AscendQwen4ExpMTP",
     )
+    # Qwen4 checkpoints that name the architecture Qwen4Moe share the
+    # Qwen4Exp GDN+QSA implementation; bridge the alias to the Ascend model.
+    ModelRegistry.register_model(
+        "Qwen4MoeForConditionalGeneration",
+        "vllm_ascend.models.qwen4_exp:AscendQwen4ExpForConditionalGeneration",
+    )
     ModelRegistry.register_model(
         "Gemma4ForConditionalGeneration",
         "vllm_ascend.models.gemma4_mm:AscendGemma4ForConditionalGeneration",

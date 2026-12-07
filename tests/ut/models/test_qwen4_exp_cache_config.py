@@ -14,10 +14,12 @@ from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
     LegacyMambaSpec,
+    SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.models.qwen4_exp.cache_config import (
+    DRAFT,
     GDN,
     HIDDEN,
     PLE,
@@ -107,6 +109,22 @@ def _groups() -> list[KVCacheGroupSpec]:
     ]
 
 
+def _draft_group() -> KVCacheGroupSpec:
+    # A DFlash2 draft layer is tagged is_draft and is pure sliding attention;
+    # it has no QSA raw/compressed ring partner.
+    return KVCacheGroupSpec(
+        ["model.layers.44.self_attn.attn"],
+        SlidingWindowSpec(
+            block_size=256,
+            num_kv_heads=1,
+            head_size=64,
+            dtype=torch.bfloat16,
+            sliding_window=2048,
+            is_draft=True,
+        ),
+    )
+
+
 def _ungrouped_qwen_specs() -> dict[str, KVCacheSpec]:
     main = FullAttentionSpec(
         block_size=256,
@@ -191,6 +209,38 @@ def test_block_packed_states_have_disjoint_components_and_aligned_kv_pages() -> 
     assert layout.owner("model.layers.0.linear_attn").role == GDN
     assert layout.owner("model.ple").role == PLE
     assert layout.owner("model.cache_only_layers.0").role == HIDDEN
+
+
+def test_draft_sliding_window_layers_use_a_private_bank() -> None:
+    groups = _groups() + [_draft_group()]
+    draft_name = "model.layers.44.self_attn.attn"
+    layout = build_qwen4_kv_cache_layout(groups, num_blocks=2)
+    assert layout is not None
+    draft_owner = layout.owner(draft_name)
+    assert draft_owner.role == DRAFT
+    shared_slot = layout.owner("model.layers.11.self_attn.attn").slot
+    assert draft_name not in layout.slot_shared_by(shared_slot)
+
+    draft_page_bytes = _draft_group().kv_cache_spec.page_size_bytes
+    assert get_qwen4_exp_pool_bytes_per_block(groups) == (
+        get_qwen4_exp_pool_bytes_per_block(_groups()) + draft_page_bytes
+    )
+
+    config = get_qwen4_exp_kv_cache_config(
+        SimpleNamespace(
+            cache_config=SimpleNamespace(
+                num_gpu_blocks_override=2,
+                prefix_cache_retention_interval=None,
+            )
+        ),
+        groups,
+        10**9,
+    )
+    assert config is not None
+    descriptor = next(tensor for tensor in config.kv_cache_tensors if tensor.layers == [draft_name])
+    assert descriptor.offset == 0
+    assert descriptor.layer_stride == descriptor.size == 2 * draft_page_bytes
+    assert descriptor.block_stride == draft_page_bytes
 
 
 def test_qwen4_cache_views_are_contiguous_and_advanced_index_is_bounded() -> None:
