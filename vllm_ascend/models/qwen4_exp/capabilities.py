@@ -7,6 +7,7 @@ from importlib.util import find_spec
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 
+
 @lru_cache(maxsize=1)
 def use_qsa_hotpath() -> bool:
     """Return whether the A3/A5 QSA optimization bundle is available."""

@@ -29,7 +29,12 @@ def _load_dispatch(class_name, methods, base, **dependencies):
     ]
     module = ast.fix_missing_locations(
         ast.Module(
-            body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), *helpers, *[n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_compress_qsa_groups"], cls],
+            body=[
+                ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0),
+                *helpers,
+                *[n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_compress_qsa_groups"],
+                cls,
+            ],
             type_ignores=[],
         )
     )

@@ -70,7 +70,9 @@ def test_incomplete_precomputed_pair_uses_single_normal_projection(missing):
 @pytest.mark.parametrize("separate", [False, True])
 @pytest.mark.parametrize("mtp", [False, True])
 @pytest.mark.parametrize("capture", [False, True])
-def test_shared_transaction_projects_once_and_preserves_mtp_capture_fallback(monkeypatch, fused, separate, mtp, capture):
+def test_shared_transaction_projects_once_and_preserves_mtp_capture_fallback(
+    monkeypatch, fused, separate, mtp, capture
+):
     hidden, positions = torch.zeros(2, 8), torch.arange(2)
     output, gate = torch.zeros(2, 2, 4), torch.ones(2, 2, 4)
     prepared = object()
@@ -83,7 +85,11 @@ def test_shared_transaction_projects_once_and_preserves_mtp_capture_fallback(mon
         indexer=SimpleNamespace(index_qk_proj=Mock(return_value=(index_projection, None))),
         _run_qsa=Mock(), _main_fused_norm_rope_eligible=Mock(return_value=True),
     )
-    monkeypatch.setattr(qsa, "get_forward_context", lambda: SimpleNamespace(no_compile_layers={layer.layer_name: layer}))
+    monkeypatch.setattr(
+        qsa,
+        "get_forward_context",
+        lambda: SimpleNamespace(no_compile_layers={layer.layer_name: layer}),
+    )
     monkeypatch.setattr(qsa, "_resolve_layer_name", lambda name: name)
     prepare = Mock(return_value=prepared)
     monkeypatch.setattr(qsa, "prepare_qsa_dynamic_quant", prepare)
