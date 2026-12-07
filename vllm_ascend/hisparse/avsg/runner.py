@@ -45,6 +45,16 @@ class DirectLayer:
     avsg_epoch: torch.Tensor | None = None
     binding: ReceivedKV | None = None
 
+    def bind_hot_cache(self, raw_tensor, *, byte_offset, block_stride, num_blocks, block_size, block_table):
+        from vllm.v1.hisparse.runtime import PagedCacheView
+
+        self.hot = PagedCacheView.bind(
+            raw_tensor, dtype=self.kv_dtype, row_width=self.row_width, byte_offset=byte_offset,
+            block_stride=block_stride, num_blocks=num_blocks, block_size=block_size,
+        ).cache
+        self.hot_block_table = block_table
+        self.binding = None
+
     def bind_source_cache(self, source, *, registered_host_pool):
         if (source.device.type != "cpu" or source.dtype != self.kv_dtype
                 or source.shape[-1] != self.row_width or not source.is_contiguous()):
@@ -68,6 +78,7 @@ def configure_direct(handles, impls, config):
     if (not config.model_config.enforce_eager and compilation.cudagraph_mode
             not in (CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY)):
         raise ValueError("AVSG requires separate eager recompute and decode graphs")
+    geometry = {}
     for h, impl in zip(handles, impls, strict=True):
         rt = h
         hot = h.hot
@@ -80,6 +91,14 @@ def configure_direct(handles, impls, config):
                 or rt.region_stride & (rt.region_stride - 1)
                 or h.source_block_table.size(1) * page > MAX_PACKED_TOKENS):
             raise ValueError("Unsupported AVSG Host/TopK layout")
+        table = h.hot_block_table
+        if (table is None or table.ndim != 2 or table.size(0) < h.max_num_reqs
+                or table.size(1) != h.region_stride // page or not table.is_contiguous()
+                or table.dtype != torch.int32 or table.device != hot.device):
+            raise ValueError("AVSG requires a dense native Hot table with one column per assigned page")
+        layout = (table.data_ptr(), table.shape, table.stride(), hot.shape, hot.stride())
+        if geometry.setdefault(id(h.index_group), layout) != layout:
+            raise ValueError("Layers sharing an AVSG Plan require the same native Hot table and page geometry")
     for h in handles:
         rt = h
         h.runtime = runtime
@@ -160,9 +179,7 @@ def bind(rt):
         torch.ops.load_library(str(Path(__file__).with_name("avsg_pair.so")))
         slots = rt.max_num_reqs
         table = rt.hot_block_table
-        if table is None or table.shape != (slots, rt.region_stride // page):
-            raise ValueError("AVSG needs the fixed Hot page table bound by Core")
-        group = runtime.groups[id(rt.index_group)] = AVSGPlanGroup(table, page)
+        group = runtime.groups[id(rt.index_group)] = AVSGPlanGroup(table, page, rt.hot.stride(0) // rt.row_width)
         group.last_epoch = rt.avsg_epoch.new_full((), -1)
         group.previous = table.new_full((slots,), -1)
         group.previous_source = table.new_full((slots, rt.source_block_table.size(1)), -1)
@@ -183,7 +200,7 @@ def write_target(impl, meta, rows, *, layout_cache=None):
     validate_batch(handle, meta)
     b = bind(handle)
     slots = handle.mirror_slot_mapping
-    destination = b.source if b.writer else b.hot
+    destination = b.source if b.writer else b.hot[:1]
     if layout_cache is not None:
         key = (b.writer, slots, handle.request_state_indices, meta.req_id_per_token,
                meta.query_start_loc, meta.num_reqs, meta.num_actual_tokens, rows, b.group.page_size)
@@ -229,8 +246,10 @@ def run(impl, q, rope, topk, meta, qends, lengths, *, layout_cache=None):
         if tokens < q.shape[0]:
             selected = torch.nn.functional.pad(selected, (0, 0, 0, 0, 0, q.shape[0] - tokens), value=-1)
         group.copy_args = pairs, count
-        group.attention_args = selected, ends, length
+        group.attention_args = selected, ends
     pairs, count = group.copy_args
-    selected, ends, length = group.attention_args
-    torch.ops.custom.npu_avsg_copy(b.empty_dst,b.hot,b.empty_src,b.source,ends,pairs,count)
-    return impl._attention_hot_pages(q, rope, b.hot, selected, meta, ends, length, group.table[:ends.numel()])
+    selected, ends = group.attention_args
+    torch.ops.custom.npu_avsg_copy(
+        b.empty_dst, b.copy_hot, b.empty_src, b.copy_source, ends, pairs, count
+    )
+    return impl._attention_hot_pages(q, rope, b.hot, selected)

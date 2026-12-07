@@ -11,11 +11,11 @@ from vllm_ascend.hisparse.avsg import runner
 def test_decode_sync_before_copy_only_for_tp_peers(tp_size, rank):
     hot = torch.empty(2, 4, 4)
     ends = torch.tensor([4])
-    group = NS(table=torch.zeros(1, 1), attention_args=(None, ends, None), copy_args=(None, None))
+    group = NS(table=torch.zeros(1, 1), attention_args=(None, ends), copy_args=(None, None))
     h = Mock(binding=None, hot=hot, is_group_leader=False, host_pool=NS(registered=NS(_hisparse_registration=None)))
     h.runtime = NS(groups={id(h.index_group): group})
     impl = Mock(avsg_layer=h)
-    binding = NS(group=group, empty_dst=None, hot=hot, empty_src=None, source=None)
+    binding = NS(group=group, empty_dst=None, hot=hot, empty_src=None, copy_hot=hot, copy_source=None)
     events = []
     impl._attention_hot_pages.side_effect = lambda *args: events.append("sfa")
     tp = NS(world_size=tp_size, rank_in_group=rank, device_group=object())

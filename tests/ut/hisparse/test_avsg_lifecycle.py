@@ -84,11 +84,12 @@ class TestLifecycle(unittest.TestCase):
         h = runner.DirectLayer(object(), True, 1, 8, 4, torch.int8, torch.device("cpu"), 2)
         layer = NS(impl=impl)
         impl.avsg_layer = h
+        cfg.compilation_config.static_forward_context["x"] = layer
         def bind():
             h.hot = torch.empty(5, 2, 4, dtype=torch.int8)
             h.hot_block_table = torch.arange(1, 5, dtype=torch.int32).view(1, 4)
             h.bind_source_cache(torch.empty(4, 2, 4, dtype=torch.int8), registered_host_pool=None)
-            h.host_pool=NS(shared_region=None,pinned=[],fixed_hot_bindings={"x": (layer,h)})
+            h.host_pool=NS(shared_region=None,pinned=[])
             h.avsg_host_rows=torch.zeros(8,4,dtype=torch.int8)
             h.source_block_table=torch.zeros(1,4,dtype=torch.int32)
             h.request_state_indices=torch.zeros(1,dtype=torch.int32)
@@ -104,7 +105,6 @@ class TestLifecycle(unittest.TestCase):
             impl.topk=2
             bind()
             w.register_kv_caches({})
-            self.assertEqual(h.host_pool.fixed_hot_bindings, {})
             hot=weakref.ref(h.hot)
             runtime_ref=weakref.ref(h.runtime)
             h.binding=NS(hot=h.hot)

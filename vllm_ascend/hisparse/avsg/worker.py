@@ -17,21 +17,22 @@ class AVSGConnectorWorker(HiSparseConnectorWorker):
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
         pool = get_hisparse_host_pool(self.vllm_config, self.kv_cache_config)
-        bindings = pool.fixed_hot_bindings
-        handles = [handle for _, handle in bindings.values()]
+        (source_group,) = self.kv_cache_config.host_group_ids
+        names = self.kv_cache_config.kv_cache_groups[source_group].layer_names
+        context = self.vllm_config.compilation_config.static_forward_context
+        impls = [context[name].impl for name in names]
+        handles = [impl.avsg_layer for impl in impls]
         with self._register_host_pool(pool, handles):
-            pool.fixed_hot_bindings = {}
             states = handles[0].request_state_indices
             if (states is None or states.numel() != self.vllm_config.scheduler_config.max_num_seqs
                     or any(h.request_state_indices is not states for h in handles)):
                 raise ValueError("AVSG requires one shared request-state mapping")
             self.request_state_indices = states
-            self._group_leaders = [(name, h) for name, (_, h) in bindings.items()
-                                   if h.is_group_leader]
+            self._group_leaders = [(name, h) for name, h in zip(names, handles, strict=True) if h.is_group_leader]
             self._pending_invalid_block_ids = []
             self.host_caches = tuple(h.avsg_host_rows for h in handles)
             self._completed_host_copy_dst_ids = []
-            self.runtime = configure_direct(handles, [layer.impl for layer, _ in bindings.values()], self.vllm_config)
+            self.runtime = configure_direct(handles, impls, self.vllm_config)
             self._initialized = True
 
     def start_step(

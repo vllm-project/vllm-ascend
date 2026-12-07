@@ -37,9 +37,9 @@ class AVSGImpl(AscendHiSparseImpl):
             attn_metadata=attn_metadata,
         )
 
-    def _attention_hot_pages(self, q, rope, hot, indices, meta, ends, lengths, table):
-        return AscendSFAImpl._execute_sparse_flash_attention_process(self,
-            q, rope, (hot.unsqueeze(2),), indices, meta, ends, lengths, block_table=table,
+    def _attention_hot_pages(self, q, rope, hot, indices):
+        return self._c8_physical_attention(
+            q, rope, hot, indices.view(q.shape[0], -1), indices_are_mapped=True,
         )
 
     def _attention_host_pages(self, q, rope, source, topk, meta, ends, lengths):

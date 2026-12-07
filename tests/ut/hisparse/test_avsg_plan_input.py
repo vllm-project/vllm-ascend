@@ -15,11 +15,12 @@ def test_plan_consumes_private_topk_and_masks_padding(strided):
     private = torch.where(indexer >= 0, indexer, -1)
     if strided:
         private = private.transpose(0, 2).contiguous().transpose(0, 2)
-    group = AVSGPlanGroup(torch.ones(4, 1, dtype=torch.int32), 128)
+    group = AVSGPlanGroup(torch.ones(4, 1, dtype=torch.int32), 128, 536)
     ends = torch.tensor([4, 8, 12, 12], dtype=torch.int32)
     lengths = torch.full_like(ends, 128)
 
     def match(table, status, selected, source, seq, query, **attrs):
+        assert attrs["hot_page_stride"] == 536
         assert selected.is_contiguous() and seq.tolist() == [128, 128, 128, 0]
         if not strided:
             assert selected.data_ptr() == private.data_ptr()
