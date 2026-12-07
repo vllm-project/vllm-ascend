@@ -346,6 +346,10 @@ def _run_generic_block_sparse_attention(
         num_tokens = q.shape[0]
         q_rows = q.reshape(num_tokens * q.shape[1], q.shape[2])
         q, q_row_scales = torch_npu.npu_dynamic_quant(q_rows, dst_type=torch.int8)
+        # npu_dynamic_quant returns scale == 0 for zero-amplitude rows; clamp
+        # to 1 to match the fused kernel's zero-row convention (the int8 row
+        # is all zeros either way).
+        q_row_scales = torch.where(q_row_scales > 0, q_row_scales, 1.0)
         q = q.reshape(num_tokens, -1, q_rows.shape[1])
         quant_kwargs = {
             "q_dequant_scale": q_row_scales.reshape(num_tokens, -1).to(torch.float32).contiguous(),

@@ -399,6 +399,14 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
                     f"INT8 K-scale cache was allocated for {cache.shape[0]} pages "
                     f"but the K cache has {key_cache.shape[0]}; KV cache pool changed at runtime."
                 )
+            # The eager warmup run allocates this before graph capture;
+            # refuse to bake a fresh torch.full into a captured graph (its
+            # address would not persist across replays), mirroring the
+            # index-cache key_scale guard.
+            if torch.compiler.is_compiling():
+                raise RuntimeError(
+                    "INT8 K-scale cache must be allocated during the eager warmup run, before graph capture"
+                )
             # Slot-major [numBlocks, blockSize, kvHeads] storage: the eager
             # scatter and the fused Triton ledger both write flat [slot, head]
             # rows; GBSA reads the transposed [numBlocks, kvHeads, blockSize]
@@ -434,9 +442,14 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             return k_insert.to(torch.int8), v_insert.to(torch.int8)
         k_rows = k_insert.reshape(num_tokens * self.num_kv_heads, self.head_dim)
         k_quant, k_row_scales = torch_npu.npu_dynamic_quant(k_rows, dst_type=torch.int8)
+        # npu_dynamic_quant returns scale == 0 for zero-amplitude rows; clamp
+        # to 1 so the ledger stays positive, matching the fused kernel's
+        # zero-row convention (the int8 row is all zeros either way).
+        k_row_scales = torch.where(k_row_scales > 0, k_row_scales, 1.0)
 
         k_scale_cache = self._int8_k_scale_cache
-        assert k_scale_cache is not None
+        if k_scale_cache is None:
+            raise RuntimeError("INT8 K-scale cache was not allocated before the KV cache write")
         flat_scales = k_scale_cache.view(-1, self.num_kv_heads)
         # Slots address (page, in-page position); one scale row per token.
         # Keep the same capture-proven scatter path as the index cache.
@@ -446,8 +459,13 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             k_row_scales.reshape(num_tokens, self.num_kv_heads).to(torch.float32),
         )
 
+        # Divide in FP32 (bf16/fp32 promotion): the operator restores with the
+        # same FP32 table, so the division must see it unrounded — a bf16
+        # downcast would bias dequantized V once calibrated scales dock, and
+        # the fused kernel already divides in FP32. Also avoids a per-forward
+        # table copy.
         v_quant = torch.clamp(
-            torch.round(v_insert / self.int8_v_scale.to(v_insert.dtype)),
+            torch.round(v_insert / self.int8_v_scale),
             -127.0,
             127.0,
         ).to(torch.int8)
@@ -992,6 +1010,16 @@ class MiniMaxM3Attention(nn.Module):
     ) -> None:
         super().__init__()
         self.hidden_size = hidden_size
+
+        # Dense GQA layers have no INT8 path: the standard attention backend
+        # would receive a torch.int8 cache it cannot consume and fail late
+        # at the first forward. Fail at startup instead; layers listed in
+        # --kv-cache-dtype-skip-layers resolve to "auto" and stay BF16.
+        if _resolve_layer_kv_cache_dtype(cache_config, prefix) == "int8":
+            raise ValueError(
+                f"MiniMax-M3 dense GQA layer {prefix} has no INT8 KV cache path; add its index "
+                "to --kv-cache-dtype-skip-layers or use a BF16/FP8 KV cache."
+            )
 
         tp_size = get_tensor_model_parallel_world_size()
         self.total_num_heads = num_heads
