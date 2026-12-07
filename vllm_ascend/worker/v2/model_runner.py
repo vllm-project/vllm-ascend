@@ -587,8 +587,10 @@ class NPUModelRunner(GPUModelRunner):
             else None
         )
 
+        supports_external_metadata = getattr(self.model, "supports_graph_external_target_metadata", False) is True
         candidate = create_async_target_metadata(
             self.vllm_config,
+            supports_graph_external_target_metadata=supports_external_metadata,
             packed_cache=uses_a5_packed_cache(),
             is_a3=get_ascend_device_type() == AscendDeviceType.A3,
         )

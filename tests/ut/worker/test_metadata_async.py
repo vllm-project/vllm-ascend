@@ -67,7 +67,6 @@ def env(monkeypatch):
 def _config():
     return SimpleNamespace(
         kv_transfer_config=SimpleNamespace(kv_role="kv_consumer"),
-        model_config=SimpleNamespace(architecture="DeepseekV41ForCausalLM"),
         parallel_config=SimpleNamespace(
             pipeline_parallel_size=1, decode_context_parallel_size=1, prefill_context_parallel_size=1
         ),
@@ -76,7 +75,7 @@ def _config():
 
 
 def _factory(vllm_config=None, **overrides):
-    options = dict(packed_cache=False, is_a3=True)
+    options = dict(supports_graph_external_target_metadata=True, packed_cache=False, is_a3=True)
     options.update(overrides)
     return module.create_async_target_metadata(_config() if vllm_config is None else vllm_config, **options)
 
@@ -126,7 +125,7 @@ def _build(env, frontiers=None, *, fail=None):
     return provider, resource, build, dict(attn_groups=[[group]], num_input_tokens=6)
 
 
-def test_non_a3_does_not_inspect_model_or_allocate_events(env):
+def test_non_a3_does_not_inspect_config_or_allocate_events(env):
     assert _factory(SimpleNamespace(), is_a3=False) is None
     assert env.next_event == 0
 
@@ -147,13 +146,14 @@ def test_parallel_configuration_skips_async_metadata(env, field, value):
     assert env.next_event == 0
 
 
-@pytest.mark.parametrize("case", ["model", "lora"])
-def test_other_model_or_lora_skips_async_metadata(env, case):
+def test_model_without_capability_skips_async_metadata(env):
+    assert _factory(supports_graph_external_target_metadata=False) is None
+    assert env.next_event == 0
+
+
+def test_lora_skips_async_metadata(env):
     config = _config()
-    if case == "model":
-        config.model_config.architecture = "OtherModel"
-    else:
-        config.lora_config = object()
+    config.lora_config = object()
     assert _factory(config) is None
     assert env.next_event == 0
 

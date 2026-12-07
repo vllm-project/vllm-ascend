@@ -41,11 +41,12 @@ def finish_metadata(
 def create_async_target_metadata(
     vllm_config: VllmConfig,
     *,
+    supports_graph_external_target_metadata: bool,
     packed_cache: bool,
     is_a3: bool,
 ) -> AsyncTargetDeviceMetadata | None:
-    """Use graph-external metadata for supported A3 DeepSeek V4.1 configurations."""
-    if not is_a3 or packed_cache or vllm_config.model_config.architecture != "DeepseekV41ForCausalLM":
+    """Use graph-external metadata for capable models on supported A3 configurations."""
+    if not is_a3 or packed_cache or not supports_graph_external_target_metadata:
         return None
     parallel = vllm_config.parallel_config
     if (
