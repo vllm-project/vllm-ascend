@@ -79,22 +79,36 @@ Tensor buildFastMeta(
     return out;
 }
 
+Tensor inferSchedule(const Tensor& lengths, const Tensor&, const c10::optional<Tensor>&, int64_t)
+{
+    return at::empty({2, scheduleCols(lengths.numel())}, lengths.options().dtype(at::kInt));
+}
+
+void inferScheduleOut(const Tensor&, const Tensor&, const c10::optional<Tensor>&, int64_t, Tensor&)
+{
+    // The caller owns the graph-stable output buffer.
+}
+
 }  // namespace
 
+// Both interfaces describe the same schedule. DCP consumes the local lengths on each rank.
 TORCH_LIBRARY_FRAGMENT(_C_ascend, m) {
     m.def("qmla_fast_meta(Tensor lengths, Tensor cu, Tensor? used, int heads) -> Tensor");
     m.def("qmla_fast_meta.out(Tensor lengths, Tensor cu, Tensor? used, int heads, *, Tensor(a!) out) -> ()");
+    m.def("dcp_fast_flash_mla_meta(Tensor lengths, Tensor cu, Tensor? used, int heads) -> Tensor");
+    m.def("dcp_fast_flash_mla_meta.out(Tensor lengths, Tensor cu, Tensor? used, int heads, *, Tensor(a!) out) -> ()");
 }
 
 TORCH_LIBRARY_IMPL(_C_ascend, PrivateUse1, m) {
     m.impl("qmla_fast_meta", &buildFastMeta);
     m.impl("qmla_fast_meta.out", &buildFastMetaOut);
+    m.impl("dcp_fast_flash_mla_meta", &buildFastMeta);
+    m.impl("dcp_fast_flash_mla_meta.out", &buildFastMetaOut);
 }
 
 TORCH_LIBRARY_IMPL(_C_ascend, Meta, m) {
-    m.impl("qmla_fast_meta.out", [](const Tensor&, const Tensor&, const c10::optional<Tensor>&, int64_t, Tensor&) {});
-    m.impl("qmla_fast_meta",
-           [](const Tensor& lengths, const Tensor&, const c10::optional<Tensor>&, int64_t) {
-               return at::empty({2, scheduleCols(lengths.numel())}, lengths.options().dtype(at::kInt));
-           });
+    m.impl("qmla_fast_meta", &inferSchedule);
+    m.impl("qmla_fast_meta.out", &inferScheduleOut);
+    m.impl("dcp_fast_flash_mla_meta", &inferSchedule);
+    m.impl("dcp_fast_flash_mla_meta.out", &inferScheduleOut);
 }
