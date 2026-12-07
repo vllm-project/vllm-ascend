@@ -332,39 +332,44 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         # See note above re: the two all-reduce points.
         shared_output = self._maybe_reduce_shared_expert_output(shared_output, fused_output_is_reduced)
 
-        if (
-            self._explicit_muls_add
-            and not self._megamoe_shared_expert_fused
-            and shared_output is not None
-            and self.routed_output_transform is None
-            and self.routed_scaling_factor != 1.0
-            and fused_output.dtype in (torch.bfloat16, torch.float32)
-            and fused_output.dtype == shared_output.dtype
-            and fused_output.device == shared_output.device
-            and fused_output.shape == shared_output.shape
-            and fused_output.numel() > 0
-            and fused_output.is_contiguous()
-            and shared_output.is_contiguous()
-        ):
-            result = torch.ops.vllm.muls_add(fused_output, shared_output, self.routed_scaling_factor)
-        else:
-            if not self._megamoe_shared_expert_fused:
-                shared_output, fused_output = self._maybe_apply_routed_scale_to_output(shared_output, fused_output)
-
-            # A native transform may accumulate the shared output in its epilogue.
-            if shared_output is not None and getattr(self.routed_output_transform, "accumulates_residual", False):
-                result = self.apply_routed_output_transform(fused_output, residual=shared_output)
-            else:
-                fused_output = self.apply_routed_output_transform(fused_output)
-                result = (
-                    fused_output
-                    if shared_output is None
-                    else self._combine_shared_and_routed_output(shared_output, fused_output)
-                )
+        result = self._maybe_fused_muls_add(shared_output, fused_output)
 
         result = self._maybe_reduce_final_output(result, og_hidden_dim_post_xform, fused_output_is_reduced)
 
         return self._maybe_add_zero_expert_output(result)
+
+    def _maybe_fused_muls_add(
+        self, shared_output: torch.Tensor | None, fused_output: torch.Tensor
+    ) -> torch.Tensor:
+        """Combine expert outputs, using fused scale/add where supported."""
+        if not self._megamoe_shared_expert_fused:
+            if (
+                self._explicit_muls_add
+                and shared_output is not None
+                and self.routed_output_transform is None
+                and self.routed_scaling_factor != 1.0
+                and fused_output.dtype in (torch.bfloat16, torch.float32)
+                and fused_output.dtype == shared_output.dtype
+                and fused_output.device == shared_output.device
+                and fused_output.shape == shared_output.shape
+                and fused_output.numel() > 0
+                and fused_output.is_contiguous()
+                and shared_output.is_contiguous()
+            ):
+                return torch.ops.vllm.muls_add(fused_output, shared_output, self.routed_scaling_factor)
+
+            shared_output, fused_output = self._maybe_apply_routed_scale_to_output(shared_output, fused_output)
+
+        # A native transform may accumulate the shared output in its epilogue.
+        if shared_output is not None and getattr(self.routed_output_transform, "accumulates_residual", False):
+            return self.apply_routed_output_transform(fused_output, residual=shared_output)
+
+        # Apply output transform (e.g. latent -> full dim)
+        fused_output = self.apply_routed_output_transform(fused_output)
+
+        if shared_output is not None:
+            return self._combine_shared_and_routed_output(shared_output, fused_output)
+        return fused_output
 
     def _combine_shared_and_routed_output(
         self,

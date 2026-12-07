@@ -3124,36 +3124,24 @@ def test_explicit_muls_add_enabled(monkeypatch, disabled_by):
 
 
 @pytest.mark.parametrize("case", ["fused", "disabled", "fp16", "megamoe"])
-def test_forward_muls_add_dispatch(monkeypatch, case):
+def test_maybe_fused_muls_add_dispatch(monkeypatch, case):
     fused_op = MagicMock(side_effect=lambda routed, shared, scale: routed * scale + shared)
     monkeypatch.setattr(torch.ops.vllm, "muls_add", fused_op, raising=False)
     routed = torch.full((2, 4), 2.0, dtype=torch.float16 if case == "fp16" else torch.bfloat16)
     shared = torch.ones((2, 4), dtype=routed.dtype)
-    monkeypatch.setattr(fused_moe_module, "_unpack", lambda result: result)
     runner = SimpleNamespace(
         _explicit_muls_add=case != "disabled",
         _megamoe_shared_expert_fused=case == "megamoe",
         routed_output_transform=None,
         routed_scaling_factor=2.5,
-        routed_experts=SimpleNamespace(),
-        moe_config=SimpleNamespace(hidden_dim_unpadded=4),
-        _quant_method=SimpleNamespace(has_unpadded_output=False),
-        _fused_output_is_reduced=False,
-        _maybe_pad_hidden_states=lambda shared_input, hidden: (hidden, None, None),
-        _forward_entry=lambda *args: (shared, routed),
-        _encode_layer_name=lambda: "layer",
-        _maybe_reduce_routed_output_before_transform=lambda output, reduced: (output, reduced),
-        _maybe_reduce_shared_expert_output=lambda output, reduced: output,
-        _maybe_reduce_final_output=lambda output, dim, reduced: output,
-        _maybe_add_zero_expert_output=lambda output: output,
         _maybe_apply_routed_scale_to_output=MagicMock(side_effect=lambda s, r: (s, r * 2.5)),
         apply_routed_output_transform=MagicMock(side_effect=lambda x: x),
         _combine_shared_and_routed_output=lambda s, r: s + r,
     )
 
-    result = AscendMoERunner.forward(runner, routed, routed, shared_experts_input=shared)
+    result = AscendMoERunner._maybe_fused_muls_add(runner, shared, routed)
     expected_routed = routed if case == "megamoe" else routed * 2.5
-    expected = expected_routed if case == "megamoe" else shared + expected_routed
+    expected = shared + expected_routed
     torch.testing.assert_close(result, expected)
     if case == "fused":
         fused_op.assert_called_once_with(routed, shared, 2.5)
