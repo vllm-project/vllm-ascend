@@ -364,7 +364,6 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         if shared_output is not None and getattr(self.routed_output_transform, "accumulates_residual", False):
             return self.apply_routed_output_transform(fused_output, residual=shared_output)
 
-        # Apply output transform (e.g. latent -> full dim)
         fused_output = self.apply_routed_output_transform(fused_output)
 
         if shared_output is not None:
