@@ -1,0 +1,10 @@
+pr: 24826
+entries:
+  - category: feature
+    text: >-
+      Added DFlash2 speculative-decoding support for Qwen4 QSA-hybrid models,
+      for example Qwen4-35B-A3B-w4a8 with an independent Qwen4 DFlash2 draft.
+      Draft sliding-window layers now use a private KV cache bank instead of
+      breaking the QSA main/raw/compressed cache mapping, and the
+      `Qwen4MoeForConditionalGeneration` architecture is accepted.
+    model: Qwen4-35B-A3B
