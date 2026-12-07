@@ -2,7 +2,7 @@
 #pragma once
 
 #include "../../aclnn_torch_adapter/op_api_common.h"
-#include "../aiv_resource.h"
+#include <acl/acl_rt.h>
 #include <algorithm>
 #include <limits>
 #include <torch_npu/csrc/core/npu/NPUGuard.h>
@@ -30,7 +30,10 @@ inline at::Tensor fastConcatQkvBeta(const at::Tensor& qkv, const at::Tensor& bet
     return packed;
   }
 
-  const int64_t availableAiv = getAvailableAivCores();
+  uint32_t vectorCores = 0;
+  const auto status = aclrtGetResInCurrentThread(ACL_RT_DEV_RES_VECTOR_CORE, &vectorCores);
+  TORCH_CHECK(status == ACL_SUCCESS && vectorCores > 0, "Could not query available AIV cores: ", status);
+  const int64_t availableAiv = vectorCores;
   TORCH_CHECK(numRows <= std::numeric_limits<int32_t>::max() - std::min(numRows, availableAiv),
               "fast_concat_qkv_beta too many rows");
   EXEC_NPU_CMD(aclnnFastConcatQkvBeta, qkvC, betaC, availableAiv, packed);
