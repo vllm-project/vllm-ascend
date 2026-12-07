@@ -28,14 +28,13 @@ from typing import TYPE_CHECKING
 import torch
 import torch_npu
 from vllm.v1.attention.backend import AttentionType  # type: ignore[import-not-found]
+from vllm.logger import logger
 
 from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackendImpl,
     AscendMetadata,
 )
-from vllm_ascend.device.device_config import get_ascend_device_type
-from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.utils import logger
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import FullAttentionSpec
@@ -178,19 +177,15 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
     silently detour to a different numerics path).
     """
 
-    _logged = False
-
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._validate_supported_config()
-        if not AscendQFA3Int8Impl._logged:
-            logger.info(
-                "A3 QFA INT8 KV cache attention enabled (--kv-cache-dtype "
-                "int8 with the QK_INT8_DYNAMIC_V_INT8 quant_type); one QFA "
-                "call per step for decode and prefill alike. KV written via "
-                "the triton scatter kernels over the packet views."
-            )
-            AscendQFA3Int8Impl._logged = True
+        logger.info_once(
+            "A3 QFA INT8 KV cache attention enabled (--kv-cache-dtype "
+            "int8 with the QK_INT8_DYNAMIC_V_INT8 quant_type); one QFA "
+            "call per step for decode and prefill alike. KV written via "
+            "the triton scatter kernels over the packet views."
+        )
         # Capture-safe constant: created lazily on first use (the eager
         # warmup run always precedes graph capture) and then reused at a
         # stable address -- replaying a graph must never repeat a
@@ -217,7 +212,7 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
                 "planning, backend selection, and scale loading all follow the "
                 "global scheme, so a skipped layer would still be rewritten as INT8."
             )
-        if get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3):
+        if get_current_hardware_profile().supports(HardwareCapability.QFA_INT8_PAGED_ATTENTION):
             raise NotImplementedError(
                 "A3 QFA INT8 requires A2/A3 hardware: the quant_flash_attn INT8 "
                 "paged operator (quant_mode=12) has no kernel for this device."
@@ -369,13 +364,14 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         # Per-token-head dynamic K quantization: payload + FP32 descale [T, N].
         k_int8, k_descale_tok = torch_npu.npu_dynamic_quant(key[:num_actual_tokens], dst_type=torch.int8)
         # V static per-head scale: the calibrated fa_v.scale channel
-        # (layer.v_cache_scale, ones fallback for uncalibrated weights).
+        # (layer.v_cache_scale, ones fallback for uncalibrated weights). The
+        # fused npu_quantize replaces the manual round/clamp/cast chain
+        # (probe-verified bit-exact on in-range values; out-of-range tokens
+        # saturate to the int8 domain edge instead of the +/-127 clamp).
         v_scale = self._layer_v_scale(attn_metadata)
-        v_int8 = torch.clamp(
-            torch.round(value[:num_actual_tokens].float() / v_scale.view(1, -1, 1)),
-            -QFA_INT8_SCALE_LEVEL,
-            QFA_INT8_SCALE_LEVEL,
-        ).to(torch.int8)
+        v_int8 = torch_npu.npu_quantize(
+            value[:num_actual_tokens], v_scale, None, torch.int8, axis=1, div_mode=True
+        )
 
         slot_mapping = attn_metadata.slot_mapping[:num_actual_tokens]
         pages, pos = self._step_slot_index(attn_metadata, slot_mapping, k_nz.shape[3])
