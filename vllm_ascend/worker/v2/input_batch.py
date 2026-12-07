@@ -20,11 +20,15 @@ from dataclasses import dataclass, fields
 
 import numpy as np
 import torch
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.ops.rotary_embedding import update_cos_sin
 from vllm_ascend.utils import vllm_version_is
+
+if not vllm_version_is("0.34.0"):
+    from vllm.model_executor.layers.mamba.checkpoint import align_mamba_prefill_checkpoints
 
 
 class AscendInputBuffers(InputBuffers):
@@ -79,6 +83,12 @@ class AscendInputBatch(InputBatch):
     # attn_state is used to build attention metadata.
     attn_state: AscendAttentionState | None = None
     is_dummy: bool = False
+
+    def set_mamba_prefill_checkpoints(self, scheduler_output: SchedulerOutput) -> None:
+        if not vllm_version_is("0.34.0"):
+            self.mamba_prefill_checkpoints = align_mamba_prefill_checkpoints(
+                scheduler_output.mamba_prefill_checkpoints, self.req_ids
+            )
 
     @classmethod
     def make_dummy(

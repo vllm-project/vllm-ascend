@@ -1001,6 +1001,12 @@ class RecomputeScheduler(Scheduler):
             self._free_cow_retained_blocks(cow_retained_blocks, self.sched_step_seq + 1)
         pending_kv_cache_block_copies = kv_cache_block_copies or None
 
+        if not vllm_version_is("0.34.0"):
+            checkpoints, checkpoint_blocks = self.kv_cache_manager.take_mamba_prefill_checkpoints()
+            if checkpoint_blocks:
+                self._free_cow_retained_blocks(checkpoint_blocks, self.sched_step_seq + 1)
+            schedule_metadata["mamba_prefill_checkpoints"] = checkpoints or None
+
         # Dynamic speculative decoding: compute optimal K
         num_spec_tokens_to_schedule = self.num_spec_tokens
         if self.dynamic_sd_lookup is not None and len(num_scheduled_tokens) > 0:

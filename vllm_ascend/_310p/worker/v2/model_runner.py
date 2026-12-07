@@ -449,6 +449,7 @@ class NPUModelRunner310V2(NPUModelRunner):
         input_batch_kwargs["decode_graph_eligible"] = decode_graph_eligible
         input_batch_kwargs["prefill_runs_as_decode_np"] = prefill_runs_as_decode_np
         input_batch = Ascend310PInputBatch(**input_batch_kwargs)
+        input_batch.set_mamba_prefill_checkpoints(scheduler_output)
         # MRoPE positions are built in ``model_state.prepare_inputs``; the 1D
         # arange buffer above is only for slot-mapping / non-MRoPE paths.
         if not self.model_config.uses_mrope:
