@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-import pickle
+from multiprocessing import Pipe
 from types import SimpleNamespace
 
 import pytest
@@ -39,7 +39,10 @@ def test_checkpoint_registration_and_worker_handoff():
     output.num_scheduled_tokens[request.request_id] = 768
     output.mamba_prefill_checkpoints, retained = take_mamba_prefill_checkpoints(manager, output.num_scheduled_tokens)
     assert retained == list(blocks)
-    wire = pickle.loads(pickle.dumps(output)).mamba_prefill_checkpoints
+    receiver, sender = Pipe(duplex=False)
+    with receiver, sender:
+        sender.send(output)
+        wire = receiver.recv().mamba_prefill_checkpoints
     assert wire == {
         group.kv_cache_group_id: {"req": (640, block.block_id)} for group, block in zip(plan.groups, blocks)
     }

@@ -274,7 +274,7 @@ def _compact_empty_segments(cu_seqlens_host, initial_state, device=None):
     initial state).
 
     When *device* is given, ``keep_meta`` is moved to that device so that
-    callers can index NPU tensors without an extra host鈫抎evice sync.
+    callers can index NPU tensors without an extra host-to-device sync.
     """
     if cu_seqlens_host is None:
         return None, initial_state, None
