@@ -15,6 +15,11 @@ AllGather+Matmul。接线参考
 [最新四组 Prefill 报告](qwen38_w8a8_mmrs_prefill.md)。QKV AGMM 的整模增量较小，
 是否开启需按目标负载评估；本轮 smoke 的 logprobs 有差异，尚未通过完整任务精度评测。
 
+后续已在 `199.203.1.2` 优先补测 `FULL_DECODE_ONLY`：统一关闭编译、保留 Full 图并
+核对真实融合 kernel 后，MMRS、AGMM、组合的 decode TPOT 与混合吞吐均退化。
+默认编译图未实际命中融合；eager 的部分正收益不能外推到 Full 图，且仍有模型数值差异。
+详见 [Decode 与混合批次实验](qwen38_w8a8_fusion_decode_mixed.md)。生产分支仍保留纯 prefill 限制。
+
 2026-12-04 将生产接线收窄为 QKV：FFN `gate_up_proj` 使用独立 AG 后
 QuantMatmul，`down_proj` 仍由原 MMRS 开关独立控制。GDN 输入投影保持原路径。
 原有开关名称和默认值不变，开启 AGMM 时只安装 QKV 输入投影。
