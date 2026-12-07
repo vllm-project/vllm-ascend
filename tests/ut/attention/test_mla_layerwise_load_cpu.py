@@ -42,6 +42,7 @@ def make_pool(has_load):
     worker = SimpleNamespace(
         current_layer=3,
         num_layers=4,
+        pp_size=1,
         use_block_key_layerwise=False,
         _enable_early_tail_save=False,
         use_kvpp=False,
@@ -53,7 +54,8 @@ def make_pool(has_load):
         _submit_ready_layer_loads=Mock(),
     )
     scope = {"reset_attention_gates": Mock(return_value=(Mock(), Mock())), "logger": Mock()}
-    worker.wait_for_layer_load = MethodType(load(POOL, "wait_for_layer_load", scope, "LayerwiseKVPoolWorker"), worker)
+    for name in ("_get_num_local_layers", "wait_for_layer_load"):
+        setattr(worker, name, MethodType(load(POOL, name, scope, "LayerwiseKVPoolWorker"), worker))
     return worker, event, tracked_event
 
 
