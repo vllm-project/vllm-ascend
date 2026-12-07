@@ -715,6 +715,20 @@ class AscendDSAV41Impl:
                 latent.squeeze(1),
             )
 
+    def _read_index_cache(self, attn, read_metadata):
+        context = get_forward_context().no_compile_layers
+        source_layer = context[self.index_k_source_prefix]
+        source_cache = source_layer.kv_cache
+        if self.role.uses_candidate_filter and getattr(attn.indexer, "packed_cache_ops", None) is not None:
+            folded_name = self.index_k_source_prefix + "_folded"
+            folded_cache = context[folded_name].kv_cache
+            source_cache = (*source_cache, folded_cache)
+        if (layout := getattr(read_metadata, "dcp_read_layout", None)) is not None:
+            group = get_dcp_group()
+            source_cache = tuple(layout.gather(plane, group) for plane in source_cache)
+            read_metadata = replace(read_metadata, block_table=layout.block_table)
+        return source_cache, read_metadata
+
     def _select_sparse_indices(self, attn, positions, metadata, *, prepared_indexer):
         num_tokens = positions.shape[0]
         if not self.role.has_long_context:
@@ -723,18 +737,7 @@ class AscendDSAV41Impl:
         if not self.role.is_index_source:
             return shared.topk_indices[:num_tokens]
 
-        context = get_forward_context().no_compile_layers
-        source_layer = context[self.index_k_source_prefix]
-        source_cache = source_layer.kv_cache
-        if self.role.uses_candidate_filter and getattr(attn.indexer, "packed_cache_ops", None) is not None:
-            folded_name = self.index_k_source_prefix + "_folded"
-            folded_cache = context[folded_name].kv_cache
-            source_cache = (*source_cache, folded_cache)
-        read_metadata = metadata.indexer.cache
-        if (layout := read_metadata.dcp_read_layout) is not None:
-            group = get_dcp_group()
-            source_cache = tuple(layout.gather(plane, group) for plane in source_cache)
-            read_metadata = replace(read_metadata, block_table=layout.block_table)
+        source_cache, read_metadata = self._read_index_cache(attn, metadata.indexer.cache)
         assert prepared_indexer is not None
         if prepared_indexer.quantize_done is not None:
             torch.npu.current_stream().wait_event(prepared_indexer.quantize_done)
@@ -898,6 +901,13 @@ class AscendDSAV41Impl:
             attention_output = self._forward_attention(attn, q, metadata, compressed_indices)
             AscendDSAV41Impl._apply_rotary(attn, attention_output, cos, sin, inverse=True)
         else:
+            # Another PCP rank may have queries for pages held by this rank.
+            # Match its index-plane collectives followed by its long-KV collective.
+            if metadata.indexer is not None and metadata.indexer.cache.dcp_read_layout and self.role.is_index_source:
+                self._read_index_cache(attn, metadata.indexer.cache)
+            if metadata.attention is not None and (layout := metadata.attention.dcp_read_layout) is not None:
+                source = forward_context.no_compile_layers[self.long_kv_source_prefix].kv_cache
+                layout.gather(source, get_dcp_group())
             heads = attn.n_local_heads
             attention_output = hidden_states.new_empty((0, heads, attn.head_dim))
         self._project_output(attn, attention_output, hidden_states, projected=output)
@@ -1148,7 +1158,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         read_layout = None
         if self.dcp_size > 1 and self._cache_kind in {"long_kv", "index_k"}:
             read_layout = DCPReadLayout.build(
-                block_table, values["seq_lens"], common.max_seq_len, self.kv_cache_spec.block_size, self.dcp_size
+                block_table, values["seq_lens"], values["max_cache_seq_len"], self.kv_cache_spec.block_size, self.dcp_size
             )
 
         return AscendDSAV41Metadata(

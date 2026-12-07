@@ -395,6 +395,39 @@ def test_validate_target_dcp_config_accepts_supported_configs(use_mla, pcp_size,
     _validate_target_dcp_config(config)
 
 
+@pytest.mark.parametrize(
+    "tp,pcp,dcp,valid",
+    [
+        (2, 1, 2, True), (4, 1, 2, True), (4, 1, 4, True), (8, 1, 8, True),
+        (2, 1, 4, False), (8, 1, 3, False), (2, 2, 2, True), (2, 2, 4, True),
+        (2, 2, 3, False), (2, 4, 2, False),
+    ],
+)
+def test_validate_target_dcp_config_v41_producer(tp, pcp, dcp, valid, monkeypatch):
+    from vllm_ascend.models.deepseek_v41 import cache_config
+
+    monkeypatch.setattr(cache_config, "uses_a5_packed_cache", lambda: True)
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(architecture="DeepseekV41ForCausalLM", enforce_eager=True),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=tp,
+            decode_context_parallel_size=dcp,
+            pipeline_parallel_size=1,
+            prefill_context_parallel_size=pcp,
+            cp_kv_cache_interleave_size=128,
+        ),
+        cache_config=SimpleNamespace(block_size=128),
+        kv_transfer_config=SimpleNamespace(is_kv_producer=True, is_kv_consumer=False),
+        use_v2_model_runner=True,
+        speculative_config=None,
+    )
+    if not valid:
+        with pytest.raises(ValueError, match="DCP dividing TP"):
+            _validate_target_dcp_config(config)
+    else:
+        _validate_target_dcp_config(config)
+
+
 @pytest.mark.parametrize("pcp_size", [1, 2])
 def test_validate_target_dcp_config_rejects_gqa_dcp(pcp_size):
     config = SimpleNamespace(

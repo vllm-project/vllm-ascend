@@ -2577,21 +2577,26 @@ def _validate_v41_producer_dcp(vllm_config: VllmConfig) -> None:
 
     parallel = vllm_config.parallel_config
     transfer = getattr(vllm_config, "kv_transfer_config", None)
+    tp = parallel.tensor_parallel_size
+    pcp = parallel.prefill_context_parallel_size
+    dcp = parallel.decode_context_parallel_size
+    valid_group = tp % dcp == 0 if pcp == 1 else dcp in (pcp, pcp * tp)
     if not (
-        parallel.decode_context_parallel_size == parallel.tensor_parallel_size == 2
-        and parallel.pipeline_parallel_size == parallel.prefill_context_parallel_size == 1
+        dcp > 1
+        and valid_group
+        and parallel.pipeline_parallel_size == 1
         and transfer is not None
         and transfer.is_kv_producer
         and not transfer.is_kv_consumer
-        and vllm_config.use_v2_model_runner
+        and getattr(vllm_config, "use_v2_model_runner", True)
         and vllm_config.model_config.enforce_eager
         and vllm_config.speculative_config is None
         and uses_a5_packed_cache()
         and parallel.cp_kv_cache_interleave_size == vllm_config.cache_config.block_size
     ):
         raise ValueError(
-            "V4.1 requires DCP=1 except for A5 eager MRV2 PD producers with TP=DCP=2, "
-            "PCP=PP=1, whole-block stripes and no speculation."
+            "V4.1 requires DCP=1 except for A5 eager MRV2 PD producers with DCP dividing TP (PCP=1) "
+            "or DCP=PCP or PCP*TP (PCP>1), PP=1, whole-block stripes and no speculation."
         )
 
 
