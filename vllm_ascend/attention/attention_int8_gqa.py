@@ -212,7 +212,7 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
                 "planning, backend selection, and scale loading all follow the "
                 "global scheme, so a skipped layer would still be rewritten as INT8."
             )
-        if get_current_hardware_profile().supports(HardwareCapability.QFA_INT8_PAGED_ATTENTION):
+        if not get_current_hardware_profile().supports(HardwareCapability.QFA_INT8_PAGED_ATTENTION):
             raise NotImplementedError(
                 "A3 QFA INT8 requires A2/A3 hardware: the quant_flash_attn INT8 "
                 "paged operator (quant_mode=12) has no kernel for this device."
