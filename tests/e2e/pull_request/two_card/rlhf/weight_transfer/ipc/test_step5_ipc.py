@@ -12,14 +12,11 @@ from tests.e2e.common.rlhf.weight_transfer.weight_source import prepare_step5_as
 
 
 @pytest.fixture
-def case(request, tmp_path) -> WeightUpdateModelCase:
-    model_case = request.param
-    prepare_step5_assets(tmp_path, model_case)
-    return replace(model_case, model=str(tmp_path))
+def local_case(case, tmp_path) -> WeightUpdateModelCase:
+    prepare_step5_assets(tmp_path, case)
+    return replace(case, model=str(tmp_path))
 
 
-@pytest.mark.parametrize(
-    ("case", "packed"), pytest_model_cases("npu_ipc", model_cases=(STEP5_VL_CASE,)), indirect=["case"]
-)
-def test_step5_vl_ipc_unpacked(case: WeightUpdateModelCase, packed: bool):
-    run_npu_ipc_weight_transfer_transaction(case, packed, reload_mode="layerwise")
+@pytest.mark.parametrize(("case", "packed"), pytest_model_cases("npu_ipc", model_cases=(STEP5_VL_CASE,)))
+def test_step5_vl_ipc_unpacked(local_case: WeightUpdateModelCase, packed: bool):
+    run_npu_ipc_weight_transfer_transaction(local_case, packed, reload_mode="layerwise")

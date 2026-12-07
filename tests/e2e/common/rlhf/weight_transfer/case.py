@@ -94,7 +94,7 @@ def _step5_weight_source(case: WeightUpdateModelCase, device: torch.device) -> W
 
 STEP5_VL_CASE = WeightUpdateModelCase(
     id="step5-vl-tp2",
-    model="Eco-Tech/Step-5-Preview-w8a8-mxfp8",
+    model="stepfun-ai/Step-5-Preview-BF16",
     hf_overrides={
         "text_config": {
             # Keep three sliding-attention layers and one full-attention DSA/MoE layer.

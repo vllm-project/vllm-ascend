@@ -59,20 +59,19 @@ CHECKPOINT_ASSET_PATTERNS: tuple[str, ...] = (
 )
 
 
-def _resolve_checkpoint_asset_dir(
-    model: str, *, modelscope_only: bool = False, patterns: tuple[str, ...] = CHECKPOINT_ASSET_PATTERNS
-) -> Path:
+def _resolve_checkpoint_asset_dir(model: str) -> Path:
     """Return a local directory holding config.json and available model assets."""
     model_dir = Path(model)
     if (model_dir / "config.json").is_file():
         return model_dir
-    if modelscope_only or envs.VLLM_USE_MODELSCOPE:
+    patterns = list(CHECKPOINT_ASSET_PATTERNS)
+    if envs.VLLM_USE_MODELSCOPE:
         from modelscope import snapshot_download as ms_snapshot_download  # type: ignore[import-untyped]
 
-        return Path(ms_snapshot_download(model, allow_file_pattern=list(patterns)))
+        return Path(ms_snapshot_download(model, allow_file_pattern=patterns))
     from huggingface_hub import snapshot_download
 
-    return Path(snapshot_download(model, allow_patterns=list(patterns)))
+    return Path(snapshot_download(model, allow_patterns=patterns))
 
 
 def _copy_checkpoint_assets(asset_dir: Path, target: Path) -> None:
@@ -180,21 +179,6 @@ def _apply_hf_overrides(config, overrides: dict[str, Any]) -> None:
 
 # Default payload shared by the transfer tests.
 FIXED_WEIGHT_SEED = 20260915
-
-SAFETENSORS_DTYPES = {
-    "F64": torch.float64,
-    "F32": torch.float32,
-    "F16": torch.float16,
-    "BF16": torch.bfloat16,
-    "F8_E4M3": torch.float8_e4m3fn,
-    "F8_E5M2": torch.float8_e5m2,
-    "I64": torch.int64,
-    "I32": torch.int32,
-    "I16": torch.int16,
-    "I8": torch.int8,
-    "U8": torch.uint8,
-    "BOOL": torch.bool,
-}
 
 
 def _parameter_seed(name: str, payload_seed: int) -> int:
@@ -500,6 +484,21 @@ _DSV41_HF_REPO = os.environ.get("DSV41_HF_REPO", "deepseek-ai/DeepSeek-V4.1-Flas
 # Target size of one checkpoint shard written by the V4.1 ``write_checkpoint``.
 _DSV41_SHARD_BYTES = 4 << 30
 
+_DSV41_TORCH_DTYPES = {
+    "F64": torch.float64,
+    "F32": torch.float32,
+    "F16": torch.float16,
+    "BF16": torch.bfloat16,
+    "F8_E4M3": torch.float8_e4m3fn,
+    "F8_E5M2": torch.float8_e5m2,
+    "I64": torch.int64,
+    "I32": torch.int32,
+    "I16": torch.int16,
+    "I8": torch.int8,
+    "U8": torch.uint8,
+    "BOOL": torch.bool,
+}
+
 _DSV41_GATE_TENSOR = re.compile(r"^layers\.\d+\.ffn\.gate\.(weight|bias|bias_vl)$")
 _DSV41_LAYER_INDEX = re.compile(r"^layers\.(\d+)\.")
 _DSV41_VISION_BLOCK = re.compile(r"^vision\.blocks\.(\d+)\.")
@@ -513,123 +512,6 @@ class TensorSpec:
     name: str
     dtype: torch.dtype
     shape: tuple[int, ...]
-
-
-def sample_checkpoint_tensors(
-    specs: Iterator[TensorSpec], *, norm_suffixes: tuple[str, ...], constant_suffixes: dict[str, float]
-) -> Iterator[tuple[str, torch.Tensor]]:
-    """Generate floating-point fixture tensors from their checkpoint names, shapes and storage dtypes."""
-    cpu = torch.device("cpu")
-    for spec in specs:
-        name, shape, dtype = spec.name, spec.shape, spec.dtype
-        if not dtype.is_floating_point:
-            raise ValueError(f"{name}: expected a floating-point fixture tensor, got {dtype}")
-        for suffix, value in constant_suffixes.items():
-            if name.endswith(suffix):
-                yield name, torch.full(shape, value, dtype=dtype, device=cpu)
-                break
-        else:
-            yield (
-                name,
-                _sampled_tensor(
-                    name,
-                    shape,
-                    dtype,
-                    cpu,
-                    payload_seed=FIXED_WEIGHT_SEED,
-                    num_experts=0,
-                    sample_on_cpu=True,
-                    norm_suffixes=norm_suffixes,
-                    integer_topk_names=None,
-                ),
-            )
-
-
-# Pin the three executable files to the verified StepFun BF16 reference.
-STEP5_BACKBONE_HASHES = {
-    "inference/model.py": "330a166878910b21e37f65669033a84fcaada3b58d7903fc16ef55c496cb1ea5",  # gitleaks:allow
-    "inference/kernel.py": "2cd01d57d2d135397d2fd36c203684af7564b5e6c6f5d3853b3d35bedeb548be",  # gitleaks:allow
-    "inference/vision_encoder.py": "8943ee555ffd2a32213f6f9f0a7146d1f49566c65c8b7691c37055208cdb6b53",  # gitleaks:allow
-}
-
-
-def _update_checkpoint_config(config: dict, overrides: dict) -> None:
-    """Apply nested HF overrides to config.json, preserving sibling fields."""
-    for key, value in overrides.items():
-        if isinstance(value, dict) and isinstance(config.get(key), dict):
-            _update_checkpoint_config(config[key], value)
-        else:
-            config[key] = value
-
-
-def _step5_meta_layout(backbone_dir: Path, reduced_config: dict) -> list[tuple[str, tuple[int, ...], str]]:
-    # The official scripts use absolute sibling imports (model, kernel and vision_encoder).
-    sys.path.insert(0, str(backbone_dir))
-    backbone = import_module("model")
-    # TP1 gives the full checkpoint shapes. state_dict includes the persistent FP32 ssmax_s buffer.
-    config = backbone.Step5VLConfig(**(reduced_config | {"tp_size": 1}))
-    with torch.device("meta"):
-        state = backbone.Step5ForConditionalGeneration(config).state_dict()
-    return [(name, tuple(t.shape), str(t.dtype).removeprefix("torch.")) for name, t in sorted(state.items())]
-
-
-def prepare_step5_assets(directory: Path, case: WeightUpdateModelCase) -> None:
-    """Prepare the reduced assets and enumerate full checkpoint tensors once for both trainers."""
-    # The Eco-Tech config and tokenizer repository is hosted on ModelScope.
-    _copy_checkpoint_assets(_resolve_checkpoint_asset_dir(case.model, modelscope_only=True), directory)
-    config_path = directory / "config.json"
-    config = json.loads(config_path.read_text())
-    _update_checkpoint_config(config, case.hf_overrides)
-    config_path.write_text(json.dumps(config))
-
-    backbone = directory / "inference"
-    backbone.mkdir()
-    source_dir = _resolve_checkpoint_asset_dir(
-        "stepfun-ai/Step-5-Preview-BF16", modelscope_only=True, patterns=tuple(STEP5_BACKBONE_HASHES)
-    )
-    for name, expected in STEP5_BACKBONE_HASHES.items():
-        content = (source_dir / name).read_bytes()
-        if hashlib.sha256(content).hexdigest() != expected:
-            raise ValueError(f"Step5 backbone checksum mismatch for {name}")
-        (directory / name).write_bytes(content)
-    # Import the backbone in a fresh interpreter, without modifying the trainers' import paths.
-    with ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("spawn")) as pool:
-        specs = pool.submit(_step5_meta_layout, backbone, config).result()
-    (backbone / "tensor_specs.json").write_text(json.dumps(specs))
-
-
-class Step5WeightSource(WeightSource):
-    """Generate identical CPU-sampled weights for startup loading and IPC."""
-
-    seed = FIXED_WEIGHT_SEED
-
-    def __init__(self, case: WeightUpdateModelCase, device: torch.device) -> None:
-        self.case_id = case.id
-        self.device = device
-        self.asset_dir = Path(case.model)
-        metadata = json.loads((self.asset_dir / "inference" / "tensor_specs.json").read_text())
-        self.specs = [TensorSpec(name, getattr(torch, dtype), tuple(shape)) for name, shape, dtype in metadata]
-
-    @cached_property
-    def metadata(self) -> list[ParamMeta]:
-        return [ParamMeta(spec.name, spec.dtype, spec.shape) for spec in self.specs]
-
-    def _cpu_tensors(self) -> Iterator[tuple[str, torch.Tensor]]:
-        return sample_checkpoint_tensors(
-            iter(self.specs),
-            norm_suffixes=("norm.weight", "ln_pre.weight", "ln_1.weight", "ln_2.weight"),
-            constant_suffixes={".gamma": 0.1, ".ssmax_s": 1.0, ".bias": 0.0},
-        )
-
-    def iter_full(self) -> Iterator[tuple[str, torch.Tensor]]:
-        for name, tensor in self._cpu_tensors():
-            yield name, tensor.to(self.device)
-
-    def write_checkpoint(self, directory: str | Path) -> None:
-        target = Path(directory)
-        target.mkdir(parents=True, exist_ok=True)
-        _copy_checkpoint_assets(self.asset_dir, target)
-        _write_sharded_safetensors(target, self._cpu_tensors(), shard_limit=256 << 20)
 
 
 def _model_file(model: str, name: str) -> Path | None:
@@ -706,9 +588,10 @@ def _dsv41_endpoints() -> list[str]:
     return endpoints
 
 
-def _dsv41_http_get(
+def _checkpoint_http_get(
     path: str,
     *,
+    endpoints: list[str] | None = None,
     headers: dict[str, str] | None = None,
     timeout: int = 180,
     limit: int | None = None,
@@ -726,7 +609,7 @@ def _dsv41_http_get(
     import requests
 
     failures: list[str] = []
-    for endpoint in _dsv41_endpoints():
+    for endpoint in endpoints or _dsv41_endpoints():
         url = f"{endpoint}/{path}"
         try:
             with requests.get(url, headers=headers, timeout=timeout, stream=True) as response:
@@ -754,7 +637,7 @@ def _dsv41_fetch_weight_map() -> dict[str, str]:
         return json.loads(cached.read_text())
 
     path = f"{_DSV41_HF_REPO}/resolve/main/model.safetensors.index.json"
-    weight_map = json.loads(_dsv41_http_get(path))["weight_map"]
+    weight_map = json.loads(_checkpoint_http_get(path))["weight_map"]
     cached.write_text(json.dumps(weight_map))
     return weight_map
 
@@ -778,7 +661,7 @@ def _dsv41_fetch_header(shard: str) -> dict:
     path = f"{_DSV41_HF_REPO}/resolve/main/{shard}"
     header_len = 0
     for limit in (1 << 20, 8 << 20, 64 << 20):
-        raw = _dsv41_http_get(path, headers={"Range": f"bytes=0-{limit - 1}"}, limit=limit)
+        raw = _checkpoint_http_get(path, headers={"Range": f"bytes=0-{limit - 1}"}, limit=limit)
         if len(raw) < 8:
             raise RuntimeError(f"{shard}: short range response ({len(raw)} bytes)")
         header_len = struct.unpack("<Q", raw[:8])[0]
@@ -896,8 +779,8 @@ class DeepseekV41WeightSource(WeightSource):
             return torch.bfloat16, shape
         if _DSV41_GATE_TENSOR.match(name):
             # The router is shaped by the expert count.
-            return SAFETENSORS_DTYPES[dtype], (self._num_experts, *shape[1:])
-        return SAFETENSORS_DTYPES[dtype], shape
+            return _DSV41_TORCH_DTYPES[dtype], (self._num_experts, *shape[1:])
+        return _DSV41_TORCH_DTYPES[dtype], shape
 
     def _read_layout(self) -> list[TensorSpec]:
         weight_map = _dsv41_fetch_weight_map()
@@ -982,6 +865,95 @@ class DeepseekV41WeightSource(WeightSource):
         # ("Free memory on device ... is less than desired GPU memory
         # utilization"), so hand the memory back explicitly.
         _release_device_cache(self._device)
+
+
+def _update_checkpoint_config(config: dict, overrides: dict) -> None:
+    """Apply nested HF overrides to config.json, preserving sibling fields."""
+    for key, value in overrides.items():
+        if isinstance(value, dict) and isinstance(config.get(key), dict):
+            _update_checkpoint_config(config[key], value)
+        else:
+            config[key] = value
+
+
+def _step5_meta_layout(backbone_dir: Path, reduced_config: dict) -> list[tuple[str, tuple[int, ...], str]]:
+    # The official scripts use absolute sibling imports (model, kernel and vision_encoder).
+    sys.path.insert(0, str(backbone_dir))
+    backbone = import_module("model")
+    # TP1 gives the full checkpoint shapes. state_dict includes the persistent FP32 ssmax_s buffer.
+    config = backbone.Step5VLConfig(**(reduced_config | {"tp_size": 1}))
+    with torch.device("meta"):
+        state = backbone.Step5ForConditionalGeneration(config).state_dict()
+    return [(name, tuple(t.shape), str(t.dtype).removeprefix("torch.")) for name, t in sorted(state.items())]
+
+
+def prepare_step5_assets(directory: Path, case: WeightUpdateModelCase) -> None:
+    """Prepare the reduced assets and enumerate full checkpoint tensors once for both trainers."""
+    _copy_checkpoint_assets(_resolve_checkpoint_asset_dir(case.model), directory)
+    config_path = directory / "config.json"
+    config = json.loads(config_path.read_text())
+    _update_checkpoint_config(config, case.hf_overrides)
+    config_path.write_text(json.dumps(config))
+
+    backbone = directory / "inference"
+    backbone.mkdir()
+    # The official BF16 backbone uses sibling imports. Pin its ModelScope revision.
+    revision = "adeb51d6dc1a787374d8c81234fa8dbde259145e"
+    for name in ("model.py", "vision_encoder.py", "kernel.py"):
+        path = f"{case.model}/resolve/{revision}/inference/{name}"
+        (backbone / name).write_bytes(_checkpoint_http_get(path, endpoints=["https://modelscope.cn/models"]))
+    # Import the backbone in a fresh interpreter, without modifying the trainers' import paths.
+    with ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("spawn")) as pool:
+        specs = pool.submit(_step5_meta_layout, backbone, config).result()
+    (backbone / "tensor_specs.json").write_text(json.dumps(specs))
+
+
+class Step5WeightSource(WeightSource):
+    """Generate identical CPU-sampled weights for startup loading and IPC."""
+
+    seed = FIXED_WEIGHT_SEED
+
+    def __init__(self, case: WeightUpdateModelCase, device: torch.device) -> None:
+        self.case_id = case.id
+        self.device = device
+        self.asset_dir = Path(case.model)
+        metadata = json.loads((self.asset_dir / "inference" / "tensor_specs.json").read_text())
+        self.specs = [TensorSpec(name, getattr(torch, dtype), tuple(shape)) for name, shape, dtype in metadata]
+
+    @cached_property
+    def metadata(self) -> list[ParamMeta]:
+        return [ParamMeta(spec.name, spec.dtype, spec.shape) for spec in self.specs]
+
+    def _make_tensor(self, spec: TensorSpec) -> torch.Tensor:
+        cpu = torch.device("cpu")
+        for suffix, value in ((".gamma", 0.1), (".ssmax_s", 1.0), (".bias", 0.0)):
+            if spec.name.endswith(suffix):
+                return torch.full(spec.shape, value, dtype=spec.dtype, device=cpu)
+        return _sampled_tensor(
+            spec.name,
+            spec.shape,
+            spec.dtype,
+            cpu,
+            payload_seed=self.seed,
+            num_experts=0,
+            sample_on_cpu=True,
+            norm_suffixes=("norm.weight", "ln_pre.weight", "ln_1.weight", "ln_2.weight"),
+            integer_topk_names=None,
+        )
+
+    def _cpu_tensors(self) -> Iterator[tuple[str, torch.Tensor]]:
+        for spec in self.specs:
+            yield spec.name, self._make_tensor(spec)
+
+    def iter_full(self) -> Iterator[tuple[str, torch.Tensor]]:
+        for name, tensor in self._cpu_tensors():
+            yield name, tensor.to(self.device)
+
+    def write_checkpoint(self, directory: str | Path) -> None:
+        target = Path(directory)
+        target.mkdir(parents=True, exist_ok=True)
+        _copy_checkpoint_assets(self.asset_dir, target)
+        _write_sharded_safetensors(target, self._cpu_tensors(), shard_limit=256 << 20)
 
 
 def packed_buffer_size_for(source: WeightSource) -> int:
