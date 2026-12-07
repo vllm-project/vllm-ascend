@@ -1393,6 +1393,7 @@ class NPUModelRunner(GPUModelRunner):
             or not self.is_last_pp_rank
             or self.use_pp
             or manager is None
+            or not isinstance(manager._global_batch, AscendInputBatch)
             or manager.dcp_world_size != 1
             or manager._hidden_restore_idx is None
             or manager._is_draft_prefill_sharded
