@@ -16,7 +16,7 @@
 
 ### Row-pair and fused-norm variants
 
-- `_hc_combine_final_rowpair`: Automatically selected on Atlas A3 (`HardwareCapability.QWEN4EXP_TEXTGR_DECOMPOSED_NZ`) when `rows >= 16`, `rows % 2 == 0`, `hc_count <= 8`, `group_dim <= 4096`, and inputs are contiguous, processing two adjacent rows per program to amortize scalar addressing.
+- `_hc_combine_final_rowpair`: Automatically selected on the validated A2/A3/A5 Qwen4Exp path when `rows >= 16`, `rows % 2 == 0`, `hc_count <= 8`, `group_dim <= 4096`, and inputs are contiguous, processing two adjacent rows per program to amortize scalar addressing.
 - `_hc_combine_final_norm` / `_hc_combine_final_norm_segmented`: Fuses final-weight residual combine with grouped Gemma RMSNorm (`rows >= 80` selects the 2-segment reduction variant) for ACLGraph-captured `AscendTextGatedResidual.combine_and_mix` (`rows <= 256`), paired with `_hc_down_silu_inject` for merged down/injection activation.
 
 ## Parameters

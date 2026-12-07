@@ -7,6 +7,8 @@ package provides the stock path. The A3 candidate uses private prepacked NZ
 weights, and both Ascend paths produce final injection weights.
 """
 
+from functools import lru_cache
+
 import torch
 import torch.nn.functional as F
 from vllm.config.compilation import CUDAGraphMode
@@ -16,7 +18,8 @@ from vllm.model_executor.utils import refill_derived
 from vllm.models.qwen4_exp.amd.hyperconnection import GatedResidual
 
 from vllm_ascend.compilation.updatable_graph import _ACTIVE_GRAPH
-from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.qwen4_exp.hc import (
     _grouped_gemma_rmsnorm,
     _hc_combine_final_norm,
@@ -49,6 +52,11 @@ def _in_aclgraph_capture_or_warmup() -> bool:
 
 
 _HC_DECOMPOSED_MAX_ROWS = 256
+
+
+@lru_cache(maxsize=1)
+def _textgr_decomposed_nz_supported() -> bool:
+    return get_ascend_device_type() in {AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5}
 
 
 def _hc_decomposed_scope_active() -> bool:
@@ -163,7 +171,7 @@ class AscendTextGatedResidual(GatedResidual):
             or weight.ndim != 2
             or any(dim == 0 or dim % 16 for dim in weight.shape)
             for weight in (down, up)
-        ) or not get_current_hardware_profile().supports(HardwareCapability.QWEN4EXP_TEXTGR_DECOMPOSED_NZ):
+        ) or not _textgr_decomposed_nz_supported():
             return False
         import torch_npu
 

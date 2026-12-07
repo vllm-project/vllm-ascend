@@ -9,14 +9,23 @@ omitted because triton-ascend launches on an NPU stream instead.
 
 from __future__ import annotations
 
+from functools import lru_cache
+
 import torch
 import torch.nn.functional as F
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
 _HC_COMBINE_FINAL_BLOCK_SIZE = 1024
+
+
+@lru_cache(maxsize=1)
+def _textgr_decomposed_nz_supported() -> bool:
+    return get_ascend_device_type() in {AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5}
 
 
 @triton.jit
@@ -652,7 +661,7 @@ def _hc_combine_final(
         raise ValueError("HC combine inputs must be on the same NPU device")
     rows, group_dim, block_rows = _validate_combine_final_inputs(residual, block_output, injection, hc_count)
     if (
-        get_current_hardware_profile().supports(HardwareCapability.QWEN4EXP_TEXTGR_DECOMPOSED_NZ)
+        _textgr_decomposed_nz_supported()
         and rows >= 16
         and rows % 2 == 0
         and block_rows == rows
