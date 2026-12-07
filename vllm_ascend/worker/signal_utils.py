@@ -20,8 +20,7 @@ def preserve_termination_handlers() -> Iterator[None]:
         yield
     finally:
         for signum, handler in handlers.items():
-            # None denotes a native handler not representable by signal.signal.
-            # A native sigaction can replace a Python handler without updating
-            # the registry returned by getsignal().
-            if handler is not None and (callable(handler) or signal.getsignal(signum) is not handler):
+            # Restore every representable handler. Native sigaction can change
+            # the OS disposition without changing Python's getsignal() result.
+            if handler is not None:
                 signal.signal(signum, handler)
