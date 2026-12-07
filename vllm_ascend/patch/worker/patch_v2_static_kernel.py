@@ -39,10 +39,17 @@ def _wrap_capture(
             )
             return capture(self, create_forward_fn, *args, **kwargs)
 
-        def create_prepared_forward(desc: BatchExecutionDescriptor, warmup: bool) -> Callable[[CUDAGraphMode], None]:
-            forward_fn = create_forward_fn(desc, warmup=warmup)
-            if not warmup:
-                return forward_fn
+        def create_prepared_forward(
+            desc: BatchExecutionDescriptor, warmup: bool | None = None
+        ) -> Callable[[CUDAGraphMode], None]:
+            if vllm_version_is("0.34.0"):
+                assert warmup is not None
+                forward_fn = create_forward_fn(desc, warmup=warmup)
+                if not warmup:
+                    return forward_fn
+            else:
+                # Main signals warmup through CUDAGraphMode.NONE on the prepared forward.
+                forward_fn = create_forward_fn(desc)
 
             def forward(mode: CUDAGraphMode) -> None:
                 if mode == CUDAGraphMode.NONE:
@@ -79,7 +86,5 @@ def _wrap_end_segment(
     return end_segment_with_super_kernel
 
 
-# v0.34.0 predates the graph warmup hook added by vLLM #70190.
-if vllm_version_is("0.34.0"):
-    CudaGraphManager.capture = _wrap_capture(CudaGraphManager.capture)
+CudaGraphManager.capture = _wrap_capture(CudaGraphManager.capture)
 BreakableCUDAGraphCapture._end_segment = _wrap_end_segment(BreakableCUDAGraphCapture._end_segment)
