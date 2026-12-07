@@ -30,5 +30,5 @@ pytestmark = pytest.mark.skip(
         for case in (DEEPSEEK_V4_MTP_CASE, DEEPSEEK_V4_DSPARK_CASE)
     ],
 )
-def test_hccl_draft_then_target_update(tmp_path, monkeypatch, packed, enforce_eager, speculative_case):
+def test_hccl_draft_weight_updates(tmp_path, monkeypatch, packed, enforce_eager, speculative_case):
     run_draft_hccl_weight_transfer(tmp_path, monkeypatch, packed, enforce_eager, speculative_case)

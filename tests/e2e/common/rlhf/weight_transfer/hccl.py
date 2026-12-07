@@ -4,7 +4,7 @@
 """HCCL transactions with a TP1 rollout server and a separate trainer NPU.
 
 Direct reload alternates two checkpoints and checks each round against cold loading.
-Draft coverage sends draft, target, then different draft weights.
+Draft coverage updates D1 and restores the initial D0 weights.
 """
 
 import os
@@ -115,7 +115,7 @@ def run_hccl_weight_transfer_transaction(case: WeightUpdateModelCase, packed: bo
             engine.shutdown()
 
 
-def create_hccl_trainer(client, source, packed: bool, buffer_source=None):
+def create_hccl_trainer(client, source, packed: bool):
     """Initialize HCCL for either a target or draft synchronization client."""
     from vllm_ascend.distributed.weight_transfer.hccl_engine import HCCLTrainerInitInfo
 
@@ -127,7 +127,7 @@ def create_hccl_trainer(client, source, packed: bool, buffer_source=None):
             master_port=get_open_port(),
             world_size=INFERENCE_WORLD_SIZE + 1,
             packed=packed,
-            packed_buffer_size_bytes=packed_buffer_size_for(source if buffer_source is None else buffer_source),
+            packed_buffer_size_bytes=packed_buffer_size_for(source),
         ),
         client=client,
         source=source,
@@ -144,7 +144,7 @@ def run_draft_hccl_weight_transfer(
     @contextmanager
     def transfer_context(server, updates):
         client = WeightUpdateClient(server.url_root)
-        engine = create_hccl_trainer(client, updates[0][1], packed, updates[1][1])
+        engine = create_hccl_trainer(client, updates[0][1], packed)
 
         def send_update(role, source):
             client.is_draft = role == "draft"

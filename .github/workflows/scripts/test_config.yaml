@@ -67,6 +67,8 @@ curated_tests:
 skip_tests:
   # Pending native validation: DeepSeek draft IPC (MTP and DSpark).
   - tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/test_deepseek_draft_ipc.py
+  # Disabled after #20205; avoid scheduling a wholly skipped draft HCCL module.
+  - tests/e2e/pull_request/two_card/rlhf/weight_transfer/hccl/test_deepseek_hccl.py
   # Temporarily skipped: intermittent output mismatch with MRV2 + PP; investigating.
   - tests/e2e/pull_request/four_card/model_runner_v2/test_kvpp_pp.py
   # Temporarily skipped: the precision check in test_graph_mode.py is

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
-"""Transport-independent draft/target update checks against cold loading."""
+"""Draft update and restoration checks against normal startup loading."""
 
 from __future__ import annotations
 
@@ -145,9 +145,8 @@ def run_draft_weight_transfer(
     trainer_device_index: int,
     transfer_context: TransferContext,
     reload_mode: str = "layerwise",
-    draft_only: bool = False,
 ) -> None:
-    """Check updates against cold loading; draft-only runs restore the initial state."""
+    """Compare D1 with a cold load and restored D0 with the initial startup state."""
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
     torch.npu.set_device(trainer_device_index)
     device = torch.device("npu", trainer_device_index)
@@ -159,21 +158,12 @@ def run_draft_weight_transfer(
     first_draft_updated = FixedRandomWeightSource(case, device, seed=0, draft_case=draft_case, draft_seed=1)
     assert initial_source.draft_source is not None
     assert first_draft_updated.draft_source is not None
-    reference_sources = (("draft-1", first_draft_updated),)
-    updates: DraftUpdates = (("draft", first_draft_updated.draft_source, "draft-1"),)
-    if draft_only:
-        # Normal startup already provides an independent oracle for restoring D0.
-        # One additional cold load covers D1; target updates have their own lanes.
-        updates += (("draft", initial_source.draft_source, "initial"),)
-    else:
-        target_updated = FixedRandomWeightSource(case, device, seed=1, draft_case=draft_case, draft_seed=1)
-        second_draft_updated = FixedRandomWeightSource(case, device, seed=1, draft_case=draft_case, draft_seed=2)
-        assert second_draft_updated.draft_source is not None
-        reference_sources += (("target", target_updated), ("draft-2", second_draft_updated))
-        updates += (
-            ("target", target_updated, "target"),
-            ("draft", second_draft_updated.draft_source, "draft-2"),
-        )
+    # Startup already provides the independent oracle for restoring D0.
+    # Only D1 needs another cold load; target updates have their own lanes.
+    updates: DraftUpdates = (
+        ("draft", first_draft_updated.draft_source, "draft-1"),
+        ("draft", initial_source.draft_source, "initial"),
+    )
     env_dict = {
         "VLLM_SERVER_DEV_MODE": "1",
         "VLLM_RELOAD_MODE": reload_mode,
@@ -208,10 +198,9 @@ def run_draft_weight_transfer(
             yield server
 
     references = {}
-    for role, source in reference_sources:
-        with start_server(source) as server:
-            _, references[role], _ = collect_draft_observation(server, case, tensor_parallel_size=tensor_parallel_size)
-            (tmp_path / f"{role}-reference.json").write_text(json.dumps(references[role], indent=2))
+    with start_server(first_draft_updated) as server:
+        _, references["draft-1"], _ = collect_draft_observation(server, case, tensor_parallel_size=tensor_parallel_size)
+        (tmp_path / "draft-1-reference.json").write_text(json.dumps(references["draft-1"], indent=2))
 
     with (
         start_server(initial_source, live=True) as server,

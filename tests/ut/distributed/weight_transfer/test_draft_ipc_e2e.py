@@ -26,13 +26,13 @@ def test_draft_ipc_sets_serialization_and_graph_mode(monkeypatch, tmp_path):
         npu_ipc,
         "run_draft_weight_transfer",
         lambda *args, **kwargs: observed.append(
-            (os.environ["VLLM_ALLOW_INSECURE_SERIALIZATION"], kwargs["enforce_eager"], kwargs["draft_only"])
+            (os.environ["VLLM_ALLOW_INSECURE_SERIALIZATION"], kwargs["enforce_eager"])
         ),
     )
 
     npu_ipc.run_draft_npu_ipc_weight_transfer(tmp_path, monkeypatch, object())
 
-    assert observed == [("1", False, True)]
+    assert observed == [("1", False)]
 
 
 @pytest.mark.parametrize("stale_restore", [False, True])
@@ -108,7 +108,6 @@ def test_draft_only_runner_checks_restoration_with_two_server_starts(monkeypatch
             inference_device_index=0,
             trainer_device_index=0,
             transfer_context=transfer_context,
-            draft_only=True,
         )
     assert started == [1, 0]
     assert sent == [1, 0]

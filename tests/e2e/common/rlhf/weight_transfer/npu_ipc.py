@@ -329,5 +329,4 @@ def run_draft_npu_ipc_weight_transfer(tmp_path, monkeypatch, speculative_case):
         inference_device_index=INFERENCE_DEVICE_INDEX,
         trainer_device_index=INFERENCE_DEVICE_INDEX,
         transfer_context=partial(_draft_ipc_transfer_context, speculative_case=speculative_case),
-        draft_only=True,
     )
