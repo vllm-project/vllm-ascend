@@ -2606,6 +2606,13 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
             if not is_fusion_moe_shared_experts_layer:
                 loaded_params.add(name)
 
+        if get_ascend_config().enable_deepgemm_qkv_projection:
+            from vllm_ascend.models.deepseek_v41.input_projections import prepare_target_qkv
+
+            prepare_target_qkv(self.model.layers)
+        for module in self.model.modules():
+            if isinstance(module, DeepseekV41Compressor):
+                module.refresh_c2_projection_weight()
         return loaded_params
 
     @property
