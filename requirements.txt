@@ -17,7 +17,7 @@ torch==2.13.0
 torch-npu==2.13.0.post1
 torchvision==0.28.0
 torchaudio==2.11.0
-triton-ascend===3.6.0.post2
+triton-ascend===3.6.0+dev20261202
 wheel
 xgrammar>=0.1.30
 pandas-stubs

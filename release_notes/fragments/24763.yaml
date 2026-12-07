@@ -1,0 +1,6 @@
+pr: 24763
+entries:
+  - category: dependency
+    text: >-
+      Updated Triton Ascend from 3.6.0.post2 to 3.6.0+dev20261202.
+      If you use a private package mirror, sync the wheel from the Ascend nightly index.
