@@ -37,30 +37,76 @@ constexpr uint64_t resolver_hash_capacity(uint64_t hot, uint64_t union_rows, uin
     return hash_size < max_hash_size ? hash_size : max_hash_size;
 }
 
-// arch22 kernels use scalar UB storage without the SIMT DCache reservation; the
-// runtime reserve is 16 KiB and the complete hot-tag row stays resident across
-// the union walk (see the migrated arch22 resolver header).
+// arch22 kernels use scalar/vector UB storage without the SIMT DCache
+// reservation; the runtime reserve is 16 KiB. Hot tags are streamed from GM
+// into a 1-bit hit bitmap instead of keeping a full hot-tag row resident in UB,
+// and hash values plus the LRU permutation store int16 slot IDs. Keeping 10
+// tiles of vector scratch above the permutation preserves vectorized union,
+// and emit while fitting MTP7+ (hot >= 16384) inside 176 KiB UB.
 inline constexpr uint64_t kResolverArch22ReserveBytes = 16 * 1024;
+inline constexpr uint64_t kResolverArch22Tile = 256;
+inline constexpr uint64_t kResolverArch22MinResidentHot = 3072;
+inline constexpr uint64_t kResolverArch22MaxResidentColumns = 2048;
+inline constexpr uint64_t kResolverArch22OrderScratchWords = 10 * kResolverArch22Tile;
 
 inline constexpr uint64_t resolver_arch22_ub_budget(uint64_t platform_ub_bytes) {
     return platform_ub_bytes > kResolverArch22ReserveBytes ?
         platform_ub_bytes - kResolverArch22ReserveBytes : 0;
 }
 
-constexpr uint64_t resolver_arch22_scratch_words(uint64_t hot, uint64_t hash_size) {
-    return 2 * hash_size + 2 * hot + 512;
+#if defined(__CCE_AICORE__)
+#define HISPARSE_ARCH22_LAYOUT __aicore__ inline
+#else
+#define HISPARSE_ARCH22_LAYOUT constexpr
+#endif
+
+HISPARSE_ARCH22_LAYOUT uint64_t resolver_arch22_align(uint64_t bytes) {
+    return (bytes + 31) / 32 * 32;
 }
 
-constexpr uint64_t resolver_arch22_scratch_bytes(uint64_t hot, uint64_t hash_size) {
-    return (resolver_arch22_scratch_words(hot, hash_size) + 15) / 16 * 64 + kResolverDescriptorBytes;
+HISPARSE_ARCH22_LAYOUT uint64_t resolver_arch22_perm_words(uint64_t hot) {
+    return (hot + 15) / 16 * 8;
 }
 
-constexpr uint64_t resolver_arch22_hash_capacity(uint64_t hot, uint64_t union_rows, uint64_t ub_budget) {
-    uint64_t hash_size = 1;
-    while (hash_size <= union_rows) hash_size <<= 1;
-    const uint64_t available_words = (ub_budget - kResolverDescriptorBytes) / 64 * 16;
-    const uint64_t fixed_words = 2 * hot + 512;
-    const uint64_t max_hash_size = (available_words - fixed_words) / 2;
-    return hash_size < max_hash_size ? hash_size : max_hash_size;
+HISPARSE_ARCH22_LAYOUT uint64_t resolver_arch22_order_words(uint64_t hot) {
+    return resolver_arch22_perm_words(hot) + kResolverArch22OrderScratchWords;
 }
+
+HISPARSE_ARCH22_LAYOUT uint64_t resolver_arch22_order_bytes(uint64_t hot) {
+    return resolver_arch22_order_words(hot) * sizeof(int32_t);
+}
+
+HISPARSE_ARCH22_LAYOUT uint64_t resolver_arch22_values_bytes(uint64_t hot, uint64_t hash_size) {
+    const uint64_t resident_cols = hash_size < kResolverArch22MaxResidentColumns
+        ? hash_size : kResolverArch22MaxResidentColumns;
+    const uint64_t slots_bytes = hash_size * sizeof(int16_t);
+    const uint64_t resident_bytes = hot >= kResolverArch22MinResidentHot
+        ? resident_cols * sizeof(int32_t) : 0;
+    return resolver_arch22_align(slots_bytes > resident_bytes ? slots_bytes : resident_bytes);
+}
+
+HISPARSE_ARCH22_LAYOUT uint64_t resolver_arch22_scratch_bytes(uint64_t hot, uint64_t hash_size) {
+    return resolver_arch22_align(hash_size * sizeof(int32_t)) +
+           resolver_arch22_values_bytes(hot, hash_size) +
+           resolver_arch22_order_bytes(hot) +
+           2 * kResolverArch22Tile * sizeof(int32_t) +
+           kResolverDescriptorBytes;
+}
+
+HISPARSE_ARCH22_LAYOUT uint64_t resolver_arch22_hash_capacity(uint64_t hot, uint64_t union_rows, uint64_t ub_budget) {
+    uint64_t lower = union_rows + 1;
+    uint64_t upper = 1;
+    while (upper <= union_rows) upper <<= 1;
+    // The caller already validated that lower fits; keep the largest usable hash.
+    while (lower < upper) {
+        const uint64_t middle = (lower + upper + 1) / 2;
+        if (resolver_arch22_scratch_bytes(hot, middle) <= ub_budget) {
+            lower = middle;
+        } else {
+            upper = middle - 1;
+        }
+    }
+    return lower;
+}
+#undef HISPARSE_ARCH22_LAYOUT
 }  // namespace vllm_ascend::hisparse

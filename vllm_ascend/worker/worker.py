@@ -434,6 +434,10 @@ class NPUWorker(GPUWorker):
             self._check_nz_disabled()
         self.sleep_mode_backend.resume(tags)
         if tags is None or "kv_cache" in tags:
+            from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+
+            if isinstance(self.model_runner, NPUModelRunner):
+                self.model_runner.restore_c8_mxfp_v_scale_caches()
             # Reverse the sleep/discard unregister order (and match future
             # super().wake_up() in RFC #22572 P6): restore KV connector caches
             # before re-registering Mooncake buffers.
@@ -480,6 +484,7 @@ class NPUWorker(GPUWorker):
     def finish_weight_update(self) -> None:
         super().finish_weight_update()
         self._refresh_recurrent_gate_biases()
+        self._refresh_c8_mxfp_v_scale_cpu_copies()
 
     def shutdown(self) -> None:
         model = getattr(getattr(self, "model_runner", None), "model", None)
@@ -1313,6 +1318,11 @@ class NPUWorker(GPUWorker):
 
     def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
         """Allocate NPU KV cache with the specified kv_cache_config."""
+        # EngineCore resolves these after planning the cache groups. Adopt the
+        # final values before building worker attention metadata.
+        self.cache_config.hash_block_size = kv_cache_config.hash_block_size
+        self.cache_config.cache_hit_alignment_tokens = kv_cache_config.cache_hit_alignment_tokens
+
         speculator = getattr(self.model_runner, "speculator", None)
         if speculator is not None and allows_dcp_kv_interleave_auto_resolution(self.vllm_config):
             # EngineCore has published the final interleave. Sync draft config
@@ -1447,7 +1457,13 @@ class NPUWorker(GPUWorker):
         num_tokens = self.model_runner.decode_query_len
         # Idle DP worker RPCs also need the current config for replay metadata.
         with set_current_vllm_config(self.vllm_config):
-            self.model_runner._dummy_run(num_tokens, uniform_decode=True, skip_gdn_state_update=True)
+            # The dummy forward still dispatches the tokens the busy ranks
+            # sent; its experts execute them and the operator counts them.
+            # Keeping the record gate alive feeds that load to the
+            # rearrangement instead of treating the idle replicas as empty.
+            self.model_runner._dummy_run(
+                num_tokens, uniform_decode=True, skip_gdn_state_update=True, keep_eplb_recording=True
+            )
 
     def _init_worker_distributed_environment(self) -> None:
         """Initialize the distributed environment."""
@@ -1490,9 +1506,16 @@ class NPUWorker(GPUWorker):
 
         refresh_recurrent_gate_biases(self.model_runner.get_model())
 
+    def _refresh_c8_mxfp_v_scale_cpu_copies(self) -> None:
+        from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+
+        if isinstance(self.model_runner, NPUModelRunner):
+            self.model_runner.refresh_c8_mxfp_v_scale_cpu_copies()
+
     def reload_weights(self, *args, **kwargs) -> None:
         self.model_runner.reload_weights(*args, **kwargs)
         self._refresh_recurrent_gate_biases()
+        self._refresh_c8_mxfp_v_scale_cpu_copies()
 
     def check_health(self) -> None:
         logger.debug("check_health starting for rank %s...", self.local_rank)
