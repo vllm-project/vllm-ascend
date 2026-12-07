@@ -329,9 +329,9 @@ PR selection happens server-side, so the scheduler only supplies the event.
 The implementation lives in
 [`vllm-ascend/main2main_flow`](https://github.com/vllm-ascend/main2main_flow)
 (`main2main_flow/pr_maintenance`) and is installed by the
-`.github/actions/install-main2main-flow` composite action, which tracks that
-repository's `main` branch: fixes to the maintenance flow take effect without
-a vllm-ascend change.
+`.github/workflows/scripts/install_main2main_flow.sh` script, which tracks
+that repository's `main` branch: fixes to the maintenance flow take effect
+without a vllm-ascend change.
 
 ### /rerun
 
