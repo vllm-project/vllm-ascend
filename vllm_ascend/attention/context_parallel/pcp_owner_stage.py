@@ -261,7 +261,10 @@ class PcpOwnerStageCache:
             self._done_events = [torch.npu.Event() for _ in range(2)]
         index = self._event_cursor
         self._event_cursor = (index + 1) % 2
-        return self._start_events[index], self._done_events[index]
+        start_events = self._start_events
+        done_events = self._done_events
+        assert start_events is not None and done_events is not None
+        return start_events[index], done_events[index]
 
     def _source_slots(self, source_cache: torch.Tensor) -> torch.Tensor:
         """Cache the full-slot 2-D view of one source cache buffer."""

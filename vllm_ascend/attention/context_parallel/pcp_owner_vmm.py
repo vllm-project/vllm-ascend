@@ -648,7 +648,7 @@ class PcpOwnerSlabRuntime:
         if self.pcp_size <= 1 or self.rank < 0:
             raise PcpOwnerVmmUnavailable(f"invalid PCP group rank/world size {self.rank}/{self.pcp_size}")
         try:
-            self._dist = dist_module or importlib.import_module("torch.distributed")
+            self._dist: Any = dist_module or importlib.import_module("torch.distributed")
         except ImportError as error:
             raise PcpOwnerVmmUnavailable(f"torch.distributed is unavailable: {error}") from error
         self._backend = backend or AclVmmBackend()
@@ -670,8 +670,8 @@ class PcpOwnerSlabRuntime:
     def slabs(self) -> tuple[_OwnerSlab, ...]:
         return tuple(self._slabs)
 
-    def _all_gather(self, value: object) -> list[object]:
-        gathered: list[object] = [None] * self.pcp_size
+    def _all_gather(self, value: dict[str, Any]) -> list[dict[str, Any]]:
+        gathered: list[dict[str, Any]] = [{} for _ in range(self.pcp_size)]
         self._dist.all_gather_object(gathered, value, group=self.cpu_group)
         return gathered
 
@@ -701,7 +701,7 @@ class PcpOwnerSlabRuntime:
             }
         )
         failures = [entry.get("error") for entry in endpoints if not entry.get("ok")]
-        local_error: BaseException | None = None
+        local_error = None
         if failures:
             local_error = PcpOwnerVmmUnavailable("PCP endpoint exchange failed: " + "; ".join(map(str, failures)))
         devices: tuple[int, ...] = ()
@@ -1042,6 +1042,8 @@ class PcpOwnerSlabRuntime:
                 "; ".join(failures),
             )
             return None
+        assert base_address is not None
+        assert physical is not None
 
         imported: dict[int, AclPhysicalHandle] = {}
         mapped: list[int] = []
@@ -1074,12 +1076,14 @@ class PcpOwnerSlabRuntime:
         # failed, so the rollback path cannot deadlock.
         self._barrier("map-complete")
         if map_error is None:
+            assert external is not None
             try:
                 self._smoke_write(external.tensor, plan)
             except BaseException as error:  # noqa: BLE001
                 map_error = error
         self._barrier("smoke-write")
         if map_error is None:
+            assert external is not None
             try:
                 self._smoke_verify(external.tensor, plan, names)
             except BaseException as error:  # noqa: BLE001
@@ -1088,6 +1092,7 @@ class PcpOwnerSlabRuntime:
         # magic words, otherwise the zero fill races the verification.
         self._barrier("smoke-verify")
         if map_error is None:
+            assert external is not None
             try:
                 self._zero_owned(external.tensor, plan)
             except BaseException as error:  # noqa: BLE001
@@ -1128,6 +1133,7 @@ class PcpOwnerSlabRuntime:
             )
             return None
 
+        assert external is not None
         slab = _OwnerSlab(
             layer_names=names,
             plan=plan,

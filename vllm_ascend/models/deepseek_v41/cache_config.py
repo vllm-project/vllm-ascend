@@ -327,8 +327,8 @@ def _group_layer_specs(specs, pcp_config=None):
     # Stage-local SWA counts need not be divisible by the number of KV sources.
     # zip_longest also absorbs the empty column contributed by an index-only
     # tuple (pcp_config.local_index).
-    for names in zip_longest(*swa_columns):
-        groups.append({name: padded[name] for name in names if name is not None})
+    for column_names in zip_longest(*swa_columns):
+        groups.append({name: padded[name] for name in column_names if name is not None})
 
     draft_names = [
         name
@@ -382,7 +382,7 @@ def _get_worker_layer_tuples(groups, pcp_config=None):
         return [max(specs[name].page_size_bytes for name in names) for names in slots], slots
     _, source_tuples = get_layer_tuples(specs, pcp_config)
     # A column's entries need distinct slots; different columns may alias.
-    columns = [[]]
+    columns: list[list[tuple[str, ...]]] = [[]]
     index_slots: list[tuple[str, ...]] = []
     for names in source_tuples:
         mla_names = tuple(name for name in names if isinstance(specs[name], AscendMLAAttentionSpec))
