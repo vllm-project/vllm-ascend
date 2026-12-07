@@ -5,11 +5,13 @@
 Each full-history block owns both components. Recurrent groups use disjoint
 IDs from the same pool and may alias main-page physical slots. Token ownership
 never depends on the relative byte sizes of the two attention components.
-DSpark shares full-history block IDs when its sharding matches the target,
-with a separate region in the backing for every draft layer.
+Full-history DSpark shares block IDs when its sharding matches the target.
+Sliding-window drafts own separate groups with native pages sized against
+the target page. Every draft layer has a separate region in the backing.
 """
 
 from dataclasses import replace
+from math import gcd
 
 from vllm.config import VllmConfig
 from vllm.model_executor.models.utils import extract_layer_index
@@ -21,6 +23,8 @@ from vllm.v1.kv_cache_interface import (
 
 from vllm_ascend.core.kv_cache_compat import (
     KVCacheGroupSpec,
+    SlidingWindowMLASpec,
+    SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
@@ -58,6 +62,42 @@ def _validate_paired_sfa_pages(specs) -> None:
         raise ValueError("Paired SFA recurrent pages must match the main MLA page size.")
 
 
+def _paired_sfa_sliding_draft_groups(target_groups, draft):
+    """Size native GQA window pages against the settled target/state page.
+
+    Keep the backend-selected block as the kernel quantum. A larger manager
+    block must divide every target block so prefix/scheduler alignment does
+    not grow. Draft layers retain their own dense backing, without padding
+    their K/V planes to the target's packed MLA geometry.
+    """
+    _, _, _, _, target_page, _, _ = _layout(target_groups)
+    target_alignment = gcd(*(group.kv_cache_spec.block_size for group in target_groups))
+    buckets = []
+    for name, spec in draft.items():
+        native = replace(spec, page_size_padded=None)
+        kernel_block = native.block_size
+        max_ratio = min(target_page // native.page_size_bytes, target_alignment // kernel_block)
+        ratio = next(
+            (ratio for ratio in range(max_ratio, 0, -1) if target_alignment % (ratio * kernel_block) == 0),
+            1,
+        )
+        resized = replace(native, block_size=kernel_block * ratio)
+        for bucket in buckets:
+            if UniformTypeKVCacheSpecs.from_specs({**bucket, name: resized}) is not None:
+                bucket[name] = resized
+                break
+        else:
+            buckets.append({name: resized})
+    return [
+        KVCacheGroupSpec(
+            list(bucket),
+            UniformTypeKVCacheSpecs.from_specs(bucket),
+            is_eagle_group=any(getattr(spec, "non_causal_multi_token_decode", False) for spec in bucket.values()),
+        )
+        for bucket in buckets
+    ]
+
+
 def paired_sfa_cache_groups(config, specs, *, layer_configs=None):
     if layer_configs is None:
         draft = {name: spec for name, spec in specs.items() if getattr(spec, "is_draft", False)}
@@ -70,6 +110,18 @@ def paired_sfa_cache_groups(config, specs, *, layer_configs=None):
     if any(isinstance(spec, AscendMLAAttentionSpec) and spec.uses_packed_sfa_main_cache for spec in draft.values()):
         raise ValueError("Kimi DSpark draft groups require ordinary attention cache specs.")
     ordered = dict(sorted(draft.items(), key=lambda item: extract_layer_index(item[0])))
+
+    windowed = {
+        name: spec
+        for name, spec in ordered.items()
+        if vllm_version_is("0.34.0")
+        and isinstance(spec, SlidingWindowSpec)
+        and not isinstance(spec, SlidingWindowMLASpec)
+        and spec.tokens_per_state == 1
+    }
+    if windowed:
+        groups.extend(_paired_sfa_sliding_draft_groups(groups, windowed))
+        ordered = {name: spec for name, spec in ordered.items() if name not in windowed}
 
     # Share logical ownership while retaining separate physical regions.
     # UniformType retains per-layer dtype/layout/non-causal flags; the strict
