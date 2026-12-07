@@ -20,9 +20,15 @@
 
 from typing import TYPE_CHECKING
 
+import numpy as np
 import torch
 from vllm.triton_utils import tl, triton
+from vllm.v1.worker.gpu.sample.bad_words import BadWordsState
 from vllm.v1.worker.gpu.sample.gumbel import _TL_RAND_MIN, spec_step_seed
+from vllm.v1.worker.gpu.sample.logit_bias import LogitBiasState
+from vllm.v1.worker.gpu.sample.logits_processor.interface import LogitsContext
+from vllm.v1.worker.gpu.sample.penalties import PenaltiesState
+from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import (
     _compute_cumulative_log_p_kernel,
     _compute_global_residual_mass,
@@ -35,6 +41,7 @@ from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import (
     _compute_local_logits_stats_kernel as _compute_block_stats_kernel,
 )
 
+from vllm_ascend import envs
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ops.triton.spec_decode.entropy_verify import (
     _entropy_partials_kernel,
@@ -46,6 +53,152 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 
 _ENTROPY_EPSILON = 1e-10
+
+
+_ORIGINAL_VERIFY = getattr(RejectionSampler, "_verify", None)
+
+
+def _has_active_logits_processors(sampler, idx_mapping_np):
+    """Only allocate FP32 working logits when a processor can modify them.
+
+    Unknown/custom processors conservatively retain the working copy. Built-in
+    request masks are CPU metadata, so this decision never synchronizes NPU.
+    """
+    for processor in sampler.logits_processors:
+        if type(processor) is LogitBiasState:
+            active = processor.use_logit_bias[idx_mapping_np]
+        elif type(processor) is PenaltiesState:
+            active = processor.use_penalty[idx_mapping_np]
+        elif type(processor) is BadWordsState:
+            active = processor.num_bad_words.np[idx_mapping_np] != 0
+        else:
+            return True
+        if np.any(active):
+            return True
+    budget = sampler.thinking_budget_state
+    return bool(budget.enabled and np.any(budget.use_thinking_budget[idx_mapping_np]))
+
+
+def verify_with_fused_target_sampling(
+    self,
+    logits,
+    draft_logits,
+    draft_sampled,
+    pos,
+    cu_num_logits,
+    idx_mapping,
+    idx_mapping_np,
+    expanded_idx_mapping,
+    expanded_local_pos,
+    seq_lens_upper_bound_np,
+):
+    """Replace only MRv2 target transforms; retain native verification/RNG.
+
+    The existing MRv2 verification contract consumes masked logits, so the
+    fused transform returns that representation instead of probabilities.
+    Remove this method rebind once upstream exposes a target-transform hook.
+    """
+    states = self.sampler.sampling_states
+    if (
+        not envs.VLLM_ASCEND_FUSED_TARGET_SAMPLING
+        or np.all(states.temperature.np[idx_mapping_np] == 0)
+        or self.watermark_key is not None
+    ):
+        return _ORIGINAL_VERIFY(
+            self,
+            logits,
+            draft_logits,
+            draft_sampled,
+            pos,
+            cu_num_logits,
+            idx_mapping,
+            idx_mapping_np,
+            expanded_idx_mapping,
+            expanded_local_pos,
+            seq_lens_upper_bound_np,
+        )
+
+    # Keep min-p's temperature-dependent semantics in the existing processor.
+    # The common min-p-disabled path fuses temperature directly in the kernel.
+    if np.any(states.min_p.np[idx_mapping_np] > 0):
+        processed = self.sampler.apply_sampling_params(
+            logits,
+            expanded_idx_mapping,
+            idx_mapping,
+            idx_mapping_np,
+            pos,
+            draft_sampled,
+            expanded_local_pos,
+            seq_lens_upper_bound_np,
+            skip_top_k_top_p=True,
+        )
+        # The original processor already applied temperature; None selects 1
+        # inside the fused kernel without a per-row constant Fill.
+        temperature = None
+    else:
+        processed = logits
+        if np.any(self.sampler.needs_logits_processing[idx_mapping_np]) and _has_active_logits_processors(
+            self.sampler, idx_mapping_np
+        ):
+            processed = logits.to(torch.float32, copy=True)
+            ctx = LogitsContext(
+                expanded_idx_mapping=expanded_idx_mapping,
+                idx_mapping=idx_mapping,
+                idx_mapping_np=idx_mapping_np,
+                expanded_local_pos=expanded_local_pos,
+                input_ids=draft_sampled,
+                pos=pos,
+                seq_lens_upper_bound_np=seq_lens_upper_bound_np,
+            )
+            for processor in self.sampler.logits_processors:
+                processed = processor.apply(processed, ctx)
+            self.sampler.thinking_budget_state.apply(processed, ctx)
+        temperature = states.temperature.gpu
+
+    # Use request CPU metadata; never read device parameters back to the host.
+    selected = idx_mapping_np
+    top_p = states.top_p.gpu if np.any(states.top_p.np[selected] < 1) else None
+    selected_top_k = states.top_k.np[selected]
+    top_k = states.top_k.gpu if np.any((selected_top_k >= 0) & (selected_top_k < logits.shape[-1])) else None
+    selected_temperature = states.temperature.np[selected]
+    needs_temperature = temperature is not None and np.any((selected_temperature != 0) & (selected_temperature != 1))
+    if top_p is not None or top_k is not None or needs_temperature:
+        # Keep optional TileLang imports out of default worker startup.
+        from vllm_ascend.worker.v2.sample.target_sampling_deepinfer import fused_target_logits
+
+        processed = fused_target_logits(
+            processed,
+            temperature if needs_temperature else None,
+            top_p,
+            top_k,
+            row_to_request=expanded_idx_mapping,
+        )
+    sampled, num_sampled = rejection_sample(
+        processed,
+        draft_logits,
+        draft_sampled,
+        cu_num_logits,
+        pos,
+        idx_mapping,
+        expanded_idx_mapping,
+        expanded_local_pos,
+        states.temperature.gpu,
+        states.seeds.gpu,
+        self.num_speculative_steps,
+        self.synthetic_conditional_rates,
+        use_fp64=self.sampler.use_fp64_gumbel,
+        use_block_verification=self.use_block_verification,
+        fly_window_size=self.fly_window_size,
+        fly_entropy_threshold=self.fly_entropy_threshold,
+        fly_entropy_top_k=self.fly_entropy_top_k,
+        skip_masked_vocab_blocks=bool(np.any(self.sampler.may_mask_logits[idx_mapping_np])),
+        **self._watermarking_kwargs(draft_sampled, expanded_idx_mapping, expanded_local_pos),
+    )
+    if self.sampler.trace_replay_state is not None:
+        self.sampler.trace_replay_state.apply_trace_to_verified(
+            sampled, num_sampled, draft_sampled, cu_num_logits, idx_mapping
+        )
+    return processed, sampled, num_sampled
 
 
 @triton.jit
