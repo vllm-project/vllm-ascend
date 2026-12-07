@@ -1854,6 +1854,25 @@ def _setup_worker_and_scheduler(
     if get_current_hardware_profile().supports(HardwareCapability.AUTO_ENABLE_CUSTOM_OPS):
         vllm_config.compilation_config.custom_ops = ["all"]
 
+    # PrefixWindowScheduler: static dual-threshold prefix window
+    # (additional_config.prefix_recompute_window; disabled by default).
+    prefix_window_config = getattr(ascend_config, "prefix_recompute_window", None)
+    if (prefix_window_config is not None
+            and getattr(prefix_window_config, "enabled", False)):
+        vllm_config.scheduler_config.scheduler_cls = (
+            "vllm_ascend.core.prefix_window_scheduler.AsyncPrefixWindowScheduler"
+            if vllm_config.scheduler_config.async_scheduling
+            else "vllm_ascend.core.prefix_window_scheduler.PrefixWindowScheduler")
+
+    # PrefixWindowScheduler: static dual-threshold prefix window
+    # (additional_config.prefix_recompute_window; disabled by default).
+    prefix_window_config = getattr(ascend_config, "prefix_recompute_window", None)
+    if (prefix_window_config is not None
+            and getattr(prefix_window_config, "enabled", False)):
+        vllm_config.scheduler_config.scheduler_cls = (
+            "vllm_ascend.core.prefix_window_scheduler.AsyncPrefixWindowScheduler"
+            if vllm_config.scheduler_config.async_scheduling
+            else "vllm_ascend.core.prefix_window_scheduler.PrefixWindowScheduler")
     # Select specialized scheduler class
     scheduler_config = ascend_config.scheduler_config
     if scheduler_config.dyntra_lb_config.enabled and not scheduler_config.recompute_scheduler_enable:
