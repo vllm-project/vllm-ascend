@@ -6,7 +6,7 @@ the tables into MemFabric BM host DRAM. Consumers join the BM group and use
 the existing NPU gather/dequantization kernel; only selected BF16 results are
 materialized in HBM. This does not remove model collectives or KV transfer.
 
-The default remains unchanged. Without `shared_engram`, existing
+The default remains unchanged. Without shared Engram endpoints, existing
 HBM and host-offload paths retain their normal behavior.
 
 ## Requirements
@@ -28,6 +28,12 @@ HBM and host-offload paths retain their normal behavior.
 ## Start and attach
 
 Shared host Engram requires Model Runner V2.
+
+The consumer backend is selected from the installed Ascend device profile: 910C selects MemFabric BM, while
+910B and 950DT/950PR select HIXL. The rest of this page covers the 910C MemFabric
+path. `endpoints` selects placement: one endpoint attaches to a single owner, and
+two or more endpoints use the listed owners in order for static sharding.
+Consumers do not set `backend`.
 
 Start the owner in a supervised process, using an address reachable from every
 consumer:
@@ -60,15 +66,14 @@ clients keep the same BM session alive throughout the model lifetime.
 Add these options to each server's otherwise unchanged launch:
 
 ```bash
---engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
---additional-config '{"shared_engram":{"backend":"a3","endpoints":["OWNER_ADDRESS:29500"]}}'
+--engram-config '{"cpu_offload":true,"dp_shared_memory":true,"endpoints":["OWNER_ADDRESS:29500"]}'
 ```
 
-Merge this key into any existing additional configuration; do not replace
-other model settings. Consumers validate identity and layout, import their TP
-row views, and skip reloading shared table parameters. Consumers contribute zero
-local DRAM/HBM table capacity. MemFabric handles allocation, membership and
-mapping; a one-time `gva_to_va(..., LOCAL_DEVICE)` resolution supplies the NPU
+Merge these fields into any existing `--engram-config` object; do not replace
+other model settings. `endpoint` is the legacy single-owner alias. Consumers
+validate identity and layout, import their TP row views, and skip reloading
+shared table parameters. Consumers contribute zero local DRAM/HBM table
+capacity. MemFabric handles allocation, membership and mapping; a one-time `gva_to_va(..., LOCAL_DEVICE)` resolution supplies the NPU
 pointer table. Runtime lookup is still a direct load plus dequantization into
 selected BF16 HBM rows, with no BM copy/staging call or per-request GVA query.
 Different TP layouts
@@ -90,7 +95,7 @@ stale generation metadata. Automatic orphan reclamation and transparent owner
 failover are not implemented. Active-graph owner-failure behavior still needs
 hardware validation before production use.
 
-To fall back, restart consumers without `shared_engram`. Budget for
+To fall back, restart consumers without shared Engram endpoints. Budget for
 the original per-instance table replicas before doing so. Preserve the owner
 until all shared consumers are gone.
 
@@ -206,11 +211,11 @@ python -m vllm_ascend.shared_engram --backend a3 --model /models/immutable-check
 ```
 
 After both report `POOL_READY`, configure consumers with
-`{"shared_engram":{"backend":"a3","endpoints":["OWNER0:29500","OWNER1:29500"]}}`
-in `--additional-config` alongside the Engram options above. Endpoint order
-must match shard indices. The consumer validates all owners before importing
-mappings. Every table needs at least one 4,194,304-row chunk per owner. Each
-owner packs its table ranges into one BM object, and model layers share the
+`--engram-config '{"cpu_offload":true,"dp_shared_memory":true,"endpoints":["OWNER0:29500","OWNER1:29500"]}'`.
+Endpoint order must match shard indices, and the consumer selects MemFabric BM
+from the 910C hardware automatically. The consumer validates all owners before
+importing mappings. Every table needs at least one 4,194,304-row chunk per
+owner. Each owner packs its table ranges into one BM object, and model layers share the
 consumer mapping. Each tensor begins on a GiB boundary so lookup chunks stay
 within one mapped slab. This padding and BM allocation rounding increase the
 physical memory required.
@@ -220,4 +225,5 @@ failed owner makes the group unavailable; restart the complete group with a new
 generation. These static shards do not provide failover.
 
 For a single owner, pass a one-element `endpoints` list. The legacy
-`endpoint` string form is still accepted.
+`endpoint` string form is still accepted. The backend is detected from the
+hardware and is not set by consumers.
