@@ -38,6 +38,7 @@ from vllm_ascend.attention.utils import (
 from vllm_ascend.distributed.parallel_state import get_qkv_iproj_tp_group
 from vllm_ascend.models.glm5next.kda_input_projection_tp import KDAInputProjectionTP
 from vllm_ascend.models.glm5next.ops.causal_conv1d import causal_conv1d
+from vllm_ascend.models.glm5next.ops.direct_kda_3in1_a3 import try_direct_kda_3in1
 from vllm_ascend.models.glm5next.ops.kda import KDA_MAX_RECURRENT_TOKENS, chunk_kda, recurrent_kda
 from vllm_ascend.models.glm5next.recoverssm_config import use_glm_recoverssm
 from vllm_ascend.ops.recurrent_pcp import prepare_recurrent_pcp_config
@@ -650,13 +651,28 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 device=hidden_states.device,
             )
         # Keep the layer's dispatch outside piecewise graph compilation.
-        self._forward_core(
-            qkv_proj_states=qkv,
-            g1=g1,
-            beta=beta,
-            core_attn_out=core_attn_out,
-        )
-        core_attn_out = self.o_norm(core_attn_out, g2)
+        # Pass g2 into _forward_core when unmodified so eligible Atlas A3
+        # decode/spec-verify steps can fuse conv1d + recurrent KDA + gated
+        # RMSNorm in one launch; fallback and overridden paths run self.o_norm
+        # directly without an extra output copy.
+        fused_o_norm = False
+        if type(self)._forward_core is _ORIG_KDA_FORWARD_CORE and "_forward_core" not in self.__dict__:
+            fused_o_norm = self._forward_core(
+                qkv_proj_states=qkv,
+                g1=g1,
+                beta=beta,
+                core_attn_out=core_attn_out,
+                g2=g2,
+            )
+        else:
+            self._forward_core(
+                qkv_proj_states=qkv,
+                g1=g1,
+                beta=beta,
+                core_attn_out=core_attn_out,
+            )
+        if not fused_o_norm:
+            core_attn_out = self.o_norm(core_attn_out, g2)
         core_attn_out = core_attn_out.reshape(core_attn_out.size(1), -1)
         use_pcp_reduce_scatter = False
         if gather_pcp_tokens:
@@ -696,20 +712,21 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         g1: torch.Tensor,
         beta: torch.Tensor,
         core_attn_out: torch.Tensor,
-    ) -> None:
+        g2: torch.Tensor | None = None,
+    ) -> bool:
         forward_context = get_forward_context()
         attn_metadata_raw = forward_context.attn_metadata
 
         if attn_metadata_raw is None:
             core_attn_out.zero_()
-            return
+            return False
 
         assert isinstance(attn_metadata_raw, dict)
         attn_metadata_narrowed = attn_metadata_raw.get(self.prefix)
         if attn_metadata_narrowed is None:
             # Profile/warmup dummy runs may omit mamba-family metadata.
             core_attn_out.zero_()
-            return
+            return False
         assert isinstance(attn_metadata_narrowed, GDNAttentionMetadata)
         wait_for_kv_layer_from_connector(self.prefix)
         non_spec_query_start_loc = attn_metadata_narrowed.non_spec_query_start_loc
@@ -741,6 +758,109 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         # channel dim preserves the independent q/k/v convolutions.
         conv_weights = self._merged_conv_weight
         assert conv_weights is not None, "KDA convolution weights must be processed before forward"
+
+        # Fused 3-in-1 Ascend 910C vector kernel on eligible pure spec-verify or pure decode steps.
+        # Supports both unpadded and GDN graph-padded metadata (where conv_meta row count equals
+        # graph_request_count >= active requests and padded tail rows have zero query length).
+        if (
+            g2 is not None
+            and not self.use_recoverssm
+            and attn_metadata_narrowed.num_prefills == 0
+            and self.conv_size == 4
+        ):
+            g2_actual = g2[:num_actual_tokens]
+            fused_3in1: torch.Tensor | None = None
+            spec_meta = attn_metadata_narrowed.spec_decode_metadata
+            if (
+                use_spec
+                and (non_spec_token_indx is None or non_spec_token_indx.numel() == 0)
+                and spec_token_indx is not None
+                and spec_token_indx.numel() == num_actual_tokens
+                and spec_query_start_loc is not None
+                and spec_state_indices_tensor is not None
+                and num_accepted_tokens is not None
+                and spec_meta is not None
+                and not spec_meta.use_upstream_recurrent
+                and not spec_meta.use_upstream_conv
+                and 0 <= self.num_spec <= 3
+                and num_actual_tokens <= num_spec_decodes * (self.num_spec + 1)
+            ):
+                conv_meta = spec_meta.spec_causal_conv1d
+                spec_num_rows = int(conv_meta.query_start_loc.shape[0]) - 1
+                if (
+                    spec_num_rows >= num_spec_decodes
+                    and spec_query_start_loc.shape[0] >= spec_num_rows + 1
+                    and conv_meta.query_start_loc.data_ptr() == spec_query_start_loc.data_ptr()
+                    and conv_meta.cache_indices.shape[0] == spec_num_rows
+                    and spec_state_indices_tensor.dim() == 2
+                    and spec_state_indices_tensor.shape[0] >= spec_num_rows
+                    and conv_meta.num_accepted_tokens.shape[0] == spec_num_rows
+                    and conv_meta.num_accepted_tokens.data_ptr() == num_accepted_tokens.data_ptr()
+                ):
+                    fused_3in1 = try_direct_kda_3in1(
+                        qkv_proj_states,
+                        conv_weights,
+                        conv_state,
+                        g1,
+                        beta,
+                        g2_actual,
+                        recurrent_state,
+                        conv_meta.query_start_loc,
+                        conv_meta.cache_indices,
+                        spec_state_indices_tensor[:spec_num_rows],
+                        self.A_log,
+                        self.dt_bias,
+                        self.o_norm,
+                        lower_bound=lower_bound,
+                        num_accepted_tokens=conv_meta.num_accepted_tokens,
+                        output_buffer=core_attn_out,
+                        num_spec=self.num_spec,
+                        max_seq_len_per_req=getattr(attn_metadata_narrowed, "spec_max_seq_len_per_req", None),
+                    )
+            elif (
+                not use_spec
+                and attn_metadata_narrowed.num_decodes > 0
+                and num_actual_tokens == attn_metadata_narrowed.num_decode_tokens
+                and num_actual_tokens == attn_metadata_narrowed.num_decodes
+                and non_spec_query_start_loc is not None
+                and non_spec_state_indices_tensor is not None
+                and attn_metadata_narrowed.non_spec_decode_metadata is not None
+            ):
+                conv_meta = attn_metadata_narrowed.non_spec_decode_metadata.causal_conv1d
+                num_dec = attn_metadata_narrowed.num_decodes
+                dec_num_rows = int(conv_meta.query_start_loc.shape[0]) - 1
+                if (
+                    dec_num_rows >= num_dec
+                    and non_spec_query_start_loc.shape[0] >= dec_num_rows + 1
+                    and conv_meta.query_start_loc.data_ptr() == non_spec_query_start_loc.data_ptr()
+                    and conv_meta.cache_indices.shape[0] == dec_num_rows
+                    and non_spec_state_indices_tensor.shape[0] >= dec_num_rows
+                ):
+                    non_spec_max_len = getattr(attn_metadata_narrowed, "non_spec_decode_max_seq_len_per_req", None)
+                    fused_3in1 = try_direct_kda_3in1(
+                        qkv_proj_states,
+                        conv_weights,
+                        conv_state,
+                        g1,
+                        beta,
+                        g2_actual,
+                        recurrent_state,
+                        conv_meta.query_start_loc,
+                        conv_meta.cache_indices,
+                        non_spec_state_indices_tensor[:dec_num_rows],
+                        self.A_log,
+                        self.dt_bias,
+                        self.o_norm,
+                        lower_bound=lower_bound,
+                        num_accepted_tokens=None,
+                        output_buffer=core_attn_out,
+                        num_spec=0,
+                        max_seq_len_per_req=non_spec_max_len,
+                        all_rows_active_single_token=(dec_num_rows == num_dec and non_spec_max_len == 1),
+                    )
+            if fused_3in1 is not None:
+                maybe_save_kv_layer_to_connector(self.prefix, [])
+                return True
 
         # Split projections / gating into spec (draft-verify) and non-spec token
         # groups when speculative decoding is active. Spec tokens carry
@@ -875,7 +995,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
 
         if q_ns is None:
             maybe_save_kv_layer_to_connector(self.prefix, [])
-            return
+            return False
         q_ns, k_ns, v_ns = rearrange(q_ns), rearrange(k_ns), rearrange(v_ns)
         metadata = attn_metadata_narrowed
         decode_tokens = metadata.num_decode_tokens if metadata.num_prefills > 0 else q_ns.shape[1]
@@ -914,12 +1034,16 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         assert output is not None
         if direct_output:
             maybe_save_kv_layer_to_connector(self.prefix, [])
-            return
+            return False
         if use_spec:
             core_attn_out[0].index_copy_(0, non_spec_token_indx, output[0])
         else:
             core_attn_out[0, : output.shape[1]].copy_(output[0])
         maybe_save_kv_layer_to_connector(self.prefix, [])
+        return False
+
+
+_ORIG_KDA_FORWARD_CORE = Glm5NextLinearAttention._forward_core
 
 
 @eager_break_during_capture

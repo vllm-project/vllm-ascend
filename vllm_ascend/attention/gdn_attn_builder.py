@@ -904,6 +904,40 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             graph_request_count,
         )
 
+    def _attach_decode_max_seq_lens(
+        self,
+        metadata: GDNAttentionMetadata,
+        common_attn_metadata: CommonAttentionMetadata,
+        spec_sequence_masks_cpu: torch.Tensor | None,
+    ) -> None:
+        """Attach CPU-proven max query length per request for non-adaptive decode/spec steps."""
+        if metadata.num_prefills > 0:
+            return
+        vllm_config = getattr(self, "vllm_config", None)
+        hf_text_config = getattr(getattr(vllm_config, "model_config", None), "hf_text_config", None)
+        if getattr(hf_text_config, "model_type", None) not in ("glm5_next", "glm5_next_text"):
+            return
+        query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu
+        adaptive = bool(
+            self.speculative_config and getattr(self.speculative_config, "enable_adaptive_verification", False)
+        )
+        if metadata.num_spec_decodes > 0 and not adaptive and query_start_loc_cpu.numel() > 1:
+            query_lens_cpu = torch.diff(query_start_loc_cpu[: common_attn_metadata.num_reqs + 1])
+            if spec_sequence_masks_cpu is not None and spec_sequence_masks_cpu.numel() >= query_lens_cpu.numel():
+                spec_lens_cpu = query_lens_cpu[spec_sequence_masks_cpu[: query_lens_cpu.numel()]]
+            else:
+                spec_lens_cpu = query_lens_cpu[: metadata.num_spec_decodes]
+            metadata.spec_max_seq_len_per_req = int(spec_lens_cpu.max().item()) if spec_lens_cpu.numel() > 0 else 0
+        elif (
+            metadata.num_spec_decodes == 0
+            and metadata.num_decodes > 0
+            and query_start_loc_cpu.numel() > metadata.num_decodes
+        ):
+            dec_lens_cpu = torch.diff(query_start_loc_cpu[: metadata.num_decodes + 1])
+            metadata.non_spec_decode_max_seq_len_per_req = (
+                int(dec_lens_cpu.max().item()) if dec_lens_cpu.numel() > 0 else 0
+            )
+
     def _build_fused_metadata(
         self,
         m: CommonAttentionMetadata,
@@ -1094,6 +1128,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                     )
                 fused.spec_sequence_indices = spec_sequence_indices
                 fused.non_spec_sequence_indices = non_spec_sequence_indices
+                self._attach_decode_max_seq_lens(fused, m, spec_sequence_masks_cpu)
                 return fused
 
         query_start_loc = m.query_start_loc
@@ -1353,6 +1388,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         attn_metadata.gdn_seq_lens = m.seq_lens
         attn_metadata.spec_sequence_indices = spec_sequence_indices
         attn_metadata.non_spec_sequence_indices = non_spec_sequence_indices
+        self._attach_decode_max_seq_lens(attn_metadata, m, spec_sequence_masks_cpu)
         if (
             layout_key is not None
             and num_spec_decodes == num_actual_reqs

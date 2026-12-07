@@ -115,6 +115,10 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 )
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.parallel_state import init_ascend_model_parallel
+from vllm_ascend.models.glm5next.ops.direct_kda_3in1_a3 import (
+    model_uses_glm5next_kda,
+    preload_direct_kda_3in1_ext,
+)
 from vllm_ascend.observability.runtime_guard.hooks import runtime_guard_idle_step
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
@@ -448,6 +452,8 @@ class NPUWorker(GPUWorker):
         # Restore only what a sleep tore down: a discard releases the KV pool
         # but leaves HCCL groups and ACL graphs valid.
         if self._extra_cleanup_pending:
+            if model_uses_glm5next_kda(getattr(self, "model_config", None)):
+                preload_direct_kda_3in1_ext(getattr(self, "device", None))
             self.sleep_wakeup_manager.wakeup(tags)
             # A weights-only wake restores HCCL but leaves graph recapture to
             # the KV-cache wake, so the restore is complete only then.
@@ -665,6 +671,8 @@ class NPUWorker(GPUWorker):
         set_random_seed(self.model_config.seed)
         # Initialize device properties used by triton kernels.
         init_device_properties_triton()
+        if model_uses_glm5next_kda(getattr(self, "model_config", None)):
+            preload_direct_kda_3in1_ext(device)
 
         return device
 
@@ -1121,6 +1129,8 @@ class NPUWorker(GPUWorker):
 
         npugraph_memory_bytes = 0
         if not self.model_config.enforce_eager:
+            if model_uses_glm5next_kda(getattr(self, "model_config", None)):
+                preload_direct_kda_3in1_ext(getattr(self, "device", None))
             npugraph_memory_bytes = self.model_runner.capture_model()
 
         # Suggest an optimal --kv-cache-memory value for future runs.
