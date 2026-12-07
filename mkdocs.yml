@@ -88,7 +88,7 @@ plugins:
 
 # ---- Hooks ----
 hooks:
-  # Sets per-page and per-section titles for the active language.
+  # Sets navigation titles for the active language.
   # See docs/hooks/nav_titles.py for the title mapping.
   - docs/hooks/nav_titles.py
   # Extend the TOC only on MiniMax-M3; other pages keep the site-wide depth.
@@ -207,8 +207,8 @@ extra:
 
 # ---- Navigation ----
 # File paths are listed without labels; titles come from each page's H1
-# (or the bilingual mapping in docs/hooks/nav_titles.py). Section titles
-# are translated by the same hook based on the section's first child.
+# (or the bilingual mapping in docs/hooks/nav_titles.py). The same hook
+# translates section and link labels from this configuration.
 nav:
   - index.md
   - Getting Started:
@@ -358,6 +358,7 @@ nav:
     - Design Documents:
         - developer_guide/Design_Documents/index.md
         - developer_guide/Design_Documents/triton_jit_warmup.md
+        - developer_guide/Design_Documents/tilelang_jit_warmup.md
         - developer_guide/Design_Documents/persistent_csrc_build_cache.md
         - developer_guide/Design_Documents/patch.md
         - developer_guide/Design_Documents/cpu_binding.md
@@ -397,6 +398,7 @@ nav:
     - User Stories:
         - community/user_stories/index.md
         - community/user_stories/llamafactory.md
+    - Blog: https://vllm-ascend.github.io/blog/
 
 # ---- Watch ----
 watch:

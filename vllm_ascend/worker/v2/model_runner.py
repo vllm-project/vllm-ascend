@@ -1450,6 +1450,11 @@ class NPUModelRunner(GPUModelRunner):
         steps via ``step_eplb_after`` (#17233). The lmhead TP join lives in the
         ``execute_model`` tail — joining after ``super()._dummy_run`` deadlocks."""
         skip_ring = bool(kwargs.pop("skip_gdn_state_update", False))
+        # An idle DP lockstep forward must keep recording: its experts
+        # execute the tokens the other ranks dispatched, and gate-clearing
+        # the forward would drop exactly that load from the rearrangement.
+        keep_eplb_recording = bool(kwargs.pop("keep_eplb_recording", False))
+        recording_ctx = self.eplb.idle_dummy_recording() if keep_eplb_recording else nullcontext()
         # Adaptive verification profiles eager tail sizes after graph capture.
         # Use balanced dummy routing, as the initial memory profile does, so a
         # synthetic router hotspot cannot exhaust one EP rank during startup.
@@ -1466,6 +1471,7 @@ class NPUModelRunner(GPUModelRunner):
             self._preserve_dummy_query_tokens(num_tokens, uniform_decode),
             skip_ring_state_update(skip_ring),
             load_balance_ctx,
+            recording_ctx,
         ):
             output = super()._dummy_run(
                 num_tokens,
@@ -1662,6 +1668,19 @@ class NPUModelRunner(GPUModelRunner):
             )
             self.num_computed_tokens_event.record()
 
+    def _sync_num_computed_tokens(self):
+        """Block until the num_computed_tokens D2H copy has landed.
+
+        Stable symbol contract: ``async_scheduling_metrics.yaml`` mounts
+        ``async_scheduling_d2h_sync_handler`` on this method by qualified
+        name, so renaming or inlining it silently drops the
+        ``async_scheduling:d2h_sync_ms`` metric. Keep the yaml entry in
+        sync when refactoring (``test_provider_yaml_symbols_exist_in_current_vllm_ascend_source``
+        fails first). Retire the method together with its yaml entry once
+        the v2 model runner pipeline is stable.
+        """
+        self.num_computed_tokens_event.synchronize()
+
     def _update_seq_lens_cpu(
         self,
         scheduler_output: SchedulerOutput,
@@ -1673,7 +1692,7 @@ class NPUModelRunner(GPUModelRunner):
         # req_states.num_computed_tokens_cpu also backs the NumPy view used by PCP.
         if (self.speculator is not None or self.sync_spec_pp_cpu_counts) and not self._can_skip_spec_cpu_length_sync():
             # Blocks CPU submission until D2H completes; may stall the async pipeline.
-            self.num_computed_tokens_event.synchronize()
+            self._sync_num_computed_tokens()
             for req_id in scheduler_output.scheduled_cached_reqs.req_ids:
                 req_index = self.req_states.req_id_to_index[req_id]
                 self.req_states.num_computed_tokens_cpu[req_index] = self.num_computed_tokens_cpu[req_index]

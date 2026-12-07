@@ -119,6 +119,7 @@ class TestOutputCorrectness:
             resp = gen(url)
             assert resp and resp["choices"][0]["text"] == golden_text
 
-    def test_partial_kv_wake_while_weights_unmapped_restores_c8_v_scale(self):
-        """KV-only wake after sleep restores C8_MXFP kv_cache[3] while weights stay unmapped."""
-        run_in_spawned_process(run_partial_kv_wake_while_weights_unmapped)
+
+def test_partial_kv_wake_while_weights_unmapped_restores_c8_v_scale():
+    """KV-only wake after sleep restores C8_MXFP kv_cache[3] while weights stay unmapped."""
+    run_in_spawned_process(run_partial_kv_wake_while_weights_unmapped)
