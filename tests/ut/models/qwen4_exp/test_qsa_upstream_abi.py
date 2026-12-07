@@ -8,9 +8,9 @@ import pytest
 import torch
 from vllm.config import ParallelConfig
 from vllm.config.compilation import CUDAGraphMode
-from vllm.v1.attention.backend import AttentionBackend
+from vllm.v1.attention.backend import AttentionBackend, CommonAttentionMetadata
 from vllm.v1.attention.ops import metadata as upstream_metadata_ops
-from vllm.v1.kv_cache_interface import MLAAttentionSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, MLAAttentionSpec
 from vllm.v1.worker import cp_utils
 from vllm.v1.worker.utils import AttentionGroup
 
@@ -435,6 +435,62 @@ def cpu_token_to_req(monkeypatch):
         return out[:num_tokens]
 
     monkeypatch.setattr(upstream_metadata_ops, "compute_token_to_req_indices", token_to_req)
+
+
+@pytest.mark.parametrize("cache", ["ring", "compressed", "uncompressed"])
+def test_qsa_draft_refresh_matches_rebuilding(cpu_token_to_req, cache):
+    device = torch.device("cpu")
+    cache_args = dict(block_size=8, num_kv_heads=1, head_size=128, dtype=torch.bfloat16)
+    if cache == "ring":
+        spec = AttentionSpec(**cache_args, head_size_v=0)
+    else:
+        spec = MLAAttentionSpec(**cache_args, tokens_per_state=4 if cache == "compressed" else 1)
+    config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=4),
+        speculative_config=None,
+        parallel_config=ParallelConfig(),
+    )
+    builder = qsa.AscendQSAIndexerBackend.get_builder_cls()(spec, ["indexer"], config, device)
+    builder.supports_draft_decode_metadata_update = True
+    reference = qsa.QSAIndexerMetadataBuilder(spec, ["indexer"], config, device)
+    starts = torch.arange(5, dtype=torch.int32)
+    lengths = torch.tensor([7, 8, 15, 16], dtype=torch.int32)
+    slots = torch.arange(4, dtype=torch.int64)
+    table = torch.arange(1, 17, dtype=torch.int32).view(4, 4)
+
+    def common_metadata():
+        return CommonAttentionMetadata(
+            query_start_loc=starts,
+            query_start_loc_cpu=starts.clone(),
+            seq_lens=lengths,
+            num_reqs=4,
+            num_actual_tokens=4,
+            max_query_len=1,
+            max_seq_len=32,
+            block_table_tensor=table,
+            slot_mapping=slots,
+        )
+
+    metadata = builder.build(0, common_metadata())
+    fields = ("token_to_req", "logical_positions", "visible_blocks", "slot_mapping", "k_work_metadata")
+    pointers = [getattr(metadata, name).data_ptr() for name in fields]
+    # Reuse the captured shape for fewer and then more live requests. Cross
+    # ring and compressed block boundaries and mask an invalid manager slot.
+    for live_reqs, seq_lens, new_slots in (
+        (2, [8, 12, 0, 0], [9, -1, -1, -1]),
+        (0, [0, 0, 0, 0], [-1, -1, -1, -1]),
+        (3, [9, 12, 16, 0], [10, 20, 30, -1]),
+        (4, [12, 16, 20, 24], [11, 22, 33, 44]),
+    ):
+        starts.copy_(torch.arange(5, dtype=torch.int32).clamp_max_(live_reqs))
+        lengths.copy_(torch.tensor(seq_lens, dtype=torch.int32))
+        slots.copy_(torch.tensor(new_slots, dtype=torch.int64))
+        builder.update_draft_decode_metadata(metadata)
+        rebuilt = reference.build(0, common_metadata())
+        for name, pointer in zip(fields, pointers, strict=True):
+            actual = getattr(metadata, name)
+            assert actual.data_ptr() == pointer
+            torch.testing.assert_close(actual, getattr(rebuilt, name), rtol=0, atol=0)
 
 
 def test_qwen_model_state_scopes_full_graph_to_parent_build(monkeypatch):

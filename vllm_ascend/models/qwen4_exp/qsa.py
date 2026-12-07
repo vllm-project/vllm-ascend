@@ -36,6 +36,7 @@ from vllm.utils.torch_utils import (
     get_dtype_size,
 )
 from vllm.v1.attention.backend import AttentionBackend, AttentionCGSupport, AttentionImplBase, CommonAttentionMetadata
+from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
@@ -64,6 +65,7 @@ if TYPE_CHECKING:
     from vllm.models.qwen4_exp.common.qsa import Qwen4ExpQSAMetadata
     from vllm.models.qwen4_exp.common.qsa_indexer import (
         QSAIndexerBackend,
+        QSAIndexerMetadata,
         QSAIndexerMetadataBuilder,
         QSARawKeyCache,
     )
@@ -806,7 +808,80 @@ class AscendQSABackend(UpstreamQSABackend):  # type: ignore[valid-type, misc]
         return (KVCacheLayout.BLNHC, KVCacheLayout.BLHNC)
 
 
-class AscendQSACompressedKeyBackend(QSAIndexerBackend):
+class AscendQSAStateMetadataBuilder(QSAIndexerMetadataBuilder):
+    """Refresh draft QSA metadata with Ascend tensor operations."""
+
+    supports_draft_decode_metadata_update = False
+
+    def build(
+        self,
+        common_prefix_len: int,
+        common_attn_metadata: CommonAttentionMetadata,
+        fast_build: bool = False,
+    ) -> "QSAIndexerMetadata":
+        metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)
+        if self.supports_draft_decode_metadata_update and not self.is_circular_buffer and self.compress_ratio != 1:
+            metadata.ascend_draft_slot_mapping = common_attn_metadata.slot_mapping  # type: ignore[attr-defined]
+        return metadata
+
+    def update_draft_decode_metadata(self, metadata: "QSAIndexerMetadata") -> None:
+        """Update fixed-shape draft rows without reading the live count on the host."""
+        num_tokens = metadata.num_actual_tokens
+        if num_tokens == 0:
+            return
+        # The draft runner packs one query per live request, then zero-query padding.
+        assert metadata.max_query_len == 1
+        assert num_tokens <= metadata.seq_lens.numel()
+        live_tokens = metadata.query_start_loc[-1]
+        rows = torch.arange(num_tokens, dtype=torch.int32, device=self.device)
+        live = rows < live_tokens
+        metadata.token_to_req.copy_(torch.where(live, rows, 0))
+        positions = metadata.logical_positions
+        positions.copy_(torch.where(live, metadata.seq_lens[:num_tokens] - 1, -1))
+        ratio = self.compress_ratio
+        metadata.visible_blocks.copy_(((positions + 1) // ratio).clamp_min_(0))
+
+        if self.is_circular_buffer:
+            qsa_indexer.circular_qsa_slot_mapping(
+                metadata.block_table,
+                metadata.token_to_req,
+                positions,
+                self.kv_cache_spec.block_size,
+                out=metadata.slot_mapping,
+            )
+        elif ratio != 1:
+            qsa_indexer.compressed_qsa_slot_mapping(
+                metadata.block_table,
+                metadata.token_to_req,
+                positions,
+                self.storage_block_size,
+                ratio,
+                out=metadata.slot_mapping,
+            )
+            runner_slots = metadata.ascend_draft_slot_mapping  # type: ignore[attr-defined]
+            metadata.slot_mapping.masked_fill_(runner_slots[:num_tokens] < 0, PAD_SLOT_ID)
+            work = metadata.k_work_metadata
+            # A single query gets one work item even if it only saves the raw suffix.
+            work_rows = rows
+            if work.shape[0] != num_tokens:
+                work_rows = torch.arange(work.shape[0], dtype=torch.int32, device=self.device)
+            active = work_rows < live_tokens
+            work[:, 0].copy_(torch.where(active, work_rows, -1))
+            work[:, 1].copy_(torch.where(active, 0, -1))
+
+
+class AscendQSAIndexerBackend(QSAIndexerBackend):
+    @staticmethod
+    def get_builder_cls() -> type[AscendQSAStateMetadataBuilder]:
+        return AscendQSAStateMetadataBuilder
+
+
+class AscendQSARawKeyCache(QSARawKeyCache):
+    def get_attn_backend(self) -> type[AscendQSAIndexerBackend]:
+        return AscendQSAIndexerBackend
+
+
+class AscendQSACompressedKeyBackend(AscendQSAIndexerBackend):
     selects_kernel_blocks_per_attention_group = True
 
     @staticmethod
@@ -845,13 +920,14 @@ class AscendQSACompressedKeyCache(qsa_indexer.QSACompressedKeyCache):
         block_size = self.cache_config.block_size
         if block_size and block_size % QSA_INDEXER_KERNEL_BLOCK_SIZE == 0 and self.large_indexer_pages:
             return AscendQSACompressedKeyBackend
-        return super().get_attn_backend()
+        return AscendQSAIndexerBackend
 
 
 # The upstream owner resolves these names from its module globals during
 # construction. Replace only the platform-specific components, leaving model
 # structure, cache specifications and weight mapping in upstream vLLM.
 upstream_indexer.apply_qsa_rope = apply_qsa_rope
+upstream_indexer.QSARawKeyCache = AscendQSARawKeyCache
 upstream_indexer.QSACompressedKeyCache = AscendQSACompressedKeyCache
 upstream_qsa.QSAIndexer = AscendQSAIndexer
 upstream_qsa.Qwen4ExpQSAImpl = AscendQSAImpl  # type: ignore[attr-defined]

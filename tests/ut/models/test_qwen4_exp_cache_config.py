@@ -1050,7 +1050,7 @@ def test_compressed_qsa_builder_and_cache_use_matching_pages(monkeypatch, manage
         block_sizes = prepare_ascend_kernel_block_sizes(config, [[g] for g in attn_groups])
         assert block_sizes[2] == manager_block_size
     else:
-        assert group.backend is qsa.QSAIndexerBackend
+        assert group.backend is qsa.AscendQSAIndexerBackend
         assert pcp_layer.get_attn_backend() is qsa.AscendPCPQSAIndexerBackend
     # The MRV2 metadata factory refines the manager size using this backend.
     _create_qsa_metadata_builders(group, compressed_group, runtime_config, torch.device("cpu"), block_sizes[2])
@@ -1123,7 +1123,7 @@ def test_compressed_qsa_large_pages_require_explicit_block_size_under_kv_transfe
     expected_backends = (
         (qsa.AscendQSACompressedKeyBackend, qsa.AscendPCPQSACompressedKeyBackend)
         if large_backend
-        else (qsa.QSAIndexerBackend, qsa.AscendPCPQSAIndexerBackend)
+        else (qsa.AscendQSAIndexerBackend, qsa.AscendPCPQSAIndexerBackend)
     )
     for layer, expected_backend in zip(layers, expected_backends, strict=True):
         assert layer.large_indexer_pages is expected_gate
@@ -1207,7 +1207,7 @@ def test_qsa_composite_retains_manager_block_for_distinct_kernel_sizes(
         grouped[group.kv_cache_group_id].append(group)
     main_group, compressed_group = grouped[0]
     expected_compressed_backend = (
-        qsa.AscendQSACompressedKeyBackend if manager_block_size % 512 == 0 else qsa.QSAIndexerBackend
+        qsa.AscendQSACompressedKeyBackend if manager_block_size % 512 == 0 else qsa.AscendQSAIndexerBackend
     )
     assert compressed_group.backend is expected_compressed_backend
     block_sizes = prepare_ascend_kernel_block_sizes(config, grouped)

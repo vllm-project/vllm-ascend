@@ -72,16 +72,14 @@ def can_skip_qwen_cpu_length_sync(runner: Any) -> bool:
             if encoder is None or encoder.is_realtime is not False:
                 return False
 
-        qsa_state_builders: tuple[type, ...] = (QSAIndexerMetadataBuilder,)
-        ascend_state_builder = getattr(ascend_qsa, "AscendQSAStateMetadataBuilder", None)
-        if isinstance(ascend_state_builder, type) and issubclass(ascend_state_builder, QSAIndexerMetadataBuilder):
-            qsa_state_builders += (ascend_state_builder,)
+        qsa_state_builders = (QSAIndexerMetadataBuilder, ascend_qsa.AscendQSAStateMetadataBuilder)
         allowed_builders = {
             AscendQSABackend: (
                 Qwen4ExpQSAMetadataBuilder,
                 AscendQSAMetadataBuilder,
             ),
             QSAIndexerBackend: qsa_state_builders,
+            ascend_qsa.AscendQSAIndexerBackend: qsa_state_builders,
             ascend_qsa.AscendQSACompressedKeyBackend: qsa_state_builders,
             AscendGDNAttentionBackend: (AscendGDNAttentionMetadataBuilder,),
             AscendGDNHostMetadataBackend: (AscendGDNHostMetadataBuilder,),
