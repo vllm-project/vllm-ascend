@@ -243,13 +243,30 @@ class BigTensorLoader(BigTensorDefaultLoader):
             return (t.data_ptr(), t.dtype, tuple(t.shape), fmt, tuple(t.stride()))
 
         # (1) params/buffers in state_dict
+        # Track identical nn.Parameter objects separately from data_ptr() dedup:
+        # independent empty tensors all report data_ptr() == 0 and must not collapse
+        # into aliases, while move_parameter() aliases register the exact same
+        # nn.Parameter object under multiple names (even if later emptied or sharing
+        # storage with another parameter/buffer).
+        param_obj_primaries: dict[int, str] = {}
+        param_objects = dict(model.named_parameters(remove_duplicate=False))
+
+        def _record_param_meta(target_entry: dict, p_obj: nn.Parameter) -> None:
+            if getattr(p_obj, "retired", False):
+                target_entry["retired"] = True
+            runtime_name = getattr(p_obj, "runtime_name", None)
+            if isinstance(runtime_name, str):
+                target_entry["runtime_name"] = runtime_name
+
         for name, t in model.state_dict().items():
+            param_obj = param_objects.get(name)
+            obj_primary = param_obj_primaries.get(id(param_obj)) if param_obj is not None else None
             key = dedup_key(t)
-            primary = alias_primaries.get(key)
-            if primary is not None:
+            if obj_primary is not None:
                 entries[name] = {
                     "kind": "param",
-                    "alias_of": primary,
+                    "alias_of": obj_primary,
+                    "same_param": True,
                     "dtype": str(t.dtype).replace("torch.", ""),
                     "shape": list(t.shape),
                     "format": key[3],
@@ -257,10 +274,30 @@ class BigTensorLoader(BigTensorDefaultLoader):
                 }
                 n_aliases += 1
                 continue
+            primary = alias_primaries.get(key) if t.numel() > 0 and key[0] != 0 else None
+            if primary is not None:
+                alias_entry: dict[str, Any] = {
+                    "kind": "param",
+                    "alias_of": primary,
+                    "dtype": str(t.dtype).replace("torch.", ""),
+                    "shape": list(t.shape),
+                    "format": key[3],
+                    "nbytes": 0,
+                }
+                if param_obj is not None:
+                    _record_param_meta(alias_entry, param_obj)
+                    param_obj_primaries[id(param_obj)] = name
+                entries[name] = alias_entry
+                n_aliases += 1
+                continue
             entry, offset = self._append_tensor(t, blob_parts, offset)
             entry["kind"] = "param"
+            if param_obj is not None:
+                _record_param_meta(entry, param_obj)
+                param_obj_primaries[id(param_obj)] = name
             entries[name] = entry
-            alias_primaries[key] = name
+            if t.numel() > 0 and key[0] != 0:
+                alias_primaries[key] = name
 
         # (2) full non-state_dict weight state via the shared walker:
         # plain tensor attrs, list/tuple/dict containers (recorded as
@@ -943,6 +980,7 @@ class BigTensorLoader(BigTensorDefaultLoader):
             param_dict.update(dict(model.named_buffers(remove_duplicate=False)))
             name_to_module = dict(model.named_modules(remove_duplicate=False))
             registry: dict[str, torch.Tensor] = {}  # name -> restored standalone tensor
+            param_registry: dict[str, torch.Tensor] = {}  # name -> restored Parameter/Buffer object
             created_containers: list = []  # containers recreated by install, sealed to tuples at the end
             dev_chunk = None  # current device-side bulk buffer
             chunk_base = 0  # blob offset where dev_chunk starts
@@ -1062,16 +1100,27 @@ class BigTensorLoader(BigTensorDefaultLoader):
                                 param.data = tensor
                             else:
                                 param.set_(tensor)
+                        if isinstance(param, nn.Parameter):
+                            if e.get("retired"):
+                                param.__dict__["retired"] = True
+                            if "runtime_name" in e:
+                                param.__dict__["runtime_name"] = e["runtime_name"]
+                        param_registry[name] = param
                     else:
                         self._install_attr_tensor(name, e, tensor, name_to_module, container_defs, created_containers)
 
-            # Alias pass: re-share primaries so tied weights stay tied. The
-            # registry was filled in the complete tensor pass above, so
-            # manifest ordering between primaries and aliases is irrelevant.
+            # Alias pass: first install storage-sharing aliases (populating
+            # param_registry and parameter lifecycle metadata), then bind
+            # same-object nn.Parameter aliases (e.g. move_parameter) onto their
+            # primary Parameter regardless of manifest order.
             n_aliases = 0
+            same_param_aliases: list[tuple[str, dict]] = []
             for name, e in manifest["tensors"].items():
                 alias_of = e.get("alias_of")
                 if alias_of is None:
+                    continue
+                if e.get("kind") == "param" and e.get("same_param"):
+                    same_param_aliases.append((name, e))
                     continue
                 primary = registry.get(alias_of)
                 if primary is None:
@@ -1093,8 +1142,40 @@ class BigTensorLoader(BigTensorDefaultLoader):
                                 f"{primary.dtype}. Re-run convert."
                             )
                         param.set_(primary)
+                        if isinstance(param, nn.Parameter):
+                            if e.get("retired"):
+                                param.__dict__["retired"] = True
+                            if "runtime_name" in e:
+                                param.__dict__["runtime_name"] = e["runtime_name"]
+                        param_registry[name] = param
                     else:
                         self._install_attr_tensor(name, e, primary, name_to_module, container_defs, created_containers)
+                    n_aliases += 1
+
+            for name, e in same_param_aliases:
+                alias_of = e["alias_of"]
+                primary_param = param_registry.get(alias_of)
+                if not isinstance(primary_param, nn.Parameter):
+                    raise RuntimeError(
+                        f"snapshot restore: same-parameter alias {name!r} references "
+                        f"{alias_of!r} which is not a restored nn.Parameter."
+                    )
+                with torch.no_grad():
+                    module_name, _, local_name = name.rpartition(".")
+                    module = name_to_module.get(module_name)
+                    if module is None:
+                        continue  # stale alias target, coverage check reports
+                    existing = module._parameters.get(local_name)
+                    if existing is not None and existing is not primary_param:
+                        if tuple(existing.shape) != tuple(primary_param.shape) or existing.dtype != primary_param.dtype:
+                            raise RuntimeError(
+                                f"snapshot restore: alias {name}: model has "
+                                f"{tuple(existing.shape)}/{existing.dtype} but primary "
+                                f"{alias_of} restored as {tuple(primary_param.shape)}/"
+                                f"{primary_param.dtype}. Re-run convert."
+                            )
+                    module.register_parameter(local_name, primary_param)
+                    param_dict[name] = primary_param
                     n_aliases += 1
 
             # Containers we recreated were built as lists (tuples are

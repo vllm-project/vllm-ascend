@@ -29,6 +29,14 @@ from unittest.mock import patch
 import torch
 import torch_npu  # noqa: F401
 from vllm.config import LoadConfig
+from vllm.model_executor.utils import (
+    get_live_param,
+    kernel_parameters,
+    move_parameter,
+    replace_parameter,
+    retire_parameter,
+    set_kernel_parameter,
+)
 
 from vllm_ascend.model_loader.bigtensorloader.bigtensorloader import BigTensorLoader
 
@@ -556,6 +564,176 @@ class TestSnapshotV3(unittest.TestCase):
         self.assertEqual(len(created), 1)
         self.assertEqual(processed, [])
         self.assertTrue(torch.equal(returned.w.data, model.w.data))
+
+
+class TestSnapshotParamLifecycle(unittest.TestCase):
+    """CPU roundtrip tests for move_parameter aliases, retired params, and empty params."""
+
+    def setUp(self):
+        self._tmpdir = tempfile.mkdtemp(prefix="snapshot_v3_param_lifecycle_")
+        self.loader = BigTensorLoader(
+            LoadConfig(
+                load_format="bigtensorloader",
+                model_loader_extra_config={"checkpoint_path": self._tmpdir, "bulk_h2d": True, "bulk_chunk_mb": 1},
+            )
+        )
+
+    def tearDown(self):
+        for fname in os.listdir(self._tmpdir):
+            os.remove(os.path.join(self._tmpdir, fname))
+        os.rmdir(self._tmpdir)
+
+    def _save_and_restore(self, src_model: torch.nn.Module, dst_model: torch.nn.Module) -> dict:
+        with (
+            patch("torch.distributed.get_rank", return_value=0),
+            patch("torch.distributed.get_world_size", return_value=1),
+        ):
+            self.loader._save_snapshot_async(src_model)
+            with open(os.path.join(self._tmpdir, "0.json")) as f:
+                manifest = json.load(f)
+            self.loader.restore_snapshot(dst_model, torch.device("cpu"))
+        return manifest
+
+    def test_roundtrip_move_parameter_alias_and_retired_param(self):
+        def build_model() -> torch.nn.Module:
+            root = torch.nn.Module()
+            root.linear = torch.nn.Module()
+            root.linear.register_parameter(
+                "weight", torch.nn.Parameter(torch.arange(32, dtype=torch.int8).reshape(4, 8), requires_grad=False)
+            )
+            root.linear.register_parameter(
+                "weight_scale_inv",
+                torch.nn.Parameter(torch.arange(6, dtype=torch.float32).reshape(2, 3), requires_grad=False),
+            )
+            root.linear.register_parameter(
+                "absorbed_scale_inv",
+                torch.nn.Parameter(torch.tensor([1.5, 2.5], dtype=torch.float32), requires_grad=False),
+            )
+            return root
+
+        src = build_model()
+        packed = torch.tensor([[11], [22], [33], [44]], dtype=torch.int32)
+        move_parameter(src.linear, "weight", "weight_packed")
+        src.linear.weight_packed.data = packed
+        transposed_scale = src.linear.weight_scale_inv.data.t().contiguous().clone()
+        move_parameter(src.linear, "weight_scale_inv", "weight_scale")
+        set_kernel_parameter(src.linear, "weight_scale", transposed_scale)
+        retire_parameter(src.linear, "absorbed_scale_inv")
+
+        dst = build_model()
+        weight_loader = object()
+        dst.linear.weight.weight_loader = weight_loader
+
+        manifest = self._save_and_restore(src, dst)
+
+        self.assertTrue(manifest["tensors"]["linear.weight_packed"]["same_param"])
+        self.assertEqual(manifest["tensors"]["linear.weight_packed"]["alias_of"], "linear.weight")
+        self.assertIs(dst.linear.weight_packed, dst.linear.weight)
+        self.assertIs(dst.linear.weight_packed.weight_loader, weight_loader)
+        self.assertEqual(dst.linear.weight_packed.runtime_name, "weight_packed")
+        self.assertTrue(torch.equal(dst.linear.weight_packed.data, packed))
+
+        self.assertIs(dst.linear.weight_scale, dst.linear.weight_scale_inv)
+        self.assertEqual(dst.linear.weight_scale.runtime_name, "weight_scale")
+        self.assertTrue(torch.equal(dst.linear.weight_scale.data, transposed_scale))
+
+        self.assertTrue(getattr(dst.linear.absorbed_scale_inv, "retired", False))
+        self.assertIsNone(get_live_param(dst.linear, "absorbed_scale_inv"))
+        self.assertTrue(torch.equal(dst.linear.absorbed_scale_inv.data, src.linear.absorbed_scale_inv.data))
+        self.assertEqual(set(kernel_parameters(dst.linear)), {"weight_packed", "weight_scale"})
+
+    def test_roundtrip_independent_and_aliased_empty_params(self):
+        def build_model() -> torch.nn.Module:
+            root = torch.nn.Module()
+            root.moe = torch.nn.Module()
+            root.moe.register_parameter(
+                "w13_weight", torch.nn.Parameter(torch.ones(2, 4, 4, dtype=torch.bfloat16), requires_grad=False)
+            )
+            root.moe.register_parameter(
+                "w2_weight", torch.nn.Parameter(torch.full((2, 4, 4), 2.0, dtype=torch.bfloat16), requires_grad=False)
+            )
+            root.packed_moe = torch.nn.Module()
+            root.packed_moe.register_parameter(
+                "w13_weight_packed", torch.nn.Parameter(torch.ones(2, 4, dtype=torch.uint8), requires_grad=False)
+            )
+            root.packed_moe.register_parameter(
+                "w2_weight_packed", torch.nn.Parameter(torch.full((2, 4), 2, dtype=torch.uint8), requires_grad=False)
+            )
+            return root
+
+        src = build_model()
+        src.moe.w13_weight_list = [t.clone() for t in src.moe.w13_weight.data.unbind(dim=0)]
+        replace_parameter(src.moe, "w13_weight", src.moe.w13_weight.new_empty(0))
+        replace_parameter(src.moe, "w2_weight", src.moe.w2_weight.new_empty(0))
+
+        move_parameter(src.packed_moe, "w13_weight_packed", "w13_weight")
+        move_parameter(src.packed_moe, "w2_weight_packed", "w2_weight")
+        replace_parameter(src.packed_moe, "w13_weight", src.packed_moe.w13_weight.new_empty(0))
+        replace_parameter(src.packed_moe, "w2_weight", src.packed_moe.w2_weight.new_empty(0))
+
+        dst = build_model()
+        orig_w13 = dst.moe.w13_weight
+        orig_w2 = dst.moe.w2_weight
+
+        manifest = self._save_and_restore(src, dst)
+
+        self.assertNotIn("alias_of", manifest["tensors"]["moe.w13_weight"])
+        self.assertNotIn("alias_of", manifest["tensors"]["moe.w2_weight"])
+        self.assertIs(dst.moe.w13_weight, orig_w13)
+        self.assertIs(dst.moe.w2_weight, orig_w2)
+        self.assertIsNot(dst.moe.w13_weight, dst.moe.w2_weight)
+        self.assertEqual(dst.moe.w13_weight.numel(), 0)
+        self.assertEqual(dst.moe.w2_weight.numel(), 0)
+        self.assertIsNone(get_live_param(dst.moe, "w13_weight"))
+        self.assertIsNone(get_live_param(dst.moe, "w2_weight"))
+        self.assertEqual(kernel_parameters(dst.moe), {})
+        self.assertEqual(len(dst.moe.w13_weight_list), 2)
+
+        self.assertIs(dst.packed_moe.w13_weight, dst.packed_moe.w13_weight_packed)
+        self.assertIs(dst.packed_moe.w2_weight, dst.packed_moe.w2_weight_packed)
+        self.assertIsNot(dst.packed_moe.w13_weight, dst.packed_moe.w2_weight)
+        self.assertEqual(dst.packed_moe.w13_weight.numel(), 0)
+        self.assertEqual(dst.packed_moe.w2_weight.numel(), 0)
+
+    def test_roundtrip_same_param_alias_on_shared_storage(self):
+        def build_model() -> torch.nn.Module:
+            root = torch.nn.Module()
+            root.anchor = torch.nn.Module()
+            root.anchor.register_buffer("shared_buf", torch.arange(6, dtype=torch.float32).reshape(2, 3))
+            root.layer = torch.nn.Module()
+            root.layer.register_parameter(
+                "weight_scale_inv",
+                torch.nn.Parameter(torch.zeros(2, 3, dtype=torch.float32), requires_grad=False),
+            )
+            root.layer.register_parameter(
+                "retired_shared",
+                torch.nn.Parameter(torch.zeros(2, 3, dtype=torch.float32), requires_grad=False),
+            )
+            return root
+
+        src = build_model()
+        # Distinct nn.Parameter objects sharing storage with an earlier buffer entry.
+        src.layer.weight_scale_inv.data = src.anchor.shared_buf
+        move_parameter(src.layer, "weight_scale_inv", "weight_scale")
+        src.layer.retired_shared.data = src.anchor.shared_buf
+        retire_parameter(src.layer, "retired_shared")
+
+        dst = build_model()
+        manifest = self._save_and_restore(src, dst)
+
+        self.assertEqual(manifest["tensors"]["layer.weight_scale_inv"]["alias_of"], "anchor.shared_buf")
+        self.assertNotIn("same_param", manifest["tensors"]["layer.weight_scale_inv"])
+        self.assertEqual(manifest["tensors"]["layer.weight_scale"]["alias_of"], "layer.weight_scale_inv")
+        self.assertTrue(manifest["tensors"]["layer.weight_scale"]["same_param"])
+
+        self.assertIs(dst.layer.weight_scale, dst.layer.weight_scale_inv)
+        self.assertIsNot(dst.layer.weight_scale, dst.layer.retired_shared)
+        self.assertEqual(dst.layer.weight_scale.data_ptr(), dst.anchor.shared_buf.data_ptr())
+        self.assertEqual(dst.layer.weight_scale.runtime_name, "weight_scale")
+        self.assertTrue(torch.equal(dst.layer.weight_scale.data, src.anchor.shared_buf))
+        self.assertTrue(getattr(dst.layer.retired_shared, "retired", False))
+        self.assertIsNone(get_live_param(dst.layer, "retired_shared"))
+        self.assertEqual(kernel_parameters(dst.layer), {"weight_scale": dst.layer.weight_scale})
 
 
 if __name__ == "__main__":

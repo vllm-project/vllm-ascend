@@ -22,6 +22,7 @@ from unittest.mock import MagicMock, patch
 
 import torch
 import torch.nn as nn
+from vllm.model_executor.utils import get_live_param, kernel_parameters
 
 from tests.ut.base import TestBase
 from tests.ut.quantization.conftest_quantization import create_mock_vllm_config
@@ -206,6 +207,7 @@ class TestAscendFp8BlockLinearMethod(TestBase):
         # The schemes consume one entry per group, not the split the operator emits.
         self.assertEqual(layer.weight_scale.shape, (8, num_groups))
         self.assertFalse(hasattr(layer, "weight_scale_inv"))
+        self.assertEqual(set(kernel_parameters(layer)), {"weight", "weight_scale"})
         scheme.mxfp8_method.process_weights_after_loading.assert_called_once_with(layer)
 
     def test_kv_b_proj_is_left_dense_for_the_attention_backend(self):
@@ -306,7 +308,9 @@ class TestAscendFp8BlockLinearMethod(TestBase):
                 layer.prefix = prefix
                 layer.weight.weight_loader = loader
                 layer.weight.input_dim = 1
+                layer.weight_scale_inv.weight_loader = loader
                 orig_weight = layer.weight
+                orig_scale_inv = layer.weight_scale_inv
 
                 with patch(f"{MODULE}.maybe_trans_nz", side_effect=lambda tensor: tensor):
                     scheme.process_weights_after_loading(layer)
@@ -315,6 +319,11 @@ class TestAscendFp8BlockLinearMethod(TestBase):
                 self.assertIs(layer.weight.weight_loader, loader)
                 self.assertEqual(layer.weight.input_dim, 1)
                 self.assertFalse(layer.weight.requires_grad)
+                self.assertIs(layer.weight_scale_inv, orig_scale_inv)
+                self.assertTrue(getattr(layer.weight_scale_inv, "retired", False))
+                self.assertIs(layer.weight_scale_inv.weight_loader, loader)
+                self.assertIsNone(get_live_param(layer, "weight_scale_inv"))
+                self.assertFalse(hasattr(layer, "weight_scale"))
 
         scheme = self.build_scheme(block_size=(4, 32))
         layer, _, scale_inv = self._make_layer(out_features=8, in_features=64, block=(4, 32))
@@ -338,6 +347,7 @@ class TestAscendFp8BlockLinearMethod(TestBase):
             self.assertIs(layer.weight, orig_weight)
             self.assertIs(layer.weight.weight_loader, loader)
             self.assertEqual(layer.weight.data_ptr(), orig_weight_ptr)
+            self.assertFalse(hasattr(layer, "weight_scale_inv"))
             orig_scale = layer.weight_scale
             orig_scale_ptr = layer.weight_scale.data_ptr()
 
@@ -346,6 +356,7 @@ class TestAscendFp8BlockLinearMethod(TestBase):
 
         self.assertIs(layer.weight, orig_weight)
         self.assertEqual(layer.weight.data_ptr(), orig_weight_ptr)
+        self.assertFalse(hasattr(layer, "weight_scale_inv"))
         self.assertIs(layer.weight_scale, orig_scale)
         self.assertEqual(layer.weight_scale.data_ptr(), orig_scale_ptr)
         self.assertTrue(torch.equal(layer.weight_scale.data, torch.full((8, num_groups), 2, dtype=torch.uint8)))
@@ -402,6 +413,8 @@ class TestAscendFp8BlockFusedMoEMethod(TestBase):
         layer = self._make_moe_layer(intermediate=32, hidden=48)
         original_w13 = layer.w13_weight.data.clone()
         original_scale = layer.w13_weight_scale_inv.data.clone()
+        orig_w13_scale_inv = layer.w13_weight_scale_inv
+        orig_w2_scale_inv = layer.w2_weight_scale_inv
         scheme._bf16_method = MagicMock()
 
         scheme.process_weights_after_loading(layer)
@@ -409,8 +422,11 @@ class TestAscendFp8BlockFusedMoEMethod(TestBase):
         self.assertFalse(scheme.use_mxfp8)
         self.assertEqual(layer.w13_weight.dtype, torch.bfloat16)
         self.assertEqual(layer.w2_weight.dtype, torch.bfloat16)
-        self.assertFalse(hasattr(layer, "w13_weight_scale_inv"))
-        self.assertFalse(hasattr(layer, "w2_weight_scale_inv"))
+        self.assertIs(layer.w13_weight_scale_inv, orig_w13_scale_inv)
+        self.assertIs(layer.w2_weight_scale_inv, orig_w2_scale_inv)
+        self.assertIsNone(get_live_param(layer, "w13_weight_scale_inv"))
+        self.assertIsNone(get_live_param(layer, "w2_weight_scale_inv"))
+        self.assertEqual(set(kernel_parameters(layer)), {"w13_weight", "w2_weight"})
         scheme._bf16_method.process_weights_after_loading.assert_called_once_with(layer)
 
         expected = reference_resolve(original_w13[0], original_scale[0], 4, 32, torch.bfloat16)
@@ -431,6 +447,8 @@ class TestAscendFp8BlockFusedMoEMethod(TestBase):
                 torch.zeros(rows, num_groups // 2, 2, dtype=torch.uint8),
             )
 
+        orig_w13_scale_inv = layer.w13_weight_scale_inv
+        orig_w2_scale_inv = layer.w2_weight_scale_inv
         with patch(f"{MODULE}.torch_npu") as mock_npu:
             mock_npu.npu_dynamic_mx_quant.side_effect = fake_mx_quant
             scheme.process_weights_after_loading(layer)
@@ -439,7 +457,14 @@ class TestAscendFp8BlockFusedMoEMethod(TestBase):
         self.assertEqual(layer.w13_weight.dtype, torch.float8_e4m3fn)
         self.assertEqual(layer.w13_weight_scale.shape, (num_experts, 128, 64 // MX_GROUP_SIZE))
         self.assertEqual(layer.w13_weight_scale.dtype, torch.uint8)
-        self.assertFalse(hasattr(layer, "w13_weight_scale_inv"))
+        self.assertIs(layer.w13_weight_scale_inv, orig_w13_scale_inv)
+        self.assertIs(layer.w2_weight_scale_inv, orig_w2_scale_inv)
+        self.assertIsNone(get_live_param(layer, "w13_weight_scale_inv"))
+        self.assertIsNone(get_live_param(layer, "w2_weight_scale_inv"))
+        self.assertEqual(
+            set(kernel_parameters(layer)),
+            {"w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"},
+        )
         scheme.mxfp8_method.process_weights_after_loading.assert_called_once_with(layer)
 
     def test_apply_delegates_to_the_active_method(self):
@@ -478,8 +503,8 @@ class TestAscendFp8BlockFusedMoEMethod(TestBase):
             orig_w2_ptr = orig_w2_scale.data_ptr()
 
             fill_value = 3
-            layer.w13_weight_scale_inv = nn.Parameter(w13_inv.clone(), requires_grad=False)
-            layer.w2_weight_scale_inv = nn.Parameter(w2_inv.clone(), requires_grad=False)
+            layer.w13_weight_scale_inv.data.copy_(w13_inv)
+            layer.w2_weight_scale_inv.data.copy_(w2_inv)
             scheme.process_weights_after_loading(layer)
 
         self.assertIs(layer.w13_weight_scale, orig_w13_scale)
@@ -609,6 +634,8 @@ class TestNativeFp8LinearMethod(TestBase):
         # and the one layout a bare .t().contiguous() leaves with the strides it
         # arrived with, so the swap has to materialize a canonical copy.
         layer, _, _ = self._make_layer(in_features=NATIVE_BLOCK)
+        orig_scale_inv = layer.weight_scale_inv
+        orig_scale_ptr = orig_scale_inv.data_ptr()
 
         scheme.process_weights_after_loading(layer)
 
@@ -618,7 +645,11 @@ class TestNativeFp8LinearMethod(TestBase):
         self.assertEqual(tuple(layer.weight_scale.shape), (1, 2))
         self.assertEqual(layer.weight_scale.dtype, torch.float32)
         self.assertEqual(tuple(layer.weight_scale.stride()), (2, 1))
-        self.assertFalse(hasattr(layer, "weight_scale_inv"))
+        self.assertIs(layer.weight_scale_inv, orig_scale_inv)
+        self.assertIs(layer.weight_scale, orig_scale_inv)
+        self.assertEqual(layer.weight_scale.data_ptr(), orig_scale_ptr)
+        self.assertEqual(layer.weight_scale.runtime_name, "weight_scale")
+        self.assertEqual(set(kernel_parameters(layer)), {"weight", "weight_scale"})
 
     def test_prepare_input_quantizes_2d_token_matrices_only(self):
         scheme = self.build_scheme()
@@ -713,21 +744,56 @@ class TestNativeFp8LinearMethod(TestBase):
         absorbed_layer, _, _ = self._make_layer()
         absorbed_layer.prefix = "model.layers.0.self_attn.kv_b_proj"
         absorbed_layer.weight.weight_loader = loader
+        absorbed_layer.weight_scale_inv.weight_loader = loader
         orig_weight = absorbed_layer.weight
+        orig_absorbed_scale_inv = absorbed_layer.weight_scale_inv
         scheme.process_weights_after_loading(absorbed_layer)
         self.assertIs(absorbed_layer.weight, orig_weight)
         self.assertIs(absorbed_layer.weight.weight_loader, loader)
         self.assertFalse(absorbed_layer.weight.requires_grad)
+        self.assertIs(absorbed_layer.weight_scale_inv, orig_absorbed_scale_inv)
+        self.assertIs(absorbed_layer.weight_scale_inv.weight_loader, loader)
+        self.assertIsNone(get_live_param(absorbed_layer, "weight_scale_inv"))
+        self.assertFalse(hasattr(absorbed_layer, "weight_scale"))
 
-        gb_layer, _, scale_inv = self._make_layer(in_features=NATIVE_BLOCK)
+        gb_layer, gb_weight, scale_inv = self._make_layer(in_features=NATIVE_BLOCK)
+        gb_layer.weight.weight_loader = loader
+        gb_layer.weight_scale_inv.weight_loader = loader
+        orig_gb_weight = gb_layer.weight
+        orig_gb_weight_ptr = orig_gb_weight.data_ptr()
+        orig_scale_inv = gb_layer.weight_scale_inv
+        orig_scale_ptr = orig_scale_inv.data_ptr()
         scheme.process_weights_after_loading(gb_layer)
-        orig_scale = gb_layer.weight_scale
-        orig_scale_ptr = orig_scale.data_ptr()
+        self.assertIs(gb_layer.weight, orig_gb_weight)
+        self.assertEqual(gb_layer.weight.data_ptr(), orig_gb_weight_ptr)
+        captured_gb_weight = gb_layer.weight.data
+        self.assertIs(gb_layer.weight_scale, orig_scale_inv)
+        self.assertIs(gb_layer.weight_scale_inv, orig_scale_inv)
+        self.assertIs(gb_layer.weight_scale.weight_loader, loader)
+        self.assertEqual(gb_layer.weight_scale.data_ptr(), orig_scale_ptr)
 
+        updated_weight = (
+            torch.arange(gb_weight.numel(), dtype=torch.float32)
+            .fmod(7.0)
+            .add(1.0)
+            .reshape(gb_weight.shape)
+            .to(gb_weight.dtype)
+        )
+        gb_layer.weight.data = gb_layer.weight.data.view(updated_weight.shape)
+        gb_layer.weight.data.copy_(updated_weight)
         updated_inv = scale_inv + 1.0
-        gb_layer.weight_scale_inv = nn.Parameter(updated_inv, requires_grad=False)
+        gb_layer.weight_scale_inv.data = gb_layer.weight_scale_inv.data.view(updated_inv.shape)
+        gb_layer.weight_scale_inv.data.copy_(updated_inv)
         scheme.process_weights_after_loading(gb_layer)
-        self.assertIs(gb_layer.weight_scale, orig_scale)
+        expected_weight = _swap_block_axes(updated_weight)
+        self.assertIs(gb_layer.weight, orig_gb_weight)
+        self.assertIs(gb_layer.weight.weight_loader, loader)
+        self.assertEqual(gb_layer.weight.data_ptr(), orig_gb_weight_ptr)
+        self.assertTrue(torch.equal(gb_layer.weight.data, expected_weight))
+        self.assertTrue(torch.equal(captured_gb_weight, expected_weight))
+        self.assertIs(gb_layer.weight_scale, orig_scale_inv)
+        self.assertIs(gb_layer.weight_scale_inv, orig_scale_inv)
+        self.assertIs(gb_layer.weight_scale.weight_loader, loader)
         self.assertEqual(gb_layer.weight_scale.data_ptr(), orig_scale_ptr)
         self.assertTrue(torch.equal(gb_layer.weight_scale.data, _swap_block_axes(updated_inv)))
 
@@ -759,6 +825,8 @@ class TestNativeFp8MoEMethod(TestBase):
     def test_process_weights_transposes_experts_for_gb(self):
         scheme = self.build_scheme()
         layer, _, _ = self._make_moe_layer(intermediate=256, hidden=256)
+        orig_w13_scale_inv = layer.w13_weight_scale_inv
+        orig_w2_scale_inv = layer.w2_weight_scale_inv
 
         scheme.process_weights_after_loading(layer)
 
@@ -769,8 +837,16 @@ class TestNativeFp8MoEMethod(TestBase):
         self.assertEqual(tuple(layer.w2_weight.shape), (2, 256, 256))
         self.assertEqual(tuple(layer.w13_weight_scale.shape), (2, 2, 4))
         self.assertEqual(tuple(layer.w2_weight_scale.shape), (2, 2, 2))
-        self.assertFalse(hasattr(layer, "w13_weight_scale_inv"))
-        self.assertFalse(hasattr(layer, "w2_weight_scale_inv"))
+        self.assertIs(layer.w13_weight_scale_inv, orig_w13_scale_inv)
+        self.assertIs(layer.w13_weight_scale, orig_w13_scale_inv)
+        self.assertIs(layer.w2_weight_scale_inv, orig_w2_scale_inv)
+        self.assertIs(layer.w2_weight_scale, orig_w2_scale_inv)
+        self.assertEqual(layer.w13_weight_scale.runtime_name, "w13_weight_scale")
+        self.assertEqual(layer.w2_weight_scale.runtime_name, "w2_weight_scale")
+        self.assertEqual(
+            set(kernel_parameters(layer)),
+            {"w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"},
+        )
 
     @staticmethod
     def _mlp_input(layer, dynamic_scale=None):
@@ -873,21 +949,74 @@ class TestNativeFp8MoEMethod(TestBase):
     def test_process_weights_reuses_scale_parameters_on_reload(self):
         scheme = self.build_scheme()
         layer, _, _ = self._make_moe_layer(intermediate=256, hidden=256)
-        w13_inv = layer.w13_weight_scale_inv.data.clone()
-        w2_inv = layer.w2_weight_scale_inv.data.clone()
+        loader = object()
+        layer.w13_weight.weight_loader = loader
+        layer.w2_weight.weight_loader = loader
+        layer.w13_weight_scale_inv.weight_loader = loader
+        layer.w2_weight_scale_inv.weight_loader = loader
+        orig_w13_weight = layer.w13_weight
+        orig_w2_weight = layer.w2_weight
+        orig_w13_weight_ptr = orig_w13_weight.data_ptr()
+        orig_w2_weight_ptr = orig_w2_weight.data_ptr()
+        orig_w13_shape = tuple(orig_w13_weight.shape)
+        orig_w2_shape = tuple(orig_w2_weight.shape)
+        orig_w13_scale_inv = layer.w13_weight_scale_inv
+        orig_w2_scale_inv = layer.w2_weight_scale_inv
+        orig_w13_ptr = orig_w13_scale_inv.data_ptr()
+        orig_w2_ptr = orig_w2_scale_inv.data_ptr()
+        w13_inv = orig_w13_scale_inv.data.clone()
+        w2_inv = orig_w2_scale_inv.data.clone()
 
         scheme.process_weights_after_loading(layer)
-        orig_w13_scale = layer.w13_weight_scale
-        orig_w2_scale = layer.w2_weight_scale
-        orig_w13_ptr = orig_w13_scale.data_ptr()
-        orig_w2_ptr = orig_w2_scale.data_ptr()
+        self.assertIs(layer.w13_weight, orig_w13_weight)
+        self.assertIs(layer.w2_weight, orig_w2_weight)
+        self.assertEqual(layer.w13_weight.data_ptr(), orig_w13_weight_ptr)
+        self.assertEqual(layer.w2_weight.data_ptr(), orig_w2_weight_ptr)
+        captured_w13_weight = layer.w13_weight.data
+        captured_w2_weight = layer.w2_weight.data
+        self.assertIs(layer.w13_weight_scale, orig_w13_scale_inv)
+        self.assertIs(layer.w2_weight_scale, orig_w2_scale_inv)
 
-        layer.w13_weight_scale_inv = nn.Parameter(w13_inv + 2.0, requires_grad=False)
-        layer.w2_weight_scale_inv = nn.Parameter(w2_inv + 3.0, requires_grad=False)
+        updated_w13 = (
+            torch.arange(orig_w13_weight.numel(), dtype=torch.float32)
+            .fmod(7.0)
+            .add(1.0)
+            .reshape(orig_w13_shape)
+            .to(orig_w13_weight.dtype)
+        )
+        updated_w2 = (
+            torch.arange(orig_w2_weight.numel(), dtype=torch.float32)
+            .fmod(5.0)
+            .add(2.0)
+            .reshape(orig_w2_shape)
+            .to(orig_w2_weight.dtype)
+        )
+        layer.w13_weight.data = layer.w13_weight.data.view(orig_w13_shape)
+        layer.w13_weight.data.copy_(updated_w13)
+        layer.w2_weight.data = layer.w2_weight.data.view(orig_w2_shape)
+        layer.w2_weight.data.copy_(updated_w2)
+        layer.w13_weight_scale_inv.data = layer.w13_weight_scale_inv.data.view(w13_inv.shape)
+        layer.w13_weight_scale_inv.data.copy_(w13_inv + 2.0)
+        layer.w2_weight_scale_inv.data = layer.w2_weight_scale_inv.data.view(w2_inv.shape)
+        layer.w2_weight_scale_inv.data.copy_(w2_inv + 3.0)
         scheme.process_weights_after_loading(layer)
 
-        self.assertIs(layer.w13_weight_scale, orig_w13_scale)
-        self.assertIs(layer.w2_weight_scale, orig_w2_scale)
+        expected_w13 = _swap_block_axes(updated_w13)
+        expected_w2 = _swap_block_axes(updated_w2)
+        self.assertIs(layer.w13_weight, orig_w13_weight)
+        self.assertIs(layer.w2_weight, orig_w2_weight)
+        self.assertIs(layer.w13_weight.weight_loader, loader)
+        self.assertIs(layer.w2_weight.weight_loader, loader)
+        self.assertEqual(layer.w13_weight.data_ptr(), orig_w13_weight_ptr)
+        self.assertEqual(layer.w2_weight.data_ptr(), orig_w2_weight_ptr)
+        self.assertTrue(torch.equal(layer.w13_weight.data, expected_w13))
+        self.assertTrue(torch.equal(layer.w2_weight.data, expected_w2))
+        self.assertTrue(torch.equal(captured_w13_weight, expected_w13))
+        self.assertTrue(torch.equal(captured_w2_weight, expected_w2))
+        self.assertIs(layer.w13_weight_scale, orig_w13_scale_inv)
+        self.assertIs(layer.w2_weight_scale, orig_w2_scale_inv)
+        self.assertIs(layer.w13_weight_scale.weight_loader, loader)
+        self.assertIs(layer.w2_weight_scale.weight_loader, loader)
         self.assertEqual(layer.w13_weight_scale.data_ptr(), orig_w13_ptr)
         self.assertEqual(layer.w2_weight_scale.data_ptr(), orig_w2_ptr)
         self.assertTrue(torch.equal(layer.w13_weight_scale.data, _swap_block_axes(w13_inv + 2.0)))
