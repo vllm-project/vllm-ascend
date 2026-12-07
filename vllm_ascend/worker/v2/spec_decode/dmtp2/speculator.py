@@ -207,21 +207,36 @@ class AscendDMTP2Speculator(AscendDFlash2Speculator):
             self.block_tables.slot_mappings[:, :num_tokens_padded],
             self.kv_cache_config,
         )
-        with set_forward_context(
+        self._run_t1(
+            mtp_ids,
+            mtp_positions,
+            last_hidden_states[:num_tokens_padded],
+            self.mtp_last_token_indices[:num_reqs],
             mtp_attn_metadata,
-            self.vllm_config,
-            num_tokens=num_tokens_padded,
-            cudagraph_runtime_mode=CUDAGraphMode.NONE,
-            slot_mapping=mtp_slot_mappings,
-            batch_descriptor=BatchDescriptor(num_tokens=num_tokens_padded),
-        ):
-            mtp_hidden = self.model.mtp_forward(
-                input_ids=mtp_ids,
-                positions=mtp_positions,
-                hidden_states=last_hidden_states[:num_tokens_padded],
-            )
+            mtp_slot_mappings,
+        )
 
-        rows = self.mtp_last_token_indices[:num_reqs]
+    def _run_t1(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        rows: torch.Tensor,
+        attn_metadata: dict[str, Any] | None,
+        slot_mappings: dict[str, torch.Tensor] | None,
+    ) -> None:
+        num_tokens = input_ids.shape[0]
+        num_reqs = rows.shape[0]
+        with set_forward_context(
+            attn_metadata,
+            self.vllm_config,
+            num_tokens=num_tokens,
+            cudagraph_runtime_mode=CUDAGraphMode.NONE,
+            slot_mapping=slot_mappings,
+            batch_descriptor=BatchDescriptor(num_tokens=num_tokens),
+        ):
+            mtp_hidden = self.model.mtp_forward(input_ids=input_ids, positions=positions, hidden_states=hidden_states)
+
         h_mtp = mtp_hidden[rows]
         self.t1_hidden[:num_reqs] = h_mtp
         t1_logits = self.model.compute_t1_logits(h_mtp)
@@ -257,9 +272,20 @@ class AscendDMTP2Speculator(AscendDFlash2Speculator):
         # already uses the final layer, both consumers share that tensor.
         mtp_input = aux_hidden_states[-1]
         aux_hidden_states = aux_hidden_states[: self.num_trunk_captures]
-        if dummy_run:
-            # Profiling paths skip the real MTP pass; the fusion then adds a
-            # zero-normed residual to a mask-token slot, which is shape-exact.
+        if dummy_run and is_profile and skip_attn_for_dummy_run:
+            # MRV2 profiles before KV allocation. Its synthetic target batch has
+            # valid token IDs, positions and one last query row per request.
+            # A metadata-free forward uses the attention backend's profile path.
+            num_tokens = input_batch.num_tokens_after_padding
+            self._run_t1(
+                input_batch.input_ids[:num_tokens],
+                input_batch.positions[:num_tokens],
+                mtp_input[:num_tokens],
+                input_batch.query_start_loc[1 : num_reqs + 1] - 1,
+                attn_metadata=None,
+                slot_mappings=None,
+            )
+        elif dummy_run and not is_profile:
             self.t1_tokens[:num_reqs] = self.parallel_drafting_token_id
             self.t1_hidden[:num_reqs].zero_()
         else:

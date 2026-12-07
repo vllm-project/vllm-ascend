@@ -166,6 +166,80 @@ def test_propose_t1_uses_pinned_prepare_prefill_inputs():
     assert torch.equal(mtp_ids, speculator.input_buffers.input_ids[:num_tokens])
 
 
+@pytest.mark.parametrize("is_profile", [False, True])
+def test_dummy_run_profiles_t1_before_draft_without_kv(is_profile):
+    spec = AscendDMTP2Speculator.__new__(AscendDMTP2Speculator)
+    spec.vllm_config = MagicMock()
+    spec.num_trunk_captures = 1
+    spec.num_target_captures = 2
+    spec.parallel_drafting_token_id = 1
+    spec.t1_hidden = torch.full((3, 2), -1.0)
+    spec.t1_tokens = torch.full((3,), -1)
+    spec.model = MagicMock()
+    spec.model.mtp_forward.side_effect = lambda **kwargs: kwargs["hidden_states"] + 1
+    head = torch.tensor([[-1.0, 0.0, 1.0], [1.0, 0.0, -1.0]])
+    spec.model.compute_t1_logits.side_effect = lambda hidden: hidden @ head
+    batch = SimpleNamespace(
+        num_reqs=2,
+        num_tokens_after_padding=6,
+        input_ids=torch.tensor([10, 11, 12, 13, 14, 0]),
+        positions=torch.tensor([0, 1, 0, 1, 2, 0]),
+        query_start_loc=torch.tensor([0, 2, 5], dtype=torch.int32),
+    )
+    final_hidden = torch.tensor([[0, 0], [1, 8], [0, 0], [0, 0], [9, 2], [0, 0]], dtype=torch.float32)
+    trunk_hidden = torch.zeros_like(final_hidden)
+    expected_hidden = final_hidden[[1, 4]] + 1 if is_profile else torch.zeros(2, 2)
+    expected_tokens = torch.tensor([0, 2]) if is_profile else torch.full((2,), spec.parallel_drafting_token_id)
+
+    def check_draft_inputs(*args, **kwargs):
+        assert len(args[4]) == 1 and args[4][0] is trunk_hidden
+        torch.testing.assert_close(spec.t1_hidden[:2], expected_hidden)
+        torch.testing.assert_close(spec.t1_tokens[:2], expected_tokens)
+        return spec.t1_tokens[:2]
+
+    module = "vllm_ascend.worker.v2.spec_decode.dmtp2.speculator"
+    with (
+        patch(f"{module}.set_forward_context", return_value=nullcontext()) as context,
+        patch(f"{module}.AscendDFlash2Speculator.propose", side_effect=check_draft_inputs) as draft,
+    ):
+        spec.propose(
+            batch,
+            None,
+            None,
+            trunk_hidden,
+            [trunk_hidden, final_hidden],
+            num_sampled=None,
+            num_rejected=None,
+            last_sampled=None,
+            next_prefill_tokens=None,
+            temperature=None,
+            seeds=None,
+            dummy_run=True,
+            is_profile=is_profile,
+            skip_attn_for_dummy_run=is_profile,
+        )
+
+    draft.assert_called_once()
+    assert spec.t1_tokens[2] == -1
+    assert (spec.t1_hidden[2] == -1).all()
+    if is_profile:
+        context.assert_called_once()
+        assert context.call_args.args[0] is None
+        assert context.call_args.kwargs["slot_mapping"] is None
+        assert context.call_args.kwargs["num_tokens"] == batch.num_tokens_after_padding
+        spec.model.mtp_forward.assert_called_once()
+        inputs = spec.model.mtp_forward.call_args.kwargs
+        torch.testing.assert_close(inputs["hidden_states"], final_hidden)
+        torch.testing.assert_close(inputs["input_ids"], batch.input_ids)
+        torch.testing.assert_close(inputs["positions"], batch.positions)
+        spec.model.compute_t1_logits.assert_called_once()
+        torch.testing.assert_close(spec.model.compute_t1_logits.call_args.args[0], expected_hidden)
+    else:
+        context.assert_not_called()
+        spec.model.mtp_forward.assert_not_called()
+        spec.model.compute_t1_logits.assert_not_called()
+
+
 def test_residual_draft_reads_live_page_tables_eagerly(monkeypatch):
     calls: list[CUDAGraphMode] = []
     monkeypatch.setattr(
