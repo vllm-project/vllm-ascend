@@ -31,21 +31,26 @@ if TYPE_CHECKING:
 
 
 def prepare_cp_batch_req_state(batch_state: "BatchReqState | None") -> "BatchReqState | None":
-    """Classify one-token prompt work before CP dispatch and partitioning.
+    """Classify a single real prompt token before CP dispatch and partitioning.
 
-    Keep the request's prefill lifecycle intact. An uncached request qualifies
-    only when its entire prompt is one token, not for the first one-token chunk
-    of a longer prompt. Speculative lookahead slots are not prompt tokens.
+    Every attention backend consumes the resulting execution mask. A computed
+    prefix or a complete prompt makes the one-token query eligible; the first
+    token of a longer uncached prompt remains prefill. Existing-prefix chunks
+    need not be the final prompt chunk. Keep lifecycle flags intact and exclude
+    speculative lookahead slots from the real prompt-token count.
     """
     if batch_state is None or not batch_state.has_prefill:
         return batch_state
 
-    num_new_tokens = batch_state.num_scheduled_tokens
+    num_prompt_tokens = batch_state.num_scheduled_tokens
     num_draft_tokens = getattr(batch_state, "num_draft_tokens_np", None)
     if num_draft_tokens is not None:
-        num_new_tokens = num_new_tokens - num_draft_tokens
-    eligible_prompt = (batch_state.num_computed_prefill_tokens_np > 0) | (batch_state.prefill_len_np == 1)
-    prefill_runs_as_decode = batch_state.is_prefilling_np & (num_new_tokens == 1) & eligible_prompt
+        num_prompt_tokens = num_prompt_tokens - num_draft_tokens
+    has_computed_prefix = batch_state.num_computed_prefill_tokens_np > 0
+    is_complete_prompt = num_prompt_tokens == batch_state.prefill_len_np
+    prefill_runs_as_decode = (
+        batch_state.is_prefilling_np & (num_prompt_tokens == 1) & (has_computed_prefix | is_complete_prompt)
+    )
     if not prefill_runs_as_decode.any():
         return batch_state
     if batch_state.prefill_runs_as_decode_np is not None:

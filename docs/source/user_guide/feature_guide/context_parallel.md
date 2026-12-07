@@ -179,9 +179,9 @@ When both PCP and DCP are enabled (`prefill_context_parallel_size>1` and `decode
 
 DCP reuses the ranks introduced by PCP and TP, so stacking DCP does not add ranks beyond the PCP world size. For example, `TP2 + PCP2 + DCP4` is a supported MLA/SFA topology.
 
-With Model Runner V2 and PCP or DCP enabled, a cached one-token prompt extension or a fresh prompt whose full length is one token can use decode attention while retaining its prefill lifecycle. Speculative draft tokens do not count toward this limit. A one-token first chunk of a longer uncached prompt still uses prefill attention.
+With Model Runner V2 and PCP or DCP enabled, CP dispatch uses the same rule across the supported attention backends: a step with one real prompt token is routed as decode when it has a computed prefix or completes the entire prompt. This includes both cached one-token extensions and fresh one-token prompts. Speculative draft tokens do not count toward this limit. A one-token first chunk of a longer uncached prompt retains prefill routing. The request retains its original prefill lifecycle, and each backend keeps its required causal attention kernels for speculative multi-token queries.
 
-With SFA and PCP O-projection weight sharding enabled, fresh one-token prompts retain full-weight projection and do not replay full decode graphs. In `FULL_DECODE_ONLY` mode, a step containing such a prompt uses eager execution. Cached one-token extensions retain their normal decode graph eligibility.
+With SFA or DSA PCP O-projection weight sharding enabled, an initial prompt without a computed prefix retains full-weight projection even when its attention uses decode. Such a step does not replay a full decode graph; in `FULL_DECODE_ONLY` mode it uses eager execution. Cached one-token extensions retain their normal decode graph eligibility. Each backend still requires its supported PCP/DCP configuration.
 
 #### KV-cache Transfer
 

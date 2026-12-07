@@ -27,6 +27,7 @@ from vllm_ascend.attention.dsa_v41 import (
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
     apply_prefill_as_decode_mask,
+    has_initial_prefill,
     has_requests_to_run_as_prefill,
     is_pcp_enabled,
     uses_pcp_sharded_layout,
@@ -34,6 +35,7 @@ from vllm_ascend.attention.utils import (
 from vllm_ascend.core.kv_cache_interface import get_kv_cache_compression_ratio
 from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa, get_full_cos_and_sin_dsa_for_layer
+from vllm_ascend.utils import enable_pcp_o_proj_weight_sharding
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, wait_for_device_metadata
 
 
@@ -266,6 +268,7 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device, build_local_compressor_metadata=True)
         self._pcp_world_size = vllm_config.parallel_config.prefill_context_parallel_size
         self.use_pcp = self._pcp_world_size > 1
+        self.requires_initial_prefill_full_projection = self.use_pcp and enable_pcp_o_proj_weight_sharding()
         self._pcp_rank = get_pcp_group().rank_in_group
         self._is_decode_sharded = vllm_config.parallel_config.pcp_shard_decode_requests
         self._max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
@@ -587,6 +590,7 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
                 local_kwargs["rope_views"] = local_rope
             local_metadata = super().build(common_prefix_len, local_common, fast_build, **local_kwargs)
 
+        local_metadata.pcp_has_initial_prefill = has_initial_prefill(pcp_context.global_batch)
         if not needs_global_metadata:
             return local_metadata
         c2_metadata = shared.get("c2_metadata")
@@ -606,7 +610,11 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
             )
             shared["c2_metadata"] = c2_metadata
         return AscendDSAV41PCPMetadata.from_local_metadata(
-            local_metadata, global_metadata, local_common.num_input_tokens, pcp_context.hidden_restore_idx, c2_metadata
+            local_metadata,
+            global_metadata,
+            local_common.num_input_tokens,
+            pcp_context.hidden_restore_idx,
+            c2_metadata,
         )
 
 
@@ -652,7 +660,9 @@ class AscendDSAV41PCPImpl(_ReplicatedCacheImpl):
 
     def _prepare_inputs_and_caches(self, attn, hidden_states, metadata, metadata_by_prefix):
         if not isinstance(metadata.swa, AscendDSAV41PCPMetadata):
-            return super()._prepare_inputs_and_caches(attn, hidden_states, metadata, metadata_by_prefix)
+            prepared = super()._prepare_inputs_and_caches(attn, hidden_states, metadata, metadata_by_prefix)
+            attn.dsa_attn.dsa_attn.impl._parallel_o_proj.all_gather_weights()
+            return prepared
         projector = attn.dsa_attn.dsa_attn.impl
         global_metadata = self._global_layer_metadata(metadata_by_prefix)
         prepared = self._preprocess(attn, hidden_states, metadata, global_metadata)
@@ -763,6 +773,9 @@ class AscendDSAV41PCPImpl(_ReplicatedCacheImpl):
         else:
             needs_global_metadata = False
             has_prefill = False
+        if metadata is not None and metadata.pcp_has_initial_prefill:
+            needs_global_metadata = True
+            has_prefill = True
         projector = attn.dsa_attn.dsa_attn.impl
         # V4 owns the quantized O modules and their batch-scoped collective mode.
         # V4.1 already projects padded output even on empty query ranks.

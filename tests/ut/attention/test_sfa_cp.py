@@ -1967,7 +1967,8 @@ def test_sfa_pcp_metadata_keeps_global_prefill_when_local_rank_is_empty(global_h
     common.slot_mapping = torch.tensor([0, -1, -1, -1])
     context = SimpleNamespace(
         global_batch=SimpleNamespace(
-            is_prefilling_np=torch.tensor([global_has_prefill]), prefill_len_np=torch.tensor([128])
+            is_prefilling_np=torch.tensor([global_has_prefill]),
+            num_computed_prefill_tokens_np=torch.tensor([0 if global_has_prefill else 128]),
         ),
     )
     group = SimpleNamespace(world_size=2, rank_in_group=1)
@@ -2012,6 +2013,9 @@ def test_sfa_metadata_tracks_fresh_prompt_projection_independently_of_attention(
             is_prefilling_np=torch.tensor([is_prefilling] + [False] * int(mixed_decode)),
             prefill_runs_as_decode_np=torch.tensor([is_prefilling] + [False] * int(mixed_decode)),
             prefill_len_np=torch.tensor([prompt_len] + [128] * int(mixed_decode)),
+            num_computed_prefill_tokens_np=torch.tensor(
+                [0 if prompt_len == 1 else prompt_len - 1] + [128] * int(mixed_decode)
+            ),
         )
     )
     with patch(
@@ -2020,11 +2024,11 @@ def test_sfa_metadata_tracks_fresh_prompt_projection_independently_of_attention(
     ):
         metadata = builder._build(common, pcp_context=common.pcp_context)
         draft_metadata = builder.build_for_drafting(common, draft_index=0)
-    assert metadata.pcp_has_fresh_one_token_prompt is (is_prefilling and prompt_len == 1)
+    assert metadata.pcp_has_initial_prefill is (is_prefilling and prompt_len == 1)
     assert not metadata.pcp_has_global_prefill
     assert metadata.num_prefills == 0
     assert metadata.num_decode_tokens == local_reqs * query_len
-    assert not draft_metadata.pcp_has_fresh_one_token_prompt
+    assert not draft_metadata.pcp_has_initial_prefill
 
 
 def test_sfa_pcp_builder_prepares_local_prolog_slots():
@@ -2033,7 +2037,7 @@ def test_sfa_pcp_builder_prepares_local_prolog_slots():
     common.slot_mapping = torch.tensor([0, 1, 2, -1, -1, -1, 3, -1])
     context = SimpleNamespace(
         global_batch=SimpleNamespace(
-            is_prefilling_np=torch.tensor([False, True]), prefill_len_np=torch.tensor([128, 128])
+            is_prefilling_np=torch.tensor([False, True]), num_computed_prefill_tokens_np=torch.tensor([128, 0])
         )
     )
     group = SimpleNamespace(world_size=2, rank_in_group=1)

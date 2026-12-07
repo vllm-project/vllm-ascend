@@ -6,6 +6,7 @@ from typing import Any
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
+import numpy as np
 import torch
 
 from vllm_ascend.attention import dsa_v1
@@ -447,7 +448,11 @@ class TestDSAMetadataBuilders(TestCase):
                     results = []
                     global_common = self.common.replace(causal=True, seq_lens=torch.tensor([10], dtype=torch.int32))
                     context = SimpleNamespace(
-                        global_batch=SimpleNamespace(is_prefilling_np=torch.tensor([prefill]), num_reqs=1),
+                        global_batch=SimpleNamespace(
+                            is_prefilling_np=torch.tensor([prefill]),
+                            num_computed_prefill_tokens_np=np.array([8], dtype=np.int32),
+                            num_reqs=1,
+                        ),
                         global_block_tables=[torch.tensor([[10, 11]]), torch.tensor([[20, 21]])],
                         global_slot_mappings=[torch.tensor([40, 41]), torch.tensor([80, 81])],
                         hidden_restore_idx=torch.tensor([0, 1]),
@@ -499,7 +504,11 @@ class TestDSAMetadataBuilders(TestCase):
     def test_pcp_shares_preparation_but_preserves_group_addresses(self):
         shared: dict[Any, Any] = {}
         context = SimpleNamespace(
-            global_batch=SimpleNamespace(is_prefilling_np=torch.tensor([True]), num_reqs=1),
+            global_batch=SimpleNamespace(
+                is_prefilling_np=torch.tensor([True]),
+                num_computed_prefill_tokens_np=np.array([4], dtype=np.int32),
+                num_reqs=1,
+            ),
             global_block_tables=[torch.tensor([[10]]), torch.tensor([[20]])],
             global_slot_mappings=[torch.tensor([1, 2]), torch.tensor([3, 4])],
             hidden_restore_idx=torch.tensor([0, 1]),
@@ -543,7 +552,11 @@ class TestDSAMetadataBuilders(TestCase):
         local_proxy.copy_to_buffers.return_value = (local_cos, local_sin)
         self.rope_op.side_effect = [(proxy, object()), (local_proxy, object())]
         context = SimpleNamespace(
-            global_batch=SimpleNamespace(is_prefilling_np=torch.tensor([False]), num_reqs=1),
+            global_batch=SimpleNamespace(
+                is_prefilling_np=torch.tensor([False]),
+                num_computed_prefill_tokens_np=np.array([4], dtype=np.int32),
+                num_reqs=1,
+            ),
             global_block_tables=[torch.tensor([[10, 11]]), torch.tensor([[20, 21]])],
             global_slot_mappings=[torch.tensor([40, 41]), torch.tensor([80, 81])],
             hidden_restore_idx=torch.tensor([0, 1]),
@@ -582,7 +595,11 @@ class TestDSAMetadataBuilders(TestCase):
         builder._global_metadata_builder = make_builder(dsa_v1.AscendDSAAttentionMetadataBuilder, 4)
         builder._is_decode_sharded = True
         context = SimpleNamespace(
-            global_batch=SimpleNamespace(is_prefilling_np=torch.tensor([False]), num_reqs=1),
+            global_batch=SimpleNamespace(
+                is_prefilling_np=torch.tensor([False]),
+                num_computed_prefill_tokens_np=np.array([4], dtype=np.int32),
+                num_reqs=1,
+            ),
             global_block_tables=[self.common.block_table_tensor],
             global_slot_mappings=[self.common.slot_mapping],
             hidden_restore_idx=torch.tensor([0, 1]),
@@ -616,7 +633,11 @@ class TestDSAMetadataBuilders(TestCase):
     def test_full_pcp_builders_share_base_cache_without_sharing_graph_preparation(self):
         shared: dict[Any, Any] = {}
         context = SimpleNamespace(
-            global_batch=SimpleNamespace(is_prefilling_np=torch.tensor([True]), num_reqs=1),
+            global_batch=SimpleNamespace(
+                is_prefilling_np=torch.tensor([True]),
+                num_computed_prefill_tokens_np=np.array([4], dtype=np.int32),
+                num_reqs=1,
+            ),
             global_block_tables=[torch.tensor([[10]]), torch.tensor([[20]])],
             global_slot_mappings=[torch.tensor([1, 2]), torch.tensor([3, 4])],
             hidden_restore_idx=torch.tensor([0, 1]),

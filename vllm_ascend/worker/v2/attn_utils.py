@@ -70,6 +70,7 @@ from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
+    apply_prefill_as_decode_mask,
     requires_contiguous_pa_kv_cache,
     supports_strided_mla_cache,
     use_component_major_mla_pd_layout,
@@ -698,6 +699,8 @@ def build_attn_state(
     num_scheduled_tokens,
     num_valid_tokens,
     kv_cache_config: KVCacheConfig | None = None,
+    is_prefilling: np.ndarray | None = None,
+    prefill_runs_as_decode: np.ndarray | None = None,
 ):
     """Build attention state for npu's attention backend."""
     if vllm_config.model_config.runner_type == "pooling":
@@ -710,6 +713,17 @@ def build_attn_state(
             attn_state = AscendAttentionState.PrefillNoCache
         else:
             attn_state = AscendAttentionState.PrefillCacheHit
+    elif (
+        is_prefilling is not None
+        and prefill_runs_as_decode is not None
+        and prefill_runs_as_decode.any()
+        and np.all(num_scheduled_tokens == 1)
+        and not apply_prefill_as_decode_mask(is_prefilling, prefill_runs_as_decode)[:num_reqs].any()
+    ):
+        # A complete one-token prompt has no history, but its explicit shared
+        # classification must also select the decode kernel, not PrefillNoCache.
+        # Keep multi-token speculative queries on the existing causal path.
+        attn_state = AscendAttentionState.DecodeOnly
     elif np.array_equal(seq_lens_np[:num_reqs], num_scheduled_tokens):
         attn_state = AscendAttentionState.PrefillNoCache
     # We assume it is the decode stage, where prefill occurs

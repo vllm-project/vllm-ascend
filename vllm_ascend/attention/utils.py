@@ -71,6 +71,18 @@ def has_requests_to_run_as_prefill(batch: "InputBatch") -> bool:
     return bool(flags.any())
 
 
+def has_initial_prefill(batch: "InputBatch") -> bool:
+    """Whether the original batch contains prefill without a computed prefix.
+
+    This lifecycle information is independent of the attention execution path.
+    Read the global batch before PCP partitioning so every rank agrees, including
+    ranks without local queries. All values are scheduler-owned CPU arrays.
+    """
+    is_prefilling = np.asarray(batch.is_prefilling_np, dtype=np.bool_)
+    computed_prefix = np.asarray(batch.num_computed_prefill_tokens_np)
+    return bool((is_prefilling & (computed_prefix == 0)).any())
+
+
 # Native npu_attention_update accepts at most 16 output/LSE pairs.
 ATTENTION_UPDATE_MAX_INPUTS = 16
 SFA_QSFA_TILE_SIZE = 128

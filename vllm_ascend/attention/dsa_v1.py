@@ -531,6 +531,8 @@ class AscendDSAMetadata:
     # metadata for dsv4 indexer
 
     hadamard: torch.Tensor | None = None
+    # Projection lifecycle is independent of the effective attention phase.
+    pcp_has_initial_prefill: bool = False
 
 
 DSAMetadataDict: TypeAlias = dict[str, AscendDSAMetadata]

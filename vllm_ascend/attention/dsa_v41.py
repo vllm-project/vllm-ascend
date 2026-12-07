@@ -248,6 +248,8 @@ class AscendDSAV41Metadata(AttentionMetadata):
     c2_source_sin: torch.Tensor | None = None
     c2_metadata_group_id: int | None = None
     global_metadata: "AscendDSAV41Metadata | None" = None
+    # Projection lifecycle is independent of the effective attention phase.
+    pcp_has_initial_prefill: bool = False
 
 
 @dataclass(frozen=True)

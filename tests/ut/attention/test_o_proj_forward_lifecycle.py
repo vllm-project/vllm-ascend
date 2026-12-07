@@ -78,7 +78,7 @@ def _metadata(attn_state, *, global_prefill=False, fresh_prompt=False):
     vars(metadata).update(
         attn_state=attn_state,
         pcp_has_global_prefill=global_prefill,
-        pcp_has_fresh_one_token_prompt=fresh_prompt,
+        pcp_has_initial_prefill=fresh_prompt,
         num_prefills=int(global_prefill),
         num_input_tokens=1,
         cum_query_lens=lengths,

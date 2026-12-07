@@ -82,7 +82,7 @@ def _make_runner(*args, **kwargs):
     runner._debugger_started = False
     runner.attn_groups = []
     runner._target_uses_flashmla = False
-    runner._requires_eager_fresh_prefill = False
+    runner._requires_initial_prefill_full_projection = False
     runner.adaptive_verification = None
     runner.input_buffers = SimpleNamespace(dummy_num_tokens=None)  # type: ignore[assignment]
     runner.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE)
@@ -108,11 +108,11 @@ def test_fresh_projection_graph_guard_tracks_target_only(target_requires_full, d
     runner.speculator = SimpleNamespace(draft_attn_layer_names={"draft.attn"})
 
     def group(layer_name, requires_full):
-        builder = SimpleNamespace(requires_eager_fresh_prefill=requires_full)
+        builder = SimpleNamespace(requires_initial_prefill_full_projection=requires_full)
         return SimpleNamespace(layer_names=[layer_name], get_metadata_builder=lambda _: builder)
 
     runner.attn_groups = [[group("draft.attn", draft_requires_full)], [group("target.attn", target_requires_full)]]
-    assert runner._has_target_sfa_fresh_projection() is target_requires_full
+    assert runner._has_target_initial_prefill_projection() is target_requires_full
 
 
 @pytest.mark.parametrize(
@@ -414,7 +414,7 @@ def test_gather_pcp_classifies_eligible_one_token_prefills_as_decode(
     fresh_full_projection,
 ):
     runner = _make_runner()
-    runner._requires_eager_fresh_prefill = fresh_full_projection
+    runner._requires_initial_prefill_full_projection = fresh_full_projection
     runner.model_config.use_mla = backend != "other"
     runner._target_uses_flashmla = backend == "flashmla"
     runner.vllm_config = SimpleNamespace(
@@ -3215,14 +3215,14 @@ def test_load_failure_closes_unpublished_host_owners(published_model, cleanup_fa
 
 
 @pytest.mark.parametrize("dcp_size", [1, 16])
-@pytest.mark.parametrize("requires_eager_fresh_prefill", [False, True])
+@pytest.mark.parametrize("requires_initial_prefill_full_projection", [False, True])
 @pytest.mark.parametrize("draft_tokens", [0, 3, 5])
 @pytest.mark.parametrize("batch_kind", ["isolated", "decode", "prefill"])
 def test_gather_standalone_dcp_routes_fresh_one_token_prompt(
-    dcp_size, draft_tokens, batch_kind, requires_eager_fresh_prefill
+    dcp_size, draft_tokens, batch_kind, requires_initial_prefill_full_projection
 ):
     runner = _make_runner()
-    runner._requires_eager_fresh_prefill = requires_eager_fresh_prefill
+    runner._requires_initial_prefill_full_projection = requires_initial_prefill_full_projection
     runner.dcp_size = dcp_size
     runner.vllm_config.parallel_config.decode_context_parallel_size = dcp_size
     query_len = runner.decode_query_len = 1 + draft_tokens
@@ -3251,7 +3251,7 @@ def test_gather_standalone_dcp_routes_fresh_one_token_prompt(
         assert bool(gathered.is_prefilling_np[row]) is (rid != "decode")
         assert bool(gathered.prefill_runs_as_decode_np[row]) is (rid == "fresh" and dcp_size > 1)
     assert gathered.has_prefill
-    eligible = dcp_size > 1 and batch_kind != "prefill" and not requires_eager_fresh_prefill
+    eligible = dcp_size > 1 and batch_kind != "prefill" and not requires_initial_prefill_full_projection
     assert gathered.decode_graph_eligible is eligible
     assert uniform == (query_len if eligible else None)
     if dcp_size > 1:
