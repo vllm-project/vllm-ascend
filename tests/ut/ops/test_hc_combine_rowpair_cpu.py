@@ -304,8 +304,7 @@ def test_combine_final_dispatches_rowpair_only_in_validated_regime(rows, enabled
 
     scope = {
         "torch": torch,
-        "HardwareCapability": SimpleNamespace(QWEN4EXP_TEXTGR_DECOMPOSED_NZ="nz"),
-        "get_current_hardware_profile": lambda: SimpleNamespace(supports=lambda cap: enabled),
+        "_textgr_decomposed_nz_supported": lambda: enabled,
         "triton": SimpleNamespace(cdiv=lambda a, b: (a + b - 1) // b),
         "_HC_COMBINE_FINAL_BLOCK_SIZE": 1024,
         "_hc_combine_final_rowpair": lambda *args: rowpair_sentinel,
