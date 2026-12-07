@@ -437,8 +437,7 @@ def place_deepseek_v41_cache(vllm_config: VllmConfig, groups, num_blocks: int) -
     physical_page_sizes = _physical_page_sizes(page_sizes, layer_tuples, shard_size)
     if shard_size > 1:
         logger.info(
-            "DSV41 owner KV placement: num_blocks=%d shard=%d nominal_bytes_per_block=%d "
-            "physical_bytes_per_block=%d",
+            "DSV41 owner KV placement: num_blocks=%d shard=%d nominal_bytes_per_block=%d physical_bytes_per_block=%d",
             num_blocks,
             shard_size,
             sum(page_sizes),
