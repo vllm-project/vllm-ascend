@@ -38,6 +38,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context impor
     DSparkContextChunk,
     initialize_draft_context_chunk,
 )
+from vllm_ascend.models.glm5next.adaptive import glm_verification_method
 from vllm_ascend.utils import embedding_tp_enable, lmhead_tp_enable, lmhead_tp_max_num_logits, vllm_version_is
 from vllm_ascend.worker.dcp_utils import DCPManager
 from vllm_ascend.worker.v2.attn_utils import (
@@ -61,6 +62,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
     draft_graph_replay_metadata: dict[str, Any] | None = None
 
     _speculator_name = "DSpark"
+    _needs_fia_host_lengths: bool = False
     context_kv_only = False
     # DSpark samples via compute_draft_logits and never calls sample_draft, so
     # the mixin's speculator-level logits hook is not used; load_draft_model
@@ -266,6 +268,10 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
                     attn_backends[layer_name] = attn_layers[layer_name].get_attn_backend()
 
             self.attn_backends = attn_backends
+            self._needs_fia_host_lengths = (
+                AscendAttentionBackend in attn_backends.values()
+                and glm_verification_method(self.vllm_config) == "dspark"
+            )
             self.attn_architecture, self.use_flashmla, self.use_a3_mla_sink = detect_draft_attn_architecture(
                 self.attn_groups, inspect_mla_builders=vllm_version_is("0.34.0") or not self.context_kv_only
             )
@@ -273,7 +279,9 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
 
     def _prepare_draft_dcp_metadata_inputs(self, num_reqs: int, num_reqs_padded: int) -> torch.Tensor | None:
         needs_host_lengths = not self.use_flashmla if self.attn_architecture == "MLA" else self.use_dcp
-        if getattr(self, "use_a3_mla_sink", False) or not needs_host_lengths:
+        # GLM DSpark FIA reads the host mirror as an exact KV length. After a
+        # rejection only the prepared draft lengths exclude the invalid tail.
+        if getattr(self, "use_a3_mla_sink", False) or not (needs_host_lengths or self._needs_fia_host_lengths):
             return None
         seq_lens_cpu, _ = prepare_draft_fia_lengths(self, num_reqs, num_reqs_padded)
         return seq_lens_cpu
