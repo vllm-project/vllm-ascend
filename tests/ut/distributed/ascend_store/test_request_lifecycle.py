@@ -547,12 +547,9 @@ def test_raw_sequence_lifecycle(
         seed_length = 256 if speculative_method else 128
         seed_hit = seed_length - 1 if can_reuse_partial_page else seed_length - 128
         run_request("local-prefix", producer_tokens[:seed_length], seed_hit)
-        # vLLM main caches dspark blocks in the base Scheduler for hybrid
-        # layouts as well as the pure full-attention layout.
-        only_full_attention = isinstance(plan.kv_cache_groups[0].kv_cache_spec, FullAttentionSpec)
-        mixed_local = 128
-        if speculative_method == "dspark" and (only_full_attention or not vllm_version_is("0.34.0")):
-            mixed_local = 256
+        # DSpark does not drop trailing blocks, so all layouts keep both seeded
+        # blocks in HBM.
+        mixed_local = 256 if speculative_method == "dspark" else 128
         run_request("mixed-local-remote", matching_long_prompt, saved_prefix, expected_local=mixed_local)
         assert scheduler.reset_prefix_cache()
         missing_group = len(plan.kv_cache_groups) - 1

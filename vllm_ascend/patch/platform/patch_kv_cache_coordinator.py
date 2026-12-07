@@ -314,8 +314,7 @@ class AscendHybridKVCacheCoordinator(HybridKVCacheCoordinator):
                 continue
             manager_cls = self.single_type_managers[i].__class__
             spec = _manager_spec(g.kv_cache_spec)
-            # A lookahead hash proves the tail even when the group contains draft layers.
-            use_eagle = i in self.eagle_group_ids and not self.block_pool.num_hash_lookahead_tokens
+            use_eagle = i in self.drop_eagle_group_ids
 
             # Try to find an existing group with the same spec
             for idx, group in enumerate(self.attention_groups):
