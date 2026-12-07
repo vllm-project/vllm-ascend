@@ -16,7 +16,9 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
+from collections.abc import Sequence
 from dataclasses import dataclass, fields
+from typing import TypedDict
 
 import numpy as np
 import torch
@@ -29,6 +31,19 @@ from vllm_ascend.utils import vllm_version_is
 
 if not vllm_version_is("0.34.0"):
     from vllm.model_executor.layers.mamba.checkpoint import align_mamba_prefill_checkpoints
+
+
+class _MambaPrefillCheckpointFields(TypedDict, total=False):
+    mamba_prefill_checkpoints: dict[int, dict[int, tuple[int, int]]] | None
+
+
+def mamba_prefill_checkpoint_fields(
+    scheduler_output: SchedulerOutput, req_ids: Sequence[str]
+) -> _MambaPrefillCheckpointFields:
+    if vllm_version_is("0.34.0"):
+        return {}
+    checkpoints = align_mamba_prefill_checkpoints(scheduler_output.mamba_prefill_checkpoints, req_ids)
+    return {"mamba_prefill_checkpoints": checkpoints}
 
 
 class AscendInputBuffers(InputBuffers):
@@ -83,12 +98,6 @@ class AscendInputBatch(InputBatch):
     # attn_state is used to build attention metadata.
     attn_state: AscendAttentionState | None = None
     is_dummy: bool = False
-
-    def set_mamba_prefill_checkpoints(self, scheduler_output: SchedulerOutput) -> None:
-        if not vllm_version_is("0.34.0"):
-            self.mamba_prefill_checkpoints = align_mamba_prefill_checkpoints(
-                scheduler_output.mamba_prefill_checkpoints, self.req_ids
-            )
 
     @classmethod
     def make_dummy(
