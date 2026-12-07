@@ -76,8 +76,8 @@ MAMBA_SPEC = MambaSpec(
 
 
 class _FakeBlockPool:
-    def __init__(self, *args, num_hash_lookahead_tokens=0, **kwargs):
-        self.num_hash_lookahead_tokens = num_hash_lookahead_tokens
+    def __init__(self, *args, **kwargs):
+        pass
 
 
 class _FakeFAManager:
