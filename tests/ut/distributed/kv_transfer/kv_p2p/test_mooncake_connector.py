@@ -4239,6 +4239,32 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
                 self.assertEqual(local, expected_local)
                 self.assertEqual(remote, expected_remote)
 
+    def test_non_cp_rejects_insufficient_remote_pages(self):
+        worker = self._build_non_cp_worker()
+        worker.block_size = 128
+        worker.block_size_scale = [[1]]
+        for window, full_ids, remote_ids, num_tokens in (
+            (0, [5, 6], [36], 256),
+            (128, [0] * 6 + [5, 6], [37], 1000),
+        ):
+            with self.subTest(sliding_window=window):
+                group_spec = {
+                    "kv_cache_spec_type": "UniformTypeKVCacheSpecs",
+                    "block_size": 128,
+                    "kv_cache_spec": {"layer_0": {"sliding_window": window}},
+                }
+                meta = types.SimpleNamespace(
+                    local_block_ids=([5, 6],),
+                    local_full_block_ids=(full_ids,),
+                    remote_block_ids=(remote_ids,),
+                    num_computed_tokens=0,
+                    num_external_tokens=num_tokens,
+                    num_prompt_blocks=len(full_ids),
+                    remote_block_size=128,
+                )
+                with self.assertRaisesRegex(ValueError, "Insufficient remote KV blocks for PD transfer"):
+                    worker._get_kernel_block_ids([0], cast(ReqMeta, meta), 0, group_spec)
+
     def test_get_kv_split_metadata_non_cp_uses_compress_ratio(self):
         """No-CP: the per-group compress_ratio scales the prefix-skip offset."""
         worker = self._build_non_cp_worker()
