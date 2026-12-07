@@ -265,9 +265,9 @@ def test_kpool_pcp_prefill_gathers_only_allocated_rank_local_pages(monkeypatch, 
     common = SimpleNamespace(pcp_context=pcp, pcp_cache_group_idx=0, num_reqs=local_table.size(0))
     builder._build_dcp_history(metadata, common)
     assert metadata.kv_gather_block_ids.tolist() == [4, 5, 8]
-    # Each pair of kernel pages belongs to one logical DCP rank. The
-    # non-monotonic group rank order must address sorted AllGather segments.
-    assert metadata.block_table.tolist() == ([[0, 1, 6, 7, 3, 4, 9, 10]] if has_local_queries else [])
+    # Each pair of kernel pages addresses its logical DCP rank's segment
+    # in the AllGather output, whose group ranks are already sorted.
+    assert metadata.block_table.tolist() == ([[0, 1, 3, 4, 6, 7, 9, 10]] if has_local_queries else [])
 
 
 def test_kpool_dcp_writer_keeps_owner_mask_and_global_positions(monkeypatch):
