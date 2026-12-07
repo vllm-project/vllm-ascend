@@ -313,6 +313,14 @@ def runtime(monkeypatch):
     )
 
 
+def draft_metadata_scope():
+    """Execute the production draft-metadata helpers without importing the NPU runtime."""
+    path = ROOT / "vllm_ascend/worker/v2/spec_decode/draft_metadata.py"
+    scope: dict[str, Any] = {}
+    exec(compile(ast.parse(path.read_text(encoding="utf-8")), str(path), "exec"), scope)
+    return scope
+
+
 def dspark_metadata_class(parent):
     """Execute the production dispatch hooks without importing the NPU runtime."""
     path = ROOT / "vllm_ascend/worker/v2/spec_decode/dspark/speculator.py"
@@ -343,6 +351,7 @@ def dspark_metadata_class(parent):
         AscendAttentionState=SimpleNamespace(ChunkedPrefill="chunked"),
         build_attn_metadata_wrapper=nullcontext,
         build_attn_metadata_factory=lambda *args, **kwargs: nullcontext(),
+        active_draft_request_count=draft_metadata_scope()["active_draft_request_count"],
     )
     exec(compile(ast.fix_missing_locations(ast.Module(body=[cls], type_ignores=[])), str(path), "exec"), scope)
     return scope[cls.name]
