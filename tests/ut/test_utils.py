@@ -34,7 +34,7 @@ from vllm_ascend.ops.fused_moe.moe_comm_method import MoECommType
 
 def test_use_updatable_graph_does_not_require_current_vllm_config():
     from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
-    from vllm_ascend.attention.mla_v1 import AscendMLABackend
+    from vllm_ascend.attention.mla_v1 import AscendFlashMLABackend, AscendMLABackend
 
     with (
         mock.patch(
@@ -45,8 +45,10 @@ def test_use_updatable_graph_does_not_require_current_vllm_config():
     ):
         get_dcp_group.return_value.world_size = 1
         assert utils.use_updatable_graph(AscendMLABackend)
+        assert utils.use_updatable_graph(AscendFlashMLABackend)
         get_dcp_group.return_value.world_size = 2
         assert utils.use_updatable_graph(AscendMLABackend)
+        assert utils.use_updatable_graph(AscendFlashMLABackend)
         assert utils.use_updatable_graph(AscendAttentionBackend)
         assert not utils.use_updatable_graph(None)
 

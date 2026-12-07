@@ -121,7 +121,7 @@ def _get_owner_spec(monkeypatch, layer):
     )
     _mock_parent_cache_spec(monkeypatch, source)
     config = SimpleNamespace(
-        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="glm_moe_dsa")),
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="glm_moe_dsa"), dtype=torch.bfloat16),
     )
     return layer.get_kv_cache_spec(config)
 
@@ -161,6 +161,11 @@ def test_fa_quant_decision_stays_with_each_owner(monkeypatch, quantized):
     assert spec.page_size_bytes == 128 * (640 if quantized else 1152)
     if quantized:
         assert spec.cache_dtype_str is None
+
+
+def test_split_fia_rejects_unaligned_fa_quant_cache_row():
+    with pytest.raises(ValueError, match="aligned to the NoPE dtype"):
+        AscendMLABackend.get_fa_quant_cache_head_size(512, 1, torch.bfloat16, torch.int8)
 
 
 def test_sfa_owner_reuses_execution_width_without_customizing(monkeypatch):

@@ -16,7 +16,9 @@ from vllm_ascend.attention.mla_v1 import (
     ChunkedContextMetadata,
     DecodeMLAPreprocessResult,
     AscendMLADecodeMetadata,
-    AscendMLABackend,
+    AscendFlashMLAImpl,
+    AscendFlashMLAMetadataBuilder,
+    AscendMLABackendBase,
     AscendMLAImpl,
     AscendMLAMetadata,
     AscendMLAMetadataBuilder,
@@ -317,6 +319,10 @@ class AscendMlaDCPMetadataBuilder(
         return decode_metadata
 
 
+class AscendFlashMlaDCPMetadataBuilder(AscendMlaDCPMetadataBuilder, AscendFlashMLAMetadataBuilder):
+    """Use the DCP metadata pipeline with the FlashMLA decode state."""
+
+
 class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
     """
     NOTE: Please read the comment at the top of the file before trying to
@@ -368,7 +374,7 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         # Current-KV workspaces are consumed by MLA kernels, independently of
         # the scheduler's logical block size and DCP interleave size.
-        block_size = AscendMLABackend.get_supported_kernel_block_sizes()[0]
+        block_size = AscendMLABackendBase.get_supported_kernel_block_sizes()[0]
         cache_shape = (cdiv(max_tokens, block_size), block_size, self.num_kv_heads)
         return (
             torch.empty((*cache_shape, self.kv_lora_rank), dtype=self.dtype, device=device),
@@ -1030,3 +1036,7 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
         assert reorganized_k_pe.shape[0] == sum_seq_len
         assert max_seq_len_check == max_seq_len
         return reorganized_kv_c_normed, reorganized_k_pe
+
+
+class AscendFlashMlaDCPImpl(AscendMlaDCPImpl, AscendFlashMLAImpl):
+    """Use the DCP execution path with the FlashMLA implementation."""
