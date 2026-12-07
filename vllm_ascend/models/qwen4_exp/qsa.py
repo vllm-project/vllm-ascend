@@ -68,17 +68,22 @@ except ModuleNotFoundError as exc:
 
 from vllm_ascend.ops.triton.linearnorm import split_qkv_rmsnorm_mrope as _qsa_split_prepare  # noqa: F401
 from vllm_ascend.ops.triton.qwen4_exp import gate as _qsa_gate  # noqa: F401
-from vllm_ascend.ops.triton.qwen4_exp.qsa import (
-    qsa_compress_groups_with_ratio as qsa_compress_groups_with_ratio_fused,
+from vllm_ascend.ops.triton.qwen4_exp import qsa as _qsa_kernels
+
+qsa_compress_groups_with_ratio_fused = _qsa_kernels.qsa_compress_groups_with_ratio
+qsa_store_cache_rows_fused = _qsa_kernels.qsa_store_cache_rows
+
+
+def _missing_qsa_joint_store(*args, **kwargs) -> None:
+    """Guard a joint-store path that is disabled without its owning PR."""
+    raise RuntimeError("QSA joint key/position store is unavailable")
+
+
+qsa_store_key_position_rows_fused = getattr(
+    _qsa_kernels, "qsa_store_key_position_rows", _missing_qsa_joint_store
 )
-from vllm_ascend.ops.triton.qwen4_exp.qsa import (
-    qsa_store_cache_rows as qsa_store_cache_rows_fused,
-)
-from vllm_ascend.ops.triton.qwen4_exp.qsa import (
-    qsa_store_key_position_rows as qsa_store_key_position_rows_fused,
-)
-from vllm_ascend.ops.triton.qwen4_exp.qsa import (
-    qsa_store_packed_key_position_rows as qsa_store_packed_key_position_rows_fused,
+qsa_store_packed_key_position_rows_fused = getattr(
+    _qsa_kernels, "qsa_store_packed_key_position_rows", _missing_qsa_joint_store
 )
 
 try:
