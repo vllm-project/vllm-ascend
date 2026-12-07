@@ -567,3 +567,227 @@ def test_glm53_flash_fused_kda_serving_layout(monkeypatch, batch, tokens):
     for cache in (records.correction, records.key_gate, records.normalized_key_cache, records.decay_cache):
         assert cache[batch:].isnan().all().item()
         assert cache[:batch, :, tokens:].isnan().all().item()
+
+    table = torch.zeros((batch + 1, 8), device="npu", dtype=torch.int32)
+    fused_kda.stage_kda_sequences(table, metadata)
+    layer._fused_kda_binding[3].prepare_uniform_graph(batch, tokens)
+    context.batch_descriptor = SimpleNamespace(uniform=True, num_reqs=batch)
+    context.cudagraph_runtime_mode = CUDAGraphMode.FULL
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        layer._forward(native.x, output)
+    conv.index_copy_(0, conv_ids.long(), native.cs_base[1:])
+    output.fill_(float("nan"))
+    graph.replay()
+    torch.npu.synchronize()
+    check_bf16_output(output, expected)
+    assert relative_error(output, expected) < 0.012
+    assert relative_error(records.correction[:batch, :, :tokens], native.correction[:batch]) < 0.003
+    torch.testing.assert_close(checkpoint, native.state, rtol=0, atol=0)
+
+    live = batch - 1
+    table[0, 0] = live
+    table[0, 1] = live * tokens
+    conv.index_copy_(0, conv_ids.long(), native.cs_base[1:])
+    output.fill_(float("nan"))
+    records.correction.fill_(float("nan"))
+    graph.replay()
+    torch.npu.synchronize()
+    if live:
+        check_bf16_output(output[: live * tokens], expected[: live * tokens])
+    assert output[live * tokens :].count_nonzero().item() == 0
+    assert records.correction[live:].isnan().all().item()
+    torch.testing.assert_close(conv.index_select(0, conv_ids[live:].long()), native.cs_base[1 + live :], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("length", [3, 17, 63, 64, 65, 129, 257, 1024])
+@torch.inference_mode()
+def test_fused_kda_sequence_replay(monkeypatch, length):
+    """Replay a captured serving dispatch with new offsets, pages and cache ownership."""
+    from vllm.config import CUDAGraphMode
+    from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+
+    from vllm_ascend.models.glm5next.ops.causal_conv1d import causal_conv1d
+    from vllm_ascend.models.glm5next.ops.kda import chunk_kda, recurrent_kda
+    from vllm_ascend.ops.tilelang import fused_kda
+    from vllm_ascend.ops.triton.kda.kda import rms_norm_gated
+    from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
+
+    torch.npu.set_device(0)
+    torch.manual_seed(length)
+    rows, h, d, capacity = length + 5, 64, 128, 4
+
+    def rand(*shape, dtype=torch.bfloat16):
+        return (torch.randn(shape, device="npu") * 0.25).to(dtype)
+
+    def ids(values):
+        return torch.tensor(values, dtype=torch.int32, device="npu")
+
+    p, f, g = rand(rows, 24896), rand(1, rows, h, d), rand(rows, h, d)
+    out = torch.empty_like(f)
+    conv = rand(4, capacity + 2, 3 * h * d)
+    state = rand(4, h, d, d, dtype=torch.float32)
+    cw = rand(4, 3 * h * d)
+    record_shape = (3, h, capacity, d)
+    records = SimpleNamespace(
+        correction=rand(*record_shape, dtype=torch.float32),
+        key_gate=rand(3, h, capacity, 2 * d),
+        decay_cache=rand(*record_shape),
+        normalized_key_cache=rand(*record_shape),
+    )
+    layer = SimpleNamespace(
+        prefix="kda",
+        kv_cache=(conv, state),
+        recoverssm_records=records,
+        _fused_kda_binding=None,
+        _merged_conv_weight=cw,
+        _conv_state_dim_first=False,
+        kda_lower_bound=-5.0,
+        A_log=rand(h, dtype=torch.float32),
+        dt_bias=rand(h * d, dtype=torch.float32),
+        o_norm=SimpleNamespace(weight=rand(d) + 1, eps=1e-5),
+    )
+    monkeypatch.setattr(fused_kda, "wait_for_kv_layer_from_connector", lambda *_: None)
+    monkeypatch.setattr(fused_kda, "maybe_save_kv_layer_to_connector", lambda *_: None)
+    table = torch.zeros(4, 8, device="npu", dtype=torch.int32)
+    metadata = object.__new__(GDNAttentionMetadata)
+    context = SimpleNamespace(cudagraph_runtime_mode=CUDAGraphMode.NONE)
+    before = [cache.clone() for cache in (conv, state, *vars(records).values())]
+
+    def stage(prefill_len, verify_len, prefill_first, initial, cp, sp):
+        prefill_tokens = list(range(prefill_len))
+        spec_tokens = list(range(prefill_len, prefill_len + verify_len))
+        if not prefill_first:
+            spec_tokens = list(range(verify_len))
+            prefill_tokens = list(range(verify_len, verify_len + prefill_len))
+        metadata.num_prefills = int(prefill_len > 1)
+        metadata.num_prefill_tokens = prefill_len if prefill_len > 1 else 0
+        metadata.num_decodes = int(prefill_len == 1)
+        metadata.num_decode_tokens = int(prefill_len == 1)
+        metadata.num_spec_decodes = int(verify_len > 0)
+        metadata.num_spec_decode_tokens = verify_len
+        metadata.num_actual_tokens = prefill_len + verify_len
+        metadata.has_initial_state = ids([initial]).bool()
+        metadata.non_spec_token_indx, metadata.spec_token_indx = ids(prefill_tokens), ids(spec_tokens)
+        metadata.non_spec_state_indices_tensor = ids([sp])
+        ordinary = SimpleNamespace(
+            causal_conv1d=SimpleNamespace(query_start_loc=ids([0, prefill_len]), cache_indices=ids([cp]))
+        )
+        metadata.non_spec_prefill_metadata = metadata.non_spec_decode_metadata = ordinary
+        metadata.spec_state_indices_tensor = ids([[cp]])
+        metadata.spec_query_start_loc = ids([0, verify_len])
+        metadata.spec_decode_metadata = SimpleNamespace(
+            spec_causal_conv1d=SimpleNamespace(cache_indices=ids([sp]), num_accepted_tokens=ids([2]))
+        )
+        fused_kda.stage_kda_sequences(table, metadata)
+        return prefill_tokens, spec_tokens
+
+    def launch():
+        assert fused_kda.try_fused_kda(layer, p, f, g, out, metadata, context)
+
+    def check(prefill_len, verify_len, prefill_first, initial, cp, sp, replay=None):
+        for cache, src in zip((conv, state, *vars(records).values()), before):
+            cache.copy_(src)
+        ordinary, speculative = stage(prefill_len, verify_len, prefill_first, initial, cp, sp)
+        expected_conv, expected_state = before[0].clone(), before[1].clone()
+        correction, kg, decay, key = [x.clone() for x in before[2:]]
+        expected = torch.zeros_like(out)
+        for tokens, conv_id, state_id, spec in ((ordinary, cp, sp, False), (speculative, sp, cp, True)):
+            if not tokens:
+                continue
+            sl = slice(tokens[0], tokens[-1] + 1)
+            n = len(tokens)
+            starts = ids([0, n])
+            qkv = causal_conv1d(
+                p[sl, : 3 * h * d],
+                cw,
+                expected_conv,
+                starts,
+                ids([conv_id]),
+                run_mode=int(spec or n == 1),
+                initial_state_mode=ids([initial]).bool() if not spec else None,
+                num_accepted_tokens=ids([2]) if spec else None,
+            )
+            q, k, v = (x.reshape(1, n, h, d) for x in qkv.split(h * d, dim=-1))
+            beta = p[sl, 3 * h * d : 3 * h * d + h].unsqueeze(0)
+            if spec:
+                core = kda_recoverssm_verify(
+                    q,
+                    k,
+                    v,
+                    f[:, sl],
+                    beta,
+                    layer.A_log,
+                    layer.dt_bias,
+                    -5.0,
+                    expected_state,
+                    correction,
+                    kg,
+                    starts,
+                    ids([state_id]),
+                    capacity,
+                    decay_cache=decay,
+                    normalized_key_cache=key,
+                )
+            elif n == 1:
+                core = recurrent_kda(
+                    q, k, v, f[:, sl], beta, expected_state, starts, ids([state_id]), layer.A_log, layer.dt_bias, -5.0
+                )
+            else:
+                chunks = tuple(i for block in range((n + 63) // 64) for i in (0, block))
+                chunk = SimpleNamespace(
+                    keep_meta=None, cu_seqlens_host=(0, n), cu_seqlens_kern=None, chunk_indices_chunk64_host=chunks
+                )
+                core = chunk_kda(
+                    q,
+                    k,
+                    v,
+                    f[:, sl],
+                    beta,
+                    expected_state,
+                    ids([state_id]),
+                    ids([initial]).bool(),
+                    chunk,
+                    layer.A_log,
+                    layer.dt_bias,
+                    -5.0,
+                )
+            expected[:, sl] = rms_norm_gated(core, g[sl], layer.o_norm.weight, None, activation="sigmoid", eps=1e-5)
+        out.fill_(float("nan"))
+        (replay or launch)()
+        torch.npu.synchronize()
+        check_bf16_output(out, expected)
+        assert relative_error(out, expected) < 0.012
+        torch.testing.assert_close(
+            out[:, prefill_len + verify_len :], expected[:, prefill_len + verify_len :], rtol=0, atol=0
+        )
+        torch.testing.assert_close(conv, expected_conv, rtol=0, atol=0)
+        torch.testing.assert_close(state[sp], expected_state[sp], rtol=0.035, atol=0.003)
+        assert relative_error(state[sp], expected_state[sp]) < 0.015
+        untouched = [i for i in range(4) if i != sp]
+        torch.testing.assert_close(state[untouched], before[1][untouched], rtol=0, atol=0)
+        for actual, reference, saved in zip(vars(records).values(), (correction, kg, decay, key), before[2:]):
+            torch.testing.assert_close(actual[1:], saved[1:], rtol=0, atol=0)
+            torch.testing.assert_close(actual[0, :, verify_len:], saved[0, :, verify_len:], rtol=0, atol=0)
+            if verify_len:
+                assert relative_error(actual[0, :, :verify_len], reference[0, :, :verify_len]) < 0.004
+
+    check(length, 2, True, False, 1, 3)
+    context.cudagraph_runtime_mode = CUDAGraphMode.FULL
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        launch()
+    check(length, 3, False, True, 3, 2, graph.replay)
+    check(1, 0, True, True, 2, 1, graph.replay)
+    check(2, 0, True, False, 1, 2, graph.replay)
+    # Continue from the just-committed prefill pages on the next decode step.
+    before = [cache.clone() for cache in (conv, state, *vars(records).values())]
+    check(1, 0, True, True, 1, 2, graph.replay)
+    before = [cache.clone() for cache in (conv, state, *vars(records).values())]
+    stage(0, 0, True, False, 1, 2)
+    out.fill_(float("nan"))
+    graph.replay()
+    torch.npu.synchronize()
+    assert out.count_nonzero().item() == 0
+    for cache, saved in zip((conv, state, *vars(records).values()), before):
+        torch.testing.assert_close(cache, saved, rtol=0, atol=0)

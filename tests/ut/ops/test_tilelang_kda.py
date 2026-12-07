@@ -221,3 +221,52 @@ def test_replay_rejects_bad_gated_norm(invalid):
     errors["gated_norm"] = invalid
     with pytest.raises(AssertionError, match="gated_norm"):
         check_errors(errors)
+
+
+def test_sequence_metadata_reuses_table_for_interleaved_and_padded_batches(kda):
+    def ids(*values):
+        return torch.tensor(values, dtype=torch.int32)
+
+    table = torch.full((5, 8), -99, dtype=torch.int32)
+    metadata = SimpleNamespace(
+        num_spec_decodes=2,
+        num_spec_decode_tokens=5,
+        num_decodes=0,
+        num_decode_tokens=0,
+        num_prefills=1,
+        num_prefill_tokens=4,
+        spec_query_start_loc=ids(0, 2, 5),
+        spec_token_indx=ids(0, 1, 6, 7, 8),
+        non_spec_token_indx=ids(2, 3, 4, 5),
+        spec_state_indices_tensor=ids(7, 8).view(-1, 1),
+        non_spec_state_indices_tensor=ids(9),
+        has_initial_state=ids(0).bool(),
+        spec_decode_metadata=SimpleNamespace(
+            spec_causal_conv1d=SimpleNamespace(cache_indices=ids(3, 2), num_accepted_tokens=ids(1, 3))
+        ),
+        non_spec_prefill_metadata=SimpleNamespace(
+            causal_conv1d=SimpleNamespace(cache_indices=ids(4), query_start_loc=ids(0, 4))
+        ),
+    )
+    kda.stage_kda_sequences(table, metadata)
+    assert metadata.fused_kda_sequences is table
+    assert table[0, :2].tolist() == [3, 9]
+    assert table[1:4, :7].tolist() == [[0, 2, 3, 7, 1, 1, 0], [6, 9, 2, 8, 3, 1, 1], [2, 6, 4, 9, 1, 0, -1]]
+    metadata.num_spec_decodes = metadata.num_spec_decode_tokens = metadata.num_prefills = (
+        metadata.num_prefill_tokens
+    ) = 0
+    metadata.num_decodes = metadata.num_decode_tokens = 1
+    metadata.non_spec_decode_metadata = SimpleNamespace(
+        causal_conv1d=SimpleNamespace(cache_indices=ids(2), query_start_loc=None)
+    )
+    metadata.has_initial_state = None
+    kda.stage_kda_sequences(table, metadata)
+    assert metadata.fused_kda_sequences is table
+    assert table[0, :2].tolist() == [1, 1]
+    assert table[1, :7].tolist() == [0, 1, 2, 9, 1, 1, -1]
+    metadata.num_decodes = metadata.num_decode_tokens = 0
+    kda.stage_kda_sequences(table, metadata)
+    assert table[0, :2].tolist() == [0, 0]
+    metadata.num_decodes = 5
+    with pytest.raises(ValueError, match="capacity"):
+        kda.stage_kda_sequences(table, metadata)

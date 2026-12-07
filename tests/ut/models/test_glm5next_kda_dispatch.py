@@ -131,7 +131,7 @@ def test_fused_kda_uses_custom_op_boundary_or_falls_back(monkeypatch, eligible, 
     )
 
 
-def test_fused_kda_declines_graph_before_accessing_inputs():
+def test_fused_kda_graph_warmup_without_metadata():
     context = SimpleNamespace(cudagraph_runtime_mode=fused_kda.CUDAGraphMode.FULL)
     assert fused_kda.try_fused_kda(None, None, None, None, None, None, context) is False
 
@@ -833,3 +833,81 @@ def test_plain_decode_writes_padded_destination_directly(monkeypatch, empty):
     assert calls == [True]
     torch.testing.assert_close(target[0, :3, 0], qkv[:3, :128] * 2)
     assert torch.count_nonzero(target[:, 3:]) == 0
+
+
+@pytest.mark.parametrize(
+    "mode", [fused_kda.CUDAGraphMode.NONE, fused_kda.CUDAGraphMode.PIECEWISE, fused_kda.CUDAGraphMode.FULL_DECODE_ONLY]
+)
+def test_fused_kda_metadata_builder_prepares_graph_before_capture(monkeypatch, mode):
+    from vllm_ascend.models.glm5next import recoverssm_metadata as builders
+
+    base = builders.AscendKDARecoverSSMMetadataBuilder
+
+    def init(parent, *args):
+        parent.decode_cudagraph_max_bs = 4
+
+    monkeypatch.setattr(base, "__init__", init)
+    layer = SimpleNamespace(
+        _enable_fused_kda=True, _merged_conv_weight=object(), _fused_kda_binding=None, kv_cache=(object(), object())
+    )
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1, pcp_shard_decode_requests=False),
+        additional_config={"enable_tilelang_kda_sequences": True},
+        compilation_config=SimpleNamespace(static_forward_context={"kda": layer}, cudagraph_mode=mode),
+        scheduler_config=SimpleNamespace(max_num_seqs=4),
+    )
+    builder = builders.Glm5NextRecoverSSMMetadataBuilder(None, ["kda"], config, torch.device("cpu"))
+    verify = Mock()
+
+    def bind(layer):
+        if layer._fused_kda_binding is None:
+            layer._fused_kda_binding = (object(), object(), object(), verify)
+        return verify
+
+    monkeypatch.setattr(builders, "bind_fused_kda", bind)
+    metadata = SimpleNamespace(
+        num_prefills=1,
+        num_prefill_tokens=4,
+        num_decodes=0,
+        num_decode_tokens=0,
+        num_spec_decodes=0,
+        num_spec_decode_tokens=0,
+        has_initial_state=torch.tensor([False]),
+        non_spec_state_indices_tensor=torch.tensor([5]),
+        non_spec_prefill_metadata=SimpleNamespace(
+            causal_conv1d=SimpleNamespace(cache_indices=torch.tensor([3]), query_start_loc=torch.tensor([0, 4]))
+        ),
+    )
+    monkeypatch.setattr(base, "build", lambda *args, **kwargs: metadata)
+    first = builder.build(0, None).fused_kda_sequences
+    assert first[1, :7].tolist() == [0, 4, 3, 5, 1, 0, -1]
+    metadata.num_prefill_tokens = 7
+    metadata.non_spec_prefill_metadata.causal_conv1d.query_start_loc[-1] = 7
+    assert builder.build(0, None).fused_kda_sequences is first
+    assert first[0, :2].tolist() == [1, 7] and first[1, 1].item() == 7
+    assert verify.sequence_kernel.call_count == int(mode != fused_kda.CUDAGraphMode.NONE)
+
+
+@pytest.mark.parametrize(
+    ("enabled", "eligible", "dtype", "full"),
+    [
+        (False, True, torch.float32, False),
+        (True, False, torch.float32, False),
+        (True, True, torch.bfloat16, False),
+        (True, True, torch.float32, True),
+    ],
+)
+def test_fused_kda_full_graph_capability(enabled, eligible, dtype, full):
+    from vllm.v1.attention.backend import AttentionCGSupport
+
+    from vllm_ascend.models.glm5next.recoverssm_metadata import Glm5NextRecoverSSMMetadataBuilder
+
+    layer = Mock(spec=model_kda.Glm5NextLinearAttention)
+    layer._enable_fused_kda = eligible
+    config = SimpleNamespace(
+        additional_config={"enable_tilelang_kda_sequences": enabled},
+        compilation_config=SimpleNamespace(static_forward_context={"kda": layer}),
+    )
+    cache = SimpleNamespace(dtypes=(torch.bfloat16, dtype))
+    support = Glm5NextRecoverSSMMetadataBuilder.get_cudagraph_support(config, cache)
+    assert support == (AttentionCGSupport.ALWAYS if full else AttentionCGSupport.UNIFORM_BATCH)

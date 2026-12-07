@@ -6,7 +6,10 @@ from contextlib import contextmanager
 from dataclasses import replace
 
 import torch
+from vllm.config import CUDAGraphMode
 
+from vllm_ascend.ascend_config import tilelang_kda_sequences_enabled
+from vllm_ascend.ops.tilelang.fused_kda import bind_fused_kda, stage_kda_sequences
 from vllm_ascend.utils import get_mamba_cache_mode, vllm_version_is
 
 if not vllm_version_is("0.34.0"):
@@ -25,7 +28,7 @@ from vllm_ascend.attention.gdn_attn_builder import (
     _build_actual_seq_lengths,
     _build_non_spec_chunked_prefill_metadata,
 )
-from vllm_ascend.models.glm5next.kda import Glm5NextPCPMetadataMixin, prepare_glm_pcp_config
+from vllm_ascend.models.glm5next.kda import Glm5NextLinearAttention, Glm5NextPCPMetadataMixin, prepare_glm_pcp_config
 
 
 @contextmanager
@@ -204,10 +207,71 @@ class AscendKDARecoverSSMMetadataBuilder(KimiK3KDAMetadataBuilder):
 
 
 class Glm5NextRecoverSSMMetadataBuilder(Glm5NextPCPMetadataMixin, AscendKDARecoverSSMMetadataBuilder):
+    @classmethod
+    def get_cudagraph_support(cls, vllm_config, kv_cache_spec):
+        if tilelang_kda_sequences_enabled(vllm_config) and tuple(getattr(kv_cache_spec, "dtypes", ())) == (
+            torch.bfloat16,
+            torch.float32,
+        ):
+            layers = [
+                layer
+                for layer in vllm_config.compilation_config.static_forward_context.values()
+                if isinstance(layer, Glm5NextLinearAttention)
+            ]
+            if layers and all(layer._enable_fused_kda for layer in layers):
+                return AttentionCGSupport.ALWAYS
+        return super().get_cudagraph_support(vllm_config, kv_cache_spec)
+
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         vllm_config = prepare_glm_pcp_config(vllm_config)
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self._init_pcp_permutation(vllm_config, device, self.decode_cudagraph_max_bs)
+        self._sequence_table = None
+        if not tilelang_kda_sequences_enabled(vllm_config):
+            return
+        layers = vllm_config.compilation_config.static_forward_context
+        self._fused_layers = [
+            layers[name] for name in layer_names if getattr(layers.get(name), "_enable_fused_kda", False)
+        ]
+        self._prepare_graph_kernels = vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.NONE
+        if self._fused_layers:
+            self._sequence_table = torch.empty(
+                (vllm_config.scheduler_config.max_num_seqs + 1, 8), dtype=torch.int32, device=device
+            )
+
+    def build_for_cudagraph_capture(self, common_attn_metadata):
+        metadata = super().build_for_cudagraph_capture(common_attn_metadata)
+        if self._sequence_table is not None and any(layer._fused_kda_binding is None for layer in self._fused_layers):
+            raise ValueError("TileLang KDA graph capture requires bound BF16 convolution and FP32 recurrent caches")
+        if (
+            self._sequence_table is None
+            or not metadata.num_spec_decodes
+            or metadata.num_decodes
+            or metadata.num_prefills
+        ):
+            return metadata
+        spec = self.vllm_config.speculative_config
+        if spec is None or getattr(spec, "enable_adaptive_verification", False):
+            return metadata
+        batch = common_attn_metadata.num_reqs
+        if batch and batch < self._sequence_table.shape[0]:
+            tokens, remainder = divmod(common_attn_metadata.num_actual_tokens, batch)
+            if not remainder and tokens == 1 + spec.num_speculative_tokens:
+                for layer in self._fused_layers:
+                    if layer._fused_kda_binding is not None:
+                        layer._fused_kda_binding[3].prepare_uniform_graph(batch, tokens)
+        return metadata
 
     def build(self, *args, **kwargs):
-        return self._attach_pcp_permutation(super().build(*args, **kwargs))
+        metadata = self._attach_pcp_permutation(super().build(*args, **kwargs))
+        if self._sequence_table is not None:
+            if self._prepare_graph_kernels:
+                for layer in self._fused_layers:
+                    if not layer._enable_fused_kda or layer._merged_conv_weight is None or len(layer.kv_cache) != 2:
+                        continue
+                    previous = layer._fused_kda_binding
+                    verify = bind_fused_kda(layer)
+                    if verify is not None and previous is not layer._fused_kda_binding:
+                        verify.sequence_kernel()
+            stage_kda_sequences(self._sequence_table, metadata)
+        return metadata

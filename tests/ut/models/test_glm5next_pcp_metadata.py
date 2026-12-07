@@ -90,6 +90,8 @@ def test_glm_metadata_rejects_invalid_permutations(invalid):
 )
 def test_glm_build_attaches_model_owned_permutation(builder_cls, base_cls):
     builder = _make_permutation_builder(builder_cls)
+    if builder_cls is Glm5NextRecoverSSMMetadataBuilder:
+        builder._sequence_table = None
     context = _make_permutation_context(2, 4)
     common = SimpleNamespace()
     base_metadata = SimpleNamespace(pcp_context=context)
