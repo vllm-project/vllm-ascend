@@ -3765,7 +3765,7 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
 
                 operations = [
                     call.batch_add_lease(["resident", "ssd"], LAYERWISE_READ_LEASE_TTL_MS),
-                    call.batch_get_key_info(["resident", "ssd"], for_load=True),
+                    call.batch_get_key_info(["resident", "ssd"]),
                 ]
                 if first_status != -1:
                     operations.append(call.batch_add_lease(["ssd"], LAYERWISE_READ_LEASE_TTL_MS))
@@ -3820,7 +3820,7 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
 
         worker._data_plane._prepare_load_gvas([first, second, missing])
 
-        worker.m_store.batch_get_key_info.assert_called_once_with([shared_key, missing_key], for_load=True)
+        worker.m_store.batch_get_key_info.assert_called_once_with([shared_key, missing_key])
         worker.m_store.batch_add_lease.assert_called_once_with([shared_key, missing_key], LAYERWISE_READ_LEASE_TTL_MS)
         self.assertEqual(first.load_block_gvas_np.tolist(), [301])
         self.assertEqual(second.load_block_gvas_np.tolist(), [301])

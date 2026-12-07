@@ -443,8 +443,8 @@ class GvaDataPlane(LayerwiseDataPlane):
                 else:
                     logger.warning("load_gvas: key=%s lease failed result=%d", key, status)
 
-        # The release SDK needs the backend to rewarm SSD hits explicitly.
-        infos = store.batch_get_key_info(keys, for_load=True)
+        # The SDK's default Layerwise query also synchronously rewarms SSD hits.
+        infos = store.batch_get_key_info(keys)
         if infos is None or len(infos) != len(keys):
             logger.error("Memcache key-info response length mismatch")
             if missing_keys is not None:
