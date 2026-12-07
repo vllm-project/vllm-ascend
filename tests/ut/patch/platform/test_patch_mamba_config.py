@@ -98,6 +98,7 @@ def _config(
             mamba_page_size_padded=8192,
             mamba_cache_mode=mamba_cache_mode,
             enable_prefix_caching=prefix_caching,
+            prefix_cache_retention_interval=0,
             mamba_block_size=None,
         ),
         model_config=SimpleNamespace(max_model_len=4096, hf_config=SimpleNamespace(model_type="dummy")),
