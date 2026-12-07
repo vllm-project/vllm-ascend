@@ -42,6 +42,13 @@ class DCPReadLayout:
         valid = logical * block_size < seq_lens[:, None]
         return cls(physical, table.masked_fill(~valid, 0).int())
 
+    def for_query_rows(self, rows: tuple[int, ...], padded_rows: int) -> "DCPReadLayout":
+        indices = torch.tensor(rows, device=self.block_table.device, dtype=torch.long)
+        table = self.block_table.index_select(0, indices)
+        if padded_rows > len(rows):
+            table = torch.cat((table, table.new_zeros((padded_rows - len(rows), table.size(1)))))
+        return DCPReadLayout(self.local_page_ids, table)
+
     def gather(self, cache: torch.Tensor, group: DCPGroup) -> torch.Tensor:
         local = cache.index_select(0, self.local_page_ids)
         if not local.size(0):

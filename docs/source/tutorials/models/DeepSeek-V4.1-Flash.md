@@ -2818,10 +2818,13 @@ For common environment, installation, and parameter issues, refer to the
 
 ## 11 Limitations
 
-On Ascend 950, eager MRV2 PD prefill can stripe long KV and index pages with
-`--tensor-parallel-size 2 --decode-context-parallel-size 2`. Set
-`--cp-kv-cache-interleave-size` equal to `--block-size` and use PCP=PP=1
-without speculative decoding. The decode consumer runs with DCP=1. The
+On Ascend 950, eager MRV2 PD producers can stripe long KV and index pages
+across DCP ranks. With PCP=1, choose a DCP size that divides TP. With PCP>1,
+choose DCP=PCP or DCP=PCP*TP; for example, use TP2/PCP2/DCP2 or TP2/PCP2/DCP4.
+The sliding window and compressor ring stay replicated. Use PP=1, whole-block
+interleave (`--cp-kv-cache-interleave-size` equal to `--block-size`), no
+speculative decoding and a DCP=1 consumer. Only TP2/PCP1/DCP2 has prior device
+validation; the joint configurations are experimental. The
 TP2 producer needs the A5 mixed-quant attention path to accept 32 local query
 heads (see [#20266](https://github.com/vllm-project/vllm-ascend/pull/20266)).
 

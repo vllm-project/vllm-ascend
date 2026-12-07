@@ -845,9 +845,21 @@ class TestPCPMetadata:
             assert swa_builder._a5_smla_metadata.data_ptr() == address
             assert torch.count_nonzero(swa_builder._global_builder._a5_smla_metadata) == 0
 
-    def test_rejects_unsupported_context(self, builders):
-        with pytest.raises(NotImplementedError, match="DCP=1"):
-            builders(dcp=2)
+    @pytest.mark.parametrize("rank", [0, 1])
+    @pytest.mark.parametrize("dcp", [2, 4])
+    def test_dcp_gathers_global_pages_for_local_fragments(self, builders, rank, dcp):
+        owners = builders(rank=rank, dcp=dcp)
+        batch = _batch(2, rank, "prefill")
+        rows = (0, 0, 1, 1)
+        batch.context = replace(batch.context, local_to_global_req_indices=rows)
+        planes = _build_planes(owners, batch)
+        sharded = [plane for plane in planes.values() if getattr(plane, "dcp_read_layout", None) is not None]
+        assert sharded
+        for plane in sharded:
+            layout = plane.dcp_read_layout
+            global_layout = plane.global_metadata.dcp_read_layout
+            assert layout.local_page_ids is global_layout.local_page_ids
+            torch.testing.assert_close(layout.block_table, global_layout.block_table[list(rows)])
 
     def test_builds_ordinary_metadata_without_pcp_context(self, builders):
         # A replicated draft decode builds through PCP builders without a

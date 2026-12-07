@@ -804,6 +804,7 @@ class AscendPCPManager(PCPManager):
             global_block_table_num_blocks = torch.from_numpy(
                 self._block_tables.num_blocks.np[:, global_batch.idx_mapping_np[: global_batch.num_reqs]]
             ).to(device=self.device, non_blocking=True)
+        if self.dcp_world_size > 1 and (global_block_table_num_blocks is not None or self.is_decode_sharded):
             global_rows = {
                 int(state): row for row, state in enumerate(global_batch.idx_mapping_np[: global_batch.num_reqs])
             }
