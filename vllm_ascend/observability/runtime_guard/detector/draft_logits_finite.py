@@ -141,20 +141,14 @@ def _coerce_cu_draft(cu_num_draft_tokens: Any, num_reqs: int) -> list[int] | Non
     return out
 
 
-def _finite_kind_from_row(logits: torch.Tensor | None, row: int) -> str:
-    """Hit-only kind classification on one flat row (ill_type stays NAN)."""
-    if logits is None:
-        return "non_finite"
-    try:
-        row_t = logits[row].cpu()  # one D2H; the three checks run on host
-        if bool(torch.isnan(row_t).any().item()):
-            return "nan"
-        if bool(torch.isposinf(row_t).any().item()):
-            return "pos_inf"
-        if bool(torch.isneginf(row_t).any().item()):
-            return "neg_inf"
-    except Exception:
-        return "non_finite"
+def _kind_from_host_row(row_t: torch.Tensor) -> str:
+    """Classify one **host** logits row (ill_type stays NAN)."""
+    if bool(torch.isnan(row_t).any().item()):
+        return "nan"
+    if bool(torch.isposinf(row_t).any().item()):
+        return "pos_inf"
+    if bool(torch.isneginf(row_t).any().item()):
+        return "neg_inf"
     return "non_finite"
 
 
@@ -374,14 +368,24 @@ class DraftLogitsFiniteDetector(ConfigBackedDetector):
 
             # Three reductions over the cache (device-side, no values copy);
             # outputs are [num_rows, num_steps] — tiny.
+            # ``-inf`` needs all() rather than any(): speculators that prune
+            # the vocabulary (DFlash2 top-k init, DSpark reduced-vocab
+            # scatter / top-k Markov sampling) legitimately fill unselected
+            # vocab entries with -inf, so any() would false-alarm on every
+            # verify step. Only a row that is -inf across the whole vocab is
+            # a real anomaly; a partial -inf mask row stays clean.
             nan_any = torch.isnan(values).any(dim=-1)
             pos_any = torch.isposinf(values).any(dim=-1)
-            neg_any = torch.isneginf(values).any(dim=-1)
+            neg_all = torch.isneginf(values).all(dim=-1)
 
             # Gather the scheduled requests' rows and apply the step mask.
+            # neg is two-stage: all() over the vocab dim (a step counts as
+            # -inf only when its whole vocab row is -inf — partial -inf is
+            # the legitimate mask shape), then any() over the drafted steps
+            # (any drafted step being a full -inf row is an anomaly).
             nan_r = torch.where(step_mask, nan_any[slots_t], False).any(dim=-1)
             pos_r = torch.where(step_mask, pos_any[slots_t], False).any(dim=-1)
-            neg_r = torch.where(step_mask, neg_any[slots_t], False).any(dim=-1)
+            neg_r = torch.where(step_mask, neg_all[slots_t], False).any(dim=-1)
             row_ok = ~(nan_r | pos_r | neg_r)
             all_dev = row_ok.all()
         except Exception as exc:
@@ -493,6 +497,17 @@ class DraftLogitsFiniteDetector(ConfigBackedDetector):
         alerts: list[Incident] = []
         seen_req: set[str] = set()
         unresolved: list[int] = []
+        # One gather + one D2H for kind classification of all bad rows
+        # (Sparkheart review on #24755: avoid one small blocking D2H per row).
+        kinds: dict[int, str] = {}
+        if bad_rows and pending.draft_logits is not None:
+            try:
+                idx = torch.as_tensor(bad_rows, dtype=torch.long, device=pending.draft_logits.device)
+                bad_rows_host = pending.draft_logits.index_select(0, idx).cpu()
+                for j, r in enumerate(bad_rows):
+                    kinds[r] = _kind_from_host_row(bad_rows_host[j])
+            except Exception as exc:
+                logger.warning("[runtime_guard: draft_logits_finite] kind resolve failed: %s", exc)
         for row in bad_rows:
             if row >= len(row_finite) or row_finite[row]:
                 continue  # gate race: row went finite, or out of range
@@ -509,7 +524,7 @@ class DraftLogitsFiniteDetector(ConfigBackedDetector):
             if req_id in seen_req or req_id in skip:
                 continue
             seen_req.add(req_id)
-            kind = _finite_kind_from_row(pending.draft_logits, row)
+            kind = kinds.get(row, "non_finite")
             owner_rows = [r for r in bad_rows if self._row_owner(r, pending.cu_draft or []) == req_idx]
             alerts.append(
                 Incident(

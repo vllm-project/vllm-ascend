@@ -2225,3 +2225,84 @@ def test_draft_logits_finite_cache_mode_gates_only_verifier_rows(tmp_path: Path)
 
     RequestGuardStore.reset_for_tests()
     RequestIoSnapshotManager.reset_for_tests()
+
+
+def test_draft_logits_finite_cache_tolerates_neg_inf_masks(tmp_path: Path):
+    """Legitimate -inf vocab masks must not fire; full -inf rows must.
+
+    Liuchenbing-2026 review on #24755: DFlash2/DSpark speculators fill
+    unselected vocab entries of the DraftLogitsCache with -inf (top-k
+    pruning / reduced-vocab scatter), so an any() over the vocab dim would
+    false-alarm on every verify step. Only a step whose whole vocab row is
+    -inf counts as -inf; NaN in any entry is still an anomaly.
+    """
+    import torch
+
+    det = _draft_detector(tmp_path)
+
+    # DFlash2-style cache: filled with -inf, only top-2 columns written.
+    values = torch.full((6, 3, 5), float("-inf"))
+    cache = SimpleNamespace(values=values, row_mapping=None)
+    slots = torch.tensor([5, 2])
+    cu_logits = torch.tensor([3, 6, 9])  # counts = [2, 2]
+
+    # Healthy: top-2 columns hold finite values, rest are mask -inf.
+    values[5, 0, 0] = 1.0
+    values[5, 0, 1] = 2.0
+    values[5, 1, 0] = 0.5
+    values[5, 1, 1] = 1.5
+    values[2, 0, 2] = 1.0
+    values[2, 0, 3] = 2.0
+    values[2, 1, 2] = 0.5
+    values[2, 1, 3] = 1.5
+    assert (
+        det.check_all(
+            draft_logits=cache,
+            req_ids=["r0", "r1"],
+            draft_row_slots=slots,
+            cu_num_logits_dev=cu_logits,
+        )
+        == []
+    )
+    assert det.check_deferred() == []
+
+    # Full -inf drafted step on r1's slot: the step carries no usable value.
+    values[2, 1, :] = float("-inf")
+    assert (
+        det.check_all(
+            draft_logits=cache,
+            req_ids=["r0", "r1"],
+            draft_row_slots=slots,
+            cu_num_logits_dev=cu_logits,
+        )
+        == []
+    )
+    alerts = det.check_deferred()
+    assert len(alerts) == 1 and alerts[0].req_id == "r1"
+    assert alerts[0].detail["finite_kind"] == "neg_inf"
+
+    RequestGuardStore.reset_for_tests()
+    RequestIoSnapshotManager.reset_for_tests()
+
+
+def test_draft_logits_finite_nan_with_neg_inf_mask_reports_nan(tmp_path: Path):
+    """NaN inside a masked row still fires, with kind=nan (not neg_inf)."""
+    import torch
+
+    det = _draft_detector(tmp_path)
+    values = torch.full((6, 3, 5), float("-inf"))
+    cache = SimpleNamespace(values=values, row_mapping=None)
+    slots = torch.tensor([4])
+    cu_logits = torch.tensor([3, 6])  # count = [2]
+
+    values[4, 0, 0] = 1.0
+    values[4, 0, 1] = 2.0
+    values[4, 1, 0] = float("nan")  # one NaN entry inside a masked row
+
+    assert det.check_all(draft_logits=cache, req_ids=["rm"], draft_row_slots=slots, cu_num_logits_dev=cu_logits) == []
+    alerts = det.check_deferred()
+    assert len(alerts) == 1
+    assert alerts[0].detail["finite_kind"] == "nan"
+
+    RequestGuardStore.reset_for_tests()
+    RequestIoSnapshotManager.reset_for_tests()
