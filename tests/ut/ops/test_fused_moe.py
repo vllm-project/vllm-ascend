@@ -3677,12 +3677,18 @@ def test_runtime_reduction_recognizes_already_fused_shared_shards(monkeypatch, r
     reducer = MagicMock(side_effect=lambda x: x * 2)
     monkeypatch.setattr(fused_moe_module, "tensor_model_parallel_all_reduce", reducer)
     states = torch.full((2, 4), 7.0)
-    graph = make_fx(lambda x: torch.ops.vllm.maybe_all_reduce_tensor_model_parallel(x, name))(states)
+    def reduce_in_place(x):
+        # Current main's custom op mutates x and returns None.
+        torch.ops.vllm.maybe_all_reduce_tensor_model_parallel(x, name)
+        return x
+
+    graph = make_fx(reduce_in_place)(states)
     for comm in (MoECommType.ALLGATHER, MoECommType.MC2, MoECommType.ALLGATHER):
         context.moe_comm_type = comm
         torch.testing.assert_close(graph(states), states, rtol=0, atol=0)
     reducer.assert_not_called()
     # The pre-existing unfused ALLGATHER path must still perform its reduction.
     enabled["value"] = False
-    torch.testing.assert_close(graph(states), states * 2, rtol=0, atol=0)
+    before = states.clone()
+    torch.testing.assert_close(graph(states), before * 2, rtol=0, atol=0)
     reducer.assert_called_once()
