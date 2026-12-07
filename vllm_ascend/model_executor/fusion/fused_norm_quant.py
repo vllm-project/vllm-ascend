@@ -162,6 +162,8 @@ def _rms_norm_dynamic_mx_quant(
     if (
         getattr(scheme, "group_size", None) != 32
         or hidden_states.dtype not in (torch.bfloat16, torch.float16)
+        or weight.dtype not in (hidden_states.dtype, torch.float32)
+        or getattr(scheme, "dynamic_mx_quant_scale_alg", None) not in (0, 1)
         or any(getattr(linear, "mxfp8_tp_padding", (0, 0)))
     ):
         return None

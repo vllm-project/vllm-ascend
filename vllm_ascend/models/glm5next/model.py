@@ -85,9 +85,6 @@ from vllm_ascend.model_executor.fusion.fused_norm_quant import (
     fused_norm_quant,
     get_ascend_input_quant_key,
 )
-from vllm_ascend.ops.linear import AscendMergedColumnParallelLinear
-from vllm_ascend.quantization.method_adapters import AscendLinearMethod
-from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
 from vllm_ascend.utils import pad_sequence_parallel_tokens
 
 from .attention import Glm5NextMLAAttention
@@ -400,9 +397,6 @@ class Glm5NextDecoderLayer(nn.Module):
             not self._mlp_is_moe
             and vllm_config.lora_config is None
             and not _model_uses_w4a4_quant(vllm_config)
-            and type(self.mlp.gate_up_proj) in (MergedColumnParallelLinear, AscendMergedColumnParallelLinear)
-            and type(self.mlp.gate_up_proj.quant_method) is AscendLinearMethod
-            and type(self.mlp.gate_up_proj.quant_method.quant_method) is AscendW8A8MXFP8DynamicLinearMethod
         )
         # In SP, the attention output projection leaves a partial sum; the
         # decoder-layer reduce_scatter after attention completes it (DSv4 pattern).
