@@ -132,7 +132,7 @@ jobs:
             fi
           fi
           git checkout -f FETCH_HEAD
-          VLLM_TARGET_DEVICE=empty pip install -e . --no-input --disable-pip-version-check
+          VLLM_TARGET_DEVICE=empty pip install -e . --no-input --disable-pip-version-check --extra-index-url https://download.pytorch.org/whl/cpu/
           echo ""
           echo "Installed vllm from ref '$VLLM_REF':"
           pip show vllm
