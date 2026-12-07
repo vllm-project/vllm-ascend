@@ -162,8 +162,27 @@ __aicore__ inline void RunMegaPostSfaGateLocalTp8Bs12(GM_ADDR attnOut, GM_ADDR g
   WaitFlag<HardEvent::MTE3_V>(EVENT_ID1);
 }
 
-__aicore__ inline void RunMegaPostSfaGate(GM_ADDR attnOut, GM_ADDR gateRaw, GM_ADDR sendBuf, uint32_t tLocal,
-                                          uint32_t tpSize, uint32_t chunkSize, uint32_t gateCap, uint32_t oCap) {
+class MegaPostSfaGateKernel {
+ public:
+  __aicore__ inline void Init(GM_ADDR attnOut, GM_ADDR gateRaw, GM_ADDR sendBuf, uint32_t tLocal,
+                             uint32_t tpSize, uint32_t chunkSize, uint32_t gateCap, uint32_t oCap) {
+    attnGm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(attnOut),
+                           static_cast<uint64_t>(tLocal) * tpSize * chunkSize);
+    gateGm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(gateRaw),
+                           static_cast<uint64_t>(tpSize) * gateCap * chunkSize);
+    outGm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(sendBuf),
+                          static_cast<uint64_t>(tpSize) * oCap * chunkSize);
+  }
+
+  __aicore__ inline void Process(TPipe& pipe, uint32_t tLocal, uint32_t tpSize, uint32_t chunkSize,
+                                uint32_t gateCap, uint32_t oCap);
+
+ private:
+  GlobalTensor<bfloat16_t> attnGm, gateGm, outGm;
+};
+
+__aicore__ inline void MegaPostSfaGateKernel::Process(
+    TPipe& pipe, uint32_t tLocal, uint32_t tpSize, uint32_t chunkSize, uint32_t gateCap, uint32_t oCap) {
   const uint32_t coreIdx = GetBlockIdx();
   const uint32_t numCores = GetBlockNum();
   const uint32_t tileLen = (chunkSize <= 2048U) ? chunkSize : 2048U;
@@ -173,16 +192,7 @@ __aicore__ inline void RunMegaPostSfaGate(GM_ADDR attnOut, GM_ADDR gateRaw, GM_A
   const uint32_t totalTasks = totalRows * tilesPerRow;
   if (coreIdx >= totalTasks) return;
 
-  GlobalTensor<bfloat16_t> attnGm, gateGm, outGm;
-  attnGm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(attnOut),
-                         static_cast<uint64_t>(tLocal) * tpSize * chunkSize);
-  gateGm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(gateRaw),
-                         static_cast<uint64_t>(tpSize) * gateCap * chunkSize);
-  outGm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(sendBuf),
-                        static_cast<uint64_t>(tpSize) * oCap * chunkSize);
-
   const uint32_t bf16Stride = padTile * sizeof(bfloat16_t);
-  TPipe pipe;
   TBuf<TPosition::VECCALC> ubBuf;
   pipe.InitBuffer(ubBuf, 6U * bf16Stride);
   LocalTensor<uint8_t> ubRaw = ubBuf.Get<uint8_t>();
@@ -317,11 +327,16 @@ extern "C" __global__ __aicore__ void mega_post_sfa_gate(
   if (TILING_KEY_IS(1)) {
     DsaMegaPostGate::RunMegaPostSfaGateLocalTp8Bs12(attnOut, gateRaw, sendBuf);
   } else if (TILING_KEY_IS(2)) {
-    DsaMegaPostGate::RunMegaPostSfaGate(attnOut, gateRaw, sendBuf, 48, 1, 1536, 48, 48);
+    AscendC::TPipe pipe;
+    DsaMegaPostGate::MegaPostSfaGateKernel op;
+    op.Init(attnOut, gateRaw, sendBuf, 48, 1, 1536, 48, 48);
+    op.Process(pipe, 48, 1, 1536, 48, 48);
   } else if (TILING_KEY_IS(0)) {
     GET_TILING_DATA(data, tiling);
-    DsaMegaPostGate::RunMegaPostSfaGate(
-        attnOut, gateRaw, sendBuf, data.tLocal, data.tpSize, data.chunkSize, data.gateCap, data.oCap);
+    AscendC::TPipe pipe;
+    DsaMegaPostGate::MegaPostSfaGateKernel op;
+    op.Init(attnOut, gateRaw, sendBuf, data.tLocal, data.tpSize, data.chunkSize, data.gateCap, data.oCap);
+    op.Process(pipe, data.tLocal, data.tpSize, data.chunkSize, data.gateCap, data.oCap);
   }
 #endif
 }
