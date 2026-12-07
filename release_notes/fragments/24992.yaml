@@ -1,0 +1,11 @@
+pr: 24992
+entries:
+  - category: performance
+    text: >-
+      Accelerated decode-time DCP output/LSE packing (1.63x-2.19x on A3),
+      DCP LSE combine (1.22x-1.31x), sharded sparse-indexer Top-K owner merge
+      (2.72x-2.98x), and tiny-batch (M <= 16) BF16-to-FP32 MoE router GEMV
+      (1.06x-1.70x across Kimi K3, DeepSeek-V3, and Qwen3-MoE router shapes)
+      on Atlas A2/A3 via direct AscendC kernels; enabled automatically when
+      built for A2/A3 with automatic fallback on unsupported shapes and A5/310P.
+    hardware: [A2, A3]
