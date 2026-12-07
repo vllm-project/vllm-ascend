@@ -467,7 +467,8 @@ ge::graphStatus HcPreTiling::CalcOpTiling() {
     uint64_t kSize = hcMult_ * d_;
     tilingData_.set_k(kSize);
     // 计算bs_轴切核
-    uint64_t mDimNum = std::min(aicCoreNum_, static_cast<uint64_t>(CeilDiv(bs_, M_L1_MAX_SIZE)));
+    uint64_t mDimNum = fixedK_ ? aicCoreNum_ :
+        std::min(aicCoreNum_, static_cast<uint64_t>(CeilDiv(bs_, M_L1_MAX_SIZE)));
     uint64_t kDimNum = aicCoreNum_ / mDimNum;
     if (kDimNum == 1) {
         // K cannot use the remaining AICs, so distribute M across all cores.
@@ -493,8 +494,10 @@ ge::graphStatus HcPreTiling::CalcOpTiling() {
     tilingData_.set_multCoreSplitMSize(singleCoreM);
     tilingData_.set_mL1Size(std::min(M_L1_MAX_SIZE, singleCoreM));
     tilingData_.set_multCoreSplitKSize(splitKSize);
-    tilingData_.set_kL1Size(std::min(A_L1_SIZE / tilingData_.get_mL1Size(),
-    static_cast<uint64_t>(K_L1_MAX_SIZE)) / K_L1_ALIGN_SIZE * K_L1_ALIGN_SIZE);
+    // Keep both cross-core reduction and the inner K accumulation independent of M.
+    tilingData_.set_kL1Size(fixedK_ ? K_L1_ALIGN_SIZE :
+        std::min(A_L1_SIZE / tilingData_.get_mL1Size(),
+        static_cast<uint64_t>(K_L1_MAX_SIZE)) / K_L1_ALIGN_SIZE * K_L1_ALIGN_SIZE);
 
     tilingData_.set_cvLoopKSize(CV_LOOP_K_SIZE);
 
@@ -596,6 +599,27 @@ ge::graphStatus TilingForHcPre(gert::TilingContext *context)
     HcPreTiling hcPreTiling(context);
     return hcPreTiling.DoOpTiling();
 }
+
+ge::graphStatus TilingForHcPreFixedK(gert::TilingContext *context)
+{
+    OPS_ERR_IF(context == nullptr, OPS_REPORT_VECTOR_INNER_ERR("HcPreFixedK", "Tiling context is null"),
+               return ge::GRAPH_FAILED);
+    auto platformInfo = context->GetPlatformInfo();
+    OPS_ERR_IF(platformInfo == nullptr,
+               OPS_REPORT_VECTOR_INNER_ERR("HcPreFixedK", "Tiling platformInfo is null"),
+               return ge::GRAPH_FAILED);
+    auto socVersion = platform_ascendc::PlatformAscendC(platformInfo).GetSocVersion();
+    OPS_ERR_IF(socVersion != platform_ascendc::SocVersion::ASCEND910B &&
+               socVersion != platform_ascendc::SocVersion::ASCEND910_93,
+               OPS_LOG_E(context, "HcPreFixedK supports Ascend A2/A3 only."),
+               return ge::GRAPH_FAILED);
+    HcPreTiling hcPreTiling(context, true);
+    return hcPreTiling.DoOpTiling();
+}
+
+IMPL_OP_OPTILING(HcPreFixedK)
+    .Tiling(TilingForHcPreFixedK)
+    .TilingParse<HcPreCompileInfo>(TilingPrepareForHcPre);
 
 IMPL_OP_OPTILING(HcPre)
     .Tiling(TilingForHcPre)

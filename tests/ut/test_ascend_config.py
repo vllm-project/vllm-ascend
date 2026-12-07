@@ -82,6 +82,24 @@ def test_shared_engram_config_schema():
             TypeAdapter(SharedEngramConfig).validate_python(values)
 
 
+def test_hc_pre_reduction_schema():
+    import pytest
+
+    kwargs = {"sparse_kv_offload_config": SimpleNamespace(enabled=False)}
+    assert AscendConfig(**kwargs).hc_pre_reduction == "adaptive"
+    for device in (AscendDeviceType.A2, AscendDeviceType.A3):
+        with patch("vllm_ascend.ascend_config.get_ascend_device_type", return_value=device):
+            assert AscendConfig(hc_pre_reduction="fixed_k", **kwargs).hc_pre_reduction == "fixed_k"
+    for device in (AscendDeviceType.A5, AscendDeviceType._310P):
+        with (
+            patch("vllm_ascend.ascend_config.get_ascend_device_type", return_value=device),
+            pytest.raises(ValueError, match="A2/A3"),
+        ):
+            AscendConfig(hc_pre_reduction="fixed_k", **kwargs)
+    with pytest.raises(ValueError):
+        AscendConfig(hc_pre_reduction="deterministic", **kwargs)
+
+
 def VllmConfig(*args: Any, **kwargs: Any) -> _VllmConfig:
     """Build a test config with the model metadata required by AscendConfig."""
     config = _VllmConfig(*args, **kwargs)

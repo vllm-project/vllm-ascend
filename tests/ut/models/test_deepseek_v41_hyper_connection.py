@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # ruff: noqa: E402
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -27,7 +28,8 @@ def _layer() -> DeepseekV41DecoderLayer:
     return layer
 
 
-def test_v41_hc_pre_dispatches_fused_operator_with_pre_mix():
+@pytest.mark.parametrize("op_name", ["npu_hc_pre_v3", "npu_hc_pre_fixed_k"])
+def test_v41_hc_pre_dispatches_fused_operator_with_pre_mix(op_name):
     layer = _layer()
     x = torch.randn(2, 4, 8, dtype=torch.bfloat16)
     hc_fn = torch.randn(24, 32, dtype=torch.float32)
@@ -43,10 +45,11 @@ def test_v41_hc_pre_dispatches_fused_operator_with_pre_mix():
 
     with patch.object(
         torch.ops._C_ascend,
-        "npu_hc_pre_v3",
+        op_name,
         create=True,
         return_value=expected,
     ) as op:
+        layer._hc_pre_op = op
         actual = layer.hc_pre(x, hc_fn, hc_scale, hc_base, pre_mix)
 
     assert actual is expected
@@ -61,6 +64,32 @@ def test_v41_hc_pre_dispatches_fused_operator_with_pre_mix():
         norm_eps=1e-6,
         hc_eps=1e-6,
     )
+
+
+@pytest.mark.parametrize("policy,op_name", [("adaptive", "npu_hc_pre_v3"), ("fixed_k", "npu_hc_pre_fixed_k")])
+def test_v41_decoder_selects_hc_operator_at_initialization(monkeypatch, policy, op_name):
+    config = SimpleNamespace(
+        hidden_size=8,
+        rope_parameters={"original_max_position_embeddings": 4096},
+        rms_norm_eps=1e-6,
+        hc_mult=4,
+        hc_sinkhorn_iters=20,
+        hc_eps=1e-6,
+    )
+    vllm_config = SimpleNamespace(
+        cache_config=None,
+        quant_config=None,
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1, use_sequence_parallel_moe=False),
+    )
+    monkeypatch.setattr(deepseek_v41_module, "get_ascend_config", lambda: SimpleNamespace(hc_pre_reduction=policy))
+    monkeypatch.setattr(DeepseekV41DecoderLayer, "attention_cls", MagicMock())
+    monkeypatch.setattr(deepseek_v41_module, "DeepseekV41MoE", MagicMock())
+    monkeypatch.setattr(deepseek_v41_module, "_engram_enabled_for_runtime", lambda *_args: False)
+    monkeypatch.setattr(DeepseekV41DecoderLayer, "_enable_wo_b_mm_reduce_scatter", lambda _self: False)
+    with patch.object(torch.ops._C_ascend, op_name, create=True) as op:
+        for is_draft_layer in (False, True):
+            layer = DeepseekV41DecoderLayer(vllm_config, "model.layers.0", config=config, is_draft_layer=is_draft_layer)
+            assert layer._hc_pre_op is op
 
 
 def test_v41_forward_threads_pre_mix_through_fused_hc_pre():

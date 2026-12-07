@@ -561,3 +561,30 @@ def test_npu_hc_pre_v3_matches_cpu_reference() -> None:
             required_pass_rate=required_pass_rate,
         )
     torch.npu.empty_cache()
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3),
+    reason="Fixed K reduction uses the A2/A3 memory-based kernel",
+)
+@pytest.mark.parametrize("hidden_size", [4096, 5120])
+@pytest.mark.parametrize("premix", [False, True])
+def test_hc_pre_fixed_k_cross_batch(hidden_size, premix):
+    """An identical row must keep its K reduction at M=33 through M=8192."""
+    x, weights, scale, base = _make_hc_pre_inputs((8192, HC_MULT, hidden_size))
+    x = x[:1].expand_as(x).contiguous().npu()
+    weights, scale, base = weights.npu(), scale.npu(), base.npu()
+    mix = torch.tensor([1.0, 0.0, 0.0, 0.0]).expand(8192, HC_MULT).contiguous().npu() if premix else None
+    op = torch.ops._C_ascend.npu_hc_pre_fixed_k
+    reference = op(x, weights, scale, base, mix)
+    for tokens in (33, 896, 2576, 8192):
+        actual = op(x[:tokens], weights, scale, base, None if mix is None else mix[:tokens])
+        repeated = op(x[:tokens], weights, scale, base, None if mix is None else mix[:tokens])
+        for name, value, repeat, expected in zip(("y", "post", "comb", "pre"), actual, repeated, reference):
+            torch.testing.assert_close(value, repeat, rtol=0, atol=0, msg=name)
+            torch.testing.assert_close(value, expected[-1:].expand_as(value), rtol=0, atol=0, msg=name)
+    # M<=32 uses a separate comb normalization layout. Fixed K alone does not
+    # promise exact comb equality across that boundary; still check finite output.
+    for tokens in (1, 6, 32):
+        for value in op(x[:tokens], weights, scale, base, None if mix is None else mix[:tokens]):
+            assert torch.isfinite(value).all()

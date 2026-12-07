@@ -54,6 +54,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `enable_shared_expert_dp`           | bool | `False` | Replicate shared-expert weights across TP ranks and run the shared expert with data parallelism. This option is independent of upstream MoE sequence parallelism; either feature or both can be enabled. It improves performance but consumes more memory. |
 | `enable_force_eplb`                 | bool | `False` | Force a deterministic round-robin expert routing to measure the EPLB performance ceiling. **Analysis and profiling only — never enable in production.** It replaces the real MoE router output, so model results and accuracy are invalid. |
 | `multistream_overlap_shared_expert` | bool | `False` | Whether to enable multi-stream shared expert. This option only takes effect on MoE models with shared experts. |
+| `hc_pre_reduction` | str | `"adaptive"` | HC pre K reduction policy. `"fixed_k"` keeps K accumulation independent of token batch size on A2/A3; `"adaptive"` retains the native throughput policy. This is not complete model batch invariance. See [HC pre reduction](#hc-pre-reduction). |
 | `enable_cpu_binding`                | bool | `True`  | Enables Ascend-native CPU binding on ARM servers. Set to `False` to disable. See [CPU Binding](../feature_guide/cpu_binding.md). |
 | `pa_shape_list`                     | list | `[]`    | The custom shape list of page attention ops.                                                              |
 | `enable_kv_nz`                      | bool | `False` | Whether to enable KV cache NZ layout. This option only takes effect on models using MLA (e.g., DeepSeek).                                      |
@@ -462,3 +463,28 @@ convolution allocates its output separately.
 Small prefix match units can increase checkpoint traffic.
 
 Validate correctness, quality and performance on the deployment hardware before deploying in production.
+
+## HC pre reduction
+
+Set `--additional-config '{"hc_pre_reduction":"fixed_k"}'` to select fixed K
+accumulation for DeepSeek V4.1 target and draft decoder layers on A2/A3.
+The default, `"adaptive"`, preserves the existing operator and its throughput
+policy. Other models retain their existing operators. Selecting `"fixed_k"` on
+other devices is rejected; there is no silent fallback.
+
+Native HC pre changes the number of cores reducing K and the inner K tile size
+with the token batch size M. Floating-point partial sums can therefore differ
+for an identical token row evaluated in a large prefill batch and a smaller
+cache-hit batch. The fixed policy gives each active core the complete K range
+and uses 128-element K tiles, without changing weights, precision, or formulas.
+It uses a separate operator entry point, preserving the existing ACLNN ABI.
+
+This option addresses K accumulation only. The small-M Sinkhorn/comb path can
+still differ (observed at M=1, 6, and 32); it does not guarantee bitwise equality
+for every batch size or the complete model. Reducing K parallelism can increase
+small-batch latency. Benchmark your workload before enabling it.
+
+Run `python benchmarks/benchmark_hc_pre_reduction.py --native-only` before
+building the new operator to reproduce the native cross-batch difference. Run
+without `--native-only` after building this revision to compare both policies.
+All inputs are synthetic; a model checkpoint is not required.

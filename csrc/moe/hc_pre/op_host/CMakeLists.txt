@@ -45,6 +45,7 @@ if (BUILD_OPEN_PROJECT)
     message(STATUS "=== Debug: BUILD is BUILD_OPEN_PROJECT")
     target_sources(op_host_aclnn PRIVATE
         hc_pre_def.cpp
+        hc_pre_fixed_k_def.cpp
     )
         add_ops_compile_options(
                 OP_NAME HcPre
@@ -53,9 +54,16 @@ if (BUILD_OPEN_PROJECT)
                         -mllvm -cce-aicore-hoist-movemask=false
                         --op_relocatable_kernel_binary=true
         )
+    add_ops_compile_options(
+        OP_NAME HcPreFixedK
+        OPTIONS --cce-auto-sync=off
+                -Wno-deprecated-declarations
+                -mllvm -cce-aicore-hoist-movemask=false
+                --op_relocatable_kernel_binary=true
+    )
 endif()
 
 if(NOT BUILD_OPS_RTY_KERNEL)
     message(STATUS "=== Debug: BUILD is NOT BUILD_OPS_RTY_KERNEL")
-    add_modules_sources(OPTYPE hc_pre ACLNNTYPE aclnn)
+    add_modules_sources(OPTYPE hc_pre hc_pre_fixed_k ACLNNTYPE aclnn aclnn)
 endif()
