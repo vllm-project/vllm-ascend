@@ -17,9 +17,11 @@ from functools import cache
 from importlib import import_module
 
 import torch
-from torch._subclasses.fake_tensor import FakeTensorMode
+from vllm.utils.math_utils import round_up
 
-_MXFP4_CANN_QUANT_MODE = 5
+CANN_QLI_MXFP4_QUANT_MODE = 5
+_QLI_METADATA_ENTRIES_PER_CORE = 8
+_QLI_METADATA_ALIGNMENT = 1024
 
 
 @cache
@@ -34,55 +36,15 @@ def _get_dsl_ops(name: str):
 @cache
 def _get_cann_qli_ops():
     cann_ops = import_module("cann_ops_transformer.ops")
-
-    def compute(q, k, w, descale_q, descale_k, *, quant_mode, **kwargs):
-        # The arena dispatcher uses mode 1 and passes E8M0 scales as raw bytes.
-        return cann_ops.quant_lightning_indexer(
-            q,
-            k,
-            w,
-            descale_q.view(torch.float8_e8m0fnu),
-            descale_k.view(torch.float8_e8m0fnu),
-            quant_mode=_MXFP4_CANN_QUANT_MODE if quant_mode == 1 else quant_mode,
-            **kwargs,
-        )
-
-    def metadata(cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k, cmp_residual_k, **kwargs):
-        return cann_ops.quant_lightning_indexer_metadata(
-            cu_seqlens_q=cu_seqlens_q,
-            cu_seqlens_k=cu_seqlens_k,
-            seqused_q=seqused_q,
-            seqused_k=seqused_k,
-            cmp_residual_k=cmp_residual_k,
-            quant_mode=_MXFP4_CANN_QUANT_MODE,
-            **kwargs,
-        )
-
-    return compute, metadata
+    return cann_ops.quant_lightning_indexer, cann_ops.quant_lightning_indexer_metadata
 
 
 @cache
 def get_ordinary_qli_metadata_size(device: torch.device) -> int:
-    """Read the installed CANN package's metadata shape without launching a kernel."""
-    _, build_metadata = _get_cann_qli_ops()
-    with FakeTensorMode():
-        cu_seqlens_q = torch.empty(2, dtype=torch.int32, device=device)
-        metadata = build_metadata(
-            cu_seqlens_q,
-            None,
-            None,
-            None,
-            None,
-            num_heads_q=1,
-            num_heads_k=1,
-            head_dim=128,
-            topk=1,
-            layout_q="TND",
-            layout_k="PA_BBND",
-            candidate_topk_blocks=-1,
-            candidate_block_size=-1,
-        )
-    return metadata.numel()
+    """Return the ordinary CANN QLI metadata length in int32 elements."""
+    properties = torch.npu.get_device_properties(device)
+    entries = _QLI_METADATA_ENTRIES_PER_CORE * (properties.cube_core_num + properties.vector_core_num)
+    return round_up(entries, _QLI_METADATA_ALIGNMENT)
 
 
 torch.library.define(
@@ -215,12 +177,13 @@ def _quant_lightning_indexer_impl(
     """Run QLI through the Torch NPU dispatcher."""
     compute, _ = _get_cann_qli_ops()
 
+    # The CANN QLI API expects E8M0 scales as typed tensors.
     return compute(
         q,
         k,
         w,
-        descale_q,
-        descale_k,
+        descale_q.view(torch.float8_e8m0fnu),
+        descale_k.view(torch.float8_e8m0fnu),
         cu_seqlens_q=cu_seqlens_q,
         cu_seqlens_k=cu_seqlens_k,
         seqused_q=seqused_q,
@@ -267,11 +230,11 @@ def _quant_lightning_indexer_metadata_impl(
     _, build_metadata = _get_cann_qli_ops()
 
     return build_metadata(
-        cu_seqlens_q,
-        cu_seqlens_k,
-        seqused_q,
-        seqused_k,
-        cmp_residual_k,
+        cu_seqlens_q=cu_seqlens_q,
+        cu_seqlens_k=cu_seqlens_k,
+        seqused_q=seqused_q,
+        seqused_k=seqused_k,
+        cmp_residual_k=cmp_residual_k,
         batch_size=batch_size,
         max_seqlen_q=max_seqlen_q,
         max_seqlen_k=max_seqlen_k,
@@ -279,6 +242,7 @@ def _quant_lightning_indexer_metadata_impl(
         num_heads_k=num_heads_k,
         head_dim=head_dim,
         topk=topk,
+        quant_mode=CANN_QLI_MXFP4_QUANT_MODE,
         mask_mode=mask_mode,
         cmp_ratio=cmp_ratio,
         layout_q=layout_q,
