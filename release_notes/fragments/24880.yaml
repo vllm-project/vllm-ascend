@@ -1,0 +1,4 @@
+pr: 24880
+entries:
+  - category: feature
+    text: Ascend users can select the sharded_rdt backend to update inference weights through HIXL.
