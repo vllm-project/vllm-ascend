@@ -250,6 +250,157 @@ asynchronous movement. It rejects:
 Validate the target model, topology, graph mode, and traffic independently
 before production use.
 
+### Configuring Fused MC2 with EPLB
+
+Fused MC2 combines MoE token dispatch, expert computation, and result
+combination into a single operator call. With EPLB enabled, set the integer
+`enable_fused_mc2` at the top level of `--additional-config` in `vllm serve`.
+Dynamic EPLB (online rearrangement) and static EPLB (loading from a snapshot)
+use the same parameter. The legacy `VLLM_ASCEND_ENABLE_FUSED_MC2` environment
+variable is no longer supported.
+
+- **`0` (default)** — Use regular MoE communication. You can omit this field
+  when you only need EPLB.
+- **`1`** — Use `dispatch_ffn_combine` to fuse dispatch, expert computation,
+  and combination.
+- **`2`** — Use MegaMoE to compute the routed experts. If the model has shared
+  experts, the shared experts are computed separately.
+- **`3`** — Request that MegaMoE compute both routed and shared experts. Check
+  the shared-expert conditions below before selecting it.
+
+**Choosing a value by hardware and routed-expert weight**
+
+Routed experts are the experts the model selects for each token, while shared
+experts process every token. Look up the actual format of the **routed
+experts** in the table. With ModelSlim weights, find the weight entries for
+`mlp.experts` (routed experts) and `mlp.shared_experts` (if shared experts
+exist) in `quant_model_description.json`. EP is the expert-parallel group
+size. Except for W4A4 MXFP, the value is the same for dynamic and static EPLB
+within a table row.
+
+| Hardware | Routed-expert weight | How to set it |
+| --- | --- | --- |
+| Atlas A2 | BF16, W8A8 Dynamic, per-channel W4A8 | Use BF16 inputs and select `2` so MegaMoE computes the routed experts. The number of redundant experts must be `0` on A2. |
+| Atlas A2 | FP16 | Select `0` with the default operator package and use regular communication. The number of redundant experts must be `0` on A2. |
+| Atlas A3 | BF16, W8A8 Dynamic, per-channel W4A8 | With standard SwiGLU and EP 2–32, select `1` to fuse dispatch, computation, and combination. To compute the routed experts with MegaMoE, use BF16 inputs and select `2`. Before selecting `1` with integer weights, check the local expert count below. |
+| Atlas A3 | FP16 | With standard SwiGLU and EP 2–32, select `1` to fuse dispatch, computation, and combination. |
+| 950PR/950DT (A5) | W8A8 MXFP, W4A8 MXFP | Select `2` for both dynamic and static EPLB, so MegaMoE computes the routed experts. The framework prepares the W8A8 MXFP weight layout, so no manual conversion is needed. |
+| 950PR/950DT (A5) | W4A4 MXFP | **Select `0` for online rearrangement.** **Select `2` when importing a matching static snapshot** so MegaMoE computes the routed experts. Both configurations are shown in the examples below. |
+
+**Using MegaMoE**: install a `cann_ops_transformer` that matches CANN and
+provides MegaMoE. The checked operators support EP 2, 4, 8, 16, 32, 48, or 64
+on A2/A3. 950PR/950DT uses EP 2–64; select `0` above 64. For models that
+already support EPLB, if the routed experts on 950PR/950DT are unquantized
+BF16/FP16 or integer W8A8/W4A8, select `0`. If a LoRA adapter targets MoE
+routed-expert layers, the current implementation rejects initialization when
+EPLB is enabled, so none of the four values applies.
+
+**Consider `3` only when you want to fuse shared experts**. Every participating
+process needs the complete shared-expert weights. If TP (tensor-parallel group
+size) is greater than 1 and the shared weights are already sharded, add
+`"enable_shared_expert_dp":true` to the same JSON. If the shared experts have
+their own output gating, carry a bias, or their activation function and
+parameters differ from those of the routed experts, the shared experts are
+still computed separately.
+
+- On **Atlas A3**, with W8A8 Dynamic or per-channel W4A8 routed experts and
+  W8A8 shared experts, first confirm that the matching operator actually
+  computes the shared experts. W4A8 routed experts also require the operator to
+  accept a mix of INT4 routed weights and INT8 shared weights. Shared-expert
+  fusion (`3`) requires CANN 9.3.0 or later: builds earlier than 9.3.0 do not
+  accept shared-expert inputs, the framework skips the separate shared-expert
+  computation, and the operator then computes only the routed experts, so the
+  shared-expert output is lost and the results are incorrect
+  (`CANN MegaMoe op does not accept shared-expert knobs` in the runtime log
+  indicates this case); select `2` in this situation, or upgrade CANN before
+  selecting `3`.
+- On **950PR/950DT**, shared experts may be W4A4 MXFP, W8A8 MXFP, or W4A8 MXFP.
+  When the two expert types use different formats, first confirm that the
+  operator supports this combination of weights and activation precision.
+  Select `2` when you cannot confirm it. W4A4 MXFP routed experts still require
+  a static snapshot.
+
+**Configuring inside an existing EPLB command**
+
+For example, the following command runs BF16 Qwen3-30B-A3B on Atlas A3, enables
+asynchronous EPLB, and uses `1` to fuse dispatch, expert computation, and
+combination.
+
+```bash
+vllm serve Qwen/Qwen3-30B-A3B \
+  --tensor-parallel-size 16 \
+  --enable-expert-parallel \
+  --enable-eplb \
+  --eplb-config.num_redundant_experts 16 \
+  --additional-config '{"enable_fused_mc2":1}'
+```
+
+If you already have an `--additional-config`, add `enable_fused_mc2` to the top
+level of the existing JSON. Asynchronous EPLB can keep the existing movement
+communicator (HIXL/Gloo) and policy (STAIR or upstream `default`).
+
+**Same W4A4 MXFP weights, one line changed per EPLB mode**. For example,
+`GLM-5.2-w4a4c8-mxfp4` on 950PR/950DT uses W4A4 MXFP routed experts and W8A8
+MXFP shared experts. The following two lines cover the two startup modes, and
+both keep `--enable-expert-parallel` and `--enable-eplb`.
+
+- **Online rearrangement**. Add the line below to the asynchronous EPLB command
+  to use regular communication. MegaMoE weights currently trigger a
+  tensor-dimension error when registering online movement.
+
+```bash
+--additional-config '{"enable_fused_mc2":0}'
+```
+
+- **Static deployment**. Keep the redundant-expert count, EP size, and matching
+  snapshot path from the "Static Deployment Import" example, and replace the
+  last line with the following line. MegaMoE computes the routed experts, and
+  the shared experts are computed separately.
+
+```bash
+--additional-config '{"eplb_config":{"mode":"static","expert_placement_path":"/data/eplb/placement.json"},"enable_fused_mc2":2}'
+```
+
+**Cases that change the selected value**
+
+- **Integer weights on A3 with only one physical expert per EP process**.
+  Before selecting `1`, compute (number of routed experts per layer + number
+  of redundant replicas) ÷ EP. If the result is 1, select `0`. For example,
+  `Qwen3-30B-A3B-W8A8` has static `W8A8` attention and `W8A8_DYNAMIC` routed
+  experts. With EP 16 and 16 redundant experts, each process has
+  `(128 + 16) / 16 = 9` physical experts, so `1` is acceptable. If ModelSlim
+  also labels the routed experts as static `W8A8`, the model reports an error
+  during loading.
+- **Per-layer SwiGLU limits or non-standard activations**. Check the activation
+  function and per-layer limits in the text config of `config.json`. If any
+  entry in `expert_swiglu_limit_list` of the target or draft model is non-zero,
+  select `0`. For example, the last seven layers of Ling-3.0-flash have a limit
+  of `4`, and a fused request that passes the pre-check is automatically
+  reduced to `0`. MiniMax M3 uses SwiGLU-OAI; explicitly selecting `1`, or
+  falling back to that operator because the package is missing, reports a
+  configuration error. Unquantized models that rely on the bias of the
+  routed-expert linear layer should also select `0`.
+- **SiTU activation with routed-expert projection**. For example, the 950DT
+  W4A8 MXFP prefill configuration of Kimi K3.1 Pro uses `hidden_act="situ"`.
+  To select `2`, the MegaMoE interface must accept both `activation` and
+  `activation_params`. A missing parameter makes initialization fail; select
+  `0` to keep using EPLB. This model also projects routed inputs to a separate
+  dimension (`routed_expert_hidden_size=3584`), so selecting `3` fails at
+  startup.
+- **Missing operator package or mismatched parallel size**. On A3, requesting
+  `2`/`3` without the package usually falls back to the operator for `1` when
+  EP is 2–32. Explicitly selecting `1` on A3 with EP greater than 32 uses
+  regular communication. The default A2 package lacks the operator for `1`, so
+  requesting `2` within the same EP range without the MegaMoE package may fail,
+  and A2 rejects `3` at startup. On 950PR/950DT, most models use regular
+  communication when the package is missing. When MegaMoE is requested but the
+  model size check does not pass, the framework lowers the fusion configuration
+  to `0`.
+- **Fault scale-down (`scale_down`) required**. Use dynamic EPLB, select `0`,
+  set the number of redundant experts greater than zero, and make sure every
+  schedulable batch uses regular MC2. On recovery, if fusion is still enabled,
+  the scale-down request is rejected.
+
 ## Performance Ceiling Analysis (enable_force_eplb)
 
 `enable_force_eplb` is an analysis-only switch that forces a deterministic
