@@ -1,7 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""DeepGEMM MegaMoE 后端的选择逻辑单测（纯 CPU，不需要 NPU 或 deep_gemm）。
-
-Unit tests for the DeepGEMM MegaMoE backend selection logic. CPU only: nothing here
+"""Unit tests for the DeepGEMM MegaMoE backend selection logic. CPU only: nothing here
 imports deep_gemm or touches an NPU.
 """
 
@@ -61,10 +59,10 @@ def _layer(
     "layout, expected",
     [
         (backend.ExpertLayout(HIDDEN, INTERMEDIATE), True),
-        # intermediate 必须是 128 的倍数且 >= 512
+        # Intermediate size must be a multiple of 128 and at least 512.
         (backend.ExpertLayout(HIDDEN, 2000), False),
         (backend.ExpertLayout(HIDDEN, 384), False),
-        # scale 按 64 个元素一个指数，hidden 必须能整除
+        # The scale uses one exponent per 64 elements, so hidden size must be divisible by 64.
         (backend.ExpertLayout(5000, INTERMEDIATE), False),
         (backend.ExpertLayout(0, INTERMEDIATE), False),
     ],
@@ -93,7 +91,7 @@ def test_packed_geometry(gate_up, packed_n, packed_k):
         ({"expert_map": None}, True),
         ({"expert_map": "round_robin"}, False),
         ({"redundant": 8}, False),
-        # 声明了 kn_major 时允许 [E, K/2, N]
+        # An explicit kn_major layout allows [E, K/2, N].
         (
             {
                 "w13_shape": (NUM_EXPERTS // EP_SIZE, HIDDEN // 2, 2 * INTERMEDIATE),
@@ -101,10 +99,10 @@ def test_packed_geometry(gate_up, packed_n, packed_k):
             },
             True,
         ),
-        # 与声明布局不符的 N/K
+        # Reject N or K that disagrees with the declared layout.
         ({"w13_shape": (NUM_EXPERTS // EP_SIZE, 4096, HIDDEN // 2)}, False),
         ({"w13_shape": (2 * INTERMEDIATE, HIDDEN // 2)}, False),
-        # 显式描述可以覆盖 moe_config 的几何
+        # An explicit layout can override the geometry from moe_config.
         ({"w13_shape": (16, 2 * 2048, 3584 // 2), "layout": backend.ExpertLayout(3584, 2048)}, True),
     ],
 )
@@ -113,10 +111,7 @@ def test_is_supported_layer(kwargs, expected):
 
 
 def test_support_decision_is_cached(monkeypatch):
-    """热路径每步都会问一次，专家映射探测必须只做一次。
-
-    The hot path asks every step; the expert-map probe must run only once.
-    """
+    """The hot path asks every step; the expert-map probe must run only once."""
     calls = []
     original = backend._linear_placement
 
@@ -132,7 +127,7 @@ def test_support_decision_is_cached(monkeypatch):
 
 
 def test_missing_weights_are_not_cached():
-    """权重未加载时不缓存，加载后还能重新判定。/ Not cached while weights are missing."""
+    """Not cached while weights are missing."""
     layer = _layer()
     del layer.w13_weight
     assert backend.is_supported_layer(layer) is False
@@ -140,16 +135,14 @@ def test_missing_weights_are_not_cached():
 
 
 def test_placement_change_invalidates_the_cached_decision():
-    """动态 EPLB 在判定之后改写专家映射时，缓存必须失效。
-
-    A dynamic-EPLB rewrite after the decision must invalidate the cache: the kernel maps
+    """A dynamic-EPLB rewrite after the decision must invalidate the cache: the kernel maps
     ids linearly, so serving a re-placed layer would read the wrong experts.
     """
     layer = _layer()
     assert backend.is_supported_layer(layer) is True
     assert getattr(layer, backend._SUPPORTED_ATTR) is True
 
-    # 把映射换成非线性的（模拟运行时重排）。/ Swap in a non-linear map at runtime.
+    # Swap in a non-linear map at runtime.
     layer.ascend_expert_map = _round_robin_map(3)
 
     assert backend.is_supported_layer(layer) is False
@@ -167,9 +160,7 @@ def test_placement_change_invalidates_the_cached_decision():
     ],
 )
 def test_placement_fingerprint_tracks_placement(mutate):
-    """指纹对专家映射身份与物理专家计数敏感，且不触碰 device。
-
-    The fingerprint tracks the map identity and the physical-expert counters, without
+    """The fingerprint tracks the map identity and the physical-expert counters, without
     touching the device.
     """
     layer = _layer()
@@ -194,23 +185,23 @@ _OK = dict(
     [
         ({}, True),
         ({"enabled": False}, False),
-        # 未请求融合 MC2（enable_fused_mc2=0）
+        # Fused MC2 was not requested.
         ({"fused_mc2": 0}, False),
-        # 未开 EP / EP 只有 1：运行时会选 ALLGATHER
+        # Disabled EP or an EP size of 1 selects ALLGATHER.
         ({"enable_expert_parallel": False}, False),
         ({"ep_world_size": 1}, False),
-        # LoRA 会选 ALLTOALL
+        # LoRA selects ALLTOALL.
         ({"has_lora": True}, False),
-        # 硬件策略不是 FUSED_OR_CAPACITY 时永不选 FUSED_MC2
+        # Only the FUSED_OR_CAPACITY policy can select FUSED_MC2.
         ({"fused_or_capacity_policy": False}, False),
-        # 选择器要求 ep_world_size <= 32
+        # The selector requires an EP group of at most 32 ranks.
         ({"ep_world_size": 32}, True),
         ({"ep_world_size": 33}, False),
-        # EPLB 会重排专家并改用权重列表
+        # EPLB can rearrange experts and use a list of weights.
         ({"enable_eplb": True}, False),
     ],
 )
 def test_serving_preconditions(overrides, expected):
-    """只有全部条件满足才会释放原始权重。/ The weights are only released when all hold."""
+    """The weights are only released when all hold."""
     kwargs = {**_OK, **overrides}
     assert backend._serving_preconditions_ok(**kwargs) is expected

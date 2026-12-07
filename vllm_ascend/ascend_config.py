@@ -727,8 +727,6 @@ class AscendConfig:
 
     # ---- A-family (envs fallback): default = envs module value, before-validator injects ----
     enable_fused_mc2: int = 0
-    # 用 DeepGEMM 的 MegaMoE 内核执行路由专家，替代 CANN 算子；用于 CANN 算子不支持的
-    # intermediate_hidden 形状（如 DeepSeek V4.1 的 2 * moe_intermediate_size = 4608）。
     # Run the routed experts on DeepGEMM's MegaMoE kernel instead of the CANN operator.
     # It covers intermediate_hidden shapes the CANN operator rejects, e.g. DeepSeek V4.1
     # (2 * moe_intermediate_size = 4608).
@@ -952,17 +950,16 @@ class AscendConfig:
                 "enable_fused_mc2 and multistream_overlap_shared_expert "
                 "cannot be enabled at the same time. Setting multistream_overlap_shared_expert to False."
             )
-        # DeepGEMM MegaMoE 后端的启动期自检：缺依赖或超出 symmetric buffer 容量都在初始化
-        # 阶段报错，而不是等到权重加载或首次 forward 才崩。
         # Fail-fast checks for the DeepGEMM MegaMoE backend: report a missing dependency
         # or an over-capacity batch during initialisation instead of crashing later in
         # weight loading or the first forward.
         if self.enable_deep_gemm_megamoe:
-            # 用 find_spec 只探测是否安装，不加载 .so。/ Only probe the install, load nothing.
+            # Probe for the package without loading its native extension.
             if importlib.util.find_spec("deep_gemm") is None:
-                raise ValueError("enable_deep_gemm_megamoe is enabled but the deep_gemm package is not installed.")
-            # 上限即 deep_gemm_megamoe.MAX_DECODE_TOKENS；每个 rank 必须用同一常量，否则构造
-            # symmetric buffer 时的 barrier 会挂死。
+                raise ValueError(
+                    "enable_deep_gemm_megamoe requires DeepGEMM-Ascend (import name: deep_gemm). "
+                    "Install a build compatible with your Ascend software stack or disable enable_deep_gemm_megamoe."
+                )
             # The cap is deep_gemm_megamoe.MAX_DECODE_TOKENS; every rank must use the same
             # constant, otherwise the barrier in the symmetric buffer constructor hangs.
             megamoe_max_tokens = 4096
@@ -973,8 +970,6 @@ class AscendConfig:
                     f"MegaMoE capacity ({megamoe_max_tokens}). Lower max_num_batched_tokens "
                     "or disable enable_deep_gemm_megamoe."
                 )
-            # 下面这些前置条件不满足时本后端根本不会被选中，开关只会静默失效，因此启动期
-            # 直接报错；判定与运行时 select_moe_comm_method() 一致。
             # Without these the backend is never selected and the switch would silently do
             # nothing, so fail at startup; this mirrors select_moe_comm_method().
             if self.enable_fused_mc2 != 1:
@@ -992,7 +987,6 @@ class AscendConfig:
                 )
             if getattr(vc, "lora_config", None) is not None:
                 raise ValueError("enable_deep_gemm_megamoe does not support LoRA.")
-        # 开启 DeepGEMM 后端时不要因为 CANN 算子不支持该形状就把 fusion 关掉。
         # Do not downgrade fusion just because the CANN operator cannot serve the shape
         # when the DeepGEMM backend is selected.
         if (

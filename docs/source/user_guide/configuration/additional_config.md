@@ -67,6 +67,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `weight_nz_mode`                    | int  | `1`     | Weight NZ mode. `0` disables NZ, `1` enables NZ only for quantized weights, and `2` also enables NZ for BF16/FP16 weights when supported. The legacy `VLLM_ASCEND_ENABLE_NZ` environment variable is no longer supported. |
 | `fp8_mode`                          | str  | `"mxfp8"` | How a block-wise FP8 checkpoint (`quant_method: "fp8"`) is executed. `"mxfp8"` re-quantizes the weights to MXFP8, one E8M0 scale per 32 elements. `"native"` keeps the checkpoint's float8 weights and their 128x128 block scales for the block-wise FP8 matmul. `"mxfp8"` remains the default because it is currently the faster of the two; both this option and the MXFP8 implementation will be deprecated and removed once the native path is optimized. See [Native FP8 checkpoints](../feature_guide/quantization.md#3-native-fp8-checkpoints-no-quantization-step-needed). |
 | `enable_fused_mc2`                  | int  | `0`     | Fused MC2 configuration. `0` disables the fused path, `1` selects dispatch-FFN-combine, and `2` selects CANN MegaMoe when the model and parallel configuration support it. Supported fused modes (`1`, `2`, and `3`) fall back to `0` when the target model or MTP draft uses per-layer SwiGLU limits. On 950 DT&950PR products, SiTU models require a CANN MegaMoe wrapper exposing `activation` and `activation_params`; both SiTU parameters are bound from the MoE configuration during initialization. The legacy `VLLM_ASCEND_ENABLE_FUSED_MC2` environment variable is no longer supported. |
+| `enable_deep_gemm_megamoe` | bool | `False` | Enable the DeepGEMM MegaMoE backend for supported MXFP4 routed experts on Ascend 950. See [DeepGEMM MegaMoE](#deepgemm-megamoe) for installation and configuration. |
 | `enable_transpose_kv_cache_by_block`| bool | `True`  | Whether to enable transpose KV cache by block. The legacy `VLLM_ASCEND_FUSION_OP_TRANSPOSE_KV_CACHE_BY_BLOCK` environment variable is no longer supported. |
 | `enable_flashcomm1`                 | bool | `False` | Whether to enable SP MoE. See [Sequence Parallelism](../feature_guide/sequence_parallelism.md). |
 | `enable_pcp_o_proj_weight_sharding` | bool | `True` | Whether PCP shards O-projection weights across the PCP group. This option controls SFA-PCP `o_proj` and DSA-PCP two-stage O-projection (`wo_a`/`wo_b`). If the weight method or PCP partition does not support sharding, the option is disabled with a warning. Set it to `false` at server startup to disable sharding. Other attention backends do not use this option. |
@@ -373,6 +374,27 @@ An example of additional configuration is as follows:
     "refresh": False
 }
 ```
+
+### DeepGEMM MegaMoE
+
+The backend is opt-in. The standard vLLM Ascend package and images do not include
+[DeepGEMM-Ascend](https://github.com/deepseek-ai/DeepGEMM-Ascend#installation).
+Install an Ascend build that matches the runtime's Python, PyTorch, torch-npu,
+and CANN versions. The package must be built with the Ascend toolkit and a
+C++20 toolchain as described in the upstream installation guide.
+
+Check that the required extension APIs are importable from the environment
+that will run vLLM:
+
+```bash
+python -c "from deep_gemm import SymmBuffer, fp8_fp4_mega_moe, transform_weights_for_mega_moe"
+```
+
+For a supported expert-parallel model, set
+`--additional-config '{"enable_deep_gemm_megamoe":true,"enable_fused_mc2":1}'`
+and `--max-num-batched-tokens` to at most 4096. The backend requires linear
+expert placement and EPLB disabled. If the `deep_gemm` package is missing, startup
+fails when the backend is enabled.
 
 ### KV pipeline parallelism (KVPP)
 

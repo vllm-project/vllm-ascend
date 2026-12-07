@@ -318,20 +318,15 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         ``restore_weights_for_rl_loading`` can reverse it before an RL reload.
         Expert-list weights are intentionally not reversible for RL reload.
         """
-        # DeepGEMM 后端自行转换并释放权重，跳过下面的 NZ/scale 变换。
         # The DeepGEMM backend converts and releases the weights itself, so the
         # NZ / scale transformations below are skipped for its layers.
         from vllm_ascend.ops.fused_moe import deep_gemm_megamoe
 
         if deep_gemm_megamoe.is_enabled():
-            # 只有本后端保证被选中时才释放原始权重；否则运行时可能走 MC2/ALLGATHER/
-            # ALLTOALL 并读到已释放的张量，那种配置下保持原有加载流程。
             # Only release the original weights when this backend is guaranteed to serve
             # every forward; otherwise the runtime may pick MC2 / ALLGATHER / ALLTOALL
             # and read released tensors, so keep the stock loading path instead.
             if deep_gemm_megamoe.will_serve(get_current_vllm_config()):
-                # 本适配层把 w13 落盘为 [E, 2 * intermediate, hidden / 2]、w2 为
-                # [E, hidden, intermediate / 2]，朝向与几何由这里显式告知后端。
                 # This adapter stores w13 as [E, 2 * intermediate, hidden / 2] and w2 as
                 # [E, hidden, intermediate / 2]; the geometry and orientation are
                 # declared here so the backend never has to infer a model shape.
