@@ -12,8 +12,6 @@ import pytest
 import torch
 from vllm.config import ParallelConfig
 from vllm.v1.core.block_pool import BlockPool
-from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
-from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
 from vllm.v1.worker.utils import select_common_block_size
 
 from vllm_ascend.attention.attention_v1 import AscendCommonAttentionMetadata
@@ -23,6 +21,7 @@ from vllm_ascend.attention.indexer_kpool import (
     AscendIndexerKPoolTailBackend,
     AscendIndexerKPoolTailMetadataBuilder,
 )
+from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, KVCacheSpecRegistry, register_all_kvcache_specs
 from vllm_ascend.core.kv_cache_interface import (
     AscendIndexerKPoolSpec,
     AscendIndexerKPoolTailSpec,
@@ -38,6 +37,7 @@ from vllm_ascend.models.glm5next.kv_cache import (
     format_indexer_kpool_slot_mapping,
     get_kpool_tail_ring_capacity,
 )
+from vllm_ascend.utils import vllm_version_is
 
 pytestmark = pytest.mark.usefixtures("keypool_kernels")
 
@@ -164,7 +164,8 @@ def test_tail_manager_retains_one_private_block_until_free():
         dtype=torch.float32,
     )
     pool = BlockPool(12, True, 4)
-    manager = KpoolTailManager(spec, pool, True, 1, scheduler_block_size=16)
+    layout = spec if vllm_version_is("0.34.0") else KVCacheGroupSpec(["tail"], spec)
+    manager = KpoolTailManager(layout, pool, True, 1, scheduler_block_size=16)
     initially_free = pool.get_num_free_blocks()
     assert manager.get_num_blocks_to_allocate("a", 1000, [], 0, 0, 1000, prefill_end=1000) == 1
     a = manager.allocate_new_blocks("a", 1000, 1000)
@@ -179,11 +180,18 @@ def test_tail_manager_retains_one_private_block_until_free():
             manager.get_num_blocks_to_allocate("a", tokens, [], tokens - 1, tokens - 1, tokens, prefill_end=1000) == 0
         )
     request = SimpleNamespace(request_id="a")
-    manager.cache_blocks(request, 131072)
-    manager.cache_blocks(request, 131072, replay_boundary=16)
+    if vllm_version_is("0.34.0"):
+        manager.cache_blocks(request, 131072)
+        manager.cache_blocks(request, 131072, replay_boundary=16)
+    else:
+        manager.cache_blocks(request, 131072, replay_boundaries=())
     manager.cache_blocks(request, 131072, replay_boundaries=[16])
     assert a[0].block_hash is None
-    assert manager.get_num_common_prefix_blocks("a") == 0
+    if vllm_version_is("0.34.0"):
+        assert manager.get_num_common_prefix_blocks("a") == 0
+    else:
+        assert not manager.prefix_cacheable(manager.manager_config)
+        assert "a" not in manager.num_cached_block
     manager.free("a")
     assert pool.get_num_free_blocks() == initially_free - 1
     assert manager.req_to_blocks["b"] == b
@@ -202,8 +210,20 @@ def test_tail_manager_prefix_hit_has_no_shared_blocks():
         dtype=torch.float32,
     )
     pool = BlockPool(8, True, 4)
-    manager = KpoolTailManager(spec, pool, True, 1, scheduler_block_size=16, needs_kv_cache_zeroing=True)
-    blocks, hit = manager.find_longest_cache_hit([], 4096, [1, 3], pool, spec, False, 16)
+    layout = spec if vllm_version_is("0.34.0") else KVCacheGroupSpec(["tail"], spec)
+    manager = KpoolTailManager(layout, pool, True, 1, scheduler_block_size=16, needs_kv_cache_zeroing=True)
+    if vllm_version_is("0.34.0"):
+        blocks, hit = manager.find_longest_cache_hit([], 4096, [1, 3], pool, spec, False, 16)
+    else:
+        blocks, hit = manager.find_longest_cache_hit(
+            [],
+            4096,
+            [1, 3],
+            pool,
+            block_size=spec.block_size,
+            manager_config=KpoolTailManager.config(),
+            alignment_tokens=16,
+        )
     assert blocks == ([], []) and hit == 0
     manager.allocate_external_computed_blocks("hit", 1024, 0, record_for_zeroing=False)
     assert len(manager.req_to_blocks["hit"]) == 1
@@ -408,6 +428,36 @@ def test_indexer_metadata_preserves_raw_request_boundaries(keypool_kernels):
     assert metadata.num_actual_tokens == 5
 
 
+@pytest.mark.parametrize("pcp", [False, True])
+def test_kpool_dcp_history_uses_current_compact_metadata_api(monkeypatch, pcp):
+    """Gather history into the sorted DCP group order, including PCP senders."""
+    builder = AscendIndexerKPoolMetadataBuilder.__new__(AscendIndexerKPoolMetadataBuilder)
+    builder.dcp_size = 2
+    builder._dcp_local_cols = 2
+    builder._dcp_columns = torch.arange(4, dtype=torch.int32)
+    builder.kernel_block_size = 128
+    builder.decode_threshold = 1
+    builder.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=128))
+    common = SimpleNamespace(pcp_context=None, num_reqs=1)
+    if pcp:
+        common.pcp_cache_group_idx = 0
+        common.pcp_context = SimpleNamespace(
+            global_batch=SimpleNamespace(num_reqs=2),
+            global_block_tables=[torch.tensor([[7, 3], [5, 0]], dtype=torch.int32)],
+            global_block_table_num_blocks=[torch.tensor([2, 1], dtype=torch.int32)],
+        )
+    module = "vllm_ascend.attention.indexer_kpool"
+    monkeypatch.setattr(f"{module}.has_requests_to_run_as_prefill", lambda _: True)
+    monkeypatch.setattr(f"{module}.split_decodes_and_prefills", lambda *a, **k: (0, 1, 0, 4))
+    monkeypatch.setattr(f"{module}.is_pd_decode_recompute_scheduler_enabled", lambda _: False)
+    metadata = SimpleNamespace(block_table=torch.tensor([[7, 3]], dtype=torch.int32))
+
+    builder._build_dcp_history(metadata, common)
+
+    assert metadata.kv_gather_block_ids.tolist() == ([3, 5, 7] if pcp else [3, 7])
+    assert metadata.block_table.tolist() == ([[2, 5, 0, 3]] if pcp else [[1, 3, 0, 2]])
+
+
 @pytest.mark.parametrize("capture", [False, True])
 @pytest.mark.parametrize("invalid", [None, "group", "layout", "capacity"])
 @pytest.mark.parametrize("dcp_size", [1, 2, 4])
@@ -421,6 +471,7 @@ def test_pcp_kpool_metadata_writes_global_token_order(keypool_kernels, capture, 
             decode_context_parallel_size=dcp_size,
             prefill_context_parallel_size=2,
             tensor_parallel_size=2 if dcp_size == 4 else 1,
+            cp_kv_cache_interleave_size=128,
         ),
     )
     builder = AscendIndexerKPoolMetadataBuilder(
@@ -465,6 +516,7 @@ def test_pcp_kpool_metadata_writes_global_token_order(keypool_kernels, capture, 
             has_prefill=True,
         ),
         global_block_tables=(torch.tensor([[5, 6]], dtype=torch.int32),),
+        global_block_table_num_blocks=(torch.tensor([1 if dcp_size == 4 else 2], dtype=torch.int32),),
         global_slot_mappings=global_slots.unsqueeze(0),
         hidden_restore_idx=restore,
         padded_gather_idx=torch.arange(8),
@@ -485,25 +537,28 @@ def test_pcp_kpool_metadata_writes_global_token_order(keypool_kernels, capture, 
         return builder.build(0, local_common)
 
     if invalid is not None:
-        match = {"group": "cache-group index", "layout": "padded local token count", "capacity": "buffer capacity"}
+        match = {"group": "cache-group", "layout": "padded local token count", "capacity": "buffer capacity"}
         with pytest.raises(RuntimeError, match=match[invalid]):
             build()
         return
 
     metadata = build()
 
-    expected_table = [5, 6] if dcp_size == 1 else list(range(5 * dcp_size, 5 * dcp_size + 4))
+    write_table = [5] if dcp_size == 4 else [5, 6]
+    expected_table = write_table
+    if dcp_size > 1 and not capture:
+        expected_table = [0, 2, 1, 3] if dcp_size == 2 else [0, 1, 2, 3]
     assert metadata.block_table.tolist() == [expected_table, expected_table]
     write = metadata.write_metadata
-    assert write.block_table.tolist() == [expected_table]
+    assert write.block_table.tolist() == [write_table]
     assert write.keypool_state_table.shape == (1, 3)
     assert metadata.keypool_state_table.shape == (2, 2)
     assert write.positions.data_ptr() != metadata.positions.data_ptr()
     local_call, global_call = keypool_kernels.build_keypool_metadata.call_args_list
-    assert (local_call.args[0] is common) == (dcp_size == 1)
+    assert local_call.args[0] is common
     global_common = global_call.args[0]
     torch.testing.assert_close(global_common.positions, global_positions)
-    torch.testing.assert_close(global_common.slot_mapping, 5 * dcp_size * 128 + global_positions)
+    torch.testing.assert_close(global_common.slot_mapping, global_slots)
     assert global_common.query_start_loc.tolist() == [0, 8]
     assert global_common.seq_lens.tolist() == [8]
     assert global_common.max_query_len == 8
@@ -614,6 +669,7 @@ def test_pcp_decode_kpool_and_tail_route_global_write_metadata(
     )
     builder = AscendIndexerKPoolMetadataBuilder.__new__(AscendIndexerKPoolMetadataBuilder)
     builder.pcp_size = 2
+    builder.dcp_size = 1
     builder.is_pcp_decode_sharded = True
     local_metadata, write_metadata = SimpleNamespace(), SimpleNamespace()
     builder._build_metadata = MagicMock(side_effect=[local_metadata, write_metadata])

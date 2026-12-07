@@ -24,16 +24,19 @@ from vllm.logger import logger
 from vllm.utils.network_utils import get_ip
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
     KVCacheSpec,
     MambaSpec,
     MLAAttentionSpec,
-    SlidingWindowMLASpec,
-    SlidingWindowSpec,
-    UniformTypeKVCacheSpecs,
 )
 
 from vllm_ascend.ascend_config import get_ascend_config, init_ascend_config
+from vllm_ascend.core.kv_cache_compat import (
+    FullAttentionSpec,
+    SlidingWindowMLASpec,
+    SlidingWindowSpec,
+    UniformTypeKVCacheSpecs,
+    get_group_layout,
+)
 from vllm_ascend.core.kv_cache_interface import (
     AscendIndexerKPoolSpec,
     AscendSFAIndexerCacheSpec,
@@ -399,9 +402,8 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
         return global_te.get_transfer_engine(self.side_channel_host, device_name=device_name)
 
     def _register_transfer_buffers(self, ptrs: list[int], lengths: list[int]) -> None:
-        """Register physical storage independently of the published cache views."""
-        if ptrs:
-            global_te.register_buffer(ptrs, lengths)
+        """Register the memory ranges collected for KV transfer."""
+        global_te.register_buffer(ptrs, lengths)
 
     def get_handshake_metadata(self) -> KVConnectorHandshakeMetadata | None:
         """Return the registered cache descriptor for either transfer mode."""
@@ -420,7 +422,7 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
         self.layer_name_to_spec_index: dict[str, int] = {}
 
         for group_index, group in enumerate(self.kv_cache_config.kv_cache_groups):
-            group_spec = group.kv_cache_spec
+            group_spec = get_group_layout(group)
             group_spec_indices: list[int] = []
 
             for layer_name in group.layer_names:
@@ -725,8 +727,8 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
         self.xfer_handshake_metadata = transfer_metadata
 
         logger.info(
-            "Published Mooncake KV cache metadata: engine_id=%s, num_layers=%d, "
-            "num_blocks=%d, num_regions=%d, cache_region_bytes=%d",
+            "Registered Mooncake KV caches: engine_id=%s, num_layers=%d, "
+            "num_blocks=%d, num_regions=%d, registered_bytes=%d",
             self.engine_id,
             len(layer_names),
             self.num_blocks,

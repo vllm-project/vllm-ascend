@@ -74,7 +74,6 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         )
         if self.use_block_key_layerwise and self.tp_mismatch:
             raise ValueError("Mooncake layerwise does not yet support prefill/decode TP mismatch")
-        self.layerwise_max_transfer_blocks = int(extra_config.get("layerwise_max_transfer_blocks", 0))
         cacheable_block_sizes = [self.original_block_size[i] for i in self.cacheable_group_ids]
         if (
             self.use_layerwise
@@ -130,16 +129,17 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         )
 
     def _lookup_external_hit_tokens(self, request: Request, num_computed_tokens: int) -> StoreLookupResult | None:
-        prompt_token_len = len(request.prompt_token_ids)
+        num_prompt_tokens = len(request.prompt_token_ids)
+        prompt_token_len = self._max_pool_prefix_tokens(num_prompt_tokens)
         if self.use_block_key_layerwise:
-            if self.layerwise_offload:
-                if getattr(request, "skip_reading_external_kv", False):
-                    return None
-                # KDA needs a checkpoint at the restart boundary before the final prompt token.
-                prompt_token_len -= 1
-            elif not self.use_eagle and len(self.cacheable_group_ids) != len(self.original_block_size):
-                prompt_token_len -= 1
-            token_len = self._floor_to_cache_transfer_granularity(max(prompt_token_len, 0))
+            if self.layerwise_offload and getattr(request, "skip_reading_external_kv", False):
+                return None
+            # Layerwise KDA needs a checkpoint before the final prompt token.
+            if self.layerwise_offload or (
+                not self.use_eagle and len(self.cacheable_group_ids) != len(self.original_block_size)
+            ):
+                prompt_token_len = min(prompt_token_len, max(num_prompt_tokens - 1, 0))
+            token_len = self._floor_to_cache_transfer_granularity(prompt_token_len)
             if token_len < self.cache_transfer_granularity:
                 return None
             return StoreLookupResult(self._get_block_key_layerwise_hit_tokens(request, token_len, num_computed_tokens))
@@ -368,19 +368,9 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         if not all_keys:
             return []
 
-        keys_per_block = max(len(block_keys) for block_keys in keys_by_block)
-        batch_size = (
-            self.layerwise_max_transfer_blocks * keys_per_block
-            if self.layerwise_max_transfer_blocks > 0
-            else len(all_keys)
-        )
-        readable: list[bool] = []
-        for start in range(0, len(all_keys), batch_size):
-            batch = all_keys[start : start + batch_size]
-            batch_readable = self.store_scheduler.batch_is_readable(batch)
-            if len(batch_readable) != len(batch) or any(type(state) is not bool for state in batch_readable):
-                raise RuntimeError("Layerwise readability probe returned invalid results")
-            readable.extend(batch_readable)
+        readable = self.store_scheduler.batch_is_readable(all_keys)
+        if len(readable) != len(all_keys) or any(type(state) is not bool for state in readable):
+            raise RuntimeError("Layerwise readability probe returned invalid results")
 
         block_hits = []
         offset = 0

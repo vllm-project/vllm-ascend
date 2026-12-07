@@ -354,12 +354,11 @@ def test_nope_dcp_prefill_keeps_scheduler_subpages_together(pcp):
     builder.kernel_block_size = 128
     builder.cp_kv_cache_interleave_size = 512
     builder.arange_buffer = torch.arange(8, dtype=torch.int32)
-    builder.dcp_collective_rank_order = torch.tensor([1, 0], dtype=torch.int32)
     table = torch.tensor([[8, 9, 10, 11]], dtype=torch.int32)
     kwargs = dict(global_dcp_block_table=table, global_dcp_num_blocks=torch.tensor([4])) if pcp else {}
     selected, gathered_table = builder._build_compact_kv_gather_metadata(table, **kwargs)
     torch.testing.assert_close(selected, table[0])
-    assert gathered_table.tolist() == [[4, 5, 6, 7, 0, 1, 2, 3]]
+    assert gathered_table.tolist() == [[0, 1, 2, 3, 4, 5, 6, 7]]
 
 
 @pytest.mark.parametrize("pcp_size", [1, 2])

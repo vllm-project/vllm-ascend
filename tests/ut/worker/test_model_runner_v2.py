@@ -42,7 +42,7 @@ from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.spec_decode import pcp_utils as draft_pcp_utils
 from vllm_ascend.worker.v2.spec_decode.dflash import speculator as ascend_dflash
 from vllm_ascend.worker.v2.spec_decode.dspark import speculator as ascend_dspark
-from vllm_ascend.worker.v2.utils import C8KVBlockZeroer
+from vllm_ascend.worker.v2.utils import C8KVBlockZeroer, C8VScaleCacheEntry
 
 
 def _make_runner(*args, **kwargs):
@@ -456,35 +456,15 @@ def test_capture_model_uses_ascend_context_and_encoder_update_stream():
         encoder_runner=SimpleNamespace(cudagraph_manager=manager),
     )
     runner.update_stream = object()
-    suppressed_in_capture: list[bool] = []
-    suppressed = False
-
-    @contextmanager
-    def suppress():
-        nonlocal suppressed
-        previous = suppressed
-        suppressed = True
-        try:
-            yield
-        finally:
-            suppressed = previous
-
-    runner.eplb = SimpleNamespace(suppress=suppress)
-
-    def fake_parent_capture(*_args, **_kwargs):
-        suppressed_in_capture.append(suppressed)
-        return 42
 
     with (
-        patch.object(GPUModelRunner, "capture_model", side_effect=fake_parent_capture) as parent_capture,
+        patch.object(GPUModelRunner, "capture_model", return_value=42) as parent_capture,
         patch("vllm_ascend.worker.v2.model_runner.torch_cuda_wrapper") as cuda_wrapper,
         patch("vllm_ascend.worker.v2.model_runner.communicator_switch") as switch,
     ):
         result = runner.capture_model()
 
     assert result == 42
-    assert suppressed_in_capture == [True]
-    assert not suppressed
     assert manager.update_stream is runner.update_stream
     parent_capture.assert_called_once_with()
     cuda_wrapper.assert_called_once_with()
@@ -923,6 +903,7 @@ def test_load_model_original_profiler_counts_post_load_weights(monkeypatch, with
     runner = _make_runner(need_timing=False)
     runner.device = torch.device("cpu")
     runner.load_config = SimpleNamespace(load_format="auto")
+    runner.pp_handler = None
     runner.vllm_config.load_config = runner.load_config
     runner.model_config.dtype = torch.bfloat16
     runner.model_config.logits_processors = None
@@ -943,7 +924,11 @@ def test_load_model_original_profiler_counts_post_load_weights(monkeypatch, with
     runner.use_aux_hidden_state_outputs = False
     runner.encoder_cache = None
     runner.num_speculative_steps = int(with_draft)
-    runner.speculative_config = SimpleNamespace(prefill_context_kv_only=False) if with_draft else None
+    runner.speculative_config = (
+        SimpleNamespace(prefill_context_kv_only=False, draft_model_config=SimpleNamespace(model="draft"))
+        if with_draft
+        else None
+    )
     runner.is_first_pp_rank = True
     runner._draft_workspace_lane = object()
     model = SimpleNamespace()
@@ -1005,7 +990,7 @@ def test_load_model_original_profiler_counts_post_load_weights(monkeypatch, with
     if runner.speculator:
         # vLLM main reads the draft-logits cache while loading the model.
         runner.speculator.draft_logits = None
-    if runner.speculator:
+        runner.speculator.model = torch.nn.Module()
         runner.speculator.load_model.side_effect = lambda _target: load_attention("draft.attn")
 
     @contextmanager
@@ -1112,6 +1097,7 @@ def test_replicated_draft_profile_keeps_target_sampling_local(
     runner.device = torch.device("cpu")
     runner.is_first_pp_rank = runner.is_last_pp_rank = True
     runner.max_num_tokens, runner.max_num_reqs = 8, 2
+    runner.max_model_len = runner.max_num_tokens
     runner.vllm_config.parallel_config.prefill_context_parallel_size = pcp
     runner.speculative_config = SimpleNamespace(max_num_new_slots_for_drafting=0)
     runner.input_buffers = InputBuffers(2, 32, runner.device)
@@ -2226,7 +2212,14 @@ def test_fill_c8_mxfp_v_scale_caches_fills_and_registers():
 
     runner._fill_c8_mxfp_v_scale_caches()
 
-    assert runner._c8_mxfp_v_scale_caches == [(layer.v_cache_scale, v_scale, 1)]
+    assert len(runner._c8_mxfp_v_scale_caches) == 1
+    entry = runner._c8_mxfp_v_scale_caches[0]
+    assert isinstance(entry, C8VScaleCacheEntry)
+    assert entry.value_scale is layer.v_cache_scale
+    assert entry.value_scale_cache is v_scale
+    assert entry.kernel_blocks_per_page == 1
+    assert entry.value_scale_cpu.device.type == "cpu"
+    assert torch.equal(entry.value_scale_cpu, layer.v_cache_scale)
     assert torch.equal(v_scale[0, :, :, 0, :, 0].reshape(-1), layer.v_cache_scale)
     # Fill only prepares the entries; wrapper assembly happens later in
     # _init_kv_zero_meta.
@@ -2241,6 +2234,84 @@ def test_fill_c8_mxfp_v_scale_caches_skips_non_c8_layers():
 
     assert runner._c8_mxfp_v_scale_caches == []
     assert not hasattr(runner, "kv_block_zeroer")
+
+
+@pytest.mark.parametrize("ratio", [1, 2])
+@pytest.mark.parametrize(("k_dim", "v_dim"), [(64, 64), (64, 128)])
+def test_restore_c8_mxfp_v_scale_caches_refills_all_pages(ratio, k_dim, v_dim):
+    raw, _, layer, runner, pitch = _c8_packet(ratio, k_dim, v_dim)
+    raw.zero_()
+    expected = raw.clone()
+    expected_views = mxfp_paged_cache_views(
+        expected[128:-128], 2 * ratio, 2, k_dim, v_dim, 512, page_stride_bytes=pitch
+    )
+    fill_mxfp_v_scale_cache(layer.v_cache_scale, expected_views[3])
+
+    runner.restore_c8_mxfp_v_scale_caches()
+
+    assert torch.equal(raw, expected)
+
+
+def test_restore_c8_mxfp_v_scale_caches_is_noop_without_c8_layers():
+    layer = SimpleNamespace(impl=object(), kv_cache=(MagicMock(), MagicMock()))
+    runner = _c8_mxfp_runner({"plain": layer})
+    runner._fill_c8_mxfp_v_scale_caches()
+
+    runner.restore_c8_mxfp_v_scale_caches()
+
+    assert runner._c8_mxfp_v_scale_caches == []
+
+
+def test_restore_c8_mxfp_v_scale_caches_survives_discarded_or_unmapped_weight_scale():
+    raw, _, layer, runner, pitch = _c8_packet(ratio=1, k_dim=64, v_dim=64)
+    expected = raw.clone()
+    expected.zero_()
+    expected_views = mxfp_paged_cache_views(expected[128:-128], 2, 2, 64, 64, 512, page_stride_bytes=pitch)
+    fill_mxfp_v_scale_cache(layer.v_cache_scale.clone(), expected_views[3])
+
+    assert len(runner._c8_mxfp_v_scale_caches) == 1
+    cpu_copy = runner._c8_mxfp_v_scale_caches[0].value_scale_cpu
+    assert cpu_copy.device.type == "cpu"
+    assert cpu_copy.untyped_storage().data_ptr() != layer.v_cache_scale.untyped_storage().data_ptr()
+
+    # Simulate discarded weight scale (level-2 sleep) and released KV pages.
+    raw.zero_()
+    layer.v_cache_scale.zero_()
+    runner.restore_c8_mxfp_v_scale_caches()
+    assert torch.equal(raw, expected)
+
+    # Simulate unmapped weight storage (partial KV wake while weights stay asleep).
+    raw.zero_()
+    layer.v_cache_scale.untyped_storage().resize_(0)
+    runner.restore_c8_mxfp_v_scale_caches()
+    assert torch.equal(raw, expected)
+
+
+def test_refresh_c8_mxfp_v_scale_cpu_copies_updates_nonzero_and_preserves_on_zero():
+    raw, _, layer, runner, pitch = _c8_packet(ratio=1, k_dim=64, v_dim=64)
+    updated_scale = ((torch.arange(layer.v_cache_scale.numel(), dtype=torch.int32) + 17) % 250 + 1).to(torch.uint8)
+    layer.v_cache_scale.copy_(updated_scale)
+
+    runner.refresh_c8_mxfp_v_scale_cpu_copies()
+
+    expected = torch.zeros_like(raw)
+    expected_views = mxfp_paged_cache_views(expected[128:-128], 2, 2, 64, 64, 512, page_stride_bytes=pitch)
+    fill_mxfp_v_scale_cache(updated_scale, expected_views[3])
+
+    # After refreshing with valid non-zero scales, even if the weight tensor is
+    # later zeroed, restore_c8_mxfp_v_scale_caches publishes the refreshed scales.
+    raw.zero_()
+    layer.v_cache_scale.zero_()
+    runner.restore_c8_mxfp_v_scale_caches()
+    assert torch.equal(raw, expected)
+
+    # A subsequent refresh while the live tensor is still all-zero (e.g. a
+    # level-2 discarded page untouched by a partial update) must keep the
+    # previous valid CPU snapshot instead of overwriting it with zeros.
+    runner.refresh_c8_mxfp_v_scale_cpu_copies()
+    raw.zero_()
+    runner.restore_c8_mxfp_v_scale_caches()
+    assert torch.equal(raw, expected)
 
 
 @pytest.mark.parametrize("ratio", [1, 2, 4])
@@ -2310,7 +2381,7 @@ def test_init_kv_zero_meta_wraps_tuple_aware_zeroer_for_mxfp8():
     runner.cache_config = SimpleNamespace(cache_dtype="mxfp8")
     runner.compilation_config = SimpleNamespace(static_forward_context={})
     runner.kv_cache_config = SimpleNamespace(num_blocks=2)
-    entries = [(MagicMock(), MagicMock(), 1)]
+    entries = [C8VScaleCacheEntry(MagicMock(), MagicMock(), 1, MagicMock())]
     runner._c8_mxfp_v_scale_caches = entries
 
     with patch.object(model_runner_mod, "AscendV2KVBlockZeroer") as cls:

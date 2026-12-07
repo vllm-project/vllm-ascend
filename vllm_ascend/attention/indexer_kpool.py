@@ -52,7 +52,7 @@ from vllm_ascend.core.kv_cache_interface import (
 )
 from vllm_ascend.device.hardware_profile import AttentionBackendFamily, get_current_hardware_profile
 from vllm_ascend.distributed.utils import all_gather_async
-from vllm_ascend.utils import is_pd_decode_recompute_scheduler_enabled
+from vllm_ascend.utils import is_pd_decode_recompute_scheduler_enabled, vllm_version_is
 
 # Below this many query rows per rank, keep every rank scoring the whole
 # batch: short batches spend more on the extra TP gather than the removed
@@ -372,7 +372,6 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
             self.kernel_blocks_per_logical_block,
         )
         self._dcp_columns = torch.arange(self._dcp_local_cols * self.dcp_size, device=device, dtype=torch.int32)
-        self._dcp_collective_order: torch.Tensor | None = None
         scheduler_config = vllm_config.scheduler_config
         # Builders also run in CPU unit tests without the distributed runtime;
         # treat that as TP1 so the sharding gate stays closed there.
@@ -459,17 +458,29 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
         # visible token count; earlier rows follow from CANN's causal mask.
         local_visible = seq_lens_cpu[active] - (query_lens_cpu[active] - local_stops[active]).clamp(min=0)
         active_indices = torch.nonzero(active, as_tuple=False).flatten()
-        block_table = common_attn_metadata.block_table_tensor[:num_reqs].index_select(
-            0, active_indices.to(common_attn_metadata.block_table_tensor.device)
-        )
+        cum_query_lens = torch.cumsum(local_query_lens, dim=0)
+        seq_lens = local_visible // self.compress_ratio
+        pool_tail = local_visible % self.compress_ratio
+        block_table = common_attn_metadata.block_table_tensor[:num_reqs]
+        if self.device.type == "npu" and block_table.device == self.device:
+            # Avoid synchronizing with the preceding step's queued compute.
+            row_metadata = torch.stack((active_indices, cum_query_lens, seq_lens, pool_tail)).pin_memory()
+            device_metadata = row_metadata.to(self.device, non_blocking=True)
+            active_indices, cum_query_lens, seq_lens, pool_tail = device_metadata.unbind(0)
+            block_table = block_table.index_select(0, active_indices)
+        else:
+            block_table = block_table.index_select(0, active_indices.to(block_table.device))
+            cum_query_lens = cum_query_lens.to(self.device)
+            seq_lens = seq_lens.to(self.device)
+            pool_tail = pool_tail.to(self.device)
         return AscendIndexerKPoolRowShard(
             start=start,
             stop=stop,
             sizes=sizes,
             positions=common_attn_metadata.positions[start:stop],
-            cum_query_lens=torch.cumsum(local_query_lens, dim=0).to(self.device),
-            seq_lens=(local_visible // self.compress_ratio).to(self.device),
-            pool_tail=(local_visible % self.compress_ratio).to(self.device),
+            cum_query_lens=cum_query_lens,
+            seq_lens=seq_lens,
+            pool_tail=pool_tail,
             block_table=block_table,
         )
 
@@ -518,17 +529,11 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
                 pcp_context.global_block_tables[group_idx], pcp_context.global_batch.num_reqs, self._dcp_local_cols
             )
             global_counts = pcp_context.global_block_table_num_blocks[group_idx]
-        if self._dcp_collective_order is None:
-            ranks = get_dcp_group().ranks
-            offsets = {rank: i for i, rank in enumerate(sorted(ranks))}
-            self._dcp_collective_order = torch.tensor(
-                [offsets[rank] for rank in ranks], dtype=torch.int32, device=self.device
-            )
         local_table = get_sfa_dcp_local_block_table(metadata.block_table, common.num_reqs, self._dcp_local_cols)
         metadata.kv_gather_block_ids, metadata.block_table = build_sfa_dcp_compact_kv_metadata(
             local_table,
             self._dcp_columns,
-            self._dcp_collective_order,
+            self.dcp_size,
             self.kernel_block_size,
             self.vllm_config.parallel_config.cp_kv_cache_interleave_size,
             global_dcp_block_table=global_table,
@@ -826,6 +831,7 @@ class AscendIndexerKPoolTailMetadataBuilder(AttentionMetadataBuilder):
             self._page_rows,
             max(1, retained_width) if self._lookahead else 0,
             self._tail_inputs[key],
+            use_slot_mapping=vllm_version_is("0.34.0"),
         )
         return AscendIndexerKPoolTailMetadata(
             block_table=block_table,
