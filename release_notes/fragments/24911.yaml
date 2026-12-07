@@ -1,0 +1,20 @@
+pr: 24911
+entries:
+  - category: performance
+    text: >-
+      On Linux AArch64 (Ascend A3), the four-worker layerwise PD example proxy
+      forwarded 95.86 requests/s versus 9.37 requests/s for the previous
+      single-worker proxy with 64K-token prompts, 128 concurrent requests,
+      and mock P/D backends. This benchmark measures proxy forwarding and callback
+      coordination without model computation or KV transfer, not model throughput.
+  - category: breaking
+    text: >-
+      Both PD example proxies change the --workers default from 1 to 4; use
+      --workers 1 to retain single-worker startup, and note that the layerwise
+      proxy also changes the --port default from 8000 to 9000, so clients still
+      targeting port 8000 cannot connect unless --port 8000 is explicitly set
+      or clients switch to 9000.
+      In layerwise multi-worker mode, reserve callback ports --port + 1 through
+      --port + --workers separately from backend services and make them reachable
+      from D nodes; occupied callback ports prevent proxy startup.
+      With --workers 1, callbacks use --port and no additional ports are needed.
