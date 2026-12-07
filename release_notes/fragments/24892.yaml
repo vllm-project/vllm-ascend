@@ -1,8 +1,0 @@
-pr: 24892
-entries:
-  - category: bugfix
-    text: >-
-      Fixed Kimi K3.1 GQA DSpark sliding-window cache planning on vLLM 0.34,
-      which could reject compatible draft layouts or exhaust shared cache blocks
-      prematurely. Compatible draft pages are grouped and sized within the
-      target/state page budget without requiring new configuration.
