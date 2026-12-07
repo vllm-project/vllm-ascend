@@ -40,6 +40,31 @@ from vllm_ascend.compilation.static_kernel import initialize_static_kernel_runti
 from vllm_ascend.utils import COMPILATION_PASS_KEY
 
 
+def _npugraph_ex_artifact_arity(py_code: str) -> int | None:
+    """Return how many runtime inputs a generated npugraph_ex artifact expects.
+
+    The generated code unpacks its inputs as ``arg0_1, arg1_1, ... = args``.
+    Returns ``None`` when the pattern cannot be recognized, so that callers can
+    keep the previous "trust the cache" behavior for unusual artifacts.
+    """
+    import ast
+
+    try:
+        tree = ast.parse(py_code)
+    except SyntaxError:
+        return None
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Assign):
+            continue
+        if not (isinstance(node.value, ast.Name) and node.value.id == "args"):
+            continue
+        for target in node.targets:
+            if isinstance(target, (ast.Tuple, ast.List)) and target.elts:
+                if all(isinstance(elt, ast.Name) for elt in target.elts):
+                    return len(target.elts)
+    return None
+
+
 @contextmanager
 def _without_aot_autograd_cache() -> Iterator[None]:
     # Ascend graphs cannot be stored as Inductor OutputCode in the AOTAutograd cache.
@@ -216,13 +241,18 @@ def npugraph_ex_compile(
             return compiled_gm
 
         nfx._NpuFxCompiler._get_compiled_gm = patched_get_compiled_gm
-        backend = nge.get_npu_backend(compiler_config=config)
-        # torch.compile requires the output of the fx graph to be a tuple
-        if not graph_returns_tuple(graph):
-            compiled_fn = make_graph_return_tuple(graph, example_inputs, backend)
-        else:
-            compiled_fn = backend(graph, example_inputs)
-        nfx._NpuFxCompiler._get_compiled_gm = _original_get_compiled_gm
+        try:
+            backend = nge.get_npu_backend(compiler_config=config)
+            # torch.compile requires the output of the fx graph to be a tuple
+            if not graph_returns_tuple(graph):
+                compiled_fn = make_graph_return_tuple(graph, example_inputs, backend)
+            else:
+                compiled_fn = backend(graph, example_inputs)
+        finally:
+            # The patch is process-global: restore it even when compilation raises,
+            # otherwise a later compilation (e.g. the speculative head) inherits
+            # this closure and writes its artifact to the wrong cache path.
+            nfx._NpuFxCompiler._get_compiled_gm = _original_get_compiled_gm
         return compiled_fn, (key, cache_path)
     except ImportError:
         import torchair
@@ -323,9 +353,27 @@ class AscendCompiler(CompilerInterface):
         # contained Triton kernels whose kernel_side_table indices are process-local
         # and cannot be serialized).  Fall back to a fresh compilation so the Triton
         # kernels are properly registered in the current process.
-        if not path or not os.path.exists(path):
+        py_code = None
+        if path and os.path.exists(path):
+            with open(path) as f:
+                py_code = f.read()
+            # A stale cache entry must not be executed blindly: run_kernel() unpacks
+            # a fixed number of inputs and an arity mismatch surfaces much later as
+            # "too many values to unpack" at inference time.  Treat it as a miss.
+            artifact_arity = _npugraph_ex_artifact_arity(py_code)
+            if artifact_arity is not None and artifact_arity != len(example_inputs):
+                logger.warning(
+                    "npugraph_ex cache miss for key %s: cached artifact expects %d inputs "
+                    "but the graph has %d, recompiling",
+                    key,
+                    artifact_arity,
+                    len(example_inputs),
+                )
+                py_code = None
+
+        if py_code is None:
             logger.info(
-                "npugraph_ex cache miss for key %s (file absent or not saved), recompiling",
+                "npugraph_ex cache miss for key %s (file absent, not saved, or incompatible), recompiling",
                 key,
             )
             # Mirror the same pre-processing done in compile(): deepcopy the graph
@@ -363,8 +411,6 @@ class AscendCompiler(CompilerInterface):
 
         from npugraph_ex.npu_fx_compiler import _CompiledFxArtifacts, _CompiledFxGraph
 
-        with open(path) as f:
-            py_code = f.read()
         artifacts = _CompiledFxArtifacts()
         artifacts.py_code = py_code
         logger.info("Loaded npugraph_ex compilation cache from %s", path)

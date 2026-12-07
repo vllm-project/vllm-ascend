@@ -29,7 +29,7 @@ except ImportError:
         "npugraph_ex._acl_concrete_graph.static_kernel"
     )
 
-from vllm_ascend.compilation.compiler_interface import _configure_backend  # noqa: E402
+from vllm_ascend.compilation.compiler_interface import _configure_backend, _npugraph_ex_artifact_arity  # noqa: E402
 
 for _name in _installed_stub_names:
     # Drop the temporary stubs again so importlib.util.find_spec() keeps
@@ -126,3 +126,13 @@ def test_super_kernel_options_enabled():
 
     assert options["super_kernel_optimize"] is True
     assert options["super_kernel_optimize_options"] == {"dcci_after_kernel_end": [".*"]}
+
+
+def test_artifact_arity_reads_generated_unpack():
+    py_code = "def forward(*args, node_info=[], is_capturing=False):\n    arg0_1, arg1_1, arg2_1 = args\n"
+    assert _npugraph_ex_artifact_arity(py_code) == 3
+
+
+def test_artifact_arity_is_none_when_unrecognized():
+    assert _npugraph_ex_artifact_arity("def forward(*args):\n    return args\n") is None
+    assert _npugraph_ex_artifact_arity("not valid python") is None
