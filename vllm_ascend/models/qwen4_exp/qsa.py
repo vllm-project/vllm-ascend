@@ -1441,7 +1441,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         )
         if (
             not self.attn_output_gate
-            or (hidden_states.shape[0] > 256 and not use_qsa_hotpath())
+            or not use_qsa_hotpath()
             or hidden_states.device.type != "npu"
             or not can_share_qsa_quant_input(hidden_states)
             or not projection_eligible
