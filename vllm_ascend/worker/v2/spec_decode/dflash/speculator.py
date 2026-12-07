@@ -27,37 +27,14 @@ from vllm_ascend.ops.triton.spec_decode.prepare_dflash_inputs import prepare_dfl
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.aclgraph_utils import _get_graph_update_backend
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata_factory, build_attn_metadata_wrapper
-from vllm_ascend.worker.v2.spec_decode.draft_metadata import active_draft_request_count, draft_metadata_request_count
+from vllm_ascend.worker.v2.spec_decode.draft_metadata import (
+    active_draft_request_count,
+    draft_metadata_request_count,
+    prepare_draft_fia_lengths,
+    update_draft_attn_metadata,
+)
 from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSamplingMixin
 from vllm_ascend.worker.v2.spec_decode.pcp_utils import prepare_replicated_draft_profile_inputs
-
-
-def prepare_draft_fia_lengths(
-    speculator: Any, num_reqs: int, num_reqs_padded: int, *, window_step: int | None = None
-) -> tuple[torch.Tensor, list[int] | None]:
-    """Prepare rejection-adjusted KV lengths and, for a capped window, the valid Q prefix."""
-    cache = getattr(speculator, "_proposal_host_lengths", None)
-    key = (num_reqs, num_reqs_padded, window_step)
-    if cache is not None and key in cache:
-        return cache[key]
-
-    kv_lens = torch.zeros(num_reqs_padded, dtype=torch.int32, device="cpu")
-    live = kv_lens[:num_reqs]
-    valid_queries = None
-    if window_step is None:
-        live.copy_(speculator.input_buffers.seq_lens[:num_reqs])
-    else:
-        # The clipped KV length alone cannot distinguish live query rows from padding.
-        stride = speculator.num_speculative_steps
-        live.copy_(speculator.sample_pos[: num_reqs * stride : stride])
-        live.add_(window_step - 1)
-        valid_queries = [max(0, window_step - max(0, end - speculator.max_model_len)) for end in live.tolist()]
-        live.clamp_(max=speculator.max_model_len)
-
-    result = kv_lens, valid_queries
-    if cache is not None:
-        cache[key] = result
-    return result
 
 
 def detect_draft_attn_architecture(
@@ -289,38 +266,7 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
                 by_group[group] = replace(metadata, decode=split)
             attn_metadata[name] = by_group[group]
 
-    def _update_draft_attn_metadata(self, attn_metadata, num_reqs_padded):
-        """Rebuild ``actual_seq_lengths_q`` from the padded request count,
-        mirroring Eagle's ``_update_decode_attn_metadata``.
-
-        Upstream ``Speculator._build_draft_attn_metadata`` clamps
-        ``query_start_loc`` at the real ``num_reqs`` to keep the cumulative
-        series non-decreasing, so when a batch is padded to a capture size
-        (``num_reqs_padded > num_reqs``) the cumulative query lengths stop at
-        ``num_reqs * num_query_per_req`` instead of ``num_tokens_padded``. The
-        Ascend FIA operator requires, in TND layout, that the last element of
-        ``actual_seq_lengths_q`` equals the query token count of the graph
-        being replayed; otherwise tiling fails with
-        ``queryT != last element of actualSequenceLengthQ``.
-        """
-        query_lens_list = [(i + 1) * self.num_query_per_req for i in range(num_reqs_padded)]
-        for layer_name, metadata in attn_metadata.items():
-            decode_metadata = getattr(metadata, "decode", None)
-            if decode_metadata is not None:
-                decode_metadata.actual_seq_lengths_q = query_lens_list
-            else:
-                metadata.actual_seq_lengths_q = query_lens_list
-            # Backend subclasses can use different metadata contracts (e.g.
-            # device-length CANN FlashAttn). Restrict KV trimming to FIA itself.
-            if self.attn_backends[layer_name] is not AscendAttentionBackend:
-                continue
-            # The builder may append a synthetic request for the padded Q tail.
-            # Uniform Q already covers that tail, so discard its extra KV row.
-            metadata.seq_lens_list = metadata.seq_lens_list[:num_reqs_padded]
-            metadata.seq_lens = metadata.seq_lens[:num_reqs_padded]
-            metadata.seq_lens_cpu = metadata.seq_lens_cpu[:num_reqs_padded]
-            if metadata.block_tables is not None:
-                metadata.block_tables = metadata.block_tables[:num_reqs_padded]
+    _update_draft_attn_metadata = update_draft_attn_metadata
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         super().__init__(vllm_config, device)
