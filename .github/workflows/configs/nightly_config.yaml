@@ -227,17 +227,17 @@ a3-560t:
     test_config:
       # pytest-driven tests
       - name: structured_output_qwen3
-        os: linux-aarch64-a3-800i-2
+        os: linux-aarch64-a3-800i-karc-fed-2
         tests: tests/SIT/cases/features/structured_output
       - name: test_qwen3_grid_exceed_65536
-        os: linux-aarch64-a3-800i-2
+        os: linux-aarch64-a3-800i-karc-fed-2
         tests: tests/SIT/cases/features/test_qwen3_grid_exceed_65536.py
       - name: qwen3-30b-acc
-        os: linux-aarch64-a3-800i-4
+        os: linux-aarch64-a3-800i-karc-fed-4
         tests: tests/SIT/cases/features/kv_pool/test_qwen3_30b_acc.py
       # YAML-driven tests
       - name: Qwen3.8-27B-w8a8-PP2-TP2
-        os: linux-aarch64-a3-800i-4
+        os: linux-aarch64-a3-800i-karc-fed-4
         config_file_path: Qwen3.8-27B-w8a8-PP2-TP2.yaml
         config_base_path: tests/SIT/cases/features/pp
 310p:
