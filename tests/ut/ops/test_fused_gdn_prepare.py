@@ -8,6 +8,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 from einops import rearrange
+from torch.fx.experimental.symbolic_shapes import statically_known_true
+
+from vllm_ascend.device.hardware_profile import AscendDeviceType, HardwareCapability, get_hardware_profile
 
 ROOT = Path(__file__).resolve().parents[3]
 SOURCE = ROOT / "vllm_ascend/ops/triton/fla/fused_gdn_prepare.py"
@@ -198,6 +201,9 @@ def test_actual_gdn_forward_dispatch(monkeypatch, launch, tokens, replicated):
         "rearrange": rearrange,
         "supports_gdn_prepare": supports,
         "fused_gdn_prepare": fused,
+        "get_current_hardware_profile": lambda: get_hardware_profile(AscendDeviceType.A2),
+        "HardwareCapability": HardwareCapability,
+        "statically_known_true": statically_known_true,
     }
     exec(compile(ast.Module(body=[node], type_ignores=[]), "gdn.py", "exec"), scope)
     layer = SimpleNamespace(

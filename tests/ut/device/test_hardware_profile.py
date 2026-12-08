@@ -74,6 +74,7 @@ _EXPECTED_CAPABILITIES = {
     AscendDeviceType.A3: _STANDARD_CAPABILITIES
     | {
         HardwareCapability.GMM1_SITU_QUANT_MSD,
+        HardwareCapability.GDN_PACKED_Z_NORM,
         HardwareCapability.ENGRAM_LOCAL_HOST_VMM,
         HardwareCapability.ENGRAM_ROTATED_GATE,
         HardwareCapability.KDA_INT8_QUANT_OVERLAP,
@@ -127,6 +128,7 @@ _EXPECTED_CAPABILITIES = {
             HardwareCapability.FLA_GDN_PREFILL,
             HardwareCapability.FLA_GDN_RECURRENT_FUSION,
             HardwareCapability.FLA_GDN_PREFILL_CHUNK32,
+            HardwareCapability.GDN_PACKED_Z_NORM,
             HardwareCapability.FP8_ATTENTION,
             HardwareCapability.INDEXER_QUANT_CACHE,
             HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,

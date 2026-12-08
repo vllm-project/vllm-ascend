@@ -27,6 +27,7 @@ from fla_npu.ops.ascendc import (
     recurrent_gated_delta_rule,
 )
 from torch import nn
+from torch.fx.experimental.symbolic_shapes import statically_known_true
 from vllm.distributed import get_pcp_group
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
@@ -59,10 +60,12 @@ from vllm_ascend.ops.triton.fla.fused_gdn_prepare import (
 from vllm_ascend.ops.triton.fla.fused_qkvzba_split_reshape import fused_qkvzba_split_reshape_cat
 from vllm_ascend.ops.triton.fla.utils import clear_ssm_states
 from vllm_ascend.ops.triton.gdn.gdn_recoverssm_verify import gdn_recoverssm_verify
+from vllm_ascend.ops.triton.layernorm_gated import gdn_rms_norm_packed_z
 from vllm_ascend.ops.triton.mamba.causal_conv1d import causal_conv1d_update_varlen, extract_last_width
 from vllm_ascend.ops.triton.mamba.state_index import gather_ssm_states, scatter_ssm_states_
 
 _PACKED_CONV_WEIGHT_NAME = "ascend_conv1d_weight"
+_PACKED_Z_HEAD_SIZE = 128
 
 
 @lru_cache(maxsize=1)
@@ -547,6 +550,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             hidden_states = torch.ops.vllm.pcp_gather_tokens(hidden_states, pcp_group.world_size, self.prefix)
         num_tokens = hidden_states.size(0)
         core_attn_out = None
+        packed_z = None
         if hasattr(self, "in_proj_qkv"):
             mixed_qkv, _ = self.in_proj_qkv(hidden_states)
             ba, _ = self.in_proj_ba(hidden_states)
@@ -561,13 +565,32 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 num_tokens = mixed_qkvz.size(0)
                 qkv_size = (self.key_dim * 2 + self.value_dim) // self.tp_size
                 z_size = self.value_dim // self.tp_size
-                ba, _ = self.in_proj_ba(hidden_states)
                 local_v_heads = self.num_v_heads // self.tp_size
-                # A single packed row already yields contiguous QKV/B/A views.
-                # The fused copy would add allocation and writes without saving
-                # any downstream materialization in this decode-only case.
                 if (
-                    num_tokens > 1
+                    pcp_group is None
+                    and get_current_hardware_profile().supports(HardwareCapability.GDN_PACKED_Z_NORM)
+                    and self.head_v_dim == _PACKED_Z_HEAD_SIZE
+                    and mixed_qkvz.dtype == hidden_states.dtype == torch.bfloat16
+                    and mixed_qkvz.stride(-1) == 1
+                    and mixed_qkvz.size(-1) == qkv_size + z_size
+                    # Only use signed 32-bit packed offsets when the bound is known.
+                    and statically_known_true((num_tokens - 1) * mixed_qkvz.stride(0) + mixed_qkvz.size(-1) < 2**31)
+                    and qkv_size % self.head_v_dim == 0
+                    and z_size == local_v_heads * self.head_v_dim
+                    and self.norm.norm_before_gate
+                    and self.norm.group_size is None
+                    and self.norm.bias is None
+                    and self.norm.weight is not None
+                    and self.norm.weight.stride(-1) == 1
+                    and self.norm.activation in ("silu", "swish", "sigmoid")
+                ):
+                    # The output norm reads Z directly from the original projection.
+                    packed_z = (mixed_qkvz, qkv_size // self.head_v_dim)
+                ba, _ = self.in_proj_ba(hidden_states)
+                # A single packed row already yields contiguous QKV/B/A views.
+                # Use those views when tracing cannot prove there are multiple rows.
+                if (
+                    statically_known_true(num_tokens > 1)
                     and mixed_qkvz.dtype == hidden_states.dtype
                     and supports_gdn_prepare(mixed_qkvz, ba, qkv_size, local_v_heads, self.head_v_dim)
                 ):
@@ -575,8 +598,11 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                         mixed_qkvz, ba, qkv_size, local_v_heads, self.head_v_dim
                     )
                 else:
-                    mixed_qkv, z = mixed_qkvz.split([qkv_size, z_size], dim=-1)
-                    z = z.reshape(z.size(0), -1, self.head_v_dim)
+                    if packed_z is None:
+                        mixed_qkv, z = mixed_qkvz.split([qkv_size, z_size], dim=-1)
+                        z = z.reshape(z.size(0), -1, self.head_v_dim)
+                    else:
+                        mixed_qkv = mixed_qkvz.narrow(-1, 0, qkv_size)
                     b, a = self._split_ba_for_tp(ba)
                     b = b.contiguous()
                     a = a.contiguous()
@@ -618,13 +644,23 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         # ============================================================
         # Part 3: Output Projection
         # ============================================================
-        z_shape_og = z.shape
-        # Reshape input data into 2D tensor
-        core_attn_out = core_attn_out.reshape(-1, core_attn_out.shape[-1])
-        z = z.reshape(-1, z.shape[-1])
-        core_attn_out = self.norm(core_attn_out, z)
-        core_attn_out = core_attn_out.reshape(z_shape_og)
-        core_attn_out = rearrange(core_attn_out, "... h d -> ... (h d)")
+        if packed_z is not None:
+            qkvz, z_head_offset = packed_z
+            core_attn_out = gdn_rms_norm_packed_z(
+                core_attn_out,
+                qkvz,
+                self.norm.weight,
+                self.norm.eps,
+                z_head_offset,
+                self.norm.activation,
+            )
+        else:
+            z_shape_og = z.shape
+            core_attn_out = core_attn_out.reshape(-1, core_attn_out.shape[-1])
+            z = z.reshape(-1, z.shape[-1])
+            core_attn_out = self.norm(core_attn_out, z)
+            core_attn_out = core_attn_out.reshape(z_shape_og)
+            core_attn_out = rearrange(core_attn_out, "... h d -> ... (h d)")
         out, _ = self.out_proj(core_attn_out)
         if pcp_group is not None:
             out = torch.ops.vllm.pcp_scatter_tokens(out, pcp_group.world_size, self.prefix)
