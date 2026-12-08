@@ -6,6 +6,7 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 from vllm.config import CUDAGraphMode
+from vllm.model_executor.model_loader import utils as model_loader_utils
 
 from vllm_ascend import ascend_forward_context as afc
 from vllm_ascend.ascend_forward_context import MoECommType
@@ -213,7 +214,7 @@ def test_set_mc2_tokens_capacity_prefill_mc2_uses_max_num_batched_tokens(monkeyp
 def test_mc2_capacity_excludes_independent_draft_capture_grid(
     monkeypatch, prefill_tokens, decode_sizes, query_lens, token_cap, tp_size, expected
 ):
-    monkeypatch.setattr(afc, "use_cann_megamoe", lambda _: False)
+    monkeypatch.setattr(afc, "use_cann_megamoe", lambda _, **_kwargs: False)
     vllm_config = _make_vllm_config(
         tensor_parallel_size=tp_size,
         cudagraph_capture_sizes=[4, 8, 12, 16, 1024],
@@ -379,7 +380,7 @@ def test_select_moe_comm_method_a2_cann_megamoe_selection(monkeypatch, cann_mega
         ep_world_size=48,
         enable_fused_mc2=1,
     )
-    monkeypatch.setattr(afc, "use_cann_megamoe", lambda _: cann_megamoe_available)
+    monkeypatch.setattr(afc, "use_cann_megamoe", lambda _, **_kwargs: cann_megamoe_available)
     vllm_config = _make_vllm_config(world_size=48, num_experts=128, quant_type="w4a8")
 
     expected = MoECommType.FUSED_MC2 if cann_megamoe_available else MoECommType.ALLGATHER
@@ -555,13 +556,44 @@ def test_select_moe_comm_method_a5(monkeypatch, num_tokens, world_size, top_k_ex
     assert afc.select_moe_comm_method(num_tokens, vllm_config) == expected
 
 
-@pytest.mark.parametrize("num_tokens", [1, 256])
-def test_select_moe_comm_method_ergo_keeps_staged_dispatch(monkeypatch, num_tokens):
-    _patch_select_moe_comm_method_deps(monkeypatch, device_type=AscendDeviceType.A5, enable_fused_mc2=1)
-    vllm_config = _make_vllm_config(world_size=8, top_k_experts=4)
-    vllm_config.model_config.hf_text_config.model_type = "ergo"
+@pytest.mark.parametrize(
+    ("num_tokens", "enable_fused_mc2", "regular_comm_type"),
+    [(1, 0, MoECommType.MC2), (256, 0, MoECommType.ALLTOALL), (1, 1, MoECommType.FUSED_MC2)],
+)
+@pytest.mark.parametrize("staged_draft", [False, True])
+def test_model_post_gemm2_requirement_keeps_staged_dispatch(
+    monkeypatch, num_tokens, enable_fused_mc2, regular_comm_type, staged_draft
+):
+    _patch_select_moe_comm_method_deps(monkeypatch, device_type=AscendDeviceType.A5, enable_fused_mc2=enable_fused_mc2)
+    monkeypatch.setattr(afc, "is_mega_moe_supported", lambda: True)
+    config = _make_vllm_config(world_size=8, top_k_experts=4)
+    target = config.model_config
+    draft = _make_vllm_config().model_config
+    target.hf_config = target.hf_text_config
+    draft.hf_config = draft.hf_text_config
+    config.speculative_config = SimpleNamespace(draft_model_config=draft)
+    staged_config = draft if staged_draft else target
 
-    assert afc.select_moe_comm_method(num_tokens, vllm_config) == MoECommType.ALLGATHER
+    class PostGemm2Model:
+        requires_per_route_post_gemm2 = True
+
+    resolve = MagicMock(side_effect=lambda model_config: PostGemm2Model if model_config is staged_config else object)
+    monkeypatch.setattr(model_loader_utils, "get_model_cls", resolve)
+
+    for is_draft in (False, True):
+        needs_staged_dispatch = is_draft == staged_draft
+        expected = MoECommType.ALLGATHER if needs_staged_dispatch else regular_comm_type
+        assert (
+            afc.select_moe_comm_method(
+                num_tokens, config, is_draft_model=is_draft, draft_moe_quant_type=QuantType.W8A8MXFP
+            )
+            == expected
+        )
+        assert afc.use_cann_megamoe(config, is_draft_model=is_draft) == (
+            bool(enable_fused_mc2) and not needs_staged_dispatch
+        )
+
+    assert resolve.call_count == 2
 
 
 @pytest.mark.parametrize("num_tokens", [128, 4096])

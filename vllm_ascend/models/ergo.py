@@ -73,6 +73,9 @@ ergo_model.residual_norm = _residual_norm
 
 
 class AscendErgoForCausalLM(ergo_model.ErgoForCausalLM):
+    # Each expert's projected rows are normalized before the router-weighted combine.
+    requires_per_route_post_gemm2 = True
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         if not isinstance(vllm_config.quant_config, AscendModelOptMxFp8Config):
             raise NotImplementedError("Ascend Ergo requires the Ergo-mxfp8 checkpoint.")
