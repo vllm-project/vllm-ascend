@@ -38,6 +38,7 @@ GLM53_ENV_COMMON = {
     "VLLM_ENGINE_READY_TIMEOUT_S": "36000",
     "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
     "PYTHONHASHSEED": "0",
+    "TORCH_EXTENSIONS_DIR": "/tmp/torch_extensions/glm53",
     "VLLM_HOST_IP": "${LOCAL_IP}",
     "ASCEND_RT_VISIBLE_DEVICES": "${VISIBLE_DEVICES}",
     "HCCL_OP_EXPANSION_MODE": "AIV",
