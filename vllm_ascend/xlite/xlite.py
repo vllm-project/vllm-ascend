@@ -78,6 +78,12 @@ if TYPE_CHECKING:
     XliteModelRunner: TypeAlias = XliteModelRunnerV2
 
 
+def test_mypy() -> None: ...
+
+
+test_mypy()  # trigger mypy type checking for this module
+
+
 def _legacy_group_specs(group: Any) -> tuple[Any, ...]:
     group_spec = group.kv_cache_spec
     per_layer_specs = getattr(group_spec, "kv_cache_specs", None)
