@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
@@ -237,25 +238,68 @@ def test_join_failure_clears_ticket_and_does_not_repeat_upload():
     state._finish_engram_rows(upload=True)
 
 
-@pytest.mark.parametrize("mapped", [(True, True), (True, False), (False, False)])
-def test_prepare_engram_rows_uses_uva_only_when_every_layer_is_mapped(mapped):
-    calls = []
-    prepare = load_definition(
-        "model_state.py",
-        "_prepare_engram_rows",
-        {
-            "logger": SimpleNamespace(info_once=lambda *_: None),
-            "try_prepare_engram_rows": lambda *_, **__: calls.append("cpu") or True,
-        },
-        True,
+@pytest.mark.parametrize(
+    "mapped,tp,fusable,route",
+    [(4, 1, True, "fused"), (4, 2, True, "layer"), (4, 1, False, "layer"), (3, 1, True, "cpu"), (0, 1, True, "cpu")],
+)
+def test_decode_lookup_uses_one_route_for_hash_storage_and_gather(mapped, tp, fusable, route):
+    torch = MagicMock()
+    fused = Mock(return_value=fusable)
+    cpu = Mock(return_value=True)
+    hash_kernel = Mock()
+    namespace = dict(
+        NUM_LAYERS=4,
+        torch=torch,
+        logger=Mock(),
+        try_prepare_engram_rows=cpu,
+        try_gather_decode_engram_rows=fused,
+        fused_engram_hashes=hash_kernel,
     )
+    prepare = load_definition("model_state.py", "prepare_engram_inputs", namespace, True)
+    gather = load_definition("model_state.py", "_prepare_engram_rows", namespace, True)
+    hashes = MagicMock(shape=(4, 48, 16))
+    hashes.__iter__.return_value = range(4)
+    rows = tuple(SimpleNamespace(shape=(48, 16 // tp, 96)) for _ in range(4))
+    weight = SimpleNamespace(device=SimpleNamespace(type="cpu"), dtype=torch.bfloat16)
     embeddings = tuple(
         SimpleNamespace(
-            has_decode_bf16_mapping=enabled,
-            prefetch_rows=lambda hashes, *, out: calls.append((hashes, out)),
+            has_decode_bf16_mapping=i < mapped,
+            tp_size=tp,
+            head_start=0,
+            head_end=16 // tp,
+            vocab_start=0,
+            vocab_end=100 + i,
+            _host_weight_ptrs=i,
+            fp8=False,
+            embedding=SimpleNamespace(weight=weight),
+            prefetch_rows=Mock(),
         )
-        for enabled in mapped
+        for i in range(4)
     )
-    state = SimpleNamespace(_engram_embeddings=embeddings, _decode_optimizations=True)
-    prepare(state, ("hash0", "hash1"), ("out0", "out1"))
-    assert calls == ([("hash0", "out0"), ("hash1", "out1")] if all(mapped) else ["cpu"])
+    state = SimpleNamespace(
+        model=SimpleNamespace(token_lookback_depth=2),
+        _graph_decode=True,
+        _decode_optimizations=True,
+        _engram_embeddings=embeddings,
+        _flash_model=Mock(),
+        _graph_hashes=hashes,
+        prepare_engram_dummy_inputs=lambda *_: {"prepared_engram": (hashes, rows)},
+    )
+    state._prepare_engram_rows = gather.__get__(state)
+    batch = Mock(hy4_prefill=None, is_dummy=False)
+    prepare(state, batch, Mock(), rope_state=object())
+    packed = hash_kernel.call_args.kwargs["packed_output"]
+    assert (packed is not None) == (route == "cpu")
+    assert hasattr(state, "_engram_packed_hash_storage") == (route == "cpu")
+    assert cpu.call_count == (route == "cpu")
+    if route == "cpu":
+        assert cpu.call_args.args[3] is packed
+    if mapped == 4 and tp == 1:
+        fused.assert_called_once_with(hashes, (0, 1, 2, 3), (100, 101, 102, 103), rows)
+    else:
+        fused.assert_not_called()
+    for i, embedding in enumerate(embeddings):
+        if route == "layer":
+            embedding.prefetch_rows.assert_called_once_with(i, out=rows[i])
+        else:
+            embedding.prefetch_rows.assert_not_called()

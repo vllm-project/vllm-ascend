@@ -473,7 +473,8 @@ class FlashEmbedding(nn.Module):
                 set_weight_attrs(parameter, {"weight_loader": self._load_shard})
 
     def _allocate_storage(self, shape, dtype, leaf):
-        map_weight = self.map_host_weight or (self.map_decode_bf16 and leaf == "weight" and dtype == torch.bfloat16)
+        read_only = self.map_decode_bf16 and leaf == "weight" and dtype == torch.bfloat16
+        map_weight = self.map_host_weight or read_only
         if self._shared_group is not None and shape[0]:
             if not map_weight:
                 buffer = PageableEngramBuffer(shape, dtype, self._shared_group)
@@ -487,6 +488,7 @@ class FlashEmbedding(nn.Module):
                     self._shared_group,
                     f"_host_{leaf}",
                     self,
+                    read_only=read_only,
                 )
             self._host_buffers[leaf] = buffer
             logger.info(
@@ -504,7 +506,12 @@ class FlashEmbedding(nn.Module):
 
             try:
                 buffer = HostUvaBuffer(
-                    shape, dtype, torch.device("npu", torch.npu.current_device()), f"_host_{leaf}", self
+                    shape,
+                    dtype,
+                    torch.device("npu", torch.npu.current_device()),
+                    f"_host_{leaf}",
+                    self,
+                    read_only=read_only,
                 )
             except RuntimeError as exc:
                 # HostUvaBuffer cleans up before re-raising registration errors.

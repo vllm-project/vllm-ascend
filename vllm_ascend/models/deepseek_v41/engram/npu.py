@@ -24,6 +24,7 @@ from vllm.logger import logger
 
 from vllm_ascend.device.device_op import DeviceOperator
 
+ACL_HOST_REG_READONLY = 0x8
 SCALE_GROUP = 32
 # A 384M row table overflows the 32 bit offset arithmetic a single Triton tile
 # can express, so the device address of every group of rows is published
@@ -204,10 +205,15 @@ class HostUvaBufferCleanupError(RuntimeError):
         self.host_buffer = host_buffer
 
 
+def _host_registration_flags(read_only: bool) -> int:
+    flags = DeviceOperator.host_register_flags()
+    return flags | ACL_HOST_REG_READONLY if read_only else flags
+
+
 class HostUvaBuffer:
     """Host memory the device gathers from directly."""
 
-    def __init__(self, shape, dtype, device, buffer_name, module):
+    def __init__(self, shape, dtype, device, buffer_name, module, *, read_only: bool = False):
         self.lib = _host_library()
         self._registered = False
         self.ptrs = None
@@ -231,7 +237,7 @@ class HostUvaBuffer:
         try:
             self.buffer = (ctypes.c_char * size).from_address(self.pointer.value)
             self.tensor = torch.frombuffer(self.buffer, dtype=dtype).reshape(shape)
-            rc = self.lib.aclrtHostRegisterV2(self.pointer, size, DeviceOperator.host_register_flags())
+            rc = self.lib.aclrtHostRegisterV2(self.pointer, size, _host_registration_flags(read_only))
             if rc:
                 raise RuntimeError(f"aclrtHostRegisterV2 failed: rc={rc} size={size}")
             self._registered = True
@@ -352,7 +358,18 @@ class SharedUvaBuffer:
     mapping with CANN. The leader unlinks it after all ranks have attached.
     """
 
-    def __init__(self, shape, dtype, device, group, buffer_name, module, *, checkpoint_layer_id: int | None = None):
+    def __init__(
+        self,
+        shape,
+        dtype,
+        device,
+        group,
+        buffer_name,
+        module,
+        *,
+        checkpoint_layer_id: int | None = None,
+        read_only: bool = False,
+    ):
         self.lib = _host_library()
         self.group = group
         rows = int(shape[0])
@@ -391,7 +408,7 @@ class SharedUvaBuffer:
             assert self.shm.size >= size
             address_of_mapping = ctypes.c_void_p(ctypes.addressof(ctypes.c_char.from_buffer(self.shm.buf)))
             _madvise_hugepage(self.shm, size)
-            flags = DeviceOperator.host_register_flags()
+            flags = _host_registration_flags(read_only)
             reporting_error = ""
             log_registration = checkpoint_layer_id is not None and logger.isEnabledFor(logging.INFO)
             if log_registration:

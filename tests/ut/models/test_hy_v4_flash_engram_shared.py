@@ -16,7 +16,7 @@ def shared_embedding(monkeypatch):
     buffers = {}
 
     class SharedBuffer:
-        def __init__(self, shape, dtype, *args):
+        def __init__(self, shape, dtype, *args, read_only=False):
             key = (tuple(shape), dtype)
             self.tensor = buffers.setdefault(key, torch.empty(shape, dtype=dtype, device="cpu"))
             self.shm = SimpleNamespace(name="test-shared-table")
@@ -153,7 +153,8 @@ def test_private_table_load_preserves_parameter_device(shared_embedding):
     ],
 )
 def test_private_mapped_table_registration_fallback(shared_embedding, monkeypatch, message, fallback):
-    def fail(*args):
+    def fail(*args, read_only=False):
+        assert not read_only
         raise RuntimeError(message)
 
     monkeypatch.setattr(npu, "HostUvaBuffer", fail)
@@ -177,9 +178,23 @@ def test_private_mapped_table_registration_fallback(shared_embedding, monkeypatc
         assert embedding.map_host_weight
 
 
-@pytest.mark.parametrize("mapped", [False, True])
-def test_shared_storage_follows_mapping_requirements(shared_embedding, monkeypatch, mapped):
+@pytest.mark.parametrize(
+    "mapped,decode_uva,tp,dtype,expected",
+    [
+        (False, False, 2, torch.bfloat16, "pageable"),
+        (True, False, 2, torch.bfloat16, "uva"),
+        (False, True, 1, torch.bfloat16, "ro"),
+        (False, True, 2, torch.bfloat16, "ro"),
+        (False, True, 1, torch.int8, "pageable"),
+        (False, True, 1, torch.float8_e4m3fn, "pageable"),
+    ],
+)
+def test_shared_storage_follows_mapping_requirements(
+    shared_embedding, monkeypatch, mapped, decode_uva, tp, dtype, expected
+):
+    monkeypatch.setattr(engram, "get_tensor_model_parallel_world_size", lambda: tp)
     calls = []
+    flags = []
 
     class Buffer:
         def __init__(self, shape, dtype, group):
@@ -192,7 +207,7 @@ def test_shared_storage_follows_mapping_requirements(shared_embedding, monkeypat
         return 0
 
     library = SimpleNamespace(
-        aclrtHostRegisterV2=lambda *args: 0,
+        aclrtHostRegisterV2=lambda ptr, size, flag: flags.append(flag) or 0,
         aclrtHostGetDevicePointer=device_pointer,
         aclrtHostUnregister=lambda *args: 0,
     )
@@ -201,21 +216,26 @@ def test_shared_storage_follows_mapping_requirements(shared_embedding, monkeypat
     monkeypatch.setattr(npu.dist, "barrier", lambda **kwargs: None)
     monkeypatch.setattr(npu.dist, "broadcast_object_list", lambda *args, **kwargs: None)
 
-    def mapped_buffer(shape, dtype, device, group, buffer_name, module):
+    def mapped_buffer(shape, dtype, device, group, buffer_name, module, *, read_only=False):
         assert group is shared_embedding and device.type == "npu"
         assert buffer_name == "_host_weight" and module is embedding
-        calls.append("uva")
+        calls.append("ro" if read_only else "uva")
         # Use the real V4.1 allocation and ownership code with a CPU pointer table.
-        return SharedUvaBuffer(shape, dtype, "cpu", group, buffer_name, module)
+        return SharedUvaBuffer(shape, dtype, "cpu", group, buffer_name, module, read_only=read_only)
 
     monkeypatch.setattr(npu, "SharedUvaBuffer", mapped_buffer)
     monkeypatch.setattr(engram, "PageableEngramBuffer", Buffer)
-    embedding = engram.FlashEmbedding([3, 4], 2, None, True, True, map_host_weight=mapped)
-    embedding.load_weight("weight", torch.zeros(7, 2, dtype=torch.bfloat16))
-    assert calls == ["uva" if mapped else "pageable"]
-    if mapped:
+    embedding = engram.FlashEmbedding([3, 4], 2, None, True, True, map_host_weight=mapped, map_decode_bf16=decode_uva)
+    embedding.load_weight("weight", torch.zeros(7, 2, dtype=dtype))
+    assert calls == [expected]
+    assert embedding.has_decode_bf16_mapping == (expected == "ro")
+    if expected != "pageable":
+        assert flags == [
+            npu.DeviceOperator.host_register_flags() | (npu.ACL_HOST_REG_READONLY if expected == "ro" else 0)
+        ]
         ptrs = embedding._host_buffers["weight"].ptrs
         assert dict(embedding.named_buffers())["_host_weight_ptrs"] is ptrs
         assert "_host_weight_ptrs" not in embedding.state_dict()
         embedding.close_host_offload()
         assert "_host_weight_ptrs" not in dict(embedding.named_buffers())
+        assert not embedding.has_decode_bf16_mapping

@@ -557,6 +557,87 @@ def _read_batched_bf16_rows(
             tl.store(output + row * WIDTH + cols, value.to(tl.float32), (row < count) & valid_col)
 
 
+@triton.jit(do_not_specialize=["count"])
+def _decode_engram_rows_kernel(
+    hashes,
+    weight0,
+    weight1,
+    weight2,
+    weight3,
+    out0,
+    out1,
+    out2,
+    out3,
+    count,
+    LAYER_STRIDE: tl.constexpr,
+    HEADS: tl.constexpr,
+    WIDTH: tl.constexpr,
+    COLS: tl.constexpr,
+    END0: tl.constexpr,
+    END1: tl.constexpr,
+    END2: tl.constexpr,
+    END3: tl.constexpr,
+    CORES: tl.constexpr,
+    ROWS: tl.constexpr,
+):
+    layer = tl.program_id(1)
+    if layer == 0:
+        ptrs, output, end = weight0, out0, END0
+    elif layer == 1:
+        ptrs, output, end = weight1, out1, END1
+    elif layer == 2:
+        ptrs, output, end = weight2, out2, END2
+    else:
+        ptrs, output, end = weight3, out3, END3
+    # A token prefix retains the full capture capacity between layers.
+    _read_batched_bf16_rows(
+        hashes + layer * LAYER_STRIDE, ptrs, output, 0, end, count, HEADS, 0, HEADS, WIDTH, COLS, CORES, ROWS
+    )
+
+
+def try_gather_decode_engram_rows(hashes, weight_ptrs, vocab_ends, outputs):
+    """Gather four complete BF16 tables into the existing Decode graph inputs in one launch."""
+    layers = 4
+    if not (len(weight_ptrs) == len(vocab_ends) == len(outputs) == layers):
+        return False
+    if hashes.ndim != 3 or hashes.shape[0] != layers or hashes.dtype != torch.int32:
+        return False
+    _, tokens, heads = hashes.shape
+    if hashes.stride(1) != heads or hashes.stride(2) != 1 or not heads or outputs[0].ndim != 3:
+        return False
+    width = outputs[0].shape[2]
+    if not width or any(
+        out.shape != (tokens, heads, width)
+        or out.dtype != torch.float32
+        or out.device != hashes.device
+        or not out.is_contiguous()
+        or ptrs.dtype != torch.int64
+        or ptrs.device != hashes.device
+        or not ptrs.numel()
+        or end <= 0
+        for out, ptrs, end in zip(outputs, weight_ptrs, vocab_ends, strict=True)
+    ):
+        return False
+    if tokens:
+        # Match the batched BF16 gather's four-row tiles. Keep the grid fixed
+        # across speculative batch sizes so the token count stays dynamic.
+        cores, rows_per_tile = 32, 4
+        _decode_engram_rows_kernel[(cores, layers)](
+            hashes,
+            *weight_ptrs,
+            *outputs,
+            tokens * heads,
+            hashes.stride(0),
+            heads,
+            width,
+            triton.next_power_of_2(width),
+            *vocab_ends,
+            cores,
+            rows_per_tile,
+        )
+    return True
+
+
 @triton.jit
 def _flash_engram_batched_bf16_kernel(
     hashes,
