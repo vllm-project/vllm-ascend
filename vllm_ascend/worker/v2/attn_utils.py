@@ -24,6 +24,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy
 from dataclasses import replace
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -307,9 +308,8 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
             mamba_page_size = max(spec.page_size_bytes for spec in mamba_specs.values())
             for layer_name in attention_layer_names:
                 if getattr(attn_layers[layer_name], "is_draft_layer", False) and layer_name not in descriptor_native_attn:
-                    # Qwen4 QSA places draft caches in private unshared K/V
-                    # banks; padding them to the shared GDN Mamba page wastes
-                    # device memory and breaks dense K/V tuple views.
+                    # Qwen4 QSA keeps draft specs unpadded so fitting GQA drafts
+                    # alias r0 at zero extra cost and fallback/MLA drafts stay dense.
                     continue
                 spec = kv_cache_spec[layer_name]
                 if spec.page_size_bytes < mamba_page_size:
@@ -1756,6 +1756,38 @@ def _reshape_packed_attention_cache(
     return tuple(views)
 
 
+def _reshape_qwen4_shared_draft_kv_cache(
+    slab_slice: torch.Tensor,
+    kv_cache_spec: AttentionSpec,
+    block_stride: int,
+    *,
+    backend: Any,
+    num_blocks: int,
+    kernel_block_size: int,
+    cache_dtype: str,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Bind strided K/V views for a Qwen4 draft layer aliasing the shared ``r0`` slab."""
+    num_blocks_per_kv_block = kv_cache_spec.num_states // kernel_block_size
+    kernel_num_blocks = num_blocks * num_blocks_per_kv_block
+    is_draft = getattr(kv_cache_spec, "is_draft", False)
+    kv_cache_shape = backend.get_kv_cache_shape(
+        kernel_num_blocks,
+        kernel_block_size,
+        kv_cache_spec.num_kv_heads,
+        kv_cache_spec.head_size,
+        (getattr(kv_cache_spec, "cache_dtype_str", None) or "auto") if is_draft else cache_dtype,
+    )
+    v_head_size = getattr(kv_cache_spec, "head_size_v", kv_cache_spec.head_size)
+    return _reshape_combined_attention_kv_cache(
+        slab_slice,
+        kv_cache_shape,
+        kv_cache_spec.dtype,
+        block_stride,
+        num_blocks_per_kv_block,
+        v_head_size=v_head_size,
+    )
+
+
 def _reshape_kv_cache_v2(
     attn_groups: Sequence[AttentionGroup],
     kv_cache_raw_tensors: dict[str, Any],
@@ -1819,6 +1851,13 @@ def _reshape_kv_cache_v2(
                     selected_kernel_block_size,
                     layerwise_reuse=get_layerwise_reuse_layout(kv_cache_config) is not None,
                     kv_cache_layout=getattr(kv_cache_config, "kv_cache_layout", None),
+                    bind_draft=partial(
+                        _reshape_qwen4_shared_draft_kv_cache,
+                        backend=group.backend,
+                        num_blocks=kv_cache_config.num_blocks,
+                        kernel_block_size=kernel_block_size,
+                        cache_dtype=cache_dtype,
+                    ),
                 )
                 if views is not None:
                     kv_caches[layer_name] = views

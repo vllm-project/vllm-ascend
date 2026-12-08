@@ -773,6 +773,7 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
 
     # FULL_DECODE_ONLY captures the standard GBSA path.
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
+    consumes_host_query_boundaries_after_draft_reallocation = True
 
     def uses_c8_cache(self) -> bool:
         return isinstance(self.kv_cache_spec, QSAMXFP8Spec)

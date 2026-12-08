@@ -4,7 +4,6 @@ entries:
     text: >-
       Added DFlash2 (`method="dflash"`) and DSpark (`method="dspark"`, including
       adaptive verification) speculative decoding support for Qwen4 (`Qwen4Exp`)
-      hybrid QSA/GDN models on Ascend MRV2, using isolated private unpadded
-      draft KV-cache banks and pipeline-parallel auxiliary hidden-state
-      transport.
+      hybrid QSA/GDN models on Ascend MRV2, across single-rank and
+      pipeline-parallel deployments.
     model: Qwen4-35B-A3B
