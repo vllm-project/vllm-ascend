@@ -235,15 +235,15 @@ class Backend(ABC):
         keys: list[str],
         addrs: list[list[int]],
         sizes: list[list[int]],
-        *,
-        memory_location: MemoryLocation | None = None,
+        session_ids: list[str] | None = None,
     ) -> bool | list[bool] | None:
         """Store a batch, returning False for a detected backend failure.
 
         A per-key boolean list preserves partial-success information. ``None``
         remains valid for legacy backends that report failures by raising.
-        ``memory_location`` identifies the local source buffers for this batch.
-        ``None`` uses the original backend path and its result conventions.
+        ``session_ids`` optionally carries one session id per key so backends
+        can co-locate the KV cache of the same request; backends without
+        placement control ignore it.
         """
         pass
 

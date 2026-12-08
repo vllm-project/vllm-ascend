@@ -809,11 +809,10 @@ class MooncakeBackend(Backend):
         keys: list[str],
         addrs: list[list[int]],
         sizes: list[list[int]],
-        *,
-        memory_location: MemoryLocation | None = None,
+        session_ids: list[str] | None = None,
     ) -> list[bool] | bool:
-        if memory_location is MemoryLocation.HOST:
-            raise ValueError("Mooncake does not support Host pool transfers")
+        # session_ids (per-key request affinity) is a MemCache-only placement
+        # hint; mooncake placement is governed by its own replicate config.
         self.ensure_initialized()
         assert self.store is not None
         try:

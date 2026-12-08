@@ -1069,19 +1069,10 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
                 return False
             if current_event is not None:
                 current_event.synchronize()
-                # This request's readiness event covers all subsequent group PUTs.
-                current_event = None
-            put_result: bool | list[bool] | None
-            if self.host_memory_group_ids:
-                memory_location = (
-                    MemoryLocation.HOST if group_id in self.host_memory_group_ids else MemoryLocation.DEVICE
-                )
-                put_result = self.m_store.put(keys, addrs, sizes, memory_location=memory_location)
-                if put_result is None:
-                    logger.error("KV store returned no bulk PUT status for request %s", req_id)
-                    return False
-            else:
-                put_result = self.m_store.put(keys, addrs, sizes)
+            # Request-affinity placement: every key in this batch belongs to
+            # the same request, so pass req_id as the per-key session id and
+            # MemCache co-locates the request's KV cache on one machine.
+            put_result = self.m_store.put(keys, addrs, sizes, [req_id] * len(keys))
             if isinstance(put_result, list):
                 if len(put_result) != len(keys):
                     logger.error("KV store backend returned %s results for %s keys", len(put_result), len(keys))
