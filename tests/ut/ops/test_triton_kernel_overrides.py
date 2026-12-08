@@ -89,25 +89,22 @@ def test_table_covers_the_retired_patch():
     assert len(TRITON_KERNEL_OVERRIDES) == EXPECTED_OVERRIDE_COUNT
 
 
-@pytest.mark.parametrize("release", [True, False], ids=["rc0", "main"])
-def test_register_triton_kernels_hands_over_the_whole_table(monkeypatch, release):
+def test_register_triton_kernels_hands_over_the_whole_table(monkeypatch):
     import vllm.triton_utils.dispatcher as dispatcher
 
     import vllm_ascend.triton_kernel_overrides as overrides
 
-    seen = {}
-    monkeypatch.setattr(dispatcher, "register_kernels", lambda table: seen.update(table))
-    monkeypatch.setattr(overrides, "vllm_version_is", lambda version: release and version == "0.35.0rc0")
+    register = MagicMock()
+    monkeypatch.setattr(dispatcher, "register_kernels", register)
     # Reset the cached registration: the helper may already have run in
     # this session, and the test must observe the handover itself.
     overrides.register_triton_kernels.cache_clear()
     try:
         register_triton_kernels()
-        expected = dict(TRITON_KERNEL_OVERRIDES)
-        if not release:
-            replacement = expected.pop(_TOPK_TOPP_KEY)
-            expected["vllm.v1.sample.ops.topk_topp_sampler.apply_top_k_top_p"] = replacement
-        assert seen == expected
+        register.assert_called_once_with(TRITON_KERNEL_OVERRIDES)
+        registered = register.call_args.args[0]
+        assert registered is TRITON_KERNEL_OVERRIDES
+        assert registered[_TOPK_TOPP_KEY] is topk_topp_impl_module.apply_top_k_top_p
     finally:
         overrides.register_triton_kernels.cache_clear()
 
@@ -313,3 +310,104 @@ def test_impl_signature_mirrors_the_original(key):
         assert not extra_required, (
             f"{key!r}: impl-only parameters {extra_required} lack defaults; upstream call sites would fail on them."
         )
+
+
+# Validate the implementation registered at the active pin's defining module.
+# The RC kernel accepts a caller-supplied mask value.
+_TOPK_TOPP_KEY = (
+    "vllm.v1.sample.ops.topk_topp_triton.apply_top_k_top_p_triton"
+    if vllm_version_is("0.35.0rc0")
+    else "vllm.v1.sample.ops.topk_topp_sampler.apply_top_k_top_p"
+)
+
+
+def _disable_npu_top_k_top_p(monkeypatch):
+    """Route the default branch to the reference implementation on CPU."""
+    monkeypatch.setattr(topk_topp_impl_module, "_USE_NPU_TOP_K_TOP_P", False)
+
+
+def test_topk_topp_custom_mask_value_no_topk_no_topp_returns_logits(monkeypatch):
+    _disable_npu_top_k_top_p(monkeypatch)
+    logits = torch.tensor([[4.0, 1.0, float("-inf"), 2.0]])
+    impl = TRITON_KERNEL_OVERRIDES[_TOPK_TOPP_KEY]
+    out = impl(logits.clone(), None, None, mask_value=-100.0)
+    # No top-k/top-p means no masked positions; legitimate -inf entries
+    # must survive the fill-value rewrite.
+    assert out.tolist() == [[4.0, 1.0, float("-inf"), 2.0]]
+
+
+@pytest.mark.parametrize("style", ["positional", "keyword"])
+def test_topk_topp_custom_mask_value_fills_masked_positions(style, monkeypatch):
+    _disable_npu_top_k_top_p(monkeypatch)
+    logits = torch.tensor([[4.0, 1.0, 3.0, 2.0]])
+    k = torch.tensor([2], dtype=torch.int32)
+    impl = TRITON_KERNEL_OVERRIDES[_TOPK_TOPP_KEY]
+    if style == "positional":
+        out = impl(logits.clone(), k, None, -100.0)
+    else:
+        out = impl(logits.clone(), k, None, mask_value=-100.0)
+    # Top-2 keeps 4.0 and 3.0; the masked positions carry the fill value.
+    assert out.tolist() == [[4.0, -100.0, 3.0, -100.0]]
+
+
+def test_topk_topp_custom_mask_value_kept_vs_masked_input_neginf(monkeypatch):
+    _disable_npu_top_k_top_p(monkeypatch)
+    # Row 0: k covers the whole row, so the input -inf survives top-k
+    # and must stay -inf -- the fill value is only for positions the
+    # filter masks. Row 1: no input -inf; the masked positions take the
+    # fill value. Row 2: k=3 keeps 4.0, 3.0, and 1.0, so the filter
+    # masks the input -inf -- it takes the fill value like upstream's
+    # Triton kernel, which never checks what a masked position held.
+    logits = torch.tensor(
+        [
+            [4.0, 1.0, float("-inf"), 3.0],
+            [4.0, 1.0, 3.0, 2.0],
+            [4.0, 1.0, float("-inf"), 3.0],
+        ]
+    )
+    k = torch.tensor([4, 2, 3], dtype=torch.int32)
+    impl = TRITON_KERNEL_OVERRIDES[_TOPK_TOPP_KEY]
+    out = impl(logits.clone(), k, None, mask_value=-100.0)
+    assert out.tolist() == [
+        [4.0, 1.0, float("-inf"), 3.0],
+        [4.0, -100.0, 3.0, -100.0],
+        [4.0, 1.0, -100.0, 3.0],
+    ]
+
+
+def test_topk_topp_custom_mask_value_top_p_masks_input_neginf(monkeypatch):
+    _disable_npu_top_k_top_p(monkeypatch)
+    # Top-p alone: the sentinel standing in for the input -inf carries
+    # zero probability, so the filter masks it like any other tail
+    # token and it takes the fill value; only the top logit survives.
+    logits = torch.tensor([[4.0, 1.0, float("-inf"), 3.0]])
+    p = torch.tensor([0.5], dtype=torch.float32)
+    impl = TRITON_KERNEL_OVERRIDES[_TOPK_TOPP_KEY]
+    out = impl(logits.clone(), None, p, mask_value=-100.0)
+    assert out.tolist() == [[4.0, -100.0, -100.0, -100.0]]
+
+
+def test_topk_topp_default_mask_value_forwards_to_npu_operator(monkeypatch):
+    monkeypatch.setattr(topk_topp_impl_module, "_USE_NPU_TOP_K_TOP_P", True)
+    fake_op = MagicMock(return_value=torch.zeros(1, 4))
+    monkeypatch.setattr(topk_topp_impl_module.torch_npu, "npu_top_k_top_p", fake_op)
+    logits = torch.zeros(1, 4)
+    k = torch.tensor([2], dtype=torch.int32)
+    impl = TRITON_KERNEL_OVERRIDES[_TOPK_TOPP_KEY]
+    out = impl(logits, k, None, has_topp_only_rows=False)
+    fake_op.assert_called_once_with(logits, k=k, p=None)
+    assert out is fake_op.return_value
+    # The pre-existing no-masking early exit still bypasses the operator.
+    same = impl(logits, None, None)
+    fake_op.assert_called_once()
+    assert same is logits
+
+
+def test_topk_topp_default_mask_value_masks_with_neg_inf(monkeypatch):
+    _disable_npu_top_k_top_p(monkeypatch)
+    # The sampler's own calling style: keyword ``has_topp_only_rows`` only.
+    logits = torch.tensor([[4.0, 1.0, 3.0, 2.0]])
+    k = torch.tensor([2], dtype=torch.int32)
+    impl = TRITON_KERNEL_OVERRIDES[_TOPK_TOPP_KEY]
+    out = impl(logits.clone(), k, None, has_topp_only_rows=False)
+    assert out.tolist() == [[4.0, float("-inf"), 3.0, float("-inf")]]
