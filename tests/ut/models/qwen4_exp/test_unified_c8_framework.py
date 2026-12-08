@@ -33,7 +33,7 @@ from vllm_ascend.models.qwen4_exp.cache_config import (
 from vllm_ascend.worker.v2 import attn_utils as attn_utils_v2
 
 
-def test_int8_recipe_is_recognized_but_rejected_before_allocation():
+def test_int8_recipe_is_recognized_and_validated():
     prefix = "model.layers.0.self_attn"
     quant = SimpleNamespace(
         quant_description={
@@ -45,8 +45,7 @@ def test_int8_recipe_is_recognized_but_rejected_before_allocation():
     indexer = resolve_qsa_indexer_format(quant, prefix, main_format=fmt)
     assert fmt is QSAKVCacheFormat.INT8_C8
     assert indexer is QSAIndexerFormat.INT8_DYNAMIC
-    with pytest.raises(NotImplementedError, match="A2/A3 INT8"):
-        qsa.validate_qsa_format_hardware_support(fmt, indexer)
+    qsa.validate_qsa_format_hardware_support(fmt, indexer)
 
 
 def _make_qsa(monkeypatch, *, skip=False, head_dim=256):

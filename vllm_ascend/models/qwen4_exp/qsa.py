@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any, Protocol, TypeAlias, cast
 
 import torch
 from vllm.config import VllmConfig
+from vllm.config.vllm import get_current_vllm_config_or_none
 from vllm.distributed import (
     get_pcp_group,
     get_tensor_model_parallel_rank,
@@ -73,6 +74,7 @@ from .c8_formats import (
     layer_kv_format,
     resolve_qsa_indexer_format,
     resolve_qsa_kv_cache_format,
+    uses_qsa_int8_c8_target_layers,
     validate_qsa_format_hardware_support,
 )
 from .cache_config import is_qsa_hisparse_enabled
@@ -720,6 +722,8 @@ class AscendQSAImpl(AttentionImplBase[Any]):
                 layer.c8_p_scale,
                 key_scales=kv_cache[2],
                 prefill_kv_length=getattr(attn_metadata, "c8_prefill_kv_length", None),
+                layer=layer,
+                attn_metadata=attn_metadata,
             )
 
         scales: dict[str, torch.Tensor] = {}
@@ -1084,6 +1088,21 @@ class AscendQSABackend(UpstreamQSABackend):  # type: ignore[valid-type, misc]
             raise ValueError("QSA page-major K/V slots require symmetric head sizes")
         if isinstance(spec, QSAMXFP8Spec):
             return spec
+        if (
+            spec.block_size == 1
+            and not isinstance(spec, QSAInt8C8Spec)
+            and spec.head_size % INT8_C8_SCALE_BYTES == 0
+            and (vllm_config := get_current_vllm_config_or_none()) is not None
+            and getattr(getattr(vllm_config, "cache_config", None), "cache_dtype", "auto") == "auto"
+            and uses_qsa_int8_c8_target_layers(getattr(vllm_config, "quant_config", None))
+        ):
+            return QSAInt8C8Spec(
+                block_size=1,
+                num_kv_heads=spec.num_kv_heads,
+                head_size=spec.head_size,
+                head_size_v=spec.head_size_v,
+                dtype=torch.int8,
+            )
         storage_head_size = spec.storage_head_size if isinstance(spec, QSAInt8C8Spec) else spec.head_size
         slot_bytes = spec.num_kv_heads * storage_head_size * get_dtype_size(spec.dtype)
         if spec.num_head_slots == 2 and spec.state_content_bytes == slot_bytes:

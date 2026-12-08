@@ -11,7 +11,7 @@ Architecture Overview:
   * ``BF16`` (fallback / skipped draft layers)
   * ``MXFP8_C8`` (Ascend A5: dynamic MXFP8 Q/K + calibrated per-channel E8M0 V,
     with separate ``qsa_k_scale`` / ``qsa_v_scale`` slab regions)
-  * ``INT8_C8`` (reserved for future Ascend A2 / A3 support, dynamic INT8 Q/K with FP32 scales
+  * ``INT8_C8`` (Ascend A2 / A3: dynamic INT8 Q/K with FP32 scales
     packed per 128-token page + calibrated per-channel FP32 V scales)
 - Layer 3 (Hardware Operator Dispatch): ``HardwareProfile`` capabilities select
   chip-specific GBSA / QLI / cache-store kernels and alignment rules.
@@ -147,13 +147,22 @@ def uses_qsa_int8_c8_quantization(quant_config: Any, prefix: str, *, indexer: bo
     return True
 
 
+def uses_qsa_int8_c8_target_layers(quant_config: Any) -> bool:
+    """Return whether described target QSA main layers use INT8 C8 storage."""
+    description = getattr(quant_config, "quant_description", None) or {}
+    target_modes = [
+        mode
+        for key, mode in description.items()
+        if key.endswith(".self_attn.quant_type") and "mtp" not in key.split(".")
+    ]
+    return bool(target_modes) and all(mode == INT8_C8_QSA_QUANT_TYPE for mode in target_modes)
+
+
 def validate_qsa_format_hardware_support(
     kv_format: QSAKVCacheFormat,
     indexer_format: QSAIndexerFormat,
 ) -> None:
     """Validate format compatibility against HardwareProfile capabilities."""
-    if kv_format is QSAKVCacheFormat.INT8_C8 or indexer_format is QSAIndexerFormat.INT8_DYNAMIC:
-        raise NotImplementedError("Qwen4 A2/A3 INT8 C8 cache-store and attention kernels are not implemented.")
     if kv_format is QSAKVCacheFormat.BF16 and indexer_format is QSAIndexerFormat.BF16:
         return
     profile = get_current_hardware_profile()
@@ -162,9 +171,20 @@ def validate_qsa_format_hardware_support(
         # capability checks when executing on a real NPU device.
         if torch.npu.is_available() and not profile.supports_weight_format(WeightFormat.MXFP8):
             raise ValueError("QSA MXFP8 C8 KV cache requires Ascend A5 MXFP8 hardware support.")
+    elif kv_format is QSAKVCacheFormat.INT8_C8:
+        if torch.npu.is_available() and not profile.supports(HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION):
+            raise ValueError("QSA INT8 C8 KV cache requires Ascend A2/A3 INT8 sparse attention hardware support.")
     if indexer_format is QSAIndexerFormat.FP8_E4M3:
         if torch.npu.is_available() and not profile.supports(HardwareCapability.INDEXER_QUANT_CACHE):
             raise ValueError("QSA FP8 E4M3 LightningIndexerV2 requires INDEXER_QUANT_CACHE capability.")
+    elif indexer_format is QSAIndexerFormat.INT8_DYNAMIC:
+        if torch.npu.is_available() and not (
+            profile.supports(HardwareCapability.NATIVE_INT8_SPARSE)
+            or profile.supports(HardwareCapability.LIGHTNING_INDEXER_V2_PAGED_KEY_OFFSETS)
+        ):
+            raise ValueError(
+                "QSA INT8 LightningIndexerV2 requires Ascend A2/A3 INT8 sparse indexer hardware support."
+            )
 
 
 class QSAStaticInt8VParameters(torch.nn.Module):
@@ -213,6 +233,23 @@ class QSAStaticInt8VParameters(torch.nn.Module):
             raise ValueError("Missing or invalid calibrated QSA INT8 V quantization parameters")
 
 
+def quantize_qsa_values(rows: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    """Static V reference with ModelSlim's signed INT8 saturation limits."""
+    if rows.ndim != 3 or rows.shape[1:] != scale.shape or scale.dtype != torch.float32:
+        raise ValueError("QSA V requires [tokens,heads,dim] and FP32 [heads,dim] scales")
+    return (rows.float() / scale).round().clamp(-128, INT8_C8_QUANT_MAX).to(torch.int8)
+
+
+def quantize_qsa_rows(rows: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Symmetric per-token/head INT8 reference, also used for small queries."""
+    if rows.ndim != 3 or rows.shape[-1] == 0 or not rows.is_floating_point():
+        raise ValueError("QSA quantization requires floating [tokens, heads, dim] rows")
+    values = rows.float()
+    scales = (values.abs().amax(dim=-1) / INT8_C8_QUANT_MAX).clamp_min(INT8_C8_SCALE_MIN)
+    codes = (values / scales.unsqueeze(-1)).round().clamp(-INT8_C8_QUANT_MAX, INT8_C8_QUANT_MAX).to(torch.int8)
+    return codes, scales
+
+
 def qsa_int8_c8_indexer_cache_views(cache: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Expose dense INT8 codes and FP16 scales within each A2/A3 indexer page."""
     if cache.ndim != 4 or cache.dtype != torch.int8 or min(cache.shape) <= 0:
@@ -252,9 +289,12 @@ __all__ = [
     "QSAMXFP8Spec",
     "QSAStaticInt8VParameters",
     "qsa_int8_c8_indexer_cache_views",
+    "quantize_qsa_rows",
+    "quantize_qsa_values",
     "layer_kv_format",
     "resolve_qsa_indexer_format",
     "resolve_qsa_kv_cache_format",
     "uses_qsa_int8_c8_quantization",
+    "uses_qsa_int8_c8_target_layers",
     "validate_qsa_format_hardware_support",
 ]
