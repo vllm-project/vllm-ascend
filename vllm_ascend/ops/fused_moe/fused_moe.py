@@ -176,7 +176,11 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         )
         self._gate = gate
         self.hidden_size = moe_config.hidden_dim
-        self._explicit_muls_add = _explicit_muls_add_enabled()
+        self._explicit_muls_add = (
+            _explicit_muls_add_enabled()
+            and self.routed_output_transform is None
+            and self.routed_scaling_factor != 1.0
+        )
 
         # Resolved once so the hot path never reads the config. See
         # ``_plain_tail_add_enabled`` for why the graph modes keep foreach.
@@ -344,13 +348,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             if (
                 self._explicit_muls_add
                 and shared_output is not None
-                and self.routed_output_transform is None
-                and self.routed_scaling_factor != 1.0
                 and fused_output.dtype in (torch.bfloat16, torch.float32)
-                and fused_output.shape == shared_output.shape
-                and fused_output.numel() > 0
-                and fused_output.is_contiguous()
-                and shared_output.is_contiguous()
             ):
                 return torch.ops.vllm.muls_add(fused_output, shared_output, self.routed_scaling_factor)
 
