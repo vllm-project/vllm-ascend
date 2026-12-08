@@ -1,4 +1,6 @@
+import hashlib
 import math
+import struct
 from abc import ABC, abstractmethod
 from typing import Any
 
@@ -37,6 +39,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     ReqMeta,
     RequestTracker,
     StoreLookupResult,
+    block_hash_to_bytes,
     infer_cache_transfer_granularity,
     infer_cacheable_group_ids,
     infer_group_block_sizes,
@@ -329,6 +332,11 @@ class BaseKVPoolScheduler(ABC):
             # whole token page rather than resume inside a compressed block.
             num_external_hit_tokens = self._floor_to_cache_transfer_granularity(num_external_hit_tokens)
 
+        if lookup_result.tail_key_hashes and num_external_hit_tokens != lookup_result.hit_length:
+            # The selected proof-keyed pages are valid for the original hit.
+            # A trimmed boundary needs its own lookup and load plan.
+            return 0, False
+
         if num_external_hit_tokens < num_computed_tokens:
             need_to_allocate = 0
         else:
@@ -352,6 +360,7 @@ class BaseKVPoolScheduler(ABC):
             can_load=process_hit_without_alloc,
             kvpool_store_skip_tokens=store_skip_tokens,
             tail_key_boundaries=lookup_result.tail_key_boundaries,
+            tail_key_hashes=lookup_result.tail_key_hashes,
         )
         logger.debug(
             "KV pool load spec created req=%s vllm_cached=%d kvpool_cached=%d "
@@ -950,6 +959,11 @@ class KVPoolScheduler(BaseKVPoolScheduler):
     def retain_blocks_for_save(self, req_meta: ReqMeta) -> None:
         """Retain checkpoint sources and live SWA blocks for the bulk save."""
         if req_meta.can_save and req_meta.event_id is None and self.cache_coordinator is not None:
+            request_and_blocks = self._unfinished_requests.get(req_meta.req_id)
+            if request_and_blocks is not None:
+                boundaries = {put.num_tokens for put in req_meta.boundary_puts or ()}
+                for boundary in sorted(boundaries):
+                    self._publish_proved_tail(request_and_blocks[0], req_meta, boundary)
             if tail := self._partial_tail_non_mamba_puts(req_meta):
                 req_meta.boundary_puts = [*tail, *(req_meta.boundary_puts or [])]
         self._in_flight_save_blocks.retain(
@@ -1030,6 +1044,67 @@ class KVPoolScheduler(BaseKVPoolScheduler):
                 puts.append(BoundaryPut(group_id, block_id, num_tokens))
         return puts
 
+    def _draft_proof_keys(self, request: Request, boundary: int) -> dict[int, bytes]:
+        coord = self.cache_coordinator
+        speculative = self.vllm_config.speculative_config
+        if (
+            coord is None
+            or not self.enable_partial_hash_hits
+            or speculative is None
+            or not speculative.disable_eagle_block_drop
+            or not speculative.disable_lookahead_block_hashes
+            or boundary <= 0
+            or boundary % self.hash_block_size
+        ):
+            return {}
+        span = self.vllm_config.num_prefill_lookahead_tokens
+        tokens = request.prompt_token_ids
+        index = boundary // self.hash_block_size - 1
+        if not span or tokens is None or boundary + span > len(tokens) or index >= len(request.block_hashes):
+            return {}
+        prefix = block_hash_to_bytes(request.block_hashes[index])
+        proof = hashlib.sha256(b"ascend-store-draft-proof-v1\0")
+        proof.update(struct.pack(">I", len(prefix)))
+        proof.update(prefix)
+        proof.update(struct.pack(">QI", boundary, span))
+        for token in tokens[boundary : boundary + span]:
+            proof.update(struct.pack(">Q", token))
+        result = {}
+        for group in coord.eagle_proof_margin_by_group:
+            digest = proof.copy()
+            digest.update(struct.pack(">I", group))
+            result[group] = digest.digest()
+        return result
+
+    def _publish_proved_tail(self, request: Request, meta: ReqMeta, boundary: int) -> None:
+        coord = self.cache_coordinator
+        assert coord is not None
+        keys = self._draft_proof_keys(request, boundary)
+        # On a chunked prefill boundary, the drafter reads the known inputs
+        # beyond the scheduled range. The scheduler tracks target progress;
+        # it does not add those lookahead inputs to num_computed_tokens.
+        if not keys or request.num_computed_tokens < boundary:
+            return
+        if not meta.boundary_puts or {
+            put.group_id
+            for put in meta.boundary_puts
+            if put.num_tokens == boundary and put.group_id in coord.mamba_group_ids
+        } != set(coord.mamba_group_ids):
+            return
+        puts = []
+        for group in self.cacheable_group_ids:
+            if group in coord.mamba_group_ids:
+                continue
+            page_index = (boundary - 1) // self.grouped_block_size[group]
+            group_blocks = meta.block_ids_by_group[group]
+            if page_index >= len(group_blocks) or group_blocks[page_index] == NULL_BLOCK_ID:
+                return
+            puts.append(BoundaryPut(group, group_blocks[page_index], boundary))
+        meta.boundary_puts.extend(puts)
+        if meta.boundary_put_hashes is None:
+            meta.boundary_put_hashes = {}
+        meta.boundary_put_hashes.update({(group, boundary): digest for group, digest in keys.items()})
+
     def register_finished_partial_tail(
         self,
         request: Request,
@@ -1071,6 +1146,7 @@ class KVPoolScheduler(BaseKVPoolScheduler):
             boundary_puts=mamba_puts,
         )
         req_meta.boundary_puts = [*self._partial_tail_non_mamba_puts(req_meta), *mamba_puts]
+        self._publish_proved_tail(request, req_meta, boundary_tokens)
         assert request.request_id not in self._finished_partial_tail_metas
         # This job has no normal save range. Pin only its exact boundary sources.
         self._in_flight_save_blocks.retain(req_meta, self._block_pool)
@@ -1098,9 +1174,26 @@ class KVPoolScheduler(BaseKVPoolScheduler):
             return None
         if self.client is None or self.client.closed:
             self.client = LookupKeyClient(self.vllm_config)
+        proof_args = {}
+        speculative = self.vllm_config.speculative_config
+        if (
+            not num_computed_tokens
+            and self.enable_partial_hash_hits
+            and speculative is not None
+            and speculative.disable_eagle_block_drop
+            and speculative.disable_lookahead_block_hashes
+        ):
+            draft_proofs = {
+                boundary: keys
+                for boundary in range(self.hash_block_size, token_len, self.hash_block_size)
+                if (keys := self._draft_proof_keys(request, boundary))
+            }
+            if draft_proofs:
+                proof_args = {"draft_proofs": draft_proofs}
         return self.client.lookup(
             token_len,
             request.block_hashes,
             self.kv_cache_group_ids,
             hbm_hit_tokens=num_computed_tokens,
+            **proof_args,
         )

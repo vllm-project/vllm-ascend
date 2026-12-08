@@ -158,11 +158,20 @@ class TestLookupKeyServer(unittest.TestCase):
         from msgspec import ValidationError
         from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 
-        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key import LookupKeyClient
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key import (
+            LOOKUP_WITH_PROOF_MSG,
+            LookupKeyClient,
+        )
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import StoreLookupResult, TailKeyBoundary
 
         module = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key"
-        for result in (StoreLookupResult(0), StoreLookupResult(32, (TailKeyBoundary(0, 36), TailKeyBoundary(1, 32)))):
+        boundaries = (TailKeyBoundary(0, 36), TailKeyBoundary(1, 32))
+        cases = (
+            (StoreLookupResult(0), False),
+            (StoreLookupResult(32, boundaries), False),
+            (StoreLookupResult(32, boundaries, {1: b"proof"}), True),
+        )
+        for result, accept_proof_keys in cases:
             with (
                 self.subTest(result=result),
                 patch(module + ".threading.Thread") as thread,
@@ -176,25 +185,34 @@ class TestLookupKeyServer(unittest.TestCase):
                 worker.lookup_scheduler.return_value = result
                 socket = make_socket.return_value
                 encoder = MsgpackEncoder()
-                socket.recv_multipart.side_effect = [
-                    [b"lookup", (48).to_bytes(4, "big"), *encoder.encode([0, 1]), bytes(4), *encoder.encode(["hash"])],
-                    [b"reset"],
-                    ZMQError("receive failed"),
-                ]
+                message = LOOKUP_WITH_PROOF_MSG if accept_proof_keys else b"lookup"
+                request = [message, (48).to_bytes(4, "big"), *encoder.encode([0, 1]), bytes(4)]
+                if accept_proof_keys:
+                    request.extend(encoder.encode({32: {1: b"proof"}}))
+                request.extend(encoder.encode(["hash"]))
+                socket.recv_multipart.side_effect = [request, [b"reset"], ZMQError("receive failed")]
                 poller.return_value.poll.return_value = [(socket, 1)]
                 LookupKeyServer(worker, config)
                 thread.call_args.kwargs["target"]()
                 response = socket.send_multipart.call_args_list[0].args[0]
-                self.assertEqual(
-                    MsgpackDecoder().decode(response),
-                    [result.hit_length, [list(b) for b in result.tail_key_boundaries]],
-                )
+                expected = [result.hit_length, [list(b) for b in result.tail_key_boundaries]]
+                if accept_proof_keys:
+                    expected.append(result.tail_key_hashes)
+                self.assertEqual(MsgpackDecoder().decode(response), expected)
                 socket.send_multipart.assert_called_with([b"\x01"])
                 worker.reset_store.assert_called_once_with()
                 client = LookupKeyClient(config)
                 socket.recv_multipart.side_effect = None
                 socket.recv_multipart.return_value = response
-                self.assertEqual(client.lookup(48, [b"hash"], [0, 1]), result)
+                self.assertEqual(
+                    client.lookup(
+                        48,
+                        [b"hash"],
+                        [0, 1],
+                        draft_proofs={32: {1: b"proof"}} if accept_proof_keys else None,
+                    ),
+                    result,
+                )
                 socket.recv_multipart.return_value = [b"\x00"]
                 with self.assertRaises(ValidationError):
                     client.lookup(48, [b"hash"])

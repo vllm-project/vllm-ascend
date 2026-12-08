@@ -735,7 +735,8 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
             index = boundary // self.token_database.hash_block_size - 1
             if index >= len(req_meta.block_hashes):
                 raise ValueError("Boundary state has no committed hash")
-            key = self.token_database._get_key_prefix(group) + block_hash_to_str(req_meta.block_hashes[index])
+            proof_hash = (req_meta.boundary_put_hashes or {}).get((group, boundary), req_meta.block_hashes[index])
+            key = self.token_database._get_key_prefix(group) + block_hash_to_str(proof_hash)
             page = self._get_block_size(group)
             addrs, sizes, _ = self._prepare_value(0, page, [], kv_cache_group_id=group, block_id=block)
             if not addrs or len(addrs) != len(sizes):
@@ -1195,6 +1196,7 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
                     skip_null_blocks=self._skip_null_blocks(req_meta, group_id),
                     chunk_filter=chunk_filter,
                     tail_key_boundary=tail_boundaries.get(group_id),
+                    tail_key_hash=(load_spec.tail_key_hashes or {}).get(group_id),
                 )
                 for start, end, key, _block_hash, block_id in token_iter:
                     addr, size, block_id = self._prepare_value(

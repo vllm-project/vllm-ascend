@@ -227,6 +227,55 @@ def test_partial_chunks_do_not_fold_hashes_into_page_keys(tail_key_boundary, tai
     assert chunks == [(0, 16, hashes[3], None), (16, 32, hashes[tail_hash_index], None)]
 
 
+@pytest.mark.parametrize("computed, mamba_groups, publishes", [(8, (1, 2), True), (7, (1, 2), False), (8, (1,), False)])
+def test_draft_proof_uses_completed_target_boundary(computed, mamba_groups, publishes):
+    scheduler = object.__new__(KVPoolScheduler)
+    scheduler.vllm_config = SimpleNamespace(
+        num_prefill_lookahead_tokens=1,
+        speculative_config=SimpleNamespace(disable_eagle_block_drop=True, disable_lookahead_block_hashes=True),
+    )
+    scheduler.cache_coordinator = SimpleNamespace(mamba_group_ids=[1, 2], eagle_proof_margin_by_group={0: 4})
+    scheduler.enable_partial_hash_hits = True
+    scheduler.hash_block_size = 4
+    scheduler.cacheable_group_ids = [0, 1, 2]
+    scheduler.grouped_block_size = [16, 16, 16]
+    request = SimpleNamespace(
+        num_computed_tokens=computed,
+        prompt_token_ids=list(range(10)),
+        block_hashes=[BlockHash(b"first"), BlockHash(b"second")],
+    )
+    req_meta = metadata.ReqMeta(
+        "checkpoint",
+        block_ids_by_group=[[8], [], []],
+        boundary_puts=[metadata.BoundaryPut(group, 10 + group, 8) for group in mamba_groups],
+    )
+
+    scheduler._publish_proved_tail(request, req_meta, 8)
+
+    if publishes:
+        assert req_meta.boundary_puts[-1] == metadata.BoundaryPut(0, 8, 8)
+        assert req_meta.boundary_put_hashes == {(0, 8): scheduler._draft_proof_keys(request, 8)[0]}
+        request.prompt_token_ids[8] += 1
+        assert req_meta.boundary_put_hashes[(0, 8)] != scheduler._draft_proof_keys(request, 8)[0]
+    else:
+        assert req_meta.boundary_put_hashes is None
+
+
+def test_explicit_proof_hash_only_replaces_final_page_key():
+    db = metadata.ChunkedTokenDatabase([metadata.KeyMetadata("model", 0, 0, 0, 0)], [16], None, hash_block_size=4)
+    db.cache_coordinator = Mock(cacheable_group_ids=[0])
+    hashes = [BlockHash(bytes([i + 1]) * 8) for i in range(6)]
+    proof = BlockHash(b"proof-key")
+    args = (20, hashes, [1, 2])
+    original = list(db.process_token_key_strings_with_block_ids(*args, tail_key_boundary=20))
+    proved = list(db.process_token_key_strings_with_block_ids(*args, tail_key_boundary=20, tail_key_hash=proof))
+    assert len(proved) == len(original) == 2
+    assert proved[0] == original[0]
+    assert proved[1] == (16, 32, db._get_key_prefix(0) + proof.hex(), proof, 2)
+    with pytest.raises(ValueError, match="logical boundary"):
+        list(db.process_token_key_strings_with_block_ids(*args, tail_key_hash=proof))
+
+
 @pytest.mark.parametrize(
     "completed, mamba_tails, publish, release_puts, main_puts",
     [
@@ -301,6 +350,7 @@ def test_partial_tail_non_mamba_puts_follow_upstream_eagle_drop(blocks, expected
 def finishing_tail():
     scheduler = object.__new__(KVPoolScheduler)
     scheduler.can_put = True
+    scheduler.vllm_config = SimpleNamespace(speculative_config=None)
     scheduler.enable_partial_hash_hits = True
     scheduler.cache_coordinator = SimpleNamespace(
         mamba_group_ids=[1],
@@ -363,6 +413,28 @@ def test_finished_partial_tail_pins_exact_sources_through_next_step(finishing_ta
     tracker.complete({req_meta.event_id: 1}, scheduler._block_pool)
     scheduler._block_pool.free_blocks.assert_called_once_with([50, 3])
     assert not tracker.has_pending_work()
+
+
+def test_finished_partial_tail_publishes_proof_from_shared_prompt(finishing_tail):
+    scheduler, request = finishing_tail
+    scheduler.hash_block_size = 4
+    scheduler.cache_coordinator.eagle_proof_margin_by_group = {0: 4}
+    scheduler.vllm_config = SimpleNamespace(
+        speculative_config=SimpleNamespace(
+            disable_eagle_block_drop=True,
+            disable_lookahead_block_hashes=True,
+        ),
+        num_prefill_lookahead_tokens=2,
+    )
+    request.prompt_token_ids = list(range(request.num_prompt_tokens))
+    tables = ([1, 2, 3, 4], [50])
+
+    assert scheduler.register_finished_partial_tail(request, tables, [(1, 50, 44)]) is False
+
+    req_meta = scheduler._finished_partial_tail_metas["tail"]
+    assert req_meta.boundary_put_hashes == {(0, 44): scheduler._draft_proof_keys(request, 44)[0]}
+    assert (0, 3, 44) in req_meta.boundary_puts
+    scheduler._block_pool.touch.assert_called_once_with([3, 50])
 
 
 @pytest.mark.parametrize("offloads", [[], [(1, 50, 68)], [(0, 3, 44)], [(1, 0, 44)]])
@@ -492,14 +564,15 @@ def test_aligned_boundary_put_uses_exact_state_without_positional_mamba_save(par
 
 
 @pytest.mark.parametrize(
-    "requires_exists, exists, expected_keys",
+    "requires_exists, exists, expected_keys, explicit",
     [
-        (True, [1, 0], ["g1-0202020202020202"]),
-        (True, [1, 1], []),
-        (False, [], ["g0-0101010101010101", "g1-0202020202020202"]),
+        (True, [1, 0], ["g1-0202020202020202"], False),
+        (True, [1, 1], [], False),
+        (False, [], ["g0-0101010101010101", "g1-0202020202020202"], False),
+        (False, [], ["g0-0101010101010101", "g1-70726f6f66"], True),
     ],
 )
-def test_boundary_put_reuses_backend_exists_policy_and_deduplicates(requires_exists, exists, expected_keys):
+def test_boundary_put_reuses_backend_exists_policy_and_deduplicates(requires_exists, exists, expected_keys, explicit):
     send = object.__new__(KVCacheStoreSendingThread)
     send.token_database = SimpleNamespace(hash_block_size=4, _get_key_prefix=lambda group: f"g{group}-")
     send.m_store = SimpleNamespace(
@@ -513,6 +586,7 @@ def test_boundary_put_reuses_backend_exists_policy_and_deduplicates(requires_exi
         "boundary",
         block_hashes=[BlockHash(bytes([1]) * 8), BlockHash(bytes([2]) * 8)],
         boundary_puts=[metadata.BoundaryPut(0, 1, 4), metadata.BoundaryPut(1, 2, 8), metadata.BoundaryPut(0, 1, 4)],
+        boundary_put_hashes={(1, 8): BlockHash(b"proof")} if explicit else None,
     )
     assert send._store_boundary_puts(req) is True
     if expected_keys:
