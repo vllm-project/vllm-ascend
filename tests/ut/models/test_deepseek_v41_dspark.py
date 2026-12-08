@@ -134,12 +134,14 @@ def test_target_exports_residual_entering_selected_layers(monkeypatch, num_layer
     torch.testing.assert_close(output, hidden + num_layers * (num_layers + 1) // 2)
 
 
-def test_v41_draft_routes_to_v41():
+@pytest.mark.parametrize("cache_dtype", ["auto", "int8"])
+def test_v41_draft_routes_to_v41(cache_dtype):
     from vllm_ascend.models.deepseek_v41.model import DeepseekV41SWAAttention
 
     draft_backend = SimpleNamespace()
 
-    def initialize_base(instance, **kwargs):
+    def initialize_base(instance, *, swa_packed_int8, **kwargs):
+        assert swa_packed_int8 is False
         torch.nn.Module.__init__(instance)
         instance.compress_ratio = 0
         instance.scale = 512**-0.5
@@ -147,7 +149,10 @@ def test_v41_draft_routes_to_v41():
 
     from vllm_ascend.attention.dsa_v41 import AscendDSAV41Impl
 
-    config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={}))
+    config = SimpleNamespace(
+        cache_config=SimpleNamespace(cache_dtype=cache_dtype),
+        compilation_config=SimpleNamespace(static_forward_context={}),
+    )
     with (
         patch.object(DeepseekV41SWAAttention, "__init__", initialize_base),
         # The draft is built under a PCP=1 config; is_pcp_enabled() reads the
@@ -163,9 +168,10 @@ def test_v41_draft_routes_to_v41():
             deepseek_v41_dspark_module.DeviceOperator,
             "get_dsv41_packed_cache_ops",
             return_value=draft_backend,
-        ),
+        ) as get_packed_cache_ops,
     ):
         draft = DeepseekV41DSparkAttention(vllm_config=config, prefix="mtp.0.self_attn")
+    get_packed_cache_ops.assert_called_once_with()
     assert type(draft.v41_impl) is AscendDSAV41Impl
     assert config.compilation_config.static_forward_context[draft.v41_layer_name] is draft
     assert draft.packed_cache_ops is draft_backend

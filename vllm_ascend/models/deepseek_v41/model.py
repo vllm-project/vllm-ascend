@@ -835,7 +835,7 @@ class DeepseekV41SWAAttention(nn.Module):
         reduce_results=True,
         *,
         use_yarn=False,
-        swa_packed_int8=False,
+        swa_packed_int8,
     ):
         super().__init__()
         self.layer_idx = int(prefix.split(".")[-2])
@@ -947,6 +947,7 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
             topk_indices_buffer=topk_indices_buffer,
             reduce_results=reduce_results,
             use_yarn=role.has_long_context,
+            # SWA-only target layers also call the INT8 MLA operator with ratio 0.
             swa_packed_int8=uses_int8_packed_cache(vllm_config.cache_config.cache_dtype),
         )
         block_size = vllm_config.cache_config.block_size

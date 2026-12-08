@@ -1916,6 +1916,12 @@ def test_int8_plans_keep_swa_replay_and_compressed_lengths_separate():
         assert args["compress_ratio"] == ratio
         assert args["max_seqlen_ori_kv"] == 5
         torch.testing.assert_close(args["seq_lens"], replay_lens)
-        torch.testing.assert_close(args["cmp_seq_lens"], seq_lens // ratio if ratio else None)
-        torch.testing.assert_close(args["cmp_residual"], seq_lens % ratio if ratio == 2 else None)
+        if ratio:
+            torch.testing.assert_close(args["cmp_seq_lens"], seq_lens // ratio)
+        else:
+            assert args["cmp_seq_lens"] is None
+        if ratio == 2:
+            torch.testing.assert_close(args["cmp_residual"], seq_lens % ratio)
+        else:
+            assert args["cmp_residual"] is None
         torch.testing.assert_close(plans[ratio], torch.full_like(plans[ratio], ratio))
