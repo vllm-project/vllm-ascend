@@ -1,0 +1,5 @@
+pr: 25150
+entries:
+  - category: bugfix
+    text: Fixed stalls during long-context prefills with cross-host pipeline parallelism on Ascend A3 when using Model Runner V2.
+    hardware: [A3]
