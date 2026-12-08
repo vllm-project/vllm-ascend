@@ -402,8 +402,10 @@ class AscendSFABackend(AttentionBackend):
     accept_output_buffer: bool = True
     # Current Ascend SFA preprocess and attention kernels require each main
     # cache component (NoPE / RoPE, or packed rows) to stay contiguous across
-    # blocks within its layer slice.
-    uses_contiguous_cache_components: ClassVar[bool] = True
+    # blocks within its layer slice, except block-strided GLM-5.3-Flash pages.
+    @classmethod
+    def uses_contiguous_cache_components(cls, spec: AttentionSpec | None = None) -> bool:
+        return not getattr(spec, "indexes_kv_by_block_stride", False)
 
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
@@ -429,7 +431,7 @@ class AscendSFABackend(AttentionBackend):
                 raise ValueError(
                     f"Invalid split SFA cache widths: nope={nope_dim}, rope={rope_dim}, head_size={spec.head_size}."
                 )
-            widths = (nope_dim, rope_dim)
+            widths = (nope_dim,) if rope_dim == 0 else (nope_dim, rope_dim)
         shapes = tuple((blocks, spec.num_kv_heads, tokens, width) for width in widths)
         return shapes, (spec.dtype,) * len(shapes)
 

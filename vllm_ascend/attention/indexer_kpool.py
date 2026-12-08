@@ -30,11 +30,17 @@ from vllm.v1.attention.backend import (
     MultipleOf,
 )
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.attention.context_parallel.sfa_dcp_utils import get_sfa_pcp_global_metadata
-from vllm_ascend.attention.utils import AscendCommonAttentionMetadata, has_requests_to_run_as_prefill
+from vllm_ascend.attention.utils import (
+    AscendCommonAttentionMetadata,
+    KVCacheRuntimeShapes,
+    has_requests_to_run_as_prefill,
+)
 from vllm_ascend.core.kv_cache_interface import (
     AscendIndexerKPoolTailSpec,
+    AscendMLAAttentionSpec,
     get_kv_cache_compression_ratio,
 )
 from vllm_ascend.device.hardware_profile import AttentionBackendFamily, get_current_hardware_profile
@@ -628,6 +634,35 @@ class AscendIndexerKPoolBackend(AttentionBackend):
     def get_builder_cls() -> type[AscendIndexerKPoolMetadataBuilder]:
         return AscendIndexerKPoolMetadataBuilder
 
+    @classmethod
+    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
+        return (KVCacheLayout.LBNHC,)
+
+    @staticmethod
+    def get_runtime_shapes_and_dtypes(
+        spec: AscendMLAAttentionSpec,
+        num_blocks: int,
+        kernel_block_size: int | None = None,
+    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
+        """Describe compressed indexer K (and optional scale) as [B, H, N, C]."""
+        if spec.num_kv_heads != 1:
+            raise ValueError(f"Indexer KPool cache requires one KV head, got {spec.num_kv_heads}.")
+        if kernel_block_size is not None and kernel_block_size % spec.tokens_per_state:
+            raise ValueError(
+                f"Indexer KPool kernel block size {kernel_block_size} must be divisible by "
+                f"compression ratio {spec.tokens_per_state}."
+            )
+        states = spec.get_num_kernel_states(kernel_block_size) if kernel_block_size is not None else spec.num_states
+        if states <= 0 or spec.num_states % states:
+            raise ValueError(f"Indexer KPool kernel states {states} must divide num_states {spec.num_states}.")
+        blocks = num_blocks * (spec.num_states // states)
+        shapes: list[tuple[int, ...]] = [(blocks, spec.num_kv_heads, states, spec.head_size)]
+        dtypes: list[torch.dtype] = [spec.dtype]
+        if getattr(spec, "scale_dim", 0):
+            shapes.append((blocks, spec.num_kv_heads, states, spec.scale_dim))
+            dtypes.append(spec.scale_dtype)
+        return tuple(shapes), tuple(dtypes)
+
     @staticmethod
     def get_kv_cache_shape(
         num_blocks: int,
@@ -798,6 +833,21 @@ class AscendIndexerKPoolTailBackend(AttentionBackend):
     @staticmethod
     def get_builder_cls() -> type[AscendIndexerKPoolTailMetadataBuilder]:
         return AscendIndexerKPoolTailMetadataBuilder
+
+    @classmethod
+    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
+        return (KVCacheLayout.LBNHC,)
+
+    @staticmethod
+    def get_runtime_shapes_and_dtypes(
+        spec: AscendIndexerKPoolTailSpec,
+        num_blocks: int,
+        kernel_block_size: int | None = None,
+    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
+        del kernel_block_size
+        if spec.num_kv_heads != 1:
+            raise ValueError(f"Indexer KPool tail cache requires one KV head, got {spec.num_kv_heads}.")
+        return ((num_blocks, spec.ring_capacity, 2 * spec.head_size),), (spec.dtype,)
 
     @staticmethod
     def get_kv_cache_shape(

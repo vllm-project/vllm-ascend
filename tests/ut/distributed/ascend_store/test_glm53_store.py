@@ -66,10 +66,12 @@ def make_glm53_caches(plan):
     # Match the runner's padded, aliased storage and 2 MiB NPU alignment.
     storage = {}
     alignment = 2 * 1024 * 1024
+    total_size = plan.kv_cache_tensors[0].size
+    buffer = np.zeros(total_size + alignment, dtype=np.uint8)
+    offset = -buffer.ctypes.data % alignment
+    backing = torch.from_numpy(buffer[offset : offset + total_size])
     for tensor in plan.kv_cache_tensors:
-        buffer = np.zeros(tensor.size + alignment, dtype=np.uint8)
-        offset = -buffer.ctypes.data % alignment
-        raw = torch.from_numpy(buffer[offset : offset + tensor.size])
+        raw = backing[tensor.offset : tensor.offset + plan.num_blocks * tensor.block_stride]
         for name in get_kv_cache_tensor_layers(tensor):
             storage[name] = raw
     caches = {}

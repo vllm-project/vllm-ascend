@@ -426,21 +426,26 @@ def get_glm5_next_kv_cache_config(
     if layout is None:
         raise ValueError("Expected GLM-Next cache groups.")
 
+    backing_size = get_glm5_next_pool_bytes_per_block(groups) * num_blocks
     tensors: list[KVCacheTensor] = []
+    offset = 0
 
-    def make_tensor(size: int, layer_names: list[str], page_size: int) -> KVCacheTensor:
-        return KVCacheTensor(
-            size=size,
+    def make_tensor(layer_names: list[str], page_size: int) -> KVCacheTensor:
+        nonlocal offset
+        tensor = KVCacheTensor(
+            size=backing_size,
             layers=layer_names,
-            offset=0,
+            offset=offset,
             layer_stride=0,
             block_stride=page_size,
         )
+        offset += page_size * num_blocks
+        return tensor
 
     # Layers in independent scheduler groups can reuse the same physical slot
-    # because their block IDs are allocated independently. A standard unpacked
-    # descriptor lets the existing model-runner allocator create one backing
-    # tensor per slot without a model-specific allocation path.
+    # because their block IDs are allocated independently. A single shared
+    # backing with per-slot offsets lets unified_allocate_kv_cache materialize
+    # all slots from one buffer.
     for slot in range(layout.main_slot_count):
         shared_by: list[str] = []
         if slot < len(layout.mla_names):
@@ -448,33 +453,15 @@ def get_glm5_next_kv_cache_config(
         for group in layout.mamba_groups:
             if slot < len(group.layer_names):
                 shared_by.append(group.layer_names[slot])
-        tensors.append(
-            make_tensor(
-                layout.main_page_size * num_blocks,
-                shared_by,
-                layout.main_page_size,
-            )
-        )
+        tensors.append(make_tensor(shared_by, layout.main_page_size))
 
     for group in layout.draft_groups:
         page_size = group.kv_cache_spec.page_size_bytes
         for layer_name in group.layer_names:
-            tensors.append(
-                make_tensor(
-                    page_size * num_blocks,
-                    [layer_name],
-                    page_size,
-                )
-            )
+            tensors.append(make_tensor([layer_name], page_size))
 
     for indexer_name, tail_name in zip(layout.indexer_names, layout.tail_names):
-        tensors.append(
-            make_tensor(
-                layout.small_page_size * num_blocks,
-                [indexer_name, tail_name],
-                layout.small_page_size,
-            )
-        )
+        tensors.append(make_tensor([indexer_name, tail_name], layout.small_page_size))
 
     return KVCacheConfig(
         num_blocks=num_blocks,

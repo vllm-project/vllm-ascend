@@ -11,6 +11,7 @@ from vllm.config import AttentionConfig
 from vllm.v1.kv_cache_interface import KVCacheTensor, MambaSpec, MLAAttentionSpec
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
+from vllm_ascend.attention.indexer_kpool import AscendIndexerKPoolBackend, AscendIndexerKPoolTailBackend
 from vllm_ascend.core.kv_cache_compat import (
     KVCacheGroupSpec,
     LegacyMambaSpec,
@@ -24,9 +25,9 @@ from vllm_ascend.models.glm5next.cache_config import (
     get_glm5_next_kv_cache_groups,
     get_glm5_next_pool_bytes_per_block,
 )
-from vllm_ascend.models.glm5next.cache_views import view_compressed_indexer_cache, view_kpool_tail_cache
 from vllm_ascend.models.glm5next.kda import Glm5NextLinearAttention
 from vllm_ascend.utils import get_kv_cache_tensor_layers, vllm_version_is
+from vllm_ascend.worker.v2.attn_utils import create_kv_cache_runtime_views
 
 
 @pytest.mark.parametrize("pool", [4, 16])
@@ -47,8 +48,9 @@ def test_platform_builder_accounts_for_both_glm_page_classes(pool, speculative_b
     }
     groups = get_glm5_next_kv_cache_groups(config, specs)
     physical = get_glm5_next_kv_cache_config(config, groups, num_blocks=1)
-    assert len({tensor.size for tensor in physical.kv_cache_tensors}) == 2
-    expected = sum(tensor.size for tensor in physical.kv_cache_tensors)
+    assert {tensor.size for tensor in physical.kv_cache_tensors} == {get_glm5_next_pool_bytes_per_block(groups)}
+    assert len({tensor.block_stride for tensor in physical.kv_cache_tensors}) == 2
+    expected = physical.kv_cache_tensors[0].size
     builder = resolve_obj_by_qualname(NPUPlatform.get_kv_cache_config_builder_cls(config))()
     config.cache_config.num_gpu_blocks_override = 7
     assert planning._pool_bytes_per_block_from_builder(builder, config, groups) == expected
@@ -166,14 +168,12 @@ def test_groups_share_block_ids_and_pack_two_page_classes(pool):
     assert plan.num_blocks == 20
     assert len(plan.kv_cache_tensors) == 2
     assert all(isinstance(tensor, KVCacheTensor) for tensor in plan.kv_cache_tensors)
-    assert {tensor.size for tensor in plan.kv_cache_tensors} == {
-        20 * layout.main_page_size,
-        20 * layout.small_page_size,
+    assert {tensor.size for tensor in plan.kv_cache_tensors} == {plan.num_blocks * bytes_per_block}
+    assert {tensor.block_stride for tensor in plan.kv_cache_tensors} == {
+        layout.main_page_size,
+        layout.small_page_size,
     }
-    assert all(
-        tensor.offset == 0 and tensor.layer_stride == 0 and tensor.block_stride == tensor.size // plan.num_blocks
-        for tensor in plan.kv_cache_tensors
-    )
+    assert all(tensor.layer_stride == 0 for tensor in plan.kv_cache_tensors)
 
     placements = {
         layer_name: tensor for tensor in plan.kv_cache_tensors for layer_name in get_kv_cache_tensor_layers(tensor)
@@ -182,7 +182,7 @@ def test_groups_share_block_ids_and_pack_two_page_classes(pool):
     indexer = placements[layout.indexer_names[0]]
     state = placements[layout.tail_names[0]]
     assert main.offset == 0
-    assert indexer.offset == 0
+    assert indexer.offset == 20 * layout.main_page_size
     assert state is indexer
     assert set(get_kv_cache_tensor_layers(main)) == {
         layout.mla_names[0],
@@ -227,6 +227,7 @@ def test_fp8_shared_pages_preserve_tail_rows_and_kernel_scale_alignment():
         scale_dim=1,
         scale_dtype=torch.float32,
         model_version="glm5_next",
+        indexes_kv_by_block_stride=True,
         tokens_per_state=4,
     )
     original_specs = dict(specs)
@@ -237,18 +238,30 @@ def test_fp8_shared_pages_preserve_tail_rows_and_kernel_scale_alignment():
     }
     plan = get_glm5_next_kv_cache_config(make_config(), groups, num_blocks=3)
     descriptor = next(tensor for tensor in plan.kv_cache_tensors if indexer_name in get_kv_cache_tensor_layers(tensor))
-    raw = torch.zeros(descriptor.size, dtype=torch.uint8)
-    (tail,) = view_kpool_tail_cache(tail_name, planned_specs[tail_name], raw, plan.num_blocks)
+    backing = torch.zeros(plan.kv_cache_tensors[0].size, dtype=torch.int8)
+    from vllm.v1.worker.utils import AttentionGroup
+
+    views = create_kv_cache_runtime_views(
+        plan,
+        backing,
+        [
+            AttentionGroup(AscendIndexerKPoolBackend, [indexer_name], planned_specs[indexer_name], 0),
+            AttentionGroup(AscendIndexerKPoolTailBackend, [tail_name], planned_specs[tail_name], 1),
+        ],
+        [128, planned_specs[tail_name].block_size],
+        {},
+    )
+    (tail,) = views[tail_name]
     page_rows = planned_specs[tail_name].page_size_bytes // (
         2 * planned_specs[tail_name].head_size * tail.element_size()
     )
     assert page_rows * tail.shape[-1] == tail.stride(0)
 
-    backend = SimpleNamespace(get_kv_cache_shape=lambda n, b, h, d: (n, b, h, d))
-    keys, scales = view_compressed_indexer_cache(indexer_name, planned_specs[indexer_name], raw, backend, 128)
-    page_bytes = descriptor.size // plan.num_blocks
+    keys, scales = views[indexer_name]
+    page_bytes = descriptor.block_stride
     assert keys.shape == (15, 32, 1, 128)
     assert scales.shape == (15, 32, 1, 1)
+    assert keys.data_ptr() == tail.data_ptr() == backing.data_ptr() + descriptor.offset
     assert keys.stride(0) == scales.stride(0) * scales.element_size() == page_bytes // 5
     assert scales.data_ptr() - keys.data_ptr() == 32 * 128
     assert page_bytes == 25600
@@ -285,7 +298,8 @@ def test_fp8_cache_budget_accounts_for_scales_tail_and_padding(block_size, looka
             config, groups, num_blocks=budget // get_glm5_next_pool_bytes_per_block(groups)
         )
         block_bytes = get_glm5_next_pool_bytes_per_block(groups)
-        assert sum(tensor.size for tensor in plan.kv_cache_tensors) == plan.num_blocks * block_bytes <= budget
+        assert {tensor.size for tensor in plan.kv_cache_tensors} == {plan.num_blocks * block_bytes}
+        assert plan.num_blocks * block_bytes <= budget
         bytes_per_block.append(block_bytes)
         capacities.append(plan.num_blocks)
 
@@ -352,9 +366,9 @@ def test_sliding_window_draft_caches_use_independent_physical_tensors():
     plan = get_glm5_next_kv_cache_config(
         config, groups, num_blocks=budget // get_glm5_next_pool_bytes_per_block(groups)
     )
-    assert plan.num_blocks * get_glm5_next_pool_bytes_per_block(groups) == sum(
-        tensor.size for tensor in plan.kv_cache_tensors
-    )
+    assert {tensor.size for tensor in plan.kv_cache_tensors} == {plan.num_blocks * get_glm5_next_pool_bytes_per_block(groups)}
+    spans = sorted((tensor.offset, tensor.offset + plan.num_blocks * tensor.block_stride) for tensor in plan.kv_cache_tensors)
+    assert all(prev_end == next_start for (_, prev_end), (next_start, _) in zip(spans, spans[1:]))
     tensor_layers = {tuple(get_kv_cache_tensor_layers(tensor)) for tensor in plan.kv_cache_tensors}
     assert all((name,) in tensor_layers for name in draft_names)
 
@@ -505,7 +519,7 @@ def test_worker_preserves_glm5_next_physical_pool_budget(monkeypatch, use_sparse
     else:
         plan = builder.get_kv_cache_config_from_groups(config, groups, budget // pool_bytes)
     assert plan.num_blocks * pool_bytes == required
-    assert sum(tensor.size for tensor in plan.kv_cache_tensors) == required
+    assert {tensor.size for tensor in plan.kv_cache_tensors} == {required}
 
 
 def test_glm5_next_collector_aligned_planner_characterization():
@@ -533,8 +547,8 @@ def test_glm5_next_collector_aligned_planner_characterization():
         ["model.layers.2.linear_attn"],
     ]
     assert [(t.size, t.block_stride, t.layer_stride, t.offset) for t in plan.kv_cache_tensors] == [
-        (4 * main_page, main_page, 0, 0),
-        (4 * 16384, 16384, 0, 0),
+        (4 * (main_page + 16384), main_page, 0, 0),
+        (4 * (main_page + 16384), 16384, 0, 4 * main_page),
     ]
 
 

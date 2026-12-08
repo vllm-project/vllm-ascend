@@ -5,10 +5,13 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm_ascend.attention.indexer_kpool import Glm5NextKPoolIndexerBackend
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
+from vllm.v1.worker.utils import AttentionGroup
+
+from vllm_ascend.attention.indexer_kpool import AscendIndexerKPoolBackend, Glm5NextKPoolIndexerBackend
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.models.glm5next.attention import Indexer
-from vllm_ascend.models.glm5next.cache_views import view_compressed_indexer_cache
+from vllm_ascend.worker.v2.attn_utils import create_kv_cache_runtime_views
 
 
 @pytest.mark.parametrize("dtype", ["mxfp4", "nvfp4"])
@@ -75,9 +78,23 @@ def test_key_and_scale_share_transferable_pages(blocks_per_page):
         indexes_kv_by_block_stride=True,
         page_size_padded=8192 * blocks_per_page,
     )
-    raw = torch.zeros(2 * spec.page_size_bytes, dtype=torch.uint8)
-    backend = SimpleNamespace(get_kv_cache_shape=lambda n, b, h, d: (n, b, h, d))
-    keys, scales = view_compressed_indexer_cache("indexer", spec, raw, backend, 128)
+    raw = torch.zeros(2 * spec.page_size_bytes, dtype=torch.int8)
+    config = KVCacheConfig(
+        num_blocks=2,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=2 * spec.page_size_bytes,
+                layers=["indexer"],
+                offset=0,
+                layer_stride=0,
+                block_stride=spec.page_size_bytes,
+            )
+        ],
+        kv_cache_groups=[],
+    )
+    keys, scales = create_kv_cache_runtime_views(
+        config, raw, [AttentionGroup(AscendIndexerKPoolBackend, ["indexer"], spec, 0)], [128], {}
+    )["indexer"]
     assert keys.shape == (2 * blocks_per_page, 32, 1, 128)
     assert scales.shape == (2 * blocks_per_page, 32, 1, 1)
     assert keys.stride(0) == scales.stride(0) * 2 == 8192
@@ -86,7 +103,9 @@ def test_key_and_scale_share_transferable_pages(blocks_per_page):
     # Simulate transporting a complete scheduler page, including all scales.
     destination = torch.zeros_like(raw)
     destination[: spec.page_size_bytes].copy_(raw[: spec.page_size_bytes])
-    k2, s2 = view_compressed_indexer_cache("destination", spec, destination, backend, 128)
+    k2, s2 = create_kv_cache_runtime_views(
+        config, destination, [AttentionGroup(AscendIndexerKPoolBackend, ["indexer"], spec, 0)], [128], {}
+    )["indexer"]
     torch.testing.assert_close(k2[:blocks_per_page], keys[:blocks_per_page])
     torch.testing.assert_close(s2[:blocks_per_page], scales[:blocks_per_page])
     assert torch.count_nonzero(k2[blocks_per_page:]) == 0

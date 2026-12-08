@@ -231,12 +231,14 @@ def test_glm52_53_unified_pool_supports_all_sfa_and_indexer_formats(
         if main_spec.uses_packed_sfa_main_cache:
             (packed_view,) = parts
             assert packed_view.shape == (3, 4, 1, main_width)
+        elif rope_dim == 0:
+            (nope_view,) = parts
+            assert nope_view.shape == (3, 4, 1, nope_dim)
         else:
             nope_view, rope_view = parts
             assert nope_view.shape == (3, 4, 1, nope_dim)
             assert rope_view.shape == (3, 4, 1, rope_dim)
-            if rope_dim > 0:
-                assert rope_view.data_ptr() == nope_view.data_ptr() + nope_view.nbytes
+            assert rope_view.data_ptr() == nope_view.data_ptr() + nope_view.nbytes
 
     for idx_name in ("model.layers.0.self_attn.indexer.k_cache", "model.layers.1.self_attn.indexer.k_cache"):
         idx_parts = caches[idx_name]
@@ -524,7 +526,6 @@ def test_glm_with_flash_attention_draft_uses_unified_pool(
     "scenario",
     [
         "deepseek_v3",
-        "glm5_next_text",
         "store_on_host",
         "kvpp",
         "blhnc_non_dense_main",
@@ -537,7 +538,7 @@ def test_specialized_or_incompatible_layouts_route_to_legacy_allocator(monkeypat
 
     from vllm_ascend.attention import fa_v1
 
-    model_type = scenario if scenario in ("deepseek_v3", "glm5_next_text") else "glm_moe_dsa"
+    model_type = "deepseek_v3" if scenario == "deepseek_v3" else "glm_moe_dsa"
     layout = KVCacheLayout.BLHNC if scenario == "blhnc_non_dense_main" else KVCacheLayout.LBNHC
     runtime = _make_glm_runtime(model_type=model_type, layout=layout, enable_kvpp=(scenario == "kvpp"))
     main = AscendMLAAttentionSpec(

@@ -6,11 +6,29 @@ import pytest
 import torch
 import torch_npu  # noqa: F401
 
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
+from vllm.v1.worker.utils import AttentionGroup
+
+from vllm_ascend.attention.indexer_kpool import AscendIndexerKPoolBackend
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.models.glm5next.cache_views import view_compressed_indexer_cache
 from vllm_ascend.ops.triton.glm5_next_cann_keypool import write_keypool_caches
+from vllm_ascend.worker.v2.attn_utils import create_kv_cache_runtime_views
+
+
+def _view_compressed_indexer_cache(name, spec, raw, kernel_block_size):
+    num_blocks = raw.numel() // spec.page_size_bytes
+    config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[
+            KVCacheTensor(size=raw.numel(), layers=[name], offset=0, layer_stride=0, block_stride=spec.page_size_bytes)
+        ],
+        kv_cache_groups=[],
+    )
+    return create_kv_cache_runtime_views(
+        config, raw, [AttentionGroup(AscendIndexerKPoolBackend, [name], spec, 0)], [kernel_block_size], {}
+    )[name]
 
 pytestmark = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A3, reason="Requires Ascend A3")
 
@@ -30,11 +48,10 @@ def test_int8_key_scale_write_preserves_padding_and_invalid_slots(use_graph):
         indexes_kv_by_block_stride=True,
         page_size_padded=8192,
     )
-    raw = torch.full((2 * spec.page_size_bytes,), 77, dtype=torch.uint8, device="npu")
+    raw = torch.full((2 * spec.page_size_bytes,), 77, dtype=torch.int8, device="npu")
     expected_raw = raw.clone()
-    backend = SimpleNamespace(get_kv_cache_shape=lambda n, b, h, d: (n, b, h, d))
-    cache, scales = view_compressed_indexer_cache("test", spec, raw, backend, 128)
-    expected_cache, expected_scales = view_compressed_indexer_cache("expected", spec, expected_raw, backend, 128)
+    cache, scales = _view_compressed_indexer_cache("test", spec, raw, 128)
+    expected_cache, expected_scales = _view_compressed_indexer_cache("expected", spec, expected_raw, 128)
     pooled = torch.arange(6 * 128, device="npu").reshape(6, 128).remainder(127).to(torch.int8)
     pooled[1].zero_()
     pooled_scales = torch.tensor([1, 0.125, 0.25, 0.5, 2, 4], dtype=torch.float16, device="npu")
@@ -93,9 +110,8 @@ def test_int8_operator_reads_managed_pages(use_graph):
         indexes_kv_by_block_stride=True,
         page_size_padded=8192,
     )
-    raw = torch.zeros(20 * spec.page_size_bytes, dtype=torch.uint8, device="npu")
-    backend = SimpleNamespace(get_kv_cache_shape=lambda n, b, h, d: (n, b, h, d))
-    keys, scales = view_compressed_indexer_cache("operator", spec, raw, backend, 128)
+    raw = torch.zeros(20 * spec.page_size_bytes, dtype=torch.int8, device="npu")
+    keys, scales = _view_compressed_indexer_cache("operator", spec, raw, 128)
     torch.manual_seed(1024)
     keys.copy_(torch.randint(-127, 128, keys.shape, device="npu", dtype=torch.int8))
     scales.copy_(torch.rand(scales.shape, device="npu") * 0.01 + 0.001)
