@@ -51,7 +51,6 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant import (
     TURBOQUANT_CACHE_DTYPE,
 )
 from vllm_ascend.quantization.methods.kv_cache.turboquant import cache as tq_cache
-from vllm_ascend.utils import vllm_version_is
 
 
 @pytest.fixture(autouse=True)
@@ -74,7 +73,7 @@ def generic_specs():
 
 
 def builder_inputs(specs):
-    return specs if vllm_version_is("0.34.0") else make_layer_cache_configs(specs)
+    return make_layer_cache_configs(specs)
 
 
 def test_kimi_k31_grouping_precedes_generic_hybrid_promotion(monkeypatch):
@@ -89,7 +88,7 @@ def test_kimi_k31_grouping_precedes_generic_hybrid_promotion(monkeypatch):
     inputs = builder_inputs(specs)
     with pytest.raises(ValueError, match="requires the hybrid KV cache manager"):
         AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, inputs)
-    expected_kwargs = {} if vllm_version_is("0.34.0") else {"layer_configs": inputs}
+    expected_kwargs = {"layer_configs": inputs}
     paired.assert_called_once_with(runtime, specs, **expected_kwargs)
     promote.assert_not_called()
 
@@ -106,12 +105,9 @@ def test_kimi_k31_builder_uses_paired_grouping_and_pool_accounting(monkeypatch):
     builder = AscendKVCacheConfigBuilder()
     inputs = builder_inputs(specs)
     resolved = builder.get_kv_cache_groups(runtime, inputs)
-    expected_kwargs = {} if vllm_version_is("0.34.0") else {"layer_configs": inputs}
+    expected_kwargs = {"layer_configs": inputs}
     paired.assert_called_once_with(runtime, specs, **expected_kwargs)
-    if vllm_version_is("0.34.0"):
-        assert resolved is groups
-    else:
-        assert [get_group_layer_layouts(group) for group in resolved] == [{"layer.a": specs["layer.a"]}]
+    assert [get_group_layer_layouts(group) for group in resolved] == [{"layer.a": specs["layer.a"]}]
     assert builder._get_pool_bytes_per_block(runtime, resolved) == 14487552
     pool.assert_called_once_with(groups)
 
@@ -173,12 +169,9 @@ def test_layerwise_offload_budget_uses_one_block_backing(monkeypatch, backend, s
     builder = AscendKVCacheConfigBuilder()
     spec = generic_specs()["layer.a"]
     layers = {f"model.layers.{layer}.attn": spec for layer in range(4)}
-    if vllm_version_is("0.34.0"):
-        groups = [KVCacheGroupSpec(list(layers), spec)]
-    else:
-        from vllm.v1.kv_cache_interface import KVCacheGroup
+    from vllm.v1.kv_cache_interface import KVCacheGroup
 
-        groups = [KVCacheGroup.from_layers(make_layer_cache_configs(layers))]
+    groups = [KVCacheGroup.from_layers(make_layer_cache_configs(layers))]
     rules = {FullAttentionSpec: True}
     kwargs = {} if supported_backends is None else {"supported_backends": supported_backends}
     policy = cache_planner.CacheReusePolicy(spec_reuse_rules=rules, **kwargs)
@@ -207,10 +200,7 @@ def test_glm_next_layout_takes_precedence_over_ascend_grouping(monkeypatch):
     monkeypatch.setattr(builder_module, "get_glm5_next_kv_cache_groups", glm_mock)
     monkeypatch.setattr(builder_module, "group_and_unify_kv_cache_specs", ascend_mock)
     result = AscendKVCacheConfigBuilder().get_kv_cache_groups(make_runtime(), builder_inputs(specs))
-    if vllm_version_is("0.34.0"):
-        assert result is sentinel
-    else:
-        assert [get_group_layer_layouts(group) for group in result] == [{"layer.a": specs["layer.a"]}]
+    assert [get_group_layer_layouts(group) for group in result] == [{"layer.a": specs["layer.a"]}]
     ascend_mock.assert_not_called()
 
 
@@ -265,15 +255,10 @@ def test_core_applies_capacity_and_converges_worker_layouts(monkeypatch, overrid
     spec = LegacyMLAAttentionSpec(
         block_size=16, num_kv_heads=1, head_size=16, dtype=torch.bfloat16, model_version="deepseek_v4"
     )
-    if vllm_version_is("0.34.0"):
-        uniform = UniformTypeKVCacheSpecs.from_specs({"target": spec})
-        groups = [KVCacheGroupSpec(["target"], uniform)]
-        specs = {"target": uniform}
-    else:
-        from vllm.v1.kv_cache_interface import KVCacheGroup
+    from vllm.v1.kv_cache_interface import KVCacheGroup
 
-        specs = make_layer_cache_configs({"target": spec})
-        groups = [KVCacheGroup.from_layers(specs)]
+    specs = make_layer_cache_configs({"target": spec})
+    groups = [KVCacheGroup.from_layers(specs)]
     monkeypatch.setattr(upstream_builder_module, "get_kv_cache_config_builder", lambda _: builder)
     if hasattr(kv_cache_planning, "get_kv_cache_config_builder"):
         monkeypatch.setattr(kv_cache_planning, "get_kv_cache_config_builder", lambda _: builder)
