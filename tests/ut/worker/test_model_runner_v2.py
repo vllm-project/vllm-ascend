@@ -2204,34 +2204,12 @@ def _c8_packet(ratio: int, k_dim: int = 64, v_dim: int = 64, num_pages: int = 2)
     return raw, views, layer, runner, pitch
 
 
-def test_fill_c8_mxfp_v_scale_caches_fills_and_registers():
-    layer = _c8_mxfp_layer()
-    v_scale = torch.zeros(mxfp_v_scale_cache_shape(2, 128, 2, 64), dtype=torch.uint8)
-    layer.kv_cache = (MagicMock(), MagicMock(), MagicMock(), v_scale)
-    runner = _c8_mxfp_runner({"attn": layer})
-
-    runner._fill_c8_mxfp_v_scale_caches()
-
-    assert len(runner._c8_mxfp_v_scale_caches) == 1
-    entry = runner._c8_mxfp_v_scale_caches[0]
-    assert isinstance(entry, C8VScaleCacheEntry)
-    assert entry.value_scale is layer.v_cache_scale
-    assert entry.value_scale_cache is v_scale
-    assert entry.kernel_blocks_per_page == 1
-    assert entry.value_scale_cpu.device.type == "cpu"
-    assert torch.equal(entry.value_scale_cpu, layer.v_cache_scale)
-    assert torch.equal(v_scale[0, :, :, 0, :, 0].reshape(-1), layer.v_cache_scale)
-    # Fill only prepares the entries; wrapper assembly happens later in
-    # _init_kv_zero_meta.
-    assert not hasattr(runner, "kv_block_zeroer")
-
-
 def test_fill_c8_mxfp_v_scale_caches_registers_only_page_owners():
-    shape = mxfp_v_scale_cache_shape(2, 128, 2, 64)
-    backing = torch.zeros((2, *shape), dtype=torch.uint8)
+    backing = torch.zeros((2, *mxfp_v_scale_cache_shape(2, 128, 2, 64)), dtype=torch.uint8)
     first, second, alias = (_c8_mxfp_layer() for _ in range(3))
     first.kv_cache = (None, None, None, backing[0])
     second.kv_cache = (None, None, None, backing[1])
+    second.v_cache_scale.fill_(17)
     alias.kv_sharing_target_layer_name = "first"
     alias.kv_cache = first.kv_cache
     alias.v_cache_scale.fill_(42)
@@ -2240,10 +2218,15 @@ def test_fill_c8_mxfp_v_scale_caches_registers_only_page_owners():
     runner._fill_c8_mxfp_v_scale_caches()
 
     entries = runner._c8_mxfp_v_scale_caches
-    assert len(entries) == 2
-    assert entries[0].value_scale is first.v_cache_scale
-    assert entries[1].value_scale is second.v_cache_scale
-    assert torch.equal(backing[0], backing[1])
+    for entry, layer in zip(entries, (first, second), strict=True):
+        assert isinstance(entry, C8VScaleCacheEntry)
+        assert entry.value_scale is layer.v_cache_scale
+        assert entry.value_scale_cache is layer.kv_cache[3]
+        assert entry.kernel_blocks_per_page == 1
+        assert entry.value_scale_cpu.device.type == "cpu"
+        assert torch.equal(entry.value_scale_cpu, layer.v_cache_scale)
+        assert torch.equal(entry.value_scale_cache[0, :, :, 0, :, 0].reshape(-1), layer.v_cache_scale)
+    assert not hasattr(runner, "kv_block_zeroer")
 
 
 def test_fill_c8_mxfp_v_scale_caches_skips_non_c8_layers():

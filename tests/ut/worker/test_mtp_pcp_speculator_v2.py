@@ -504,11 +504,11 @@ def test_non_pcp_propose_handles_target_graph_padding(mode, query_ends):
         assert draft is target
 
 
-@pytest.mark.parametrize("pcp_enabled", [False, True])
-@pytest.mark.parametrize("mismatch", ["tokens", "uniform"])
+@pytest.mark.parametrize("mismatch", [None, "tokens", "uniform"], ids=["no-pcp", "tokens", "uniform"])
 @pytest.mark.parametrize("dummy_run", [False, True])
 @pytest.mark.parametrize("skip_drafts", [False, True])
-def test_propose_renegotiates_pcp_draft_dp_sync(pcp_enabled, mismatch, dummy_run, skip_drafts) -> None:
+def test_propose_renegotiates_pcp_draft_dp_sync(mismatch, dummy_run, skip_drafts) -> None:
+    pcp_enabled = mismatch is not None
     speculator = object.__new__(AscendMTPSpeculator)
     speculator.enable_adaptive_verification = False
     speculator.speculative_config = SimpleNamespace(enforce_eager=False)
@@ -532,8 +532,8 @@ def test_propose_renegotiates_pcp_draft_dp_sync(pcp_enabled, mismatch, dummy_run
             dispatch_cg_and_sync_dp(
                 None,
                 16,
-                128 if pcp_enabled and mismatch == "tokens" else 64,
-                None if pcp_enabled and mismatch == "uniform" else 4,
+                128 if mismatch == "tokens" else 64,
+                None if mismatch == "uniform" else 4,
                 dp_size=2,
                 dp_rank=0,
                 need_eager=True,
