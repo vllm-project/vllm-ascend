@@ -28,7 +28,7 @@ class LayerLoadCompletion:
     before any producer record. Each signal is kept for the worker lifetime
     and reused only for that layer in subsequent steps. The receiver records
     it after synchronous GET completes, then waits for the load gate recorded
-    after the consumer wait (and automatic reset). Draining receiver tasks
+    after the consumer wait and explicit stream-ordered reset. Draining receiver tasks
     therefore makes the layer's signal safe to reuse in the next step.
     Only the receiver blocks on this acknowledgement; model dispatch does not.
     """
@@ -50,6 +50,7 @@ class LayerLoadCompletion:
         try:
             stream = torch.npu.current_stream()
             self.done.wait(stream)
+            self.done.reset(stream)
             self.load_gate.record(stream)
         except Exception:
             abort_npu_load_protocol("consumer wait/acknowledgement submission")

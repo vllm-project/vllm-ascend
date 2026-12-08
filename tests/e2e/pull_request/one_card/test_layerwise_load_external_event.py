@@ -7,6 +7,7 @@ signals across steps. Also cover record submission before the consumer wait.
 """
 
 import multiprocessing
+import queue
 import threading
 
 import pytest
@@ -26,40 +27,58 @@ def _run_layer_event_pipeline(result_queue: multiprocessing.Queue, num_layers: i
     compute_stream = torch.npu.current_stream()
     signals = LayerLoadSignalPool(num_layers)
     kv = torch.zeros(num_layers, device="npu", dtype=torch.int32)
-    observed = torch.empty_like(kv)
+    observed = torch.empty((NUM_STEPS, num_layers), device="npu", dtype=torch.int32)
     torch.npu.synchronize()
+    pending = queue.Queue()
+    errors = []
 
-    results = []
+    def load():
+        torch.npu.set_device(0)
+        while True:
+            task = pending.get()
+            if task is None:
+                return
+            completions, step, first_recorded, consumed = task
+            try:
+                for layer, completion in enumerate(completions):
+                    with torch.npu.stream(completion.producer_stream):
+                        kv[layer].fill_(step * num_layers + layer + 1)
+                    completion.record()
+                    if layer == 0:
+                        first_recorded.set()
+                    assert completion.load_gate.wait(timeout=THREAD_TIMEOUT_SECONDS)
+            except BaseException as error:
+                errors.append(repr(error))
+                return
+            finally:
+                consumed.set()
+
+    producer = threading.Thread(target=load, daemon=True)
+    producer.start()
     for step in range(NUM_STEPS):
         completions = [signals.create_completion(layer, AttentionLoadGate()) for layer in range(num_layers)]
         first_recorded = threading.Event()
-
-        def load(completions=completions, step=step, first_recorded=first_recorded):
-            torch.npu.set_device(0)
-            for layer, completion in enumerate(completions):
-                with torch.npu.stream(completion.producer_stream):
-                    kv[layer].fill_(step * num_layers + layer + 1)
-                completion.record()
-                if layer == 0:
-                    first_recorded.set()
-                assert completion.load_gate.wait(timeout=THREAD_TIMEOUT_SECONDS)
-
-        producer = threading.Thread(target=load)
+        consumed = threading.Event()
+        task = (completions, step, first_recorded, consumed)
         if producer_first:
-            producer.start()
+            pending.put(task)
             assert first_recorded.wait(timeout=THREAD_TIMEOUT_SECONDS)
         # Neither layer hook may block the host waiting for a GET or record.
         # This must also work when every consumer runs before the producer.
         for layer, completion in enumerate(completions):
             completion.wait()
-            observed[layer].copy_(kv[layer])
+            observed[step, layer].copy_(kv[layer])
         if not producer_first:
-            producer.start()
-        compute_stream.synchronize()
-        producer.join(timeout=THREAD_TIMEOUT_SECONDS)
-        assert not producer.is_alive()
-        results.append(observed.cpu().tolist())
-    result_queue.put(results)
+            pending.put(task)
+        # Match receiver task draining, without an extra per-step device/stream
+        # synchronize or host readback that can hide event reuse races.
+        assert consumed.wait(timeout=THREAD_TIMEOUT_SECONDS)
+        assert not errors, errors
+    pending.put(None)
+    producer.join(timeout=THREAD_TIMEOUT_SECONDS)
+    assert not producer.is_alive()
+    compute_stream.synchronize()
+    result_queue.put(observed.cpu().tolist())
 
 
 @pytest.mark.parametrize("num_layers", [2, 4])

@@ -48,6 +48,7 @@ def test_compute_wait_precedes_ack_without_host_synchronization(monkeypatch):
     calls = []
     done = Mock()
     done.wait.side_effect = lambda stream: calls.append(("wait", stream))
+    done.reset.side_effect = lambda stream: calls.append(("reset", stream))
     load_gate = Mock()
     load_gate.record.side_effect = lambda stream: calls.append(("gate", stream))
     monkeypatch.setattr(load_completion.torch.npu, "current_stream", lambda: "compute")
@@ -57,7 +58,7 @@ def test_compute_wait_precedes_ack_without_host_synchronization(monkeypatch):
     completion.wait()
     completion.record()
 
-    assert calls == [("wait", "compute"), ("gate", "compute")]
+    assert calls == [("wait", "compute"), ("reset", "compute"), ("gate", "compute")]
     done.record.assert_called_once_with("load")
     done.synchronize.assert_not_called()
     load_gate.wait.assert_not_called()
@@ -87,11 +88,11 @@ def test_receiver_waits_for_consumption_before_finishing_task():
     assert receiver.request_queue.unfinished_tasks == 0
 
 
-@pytest.mark.parametrize("operation", ["wait", "acknowledgement"])
+@pytest.mark.parametrize("operation", ["wait", "reset", "acknowledgement"])
 def test_consumer_event_failure_terminates_worker_without_retry(monkeypatch, operation):
     done = Mock()
     load_gate = Mock()
-    failing_call = done.wait if operation == "wait" else load_gate.record
+    failing_call = {"wait": done.wait, "reset": done.reset, "acknowledgement": load_gate.record}[operation]
     failing_call.side_effect = RuntimeError("injected consumer Event failure")
     monkeypatch.setattr(load_completion.torch.npu, "current_stream", lambda: "compute")
     completion = load_completion.LayerLoadCompletion(done, "load", load_gate)
@@ -106,7 +107,7 @@ def test_consumer_event_failure_terminates_worker_without_retry(monkeypatch, ope
     terminate.assert_called_once_with(1)
     done.wait.assert_called_once_with("compute")
     done.record.assert_not_called()
-    if operation == "wait":
+    if operation in ("wait", "reset"):
         load_gate.record.assert_not_called()
 
 
