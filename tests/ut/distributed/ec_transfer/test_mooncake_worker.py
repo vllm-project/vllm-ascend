@@ -580,7 +580,6 @@ def test_capacity_boundaries_preserve_delivery_and_reclaim_budgets(independent, 
 @pytest.mark.parametrize("independent", [False, True])
 @pytest.mark.parametrize("store_only", [False, True])
 def test_only_required_waves_wait_for_a_previous_put_lease(independent, store_only):
-    timeout = 15
     worker, backend, store = _make_capacity_worker(768, independent)
     pool = worker._producer_memory
     pushes = [_make_push("first", 512), _make_push("second", 512)]
@@ -597,8 +596,7 @@ def test_only_required_waves_wait_for_a_previous_put_lease(independent, store_on
 
     def put(keys, *args):
         put_started.set()
-        # Keep the lease live until the test releases it in the finally block.
-        finish_put.wait()
+        assert finish_put.wait(3)
         return [0] * len(keys)
 
     store.batch_put_from_multi_buffers.side_effect = put
@@ -612,21 +610,21 @@ def test_only_required_waves_wait_for_a_previous_put_lease(independent, store_on
         with patch.object(pool._space_available, "wait", side_effect=wait), ThreadPoolExecutor(1) as executor:
             future = executor.submit(worker._push_batch, pushes)
             try:
-                assert put_started.wait(timeout)
+                assert put_started.wait(3)
                 if store_only:
-                    future.result(timeout=timeout)
+                    future.result(timeout=1)
                     assert not waiting.is_set()
                     worker._notify_completions.assert_called_once()
                     assert list(backend._pending) == [pushes[0].spec.mm_hash]
                 else:
-                    assert waiting.wait(timeout) and not future.done()
+                    assert waiting.wait(3) and not future.done()
                     worker._notify_completions.assert_not_called()
                 worker._transfer.write.assert_called_once()
                 assert pool._allocator._free == []
             finally:
                 finish_put.set()
-            future.result(timeout=timeout)
-        backend._executor.submit(lambda: None).result(timeout=timeout)
+            future.result(timeout=3)
+        backend._executor.submit(lambda: None).result(timeout=3)
         backend.reap()
         assert worker._transfer.write.call_count == (1 if store_only else 2)
         worker._producer_pushes.fail.assert_not_called()
