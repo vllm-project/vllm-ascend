@@ -1,0 +1,4 @@
+pr: 25144
+entries:
+  - category: bugfix
+    text: Fixed reduced speculative token acceptance when masked sliding-window cache pages contain non-finite values in Model Runner V2.
