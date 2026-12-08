@@ -130,7 +130,6 @@ def test_scale_down_uses_backend_specific_physical_expert_ids(mega_moe):
         physical_to_logical_map=torch.empty(1, 16),
         logical_replica_count=torch.empty(1, 3),
         model=SimpleNamespace(moe_layers=[layer]),
-        _commit_eplb_maps=Mock(),
     )
     sentinel = object.__new__(WorkerSentinel)
     model_config, load_config = object(), object()
@@ -141,7 +140,7 @@ def test_scale_down_uses_backend_specific_physical_expert_ids(mega_moe):
     with (
         patch.object(sentinel_module, "mark_dead_expert_slots_inplace"),
         patch.object(sentinel_module, "redistribute_expert_placement", return_value={(0, 1)}),
-        patch("vllm.distributed.eplb.eplb_state._commit_eplb_maps", create=True),
+        patch.object(sentinel_module, "_commit_eplb_maps"),
         patch.object(sentinel_module, "reload_experts_from_disk") as reload_experts,
         patch.object(sentinel_module, "refresh_model_routing_tables"),
         patch.object(sentinel_module, "get_ep_group", return_value=SimpleNamespace(world_size=4)),
