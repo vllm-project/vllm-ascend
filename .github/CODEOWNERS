@@ -229,7 +229,7 @@
 # /vllm_ascend/models/__init__.py
 # /vllm_ascend/models/common/
 # /vllm_ascend/models/layer/
-# /vllm_ascend/models/qwen4_exp/
+/vllm_ascend/models/qwen4_exp/ @shaopeng-666
 /vllm_ascend/models/qwen4_exp/model.py @QwertyJack
 /vllm_ascend/models/qwen4_exp/model_state.py @QwertyJack
 /vllm_ascend/models/qwen4_exp/ple.py @QwertyJack
