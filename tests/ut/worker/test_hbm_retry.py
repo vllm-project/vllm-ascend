@@ -131,6 +131,8 @@ def test_retry_classifies_before_device_reset(decision):
     elif decision is None:
         ns["classify_uce_after_stop"].side_effect = RuntimeError("classification failed")
     sentinel._release_kv_transfer_resources = Mock()
+    ns["torch"].distributed.PrefixStore.return_value.multi_get.return_value = [json.dumps((decision == b"kv", True))]
+    ns["_agree_retry"].side_effect = [decision, b"normal"]
     sentinel.worker.model_runner = NS(kv_caches=[])
     sentinel.device = NS(index=0)
     request = NS(

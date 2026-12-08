@@ -372,8 +372,6 @@ class WorkerSentinel(GPUWorkerSentinel):
             NPUPlatform.set_device(self.device)
             torch_npu.npu.stop_device(self.device.index)
             self.prefix_reset_required = classify_uce_after_stop(self.worker.model_runner.kv_caches, self.device)
-            if self.prefix_reset_required:
-                self._release_kv_transfer_resources(timeout.total_seconds())
             report = json.dumps((self.prefix_reset_required, bool(params.get("abort"))))
         except HbmUceNonKvFault:
             report = "non_kv"
@@ -394,6 +392,24 @@ class WorkerSentinel(GPUWorkerSentinel):
             raise HbmUceUnrecoverableFault("Non-KV UCE repair completed; engine restart required")
         if decision not in (b"normal", b"kv"):
             raise RuntimeError(f"HBM retry classification failed: {decision.decode()}")
+        if decision == b"kv":
+            self._prepare_dp_transfers(store, dp_rank, local_size, rank_key, members, timeout)
+
+    def _prepare_dp_transfers(self, store, dp_rank, local_size, rank_key, members, timeout) -> None:
+        """Release transfers on every worker of an affected DP before any rank restarts."""
+        reports = store.multi_get([f"{dp_rank}/{rank}" for rank in range(local_size)])
+        self.prefix_reset_required = any(json.loads(report)[0] for report in reports)
+        ready_store = torch.distributed.PrefixStore("transfers/", store)
+        try:
+            if self.prefix_reset_required:
+                self._release_kv_transfer_resources(timeout.total_seconds())
+        except Exception as exc:
+            ready_store.compare_set("decision", "", f"Worker {rank_key}: {exc}")
+            raise
+        # Classification is complete, but a peer can still fail transport teardown.
+        decision = _agree_retry(ready_store, rank_key, members, "[false,false]", timeout)
+        if decision != b"normal":
+            raise RuntimeError(f"KV transfer teardown failed: {decision.decode()}")
 
     def _release_kv_transfer_resources(self, timeout: float) -> None:
         """Release clients before their shared engine, retaining regions for registration."""

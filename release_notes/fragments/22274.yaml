@@ -7,7 +7,7 @@ entries:
       affected DPs release cancelled-batch blocks and discard cached prefixes.
       Non-KV faults require an engine restart. Workers report faults before
       device reset, which waits for a coordinated recovery command.
-      Only workers with confirmed KV-cache UCE rebuild PD transfer resources;
+      Every worker in a DP with confirmed KV-cache UCE rebuilds PD transfer resources;
       non-HBM retry and scale-down leave connectors unchanged.
       MooncakeHybridConnector, MooncakeConnectorV1 and MooncakeConnectorV2
       ordinary pull mode support recovery. Fault-tolerant pulls refresh peer

@@ -125,3 +125,32 @@ def test_find_decode_transport_after_dummy_failure(pooled, wrapped):
     owner = NS(kv_connector=connector)
     runner = NS(kv_connector=NS(_connector=owner) if wrapped else owner)
     assert find_worker(NS(worker=NS(model_runner=runner))) == [transport]
+
+
+@pytest.mark.parametrize("release_fails", [False, True])
+def test_only_affected_dp_rebuilds_all_transports(agree, release_fails):
+    prepare = load_method(
+        "vllm_ascend/worker/sentinel/npu_worker_sentinel.py", "WorkerSentinel", "_prepare_dp_transfers"
+    )
+    prepare.__globals__.update(json=json, torch=torch, _agree_retry=agree)
+    store = torch.distributed.HashStore()
+    members = ["0/0", "0/1", "1/0", "1/1"]
+    # Only DP0/rank0 has a local UCE; DP0/rank1 must also rebuild its transport.
+    for key in members:
+        store.set(key, json.dumps((key == "0/0", True)))
+    workers = [NS(prefix_reset_required=False, _release_kv_transfer_resources=Mock()) for _ in members]
+    if release_fails:
+        workers[1]._release_kv_transfer_resources.side_effect = RuntimeError("release failed")
+    with ThreadPoolExecutor(4) as executor:
+        futures = [
+            executor.submit(prepare, worker, store, int(key[0]), 2, key, members, timedelta(seconds=2))
+            for key, worker in zip(members, workers)
+        ]
+        for future in futures:
+            if release_fails:
+                with pytest.raises(RuntimeError, match="release failed"):
+                    future.result()
+            else:
+                future.result()
+    assert [worker.prefix_reset_required for worker in workers] == [True, True, False, False]
+    assert [worker._release_kv_transfer_resources.call_count for worker in workers] == [1, 1, 0, 0]
