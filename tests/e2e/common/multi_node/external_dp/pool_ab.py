@@ -442,7 +442,12 @@ def _driver_leg(
     """Start every node and the proxy for one leg, yield the watch client, then tear down."""
     config = _leg_config(base, use_pool=use_pool)
     log_root = LOG_ROOT / case_name
-    pool_manager = create_kv_pool_manager(config=config, current_node_index=node_index, log_root=log_root)
+    pool_manager = create_kv_pool_manager(
+        config=config,
+        current_node_index=node_index,
+        log_root=log_root,
+        kill_process_group=True,
+    )
     try:
         with pool_manager:
             control.broadcast({"cmd": "start", "leg": case_name, "use_pool": use_pool})
@@ -452,8 +457,10 @@ def _driver_leg(
                 current_node_index=node_index,
                 log_root=log_root,
                 extra_envs=pool_manager.server_envs,
+                startup_diagnostics=True,
+                kill_process_group=True,
             ):
-                wait_ranks_ready(ranks, timeout=READY_TIMEOUT_SECONDS)
+                wait_ranks_ready(ranks, timeout=READY_TIMEOUT_SECONDS, startup_diagnostics=True)
                 control.wait_all("ready")
                 # The proxy owns the PD handshake; the watch never talks to a rank.
                 with _AffinityProxyLauncher(
@@ -461,6 +468,7 @@ def _driver_leg(
                     ranks=ranks,
                     current_node_index=node_index,
                     log_root=log_root,
+                    kill_process_group=True,
                 ) as proxy:
                     proxy.wait_ready(timeout=PROXY_READY_TIMEOUT_SECONDS)
                     # Ranks turn healthy before the KV transfer backend finishes
@@ -517,7 +525,10 @@ def _run_follower_legs(
                 try:
                     with (
                         create_kv_pool_manager(
-                            config=config, current_node_index=node_index, log_root=log_root
+                            config=config,
+                            current_node_index=node_index,
+                            log_root=log_root,
+                            kill_process_group=True,
                         ) as pool_manager,
                         ExternalDPServerManager(
                             config=config,
@@ -525,9 +536,11 @@ def _run_follower_legs(
                             current_node_index=node_index,
                             log_root=log_root,
                             extra_envs=pool_manager.server_envs,
+                            startup_diagnostics=True,
+                            kill_process_group=True,
                         ),
                     ):
-                        wait_ranks_ready(ranks, timeout=READY_TIMEOUT_SECONDS)
+                        wait_ranks_ready(ranks, timeout=READY_TIMEOUT_SECONDS, startup_diagnostics=True)
                         channel.send({"event": "ready"})
                         stop = channel.recv()
                         if stop.get("cmd") != "stop":

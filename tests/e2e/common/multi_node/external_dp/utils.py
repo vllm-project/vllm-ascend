@@ -58,8 +58,14 @@ def start_logged_process(cmd: list[str], env: dict[str, str], log_file: Path) ->
         )
 
 
-def terminate_process_tree(pid: int, timeout: int = 30) -> None:
-    """Terminate a rank and its whole process group."""
+def terminate_process_tree(pid: int, timeout: int = 30, *, kill_group: bool = False) -> None:
+    """Terminate a rank and, optionally, its whole process group.
+
+    ``kill_group=False`` keeps the original parent/descendant behaviour so
+    existing callers are unaffected. ``pool_ab.py`` opts in to also sweep
+    processes that left the rank's tree (multi-leg teardown and a leader that
+    already exited).
+    """
     try:
         import psutil
     except ModuleNotFoundError:
@@ -83,30 +89,41 @@ def terminate_process_tree(pid: int, timeout: int = 30) -> None:
     try:
         parent = psutil.Process(pid)
     except psutil.NoSuchProcess:
+        if not kill_group:
+            return
         parent = None
 
     targets = list(parent.children(recursive=True)) if parent is not None else []
     if parent is not None:
         targets.append(parent)
-    for process in targets:
-        with contextlib.suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+    if kill_group:
+        for process in targets:
+            with contextlib.suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+                process.terminate()
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(pid, signal.SIGTERM)
+    else:
+        for process in targets:
             process.terminate()
-    with contextlib.suppress(ProcessLookupError, PermissionError):
-        os.killpg(pid, signal.SIGTERM)
 
     if targets:
         _, alive = psutil.wait_procs(targets, timeout=timeout)
         for process in alive:
-            with contextlib.suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+            if kill_group:
+                with contextlib.suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+                    process.kill()
+            else:
                 process.kill()
-    else:
+    elif kill_group:
         # The leader is already gone; give its group a moment to exit before the
         # group-wide SIGKILL.
         time.sleep(0.1)
-    with contextlib.suppress(ProcessLookupError, PermissionError):
-        os.killpg(pid, signal.SIGKILL)
-    if targets:
-        psutil.wait_procs(targets, timeout=5)
+
+    if kill_group:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(pid, signal.SIGKILL)
+        if targets:
+            psutil.wait_procs(targets, timeout=5)
 
 
 def is_http_ready(url: str, timeout: float = 5.0) -> bool:
