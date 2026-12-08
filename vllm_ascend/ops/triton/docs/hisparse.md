@@ -67,33 +67,21 @@ request tensors or outputs.
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
 | `host_address` | Input | Device-accessible base address of registered Host KV | Mapped pointer to UINT8 | Contiguous `[host_rows, row_bytes]` byte view |
-| `hot` | Output | Destination device KV storage | UINT8 | `[blocks, block_size, row_bytes]` byte view with dense rows and optional padding between blocks |
+| `hot` | Output | Destination device KV storage | UINT8 | `[blocks, block_size, row_bytes]`, dense within each block |
 | `source`, `destination` | Input | Source Host and destination device row IDs | INT32 | Contiguous `[queries, plan_width]` |
 | `counts` | Input | Compact plan length per query; used when `PARALLEL_COLUMNS > 0` | INT32 | `[queries]` |
 | `mask_ptr` | Input | Select plan entries in the noncompact path | BOOL, UINT8 or INT32 | Same shape as `source` |
 | `attention` | Output | Optional mapped Attention row IDs | INT32 | Same shape as `source` |
 | `state` | Input | Optional request-state IDs; negative means padded query | INT32 | `[queries]` |
-| `HOST_ROWS` | Attribute | Source capacity in rows | Integer | Compile-time scalar |
-| `HOT_ROWS`, `TOP_K` | Attribute | Destination capacity in rows and plan width for compact and other masked gathers | Integer | Compile-time scalars |
-| `prefill_hot_rows`, `prefill_plan_width` | Input | Destination capacity in rows and plan width for Prefill staging. Both default to `None`. | Integer or `None` | Runtime scalars when supplied |
-| `ROW_BYTES`, `HOT_BLOCK` | Attribute | Payload bytes per row and rows per destination block | Integer | Scalar |
-| `HOT_STRIDE_BYTES` | Attribute | Byte distance between device cache block starts, including padding | Integer | Scalar |
-| `ATTENTION_BLOCK` | Attribute | Stride in row IDs between blocks of the optional Attention index layout | Integer | Scalar |
-| `HAS_ATTENTION`, `HAS_STATE` | Attribute | Whether the optional Attention output or request-state input is present | Boolean | Scalar |
+| `HOST_ROWS`, `HOT_ROWS`, `TOP_K` | Attribute | Host row capacity, device row capacity and plan width | Integer | Compile-time scalars |
+| `prefill_hot_rows`, `prefill_plan_width` | Input | Prefill staging capacity in rows and plan row stride in elements | Integer or `None` | Runtime scalars when supplied |
+| `ROW_BYTES`, `HOT_BLOCK`, `HOT_STRIDE_BYTES` | Attribute | Bytes per row, rows per device block and block stride in bytes including padding | Integer | Scalar |
+| `ATTENTION_BLOCK`, `HAS_ATTENTION`, `HAS_STATE` | Attribute | Attention block stride in rows and optional-output/state flags | Integer / boolean | Scalar |
 | `BLOCK`, `PARALLEL_COLUMNS` | Attribute | Byte tile and compact-plan parallelism; zero selects mask mode | Integer | Scalar |
 
-The launcher supplies both runtime sizes for Prefill staging, which uses a
-miss mask and omits request state and Attention output. It sets `HOT_ROWS`
-and `TOP_K` to zero for this launch. `prefill_plan_width` is the row stride
-of the contiguous plan tensors in elements. These two runtime sizes do not
-specialize the kernel. Compact and other masked launches leave both runtime
-sizes as `None` and use `HOT_ROWS` and `TOP_K`.
-
-The launch wrapper computes `HOT_STRIDE_BYTES` as
-`hot_cache.stride(0) * hot_cache.element_size()` and requires at least
-`HOT_BLOCK * ROW_BYTES`. When Attention indices are requested, the wrapper
-requires `ATTENTION_BLOCK >= HOT_BLOCK` and maps destination row `r` to
-`(r // HOT_BLOCK) * ATTENTION_BLOCK + r % HOT_BLOCK`.
+Prefill staging supplies both sizes at runtime to reuse the same kernel across
+staging sizes. Compact and other masked launches keep the `None` defaults and
+use `HOT_ROWS` and `TOP_K`.
 
 ### `invalidate_kernel` and `invalidate_written_slots_batched`
 
