@@ -199,3 +199,32 @@ def test_prefill_row_entry_preserves_prompt_state(with_tables):
         assert slots.tolist() == [[21, 22, 23, 4, 5]]
     else:
         assert attn is None
+
+@pytest.mark.parametrize("queries", [1, 6])
+def test_compact_draft_c8_rows_preserves_request_order(queries):
+    from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
+    from vllm_ascend.models.hy_v4_flash.dfly import compact_draft_c8_rows
+
+    batch, candidates = 3, 7
+    generator = torch.Generator().manual_seed(1024)
+    rows = torch.randint(256, (batch, candidates, C8_ROW_BYTES), dtype=torch.uint8, generator=generator)
+    columns = torch.arange(candidates).expand(batch * queries, -1)
+    query_ids = torch.arange(batch * queries)[:, None]
+    selected = columns.masked_fill((columns + query_ids) % 3 == 0, -1)
+    selected[0] = -1
+    selected[-1] = columns[-1]
+
+    query_indices = selected if queries == 1 else selected.reshape(batch, queries, candidates)
+    packed, indices, lengths, active = compact_draft_c8_rows(rows, query_indices)
+
+    for query, valid in enumerate(selected >= 0):
+        source = rows[query // queries]
+        count = int(valid.sum())
+        expected = source[:1].expand(candidates, -1).clone()
+        expected[:count] = source[valid]
+        assert torch.equal(packed[query], expected)
+        assert lengths[query] == max(count, 1)
+        assert active[query] == (count > 0)
+        expected_indices = torch.arange(candidates, dtype=torch.int32)
+        expected_indices[max(count, 1) :] = -1
+        assert torch.equal(indices[query, 0, 0], expected_indices)
