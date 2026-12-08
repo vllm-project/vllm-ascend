@@ -145,8 +145,9 @@ def run_draft_weight_transfer(
     trainer_device_index: int,
     transfer_context: TransferContext,
     reload_mode: str = "layerwise",
+    check_target_update: bool = False,
 ) -> None:
-    """Compare D1 with a cold load and restored D0 with the initial startup state."""
+    """Compare reloads with startup, optionally switching target/draft updates."""
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
     torch.npu.set_device(trainer_device_index)
     device = torch.device("npu", trainer_device_index)
@@ -158,12 +159,18 @@ def run_draft_weight_transfer(
     first_draft_updated = FixedRandomWeightSource(case, device, seed=0, draft_case=draft_case, draft_seed=1)
     assert initial_source.draft_source is not None
     assert first_draft_updated.draft_source is not None
-    # Startup already provides the independent oracle for restoring D0.
-    # Only D1 needs another cold load; target updates have their own lanes.
-    updates: DraftUpdates = (
-        ("draft", first_draft_updated.draft_source, "draft-1"),
-        ("draft", initial_source.draft_source, "initial"),
-    )
+    # Startup already provides the oracle for restoring D0. Most cases only
+    # need a D1 cold load; one mixed case also measures a changed target.
+    reference_sources = {"draft-1": first_draft_updated}
+    planned_updates: list[DraftUpdate] = [("draft", first_draft_updated.draft_source, "draft-1")]
+    if check_target_update:
+        target_updated = FixedRandomWeightSource(case, device, seed=1, draft_case=draft_case, draft_seed=1)
+        reference_sources["target-1"] = target_updated
+        # T1/D1 checks shared embeddings/heads after switching update roles.
+        # Restore T0 so the original T0/D1 oracle also checks target restoration.
+        planned_updates.extend((("target", target_updated, "target-1"), ("target", initial_source, "draft-1")))
+    planned_updates.append(("draft", initial_source.draft_source, "initial"))
+    updates: DraftUpdates = tuple(planned_updates)
     env_dict = {
         "VLLM_SERVER_DEV_MODE": "1",
         "VLLM_RELOAD_MODE": reload_mode,
@@ -198,9 +205,12 @@ def run_draft_weight_transfer(
             yield server
 
     references = {}
-    with start_server(first_draft_updated) as server:
-        _, references["draft-1"], _ = collect_draft_observation(server, case, tensor_parallel_size=tensor_parallel_size)
-        (tmp_path / "draft-1-reference.json").write_text(json.dumps(references["draft-1"], indent=2))
+    for reference_name, source in reference_sources.items():
+        with start_server(source) as server:
+            _, references[reference_name], _ = collect_draft_observation(
+                server, case, tensor_parallel_size=tensor_parallel_size
+            )
+            (tmp_path / f"{reference_name}-reference.json").write_text(json.dumps(references[reference_name], indent=2))
 
     with (
         start_server(initial_source, live=True) as server,

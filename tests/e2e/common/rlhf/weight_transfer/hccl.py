@@ -135,7 +135,14 @@ def create_hccl_trainer(client, source, packed: bool):
 
 
 def run_draft_hccl_weight_transfer(
-    tmp_path, monkeypatch, packed: bool, enforce_eager: bool, speculative_case, *, reload_mode: str = "layerwise"
+    tmp_path,
+    monkeypatch,
+    packed: bool,
+    enforce_eager: bool,
+    speculative_case,
+    *,
+    reload_mode: str = "layerwise",
+    check_target_update: bool = False,
 ):
     """Run the shared draft transaction with a separate HCCL trainer NPU."""
     if INFERENCE_DEVICE_INDEX < 0 or torch.npu.device_count() <= TRAINER_DEVICE_INDEX:
@@ -167,4 +174,5 @@ def run_draft_hccl_weight_transfer(
         trainer_device_index=TRAINER_DEVICE_INDEX,
         transfer_context=transfer_context,
         reload_mode=reload_mode,
+        check_target_update=check_target_update,
     )

@@ -9,8 +9,7 @@ from tests.e2e.common.rlhf.weight_transfer.case import DEEPSEEK_V4_DSPARK_CASE, 
 from tests.e2e.common.rlhf.weight_transfer.npu_ipc import run_draft_npu_ipc_weight_transfer
 
 # #23930 validates TP1 HCCL with a separate trainer, not TP2 same-device IPC.
-# Enable both MTP/DSpark cases after native IPC validation and remove this
-# module from test_config.yaml's skip_tests at the same time.
+# Enable both MTP/DSpark cases after native IPC validation.
 pytestmark = pytest.mark.skip(reason="DeepSeek-V4 MTP/DSpark TP2 NPU IPC draft weight updates await native validation")
 
 
