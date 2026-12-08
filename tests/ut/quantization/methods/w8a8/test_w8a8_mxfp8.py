@@ -22,7 +22,7 @@ from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import (
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
 from vllm_ascend.utils import ASCEND_QUANTIZATION_METHOD
-from vllm_ascend.weight_switch import WeightSwitchConfig
+from vllm_ascend.weight_switch import ParallelOProjection, WeightSwitchConfig
 
 # The MXFP schemes gate on the MX weight format at construction; tests build
 # them on any machine by pinning a profile that reports MXFP8 support.
@@ -94,6 +94,106 @@ class TestAscendW8A8MXFP8LinearMethod(TestBase):
         self.assertEqual(layer.weight_scale.shape, (4, 128, 2))
         self.assertTrue(layer.weight.data.is_contiguous())
         self.assertTrue(layer.weight_scale.data.is_contiguous())
+
+    def _prepare_pcp_o_proj(self, world_size, rank):
+        layer = nn.Module()
+        layer.input_size = layer.input_size_per_partition = 256
+        layer.output_size = layer.output_size_per_partition = 64
+        layer.quant_method = SimpleNamespace(quant_method=self.scheme)
+        for name, shape, dtype in (
+            ("weight", (64, 256), torch.float8_e4m3fn),
+            ("weight_scale", (64, 8), torch.uint8),
+        ):
+            param = nn.Parameter(torch.empty(shape, dtype=dtype), requires_grad=False)
+            param.input_dim = 1
+            param.weight_loader = Mock(side_effect=AssertionError("expected direct checkpoint loading"))
+            layer.register_parameter(name, param)
+        group = SimpleNamespace(world_size=world_size, rank_in_group=rank)
+        projection = ParallelOProjection(
+            256,
+            layer,
+            config=WeightSwitchConfig.from_group(group, shard_axis="input"),
+            tp_group=SimpleNamespace(world_size=1, rank_in_group=0),
+            pool={},
+            pool_key="test_nd_o_proj",
+            project_full=Mock(),
+            decode_sharded=False,
+        )
+        projection.prepare_weight_load(None)
+        return layer, projection
+
+    @patch("torch_npu.npu_format_cast")
+    def test_pcp_o_proj_shares_nd_compute_and_gather_storage_across_reload(self, mock_cast):
+        layers, projections = zip(*(self._prepare_pcp_o_proj(2, rank) for rank in range(2)))
+        pointers = {}
+        # Exercise first load and two checkpoint reloads with the same switch
+        # state, as captured full/local pointers must remain valid.
+        for iteration in range(3):
+            checkpoint = {
+                "weight": torch.randn(64, 256).to(torch.float8_e4m3fn),
+                "weight_scale": torch.randint(120, 130, (64, 8), dtype=torch.uint8),
+            }
+            for rank, (layer, projection) in enumerate(zip(layers, projections)):
+                if iteration:
+                    self.scheme.restore_weights_for_rl_loading(layer)
+                for name, values in checkpoint.items():
+                    param = getattr(layer, name)
+                    param.weight_loader(param, values)
+                self.scheme.process_weights_after_loading(layer)
+                projection.enable()
+                projection.set_mode(use_full_weight=True, exchange_tokens=False)
+                state = projection._weight_switch_states[0][2]
+                for name, part in state.gather_parts.items():
+                    self.assertIs(part.gather_input, part.local_tensor)
+                    self.assertEqual(part.gather_input.data_ptr(), getattr(layer, name).data_ptr())
+                    self.assertTrue(part.gather_input.is_contiguous())
+                    key = (rank, name)
+                    if not iteration:
+                        pointers[key] = (part.local_tensor.data_ptr(), part.full_tensor.data_ptr())
+                    self.assertEqual((part.local_tensor.data_ptr(), part.full_tensor.data_ptr()), pointers[key])
+                expected = checkpoint["weight"].chunk(2, dim=1)[rank].T
+                torch.testing.assert_close(layer.weight.float(), expected.float(), rtol=0, atol=0)
+
+            states = [projection._weight_switch_states[0][2] for projection in projections]
+            expected_full = {
+                "weight": checkpoint["weight"].T,
+                "weight_scale": checkpoint["weight_scale"].reshape(64, 4, 2).transpose(0, 1),
+            }
+            for rank, (layer, projection) in enumerate(zip(layers, projections)):
+                state = states[rank]
+
+                def gather(gather_input, group, *, output, async_op, state=state, states=states):
+                    name = next(k for k, part in state.gather_parts.items() if part.gather_input is gather_input)
+                    output.copy_(torch.cat([s.gather_parts[name].gather_input for s in states]))
+                    return output, Mock()
+
+                with patch("vllm_ascend.distributed.utils.all_gather_async", side_effect=gather):
+                    projection.all_gather_weights()
+                with projection.use_full_weights():
+                    for name, expected in expected_full.items():
+                        torch.testing.assert_close(getattr(layer, name).float(), expected.float(), rtol=0, atol=0)
+                for name in expected_full:
+                    self.assertEqual(getattr(layer, name).data_ptr(), pointers[(rank, name)][0])
+        mock_cast.assert_not_called()
+
+    @patch("vllm_ascend.utils._should_trans_nz", return_value=True)
+    @patch("torch_npu.npu_format_cast", side_effect=lambda weight, fmt, **kwargs: weight.clone())
+    def test_single_rank_weight_load_keeps_existing_nz_policy(self, mock_cast, mock_should_trans_nz):
+        layer, _ = self._prepare_pcp_o_proj(1, 0)
+        self.scheme.process_weights_after_loading(layer)
+        self.assertFalse(getattr(layer, "skip_weight_nz_conversion", False))
+        mock_cast.assert_called_once()
+        self.assertEqual(mock_cast.call_args.args[1], 29)
+
+    @patch("torch_npu.npu_format_cast")
+    def test_nd_weight_policy_does_not_add_single_group_nz_dimension(self, mock_cast):
+        layer, _ = self._prepare_pcp_o_proj(2, 0)
+        layer._single_group_gmm_nz = True
+        self.scheme.process_weights_after_loading(layer)
+        self.assertFalse(layer._mxfp8_gmm_nz_layout)
+        self.assertEqual(layer.weight.shape, (128, 64))
+        self.assertEqual(layer.weight_scale.shape, (2, 64, 2))
+        mock_cast.assert_not_called()
 
     def test_restore_after_process_returns_original_shape(self):
         layer = nn.Module()
