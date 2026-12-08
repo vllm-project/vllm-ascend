@@ -158,6 +158,14 @@ class CaMemAllocator(CuMemAllocator):
         # the tensor releases the block; no ACL/CUDA unregister is needed.
         return None
 
+    def _python_malloc_callback(self, allocation_handle: HandleType) -> None:
+        try:
+            super()._python_malloc_callback(allocation_handle)
+        except BaseException:
+            # Native rollback releases the address when callback registration fails.
+            self.pointer_to_data.pop(allocation_handle[2], None)
+            raise
+
     def _python_free_callback(self, ptr: int) -> HandleType:
         """Internal method to look up the allocation data
         when memory is freed in the memory pool.

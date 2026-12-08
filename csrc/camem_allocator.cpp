@@ -14,7 +14,9 @@
  * limitations under the License.
  */
 
+#include <cstdio>
 #include <iostream>
+#include <memory>
 #include <stdexcept>
 #include <string>
 
@@ -115,24 +117,7 @@ PyObject* create_tuple_from_c_integers(unsigned long long a,
                                        unsigned long long b,
                                        unsigned long long c,
                                        unsigned long long d) {
-  // Create a new tuple of size 4
-  PyObject* tuple = PyTuple_New(4);
-  if (!tuple) {
-    return NULL;  // Return NULL on failure
-  }
-
-  // Convert integers to Python objects and set them in the tuple
-  PyTuple_SetItem(
-      tuple, 0,
-      PyLong_FromUnsignedLongLong(a));  // Steals reference to the PyLong
-  PyTuple_SetItem(tuple, 1, PyLong_FromUnsignedLongLong(b));
-  PyTuple_SetItem(tuple, 2, PyLong_FromUnsignedLongLong(c));
-  PyTuple_SetItem(tuple, 3, PyLong_FromUnsignedLongLong(d));
-
-  // Note: PyTuple_SetItem "steals" a reference to each object,
-  // so we do not need to Py_DECREF the PyLong objects explicitly.
-
-  return tuple;  // Return the created tuple
+  return Py_BuildValue("(KKKK)", a, b, c, d);
 }
 
 // ---------------------------------------------------------------------------
@@ -140,6 +125,10 @@ PyObject* create_tuple_from_c_integers(unsigned long long a,
 
 __attribute__ ((visibility("default"))) void* my_malloc(ssize_t size, int device, aclrtStream stream) {
   ensure_context(device);
+  if (!g_python_malloc_callback) {
+    throw std::runtime_error("my_malloc ERROR: g_python_malloc_callback not set." +
+                            std::string(" ") + __FILE__ + ":" + std::to_string(__LINE__));
+  }
 
   // first allocation, align the size, and reserve an address, and also allocate
   // a aclrtDrvMemHandle
@@ -163,15 +152,16 @@ __attribute__ ((visibility("default"))) void* my_malloc(ssize_t size, int device
                             std::to_string(error_code) + " " + __FILE__ + ":" + std::to_string(__LINE__));
   }
   size_t alignedSize = ((size + granularity - 1) / granularity) * granularity;
-  auto* p_memHandle = static_cast<aclrtDrvMemHandle*>(malloc(sizeof(aclrtDrvMemHandle)));
-  if (p_memHandle == nullptr) {
+  std::unique_ptr<aclrtDrvMemHandle, decltype(&free)> p_memHandle(
+      static_cast<aclrtDrvMemHandle*>(malloc(sizeof(aclrtDrvMemHandle))), &free);
+  if (!p_memHandle) {
     return nullptr;
   }
+  *p_memHandle = nullptr;
 
   void *d_mem;
   error_code = aclrtReserveMemAddress(&d_mem, alignedSize, 0, nullptr, 0);
   if (error_code != 0) {
-    free(p_memHandle);
     if (error_code == ACL_ERROR_RT_MEMORY_ALLOCATION) {
       throw std::runtime_error("aclrtReserveMemAddress failed with acl error code: " + 
                               std::to_string(error_code) + "(OOM: Out of Memory, allocation failed) " + 
@@ -181,35 +171,47 @@ __attribute__ ((visibility("default"))) void* my_malloc(ssize_t size, int device
                               std::to_string(error_code) + " " + __FILE__ + ":" + std::to_string(__LINE__));
     }
   }
-  if (!g_python_malloc_callback) {
-    throw std::runtime_error("my_malloc ERROR: g_python_malloc_callback not set." +
-                            std::string(" ") + __FILE__ + ":" + std::to_string(__LINE__));
-  }
 
-  // Acquire GIL (not in stable ABI officially, but often works)
+  auto release_reservation = [&p_memHandle](void* address) {
+    if (*p_memHandle != nullptr) {
+      aclError error = aclrtUnmapMem(address);
+      if (error != ACL_SUCCESS) {
+        std::fprintf(stderr, "CaMem allocation rollback: aclrtUnmapMem failed (%d)\n", error);
+        return;
+      }
+      error = aclrtFreePhysical(*p_memHandle);
+      if (error != ACL_SUCCESS) {
+        std::fprintf(stderr, "CaMem allocation rollback: aclrtFreePhysical failed (%d)\n", error);
+      }
+    }
+    aclError error = aclrtReleaseMemAddress(address);
+    if (error != ACL_SUCCESS) {
+      std::fprintf(stderr, "CaMem allocation rollback: aclrtReleaseMemAddress failed (%d)\n", error);
+    }
+  };
+  std::unique_ptr<void, decltype(release_reservation)> reservation(d_mem, release_reservation);
+
+  // Publish the allocation to Python only after its physical mapping exists.
+  create_and_map(device, alignedSize, d_mem, p_memHandle.get());
+
   PyGILState_STATE gstate = PyGILState_Ensure();
-
   PyObject* arg_tuple = create_tuple_from_c_integers(
-      (unsigned long long)device, (unsigned long long)alignedSize,
-      (unsigned long long)d_mem, (unsigned long long)p_memHandle);
-
-  // Call g_python_malloc_callback
-  PyObject* py_result =
-      PyObject_CallFunctionObjArgs(g_python_malloc_callback, arg_tuple, NULL);
-  Py_DECREF(arg_tuple);
+      device, alignedSize, reinterpret_cast<unsigned long long>(d_mem),
+      reinterpret_cast<unsigned long long>(p_memHandle.get()));
+  PyObject* py_result = arg_tuple ? PyObject_CallOneArg(g_python_malloc_callback, arg_tuple) : nullptr;
+  Py_XDECREF(arg_tuple);
 
   if (!py_result) {
-    PyErr_Print();
+    PyErr_WriteUnraisable(g_python_malloc_callback);
     PyGILState_Release(gstate);
     return nullptr;
   }
-
+  Py_DECREF(py_result);
   PyGILState_Release(gstate);
 
-  // do the final mapping
-  create_and_map(device, alignedSize, d_mem, p_memHandle);
-
-  return (void*)d_mem;
+  reservation.release();
+  p_memHandle.release();
+  return d_mem;
 }
 
 __attribute__ ((visibility("default"))) void my_free(void* ptr, ssize_t size, int device, aclrtStream stream) {

@@ -242,6 +242,22 @@ class TestCaMem(PytestBase):
         assert ptr not in allocator.pointer_to_data
         assert data.cpu_backup_tensor is None
 
+    def test_failed_malloc_callback_removes_partial_registration(self):
+        allocator = CaMemAllocator()
+        handle = (1, 100, 1234, 0)
+
+        def fail_after_registration(instance, allocation_handle):
+            instance.pointer_to_data[allocation_handle[2]] = AllocationData(allocation_handle, instance.current_tag)
+            raise RuntimeError("allocation callback failed")
+
+        with (
+            patch("vllm_ascend.device_allocator.camem.CuMemAllocator._python_malloc_callback", fail_after_registration),
+            pytest.raises(RuntimeError, match="allocation callback failed"),
+        ):
+            allocator.python_malloc_callback(handle)
+
+        assert handle[2] not in allocator.pointer_to_data
+
     @patch("vllm_ascend.device_allocator.camem.unmap_and_release")
     @patch("vllm_ascend.device_allocator.camem.memcpy")
     def test_sleep_offload_and_discard(self, mock_memcpy, mock_unmap):

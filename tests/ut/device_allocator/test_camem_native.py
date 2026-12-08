@@ -29,7 +29,7 @@ enum { ACL_SUCCESS=0, ACL_MEM_HANDLE_TYPE_NONE=0,
        ACL_MEM_ALLOCATION_TYPE_PINNED=0, ACL_HBM_MEM_HUGE=0,
        ACL_MEM_LOCATION_TYPE_DEVICE=0, ACL_RT_MEM_ALLOC_GRANULARITY_MINIMUM=0,
        ACL_ERROR_RT_MEMORY_ALLOCATION=100 };
-static int fake_allocated=0, fake_mapped=0, fake_reserved=0;
+static int fake_allocated=0, fake_mapped=0, fake_reserved=0, fake_host_allocated=0;
 static int fake_fail_alloc=0, fake_fail_map=0, fake_fail_unmap=0, fake_fail_host=0;
 void fake_fail(int op) {
   if(op==1) fake_fail_alloc=1;
@@ -38,7 +38,7 @@ void fake_fail(int op) {
   if(op==4) fake_fail_host=1;
 }
 int fake_balance(int kind) {
-  return kind==1 ? fake_allocated : kind==2 ? fake_mapped : fake_reserved;
+  return kind==1 ? fake_allocated : kind==2 ? fake_mapped : kind==3 ? fake_reserved : fake_host_allocated;
 }
 aclError aclrtGetCurrentContext(aclrtContext* p) { *p=(void*)1; return 0; }
 aclError aclrtCreateContext(aclrtContext* p, int d) { *p=(void*)1; return 0; }
@@ -70,9 +70,32 @@ aclError aclrtFreePhysical(aclrtDrvMemHandle p) {
 }
 static void* fake_host_malloc(size_t size) {
   if(fake_fail_host) { fake_fail_host=0; return nullptr; }
-  return malloc(size);
+  void* ptr=malloc(size);
+  if(ptr) ++fake_host_allocated;
+  return ptr;
+}
+static void fake_host_free(void* ptr) {
+  if(ptr) --fake_host_allocated;
+  free(ptr);
 }
 #define malloc fake_host_malloc
+#define free fake_host_free
+"""
+
+CHECKED_MALLOC = r"""
+#include <Python.h>
+#include <exception>
+#include <sys/types.h>
+
+extern "C" void* my_malloc(ssize_t size, int device, void* stream);
+extern "C" void* checked_malloc(ssize_t size, int device, void* stream) {
+  try {
+    return my_malloc(size, device, stream);
+  } catch (const std::exception& error) {
+    PyErr_SetString(PyExc_RuntimeError, error.what());
+    return nullptr;
+  }
+}
 """
 
 
@@ -85,6 +108,8 @@ def native_extension(tmp_path_factory):
     build = tmp_path_factory.mktemp("camem-native")
     (build / "acl").mkdir()
     (build / "acl/acl.h").write_text(FAKE_ACL)
+    probe = build / "checked_malloc.cpp"
+    probe.write_text(CHECKED_MALLOC)
     source = pathlib.Path(__file__).resolve().parents[3] / "csrc/camem_allocator.cpp"
     extension = build / ("vllm_ascend_C" + sysconfig.get_config_var("EXT_SUFFIX"))
     subprocess.run(
@@ -97,6 +122,7 @@ def native_extension(tmp_path_factory):
             "-I" + str(build),
             "-I" + sysconfig.get_path("include"),
             str(source),
+            str(probe),
             "-o",
             str(extension),
         ],
@@ -118,14 +144,19 @@ spec.loader.exec_module(module)
 lib = ctypes.PyDLL(extension)
 lib.my_malloc.argtypes = [ctypes.c_ssize_t, ctypes.c_int, ctypes.c_void_p]
 lib.my_malloc.restype = ctypes.c_void_p
+lib.checked_malloc.argtypes = lib.my_malloc.argtypes
+lib.checked_malloc.restype = lib.my_malloc.restype
 lib.my_free.argtypes = [ctypes.c_void_p, ctypes.c_ssize_t, ctypes.c_int, ctypes.c_void_p]
 lib.my_free.restype = None
 allocations = {}
 def remember(handle):
+    if case == "malloc-callback":
+        raise RuntimeError("allocation callback failed")
     allocations[handle[2]] = handle
 def lookup(ptr):
     return allocations.pop(ptr)
-module.init_module(remember, lookup)
+if case != "malloc-uninitialized":
+    module.init_module(remember, lookup)
 if case.startswith("repeat-"):
     ptr = lib.my_malloc(100, 0, None)
     handle = allocations[ptr]
@@ -172,6 +203,33 @@ elif case == "unmap":
     module.python_unmap_and_release(*handle)
     lib.my_free(ptr, 100, 0, None)
     assert not allocations and [lib.fake_balance(i) for i in (1, 2, 3)] == [0, 0, 0]
+elif case.startswith("malloc-"):
+    if case == "malloc-callback":
+        assert lib.checked_malloc(100, 0, None) is None
+    else:
+        failure = {
+            "malloc-uninitialized": (0, "g_python_malloc_callback not set"),
+            "malloc-physical": (1, "aclrtMallocPhysical"),
+            "malloc-map": (2, "aclrtMapMem"),
+        }
+        operation, message = failure[case]
+        lib.fake_fail(operation)
+        try:
+            lib.checked_malloc(100, 0, None)
+        except RuntimeError as error:
+            assert message in str(error), error
+        else:
+            raise AssertionError("malloc error was not propagated")
+    assert not allocations
+    assert [lib.fake_balance(i) for i in (1, 2, 3, 4)] == [0, 0, 0, 0]
+    def remember_retry(handle):
+        allocations[handle[2]] = handle
+    module.init_module(remember_retry, lookup)
+    ptr = lib.checked_malloc(100, 0, None)
+    assert ptr in allocations
+    lib.my_free(ptr, 100, 0, None)
+    assert not allocations
+    assert [lib.fake_balance(i) for i in (1, 2, 3, 4)] == [0, 0, 0, 0]
 else:
     ptr = lib.my_malloc(100, 0, None)
     handle = allocations[ptr]
@@ -215,4 +273,9 @@ def test_failed_restore_propagates_and_can_retry(native_extension, operation):
 
 @pytest.mark.parametrize("case", ["host-storage", "null-handle", "unmap"])
 def test_fails_safely_with_no_handle_storage_or_unmap_error(native_extension, case):
+    _run_native_child(native_extension, case)
+
+
+@pytest.mark.parametrize("case", ["malloc-uninitialized", "malloc-physical", "malloc-map", "malloc-callback"])
+def test_failed_malloc_releases_resources_and_can_retry(native_extension, case):
     _run_native_child(native_extension, case)
