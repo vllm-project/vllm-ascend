@@ -18,6 +18,7 @@ from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import (
     AscendW8A8MXFP8DSDynamicLinearMethod,
     AscendW8A8MXFP8DynamicFusedMoEMethod,
     AscendW8A8MXFP8DynamicLinearMethod,
+    _per_expert_nz_weights,
 )
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
@@ -613,6 +614,10 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
         originals = [getattr(layer, name).detach().clone() for name in names]
         with (
             patch("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.use_cann_megamoe", return_value=True),
+            patch(
+                "vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8._per_expert_nz_weights",
+                wraps=_per_expert_nz_weights,
+            ) as nz_weights,
             patch("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8._EXTRA_CTX") as context,
         ):
             self.scheme.process_weights_after_loading(layer)
@@ -641,9 +646,29 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
                     else:
                         torch.testing.assert_close(expert.float(), expected.float(), rtol=0, atol=0)
         self.scheme.process_weights_after_loading(layer)
+        # The MegaMoe branch must hand the shared NZ helper the non-transposed
+        # (E, N, K) checkpoint payloads, in w13/w2 order.
+        self.assertEqual(nz_weights.call_count, 2)
+        for call, original in zip(nz_weights.call_args_list, originals[:2]):
+            torch.testing.assert_close(call.args[0].float(), original.float(), rtol=0, atol=0)
         self.assertIs(layer.cann_mega_moe_w13_weight_list, weights.w1)
         self.assertIs(weight_views[0], weights.w1)
         self.assertIs(weight_views[2], weights.w1_scale)
+
+    def test_per_expert_nz_weights_casts_each_npu_expert(self):
+        npu_expert = Mock()
+        npu_expert.device.type = "npu"
+        npu_expert.clone.return_value = npu_expert
+        cpu_expert = torch.zeros(4, 8, dtype=torch.float8_e4m3fn)
+        batched = Mock()
+        batched.unbind.return_value = [npu_expert, cpu_expert]
+        cast_spec = Mock()
+        with patch("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.mxfp8_nz", return_value=cast_spec):
+            weight_list = _per_expert_nz_weights(batched)
+        batched.unbind.assert_called_once_with(dim=0)
+        cast_spec.cast_.assert_called_once_with(npu_expert)
+        self.assertIs(weight_list[0], npu_expert)
+        torch.testing.assert_close(weight_list[1], cpu_expert)
 
     @patch("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.get_current_vllm_config")
     @patch("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.use_cann_megamoe", return_value=True)
