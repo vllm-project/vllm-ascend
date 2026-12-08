@@ -83,7 +83,7 @@ jobs:
           DOC_QUALITY_USERNAME: ${{ vars.DOC_QUALITY_USERNAME }}
           DOC_QUALITY_TOKEN: ${{ secrets.DOC_QUALITY_TOKEN }}
         run: |
-          revision=9b97d74bb8b35746de34f752973ea834478f532f
+          revision=28a3d1d12245106ac0cba261c1c9700fb11e94ff
           repo=/tmp/doc-quality
           trap 'rm -rf "$repo"' EXIT
           git init -q --bare "$repo"
