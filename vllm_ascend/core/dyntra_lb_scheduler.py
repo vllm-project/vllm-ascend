@@ -213,7 +213,7 @@ class DyntraLBPolicyMixin(_SchedulerBase):
             )
             request.num_computed_tokens = num_new_local_computed_tokens + ext_tokens
             request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
-            self._inflight_prefills.add(request)
+            self._reserve_parked(request)
             if request in self.waiting:
                 requests_to_move.append(request)
 
@@ -1138,7 +1138,7 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                     # _update_waiting_for_remote_kv will then cache
                     # only the successfully loaded tokens.
                     request.num_computed_tokens = num_computed_tokens
-                    self._inflight_prefills.add(request)
+                    self._reserve_parked(request)
                     skip_request(request_queue)
                     continue
 
@@ -1166,9 +1166,10 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                 request.num_computed_tokens = num_computed_tokens
                 if pad_spec_decode:
                     scheduled_spec_decode_tokens[request_id] = [-1] * self.num_spec_tokens
-                # Only track requests that will still be prefilling after this chunk.
-                if num_computed_tokens + num_new_tokens < request.num_tokens:
+                # Keep promoted loads tracked until _update_after_schedule finishes the chunk.
+                if num_computed_tokens + num_new_tokens < request.num_tokens or request in self._parked_reservations:
                     self._inflight_prefills.add(request)
+                self._unreserve_parked(request)
                 # Encoder-related.
                 if publication_inputs and self.ec_connector is not None:
                     self.ec_connector.commit_cache_publication(
