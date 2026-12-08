@@ -46,6 +46,13 @@ GDN: Final = "gdn"
 PLE: Final = "ple"
 HIDDEN: Final = "hidden"
 
+_REGION_BY_ROLE: Final[dict[str, str]] = {
+    QSA_MAIN: "r0",
+    QSA_RAW: "r4",
+    QSA_COMPRESSED: "r5",
+    GDN: "r1",
+}
+
 
 @dataclass(frozen=True)
 class CacheOwner:
@@ -100,12 +107,7 @@ class Qwen4KVCacheLayout:
         return [owner.layer_name for owner in self.owners if owner.role not in (HIDDEN, PLE) and owner.slot == slot]
 
     def region_name_for_owner(self, layer_name: str) -> str:
-        return {
-            QSA_MAIN: "r0",
-            QSA_RAW: "r4",
-            QSA_COMPRESSED: "r5",
-            GDN: "r1",
-        }[self.owner(layer_name).role]
+        return _REGION_BY_ROLE[self.owner(layer_name).role]
 
 
 def _classify_spec(layer_name: str, spec: KVCacheSpec) -> str | None:
@@ -342,7 +344,7 @@ def build_qwen4_kv_cache_layout(
     for owner in layout.owners:
         if owner.role in (HIDDEN, PLE):
             continue
-        region = layout.region(layout.region_name_for_owner(owner.layer_name))
+        region = layout.region(_REGION_BY_ROLE[owner.role])
         dtypes = owner.spec.dtypes if isinstance(owner.spec, MambaSpec) else (owner.spec.dtype,)
         assert all(region.offset % get_dtype_size(dtype) == 0 for dtype in dtypes)
     for _, spec in role_members[QSA_MAIN]:
@@ -694,14 +696,8 @@ def get_qwen4_exp_kv_cache_config(
         available_memory,
     )
 
-    region_by_role = {
-        QSA_MAIN: "r0",
-        QSA_RAW: "r4",
-        QSA_COMPRESSED: "r5",
-        GDN: "r1",
-    }
     tensors: list[KVCacheTensor] = []
-    for role, region_name in region_by_role.items():
+    for role, region_name in _REGION_BY_ROLE.items():
         owners_by_group: dict[int, list[CacheOwner]] = {}
         for owner in layout.owners:
             if owner.role == role:
@@ -785,8 +781,7 @@ def reshape_qwen4_kv_cache_layer(
     if has_layerwise_reuse and owner.role not in (PLE, HIDDEN):
         # Reuse allocation already returns this owner's byte window.
         # Keep component offsets relative to that window.
-        region_name = qwen4_cache_layout.region_name_for_owner(layer_name)
-        slot_offset = -qwen4_cache_layout.region(region_name).offset
+        slot_offset = -qwen4_cache_layout.region(_REGION_BY_ROLE[owner.role]).offset
     if owner.role == QSA_MAIN:
         assert isinstance(kv_cache_spec, FullAttentionSpec)
         region = qwen4_cache_layout.region("r0")

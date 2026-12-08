@@ -166,6 +166,8 @@ def can_share_full_and_sliding_kv_cache(vllm_config: VllmConfig, specs: Iterable
 def allocate_shared_attention_kv_cache(
     kv_cache_config: KVCacheConfig,
     allocate: Callable[[int], torch.Tensor],
+    *,
+    layer_kv_cache_spec: Mapping[str, KVCacheSpec] | None = None,
 ) -> dict[str, tuple[torch.Tensor, torch.Tensor]]:
     """Materialize overlay descriptors as contiguous K/V views of one pool.
 
@@ -178,9 +180,15 @@ def allocate_shared_attention_kv_cache(
     upstream permits alignment padding that this K/V split cannot consume.
     """
     descriptors = kv_cache_config.kv_cache_tensors
-    specs = {
-        name: spec for group in kv_cache_config.kv_cache_groups for name, spec in get_group_layer_layouts(group).items()
-    }
+    specs = (
+        layer_kv_cache_spec
+        if layer_kv_cache_spec is not None
+        else {
+            name: spec
+            for group in kv_cache_config.kv_cache_groups
+            for name, spec in get_group_layer_layouts(group).items()
+        }
+    )
     sizes = {descriptor.size for descriptor in descriptors}
     if len(sizes) != 1 or kv_cache_config.num_blocks <= 0:
         raise ValueError("Shared attention KV cache requires one nonempty backing allocation.")
@@ -219,7 +227,11 @@ def try_allocate_model_kv_cache(
 ) -> dict[str, Any] | None:
     """Whole-pool model allocation overrides (Gemma 4 shared pool)."""
     if not sfa_enabled and can_share_full_and_sliding_kv_cache(vllm_config, layer_kv_cache_spec.values()):
-        return allocate_shared_attention_kv_cache(kv_cache_config, allocate_fn)
+        return allocate_shared_attention_kv_cache(
+            kv_cache_config,
+            allocate_fn,
+            layer_kv_cache_spec=layer_kv_cache_spec,
+        )
     return None
 
 
@@ -413,23 +425,24 @@ class ModelAttnMetadataStepContext:
         is_qsa_indexer = isinstance(attn_metadata_builder, QSAMetadataBuilder)
 
         layer_common = common_attn_metadata
+        qsa_updates: dict[str, Any] = {}
         if is_qsa_indexer and self.num_reqs > self.num_actual_reqs:
             # FULL graph padding appends dummy request boundaries to the
             # shared query_start_loc, while QSA reads the CPU tail as its
             # mapped-token count. Expose only the live request boundaries.
-            layer_common = layer_common.replace(
-                query_start_loc_cpu=layer_common.query_start_loc_cpu[: self.num_actual_reqs + 1],
-            )
+            qsa_updates["query_start_loc_cpu"] = layer_common.query_start_loc_cpu[: self.num_actual_reqs + 1]
         backend = getattr(attn_group, "backend", None)
         is_qsa_group = is_qsa_indexer or getattr(backend, "uses_qsa_page_major_kv_view", False)
         if is_qsa_group:
             if self.pcp_context is not None and (self.full_graph_mode or self.for_cudagraph_capture):
-                layer_common = layer_common.replace(graph_pad_size=self.num_input_tokens)
+                qsa_updates["graph_pad_size"] = self.num_input_tokens
             elif self.full_graph_mode and self.num_input_tokens > self.num_actual_tokens:
                 # QSA sizes LI and GBSA tiling buffers from num_actual_tokens.
                 # Replay needs the captured row count. The indexer's CPU
                 # query boundary still marks the end of the live rows.
-                layer_common = layer_common.replace(num_actual_tokens=self.num_input_tokens)
+                qsa_updates["num_actual_tokens"] = self.num_input_tokens
+        if qsa_updates:
+            layer_common = layer_common.replace(**qsa_updates)
 
         metadata_variants: list[tuple[list[str], Any]] = [(attn_group.layer_names, layer_common)]
         if is_sfa_builder and self.draft_layer_names:
