@@ -23,8 +23,10 @@ import torch.nn as nn
 from vllm.config import VllmConfig, replace
 from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import logger
+from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.spec_decode.eagle.utils import load_eagle_model
 from vllm.v1.worker.gpu.spec_decode.mtp.speculator import MTPSpeculator
 from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
@@ -284,21 +286,55 @@ class AscendMTPSpeculator310(AscendTargetDependentARSpeculator, MTPSpeculator):
             self.input_buffers.input_ids[num_reqs:num_tokens_padded].zero_()
 
     @torch.inference_mode()
-    def propose(self, *args, **kwargs):  # type: ignore[no-untyped-def]
-        if get_async_mtp_commit() is not None:
-            # Async MTP step 0 prepares inputs on device; skip pre-step0 host D2H.
-            return super().propose(*args, **kwargs)
-        num_rejected = kwargs.get("num_rejected")
-        if num_rejected is None and len(args) >= 7:
-            num_rejected = args[6]
-        # Prefer host mirror published by postprocess_sampled (already synced).
-        # Avoid an extra device→host copy on every MTP propose.
-        if getattr(self, "_last_num_rejected_cpu", None) is None and isinstance(num_rejected, torch.Tensor):
-            if num_rejected.device.type == "cpu":
-                self._last_num_rejected_cpu = num_rejected
-            else:
-                self._last_num_rejected_cpu = num_rejected.detach().to("cpu")
-        return super().propose(*args, **kwargs)
+    def propose(
+        self,
+        input_batch: InputBatch,
+        attn_metadata: dict[str, Any],
+        slot_mappings: dict[str, torch.Tensor],
+        last_hidden_states: torch.Tensor,
+        aux_hidden_states: list[torch.Tensor] | None,
+        num_sampled: torch.Tensor,
+        num_rejected: torch.Tensor,
+        last_sampled: torch.Tensor,
+        next_prefill_tokens: torch.Tensor,
+        temperature: torch.Tensor,
+        seeds: torch.Tensor,
+        dp_sync_state: Any = None,
+        dummy_run: bool = False,
+        skip_attn_for_dummy_run: bool = False,
+        mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
+        is_profile: Any = None,
+        num_speculative_tokens: int | None = None,
+    ) -> torch.Tensor:
+        # Dummy runs bypass postprocess_sampled and receive zero rejections.
+        if dummy_run:
+            self._last_num_rejected_cpu = torch.zeros_like(num_rejected, device="cpu")
+        elif get_async_mtp_commit() is None and getattr(self, "_last_num_rejected_cpu", None) is None:
+            # Normal steps reuse the ready mirror from postprocess_sampled.
+            # Async step 0 needs no host mirror until the deferred commit.
+            self._last_num_rejected_cpu = num_rejected.detach().to("cpu")
+        try:
+            return super().propose(
+                input_batch=input_batch,
+                attn_metadata=attn_metadata,
+                slot_mappings=slot_mappings,
+                last_hidden_states=last_hidden_states,
+                aux_hidden_states=aux_hidden_states,
+                num_sampled=num_sampled,
+                num_rejected=num_rejected,
+                last_sampled=last_sampled,
+                next_prefill_tokens=next_prefill_tokens,
+                temperature=temperature,
+                seeds=seeds,
+                dp_sync_state=dp_sync_state,
+                dummy_run=dummy_run,
+                skip_attn_for_dummy_run=skip_attn_for_dummy_run,
+                mm_inputs=mm_inputs,
+                is_profile=is_profile,
+                num_speculative_tokens=num_speculative_tokens,
+            )
+        finally:
+            self._last_num_rejected_cpu = None
 
     def _generate_draft(
         self,
@@ -361,26 +397,29 @@ class AscendMTPSpeculator310(AscendTargetDependentARSpeculator, MTPSpeculator):
             prev_ev.synchronize()
 
         need_slots = n_steps * n_groups * num_tokens_padded
+        pin_memory = self.device.type == "npu" and is_pin_memory_available()
         if getattr(self, "_p1_slots_pins", None) is None:
             cap_slots = max(need_slots, n_steps * n_groups * self.max_num_reqs)
             self._p1_slots_pins = [
-                torch.empty((cap_slots,), dtype=bt.slot_mappings.dtype, pin_memory=True) for _ in range(2)
+                torch.empty((cap_slots,), dtype=bt.slot_mappings.dtype, pin_memory=pin_memory) for _ in range(2)
             ]
             self._p1_slots_devs = [
                 torch.empty((cap_slots,), dtype=bt.slot_mappings.dtype, device=self.device) for _ in range(2)
             ]
         elif self._p1_slots_pins[slot_idx].numel() < need_slots:
             cap_slots = max(need_slots, n_steps * n_groups * self.max_num_reqs)
-            self._p1_slots_pins[slot_idx] = torch.empty((cap_slots,), dtype=bt.slot_mappings.dtype, pin_memory=True)
+            self._p1_slots_pins[slot_idx] = torch.empty(
+                (cap_slots,), dtype=bt.slot_mappings.dtype, pin_memory=pin_memory
+            )
             self._p1_slots_devs[slot_idx] = torch.empty((cap_slots,), dtype=bt.slot_mappings.dtype, device=self.device)
         need_seqs = n_steps * num_reqs_padded
         if getattr(self, "_p1_seqs_pins", None) is None:
             cap_seqs = max(need_seqs, n_steps * self.max_num_reqs)
-            self._p1_seqs_pins = [torch.empty((cap_seqs,), dtype=torch.int32, pin_memory=True) for _ in range(2)]
+            self._p1_seqs_pins = [torch.empty((cap_seqs,), dtype=torch.int32, pin_memory=pin_memory) for _ in range(2)]
             self._p1_seqs_devs = [torch.empty((cap_seqs,), dtype=torch.int32, device=self.device) for _ in range(2)]
         elif self._p1_seqs_pins[slot_idx].numel() < need_seqs:
             cap_seqs = max(need_seqs, n_steps * self.max_num_reqs)
-            self._p1_seqs_pins[slot_idx] = torch.empty((cap_seqs,), dtype=torch.int32, pin_memory=True)
+            self._p1_seqs_pins[slot_idx] = torch.empty((cap_seqs,), dtype=torch.int32, pin_memory=pin_memory)
             self._p1_seqs_devs[slot_idx] = torch.empty((cap_seqs,), dtype=torch.int32, device=self.device)
 
         slots_pin_flat = self._p1_slots_pins[slot_idx][:need_slots]
@@ -526,6 +565,7 @@ class AscendMTPSpeculator310(AscendTargetDependentARSpeculator, MTPSpeculator):
                     self.max_model_len,
                     num_speculative_steps,
                     advance_draft_positions=self.advance_draft_positions,
+                    num_tokens_padded=batch_desc.num_tokens,
                 )
             return
 
@@ -576,6 +616,7 @@ class AscendMTPSpeculator310(AscendTargetDependentARSpeculator, MTPSpeculator):
                     self.max_model_len,
                     num_speculative_steps,
                     advance_draft_positions=self.advance_draft_positions,
+                    num_tokens_padded=batch_desc.num_tokens,
                 )
                 if attn_metadata is not None:
                     self._update_decode_attn_metadata(attn_metadata, 1, num_reqs)
