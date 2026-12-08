@@ -106,20 +106,29 @@ def layerwise_topology_namespace(vllm_config: Any, kv_cache_config: Any = None) 
     return f"mooncake_pp_v4:{digest}"
 
 
-def validate_pp_groups(kv_cache_config: Any, parallel_config: Any) -> None:
-    """Fail closed when an all-stage readability check cannot be satisfied.
+def validate_pp_groups(
+    kv_cache_config: Any,
+    parallel_config: Any,
+    owner_stages: dict[int, tuple[int, ...]] | None = None,
+) -> None:
+    """Fail closed when an empty projected group has no known PP owner.
 
-    Empty projected groups need a group-owner manifest shared with the
-    scheduler. Until that protocol exists, do not silently report permanent
-    misses or ignore a group's state (including draft-only groups).
+    ``owner_stages`` is captured from all worker configs before the scheduler
+    projection. Missing metadata is treated as no known owner so an empty
+    projected group cannot silently look up the wrong stage.
     """
     if parallel_config.pipeline_parallel_size == 1 or kv_cache_config is None:
         return
-    empty = [index for index, group in enumerate(kv_cache_config.kv_cache_groups) if not group.layer_names]
+    owned = {group_id for group_id, stages in (owner_stages or {}).items() if stages}
+    empty = [
+        index
+        for index, group in enumerate(kv_cache_config.kv_cache_groups)
+        if not group.layer_names and index not in owned
+    ]
     if empty:
         raise ValueError(
-            f"Mooncake layerwise PP requires each stage to own layers in every KV cache group; empty groups: {empty}. "
-            "Use a partition covering all groups, or disable layerwise pooling. Draft-only groups are not supported."
+            f"Mooncake layerwise PP has empty cache groups without a known PP owner: {empty}. "
+            "Use a partition covering all groups, provide group ownership metadata, or disable layerwise pooling."
         )
 
 
