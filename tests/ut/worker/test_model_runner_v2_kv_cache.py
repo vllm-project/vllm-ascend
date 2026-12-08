@@ -196,8 +196,9 @@ def test_dispatch_preserves_sharded_pcp_request_count():
 def test_initialize_preserves_connector_containers_and_flattens_runner_cache(is_profiling, has_trackers):
     k, v, conv, ssm, single = [torch.empty(3, 4) for _ in range(5)]
     other = torch.empty(3, 4, device="meta")
+    release_lane = vllm_version_is("0.34.0")
     mamba_states = [conv, ssm]
-    if has_trackers and not vllm_version_is("0.34.0"):
+    if has_trackers and not release_lane:
         mamba_states.append(torch.zeros((3, 2), dtype=torch.int32))
     caches = {"attention": (k, None, v), "mamba": mamba_states, "single": single, "other": other}
     expected_runner_cache_ids = [id(tensor) for tensor in (k, v, *mamba_states, single)]
@@ -212,7 +213,7 @@ def test_initialize_preserves_connector_containers_and_flattens_runner_cache(is_
     # the test exercises the KV-connector path only (main-only branch).
     runner.vllm_config.aux_output_config.enabled = False
     runner.jit_warmup_registry.activate.side_effect = nullcontext
-    if vllm_version_is("0.34.0"):
+    if release_lane:
         runner.replayssm_block_copy_tensors = [torch.empty(3, dtype=torch.int32)]
     trackers = [torch.zeros(3, dtype=torch.int32), torch.ones(3, dtype=torch.int32)] if has_trackers else []
     config = KVCacheConfig(num_blocks=3, kv_cache_tensors=[], kv_cache_groups=[])
@@ -245,10 +246,7 @@ def test_initialize_preserves_connector_containers_and_flattens_runner_cache(is_
         return trackers
 
     tracker_context = patch.object(
-        upstream,
-        "get_replayssm_block_copy_tensors",
-        side_effect=collect_initialized_trackers,
-        create=not vllm_version_is("0.34.0"),
+        upstream, "get_replayssm_block_copy_tensors", side_effect=collect_initialized_trackers, create=not release_lane
     )
     with (
         patch.object(upstream, "init_attn_backend", return_value=([], MagicMock(), [])),
@@ -267,7 +265,7 @@ def test_initialize_preserves_connector_containers_and_flattens_runner_cache(is_
         upstream.GPUModelRunner.initialize_kv_cache(runner, config, is_profiling=is_profiling)
 
     assert [id(tensor) for tensor in runner.kv_caches] == expected_runner_cache_ids
-    if vllm_version_is("0.34.0"):
+    if release_lane:
         collect_trackers.assert_called_once_with(runner.compilation_config.static_forward_context)
         assert runner.replayssm_block_copy_tensors is trackers
         assert type(runner.replayssm_block_copy_tensors) is list

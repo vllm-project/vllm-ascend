@@ -32,6 +32,22 @@ def _config(**overrides) -> SimpleNamespace:
     return SimpleNamespace(**values)
 
 
+class _MockDecoderLayer:
+    """Decoder stub that accepts both the release and main forward contracts."""
+
+    use_sequence_parallel_moe = False
+
+    def __init__(self, forward):
+        self._forward = forward
+
+    def __call__(self, positions, hidden_states, residual, llama_4_scaling=None, input_is_sequence_parallel=False):
+        return self._forward(positions, hidden_states, residual, llama_4_scaling)
+
+
+def _mock_layer(forward):
+    return _MockDecoderLayer(forward)
+
+
 def test_native_causal_lm_factory_uses_registered_decoder():
     from vllm.model_executor.models import deepseek_v2 as native
     from vllm.model_executor.models.interfaces import EagleModelMixin
@@ -116,7 +132,8 @@ def test_forward_compilation_does_not_trigger_buffer_mutation_guard(monkeypatch,
     monkeypatch.setattr(patch_deepseek_v2, "get_pp_group", lambda: group)
     model = SimpleNamespace(
         config=SimpleNamespace(llama_4_scaling=None),
-        layers=[lambda positions, hidden, residual, scaling: (hidden + 1, hidden)],
+        use_sequence_parallel_moe=False,
+        layers=[_mock_layer(lambda positions, hidden, residual, scaling: (hidden + 1, hidden))],
         start_layer=0,
         end_layer=1,
         aux_hidden_state_layers=(0,),
@@ -175,8 +192,9 @@ def test_aux_relay_matches_unpartitioned_forward(monkeypatch, with_topk, boundar
             torch.nn.Module.__init__(model)
             model.config = SimpleNamespace(hidden_size=2)
             model.hidden_size = 2
+            model.use_sequence_parallel_moe = False
             model.start_layer, model.end_layer = start, end
-            model.layers = [layer] * 78
+            model.layers = [_mock_layer(layer)] * 78
             model.send_pp_topk_indices = with_topk
             if with_topk:
                 # Receive buffers alias the model's shared indexer buffer.
@@ -323,7 +341,8 @@ def test_pp_forward_propagates_aliased_topk_indices(monkeypatch):
         send_pp_topk_indices=True,
         topk_indices_buffer=topk_indices_buffer,
         config=SimpleNamespace(llama_4_scaling=None),
-        layers=[lambda positions, hidden_states, residual, scaling: (hidden_states, residual)],
+        use_sequence_parallel_moe=False,
+        layers=[_mock_layer(lambda positions, hidden_states, residual, scaling: (hidden_states, residual))],
         start_layer=0,
         end_layer=1,
         aux_hidden_state_layers=(),

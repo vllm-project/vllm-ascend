@@ -5,6 +5,7 @@ import gc
 import sys
 import weakref
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -13,6 +14,7 @@ import torch
 from vllm.v1.executor.multiproc_executor import WorkerProc
 
 from vllm_ascend.distributed.eplb import eplb_communicator
+from vllm_ascend.utils import vllm_version_is
 
 
 class _Tensor:
@@ -275,7 +277,9 @@ def _bare_session(monkeypatch):
     session._hixl = _fake_hixl(session._engine)
     session._device = SimpleNamespace(type="npu", index=0)
     session._usable = True
-    session._confirm_all_ranks = lambda error, _operation: (_ for _ in ()).throw(error) if error else None
+    session._confirm_all_ranks = (  # type: ignore[method-assign]
+        lambda error, _operation: (_ for _ in ()).throw(error) if error else None  # type: ignore[assignment]
+    )
     monkeypatch.setattr(torch, "npu", SimpleNamespace(set_device=lambda _device: None), raising=False)
     return session
 
@@ -567,9 +571,10 @@ def test_initialization_rollback_failure_bypasses_rpc_and_retains_storage(monkey
         worker=SimpleNamespace(rebuild=lambda: communicator.initialize({"main": model_communicator})),
         handle_output=MagicMock(),
     )
+    rpc_request: Any = ("rebuild", (), {}, None) if vllm_version_is("0.34.0") else (0, "rebuild", (), {}, None)
     if rollback_fails:
         with pytest.raises(SystemExit, match="worker must terminate") as fatal:
-            WorkerProc._execute_worker_rpc(rpc, ("rebuild", (), {}, None))
+            WorkerProc._execute_worker_rpc(rpc, rpc_request)
         rpc.handle_output.assert_not_called()
         cause = fatal.value.__cause__
         assert cause is not None and hasattr(cause, "hixl_session")
@@ -581,7 +586,7 @@ def test_initialization_rollback_failure_bypasses_rpc_and_retains_storage(monkey
         assert storage_ref is not None
         assert storage_ref() is not None
     else:
-        WorkerProc._execute_worker_rpc(rpc, ("rebuild", (), {}, None))
+        WorkerProc._execute_worker_rpc(rpc, rpc_request)
         assert isinstance(rpc.handle_output.call_args.args[0], RuntimeError)
         assert communicator._engine is None
         assert communicator._storage_refs == []

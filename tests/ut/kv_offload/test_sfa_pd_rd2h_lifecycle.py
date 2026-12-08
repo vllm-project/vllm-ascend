@@ -33,6 +33,7 @@ def _connector(worker, *, producer):
     connector.connector_worker = worker
     connector.is_producer = producer
     connector.is_consumer = not producer
+    connector._kv_transfer_config = SimpleNamespace(is_kv_producer=producer, is_kv_consumer=not producer)
     connector._connector_metadata = None
     for name, result in (
         ("get_finished", (set(), set())),

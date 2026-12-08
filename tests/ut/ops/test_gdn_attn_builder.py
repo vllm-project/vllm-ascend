@@ -1376,6 +1376,9 @@ def test_checkpoint_offsets_follow_each_groups_reserved_page(monkeypatch):
         assert not builder.supports_update_block_table
         common = create_common_attn_metadata(BatchSpec([160], [160]), 128, torch.device("cpu"))
         common.block_table_tensor = torch.tensor([[page, 77]], dtype=torch.int32)
+        if not vllm_version_is("0.34.0"):
+            # Main plans per-group checkpoints in the scheduler; simulate its map.
+            object.__setattr__(common, "mamba_prefill_checkpoints", {0: (128, page)})
         checkpoint = builder.build(0, common).checkpoint
         assert checkpoint.state_indices.tolist() == [page]
         offsets.extend(checkpoint.checkpoint_offsets.tolist())

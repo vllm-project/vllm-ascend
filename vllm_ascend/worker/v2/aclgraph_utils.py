@@ -48,7 +48,7 @@ from vllm_ascend.compilation.updatable_graph import (
     UpdatableGraph,
 )
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
-from vllm_ascend.utils import use_updatable_graph
+from vllm_ascend.utils import use_updatable_graph, vllm_version_is
 from vllm_ascend.worker.v2.utils import communicator_switch
 
 
@@ -227,12 +227,30 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         progress_bar_desc: str = "Capturing CUDA graphs",
         # vLLM #53869 supplies PCP slot mappings during graph capture.
         pcp_manager: Any = None,
+        # vLLM main passes the PP handler used to slice intermediate tensors.
+        pp_handler: Any = None,
     ) -> None:
         """Capture CUDA graphs for model forward pass."""
         metadata = getattr(model_state, "device_metadata", None)
         model = ModelWithContext(model, device_metadata=metadata)
         try:
             with communicator_switch():
+                # 0.34.0's capture has no pp_handler parameter; only main's
+                # ModelCudaGraphManager accepts it, so forward it per version.
+                if vllm_version_is("0.34.0"):
+                    return super().capture(
+                        model,
+                        model_state,
+                        input_buffers,
+                        intermediate_tensors,
+                        block_tables,
+                        attn_groups,
+                        kv_cache_config,
+                        pcp_manager=pcp_manager,
+                        use_aux_hidden_state_outputs=use_aux_hidden_state_outputs,
+                        lora_capture_hook=lora_capture_hook,
+                        progress_bar_desc=progress_bar_desc,
+                    )
                 return super().capture(
                     model,
                     model_state,
@@ -242,6 +260,7 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
                     attn_groups,
                     kv_cache_config,
                     pcp_manager=pcp_manager,
+                    pp_handler=pp_handler,
                     use_aux_hidden_state_outputs=use_aux_hidden_state_outputs,
                     lora_capture_hook=lora_capture_hook,
                     progress_bar_desc=progress_bar_desc,

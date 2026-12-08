@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import threading
+
 from typing_extensions import override
 from vllm.logger import logger
 from vllm.v1.kv_offload.base import CanonicalKVCaches, OffloadingManager, OffloadingWorker
@@ -18,6 +20,7 @@ from vllm.v1.kv_offload.tiering.spec import (
 from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.cpu_npu import (
     NPUOffloadingWorker,
 )
+from vllm_ascend.utils import vllm_version_is
 
 
 class _NPUWorkerMixin:
@@ -119,13 +122,26 @@ class NPUTieringOffloadingSpec(_NPUWorkerMixin, _TieringOffloadingSpec):
                 primary_kwargs["info"] = self.cpu_info
             primary_tier = tiering_spec.CPUPrimaryTierOffloadingManager(**primary_kwargs)
 
-            primary_kv_view = primary_tier.get_kv_memoryview()
+            # vLLM main hands tiers a ParentContext (manager lock + primary KV
+            # view) instead of the bare view, and requires that shared lock on
+            # the composing manager so tiers can call back under it.
+            if not vllm_version_is("0.34.0"):
+                import vllm.v1.kv_offload.tiering.base as tiering_base
+
+                tier_parent = tiering_base.ParentContext(  # type: ignore[attr-defined]
+                    lock=threading.Lock(),
+                    kv_view=primary_tier.get_kv_memoryview(),
+                )
+            else:
+                tier_parent = primary_tier.get_kv_memoryview()
             for i, tier_config in enumerate(self.secondary_tier_configs):
-                tier = tiering_spec.SecondaryTierFactory.create_secondary_tier(tier_config, primary_kv_view, self)
+                tier = tiering_spec.SecondaryTierFactory.create_secondary_tier(tier_config, tier_parent, self)
                 secondary_tiers.append(tier)
                 logger.info("Created secondary tier #%d (%s)", i, tier.tier_type)
 
             manager_kwargs = dict(primary_tier=primary_tier, secondary_tiers=secondary_tiers)
+            if not vllm_version_is("0.34.0"):
+                manager_kwargs["lock"] = tier_parent.lock
             if hasattr(self, "tier_poll_interval_s"):
                 manager_kwargs["tier_poll_interval_s"] = self.tier_poll_interval_s
             self._manager = tiering_spec.TieringOffloadingManager(**manager_kwargs)
