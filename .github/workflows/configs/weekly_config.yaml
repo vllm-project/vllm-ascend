@@ -182,6 +182,10 @@ a3:
         config_file_path: DeepSeek-V4.1-Flash-W8A8-1M-PD.yaml
         config_base_path: tests/SIT/cases/models/configs/DeepSeek
         size: 2
+      - name: DeepSeek-V4.1-Flash-w4a8-PD-MRV2-Motor-API
+        config_file_path: DeepSeek-V4.1-Flash-w4a8-PD-MRV2-Motor-API.yaml
+        config_base_path: tests/SIT/cases/models/configs/DeepSeek
+        size: 2
       - name: GLM-5.3-Flash-W8A8-1M-1P1D
         config_file_path: GLM-5.3-Flash-W8A8-1M-1P1D.yaml
         config_base_path: tests/SIT/cases/models/configs/GLM
