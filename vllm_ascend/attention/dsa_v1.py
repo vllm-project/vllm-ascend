@@ -499,6 +499,8 @@ class AscendDSAReqMetadata:
     dspark_swa_indices: torch.Tensor | None = None
     vision_swa_indices: torch.Tensor | None = None
     ori_topk_length: torch.Tensor | None = None
+    # Shared by the CANN plan and the attention layers using that plan.
+    sharedkv_cmp_lengths: tuple[torch.Tensor, torch.Tensor] | None = None
 
 
 @dataclass
@@ -913,6 +915,13 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
         # +1 holds the FIA dummy request inserted by mixed-batch padding.
         self.qli_seqused_k: torch.Tensor = torch.zeros(max_qli_reqs + 1, dtype=torch.int32, device=self.device)
         self.qli_cmp_residual_k: torch.Tensor = torch.zeros(max_qli_reqs + 1, dtype=torch.int32, device=self.device)
+        # Eager requests own their derived tensors. Graph replay instead derives
+        # lengths from its live input inside the captured attention operation.
+        self.prepare_sharedkv_lengths = (
+            self.compressor_ratio > 1
+            and sas_plan.get_dsa_sparse_attn_metadata_op() is sharedkv_flash_mla_metadata
+            and compilation_config.cudagraph_mode == CUDAGraphMode.NONE
+        )
         self._device_metadata_enabled = False
         self._device_metadata_tasks: tuple[DeviceMetadataTask, ...] = ()
         # dspark_lens_scratch pairs with dspark_swa_indices_buffer (allocated
@@ -1791,6 +1800,8 @@ class AscendDSAAttentionMetadataBuilder(AscendDSAMetadataBuilder):
             elif dspark_swa:
                 query_lens = query_start_loc[1:] - query_start_loc[:-1]
                 sas_seq_lens = torch.minimum(seq_lens, query_lens + self.model_config.hf_config.sliding_window)
+            if req.sharedkv_cmp_lengths is not None and sas_seq_lens is seq_lens:
+                metadata_kwargs["seqused_cmp_kv"], metadata_kwargs["cmp_residual_kv"] = req.sharedkv_cmp_lengths
             sas_metadata = metadata_op(
                 **metadata_kwargs,
                 num_heads_q=n_local_heads,
@@ -1947,6 +1958,8 @@ class AscendDSAAttentionMetadataBuilder(AscendDSAMetadataBuilder):
             cu_seqlens_ori_kv = query_start_loc
 
         def build_sas_metadata() -> torch.Tensor:
+            if self.prepare_sharedkv_lengths:
+                req.sharedkv_cmp_lengths = (seq_lens // self.compressor_ratio, seq_lens % self.compressor_ratio)
             return self._build_sas_metadata(
                 metadata_cache=metadata_cache,
                 layer_name=layer_name,
@@ -3042,6 +3055,8 @@ class AscendDSAImpl(AttentionImplBase[Any]):
                     attn_kwargs.update(ori_mask_mode=0, ori_topk_length=swa_req_metadata.ori_topk_length)
         else:
             assert compressor_metadata is not None
+            if common_metadata.sharedkv_cmp_lengths is not None:
+                attn_kwargs["seqused_cmp_kv"], attn_kwargs["cmp_residual_kv"] = common_metadata.sharedkv_cmp_lengths
             attn_kwargs.update(
                 cmp_kv=compress_kv_cache,
                 cmp_block_table=common_metadata.block_table,

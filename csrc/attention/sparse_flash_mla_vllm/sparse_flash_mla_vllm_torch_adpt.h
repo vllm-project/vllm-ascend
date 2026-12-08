@@ -24,14 +24,7 @@ constexpr int64_t DIM_4 = 4;
 
 constexpr int64_t SMLA_METADATA_SIZE = 1024;
 
-inline at::Tensor GetValidSparseFlashMlaTensor(
-    const c10::optional<at::Tensor> &tensor, const at::Device &device)
-{
-    return tensor.has_value()
-               ? tensor.value()
-               : at::empty({0}, at::TensorOptions().dtype(at::kInt).device(device));
-}
-
+template <bool UseCann>
 at::Tensor npu_sparse_flash_mla_metadata(
     int64_t numHeadsQ, int64_t numHeadsKv, int64_t headDim, const c10::optional<at::Tensor> &cuSeqlensQ,
     const c10::optional<at::Tensor> &cuSeqlensOriKv, const c10::optional<at::Tensor> &cuSeqlensCmpKv,
@@ -64,15 +57,17 @@ at::Tensor npu_sparse_flash_mla_metadata(
     }
 
     at::Tensor output = torch::empty({SMLA_METADATA_SIZE}, torch::dtype(torch::kInt32).device(outputDevice));
-    auto cuSeqlensQVal = GetValidSparseFlashMlaTensor(cuSeqlensQ, outputDevice);
-    auto cuSeqlensOriKvVal = GetValidSparseFlashMlaTensor(cuSeqlensOriKv, outputDevice);
-    auto cuSeqlensCmpKvVal = GetValidSparseFlashMlaTensor(cuSeqlensCmpKv, outputDevice);
-    auto sequsedQVal = GetValidSparseFlashMlaTensor(sequsedQ, outputDevice);
-    auto sequsedOriKvVal = GetValidSparseFlashMlaTensor(sequsedOriKv, outputDevice);
-    auto sequsedCmpKvVal = GetValidSparseFlashMlaTensor(sequsedCmpKv, outputDevice);
-    auto cmpResidualKvVal = GetValidSparseFlashMlaTensor(cmpResidualKv, outputDevice);
-    auto oriTopkLengthVal = GetValidSparseFlashMlaTensor(oriTopkLength, outputDevice);
-    auto cmpTopkLengthVal = GetValidSparseFlashMlaTensor(cmpTopkLength, outputDevice);
+    // Absent read-only length inputs use the same zero-element int32 tensor.
+    auto empty = at::empty({0}, output.options());
+    auto cuSeqlensQVal = cuSeqlensQ.value_or(empty);
+    auto cuSeqlensOriKvVal = cuSeqlensOriKv.value_or(empty);
+    auto cuSeqlensCmpKvVal = cuSeqlensCmpKv.value_or(empty);
+    auto sequsedQVal = sequsedQ.value_or(empty);
+    auto sequsedOriKvVal = sequsedOriKv.value_or(empty);
+    auto sequsedCmpKvVal = sequsedCmpKv.value_or(empty);
+    auto cmpResidualKvVal = cmpResidualKv.value_or(empty);
+    auto oriTopkLengthVal = oriTopkLength.value_or(empty);
+    auto cmpTopkLengthVal = cmpTopkLength.value_or(empty);
 
     // convert str
     std::string layoutQStr = std::string(layoutQ);
@@ -80,7 +75,14 @@ at::Tensor npu_sparse_flash_mla_metadata(
     char *layoutQPtr = const_cast<char *>(layoutQStr.c_str());
     char *layoutKvPtr = const_cast<char *>(layoutKvStr.c_str());
 
-    EXEC_NPU_CMD(aclnnSparseFlashMlaVllmMetadata, cuSeqlensQVal, cuSeqlensOriKvVal, cuSeqlensCmpKvVal, sequsedQVal,
+    auto launch = [](auto&&... args) {
+        if constexpr (UseCann) {
+            EXEC_NPU_CMD(aclnnSparseFlashMlaMetadata, args...);
+        } else {
+            EXEC_NPU_CMD(aclnnSparseFlashMlaVllmMetadata, args...);
+        }
+    };
+    launch(cuSeqlensQVal, cuSeqlensOriKvVal, cuSeqlensCmpKvVal, sequsedQVal,
               sequsedOriKvVal, sequsedCmpKvVal, cmpResidualKvVal, oriTopkLengthVal, cmpTopkLengthVal, numHeadsQ,
               numHeadsKv, headDim, batchSize, maxSeqlenQ, maxSeqlenOriKv, maxSeqlenCmpKv, oriTopk, cmpTopk, cmpRatio,
               oriMaskMode, cmpMaskMode, oriWinLeft, oriWinRight, layoutQPtr, layoutKvPtr, hasOriKv, hasCmpKv, output);
@@ -145,6 +147,7 @@ std::tuple<at::Tensor, at::Tensor> MakeSparseFlashMlaOutputs(const at::Tensor &q
     return {attenOut, softmaxLse};
 }
 
+template <bool UseCann>
 std::tuple<at::Tensor, at::Tensor> npu_sparse_flash_mla(
     const at::Tensor &q, const c10::optional<at::Tensor> &oriKv, const c10::optional<at::Tensor> &cmpKv,
     const c10::optional<at::Tensor> &oriSparseIndices, const c10::optional<at::Tensor> &cmpSparseIndices,
@@ -170,7 +173,14 @@ std::tuple<at::Tensor, at::Tensor> npu_sparse_flash_mla(
     at::Tensor attenOut = std::get<0>(sparseFlashMlaAttenOut);
     at::Tensor softmaxLse = std::get<1>(sparseFlashMlaAttenOut);
 
-    EXEC_NPU_CMD(aclnnSparseFlashMlaVllm, q, oriKv, cmpKv, oriSparseIndices, cmpSparseIndices, oriBlockTable, cmpBlockTable,
+    auto launch = [](auto&&... args) {
+        if constexpr (UseCann) {
+            EXEC_NPU_CMD(aclnnSparseFlashMla, args...);
+        } else {
+            EXEC_NPU_CMD(aclnnSparseFlashMlaVllm, args...);
+        }
+    };
+    launch(q, oriKv, cmpKv, oriSparseIndices, cmpSparseIndices, oriBlockTable, cmpBlockTable,
               cuSeqlensQ, cuSeqlensOriKv, cuSeqlensCmpKv, sequsedQ, sequsedOriKv, sequsedCmpKv, cmpResidualKv,
               oriTopkLength, cmpTopkLength, sinks, metadata, softmaxScale, cmpRatio, oriMaskMode, cmpMaskMode,
               oriWinLeft, oriWinRight, layoutQPtr, layoutKvPtr, topkValueMode, returnSoftmaxLse, attenOut, softmaxLse);

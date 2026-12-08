@@ -6,11 +6,37 @@ import torch
 
 from vllm_ascend.attention.sparse_flash_mla import (
     _ensure_sinks,
+    _get_eager_sharedkv_ops,
+    _get_sharedkv_ops,
     sharedkv_flash_mla,
     sharedkv_flash_mla_metadata,
     sparse_flash_mla,
     sparse_flash_mla_metadata,
 )
+
+
+@pytest.mark.parametrize("plan_size", [1024, 2048])
+def test_sharedkv_eager_dispatch_respects_plan_capacity(plan_size):
+    device = mock.Mock(type="npu")
+    with (
+        mock.patch("vllm_ascend.attention.sparse_flash_mla.enable_custom_op", return_value=True),
+        mock.patch("vllm_ascend.attention.utils.get_sparse_flash_mla_plan_buffer_size", return_value=plan_size),
+        mock.patch.object(torch.ops, "_C_ascend") as native,
+        mock.patch("vllm_ascend.attention.sparse_flash_mla._get_sparse_flash_mla_ops") as toolkit,
+    ):
+        ops = _get_eager_sharedkv_ops.__wrapped__(device)
+        if plan_size == 1024:
+            assert ops == (native.npu_sparse_flash_mla_cann, native.npu_sparse_flash_mla_metadata_cann)
+        else:
+            assert ops is toolkit.return_value
+
+
+def test_sharedkv_compile_uses_registered_graph_converters():
+    with (
+        mock.patch.object(torch.compiler, "is_compiling", return_value=True),
+        mock.patch("vllm_ascend.attention.sparse_flash_mla._get_sparse_flash_mla_ops") as toolkit,
+    ):
+        assert _get_sharedkv_ops(torch.empty(0)) is toolkit.return_value
 
 
 @pytest.mark.parametrize("ratio", [1, 4, 128])
@@ -21,9 +47,7 @@ def test_sharedkv_pair_uses_same_paged_lengths(ratio):
     plan = torch.arange(1024, dtype=torch.int32)
     attention = mock.Mock()
     metadata = mock.Mock(return_value=plan)
-    with mock.patch(
-        "vllm_ascend.attention.sparse_flash_mla._get_sparse_flash_mla_ops", return_value=(attention, metadata)
-    ):
+    with mock.patch("vllm_ascend.attention.sparse_flash_mla._get_sharedkv_ops", return_value=(attention, metadata)):
         result = sharedkv_flash_mla_metadata(**args, has_cmp_kv=ratio > 1, seqused_q=torch.empty(0), max_seqlen_kv=261)
         sharedkv_flash_mla(torch.empty(0), **args, sinks=torch.ones(4), metadata=result)
     for call in (metadata.call_args, attention.call_args):
@@ -47,9 +71,7 @@ def test_sharedkv_dspark_keeps_logical_indices_and_lengths():
     lengths = torch.tensor([[2]], dtype=torch.int32)
     args = dict(cmp_ratio=1, seqused_kv=torch.tensor([6], dtype=torch.int32), ori_mask_mode=0, ori_topk_length=lengths)
     attention, metadata = mock.Mock(), mock.Mock()
-    with mock.patch(
-        "vllm_ascend.attention.sparse_flash_mla._get_sparse_flash_mla_ops", return_value=(attention, metadata)
-    ):
+    with mock.patch("vllm_ascend.attention.sparse_flash_mla._get_sharedkv_ops", return_value=(attention, metadata)):
         plan = sharedkv_flash_mla_metadata(**args, has_cmp_kv=False, ori_topk=indices.shape[-1])
         sharedkv_flash_mla(torch.empty(0), **args, ori_sparse_indices=indices, sinks=torch.ones(4), metadata=plan)
     assert metadata.call_args.kwargs["ori_topk"] == 3

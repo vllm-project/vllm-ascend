@@ -8,6 +8,8 @@ from typing import Any
 
 import torch
 
+from vllm_ascend.utils import enable_custom_op
+
 
 @lru_cache
 def _get_sparse_flash_mla_ops() -> tuple[Callable, Callable]:
@@ -22,13 +24,39 @@ def _get_sparse_flash_mla_ops() -> tuple[Callable, Callable]:
         ) from exc
 
 
+@lru_cache
+def _get_eager_sharedkv_ops(device: torch.device) -> tuple[Callable, Callable]:
+    # A2/A3's directly registered binding allocates one 1024-entry plan page.
+    # A stream can reduce the available cores but cannot increase that size.
+    from vllm_ascend.attention.utils import SPARSE_FLASH_MLA_PLAN_ALIGNMENT, get_sparse_flash_mla_plan_buffer_size
+
+    if (
+        device.type == "npu"
+        and enable_custom_op()
+        and get_sparse_flash_mla_plan_buffer_size(device) == SPARSE_FLASH_MLA_PLAN_ALIGNMENT
+    ):
+        ops = torch.ops._C_ascend
+        if hasattr(ops, "npu_sparse_flash_mla_cann") and hasattr(ops, "npu_sparse_flash_mla_metadata_cann"):
+            return ops.npu_sparse_flash_mla_cann, ops.npu_sparse_flash_mla_metadata_cann
+    return _get_sparse_flash_mla_ops()
+
+
+def _get_sharedkv_ops(input_tensor: torch.Tensor | None) -> tuple[Callable, Callable]:
+    # Graph converters are registered against the toolkit's operator names.
+    if torch.compiler.is_compiling() or input_tensor is None:
+        return _get_sparse_flash_mla_ops()
+    return _get_eager_sharedkv_ops(input_tensor.device)
+
+
 def _add_compressed_kv_lengths(kwargs: dict[str, Any]) -> None:
     cmp_ratio = kwargs.get("cmp_ratio") or 0
     seqused_ori_kv = kwargs.get("seqused_ori_kv")
     if cmp_ratio <= 1 or seqused_ori_kv is None:
         return
-    kwargs.setdefault("seqused_cmp_kv", seqused_ori_kv // cmp_ratio)
-    kwargs.setdefault("cmp_residual_kv", seqused_ori_kv % cmp_ratio)
+    if "seqused_cmp_kv" not in kwargs:
+        kwargs["seqused_cmp_kv"] = seqused_ori_kv // cmp_ratio
+    if "cmp_residual_kv" not in kwargs:
+        kwargs["cmp_residual_kv"] = seqused_ori_kv % cmp_ratio
     if kwargs.get("max_seqlen_cmp_kv") is None and kwargs.get("max_seqlen_ori_kv") is not None:
         kwargs["max_seqlen_cmp_kv"] = kwargs["max_seqlen_ori_kv"] // cmp_ratio
 
@@ -43,8 +71,7 @@ def _drop_paged_kv_cu_seqlens(kwargs: dict[str, Any]) -> None:
     kwargs.pop("cu_seqlens_cmp_kv", None)
 
 
-def sparse_flash_mla_metadata(**kwargs):
-    """Adapt existing DSA metadata kwargs to SparseFlashMla BF16 KV."""
+def _prepare_metadata_kwargs(kwargs: dict[str, Any]) -> None:
     kwargs.pop("device", None)
     kwargs.pop("kv_quant_mode", None)
     # This adapter is only selected for the BF16 paged-KV path. SparseFlashMla
@@ -56,6 +83,11 @@ def sparse_flash_mla_metadata(**kwargs):
         kwargs["max_seqlen_ori_kv"] = kwargs.pop("max_seqlen_kv")
     _drop_paged_kv_cu_seqlens(kwargs)
     _add_compressed_kv_lengths(kwargs)
+
+
+def sparse_flash_mla_metadata(**kwargs):
+    """Adapt existing DSA metadata kwargs to SparseFlashMla BF16 KV."""
+    _prepare_metadata_kwargs(kwargs)
     _, metadata_op = _get_sparse_flash_mla_ops()
     return metadata_op(**kwargs)
 
@@ -65,7 +97,12 @@ def sharedkv_flash_mla_metadata(**kwargs):
     # DSA's seqused_q is an empty placeholder. cu_seqlens_q carries the
     # actual lengths; do not pass a second, empty query description.
     kwargs.pop("seqused_q", None)
-    return sparse_flash_mla_metadata(**kwargs)
+    _prepare_metadata_kwargs(kwargs)
+    # The toolkit treats an absent/None metadata attribute as its schema default.
+    kwargs = {key: value for key, value in kwargs.items() if value is not None}
+    kwargs.setdefault("cmp_ratio", 1)
+    _, metadata_op = _get_sharedkv_ops(kwargs.get("cu_seqlens_q"))
+    return metadata_op(**kwargs)
 
 
 def sharedkv_flash_mla(q: torch.Tensor, **kwargs):
@@ -76,7 +113,8 @@ def sharedkv_flash_mla(q: torch.Tensor, **kwargs):
     _drop_paged_kv_cu_seqlens(kwargs)
     _add_compressed_kv_lengths(kwargs)
     _ensure_sinks(kwargs)
-    attention_op, _ = _get_sparse_flash_mla_ops()
+    kwargs.setdefault("cmp_ratio", 1)
+    attention_op, _ = _get_sharedkv_ops(q)
     return attention_op(q, **kwargs)
 
 

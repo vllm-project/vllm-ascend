@@ -861,9 +861,7 @@ def test_sharedkv_draft_uses_request_positions_and_full_sequence_length(deferred
         if deferred:
             builder.enable_dspark_device_metadata(max_num_tokens=16)
         raw_metadata = MagicMock(return_value=torch.zeros(builder.sas_metadata_buffer_size, dtype=torch.int32))
-        with patch(
-            "vllm_ascend.attention.sparse_flash_mla._get_sparse_flash_mla_ops", return_value=(None, raw_metadata)
-        ):
+        with patch("vllm_ascend.attention.sparse_flash_mla._get_sharedkv_ops", return_value=(None, raw_metadata)):
             req = _build_draft_req_metadata(
                 builder,
                 torch.tensor([261], dtype=torch.int32),
