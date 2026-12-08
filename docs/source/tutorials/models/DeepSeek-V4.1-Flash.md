@@ -335,6 +335,11 @@ vLLM Ascend revision.
         cannot be evenly divided across 16 logical devices. It also reduces
         duplicate host-memory copies. The A3 container example uses `--ipc=host` so
         all four local DP ranks share the host IPC namespace.
+        On Model Runner V2, CPU-offloaded Engram tables require sharing when
+        the data parallel size or prefill context parallel size exceeds one.
+        Each Prefill and Decode service checks its own topology at startup.
+        Set `dp_shared_memory` to `true` or omit it to use the default.
+        An explicit `false` stops startup with a configuration error.
     - `--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'` captures the
         Decode path while Prefill remains outside the captured graph.
     - `--safetensors-load-strategy lazy` avoids eagerly materializing the whole
