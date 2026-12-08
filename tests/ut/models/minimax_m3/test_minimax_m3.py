@@ -592,3 +592,190 @@ class TestMiniMaxM3Modeling(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_minimax_m3_unified_kv_cache_bf16_mixed(monkeypatch) -> None:
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
+
+    import vllm_ascend.worker.v2.attn_utils as attn_utils
+    from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
+    from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
+    from vllm_ascend.models.minimax_m3.msa_m3 import (
+        AscendMiniMaxM3DenseBackend,
+        AscendMiniMaxM3IndexerBackend,
+        AscendMiniMaxM3SparseBackend,
+    )
+
+    num_blocks = 2
+    dense_spec = FullAttentionSpec(block_size=256, num_kv_heads=2, head_size=128, dtype=torch.bfloat16)
+    sparse_spec = FullAttentionSpec(block_size=256, num_kv_heads=2, head_size=128, dtype=torch.bfloat16)
+    indexer_spec = AscendSFAIndexerCacheSpec(
+        block_size=256, num_kv_heads=1, head_size=128, dtype=torch.bfloat16, scale_dim=0
+    )
+    backing_size = num_blocks * (
+        dense_spec.page_size_bytes + sparse_spec.page_size_bytes + indexer_spec.page_size_bytes
+    )
+    config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=backing_size,
+                layers=["dense.0"],
+                layer_stride=num_blocks * dense_spec.page_size_bytes,
+                block_stride=dense_spec.page_size_bytes,
+                offset=0,
+            ),
+            KVCacheTensor(
+                size=backing_size,
+                layers=["sparse.0"],
+                layer_stride=num_blocks * sparse_spec.page_size_bytes,
+                block_stride=sparse_spec.page_size_bytes,
+                offset=num_blocks * dense_spec.page_size_bytes,
+            ),
+            KVCacheTensor(
+                size=backing_size,
+                layers=["sparse.0.indexer"],
+                layer_stride=num_blocks * indexer_spec.page_size_bytes,
+                block_stride=indexer_spec.page_size_bytes,
+                offset=num_blocks * (dense_spec.page_size_bytes + sparse_spec.page_size_bytes),
+            ),
+        ],
+        kv_cache_groups=[
+            KVCacheGroupSpec(["dense.0"], dense_spec),
+            KVCacheGroupSpec(["sparse.0"], sparse_spec),
+            KVCacheGroupSpec(["sparse.0.indexer"], indexer_spec),
+        ],
+    )
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(model_type="minimax_m3"),
+            hf_text_config=SimpleNamespace(model_type="minimax_m3_text"),
+        ),
+        cache_config=SimpleNamespace(cache_dtype="auto"),
+        additional_config={},
+        kv_transfer_config=None,
+    )
+    backend_map = {
+        "dense.0": AscendMiniMaxM3DenseBackend,
+        "sparse.0": AscendMiniMaxM3SparseBackend,
+        "sparse.0.indexer": AscendMiniMaxM3IndexerBackend,
+    }
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: vllm_config)
+    monkeypatch.setattr(
+        attn_utils,
+        "get_layers_from_vllm_config",
+        lambda *_: {n: SimpleNamespace(get_attn_backend=lambda b=b: b, num_heads=1) for n, b in backend_map.items()},
+    )
+    monkeypatch.setattr(attn_utils, "get_shared_kv_cache_layers", lambda *_: {})
+
+    caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), None, [128, 128, 128])
+    storages = {t.untyped_storage().data_ptr() for parts in caches.values() for t in parts}
+    assert len(storages) == 1
+
+    dk, dv = caches["dense.0"]
+    assert dk.shape == (4, 128, 2, 128)
+    assert dv.data_ptr() == dk.data_ptr() + dk[0].nbytes
+
+    sk, sv = caches["sparse.0"]
+    assert sk.shape == (4, 128, 2, 128)
+    assert sk.is_contiguous() and sv.is_contiguous()
+    assert sv.data_ptr() == sk.data_ptr() + sk.nbytes
+
+    (idx_k,) = caches["sparse.0.indexer"]
+    assert idx_k.shape == (4, 128, 128)
+    assert idx_k.is_contiguous()
+
+
+def test_minimax_m3_unified_kv_cache_int8_c8(monkeypatch) -> None:
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
+
+    import vllm_ascend.worker.v2.attn_utils as attn_utils
+    from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
+    from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
+    from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
+    from vllm_ascend.models.minimax_m3.msa_m3 import (
+        AscendMiniMaxM3IndexerBackend,
+        AscendMiniMaxM3SparseBackend,
+    )
+
+    num_blocks = 2
+    dense_spec = FullAttentionSpec(block_size=256, num_kv_heads=2, head_size=128, dtype=torch.bfloat16)
+    sparse_spec = FullAttentionSpec(
+        block_size=256, num_kv_heads=2, head_size=128, dtype=torch.int8, state_content_bytes=260
+    )
+    indexer_spec = AscendSFAIndexerCacheSpec(
+        block_size=256, num_kv_heads=1, head_size=128, dtype=torch.int8, scale_dim=1, scale_dtype=torch.float32
+    )
+    backing_size = num_blocks * (
+        dense_spec.page_size_bytes + sparse_spec.page_size_bytes + indexer_spec.page_size_bytes
+    )
+    config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=backing_size,
+                layers=["dense.0"],
+                layer_stride=num_blocks * dense_spec.page_size_bytes,
+                block_stride=dense_spec.page_size_bytes,
+                offset=0,
+            ),
+            KVCacheTensor(
+                size=backing_size,
+                layers=["sparse.0"],
+                layer_stride=num_blocks * sparse_spec.page_size_bytes,
+                block_stride=sparse_spec.page_size_bytes,
+                offset=num_blocks * dense_spec.page_size_bytes,
+            ),
+            KVCacheTensor(
+                size=backing_size,
+                layers=["sparse.0.indexer"],
+                layer_stride=num_blocks * indexer_spec.page_size_bytes,
+                block_stride=indexer_spec.page_size_bytes,
+                offset=num_blocks * (dense_spec.page_size_bytes + sparse_spec.page_size_bytes),
+            ),
+        ],
+        kv_cache_groups=[
+            KVCacheGroupSpec(["dense.0"], dense_spec),
+            KVCacheGroupSpec(["sparse.0"], sparse_spec),
+            KVCacheGroupSpec(["sparse.0.indexer"], indexer_spec),
+        ],
+    )
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(model_type="minimax_m3"),
+            hf_text_config=SimpleNamespace(model_type="minimax_m3_text"),
+        ),
+        cache_config=SimpleNamespace(cache_dtype="int8"),
+        additional_config={},
+        kv_transfer_config=None,
+    )
+    backend_map = {
+        "dense.0": AscendAttentionBackend,
+        "sparse.0": AscendMiniMaxM3SparseBackend,
+        "sparse.0.indexer": AscendMiniMaxM3IndexerBackend,
+    }
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: vllm_config)
+    monkeypatch.setattr(
+        attn_utils,
+        "get_layers_from_vllm_config",
+        lambda *_: {n: SimpleNamespace(get_attn_backend=lambda b=b: b, num_heads=1) for n, b in backend_map.items()},
+    )
+    monkeypatch.setattr(attn_utils, "get_shared_kv_cache_layers", lambda *_: {})
+
+    caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), None, [128, 128, 128])
+    storages = {t.untyped_storage().data_ptr() for parts in caches.values() for t in parts}
+    assert len(storages) == 1
+
+    sk, sv, sk_scale = caches["sparse.0"]
+    assert sk.shape == (4, 128, 2, 128)
+    assert sv.shape == (4, 128, 2, 128)
+    assert sk_scale.shape == (4, 2, 128, 1)
+    assert sk_scale.dtype is torch.float32
+    assert sk_scale.stride(0) * 4 == sparse_spec.page_size_bytes // 2
+
+    idx_k, idx_scale = caches["sparse.0.indexer"]
+    assert idx_k.shape == (4, 128, 128)
+    assert idx_scale.shape == (4, 128, 1)
+    assert idx_k.is_contiguous() and idx_scale.is_contiguous()
+    assert idx_k.view(-1, idx_k.shape[-1]).shape == (512, 128)
+    assert idx_scale.view(-1, idx_scale.shape[-1]).shape == (512, 1)

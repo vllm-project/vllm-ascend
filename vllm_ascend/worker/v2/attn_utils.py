@@ -83,7 +83,6 @@ from vllm_ascend.core.kv_cache_compat import (
 from vllm_ascend.core.kv_cache_interface import (
     AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
-    AscendPackedAttentionSpec,
     AscendSFAIndexerCacheSpec,
     get_kv_cache_compression_ratio,
     requires_padded_page_layout,
@@ -1132,9 +1131,7 @@ def _allocate_kv_cache(
             k_size = kv_cache_tensor_size
             for layer_name in shared_names:
                 kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(k_size, alignment, device)
-        elif (
-            type(example_spec) is FullAttentionSpec or isinstance(example_spec, AscendPackedAttentionSpec)
-        ) and not enable_sfa(vllm_config):
+        elif type(example_spec) is FullAttentionSpec and not enable_sfa(vllm_config):
             for layer_name in shared_names:
                 layer_spec = layer_kv_cache_spec[layer_name]
                 layer_size = kv_cache_config.num_blocks * layer_spec.page_size_bytes
@@ -1398,7 +1395,10 @@ def create_kv_cache_runtime_views(
                 )
                 if view_order is not None:
                     cache_shapes = tuple(
-                        (*(shape[dim] for dim in view_order), *shape[len(view_order) :]) for shape in cache_shapes
+                        (*(shape[dim] for dim in view_order), *shape[len(view_order) :])
+                        if len(shape) >= len(view_order)
+                        else shape
+                        for shape in cache_shapes
                     )
                 raw = backing[start : start + span]
                 uses_contiguous = (
@@ -1592,6 +1592,11 @@ _UNIFIED_KV_CACHE_NON_SPECIALIZED_MODEL_TYPES = (
     "step5",
     "step5_vl",
     "step5_mtp",
+    "minimax_m3",
+    "minimax_m3_text",
+    "minimax_m3_vl",
+    "minimax_m3_mtp",
+    "minimax_m3_dspark",
 )
 
 
@@ -1611,7 +1616,15 @@ def _should_use_unified_kv_cache(
         return False
     if (
         text_model_type in _UNIFIED_KV_CACHE_NON_SPECIALIZED_MODEL_TYPES
-        or outer_model_type in ("kimi_k31", "gemma4", "step5", "step5_vl", "step5_mtp")
+        or outer_model_type in (
+            "kimi_k31",
+            "gemma4",
+            "step5",
+            "step5_vl",
+            "step5_mtp",
+            "minimax_m3",
+            "minimax_m3_vl",
+        )
         or is_c8_mxfp_kv_quant(vllm_config)
     ):
         return True
@@ -1712,21 +1725,6 @@ def _reshape_mamba_kv_cache(
     )
 
 
-def _reshape_packed_attention_cache(
-    raw_cache: torch.Tensor, spec: AscendPackedAttentionSpec, kernel_block_size: int
-) -> tuple[torch.Tensor, ...]:
-    kernel_pages = spec.block_size // kernel_block_size
-    num_blocks = raw_cache.numel() // spec.page_size_bytes * kernel_pages
-    shapes, dtypes = spec.get_packed_cache_layout(kernel_block_size)
-    views = create_cache_component_views(
-        raw_cache,
-        [(num_blocks, *shape) for shape in shapes],
-        dtypes,
-        spec.page_size_bytes // kernel_pages,
-    )
-    return tuple(views)
-
-
 def _reshape_kv_cache_v2(
     attn_groups: Sequence[AttentionGroup],
     kv_cache_raw_tensors: dict[str, Any],
@@ -1756,12 +1754,6 @@ def _reshape_kv_cache_v2(
                 continue
 
             kv_cache_spec = layer_kv_cache_spec[layer_name]
-
-            if isinstance(kv_cache_spec, AscendPackedAttentionSpec):
-                kv_caches[layer_name] = _reshape_packed_attention_cache(
-                    kv_cache_raw_tensors[layer_name], kv_cache_spec, kernel_block_size
-                )
-                continue
 
             raw_cache = kv_cache_raw_tensors[layer_name]
             if isinstance(group_spec, AscendSFAIndexerCacheSpec):

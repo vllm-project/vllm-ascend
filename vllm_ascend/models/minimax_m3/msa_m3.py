@@ -39,9 +39,11 @@ from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheSpec,
 )
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
+from vllm_ascend.attention.utils import KVCacheRuntimeShapes
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.device.hardware_profile import (
     DeviceAdaptorFamily,
@@ -231,6 +233,17 @@ class AscendMiniMaxM3DenseBackend(AscendAttentionBackend):
         # Only the block declaration differs; retain the parent's CP support.
         return AscendAttentionBackend.supports_pcp()
 
+    @classmethod
+    def get_runtime_shapes_and_dtypes(
+        cls,
+        spec: AttentionSpec,
+        num_blocks: int,
+        kernel_block_size: int | None = None,
+    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
+        return AscendAttentionBackend.get_runtime_shapes_and_dtypes(
+            spec, num_blocks, kernel_block_size=kernel_block_size
+        )
+
 
 def _get_minimax_m3_dense_backend(backend: type[AttentionBackend]) -> type[AttentionBackend]:
     if backend is AscendAttentionBackend and _is_minimax_m3_fp8_kv_cache(get_current_vllm_config_or_none()):
@@ -239,6 +252,7 @@ def _get_minimax_m3_dense_backend(backend: type[AttentionBackend]) -> type[Atten
 
 
 class AscendMiniMaxM3IndexerBackend(AttentionBackend):
+    uses_contiguous_cache_components: ClassVar[bool] = True
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.bfloat16, torch.float16]
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
         "auto",
@@ -301,6 +315,28 @@ class AscendMiniMaxM3IndexerBackend(AttentionBackend):
         if include_num_layers_dimension:
             raise NotImplementedError
         return (0, 1, 2)
+
+    @classmethod
+    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
+        return (KVCacheLayout.LBNHC,)
+
+    @classmethod
+    def get_runtime_shapes_and_dtypes(
+        cls,
+        spec: AscendSFAIndexerCacheSpec,
+        num_blocks: int,
+        kernel_block_size: int | None = None,
+    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
+        """Describe MiniMax-M3 3D indexer components as [kernel_blocks, tokens, elements]."""
+        tokens = spec.block_size if kernel_block_size is None else kernel_block_size
+        if tokens <= 0 or spec.block_size % tokens:
+            raise ValueError("MiniMax-M3 indexer kernel block size must divide the manager block size.")
+        blocks = num_blocks * spec.sfa_dcp_replicated_indexer_size * (spec.block_size // tokens)
+        key_shape = (blocks, tokens, spec.head_size)
+        if not spec.scale_dim:
+            return (key_shape,), (spec.dtype,)
+        scale_shape = (blocks, tokens, spec.scale_dim)
+        return (key_shape, scale_shape), (spec.dtype, spec.scale_dtype)
 
 
 class AscendMiniMaxM3IndexerCache(nn.Module, AttentionLayerBase):
@@ -812,6 +848,36 @@ class AscendMiniMaxM3SparseBackend(AttentionBackend):
         if include_num_layers_dimension:
             raise NotImplementedError
         return (0, 1, 2, 3, 4)
+
+    @classmethod
+    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
+        return (KVCacheLayout.LBNHC,)
+
+    @classmethod
+    def uses_contiguous_cache_components(cls, spec: AttentionSpec | None = None) -> bool:
+        return getattr(spec, "dtype", None) != torch.int8
+
+    @classmethod
+    def get_runtime_shapes_and_dtypes(
+        cls,
+        spec: AttentionSpec,
+        num_blocks: int,
+        kernel_block_size: int | None = None,
+    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
+        """Describe MiniMax-M3 sparse cache components in logical [B, H, N, C] order."""
+        block_size = spec.block_size if kernel_block_size is None else kernel_block_size
+        if block_size <= 0 or spec.block_size % block_size:
+            raise ValueError("MiniMax-M3 sparse kernel block size must divide the manager block size.")
+        runtime_blocks = num_blocks * (spec.block_size // block_size)
+        prefix = (runtime_blocks, spec.num_kv_heads, block_size)
+        k_shape = (*prefix, spec.head_size)
+        v_shape = (*prefix, spec.head_size_v)
+        if spec.dtype == torch.int8:
+            # Pre-transpose [B, N, H, 1] so LBNHC's (0, 2, 1, 3) view order yields
+            # GBSA/Mooncake's [B, H, N, 1] per-token K scale layout.
+            scale_shape = (runtime_blocks, block_size, spec.num_kv_heads, 1)
+            return (k_shape, v_shape, scale_shape), (spec.dtype, spec.dtype, torch.float32)
+        return (k_shape, v_shape), (spec.dtype, spec.dtype)
 
 
 @dataclass

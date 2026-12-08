@@ -12,8 +12,7 @@ import torch
 import vllm.v1.kv_cache_interface as kvi
 from vllm.v1.kv_cache_interface import KVCacheConfig, MLAAttentionSpec
 
-from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, UniformTypeKVCacheSpecs
-from vllm_ascend.core.kv_cache_interface import AscendMiniMaxM3Int8CacheSpec
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, UniformTypeKVCacheSpecs
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import (
     MooncakeBaseConnectorWorker,
@@ -161,7 +160,7 @@ def test_register_kv_caches_uses_config_order_and_publishes_tensor_metadata(monk
 @pytest.mark.parametrize("group_type", ["compat", "native"])
 def test_register_c8_caches_preserves_packed_page_strides(monkeypatch, group_type) -> None:
     backend = AscendMiniMaxM3SparseBackend
-    spec = AscendMiniMaxM3Int8CacheSpec(block_size=256, num_kv_heads=1, head_size=128, dtype=torch.int8)
+    spec = FullAttentionSpec(block_size=256, num_kv_heads=1, head_size=128, dtype=torch.int8, state_content_bytes=260)
     indexer_spec = replace(
         make_sfa_indexer_spec(block_size=256, replication_size=1),
         dtype=torch.int8,
@@ -175,21 +174,29 @@ def test_register_c8_caches_preserves_packed_page_strides(monkeypatch, group_typ
         group = kvi.KVCacheGroup(specs, attn_utils.FullAttentionManager.config(), spec.block_size)
     else:
         group = KVCacheGroupSpec(list(specs), UniformTypeKVCacheSpecs(spec.block_size, specs))
-    block_stride = sum(s.page_size_bytes for s in specs.values())
+    backing_size = 2 * (2 * spec.page_size_bytes + indexer_spec.page_size_bytes)
     config = KVCacheConfig(
         num_blocks=2,
         kv_cache_tensors=[
             make_kv_cache_tensor(
-                size=2 * block_stride,
-                layers=list(specs),
-                layer_stride=spec.page_size_bytes,
-                block_stride=block_stride,
-            )
+                size=backing_size,
+                layers=["layer.0", "layer.1"],
+                layer_stride=2 * spec.page_size_bytes,
+                block_stride=spec.page_size_bytes,
+                offset=0,
+            ),
+            make_kv_cache_tensor(
+                size=backing_size,
+                layers=["layer.0.indexer"],
+                layer_stride=2 * indexer_spec.page_size_bytes,
+                block_stride=indexer_spec.page_size_bytes,
+                offset=4 * spec.page_size_bytes,
+            ),
         ],
         kv_cache_groups=[group],
     )
     vllm_config = SimpleNamespace(
-        model_config=None,
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="minimax_m3_text")),
         cache_config=SimpleNamespace(cache_dtype="int8"),
         additional_config={},
         kv_transfer_config=SimpleNamespace(kv_connector_extra_config={}),
@@ -219,15 +226,14 @@ def test_register_c8_caches_preserves_packed_page_strides(monkeypatch, group_typ
     metadata = worker.xfer_handshake_metadata
     assert metadata.layer_names == list(specs)
     assert metadata.block_lens == [[16384, 16384, 512]] * 2 + [[1024, 512]]
-    assert metadata.block_strides == [[33280] * 3] * 2 + [[1536, 1536]]
+    assert metadata.block_strides == [[33280] * 3] * 2 + [[1024, 512]]
     assert metadata.block_size_scales == [[2] * 3, [2] * 3, [2, 2]]
     assert caches["layer.0"][2].shape == (4, 1, 128, 1)
     assert caches["layer.0"][2].dtype == torch.float32
     transfer_engine.register_buffer.assert_called_once()
     ptrs, lengths = transfer_engine.register_buffer.call_args.args
-    assert ptrs == [caches[name][0].data_ptr() for name in specs]
-    assert all(length >= 4 * 33280 for length in lengths[:2])
-    assert lengths[2] >= 4 * (1024 + 512)
+    assert ptrs == [caches["layer.0"][0].data_ptr()]
+    assert lengths[0] >= backing_size
 
 
 @pytest.mark.parametrize(
