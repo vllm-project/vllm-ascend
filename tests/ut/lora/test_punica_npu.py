@@ -64,6 +64,7 @@ def _make_wrapper(
         (AscendDeviceType._310P, 8, False),
         (AscendDeviceType.A2, 128, True),
         (AscendDeviceType.A2, 16, False),
+        (AscendDeviceType.A5, 8, True),
     ],
 )
 def test_punica_init_selects_kernel_backend(device_type, max_lora_rank, expect_torch_ops) -> None:
@@ -90,11 +91,13 @@ def test_punica_init_selects_kernel_backend(device_type, max_lora_rank, expect_t
         )
     refresh.assert_called_once()
     if expect_torch_ops:
-        from vllm.lora.ops.torch_ops import bgmv_shrink
+        from vllm.lora.ops.torch_ops import bgmv_shrink, sgmv_shrink
 
         assert wrapper.bgmv_shrink is bgmv_shrink
+        assert wrapper.sgmv_shrink is sgmv_shrink
     else:
         assert wrapper.bgmv_shrink is lora_ops.bgmv_shrink
+        assert wrapper.sgmv_shrink is lora_ops.sgmv_shrink
 
 
 def test_punica_init_allocates_single_lora_mask_on_310p() -> None:
