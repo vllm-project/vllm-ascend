@@ -299,7 +299,22 @@ Before starting:
     - TP1 × DP1 runs on a single 950DT device (`2`) with the `Qwen4-35B-A3B-W4A8-PLE-MXFP8` checkpoint (`--quantization ascend --dtype bfloat16`).
     - Enables `--tokenizer-mode qwen4`, `--mamba-ssm-cache-dtype bfloat16`, Engram CPU offload (`--engram-config '{"cpu_offload":true}'`), prefix caching, `FULL_DECODE_ONLY` graph capture, and three-token MTP.
 
-    For the official `Qwen/Qwen4-35B-A3B-FP8` checkpoint, single-card 950DT serving can use paged fused inference attention for its 256-dimensional QSA heads. Select native block FP8 with `--additional-config '{"fp8_mode":"native"}'`, BF16 activations and KV, TP1, `--max-num-seqs 1` and `--max-model-len 4096`. Decode graph replay supports the same model's MTP head with up to three draft tokens. Model registration and device-resident FP8 PLE support are prerequisites when serving with Engram CPU offload disabled.
+    **Official block-FP8 checkpoint on one 950DT**
+
+    From the vLLM Ascend repository root, set `MODEL_DIR` to the downloaded
+    `Qwen/Qwen4-35B-A3B-FP8` checkpoint and select an available device.
+
+    ```bash
+    ASCEND_RT_VISIBLE_DEVICES=0 vllm serve "$MODEL_DIR" \
+        --config examples/online_serving/qwen4-35b-a3b-fp8-950dt.yaml
+    ```
+
+    This profile keeps the checkpoint's 128 × 128 block-FP8 weights and its
+    E4M3 PLE embeddings on the NPU. It uses BF16 activations and KV cache,
+    paged fused attention for the 256-dimensional QSA heads, and decode graph
+    replay. One active request can use up to 4,096 tokens, including the
+    generated response. The server uses the checkpoint's native Qwen4 tokenizer
+    and chat renderer. Send text and image requests to `/v1/chat/completions`.
 
 **Service Verification:**
 
