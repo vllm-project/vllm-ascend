@@ -9,7 +9,6 @@ from vllm_ascend.models.common.ops import fused_qknorm_rope as fusion
 
 class Rotary:
     def __init__(self, head_dim):
-        self.head_size = head_dim
         self.rotary_dim = head_dim
         self.is_neox_style = True
         self.use_mtp = False
@@ -22,7 +21,6 @@ class Norm:
         self.bias = None
         self.bias_loaded = False
         self.variance_epsilon = 1e-6
-        self.has_weight = True
         self.pass_weight = True
         self.variance_size_override = None
 
@@ -85,57 +83,33 @@ def test_qwen3_mtp_requires_config_without_sequence_parallel(monkeypatch, has_co
     assert (state is not None) == (has_config and not sequence_parallel)
 
 
-def test_forward_uses_prepared_state_after_weights_change(monkeypatch):
+def test_forward_uses_prepared_bias_state(monkeypatch):
     _enable_fusion(monkeypatch)
     kernel = Mock(return_value=(object(), object(), object()))
     monkeypatch.setattr(fusion.DeviceOperator, "split_qkv_rmsnorm_rope", kernel)
     qkv, positions, q_norm, k_norm, rope, q_size, kv_size = _inputs()
     layer = SimpleNamespace(q_norm=q_norm, k_norm=k_norm, rotary_emb=rope, q_size=q_size, kv_size=kv_size, head_dim=128)
-    assert not fusion.prepare_qknorm_rope_fusion(layer).use_bias
-
     q_norm.bias = torch.full_like(q_norm.weight, 0.25)
     k_norm.bias = torch.full_like(k_norm.weight, -0.5)
+    unloaded_state = fusion.prepare_qknorm_rope_fusion(layer)
     q_norm.bias_loaded = k_norm.bias_loaded = True
-    state = fusion.prepare_qknorm_rope_fusion(layer)
+    loaded_state = fusion.prepare_qknorm_rope_fusion(layer)
     static_checks = Mock(side_effect=AssertionError("Forward must use the prepared fusion state"))
     monkeypatch.setattr(fusion, "get_ascend_config", static_checks)
 
+    result = fusion.maybe_fused_qknorm_rope(qkv, positions, q_norm, k_norm, rope, q_size, kv_size, 128, unloaded_state)
+    assert result is kernel.return_value
+    assert kernel.call_args.kwargs["q_bias"] is None
+    assert kernel.call_args.kwargs["k_bias"] is None
+
     for token_count in (1, 3):
         result = fusion.maybe_fused_qknorm_rope(
-            qkv[:token_count], positions[:token_count], q_norm, k_norm, rope, q_size, kv_size, 128, state
+            qkv[:token_count], positions[:token_count], q_norm, k_norm, rope, q_size, kv_size, 128, loaded_state
         )
         assert result is kernel.return_value
         assert kernel.call_args.kwargs["q_bias"] is q_norm.bias
         assert kernel.call_args.kwargs["k_bias"] is k_norm.bias
     static_checks.assert_not_called()
-
-
-def test_qwen3_qk_fusion_dispatch(monkeypatch):
-    _enable_fusion(monkeypatch)
-    fused = (object(), object(), object())
-    kernel = Mock(return_value=fused)
-    monkeypatch.setattr(fusion.DeviceOperator, "split_qkv_rmsnorm_rope", kernel)
-    qkv, positions, q_norm, k_norm, rope, q_size, kv_size = _inputs()
-    q_norm.bias = torch.zeros(128, dtype=torch.bfloat16)
-    k_norm.bias = torch.zeros(128, dtype=torch.bfloat16)
-
-    assert _prepare_and_run(qkv, positions, q_norm, k_norm, rope, q_size, kv_size, 128) is fused
-    assert kernel.call_args.kwargs["q_bias"] is None
-    assert kernel.call_args.kwargs["k_bias"] is None
-
-
-def test_qwen3_qk_fusion_passes_loaded_norm_biases(monkeypatch):
-    _enable_fusion(monkeypatch)
-    kernel = Mock(return_value=(object(), object(), object()))
-    monkeypatch.setattr(fusion.DeviceOperator, "split_qkv_rmsnorm_rope", kernel)
-    qkv, positions, q_norm, k_norm, rope, q_size, kv_size = _inputs()
-    q_norm.bias = torch.full((128,), 0.25, dtype=torch.bfloat16)
-    k_norm.bias = torch.full((128,), -0.5, dtype=torch.bfloat16)
-    q_norm.bias_loaded = k_norm.bias_loaded = True
-
-    assert _prepare_and_run(qkv, positions, q_norm, k_norm, rope, q_size, kv_size, 128) is kernel.return_value
-    assert kernel.call_args.kwargs["q_bias"] is q_norm.bias
-    assert kernel.call_args.kwargs["k_bias"] is k_norm.bias
 
 
 def test_qwen3_qk_fusion_falls_back_for_single_loaded_bias(monkeypatch):
