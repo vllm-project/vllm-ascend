@@ -1,0 +1,4 @@
+pr: 24914
+entries:
+  - category: bugfix
+    text: Fixed a DeepSeek V4.1 startup failure with Engram and Breakable PIECEWISE graph capture on Ascend.
