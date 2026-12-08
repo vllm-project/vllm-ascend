@@ -16,15 +16,31 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 
+from dataclasses import dataclass
+from types import SimpleNamespace
+from typing import Any
+
 import torch
+from vllm.model_executor.warmup.jit_warmup import kernel_launcher
+from vllm.model_executor.warmup.jit_warmup_triton_helper import (
+    LaunchSpec,
+    TritonWarmupTensor,
+    triton_scalar_specialization_rep,
+)
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 
-from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
+from vllm_ascend.ops.triton.ascend_jit_warmup import AscendTritonJitKernel
+from vllm_ascend.ops.triton.triton_utils import (
+    get_vectorcore_num,
+    init_device_properties_triton,
+)
 
 # Longer scheduled contexts are split across additional request-local workers.
 _MAX_CONTEXT_BLOCK_SIZE = 256
+# Every reachable value of the dynamic tile width (see _context_tile_width).
+_CONTEXT_TILE_WIDTHS = (2, 4, 8, 16, 32, 64, 128, 256)
 _QUERY_BLOCK_SIZE = 16
 _SAMPLE_BLOCK_SIZE = 16
 # Elements per vector iteration for graph-padding stores, not buffer-size limits.
@@ -32,6 +48,40 @@ _SAMPLE_BLOCK_SIZE = 16
 _REQUEST_PADDING_BLOCK_SIZE = 16
 _SAMPLE_PADDING_BLOCK_SIZE = 64
 _QUERY_PADDING_BLOCK_SIZE = 256
+
+
+def _workers_per_req(
+    num_reqs: int,
+    vectorcore_count: int,
+    max_target_query_len: int,
+    num_query_per_req: int,
+    num_speculative_steps: int,
+) -> int:
+    """Derive the request-local worker count for the 2-D launch grid."""
+    workers_for_parallelism = max(1, vectorcore_count // num_reqs)
+    workers_for_context = max(1, triton.cdiv(max_target_query_len, _MAX_CONTEXT_BLOCK_SIZE))
+    workers_for_query = max(1, triton.cdiv(num_query_per_req, _QUERY_BLOCK_SIZE))
+    workers_for_sample = max(1, triton.cdiv(num_speculative_steps, _SAMPLE_BLOCK_SIZE))
+    return max(
+        workers_for_parallelism,
+        workers_for_context,
+        workers_for_query,
+        workers_for_sample,
+    )
+
+
+def _context_tile_width(max_target_query_len: int, workers_per_req: int) -> int:
+    """Derive the kernel context tile width (the BLOCK_SIZE constexpr).
+
+    The reachable value set is exactly ``_CONTEXT_TILE_WIDTHS``; the warmup
+    wrapper precompiles all buckets so no width is compiled for the first
+    time during serving (see #20334).
+    """
+    max_ctx_per_worker = triton.cdiv(max_target_query_len, workers_per_req)
+    return min(
+        _MAX_CONTEXT_BLOCK_SIZE,
+        triton.next_power_of_2(max(2, max_ctx_per_worker)),
+    )
 
 
 @triton.jit
@@ -82,7 +132,7 @@ def _dflash_local_slot(
     return tl.where(valid & is_local & (block_numbers != 0), slot, PAD_SLOT_ID)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["block_table_stride"])
 def _prepare_dflash_inputs_kernel(
     # Outputs
     out_input_ids_ptr,
@@ -351,33 +401,22 @@ def prepare_dflash_inputs_triton(
     init_device_properties_triton()
     vectorcore_count = get_vectorcore_num()
 
-    workers_for_parallelism = max(1, vectorcore_count // num_reqs)
-    workers_for_context = max(1, triton.cdiv(max_target_query_len, _MAX_CONTEXT_BLOCK_SIZE))
-    workers_for_query = max(1, triton.cdiv(num_query_per_req, _QUERY_BLOCK_SIZE))
-    workers_for_sample = max(1, triton.cdiv(num_speculative_steps, _SAMPLE_BLOCK_SIZE))
-    workers_per_req = max(
-        workers_for_parallelism,
-        workers_for_context,
-        workers_for_query,
-        workers_for_sample,
+    workers_per_req = _workers_per_req(
+        num_reqs,
+        vectorcore_count,
+        max_target_query_len,
+        num_query_per_req,
+        num_speculative_steps,
     )
-
-    max_ctx_per_worker = triton.cdiv(max_target_query_len, workers_per_req)
-    block_size_kernel = min(
-        _MAX_CONTEXT_BLOCK_SIZE,
-        triton.next_power_of_2(max(2, max_ctx_per_worker)),
-    )
+    block_size_kernel = _context_tile_width(max_target_query_len, workers_per_req)
 
     if block_size <= 0:
         raise ValueError("Manager block size must be positive.")
     if block_stride is None:
         block_stride = block_size
 
-    _prepare_dflash_inputs_kernel[(num_reqs, workers_per_req)](
-        input_buffers.input_ids,
-        input_buffers.positions,
-        input_buffers.query_start_loc,
-        input_buffers.seq_lens,
+    _PREPARE_DFLASH_INPUTS_KERNEL(
+        input_buffers,
         query_slot_mapping,
         context_positions,
         context_slot_mapping,
@@ -386,36 +425,29 @@ def prepare_dflash_inputs_triton(
         sample_idx_mapping,
         temperature,
         seeds,
-        input_batch.positions,
-        input_batch.query_start_loc,
-        input_batch.idx_mapping,
-        last_sampled,
-        next_prefill_tokens,
+        input_batch,
         num_sampled,
         num_rejected,
+        last_sampled,
+        next_prefill_tokens,
         input_temperature,
         input_seeds,
         block_table,
-        block_table.stride(0),
-        parallel_drafting_token_id,
-        block_size,
-        block_stride,
-        num_query_per_req,
-        num_speculative_steps,
-        max_num_reqs,
-        max_num_tokens,
-        max_model_len,
-        cp_rank,
-        SAMPLE_FROM_ANCHOR=sample_from_anchor,
-        PAD_SLOT_ID=PAD_SLOT_ID,
-        CP_SIZE=cp_size,
-        CP_INTERLEAVE=cp_interleave,
-        BLOCK_SIZE=block_size_kernel,
-        QUERY_BLOCK_SIZE=_QUERY_BLOCK_SIZE,
-        SAMPLE_BLOCK_SIZE=_SAMPLE_BLOCK_SIZE,
-        REQUEST_PADDING_BLOCK_SIZE=_REQUEST_PADDING_BLOCK_SIZE,
-        SAMPLE_PADDING_BLOCK_SIZE=_SAMPLE_PADDING_BLOCK_SIZE,
-        QUERY_PADDING_BLOCK_SIZE=_QUERY_PADDING_BLOCK_SIZE,
+        block_size=block_size,
+        cp_rank=cp_rank,
+        cp_size=cp_size,
+        cp_interleave=cp_interleave,
+        parallel_drafting_token_id=parallel_drafting_token_id,
+        num_query_per_req=num_query_per_req,
+        num_speculative_steps=num_speculative_steps,
+        max_num_reqs=max_num_reqs,
+        max_num_tokens=max_num_tokens,
+        max_model_len=max_model_len,
+        sample_from_anchor=sample_from_anchor,
+        num_reqs=num_reqs,
+        workers_per_req=workers_per_req,
+        block_size_kernel=block_size_kernel,
+        block_stride=block_stride,
     )
     # Upstream's prepare kernel also writes is_padding: the query rows above are
     # real and the rest up to max_num_tokens is padding. MoE layers in the draft
@@ -423,3 +455,298 @@ def prepare_dflash_inputs_triton(
     num_query_tokens = num_reqs * num_query_per_req
     input_buffers.is_padding[:num_query_tokens].fill_(False)
     input_buffers.is_padding[num_query_tokens:max_num_tokens].fill_(True)
+
+
+class PrepareDFlashInputsKernel(AscendTritonJitKernel["PrepareDFlashInputsKernel.CompileKey"]):
+    """Warmup-enabled owner of ``_prepare_dflash_inputs_kernel``.
+
+    The Triton specialization key is the product of the constexpr values
+    tracked in ``CompileKey`` and the default scalar-specialization classes
+    of the non-``do_not_specialize`` scalars. Within one serving process
+    all of the latter are fixed by the configuration except
+    ``block_size_kernel``, whose reachable set is exactly
+    ``_CONTEXT_TILE_WIDTHS`` — so ``get_warmup_keys`` below enumerates a
+    closed key space and no width is ever hit cold during serving (see
+    #20334). ``block_table_stride`` is ``do_not_specialize``d on the
+    kernel: it varies with request lengths and would otherwise re-open the
+    key space via divisibility specialization.
+    """
+
+    kernel = _prepare_dflash_inputs_kernel
+
+    @dataclass(frozen=True)
+    class CompileKey:
+        # constexpr values (vary by serving configuration)
+        block_size_kernel: int  # BLOCK_SIZE: the dynamic specialization dimension
+        sample_from_anchor: bool  # SAMPLE_FROM_ANCHOR
+        cp_size: int  # CP_SIZE
+        cp_interleave: int  # CP_INTERLEAVE
+        # default scalar-specialization classes of the remaining kernel scalars.
+        # Triton hashes the specialization class, not the raw value, so these
+        # fields store triton_scalar_specialization_rep values and the key
+        # matches the runtime specialization exactly.
+        block_size: int
+        block_stride: int
+        parallel_drafting_token_id: int
+        num_query_per_req: int
+        num_speculative_steps: int
+        max_num_reqs: int
+        max_num_tokens: int
+        max_model_len: int
+        cp_rank: int
+
+    def dispatch(
+        self,
+        *,
+        block_size: int,
+        block_stride: int,
+        cp_rank: int,
+        cp_size: int,
+        cp_interleave: int,
+        parallel_drafting_token_id: int,
+        num_query_per_req: int,
+        num_speculative_steps: int,
+        max_num_reqs: int,
+        max_num_tokens: int,
+        max_model_len: int,
+        sample_from_anchor: bool,
+        block_size_kernel: int,
+    ) -> "PrepareDFlashInputsKernel.CompileKey":
+        return self.CompileKey(
+            block_size_kernel=block_size_kernel,
+            sample_from_anchor=sample_from_anchor,
+            cp_size=cp_size,
+            cp_interleave=cp_interleave,
+            block_size=triton_scalar_specialization_rep(block_size),
+            block_stride=triton_scalar_specialization_rep(block_stride),
+            parallel_drafting_token_id=triton_scalar_specialization_rep(parallel_drafting_token_id),
+            num_query_per_req=triton_scalar_specialization_rep(num_query_per_req),
+            num_speculative_steps=triton_scalar_specialization_rep(num_speculative_steps),
+            max_num_reqs=triton_scalar_specialization_rep(max_num_reqs),
+            max_num_tokens=triton_scalar_specialization_rep(max_num_tokens),
+            max_model_len=triton_scalar_specialization_rep(max_model_len),
+            cp_rank=triton_scalar_specialization_rep(cp_rank),
+        )
+
+    def get_warmup_keys(
+        self,
+        *,
+        block_size: int,
+        block_stride: int,
+        cp_size: int,
+        cp_interleave: int,
+        parallel_drafting_token_id: int,
+        num_query_per_req: int,
+        num_speculative_steps: int,
+        max_num_reqs: int,
+        max_num_tokens: int,
+        max_model_len: int,
+        cp_ranks: range,
+    ) -> list["PrepareDFlashInputsKernel.CompileKey"]:
+        """One key per (tile width, sample_from_anchor, cp rank); identical reps
+        across ranks deduplicate in the registry. Both ``sample_from_anchor``
+        variants are enumerated because the live drafter may use either
+        (see the pinned DFlashSpeculator caller in upstream vLLM).
+        PAD_SLOT_ID and the QUERY/SAMPLE/PADDING block sizes are module-level
+        constants and never change, so they are not part of the key."""
+        keys: list[PrepareDFlashInputsKernel.CompileKey] = []
+        for sample_from_anchor in (False, True):
+            for cp_rank in cp_ranks:
+                for block_size_kernel in _CONTEXT_TILE_WIDTHS:
+                    keys.append(
+                        self.dispatch(
+                            block_size=block_size,
+                            block_stride=block_stride,
+                            cp_rank=cp_rank,
+                            cp_size=cp_size,
+                            cp_interleave=cp_interleave,
+                            parallel_drafting_token_id=parallel_drafting_token_id,
+                            num_query_per_req=num_query_per_req,
+                            num_speculative_steps=num_speculative_steps,
+                            max_num_reqs=max_num_reqs,
+                            max_num_tokens=max_num_tokens,
+                            max_model_len=max_model_len,
+                            sample_from_anchor=sample_from_anchor,
+                            block_size_kernel=block_size_kernel,
+                        )
+                    )
+        return keys
+
+    def warmup_inputs(self, compile_key: "PrepareDFlashInputsKernel.CompileKey") -> dict[str, Any]:
+        """Compile-only metadata mirroring runtime argument shapes; the
+        kernel is compiled, never launched. Scalars carry specialization-rep
+        values so the compiled variant matches the runtime specialization
+        class; grid values are arbitrary (grid dims do not join the key)."""
+        key = compile_key
+        input_buffers = SimpleNamespace(
+            input_ids=TritonWarmupTensor(torch.int32, shape=(1,)),
+            positions=TritonWarmupTensor(torch.int64, shape=(1,)),
+            query_start_loc=TritonWarmupTensor(torch.int32, shape=(2,)),
+            seq_lens=TritonWarmupTensor(torch.int32, shape=(1,)),
+        )
+        input_batch = SimpleNamespace(
+            positions=TritonWarmupTensor(torch.int64, shape=(1,)),
+            query_start_loc=TritonWarmupTensor(torch.int32, shape=(2,)),
+            # idx_mapping is int64 at runtime (DFlashSpeculator via np.intp);
+            # Triton includes pointer dtypes in the compile signature.
+            idx_mapping=TritonWarmupTensor(torch.int64, shape=(1,)),
+        )
+        return dict(
+            input_buffers=input_buffers,
+            query_slot_mapping=TritonWarmupTensor(torch.int32, shape=(1,)),
+            context_positions=TritonWarmupTensor(torch.int64, shape=(1,)),
+            context_slot_mapping=TritonWarmupTensor(torch.int32, shape=(1,)),
+            sample_indices=TritonWarmupTensor(torch.int64, shape=(1,)),
+            sample_pos=TritonWarmupTensor(torch.int64, shape=(1,)),
+            # sample_idx_mapping is int64 at runtime (allocated as int64 by
+            # the speculator; Triton includes pointer dtypes in the compile
+            # signature, so warming with int32 would miss the cache).
+            sample_idx_mapping=TritonWarmupTensor(torch.int64, shape=(1,)),
+            temperature=TritonWarmupTensor(torch.float32, shape=(1,)),
+            seeds=TritonWarmupTensor(torch.int64, shape=(1,)),
+            input_batch=input_batch,
+            num_sampled=TritonWarmupTensor(torch.int32, shape=(1,)),
+            num_rejected=TritonWarmupTensor(torch.int32, shape=(1,)),
+            last_sampled=TritonWarmupTensor(torch.int64, shape=(1,)),
+            next_prefill_tokens=TritonWarmupTensor(torch.int32, shape=(1,)),
+            input_temperature=TritonWarmupTensor(torch.float32, shape=(1,)),
+            input_seeds=TritonWarmupTensor(torch.int64, shape=(1,)),
+            block_table=TritonWarmupTensor(torch.int32, shape=(1, 1), strides=(1, 1)),
+            block_size=key.block_size,
+            block_stride=key.block_stride,
+            cp_rank=key.cp_rank,
+            cp_size=key.cp_size,
+            cp_interleave=key.cp_interleave,
+            parallel_drafting_token_id=key.parallel_drafting_token_id,
+            num_query_per_req=key.num_query_per_req,
+            num_speculative_steps=key.num_speculative_steps,
+            max_num_reqs=key.max_num_reqs,
+            max_num_tokens=key.max_num_tokens,
+            max_model_len=key.max_model_len,
+            sample_from_anchor=key.sample_from_anchor,
+            num_reqs=1,
+            workers_per_req=1,
+            block_size_kernel=key.block_size_kernel,
+        )
+
+    @kernel_launcher
+    def __call__(
+        self,
+        input_buffers: InputBuffers,
+        query_slot_mapping: torch.Tensor,
+        context_positions: torch.Tensor,
+        context_slot_mapping: torch.Tensor,
+        sample_indices: torch.Tensor,
+        sample_pos: torch.Tensor,
+        sample_idx_mapping: torch.Tensor,
+        temperature: torch.Tensor,
+        seeds: torch.Tensor,
+        input_batch: InputBatch,
+        num_sampled: torch.Tensor,
+        num_rejected: torch.Tensor,
+        last_sampled: torch.Tensor,
+        next_prefill_tokens: torch.Tensor,
+        input_temperature: torch.Tensor,
+        input_seeds: torch.Tensor,
+        block_table: torch.Tensor,
+        *,
+        block_size: int,
+        block_stride: int,
+        cp_rank: int,
+        cp_size: int,
+        cp_interleave: int,
+        parallel_drafting_token_id: int,
+        num_query_per_req: int,
+        num_speculative_steps: int,
+        max_num_reqs: int,
+        max_num_tokens: int,
+        max_model_len: int,
+        sample_from_anchor: bool,
+        num_reqs: int,
+        workers_per_req: int,
+        block_size_kernel: int,
+    ) -> LaunchSpec:
+        return (num_reqs, workers_per_req), dict(
+            out_input_ids_ptr=input_buffers.input_ids,
+            out_query_positions_ptr=input_buffers.positions,
+            out_query_start_loc_ptr=input_buffers.query_start_loc,
+            out_seq_lens_ptr=input_buffers.seq_lens,
+            out_query_slot_mapping_ptr=query_slot_mapping,
+            out_context_positions_ptr=context_positions,
+            out_context_slot_mapping_ptr=context_slot_mapping,
+            out_sample_indices_ptr=sample_indices,
+            out_sample_pos_ptr=sample_pos,
+            out_sample_idx_mapping_ptr=sample_idx_mapping,
+            out_temperature_ptr=temperature,
+            out_seeds_ptr=seeds,
+            target_positions_ptr=input_batch.positions,
+            target_query_start_loc_ptr=input_batch.query_start_loc,
+            idx_mapping_ptr=input_batch.idx_mapping,
+            last_sampled_ptr=last_sampled,
+            next_prefill_tokens_ptr=next_prefill_tokens,
+            num_sampled_ptr=num_sampled,
+            num_rejected_ptr=num_rejected,
+            temperature_ptr=input_temperature,
+            seeds_ptr=input_seeds,
+            block_table_ptr=block_table,
+            block_table_stride=block_table.stride(0),
+            parallel_drafting_token_id=parallel_drafting_token_id,
+            block_size=block_size,
+            block_stride=block_stride,
+            num_query_per_req=num_query_per_req,
+            num_speculative_steps=num_speculative_steps,
+            max_num_reqs=max_num_reqs,
+            max_num_tokens=max_num_tokens,
+            max_model_len=max_model_len,
+            cp_rank=cp_rank,
+            SAMPLE_FROM_ANCHOR=sample_from_anchor,
+            PAD_SLOT_ID=PAD_SLOT_ID,
+            CP_SIZE=cp_size,
+            CP_INTERLEAVE=cp_interleave,
+            BLOCK_SIZE=block_size_kernel,
+            QUERY_BLOCK_SIZE=_QUERY_BLOCK_SIZE,
+            SAMPLE_BLOCK_SIZE=_SAMPLE_BLOCK_SIZE,
+            REQUEST_PADDING_BLOCK_SIZE=_REQUEST_PADDING_BLOCK_SIZE,
+            SAMPLE_PADDING_BLOCK_SIZE=_SAMPLE_PADDING_BLOCK_SIZE,
+            QUERY_PADDING_BLOCK_SIZE=_QUERY_PADDING_BLOCK_SIZE,
+        )
+
+
+_PREPARE_DFLASH_INPUTS_KERNEL = PrepareDFlashInputsKernel()
+
+
+def register_dflash_prepare_inputs_warmup(
+    *,
+    block_size: int,
+    block_stride: int,
+    cp_size: int,
+    cp_interleave: int,
+    parallel_drafting_token_id: int,
+    num_query_per_req: int,
+    num_speculative_steps: int,
+    max_num_reqs: int,
+    max_num_tokens: int,
+    max_model_len: int,
+) -> bool:
+    """Register the DFlash input kernel for warmup compilation.
+
+    ``block_size_kernel`` (the tile width) is the only key dimension that
+    varies after startup; ``get_warmup_keys`` expands it over all
+    ``_CONTEXT_TILE_WIDTHS`` buckets and both ``sample_from_anchor``
+    variants, so no key is compiled for the first time during serving.
+    The block-table stride is ``do_not_specialize``d on the kernel and
+    therefore not part of the key. No-op outside an active registry window.
+    """
+    return _PREPARE_DFLASH_INPUTS_KERNEL.register_warmup(
+        block_size=block_size,
+        block_stride=block_stride,
+        cp_size=cp_size,
+        cp_interleave=cp_interleave,
+        parallel_drafting_token_id=parallel_drafting_token_id,
+        num_query_per_req=num_query_per_req,
+        num_speculative_steps=num_speculative_steps,
+        max_num_reqs=max_num_reqs,
+        max_num_tokens=max_num_tokens,
+        max_model_len=max_model_len,
+        cp_ranks=range(cp_size),
+    )
