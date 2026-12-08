@@ -49,6 +49,7 @@ def make_mock_vllm_config(
         ),
         parallel_config=SimpleNamespace(pipeline_parallel_size=pipeline_parallel_size),
         speculative_config=speculative_config,
+        num_spec_tokens_for_verification=getattr(speculative_config, "num_speculative_tokens", 0),
         kernel_config=SimpleNamespace(enable_jit_warmup=enable_jit_warmup),
         compilation_config=SimpleNamespace(static_forward_context={}),
     )

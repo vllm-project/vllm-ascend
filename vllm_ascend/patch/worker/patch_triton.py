@@ -62,3 +62,20 @@ if HAS_TRITON and hasattr(triton, "constexpr_function"):
     triton.next_power_of_2 = triton.constexpr_function(next_power_of_2)
 else:
     triton.next_power_of_2 = _next_power_of_2
+
+
+# vLLM #66792 dispatches top-k/top-p inside the public wrapper, whose new
+# Triton implementation supports only CUDA and ROCm. Rebind the wrapper and
+# MRV2's cached imports to the NPU implementation.
+from vllm.v1.sample.ops import topk_topp_sampler  # noqa: E402
+from vllm.v1.worker.gpu.sample import sampler, states  # noqa: E402
+
+from vllm_ascend.utils import vllm_version_is  # noqa: E402
+from vllm_ascend.worker.v2.sample.apply_top_k_top_p import apply_top_k_top_p  # noqa: E402
+
+if vllm_version_is("0.34.0"):
+    topk_topp_sampler.apply_top_k_top_p_triton = apply_top_k_top_p
+else:
+    topk_topp_sampler.apply_top_k_top_p = apply_top_k_top_p
+    sampler.apply_top_k_top_p = apply_top_k_top_p
+    states.apply_top_k_top_p = apply_top_k_top_p

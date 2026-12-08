@@ -33,6 +33,9 @@ def test_gemma4_mm_lora_flag_follows_lora_config():
         patch_embedder=SimpleNamespace(
             input_proj=SimpleNamespace(quant_method=None),
         ),
+        # Main's `_optimize_hf_multimodal_tower` walks the tower; the bare fake
+        # exposes no HF submodules, so an empty traversal is enough.
+        modules=lambda: iter(()),
     )
 
     for lora_config, expected in (

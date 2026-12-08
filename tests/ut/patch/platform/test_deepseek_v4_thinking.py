@@ -2,6 +2,7 @@
 
 from unittest.mock import MagicMock
 
+import pytest
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.tokenizers import deepseek_v4
 
@@ -28,6 +29,10 @@ def test_deepseek_v4_reasoning_effort_accepts_latest_values():
         assert request.reasoning_effort == reasoning_effort
 
 
+@pytest.mark.skipif(
+    not vllm_version_is("0.34.0"),
+    reason="main moved enable_thinking injection out of build_chat_params()",
+)
 def test_reasoning_effort_enables_thinking_unless_user_overrides():
     def resolve(request: ChatCompletionRequest):
         if vllm_version_is("0.34.0"):

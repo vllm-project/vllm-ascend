@@ -21,6 +21,7 @@ def test_context_is_reused_only_while_all_layer_buffers_remain_bound(monkeypatch
     builder.vllm_config = SimpleNamespace(
         compilation_config=SimpleNamespace(static_forward_context=dict(zip(builder.layer_names, layers))),
         num_speculative_tokens=7,
+        num_spec_tokens_for_verification=7,
         scheduler_config=SimpleNamespace(max_num_seqs=8),
     )
     builder.recoverssm_context = None

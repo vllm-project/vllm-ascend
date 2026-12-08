@@ -31,6 +31,12 @@ from vllm_ascend.quantization.methods import (
     AscendW4A4MXFP4DynamicLinearMethod,
     AscendW8A8MXFP8DynamicLinearMethod,
 )
+from vllm_ascend.utils import vllm_version_is
+
+if not vllm_version_is("0.34.0"):
+    # Upstream 06ff18d6 fuses the eager Gemma4 tower RMSNorm/2D-RoPE kernels; the
+    # helper only exists on the main tree, so import it lazily under the guard.
+    from vllm.model_executor.models.gemma4_mm import _optimize_hf_multimodal_tower  # type: ignore[import-not-found]
 
 # NOTE: The upstream Gemma4 vision patch embedder may cast pixel_values to the
 # projection weight dtype. For Ascend MXFP4/MXFP8 dynamic quantization, the
@@ -104,6 +110,8 @@ class AscendGemma4ForConditionalGeneration(Gemma4ForConditionalGeneration):
                 quant_config,
                 prefix=maybe_prefix(prefix, "vision_tower"),
             )
+            if not vllm_version_is("0.34.0"):
+                _optimize_hf_multimodal_tower(self.vision_tower)
             linear_method = self.vision_tower.patch_embedder.input_proj.quant_method
             quant_method = getattr(linear_method, "quant_method", linear_method)
 
@@ -134,6 +142,8 @@ class AscendGemma4ForConditionalGeneration(Gemma4ForConditionalGeneration):
                     quant_config,
                     prefix=maybe_prefix(prefix, "audio_tower"),
                 )
+                if not vllm_version_is("0.34.0"):
+                    _optimize_hf_multimodal_tower(self.audio_tower)
         else:
             self.audio_tower = None
             self.embed_audio = None

@@ -535,6 +535,7 @@ def test_schedule_applies_encoder_plan_and_notifies_connector(with_connector):
         assert output.ec_connector_metadata is None
 
 
+@pytest.mark.skipif(not vllm_version_is("0.34.0"), reason="release-only 3-arg _allocate_encoder_inputs contract")
 @pytest.mark.parametrize("running", [False, True])
 def test_encoder_contract_in_both_schedule_paths(running):
     scheduler = _make_mm_recompute_scheduler()
@@ -560,3 +561,21 @@ def test_encoder_contract_in_both_schedule_paths(running):
     scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
     assert request.request_id not in manager.request_cached_ids
     manager._check_invariant()
+
+
+def test_main_encoder_allocation_uses_native_helper(monkeypatch):
+    native_allocate = MagicMock()
+    monkeypatch.setattr(Scheduler, "_allocate_encoder_inputs", native_allocate, raising=False)
+    scheduler = RecomputeScheduler.__new__(RecomputeScheduler)
+    scheduler.encoder_cache_manager = MagicMock()
+    scheduler.ec_connector = MagicMock()
+    request = SimpleNamespace(request_id="mm")
+
+    if vllm_version_is("0.34.0"):
+        scheduler._allocate_encoder_inputs(request, [1], [2])
+        native_allocate.assert_called_once_with(request, [1], [2])
+    else:
+        scheduler._allocate_encoder_inputs(request, [1], [], [2], [])  # type: ignore[call-arg]
+        native_allocate.assert_called_once_with(request, [1], [], [2], [])
+    scheduler.encoder_cache_manager.allocate.assert_not_called()
+    scheduler.ec_connector.update_state_after_alloc.assert_not_called()

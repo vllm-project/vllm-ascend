@@ -49,7 +49,12 @@ def causal_conv1d_update_varlen(
     batch = conv_state_indices.numel()
     if query_start_loc.numel() != batch + 1 or num_accepted_tokens.numel() != batch:
         raise ValueError("GDN convolution request boundaries and accepted counts must match cache indices")
-    pdl_keyword = "launch_pdl" if vllm_version_is("0.34.0") else "PDL_SUPPORTED"
+    if vllm_version_is("0.34.0"):
+        launch_kwargs: dict[str, object] = {"launch_pdl": False}
+    else:
+        # Main's update kernel takes PDL_SUPPORTED instead of launch_pdl;
+        # NPU has no CUDA PDL, so keep it disabled.
+        launch_kwargs = {"PDL_SUPPORTED": False}
     _causal_conv1d_update_kernel[(batch, triton.cdiv(dim, 256))](
         x,
         weight,
@@ -85,7 +90,7 @@ def causal_conv1d_update_varlen(
         NP2_STATELEN=triton.next_power_of_2(state_len),
         HAS_NULL_BLOCK=True,
         BLOCK_N=256,
-        **{pdl_keyword: False},
+        **launch_kwargs,
     )
     return out
 

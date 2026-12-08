@@ -127,6 +127,9 @@ class NPUTieringOffloadingSpec(_NPUWorkerMixin, _TieringOffloadingSpec):
             tier_context: Any = primary_tier.get_kv_memoryview()
             manager_kwargs: dict[str, Any] = dict(primary_tier=primary_tier, secondary_tiers=secondary_tiers)
             if not vllm_version_is("0.34.0"):
+                # vLLM main hands tiers a ParentContext (manager lock + primary KV
+                # view) instead of the bare view, and requires that shared lock on
+                # the composing manager so tiers can call back under it.
                 tier_context = tiering_spec.ParentContext(lock=Lock(), kv_view=tier_context)
                 # The factory and manager share the lock for deferred CPU allocations.
                 manager_kwargs["lock"] = tier_context.lock
@@ -134,7 +137,6 @@ class NPUTieringOffloadingSpec(_NPUWorkerMixin, _TieringOffloadingSpec):
                 tier = tiering_spec.SecondaryTierFactory.create_secondary_tier(tier_config, tier_context, self)
                 secondary_tiers.append(tier)
                 logger.info("Created secondary tier #%d (%s)", i, tier.tier_type)
-
             if hasattr(self, "tier_poll_interval_s"):
                 manager_kwargs["tier_poll_interval_s"] = self.tier_poll_interval_s
             self._manager = tiering_spec.TieringOffloadingManager(**manager_kwargs)

@@ -53,7 +53,6 @@ def _resample_kernel(
     expanded_idx_mapping_ptr,
     draft_sampled_ptr,
     temp_ptr,
-    draft_temp_ptr,
     cumulative_log_p_ptr,
     num_reqs,
     num_blocks,
@@ -62,6 +61,7 @@ def _resample_kernel(
     BLOCK_SIZE: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
     USE_BLOCK_VERIFICATION: tl.constexpr,
+    draft_temp_ptr,
 ):
     """Compute one probability-mass statistic per request/vocabulary block."""
     worker_id = tl.program_id(0)
@@ -85,6 +85,7 @@ def _resample_kernel(
         resample_token_idx = start_idx + resample_idx
         req_state_idx = tl.load(expanded_idx_mapping_ptr + resample_token_idx).to(tl.int64)
         temperature = tl.load(temp_ptr + req_state_idx).to(tl.float32)
+        draft_temperature = tl.load(draft_temp_ptr + req_state_idx).to(tl.float32)
         is_bonus = resample_token_idx == end_idx - 1
         needs_resample = (temperature != 0.0) | is_bonus
 
@@ -127,7 +128,6 @@ def _resample_kernel(
                         mask=vocab_mask & (vocab_offsets < draft_vocab_size),
                         other=float("-inf"),
                     ).to(tl.float32)
-                    draft_temperature = tl.load(draft_temp_ptr + req_state_idx).to(tl.float32)
                     draft_block_logits = draft_block_logits / draft_temperature
                     draft_lse = tl.load(draft_rejected_logsumexp_ptr + req_idx)
                     draft_prob = tl.exp(draft_block_logits - draft_lse)
@@ -184,7 +184,6 @@ def _categorical_finalize_kernel(
     expanded_idx_mapping_ptr,
     draft_sampled_ptr,
     temp_ptr,
-    draft_temp_ptr,
     seed_ptr,
     pos_ptr,
     cumulative_log_p_ptr,
@@ -196,6 +195,7 @@ def _categorical_finalize_kernel(
     HAS_DRAFT_LOGITS: tl.constexpr,
     RESAMPLE_NOISE_SALT: tl.constexpr,
     USE_BLOCK_VERIFICATION: tl.constexpr,
+    draft_temp_ptr,
 ):
     """Select the final token using one global categorical threshold per request."""
     req_idx = tl.program_id(0)
@@ -209,6 +209,7 @@ def _categorical_finalize_kernel(
     req_state_idx = tl.load(expanded_idx_mapping_ptr + resample_token_idx).to(tl.int64)
 
     temperature = tl.load(temp_ptr + req_state_idx).to(tl.float32)
+    draft_temperature = tl.load(draft_temp_ptr + req_state_idx).to(tl.float32)
     is_greedy = temperature == 0.0
     is_bonus = resample_token_idx == end_idx - 1
     rejected_draft_token = tl.load(draft_sampled_ptr + resample_token_idx + 1, mask=not is_bonus, other=0)
@@ -319,7 +320,6 @@ def _categorical_finalize_kernel(
             mask=valid_token_mask & (token_ids < draft_vocab_size) & is_random_residual & has_total_mass,
             other=float("-inf"),
         ).to(tl.float32)
-        draft_temperature = tl.load(draft_temp_ptr + req_state_idx).to(tl.float32)
         draft_block_logits = draft_block_logits / tl.where(draft_temperature != 0.0, draft_temperature, 1.0)
         draft_lse = tl.load(
             draft_rejected_logsumexp_ptr + req_idx, mask=is_random_residual & has_total_mass, other=0.0
@@ -449,7 +449,6 @@ def resample(
         expanded_idx_mapping,
         draft_sampled,
         temperature,
-        draft_temperature,
         cumulative_log_p,
         num_reqs,
         num_blocks,
@@ -459,6 +458,7 @@ def resample(
         HAS_DRAFT_LOGITS=has_draft_logits,
         USE_BLOCK_VERIFICATION=use_block_verification,
         has_auto_blockify_blacklist_op=True,
+        draft_temp_ptr=draft_temperature,
     )
 
     _categorical_finalize_kernel[(num_reqs,)](
@@ -483,7 +483,6 @@ def resample(
         expanded_idx_mapping,
         draft_sampled,
         temperature,
-        draft_temperature,
         seed,
         pos,
         cumulative_log_p,
@@ -495,4 +494,5 @@ def resample(
         HAS_DRAFT_LOGITS=has_draft_logits,
         RESAMPLE_NOISE_SALT=1 << 29,
         USE_BLOCK_VERIFICATION=use_block_verification,
+        draft_temp_ptr=draft_temperature,
     )

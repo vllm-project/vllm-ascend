@@ -690,6 +690,7 @@ def _make_vllm_config(
         ),
         speculative_config=speculative_config,
         num_speculative_tokens=num_speculative_tokens,
+        num_spec_tokens_for_verification=num_speculative_tokens,
         use_replayssm_trackers=False,
         num_hash_lookahead_tokens=0,
         scheduler_config=SimpleNamespace(
@@ -1377,7 +1378,8 @@ def test_checkpoint_offsets_follow_each_groups_reserved_page(monkeypatch):
         common = create_common_attn_metadata(BatchSpec([160], [160]), 128, torch.device("cpu"))
         common.block_table_tensor = torch.tensor([[page, 77]], dtype=torch.int32)
         if not vllm_version_is("0.34.0"):
-            common.mamba_prefill_checkpoints = {0: (128, page)}
+            # Main plans per-group checkpoints in the scheduler; simulate its map.
+            object.__setattr__(common, "mamba_prefill_checkpoints", {0: (128, page)})
         checkpoint = builder.build(0, common).checkpoint
         assert checkpoint.state_indices.tolist() == [page]
         offsets.extend(checkpoint.checkpoint_offsets.tolist())

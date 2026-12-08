@@ -133,6 +133,7 @@ from vllm_ascend.utils import (
 )
 from vllm_ascend.worker.sentinel.npu_worker_sentinel import WorkerSentinel, fault_barrier_wrapper
 
+# vLLM main moved AsyncIntermediateTensors from gpu_worker to pp_transport.
 if vllm_version_is("0.34.0"):
     from vllm.v1.worker.gpu_worker import AsyncIntermediateTensors  # type: ignore[attr-defined]
 else:
@@ -193,6 +194,30 @@ def allow_v2_model_runner_without_triton() -> Iterator[None]:
             yield
         finally:
             gpu_worker.HAS_TRITON = has_triton
+
+
+@contextmanager
+def _direct_host_submission_for_aclgraph_capture(mode: CUDAGraphMode) -> Iterator[None]:
+    if (
+        mode == CUDAGraphMode.NONE
+        or not get_current_hardware_profile().aclgraph_capture_requires_direct_host_submission
+    ):
+        yield
+        return
+
+    previous_mode = torch_npu.npu.get_task_queue_enable()
+    if not previous_mode:
+        yield
+        return
+
+    # TorchNPU drains pending launches when switching modes. Limit the switch
+    # to startup capture, before the worker begins accepting requests.
+    logger.info_once("Using direct host submission during ACL graph capture.")
+    torch_npu.npu.set_task_queue_enable(0)
+    try:
+        yield
+    finally:
+        torch_npu.npu.set_task_queue_enable(previous_mode)
 
 
 class NPUWorker(GPUWorker):
@@ -1128,7 +1153,8 @@ class NPUWorker(GPUWorker):
 
         npugraph_memory_bytes = 0
         if not self.model_config.enforce_eager:
-            npugraph_memory_bytes = self.model_runner.capture_model()
+            with _direct_host_submission_for_aclgraph_capture(self.vllm_config.compilation_config.cudagraph_mode):
+                npugraph_memory_bytes = self.model_runner.capture_model()
 
         # Suggest an optimal --kv-cache-memory value for future runs.
         # Only emitted when we ran full profiling (kv_cache_memory_bytes was not

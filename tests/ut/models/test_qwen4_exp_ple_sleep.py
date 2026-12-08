@@ -46,19 +46,21 @@ def test_ple_offsets_buffer_registration():
 def _make_textgr_down_projection(use_combine):
     if not use_combine:
         return torch.nn.Linear(16, 4, bias=False, dtype=torch.bfloat16)
-    with patch("vllm.distributed.parallel_state._TP", SimpleNamespace(rank_in_group=0, world_size=1)):
-        return MergedColumnParallelLinear(
-            16,
-            [4, 2, 10] if vllm_version_is("0.34.0") else [4, 2],
-            bias=False,
-            params_dtype=torch.bfloat16,
-            disable_tp=True,
-            **({} if vllm_version_is("0.34.0") else {"padding_size": 10}),
-        )
+    release = vllm_version_is("0.34.0")
+    return MergedColumnParallelLinear(
+        16,
+        [4, 2, 10] if release else [4, 2],
+        bias=False,
+        params_dtype=torch.bfloat16,
+        disable_tp=True,
+        **({} if release else {"padding_size": 10}),
+    )
 
 
 @pytest.mark.parametrize("use_combine", [True, False])
 def test_textgr_refills_derived_gamma_in_place_and_reads_live_params(monkeypatch, use_combine):
+    monkeypatch.setattr("vllm.model_executor.parameter.get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr("vllm.model_executor.parameter.get_tensor_model_parallel_world_size", lambda: 1)
     seen: dict[str, Any] = {}
 
     def fake_op(hidden, w_down, w_up, *, w_gate, gamma, **_kwargs):
@@ -122,7 +124,9 @@ def test_textgr_refills_derived_gamma_in_place_and_reads_live_params(monkeypatch
         assert seen["w_gate"] is None and injection is None
 
 
-def test_textgr_disabled_preserves_nz_conversion():
+def test_textgr_disabled_preserves_nz_conversion(monkeypatch):
+    monkeypatch.setattr("vllm.model_executor.parameter.get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr("vllm.model_executor.parameter.get_tensor_model_parallel_world_size", lambda: 1)
     down = _make_textgr_down_projection(use_combine=True)
     up = torch.nn.Linear(4, 16, bias=False, dtype=torch.bfloat16)
 

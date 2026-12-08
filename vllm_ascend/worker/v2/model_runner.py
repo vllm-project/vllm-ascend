@@ -231,6 +231,8 @@ class NPUModelRunner(GPUModelRunner):
             if vllm_version_is("0.34.0"):
                 old_broadcast_group = self.pp_handler.broadcast_group  # type: ignore[attr-defined]
             else:
+                # Main replaced the single `broadcast_group` with per-spec
+                # `broadcasts` that share one NcclBroadcast group.
                 sampled_broadcast = self.pp_handler.broadcasts["sampled"]
                 assert isinstance(sampled_broadcast, NcclBroadcast)
                 old_broadcast_group = sampled_broadcast.group
@@ -882,7 +884,9 @@ class NPUModelRunner(GPUModelRunner):
 
         # Preemption stores must complete before the parent updates states and
         # reuses or zeroes the preempted requests' physical KV cache blocks.
-        if has_kv_transfer_group():
+        # Main drains them in the parent's execute_model through the runner
+        # connector; 0.34.0 has no such hook, so drain the group here.
+        if vllm_version_is("0.34.0") and has_kv_transfer_group():
             kv_connector_metadata = scheduler_output.kv_connector_metadata
             assert kv_connector_metadata is not None
             get_kv_transfer_group().handle_preemptions(kv_connector_metadata)
@@ -1635,7 +1639,7 @@ class NPUModelRunner(GPUModelRunner):
             self.use_pp
             and not self.is_last_pp_rank
             and isinstance(self.model_state, MambaHybridModelState)
-            and get_mamba_cache_mode(self.cache_config) == "align"
+            and get_mamba_cache_mode(self.cache_config, getattr(self, "vllm_config", None)) == "align"
         ):
             # Deferred PP results belong to an older batch than input_block_tables.
             # Restore its rows before Mamba aligns the accepted recurrent state.

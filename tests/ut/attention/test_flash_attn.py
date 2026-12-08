@@ -520,6 +520,7 @@ def test_metadata_updates_reuse_preallocated_plan_buffer(monkeypatch):
         metadata.query_start_loc_gpu.copy_(torch.tensor(boundaries, dtype=torch.int32))
         metadata.seq_lens_gpu.copy_(torch.tensor(lengths, dtype=torch.int32))
         builder.update_draft_decode_metadata(metadata)
+        assert metadata.flash_attn_plan is not None
         plan, _ = metadata.flash_attn_plan
         assert plan.shape == (16,)
         assert plan.data_ptr() == plan_address
@@ -576,6 +577,8 @@ def test_draft_swa_padding_follows_upstream_lane(monkeypatch, backend, is_draft,
     getter = getattr(layer, getter_name)
     allocation = getter(config)
     original = allocation if vllm_version_is("0.34.0") else allocation.spec
+    # Upstream main no longer lets a draft layer inherit the target's
+    # skip_page_size_padded; only the release branch reaches this recovery.
     upstream_drops_padding = not vllm_version_is("0.34.0") and is_draft and window is not None
     if upstream_drops_padding:
         assert original.page_size_padded is None

@@ -33,6 +33,7 @@ from vllm_ascend._310p.worker.v2.sample.penalties import (
     use_penalty,
 )
 from vllm_ascend._310p.worker.v2.sample.random_sample import random_sample
+from vllm_ascend.utils import vllm_version_is
 
 _NP_INT64_MIN = np.iinfo(np.int64).min
 _NP_INT64_MAX = np.iinfo(np.int64).max
@@ -107,7 +108,9 @@ class Ascend310PSampler:
             presence_penalty=SimpleNamespace(gpu=presence_gpu),
             vocab_size=self.vocab_size,
         )
-        self.draft_temperature_scale = 1.0 if draft_temperature_scale is None else draft_temperature_scale
+        # A non-default draft scale needs its own buffer; scale 1 (or unset)
+        # aliases the target temperature, as upstream SamplingStates does.
+        self.draft_temperature_scale = 1.0 if draft_temperature_scale is None else float(draft_temperature_scale)
         self.draft_temperature_cpu = self.temperature_cpu
         self.sampling_states.draft_temperature = self.sampling_states.temperature
         if self.draft_temperature_scale != 1.0:

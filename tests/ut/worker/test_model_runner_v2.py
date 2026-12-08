@@ -58,6 +58,7 @@ def _make_runner(*args, **kwargs):
     runner.vllm_config = SimpleNamespace(
         kv_transfer_config=None,
         parallel_config=SimpleNamespace(prefill_context_parallel_size=1, decode_context_parallel_size=1),
+        num_spec_tokens_for_verification=0,
     )
     runner.max_num_tokens = 16
     runner.max_num_reqs = 16
@@ -1260,7 +1261,15 @@ def test_default_model_state_preserves_varlen_capture_query_bound(monkeypatch, p
     build = Mock(return_value={})
     monkeypatch.setattr(default, "build_attn_metadata", build)
     monkeypatch.setattr(default, "get_ascend_config", lambda: SimpleNamespace(xlite_graph_config=None))
-    state.prepare_attn(batch, CUDAGraphMode.FULL, (), torch.empty(0), [], None, for_capture=True)
+    state.prepare_attn(
+        batch,  # type: ignore[arg-type]
+        CUDAGraphMode.FULL,
+        (),
+        torch.empty(0),
+        [],
+        None,
+        for_capture=True,
+    )
     assert build.call_args.kwargs["max_query_len"] == expected
 
 
@@ -2510,12 +2519,13 @@ def test_init_kv_zero_meta_excludes_only_registered_topk_components():
     runner.kv_cache_config = SimpleNamespace(num_blocks=5856)
     runner.cache_config = SimpleNamespace(cache_dtype="auto")
     exclusions = {("target", 4), ("target", 5), ("draft", 4), ("draft", 5)}
-    runner.sparse_kv_offload_manager = SimpleNamespace(get_topk_cache_components=Mock(return_value=exclusions))
+    manager = SimpleNamespace(get_topk_cache_components=Mock(return_value=exclusions))
+    runner.sparse_kv_offload_manager = manager  # type: ignore[assignment]
 
     with patch.object(model_runner_mod, "AscendV2KVBlockZeroer") as cls:
         runner._init_kv_zero_meta()
 
-    runner.sparse_kv_offload_manager.get_topk_cache_components.assert_called_once_with()
+    manager.get_topk_cache_components.assert_called_once_with()
     assert cls.call_args.kwargs["excluded_cache_components"] == exclusions
     assert "runner_only_attn_layers" not in cls.call_args.kwargs
 

@@ -1438,6 +1438,7 @@ class TestMooncakeLayerwiseStepLifecycle(unittest.TestCase):
         self.connector = MooncakeLayerwiseConnector.__new__(MooncakeLayerwiseConnector)
         self.connector._kv_transfer_config = self.worker.vllm_config.kv_transfer_config
         self.connector._is_kv_producer = True
+        self.connector._kv_transfer_config = SimpleNamespace(is_kv_producer=True, is_kv_consumer=False)
         self.connector._connector_metadata = None
         self.connector.connector_worker = self.worker
         # Completion polling is unrelated to step initialization and requires

@@ -276,7 +276,9 @@ def _bare_session(monkeypatch):
     session._hixl = _fake_hixl(session._engine)
     session._device = SimpleNamespace(type="npu", index=0)
     session._usable = True
-    session._confirm_all_ranks = lambda error, _operation: (_ for _ in ()).throw(error) if error else None
+    session._confirm_all_ranks = (  # type: ignore[method-assign]
+        lambda error, _operation: (_ for _ in ()).throw(error) if error else None  # type: ignore[assignment]
+    )
     monkeypatch.setattr(torch, "npu", SimpleNamespace(set_device=lambda _device: None), raising=False)
     return session
 

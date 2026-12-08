@@ -22,6 +22,7 @@ from vllm_ascend.ops.fused_moe import routed_experts
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
 from vllm_ascend.quantization.method_adapters import AscendFusedMoEMethod
 from vllm_ascend.quantization.quant_type import QuantType
+from vllm_ascend.utils import vllm_version_is
 
 
 @pytest.fixture(autouse=True)
@@ -91,6 +92,7 @@ def make_runner(load_hook_class, *, manager=None, has_prefill=False):
             # The stub parent creates no host-offload owners.
             "track_host_offload_owners": lambda: nullcontext([]),
             "has_kv_transfer_group": lambda: False,
+            "vllm_version_is": vllm_version_is,
             # D2H runner hooks: stubs so the isolated module resolves the import.
             "d2h_retire": lambda runner, ids=None: 0,
             "d2h_record_source_ready": lambda runner: False,
@@ -235,7 +237,7 @@ def quant_methods(monkeypatch, request):
     )
     moe_config = SimpleNamespace()
     weight_loader = object()
-    native = AscendFusedMoEMethod(scheme, moe_config)
+    native = AscendFusedMoEMethod(scheme, moe_config)  # type: ignore[arg-type]
     quant_config = SimpleNamespace(online_quantization_config=None, get_quant_method=Mock(return_value=native))
 
     def parent_init(layer, *args, **kwargs):

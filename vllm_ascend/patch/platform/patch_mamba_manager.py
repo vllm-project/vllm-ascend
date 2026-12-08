@@ -74,8 +74,8 @@ class AscendMambaManager(MambaManager):
             if num_local_computed_tokens is not None
             else len(new_computed_blocks) * self.block_size
         )
-        num_new_blocks = (
-            super().get_num_blocks_to_allocate(
+        if vllm_version_is("0.34.0"):
+            num_new_blocks = super().get_num_blocks_to_allocate(
                 request_id,
                 num_tokens,
                 new_computed_blocks,
@@ -85,8 +85,8 @@ class AscendMambaManager(MambaManager):
                 apply_admission_cap=apply_admission_cap,
                 prefill_end=prefill_end,
             )
-            if vllm_version_is("0.34.0")
-            else _original_get_num_blocks_to_allocate(
+        else:
+            num_new_blocks = _original_get_num_blocks_to_allocate(
                 self,
                 request_id,
                 num_tokens,
@@ -99,7 +99,6 @@ class AscendMambaManager(MambaManager):
                 num_prompt_tokens=num_prompt_tokens,
                 retention_interval=retention_interval,
             )
-        )
         # When external KV cache is loaded synchronously with new
         # tokens, allocate_new_computed_blocks() allocates one
         # extra block to hold the external cache content. Account

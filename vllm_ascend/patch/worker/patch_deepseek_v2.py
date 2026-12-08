@@ -52,6 +52,10 @@ from vllm_ascend.worker.v2.pp_transport import (
     configure_pp_topk_transport,
 )
 
+# Resolve the version once: vllm_version_is() runs packaging.Version, which
+# Dynamo cannot trace inside the @support_torch_compile'd forward.
+_IS_VLLM_034 = vllm_version_is("0.34.0")
+
 
 def _should_skip_indexer_init(
     config: DeepseekV2Config | DeepseekV3Config,
@@ -345,7 +349,7 @@ DeepseekV2Model.__init__ = _patched_deepseek_v2_model_init
 # Reuse upstream slot bookkeeping; Ascend owns capture and TP gathering.
 # v0.34.0's DeepseekV2Model does not inherit EagleModelMixin yet, so the mixin
 # members have to be copied in place; the native inheritance only landed on main.
-if vllm_version_is("0.34.0"):
+if _IS_VLLM_034:
     for _member in (
         "AUX_HIDDEN_STATE_KEY",
         "_aux_slot_base_cached",
@@ -468,6 +472,8 @@ def _patched_forward(
         )
 
     if not pp_group.is_last_rank:
+        # Main keeps the PP boundary sequence-sharded whenever the model runs
+        # SP MoE, even if the last layer did not leave the state sharded.
         if track_sequence_parallel and not hidden_states_are_sp:
             hidden_states = sequence_parallel_chunk(hidden_states)
             residual = sequence_parallel_chunk(residual)

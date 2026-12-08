@@ -228,6 +228,7 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         progress_bar_desc: str = "Capturing CUDA graphs",
         # vLLM #53869 supplies PCP slot mappings during graph capture.
         pcp_manager: Any = None,
+        # vLLM main passes the PP handler used to slice intermediate tensors.
         pp_handler: PPHandler | None = None,
     ) -> None:
         """Capture CUDA graphs for model forward pass."""

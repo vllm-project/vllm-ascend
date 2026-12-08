@@ -180,6 +180,9 @@ class AscendMLAAttention(MLAAttention):
     """
 
     supports_pcp_dcp: ClassVar[bool] = True
+    # Upstream cp_utils gates sparse MLA PCP + CUDA graphs on the layer
+    # capability; the Ascend MLA layer supports it, so mirror DeepseekV32Attention.
+    supports_sparse_pcp_cudagraph: bool = True
 
     if not vllm_version_is("0.34.0"):
 

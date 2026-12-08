@@ -91,6 +91,19 @@ class AscendGemma4Speculator(AscendTargetDependentARSpeculator, Gemma4Speculator
             super()._setup_gemma4_kv_sharing(model, target_attn_layer_names)
             self._sync_kv_sharing_target_to_impl(model)
 
+    else:
+
+        def load_draft_model(
+            self,
+            target_model: nn.Module,
+            target_attn_layer_names: set[str],
+        ) -> nn.Module:
+            # Main picks the Gemma4 MTP KV-sharing targets at model construction,
+            # so propagate the target to the Ascend impls once the draft is loaded.
+            draft_model = super().load_draft_model(target_model, target_attn_layer_names)
+            self._sync_kv_sharing_target_to_impl(draft_model)
+            return draft_model
+
     def _sync_kv_sharing_target_to_impl(self, draft_model: nn.Module) -> None:
         """Propagate the late-bound KV-sharing target onto the Ascend attention impls."""
         synced = 0
