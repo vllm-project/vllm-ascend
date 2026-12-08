@@ -124,6 +124,9 @@ def _run_gdn_forward(
 def test_head_sharded_gdn_projects_global_tokens_and_returns_local_rows():
     model = _GDNForwardWrapper()
     model.out_proj.pcp_group = SimpleNamespace(world_size=2)
+    model.out_proj.reduce_results = True  # The decoder has HC sequence parallelism disabled.
+    model.out_proj.can_reduce_scatter_rows = Mock(return_value=True)
+    metadata = SimpleNamespace(pcp_scatter_idx=torch.arange(4), pcp_scatter_mask=torch.ones(4, dtype=torch.bool))
     global_hidden = torch.arange(8, dtype=torch.float32).view(4, 2)
     local_hidden = global_hidden[[0, 3]]
     gather = Mock(return_value=global_hidden)
@@ -134,7 +137,10 @@ def test_head_sharded_gdn_projects_global_tokens_and_returns_local_rows():
         out.copy_(qkv.view_as(out) + 1)
 
     with (
-        patch("vllm_ascend.attention.gdn.get_forward_context", return_value=SimpleNamespace(attn_metadata={})),
+        patch(
+            "vllm_ascend.attention.gdn.get_forward_context",
+            return_value=SimpleNamespace(attn_metadata={model.prefix: metadata}),
+        ),
         patch.object(torch.ops.vllm, "pcp_gather_tokens", gather),
         patch.object(
             torch.ops.vllm,
@@ -146,6 +152,7 @@ def test_head_sharded_gdn_projects_global_tokens_and_returns_local_rows():
         result = model(local_hidden, output)
 
     gather.assert_called_once_with(local_hidden, 2, model.prefix)
+    model.out_proj.can_reduce_scatter_rows.assert_not_called()
     torch.testing.assert_close(result, local_hidden + 1)
     torch.testing.assert_close(output, result)
 

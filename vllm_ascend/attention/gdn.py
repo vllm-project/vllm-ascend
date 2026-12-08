@@ -572,6 +572,13 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         """
         pcp_group = getattr(self.out_proj, "pcp_group", None)
         metadata = (get_forward_context().attn_metadata or {}).get(self.prefix)
+        # Qwen4Exp sets reduce_results=False when the decoder expects HC sequence shards.
+        use_combined_scatter = (
+            pcp_group is not None
+            and metadata is not None
+            and not self.out_proj.reduce_results
+            and self.out_proj.can_reduce_scatter_rows(metadata.pcp_scatter_idx.numel())
+        )
         if pcp_group is not None:
             hidden_states = torch.ops.vllm.pcp_gather_tokens(hidden_states, pcp_group.world_size, self.prefix)
         num_tokens = hidden_states.size(0)
@@ -634,12 +641,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 dtype=hidden_states.dtype,
                 device=hidden_states.device,
             )
-            use_norm_scatter = (
-                pcp_group is not None
-                and metadata is not None
-                and self.out_proj.can_reduce_scatter_rows(metadata.pcp_scatter_idx.numel())
-            )
-            if use_norm_scatter:
+            if use_combined_scatter:
                 scattered_core_attn_out = torch.empty(
                     (
                         metadata.pcp_scatter_idx.numel(),
@@ -694,11 +696,6 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             self.head_v_dim,
         )
         core_attn_out = rearrange(core_attn_out, "... h d -> ... (h d)")
-        use_combined_scatter = (
-            pcp_group is not None
-            and metadata is not None
-            and self.out_proj.can_reduce_scatter_rows(metadata.pcp_scatter_idx.numel())
-        )
         if input_is_scatter_ordered:
             out, _ = self.out_proj(core_attn_out, input_is_scatter_ordered=True)
         elif use_combined_scatter:
