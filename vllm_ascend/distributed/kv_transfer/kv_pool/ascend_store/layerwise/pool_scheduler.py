@@ -17,6 +17,9 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config impor
     get_sharded_mamba_group_ids,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.dspark_prefix_cache import DSparkPrefixKeys
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.config_contract import (
+    validate_layerwise_configuration,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     get_layerwise_reuse_backing_bytes,
 )
@@ -41,6 +44,12 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         use_layerwise: bool,
         kv_cache_config: KVCacheConfig | None = None,
     ) -> None:
+        validate_layerwise_configuration(
+            vllm_config,
+            kv_cache_config,
+            use_layerwise=use_layerwise,
+            resolve_backend_fn=resolve_backend,
+        )
         extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
         backend_name, self.layerwise_backend = resolve_backend(extra_config)
         self.layerwise_data_plane = (

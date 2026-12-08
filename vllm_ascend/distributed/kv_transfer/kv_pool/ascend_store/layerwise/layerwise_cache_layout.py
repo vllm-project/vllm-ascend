@@ -72,7 +72,22 @@ def get_layerwise_reuse_layout(config: KVCacheConfig | None) -> LayerwiseReuseLa
     transfer_config = getattr(config, "kv_transfer_config", None)
     if transfer_config is None:
         return None
-    return transfer_config.kv_connector_extra_config.get(_LAYERWISE_REUSE_LAYOUT)
+    layout = transfer_config.kv_connector_extra_config.get(_LAYERWISE_REUSE_LAYOUT)
+    if layout is None:
+        return None
+    extra_config = transfer_config.kv_connector_extra_config
+    if _PREFETCH_LAYERS in extra_config:
+        # A planned layout carries the default derived from shared-buffer
+        # count. An explicit user value must use the same strict parser and
+        # take precedence even when the worker consumes a reuse layout.
+        layout = replace(
+            layout,
+            num_prefetch_layers=parse_layerwise_prefetch_layers(
+                extra_config[_PREFETCH_LAYERS],
+                default=layout.num_prefetch_layers,
+            ),
+        )
+    return layout
 
 
 def apply_layerwise_kv_cache_plan(
@@ -91,6 +106,33 @@ _NUM_SHARED_BUFFERS = "layerwise_num_shared_buffers"
 _PREFETCH_LAYERS = "layerwise_prefetch_layers"
 _INDEPENDENT_LAYERS = "layerwise_independent_layers"
 _DEFAULT_MAX_PREFETCH_LAYERS = 8
+_DECIMAL_UINT_RE = re.compile(r"[0-9]+")
+
+
+def parse_layerwise_prefetch_layers(value: Any, *, default: int) -> int:
+    """Parse the layerwise prefetch contract shared by both data planes.
+
+    A positive ``int`` (excluding ``bool``) or a string containing only ASCII
+    decimal digits is accepted. Surrounding string whitespace is ignored for
+    compatibility. Signs, decimal points, exponents, underscores, Unicode
+    digits and an explicit ``None`` are rejected.
+    """
+    if type(default) is not int or default < 1:
+        raise ValueError(f"{_PREFETCH_LAYERS} default must be a positive integer, got {default!r}")
+
+    if type(value) is int:
+        parsed = value
+    elif isinstance(value, str):
+        stripped = value.strip()
+        if not _DECIMAL_UINT_RE.fullmatch(stripped):
+            raise ValueError(f"{_PREFETCH_LAYERS} must be a positive decimal integer, got {value!r}")
+        parsed = int(stripped)
+    else:
+        raise ValueError(f"{_PREFETCH_LAYERS} must be a positive integer or decimal string, got {value!r}")
+
+    if parsed < 1:
+        raise ValueError(f"{_PREFETCH_LAYERS} must be at least 1, got {value!r}")
+    return parsed
 
 
 def allocate_shared_indexer_cache(
@@ -237,13 +279,17 @@ class LayerwiseCacheConfig:
             if num_shared_buffers < 1:
                 raise ValueError(f"{_NUM_SHARED_BUFFERS} must be at least 1")
 
-        prefetch_value = extra_config.get(_PREFETCH_LAYERS) if extra_config else None
-        if prefetch_value is None:
-            num_prefetch_layers = min(num_shared_buffers or max(1, stage_num_layers), _DEFAULT_MAX_PREFETCH_LAYERS)
+        # An absent shared-buffer count disables reuse. It does not disable
+        # the historical prefetch fallback based on the stage layer count.
+        effective_shared_buffers = num_shared_buffers if num_shared_buffers is not None else max(1, stage_num_layers)
+        default_prefetch_layers = min(effective_shared_buffers, _DEFAULT_MAX_PREFETCH_LAYERS)
+        if extra_config is not None and _PREFETCH_LAYERS in extra_config:
+            num_prefetch_layers = parse_layerwise_prefetch_layers(
+                extra_config[_PREFETCH_LAYERS],
+                default=default_prefetch_layers,
+            )
         else:
-            num_prefetch_layers = _parse_int_config(prefetch_value, _PREFETCH_LAYERS)
-            if num_prefetch_layers < 1:
-                raise ValueError(f"{_PREFETCH_LAYERS} must be at least 1")
+            num_prefetch_layers = default_prefetch_layers
 
         independent_value = extra_config.get(_INDEPENDENT_LAYERS) if extra_config else None
         if independent_value is None:

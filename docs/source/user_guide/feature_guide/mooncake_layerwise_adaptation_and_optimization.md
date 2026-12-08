@@ -23,6 +23,8 @@ multiple cache groups, see [Mooncake Layerwise Hybrid Attention](mooncake_hybrid
 
 ### Constraints and Limitations
 
+For the cross-backend contract, see the [single authoritative five-dimension binary support matrix](kv_cache_pool_ascend_store.md#layerwise-support-matrix). The Mooncake-specific notes below supplement that matrix rather than replacing it.
+
 | Category | Constraint |
 | --- | --- |
 | Software | Requires a Mooncake NPU client with session and range transfer APIs; use Mooncake 0.3.14 or later. Required interfaces are checked at startup. |
@@ -123,7 +125,7 @@ for node startup, P/D transfer, and proxy configuration. Configure the
         "lookup_rpc_port": "0",
         "backend": "mooncake",
         "use_layerwise": true,
-        "layerwise_prefetch_layers": 2
+        "layerwise_prefetch_layers": 1
     }
 }
 ```
@@ -139,7 +141,7 @@ for node startup, P/D transfer, and proxy configuration. Configure the
         "lookup_rpc_port": "0",
         "backend": "mooncake",
         "use_layerwise": true,
-        "layerwise_prefetch_layers": 2
+        "layerwise_prefetch_layers": 1
     }
 }
 ```
@@ -213,7 +215,7 @@ Set these options in `kv_transfer_config.kv_connector_extra_config`.
 | `backend` | string | `"mooncake"` | Selects the Mooncake Store backend. |
 | `use_layerwise` | bool | `false` | Set to `true` to enable layerwise save and load. |
 | `load_async` | bool | `false` | Keep `false` for layerwise loading. Future-layer prefetch is managed by the layerwise transfer pipeline. |
-| `layerwise_prefetch_layers` | int | `2` | Positive prefetch distance in layers. Larger values submit loads earlier. |
+| `layerwise_prefetch_layers` | int / string | `1` | Positive asynchronous prefetch distance in layers. Accepts only a positive `int` (excluding `bool`) or a trimmed string of ASCII decimal digits representing a positive integer. Booleans, floats, non-positive values, empty strings, signs, exponents, underscores, and non-ASCII digits are rejected. Larger values submit loads earlier without changing NPU KV cache block allocation. |
 
 Mooncake layerwise range transfers submit all active keys and their complete
 segments in one call per cache group. Remove `layerwise_max_transfer_blocks`
@@ -225,7 +227,7 @@ For roles, placement, tenancy, and other pool options, see
 
 ## Tuning Suggestions
 
-- Start with the default prefetch distance of `2`. Increase it if layers wait
+- Start with the default prefetch distance of `1`. Increase it if layers wait
   for remote loads; reduce it if early transfers contend with other communication.
 - Evaluate time to first token and throughput with representative prompt lengths
   and prefix hit rates. Benefits depend on how much transfer the attention

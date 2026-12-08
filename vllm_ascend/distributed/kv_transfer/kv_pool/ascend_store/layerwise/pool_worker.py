@@ -45,6 +45,9 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.dspark_prefix_cach
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import (
     KVTransferThread,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.config_contract import (
+    validate_layerwise_configuration,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import (
     KVCacheStoreLayerRecvingThread,
     KVCacheStoreLayerSendingThread,
@@ -56,6 +59,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
     get_layerwise_kv_cache_specs,
     get_layerwise_reuse_layout,
     has_shared_kv_sources,
+    parse_layerwise_prefetch_layers,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
     LayerBlockRange,
@@ -106,13 +110,18 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self._init_layerwise_config()
 
     def _init_kv_transfer_config(self, vllm_config, extra_config, use_layerwise, kv_cache_config) -> None:
+        validate_layerwise_configuration(
+            vllm_config,
+            kv_cache_config,
+            use_layerwise=use_layerwise,
+        )
         backend_name = extra_config.get("backend", "mooncake").lower()
         self.layerwise_backend = get_backend_class(backend_name)
         self.layerwise_data_plane = (
             self.layerwise_backend.layerwise_data_plane if self.layerwise_backend is not None else None
         )
-        self.use_block_key_layerwise = self.layerwise_data_plane == "block_key"
-        self.use_layerwise_transfer = self.layerwise_data_plane == "gva"
+        self.use_block_key_layerwise = use_layerwise and self.layerwise_data_plane == "block_key"
+        self.use_layerwise_transfer = use_layerwise and self.layerwise_data_plane == "gva"
         self.has_shared_kv = has_shared_kv_sources(vllm_config)
         # Limit early submission to eager forward with independent KV sources.
         self._enable_early_tail_save = (
@@ -197,6 +206,9 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             )
 
     def _init_layerwise_config(self) -> None:
+        use_layerwise = getattr(self, "use_layerwise", False) or getattr(self, "use_layerwise_transfer", False)
+        if use_layerwise and "layerwise_prefetch_layers" in self._extra_config:
+            parse_layerwise_prefetch_layers(self._extra_config["layerwise_prefetch_layers"], default=1)
         reuse_layout = get_layerwise_reuse_layout(self.kv_cache_config)
 
         # Build mapping: physical_layer -> [(group_id, layer_idx_in_group), ...]
@@ -351,17 +363,17 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             )
             self.num_prefetch_layers = layerwise_settings.num_prefetch_layers
         else:
-            self.num_prefetch_layers = 2
-            if self.use_layerwise:
-                prefetch_layers = self._extra_config.get("layerwise_prefetch_layers", 2)
-                if isinstance(prefetch_layers, bool):
-                    raise ValueError("layerwise_prefetch_layers must be a positive integer")
-                try:
-                    self.num_prefetch_layers = int(prefetch_layers)
-                except (TypeError, ValueError) as exc:
-                    raise ValueError("layerwise_prefetch_layers must be a positive integer") from exc
-                if self.num_prefetch_layers <= 0:
-                    raise ValueError("layerwise_prefetch_layers must be a positive integer")
+            # Bulk mode retains its historical default and ignores layerwise-
+            # only settings. Key-based layerwise mode defaults to one and
+            # validates explicit values with the same strict parser as GVA.
+            default_prefetch_layers = 1 if use_layerwise else 2
+            if use_layerwise and "layerwise_prefetch_layers" in self._extra_config:
+                self.num_prefetch_layers = parse_layerwise_prefetch_layers(
+                    self._extra_config["layerwise_prefetch_layers"],
+                    default=default_prefetch_layers,
+                )
+            else:
+                self.num_prefetch_layers = default_prefetch_layers
         self.sync_save_events: list[torch.npu.Event] | None = None
 
         logger.info(

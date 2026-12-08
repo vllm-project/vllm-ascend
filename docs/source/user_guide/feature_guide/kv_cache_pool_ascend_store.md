@@ -52,6 +52,27 @@ KV Cache supports the following three external storage backends, choose the stor
     | Software Dependencies | Requires `openyuanrong-datasystem` |
     | Feature Mutex | • Worker cannot configure both Coordinator and etcd discovery backends simultaneously.<br>• Under `P2P_TRANSFER` or FabricMem mode, client-side device memory pre-registration is always skipped regardless of `enable_dev_mem_pregister` value. |
 
+### Layerwise Five-Dimension Binary Support Matrix {: #layerwise-support-matrix }
+
+This is the single authoritative support matrix for AscendStore with `use_layerwise=true`. **Supported** and **Unsupported** are binary: unsupported combinations are rejected during initialization, before backend, client, data-plane, or transfer-thread creation. Other feature guides link to this matrix rather than defining a separate cross-backend contract.
+
+| Dimension | Supported | Unsupported |
+| :--- | :--- | :--- |
+| Backend / data plane | `Memcache` with `gva`; `Mooncake` with `block_key`. | `YuanRong` with `use_layerwise=true` (no layerwise data plane implemented; `layerwise_data_plane=None`); any other or unknown backend, or any backend/data-plane mismatch. |
+| KV role | `kv_producer`, `kv_consumer`, and `kv_both` for ordinary layerwise pooling. Shared-buffer reuse additionally requires `kv_producer`, enforced for a runtime `ModelConfig`. | Any other KV role. Shared-buffer reuse with `kv_consumer` or `kv_both` under a runtime `ModelConfig`. |
+| Attention | `attention_v1`, `mla_v1`, `sfa_v1`, and `dsa`; DSA (`compress_ratios`) and SFA (`index_topk`, with `hf_config` fallback) detection takes precedence over `use_mla`, and DSA detection does not depend on hybrid cache groups. Generic Ascend attention backends inherit the inferred profile, and an explicit profile-specific Ascend backend must match it. `Memcache`/`gva` supports DSA+PCP and DSA+DCP when PD peers use matching PCP/DCP modes and sizes. | An explicit unknown or conflicting attention backend, or an explicit backend that conflicts with the inferred model profile. `block_key` rejects DSA with PCP or DCP; `Mooncake` rejects SFA with PCP or DCP. |
+| Cache layout | Single-group, hybrid/multi-group, MTP, and registered concrete cache specs (`FullAttentionSpec`, `MLAAttentionSpec`, `AscendMLAAttentionSpec`, `MambaSpec`, `LegacyMambaSpec`, `SlidingWindowSpec`, `SlidingWindowMLASpec`, `AscendSlidingWindowMLASpec`, `RSWASpec`, `AscendSFAIndexerCacheSpec`, `AscendIndexerKPoolTailSpec`, `ChunkedLocalAttentionSpec`); upstream-supported Memcache/GVA and Mooncake private KV state. Shared-buffer reuse requires `kv_producer`, PP=1, PCP=1, DCP=1, known `num_layers`, and a registered model reuse policy explicitly including the selected backend (enforced for runtime `ModelConfig`). | Unknown concrete cache specs (exact concrete class check; unregistered subclasses are rejected) and HiSparse whole-block layout with `use_layerwise=true`. Mooncake `block_key` DCP with sliding-window, recurrent/align-state (`MambaSpec`), non-DCP-sharded, or mixed block-size cache groups. Shared-buffer reuse with YuanRong, a missing model policy (enforced for runtime `ModelConfig`), empty policy backends, a backend excluded from the policy, unknown `num_layers` (runtime `ModelConfig`), or an incompatible role/PP/PCP/DCP configuration. |
+| Parallel | Matching TP, PCP, and DCP between PD peers. Memcache/GVA supports PP without shared-buffer reuse. `block_key` supports PP only when every pipeline stage owns at least one resolvable layer in every cache group. | Any TP mismatch (unconditional across Dense, MLA, Hybrid, and missing `num_kv_heads`) or PD PCP/DCP mismatch. `block_key` with PCP and DCP enabled together; `block_key` PP with an empty stage-local cache group, an unresolvable stage layer range, or draft-only groups (`Draft-only groups are not supported`). Shared-buffer reuse with PP>1, PCP>1, or DCP>1. Invalid non-positive or non-integer parallel sizes under runtime `ModelConfig`. |
+
+#### Layerwise Runtime Contract and Defaults
+
+- Non-GVA `block_key` defaults `layerwise_prefetch_layers` to `1`.
+- Memcache/GVA defaults `layerwise_prefetch_layers` to `min(layerwise_num_shared_buffers, 8)` when that buffer count is configured. Without `layerwise_num_shared_buffers`, the prefetch fallback is `min(max(1, stage_num_layers), 8)`; this does **not** implicitly allocate or enable shared buffers.
+- `layerwise_prefetch_layers` accepts only a positive `int` (excluding `bool`) or a string whose trimmed value contains only ASCII decimal digits and represents a positive integer, such as `"1"`, `"0003"`, or `" 3 "`. It deliberately rejects `bool`, `float` (including `2.0`), values `<= 0`, empty strings, signs (`+1` and `-1`), decimal points, exponents, underscores (`1_000`), non-ASCII digits, and explicit `None`. An invalid value fails fast before backend, client, data-plane, or transfer-thread creation.
+- `discard_partial_chunks=true` is the default for both ordinary and layerwise paths.
+- Consumer lookup requires explicit `enable_lookup=true`; saving Decode KV requires explicit `save_decode_cache=true`.
+- Increasing `layerwise_prefetch_layers` changes only the asynchronous load-submission distance. It does not change the number of NPU KV cache blocks allocated.
+
 ### Upgrading Pools with Strided MLA Caches
 
 Bulk and layerwise pooling transfer MLA components in separate physical-block segments when a scheduler block contains multiple kernel blocks with gaps between their payloads. The components must be contiguous inside each physical block. Partial layerwise transfers copy only the token interval covered by each segment. Dense cache layouts retain their existing packed representation.
@@ -1624,7 +1645,7 @@ Refer to the verification operations in Steps 1-5 of Configuration Examples.
 | `backend` | str | mooncake | No | mooncake / memcache / yuanrong | KV Pool storage backend. |
 | `save_decode_cache` | bool | false | No | true / false | Save complete Decode KV blocks on a consumer. Prefill writes are skipped until Decode saving starts, when missing Prefill ancestors can be filled. Supports blockwise and layerwise transfer. |
 | `enable_lookup` | bool | true on `kv_producer` and `kv_both`; false on `kv_consumer` | No | true / false | Whether this node queries KV Pool for reusable KV. |
-| `use_layerwise` | bool | false | No | true / false | Layer-by-layer KV save/load, supported by both Mooncake and Memcache backends. Decode saving requires `save_decode_cache=true`. |
+| `use_layerwise` | bool | false | No | true / false | Layer-by-layer KV save/load with Memcache or Mooncake, subject to the [authoritative layerwise support matrix](#layerwise-support-matrix). Decode saving requires `save_decode_cache=true`. |
 | `prefill_pp_size` | int | 1 | Required when Prefill PP + consumer writes | Positive integer | Prefill PP size. |
 | `prefill_pp_layer_partition` | str | No default | No | Comma-separated layer numbers, e.g., "30,31" | Prefill PP layer partition. If not configured, layers are evenly divided by `prefill_pp_size`. |
 | `qos_priority` | int | Unset | No | [0, 7] (integer, larger = higher priority) | KV Pool transfer QoS priority. |

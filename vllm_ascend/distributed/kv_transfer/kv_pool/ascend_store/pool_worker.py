@@ -65,6 +65,9 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import
     KVTransferThread,
     record_failed_blocks,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.config_contract import (
+    validate_layerwise_configuration,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import (
     KVCacheStoreLayerSendingThread,
     _circular_shift,
@@ -218,6 +221,11 @@ class BaseKVPoolWorker(ABC):
         self.num_layers = model_config.get_num_layers(parallel_config)
 
     def _init_kv_transfer_config(self, vllm_config, extra_config, use_layerwise, kv_cache_config) -> None:
+        validate_layerwise_configuration(
+            vllm_config,
+            kv_cache_config,
+            use_layerwise=use_layerwise,
+        )
         self._extra_config = extra_config
         self.use_layerwise = use_layerwise
         self.kv_role = vllm_config.kv_transfer_config.kv_role

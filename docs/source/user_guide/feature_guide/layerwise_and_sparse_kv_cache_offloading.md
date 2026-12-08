@@ -7,6 +7,8 @@ memory. Enable either feature according to the model and deployment.
 
 For the underlying architecture and implementation details, see
 [Layerwise and Sparse KV Cache Offloading Design](../../developer_guide/Design_Documents/layerwise_and_sparse_kv_cache_offloading.md).
+For AscendStore backend, role, attention, cache-layout, and parallelism support,
+see the [single authoritative five-dimension binary support matrix](kv_cache_pool_ascend_store.md#layerwise-support-matrix).
 
 ## Supported Models
 
@@ -99,6 +101,8 @@ Requirements and limitations:
   `use_layerwise: true` on both endpoints.
 - On the AscendStore child, set `use_layerwise: true` and explicitly configure
   `layerwise_num_shared_buffers`. Select the Store backend for your model.
+  Shared-buffer reuse requires `kv_producer`, PP=1, PCP=1, DCP=1, and a
+  registered model reuse policy that explicitly supports the selected backend.
 - When graph execution is enabled with `use_layerwise: true` on
   `AscendStoreConnector`, use `PIECEWISE` graph mode.
 
@@ -192,7 +196,7 @@ Decode keeps its active KV cache in NPU memory.
 | Parameter | Description |
 | :--- | :--- |
 | `layerwise_num_shared_buffers` | Set an explicit count such as `4` to reuse buffers across eligible layers. The count must be small enough for eligible cache entries to share a slot. Omit the option for regular layerwise pooling. Independent layers keep dedicated buffers. |
-| `layerwise_prefetch_layers` | Positive integer that sets how many layers ahead AscendStore submits KV loads. For shared-buffer Prefill offload, the default is `min(layerwise_num_shared_buffers, 8)`. |
+| `layerwise_prefetch_layers` | Strict positive integer that sets how many layers ahead AscendStore submits KV loads. Non-GVA `block_key` defaults to `1`. Memcache/GVA defaults to `min(layerwise_num_shared_buffers, 8)` when that count is configured, or `min(max(1, stage_num_layers), 8)` otherwise without implicitly enabling shared buffers. It accepts only a positive `int` (excluding `bool`) or a trimmed ASCII decimal string representing a positive integer; booleans, floats, non-positive values, empty strings, signs, exponents, underscores, and non-ASCII digits are rejected. It changes only asynchronous submission distance, not NPU KV cache block allocation. See the [runtime contract](kv_cache_pool_ascend_store.md#layerwise-support-matrix). |
 | `layerwise_independent_layers` | Model layer indices that keep dedicated buffers. Defaults to `[0]`. Set to `"all"` to give each layer a dedicated buffer. |
 
 For Qwen3.8-Flash-Next, eligible caches include QSA main K/V, GDN convolution
