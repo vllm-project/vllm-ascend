@@ -1482,12 +1482,12 @@
 #   1. `Qwen3_5DecoderLayer` dense sequence-parallel output projections
 #    Why:
 #       Dense Qwen3.8 W8A8 projections need to own their ReduceScatter when
-#       GEMM-communication fusion is requested; upstream has no platform hook.
+#       FlashComm1 selects GEMM-communication fusion; upstream has no platform hook.
 #    How:
 #       Install the INT8 MMRS op on supported output projections and skip the
 #       external RS on both fused and fallback paths, retaining the SP layout.
-#       An independent INT8 AGMM switch installs a column op only on full-
-#       attention QKV, skipping the external AG on fused and fallback paths.
+#       Eligible full-attention QKV automatically installs an INT8 AGMM column
+#       op, skipping the external AG on fused and fallback paths.
 #       Trim QKV padding before RoPE; FFN and GDN retain plain input AG.
 #    Related PR (if no, explain why):
 #       No upstream PR; this adapts the Ascend-only INT8 MMRS operator.

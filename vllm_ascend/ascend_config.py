@@ -142,7 +142,7 @@ class KVPPConfig:
 
 @config
 class AscendCompilationConfig:
-    """Configuration for controlling Ascend operator and graph optimization.
+    """Configuration for controlling the behavior of Ascend graph optimization.
 
     Migrated to ``@config`` (pydantic dataclass). Hardware-profile runtime
     downgrades (disable npugraph_ex / static_kernel / super_kernel) and the

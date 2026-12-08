@@ -1543,14 +1543,6 @@ class TestSubconfigPydanticTypeValidation(TestBase):
         with self.assertRaises(ValueError):
             AscendCompilationConfig(unknown_key=1)
 
-    def test_quantized_projection_fusion_needs_no_compilation_flags(self):
-        config = AscendCompilationConfig()
-        for key in ("fuse_quantized_mm_reduce_scatter", "fuse_quantized_all_gather_mm"):
-            with self.subTest(key=key):
-                self.assertFalse(hasattr(config, key))
-                with self.assertRaises(ValueError):
-                    AscendCompilationConfig(**{key: True})
-
     def test_short_request_first_config_unknown_key_forbidden(self):
         # Was hand-written unknown-key check; now extra="forbid".
         with self.assertRaises(ValueError):

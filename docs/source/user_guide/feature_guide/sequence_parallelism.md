@@ -167,9 +167,9 @@ fallback paths, so the decoder/MLP does not repeat it.
 The adapters check A2/A3 hardware capability, native INT8 APIs, dynamic
 W8A8 method, weight/scale layout, bias and projection ownership. Ineligible
 LoRA, context-parallel and layer-scaling configurations retain the ordinary path.
-Performance measurements cover A3 TP2/TP4 only; see the
-[prefill and end-to-end report](qwen38_w8a8_dense_m_threshold.md),
-[AGMM guide](qwen38_w8a8_agmm.md) and [MMRS guide](qwen38_w8a8_mmrs.md).
+Performance measurements cover A3 TP2/TP4 only; see
+[PR #24919](https://github.com/vllm-project/vllm-ascend/pull/24919)
+for prefill and end-to-end results and measured conditions.
 
 ### FlashComm switch (Ascend only)
 
