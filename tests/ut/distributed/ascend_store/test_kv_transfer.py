@@ -1599,6 +1599,7 @@ class TestKVCacheStoreRecvingThread(unittest.TestCase):
         if not vllm_version_is("0.34.0"):
             hisparse.connector_scheduler.requests = {"r1": request}
         scheduler._aborted_kv_loads = set()
+        scheduler._kv_transfer_req_ids = set()
         scheduler.deferred_loads = {}
         scheduler.finished_recving_kv_req_ids = set()
         scheduler.failed_recving_kv_req_ids = set()

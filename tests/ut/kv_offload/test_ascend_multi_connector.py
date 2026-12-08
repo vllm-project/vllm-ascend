@@ -1,5 +1,6 @@
 """Tests for Ascend-specific MultiConnector allocation fan-out."""
 
+from contextlib import nullcontext
 from threading import Event, Thread
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
@@ -539,9 +540,14 @@ def test_update_state_after_alloc_tracks_offloading_blocks_when_sibling_chosen()
     )
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
     from vllm.v1.core.kv_cache_utils import KVCacheBlock
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 
     offloading_scheduler = OffloadingConnectorScheduler.__new__(OffloadingConnectorScheduler)
-    offloading_scheduler._current_batch_allocated_block_ids = set()
+    recorded_block_ids: set[int] = set()
+    if vllm_version_is("0.34.0"):
+        offloading_scheduler._current_batch_allocated_block_ids = recorded_block_ids
+    else:
+        offloading_scheduler._current_batch_write_candidate_block_ids = recorded_block_ids
     sibling = SimpleNamespace(update_state_after_alloc=offloading_scheduler.update_state_after_alloc)
 
     chosen = _make_connector()
@@ -550,12 +556,17 @@ def test_update_state_after_alloc_tracks_offloading_blocks_when_sibling_chosen()
     connector._requests_to_connector = {"req-0": 0}
     request = SimpleNamespace(request_id="req-0")
     if not vllm_version_is("0.34.0"):
-        offloading_scheduler._req_status = {request.request_id: SimpleNamespace(num_locally_computed_tokens=0)}
+        offloading_scheduler._req_status = {
+            request.request_id: SimpleNamespace(num_locally_computed_tokens=0, req_context=object())
+        }
         offloading_scheduler._groups_sharing_offload_pool = frozenset({0, 1})
         offloading_scheduler._group_configs_by_id = {
-            group_id: SimpleNamespace(sliding_window_size_in_chunks=None, tokens_per_block=16)
+            group_id: SimpleNamespace(
+                manager_cls=FullAttentionManager, sliding_window_size_in_chunks=None, tokens_per_block=16
+            )
             for group_id in offloading_scheduler._groups_sharing_offload_pool
         }
+        offloading_scheduler.manager = SimpleNamespace(lock=nullcontext(), commit_hits=MagicMock())
     blocks = KVCacheBlocks(
         blocks=(
             [KVCacheBlock(block_id=0), KVCacheBlock(block_id=7), KVCacheBlock(block_id=8)],
@@ -567,7 +578,7 @@ def test_update_state_after_alloc_tracks_offloading_blocks_when_sibling_chosen()
 
     chosen.update_state_after_alloc.assert_called_once_with(request, blocks, 16)
     # The null block (block_id == 0) is filtered out by the upstream scheduler.
-    assert offloading_scheduler._current_batch_allocated_block_ids == {7, 8, 12}
+    assert recorded_block_ids == {7, 8, 12}
 
 
 @pytest.mark.parametrize("role", [KVConnectorRole.SCHEDULER, KVConnectorRole.WORKER])

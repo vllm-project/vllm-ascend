@@ -1875,6 +1875,7 @@ def test_abort_after_deferred_load_is_released_before_worker_dispatch(_):
     core.finished_recving_kv_req_ids = set()
     core.failed_recving_kv_req_ids = set()
     core._aborted_kv_loads = set()
+    core._kv_transfer_req_ids = set()
     core.aux_output_connector = core.ec_connector = None
     core._inflight_prefills = set()
     core._unreserve_parked = core._set_kv_fetch_stage = MagicMock()
