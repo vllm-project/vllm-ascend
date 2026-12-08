@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Exercise the rank-local KDA selector without loading an NPU extension."""
+"""Exercise KDA fusion selectors without loading an NPU extension."""
 
 import ast
 from pathlib import Path
@@ -79,3 +79,67 @@ def test_rank_local_declines_unsupported_input(setup, reason):
     assert not setup.run(gate)
     setup.fused.assert_not_called()
     setup.fused.out.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("unsupported", "use_fused_norm"),
+    [
+        (None, True),
+        ("no gate exchange", False),
+        ("output TP size", False),
+        ("output width", False),
+        ("unsharded output input", False),
+        ("output implementation", False),
+        ("head dimension", False),
+        ("heads per rank", False),
+        ("input dtype", False),
+        ("weight dtype", False),
+        ("operator unavailable", False),
+    ],
+)
+def test_local_tp_fused_norm_selector(unsupported, use_fused_norm):
+    path = Path(__file__).resolve().parents[3] / "vllm_ascend/ops/kimi_kda.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    predicates = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Attribute) and target.attr == "_local_tp_fused_norm_layout_supported":
+                    predicates["layout"] = compile(ast.Expression(node.value), str(path), "eval")
+                elif isinstance(target, ast.Name) and target.id == "use_fused_norm":
+                    predicates["dispatch"] = compile(ast.Expression(node.value), str(path), "eval")
+
+    class OutputProjection(SimpleNamespace):
+        pass
+
+    gate_layout = SimpleNamespace(
+        size=1 if unsupported == "no gate exchange" else 8,
+        heads=24 if unsupported == "heads per rank" else 12,
+        width=1536,
+    )
+    o_proj = OutputProjection(
+        input_is_parallel=unsupported != "unsharded output input",
+        tp_size=4 if unsupported == "output TP size" else 8,
+        input_size_per_partition=3072 if unsupported == "output width" else 1536,
+    )
+    layer = SimpleNamespace(
+        head_dim=64 if unsupported == "head dimension" else 128,
+        gate_layout=gate_layout,
+        o_proj=o_proj,
+        o_norm=SimpleNamespace(
+            weight=SimpleNamespace(dtype=torch.float16 if unsupported == "weight dtype" else torch.float32)
+        ),
+    )
+    scope = {
+        "self": layer,
+        "torch": torch,
+        "hidden": SimpleNamespace(dtype=torch.float16 if unsupported == "input dtype" else torch.bfloat16),
+        "fused_norm": None if unsupported == "operator unavailable" else object(),
+        "gate_layout": gate_layout,
+        "o_proj": o_proj,
+        "OProjRowParallelOp": OutputProjection,
+    }
+    layer._local_tp_fused_norm_layout_supported = eval(predicates["layout"], scope)
+    if unsupported == "output implementation":
+        scope["o_proj"] = object()
+    assert eval(predicates["dispatch"], scope) is use_fused_norm

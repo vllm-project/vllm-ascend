@@ -16,6 +16,7 @@ from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
+    RowParallelLinear,
 )
 from vllm.model_executor.layers.quantization.modelopt import ModelOptMixedPrecisionConfig
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
@@ -250,6 +251,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
     """Kimi K3 KDA using AscendC prefill and recurrent kernels."""
 
     conv1d: ColumnParallelLinear
+    o_proj: RowParallelLinear
     recoverssm_records: AscendKDARecords | None
 
     # Worker startup prepares this layer after KV-cache binding.
@@ -355,6 +357,14 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             )
             self.qkv_layout = KDAInputProjectionTPLayout(qkv_group, self.num_heads, self.head_dim)
             self.gate_layout = KDAInputProjectionTPLayout(gate_group, self.num_heads, self.head_dim)
+            o_proj = getattr(self.o_proj, "custom_op", None)
+            self._local_tp_fused_norm_layout_supported = (
+                isinstance(o_proj, OProjRowParallelOp)
+                and self.head_dim == 128
+                and 0 < self.gate_layout.heads <= 12
+                and o_proj.input_is_parallel
+                and o_proj.input_size_per_partition == self.gate_layout.width
+            )
         elif uses_mixed_projection:
             # vLLM 0.27 packs all KDA input projections into one linear.  A
             # QuaRot checkpoint instead stores q/k/v as W8A8 and keeps B/F/G
@@ -524,13 +534,9 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         o_proj = getattr(self.o_proj, "custom_op", None)
         use_fused_norm = (
             fused_norm is not None
-            and gate_layout.group is not None
+            and self._local_tp_fused_norm_layout_supported
             and isinstance(o_proj, OProjRowParallelOp)
-            and o_proj.input_is_parallel
             and o_proj.tp_size == gate_layout.size
-            and o_proj.input_size_per_partition == gate_layout.width
-            and self.head_dim == 128
-            and 0 < gate_layout.heads <= 12
             and hidden.dtype == torch.bfloat16
             and self.o_norm.weight.dtype in (torch.float32, torch.bfloat16)
         )
