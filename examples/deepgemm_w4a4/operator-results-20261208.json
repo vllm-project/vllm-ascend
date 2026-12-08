@@ -1,0 +1,2231 @@
+{
+  "metadata": {
+    "date": "2026-12-08",
+    "hardware": "Ascend 950DT",
+    "nodes": 2,
+    "devices_per_node": 8,
+    "cann": "9.3.0.P257",
+    "torch": "2.10.0+cpu",
+    "torch_npu": "2.10.0.post7",
+    "python": "3.12.13",
+    "compiler": "GCC 14.3.0 (CANN hcc)",
+    "driver": "25.1.rc3",
+    "pr_base_head": "68656e9e89e9c974e5f30bb2902e90dada0239db",
+    "deepgemm_base": "fd5d22d85e17d6b47bab5587a53cde4a7c3c7cf7",
+    "source_sha256": {
+      "scripts/deepgemm_w4a4.py": "d26e0e41e9c021c032ebff369b7b7eaab4edec028e1e72864f882dafa622edf2",
+      "scripts/validate_operator.py": "4174225bbd1629794cfeaebeff0dcee83f94365aced31734f28d4e501098e560",
+      "DeepGEMM-Ascend/deep_gemm/include/deep_gemm/mega_moe.hpp": "41de6860cd3ad6f29402d2c1fb5876f2249b740a8858f5e42628d1b0953851fa",
+      "DeepGEMM-Ascend/deep_gemm/_C.cpython-312-aarch64-linux-gnu.so": "40be206d522a8917160111a0c6f87bbcb7e3a34584f0cd01f641198a2e30cbbf"
+    },
+    "scope": "Eager MoE operator comparison using the PR adapter and synthetic BF16 inputs/weights; EP8 is one expert group on one host, EP16 is one expert group spanning two hosts. Neither is a P/D-separated model-serving test.",
+    "finalization_workaround": "--exit-after-checks after synchronization, buffer cleanup and process-group teardown; initial unforced runs stalled after all ranks finished.",
+    "framework_qualification": "The operator environment uses torch 2.10.0 and torch_npu 2.10.0.post7. The PR runtime currently requires 2.13.0/2.13.0.post1; model integration and performance on that stack remain unvalidated."
+  },
+  "method": "50 warmup calls before each timing block, 200 calls/block, three alternating paired rounds; NPU event latency, slowest rank in each round, median across rounds. Includes quantization, input copies, Python dispatch and expert-count reduction. Does not time weight conversion or JIT compilation.",
+  "limitations": [
+    "Synthetic operator cases only; no checkpoint, prompts, generation, TTFT or serving throughput.",
+    "Random routing with one shared expert; zero/hot/empty-rank and existing FP8-mode regressions remain pending.",
+    "No device profiling or per-backend memory study in this run.",
+    "P257 process finalization stalled after checks and group teardown; final runs used --exit-after-checks.",
+    "Earlier 5-warmup/30-repeat EP16 T256 runs varied from 0.873x to 1.040x speedup; use the longer steady-state protocol here and do not generalize the small gain."
+  ],
+  "results": [
+    {
+      "shape": {
+        "tokens": 256,
+        "h": 6144,
+        "i": 2048,
+        "experts": 256,
+        "topk": 8,
+        "ep": 8,
+        "shared": true,
+        "capacity": 256,
+        "pattern": "random"
+      },
+      "low_latency": "auto",
+      "warmup": 50,
+      "repeats": 200,
+      "timings_ms": {
+        "cann": [
+          0.433442085981369,
+          0.40180161595344543,
+          0.4016236364841461
+        ],
+        "deepgemm_w4a4_fused": [
+          0.5480770468711853,
+          0.5487216711044312,
+          0.5477396249771118
+        ]
+      },
+      "median_ms": {
+        "cann": 0.40180161595344543,
+        "deepgemm_w4a4_fused": 0.5480770468711853
+      },
+      "accuracy": [
+        [
+          {
+            "rank": 0,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0000001192092896,
+            "count_equal": true
+          },
+          {
+            "rank": 1,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.000000238418579,
+            "count_equal": true
+          },
+          {
+            "rank": 2,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 3,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 4,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 0.9999999403953552,
+            "count_equal": true
+          },
+          {
+            "rank": 5,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0000001192092896,
+            "count_equal": true
+          },
+          {
+            "rank": 6,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0000001192092896,
+            "count_equal": true
+          },
+          {
+            "rank": 7,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0000001192092896,
+            "count_equal": true
+          }
+        ],
+        [
+          {
+            "rank": 0,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 1,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0000001192092896,
+            "count_equal": true
+          },
+          {
+            "rank": 2,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0000001192092896,
+            "count_equal": true
+          },
+          {
+            "rank": 3,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 4,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 0.9999999403953552,
+            "count_equal": true
+          },
+          {
+            "rank": 5,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 6,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 7,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          }
+        ],
+        [
+          {
+            "rank": 0,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 1,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 0.9999998807907104,
+            "count_equal": true
+          },
+          {
+            "rank": 2,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 0.9999999403953552,
+            "count_equal": true
+          },
+          {
+            "rank": 3,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 0.9999999403953552,
+            "count_equal": true
+          },
+          {
+            "rank": 4,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 5,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 0.9999998807907104,
+            "count_equal": true
+          },
+          {
+            "rank": 6,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0000001192092896,
+            "count_equal": true
+          },
+          {
+            "rank": 7,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 0.9999999403953552,
+            "count_equal": true
+          }
+        ]
+      ],
+      "speedup": 0.7331115547480334,
+      "latency_change_percent": 36.40488865895652
+    },
+    {
+      "shape": {
+        "tokens": 2048,
+        "h": 6144,
+        "i": 2048,
+        "experts": 256,
+        "topk": 8,
+        "ep": 8,
+        "shared": true,
+        "capacity": 2048,
+        "pattern": "random"
+      },
+      "low_latency": "auto",
+      "warmup": 50,
+      "repeats": 200,
+      "timings_ms": {
+        "cann": [
+          1.7824225425720215,
+          1.8850942850112915,
+          1.8872090578079224
+        ],
+        "deepgemm_w4a4_fused": [
+          2.3330185413360596,
+          2.5273592472076416,
+          2.5531017780303955
+        ]
+      },
+      "median_ms": {
+        "cann": 1.8850942850112915,
+        "deepgemm_w4a4_fused": 2.5273592472076416
+      },
+      "accuracy": [
+        [
+          {
+            "rank": 0,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 1,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0000001192092896,
+            "count_equal": true
+          },
+          {
+            "rank": 2,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 3,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 4,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 5,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 6,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 7,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          }
+        ],
+        [
+          {
+            "rank": 0,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0000001192092896,
+            "count_equal": true
+          },
+          {
+            "rank": 1,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0000001192092896,
+            "count_equal": true
+          },
+          {
+            "rank": 2,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 3,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 4,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0000001192092896,
+            "count_equal": true
+          },
+          {
+            "rank": 5,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 6,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.000000238418579,
+            "count_equal": true
+          },
+          {
+            "rank": 7,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0000001192092896,
+            "count_equal": true
+          }
+        ],
+        [
+          {
+            "rank": 0,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 0.9999999403953552,
+            "count_equal": true
+          },
+          {
+            "rank": 1,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 2,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 3,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 4,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 0.9999999403953552,
+            "count_equal": true
+          },
+          {
+            "rank": 5,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0000001192092896,
+            "count_equal": true
+          },
+          {
+            "rank": 6,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 7,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0000001192092896,
+            "count_equal": true
+          }
+        ]
+      ],
+      "speedup": 0.7458750817059514,
+      "latency_change_percent": 34.070707619407116
+    },
+    {
+      "shape": {
+        "tokens": 4096,
+        "h": 6144,
+        "i": 2048,
+        "experts": 256,
+        "topk": 8,
+        "ep": 8,
+        "shared": true,
+        "capacity": 4096,
+        "pattern": "random"
+      },
+      "low_latency": "auto",
+      "warmup": 50,
+      "repeats": 200,
+      "timings_ms": {
+        "cann": [
+          3.3783888816833496,
+          3.596439838409424,
+          3.6013715267181396
+        ],
+        "deepgemm_w4a4_fused": [
+          4.745476245880127,
+          4.766830921173096,
+          4.749758720397949
+        ]
+      },
+      "median_ms": {
+        "cann": 3.596439838409424,
+        "deepgemm_w4a4_fused": 4.749758720397949
+      },
+      "accuracy": [
+        [
+          {
+            "rank": 0,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 0.9999998807907104,
+            "count_equal": true
+          },
+          {
+            "rank": 1,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 2,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0000001192092896,
+            "count_equal": true
+          },
+          {
+            "rank": 3,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0000001192092896,
+            "count_equal": true
+          },
+          {
+            "rank": 4,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 5,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 6,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 7,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          }
+        ],
+        [
+          {
+            "rank": 0,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 1,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 2,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 3,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.000000238418579,
+            "count_equal": true
+          },
+          {
+            "rank": 4,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0000001192092896,
+            "count_equal": true
+          },
+          {
+            "rank": 5,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 6,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 0.9999998807907104,
+            "count_equal": true
+          },
+          {
+            "rank": 7,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.000000238418579,
+            "count_equal": true
+          }
+        ],
+        [
+          {
+            "rank": 0,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.000000238418579,
+            "count_equal": true
+          },
+          {
+            "rank": 1,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 2,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0000001192092896,
+            "count_equal": true
+          },
+          {
+            "rank": 3,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 4,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 5,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.000000238418579,
+            "count_equal": true
+          },
+          {
+            "rank": 6,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0000001192092896,
+            "count_equal": true
+          },
+          {
+            "rank": 7,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          }
+        ]
+      ],
+      "speedup": 0.7571836908187419,
+      "latency_change_percent": 32.068349084315486
+    },
+    {
+      "shape": {
+        "tokens": 256,
+        "h": 6144,
+        "i": 2048,
+        "experts": 256,
+        "topk": 8,
+        "ep": 16,
+        "shared": true,
+        "capacity": 256,
+        "pattern": "random"
+      },
+      "low_latency": "auto",
+      "warmup": 50,
+      "repeats": 200,
+      "timings_ms": {
+        "cann": [
+          0.35734719038009644,
+          0.35631808638572693,
+          0.3556174337863922
+        ],
+        "deepgemm_w4a4_fused": [
+          0.34033203125,
+          0.34169718623161316,
+          0.340916246175766
+        ]
+      },
+      "median_ms": {
+        "cann": 0.35631808638572693,
+        "deepgemm_w4a4_fused": 0.340916246175766
+      },
+      "accuracy": [
+        [
+          {
+            "rank": 0,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 0.9999998807907104,
+            "count_equal": true
+          },
+          {
+            "rank": 1,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 0.9999998807907104,
+            "count_equal": true
+          },
+          {
+            "rank": 2,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 0.9999999403953552,
+            "count_equal": true
+          },
+          {
+            "rank": 3,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 0.9999998807907104,
+            "count_equal": true
+          },
+          {
+            "rank": 4,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 0.9999998807907104,
+            "count_equal": true
+          },
+          {
+            "rank": 5,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 6,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0000001192092896,
+            "count_equal": true
+          },
+          {
+            "rank": 7,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 8,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.000000238418579,
+            "count_equal": true
+          },
+          {
+            "rank": 9,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 10,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 11,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 12,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0000001192092896,
+            "count_equal": true
+          },
+          {
+            "rank": 13,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.000000238418579,
+            "count_equal": true
+          },
+          {
+            "rank": 14,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 15,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          }
+        ],
+        [
+          {
+            "rank": 0,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 1,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 2,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 3,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 0.9999998807907104,
+            "count_equal": true
+          },
+          {
+            "rank": 4,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 0.9999999403953552,
+            "count_equal": true
+          },
+          {
+            "rank": 5,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 0.9999999403953552,
+            "count_equal": true
+          },
+          {
+            "rank": 6,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 7,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 8,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.000000238418579,
+            "count_equal": true
+          },
+          {
+            "rank": 9,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 0.9999999403953552,
+            "count_equal": true
+          },
+          {
+            "rank": 10,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0000001192092896,
+            "count_equal": true
+          },
+          {
+            "rank": 11,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 12,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 13,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 0.9999999403953552,
+            "count_equal": true
+          },
+          {
+            "rank": 14,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0000001192092896,
+            "count_equal": true
+          },
+          {
+            "rank": 15,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.000000238418579,
+            "count_equal": true
+          }
+        ],
+        [
+          {
+            "rank": 0,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 1,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 2,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0000001192092896,
+            "count_equal": true
+          },
+          {
+            "rank": 3,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 0.9999998211860657,
+            "count_equal": true
+          },
+          {
+            "rank": 4,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0000001192092896,
+            "count_equal": true
+          },
+          {
+            "rank": 5,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.000000238418579,
+            "count_equal": true
+          },
+          {
+            "rank": 6,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 7,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 8,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 9,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 10,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.000000238418579,
+            "count_equal": true
+          },
+          {
+            "rank": 11,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 0.9999999403953552,
+            "count_equal": true
+          },
+          {
+            "rank": 12,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 13,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 14,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0000001192092896,
+            "count_equal": true
+          },
+          {
+            "rank": 15,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          }
+        ]
+      ],
+      "speedup": 1.045177783055901,
+      "latency_change_percent": -4.322497453381557
+    },
+    {
+      "shape": {
+        "tokens": 2048,
+        "h": 6144,
+        "i": 2048,
+        "experts": 256,
+        "topk": 8,
+        "ep": 16,
+        "shared": true,
+        "capacity": 2048,
+        "pattern": "random"
+      },
+      "low_latency": "auto",
+      "warmup": 50,
+      "repeats": 200,
+      "timings_ms": {
+        "cann": [
+          2.5064713954925537,
+          2.506669759750366,
+          2.505880355834961
+        ],
+        "deepgemm_w4a4_fused": [
+          2.364593982696533,
+          2.4338696002960205,
+          2.3846869468688965
+        ]
+      },
+      "median_ms": {
+        "cann": 2.5064713954925537,
+        "deepgemm_w4a4_fused": 2.3846869468688965
+      },
+      "accuracy": [
+        [
+          {
+            "rank": 0,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0000001192092896,
+            "count_equal": true
+          },
+          {
+            "rank": 1,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0000001192092896,
+            "count_equal": true
+          },
+          {
+            "rank": 2,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 3,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 4,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 5,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0000001192092896,
+            "count_equal": true
+          },
+          {
+            "rank": 6,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 7,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0000001192092896,
+            "count_equal": true
+          },
+          {
+            "rank": 8,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 9,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0000001192092896,
+            "count_equal": true
+          },
+          {
+            "rank": 10,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 11,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 0.9999998807907104,
+            "count_equal": true
+          },
+          {
+            "rank": 12,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 13,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 14,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 15,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.000000238418579,
+            "count_equal": true
+          }
+        ],
+        [
+          {
+            "rank": 0,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 1,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 2,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 0.9999999403953552,
+            "count_equal": true
+          },
+          {
+            "rank": 3,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 4,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0000001192092896,
+            "count_equal": true
+          },
+          {
+            "rank": 5,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0000001192092896,
+            "count_equal": true
+          },
+          {
+            "rank": 6,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0000001192092896,
+            "count_equal": true
+          },
+          {
+            "rank": 7,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 8,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0000001192092896,
+            "count_equal": true
+          },
+          {
+            "rank": 9,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0000001192092896,
+            "count_equal": true
+          },
+          {
+            "rank": 10,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.000000238418579,
+            "count_equal": true
+          },
+          {
+            "rank": 11,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 12,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0000001192092896,
+            "count_equal": true
+          },
+          {
+            "rank": 13,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 14,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 15,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          }
+        ],
+        [
+          {
+            "rank": 0,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 0.9999999403953552,
+            "count_equal": true
+          },
+          {
+            "rank": 1,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0000001192092896,
+            "count_equal": true
+          },
+          {
+            "rank": 2,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.000000238418579,
+            "count_equal": true
+          },
+          {
+            "rank": 3,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0000001192092896,
+            "count_equal": true
+          },
+          {
+            "rank": 4,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 5,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 6,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 7,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 8,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 9,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 10,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0000001192092896,
+            "count_equal": true
+          },
+          {
+            "rank": 11,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 0.9999998807907104,
+            "count_equal": true
+          },
+          {
+            "rank": 12,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 13,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 14,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 15,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          }
+        ]
+      ],
+      "speedup": 1.051069365219431,
+      "latency_change_percent": -4.858800656678753
+    },
+    {
+      "shape": {
+        "tokens": 4096,
+        "h": 6144,
+        "i": 2048,
+        "experts": 256,
+        "topk": 8,
+        "ep": 16,
+        "shared": true,
+        "capacity": 4096,
+        "pattern": "random"
+      },
+      "low_latency": "auto",
+      "warmup": 50,
+      "repeats": 200,
+      "timings_ms": {
+        "cann": [
+          4.734766483306885,
+          4.734606742858887,
+          4.733729362487793
+        ],
+        "deepgemm_w4a4_fused": [
+          4.517755031585693,
+          4.564875602722168,
+          4.568706512451172
+        ]
+      },
+      "median_ms": {
+        "cann": 4.734606742858887,
+        "deepgemm_w4a4_fused": 4.564875602722168
+      },
+      "accuracy": [
+        [
+          {
+            "rank": 0,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 1,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0000001192092896,
+            "count_equal": true
+          },
+          {
+            "rank": 2,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0000001192092896,
+            "count_equal": true
+          },
+          {
+            "rank": 3,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.000000238418579,
+            "count_equal": true
+          },
+          {
+            "rank": 4,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 5,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0000001192092896,
+            "count_equal": true
+          },
+          {
+            "rank": 6,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 7,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.000000238418579,
+            "count_equal": true
+          },
+          {
+            "rank": 8,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 9,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 10,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.000000238418579,
+            "count_equal": true
+          },
+          {
+            "rank": 11,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0000001192092896,
+            "count_equal": true
+          },
+          {
+            "rank": 12,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 13,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0000001192092896,
+            "count_equal": true
+          },
+          {
+            "rank": 14,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.000000238418579,
+            "count_equal": true
+          },
+          {
+            "rank": 15,
+            "seed": 0,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          }
+        ],
+        [
+          {
+            "rank": 0,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.000000238418579,
+            "count_equal": true
+          },
+          {
+            "rank": 1,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.000000238418579,
+            "count_equal": true
+          },
+          {
+            "rank": 2,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 3,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 4,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 5,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 6,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.000000238418579,
+            "count_equal": true
+          },
+          {
+            "rank": 7,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 8,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 9,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.000000238418579,
+            "count_equal": true
+          },
+          {
+            "rank": 10,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0000001192092896,
+            "count_equal": true
+          },
+          {
+            "rank": 11,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0000001192092896,
+            "count_equal": true
+          },
+          {
+            "rank": 12,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 13,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 0.9999999403953552,
+            "count_equal": true
+          },
+          {
+            "rank": 14,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 0.9999998807907104,
+            "count_equal": true
+          },
+          {
+            "rank": 15,
+            "seed": 1,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          }
+        ],
+        [
+          {
+            "rank": 0,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 1,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 2,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 0.9999999403953552,
+            "count_equal": true
+          },
+          {
+            "rank": 3,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 4,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 5,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.000000238418579,
+            "count_equal": true
+          },
+          {
+            "rank": 6,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0000001192092896,
+            "count_equal": true
+          },
+          {
+            "rank": 7,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 8,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.000000238418579,
+            "count_equal": true
+          },
+          {
+            "rank": 9,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0000001192092896,
+            "count_equal": true
+          },
+          {
+            "rank": 10,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0000001192092896,
+            "count_equal": true
+          },
+          {
+            "rank": 11,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0,
+            "count_equal": true
+          },
+          {
+            "rank": 12,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0000001192092896,
+            "count_equal": true
+          },
+          {
+            "rank": 13,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0000001192092896,
+            "count_equal": true
+          },
+          {
+            "rank": 14,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0000001192092896,
+            "count_equal": true
+          },
+          {
+            "rank": 15,
+            "seed": 2,
+            "finite": true,
+            "nrmse": 0.0,
+            "max_abs": 0.0,
+            "cosine": 1.0000001192092896,
+            "count_equal": true
+          }
+        ]
+      ],
+      "speedup": 1.0371819858651796,
+      "latency_change_percent": -3.5849047102533005
+    }
+  ]
+}

@@ -24,14 +24,20 @@ def main():
     p.add_argument("--real-shape", action="store_true")
     p.add_argument("--shared", action="store_true")
     p.add_argument("--repeats", type=int, default=20)
+    p.add_argument("--warmup", type=int, default=20)
     p.add_argument("--low-latency", choices=["auto", "true", "false"], default="auto")
     p.add_argument("--threshold", type=float, default=0.01)
     p.add_argument("--capacity", type=int, default=0)
     p.add_argument("--pattern", choices=["random", "zero", "hot", "empty-rank"], default="random")
     p.add_argument("--adapter", help="Exercise the vLLM adapter at this absolute file path")
+    p.add_argument(
+        "--exit-after-checks",
+        action="store_true",
+        help="Bypass toolkit process finalizers after synchronized checks and group teardown",
+    )
     a = p.parse_args()
-    if a.tokens < 0 or a.repeats < 1 or a.capacity < 0:
-        p.error("tokens/capacity must be nonnegative and repeats must be positive")
+    if a.tokens < 0 or a.repeats < 1 or a.warmup < 1 or a.capacity < 0:
+        p.error("tokens/capacity must be nonnegative and repeats/warmup must be positive")
     if a.adapter and a.low_latency != "auto":
         p.error("the production adapter chooses low_latency automatically")
     torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
@@ -216,7 +222,7 @@ def main():
         assert all(m["finite"] and m["nrmse"] < a.threshold and m["count_equal"] for m in gathered), gathered
 
     def latency(fn):
-        for _ in range(5):
+        for _ in range(a.warmup):
             fn()
         torch.npu.synchronize()
         dist.barrier()
@@ -251,6 +257,8 @@ def main():
             pattern=a.pattern,
         ),
         low_latency=a.low_latency,
+        warmup=a.warmup,
+        repeats=a.repeats,
         timings_ms=timings,
         median_ms={name: statistics.median(values) for name, values in timings.items()},
         accuracy=results,
@@ -260,9 +268,17 @@ def main():
         print("FUSED_RESULT=" + json.dumps(report), flush=True)
     dist.barrier()
     fused_buffer.destroy()
+    cann_buffer.destroy()
     dist.destroy_process_group(cann_group)
     dist.destroy_process_group(fused_group)
     dist.destroy_process_group()
+    if a.exit_after_checks:
+        # P257 can hang during process finalization after all ranks finish.
+        # This benchmark-only workaround runs after checks, synchronization,
+        # buffer cleanup and process-group teardown; assertion failures still fail.
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(0)
 
 
 if __name__ == "__main__":

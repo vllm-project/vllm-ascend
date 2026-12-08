@@ -7,10 +7,12 @@ to packed MXFP4 routed inputs. After input quantization, one
 SwiGLU and intermediate quantization, shared experts, and combine.
 It replaces the earlier staged implementation in this PR. CANN is the default.
 
-**Validation status:** CPU adapter tests and static checks do not validate
-the native kernel. Compilation on the target toolchain, NPU accuracy,
-distributed correctness, memory use, profiling, and performance remain
-pending hardware allocation. No fused-W4A4 speedup or accuracy result is claimed.
+**Validation status:** Native/device compilation and the operator cases below
+passed on Ascend 950DT with CANN P257. EP8 regressed by 32–36%; EP16 had
+3.6–4.9% lower operator latency in the longer timing run. These are synthetic
+operator results, not model accuracy or P/D serving performance. Keep this
+backend experimental; the current upstream runtime, remaining numerical
+cases, FP8 regressions, memory and profiling still require qualification.
 
 ## Quantization and fusion
 
@@ -52,8 +54,10 @@ can route expert work to them.
 ## Installation
 
 Use an ARM64 environment matching the PR's vLLM Ascend, vLLM, torch and
-torch_npu requirements. The target toolchain is Python 3.12, CANN
-9.3.0.P257, torch 2.10.0 and torch_npu 2.10.0.post7. Install elfutils
+torch_npu requirements, and rebuild DeepGEMM against that installed torch.
+The isolated operator results below used Python 3.12, CANN 9.3.0.P257,
+torch 2.10.0 and torch_npu 2.10.0.post7. They do not qualify this PR's
+current torch 2.13.0 / torch_npu 2.13.0.post1 model runtime. Install elfutils
 development headers (`elfutils/libdwfl.h` and `libelf.h`).
 
 ```bash
@@ -106,7 +110,52 @@ weights are cached on first use and increase memory use; the W4A4 memory
 impact must be measured. Do not hot-switch backends after loading weights.
 Graph execution, decode-only serving and other hardware are not qualified.
 
-## Device validation plan
+## Measured operator results
+
+Measured on December 8, 2026, using the actual PR adapter, two hosts with
+eight Ascend 950DT devices each, CANN 9.3.0.P257, torch 2.10.0 and
+torch_npu 2.10.0.post7. Native compilation used CANN's GCC 14.3.0.
+Hidden/intermediate dimensions are 6144/2048, with 256 routed experts,
+top-8 routing and one FP8 shared expert. Inputs and weights are synthetic.
+
+| EP size | Tokens/rank | CANN ms | Fused ms | Latency change |
+| --- | --- | --- | --- | --- |
+| 8 | 256 | 0.402 | 0.548 | +36.4% |
+| 8 | 2048 | 1.885 | 2.527 | +34.1% |
+| 8 | 4096 | 3.596 | 4.750 | +32.1% |
+| 16 | 256 | 0.356 | 0.341 | -4.3% |
+| 16 | 2048 | 2.506 | 2.385 | -4.9% |
+| 16 | 4096 | 4.735 | 4.565 | -3.6% |
+
+Positive changes mean slower. Each timing block has 50 warmup calls and
+200 measured calls; the table reports the median of three alternating
+CANN/candidate rounds, taking the slowest rank in each round. Timing
+includes input quantization, copies, Python dispatch and expert-count
+reduction. Weight conversion and JIT compilation are outside timing.
+All three input seeds in every listed case had identical BF16 outputs
+and matching expert counts on all ranks. This is not model-level accuracy.
+
+**EP16 means one expert group spanning both hosts. It is not 1P1D.**
+For one eight-device prefill host and one eight-device decode host, the
+prefill group corresponds to EP8. Neither setup here serves model requests;
+there is no prompt/generation length or TTFT/throughput result.
+
+[Raw metrics and provenance](operator-results-20261208.json) include all
+paired timings, per-rank numerical checks, source hashes and limitations.
+An earlier shorter EP16/256 run ranged from 0.873x to 1.040x speedup;
+the small steady-state gains should not be generalized to serving.
+Initial runs also exposed a typed synchronization-event compile error
+in packed FP4 expansion, fixed by assigning separate MTE2-to-V and
+V-to-MTE3 events. All measured runs use that fix.
+
+P257 stalled during process finalization after all checks and process-group
+teardown completed. Final runs used the benchmark-only `--exit-after-checks`
+option, which exits after synchronization, buffer cleanup and group teardown.
+It does not suppress earlier assertion failures and is not used by the
+production adapter. Normal process finalization remains a known limitation
+of this test environment.
+
+## Device validation commands and remaining coverage
 
 On exclusively allocated devices, compare the actual PR adapter with CANN:
 
@@ -117,6 +166,14 @@ HCCL_BUFFSIZE=1200 torchrun --standalone --nproc-per-node=8 \
   --adapter "$PWD/vllm_ascend/ops/fused_moe/deepgemm_w4a4.py"
 HCCL_BUFFSIZE=1200 torchrun --standalone --nproc-per-node=8 \
   examples/deepgemm_w4a4/validate_operator.py --tokens 2048 --real-shape --shared \
+  --warmup 50 --repeats 200 --exit-after-checks \
+  --adapter "$PWD/vllm_ascend/ops/fused_moe/deepgemm_w4a4.py"
+
+# Run on both hosts, with NODE_RANK=0/1 and the same reachable MASTER_ADDR.
+HCCL_BUFFSIZE=1200 torchrun --nnodes=2 --nproc-per-node=8 \
+  --node-rank="$NODE_RANK" --master-addr="$MASTER_ADDR" --master-port=29693 \
+  examples/deepgemm_w4a4/validate_operator.py --tokens 2048 --real-shape --shared \
+  --warmup 50 --repeats 200 --exit-after-checks \
   --adapter "$PWD/vllm_ascend/ops/fused_moe/deepgemm_w4a4.py"
 ```
 
@@ -126,7 +183,7 @@ and rejects nonfinite outputs, relative RMSE >=1%, or mismatched counts.
 After accuracy gates, it warms both paths, alternates their order across
 three timing rounds, reports the slowest rank per round, and compares
 median latency. Timing includes input quantization and copies; it is not
-isolated kernel time. No measured output from this harness exists yet.
+isolated kernel time.
 
 Cover 0/1/16/256/257/512/2048 tokens, random/zero/hot/empty-rank patterns,
 routed-only and shared experts, real model dimensions, repeated calls,
