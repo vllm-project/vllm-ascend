@@ -59,6 +59,16 @@ from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.utils import clear_enable_sp, enable_sp, shared_expert_dp_enabled
 
 
+def test_flashinfer_kimi_opt_in_is_registered():
+    import pytest
+    from pydantic import ValidationError
+
+    assert not AscendConfig(sparse_kv_offload_config=None).enable_flashinfer_kimi
+    assert AscendConfig(sparse_kv_offload_config=None, enable_flashinfer_kimi=True).enable_flashinfer_kimi
+    with pytest.raises(ValidationError, match="enable_flashinfer_kimi"):
+        AscendConfig(sparse_kv_offload_config=None, enable_flashinfer_kimi="true")
+
+
 def test_shared_engram_config_schema():
     import pytest
     from pydantic import TypeAdapter
