@@ -7,7 +7,6 @@ package provides the stock path. The A3 candidate uses private prepacked NZ
 weights, and both Ascend paths produce final injection weights.
 """
 
-from collections.abc import Callable
 from functools import lru_cache, wraps
 
 import torch
@@ -316,11 +315,7 @@ class AscendTextGatedResidual(GatedResidual):
         # Graph padding can leave fewer live block rows; combine_final handles
         # that case with masked loads, followed by the existing mix path.
         if self._can_mix_textgr_nz(hidden_states) and prev_block_output.shape[0] == hidden_states.shape[0]:
-            combine_norm: Callable[
-                [torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor, float, int],
-                tuple[torch.Tensor, torch.Tensor],
-            ] = _hc_combine_final_norm_segmented if hidden_states.shape[0] >= 80 else _hc_combine_final_norm
-            combined, normalized = combine_norm(
+            combine_args = (
                 hidden_states,
                 prev_block_output,
                 prev_injection,
@@ -328,6 +323,10 @@ class AscendTextGatedResidual(GatedResidual):
                 self.config.rms_norm_eps,
                 self.hc_count,
             )
+            if hidden_states.shape[0] >= 80:
+                combined, normalized = _hc_combine_final_norm_segmented(*combine_args)
+            else:
+                combined, normalized = _hc_combine_final_norm(*combine_args)
             return self.mix_textgr_decomposed(combined, use_nz=True, normalized=normalized, fuse_down_activation=True)
         hidden_states = self.combine(hidden_states, prev_block_output, prev_injection)
         return self.mix(hidden_states)
