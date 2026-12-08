@@ -665,7 +665,8 @@ def test_update_state_after_alloc_tracks_offloading_blocks_when_sibling_chosen()
 
     offloading_scheduler = OffloadingConnectorScheduler.__new__(OffloadingConnectorScheduler)
     recorded_block_ids: set[int] = set()
-    if vllm_version_is("0.34.0"):
+    # vLLM #68860 renamed the write set after the v0.35.0rc0 cut.
+    if vllm_version_is("0.35.0rc0"):
         offloading_scheduler._current_batch_allocated_block_ids = recorded_block_ids
     else:
         offloading_scheduler._current_batch_write_candidate_block_ids = recorded_block_ids
