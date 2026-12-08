@@ -321,6 +321,8 @@ class NPUModelRunner(GPUModelRunner):
             # TODO: Remove this slice once the FIA synthetic-request padding path is retired.
             self.input_buffers.query_start_loc = self.input_buffers.query_start_loc[: self.max_num_reqs + 1]
 
+        self._dp_dummy_done: torch.npu.Event | None = None
+
         # Pinned D2H staging for corrected device state after spec rejection.
         # The authoritative host state is the shared NumPy/torch RequestState view.
         self.num_computed_tokens_event = torch.npu.Event()
@@ -1444,6 +1446,7 @@ class NPUModelRunner(GPUModelRunner):
         context_len: int = 0,
         skip_eplb: bool = False,
         is_profile: bool = False,
+        is_dp_dummy: bool = False,
         **kwargs,
     ):
         """Balanced dummy routing for adaptive-verification profiling; EPLB
@@ -1483,6 +1486,15 @@ class NPUModelRunner(GPUModelRunner):
                 is_profile=is_profile,
                 **kwargs,
             )
+        if is_dp_dummy:
+            # Idle DP batches bypass the engine batch queue. Submit this batch
+            # before waiting for the previous one, then reuse its completion event.
+            if self._dp_dummy_done is None:
+                self._dp_dummy_done = torch.npu.Event()
+            else:
+                self._dp_dummy_done.synchronize()
+            self._dp_dummy_done.record()
+
         # Flush the dump window opened across dummy forwards without writing
         # data, so capture/profiling forwards do not leak into the first real
         # step (v1 parity: v1 finalizes with dump=False at the end of

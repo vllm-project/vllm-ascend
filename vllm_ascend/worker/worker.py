@@ -1462,7 +1462,11 @@ class NPUWorker(GPUWorker):
             # Keeping the record gate alive feeds that load to the
             # rearrangement instead of treating the idle replicas as empty.
             self.model_runner._dummy_run(
-                num_tokens, uniform_decode=True, skip_gdn_state_update=True, keep_eplb_recording=True
+                num_tokens,
+                uniform_decode=True,
+                skip_gdn_state_update=True,
+                keep_eplb_recording=True,
+                is_dp_dummy=True,
             )
 
     def probe_forward(self) -> str | None:

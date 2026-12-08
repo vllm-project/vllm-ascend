@@ -2,11 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call, patch
 
 import pytest
-from vllm.config import VllmConfig, get_current_vllm_config, set_current_vllm_config
+from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config, set_current_vllm_config
+from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
+from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 from vllm_ascend.worker.worker import NPUWorker
 
 
@@ -24,6 +26,7 @@ def test_idle_dummy_batch_scopes_and_restores_config(fails):
             "uniform_decode": True,
             "skip_gdn_state_update": True,
             "keep_eplb_recording": True,
+            "is_dp_dummy": True,
         }
         if fails:
             raise RuntimeError("dummy failed")
@@ -40,3 +43,28 @@ def test_idle_dummy_batch_scopes_and_restores_config(fails):
         else:
             NPUWorker.execute_dummy_batch(worker)
         assert get_current_vllm_config() is outer_config
+
+
+def test_idle_dp_batches_submit_before_waiting_for_previous_completion():
+    runner = NPUModelRunner.__new__(NPUModelRunner)
+    runner._dp_dummy_done = None
+    runner.input_buffers = SimpleNamespace(dummy_num_tokens=None)
+    runner.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE)
+    runner.adaptive_verification = None
+    runner.debugger = None
+    runner.eplb = Mock()
+    calls = Mock()
+    with (
+        patch("torch.npu.Event", return_value=calls.event) as create_event,
+        patch.object(GPUModelRunner, "_dummy_run", side_effect=lambda *args, **kwargs: calls.run()),
+    ):
+        runner._dummy_run(4, uniform_decode=True)
+        runner._dummy_run(4, is_profile=True)
+        create_event.assert_not_called()
+        for _ in range(3):
+            runner._dummy_run(4, uniform_decode=True, is_dp_dummy=True)
+    create_event.assert_called_once_with()
+    warmup_and_profile = [call.run(), call.run()]
+    first = [call.run(), call.event.record()]
+    subsequent = [call.run(), call.event.synchronize(), call.event.record()]
+    assert calls.mock_calls == warmup_and_profile + first + subsequent * 2
