@@ -38,13 +38,13 @@ counters fit the device kernel.
 The Ascend 950 branch of `csrc/build_aclnn.sh` includes this operator. The package build
 compiles the kernel in `op_kernel/` and its shape and tiling rules in `op_host/`.
 The host tiling caps the block count by the output row count and available AIV
-cores. BS12 local TP8 and BS12 rank-local DCP use separate tiling keys. Both
-layouts share the general kernel path for other supported shapes. The
-TP8/DCP8 caller supplies one rank-local shard after the DCP merge.
+cores. BS12 local TP8 and single-rank BS12 inputs use separate tiling keys.
+Both layouts share the general kernel path for other supported shapes.
+The SFA caller uses the fused operator for matching local TP projection groups.
 
 ## Validation
 
 The [single-card test](../../../tests/e2e/nightly/single_node/ops/singlecard_ops/test_mega_post_sfa_gate.py)
-covers BF16 rounding, padding, unaligned widths, the rank-local caller, and
-invalid sizes, and ACL Graph replay. The Decode BS12 benchmark uses `T=G=O=48`,
-`P=8` for local TP or `P=1` for DCP, with `W=1536`.
+covers BF16 rounding, padding, unaligned widths, invalid sizes, and
+single-rank ACL Graph replay. The Decode BS12 benchmark uses `T=G=O=48`,
+`P=8` for local TP, and `W=1536`.

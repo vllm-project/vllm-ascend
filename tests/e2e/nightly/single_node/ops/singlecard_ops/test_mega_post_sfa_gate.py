@@ -36,7 +36,7 @@ def test_mega_post_sfa_gate(ranks, tokens, gate_cap, out_cap, width):
 
 
 @pytest.mark.parametrize("width", [1536, 126, 2050])
-def test_mega_post_sfa_gate_dcp_graph(width):
+def test_mega_post_sfa_gate_single_rank_graph(width):
     op = torch.ops._C_ascend.mega_post_sfa_gate
     generator = torch.Generator().manual_seed(117)
     x_cpu = torch.randn((48, width), generator=generator).bfloat16()
