@@ -1,0 +1,4 @@
+pr: 25156
+entries:
+  - category: bugfix
+    text: Ascend A5 now uses the PyTorch LoRA operators at small ranks, so LoRA warm-up can proceed when the native sgmv_shrink operator is unavailable.
