@@ -149,6 +149,7 @@ def _fixture(names=("cancel",), *, admit=True):
     upstream.kv_holding_waiting = Mock()
     upstream.async_kv_waiting = Mock()
     upstream._aborted_kv_loads = set()
+    upstream._kv_transfer_req_ids = set()
     upstream.deferred_waiting = set()
     upstream.finished_recving_kv_req_ids = set()
     upstream.failed_recving_kv_req_ids = set()

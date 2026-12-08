@@ -25,10 +25,7 @@ from vllm_ascend.core.kv_cache_compat import (
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     resolve_backend,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.common.compat import (
-    get_num_hash_lookahead_tokens,
-    is_vllm_034,
-)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.common.compat import is_vllm_034
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import AscendStoreCoordinator
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import has_hisparse_cache_layout
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.in_flight_save_blocks import InFlightSaveBlockTracker
@@ -111,6 +108,7 @@ class BaseKVPoolScheduler(ABC):
         self.dcp_size = getattr(vllm_config.parallel_config, "decode_context_parallel_size", 1)
 
         speculative_config = getattr(vllm_config, "speculative_config", None)
+        self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
         self.use_eagle = False
         self.use_eagle_block_drop = False
         if is_vllm_034():
@@ -235,7 +233,7 @@ class BaseKVPoolScheduler(ABC):
             use_eagle=self.use_eagle,
             retention_interval=self.retention_interval,
             enable_partial_hash_hits=self.enable_partial_hash_hits,
-            num_hash_lookahead_tokens=get_num_hash_lookahead_tokens(self.vllm_config),
+            num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
         )
 
     def _floor_to_cache_transfer_granularity(self, token_len: int) -> int:
@@ -266,8 +264,6 @@ class BaseKVPoolScheduler(ABC):
         return num_mamba_speculative_blocks_by_group
 
     def _max_pool_prefix_tokens(self, num_prompt_tokens: int) -> int:
-        if is_vllm_034():
-            return num_prompt_tokens
         # The lookup may read the final complete stored page and reuse a
         # partial prefix. Reserve the final logit token after the page is found.
         return max(0, num_prompt_tokens - self.vllm_config.num_hash_lookahead_tokens)
@@ -305,7 +301,7 @@ class BaseKVPoolScheduler(ABC):
         num_external_hit_tokens = lookup_result.hit_length
 
         store_skip_tokens = num_external_hit_tokens
-        if self.use_eagle and not self.enable_partial_hash_hits:
+        if self.use_eagle and not self.enable_partial_hash_hits and not self.num_hash_lookahead_tokens:
             # Keep the draft model's recomputation zone intact: the
             # generation-point hidden states must be freshly computed, and the
             # local prefix-cache path already drops its trailing block
@@ -462,7 +458,7 @@ class BaseKVPoolScheduler(ABC):
     def _build_req_meta(
         self,
         request_tracker: RequestTracker,
-        block_hashes,
+        request: Request,
         load_spec: LoadSpec | None,
         prompt_token_ids: list[int],
         skip_save: bool | None,
@@ -472,12 +468,12 @@ class BaseKVPoolScheduler(ABC):
             last_chunk_tokens_num = request_tracker.prefill_end_tokens or len(prompt_token_ids)
         else:
             last_chunk_tokens_num = self._get_last_chunk_tokens_num(prompt_token_ids)
-        return ReqMeta.from_request_tracker(
+        meta = ReqMeta.from_request_tracker(
             request_tracker,
             self.cache_transfer_granularity,
             load_spec=load_spec,
             skip_save=skip_save,
-            block_hashes=block_hashes,
+            block_hashes=request.block_hashes,
             is_last_chunk=request_tracker.token_len >= last_chunk_tokens_num,
             discard_partial_chunks=self._discard_partial_chunks,
             original_block_size=self.original_block_size,
@@ -486,6 +482,10 @@ class BaseKVPoolScheduler(ABC):
             hash_block_size=self.hash_block_size,
             enable_partial_hash_hits=self.enable_partial_hash_hits,
         )
+        if self.num_hash_lookahead_tokens > 0 and meta is not None and meta.token_ids is not None:
+            start, end = meta.save_start_token, meta.save_end_token
+            meta.token_ids = request.all_token_ids[start : end + self.num_hash_lookahead_tokens]
+        return meta
 
     def _process_new_request(
         self,
@@ -525,7 +525,7 @@ class BaseKVPoolScheduler(ABC):
         self._request_trackers[request.req_id] = request_tracker
         return self._build_req_meta(
             request_tracker,
-            request_real.block_hashes,
+            request_real,
             load_spec,
             prefill_tokens,
             force_skip_save,
@@ -567,7 +567,7 @@ class BaseKVPoolScheduler(ABC):
         self._request_trackers[req_id] = request_tracker
         return self._build_req_meta(
             request_tracker,
-            request_real.block_hashes,
+            request_real,
             load_spec,
             list(request_real.all_token_ids),
             force_skip_save,
@@ -614,7 +614,7 @@ class BaseKVPoolScheduler(ABC):
         skip_save = force_skip_save and not (is_decoding and self.save_decode_cache)
         meta = self._build_req_meta(
             request_tracker,
-            request.block_hashes,
+            request,
             load_spec,
             request.prompt_token_ids,
             skip_save,
@@ -994,7 +994,9 @@ class KVPoolScheduler(BaseKVPoolScheduler):
         # Core drops the Mamba checkpoint whenever EAGLE block drop is on,
         # whichever groups carry the eagle flag.
         if is_vllm_034():
-            boundary = get_mamba_prefill_checkpoint_position(prompt_tokens, hash_block_size, coord.use_eagle)
+            boundary = get_mamba_prefill_checkpoint_position(
+                prompt_tokens, hash_block_size, coord.use_eagle, coord.num_hash_lookahead_tokens
+            )
         else:
             boundary = get_reusable_prefix_length(prompt_tokens, coord.num_hash_lookahead_tokens, hash_block_size)
         # Any other sub-block Mamba hand-off is a shared-prefix junction. Its
@@ -1082,18 +1084,16 @@ class KVPoolScheduler(BaseKVPoolScheduler):
         if request.request_id in self._failed_external_load_req_ids:
             return None
         num_prompt_tokens = len(request.prompt_token_ids)
-        prompt_token_len = self._max_pool_prefix_tokens(num_prompt_tokens)
-        if len(self.cacheable_group_ids) != len(self.original_block_size):
-            # Private compressor state is rebuilt from a whole token page.
-            token_len = self._floor_to_cache_transfer_granularity(min(prompt_token_len, max(num_prompt_tokens - 1, 0)))
-        elif self.enable_partial_hash_hits:
-            token_len = prompt_token_len
+        if self.enable_partial_hash_hits:
+            # The coordinator reserves lookahead from the original prompt length.
+            token_len = num_prompt_tokens
         else:
-            token_len = (
-                self._floor_to_cache_transfer_granularity(prompt_token_len)
-                if self._discard_partial_chunks
-                else prompt_token_len
-            )
+            token_len = self._max_pool_prefix_tokens(num_prompt_tokens)
+            if len(self.cacheable_group_ids) != len(self.original_block_size):
+                # Private compressor state is rebuilt from a whole token page.
+                token_len = self._floor_to_cache_transfer_granularity(min(token_len, max(num_prompt_tokens - 1, 0)))
+            elif self._discard_partial_chunks or self.num_hash_lookahead_tokens:
+                token_len = self._floor_to_cache_transfer_granularity(token_len)
         if token_len < self.cache_transfer_granularity or num_computed_tokens >= token_len:
             return None
         if self.client is None or self.client.closed:
