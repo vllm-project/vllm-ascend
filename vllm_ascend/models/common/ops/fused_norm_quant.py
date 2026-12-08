@@ -136,18 +136,16 @@ def maybe_fused_add_norm_quant(
     norm: torch.nn.Module,
     linear: LinearBase,
 ) -> tuple[QuantizedActivation | torch.Tensor, torch.Tensor]:
-    key = get_ascend_input_quant_key(linear)
-    producer = _fused_add_norm_quant_producers().get(key)
+    key = get_ascend_input_quant_key
     if (
         hidden_states.dtype in (torch.bfloat16, torch.float16)
         and hidden_states.ndim == 2
         and getattr(linear, "custom_op", None) is None
-        and key is not None
-        and producer is not None
     ):
-        if isinstance(norm, AscendGemmaRMSNorm):
-            return producer(norm, hidden_states, residual, linear, 1.0 + norm.weight)
-        else:
+        producer = _fused_add_norm_quant_producers().get(key)
+        if producer is not None:
+            if isinstance(norm, AscendGemmaRMSNorm):
+                return producer(norm, hidden_states, residual, linear, 1.0 + norm.weight)
             return producer(norm, hidden_states, residual, linear, norm.weight)
     return norm(hidden_states, residual)
 
