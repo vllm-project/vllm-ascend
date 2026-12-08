@@ -1,7 +1,9 @@
 """Tests for AscendCompiler backend configuration and npugraph_ex cache handling."""
 
 import os
+import stat
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -35,6 +37,7 @@ except ImportError:
 from vllm_ascend.compilation.compiler_interface import (  # noqa: E402
     AscendCompiler,
     _configure_backend,
+    _write_cache_atomically,
     npugraph_ex_compile,
 )
 
@@ -194,19 +197,59 @@ def _fake_vllm_and_ascend_configs() -> tuple[Any, Any]:
     return vllm_config, ascend_cfg
 
 
-def test_npugraph_ex_compile_writes_cache_atomically(monkeypatch, tmp_path):
-    _install_fake_npugraph_ex(monkeypatch, "def compiled_fn(): return 1\n")
+@pytest.mark.parametrize(
+    ("dir_mode", "expected_file_mode"),
+    [
+        (0o755, 0o644),
+        (0o750, 0o640),
+        (0o700, 0o600),
+    ],
+)
+def test_npugraph_ex_compile_writes_cache_atomically(monkeypatch, tmp_path, dir_mode, expected_file_mode):
+    expected_code = "def compiled_fn(): return 1\n"
+    expected_bytes = len(expected_code.encode("utf-8"))
+    _install_fake_npugraph_ex(monkeypatch, expected_code)
     vllm_config, ascend_cfg = _fake_vllm_and_ascend_configs()
     cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
     replace_calls = []
+    fsync_sizes = []
+    chmod_calls = []
     real_replace = os.replace
+    real_fsync = os.fsync
+    real_chmod = os.chmod
+    real_stat = os.stat
+
+    if os.name == "posix":
+        real_chmod(cache_dir, dir_mode)
+    else:
+
+        def _spy_stat(path, *args, **kwargs):
+            st = real_stat(path, *args, **kwargs)
+            if os.path.abspath(str(path)) == os.path.abspath(str(cache_dir)):
+                return SimpleNamespace(st_mode=stat.S_IFDIR | dir_mode)
+            return st
+
+        monkeypatch.setattr(os, "stat", _spy_stat)
+
+    def _spy_fsync(fd):
+        fsync_sizes.append(os.fstat(fd).st_size)
+        return real_fsync(fd)
+
+    def _spy_chmod(path, mode):
+        chmod_calls.append((path, mode))
+        return real_chmod(path, mode)
 
     def _spy_replace(src, dst):
+        with open(src, encoding="utf-8") as fh:
+            assert fh.read() == expected_code
         replace_calls.append((src, dst))
         return real_replace(src, dst)
 
     fake_npu = SimpleNamespace(set_compile_mode=MagicMock())
     monkeypatch.setattr(torch, "npu", fake_npu, raising=False)
+    monkeypatch.setattr(os, "fsync", _spy_fsync)
+    monkeypatch.setattr(os, "chmod", _spy_chmod)
     monkeypatch.setattr(os, "replace", _spy_replace)
     with patch("vllm_ascend.compilation.compiler_interface.graph_returns_tuple", return_value=True):
         compiled_fn, handle = npugraph_ex_compile(
@@ -223,13 +266,42 @@ def test_npugraph_ex_compile_writes_cache_atomically(monkeypatch, tmp_path):
     expected_path = str(cache_dir / "graph_key")
     assert compiled_fn is not None
     assert handle == ("graph_key", expected_path)
+    assert fsync_sizes == [expected_bytes]
     assert len(replace_calls) == 1
-    assert os.path.dirname(replace_calls[0][0]) == str(cache_dir)
-    assert os.path.basename(replace_calls[0][0]).startswith(".graph_key.")
-    assert replace_calls[0][0].endswith(".tmp")
+    tmp_src = replace_calls[0][0]
+    assert os.path.dirname(tmp_src) == str(cache_dir)
+    assert os.path.basename(tmp_src).startswith(".graph_key.")
+    assert tmp_src.endswith(".tmp")
     assert replace_calls[0][1] == expected_path
-    assert (cache_dir / "graph_key").read_text(encoding="utf-8") == "def compiled_fn(): return 1\n"
+    assert chmod_calls == [(tmp_src, expected_file_mode)]
+    if os.name == "posix":
+        assert stat.S_IMODE(real_stat(expected_path).st_mode) == expected_file_mode
+    assert (cache_dir / "graph_key").read_text(encoding="utf-8") == expected_code
     assert [p.name for p in cache_dir.iterdir()] == ["graph_key"]
+
+
+@pytest.mark.parametrize("empty_code", ["", "   \n\t "])
+def test_npugraph_ex_compile_returns_none_handle_on_empty_code(monkeypatch, tmp_path, empty_code):
+    _install_fake_npugraph_ex(monkeypatch, empty_code)
+    vllm_config, ascend_cfg = _fake_vllm_and_ascend_configs()
+    cache_dir = tmp_path / "cache"
+    fake_npu = SimpleNamespace(set_compile_mode=MagicMock())
+    monkeypatch.setattr(torch, "npu", fake_npu, raising=False)
+    with patch("vllm_ascend.compilation.compiler_interface.graph_returns_tuple", return_value=True):
+        compiled_fn, handle = npugraph_ex_compile(
+            SimpleNamespace(),
+            [],
+            {},
+            vllm_config,
+            ascend_cfg,
+            SimpleNamespace(),
+            key="empty_key",
+            cache_dir=str(cache_dir),
+        )
+
+    assert compiled_fn is not None
+    assert handle is None
+    assert not (cache_dir / "empty_key").exists()
 
 
 def test_npugraph_ex_compile_returns_none_handle_when_cache_disabled(monkeypatch):
@@ -276,7 +348,7 @@ def test_npugraph_ex_compile_skips_triton_and_returns_none_handle(monkeypatch, t
     assert not (cache_dir / "triton_key").exists()
 
 
-def test_npugraph_ex_compile_cleans_temp_file_on_replace_error(monkeypatch, tmp_path):
+def test_npugraph_ex_compile_handles_oserror_and_cleans_temp_file(monkeypatch, tmp_path):
     nfx_mod = _install_fake_npugraph_ex(monkeypatch, "def fn(): pass\n")
     original_get_compiled_gm = nfx_mod._NpuFxCompiler._get_compiled_gm
     vllm_config, ascend_cfg = _fake_vllm_and_ascend_configs()
@@ -285,11 +357,8 @@ def test_npugraph_ex_compile_cleans_temp_file_on_replace_error(monkeypatch, tmp_
     real_replace = os.replace
     monkeypatch.setattr(torch, "npu", fake_npu, raising=False)
     monkeypatch.setattr(os, "replace", MagicMock(side_effect=OSError("disk full")))
-    with (
-        patch("vllm_ascend.compilation.compiler_interface.graph_returns_tuple", return_value=True),
-        pytest.raises(OSError, match="disk full"),
-    ):
-        npugraph_ex_compile(
+    with patch("vllm_ascend.compilation.compiler_interface.graph_returns_tuple", return_value=True):
+        compiled_fn, handle = npugraph_ex_compile(
             SimpleNamespace(code="def fn_a(): return 'a'\n"),
             [],
             {},
@@ -300,6 +369,8 @@ def test_npugraph_ex_compile_cleans_temp_file_on_replace_error(monkeypatch, tmp_
             cache_dir=str(cache_dir),
         )
 
+    assert compiled_fn is not None
+    assert handle is None
     assert list(cache_dir.iterdir()) == []
     assert nfx_mod._NpuFxCompiler._get_compiled_gm is original_get_compiled_gm
 
@@ -323,6 +394,33 @@ def test_npugraph_ex_compile_cleans_temp_file_on_replace_error(monkeypatch, tmp_
     assert [p.name for p in cache_dir.iterdir()] == ["next_key"]
     assert (cache_dir / "next_key").read_text(encoding="utf-8") == "def fn_b(): return 'b'\n"
     assert not (cache_dir / "fail_key").exists()
+    assert nfx_mod._NpuFxCompiler._get_compiled_gm is original_get_compiled_gm
+
+
+def test_npugraph_ex_compile_cleans_temp_file_and_reraises_base_exception(monkeypatch, tmp_path):
+    nfx_mod = _install_fake_npugraph_ex(monkeypatch, "def fn(): pass\n")
+    original_get_compiled_gm = nfx_mod._NpuFxCompiler._get_compiled_gm
+    vllm_config, ascend_cfg = _fake_vllm_and_ascend_configs()
+    cache_dir = tmp_path / "cache"
+    fake_npu = SimpleNamespace(set_compile_mode=MagicMock())
+    monkeypatch.setattr(torch, "npu", fake_npu, raising=False)
+    monkeypatch.setattr(os, "replace", MagicMock(side_effect=KeyboardInterrupt("interrupted")))
+    with (
+        patch("vllm_ascend.compilation.compiler_interface.graph_returns_tuple", return_value=True),
+        pytest.raises(KeyboardInterrupt, match="interrupted"),
+    ):
+        npugraph_ex_compile(
+            SimpleNamespace(),
+            [],
+            {},
+            vllm_config,
+            ascend_cfg,
+            SimpleNamespace(),
+            key="interrupt_key",
+            cache_dir=str(cache_dir),
+        )
+
+    assert list(cache_dir.iterdir()) == []
     assert nfx_mod._NpuFxCompiler._get_compiled_gm is original_get_compiled_gm
 
 
@@ -355,6 +453,7 @@ def test_npugraph_ex_compile_restores_hook_on_backend_setup_error(monkeypatch, t
 @pytest.mark.parametrize(
     ("file_bytes", "load_error"),
     [
+        (b"", None),
         (b"   \n", None),
         (b"\xff\xfe\x00", None),
         (b"corrupt python (((", SyntaxError("invalid syntax")),
@@ -391,6 +490,86 @@ def test_ascend_compiler_load_recompiles_on_empty_or_corrupt_cache(monkeypatch, 
 
     assert result is recompiled_fn
     mock_compile.assert_called_once()
+    call_args = mock_compile.call_args[0]
+    assert call_args[6] == "bad_key"
+    assert call_args[7] == str(tmp_path)
+
+
+def test_ascend_compiler_load_handles_missing_and_oserror_and_respects_disable_cache(monkeypatch, tmp_path):
+    _install_fake_npugraph_ex(monkeypatch, "unused")
+    compiler = AscendCompiler()
+    compiler.vllm_config = SimpleNamespace()
+    compiler.cache_dir = str(tmp_path)
+    compiler.disable_cache = True
+    recompiled_fn = MagicMock()
+    ascend_cfg = SimpleNamespace(ascend_compilation_config=SimpleNamespace())
+
+    dir_as_cache = tmp_path / "dir_key"
+    dir_as_cache.mkdir()
+    missing_cache = tmp_path / "absent_key"
+
+    for key, target_path in (("absent_key", str(missing_cache)), ("dir_key", str(dir_as_cache))):
+        with (
+            patch("vllm_ascend.compilation.compiler_interface.get_ascend_config", return_value=ascend_cfg),
+            patch(
+                "vllm_ascend.compilation.compiler_interface.npugraph_ex_compile",
+                return_value=(recompiled_fn, None),
+            ) as mock_compile,
+        ):
+            result = compiler.load((key, target_path), SimpleNamespace(), [], 0, SimpleNamespace())
+        assert result is recompiled_fn
+        mock_compile.assert_called_once()
+        # disable_cache=True must forward cache_dir=None on fallback recompilation.
+        assert mock_compile.call_args[0][7] is None
+
+
+def test_ascend_compiler_concurrent_atomic_cache_writes_and_reads(monkeypatch, tmp_path):
+    writer_payloads = [f"def compiled_concurrent_{i}():\n    # {'x' * 4096}\n    return {i}\n" for i in range(12)]
+    valid_payloads = set(writer_payloads)
+    _install_fake_npugraph_ex(monkeypatch, writer_payloads[0])
+    vllm_config, ascend_cfg = _fake_vllm_and_ascend_configs()
+    cache_dir = tmp_path / "shared_cache"
+    cache_path = cache_dir / "shared_key"
+    fake_npu = SimpleNamespace(set_compile_mode=MagicMock())
+    monkeypatch.setattr(torch, "npu", fake_npu, raising=False)
+
+    # Seed once via npugraph_ex_compile so concurrent writers and readers collide on the same path.
+    with patch("vllm_ascend.compilation.compiler_interface.graph_returns_tuple", return_value=True):
+        _, handle = npugraph_ex_compile(
+            SimpleNamespace(),
+            [],
+            {},
+            vllm_config,
+            ascend_cfg,
+            SimpleNamespace(),
+            key="shared_key",
+            cache_dir=str(cache_dir),
+        )
+    assert handle == ("shared_key", str(cache_path))
+
+    def _worker(idx: int) -> None:
+        if idx % 2 == 0:
+            payload = writer_payloads[idx // 2]
+            assert _write_cache_atomically(str(cache_path), payload) is True
+        else:
+            compiler = AscendCompiler()
+            compiler.vllm_config = vllm_config
+            compiler.cache_dir = str(cache_dir)
+            fn = compiler.load(("shared_key", str(cache_path)), SimpleNamespace(), [], 0, SimpleNamespace())
+            result = fn()
+            assert isinstance(result, tuple) and len(result) == 1
+            assert result[0] in valid_payloads
+
+    with (
+        patch("vllm_ascend.compilation.compiler_interface.graph_returns_tuple", return_value=True),
+        patch("vllm_ascend.compilation.compiler_interface.npugraph_ex_compile") as mock_compile,
+        ThreadPoolExecutor(max_workers=8) as pool,
+    ):
+        list(pool.map(_worker, range(24)))
+
+    mock_compile.assert_not_called()
+    assert [p.name for p in cache_dir.iterdir()] == ["shared_key"]
+    assert cache_path.read_text(encoding="utf-8") in valid_payloads
 
 
 def test_ascend_compiler_load_uses_valid_cache(monkeypatch, tmp_path):
@@ -410,3 +589,45 @@ def test_ascend_compiler_load_uses_valid_cache(monkeypatch, tmp_path):
 
     mock_compile.assert_not_called()
     assert fn() == ("def compiled(): return 42\n",)
+
+
+def test_ascend_compiler_load_unwraps_non_tuple_without_double_unwrap(monkeypatch, tmp_path):
+    _install_fake_npugraph_ex(monkeypatch, "unused")
+    cache_file = tmp_path / "single_out_key"
+    cache_file.write_text("def compiled(): return 42\n", encoding="utf-8")
+
+    compiler = AscendCompiler()
+    compiler.vllm_config = SimpleNamespace()
+    compiler.cache_dir = str(tmp_path)
+
+    # Valid cache hit unwraps the 1-element tuple when graph_returns_tuple(graph) is False.
+    with (
+        patch("vllm_ascend.compilation.compiler_interface.graph_returns_tuple", return_value=False),
+        patch("vllm_ascend.compilation.compiler_interface.npugraph_ex_compile") as mock_compile,
+    ):
+        fn = compiler.load(("single_out_key", str(cache_file)), SimpleNamespace(), [], 0, SimpleNamespace())
+
+    mock_compile.assert_not_called()
+    assert fn() == "def compiled(): return 42\n"
+
+    # Cache miss returns _recompile_on_miss directly without applying a second unwrap wrapper.
+    ascend_cfg = SimpleNamespace(ascend_compilation_config=SimpleNamespace())
+
+    def recompiled_fn(*args, **kwargs):
+        return ("already_unwrapped_result",)
+
+    with (
+        patch("vllm_ascend.compilation.compiler_interface.get_ascend_config", return_value=ascend_cfg),
+        patch("vllm_ascend.compilation.compiler_interface.graph_returns_tuple", return_value=False),
+        patch(
+            "vllm_ascend.compilation.compiler_interface.npugraph_ex_compile",
+            return_value=(recompiled_fn, None),
+        ) as mock_compile,
+    ):
+        fn_miss = compiler.load(
+            ("missing_key", str(tmp_path / "missing_key")), SimpleNamespace(), [], 0, SimpleNamespace()
+        )
+
+    mock_compile.assert_called_once()
+    assert fn_miss is recompiled_fn
+    assert fn_miss() == ("already_unwrapped_result",)

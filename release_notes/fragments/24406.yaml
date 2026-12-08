@@ -1,6 +1,15 @@
 pr: 24406
 entries:
-- category: bugfix
-  text: Fixed static kernel compilation startup failures when ASCEND_CACHE_PATH points to a non-existent
-    directory, and hardened shared npugraph_ex compile caches with atomic writes and automatic recompilation
-    fallback on empty or corrupt cache files.
+  - category: bugfix
+    text: >-
+      Fixed static kernel compilation startup failures when `ASCEND_CACHE_PATH`
+      points to a directory that does not yet exist.
+  - category: bugfix
+    text: >-
+      Fixed static kernel warmup unexpectedly passing Super Kernel optimization
+      options when `ascend_compilation_config.enable_super_kernel` is `false`.
+  - category: bugfix
+    text: >-
+      Fixed startup crashes when multiple ranks or nodes share an `npugraph_ex`
+      compilation cache directory or encounter empty, truncated, or corrupt
+      cache files; affected entries now fall back to recompilation cleanly.
