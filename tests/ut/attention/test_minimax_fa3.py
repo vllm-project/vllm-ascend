@@ -349,6 +349,7 @@ def test_fa3_pcp_reorder_threshold(fa3, monkeypatch, pcp_size, expected):
         compilation_config=NS(cudagraph_capture_sizes=[], cudagraph_mode=None),
     )
     builder = cls(NS(block_size=128), [], config, torch.device("cpu"))
+    assert builder.use_pcp == (pcp_size > 1)
     assert builder.reorder_batch_threshold == expected
 
 
@@ -358,6 +359,7 @@ def test_fa3_pcp_gathers_padded_kv_and_keeps_local_queries(fa3, sharded, replica
     builder.vllm_config = NS(
         parallel_config=NS(prefill_context_parallel_size=2, pcp_shard_decode_requests=sharded), cache_config=NS()
     )
+    builder.use_pcp = True
     builder.reorder_batch_threshold = 1
     builder.capture_sizes, builder.capture_query_len = set(), None
     builder.scheduler_specs = {(4, 1, 128, torch.bfloat16, 0.1, 0.0, None)}
@@ -677,7 +679,7 @@ def test_graph_fusion_pass_registration(monkeypatch, method, enabled):
 
 def test_prefill_bounds_causal_storage_and_oversized_tiling(fa3):
     builder = object.__new__(fa3.AscendFlashAttentionMetadataBuilder)
-    builder.vllm_config = NS(parallel_config=NS(prefill_context_parallel_size=1))
+    builder.use_pcp = False
     builder.capture_sizes, builder.capture_query_len = {16}, 8
     builder.max_num_reqs, builder.block_size = 2, 128
     spec = (4, 1, 128, torch.bfloat16, 0.1, 0.0, None)
@@ -718,7 +720,7 @@ def test_prefill_bounds_causal_storage_and_oversized_tiling(fa3):
 @pytest.mark.parametrize("softcap", [0.0, 30.0])
 def test_minimax_fa3_scheduler_api(fa3, causal, padded, softcap):
     builder = object.__new__(fa3.AscendFlashAttentionMetadataBuilder)
-    builder.vllm_config = NS(parallel_config=NS(prefill_context_parallel_size=1))
+    builder.use_pcp = False
     builder.device = torch.device("cpu")
     builder.capture_sizes = set()
     builder.capture_query_len = None
@@ -775,7 +777,7 @@ def test_minimax_fa3_scheduler_api(fa3, causal, padded, softcap):
 
 def test_fa3_draft_capture_registers_actual_token_bucket(fa3):
     builder = object.__new__(fa3.AscendFlashAttentionMetadataBuilder)
-    builder.vllm_config = NS(parallel_config=NS(prefill_context_parallel_size=1))
+    builder.use_pcp = False
     builder.device = torch.device("cpu")
     # DSpark uses seven query tokens; four requests capture 28 tokens even
     # though the target's configured token buckets do not include 28.
@@ -815,7 +817,7 @@ def test_fa3_draft_capture_registers_actual_token_bucket(fa3):
 
 def test_minimax_fa3_graph_metadata_keeps_storage_across_batch_sizes(fa3):
     builder = object.__new__(fa3.AscendFlashAttentionMetadataBuilder)
-    builder.vllm_config = NS(parallel_config=NS(prefill_context_parallel_size=1))
+    builder.use_pcp = False
     builder.device = torch.device("cpu")
     builder.capture_sizes = {16, 24}
     builder.capture_query_len = 8
