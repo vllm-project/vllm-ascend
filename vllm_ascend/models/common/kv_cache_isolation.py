@@ -108,12 +108,10 @@ def uses_gated_unified_kv_cache(
         kv_cache_config,
         attn_groups,
         kernel_block_sizes,
-        uses_specialized_allocator=(
-            uses_specialized_allocator() if callable(uses_specialized_allocator) else uses_specialized_allocator
-        ),
+        uses_specialized_allocator=uses_specialized_allocator,
         runtime_cache_groups=runtime_cache_groups,
-        c8_mxfp_enabled=c8_mxfp_enabled() if callable(c8_mxfp_enabled) else c8_mxfp_enabled,
-        fa_quant_enabled=fa_quant_enabled() if callable(fa_quant_enabled) else fa_quant_enabled,
+        c8_mxfp_enabled=c8_mxfp_enabled,
+        fa_quant_enabled=fa_quant_enabled,
     )
 
 
@@ -244,24 +242,30 @@ class ModelTensorAllocationState:
         return cls(is_step_model=is_step_model_config(vllm_config))
 
 
-def try_allocate_model_kv_cache_tensor(
+def try_allocate_kpool_tail_kv_cache_tensor(
+    kv_cache_tensor: KVCacheTensor,
+    shared_names: list[str],
+    layer_kv_cache_spec: dict[str, KVCacheSpec],
+    allocate_fn: Callable[[int], torch.Tensor],
+) -> dict[str, torch.Tensor] | None:
+    """Allocate shared small-page backing for GLM5Next KPool tail layers."""
+    return allocate_glm5next_kpool_tail_tensor(
+        kv_cache_tensor,
+        shared_names,
+        layer_kv_cache_spec,
+        allocate_fn,
+    )
+
+
+def try_allocate_step_kv_cache_tensor(
     alloc_state: ModelTensorAllocationState,
     kv_cache_tensor: KVCacheTensor,
     shared_names: list[str],
     layer_kv_cache_spec: dict[str, KVCacheSpec],
     kv_cache_config: KVCacheConfig,
     allocate_fn: Callable[[int], torch.Tensor],
-    *,
-    before_hidden_state_check: bool,
-) -> dict[str, Any] | None:
-    """Per-tensor model allocation overrides (GLM5Next KPool tail, Step3.5/3.7/5)."""
-    if before_hidden_state_check:
-        return allocate_glm5next_kpool_tail_tensor(
-            kv_cache_tensor,
-            shared_names,
-            layer_kv_cache_spec,
-            allocate_fn,
-        )
+) -> dict[str, torch.Tensor] | None:
+    """Allocate per-page-size shared backings for Step3.5/3.7/5 models."""
     if alloc_state.is_step_model:
         return allocate_step_kv_cache_tensor(
             kv_cache_tensor,

@@ -95,9 +95,10 @@ from vllm_ascend.models.common.kv_cache_isolation import (
     can_share_full_and_sliding_kv_cache,  # noqa: F401
     is_excluded_from_hybrid_attention_alignment,
     requires_model_hybrid_backing,
+    try_allocate_kpool_tail_kv_cache_tensor,
     try_allocate_model_kv_cache,
-    try_allocate_model_kv_cache_tensor,
     try_allocate_model_slab_kv_cache,
+    try_allocate_step_kv_cache_tensor,
     try_reshape_model_kv_cache_after_hidden_state,
     try_reshape_model_kv_cache_before_attention_spec,
     try_reshape_model_kv_cache_before_generic,
@@ -954,17 +955,14 @@ def _allocate_kv_cache(
         if not shared_names:
             continue
 
-        model_tensor_allocated = try_allocate_model_kv_cache_tensor(
-            model_tensor_alloc_state,
+        kpool_tail_allocated = try_allocate_kpool_tail_kv_cache_tensor(
             kv_cache_tensor,
             shared_names,
             layer_kv_cache_spec,
-            kv_cache_config,
             allocate_fn,
-            before_hidden_state_check=True,
         )
-        if model_tensor_allocated is not None:
-            kv_cache_raw_tensors.update(model_tensor_allocated)
+        if kpool_tail_allocated is not None:
+            kv_cache_raw_tensors.update(kpool_tail_allocated)
             continue
 
         example_layer_name = shared_names[0]
@@ -990,17 +988,16 @@ def _allocate_kv_cache(
                 kv_cache_raw_tensors[layer_name] = hybrid_backing[start:end]
             continue
 
-        model_tensor_allocated = try_allocate_model_kv_cache_tensor(
+        step_allocated = try_allocate_step_kv_cache_tensor(
             model_tensor_alloc_state,
             kv_cache_tensor,
             shared_names,
             layer_kv_cache_spec,
             kv_cache_config,
             allocate_fn,
-            before_hidden_state_check=False,
         )
-        if model_tensor_allocated is not None:
-            kv_cache_raw_tensors.update(model_tensor_allocated)
+        if step_allocated is not None:
+            kv_cache_raw_tensors.update(step_allocated)
             continue
 
         if hybrid_backing is not None:

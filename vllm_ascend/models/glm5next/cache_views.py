@@ -217,19 +217,27 @@ def can_use_glm_unified_kv_cache(
     attn_groups,
     kernel_block_sizes,
     *,
-    uses_specialized_allocator: bool,
+    uses_specialized_allocator: bool | Callable[[], bool],
     runtime_cache_groups,
-    c8_mxfp_enabled: bool | None = None,
-    fa_quant_enabled: bool | None = None,
+    c8_mxfp_enabled: bool | Callable[[], bool] | None = None,
+    fa_quant_enabled: bool | Callable[[], bool] | None = None,
 ) -> bool:
     """Gate GLM's unified-pool path while legacy specialized modes remain active."""
-    if uses_specialized_allocator:
+    if uses_specialized_allocator() if callable(uses_specialized_allocator) else uses_specialized_allocator:
         return False
-    if c8_mxfp_enabled is None:
-        c8_mxfp_enabled = is_c8_mxfp_kv_quant(vllm_config)
-    if fa_quant_enabled is None:
-        fa_quant_enabled = enable_fa_quant(vllm_config)
-    if c8_mxfp_enabled or fa_quant_enabled:
+    is_c8_mxfp = (
+        is_c8_mxfp_kv_quant(vllm_config)
+        if c8_mxfp_enabled is None
+        else (c8_mxfp_enabled() if callable(c8_mxfp_enabled) else c8_mxfp_enabled)
+    )
+    if is_c8_mxfp:
+        return False
+    is_fa_quant = (
+        enable_fa_quant(vllm_config)
+        if fa_quant_enabled is None
+        else (fa_quant_enabled() if callable(fa_quant_enabled) else fa_quant_enabled)
+    )
+    if is_fa_quant:
         return False
     strides = {name: d.block_stride for d in kv_cache_config.kv_cache_tensors for name in d.layers}
     return all(
