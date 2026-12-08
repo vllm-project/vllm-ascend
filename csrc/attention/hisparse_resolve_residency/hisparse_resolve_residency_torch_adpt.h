@@ -90,6 +90,8 @@ inline void resolve_residency(
     const int64_t attention_stride = attention ? attention->stride(0) : topk;
     const int64_t counts_stride = counts ? counts->stride(0) : 1;
     const int64_t miss_mask_bytes = static_cast<int64_t>(miss_mask.has_value() && miss_mask->element_size() == 1);
+    // Submit queued side-stream waits before EXEC_NPU_CMD allocates graph workspace temporaries.
+    c10_npu::getCurrentNPUStream().stream();
     EXEC_NPU_CMD(
         aclnnHisparseResolveResidency,
         logical, hot_table,

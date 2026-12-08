@@ -12,9 +12,15 @@ pytest.importorskip("vllm.v1.hisparse.backend")
 from vllm_ascend.hisparse.backend import AscendHiSparseBackend  # noqa: E402
 
 
+@pytest.mark.parametrize("shared_host", [False, True])
 @pytest.mark.parametrize("extra_position", [None, "before", "between", "after"])
 @pytest.mark.parametrize("num_tokens_after_padding", [1, 8])
-def test_pd_host_mirror_defers_only_shared_consumer_writer(monkeypatch, extra_position, num_tokens_after_padding):
+def test_pd_host_mirror_defers_consumer_writer(
+    monkeypatch,
+    shared_host,
+    extra_position,
+    num_tokens_after_padding,
+):
     from vllm.distributed import parallel_state
     from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
 
@@ -37,7 +43,7 @@ def test_pd_host_mirror_defers_only_shared_consumer_writer(monkeypatch, extra_po
     worker = AscendHiSparseConnectorWorker.__new__(AscendHiSparseConnectorWorker)
     worker._initialized = worker.is_host_writer = True
     worker.backend = AscendHiSparseBackend()
-    worker.shared_host_region = object()
+    worker.shared_host_region = object() if shared_host else None
     worker.cache_handles = [NS(runtime=NS(device=device))]
     worker._forward_ready_event = worker.host_write_event = Mock()
     worker._pending_dma_descriptors = []
@@ -97,6 +103,13 @@ def test_pd_host_mirror_defers_only_shared_consumer_writer(monkeypatch, extra_po
     worker.is_host_writer = True
     mooncake.connector_worker.kv_transfer_config.is_kv_consumer = False
     assert host_mirror.overlap_target_host_mirror(runner) is inner
+
+    inner.kv_connector = hisparse
+    standalone = host_mirror.overlap_target_host_mirror(runner)
+    if shared_host:
+        assert standalone is inner
+    else:
+        assert isinstance(standalone, host_mirror.HostMirrorConnector)
 
 
 @pytest.mark.parametrize(
