@@ -363,7 +363,7 @@ def compiled_replay_model(monkeypatch, request, replay_cpu_kernel):
             self.layer_idx = index
             self.weight = torch.nn.Parameter(torch.eye(3) * (index + 2), requires_grad=False)
 
-        def forward(self, positions, hidden, mix, unused, input_ids):
+        def forward(self, positions, hidden, mix, unused, input_ids, *, mhc_state=None, next_layer=None):
             return torch.nn.functional.linear(hidden, self.weight), mix + 1
 
         @staticmethod
@@ -420,7 +420,7 @@ def compiled_replay_model(monkeypatch, request, replay_cpu_kernel):
 
     # Use the production outer forward with a real compiled backbone entry.
     monkeypatch.setattr(DeepseekV41Model, "__call__", compiled_entry)
-    causal = SimpleNamespace(model=model)
+    causal = SimpleNamespace(model=model, use_flashmla=False)
     embeddings = torch.arange(18, dtype=torch.float32).reshape(6, 3)
 
     def forward(**kwargs):
