@@ -107,3 +107,10 @@ Prepared shared-expert activation packets are sent to the quantization method
 without upstream Tensor-only flattening. Ordinary Tensor inputs and custom
 communication operators keep their forward path. The adapter preserves TP
 gather/reduce and bias semantics; row-parallel packets must already be sharded.
+
+The public shard wrapper dispatches through
+`torch.ops.vllm.ascend_shared_expert_gate_add_shard`. Its FakeTensor implementation
+returns a fresh contiguous tensor with the shared input shape, dtype and device.
+The registered backend calls the private implementation, avoiding recursion.
+This boundary keeps Triton launch details out of the captured model graph;
+CPU FakeTensor/fullgraph tests cover tracing and NPU tests cover numerical execution.

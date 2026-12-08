@@ -143,3 +143,25 @@ def test_variable_rows_reuse_compiled_kernel(sharded):
         torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
         cache_sizes.append(len(kernel.device_caches[torch.npu.current_device()][0]))
     assert len(set(cache_sizes)) == 1, f"Token counts introduced new compiled variants: {cache_sizes}"
+
+
+@torch.inference_mode()
+def test_shard_registered_op_fullgraph_npu():
+    graphs = []
+
+    def backend(graph, inputs):
+        graphs.append(graph)
+        return graph.forward
+
+    compiled = torch.compile(shared_expert_gate_add_shard, backend=backend, fullgraph=True)
+    shared = torch.randn(17, 2560, device="npu", dtype=torch.bfloat16)
+    gate = torch.randn(17, 1, device="npu", dtype=shared.dtype)
+    routed = torch.randn(20, 2560, device="npu", dtype=shared.dtype)
+    actual = compiled(shared, gate, routed, 3)
+    expected = torch.sigmoid(gate) * shared + routed[3:]
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert any(
+        node.op == "call_function" and node.target == torch.ops.vllm.ascend_shared_expert_gate_add_shard
+        for graph in graphs
+        for node in graph.graph.nodes
+    )

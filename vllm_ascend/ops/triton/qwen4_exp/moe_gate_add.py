@@ -164,7 +164,7 @@ def shared_expert_gate_add_shard(
     """
     if routed_row_offset < 0:
         raise ValueError("Routed row offset must be nonnegative")
-    return _shared_expert_gate_add_shard_impl(shared, gate, routed, routed_row_offset)
+    return torch.ops.vllm.ascend_shared_expert_gate_add_shard(shared, gate, routed, routed_row_offset)
 
 
 def _shared_expert_gate_add_shard_impl(
@@ -204,3 +204,21 @@ def _shared_expert_gate_add_shard_impl(
             enable_fp_fusion=False,
         )
     return output
+
+
+def _shared_expert_gate_add_shard_fake(
+    shared: torch.Tensor,
+    gate: torch.Tensor,
+    routed: torch.Tensor,
+    routed_row_offset: int,
+) -> torch.Tensor:
+    return torch.empty(shared.shape, dtype=shared.dtype, device=shared.device)
+
+
+direct_register_custom_op(
+    op_name="ascend_shared_expert_gate_add_shard",
+    op_func=_shared_expert_gate_add_shard_impl,
+    fake_impl=_shared_expert_gate_add_shard_fake,
+    mutates_args=[],
+    dispatch_key="PrivateUse1",
+)
