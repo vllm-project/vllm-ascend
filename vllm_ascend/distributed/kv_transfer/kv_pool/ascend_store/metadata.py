@@ -157,6 +157,8 @@ class LoadSpec:
 class ReqMeta:
     # Request id
     req_id: str
+    # Conversation/session identity used for MemCache placement affinity.
+    session_id: str | None
     token_len_chunk: int
     # End token for full-block KV save.
     save_end_token: int
@@ -232,6 +234,7 @@ class ReqMeta:
         completed_token_len: int | None = None,
         publish_partial_tail: bool = False,
         computed_prefix_tokens: int = 0,
+        session_id: str | None = None,
         transfer: RequestTransferState | None = None,
         *,
         draft_key_suffixes: list[int | str] | None = None,
@@ -245,6 +248,7 @@ class ReqMeta:
         if token_len_chunk is None:
             token_len_chunk = 0 if save_end_token is None else save_end_token
         self.req_id = req_id
+        self.session_id = session_id
         self.token_len_chunk = token_len_chunk
         self.save_end_token = token_len_chunk if save_end_token is None else save_end_token
         self.target_token_len = token_len_chunk if target_token_len is None else target_token_len
@@ -285,6 +289,14 @@ class ReqMeta:
     @property
     def block_ids(self) -> list[int]:
         return self.block_ids_by_group[0] if self.block_ids_by_group else []
+
+    @property
+    def affinity_session_id(self) -> str:
+        """Identity used to co-locate one conversation's KV in MemCache."""
+        session_id = getattr(self, "session_id", None)
+        if isinstance(session_id, str) and session_id:
+            return session_id
+        return self.req_id
 
     @block_ids.setter
     def block_ids(self, block_ids: list[int] | list[list[int]]) -> None:
@@ -357,6 +369,7 @@ class ReqMeta:
         )
         return ReqMeta(
             req_id=tracker.req_id,
+            session_id=tracker.session_id,
             token_len_chunk=decision.save_end_token,
             save_end_token=decision.save_end_token,
             target_token_len=decision.target_token_len,

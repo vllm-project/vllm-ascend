@@ -37,6 +37,8 @@ def normalize_block_ids_by_group(block_ids: tuple[list[int], ...] | list[int] | 
 class RequestTracker:
     # Request id
     req_id: str
+    # Conversation/session identity used for MemCache placement affinity.
+    session_id: str | None
 
     token_len: int
 
@@ -89,8 +91,10 @@ class RequestTracker:
         num_mamba_speculative_blocks_by_group: dict[int, int] | None = None,
         block_sizes: list[int] | None = None,
         partial_tail_sent: bool = False,
+        session_id: str | None = None,
     ) -> None:
         self.req_id = req_id
+        self.session_id = session_id
         self.token_len = token_len
         self.num_mamba_speculative_blocks_by_group = num_mamba_speculative_blocks_by_group
         block_ids = allocated_block_ids_by_group
