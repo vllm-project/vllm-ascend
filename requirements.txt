@@ -35,6 +35,7 @@ numba
 memfabric-hybrid===1.5.0.dev20261207
 memcache-hybrid===1.5.0.dev20261207
 
+flashinfer_ascend_a3===0.1.0.dev0
 arctic-inference==0.1.1
 transformers==5.19.0
 fastapi>=0.133.0,<0.137.0
