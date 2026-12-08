@@ -4,7 +4,7 @@
 import pytest
 import torch
 
-from vllm_ascend.models.qwen4_exp.fp8_fia import fused_qsa
+from vllm_ascend.models.qwen4_exp.fp8_fia import fused_qsa, fused_qsa_by_request
 
 pytestmark = pytest.mark.skipif(
     not torch.npu.is_available() or torch.npu.get_device_name(0).split("_")[0] != "Ascend950DT",
@@ -113,3 +113,37 @@ def test_replay_reads_new_length_and_physical_pages():
         torch.testing.assert_close(
             output.cpu(), reference(q, k[::2], v[::2], new_table, [list(range(live))]), atol=0.008, rtol=0.016
         )
+
+
+def test_batched_paged_fia_keeps_request_pages_and_row_masks_independent():
+    torch.manual_seed(709)
+    q = torch.randn(12, 16, 256, dtype=torch.bfloat16)
+    k = torch.randn(8, 128, 2, 256, dtype=q.dtype)
+    v = torch.randn_like(k)
+    table = torch.tensor([[1, -1], [2, 0]], dtype=torch.int32)
+    lengths = torch.tensor([128, 133], dtype=torch.int32)
+    requests = torch.tensor([0, 0, -1, 0] + [1] * 7, dtype=torch.int32)
+    positions = torch.tensor([127] * 4 + [132] * 7, dtype=torch.int32)
+    packed = torch.full((11, 515), -1, dtype=torch.int32)
+    packed[:, :4] = torch.tensor([0, 31, 32, 0])
+    packed[:, -1] = 132
+    expected = torch.zeros_like(q)
+    for i, req in enumerate(requests.tolist()):
+        if req < 0:
+            continue
+        selected = [0, 1, 2, 3] + list(range(124, 128 if req == 0 else 133))
+        expected[i : i + 1] = reference(q[i : i + 1], k[::2], v[::2], table[req : req + 1], [selected])
+    out = torch.zeros_like(q, device="npu")
+    fused_qsa_by_request(
+        q.npu(),
+        k.npu()[::2],
+        v.npu()[::2],
+        packed.npu(),
+        table.npu(),
+        requests.npu(),
+        positions.npu(),
+        lengths.npu(),
+        out,
+        [(0, 4, 128), (4, 11, 144)],
+    )
+    torch.testing.assert_close(out.cpu(), expected, atol=2**-6, rtol=2**-6)

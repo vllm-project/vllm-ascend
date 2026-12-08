@@ -342,9 +342,10 @@ Before starting:
     The context limit includes the generated response. The scheduler processes
     up to 4,096 tokens per step. On systems with 128-wide GBSA, a single
     prefill whose KV length fits in 4,096 tokens can reuse one paged KV gather
-    across its query rows. Longer contexts and mixed requests use the
-    selected-token implementation. Decode graphs read live lengths and page
-    tables on replay.
+    across its query rows. Prefill batches of up to eight requests can use
+    the same optimization independently for each request when every KV length
+    fits. Longer contexts use selected-token attention. Decode graphs read
+    live lengths and page tables on replay.
 
 **Service Verification:**
 

@@ -38,7 +38,12 @@ remain device inputs during graph replay.
 
 This model-specific gather implements Qwen4's sparse selection using the
 existing fused infer attention operator. The 4K single-request native profile
-keeps its paged FIA path. A successful 256-head-width GBSA probe selects the
+keeps its paged FIA path. With a larger configured context, bounded prefill
+batches can also use one paged gather per request. The scheduler must provide
+a complete packed query partition and a CPU KV-length upper bound of at most
+4,096 for every request. Up to eight request spans share this path. Decode
+graphs continue to consume live metadata on the device.
+A successful 256-head-width GBSA probe selects the
 existing GBSA implementation. Retire this compatibility path when all
 supported 950DT operator builds support that width.
 

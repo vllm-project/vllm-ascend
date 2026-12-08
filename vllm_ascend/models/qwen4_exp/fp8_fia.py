@@ -102,3 +102,22 @@ def fused_qsa(query, key, value, packed, table, requests, positions, lengths, ou
     result = attention.squeeze(0).transpose(0, 1)
     output.copy_(torch.where(allowed.any(1)[:, None, None], result, 0))
     return output
+
+
+def fused_qsa_by_request(query, key, value, packed, table, requests, positions, lengths, output, spans):
+    """Gather once per request using the scheduler's packed query boundaries."""
+    for index, (start, end, capacity) in enumerate(spans):
+        rows = slice(start, end)
+        fused_qsa(
+            query[rows],
+            key,
+            value,
+            packed[rows],
+            table[index : index + 1],
+            requests[rows] - index,
+            positions[rows],
+            lengths[index : index + 1],
+            output[rows],
+            capacity,
+        )
+    return output

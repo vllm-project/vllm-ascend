@@ -55,7 +55,7 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa import (
 from vllm_ascend.ops.triton.qwen4_exp.selected_fia import selected_fia
 
 from .attention_dispatch import build_qsa_request_plan, dispatch_qsa_attention
-from .fp8_fia import fused_qsa
+from .fp8_fia import fused_qsa, fused_qsa_by_request
 from .gbsa import GBSA_PAGE_SIZE, qsa_gbsa_attention
 from .gbsa_capabilities import gbsa_rejects_256
 from .lightning_indexer import QSAIndexerMetadataProtocol, qsa_select_paged_tokens_lightning_v2
@@ -567,6 +567,21 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         value_cache = canonicalize_singleton_dim_strides(value_cache)
         packed_width = layer.indexer.token_topk // layer.indexer.compress_ratio + layer.indexer.compress_ratio - 1
         compact_indices = selected_indices[:, :packed_width]
+        spans = getattr(attn_metadata, "qsa_fia_spans", None)
+        if spans is not None:
+            logger.info_once("Qwen4 QSA is using one paged FIA gather per prefill request on Ascend 950DT.")
+            return fused_qsa_by_request(
+                query,
+                key_cache,
+                value_cache,
+                compact_indices,
+                attn_metadata.block_table,
+                token_to_req,
+                logical_positions,
+                seq_lens,
+                output,
+                spans,
+            )
         if getattr(attn_metadata, "qsa_use_selected_fia", False):
             logger.info_once("Qwen4 QSA is using selected-token FIA for 256-wide heads on Ascend 950DT.")
             selected_fia(
@@ -719,6 +734,25 @@ def _single_request_prefill_capacity(common: CommonAttentionMetadata, rows: int)
     return capacity if rows <= capacity <= 4096 else None
 
 
+def _bounded_batch_prefill_spans(common: CommonAttentionMetadata, rows: int) -> list[tuple[int, int, int]] | None:
+    """Bound per-request FIA launches and require a complete scheduler partition."""
+    n = common.num_reqs
+    if not 2 <= n <= 8 or common.max_query_len <= 4:
+        return None
+    bounds = common.seq_lens_cpu_upper_bound
+    offsets = common.query_start_loc_cpu
+    if bounds is None or bounds.device.type != "cpu" or offsets.device.type != "cpu":
+        return None
+    starts = offsets[: n + 1].tolist()
+    limits = bounds[:n].tolist()
+    if len(starts) != n + 1 or len(limits) != n or starts[0] != 0 or starts[-1] != rows:
+        return None
+    spans = list(zip(starts[:-1], starts[1:], limits))
+    if any(not 0 < end - start <= bound <= 4096 for start, end, bound in spans):
+        return None
+    return spans
+
+
 class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
     # FULL_DECODE_ONLY captures the standard GBSA path.
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
@@ -815,13 +849,19 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
             metadata.slot_mapping = pcp_context.global_slot_mappings[group, :num_write_tokens]
         metadata.qsa_request_plan = None
         if self._use_selected_fia:
-            capacity = None
-            if not for_capture and not full_graph_mode and metadata.num_actual_tokens > 4:
-                capacity = _single_request_prefill_capacity(common_attn_metadata, metadata.num_actual_tokens)
-            if capacity is None:
-                metadata.qsa_use_selected_fia = True
-            else:
-                metadata.qsa_fia_capacity = capacity
+            rows = metadata.num_actual_tokens
+            if not for_capture and not full_graph_mode and rows > 4:
+                if common_attn_metadata.num_reqs == 1:
+                    capacity = _single_request_prefill_capacity(common_attn_metadata, rows)
+                    if capacity is not None:
+                        metadata.qsa_fia_capacity = capacity
+                        return metadata
+                else:
+                    spans = _bounded_batch_prefill_spans(common_attn_metadata, rows)
+                    if spans is not None:
+                        metadata.qsa_fia_spans = spans
+                        return metadata
+            metadata.qsa_use_selected_fia = True
             return metadata
         if self._use_fp8_fia and metadata.block_table.shape[0] == 1:
             # Draft steps can enter capture without the target runner's graph flag.

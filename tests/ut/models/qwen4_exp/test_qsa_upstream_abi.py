@@ -955,3 +955,26 @@ def test_single_request_prefill_uses_a_safe_host_kv_bound(requests, rows, max_le
         seq_lens_cpu_upper_bound=torch.tensor(bounds) if bounds is not None else None,
     )
     assert qsa._single_request_prefill_capacity(metadata, rows) == expected
+
+
+@pytest.mark.parametrize(
+    ("starts", "bounds", "rows", "max_query", "expected"),
+    [
+        ([0, 4, 19], [4096, 37], 19, 15, [(0, 4, 4096), (4, 19, 37)]),
+        ([0, 4, 19], [4097, 37], 19, 15, None),
+        ([0, 4, 19], [4096, 10], 19, 15, None),
+        ([0, 4, 19], None, 19, 15, None),
+        ([0, 4, 19], [10, 20], 18, 15, None),
+        ([0, 4, 4], [10, 20], 4, 5, None),
+        ([0, 4, 8], [10, 20], 8, 4, None),
+        (list(range(10)), [10] * 9, 9, 5, None),
+    ],
+)
+def test_batched_prefill_requires_bounded_cpu_lengths_and_complete_spans(starts, bounds, rows, max_query, expected):
+    common = SimpleNamespace(
+        num_reqs=len(starts) - 1,
+        max_query_len=max_query,
+        query_start_loc_cpu=torch.tensor(starts),
+        seq_lens_cpu_upper_bound=torch.tensor(bounds) if bounds is not None else None,
+    )
+    assert qsa._bounded_batch_prefill_spans(common, rows) == expected

@@ -233,6 +233,7 @@ class Qwen4ExpPreparedInputAdapter:
             if (
                 getattr(main, "qsa_request_plan", None) is None
                 and getattr(main, "qsa_fia_capacity", None) is None
+                and getattr(main, "qsa_fia_spans", None) is None
                 and not getattr(main, "qsa_use_selected_fia", False)
             ):
                 self._prepare_gbsa(
