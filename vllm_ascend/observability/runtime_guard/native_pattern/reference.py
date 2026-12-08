@@ -188,6 +188,7 @@ class _RefState:
     t: int = 0
     nx: int = 0
     answer: int = -1
+    answer_raw: int = -1
     fired_at: int = -1
     rule_idx: int = -1
     done: bool = False
@@ -245,9 +246,9 @@ class _RefState:
             self.n4.counts[1].share(self.nx, w[1]),
             self.n4.counts[3].share(self.nx, w[2]),
             self.n8.counts[2].share(self.nx, w[3]),
-            self.repeat.share(self.nx, w[4]),
-            self.repeat.share(self.nx, w[5]),
-            self.marker.share(self.t, w[6]),
+            self.repeat.share(self.nx - max(self.answer, 0), w[4]),
+            self.repeat.share(self.nx - max(self.answer, 0), w[5]),
+            self.marker.share(self.t - max(self.answer_raw, 0), w[6]),
             self.duplicate.share(self.sentences, w[7]),
             float(self.sep.at(self.t) - self.sep.at(max(self.t - sep_w, 0))) / max(min(self.t, sep_w), 1),
         ]
@@ -264,6 +265,18 @@ class _RefState:
                 before += tables.norm[id_] != -1
         for i in range(n):
             id_ = self.pending[i]
+            if self.answer_raw < 0 and self.answer >= 0 and id_ == tables.think_end:
+                self.answer_raw = self.t + i
+                self.seen[:] = bytes(len(self.seen))
+                for ring in (self.repeat, self.marker, self.duplicate):
+                    ring.end = 0
+                    ring.push(0)
+                self.sentences = 0
+                self.sentence_len = 0
+                self.signature[:] = [((1 << 64) - 1)] * 4
+                for j, rule in enumerate(tables.feature):
+                    if any(4 <= atom["f"] <= 7 for atom in rule["atoms"][:rule["n_atoms"]]):
+                        self.streak[3 + j] = 0
             norm = int(tables.norm[id_])
             ch = int(tables.chars[id_])
             rc = int(tables.run_char[id_])

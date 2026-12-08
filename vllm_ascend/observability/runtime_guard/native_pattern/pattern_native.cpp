@@ -191,6 +191,7 @@ struct State {
   std::array<int32_t, BLOCK> pending{};
   int n_pending = 0;
   int64_t t = 0, nx = 0, answer = -1, fired_at = -1;
+  int64_t answer_raw = -1;
   int rule_idx = -1;
   bool done = false;
   bool failed = false;  // A partially computed block must never be reused.
@@ -236,9 +237,9 @@ struct State {
             n4.counts[1].share(nx, w[1]),
             n4.counts[3].share(nx, w[2]),
             n8.counts[2].share(nx, w[3]),
-            repeat.share(nx, w[4]),
-            repeat.share(nx, w[5]),
-            marker.share(t, w[6]),
+            repeat.share(nx - std::max<int64_t>(answer, 0), w[4]),
+            repeat.share(nx - std::max<int64_t>(answer, 0), w[5]),
+            marker.share(t - std::max<int64_t>(answer_raw, 0), w[6]),
             duplicate.share(sentences, w[7]),
             double(sep.at(t) - sep.at(std::max<int64_t>(t - sep_w, 0))) /
                 std::max<int64_t>(std::min<int64_t>(t, sep_w), 1)};
@@ -259,6 +260,27 @@ struct State {
     }
     constexpr std::array<uint64_t, 4> seeds{0x51ED27, 0x9E3779, 0x7F4A7C, 0x2545F4};
     for (int i = 0; i < n; ++i) {
+      if (answer_raw < 0 && answer >= 0 && pending[i] == tables->think_end) {
+        answer_raw = t + i;
+        std::fill(seen.begin(), seen.end(), 0);
+        for (Ring* r : {&repeat, &marker, &duplicate}) {
+          r->end = 0;
+          r->push(0);
+        }
+        sentences = 0;
+        sentence_len = 0;
+        signature.fill(UINT64_MAX);
+        for (size_t r = 0; r < tables->rules.feature.size(); ++r) {
+          const auto& rule = tables->rules.feature[r];
+          for (int a = 0; a < rule.n_atoms; ++a) {
+            const int feature = rule.atoms[a].f;
+            if (feature >= 4 && feature <= 7) {
+              streak[3 + r] = 0;
+              break;
+            }
+          }
+        }
+      }
       const int32_t id = pending[i], norm = tables->norm[id], ch = tables->chars[id], rc = tables->run_char[id];
       if (norm != -1) {
         n4.push(norm, answer);
