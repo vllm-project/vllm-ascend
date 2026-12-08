@@ -529,9 +529,9 @@ class ExpertOffloadManager:
         self.comm_methods = {}
         self.verify_graph_eligible = True
         self.has_prefill = True
-        self.num_observed_tokens = 0
+        self.num_observed_tokens: int = 0
         self.observation_tokens: torch.Tensor | None = None
-        self.graph_load_stream = None
+        self.graph_load_stream: torch.npu.Stream | None = None
         self.graph_streams = set()
 
     @property
