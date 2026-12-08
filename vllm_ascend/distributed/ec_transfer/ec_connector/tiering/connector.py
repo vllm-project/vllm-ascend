@@ -28,6 +28,8 @@ class AscendECTieringConnector(ECTieringConnector):
             raise ValueError(
                 "Ascend ECTieringConnector does not support P2P transfers; disable ec_enable_p2p and ec_enable_nixl."
             )
+        # Upstream requires each full-block entry to fit in the CPU tier;
+        # oversized entries raise before recomputation fallback is reached.
         super().__init__(vllm_config, role)
 
     def _make_worker(self, vllm_config: VllmConfig):
