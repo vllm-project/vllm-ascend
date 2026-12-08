@@ -1,0 +1,65 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+import pytest
+
+from vllm_ascend.models.deepseek_v41.decoder_replay_aclgraph import (
+    replay_bucket,
+    replay_capture_sizes,
+)
+
+
+def _sizes(**overrides):
+    kwargs = dict(
+        window=128,
+        max_num_seqs=32,
+        max_num_batched_tokens=8192,
+        max_cudagraph_capture_size=8192,
+    )
+    kwargs.update(overrides)
+    return replay_capture_sizes(**kwargs)
+
+
+def test_default_buckets_step_by_window_and_include_short_prompts():
+    sizes = _sizes()
+
+    # A replay batch holds at least one window per request, so the widest bucket
+    # is capped by the sequences the scheduler can run.
+    assert sizes[-1] == 32 * 128
+    assert 128 in sizes and 256 in sizes and 512 in sizes
+    assert sizes == sorted(sizes)
+    # Short prompts replay fewer rows than a window, so the sub-window buckets
+    # are powers of two.
+    assert [s for s in sizes if s < 128] == [1, 2, 4, 8, 16, 32, 64]
+
+
+def test_wide_intervals_step_coarser():
+    sizes = _sizes(max_cudagraph_capture_size=8192, max_num_seqs=64)
+
+    # Past 16 windows the step grows by 1/8 of the interval, so 4096 is not
+    # followed by 4224.
+    assert 4096 in sizes
+    assert 4224 not in sizes
+
+
+def test_explicit_sizes_win_and_are_validated():
+    assert _sizes(configured=[512, 256, 256]) == [256, 512]
+
+    with pytest.raises(ValueError, match="must not exceed max_num_batched_tokens"):
+        _sizes(configured=[16384])
+    with pytest.raises(ValueError, match="must be positive"):
+        _sizes(configured=[0])
+
+
+def test_no_bucket_when_the_window_cannot_run():
+    assert _sizes(max_num_seqs=0) == []
+
+
+def test_bucket_picks_the_smallest_size_that_holds_the_rows():
+    sizes = [128, 256, 384, 512]
+
+    assert replay_bucket(sizes, 1) == 128
+    assert replay_bucket(sizes, 128) == 128
+    assert replay_bucket(sizes, 129) == 256
+    assert replay_bucket(sizes, 384) == 384
+    assert replay_bucket(sizes, 513) is None
