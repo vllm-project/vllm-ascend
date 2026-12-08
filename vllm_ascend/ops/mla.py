@@ -228,7 +228,7 @@ class AscendMultiHeadLatentAttention(MultiHeadLatentAttentionWrapper):
         # Register the projection aliases on the module tree so vLLM's LoRA
         # replacement pass rewires the container the backend reads.
         projections = None
-        if get_current_vllm_config().lora_config is not None:
+        if getattr(get_current_vllm_config(), "lora_config", None) is not None:
             self.projections = projections = nn.ModuleDict()
             for name in MLA_PROJECTION_NAMES:
                 module = getattr(mla_modules, name)
