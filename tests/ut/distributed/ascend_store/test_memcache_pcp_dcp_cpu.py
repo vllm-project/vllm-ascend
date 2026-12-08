@@ -14,7 +14,7 @@ import hashlib
 import json
 import logging
 import unittest
-from copy import copy
+from copy import copy, deepcopy
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -56,7 +56,7 @@ def _load_production():
         "json": json,
         "copy": copy,
         "hash_config": _config_hash,
-        "model_uses_kpool_indexer": lambda _: False,
+        "plan_layerwise_cache_reuse": lambda *_: None,
         "get_pp_indices": lambda total, rank, size: (rank * total // size, (rank + 1) * total // size),
         "vllm_version_is": lambda version: version == "0.34.0",
     }
@@ -81,8 +81,9 @@ def _load_production():
 
     load(
         str(_ROOT / "vllm_ascend/core/kv_cache_compat.py"),
-        {"get_group_layer_layouts", "get_group_layout"},
+        {"get_group_layer_layouts", "get_group_layout", "get_group_physical_specs", "get_dcp_pool_storage_formats"},
     )
+    load(str(_ROOT / "vllm_ascend/core/kv_cache_config_builder.py"), {"_attach_transfer_and_speculation_metadata"})
     load("metadata.py", {"get_sharded_mamba_group_ids", "infer_group_block_sizes"})
     load("backend/memcache_backend.py", {"make_full_key"})
     tree = ast.parse((_STORE / "backend/memcache_backend.py").read_text(encoding="utf-8"))
@@ -428,14 +429,26 @@ class TestMemcachePCPDCP(unittest.TestCase):
 
     def test_glm_sharded_indexer_objects_use_a_new_layout_namespace(self):
         config = self.config(pcp=1, tp=8)
-        groups = SimpleNamespace(kv_cache_groups=self.groups())
+        config.kv_transfer_config = object()
+        replicated = SimpleNamespace(kv_cache_groups=self.groups())
+        sharded = deepcopy(replicated)
+        main = sharded.kv_cache_groups[0].kv_cache_spec
+        full = _UniformSpecs(main)
+        full.kv_cache_specs["indexer"] = SimpleNamespace(dcp_pool_storage_format="glm-kpool-dcp-sharded")
+        sharded.kv_cache_groups[0].kv_cache_spec = full
         bulk_namespace = self.production["build_pool_key_namespace"]
         layerwise_namespace = self.production["_cp_layout_namespace"]
-        old = layerwise_namespace(config, groups, [128, 16])
-        with patch.dict(self.production, model_uses_kpool_indexer=lambda _: True):
-            self.assertEqual(bulk_namespace(config, groups, 8, 128), "model@glm-kpool-dcp-sharded")
-            self.assertEqual(bulk_namespace(config, groups, 1, 128), "model")
-            self.assertNotEqual(layerwise_namespace(config, groups, [128, 16]), old)
+        self.assertEqual(bulk_namespace(config, replicated, 8, 128), "model@cp-span-v2")
+        self.assertEqual(bulk_namespace(config, sharded, 1, 128), "model")
+        old = layerwise_namespace(config, replicated, [128, 32])
+        writer = layerwise_namespace(config, sharded, [128, 32])
+        self.assertNotEqual(writer, old)
+        # v0.34 deep-copies a worker plan and drops all but the first nested spec.
+        scheduler = deepcopy(self.production["_attach_transfer_and_speculation_metadata"](config, sharded))
+        scheduler.kv_cache_groups[0].kv_cache_spec = main
+        for view in (sharded, scheduler):
+            self.assertEqual(bulk_namespace(config, view, 8, 128), "model@glm-kpool-dcp-sharded")
+            self.assertEqual(layerwise_namespace(config, view, [128, 32]), writer)
 
     def test_masks_fail_before_invalid_state_can_be_transferred(self):
         worker = SimpleNamespace(

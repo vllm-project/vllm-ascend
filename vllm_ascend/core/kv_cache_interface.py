@@ -366,6 +366,10 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
 class AscendIndexerKPoolSpec(AscendMLAAttentionSpec):
     """Compressed indexer history with the same DCP token owners as MLA."""
 
+    @property
+    def dcp_pool_storage_format(self) -> str | None:
+        return "glm-kpool-dcp-sharded" if self.dcp_sharded else None
+
 
 @dataclass(frozen=True, kw_only=True)
 class AscendPackedAttentionSpec(FullAttentionSpec, ABC):

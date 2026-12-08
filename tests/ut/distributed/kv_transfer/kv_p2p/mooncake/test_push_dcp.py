@@ -159,6 +159,7 @@ def test_kpool_push_writes_each_prefill_ranks_pooled_pages(worker, monkeypatch, 
     worker.start_load_kv(metadata(0, 29, prompt=29, remote_blocks=tuple(range(1, 9)), tp=1))
     worker.save_kv_layer(worker.transfer_metadata.layer_names[0])
     worker.wait_for_save()
+    test_push_sending.wait_for_completions(worker)
     expected = [0] * len(target)
     for local_block, global_block in enumerate(range(pcp_rank, 8, 4), start=1):
         offset = 2 * (global_block + 1)

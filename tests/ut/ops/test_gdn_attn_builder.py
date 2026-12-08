@@ -1241,7 +1241,11 @@ def test_fla_prefill_supports_host_metadata(monkeypatch):
     assert AscendGatedDeltaNetAttention._supports_host_metadata_prefill()
 
 
-def test_host_metadata_skips_unused_chunk_helpers(monkeypatch):
+@pytest.mark.parametrize("device_type,expected_chunks", [(AscendDeviceType.A3, [64]), (AscendDeviceType.A5, [64, 32])])
+def test_host_metadata_skips_unused_chunk_helpers(monkeypatch, device_type, expected_chunks):
+    monkeypatch.setattr(
+        ascend_gdn_attn_builder, "get_current_hardware_profile", lambda: get_hardware_profile(device_type)
+    )
     builder = _make_builder(
         device=torch.device("cpu"),
         num_heads=32,
@@ -1261,11 +1265,13 @@ def test_host_metadata_skips_unused_chunk_helpers(monkeypatch):
         )
     original_prepare_indices = ascend_gdn_attn_builder.prepare_chunk_indices
 
-    def prepare_indices_once(cu, chunk_size):
-        assert chunk_size == ascend_gdn_attn_builder._GDN_CHUNK_SIZE
+    prepared_chunks = []
+
+    def record_indices(cu, chunk_size):
+        prepared_chunks.append(chunk_size)
         return original_prepare_indices(cu, chunk_size)
 
-    monkeypatch.setattr(ascend_gdn_attn_builder, "prepare_chunk_indices", prepare_indices_once)
+    monkeypatch.setattr(ascend_gdn_attn_builder, "prepare_chunk_indices", record_indices)
     chunk_meta = ascend_gdn_attn_builder._build_non_spec_chunked_prefill_metadata(
         builder,
         cu_seqlens,
@@ -1273,6 +1279,7 @@ def test_host_metadata_skips_unused_chunk_helpers(monkeypatch):
         build_device_metadata=False,
     )
 
+    assert prepared_chunks == expected_chunks
     assert chunk_meta.chunk_indices_chunk64 is None
     assert chunk_meta.chunk_offsets_chunk64 is None
     assert chunk_meta.update_chunk_offsets_chunk64 is None

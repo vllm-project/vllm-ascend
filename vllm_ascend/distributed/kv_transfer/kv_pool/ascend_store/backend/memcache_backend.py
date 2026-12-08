@@ -15,7 +15,7 @@ from vllm.distributed.utils import get_pp_indices
 from vllm.logger import logger
 from vllm.v1.kv_cache_interface import MambaSpec
 
-from vllm_ascend.core.kv_cache_compat import UniformTypeKVCacheSpecs, get_group_layout
+from vllm_ascend.core.kv_cache_compat import get_dcp_pool_storage_formats, get_group_physical_specs
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
     QOS_VALUE_MAX,
     QOS_VALUE_MIN,
@@ -36,7 +36,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     get_sharded_mamba_group_ids,
     infer_group_block_sizes,
 )
-from vllm_ascend.utils import model_uses_kpool_indexer
 
 _MEMCACHE_PROTOCOL_KEY = "ock.mmc.local_service.protocol"
 _PCP_DCP_KEY_NAMESPACE = "memcache-cp-v2"
@@ -53,9 +52,7 @@ def _cp_layout_namespace(vllm_config: Any, kv_cache_config: Any, block_sizes: li
     # workers resolve mamba_block_size to the checkpoint span. The group
     # specs (and every per-group span in block_sizes) describe the stored KV.
     for group in groups:
-        spec = get_group_layout(group)
-        if isinstance(spec, UniformTypeKVCacheSpecs):
-            spec = next(iter(spec.kv_cache_specs.values()))
+        spec = next(iter(get_group_physical_specs(group)))
         if isinstance(spec, MambaSpec):
             cache.mamba_block_size = spec.block_size
             break
@@ -81,8 +78,8 @@ def _cp_layout_namespace(vllm_config: Any, kv_cache_config: Any, block_sizes: li
         partitions,
         block_sizes,
     )
-    if parallel.decode_context_parallel_size > 1 and model_uses_kpool_indexer(model):
-        identity = (*identity, "glm-kpool-dcp-sharded")
+    if parallel.decode_context_parallel_size > 1:
+        identity = (*identity, *get_dcp_pool_storage_formats(kv_cache_config))
     digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     return f"{_PCP_DCP_KEY_NAMESPACE}:{digest}"
 

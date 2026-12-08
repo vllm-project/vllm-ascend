@@ -83,6 +83,8 @@ if not vllm_version_is("0.34.0"):
         # HBM APC is disabled. Keep Core's cache and partial-hit policies intact.
         if self.has_mamba_layers and _uses_store_align(self.vllm_config):
             self.need_mamba_block_aligned_split = True
+            # Core disables PP microbatch capping for block-aligned prefills.
+            self.pp_microbatch_cap = None
 
     Scheduler.__init__ = _init_with_store_align
 

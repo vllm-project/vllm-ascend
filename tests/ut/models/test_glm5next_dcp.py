@@ -428,16 +428,13 @@ def test_nope_dcp_uses_single_cache_and_the_correct_attention_view(monkeypatch, 
 
 
 @pytest.mark.parametrize("a5", [False, True])
-def test_nope_dcp_lse_merge_matches_unsharded_attention(monkeypatch, a5):
+@pytest.mark.parametrize("shards", [([0, 1], [2]), ([], [0, 1, 2])], ids=["split", "single-owner"])
+def test_nope_dcp_lse_merge_matches_unsharded_attention(monkeypatch, a5, shards):
     # An empty local selection must contribute zero output, not NaNs. On A5
     # each shard contributes only 1/D of the original sink's denominator.
     scores = torch.tensor([0.3, -0.8, 1.2])
     values = torch.randn(3, 128)
     query = torch.zeros(2, 2, 128)
-    indices = torch.tensor([[[0, 1, -1]], [[-1, -1, -1]]], dtype=torch.int32)
-    if a5:
-        # Stale captured indices do not make a padded query valid.
-        indices[1].fill_(0)
     sinks = torch.full((2,), sfa.SMLA_DEFAULT_SINK_VALUE - math.log(2))
     metadata = SimpleNamespace(
         block_size=128,
@@ -451,14 +448,19 @@ def test_nope_dcp_lse_merge_matches_unsharded_attention(monkeypatch, a5):
     )
     monkeypatch.setattr(sfa, "build_smla_metadata", lambda *args, **kwargs: args[1])
     partial_outputs, partial_lses = [], []
-    for selected in ([0, 1], [2]):
-        logits, vals = scores[selected], values[selected]
-        mass = logits.exp().sum() + (sinks[0].exp() if a5 else 0)
-        out = (logits.exp()[:, None] * vals).sum(0) / mass
+    for selected in shards:
+        indices = torch.full((2, 1, 3), -1, dtype=torch.int32)
+        indices[0, 0, : len(selected)] = torch.arange(len(selected), dtype=torch.int32)
+        if a5:
+            # Stale captured indices do not make a padded query valid.
+            indices[1].fill_(0)
         raw_output = torch.full_like(query, torch.nan)
-        raw_output[0] = out
         raw_lse = torch.full((1, 2, 2), torch.nan)
-        raw_lse[0, 0] = mass.log()
+        if selected:
+            logits = scores[selected].exp()
+            mass = logits.sum() + (sinks[0].exp() if a5 else 0)
+            raw_output[0] = (logits[:, None] * values[selected]).sum(0) / mass
+            raw_lse[0, 0] = mass.log()
         if a5:
 
             def smla_operator(q, raw_output=raw_output, raw_lse=raw_lse, **kwargs):
@@ -484,11 +486,13 @@ def test_nope_dcp_lse_merge_matches_unsharded_attention(monkeypatch, a5):
             sparse_mode=0,
             sinks=sinks,
         )
-        assert out[1].eq(0).all()
+        empty_rows = [1] if selected else [0, 1]
+        assert out[empty_rows].eq(0).all()
         if a5:
-            torch.testing.assert_close(lse[1, :, 0], sinks)
+            assert metadata.smla_topk_length[:, 0].tolist() == [len(selected), 0]
+            torch.testing.assert_close(lse[empty_rows, :, 0], sinks.expand(len(empty_rows), -1))
         else:
-            assert lse[1].isneginf().all()
+            assert lse[empty_rows].isneginf().all()
         partial_outputs.append(out[0])
         partial_lses.append(lse[0])
     weights = torch.stack(partial_lses).softmax(0)

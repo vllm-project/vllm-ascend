@@ -22,6 +22,7 @@ from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     UniformTypeKVCacheSpecs,
     get_group_layout,
+    get_group_physical_specs,
 )
 from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
 from vllm_ascend.utils import vllm_version_is
@@ -289,9 +290,7 @@ def infer_group_block_sizes(
 
     block_sizes: list[int] = []
     for group in kv_cache_groups:
-        spec = get_group_layout(group)
-        if isinstance(spec, UniformTypeKVCacheSpecs):
-            spec = next(iter(spec.kv_cache_specs.values()))
+        spec = next(iter(get_group_physical_specs(group)))
         # Mamba is head-sharded, not token-sharded. Older vLLM specs do not
         # declare dcp_sharded; preserve their attention behavior explicitly.
         token_sharded = not isinstance(spec, MambaSpec) and getattr(spec, "dcp_sharded", True)

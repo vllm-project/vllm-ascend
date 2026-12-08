@@ -69,6 +69,7 @@ def _native_scheduler(monkeypatch, dcp, *, store=True, apc=False, patched=True, 
             decode_context_parallel_size=dcp,
             prefill_context_parallel_size=4,
             pipeline_parallel_size=2,
+            data_parallel_size=1,
             data_parallel_index=0,
         ),
         kv_transfer_config=SimpleNamespace(
@@ -80,6 +81,7 @@ def _native_scheduler(monkeypatch, dcp, *, store=True, apc=False, patched=True, 
         ),
         lora_config=None,
         kv_events_config=None,
+        ec_events_config=None,
         ec_transfer_config=None,
         speculative_config=None,
         observability_config=SimpleNamespace(
@@ -133,6 +135,7 @@ def _native_scheduler(monkeypatch, dcp, *, store=True, apc=False, patched=True, 
 def test_real_scheduler_keeps_hbm_policy_separate(monkeypatch, dcp, store, apc, mamba):
     scheduler = _native_scheduler(monkeypatch, dcp, store=store, apc=apc, mamba=mamba)
     assert scheduler.need_mamba_block_aligned_split is (mamba and (store or apc))
+    assert (scheduler.pp_microbatch_cap is None) is scheduler.need_mamba_block_aligned_split
     assert scheduler.cache_config.enable_prefix_caching is apc
     assert scheduler.cache_config.mamba_block_size == 133120
     assert scheduler.kv_cache_manager.enable_caching is apc
@@ -260,6 +263,8 @@ def test_real_waiting_and_running_schedule_reaches_checkpoint(monkeypatch, dcp, 
     )
     intervals = _prefill_intervals(scheduler, request)
     assert boundary in [end for _, end in intervals]
+    if budget >= request.num_prompt_tokens:
+        assert intervals[0] == (0, boundary)
     if budget < scheduler.block_size:
         assert any(start % scheduler.block_size for start, _ in intervals)
     assert not scheduler.cache_config.enable_prefix_caching

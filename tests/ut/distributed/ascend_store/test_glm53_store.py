@@ -23,7 +23,11 @@ from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved
 from tests.ut.distributed.ascend_store.test_mooncake_hybrid import MemoryRangeStore
 from tests.ut.distributed.ascend_store.test_pool_worker import make_worker, start_patch
 from tests.ut.models.test_glm5next_cache_config import make_config, make_specs
-from vllm_ascend.core.kv_cache_compat import UniformTypeKVCacheSpecs, register_all_kvcache_specs
+from vllm_ascend.core.kv_cache_compat import (
+    UniformTypeKVCacheSpecs,
+    get_dcp_pool_storage_formats,
+    register_all_kvcache_specs,
+)
 from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolSpec, AscendIndexerKPoolTailSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import create_kv_pool_scheduler
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
@@ -146,10 +150,15 @@ class TestGLM53Store(unittest.TestCase):
             KVCacheGroup(group.kv_cache_specs, group.manager_config, group.block_size, group.dcp_sharded)
             for group in plan.kv_cache_groups
         ]
-        self.assertEqual(
-            _cp_layout_namespace(worker.vllm_config, native, worker.grouped_block_size),
-            _cp_layout_namespace(worker.vllm_config, plan, worker.grouped_block_size),
-        )
+        projected = copy(native)
+        projected.kv_cache_groups = [
+            replace(group, kv_cache_specs={}, unprojected_specs=group.distinct_specs)
+            for group in native.kv_cache_groups
+        ]
+        expected = _cp_layout_namespace(worker.vllm_config, plan, worker.grouped_block_size)
+        for view in (plan, native, projected):
+            self.assertEqual(get_dcp_pool_storage_formats(view), ("glm-kpool-dcp-sharded",))
+            self.assertEqual(_cp_layout_namespace(worker.vllm_config, view, worker.grouped_block_size), expected)
 
     @staticmethod
     def make_metadata(blocks, hashes, *, load=False, req_id=None):

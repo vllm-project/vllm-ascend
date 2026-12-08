@@ -16,7 +16,7 @@ import torch
 from vllm.model_executor.model_loader.utils import get_draft_load_config
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
 
-from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts
+from vllm_ascend.core.kv_cache_compat import get_dcp_pool_storage_formats, get_group_layer_layouts
 from vllm_ascend.core.kv_cache_interface import AlignedKVCacheTensor
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
     DEVICE_BUFFER_ALIGNMENT,
@@ -24,7 +24,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
     MemoryLocation,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import infer_group_block_sizes
-from vllm_ascend.utils import model_uses_kpool_indexer
 
 if TYPE_CHECKING:
     from vllm.config import LoadConfig, ModelConfig, VllmConfig
@@ -93,10 +92,11 @@ def build_pool_key_namespace(
 ) -> str:
     """Fingerprint the model and transferable pages, including cache group sharding under PCP."""
     model = vllm_config.model_config
+    storage_formats = get_dcp_pool_storage_formats(config) if dcp_size > 1 else ()
     if not has_hisparse_cache_layout(config):
         name = model.model.rstrip("/").split("/")[-1]
-        if dcp_size > 1 and model_uses_kpool_indexer(model):
-            return f"{name}@glm-kpool-dcp-sharded"
+        if storage_formats:
+            return "@".join((name, *storage_formats))
         groups = config.kv_cache_groups if config is not None else None
         raw_sizes = infer_group_block_sizes(vllm_config.cache_config.block_size, groups)
         sizes = infer_group_block_sizes(vllm_config.cache_config.block_size, groups, dcp_size=dcp_size)
@@ -112,6 +112,7 @@ def build_pool_key_namespace(
         _model_cache_identity(model, vllm_config.load_config),
         _model_cache_identity(draft, get_draft_load_config(vllm_config)) if draft is not None else None,
         _hisparse_page_geometry(config, dcp_size, granularity),
+        *storage_formats,
     )
     parallel = vllm_config.parallel_config
     pcp_size = parallel.prefill_context_parallel_size
