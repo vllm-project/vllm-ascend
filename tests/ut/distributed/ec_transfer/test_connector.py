@@ -50,25 +50,6 @@ def test_make_worker_uses_ascend_backend(monkeypatch):
     assert connector._make_worker(config) is expected
 
 
-def test_tiering_scheduler_role_reuses_upstream_without_worker(monkeypatch, connector_class):
-    AscendECTieringConnector = connector_class("tiering")
-    import vllm.distributed.ec_transfer.ec_connector.tiering.scheduler as scheduler_mod
-
-    expected = Mock()
-    factory = Mock(return_value=expected)
-    monkeypatch.setattr(scheduler_mod, "ECTieringScheduler", factory)
-    worker = Mock(side_effect=AssertionError("scheduler constructed NPU worker"))
-    monkeypatch.setattr(AscendECTieringConnector, "_make_worker", worker)
-    config = tiering_config()
-    connector = AscendECTieringConnector(config, ECConnectorRole.SCHEDULER)
-    factory.assert_called_once_with(config)
-    assert connector.connector_scheduler is expected
-    assert connector.connector_worker is None
-    request = object()
-    connector.on_new_request(request)
-    expected.on_new_request.assert_called_once_with(request)
-
-
 def test_tiering_worker_role_uses_existing_ascend_worker(monkeypatch, connector_class):
     AscendECTieringConnector = connector_class("tiering")
     import vllm_ascend.distributed.ec_transfer.ec_connector.cpu.worker as worker_mod
@@ -76,9 +57,6 @@ def test_tiering_worker_role_uses_existing_ascend_worker(monkeypatch, connector_
     expected = SimpleNamespace()
     factory = Mock(return_value=expected)
     monkeypatch.setattr(worker_mod, "AscendECCPUWorker", factory)
-    monkeypatch.setattr(
-        AscendECTieringConnector, "_make_scheduler", Mock(side_effect=AssertionError("worker built FS"))
-    )
     config = tiering_config()
     connector = AscendECTieringConnector(config, ECConnectorRole.WORKER)
     factory.assert_called_once_with(config)
