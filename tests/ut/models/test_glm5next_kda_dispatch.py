@@ -118,7 +118,6 @@ def test_kda_pcp_restores_global_order_and_returns_local_output(
     # the variant returning its own output.
     layer._needs_output_buffer = needs_output_buffer
     layer.projection_tp = None
-    layer.is_pcp_decode_sharded = decode_sharded and pcp_size > 1
     layer.local_projection_size = 2
     layer.local_num_heads = 1
     layer.head_dim = 2
@@ -135,7 +134,7 @@ def test_kda_pcp_restores_global_order_and_returns_local_output(
     layer.o_norm = lambda output, gate: output
     layer.o_proj = lambda x: (x, None)
     if pcp_projection:
-        projection = model_kda.PCPRowParallelLinear.__new__(model_kda.PCPRowParallelLinear)
+        projection = model_kda.HeadParallelRowLinear.__new__(model_kda.HeadParallelRowLinear)
         torch.nn.Module.__init__(projection)
         projection.input_is_parallel = True
         projection.tp_rank, projection.tp_size = pcp_rank, pcp_size
@@ -173,16 +172,33 @@ def test_kda_pcp_restores_global_order_and_returns_local_output(
         # One request: the other PCP rank still advances its state heads.
         gathered_rows, restore, mapping = [0, -1, -1, -1, -1, -1, -1, -1], [0], [0] * 8
     pcp_context = SimpleNamespace(
-        global_batch=SimpleNamespace(is_prefilling_np=torch.tensor(is_prefilling), has_prefill=any(is_prefilling)),
+        global_batch=SimpleNamespace(
+            is_prefilling_np=torch.tensor(is_prefilling), has_prefill=any(is_prefilling), num_tokens=len(restore)
+        ),
         hidden_restore_idx=torch.tensor(restore),
         padded_gather_idx=torch.tensor(mapping),
     )
     gathers_pcp = pcp_size > 1 and (any(is_prefilling) or decode_sharded)
-    metadata = SimpleNamespace(pcp_context=pcp_context if pcp_size > 1 else None)
+    use_reduce_scatter = gathers_pcp and (decode_sharded or not mixed)
+    local_valid = torch.tensor(gathered_rows).chunk(2)[pcp_rank] >= 0
+    metadata = SimpleNamespace(
+        pcp_context=pcp_context if pcp_size > 1 else None,
+        pcp_needs_token_gather=gathers_pcp,
+        pcp_fixed_hidden_restore_idx=torch.tensor(restore + [-1] * (len(mapping) - len(restore))),
+        pcp_local_output_indices=pcp_context.padded_gather_idx.chunk(2)[pcp_rank],
+        pcp_live_local_rows=local_valid.sum() if gathers_pcp else None,
+        pcp_output_indices=pcp_context.padded_gather_idx if use_reduce_scatter else None,
+    )
     monkeypatch.setattr(
         model_kda,
         "get_forward_context",
-        lambda: SimpleNamespace(attn_metadata={"layer": metadata}, no_compile_layers={"layer": layer}),
+        lambda: SimpleNamespace(
+            attn_metadata={"layer": metadata},
+            no_compile_layers={"layer": layer},
+            cudagraph_runtime_mode=model_kda.CUDAGraphMode.PIECEWISE
+            if needs_output_buffer
+            else model_kda.CUDAGraphMode.NONE,
+        ),
     )
     gathered = torch.tensor(gathered_rows, dtype=torch.float32)[:, None].expand(-1, 2).clone()
     pcp_group = SimpleNamespace(
@@ -202,16 +218,20 @@ def test_kda_pcp_restores_global_order_and_returns_local_output(
     local_input = gathered[pcp_rank * 4 : (pcp_rank + 1) * 4]
     output = layer(local_input, torch.arange(4))
 
-    assert seen == (list(range(len(restore))) if gathers_pcp else local_input[:, 0].tolist())
+    projected_rows = len(mapping) if needs_output_buffer else len(restore)
+    assert seen == (
+        list(range(len(restore))) + [0] * (projected_rows - len(restore)) if gathers_pcp else local_input[:, 0].tolist()
+    )
     expected = mapping[pcp_rank * 4 : (pcp_rank + 1) * 4] if gathers_pcp else local_input[:, 0].tolist()
+    if gathers_pcp:
+        expected = [value if valid else 0 for value, valid in zip(expected, local_valid)]
     assert output[:, 0].tolist() == expected
     assert torch.count_nonzero(output[:, 1]) == 0
     if pcp_projection:
-        use_reduce_scatter = gathers_pcp and (decode_sharded or not mixed)
         assert projection.pcp_group.reduce_scatter.call_count == int(use_reduce_scatter)
         assert projection.pcp_group.all_reduce.call_count == int(pcp_size > 1 and not use_reduce_scatter)
         if mixed and pcp_size > 1 and not decode_sharded:
-            assert projection.pcp_group.all_reduce.call_args.args[0].shape[0] == 6
+            assert projection.pcp_group.all_reduce.call_args.args[0].shape[0] == projected_rows
 
 
 @pytest.mark.parametrize("rank", [0, 1])
@@ -220,7 +240,6 @@ def test_kda_decode_advances_state_when_request_ownership_changes(monkeypatch, r
     layer = model_kda.Glm5NextLinearAttention.__new__(model_kda.Glm5NextLinearAttention)
     torch.nn.Module.__init__(layer)
     layer.prefix = "layer"
-    layer.is_pcp_decode_sharded = True
     layer.pcp_size, layer.pcp_rank = 2, rank
     layer.projection_tp = None
     layer.local_projection_size, layer.local_num_heads, layer.head_dim = 2, 1, 2
@@ -228,8 +247,8 @@ def test_kda_decode_advances_state_when_request_ownership_changes(monkeypatch, r
     layer.f_b_proj = layer.g_b_proj = lambda x: (torch.zeros(x.shape[0], 2), None)
     layer.o_norm = lambda output, gate: output
     layer.o_proj = lambda x: (x, None)
-    metadata = SimpleNamespace()
-    context = SimpleNamespace(attn_metadata={"layer": metadata})
+    metadata = SimpleNamespace(pcp_needs_token_gather=True, pcp_output_indices=None)
+    context = SimpleNamespace(attn_metadata={"layer": metadata}, cudagraph_runtime_mode=model_kda.CUDAGraphMode.NONE)
     monkeypatch.setattr(model_kda, "get_forward_context", lambda: context)
     state: dict[str, float] = {}
 
@@ -252,11 +271,15 @@ def test_kda_decode_advances_state_when_request_ownership_changes(monkeypatch, r
         metadata.request_ids = requests
         metadata.pcp_context = SimpleNamespace(
             global_batch=SimpleNamespace(
-                is_prefilling_np=torch.zeros(len(requests), dtype=torch.bool), has_prefill=False
+                is_prefilling_np=torch.zeros(len(requests), dtype=torch.bool),
+                has_prefill=False,
+                num_tokens=len(restore),
             ),
             hidden_restore_idx=torch.tensor(restore),
             padded_gather_idx=torch.tensor(mapping),
         )
+        metadata.pcp_local_output_indices = torch.tensor(mapping).chunk(2)[rank]
+        metadata.pcp_live_local_rows = torch.tensor(metadata.pcp_local_output_indices.numel())
         global_hidden = torch.tensor([[value, 0] for value in values], dtype=torch.float32)
         gathered = global_hidden[mapping]
         layer.pcp_group = SimpleNamespace(all_gather=Mock(return_value=gathered))

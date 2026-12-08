@@ -17,11 +17,9 @@ from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
 )
 from vllm.model_executor.layers.quantization.modelopt import ModelOptMixedPrecisionConfig
-from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.utils import replace_parameter
 from vllm.models.kimi_k3.nvidia.kda import (
     KimiK3DeltaAttention,
-    _KimiGDNMergedColumnParallelLinear,
     _make_decode_conv1d_weight_loader,
 )
 from vllm.v1.attention.backend import AttentionBackend
@@ -41,13 +39,15 @@ from vllm_ascend.models.glm5next.kda_input_projection_tp import KDAInputProjecti
 from vllm_ascend.ops.head_parallel import (
     HeadParallelColumnLinear,
     HeadParallelMergedColumnLinear,
+    HeadParallelReplicatedMergedColumnLinear,
     HeadParallelRowLinear,
     get_head_parallel_rank,
     get_head_parallel_size,
+    load_head_shard,
 )
 from vllm_ascend.ops.kda import run_chunk_kda, run_recurrent_kda
 from vllm_ascend.ops.kda_recoverssm_records import AscendKDARecords
-from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin
+from vllm_ascend.ops.recurrent_pcp import PCPProjectionMetadataBuilderMixin
 from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
 from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import (
     AscendW4A8MXFPDynamicLinearMethod,
@@ -72,11 +72,16 @@ def _kda_bfg_stream() -> torch.npu.Stream:
     return _KDA_BFG_STREAM
 
 
-class KimiKDAInputParallelLinear(_KimiGDNMergedColumnParallelLinear, HeadParallelMergedColumnLinear):
+class KimiKDAInputParallelLinear(HeadParallelReplicatedMergedColumnLinear):
     def __init__(self, input_size: int, output_sizes: list[int], tp_size: int, **kwargs) -> None:
-        # Keep upstream replication/padding setup; the next MRO class allocates
-        # its merged projection using the combined TP/PCP rank.
-        super().__init__(input_size, output_sizes, replicated_shard_id=4, tp_size=tp_size, **kwargs)
+        super().__init__(
+            input_size,
+            output_sizes,
+            replicated_shard_ids=(4,),
+            tp_size=tp_size,
+            replicate_small_block_scales=True,
+            **kwargs,
+        )
 
 
 class _KDAFusedBFGLinear(MergedColumnParallelLinear):
@@ -222,7 +227,7 @@ def _prepare_beta(
     return beta if is_preprocessed else beta.float().sigmoid()
 
 
-class KimiKDAHostMetadataBuilder(PCPRecurrentMetadataBuilderMixin, AscendGDNHostMetadataBuilder):
+class KimiKDAHostMetadataBuilder(PCPProjectionMetadataBuilderMixin, AscendGDNHostMetadataBuilder):
     pass
 
 
@@ -449,12 +454,12 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             bias=False,
             quant_config=self.quant_config,
             prefix=f"{prefix}.o_proj",
+            pcp_output_layer_name=prefix,
         )
 
     def _head_weight_loader(self, param, loaded_weight) -> None:
         # A_log checkpoints may use [1, 1, H, 1] or [H].
-        loaded_weight = loaded_weight.reshape(-1)
-        default_weight_loader(param, loaded_weight.narrow(0, self.tp_rank * param.numel(), param.numel()))
+        load_head_shard(param, loaded_weight.reshape(-1), self.tp_rank)
 
     def process_weights_after_loading(self, act_dtype: torch.dtype | None = None) -> None:
         # Rebuild the derived conv weight after reload since checkpoints omit it.
@@ -475,10 +480,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             return self._forward_local_tp(hidden_states)
         if self.pcp_size > 1:
             hidden_states = torch.ops.vllm.pcp_gather_tokens(hidden_states, self.pcp_size, self.prefix)
-        output = self._forward_projections(hidden_states, positions)
-        if self.pcp_size > 1:
-            output = torch.ops.vllm.pcp_scatter_tokens(output, self.pcp_size, self.prefix)
-        return output
+        return self._forward_projections(hidden_states, positions)
 
     def _forward_local_tp(self, hidden: torch.Tensor) -> torch.Tensor:
         layout = self.qkv_layout
