@@ -21,15 +21,29 @@ notes:
   - when: {hardware: [ascend_910c], variants: [ascend_w4a8]}
     title: A3 W4A8 setup
     body: |-
-      Prepare the [tutorial container](https://github.com/vllm-project/vllm-ascend/blob/a11c6e82cd8d9f203d703f2a0daba670a4b3425f/docs/source/tutorials/models/Qwen4-35B-A3B.md#L72-L87) with 128g shared memory and run the [QSA/GBSA import check](https://github.com/vllm-project/vllm-ascend/blob/a11c6e82cd8d9f203d703f2a0daba670a4b3425f/docs/source/tutorials/models/Qwen4-35B-A3B.md#L127-L133).
-      Set `LOCAL_SERVICE_IP` to the host IP and `SERVICE_NIC` to the host interface in the serving shell. Unset `http_proxy`, `https_proxy`, `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `all_proxy`.
-      The single-service example uses two dies on one A3 card. It accepts text or one 448×448 image, with video disabled.
+      Start the [tutorial container](https://github.com/vllm-project/vllm-ascend/blob/a11c6e82cd8d9f203d703f2a0daba670a4b3425f/docs/source/tutorials/models/Qwen4-35B-A3B.md#L72-L87) with `docker run`, 128g of shared memory, and the `hccn_tool` mount. Mount `/etc/hccn.conf` read-only for P/D. The mount is optional for colocated service.
+      Inside the container, initialize CANN and ATB. Set `LOCAL_SERVICE_IP` to the host IP and `SERVICE_NIC` to the host interface. Unset `http_proxy`, `https_proxy`, `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `all_proxy`.
+      Run the [QSA/GBSA import check](https://github.com/vllm-project/vllm-ascend/blob/a11c6e82cd8d9f203d703f2a0daba670a4b3425f/docs/source/tutorials/models/Qwen4-35B-A3B.md#L127-L133) in the serving shell, then run the generated shell `vllm serve` command in that shell.
+      The colocated preset uses two dies on one A3 card. It accepts text or one 448×448 image, with video disabled.
+
+      Check the colocated service from the serving host:
+
+      ```bash
+      curl --fail http://127.0.0.1:18440/v1/models
+      ```
   - when: {hardware: [ascend_950dt], variants: [ascend_a5_w4a8_mxfp]}
     title: 950DT W4A8-MXFP setup
     body: |-
-      Prepare the [tutorial container](https://github.com/vllm-project/vllm-ascend/blob/a11c6e82cd8d9f203d703f2a0daba670a4b3425f/docs/source/tutorials/models/Qwen4-35B-A3B.md#L90-L110) with 500g shared memory and run the [QSA/GBSA import check](https://github.com/vllm-project/vllm-ascend/blob/a11c6e82cd8d9f203d703f2a0daba670a4b3425f/docs/source/tutorials/models/Qwen4-35B-A3B.md#L127-L133).
-      Set `LOCAL_SERVICE_IP` to the host IP in the serving shell.
-      The single-service example uses device 2.
+      Start the [tutorial container](https://github.com/vllm-project/vllm-ascend/blob/a11c6e82cd8d9f203d703f2a0daba670a4b3425f/docs/source/tutorials/models/Qwen4-35B-A3B.md#L90-L110) with `docker run` and 500g of shared memory. For P/D, mount `/etc/hixlep` and use the container-side HIXL resource directory described in the runbook.
+      Inside the container, initialize CANN and ATB, then set `LOCAL_SERVICE_IP` to the host IP in the serving shell.
+      Run the [QSA/GBSA import check](https://github.com/vllm-project/vllm-ascend/blob/a11c6e82cd8d9f203d703f2a0daba670a4b3425f/docs/source/tutorials/models/Qwen4-35B-A3B.md#L127-L133), then run the generated shell `vllm serve` command in that shell.
+      The colocated preset uses device 2.
+
+      Check the colocated service from the serving host. From another host, replace `127.0.0.1` with the serving host IP:
+
+      ```bash
+      curl --fail http://127.0.0.1:8062/v1/models
+      ```
 features:
   spec_decoding:
     hardware_overrides:
