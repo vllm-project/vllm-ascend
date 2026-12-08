@@ -54,10 +54,9 @@ class CapturedCopyTest(unittest.TestCase):
                 cc.fill_frame(frame, src[:1], dst[:1], offsets([length]), host_base=0, hot_base=0, zero_base=0)
 
     def test_capture_layer_order_and_dynamic_replay(self):
-        from vllm_ascend.hisparse import urma_sync as follower_sync
         from vllm_ascend.hisparse.urma_prefetch import shard_spans
 
-        lanes = 8
+        lanes = 6
         capacity = 33
         slots = (capacity + lanes - 1) // lanes
         tasks = []
@@ -99,8 +98,9 @@ class CapturedCopyTest(unittest.TestCase):
         producer = NS(index=lanes)
         ticket = NS(completion_flag=lambda layer, shard: (layer, shard))
 
-        def publish(stream, *, layers, prepare):
+        def publish(stream, *, layers, num_streams, prepare):
             self.assertEqual(layers, 3)
+            self.assertEqual(num_streams, lanes)
             ticket.prepare = prepare
             return ticket
 
@@ -120,7 +120,7 @@ class CapturedCopyTest(unittest.TestCase):
         layout = (capacity, capacity, 2, 1, 2)
 
         def spans(ws, rows, k, layout):
-            return shard_spans(*plans[-1], layout[2])
+            return shard_spans(*plans[-1], layout[2], lanes)
 
         ws = NS(
             capacity=capacity,
@@ -156,33 +156,32 @@ class CapturedCopyTest(unittest.TestCase):
             * lanes,
         )
 
-        with patch.object(follower_sync, "SHARDS", lanes):
-            for count in (capacity, 0, 1, 7, 8, capacity):
-                src = np.arange(count, dtype=np.uintp) * 10
-                if count:
-                    src[-1] = cc._ZERO
-                dst = np.arange(count, dtype=np.uintp)[::-1] * 2
-                sizes = np.full(count, 2, dtype=np.uintp)
-                plans.append((src, dst, sizes))
-                submit = ticket.prepare()
-                for layer in range(3):
-                    for shard in range(lanes):
-                        submit(layer, shard)
-                actual.clear()
-                for _, execute in tasks:
-                    execute()
-                for layer in range(3):
-                    gathered = []
-                    for shard in range(lanes):
-                        observed_shard, descriptors = actual[shard * 3 + layer]
-                        self.assertEqual(observed_shard, shard)
-                        self.assertEqual(len(descriptors), count // lanes + int(shard < count % lanes))
-                        gathered.extend(descriptors)
-                    expected = [
-                        (99999 if a == cc._ZERO else int(a) + layer * 1000, int(d) + 10000 + layer * 1000, 2)
-                        for a, d in zip(src, dst, strict=True)
-                    ]
-                    self.assertEqual(gathered, expected)
+        for count in (capacity, 0, 1, 7, 8, capacity):
+            src = np.arange(count, dtype=np.uintp) * 10
+            if count:
+                src[-1] = cc._ZERO
+            dst = np.arange(count, dtype=np.uintp)[::-1] * 2
+            sizes = np.full(count, 2, dtype=np.uintp)
+            plans.append((src, dst, sizes))
+            submit = ticket.prepare()
+            for layer in range(3):
+                for shard in range(lanes):
+                    submit(layer, shard)
+            actual.clear()
+            for _, execute in tasks:
+                execute()
+            for layer in range(3):
+                gathered = []
+                for shard in range(lanes):
+                    observed_shard, descriptors = actual[shard * 3 + layer]
+                    self.assertEqual(observed_shard, shard)
+                    self.assertEqual(len(descriptors), count // lanes + int(shard < count % lanes))
+                    gathered.extend(descriptors)
+                expected = [
+                    (99999 if a == cc._ZERO else int(a) + layer * 1000, int(d) + 10000 + layer * 1000, 2)
+                    for a, d in zip(src, dst, strict=True)
+                ]
+                self.assertEqual(gathered, expected)
 
     def test_join_covers_every_lane_for_each_consumer(self):
         from vllm_ascend.hisparse import urma_sync as fs
@@ -221,11 +220,12 @@ class CapturedCopyTest(unittest.TestCase):
             device=device,
             wait_event=lambda event: trace.append(("join", event.stream)),
         )
+        num_streams = 4
         lanes = tuple(
             NS(npu_stream=i + 1, index=i, wait_event=lambda event: trace.append(("ready", event.stream)))
-            for i in range(8)
+            for i in range(num_streams)
         )
-        bank = torch.empty((3, 8, 64), dtype=torch.uint8)
+        bank = torch.empty((3, num_streams, 128), dtype=torch.uint8)
         resources = NS(streams=lanes)
         arena = NS(sparse_copy=lambda *_: trace.append(("copy",)) or 0)
         graph = NS(_arm_urma_replay=None)
@@ -251,14 +251,14 @@ class CapturedCopyTest(unittest.TestCase):
         self.assertEqual(ticket.descriptor_ready.stream, 99)
         fs.close_graph(graph)
         self.assertFalse(hasattr(graph, "_urma_device_waits"))
-        self.assertEqual(trace[:2], [("build", bank.data_ptr(), 2), ("record", 99)])
-        for lane in range(8):
+        self.assertEqual(trace[:2], [("build", bank.data_ptr(), 4), ("record", 99)])
+        for lane in range(num_streams):
             offset = 2 + 7 * lane
             self.assertEqual(trace[offset : offset + 7], [("ready", 99)] + [("copy",), ("record", lane)] * 3)
-        self.assertEqual(first_group[-25:-1], [("join", lane) for lane in range(8)] * 3)
+        self.assertEqual(first_group[-(3 * num_streams + 1) : -1], [("join", lane) for lane in range(num_streams)] * 3)
         self.assertEqual(
             trace[len(first_group) - 1 : len(first_group) + 2],
-            [("record", 100), ("reuse", 100), ("build", bank.data_ptr(), 2)],
+            [("record", 100), ("reuse", 100), ("build", bank.data_ptr(), 4)],
         )
 
 

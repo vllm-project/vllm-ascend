@@ -61,10 +61,10 @@ def fill_frame(frame, src, dst, lengths, *, host_base, hot_base, zero_base):
 class Resources:
     """Keep a rank's transport streams stable across all groups and graph buckets."""
 
-    def __init__(self, device):
+    def __init__(self, device, num_streams):
         # The normal Torch stream pool can wrap after eight allocations and
         # includes the model's plan producer. Keep payload on the priority pool.
-        self.streams = tuple(torch.npu.Stream(device=device, priority=-1) for _ in range(sync.SHARDS))
+        self.streams = tuple(torch.npu.Stream(device=device, priority=-1) for _ in range(num_streams))
         pointers = tuple(sync._pointer(lane) for lane in self.streams)
         if len(set(pointers)) != len(pointers):
             raise RuntimeError("AICPU prefetch requires distinct ACL streams for its transport lanes")
@@ -102,10 +102,11 @@ class Resources:
         # another group can reuse the bank. Model graph replays are ordered.
         key = (sync._pointer(stream), capacity)
         if key not in self.device_banks:
-            slots = _lane_capacity(capacity, sync.SHARDS)
+            num_streams = len(self.streams)
+            slots = _lane_capacity(capacity, num_streams)
             packet_bytes = 20 * slots + 4 * ((slots + MAX_BATCH - 1) // MAX_BATCH)
             packet_stride = (packet_bytes + 63) // 64 * 64
-            bank = torch.empty((3, sync.SHARDS, packet_stride), dtype=torch.uint8, device=self.device)
+            bank = torch.empty((3, num_streams, packet_stride), dtype=torch.uint8, device=self.device)
             self.device_banks[key] = bank
         return self.device_banks[key]
 
@@ -141,7 +142,7 @@ def capture(ws, rows, k, layouts, bindings, stream, prepare_spans):
 
         return submit
 
-    ticket = sync.publish_group(stream, layers=3, prepare=prepare)
+    ticket = sync.publish_group(stream, layers=3, num_streams=len(streams), prepare=prepare)
     events = [[] for _ in bindings]
     for shard, lane in enumerate(streams):
         lane.wait_stream(stream)
@@ -164,7 +165,7 @@ def capture(ws, rows, k, layouts, bindings, stream, prepare_spans):
 
 
 def capture_device(ws, rows, topk, bindings, stream, build):
-    """Build all packets once on the producer, then launch the existing eight lanes."""
+    """Build all packets once on the producer, then launch on the active lanes."""
     streams = ws.payload.streams
     producer = sync._pointer(stream)
     if any(sync._pointer(lane) == producer for lane in streams):

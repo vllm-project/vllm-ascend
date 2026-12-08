@@ -80,6 +80,12 @@ def hisparse_urma_descriptor_backend(vllm_config: VllmConfig) -> Literal["host",
     return TypeAdapter(Literal["host", "device"]).validate_python(backend)
 
 
+def hisparse_urma_prefetch_streams(vllm_config: VllmConfig) -> Literal[4, 6, 8]:
+    """Read the active payload stream count during Host pool setup."""
+    options = getattr(vllm_config, "additional_config", None) or {}
+    return TypeAdapter(Literal[4, 6, 8]).validate_python(options.get("hisparse_urma_prefetch_streams", 8))
+
+
 @config(config=ConfigDict(frozen=True))
 class KVPPConfig:
     """Configuration for KV layer parallelism on Ascend."""
@@ -713,6 +719,7 @@ class AscendConfig:
     enable_force_eplb: bool = False
     enable_hisparse_urma_prefetch: bool = False
     hisparse_urma_descriptor_backend: Literal["host", "device"] = "host"
+    hisparse_urma_prefetch_streams: Literal[4, 6, 8] = 8
     enable_pcp_o_proj_weight_sharding: bool = True
     enable_pcp_embedding_lmhead_weight_sharding: bool = True
     mix_placement: bool = False

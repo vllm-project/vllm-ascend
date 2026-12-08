@@ -32,12 +32,12 @@ struct UrmaLayerLayout {
     uint32_t page;
 };
 
-// bank contains 24 packets in [layer][lane] order, each packet_stride bytes.
+// bank contains 3 * lanes packets in [layer][lane] order, each packet_stride bytes.
 // Within a packet the columns are uint64 src[slots], uint64 dst[slots],
 // uint32 len[slots], and one uint32 count per 65536 records.
-int a5_build_urma_descriptors(void* stream, void* source, void* destination, void* counts, void* bank,
-                              uint32_t rows, uint32_t topk, uint32_t slots, uint64_t packet_stride,
-                              uint64_t zero_base, const struct UrmaLayerLayout* layouts);
+int a5_build_urma_descriptors_lanes(void* stream, void* source, void* destination, void* counts, void* bank,
+                                    uint32_t rows, uint32_t topk, uint32_t slots, uint32_t lanes,
+                                    uint64_t packet_stride, uint64_t zero_base, const struct UrmaLayerLayout* layouts);
 
 // The launch returns submission status. Order Host access after a
 // completion event and wait for the Host reader before reusing the mailbox.

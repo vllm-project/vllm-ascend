@@ -36,11 +36,11 @@ class _LayerLayout(C.Structure):
 @lru_cache(maxsize=1)
 def _device_builder():
     try:
-        launch = library().a5_build_urma_descriptors
+        launch = library().a5_build_urma_descriptors_lanes
     except AttributeError as exc:
-        raise RuntimeError("Rebuild libhisparse_urma_plan.so with the SIMT descriptor kernel") from exc
+        raise RuntimeError("Rebuild libhisparse_urma_plan.so with configurable SIMT descriptor lanes") from exc
     p, u, q = C.c_void_p, C.c_uint32, C.c_uint64
-    launch.argtypes = [p, p, p, p, p, u, u, u, q, q, C.POINTER(_LayerLayout)]
+    launch.argtypes = [p, p, p, p, p, u, u, u, u, q, q, C.POINTER(_LayerLayout)]
     launch.restype = C.c_int
     return launch
 
@@ -62,22 +62,22 @@ def library():
     return lib
 
 
-def shard_spans(src, dst, sizes, width):
+def shard_spans(src, dst, sizes, width, num_streams):
     """Snapshot one disjoint, row-balanced slice per configured payload stream."""
     # a5_build_spans emits positive, whole-row lengths; merged spans have
     # physically consecutive source AND destination addresses. A synthetic
     # zero source is always a single row. Offsets here are relative bytes.
     if not sizes.size:
-        return (_EMPTY_SHARD,) * urma_sync.SHARDS
+        return (_EMPTY_SHARD,) * num_streams
     ends = np.cumsum(sizes, dtype=np.uintp)
     total = int(ends[-1])
     rows, remainder = divmod(total, width)
     if remainder:
         raise ValueError("Plan contains a fractional KV row")
-    quota, extra = divmod(rows, urma_sync.SHARDS)
+    quota, extra = divmod(rows, num_streams)
     pieces = []
     begin = 0
-    for lane in range(urma_sync.SHARDS):
+    for lane in range(num_streams):
         stop = begin + (quota + (lane < extra)) * width
         if stop == begin:
             pieces.append(_EMPTY_SHARD)
@@ -115,7 +115,7 @@ class Workspace:
         self.capacity = rows * topk
         self.device_descriptors = pool.descriptor_backend == "device"
         if pool.transport is None:
-            pool.transport = Resources(pool.device)
+            pool.transport = Resources(pool.device, pool.num_streams)
             _transports.add(pool.transport)
         self.payload = pool.transport
         if self.device_descriptors:
@@ -186,11 +186,11 @@ def prepare_spans(ws, rows, k, layout):
     )
     if rc:
         raise ValueError(f"Invalid compact H2D plan (build_spans status {rc}, layout {layout})")
-    return shard_spans(*storage[:, : used.value], width)
+    return shard_spans(*storage[:, : used.value], width, len(ws.payload.streams))
 
 
 def prefetch_followers(runtime, followers, source, destination, counts, copy_stream):
-    """Capture one resolver publication and all eight payload lanes for three followers."""
+    """Capture one resolver publication and the payload lanes for three followers."""
     from vllm_ascend.hisparse.cache_ops import _cache_layout, _check_tensor
 
     ws = runtime.cache_ops.urma_prefetch_resources
@@ -241,6 +241,7 @@ def prefetch_followers(runtime, followers, source, destination, counts, copy_str
                 rows,
                 topk,
                 slots,
+                len(ws.payload.streams),
                 bank.shape[-1],
                 pool.zero_address,
                 geometry,

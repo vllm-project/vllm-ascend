@@ -29,9 +29,6 @@ _EQ = 1  # ACL_STREAM_WAIT_VALUE_EQ, as defined in acl_rt.h.
 _TIMEOUT_MS = 120_000
 
 
-SHARDS = 8
-
-
 class _Acl:
     def __init__(self) -> None:
         self.lib = C.CDLL("libascendcl.so")
@@ -89,7 +86,7 @@ def _pointer(stream) -> int:
 
 
 class LayerWaits:
-    """Join the eight payload lanes only when their follower consumes Hot KV."""
+    """Join the payload lanes only when their follower consumes Hot KV."""
 
     layers = 3
 
@@ -118,14 +115,15 @@ class LayerWaits:
 
 
 class Ticket(LayerWaits):
-    def __init__(self, copy_stream, prepare: Callable, layers: int) -> None:
+    def __init__(self, copy_stream, prepare: Callable, layers: int, num_streams: int) -> None:
         if layers != self.layers or not callable(prepare):
             raise ValueError("Expected three followers and a per-replay plan callback")
         super().__init__(copy_stream)
         self.prepare = prepare
+        self.num_streams = num_streams
         self.context = _acl().get_pointer("aclrtGetCurrentContext")
         self.flags = torch.empty(
-            (1 + (layers + 1) * SHARDS) * _FLAG_STRIDE, dtype=torch.uint8, device=copy_stream.device
+            (1 + (layers + 1) * num_streams) * _FLAG_STRIDE, dtype=torch.uint8, device=copy_stream.device
         )
         self.base = self.flags.data_ptr()
         if self.base % 8:
@@ -133,7 +131,7 @@ class Ticket(LayerWaits):
 
     def completion_flag(self, layer: int, shard: int) -> int:
         # Three host descriptor-ready flags and one device reuse acknowledgement per lane.
-        return self.base + (1 + layer * SHARDS + shard) * _FLAG_STRIDE
+        return self.base + (1 + layer * self.num_streams + shard) * _FLAG_STRIDE
 
     def _transfer(self, stream: int, lanes) -> None:
         acl = _acl()
@@ -203,11 +201,11 @@ def capture_scope(graph, *, require_arm_hook: bool = False) -> Iterator[None]:
         del _SCOPE.active
 
 
-def publish_group(copy_stream, *, prepare: Callable, layers: int = 3) -> Ticket:
+def publish_group(copy_stream, *, prepare: Callable, num_streams: int, layers: int = 3) -> Ticket:
     """Record a publication; a per-replay prepare callback snapshots dynamic input."""
     if not capturing():
         raise RuntimeError("publish_group requires FULL capture_scope")
-    ticket = Ticket(copy_stream, prepare, layers)
+    ticket = Ticket(copy_stream, prepare, layers, num_streams)
     _SCOPE.active.tickets.append(ticket)
     _acl().write(ticket.base, 1, _pointer(copy_stream))
     return ticket
@@ -288,9 +286,14 @@ class _Worker:
         # Capture allocates but does not initialize the flags. Clear them
         # out-of-graph before the FIRST replay can submit its first write or
         # the worker can issue its first wait. Never clear on later replays.
+        num_streams = tickets[0].num_streams
+        if any(ticket.num_streams != num_streams for ticket in tickets) or (
+            self.lanes and len(self.lanes) != num_streams
+        ):
+            raise RuntimeError("Captured HiSparse graphs in one context must use the same URMA stream count")
         if not self.lanes:
             device = tickets[0].flags.device.index
-            self.lanes = [_Lane(self.context, device, shard) for shard in range(SHARDS)]
+            self.lanes = [_Lane(self.context, device, shard) for shard in range(num_streams)]
         acl = _acl()
         stream = acl.get_pointer("aclrtCreateStream")
         try:

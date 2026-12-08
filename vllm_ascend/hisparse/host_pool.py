@@ -164,6 +164,7 @@ class UrmaPool:
     zero_address: int
     device: torch.device
     descriptor_backend: str
+    num_streams: int
     transport: Any = None
 
 
@@ -253,7 +254,7 @@ class MappedHostTensor:
         self._urma_pool = None
 
 
-def allocate_urma_host(size: int, *, descriptor_backend: str = "host") -> MappedHostTensor:
+def allocate_urma_host(size: int, *, descriptor_backend: str = "host", num_streams: int = 8) -> MappedHostTensor:
     """Own one LOCAL AICPU allocation and retain its AIV alias for ordinary gathers."""
     from vllm.v1.hisparse.runtime import check_hisparse_host_memory
 
@@ -264,6 +265,7 @@ def allocate_urma_host(size: int, *, descriptor_backend: str = "host") -> Mapped
     try:
         from memfabric_hybrid import offload
 
+        # The SDK provisions eight channels. The graph submits on num_streams of them.
         flags = offload.OFFLOAD_FLAG_A5_URMA_8
         arena = offload.Offload()
         config = offload.OffloadConfig()
@@ -301,7 +303,7 @@ def allocate_urma_host(size: int, *, descriptor_backend: str = "host") -> Mapped
         ctypes.memset(zero, 0, page)
         payload = torch.frombuffer((ctypes.c_int8 * size).from_address(host), dtype=torch.int8)
         mapping = MappedHostTensor(payload, memfabric_device_ptr=alias)
-        mapping._urma_pool = UrmaPool(arena, zero, mapping.device, descriptor_backend)
+        mapping._urma_pool = UrmaPool(arena, zero, mapping.device, descriptor_backend, num_streams)
         mapping._memfabric_cleanup = cleanup.pop_all()
         return mapping
 
@@ -462,7 +464,9 @@ def install() -> None:
             if shared or pd:
                 raise ValueError("HiSparse URMA prefetch requires a rank-local Host KV pool")
             registration = allocate_urma_host(
-                size, descriptor_backend=ascend_config.hisparse_urma_descriptor_backend(pool.vllm_config)
+                size,
+                descriptor_backend=ascend_config.hisparse_urma_descriptor_backend(pool.vllm_config),
+                num_streams=ascend_config.hisparse_urma_prefetch_streams(pool.vllm_config),
             )
             registered = registration.tensor
             registered._hisparse_registration = registration

@@ -37,7 +37,8 @@ def test_native_resolver_validates_ub_before_allocating_workspace():
 
 
 @pytest.mark.parametrize("descriptor_backend", ["host", "device"])
-def test_urma_prefetch_graph_refills_three_followers(descriptor_backend):
+@pytest.mark.parametrize("num_streams", [4, 6, 8])
+def test_urma_prefetch_graph_refills_three_followers(descriptor_backend, num_streams):
     from types import SimpleNamespace
 
     from vllm.v1.hisparse.runtime import HiSparseHostPool
@@ -60,6 +61,7 @@ def test_urma_prefetch_graph_refills_three_followers(descriptor_backend):
             additional_config={
                 "enable_hisparse_urma_prefetch": True,
                 "hisparse_urma_descriptor_backend": descriptor_backend,
+                "hisparse_urma_prefetch_streams": num_streams,
             },
         ),
         SimpleNamespace(hisparse_shared_host_pool=False),
@@ -109,6 +111,7 @@ def test_urma_prefetch_graph_refills_three_followers(descriptor_backend):
             for index in range(len(followers)):
                 ticket.wait_layer(index, stream)
         assert (graph._arm_urma_replay is not None) == (descriptor_backend == "host")
+        assert [len(events) for events in ticket.payload_events] == [num_streams] * len(followers)
 
         # Reuse the captured addresses with full, partial and empty resolver plans.
         columns = torch.arange(src.numel(), dtype=torch.int32).view(src.shape)

@@ -101,11 +101,11 @@ on both endpoints to push each layer from Prefill as it becomes ready, and use t
 ### Prefetch three follower layers with URMA on Ascend 950
 
 For native packed C8 KV and FULL decode graphs on Ascend 950, a four-layer
-index-sharing group can use eight AICPU-driven UDMA streams for its three
+index-sharing group can use AICPU-driven UDMA to prefetch KV for its three
 followers. Each rank allocates a private MemFabric LOCAL Host pool. The graph
 publishes its compact refill plan to Host memory. A Host worker builds copy
 descriptors for the current replay, and the AICPU submits the transfers on the
-eight streams. The leader gathers its own rows and runs ordinary sparse
+configured payload streams. The leader gathers its own rows and runs ordinary sparse
 attention. Each follower waits for its own refill before reading its Hot cache.
 
 This option requires a MemFabric SDK extension exposing
@@ -137,12 +137,17 @@ Set `"hisparse_urma_descriptor_backend":"device"` in the same additional
 configuration to generate all three followers' descriptors in one Ascend C
 SIMT launch. The default `"host"` uses the Host plan mailbox and descriptor
 workers. In the device mode, each valid refill row produces one descriptor.
-The eight lanes consume the packets after a device event. With either backend,
-each follower's attention stream waits for that layer's eight payload events.
+The active lanes consume the packets after a device event. With either backend,
+each follower's attention stream waits for that layer's payload events.
 The HiSparse decode groups share one producer stream per NPU from the separate
 SyncLaunch stream pool. The device backend supports up to 1024 decode rows in
 the resolver workspace. It needs a SIMT-capable CANN build and the same
 eight-lane MemFabric SDK as the Host descriptor backend.
+
+Set `"hisparse_urma_prefetch_streams":6` in the same additional configuration
+to use six active streams per rank. Valid values are `4`, `6` and `8` (the
+default). The MemFabric SDK provisions eight channels at startup for every
+setting.
 
 Measure decode performance on the target deployment. Compare the Host and
 device descriptor backends with the same model, tensor parallel size, graph mode,

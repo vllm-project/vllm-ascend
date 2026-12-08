@@ -1,0 +1,10 @@
+pr: 24827
+entries:
+  - category: feature
+    text: >-
+      Ascend 950 HiSparse FULL decode can prefetch follower KV with AICPU/URMA
+      from a rank-local Host pool. Enable it with enable_hisparse_urma_prefetch
+      and select 4, 6, or 8 active streams per rank with
+      hisparse_urma_prefetch_streams (default 8). Set
+      hisparse_urma_descriptor_backend to device to build copy descriptors on
+      the NPU.
