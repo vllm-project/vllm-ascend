@@ -1963,13 +1963,18 @@ def _want_b1_paged_verify(attn_selector_config) -> bool:
     # forward (plain causal masking), and the B1 op only ever captures uniform
     # k+1 decode verify steps. Adaptive verification, in contrast, makes the
     # decode graphs varlen, which the uniform k+1 capture contract cannot serve.
+    # use_kv_connector is deliberately allowed: P/D decode instances (where MTP
+    # runs) always have a connector. B1 allocates its 512-dim layers head-major
+    # while a prefill instance (no MTP, so no B1) keeps them token-major for
+    # PagedAttention. With one KV head per TP rank both hold the same bytes; with
+    # more, MooncakeConnectorV2 rejects the token-major cache at registration, so
+    # a mismatch fails at startup instead of corrupting transferred KV.
     if (
         attn_selector_config.use_mla
         or attn_selector_config.use_sparse
         or getattr(attn_selector_config, "use_compress", False)
         or attn_selector_config.use_pcp
         or attn_selector_config.use_dcp
-        or attn_selector_config.use_kv_connector
         or attn_selector_config.has_sink
         or attn_selector_config.use_non_causal
         or attn_selector_config.use_per_head_quant_scales

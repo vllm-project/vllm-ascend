@@ -14,7 +14,7 @@ specialized there, so this module provides a dedicated backend that
 * only on Model Runner V2 with speculative decoding (MTP),
 * only for decoder self-attention with ``head_dim == 512`` and
   ``sliding_window is None``, and with no MLA/sparse/compress/PCP/DCP/
-  KV-connector/sinks,
+  sinks (a KV connector is allowed, e.g. P/D decode instances),
 * never on A5, where the stock PagedAttention capture already works.
 
 The head_dim=512 layers then allocate an Hkv-major K/V cache

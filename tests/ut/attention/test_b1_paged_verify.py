@@ -277,6 +277,17 @@ def test_want_b1_paged_verify_accepts_gemma4_mtp_geometry(b1_enabled):
         assert platform._want_b1_paged_verify(_gemma4_selector()) is True
 
 
+def test_want_b1_paged_verify_accepts_kv_connector(b1_enabled):
+    # P/D decode instances (kv_consumer) run MTP and always carry a KV connector.
+    from vllm_ascend import platform
+
+    with (
+        patch("vllm.config.get_current_vllm_config_or_none", return_value=_speculative_config()),
+        patch("vllm_ascend.utils.is_950", return_value=False),
+    ):
+        assert platform._want_b1_paged_verify(_gemma4_selector(use_kv_connector=True)) is True
+
+
 def test_want_b1_paged_verify_requires_explicit_opt_in():
     from vllm_ascend import ascend_config, platform
 
