@@ -138,7 +138,7 @@ class TestSnapshotV3(unittest.TestCase):
         self._save(model)
         manifest = self._manifest()
 
-        self.assertEqual(manifest["schema_version"], 3)
+        self.assertEqual(manifest["schema_version"], 4)
         tensors = manifest["tensors"]
         self.assertIn("caches.0", tensors)
         self.assertIn("caches.1.a.b", tensors)
@@ -508,13 +508,13 @@ class TestSnapshotV3(unittest.TestCase):
         self.assertEqual(moe_layers, ["live.layers.0.mlp.experts", "model.layers.0.mlp.experts"])
         # fresh path ran process_weights exactly once, on the fresh model
         self.assertEqual(processed, [created[1]])
-        # the corrupt snapshot was deleted and regenerated as v3
+        # the corrupt snapshot was deleted and regenerated as v4
         manifest_path = os.path.join(self._tmpdir, "0.json")
         deadline = time.monotonic() + 10
         while not os.path.exists(manifest_path) and time.monotonic() < deadline:
             time.sleep(0.1)
         with open(manifest_path) as manifest_file:
-            self.assertEqual(json.load(manifest_file)["schema_version"], 3)
+            self.assertEqual(json.load(manifest_file)["schema_version"], 4)
         # fallback path returns fresh weights (not the corrupt snapshot's)
         self.assertTrue(torch.equal(returned.w.data, created[1].w.data))
 
@@ -738,6 +738,115 @@ class TestSnapshotParamLifecycle(unittest.TestCase):
         self.assertTrue(getattr(dst.layer.retired_shared, "retired", False))
         self.assertIsNone(get_live_param(dst.layer, "retired_shared"))
         self.assertEqual(kernel_parameters(dst.layer), {"weight_scale": dst.layer.weight_scale})
+
+    @patch("torch.distributed.get_world_size", return_value=1)
+    @patch("torch.distributed.get_rank", return_value=0)
+    def test_pre_change_v3_flatquant_manifest_invalidated_and_regenerated(self, _r, _w):
+        packed = torch.tensor([[11], [22], [33], [44]], dtype=torch.int32)
+        vllm_config = SimpleNamespace(
+            device_config=SimpleNamespace(device="cpu"),
+            load_config=SimpleNamespace(device=None),
+            parallel_config=SimpleNamespace(
+                tensor_parallel_size=1,
+                pipeline_parallel_size=1,
+                enable_expert_parallel=False,
+                data_parallel_size=1,
+            ),
+            additional_config={},
+            compilation_config=None,
+        )
+        model_config = SimpleNamespace(model="flatquant-test", dtype=torch.float32, quantization="ascend")
+        fingerprint = BigTensorLoader._fingerprint(vllm_config, model_config)
+
+        def build_model() -> tuple[torch.nn.Module, object]:
+            root = torch.nn.Module()
+            root.linear = torch.nn.Module()
+            weight_loader = object()
+            param = torch.nn.Parameter(torch.arange(32, dtype=torch.int8).reshape(4, 8), requires_grad=False)
+            param.weight_loader = weight_loader
+            root.linear.register_parameter("weight", param)
+            return root, weight_loader
+
+        # Persist a pre-change FlatQuant snapshot (schema v3, `weight` dropped into
+        # removed_params, only `weight_packed` serialized, matching fingerprint).
+        legacy_model, _ = build_model()
+        delattr(legacy_model.linear, "weight")
+        legacy_model.linear.register_parameter("weight_packed", torch.nn.Parameter(packed.clone(), requires_grad=False))
+        self.loader._save_snapshot_async(legacy_model, fingerprint=fingerprint, removed_params=["linear.weight"])
+        manifest_path = os.path.join(self._tmpdir, "0.json")
+        with open(manifest_path) as f:
+            legacy_manifest = json.load(f)
+        legacy_manifest["schema_version"] = 3
+        with open(manifest_path, "w") as f:
+            json.dump(legacy_manifest, f)
+
+        # Direct restore rejects the stale v3 manifest without deleting `weight`.
+        direct_target, direct_loader = build_model()
+        with self.assertRaisesRegex(RuntimeError, "schema_version"):
+            self.loader.restore_snapshot(direct_target, torch.device("cpu"), fingerprint=fingerprint)
+        self.assertIn("weight", direct_target.linear._parameters)
+        self.assertIs(direct_target.linear.weight.weight_loader, direct_loader)
+
+        # load_model invalidates the stale v3 snapshot, falls back to fresh load + PWAL,
+        # regenerates a v4 manifest, and preserves `linear.weight` on fallback & next restore.
+        self.loader._config = BigTensorConfig(
+            fast_restore=True,
+            checkpoint_path=self._tmpdir,
+            bulk_h2d=True,
+            bulk_chunk_mb=1,
+        )
+        created: list[torch.nn.Module] = []
+        loaders: list[object] = []
+        processed: list[torch.nn.Module] = []
+
+        def fake_initialize_model(**kwargs):
+            model, weight_loader = build_model()
+            created.append(model)
+            loaders.append(weight_loader)
+            return model
+
+        def fake_process(model, _model_config, _target_device):
+            processed.append(model)
+            move_parameter(model.linear, "weight", "weight_packed")
+            model.linear.weight_packed.data = packed.clone()
+            model.linear.weight_packed.__dict__.pop("retired", None)
+
+        with (
+            patch(
+                "vllm_ascend.model_loader.bigtensorloader.bigtensorloader.initialize_model",
+                side_effect=fake_initialize_model,
+            ),
+            patch(
+                "vllm_ascend.model_loader.bigtensorloader.bigtensorloader.process_weights_after_loading",
+                side_effect=fake_process,
+            ),
+            patch.object(BigTensorLoader, "load_weights", return_value=None),
+        ):
+            fallback_model = self.loader.load_model(vllm_config, model_config)
+            deadline = time.monotonic() + 10
+            while not os.path.exists(manifest_path) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(os.path.exists(manifest_path))
+            with open(manifest_path) as f:
+                regenerated = json.load(f)
+            restored_model = self.loader.load_model(vllm_config, model_config)
+
+        self.assertEqual(len(created), 3)
+        self.assertEqual(processed, [created[1]])
+        self.assertEqual(regenerated["schema_version"], 4)
+        self.assertEqual(regenerated["removed_params"], [])
+        self.assertTrue(regenerated["tensors"]["linear.weight_packed"]["same_param"])
+        self.assertEqual(regenerated["tensors"]["linear.weight_packed"]["alias_of"], "linear.weight")
+
+        for model, expected_loader in ((fallback_model, loaders[1]), (restored_model, loaders[2])):
+            named = dict(model.named_parameters(remove_duplicate=False))
+            self.assertIn("linear.weight", named)
+            self.assertIn("linear.weight_packed", named)
+            self.assertIs(model.linear.weight, model.linear.weight_packed)
+            self.assertIs(model.linear.weight.weight_loader, expected_loader)
+            self.assertEqual(model.linear.weight.runtime_name, "weight_packed")
+            self.assertEqual(kernel_parameters(model.linear), {"weight_packed": model.linear.weight_packed})
+            self.assertTrue(torch.equal(model.linear.weight_packed.data, packed))
 
 
 if __name__ == "__main__":

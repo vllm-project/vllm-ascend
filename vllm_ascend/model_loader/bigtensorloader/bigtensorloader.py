@@ -54,8 +54,11 @@ class BigTensorLoader(BigTensorDefaultLoader):
     # Manifest schema this loader writes and restores. v3 adds: container
     # capture (module/attr/path chains + container defs), alias dedup
     # (alias_of) so tied weights persist once, and per-tensor spot hashes
-    # for small tensors. Older snapshots are rejected and regenerated.
-    _SCHEMA_VERSION = 3
+    # for small tensors. v4 adds: parameter lifecycle metadata (same_param,
+    # retired, runtime_name) and keeps empty parameters (data_ptr() == 0)
+    # distinct so pre-change snapshots that dropped renamed/consumed params
+    # are invalidated. Older snapshots are rejected and regenerated.
+    _SCHEMA_VERSION = 4
 
     # Tensors up to this size get a per-tensor sha256 in the manifest, checked
     # on restore even in "size" verify mode. Small tensors are exactly the
@@ -961,9 +964,10 @@ class BigTensorLoader(BigTensorDefaultLoader):
             raise RuntimeError(
                 f"snapshot restore: unsupported manifest schema_version={schema} "
                 f"(expected {self._SCHEMA_VERSION}). The snapshot at "
-                f"{os.path.dirname(manifest_path)} predates container capture "
-                f"and alias dedup; it will be deleted and regenerated from a "
-                f"fresh load."
+                f"{os.path.dirname(manifest_path)} predates the current schema "
+                f"(container capture, alias dedup, and parameter lifecycle "
+                f"metadata); it will be deleted and regenerated from a fresh "
+                f"load."
             )
         self._check_fingerprint(manifest.get("fingerprint"), fingerprint, manifest_path)
 

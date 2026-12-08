@@ -6,5 +6,6 @@ entries:
       and W8A8 MXFP8 MoE) dropping renamed or consumed checkpoint parameters or
       moving native FP8 weight storage during online weight reloads, and fixed
       BigTensorLoader snapshot restore losing parameter aliases, empty-parameter
-      isolation, or retired-parameter state across roundtrips. No configuration
-      changes are required.
+      isolation, or retired-parameter state across roundtrips. Existing v3
+      BigTensorLoader snapshots are automatically invalidated and regenerated as
+      v4 on the next startup; no configuration changes are required.
