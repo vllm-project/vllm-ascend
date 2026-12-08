@@ -41,6 +41,7 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.attention.context_parallel.sfa_dcp_utils import get_sfa_pcp_global_metadata
 from vllm_ascend.attention.utils import (
+    KVCacheRuntimeShapes,
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
 )
@@ -790,6 +791,25 @@ class AscendQSABackend(UpstreamQSABackend):  # type: ignore[valid-type, misc]
     def get_builder_cls() -> type[AscendQSAMetadataBuilder]:
         return AscendQSAMetadataBuilder
 
+    @staticmethod
+    def get_runtime_shapes_and_dtypes(
+        spec: AttentionSpec,
+        num_blocks: int,
+        kernel_block_size: int | None = None,
+    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
+        """Describe the two logical [B, H, N, C] K/V views used by GBSA."""
+        block_size = GBSA_PAGE_SIZE if kernel_block_size is None else kernel_block_size
+        if block_size != GBSA_PAGE_SIZE or spec.block_size % block_size:
+            raise ValueError("QSA manager blocks must split into 128-token kernel pages")
+        if spec.head_size != spec.head_size_v:
+            raise ValueError("QSA page-major K/V slots require symmetric head sizes")
+        pages = spec.block_size // block_size
+        pair_bytes = 2 * block_size * spec.num_kv_heads * spec.head_size * get_dtype_size(spec.dtype)
+        if spec.page_size_bytes != pages * pair_bytes:
+            raise ValueError("QSA manager pages must contain contiguous kernel K/V pairs")
+        shape = (num_blocks * pages, spec.num_kv_heads, block_size, spec.head_size)
+        return (shape, shape), (spec.dtype, spec.dtype)
+
     @classmethod
     def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
         """Store main K/V in two page-major slots of one descriptor page."""
@@ -806,10 +826,20 @@ class AscendQSABackend(UpstreamQSABackend):  # type: ignore[valid-type, misc]
 
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
-        return (KVCacheLayout.BLNHC, KVCacheLayout.BLHNC)
+        return (KVCacheLayout.LBNHC,)
 
 
-class AscendQSACompressedKeyBackend(QSAIndexerBackend):
+class AscendQSAIndexerBackend(QSAIndexerBackend):
+    """Describe key-only raw rings and compressed pages for Ascend QSA."""
+
+    uses_descriptor_cache_view = True
+
+    @classmethod
+    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
+        return (KVCacheLayout.LBNHC, KVCacheLayout.BLNHC)
+
+
+class AscendQSACompressedKeyBackend(AscendQSAIndexerBackend):
     selects_kernel_blocks_per_attention_group = True
 
     @staticmethod
@@ -860,12 +890,8 @@ upstream_indexer.QSACompressedKeyCache = AscendQSACompressedKeyCache
 upstream_qsa.QSAIndexer = AscendQSAIndexer
 upstream_qsa.Qwen4ExpQSAImpl = AscendQSAImpl  # type: ignore[attr-defined]
 upstream_qsa.Qwen4ExpQSABackend = AscendQSABackend  # type: ignore[attr-defined]
-
-
-# Indexer-cache descriptors use the same block-outermost layout as main QSA KV.
-# Their physical block stride is honored by the runner, so no compact copy is
-# required before LightningIndexer or the Triton QSA selector consumes them.
-QSAIndexerBackend.uses_descriptor_cache_view = True
+qsa_indexer.QSAIndexerBackend = AscendQSAIndexerBackend
+QSAIndexerBackend = AscendQSAIndexerBackend
 
 # The indexer module selects its Triton metadata builder at import time. The
 # upstream kernel uses CUDA PDL intrinsics, so Ascend uses the Torch path.
@@ -922,7 +948,7 @@ class AscendPCPQSAIndexerMetadataBuilder(QSAIndexerMetadataBuilder):
         return metadata
 
 
-class AscendPCPQSAIndexerBackend(QSAIndexerBackend):
+class AscendPCPQSAIndexerBackend(AscendQSAIndexerBackend):
     @classmethod
     def supports_pcp(cls) -> bool:
         return True

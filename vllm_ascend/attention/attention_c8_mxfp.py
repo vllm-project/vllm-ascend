@@ -36,6 +36,7 @@ from vllm.v1.attention.backend import (  # type: ignore
     AttentionCGSupport,
     AttentionLayer,
 )
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackend,
@@ -44,6 +45,7 @@ from vllm_ascend.attention.attention_v1 import (
     AscendMetadata,
 )
 from vllm_ascend.attention.utils import (
+    KVCacheRuntimeShapes,
     is_dcp_enabled,
     is_pcp_enabled,
     notify_kv_cache_written,
@@ -58,7 +60,7 @@ if TYPE_CHECKING:
 # KV cache MXFP8 scale layouts, PA_NZ flavor (QFA layout_kv="PA_NZ"; golden
 # reference: quant_flash_attn_golden.py "PA_NZ: fp8=[Bn,N,D//32,Bs,32],
 # Kscale=[Bn,N,Bs//16,D//64,16,2], Vscale=[Bn,N,D//16,Bs//64,16,2]"). The
-# One kernel block owns [K | K_scale | V | V_scale | padding]. All four
+# One kernel block owns [K | V | K_scale | V_scale | padding]. All four
 # views share the physical block pitch. Scale tensors retain their own
 # six-dimensional shape; operator stride support requires NPU validation.
 # The trailing 2 stores even/odd 32-element MX scale groups.
@@ -164,14 +166,14 @@ def mxfp_kv_page_size_bytes(
 
 
 def mxfp_packet_section_sizes(num_kv_heads: int, block_size: int, k_dim: int, v_dim: int) -> tuple[int, int, int, int]:
-    """Byte sizes in physical order: K, K_scale, V, V_scale."""
+    """Byte sizes in physical order: K, V, K_scale, V_scale."""
     if num_kv_heads <= 0:
         raise ValueError("MXFP cache requires at least one KV head.")
     mxfp_v_scale_cache_shape(1, block_size, num_kv_heads, v_dim)
     return (
         num_kv_heads * block_size * k_dim,
-        mxfp_k_scale_page_bytes(num_kv_heads, block_size, k_dim),
         num_kv_heads * block_size * v_dim,
+        mxfp_k_scale_page_bytes(num_kv_heads, block_size, k_dim),
         mxfp_v_scale_page_bytes(num_kv_heads, block_size, v_dim),
     )
 
@@ -180,12 +182,38 @@ def mxfp_packet_size_bytes(num_kv_heads: int, block_size: int, k_dim: int, v_dim
     return sum(mxfp_packet_section_sizes(num_kv_heads, block_size, k_dim, v_dim))
 
 
+def mxfp_packet_shapes_and_dtypes(
+    num_kernel_blocks: int,
+    num_kv_heads: int,
+    k_dim: int,
+    v_dim: int,
+    block_size: int,
+) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
+    """Describe the PA_NZ packet in physical K, V, K scale, V scale order."""
+    if num_kv_heads <= 0:
+        raise ValueError("MXFP cache requires at least one KV head.")
+    if k_dim <= 0 or k_dim % MXFP_KV_NZ_DIM_FRAG:
+        raise ValueError(f"MXFP K head_dim must be a positive multiple of {MXFP_KV_NZ_DIM_FRAG}, got {k_dim}.")
+    prefix = (num_kernel_blocks, num_kv_heads)
+    shapes = (
+        (*prefix, k_dim // MXFP_KV_NZ_DIM_FRAG, block_size, MXFP_KV_NZ_DIM_FRAG),
+        (*prefix, v_dim // MXFP_KV_NZ_DIM_FRAG, block_size, MXFP_KV_NZ_DIM_FRAG),
+        mxfp_k_scale_cache_shape(num_kernel_blocks, block_size, num_kv_heads, k_dim),
+        mxfp_v_scale_cache_shape(num_kernel_blocks, block_size, num_kv_heads, v_dim),
+    )
+    return shapes, (torch.float8_e4m3fn, torch.float8_e4m3fn, torch.uint8, torch.uint8)
+
+
 def mxfp_cache_spec(spec: "AttentionSpec") -> "AttentionSpec":
     """Budget scales through upstream state_content_bytes, preserving real D."""
     k_dim, v_dim = spec.head_size, spec.head_size_v
     if spec.tokens_per_state != 1 or spec.num_heads != spec.num_kv_heads:
         raise ValueError("MXFP cache requires one stored state per token and one slot per KV head.")
-    mxfp_packet_section_sizes(spec.num_kv_heads, spec.block_size, k_dim, v_dim)
+    if spec.num_kv_heads <= 0:
+        raise ValueError("MXFP cache requires at least one KV head.")
+    validate_mxfp_k_scale_head_dim(k_dim)
+    if v_dim <= 0 or v_dim % MXFP_KV_NZ_DIM_FRAG:
+        raise ValueError(f"MXFP V head_dim must be a positive multiple of {MXFP_KV_NZ_DIM_FRAG}, got {v_dim}.")
     result = replace(
         spec, dtype=torch.float8_e4m3fn, state_content_bytes=k_dim + v_dim + (k_dim + v_dim) // MXFP8_GROUP_SIZE
     )
@@ -209,19 +237,13 @@ def mxfp_paged_cache_views(
         raise ValueError("MXFP raw cache must be a contiguous 1-D int8 view.")
     if num_kernel_blocks <= 0:
         raise ValueError("MXFP cache requires at least one kernel block.")
-    k_bytes, ks_bytes, v_bytes, vs_bytes = mxfp_packet_section_sizes(num_kv_heads, block_size, k_dim, v_dim)
-    payload_bytes = k_bytes + ks_bytes + v_bytes + vs_bytes
+    k_bytes, v_bytes, ks_bytes, vs_bytes = mxfp_packet_section_sizes(num_kv_heads, block_size, k_dim, v_dim)
+    payload_bytes = k_bytes + v_bytes + ks_bytes + vs_bytes
     pitch = payload_bytes if page_stride_bytes is None else page_stride_bytes
     if pitch < payload_bytes or raw_tensor.numel() < num_kernel_blocks * pitch:
         raise ValueError("MXFP raw cache or physical page pitch is smaller than the payload.")
-    shapes = (
-        (num_kernel_blocks, num_kv_heads, k_dim // MXFP_KV_NZ_DIM_FRAG, block_size, MXFP_KV_NZ_DIM_FRAG),
-        (num_kernel_blocks, num_kv_heads, v_dim // MXFP_KV_NZ_DIM_FRAG, block_size, MXFP_KV_NZ_DIM_FRAG),
-        mxfp_k_scale_cache_shape(num_kernel_blocks, block_size, num_kv_heads, k_dim),
-        mxfp_v_scale_cache_shape(num_kernel_blocks, block_size, num_kv_heads, v_dim),
-    )
-    offsets = (0, k_bytes + ks_bytes, k_bytes, k_bytes + ks_bytes + v_bytes)
-    dtypes = (torch.float8_e4m3fn, torch.float8_e4m3fn, torch.uint8, torch.uint8)
+    shapes, dtypes = mxfp_packet_shapes_and_dtypes(num_kernel_blocks, num_kv_heads, k_dim, v_dim, block_size)
+    offsets = (0, k_bytes, k_bytes + v_bytes, k_bytes + v_bytes + ks_bytes)
     views = []
     for shape, offset, dtype in zip(shapes, offsets, dtypes):
         # All elements are one byte. as_strided uses an absolute storage offset,
@@ -233,25 +255,6 @@ def mxfp_paged_cache_views(
             )
         )
     return tuple(views)
-
-
-def mxfp_cache_views_for_spec(raw_tensor: torch.Tensor, spec: "AttentionSpec", kernel_block_size: int):
-    """Translate scheduler pages (including padding) into kernel block views."""
-    if kernel_block_size <= 0 or spec.block_size % kernel_block_size:
-        raise ValueError("MXFP scheduler block must contain a whole number of kernel blocks.")
-    ratio = spec.block_size // kernel_block_size
-    page_bytes = spec.page_size_bytes
-    if page_bytes % ratio or raw_tensor.numel() % page_bytes:
-        raise ValueError("MXFP raw allocation and physical pitch must contain whole pages.")
-    return mxfp_paged_cache_views(
-        raw_tensor,
-        raw_tensor.numel() // page_bytes * ratio,
-        spec.num_kv_heads,
-        spec.head_size,
-        spec.head_size_v,
-        kernel_block_size,
-        page_stride_bytes=page_bytes // ratio,
-    )
 
 
 def scatter_mxfp_pa_nz_kv_cache(
@@ -387,6 +390,30 @@ class AscendC8MXFPAttentionBackend(AscendAttentionBackend):
     hybrid BF16 models (e.g. Qwen3.5/3.6 linear-attention mixes) use its
     128-token logical block layout when reshaping their KV cache.
     """
+
+    @classmethod
+    def customize_spec(cls, spec: "AttentionSpec") -> "AttentionSpec":
+        return mxfp_cache_spec(spec)
+
+    @classmethod
+    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
+        return (KVCacheLayout.LBHNC,)
+
+    @classmethod
+    def get_runtime_shapes_and_dtypes(
+        cls,
+        spec: "AttentionSpec",
+        num_blocks: int,
+        kernel_block_size: int | None = None,
+    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
+        """Describe the four PA_NZ components in physical [K, V, K_scale, V_scale] order."""
+        block_size = spec.block_size if kernel_block_size is None else kernel_block_size
+        if block_size <= 0 or spec.block_size % block_size:
+            raise ValueError("Attention kernel block size must divide the manager block size.")
+        runtime_blocks = num_blocks * (spec.block_size // block_size)
+        return mxfp_packet_shapes_and_dtypes(
+            runtime_blocks, spec.num_kv_heads, spec.head_size, spec.head_size_v, block_size
+        )
 
     @staticmethod
     def get_impl_cls() -> type["AscendC8MXFPAttentionBackendImpl"]:

@@ -97,7 +97,7 @@ class KVPPConfig:
 
     @classmethod
     def from_vllm_config(cls, vllm_config: VllmConfig) -> KVPPConfig:
-        additional_config = vllm_config.additional_config or {}
+        additional_config = getattr(vllm_config, "additional_config", None) or {}
         enabled = validate_additional_config_bool(
             additional_config.get("enable_kvpp", False), "additional_config.enable_kvpp"
         )

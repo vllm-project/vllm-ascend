@@ -1,6 +1,7 @@
 from collections.abc import Sequence
 
 import torch
+import vllm.models.qwen4_exp.common.qsa_indexer as qsa_indexer  # type: ignore[import-not-found]
 from vllm.model_executor.layers.attention import Attention
 from vllm.v1.worker.utils import defaultdict, extract_layer_index
 
@@ -52,8 +53,7 @@ def bind_kv_cache(
             runner_kv_caches.append(kv_caches[layer_name])
 
     # Bind kv_caches to forward context
-    for layer_name, kv_cache in (layer_kv_caches or kv_caches).items():
-        forward_context[layer_name].kv_cache = kv_cache
+    bind_kv_cache_to_layers(layer_kv_caches or kv_caches, forward_context, num_attn_module, kv_cache_groups)
 
 
 def bind_kv_cache_to_layers(
@@ -70,7 +70,12 @@ def bind_kv_cache_to_layers(
     allocates per-layer (k, v) tuples, so assign the raw allocation directly,
     matching the Ascend bind_kv_cache patch above.
     """
-    unpacking_layers = (DeepseekV41CacheLayer, AscendStep5CSATailRing, AscendStep5SparseSummaryCacheLayer)
+    unpacking_layers = (
+        DeepseekV41CacheLayer,
+        AscendStep5CSATailRing,
+        AscendStep5SparseSummaryCacheLayer,
+        qsa_indexer._QSAIndexerCache,
+    )
     for layer_name, kv_cache in kv_caches.items():
         layer = forward_context[layer_name]
         if isinstance(layer, unpacking_layers):

@@ -379,14 +379,15 @@ def test_mrv2_unified_pool_preserves_slot_layout(runtime, monkeypatch, block_siz
         assert backing.data_ptr() % (2 * 1024 * 1024) == 0
     placements = {d.layers[0]: d for d in planned.kv_cache_tensors}
     for name, cache in caches.items():
-        expected_type = tuple if getattr(layer_specs[name], "scale_dim", 0) else torch.Tensor
-        assert isinstance(cache, expected_type)
+        assert isinstance(cache, tuple)
+        assert len(cache) == (2 if getattr(layer_specs[name], "scale_dim", 0) else 1)
         layers[name].bind_kv_cache(cache)
-        assert layers[name].kv_cache is cache
-        first = cache[0] if isinstance(cache, tuple) else cache
+        expected_type = tuple if getattr(layer_specs[name], "scale_dim", 0) else torch.Tensor
+        assert isinstance(layers[name].kv_cache, expected_type)
+        first = cache[0]
         assert first.untyped_storage().data_ptr() == backing.untyped_storage().data_ptr()
         assert first.data_ptr() - backing.data_ptr() == placements[name].offset
-    views = caches
+    views = {name: layer.kv_cache for name, layer in layers.items()}
     assert views[folded].stride(0) * views[folded].element_size() == placements[folded].block_stride
     views[folded][1].fill_(7)
     assert torch.count_nonzero(views[long_kv]) == 0

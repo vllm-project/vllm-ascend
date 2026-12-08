@@ -246,9 +246,17 @@ def test_packed_qsa_gdn_pages_restore_disjoint_live_block_ids(backend_name):
     """Restore actual shared-page views without touching another live owner."""
     import torch
     from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec
+    from vllm.v1.worker.utils import AttentionGroup
 
+    from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionBackend
     from vllm_ascend.core.kv_cache_compat import CircularBufferSpec
-    from vllm_ascend.models.qwen4_exp.cache_config import build_qwen4_kv_cache_layout, make_slab_view
+    from vllm_ascend.models.qwen4_exp.cache_config import (
+        get_qwen4_exp_kv_cache_config,
+        get_qwen4_exp_pool_bytes_per_block,
+    )
+    from vllm_ascend.models.qwen4_exp.ple import AscendPCPPLEBackend
+    from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend, AscendQSAIndexerBackend
+    from vllm_ascend.worker.v2.attn_utils import create_kv_cache_runtime_views
 
     main = FullAttentionSpec(block_size=128, num_kv_heads=1, head_size=8, head_size_v=8, dtype=torch.float16)
     raw = CircularBufferSpec(block_size=8, num_kv_heads=1, head_size=4, head_size_v=0, dtype=torch.float16)
@@ -263,37 +271,41 @@ def test_packed_qsa_gdn_pages_restore_disjoint_live_block_ids(backend_name):
         KVCacheGroupSpec(["model.ple"], ple),
     ]
     blocks = 5
-    layout = build_qwen4_kv_cache_layout(groups, blocks)
-    private_offset = layout.slot_backing_size + 64
-    size = private_offset + blocks * 16 + 64
+    runtime_cfg = SimpleNamespace(cache_config=SimpleNamespace(prefix_cache_retention_interval=None))
+    kv_cache_config = get_qwen4_exp_kv_cache_config(runtime_cfg, groups, 10**9, num_blocks=blocks)
+    assert kv_cache_config is not None
+    pool_bytes = get_qwen4_exp_pool_bytes_per_block(groups)
+    assert pool_bytes is not None
+    size = blocks * pool_bytes
     source, destination = (np.full(size, 90, dtype=np.uint8) for _ in range(2))
+    attn_groups = [
+        AttentionGroup(AscendQSABackend, ["model.layers.0.self_attn.attn"], main, 0),
+        AttentionGroup(AscendQSAIndexerBackend, ["model.layers.0.self_attn.indexer.raw_key_cache"], raw, 1),
+        AttentionGroup(
+            AscendQSAIndexerBackend, ["model.layers.0.self_attn.indexer.compressed_key_cache"], compressed, 2
+        ),
+        AttentionGroup(AscendGDNAttentionBackend, ["model.layers.1.linear_attn"], gdn, 3),
+        AttentionGroup(AscendPCPPLEBackend, ["model.ple"], ple, 4),
+    ]
 
     def views(array):
         backing = torch.from_numpy(array)
-
-        def view(dtype, shape, offset, stride=None):
-            return make_slab_view(
-                backing,
-                dtype=dtype,
-                num_blocks=blocks,
-                item_shape=shape,
-                storage_offset=offset,
-                block_stride=stride,
-            )
-
-        shared = layout.region("r0")
+        runtime = create_kv_cache_runtime_views(
+            kv_cache_config,
+            backing,
+            attn_groups,
+            [128, 8, 128, 128, 128],
+            {},
+        )
         return {
             0: [
-                view(torch.float16, (128, 1, 8), 0, shared.block_stride),
-                view(torch.float16, (128, 1, 8), 2048, shared.block_stride),
-                view(torch.float16, (32, 1, 4), layout.region("r5").offset),
+                runtime["model.layers.0.self_attn.attn"][0],
+                runtime["model.layers.0.self_attn.attn"][1],
+                runtime["model.layers.0.self_attn.indexer.compressed_key_cache"],
             ],
-            1: [view(torch.float16, (8, 1, 4), layout.region("r4").offset)],
-            2: [
-                view(torch.float16, (2, 4), layout.region("r1").offset, shared.block_stride),
-                view(torch.float32, (4, 4), layout.region("r2").offset, shared.block_stride),
-            ],
-            3: [view(torch.float16, (2, 4), private_offset)],
+            1: [runtime["model.layers.0.self_attn.indexer.raw_key_cache"]],
+            2: list(runtime["model.layers.1.linear_attn"]),
+            3: list(runtime["model.ple"]),
         }
 
     source_views, target_views = views(source), views(destination)

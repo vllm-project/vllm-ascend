@@ -407,8 +407,9 @@ def test_glm_with_full_attention_draft_uses_unified_pool(head_size_v, kernel_blo
     expected_blocks = 3 * (4 // kernel_block_size)
     assert draft_k.shape == (expected_blocks, kernel_block_size, 2, 8)
     assert draft_v.shape == (expected_blocks, kernel_block_size, 2, head_size_v)
-    assert draft_k.is_contiguous() and draft_v.is_contiguous()
-    assert draft_v.data_ptr() == draft_k.data_ptr() + draft_k.nbytes
+    assert draft_k[0].is_contiguous() and draft_v[0].is_contiguous()
+    assert draft_v.data_ptr() == draft_k.data_ptr() + draft_k[0].nbytes
+    assert draft_k.stride(0) * draft_k.element_size() == draft_k[0].nbytes + draft_v[0].nbytes
 
     snapshot = raw.clone()
     for name, parts in caches.items():
@@ -517,7 +518,7 @@ def test_glm_with_flash_attention_draft_uses_unified_pool(
 @pytest.mark.parametrize(
     "scenario",
     [
-        "kimi_linear",
+        "deepseek_v3",
         "glm5_next_text",
         "store_on_host",
         "kvpp",
@@ -529,7 +530,9 @@ def test_glm_with_flash_attention_draft_uses_unified_pool(
 def test_specialized_or_incompatible_layouts_route_to_legacy_allocator(monkeypatch, scenario):
     from vllm.model_executor.models.extract_hidden_states import CacheOnlyAttentionBackend
 
-    model_type = scenario if scenario in ("kimi_linear", "glm5_next_text") else "glm_moe_dsa"
+    from vllm_ascend.attention import fa_v1
+
+    model_type = scenario if scenario in ("deepseek_v3", "glm5_next_text") else "glm_moe_dsa"
     layout = KVCacheLayout.BLHNC if scenario == "blhnc_non_dense_main" else KVCacheLayout.LBNHC
     runtime = _make_glm_runtime(model_type=model_type, layout=layout, enable_kvpp=(scenario == "kvpp"))
     main = AscendMLAAttentionSpec(
@@ -562,7 +565,11 @@ def test_specialized_or_incompatible_layouts_route_to_legacy_allocator(monkeypat
             get_attn_backend=lambda name=name, spec=spec: (
                 CacheOnlyAttentionBackend
                 if scenario == "unmigrated_draft_backend" and name == "draft.0"
-                else (AscendAttentionBackend if isinstance(spec, FullAttentionSpec) else AscendSFABackend)
+                else (
+                    fa_v1.AscendFlashAttentionBackend
+                    if scenario == "padded_overlay_draft" and name == "draft.0"
+                    else (AscendSFABackend if isinstance(spec, AscendMLAAttentionSpec) else AscendAttentionBackend)
+                )
             ),
             num_heads=1,
         )
@@ -755,18 +762,14 @@ def test_mooncake_asymmetric_kvpp_prefill_to_unified_decode(monkeypatch, li_c4, 
         assert torch.all(scale[:dst_block].view(torch.uint8) == 33)
 
 
-def test_ascend_attention_runtime_shapes_rejects_subclasses_and_hnd(monkeypatch):
-    import vllm.envs as envs_vllm
-
+def test_ascend_attention_runtime_shapes_rejects_subclasses_and_supports_hnd():
     class _DerivedAttentionBackend(AscendAttentionBackend):
         pass
 
     spec = FullAttentionSpec(block_size=4, num_kv_heads=2, head_size=8, dtype=torch.float16)
     with pytest.raises(NotImplementedError, match="does not implement unified runtime shapes"):
-        _DerivedAttentionBackend.get_runtime_shapes(spec, 3, None)
-    monkeypatch.setattr(envs_vllm, "VLLM_KV_CACHE_LAYOUT", "LBHNC")
-    with pytest.raises(ValueError, match="HND layout"):
-        AscendAttentionBackend.get_runtime_shapes(spec, 3, None)
+        _DerivedAttentionBackend.get_runtime_shapes_and_dtypes(spec, 3)
+    assert AscendAttentionBackend.supported_kv_cache_layouts() == (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC)
 
 
 def test_ascend_store_asymmetric_kvpp_prefill_matches_unified_decode_segments():

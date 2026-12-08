@@ -29,6 +29,7 @@ from vllm.v1.attention.backend import (
     max_decode_query_len,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.dsa_v1 import (
@@ -1942,21 +1943,17 @@ class DeepseekV41CacheBackend(AttentionBackend):
         return num_blocks, block_size, num_kv_heads, head_size
 
     @classmethod
-    def get_runtime_shapes(
-        cls,
-        spec: AttentionSpec,
-        num_blocks: int,
-        layout: Any,
-        kernel_block_size: int | None = None,
-    ) -> KVCacheRuntimeShapes:
-        """Expose NHD data/scale pages, including packed A5 byte widths."""
-        return AscendDSABackend.get_runtime_shapes(spec, num_blocks, layout, kernel_block_size)
+    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
+        return AscendDSABackend.supported_kv_cache_layouts()
 
     @staticmethod
-    def wrap_kv_cache_views(
-        components: list[torch.Tensor],
-    ) -> torch.Tensor | tuple[torch.Tensor, ...]:
-        return components[0] if len(components) == 1 else tuple(components)
+    def get_runtime_shapes_and_dtypes(
+        spec: AttentionSpec,
+        num_blocks: int,
+        kernel_block_size: int | None = None,
+    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
+        """Expose NHD data/scale pages, including packed A5 byte widths."""
+        return AscendDSABackend.get_runtime_shapes_and_dtypes(spec, num_blocks, kernel_block_size)
 
 
 class _DeepseekV41RoleBackend(DeepseekV41CacheBackend):
@@ -2004,6 +2001,8 @@ class DeepseekV41CacheLayer(nn.Module, AttentionLayerBase):
 
     def bind_kv_cache(self, kv_cache: torch.Tensor | tuple[torch.Tensor, ...]) -> None:
         """Bind a single cache view or a tuple of component views."""
+        if isinstance(kv_cache, tuple) and len(kv_cache) == 1:
+            kv_cache = kv_cache[0]
         self.kv_cache = kv_cache
 
     def get_kv_cache_spec(self, vllm_config):

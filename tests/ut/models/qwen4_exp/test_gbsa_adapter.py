@@ -9,21 +9,45 @@ import torch
 from tests.ut.models.qwen4_exp.test_gbsa_preparation import load_cpu_preparation
 
 
-def _load_cache_views():
-    import math
+def _make_qsa_kernel_page_cache(
+    backing: torch.Tensor,
+    *,
+    dtype: torch.dtype,
+    num_blocks: int,
+    manager_block_size: int,
+    kernel_block_size: int,
+    num_kv_heads: int,
+    head_size: int,
+    head_size_v: int,
+    storage_offset: int,
+    block_stride: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    from vllm.v1.kv_cache_interface import FullAttentionSpec
 
-    source = Path(__file__).resolve().parents[4] / "vllm_ascend/models/qwen4_exp/cache_config.py"
-    module = ast.parse(source.read_text())
-    names = {"make_slab_view", "make_qsa_kernel_page_cache"}
-    module.body = [node for node in module.body if isinstance(node, ast.FunctionDef) and node.name in names]
-    namespace = {
-        "torch": torch,
-        "prepare_qsa_gbsa_inputs": load_cpu_preparation(),
-        "math": math,
-        "get_dtype_size": lambda dtype: torch.empty((), dtype=dtype).element_size(),
-    }
-    exec(compile(module, str(source), "exec"), namespace)
-    return namespace
+    from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend
+    from vllm_ascend.worker.v2.attn_utils import create_cache_component_views
+
+    del head_size_v
+    spec = FullAttentionSpec(
+        block_size=manager_block_size,
+        num_kv_heads=num_kv_heads,
+        head_size=head_size,
+        dtype=dtype,
+    )
+    (k_shape, v_shape), dtypes = AscendQSABackend.get_runtime_shapes_and_dtypes(
+        spec, num_blocks, kernel_block_size=kernel_block_size
+    )
+    # LBNHC view_order=(0, 2, 1, 3): [B, N, H, C]
+    lbnhc_shapes = tuple((shape[0], shape[2], shape[1], shape[3]) for shape in (k_shape, v_shape))
+    ratio = manager_block_size // kernel_block_size
+    assert block_stride % ratio == 0
+    raw = backing[storage_offset:]
+    k_view, v_view = create_cache_component_views(raw, lbnhc_shapes, dtypes, block_stride // ratio)
+    return k_view, v_view
+
+
+def _load_cache_views():
+    return {"make_qsa_kernel_page_cache": _make_qsa_kernel_page_cache}
 
 
 @pytest.mark.parametrize("group_ids", [(0, 1), (31, 32), (95, 96)])

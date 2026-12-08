@@ -1298,3 +1298,26 @@ class TestAscendAttentionBackendImpl(TestBase):
         mock_reshape_and_cache.assert_called_once()
 
         assert output.shape == (10, 8, 64)
+
+    def test_use_bnsd_kv_cache_tracks_resolved_layout_and_override(self):
+        from vllm.v1.kv_cache_layout import KVCacheLayout
+
+        impl = AscendAttentionBackendImpl.__new__(AscendAttentionBackendImpl)
+        self.assertFalse(impl.use_bnsd_kv_cache)
+
+        resolved = [KVCacheLayout.LBHNC]
+        impl.vllm_config = SimpleNamespace(
+            cache_config=SimpleNamespace(get_resolved_kv_cache_layout=lambda: resolved[0])
+        )
+        self.assertTrue(impl.use_bnsd_kv_cache)
+
+        resolved[0] = KVCacheLayout.LBNHC
+        self.assertFalse(impl.use_bnsd_kv_cache)
+
+        resolved[0] = None
+        self.assertFalse(impl.use_bnsd_kv_cache)
+
+        impl.use_bnsd_kv_cache = True
+        self.assertTrue(impl.use_bnsd_kv_cache)
+        impl.use_bnsd_kv_cache = False
+        self.assertFalse(impl.use_bnsd_kv_cache)

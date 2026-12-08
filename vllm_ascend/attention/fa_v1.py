@@ -4,7 +4,7 @@
 """Device-length CANN FlashAttn for A5 V2 drafts."""
 
 from dataclasses import dataclass, replace
-from typing import Any, cast
+from typing import ClassVar, cast
 
 import torch
 import torch.nn.functional as F
@@ -144,19 +144,19 @@ class AscendFlashAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
 
 
 class AscendFlashAttentionBackend(AscendAttentionBackend):
+    uses_contiguous_cache_components: ClassVar[bool] = True
+
     @classmethod
-    def get_runtime_shapes(
+    def get_runtime_shapes_and_dtypes(
         cls,
         spec: AttentionSpec,
         num_blocks: int,
-        layout: Any,
         kernel_block_size: int | None = None,
-    ) -> KVCacheRuntimeShapes:
+    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
         """Describe FlashAttn K/V components using AscendAttentionBackend's dense layout."""
-        return AscendAttentionBackend.get_runtime_shapes(
+        return AscendAttentionBackend.get_runtime_shapes_and_dtypes(
             spec,
             num_blocks,
-            layout,
             kernel_block_size=kernel_block_size,
         )
 

@@ -25,7 +25,13 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.attention import dsa_attn_kv_plan, dsa_v1
 from vllm_ascend.attention import utils as attention_utils
-from vllm_ascend.attention.attention_c8_mxfp import mxfp_cache_spec, mxfp_paged_cache_views
+from vllm.v1.kv_cache_layout import KVCacheLayout
+
+from vllm_ascend.attention.attention_c8_mxfp import (
+    AscendC8MXFPAttentionBackend,
+    mxfp_cache_spec,
+    mxfp_paged_cache_views,
+)
 from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackend,
     AscendAttentionBackendImpl,
@@ -1091,7 +1097,7 @@ def test_main_dsv4_materializes_real_planner_geometry_once(monkeypatch):
     assert allocations == [backing_size]
     cache_views: dict[str, torch.Tensor] = {}
     for layer_name, views in caches.items():
-        assert isinstance(views, list) and len(views) == 1
+        assert isinstance(views, tuple) and len(views) == 1
         assert isinstance(views[0], torch.Tensor)
         cache_views[layer_name] = views[0]
     assert len({view.untyped_storage().data_ptr() for view in cache_views.values()}) == 1
@@ -3009,10 +3015,10 @@ def _packed_c8_layout(head_size_v: int = 64):
     return attn_utils.bridge_attention_layout(KVCacheLayerConfig(FullAttentionManager.config(), spec))
 
 
-def _run_get_kv_cache_spec(monkeypatch, vllm_config, spec) -> dict:
+def _run_get_kv_cache_spec(monkeypatch, vllm_config, spec, backend=AscendAttentionBackend) -> dict:
     attn_module = SimpleNamespace(
         is_draft_layer=False,
-        get_attn_backend=lambda: AscendAttentionBackend,
+        get_attn_backend=lambda: backend,
         **_mock_full_cache(spec),
     )
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda _cfg, _type: {"attn": attn_module})
@@ -3021,7 +3027,12 @@ def _run_get_kv_cache_spec(monkeypatch, vllm_config, spec) -> dict:
 
 @pytest.mark.parametrize("head_size_v", [64, 128])
 def test_get_kv_cache_spec_rewrites_c8_mxfp_spec(monkeypatch, head_size_v):
-    spec = _run_get_kv_cache_spec(monkeypatch, _c8_mxfp_vllm_config(), _plain_full_attention_spec(head_size_v))["attn"]
+    spec = _run_get_kv_cache_spec(
+        monkeypatch,
+        _c8_mxfp_vllm_config(),
+        _plain_full_attention_spec(head_size_v),
+        backend=AscendC8MXFPAttentionBackend,
+    )["attn"]
 
     assert spec.dtype == torch.float8_e4m3fn
     # Scales are budgeted through state_content_bytes: K + V + E8M0 groups.
@@ -3040,7 +3051,7 @@ def test_get_kv_cache_spec_keeps_plain_spec_without_mxfp8(monkeypatch):
 
 
 @pytest.mark.parametrize("head_size_v", [64, 128])
-def test_reshape_kv_cache_v2_builds_c8_mxfp_views(monkeypatch, head_size_v):
+def test_allocate_kv_cache_main_builds_c8_mxfp_views(monkeypatch, head_size_v):
     spec = _packed_c8_layout(head_size_v)
     num_blocks = 3
     layer_name = "attn"
@@ -3050,30 +3061,23 @@ def test_reshape_kv_cache_v2_builds_c8_mxfp_views(monkeypatch, head_size_v):
         kv_cache_tensors=[_make_kv_cache_tensor(raw.numel(), [layer_name], spec.page_size_bytes)],
         kv_cache_groups=[KVCacheGroupSpec(layer_names=[layer_name], kv_cache_spec=spec)],
     )
+    layers = {layer_name: SimpleNamespace(get_attn_backend=lambda: AscendC8MXFPAttentionBackend, num_heads=1)}
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: _c8_mxfp_vllm_config())
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_args: layers)
     monkeypatch.setattr(attn_utils, "enable_sfa", lambda _cfg: False)
+    monkeypatch.setattr(attn_utils, "_allocate_int8_cache_tensor", lambda *args, **kwargs: raw)
 
-    reshaped = attn_utils._reshape_kv_cache_v2(
-        attn_groups=[
-            AttentionGroup(
-                backend=AscendAttentionBackend,
-                layer_names=[layer_name],
-                kv_cache_spec=spec,
-                kv_cache_group_id=0,
-            )
-        ],
-        kv_cache_raw_tensors={layer_name: raw},
-        cache_dtype="mxfp8",
-        kernel_block_sizes=[512],
-        shared_kv_cache_layers={},
-        kv_cache_config=kv_cache_config,
+    allocated = attn_utils.allocate_kv_cache_main(
+        kv_cache_config,
+        torch.device("cpu"),
+        KVCacheLayout.LBHNC,
+        [512],
     )
 
-    k, v, k_scale, v_scale = reshaped[layer_name]
+    k, v, k_scale, v_scale = allocated[layer_name]
     assert k.shape == (num_blocks, 2, 64 // 32, 512, 32)
     assert v.shape == (num_blocks, 2, head_size_v // 32, 512, 32)
     assert k.dtype == v.dtype == torch.float8_e4m3fn
-    # One kernel block per page: the dim-0 stride is the packet pitch.
     assert k.stride(0) == spec.page_size_bytes
     assert k_scale.shape == (num_blocks, 2, 512 // 16, 64 // 64, 16, 2)
     assert v_scale.shape == (num_blocks, 2, head_size_v // 16, 512 // 64, 16, 2)
@@ -3082,33 +3086,28 @@ def test_reshape_kv_cache_v2_builds_c8_mxfp_views(monkeypatch, head_size_v):
         assert view.untyped_storage().data_ptr() == raw.untyped_storage().data_ptr()
 
 
-def test_reshape_kv_cache_v2_rejects_split_c8_raw(monkeypatch):
+def test_allocate_kv_cache_main_rejects_mismatched_c8_descriptors(monkeypatch):
     spec = _packed_c8_layout()
     layer_name = "attn"
-    raw = torch.full((spec.page_size_bytes,), 37, dtype=torch.int8)
     kv_cache_config = KVCacheConfig(
         num_blocks=1,
-        kv_cache_tensors=[_make_kv_cache_tensor(raw.numel(), [layer_name], spec.page_size_bytes)],
+        kv_cache_tensors=[
+            _make_kv_cache_tensor(spec.page_size_bytes, [layer_name], spec.page_size_bytes),
+            _make_kv_cache_tensor(spec.page_size_bytes * 2, ["other"], spec.page_size_bytes),
+        ],
         kv_cache_groups=[KVCacheGroupSpec(layer_names=[layer_name], kv_cache_spec=spec)],
     )
+    layers = {layer_name: SimpleNamespace(get_attn_backend=lambda: AscendC8MXFPAttentionBackend, num_heads=1)}
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: _c8_mxfp_vllm_config())
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_args: layers)
     monkeypatch.setattr(attn_utils, "enable_sfa", lambda _cfg: False)
 
-    with pytest.raises(ValueError, match="one combined raw allocation"):
-        attn_utils._reshape_kv_cache_v2(
-            attn_groups=[
-                AttentionGroup(
-                    backend=AscendAttentionBackend,
-                    layer_names=[layer_name],
-                    kv_cache_spec=spec,
-                    kv_cache_group_id=0,
-                )
-            ],
-            kv_cache_raw_tensors={layer_name: (raw, raw.clone())},
-            cache_dtype="mxfp8",
-            kernel_block_sizes=[512],
-            shared_kv_cache_layers={},
-            kv_cache_config=kv_cache_config,
+    with pytest.raises(ValueError, match="share one backing allocation"):
+        attn_utils.allocate_kv_cache_main(
+            kv_cache_config,
+            torch.device("cpu"),
+            KVCacheLayout.LBHNC,
+            [512],
         )
 
 
@@ -4067,3 +4066,95 @@ def test_hisparse_mla_excluded_from_mamba_page_padding(monkeypatch):
     specs = attn_utils.get_kv_cache_spec(config)
     assert specs["layer_1.dense_attn"].page_size_padded == mamba_spec.page_size_bytes
     assert specs["layer_0.hisparse_attn"].page_size_padded is None
+
+
+def test_mamba_spec_dispatches_without_backend_runtime_shapes():
+    from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor, MambaSpec
+    from vllm.v1.worker.utils import AttentionGroup
+
+    class MinimalSSMBackend:
+        @staticmethod
+        def get_name():
+            return "MINIMAL_SSM"
+
+    spec = MambaSpec(block_size=128, shapes=((4, 16), (8, 8)), dtypes=(torch.bfloat16, torch.float32))
+    config = KVCacheConfig(
+        num_blocks=2,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=2 * spec.page_size_bytes,
+                layers=["layer.0"],
+                layer_stride=2 * spec.page_size_bytes,
+                block_stride=spec.page_size_bytes,
+            )
+        ],
+        kv_cache_groups=[],
+    )
+    backing = torch.zeros(2 * spec.page_size_bytes, dtype=torch.int8)
+    for backend in (GDNAttentionBackend, MinimalSSMBackend):
+        caches = attn_utils.create_kv_cache_runtime_views(
+            config,
+            backing,
+            [AttentionGroup(backend, ["layer.0"], spec, 0)],
+            [128],
+            {},
+        )
+        conv, ssm = caches["layer.0"]
+        assert conv.shape == (2, 4, 16) and conv.dtype == torch.bfloat16
+        assert ssm.shape == (2, 8, 8) and ssm.dtype == torch.float32
+
+
+def test_create_kv_cache_runtime_views_rejects_padded_kernel_split_and_block_outermost():
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayout, KVCacheTensor
+    from vllm.v1.worker.utils import AttentionGroup
+
+    spec = FullAttentionSpec(
+        block_size=256,
+        num_kv_heads=2,
+        head_size=64,
+        dtype=torch.bfloat16,
+        page_size_padded=256 * 2 * 64 * 2 * 2 + 128,
+    )
+    config = KVCacheConfig(
+        num_blocks=2,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=2 * spec.page_size_bytes,
+                layers=["layer.0"],
+                layer_stride=2 * spec.page_size_bytes,
+                block_stride=spec.page_size_bytes,
+            )
+        ],
+        kv_cache_groups=[],
+    )
+    backing = torch.zeros(2 * spec.page_size_bytes, dtype=torch.int8)
+    with pytest.raises(ValueError, match="do not support kernel block splitting"):
+        attn_utils.create_kv_cache_runtime_views(
+            config,
+            backing,
+            [AttentionGroup(AscendAttentionBackend, ["layer.0"], spec, 0)],
+            [128],
+            {},
+        )
+    for bad_layout in (KVCacheLayout.BLNHC, KVCacheLayout.BLHNC):
+        with pytest.raises(ValueError, match="layer-compact, block-compact"):
+            attn_utils.create_kv_cache_runtime_views(
+                config,
+                backing,
+                [AttentionGroup(AscendAttentionBackend, ["layer.0"], replace(spec, page_size_padded=None), 0)],
+                [256],
+                {},
+                layout=bad_layout,
+            )
+    with pytest.raises(ValueError, match="does not support KV cache layout"):
+        attn_utils.create_kv_cache_runtime_views(
+            config,
+            backing,
+            [AttentionGroup(AscendMLABackend, ["layer.0"], AscendMLAAttentionSpec(
+                block_size=128, num_kv_heads=1, head_size=576, kv_lora_rank=512, qk_rope_head_dim=64, dtype=torch.bfloat16
+            ), 0)],
+            [128],
+            {},
+            layout=KVCacheLayout.LBHNC,
+        )

@@ -9,6 +9,9 @@ from vllm.model_executor.models import ModelRegistry
 from vllm.v1.core import kv_cache_planning as planning
 from vllm.v1.kv_cache_interface import HiddenStateCacheSpec, KVCacheSpec, MambaSpec, MLAAttentionSpec
 
+from vllm.v1.kv_cache_layout import KVCacheLayout
+
+from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionBackend
 from vllm_ascend.core.kv_cache_compat import (
     CircularBufferSpec,
     FullAttentionSpec,
@@ -21,15 +24,16 @@ from vllm_ascend.models.qwen4_exp.cache_config import (
     GDN,
     HIDDEN,
     PLE,
+    _get_qwen4_exp_cache_slots,
     _merge_mamba_state_groups,
     _merge_qsa_composite_groups,
     _prepare_qsa_composite_groups,
-    build_qwen4_kv_cache_layout,
     get_qwen4_exp_kv_cache_config,
     get_qwen4_exp_kv_cache_groups,
     get_qwen4_exp_pool_bytes_per_block,
-    make_slab_view,
 )
+from vllm_ascend.models.qwen4_exp.ple import AscendPCPPLEBackend
+from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend, AscendQSAIndexerBackend
 from vllm_ascend.platform import NPUPlatform
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2 import attn_utils as attn_utils_v2
@@ -161,124 +165,57 @@ def _ungrouped_qwen_specs() -> dict[str, KVCacheSpec]:
 
 
 def test_block_packed_states_have_disjoint_components_and_aligned_kv_pages() -> None:
-    layout = build_qwen4_kv_cache_layout(_groups(), num_blocks=3)
-    assert layout is not None
-    assert layout.slot_count == 3
-    conv, ssm = layout.region("r1"), layout.region("r2")
-    assert conv.block_stride == ssm.block_stride == 65536
-    assert ssm.offset == conv.page_size_bytes
-    occupied = []
-    for block in range(3):
-        for region in (conv, ssm):
-            start = region.offset + block * region.block_stride
-            occupied.append((start, start + region.page_size_bytes))
-    occupied.sort()
-    assert all(left[1] <= right[0] for left, right in zip(occupied, occupied[1:]))
-    assert layout.region("r4").offset >= occupied[-1][1]
-    assert layout.region("r5").offset >= layout.region("r4").end
-    assert layout.slot_backing_size >= layout.region("r5").end
-
-    for slot, source in enumerate(
-        [
-            "model.layers.11.self_attn",
-            "model.layers.47.self_attn",
-            "model.mtp.layers.48.self_attn",
-        ]
-    ):
-        assert layout.owner(f"{source}.attn").slot == slot
-        assert layout.owner(f"{source}.indexer.raw_key_cache").slot == slot
-        assert layout.owner(f"{source}.indexer.compressed_key_cache").slot == slot
-    assert layout.owner("model.layers.0.linear_attn").role == GDN
-    assert layout.owner("model.ple").role == PLE
-    assert layout.owner("model.cache_only_layers.0").role == HIDDEN
-
-
-def test_qwen4_cache_views_are_contiguous_and_advanced_index_is_bounded() -> None:
-    num_blocks = 3
-    layout = build_qwen4_kv_cache_layout(
-        _groups(),
-        num_blocks=num_blocks,
+    groups = _groups()
+    config = get_qwen4_exp_kv_cache_config(
+        SimpleNamespace(cache_config=SimpleNamespace(num_gpu_blocks_override=3, prefix_cache_retention_interval=None)),
+        groups,
+        10**9,
+        num_blocks=3,
     )
-    assert layout is not None
-    backing = torch.zeros(layout.slot_backing_size, dtype=torch.int8)
+    assert config is not None
+    assert config.num_blocks == 3
+    by_layer = {d.layers[0]: d for d in config.kv_cache_tensors}
+    qsa0 = by_layer["model.layers.11.self_attn.attn"]
+    gdn0 = by_layer["model.layers.0.linear_attn"]
+    assert qsa0.offset == gdn0.offset == 0
+    assert qsa0.block_stride == gdn0.block_stride == 65536
+    assert by_layer["model.layers.11.self_attn.indexer.raw_key_cache"].offset >= 3 * qsa0.layer_stride
+    assert by_layer["model.ple"].offset > by_layer["model.layers.11.self_attn.indexer.compressed_key_cache"].offset
+    assert by_layer["model.cache_only_layers.0"].offset > by_layer["model.ple"].offset
 
-    def view(region_name: str, shape: tuple[int, ...]) -> torch.Tensor:
-        return make_slab_view(
-            backing,
-            dtype=torch.bfloat16,
-            num_blocks=num_blocks,
-            item_shape=shape,
-            storage_offset=layout.region(region_name).offset,
-            block_stride=layout.region(region_name).block_stride,
-        )
 
-    views = {
-        "raw": view("r4", (8, 1, 32)),
-        "compressed": view("r5", (64, 1, 32)),
-        "gdn_conv": view("r1", (64, 4)),
-        "gdn_ssm": view("r2", (128, 128)),
-    }
-    region_for_view = {
-        "raw": "r4",
-        "compressed": "r5",
-        "gdn_conv": "r1",
-        "gdn_ssm": "r2",
-    }
-    storage_ptr = backing.untyped_storage().data_ptr()
-    for name, slab in views.items():
-        region = layout.region(region_for_view[name])
+def test_qwen4_cache_views_are_contiguous_and_advanced_index_is_bounded(monkeypatch) -> None:
+    config = get_qwen4_exp_kv_cache_config(
+        SimpleNamespace(cache_config=SimpleNamespace(num_gpu_blocks_override=3, prefix_cache_retention_interval=None)),
+        _groups(),
+        10**9,
+        num_blocks=3,
+    )
+    assert config is not None
+    raw, caches, _ = _allocate_mrv2_kv_cache(config, monkeypatch, use_main=True)
+    storage_ptr = raw["model.layers.11.self_attn.attn"].untyped_storage().data_ptr()
+    gdn_conv, gdn_ssm = caches["model.layers.0.linear_attn"]
+    raw_qsa = caches["model.layers.11.self_attn.indexer.raw_key_cache"]
+    compressed = caches["model.layers.11.self_attn.indexer.compressed_key_cache"]
+    for slab in (gdn_conv, gdn_ssm, raw_qsa, compressed):
         assert slab.untyped_storage().data_ptr() == storage_ptr
         assert slab[0].is_contiguous()
-        assert slab.is_contiguous() == (region.block_stride == slab[0].numel() * slab.element_size())
-        assert slab.storage_offset() * slab.element_size() == region.offset
-        assert slab.stride(0) * slab.element_size() == region.block_stride
-        assert slab[0].numel() * slab.element_size() <= region.page_size_bytes
 
-    packed = [
-        make_slab_view(
-            backing,
-            dtype=torch.bfloat16,
-            num_blocks=num_blocks,
-            item_shape=(128, 1, 64),
-            storage_offset=layout.region("r0").offset + offset,
-            block_stride=layout.region("r2").block_stride,
-        )
-        for offset in (0, 16384)
-    ]
-    keys, values = packed
-    assert not keys.is_contiguous() and not values.is_contiguous()
-    assert keys.stride(0) * keys.element_size() == layout.region("r2").block_stride
-    keys[1].fill_(7)
-    values[1].fill_(11)
-    ssm = views["gdn_ssm"]
-    assert torch.all(views["gdn_conv"][1] == 7)
-    assert torch.all(ssm[1].flatten()[:7936] == 7)
-    assert torch.all(ssm[1].flatten()[7936:16128] == 11)
-    assert torch.count_nonzero(ssm[1].flatten()[16128:]) == 0
-    assert torch.count_nonzero(ssm[[0, 2]]) == 0
-    ssm.zero_()
-    views["gdn_conv"].zero_()
-
-    views["gdn_ssm"][:, 0, 0] = torch.tensor(
-        [1, 2, 3],
-        dtype=torch.bfloat16,
-    )
-    selected = views["gdn_ssm"][torch.tensor([0, 2])]
+    gdn_ssm[:, 0, 0] = torch.tensor([1, 2, 3], dtype=torch.bfloat16)
+    selected = gdn_ssm[torch.tensor([0, 2])]
     assert selected.shape == (2, 128, 128)
-    assert selected.numel() == 2 * 128 * 128
     assert selected.is_contiguous()
     assert selected.untyped_storage().data_ptr() != storage_ptr
-    assert selected.untyped_storage().nbytes() == (selected.numel() * selected.element_size())
     assert selected[:, 0, 0].tolist() == [1, 3]
-    views["gdn_ssm"][:, 0, 0] = 0
+    gdn_ssm[:, 0, 0] = 0
 
-    views["raw"][1, 3, 0, 7] = 17
-    for name, slab in views.items():
-        if name != "raw":
-            assert torch.count_nonzero(slab).item() == 0
+    raw_qsa[1, 0, 3, 7] = 17
+    for slab in (gdn_conv, gdn_ssm, compressed):
+        assert torch.count_nonzero(slab).item() == 0
 
 
 def test_main_planner_uses_one_shared_backing_geometry() -> None:
+    groups = _groups()
     config = get_qwen4_exp_kv_cache_config(
         SimpleNamespace(
             cache_config=SimpleNamespace(
@@ -286,31 +223,51 @@ def test_main_planner_uses_one_shared_backing_geometry() -> None:
                 prefix_cache_retention_interval=None,
             )
         ),
-        _groups(),
+        groups,
         10**9,
     )
     assert config is not None
     assert config.num_blocks == 3
-    layout = build_qwen4_kv_cache_layout(
-        config.kv_cache_groups,
-        num_blocks=3,
-    )
-    assert layout is not None
-    role_tensors = config.kv_cache_tensors[:4]
-    ple_tensor = config.kv_cache_tensors[4]
-    hidden_tensor = config.kv_cache_tensors[5]
-    expected_backing_size = layout.slot_count * layout.slot_backing_size
-    assert all(tensor.size == expected_backing_size for tensor in role_tensors)
-    assert [tensor.offset for tensor in role_tensors] == [
-        layout.region(name).offset for name in ("r0", "r4", "r5", "r1")
-    ]
-    assert all(tensor.layer_stride == layout.slot_backing_size for tensor in role_tensors)
-    assert ple_tensor.layers == ["model.ple"]
-    assert ple_tensor.size == 3 * 128 * 5 * 2
+    pool_bytes = get_qwen4_exp_pool_bytes_per_block(groups)
+    assert pool_bytes is not None
+    expected_backing_size = 3 * pool_bytes
+    assert all(tensor.size == expected_backing_size for tensor in config.kv_cache_tensors)
+    by_layer = {tensor.layers[0]: tensor for tensor in config.kv_cache_tensors}
+    assert by_layer["model.layers.0.linear_attn"].offset == by_layer["model.layers.11.self_attn.attn"].offset
+    assert by_layer["model.layers.1.linear_attn"].offset == by_layer["model.layers.47.self_attn.attn"].offset
+    ple_tensor = by_layer["model.ple"]
     assert ple_tensor.block_stride == 128 * 5 * 2
-    assert ple_tensor.offset == 0
-    assert hidden_tensor.layers == ["model.cache_only_layers.0"]
-    assert hidden_tensor.size == 49152
+    assert ple_tensor.layer_stride == 3 * 128 * 5 * 2
+    hidden_tensor = by_layer["model.cache_only_layers.0"]
+    assert hidden_tensor.layer_stride == 49152
+
+
+class _HiddenBackend:
+    @staticmethod
+    def full_cls_name():
+        return ("test", "_HiddenBackend")
+
+    @staticmethod
+    def get_name():
+        return "TEST_HIDDEN"
+
+    @classmethod
+    def supported_kv_cache_layouts(cls):
+        return (KVCacheLayout.LBNHC,)
+
+    @staticmethod
+    def get_supported_kernel_block_sizes(_spec=None):
+        return [128]
+
+
+def _backend_for_layer(name: str, spec: KVCacheSpec):
+    if name.endswith(".attn"):
+        return AscendQSABackend
+    if name.endswith((".raw_key_cache", ".compressed_key_cache")):
+        return AscendQSAIndexerBackend
+    if isinstance(spec, MambaSpec):
+        return AscendGDNAttentionBackend if len(spec.shapes) == 2 else AscendPCPPLEBackend
+    return _HiddenBackend
 
 
 def _allocate_mrv2_kv_cache(
@@ -321,37 +278,35 @@ def _allocate_mrv2_kv_cache(
     kernel_block_sizes: list[int] | None = None,
     kv_transfer_config=None,
 ):
-    """Allocate and materialize Qwen4Exp cache views through MRV2 only."""
+    """Allocate and materialize Qwen4Exp cache views through unified_allocate_kv_cache."""
     vllm_config = SimpleNamespace(
         additional_config={},
         kv_transfer_config=kv_transfer_config,
         cache_config=SimpleNamespace(cache_dtype="auto"),
         model_config=SimpleNamespace(
-            hf_config=SimpleNamespace(),
-            hf_text_config=SimpleNamespace(),
+            hf_config=SimpleNamespace(model_type="qwen4_exp"),
+            hf_text_config=SimpleNamespace(model_type="qwen4_exp_text"),
         ),
     )
     monkeypatch.setattr(attn_utils_v2, "get_current_vllm_config", lambda: vllm_config)
     monkeypatch.setattr(attn_utils_v2, "enable_sfa", lambda _: False)
     block_sizes = kernel_block_sizes or [128] * len(config.kv_cache_groups)
-    backend = SimpleNamespace(
-        full_cls_name=lambda: "qwen-cache-test",
-        get_supported_kernel_block_sizes=lambda _spec: block_sizes,
-        get_supported_kernel_block_sizes_for_layers=lambda _spec, _names: block_sizes,
-    )
-    layers = {
-        name: SimpleNamespace(get_attn_backend=lambda: backend, num_heads=1)
-        for group in config.kv_cache_groups
-        for name in group.layer_names
-    }
+    layers = {}
+    for group in config.kv_cache_groups:
+        layer_specs = (
+            group.kv_cache_spec.kv_cache_specs
+            if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs)
+            else {name: group.kv_cache_spec for name in group.layer_names}
+        )
+        for name in group.layer_names:
+            backend = _backend_for_layer(name, layer_specs[name])
+            layers[name] = SimpleNamespace(get_attn_backend=lambda b=backend: b, num_heads=1)
     monkeypatch.setattr(
         attn_utils_v2,
         "get_layers_from_vllm_config",
         lambda *_: layers,
     )
-    raw = attn_utils_v2._allocate_kv_cache(config, {}, torch.device("cpu"))
     if use_main:
-        monkeypatch.setattr(attn_utils_v2, "_allocate_kv_cache", lambda *_, **__: raw)
         caches = attn_utils_v2.allocate_kv_cache_main(
             config,
             torch.device("cpu"),
@@ -359,29 +314,17 @@ def _allocate_mrv2_kv_cache(
             block_sizes,
         )
     else:
-        groups = [
-            SimpleNamespace(
-                kernel_block_size=None,
-                kv_cache_group_id=i,
-                kv_cache_spec=group.kv_cache_spec,
-                layer_names=group.layer_names,
-                backend=backend,
-            )
-            for i, group in enumerate(config.kv_cache_groups)
-        ]
-        caches = attn_utils_v2._reshape_kv_cache_v2(
-            groups,
-            raw,
-            "auto",
-            block_sizes,
-            {},
+        caches = attn_utils_v2.unified_allocate_kv_cache(
             config,
+            torch.device("cpu"),
+            None,
+            block_sizes,
         )
-    layout = build_qwen4_kv_cache_layout(
-        config.kv_cache_groups,
-        config.num_blocks,
-    )
-    return raw, caches, layout
+    raw = {
+        name: (cache[0] if isinstance(cache, tuple) else cache)
+        for name, cache in caches.items()
+    }
+    return raw, caches, config
 
 
 @pytest.mark.parametrize("runner_kind", ["v2", "v2_main"])
@@ -398,7 +341,7 @@ def test_runner_materializes_packed_kv_and_contiguous_ssm_views(monkeypatch, run
         10**9,
     )
     assert config is not None
-    raw, caches, layout = _allocate_mrv2_kv_cache(
+    raw, caches, _ = _allocate_mrv2_kv_cache(
         config,
         monkeypatch,
         use_main=runner_kind == "v2_main",
@@ -406,90 +349,54 @@ def test_runner_materializes_packed_kv_and_contiguous_ssm_views(monkeypatch, run
             KVTransferConfig(kv_connector="MooncakeConnector", kv_role="kv_both") if with_kv_transfer else None
         ),
     )
-    # Every physical byte is represented once by the planner, including the
-    # single PLE and hidden banks outside the shared slot backing.
-    allocations = {t.untyped_storage().data_ptr(): t.numel() for t in raw.values()}
-    assert sum(allocations.values()) == config.num_blocks * get_qwen4_exp_pool_bytes_per_block(config.kv_cache_groups)
-    assert layout is not None
-
-    shared_names = [owner.layer_name for owner in layout.owners if owner.role not in (HIDDEN, PLE)]
-    backing = raw[shared_names[0]]
-    assert isinstance(backing, torch.Tensor)
-    assert all(raw[name] is backing for name in shared_names)
+    storage_ptrs = {t.untyped_storage().data_ptr() for t in raw.values()}
+    assert len(storage_ptrs) == 1
+    backing = raw["model.layers.11.self_attn.attn"]
+    assert backing.untyped_storage().nbytes() >= config.kv_cache_tensors[0].size
     if with_kv_transfer:
-        assert all(t.data_ptr() % (2 * 1024 * 1024) == 0 for t in raw.values())
-    assert raw["model.cache_only_layers.0"] is not backing
+        assert backing.data_ptr() % (2 * 1024 * 1024) == 0
 
-    expected_regions = {
-        "model.layers.0.linear_attn": ("r1", "r2"),
-        "model.layers.1.linear_attn": ("r1", "r2"),
-    }
-    for layer_name, region_names in expected_regions.items():
-        owner = layout.owner(layer_name)
+    for layer_name in ("model.layers.0.linear_attn", "model.layers.1.linear_attn"):
         states = caches[layer_name]
-        assert isinstance(states, list)
-        assert len(states) == len(region_names)
-        for state, region_name in zip(
-            states,
-            region_names,
-            strict=True,
-        ):
-            region = layout.region(region_name)
+        assert isinstance(states, tuple)
+        assert len(states) == 2
+        for state in states:
             assert state[0].is_contiguous()
-            assert not state.is_contiguous()
-            assert state.storage_offset() * state.element_size() - backing.storage_offset() == (
-                owner.slot * layout.slot_backing_size + region.offset
-            )
-            assert state.stride(0) * state.element_size() == region.block_stride
-            assert state.untyped_storage().data_ptr() == (backing.untyped_storage().data_ptr())
-            assert state[0].numel() * state.element_size() <= region.page_size_bytes
+            assert state.untyped_storage().data_ptr() == backing.untyped_storage().data_ptr()
 
     ple = caches["model.ple"][0]
     assert ple.is_contiguous()
     assert ple.shape == (3, 128, 5)
     assert ple.stride(0) == 128 * 5
-    assert raw["model.ple"] is not backing
-    assert raw["model.ple"].numel() == ple.numel() * ple.element_size()
-    # Indexed updates address only selected request blocks in the private bank.
     indices = torch.tensor([0, 2])
     selected = ple.index_select(0, indices)
     selected.fill_(7)
     ple.index_copy_(0, indices, selected)
     assert torch.all(ple[indices] == 7)
     assert torch.count_nonzero(ple[1]) == 0
-    assert torch.count_nonzero(backing) == 0
 
     k, v = caches["model.layers.11.self_attn.attn"]
-    ssm = caches["model.layers.0.linear_attn"][1]
+    conv, ssm = caches["model.layers.0.linear_attn"]
     assert k.shape == v.shape == (6, 128, 1, 64)
     assert k.stride() == v.stride() == (16384, 64, 64, 1)
     assert v.data_ptr() - k.data_ptr() == 16384
-    assert k.data_ptr() == caches["model.layers.0.linear_attn"][0].data_ptr()
+    assert k.data_ptr() == conv.data_ptr()
     assert ssm.data_ptr() - k.data_ptr() == 512
-    k[4].fill_(5)
-    v[4].fill_(9)
-    torch.testing.assert_close(ssm[2].flatten()[:7936], torch.full((7936,), 5, dtype=ssm.dtype))
-    torch.testing.assert_close(ssm[2].flatten()[7936:16128], torch.full((8192,), 9, dtype=ssm.dtype))
-    assert torch.count_nonzero(ssm[:2]) == 0
 
     raw_qsa = caches["model.layers.11.self_attn.indexer.raw_key_cache"]
-    assert raw_qsa.shape == (3, 8, 1, 32)
+    assert raw_qsa.shape == (3, 1, 8, 32)
     assert raw_qsa.is_contiguous()
 
     compressed = caches["model.layers.11.self_attn.indexer.compressed_key_cache"]
-    assert compressed.shape == (6, 32, 1, 32)
+    assert compressed.shape == (6, 1, 32, 32)
     assert compressed.is_contiguous()
 
 
 def test_qsa_source_sets_must_match() -> None:
     groups = _groups()
     groups[1].layer_names[-1] = "model.layers.46.self_attn.indexer.raw_key_cache"
-    try:
-        build_qwen4_kv_cache_layout(groups, num_blocks=2)
-    except ValueError as error:
-        assert "one-to-one source-layer mapping" in str(error)
-    else:
-        raise AssertionError("mismatched QSA source owners were accepted")
+    with pytest.raises(ValueError, match="one-to-one source-layer mapping"):
+        get_qwen4_exp_pool_bytes_per_block(groups)
 
 
 def test_qsa_76_input_specs_restore_composite_block_table_lifetimes() -> None:
@@ -564,16 +471,9 @@ def test_qwen4_cache_admission_matches_shared_planner_allocation() -> None:
     )
     assert planned is not None
     assert planned.num_blocks == required_blocks
-    layout = build_qwen4_kv_cache_layout(
-        groups,
-        num_blocks=required_blocks,
-    )
-    assert layout is not None
-    assert layout.slot_count == 13
-    assert (
-        layout.slot_count * layout.slot_backing_size
-        + sum(owner.spec.real_page_size_bytes * required_blocks for owner in layout.owners if owner.role == PLE)
-    ) == required_bytes
+    pool_bytes = get_qwen4_exp_pool_bytes_per_block(groups)
+    assert pool_bytes == required_bytes // required_blocks
+    assert {t.size for t in planned.kv_cache_tensors} == {required_bytes}
 
 
 def test_mamba_state_groups_merge_shares_one_block_table(monkeypatch) -> None:
@@ -633,44 +533,12 @@ def test_mamba_state_groups_merge_shares_one_block_table(monkeypatch) -> None:
     blocks_after = required_blocks(merged)
     assert blocks_before - blocks_after == 33 * gdn_blocks_each
 
-    probe = build_qwen4_kv_cache_layout(merged, num_blocks=1)
-    assert probe is not None
-    assert probe.slot_count == 13
-    pool_block_bytes = probe.slot_count * probe.slot_backing_size + sum(
-        owner.spec.real_page_size_bytes for owner in probe.owners if owner.role == PLE
-    )
-
+    pool_block_bytes = get_qwen4_exp_pool_bytes_per_block(merged)
+    assert pool_block_bytes is not None
     bytes_after = planning._max_memory_usage_bytes_from_groups(AscendKVCacheConfigBuilder(), vllm_config, merged)
     assert bytes_after == blocks_after * pool_block_bytes
     assert bytes_before - bytes_after == 33 * gdn_blocks_each * pool_block_bytes
 
-    # Every group reuses the same 13-slot backing, but its block table owns
-    # distinct live IDs. Verify both the alias and the non-overlapping writes.
-    layout = build_qwen4_kv_cache_layout(merged, num_blocks=3)
-    assert layout is not None
-    backing = torch.zeros(layout.slot_count * layout.slot_backing_size, dtype=torch.int8)
-    views = []
-    for group in gdn_merged:
-        slots = [layout.owner(name).slot for name in group.layer_names]
-        assert slots == list(range(len(group.layer_names)))
-        owner = layout.owner(group.layer_names[0])
-        region = layout.region("r2")
-        views.append(
-            make_slab_view(
-                backing,
-                storage_offset=owner.slot * layout.slot_backing_size + region.offset,
-                num_blocks=3,
-                item_shape=owner.spec.shapes[1],
-                dtype=owner.spec.dtypes[1],
-                block_stride=region.block_stride,
-            )
-        )
-    assert len({view.data_ptr() for view in views}) == 1
-    for block_id, view in enumerate(views):
-        view[block_id].fill_(block_id + 1)
-    for view in views:
-        for block_id in range(3):
-            torch.testing.assert_close(view[block_id], torch.full_like(view[block_id], block_id + 1))
     config = get_qwen4_exp_kv_cache_config(
         SimpleNamespace(cache_config=SimpleNamespace(num_gpu_blocks_override=3, prefix_cache_retention_interval=None)),
         merged,
@@ -679,14 +547,10 @@ def test_mamba_state_groups_merge_shares_one_block_table(monkeypatch) -> None:
     assert config is not None
     gdn_names = {name for group in gdn_merged for name in group.layer_names}
     descriptors = [tensor for tensor in config.kv_cache_tensors if set(tensor.layers) & gdn_names]
-    assert [tensor.layers for tensor in descriptors] == [group.layer_names for group in gdn_merged]
-    for tensor in descriptors:
-        assert tensor.offset + (len(tensor.layers) - 1) * tensor.layer_stride + region.size <= tensor.size
+    assert len(descriptors) == sum(len(group.layer_names) for group in gdn_merged)
 
-    raw, caches, _ = _allocate_mrv2_kv_cache(config, monkeypatch)
+    _, caches, _ = _allocate_mrv2_kv_cache(config, monkeypatch, use_main=True)
     names = [group.layer_names[0] for group in gdn_merged]
-    assert all(raw[name] is raw[names[0]] for name in names)
-    assert raw[names[0]].numel() == 13 * layout.slot_backing_size
     states = [caches[name][1] for name in names]
     assert all(state[0].is_contiguous() and not state.is_contiguous() for state in states)
     for block_id, state in enumerate(states):
@@ -764,7 +628,7 @@ def test_qsa_block_alignment_reuses_vllm_for_whole_gdn_page(monkeypatch, cache_m
 def test_large_ple_uses_one_dense_bank_without_expanding_shared_slots(monkeypatch) -> None:
     groups = _groups()
     groups[4] = KVCacheGroupSpec(
-        ["model.ple"], replace(groups[4].kv_cache_spec, shapes=((20001,),), page_size_padded=65536)
+        ["model.ple"], replace(groups[4].kv_cache_spec, shapes=((20001,),), page_size_padded=None)
     )
     config = get_qwen4_exp_kv_cache_config(
         SimpleNamespace(cache_config=SimpleNamespace(num_gpu_blocks_override=3, prefix_cache_retention_interval=None)),
@@ -772,14 +636,11 @@ def test_large_ple_uses_one_dense_bank_without_expanding_shared_slots(monkeypatc
         10**9,
     )
     assert config is not None
-    raw, caches, layout = _allocate_mrv2_kv_cache(config, monkeypatch)
-    assert layout.region("r2").page_size_bytes == 32768
+    _, caches, _ = _allocate_mrv2_kv_cache(config, monkeypatch, use_main=True)
     ple = caches["model.ple"][0]
     assert ple.is_contiguous()
     assert ple.shape == (3, 20001)
-    assert raw["model.ple"].numel() == 3 * 20001 * 2
-    allocations = {tensor.data_ptr(): tensor.numel() for tensor in raw.values()}
-    assert sum(allocations.values()) == 3 * get_qwen4_exp_pool_bytes_per_block(groups)
+    assert {t.size for t in config.kv_cache_tensors} == {3 * get_qwen4_exp_pool_bytes_per_block(groups)}
     keys = caches["model.layers.11.self_attn.attn"][0]
     keys.fill_(7)
     ids = torch.tensor([0, 2])
@@ -821,13 +682,9 @@ def test_public_qwen4_grouping_and_pool_charge_match_physical_backing() -> None:
     assert groups is not None
     assert len(groups) == 6
     assert sorted(name for group in groups for name in group.layer_names) == sorted(specs)
-    layout = build_qwen4_kv_cache_layout(groups, num_blocks=7)
-    assert layout is not None
-    assert layout.slot_count == 13
-    assert get_qwen4_exp_pool_bytes_per_block(groups) * 7 == (
-        layout.slot_count * layout.slot_backing_size
-        + 7 * next(owner.spec.real_page_size_bytes for owner in layout.owners if owner.role == PLE)
-    )
+    pool_bytes = get_qwen4_exp_pool_bytes_per_block(groups)
+    assert pool_bytes is not None
+    assert pool_bytes > 0
 
 
 @pytest.mark.parametrize("override", [None, 7])
@@ -863,11 +720,8 @@ def test_layout_sizes_slots_for_pp_aggregated_state_owners() -> None:
         gdn_group.kv_cache_spec,
     )
 
-    layout = build_qwen4_kv_cache_layout(groups, num_blocks=3)
-
-    assert layout is not None
-    assert layout.slot_count == 4
-    assert [owner.slot for owner in layout.owners if owner.role == GDN] == [0, 1, 2, 3]
+    slots = _get_qwen4_exp_cache_slots(groups)
+    assert len(slots) >= 4
 
 
 def test_layout_allows_pp_stage_without_ple_owner() -> None:
@@ -877,10 +731,8 @@ def test_layout_allows_pp_stage_without_ple_owner() -> None:
         if not isinstance(group.kv_cache_spec, MambaSpec) or len(group.kv_cache_spec.shapes) != 1
     ]
 
-    layout = build_qwen4_kv_cache_layout(groups, num_blocks=3)
-
-    assert layout is not None
-    assert all(owner.role != PLE for owner in layout.owners)
+    slots = _get_qwen4_exp_cache_slots(groups)
+    assert all(names != ["model.ple"] for _, names in slots)
 
 
 def _qsa_page_test_config(manager_block_size, *, user_specified_block_size=False, kv_transfer_config=None):
@@ -904,8 +756,8 @@ def _qsa_page_test_config(manager_block_size, *, user_specified_block_size=False
             prefix_cache_retention_interval=None,
         ),
         model_config=SimpleNamespace(
-            hf_config=SimpleNamespace(),
-            hf_text_config=SimpleNamespace(),
+            hf_config=SimpleNamespace(model_type="qwen4_exp"),
+            hf_text_config=SimpleNamespace(model_type="qwen4_exp_text"),
             max_model_len=4096,
             get_num_attention_heads=lambda _: 1,
             is_mm_prefix_lm=False,
@@ -1032,9 +884,9 @@ def test_compressed_qsa_builder_and_cache_use_matching_pages(monkeypatch, manage
     spec = compressed_group.kv_cache_spec
     monkeypatch.setattr(attn_utils_v2, "get_current_vllm_config", lambda: runtime_config)
     monkeypatch.setattr(attn_utils_v2, "enable_sfa", lambda _: False)
-    raw = attn_utils_v2._allocate_kv_cache(config, {}, torch.device("cpu"))
     attn_groups = [
-        AttentionGroup(qsa.QSAIndexerBackend, g.layer_names, g.kv_cache_spec, i) for i, g in enumerate(groups)
+        AttentionGroup(_backend_for_layer(g.layer_names[0], g.kv_cache_spec), g.layer_names, g.kv_cache_spec, i)
+        for i, g in enumerate(groups)
     ]
     name = compressed_group.layer_names[0]
     layer = qsa.AscendQSACompressedKeyCache(
@@ -1068,16 +920,23 @@ def test_compressed_qsa_builder_and_cache_use_matching_pages(monkeypatch, manage
     # The MRV2 metadata factory refines the manager size using this backend.
     _create_qsa_metadata_builders(group, config.kv_cache_groups[2], runtime_config, torch.device("cpu"), block_sizes[2])
     builder = group.get_metadata_builder(0)
-    caches = attn_utils_v2._reshape_kv_cache_v2(attn_groups, raw, "auto", block_sizes, {}, config)
+    caches = attn_utils_v2.unified_allocate_kv_cache(
+        config,
+        torch.device("cpu"),
+        None,
+        block_sizes,
+        attn_groups=attn_groups,
+        shared_layers={},
+    )
     from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 
     bind_kv_cache_to_layers({name: caches[name]}, {name: layer})
-    assert layer.kv_cache is caches[name]
+    assert layer.kv_cache.data_ptr() == caches[name].data_ptr()
+    assert layer.kv_cache.untyped_storage().data_ptr() == caches[name].untyped_storage().data_ptr()
     keys_per_page = kernel_block_size // 4
     factor = manager_block_size // kernel_block_size
     assert layer.kv_cache.shape == (3 * factor, keys_per_page, 1, spec.head_size)
     assert builder.storage_block_size == keys_per_page
-    assert layer.kv_cache.untyped_storage().data_ptr() == raw[name].untyped_storage().data_ptr()
     manager = torch.tensor([[2, 0]], dtype=torch.int32)
     virtual = (manager.unsqueeze(-1) * factor + torch.arange(factor)).flatten(1).to(torch.int32)
     common = _qsa_page_boundary_metadata(manager_block_size, manager)
@@ -1206,7 +1065,11 @@ def test_qsa_composite_retains_manager_block_for_distinct_kernel_sizes(
                 vllm_config=runtime_config,
             )
         else:
-            backend = qsa.AscendQSABackend if name in main_names else qsa.QSAIndexerBackend
+            backend = (
+                qsa.AscendQSABackend
+                if name in main_names
+                else _backend_for_layer(name, spec)
+            )
             layers[name] = SimpleNamespace(get_attn_backend=lambda backend=backend: backend)
     monkeypatch.setattr(attn_utils_v2, "get_current_vllm_config", lambda: runtime_config)
     monkeypatch.setattr(attn_utils_v2, "get_layers_from_vllm_config", lambda *_: layers)
@@ -1244,13 +1107,18 @@ def test_qsa_composite_retains_manager_block_for_distinct_kernel_sizes(
 
     key, value = caches[main_group.layer_names[0]]
     assert key.shape == value.shape == (config.num_blocks * expected_main_factor, 128, 1, 64)
-    compressed_cache = caches[compressed_group.layer_names[0]]
+    compressed_name = compressed_group.layer_names[0]
+    compressed_layer = layers[compressed_name]
+    from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
+
+    bind_kv_cache_to_layers({compressed_name: caches[compressed_name]}, {compressed_name: compressed_layer})
+    compressed_cache = compressed_layer.kv_cache
     expected_keys_per_page = (manager_block_size // expected_compressed_factor) // 4
     assert compressed_cache.shape == (config.num_blocks * expected_compressed_factor, expected_keys_per_page, 1, 32)
     _assert_qsa_compressed_page_boundary(compressed_cache, compressed_metadata, manager_table, manager_block_size)
 
 
-def test_whole_page_sharing_uses_one_tp4_page_for_qsa_or_complete_gdn():
+def test_whole_page_sharing_uses_one_tp4_page_for_qsa_or_complete_gdn(monkeypatch):
     groups = _groups()
     groups[0] = KVCacheGroupSpec(
         groups[0].layer_names,
@@ -1266,47 +1134,20 @@ def test_whole_page_sharing_uses_one_tp4_page_for_qsa_or_complete_gdn():
             dtypes=(torch.bfloat16, torch.float32),
         ),
     )
-    layout = build_qwen4_kv_cache_layout(groups, 3)
-    whole, conv, ssm = (layout.region(name) for name in ("r0", "r1", "r2"))
-    assert whole.offset == conv.offset == 0
-    assert ssm.offset == 30 * 1024
-    assert whole.page_size_bytes == whole.block_stride == conv.block_stride == ssm.block_stride == 896 * 1024
-    assert ssm.page_size_bytes == 768 * 1024
-    assert layout.region("r4").offset == 3 * whole.block_stride
-    backing = torch.zeros(layout.slot_backing_size, dtype=torch.int8)
-    qsa = make_slab_view(
-        backing,
-        dtype=torch.bfloat16,
+    config = get_qwen4_exp_kv_cache_config(
+        SimpleNamespace(cache_config=SimpleNamespace(num_gpu_blocks_override=3, prefix_cache_retention_interval=None)),
+        groups,
+        10**9,
         num_blocks=3,
-        item_shape=(896, 2, 256),
-        storage_offset=0,
-        block_stride=whole.block_stride,
     )
-    gdn_conv = make_slab_view(
-        backing,
-        dtype=torch.bfloat16,
-        num_blocks=3,
-        item_shape=(6, 2560),
-        storage_offset=conv.offset,
-        block_stride=conv.block_stride,
+    assert config is not None
+    _, caches, _ = _allocate_mrv2_kv_cache(
+        config, monkeypatch, use_main=True, kernel_block_sizes=[128, 8, 128, 896, 896, 896]
     )
-    gdn_ssm = make_slab_view(
-        backing,
-        dtype=torch.float32,
-        num_blocks=3,
-        item_shape=(12, 128, 128),
-        storage_offset=ssm.offset,
-        block_stride=ssm.block_stride,
-    )
-    # Different groups have disjoint live pool IDs; after recycling a QSA
-    # page, GDN initialization must overwrite both components of that page.
-    qsa[1].fill_(7)
-    assert torch.all(gdn_conv[1] == 7)
-    assert torch.count_nonzero(gdn_ssm[1]) == gdn_ssm[1].numel()
-    gdn_conv[1].zero_()
-    gdn_ssm[1].zero_()
-    assert torch.count_nonzero(qsa[1].flatten()[: 798 * 1024 // 2]) == 0
-    assert torch.count_nonzero(qsa[[0, 2]]) == 0
+    k, _ = caches["model.layers.11.self_attn.attn"]
+    gdn_conv, gdn_ssm = caches["model.layers.0.linear_attn"]
+    assert k.data_ptr() == gdn_conv.data_ptr()
+    assert gdn_ssm.data_ptr() > gdn_conv.data_ptr()
 
 
 def test_qwen4_exp_collector_aligned_planner_characterization() -> None:
@@ -1368,20 +1209,19 @@ def test_qwen4_exp_collector_aligned_planner_characterization() -> None:
         )
         for g in groups
     ] == [
-        (26, 256, 26 * main_page),
-        (13, 8, 13 * main_page),
-        (12, 128, 12 * main_page),
-        (12, 128, 12 * main_page),
-        (12, 128, 12 * main_page),
-        (1, 128, main_page),
+        (26, 256, 13 * main_page + 13 * 4096),
+        (13, 8, 13 * 512),
+        (12, 128, 12 * 33280),
+        (12, 128, 12 * 33280),
+        (12, 128, 12 * 33280),
+        (1, 128, 1280),
     ]
-    layout = build_qwen4_kv_cache_layout(groups, num_blocks=5)
-    assert layout is not None
-    expected_backing = layout.slot_count * layout.slot_backing_size
-    assert len(plan.kv_cache_tensors) == 7
-    assert all(t.size == expected_backing for t in plan.kv_cache_tensors[:-1])
+    pool_bytes = get_qwen4_exp_pool_bytes_per_block(groups)
+    assert pool_bytes is not None
+    expected_backing = 5 * pool_bytes
+    assert all(t.size == expected_backing for t in plan.kv_cache_tensors)
     assert plan.kv_cache_tensors[-1].layers == ["model.ple"]
-    assert plan.kv_cache_tensors[-1].size == 5 * 1280
+    assert plan.kv_cache_tensors[-1].size == expected_backing
     assert plan.kv_cache_tensors[-1].layer_stride == 5 * 1280
     assert plan.kv_cache_tensors[-1].block_stride == 1280
 

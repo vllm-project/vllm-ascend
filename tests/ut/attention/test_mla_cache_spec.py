@@ -289,3 +289,32 @@ def test_mla_owner_and_backend_customize_hisparse_source_spec(monkeypatch, use_c
     dense_layer = _make_owner(dense_impl, AscendMLABackend)
     dense_layer.hisparse_cache = None
     assert isinstance(dense_layer.get_kv_cache_spec(config), AscendMLAAttentionSpec)
+
+
+def test_mla_cache_layout_and_rope_dtype_in_spec_and_runtime_shapes():
+    comp_spec = AscendMLAAttentionSpec(
+        block_size=128,
+        num_kv_heads=1,
+        head_size=576,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        dtype=torch.int8,
+        rope_dtype=torch.bfloat16,
+        mla_cache_layout="component_major",
+    )
+    assert comp_spec.real_page_size_bytes == 128 * (512 * 1 + 64 * 2)
+    shapes, dtypes = AscendMLABackend.get_runtime_shapes_and_dtypes(comp_spec, num_blocks=2, kernel_block_size=64)
+    assert shapes == ((4, 1, 64, 512), (4, 1, 64, 64))
+    assert dtypes == (torch.int8, torch.bfloat16)
+
+    interleaved_spec = replace(comp_spec, rope_dtype=None, mla_cache_layout="token_interleaved")
+    shapes_i, dtypes_i = AscendMLABackend.get_runtime_shapes_and_dtypes(
+        interleaved_spec, num_blocks=2, kernel_block_size=64
+    )
+    assert shapes_i == ((4, 1, 64, 576),)
+    assert dtypes_i == (torch.int8,)
+
+    with pytest.raises(AssertionError):
+        AscendMLAAttentionSpec.merge([comp_spec, replace(comp_spec, rope_dtype=torch.float16)])
+    with pytest.raises(AssertionError):
+        AscendMLAAttentionSpec.merge([comp_spec, interleaved_spec])
