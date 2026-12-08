@@ -129,7 +129,7 @@ configuration rather than the runner input or sampling interface.
 | [kda/solve_tril.py](kda/solve_tril.py) | KDA computation |
 | [kda/utils.py](kda/utils.py) | KDA computation |
 | [hisparse.py](hisparse.py) | HiSparse mapped-Host refill, Resident gather, KV packing and invalidation; see [operator documentation](docs/hisparse.md). |
-| [layernorm_gated.py](layernorm_gated.py) | Model/attention primitive or shared utility |
+| [layernorm_gated.py](layernorm_gated.py) | Gated LayerNorm / RMSNorm with zero-copy 3-D strided gate `z` support. [Operator documentation](docs/layernorm_gated.md) |
 | [linearnorm/fused_eh_norm.py](linearnorm/fused_eh_norm.py) | Normalization/rotary fusion |
 | [linearnorm/qsa_rmsnorm_mrope.py](linearnorm/qsa_rmsnorm_mrope.py) | Model/attention primitive or shared utility |
 | [linearnorm/split_qkv_rmsnorm_mrope.py](linearnorm/split_qkv_rmsnorm_mrope.py) | Normalization/rotary fusion; [interface and modes](docs/split_qkv_rmsnorm_mrope.md) |

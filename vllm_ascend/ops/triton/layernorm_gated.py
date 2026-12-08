@@ -9,7 +9,7 @@
 import torch
 from vllm.triton_utils import tl, triton
 
-from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
+from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
 
 _ACTIVATION_SWISH = 0
 _ACTIVATION_SIGMOID = 1
@@ -145,6 +145,18 @@ def layer_norm_fwd_npu(
     is_rms_norm=False,
     activation: str = "swish",
 ):
+    """Forward gated LayerNorm / RMSNorm Triton kernel on Ascend NPU.
+
+    Normalizes along the last axis of 2-D ``x`` with shape ``(M, N)`` in groups
+    of ``group_size`` (defaults to ``N``, i.e. ``ngroups = N // group_size``).
+    Optional gate ``z`` must have ``z.stride(-1) == 1`` and may be either:
+    - 2-D ``(M, N)`` with arbitrary ``z.stride(0)``, or
+    - 3-D ``(T, H, N)`` with ``T * H == M``, ``z.stride(0) >= 0``, and
+      ``z.stride(1) >= 0`` (consumed zero-copy via ``stride_z_row`` and
+      ``stride_z_head``).
+
+    See ``vllm_ascend/ops/triton/docs/layernorm_gated.md`` for full contract.
+    """
     M, N = x.shape
     if group_size is None:
         group_size = N
@@ -159,7 +171,7 @@ def layer_norm_fwd_npu(
     if z is not None:
         assert z.stride(-1) == 1
         if z.ndim == 3:
-            assert z.shape[0] * z.shape[1] == M and z.shape[2] == N and z.stride(1) == N
+            assert z.shape[0] * z.shape[1] == M and z.shape[2] == N and z.stride(0) >= 0 and z.stride(1) >= 0
             strided_3d_z = True
             h_z = z.shape[1]
             stride_z_row = z.stride(0)
@@ -188,14 +200,34 @@ def layer_norm_fwd_npu(
     if group_size > BLOCK_N:
         raise RuntimeError(f"layer_norm_fwd_npu: Feature dim too large, got {group_size}, max supported is {BLOCK_N}.")
 
-    if BLOCK_N <= 256:
-        BLOCK_M = 32 if M >= 1024 else 8
-    else:
-        BLOCK_M = max(1, min(64, 8192 // BLOCK_N))
-
+    # 8192 elements = 32 KiB per FP32 tile on 192 KiB VectorCore UB (Atlas A2/A3);
+    # 16384 overflows UB for BLOCK_N >= 256, while 4096 increases loop iterations.
+    max_ub_rows = max(1, min(64, 8192 // BLOCK_N))
+    init_device_properties_triton()
     num_cores = get_vectorcore_num()
-    progs = min(num_cores, triton.cdiv(M, BLOCK_M))
-    row_iter = triton.cdiv(triton.cdiv(M, BLOCK_M), progs)
+
+    if ngroups == 1 and BLOCK_N <= 256:
+        if x.shape[0] < num_cores * 4:
+            BLOCK_M = min(8, max_ub_rows)
+        elif z is not None:
+            BLOCK_M = min(32, max_ub_rows)
+        else:
+            BLOCK_M = max_ub_rows
+    elif ngroups > 1 and x.shape[0] <= 32:
+        BLOCK_M = min(32, max_ub_rows)
+    else:
+        BLOCK_M = max_ub_rows
+
+    num_m_blocks = triton.cdiv(M, BLOCK_M)
+    # Use a persistent vector-core grid only when ngroups == 1 and there are at
+    # least two full waves of row tiles; otherwise a single-chunk tiled grid avoids
+    # wave tail imbalance (and grouped norms already expose ngroups parallelism).
+    if ngroups == 1 and num_m_blocks >= 2 * num_cores:
+        progs = num_cores
+        row_iter = triton.cdiv(num_m_blocks, progs)
+    else:
+        progs = num_m_blocks
+        row_iter = 1
     grid = (progs, ngroups)
     _layer_norm_fwd_1pass_kernel_npu[grid](
         x,
