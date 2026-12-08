@@ -22,6 +22,8 @@ def use_glm_recoverssm(vllm_config: VllmConfig) -> bool:
 def validate_glm_recoverssm(vllm_config: VllmConfig) -> None:
     if vllm_config.speculative_config is None:
         raise ValueError("GLM RecoverSSM requires speculative decoding")
+    if getattr(vllm_config.speculative_config, "enable_adaptive_verification", False):
+        raise ValueError("GLM RecoverSSM does not support adaptive verification")
     # TODO: FP16 KV cache with RecoverSSM has not been validated.
     if vllm_config.mamba_config.enable_stochastic_rounding:
         raise ValueError("GLM RecoverSSM does not support stochastic rounding")
