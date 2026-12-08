@@ -164,7 +164,9 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                 groups = get_qwen4_exp_kv_cache_groups(vllm_config, kv_cache_spec, super().get_kv_cache_groups)
 
         if groups is None and is_deepseek_v41_cache(kv_cache_spec):
-            groups = make_cache_groups(group_cache_specs(kv_cache_spec))
+            if vllm_config.parallel_config.pipeline_parallel_size > 1:
+                return make_cache_groups(group_cache_specs(kv_cache_spec))
+            return super().get_kv_cache_groups(vllm_config, kv_cache_spec)
 
         if groups is None:
             grouped_specs = group_and_unify_kv_cache_specs(kv_cache_spec)
@@ -188,7 +190,9 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             return _apply_hisparse_ascendstore_admission(vllm_config, groups)
         specs = {name: config.spec for name, config in configs.items()}
         if is_deepseek_v41_cache(specs):
-            return group_layer_configs(configs)
+            if vllm_config.parallel_config.pipeline_parallel_size > 1:
+                return group_layer_configs(configs)
+            return super().get_kv_cache_groups(vllm_config, configs)
 
         def default_groups(config, layouts):
             native = super(AscendKVCacheConfigBuilder, self).get_kv_cache_groups(
@@ -239,7 +243,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                 return get_ascend_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
             legacy_groups = [legacy_group_view(group) for group in kv_cache_groups]
             config = None
-            if is_deepseek_v41_cache(kv_cache_groups):
+            if _uses_v41_pipeline_layout(vllm_config, kv_cache_groups):
                 config = place_deepseek_v41_cache(vllm_config, kv_cache_groups, num_blocks)
             elif vllm_config.model_config.hf_config.model_type == "kimi_k31":
                 config = paired_sfa_cache_config(vllm_config, legacy_groups, num_blocks)
@@ -309,7 +313,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             return get_step5_pool_bytes_per_block(kv_cache_groups)
         if not vllm_version_is("0.34.0") and (pools := _get_native_replicated_draft_pools(native_groups)) is not None:
             return sum(_upstream_pool_bytes_per_block(vllm_config, pool) for pool in pools)
-        if is_deepseek_v41_cache(kv_cache_groups):
+        if _uses_v41_pipeline_layout(vllm_config, kv_cache_groups):
             return get_deepseek_v41_pool_bytes_per_block(kv_cache_groups)
         if _get_glm5_next_cache_layout(kv_cache_groups) is not None:
             return get_glm5_next_pool_bytes_per_block(kv_cache_groups)
@@ -500,6 +504,10 @@ def _get_kv_cache_config_deepseek_v4_main(
     )
 
 
+def _uses_v41_pipeline_layout(vllm_config: VllmConfig, kv_cache_groups: list[KVCacheGroupSpec]) -> bool:
+    return is_deepseek_v41_cache(kv_cache_groups) and vllm_config.parallel_config.pipeline_parallel_size > 1
+
+
 def get_ascend_kv_cache_config_from_groups(
     vllm_config: VllmConfig,
     kv_cache_groups: list[KVCacheGroupSpec],
@@ -546,7 +554,7 @@ def get_ascend_kv_cache_config_from_groups(
             kv_cache_groups=kv_cache_groups,
             prefix_cache_retention_interval=vllm_config.cache_config.prefix_cache_retention_interval,
         )
-    elif is_deepseek_v41_cache(kv_cache_groups):
+    elif _uses_v41_pipeline_layout(vllm_config, kv_cache_groups):
         kv_cache_config = get_deepseek_v41_kv_cache_config(vllm_config, kv_cache_groups, num_blocks)
     elif _get_glm5_next_cache_layout(kv_cache_groups) is not None:
         kv_cache_config = get_glm5_next_kv_cache_config(vllm_config, kv_cache_groups, num_blocks)

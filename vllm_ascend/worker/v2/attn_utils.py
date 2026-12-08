@@ -99,6 +99,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     allocate_kv_cache_tensors_for_sparse_kv_offload,
     reshape_kv_cache_tensors_for_sparse_kv_offload,
 )
+from vllm_ascend.models.deepseek_v41.cache_config import is_split_main_spec
 from vllm_ascend.models.glm5next.cache_views import view_compressed_indexer_cache, view_kpool_tail_cache
 from vllm_ascend.models.qwen4_exp.cache_config import (
     GDN,
@@ -1509,15 +1510,28 @@ def create_kv_cache_runtime_views(
     }
     caches: dict[str, Any] = {}
     for group, kernel_block_size in _runtime_cache_groups(attn_groups, kernel_block_sizes):
-        spec = group.kv_cache_spec
         uses_contiguous = getattr(group.backend, "uses_contiguous_cache_components", False)
         for name in group.layer_names:
+            spec = group.kv_cache_spec
             descriptor, layer_index = placements[name]
             num_blocks = kv_cache_config.num_blocks_of(descriptor)
             start = descriptor.offset + layer_index * descriptor.layer_stride
             span = (num_blocks - 1) * descriptor.block_stride + spec.page_size_bytes
             if start < 0 or descriptor.block_stride < spec.page_size_bytes or start + span > backing.nbytes:
                 raise ValueError(f"KV cache placement for {name} exceeds its backing allocation.")
+            page_stride = descriptor.block_stride
+            if is_split_main_spec(spec):
+                # Divide the upstream manager tile into four identical stripes.
+                # Each stripe has one compact record per main resource. K and
+                # scales share the record stride and differ only in base offset.
+                stripes = spec.block_size // kernel_block_size
+                if not layout.is_block_outermost or start % stripes or page_stride % stripes:
+                    raise ValueError(f"Unaligned packed V4.1 cache placement for {name}.")
+                start //= stripes
+                page_stride //= stripes
+                num_blocks *= stripes
+                spec = spec.copy_with_new_block_size(kernel_block_size)
+                span = (num_blocks - 1) * page_stride + spec.page_size_bytes
             shapes = group.backend.get_runtime_shapes(
                 spec,
                 num_blocks,
@@ -1533,26 +1547,26 @@ def create_kv_cache_runtime_views(
             ]
             raw = backing[start : start + span]
             if uses_contiguous:
-                if descriptor.block_stride != spec.page_size_bytes:
+                if page_stride != spec.page_size_bytes:
                     raise ValueError(
                         f"Contiguous cache components for {name} require dense layer blocks "
-                        f"(block_stride={descriptor.block_stride}, page_size_bytes={spec.page_size_bytes})."
+                        f"(block_stride={page_stride}, page_size_bytes={spec.page_size_bytes})."
                     )
                 components = create_contiguous_cache_component_views(raw, cache_shapes, dtypes)
             else:
                 pages_per_block, rem_blocks = divmod(shapes[0][0], num_blocks)
-                if rem_blocks != 0 or descriptor.block_stride % pages_per_block != 0:
+                if rem_blocks != 0 or page_stride % pages_per_block != 0:
                     raise ValueError(f"Invalid kernel page ratio for {name}.")
-                if pages_per_block > 1 and descriptor.block_stride != spec.page_size_bytes:
+                if pages_per_block > 1 and page_stride != spec.page_size_bytes:
                     raise ValueError(
                         f"Multi-page blocks for {name} require unpadded block_stride "
-                        f"(block_stride={descriptor.block_stride}, page_size_bytes={spec.page_size_bytes})."
+                        f"(block_stride={page_stride}, page_size_bytes={spec.page_size_bytes})."
                     )
                 components = create_cache_component_views(
                     raw,
                     cache_shapes,
                     dtypes,
-                    descriptor.block_stride // pages_per_block,
+                    page_stride // pages_per_block,
                 )
             wrap_views = getattr(group.backend, "wrap_kv_cache_views", None)
             caches[name] = wrap_views(components) if wrap_views is not None else components
