@@ -773,6 +773,16 @@ def test_copy_kv_cache_blocks_flattens_mamba_lists() -> None:
     assert copies_arg is copies
 
 
+@pytest.mark.parametrize("scale, expected", [(None, 0.8), (0.0, 0.0), (0.5, 0.4), (0.001, 0.01)])
+def test_sampler_stages_draft_temperature(scale, expected):
+    sampler = Ascend310PSampler(max_num_reqs=2, device="cpu", vocab_size=4, draft_temperature_scale=scale)
+    _add_request(sampler, 0, 4, SamplingParams(temperature=0.0))
+    _add_request(sampler, 1, 4, SamplingParams(temperature=0.8))
+    sampler.apply_staged_writes()
+    assert sampler.sampling_states.temperature.gpu.tolist() == pytest.approx([0.0, 0.8])
+    assert sampler.sampling_states.draft_temperature.gpu.tolist() == pytest.approx([0.0, expected])
+
+
 def test_sampler_accepts_temperature_min_p_penalties_allowed_bias_logprobs() -> None:
     sampler = Ascend310PSampler(max_num_reqs=4, device="cpu", vocab_size=16)
     _add_request(sampler, 0, 4, SamplingParams(temperature=0))

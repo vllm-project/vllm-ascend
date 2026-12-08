@@ -141,14 +141,18 @@ class _Ascend310PModelStateMixin:
             model_config = getattr(self, "model_config", None)
             if model_config is not None and hasattr(model_config, "get_vocab_size"):
                 vocab_size = model_config.get_vocab_size()
+        vllm_config = getattr(self, "vllm_config", None)
+        spec_config = None if vllm_config is None else vllm_config.speculative_config
+        draft_temperature_scale = None
+        if spec_config is not None and not vllm_version_is("0.34.0"):
+            draft_temperature_scale = spec_config.draft_temperature_scale
         base_sampler = Ascend310PSampler(
             max_num_reqs,
             device,
             vocab_size=vocab_size,
             req_states=getattr(sampler, "req_states", None),
+            draft_temperature_scale=draft_temperature_scale,
         )
-        vllm_config = getattr(self, "vllm_config", None)
-        spec_config = None if vllm_config is None else vllm_config.speculative_config
         if spec_config is None:
             return base_sampler, None
         method = getattr(spec_config, "method", None)
