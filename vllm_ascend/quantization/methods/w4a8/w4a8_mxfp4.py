@@ -24,9 +24,9 @@ from vllm.config import get_current_vllm_config
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import WeightFormat
-from vllm_ascend.ops.flashinfer_ascend import flashinfer_kimi_enabled, load_flashinfer_op
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
 from vllm_ascend.ops.fused_moe.moe_utils import cumsum_group_list, maybe_normalize_mxfp_scale_layout
@@ -46,6 +46,13 @@ from ..base import (
     require_mx_weight_format,
 )
 from ..registry import register_scheme
+
+try:
+    from flashinfer.kimi_w13_situ.kimi_catlass_situ_adapter import PreparedGroupedMatmulSituQuant
+except ModuleNotFoundError as exc:
+    if exc.name not in ("flashinfer", "flashinfer.kimi_w13_situ", "flashinfer.kimi_w13_situ.kimi_catlass_situ_adapter"):
+        raise
+    PreparedGroupedMatmulSituQuant = None
 
 # CANN uses 36 to select FP8 E4M3FN output for situ_mx_quant.
 SITU_MX_DST_TYPE_E4M3FN = 36
@@ -379,16 +386,12 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
             # transpose to (in, out) so the packed FP4 K is interpreted correctly.
             w13 = layer.w13_weight.data
             if (
-                self._is_situ(layer)
-                and self.group_size == 32
+                PreparedGroupedMatmulSituQuant is not None
+                and self._is_situ(layer)
                 and w13.shape == (28, 6144, 1792)
-                and w13.dtype == torch.uint8
-                and flashinfer_kimi_enabled(get_current_vllm_config(), require_eager=True)
+                and is_950()
             ):
-                prepare_w13 = load_flashinfer_op(
-                    "kimi_w13_situ.kimi_catlass_situ_adapter", "PreparedGroupedMatmulSituQuant"
-                )
-                layer._flashinfer_w13 = prepare_w13.from_model(
+                layer._prepared_w13 = PreparedGroupedMatmulSituQuant.from_model(
                     w13.view(torch.float4_e2m1fn_x2), layer.w13_weight_scale.data
                 )
             if self._is_situ(layer):
@@ -414,8 +417,8 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
             raise RuntimeError("RL weight reload is not supported with W4A8-MXFP expert lists (EPLB or MegaMoe).")
         layer.w13_weight.data = layer.w13_weight.data.transpose(1, 2)
         layer.w2_weight.data = layer.w2_weight.data.transpose(1, 2)
-        if hasattr(layer, "_flashinfer_w13"):
-            del layer._flashinfer_w13
+        if hasattr(layer, "_prepared_w13"):
+            del layer._prepared_w13
         layer.w13_weight.data = torch_npu.npu_format_cast(layer.w13_weight.data, 2)
         if getattr(layer, "activation", None) in (MoEActivation.SITU, "situ"):
             layer.w13_weight.data = layer.w13_weight.data.view(torch.uint8)
@@ -460,9 +463,12 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         ):
             beta = 1.0 if mlp_compute_input.activation_situ_beta is None else mlp_compute_input.activation_situ_beta
             linear_beta = mlp_compute_input.activation_situ_linear_beta or 0.0
-            prepared = getattr(layer, "_flashinfer_w13", None)
-            if prepared is not None and prepared.supports(
-                hidden_states, pertoken_scale, mlp_compute_input.group_list, beta, linear_beta
+            prepared = getattr(layer, "_prepared_w13", None)
+            if (
+                prepared is not None
+                and prepared.supports(hidden_states, pertoken_scale, mlp_compute_input.group_list, beta, linear_beta)
+                and not torch.compiler.is_compiling()
+                and not torch.npu.is_current_stream_capturing()
             ):
                 out, out_scale = prepared(
                     hidden_states,

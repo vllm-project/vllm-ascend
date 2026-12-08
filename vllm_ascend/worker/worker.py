@@ -116,7 +116,6 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.parallel_state import init_ascend_model_parallel
 from vllm_ascend.observability.runtime_guard.hooks import runtime_guard_idle_step
-from vllm_ascend.ops.flashinfer_ascend import flashinfer_kimi_enabled, load_flashinfer_op
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
 from vllm_ascend.platform import NPUPlatform, allows_dcp_kv_interleave_auto_resolution
@@ -605,9 +604,6 @@ class NPUWorker(GPUWorker):
         device = torch.device(f"{current_platform.device_type}:{visible_device_index}")
 
         torch.npu.set_device(device)
-        if flashinfer_kimi_enabled(self.vllm_config):
-            # CANN caches the vendor search path at the first native operator.
-            load_flashinfer_op("npu", "prepare_wheel_aot")()
 
         if self.parallel_config.enable_fault_tolerance:
             npu_op_timeout_seconds = get_ascend_config().npu_op_timeout_seconds

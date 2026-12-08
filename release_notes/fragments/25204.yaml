@@ -2,5 +2,5 @@ pr: 25204
 entries:
   - category: feature
     text: >-
-      Added opt-in FlashInfer Ascend kernels for Kimi W13, FP8 indexer prologue, and causal Conv1D on Ascend 950.
-      Install the matching FlashInfer Ascend wheel and set enable_flashinfer_kimi in additional configuration.
+      Added FlashInfer Ascend kernels for Kimi W13, FP8 indexer prologue, and causal Conv1D on Ascend 950.
+      Supported calls use these kernels automatically when the matching FlashInfer Ascend wheel is installed.

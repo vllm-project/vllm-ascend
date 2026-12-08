@@ -936,7 +936,7 @@ def test_flashinfer_indexer_reuses_fused_query_and_cache_write():
         topk_selector=selector,
     )
     backend = SimpleNamespace(
-        _run_flashinfer_prolog=Mock(return_value=((query, scale, (2, 32, 128)), weights)),
+        _run_indexer_prolog=Mock(return_value=((query, scale, (2, 32, 128)), weights)),
         _select_execution_paths=Mock(),
         _forward_q=Mock(),
         write_cache=Mock(),
@@ -952,30 +952,14 @@ def test_flashinfer_indexer_reuses_fused_query_and_cache_write():
     selector.assert_called_once_with(query, weights, backend, metadata, scale)
 
 
-def test_flashinfer_prolog_leaves_non_nd_cache_on_existing_path(monkeypatch):
-    def tensor(shape, dtype):
-        return SimpleNamespace(
-            shape=shape,
-            dtype=dtype,
-            device=SimpleNamespace(type="npu"),
-            is_contiguous=lambda: True,
-            size=lambda dim: shape[dim],
-        )
-
-    hidden = tensor((2, 7168), torch.bfloat16)
-    q = tensor((2, 1536), torch.float8_e4m3fn)
-    q_scale = tensor((2, 24, 2), torch.float8_e8m0fnu)
-    k_cache = tensor((4096, 128, 1, 128), torch.float8_e4m3fn)
-    k_scale = tensor((4096, 128, 1, 1), torch.float32)
+def test_indexer_prolog_leaves_strided_cache_on_existing_path(monkeypatch):
+    hidden = torch.empty(2, 7168, dtype=torch.bfloat16)
+    k_cache = torch.empty(2, 128, 1, 129, dtype=torch.uint8)[..., :128]
+    k_scale = torch.empty(2, 128, 1, 1)
     prolog = Mock()
-    backend = SimpleNamespace(_flashinfer_prolog=prolog, k_cache=SimpleNamespace(kv_cache=(k_cache, k_scale)))
-    metadata = SimpleNamespace(
-        num_actual_tokens=2,
-        num_decode_tokens=2,
-        kv_gather_block_ids=None,
-        slot_mapping=torch.arange(2, dtype=torch.int32),
-    )
-    monkeypatch.setattr(torch_npu, "get_npu_format", lambda tensor: 0 if tensor is k_cache else 2, raising=False)
+    backend = SimpleNamespace(_prolog_wq=object(), k_cache=SimpleNamespace(kv_cache=(k_cache, k_scale)))
+    metadata = SimpleNamespace(num_decode_tokens=2, kv_gather_block_ids=None)
+    monkeypatch.setattr(indexer_module, "indexer_prolog", prolog)
 
-    assert AscendSFAIndexerBackend._run_flashinfer_prolog(backend, hidden, (q, q_scale), hidden, metadata, True) is None
+    assert AscendSFAIndexerBackend._run_indexer_prolog(backend, hidden, (None, None), hidden, metadata, True) is None
     prolog.assert_not_called()

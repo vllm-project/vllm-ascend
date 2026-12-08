@@ -8,7 +8,6 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 from torch import nn
-from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.attention import is_deferred_attention_layer
 
 import vllm_ascend.ops.kimi_kda as projection_module
@@ -1151,16 +1150,16 @@ def test_kda_forward_preserves_core_override():
 
 
 @pytest.mark.parametrize(
-    ("mode", "capturing", "expected"),
+    ("installed", "contiguous", "capturing", "expected"),
     [
-        (CUDAGraphMode.NONE, False, True),
-        (CUDAGraphMode.NONE, True, False),
-        (CUDAGraphMode.FULL, False, False),
-        (CUDAGraphMode.PIECEWISE, False, False),
+        (True, True, False, True),
+        (True, True, True, False),
+        (True, False, False, False),
+        (False, True, False, False),
     ],
 )
-def test_flashinfer_conv_dispatch_is_eager_only(monkeypatch, mode, capturing, expected):
-    context = SimpleNamespace(cudagraph_runtime_mode=mode, capturing=capturing)
-    monkeypatch.setattr(projection_module, "get_forward_context", lambda: context)
-    layer = SimpleNamespace(_enable_flashinfer_conv=True)
-    assert projection_module._flashinfer_conv_is_eager(layer) is expected
+def test_fused_conv_checks_state_and_capture(monkeypatch, installed, contiguous, capturing, expected):
+    monkeypatch.setattr(projection_module, "causal_conv1d_update_fused", MagicMock() if installed else None)
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: capturing, raising=False)
+    state = SimpleNamespace(device=SimpleNamespace(type="npu"), is_contiguous=lambda: contiguous)
+    assert projection_module._can_fuse_conv1d(SimpleNamespace(kv_cache=(state,))) is expected

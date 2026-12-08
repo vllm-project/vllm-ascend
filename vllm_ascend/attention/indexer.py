@@ -58,13 +58,11 @@ from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.utils import all_gather_async
-from vllm_ascend.ops.flashinfer_ascend import flashinfer_kimi_enabled, load_flashinfer_op
 from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
 from vllm_ascend.ops.triton.rope import rope_forward_triton_siso
 from vllm_ascend.ops.triton.sfa_indexer_store import store_indexer_key_scale
 from vllm_ascend.quantization.methods.kv_cache.turboquant import TURBOQUANT_CACHE_DTYPE
 from vllm_ascend.utils import (
-    ACL_FORMAT_FRACTAL_ND,
     _round_up,
     enable_sfa_dcp_replicated_indexer,
     enable_sfa_dcp_sharded_indexer,
@@ -72,6 +70,14 @@ from vllm_ascend.utils import (
     vllm_version_is,
 )
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, DeviceMetadataTask, wait_for_device_metadata
+
+try:
+    from flashinfer.attention.indexer_prolog import indexer_prolog
+    from flashinfer.runtime import DispatchError
+except ModuleNotFoundError as exc:
+    if exc.name not in ("flashinfer", "flashinfer.attention", "flashinfer.attention.indexer_prolog"):
+        raise
+    indexer_prolog = None
 
 if not vllm_version_is("0.34.0"):
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
@@ -99,6 +105,7 @@ def _indexer_qk_stream() -> torch.npu.Stream:
 # tuple (the scale slot exists only when LI C8 is enabled).
 INDEXER_K_CACHE_SLOT = 0
 INDEXER_SCALE_CACHE_SLOT = 1
+_PROLOG_CACHE_PAGES = 4096
 
 
 @dataclass(frozen=True)
@@ -532,9 +539,8 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         self._is_kimi_k31 = hf_config.model_type == "kimi_k31" or getattr(type(hf_config), "is_kimi_k31", False)
         self._q_stream: torch.npu.Stream | None = None
         self._fused_k_cache: Callable[..., None] | None = None
-        self._flashinfer_prolog: Callable | None = None
-        self.register_buffer("_flashinfer_wk", None, persistent=False)
-        self.register_buffer("_flashinfer_wq", None, persistent=False)
+        self.register_buffer("_prolog_wk", None, persistent=False)
+        self.register_buffer("_prolog_wq", None, persistent=False)
 
     @property
     def enable_sparse_li_quant(self) -> bool:
@@ -602,7 +608,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         if self.k_hadamard is None:
             hadamard = torch.tensor(scipy.linalg.hadamard(128), dtype=torch.bfloat16, device="npu")
             self.k_hadamard = hadamard / (128**0.5)
-        self._prepare_flashinfer_prolog()
+        self._prepare_indexer_prolog()
         if (
             type(self) is AscendSFAIndexerBackend
             and self._is_kimi_k31
@@ -633,117 +639,74 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 self._fused_k_cache = indexer_quant_cache_int8
 
     @torch.no_grad()
-    def _prepare_flashinfer_prolog(self) -> None:
-        self._flashinfer_prolog = None
-        self._flashinfer_wk = self._flashinfer_wq = None
-        vllm_config = get_current_vllm_config()
+    def _prepare_indexer_prolog(self) -> None:
+        self._prolog_wk = self._prolog_wq = None
         if not (
-            type(self) is AscendSFAIndexerBackend
+            indexer_prolog is not None
+            and type(self) is AscendSFAIndexerBackend
             and self._is_kimi_k31
-            and flashinfer_kimi_enabled(vllm_config, require_eager=True)
-            and vllm_config.lora_config is None
+            and get_current_vllm_config().lora_config is None
             and not self.use_pcp
             and self._parallel_config.decode_context_parallel_size == 1
             and self.enable_sparse_li_c8
-            and not self.enable_sparse_li_c4
             and self.c8_k_cache_dtype == torch.float8_e4m3fn
-            and (self.q_lora_rank, self.n_head, self.head_dim, self.qk_rope_head_dim) == (1536, 32, 128, 0)
+            and not self.qk_rope_head_dim
         ):
             return
         wk = self.wk_weights_proj.weight
         wq = self.wq_b.weight
         wq_scale = getattr(self.wq_b, "weight_scale", None)
         if (
-            wk.dtype != torch.bfloat16
-            or wk.shape != (160, 7168)
-            or self.wk_weights_proj.bias is not None
-            or wq.dtype not in (torch.uint8, torch.float8_e4m3fn)
-            or wq.shape != (1536, 4096)
+            self.wk_weights_proj.bias is not None
             or self.wq_b.bias is not None
             or wq_scale is None
-            or wq_scale.dtype not in (torch.uint8, torch.float8_e8m0fnu)
-            or wq_scale.shape != (24, 4096, 2)
-            or not wq_scale.is_contiguous()
-            or self.k_norm.weight.dtype != torch.float32
             or self.k_norm.bias is None
-            or self.k_norm.bias.dtype != torch.float32
             or getattr(self.k_norm, "eps", None) != 1e-6
         ):
             return
-        self._flashinfer_wk = torch_npu.npu_format_cast(wk, 2).contiguous()
-        # The service stores WQ_B in KN order, while FlashInfer consumes NK bytes.
-        self._flashinfer_wq = as_byte_view(torch_npu.npu_format_cast(wq, 2)).t().contiguous()
-        self._flashinfer_prolog = load_flashinfer_op("attention.indexer_prolog", "indexer_prolog")
+        self._prolog_wk = torch_npu.npu_format_cast(wk, 2).contiguous()
+        # The prologue reads WQ_B in NK order.
+        self._prolog_wq = as_byte_view(torch_npu.npu_format_cast(wq, 2)).t().contiguous()
 
-    def _run_flashinfer_prolog(self, hidden_states, q_c, k_hidden_states, metadata, compute_topk):
-        prolog = getattr(self, "_flashinfer_prolog", None)
+    def _run_indexer_prolog(self, hidden_states, q_c, k_hidden_states, metadata, compute_topk):
         tokens = hidden_states.size(0)
         if (
-            prolog is None
+            self._prolog_wq is None
             or not compute_topk
             or hidden_states is not k_hidden_states
             or not isinstance(q_c, tuple)
-            or not 1 <= tokens <= 256
-            or metadata.num_actual_tokens != tokens
             or metadata.num_decode_tokens != tokens
             or metadata.kv_gather_block_ids is not None
-            or hidden_states.dtype != torch.bfloat16
-            or hidden_states.shape != (tokens, 7168)
-            or hidden_states.device.type != "npu"
-        ):
-            return None
-        q, q_scale = q_c
-        if (
-            q.dtype != torch.float8_e4m3fn
-            or q.shape != (tokens, 1536)
-            or q_scale.dtype
-            not in (
-                torch.uint8,
-                torch.float8_e8m0fnu,
-            )
-            or q_scale.shape not in ((tokens, 48), (tokens, 24, 2))
         ):
             return None
         k_cache, scales = self.k_cache.kv_cache
-        slots = metadata.slot_mapping
-        cache_pages = k_cache.size(0)
-        flashinfer_pages = 4096
+        # The operator updates its cache in place and validates slot values on the host.
         if (
-            cache_pages < flashinfer_pages
-            or k_cache.shape[1:] != (128, 1, 128)
-            or k_cache.dtype != torch.float8_e4m3fn
-            or scales.shape != (cache_pages, 128, 1, 1)
-            or scales.dtype != torch.float32
-            or slots.numel() != tokens
-            or slots.dtype not in (torch.int32, torch.int64)
-            or any(not tensor.is_contiguous() for tensor in (q, q_scale, hidden_states, k_cache, scales, slots))
+            not (k_cache.is_contiguous() and scales.is_contiguous())
+            or torch.compiler.is_compiling()
+            or torch.npu.is_current_stream_capturing()
         ):
             return None
-        # FlashInfer writes these cache views in place. The backend can also
-        # receive padded or non-ND views, which must stay on the original path.
-        if any(torch_npu.get_npu_format(tensor) != ACL_FORMAT_FRACTAL_ND for tensor in (k_cache, scales)):
-            return None
+        q, q_scale = q_c
+        q_scale = as_byte_view(q_scale)
+        if q_scale.ndim == 2:
+            q_scale = q_scale.unflatten(-1, (-1, 2))
         try:
-            query, query_scale, _, weights = prolog(
+            query, query_scale, _, weights = indexer_prolog(
                 hidden_states,
-                self._flashinfer_wk,
+                self._prolog_wk,
                 as_byte_view(q),
-                as_byte_view(q_scale).view(tokens, 24, 2),
-                self._flashinfer_wq,
+                q_scale,
+                self._prolog_wq,
                 as_byte_view(self.wq_b.weight_scale),
                 self.k_norm.weight.detach(),
                 self.k_norm.bias.detach(),
                 self.q_hadamard,
-                as_byte_view(k_cache[:flashinfer_pages]),
-                scales[:flashinfer_pages],
-                slots.view(-1).to(torch.int32),
-                backend="catlass_dsl",
+                as_byte_view(k_cache[:_PROLOG_CACHE_PAGES]),
+                scales[:_PROLOG_CACHE_PAGES],
+                metadata.slot_mapping.flatten().to(torch.int32),
             )
-        except ValueError as exc:
-            # FlashInfer checks slot bounds before it mutates the cache. Padded
-            # slots still need the existing path, which supports skipping them.
-            if str(exc) != "slots contains an address outside the fixed cache":
-                raise
+        except (ValueError, DispatchError):
             return None
         return (query.view(torch.float8_e4m3fn), query_scale, (tokens, self.n_head, self.head_dim)), weights
 
@@ -1239,7 +1202,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         inputs."""
         cos = indexer_metadata.cos
         sin = indexer_metadata.sin
-        fused_prolog = self._run_flashinfer_prolog(hidden_states, q_c, k_hidden_states, indexer_metadata, compute_topk)
+        fused_prolog = self._run_indexer_prolog(hidden_states, q_c, k_hidden_states, indexer_metadata, compute_topk)
         if fused_prolog is not None:
             q_result, indexer_weights = fused_prolog
         else:
@@ -2058,13 +2021,13 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             )
 
         num_decode_tokens = 0
-        flashinfer_eager_decode = (
-            not self.use_pcp
-            and flashinfer_kimi_enabled(self.vllm_config, require_eager=True)
+        hf_config = self.vllm_config.model_config.hf_config
+        use_indexer_prolog = (
+            indexer_prolog is not None
+            and (getattr(hf_config, "model_type", None) == "kimi_k31" or getattr(type(hf_config), "is_kimi_k31", False))
             and self.vllm_config.attention_config.indexer_kv_dtype == "fp8"
         )
-        if is_pcp_sharded or self.use_dcp or flashinfer_eager_decode:
-            # PCP gather, native DCP store and the eager FlashInfer prologue need the decode boundary.
+        if is_pcp_sharded or self.use_dcp or use_indexer_prolog:
             _, _, num_decode_tokens, _ = split_decodes_and_prefills(
                 common_attn_metadata,
                 decode_threshold=self.decode_threshold,

@@ -567,10 +567,9 @@ Validate correctness, quality and performance on the deployment hardware before 
 
 ### Kimi FlashInfer Ascend kernels
 
-Set `--additional-config '{"enable_flashinfer_kimi": true}'` to opt in on Ascend 950.
-Install an A5 `flashinfer_ascend950` wheel that contains the Kimi W13, indexer
-prologue, and fused causal Conv1D operators. The CATLASS DSL paths also require the
-wheel's `catlass-dsl` extra. FlashInfer is an optional runtime dependency.
+The matching `flashinfer_ascend950` wheel provides Kimi W13, indexer prologue and
+fused causal Conv1D. Install the wheel with its `catlass-dsl` extra to use these
+operators on supported calls. vLLM selects them automatically.
 
 Add the wheel's `flashinfer_causal_conv1d_update_fused` vendor directory to
 `ASCEND_CUSTOM_OPP_PATH` before launching the vLLM process. CANN can cache this
