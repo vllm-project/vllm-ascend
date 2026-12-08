@@ -2765,3 +2765,182 @@ def test_layerwise_partial_tail_preserves_zero_external_load(pool_hit_tokens):
     assert load_spec.vllm_cached_tokens == aligned_local_tokens
     assert load_spec.kvpool_cached_tokens == pool_hit_tokens
     assert load_spec.can_load
+
+
+@pytest.mark.parametrize("load_async", [False, True])
+@patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
+def test_multiconnector_unselected_consumer_skips_unscheduled_save(mock_client_cls, load_async):
+    from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
+
+    config = make_config(
+        kv_role="kv_consumer",
+        block_size=16,
+        extra_config={
+            "backend": "memcache",
+            "use_layerwise": False,
+            "load_async": load_async,
+            "enable_lookup": True,
+            "save_decode_cache": False,
+        },
+    )
+    pool_scheduler = KVPoolScheduler(config, use_layerwise=False, kv_cache_config=make_resolved_cache_config(config))
+    mock_client_cls.return_value.closed = False
+    mock_client_cls.return_value.lookup.return_value = StoreLookupResult(32)
+
+    peer = MagicMock()
+    peer.get_num_new_matched_tokens.return_value = (63, True)
+    peer.build_connector_meta.return_value = SimpleNamespace(name="peer-meta")
+
+    store_connector = SimpleNamespace(
+        get_num_new_matched_tokens=pool_scheduler.get_num_new_matched_tokens,
+        update_state_after_alloc=pool_scheduler.update_state_after_alloc,
+        build_connector_meta=pool_scheduler.build_connector_meta,
+    )
+    multi = MultiConnector.__new__(MultiConnector)
+    multi._connectors = [peer, store_connector]
+    multi._requests_to_connector = {}
+    multi._extra_async_saves = {}
+
+    request = SimpleNamespace(
+        request_id="pd-req-1",
+        prompt_token_ids=list(range(64)),
+        all_token_ids=list(range(64)),
+        num_tokens=64,
+        num_prompt_tokens=64,
+        block_hashes=[b"h0", b"h1", b"h2", b"h3"],
+    )
+    blocks = MagicMock()
+    blocks.get_block_ids.return_value = ([10, 11, 12, 13],)
+
+    assert multi.get_num_new_matched_tokens(request, 0) == (63, True)
+    multi.update_state_after_alloc(request, blocks, 63)
+    peer.update_state_after_alloc.assert_called_once_with(request, blocks, 63)
+    assert "pd-req-1" not in pool_scheduler._async_loading_req_ids
+
+    # Step 1: Peer connector holds the request in WAITING_FOR_REMOTE_KVS, so
+    # Core does not schedule it and omits it from kv_connector_block_state.
+    waiting_output = SimpleNamespace(
+        finished_req_ids=set(),
+        preempted_req_ids=set(),
+        scheduled_new_reqs=[],
+        scheduled_cached_reqs=SimpleNamespace(req_ids=[], new_block_ids=[]),
+        num_scheduled_tokens={},
+        kv_connector_block_state=KVConnectorBlockState(
+            req_ids=set(),
+            resolve_block_ids=lambda _: ([10, 11, 12, 13],),
+            boundary_state_offloads={},
+        ),
+    )
+    multi_meta = multi.build_connector_meta(waiting_output)
+    ascend_meta = multi_meta.metadata[1]
+    assert ascend_meta.requests == []
+    assert "pd-req-1" not in pool_scheduler.load_specs
+    assert "pd-req-1" not in pool_scheduler._request_trackers
+
+    # Step 2: Peer transfer finishes and Core schedules the request for decode.
+    scheduled_req = SimpleNamespace(
+        req_id="pd-req-1",
+        prompt_token_ids=request.prompt_token_ids,
+        prefill_token_ids=request.prompt_token_ids,
+        num_computed_tokens=63,
+        block_ids=([10, 11, 12, 13],),
+    )
+    decode_output = SimpleNamespace(
+        finished_req_ids=set(),
+        preempted_req_ids=set(),
+        scheduled_new_reqs=[scheduled_req],
+        scheduled_cached_reqs=SimpleNamespace(req_ids=[], new_block_ids=[]),
+        num_scheduled_tokens={"pd-req-1": 1},
+        kv_connector_block_state=KVConnectorBlockState(
+            req_ids={"pd-req-1"},
+            resolve_block_ids=lambda _: ([10, 11, 12, 13],),
+            boundary_state_offloads={},
+        ),
+    )
+    decode_meta = pool_scheduler.build_connector_meta(decode_output)
+    assert decode_meta.requests == []
+    assert pool_scheduler._request_trackers["pd-req-1"].allocated_block_ids_by_group == [[10, 11, 12, 13]]
+
+
+def test_multiconnector_unselected_layerwise_ignores_unscheduled_remote_kv_wait():
+    config = make_config(
+        kv_role="kv_consumer",
+        block_size=16,
+        extra_config={"backend": "memcache", "enable_lookup": True, "save_decode_cache": False},
+    )
+    scheduler = create_kv_pool_scheduler(
+        config,
+        kv_cache_config=make_resolved_cache_config(config),
+        use_layerwise=True,
+    )
+    scheduler._get_layerwise_hit_tokens = MagicMock(return_value=32)
+    request = SimpleNamespace(
+        request_id="lw-pd-1",
+        prompt_token_ids=list(range(64)),
+        all_token_ids=list(range(64)),
+        num_tokens=64,
+        block_hashes=[b"h0", b"h1", b"h2", b"h3"],
+    )
+
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (32, False)
+    assert scheduler.load_specs["lw-pd-1"].can_load
+    # Another connector in MultiConnector won the request and passed 0 here.
+    scheduler.update_state_after_alloc(request, MagicMock(), 0)
+    assert "lw-pd-1" not in scheduler._async_loading_req_ids
+
+    waiting_output = SimpleNamespace(
+        finished_req_ids=set(),
+        preempted_req_ids=set(),
+        scheduled_new_reqs=[],
+        scheduled_cached_reqs=SimpleNamespace(req_ids=[], new_block_ids=[]),
+        num_scheduled_tokens={},
+    )
+    meta = scheduler.build_connector_meta(waiting_output)
+    assert meta.requests == []
+    assert "lw-pd-1" not in scheduler.load_specs
+
+
+@patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
+def test_selected_async_load_emits_load_only_meta_without_save(mock_client_cls):
+    config = make_config(
+        kv_role="kv_both",
+        block_size=16,
+        extra_config={"backend": "memcache", "load_async": True, "enable_lookup": True},
+    )
+    scheduler = KVPoolScheduler(config, use_layerwise=False, kv_cache_config=make_resolved_cache_config(config))
+    mock_client_cls.return_value.closed = False
+    mock_client_cls.return_value.lookup.return_value = StoreLookupResult(32)
+    request = SimpleNamespace(
+        request_id="async-req-1",
+        prompt_token_ids=list(range(64)),
+        all_token_ids=list(range(64)),
+        num_tokens=64,
+        block_hashes=[b"h0", b"h1", b"h2", b"h3"],
+    )
+    blocks = MagicMock()
+    blocks.get_block_ids.return_value = ([5, 6],)
+
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (32, True)
+    scheduler.update_state_after_alloc(request, blocks, 32)
+    assert "async-req-1" in scheduler._async_loading_req_ids
+
+    waiting_output = SimpleNamespace(
+        finished_req_ids=set(),
+        preempted_req_ids=set(),
+        scheduled_new_reqs=[],
+        scheduled_cached_reqs=SimpleNamespace(req_ids=[], new_block_ids=[]),
+        num_scheduled_tokens={},
+        kv_connector_block_state=KVConnectorBlockState(
+            req_ids=set(),
+            resolve_block_ids=lambda _: ([5, 6],),
+            boundary_state_offloads={},
+        ),
+    )
+    meta = scheduler.build_connector_meta(waiting_output)
+    assert len(meta.requests) == 1
+    req_meta = meta.requests[0]
+    assert req_meta.req_id == "async-req-1"
+    assert not req_meta.can_save
+    assert req_meta.load_spec is not None and req_meta.load_spec.can_load
+    assert req_meta.load_spec.kvpool_cached_tokens == 32
+    assert req_meta.block_ids_by_group == [[5, 6]]

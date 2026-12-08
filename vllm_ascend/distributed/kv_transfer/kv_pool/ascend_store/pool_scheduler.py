@@ -640,7 +640,11 @@ class BaseKVPoolScheduler(ABC):
         block_ids: list[list[int]],
     ) -> ReqMeta | None:
         load_spec = self.load_specs.pop(request_id, None)
-        if not load_spec:
+        # In MultiConnector setups, a peer connector (e.g. MooncakeHybridConnector)
+        # can hold a request in WAITING_FOR_REMOTE_KVS while passing
+        # num_external_tokens=0 to AscendStore. Ignore any request that is not
+        # actually scheduled for an AscendStore async load.
+        if not load_spec or not load_spec.can_load or request_id not in self._async_loading_req_ids:
             return None
         num_tokens_to_compute = load_spec.kvpool_cached_tokens
         if (num_tokens_to_compute % self._block_size != 0) and (
@@ -665,7 +669,7 @@ class BaseKVPoolScheduler(ABC):
             request_tracker,
             self.cache_transfer_granularity,
             load_spec=load_spec,
-            skip_save=None,
+            skip_save=True,
             block_hashes=request.block_hashes,
             discard_partial_chunks=self._discard_partial_chunks,
             original_block_size=self.original_block_size,
