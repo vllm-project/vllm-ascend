@@ -244,6 +244,8 @@ class Backend(ABC):
         addrs: list[list[int]],
         sizes: list[list[int]],
         session_ids: list[str] | None = None,
+        *,
+        memory_location: MemoryLocation | None = None,
     ) -> bool | list[bool] | None:
         """Store a batch, returning False for a detected backend failure.
 
@@ -252,6 +254,8 @@ class Backend(ABC):
         ``session_ids`` optionally carries one session id per key so backends
         can co-locate the KV cache of the same request; backends without
         placement control ignore it.
+        ``memory_location`` identifies the local source buffers for this batch.
+        ``None`` uses the original backend path and its result conventions.
         """
         pass
 

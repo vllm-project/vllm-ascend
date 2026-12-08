@@ -153,6 +153,22 @@ class LoadSpec:
         return max(start_block, self.pool_hit_tokens // block_size)
 
 
+def affinity_session_id_of(request: Any) -> str:
+    """Return the placement identity of ``request``.
+
+    Prefers the ``affinity_session_id`` property of :class:`ReqMeta`, then the
+    raw ``session_id``, and finally the request id. Lightweight request fakes
+    without these attributes fall back to ``req_id``.
+    """
+    affinity = getattr(request, "affinity_session_id", None)
+    if isinstance(affinity, str) and affinity:
+        return affinity
+    session_id = getattr(request, "session_id", None)
+    if isinstance(session_id, str) and session_id:
+        return session_id
+    return request.req_id
+
+
 @dataclass(init=False)
 class ReqMeta:
     # Request id
@@ -290,6 +306,10 @@ class ReqMeta:
     def block_ids(self) -> list[int]:
         return self.block_ids_by_group[0] if self.block_ids_by_group else []
 
+    @block_ids.setter
+    def block_ids(self, block_ids: list[int] | list[list[int]]) -> None:
+        self.block_ids_by_group = normalize_block_ids_by_group(block_ids)
+
     @property
     def affinity_session_id(self) -> str:
         """Identity used to co-locate one conversation's KV in MemCache."""
@@ -297,10 +317,6 @@ class ReqMeta:
         if isinstance(session_id, str) and session_id:
             return session_id
         return self.req_id
-
-    @block_ids.setter
-    def block_ids(self, block_ids: list[int] | list[list[int]]) -> None:
-        self.block_ids_by_group = normalize_block_ids_by_group(block_ids)
 
     def get_event_token_ids(self, start: int, end: int) -> list[int] | None:
         """Return token ids for an absolute request range.

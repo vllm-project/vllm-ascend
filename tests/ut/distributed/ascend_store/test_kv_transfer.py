@@ -878,7 +878,7 @@ class TestKVCacheStoreSendingThread(unittest.TestCase):
                 thread.request_queue.put(request)
                 original_put = store.put
 
-                def put(keys, addrs, sizes, original_put=original_put, put_result=put_result):
+                def put(keys, addrs, sizes, session_ids=None, original_put=original_put, put_result=put_result):
                     original_put(keys, addrs, sizes)
                     return put_result
 
@@ -1381,7 +1381,7 @@ class TestKVCacheStoreSendingThread(unittest.TestCase):
         event = MagicMock()
         event.synchronize.side_effect = lambda: order.append("ready")
 
-        def put(keys, addrs, sizes, *, memory_location):
+        def put(keys, addrs, sizes, session_ids=None, *, memory_location):
             order.append(memory_location.value)
             return [True]
 

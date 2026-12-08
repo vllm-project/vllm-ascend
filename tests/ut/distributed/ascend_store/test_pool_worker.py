@@ -2636,7 +2636,7 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
             if "wait for draft copy" in trace:
                 host_pages[3] = draft_byte
 
-        def put(keys, addrs, sizes, *, memory_location):
+        def put(keys, addrs, sizes, session_ids=None, *, memory_location):
             self.assertEqual(len(keys), 1)
             self.assertIs(memory_location, MemoryLocation.HOST)
             self.assertEqual(addrs, [[addressof(host_pages) + page_size]])

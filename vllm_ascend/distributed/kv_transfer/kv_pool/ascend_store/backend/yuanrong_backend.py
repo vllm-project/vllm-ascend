@@ -186,9 +186,13 @@ class YuanrongBackend(Backend):
         addrs: list[list[int]],
         sizes: list[list[int]],
         session_ids: list[str] | None = None,
+        *,
+        memory_location: MemoryLocation | None = None,
     ) -> bool:
         # session_ids (per-key session affinity) is a MemCache-only placement
         # hint; yuanrong placement is not request-affine.
+        if memory_location is MemoryLocation.HOST:
+            raise ValueError("Yuanrong does not support Host pool transfers")
         assert self.store is not None
         failed_keys_for_log = keys
         try:

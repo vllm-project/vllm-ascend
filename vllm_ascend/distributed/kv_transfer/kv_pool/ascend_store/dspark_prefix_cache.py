@@ -13,6 +13,7 @@ import numpy as np
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     ReqMeta,
+    affinity_session_id_of,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
     block_hash_to_str,
@@ -250,7 +251,7 @@ class DSparkPrefixCache:
                     missing,
                     [self.page_bytes] * len(missing),
                     _LEASE_TTL_MS,
-                    [request.affinity_session_id] * len(missing),
+                    [affinity_session_id_of(request)] * len(missing),
                 )
                 if gvas is not None:
                     allocated = [

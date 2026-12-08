@@ -1243,7 +1243,7 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_new_request_propagates_session_id_to_tracker(self, mock_client_cls):
         config = self._make_config()
-        scheduler = KVPoolScheduler(config, use_layerwise=False)
+        scheduler = KVPoolScheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
         request = MagicMock(
             request_id="turn-2",
             session_id="conversation-A",
@@ -1273,7 +1273,7 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_async_load_propagates_session_id_to_tracker(self, mock_client_cls):
         config = self._make_config()
-        scheduler = KVPoolScheduler(config, use_layerwise=False)
+        scheduler = KVPoolScheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
         request = MagicMock(
             request_id="turn-2",
             session_id="conversation-A",
@@ -1290,7 +1290,7 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_boundary_state_offload_keeps_session_affinity(self, mock_client_cls):
         config = self._make_config()
-        scheduler = KVPoolScheduler(config, use_layerwise=False)
+        scheduler = KVPoolScheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
         scheduler.can_put = True
         scheduler.cache_coordinator = SimpleNamespace(mamba_group_ids={1})
         request = MagicMock(request_id="turn-2", session_id="conversation-A", block_hashes=[b"h0"])
@@ -1321,7 +1321,7 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
             use_eagle=False,
         )
         scheduler._in_flight_save_blocks = InFlightSaveBlockTracker(expected_worker_count=1)
-        scheduler._block_pool = SimpleNamespace(blocks=[MagicMock() for _ in range(4)])
+        scheduler._block_pool = SimpleNamespace(blocks=[MagicMock() for _ in range(4)], touch=MagicMock())
         scheduler._finished_partial_tail_metas = {}
         scheduler._request_trackers = {}
         scheduler._request_trackers["turn-2"] = RequestTracker(
