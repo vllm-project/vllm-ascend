@@ -424,7 +424,9 @@ def make_qsa_kernel_page_cache(
             backing,
             dtype=dtype,
             num_blocks=physical_page_count,
-            item_shape=(num_kv_heads, kernel_block_size, width) if use_hnd else (kernel_block_size, num_kv_heads, width),
+            item_shape=(num_kv_heads, kernel_block_size, width)
+            if use_hnd
+            else (kernel_block_size, num_kv_heads, width),
             storage_offset=storage_offset + offset,
             block_stride=pair_bytes,
         )

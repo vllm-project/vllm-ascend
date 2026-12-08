@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -73,7 +74,7 @@ def test_resolve_qsa_kv_layout_rejects_invalid_page_size() -> None:
 
 @pytest.mark.parametrize("is_hnd", [False, True])
 def test_run_union_gbsa_selects_layout_kv(is_hnd: bool) -> None:
-    captured: dict[str, object] = {}
+    captured: dict[str, Any] = {}
 
     def fake_union_metadata(*args, **kwargs):
         captured["meta_kv_heads"] = args[3]
@@ -119,8 +120,8 @@ def test_run_union_gbsa_selects_layout_kv(is_hnd: bool) -> None:
 
 
 @pytest.mark.parametrize("is_hnd", [False, True])
-def test_qsa_store_cache_rows_passes_2d_grid_and_strides(monkeypatch, is_hnd: bool) -> None:
-    launched: dict[str, object] = {}
+def test_qsa_store_cache_rows_passes_1d_grid_and_strides(monkeypatch, is_hnd: bool) -> None:
+    launched: dict[str, Any] = {}
 
     class _FakeKernel:
         def __getitem__(self, grid):
@@ -148,7 +149,7 @@ def test_qsa_store_cache_rows_passes_2d_grid_and_strides(monkeypatch, is_hnd: bo
 
     triton_qsa.qsa_store_cache_rows(cache, slots, rows, is_hnd=is_hnd)
 
-    assert launched["grid"] == (3, 2)
+    assert launched["grid"] == (3,)
     args = launched["args"]
     # args: cache, slots, rows, stride_block, stride_head, stride_token, stride_dim, ...
     if is_hnd:
@@ -158,6 +159,7 @@ def test_qsa_store_cache_rows_passes_2d_grid_and_strides(monkeypatch, is_hnd: bo
         assert args[4] == cache.stride(2)
         assert args[5] == cache.stride(1)
     assert launched["kwargs"]["PAGE_SIZE"] == 128
+    assert launched["kwargs"]["NUM_HEADS"] == 2
     assert launched["kwargs"]["WIDTH"] == 64
 
 

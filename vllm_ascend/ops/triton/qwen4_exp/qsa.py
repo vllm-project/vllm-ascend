@@ -70,7 +70,7 @@ def _pack_qsa_group_indices_kernel(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=("num_rows", "num_blocks"))
 def _store_qsa_rows_kernel(
     cache_ptr,
     slots_ptr,
@@ -85,15 +85,16 @@ def _store_qsa_rows_kernel(
     num_rows,
     num_blocks,
     PAGE_SIZE: tl.constexpr,
+    NUM_HEADS: tl.constexpr,
     WIDTH: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ) -> None:
     row = tl.program_id(0)
-    head = tl.program_id(1).to(tl.int64)
     dims = tl.arange(0, BLOCK_D)
     slot = tl.load(slots_ptr + row)
     cache_capacity = num_blocks * PAGE_SIZE
     valid = (row < num_rows) & (slot >= 0) & (slot < cache_capacity)
+    mask = valid & (dims < WIDTH)
     # Triton-Ascend can validate addresses before applying the store mask.
     # Keep every lane in bounds even when graph padding supplies an invalid
     # positive slot. Cast before multiplying by a potentially large stride so
@@ -101,20 +102,11 @@ def _store_qsa_rows_kernel(
     safe_slot = tl.minimum(tl.maximum(slot, 0), cache_capacity - 1).to(tl.int64)
     block = safe_slot // PAGE_SIZE
     token = safe_slot % PAGE_SIZE
-    values = tl.load(
-        rows_ptr + row * stride_rows_row + head * stride_rows_head + dims * stride_rows_dim,
-        mask=valid & (dims < WIDTH),
-        other=0,
-    )
-    tl.store(
-        cache_ptr
-        + block * stride_cache_block
-        + head * stride_cache_head
-        + token * stride_cache_token
-        + dims * stride_cache_dim,
-        values,
-        mask=valid & (dims < WIDTH),
-    )
+    base_cache = block * stride_cache_block + token * stride_cache_token + dims * stride_cache_dim
+    base_row = row * stride_rows_row + dims * stride_rows_dim
+    for h in tl.static_range(NUM_HEADS):
+        values = tl.load(rows_ptr + base_row + h * stride_rows_head, mask=mask, other=0)
+        tl.store(cache_ptr + base_cache + h * stride_cache_head, values, mask=mask)
 
 
 @triton.jit
@@ -402,7 +394,7 @@ def qsa_store_cache_rows(
     rows = rows[:num_updates]
     if not num_updates:
         return
-    _store_qsa_rows_kernel[(num_updates, num_heads)](
+    _store_qsa_rows_kernel[(num_updates,)](
         cache,
         slot_mapping,
         rows,
@@ -416,6 +408,7 @@ def qsa_store_cache_rows(
         num_updates,
         num_blocks,
         PAGE_SIZE=page_size,
+        NUM_HEADS=num_heads,
         WIDTH=width,
         BLOCK_D=triton.next_power_of_2(width),
         num_warps=4,
