@@ -63,6 +63,7 @@ FP8_METHOD = "fp8"
 NATIVE_FP8_METHOD = "fp8_native"
 SOC_VERSION_INFERENCE_SERIES = ["Ascend310P3"]
 REGISTERED_ASCEND_OPS = {}
+DEEPSEEK_V41_MODEL_TYPES = frozenset({"deepseek_v41", "deepseek_v41_text", "deepseek_v4.1", "deepseek_v4.1_text"})
 
 ACL_FORMAT_FRACTAL_ND = 2
 ACL_FORMAT_FRACTAL_NZ = 29
@@ -203,15 +204,27 @@ def dsv4_skips_indexer_topk(config: Any, layer_idx: int, pp_start_layer: int | N
 
 def is_deepseek_v41(hf_config: Any) -> bool:
     """Identify the released V4.1 config at the model boundary."""
-    model_types = ("deepseek_v41", "deepseek_v41_text")
     if isinstance(hf_config, dict):
-        return hf_config.get("model_type") in model_types or is_deepseek_v41(hf_config.get("text_config"))
+        return hf_config.get("model_type") in DEEPSEEK_V41_MODEL_TYPES or is_deepseek_v41(hf_config.get("text_config"))
     # SpeculativeConfig may overwrite the instance model_type for DSpark.
     # The upstream flattened config class still identifies the V4.1 checkpoint.
     return (
-        getattr(type(hf_config), "model_type", None) in model_types
-        or getattr(hf_config, "model_type", None) in model_types
+        getattr(type(hf_config), "model_type", None) in DEEPSEEK_V41_MODEL_TYPES
+        or getattr(hf_config, "model_type", None) in DEEPSEEK_V41_MODEL_TYPES
         or (getattr(hf_config, "text_config", None) is not None and is_deepseek_v41(hf_config.text_config))
+    )
+
+
+def uses_v41_dspark_adaptive_verification(vllm_config: VllmConfig) -> bool:
+    spec = getattr(vllm_config, "speculative_config", None)
+    model = getattr(vllm_config, "model_config", None)
+    return (
+        getattr(spec, "method", None) == "dspark"
+        and getattr(spec, "enable_adaptive_verification", False)
+        and (
+            is_deepseek_v41(getattr(model, "hf_text_config", None))
+            or is_deepseek_v41(getattr(model, "hf_config", None))
+        )
     )
 
 

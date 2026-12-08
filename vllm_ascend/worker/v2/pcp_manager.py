@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 from vllm.config import CUDAGraphMode, VllmConfig
-from vllm.distributed import get_pp_group
+from vllm.distributed import get_pcp_group, get_pp_group
 
 # vLLM main (#56888) replaced buffer_utils.async_copy_to_gpu with
 # torch_utils.async_tensor_h2d (gaining out=/device=None support).
@@ -38,11 +38,12 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.attention.utils import apply_prefill_as_decode_mask, has_requests_to_run_as_prefill
 from vllm_ascend.ops.rotary_embedding import update_cos_sin
-from vllm_ascend.utils import get_max_replicated_pcp_prefill
+from vllm_ascend.utils import get_max_replicated_pcp_prefill, uses_v41_dspark_adaptive_verification
 from vllm_ascend.worker.v2.attn_utils import build_attn_state
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 
 if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.spec_decode.adaptive_verification import AdaptiveVerificationManager
     from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 
 
@@ -136,6 +137,8 @@ class AscendPCPManager(PCPManager):
     _is_draft_prefill_sharded: bool = False
     # The batch restore_for_sampling handed to sampling and the speculator.
     _sampling_global_batch: InputBatch | None = None
+    uses_v41_adaptive_decode: bool = False
+    _adaptive_decode_num_tokens: int | None = None
     # Draft input buffers and row count overwritten by staged rank-local
     # draft prefill inputs; the rows are stashed in the _draft_*_stash buffers.
     _staged_draft_inputs: tuple[InputBuffers, int] | None = None
@@ -209,6 +212,26 @@ class AscendPCPManager(PCPManager):
             # _pad_hidden_restore_idx writes both scheduled and padding rows.
             self._hidden_restore_idx_buffer = torch.empty(max_num_tokens, dtype=torch.int64, device=device)
 
+    def sync_adaptive_budget(self, adaptive_verification: "AdaptiveVerificationManager") -> int:
+        """Select one PCP budget before compaction and graph dispatch.
+
+        Upstream cost curves are synchronized within TP only. PCP ranks can
+        profile different costs, so independently selected budgets can differ.
+        Keep this adapter until upstream coordinates adaptive budgets over PCP.
+        """
+        batch_budget = adaptive_verification._batch_budget
+        assert batch_budget is not None
+        scheduled_drafts, non_draft_tokens, local_budget = batch_budget
+        # All PCP ranks share the schedule. Only the cost-based budget can differ.
+        draft_budget = get_pcp_group().broadcast_object(local_budget, src=0)
+        adaptive_verification._batch_budget = (scheduled_drafts, non_draft_tokens, draft_budget)
+        return sum(non_draft_tokens.values()) + draft_budget
+
+    def sync_draft_confidences(self, confidence_probs: torch.Tensor | None, num_reqs: int) -> None:
+        """Use identical confidence inputs to rank draft slots on every PCP rank."""
+        if confidence_probs is not None and num_reqs > 0:
+            get_pcp_group().broadcast(confidence_probs[:num_reqs], src=0)
+
     def set_runner_state(
         self,
         vllm_config: VllmConfig,
@@ -233,6 +256,7 @@ class AscendPCPManager(PCPManager):
 
     def bind_config(self, vllm_config: VllmConfig) -> None:
         self.vllm_config = vllm_config
+        self.uses_v41_adaptive_decode = uses_v41_dspark_adaptive_verification(vllm_config)
         self.shard_decode_requests: bool = self.shard_decode_requests and self.is_decode_sharded
 
     # TODO(vllm-project/vllm#69512): Remove the local short-prefill
@@ -267,13 +291,14 @@ class AscendPCPManager(PCPManager):
     # by every PCP attention backend.
     prepare_mla_batch_req_state = prepare_pcp_batch_req_state
 
-    def set_dispatch_batch_req_state(self, batch_state) -> None:
+    def set_dispatch_batch_req_state(self, batch_state, *, adaptive_num_tokens: int | None = None) -> None:
         """Keep dispatch classification in the runner's final request order.
 
         FlashMLA can reorder requests after PCP classification. Dispatch must
         use the reordered mask, just like the subsequent batch partition.
         """
         self._dispatch_prefill_runs_as_decode_np = getattr(batch_state, "prefill_runs_as_decode_np", None)
+        self._adaptive_decode_num_tokens = adaptive_num_tokens
 
     # TODO: Move PCP+DCP short-prefill replication and tail balancing into upstream
     # vLLM's PCPManager. Remove both overrides once all supported versions include it.
@@ -333,8 +358,8 @@ class AscendPCPManager(PCPManager):
 
     @property
     def is_decode_sharded(self) -> bool:
-        """Use the shared policy after the runner injects vllm_config."""
-        return self.vllm_config.parallel_config.pcp_shard_decode_requests
+        """V4.1 adaptive decode is replicated while prefill stays partitioned."""
+        return self.vllm_config.parallel_config.pcp_shard_decode_requests and not self.uses_v41_adaptive_decode
 
     def get_num_tokens_for_dispatch(
         self,
@@ -343,6 +368,12 @@ class AscendPCPManager(PCPManager):
     ) -> int:
         """Size dispatch from the same phase classification as partitioning."""
         effective_is_prefilling = apply_prefill_as_decode_mask(is_prefilling, self._dispatch_prefill_runs_as_decode_np)
+        adaptive_num_tokens = self._adaptive_decode_num_tokens
+        self._adaptive_decode_num_tokens = None
+        # For replicated decode the selected budget gives the exact local
+        # width. A mixed batch still needs normal PCP per-rank sizing.
+        if adaptive_num_tokens is not None and not self.is_decode_sharded and not effective_is_prefilling.any():
+            return adaptive_num_tokens
         return super().get_num_tokens_for_dispatch(num_scheduled_tokens, effective_is_prefilling)
 
     @property
@@ -416,6 +447,7 @@ class AscendPCPManager(PCPManager):
             not has_requests_to_run_as_prefill(global_batch)
             and self.vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
             and global_batch.num_draft_tokens == 0
+            and not (self.uses_v41_adaptive_decode and getattr(global_batch, "max_query_len", None) is not None)
         )
 
     def partition_batch(
@@ -480,6 +512,7 @@ class AscendPCPManager(PCPManager):
     ) -> AscendInputBatch:
         """Refresh Ascend-only local metadata after upstream PCP partitioning."""
         local_batch.is_dummy = getattr(global_batch, "is_dummy", False)
+        local_batch.max_query_len = global_batch.max_query_len
         self._pad_hidden_restore_idx(global_batch)
         if not self.is_decode_sharded:
             local_batch = self._pad_replicated_decode_graph(global_batch, local_batch)

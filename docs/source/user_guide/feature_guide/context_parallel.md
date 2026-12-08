@@ -142,8 +142,9 @@ For either method, remove `--enforce-eager` and add the following option to use 
 - Encoder-decoder models and LoRA are not supported with PCP.
 - PCP and DCP can be stacked for MLA and SFA. GQA does not support DCP. See
   [Combining PCP and DCP](#combining-pcp-and-dcp) for the supported sizes.
-- Adaptive verification is not supported with PCP speculative decoding.
-- Dynamic draft lengths are outside the currently validated scope.
+- DeepSeek-V4.1-Flash on Model Runner V2 supports DSpark adaptive verification with PCP and DCP size 1.
+  See the [model guide](../../tutorials/models/DeepSeek-V4.1-Flash.md#dspark-adaptive-verification-with-pcp) for graph and draft-length requirements.
+- Other dynamic draft configurations are outside the currently validated scope.
 
 ### Decode Context Parallel
 

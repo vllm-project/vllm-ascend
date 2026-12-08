@@ -45,6 +45,7 @@ from vllm_ascend.worker.v2.attn_utils import (
     build_attn_metadata_factory,
     build_attn_metadata_wrapper,
 )
+from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.spec_decode.dflash.aclgraph import DFlashAclGraphManager
 from vllm_ascend.worker.v2.spec_decode.dflash.speculator import (
     detect_draft_attn_architecture,
@@ -518,4 +519,14 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
                 is_profile=is_profile,
                 num_speculative_tokens=num_speculative_tokens,
             )
+        if (
+            isinstance(self.pcp_manager, AscendPCPManager)
+            and self.pcp_manager.uses_v41_adaptive_decode
+            and self.enable_adaptive_verification
+            and not dummy_run
+            and num_speculative_tokens != 0
+        ):
+            # The runner synchronizes tokens and logits. Adaptive allocation
+            # must also see the same confidence scores on every PCP rank.
+            self.pcp_manager.sync_draft_confidences(self.draft_token_confidence_probs, input_batch.num_reqs)
         return draft_tokens

@@ -343,9 +343,11 @@ def test_ascend_sequence_parallel_moe_supports_dp1(dp_size, tp_size, enable_ep, 
     assert config.use_sequence_parallel_moe is expected
 
 
-@pytest.mark.parametrize("method", ["dspark", "mtp"])
-@pytest.mark.parametrize("pcp_size,dcp_size", [(2, 1), (1, 2), (2, 2)])
-def test_validate_v41_adaptive_rejects_cp(method, pcp_size, dcp_size):
+@pytest.mark.parametrize(
+    "method,pcp_size,dcp_size",
+    [("mtp", 2, 1), ("mtp", 1, 2), ("mtp", 2, 2), ("dspark", 1, 2), ("dspark", 2, 2)],
+)
+def test_validate_v41_adaptive_rejects_unsupported_cp(method, pcp_size, dcp_size):
     config = SimpleNamespace(
         speculative_config=SimpleNamespace(method=method, enable_adaptive_verification=True),
         model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="deepseek_v41")),
@@ -356,6 +358,29 @@ def test_validate_v41_adaptive_rejects_cp(method, pcp_size, dcp_size):
     assert "enable_adaptive_verification=false" in str(exc.value)
     assert "--prefill-context-parallel-size 1" in str(exc.value)
     assert "--decode-context-parallel-size 1" in str(exc.value)
+
+
+@pytest.mark.parametrize("model_type", ["deepseek_v41", "deepseek_v41_text", "deepseek_v4.1", "deepseek_v4.1_text"])
+def test_validate_v41_adaptive_allows_dspark_pcp_with_dcp_disabled(model_type):
+    config = SimpleNamespace(
+        speculative_config=SimpleNamespace(method="dspark", enable_adaptive_verification=True),
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type=model_type)),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=2, decode_context_parallel_size=1),
+    )
+    _validate_deepseek_v41_adaptive_config(config)
+
+
+def test_validate_v41_adaptive_rejects_dcp_after_dspark_model_type_override():
+    class V41TextConfig(SimpleNamespace):
+        model_type = "deepseek_v41_text"
+
+    config = SimpleNamespace(
+        speculative_config=SimpleNamespace(method="dspark", enable_adaptive_verification=True),
+        model_config=SimpleNamespace(hf_config=V41TextConfig(model_type="dspark_head")),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=2, decode_context_parallel_size=2),
+    )
+    with pytest.raises(ValueError, match=r"V4.1 adaptive verification.*PCP=2, DCP=2"):
+        _validate_deepseek_v41_adaptive_config(config)
 
 
 @pytest.mark.parametrize("mode", ["plain", "fixed", "other_model", "cp_disabled"])

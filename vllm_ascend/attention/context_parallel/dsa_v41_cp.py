@@ -34,6 +34,7 @@ from vllm_ascend.attention.utils import (
 from vllm_ascend.core.kv_cache_interface import get_kv_cache_compression_ratio
 from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa, get_full_cos_and_sin_dsa_for_layer
+from vllm_ascend.utils import uses_v41_dspark_adaptive_verification
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, wait_for_device_metadata
 
 
@@ -267,7 +268,10 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
         self._pcp_world_size = vllm_config.parallel_config.prefill_context_parallel_size
         self.use_pcp = self._pcp_world_size > 1
         self._pcp_rank = get_pcp_group().rank_in_group
-        self._is_decode_sharded = vllm_config.parallel_config.pcp_shard_decode_requests
+        self._uses_v41_adaptive_decode = uses_v41_dspark_adaptive_verification(vllm_config)
+        self._is_decode_sharded = (
+            vllm_config.parallel_config.pcp_shard_decode_requests and not self._uses_v41_adaptive_decode
+        )
         self._max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         self._hidden_restore_idx_buffer = torch.empty(self._max_tokens, dtype=torch.int64, device=device)
 
@@ -502,6 +506,11 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
             mode = (has_prefill, has_prefill or self._is_decode_sharded)
             shared["mode"] = mode
         has_prefill, needs_global_metadata = mode
+        # V4.1 varlen replay keeps the admitted prefix followed by empty
+        # request rows. Uniform PCP padding can move those offsets backward.
+        restore_graph_offsets = full_graph_mode and not (
+            self._uses_v41_adaptive_decode and getattr(pcp_context.global_batch, "max_query_len", None) is not None
+        )
         self._global_builder.take_device_metadata_tasks()
 
         if needs_global_metadata:
@@ -518,7 +527,7 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
                 global_common = AscendDSAPCPMetadataBuilder._build_global_common_attn_metadata(
                     pcp_context, pcp_cache_group_idx, common_attn_metadata
                 )
-                if full_graph_mode:
+                if restore_graph_offsets:
                     global_common = AscendDSAPCPMetadataBuilder._build_graph_common_attn_metadata(
                         global_common, pcp_context.global_batch.num_reqs
                     )
@@ -534,7 +543,7 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
         local_common = self._build_local_common_attn_metadata(
             pcp_context, common_attn_metadata, pcp_cache_group_idx, has_prefill
         )
-        if full_graph_mode:
+        if restore_graph_offsets:
             offsets = shared.get("local_graph_offsets")
             if offsets is None:
                 local_common = AscendDSAPCPMetadataBuilder._build_graph_common_attn_metadata(

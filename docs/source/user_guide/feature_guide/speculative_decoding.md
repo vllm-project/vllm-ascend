@@ -708,7 +708,9 @@ vllm serve Qwen/Qwen3-8B \
 !!! warning
 
     Enable full decode ACLGraphs on the target. Fully eager and pure
-    `PIECEWISE` modes are unsupported, as are PP, PCP, DCP, and LoRA.
+    `PIECEWISE` modes are unsupported, as are PP, DCP, and LoRA.
+    PCP support is limited to DSpark on DeepSeek-V4.1-Flash with Model Runner V2.
+    See the [model guide](../../tutorials/models/DeepSeek-V4.1-Flash.md#dspark-adaptive-verification-with-pcp).
     Commercial use is restricted.
 
 Compare fixed and adaptive verification at your serving concurrency.
