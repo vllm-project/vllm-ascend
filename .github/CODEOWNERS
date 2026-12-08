@@ -305,8 +305,11 @@
 /tests/ut/models/test_qwen_gdn_recoverssm_metadata.py @wenjun91 @ShyRa1n @Biuapha @drslark @chenxi-hh
 /tests/ut/ops/test_kimi_kda_recoverssm.py @drslark @chenxi-hh @ShyRa1n @Biuapha
 
+# third-party integrations
+/vllm_ascend/third_party/ @linfeng-yuan
+
 # observability
-/vllm_ascend/observability @wenjinhust
+/vllm_ascend/observability @wenjinhust @djh95
 
 # profiler
 # /vllm_ascend/profiler

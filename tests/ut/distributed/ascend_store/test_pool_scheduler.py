@@ -1004,6 +1004,7 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
 
     def _make_config(self, kv_role="kv_producer", block_size=16, extra_config=None, num_layers=2):
         config = MagicMock()
+        config.num_hash_lookahead_tokens = 0
         config.kv_transfer_config.kv_role = kv_role
         config.kv_transfer_config.kv_connector_extra_config = extra_config or {}
         config.kv_transfer_config.get_from_extra_config.return_value = True
@@ -1874,6 +1875,7 @@ def test_abort_after_deferred_load_is_released_before_worker_dispatch(_):
     core.finished_recving_kv_req_ids = set()
     core.failed_recving_kv_req_ids = set()
     core._aborted_kv_loads = set()
+    core._kv_transfer_req_ids = set()
     core.aux_output_connector = core.ec_connector = None
     core._inflight_prefills = set()
     core._unreserve_parked = core._set_kv_fetch_stage = MagicMock()
