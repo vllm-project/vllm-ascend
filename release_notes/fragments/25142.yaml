@@ -5,5 +5,4 @@ entries:
   - category: breaking
     text: >-
       All compiler fusion passes are planned for removal in the next vLLM Ascend release.
-      Removing `QKNormRopeFusionPass` may affect RMSNorm and RoPE fusion in Gemma models,
-      including Gemma4.
+      Removing `QKNormRopeFusionPass` may affect RMSNorm and RoPE fusion in Gemma4.
