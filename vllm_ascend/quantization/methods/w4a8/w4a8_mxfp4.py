@@ -468,7 +468,6 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
                 prepared is not None
                 and prepared.supports(hidden_states, pertoken_scale, mlp_compute_input.group_list, beta, linear_beta)
                 and not torch.compiler.is_compiling()
-                and not torch.npu.is_current_stream_capturing()
             ):
                 out, out_scale = prepared(
                     hidden_states,
