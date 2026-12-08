@@ -320,7 +320,7 @@ def _failed_initialization_worker(rank: int, port: int) -> None:
 
     rpc = SimpleNamespace(worker=SimpleNamespace(rebuild=rebuild), rank=rank, handle_output=unexpected_response)
     # vLLM main prepends the RPC call id to the request tuple.
-    rpc_request = ("rebuild", (), {}, None) if vllm_version_is("0.34.0") else (0, "rebuild", (), {}, None)
+    rpc_request: Any = ("rebuild", (), {}, None) if vllm_version_is("0.34.0") else (0, "rebuild", (), {}, None)
     try:
         WorkerProc._execute_worker_rpc(rpc, rpc_request)
     except SystemExit as error:
