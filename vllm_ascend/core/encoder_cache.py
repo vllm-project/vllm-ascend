@@ -15,6 +15,7 @@ def plan_encoder_inputs(
     num_new_tokens: int,
     encoder_compute_budget: int,
     shift_computed_tokens: int,
+    publication_inputs: list[int] | None = None,
 ) -> tuple[list[int], int, int, list[int], list[int], list[tuple[str, int]]]:
     if vllm_version_is("0.34.0"):
         result = scheduler._try_schedule_encoder_inputs(
@@ -31,6 +32,7 @@ def plan_encoder_inputs(
         num_new_tokens,
         encoder_compute_budget,
         shift_computed_tokens=shift_computed_tokens,
+        publication_inputs=publication_inputs,
     )
 
 

@@ -272,6 +272,33 @@ def test_prefill_chunk_reserves_mtp_lookahead(scheduler_cls, path, lookahead, ch
     assert request.num_computed_tokens == expected_end
 
 
+@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="Producer publication reuse was added in vLLM #71228")
+@pytest.mark.parametrize("scheduler_cls", [BalanceScheduler, DyntraLBScheduler, RecomputeScheduler])
+@pytest.mark.parametrize("running", [False, True], ids=["waiting", "running"])
+def test_encoder_only_cache_publication_uses_scheduled_window(scheduler_cls, running):
+    scheduler = _make_scheduler(scheduler_cls)
+    scheduler.is_mm_encoder_only = True
+    scheduler.num_prefill_lookahead = 0
+    scheduler.max_num_scheduled_tokens = 8
+    request = _image_request([("first", 8), ("second", 4)])
+    scheduler.add_request(request)
+    if running:
+        first = scheduler.schedule()
+        assert first.scheduled_encoder_inputs == {request.request_id: [0]}
+        _finish_prefill_chunk(scheduler, request, first)
+        assert request in scheduler.running
+
+    connector = MagicMock()
+    connector.get_cache_publication_rows.side_effect = lambda req, i: req.get_num_encoder_embeds(i)
+    scheduler.ec_connector = connector
+    start = request.num_computed_tokens
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {request.request_id: 8}
+    assert not output.scheduled_encoder_inputs
+    connector.commit_cache_publication.assert_called_once_with(request, [1 if running else 0], start, start + 8)
+    connector.commit_local_encode.assert_not_called()
+
+
 def _capture_encoder_refs_before_update(scheduler, request, captured):
     update = scheduler._update_after_schedule
 

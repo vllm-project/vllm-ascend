@@ -317,6 +317,7 @@ class RecomputeScheduler(Scheduler):
 
             # Schedule encoder inputs.
             encoder_inputs_to_schedule = None
+            publication_inputs: list[int] | None = [] if self.is_mm_encoder_only else None
             external_load_encoder_input: list[int] = []
             duplicate_encoder_inputs: list[int] = []
             encoder_evictions: list[tuple[str, int]] = []
@@ -336,6 +337,7 @@ class RecomputeScheduler(Scheduler):
                     num_new_tokens,
                     encoder_compute_budget,
                     shift_computed_tokens=self.num_prefill_lookahead,
+                    publication_inputs=publication_inputs,
                 )
 
             # Multi-module MTP: avoid ending a prefill chunk within
@@ -484,6 +486,13 @@ class RecomputeScheduler(Scheduler):
                 request.spec_token_ids = []
 
             # Encoder-related.
+            if publication_inputs and self.ec_connector is not None:
+                self.ec_connector.commit_cache_publication(
+                    request,
+                    publication_inputs,
+                    request.num_computed_tokens,
+                    request.num_computed_tokens + num_new_tokens,
+                )
             if encoder_inputs_to_schedule:
                 scheduled_encoder_inputs[request_id] = encoder_inputs_to_schedule
                 if iteration_details is not None:
@@ -665,6 +674,7 @@ class RecomputeScheduler(Scheduler):
                         continue
 
                 encoder_inputs_to_schedule = None
+                publication_inputs = [] if self.is_mm_encoder_only else None
                 external_load_encoder_input = []
                 duplicate_encoder_inputs = []
                 encoder_evictions = []
@@ -764,6 +774,7 @@ class RecomputeScheduler(Scheduler):
                             num_new_tokens,
                             encoder_compute_budget,
                             shift_computed_tokens=self.num_prefill_lookahead,
+                            publication_inputs=publication_inputs,
                         )
 
                     # Multi-module MTP: avoid ending a prefill chunk within
@@ -911,6 +922,10 @@ class RecomputeScheduler(Scheduler):
                 if num_computed_tokens + num_new_tokens < request.num_tokens:
                     self._inflight_prefills.add(request)
                 # Encoder-related.
+                if publication_inputs and self.ec_connector is not None:
+                    self.ec_connector.commit_cache_publication(
+                        request, publication_inputs, num_computed_tokens, num_computed_tokens + num_new_tokens
+                    )
                 if encoder_inputs_to_schedule:
                     scheduled_encoder_inputs[request_id] = encoder_inputs_to_schedule
                     if iteration_details is not None:
