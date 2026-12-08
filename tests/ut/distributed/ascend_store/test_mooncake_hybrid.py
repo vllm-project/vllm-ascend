@@ -14,6 +14,7 @@ import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config
 
 # isort: split
+from vllm.logger import logger
 from vllm.v1.kv_cache_interface import KVCacheConfig
 
 from tests.ut.distributed.ascend_store import test_pool_scheduler as scheduler_tests
@@ -483,7 +484,7 @@ class TestMooncakeHybrid(unittest.TestCase):
         keys = scheduler.store_scheduler.batch_is_readable.call_args_list[0].args[0]
         self.assertEqual(keys[0], "model@mooncake_hybrid_v1:layout@group:0@block:16@6831@0")
 
-    def save_prefix(self: unittest.TestCase, worker, last_chunk=True):
+    def save_prefix(self: unittest.TestCase, worker, last_chunk=True, extra_request: ReqMeta | None = None):
         request = ReqMeta(
             "request",
             token_len_chunk=64,
@@ -494,6 +495,8 @@ class TestMooncakeHybrid(unittest.TestCase):
         )
         meta = AscendConnectorMetadata(set())
         meta.add_request(request)
+        if extra_request is not None:
+            meta.add_request(extra_request)
         worker.prepare_layerwise_step(meta)
         worker.start_load_kv(meta)
         for _ in range(4):
@@ -510,38 +513,40 @@ class TestMooncakeHybrid(unittest.TestCase):
         shared_key = worker._make_layerwise_full_key(0, b"h1".hex())
         store.objects[existing_key] = bytearray(sum(worker.group_block_len[0]))
         store.complete.add(existing_key)
+        rejected = {
+            worker._make_layerwise_full_key(0, b"h2".hex()): -1,
+            worker._make_layerwise_full_key(1, b"h5".hex()): -2,
+        }
+        peer_payloads = {key: bytearray(b"peer") for key in rejected}
+        store.objects.update(peer_payloads)
+        real_start = store.batch_put_start
 
-        meta = AscendConnectorMetadata(set())
-        meta.add_request(
-            ReqMeta(
-                "first",
-                token_len_chunk=64,
-                block_ids_by_group=[[1, 2, 3, 4], [1, 2], [1, 2, 3, 4]],
-                block_hashes=[b"h0", b"h1", b"h2", b"h3"],
-                can_save=True,
-                is_last_chunk=False,
-            )
-        )
-        meta.add_request(
-            ReqMeta(
-                "second",
-                token_len_chunk=64,
-                block_ids_by_group=[[4, 5, 6, 7], [4, 5], [4, 5, 6, 7]],
-                block_hashes=[b"h0", b"h1", b"h4", b"h5"],
-                can_save=True,
-                is_last_chunk=False,
-            )
+        def start(keys, sizes):
+            accepted = [(key, size) for key, size in zip(keys, sizes, strict=True) if key not in rejected]
+            real_start([key for key, _ in accepted], [size for _, size in accepted])
+            return [rejected.get(key, 0) for key in keys]
+
+        second = ReqMeta(
+            "second",
+            token_len_chunk=64,
+            block_ids_by_group=[[4, 5, 6, 7], [4, 5], [4, 5, 6, 7]],
+            block_hashes=[b"h0", b"h1", b"h4", b"h5"],
+            can_save=True,
+            is_last_chunk=False,
         )
         with (
             patch.object(store, "batch_is_exist", wraps=store.batch_is_exist) as exists,
-            patch.object(store, "batch_put_start", wraps=store.batch_put_start) as start,
+            patch.object(store, "batch_put_start", side_effect=start) as put_start,
+            patch.object(store, "batch_revoke", wraps=store.batch_revoke) as revoke,
+            self.assertLogs(logger, level="WARNING") as logs,
         ):
-            worker.prepare_layerwise_step(meta)
+            first = self.save_prefix(worker, last_chunk=False, extra_request=second)
 
         exists.assert_called_once()
-        start.assert_called_once()
+        put_start.assert_called_once()
+        revoke.assert_not_called()
         candidates = exists.call_args.args[0]
-        keys, sizes = start.call_args.args
+        keys, sizes = put_start.call_args.args
         self.assertEqual(len(candidates), len(set(candidates)))
         self.assertEqual(keys, [key for key in candidates if key != existing_key])
         self.assertIn(shared_key, keys)
@@ -550,42 +555,15 @@ class TestMooncakeHybrid(unittest.TestCase):
             group = int(key.split("@group:", 1)[1].split("@", 1)[0])
             self.assertEqual(size, sum(worker.group_block_len[group]))
 
-        worker.start_load_kv(meta)
-        for _ in range(4):
-            worker.wait_for_layer_load()
-            with attention_transfer_window():
-                pass
-            worker.save_kv_layer(meta)
-        worker.wait_for_previous_save()
-
-        self.assertEqual(store.complete, {existing_key, *keys})
+        self.assertEqual(store.complete, {existing_key, *keys} - rejected.keys())
+        for key, payload in peer_payloads.items():
+            self.assertIs(store.objects[key], payload)
+        messages = "\n".join(logs.output)
+        self.assertIn("rejected 1/5 keys for group=0 (codes=[-1])", messages)
+        self.assertIn("rejected 1/3 keys for group=1 (codes=[-2])", messages)
         tracker = worker._layerwise_session_tracker
-        for req_id in ("first", "second"):
-            self.assertIn((shared_key, 1), tracker.prepare_load_entries(req_id, [], group_id=0))
-        self.assertFalse(errors)
-
-    def test_rejected_put_key_is_left_to_its_existing_writer(self):
-        worker, store, _, _, errors = self.make_hybrid()
-        rejected_key = worker._make_layerwise_full_key(0, b"h0".hex())
-        peer_payload = bytearray(sum(worker.group_block_len[0]))
-        store.objects[rejected_key] = peer_payload
-        real_start = store.batch_put_start
-
-        def start(keys, sizes):
-            accepted = [(key, size) for key, size in zip(keys, sizes, strict=True) if key != rejected_key]
-            real_start([key for key, _ in accepted], [size for _, size in accepted])
-            return [-1 if key == rejected_key else 0 for key in keys]
-
-        with (
-            patch.object(store, "batch_put_start", side_effect=start),
-            patch.object(store, "batch_revoke", wraps=store.batch_revoke) as revoke,
-        ):
-            self.save_prefix(worker)
-
-        revoke.assert_not_called()
-        self.assertIs(store.objects[rejected_key], peer_payload)
-        self.assertEqual(store.complete, set(store.objects) - {rejected_key})
-        self.assertTrue(store.complete)
+        for request in (first, second):
+            self.assertIn((shared_key, 1), tracker.prepare_load_entries(request.req_id, [], group_id=0))
         self.assertFalse(errors)
 
     def test_unequal_cache_entries_in_one_physical_layer(self):

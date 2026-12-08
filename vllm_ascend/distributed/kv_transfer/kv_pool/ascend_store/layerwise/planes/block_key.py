@@ -15,6 +15,7 @@ Two session protocols live here, both ending in the same worker store I/O:
 
 from __future__ import annotations
 
+from collections import Counter
 from copy import copy
 from typing import TYPE_CHECKING
 
@@ -22,7 +23,6 @@ from vllm.logger import logger
 
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, RSWASpec, get_group_layer_layouts
 from vllm_ascend.core.kv_cache_interface import supports_bounded_replay
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import require_aligned_batch_results
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.base import (
     LayerwiseDataPlane,
 )
@@ -154,7 +154,8 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
         started = set(previously_started)
         if new_keys:
             try:
-                results = worker._start_layerwise_put_keys(new_keys, worker._layerwise_object_size_bytes())
+                sizes = [worker._layerwise_object_size_bytes()] * len(new_keys)
+                results = worker._start_layerwise_put_keys(new_keys, sizes)
             except Exception as exc:
                 logger.error("Layerwise batch_put_start failed keys=%s error=%s", new_keys, exc)
                 with worker._put_started_keys_lock:
@@ -338,45 +339,43 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
             return
 
         worker = self._worker
-        groups = {group for _, group, _ in put_plans}
-        group_sizes = {group: sum(worker.group_block_len[group]) for group in groups}
-        object_sizes: dict[str, int] = {}
-        for _, group, key_indices in put_plans:
-            size = group_sizes[group]
-            for key, _ in key_indices:
-                if object_sizes.setdefault(key, size) != size:
-                    raise ValueError(f"Mooncake hybrid PUT key {key!r} has inconsistent object sizes")
+        # Hybrid keys encode the group, which determines the size of the object.
+        group_by_key = {key: group for _, group, entries in put_plans for key, _ in entries}
 
         with worker._put_started_keys_lock:
-            candidates = [key for key in object_sizes if key not in worker._put_started_keys]
+            candidates = [key for key in group_by_key if key not in worker._put_started_keys]
         # The in-flight set cannot tell whether a previous session already committed.
         # Probe once so completed objects are excluded before opening new sessions.
         missing = worker._filter_pool_existing_keys(candidates)
         started_now: set[str] = set()
         if missing:
+            groups = {group_by_key[key] for key in missing}
+            group_sizes = {group: sum(worker.group_block_len[group]) for group in groups}
             try:
-                codes = require_aligned_batch_results(
-                    "batch_put_start",
-                    missing,
-                    worker.m_store.batch_put_start(missing, [object_sizes[key] for key in missing]),
-                )
+                codes = worker._start_layerwise_put_keys(missing, [group_sizes[group_by_key[key]] for key in missing])
             except Exception:
                 worker._queue_layerwise_revoke_keys(missing)
                 raise
-            started_now = {key for key, code in zip(missing, codes, strict=True) if code == 0}
-            rejected_codes = [code for code in codes if code != 0]
-            if rejected_codes:
-                # A rejected key can belong to another writer. Leave its session alone.
-                logger.warning(
-                    "Mooncake hybrid put_start rejected %d/%d keys (codes=%s); those blocks stay unsaved this step.",
-                    len(rejected_codes),
-                    len(missing),
-                    rejected_codes[:4],
-                )
+            rejected_by_group: dict[int, list[int]] = {}
+            for key, code in zip(missing, codes, strict=True):
+                if code == 0:
+                    started_now.add(key)
+                else:
+                    rejected_by_group.setdefault(group_by_key[key], []).append(code)
+            if rejected_by_group:
+                attempted_by_group = Counter(group_by_key[key] for key in missing)
+                for group, rejected_codes in rejected_by_group.items():
+                    logger.warning(
+                        "Mooncake hybrid put_start rejected %d/%d keys for group=%d (codes=%s)",
+                        len(rejected_codes),
+                        attempted_by_group[group],
+                        group,
+                        rejected_codes[:4],
+                    )
 
         with worker._put_started_keys_lock:
             worker._put_started_keys.update(started_now)
-            started = worker._put_started_keys.intersection(object_sizes)
+            started = worker._put_started_keys.intersection(group_by_key)
         for view, group, key_indices in put_plans:
             entries = [(key, index) for key, index in key_indices if key in started]
             for key, index in entries:

@@ -863,12 +863,10 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             return keys
         return self._probe_pool_missing_keys(keys, exists, "Block-key pool")
 
-    def _start_layerwise_put_keys(self, keys: list[str], object_size: int) -> list[int]:
+    def _start_layerwise_put_keys(self, keys: list[str], sizes: list[int]) -> list[int]:
         if not keys:
             return []
-        return require_aligned_batch_results(
-            "batch_put_start", keys, self.m_store.batch_put_start(keys, [object_size] * len(keys))
-        )
+        return require_aligned_batch_results("batch_put_start", keys, self.m_store.batch_put_start(keys, sizes))
 
     def _start_layerwise_get_keys(self, keys: list[str]) -> list[int]:
         if not keys:

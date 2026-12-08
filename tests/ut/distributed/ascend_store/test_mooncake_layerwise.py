@@ -247,16 +247,22 @@ class TestMooncakeWorkerSessionPreparation(unittest.TestCase):
         worker.m_store.batch_get_start.return_value = [0, 0]
         worker.m_store.batch_get_end.return_value = 0
 
-        self.assertEqual(worker._start_layerwise_put_keys(keys, 60), [0, -1])
+        self.assertEqual(worker._start_layerwise_put_keys(keys, [60, 80]), [0, -1])
         self.assertEqual(worker._start_layerwise_get_keys(keys), [0, 0])
         worker._end_layerwise_load_keys(keys + ["k0"])
-        self.assertEqual(worker._start_layerwise_put_keys([], 60), [])
+        self.assertEqual(worker._start_layerwise_put_keys([], []), [])
         self.assertEqual(worker._start_layerwise_get_keys([]), [])
         worker._end_layerwise_load_keys([])
 
-        worker.m_store.batch_put_start.assert_called_once_with(keys, [60, 60])
+        worker.m_store.batch_put_start.assert_called_once_with(keys, [60, 80])
         worker.m_store.batch_get_start.assert_called_once_with(keys)
         worker.m_store.batch_get_end.assert_called_once_with(keys)
+
+    def test_put_start_rejects_misaligned_results(self):
+        worker = self._make_worker()
+        worker.m_store.batch_put_start.return_value = [0]
+        with self.assertRaisesRegex(RuntimeError, "batch_put_start returned 1 results for 2 keys"):
+            worker._start_layerwise_put_keys(["k0", "k1"], [60, 80])
 
     def test_put_start_uses_full_current_layout_size_and_skips_hits(self):
         worker = self._make_worker()
