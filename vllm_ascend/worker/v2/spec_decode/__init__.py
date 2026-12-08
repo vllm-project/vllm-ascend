@@ -41,6 +41,9 @@ _UPSTREAM_TO_ASCEND_SPECULATOR: dict[str, str] = {
     "vllm.v1.worker.gpu.spec_decode.lilicorr.speculator.LiLiCorrSpeculator": (
         "vllm_ascend.worker.v2.spec_decode.lilicorr.speculator.AscendLiLiCorrSpeculator"
     ),
+    "vllm.v1.worker.gpu.spec_decode.dspine.speculator.DSpineSpeculator": (
+        "vllm_ascend.worker.v2.spec_decode.dspine.speculator.AscendDSpineSpeculator"
+    ),
     "vllm.v1.worker.gpu.spec_decode.dflash2.speculator.DFlash2Speculator": (
         "vllm_ascend.worker.v2.spec_decode.dflash2.speculator.AscendDFlash2Speculator"
     ),

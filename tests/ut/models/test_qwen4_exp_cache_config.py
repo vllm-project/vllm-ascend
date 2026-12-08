@@ -539,6 +539,7 @@ def test_qwen4_cache_admission_matches_shared_planner_allocation() -> None:
         model_config=SimpleNamespace(max_model_len=135168, hf_config=SimpleNamespace(model_type="qwen4_exp")),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         cache_config=SimpleNamespace(
+            block_size=specs["model.layers.3.self_attn.attn"].block_size,
             mamba_cache_mode="align",
             num_gpu_blocks_override=None,
             prefix_cache_retention_interval=None,
@@ -589,6 +590,7 @@ def test_mamba_state_groups_merge_shares_one_block_table(monkeypatch) -> None:
         model_config=SimpleNamespace(max_model_len=135168, hf_config=SimpleNamespace(model_type="qwen4_exp")),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         cache_config=SimpleNamespace(
+            block_size=specs["model.layers.3.self_attn.attn"].block_size,
             mamba_cache_mode="align",
             num_gpu_blocks_override=None,
             prefix_cache_retention_interval=None,
@@ -1053,7 +1055,7 @@ def test_compressed_qsa_builder_and_cache_use_matching_pages(monkeypatch, manage
         assert group.backend is qsa.QSAIndexerBackend
         assert pcp_layer.get_attn_backend() is qsa.AscendPCPQSAIndexerBackend
     # The MRV2 metadata factory refines the manager size using this backend.
-    _create_qsa_metadata_builders(group, compressed_group, runtime_config, torch.device("cpu"), block_sizes[2])
+    _create_qsa_metadata_builders(group, config.kv_cache_groups[2], runtime_config, torch.device("cpu"), block_sizes[2])
     builder = group.get_metadata_builder(0)
     caches = attn_utils_v2._reshape_kv_cache_v2(attn_groups, raw, "auto", block_sizes, {}, config)
     from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers

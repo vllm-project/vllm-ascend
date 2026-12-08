@@ -2,6 +2,7 @@
 """Real TCP lifecycle tests with a fake allocation backend; no NPU needed."""
 
 import ast
+import hashlib
 import importlib
 import importlib.util
 import socket
@@ -13,6 +14,8 @@ from pathlib import Path
 
 import pytest
 import torch
+
+from vllm_ascend.ascend_config import SharedEngramConfig
 
 
 @pytest.fixture
@@ -53,6 +56,23 @@ def free_endpoint():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         return f"127.0.0.1:{sock.getsockname()[1]}"
+
+
+@pytest.mark.parametrize(
+    "indices",
+    [
+        ("quant_model_weights.safetensors.index.json",),
+        ("model.safetensors.index.json",),
+        ("model.safetensors.index.json", "quant_model_weights.safetensors.index.json"),
+    ],
+)
+def test_legacy_checkpoint_identity_is_unchanged(pool_module, tmp_path, indices):
+    expected = hashlib.sha256()
+    for name in ("config.json", *indices):
+        (tmp_path / name).write_bytes(b"{}")
+        expected.update(name.encode())
+        expected.update(b"{}")
+    assert pool_module.checkpoint_identity(tmp_path) == expected.hexdigest()
 
 
 def lifecycle_decorator():
@@ -439,6 +459,7 @@ def test_model_construction_rolls_back_first_layer_when_second_attach_fails(pool
         engram_weight_root="unused",
         engram_dp_shared_memory=False,
         layers=[layer, layer],
+        engram_offload_pool=None,
         local_engram_layer_ids=(0, 1),
     )
     config = types.SimpleNamespace(engram_layer_ids=[0, 1], engram_num_embeddings=[32, 32], engram_head_dim=256)
@@ -450,6 +471,8 @@ def test_model_construction_rolls_back_first_layer_when_second_attach_fails(pool
         vllm_config=vc,
         shared_pool_endpoint=["pool"],
         shared_pool_identity="model-a",
+        shared_config=types.SimpleNamespace(timeout_seconds=None),
+        offload_config=None,
         cpu_offload=True,
         torch=torch,
         AscendParallelEngramEmbedding=Embedding,
@@ -468,7 +491,8 @@ def test_model_construction_rolls_back_first_layer_when_second_attach_fails(pool
     assert owner.closed
 
 
-def test_merged_model_initializes_rotation_and_registers_replay():
+@pytest.mark.parametrize("dp_shared_memory", [False, True])
+def test_no_pool_model_uses_uva_and_initializes_replay(dp_shared_memory):
     path = Path(__file__).resolve().parents[3] / "vllm_ascend/models/deepseek_v41/model.py"
     model = next(
         n for n in ast.parse(path.read_text()).body if isinstance(n, ast.ClassDef) and n.name == "DeepseekV41Model"
@@ -490,8 +514,9 @@ def test_merged_model_initializes_rotation_and_registers_replay():
         engram_layout=types.SimpleNamespace(primes=[[[32]]]),
         engram_weight_root="unused",
         engram_root="unused",
-        engram_dp_shared_memory=False,
+        engram_dp_shared_memory=dp_shared_memory,
         layers=[layer],
+        engram_offload_pool=None,
         local_engram_layer_ids=(0,),
         has_engram=True,
         device="cpu",
@@ -511,10 +536,11 @@ def test_merged_model_initializes_rotation_and_registers_replay():
     )
     rotation = torch.stack([torch.eye(32), -torch.eye(32)])
     replay = object()
+    embedding_options = []
 
     class Embedding:
         def __init__(self, *args, **kwargs):
-            pass
+            embedding_options.append(kwargs)
 
         def bind_checkpoint(self, *args):
             pass
@@ -526,13 +552,17 @@ def test_merged_model_initializes_rotation_and_registers_replay():
         vllm_config=vc,
         shared_pool_endpoint=None,
         shared_pool_identity=None,
+        shared_config=None,
+        offload_config=None,
         cpu_offload=True,
         torch=torch,
         AscendParallelEngramEmbedding=Embedding,
         preflight_engram_checkpoint=lambda *args: None,
         engram_storage_dtype=lambda *args: torch.int8,
-        get_current_hardware_profile=lambda: types.SimpleNamespace(supports=lambda _: False),
-        HardwareCapability=types.SimpleNamespace(ENGRAM_MXFP8=object()),
+        get_current_hardware_profile=lambda: types.SimpleNamespace(
+            supports=lambda capability: capability == "host_vmm"
+        ),
+        HardwareCapability=types.SimpleNamespace(ENGRAM_MXFP8="mxfp8", ENGRAM_LOCAL_HOST_VMM="host_vmm"),
         remote_reader=None,
         get_ascend_config=lambda: types.SimpleNamespace(multistream_engram_overlap=False),
         EngramSharedInitError=type("EngramSharedInitError", (RuntimeError,), {}),
@@ -547,6 +577,13 @@ def test_merged_model_initializes_rotation_and_registers_replay():
     torch.testing.assert_close(model_obj.engram_rotation, rotation)
     assert model_obj.engram_hash == "hash" and model_obj.decoder_replay_layers is replay
     assert context == {"model.decoder_replay": replay}
+    assert len(embedding_options) == 1
+    options = embedding_options[0]
+    assert options.get("local_vmm", False) is False
+    assert options["dp_shared_memory"] is dp_shared_memory
+    assert options["offload_pool"] is None
+    assert options["remote_reader"] is None
+    assert options["shared_pool_endpoint"] is None
 
 
 def test_shutdown_retry_after_model_deletion_releases_tcp_lease(pool_module, owner):
@@ -610,7 +647,10 @@ def test_outer_model_init_failure_releases_attached_engram(pool_module, owner, c
     ns = dict(
         Base=object,
         close_engram_on_init_failure=lifecycle_decorator(),
-        get_ascend_config=lambda: types.SimpleNamespace(shared_engram=types.SimpleNamespace(backend="a3")),
+        get_ascend_config=lambda: types.SimpleNamespace(
+            shared_engram=SharedEngramConfig(backend="a3", endpoint=owner.endpoint)
+        ),
+        SharedEngramConfig=SharedEngramConfig,
         normalize_deepseek_v41_config=lambda config: config,
         DeviceOperator=types.SimpleNamespace(get_dsv41_packed_cache_ops=lambda: None),
         maybe_prefix=lambda *args: "model",
@@ -832,7 +872,10 @@ def test_invalid_bm_object_rejected_before_mapping(pool_module, owner):
         client.close()
 
 
-def test_sharded_clients_share_one_mapping_and_keep_leases_on_failed_last_close(pool_module, monkeypatch):
+@pytest.mark.parametrize("timeout_seconds", [None, 300])
+def test_sharded_clients_share_one_mapping_and_keep_leases_on_failed_last_close(
+    pool_module, monkeypatch, timeout_seconds
+):
     pool = pool_module
     monkeypatch.setattr(pool, "CHUNK_ROWS", 4)
     monkeypatch.setattr(pool, "GIB", 4)
@@ -848,7 +891,8 @@ def test_sharded_clients_share_one_mapping_and_keep_leases_on_failed_last_close(
     monkeypatch.setattr(pool.MemfabricRuntime, "acquire", lambda *args, **kwargs: runtime)
 
     class Client:
-        def __init__(self, endpoint, identity, *, device):
+        def __init__(self, endpoint, identity, *, device, timeout_seconds):
+            self.timeout_seconds = timeout_seconds
             i = int(endpoint)
             rows = 4 if i == 0 else 7
             self.manifest = {
@@ -894,8 +938,9 @@ def test_sharded_clients_share_one_mapping_and_keep_leases_on_failed_last_close(
 
     monkeypatch.setattr(pool, "SharedPoolClient", Client)
     monkeypatch.setattr(pool, "MappedHostBuffer", Buffer)
-    first = pool.ShardedPoolClient(["0", "1"], "model", device="cpu")
-    second = pool.ShardedPoolClient(["0", "1"], "model", device="cpu")
+    first = pool.ShardedPoolClient(["0", "1"], "model", device="cpu", timeout_seconds=timeout_seconds)
+    second = pool.ShardedPoolClient(["0", "1"], "model", device="cpu", timeout_seconds=timeout_seconds)
+    assert [client.timeout_seconds for client in first.clients] == [timeout_seconds] * 2
     assert first.clients[0] is second.clients[0]
     view = first.view("layer1", 3, 10, rows=11, width=1, dtype=torch.int8)
     other = second.view("layer2", 3, 10, rows=11, width=1, dtype=torch.int8)
@@ -922,7 +967,7 @@ def test_sharded_client_rejects_wrong_group_and_releases_leases(pool_module, mon
     closed = []
 
     class Client:
-        def __init__(self, endpoint, identity, *, device):
+        def __init__(self, endpoint, identity, *, device, timeout_seconds):
             i = int(endpoint)
             self.manifest = {"generation": str(i), "memfabric": {}, "shard": {"index": i, "count": 2}}
 
