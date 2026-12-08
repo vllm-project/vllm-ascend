@@ -4,11 +4,38 @@
 
 from copy import copy
 
+import torch
 from vllm.distributed import divide, get_pcp_group, get_tp_group
+from vllm.distributed.parallel_state import get_world_group, init_model_parallel_group
 from vllm.model_executor.layers.linear import ColumnParallelLinear, MergedColumnParallelLinear, RowParallelLinear
 from vllm.model_executor.utils import set_weight_attrs
 
 from vllm_ascend.utils import vllm_version_is
+
+_HEAD_PARALLEL_GROUP = None
+
+
+def get_head_parallel_group():
+    """Return one PP-local group spanning the PCP x TP head mesh."""
+    global _HEAD_PARALLEL_GROUP
+    if _HEAD_PARALLEL_GROUP is not None:
+        return _HEAD_PARALLEL_GROUP
+    size = get_tp_group().world_size * get_pcp_group().world_size
+    if size == get_tp_group().world_size:
+        _HEAD_PARALLEL_GROUP = get_tp_group()
+        return _HEAD_PARALLEL_GROUP
+    world = torch.distributed.get_world_size()
+    if world % size:
+        raise ValueError(f"World size {world} is not divisible by head-parallel size {size}")
+    ranks = torch.arange(world).reshape(-1, size).tolist()
+    world_group = get_world_group()
+    _HEAD_PARALLEL_GROUP = init_model_parallel_group(
+        ranks,
+        world_group.local_rank,
+        world_group.backend,
+        group_name="head_parallel",
+    )
+    return _HEAD_PARALLEL_GROUP
 
 
 def get_head_parallel_size(parallel_config) -> int:
@@ -105,12 +132,46 @@ class HeadParallelRowLinear(RowParallelLinear):
         self.tp_size = size
         self.tp_rank = get_head_parallel_rank()
         self.update_param_tp_status()
+        self.head_parallel_group = get_head_parallel_group()
 
-    def forward(self, input_):
+    def can_reduce_scatter_rows(self, num_rows: int) -> bool:
+        """Whether the combined TP x PCP group can split this row extent."""
+        return num_rows % self.head_parallel_group.world_size == 0
+
+    def forward(self, input_, scatter_idx=None, scatter_mask=None, input_is_scatter_ordered: bool = False):
         if not self.input_is_parallel:
             input_ = input_.chunk(self.tp_size, dim=-1)[self.tp_rank].contiguous()
+        if input_is_scatter_ordered and scatter_idx is not None:
+            raise ValueError("Pre-scattered head-parallel input must not provide scatter metadata")
         bias = None if self.tp_rank > 0 or self.skip_bias_add else self.bias
         output = self.quant_method.apply(self, input_, bias)
+        if input_is_scatter_ordered:
+            if not self.can_reduce_scatter_rows(output.shape[0]):
+                raise ValueError(
+                    "Pre-scattered head-parallel row count must be divisible "
+                    f"by the combined group size: {output.shape[0]} vs "
+                    f"{self.head_parallel_group.world_size}"
+                )
+            output = self.head_parallel_group.reduce_scatter(output, dim=0)
+            if not self.return_bias:
+                return output
+            return output, self.bias if self.skip_bias_add else None
+        if scatter_idx is not None:
+            if scatter_mask is None:
+                raise ValueError("Head-parallel reduce-scatter requires a validity mask")
+            from vllm_ascend.ops.triton.recurrent_pcp import pcp_index_mask
+
+            if not self.can_reduce_scatter_rows(scatter_idx.numel()):
+                raise ValueError(
+                    "Head-parallel reduce-scatter row count must be divisible "
+                    f"by the combined group size: {scatter_idx.numel()} vs "
+                    f"{self.head_parallel_group.world_size}"
+                )
+            output = pcp_index_mask(output, scatter_idx, scatter_mask)
+            output = self.head_parallel_group.reduce_scatter(output, dim=0)
+            if not self.return_bias:
+                return output
+            return output, self.bias if self.skip_bias_add else None
         # Sequence parallelism defers only TP reduction to the decoder.
         if self.pcp_group.world_size > 1:
             output = self.pcp_group.all_reduce(output)
