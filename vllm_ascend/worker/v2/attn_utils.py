@@ -1557,7 +1557,7 @@ def _reshape_kv_cache_v2(
                 kv_caches[layer_name] = mxfp_cache_views_for_spec(raw_cache, kv_cache_spec, kernel_block_size)
                 continue
 
-            handled, model_view = try_reshape_model_kv_cache_before_generic(
+            model_view = try_reshape_model_kv_cache_before_generic(
                 model_reshape_state,
                 layer_name,
                 kv_cache_spec,
@@ -1567,7 +1567,7 @@ def _reshape_kv_cache_v2(
                 kernel_block_size,
                 has_layerwise_reuse=has_layerwise_reuse,
             )
-            if handled:
+            if model_view is not None:
                 kv_caches[layer_name] = model_view
                 continue
 
@@ -1649,7 +1649,7 @@ def _reshape_kv_cache_v2(
                     kv_caches[layer_name] = typed_cache.view(kv_cache_shape)
                 continue
 
-            handled, model_view = try_reshape_model_kv_cache_after_hidden_state(
+            model_view = try_reshape_model_kv_cache_after_hidden_state(
                 layer_name,
                 kv_cache_spec,
                 raw_cache,
@@ -1657,7 +1657,7 @@ def _reshape_kv_cache_v2(
                 kv_cache_config,
                 kernel_block_size,
             )
-            if handled:
+            if model_view is not None:
                 kv_caches[layer_name] = model_view
                 continue
             if isinstance(kv_cache_spec, MambaSpec):
@@ -1718,13 +1718,13 @@ def _reshape_kv_cache_v2(
                 )
                 continue
 
-            handled, model_view = try_reshape_model_kv_cache_before_attention_spec(
+            model_view = try_reshape_model_kv_cache_before_attention_spec(
                 layer_name,
                 kv_cache_spec,
                 raw_cache,
                 kv_cache_config,
             )
-            if handled:
+            if model_view is not None:
                 kv_caches[layer_name] = model_view
                 continue
             if not isinstance(kv_cache_spec, AttentionSpec):

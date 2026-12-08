@@ -775,11 +775,11 @@ def reshape_qwen4_kv_cache_layer(
     kernel_block_size: int,
     *,
     has_layerwise_reuse: bool,
-) -> tuple[bool, object]:
+) -> torch.Tensor | tuple[torch.Tensor, ...] | list[torch.Tensor] | None:
     """Reconstruct one Qwen4 hybrid owner's view from the shared slab layout.
 
-    Returns ``(handled, view)``. ``HIDDEN`` owners return ``(False, None)`` so
-    they fall through to the generic ``HiddenStateCacheSpec`` view builder.
+    ``HIDDEN`` owners return ``None`` so they fall through to the generic
+    ``HiddenStateCacheSpec`` view builder.
     """
     owner = qwen4_cache_layout.owner(layer_name)
     if not isinstance(raw_slab, torch.Tensor):
@@ -793,7 +793,7 @@ def reshape_qwen4_kv_cache_layer(
     if owner.role == QSA_MAIN:
         assert isinstance(kv_cache_spec, FullAttentionSpec)
         region = qwen4_cache_layout.region("r0")
-        return True, make_qsa_kernel_page_cache(
+        return make_qsa_kernel_page_cache(
             raw_slab,
             dtype=kv_cache_spec.dtype,
             num_blocks=kv_cache_config.num_blocks,
@@ -830,7 +830,7 @@ def reshape_qwen4_kv_cache_layer(
             kernel_pages = kv_cache_spec.block_size // selected_kernel_block_size
             num_view_blocks *= kernel_pages
             storage_block_size = kv_cache_spec.get_num_kernel_states(selected_kernel_block_size)
-        return True, make_slab_view(
+        return make_slab_view(
             raw_slab,
             dtype=kv_cache_spec.dtype,
             num_blocks=num_view_blocks,
@@ -843,7 +843,7 @@ def reshape_qwen4_kv_cache_layer(
         ).transpose(1, 2)
     if owner.role == PLE:
         assert isinstance(kv_cache_spec, MambaSpec)
-        return True, [
+        return [
             make_slab_view(
                 raw_slab,
                 dtype=kv_cache_spec.dtypes[0],
@@ -860,7 +860,7 @@ def reshape_qwen4_kv_cache_layer(
                 f"Invalid Qwen4 hybrid Mamba role/shape for {layer_name}: "
                 f"role={owner.role}, shapes={kv_cache_spec.shapes}."
             )
-        return True, [
+        return [
             make_slab_view(
                 raw_slab,
                 dtype=dtype,
@@ -878,4 +878,4 @@ def reshape_qwen4_kv_cache_layer(
         ]
     if owner.role != HIDDEN:
         raise RuntimeError(f"Unsupported Qwen4 hybrid owner {owner}.")
-    return False, None
+    return None

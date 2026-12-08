@@ -11,7 +11,8 @@ path remains free of hardcoded model types and model-internal imports.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from copy import copy
+from dataclasses import dataclass, field
 from typing import Any
 
 import torch
@@ -303,7 +304,7 @@ def try_reshape_model_kv_cache_before_generic(
     kernel_block_size: int,
     *,
     has_layerwise_reuse: bool,
-) -> tuple[bool, Any]:
+) -> Any | None:
     """Model view reconstruction that runs before generic spec dispatch (Qwen4)."""
     if reshape_state.qwen4_cache_layout is not None:
         return reshape_qwen4_kv_cache_layer(
@@ -316,7 +317,7 @@ def try_reshape_model_kv_cache_before_generic(
             kernel_block_size,
             has_layerwise_reuse=has_layerwise_reuse,
         )
-    return False, None
+    return None
 
 
 def try_reshape_model_kv_cache_after_hidden_state(
@@ -326,7 +327,7 @@ def try_reshape_model_kv_cache_after_hidden_state(
     group: AttentionGroup,
     kv_cache_config: KVCacheConfig,
     kernel_block_size: int,
-) -> tuple[bool, Any]:
+) -> Any | None:
     """Model view reconstruction after HiddenStateCacheSpec (GLM5Next)."""
     return reshape_glm5next_kv_cache_layer(
         layer_name,
@@ -343,16 +344,16 @@ def try_reshape_model_kv_cache_before_attention_spec(
     kv_cache_spec: KVCacheSpec,
     raw_cache: Any,
     kv_cache_config: KVCacheConfig,
-) -> tuple[bool, Any]:
+) -> torch.Tensor | None:
     """Model auxiliary view reconstruction before generic AttentionSpec (Step5)."""
     if is_step5_aux_layer(layer_name):
-        return True, reshape_step5_aux_kv_cache(
+        return reshape_step5_aux_kv_cache(
             layer_name,
             kv_cache_spec,
             raw_cache,
             kv_cache_config.num_blocks,
         )
-    return False, None
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -489,11 +490,11 @@ class ModelAttnMetadataStepContext:
             target_names = [name for name in attn_group.layer_names if name not in self.draft_layer_names]
             draft_names = [name for name in attn_group.layer_names if name in self.draft_layer_names]
             if draft_names:
-                draft_common = replace(
-                    common_attn_metadata,
-                    copy_sfa_draft_index=0,
-                    copy_sfa_restore_tails=False,
-                )
+                # Shallow copy avoids re-running the 47-field dataclass __init__
+                # via dataclasses.replace() on every decode step.
+                draft_common = copy(common_attn_metadata)
+                draft_common.copy_sfa_draft_index = 0
+                draft_common.copy_sfa_restore_tails = False
                 metadata_variants = ([(target_names, common_attn_metadata)] if target_names else []) + [
                     (draft_names, draft_common)
                 ]

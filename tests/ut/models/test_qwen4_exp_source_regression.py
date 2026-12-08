@@ -112,17 +112,6 @@ def test_qsa_hot_paths_do_not_add_host_tensor_syncs() -> None:
     # are covered by the per-operator *_mrope.py NPU tests, not launch counts.
 
 
-def test_qsa_metadata_ignores_full_graph_dummy_request_boundaries() -> None:
-    model_isolation = _source("vllm_ascend/models/common/kv_cache_isolation.py")
-    branch_start = model_isolation.index("isinstance(attn_metadata_builder, QSAMetadataBuilder)")
-    branch_end = model_isolation.index("metadata_variants", branch_start)
-    branch = model_isolation[branch_start:branch_end]
-
-    assert "self.num_reqs > self.num_actual_reqs" in branch
-    assert "query_start_loc_cpu=layer_common.query_start_loc_cpu[" in branch
-    assert ": self.num_actual_reqs + 1" in branch
-
-
 def test_qsa_uses_fused_sparse_backends_and_upstream_qkv_projection() -> None:
     qsa = _source("vllm_ascend/models/qwen4_exp/qsa.py")
     assert "return qsa_select_paged_tokens_lightning_v2(" in qsa

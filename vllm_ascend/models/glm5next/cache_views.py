@@ -188,10 +188,10 @@ def reshape_glm5next_kv_cache_layer(
     attn_backend: AttentionBackend | None,
     num_blocks: int,
     kernel_block_size: int,
-) -> tuple[bool, list[torch.Tensor] | tuple[torch.Tensor, ...] | None]:
+) -> list[torch.Tensor] | tuple[torch.Tensor, ...] | None:
     """Build GLM5Next KPool tail and compressed indexer views in MRV2."""
     if isinstance(kv_cache_spec, AscendIndexerKPoolTailSpec):
-        return True, view_kpool_tail_cache(layer_name, kv_cache_spec, raw_cache, num_blocks)
+        return view_kpool_tail_cache(layer_name, kv_cache_spec, raw_cache, num_blocks)
     if (
         isinstance(kv_cache_spec, AscendMLAAttentionSpec)
         and getattr(kv_cache_spec, "model_version", None) == "glm5_next"
@@ -199,14 +199,14 @@ def reshape_glm5next_kv_cache_layer(
     ):
         if attn_backend is None:
             raise ValueError(f"Compressed indexer cache for {layer_name} requires an attention backend.")
-        return True, view_compressed_indexer_cache(
+        return view_compressed_indexer_cache(
             layer_name,
             kv_cache_spec,
             raw_cache,
             attn_backend,
             kernel_block_size * get_kv_cache_compression_ratio(kv_cache_spec),
         )
-    return False, None
+    return None
 
 
 def can_use_glm_unified_kv_cache(
