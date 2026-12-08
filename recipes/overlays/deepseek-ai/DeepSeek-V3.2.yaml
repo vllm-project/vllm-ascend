@@ -1,0 +1,236 @@
+# Source: https://github.com/vllm-project/vllm/blob/b6078025b4e10508426ab784752d1de0c827b66c/recipes/models/deepseek-ai/DeepSeek-V3.2.yaml
+# Ascend overlay transcribed from the vLLM-Ascend DeepSeek-V3.2 tutorial
+# (v0.23.0 docs) and first-party validated (see the accuracy reference
+# below). Rendering checked with vllm-project/recipes@068d1ea14ddb63cd7ba1852702e1beef0ea74e13.
+variants:
+  # The base recipe's default (fp8) / nvfp4 / redhat_nvfp4 variants carry no Ascend
+  # image; without these blocks the renderer falls back to the NVIDIA default
+  # image and emits an unrunnable `vllm serve` for ascend_910c
+  # (DeepSeek-V3.1 overlay precedent). They are pinned for installability
+  # only — these are GPU checkpoints that are not validated on Ascend; the
+  # verified Ascend deployment is the ascend_w8a8 variant below.
+  default:
+    hardware_overrides:
+      ascend_910c:
+        docker_image: quay.io/ascend/vllm-ascend:v0.23.0.post1-a3
+        docker_serve_command: "vllm serve"
+        install:
+          pip: false
+  nvfp4:
+    hardware_overrides:
+      ascend_910c:
+        docker_image: quay.io/ascend/vllm-ascend:v0.23.0.post1-a3
+        docker_serve_command: "vllm serve"
+        install:
+          pip: false
+  redhat_nvfp4:
+    hardware_overrides:
+      ascend_910c:
+        docker_image: quay.io/ascend/vllm-ascend:v0.23.0.post1-a3
+        docker_serve_command: "vllm serve"
+        install:
+          pip: false
+  ascend_w8a8:
+    hub: modelscope
+    model_id: vllm-ascend/DeepSeek-V3.2-W8A8
+    precision: int8
+    label: W8A8 MTP (ASCEND)
+    vram_minimum_gb: 834
+    supported_hardware:
+      - ascend_910c
+    supported_features: []
+    base_args:
+      - '--trust-remote-code'
+    min_vllm_version: '0.23.0'
+    tp: 8
+    extra_args:
+      - '--data-parallel-size'
+      - '2'
+      - '--enable-expert-parallel'
+      - '--seed'
+      - '1024'
+      - '--served-model-name'
+      - deepseek_v3_2
+      - '--max-model-len'
+      - '8192'
+      - '--max-num-batched-tokens'
+      - '4096'
+      - '--max-num-seqs'
+      - '16'
+      - '--quantization'
+      - ascend
+      - '--no-enable-prefix-caching'
+      - '--gpu-memory-utilization'
+      - '0.92'
+      - '--compilation-config'
+      - '{"cudagraph_mode": "FULL_DECODE_ONLY"}'
+      - '--speculative-config'
+      - '{"num_speculative_tokens": 3, "method": "deepseek_mtp"}'
+    extra_env:
+      HCCL_OP_EXPANSION_MODE: 'AIV'
+      OMP_PROC_BIND: 'false'
+      OMP_NUM_THREADS: '10'
+      VLLM_USE_V1: '1'
+      HCCL_BUFFSIZE: '200'
+      VLLM_ASCEND_ENABLE_MLAPO: '1'
+      PYTORCH_NPU_ALLOC_CONF: 'expandable_segments:True'
+      VLLM_ASCEND_ENABLE_FLASHCOMM1: '1'
+    hardware_overrides:
+      ascend_910c:
+        docker_image: quay.io/ascend/vllm-ascend:v0.23.0.post1-a3
+        docker_shm_size: 1g
+        docker_serve_command: "vllm serve"
+        install:
+          pip: false
+          docker: true
+    description: >-
+      ModelSlim W8A8 quantized checkpoint (ModelScope:
+      vllm-ascend/DeepSeek-V3.2-W8A8) — one Atlas 800 A3 (64 GB x 16) node,
+      DP2 x TP8 with 3-token deepseek_mtp speculative decoding, per tutorial
+      section 5.1.
+
+strategy_hardware:
+  single_node_tp:
+    ascend_910c: supported
+    ascend_950dt: unsupported
+  single_node_tep:
+    # TEP pins TP to the full node (16 NPUs on one Atlas 800 A3); combined
+    # with this variant's static --data-parallel-size 2, the command would
+    # request 32 NPUs from a 16-NPU node, so the strategy is not offered.
+    # The verified single-node deployment is DP2 x TP8 under single_node_tp.
+    ascend_910c: unsupported
+    ascend_950dt: unsupported
+  single_node_dep:
+    # The DEP emitter renders --data-parallel-size 16 with no
+    # --tensor-parallel-size, overriding the variant's static
+    # --data-parallel-size 2 — 16 full replicas of this ~694 GB checkpoint
+    # cannot fit on 64 GB devices. Not offered on ascend_910c.
+    ascend_910c: unsupported
+    ascend_950dt: unsupported
+  multi_node_tp:
+    # Not offered: the tutorial's validated two-node lane (section 5.2,
+    # first-party re-run 2026-12-07 — see the accuracy reference below) uses
+    # handwritten per-node commands with TP16 spanning two nodes and DP2 with
+    # one local DP rank per node; the multi-node TP emitter sizes TP across
+    # the whole cluster and leaves no room for the variant's static
+    # --data-parallel-size 2 (DeepSeek-V3.1 overlay precedent). Two-node
+    # deployments should follow the tutorial's section 5.2 scripts.
+    ascend_910c: unsupported
+    ascend_950dt: unsupported
+  multi_node_tp_pp:
+    ascend_910c: unsupported
+    ascend_950dt: unsupported
+  multi_node_tep:
+    ascend_910c: unsupported
+    ascend_950dt: unsupported
+  multi_node_dep:
+    ascend_910c: unsupported
+    ascend_950dt: unsupported
+  pd_cluster:
+    # PD disaggregation was first-party validated on four Atlas 800 A3 nodes
+    # (2 prefill + 2 decode, tutorial section 5.3 shape; see the accuracy
+    # reference below). This overlay does not carry a pd_cluster preset, so
+    # `unsupported` here means "not offered by this overlay", not "untested":
+    # without a preset the builder would render the base recipe's generic PD
+    # topology, which is not the validated Ascend route. Deploy PD per the
+    # official tutorial section 5.3.
+    ascend_910c: unsupported
+    ascend_950dt: unsupported
+
+strategy_min_gpus:
+  ascend_910c: 16
+
+hardware_notes:
+  ascend_910c:
+    title: Two checkpoint families across deployment tiers
+    body: >-
+      The single-node and two-node tiers validated here use the ModelScope
+      checkpoint `vllm-ascend/DeepSeek-V3.2-W8A8`; the PD disaggregation tier
+      (tutorial section 5.3) uses a different quantized checkpoint,
+      `Eco-Tech/DeepSeek-V3.2-w8a8-mtp-QuaRot` (different quantization
+      pipeline, ships MTP weights), on a different image generation. Accuracy
+      figures across topologies therefore reflect different
+      weight/image/shape combinations, not the deployment shape alone.
+
+meta:
+  date_updated: "2026-12-08"
+  hardware:
+    ascend_910c: verified
+
+notes:
+  - title: Use the W8A8 MTP (ASCEND) variant
+    when: { hardware: [ascend_910c] }
+    body: |
+      The default / nvfp4 / redhat_nvfp4 checkpoints above are GPU
+      checkpoints that are not validated on Ascend 910C (they are pinned to
+      an Ascend image for installability only). The verified deployment on
+      one Atlas 800 A3 is the **W8A8 MTP (ASCEND)** variant (DP2 x TP8 +
+      deepseek_mtp).
+
+guide_sections:
+  ascend: |
+    ### Huawei Ascend 910C (Atlas 800 A3)
+
+    The [official tutorial](https://docs.vllm.ai/projects/ascend/en/v0.23.0/tutorials/models/DeepSeek-V3.2.html)
+    deploys DeepSeek-V3.2 on one Atlas 800 A3 node (16 x 64 GB NPUs) with
+    DP2 x TP8 and 3-token deepseek_mtp speculative decoding, with two-node
+    (section 5.2) and 4-node PD disaggregation (section 5.3) lanes documented
+    in the same tutorial. Select **W8A8 MTP (ASCEND)** in the builder; the
+    inherited GPU variants are not validated for Ascend.
+
+    - **Weights:** single-node/two-node use `vllm-ascend/DeepSeek-V3.2-W8A8`
+      from ModelScope (175 files, about 694 GB); the PD tier uses
+      `Eco-Tech/DeepSeek-V3.2-w8a8-mtp-QuaRot` per tutorial section 5.3 (see
+      the note above).
+    - **Image:** `quay.io/ascend/vllm-ascend:v0.23.0.post1-a3`.
+    - **Served name:** the command pins `--served-model-name deepseek_v3_2`
+      (the PD proxy uses `deepseek_v3.2`; the tutorial itself uses both
+      spellings).
+    - **V1 scheduler:** `VLLM_USE_V1=1` below applies to the pinned
+      v0.23.0.post1 image; nightly images (vLLM 0.33+) removed the V1 model
+      runner and this variable must be omitted there.
+
+    #### Launch command
+
+    ```bash
+    export HCCL_OP_EXPANSION_MODE=AIV
+    export OMP_PROC_BIND=false
+    export OMP_NUM_THREADS=10
+    export VLLM_USE_V1=1
+    export HCCL_BUFFSIZE=200
+    export VLLM_ASCEND_ENABLE_MLAPO=1
+    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+    export VLLM_ASCEND_ENABLE_FLASHCOMM1=1
+
+    vllm serve /path/to/DeepSeek-V3.2-W8A8 \
+        --host 0.0.0.0 \
+        --port 8000 \
+        --data-parallel-size 2 \
+        --tensor-parallel-size 8 \
+        --quantization ascend \
+        --seed 1024 \
+        --served-model-name deepseek_v3_2 \
+        --enable-expert-parallel \
+        --max-num-seqs 16 \
+        --max-model-len 8192 \
+        --max-num-batched-tokens 4096 \
+        --trust-remote-code \
+        --no-enable-prefix-caching \
+        --gpu-memory-utilization 0.92 \
+        --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
+        --speculative-config '{"num_speculative_tokens": 3, "method": "deepseek_mtp"}'
+    ```
+
+    #### Accuracy reference
+
+    First-party gsm8k (AISBench, 1319 items, 4-shot CoT chat template via the
+    chat endpoint, batch size 16, temperature 0.6, 2026-12-07): single-node
+    96.66% (1275/1319), two-node 95.83% (1264/1319), 4-node PD
+    disaggregation (2 prefill + 2 decode nodes behind the load-balance
+    proxy) 95.91% (1265/1319); zero empty responses in all three runs. The
+    PD leg uses the PD-tutorial quantized weights on
+    `quay.io/ascend/vllm-ascend:v0.23.0-a3`, while the single/two-node legs
+    use the `vllm-ascend/DeepSeek-V3.2-W8A8` checkpoint on
+    `quay.io/ascend/vllm-ascend:nightly-main-a3`, so the spread across
+    topologies is not attributable to the deployment shape alone. The
+    tutorial publishes no accuracy reference numbers for this model.
