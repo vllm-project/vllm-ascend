@@ -24,11 +24,16 @@ from vllm_ascend.compilation.updatable_graph import (
     ContextSource,
     UpdatableGraph,
 )
+from vllm_ascend.dynamic_spec import physical_k_runtime_enabled
 from vllm_ascend.utils import use_updatable_graph
 from vllm_ascend.worker.v2.aclgraph_utils import (
     AscendGraphManagerMixin,
     collect_sorted_captured_token_sizes,
     model_capture_wrapper,
+)
+from vllm_ascend.worker.v2.spec_decode.hardware_aware import (
+    extend_capture_descriptors,
+    physical_k_capture_scope,
 )
 from vllm_ascend.worker.v2.utils import communicator_switch
 
@@ -52,6 +57,9 @@ class DFlashAclGraphManager(AscendGraphManagerMixin, DFlashCudaGraphManager):
         # It is set by AscendDFlashSpeculator.init_cudagraph_manager after creation,
         # because upstream's init_cudagraph_manager creates the manager without it.
         self.speculator = speculator
+        self._v2_varlen_physical_k = physical_k_runtime_enabled(vllm_config)
+        if self._v2_varlen_physical_k:
+            extend_capture_descriptors(self)
         # The attention backend keys its per-size graph params by the actual
         # captured token counts (rounded up to decode_query_len when using
         # speculative decoding), so derive them from the capture descriptors
@@ -84,9 +92,23 @@ class DFlashAclGraphManager(AscendGraphManagerMixin, DFlashCudaGraphManager):
         one the installed vLLM expects.
         """
         prepare_kwargs: dict[str, Any] = {"prepare_forward": prepare_forward}
-        with communicator_switch(), model_capture_wrapper(self.speculator, False):
+        if self._v2_varlen_physical_k and prepare_forward is not None:
+            # Context KV staging and metadata updates use the descriptor's
+            # physical width, just like the draft forward captured after them.
+            draft_forward = forward_fn
+
+            def forward_fn(num_reqs, num_tokens, attn_metadata, *args):
+                prepare_forward(num_reqs, attn_metadata)
+                return draft_forward(num_reqs, num_tokens, attn_metadata, *args)
+
+            prepare_kwargs["prepare_forward"] = lambda *_: None
+        with (
+            physical_k_capture_scope(self, forward_fn) as forward_with_runtime_width,
+            communicator_switch(),
+            model_capture_wrapper(self.speculator, False),
+        ):
             super().capture(
-                forward_fn,
+                forward_with_runtime_width,
                 input_buffers,
                 block_tables,
                 attn_groups,
@@ -108,6 +130,7 @@ class DFlashAclGraphManager(AscendGraphManagerMixin, DFlashCudaGraphManager):
         draft_attn_metadatas = self.speculator.build_draft_attn_metadatas(
             desc.num_reqs,
             self.speculator.input_batch.seq_lens_cpu_upper_bound,
+            num_tokens_padded=num_tokens,
         )
         if use_updatable_graph(attn_backend):
             return self._updatable_graph_replay(desc, draft_attn_metadatas)

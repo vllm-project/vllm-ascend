@@ -367,6 +367,64 @@ Setting the legacy `enable_block_verify` flag to `true` fails at startup. To use
 | `posterior_threshold`   | float | `0.95`  | Upper bound for the entropy-adjusted acceptance threshold. Must be in (0, 1]. The effective threshold is `min(exp(-entropy * posterior_alpha), posterior_threshold)`. |
 | `posterior_alpha`       | float | `0.4`   | Scaling factor for entropy in the threshold computation. Must be >= 0. Higher values make the threshold more sensitive to entropy — high-entropy tokens become much easier to accept, improving performance but reducing precision. |
 
+**dynamic_spec_config**
+
+> **Note**: This is an exploratory feature for model runner v1. Supported methods are `"dspark"` (DSpark confidence head) and `"dflash"` (head-free; uses max-softmax over draft logits as a confidence proxy). You still need a matching `speculative_config` (`method: "dspark"` or `"dflash"`); `dynamic_spec_config` only controls how many drafted tokens are verified per request. See [Dynamic Speculative Decoding](../feature_guide/speculative_decoding.md#dynamic-speculative-decoding) for usage and limitations.
+
+| Name | Type | Default | Description |
+| ---- | ---- | ------- | ----------- |
+| `method` | str | `None` | Dynamic method name. Supported values: `"dspark"`, `"dflash"`. Omit or set to `None` to disable. |
+| `method_params` | dict | `{}` | Method-specific hyperparameters. When empty, each method falls back to its built-in defaults. |
+
+**dynamic_spec_config.method_params** (when `method` is `"dspark"` or `"dflash"`)
+
+`dspark` and `dflash` share the same scheduling hyperparameters. The difference is only how per-token acceptance confidence is estimated: DSpark uses its confidence head (`sigmoid`), while DFlash (head-free) uses `max(softmax(logits))` of the drafted token.
+
+| Name | Type | Default | Description |
+| ---- | ---- | ------- | ----------- |
+| `initial_verify_budget_per_req` | int | `5` | Initial per-request verify budget before the first recompute. |
+| `budget_update_interval` | int | `16` | Recompute the shared verify budget every N decode steps. |
+| `budget_threshold` | float | `0.3` | Cumulative survival-probability threshold used when estimating the mean verify budget. |
+| `min_verify_tokens` | int | `1` | Minimum number of draft tokens verified per request. |
+
+**V2 hardware-aware physical K**
+
+The V1 configuration above selects verification lengths. On model runner V2,
+`physical_k` additionally controls how many draft tokens are actually
+generated. Upstream adaptive verification still selects verification budgets.
+Enable adaptive verification in `speculative_config` and opt in with the
+following minimal configuration:
+
+```json
+{
+  "dynamic_spec_config": {
+    "method": "dspark",
+    "physical_k": {}
+  }
+}
+```
+
+| Name | Type | Default | Description |
+| ---- | ---- | ------- | ----------- |
+| `physical_k.min_k` | int | `3` | Lowest candidate K. Maximum K comes from `speculative_config.num_speculative_tokens`. |
+| `physical_k.auto_tune` | bool | `True` | Select physical K from AV startup-profiled NPU costs and confidence estimates. Set to `False` to use the acceptance-based fallback. |
+
+Candidate and capture widths default to the range from `min_k` to maximum K.
+The worker preserves the full upstream profile for maximum K and profiles two
+timing samples per graph shape for lower candidate K values, then sends compact
+K recommendations from TP rank 0 to the scheduler. Costs are never extrapolated
+beyond the measured batch range. The scheduler applies profiled recommendations
+per power-of-two batch bucket; empirical acceptance is used only when profiling
+cannot recommend a K or auto-tuning is disabled. This keeps large RL rollout
+batches adaptive while preventing K oscillation as the active batch shrinks
+after EOS. Small-batch protection,
+batch-bucket switching, K hysteresis, minimum dwell, and periodic full-K probes
+use built-in defaults. A shorter K is never
+selected when a wider profiled graph has equal or lower draft cost, and a
+narrowed runtime step cannot overwrite the last full-width recommendation.
+Candidate and capture widths are derived from `min_k`; a candidate without a
+compatible FULL graph may execute eagerly.
+
 **scheduler_config.short_request_first_config**
 
 ShortRequestFirst is a waiting-queue policy for FCFS synchronous or asynchronous scheduling on prefill and PD-mixed paths. It can be combined with profiling-chunk scheduling, but it does not support batch-job-aware or PD-disaggregated D-node scheduling. See [ShortRequestFirst Prefill Scheduling](../feature_guide/short_request_first.md) for usage, behavior, and tuning guidance.

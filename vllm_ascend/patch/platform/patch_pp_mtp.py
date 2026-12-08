@@ -27,6 +27,8 @@ from functools import wraps
 
 from vllm.logger import logger
 
+from vllm_ascend.dynamic_spec import install_scheduler_policy
+
 _PATCHED = False
 
 
@@ -80,6 +82,7 @@ def _apply_patch() -> None:
     if _PATCHED:
         return
     _PATCHED = True
+    install_scheduler_policy()
     _patch_model_config_validation()
 
 
