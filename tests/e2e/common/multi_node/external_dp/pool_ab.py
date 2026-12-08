@@ -54,13 +54,11 @@ BLOCK_SIZE = 128
 POOL_SECRET = "7391"
 SECRET_ACC_MAX_TOKENS = 32
 
-# Shares KV_POOL_PD_READY_TIMEOUT_S with runtime.py so both waits stay inside the
-# 360-minute nightly job budget.
+# Shared with runtime.py so both waits stay inside the nightly job budget.
 READY_TIMEOUT_SECONDS = int(os.environ.get("KV_POOL_PD_READY_TIMEOUT_S", "3600"))
 PROXY_READY_TIMEOUT_SECONDS = int(os.environ.get("KV_POOL_PD_PROXY_READY_TIMEOUT_S", "600"))
 REQUEST_TIMEOUT_SECONDS = int(os.environ.get("KV_POOL_PD_REQUEST_TIMEOUT_S", "1800"))
-# Per-run engine/proxy logs. Each leg is archived to LOG_PREFIX so the CI job
-# collects it together with the other multi-node logs.
+# Per-run engine/proxy logs, archived under LOG_PREFIX for CI collection.
 LOG_ROOT = Path(os.environ.get("KV_POOL_PD_LOG_DIR", "/tmp/kv_pool_pd_logs"))
 POOL_METRICS = (
     HITS_METRIC,
@@ -75,7 +73,7 @@ LOG_ERROR_TAIL_LINES = int(os.environ.get("KV_POOL_PD_LOG_ERROR_TAIL_LINES", "20
 
 
 def _dump_leg_logs(case_name: str, node_index: int) -> None:
-    """Print this node's engine and proxy log tails so a failed leg is diagnosable."""
+    """Print this node's rank and proxy log tails so a failed leg is diagnosable."""
     node_dir = LOG_ROOT / case_name / f"node-{node_index}"
     if not node_dir.is_dir():
         return
@@ -203,8 +201,7 @@ def _leg_config(base: ExternalDPConfig, *, use_pool: bool) -> ExternalDPConfig:
         arguments = list(template.server_cmd_template)
         if not use_pool:
             arguments = _drop_store_connector(arguments)
-            # Only the prefiller serves the control leg's local prefix hits.
-            # Decode nodes stay off in both legs so they never mask pool reads.
+            # Only the prefiller serves local prefix hits; decode stays off in both legs.
             if node_index in prefiller_nodes:
                 arguments = [
                     "--enable-prefix-caching" if argument == "--no-enable-prefix-caching" else argument
@@ -282,8 +279,7 @@ class _ControlServer:
                 ) from exc
             connection.settimeout(None)
             channel = _ControlChannel(connection)
-            # Bound only the handshake so a stray connection cannot stall the
-            # driver before the followers announce themselves.
+            # Bound only the handshake so a stray connection cannot stall the driver.
             connection.settimeout(60.0)
             try:
                 hello = channel.recv()
@@ -332,8 +328,7 @@ def _connect_control(control_host: str, port: int, timeout: int = READY_TIMEOUT_
             last_error = exc
             time.sleep(2)
             continue
-        # The connect timeout must not bound the leg waits: a follower blocks
-        # for the whole leg until the driver sends stop.
+        # A follower blocks for the whole leg, so the connect timeout must not apply.
         connection.settimeout(None)
         return _ControlChannel(connection)
     raise TimeoutError(f"cannot connect to the driver control port {control_host}:{port}: {last_error}")
@@ -406,19 +401,14 @@ class _PDWatchClient:
             for family in text_string_to_metric_families(response.text):
                 if family.name not in totals:
                     continue
-                # Keep the counter value only; the sibling ``_created`` sample
-                # is a timestamp and must not be summed into the hit counts.
+                # Skip the ``_created`` sibling sample; it is a timestamp, not a count.
                 names = {family.name, f"{family.name}_total"}
                 totals[family.name] += sum(sample.value for sample in family.samples if sample.name in names)
         return totals
 
 
 class _AffinityProxyLauncher(ExternalDPProxyLauncher):
-    """Start the load-balance proxy that matches the leg's PD transfer mode.
-
-    Layerwise push needs the layerwise proxy (dispatch decode first); the pull
-    connector keeps the plain proxy with ``--enable-prefill-affinity``.
-    """
+    """Start the load-balance proxy that matches the leg's PD transfer mode."""
 
     def start(self) -> None:
         if self.current_node_index != self.config.routing.proxy_node_index:
@@ -465,8 +455,7 @@ def _driver_leg(
             ):
                 wait_ranks_ready(ranks, timeout=READY_TIMEOUT_SECONDS)
                 control.wait_all("ready")
-                # The proxy is the only data plane: it owns the PD handshake,
-                # so the watch never talks to a P or D rank directly.
+                # The proxy owns the PD handshake; the watch never talks to a rank.
                 with _AffinityProxyLauncher(
                     config=config,
                     ranks=ranks,
@@ -475,9 +464,7 @@ def _driver_leg(
                 ) as proxy:
                     proxy.wait_ready(timeout=PROXY_READY_TIMEOUT_SECONDS)
                     # Ranks turn healthy before the KV transfer backend finishes
-                    # mounting its host segment (seen on mooncake with MTP), so a
-                    # request sent immediately after readiness can fail with an
-                    # internal error. Let the transfer backend settle first.
+                    # mounting, so let it settle before the first request.
                     settle_seconds = float(os.environ.get("KV_POOL_PD_LEG_SETTLE_S", "60"))
                     if settle_seconds > 0:
                         time.sleep(settle_seconds)
@@ -547,8 +534,7 @@ def _run_follower_legs(
                             raise RuntimeError(f"expected stop, got {stop!r}")
                     channel.send({"event": "stopped"})
                 finally:
-                    # Archive before an exception leaves the leg so a failed
-                    # follower still uploads its engine and proxy logs.
+                    # Archive before the exception unwinds so failed legs still upload.
                     with contextlib.suppress(Exception):
                         _archive_leg_logs(node_index)
             elif command == "exit":
@@ -599,18 +585,15 @@ def run_pool_ab_case(config: ExternalDPConfig, case: PoolABCase) -> None:
             block_size=case.block_size,
             prompt_tokens=len(prefix),
             prompt_ids=prefix,
-            # Prefill affinity sends every copy of one prompt to the same P
-            # rank, so the expected pool hits do not scale with the rank count.
+            # Prefill affinity pins every copy to one P rank, so hits do not scale.
             replicas=1,
             lcm_block_size=case.lcm_block_size,
-            # Spec-decode models expose fewer trailing blocks, so gate the
-            # reusable whole-block floor rather than an exact token count.
+            # Spec-decode models expose fewer trailing blocks, so gate the floor.
             min_hit_tokens=(
                 expected_pool_hit_tokens(len(prefix), case.lcm_block_size) if case.hit_lower_bound else None
             ),
             answer_secret=case.secret,
-            # DSpark cold/hit generation is not bit-identical, so H3 is skipped
-            # for these cases; plain MTP/MLA cases keep the assertion.
+            # DSpark cold/hit generation is not bit-identical; skip H3 for it.
             check_output=case.check_output,
             tag=case.case_name,
         )
@@ -636,8 +619,7 @@ def run_pool_ab_case(config: ExternalDPConfig, case: PoolABCase) -> None:
             accuracy=accuracy,
             hit=hit,
             prompt_ids=prefix,
-            # DSpark: A/B output identity is diagnostic only; answers and pool
-            # hits are the gate.
+            # DSpark: A/B output identity is diagnostic; answers and hits gate.
             token_identity=case.token_identity,
             acceptance_ratio=case.acceptance_ratio,
             perf_prompt_tokens=case.perf_prompt_tokens or case.prompt_tokens,

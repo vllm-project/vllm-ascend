@@ -37,14 +37,12 @@ from tools.profiling.capture import ProfileSpec, ServeInstance, configure_profil
 
 logger = logging.getLogger(__name__)
 
-# Fail here before the workflow's 360-minute budget kills the job; shares KV_POOL_PD_READY_TIMEOUT_S with pool_ab.py.
+# Bounded below the workflow's 360-minute job budget; shared with pool_ab.py.
 SERVER_READY_TIMEOUT_SECONDS = int(os.environ.get("KV_POOL_PD_READY_TIMEOUT_S", "3600"))
 KV_POOL_READY_TIMEOUT_SECONDS = 300
-# Every rank on a node writes into one shared node log. The driver prints a
-# short tail of that log while ranks start, so weight loading stays visible
-# without one status line per rank or one file per rank.
-NODE_LOG_TAIL_LINES = int(os.environ.get("KV_POOL_PD_NODE_LOG_TAIL_LINES", "8"))
-NODE_LOG_ERROR_TAIL_LINES = int(os.environ.get("KV_POOL_PD_NODE_LOG_ERROR_TAIL_LINES", "200"))
+# Each rank keeps its own log file; the driver prints merged tails while ranks start.
+RANK_LOG_TAIL_LINES = int(os.environ.get("KV_POOL_PD_RANK_LOG_TAIL_LINES", "8"))
+RANK_LOG_ERROR_TAIL_LINES = int(os.environ.get("KV_POOL_PD_RANK_LOG_ERROR_TAIL_LINES", "200"))
 PROGRESS_LOG_INTERVAL_SECONDS = int(os.environ.get("KV_POOL_PD_PROGRESS_LOG_INTERVAL_S", "30"))
 MOONCAKE_EVICTION_HIGH_WATERMARK_RATIO = 0.9
 MOONCAKE_EVICTION_RATIO = 0.1
@@ -53,7 +51,6 @@ MOONCAKE_LIBRARY_PATHS = (
     "/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake",
     "/usr/local/Ascend/ascend-toolkit/latest/python/site-packages",
 )
-MEMCACHE_STANDALONE_DRAM_SIZE = "200GB"
 PRIMARY_NODE_INDEX = 0
 TEMPLATE_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 ENV_VAR_RE = re.compile(r"(?<!\$)\$([A-Za-z_][A-Za-z0-9_]*)")
@@ -102,10 +99,6 @@ class ExternalDPKVPoolManager:
     @property
     def service_host(self) -> str:
         return self.config.cluster_ips[PRIMARY_NODE_INDEX]
-
-    def _node_log_file(self) -> Path:
-        """One engine log per node: pool service and every rank append to it."""
-        return self.log_root / f"node-{self.current_node_index}" / "engine.log"
 
     def start(self) -> None:
         self._write_config()
@@ -230,12 +223,8 @@ class ExternalDPMooncakeManager(ExternalDPKVPoolManager):
         if inherited_library_path:
             library_path_parts.append(inherited_library_path)
         env = {"LD_LIBRARY_PATH": os.pathsep.join(library_path_parts)}
-        self.process = start_logged_process(
-            cmd,
-            env,
-            self._node_log_file(),
-            log_prefix="[mooncake-master]",
-        )
+        log_file = self.log_root / f"node-{self.current_node_index}" / "mooncake-master.log"
+        self.process = start_logged_process(cmd, env, log_file)
         logger.info("Mooncake master launched at %s", self.master_address)
 
     def _ready_ports(self) -> tuple[int, ...]:
@@ -243,29 +232,13 @@ class ExternalDPMooncakeManager(ExternalDPKVPoolManager):
 
 
 class ExternalDPMemcacheManager(ExternalDPKVPoolManager):
-    """Materialize Memcache configs, one MetaService, and one standalone provider per node."""
+    """Materialize Memcache configs and manage one cluster-wide MetaService."""
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         runtime_dir = self.log_root / f"node-{self.current_node_index}" / "runtime"
         self.meta_config_path = (runtime_dir / "mmc-meta.conf").resolve()
         self.local_config_path = (runtime_dir / "mmc-local.conf").resolve()
-        self.standalone_config_path = (runtime_dir / "mmc-local-standalone.conf").resolve()
-        self.provider_process: subprocess.Popen | None = None
-
-    def start(self) -> None:
-        self._write_config()
-        if self.current_node_index == PRIMARY_NODE_INDEX:
-            self._start_service()
-        self._wait_ready()
-        self._start_provider()
-
-    def cleanup(self) -> None:
-        if self.provider_process is not None:
-            logger.info("Stopping memcache standalone provider pid=%d", self.provider_process.pid)
-            terminate_process_tree(self.provider_process.pid)
-            self.provider_process = None
-        super().cleanup()
 
     @property
     def memcache_config(self) -> MemcacheKVPoolConfig:
@@ -301,9 +274,6 @@ class ExternalDPMemcacheManager(ExternalDPKVPoolManager):
         local_config["ock.mmc.local_service.config_store_url"] = config_store_url
         self._write_text_atomic(self.meta_config_path, self._format_config(meta_config))
         self._write_text_atomic(self.local_config_path, self._format_config(local_config))
-        standalone_config = dict(local_config)
-        standalone_config["ock.mmc.local_service.dram.size"] = MEMCACHE_STANDALONE_DRAM_SIZE
-        self._write_text_atomic(self.standalone_config_path, self._format_config(standalone_config))
         self.server_envs = {"MMC_LOCAL_CONFIG_PATH": str(self.local_config_path)}
         logger.info("Generated Memcache configs for node %d", self.current_node_index)
 
@@ -314,40 +284,9 @@ class ExternalDPMemcacheManager(ExternalDPKVPoolManager):
             "from memcache_hybrid import MetaService; MetaService.main()",
         ]
         env = {"MMC_META_CONFIG_PATH": str(self.meta_config_path)}
-        self.process = start_logged_process(
-            cmd,
-            env,
-            self._node_log_file(),
-            log_prefix="[memcache-meta]",
-        )
+        log_file = self.log_root / f"node-{self.current_node_index}" / "memcache-meta-service.log"
+        self.process = start_logged_process(cmd, env, log_file)
         logger.info("Memcache MetaService launched on node 0")
-
-    def _start_provider(self) -> None:
-        cmd = [
-            sys.executable,
-            "-c",
-            (
-                "import time\n"
-                "from memcache_hybrid import DistributedObjectStore\n"
-                "store = DistributedObjectStore()\n"
-                "res = store.init(0)\n"
-                "if res != 0:\n"
-                "    raise SystemExit(f'Failed to initialize memcache, res = {res}')\n"
-                "while True:\n"
-                "    time.sleep(1)\n"
-            ),
-        ]
-        env = {
-            "MMC_LOCAL_CONFIG_PATH": str(self.standalone_config_path),
-            "ASCEND_RT_VISIBLE_DEVICES": "0",
-        }
-        self.provider_process = start_logged_process(
-            cmd,
-            env,
-            self._node_log_file(),
-            log_prefix="[memcache-provider]",
-        )
-        logger.info("Memcache standalone provider launched on node %d", self.current_node_index)
 
     def _ready_ports(self) -> tuple[int, ...]:
         return (
@@ -561,20 +500,10 @@ class ExternalDPServerManager:
                     server_cmd_template=template.server_cmd_template,
                 )
                 server_cmd = self.command_builder.build(rank, template)
-                log_file = self._node_log_file()
-                process = start_logged_process(
-                    server_cmd.cmd,
-                    server_cmd.env,
-                    log_file,
-                    log_prefix=f"[rank-{rank.local_rank}]",
-                )
+                log_file = self._rank_log_file(rank)
+                process = start_logged_process(server_cmd.cmd, server_cmd.env, log_file)
                 self.rank_processes.append((process, rank, log_file))
 
-            logger.info(
-                "External DP engine logs on node %d: %s",
-                self.current_node_index,
-                self._node_log_file(),
-            )
             wait_ranks_ready(
                 local_ranks,
                 timeout=SERVER_READY_TIMEOUT_SECONDS,
@@ -602,8 +531,8 @@ class ExternalDPServerManager:
             terminate_process_tree(process.pid)
         self.rank_processes.clear()
 
-    def _node_log_file(self) -> Path:
-        return self.log_root / f"node-{self.current_node_index}" / "engine.log"
+    def _rank_log_file(self, rank: RankInfo) -> Path:
+        return self.log_root / f"node-{rank.node_index}" / f"rank-{rank.local_rank}.log"
 
 
 class ExternalDPProxyLauncher:
@@ -712,30 +641,44 @@ def format_http_status(label: str, url: str) -> str:
     return f"{label}={status} url={url}"
 
 
-def _read_log_tail(log_file: Path, max_lines: int) -> str:
-    """Return the last lines of a live log file without reading the whole file."""
-    try:
-        content = read_log_tail(log_file, max_lines)
-    except OSError as exc:
-        return f"    <cannot read {log_file}: {exc}>"
-    return "\n".join(f"    {line}" for line in content.splitlines())
+_RANK_LOG_TIME_RE = re.compile(r"\d{2}:\d{2}:\d{2}(?:[.,]\d+)?")
 
 
-def _log_file_tails(
+def _collect_rank_tails(
+    entries: Iterable[tuple[RankInfo, Path]],
+    max_lines: int,
+) -> list[tuple[str, int, int, str]]:
+    """Read per-rank tails and order the lines by their timestamp."""
+    records: list[tuple[str, int, int, str]] = []
+    for order, (rank, log_file) in enumerate(entries):
+        try:
+            content = read_log_tail(log_file, max_lines)
+        except OSError as exc:
+            content = f"<cannot read {log_file}: {exc}>"
+        last_timestamp = ""
+        for line_number, line in enumerate(content.splitlines()):
+            match = _RANK_LOG_TIME_RE.search(line)
+            if match:
+                last_timestamp = match.group(0)
+            prefix = f"[node={rank.node_index} rank={rank.local_rank}]"
+            records.append((last_timestamp, order, line_number, f"{prefix} {line}"))
+    return sorted(records)
+
+
+def _log_rank_tails(
     entries: Iterable[tuple[RankInfo, Path]],
     max_lines: int,
     header: str,
 ) -> None:
-    """Print each node log once; every rank of that node shares the file."""
-    lines = [header]
-    seen: set[Path] = set()
-    for rank, log_file in entries:
-        if log_file in seen:
-            continue
-        seen.add(log_file)
-        lines.append(f"  node={rank.node_index} log={log_file}")
-        lines.append(_read_log_tail(log_file, max_lines))
-    logger.info("\n".join(lines))
+    """Print per-rank tails merged by timestamp so the job log keeps the interleaving.
+
+    Ranks still write to isolated files; the merge happens on the read side only.
+
+    TODO: drop the timestamp merge and print plain per-rank tails once this PR
+    is debugged; the per-rank layout is the end state.
+    """
+    records = _collect_rank_tails(entries, max_lines)
+    logger.info("\n".join([header, *(f"  {record[3]}" for record in records)]))
 
 
 def _raise_if_rank_process_exited(rank_processes: list[RankProcess] | None) -> None:
@@ -751,42 +694,33 @@ def _raise_if_rank_process_exited(rank_processes: list[RankProcess] | None) -> N
             exited_logs.append((rank, log_file))
 
     if exited:
-        _log_file_tails(
+        _log_rank_tails(
             exited_logs,
-            NODE_LOG_ERROR_TAIL_LINES,
-            "External DP rank exited before ready, node log tails:",
+            RANK_LOG_ERROR_TAIL_LINES,
+            "External DP rank exited before ready, rank log tails:",
         )
         raise RuntimeError("External DP rank process exited before ready: " + "; ".join(exited))
 
 
 def _log_startup_progress(
-    log_files: dict[int, Path],
+    rank_logs: list[tuple[RankInfo, Path]],
     ranks: list[RankInfo],
     rank_ready: dict[RankInfo, bool],
     elapsed: int,
 ) -> None:
-    """Print a compact ready count plus the node log tail.
-
-    The tail carries the real startup stage (weight loading, engine init) that
-    used to be buried under one health line per rank.
-    """
-    ready = sum(rank_ready.values())
-    lines = [f"Startup progress: ready={ready}/{len(ranks)} elapsed={elapsed}s"]
-    for node_index, log_file in sorted(log_files.items()):
-        node_ranks = [rank for rank in ranks if rank.node_index == node_index]
-        node_ready = sum(rank_ready[rank] for rank in node_ranks)
+    """Print pending rank state plus a short merged tail of their logs."""
+    pending = [(rank, log_file) for rank, log_file in rank_logs if not rank_ready[rank]]
+    lines = [f"Startup progress: ready={sum(rank_ready.values())}/{len(ranks)} elapsed={elapsed}s"]
+    for rank, log_file in pending:
         try:
             stat = log_file.stat()
             size, age = stat.st_size, int(time.time() - stat.st_mtime)
         except OSError:
             size, age = -1, -1
-        lines.append(
-            f"  node={node_index} ready={node_ready}/{len(node_ranks)} "
-            f"size={size}B last_write_age={age}s log={log_file}"
-        )
-        tail = _read_log_tail(log_file, NODE_LOG_TAIL_LINES)
-        if tail:
-            lines.append(tail)
+        lines.append(f"  pending {rank_label(rank)} size={size}B last_write_age={age}s")
+    if pending:
+        records = _collect_rank_tails(pending, RANK_LOG_TAIL_LINES)
+        lines.extend(f"  {record[3]}" for record in records)
     logger.info("\n".join(lines))
 
 
@@ -798,17 +732,15 @@ def wait_ranks_ready(
     ranks = list(ranks)
     rank_ready = {rank: rank.is_headless for rank in ranks}
     http_ranks = [rank for rank in ranks if not rank.is_headless]
-    log_files: dict[int, Path] = {}
-    for _process, rank, log_file in rank_processes or []:
-        log_files.setdefault(rank.node_index, log_file)
+    rank_logs = [(rank, log_file) for _process, rank, log_file in rank_processes or []]
 
     started = time.monotonic()
     deadline = started + timeout
     last_progress = started
-    if log_files:
+    if rank_logs:
         logger.info(
-            "External DP engine logs are merged per node (%s); progress tails every %ds",
-            ", ".join(str(path) for path in log_files.values()),
+            "External DP rank logs are kept per rank under %s; progress tails every %ds",
+            rank_logs[0][1].parent,
             PROGRESS_LOG_INTERVAL_SECONDS,
         )
 
@@ -828,10 +760,11 @@ def wait_ranks_ready(
                     unhealthy_after_ready.append(rank)
 
         if unhealthy_after_ready:
-            _log_file_tails(
-                [(rank, log_files[rank.node_index]) for rank in unhealthy_after_ready if rank.node_index in log_files],
-                NODE_LOG_ERROR_TAIL_LINES,
-                "External DP rank became unhealthy after ready, node log tails:",
+            unhealthy = set(unhealthy_after_ready)
+            _log_rank_tails(
+                [(rank, log_file) for rank, log_file in rank_logs if rank in unhealthy],
+                RANK_LOG_ERROR_TAIL_LINES,
+                "External DP rank became unhealthy after ready, rank log tails:",
             )
             failed = "; ".join(rank_label(rank) for rank in unhealthy_after_ready)
             raise RuntimeError(f"External DP rank became unhealthy after ready: {failed}")
@@ -841,15 +774,16 @@ def wait_ranks_ready(
 
         now = time.monotonic()
         if now - last_progress >= PROGRESS_LOG_INTERVAL_SECONDS:
-            _log_startup_progress(log_files, ranks, rank_ready, int(now - started))
+            _log_startup_progress(rank_logs, ranks, rank_ready, int(now - started))
             last_progress = now
 
         if now >= deadline:
             pending = [rank for rank in ranks if not rank_ready[rank]]
-            _log_file_tails(
-                [(rank, log_files[rank.node_index]) for rank in pending if rank.node_index in log_files],
-                NODE_LOG_ERROR_TAIL_LINES,
-                f"Timed out after {timeout}s waiting for external DP ranks, node log tails:",
+            pending_set = set(pending)
+            _log_rank_tails(
+                [(rank, log_file) for rank, log_file in rank_logs if rank in pending_set],
+                RANK_LOG_ERROR_TAIL_LINES,
+                f"Timed out after {timeout}s waiting for external DP ranks, rank log tails:",
             )
             pending_labels = "; ".join(rank_label(rank) for rank in pending)
             raise TimeoutError(f"Timed out waiting for external DP ranks ready: {pending_labels}")

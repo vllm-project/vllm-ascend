@@ -6,12 +6,11 @@ import shlex
 import signal
 import subprocess
 import tarfile
-import threading
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import IO, TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any
 
 from tests.e2e.common.multi_node.benchmark_results import (
     build_task_entry,
@@ -44,84 +43,19 @@ def format_server_cmd(cmd: list[str], env: dict[str, str] | None = None) -> str:
     return " ".join([*env_parts, shlex.join(cmd)])
 
 
-# One shared append handle per log file so every process on a node can write to
-# the same node log without interleaving partial lines.
-_LOG_SINKS: dict[Path, tuple[IO[str], threading.Lock]] = {}
-_LOG_SINKS_LOCK = threading.Lock()
-
-
-def _log_sink(log_file: Path) -> tuple[IO[str], threading.Lock]:
-    with _LOG_SINKS_LOCK:
-        sink = _LOG_SINKS.get(log_file)
-        if sink is None:
-            log_file.parent.mkdir(parents=True, exist_ok=True)
-            handle = log_file.open("a", encoding="utf-8", errors="replace", buffering=1)
-            sink = (handle, threading.Lock())
-            _LOG_SINKS[log_file] = sink
-        return sink
-
-
-def _pump_output(pipe: IO[str], log_file: Path, prefix: str) -> None:
-    """Copy a process pipe into the shared log, one complete line at a time."""
-    handle, lock = _log_sink(log_file)
-    with pipe:
-        for line in iter(pipe.readline, ""):
-            if not line:
-                break
-            if prefix:
-                line = f"{prefix} {line}"
-            with lock:
-                handle.write(line)
-                handle.flush()
-
-
-def start_logged_process(
-    cmd: list[str],
-    env: dict[str, str],
-    log_file: Path,
-    log_prefix: str = "",
-) -> subprocess.Popen:
-    """Start ``cmd`` with its output appended to ``log_file``.
-
-    Without a prefix the child writes to the file directly, which is the
-    historical behaviour. With a prefix the parent pumps the child's output and
-    tags every line, so several ranks can share one per-node log while keeping
-    the origin of each line.
-    """
+def start_logged_process(cmd: list[str], env: dict[str, str], log_file: Path) -> subprocess.Popen:
     log_file.parent.mkdir(parents=True, exist_ok=True)
     merged_env = {**os.environ, **env}
-    header = f"{log_prefix + ' ' if log_prefix else ''}Starting command: {format_server_cmd(cmd, env)}\n"
-    if not log_prefix:
-        with log_file.open("ab") as f:
-            f.write(header.encode())
-            f.flush()
-            return subprocess.Popen(
-                cmd,
-                stdout=f,
-                stderr=subprocess.STDOUT,
-                env=merged_env,
-                start_new_session=True,
-            )
-
-    handle, lock = _log_sink(log_file)
-    with lock:
-        handle.write(header)
-        handle.flush()
-    process = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        env=merged_env,
-        start_new_session=True,
-        text=True,
-        bufsize=1,
-    )
-    threading.Thread(
-        target=_pump_output,
-        args=(process.stdout, log_file, log_prefix),
-        daemon=True,
-    ).start()
-    return process
+    with log_file.open("ab") as f:
+        f.write(f"Starting command: {format_server_cmd(cmd, env)}\n".encode())
+        f.flush()
+        return subprocess.Popen(
+            cmd,
+            stdout=f,
+            stderr=subprocess.STDOUT,
+            env=merged_env,
+            start_new_session=True,
+        )
 
 
 def terminate_process_tree(pid: int, timeout: int = 30) -> None:
@@ -166,7 +100,9 @@ def terminate_process_tree(pid: int, timeout: int = 30) -> None:
             with contextlib.suppress(psutil.NoSuchProcess, psutil.AccessDenied):
                 process.kill()
     else:
-        time.sleep(min(timeout, 1))
+        # The leader is already gone; give its group a moment to exit before the
+        # group-wide SIGKILL.
+        time.sleep(0.1)
     with contextlib.suppress(ProcessLookupError, PermissionError):
         os.killpg(pid, signal.SIGKILL)
     if targets:
@@ -215,8 +151,7 @@ def collect_logs(src_dir: Path, output_tar: Path) -> None:
 def read_log_tail(log_file: Path, max_lines: int) -> str:
     """Return the last ``max_lines`` lines of a live log, capped at 64 KiB.
 
-    Raises ``OSError`` when the log cannot be read so callers can decide how to
-    surface the failure.
+    Raises ``OSError`` when the log cannot be read.
     """
     if max_lines <= 0:
         return ""

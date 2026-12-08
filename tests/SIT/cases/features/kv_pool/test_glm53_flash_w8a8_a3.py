@@ -28,8 +28,7 @@ GLM53_PROMPT_TOKENS = 130180
 GLM53_CONTROL_PORT = 19558
 
 # Perf input: 128K per request with a 90% prefix hit. 102 whole blocks
-# (117,504 = 89.6%) are shared and each request recomputes its own 13,568-token
-# tail; the seed ends one block past the prefix so the checkpoint is reusable.
+# (117,504 = 89.6%) are shared; the seed ends one block past the prefix.
 GLM53_PERF_PROMPT_TOKENS = 128 * 1024
 GLM53_PERF_SHARED_TOKENS = 102 * GLM53_LCM_BLOCK_SIZE  # 117,504
 GLM53_PERF_SEED_BLOCK_TOKENS = GLM53_LCM_BLOCK_SIZE
