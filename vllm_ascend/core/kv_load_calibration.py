@@ -103,8 +103,26 @@ def _align(h):
     return int(round(h / 128.0) * 128)
 
 
-def calibrate(load_rows, rec_rows):
-    """Fit both arms and return the gate verdict + thresholds (if legal)."""
+def calibrate(load_rows, rec_rows, *, min_repeats: int = 3, allow_clamp: bool = False):
+    """Fit both arms and return the gate verdict + thresholds (if legal).
+
+    Gates: enough levels, per-level repeat samples (>= min_repeats, noise
+    guard), RECOMPUTE monotonic, observed crossings, legal '-'->'+'->'-'
+    window, and clamp honouring (unless allow_clamp). Thresholds come from
+    bracket linear interpolation of the observed medians; never extrapolated
+    from a fitted curve (fail-closed by design).
+    """
+    from collections import Counter
+
+    def _counts(rows, arm):
+        c = Counter()
+        for r in rows:
+            if r.get("arm") == arm and r.get("cost_ms") is not None:
+                c[int(r["H"])] += 1
+        return c
+
+    load_cnt = _counts(load_rows, "load")
+    rec_cnt = _counts(rec_rows, "recompute")
     load = _medians(load_rows, "load")
     rec = _medians(rec_rows, "recompute")
     common = sorted(set(load) & set(rec))
@@ -135,6 +153,16 @@ def calibrate(load_rows, rec_rows):
         res["reason"] = f"only {len(common)} common levels (need >=3)"
         return res
     gates["enough_levels"] = True
+
+    low_repeat = [h for h in common
+                  if min(load_cnt.get(h, 0), rec_cnt.get(h, 0)) < min_repeats]
+    gates["repeat_samples"] = (not low_repeat)
+    if low_repeat:
+        gates["min_repeats"] = min_repeats
+        gates["low_repeat_levels"] = low_repeat
+        res["reason"] = ("insufficient repeats (need >=%d) at levels: %s"
+                         % (min_repeats, low_repeat))
+        return res
 
     drops = []
     for h0, h1 in zip(common, common[1:]):
@@ -182,6 +210,15 @@ def calibrate(load_rows, rec_rows):
         if not (tau1 < tau2):
             res["reason"] = "tau1 >= tau2 after clamp"
             return res
+        if clamped and not allow_clamp:
+            gates["clamp_accepted"] = False
+            res.update({"ok": False, "pattern": "window_clamped",
+                        "tau1": None, "tau2": None,
+                        "reason": ("observed tau2=%.0f was clamped to %d; "
+                                   "re-run with --allow-clamp to deploy it"
+                                   % (high2low[0]["root"], tau2))})
+            return res
+        gates["clamp_accepted"] = not clamped or allow_clamp
         res.update({"ok": True, "pattern": "window", "tau1": tau1, "tau2": tau2})
     elif not changes:
         direction = ("load_all" if all(s < 0 for _, s in signs) else
@@ -211,13 +248,20 @@ def main(argv=None):
     f.add_argument("--recompute", required=True,
                    help="JSONL: {H, cost_ms, arm:'recompute'}")
     f.add_argument("--out", default="tau.json")
+    f.add_argument("--min-repeats", type=int, default=3,
+                   help="require >=N samples per measured level (noise gate)")
+    f.add_argument("--allow-clamp", action="store_true",
+                   help="deploy thresholds even when the clamp moved tau2 "
+                        "materially (otherwise fail-closed)")
     a = ap.parse_args(argv)
     if a.cmd == "fit":
-        res = calibrate(_load_jsonl(a.load), _load_jsonl(a.recompute))
+        res = calibrate(_load_jsonl(a.load), _load_jsonl(a.recompute),
+                        min_repeats=a.min_repeats, allow_clamp=a.allow_clamp)
         with open(a.out, "w", encoding="utf-8") as fh:
             json.dump(res, fh, indent=2)
         print(json.dumps({"ok": res["ok"], "pattern": res.get("pattern"),
-                          "tau1": res.get("tau1"), "tau2": res.get("tau2")}))
+                          "tau1": res.get("tau1"), "tau2": res.get("tau2"),
+                          "clamp_applied": res["gates"].get("clamp_applied", False)}))
         return 0 if res["ok"] else 1
     return 2
 
