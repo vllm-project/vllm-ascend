@@ -183,6 +183,7 @@ class NPUModelRunner(GPUModelRunner):
     kv_connector: KVConnector
     max_num_reqs: int
     max_num_tokens: int
+    _draft_swa_null_pages_dirty: bool = False
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         # Ascend-specific configurations
@@ -596,6 +597,7 @@ class NPUModelRunner(GPUModelRunner):
             allocation_config = aligned_hisparse_allocation_config(kv_cache_config)
         with graph_manager_wrapper(self):
             self._initialize_kv_cache_upstream(allocation_config, kv_cache_allocation_context)
+            self._draft_swa_null_pages_dirty = True
             # PCP owns the local-row capacity; FIA may append one padding
             # request for either target or draft metadata.
             max_metadata_reqs = (
@@ -831,6 +833,7 @@ class NPUModelRunner(GPUModelRunner):
     @torch.inference_mode()
     def capture_model(self, *, profile_only: bool = False) -> int:
         """Capture decoder and multimodal encoder graphs on Ascend."""
+        self._draft_swa_null_pages_dirty = True
         if hasattr(self, "model_state") and self.model_state.supports_mm_inputs:
             encoder_runner = getattr(self.model_state, "encoder_runner", None)
             encoder_manager = getattr(encoder_runner, "cudagraph_manager", None)
@@ -846,6 +849,28 @@ class NPUModelRunner(GPUModelRunner):
                     raise NotImplementedError("Graph memory profiling is unavailable in this vLLM version.")
                 return super().capture_model()
             return super().capture_model(profile_only=profile_only)
+
+    def _clear_draft_swa_null_pages(self) -> None:
+        # Dummy GDN forwards can overwrite reserved block zero in the shared
+        # hybrid cache. FIA can load NaNs from masked SWA tiles even though
+        # those tokens cannot contribute to attention.
+        for groups in getattr(self.speculator, "attn_groups", ()):
+            for group in groups:
+                group_id = group.kv_cache_group_id
+                if (
+                    group.backend is not AscendAttentionBackend
+                    or not self.block_tables._sliding_window_reach[group_id]
+                ):
+                    continue
+                # One manager block can span several physical FIA pages.
+                page_count = self.block_tables.block_sizes[group_id] // self.kernel_block_sizes[group_id]
+                for layer_name in group.layer_names:
+                    cache = self.kv_caches_by_layer[layer_name]
+                    if isinstance(cache, (tuple, list)):
+                        for component in cache[:2]:
+                            if component.is_floating_point():
+                                component[:page_count].zero_()
+        self._draft_swa_null_pages_dirty = False
 
     # runtime_guard_step must stay INNER (below @torch.inference_mode()) so the
     # wave sync keeps running inside the inference-mode context.
@@ -873,6 +898,10 @@ class NPUModelRunner(GPUModelRunner):
             get_kv_transfer_group().handle_preemptions(kv_connector_metadata)
 
         dump_forward = dummy_run or scheduler_output.total_num_scheduled_tokens > 0
+        if dummy_run and not skip_attn_for_dummy_run:
+            self._draft_swa_null_pages_dirty = True
+        elif not dummy_run and dump_forward and self._draft_swa_null_pages_dirty:
+            self._clear_draft_swa_null_pages()
         # Eager PrecisionDebugger is started only for real scheduler steps.
         # Graph dumping is already active from load_model(), so dummy forwards
         # only need to flush the graph dumper below without writing a step.
