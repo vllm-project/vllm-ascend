@@ -7,9 +7,10 @@ from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.models.qwen4_exp.gbsa import qsa_gbsa_attention
+from vllm_ascend.models.qwen4_exp.gbsa import GBSA_COMPRESS_RATIO, GBSA_RESIDUAL_TOKENS, qsa_gbsa_attention
+from vllm_ascend.models.qwen4_exp.hisparse import _expand_decode_indices
 from vllm_ascend.ops.triton.qwen4_exp.gbsa_input_preparation import prepare_qsa_gbsa_inputs
-from vllm_ascend.ops.triton.qwen4_exp.qsa import pack_qsa_group_indices_npu
+from vllm_ascend.ops.triton.qwen4_exp.qsa import expand_qsa_decode_indices, pack_qsa_group_indices_npu
 
 pytestmark = pytest.mark.skipif(not HAS_TRITON, reason="Triton is not available")
 requires_a3 = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A3, reason="Requires Ascend A3")
@@ -39,6 +40,37 @@ def test_qsa_pack_supports_non_power_of_two_output_width() -> None:
     expected[1, :512] = torch.arange(512, dtype=torch.int32)
     expected[1, 512:515] = torch.arange(4092, 4095, dtype=torch.int32)
     torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
+@torch.inference_mode()
+def test_qsa_expand_decode_indices_replays_into_resolver_buffer() -> None:
+    token_topk = 2048
+    groups = token_topk // GBSA_COMPRESS_RATIO
+    width = token_topk + GBSA_RESIDUAL_TOKENS
+    selected = torch.zeros((4, width), dtype=torch.int32, device="npu")
+    compact = selected[:, : groups + GBSA_RESIDUAL_TOKENS]
+    storage = torch.full((5, width), -7, dtype=torch.int32, device="npu")
+    out = storage[:4]
+
+    stream = torch.npu.Stream()
+    stream.wait_stream(torch.npu.current_stream())
+    with torch.npu.stream(stream):
+        expand_qsa_decode_indices(compact, out, GBSA_COMPRESS_RATIO)
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph, stream=stream):
+        expand_qsa_decode_indices(compact, out, GBSA_COMPRESS_RATIO)
+
+    live = torch.arange(groups + GBSA_RESIDUAL_TOKENS, dtype=torch.int32).repeat(4, 1)
+    live[0, 1:groups:2] = -1
+    live[1] = -1
+    live[2, groups:] = torch.tensor([token_topk, token_topk + 1, -1])
+    live[3, groups:] = -1
+    compact.copy_(live)
+    graph.replay()
+
+    torch.testing.assert_close(out.cpu(), _expand_decode_indices(live), rtol=0, atol=0)
+    torch.testing.assert_close(storage[-1].cpu(), torch.full((width,), -7, dtype=torch.int32))
 
 
 @requires_a3
