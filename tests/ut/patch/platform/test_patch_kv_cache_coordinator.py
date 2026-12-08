@@ -270,9 +270,8 @@ def _kv_transfer_config(*, is_kv_producer: bool, is_kv_consumer: bool):
 
 @pytest.mark.parametrize("num_pages", [1, 5])
 def test_lookahead_hash_preserves_hybrid_mtp_hit(num_pages):
-    register = getattr(single_type_kv_cache_manager, "register_all_kvcache_specs", None)
-    if register is not None:
-        register(None)
+    if vllm_version_is("0.34.0"):
+        single_type_kv_cache_manager.register_all_kvcache_specs(None)
     init_none_hash(sha256)
     config = _hybrid_config(retention_interval=0)
     config.num_blocks = 16
