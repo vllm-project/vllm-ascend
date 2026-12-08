@@ -37,6 +37,7 @@ def _parent_init(
     self.cp_interleave = cp_interleave
     self.slot_mapping_enabled = slot_mapping_enabled
     self.dcp_sharded = dcp_sharded
+    self._sliding_window_reach = sliding_window_reach
     self.block_tables = [SimpleNamespace(gpu=torch.zeros(2, 8))]
     self.block_table_ptrs = MagicMock()
     self.block_table_strides = MagicMock()
@@ -98,7 +99,7 @@ def test_init_forwards_per_group_options():
             create=True,
         ),
     ):
-        AscendBlockTables(
+        tables = AscendBlockTables(
             [4, 4],
             2,
             8,
@@ -110,7 +111,7 @@ def test_init_forwards_per_group_options():
         )
     assert seen["kwargs"]["slot_mapping_enabled"] is enabled
     assert seen["kwargs"]["dcp_sharded"] is sharded
-    assert seen["kwargs"]["sliding_window_reach"] is sliding_window_reach
+    assert tables._sliding_window_reach is sliding_window_reach
 
 
 def test_init_forwards_single_group_slot_mapping_enabled():
