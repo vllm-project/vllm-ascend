@@ -31,7 +31,7 @@ Test selection is driven by the coverage/AST based precision testing pipeline
 
 - ``--all-tests``: Full-suite mode. Scans ``tests/ut`` (routed to the CPU
   runner) and ``tests/e2e/pull_request`` (routed by directory convention).
-  Used for ready-all runs and scheduled full scans.
+  Used for full-suite runs and scheduled full scans.
 
 - ``--curated``: Curated-suite mode. Reads the named test list from
   ``curated_tests:`` in the routing config and routes each path.
@@ -46,7 +46,8 @@ Pipeline (all modes):
 
 Routing is driven by ``test_config.yaml`` ``runner_mapping:`` (regex patterns).
 Each entry in ``partition:`` selects an exact label from runner_label.json and
-defines the number of load-balanced groups.
+defines the number of load-balanced groups. Per-file estimated times come from
+``estimated_times.yaml``.
 See ``test_config.yaml`` for details.
 """
 
@@ -96,8 +97,8 @@ PartitionKey = str
 _DEFAULT_KEY: PartitionKey = "cpu-0"
 
 # The coverage-based recommendation emits this batch label (not a real pytest
-# path) to represent the always-on CPU UT suite. Map it to ``tests/ut`` so
-# the ``--test-list-file`` flow runs the CPU UT suite. All UTs run on CPU.
+# path) to represent the CPU UT suite. Map it to ``tests/ut`` so the
+# ``--test-list-file`` flow runs that suite. All UTs run on CPU.
 CPU_UT_BATCH_ALIAS = "cpu-ut"
 CPU_UT_BATCH_PATH = "tests/ut"
 
@@ -105,22 +106,23 @@ CPU_UT_BATCH_PATH = "tests/ut"
 _ALL_TESTS_ROOTS = ("tests/ut", "tests/e2e/pull_request")
 
 # When set via --skip-cpu-ut, tests/ut targets are dropped from every selection
-# mode. CPU UTs are executed by the cpu-ut job on every PR; the PR test
-# scheduling path must not reserve a runner for them. Scheduled full-suite
-# coverage runs (schedule_test_coverage.yaml) do NOT pass this flag, so their
-# --all-tests runs keep collecting CPU UT coverage.
+# mode. The PR workflow uses --separate-cpu-ut instead: CPU UT stays in the
+# selection, but is emitted separately so it can run before E2E and only when
+# the selection actually contains UT. Scheduled full-suite coverage runs
+# (schedule_test_coverage.yaml) pass neither flag, so their --all-tests runs
+# keep collecting CPU UT coverage in the main matrix.
 _SKIP_CPU_UT = False
 
-# Generic ``linux-aarch64-a3-N-`` labels are mixed pools of 560T and 752T
+# Generic ``linux-aarch64-a3-N`` labels are mixed pools of 560T and 752T
 # machines (i.e. random machine class). When accuracy tests are selected (or
 # the full suite runs), reroute those partitions to the dedicated 560T labels.
 # Accuracy tests are exactly the files listed in ``accuracy_tests`` in
 # test_config.yaml; they must run on 560T machines (800i labels), so 752T
 # machines are not started for runs that include them.
 _A3_560T_LABEL_MAP = {
-    "linux-aarch64-a3-2-": "linux-aarch64-a3-800i-2",
-    "linux-aarch64-a3-4-": "linux-aarch64-a3-800i-4",
-    "linux-aarch64-a3-8-": "linux-aarch64-a3-800i-8",
+    "linux-aarch64-a3-2": "linux-aarch64-a3-800i-2",
+    "linux-aarch64-a3-4": "linux-aarch64-a3-800i-4",
+    "linux-aarch64-a3-8": "linux-aarch64-a3-800i-8",
 }
 
 # Populated by _load_runner_mapping(). Ordered list of
@@ -377,12 +379,17 @@ def _dedup_groups(groups: dict[PartitionKey, list[str]]) -> None:
         groups[key] = deduped
 
 
-def _load_estimated_times(meta: dict) -> dict[str, float]:
-    """Load per-file estimated times from the config meta dict.
+def _load_estimated_times(path: Path) -> dict[str, float]:
+    """Load per-file estimated times from ``estimated_times.yaml``.
 
     Tests not listed default to 600s when used by _partition_tests.
+    A missing file is treated as an empty mapping so unit tests that
+    pass a temporary ``--config`` without a sibling times file still work.
     """
-    return {k: float(v) for k, v in meta.get("estimated_times", {}).items()}
+    if not path.is_file():
+        return {}
+    meta = yaml.safe_load(path.read_text()) or {}
+    return {k: float(v) for k, v in (meta.get("estimated_times") or {}).items()}
 
 
 def _load_partition_config(meta: dict) -> dict[PartitionKey, PartitionInfo]:
@@ -646,9 +653,29 @@ def _resolve_to_runners(
     return result
 
 
+def _separate_cpu_ut_groups(test_groups: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Split CPU UT groups out of the E2E matrix.
+
+    The PR workflow runs the CPU groups in the cpu-ut job, and only when this
+    list is non-empty. ``partition_name`` is renamed to ``cpu-ut`` so the
+    reusable-workflow job name still matches the ci-gate check.
+    """
+    ut_groups: list[dict] = []
+    other_groups: list[dict] = []
+    for group in test_groups:
+        if group.get("npu_type") == NpuType.CPU.value:
+            ut_group = dict(group)
+            ut_group["partition_name"] = "cpu-ut"
+            ut_groups.append(ut_group)
+        else:
+            other_groups.append(group)
+    return ut_groups, other_groups
+
+
 def _write_output(
     test_groups: list[dict],
     matched_modules: list[str],
+    ut_groups: list[dict] | None = None,
 ) -> None:
     has_tests = len(test_groups) > 0
     groups_json = json.dumps(test_groups, separators=(",", ":"))
@@ -660,6 +687,9 @@ def _write_output(
         "csrc_cache_target_ids": json.dumps(cache_target_ids, separators=(",", ":")),
         "matched_modules": ",".join(matched_modules),
     }
+    if ut_groups is not None:
+        outputs["ut_test_groups"] = json.dumps(ut_groups, separators=(",", ":"))
+        outputs["has_ut"] = str(bool(ut_groups)).lower()
 
     github_output = os.environ.get("GITHUB_OUTPUT")
     if github_output:
@@ -670,13 +700,14 @@ def _write_output(
         for key, value in outputs.items():
             print(f"{key}={value}")
 
-    _print_summary(test_groups, matched_modules, has_tests)
+    _print_summary(test_groups, matched_modules, has_tests, ut_groups)
 
 
 def _print_summary(
     test_groups: list[dict],
     matched_modules: list[str],
     has_tests: bool,
+    ut_groups: list[dict] | None = None,
 ) -> None:
     divider = "=" * 60
     print(f"\n{divider}", file=sys.stderr)
@@ -684,8 +715,10 @@ def _print_summary(
     print(divider, file=sys.stderr)
     print(f"Matched modules: {matched_modules or '(none)'}", file=sys.stderr)
     print(f"Has tests to run: {has_tests}", file=sys.stderr)
+    if ut_groups is not None:
+        print(f"Has CPU UT to run: {bool(ut_groups)}", file=sys.stderr)
 
-    for group in test_groups:
+    for group in list(ut_groups or []) + list(test_groups):
         runner = group["runner"]
         tests = group["tests"].split()
         partition_name = group["partition_name"]
@@ -739,6 +772,12 @@ def main():
         help="Path to test_config.yaml",
     )
     parser.add_argument(
+        "--estimated-times",
+        type=Path,
+        default=None,
+        help="Path to estimated_times.yaml (defaults to a sibling of --config)",
+    )
+    parser.add_argument(
         "--runner-label-override",
         type=str,
         default=None,
@@ -747,18 +786,33 @@ def main():
     parser.add_argument(
         "--skip-cpu-ut",
         action="store_true",
-        help="Drop tests/ut targets from every selection mode. Used by the PR "
-        "scheduling path, where CPU UTs run in the cpu-ut job instead of "
-        "on a reserved runner. Scheduled full-suite coverage runs do not pass "
-        "this flag, so --all-tests keeps collecting CPU UT coverage.",
+        help="Drop tests/ut targets from every selection mode. Scheduled "
+        "full-suite coverage runs do not pass this flag, so --all-tests keeps "
+        "collecting CPU UT coverage.",
+    )
+    parser.add_argument(
+        "--separate-cpu-ut",
+        action="store_true",
+        help="Emit CPU UT groups as ut_test_groups/has_ut and keep test_groups "
+        "for the remaining runners. The PR workflow runs UT only when has_ut "
+        "is true, then runs E2E after that UT succeeds.",
+    )
+    parser.add_argument(
+        "--skip-a5",
+        action="store_true",
+        help="Exclude A5 runner groups. PR precision/full runs use this while "
+        "A5 capacity is limited; A5 tests run separately under ready-a5.",
     )
     args = parser.parse_args()
+    if args.skip_cpu_ut and args.separate_cpu_ut:
+        parser.error("--skip-cpu-ut and --separate-cpu-ut cannot be used together")
     global _SKIP_CPU_UT
     _SKIP_CPU_UT = args.skip_cpu_ut
     meta = yaml.safe_load(args.config.read_text()) or {}
     runners = _load_runners()
     partition_config = _load_partition_config(meta)
-    estimated_times = _load_estimated_times(meta)
+    estimated_times_path = args.estimated_times or args.config.parent / "estimated_times.yaml"
+    estimated_times = _load_estimated_times(estimated_times_path)
     _load_runner_mapping(meta)
     accuracy_tests = _load_accuracy_tests(meta)
     curated_tests = _load_curated_tests(meta)
@@ -846,7 +900,7 @@ def main():
     # even when the targets came from different selection modes.
     _dedup_groups(all_groups)
 
-    # Full-suite runs (ready-all) and any run that includes accuracy tests
+    # Full-suite runs and any run that includes accuracy tests
     # (files listed in accuracy_tests) are pinned to 560T machines: replace
     # the mixed-pool A3 labels before resolving partitions to runners.
     if args.all_tests or _has_accuracy_tests(all_groups, accuracy_tests):
@@ -866,8 +920,14 @@ def main():
             parser.error(str(exc))
 
     test_groups = _resolve_to_runners(all_groups, runners, partition_config, estimated_times)
+    if args.skip_a5:
+        test_groups = [group for group in test_groups if group["npu_type"] != NpuType.A5.value]
 
-    _write_output(test_groups, matched_modules)
+    ut_groups = None
+    if args.separate_cpu_ut:
+        ut_groups, test_groups = _separate_cpu_ut_groups(test_groups)
+
+    _write_output(test_groups, matched_modules, ut_groups)
 
 
 if __name__ == "__main__":

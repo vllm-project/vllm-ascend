@@ -1,64 +1,55 @@
 # Layerwise and Sparse KV Cache Offloading Guide
 
-This guide explains how to configure:
-
-- Layerwise KV cache offloading during the Prefill phase
-- Sparse KV cache offloading during the Decode phase
-- Combining both features in a disaggregated Prefill/Decode deployment
+In a disaggregated Prefill/Decode (PD) deployment, layerwise Prefill offload
+reuses NPU KV buffers across layers on Prefill. Sparse Decode offload keeps the
+full main KV cache in Decode host memory and loads selected entries into NPU
+memory. Enable either feature according to the model and deployment.
 
 For the underlying architecture and implementation details, see
 [Layerwise and Sparse KV Cache Offloading Design](../../developer_guide/Design_Documents/layerwise_and_sparse_kv_cache_offloading.md).
 
 ## Supported Models
 
-The combined deployment currently supports the following sparse-attention
-model families:
+### Layerwise Prefill Offload
 
-- [GLM-5.1](../../tutorials/models/GLM5.md)
-- [GLM-5.2](../../tutorials/models/GLM5.2.md)
-- [DeepSeek-V3.2](../../tutorials/models/DeepSeek-V3.2.md)
+The shared-buffer planner selects a reuse policy based on the text model's
+`model_type`. The table lists the Store backends for the documented model
+configurations.
 
-Other sparse-attention models have not been validated.
+| Model | Text config type | AscendStore backend |
+| :--- | :--- | :--- |
+| [GLM-5.1](../../tutorials/models/GLM5.md), [GLM-5.2 and GLM-5.3](../../tutorials/models/GLM5.2.md) | `glm_moe_dsa` | MemCache or Mooncake Store |
+| [GLM-5.3-Flash](../../tutorials/models/GLM5.3-Flash.md) | `glm5_next_text` | MemCache or Mooncake Store |
+| [DeepSeek-V4-Flash](../../tutorials/models/DeepSeek-V4-Flash.md) | `deepseek_v4` | MemCache or Mooncake Store. For Mooncake Store, use PP=PCP=1. |
+| [DeepSeek-V4-Pro](../../tutorials/models/DeepSeek-V4-Pro.md) | `deepseek_v4` | MemCache |
+| [Qwen3.8-Flash-Next](../../tutorials/models/Qwen3.8-Flash-Next.md) (Qwen4Exp) | `qwen4_exp` or `qwen4_exp_text` | MemCache or Mooncake Store |
 
-## 1. Install Dependencies
+### Sparse Decode Offload
 
-The installation steps are grouped by hardware. A3 and A5 series are supported.
-On A5 nodes, set the MemFabric transfer protocol to `device_urma` as described
-in sections 2 and 3.
+Examples of models for the SFA Remote D2H path on A3 include
+[GLM-5.1](../../tutorials/models/GLM5.md),
+[GLM-5.2](../../tutorials/models/GLM5.2.md), and
+[DeepSeek-V3.2](../../tutorials/models/DeepSeek-V3.2.md).
+Use an SFA model with `index_topk`, no `compress_ratios`, and a BF16 main KV
+cache. DeepSeek-V3.2 can use sparse Decode offload with resident Prefill KV
+buffers. To enable both features, use a model that meets the requirements
+for both, such as GLM-5.2 with BF16 main KV.
 
-### Prefill Build Dependencies
+## 1. Preparation
 
-=== "A3 series"
+### Prefill Nodes
 
-    Prefill requires MemFabric Hybrid and Memcache Hybrid. Install them in this
-    order.
+For Mooncake Store, follow the setup in
+[Mooncake Layerwise KV Cache Pooling](mooncake_layerwise_adaptation_and_optimization.md).
+For models with multiple cache groups, see
+[Mooncake Layerwise Hybrid Attention](mooncake_hybrid_attention.md) for
+cache layout and deployment requirements.
+For MemCache, follow the [MemCache setup](kv_cache_pool_ascend_store.md#scenario-2-memcache-backend)
+for your hardware. This example uses Device UB on 950PR and 950DT Products.
+If you combine Prefill offload with sparse Decode offload on A3 as described
+in section 3, use the A3 MemCache settings from that guide.
 
-    #### MemFabric Hybrid
-
-    Install MemFabric Hybrid release 1.2 on every Prefill node. This release
-    requires NPU driver `25.5.1` or later.
-
-    ```bash
-    pip uninstall -y memfabric_hybrid
-    git clone -b release/1.2 https://gitcode.com/Ascend/memfabric_hybrid.git
-    cd memfabric_hybrid
-    bash script/build_and_pack_run.sh
-    bash output/memfabric_hybrid-1.2.0_linux_aarch64.run
-    ```
-
-    #### Memcache Hybrid
-
-    Install Memcache Hybrid after MemFabric Hybrid:
-
-    ```bash
-    git clone https://gitcode.com/Ascend/memcache.git
-    cd memcache
-    git submodule update --recursive --init
-    git -c submodule.3rdparty/memfabric_hybrid.branch=release/1.2 \
-        submodule update --remote --recursive 3rdparty/memfabric_hybrid
-    bash script/build_and_pack_run.sh --build_mode RELEASE
-    bash output/memcache_hybrid-*_linux_aarch64.run
-    ```
+=== "950PR and 950DT Products (Device UB)"
 
     Configure `mmc-meta.conf`:
 
@@ -76,101 +67,59 @@ in sections 2 and 3.
     ock.mmc.local_service.config_store_url = tcp://<CONFIG_STORE_HOST>:6000
     ock.mmc.log_level = error
     ock.mmc.local_service.world_size = 256
-    ock.mmc.local_service.protocol = device_sdma
+    ock.mmc.local_service.protocol = device_urma
     ock.mmc.local_service.dram.size = 10GB
     ```
-
-    The two files must use the same MetaService endpoint. The LocalService
-    Config Store endpoint must match the MetaService Config Store endpoint.
-
-    - Set `world_size` to the maximum supported LocalService rank count.
-    - Use `device_sdma` with HCCS.
-    - Set `dram.size` to at least the total KV cache size required by the target
-      sequence length and concurrency divided by the number of Prefill ranks.
-      Round the result up to a whole GiB.
-
-    > **Note:** The configuration paths below assume Python 3.11.10. If you use
-    > another Python version, replace the Python installation and
-    > `site-packages` directories with those of the active environment. Locate
-    > its `site-packages` directory with:
-    >
-    > `python -c "import site; print(site.getsitepackages())"`
 
     Start MetaService in a separate process:
 
     ```bash
-    source /usr/local/memcache_hybrid/set_env.sh
-    source /usr/local/memfabric_hybrid/set_env.sh
-    export MMC_META_CONFIG_PATH=/usr/local/python3.11.10/lib/python3.11/site-packages/memcache_hybrid/latest/config/mmc-meta.conf
+    export MMC_META_CONFIG_PATH=/path/to/config/mmc-meta.conf
     python -c "from memcache_hybrid import MetaService; MetaService.main()"
     ```
 
     Prepare every Prefill node before starting vLLM:
 
     ```bash
-    source /usr/local/memcache_hybrid/set_env.sh
-    source /usr/local/memfabric_hybrid/set_env.sh
-    export MMC_LOCAL_CONFIG_PATH=/usr/local/python3.11.10/lib/python3.11/site-packages/memcache_hybrid/latest/config/mmc-local.conf
-    export MEMFABRIC_HYBRID_EXTEND_LIB_PATH=/usr/local/memfabric_hybrid/1.2.0/aarch64-linux/lib64
-    export PYTHONHASHSEED=0
+    export MMC_LOCAL_CONFIG_PATH=/path/to/config/mmc-local.conf
     ```
 
-### Decode Build Dependencies
+### Decode Nodes
 
-=== "A3 series"
-
-    > **Important:** MemFabric Hybrid release 1.2 must be installed on both
-    > Prefill and Decode nodes. Memcache Hybrid is required only on Prefill.
-
-    Use the same MemFabric Hybrid build and installation commands shown above.
-    Decode also requires Clang and OpenMP. Prepare every Decode node:
-
-    ```bash
-    source /usr/local/memfabric_hybrid/set_env.sh
-    export MEMFABRIC_HYBRID_EXTEND_LIB_PATH=/usr/local/memfabric_hybrid/1.2.0/aarch64-linux/lib64
-    clang --version
-    ls "$(clang --print-resource-dir)/include/omp.h"
-    ```
-
-    If Clang or OpenMP is missing:
-
-    ```bash
-    apt-get update
-    apt-get install -y clang libomp-dev
-    ```
-
-    If the image provides a specific Clang version, install the matching OpenMP
-    package, for example `libomp-17-dev` for Clang 17.
+When using sparse Decode offload, reserve host memory and control ports on
+Decode as described in [section 3](#3-sparse-kv-cache-offload-on-decode).
 
 ## 2. Layerwise KV Cache Offload on Prefill
 
-Use this mode on a dedicated Prefill node with:
+Requirements and limitations:
 
-- `kv_role: "kv_producer"`;
-- the Memcache backend;
-- an MLA, SFA, or DSA attention backend; and
-- eager execution.
+- On Prefill, set the top-level `kv_role` to `kv_producer` and use
+  `MultiConnector` to pair `AscendStoreConnector` with a PD transfer connector.
+  PD transfer must run in layerwise mode. With `MooncakeConnectorV2`, set
+  `use_layerwise: true` on both endpoints.
+- On the AscendStore child, set `use_layerwise: true` and explicitly configure
+  `layerwise_num_shared_buffers`. Select the Store backend for your model.
+- When graph execution is enabled with `use_layerwise: true` on
+  `AscendStoreConnector`, use `PIECEWISE` graph mode.
 
-For a combined deployment, Prefill TP must be greater than or equal to Decode
-TP and divisible by it.
+### Configure Layerwise PD Transfer (MooncakeConnectorV2)
 
-Add the following options to the Prefill launch command. `MultiConnector` lets
-`AscendStoreConnector` offload layer buffers to Memcache while
-`SfaRemoteD2HConnector` exposes the same buffers to Decode:
+Use `MooncakeConnectorV2` with `use_layerwise: true` on both endpoints to
+push each layer's KV from Prefill to Decode. The example uses MemCache for
+AscendStore on Prefill. Keep the model and parallelism options from your PD
+deployment. Add these options to the Prefill launch command.
 
 ```bash
---enforce-eager \
 --kv-transfer-config '{
     "kv_connector": "MultiConnector",
     "kv_role": "kv_producer",
     "kv_connector_extra_config": {
         "connectors": [
             {
-                "kv_connector": "SfaRemoteD2HConnector",
+                "kv_connector": "MooncakeConnectorV2",
                 "kv_role": "kv_producer",
-                "kv_connector_extra_config": {
-                    "transfer_backend": "memfabric"
-                }
+                "kv_port": 27300,
+                "kv_connector_extra_config": {"use_layerwise": true}
             },
             {
                 "kv_connector": "AscendStoreConnector",
@@ -178,7 +127,8 @@ Add the following options to the Prefill launch command. `MultiConnector` lets
                 "kv_connector_extra_config": {
                     "backend": "memcache",
                     "use_layerwise": true,
-                    "layerwise_num_shared_buffers": 3,
+                    "layerwise_num_shared_buffers": 4,
+                    "layerwise_prefetch_layers": 4,
                     "layerwise_independent_layers": [0]
                 }
             }
@@ -187,53 +137,115 @@ Add the following options to the Prefill launch command. `MultiConnector` lets
 }'
 ```
 
-Do not set `sparse_kv_offload_config` on Prefill. The
-`AscendStoreConnector` entry uses the following buffer options:
+Leave sparse Decode offload disabled on both endpoints. Configure the
+layerwise PD connector on Decode as follows.
+
+```bash
+--kv-transfer-config '{
+    "kv_connector": "MooncakeConnectorV2",
+    "kv_role": "kv_consumer",
+    "kv_port": 27400,
+    "kv_connector_extra_config": {"use_layerwise": true}
+}'
+```
+
+### Optional Decode KV Cache Pooling
+
+To connect Decode to the KV cache pool, add `AscendStoreConnector` beside
+`MooncakeConnectorV2` in `MultiConnector`. Prepare the MemCache local
+configuration on Decode with the same MetaService and ConfigStore as Prefill,
+and set `MMC_LOCAL_CONFIG_PATH` to that file. Use compatible KV cache layouts
+on both endpoints.
+
+The following Decode configuration registers the pool client with reads and
+writes disabled. Use the
+[AscendStore consumer options](kv_cache_pool_ascend_store.md#kv-transfer-config-common-parameters)
+to enable Decode pool access.
+
+```bash
+--kv-transfer-config '{
+    "kv_connector": "MultiConnector",
+    "kv_role": "kv_consumer",
+    "kv_load_failure_policy": "fail",
+    "kv_connector_extra_config": {
+        "connectors": [
+            {
+                "kv_connector": "MooncakeConnectorV2",
+                "kv_role": "kv_consumer",
+                "kv_port": 27400,
+                "kv_connector_extra_config": {"use_layerwise": true}
+            },
+            {
+                "kv_connector": "AscendStoreConnector",
+                "kv_role": "kv_consumer",
+                "kv_connector_extra_config": {"backend": "memcache"}
+            }
+        ]
+    }
+}'
+```
+
+Decode keeps its active KV cache in NPU memory.
+
+### Prefill Buffer and Prefetch Options (AscendStoreConnector)
 
 | Parameter | Description |
 | :--- | :--- |
-| `layerwise_num_shared_buffers` | Number of reusable NPU buffers. Start with two to four and tune for memory and transfer bandwidth. |
-| `layerwise_independent_layers` | Layers that keep dedicated buffers. The default is `[0]`; `"all"` disables cross-layer reuse. |
+| `layerwise_num_shared_buffers` | Set an explicit count such as `4` to reuse buffers across eligible layers. The count must be small enough for eligible cache entries to share a slot. Omit the option for regular layerwise pooling. Independent layers keep dedicated buffers. |
+| `layerwise_prefetch_layers` | Positive integer that sets how many layers ahead AscendStore submits KV loads. For shared-buffer Prefill offload, the default is `min(layerwise_num_shared_buffers, 8)`. |
+| `layerwise_independent_layers` | Model layer indices that keep dedicated buffers. Defaults to `[0]`. Set to `"all"` to give each layer a dedicated buffer. |
 
-The `SfaRemoteD2HConnector` entry accepts the following options:
-
-| Parameter | Description |
-| :--- | :--- |
-| `transfer_backend` | Transfer backend. `memfabric` is the only supported value. |
-| `memfabric_transfer_protocol` | MemFabric data-path protocol: `sdma` (default) and `device_rdma` for A3 series, `device_urma` for A5 series. Must be set to the same value on Prefill and Decode. Invalid values abort startup. |
+For Qwen3.8-Flash-Next, eligible caches include QSA main K/V, GDN convolution
+and recurrent state, and compressed indexer K/V. The uncompressed indexer,
+PLE, hidden-state, independent-layer, and draft model caches remain in NPU
+memory. Recurrent-state reuse requires `--mamba-cache-mode align` and zero
+Prefill checkpoint blocks.
 
 The following log confirms that buffer reuse is enabled:
 
-```text
-Layerwise KV cache reuse merged ... descriptors into ... descriptors using ... buffer assignments.
+```output
+Layerwise reuse uses one ...-byte device backing; independent layers=...
 ```
 
-## 3. Sparse KV Cache Offload on Decode
+## 3. Sparse KV Cache Offload on Decode {: #3-sparse-kv-cache-offload-on-decode }
 
-Requirements:
+<span id="3-decodekv"></span>
 
-- use disaggregated Prefill/Decode deployment;
-- enable the feature only on Decode; and
-- use Model Runner V1.
+Requirements and limitations:
 
-Add the following options to the Decode launch command:
+- Sparse Decode offload requires A3 series nodes.
+- Use a disaggregated PD deployment and enable sparse offload on Decode.
+- Use BF16 for the main SFA KV cache. You can enable INT8 indexer KV separately
+  with `--attention_config.indexer_kv_dtype int8`.
+- Decode supports DP and TP. Set PP, PCP, and DCP to 1.
+- Sparse Decode offload and `PreemptOffloadConnector` are mutually exclusive,
+  including when the connector is configured inside `MultiConnector`.
+
+Use `SfaRemoteD2HConnector` on both endpoints for the Remote D2H path.
+Prefill TP must be a multiple of Decode TP. Pass the following object to
+`--kv-transfer-config` on Prefill when enabling sparse Decode offload alone.
+To also enable Prefill offload on an eligible model, use the Prefill
+`MultiConnector` example from section 2 and replace its Mooncake PD child
+with this object. Keep the `AscendStoreConnector` child configured for MemCache.
+
+```json
+{"kv_connector": "SfaRemoteD2HConnector", "kv_role": "kv_producer"}
+```
+
+Decode uses its own host memory pool. Merge the sparse settings into
+`--additional-config` and use the following Decode transfer configuration.
 
 ```bash
 --additional-config '{
     "sparse_kv_offload_config": {
         "enabled": true,
-        "topk_buffer_size": 4096,
-        "dram_size_per_dp_GB": 128
+        "dram_size_per_dp_GB": 110
     }
 }' \
 --kv-transfer-config '{
     "kv_connector": "SfaRemoteD2HConnector",
     "kv_role": "kv_consumer",
-    "kv_port": 20050,
-    "kv_connector_extra_config": {
-        "transfer_backend": "memfabric",
-        "use_layerwise": true
-    }
+    "kv_port": 20050
 }'
 ```
 
@@ -241,19 +253,31 @@ On Decode, reserve
 `decode_data_parallel_size * decode_tensor_parallel_size` consecutive ports
 starting from `kv_port`.
 
-On A5 nodes, add `"memfabric_transfer_protocol": "device_urma"` to
-`kv_connector_extra_config` on both Prefill and Decode.
+The following `sparse_kv_offload_config` options are supported:
 
 | Parameter | Description |
 | :--- | :--- |
-| `topk_buffer_size` | Device hot-buffer size. It must be at least `index_topk` and divisible by `block_size`. Twice `index_topk` is a practical starting point. |
-| `dram_size_per_dp_GB` | Host memory reserved per DP rank. It must hold the full KV cache. TP ranks share this pool. |
-| `keep_device_kv_cache` | Debug-only option that retains the full device KV cache. Keep it `false` in production. |
+| `topk_buffer_size` | NPU hot-buffer capacity in tokens. The default `-1` resolves to `(1 + num_speculative_tokens) * 2048` (2048 with speculative decoding disabled). The resolved capacity must meet the model's `index_topk`. For the default Copy-SFA path, use a multiple of 256 from `(1 + num_speculative_tokens) * 2048` through 32512. |
+| `dram_size_per_dp_GB` | Host memory budget in GiB per DP group. The default is `110`. TP ranks within a DP group share a pool that must hold the full main KV cache. The total budget in GiB is approximately `dram_size_per_dp_GB * data_parallel_size`. |
+| `keep_device_kv_cache` | Defaults to `false`. Enable for debugging to retain the full KV cache in NPU memory. |
+| `store_port_base` | Defaults to `8500`. Base TCP port of the MemFabric shared offload store. The data parallel group `i` binds `store_port_base + i`. Independent services that share a network namespace must use distinct bases, otherwise they contend for the same endpoint. |
 
-## 4. Start the P/D Proxy
+If `offload.initialize failed` appears, check that MemFabric has enough
+contiguous host memory. See the prerequisite checks in the
+[MemCache backend guide](kv_cache_pool_ascend_store.md#scenario-2-memcache-backend).
+Reducing Decode DP or the host pool size per DP group lowers total host memory
+demand. Keep the pool large enough for the full main KV cache.
 
-Start Prefill and Decode with the configurations above. After both nodes are
-ready, start the proxy:
+For sparse Decode offload using Mooncake V2 in pull mode, see
+[Mooncake V2 with SFA KV Offload](mooncake_sfa_v2.md).
+
+## 4. Start the P/D Proxy {: #4-start-the-pd-proxy }
+
+<span id="4-pd"></span>
+
+Start Prefill and Decode with the matching connector configurations for your
+deployment. After both nodes are ready, start the layerwise proxy. It sends
+the request to Decode first and limits Prefill to one output token.
 
 ```bash
 python examples/disaggregated_prefill_v1/load_balance_proxy_layerwise_server_example.py \
@@ -265,18 +289,6 @@ python examples/disaggregated_prefill_v1/load_balance_proxy_layerwise_server_exa
     --decoder-ports 8200
 ```
 
-For multi-node deployment, advertise reachable addresses instead of
-`0.0.0.0`. Send inference requests to the proxy port (`9000` in this example).
-
-## 5. Limitations
-
-- Shared-buffer Layerwise Prefill Offload requires Memcache and eager mode.
-- Context parallelism has not been validated with Layerwise Prefill Offload.
-- Sparse Decode Offload supports DP and TP; CP and PP are not supported.
-- MemFabric is the only supported `SfaRemoteD2HConnector` transfer backend.
-- The MemFabric data-path protocol is selected by launch configuration instead
-  of hardware detection: use `sdma` (default) or `device_rdma` on A3 series and
-  `device_urma` on A5 series, identically on Prefill and Decode.
-- Layerwise buffer reuse cannot currently be combined with
-  `MooncakeLayerwiseConnector` because per-buffer transfer completion gating is
-  not yet implemented. Support is planned in a follow-up update.
+For a multi-node deployment, pass reachable Prefill and Decode addresses
+in `--prefiller-hosts` and `--decoder-hosts`. Send inference requests to the
+proxy's listening port (`9000` in this example).

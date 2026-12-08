@@ -12,26 +12,20 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
+import contextlib
 import weakref
+from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
-import numpy as np
+import pytest
 import torch
 from vllm.compilation.cuda_graph import CUDAGraphOptions
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.forward_context import BatchDescriptor, ForwardContext
 
 from tests.ut.base import TestBase
-from vllm_ascend.attention.context_parallel.attention_cp import (
-    AscendAttentionDCPImpl,
-    AscendAttentionDCPMetadata,
-    AscendMetadataForDecode,
-)
-from vllm_ascend.attention.context_parallel.mla_cp import (
-    AscendMLADCPDecodeMetadata,
-    AscendMlaDCPImpl,
-)
-from vllm_ascend.attention.mla_v1 import AscendMLAMetadata
+from vllm_ascend.attention.context_parallel.common_cp import CPKVScope
+from vllm_ascend.attention.context_parallel.mla_cp import MLADCPParamProvider
 from vllm_ascend.compilation import acl_graph
 from vllm_ascend.compilation.acl_graph import (
     ACLGraphEntry,
@@ -44,10 +38,12 @@ from vllm_ascend.compilation.acl_graph import (
     update_draft_graph_params_workspaces,
     update_full_graph_params,
 )
+from vllm_ascend.compilation.updatable_graph import ContextSource, GraphUpdateTask, SharedSource, UpdatableGraph
 from vllm_ascend.device_allocator.sleep_mem_optimized import AclGraphSleepWakeupManager
 
 
-def test_update_full_graph_params_dispatches_draft_metadata_by_keyword():
+@patch("vllm_ascend.compilation.acl_graph.use_updatable_graph", return_value=False)
+def test_update_full_graph_params_dispatches_draft_metadata_by_keyword(mock_use_updatable):
     impl_cls = MagicMock()
     attn_backend = MagicMock()
     attn_backend.get_impl_cls.return_value = impl_cls
@@ -118,6 +114,20 @@ class TestACLGraphWrapper(TestBase):
         """Set up test fixtures"""
         super().setUp()
 
+        self.get_ascend_config_patcher = patch("vllm_ascend.compilation.acl_graph.get_ascend_config")
+        self.mock_get_ascend_config = self.get_ascend_config_patcher.start()
+        self.addCleanup(self.get_ascend_config_patcher.stop)
+        self.mock_get_ascend_config.return_value.ascend_compilation_config.enable_super_kernel = False
+
+        self.exit_stack = contextlib.ExitStack()
+        self.addCleanup(self.exit_stack.close)
+        self.mock_updatable_graph = self.exit_stack.enter_context(
+            patch("vllm_ascend.compilation.acl_graph.UpdatableGraph")
+        )
+        self.mock_is_forward_context_available = self.exit_stack.enter_context(
+            patch("vllm_ascend.compilation.acl_graph.is_forward_context_available", return_value=True)
+        )
+
         # Mock VllmConfig
         self.mock_vllm_config = MagicMock(spec=VllmConfig)
         self.mock_vllm_config.compilation_config = MagicMock()
@@ -142,6 +152,7 @@ class TestACLGraphWrapper(TestBase):
 
         # Mock ForwardContext
         self.mock_forward_context = MagicMock(spec=ForwardContext)
+        self.mock_forward_context.additional_kwargs = {}
         self.mock_forward_context.batch_descriptor = self.mock_batch_descriptor
         self.mock_forward_context.cudagraph_runtime_mode = CUDAGraphMode.FULL
 
@@ -202,6 +213,48 @@ class TestACLGraphWrapper(TestBase):
     @patch("vllm_ascend.compilation.acl_graph.get_forward_context")
     @patch("vllm_ascend.compilation.acl_graph.current_platform")
     @patch("vllm_ascend.compilation.acl_graph.envs")
+    def test_call_without_forward_context(
+        self, mock_envs, mock_current_platform, mock_get_forward_context, mock_get_forward_context_2
+    ):
+        """Compiled helpers outside model forward bypass graph dispatch."""
+        mock_envs.VLLM_LOGGING_LEVEL = "INFO"
+        mock_current_platform.get_global_graph_pool.return_value = self.mock_graph_pool
+        self.mock_is_forward_context_available.return_value = False
+        args = (object(), object())
+        kwargs = {"keyword": object()}
+        output = object()
+
+        for runtime_mode in (CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE):
+            with self.subTest(runtime_mode=runtime_mode):
+                self.mock_runnable.reset_mock(side_effect=True)
+                self.mock_runnable.return_value = output
+                wrapper = ACLGraphWrapper(
+                    runnable=self.mock_runnable,
+                    vllm_config=self.mock_vllm_config,
+                    runtime_mode=runtime_mode,
+                    cudagraph_options=self.mock_cudagraph_options,
+                )
+
+                self.assertIs(wrapper(*args, **kwargs), output)
+                self.mock_runnable.assert_called_once_with(*args, **kwargs)
+
+                self.mock_runnable.reset_mock()
+                error = RuntimeError("runnable failed")
+                self.mock_runnable.side_effect = error
+                with self.assertRaises(RuntimeError) as context:
+                    wrapper(*args, **kwargs)
+                self.assertIs(context.exception, error)
+                self.mock_runnable.assert_called_once_with(*args, **kwargs)
+
+                mock_get_forward_context.assert_not_called()
+                mock_get_forward_context_2.assert_not_called()
+                self.mock_updatable_graph.assert_not_called()
+                self.assertEqual(wrapper.concrete_aclgraph_entries, {})
+
+    @patch("vllm_ascend.ascend_forward_context.get_forward_context")
+    @patch("vllm_ascend.compilation.acl_graph.get_forward_context")
+    @patch("vllm_ascend.compilation.acl_graph.current_platform")
+    @patch("vllm_ascend.compilation.acl_graph.envs")
     def test_call_with_none_runtime_mode(
         self, mock_envs, mock_current_platform, mock_get_forward_context, mock_get_forward_context_2
     ):
@@ -252,7 +305,7 @@ class TestACLGraphWrapper(TestBase):
         self.assertEqual(result, "test_output")
 
     @patch("vllm_ascend.compilation.acl_graph.torch")
-    @patch("vllm_ascend.compilation.acl_graph.validate_cudagraph_capturing_enabled")
+    @patch("vllm_ascend.compilation.acl_graph.validate_cudagraph_capturing_enabled", create=True)
     @patch("vllm_ascend.compilation.acl_graph.get_forward_context")
     @patch("vllm_ascend.ascend_forward_context.get_forward_context")
     @patch("vllm_ascend.compilation.acl_graph.current_platform")
@@ -279,7 +332,7 @@ class TestACLGraphWrapper(TestBase):
 
         # Mock torch.npu.NPUGraph
         mock_npu_graph = MagicMock()
-        mock_torch.npu.NPUGraph.return_value = mock_npu_graph
+        self.mock_updatable_graph.return_value = mock_npu_graph
 
         # Mock torch.npu.graph context manager
         mock_graph_context = MagicMock()
@@ -310,8 +363,8 @@ class TestACLGraphWrapper(TestBase):
         result = wrapper(test_tensor, "arg2")
 
         # Verify graph capture happened
-        mock_validate_cudagraph_capturing_enabled.assert_called_once()
-        mock_torch.npu.NPUGraph.assert_called_once()
+        mock_validate_cudagraph_capturing_enabled.assert_not_called()
+        self.mock_updatable_graph.assert_called_once()
         mock_torch.npu.graph.assert_called_once_with(mock_npu_graph, pool=self.mock_graph_pool)
         self.mock_runnable.assert_called_once_with(test_tensor, "arg2")
 
@@ -328,7 +381,70 @@ class TestACLGraphWrapper(TestBase):
         self.assertEqual(result, "test_output")
 
     @patch("vllm_ascend.compilation.acl_graph.torch")
-    @patch("vllm_ascend.compilation.acl_graph.validate_cudagraph_capturing_enabled")
+    @patch("vllm_ascend.utils.torch")
+    @patch("vllm_ascend.compilation.acl_graph.validate_cudagraph_capturing_enabled", create=True)
+    @patch("vllm_ascend.compilation.acl_graph.get_forward_context")
+    @patch("vllm_ascend.ascend_forward_context.get_forward_context")
+    @patch("vllm_ascend.compilation.acl_graph.current_platform")
+    @patch("vllm_ascend.compilation.acl_graph.envs")
+    @patch("vllm_ascend.compilation.acl_graph.compilation_counter")
+    @patch("vllm_ascend.compilation.acl_graph.weak_ref_tensors")
+    def test_capture_respects_super_kernel_setting(
+        self,
+        mock_weak_ref_tensors,
+        mock_compilation_counter,
+        mock_envs,
+        mock_current_platform,
+        mock_get_forward_context,
+        mock_get_forward_context_2,
+        mock_validate_cudagraph_capturing_enabled,
+        mock_utils_torch,
+        mock_torch,
+    ):
+        mock_envs.VLLM_LOGGING_LEVEL = "INFO"
+        mock_current_platform.get_global_graph_pool.return_value = self.mock_graph_pool
+        mock_get_forward_context.return_value = self.mock_forward_context
+        mock_get_forward_context_2.return_value = self.mock_forward_context
+        mock_weak_ref_tensors.return_value = "weak_ref_output"
+        mock_torch.Tensor = torch.Tensor
+
+        for enabled in (False, True):
+            with self.subTest(enable_super_kernel=enabled):
+                mock_torch.reset_mock()
+                mock_utils_torch.reset_mock()
+                mock_validate_cudagraph_capturing_enabled.reset_mock()
+                self.mock_runnable.reset_mock()
+                mock_compilation_counter.num_cudagraph_captured = 0
+                self.mock_get_ascend_config.return_value.ascend_compilation_config.enable_super_kernel = enabled
+
+                mock_npu_graph = MagicMock()
+                self.mock_updatable_graph.return_value = mock_npu_graph
+                mock_graph_context = MagicMock()
+                mock_torch.npu.graph.return_value = mock_graph_context
+                mock_graph_context.__enter__ = Mock(return_value=None)
+                mock_graph_context.__exit__ = Mock(return_value=None)
+
+                wrapper = ACLGraphWrapper(
+                    runnable=self.mock_runnable,
+                    vllm_config=self.mock_vllm_config,
+                    runtime_mode=CUDAGraphMode.FULL,
+                    cudagraph_options=self.mock_cudagraph_options,
+                )
+                wrapper(torch.tensor([1, 2, 3]), "arg2")
+
+                if enabled:
+                    mock_utils_torch.npu.super_kernel_scope_begin.assert_called_once_with("full_model")
+                    mock_utils_torch.npu.super_kernel_scope_end.assert_called_once_with("full_model")
+                    mock_npu_graph.super_kernel_optimize.assert_called_once_with(
+                        optimize_options={"dcci_after_kernel_end": [".*"]},
+                    )
+                else:
+                    mock_utils_torch.npu.super_kernel_scope_begin.assert_not_called()
+                    mock_utils_torch.npu.super_kernel_scope_end.assert_not_called()
+                    mock_npu_graph.super_kernel_optimize.assert_not_called()
+
+    @patch("vllm_ascend.compilation.acl_graph.torch")
+    @patch("vllm_ascend.compilation.acl_graph.validate_cudagraph_capturing_enabled", create=True)
     @patch("vllm_ascend.compilation.acl_graph.get_forward_context")
     @patch("vllm_ascend.ascend_forward_context.get_forward_context")
     @patch("vllm_ascend.compilation.acl_graph.current_platform")
@@ -357,7 +473,7 @@ class TestACLGraphWrapper(TestBase):
 
         # Mock torch.npu.NPUGraph
         mock_npu_graph = MagicMock()
-        mock_torch.npu.NPUGraph.return_value = mock_npu_graph
+        self.mock_updatable_graph.return_value = mock_npu_graph
 
         # Mock torch.npu.graph context manager
         mock_graph_context = MagicMock()
@@ -388,8 +504,8 @@ class TestACLGraphWrapper(TestBase):
         first_result = wrapper(test_tensor, "arg2")
 
         # Verify graph capture happened during first call
-        mock_validate_cudagraph_capturing_enabled.assert_called_once()
-        mock_torch.npu.NPUGraph.assert_called_once()
+        mock_validate_cudagraph_capturing_enabled.assert_not_called()
+        self.mock_updatable_graph.assert_called_once()
         mock_torch.npu.graph.assert_called_once()
 
         # Reset mock to track second call
@@ -410,7 +526,7 @@ class TestACLGraphWrapper(TestBase):
         self.assertEqual(second_result, "weak_ref_output")  # Weak ref output
 
     @patch("vllm_ascend.compilation.acl_graph.torch")
-    @patch("vllm_ascend.compilation.acl_graph.validate_cudagraph_capturing_enabled")
+    @patch("vllm_ascend.compilation.acl_graph.validate_cudagraph_capturing_enabled", create=True)
     @patch("vllm_ascend.compilation.acl_graph.get_forward_context")
     @patch("vllm_ascend.ascend_forward_context.get_forward_context")
     @patch("vllm_ascend.compilation.acl_graph.current_platform")
@@ -436,7 +552,7 @@ class TestACLGraphWrapper(TestBase):
 
         # Mock torch.npu.NPUGraph
         mock_npu_graph = MagicMock()
-        mock_torch.npu.NPUGraph.return_value = mock_npu_graph
+        self.mock_updatable_graph.return_value = mock_npu_graph
 
         # Mock torch.npu.graph context manager
         mock_graph_context = MagicMock()
@@ -472,7 +588,7 @@ class TestACLGraphWrapper(TestBase):
         self.assertTrue(True)
 
     @patch("vllm_ascend.compilation.acl_graph.torch")
-    @patch("vllm_ascend.compilation.acl_graph.validate_cudagraph_capturing_enabled")
+    @patch("vllm_ascend.compilation.acl_graph.validate_cudagraph_capturing_enabled", create=True)
     @patch("vllm_ascend.compilation.acl_graph.get_forward_context")
     @patch("vllm_ascend.ascend_forward_context.get_forward_context")
     @patch("vllm_ascend.compilation.acl_graph.current_platform")
@@ -497,7 +613,7 @@ class TestACLGraphWrapper(TestBase):
 
         # Mock torch.npu.NPUGraph
         mock_npu_graph = MagicMock()
-        mock_torch.npu.NPUGraph.return_value = mock_npu_graph
+        self.mock_updatable_graph.return_value = mock_npu_graph
 
         # Mock torch.npu.graph context manager
         mock_graph_context = MagicMock()
@@ -535,7 +651,7 @@ class TestACLGraphWrapper(TestBase):
         self.assertIn("Input addresses for aclgraphs are different", str(context.exception))
 
     @patch("vllm_ascend.compilation.acl_graph.torch")
-    @patch("vllm_ascend.compilation.acl_graph.validate_cudagraph_capturing_enabled")
+    @patch("vllm_ascend.compilation.acl_graph.validate_cudagraph_capturing_enabled", create=True)
     @patch("vllm_ascend.compilation.acl_graph.get_forward_context")
     @patch("vllm_ascend.ascend_forward_context.get_forward_context")
     @patch("vllm_ascend.compilation.acl_graph.current_platform")
@@ -568,7 +684,7 @@ class TestACLGraphWrapper(TestBase):
 
         # Mock torch.npu.NPUGraph
         mock_npu_graph = MagicMock()
-        mock_torch.npu.NPUGraph.return_value = mock_npu_graph
+        self.mock_updatable_graph.return_value = mock_npu_graph
 
         # Mock torch.npu.graph context manager
         mock_graph_context = MagicMock()
@@ -609,15 +725,15 @@ class TestACLGraphWrapper(TestBase):
         self.assertTrue(mock_patch.called)
 
         # Verify graph capture happened
-        mock_validate_cudagraph_capturing_enabled.assert_called_once()
-        mock_torch.npu.NPUGraph.assert_called_once()
+        mock_validate_cudagraph_capturing_enabled.assert_not_called()
+        self.mock_updatable_graph.assert_called_once()
         mock_torch.npu.graph.assert_called_once_with(mock_npu_graph, pool=self.mock_graph_pool)
 
         # Should return the original output (not weak ref) since weak_ref_output is not enabled
         self.assertEqual(result, "test_output")
 
     @patch("vllm_ascend.compilation.acl_graph.torch")
-    @patch("vllm_ascend.compilation.acl_graph.validate_cudagraph_capturing_enabled")
+    @patch("vllm_ascend.compilation.acl_graph.validate_cudagraph_capturing_enabled", create=True)
     @patch("vllm_ascend.compilation.acl_graph.get_forward_context")
     @patch("vllm_ascend.ascend_forward_context.get_forward_context")
     @patch("vllm_ascend.compilation.acl_graph.current_platform")
@@ -647,7 +763,7 @@ class TestACLGraphWrapper(TestBase):
 
         # Mock torch.npu.NPUGraph
         mock_npu_graph = MagicMock()
-        mock_torch.npu.NPUGraph.return_value = mock_npu_graph
+        self.mock_updatable_graph.return_value = mock_npu_graph
 
         # Mock torch.npu.graph context manager
         mock_graph_context = MagicMock()
@@ -683,8 +799,8 @@ class TestACLGraphWrapper(TestBase):
         self.assertEqual(mock_weak_ref_tensors.call_count, 2)
 
         # Verify graph capture happened
-        mock_validate_cudagraph_capturing_enabled.assert_called_once()
-        mock_torch.npu.NPUGraph.assert_called_once()
+        mock_validate_cudagraph_capturing_enabled.assert_not_called()
+        self.mock_updatable_graph.assert_called_once()
         mock_torch.npu.graph.assert_called_once_with(mock_npu_graph, pool=self.mock_graph_pool)
 
         # Should return the weak ref output when weak_ref_output option is enabled
@@ -713,7 +829,7 @@ class TestACLGraphWrapper(TestBase):
         with patch("vllm_ascend.compilation.acl_graph.torch") as mock_torch:
             # Mock torch.npu.NPUGraph
             mock_npu_graph = MagicMock()
-            mock_torch.npu.NPUGraph.return_value = mock_npu_graph
+            self.mock_updatable_graph.return_value = mock_npu_graph
 
             # Mock torch.npu.graph context manager
             mock_graph_context = MagicMock()
@@ -732,7 +848,7 @@ class TestACLGraphWrapper(TestBase):
                 mock_weak_ref_tensors.side_effect = ["inner_output", "weak_ref_output"]
 
                 # Mock validate_cudagraph_capturing_enabled
-                with patch("vllm_ascend.compilation.acl_graph.validate_cudagraph_capturing_enabled"):
+                with patch("vllm_ascend.compilation.acl_graph.validate_cudagraph_capturing_enabled", create=True):
                     wrapper = ACLGraphWrapper(
                         runnable=self.mock_runnable,
                         vllm_config=self.mock_vllm_config,
@@ -889,151 +1005,116 @@ class TestDCPGraphParams(TestBase):
 
         acl_graph_mod._graph_params = self._prev_graph_params
 
-    @patch("vllm_ascend.attention.context_parallel.mla_cp._EXTRA_CTX")
-    @patch("vllm_ascend.ascend_forward_context.get_forward_context")
-    @patch("vllm_ascend.attention.context_parallel.mla_cp.torch.npu.graph_task_update_end")
-    @patch("vllm_ascend.attention.context_parallel.mla_cp.torch.npu.graph_task_update_begin", MagicMock())
-    @patch(
-        "vllm_ascend.attention.context_parallel.mla_cp.torch_npu.npu_fused_infer_attention_score.out",
-        MagicMock(),
+
+@pytest.mark.parametrize("graph_kind", ["main", "draft", "draft_prefill"])
+def test_mla_dcp_split_graph_update_preserves_capture_arguments(graph_kind, monkeypatch):
+    """Replay refreshes split lengths while retaining captured cache and output buffers."""
+    query = torch.randn(4, 2, 4)
+    backing = torch.zeros(100)
+    cache = backing.as_strided((3, 1, 2, 4), (24, 8, 4, 1), storage_offset=7)
+    cache_rope = backing.as_strided((3, 1, 2, 2), (24, 4, 2, 1), storage_offset=15)
+    current, current_rope = torch.randn(4, 1, 4), torch.randn(4, 1, 2)
+    workspace = torch.empty(64, dtype=torch.uint8)
+    operation, stream = Mock(), object()
+    providers = [MLADCPParamProvider("layer", scope, 4) for scope in (CPKVScope.HISTORY, CPKVScope.CURRENT)]
+    steps = 2 if graph_kind == "draft" else 1
+    metadatas, tasks, expected = [], [], []
+    for step in range(steps):
+        table = torch.tensor([[0, 1], [2, 0]], dtype=torch.int32)
+        decode = SimpleNamespace(
+            actual_seq_lengths_q=[2 - step, 4], cp_history_seq_len=[3 + step, 2], block_table=table
+        )
+        metadatas.append({"layer": SimpleNamespace(decode=decode)})
+        for provider in providers:
+            history = provider.attention_kind is CPKVScope.HISTORY
+            key, rope = (cache, cache_rope) if history else (current, current_rope)
+            output, lse = torch.empty_like(query), torch.empty(4, 2, 1)
+            capture_kwargs = {
+                "query": query,
+                "key": key,
+                "key_rope": rope,
+                "actual_seq_qlen": [0, 0],
+                "actual_seq_kvlen": [0, 0],
+                "block_table": None,
+                "workspace": workspace,
+                "out": [output, lse],
+            }
+            tasks.append(GraphUpdateTask(operation, capture_kwargs, provider, step, object(), Mock()))
+            expected.append((decode, history, key, rope, output, lse))
+    graph = SimpleNamespace(tasks=tasks, provider_sizes={provider: steps for provider in providers})
+    if graph_kind == "draft":
+        params = [
+            {"layer_name": provider.layer_name, **provider.resolve(metadata)}
+            for metadata in metadatas
+            for provider in providers
+        ]
+        source = SharedSource(params)
+    else:
+        source = ContextSource(metadatas[0])
+    begin, end = Mock(), Mock()
+    monkeypatch.setattr(torch.npu, "graph_task_update_begin", begin)
+    monkeypatch.setattr(torch.npu, "graph_task_update_end", end)
+
+    resolved = UpdatableGraph.resolve_tasks(graph, source)
+    for task in resolved:
+        task.apply(stream)
+
+    assert operation.call_count == len(expected)
+    for call, (decode, history, key, rope, output, lse) in zip(operation.call_args_list, expected):
+        kwargs = call.kwargs
+        assert kwargs["query"] is query and kwargs["key"] is key and kwargs["key_rope"] is rope
+        assert kwargs["workspace"] is workspace
+        assert kwargs["out"][0] is output and kwargs["out"][1] is lse
+        assert kwargs["block_table"] is (decode.block_table if history else None)
+        assert kwargs["actual_seq_qlen"] == decode.actual_seq_lengths_q
+        assert kwargs["actual_seq_kvlen"] == (decode.cp_history_seq_len if history else decode.actual_seq_lengths_q)
+        if history:
+            assert key.stride(0) == rope.stride(0) == 24
+            assert key.storage_offset() == 7 and rope.storage_offset() == 15
+    assert [call.args for call in begin.call_args_list] == [(stream, task.handle) for task in tasks]
+    assert end.call_count == len(tasks)
+    for task in tasks:
+        task.event.record.assert_called_once_with(stream)
+        assert task.kwargs["actual_seq_kvlen"] == [0, 0]
+
+
+@pytest.mark.parametrize("as_tensor", [False, True])
+@pytest.mark.parametrize("num_tokens,expected", [(0, [2, 3]), (2, [2, 3]), (4, [2, 3, 0, 0])])
+def test_mla_dcp_full_provider_refreshes_and_pads_lengths(as_tensor, num_tokens, expected):
+    lengths = torch.tensor([2, 3]) if as_tensor else [2, 3]
+    decode = SimpleNamespace(cp_seq_len=lengths)
+    provider = MLADCPParamProvider("layer", CPKVScope.FULL, num_tokens)
+
+    assert provider.layer_name == ("layer", CPKVScope.FULL)
+    assert provider.resolve({"layer": SimpleNamespace(decode=decode)}) == {"actual_seq_kvlen": expected}
+
+
+@pytest.mark.parametrize("scope", [CPKVScope.HISTORY, CPKVScope.CURRENT])
+def test_mla_dcp_split_provider_binds_current_metadata(scope):
+    table = torch.tensor([[0, 1]], dtype=torch.int32)
+    decode = SimpleNamespace(actual_seq_lengths_q=[1, 2], cp_history_seq_len=torch.tensor([3, 4]), block_table=table)
+    provider = MLADCPParamProvider("layer", scope, 2)
+    query = torch.randn(2, 2, 4)
+    task = GraphUpdateTask(
+        Mock(),
+        {"query": query, "actual_seq_qlen": [0, 0], "actual_seq_kvlen": [0, 0], "block_table": None},
+        provider,
+        0,
+        Mock(),
+        Mock(),
     )
-    @patch("vllm_ascend.attention.context_parallel.mla_cp.torch.npu.stream")
-    def test_update_mla_dcp_params(self, mock_stream, _mock_graph_task_end, mock_context, mock_extra_ctx):
-        mock_extra_ctx.is_draft_model = False
-        mock_extra_ctx.is_draft_model_prefill = False
-        input_positions = torch.tensor([1, 2, 3, 4, 5, 6, 7, 8])
-        block_table = torch.zeros(2, 5, dtype=torch.long)
-        seq_lens = torch.tensor([4, 4])
-        cp_seq_len = torch.tensor([2, 2])
-        max_seq_lens = 4
-        seq_lens_list = [4, 4]
-        slot_mapping = torch.zeros(8, dtype=torch.long)
-        query_start_loc = torch.tensor([0, 4])
-        block_tables = torch.zeros(2, 5, dtype=torch.long)
 
-        decode = AscendMLADCPDecodeMetadata(
-            input_positions, block_table, seq_lens, max_seq_lens, seq_lens_list, cp_seq_len=cp_seq_len
-        )
-        metadata = AscendMLAMetadata(
-            8, slot_mapping, query_start_loc, seq_lens, seq_lens, block_tables, 4, 4, 0, decode=decode
-        )
-        forward_context = MagicMock()
-        forward_context.attn_metadata = {"attn_layer_0": metadata}
-        forward_context.is_draft_model = False
-        forward_context.additional_kwargs = {
-            "is_draft_model": False,
-            "is_draft_model_prefill": False,
-        }
-        mock_context.return_value = forward_context
+    updated = task.bind(provider.resolve({"layer": SimpleNamespace(decode=decode)}))
 
-        num_heads = 256
-        scale = 0.1
-        num_kv_heads = 8
-        qk_head_dim = 96
-        qk_rope_head_dim = 32
-        qk_nope_head_dim = 64
-        query = torch.randn(4, num_heads, qk_head_dim)
+    assert updated.kwargs["query"] is query
+    assert updated.kwargs["actual_seq_qlen"] == [1, 2]
+    assert updated.kwargs["actual_seq_kvlen"] == ([3, 4] if scope is CPKVScope.HISTORY else [1, 2])
+    assert updated.kwargs["block_table"] is (table if scope is CPKVScope.HISTORY else None)
+    assert task.kwargs["actual_seq_kvlen"] == [0, 0]
 
-        q_nope = query[..., :qk_nope_head_dim]
-        q_pe = query[..., qk_rope_head_dim:]
-        k_nope = torch.randn(4, num_heads, qk_nope_head_dim)
-        k_pe = torch.randn(4, num_heads, qk_rope_head_dim)
-        input_layout = "BNSD"
-        actual_seq_lengths_kv = [1, 1]
-        out = torch.randn(2, 16, 128)
-        lse = torch.randn(2, 16, 8)
-        self.graph_params.attn_params[4] = []
-        self.graph_params.attn_params[4].append(
-            (
-                q_nope,
-                k_nope,
-                q_pe,
-                k_pe,
-                num_heads,
-                num_kv_heads,
-                input_layout,
-                None,
-                0,
-                scale,
-                block_table,
-                128,
-                None,
-                actual_seq_lengths_kv,
-                out,
-                lse,
-            )
-        )
 
-        with patch("torch_npu._C._npu_setStream", return_value=None):
-            AscendMlaDCPImpl.update_graph_params(self.update_stream, forward_context, 4)
-
-        _mock_graph_task_end.assert_called_once()
-
-    @patch("vllm_ascend.attention.context_parallel.attention_cp._EXTRA_CTX")
-    @patch("vllm_ascend.ascend_forward_context.get_forward_context")
-    @patch("vllm_ascend.attention.context_parallel.attention_cp.torch.npu.graph_task_update_end")
-    @patch("vllm_ascend.attention.context_parallel.attention_cp.torch.npu.graph_task_update_begin", MagicMock())
-    @patch(
-        "vllm_ascend.attention.context_parallel.attention_cp.torch_npu.npu_fused_infer_attention_score.out",
-        MagicMock(),
-    )
-    @patch("vllm_ascend.attention.context_parallel.attention_cp.torch.npu.stream")
-    def test_update_attn_dcp_params(self, mock_stream, _mock_graph_task_end, mock_context, mock_extra_ctx):
-        mock_extra_ctx.is_draft_model = False
-        mock_extra_ctx.is_draft_model_prefill = False
-        block_table = torch.zeros(2, 5, dtype=torch.long)
-        num_heads = 256
-        scale = 0.1
-        num_kv_heads = 8
-        qk_head_dim = 96
-        qk_nope_head_dim = 64
-        query = torch.randn(4, num_heads, qk_head_dim)
-        q_nope = query[..., :qk_nope_head_dim]
-        k_nope = torch.randn(4, num_heads, qk_nope_head_dim)
-        actual_seq_lengths_kv = [1, 1]
-        actual_seq_lengths_q = np.array([1, 1])
-        out = torch.randn(2, 16, 128)
-        lse = torch.randn(2, 16, 8)
-
-        num_computed_tokens_of_dcp = np.array([[1, 1], [1, 1]])
-        decode = AscendMetadataForDecode(num_computed_tokens_of_dcp)
-        metadata = AscendAttentionDCPMetadata(
-            num_actual_tokens=2,
-            actual_seq_lengths_q=actual_seq_lengths_q,
-            num_decode_tokens=1,
-            decode_meta=decode,
-        )
-        forward_context = MagicMock()
-        forward_context.attn_metadata = {"attn_layer_0": metadata}
-        forward_context.is_draft_model = False
-        forward_context.additional_kwargs = {
-            "is_draft_model": False,
-            "is_draft_model_prefill": False,
-        }
-        mock_context.return_value = forward_context
-
-        self.graph_params.attn_params[4] = []
-        self.graph_params.attn_params[4].append(
-            (
-                q_nope,
-                k_nope,
-                k_nope,
-                num_heads,
-                num_kv_heads,
-                scale,
-                block_table,
-                128,
-                actual_seq_lengths_kv,
-                actual_seq_lengths_q,
-                out,
-                lse,
-                2,
-                0,
-                None,
-            )
-        )
-
-        with patch("torch_npu._C._npu_setStream", return_value=None):
-            AscendAttentionDCPImpl.update_graph_params(self.update_stream, forward_context, 4, None)
-
-        _mock_graph_task_end.assert_called_once()
+@pytest.mark.parametrize("scope", [CPKVScope.FULL, CPKVScope.HISTORY, CPKVScope.CURRENT])
+def test_mla_dcp_provider_rejects_missing_decode_metadata(scope):
+    provider = MLADCPParamProvider("layer", scope, 2)
+    with pytest.raises(AssertionError):
+        provider.resolve({"layer": SimpleNamespace(decode=None)})

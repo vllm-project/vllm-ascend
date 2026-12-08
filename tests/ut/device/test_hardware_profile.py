@@ -2,7 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 
+from types import SimpleNamespace
 from typing import cast
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -14,12 +16,15 @@ from vllm_ascend.device.hardware_profile import (
     CPUBindingMode,
     DeviceAdaptorFamily,
     DeviceAddressingMode,
+    FlashAttentionNpu3Model,
     HardwareCapability,
     MoECommPolicy,
     QuantizationBackendFamily,
+    WeightFormat,
     WeightLayoutPolicy,
     get_current_hardware_profile,
     get_hardware_profile,
+    supports_deepgemm_mega_mhc,
 )
 
 _STANDARD_CAPABILITIES = frozenset(
@@ -28,30 +33,64 @@ _STANDARD_CAPABILITIES = frozenset(
         HardwareCapability.ATB_EXTENSIONS,
         HardwareCapability.ATB_WARMUP,
         HardwareCapability.BGMV_SGMV_META_REGISTRATION,
+        HardwareCapability.FLA_GDN_PREFILL,
+        HardwareCapability.FLA_GDN_RECURRENT_FUSION,
+        HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
         HardwareCapability.FUSED_SWIGLU_TUNING_ARGS,
+        HardwareCapability.GRAPH_MM_REDUCE_SCATTER_FUSION,
         HardwareCapability.GRAPH_MULS_ADD_FUSION,
         HardwareCapability.GRAPH_NORM_QUANT_FUSION,
+        HardwareCapability.GRAPH_QKV_NORM_ROPE_FUSION,
+        HardwareCapability.INPLACE_PARTIAL_ROTARY_MUL_NEGATE_SIN,
         HardwareCapability.IRQ_CPU_RESERVATION,
         HardwareCapability.LORA_CUSTOM_OPS,
         HardwareCapability.MC2_HIERARCHY_COMM,
+        HardwareCapability.MOE_GATING_TOP_K_HASH_VISION,
         HardwareCapability.NPUGRAPH_EX,
         HardwareCapability.PAGED_ATTENTION,
         HardwareCapability.RUNTIME_CUSTOM_OPS,
-        HardwareCapability.SFA_DCP_REPLICATED_INDEXER,
+        HardwareCapability.SFA_NOPE_PROLOG_V3,
+        HardwareCapability.SCATTER_ND_CACHE_STORE,
+        HardwareCapability.SCATTER_ND_STRIDED_CACHE_STORE,
         HardwareCapability.STANDARD_MAMBA_PATCH,
         HardwareCapability.STANDARD_WORKER_PATCHES,
         HardwareCapability.TRITON_BATCH_MEMCPY,
+        HardwareCapability.TURBOQUANT_4BIT_NC_CACHE,
     }
 )
 
 _EXPECTED_CAPABILITIES = {
-    AscendDeviceType.A2: _STANDARD_CAPABILITIES | {HardwareCapability.NPU_TOP_K_TOP_P},
-    AscendDeviceType.A3: _STANDARD_CAPABILITIES
+    AscendDeviceType.A2: _STANDARD_CAPABILITIES
     | {
         HardwareCapability.CANN_MEGAMOE,
+        HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION,
+        HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION,
+        HardwareCapability.MM_REDUCE_SCATTER_BF16,
+        HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
+        HardwareCapability.RMS_NORM_CAST,
+        HardwareCapability.NPU_TOP_K_TOP_P,
+        HardwareCapability.FLASH_ATTN_NPU_3,
+    },
+    AscendDeviceType.A3: _STANDARD_CAPABILITIES
+    | {
+        HardwareCapability.GMM1_SITU_QUANT_MSD,
+        HardwareCapability.ENGRAM_LOCAL_HOST_VMM,
+        HardwareCapability.ENGRAM_ROTATED_GATE,
+        HardwareCapability.KDA_INT8_QUANT_OVERLAP,
+        HardwareCapability.NATIVE_INT8_SPARSE,
+        HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
+        HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION,
+        HardwareCapability.RMS_NORM_DYNAMIC_QUANT,
+        HardwareCapability.CANN_MEGAMOE,
+        HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION,
         HardwareCapability.MC2_FULLMESH_V2_COMM,
+        HardwareCapability.MM_REDUCE_SCATTER_BF16,
+        HardwareCapability.RMS_NORM_CAST,
+        HardwareCapability.FLASH_ATTN_NPU_3,
+        HardwareCapability.GLM_DSA_PACKED_INT8_QSFA,
         HardwareCapability.MOE_DISPATCH_EXTRA_ARGS,
         HardwareCapability.NPU_TOP_K_TOP_P,
+        HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
     },
     AscendDeviceType._310P: frozenset(
         {
@@ -61,6 +100,8 @@ _EXPECTED_CAPABILITIES = {
             HardwareCapability.FUSED_SWIGLU_TUNING_ARGS,
             HardwareCapability.GDN_COMPATIBILITY,
             HardwareCapability.IRQ_CPU_RESERVATION,
+            HardwareCapability.LORA_CUSTOM_OPS,
+            HardwareCapability.NPU_TOP_K_TOP_P,
             HardwareCapability.RC_DEVICE_DISCOVERY,
             HardwareCapability.RUNTIME_CUSTOM_OPS,
         }
@@ -68,24 +109,47 @@ _EXPECTED_CAPABILITIES = {
     AscendDeviceType.A5: frozenset(
         {
             HardwareCapability.AUTO_ENABLE_CUSTOM_OPS,
-            HardwareCapability.BGMV_SGMV_META_REGISTRATION,
+            HardwareCapability.SCATTER_ND_CACHE_STORE,
+            HardwareCapability.SCATTER_ND_FP8_CACHE_STORE,
+            HardwareCapability.CANN_MEGAMOE,
+            HardwareCapability.CANN_MEGAMOE_MXFP,
+            HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION,
             HardwareCapability.CHUNKED_PREFILL_PHASE_SPLIT,
+            HardwareCapability.DEVICE_LENGTH_FLASH_ATTN,
+            HardwareCapability.FLASH_ATTN_NPU_3,
             HardwareCapability.CLUSTER_CPU_TOPOLOGY,
             HardwareCapability.DSA_C128_STATE_SMALL_BLOCK_SIZES,
             HardwareCapability.DSV4_COMPRESSED_CACHE,
+            HardwareCapability.DSV41_PACKED_CACHE,
+            HardwareCapability.ENGRAM_UNROTATED_GATE,
+            HardwareCapability.ENGRAM_MXFP8,
+            HardwareCapability.DEEPGEMM_MEGA_MHC,
             HardwareCapability.DYNAMIC_MX_QUANT_FUSION,
             HardwareCapability.DYNAMIC_MX_QUANT_SCALE_ALG_ONE,
+            HardwareCapability.FLA_GDN_PREFILL,
+            HardwareCapability.FLA_GDN_RECURRENT_FUSION,
+            HardwareCapability.FLA_GDN_PREFILL_CHUNK32,
             HardwareCapability.FP8_ATTENTION,
+            HardwareCapability.INDEXER_QUANT_CACHE,
+            HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
+            HardwareCapability.GRAPH_MM_REDUCE_SCATTER_FUSION,
             HardwareCapability.GRAPH_MULS_ADD_FUSION,
             HardwareCapability.GRAPH_NORM_QUANT_FUSION,
             HardwareCapability.LOCAL_KV_COMM_RESOURCE,
             HardwareCapability.LORA_CUSTOM_OPS,
-            HardwareCapability.MLA_DECODE_PROLOG_WITHOUT_ROPE,
+            HardwareCapability.MC2_HIERARCHY_COMM,
+            HardwareCapability.MLA_FLASH,
             HardwareCapability.MLAPO_NATIVE_WEIGHTS,
+            HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
+            HardwareCapability.MM_REDUCE_SCATTER_AI_CPU_INFERENCE,
+            HardwareCapability.MM_REDUCE_SCATTER_BF16,
             HardwareCapability.MOE_DISPATCH_EXTRA_ARGS,
             HardwareCapability.MOE_DISPATCH_SHARED_EXPERT_ARGS,
+            HardwareCapability.MOE_GATING_TOP_K_HASH_VISION,
             HardwareCapability.NPUGRAPH_EX,
-            HardwareCapability.REDUCED_CUDAGRAPH_CAPTURE_SIZES,
+            HardwareCapability.NPU_TOP_K_TOP_P,
+            HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
+            HardwareCapability.RUNTIME_CUSTOM_OPS,
             HardwareCapability.STANDARD_MAMBA_PATCH,
             HardwareCapability.STANDARD_WORKER_PATCHES,
             HardwareCapability.SWIGLU_OAI_MX_QUANT,
@@ -93,6 +157,22 @@ _EXPECTED_CAPABILITIES = {
             HardwareCapability.UNRESTRICTED_MLAPO,
         }
     ),
+}
+
+
+_STANDARD_WEIGHT_FORMATS = frozenset({WeightFormat.BF16, WeightFormat.FP16, WeightFormat.INT8})
+_INT4_WEIGHT_FORMATS = _STANDARD_WEIGHT_FORMATS | {WeightFormat.INT4}
+_FP8_WEIGHT_FORMATS = _INT4_WEIGHT_FORMATS | {
+    WeightFormat.FP8,
+    WeightFormat.HIF8,
+    WeightFormat.MXFP8,
+    WeightFormat.MXFP4,
+}
+_EXPECTED_WEIGHT_FORMATS = {
+    AscendDeviceType.A2: _INT4_WEIGHT_FORMATS,
+    AscendDeviceType.A3: _INT4_WEIGHT_FORMATS,
+    AscendDeviceType._310P: _STANDARD_WEIGHT_FORMATS,
+    AscendDeviceType.A5: _FP8_WEIGHT_FORMATS,
 }
 
 
@@ -107,6 +187,7 @@ _EXPECTED_CAPABILITIES = {
         "weight_layout_policy",
         "moe_comm_policy",
         "quantization_backend_family",
+        "native_weight_formats",
     ),
     [
         (
@@ -119,6 +200,7 @@ _EXPECTED_CAPABILITIES = {
             WeightLayoutPolicy.CONFIGURABLE,
             MoECommPolicy.CAPACITY_AND_EXPERT_DENSITY,
             QuantizationBackendFamily.STANDARD,
+            _INT4_WEIGHT_FORMATS,
         ),
         (
             AscendDeviceType.A3,
@@ -130,6 +212,7 @@ _EXPECTED_CAPABILITIES = {
             WeightLayoutPolicy.CONFIGURABLE,
             MoECommPolicy.FUSED_OR_CAPACITY,
             QuantizationBackendFamily.STANDARD,
+            _INT4_WEIGHT_FORMATS,
         ),
         (
             AscendDeviceType._310P,
@@ -141,6 +224,7 @@ _EXPECTED_CAPABILITIES = {
             WeightLayoutPolicy.FORCE_NZ,
             MoECommPolicy.ALLGATHER,
             QuantizationBackendFamily.COMPATIBILITY,
+            _STANDARD_WEIGHT_FORMATS,
         ),
         (
             AscendDeviceType.A5,
@@ -152,6 +236,7 @@ _EXPECTED_CAPABILITIES = {
             WeightLayoutPolicy.CONFIGURABLE,
             MoECommPolicy.CAPACITY_AND_WORLD_SIZE,
             QuantizationBackendFamily.STANDARD,
+            _FP8_WEIGHT_FORMATS,
         ),
     ],
 )
@@ -165,6 +250,7 @@ def test_hardware_profile_implementation_matrix(
     weight_layout_policy: WeightLayoutPolicy,
     moe_comm_policy: MoECommPolicy,
     quantization_backend_family: QuantizationBackendFamily,
+    native_weight_formats: frozenset[WeightFormat],
 ) -> None:
     profile = get_hardware_profile(device_type)
 
@@ -177,16 +263,62 @@ def test_hardware_profile_implementation_matrix(
     assert profile.weight_layout_policy is weight_layout_policy
     assert profile.moe_comm_policy is moe_comm_policy
     assert profile.quantization_backend_family is quantization_backend_family
+    assert profile.native_weight_formats == native_weight_formats
 
 
 @pytest.mark.parametrize("device_type", list(AscendDeviceType))
 def test_hardware_profile_capability_matrix(device_type: AscendDeviceType) -> None:
     profile = get_hardware_profile(device_type)
     expected_capabilities = _EXPECTED_CAPABILITIES[device_type]
+    expected_weight_formats = _EXPECTED_WEIGHT_FORMATS[device_type]
 
     assert profile.capabilities == expected_capabilities
     for capability in HardwareCapability:
         assert profile.supports(capability) is (capability in expected_capabilities)
+
+    assert profile.native_weight_formats == expected_weight_formats
+    for weight_format in WeightFormat:
+        assert profile.supports_weight_format(weight_format) is (weight_format in expected_weight_formats)
+
+
+@pytest.mark.parametrize(
+    "device_type,expected_min_query_len",
+    [
+        (AscendDeviceType.A2, None),
+        (AscendDeviceType.A3, None),
+        (AscendDeviceType.A5, None),
+        (AscendDeviceType._310P, None),
+    ],
+)
+def test_gdn_fixed_spec_recurrent_fallback_policy(device_type, expected_min_query_len):
+    profile = get_hardware_profile(device_type)
+    assert profile.gdn_fixed_spec_recurrent_fallback_min_query_len == expected_min_query_len
+
+
+@pytest.mark.parametrize(
+    "device_type,expected_min_rows",
+    [
+        (AscendDeviceType.A2, 2048),
+        (AscendDeviceType.A3, 2048),
+        (AscendDeviceType.A5, 1024),
+    ],
+)
+def test_qwen4exp_hc_gate_mix_row_block_threshold(device_type, expected_min_rows):
+    profile = get_hardware_profile(device_type)
+    assert profile.qwen4exp_hc_gate_mix_row_block_min_rows == expected_min_rows
+
+
+@pytest.mark.parametrize(
+    "device_type,expected_precision",
+    [
+        (AscendDeviceType.A2, 0),
+        (AscendDeviceType.A3, 0),
+        (AscendDeviceType.A5, 1),
+        (AscendDeviceType._310P, 0),
+    ],
+)
+def test_minimax_m3_gbsa_bf16_softmax_precision_policy(device_type, expected_precision):
+    assert get_hardware_profile(device_type).minimax_m3_gbsa_bf16_softmax_precision == expected_precision
 
 
 def test_current_hardware_profile_uses_device_config() -> None:
@@ -223,3 +355,42 @@ def test_unknown_device_type_is_rejected() -> None:
 def test_every_device_type_has_a_profile() -> None:
     for device_type in AscendDeviceType:
         assert get_hardware_profile(device_type)._device_type is device_type
+
+
+@pytest.mark.parametrize(
+    ("device_type", "models"),
+    [
+        (AscendDeviceType.A2, frozenset({FlashAttentionNpu3Model.MINIMAX, FlashAttentionNpu3Model.QWEN})),
+        (AscendDeviceType.A3, frozenset({FlashAttentionNpu3Model.MINIMAX, FlashAttentionNpu3Model.QWEN})),
+        (AscendDeviceType.A5, frozenset({FlashAttentionNpu3Model.STEP5})),
+        (AscendDeviceType._310P, frozenset()),
+    ],
+)
+def test_flash_attn_npu_3_supported_models(device_type, models) -> None:
+    profile = get_hardware_profile(device_type)
+    assert profile.flash_attn_npu_3_models == models
+    assert profile.supports(HardwareCapability.FLASH_ATTN_NPU_3) == bool(models)
+
+
+@pytest.mark.parametrize(
+    ("device_type", "properties", "expected"),
+    [
+        (AscendDeviceType.A5, {"cube_core_num": 32}, True),
+        (AscendDeviceType.A5, {"cube_core_num": 24}, False),
+        (AscendDeviceType.A5, {"vector_core_num": 32}, False),
+        (AscendDeviceType.A3, {"cube_core_num": 32}, False),
+    ],
+)
+def test_deepgemm_mega_mhc_core_count(monkeypatch, device_type, properties, expected):
+    from vllm_ascend.device import hardware_profile
+
+    monkeypatch.setattr(hardware_profile, "get_current_hardware_profile", lambda: get_hardware_profile(device_type))
+    npu = Mock()
+    npu.current_device.return_value = 3
+    npu.get_device_properties.return_value = SimpleNamespace(**properties)
+    monkeypatch.setattr(torch, "npu", npu, raising=False)
+    assert supports_deepgemm_mega_mhc() is expected
+    if device_type == AscendDeviceType.A5:
+        npu.get_device_properties.assert_called_once_with(3)
+    else:
+        npu.current_device.assert_not_called()

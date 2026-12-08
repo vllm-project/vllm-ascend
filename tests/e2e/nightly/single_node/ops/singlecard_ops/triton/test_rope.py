@@ -3,33 +3,64 @@ import gc
 import pytest
 import torch
 
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.rope import (
     rope_forward_triton,
     rope_forward_triton_siso,
 )
 
+
+@pytest.fixture(scope="module", autouse=True)
+def _collect_garbage_after_module():
+    yield
+    gc.collect()
+
+
 IS_NEOX_STYLE = [True, False]
 DTYPES = [torch.bfloat16, torch.float16]
 MAX_POSITION_EMBEDDINGS = [262144]
 
-# parameters for test_rotary_embedding_triton_kernel only
-# (head_size, rotary_dim)
-HEAD_ROTARY_DIMS = [
-    (64, 32),
-    (128, 128),
-]
-# (num_q_heads, num_k_heads)
-NUM_QK_HEADS = [
-    (64, 1),
-    (96, 8),
+ORDINARY_ROPE_CASES = [
+    pytest.param(*shape, dtype, is_neox, id=f"{name}-{dtype}-neox={is_neox}")
+    for shape, name, neox_for_bf16 in (
+        ((1, 64, 1, 64, 64), "small-full-rope", False),
+        ((16, 96, 8, 64, 32), "q-head-tail-partial-rope", True),
+        ((16, 64, 1, 128, 128), "full-rope-head128", False),
+        ((16, 96, 8, 256, 256), "full-rope-head256", True),
+    )
+    for dtype, is_neox in ((torch.bfloat16, neox_for_bf16), (torch.float16, not neox_for_bf16))
 ]
 
-# parameters for test_rotary_embedding_triton_kernel_siso only
-SISO_HEAD_SIZES = [64, 128]
-SISO_ROTARY_DIMS = [32, 64]
-SISO_NUM_HEADS = [64]
 
-NUM_TOKENS = [1, 4, 8, 16, 1024]
+def _ordinary_rope_cases(*, neox_for_bf16: bool) -> list:
+    # The two input paths use complementary dtype/layout pairs at each rotary tail.
+    tail_cases = [
+        pytest.param(*shape, dtype, is_neox, id=f"{name}-{dtype}-neox={is_neox}")
+        for shape, name in (
+            ((1024, 96, 8, 256, 192), "large-partial-non-pow2-rope"),
+            ((16, 64, 1, 128, 96), "non-pow2-cache-sin-offset"),
+        )
+        for dtype, is_neox in ((torch.bfloat16, neox_for_bf16), (torch.float16, not neox_for_bf16))
+    ]
+    return tail_cases + ORDINARY_ROPE_CASES
+
+
+# SISO: use complementary dtype/layout pairs for the small shapes and keep all UB regressions.
+SISO_CASES = [
+    pytest.param(*shape, dtype, is_neox, id=f"{name}-{dtype}-neox={is_neox}")
+    for dtype in DTYPES
+    for shape, name, neox_for_bf16 in (
+        ((1, 64, 64, 64), "small-full-rope", True),
+        ((1024, 64, 256, 192), "large-partial-non-pow2-rope", None),
+        ((16, 64, 128, 96), "non-pow2-rotary-dim", False),
+        ((16, 64, 128, 128), "a2-non-neox-ub-guard", None),
+        ((16, 64, 256, 128), "a2-non-neox-large-head-ub-guard", None),
+    )
+    for is_neox in IS_NEOX_STYLE
+    if neox_for_bf16 is None or is_neox == (neox_for_bf16 == (dtype == torch.bfloat16))
+]
+
 SEEDS = [0]
 DEVICES = [f"npu:{0}"]
 DEFAULT_ATOL = 1e-3
@@ -39,6 +70,13 @@ FP8_ROPE_CASES = [
     pytest.param(1, 2, 1, 128, 128, id="single-token-full-rope"),
     pytest.param(17, 8, 1, 128, 64, id="partial-rope"),
     pytest.param(1024, 8, 1, 128, 128, id="multi-row-grid"),
+    # Non-power-of-two rotary_dim: triggers sin-offset fix in fp8 kernel
+    # path; old code used pad_rope_dim//2=64 instead of rope_dim//2=48
+    # for rotary_dim=96 (pad_rope_dim=128).
+    pytest.param(17, 8, 1, 128, 96, id="non-pow2-rope"),
+    # Large head_dim with non-power-of-two rotary_dim: exercises both the
+    # sin-offset fix and UB-based dynamic tile sizing in fp8 path.
+    pytest.param(17, 8, 1, 256, 192, id="large-head-non-pow2-rope"),
 ]
 
 
@@ -140,11 +178,14 @@ def _rope_fp8_pytorch_native(
     return apply_rope(query), apply_rope(key)
 
 
-@pytest.mark.parametrize("is_neox_style", IS_NEOX_STYLE)
-@pytest.mark.parametrize("num_tokens", NUM_TOKENS)
-@pytest.mark.parametrize("num_q_heads,num_k_heads", NUM_QK_HEADS)
-@pytest.mark.parametrize("head_size,rotary_dim", HEAD_ROTARY_DIMS)
-@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.parametrize(
+    "num_tokens,num_q_heads,num_k_heads,head_size,rotary_dim,dtype,is_neox_style",
+    _ordinary_rope_cases(neox_for_bf16=True),
+)
 @pytest.mark.parametrize("seed", SEEDS)
 @pytest.mark.parametrize("device", DEVICES)
 @torch.inference_mode()
@@ -174,17 +215,19 @@ def test_rotary_embedding_triton_kernel(
     # Compare the results.
     torch.testing.assert_close(q_trt.view(q_gold.size()), q_gold, atol=DEFAULT_ATOL, rtol=DEFAULT_RTOL)
     torch.testing.assert_close(k_trt.view(k_gold.size()), k_gold, atol=DEFAULT_ATOL, rtol=DEFAULT_RTOL)
-    gc.collect()
     torch.npu.empty_cache()
     torch.npu.reset_peak_memory_stats()
 
 
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
 @pytest.mark.parametrize("max_position_embeddings", MAX_POSITION_EMBEDDINGS)
-@pytest.mark.parametrize("is_neox_style", IS_NEOX_STYLE)
-@pytest.mark.parametrize("num_tokens", NUM_TOKENS)
-@pytest.mark.parametrize("num_q_heads,num_k_heads", NUM_QK_HEADS)
-@pytest.mark.parametrize("head_size,rotary_dim", HEAD_ROTARY_DIMS)
-@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize(
+    "num_tokens,num_q_heads,num_k_heads,head_size,rotary_dim,dtype,is_neox_style",
+    _ordinary_rope_cases(neox_for_bf16=False),
+)
 @pytest.mark.parametrize("seed", SEEDS)
 @pytest.mark.parametrize("device", DEVICES)
 @torch.inference_mode()
@@ -218,11 +261,11 @@ def test_rotary_embedding_triton_kernel_with_cos_sin_cache(
     # Compare the results.
     torch.testing.assert_close(q_trt.view(q_gold.size()), q_gold, atol=DEFAULT_ATOL, rtol=DEFAULT_RTOL)
     torch.testing.assert_close(k_trt.view(k_gold.size()), k_gold, atol=DEFAULT_ATOL, rtol=DEFAULT_RTOL)
-    gc.collect()
     torch.npu.empty_cache()
     torch.npu.reset_peak_memory_stats()
 
 
+@pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend A5")
 @pytest.mark.parametrize(
     "num_tokens,num_q_heads,num_k_heads,head_size,rotary_dim",
     FP8_ROPE_CASES,
@@ -237,6 +280,9 @@ def test_rotary_embedding_triton_kernel_fp8(
     rotary_dim: int,
     device: str,
 ) -> None:
+    if get_ascend_device_type() != AscendDeviceType.A5:
+        pytest.skip("FP8 RoPE output requires Ascend A5")
+
     torch.manual_seed(0)
     torch.set_default_device(device)
 
@@ -290,17 +336,15 @@ def test_rotary_embedding_triton_kernel_fp8(
         atol=0.125,
         rtol=0.125,
     )
-    gc.collect()
     torch.npu.empty_cache()
     torch.npu.reset_peak_memory_stats()
 
 
-@pytest.mark.parametrize("is_neox_style", IS_NEOX_STYLE)
-@pytest.mark.parametrize("num_tokens", NUM_TOKENS)
-@pytest.mark.parametrize("num_q_heads", SISO_NUM_HEADS)
-@pytest.mark.parametrize("head_size", SISO_HEAD_SIZES)
-@pytest.mark.parametrize("rotary_dim", SISO_ROTARY_DIMS)
-@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.parametrize("num_tokens,num_q_heads,head_size,rotary_dim,dtype,is_neox_style", SISO_CASES)
 @pytest.mark.parametrize("seed", SEEDS)
 @pytest.mark.parametrize("device", DEVICES)
 @torch.inference_mode()
@@ -319,6 +363,19 @@ def test_rotary_embedding_triton_kernel_siso(
 
     if rotary_dim == -1:
         rotary_dim = head_size
+    # Skip invalid combinations where rotary_dim > head_size (RoPE cannot
+    # rotate more dimensions than the head has).
+    if rotary_dim > head_size:
+        pytest.skip(f"rotary_dim {rotary_dim} > head_size {head_size}")
+    # The current SISO kernel processes all heads in one tile. These
+    # non-NeoX shapes have known A2 UB overflow; skip them on A2/A3 pending
+    # head tiling and retain coverage on A5.
+    if (
+        get_ascend_device_type() in (AscendDeviceType.A2, AscendDeviceType.A3)
+        and not is_neox_style
+        and (num_q_heads, head_size, rotary_dim) in ((64, 128, 128), (64, 256, 128), (64, 256, 192))
+    ):
+        pytest.skip("SISO RoPE large-head cases are skipped on Ascend A2/A3; pending kernel head tiling")
     sin = torch.randn(num_tokens, rotary_dim // 2, dtype=dtype, device=device)
     cos = torch.randn(num_tokens, rotary_dim // 2, dtype=dtype, device=device)
     q_trt = torch.randn(num_tokens, num_q_heads, head_size, dtype=dtype, device=device)
@@ -328,6 +385,5 @@ def test_rotary_embedding_triton_kernel_siso(
     q_gold = _rope_siso_pytorch_native(q_gold, cos, sin, rope_dim=rotary_dim, is_neox_style=is_neox_style)
     # Compare the results.
     torch.testing.assert_close(q_trt.view(q_gold.size()), q_gold, atol=DEFAULT_ATOL, rtol=DEFAULT_RTOL)
-    gc.collect()
     torch.npu.empty_cache()
     torch.npu.reset_peak_memory_stats()

@@ -1,7 +1,14 @@
+from collections.abc import Sequence
+
 import torch
-import vllm.v1.worker.utils as utils
 from vllm.model_executor.layers.attention import Attention
 from vllm.v1.worker.utils import defaultdict, extract_layer_index
+
+from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheLayer
+from vllm_ascend.core.kv_cache_compat import (
+    KVCacheGroupSpec,
+)
+from vllm_ascend.models.step5.sparse_attention import AscendStep5CSATailRing, AscendStep5SparseSummaryCacheLayer
 
 
 # Without this patch, it will raise an exception when initialize kv_cache.
@@ -11,6 +18,8 @@ def bind_kv_cache(
     forward_context: dict[str, Attention],
     runner_kv_caches: list[torch.Tensor],
     num_attn_module: int = 1,
+    kv_cache_groups: Sequence[KVCacheGroupSpec] | None = None,
+    layer_kv_caches: dict[str, torch.Tensor] | None = None,
 ) -> None:
     """
     Bind the allocated KV cache to both ModelRunner and forward context so
@@ -43,8 +52,28 @@ def bind_kv_cache(
             runner_kv_caches.append(kv_caches[layer_name])
 
     # Bind kv_caches to forward context
-    for layer_name, kv_cache in kv_caches.items():
+    for layer_name, kv_cache in (layer_kv_caches or kv_caches).items():
         forward_context[layer_name].kv_cache = kv_cache
 
 
-utils.bind_kv_cache = bind_kv_cache
+def bind_kv_cache_to_layers(
+    kv_caches: dict[str, torch.Tensor],
+    forward_context: dict[str, Attention],
+    num_attn_module: int = 1,
+    kv_cache_groups: Sequence[KVCacheGroupSpec] | None = None,
+) -> None:
+    """Ascend binding for vLLM main (#53781).
+
+    Upstream init_kv_cache switched from bind_kv_cache to
+    bind_kv_cache_to_layers on main, which calls each layer's bind_kv_cache
+    with the standardized single-tensor layout (vLLM #51718). Ascend
+    allocates per-layer (k, v) tuples, so assign the raw allocation directly,
+    matching the Ascend bind_kv_cache patch above.
+    """
+    unpacking_layers = (DeepseekV41CacheLayer, AscendStep5CSATailRing, AscendStep5SparseSummaryCacheLayer)
+    for layer_name, kv_cache in kv_caches.items():
+        layer = forward_context[layer_name]
+        if isinstance(layer, unpacking_layers):
+            layer.bind_kv_cache(kv_cache)
+        else:
+            layer.kv_cache = kv_cache

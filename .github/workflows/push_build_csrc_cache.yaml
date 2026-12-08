@@ -23,12 +23,15 @@ on:
     paths:
       - 'csrc/**'
       - 'setup.py'
-      - 'pyproject.toml'
+      - 'tools/deepgemm/requirements-build.txt'
+      - 'tools/deepgemm/build.py'
+      - 'tools/deepgemm/install_build_deps.sh'
       - 'CMakeLists.txt'
       - 'cmake/**'
       - 'packages.txt'
       - '.github/workflows/_build_csrc_cache.yaml'
       - '.github/workflows/scripts/csrc_cache_targets.json'
+      - '.github/workflows/scripts/resolve_csrc_cache_targets.py'
   workflow_dispatch:
 
 defaults:
@@ -39,11 +42,14 @@ concurrency:
   group: ascend-csrc-build-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   prepare-targets:
     runs-on: linux-amd64-cpu-2-hk
     container:
-      image: quay.io/ascend-ci/vllm-ascend:lint
+      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend:lint
     outputs:
       targets: ${{ steps.targets.outputs.targets }}
       csrc_hash: ${{ steps.hash.outputs.csrc_hash }}
@@ -52,11 +58,6 @@ jobs:
         uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
-
-      - name: Resolve all cache targets
-        id: targets
-        run: |
-          python3 .github/workflows/scripts/resolve_csrc_cache_targets.py --all
 
       - name: Calculate csrc hash
         id: hash
@@ -68,7 +69,7 @@ jobs:
           cd "$GITHUB_WORKSPACE"
 
           # Limit invalidation to tracked inputs that can change csrc artifacts.
-          CSRC_MANIFEST=$(git ls-files -s -- csrc setup.py CMakeLists.txt cmake)
+          CSRC_MANIFEST=$(git ls-files -s -- csrc setup.py CMakeLists.txt cmake tools/deepgemm/build.py tools/deepgemm/install_build_deps.sh tools/deepgemm/requirements-build.txt)
           if [ -z "$CSRC_MANIFEST" ]; then
             echo "::error::No tracked csrc inputs found."
             exit 1
@@ -77,6 +78,15 @@ jobs:
           CSRC_HASH=$(printf '%s\n' "$CSRC_MANIFEST" | sha256sum | awk '{print $1}')
           echo "csrc_hash=$CSRC_HASH" >> "$GITHUB_OUTPUT"
 
+      - name: Resolve all cache targets
+        id: targets
+        env:
+          CSRC_HASH: ${{ steps.hash.outputs.csrc_hash }}
+        run: |
+          python3 .github/workflows/scripts/resolve_csrc_cache_targets.py \
+            --all \
+            --csrc-hash "$CSRC_HASH"
+
   build-cache:
     needs: prepare-targets
     strategy:
@@ -84,6 +94,9 @@ jobs:
       matrix:
         target: ${{ fromJSON(needs.prepare-targets.outputs.targets) }}
     uses: ./.github/workflows/_build_csrc_cache.yaml
+    secrets:
+      HW_OBS_AK: ${{ secrets.HW_OBS_AK }}
+      HW_OBS_SK: ${{ secrets.HW_OBS_SK }}
     with:
       target: ${{ toJSON(matrix.target) }}
       csrc_hash: ${{ needs.prepare-targets.outputs.csrc_hash }}

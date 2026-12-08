@@ -13,25 +13,26 @@ from vllm.v1.core.kv_cache_utils import (
     get_block_hash,
     get_request_block_hasher,
     init_none_hash,
-    is_kv_cache_spec_uniform,
 )
-from vllm.v1.core.single_type_kv_cache_manager import (
-    FullAttentionManager,
-    register_all_kvcache_specs,
-)
-from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
-    KVCacheConfig,
-    KVCacheGroupSpec,
-    MambaSpec,
-    MLAAttentionSpec,
-)
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec, MLAAttentionSpec
 from vllm.v1.request import Request
 
+# vLLM #61183 moved `is_kv_cache_spec_uniform` to `kv_cache_planning` on main;
+# the v0.34.0 lane still ships it in `kv_cache_utils`.
+from tests.ut.kvpp_utils import release_pcp_kwargs
+from vllm_ascend.core.kv_cache_compat import (
+    FullAttentionSpec,
+    KVCacheGroupSpec,
+    LegacyMambaSpec,
+    is_kv_cache_spec_uniform,
+    register_all_kvcache_specs,
+)
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import (
     AscendHybridKVCacheCoordinator,
 )
+from vllm_ascend.utils import vllm_version_is
 
 pytestmark = pytest.mark.cpu_test
 
@@ -64,16 +65,17 @@ def _make_full_manager(
         num_kv_heads=1,
         head_size=1,
         dtype=torch.float32,
-        compress_ratio=compress_ratio,
         model_version="deepseek_v4",
+        tokens_per_state=compress_ratio,
     )
     block_pool = BlockPool(
         num_gpu_blocks=8,
         enable_caching=True,
         hash_block_size=physical_block_size,
     )
+    layout = spec if vllm_version_is("0.34.0") else KVCacheGroupSpec(["layer"], spec)
     manager = FullAttentionManager(
-        spec,
+        layout,
         block_pool=block_pool,
         enable_caching=True,
         kv_cache_group_id=0,
@@ -108,7 +110,7 @@ def test_compressed_spec_separates_logical_and_storage_blocks(
     logical_block_size = physical_block_size * compress_ratio
 
     assert spec.block_size == logical_block_size
-    assert spec.storage_block_size == physical_block_size
+    assert spec.num_states == physical_block_size
     assert spec.page_size_bytes == physical_block_size * torch.tensor([], dtype=torch.float32).element_size()
     assert isinstance(manager, FullAttentionManager)
 
@@ -159,7 +161,11 @@ def test_compressed_prefix_cache_uses_logical_block_hash() -> None:
         num_tokens=logical_block_size,
         num_tokens_main_model=logical_block_size,
     )
-    manager.cache_blocks(request_a, num_tokens=logical_block_size)
+    manager.cache_blocks(
+        request_a,
+        num_tokens=logical_block_size,
+        replay_boundaries=(logical_block_size,),
+    )
 
     cached_hash = get_block_hash(manager.req_to_blocks[request_a.request_id][0].block_hash)
     expected_hash = BlockHashListWithBlockSize(
@@ -179,8 +185,7 @@ def test_compressed_prefix_cache_uses_logical_block_hash() -> None:
         max_length=logical_block_size,
         kv_cache_group_ids=[0],
         block_pool=block_pool,
-        kv_cache_spec=spec,
-        drop_eagle_block=False,
+        **full_cache_lookup_kwargs(spec),
         alignment_tokens=logical_block_size,
     )
     hit_blocks = hit_result[0][0]
@@ -203,7 +208,11 @@ def test_compressed_prefix_cache_hits_identical_logical_block() -> None:
         num_tokens=logical_block_size,
         num_tokens_main_model=logical_block_size,
     )
-    manager.cache_blocks(request, num_tokens=logical_block_size)
+    manager.cache_blocks(
+        request,
+        num_tokens=logical_block_size,
+        replay_boundaries=(logical_block_size,),
+    )
 
     logical_hashes = BlockHashListWithBlockSize(
         request.block_hashes,
@@ -215,13 +224,18 @@ def test_compressed_prefix_cache_hits_identical_logical_block() -> None:
         max_length=logical_block_size,
         kv_cache_group_ids=[0],
         block_pool=block_pool,
-        kv_cache_spec=spec,
-        drop_eagle_block=False,
+        **full_cache_lookup_kwargs(spec),
         alignment_tokens=logical_block_size,
     )
     hit_blocks = hit_result[0][0]
 
     assert hit_blocks == manager.req_to_blocks[request.request_id]
+
+
+def full_cache_lookup_kwargs(spec):
+    if vllm_version_is("0.34.0"):
+        return {"kv_cache_spec": spec, "drop_eagle_block": False}
+    return {"block_size": spec.block_size, "manager_config": FullAttentionManager.config()}
 
 
 def test_hybrid_coordinator_rejects_partial_compressed_prefix_hit() -> None:
@@ -238,8 +252,8 @@ def test_hybrid_coordinator_rejects_partial_compressed_prefix_hit() -> None:
         num_kv_heads=1,
         head_size=1,
         dtype=torch.float32,
-        compress_ratio=4,
         model_version="deepseek_v4",
+        tokens_per_state=4,
     )
     full_spec = FullAttentionSpec(
         block_size=physical_block_size,
@@ -257,14 +271,13 @@ def test_hybrid_coordinator_rejects_partial_compressed_prefix_hit() -> None:
             ],
         ),
         max_model_len=logical_block_size,
-        use_eagle=False,
+        max_in_flight_tokens=logical_block_size,
+        **release_pcp_kwargs(use_eagle=False),
         enable_caching=True,
         enable_kv_cache_events=False,
         dcp_world_size=1,
-        pcp_world_size=1,
         hash_block_size=physical_block_size,
         scheduler_block_size=logical_block_size,
-        max_num_batched_tokens=logical_block_size,
     )
 
     for manager in coordinator.single_type_managers:
@@ -273,7 +286,11 @@ def test_hybrid_coordinator_rejects_partial_compressed_prefix_hit() -> None:
             num_tokens=logical_block_size,
             num_tokens_main_model=logical_block_size,
         )
-        manager.cache_blocks(request_a, num_tokens=logical_block_size)
+        manager.cache_blocks(
+            request_a,
+            num_tokens=logical_block_size,
+            replay_boundaries=(logical_block_size,),
+        )
 
     per_group_blocks, per_group_hits = coordinator.find_longest_cache_hit_per_group(
         request_a.block_hashes,
@@ -321,7 +338,7 @@ def test_hybrid_coordinator_truncates_every_full_attention_group() -> None:
                 ),
                 KVCacheGroupSpec(
                     ["mamba"],
-                    MambaSpec(
+                    LegacyMambaSpec(
                         block_size=block_size,
                         shapes=((1,),),
                         dtypes=(torch.float32,),
@@ -331,14 +348,13 @@ def test_hybrid_coordinator_truncates_every_full_attention_group() -> None:
             ],
         ),
         max_model_len=8192,
-        use_eagle=False,
+        max_in_flight_tokens=8192,
+        **release_pcp_kwargs(use_eagle=False),
         enable_caching=True,
         enable_kv_cache_events=False,
         dcp_world_size=1,
-        pcp_world_size=1,
         hash_block_size=hash_block_size,
-        scheduler_block_size=block_size,
-        max_num_batched_tokens=8192,
+        scheduler_block_size=block_size if vllm_version_is("0.34.0") else 2 * block_size,
     )
     request = _make_request(
         "a",

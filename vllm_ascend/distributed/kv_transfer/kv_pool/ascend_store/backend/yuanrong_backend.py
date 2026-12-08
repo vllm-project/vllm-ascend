@@ -9,6 +9,11 @@ from vllm.logger import logger
 from vllm.utils.network_utils import split_host_port
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import Backend
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
+    BufferDescriptor,
+    MemoryLocation,
+    buffer_arrays,
+)
 
 
 @dataclass
@@ -17,6 +22,7 @@ class YuanrongConfig:
     enable_remote_h2d: bool
     remote_h2d_transport_backend: str
     enable_fabric_mem: bool
+    use_layerwise: bool = False
     connect_timeout_ms: int = 9000
     request_timeout_ms: int = 0
     get_sub_timeout_ms: int = 0
@@ -33,6 +39,7 @@ class YuanrongConfig:
             enable_remote_h2d=bool(config.get("enable_remote_h2d", False)),
             remote_h2d_transport_backend=config.get("remote_h2d_transport_backend", "HIXL"),
             enable_fabric_mem=bool(config.get("enable_fabric_mem", False)),
+            use_layerwise=bool(config.get("use_layerwise", False)),
             connect_timeout_ms=config.get("connect_timeout_ms", 9000),
             request_timeout_ms=config.get("request_timeout_ms", 0),
             get_sub_timeout_ms=config.get("get_sub_timeout_ms", 0),
@@ -48,12 +55,21 @@ class YuanrongConfig:
 
 
 class YuanrongBackend(Backend):
-    def __init__(self, parallel_config: ParallelConfig, lazy_init: bool = False):
+    # MSetD2H filters existing keys and applies NX on publish, so no connector-side existence check needed.
+    requires_exists_before_put = False
+
+    def __init__(
+        self,
+        parallel_config: ParallelConfig,
+        lazy_init: bool = False,
+        enable_data_plane: bool = True,
+        extra_config: dict | None = None,
+    ):
         if lazy_init:
             logger.warning("YuanrongBackend does not support lazy initialization; initializing eagerly.")
         try:
             from yr.datasystem.hetero_client import HeteroClient  # type: ignore[import-not-found]
-            from yr.datasystem.kv_client import SetParam  # type: ignore[import-not-found]
+            from yr.datasystem.kv_client import ExistenceOpt, SetParam  # type: ignore[import-not-found]
             from yr.datasystem.object_client import WriteMode  # type: ignore[import-not-found]
         except ImportError as exc:
             raise ImportError(
@@ -64,6 +80,7 @@ class YuanrongBackend(Backend):
 
         self._ds_set_param = SetParam()
         self._ds_set_param.write_mode = WriteMode.NONE_L2_CACHE_EVICT
+        self._ds_set_param.existence = ExistenceOpt.NX
 
         self.config = YuanrongConfig.load_from_env()
         try:
@@ -72,16 +89,18 @@ class YuanrongBackend(Backend):
             raise ValueError(
                 f"Invalid worker_addr {self.config.worker_addr} in yuanrong config, expected '<host>:<port>'."
             ) from exc
+        enable_remote_h2d = enable_data_plane and self.config.enable_remote_h2d
         self.store = HeteroClient(
             host,
             int(port),
             connect_timeout_ms=self.config.connect_timeout_ms,
             req_timeout_ms=self.config.request_timeout_ms,
-            enable_remote_h2d=self.config.enable_remote_h2d,
+            enable_remote_h2d=enable_remote_h2d,
         )
-        self.store.init()
+        if enable_data_plane or self.config.use_layerwise:
+            self.store.init()
         self._needs_dev_mem_pregister = (
-            self.config.enable_remote_h2d
+            enable_remote_h2d
             and self.config.remote_h2d_transport_backend == "HIXL"
             and not self.config.enable_fabric_mem
             and self.config.enable_dev_mem_pregister
@@ -94,8 +113,14 @@ class YuanrongBackend(Backend):
         device = torch.device(f"npu:{local_rank}")
         torch.npu.set_device(device)
 
-    def register_buffer(self, ptrs: list[int], lengths: list[int]):
-        self._registered_buffers = (list(ptrs), list(lengths))
+    @classmethod
+    def create_scheduler_client(cls, parallel_config: ParallelConfig):
+        return cls(parallel_config, enable_data_plane=False)
+
+    def register_buffer(self, buffers: list[BufferDescriptor]) -> None:
+        if any(buffer.memory_location is MemoryLocation.HOST for buffer in buffers):
+            raise ValueError("Yuanrong does not support Host pool buffers")
+        self._registered_buffers = buffer_arrays(buffers)
         self._register_buffers_if_needed()
 
     def _register_buffers_if_needed(self):
@@ -121,7 +146,16 @@ class YuanrongBackend(Backend):
             )
             return [0] * len(keys)
 
-    def get(self, keys: list[str], addrs: list[list[int]], sizes: list[list[int]]) -> list[int] | None:
+    def get(
+        self,
+        keys: list[str],
+        addrs: list[list[int]],
+        sizes: list[list[int]],
+        *,
+        memory_location: MemoryLocation | None = None,
+    ) -> list[int] | None:
+        if memory_location is MemoryLocation.HOST:
+            raise ValueError("Yuanrong does not support Host pool transfers")
         assert self.store is not None
         failed_keys_for_log = keys
         try:
@@ -146,11 +180,21 @@ class YuanrongBackend(Backend):
             logger.debug("Failed to get key details. keys=%s", failed_keys_for_log)
             return None
 
-    def put(self, keys: list[str], addrs: list[list[int]], sizes: list[list[int]]):
+    def put(
+        self,
+        keys: list[str],
+        addrs: list[list[int]],
+        sizes: list[list[int]],
+        *,
+        memory_location: MemoryLocation | None = None,
+    ) -> bool:
+        if memory_location is MemoryLocation.HOST:
+            raise ValueError("Yuanrong does not support Host pool transfers")
         assert self.store is not None
         failed_keys_for_log = keys
         try:
             self.store.mset_d2h_from_multi_buffers(keys, addrs, sizes, self._ds_set_param)
+            return True
         except Exception as exc:
             logger.error(
                 "Failed to put %d keys out of %d. type=%s, error=%s. Check network and yuanrong service.",
@@ -160,3 +204,4 @@ class YuanrongBackend(Backend):
                 exc,
             )
             logger.debug("Failed to put key details. keys=%s", failed_keys_for_log)
+            return False

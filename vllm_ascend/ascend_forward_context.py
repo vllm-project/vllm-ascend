@@ -5,7 +5,6 @@ from enum import Enum
 from typing import Any
 
 import torch
-import vllm.envs as envs_vllm
 from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
 from vllm.distributed import get_dp_group, get_ep_group, get_tensor_model_parallel_world_size
 from vllm.forward_context import BatchDescriptor, get_forward_context, set_forward_context
@@ -17,8 +16,11 @@ from vllm_ascend.device.hardware_profile import (
     MoECommPolicy,
     get_current_hardware_profile,
 )
+from vllm_ascend.quantization.quant_type import A5_SUPPORT_MEGA_MOE_QUANT_TYPES, QuantType
 from vllm_ascend.utils import (
+    get_pcp_profile_num_tokens,
     has_layer_idx,
+    is_drafter_moe_model,
     is_moe_model,
 )
 
@@ -31,9 +33,10 @@ class MoECommType(Enum):
 
 
 _MRV2_IN_PROFILE_RUN: ContextVar[bool] = ContextVar("_MRV2_IN_PROFILE_RUN", default=False)
+_MRV2_DRAFT_ROUTING_CONFIG: ContextVar[VllmConfig | None] = ContextVar("_MRV2_DRAFT_ROUTING_CONFIG", default=None)
 
 
-_MEGA_MOE_TOKENS_PER_RANK_LIMIT = 4096
+_MEGA_MOE_TOKENS_PER_RANK_LIMIT = 16384
 _DISPATCH_FFN_COMBINE_TOKENS_PER_RANK_LIMIT = 512
 _MC2_TOKENS_PER_RANK_LIMIT = 512
 
@@ -57,10 +60,9 @@ def _is_decode_only_node(vllm_config: VllmConfig) -> bool:
         return False
 
     scheduler_config = getattr(get_ascend_config(), "scheduler_config", None)
-    # Actual semantics of `recompute_scheduler_enable`:
-    # - Enabled: when preemption occurs on the decode node, the request is sent back
-    #     to the P node to redo prefill, so the decode node only ever decodes;
-    # - Disabled: prefill is executed locally on the decode node.
+    # RecomputeScheduler is enabled only on D. It first tries to preserve the
+    # preempted KV through offload; if that fails, the request is sent back to
+    # P to redo prefill instead of running prefill locally on D.
     return bool(getattr(scheduler_config, "recompute_scheduler_enable", False))
 
 
@@ -84,13 +86,43 @@ def get_mrv2_in_profile_run() -> bool:
     return _MRV2_IN_PROFILE_RUN.get()
 
 
+@contextmanager
+def mrv2_draft_routing_context(draft_vllm_config: VllmConfig):
+    """Give the platform hook the draft config before upstream builds the forward context."""
+    token = _MRV2_DRAFT_ROUTING_CONFIG.set(draft_vllm_config)
+    try:
+        yield
+    finally:
+        _MRV2_DRAFT_ROUTING_CONFIG.reset(token)
+
+
+def get_mrv2_draft_routing_config() -> VllmConfig | None:
+    return _MRV2_DRAFT_ROUTING_CONFIG.get()
+
+
+def draft_megamoe_requires_mxfp() -> bool:
+    """Whether the active MRV2 draft needs MXFP weights for MegaMoE."""
+    return get_mrv2_draft_routing_config() is not None and get_current_hardware_profile().supports(
+        HardwareCapability.CANN_MEGAMOE_MXFP
+    )
+
+
 def use_cann_megamoe(vllm_config: VllmConfig) -> bool:
+    if not is_mega_moe_supported():
+        return False
+    profile = get_current_hardware_profile()
+    draft_config = get_mrv2_draft_routing_config()
+    model_is_moe = is_moe_model
+    if draft_config is not None and profile.supports(HardwareCapability.CANN_MEGAMOE_MXFP):
+        # Loaders can pass the target config while loading draft experts.
+        # Use the draft predicate as the target predicate caches its answer.
+        vllm_config = draft_config
+        model_is_moe = is_drafter_moe_model
     # TODO: drop the EP-size guard when MegaMoe supports larger EP sizes.
     return (
-        is_mega_moe_supported()
-        and get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE)
+        profile.supports(HardwareCapability.CANN_MEGAMOE)
         and get_ascend_config().enable_fused_mc2 == 1
-        and is_moe_model(vllm_config)
+        and model_is_moe(vllm_config)
         and vllm_config.parallel_config.enable_expert_parallel
         and 1 < get_ep_group().world_size <= 64
         and getattr(vllm_config, "lora_config", None) is None
@@ -114,7 +146,6 @@ def set_ascend_forward_context(
     draft_attn_metadatas=None,
     device_metadata_executor=None,
     has_sinks=False,
-    eplb_heat_collection_status: bool = False,
 ):
     """A context manager that stores the current forward context,
     can be attention metadata, etc.
@@ -144,15 +175,29 @@ def set_ascend_forward_context(
         from vllm_ascend.ops.fused_moe.moe_comm_method import get_moe_comm_method
 
         max_num_tokens = int(num_tokens_across_dp.max().item()) if num_tokens_across_dp is not None else num_tokens
+        if is_draft_model:
+            draft_model_config = getattr(vllm_config.speculative_config, "draft_model_config", None)
+            draft_moe_quant_type = getattr(draft_model_config, "draft_moe_quant_type", QuantType.NONE)
+        else:
+            draft_moe_quant_type = QuantType.NONE
         moe_comm_type = select_moe_comm_method(
             max_num_tokens,
             vllm_config,
+            is_draft_model=is_draft_model,
+            draft_moe_quant_type=draft_moe_quant_type,
         )
 
         forward_context.moe_comm_type = moe_comm_type
-        forward_context.moe_comm_method = get_moe_comm_method(moe_comm_type)
+        # A target and its drafter may own different expert shapes. Resolve
+        # model-owned communication state before graph execution; legacy
+        # models retain the original singleton implementation.
+        model_comm_methods = getattr(model_instance, "moe_comm_methods", None)
+        forward_context.moe_comm_method = (
+            model_comm_methods[moe_comm_type] if model_comm_methods is not None else get_moe_comm_method(moe_comm_type)
+        )
         forward_context.is_decode_only_node = _is_decode_only_node(vllm_config)
         forward_context.use_mega_moe = use_cann_megamoe(vllm_config)
+        forward_context.draft_moe_quant_type = draft_moe_quant_type
 
         tp_world_size = get_tensor_model_parallel_world_size()
 
@@ -203,8 +248,6 @@ def set_ascend_forward_context(
             else None
         )
 
-        forward_context.eplb_heat_collection_status = eplb_heat_collection_status
-
         if num_tokens is not None:
             if num_actual_tokens is None:
                 num_actual_tokens = num_tokens
@@ -234,13 +277,45 @@ def set_mc2_tokens_capacity(vllm_config, max_num_reqs, uniform_decode_query_len)
     ascend_config = get_ascend_config()
     use_mega_moe = use_cann_megamoe(vllm_config)
 
-    # Cap for fused MC2 / MegaMoe: regular MC2 (gated by enable_prefill_mc2) uses
-    # HCCL comm buffer (HCCL_BUFFSIZE); MegaMoe (use_mega_moe, non-decode-only)
-    # uses the symm buffer (separate torch alloc, not HCCL_BUFFSIZE).
-    if ascend_config.enable_prefill_mc2 or (use_mega_moe and not _is_decode_only_node(vllm_config)):
-        max_num_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+    # MegaMoe cannot fall back to another communication method per forward:
+    # its symmetric buffer is a collective, EP-group-wide allocation whose
+    # shape must match on every rank, and it consumes MegaMoe-specific
+    # weight layouts.  A buffer that is too small therefore fails hard
+    # instead of degrading, so it must cover every batch shape the node can
+    # run -- including the scheduler-sized profile batch and the local
+    # prefill paths (recompute / fallback / preempt) that decode-only nodes
+    # still execute.
+    use_scheduler_capacity = ascend_config.enable_prefill_mc2 or use_mega_moe
+    if use_scheduler_capacity:
+        max_num_tokens = get_pcp_profile_num_tokens(
+            vllm_config, vllm_config.scheduler_config.max_num_batched_tokens, max_num_reqs
+        )
     elif vllm_config.compilation_config.cudagraph_capture_sizes:
         max_num_tokens = vllm_config.compilation_config.max_cudagraph_capture_size
+        compilation_config = vllm_config.compilation_config
+        decode_sizes = compilation_config.decode_cudagraph_capture_request_sizes
+        if decode_sizes is not None:
+            # Main's shared token union also includes independent one-token
+            # draft graphs up to max_num_seqs (#63406). Keep the communication
+            # threshold tied to target graphs: wider draft batches use the
+            # existing ALLTOALL fallback instead of enlarging the MC2 profile.
+            # This helper is only available with the split-grid main API.
+            from vllm.config.compilation import decode_cudagraph_capture_shapes
+
+            decode_max_tokens = min(
+                vllm_config.scheduler_config.max_num_batched_tokens,
+                compilation_config.max_decode_cudagraph_capture_tokens
+                or vllm_config.scheduler_config.max_num_batched_tokens,
+            )
+            target_shapes = decode_cudagraph_capture_shapes(
+                decode_sizes,
+                vllm_config.get_decode_cudagraph_query_lens(uniform_decode_query_len),
+                decode_max_tokens,
+            )
+            max_num_tokens = max(
+                compilation_config.max_prefill_cudagraph_capture_tokens or 0,
+                max((num_reqs * query_len for num_reqs, query_len in target_shapes), default=0),
+            )
     else:
         max_num_tokens = max_num_reqs * uniform_decode_query_len
     tp_size = vllm_config.parallel_config.tensor_parallel_size
@@ -264,6 +339,14 @@ def get_mc2_tokens_capacity():
     return _mc2_tokens_capacity
 
 
+def get_standard_mc2_capacity(tp_size: int):
+    """Cap the configured token budget at ordinary MC2's per-rank limit."""
+    capacity = get_mc2_tokens_capacity()
+    if capacity is None:
+        return None
+    return min(capacity, _MC2_TOKENS_PER_RANK_LIMIT * tp_size)
+
+
 def set_mc2_mask(vllm_config, device):
     global _reserved_mc2_mask
     if _reserved_mc2_mask is not None:
@@ -284,7 +367,16 @@ def _select_capacity_and_expert_density_moe_comm_method(
     num_tokens: int,
     vllm_config: VllmConfig,
     mc2_tokens_capacity: int,
+    is_draft_model: bool = False,
+    draft_moe_quant_type: QuantType = QuantType.NONE,
 ) -> MoECommType:
+    # Prefer FUSED_MC2 whenever the mega_moe operator is available and the
+    # profile grants CANN_MEGAMOE; a plain enable_fused_mc2=1 keeps the
+    # dispatch_ffn_combine path.
+    if use_cann_megamoe(vllm_config):
+        return MoECommType.FUSED_MC2
+    if get_ascend_config().enable_fused_mc2 == 1 and get_ep_group().world_size <= 32:
+        return MoECommType.FUSED_MC2
     num_experts = vllm_config.model_config.get_num_experts()
     ep_world_size = (
         vllm_config.parallel_config.world_size_across_dp // vllm_config.parallel_config.pipeline_parallel_size
@@ -303,6 +395,8 @@ def _select_fused_or_capacity_moe_comm_method(
     num_tokens: int,
     vllm_config: VllmConfig,
     mc2_tokens_capacity: int,
+    is_draft_model: bool = False,
+    draft_moe_quant_type: QuantType = QuantType.NONE,
 ) -> MoECommType:
     if use_cann_megamoe(vllm_config):
         return MoECommType.FUSED_MC2
@@ -319,16 +413,39 @@ def _select_capacity_and_world_size_moe_comm_method(
     num_tokens: int,
     vllm_config: VllmConfig,
     mc2_tokens_capacity: int,
+    is_draft_model: bool = False,
+    draft_moe_quant_type: QuantType = QuantType.NONE,
 ) -> MoECommType:
+    if get_ascend_config().enable_fused_mc2 == 1:
+        if is_mega_moe_supported():
+            if is_draft_model and draft_moe_quant_type not in A5_SUPPORT_MEGA_MOE_QUANT_TYPES:
+                # The A5 mega moe (FUSED_MC2) operator only supports a subset of
+                # quantized weight layouts. An unquantized (or unsupported-quantized)
+                # MTP draft MoE layer must skip FUSED_MC2 and fall through to the
+                # original MoE path (MC2/ALLGATHER/ALLTOALL) below.
+                pass
+            else:
+                return MoECommType.FUSED_MC2
+    draft_config = None
+    if is_draft_model:
+        speculative_config = getattr(vllm_config, "speculative_config", None)
+        draft_config = getattr(speculative_config, "draft_model_config", None)
+    model_config = draft_config if draft_config is not None else vllm_config.model_config
+    text_config = model_config.hf_text_config
     num_experts_per_tok = getattr(
-        vllm_config.model_config.hf_text_config,
+        text_config,
         "num_experts_per_tok",
-        getattr(vllm_config.model_config.hf_text_config, "top_k_experts", 1),
+        getattr(text_config, "num_experts_per_token", None) or getattr(text_config, "top_k_experts", 1),
     )
-    world_size = vllm_config.parallel_config.world_size_across_dp
-    if (num_tokens is None or num_tokens <= mc2_tokens_capacity) and world_size > 1:
+    # The EP group spans DP x PCP x TP ranks and never includes PP (each PP
+    # stage owns different layers), so divide out pipeline_parallel_size to get
+    # the real EP group size.
+    ep_world_size = (
+        vllm_config.parallel_config.world_size_across_dp // vllm_config.parallel_config.pipeline_parallel_size
+    )
+    if (num_tokens is None or num_tokens <= mc2_tokens_capacity) and ep_world_size > 1:
         return MoECommType.MC2
-    if world_size <= num_experts_per_tok:
+    if ep_world_size <= num_experts_per_tok:
         return MoECommType.ALLGATHER
     return MoECommType.ALLTOALL
 
@@ -340,20 +457,32 @@ _MOE_COMM_SELECTORS = {
 }
 
 
-def select_moe_comm_method(num_tokens: int, vllm_config: VllmConfig) -> MoECommType | None:
+def select_moe_comm_method(
+    num_tokens: int,
+    vllm_config: VllmConfig,
+    is_draft_model: bool = False,
+    draft_moe_quant_type: QuantType = QuantType.NONE,
+) -> MoECommType | None:
     """Select the MoE communication method from the active hardware policy,
     parallel settings, and token count.
 
     Args:
         num_tokens (int): The number of tokens in the current batch.
         vllm_config (VllmConfig): Runtime configuration for the model.
+        is_draft_model (bool): Whether the model runs in MTP mode.
+        draft_moe_quant_type (QuantType): Quantization type of the draft MoE experts.
     Returns:
         MoECommType | None: The selected MoE communication method.
     """
-    if not is_moe_model(vllm_config):
+    speculative_config = getattr(vllm_config, "speculative_config", None) if is_draft_model else None
+    if getattr(speculative_config, "draft_model_config", None) is not None:
+        is_moe = is_drafter_moe_model(vllm_config)
+    else:
+        is_moe = is_moe_model(vllm_config)
+    if not is_moe:
         return None
 
-    mc2_tokens_capacity = get_mc2_tokens_capacity()
+    mc2_tokens_capacity = get_standard_mc2_capacity(vllm_config.parallel_config.tensor_parallel_size)
     moe_comm_policy = get_current_hardware_profile().moe_comm_policy
     lora_config = getattr(vllm_config, "lora_config", None)
     if not vllm_config.parallel_config.enable_expert_parallel or get_ep_group().world_size == 1:
@@ -371,24 +500,80 @@ def select_moe_comm_method(num_tokens: int, vllm_config: VllmConfig) -> MoECommT
             num_tokens,
             vllm_config,
             mc2_tokens_capacity,
+            is_draft_model,
+            draft_moe_quant_type,
         )
     logger.debug(
-        "MoE comm method selected: policy=%s, method=%s, num_tokens=%d, mc2_capacity=%s",
+        "MoE comm method selected: policy=%s, method=%s, num_tokens=%d, mc2_capacity=%s, "
+        "is_draft_model=%s, draft_moe_quant_type=%r",
         moe_comm_policy,
         moe_comm_type,
         num_tokens,
         mc2_tokens_capacity,
+        is_draft_model,
+        draft_moe_quant_type,
     )
     return moe_comm_type
 
 
+def select_draft_moe_comm_routes(
+    num_tokens: int, vllm_config: VllmConfig
+) -> tuple[MoECommType | None, dict[str, MoECommType | None]]:
+    """Select the batch and layer routes from the loaded draft's quantization types."""
+    speculative_config = getattr(vllm_config, "speculative_config", None)
+    model_config = (
+        getattr(vllm_config, "model_config", None)
+        if speculative_config is None
+        else getattr(speculative_config, "draft_model_config", None)
+    )
+    layers = getattr(model_config, "draft_moe_quant_types", {})
+    quant_types = set(layers.values())
+    default_quant_type = getattr(model_config, "draft_moe_quant_type", QuantType.NONE)
+    if quant_types:
+        default_quant_type = next(iter(quant_types)) if len(quant_types) == 1 else QuantType.NONE
+    default_route = select_moe_comm_method(
+        num_tokens, vllm_config, is_draft_model=True, draft_moe_quant_type=default_quant_type
+    )
+    if len(quant_types) <= 1 or not get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE_MXFP):
+        return default_route, {}
+
+    routes = {
+        quant_type: select_moe_comm_method(
+            num_tokens, vllm_config, is_draft_model=True, draft_moe_quant_type=quant_type
+        )
+        for quant_type in quant_types
+    }
+    return default_route, {layer_name: routes[quant_type] for layer_name, quant_type in layers.items()}
+
+
+_MOE_LAYER_NAME: ContextVar[str | None] = ContextVar("_MOE_LAYER_NAME", default=None)
+
+
+@contextmanager
+def bind_draft_moe_layer(layer_name: str):
+    """Expose the preselected route to nested expert helpers for this layer."""
+    token = _MOE_LAYER_NAME.set(layer_name)
+    try:
+        yield
+    finally:
+        _MOE_LAYER_NAME.reset(token)
+
+
+def get_moe_comm_type_for_layer(context, layer_name: str | None) -> MoECommType | None:
+    routes = getattr(context, "draft_moe_comm_types", None)
+    if routes and layer_name in routes:
+        return routes[layer_name]
+    return context.moe_comm_type
+
+
 class _ExtraForwardContextProxy:
-    """Unified forward-context access for v1/v2 model runners."""
+    """Unified forward-context access for the Model Runner V2 pipeline."""
 
     extra_attrs = (
         "capturing",
         "moe_comm_type",
         "moe_comm_method",
+        "draft_moe_comm_types",
         "is_decode_only_node",
         "use_mega_moe",
         "mmrs_fusion",
@@ -398,6 +583,7 @@ class _ExtraForwardContextProxy:
         "mc2_mask",
         "is_draft_model",
         "is_draft_model_prefill",
+        "draft_moe_quant_type",
         "prefetch_mlp_gate_up_proj",
         "prefetch_mlp_down_proj",
         "model_instance",
@@ -408,7 +594,6 @@ class _ExtraForwardContextProxy:
         "in_profile_run",
         "padded_num_tokens",
         "sinks",
-        "eplb_heat_collection_status",
     )
 
     def check_extra_attr(self, name: str):
@@ -425,19 +610,18 @@ class _ExtraForwardContextProxy:
     def __getattr__(self, name: str) -> Any:
         self.check_extra_attr(name)
         ctx = self._ctx()
-        if envs_vllm.VLLM_USE_V2_MODEL_RUNNER:
-            # Unset known extras default to None so optional flags (e.g. `sinks`)
-            # can be read with truthiness checks before the V2 path populates them.
-            return ctx.additional_kwargs.get(name)
-        return getattr(ctx, name, None)
+        if name == "moe_comm_type" and ctx.additional_kwargs.get("draft_moe_comm_types"):
+            layer_name = _MOE_LAYER_NAME.get()
+            if layer_name is not None:
+                return ctx.additional_kwargs["draft_moe_comm_types"][layer_name]
+        # Unset known extras default to None so optional flags (e.g. `sinks`)
+        # can be read with truthiness checks before the V2 path populates them.
+        return ctx.additional_kwargs.get(name)
 
     def __setattr__(self, name: str, value: Any) -> None:
         self.check_extra_attr(name)
         ctx = self._ctx()
-        if envs_vllm.VLLM_USE_V2_MODEL_RUNNER:
-            ctx.additional_kwargs[name] = value
-        else:
-            setattr(ctx, name, value)
+        ctx.additional_kwargs[name] = value
 
 
 # usage: from vllm_ascend.ascend_forward_context import _EXTRA_CTX
