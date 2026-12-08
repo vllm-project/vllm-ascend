@@ -29,7 +29,7 @@ Other sparse-attention models have not been validated.
 
 === "A3 series"
 
-    Prefill offload relies on memcache service. Here we provide a simple guidance to launch memcache service. Configure `mmc-meta.conf`:
+    The combined deployment example below uses MemCache on Prefill. Configure `mmc-meta.conf`:
 
     ```ini
     ock.mmc.meta_service_url = tcp://<META_HOST>:5000
@@ -70,8 +70,9 @@ There is no extra work to do on decode nodes.
 
 Requirements and limitations:
 
-- Shared-buffer Layerwise Prefill Offload requires Memcache and a top-level
-  `kv_role` of `kv_producer`.
+- Shared-buffer Layerwise Prefill Offload requires a top-level `kv_role` of
+  `kv_producer`. The combined example below uses MemCache; backend support
+  for Prefill offload depends on the model.
 - When graph execution is enabled with `use_layerwise: true` on
   `AscendStoreConnector`, use `PIECEWISE` graph mode.
 - Use `SfaRemoteD2HConnector` when combining prefill offload with sparse decode offload.
@@ -118,8 +119,14 @@ Do not set `sparse_kv_offload_config` on Prefill. The
 | `layerwise_num_shared_buffers` | Defaults to the number of cache-bearing layers, so omitting it does not enable cross-layer buffer reuse. Explicitly set a smaller count, such as `3`, to enable reuse. Independent layers keep dedicated buffers in addition to this shared-buffer budget; unused slots are not allocated. |
 | `layerwise_independent_layers` | Layers that keep dedicated buffers. The default is `[0]`; `"all"` disables cross-layer reuse. |
 
-Qwen4Exp uses the shared model-rule layerwise planner and transfer path.
-Its model rules enable reuse for QSA main K/V, GDN conv/recurrent state, and
+For Qwen3.8-Flash-Next (Qwen4Exp) Prefill, set `backend` to `mooncake` or
+`memcache` in the `AscendStoreConnector` extra config, enable
+`use_layerwise`, and set `layerwise_num_shared_buffers` below the number of
+eligible layers to enable cross-layer buffer reuse. For Mooncake Store setup,
+see [AscendStore KV Cache Pool](kv_cache_pool_ascend_store.md). This support
+does not extend to sparse Decode offload.
+
+The shared model-rule planner enables reuse for QSA main K/V, GDN conv/recurrent state, and
 compressed indexer K/V. Raw indexer, PLE, hidden-state, independent-layer, and
 draft caches retain resident regions. GDN reuse requires `mamba_cache_mode=align`
 with no prefill checkpoint blocks. The shared planner packs eligible caches

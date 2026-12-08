@@ -1,28 +1,64 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""Pull P KV into HiSparse's Host Source and NPU Indexer groups."""
+"""Adapt Mooncake transfers to HiSparse Host Source and NPU Indexer groups."""
 
 import ctypes
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import replace
 from functools import partial
+from typing import Any
 
 import numpy as np
+import numpy.typing as npt
 import torch
-from vllm.config import VllmConfig
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.config import ModelConfig, VllmConfig
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 
+from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakePullConnector
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import MooncakeTransferMetadata
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
+    MooncakePPTransferMetadata,
+    MooncakeTPTransferMetadata,
+    MooncakeTransferMetadata,
+    MooncakeTransferMetadataGroups,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import (
     MooncakePullRecvingThread,
     _MemFabricPullWorker,
 )
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_worker import (
+    LayerTransferBatch,
+    LayerTransferRequest,
+    MooncakePushConnectorWorker,
+)
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.transport import _MemFabricTransport
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     as_kv_cache_tensors,
 )
+from vllm_ascend.distributed.kv_transfer.utils.utils import as_uint64_transfer_array
 from vllm_ascend.utils import get_kv_cache_tensor_layers
+
+WriteAddresses = tuple[list[int], list[int], list[int]]
+
+
+def _contiguous_page_ranges(
+    local_ids: Sequence[int] | npt.NDArray[np.uint64],
+    remote_ids: Sequence[int] | npt.NDArray[np.uint64],
+):
+    """Return the lowest page IDs and page count for each run of matching full pages."""
+    local = np.asarray(local_ids, dtype=np.uint64)
+    remote = np.asarray(remote_ids, dtype=np.uint64)
+    local_steps, remote_steps = np.diff(local.view(np.int64)), np.diff(remote.view(np.int64))
+    joins = (local_steps == remote_steps) & (np.abs(local_steps) == 1)
+    # Adjacent legal steps in opposite directions would revisit a page.
+    turns = joins[1:] & joins[:-1] & (local_steps[1:] != local_steps[:-1])
+    joins[1:] &= ~turns
+    starts = np.concatenate(([0], np.flatnonzero(~joins) + 1))
+    stops = np.concatenate((starts[1:], [local.size]))
+    low = np.where(local[starts] <= local[stops - 1], starts, stops - 1)
+    return local[low], remote[low], (stops - starts).astype(np.uint64)
 
 
 class _HiSparsePullThread(MooncakePullRecvingThread):
@@ -40,8 +76,8 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
         dst_list,
         length_list,
     ) -> Callable[[], None] | None:
-        if remote_tp_size != self.tp_size or self.pcp_size != 1 or remote_dcp_size != 1:
-            raise ValueError("HiSparse Pull requires equal P/D TP, D PCP=1, and P DCP=1")
+        if self.pcp_size != 1 or remote_dcp_size != 1:
+            raise ValueError("HiSparse Pull requires D PCP=1 and P DCP=1")
         host_layers = {
             pair: entries
             for pair, entries in transfer_entries_by_layer.items()
@@ -76,9 +112,9 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
                 peer.kv_caches_base_addr[remote_index],
                 remote_metadata,
                 entries,
-                local_dsts=src_list,
-                remote_srcs=dst_list,
-                lengths=length_list,
+                local_chunks=src_list,
+                remote_chunks=dst_list,
+                length_chunks=length_list,
                 pages_to_reorder=pages_to_reorder,
             )
         return partial(self._reorder_host_pages, pages_to_reorder) if pages_to_reorder else None
@@ -92,9 +128,9 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
         remote_metadata,
         entries,
         *,
-        local_dsts,
-        remote_srcs,
-        lengths,
+        local_chunks,
+        remote_chunks,
+        length_chunks,
         pages_to_reorder,
     ):
         row_bytes, components = self._host_pull_components(
@@ -102,13 +138,40 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
         )
         local_base = self.kv_caches_base_addr[local_index][0]
         local_stride = self.block_strides[local_index][0]
+        page_bytes = spec.block_size * row_bytes
+        can_coalesce = len(components) == 1 and local_stride == components[0][1] == page_bytes
+        local_dsts: list[int] = []
+        remote_srcs: list[int] = []
+        lengths: list[int] = []
         for _, local_blocks, remote_blocks in entries:
+            if can_coalesce:
+                if len(local_blocks) != len(remote_blocks):
+                    raise ValueError("HiSparse Pull requires matching local and remote block counts")
+                if not local_blocks:
+                    continue
+                remote_base, remote_stride, _, _ = components[0]
+                self._append_block_transfer_addresses(
+                    _contiguous_page_ranges(local_blocks, remote_blocks),
+                    local_base,
+                    remote_base,
+                    local_stride,
+                    remote_stride,
+                    page_bytes,
+                    local_chunks,
+                    remote_chunks,
+                    length_chunks,
+                )
+                continue
             for local_block, remote_block in zip(local_blocks, remote_blocks, strict=True):
                 local_page = local_base + local_block * local_stride
                 if self._append_host_page_reads(
                     local_page, remote_block, components, spec.block_size, row_bytes, local_dsts, remote_srcs, lengths
                 ):
                     pages_to_reorder[local_page] = (spec.block_size, row_bytes, components[0][2])
+        if lengths:
+            local_chunks.append(as_uint64_transfer_array(local_dsts))
+            remote_chunks.append(as_uint64_transfer_array(remote_srcs))
+            length_chunks.append(as_uint64_transfer_array(lengths))
 
     @staticmethod
     def _append_host_page_reads(
@@ -155,36 +218,60 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
         if len(self.kv_caches_base_addr[local_index]) != 1 or len(bases) not in (1, 2):
             raise ValueError("HiSparse Pull requires one Host Source and one or two P components")
 
-        tokens = spec.block_size
-        sizes = remote_metadata.block_lens[remote_index]
-        strides = remote_metadata.block_strides[remote_index]
-        if len(bases) == 1 and len(remote_metadata.block_shapes[remote_index][0]) == 1:
-            # Component-major MLA is advertised as one flat slot.
-            hf = self.model_config.hf_text_config
-            latent_bytes = tokens * hf.kv_lora_rank * spec.dtype.itemsize
-            rope_bytes = tokens * hf.qk_rope_head_dim * spec.dtype.itemsize
-            if latent_bytes + rope_bytes > sizes[0]:
-                raise ValueError("P MLA slot is smaller than its NoPE/RoPE payload")
-            bases = [bases[0], bases[0] + latent_bytes]
-            sizes = [latent_bytes, rope_bytes]
-            strides = [strides[0], strides[0]]
-
-        page_bytes = self.block_lens[local_index][0]
-        if sum(sizes) != page_bytes or any(size % tokens for size in sizes):
-            raise ValueError("HiSparse Pull MLA component sizes differ from Host Source")
-
-        row_offset = 0
-        components = []
-        for base, stride, size in zip(bases, strides, sizes, strict=True):
-            token_bytes = size // tokens
-            components.append((base, stride, token_bytes, row_offset))
-            row_offset += token_bytes
-        return row_offset, components
+        return _mla_components(
+            spec.block_size,
+            bases,
+            remote_metadata,
+            remote_index,
+            self.block_lens[local_index][0],
+            spec,
+            getattr(self, "model_config", None),
+        )
 
 
-class _HiSparsePDWorker(_MemFabricPullWorker):
-    receiving_thread_cls = _HiSparsePullThread
+def _mla_components(
+    tokens: int,
+    bases: Sequence[int],
+    source: MooncakeTransferMetadata | MooncakePPTransferMetadata,
+    index: int,
+    page_bytes: int,
+    spec: AttentionSpec,
+    model_config: ModelConfig | None,
+) -> tuple[int, list[tuple[int, int, int, int]]]:
+    sizes = source.block_lens[index]
+    strides = source.block_strides[index]
+    if len(bases) == 1 and len(source.block_shapes[index][0]) == 1:
+        # Component-major MLA is advertised as one flat slot.
+        if model_config is None:
+            raise ValueError("HiSparse requires a model configuration to unpack a flat MLA slot")
+        hf = model_config.hf_text_config
+        latent_bytes = tokens * hf.kv_lora_rank * spec.dtype.itemsize
+        rope_bytes = tokens * hf.qk_rope_head_dim * spec.dtype.itemsize
+        if latent_bytes + rope_bytes > sizes[0]:
+            raise ValueError("P MLA slot is smaller than its NoPE/RoPE payload")
+        bases = [bases[0], bases[0] + latent_bytes]
+        sizes = [latent_bytes, rope_bytes]
+        strides = [strides[0], strides[0]]
 
+    total_bytes = sum(sizes)
+    if total_bytes != page_bytes:
+        raise ValueError(
+            f"HiSparse MLA component sizes {sizes} total {total_bytes} bytes, "
+            f"but the Host Source page size is {page_bytes} bytes"
+        )
+    if any(size % tokens for size in sizes):
+        raise ValueError(f"HiSparse MLA component sizes {sizes} must each be divisible by {tokens} tokens per page")
+
+    row_offset = 0
+    components = []
+    for base, stride, size in zip(bases, strides, sizes, strict=True):
+        token_bytes = size // tokens
+        components.append((base, stride, token_bytes, row_offset))
+        row_offset += token_bytes
+    return row_offset, components
+
+
+class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
     def _register_transfer_buffers(self, ptrs: list[int], lengths: list[int]) -> None:
         # URMA is communication-based: both P sources and D Host/Indexer destinations need MRs.
         regions: dict[int, int] = {}
@@ -263,7 +350,7 @@ class _HiSparsePDWorker(_MemFabricPullWorker):
                     if stride > 1:
                         caches[name] = [cache[::stride] for cache in as_kv_cache_tensors(caches[name])]
 
-    def _create_recving_thread(self, ready_event: threading.Event) -> MooncakePullRecvingThread:
+    def _set_host_handshake_layout(self) -> None:
         metadata = self.xfer_handshake_metadata
         assert isinstance(metadata, MooncakeTransferMetadata)
         config = self.kv_cache_config
@@ -275,8 +362,246 @@ class _HiSparsePDWorker(_MemFabricPullWorker):
             if group_id in host_groups:
                 parts = as_kv_cache_tensors(self.kv_caches[name])
                 scales[index] = [cache.shape[0] // host_blocks for cache in parts[: len(scales[index])]]
-        self.xfer_handshake_metadata = replace(metadata, block_size_scales=scales)
+        host_layers = tuple(sorted(name for i in host_groups for name in config.kv_cache_groups[i].layer_names))
+        self.xfer_handshake_metadata = replace(
+            metadata,
+            block_size_scales=scales,
+            hisparse_host_layers=host_layers,
+            hisparse_shared_host=config.hisparse_shared_host_pool,
+        )
+
+
+class _HiSparsePDWorker(_HiSparseDestinationCaches, _MemFabricPullWorker):
+    receiving_thread_cls = _HiSparsePullThread
+
+    def _create_recving_thread(self, ready_event: threading.Event) -> MooncakePullRecvingThread:
+        self._set_host_handshake_layout()
         return super()._create_recving_thread(ready_event)
+
+
+class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
+    """Send restored and newly computed P pages while AscendStore holds the layer slot."""
+
+    def _get_remote_metadata(self, params: dict[str, Any]) -> MooncakeTransferMetadataGroups:
+        remote = super()._get_remote_metadata(params)
+        if any(pp.hisparse_host_layers for pp in remote.metadata_by_pp_rank.values()):
+            if self.dcp_size != 1 or remote.dcp_size != 1 or remote.pp_size != 1 or remote.pcp_size != 1:
+                raise ValueError("Layerwise HiSparse Push requires DCP=1 and a single D PP/PCP stage")
+            # The base Push worker selects an owning P replica for each D cache
+            # and resolves its destination by global layer name. A P pipeline
+            # stage contributes only the transfer layers registered on that stage.
+            layers = set(remote.metadata_by_pp_rank[0].layer_names)
+            local_layers = set(self._layer_indices)
+            if not local_layers.issubset(layers) or (self.pp_size == 1 and layers != local_layers):
+                raise ValueError("P and D layerwise HiSparse transfer layers differ")
+        return remote
+
+    def _build_attention_transfer_arrays(
+        self,
+        batch: LayerTransferBatch,
+        local_index: int,
+        remote_index: int,
+        pp: MooncakePPTransferMetadata,
+        worker: MooncakeTPTransferMetadata,
+        spec: AttentionSpec,
+    ) -> tuple[npt.NDArray[np.uint64], npt.NDArray[np.uint64], npt.NDArray[np.uint64]]:
+        host_layer = batch.layer_name in pp.hisparse_host_layers
+        if not pp.hisparse_host_layers or (not host_layer and not isinstance(spec, AscendSFAIndexerCacheSpec)):
+            return super()._build_attention_transfer_arrays(batch, local_index, remote_index, pp, worker, spec)
+
+        local = self.transfer_metadata
+        remote_bases = worker.kv_caches_base_addr[remote_index]
+        tokens = local.layer_block_sizes[local_index] // local.block_size_scales[local_index][0]
+        if isinstance(spec, AscendSFAIndexerCacheSpec) and not host_layer:
+            src, dst, sizes = self._indexer_write_addresses(
+                batch.requests, tokens, spec, local_index, pp, remote_index, remote_bases
+            )
+        else:
+            local_bases = local.kv_caches_base_addr[local_index]
+            if len(local_bases) not in (1, 2) or len(remote_bases) != 1:
+                raise ValueError("HiSparse Push requires one Host Source and one or two P components")
+            row_bytes, components = _mla_components(
+                tokens,
+                local_bases,
+                local,
+                local_index,
+                pp.block_lens[remote_index][0],
+                spec,
+                self.vllm_config.model_config,
+            )
+            src, dst, sizes = self._host_write_addresses(
+                batch.requests, tokens, components, row_bytes, remote_bases[0], pp.block_strides[remote_index][0]
+            )
+        return np.asarray(src, dtype=np.uint64), np.asarray(dst, dtype=np.uint64), np.asarray(sizes, dtype=np.uint64)
+
+    @staticmethod
+    def _host_write_addresses(
+        requests: Sequence[LayerTransferRequest],
+        tokens: int,
+        components: Sequence[tuple[int, int, int, int]],
+        row_bytes: int,
+        host_base: int,
+        host_stride: int,
+    ) -> WriteAddresses:
+        """Write only the valid part of each page directly into token-major Host Source."""
+        addresses: WriteAddresses = ([], [], [])
+        sources, destinations, lengths = addresses
+        for req in requests:
+            if len(components) == 1:
+                base, stride, _, _ = components[0]
+                _append_page_writes(req, tokens, (base, stride), (host_base, host_stride), (row_bytes,), addresses)
+                continue
+            for local_id, remote_id, start, stop in _push_pages(req, tokens):
+                host_page = host_base + remote_id * host_stride
+                for base, stride, width, offset in components:
+                    source_page = base + local_id * stride
+                    for row in range(start, stop):
+                        sources.append(source_page + row * width)
+                        destinations.append(host_page + row * row_bytes + offset)
+                        lengths.append(width)
+        return addresses
+
+    def _indexer_write_addresses(
+        self,
+        requests: Sequence[LayerTransferRequest],
+        tokens: int,
+        spec: AscendSFAIndexerCacheSpec,
+        local_index: int,
+        pp: MooncakePPTransferMetadata,
+        remote_index: int,
+        remote_bases: Sequence[int],
+    ) -> WriteAddresses:
+        widths = [spec.num_kv_heads * spec.head_size * spec.dtype.itemsize]
+        if spec.scale_dim:
+            widths.append(spec.num_kv_heads * spec.scale_dim * spec.scale_dtype.itemsize)
+        sizes = [tokens * width for width in widths]
+
+        def planes(
+            metadata: MooncakeTransferMetadata | MooncakePPTransferMetadata, index: int, pointers: Sequence[int]
+        ) -> list[tuple[int, int]]:
+            regions = list(zip(pointers, metadata.block_strides[index], strict=True))
+            if metadata.block_lens[index] == sizes and len(regions) == len(sizes):
+                return regions
+            if len(regions) == 1 and metadata.block_lens[index] == [sum(sizes)] and len(sizes) == 2:
+                base, stride = regions[0]
+                return [(base, stride), (base + sizes[0], stride)]
+            raise ValueError("HiSparse Push Indexer component sizes differ from the cache spec")
+
+        local = self.transfer_metadata
+        local_bases = local.kv_caches_base_addr[local_index]
+        sources = planes(local, local_index, local_bases)
+        destinations = planes(pp, remote_index, remote_bases)
+        if len(local_bases) == len(remote_bases) == 1:
+            transfers = [(sources[0], destinations[0], widths)]
+        else:
+            transfers = [(s, d, [w]) for s, d, w in zip(sources, destinations, widths, strict=True)]
+        addresses: WriteAddresses = ([], [], [])
+        for req in requests:
+            for source, destination, row_widths in transfers:
+                _append_page_writes(req, tokens, source, destination, row_widths, addresses)
+        return addresses
+
+
+def _push_pages(req: LayerTransferRequest, tokens: int) -> Iterator[tuple[int, int, int, int]]:
+    page_start = req.start_token // tokens * tokens
+    for local_id, remote_id in zip(req.local_block_ids, req.remote_block_ids, strict=True):
+        yield (
+            int(local_id),
+            int(remote_id),
+            max(0, req.start_token - page_start),
+            min(tokens, req.end_token - page_start),
+        )
+        page_start += tokens
+
+
+def _full_push_ranges(
+    local_ids: npt.NDArray[np.uint64],
+    remote_ids: npt.NDArray[np.uint64],
+    source: tuple[int, int],
+    destination: tuple[int, int],
+    page_bytes: int,
+) -> WriteAddresses:
+    """Vectorize whole-page descriptors, including descending physical allocations."""
+    src_base, src_stride = source
+    dst_base, dst_stride = destination
+    if src_stride == dst_stride == page_bytes:
+        local, remote, counts = _contiguous_page_ranges(local_ids, remote_ids)
+        sizes = counts * page_bytes
+    else:
+        local, remote = local_ids, remote_ids
+        sizes = np.full(len(local), page_bytes, dtype=np.int64)
+    sources = np.uint64(src_base) + local * np.uint64(src_stride)
+    destinations = np.uint64(dst_base) + remote * np.uint64(dst_stride)
+    return sources.tolist(), destinations.tolist(), sizes.tolist()
+
+
+def _append_page_writes(
+    req: LayerTransferRequest,
+    tokens: int,
+    source: tuple[int, int],
+    destination: tuple[int, int],
+    widths: Sequence[int],
+    addresses: WriteAddresses,
+) -> None:
+    """Join valid bytes within one request and one registered region on each peer."""
+    sources, destinations, lengths = addresses
+    first = len(lengths)
+
+    def append(src: int, dst: int, size: int) -> None:
+        if len(lengths) > first and sources[-1] + lengths[-1] == src and destinations[-1] + lengths[-1] == dst:
+            lengths[-1] += size
+        elif len(lengths) > first and src + size == sources[-1] and dst + size == destinations[-1]:
+            sources[-1], destinations[-1] = src, dst
+            lengths[-1] += size
+        else:
+            sources.append(src)
+            destinations.append(dst)
+            lengths.append(size)
+
+    def append_page(index: int, start: int, stop: int) -> None:
+        src = source[0] + int(req.local_block_ids[index]) * source[1]
+        dst = destination[0] + int(req.remote_block_ids[index]) * destination[1]
+        # One packed Indexer slot is [all keys][all scales]. Clip each plane
+        # separately on a partial page and send the whole slot on a full page.
+        for width in (sum(widths),) if (start, stop) == (0, tokens) else widths:
+            append(src + start * width, dst + start * width, (stop - start) * width)
+            src += tokens * width
+            dst += tokens * width
+
+    count = len(req.local_block_ids)
+    if count != len(req.remote_block_ids):
+        raise ValueError("HiSparse Push requires matching local and remote block counts")
+    if not count:
+        return
+    head = req.start_token % tokens
+    tail = (req.end_token - 1) % tokens + 1
+    if count == 1:
+        append_page(0, head, tail)
+        return
+    if head:
+        append_page(0, head, tokens)
+    full = slice(int(head > 0), count - int(tail < tokens))
+    if full.stop - full.start == 1:
+        append_page(full.start, 0, tokens)
+    elif full.stop > full.start:
+        src, dst, size = _full_push_ranges(
+            req.local_block_ids[full], req.remote_block_ids[full], source, destination, tokens * sum(widths)
+        )
+        append(src[0], dst[0], size[0])
+        sources.extend(src[1:])
+        destinations.extend(dst[1:])
+        lengths.extend(size[1:])
+    if tail < tokens:
+        append_page(-1, 0, tail)
+
+
+class _HiSparsePushWorker(_HiSparseDestinationCaches, _MemFabricPushWorker):
+    """Publish only the D Host Source owner and each rank's NPU Indexer."""
+
+    def register_kv_caches(self, kv_caches: dict[str, torch.Tensor | list[torch.Tensor]]) -> None:
+        validate_hisparse_pd_config(self.kv_transfer_config, self.kv_cache_config)
+        super().register_kv_caches(kv_caches)
+        self._set_host_handshake_layout()
 
 
 def validate_hisparse_pd_config(transfer, kv_cache_config: KVCacheConfig) -> None:

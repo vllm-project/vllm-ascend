@@ -47,6 +47,7 @@ from vllm_ascend.models.common.ops.sequence_parallel import (
 from vllm_ascend.models.deepseek_v4.dspark import _duplicate_context_wkv_weights
 from vllm_ascend.models.deepseek_v41.model import (
     AscendDeepseekV41SWACache,
+    DecoderMHCState,
     DeepseekV41Attention,
     DeepseekV41DecoderLayer,
     DeepseekV41LayerRole,
@@ -284,7 +285,7 @@ class DeepseekV41DSparkModel(torch.nn.Module):
         scatter_cache_sk(cache.kv_cache, slot_mapping, values)
 
     def forward(self, input_ids: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
-        hidden_states = self.embed_tokens(input_ids).unsqueeze(-2).repeat(1, self.hc_mult, 1)
+        hidden_states = self.embed_tokens(input_ids)
         full_num_tokens = positions.shape[0]
         if self.use_sequence_parallel_moe:
             if envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available():
@@ -295,17 +296,17 @@ class DeepseekV41DSparkModel(torch.nn.Module):
                 )
             hidden_states = sp_shard(hidden_states)
             input_ids = sp_shard(input_ids)
+        hidden_states = hidden_states.unsqueeze(-2).repeat(1, self.hc_mult, 1)
         pre_mix = hidden_states.new_zeros(hidden_states.shape[0], self.hc_mult, dtype=torch.float32)
         pre_mix[:, 0] = 1.0
         last_layer = None
-        for layer in self.layers.values():
+        mhc_state = DecoderMHCState()
+        layers = tuple(self.layers.values())
+        for idx, layer in enumerate(layers):
             last_layer = layer
+            next_layer = layers[idx + 1] if idx + 1 < len(layers) else None
             hidden_states, pre_mix = layer(
-                positions,
-                hidden_states,
-                pre_mix,
-                llama_4_scaling=None,
-                input_ids=input_ids,
+                positions, hidden_states, pre_mix, None, input_ids=input_ids, next_layer=next_layer, mhc_state=mhc_state
             )
         assert last_layer is not None, "Hyper-connection collapse requires at least one decoder layer"
         hidden_states = last_layer.hc_collapse(hidden_states, pre_mix)

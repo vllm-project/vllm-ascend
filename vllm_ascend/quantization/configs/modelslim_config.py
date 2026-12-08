@@ -325,7 +325,7 @@ QUANT_MODEL_SUBSTR_MAPPINGS = {
 
 
 def _is_missing_v_shard(shard_key: str, quant_description: dict[str, Any]) -> bool:
-    """Return whether the missing shard is Gemma4's replicated v_proj.
+    """Check whether a K=V layer has the Q and K entries needed to omit V.
 
     k_eq_v layers do not have a dedicated v_proj entry because v_proj is
     replicated from k_proj at load time. Keep q_proj/k_proj mandatory so other
@@ -334,7 +334,10 @@ def _is_missing_v_shard(shard_key: str, quant_description: dict[str, Any]) -> bo
     if not shard_key.endswith(".v_proj.weight"):
         return False
     shard_prefix = shard_key[: -len("v_proj.weight")]
-    return f"{shard_prefix}q_proj.weight" in quant_description and f"{shard_prefix}k_proj.weight" in quant_description
+    return all(
+        _find_quant_description_key(quant_description, f"{shard_prefix}{projection}") is not None
+        for projection in ("q_proj", "k_proj")
+    )
 
 
 def _find_quant_description_key(quant_description: dict[str, Any], prefix: str) -> str | None:
@@ -386,6 +389,8 @@ def get_quant_type_for_layer(
     prefix: str,
     packed_modules_mapping: dict[str, Any] | None = None,
     prefix_mapper: Callable[[str], str] | None = None,
+    *,
+    allow_missing_v: bool = False,
 ) -> str | None:
     """Determine the quantization type for a layer.
 
@@ -394,6 +399,7 @@ def get_quant_type_for_layer(
         prefix: The layer prefix.
         packed_modules_mapping: Mapping for packed/fused modules.
         prefix_mapper: Map expanded module names to quantization description keys.
+        allow_missing_v: Whether the layer reuses K as V and can omit v_proj.
 
     Returns:
         The quantization type string (e.g., "W8A8_DYNAMIC").
@@ -415,7 +421,7 @@ def get_quant_type_for_layer(
             shard_prefixes = [prefix_mapper(shard_prefix) for shard_prefix in shard_prefixes]
         shard_keys = [_find_quant_description_key(quant_description, shard_prefix) for shard_prefix in shard_prefixes]
         missing_v_shards = [
-            key is None and _is_missing_v_shard(shard_prefix + ".weight", quant_description)
+            allow_missing_v and key is None and _is_missing_v_shard(shard_prefix + ".weight", quant_description)
             for key, shard_prefix in zip(shard_keys, shard_prefixes)
         ]
         normal_keys = [key for key in shard_keys if key is not None]
@@ -879,11 +885,26 @@ class AscendModelSlimConfig(QuantizationConfig):
                     **packed_modules_mapping,
                     "fused_qkv_a_proj": ["q_a_proj", "kv_a_proj_with_mqa", "g_proj"],
                 }
+            allow_missing_v = False
+            if model_type in ("gemma4", "gemma4_text") and (
+                match := re.search(r"(?:^|\.)layers\.(\d+)\.self_attn\.qkv_proj$", runtime_prefix)
+            ):
+                # Resolve this from the text config because the packed linear
+                # layer queries its quant method during construction.
+                text_config = vllm_config.model_config.hf_text_config
+                layer_idx = int(match[1])
+                layer_types = getattr(text_config, "layer_types", ())
+                allow_missing_v = (
+                    getattr(text_config, "attention_k_eq_v", False)
+                    and layer_idx < len(layer_types)
+                    and layer_types[layer_idx] == "full_attention"
+                )
             quant_type = get_quant_type_for_layer(
                 self.quant_description,
                 runtime_prefix,
                 packed_modules_mapping,
                 prefix_mapper=lambda name: self.quant_prefix_mapper(model_type, name),
+                allow_missing_v=allow_missing_v,
             )
 
         if isinstance(layer, LinearBase):

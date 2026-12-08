@@ -2,7 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 
+from types import SimpleNamespace
 from typing import cast
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -22,6 +24,7 @@ from vllm_ascend.device.hardware_profile import (
     WeightLayoutPolicy,
     get_current_hardware_profile,
     get_hardware_profile,
+    supports_deepgemm_mega_mhc,
 )
 
 _STANDARD_CAPABILITIES = frozenset(
@@ -31,6 +34,7 @@ _STANDARD_CAPABILITIES = frozenset(
         HardwareCapability.ATB_WARMUP,
         HardwareCapability.BGMV_SGMV_META_REGISTRATION,
         HardwareCapability.FLA_GDN_PREFILL,
+        HardwareCapability.FLA_GDN_RECURRENT_FUSION,
         HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
         HardwareCapability.FUSED_SWIGLU_TUNING_ARGS,
         HardwareCapability.GRAPH_MM_REDUCE_SCATTER_FUSION,
@@ -59,6 +63,8 @@ _EXPECTED_CAPABILITIES = {
     AscendDeviceType.A2: _STANDARD_CAPABILITIES
     | {
         HardwareCapability.CANN_MEGAMOE,
+        HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION,
+        HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION,
         HardwareCapability.MM_REDUCE_SCATTER_BF16,
         HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
         HardwareCapability.RMS_NORM_CAST,
@@ -73,6 +79,7 @@ _EXPECTED_CAPABILITIES = {
         HardwareCapability.KDA_INT8_QUANT_OVERLAP,
         HardwareCapability.NATIVE_INT8_SPARSE,
         HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
+        HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION,
         HardwareCapability.RMS_NORM_DYNAMIC_QUANT,
         HardwareCapability.CANN_MEGAMOE,
         HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION,
@@ -92,6 +99,8 @@ _EXPECTED_CAPABILITIES = {
             HardwareCapability.FUSED_SWIGLU_TUNING_ARGS,
             HardwareCapability.GDN_COMPATIBILITY,
             HardwareCapability.IRQ_CPU_RESERVATION,
+            HardwareCapability.LORA_CUSTOM_OPS,
+            HardwareCapability.NPU_TOP_K_TOP_P,
             HardwareCapability.RC_DEVICE_DISCOVERY,
             HardwareCapability.RUNTIME_CUSTOM_OPS,
         }
@@ -113,9 +122,11 @@ _EXPECTED_CAPABILITIES = {
             HardwareCapability.DSV41_PACKED_CACHE,
             HardwareCapability.ENGRAM_UNROTATED_GATE,
             HardwareCapability.ENGRAM_MXFP8,
+            HardwareCapability.DEEPGEMM_MEGA_MHC,
             HardwareCapability.DYNAMIC_MX_QUANT_FUSION,
             HardwareCapability.DYNAMIC_MX_QUANT_SCALE_ALG_ONE,
             HardwareCapability.FLA_GDN_PREFILL,
+            HardwareCapability.FLA_GDN_RECURRENT_FUSION,
             HardwareCapability.FLA_GDN_PREFILL_CHUNK32,
             HardwareCapability.FP8_ATTENTION,
             HardwareCapability.INDEXER_QUANT_CACHE,
@@ -125,6 +136,7 @@ _EXPECTED_CAPABILITIES = {
             HardwareCapability.GRAPH_NORM_QUANT_FUSION,
             HardwareCapability.LOCAL_KV_COMM_RESOURCE,
             HardwareCapability.LORA_CUSTOM_OPS,
+            HardwareCapability.MC2_HIERARCHY_COMM,
             HardwareCapability.MLA_FLASH,
             HardwareCapability.MLAPO_NATIVE_WEIGHTS,
             HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
@@ -357,3 +369,27 @@ def test_flash_attn_npu_3_supported_models(device_type, models) -> None:
     profile = get_hardware_profile(device_type)
     assert profile.flash_attn_npu_3_models == models
     assert profile.supports(HardwareCapability.FLASH_ATTN_NPU_3) == bool(models)
+
+
+@pytest.mark.parametrize(
+    ("device_type", "properties", "expected"),
+    [
+        (AscendDeviceType.A5, {"cube_core_num": 32}, True),
+        (AscendDeviceType.A5, {"cube_core_num": 24}, False),
+        (AscendDeviceType.A5, {"vector_core_num": 32}, False),
+        (AscendDeviceType.A3, {"cube_core_num": 32}, False),
+    ],
+)
+def test_deepgemm_mega_mhc_core_count(monkeypatch, device_type, properties, expected):
+    from vllm_ascend.device import hardware_profile
+
+    monkeypatch.setattr(hardware_profile, "get_current_hardware_profile", lambda: get_hardware_profile(device_type))
+    npu = Mock()
+    npu.current_device.return_value = 3
+    npu.get_device_properties.return_value = SimpleNamespace(**properties)
+    monkeypatch.setattr(torch, "npu", npu, raising=False)
+    assert supports_deepgemm_mega_mhc() is expected
+    if device_type == AscendDeviceType.A5:
+        npu.get_device_properties.assert_called_once_with(3)
+    else:
+        npu.current_device.assert_not_called()

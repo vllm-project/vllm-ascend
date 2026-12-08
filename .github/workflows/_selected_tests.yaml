@@ -37,6 +37,11 @@ on:
         required: false
         default: ''
         description: 'The vllm-ascend ref to test.'
+      repository:
+        type: string
+        required: false
+        default: ''
+        description: 'The vllm-ascend repository to test (e.g. a fork); empty uses the current repository.'
       base_ref:
         type: string
         required: false
@@ -90,7 +95,12 @@ defaults:
 
 permissions:
   contents: read
-  pull-requests: write
+  # paths-filter reads the PR changed-file list through the API, which needs
+  # pull-requests: read. Write is deliberately not requested: nothing here
+  # calls the API with the GITHUB_TOKEN (the daily-issue dispatch passes
+  # PAT_TOKEN), and a caller whose permissions block omits pull-requests
+  # would fail workflow validation if this asked for write.
+  pull-requests: read
 
 jobs:
   selected-tests:
@@ -148,9 +158,12 @@ jobs:
           VLLM_TARGET_DEVICE=empty uv pip install .
           pip uninstall -y triton
 
-      - name: Checkout vllm-project/vllm-ascend repo
+      - name: Checkout vllm-ascend repo
         uses: actions/checkout@v7
         with:
+          # A caller can point this at a fork branch (e.g. the main2main fix
+          # chain's verification branch); empty falls back to this repository.
+          repository: ${{ inputs.repository || github.repository }}
           ref: ${{ inputs.ref || github.ref }}
           fetch-depth: 0
           submodules: recursive
@@ -212,7 +225,7 @@ jobs:
           cd "$GITHUB_WORKSPACE"
 
           # Match the cache producer's tracked csrc build inputs exactly.
-          CSRC_MANIFEST=$(git ls-files -s -- csrc setup.py CMakeLists.txt cmake)
+          CSRC_MANIFEST=$(git ls-files -s -- csrc setup.py CMakeLists.txt cmake tools/deepgemm/build.py tools/deepgemm/install_build_deps.sh tools/deepgemm/requirements-build.txt)
           if [ -z "$CSRC_MANIFEST" ]; then
             echo "::error::No tracked csrc inputs found."
             exit 1
@@ -242,6 +255,7 @@ jobs:
             vllm_ascend/*.so
             vllm_ascend/lib
             vllm_ascend/include
+            ${{ matrix.group.npu_type == 'a5' && 'vllm_ascend/third_party/deep_gemm' || '' }}
           key: vllm-ascend-build-v2-${{ steps.get_arch.outputs.arch }}-${{ matrix.group.image_tag }}-${{ steps.get_csrc_hash.outputs.CSRC_HASH }}
           # During the rollout, tolerate misses so CI can fall back to the
           # existing NPU build while CPU cache production proves stable.
@@ -277,6 +291,10 @@ jobs:
             libnuma1
           ldconfig
 
+      - name: Install DeepGEMM build dependencies (A5)
+        if: matrix.group.npu_type == 'a5'
+        run: bash tools/deepgemm/install_build_deps.sh
+
       - name: Install vllm-project/vllm-ascend with device
         if: ${{ matrix.group.npu_type != 'cpu' }}
         env:
@@ -288,14 +306,21 @@ jobs:
           uv pip install 'mooncake-transfer-engine-npu===0.3.14.post1'
           # Reinstall triton-ascend last so its files win over upstream triton in the shared triton/ dir.
           uv pip install --force-reinstall --no-deps 'triton-ascend===3.6.0.post2'
+          package=.
+          if [[ "${{ matrix.group.npu_type }}" == a5 ]]; then
+            package='.[deepgemm]'
+          fi
           # Preserve CI availability during the transition by compiling on the
           # NPU only when the new CPU-produced cache is unavailable.
           if [ "$CSRC_CACHE_HIT" = "true" ]; then
             echo "csrc cache hit: skip kernel compilation"
-            COMPILE_CUSTOM_KERNELS=0 uv pip install -e .
+            COMPILE_CUSTOM_KERNELS=0 uv pip install -e "$package"
           else
             echo "csrc cache miss: compile kernels on the NPU runner"
-            uv pip install -e . --no-build-isolation
+            if [[ "${{ matrix.group.npu_type }}" == a5 ]]; then
+              uv pip install -r tools/deepgemm/requirements-build.txt
+            fi
+            uv pip install -e "$package" --no-build-isolation
           fi
 
       - name: Install FLA NPU for selected tests
@@ -306,6 +331,25 @@ jobs:
           set -euo pipefail
           uv pip install --no-deps "flash-linear-attention-npu-${NPU_TYPE}==26.11.0.dev20261126"
           python3 -c "import fla_npu.ops.ascendc"
+
+      - name: Install A5 TileLang
+        if: ${{ matrix.group.npu_type == 'a5' }}
+        timeout-minutes: 10
+        run: |
+          set -eo pipefail
+          source /usr/local/Ascend/ascend-toolkit/set_env.sh
+          tilelang_packages=(
+            'tilelang==0.1.15'
+            'apache-tvm-ffi==0.1.12'
+          )
+          mkdir -p "$RUNNER_TEMP/tilelang-a5"
+          python3 -m pip install --force-reinstall --no-deps --only-binary=:all: \
+            --index-url https://pypi.org/simple \
+            --report "$RUNNER_TEMP/tilelang-a5/manifest.json" "${tilelang_packages[@]}"
+          python3 -m pip install "${tilelang_packages[@]}" \
+            "torch==$(python3 -c 'from importlib.metadata import version; print(version("torch"))')" \
+            "numpy==$(python3 -c 'from importlib.metadata import version; print(version("numpy"))')"
+          cat "$RUNNER_TEMP/tilelang-a5/manifest.json"
 
       - name: Build MemFabric AccOffload for sparse KV lifecycle test
         if: ${{ matrix.group.npu_type == 'a3' && contains(matrix.group.tests, 'test_sparse_kv_offload_lifecycle.py') }}
