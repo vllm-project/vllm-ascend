@@ -98,7 +98,7 @@ class TestAscendW8A16LinearMethod(TestBase):
             requires_grad=False,
         )
         layer.weight_shape = torch.nn.Parameter(
-            torch.tensor(unpacked_weight.shape),
+            torch.tensor((unpacked_weight.shape[0], unpacked_weight.shape[1] * 2)),
             requires_grad=False,
         )
         layer.weight_scale = torch.nn.Parameter(torch.randn(128, 1), requires_grad=False)

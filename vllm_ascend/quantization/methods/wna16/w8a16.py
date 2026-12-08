@@ -112,7 +112,9 @@ class AscendW8A16LinearMethod(AscendLinearScheme):
                 expected_shape = tuple(int(dim) for dim in layer.weight_shape.data.tolist())
                 actual_shape = (unpacked_weight.shape[0], unpacked_weight.shape[1])
                 output_size, input_size = expected_shape
-                if input_size != actual_shape[1] or actual_shape[0] % output_size:
+                is_column_parallel = input_size == actual_shape[1] and output_size % actual_shape[0] == 0
+                is_row_parallel = output_size == actual_shape[0] and input_size % actual_shape[1] == 0
+                if not (is_column_parallel or is_row_parallel):
                     raise ValueError(
                         f"Packed W8A16 weight_shape {expected_shape} does not match weight_packed shape {actual_shape}."
                     )
