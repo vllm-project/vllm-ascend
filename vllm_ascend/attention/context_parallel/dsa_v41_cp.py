@@ -34,6 +34,7 @@ from vllm_ascend.attention.utils import (
 from vllm_ascend.core.kv_cache_interface import get_kv_cache_compression_ratio
 from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa, get_full_cos_and_sin_dsa_for_layer
+from vllm_ascend.ops.triton.dsv41_pcp_cache_publish import publish_gathered_rows
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, wait_for_device_metadata
 
 
@@ -769,33 +770,27 @@ class AscendDSAV41PCPImpl(_ReplicatedCacheImpl):
         key, scale = attn.indexer.quantize_keys(key)
         if num_local_tokens:
             self._apply_rotary(attn, latent.view(-1, 1, attn.head_dim), cos, sin)
-        latent, key, scale = self._gather_compressed_cache_rows(latent, key, scale, local_metadata.swa)
-        num_tokens = latent.shape[0]
-        attn.indexer.write_quantized_keys(global_metadata.indexer.cache.slot_mapping[:num_tokens], key, scale)
-        v41.scatter_cache_sk(
-            attn.long_kv_cache.kv_cache, global_metadata.compressor.cache.slot_mapping[:num_tokens], latent
+        gathered = self._gather_compressed_cache_rows(latent, key, scale, local_metadata.swa)
+        restore = local_metadata.swa.hidden_restore_idx
+        num_tokens = restore.numel()
+        k_cache, scale_cache = attn.indexer.k_cache.kv_cache
+        publish_gathered_rows(
+            gathered,
+            restore,
+            global_metadata.compressor.cache.slot_mapping[:num_tokens],
+            global_metadata.indexer.cache.slot_mapping[:num_tokens],
+            (attn.long_kv_cache.kv_cache, k_cache, scale_cache),
         )
 
     @staticmethod
     def _gather_compressed_cache_rows(latent, key, scale, metadata):
-        """Exchange BF16 KV, INT8 K and FP16 scales with one byte gather.
-
-        Reinterpret each component to preserve its bits. Restore all components
-        together, including C2 completion placeholders and replicated decode
-        rows, before applying the existing global cache slot mappings.
-        """
+        """Gather rank-major cache packets; restore directly into paged caches."""
         components = (latent, key, scale)
         byte_rows = [value.contiguous().view(torch.uint8) for value in components]
-        widths = [value.shape[-1] for value in byte_rows]
         packed = torch.cat(byte_rows, dim=-1)
-        restored = AscendDSAV41PCPImpl._gather_cache_rows(packed, metadata)
-        # A one-row split may be considered contiguous despite an unaligned
-        # storage offset or row stride. Materialize dense, aligned storage
-        # explicitly before reinterpreting bytes as BF16/FP16.
-        return tuple(
-            value.clone(memory_format=torch.contiguous_format).view(original.dtype)
-            for value, original in zip(restored.split(widths, dim=-1), components)
-        )
+        padded = packed.new_zeros((metadata.local_num_tokens_after_padding, packed.shape[1]))
+        padded[: packed.shape[0]].copy_(packed)
+        return get_pcp_group().all_gather(padded, dim=0)
 
     def forward(self, attn, positions, hidden_states, output=None):
         # Every layer has SWA metadata carrying the batch's PCP and prefill state.

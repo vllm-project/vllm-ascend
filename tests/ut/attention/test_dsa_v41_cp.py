@@ -910,6 +910,14 @@ def runtime(builders, monkeypatch):
             events.append("attention")
             return q.clone(), None
 
+        def publish(packet, restore, kv_slots, index_slots, caches):
+            restored = packet.index_select(0, restore)
+            widths = [cache.shape[-1] * cache.element_size() for cache in caches]
+            for fragment, cache, slots in zip(restored.split(widths, -1), caches, (kv_slots, index_slots, index_slots)):
+                values = fragment.clone(memory_format=torch.contiguous_format).view(cache.dtype)
+                dsa_v41.scatter_cache_sk(cache, slots, values)
+
+        monkeypatch.setattr(dsa_v41_cp, "publish_gathered_rows", publish)
         monkeypatch.setattr(torch.ops._C_ascend, "npu_scatter_nd_update_sk", scatter, raising=False)
         monkeypatch.setattr(torch.ops._C_ascend, "npu_sparse_flash_mla", attention, raising=False)
         monkeypatch.setattr(

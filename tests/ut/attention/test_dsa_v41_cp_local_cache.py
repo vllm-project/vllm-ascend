@@ -30,7 +30,16 @@ def _quantize(value, **kwargs):
 
 def _scatter(cache, slots, values):
     valid = slots[:, 0] >= 0
-    cache[slots[valid, 0].long()] = values[valid].to(cache.dtype)
+    cache[slots[valid, 0].long(), slots[valid, 1].long(), 0] = values[valid].to(cache.dtype)
+
+
+def _publish(packet, restore, kv_slots, index_slots, caches):
+    """Replace only the NPU publication boundary with exact CPU copies."""
+    restored = packet.index_select(0, restore)
+    widths = [cache.shape[-1] * cache.element_size() for cache in caches]
+    for fragment, cache, slots in zip(restored.split(widths, -1), caches, (kv_slots, index_slots, index_slots)):
+        values = fragment.clone(memory_format=torch.contiguous_format).view(cache.dtype)
+        _scatter(cache, slots, values)
 
 
 @pytest.mark.parametrize("world", [4, 8])
@@ -61,6 +70,7 @@ def test_local_cache_matches_global_reference(monkeypatch, world, ratio, layout,
     if graph_padding:
         slots = torch.cat((slots, torch.full((1, 2), -1)))
 
+    monkeypatch.setattr(dsa_v41_cp, "publish_gathered_rows", _publish)
     monkeypatch.setattr(dsa_v41.DeviceOperator, "apply_partial_rotary_inplace", _rotary)
     monkeypatch.setattr(dsa_v41_cp.v41, "scatter_cache_sk", _scatter)
     monkeypatch.setattr("vllm_ascend.models.deepseek_v41.indexer.scatter_cache_sk", _scatter)
@@ -73,11 +83,11 @@ def test_local_cache_matches_global_reference(monkeypatch, world, ratio, layout,
     indexer.k_norm = torch.nn.RMSNorm(4, eps=1e-6, dtype=torch.bfloat16)
 
     # Reference is the original global update, before moving any computation.
-    expected_k = torch.full((64, 4), -99, dtype=torch.int8)
-    expected_scale = torch.full((64, 1), -99, dtype=torch.float16)
+    expected_k = torch.full((64, 1, 1, 4), -99, dtype=torch.int8)
+    expected_scale = torch.full((64, 1, 1, 1), -99, dtype=torch.float16)
     indexer.k_cache = SimpleNamespace(kv_cache=(expected_k, expected_scale))
     indexer.update_keys(latent, slots[:count], cos, sin)
-    expected_kv = torch.full((64, 8), -99, dtype=torch.bfloat16)
+    expected_kv = torch.full((64, 1, 1, 8), -99, dtype=torch.bfloat16)
     rotated = latent.clone()
     _rotary(rotated.view(-1, 1, 8), cos, sin, start=6, end=8)
     _scatter(expected_kv, slots[:count], rotated)
@@ -100,11 +110,11 @@ def test_local_cache_matches_global_reference(monkeypatch, world, ratio, layout,
     )
     for rank, rows in enumerate(ids):
         # Strided destination planes must retain untouched rows and features.
-        k_backing = torch.full((64, 8), -99, dtype=torch.int8)
-        k_cache = k_backing[:, ::2]
-        scale_cache = torch.full((64, 2), -99, dtype=torch.float16)[:, ::2]
+        k_backing = torch.full((64, 1, 1, 8), -99, dtype=torch.int8)
+        k_cache = k_backing[..., :4]
+        scale_cache = torch.full((64, 1, 1, 2), -99, dtype=torch.float16)[..., :1]
         indexer.k_cache = SimpleNamespace(kv_cache=(k_cache, scale_cache))
-        kv_cache = torch.full((64, 16), -99, dtype=torch.bfloat16)[:, ::2]
+        kv_cache = torch.full((64, 1, 1, 16), -99, dtype=torch.bfloat16)[..., :8]
         attn = SimpleNamespace(
             indexer=indexer,
             compressor=torch.nn.Identity(),
@@ -150,7 +160,7 @@ def test_local_cache_matches_global_reference(monkeypatch, world, ratio, layout,
         torch.testing.assert_close(k_cache, expected_k, rtol=0, atol=0)
         torch.testing.assert_close(scale_cache, expected_scale, rtol=0, atol=0)
         torch.testing.assert_close(kv_cache, expected_kv, rtol=0, atol=0)
-        assert torch.all(k_backing[:, 1::2] == -99)
+        assert torch.all(k_backing[..., 4:] == -99)
 
 
 @pytest.mark.parametrize("width", [3, 128])
@@ -162,6 +172,6 @@ def test_cache_packet_preserves_bits(monkeypatch, width):
     group = Mock(side_effect=lambda value, dim: value)
     monkeypatch.setattr(dsa_v41_cp, "get_pcp_group", lambda: SimpleNamespace(all_gather=group))
     actual = dsa_v41_cp.AscendDSAV41PCPImpl._gather_compressed_cache_rows(latent, key, scale, metadata)
-    for restored, original in zip(actual, (latent, key, scale)):
-        torch.testing.assert_close(restored.view(torch.uint8), original.view(torch.uint8), rtol=0, atol=0)
+    expected = torch.cat([value.view(torch.uint8) for value in (latent, key, scale)], dim=-1)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     assert group.call_count == 1
