@@ -104,6 +104,7 @@ class LayerBatchBuilder:
         num_layers: int,
         group_id: int = 0,
         layer_byte_offset: int = 0,
+        layer_cache_tensors: list[list[torch.Tensor] | None] | None = None,
     ) -> None:
         self.page_size_bytes = page_size_bytes
         self.num_layers = num_layers
@@ -125,6 +126,17 @@ class LayerBatchBuilder:
         self._layer_cache_entry_offsets_np = np.asarray(layer_cache_entry_offsets, dtype=np.int64)
         self._block_ids_buf: np.ndarray | None = None
         self._block_gvas_buf: np.ndarray | None = None
+        self._layer_cache_tensors = layer_cache_tensors
+        self._can_d2d_dedup = (
+            layer_cache_tensors is not None
+            and len(layer_cache_tensors) == num_layers
+            and all(item is not None and len(item) > 0 for item in layer_cache_tensors)
+        )
+
+    def get_layer_cache_tensors(self, layer_id: int) -> list[torch.Tensor] | None:
+        if self._layer_cache_tensors is not None and 0 <= layer_id < len(self._layer_cache_tensors):
+            return self._layer_cache_tensors[layer_id]
+        return None
 
     def _ensure_buf(self, capacity: int) -> tuple[np.ndarray, np.ndarray]:
         if self._block_ids_buf is None or len(self._block_ids_buf) < capacity:
@@ -434,6 +446,39 @@ class LayerBatchBuilder:
                     if is_save:
                         seen_save_keys.add(last_block_key)
 
+        dup_src_list: list[int] | None = None
+        dup_dst_list: list[int] | None = None
+        dup_dependents: dict[int, list[int]] | None = None
+        if not is_save and len(task.block_ranges) > 1 and len(block_keys) > 1 and self._can_d2d_dedup:
+            primary_by_key: dict[str, tuple[int, int]] = {}
+            seen_dst: set[int] = set()
+            u_ids: list[int] = []
+            u_keys: list[str] = []
+            d_src: list[int] = []
+            d_dst: list[int] = []
+            d_dep: dict[int, list[int]] = {}
+            for bid, bkey in zip(block_ids, block_keys, strict=True):
+                found = primary_by_key.get(bkey)
+                if found is None:
+                    uidx = len(u_keys)
+                    primary_by_key[bkey] = (uidx, bid)
+                    u_ids.append(bid)
+                    u_keys.append(bkey)
+                    seen_dst.add(bid)
+                else:
+                    uidx, src_bid = found
+                    if bid != src_bid and bid not in seen_dst:
+                        seen_dst.add(bid)
+                        d_src.append(src_bid)
+                        d_dst.append(bid)
+                        d_dep.setdefault(uidx, []).append(bid)
+            if d_src:
+                block_ids = u_ids
+                block_keys = u_keys
+                dup_src_list = d_src
+                dup_dst_list = d_dst
+                dup_dependents = d_dep
+
         return SharedBlockData(
             block_ids_arr=np.asarray(block_ids, dtype=np.int64),
             block_gvas_arr=None,
@@ -441,6 +486,9 @@ class LayerBatchBuilder:
             req_ids=req_ids,
             is_last_chunks=is_last_chunks,
             load_keys=all_load_keys,
+            dup_src_list=dup_src_list,
+            dup_dst_list=dup_dst_list,
+            dup_dependents=dup_dependents,
         )
 
     def build_addrs(
@@ -857,6 +905,7 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         self._load_session_lock = load_session_lock or threading.Lock()
         self._active_load_indices: set[int] | None = None
         self._group_load_indices: dict[int, tuple[SharedBlockData, set[int] | None]] = {}
+        self._current_layer_caches: list[torch.Tensor] | None = None
         self.group_builders: list[LayerBatchBuilder] | None = group_builders
         if group_builders is not None:
             self.layer_batch_builder = group_builders[0]
@@ -900,6 +949,7 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
 
     def _handle_range_request(self, req_meta: LayerRangeReqMeta, shared: SharedBlockData) -> None:
         layer_id = req_meta.layer_id
+        layer_caches = getattr(self, "_current_layer_caches", None)
         if self._active_load_indices is None or layer_id == 0:
             self._active_load_indices = set(range(len(req_meta.keys)))
         assert self._active_load_indices is not None
@@ -939,7 +989,45 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
             failed_indices = [index for index, result in zip(active_indices, results, strict=True) if result < 0]
             if failed_indices:
                 self._mark_invalid_range_indices(req_meta, failed_indices)
+                if shared.dup_dependents:
+                    with self._invalid_block_ids_lock:
+                        for failed_idx in failed_indices:
+                            self._invalid_block_ids.update(shared.dup_dependents.get(failed_idx, ()))
                 self._active_load_indices.difference_update(failed_indices)
+            if shared.dup_src_list and shared.dup_dst_list and layer_caches:
+                dev = layer_caches[0].device
+                if len(self._active_load_indices) == len(req_meta.keys):
+                    if shared.dup_src_npu is None or shared.dup_dst_npu is None:
+                        shared.dup_src_npu = torch.tensor(shared.dup_src_list, dtype=torch.long, device=dev)
+                        shared.dup_dst_npu = torch.tensor(shared.dup_dst_list, dtype=torch.long, device=dev)
+                    src_idx: torch.Tensor | None = shared.dup_src_npu
+                    dst_idx: torch.Tensor | None = shared.dup_dst_npu
+                else:
+                    valid_primary = {req_meta.block_ids[idx] for idx in self._active_load_indices}
+                    pairs = [
+                        (src_id, dst_id)
+                        for src_id, dst_id in zip(shared.dup_src_list, shared.dup_dst_list, strict=True)
+                        if src_id in valid_primary
+                    ]
+                    if pairs:
+                        src_idx = torch.tensor([p[0] for p in pairs], dtype=torch.long, device=dev)
+                        dst_idx = torch.tensor([p[1] for p in pairs], dtype=torch.long, device=dev)
+                    else:
+                        src_idx = None
+                        dst_idx = None
+                if src_idx is not None and dst_idx is not None:
+                    if dev.type == "npu":
+                        d2d_stream = getattr(self, "_d2d_stream", None)
+                        if d2d_stream is None:
+                            d2d_stream = torch.npu.Stream(device=dev)
+                            self._d2d_stream = d2d_stream
+                        with torch.npu.stream(d2d_stream):
+                            for cache_tensor in layer_caches:
+                                cache_tensor[dst_idx] = cache_tensor[src_idx]
+                        d2d_stream.synchronize()
+                    else:
+                        for cache_tensor in layer_caches:
+                            cache_tensor[dst_idx] = cache_tensor[src_idx]
 
         if layer_id == self.final_layer_id:
             for req_id, is_last_chunk in zip(req_meta.req_ids, shared.is_last_chunks, strict=True):
@@ -986,7 +1074,15 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
                 # Resident and shared layers can select different requests within one group.
                 previous = self._group_load_indices.get(task.group_id)
                 self._active_load_indices = previous[1] if previous is not None and previous[0] is shared else None
-                self._handle_range_request(req_meta, shared)
+                self._current_layer_caches = (
+                    builder.get_layer_cache_tensors(task.layer_idx_in_group)
+                    if shared.dup_src_list and shared.dup_dst_list
+                    else None
+                )
+                try:
+                    self._handle_range_request(req_meta, shared)
+                finally:
+                    self._current_layer_caches = None
                 if task.final_group_layer:
                     self._group_load_indices.pop(task.group_id, None)
                 else:

@@ -436,6 +436,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                     group_num_layers,
                     group_id=group_id,
                     layer_byte_offset=layer_byte_offset,
+                    layer_cache_tensors=getattr(self, "group_layer_cache_tensors", {}).get(group_id),
                 )
             )
         return builders

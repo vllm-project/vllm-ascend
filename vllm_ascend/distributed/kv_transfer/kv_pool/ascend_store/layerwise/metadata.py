@@ -156,6 +156,11 @@ class SharedBlockData:
     block_keys: list[str] | None = None
     save_keys: list[str] = field(default_factory=list)
     load_keys: list[str] = field(default_factory=list)
+    dup_src_list: list[int] | None = None
+    dup_dst_list: list[int] | None = None
+    dup_dependents: dict[int, list[int]] | None = None
+    dup_src_npu: torch.Tensor | None = None
+    dup_dst_npu: torch.Tensor | None = None
 
 
 @dataclass

@@ -672,11 +672,13 @@ class BaseKVPoolWorker(ABC):
             layer_names_by_physical.setdefault(phys, []).append(layer_name)
 
         layer_cache_entry_offsets = [0]
+        group_layers_tensors: list[list[torch.Tensor] | None] = []
         for phys in sorted(layer_names_by_physical):
             if getattr(self, "use_kvpp", False):
                 self.physical_layer_to_group_layers.setdefault(phys, []).append(
                     (group_id, len(layer_cache_entry_offsets) - 1)
                 )
+            layer_tensors: list[torch.Tensor] | None = []
             for layer_name in sorted(layer_names_by_physical[phys]):
                 cache_or_caches = self.kv_caches[layer_name]
                 caches = self._as_cache_tuple(cache_or_caches)
@@ -686,6 +688,24 @@ class BaseKVPoolWorker(ABC):
                     if combined is not None
                     else [self._get_cache_transfer_segments(cache, num_blocks=num_blocks) for cache in caches]
                 )
+                if combined is not None:
+                    layer_tensors = None
+                elif layer_tensors is not None:
+                    for cache, segs in zip(caches, cache_segments):
+                        if (
+                            isinstance(cache, torch.Tensor)
+                            and len(segs) == 1
+                            and cache.ndim >= 1
+                            and cache.shape[0] > 0
+                            and segs[0][0] == cache.data_ptr()
+                            and segs[0][2] == cache.stride(0) * cache.element_size()
+                            and segs[0][1] == cache[0].numel() * cache.element_size()
+                            and cache[0].is_contiguous()
+                        ):
+                            layer_tensors.append(cache)
+                        else:
+                            layer_tensors = None
+                            break
                 for segments in cache_segments:
                     for segment_index, (base_addr, block_len, block_stride) in enumerate(segments):
                         group_cache_entry_segments.append((segment_index, len(segments)))
@@ -700,7 +720,10 @@ class BaseKVPoolWorker(ABC):
                         2 * (caches[0].shape[0] // (num_blocks or self.num_blocks)),
                         len(combined),
                     )
+            group_layers_tensors.append(layer_tensors)
             layer_cache_entry_offsets.append(len(group_addrs))
+        if hasattr(self, "group_layer_cache_tensors"):
+            self.group_layer_cache_tensors[group_id] = group_layers_tensors
         self.group_kv_caches_base_addr[group_id] = group_addrs
         self.group_block_len[group_id] = group_block_lens
         self.group_block_stride[group_id] = group_block_strides
@@ -836,6 +859,7 @@ class BaseKVPoolWorker(ABC):
         self.group_block_stride: dict[int, list[int]] = {}
         self.group_layer_cache_entry_offsets: dict[int, list[int]] = {}
         self.group_cache_entry_segments: dict[int, list[tuple[int, int]]] = {}
+        self.group_layer_cache_tensors: dict[int, list[list[torch.Tensor] | None]] = {}
         self.kv_caches = kv_caches
         if self.use_kvpp:
             self.physical_layer_to_group_layers.clear()
