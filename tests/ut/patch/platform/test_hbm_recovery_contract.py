@@ -128,16 +128,17 @@ def test_find_decode_transport_after_dummy_failure(pooled, wrapped):
 
 
 @pytest.mark.parametrize("release_fails", [False, True])
-def test_only_affected_dp_rebuilds_all_transports(agree, release_fails):
+@pytest.mark.parametrize("has_uce", [False, True])
+def test_retry_rebuilds_all_transports_but_only_resets_affected_dp(agree, release_fails, has_uce):
     prepare = load_method(
-        "vllm_ascend/worker/sentinel/npu_worker_sentinel.py", "WorkerSentinel", "_prepare_dp_transfers"
+        "vllm_ascend/worker/sentinel/npu_worker_sentinel.py", "WorkerSentinel", "_prepare_retry_transfers"
     )
     prepare.__globals__.update(json=json, torch=torch, _agree_retry=agree)
     store = torch.distributed.HashStore()
     members = ["0/0", "0/1", "1/0", "1/1"]
-    # Only DP0/rank0 has a local UCE; DP0/rank1 must also rebuild its transport.
+    # Every participant rebuilds transfers; prefix reset remains DP-local.
     for key in members:
-        store.set(key, json.dumps((key == "0/0", True)))
+        store.set(key, json.dumps((has_uce and key == "0/0", True)))
     workers = [NS(prefix_reset_required=False, _release_kv_transfer_resources=Mock()) for _ in members]
     if release_fails:
         workers[1]._release_kv_transfer_resources.side_effect = RuntimeError("release failed")
@@ -152,5 +153,5 @@ def test_only_affected_dp_rebuilds_all_transports(agree, release_fails):
                     future.result()
             else:
                 future.result()
-    assert [worker.prefix_reset_required for worker in workers] == [True, True, False, False]
-    assert [worker._release_kv_transfer_resources.call_count for worker in workers] == [1, 1, 0, 0]
+    assert [worker.prefix_reset_required for worker in workers] == [has_uce, has_uce, False, False]
+    assert [worker._release_kv_transfer_resources.call_count for worker in workers] == [1, 1, 1, 1]

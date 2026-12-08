@@ -64,16 +64,10 @@ def test_recovery_stage_order(retry_worker, mode):
 
     sentinel._prepare_retry.side_effect = prepare
     sentinel.retry(NS(instruction="scale_down" if mode == "scale_down" else "retry", request_id="round"))
-    assert events == (
-        ["reset", "groups"]
-        if mode == "scale_down"
-        else ["prepare", "reset", "groups"] + (["transfers"] if mode == "hbm" else [])
-    )
+    assert events == (["reset", "groups"] if mode == "scale_down" else ["prepare", "reset", "groups", "transfers"])
     if mode == "scale_down":
         sentinel._prepare_retry.assert_not_called()
         sentinel._release_kv_transfer_resources.assert_not_called()
-        sentinel._restore_kv_connector_after_retry.assert_not_called()
-    if mode != "hbm":
         sentinel._restore_kv_connector_after_retry.assert_not_called()
     assert sentinel.fault_info is None
     assert not sentinel.worker_faulted and not sentinel._recovery_in_progress
@@ -163,10 +157,7 @@ def test_retry_classifies_before_device_reset(decision):
     sentinel._prepare_retry(request)
     ns["classify_uce_after_stop"].assert_called_once()
     assert sentinel.prefix_reset_required is (decision == b"kv")
-    if decision == b"kv":
-        sentinel._release_kv_transfer_resources.assert_called_once_with(60)
-    else:
-        sentinel._release_kv_transfer_resources.assert_not_called()
+    sentinel._release_kv_transfer_resources.assert_called_once_with(60)
     ns["torch_npu"].npu.stop_device.assert_called_once_with(0)
     ns["torch_npu"].npu.restart_device.assert_not_called()
     sentinel.reset_device()

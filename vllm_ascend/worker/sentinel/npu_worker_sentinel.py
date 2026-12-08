@@ -344,7 +344,7 @@ class WorkerSentinel(GPUWorkerSentinel):
             # Publish mask and buffer cleanup before graph replay on another stream.
             torch.npu.synchronize()
         logger.info("[FT] Recovery groups rebuilt: request_id=%s rank=%s", ft_request.request_id, self.worker.rank)
-        if is_retry and self.prefix_reset_required:
+        if is_retry:
             self._restore_kv_connector_after_retry()
         self._complete_worker_recovery(ft_request.request_id)
 
@@ -395,17 +395,15 @@ class WorkerSentinel(GPUWorkerSentinel):
             raise HbmUceUnrecoverableFault("Non-KV UCE repair completed; engine restart required")
         if decision not in (b"normal", b"kv"):
             raise RuntimeError(f"HBM retry classification failed: {decision.decode()}")
-        if decision == b"kv":
-            self._prepare_dp_transfers(store, dp_rank, local_size, rank_key, members, timeout)
+        self._prepare_retry_transfers(store, dp_rank, local_size, rank_key, members, timeout)
 
-    def _prepare_dp_transfers(self, store, dp_rank, local_size, rank_key, members, timeout) -> None:
-        """Release transfers on every worker of an affected DP before any rank restarts."""
+    def _prepare_retry_transfers(self, store, dp_rank, local_size, rank_key, members, timeout) -> None:
+        """Release transfers on every retry participant before any rank restarts."""
         reports = store.multi_get([f"{dp_rank}/{rank}" for rank in range(local_size)])
         self.prefix_reset_required = any(json.loads(report)[0] for report in reports)
         ready_store = torch.distributed.PrefixStore("transfers/", store)
         try:
-            if self.prefix_reset_required:
-                self._release_kv_transfer_resources(timeout.total_seconds())
+            self._release_kv_transfer_resources(timeout.total_seconds())
         except Exception as exc:
             ready_store.compare_set("decision", "", f"Worker {rank_key}: {exc}")
             raise
