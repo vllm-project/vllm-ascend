@@ -762,9 +762,9 @@ def test_layer_norm_fwd_npu_rejects_invalid_group_size():
 @torch.inference_mode()
 def test_grouped_adaptive_base_distinct_parameters(is_rms_norm, norm_before_gate, monkeypatch):
     """Grouped N192 must use BASE16 and preserve distinct group parameters/stats."""
-    qualified_ub = get_ub_size_bytes(require_known_capacity=True)
-    if qualified_ub is None or qualified_ub < 192 * 1024:
-        pytest.skip("Requires qualified UB capacity of at least 192 KiB")
+    ub_bytes = get_ub_size_bytes()
+    if ub_bytes < 192 * 1024:
+        pytest.skip("Requires UB capacity of at least 192 KiB")
     torch.manual_seed(42)
     rows, group_size, groups = 60, 192, 2
     columns = groups * group_size

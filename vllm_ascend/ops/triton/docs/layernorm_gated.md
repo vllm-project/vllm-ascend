@@ -35,8 +35,8 @@
 
 - Input `x` is `[M,N]` with positive `M` and `N_group`; `N` must be divisible by `group_size`. `group_size=None` normalizes the full row. Define `G=N/N_group`; `weight` and optional `bias` have shape `[N]`, and optional `z` and `out` match `x`. All tensors require unit last-dimension stride.
 - Optimized paths share fp16/bf16/fp32 activation qualification: `x`, optional `z` and `out` have the same dtype. Weight and bias each independently use that dtype or fp32. Device compatibility and non-overlapping output storage are caller preconditions; supplied `out` is overwritten and reused, while inputs and parameters remain unchanged.
-- Adaptive BASE supports one or more groups; HOIST requires one group. Both require a known positive vector-core count `P`, qualified UB capacity of at least 192 KiB, and signed 32-bit offsets including padded lanes and actual row strides. Other inputs retain BASE/BM64 and its upstream resource limitations. BASE also retains the `65536 / element_size` feature-width guard.
-- Adaptive routes consume properties cached by the worker's existing `init_device_properties_triton()`. The wrapper uses the existing getters' optional read modes: uninitialized properties or an unqualified compatibility default retain BASE/BM64. Valid driver capacity takes precedence; when unavailable, the existing 192 KiB default can qualify only after runtime hardware validation confirms A2/A3. Default capacity is not reported as detected. Other callers' default getter behavior is unchanged. The wrapper adds no device initialization, synchronization, host/device copies or global configuration changes. All calls reuse the same cached property reads.
+- Adaptive BASE supports one or more groups; HOIST requires one group. Both require a known positive vector-core count `P`, UB capacity of at least 192 KiB, and signed 32-bit offsets including padded lanes and actual row strides. Other inputs retain BASE/BM64 and its upstream resource limitations. BASE also retains the `65536 / element_size` feature-width guard.
+- In the NPU branch, the wrapper calls the existing `init_device_properties_triton()` before the no-argument P/UB getters. The first standalone call queries device properties; initialized workers and repeated calls reuse the existing cache. UB uses the shared getter's existing detection/default behavior, including its 192 KiB compatibility default. This operator does not track UB provenance or add hardware-family validation. Invalid property/core queries retain the initializer's errors; there is no silent fallback from initialization failure. No explicit synchronization, tensor copies or global configuration changes are added by the wrapper.
 - Statistics are fp32 in group-major layout `group*M+row`; RMSNorm returns `mean=None`. Use finite floating inputs and positive finite `eps`. This module has no backward implementation.
 
 ## Adaptive row tiles
@@ -55,14 +55,14 @@ Coefficients represent live intermediates and buffer reuse, calibrated against c
 
 For example, BF16 RMSNorm with post-gating and no bias yields BASE/BM16 and HOIST/BM8 at BN512. At BN8192, gated BF16 RMSNorm has no fitting HOIST candidate, while lighter no-gate/no-bias modes can use HOIST/BM1.
 
-For one group, select HOIST when available and `ceil(M/HOIST_BM)/P >= 0.25`, otherwise BASE. Grouped inputs always use BASE, with per-group resource sizing and signed 32-bit checks covering group offsets and group-major statistics. HOIST launches `min(P, ceil(M/HOIST_BM))` programs and uses that grid size as its loop stride. The BM caps and shared quarter-wave cutoff are empirical performance choices; below one wave this ratio is a wave fraction, not iterations per active program. Constants and the estimate are defined in `layernorm_gated_dispatch.py`.
+For one group, select HOIST when available and `ceil(M/HOIST_BM)/P >= 0.25`, otherwise BASE. Grouped inputs always use BASE, with per-group resource sizing and signed 32-bit checks covering group offsets and group-major statistics. HOIST launches `min(P, ceil(M/HOIST_BM))` programs and uses that grid size as its loop stride. The BM caps and shared quarter-wave cutoff are empirical performance choices; below one wave this ratio is a wave fraction, not iterations per active program. The scalar selector, constants and estimate are colocated with the kernels in `layernorm_gated.py`.
 
 ## Origin and Differences
 
 - **Origin**: Adapted from Flash Linear Attention's gated LayerNorm and the Triton LayerNorm tutorial; see the source header.
 - **Differences**:
     - Reuses the BASE kernel with adaptive row tiles and adds persistent HOIST execution for parameter reuse.
-    - Uses existing initialized device-property getters, preserving the public signature, activation aliases and statistics layout.
+    - Uses the existing cached device initializer and getters, preserving the public signature, activation aliases and statistics layout.
     - Both LayerNorm kernels explicitly clear padded columns before the mean reduction, including after pre-gating.
 
 ## Test Cases
@@ -84,7 +84,7 @@ TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 -m unittest discover -s tests/ut/ops -p 
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_layernorm_gated.py
 ```
 
-Reported B3 public-wrapper checks pass the numerical criteria and expected launches, including model-selected BASE/HOIST through BN8192. Full-width N8192 and column-tail N4097 cases include no-gate/no-bias HOIST/BM1 in all three activation dtypes. Compile-only checks are separate from device numerics; performance measurements retain their tested-source attribution.
+Previously tested B3 public-wrapper checks pass the numerical criteria and expected launches, including model-selected BASE/HOIST through BN8192. Full-width N8192 and column-tail N4097 cases include no-gate/no-bias HOIST/BM1 in all three activation dtypes. Compile-only checks are separate from device numerics; performance measurements retain their tested-source attribution. The subsequent selector colocation and first-call initialization change have passed CPU checks; their finite B3 regression is pending. The two kernel bodies and selector rules are unchanged.
 
 The finite model regression uses Qwen3.5-4B BF16/TP1 on B3 with v0.30.0, against the unmodified image implementation. Greedy outputs match token-for-token on the first 16 GSM8K test samples (zero-shot, thinking disabled, temperature 0, seed 0): all requests stop without truncation. This fixed-subset equivalence is the proposed model-regression criterion; benchmark scoring has not been performed. Limited eager and FULL_DECODE_ONLY model timing comparisons do not establish a stable end-to-end speedup.
 
