@@ -224,45 +224,44 @@ def test_mixed_qsa_cache_keeps_c8_stride_and_private_bf16_pages(monkeypatch) -> 
         _allocate_mrv2_kv_cache(config, monkeypatch)
 
 
-def test_mxfp8_owner_and_reassigned_page_v_scale_restore(monkeypatch) -> None:
-    from vllm_ascend.attention.attention_c8_mxfp import fill_mxfp_v_scale_cache
+@pytest.mark.parametrize("head_dim", [192, 256])
+def test_mxfp8_v_scale_bind_reload_and_wake(monkeypatch, head_dim):
     from vllm_ascend.worker.v2.model_runner import NPUModelRunner
-    from vllm_ascend.worker.v2.utils import C8KVBlockZeroer
 
     monkeypatch.setattr(qsa.upstream_qsa.Qwen4ExpQSAAttention, "process_weights_after_loading", lambda self: None)
-    owner, _ = _make_qsa(monkeypatch)
+    owner, _ = _make_qsa(monkeypatch, head_dim=head_dim)
     with pytest.raises(ValueError, match="static E8M0"):
         owner.process_weights_after_loading()
-    owner.attn.v_cache_scale.data.fill_(127)
+    scale = owner.attn.v_cache_scale
+    channels = (torch.arange(head_dim) % 8 + 120).to(torch.uint8)
+    scale.copy_(channels)
     owner.process_weights_after_loading()
-    cache = torch.empty(6, 2, 1, 512, dtype=torch.uint8)
+    cache = torch.empty(6, 2, 1, head_dim * 2, dtype=torch.uint8)
+    expected = channels.repeat_interleave(2).expand_as(cache)
     owner.bind_kv_cache((torch.empty(1), torch.empty(1), torch.empty(1), cache))
-    runner = SimpleNamespace(
-        kv_cache_config=SimpleNamespace(num_blocks=3),
-        compilation_config=SimpleNamespace(static_forward_context={"gbsa": owner}),
-    )
-    NPUModelRunner._fill_c8_mxfp_v_scale_caches(cast(Any, runner))
+    assert torch.equal(cache, expected)
+    runner = NPUModelRunner.__new__(NPUModelRunner)
+    runner.kv_cache_config = SimpleNamespace(num_blocks=3)
+    runner.compilation_config = SimpleNamespace(static_forward_context={"gbsa": owner})
+    runner._fill_c8_mxfp_v_scale_caches()
+    assert not runner._c8_mxfp_v_scale_caches[0].refill_on_reuse
     reciprocal = owner.v_cache_scale_reciprocal
-    assert torch.all(reciprocal == 1)
-    owner.attn.v_cache_scale.data.fill_(128)
-    owner.process_weights_after_loading()
+    before = reciprocal.clone()
+    scale.add_(1)
+    runner.refresh_c8_mxfp_v_scale_cpu_copies(kv_resident=True)
     assert reciprocal.data_ptr() == owner.v_cache_scale_reciprocal.data_ptr()
-    assert torch.all(reciprocal == 0.5)
-    NPUModelRunner.refresh_c8_mxfp_v_scale_cpu_copies(cast(Any, runner), kv_resident=True)
-    assert torch.all(cache == 128)
-    cache.zero_()
-    C8KVBlockZeroer(cast(Any, None), runner._c8_mxfp_v_scale_caches, fill_mxfp_v_scale_cache).zero_block_ids([1])
-    assert torch.all(cache[2:4] == 128)
-    assert torch.count_nonzero(cache) == cache[2:4].numel()
-    cache.zero_()
+    assert torch.equal(reciprocal, before / 2)
+    assert torch.equal(cache, expected + 1)
+
     # A weights-only wake must defer page writes until the KV pool is mapped.
-    owner.attn.v_cache_scale.data.fill_(127)
-    NPUModelRunner.refresh_c8_mxfp_v_scale_cpu_copies(cast(Any, runner), kv_resident=False)
-    assert torch.all(reciprocal == 1)
+    cache.zero_()
+    scale.copy_(channels)
+    runner.refresh_c8_mxfp_v_scale_cpu_copies(kv_resident=False)
+    assert torch.equal(reciprocal, before)
     assert torch.count_nonzero(cache) == 0
-    owner.attn.v_cache_scale.data.zero_()
-    NPUModelRunner.restore_c8_mxfp_v_scale_caches(cast(Any, runner))
-    assert torch.all(cache == 127)
+    scale.zero_()
+    runner.restore_c8_mxfp_v_scale_caches()
+    assert torch.equal(cache, expected)
 
 
 def test_prefill_reuses_union_layout_only_for_request_supersets(monkeypatch):
