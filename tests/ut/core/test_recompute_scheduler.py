@@ -16,7 +16,7 @@ from tests.ut.kv_offload.utils import create_model_runner_output, create_request
 from vllm_ascend.ascend_config import FinegrainedTPConfig
 from vllm_ascend.core import encoder_cache
 from vllm_ascend.core.dyntra_lb_scheduler import DyntraLBPolicyMixin
-from vllm_ascend.core.encoder_cache import _normalize_encoder_schedule_result, allocate_encoder_inputs
+from vllm_ascend.core.encoder_cache import allocate_encoder_inputs, plan_encoder_inputs
 from vllm_ascend.core.recompute_scheduler import (
     AsyncDyntraLBRecomputeScheduler,
     AsyncRecomputeScheduler,
@@ -426,9 +426,6 @@ def _capture_recompute_encoder_refs(scheduler, request, captured):
     return patch.object(scheduler, "_update_after_schedule", side_effect=record)
 
 
-@pytest.mark.skipif(
-    not hasattr(Scheduler, "_allocate_encoder_inputs"), reason="Requires the main duplicate-reference API"
-)
 def test_waiting_multimodal_duplicate_cache_tracking():
     scheduler = _make_mm_recompute_scheduler()
     scheduler.max_num_scheduled_tokens = 8
@@ -453,9 +450,6 @@ def test_waiting_multimodal_duplicate_cache_tracking():
     manager._check_invariant()
 
 
-@pytest.mark.skipif(
-    not hasattr(Scheduler, "_allocate_encoder_inputs"), reason="Requires the main duplicate-reference API"
-)
 def test_running_multimodal_duplicate_cache_tracking():
     scheduler = _make_mm_recompute_scheduler()
     scheduler.max_num_scheduled_tokens = 2
@@ -489,44 +483,49 @@ def test_running_multimodal_duplicate_cache_tracking():
     manager._check_invariant()
 
 
-@pytest.mark.parametrize("result", [([1], 8, 16, [2]), ([1], 8, 16, [2], [3])])
-def test_normalize_encoder_schedule_result_preserves_contract(result):
-    normalized = _normalize_encoder_schedule_result(result)
-    assert normalized[:4] == result[:4]
-    assert normalized[4] == (result[4] if len(result) == 5 else [])
-    if len(result) == 5:
-        assert normalized is result
+@pytest.mark.parametrize("release", [True, False])
+def test_encoder_plan_preserves_duplicate_inputs_and_evictions(monkeypatch, release):
+    monkeypatch.setattr(encoder_cache, "vllm_version_is", lambda _: release)
+    scheduler = MagicMock()
+    request = SimpleNamespace(request_id="mm")
+    planned = ([1], 8, 16, [2], [3])
+    evictions = [("old", 2)]
+    if release:
+        scheduler._try_schedule_encoder_inputs.return_value = planned
+    else:
+        scheduler._plan_encoder_inputs = MagicMock(return_value=(*planned, evictions))
+    result = plan_encoder_inputs(scheduler, request, 0, 8, 16, 1)
+    assert result == (*planned, [] if release else evictions)
 
 
 @pytest.mark.parametrize("with_connector", [False, True])
-def test_release_encoder_allocation_preserves_notifications(monkeypatch, with_connector):
-    monkeypatch.setattr(encoder_cache, "vllm_version_is", lambda _: True)
-    monkeypatch.setattr(Scheduler, "_allocate_encoder_inputs", None, raising=False)
+def test_encoder_allocation_preserves_notifications(with_connector):
     scheduler = RecomputeScheduler.__new__(RecomputeScheduler)
     scheduler.encoder_cache_manager = MagicMock()
     scheduler.ec_connector = MagicMock() if with_connector else None
     request = SimpleNamespace(request_id="mm")
 
-    allocate_encoder_inputs(scheduler, request, [0], [2], [], [])
+    allocate_encoder_inputs(scheduler, request, [0], [2], [3], [])
 
-    assert scheduler.encoder_cache_manager.allocate.call_args_list == [call(request, 0), call(request, 2)]
-    if scheduler.ec_connector is not None:
-        assert scheduler.ec_connector.update_state_after_alloc.call_args_list == [call(request, 0), call(request, 2)]
+    scheduler.encoder_cache_manager.check_and_update_cache.assert_called_once_with(request, 3)
+    if vllm_version_is("0.34.0"):
+        assert scheduler.encoder_cache_manager.allocate.call_args_list == [call(request, 0), call(request, 2)]
+        if scheduler.ec_connector is not None:
+            assert scheduler.ec_connector.update_state_after_alloc.call_args_list == [
+                call(request, 0),
+                call(request, 2),
+            ]
+    else:
+        assert scheduler.encoder_cache_manager.allocate.call_args_list == [call(request, 2), call(request, 0)]
+        if scheduler.ec_connector is not None:
+            assert scheduler.ec_connector.on_encoder_cache_allocated.call_args_list == [
+                call(request, 2, external_load=True),
+                call(request, 0, external_load=False),
+            ]
 
 
 @pytest.mark.parametrize("running", [False, True])
-def test_release_encoder_contract_in_both_schedule_paths(monkeypatch, running):
-    monkeypatch.setattr(encoder_cache, "vllm_version_is", lambda _: True)
-    original_schedule = Scheduler._try_schedule_encoder_inputs
-
-    def release_schedule(*args, **kwargs):
-        result = original_schedule(*args, **kwargs)
-        if len(result) == 5:
-            assert result[4] == []
-        return result[:4]
-
-    monkeypatch.setattr(Scheduler, "_try_schedule_encoder_inputs", release_schedule)
-    monkeypatch.setattr(Scheduler, "_allocate_encoder_inputs", None, raising=False)
+def test_encoder_contract_in_both_schedule_paths(running):
     scheduler = _make_mm_recompute_scheduler()
     scheduler.max_num_scheduled_tokens = 2 if running else 8
     request = make_mm_request("mm", [("first", [True, True]), ("second", [True, True])])

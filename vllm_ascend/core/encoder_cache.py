@@ -8,14 +8,6 @@ from vllm.v1.request import Request
 from vllm_ascend.utils import vllm_version_is
 
 
-def _normalize_encoder_schedule_result(
-    result: tuple[list[int], int, int, list[int]] | tuple[list[int], int, int, list[int], list[int]],
-) -> tuple[list[int], int, int, list[int], list[int]]:
-    if len(result) == 4:
-        return (*result, [])
-    return result
-
-
 def plan_encoder_inputs(
     scheduler: Scheduler,
     request: Request,
@@ -32,7 +24,7 @@ def plan_encoder_inputs(
             encoder_compute_budget,
             shift_computed_tokens=shift_computed_tokens,
         )
-        return (*_normalize_encoder_schedule_result(result), [])
+        return (*result, [])
     return scheduler._plan_encoder_inputs(
         request,
         num_computed_tokens,
@@ -66,16 +58,7 @@ def allocate_encoder_inputs(
         )
         return
 
-    input_ids = local_input_ids + external_load_ids
-    legacy_allocate = getattr(scheduler, "_allocate_encoder_inputs", None)
-    if legacy_allocate is not None:
-        legacy_allocate(request, input_ids, duplicate_input_ids)
-        return
-    # Preserve RecomputeScheduler's compatibility with the older release API.
-    for input_id in input_ids:
-        scheduler.encoder_cache_manager.allocate(request, input_id)
-        if scheduler.ec_connector is not None:
-            scheduler.ec_connector.update_state_after_alloc(request, input_id)
+    scheduler._allocate_encoder_inputs(request, local_input_ids + external_load_ids, duplicate_input_ids)
 
 
 def build_encoder_connector_meta(scheduler: Scheduler, scheduler_output: SchedulerOutput) -> None:
