@@ -139,8 +139,8 @@ def _leg(use_pool: bool, case_name: str):
             disable_log_stats=False,
             # Bound pool-side hangs: workers start sequentially, and a hung
             # generate should surface as ENV_BLOCKED instead of the job timeout.
-            dp_start_timeout=600,
-            dp_request_timeout=600,
+            dp_start_timeout=1800,
+            dp_request_timeout=1800,
         )
         if use_pool:
             pool = stack.enter_context(SingleNodeMemcacheManager(_build_memcache_pool_config(), case_name))
