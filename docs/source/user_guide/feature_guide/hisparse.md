@@ -84,10 +84,10 @@ AIV Host-memory mapping. The SDK must include the A3 AccOffload extension.
 If the extension is missing, source the CANN environment and build it with
 `mfcli kernel install --soc-version A3`.
 
-When serving 1M-token contexts with HiSparse on A3 servers with 2 TB of host
-DRAM, upgrade to BIOS 32.85 or a later version supported by your server model,
-then enable `MSD Base Address Adjust` to make more host memory accessible to
-HiSparse over HCCS. See
+When serving 1M-token contexts with HiSparse on A3 servers with 1 TB or 2 TB
+of host DRAM, upgrade to BIOS 32.85 or a later version supported by your
+server model, then enable `MSD Base Address Adjust` to make more host memory
+accessible to HiSparse over HCCS. See
 [Expanding usable memory on A3](https://memcache-rtd.readthedocs.io/zh-cn/latest/user_guide/deployment_guide/MemCache%E6%89%A9%E5%A4%A7A3%E5%8F%AF%E7%94%A8%E5%86%85%E5%AD%98%E7%A9%BA%E9%97%B4/)
 for the firmware and setup steps.
 
