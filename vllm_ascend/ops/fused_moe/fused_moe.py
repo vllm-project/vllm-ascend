@@ -362,13 +362,16 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
 
         # A native transform may accumulate the shared output in its epilogue.
         if shared_output is not None and getattr(self.routed_output_transform, "accumulates_residual", False):
-            return self.apply_routed_output_transform(fused_output, residual=shared_output)
+            result = self.apply_routed_output_transform(fused_output, residual=shared_output)
+        else:
+            fused_output = self.apply_routed_output_transform(fused_output)
+            result = (
+                fused_output
+                if shared_output is None
+                else self._combine_shared_and_routed_output(shared_output, fused_output)
+            )
 
-        fused_output = self.apply_routed_output_transform(fused_output)
-
-        if shared_output is not None:
-            return self._combine_shared_and_routed_output(shared_output, fused_output)
-        return fused_output
+        return result
 
     def _combine_shared_and_routed_output(
         self,
