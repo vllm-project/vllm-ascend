@@ -117,6 +117,7 @@ _V2_EPLB_CONFIG_FIELDS = frozenset({"load_collection_phase", "mode", "expert_pla
 _V2_STAIR_CONFIG_FIELDS = frozenset(StairConfig.__dataclass_fields__)
 
 _DEVICE_VISIBILITY_ENV_VAR = "ASCEND_RT_VISIBLE_DEVICES"
+_ACTIVATION_QUANT_DECODE_MAX_TOKENS = 128
 
 
 def _split_visible_devices(value: str) -> list[str]:
@@ -1670,6 +1671,8 @@ def _update_compilation_modes(vllm_config: VllmConfig, ascend_config: AscendConf
     from vllm.config import CompilationMode
     from vllm.config.compilation import CUDAGraphMode
 
+    _add_activation_quant_decode_split(vllm_config)
+
     compilation_config = vllm_config.compilation_config
     model_config = vllm_config.model_config
     additional_config = vllm_config.additional_config
@@ -1875,6 +1878,36 @@ def _setup_compile_backend(
         additional_config["ascend_compilation_config"]["enable_npugraph_ex"] = False
         additional_config["ascend_compilation_config"]["enable_static_kernel"] = False
         additional_config["ascend_compilation_config"]["enable_super_kernel"] = False
+
+
+def _add_activation_quant_decode_split(vllm_config: VllmConfig) -> None:
+    """Give the activation-quant pass a decode-only compile range.
+
+    The fused QMM/dequant/SwiGLU/quant path is profitable for small decode
+    batches and is intentionally not selected for prefill-sized graphs. The
+    upstream compilation range defaults to the full scheduler budget, so add
+    the existing compile-range split without introducing another user switch.
+    """
+
+    if not vllm_config.model_config:
+        return
+    if getattr(vllm_config.model_config, "quantization", None) != ASCEND_QUANTIZATION_METHOD:
+        return
+    if getattr(vllm_config.model_config, "dtype", None) != torch.bfloat16:
+        return
+
+    compilation_config = vllm_config.compilation_config
+    pass_config = getattr(compilation_config, "pass_config", None)
+    if getattr(pass_config, "fuse_act_quant", False) is not True:
+        return
+
+    max_tokens = getattr(vllm_config.scheduler_config, "max_num_batched_tokens", None)
+    if not isinstance(max_tokens, int) or max_tokens <= _ACTIVATION_QUANT_DECODE_MAX_TOKENS:
+        return
+
+    endpoints = list(getattr(compilation_config, "compile_ranges_endpoints", None) or [])
+    endpoints.extend((_ACTIVATION_QUANT_DECODE_MAX_TOKENS, max_tokens))
+    compilation_config.compile_ranges_endpoints = sorted(set(endpoints))
 
 
 def _setup_worker_and_scheduler(

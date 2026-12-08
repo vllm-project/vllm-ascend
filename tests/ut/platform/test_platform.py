@@ -25,6 +25,7 @@ from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.platform import (
     NPUPlatform,
+    _add_activation_quant_decode_split,
     _install_device_id_narrowing,
     _narrow_visible_devices_to_device_ids,
     _normalize_sleep_backend,
@@ -44,6 +45,24 @@ from vllm_ascend.utils import (
     dsv4_skips_indexer_topk,
     vllm_version_is,
 )
+
+
+def test_add_activation_quant_decode_split_uses_existing_compile_ranges():
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            quantization=ASCEND_QUANTIZATION_METHOD,
+            dtype=torch.bfloat16,
+        ),
+        compilation_config=SimpleNamespace(
+            pass_config=SimpleNamespace(fuse_act_quant=True),
+            compile_ranges_endpoints=[8192],
+        ),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=8192),
+    )
+
+    _add_activation_quant_decode_split(config)
+
+    assert config.compilation_config.compile_ranges_endpoints == [128, 8192]
 
 
 def _dcp_kv_transfer_config(connector, *, block_size=None, interleave=None, legacy_interleave=1, dcp_size=8):

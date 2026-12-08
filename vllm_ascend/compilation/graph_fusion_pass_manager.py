@@ -56,6 +56,13 @@ class GraphFusionPassManager:
         # raw additional_config dict (where e.g. "false" is truthy).
         self.ascend_compilation_config = get_ascend_config().ascend_compilation_config
         profile = get_current_hardware_profile()
+        if config.compilation_config.pass_config.fuse_act_quant and profile.supports(
+            HardwareCapability.GRAPH_ACT_QUANT_FUSION
+        ):
+            from .passes.act_quant_fusion_pass import ActivationQuantFusionPass
+
+            self.passes.append(ActivationQuantFusionPass(config))
+
         if self.ascend_compilation_config.fuse_norm_quant and profile.supports(
             HardwareCapability.GRAPH_NORM_QUANT_FUSION
         ):

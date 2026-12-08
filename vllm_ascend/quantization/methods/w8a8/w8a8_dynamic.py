@@ -162,8 +162,9 @@ class AscendW8A8DynamicLinearMethod(AscendLinearScheme):
         # cast quantized weight tensors in NZ format for higher inference speed
         if self.act_quant_type == torch.int8:
             layer.weight.data = maybe_trans_nz(layer.weight.data)
-        layer.weight_scale.data = layer.weight_scale.data.flatten()
-        layer.weight_scale_fp32 = layer.weight_scale.data.to(torch.float32)
+        # The fused dequant-SwiGLU-quant operator requires an FP32 scale.
+        layer.weight_scale_fp32 = layer.weight_scale.data.flatten().to(torch.float32)
+        layer.weight_scale.data = layer.weight_scale_fp32
         layer.weight_offset.data = layer.weight_offset.data.flatten()
 
 
