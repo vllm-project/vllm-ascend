@@ -326,17 +326,6 @@ class Qwen4ExpPreparedInputAdapter:
         if prepared is not None:
             setattr(metadata, field, prepared)
             return
-        compressed_lengths = lengths.floor_divide(GBSA_COMPRESS_RATIO)
-        residual_lengths = lengths.remainder(GBSA_COMPRESS_RATIO)
-        common = dict(
-            cu_seqlens_q=query_start_loc.clamp_max(rows),
-            seqused_k=compressed_lengths,
-            cmp_residual_k=residual_lengths,
-            layout_q="TND",
-            layout_k="PA_BBND",
-            mask_mode=3,
-            cmp_ratio=GBSA_COMPRESS_RATIO,
-        )
         import cann_ops_transformer  # noqa: F401
 
         compressed_lengths = lengths.floor_divide(GBSA_COMPRESS_RATIO)

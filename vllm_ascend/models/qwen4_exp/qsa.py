@@ -893,7 +893,7 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
         if not cols or (dense is None and step is None):
             return
         cache = getattr(layer, "kv_cache", None)
-        if not _qsa_cache_is_bound(cache) or not cache:
+        if cache is None or not _qsa_cache_is_bound(cache) or not cache:
             return
         # Match the raw indexer lengths used by _run_qsa, including their storage identity.
         side = attn_metadata.get(layer.indexer.raw_key_cache.prefix)
