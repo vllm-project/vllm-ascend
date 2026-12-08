@@ -198,6 +198,38 @@ class TestAscendW4A4MXFP4FlatQuantDynamicLinearMethod(TestBase):
         self.assertEqual(layer.clip_ratio.dtype, torch.float32)
         self.assertAlmostEqual(layer.aclnn_clip_ratio, 0.95, places=5)
 
+    def test_process_weights_preserves_transform_parameter_objects(self):
+        layer = torch.nn.Module()
+        layer.weight = torch.nn.Parameter(
+            torch.randint(0, 255, (self.output_size, self.input_size // 2), dtype=torch.uint8),
+            requires_grad=False,
+        )
+        layer.weight_scale = torch.nn.Parameter(
+            torch.randint(0, 255, (self.output_size, self.input_size // self.group_size), dtype=torch.uint8),
+            requires_grad=False,
+        )
+        layer.left_trans = torch.nn.Parameter(torch.randn(32, 32, dtype=torch.bfloat16), requires_grad=False)
+        layer.right_trans = torch.nn.Parameter(torch.randn(32, 32, dtype=torch.bfloat16), requires_grad=False)
+        layer.clip_ratio = torch.nn.Parameter(torch.tensor([0.95], dtype=torch.bfloat16), requires_grad=False)
+
+        loader = object()
+        for param in (layer.left_trans, layer.right_trans, layer.clip_ratio):
+            param.weight_loader = loader
+        orig_left, orig_right, orig_clip = layer.left_trans, layer.right_trans, layer.clip_ratio
+        orig_left_ptr = orig_left.data_ptr()
+        expected_left = orig_left.data.t().contiguous().clone()
+
+        self.method.process_weights_after_loading(layer)
+
+        self.assertIs(layer.left_trans, orig_left)
+        self.assertIs(layer.right_trans, orig_right)
+        self.assertIs(layer.clip_ratio, orig_clip)
+        self.assertEqual(layer.left_trans.data_ptr(), orig_left_ptr)
+        self.assertTrue(torch.equal(layer.left_trans.data, expected_left))
+        for param in (layer.left_trans, layer.right_trans, layer.clip_ratio):
+            self.assertIs(param.weight_loader, loader)
+            self.assertFalse(param.requires_grad)
+
 
 if __name__ == "__main__":
     unittest.main(argv=["first-arg-is-ignored"], exit=False)

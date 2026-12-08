@@ -549,7 +549,12 @@ def test_hisparse_resolve_residency_arch22_matches_reference(compact, resident_n
 @pytest.mark.parametrize(
     "query_rows,hot_size,cross_stream,compact",
     [
+        (4, 8192, False, True),
+        (4, 16384, True, True),
         (4, 10240, False, False),
+        (6, 12288, False, False),
+        (8, 16384, False, False),
+        (8, 20480, False, True),
         (3, 4096, True, False),
         (2, 4096, False, True),
     ],
@@ -559,6 +564,7 @@ def test_hisparse_resolve_residency_topk_2048_speculative_union_graph(query_rows
     topk, block = 2048, 128
     positions = query_rows * topk
     union = min(positions, hot_size)
+    torch.ops._C_ascend.hisparse_resolver_validate_scratch(hot_size, union)
     blocks = hot_size // block + 1
     indices = (torch.arange(positions, dtype=torch.int32) % union).view(query_rows, topk).npu()
     requests = torch.zeros(query_rows, dtype=torch.int32, device="npu")
