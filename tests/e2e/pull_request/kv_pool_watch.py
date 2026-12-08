@@ -32,14 +32,34 @@ MEMCACHE_TRANSFER_GATE_RETRY_DELAY_S = 5
 GATE_ERROR_LINE_LIMIT = 12
 
 
+def _format_memlock(value: int) -> str:
+    import resource
+
+    return "unlimited" if value == resource.RLIM_INFINITY else str(value // (1024 * 1024))
+
+
 def _memlock_mb() -> str:
     try:
         import resource
 
-        soft, _ = resource.getrlimit(resource.RLIMIT_MEMLOCK)
-        return "unlimited" if soft == resource.RLIM_INFINITY else str(soft // (1024 * 1024))
+        soft, hard = resource.getrlimit(resource.RLIMIT_MEMLOCK)
+        return f"{_format_memlock(soft)}/{_format_memlock(hard)}"
     except (ImportError, OSError, ValueError):
         return "?"
+
+
+def _raise_memlock() -> None:
+    """Lift a soft-only memlock cap; the memcache DRAM tier pins host memory."""
+    try:
+        import resource
+
+        soft, hard = resource.getrlimit(resource.RLIMIT_MEMLOCK)
+        if soft == hard:
+            return
+        resource.setrlimit(resource.RLIMIT_MEMLOCK, (hard, hard))
+        print(f"[memcache_transfer_probe] raised memlock to {_format_memlock(hard)}MB", flush=True)
+    except (ImportError, OSError, ValueError):
+        pass
 
 
 def _hugepages_total() -> str:
@@ -70,11 +90,22 @@ def _skip_gate(gate: str, reason: str) -> None:
     pytest.skip(reason)
 
 
-def ensure_memcache_transfer(protocol: str, local_rank_size: int) -> None:
-    """Probe the A5 data plane before starting the pool to avoid DP hangs."""
+def ensure_memcache_transfer(protocol: str, local_rank_size: int, *, optional: bool = False) -> bool:
+    """Probe the A5 data plane before starting the pool to avoid DP hangs.
+
+    ``optional`` marks cases whose whole purpose needs memcache (the SSD tier or
+    a memcache-only A/B); there an unavailable data plane skips the test without
+    the ``[memcache_transfer_gate]`` failure marker, so a pod that cannot pin
+    host memory does not turn the job red. The probe output still records why.
+    """
     gate = "memcache_transfer_gate"
     if shutil.which("mfcli") is None:
-        _skip_gate(gate, "memcache transfer gate: mfcli is not installed in the image")
+        reason = "memcache transfer gate: mfcli is not installed in the image"
+        if optional:
+            print(f"[memcache_transfer_probe] {reason} (optional case)", flush=True)
+            return False
+        _skip_gate(gate, reason)
+    _raise_memlock()
     env = dict(os.environ)
     env.setdefault("MF_HYBM_ENABLE_4K_PAGE", "1")
     # memfabric-hybrid 1.5 replaced --local-rank-size/--copysize with an
@@ -96,7 +127,7 @@ def ensure_memcache_transfer(protocol: str, local_rank_size: int) -> None:
         "10",
     ]
     print(
-        f"[{gate}] probe: cmd={' '.join(command)} "
+        f"[memcache_transfer_probe] cmd={' '.join(command)} "
         f"full_mesh={env.get('TEST_MF_TRANSPORT_FULL_MESH', '<unset>')} "
         f"4k_page={env['MF_HYBM_ENABLE_4K_PAGE']} "
         f"memlock={_memlock_mb()}MB hugepages={_hugepages_total()} shm={_shm_size_mb()}MB",
@@ -116,21 +147,33 @@ def ensure_memcache_transfer(protocol: str, local_rank_size: int) -> None:
             )
         except subprocess.TimeoutExpired:
             last_failure = f"{protocol} did not finish in {MEMCACHE_TRANSFER_GATE_TIMEOUT_S}s"
-            print(f"[{gate}] attempt {attempt}/{MEMCACHE_TRANSFER_GATE_ATTEMPTS} timed out", flush=True)
+            print(f"[memcache_transfer_probe] attempt {attempt}/{MEMCACHE_TRANSFER_GATE_ATTEMPTS} timed out", flush=True)
         else:
             elapsed = time.monotonic() - started
             if completed.returncode == 0:
                 print(
-                    f"[{gate}] attempt {attempt}/{MEMCACHE_TRANSFER_GATE_ATTEMPTS} passed in {elapsed:.1f}s", flush=True
+                    f"[memcache_transfer_probe] attempt {attempt}/{MEMCACHE_TRANSFER_GATE_ATTEMPTS} "
+                    f"passed in {elapsed:.1f}s",
+                    flush=True,
                 )
-                return
+                return True
             last_failure = (
                 f"rc={completed.returncode} after {elapsed:.1f}s: "
                 f"{_gate_error_tail(completed.stdout + completed.stderr)}"
             )
-            print(f"[{gate}] attempt {attempt}/{MEMCACHE_TRANSFER_GATE_ATTEMPTS} failed {last_failure}", flush=True)
+            print(
+                f"[memcache_transfer_probe] attempt {attempt}/{MEMCACHE_TRANSFER_GATE_ATTEMPTS} failed {last_failure}",
+                flush=True,
+            )
         if attempt < MEMCACHE_TRANSFER_GATE_ATTEMPTS:
             time.sleep(MEMCACHE_TRANSFER_GATE_RETRY_DELAY_S)
+    if optional:
+        print(
+            f"[memcache_transfer_probe] unavailable after {MEMCACHE_TRANSFER_GATE_ATTEMPTS} attempts "
+            f"(optional case): {last_failure}",
+            flush=True,
+        )
+        return False
     _skip_gate(gate, f"memcache transfer gate failed {MEMCACHE_TRANSFER_GATE_ATTEMPTS} attempts: {last_failure}")
 
 

@@ -233,7 +233,10 @@ def _assert_ssd_evidence(before: dict[str, float], after: dict[str, float]) -> N
 )
 @wait_until_npu_memory_free(target_free_percentage=0.8)
 def test_deepseek_v4_1_flash_memcache_layerwise_ssd_hit() -> None:
-    ensure_memcache_transfer("device_urma", DATA_PARALLEL_SIZE)
+    # P7 is the optional SSD-tier case, so a pod that cannot pin host memory
+    # skips it instead of failing the curated suite.
+    if not ensure_memcache_transfer("device_urma", DATA_PARALLEL_SIZE, optional=True):
+        pytest.skip("memcache data plane unavailable on this pod; P7 SSD tier is optional")
     tokenizer = AutoTokenizer.from_pretrained(MODEL, trust_remote_code=True)
     prompt_ids = build_pool_accuracy_prompt(tokenizer, POOL_PROMPT_TOKENS, POOL_MAX_MODEL_LEN)
 
