@@ -12,7 +12,6 @@ from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
 from vllm.v1.worker.utils import AttentionGroup
 
-from tests.ut.attention.mla_projection_cases import MLA_PROJECTION_LAYOUTS
 from tests.ut.base import TestBase
 from vllm_ascend.ascend_config import init_ascend_config
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
@@ -3534,21 +3533,40 @@ class TestAscendMLAImpl(TestBase):
     @patch("vllm_ascend.attention.mla_v1.get_current_vllm_config")
     def test_projection_tracks_shared_slot(self, mock_config):
         mock_config.return_value = self.impl.vllm_config
-        all_attributes = {attr for _, slots in MLA_PROJECTION_LAYOUTS for attr in slots}
-        for rank, slots in MLA_PROJECTION_LAYOUTS:
-            with self.subTest(q_lora_rank=rank):
-                originals = {key: torch.nn.Identity() for key in slots.values()}
+        projection_layouts = (
+            (
+                None,
+                {
+                    "q_proj": "q_proj",
+                    "kv_a_proj_with_mqa": "kv_a_proj_with_mqa",
+                    "o_proj": "o_proj",
+                },
+            ),
+            (
+                self.impl_kwargs["q_lora_rank"],
+                {
+                    "q_proj": "q_b_proj",
+                    "fused_qkv_a_proj": "fused_qkv_a_proj",
+                    "o_proj": "o_proj",
+                    "g_proj": "g_proj",
+                },
+            ),
+        )
+        all_attributes = {attr for _, projection_map in projection_layouts for attr in projection_map}
+        for q_lora_rank, projection_map in projection_layouts:
+            with self.subTest(q_lora_rank=q_lora_rank):
+                originals = {name: torch.nn.Identity() for name in projection_map.values()}
                 projections = torch.nn.ModuleDict(originals)
-                impl = self._rebuild_impl(q_lora_rank=rank, projections=projections, **originals)
+                impl = self._rebuild_impl(q_lora_rank=q_lora_rank, projections=projections, **originals)
 
-                for attr, key in slots.items():
-                    with self.subTest(attribute=attr):
-                        self.assertIs(getattr(impl, attr), originals[key])
+                for attribute, projection_name in projection_map.items():
+                    with self.subTest(attribute=attribute):
+                        self.assertIs(getattr(impl, attribute), originals[projection_name])
                         replacement = torch.nn.Identity()
-                        projections[key] = replacement
-                        self.assertIs(getattr(impl, attr), replacement)
-                for attr in all_attributes - slots.keys():
-                    self.assertIsNone(getattr(impl, attr), attr)
+                        projections[projection_name] = replacement
+                        self.assertIs(getattr(impl, attribute), replacement)
+                for attribute in all_attributes - projection_map.keys():
+                    self.assertIsNone(getattr(impl, attribute), attribute)
 
 
 def test_mla_nope_decode_preserves_current_kv_contract():
