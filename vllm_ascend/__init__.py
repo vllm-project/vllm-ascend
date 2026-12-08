@@ -49,18 +49,6 @@ if _triton_available:
         if not hasattr(_tl_core, "_aggregate"):
             _tl_core._aggregate = lambda *a, **kw: None
 
-# memfabric_hybrid 规避（2026-11-02）：该包 import 时经 _provision.provision() 向
-# CANN opp/vendors/cust 部署无签名的 cann-hybm-compat 包，设备签名校验模式下
-# 推包失败、开卡报 507033（E30009）。预置桩模块使 provision() 变 no-op。
-# 代价：kvpool/memcache（sparse_kv_offload）功能不可用；需要时设
-# VLLM_ASCEND_MF_HYBM_PROVISION=1 恢复原行为。
-import os
-
-if os.environ.get("VLLM_ASCEND_MF_HYBM_PROVISION", "0") != "1":
-    _mf_provision_stub = ModuleType("memfabric_hybrid._provision")
-    _mf_provision_stub.provision = lambda: None
-    sys.modules["memfabric_hybrid._provision"] = _mf_provision_stub
-
 _GLOBAL_PATCH_APPLIED = False
 
 
