@@ -197,6 +197,11 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
     def _input_supported(self, x: torch.Tensor | PreparedLinearInput) -> bool:
         return isinstance(x, torch.Tensor) and x.ndim == 2 and x.dtype == torch.bfloat16 and x.shape[0] > 0
 
+    @torch.compiler.assume_constant_result
+    def _get_weight_format(self) -> int:
+        """Specialize compiled graphs to the loaded weight's storage format."""
+        return int(torch_npu.get_npu_format(self.layer.weight))
+
     def _weight_supported(self, x: torch.Tensor) -> bool:
         """Check the weight layout for the fused kernel, per forward.
 
@@ -213,7 +218,7 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
             and self.layer.output_size > 0
             and weight.is_contiguous()
         )
-        return basic and torch_npu.get_npu_format(weight) == ACL_FORMAT_FRACTAL_ND
+        return basic and self._get_weight_format() == ACL_FORMAT_FRACTAL_ND
 
     def _run_fallback(self, input_: torch.Tensor) -> torch.Tensor:
         """Plain MM + ReduceScatter fallback returning the SP token shard."""
@@ -310,7 +315,7 @@ class SequenceParallelW8A8MMReduceScatterOp(SequenceParallelMMReduceScatterOp):
             and tuple(weight.shape) == (x.shape[1], self.layer.output_size)
             and self.layer.output_size > 0
             and weight.is_contiguous()
-            and torch_npu.get_npu_format(weight) in (ACL_FORMAT_FRACTAL_ND, ACL_FORMAT_FRACTAL_NZ)
+            and self._get_weight_format() in (ACL_FORMAT_FRACTAL_ND, ACL_FORMAT_FRACTAL_NZ)
             and isinstance(scale, torch.Tensor)
             and tuple(scale.shape) in ((self.layer.output_size,), (1, self.layer.output_size))
             and scale.dtype in (torch.float32, torch.bfloat16, torch.float16)

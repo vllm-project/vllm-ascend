@@ -242,6 +242,39 @@ def test_int8_fusion_preserves_padded_shards_and_output_dtype(int8_harness, dtyp
         assert torch.all(kwargs["x1_scale"][tokens:] == 1)
 
 
+@pytest.mark.parametrize("fixture_name", ["harness", "int8_harness"])
+@pytest.mark.parametrize("weight_format", [mmrs.ACL_FORMAT_FRACTAL_ND, ACL_FORMAT_FRACTAL_NZ, 99])
+@pytest.mark.parametrize("aot", [False, True])
+def test_weight_format_gate_supports_fullgraph_compile(request, fixture_name, weight_format, aot):
+    if aot and not hasattr(torch._dynamo.config, "enable_aot_compile"):
+        pytest.skip("AOT compilation is unavailable in this PyTorch version")
+    torch._dynamo.reset()
+    h = request.getfixturevalue(fixture_name)
+    layer = SimpleNamespace(weight=h.layer.weight, weight_scale=getattr(h.layer, "weight_scale", None), output_size=32)
+    op = type(h.op).__new__(type(h.op))
+    op.layer = layer
+
+    def forward(inputs):
+        if op._weight_supported(inputs):
+            weight = layer.weight if fixture_name == "int8_harness" else layer.weight.t()
+            return inputs.float() @ weight.float()
+        return inputs.new_zeros((inputs.shape[0], 32), dtype=torch.float32)
+
+    library = torch.library.Library("test_mmrs_format", "FRAGMENT")
+    library.define("get_format(Tensor weight) -> int")
+    library.impl("get_format", lambda weight: weight_format, "CPU")
+    with patch.object(mmrs.torch_npu, "get_npu_format", torch.ops.test_mmrs_format.get_format.default):
+        settings = {"enable_aot_compile": aot} if hasattr(torch._dynamo.config, "enable_aot_compile") else {}
+        with torch._dynamo.config.patch(**settings):
+            compiled = torch.compile(forward, backend="eager", fullgraph=True)
+        inputs = torch.ones(3, 256, dtype=torch.bfloat16)
+        if aot:
+            compiled = compiled.aot_compile(((inputs,), {}))
+        torch.testing.assert_close(compiled(inputs), forward(inputs))
+        layer.weight.add_(1)
+        torch.testing.assert_close(compiled(inputs), forward(inputs))
+
+
 def test_int8_tp8_uses_original_quantized_projection(int8_harness):
     h = int8_harness
     h.group.world_size = 8

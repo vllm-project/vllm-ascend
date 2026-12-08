@@ -105,6 +105,42 @@ def test_fusion_matches_gather_then_quantized_projection(harness, tp_size, dtype
     h.layer.quant_method.apply.assert_not_called()
 
 
+@pytest.mark.parametrize("weight_format", [agmm.ACL_FORMAT_FRACTAL_ND, agmm.ACL_FORMAT_FRACTAL_NZ, 99])
+@pytest.mark.parametrize("aot", [False, True])
+def test_weight_format_gate_supports_fullgraph_compile(harness, weight_format, aot):
+    if aot and not hasattr(torch._dynamo.config, "enable_aot_compile"):
+        pytest.skip("AOT compilation is unavailable in this PyTorch version")
+    torch._dynamo.reset()
+    h = harness
+    layer = SimpleNamespace(weight=h.layer.weight, weight_scale=h.layer.weight_scale, output_size_per_partition=32)
+    op = agmm.SequenceParallelW8A8AllGatherMMOp.__new__(agmm.SequenceParallelW8A8AllGatherMMOp)
+    op.layer, op._static_reason, op.min_tokens = layer, None, 1
+    group = SimpleNamespace(world_size=2, rank_in_group=0)
+
+    def forward(inputs):
+        if op._can_fuse(inputs):
+            return inputs.float() @ layer.weight.float()
+        return inputs.new_zeros((inputs.shape[0], 32), dtype=torch.float32)
+
+    library = torch.library.Library("test_agmm_format", "FRAGMENT")
+    with (
+        patch("vllm_ascend.ops.linear_op.get_tp_group", lambda: group),
+        patch.object(agmm, "is_forward_context_available", lambda: True),
+    ):
+        library.define("get_format(Tensor weight) -> int")
+        library.impl("get_format", lambda weight: weight_format, "CPU")
+        with patch.object(agmm.torch_npu, "get_npu_format", torch.ops.test_agmm_format.get_format.default):
+            settings = {"enable_aot_compile": aot} if hasattr(torch._dynamo.config, "enable_aot_compile") else {}
+            with torch._dynamo.config.patch(**settings):
+                compiled = torch.compile(forward, backend="eager", fullgraph=True)
+            inputs = torch.ones(3, 256, dtype=torch.bfloat16)
+            if aot:
+                compiled = compiled.aot_compile(((inputs,), {}))
+            torch.testing.assert_close(compiled(inputs), forward(inputs))
+            layer.weight.add_(1)
+            torch.testing.assert_close(compiled(inputs), forward(inputs))
+
+
 def test_tp8_uses_original_quantized_projection(harness):
     h = harness
     h.group.world_size = 8

@@ -96,7 +96,6 @@ def test_qwen3_8_27b_w8a8_projection_fusion_tp2(monkeypatch, enforce_eager) -> N
             "enforce_eager": enforce_eager,
             "additional_config": {"enable_flashcomm1": True},
             "compilation_config": {
-                "mode": 0,
                 "cudagraph_capture_sizes": [4],
                 "cudagraph_mode": "NONE" if enforce_eager else "FULL_DECODE_ONLY",
             },

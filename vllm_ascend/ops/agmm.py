@@ -91,6 +91,11 @@ class SequenceParallelW8A8AllGatherMMOp(CustomColumnParallelOp):
             return "context parallelism owns the TP group"
         return None
 
+    @torch.compiler.assume_constant_result
+    def _get_weight_format(self) -> int:
+        """Specialize compiled graphs to the loaded weight's storage format."""
+        return int(torch_npu.get_npu_format(self.layer.weight))
+
     def _can_fuse(self, x: torch.Tensor) -> bool:
         if self._static_reason is not None or not is_forward_context_available():
             return False
@@ -108,7 +113,7 @@ class SequenceParallelW8A8AllGatherMMOp(CustomColumnParallelOp):
             and tuple(weight.shape) == (x.shape[1], local_n)
             and local_n > 0
             and weight.is_contiguous()
-            and torch_npu.get_npu_format(weight) in (ACL_FORMAT_FRACTAL_ND, ACL_FORMAT_FRACTAL_NZ)
+            and self._get_weight_format() in (ACL_FORMAT_FRACTAL_ND, ACL_FORMAT_FRACTAL_NZ)
             and tuple(scale.shape) in ((local_n,), (1, local_n))
             and scale.dtype in (torch.bfloat16, torch.float16, torch.float32)
         )
