@@ -831,11 +831,13 @@ class NPUPlatform(Platform):
         from vllm_ascend.quantization.utils import maybe_auto_detect_quantization
         from vllm_ascend.logger import configure_ascend_file_logging, configure_ascend_logging, file_log_section
 
-        # 1.Configure logging
-        ascend_config = init_ascend_config(vllm_config)
+        # 1.Configure logging. Read the raw additional_config here instead of
+        # constructing AscendConfig: this runs before the early-exit checks, and
+        # initializing the singleton would cache an incomplete config.
+        additional_config = vllm_config.additional_config or {}
         configure_ascend_file_logging(
-            ascend_config.ascend_log_path,
-            file_log_section(ascend_config.ascend_log),
+            additional_config.get("ascend_log_path"),
+            file_log_section(additional_config.get("ascend_log")),
         )
         configure_ascend_logging()
 
@@ -890,6 +892,7 @@ class NPUPlatform(Platform):
 
         # 5.Validate Ascend-specific options
         # ascend_config is only used for verification, this object must NOT be modified here
+        ascend_config = init_ascend_config(vllm_config)
         _validate_deepseek_v4_tp_config(vllm_config)
         _validate_direct_reload_config(vllm_config, ascend_config)
         _check_ascend_config(vllm_config, ascend_config)

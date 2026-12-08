@@ -614,6 +614,12 @@ def get_kv_cache_coordinator(  # type: ignore[misc]
 class _NativeHybridKVCacheCoordinator(upstream.HybridKVCacheCoordinator):
     """Use native cache managers with Ascend's prefix lookup policy."""
 
+    def __init__(self, *args, pcp_world_size=None, **kwargs):
+        # Older callers still pass pcp_world_size, but current upstream no
+        # longer accepts it. PCP is rejected by platform validation anyway.
+        del pcp_world_size
+        super().__init__(*args, **kwargs)
+
     @property
     def _cache_hit_alignment_tokens(self) -> int:
         tail_alignment = lcm(

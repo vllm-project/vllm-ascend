@@ -237,6 +237,7 @@ def test_mamba_waiting_path_schedules_without_argument_mismatch():
     """Run the balance waiting path through the real upstream Mamba helper."""
     block_size = 4
     ascend_config = SimpleNamespace(
+        ascend_log={},
         scheduler_config=SimpleNamespace(
             enable_balance_scheduling=True,
             short_request_first_config=SimpleNamespace(enabled=False),

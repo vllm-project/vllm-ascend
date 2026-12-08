@@ -249,7 +249,7 @@ def worker_constructor(monkeypatch):
     )
     for name in ("register_ascend_customop", "check_ascend_device_type"):
         monkeypatch.setattr(worker_module, name, record(name))
-    ascend_config = SimpleNamespace(ascend_log_path="/test/ascend/log")
+    ascend_config = SimpleNamespace(ascend_log_path="/test/ascend/log", ascend_log={})
 
     def init_config(config):
         events.append("init_ascend_config")

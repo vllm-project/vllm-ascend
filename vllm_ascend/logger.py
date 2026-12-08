@@ -616,8 +616,17 @@ class RotatingAscendFileHandler(logging.FileHandler):
         owned = self._series_segments() if self._max_files > 0 else []
         directory = self._directory_logs() if self._max_total_bytes > 0 else []
         live_pids: set[int] = set()
+        protected: set[str] = set()
         if directory:
             live_pids = self._live_active_pids(directory)
+            # Keep only the newest segment of each live peer. Older closed
+            # segments of a live process may still be removed.
+            my_pid = os.getpid()
+            newest_by_pid: dict[int, str] = {}
+            for _mtime, _size, path, pid in directory:
+                if pid in live_pids and pid != my_pid:
+                    newest_by_pid[pid] = path
+            protected = {os.path.abspath(path) for path in newest_by_pid.values()}
         removed: set[str] = set()
         freed = 0
         if self._max_files > 0:
@@ -633,7 +642,7 @@ class RotatingAscendFileHandler(logging.FileHandler):
         if self._max_total_bytes > 0:
             total = sum(size for _, size, _, _ in directory) - freed
             for _, size, path, _pid in directory:
-                if _pid in live_pids:
+                if os.path.abspath(path) in protected:
                     continue
                 if total <= self._max_total_bytes:
                     break
@@ -689,8 +698,11 @@ def _setup_file_logging(log_dir: str | None = None, file_cfg: dict | FileLogSett
     _file_handler = file_handler
     _file_logging_configured = True
     if settings.level is not None:
-        console_level = _console_threshold(vllm_logger, ascend_logger)
-        if settings.level < console_level:
+        # Lower the logger gates only when the file sink is more verbose than
+        # the active logger level. Console handlers keep their own level, so
+        # this does not make the terminal follow the file sink.
+        current_gate = min(vllm_logger.getEffectiveLevel(), ascend_logger.getEffectiveLevel())
+        if settings.level < current_gate:
             _set_logger_admission(settings.level)
 
 

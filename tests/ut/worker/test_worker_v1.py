@@ -354,7 +354,9 @@ class TestNPUWorker(TestBase):
         mock_ops.register_dummy_fusion_op.return_value = None
         mock_ascend_config = MagicMock()
         mock_ascend_config.enable_cpu_binding = True
+        mock_ascend_config.ascend_log = {"file": {"enabled": False}}
         mock_get_ascend_config.return_value = mock_ascend_config
+        mock_init_ascend_config.return_value = mock_ascend_config
 
         # Import and create NPUWorker instance
         from vllm_ascend.worker.worker import NPUWorker
@@ -410,7 +412,9 @@ class TestNPUWorker(TestBase):
         mock_ops.register_dummy_fusion_op.return_value = None
         mock_ascend_config = MagicMock()
         mock_ascend_config.enable_cpu_binding = True
+        mock_ascend_config.ascend_log = {"file": {"enabled": False}}
         mock_get_ascend_config.return_value = mock_ascend_config
+        mock_init_ascend_config.return_value = mock_ascend_config
 
         # Create NPUWorker instance
         from vllm_ascend.worker.worker import NPUWorker
@@ -454,7 +458,9 @@ class TestNPUWorker(TestBase):
         mock_ops.register_dummy_fusion_op.return_value = None
         mock_ascend_config = MagicMock()
         mock_ascend_config.enable_cpu_binding = True
+        mock_ascend_config.ascend_log = {"file": {"enabled": False}}
         mock_get_ascend_config.return_value = mock_ascend_config
+        mock_init_ascend_config.return_value = mock_ascend_config
 
         # Create NPUWorker instance
         from vllm_ascend.worker.worker import NPUWorker
