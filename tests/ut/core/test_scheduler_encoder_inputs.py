@@ -11,7 +11,7 @@ from vllm import SamplingParams
 from vllm.distributed.ec_transfer.ec_connector.mooncake.metadata import ECMooncakeLoadSpec
 from vllm.distributed.ec_transfer.ec_connector.mooncake.state import SchedulerTransferTable
 from vllm.multimodal.inputs import MultiModalFeatureSpec, MultiModalKwargsItem, PlaceholderRange
-from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
+from vllm.v1.core.encoder_cache_manager import EncoderCacheManager, EncoderDecoderCacheManager
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.request import Request, RequestStatus
@@ -64,7 +64,9 @@ def _make_scheduler(scheduler_cls: type[Scheduler]) -> Scheduler:
     return scheduler
 
 
-def _image_request(images: list[tuple[str, int]], request_id: str = "image-request") -> Request:
+def _image_request(
+    images: list[tuple[str, int]], request_id: str = "image-request", prompt_tokens: int = PROMPT_TOKENS
+) -> Request:
     """Build a request whose prompt starts with the given (identifier, length) images."""
     sampling_params = SamplingParams(max_tokens=4)
     sampling_params.update_from_generation_config({}, EOS_TOKEN_ID)
@@ -82,11 +84,71 @@ def _image_request(images: list[tuple[str, int]], request_id: str = "image-reque
         offset += length
     return Request(
         request_id=request_id,
-        prompt_token_ids=[1] * PROMPT_TOKENS,
+        prompt_token_ids=[1] * prompt_tokens,
         sampling_params=sampling_params,
         pooling_params=None,
         mm_features=features,
     )
+
+
+@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="vLLM #70242 changed waiting request cleanup on main")
+@pytest.mark.parametrize("scheduler_cls", [BalanceScheduler, DyntraLBScheduler, RecomputeScheduler])
+def test_failed_kv_allocation_preserves_encoder_decoder_capacity(scheduler_cls):
+    scheduler = _make_scheduler(scheduler_cls)
+    scheduler.is_encoder_decoder = True
+    manager = EncoderDecoderCacheManager(cache_size=ENCODER_BUDGET)
+    scheduler.encoder_cache_manager = manager
+    request = _image_request([("encoder", ENCODER_BUDGET)])
+    scheduler.add_request(request)
+    with patch.object(scheduler.kv_cache_manager, "allocate_slots", return_value=None) as allocate:
+        for _ in range(2):
+            output = scheduler.schedule()
+            assert request.request_id not in output.num_scheduled_tokens
+            assert request in scheduler.waiting
+            assert manager.num_free_slots == manager.cache_size
+        assert allocate.call_count == 2
+
+
+@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="vLLM #70242 changed waiting request cleanup on main")
+@pytest.mark.parametrize("scheduler_cls", [BalanceScheduler, DyntraLBScheduler, RecomputeScheduler])
+@pytest.mark.parametrize("zero_path", ["lookahead", "unchunked_mm"])
+@pytest.mark.parametrize("shared", [False, True])
+def test_zero_token_request_releases_only_its_encoder_cache_hits(scheduler_cls, zero_path, shared):
+    scheduler = _make_scheduler(scheduler_cls)
+    manager = scheduler.encoder_cache_manager
+    owner = _image_request([("cached", ENCODER_BUDGET)], "owner")
+    manager.allocate(owner, 0)
+    if not shared:
+        manager.free(owner)
+
+    images = [("cached", ENCODER_BUDGET)]
+    if zero_path == "lookahead":
+        scheduler.num_prefill_lookahead = 3
+        scheduler.max_num_scheduled_tokens = 1
+        blocked = _image_request(images, "blocked", prompt_tokens=ENCODER_BUDGET + 2)
+    else:
+        scheduler.scheduler_config.disable_chunked_mm_input = True
+        scheduler.num_prefill_lookahead = 1
+        scheduler.max_num_scheduled_tokens = 4
+        blocked = _image_request(images + [("uncached", ENCODER_BUDGET)], "blocked")
+    blocked.num_computed_tokens = ENCODER_BUDGET - 1
+    successor = _image_request([("new", 1)], "successor")
+    scheduler.add_request(blocked)
+    scheduler.add_request(successor)
+
+    with patch.object(manager, "check_and_update_cache", wraps=manager.check_and_update_cache) as cache_lookup:
+        output = scheduler.schedule()
+    cache_lookup.assert_any_call(blocked, 0)
+    assert blocked in scheduler.kv_holding_waiting
+    assert blocked.request_id not in output.num_scheduled_tokens
+    assert blocked.request_id not in manager.request_cached_ids
+    if shared:
+        assert manager.cached["cached"] == {owner.request_id}
+        assert successor.request_id not in output.num_scheduled_tokens
+    else:
+        assert "cached" not in manager.cached
+        assert output.scheduled_encoder_inputs[successor.request_id] == [0]
+        assert output.num_scheduled_tokens[successor.request_id] > 0
 
 
 def _mooncake_consumer() -> tuple[AscendECMooncakeConnector, AscendECMooncakeScheduler]:

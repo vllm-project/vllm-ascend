@@ -76,7 +76,12 @@ from vllm.v1.request import Request, RequestStatus
 from vllm.v1.utils import record_function_or_nullcontext
 
 from vllm_ascend.ascend_config import init_ascend_config
-from vllm_ascend.core.encoder_cache import allocate_encoder_inputs, build_encoder_connector_meta, plan_encoder_inputs
+from vllm_ascend.core.encoder_cache import (
+    allocate_encoder_inputs,
+    build_encoder_connector_meta,
+    plan_encoder_inputs,
+    release_skipped_encoder_cache_hits,
+)
 from vllm_ascend.core.scheduler_output import make_cached_request_data
 from vllm_ascend.utils import scheduler_collects_stats, vllm_version_is
 
@@ -642,11 +647,8 @@ class BalanceScheduler(Scheduler):
                             encoder_compute_budget,
                             shift_computed_tokens=self.num_prefill_lookahead,
                         )
-                        if num_new_tokens == 0:
-                            # The request cannot be scheduled.
-                            break
 
-                    if self.need_mamba_block_aligned_split:
+                    if num_new_tokens > 0 and self.need_mamba_block_aligned_split:
                         num_new_tokens = self._mamba_block_aligned_split(
                             request,
                             num_new_tokens,
@@ -656,7 +658,11 @@ class BalanceScheduler(Scheduler):
 
                     num_new_tokens = self._reserve_prefill_lookahead(request, num_computed_tokens, num_new_tokens)
                     if num_new_tokens == 0:
-                        break
+                        if vllm_version_is("0.34.0"):
+                            break
+                        release_skipped_encoder_cache_hits(self, request)
+                        _skip_request(request_queue)
+                        continue
 
                 # During async KV load, no forward pass is run yet.
                 # Allocate speculative lookahead slots later to avoid
@@ -695,9 +701,8 @@ class BalanceScheduler(Scheduler):
                     stopped_on_kv = True
                     # The request cannot be scheduled.
 
-                    # NOTE: we need to untouch the request from the encode cache
-                    # manager
-                    if request.has_encoder_inputs:
+                    # On main, encoder-decoder requests have no allocation to release yet.
+                    if request.has_encoder_inputs and (not self.is_encoder_decoder or vllm_version_is("0.34.0")):
                         self.encoder_cache_manager.free(request)
                     break
 

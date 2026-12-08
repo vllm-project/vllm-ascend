@@ -42,6 +42,16 @@ def plan_encoder_inputs(
     )
 
 
+def release_skipped_encoder_cache_hits(scheduler: Scheduler, request: Request) -> None:
+    # Mismatch cleanup owns the references until the error is reported.
+    if (
+        request.has_encoder_inputs
+        and not scheduler.is_encoder_decoder
+        and request.request_id not in scheduler.encoder_cache_mismatch_reqs
+    ):
+        scheduler.encoder_cache_manager.free(request)
+
+
 def allocate_encoder_inputs(
     scheduler: Scheduler,
     request: Request,

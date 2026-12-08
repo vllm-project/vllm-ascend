@@ -46,7 +46,12 @@ from vllm_ascend.core.dyntra_lb_scheduler import (
     DyntraLBPolicyMixin,
     print_scheduler_summary,
 )
-from vllm_ascend.core.encoder_cache import allocate_encoder_inputs, build_encoder_connector_meta, plan_encoder_inputs
+from vllm_ascend.core.encoder_cache import (
+    allocate_encoder_inputs,
+    build_encoder_connector_meta,
+    plan_encoder_inputs,
+    release_skipped_encoder_cache_hits,
+)
 from vllm_ascend.core.scheduler_output import make_cached_request_data
 from vllm_ascend.utils import get_ascend_config, scheduler_collects_stats, vllm_version_is
 
@@ -766,8 +771,11 @@ class RecomputeScheduler(Scheduler):
                     num_new_tokens = self._reserve_prefill_lookahead(request, num_computed_tokens, num_new_tokens)
 
                     if num_new_tokens == 0:
-                        # The request cannot be scheduled.
-                        break
+                        if vllm_version_is("0.34.0"):
+                            break
+                        release_skipped_encoder_cache_hits(self, request)
+                        skip_request(request_queue)
+                        continue
 
                 # During async KV load, no forward pass is run yet.
                 # Allocate speculative lookahead slots later to avoid
@@ -811,9 +819,8 @@ class RecomputeScheduler(Scheduler):
                     stopped_on_kv = True
                     # The request cannot be scheduled.
 
-                    # NOTE: we need to untouch the request from the encode cache
-                    # manager
-                    if request.has_encoder_inputs:
+                    # On main, encoder-decoder requests have no allocation to release yet.
+                    if request.has_encoder_inputs and (not self.is_encoder_decoder or vllm_version_is("0.34.0")):
                         self.encoder_cache_manager.free(request)
                     break
 
