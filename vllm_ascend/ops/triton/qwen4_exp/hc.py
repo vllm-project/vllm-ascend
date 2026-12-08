@@ -586,7 +586,8 @@ def _hc_combine_final_rowpair_kernel(
     FULL_BLOCK: tl.constexpr,
     TAIL_BLOCK: tl.constexpr,
 ) -> None:
-    first = tl.program_id(0) * 2
+    # Widen before stride multiplication: valid HC batches can span >2^31 elements.
+    first = tl.program_id(0).to(tl.int64) * 2
     for lane in tl.static_range(2):
         row = first + lane
         if row < rows:

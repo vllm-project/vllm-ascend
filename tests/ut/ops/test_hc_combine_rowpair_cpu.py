@@ -27,6 +27,7 @@ class Pointer:
 class CpuTile:
     constexpr = int
     float32 = torch.float32
+    int64 = torch.int64
     arange = staticmethod(torch.arange)
     static_range = staticmethod(range)
     sum = staticmethod(torch.sum)
@@ -36,7 +37,7 @@ class CpuTile:
 
     def program_id(self, axis):
         assert axis == 0
-        return self.program
+        return torch.tensor(self.program, dtype=torch.int32)
 
     @staticmethod
     def load(ptr, mask=True, other=0):
@@ -341,3 +342,29 @@ def test_combine_final_dispatches_rowpair_only_in_validated_regime(rows, enabled
     else:
         assert isinstance(result, torch.Tensor)
         assert len(kernel_calls) == 1
+
+
+@pytest.mark.parametrize(
+    "rows,strides", [(209718, (10240, 2560, 4, 10240)), (18, (2**28, 2**28 + 1, 2**28 + 2, 2**28 + 3))]
+)
+def test_rowpair_large_offsets_are_widened_before_multiplication(rows, strides):
+    """Evaluate the real address expression without allocating a huge tensor."""
+    path = Path(__file__).resolve().parents[3] / "vllm_ascend/ops/triton/qwen4_exp/hc.py"
+    node = next(
+        n
+        for n in ast.parse(path.read_text(encoding="utf-8")).body
+        if isinstance(n, ast.FunctionDef) and n.name == "_hc_combine_final_rowpair_kernel"
+    )
+    node.decorator_list.clear()
+    tile = CpuTile()
+    tile.program = rows // 2 - 1
+    addresses = []
+    scope = {"tl": tile, "_hc_combine_final_row_segment": lambda *args: addresses.append(args[:4])}
+    exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), scope)
+    scope["_hc_combine_final_rowpair_kernel"](0, 0, 0, 0, rows, *strides, 2560, 4, True, 2048, 0)
+    assert len(addresses) == 2
+    for lane, values in enumerate(addresses):
+        row = tile.program * 2 + lane
+        assert [int(value) for value in values] == [row * stride for stride in strides]
+        assert all(value.dtype == torch.int64 for value in values)
+    assert int(addresses[-1][0]) > 2**31 - 1
