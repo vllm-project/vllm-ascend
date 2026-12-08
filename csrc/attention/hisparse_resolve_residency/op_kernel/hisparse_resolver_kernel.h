@@ -73,7 +73,8 @@ __simt_callee__ inline int hash_slot(int key, int size) {
 
 __simt_callee__ inline void store_miss(__ubuf__ uint64_t* d, int64_t index, int value) {
     if (!d[15]) return;
-    if (d[56]) ((__gm__ uint8_t*)d[15])[index] = uint8_t(value);
+    if (d[56] == 2) ((__gm__ int32_t*)d[15])[index] = value ? 1 : -1;
+    else if (d[56] == 1) ((__gm__ uint8_t*)d[15])[index] = uint8_t(value);
     else ((__gm__ int32_t*)d[15])[index] = value;
 }
 
@@ -150,6 +151,20 @@ __simt_callee__ inline void compact_attention(
     for (int col = total + tid; col < topk; col += kThreads) attention[target_row + col] = -1;
     if (tid == 0 && counts) counts[int64_t(row) * d[52]] = total;
     asc_syncthreads();
+    if (d[56] == 2) {
+        // Apply the physical-column permutation to the plan, including holes
+        // between valid columns. Reuse the retired physical-row scratch.
+        auto plan = (__gm__ int32_t*)d[15] + source_row;
+        for (int col = tid; col < topk; col += kThreads) values[col] = plan[col];
+        asc_syncthreads();
+        for (int col = tid; col < topk; col += kThreads) {
+            const uint32_t bit = uint32_t(1) << (col & 31);
+            const uint32_t mask = masks[col >> 5];
+            if (mask & bit) plan[offsets[col >> 5] + __popc(mask & (bit - 1))] = values[col];
+        }
+        for (int col = total + tid; col < topk; col += kThreads) plan[col] = -1;
+        asc_syncthreads();
+    }
 }
 
 template<bool kQualified>
@@ -538,7 +553,15 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
             int host = resolved[index];
             if (physical < 0 && host >= 0) {
                 int h = lookup(keys, host, hash_size);
-                int slot = values[h] & kSlotMask;
+                const int entry = values[h];
+                if (d[56] == 2 && (entry & kMiss) != 0) {
+                    // The union's first-reference pass marked exactly one
+                    // writer across all MTP rows of this request. Duplicates
+                    // read the same Host row directly until writeback completes.
+                    auto plan = (__gm__ int32_t*)d[15];
+                    plan[index] = plan[index] == 1 ? host : -2 - host;
+                }
+                int slot = entry & kSlotMask;
                 int block = table[int64_t(request) * d[49] + slot / int(d[48])];
                 physical = block * int(d[48]) + slot % int(d[48]);
             }

@@ -149,6 +149,13 @@ to use six active streams per rank. Valid values are `4`, `6` and `8` (the
 default). The MemFabric SDK provisions eight channels at startup for every
 setting.
 
+Set `"enable_hisparse_urma_leader_fusion":true` with URMA prefetch to fuse the
+leader's Host KV refill, Hot writeback, and quantized sparse attention in
+eligible FP8 C8 FULL decode groups on Ascend 950. The resolver produces the
+leader's signed Host source plan alongside the existing compact follower
+plan. The three followers still use AICPU/URMA prefetch at the configured
+stream count. The default Leader path uses a standalone gather.
+
 Measure decode performance on the target deployment. Compare the Host and
 device descriptor backends with the same model, tensor parallel size, graph mode,
 input/output lengths and request concurrency. Report prefetch duration and

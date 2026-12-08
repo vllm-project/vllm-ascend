@@ -66,7 +66,7 @@ inline void resolve_residency(
     const std::optional<at::Tensor> &miss_mask, const std::optional<at::Tensor> &stats,
     int64_t host_rows, int64_t hot_block_size, int64_t source_block_size,
     int64_t resident_block_size, int64_t resident_null_block,
-    int64_t attention_block_stride, int64_t union_rows, int64_t attention_capacity)
+    int64_t attention_block_stride, int64_t union_rows, int64_t attention_capacity, bool signed_plan)
 {
     const int64_t topk = logical.size(1);
     // EXEC_NPU_CMD binds arguments to non-const lvalue references, so every
@@ -89,7 +89,18 @@ inline void resolve_residency(
     const int64_t hot_table_stride = hot_table.stride(0);
     const int64_t attention_stride = attention ? attention->stride(0) : topk;
     const int64_t counts_stride = counts ? counts->stride(0) : 1;
-    const int64_t miss_mask_bytes = static_cast<int64_t>(miss_mask.has_value() && miss_mask->element_size() == 1);
+    if (signed_plan) {
+        TORCH_CHECK(!is_arch22_soc() && attention_capacity > 0 && attention.has_value() &&
+                    miss_mask.has_value() && miss_mask->scalar_type() == at::kInt &&
+                    miss_mask->sizes() == logical.sizes() && miss_mask->device() == logical.device() &&
+                    miss_mask->is_contiguous() && !miss_mask->is_alias_of(*attention) &&
+                    host_rows > 0 && host_rows < 2147483647,
+                    "HiSparse signed plans require a separate dense A5 int32 [queries,topk] output and compact C8 indices");
+    }
+    // The legacy modes are 0 (word flags) and 1 (byte flags); 2 requests
+    // a column-aligned signed host-source plan from the same resolver pass.
+    const int64_t miss_mask_bytes = signed_plan ? 2 : static_cast<int64_t>(
+        miss_mask.has_value() && miss_mask->element_size() == 1);
     EXEC_NPU_CMD(
         aclnnHisparseResolveResidency,
         logical, hot_table,

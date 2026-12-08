@@ -3,6 +3,7 @@
 """Exercise the device-specific dispatch inside Core's real group staging loop."""
 
 from contextlib import nullcontext
+from inspect import signature
 from types import MethodType, SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
@@ -55,7 +56,11 @@ def group_case(monkeypatch):
     leader_cache.prefetch_decode_group = True
     group.leader = leader_cache.runtime
     group.followers = [cache.runtime for cache in caches[1:]]
-    group.leader._resolve_residency = Mock(side_effect=lambda **kwargs: calls.append(("resolve",)))
+    group.leader._resolve_residency = Mock(
+        side_effect=lambda **kwargs: calls.append(
+            ("resolve", group.leader.cache_ops.urma_group.signed_plan_for(group.leader.cache_ops))
+        )
+    )
     mode = SimpleNamespace(cudagraph_runtime_mode=CUDAGraphMode.FULL)
     metadata = SimpleNamespace(num_prefills=0, num_decode_tokens=4, num_actual_tokens=4, pcp_has_global_prefill=False)
     monkeypatch.setattr(urma_group, "get_forward_context", lambda: mode)
@@ -102,15 +107,24 @@ def group_case(monkeypatch):
     )
 
 
-def test_group_defers_payload_waits_to_follower_attention(group_case):
+@pytest.mark.parametrize("fuse_leader", [False, True])
+def test_group_defers_payload_waits_to_follower_attention(group_case, fuse_leader):
     case = group_case
     stream = case.group.copy_stream
+    ops = case.group.leader.cache_ops
+    ops.leader_plan = torch.full((8, 32), -1, dtype=torch.int32)
     with urma_sync.capture_scope(SimpleNamespace()):
-        case.dispatch.select_swap_in(case.cache, case.metadata)()
+        swap_in, plan = case.dispatch.select_swap_in(case.cache, case.metadata, fuse_leader=fuse_leader)
+        if fuse_leader:
+            assert plan.shape == (4, 32) and plan.data_ptr() == ops.leader_plan.data_ptr()
+        else:
+            assert plan is None
+        swap_in()
+        assert case.dispatch.signed_plan_for(ops) is None
         assert case.calls == [
-            ("resolve",),
+            ("resolve", plan),
             ("publish", stream),
-            ("gather", 0),
+            *([] if fuse_leader else [("gather", 0)]),
             ("ready", 0, stream),
             ("ready", 1, stream),
             ("ready", 2, stream),
@@ -124,6 +138,34 @@ def test_group_defers_payload_waits_to_follower_attention(group_case):
     # A standalone gather from the same binding has no active group ticket.
     case.group.followers[0]._swap_rows(slice(0, 1))
     assert case.calls[-1] == ("gather", 1)
+
+
+@pytest.mark.parametrize("fuse_leader", [False, True])
+def test_resolver_preserves_compact_outputs_alongside_signed_plan(fuse_leader):
+    ops = HiSparseNPUOps(None)
+    compact = tuple(torch.empty((4, 32), dtype=torch.int32) for _ in range(2))
+    counts = torch.empty(4, dtype=torch.int32)
+    plan = torch.empty_like(compact[0]) if fuse_leader else None
+    ops.urma_group = SimpleNamespace(signed_plan_for=lambda _: plan)
+    arguments = dict.fromkeys(signature(ops.hisparse_resolve_residency).parameters)
+    arguments.update(
+        global_indices=compact[0],
+        host_cache=torch.empty((128, 656)),
+        hot_cache=torch.empty((1, 128, 656)),
+        swap_host_physical_rows=compact[0],
+        swap_device_physical_rows=compact[1],
+        swap_counts=counts,
+    )
+    launch = Mock()
+    workspace = SimpleNamespace(
+        first_refs=torch.empty(4 * 32, dtype=torch.int32),
+        errors=torch.empty(4, 8),
+        native=SimpleNamespace(hisparse_resolve_residency=launch),
+    )
+    ops._resolve(workspace, arguments)
+    args, kwargs = launch.call_args
+    assert all(actual is expected for actual, expected in zip(args[14:18], (*compact, counts, plan), strict=True))
+    assert kwargs == ({"signed_plan": True} if fuse_leader else {})
 
 
 @pytest.mark.parametrize(
@@ -163,7 +205,7 @@ def test_ineligible_batch_keeps_original_swap(group_case, condition):
         case.cache.prefetch_decode_group = False
     scope = nullcontext() if condition == "unarmed" else urma_sync.capture_scope(SimpleNamespace())
     with scope:
-        assert case.dispatch.select_swap_in(case.cache, case.metadata) is case.cache.swap_in
+        assert case.dispatch.select_swap_in(case.cache, case.metadata, fuse_leader=True) == (case.cache.swap_in, None)
 
 
 def test_partial_group_capture_raises_and_resets_context(group_case):
@@ -173,7 +215,8 @@ def test_partial_group_capture_raises_and_resets_context(group_case):
         urma_sync.capture_scope(SimpleNamespace()),
         pytest.raises(RuntimeError, match="before all followers were staged"),
     ):
-        case.dispatch.select_swap_in(case.cache, case.metadata)()
+        swap_in, _ = case.dispatch.select_swap_in(case.cache, case.metadata)
+        swap_in()
     case.group.followers[0]._swap_rows(slice(0, 4))
     assert case.calls[-1] == ("gather", 1)
 
@@ -186,7 +229,7 @@ def test_foreign_arena_cannot_join_the_group(group_case):
     follower.cache_ops = ops
     assert ops.urma_group is None
     with urma_sync.capture_scope(SimpleNamespace()):
-        assert case.dispatch.select_swap_in(case.cache, case.metadata) is case.cache.swap_in
+        assert case.dispatch.select_swap_in(case.cache, case.metadata) == (case.cache.swap_in, None)
 
 
 def test_index_groups_reuse_a_single_stream_outside_the_default_pool(monkeypatch):

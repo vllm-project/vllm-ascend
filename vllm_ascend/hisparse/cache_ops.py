@@ -132,6 +132,8 @@ class HiSparseNPUOps:
         self.attention_block_stride = attention_block_stride
         self.attention_lengths = attention_lengths
         self.urma_group = None
+        self.leader_host = None
+        self.leader_plan = None
 
     def hisparse_resolve_residency(
         self,
@@ -260,6 +262,9 @@ class HiSparseNPUOps:
         """
         rows, topk = arguments["global_indices"].shape
         resolved = workspace.first_refs[: rows * topk].view(rows, topk)
+        signed_plan = None if self.urma_group is None else self.urma_group.signed_plan_for(self)
+        if signed_plan is not None and arguments["miss_mask"] is not None:
+            raise RuntimeError("HiSparse leader fusion requires the compact resolver")
         workspace.native.hisparse_resolve_residency(
             arguments["global_indices"],
             arguments["hot_block_table"],
@@ -278,7 +283,7 @@ class HiSparseNPUOps:
             arguments["swap_host_physical_rows"],
             arguments["swap_device_physical_rows"],
             arguments["swap_counts"],
-            None,
+            signed_plan,
             arguments["stats"],
             arguments["host_cache"].shape[0],
             arguments["hot_cache"].shape[1],
@@ -288,6 +293,7 @@ class HiSparseNPUOps:
             arguments["attention_block_stride"] if self.attention_block_stride is None else self.attention_block_stride,
             arguments["max_union_rows"],
             self.attention_capacity,
+            **({"signed_plan": True} if signed_plan is not None else {}),
         )
 
     def hisparse_gather_compact(

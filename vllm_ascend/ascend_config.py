@@ -718,6 +718,7 @@ class AscendConfig:
     sfa_dcp_force_tmajor_restore: bool = False
     enable_force_eplb: bool = False
     enable_hisparse_urma_prefetch: bool = False
+    enable_hisparse_urma_leader_fusion: bool = False
     hisparse_urma_descriptor_backend: Literal["host", "device"] = "host"
     hisparse_urma_prefetch_streams: Literal[4, 6, 8] = 8
     enable_pcp_o_proj_weight_sharding: bool = True

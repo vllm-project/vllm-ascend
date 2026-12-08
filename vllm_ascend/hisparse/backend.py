@@ -13,6 +13,8 @@ import torch
 from vllm.logger import logger
 from vllm.v1.hisparse.backend import HiSparseBackend
 
+from vllm_ascend.ascend_config import get_ascend_config
+
 if TYPE_CHECKING:
     from vllm.v1.hisparse.runtime import HiSparseRuntime
     from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -188,7 +190,7 @@ class AscendHiSparseBackend(HiSparseBackend):
         if getattr(mapping, "_urma_pool", None) is not None and len(group.followers) == 3:
             from .urma_group import bind_urma_group
 
-            bind_urma_group(runtime, ops)
+            bind_urma_group(runtime, ops, fuse_leader=get_ascend_config().enable_hisparse_urma_leader_fusion)
         if prepared is not None:
             del runtime._ascend_profiled_cache_ops
         return ops

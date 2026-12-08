@@ -37,6 +37,7 @@ The following table lists additional configuration options available in vLLM Asc
 | Name                                | Type | Default | Description                                                                                               |
 |-------------------------------------|------|---------|-----------------------------------------------------------------------------------------------------------|
 | `enable_hisparse_urma_prefetch` | bool | `false` | Prefetch the three followers of a four-layer HiSparse FULL decode group using AICPU/URMA on Ascend 950. Requires a rank-local Host pool and a MemFabric SDK with eight-lane support. See [HiSparse](../feature_guide/hisparse.md). |
+| `enable_hisparse_urma_leader_fusion` | bool | `false` | Fuse the leader's Host KV refill and quantized sparse attention in eligible Ascend 950 FP8 C8 FULL decode groups. Requires `enable_hisparse_urma_prefetch` and a build with the packed C8 fused operator. |
 | `hisparse_urma_descriptor_backend` | string | `"host"` | Select `"host"` or `"device"` descriptor generation for HiSparse URMA prefetch. Device generation requires the Ascend 950 SIMT kernel and supports up to 1024 decode rows. |
 | `hisparse_urma_prefetch_streams` | int | `8` | Number of active AICPU/URMA payload streams per rank. Accepts `4`, `6` or `8` for either descriptor backend. |
 | `xlite_graph_config`                | dict | `{}`    | Configuration options for Xlite graph mode                                                                |

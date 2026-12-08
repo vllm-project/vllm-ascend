@@ -15,7 +15,7 @@ from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_
 from vllm_ascend.hisparse.cache_ops import _cache_layout
 
 
-def bind_urma_group(runtime, ops) -> None:
+def bind_urma_group(runtime, ops, *, fuse_leader: bool = False) -> None:
     """Bind one context to the leader and the followers sharing its local arena."""
     if not get_current_hardware_profile().supports(HardwareCapability.HISPARSE_URMA_PREFETCH):
         return
@@ -36,6 +36,11 @@ def bind_urma_group(runtime, ops) -> None:
 
         ops.urma_prefetch_resources = prepare_prefetch(runtime)
         ops.urma_group = UrmaGroup()
+        physical = group.shared_topk.physical_topk_indices if fuse_leader else None
+        if physical is not None and ops.attention_capacity and 0 < physical.shape[1] <= 2048:
+            host = runtime.host_cache.view(-1, 1, row_bytes)
+            ops.leader_host = torch.ops._C_ascend.hisparse_mapped_host_view(host, ops.host_mapping.address_of(host))
+            ops.leader_plan = torch.empty_like(physical, memory_format=torch.contiguous_format)
     else:
         leader_ops = group.leader.cache_ops
         if pool is getattr(leader_ops.host_mapping, "_urma_pool", None):
@@ -86,6 +91,7 @@ def register_urma_index_layer(builder, has_indexer, vllm_config, *, row_width, k
 class _GroupCapture:
     leader: Any
     followers: tuple
+    signed_plan: torch.Tensor | None = None
     ticket: Any = None
     next_follower: int = 0
 
@@ -96,7 +102,7 @@ class UrmaGroup:
         # replace the calls made synchronously inside this leader's swap_in.
         self._capture: ContextVar[_GroupCapture | None] = ContextVar("hisparse_urma_group", default=None)
 
-    def select_swap_in(self, cache, metadata):
+    def select_swap_in(self, cache, metadata, *, fuse_leader: bool = False):
         from .urma_sync import capturing
 
         leader = cache.runtime
@@ -111,7 +117,7 @@ class UrmaGroup:
             or not leader.backend.is_current_stream_capturing()
             or not capturing()
         ):
-            return cache.swap_in
+            return cache.swap_in, None
 
         followers = tuple(group.followers)
         members = cache.index_group_caches
@@ -122,7 +128,7 @@ class UrmaGroup:
             or leader is not group.leader
             or any(member.draft_layer for member in members)
         ):
-            return cache.swap_in
+            return cache.swap_in, None
         for runtime, member in zip(followers, members[1:], strict=True):
             if (
                 member.runtime is not runtime
@@ -130,14 +136,25 @@ class UrmaGroup:
                 or runtime.device != leader.device
                 or getattr(runtime.cache_ops, "urma_group", None) is not self
             ):
-                return cache.swap_in
+                return cache.swap_in, None
 
-        return partial(self._swap_in, cache, _GroupCapture(leader, followers))
+        plan = leader.cache_ops.leader_plan if fuse_leader else None
+        plan = None if plan is None else plan[: metadata.num_decode_tokens]
+        capture = _GroupCapture(leader, followers, signed_plan=plan)
+        return partial(self._swap_in, cache, capture), plan
+
+    def signed_plan_for(self, ops):
+        capture = self._capture.get()
+        if capture is not None and ops is capture.leader.cache_ops:
+            return capture.signed_plan
+        return None
 
     def _swap_in(self, cache, capture, *args, **kwargs):
         token = self._capture.set(capture)
         try:
             result = cache.swap_in(*args, **kwargs)
+            if capture.signed_plan is not None and capture.ticket is None:
+                raise RuntimeError("Core skipped the compact refill while capturing HiSparse leader fusion")
             if capture.ticket is not None and capture.next_follower != len(capture.followers):
                 raise RuntimeError("Core finished the HiSparse group before all followers were staged")
             return result
@@ -145,7 +162,7 @@ class UrmaGroup:
             self._capture.reset(token)
 
     def gather_follower(self, ops, source_rows, destination_rows, counts) -> bool:
-        """Publish before the leader gather and defer follower waits until attention."""
+        """Publish the follower refills and indicate which gathers are handled."""
         from .urma_sync import defer_follower_wait
 
         capture = self._capture.get()
@@ -158,7 +175,7 @@ class UrmaGroup:
             capture.ticket = prefetch_followers(
                 capture.leader, capture.followers, source_rows, destination_rows, counts, stream
             )
-            return False
+            return capture.signed_plan is not None
         index = capture.next_follower
         if capture.ticket is None or index >= len(capture.followers) or ops is not capture.followers[index].cache_ops:
             raise RuntimeError("Unexpected compact gather order while recording HiSparse URMA follower waits")

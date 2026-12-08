@@ -522,12 +522,14 @@ class AscendHiSparseImpl(AscendSFAImpl):
         # which would duplicate the write and can overwrite unrelated slab rows.
         return
 
-    def _c8_physical_attention(self, query, query_rope, cache, indices, *, indices_are_mapped=False, lengths=None):
+    def _c8_physical_attention(
+        self, query, query_rope, cache, indices, *, indices_are_mapped=False, lengths=None, leader_refill=None
+    ):
         """Adapt native packed rows to the existing quantized SFA operation.
 
         Keep compaction stable, including duplicates. Decode lengths describe
-        binding/graph geometry; Prefill retains current device writes. Neither
-        path introduces a Host read or a new stream/event policy.
+        binding/graph geometry; prefill retains device writes. A fused leader
+        reads the mapped Host rows selected by the resolver.
         """
         from vllm_ascend.hisparse.c8 import compact_c8_indices, map_c8_physical_indices
 
@@ -558,6 +560,18 @@ class AscendHiSparseImpl(AscendSFAImpl):
         if lengths is None:
             query_ends.fill_(rows)
             key_length.fill_(view.shape[0])
+        if leader_refill is not None:
+            host, plan = leader_refill
+            return torch.ops._C_ascend.npu_fused_sparse_attention_overlap.c8(
+                packed_query,
+                view,
+                mapped.contiguous().unsqueeze(1),
+                host,
+                plan.unsqueeze(1),
+                query_ends,
+                key_length,
+                scale,
+            )[0]
         result = torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm(
             query=packed_query,
             key=view,
@@ -593,6 +607,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
         *,
         indices_are_mapped=False,
         lengths=None,
+        leader_refill=None,
     ):
         if self.enable_sparse_sfa_c8:
             return self._c8_physical_attention(
@@ -602,6 +617,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 physical_topk,
                 indices_are_mapped=indices_are_mapped,
                 lengths=lengths,
+                leader_refill=leader_refill,
             )
         from vllm_ascend.hisparse.cache_ops import pack_attention_rows
 
@@ -760,9 +776,20 @@ class AscendHiSparseImpl(AscendSFAImpl):
             # The generic index-group resident shortcut uses the CUDA sparse
             # index converter when a batch also contains prefill tokens.
             swap_in = cache.swap_in
-            urma_group = getattr(cache.runtime.cache_ops, "urma_group", None)
+            ops = cache.runtime.cache_ops
+            urma_group = getattr(ops, "urma_group", None)
+            leader_plan = None
             if urma_group is not None and cache.runtime.is_group_leader:
-                swap_in = urma_group.select_swap_in(cache, metadata)
+                fuse_leader = (
+                    ops.leader_plan is not None
+                    and self.enable_sparse_sfa_c8
+                    and not self.pcp_enabled
+                    and q_pe is not None
+                    and ql_nope.dtype == torch.bfloat16
+                    and 0 < ql_nope.shape[1] <= 64
+                    and logical.shape[1] == ops.leader_plan.shape[1]
+                )
+                swap_in, leader_plan = urma_group.select_swap_in(cache, metadata, fuse_leader=fuse_leader)
             physical = swap_in(
                 metadata.req_id_per_token[:num_decode],
                 block_table=cache.source_block_table,
@@ -772,18 +799,19 @@ class AscendHiSparseImpl(AscendSFAImpl):
             )
             lengths = None
             if self.enable_sparse_sfa_c8:
-                query_lengths, key_length = cache.runtime.cache_ops.attention_lengths
+                query_lengths, key_length = ops.attention_lengths
                 lengths = query_lengths[num_decode : num_decode + 1], key_length
             if urma_group is not None and not cache.runtime.is_group_leader:
-                wait_for_follower(cache.runtime.cache_ops)
+                wait_for_follower(ops)
             outputs.append(
                 self._attention_physical(
                     ql_nope[:num_decode],
                     q_pe[:num_decode] if q_pe is not None else None,
                     self.index_group.physical_kv_cache(self.index_group_index),
                     physical,
-                    indices_are_mapped=cache.runtime.cache_ops.attention_capacity > 0,
+                    indices_are_mapped=ops.attention_capacity > 0,
                     lengths=lengths,
+                    leader_refill=None if leader_plan is None else (ops.leader_host, leader_plan),
                 )
             )
         if metadata.num_prefills:
