@@ -87,11 +87,6 @@ def _normalize_chunk_inputs(
     return q, k, v, g, beta, input_was_tnd
 
 
-def _torch_l2norm(x: torch.Tensor) -> torch.Tensor:
-    value = x.float()
-    return (value * torch.rsqrt(value.square().sum(dim=-1, keepdim=True) + 1e-6)).to(x.dtype)
-
-
 def _torch_chunk_gated_delta_rule_chunked(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -116,9 +111,8 @@ def _torch_chunk_gated_delta_rule_chunked(
     """
     initial_dtype = query.dtype
     if use_qk_l2norm_in_kernel:
-        normalize = l2norm_310p if query.device.type == "npu" else _torch_l2norm
-        query = normalize(query)
-        key = normalize(key)
+        query = l2norm_310p(query)
+        key = l2norm_310p(key)
 
     query, key, value, beta, g = [
         x.transpose(1, 2).contiguous().to(torch.float32) for x in (query, key, value, beta, g)
