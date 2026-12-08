@@ -79,11 +79,7 @@ from vllm_ascend.attention.dsa_v41 import (
 )
 from vllm_ascend.core.kv_cache_interface import resolve_bounded_replay
 from vllm_ascend.device.device_op import DeviceOperator
-from vllm_ascend.device.hardware_profile import (
-    HardwareCapability,
-    get_current_hardware_profile,
-    supports_deepgemm_mega_mhc,
-)
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_padding_mask,
@@ -96,7 +92,7 @@ from vllm_ascend.ops.mmrs import SequenceParallelMMReduceScatterOp
 from vllm_ascend.ops.rope_dsv4 import ComplexExpRotaryEmbedding
 from vllm_ascend.ops.triton.fold_indexer_cache import fold_indexer_cache_rows
 from vllm_ascend.ops.triton.mul_add import muls_add_triton
-from vllm_ascend.third_party.deepgemm import has_bundled_deepgemm
+from vllm_ascend.third_party.deepgemm import supports_deepgemm_mega_mhc
 from vllm_ascend.utils import (
     get_rotation_path,
     normalize_deepseek_v41_config,
@@ -1079,7 +1075,6 @@ class DeepseekV41DecoderLayer(nn.Module):
             and config.hidden_size % 1024 == 0
             and config.hc_sinkhorn_iters >= 1
             and supports_deepgemm_mega_mhc()
-            and has_bundled_deepgemm()
         )
         self.input_layernorm = RMSNorm(config.hidden_size, eps=self.norm_eps)
         self.post_attention_layernorm = RMSNorm(config.hidden_size, eps=self.norm_eps)

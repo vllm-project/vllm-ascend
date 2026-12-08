@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
+from types import ModuleType
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
 
 from vllm_ascend.models.deepseek_v41 import mega_mhc as adapter
+from vllm_ascend.third_party import deepgemm
 
 
 def inputs(device):
@@ -103,3 +105,42 @@ def test_direct_fp8_outputs_reject_two_scale_layouts():
     ):
         adapter.mega_mhc_into(*args, out_fp8=activation, out_scale=routed_scale, out_gemm_scale=gemm_scale)
     load.assert_not_called()
+
+
+@pytest.fixture
+def clear_deepgemm_cache():
+    deepgemm._get_deepgemm.cache_clear()
+    yield
+    deepgemm._get_deepgemm.cache_clear()
+
+
+def test_external_megamhc_package_is_loaded_once(clear_deepgemm_cache):
+    module = ModuleType("deep_gemm")
+    module.mega_mhc = MagicMock()
+    with patch.object(deepgemm, "import_module", return_value=module) as load:
+        assert deepgemm.supports_deepgemm_mega_mhc()
+        assert deepgemm.load_deepgemm() is module
+    load.assert_called_once_with("deep_gemm")
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ModuleNotFoundError(name="deep_gemm"),
+        ModuleNotFoundError(name="tilelang"),
+        ImportError("undefined symbol"),
+        OSError("missing shared library"),
+        RuntimeError("extension initialization failed"),
+    ],
+)
+def test_megamhc_unavailable_when_package_import_fails(clear_deepgemm_cache, error):
+    with patch.object(deepgemm, "import_module", side_effect=error) as load:
+        assert not deepgemm.supports_deepgemm_mega_mhc()
+        with pytest.raises(RuntimeError, match="requires an installed DeepGEMM-Ascend package"):
+            deepgemm.load_deepgemm()
+    load.assert_called_once_with("deep_gemm")
+
+
+def test_megamhc_unavailable_when_package_lacks_kernel(clear_deepgemm_cache):
+    with patch.object(deepgemm, "import_module", return_value=ModuleType("deep_gemm")):
+        assert not deepgemm.supports_deepgemm_mega_mhc()
