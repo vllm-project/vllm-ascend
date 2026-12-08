@@ -210,7 +210,7 @@ struct SMLAParaInfo {
     const int32_t *oriWinRight = nullptr;
     const char *layoutQ = nullptr;
     const char *layoutKv = nullptr;
-    const uint32_t *topkValueMode = nullptr;
+    const int64_t *topkValueMode = nullptr;
     const bool *returnSoftmaxLse = nullptr;
 };
 
@@ -459,7 +459,7 @@ public:
     ge::graphStatus GetSparseBlockCount();
     ge::graphStatus GetActualseqInfo();
     ge::graphStatus GetSinks();
-    uint64_t GetOptionalInputStride0(uint32_t inputIndex) const;
+    ge::graphStatus GetKvStride0(uint32_t inputIndex, uint64_t &stride0) const;
     void GenerateInfo(SMLATilingInfo &smlaInfo);
     ge::graphStatus Parse(SMLATilingInfo &smlaInfo);
     std::vector<uint64_t> GetKvstride(const gert::Shape &shape, const SMLALayout &layout) const;

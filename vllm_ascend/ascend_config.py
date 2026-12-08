@@ -34,6 +34,7 @@ from vllm.utils.math_utils import cdiv
 
 from vllm_ascend.config_utils import config
 from vllm_ascend.device.device_config import get_ascend_device_type, is_950
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.expert_transfer.expert_offload_config import validate_expert_offload_config
 
@@ -889,6 +890,12 @@ class AscendConfig:
 
         vc = vllm_config
         if self.dsv41_int8_long_kv:
+            from vllm_ascend.utils import is_deepseek_v41
+
+            if vc.model_config is None or not is_deepseek_v41(vc.model_config.hf_config):
+                raise ValueError("dsv41_int8_long_kv requires a DeepSeek V4.1 model.")
+            if get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3):
+                raise ValueError("dsv41_int8_long_kv requires an Ascend A2 or A3 device.")
             parallel = vc.parallel_config
             if (
                 parallel.pipeline_parallel_size != 1

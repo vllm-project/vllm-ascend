@@ -37,6 +37,12 @@
 
     其中$\tilde{K}=\tilde{V}$为基于ori_kv、cmp_kv以及cmp_ratio等入参控制的实际参与计算的 $KV$。
 
+## A2/A3 G64 INT8 CSA
+
+- `cmp_kv` 每行包含 512 个 INT8 值和 8 个 FP32 scale，共 544 字节。跨页视图需要向 tiling 提供第 0 轴的真实 stride。
+- `cmp_sparse_indices` 每行有效索引连续放在前面，取值小于该 query 的因果可见压缩 KV 长度，剩余位置填 `-1`。有效索引可以按分数顺序排列。
+- `topk_value_mode` 取 1 时逐层读取 KV，取 71 时发布 H8 组共享的 payload，取 72 时复用该 payload。71 和 72 要求同一组共用压缩 KV、TopK 和 query 行顺序。
+
 ## 参数说明
 >
 > **说明：**<br>

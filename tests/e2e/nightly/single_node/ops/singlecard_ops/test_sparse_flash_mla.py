@@ -10,7 +10,8 @@ from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.utils import enable_custom_op
 
 
-def test_band_visible_lengths_require_one_row_per_query():
+@pytest.fixture
+def band_attention_case():
     if get_ascend_device_type() == AscendDeviceType.A5:
         pytest.skip("Continuous band visible-length replay requires the A2/A3 custom op")
     enable_custom_op()
@@ -52,6 +53,11 @@ def test_band_visible_lengths_require_one_row_per_query():
         layout_q="TND",
         layout_kv="PA_BBND",
     )
+    return query, visible, kwargs
+
+
+def test_band_visible_lengths_require_one_row_per_query(band_attention_case):
+    query, visible, kwargs = band_attention_case
     output, _ = torch.ops._C_ascend.npu_sparse_flash_mla(query, ori_topk_length=visible, **kwargs)
     torch.npu.synchronize()
     assert output.shape == query.shape
@@ -63,4 +69,12 @@ def test_band_visible_lengths_require_one_row_per_query():
 
     with pytest.raises(RuntimeError, match="TND band ori_topk_length shape must be"):
         torch.ops._C_ascend.npu_sparse_flash_mla(query, ori_topk_length=visible[:1], **kwargs)
+        torch.npu.synchronize()
+
+
+@pytest.mark.parametrize("mode", [-1, 0, 2, 70, (1 << 32) + 1])
+def test_rejects_invalid_topk_value_mode(band_attention_case, mode):
+    query, visible, kwargs = band_attention_case
+    with pytest.raises(RuntimeError, match="Topk_value_mode must be 1, 71, or 72"):
+        torch.ops._C_ascend.npu_sparse_flash_mla(query, ori_topk_length=visible, topk_value_mode=mode, **kwargs)
         torch.npu.synchronize()

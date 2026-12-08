@@ -7,10 +7,10 @@ from types import SimpleNamespace
 
 import torch
 import torch_npu  # noqa: F401
-from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
 
 from tests.deepseek_v41_utils import pack_test_caches
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41Impl, H8GroupedInt8KV
+from vllm_ascend.core.kv_cache_compat import register_all_kvcache_specs
 from vllm_ascend.core.kv_cache_interface import register_ascend_kv_cache_specs
 from vllm_ascend.models.deepseek_v41.long_kv import pack_long_kv_int8
 from vllm_ascend.utils import bootstrap_custom_op_env, enable_custom_op
