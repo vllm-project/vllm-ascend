@@ -1,0 +1,9 @@
+pr: 21922
+entries:
+  - category: feature
+    text: >-
+      DeepSeek V4.1 on Model Runner V2 now supports `--swa-bounded-replay` with
+      FlashComm1, including multi-rank prefill context parallelism (PCP) on a
+      single pipeline stage. Bounded replay can redistribute retained prompt
+      tokens across PCP ranks to balance decoder work. It is enabled by default
+      in supported configurations and can be disabled with `--no-swa-bounded-replay`.
