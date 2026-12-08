@@ -215,25 +215,31 @@ class DetectorManager:
                 RequestIoSnapshotManager.get().append_batch(resolved_ids, sampled_token_ids)
             return [], None
 
+        repeat_enabled = bool(resolved_ids) and self.token_repeat_enabled()
+        owners = None
         if need_io and io_owner:
-            RequestIoSnapshotManager.get().append_batch(resolved_ids, sampled_token_ids)
+            io = RequestIoSnapshotManager.get()
+            if repeat_enabled:
+                owners = io.append_single_token_batch(resolved_ids, sampled_token_ids)
+            if owners is None:
+                io.append_batch(resolved_ids, sampled_token_ids)
 
         alerts: list[Incident] = []
         alerts.extend(self._logits_finite_det.check_deferred(skip_req_ids=skip))
 
         # CPU snapshot only when there is something left to detect: no reqs,
         # CPU detectors off, or every req already stop-detected (max_per_req).
-        if not resolved_ids or not self.token_repeat_enabled() or all(rid in skip for rid in resolved_ids if rid):
+        if not repeat_enabled or all(rid in skip for rid in resolved_ids if rid):
             return alerts, None
 
         snap = AfterSampleCpuSnapshot(
             req_ids=list(resolved_ids),
             detector_epoch=self._token_repeat_det.epoch,
-            request_states={
+            request_states={rid: ref(state) for rid, state in owners.items()} if owners is not None else {
                 rid: ref(state) if (state := RequestGuardStore.get().get_state(rid)) is not None else None
                 for rid in resolved_ids
             },
-            has_nonempty_sampled=has_nonempty_sampled_row(resolved_ids, sampled_token_ids),
+            has_nonempty_sampled=owners is not None or has_nonempty_sampled_row(resolved_ids, sampled_token_ids),
             skip_req_ids=skip,
         )
         return alerts, snap

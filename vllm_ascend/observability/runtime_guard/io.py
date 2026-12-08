@@ -23,7 +23,7 @@ from typing import Any
 
 import torch
 
-from vllm_ascend.observability.runtime_guard.state import RequestGuardStore
+from vllm_ascend.observability.runtime_guard.state import RequestGuardState, RequestGuardStore
 
 # ---- token helpers ----
 
@@ -252,6 +252,25 @@ class RequestIoSnapshotManager:
             except (IndexError, TypeError, KeyError):
                 continue
             self.append_output(req_id, row)
+
+    def append_single_token_batch(
+        self, req_ids: list[str], sampled_rows: Any
+    ) -> dict[str, RequestGuardState] | None:
+        if type(sampled_rows) is not list or len(sampled_rows) != len(req_ids):
+            return None
+        rows = []
+        for rid, row in zip(req_ids, sampled_rows):
+            if type(rid) is not str or not rid or type(row) is not list or len(row) != 1:
+                return None
+            token = row[0]
+            if type(token) is not int or token < 0:
+                return None
+            rows.append((rid, token))
+        owners = RequestGuardStore.get().append_single_token_batch(rows)
+        if owners is not None:
+            for rid in owners:
+                self.clear_req_cache(rid)
+        return owners
 
     def snapshot(
         self,

@@ -611,6 +611,16 @@ class RequestGuardStore:
                 self._by_req[rid] = state
             state.output_token_ids.extend(token_ids)
 
+    def append_single_token_batch(self, rows: list[tuple[str, int]]) -> dict[str, RequestGuardState] | None:
+        """Append to existing rows as one operation, or defer the entire batch."""
+        with self._lock:
+            owners = {rid: self._by_req[rid] for rid, _ in rows if rid in self._by_req}
+            if any(rid not in owners for rid, _ in rows):
+                return None
+            for rid, token in rows:
+                owners[rid].output_token_ids.append(token)
+            return owners
+
     def new_output_ids_since(self, req_id: str, consumed: int) -> tuple[int, list[int]]:
         """Return ``(total_len, ids[consumed:])``, copying only the new tail.
 
