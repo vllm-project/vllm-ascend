@@ -498,8 +498,8 @@ class TestPCPPoolWorker(unittest.TestCase):
                     self.assertEqual(worker.num_layers, end - start)
                     self.assertEqual(worker.total_layers, 78)
 
-    def test_nonzero_pcp_rank_keeps_tp_and_dcp_save_leader(self):
-        for dcp_size, tp_rank, expected in ((1, 0, True), (2, 1, True), (2, 3, False)):
+    def test_pcp_allows_tp_replicas_but_keeps_dcp_save_leaders(self):
+        for dcp_size, tp_rank, expected in ((1, 3, True), (2, 1, True), (2, 3, False)):
             with self.subTest(dcp_size=dcp_size, tp_rank=tp_rank):
                 worker = make_worker(
                     self,
@@ -5370,8 +5370,8 @@ class TestKVPoolWorkerTpMismatch(unittest.TestCase):
 class TestKVPoolWorkerReachableMasks(unittest.TestCase):
     """Layerwise reachable-mask filtering on the save/load paths."""
 
-    def _make_worker(self):
-        worker = make_worker(self, extra_config={"backend": "memcache"}, use_layerwise=True)
+    def _make_worker(self, **kwargs):
+        worker = make_worker(self, extra_config={"backend": "memcache"}, use_layerwise=True, **kwargs)
         worker.layerwise_offload = True
         worker.num_kv_cache_groups = 1
         worker.grouped_block_size = [16]
@@ -5380,7 +5380,6 @@ class TestKVPoolWorkerReachableMasks(unittest.TestCase):
         worker.group_num_layers = {0: 1}
         worker.hash_block_size = 16
         worker.page_size_bytes = 64
-        worker.head_or_tp_rank = 0
         worker.m_store = MagicMock()
         worker.m_store.batch_is_exist.side_effect = lambda keys: [0] * len(keys)
         return worker
@@ -5556,6 +5555,18 @@ class TestKVPoolWorkerReachableMasks(unittest.TestCase):
         self.assertEqual(allocations[0], [])
         self.assertEqual(len(allocations[3]), 1)
         self.assertIn("@partial@", allocations[3][0])
+
+    def test_pcp_shares_writes_across_tp_replicas_of_each_head(self):
+        for pcp_rank, tp_rank in product(range(2), range(4)):
+            with self.subTest(pcp_rank=pcp_rank, tp_rank=tp_rank):
+                worker = self._make_worker(pcp_size=2, pcp_rank=pcp_rank, tp_size=4, tp_rank=tp_rank, num_kv_heads=2)
+                worker.m_store.batch_alloc.side_effect = lambda keys, *_: [101] * len(keys)
+                request = self._make_request()
+
+                worker._data_plane._alloc_gvas_for_save([request])
+
+                head, replica = divmod(tp_rank, 2)
+                self.assertEqual(request.transfer.save_keys, [f"llama-7b@h{2 * pcp_rank + replica}@{head}"])
 
     def test_pcp_dcp_keeps_every_candidate_on_each_shard_writer(self):
         for rank in range(4):

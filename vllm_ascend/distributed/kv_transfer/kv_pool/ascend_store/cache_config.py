@@ -28,11 +28,19 @@ def is_kv_save_role(kv_role: str, save_decode_cache: bool) -> bool:
 
 
 def get_block_write_sharding(
-    pcp_rank: int, pcp_size: int, tp_rank: int = 0, tp_replicas: int = 1, dcp_size: int = 1
+    pcp_rank: int,
+    pcp_size: int,
+    tp_rank: int = 0,
+    put_step: int = 1,
+    dcp_size: int = 1,
+    *,
+    align_state: bool = False,
 ) -> tuple[int, int]:
     # DCP ranks hold different KV shards of every block, not interchangeable replicas.
     if dcp_size > 1:
         return 0, 1
+    # Align-state keys are TP-specific. Only copies of the same KV head can share writes.
+    tp_replicas = 1 if align_state else put_step
     return pcp_rank * tp_replicas + tp_rank % tp_replicas, pcp_size * tp_replicas
 
 

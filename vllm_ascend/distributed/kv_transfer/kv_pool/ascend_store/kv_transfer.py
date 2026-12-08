@@ -867,18 +867,6 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
         if stored_events:
             self.update_kv_event(stored_events)
 
-    def _tp_replicas(self, group_id: int) -> int:
-        """Number of TP replicas used to distribute this group's block writes.
-
-        ``put_step`` splits blocks across KV-head replicas. DCP and align-state
-        Mamba groups keep every TP rank on the same blocks. KVPP forces
-        ``put_step`` to 1, so each worker keeps the same logical blocks.
-        """
-        align_state_group = group_id < len(self.group_uses_align_state) and self.group_uses_align_state[group_id]
-        if self.dcp_size > 1 or align_state_group:
-            return 1
-        return self.put_step
-
     def _handle_stored_request(self, req_meta: ReqMeta) -> bool:
         """Store missing KV chunks; log validation/PUT failures and return False."""
         if req_meta.can_save is False:
@@ -943,7 +931,6 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
             ) -> bool:
                 return not should_skip(start, start + group_block_size, save_start)
 
-            tp_replicas = self._tp_replicas(group_id)
             # PCP=2, TP=4, KV heads=2, tp_replicas=2:
             # PCP  TP (KV 0 / KV 1)  shard_rank  filtered candidates
             #  0        0 / 2            0      0, 4, ...
@@ -955,7 +942,12 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
                 shard_rank, shard_size = 0, 1
             else:
                 shard_rank, shard_size = get_block_write_sharding(
-                    self.pcp_rank, self.pcp_size, self.tp_rank, tp_replicas, self.dcp_size
+                    self.pcp_rank,
+                    self.pcp_size,
+                    self.tp_rank,
+                    self.put_step,
+                    self.dcp_size,
+                    align_state=align_state_group,
                 )
             iterator = self.token_database.process_token_key_strings_with_block_ids(
                 token_len,

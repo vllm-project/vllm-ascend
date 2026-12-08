@@ -728,6 +728,10 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         if not is_kv_save_role(self.kv_role, self.save_decode_cache):
             return False
 
+        # With PCP, the block mask selects a writer among the KV replicas.
+        if self.pcp_size > 1 and self.dcp_size == 1:
+            return True
+
         # KVPP owners persist disjoint layer shards; every owner saves.
         if getattr(self, "use_kvpp", False):
             return True
@@ -742,9 +746,16 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self, keys: Iterable[str], save_owners: dict[str, int], group_id: int = 0
     ) -> list[bool] | None:
         # KVPP layers and Mamba state are owner-specific, not PCP replicas.
-        if self.use_kvpp or group_id in self.sharded_mamba_group_ids:
+        if self.pcp_size == 1 or self.use_kvpp or group_id in self.sharded_mamba_group_ids:
             return None
-        shard_rank, shard_size = get_block_write_sharding(self.pcp_rank, self.pcp_size, dcp_size=self.dcp_size)
+        shard_rank, shard_size = get_block_write_sharding(
+            self.pcp_rank,
+            self.pcp_size,
+            self.tp_rank,
+            self.put_step,
+            self.dcp_size,
+            align_state=self.group_uses_align_state[group_id],
+        )
         if shard_size == 1:
             return None
         # Shared prefixes can have different candidate offsets across requests.
@@ -1004,7 +1015,6 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         group_id: int = 0,
         layer_idx_in_group: int = 0,
     ) -> None:
-        # MLA replicas share a writer; recurrent state is saved by every TP rank.
         if not self._is_layerwise_save_owner(group_id):
             return
         block_size = get_group_block_size(self.grouped_block_size, group_id)
