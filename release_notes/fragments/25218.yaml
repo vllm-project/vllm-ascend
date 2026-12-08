@@ -1,0 +1,4 @@
+pr: 25218
+entries:
+  - category: feature
+    text: Added opt-in MemCache object key compaction for AscendStore. Set `memcache_key_format` to `"compact-template-sha256-128"` on every pool participant to reduce supported keys to 65 bytes without manually assigning template IDs; the default `"legacy"` preserves existing behavior. Switch readers and writers together and warm the cache after changing formats.
