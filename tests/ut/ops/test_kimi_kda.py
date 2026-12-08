@@ -11,8 +11,6 @@ from torch import nn
 
 import vllm_ascend.ops.kimi_kda as projection_module
 from vllm_ascend.ascend_forward_context import override_mrv2_in_profile_run
-from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.models.glm5next import kda_input_projection_tp as common_projection
 from vllm_ascend.ops.kimi_kda import (
     _PACKED_CONV_WEIGHT_NAME,
@@ -34,37 +32,49 @@ from vllm_ascend.utils import vllm_version_is
 
 
 @pytest.mark.parametrize(
-    "device_type,nz_mode,shape,expect_padding",
+    "tp_size,nz_mode,dtype,head_parallel,expect_padding",
     [
-        (AscendDeviceType.A3, 2, (1542, 7168), True),
-        (AscendDeviceType.A3, 1, (1542, 7168), False),
-        (AscendDeviceType.A3, 2, (1536, 7168), False),
-        (AscendDeviceType.A5, 2, (1542, 7168), False),
+        (1, 2, torch.bfloat16, False, False),
+        (2, 2, torch.bfloat16, False, False),
+        (4, 2, torch.bfloat16, False, True),
+        (8, 2, torch.bfloat16, False, True),
+        (16, 2, torch.bfloat16, False, True),
+        (32, 2, torch.bfloat16, False, True),
+        (8, 2, torch.bfloat16, True, True),
+        (16, 1, torch.bfloat16, False, False),
+        (16, 2, torch.float16, False, False),
     ],
 )
-def test_fused_bfg_aligned_nz_dispatch(monkeypatch, device_type, nz_mode, shape, expect_padding):
-    def init_projection(layer, **kwargs):
+def test_fused_bfg_aligned_nz_dispatch(monkeypatch, tp_size, nz_mode, dtype, head_parallel, expect_padding):
+    shape = (96 * (1 + 2 * 128) // tp_size, 7168)
+
+    def init_projection(layer, *args, **kwargs):
         nn.Module.__init__(layer)
-        layer.tp_size = 16
-        layer.weight = nn.Parameter(torch.empty(shape, device="meta", dtype=torch.bfloat16), requires_grad=False)
+        layer.tp_size = tp_size
+        layer.weight = nn.Parameter(torch.empty(shape, device="meta", dtype=dtype), requires_grad=False)
         layer.quant_method = AscendUnquantizedLinearMethod()
 
     monkeypatch.setattr(projection_module.MergedColumnParallelLinear, "__init__", init_projection)
+    monkeypatch.setattr(projection_module.ColumnParallelLinear, "__init__", init_projection)
+    monkeypatch.setattr(projection_module, "get_head_parallel_rank", lambda: 0)
     monkeypatch.setattr(projection_module, "get_ascend_config", lambda: SimpleNamespace(weight_nz_mode=nz_mode))
-    monkeypatch.setattr(projection_module, "get_current_hardware_profile", lambda: get_hardware_profile(device_type))
-    layer = _KDAFusedBFGLinear(7168, 96, 128, 16, quant_config=None, prefix="model.layers.0.self_attn.in_proj_gfab")
+    layer = _KDAFusedBFGLinear(7168, 96, 128, tp_size, quant_config=None, prefix="bfg", head_parallel=head_parallel)
     assert isinstance(layer.quant_method, _KDAAlignedBFGLinearMethod) is expect_padding
     assert layer.weight.shape == shape
 
 
-def test_fused_bfg_aligns_weight_after_loading_and_slices_projection(monkeypatch):
-    weight = torch.zeros(1542, 7168, dtype=torch.bfloat16)
-    weight[:6, 0] = 1
-    weight[6:774, 0] = 2
-    weight[774:, 0] = 3
+@pytest.mark.parametrize("tp_size,aligned_width", [(4, 6176), (8, 3088), (16, 1552), (32, 784)])
+def test_fused_bfg_aligns_weight_after_loading_and_slices_projection(monkeypatch, tp_size, aligned_width):
+    local_heads = 96 // tp_size
+    bfg_width = local_heads * (1 + 2 * 128)
+    f_end = local_heads * (1 + 128)
+    weight = torch.zeros(bfg_width, 16, dtype=torch.bfloat16)
+    weight[:local_heads, 0] = 1
+    weight[local_heads:f_end, 0] = 2
+    weight[f_end:, 0] = 3
     layer = nn.Module()
     layer.weight = nn.Parameter(weight, requires_grad=False)
-    method = _KDAAlignedBFGLinearMethod()
+    method = _KDAAlignedBFGLinearMethod(bfg_width)
     # The parent converts to the device layout and launches the GEMM.
     # Exercise padding and slicing with ordinary CPU storage.
     convert = MagicMock()
@@ -76,10 +86,10 @@ def test_fused_bfg_aligns_weight_after_loading_and_slices_projection(monkeypatch
     )
     method.process_weights_after_loading(layer)
     convert.assert_called_once_with(layer)
-    assert layer.weight.shape == (1552, 7168)
-    torch.testing.assert_close(layer.weight[:1542], weight, rtol=0, atol=0)
-    assert torch.count_nonzero(layer.weight[1542:]) == 0
-    x = torch.ones(2, 7168, dtype=torch.bfloat16)
+    assert layer.weight.shape == (aligned_width, weight.shape[1])
+    torch.testing.assert_close(layer.weight[:bfg_width], weight, rtol=0, atol=0)
+    assert torch.count_nonzero(layer.weight[bfg_width:]) == 0
+    x = torch.ones(2, weight.shape[1], dtype=torch.bfloat16)
     torch.testing.assert_close(method.apply(layer, x), nn.functional.linear(x, weight), rtol=0, atol=0)
 
 
