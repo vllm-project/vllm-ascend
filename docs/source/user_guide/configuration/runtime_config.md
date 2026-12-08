@@ -135,7 +135,9 @@ Use `-1` for chat mode, or the model's explicit `</think>` token ID for
 reasoning. The boundary limits previous n-gram matches to the answer region
 once seen. A boundary token with a normalized content ID occupies the first
 position in that region. Checks run during thinking too, and rolling feature
-windows can include tokens from both sides. Enable-time warmup builds tables
+windows for n-grams can include tokens from both sides. At the boundary, word-repeat,
+marker, and sentence-duplicate history and their rule streaks restart.
+Enable-time warmup builds tables
 from the served model's `tokenizer.json`. ByteLevel BPE is supported; remote model IDs require
 tokenizer.json in the local HF cache. The table stays in memory and is
 released when the detector is disabled. Warmup logs vocabulary size and

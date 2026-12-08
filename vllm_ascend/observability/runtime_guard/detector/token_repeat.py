@@ -220,6 +220,11 @@ class TokenRepeatDetector(ConfigBackedDetector):
             self.on_disabled()
             self._think_end = think_end
 
+    def retain_native_states(self, req_ids: list[str]) -> list[Any]:
+        """Keep terminal states alive until the caller leaves its cleanup lock."""
+        with self._lock:
+            return [state for rid in req_ids if (state := self._states.get(rid)) is not None]
+
     def clear_finished(self, req_id: str, *, expected_state: RequestGuardState | None = None) -> None:
         with self._lock:
             if expected_state is not None and (

@@ -435,17 +435,21 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
         self._run_reap_locked()
 
     def _reap_job(self) -> None:
-        try:
-            self._run_reap_locked()
-        finally:
-            with self._reap_lock:
+        retained: list[Any] = []
+        with self._reap_lock:
+            try:
+                self._reap_finished_requests_locked(retained)
+            finally:
                 self._reap_job_inflight = False
+        retained.clear()
 
     def _run_reap_locked(self) -> None:
+        retained: list[Any] = []
         with self._reap_lock:
-            self._reap_finished_requests_locked()
+            self._reap_finished_requests_locked(retained)
+        retained.clear()
 
-    def _reap_finished_requests_locked(self) -> None:
+    def _reap_finished_requests_locked(self, retained: list[Any]) -> None:
         """Clear reqs that are finished and drained."""
         store = RequestGuardStore.get()
         wave = self._current_wave()
@@ -471,6 +475,11 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
         # Tail alerts may arm dump jobs, which now pin the request as usual.
         candidates = set(reapable)
         reapable = [rid for rid in store.list_reapable(current_wave=wave) if rid in candidates]
+        from vllm_ascend.observability.runtime_guard.detector.token_repeat import TokenRepeatDetector
+
+        detector = self.detectors.get("token_repeat")
+        if isinstance(detector, TokenRepeatDetector):
+            retained.extend(detector.retain_native_states(reapable))
         store.clear_many(reapable, detectors=self.detectors)
         self.wave_tracker.discard_many(reapable)
 
@@ -706,11 +715,11 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
                 # produced at least one non-empty row (append already ran).
                 if snap.has_nonempty_sampled:
                     self._enqueue_after_sample_cpu(snap, wave_by_req)
-            self._reap_finished_requests()
 
         # Keep final output append and CPU pinning atomic against terminal reap.
         with self._reap_lock:
             self._soft_fail("check_after_sample", _run)
+        self._reap_finished_requests()
 
     def _enqueue_after_sample_cpu(
         self,
