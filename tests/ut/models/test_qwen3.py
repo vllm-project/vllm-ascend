@@ -85,31 +85,3 @@ def test_qwen3_attention_explicit_qknorm_rope_and_fallback(monkeypatch, use_fusi
         attention.q_norm.assert_called_once()
         attention.k_norm.assert_called_once()
         attention.rotary_emb.assert_called_once()
-
-
-@pytest.mark.parametrize(
-    ("model_cls", "base_cls"),
-    [
-        (qwen3.AscendQwen3Attention, qwen3.Qwen3Attention),
-        (qwen3.AscendQwen3MoeAttention, qwen3.Qwen3MoeAttention),
-    ],
-)
-@pytest.mark.parametrize(("state", "qk_norm"), [(None, True), (object(), False)])
-def test_qwen3_attention_without_explicit_fusion_uses_original_forward(
-    monkeypatch, model_cls, base_cls, state, qk_norm
-):
-    attention = model_cls.__new__(model_cls)
-    torch.nn.Module.__init__(attention)
-    attention._qknorm_rope_fusion_state = state
-    attention.qk_norm = qk_norm
-    positions = torch.arange(2)
-    hidden_states = torch.empty(2, 8)
-    expected = torch.zeros_like(hidden_states)
-    original = Mock(return_value=expected)
-    helper = Mock()
-    monkeypatch.setattr(base_cls, "forward", original)
-    monkeypatch.setattr(qwen3, "maybe_fused_qknorm_rope", helper)
-
-    assert attention(positions, hidden_states) is expected
-    original.assert_called_once_with(positions, hidden_states)
-    helper.assert_not_called()

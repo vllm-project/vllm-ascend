@@ -30,7 +30,7 @@ from vllm_ascend.utils import vllm_version_is
 class _AscendQwen3AttentionMixin:
     def forward(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
         state = getattr(self, "_qknorm_rope_fusion_state", None)
-        if state is None or not getattr(self, "qk_norm", True):
+        if state is None:
             return super().forward(positions, hidden_states)
 
         qkv, _ = self.qkv_proj(hidden_states)

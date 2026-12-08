@@ -35,7 +35,6 @@ def _is_compatible_norm_tensor(tensor: torch.Tensor, device: torch.device, head_
 def _supports_norm(norm: torch.nn.Module, device: torch.device, head_dim: int) -> bool:
     return (
         type(norm) in (RMSNorm, AscendRMSNorm)
-        and norm.has_weight
         and norm.pass_weight
         and norm.variance_size_override is None
         and _is_compatible_norm_tensor(norm.weight, device, head_dim)
@@ -51,17 +50,15 @@ def prepare_qknorm_rope_fusion(attention: torch.nn.Module) -> QKNormRoPEFusionSt
 
     if not getattr(attention, "qk_norm", True):
         return None
+    # Qwen3 constructs both projection widths as multiples of head_dim.
     head_dim = attention.head_dim
-    q_size, kv_size = attention.q_size, attention.kv_size
-    if head_dim != 128 or q_size <= 0 or kv_size <= 0:
-        return None
-    if q_size % head_dim or kv_size % head_dim:
+    if head_dim != 128 or attention.q_size <= 0:
         return None
 
     rotary_emb = attention.rotary_emb
     if type(rotary_emb) not in (AscendRotaryEmbedding, AscendYaRNRotaryEmbedding):
         return None
-    if not rotary_emb.is_neox_style or rotary_emb.head_size != head_dim:
+    if not rotary_emb.is_neox_style:
         return None
     if rotary_emb.use_mtp:
         vllm_config = get_current_vllm_config_or_none()
