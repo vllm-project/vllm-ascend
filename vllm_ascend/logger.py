@@ -298,7 +298,7 @@ def apply_ascend_log_level(
     # handlers stay at the runtime level so the terminal does not follow.
     file_level = _explicit_file_level()
     file_is_more_verbose = file_level is not None and file_level < default_level
-    _set_logger_admission(file_level if file_is_more_verbose else default_level)
+    _set_logger_admission(file_level if file_level is not None and file_is_more_verbose else default_level)
 
     for prefix, level_name in overrides.items():
         _set_logger_tree_level(prefix, _resolve_log_level(level_name))
@@ -555,7 +555,7 @@ class RotatingAscendFileHandler(logging.FileHandler):
 
     def _directory_logs(self) -> list[tuple[float, int, str, int]]:
         """Every service log in the directory, oldest mtime first."""
-        found: list[tuple[float, int, str]] = []
+        found: list[tuple[float, int, str, int]] = []
         try:
             names = os.listdir(self._log_dir)
         except OSError:
