@@ -1515,3 +1515,16 @@
 #       Remove `patch_qwen4_parser.py` once all supported vLLM versions include
 #       PR #71659 natively.
 #
+
+# platform/patch_engine_core.py selects the Ascend FT sentinel in EngineCoreProc
+# implemented in platform/patch_engine_core_sentinel.py to reset the affected DP
+# prefix cache before the distributed recovery vote, releasing cancelled-step
+# deferred KV blocks after worker recovery and before prefix reset. It also
+# re-publishes connector handshake metadata after retry so peers can
+# discover rebuilt transport endpoints. The planned PTA recovery support should
+# preserve connector usability across device recovery, removing the need for
+# endpoint refresh and interrupted-transfer cleanup here. This is not available
+# yet. The remaining generic recovery-result/prefix-reset flow can then be
+# upstreamed to vLLM and this patch removed.
+# Worker retry returns a structured result, consumed before the completion vote.
+# Recovery-result API demo (maintainer fork): https://github.com/fangyuchu/vllm/pull/323
