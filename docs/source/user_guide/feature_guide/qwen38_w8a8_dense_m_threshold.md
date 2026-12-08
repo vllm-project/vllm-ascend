@@ -8,6 +8,11 @@
 合并后补跑的 484 项相关 Linux CPU UT 全部通过；未重跑 NPU 数值或整模型性能，
 下表仍报告原测量版本的数据。
 
+当前分支已删除两个独立融合选择器；启用 FlashComm1 后，符合硬件、量化和 M 门槛的
+投影自动融合。以下实验的全关与组合对照由历史版本的临时选择器构造，
+不再作为当前用户配置提供；原始命令保存在实验归档中。自动接入版本的 489 项相关 Linux CPU UT
+全部通过，覆盖仅配置 FlashComm1 时的自动安装、FlashComm1 关闭及 TP8 回退、旧字段拒绝等行为。
+
 ## 当前接线
 
 - 仅适配 dense `qwen3_5_text`，本次模型为 Qwen3.8-27B W8A8；35B/397B MoE 不在范围内。
@@ -31,7 +36,7 @@
   实验快照 `sha256:87e8bada2216ff8b5c6aa903600b7050bad51fdb671afa92fe87d2d53fbd19a4`。
 - `max_model_len=16384`、`max_num_batched_tokens=8192`、`max_num_seqs=32`、
   `gpu_memory_utilization=0.65`、prefix cache 关闭，温度为 0、固定输出并忽略 EOS。
-- 两组均启用 FlashComm1；基线两个融合开关均为 false，候选均为 true，采用原生 M=2048 判断。
+- 两组均启用 FlashComm1；历史实验通过临时选择器构造普通基线与融合候选，采用原生 M=2048 判断。
   未增加双缓冲或 weight scale 缓存，weight scale 仍逐次转换为 FP32。
 - `mode=0`，prefill/mixed eager，`FULL_DECODE_ONLY` 捕获大小 `[2,8,32]`，
   `enable_npugraph_ex=false`，未使用 `--enforce-eager`。
@@ -79,17 +84,18 @@ Output tokens/s 为本轮总输出 token 数除以从提交到全部请求完成
 
 ## 使用与验证
 
-启动命令见 [MMRS 使用说明](qwen38_w8a8_mmrs.md)，两项开关均默认关闭，无新环境变量或额外融合算子包。
+启动命令见 [MMRS 使用说明](qwen38_w8a8_mmrs.md)，只需现有 FlashComm1 配置，
+无独立融合开关、新环境变量或额外融合算子包。
 
 ```json
-{"enable_flashcomm1":true,"ascend_compilation_config":{"fuse_quantized_all_gather_mm":true,"fuse_quantized_mm_reduce_scatter":true,"enable_npugraph_ex":false}}
+{"enable_flashcomm1":true,"ascend_compilation_config":{"enable_npugraph_ex":false}}
 ```
 
 ```json
 {"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[2,8,32]}
 ```
 
-当前门槛版本通过以下 Linux CPU UT **192 项**和双卡 NPU 数值测试 **10 项**：
+性能测量版本通过以下 Linux CPU UT **192 项**和双卡 NPU 数值测试 **10 项**：
 
 ```bash
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -q \

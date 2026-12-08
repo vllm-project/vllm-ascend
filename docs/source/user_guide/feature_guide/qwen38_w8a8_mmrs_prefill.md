@@ -1,5 +1,7 @@
 # Qwen3.8 W8A8 纯 Prefill 端到端实测
 
+历史实验记录：当前自动融合条件与启动方式见 [Prefill 与端到端报告](qwen38_w8a8_dense_m_threshold.md)，原实验选择器已删除。
+
 ## 2026-12-07：最新 A3 Nightly 四组对照
 
 最新镜像上已完成全关、仅 MMRS、仅 QKV AGMM、两者全开以及全关回测。
@@ -24,9 +26,8 @@ QKV AGMM 约 0.45%–0.56%，组合约 3.0%–3.3%；组合相对仅 MMRS 的额
 - `max_model_len=32768`、`max_num_batched_tokens=4096`、`max_num_seqs=32`、
   `gpu_memory_utilization=0.65`。8K/16K 输入经过 chunked prefill。
 
-所有模式使用同一份候选代码、设备、模型和启动参数，只切换
-`ascend_compilation_config.fuse_quantized_mm_reduce_scatter` 和
-`ascend_compilation_config.fuse_quantized_all_gather_mm`。顺序为基线 A、MMRS、
+所有模式使用同一份候选代码、设备、模型和启动参数，通过当时的两个临时实验选择器
+切换融合路径。当前分支已删除选择器，符合条件时自动融合。顺序为基线 A、MMRS、
 AGMM、组合、基线 B，每个模式重启服务。FFN gate/up 不安装 AGMM。
 
 使用镜像自带的官方 `vllm bench serve`，固定长度随机 token，输入
@@ -102,13 +103,8 @@ A3 r148 镜像中的 vLLM 0.33.0。Ascend 修改按镜像配套源码移植，
 
 两组均启用 FlashComm1 dense SP，使用 eager、纯文本、完整 64 层模型。
 `max_model_len=8192`、`max_num_batched_tokens=4096`、`max_num_seqs=32`，
-`gpu_memory_utilization=0.80`，关闭 prefix caching。唯一切换项为：
-
-```json
-{"ascend_compilation_config":{"fuse_quantized_mm_reduce_scatter":true}}
-```
-
-基线设置为 `false`。两组都经过模型真实请求验证，不使用 dummy 权重。
+`gpu_memory_utilization=0.80`，关闭 prefix caching。历史实验通过临时选择器关闭或开启 MMRS；
+该选择器现已删除，完整旧版启动命令保留在实验归档中。两组都经过模型真实请求验证，不使用 dummy 权重。
 融合日志覆盖 64 个 MLP `down_proj` 和 16 个 Full Attention `o_proj`，
 共 80 个量化投影。此 checkpoint 的 48 个 GDN `out_proj` 为 BF16，
 继续使用原路径。

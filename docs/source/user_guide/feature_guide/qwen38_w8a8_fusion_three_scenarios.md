@@ -1,5 +1,7 @@
 # Qwen3.8 W8A8 三类性能对照
 
+历史实验记录：当前自动融合条件与启动方式见 [Prefill 与端到端报告](qwen38_w8a8_dense_m_threshold.md)，原实验选择器已删除。
+
 2026-12-07，分别报告纯 prefill、纯 decode 与完整请求端到端。
 **当前 PR 的融合仍只允许纯 prefill**；实验全相位组合另列，未合入生产相位判断。
 
@@ -345,22 +347,9 @@ M=32 时完整 BF16 投影输出为 32×5120×2，约 320 KiB。
 
 ## 复现配置
 
-以下为全关基线的实际命令。实验容器预先只分配逻辑设备 8/9；模型以只读方式挂载。PR 单开/组合组只修改两个布尔值，均重新启动服务并捕获图。
-实验全相位组合还依赖归档中的临时 guard 补丁，不能用当前分支只改 CLI 开关复现。
-实验 prefill+mixed 组同样需要临时 guard 修改，并非已有用户配置。
-
-```bash
-vllm serve /models/Qwen3.8-27B-w8a8 \
-  --served-model-name qwen38-decode-graph \
-  --quantization ascend --dtype bfloat16 --trust-remote-code \
-  --tensor-parallel-size 2 --language-model-only \
-  --max-model-len 32768 --max-num-batched-tokens 4096 \
-  --max-num-seqs 32 --gpu-memory-utilization 0.65 \
-  --no-enable-prefix-caching --disable-log-requests \
-  --host 127.0.0.1 --port 18139 \
-  --additional-config '{"enable_flashcomm1":true,"ascend_compilation_config":{"fuse_quantized_mm_reduce_scatter":false,"fuse_quantized_all_gather_mm":false,"enable_npugraph_ex":false}}' \
-  --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[2,8,32],"mode":0}'
-```
+本节记录历史版本：当时通过临时选择器构造全关、单开和组合实验，各组重新启动服务并捕获图。
+这些选择器现已删除；完整旧版启动命令见原始归档，不作为当前用户配置提供。
+实验全相位组合及 prefill+mixed 组还依赖归档中的临时 guard 补丁。
 
 归档中的 `run_three.py`、`client_three.py`、`pure_decode_window.py` 为实际负载与计时实现；`collect_three.py` 重算指标、检查相同种子工作量和双 rank 相位/图内容。
 自然文本来自本机 `tulu-3-sft-mixture/train-00000-of-00006.parquet`；源文件大小与 SHA256、筛选脚本、192 个样本的精确 token 数及所选样本哈希均在证据中。

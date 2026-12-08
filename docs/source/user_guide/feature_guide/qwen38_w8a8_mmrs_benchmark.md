@@ -1,5 +1,7 @@
 # Qwen3.8 W8A8 INT8 MMRS 算子实测
 
+历史实验记录：当前自动融合条件与启动方式见 [Prefill 与端到端报告](qwen38_w8a8_dense_m_threshold.md)，原实验选择器已删除。
+
 ## 结论
 
 2026-12-01 在 A3 上实测，大 Prefill shape 使用 INT8 MMRS 有收益。
@@ -81,7 +83,6 @@ ASCEND_RT_VISIBLE_DEVICES=4,6 python \
 - `unit.log`：150 项标准 Linux UT。
 
 模型服务的首次启动在参数解析阶段失败：r148 配套的 vLLM 已移除
-`PassConfig.fuse_gemm_comms`。现已迁移为
-`additional_config.ascend_compilation_config.fuse_quantized_mm_reduce_scatter`，
+`PassConfig.fuse_gemm_comms`。当时改用临时实验选择器，当前分支已删除该选择器并自动接入融合。
 通过服务器 321 项相关单测，并完成真实权重服务首请求和输出长度 1 的
 Prefill 压测。端到端结果见上述独立报告，不能将算子加速比直接作为模型收益。

@@ -11,16 +11,12 @@ AllGather + MatMul，使用 `torch_npu.npu_all_gather_base_mm`，显式选择
 
 ```json
 {
-  "enable_flashcomm1": true,
-  "ascend_compilation_config": {
-    "fuse_quantized_all_gather_mm": true,
-    "fuse_quantized_mm_reduce_scatter": true
-  }
+  "enable_flashcomm1": true
 }
 ```
 
-两个融合开关默认均为 `false`，可以独立选择。FlashComm1 提供 dense SP
-布局；只开启 FlashComm1 不会自动启用这两项量化融合。无需额外融合算子包，
+启用 FlashComm1 后，符合条件的 QKV AGMM 和输出 MMRS 自动生效，
+无需单独的融合开关。FlashComm1 提供 dense SP 布局。无需额外融合算子包，
 需配套 torch_npu 导出带量化 scale 参数的原生接口。
 
 模型接线限定 TP2/TP4、PP1、动态 per-token 激活量化与 per-channel INT8
@@ -63,14 +59,16 @@ Prefill 为 C1、输出 1 token；E2E 为 C32、自然文本 2K/4K/8K 长度桶�
 属于 AGMM+MMRS 组合结果，不拆分为单项算子贡献。
 完整启动参数、指标定义与限制见 [Prefill 与端到端报告](qwen38_w8a8_dense_m_threshold.md)。
 
-当前门槛版本通过 192 项相关 CPU UT 和 10 项双卡 NPU 数值测试。
-数值测试覆盖 ND/NZ、rank-local 输入/scale 和 padding，使用
+自动接入版本通过 489 项相关 Linux CPU UT；此前测量版本通过 10 项双卡 NPU 数值测试。
+NPU 数值测试覆盖 ND/NZ、rank-local 输入/scale 和 padding，使用
 `rtol=0.02, atol=0.125`。完整任务精度评测仍待完成。
 
 ```bash
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -q \
   tests/ut/ops/test_agmm.py tests/ut/ops/test_mmrs.py \
-  tests/ut/patch/worker/test_patch_qwen3_5_sp.py
+  tests/ut/patch/worker/test_patch_qwen3_5_sp.py \
+  tests/ut/device/test_device_op.py tests/ut/device/test_hardware_profile.py \
+  tests/ut/test_ascend_config.py
 
 pytest -q -s tests/e2e/pull_request/two_card/ops/test_agmm.py \
   tests/e2e/pull_request/two_card/ops/test_mmrs.py

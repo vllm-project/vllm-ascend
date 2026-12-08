@@ -2,11 +2,10 @@ pr: 24919
 entries:
   - category: performance
     text: >-
-      Enable optional Qwen3.8-27B dense W8A8 fusion with enable_flashcomm1=true and
-      ascend_compilation_config.fuse_quantized_mm_reduce_scatter=true or
-      ascend_compilation_config.fuse_quantized_all_gather_mm=true; both fusion
-      switches default to false and apply at TP2/TP4 with at least 2048 operand rows.
-      Enabling both achieved 1.97%-3.53% prefill TTFT speedup and 2.33% end-to-end
+      Qwen3.8-27B dense W8A8 automatically uses QKV AGMM and eligible output MMRS
+      with enable_flashcomm1=true at TP2/TP4 and at least 2048 operand rows,
+      without additional fusion switches.
+      Combined fusion achieved 1.97%-3.53% prefill TTFT speedup and 2.33% end-to-end
       output-throughput gain on A3 TP2, and 2.37%-4.46% and 1.77% respectively on
       A3 TP4, for the tested 2K-8K prefill and natural-prompt workloads.
       Smaller batches and TP8 retain the existing quantized projection paths.

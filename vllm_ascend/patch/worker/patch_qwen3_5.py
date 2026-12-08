@@ -36,7 +36,6 @@ except ImportError:
     IntermediateTensors = None
 from vllm.model_executor.models.qwen3_next import Qwen3NextForCausalLM
 
-from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention, initialize_packed_conv_weight
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter
@@ -335,8 +334,6 @@ def _install_dense_w8a8_agmm(layer, vllm_config: VllmConfig, prefix: str) -> Non
     """
     if layer.layer_type != "full_attention":
         return
-    if not get_ascend_config().ascend_compilation_config.fuse_quantized_all_gather_mm:
-        return
     if not get_current_hardware_profile().supports(HardwareCapability.ALL_GATHER_MM_INT8):
         return
     if getattr(vllm_config, "lora_config", None) is not None:
@@ -362,14 +359,12 @@ def _install_dense_w8a8_agmm(layer, vllm_config: VllmConfig, prefix: str) -> Non
 
 
 def _install_dense_w8a8_mmrs(layer, vllm_config: VllmConfig, prefix: str) -> None:
-    """Use Ascend's typed quantized MMRS switch for dense Qwen SP.
+    """Install eligible quantized MMRS projections in dense FlashComm SP.
 
     The projection owns RS on both its fused and fallback paths. Keep the
     existing decoder patch as the layout owner until upstream exposes a
     platform hook for SP output-projection communication.
     """
-    if not get_ascend_config().ascend_compilation_config.fuse_quantized_mm_reduce_scatter:
-        return
     if not get_current_hardware_profile().supports(HardwareCapability.MM_REDUCE_SCATTER_INT8):
         return
     if getattr(vllm_config, "lora_config", None) is not None:

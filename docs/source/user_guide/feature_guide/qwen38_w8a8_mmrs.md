@@ -27,7 +27,7 @@ decoder/MLP 跳过对应外层 collective。collective 失败时直接传播异�
 
 ## 启动
 
-两项量化融合开关默认均为 `false`，可独立开启。以下示例开启组合路径，
+启用 FlashComm1 后，符合条件的量化投影自动选择 AGMM/MMRS。以下示例启用 dense SP，
 与本次性能实验的主要模型参数一致；TP4 时改为四个逻辑设备及 `--tensor-parallel-size 4`：
 
 ```bash
@@ -37,7 +37,7 @@ ASCEND_RT_VISIBLE_DEVICES=8,9 vllm serve /models/Qwen3.8-27B-w8a8 \
   --language-model-only --tensor-parallel-size 2 \
   --max-model-len 16384 --max-num-batched-tokens 8192 --max-num-seqs 32 \
   --gpu-memory-utilization 0.65 --no-enable-prefix-caching \
-  --additional-config '{"enable_flashcomm1":true,"ascend_compilation_config":{"fuse_quantized_mm_reduce_scatter":true,"fuse_quantized_all_gather_mm":true,"enable_npugraph_ex":false}}' \
+  --additional-config '{"enable_flashcomm1":true,"ascend_compilation_config":{"enable_npugraph_ex":false}}' \
   --compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[2,8,32]}' \
   --host 127.0.0.1 --port 18038
 ```
@@ -46,8 +46,7 @@ Prefill/mixed 使用 eager，decode 使用 Full 图。`--enforce-eager` 会关�
 需要与本次测量一致时应采用上面的编译配置。仅测 eager prefill 时可另行使用该选项。
 使用原生 torch_npu 融合接口，不依赖额外融合算子包。
 
-将 `fuse_quantized_all_gather_mm` 设为 `false` 可单独启用 MMRS。
-只开启 FlashComm1 不会自动开启这两项融合。
+没有额外的量化融合配置项。关闭 FlashComm1 则使用普通模型路径。
 `Layer W8A8 MMRS fused path active for ...` 是首次命中融合分支的日志，
 启动 profile 也可能触发，不能用它代替实际请求路径和性能验证。
 
@@ -59,14 +58,17 @@ prefill TTFT 加速比为 TP2 **+1.97%–+3.53%**、TP4 **+2.37%–+4.46%**。
 这些数值为 AGMM+MMRS 组合结果，完整对照和指标定义见
 [Prefill 与端到端报告](qwen38_w8a8_dense_m_threshold.md)。
 
-相关 CPU UT 192 项通过，双卡 NPU 数值测试 10 项通过；覆盖 M 边界、
+自动接入版本的相关 Linux CPU UT 489 项通过；此前测量版本的双卡 NPU 数值测试 10 项通过。
+覆盖 M 边界、
 TP8 量化回退、BF16 TP8 保留、通信归属、ND/NZ、padding 和 rank-local scale。
 算子容差为 `rtol=0.02, atol=0.125`，完整任务精度评测仍待完成。
 
 ```bash
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -q \
   tests/ut/ops/test_agmm.py tests/ut/ops/test_mmrs.py \
-  tests/ut/patch/worker/test_patch_qwen3_5_sp.py
+  tests/ut/patch/worker/test_patch_qwen3_5_sp.py \
+  tests/ut/device/test_device_op.py tests/ut/device/test_hardware_profile.py \
+  tests/ut/test_ascend_config.py
 
 pytest -q -s tests/e2e/pull_request/two_card/ops/test_agmm.py \
   tests/e2e/pull_request/two_card/ops/test_mmrs.py

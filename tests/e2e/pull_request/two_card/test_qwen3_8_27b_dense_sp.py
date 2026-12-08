@@ -83,27 +83,24 @@ def test_qwen3_8_27b_dense_sequence_parallel_tp2_graph(monkeypatch) -> None:
 
 @wait_until_npu_memory_free(0.7)
 @pytest.mark.parametrize("enforce_eager", [True, False], ids=["eager", "decode-graph"])
-@pytest.mark.parametrize("fusion", ["mmrs", "agmm", "agmm-mmrs"])
-def test_qwen3_8_27b_w8a8_projection_fusion_tp2(monkeypatch, enforce_eager, fusion) -> None:
-    """Compare QKV-only W8A8 AGMM and output MMRS against unfused eager."""
+def test_qwen3_8_27b_w8a8_projection_fusion_tp2(monkeypatch, enforce_eager) -> None:
+    """Compare automatic W8A8 fusion with FlashComm SP against plain eager."""
     monkeypatch.delenv("HCCL_OP_EXPANSION_MODE", raising=False)
     compare_logprobs(
         runner_kwargs={
             **RUNNER_KWARGS,
             "model_name": "Eco-Tech/Qwen3.8-27B-w8a8",
             "quantization": "ascend",
+            "max_model_len": 8192,
+            "max_num_batched_tokens": 8192,
             "enforce_eager": enforce_eager,
-            "additional_config": {
-                "enable_flashcomm1": True,
-                "ascend_compilation_config": {
-                    "fuse_quantized_mm_reduce_scatter": "mmrs" in fusion,
-                    "fuse_quantized_all_gather_mm": "agmm" in fusion,
-                },
-            },
+            "additional_config": {"enable_flashcomm1": True},
             "compilation_config": {
+                "mode": 0,
                 "cudagraph_capture_sizes": [4],
                 "cudagraph_mode": "NONE" if enforce_eager else "FULL_DECODE_ONLY",
             },
         },
-        prompts=PROMPTS,
+        # The long prompt exercises M>=2048; short prompts retain small-M fallback.
+        prompts=["Hello " * 3072, *PROMPTS],
     )

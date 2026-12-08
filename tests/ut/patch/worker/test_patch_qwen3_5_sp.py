@@ -12,20 +12,6 @@ from vllm_ascend.patch.worker.patch_qwen3_5 import enable_dense_sp
 from vllm_ascend.utils import enable_sp
 
 
-@pytest.fixture(autouse=True)
-def _default_mmrs_switch(monkeypatch):
-    monkeypatch.setattr(
-        patch_qwen3_5,
-        "get_ascend_config",
-        lambda: SimpleNamespace(
-            ascend_compilation_config=SimpleNamespace(
-                fuse_quantized_mm_reduce_scatter=False,
-                fuse_quantized_all_gather_mm=False,
-            )
-        ),
-    )
-
-
 def _make_vllm_config(
     *,
     tensor_parallel_size: int = 2,
@@ -122,7 +108,10 @@ def _make_layer(layer_type: str = "full_attention", mlp=None, upstream_sp: bool 
     if layer_type == "linear_attention":
         layer.linear_attn = SimpleNamespace(out_proj=SimpleNamespace(reduce_results=True))
     else:
-        layer.self_attn = SimpleNamespace(o_proj=SimpleNamespace(reduce_results=True))
+        layer.self_attn = SimpleNamespace(
+            o_proj=SimpleNamespace(reduce_results=True),
+            qkv_proj=SimpleNamespace(custom_op=None, quant_method=None),
+        )
     layer.mlp = mlp if mlp is not None else SimpleNamespace(down_proj=SimpleNamespace(reduce_results=True))
     return layer
 
@@ -394,6 +383,39 @@ class TestPatchInstallation:
         assert calls == [(config, "full_attention", "model.layers.0")]
 
 
+@pytest.mark.parametrize("tp_size", [2, 4, 8])
+@pytest.mark.parametrize("flashcomm", [True, False])
+def test_w8a8_fusion_installs_automatically_with_flashcomm(monkeypatch, tp_size, flashcomm):
+    monkeypatch.delenv("VLLM_ASCEND_ENABLE_FLASHCOMM1", raising=False)
+    config = _make_vllm_config(tensor_parallel_size=tp_size, enable_flashcomm1=flashcomm)
+    layer = _make_layer()
+    projections = (layer.self_attn.qkv_proj, layer.self_attn.o_proj, layer.mlp.down_proj)
+    for projection in projections:
+        projection.custom_op = None
+        projection.quant_method = object()
+    agmm = patch_qwen3_5.SequenceParallelW8A8AllGatherMMOp
+    mmrs = patch_qwen3_5.SequenceParallelW8A8MMReduceScatterOp
+    with (
+        patch.object(
+            patch_qwen3_5, "get_current_hardware_profile", return_value=SimpleNamespace(supports=lambda cap: True)
+        ),
+        patch.object(agmm, "supports_quant_method", return_value=True),
+        patch.object(mmrs, "supports_quant_method", return_value=True),
+        patch.object(agmm, "__init__", return_value=None) as install_agmm,
+        patch.object(mmrs, "__init__", return_value=None) as install_mmrs,
+    ):
+        _run_layer_init(layer, config, "full_attention", dense_sp=enable_dense_sp(config))
+    if flashcomm and tp_size in (2, 4):
+        install_agmm.assert_called_once()
+        assert install_mmrs.call_count == 2
+        assert isinstance(projections[0].custom_op, agmm)
+        assert all(isinstance(projection.custom_op, mmrs) for projection in projections[1:])
+    else:
+        install_agmm.assert_not_called()
+        install_mmrs.assert_not_called()
+        assert all(projection.custom_op is None for projection in projections)
+
+
 class TestDenseW8A8MMRS:
     @pytest.mark.parametrize("layer_type", ["full_attention", "linear_attention"])
     def test_installs_attention_and_down_projection_with_matching_metadata(self, layer_type):
@@ -405,16 +427,6 @@ class TestDenseW8A8MMRS:
         config = _make_vllm_config()
         cls = patch_qwen3_5.SequenceParallelW8A8MMReduceScatterOp
         with (
-            patch.object(
-                patch_qwen3_5,
-                "get_ascend_config",
-                return_value=SimpleNamespace(
-                    ascend_compilation_config=SimpleNamespace(
-                        fuse_quantized_mm_reduce_scatter=True,
-                        fuse_quantized_all_gather_mm=False,
-                    )
-                ),
-            ),
             patch.object(
                 patch_qwen3_5,
                 "get_current_hardware_profile",
@@ -434,7 +446,7 @@ class TestDenseW8A8MMRS:
         assert projection.reduce_results is layer.mlp.down_proj.reduce_results is False
 
     @pytest.mark.parametrize(
-        "gate", ["switch", "hardware", "layer_scale", "quantization", "custom_op", "lora", "pcp", "dcp", "tp8"]
+        "gate", ["hardware", "layer_scale", "quantization", "custom_op", "lora", "pcp", "dcp", "tp8"]
     )
     def test_installation_keeps_existing_paths_when_ineligible(self, gate):
         layer = _make_layer()
@@ -455,16 +467,6 @@ class TestDenseW8A8MMRS:
         cls = patch_qwen3_5.SequenceParallelW8A8MMReduceScatterOp
         profile = SimpleNamespace(supports=lambda capability: gate != "hardware")
         with (
-            patch.object(
-                patch_qwen3_5,
-                "get_ascend_config",
-                return_value=SimpleNamespace(
-                    ascend_compilation_config=SimpleNamespace(
-                        fuse_quantized_mm_reduce_scatter=gate != "switch",
-                        fuse_quantized_all_gather_mm=False,
-                    )
-                ),
-            ),
             patch.object(patch_qwen3_5, "get_current_hardware_profile", return_value=profile),
             patch.object(cls, "supports_quant_method", return_value=gate != "quantization"),
             patch.object(cls, "__init__", return_value=None) as install,
@@ -525,13 +527,6 @@ class TestDenseW8A8AGMM:
         cls = patch_qwen3_5.SequenceParallelW8A8AllGatherMMOp
         with (
             patch.object(
-                patch_qwen3_5,
-                "get_ascend_config",
-                return_value=SimpleNamespace(
-                    ascend_compilation_config=SimpleNamespace(fuse_quantized_all_gather_mm=True),
-                ),
-            ),
-            patch.object(
                 patch_qwen3_5, "get_current_hardware_profile", return_value=SimpleNamespace(supports=lambda cap: True)
             ),
             patch.object(cls, "supports_quant_method", return_value=True),
@@ -552,7 +547,7 @@ class TestDenseW8A8AGMM:
             install.assert_not_called()
 
     @pytest.mark.parametrize(
-        "gate", ["switch", "hardware", "lora", "pcp", "dcp", "custom", "gather_output", "disable_tp", "quant", "tp8"]
+        "gate", ["hardware", "lora", "pcp", "dcp", "custom", "gather_output", "disable_tp", "quant", "tp8"]
     )
     def test_installation_guards(self, gate):
         layer = _make_layer()
@@ -576,13 +571,6 @@ class TestDenseW8A8AGMM:
             config.parallel_config.tensor_parallel_size = 8
         cls = patch_qwen3_5.SequenceParallelW8A8AllGatherMMOp
         with (
-            patch.object(
-                patch_qwen3_5,
-                "get_ascend_config",
-                return_value=SimpleNamespace(
-                    ascend_compilation_config=SimpleNamespace(fuse_quantized_all_gather_mm=gate != "switch"),
-                ),
-            ),
             patch.object(
                 patch_qwen3_5,
                 "get_current_hardware_profile",
