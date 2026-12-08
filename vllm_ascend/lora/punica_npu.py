@@ -29,9 +29,10 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         self.lora_config = kwargs.get("lora_config")
         ascend_device_type = get_ascend_device_type()
         self.ascend_device_type = ascend_device_type
-        if not get_current_hardware_profile().supports(HardwareCapability.LORA_CUSTOM_OPS) or (
+        self._use_torch_lora_ops = not get_current_hardware_profile().supports(HardwareCapability.LORA_CUSTOM_OPS) or (
             self.lora_config is not None and self.lora_config.max_lora_rank >= 128
-        ):
+        )
+        if self._use_torch_lora_ops:
             from vllm.lora.ops.torch_ops import (
                 bgmv_expand,
                 bgmv_expand_slice,
@@ -122,6 +123,11 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         # No LoRA request, so return directly
         if self.no_lora:
             return
+        # Torch SGMV expands sequence IDs back into these same token IDs.
+        # Inferring the expanded size synchronizes the captured NPU stream.
+        if self._use_torch_lora_ops:
+            self.bgmv_shrink(x, w_t_all, y, self.token_lora_indices, scale)
+            return
         self.sgmv_shrink(
             x,
             w_t_all,
@@ -148,6 +154,9 @@ class PunicaWrapperNPU(PunicaWrapperBase):
     ):
         # No LoRA request, so return directly
         if self.no_lora:
+            return
+        if self._use_torch_lora_ops:
+            self.bgmv_expand(x, w_t_all, y, self.token_lora_indices, add_inputs)
             return
         self.sgmv_expand(
             x,
@@ -177,6 +186,9 @@ class PunicaWrapperNPU(PunicaWrapperBase):
     ):
         # No LoRA request, so return directly
         if self.no_lora:
+            return
+        if self._use_torch_lora_ops:
+            self.bgmv_expand_slice(x, w_t_all, y, self.token_lora_indices, y_offset, y_slice_size, add_inputs)
             return
         self.sgmv_expand_slice(
             x,
