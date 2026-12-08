@@ -14,12 +14,13 @@ from vllm.v1.kv_cache_interface import MLAAttentionSpec
 from vllm.v1.worker import cp_utils
 from vllm.v1.worker.utils import AttentionGroup
 
+from tests.ut.attention.utils import BatchSpec, create_common_attn_metadata
 from tests.ut.models.qwen4_exp.test_gbsa_preparation import load_cpu_preparation
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.models.qwen4_exp import gbsa, input_adapter, model, qsa
 from vllm_ascend.models.qwen4_exp.model_state import AscendQwen4ExpModelState
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
-from vllm_ascend.worker.v2.input_batch import AscendInputBatch
+from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridModelState
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 
@@ -451,43 +452,26 @@ def test_dcp_builders_use_owner_slots_and_global_history(cpu_token_to_req, monke
     device = torch.device("cpu")
     main = qsa.AscendQSAMetadataBuilder(spec, ["main"], config, device)
     indexer = qsa.AscendPCPQSAIndexerMetadataBuilder(spec, ["indexer"], config, device)
-    table = torch.tensor([[3]], dtype=torch.int32)
-    total, local = (4, 2) if prefill else (1, 1)
-    global_ends = torch.tensor([0, total], dtype=torch.int32)
-    local_ends = torch.tensor([0, local], dtype=torch.int32)
-    history = torch.tensor([130 if prefill else 132], dtype=torch.int32)
-    batch = SimpleNamespace(
-        num_reqs=1,
-        num_tokens=total,
-        query_start_loc=global_ends,
-        query_start_loc_np=global_ends.numpy(),
-        seq_lens=history,
-        seq_lens_cpu_upper_bound=history,
-        positions=torch.arange(total),
-        num_scheduled_tokens=global_ends[1:].numpy(),
-        is_prefilling_np=torch.tensor([prefill]).numpy(),
-    )
+    # Rank 0 reads the head and tail separately. Compression sees all four rows across the owner boundary.
+    indices = torch.tensor([0, 3] if prefill else [0])
     slots = torch.tensor([126, 127, -1, -1] if prefill else [-1])
-    context = AscendPCPAttentionContext(
-        global_batch=cast(AscendInputBatch, batch),
-        global_block_tables=(table,),
+    batch = AscendInputBatch.make_dummy(1, len(slots), AscendInputBuffers(1, 4, device), is_padding=False)
+    batch.is_prefilling_np[:] = prefill
+    batch.seq_lens.fill_(130 if prefill else 132)
+    batch.seq_lens_cpu_upper_bound = batch.seq_lens
+    batch.positions = torch.arange(126, 130) if prefill else torch.tensor([131])
+    local = BatchSpec([127, 130], [1, 1]) if prefill else BatchSpec([132], [1])
+    common = create_common_attn_metadata(local, spec.block_size, device)
+    common.block_table_tensor.zero_()
+    common.slot_mapping = slots[indices]
+    common.pcp_cache_group_idx = 0
+    common.pcp_context = AscendPCPAttentionContext(
+        global_batch=batch,
+        global_block_tables=(common.block_table_tensor[:1],),
         global_slot_mappings=slots[None],
-        local_token_indices=torch.arange(local),
-        hidden_restore_idx=torch.arange(total),
-        local_to_global_req_indices=(0,),
-    )
-    common = AscendCommonAttentionMetadata(
-        query_start_loc=local_ends,
-        query_start_loc_cpu=local_ends,
-        seq_lens=history - (total - local),
-        num_reqs=1,
-        num_actual_tokens=local,
-        max_query_len=local,
-        max_seq_len=int(history[0]),
-        block_table_tensor=table,
-        slot_mapping=slots[:local],
-        pcp_context=context,
-        pcp_cache_group_idx=0,
+        local_token_indices=indices,
+        hidden_restore_idx=torch.tensor([0, 2, 3, 1] if prefill else [0]),
+        local_to_global_req_indices=(0, 0) if prefill else None,
     )
     slot_kernel = Mock()
     monkeypatch.setattr(qsa, "get_compressed_slot_mapping", slot_kernel)
@@ -495,12 +479,14 @@ def test_dcp_builders_use_owner_slots_and_global_history(cpu_token_to_req, monke
     read = indexer.build(0, common)
     write = read.write_metadata if prefill else read
     assert hasattr(read, "write_metadata") == prefill
-    assert slot_kernel.call_args.args[0] == total
-    assert slot_kernel.call_args.kwargs["out"] is write.slot_mapping
-    torch.testing.assert_close(slot_kernel.call_args.args[1], slots)
+    args, kwargs = slot_kernel.call_args
+    assert args[0] == len(slots) and kwargs["out"] is write.slot_mapping
+    assert kwargs["dcp_world_size"] == 2 and kwargs["cp_interleave"] == 128
+    torch.testing.assert_close(args[1], slots)
     torch.testing.assert_close(main_view.slot_mapping, slots)
-    assert read.qsa_dcp_batches[0].views[0][1] == slice(0, local)
-    assert main_view.qsa_dcp_batches[0].views[0][1] == slice(0, local)
+    for metadata in (read, main_view):
+        _, _, view = metadata.qsa_dcp_batches[0].views[0]
+        torch.testing.assert_close(view.query_start_loc, common.query_start_loc, check_dtype=False)
 
 
 def test_qwen_model_state_scopes_full_graph_to_parent_build(monkeypatch):
