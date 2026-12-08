@@ -107,6 +107,25 @@ TQ_TILE_SIZE = 128
 SFA_NOPE_PROLOG_SUPPORTED_DIMS = ((256, 512, 1536), (256, 512, 2048))
 
 
+def _apply_rank_local_sfa_gate(attn_output: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+    # This operator is registered by the ascend950 native build.
+    post_gate = getattr(torch.ops._C_ascend, "mega_post_sfa_gate", None)
+    if (
+        post_gate is None
+        or attn_output.device.type != "npu"
+        or attn_output.dtype != torch.bfloat16
+        or gate.dtype != attn_output.dtype
+        or attn_output.ndim != 2
+        or gate.shape != attn_output.shape
+        or attn_output.numel() == 0
+    ):
+        return flash_attention_gate(attn_output, gate)
+
+    # Match the old gate's physical rows, including any graph padding.
+    rows, width = attn_output.shape
+    return post_gate(attn_output, gate, rows, 1, width, rows, rows).view_as(attn_output)
+
+
 def generate_smla_plan(metadata, num_heads, head_dim, topk, cu_seqlens_q, topk_length, *, hif8=False):
     """Derive the operator's core-split plan for one specific set of inputs.
 
@@ -979,6 +998,14 @@ class AscendSFAImpl(MLAAttentionImpl):
         hf_config = self.vllm_config.model_config.hf_config
         hf_text_config = getattr(self.vllm_config.model_config, "hf_text_config", None)
         self.is_kimi_k31 = hf_config.model_type == "kimi_k31" or getattr(type(hf_config), "is_kimi_k31", False)
+        self._use_rank_local_fused_gate = (
+            self.is_kimi_k31
+            and not self.pcp_enabled
+            and self.tp_size == 8
+            and self.vllm_config.parallel_config.decode_context_parallel_size == 8
+            and self.local_num_heads == 12
+            and self.v_head_dim == 128
+        )
         self._decode_o_proj_out = (
             self.is_kimi_k31
             and not self.pcp_enabled
@@ -1962,6 +1989,43 @@ class AscendSFAImpl(MLAAttentionImpl):
             attn_output = nn.functional.pad(attn_output, (0, 0, 0, capacity - attn_output.shape[0]))
         output.copy_(self.o_proj(attn_output)[0][: output.shape[0]])
 
+    def _try_fused_post_sfa_gate(
+        self, attn_output: torch.Tensor, output: torch.Tensor, capacity: int | None, finish_gate
+    ) -> bool:
+        post_gate = getattr(torch.ops._C_ascend, "mega_post_sfa_gate", None)
+        o_proj = getattr(self.o_proj, "custom_op", None)
+        finish_gate_raw = getattr(finish_gate, "raw", None)
+        if (
+            post_gate is None
+            or not isinstance(o_proj, OProjRowParallelOp)
+            or not o_proj.input_is_parallel
+            or finish_gate_raw is None
+            or capacity is None
+            or attn_output.ndim != 2
+            or attn_output.dtype != torch.bfloat16
+            or attn_output.device.type != "npu"
+            or attn_output.shape[0] > capacity
+        ):
+            return False
+
+        gate, gate_capacity, gate_tp = finish_gate_raw()
+        rows, width = attn_output.shape
+        chunk_size = o_proj.input_size_per_partition
+        if (
+            gate_tp != o_proj.tp_size
+            or gate.dtype != torch.bfloat16
+            or width != gate_tp * chunk_size
+            or gate_capacity < rows
+        ):
+            return False
+
+        send_buf = post_gate(
+            attn_output.contiguous(), gate.contiguous(), rows, gate_tp, chunk_size, gate_capacity, capacity
+        )
+        projected, _ = o_proj.apply_from_send_buf(send_buf, capacity)
+        output.copy_(projected[: output.shape[0]])
+        return True
+
     def _forward_dummy(
         self, hidden_states: torch.Tensor, output: torch.Tensor, project_gate, o_capacity: int | None
     ) -> torch.Tensor:
@@ -2323,14 +2387,27 @@ class AscendSFAImpl(MLAAttentionImpl):
         else:
             # The O-proj below still joins its PCP/TP collectives.
             attn_output = hidden_states.new_zeros((ql_nope.shape[0], self.local_num_heads * self.v_head_dim))
+        dst = output[:num_input_tokens]
         if gate_hidden_states is not None:
+            if self._try_fused_post_sfa_gate(attn_output, dst, o_capacity, finish_gate):
+                maybe_save_kv_layer_to_connector(layer_name, list(kv_cache))
+                return output
             assert self.g_proj is not None
             if finish_gate is not None:
                 gate = finish_gate().flatten(1)[: attn_output.shape[0]]
             else:
                 gate = self.g_proj(gate_hidden_states.contiguous())[0]
-            flash_attention_gate(attn_output, gate)
-        dst = output[:num_input_tokens]
+            use_rank_local_gate = (
+                finish_gate is None
+                and o_capacity is None
+                and getattr(self, "_use_rank_local_fused_gate", False)
+                and has_local_query
+                and attn_metadata.attn_state in (AscendAttentionState.DecodeOnly, AscendAttentionState.SpecDecoding)
+            )
+            if use_rank_local_gate:
+                attn_output = _apply_rank_local_sfa_gate(attn_output, gate)
+            else:
+                flash_attention_gate(attn_output, gate)
         if o_capacity is not None:
             self._project_finegrained_o(attn_output, dst, o_capacity)
         elif not (

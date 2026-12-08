@@ -1,0 +1,4 @@
+pr: 24597
+entries:
+  - category: performance
+    text: Reduced Kimi DSA decode latency on Ascend 950 by fusing post-SFA gating with output packing.
