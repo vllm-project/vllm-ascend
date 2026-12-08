@@ -1459,10 +1459,10 @@ def allocate_kv_cache_main(
         kv_cache_config,
         attn_groups,
         kernel_block_sizes,
-        uses_specialized_allocator=_uses_specialized_kv_allocator(vllm_config, kv_cache_config, attn_groups),
+        uses_specialized_allocator=lambda: _uses_specialized_kv_allocator(vllm_config, kv_cache_config, attn_groups),
         runtime_cache_groups=_runtime_cache_groups,
-        c8_mxfp_enabled=is_c8_mxfp_kv_quant(vllm_config),
-        fa_quant_enabled=enable_fa_quant(vllm_config),
+        c8_mxfp_enabled=lambda: is_c8_mxfp_kv_quant(vllm_config),
+        fa_quant_enabled=lambda: enable_fa_quant(vllm_config),
     ):
         return unified_allocate_kv_cache(
             kv_cache_config,

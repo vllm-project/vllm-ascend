@@ -323,16 +323,16 @@ def allocate_step_kv_cache_tensor(
     shared_names: list[str],
     layer_kv_cache_spec: dict[str, KVCacheSpec],
     kv_cache_config: KVCacheConfig,
-    step_backings: dict[int, object],
-    allocate_fn: Callable[[int], object],
-) -> dict[str, object]:
+    step_backings: dict[int, torch.Tensor],
+    allocate_fn: Callable[[int], torch.Tensor],
+) -> dict[str, torch.Tensor]:
     """Allocate interleaved full/sliding and Step5 per-page-size backings."""
     backing_key = kv_cache_tensor.size
     step_backing = step_backings.get(backing_key)
     if step_backing is None:
         step_backing = allocate_fn(kv_cache_tensor.size)
         step_backings[backing_key] = step_backing
-    allocated: dict[str, object] = {}
+    allocated: dict[str, torch.Tensor] = {}
     for layer_idx, layer_name in enumerate(shared_names):
         layer_spec = layer_kv_cache_spec[layer_name]
         layer_size = kv_cache_config.num_blocks * layer_spec.page_size_bytes
@@ -340,9 +340,9 @@ def allocate_step_kv_cache_tensor(
             raise ValueError(f"Step KV cache requires contiguous per-layer views for {layer_name}.")
         start = kv_cache_tensor.offset + layer_idx * kv_cache_tensor.layer_stride
         end = start + layer_size
-        if end > step_backing.numel():  # type: ignore[attr-defined]
+        if end > step_backing.numel():
             raise ValueError(f"Step KV cache view for {layer_name} exceeds the backing allocation.")
-        allocated[layer_name] = step_backing[start:end]  # type: ignore[index]
+        allocated[layer_name] = step_backing[start:end]
     return allocated
 
 

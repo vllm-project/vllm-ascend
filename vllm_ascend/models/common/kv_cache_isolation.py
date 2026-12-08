@@ -11,8 +11,7 @@ path remains free of hardcoded model types and model-internal imports.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from copy import copy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import torch
@@ -96,10 +95,10 @@ def uses_gated_unified_kv_cache(
     attn_groups: Sequence[AttentionGroup],
     kernel_block_sizes: Sequence[int],
     *,
-    uses_specialized_allocator: bool,
+    uses_specialized_allocator: bool | Callable[[], bool],
     runtime_cache_groups: Callable[[Sequence[AttentionGroup], Sequence[int]], Iterable[tuple[AttentionGroup, int]]],
-    c8_mxfp_enabled: bool | None = None,
-    fa_quant_enabled: bool | None = None,
+    c8_mxfp_enabled: bool | Callable[[], bool] | None = None,
+    fa_quant_enabled: bool | Callable[[], bool] | None = None,
 ) -> bool:
     """Models that use unified_allocate_kv_cache when backend invariants hold."""
     if _get_text_model_type(vllm_config) != _GLM_UNIFIED_MODEL_TYPE:
@@ -109,10 +108,12 @@ def uses_gated_unified_kv_cache(
         kv_cache_config,
         attn_groups,
         kernel_block_sizes,
-        uses_specialized_allocator=uses_specialized_allocator,
+        uses_specialized_allocator=(
+            uses_specialized_allocator() if callable(uses_specialized_allocator) else uses_specialized_allocator
+        ),
         runtime_cache_groups=runtime_cache_groups,
-        c8_mxfp_enabled=c8_mxfp_enabled,
-        fa_quant_enabled=fa_quant_enabled,
+        c8_mxfp_enabled=c8_mxfp_enabled() if callable(c8_mxfp_enabled) else c8_mxfp_enabled,
+        fa_quant_enabled=fa_quant_enabled() if callable(fa_quant_enabled) else fa_quant_enabled,
     )
 
 
@@ -236,7 +237,7 @@ class ModelTensorAllocationState:
     """Per-call state shared across KVCacheTensor entries during allocation."""
 
     is_step_model: bool = False
-    step_backings: dict[int, Any] = field(default_factory=dict)
+    step_backings: dict[int, torch.Tensor] = field(default_factory=dict)
 
     @classmethod
     def from_vllm_config(cls, vllm_config: VllmConfig) -> ModelTensorAllocationState:
@@ -328,7 +329,7 @@ def try_reshape_model_kv_cache_after_hidden_state(
         layer_name,
         kv_cache_spec,
         raw_cache,
-        attn_backend=group.backend,
+        attn_backend=getattr(group, "backend", None),
         num_blocks=kv_cache_config.num_blocks,
         kernel_block_size=kernel_block_size,
     )
@@ -409,7 +410,7 @@ class ModelAttnMetadataStepContext:
             # TurboQuant is also the packed SFA main cache, which has no DSA
             # metadata builder and does not consume a formatted slot mapping.
             if dsa_builder is not None:
-                block_sizes = dsa_builder.tq_group_block_sizes
+                block_sizes = getattr(dsa_builder, "tq_group_block_sizes", None)
                 if (
                     block_sizes is None
                     or block_sizes.dtype != slot_mappings.dtype
@@ -485,9 +486,11 @@ class ModelAttnMetadataStepContext:
             target_names = [name for name in attn_group.layer_names if name not in self.draft_layer_names]
             draft_names = [name for name in attn_group.layer_names if name in self.draft_layer_names]
             if draft_names:
-                draft_common = copy(common_attn_metadata)
-                draft_common.copy_sfa_draft_index = 0
-                draft_common.copy_sfa_restore_tails = False
+                draft_common = replace(
+                    common_attn_metadata,
+                    copy_sfa_draft_index=0,
+                    copy_sfa_restore_tails=False,
+                )
                 metadata_variants = ([(target_names, common_attn_metadata)] if target_names else []) + [
                     (draft_names, draft_common)
                 ]
@@ -532,4 +535,8 @@ class ModelAttnMetadataStepContext:
         if isinstance(attn_metadata_builder, AscendDSAMetadataBuilder):
             # Preserve sharing even if a builder replaces one of the
             # dictionaries while constructing its metadata.
-            self.common_ratio_to_sas_metadata = attn_metadata_builder.common_ratio_to_sas_metadata  # type: ignore[assignment]
+            self.common_ratio_to_sas_metadata = getattr(
+                attn_metadata_builder,
+                "common_ratio_to_sas_metadata",
+                self.common_ratio_to_sas_metadata,
+            )

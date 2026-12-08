@@ -187,7 +187,7 @@ def reshape_glm5next_kv_cache_layer(
     kv_cache_spec: KVCacheSpec,
     raw_cache: torch.Tensor | tuple[torch.Tensor, ...],
     *,
-    attn_backend: AttentionBackend,
+    attn_backend: AttentionBackend | None,
     num_blocks: int,
     kernel_block_size: int,
 ) -> tuple[bool, list[torch.Tensor] | tuple[torch.Tensor, ...] | None]:
@@ -199,6 +199,8 @@ def reshape_glm5next_kv_cache_layer(
         and getattr(kv_cache_spec, "model_version", None) == "glm5_next"
         and get_kv_cache_compression_ratio(kv_cache_spec) > 1
     ):
+        if attn_backend is None:
+            raise ValueError(f"Compressed indexer cache for {layer_name} requires an attention backend.")
         return True, view_compressed_indexer_cache(
             layer_name,
             kv_cache_spec,
