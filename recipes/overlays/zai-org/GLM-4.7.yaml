@@ -1,0 +1,236 @@
+# Source: https://github.com/vllm-project/vllm/blob/3b95523ed904cf02a26b872f4a900ef17e6be8ad/recipes/models/zai-org/GLM-4.7.yaml
+# Ascend overlay transcribed from the vLLM-Ascend GLM-4.x tutorial (v0.23.0
+# docs) and first-party validated (see the accuracy reference below).
+# Rendering checked with vllm-project/recipes@068d1ea14ddb63cd7ba1852702e1beef0ea74e13.
+variants:
+  # The base recipe's default (bf16) / fp8 / nvfp4 variants carry no Ascend image; without
+  # these blocks the renderer falls back to the NVIDIA default image and emits
+  # an unrunnable `vllm serve` for ascend_910c (DeepSeek-V3.1 overlay
+  # precedent). They are pinned for installability only — these are GPU/ROCm
+  # checkpoints that are not validated on Ascend; the verified Ascend
+  # deployment is the ascend_w8a8_floatmtp variant below.
+  default:
+    hardware_overrides:
+      ascend_910c:
+        docker_image: quay.io/ascend/vllm-ascend:v0.23.0.post1-a3
+        docker_serve_command: "vllm serve"
+        install:
+          pip: false
+  fp8:
+    hardware_overrides:
+      ascend_910c:
+        docker_image: quay.io/ascend/vllm-ascend:v0.23.0.post1-a3
+        docker_serve_command: "vllm serve"
+        install:
+          pip: false
+  nvfp4:
+    hardware_overrides:
+      ascend_910c:
+        docker_image: quay.io/ascend/vllm-ascend:v0.23.0.post1-a3
+        docker_serve_command: "vllm serve"
+        install:
+          pip: false
+  ascend_w8a8_floatmtp:
+    hub: modelscope
+    model_id: Eco-Tech/GLM-4.7-W8A8-floatmtp
+    precision: int8
+    label: W8A8 MTP float (ASCEND)
+    vram_minimum_gb: 454
+    supported_hardware:
+      - ascend_910c
+    supported_features:
+      - tool_calling
+      - reasoning
+    min_vllm_version: '0.23.0'
+    tp: 8
+    extra_args:
+      - '--data-parallel-size'
+      - '2'
+      - '--enable-expert-parallel'
+      - '--seed'
+      - '1024'
+      - '--served-model-name'
+      - glm
+      - '--max-model-len'
+      - '133000'
+      - '--max-num-batched-tokens'
+      - '8192'
+      - '--max-num-seqs'
+      - '16'
+      - '--quantization'
+      - ascend
+      - '--gpu-memory-utilization'
+      - '0.9'
+      - '--speculative-config'
+      - '{"num_speculative_tokens": 3, "method":"mtp", "enforce_eager": true}'
+      - '--compilation-config'
+      - '{"cudagraph_capture_sizes": [1,2,4,8,16,32,64,128,256,512], "cudagraph_mode": "FULL_DECODE_ONLY"}'
+      - '--additional-config'
+      - '{"enable_shared_expert_dp": true, "ascend_fusion_config": {"fusion_ops_gmmswigluquant": false}}'
+    extra_env:
+      HCCL_BUFFSIZE: '512'
+      OMP_PROC_BIND: 'false'
+      OMP_NUM_THREADS: '1'
+      PYTORCH_NPU_ALLOC_CONF: 'expandable_segments:True'
+      HCCL_OP_EXPANSION_MODE: 'AIV'
+      VLLM_ASCEND_BALANCE_SCHEDULING: '1'
+      VLLM_ASCEND_ENABLE_TOPK_OPTIMIZE: '1'
+    hardware_overrides:
+      ascend_910c:
+        docker_image: quay.io/ascend/vllm-ascend:v0.23.0.post1-a3
+        docker_shm_size: 1g
+        docker_serve_command: "vllm serve"
+        install:
+          pip: false
+          docker: true
+    description: >-
+      ModelSlim W8A8 quantization with float MTP heads (ModelScope:
+      Eco-Tech/GLM-4.7-W8A8-floatmtp) — one Atlas 800 A3 (64 GB x 16) node,
+      DP2 x TP8 with MTP speculative decoding, per tutorial section 5.1.
+
+strategy_hardware:
+  single_node_tp:
+    ascend_910c: supported
+    ascend_950dt: unsupported
+  single_node_tep:
+    # TEP pins TP to the full node (16 NPUs on one Atlas 800 A3); combined
+    # with this variant's static --data-parallel-size 2, the command would
+    # request 32 NPUs from a 16-NPU node, so the strategy is not offered.
+    # The verified single-node deployment is DP2 x TP8 under single_node_tp.
+    ascend_910c: unsupported
+    ascend_950dt: unsupported
+  single_node_dep:
+    # The DEP emitter renders --data-parallel-size 16 with no
+    # --tensor-parallel-size, overriding the variant's static
+    # --data-parallel-size 2 — 16 full replicas of this ~378 GB checkpoint
+    # cannot fit on 64 GB devices. Not offered on ascend_910c.
+    ascend_910c: unsupported
+    ascend_950dt: unsupported
+  multi_node_tp:
+    # Not validated first-party on Ascend 910C. The tutorial section 5.2
+    # documents a two-node A2 lane; the multi-node TP/TP+PP/TEP emitters size
+    # TP across the whole cluster and would conflict with the variant's
+    # static --data-parallel-size 2 (DeepSeek-V3.1 overlay precedent).
+    ascend_910c: unsupported
+    ascend_950dt: unsupported
+  multi_node_tp_pp:
+    ascend_910c: unsupported
+    ascend_950dt: unsupported
+  multi_node_tep:
+    ascend_910c: unsupported
+    ascend_950dt: unsupported
+  multi_node_dep:
+    ascend_910c: unsupported
+    ascend_950dt: unsupported
+  pd_cluster:
+    # PD disaggregation was first-party validated on four Atlas 800 A3 nodes
+    # (2 prefill + 2 decode, tutorial section 5.3 shape; see the accuracy
+    # reference below). This overlay does not carry a pd_cluster preset, so
+    # `unsupported` here means "not offered by this overlay", not "untested":
+    # without a preset the builder would render the base recipe's generic PD
+    # topology, which is not the validated Ascend route. Deploy PD per the
+    # official tutorial section 5.3.
+    ascend_910c: unsupported
+    ascend_950dt: unsupported
+
+strategy_min_gpus:
+  ascend_910c: 16
+
+hardware_notes:
+  ascend_910c:
+    title: Quantized checkpoint requires a minimal config rewrite
+    body: >-
+      The ModelScope checkpoint `Eco-Tech/GLM-4.7-W8A8-floatmtp` ships a
+      `config.json` whose `quantization_config` lacks the `quant_method`
+      sub-key required by current engine versions; the original file is
+      rejected at startup on all image generations we tried (v0.23.0,
+      v0.30.0 and nightly; verified 2026-12-04). Serve the checkpoint with a
+      minimally rewritten `config.json` (weight shards stay byte-identical;
+      the quantization info lives in the checkpoint's
+      `quant_model_description.json`).
+
+meta:
+  date_updated: "2026-12-08"
+  hardware:
+    ascend_910c: verified
+
+notes:
+  - title: Use the W8A8 MTP float (ASCEND) variant
+    when: { hardware: [ascend_910c] }
+    body: |
+      The default / fp8 / nvfp4 checkpoints above are GPU/ROCm checkpoints
+      that are not validated on Ascend 910C (they are pinned to an Ascend
+      image for installability only). The verified deployment on one Atlas
+      800 A3 is the **W8A8 MTP float (ASCEND)** variant (DP2 x TP8 + MTP).
+  - title: Version axes differ between the base recipe and the Ascend image
+    when: { hardware: [ascend_910c] }
+    body: |
+      The base recipe's `min_vllm_version` (0.24.0) is the upstream vLLM
+      release floor for the BF16 checkpoint on NVIDIA GPUs. The pinned
+      `v0.23.0.post1-a3` image (vLLM 0.23.0) carries the `glm47` parsers per
+      the v0.23.0 tutorial; the accuracy figures below were measured on
+      `nightly-main-a3` (single-node) and `v0.23.0-a3` (PD disaggregation).
+      The builder's Install header is driven by the base recipe's 0.24.0
+      floor and may therefore show a higher version than the pinned image.
+
+guide_sections:
+  ascend: |
+    ### Huawei Ascend 910C (Atlas 800 A3)
+
+    The [official tutorial](https://docs.vllm.ai/projects/ascend/en/v0.23.0/tutorials/models/GLM4.x.html)
+    deploys GLM-4.7 on one Atlas 800 A3 node (16 x 64 GB NPUs) with DP2 x TP8
+    and MTP speculative decoding. Select **W8A8 MTP float (ASCEND)** in the
+    builder; the inherited GPU/ROCm variants are not validated for Ascend.
+
+    - **Weights:** download `Eco-Tech/GLM-4.7-W8A8-floatmtp` from ModelScope
+      (100 files, about 378 GB) and apply the minimal `config.json` rewrite
+      described in the note above.
+    - **Image:** `quay.io/ascend/vllm-ascend:v0.23.0.post1-a3`.
+    - **Served name:** the command pins `--served-model-name glm`.
+    - **MTP:** the quantized checkpoint ships float MTP heads; the launch
+      command enables 3-token MTP with `enforce_eager` enabled per the
+      tutorial spec config.
+
+    #### Launch command
+
+    ```bash
+    export HCCL_BUFFSIZE=512
+    export OMP_PROC_BIND=false
+    export OMP_NUM_THREADS=1
+    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+    export HCCL_OP_EXPANSION_MODE=AIV
+    export VLLM_ASCEND_BALANCE_SCHEDULING=1
+    export VLLM_ASCEND_ENABLE_TOPK_OPTIMIZE=1
+
+    vllm serve /path/to/GLM-4.7-W8A8-floatmtp \
+        --data-parallel-size 2 \
+        --tensor-parallel-size 8 \
+        --enable-expert-parallel \
+        --seed 1024 \
+        --served-model-name glm \
+        --max-model-len 133000 \
+        --max-num-batched-tokens 8192 \
+        --max-num-seqs 16 \
+        --quantization ascend \
+        --trust-remote-code \
+        --gpu-memory-utilization 0.9 \
+        --speculative-config '{"num_speculative_tokens": 3, "method":"mtp", "enforce_eager": true}' \
+        --compilation-config '{"cudagraph_capture_sizes": [1,2,4,8,16,32,64,128,256,512], "cudagraph_mode": "FULL_DECODE_ONLY"}' \
+        --additional-config '{"enable_shared_expert_dp": true, "ascend_fusion_config": {"fusion_ops_gmmswigluquant": false}}' \
+        --port 8000
+    ```
+
+    #### Accuracy reference
+
+    First-party gsm8k (AISBench, 1319 items, 4-shot CoT chat template via the
+    chat endpoint): single-node 97.04%
+    (`quay.io/ascend/vllm-ascend:nightly-main-a3`, 2026-11-24, batch 16,
+    max_out_len 65536, zero task failures); 4-node PD disaggregation
+    (2 prefill + 2 decode nodes, 12 engines, load-balance proxy,
+    `quay.io/ascend/vllm-ascend:v0.23.0-a3`, 2026-12-06, max_out_len 8192)
+    96.59% (1274/1319, zero empty responses; 3 items hit the output cap and
+    none of the three completed reasoning, so this figure is a lower bound).
+    A re-run of the PD leg with the output limit lowered to 4096 scored
+    96.51%. The model repository's README self-reports 96.66% on a different
+    engine generation (conditions undisclosed) — close, not claimed as a
+    reproduction.
