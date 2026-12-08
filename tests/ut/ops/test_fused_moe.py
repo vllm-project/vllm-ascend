@@ -13,7 +13,7 @@ import pytest
 import torch
 from torch import nn
 from torch.nn import functional as F
-from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.activation import SituAndMul
 
 from vllm_ascend import ascend_forward_context as afc
@@ -1317,7 +1317,10 @@ def _make_quantized_situ_shared_experts(quant_type, gate_up_proj, down_proj):
     )
     shared_experts.multistream_overlap = False
     shared_experts.quant_type = quant_type
-    with patch("vllm_ascend.logger.configure_ascend_file_logging"), set_current_vllm_config(VllmConfig()):
+    with (
+        patch("vllm_ascend.logger.configure_ascend_file_logging"),
+        set_current_vllm_config(VllmConfig(device_config=DeviceConfig(device="cpu"))),
+    ):
         shared_experts.situ_activation = SituAndMul(beta=4.0, linear_beta=25.0)
     shared_experts.lora_context = None
     shared_experts.parallel_mode = MagicMock(
@@ -3999,6 +4002,7 @@ def test_runtime_reduction_recognizes_already_fused_shared_shards(monkeypatch, r
     reducer = MagicMock(side_effect=lambda x: x * 2)
     monkeypatch.setattr(fused_moe_module, "tensor_model_parallel_all_reduce", reducer)
     states = torch.full((2, 4), 7.0)
+
     def reduce_in_place(x):
         # Current main's custom op mutates x and returns None.
         torch.ops.vllm.maybe_all_reduce_tensor_model_parallel(x, name)

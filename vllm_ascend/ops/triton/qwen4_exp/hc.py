@@ -737,16 +737,44 @@ def combine_final(
     return torch.ops.vllm.qwen4_exp_ascend_hc_combine_final(residual, block_output, injection, hc_count)
 
 
+_HC_INJECTION_SIGMOID_SCALE = tl.constexpr(2.0)
+_HC_COMBINE_NORM_ROW_WISE_MIN_ROWS = 512
+
+
+def _hc_combine_norm_needs_wide_offsets(
+    rows: int,
+    residual_dim: int,
+    group_dim: int,
+    hc_count: int,
+    stride_residual_row: int,
+    stride_block_row: int,
+    stride_injection_row: int,
+    stride_combined_row: int,
+    stride_normalized_row: int,
+    has_injection: bool,
+) -> bool:
+    return (
+        _row_major_offset_exceeds_int32(rows, residual_dim, stride_residual_row)
+        or _row_major_offset_exceeds_int32(rows, group_dim, stride_block_row)
+        or _row_major_offset_exceeds_int32(rows, residual_dim, stride_combined_row)
+        or _row_major_offset_exceeds_int32(rows, residual_dim, stride_normalized_row)
+        or (has_injection and _row_major_offset_exceeds_int32(rows, hc_count, stride_injection_row))
+    )
+
+
 @triton.jit
-def _hc_combine_norm_kernel(
+def _hc_combine_norm_stream(
     residual_ptr,
-    block_output_ptr,
     injection_ptr,
     weight_ptr,
     combined_ptr,
     normalized_ptr,
+    block_output,
+    row,
+    stream,
+    inner_offsets,
+    mask,
     stride_residual_row,
-    stride_block_row,
     stride_injection_row,
     stride_combined_row,
     stride_normalized_row,
@@ -754,15 +782,9 @@ def _hc_combine_norm_kernel(
     HC_COUNT: tl.constexpr,
     HAS_INJECTION: tl.constexpr,
     WEIGHT_SHARED: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
     EPS: tl.constexpr,
     FINAL_INJECTION: tl.constexpr,
 ) -> None:
-    program = tl.program_id(0)
-    row = program // HC_COUNT
-    stream = program % HC_COUNT
-    inner_offsets = tl.arange(0, BLOCK_SIZE)
-    mask = inner_offsets < GROUP_DIM
     offsets = stream * GROUP_DIM + inner_offsets
     weight_offsets = inner_offsets if WEIGHT_SHARED else offsets
 
@@ -771,17 +793,12 @@ def _hc_combine_norm_kernel(
         mask=mask,
         other=0.0,
     ).to(tl.float32)
-    block_output = tl.load(
-        block_output_ptr + row * stride_block_row + inner_offsets,
-        mask=mask,
-        other=0.0,
-    ).to(tl.float32)
     if HAS_INJECTION:
         injection = tl.load(injection_ptr + row * stride_injection_row + stream).to(tl.float32)
         if FINAL_INJECTION:
             block_output *= injection
         else:
-            block_output *= 2.0 * tl.sigmoid(injection / HC_COUNT)
+            block_output *= _HC_INJECTION_SIGMOID_SCALE * tl.sigmoid(injection / HC_COUNT)
 
     # Preserve the unfused combine -> BF16 materialization -> RMSNorm boundary.
     combined = (residual + block_output).to(combined_ptr.dtype.element_ty)
@@ -803,6 +820,69 @@ def _hc_combine_norm_kernel(
         normalized,
         mask=mask,
     )
+
+
+@triton.jit
+def _hc_combine_norm_kernel(
+    residual_ptr,
+    block_output_ptr,
+    injection_ptr,
+    weight_ptr,
+    combined_ptr,
+    normalized_ptr,
+    stride_residual_row,
+    stride_block_row,
+    stride_injection_row,
+    stride_combined_row,
+    stride_normalized_row,
+    GROUP_DIM: tl.constexpr,
+    HC_COUNT: tl.constexpr,
+    HAS_INJECTION: tl.constexpr,
+    WEIGHT_SHARED: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    EPS: tl.constexpr,
+    STREAMS_PER_PROGRAM: tl.constexpr,
+    WIDE_OFFSETS: tl.constexpr,
+    FINAL_INJECTION: tl.constexpr,
+) -> None:
+    program = tl.program_id(0)
+    stream_groups = HC_COUNT // STREAMS_PER_PROGRAM
+    row = program // stream_groups
+    stream_group = program % stream_groups
+    if WIDE_OFFSETS:
+        row = row.to(tl.int64)
+    first_stream = stream_group * STREAMS_PER_PROGRAM
+    inner_offsets = tl.arange(0, BLOCK_SIZE)
+    mask = inner_offsets < GROUP_DIM
+    block_output = tl.load(
+        block_output_ptr + row * stride_block_row + inner_offsets,
+        mask=mask,
+        other=0.0,
+    ).to(tl.float32)
+    for stream_offset in tl.static_range(STREAMS_PER_PROGRAM):
+        stream = first_stream + stream_offset
+        _hc_combine_norm_stream(
+            residual_ptr,
+            injection_ptr,
+            weight_ptr,
+            combined_ptr,
+            normalized_ptr,
+            block_output,
+            row,
+            stream,
+            inner_offsets,
+            mask,
+            stride_residual_row,
+            stride_injection_row,
+            stride_combined_row,
+            stride_normalized_row,
+            GROUP_DIM,
+            HC_COUNT,
+            HAS_INJECTION,
+            WEIGHT_SHARED,
+            EPS,
+            FINAL_INJECTION,
+        )
 
 
 @triton.jit
@@ -845,9 +925,12 @@ def _hc_combine_final_norm_segmented_kernel(
     STREAMS_PER_PROGRAM: tl.constexpr,
     STREAM_BLOCKS: tl.constexpr,
     EPS: tl.constexpr,
+    WIDE_OFFSETS: tl.constexpr,
 ) -> None:
     program = tl.program_id(0)
     row = program // STREAM_BLOCKS
+    if WIDE_OFFSETS:
+        row = row.to(tl.int64)
     first_stream = (program % STREAM_BLOCKS) * STREAMS_PER_PROGRAM
     residual = residual_ptr + row * stride_residual_row
     combined = combined_ptr + row * stride_combined_row
@@ -931,6 +1014,18 @@ def _hc_combine_norm_impl(
         raise ValueError(f"expected {group_dim} or {residual_dim} norm weights, got {norm_weight_numel}")
     combined = residual.new_empty(residual.shape)
     normalized = residual.new_empty(residual.shape)
+    wide_offsets = _hc_combine_norm_needs_wide_offsets(
+        rows,
+        residual_dim,
+        group_dim,
+        hc_count,
+        residual.stride(0),
+        block_output.stride(0),
+        0 if injection is None else injection.stride(0),
+        combined.stride(0),
+        normalized.stride(0),
+        injection is not None,
+    )
     if rows and group_dim and streams_per_program and hc_count <= 8 and group_dim <= 4096:
         full = 1 << (group_dim.bit_length() - 1)
         remainder = group_dim - full
@@ -955,12 +1050,14 @@ def _hc_combine_norm_impl(
             TAIL_BLOCK=triton.next_power_of_2(remainder) if remainder else 0,
             STREAMS_PER_PROGRAM=streams_per_program,
             STREAM_BLOCKS=stream_blocks,
+            WIDE_OFFSETS=wide_offsets,
             EPS=eps,
             enable_fp_fusion=False,
         )
     elif rows and group_dim:
         launch_options = {"enable_fp_fusion": False} if final_injection else {}
-        _hc_combine_norm_kernel[(rows * hc_count,)](
+        streams = hc_count if rows >= _HC_COMBINE_NORM_ROW_WISE_MIN_ROWS and norm_weight_numel != group_dim else 1
+        _hc_combine_norm_kernel[(rows * (hc_count // streams),)](
             residual,
             block_output,
             residual if injection is None else injection,
@@ -979,6 +1076,8 @@ def _hc_combine_norm_impl(
             BLOCK_SIZE=triton.next_power_of_2(group_dim),
             EPS=eps,
             FINAL_INJECTION=final_injection,
+            STREAMS_PER_PROGRAM=streams,
+            WIDE_OFFSETS=wide_offsets,
             **launch_options,
         )
     return combined, normalized

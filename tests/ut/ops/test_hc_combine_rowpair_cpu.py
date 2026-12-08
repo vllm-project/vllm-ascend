@@ -31,6 +31,7 @@ class CpuTile:
     static_range = staticmethod(range)
     sum = staticmethod(torch.sum)
     rsqrt = staticmethod(torch.rsqrt)
+    sigmoid = staticmethod(torch.sigmoid)
     where = staticmethod(torch.where)
 
     def program_id(self, axis):
@@ -135,17 +136,26 @@ def test_rowpair_matches_independent_reference(rows, width, channels, pad, has_i
         (0, 31, 2, 0, True, True),
     ],
 )
-def test_final_combine_norm_materializes_residual_first(rows, width, channels, pad, has_injection, shared_weight):
+@pytest.mark.parametrize("final_injection", [False, True])
+def test_final_combine_norm_materializes_residual_first(
+    rows, width, channels, pad, has_injection, shared_weight, final_injection
+):
     path = Path(__file__).resolve().parents[3] / "vllm_ascend/ops/triton/qwen4_exp/hc.py"
     node = next(
         node
         for node in ast.parse(path.read_text(encoding="utf-8")).body
         if isinstance(node, ast.FunctionDef) and node.name == "_hc_combine_norm_kernel"
     )
+    stream_node = next(
+        n
+        for n in ast.parse(path.read_text()).body
+        if isinstance(n, ast.FunctionDef) and n.name == "_hc_combine_norm_stream"
+    )
     node.decorator_list.clear()
+    stream_node.decorator_list.clear()
     tile = CpuTile()
-    scope = {"tl": tile}
-    exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), scope)
+    scope = {"tl": tile, "_HC_INJECTION_SIGMOID_SCALE": 2.0}
+    exec(compile(ast.Module(body=[stream_node, node], type_ignores=[]), str(path), "exec"), scope)
     shape = (rows, channels * width)
     rng = torch.Generator().manual_seed(911)
     residual = torch.randn((rows, shape[1] + pad), generator=rng, dtype=torch.bfloat16)[:, : shape[1]]
@@ -175,16 +185,24 @@ def test_final_combine_norm_materializes_residual_first(rows, width, channels, p
             shared_weight,
             1 << ((width - 1).bit_length()),
             1e-6,
-            FINAL_INJECTION=True,
+            STREAMS_PER_PROGRAM=1,
+            WIDE_OFFSETS=False,
+            FINAL_INJECTION=final_injection,
         )
-    scale = gate.to(torch.float64).unsqueeze(-1) if has_injection else 1.0
+    injection = gate.to(torch.float64) if final_injection else 2 * torch.sigmoid(gate.to(torch.float64) / channels)
+    scale = injection.unsqueeze(-1) if has_injection else 1.0
     combined_ref = (
         residual.to(torch.float64).reshape(rows, channels, width) + block.to(torch.float64)[:, None] * scale
     ).to(torch.bfloat16)
     row = combined_ref.to(torch.float64)
     norm_ref = row * torch.rsqrt(row.square().mean(dim=-1, keepdim=True) + 1e-6)
     norm_ref *= 1 + weights.to(torch.float64).reshape(1, 1 if shared_weight else channels, width)
-    torch.testing.assert_close(combined.reshape_as(combined_ref), combined_ref, atol=0, rtol=0)
+    torch.testing.assert_close(
+        combined.reshape_as(combined_ref),
+        combined_ref,
+        atol=0 if final_injection else 2e-3,
+        rtol=0 if final_injection else 0.016,
+    )
     torch.testing.assert_close(normalized, norm_ref.reshape(shape).to(torch.bfloat16), atol=1e-6, rtol=8e-3)
 
 
@@ -254,6 +272,7 @@ def test_segmented_norm_reuses_block_and_preserves_reference(
             streams,
             stream_blocks,
             1e-6,
+            WIDE_OFFSETS=False,
         )
     scale = gate.to(torch.float64).unsqueeze(-1) if has_injection else 1.0
     expected_combined = (

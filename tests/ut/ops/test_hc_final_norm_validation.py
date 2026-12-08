@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 """Exercise final-norm host dispatch without an NPU; kernel math is separate."""
+
 import ast
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,17 +14,36 @@ import torch
 @pytest.fixture
 def wrappers():
     path = Path(__file__).resolve().parents[3] / "vllm_ascend/ops/triton/qwen4_exp/hc.py"
-    names = {"_hc_combine_norm_impl", "_hc_combine_final_norm", "_hc_combine_final_norm_segmented"}
+    names = {
+        "_hc_combine_norm_impl",
+        "_hc_combine_final_norm",
+        "_hc_combine_final_norm_segmented",
+        "_hc_combine_norm_needs_wide_offsets",
+        "_row_major_offset_exceeds_int32",
+    }
     nodes = [n for n in ast.parse(path.read_text()).body if isinstance(n, ast.FunctionDef) and n.name in names]
     kernel = Mock()
+
     class Launch:
         def __getitem__(self, grid):
             return kernel
-    scope = {"torch": torch, "triton": SimpleNamespace(cdiv=lambda a, b: (a + b - 1) // b,
-                next_power_of_2=lambda n: 1 << (n - 1).bit_length()),
-             "_validate_combine_final_inputs": lambda r, b, i, h: (r.shape[0], r.shape[1] // h, b.shape[0]),
-             "_hc_combine_norm_kernel": Launch(), "_hc_combine_final_norm_segmented_kernel": Launch()}
-    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), scope)
+
+    scope = {
+        "torch": torch,
+        "tl": SimpleNamespace(constexpr=lambda v: v),
+        "triton": SimpleNamespace(
+            cdiv=lambda a, b: (a + b - 1) // b, next_power_of_2=lambda n: 1 << (n - 1).bit_length()
+        ),
+        "_validate_combine_final_inputs": lambda r, b, i, h: (r.shape[0], r.shape[1] // h, b.shape[0]),
+        "_hc_combine_norm_kernel": Launch(),
+        "_hc_combine_final_norm_segmented_kernel": Launch(),
+    }
+    constants = [
+        n
+        for n in ast.parse(path.read_text()).body
+        if isinstance(n, ast.Assign) and all(isinstance(v, ast.Name) and v.id.isupper() for v in n.targets)
+    ]
+    exec(compile(ast.Module(body=[*constants, *nodes], type_ignores=[]), str(path), "exec"), scope)
     return scope, kernel
 
 
