@@ -118,17 +118,20 @@ import base64
 import functools
 import hashlib
 import heapq
+import inspect
 import ipaddress
 import json
 import logging
 import os
+import select
+import socket
 import sys
 import tempfile
 import threading
 import time
 import uuid
 from collections.abc import AsyncGenerator
-from contextlib import aclosing, asynccontextmanager
+from contextlib import ExitStack, aclosing, asynccontextmanager
 from dataclasses import dataclass, field
 from enum import Enum
 from multiprocessing.managers import BaseManager
@@ -137,8 +140,10 @@ from typing import Any, NamedTuple, cast
 
 import httpx
 import regex as re
+import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
+from uvicorn.supervisors import Multiprocess
 
 SSE_FRAME_SEPARATOR = re.compile(rb"\r?\n\r?\n")
 
@@ -196,9 +201,14 @@ class SSEFrameParser:
         if not raw.strip():
             return None
         if not self._is_sse:
-            payload = json.loads(raw)
+            # A truncated or non-object plain JSON body is not a complete
+            # document; the caller decides what an EOF without one means.
+            try:
+                payload = json.loads(raw)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                return None
             if not isinstance(payload, dict):
-                raise ValueError("Decoder response must be a JSON object")
+                return None
             return SSEFrame(payload, False, raw)
         # Preserve the existing tolerance for a valid final event without a
         # blank line, but never expose a partial JSON event to the client.
@@ -239,12 +249,16 @@ async def iter_response_frames(source: AsyncGenerator[bytes, None]) -> AsyncGene
 
 logger = logging.getLogger(__name__)
 
+_PROBE_CONNECTIONS = 32
+_PROBE_TIMEOUT = 1
+
 try:
     import uvloop  # type: ignore[import-not-found]
+    from uvloop import Loop as _Loop  # type: ignore[import-not-found]
 
     asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
 except ImportError:
-    pass
+    from asyncio import SelectorEventLoop as _Loop
 
 
 class ServerRole(str, Enum):
@@ -292,6 +306,11 @@ def update_cached_tokens_in_chunk(chunk_json: dict, cached_tokens: int | None) -
 def encode_response_chunk(chunk_json: dict, is_sse: bool) -> bytes:
     chunk = json.dumps(chunk_json, ensure_ascii=False).encode("utf-8")
     return b"data: " + chunk + b"\n\n" if is_sse else chunk
+
+
+class IncompleteNonStreamResponseError(RuntimeError):
+    """Raised when a non-streaming decode backend ends its response without a
+    complete JSON document (empty, sentinel-only or truncated body)."""
 
 
 global_args: argparse.Namespace | None = None
@@ -772,16 +791,19 @@ def manager_config_path(proxy_port: int) -> Path:
 
 
 def write_manager_config(proxy_port: int, host: str, manager_port: int, authkey: bytes) -> None:
-    manager_config_path(proxy_port).write_text(
-        json.dumps(
+    path = manager_config_path(proxy_port)
+    # The config carries the multiprocessing manager authkey; create it
+    # owner-readable only instead of relying on the process umask default.
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(
             {
                 "host": host,
                 "port": manager_port,
                 "authkey": base64.b64encode(authkey).decode("ascii"),
-            }
-        ),
-        encoding="utf-8",
-    )
+            },
+            f,
+        )
 
 
 def read_manager_config(proxy_port: int) -> dict[str, Any]:
@@ -827,8 +849,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--workers",
         type=int,
-        default=1,
-        help="Number of uvicorn worker processes. Scheduling state is shared across workers.",
+        default=4,
+        help="Worker count. Uses independent listeners when supported; backend scheduling state is shared.",
     )
     parser.add_argument(
         "--log-level",
@@ -1232,11 +1254,14 @@ async def handle_completions_impl(api: str, request: Request):
         except httpx.RequestError as exc:
             await _finish_instance(runtime, instance_info, release_prefill_kv=True)
             request_released = True
+            # Log details server-side only: the exception text can carry
+            # request-controlled data and must not be echoed to the client.
+            logger.warning("Decode backend request to %s failed: %s", api, exc)
             return JSONResponse(
                 status_code=502,
                 content={
                     "error": {
-                        "message": f"Decode backend request to {api} failed: {exc}",
+                        "message": f"Decode backend request to {api} failed",
                         "type": "upstream_error",
                         "code": "decode_backend_unavailable",
                     }
@@ -1253,6 +1278,11 @@ async def handle_completions_impl(api: str, request: Request):
             retry = True
             completion_tokens = 0
             reported_prefiller_cached_tokens = instance_info.prefiller_cached_tokens
+            # Non-streaming replies are assembled into one document instead of
+            # one JSON object per frame, so the accumulated document and whether
+            # a frame with choices ever arrived are tracked per decoder attempt.
+            received_document = False
+            final_document = None
 
             async def release_prefill_kv_once() -> None:
                 nonlocal released_kv
@@ -1265,6 +1295,11 @@ async def handle_completions_impl(api: str, request: Request):
             try:
                 while retry:
                     retry = False
+                    # Each decoder attempt emits a self-contained stream, so the
+                    # partially merged non-streaming document must be reset at
+                    # every attempt boundary.
+                    received_document = False
+                    final_document = None
                     if preopened_gen is not None:
                         # First iteration: consume the decode stream pre-opened by the
                         # caller so initial 4xx/5xx could be returned with the real status.
@@ -1292,17 +1327,30 @@ async def handle_completions_impl(api: str, request: Request):
                             is_sse = frame.is_sse
                             choices = chunk_json.get("choices", [])
                             # A frame is re-encoded only when the proxy has to
-                            # rewrite its payload (cached-token injection, or
-                            # the non-streaming reply). Otherwise the original
-                            # bytes are forwarded unchanged.
+                            # rewrite its payload (cached-token injection).
+                            # Otherwise the original bytes are forwarded unchanged.
                             out_chunk = frame.raw
                             if not choices:
+                                if not stream_flag:
+                                    # Non-streaming: merge usage and other
+                                    # non-choice fields into the final document
+                                    # instead of emitting a second JSON body.
+                                    if final_document is None:
+                                        final_document = dict(chunk_json)
+                                    else:
+                                        for k, v in chunk_json.items():
+                                            if k != "choices":
+                                                final_document[k] = v
+                                    continue
                                 if update_cached_tokens_in_chunk(chunk_json, reported_prefiller_cached_tokens):
                                     out_chunk = encode_response_chunk(chunk_json, is_sse)
                                 yield out_chunk
                                 continue
                             if not stream_flag:
-                                out_chunk = encode_response_chunk(chunk_json, is_sse)
+                                # The merged document is emitted once at the end
+                                # of the attempt; a retry may still rewrite the
+                                # accumulated content.
+                                received_document = True
 
                             choice = choices[0]
                             delta = choice.get("delta") or {}
@@ -1355,13 +1403,44 @@ async def handle_completions_impl(api: str, request: Request):
                                     req_data["max_tokens"],
                                 )
                                 break
-                            if retry_count > 0 and not stream_flag:
-                                if chat_flag:
-                                    choice["message"]["content"] = generated_token
+                            if not stream_flag:
+                                # Non-streaming: merge into final_document instead
+                                # of yielding a separate JSON object per frame.
+                                if retry_count > 0:
+                                    if chat_flag:
+                                        choice["message"]["content"] = generated_token
+                                    else:
+                                        choice["text"] = generated_token
+                                if final_document is None:
+                                    final_document = dict(chunk_json)
                                 else:
-                                    choice["text"] = generated_token
-                                out_chunk = encode_response_chunk(chunk_json, is_sse)
+                                    final_document["choices"] = choices
+                                    if "usage" in chunk_json:
+                                        final_document["usage"] = chunk_json["usage"]
+                                continue
                             yield out_chunk
+                    if not stream_flag and not retry:
+                        # A frame that only becomes complete at EOF (no trailing
+                        # blank line) is flushed by iter_response_frames, so its
+                        # content and retry signal are merged by the loop above.
+                        # The merged reply is complete only when a frame with
+                        # choices was received: a choices-less body (metadata or
+                        # usage only) still means the decode backend never
+                        # produced a document, so it goes down the 502 path
+                        # below. Emit exactly one merged JSON document here,
+                        # after injecting the prefiller cached-token accounting
+                        # that streaming clients get per frame.
+                        if received_document and final_document is not None:
+                            update_cached_tokens_in_chunk(final_document, reported_prefiller_cached_tokens)
+                            yield encode_response_chunk(final_document, False)
+                        else:
+                            # EOF arrived before any complete document: the decode
+                            # backend returned an empty, sentinel-only or truncated
+                            # body. Surface an upstream error instead of an empty 200.
+                            raise IncompleteNonStreamResponseError(
+                                f"decode backend returned no complete non-streaming response "
+                                f"for request {instance_info.request_id}"
+                            )
             except asyncio.CancelledError:
                 logger.warning(
                     "Streaming from decoder %s:%s was cancelled; releasing request %s resources",
@@ -1369,6 +1448,10 @@ async def handle_completions_impl(api: str, request: Request):
                     instance_info.decoder_port,
                     instance_info.request_id,
                 )
+                raise
+            except IncompleteNonStreamResponseError:
+                # Propagate so the caller can answer with a 502 instead of an
+                # empty 200 body.
                 raise
             except Exception as exc:
                 logger.error(
@@ -1378,13 +1461,25 @@ async def handle_completions_impl(api: str, request: Request):
                     exc,
                     instance_info.request_id,
                 )
+                if not stream_flag:
+                    # A non-streaming reply is one assembled document: swallowing
+                    # the error here would answer with a truncated JSON body, or
+                    # an empty 200 when the response never started. Let the
+                    # caller surface the upstream status code or a 5xx instead.
+                    raise
             finally:
                 await _finish_instance(runtime, instance_info, release_prefill_kv=not released_kv)
                 released_kv = True
                 request_released = True
 
-        media_type = "text/event-stream; charset=utf-8" if stream_flag else "application/json"
-        return StreamingResponse(generate_stream(), media_type=media_type)
+        if stream_flag:
+            return StreamingResponse(generate_stream(), media_type="text/event-stream; charset=utf-8")
+        # Non-streaming: assemble the single JSON document and return it with a
+        # Content-Length instead of a chunked streaming response.
+        full_response = b""
+        async for chunk in generate_stream():
+            full_response += chunk
+        return Response(content=full_response, media_type="application/json")
     except Exception as e:
         import traceback
 
@@ -1394,6 +1489,17 @@ async def handle_completions_impl(api: str, request: Request):
         if not request_released and "instance_info" in locals():
             await _finish_instance(runtime, instance_info, release_prefill_kv=True)
             request_released = True
+        if isinstance(e, IncompleteNonStreamResponseError):
+            return JSONResponse(
+                status_code=502,
+                content={
+                    "error": {
+                        "message": str(e),
+                        "type": "upstream_error",
+                        "code": "decode_backend_incomplete",
+                    }
+                },
+            )
         if isinstance(e, httpx.HTTPStatusError) and e.response is not None:
             try:
                 err_body = e.response.json()
@@ -1535,20 +1641,102 @@ async def handle_remove_instances(request: Request):
     return await adjust_instances_impl("remove", request)
 
 
+class _WorkerLoop(_Loop):
+    async def create_server(self, *args, **kwargs):
+        # Each child binds its own listener; SO_REUSEPORT distributes new TCP
+        # connections, not subsequent HTTP requests on a keep-alive connection.
+        if kwargs.get("sock") is None:
+            kwargs["reuse_port"] = True
+        return await super().create_server(*args, **kwargs)
+
+
+class _WorkerLoopPolicy(asyncio.DefaultEventLoopPolicy):
+    def new_event_loop(self):
+        return _WorkerLoop()
+
+
+class _WorkerConfig(uvicorn.Config):
+    def setup_event_loop(self):
+        # Uvicorn before the loop-factory API uses an asyncio policy.
+        asyncio.set_event_loop_policy(_WorkerLoopPolicy())
+
+    def get_loop_factory(self):
+        return _WorkerLoop
+
+
+def supports_worker_listeners(host: str) -> bool:
+    """Check that independent listeners can both receive new TCP connections."""
+    reuse_port = getattr(socket, "SO_REUSEPORT", None)
+    if reuse_port is None:
+        return False
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    address = ("::1" if family == socket.AF_INET6 else "127.0.0.1", 0)
+    # A successful bind alone does not establish connection-distribution support.
+    try:
+        with ExitStack() as stack:
+            listeners = [stack.enter_context(socket.socket(family, socket.SOCK_STREAM)) for _ in range(2)]
+            for listener in listeners:
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                listener.setsockopt(socket.SOL_SOCKET, reuse_port, 1)
+                listener.bind(address)
+                listener.listen()
+                listener.settimeout(_PROBE_TIMEOUT)
+                address = listener.getsockname()
+            seen = set()
+            for _ in range(_PROBE_CONNECTIONS):
+                with socket.socket(family, socket.SOCK_STREAM) as client:
+                    client.settimeout(_PROBE_TIMEOUT)
+                    client.connect(address)
+                    ready, _, _ = select.select(listeners, [], [], _PROBE_TIMEOUT)
+                    if not ready:
+                        return False
+                    with ready[0].accept()[0]:
+                        seen.add(ready[0])
+                if len(seen) == len(listeners):
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def run_worker_listeners(app: str, *, host: str, port: int, workers: int, app_dir: str | None = None):
+    """Use independent listeners when supported, otherwise share Uvicorn's socket."""
+    # Reject an occupied port instead of joining another proxy's reuse group.
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    with socket.socket(family, socket.SOCK_STREAM) as probe:
+        probe.setsockopt(socket.SOL_SOCKET, getattr(socket, "SO_EXCLUSIVEADDRUSE", socket.SO_REUSEADDR), 1)
+        probe.bind((host, port))
+        probe.listen()
+        port = probe.getsockname()[1]
+
+    if workers <= 1 or not supports_worker_listeners(host):
+        uvicorn.run(app, host=host, port=port, workers=workers, factory=True, app_dir=app_dir)
+        return
+
+    if app_dir is not None:
+        sys.path.insert(0, app_dir)
+
+    config = _WorkerConfig(app, host=host, port=port, workers=workers, factory=True)
+    # None takes Server.startup's host/port path instead of sharing an inherited
+    # socket. Older Uvicorn supervisors also require an explicit server target.
+    if "target" in inspect.signature(Multiprocess).parameters:
+        Multiprocess(config, target=uvicorn.Server(config).run, sockets=None).run()
+    else:
+        Multiprocess(config, sockets=None).run()
+
+
 if __name__ == "__main__":
     global_args = parse_args()
     setup_logging(global_args.log_level)
     bootstrap_parent_process(global_args)
-    import uvicorn
 
     module_name = Path(__file__).stem
     try:
-        uvicorn.run(
+        run_worker_listeners(
             f"{module_name}:create_app",
             host=global_args.host,
             port=global_args.port,
             workers=global_args.workers,
-            factory=True,
             app_dir=str(Path(__file__).resolve().parent),
         )
     finally:

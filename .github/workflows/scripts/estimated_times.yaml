@@ -9,7 +9,7 @@
 # do not trigger the full CI suite.
 
 estimated_times:
-  tests/e2e/pull_request/one_card/test_tilelang_a5.py: 180
+  tests/e2e/pull_request/one_card/test_tilelang_integration.py: 180
   tests/e2e/pull_request/one_card/test_dsv41_adaptive_graph.py: 60
   tests/e2e/pull_request/one_card/test_sparse_kv_offload_lifecycle.py: 600
   tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_ple_host_lookup.py: 30
@@ -40,6 +40,7 @@ estimated_times:
   tests/e2e/pull_request/one_card/_310p/test_vl_model_310p.py: 340
   tests/e2e/pull_request/one_card/aclgraph/test_device_metadata.py: 100
   tests/e2e/pull_request/one_card/aclgraph/test_qli_metadata_a5.py: 50
+  tests/e2e/pull_request/one_card/compile/test_aot_cache_restart.py: 600
   tests/e2e/pull_request/one_card/compile/test_graphex_norm_quant_fusion.py: 140
   tests/e2e/pull_request/one_card/compile/test_graphex_qknorm_rope_fusion.py: 160
   tests/e2e/pull_request/one_card/compile/test_graphex_qkvnorm_rope_fusion.py: 160
@@ -138,6 +139,7 @@ estimated_times:
   tests/e2e/pull_request/two_card/test_prefix_caching.py: 360
   tests/e2e/pull_request/two_card/test_qwen3_30b_a3b.py: 220
   tests/e2e/pull_request/two_card/model_runner_v2/test_mamba_hybrid.py: 670
+  tests/e2e/pull_request/two_card/model_runner_v2/test_mamba_prefix_cache_hit.py: 450
   tests/e2e/pull_request/two_card/test_qwen3_5_35b_a3b_w8a8.py: 310
   tests/e2e/pull_request/two_card/test_qwen3_6_27b_fia.py: 820
   tests/e2e/pull_request/two_card/test_qwen3_moe_eplb.py: 390
@@ -193,6 +195,8 @@ estimated_times:
   tests/e2e/pull_request/four_card/model_runner_v2/test_kimi_k3.py: 820
   tests/e2e/pull_request/four_card/test_glm5_3_flash.py: 990
   tests/e2e/pull_request/four_card/test_glm5_3_flash_hif8.py: 430
+  # Two independent PD server starts, including graph capture.
+  tests/e2e/pull_request/four_card/test_glm5_3_flash_pd.py: 900
   tests/e2e/pull_request/one_card/test_attention_v1_precision.py: 200
   tests/e2e/pull_request/one_card/test_mla_precision.py: 130
   tests/e2e/pull_request/one_card/test_sfa_v1_precision.py: 80
