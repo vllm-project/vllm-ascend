@@ -1,4 +1,0 @@
-pr: 24956
-entries:
-  - category: documentation
-    text: Added deployment instructions for running Qwen3.6-35B-A3B with disaggregated Prefill and Decode and a shared MemCache DRAM KV cache pool on A3 and 950DT.
