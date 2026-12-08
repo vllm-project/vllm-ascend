@@ -831,9 +831,7 @@ class NPUPlatform(Platform):
         from vllm_ascend.quantization.utils import maybe_auto_detect_quantization
         from vllm_ascend.logger import configure_ascend_file_logging, configure_ascend_logging, file_log_section
 
-        # 1.Configure logging from the raw additional_config. init_ascend_config
-        # applies the runtime log level and derives AscendConfig, so it stays
-        # after quantization detection and the incompatible-config fixes.
+        # 1.Configure logging
         additional_config = vllm_config.additional_config if isinstance(vllm_config.additional_config, dict) else {}
         configure_ascend_file_logging(
             additional_config.get("ascend_log_path"),
@@ -890,7 +888,8 @@ class NPUPlatform(Platform):
         # 4.Make sure the config is compatible with Ascend
         _fix_incompatible_config(vllm_config)
 
-        # 5.Initialize Ascend config and validate Ascend-specific options.
+        # 5.Initialize Ascend config and validate Ascend-specific options
+        # (fused MC2 exclusivity + scheduler extension policies)
         # ascend_config is only used for verification, this object must NOT be modified here
         ascend_config = init_ascend_config(vllm_config)
         _validate_deepseek_v4_tp_config(vllm_config)
