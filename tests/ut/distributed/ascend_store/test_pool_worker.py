@@ -5735,6 +5735,40 @@ class TestLazyInitGate(unittest.TestCase):
             with self.subTest(version=version), self.assertRaisesRegex(AssertionError, "Decode KV pooling"):
                 self._run_init_backend(False, False, "auto", role="kv_consumer", version=version)
 
+    def test_memcache_key_codec_is_injected_during_backend_construction(self):
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_keys import MemcacheKeyCodec
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
+
+        worker = KVPoolWorker.__new__(KVPoolWorker)
+        worker.backend = "MemCache"
+        worker.use_compress = False
+        worker.use_sparse = False
+        worker.hf_config = SimpleNamespace(architectures=[])
+        worker.vllm_config = SimpleNamespace(
+            additional_config={"memcache_key_format": "compact-deterministic-v1"},
+            cache_config=SimpleNamespace(cache_dtype="auto"),
+        )
+        backend_cls = MagicMock()
+        codec = MemcacheKeyCodec()
+        backend_cls.bind_key_codec.return_value = codec
+        parallel_config = object()
+        fake_module = SimpleNamespace(MemcacheBackend=backend_cls)
+
+        with (
+            patch(self.PW + ".backend_map", {"memcache": {"path": "fake_backend", "name": "MemcacheBackend"}}),
+            patch(self.PW + ".importlib", SimpleNamespace(import_module=lambda _path: fake_module)),
+        ):
+            worker._init_backend(parallel_config=parallel_config, extra_config={})
+
+        backend_cls.bind_key_codec.assert_called_once_with(worker.vllm_config)
+        backend_cls.assert_called_once_with(
+            parallel_config,
+            lazy_init=False,
+            extra_config={},
+            key_codec=codec,
+        )
+
+
     def test_a5_or_new_hdk_disables_lazy_init(self):
         for a5, version in ((True, "25.5.1"), (False, "26.1.0"), (False, "26.10.0")):
             with self.subTest(a5=a5, version=version):

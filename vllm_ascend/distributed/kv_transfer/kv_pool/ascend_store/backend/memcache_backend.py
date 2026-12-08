@@ -26,6 +26,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_
     LayerwiseKeyBuilder,
     layerwise_cp_layout_digest,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_keys import MemcacheKeyCodec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
     BufferDescriptor,
     MemoryLocation,
@@ -303,6 +304,17 @@ def _call_with_session_placement(session_ids: list[str], func: Callable[..., Any
 
 class MemcacheBackend(Backend):
     layerwise_data_plane = "gva"
+    _key_codec: MemcacheKeyCodec | None = None
+
+    @classmethod
+    def bind_key_codec(cls, vllm_config: Any) -> MemcacheKeyCodec | None:
+        """Build the optional codec before initializing the MemCache store."""
+        return MemcacheKeyCodec.from_vllm_config(vllm_config)
+
+    def _wire_keys(self, keys: list[str]) -> list[str]:
+        if self._key_codec is None:
+            return keys
+        return [self._key_codec.encode(key) for key in keys]
 
     @classmethod
     def bind_layerwise_keys(
@@ -358,7 +370,9 @@ class MemcacheBackend(Backend):
         init_bm: bool = True,
         lazy_init: bool = False,
         extra_config: dict[str, Any] | None = None,
+        key_codec: MemcacheKeyCodec | None = None,
     ):
+        self._key_codec = key_codec
         _inject_device_ub_qos(extra_config)
         _validate_device_ub_qos()
         self.device_id = torch.npu.current_device() if device_id is None else device_id
@@ -442,11 +456,12 @@ class MemcacheBackend(Backend):
         return store
 
     @classmethod
-    def create_scheduler_client(cls, parallel_config: ParallelConfig):
+    def create_scheduler_client(cls, parallel_config: ParallelConfig, key_codec: MemcacheKeyCodec | None = None):
         return cls(
             parallel_config,
             device_id=get_scheduler_device_id(parallel_config),
             init_bm=False,
+            key_codec=key_codec,
         )
 
     @classmethod
@@ -579,7 +594,7 @@ class MemcacheBackend(Backend):
             )
             return [0] * len(keys)
         assert self.store is not None
-        return self.store.batch_is_exist(keys)
+        return self.store.batch_is_exist(self._wire_keys(keys))
 
     def batch_get_key_info(self, keys: list[str]) -> list[Any] | None:
         if self._lazy_init and not self._store_initialized:
@@ -591,7 +606,7 @@ class MemcacheBackend(Backend):
             return []
         assert self.store is not None
         # The default layerwise query waits for SSD-to-DRAM rewarm.
-        return self.store.batch_get_key_info(keys)
+        return self.store.batch_get_key_info(self._wire_keys(keys))
 
     def batch_get_into_buffers(
         self,
@@ -611,7 +626,7 @@ class MemcacheBackend(Backend):
             return None
         assert self.store is not None
         try:
-            res = self.store.batch_get_into(keys, addrs, sizes, direction)
+            res = self.store.batch_get_into(self._wire_keys(keys), addrs, sizes, direction)
             failed_codes = [int(value) for value in res if value != 0]
             failed_count = len(failed_codes)
             if failed_count:
@@ -679,9 +694,10 @@ class MemcacheBackend(Backend):
             raise ValueError(f"session_ids must have the same length as keys: {len(session_ids)} != {len(keys)}")
         self.ensure_initialized()
         assert self.store is not None
+        wire_keys = self._wire_keys(keys)
         if session_ids is not None:
-            return _call_with_session_placement(session_ids, self.store.batch_alloc, keys, sizes, 1, lease_ttl_ms)
-        return self.store.batch_alloc(keys, sizes, 1, lease_ttl_ms)
+            return _call_with_session_placement(session_ids, self.store.batch_alloc, wire_keys, sizes, 1, lease_ttl_ms)
+        return self.store.batch_alloc(wire_keys, sizes, 1, lease_ttl_ms)
 
     def soft_pin_add(self, keys: list[str], ttl_ms: int) -> list[int]:
         """Temporary mock until the native soft-pin API is generally available.
@@ -696,15 +712,15 @@ class MemcacheBackend(Backend):
 
     def batch_add_lease(self, keys: list[str], lease_ttl_ms: int = 0) -> list[int]:
         assert self.store is not None
-        return self.store.batch_add_lease(keys, lease_ttl_ms)
+        return self.store.batch_add_lease(self._wire_keys(keys), lease_ttl_ms)
 
     def batch_remove_lease(self, keys: list[str]) -> int:
         assert self.store is not None
-        return self.store.batch_remove_lease(keys)
+        return self.store.batch_remove_lease(self._wire_keys(keys))
 
     def batch_write_finish(self, keys: list[str], results: list[int]) -> list[int]:
         assert self.store is not None
-        return self.store.batch_write_finish(keys, results)
+        return self.store.batch_write_finish(self._wire_keys(keys), results)
 
     def get(
         self,
@@ -714,6 +730,7 @@ class MemcacheBackend(Backend):
         *,
         memory_location: MemoryLocation | None = None,
     ):
+        key = self._wire_keys(key)
         if memory_location is not None:
             return self._get_registered(key, addr, size, memory_location=memory_location)
         if self._lazy_init and not self._store_initialized:
@@ -773,6 +790,7 @@ class MemcacheBackend(Backend):
             return False
         self.ensure_initialized()
         assert self.store is not None
+        key = self._wire_keys(key)
         try:
             direction = MmcDirect.COPY_H2G if memory_location is MemoryLocation.HOST else MmcDirect.COPY_L2G
             if session_ids is not None:
@@ -829,10 +847,11 @@ class MemcacheBackend(Backend):
         self.ensure_initialized()
         assert self.store is not None
         try:
+            wire_key = self._wire_keys([key])[0]
             if session_id is not None:
-                res = _call_with_session_placement([session_id], self.store.put_from, key, addr, size, direction)
+                res = _call_with_session_placement([session_id], self.store.put_from, wire_key, addr, size, direction)
             else:
-                res = self.store.put_from(key, addr, size, direction)
+                res = self.store.put_from(wire_key, addr, size, direction)
             if res != 0:
                 logger.error(
                     "Failed to put key %s. error_code=%s. Check memory and store capacity.",
