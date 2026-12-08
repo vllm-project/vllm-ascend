@@ -30,13 +30,13 @@ def _shared_expert_gate_add_kernel(
     tl.store(output + row * width + col, gated + r, mask=mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["rows"])
 def _shared_expert_gate_add_rows_kernel(
     shared,
     gate,
     routed,
     output,
-    rows: tl.constexpr,
+    rows,
     width: tl.constexpr,
     shared_stride: tl.constexpr,
     gate_stride: tl.constexpr,
@@ -118,13 +118,13 @@ direct_register_custom_op(
 )
 
 
-@triton.jit(do_not_specialize=["routed_rows", "routed_row_offset"])
+@triton.jit(do_not_specialize=["rows", "routed_rows", "routed_row_offset"])
 def _shared_expert_gate_add_shard_rows_kernel(
     shared,
     gate,
     routed,
     output,
-    rows: tl.constexpr,
+    rows,
     width: tl.constexpr,
     shared_stride: tl.constexpr,
     gate_stride: tl.constexpr,

@@ -118,3 +118,28 @@ def test_a5_model_local_gate_preserves_bf16_rounding(rows, local_mode):
     actual = expert._apply_output_gate(shared, shared, (routed, ready))
     expected = torch.sigmoid(gate) * shared + routed
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("sharded", [False, True])
+@torch.inference_mode()
+def test_variable_rows_reuse_compiled_kernel(sharded):
+    from vllm_ascend.ops.triton.qwen4_exp.moe_gate_add import (
+        _shared_expert_gate_add_rows_kernel,
+        _shared_expert_gate_add_shard_rows_kernel,
+    )
+
+    kernel = _shared_expert_gate_add_shard_rows_kernel if sharded else _shared_expert_gate_add_rows_kernel
+    cache_sizes = []
+    for rows in (32, 33, 48, 127, 129):
+        shared = torch.randn(rows, 2560, device="npu", dtype=torch.bfloat16)
+        routed = torch.randn(rows + int(sharded), 2560, device="npu", dtype=torch.bfloat16)
+        gate = torch.randn(rows, 1, device="npu", dtype=torch.bfloat16)
+        if sharded:
+            actual = shared_expert_gate_add_shard(shared, gate, routed, 1)
+            expected = torch.sigmoid(gate) * shared + routed[1:]
+        else:
+            actual = shared_expert_gate_add(shared, gate, routed)
+            expected = torch.sigmoid(gate) * shared + routed
+        torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+        cache_sizes.append(len(kernel.device_caches[torch.npu.current_device()][0]))
+    assert len(set(cache_sizes)) == 1, f"Token counts introduced new compiled variants: {cache_sizes}"

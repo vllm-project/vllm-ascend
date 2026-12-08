@@ -101,3 +101,8 @@ Keep the routed-only predicate unchanged for the inner reduction. The new
 complete-output predicate is used only by the outer runtime op after fusion.
 Regression coverage exercises the inner forward and outer hook together, plus FX
 capture/replay across ALLGATHER and MC2 with fused and unfused controls.
+
+Token counts and shard offsets are runtime values excluded from JIT
+specialization. Width, strides, dtype and tile geometry remain specialized.
+Changing only the token count within the row-tiled path reuses its compiled
+variant; crossing a host dispatch boundary can select a different kernel.
