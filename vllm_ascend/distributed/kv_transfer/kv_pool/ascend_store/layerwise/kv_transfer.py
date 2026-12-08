@@ -1052,8 +1052,9 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
                 self._mark_failed_requests([br.request for task in data.transfer_tasks for br in task.block_ranges])
                 logger.exception("Layerwise GET failed; releasing dense consumers before reporting the step error")
             data.completion.record()
-            # ExternalEvent is a reusable signal, not a completion counter.
-            # Do not let the next record overtake this wait's automatic reset.
+            # The layer's signal is reused across steps. Do not finish the
+            # receiver task until its consuming wait has automatically reset
+            # the signal, so draining this step also protects the next use.
             self._wait_for_event(data.load_gate)
         except Exception:
             # In particular, record/acknowledgement failures cannot use the

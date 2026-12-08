@@ -53,7 +53,10 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
     get_layerwise_reuse_layout,
     has_shared_kv_sources,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.load_completion import LayerLoadCompletion
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.load_completion import (
+    LayerLoadCompletion,
+    LayerLoadSignalPool,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
     LayerBlockRange,
     LayerLoadTask,
@@ -318,8 +321,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self.layer_load_tasks: list[list[LayerTransferTask]] = [[] for _ in range(self.num_layers)]
         self.layer_save_tasks: list[list[LayerTransferTask]] = [[] for _ in range(self.num_layers)]
         self.layer_load_finished_events: list[threading.Event] | None = None
-        self._load_done_event: torch.npu.ExternalEvent | None = None
-        self._load_done_stream: torch.npu.Stream | None = None
+        self._load_signals: LayerLoadSignalPool | None = None
         self._layer_load_completions: dict[int, LayerLoadCompletion] = {}
         self.layer_save_finished_events: list[threading.Event] | None = None
 
@@ -526,10 +528,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         if self._transfer_threads_started:
             return
         if self._can_use_npu_load_wait():
-            self._load_done_event = torch.npu.ExternalEvent()
-            # GET is synchronous, but the completion signal must be issued on
-            # a separate stream: the compute stream may already wait for it.
-            self._load_done_stream = torch.npu.Stream()
+            self._load_signals = LayerLoadSignalPool(self.num_layers)
             self.layer_load_finished_events = None
         else:
             self.layer_load_finished_events = [threading.Event() for i in range(self.num_layers)]
@@ -1582,7 +1581,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         assert isinstance(recv_thread, KVCacheStoreLayerRecvingThread)
         # An interrupted forward can leave prefetched layers without a hook.
         # Consume their signals too, so receiver teardown cannot wait forever
-        # and the shared ExternalEvent is reset before the next step.
+        # and every layer signal is reset before its next step.
         for completion in self._layer_load_completions.values():
             completion.wait()
         queue = recv_thread.request_queue
@@ -1731,10 +1730,10 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 return False
             load_gate = None
             completion = None
-            if getattr(self, "_load_done_event", None) is not None:
-                assert self._load_done_stream is not None
+            load_signals = getattr(self, "_load_signals", None)
+            if load_signals is not None:
                 load_gate = get_attention_load_gate() if layer_id == self.current_layer else AttentionLoadGate()
-                completion = LayerLoadCompletion(self._load_done_event, self._load_done_stream, load_gate)
+                completion = load_signals.create_completion(layer_id, load_gate)
                 self._layer_load_completions[layer_id] = completion
             if (
                 self.layer_load_tasks[layer_id]
@@ -1843,11 +1842,11 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         num_local = self._get_num_local_layers()
         if self.current_layer >= num_local:
             return
-        assert self.layer_load_finished_events is not None or getattr(self, "_load_done_event", None) is not None
+        assert self.layer_load_finished_events is not None or getattr(self, "_load_signals", None) is not None
         assert self.kv_recv_thread is not None
         completion = (
             self._layer_load_completions.get(self.current_layer)
-            if getattr(self, "_load_done_event", None) is not None
+            if getattr(self, "_load_signals", None) is not None
             else None
         )
         # A prefetched layer already owns its gate. Bind that same gate to the
@@ -1877,7 +1876,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                     boundary.synchronize()
             self._submit_ready_layer_loads(compute_boundary)
             if should_wait:
-                if getattr(self, "_load_done_event", None) is not None:
+                if getattr(self, "_load_signals", None) is not None:
                     self._layer_load_completions[self.current_layer].wait()
                 else:
                     assert self.layer_load_finished_events is not None

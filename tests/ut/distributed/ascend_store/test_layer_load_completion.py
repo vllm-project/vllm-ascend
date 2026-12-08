@@ -20,6 +20,24 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker import LayerwiseKVPoolWorker
 
 
+@pytest.fixture(autouse=True)
+def fake_npu_api(monkeypatch):
+    # Patch a concrete namespace rather than dynamically generated Mock
+    # attributes, which monkeypatch can delete when restoring an earlier test.
+    monkeypatch.setattr(
+        load_completion.torch,
+        "npu",
+        SimpleNamespace(
+            Event=Mock,
+            ExternalEvent=Mock,
+            Stream=Mock,
+            current_stream=Mock(return_value="compute"),
+            current_device=Mock(return_value=0),
+            set_device=Mock(),
+        ),
+    )
+
+
 def make_receiver():
     return KVCacheStoreLayerRecvingThread(
         Mock(), Mock(), 16, 0, 1, 64, threading.Event(), None, [], [], 3, group_builders=[Mock()]
@@ -47,14 +65,13 @@ def test_compute_wait_precedes_ack_without_host_synchronization(monkeypatch):
     assert not hasattr(completion, "consumed")
 
 
-def test_receiver_waits_for_consumption_before_reusing_signal():
+def test_receiver_waits_for_consumption_before_finishing_task():
     receiver = make_receiver()
     order = []
-    shared_done = Mock()
     tasks = []
     for layer in range(2):
         completion = Mock()
-        completion.done = shared_done
+        completion.done = Mock()
         completion.record.side_effect = lambda layer=layer: order.append(("record", layer))
         load_gate = Mock()
         load_gate.wait.side_effect = lambda layer=layer, **_kwargs: order.append(("gate", layer)) or True
@@ -249,7 +266,8 @@ def test_failed_get_releases_consumer_and_preserves_error(failure):
         receiver.raise_if_async_load_failed()
 
 
-def test_prefetched_layers_share_one_signal_and_have_independent_acknowledgements():
+def test_prefetched_layers_have_independent_signals_reused_across_steps(monkeypatch):
+    monkeypatch.setattr(load_completion.torch.npu, "ExternalEvent", Mock)
     worker = LayerwiseKVPoolWorker.__new__(LayerwiseKVPoolWorker)
     worker.current_layer = 0
     worker.next_layer_to_submit = 0
@@ -258,8 +276,7 @@ def test_prefetched_layers_share_one_signal_and_have_independent_acknowledgement
     worker.layer_load_tasks = [[Mock()] for _ in range(3)]
     worker.prefetch_layer_map = {}
     worker.has_shared_kv = False
-    worker._load_done_event = Mock()
-    worker._load_done_stream = Mock()
+    worker._load_signals = load_completion.LayerLoadSignalPool(worker.num_layers)
     worker._layer_load_completions = {}
     worker.kv_recv_thread = Mock()
 
@@ -267,9 +284,24 @@ def test_prefetched_layers_share_one_signal_and_have_independent_acknowledgement
 
     submitted = [call.args[0] for call in worker.kv_recv_thread.add_request.call_args_list]
     assert [task.layer_id for task in submitted] == [0, 1, 2]
-    assert all(task.completion.done is worker._load_done_event for task in submitted)
+    assert len({id(task.completion.done) for task in submitted}) == 3
     assert len({id(task.load_gate) for task in submitted}) == 3
     assert all(task.completion.load_gate is task.load_gate for task in submitted)
+
+    # A new step may have no work for one of the layers. Signals still belong
+    # to their physical layers, independent of the number of submitted loads.
+    worker._layer_load_completions.clear()
+    worker.next_layer_to_submit = 0
+    worker.layer_load_tasks = [[Mock()], [], [Mock()]]
+    worker.kv_recv_thread.reset_mock()
+    attention_fence.reset_attention_load_gate()
+    worker._submit_ready_layer_loads()
+    next_step = [call.args[0] for call in worker.kv_recv_thread.add_request.call_args_list]
+    assert [task.layer_id for task in next_step] == [0, 2]
+    for task in next_step:
+        assert task.completion is not submitted[task.layer_id].completion
+        assert task.completion.done is submitted[task.layer_id].completion.done
+        assert task.load_gate is not submitted[task.layer_id].load_gate
 
 
 def test_worker_layer_hook_only_submits_device_wait():
@@ -283,7 +315,7 @@ def test_worker_layer_hook_only_submits_device_wait():
     worker.layer_load_tasks = [[Mock()]]
     worker.prefetch_layer_map = {}
     worker.layer_load_finished_events = None
-    worker._load_done_event = Mock()
+    worker._load_signals = Mock()
     completion = Mock()
     worker._layer_load_completions = {0: completion}
     worker.kv_recv_thread = Mock()
@@ -296,6 +328,7 @@ def test_worker_layer_hook_only_submits_device_wait():
 
 
 def test_layer_hooks_rebind_prefetched_gates_without_duplicate_events(monkeypatch):
+    monkeypatch.setattr(load_completion.torch.npu, "ExternalEvent", Mock)
     worker = LayerwiseKVPoolWorker.__new__(LayerwiseKVPoolWorker)
     worker.__dict__.update(
         pp_size=1,
@@ -310,8 +343,7 @@ def test_layer_hooks_rebind_prefetched_gates_without_duplicate_events(monkeypatc
         layer_load_tasks=[[Mock()] for _ in range(3)],
         prefetch_layer_map={},
         layer_load_finished_events=None,
-        _load_done_event=Mock(),
-        _load_done_stream=Mock(),
+        _load_signals=load_completion.LayerLoadSignalPool(3),
         _layer_load_completions={},
         kv_recv_thread=Mock(),
         external_slot_release_waiter=None,
@@ -339,7 +371,7 @@ def test_layer_hooks_rebind_prefetched_gates_without_duplicate_events(monkeypatc
 
     submitted = [call.args[0] for call in worker.kv_recv_thread.add_request.call_args_list]
     assert all(task.load_gate is worker._layer_load_completions[task.layer_id].load_gate for task in submitted)
-    assert worker._load_done_event.wait.call_count == 3
+    assert all(completion.done.wait.call_count == 1 for completion in worker._layer_load_completions.values())
 
 
 def test_step_fence_consumes_prefetch_without_layer_hook():
@@ -356,7 +388,8 @@ def test_step_fence_consumes_prefetch_without_layer_hook():
         completion.wait.assert_called_once()
 
 
-def test_npu_wait_startup_does_not_allocate_layer_host_events():
+def test_npu_wait_startup_does_not_allocate_layer_host_events(monkeypatch):
+    monkeypatch.setattr(load_completion.torch.npu, "ExternalEvent", Mock)
     worker = SimpleNamespace(
         use_layerwise_transfer=True,
         use_block_key_layerwise=False,
@@ -393,8 +426,12 @@ def test_npu_wait_startup_does_not_allocate_layer_host_events():
         LayerwiseKVPoolWorker._start_kv_transfer_threads(worker)
 
     assert worker.layer_load_finished_events is None
-    assert worker._load_done_event is not None
-    assert worker._load_done_stream is not None
+    signals = worker._load_signals
+    completions = [signals.create_completion(layer, Mock()) for layer in range(worker.num_layers)]
+    assert len({id(completion.done) for completion in completions}) == worker.num_layers
+    assert len({id(completion.producer_stream) for completion in completions}) == 1
+    LayerwiseKVPoolWorker._start_kv_transfer_threads(worker)
+    assert worker._load_signals is signals
 
 
 @pytest.mark.parametrize(

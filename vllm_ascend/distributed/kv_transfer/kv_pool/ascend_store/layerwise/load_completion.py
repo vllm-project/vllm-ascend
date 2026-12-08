@@ -22,14 +22,15 @@ def abort_npu_load_protocol(operation: str) -> NoReturn:
 
 
 class LayerLoadCompletion:
-    """One use of a worker-owned ExternalEvent, consumed by the compute stream.
+    """One use of a layer-owned ExternalEvent on the compute stream.
 
-    The receiver records ``done`` after the synchronous GET returns. Unlike a
-    regular Event, ExternalEvent supports a consumer wait submitted before the
-    producer record. Before recording the next layer, the receiver waits for
-    the layer's load gate, recorded after the wait (and automatic reset).
-    This keeps a single completion signal safe with any host prefetch window.
-    Only the receiver blocks on the acknowledgement; model dispatch does not.
+    Layers have distinct signals so multiple consumer waits may be submitted
+    before any producer record. Each signal is kept for the worker lifetime
+    and reused only for that layer in subsequent steps. The receiver records
+    it after synchronous GET completes, then waits for the load gate recorded
+    after the consumer wait (and automatic reset). Draining receiver tasks
+    therefore makes the layer's signal safe to reuse in the next step.
+    Only the receiver blocks on this acknowledgement; model dispatch does not.
     """
 
     def __init__(
@@ -58,3 +59,21 @@ class LayerLoadCompletion:
         # The backend must finish its writes before returning from GET. An
         # unrelated stream event cannot order backend-internal async copies.
         self.done.record(self.producer_stream)
+
+
+class LayerLoadSignalPool:
+    """Keep one completion signal per layer for the worker lifetime.
+
+    A single ExternalEvent cannot serve simultaneous pending layer waits.
+    Completion objects are step-local, but their layer signals and producer
+    stream survive until worker shutdown. The receiver acknowledgement and
+    step drain must finish before a layer signal is used again.
+    """
+
+    def __init__(self, num_layers: int) -> None:
+        self._done_events = [torch.npu.ExternalEvent() for _ in range(num_layers)]
+        # Compute can already be waiting when GET finishes on the host.
+        self._producer_stream = torch.npu.Stream()
+
+    def create_completion(self, layer_id: int, load_gate: AttentionLoadGate) -> LayerLoadCompletion:
+        return LayerLoadCompletion(self._done_events[layer_id], self._producer_stream, load_gate)
