@@ -27,6 +27,7 @@ from vllm_ascend.ascend_config import (
     init_ascend_config,
 )
 from vllm_ascend.core.kv_cache_compat import (
+    SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
     get_group_layout,
 )
