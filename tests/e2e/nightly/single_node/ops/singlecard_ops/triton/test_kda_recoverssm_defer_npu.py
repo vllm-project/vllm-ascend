@@ -60,7 +60,7 @@ def _npuskip():
         pytest.skip("requires an Ascend NPU")
 
 
-def _make_layer(seed=0):
+def _make_layer(seed=0, num_records=MAX_REQS, num_blocks=NUM_BLOCKS):
     """A KDA layer with house-scale shapes and deterministic caches."""
     g = torch.Generator(device="npu").manual_seed(seed)
 
@@ -68,11 +68,11 @@ def _make_layer(seed=0):
         return torch.randn(*shape, device="npu", generator=g, dtype=dtype)
 
     conv_len = SPEC_QUERY_LEN + 2
-    conv = randn(NUM_BLOCKS, 3 * HEADS * DIM, conv_len, dtype=torch.bfloat16)
+    conv = randn(num_blocks, 3 * HEADS * DIM, conv_len, dtype=torch.bfloat16)
     conv_state = conv if is_conv_state_dim_first() else conv.transpose(-1, -2).contiguous()
-    checkpoint = randn(NUM_BLOCKS, HEADS, DIM, DIM) * 0.1
-    correction = randn(MAX_REQS, HEADS, SPEC_QUERY_LEN, DIM)
-    kg = randn(MAX_REQS, HEADS, SPEC_QUERY_LEN, 2 * DIM, dtype=torch.bfloat16)
+    checkpoint = randn(num_blocks, HEADS, DIM, DIM) * 0.1
+    correction = randn(num_records, HEADS, SPEC_QUERY_LEN, DIM)
+    kg = randn(num_records, HEADS, SPEC_QUERY_LEN, 2 * DIM, dtype=torch.bfloat16)
     decay, normalized_key = recoverssm_module.allocate_kda_verify_caches(kg)
     return SimpleNamespace(
         kv_cache=(conv_state, checkpoint),
@@ -479,7 +479,11 @@ def test_batch_threshold_boundary_is_inclusive():
     _npuskip()
     threshold = recoverssm_module._DEFERRED_REPLAY_BATCH_THRESHOLD
     assert threshold >= 2, "the boundary cases below must stay meaningful"
-    layer = _make_layer(seed=500)
+    # Records and state pages both need to cover the threshold: the commit
+    # indexes records by request slot and checkpoints by state slot.
+    layer = _make_layer(
+        seed=500, num_records=threshold + 1, num_blocks=threshold + 1
+    )
     for batch_size, expect_pending in ((threshold, True), (threshold - 1, False)):
         # The shared MAX_REQS-sized contexts cannot hold the threshold; the
         # boundary needs a context allocated for it. Both iterations reuse
