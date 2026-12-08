@@ -150,7 +150,9 @@ def test_mla_query_fallback_preserves_inputs(kind):
     elif kind == "query_dtype":
         query = query.half()
     elif kind == "query_layout":
-        query = query.transpose(0, 1)
+        shape = query.shape
+        query = query.transpose(0, 1).contiguous().transpose(0, 1)
+        assert query.shape == shape and not query.is_contiguous()
     elif kind == "rope_shape":
         cosine = cosine[..., :32]
     elif kind == "logs_dtype":
