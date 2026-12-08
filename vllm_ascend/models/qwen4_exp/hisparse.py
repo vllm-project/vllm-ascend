@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import cast
 
 import torch
+import torch_npu
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.mamba.abstract import MambaBase
@@ -170,7 +171,7 @@ def _attend_resolved_rows(
     *,
     lengths: torch.Tensor | None = None,
 ) -> None:
-    """Pack the selected BF16 token rows into pages for GBSA."""
+    """Attend to the selected BF16 KV rows."""
     num_queries, _, dim = query.shape
     width = physical.shape[1]
     pages = (width + GBSA_PAGE_SIZE - 1) // GBSA_PAGE_SIZE
@@ -178,6 +179,7 @@ def _attend_resolved_rows(
     blocks, block_size, _ = packed.shape
     row_stride = packed.stride(1)
     num_rows = (blocks - 1) * (packed.stride(0) // row_stride) + block_size
+    dense_decode = query.device.type == "npu" and lengths is not None
     if lengths is None:
         # The eager resident lookup preserves holes. Keep the order of groups
         # and their causal tail when moving invalid rows to the end.
@@ -189,10 +191,35 @@ def _attend_resolved_rows(
         physical = physical.gather(1, order)
     indices = torch.nn.functional.pad(physical, (0, pages * GBSA_PAGE_SIZE - width), value=-1)
     rows = packed.as_strided((num_rows, num_kv_heads, 2 * dim), (row_stride, 2 * dim, 1))
-    selected = rows.index_select(0, indices.clamp_min(0).long().flatten())
+    if dense_decode:
+        # Keep masked lanes away from unmapped storage, which may contain NaNs.
+        # Empty rows are cleared after attention.
+        source_indices = torch.where(indices < 0, indices[:, :1].clamp_min(0), indices)
+    else:
+        source_indices = indices.clamp_min(0)
+    selected = rows.index_select(0, source_indices.long().flatten())
+
+    if dense_decode:
+        # The resolver has already packed full groups and their causal tail into a dense prefix.
+        offsets = torch.arange(pages * GBSA_PAGE_SIZE, dtype=lengths.dtype, device=query.device)
+        mask = offsets[None, None, None, :] >= lengths[:, None, None, None]
+        key, value = selected.view(num_queries, -1, num_kv_heads, 2 * dim).transpose(1, 2).split(dim, dim=-1)
+
+        result, _ = torch_npu.npu_fused_infer_attention_score(
+            query.unsqueeze(2).contiguous(),
+            key.contiguous(),
+            value.contiguous(),
+            num_heads=query.shape[1],
+            num_key_value_heads=num_kv_heads,
+            input_layout="BNSD",
+            scale=dim**-0.5,
+            atten_mask=mask,
+        )
+        output.copy_(result.squeeze(2)).masked_fill_(lengths[:, None, None] == 0, 0)
+        return
+
     selected.masked_fill_(indices.reshape(-1, 1, 1) < 0, 0)
     key, value = selected.reshape(num_queries * pages, GBSA_PAGE_SIZE, num_kv_heads, 2 * dim).split(dim, dim=-1)
-
     group_ids = torch.arange(width // GBSA_COMPRESS_RATIO, device=query.device, dtype=torch.int32)
     tail_start = lengths[:, None] // GBSA_COMPRESS_RATIO * GBSA_COMPRESS_RATIO
     tail = tail_start + torch.arange(GBSA_RESIDUAL_TOKENS, device=query.device, dtype=torch.int32)

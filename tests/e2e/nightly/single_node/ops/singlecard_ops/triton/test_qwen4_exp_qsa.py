@@ -8,7 +8,7 @@ from vllm.triton_utils import HAS_TRITON
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.models.qwen4_exp.gbsa import GBSA_COMPRESS_RATIO, GBSA_RESIDUAL_TOKENS, qsa_gbsa_attention
-from vllm_ascend.models.qwen4_exp.hisparse import _expand_decode_indices
+from vllm_ascend.models.qwen4_exp.hisparse import _attend_resolved_rows, _expand_decode_indices
 from vllm_ascend.ops.triton.qwen4_exp.gbsa_input_preparation import prepare_qsa_gbsa_inputs
 from vllm_ascend.ops.triton.qwen4_exp.qsa import expand_qsa_decode_indices, pack_qsa_group_indices_npu
 
@@ -71,6 +71,43 @@ def test_qsa_expand_decode_indices_replays_into_resolver_buffer() -> None:
 
     torch.testing.assert_close(out.cpu(), _expand_decode_indices(live), rtol=0, atol=0)
     torch.testing.assert_close(storage[-1].cpu(), torch.full((width,), -7, dtype=torch.int32))
+
+
+@pytest.mark.parametrize("num_kv_heads", [1, 2])
+@torch.inference_mode()
+def test_qsa_resolved_attention_replays_changed_rows(num_kv_heads: int) -> None:
+    page = GBSA_PAGE_SIZE
+    width = 2048 + GBSA_RESIDUAL_TOKENS
+    dim = 256
+    generator = torch.Generator().manual_seed(23997)
+    cache = torch.randn(2, page + 1, num_kv_heads, 2 * dim, dtype=torch.bfloat16, generator=generator)
+    cache[0, 0] = float("nan")  # The reserved row cannot be used as padding.
+    packed = cache.flatten(2).npu()[:, :page]
+    query = torch.randn(2, num_kv_heads * 6, dim, dtype=torch.bfloat16, generator=generator)
+    q = query.npu()
+    output = torch.empty_like(q)
+    physical = torch.full((2, width), -1, device="npu", dtype=torch.int32)
+    lengths = torch.zeros(2, device="npu", dtype=torch.int32)
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        _attend_resolved_rows(q, packed, physical, num_kv_heads, output, lengths=lengths)
+
+    # Exercise duplicate rows, a page gap, an empty row, and the full top-k plus tail.
+    full = (torch.arange(width) % page + page + 1).tolist()
+    for selections in (([page + 1, 2, page + 1, 4, page + 2], []), ([1], full)):
+        ids = torch.full((2, width), -1, dtype=torch.int32)
+        expected = torch.zeros_like(query, dtype=torch.float32)
+        for row, selected in enumerate(selections):
+            if selected:
+                ids[row, : len(selected)] = torch.tensor(selected)
+                k, v = cache.flatten(0, 1)[selected].float().transpose(0, 1).chunk(2, dim=-1)
+                expected[row] = torch.nn.functional.scaled_dot_product_attention(
+                    query[row, :, None].float(), k, v, enable_gqa=True
+                ).squeeze(1)
+        physical.copy_(ids)
+        lengths.copy_(torch.tensor([len(tokens) for tokens in selections], dtype=torch.int32))
+        graph.replay()
+        torch.testing.assert_close(output.cpu().float(), expected, atol=0.008, rtol=0.015)
 
 
 @requires_a3
