@@ -997,6 +997,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         else:
             mixed_qkv_non_spec = None
 
+        use_tilelang_recoverssm = use_recoverssm and getattr(self, "_gdn_recoverssm_bind_commit", None) is not None
         if mixed_qkv_spec is not None:
             query_spec, key_spec, value_spec = _rearrange_decode_qkv(
                 mixed_qkv_spec,
@@ -1004,7 +1005,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 self.value_dim // self.tp_size,
                 self.head_k_dim,
                 self.head_v_dim,
-                allow_strided=fuse_recurrent,
+                allow_strided=fuse_recurrent or use_tilelang_recoverssm,
             )
         else:
             query_spec, key_spec, value_spec = None, None, None
@@ -1084,11 +1085,23 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         num_decode_tokens = attn_metadata.num_decode_tokens
 
         # 2.1: Process the multi-query part
+        verify_out: torch.Tensor | None = None
         if has_spec_decode:
             if use_recoverssm:
                 assert a_spec is not None
                 assert b_spec is not None
-                core_attn_out_spec = gdn_recoverssm_verify(
+                assert value_spec is not None
+                verify = getattr(self, "_gdn_recoverssm_verify", gdn_recoverssm_verify)
+                # With gated normalization, the final buffer must not alias its input.
+                if use_tilelang_recoverssm and not is_mixed_batch and z is None:
+                    output_view = core_attn_out[:num_actual_tokens].unsqueeze(0)
+                    if (
+                        output_view.shape == value_spec.shape
+                        and output_view.dtype == value_spec.dtype
+                        and output_view.is_contiguous()
+                    ):
+                        verify_out = output_view
+                core_attn_out_spec = verify(
                     self.A_log,
                     a_spec,
                     b_spec,
@@ -1101,6 +1114,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     query_start_loc=spec_causal_conv1d_meta.query_start_loc,
                     state_indices=spec_state_indices_tensor[:, 0],
                     spec_query_len=self.num_spec + 1,
+                    **({"out": verify_out} if verify_out is not None else {}),
                 )
             else:
                 assert g_spec is not None
@@ -1387,7 +1401,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         else:
             recurrent_out = core_attn_out_non_spec.squeeze(0)
         if z is None:
-            core_attn_out[:num_actual_tokens] = recurrent_out
+            if verify_out is None or core_attn_out_spec is not verify_out:
+                core_attn_out[:num_actual_tokens] = recurrent_out
         elif norm_scatter_out is not None:
             if norm_scatter_idx is None or norm_scatter_mask is None:
                 raise ValueError("GDN norm-scatter output requires scatter indices and validity")

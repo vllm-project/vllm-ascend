@@ -203,8 +203,8 @@ class Qwen4KVCacheLayout:
             ]
         if owner.role == GDN:
             assert isinstance(kv_cache_spec, MambaSpec)
-            region_names = ("r1", "r2")
-            if len(region_names) != len(kv_cache_spec.shapes):
+            region_names = ("r1", "r2", "r3")[: len(kv_cache_spec.shapes)]
+            if len(kv_cache_spec.shapes) not in (2, 3):
                 raise RuntimeError(
                     f"Invalid Qwen4 hybrid Mamba role/shape for {layer_name}: "
                     f"role={owner.role}, shapes={kv_cache_spec.shapes}."
@@ -331,7 +331,7 @@ def _classify_spec(layer_name: str, spec: KVCacheSpec, is_draft: bool) -> str | 
     if layer_name.endswith(".attn") and isinstance(spec, FullAttentionSpec):
         return QSA_MAIN
     if isinstance(spec, MambaSpec):
-        if len(spec.shapes) == 2:
+        if len(spec.shapes) in (2, 3):
             return GDN
         if len(spec.shapes) == 1:
             return PLE
@@ -457,6 +457,7 @@ def build_qwen4_kv_cache_layout(
     gdn_specs = [spec for _, spec in role_members[GDN] if isinstance(spec, MambaSpec)]
     max_ssm_bytes = max(_state_bytes(spec, 1) for spec in gdn_specs)
     conv_bytes = max(_state_bytes(spec, 0) for spec in gdn_specs)
+    replay_bytes = max((_state_bytes(spec, 2) if len(spec.shapes) == 3 else 0) for spec in gdn_specs)
     for layer_name, spec in role_members[QSA_MAIN]:
         assert isinstance(spec, FullAttentionSpec)
         if isinstance(spec, (QSAMXFP4Spec, QSAInt8C8Spec)):
@@ -539,7 +540,8 @@ def build_qwen4_kv_cache_layout(
                 if isinstance(spec, QSAInt8C8Spec)
             ),
         )
-    state_stride = round_up(max(ssm_offset + max_ssm_bytes, max_kv_bytes), subpage_alignment)
+    replay_offset = ssm_offset + max_ssm_bytes
+    state_stride = round_up(max(replay_offset + replay_bytes, max_kv_bytes), subpage_alignment)
     # State groups have disjoint block IDs and can reuse the same slots.
     # QSA owners use the same global ordinal across all three roles.
     owners: list[CacheOwner] = []
@@ -595,6 +597,8 @@ def build_qwen4_kv_cache_layout(
         SlabRegion("r1", 0, conv_bytes, num_blocks, state_stride),
         SlabRegion("r2", ssm_offset, max_ssm_bytes, num_blocks, state_stride),
     ]
+    if replay_bytes:
+        regions.append(SlabRegion("r3", replay_offset, replay_bytes, num_blocks, state_stride))
     cursor = state_stride * num_blocks
     for name, role in (("r4", QSA_RAW), ("r5", QSA_COMPRESSED)):
         cursor = round_up(cursor, alignment)
@@ -633,6 +637,9 @@ def build_qwen4_kv_cache_layout(
     )
 
     assert layout.region("r1").offset + conv_bytes <= layout.region("r2").offset
+    if replay_bytes:
+        assert layout.region("r2").offset + max_ssm_bytes <= layout.region("r3").offset
+        assert layout.region("r3").offset + replay_bytes <= state_stride
     assert layout.region("r4").offset >= state_stride * num_blocks
     assert layout.region("r2").offset + max_ssm_bytes <= state_stride
     assert layout.region("r5").offset >= layout.region("r4").end
@@ -908,7 +915,7 @@ def _prepare_qsa_composite_groups(
         )
     main = {source: all_main[source] for source in raw}
     compressed = {source: all_compressed[source] for source in raw}
-    if not any(isinstance(spec, MambaSpec) and len(spec.shapes) == 2 for spec in kv_cache_spec.values()):
+    if not any(isinstance(spec, MambaSpec) and len(spec.shapes) in (2, 3) for spec in kv_cache_spec.values()):
         raise ValueError("Qwen4 QSA cache layout requires GDN state specs")
 
     main_names: set[str] = set()

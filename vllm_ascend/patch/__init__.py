@@ -66,7 +66,8 @@
 #        cache and parallelism restrictions, and upstream does not recognize
 #        all Kimi K3.1 architecture aliases. Ascend also implements it for GLM-Next and Qwen GDN.
 #   How: Select the request-indexed KDA path from its text-config contract,
-#        validate its execution constraints and derive use_kda_recoverssm from
+#        validate its execution constraints, isolate Qwen4 MTP draft configs
+#        from target-only ReplaySSM state, and derive use_kda_recoverssm from
 #        use_replayssm. Other models and disabled configurations retain the
 #        upstream validator.
 #   Related PR: No upstream platform-specific ReplaySSM selector exists yet.

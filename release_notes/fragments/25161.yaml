@@ -1,0 +1,6 @@
+pr: 25161
+entries:
+  - category: feature
+    text: Enabled Ascend A5 TileLang GDN RecoverSSM backend binding and synchronous recovery ACLGraphs for Qwen4 GDN speculative decoding, delivering +3.85% to +18.86% P4+D4 decode throughput gains with lossless GPQA accuracy.
+    model: Qwen4
+    hardware: [A5]
