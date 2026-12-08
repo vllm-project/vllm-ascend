@@ -12,6 +12,7 @@
  * \file add_rms_norm_bias.cpp
  * \brief
  */
+#include "add_rms_norm_bias_tiling_data.h"
 #include "add_rms_norm_bias.h"
 #include "add_rms_norm_bias_split_d.h"
 #include "add_rms_norm_bias_merge_n.h"
@@ -31,7 +32,7 @@ extern "C" __global__ __aicore__ void add_rms_norm_bias(
     GM_ADDR x1, GM_ADDR x2, GM_ADDR gamma, GM_ADDR beta, GM_ADDR y, GM_ADDR rstd, GM_ADDR x, GM_ADDR workspace, GM_ADDR tiling)
 {
     TPipe pipe;
-    GET_TILING_DATA(tilingData, tiling);
+    GET_TILING_DATA_WITH_STRUCT(AddRMSNormBiasTilingData, tilingData, tiling);
     if (TILING_KEY_IS(10)) {
         GENERAL_OP_IMPL(KernelAddRmsNormBias, half);
     } else if (TILING_KEY_IS(20)) {

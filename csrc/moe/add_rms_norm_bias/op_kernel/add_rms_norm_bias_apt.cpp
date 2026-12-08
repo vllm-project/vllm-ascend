@@ -18,6 +18,7 @@
  * \brief
  */
 
+#include "add_rms_norm_bias_tiling_data.h"
 #include "arch35/add_rms_norm_bias_regbase.h"
 #include "arch35/add_rms_norm_bias_regbase_split_d.h"
 

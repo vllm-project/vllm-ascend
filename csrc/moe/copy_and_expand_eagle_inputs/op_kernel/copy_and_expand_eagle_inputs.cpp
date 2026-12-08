@@ -1,3 +1,4 @@
+#include "copy_and_expand_eagle_inputs_tiling_data.h"
 #include "kernel_operator.h"
 
 using namespace AscendC;
