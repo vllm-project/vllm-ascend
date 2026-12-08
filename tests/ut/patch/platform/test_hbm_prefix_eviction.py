@@ -185,3 +185,40 @@ def test_failed_recovery_does_not_reset_prefix_or_resume(failure):
     else:
         with pytest.raises(RuntimeError, match="engine restart required"):
             sentinel._recover_and_vote(request(), False)
+
+
+@pytest.mark.parametrize("failure", ["batch_drain", "metadata"])
+def test_non_hbm_failure_before_status_collection_allows_another_retry(failure):
+    scheduler = NS(reset_prefix_cache=Mock(return_value=True))
+    sentinel = sentinel_for(scheduler, [False], [])
+    target = (
+        patch.object(type(sentinel).__bases__[0], "_drain_batch_queue", side_effect=RuntimeError("transient"))
+        if failure == "batch_drain"
+        else patch.object(
+            sentinel.engine, "_set_kv_connector_handshake_metadata", side_effect=RuntimeError("transient")
+        )
+    )
+    with target, pytest.raises(RuntimeError, match="transient"):
+        sentinel._recover_and_vote(request(), False)
+    assert not sentinel._prefix_reset_failed
+    sentinel._recover_and_vote(request(), False)
+    scheduler.reset_prefix_cache.assert_not_called()
+
+
+def test_partial_status_rpc_keeps_failure_latched():
+    sentinel = sentinel_for(NS(reset_prefix_cache=Mock()), [True, False], [])
+    worker = NS(worker_sentinel=NS(prefix_reset_required=True))
+
+    def partial_rpc(method, **kwargs):
+        if callable(method):
+            assert method(worker)
+            raise RuntimeError("peer status unavailable")
+
+    sentinel.engine.model_executor.collective_rpc = partial_rpc
+    with pytest.raises(RuntimeError, match="peer status unavailable"):
+        sentinel._recover_and_vote(request(), False)
+    assert not worker.worker_sentinel.prefix_reset_required
+    assert sentinel._prefix_reset_failed
+    sentinel.engine.scheduler.reset_prefix_cache.assert_not_called()
+    with pytest.raises(RuntimeError, match="engine restart required"):
+        sentinel._recover_and_vote(request(), False)

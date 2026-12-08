@@ -32,17 +32,22 @@ class AscendEngineCoreSentinel(EngineCoreSentinel):
     def _drain_batch_queue(self):
         if self._prefix_reset_failed:
             raise RuntimeError("Previous HBM prefix reset failed; engine restart required")
-        self._prefix_reset_failed = self._check_prefix_cache
         super()._drain_batch_queue()
         # Only retry rebuilds transfers and changes their endpoints.
         if self._refresh_connector_metadata:
             self.engine._set_kv_connector_handshake_metadata()
         if not self._check_prefix_cache:
             return
-        hits = self.engine.model_executor.collective_rpc(take_prefix_reset_required)
-        if not hits or any(type(hit) is not bool for hit in hits):
-            raise RuntimeError("Missing local KV UCE status")
+        try:
+            hits = self.engine.model_executor.collective_rpc(take_prefix_reset_required)
+            if not hits or any(type(hit) is not bool for hit in hits):
+                raise RuntimeError("Missing local KV UCE status")
+        except Exception:
+            # A partial RPC may already have consumed some workers' reset flags.
+            self._prefix_reset_failed = True
+            raise
         if any(hits):
+            self._prefix_reset_failed = True
             self._release_cancelled_step_blocks()
             if not self.engine.scheduler.reset_prefix_cache():
                 raise RuntimeError("Failed to reset the affected DP prefix cache")
