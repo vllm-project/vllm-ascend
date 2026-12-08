@@ -1657,6 +1657,20 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
     def _submit_ready_layer_loads(self, compute_boundary: torch.npu.Event | None = None) -> None:
         assert self.kv_recv_thread is not None
         recv_thread = self.kv_recv_thread
+        skip_load_gate = (
+            getattr(self, "use_block_key_layerwise", False)
+            and not getattr(self, "has_shared_kv", False)
+            and not self.prefetch_layer_map
+            and not getattr(self, "layerwise_offload", False)
+        )
+        if (
+            skip_load_gate
+            and self.next_layer_to_submit == 0
+            and compute_boundary is None
+            and any(self.layer_load_tasks)
+        ):
+            compute_boundary = torch.npu.Event()
+            compute_boundary.record()
 
         def submit_layer_load(layer_id: int, boundary: torch.npu.Event | None) -> bool:
             reuse_sources = self.prefetch_layer_map.get(layer_id, ())
@@ -1664,7 +1678,8 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 return False
             load_gate = None
             if (
-                self.layer_load_tasks[layer_id]
+                not skip_load_gate
+                and self.layer_load_tasks[layer_id]
                 and layer_id != self.current_layer
                 and not getattr(self, "has_shared_kv", False)
             ):

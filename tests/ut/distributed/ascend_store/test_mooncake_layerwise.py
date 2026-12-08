@@ -238,6 +238,8 @@ class TestMooncakeWorkerSessionPreparation(unittest.TestCase):
         worker._put_started_keys_lock = threading.Lock()
         worker._layerwise_session_tracker = LayerwiseSessionTracker()
         worker.m_store = MagicMock()
+        worker.m_store.requires_exists_before_put = True
+        worker.m_store.exists.side_effect = lambda keys: [0] * len(keys)
         return worker
 
     def test_sessions_submit_all_keys_and_skip_empty_batches(self):
@@ -358,6 +360,113 @@ class TestMooncakeWorkerSessionPreparation(unittest.TestCase):
         )
         self.assertIsNone(request.load_last_block_key)
         self.assertEqual(slots[-1], ("model@r1_lastblock@0", 11, 1))
+
+    def test_put_start_skips_keys_already_loaded_by_request(self):
+        worker = self._make_worker()
+        worker.m_store.batch_put_start.return_value = [0]
+        request = ReqMeta(
+            "r1",
+            token_len_chunk=32,
+            save_start_token=0,
+            save_end_token=32,
+            block_ids=[1, 2],
+            block_hashes=[b"h0", b"h1"],
+            can_save=True,
+        )
+        request.load_block_keys = ["model@6830@0"]
+
+        worker._data_plane._prepare_single_put_session(request)
+
+        worker.m_store.exists.assert_called_once_with(["model@6831@0"])
+        worker.m_store.batch_put_start.assert_called_once_with(["model@6831@0"], [60])
+        self.assertEqual(request.save_block_keys, [None, "model@6831@0"])
+
+    def test_put_start_filters_existing_pool_keys_in_single_group_mode(self):
+        worker = self._make_worker()
+        worker.m_store.exists.side_effect = lambda keys: [1 if "@6830@" in key else 0 for key in keys]
+        worker.m_store.batch_put_start.return_value = [0]
+        request = ReqMeta(
+            "r1",
+            token_len_chunk=32,
+            save_start_token=0,
+            save_end_token=32,
+            block_ids=[1, 2],
+            block_hashes=[b"h0", b"h1"],
+            can_save=True,
+        )
+
+        worker._data_plane._prepare_single_put_session(request)
+
+        worker.m_store.exists.assert_called_once_with(["model@6830@0", "model@6831@0"])
+        worker.m_store.batch_put_start.assert_called_once_with(["model@6831@0"], [60])
+        self.assertEqual(request.save_block_keys, [None, "model@6831@0"])
+
+    def test_put_start_respects_requires_exists_before_put_false(self):
+        worker = self._make_worker()
+        worker.m_store.requires_exists_before_put = False
+        worker.m_store.batch_put_start.return_value = [0, 0]
+        request = ReqMeta(
+            "r1",
+            token_len_chunk=32,
+            save_start_token=0,
+            save_end_token=32,
+            block_ids=[1, 2],
+            block_hashes=[b"h0", b"h1"],
+            can_save=True,
+        )
+
+        worker._data_plane._prepare_single_put_session(request)
+
+        worker.m_store.exists.assert_not_called()
+        worker.m_store.batch_put_start.assert_called_once_with(["model@6830@0", "model@6831@0"], [60, 60])
+        self.assertEqual(request.save_block_keys, ["model@6830@0", "model@6831@0"])
+
+    def test_block_key_non_offload_skips_per_layer_load_gate_with_step_boundary(self):
+        for case_name, use_block_key, offload, reuse, shared_kv, expect_gate in (
+            ("block_key_non_offload", True, False, {}, False, False),
+            ("block_key_offload", True, True, {}, False, True),
+            ("block_key_reuse", True, False, {1: (0,)}, False, True),
+            ("gva_non_offload", False, False, {}, False, True),
+        ):
+            with self.subTest(case=case_name):
+                worker = self._make_worker()
+                worker.num_layers = 3
+                worker.num_prefetch_layers = 3
+                worker.current_layer = 0
+                worker.next_layer_to_submit = 0
+                worker.use_block_key_layerwise = use_block_key
+                worker.layerwise_offload = offload
+                worker.prefetch_layer_map = reuse
+                worker.has_shared_kv = shared_kv
+                worker.layer_load_tasks = [[object()] for _ in range(3)]
+                worker.kv_recv_thread = MagicMock()
+                mock_gate = object()
+                mock_boundary = MagicMock()
+                with (
+                    patch(
+                        "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker.get_attention_load_gate",
+                        return_value=mock_gate,
+                    ),
+                    patch(
+                        "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker.torch.npu.Event",
+                        return_value=mock_boundary,
+                    ),
+                ):
+                    worker._submit_ready_layer_loads()
+
+                submitted = [call.args[0] for call in worker.kv_recv_thread.add_request.call_args_list]
+                self.assertEqual([task.layer_id for task in submitted], [0, 1, 2])
+                if expect_gate:
+                    self.assertIsNone(submitted[0].compute_boundary)
+                    self.assertIsNone(submitted[0].load_gate)
+                    self.assertIs(submitted[1].load_gate, mock_gate)
+                    self.assertIs(submitted[2].load_gate, mock_gate)
+                else:
+                    mock_boundary.record.assert_called_once_with()
+                    self.assertIs(submitted[0].compute_boundary, mock_boundary)
+                    self.assertIsNone(submitted[1].compute_boundary)
+                    self.assertIsNone(submitted[2].compute_boundary)
+                    self.assertTrue(all(task.load_gate is None for task in submitted))
 
 
 class TestLayerwiseSessionTracker(unittest.TestCase):

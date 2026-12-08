@@ -137,33 +137,42 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
             request.save_last_block_key = worker._make_layerwise_full_key(0, f"{request.req_id}_lastblock")
             key_slots.append((request.save_last_block_key, None, request.partial_block_index))
 
-        requested_keys = list(dict.fromkeys(key for key, _, _ in key_slots))
-        if not requested_keys:
+        if not key_slots:
             return
-        with worker._put_started_keys_lock:
-            previously_started = set(requested_keys) & worker._put_started_keys
-            new_keys = [key for key in requested_keys if key not in worker._put_started_keys]
 
-        if worker.kv_role == "kv_consumer" and worker.save_decode_cache:
-            # Fill only Prefill ancestors missing from the pool when Decode
-            # first saves a completed block.
-            missing_keys = worker._pool_keys_missing(new_keys)
-            new_keys = [key for key in new_keys if key in missing_keys]
+        loaded_keys = {key for key in request.load_block_keys if key is not None}
+        if request.load_last_block_key is not None:
+            loaded_keys.add(request.load_last_block_key)
+        requested_keys = list(dict.fromkeys(key for key, _, _ in key_slots if key not in loaded_keys))
 
-        started = set(previously_started)
-        if new_keys:
-            try:
-                results = worker._start_layerwise_put_keys(new_keys, worker._layerwise_object_size_bytes())
-            except Exception as exc:
-                logger.error("Layerwise batch_put_start failed keys=%s error=%s", new_keys, exc)
-                with worker._put_started_keys_lock:
-                    worker._put_started_keys.update(new_keys)
-                worker._queue_layerwise_revoke_keys(new_keys)
-            else:
-                newly_started = {key for key, result in zip(new_keys, results, strict=True) if result == 0}
-                with worker._put_started_keys_lock:
-                    worker._put_started_keys.update(newly_started)
-                started.update(newly_started)
+        started: set[str] = set()
+        if requested_keys:
+            with worker._put_started_keys_lock:
+                previously_started = set(requested_keys) & worker._put_started_keys
+                new_keys = [key for key in requested_keys if key not in worker._put_started_keys]
+
+            if worker.kv_role == "kv_consumer" and worker.save_decode_cache:
+                # Fill only Prefill ancestors missing from the pool when Decode
+                # first saves a completed block.
+                missing_keys = worker._pool_keys_missing(new_keys)
+                new_keys = [key for key in new_keys if key in missing_keys]
+            elif new_keys:
+                new_keys = worker._filter_pool_existing_keys(new_keys)
+
+            started = set(previously_started)
+            if new_keys:
+                try:
+                    results = worker._start_layerwise_put_keys(new_keys, worker._layerwise_object_size_bytes())
+                except Exception as exc:
+                    logger.error("Layerwise batch_put_start failed keys=%s error=%s", new_keys, exc)
+                    with worker._put_started_keys_lock:
+                        worker._put_started_keys.update(new_keys)
+                    worker._queue_layerwise_revoke_keys(new_keys)
+                else:
+                    newly_started = {key for key, result in zip(new_keys, results, strict=True) if result == 0}
+                    with worker._put_started_keys_lock:
+                        worker._put_started_keys.update(newly_started)
+                    started.update(newly_started)
 
         for key, slot, _ in key_slots:
             if key in started:
