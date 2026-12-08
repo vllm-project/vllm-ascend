@@ -45,6 +45,25 @@ Only the first `sparse_count[head, row]` output indices may be consumed. Entries
 
 PCP full-graph execution uses standard GBSA with its padded metadata.
 
+## Row-store startup warmup
+
+`_store_qsa_rows_kernel` updates strided main K/V and indexer cache rows.
+With `kernel_config.enable_jit_warmup` enabled, the worker registers row-store
+variants after cache binding and before graph capture. Registration takes the
+page size, flattened width, block count, strides and alignment from each
+bound cache view. It uses the slot buffer's dtype and the row layouts of the
+main and indexer producers. Warmup compiles the kernel without writing to KV
+cache. Calls with a specialization absent from the registry compile on demand.
+
+To verify coverage, use separate empty `TRITON_CACHE_DIR` directories for the
+baseline and the patched run. Track the Triton compilation key and kernel
+name during dummy execution, explicit warmup, graph capture and serving.
+Compare startup time to HTTP readiness and latency to the first streamed
+token for the same prompt on each run. Repeat with a fresh directory for
+each cold sample. The approximately 45 seconds in [issue #23777](https://github.com/vllm-project/vllm-ascend/issues/23777)
+measures an entire request, which includes compilation across multiple kernel
+families.
+
 ## Validation
 
 Run CPU semantic coverage with:

@@ -88,6 +88,35 @@ def test_indexer_cache_registration_precedes_compilation(enabled):
 
 
 @patch.object(kw, "HAS_TRITON", True)
+def test_qsa_row_store_registers_with_bound_runner_inputs():
+    from vllm.model_executor.warmup.jit_warmup_triton_helper import TritonWarmupTensor
+
+    from vllm_ascend.ops.triton.qwen4_exp import qsa
+
+    worker, registry = _make_worker()
+    slots = torch.empty((2, 32), dtype=torch.int32)
+    positions = torch.empty((3, 33), dtype=torch.int64)
+    worker.model_runner.block_tables = SimpleNamespace(slot_mappings=slots)
+    worker.model_runner.model_state = SimpleNamespace(rope_state=SimpleNamespace(positions=positions))
+
+    def register(slot_mappings, mrope_positions, *, pcp):
+        assert slot_mappings is slots
+        assert mrope_positions is positions
+        assert not pcp
+        qsa._STORE_QSA_ROWS.register_warmup(TritonWarmupTensor(torch.bfloat16), slots.dtype, (True,), (128, 1))
+
+    worker.vllm_config.compilation_config.static_forward_context = {
+        "qsa": SimpleNamespace(register_qsa_store_warmup=register),
+        "unrelated": SimpleNamespace(),
+    }
+    registry.warmup = MagicMock(side_effect=lambda: qsa._STORE_QSA_ROWS in registry._registrations or pytest.fail())
+
+    kw.kernel_warmup(worker)
+
+    registry.warmup.assert_called_once()
+
+
+@patch.object(kw, "HAS_TRITON", True)
 def test_prunes_non_ascend_registrations_and_warms():
     worker, registry = _make_worker()
     # One real Ascend registration...
