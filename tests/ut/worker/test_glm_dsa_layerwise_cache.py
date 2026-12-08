@@ -7,14 +7,16 @@ from threading import Event
 from types import SimpleNamespace
 
 import msgspec
+import numpy as np
 import pytest
 import torch
 from vllm.config import KVTransferConfig
-from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
+from vllm_ascend.core.kv_cache_compat import get_group_layout, register_all_kvcache_specs
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
@@ -29,6 +31,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
     apply_layerwise_kv_cache_plan,
     get_layerwise_reuse_backing_bytes,
 )
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2 import attn_utils
 
 
@@ -97,7 +100,8 @@ def test_glm_dsa_reuses_mla_and_indexer_and_preserves_views(monkeypatch, dtype):
         specs[name] = replace(specs[name], is_draft=True)
 
     builder = AscendKVCacheConfigBuilder()
-    groups = builder.get_kv_cache_groups(runtime, specs)
+    builder_inputs = specs if vllm_version_is("0.34.0") else make_layer_cache_configs(specs)
+    groups = builder.get_kv_cache_groups(runtime, builder_inputs)
     assert len(groups) == 1 and len(groups[0].layer_names) == 101
     bytes_per_block = builder._get_pool_bytes_per_block(runtime, groups)
     assert bytes_per_block == 5 * (main.page_size_bytes + indexer.page_size_bytes)
@@ -194,17 +198,19 @@ def test_glm_dsa_reuses_mla_and_indexer_and_preserves_views(monkeypatch, dtype):
     remote: MooncakeTransferMetadataGroups = msgspec.msgpack.decode(
         handshake.encoded_metadata, type=MooncakeTransferMetadataGroups
     )
-    request = push_worker.LayerTransferRequest("request", (1, 2), (2, 4), 0, 2 * main.block_size)
+    request = push_worker.LayerTransferRequest(
+        "request", np.array([1, 2], dtype=np.uint64), np.array([2, 4], dtype=np.uint64), 0, 2 * main.block_size
+    )
     ready = SimpleNamespace(synchronize=lambda: None)
 
     def copy(_session, sources, destinations, sizes):
         writes = list(zip(sources, destinations, sizes, strict=True))
         assert writes == expected_writes
         for source, destination, size in writes:
-            ctypes.memmove(destination, source, size)
+            ctypes.memmove(int(destination), int(source), int(size))
         return 0
 
-    producer.engine = SimpleNamespace(batch_transfer_sync_write=copy)
+    producer.engine = SimpleNamespace(batch_transfer_sync_write_arrays=copy)
     for name in (main_entries[10], indexer_entries[10]):
         pairs = [
             (source[p_block], destination[d_block])
@@ -225,12 +231,14 @@ def _register_push_worker(runtime, config, caches, engine_id):
     worker.vllm_config = runtime
     worker.kv_cache_config = config
     worker.ascend_config = SimpleNamespace(kvpp_config=attn_utils.KVPPConfig.from_vllm_config(runtime))
-    worker.block_size = config.kv_cache_groups[0].kv_cache_spec.block_size
+    worker.block_size = get_group_layout(config.kv_cache_groups[0]).block_size
     worker.tp_size = worker.pcp_size = worker.dcp_size = 1
     worker.tp_rank = worker.pcp_rank = 0
     worker.engine_id = engine_id
     worker.te_rpc_port = worker.handshake_port = 1
     worker.side_channel_host = "127.0.0.1"
+    worker._transfer_partition_cache = {}
+    worker._supports_write_arrays = True
     # Use the real metadata builder without starting NPU and network workers.
     base_worker.MooncakeBaseConnectorWorker.register_kv_caches(worker, caches)
     worker._layer_indices = {name: index for index, name in enumerate(worker.transfer_metadata.layer_names)}

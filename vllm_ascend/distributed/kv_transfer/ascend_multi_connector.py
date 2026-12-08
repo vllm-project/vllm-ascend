@@ -55,9 +55,8 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
                 # An explicit Pull entry must retain ordinary Pull selection.
                 if child_transfer.kv_connector == "MooncakePullConnector":
                     continue
-                use_hisparse = (
-                    has_hisparse and child_transfer.kv_connector_extra_config.get("transfer_backend") == "memfabric"
-                )
+                extra_config = child_transfer.kv_connector_extra_config or {}
+                use_hisparse = has_hisparse and extra_config.get("transfer_backend") == "memfabric"
                 children[index] = (
                     MooncakeConnectorV2._get_connector_cls(child_transfer, use_hisparse=use_hisparse),
                     config,
@@ -96,6 +95,9 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
         return stats
 
     def __init__(self, vllm_config: "VllmConfig", role: KVConnectorRole, kv_cache_config: "KVCacheConfig"):
+        from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_scheduler import MooncakePushConnectorScheduler
+        from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_worker import MooncakePushConnectorWorker
+
         transfer = vllm_config.kv_transfer_config
         assert transfer is not None
         children = transfer.kv_connector_extra_config.get("connectors", ())
@@ -140,6 +142,13 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
             role=role,
             kv_cache_config=kv_cache_config,
         )
+        # Only standalone Push can keep WRITEs in flight across the step boundary.
+        for child in self._connectors:
+            impl = getattr(
+                child, "connector_scheduler" if role == KVConnectorRole.SCHEDULER else "connector_worker", None
+            )
+            if isinstance(impl, (MooncakePushConnectorScheduler, MooncakePushConnectorWorker)):
+                impl.delay_free = False
 
         self._requires_full_dspark_prompt = (
             uses_sfa_dspark_kv_transfer(vllm_config) and transfer.is_kv_producer and not transfer.is_kv_consumer

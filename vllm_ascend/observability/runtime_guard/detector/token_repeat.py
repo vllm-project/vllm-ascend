@@ -128,7 +128,15 @@ class TokenRepeatDetector(ConfigBackedDetector):
                 1,
                 "int",
                 min_value=1,
-                help="Required consecutive over-threshold steps",
+                help=(
+                    "Required consecutive over-threshold steps. A step counts"
+                    " as over threshold when it contributes new repeat"
+                    " evidence: a token in it re-reads window content (score"
+                    " > 0) while the sliding-window repeat_sum is over the"
+                    " threshold. One vote per step regardless of chunk length,"
+                    " so a spec-decode burst cannot satisfy consecutive_hits"
+                    " > 1 by itself."
+                ),
             ),
             ConfigField(
                 "ignore_token_ids",
@@ -193,6 +201,7 @@ class TokenRepeatDetector(ConfigBackedDetector):
         sampled_token_ids: list[list[int]] | None,
         req_ids: list[str] | None = None,
         skip_req_ids: set[str] | None = None,
+        output_ends: dict[str, int] | None = None,
     ) -> list[Incident]:
         """Fold new cumulative output ids into per-req windows.
 
@@ -222,12 +231,15 @@ class TokenRepeatDetector(ConfigBackedDetector):
             if not req_id:
                 continue
             consumed = self._consumed_len.get(req_id, 0)
-            total, new_ids = io_mgr.cumulative_output_since(req_id, consumed)
+            end = output_ends.get(req_id) if output_ends is not None else None
+            if output_ends is not None and (end is None or end <= consumed):
+                continue
+            total, new_ids = io_mgr.cumulative_output_since(req_id, consumed, end)
             if consumed > total:
                 # Buffer was reset / replaced; restart from current stream.
                 consumed = 0
                 self._states.pop(req_id, None)
-                total, new_ids = io_mgr.cumulative_output_since(req_id, 0)
+                total, new_ids = io_mgr.cumulative_output_since(req_id, 0, end)
             # Advance cursor even when skipping/alerted so we never re-push.
             self._consumed_len[req_id] = total
 
@@ -244,6 +256,7 @@ class TokenRepeatDetector(ConfigBackedDetector):
                 log_leader=log_leader,
             )
             if alert is not None:
+                alert.detail["output_token_count"] = total
                 alerts.append(alert)
         return alerts
 
@@ -255,29 +268,46 @@ class TokenRepeatDetector(ConfigBackedDetector):
         *,
         log_leader: bool = False,
     ) -> Incident | None:
+        ids_list = _ids_already_ints(token_ids)
+        if not ids_list:
+            # Empty chunk: no new evidence, must not count as a step —
+            # neither increment a live streak nor reset it. check_all
+            # already skips empty deltas; this guards direct callers.
+            # Placed BEFORE state creation so an empty chunk for a new
+            # request leaves no orphan state behind.
+            return None
         state = self._states.get(req_id)
         if state is None:
             state = TokenRepeatState()
             self._states[req_id] = state
-
-        ids_list = _ids_already_ints(token_ids)
         window = self._window
         thresh = self._repeat_sum_threshold
         ignore = self._ignore_token_ids
-        hit = False
         last_score = 0
+        # Fold every new id into the window BEFORE the over-threshold verdict.
+        # ``consecutive_hits`` counts consecutive over-threshold STEPS (schema
+        # help): a step counts as over threshold when it contributes NEW
+        # repeat evidence — any token whose own score is positive while the
+        # window ``repeat_sum`` is over the threshold (warmed). One vote per
+        # step regardless of chunk length, so a spec-decode burst cannot
+        # satisfy ``consecutive_hits > 1`` by itself. Scoring against the
+        # token's own score (not the raw sum) prevents a dilution step from
+        # inheriting the previous step's residue: a burst followed by unique
+        # tokens is still credited, while a purely unique step resets.
+        max_score = 0
+        step_over = False
         for tid in ids_list:
             last_score = push_token_repeat(state, int(tid), window=window, ignore=ignore)
-            warmed = state.content_tokens_seen >= self._min_tokens
-            over = warmed and state.repeat_sum > thresh
-            if over:
-                state.consecutive_hits += 1
-            else:
-                state.consecutive_hits = 0
-            if state.consecutive_hits >= self._consecutive_hits_thresh:
-                hit = True
-                # Keep pushing remaining ids so window state matches the full
-                # cumulative delta already committed via _consumed_len.
+            max_score = max(max_score, last_score)
+            if last_score > 0 and state.content_tokens_seen >= self._min_tokens and state.repeat_sum > thresh:
+                step_over = True
+        warmed = state.content_tokens_seen >= self._min_tokens
+        over = warmed and step_over
+        if over:
+            state.consecutive_hits += 1
+        else:
+            state.consecutive_hits = 0
+        hit = state.consecutive_hits >= self._consecutive_hits_thresh
 
         if not hit:
             return None
@@ -289,6 +319,10 @@ class TokenRepeatDetector(ConfigBackedDetector):
             "window": window,
             "content_tokens_seen": state.content_tokens_seen,
             "last_score": last_score,
+            # ``last_score`` is the LAST token's score and can be 0 when a
+            # repeat burst is followed by unique tokens; ``chunk_max_score``
+            # is the in-chunk maximum and is the step-level signal.
+            "chunk_max_score": max_score,
             "consecutive_hits": state.consecutive_hits,
             "chunk_len": len(ids_list),
             "recent_token_ids": ids_list[-min(32, len(ids_list)) :],
