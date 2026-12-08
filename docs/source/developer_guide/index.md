@@ -19,6 +19,7 @@ This section is for developers who want to contribute to vLLM Ascend or understa
 Explore the design documents covering patch architecture, CPU binding, model runner internals, disaggregated prefill, EPLB, ACL Graph, KV Cache Pool, custom operators, context parallel, quantization, and NPUGraph.
 
 - **[Triton JIT warmup on Ascend](Design_Documents/triton_jit_warmup.md)** — Kernel registration, startup compilation and validation
+- **[TileLang JIT warmup on Ascend](Design_Documents/tilelang_jit_warmup.md)** — Kernel registration, startup compilation, graph checks and validation
 
 ## Evaluation
 
@@ -31,5 +32,6 @@ Explore the design documents covering patch architecture, CPU binding, model run
 
 - **[Performance Benchmark](performance_and_debug/performance_benchmark.md)** — Benchmarking guide
 - **[Optimization and Tuning](performance_and_debug/optimization_and_tuning.md)** — Performance optimization
+- **[KV Cache Pool Troubleshooting](performance_and_debug/kv_cache_pool_troubleshooting.md)** — Fault isolation, error codes, and performance checks for KV Cache Pool and PD disaggregation
 - **[Service Profiling Guide](performance_and_debug/service_profiling_guide.md)** — Service profiling
 - **[msprobe Guide](performance_and_debug/msprobe_guide.md)** — Debugging with msprobe
