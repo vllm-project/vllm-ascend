@@ -51,6 +51,7 @@ from vllm_ascend.device.hardware_profile import (
     get_current_hardware_profile,
 )
 from vllm_ascend.ops.gdn_checkpoint import ensure_gdn_checkpoint_workspace, run_gdn_checkpoint_prefill
+from vllm_ascend.ops.index_slice import index_slice
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
 from vllm_ascend.ops.triton.fla.fused_gdn_prepare import (
     fused_gdn_prepare,
@@ -248,7 +249,7 @@ def _normalize_causal_cache_indices(cache_indices: torch.Tensor) -> torch.Tensor
     if cache_indices.dim() == 1:
         return cache_indices.contiguous()
     if cache_indices.dim() == 2:
-        return cache_indices[:, 0].contiguous()
+        return index_slice(cache_indices[:, :1]).view(-1)
     raise ValueError(f"GDN causal cache_indices must be 1D or 2D, got shape={tuple(cache_indices.shape)}")
 
 

@@ -96,6 +96,16 @@ elif [[ "$SOC_VERSION" =~ ^ascend910b ]]; then
     setup_catlass_dependency
 
     CUSTOM_OPS_ARRAY=(
+        "custom_a3_real_div"
+        "custom_a3_round"
+        "custom_a3_clip"
+        "custom_a3_transpose"
+        "custom_rope_cache_index"
+        "custom_index_slice"
+        "custom_sigmoid"
+        "custom_int32_abs"
+        "custom_scalar_add"
+        "custom_tensor_mul"
         "qsa_union_inputs"
         "chunk_gated_delta_rule_fwd_h_vllm"
         "scatter_nd_update_sk"
@@ -143,6 +153,20 @@ elif [[ "$SOC_VERSION" =~ ^ascend910_93 ]]; then
     setup_catlass_dependency
 
     CUSTOM_OPS_ARRAY=(
+        "custom_a3_real_div"
+        "custom_a3_round"
+        "custom_a3_clip"
+        "custom_a3_transpose"
+        "custom_rope_cache_index"
+        "custom_index_slice"
+        "custom_sigmoid"
+        "custom_int32_abs"
+        "custom_scalar_add"
+        "custom_tensor_mul"
+        "bf16_to_fp32_static_cast"
+        "fp32_to_bf16_static_cast"
+        "fp32_to_fp16_static_cast"
+        "bf16_to_fp16_static_cast"
         "qsa_union_inputs"
         "chunk_gated_delta_rule_fwd_h_vllm"
         "scatter_nd_update_sk"

@@ -470,10 +470,24 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
         )
 
     def token_combine(self, hidden_states, combine_metadata, bias=None):
+        topk_weights = combine_metadata.topk_weights
+        if (
+            topk_weights.device.type == "npu"
+            and topk_weights.dtype == torch.float32
+            and hidden_states.dtype == torch.bfloat16
+            and topk_weights.numel() > 0
+            and hasattr(torch.ops._C_ascend, "npu_static_cast")
+        ):
+            # Use PR #16337's Ascend C cast instead of the TBE copy/cast.
+            # Routing weights can be views, while the static op requires ND
+            # contiguous storage. No copy is added for the usual contiguous case.
+            probs = torch.ops._C_ascend.npu_static_cast(topk_weights.contiguous(), "float32", "bfloat16")
+        else:
+            probs = topk_weights.to(hidden_states.dtype)
         final_hidden_states = DeviceOperator.npu_moe_token_unpermute(
             permuted_tokens=hidden_states,
             sorted_indices=combine_metadata.expanded_row_idx,
-            probs=combine_metadata.topk_weights.to(hidden_states.dtype),
+            probs=probs,
         )
         if len(combine_metadata.restore_shape) == 3:
             final_hidden_states = final_hidden_states.view(combine_metadata.restore_shape)

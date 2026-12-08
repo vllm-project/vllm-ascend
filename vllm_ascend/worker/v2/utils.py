@@ -18,7 +18,7 @@ from vllm_ascend.compilation.acl_graph import (
 from vllm_ascend.compilation.updatable_graph import UpdatableGraph
 from vllm_ascend.core.kv_cache_compat import get_group_layout
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
-from vllm_ascend.utils import super_kernel_scope, weak_ref_tensor, weak_ref_tensors
+from vllm_ascend.utils import super_kernel_enabled_for_kv_role, super_kernel_scope, weak_ref_tensor, weak_ref_tensors
 from vllm_ascend.worker.v2.attn_utils import ring_state_update_skipped
 
 
@@ -205,7 +205,9 @@ def torch_npu_graph_wrapper(*args, **kwargs):
     # MRV2-specific cleanup hook: intentionally reuse the graph context
     # manager's exit to weak-ref graph workspaces after each capture,
     # without adding another upstream monkey patch.
-    enable_super_kernel = get_ascend_config().ascend_compilation_config.enable_super_kernel
+    enable_super_kernel = super_kernel_enabled_for_kv_role(
+        get_ascend_config().ascend_compilation_config.enable_super_kernel
+    )
     graph = args[0] if args else (kwargs.get("cuda_graph") or kwargs.get("graph"))
     try:
         with torch.npu.graph(*args, **kwargs), super_kernel_scope("full_model", enable_super_kernel):

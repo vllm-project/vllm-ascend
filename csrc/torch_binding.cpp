@@ -2848,7 +2848,103 @@ at::Tensor restore_tensor(uintptr_t ptr_val, const std::vector<int64_t>& shape,
 
 #endif
 
+int64_t check_bf16_to_fp32_static_cast_input(const at::Tensor& x)
+{
+    TORCH_CHECK(x.device().type() == c10::DeviceType::PrivateUse1,
+                "bf16_to_fp32_static_cast expects an NPU tensor.");
+    TORCH_CHECK(x.dtype() == at::kBFloat16,
+                "bf16_to_fp32_static_cast expects a BF16 input.");
+    TORCH_CHECK(x.is_contiguous(),
+                "bf16_to_fp32_static_cast expects a contiguous input.");
+
+    int64_t elementNum = 1;
+    for (const int64_t dim : x.sizes()) {
+        TORCH_CHECK(dim >= 1,
+                    "bf16_to_fp32_static_cast requires positive dimensions.");
+        TORCH_CHECK(elementNum <= std::numeric_limits<int64_t>::max() / dim,
+                    "bf16_to_fp32_static_cast input numel overflows int64.");
+        elementNum *= dim;
+    }
+    return elementNum;
+}
+
+at::Tensor npu_bf16_to_fp32_static_cast_npu(const at::Tensor& x)
+{
+    (void)check_bf16_to_fp32_static_cast_input(x);
+    at::Tensor y = at::empty_symint(x.sym_sizes(), x.options().dtype(at::kFloat));
+    EXEC_NPU_CMD(aclnnBf16ToFp32StaticCast, x, y);
+    return y;
+}
+
+at::Tensor npu_fp32_to_fp16_static_cast_npu(const at::Tensor& x)
+{
+    TORCH_CHECK(x.device().type() == c10::DeviceType::PrivateUse1 && x.dtype() == at::kFloat &&
+                    x.is_contiguous(),
+                "fp32_to_fp16_static_cast expects a contiguous FP32 NPU tensor.");
+    at::Tensor y = at::empty_symint(x.sym_sizes(), x.options().dtype(at::kHalf));
+    EXEC_NPU_CMD(aclnnFp32ToFp16StaticCast, x, y);
+    return y;
+}
+
+at::Tensor npu_bf16_to_fp16_static_cast_npu(const at::Tensor& x)
+{
+    TORCH_CHECK(x.device().type() == c10::DeviceType::PrivateUse1 && x.dtype() == at::kBFloat16 &&
+                    x.is_contiguous(),
+                "bf16_to_fp16_static_cast expects a contiguous BF16 NPU tensor.");
+    at::Tensor y = at::empty_symint(x.sym_sizes(), x.options().dtype(at::kHalf));
+    EXEC_NPU_CMD(aclnnBf16ToFp16StaticCast, x, y);
+    return y;
+}
+
+at::Tensor npu_static_cast_npu(
+    const at::Tensor& x,
+    c10::string_view input_dtype,
+    c10::string_view output_dtype)
+{
+    TORCH_CHECK(x.device().type() == c10::DeviceType::PrivateUse1 && x.is_contiguous(),
+                "npu_static_cast expects a contiguous NPU tensor.");
+
+    if (input_dtype == "bfloat16" && output_dtype == "float32") {
+        TORCH_CHECK(x.dtype() == at::kBFloat16,
+                    "npu_static_cast input_dtype=bfloat16 does not match tensor dtype.");
+        return npu_bf16_to_fp32_static_cast_npu(x);
+    }
+    if (input_dtype == "float32" && output_dtype == "bfloat16") {
+        TORCH_CHECK(x.dtype() == at::kFloat,
+                    "npu_static_cast input_dtype=float32 does not match tensor dtype.");
+        at::Tensor y = at::empty_symint(x.sym_sizes(), x.options().dtype(at::kBFloat16));
+        EXEC_NPU_CMD(aclnnFp32ToBf16StaticCast, x, y);
+        return y;
+    }
+    if (input_dtype == "float32" && output_dtype == "float16") {
+        TORCH_CHECK(x.dtype() == at::kFloat,
+                    "npu_static_cast input_dtype=float32 does not match tensor dtype.");
+        return npu_fp32_to_fp16_static_cast_npu(x);
+    }
+    if (input_dtype == "bfloat16" && output_dtype == "float16") {
+        TORCH_CHECK(x.dtype() == at::kBFloat16,
+                    "npu_static_cast input_dtype=bfloat16 does not match tensor dtype.");
+        return npu_bf16_to_fp16_static_cast_npu(x);
+    }
+    TORCH_CHECK(
+        false,
+        "npu_static_cast supports only bfloat16->float32, float32->bfloat16, "
+        "float32->float16, and bfloat16->float16.");
+    return at::Tensor();
+}
+
+
 } // namespace vllm_ascend
+
+#ifndef ASCEND_PLATFORM_310P
+#include "quant_ops_extension/quant_ops_adpt.h"
+#include "moe/custom_rope_cache_index/custom_rope_cache_index_torch_adpt.h"
+#include "moe/custom_index_slice/custom_index_slice_torch_adpt.h"
+#include "moe/custom_sigmoid/custom_sigmoid_torch_adpt.h"
+#include "moe/custom_int32_abs/custom_int32_abs_torch_adpt.h"
+#include "moe/custom_scalar_add/custom_scalar_add_torch_adpt.h"
+#include "moe/custom_tensor_mul/custom_tensor_mul_torch_adpt.h"
+#endif
 
 #ifdef ASCEND_PLATFORM_310P
 // Pybind on Ascend 310P
@@ -2904,6 +3000,39 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
 // Pybind on other platform
 TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
 {
+    ops.def("custom_a3_real_div(Tensor x, Tensor y) -> Tensor");
+    ops.impl("custom_a3_real_div", torch::kPrivateUse1, &vllm_ascend::custom_a3_real_div);
+    ops.impl("custom_a3_real_div", torch::kMeta, &vllm_ascend::custom_a3_real_div_meta);
+    ops.def("custom_a3_round(Tensor x) -> Tensor");
+    ops.impl("custom_a3_round", torch::kPrivateUse1, &vllm_ascend::custom_a3_round);
+    ops.impl("custom_a3_round", torch::kMeta, &vllm_ascend::custom_a3_round_meta);
+    ops.def("custom_a3_clip(Tensor x, float lower, float upper, int lower_i, int upper_i) -> Tensor");
+    ops.impl("custom_a3_clip", torch::kPrivateUse1, &vllm_ascend::custom_a3_clip);
+    ops.impl("custom_a3_clip", torch::kMeta, &vllm_ascend::custom_a3_clip_meta);
+    ops.def("custom_a3_transpose(Tensor x) -> Tensor");
+    ops.impl("custom_a3_transpose", torch::kPrivateUse1, &vllm_ascend::custom_a3_transpose);
+    ops.impl("custom_a3_transpose", torch::kMeta, &vllm_ascend::custom_a3_transpose_meta);
+    ops.def("custom_rope_cache_index(Tensor x, Tensor positions) -> Tensor");
+    ops.impl("custom_rope_cache_index", torch::kPrivateUse1, &vllm_ascend::custom_rope_cache_index);
+    ops.impl("custom_rope_cache_index", torch::kMeta, &vllm_ascend::custom_rope_cache_index_meta);
+    ops.def("custom_index_slice(Tensor x) -> Tensor");
+    ops.impl("custom_index_slice", torch::kPrivateUse1, &vllm_ascend::custom_index_slice);
+    ops.impl("custom_index_slice", torch::kMeta, &vllm_ascend::custom_index_slice_meta);
+    ops.def("custom_sigmoid(Tensor x) -> Tensor");
+    ops.impl("custom_sigmoid", torch::kPrivateUse1, &vllm_ascend::custom_sigmoid);
+    ops.impl("custom_sigmoid", torch::kMeta, &vllm_ascend::custom_sigmoid_meta);
+    ops.def("custom_int32_abs(Tensor x) -> Tensor");
+    ops.impl("custom_int32_abs", torch::kPrivateUse1, &vllm_ascend::custom_int32_abs);
+    ops.impl("custom_int32_abs", torch::kMeta, &vllm_ascend::custom_int32_abs_meta);
+    ops.def("custom_scalar_add(Tensor x, float value) -> Tensor");
+    ops.impl("custom_scalar_add", torch::kPrivateUse1, &vllm_ascend::custom_scalar_add);
+    ops.impl("custom_scalar_add", torch::kMeta, &vllm_ascend::custom_scalar_add_meta);
+    ops.def("custom_tensor_mul(Tensor x, Tensor y) -> Tensor");
+    ops.impl("custom_tensor_mul", torch::kPrivateUse1, &vllm_ascend::custom_tensor_mul);
+    ops.impl("custom_tensor_mul", torch::kMeta, &vllm_ascend::custom_tensor_mul_meta);
+
+    ops.def("npu_static_cast(Tensor x, str input_dtype, str output_dtype) -> Tensor");
+    ops.impl("npu_static_cast", torch::kPrivateUse1, &vllm_ascend::npu_static_cast_npu);
     ops.def("hisparse_resolve_residency(Tensor logical, Tensor hot_table, Tensor? requests, Tensor? states, Tensor? source, "
             "Tensor? resident, Tensor? valid_rows, Tensor(a!) dgi, Tensor(a!) lru, Tensor(a!) output, "
             "Tensor(a!) resolved, Tensor(a!) errors, Tensor(a!)? attention, Tensor(a!)? counts, "

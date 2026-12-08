@@ -541,6 +541,47 @@ def bootstrap_custom_op_env(*, include_vendor_lib: bool = False) -> None:
     if not os.path.exists(vendor_path):
         return
     _prepend_env_path("ASCEND_CUSTOM_OPP_PATH", vendor_path)
+    # Keep PR #16337 casts in a separate OPP package so rebuilding them does
+    # not replace the image's existing custom operator implementations.
+    static_cast_vendor = os.path.join(_CUSTOM_OP_BASE_DIR, "_cann_ops_static_cast", "vendors", _CUSTOM_OP_VENDOR_DIR)
+    if os.path.exists(static_cast_vendor):
+        _prepend_env_path("ASCEND_CUSTOM_OPP_PATH", static_cast_vendor)
+
+    tensor_mul_vendor = os.path.join(_CUSTOM_OP_BASE_DIR, "_cann_ops_tensor_mul", "vendors", _CUSTOM_OP_VENDOR_DIR)
+    if os.path.exists(tensor_mul_vendor):
+        _prepend_env_path("ASCEND_CUSTOM_OPP_PATH", tensor_mul_vendor)
+
+    scalar_add_vendor = os.path.join(_CUSTOM_OP_BASE_DIR, "_cann_ops_scalar_add", "vendors", _CUSTOM_OP_VENDOR_DIR)
+    if os.path.exists(scalar_add_vendor):
+        _prepend_env_path("ASCEND_CUSTOM_OPP_PATH", scalar_add_vendor)
+
+    int32_abs_vendor = os.path.join(_CUSTOM_OP_BASE_DIR, "_cann_ops_int32_abs", "vendors", _CUSTOM_OP_VENDOR_DIR)
+    if os.path.exists(int32_abs_vendor):
+        _prepend_env_path("ASCEND_CUSTOM_OPP_PATH", int32_abs_vendor)
+
+    quant_ops_vendor = os.path.join(_CUSTOM_OP_BASE_DIR, "_cann_ops_quant_ops", "vendors", _CUSTOM_OP_VENDOR_DIR)
+    if os.path.exists(quant_ops_vendor):
+        _prepend_env_path("ASCEND_CUSTOM_OPP_PATH", quant_ops_vendor)
+
+    rope_cache_index_vendor = os.path.join(
+        _CUSTOM_OP_BASE_DIR, "_cann_ops_rope_cache_index", "vendors", _CUSTOM_OP_VENDOR_DIR
+    )
+    if os.path.exists(rope_cache_index_vendor):
+        _prepend_env_path("ASCEND_CUSTOM_OPP_PATH", rope_cache_index_vendor)
+
+    index_slice_vendor = os.path.join(_CUSTOM_OP_BASE_DIR, "_cann_ops_index_slice", "vendors", _CUSTOM_OP_VENDOR_DIR)
+    if os.path.exists(index_slice_vendor):
+        _prepend_env_path("ASCEND_CUSTOM_OPP_PATH", index_slice_vendor)
+
+    sigmoid_vendor = os.path.join(_CUSTOM_OP_BASE_DIR, "_cann_ops_sigmoid", "vendors", _CUSTOM_OP_VENDOR_DIR)
+    if os.path.exists(sigmoid_vendor):
+        _prepend_env_path("ASCEND_CUSTOM_OPP_PATH", sigmoid_vendor)
+
+    # PR ops-nn#9908 selects the built-in Ascend C MatMulV3 on A3.
+    # Keep only its API override here; kernels/tiling come from the installed CANN.
+    matmul_v3_vendor = os.path.join(_CUSTOM_OP_BASE_DIR, "_cann_ops_matmul_v3", "vendors", "custom_matmulv3")
+    if os.path.exists(matmul_v3_vendor):
+        _prepend_env_path("ASCEND_CUSTOM_OPP_PATH", matmul_v3_vendor)
 
     if include_vendor_lib:
         vendor_lib_path = os.path.join(vendor_path, "op_api", "lib")
@@ -682,6 +723,40 @@ def enable_custom_op():
                 "Please check the custom ops installation and environment variables.",
                 e,
             )
+    if _CUSTOM_OP_ENABLED and not hasattr(torch.ops._C_ascend, "npu_static_cast"):
+        # The small add-on preserves the installed core extension's ABI. A
+        # future full rebuild includes the same schema and skips this library.
+        static_cast_library = os.path.join(_CUSTOM_OP_BASE_DIR, "_static_cast_C.so")
+        if os.path.exists(static_cast_library):
+            torch.ops.load_library(static_cast_library)
+    if _CUSTOM_OP_ENABLED and not hasattr(torch.ops._C_ascend, "custom_tensor_mul"):
+        tensor_mul_library = os.path.join(_CUSTOM_OP_BASE_DIR, "_tensor_mul_C.so")
+        if os.path.exists(tensor_mul_library):
+            torch.ops.load_library(tensor_mul_library)
+    if _CUSTOM_OP_ENABLED and not hasattr(torch.ops._C_ascend, "custom_scalar_add"):
+        scalar_add_library = os.path.join(_CUSTOM_OP_BASE_DIR, "_scalar_add_C.so")
+        if os.path.exists(scalar_add_library):
+            torch.ops.load_library(scalar_add_library)
+    if _CUSTOM_OP_ENABLED and not hasattr(torch.ops._C_ascend, "custom_int32_abs"):
+        int32_abs_library = os.path.join(_CUSTOM_OP_BASE_DIR, "_int32_abs_C.so")
+        if os.path.exists(int32_abs_library):
+            torch.ops.load_library(int32_abs_library)
+    if _CUSTOM_OP_ENABLED and not hasattr(torch.ops._C_ascend, "custom_a3_real_div"):
+        quant_ops_library = os.path.join(_CUSTOM_OP_BASE_DIR, "_quant_ops_C.so")
+        if os.path.exists(quant_ops_library):
+            torch.ops.load_library(quant_ops_library)
+    if _CUSTOM_OP_ENABLED and not hasattr(torch.ops._C_ascend, "custom_rope_cache_index"):
+        rope_cache_index_library = os.path.join(_CUSTOM_OP_BASE_DIR, "_rope_cache_index_C.so")
+        if os.path.exists(rope_cache_index_library):
+            torch.ops.load_library(rope_cache_index_library)
+    if _CUSTOM_OP_ENABLED and not hasattr(torch.ops._C_ascend, "custom_index_slice"):
+        index_slice_library = os.path.join(_CUSTOM_OP_BASE_DIR, "_index_slice_C.so")
+        if os.path.exists(index_slice_library):
+            torch.ops.load_library(index_slice_library)
+    if _CUSTOM_OP_ENABLED and not hasattr(torch.ops._C_ascend, "custom_sigmoid"):
+        sigmoid_library = os.path.join(_CUSTOM_OP_BASE_DIR, "_sigmoid_C.so")
+        if os.path.exists(sigmoid_library):
+            torch.ops.load_library(sigmoid_library)
     return _CUSTOM_OP_ENABLED
 
 
@@ -1281,6 +1356,22 @@ def has_rope(vllm_config: VllmConfig):
         hf_config = vllm_config.model_config.hf_text_config.to_dict()
         _HAS_ROPE = "rope_parameters" in hf_config
     return _HAS_ROPE
+
+
+def super_kernel_enabled_for_kv_role(enabled: bool) -> bool:
+    """Prefill's piecewise graphs cannot optimize SuperKernel placeholders."""
+    if not enabled or os.environ.get("VLLM_SKIP_SUPER_KERNEL_SCOPE") == "1":
+        return False
+    # vLLM worker spawning does not preserve the API process environment.
+    # The Ascend init config is published in each worker and survives outside
+    # the temporary get_current_vllm_config() forward context.
+    from vllm_ascend.ascend_config import get_ascend_init_vllm_config
+
+    vllm_config = get_ascend_init_vllm_config()
+    if vllm_config is None:
+        return True
+    kv_config = vllm_config.kv_transfer_config
+    return kv_config is None or kv_config.kv_role != "kv_producer"
 
 
 @contextmanager

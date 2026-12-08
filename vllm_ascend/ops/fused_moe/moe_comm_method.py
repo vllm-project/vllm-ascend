@@ -49,6 +49,7 @@ from vllm_ascend.ops.fused_moe.token_dispatcher import (
     TokenDispatcherWithMC2,
 )
 from vllm_ascend.quantization.quant_type import QuantType
+from vllm_ascend.utils import super_kernel_enabled_for_kv_role
 
 _MoECommMethods: dict[tuple[MoECommType | None, tuple[int, ...]], MoECommMethod] = {}
 
@@ -100,7 +101,9 @@ class MoECommMethod(ABC):
         self.moe_config = moe_config
         config = get_ascend_config()
         self._enable_mlp_super_kernel_scopes = (
-            config.ascend_compilation_config.enable_super_kernel and config.multistream_overlap_shared_expert
+            config.ascend_compilation_config.enable_super_kernel
+            and config.multistream_overlap_shared_expert
+            and super_kernel_enabled_for_kv_role(True)
         )
 
         self.token_dispatcher = self._get_token_dispatcher()

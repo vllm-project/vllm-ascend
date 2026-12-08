@@ -44,7 +44,7 @@ from vllm_ascend.ops.fused_moe.shared_experts import (
     SharedExpertParallelMode,
     SubmittedSharedExpertGateUp,
 )
-from vllm_ascend.utils import super_kernel_scope, vllm_version_is
+from vllm_ascend.utils import super_kernel_enabled_for_kv_role, super_kernel_scope, vllm_version_is
 
 
 def _ascend_moe_forward_shared_sp_fake(
@@ -159,6 +159,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         self._enable_moe_super_kernel_scopes = (
             ascend_config.ascend_compilation_config.enable_super_kernel
             and ascend_config.multistream_overlap_shared_expert
+            and super_kernel_enabled_for_kv_role(True)
         )
         self._gate = gate
         self.hidden_size = moe_config.hidden_dim
@@ -660,9 +661,6 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                     router_logits=router_logits,
                     input_ids=input_ids,
                 )
-            multistream_overlap = getattr(self.ascend_shared_experts, "multistream_overlap", False)
-            if multistream_overlap:
-                torch.npu.super_kernel_scope_begin(None)
             shared_input_is_gathered = self._can_overlap_sp_shared_with(self.routed_input_transform)
             defer_shared_output_wait = self._can_overlap_sp_shared_with(self.routed_output_transform)
             prepared_shared_input = (
@@ -707,6 +705,4 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                     defer_output_wait=defer_shared_output_wait,
                     submitted_gate_up=submitted_gate_up,
                 )
-            if multistream_overlap:
-                torch.npu.super_kernel_scope_end(None)
             return shared_out, routed_out

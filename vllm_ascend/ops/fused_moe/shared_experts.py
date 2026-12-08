@@ -23,7 +23,10 @@ import torch
 import torch.nn.functional as F
 import torch_npu
 from vllm.config import get_current_vllm_config
-from vllm.distributed import tensor_model_parallel_all_gather, tensor_model_parallel_reduce_scatter
+from vllm.distributed import (
+    tensor_model_parallel_all_gather,
+    tensor_model_parallel_reduce_scatter,
+)
 from vllm.logger import logger
 from vllm.model_executor.layers.activation import (
     SiluAndMul,
@@ -35,18 +38,29 @@ from vllm.model_executor.layers.fused_moe import FusedMoEConfig, FusedMoEMethodB
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
-from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.device.hardware_profile import (
+    HardwareCapability,
+    get_current_hardware_profile,
+)
 from vllm_ascend.distributed.parallel_state import get_shared_expert_tp_group
 from vllm_ascend.lora.fused_moe import has_lora
 from vllm_ascend.ops.activation import AscendSiluAndMul
 from vllm_ascend.ops.fused_moe import moe_utils
-from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MegamoeSharedExpertFusion, MegamoeSharedWeights
+from vllm_ascend.ops.fused_moe.dataclass.fused_experts import (
+    MegamoeSharedExpertFusion,
+    MegamoeSharedWeights,
+)
 from vllm_ascend.ops.fused_moe.dataclass.shared_experts import (
     PreparedSharedExpertInput,
     RoutedMoEMilestones,
 )
 from vllm_ascend.ops.fused_moe.moe_utils import _pad_tokens_with_cat
-from vllm_ascend.ops.linear_op import SharedExpertColumnParallelOp, SharedExpertRowParallelOp
+from vllm_ascend.ops.linear_op import (
+    SharedExpertColumnParallelOp,
+    SharedExpertRowParallelOp,
+)
+from vllm_ascend.ops.sigmoid import sigmoid
+from vllm_ascend.ops.tensor_mul import tensor_mul
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import (
@@ -57,6 +71,7 @@ from vllm_ascend.utils import (
     npu_stream_switch,
     shared_expert_tp_enable,
     shared_experts_calculation_stream,
+    super_kernel_enabled_for_kv_role,
     super_kernel_scope,
 )
 
@@ -165,6 +180,7 @@ class AscendSharedExperts:
         self._enable_moe_super_kernel_scopes = (
             ascend_config.ascend_compilation_config.enable_super_kernel
             and ascend_config.multistream_overlap_shared_expert
+            and super_kernel_enabled_for_kv_role(True)
         )
         self.multistream_overlap = ascend_config.multistream_overlap_shared_expert
         self.weights_replicated = ascend_config.enable_shared_expert_dp
@@ -817,7 +833,7 @@ class AscendSharedExperts:
         # Qwen3-Next specific gating mechanism
         if hasattr(self.layer, "expert_gate") and self.layer.expert_gate is not None:
             gate_out, _ = self.layer.expert_gate(hidden_states)  # type: ignore
-            shared_out = F.sigmoid(gate_out) * shared_out
+            shared_out = tensor_mul(sigmoid(gate_out), shared_out)
         return shared_out
 
     def parallel_mode(self) -> SharedExpertParallelMode:
@@ -1271,7 +1287,9 @@ class AscendSharedExperts:
             return False
 
         # Lazy import: the quantization module imports routed/shared MoE code.
-        from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
+        from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import (
+            AscendW8A8MXFP8DynamicLinearMethod,
+        )
 
         down_proj = self.layer.down_proj
         scheme = getattr(getattr(down_proj, "quant_method", None), "quant_method", None)

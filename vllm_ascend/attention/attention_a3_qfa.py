@@ -32,6 +32,8 @@ from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackendImpl,
     AscendMetadata,
 )
+from vllm_ascend.ops.a3_quant_ops import clip, real_div, round_even, transpose_descale
+from vllm_ascend.ops.static_cast import static_cast
 from vllm_ascend.utils import logger
 
 if TYPE_CHECKING:
@@ -60,6 +62,7 @@ def qfa_int8_packet_section_sizes(num_kv_heads: int, block_size: int, head_dim: 
     kv_elems = num_kv_heads * block_size * head_dim
     kd_elems = num_kv_heads * block_size
     return kv_elems, kd_elems, kv_elems
+
 
 def qfa_int8_page_size_bytes(num_kv_heads: int, block_size: int, head_dim: int) -> int:
     """Bytes per paged packet: K + V INT8 payloads plus the FP32 K descale."""
@@ -231,8 +234,8 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         lengths = cache.get("lengths")
         if lengths is None:
             lengths = (
-                attn_metadata.query_start_loc_gpu.clamp(min=0, max=num_tokens).cummax(dim=0).values.to(torch.int32),
-                attn_metadata.seq_lens_gpu.clamp(min=1).to(torch.int32),
+                clip(attn_metadata.query_start_loc_gpu, min=0, max=num_tokens).cummax(dim=0).values.to(torch.int32),
+                clip(attn_metadata.seq_lens_gpu, min=1).to(torch.int32),
             )
             cache["lengths"] = lengths
         return lengths
@@ -302,7 +305,7 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         cache = self._step_cache(attn_metadata)
         slot_index = cache.get("slot_index")
         if slot_index is None:
-            safe = slot_mapping.to(torch.long).clamp(min=0)
+            safe = clip(slot_mapping.to(torch.long), min=0)
             block_size = self._kernel_block_size()
             slot_index = (safe // block_size, safe % block_size)
             cache["slot_index"] = slot_index
@@ -346,8 +349,8 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         # V static per-head scale: the calibrated fa_v.scale channel
         # (layer.v_cache_scale, ones fallback for uncalibrated weights).
         v_scale = self._layer_v_scale(attn_metadata)
-        v_int8 = torch.clamp(
-            torch.round(value[:num_actual_tokens].float() / v_scale.view(1, -1, 1)),
+        v_int8 = clip(
+            round_even(real_div(static_cast(value[:num_actual_tokens], torch.float32), v_scale.view(1, -1, 1))),
             -QFA_INT8_SCALE_LEVEL,
             QFA_INT8_SCALE_LEVEL,
         ).to(torch.int8)
@@ -438,7 +441,7 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         from cann_ops_transformer.ops import quant_flash_attn
 
         q_int8, q_descale = torch_npu.npu_dynamic_quant(query[:num_tokens], dst_type=torch.int8)
-        q_descale_nt = q_descale.t().contiguous()  # NT: (Q_N, Q_T)
+        q_descale_nt = transpose_descale(q_descale)  # NT: (Q_N, Q_T)
 
         v_scale = self._layer_v_scale(attn_metadata)
         # Cached capture-safe constant: torch.tensor(..., device=npu) is a
@@ -454,9 +457,7 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         seqused_kv = seqused_kv[:batch_size]
         # The metadata op and the main call must see the same geometry
         # (lengths, heads, mask, layouts); both consume these slices.
-        paged_metadata = self._step_paged_metadata(
-            attn_metadata, cu_seqlens_q, seqused_kv, max_seqlen_q, mask_mode
-        )
+        paged_metadata = self._step_paged_metadata(attn_metadata, cu_seqlens_q, seqused_kv, max_seqlen_q, mask_mode)
 
         attn_out, _ = quant_flash_attn(
             q_int8,

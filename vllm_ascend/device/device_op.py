@@ -1139,8 +1139,11 @@ class BaseDeviceAdaptor:
 
     @staticmethod
     def npu_moe_token_unpermute(permuted_tokens, sorted_indices, probs):
+        # Delay utils-dependent custom-op imports until device setup is complete.
+        from vllm_ascend.ops.int32_abs import int32_abs
+
         return torch_npu.npu_moe_token_unpermute(
-            permuted_tokens=permuted_tokens, sorted_indices=torch.abs(sorted_indices), probs=probs
+            permuted_tokens=permuted_tokens, sorted_indices=int32_abs(sorted_indices), probs=probs
         )
 
     @staticmethod

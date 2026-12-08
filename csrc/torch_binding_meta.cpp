@@ -1760,6 +1760,48 @@ void npu_indexer_region_score_ids_out_meta(
     }
 }
 
+at::Tensor npu_bf16_to_fp32_static_cast_meta(const at::Tensor& x)
+{
+    TORCH_CHECK(x.dtype() == at::kBFloat16,
+                "bf16_to_fp32_static_cast expects a BF16 input.");
+    return at::empty_symint(x.sym_sizes(), x.options().dtype(at::kFloat));
+}
+
+at::Tensor npu_fp32_to_fp16_static_cast_meta(const at::Tensor& x)
+{
+    TORCH_CHECK(x.dtype() == at::kFloat,
+                "fp32_to_fp16_static_cast expects an FP32 input.");
+    return at::empty_symint(x.sym_sizes(), x.options().dtype(at::kHalf));
+}
+
+at::Tensor npu_bf16_to_fp16_static_cast_meta(const at::Tensor& x)
+{
+    TORCH_CHECK(x.dtype() == at::kBFloat16,
+                "bf16_to_fp16_static_cast expects a BF16 input.");
+    return at::empty_symint(x.sym_sizes(), x.options().dtype(at::kHalf));
+}
+
+at::Tensor npu_static_cast_meta(
+    const at::Tensor& x,
+    c10::string_view input_dtype,
+    c10::string_view output_dtype)
+{
+    const bool bf16_to_fp32 = input_dtype == "bfloat16" && output_dtype == "float32";
+    const bool fp32_to_bf16 = input_dtype == "float32" && output_dtype == "bfloat16";
+    const bool fp32_to_fp16 = input_dtype == "float32" && output_dtype == "float16";
+    const bool bf16_to_fp16 = input_dtype == "bfloat16" && output_dtype == "float16";
+    TORCH_CHECK(bf16_to_fp32 || fp32_to_bf16 || fp32_to_fp16 || bf16_to_fp16,
+                "npu_static_cast does not support the requested dtype pair.");
+    TORCH_CHECK((input_dtype == "bfloat16" && x.dtype() == at::kBFloat16) ||
+                    (input_dtype == "float32" && x.dtype() == at::kFloat),
+                "npu_static_cast input_dtype does not match tensor dtype.");
+    const auto output_type = output_dtype == "float32" ? at::kFloat
+        : output_dtype == "bfloat16"                   ? at::kBFloat16
+                                                        : at::kHalf;
+    return at::empty_symint(x.sym_sizes(), x.options().dtype(output_type));
+}
+
+
 } // namespace meta
 } // namespace vllm_ascend
 
@@ -1784,6 +1826,7 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
 // Pybind on other platform
 namespace {
 TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
+    ops.impl("npu_static_cast", &vllm_ascend::meta::npu_static_cast_meta);
     ops.impl("get_physical_device_id", &vllm_ascend::meta::get_physical_device_id_meta);
     //Gemma rmsnorm meta implementation
     ops.impl("npu_gemma_rms_norm", &vllm_ascend::meta::npu_gemma_rms_norm_meta);

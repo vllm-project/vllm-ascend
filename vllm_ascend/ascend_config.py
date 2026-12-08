@@ -2193,6 +2193,11 @@ def clear_ascend_config():
     clear_enable_sp()
 
 
+def get_ascend_init_vllm_config():
+    """Return the config used to initialize this worker, even outside forward context."""
+    return _INIT_VLLM_CONFIG
+
+
 def get_ascend_config():
     global _ASCEND_CONFIG
     if _ASCEND_CONFIG is None or not _is_ascend_config_initialized(_ASCEND_CONFIG):

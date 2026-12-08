@@ -29,7 +29,14 @@ def _wrap_capture(
             return capture(self, create_forward_fn, *args, **kwargs)
         config = get_ascend_config().ascend_compilation_config
         manager_name = type(self).__name__
-        if not config.enable_static_kernel or config.enable_npugraph_ex:
+        kv_transfer = self.vllm_config.kv_transfer_config
+        nested_qfa = (
+            config.enable_npugraph_ex
+            and self.vllm_config.cache_config.cache_dtype == "int8_qfa"
+            and kv_transfer is not None
+            and kv_transfer.kv_role == "kv_consumer"
+        )
+        if not config.enable_static_kernel or (config.enable_npugraph_ex and not nested_qfa):
             logger.debug(
                 "Skipping static kernel warmup for %s: static_kernel=%s, npugraph_ex=%s",
                 manager_name,
@@ -46,7 +53,13 @@ def _wrap_capture(
             def forward(mode: CUDAGraphMode) -> None:
                 if mode == CUDAGraphMode.NONE:
                     logger.debug("Static kernel warmup started: manager=%s, descriptor=%s", manager_name, desc)
-                    prepare_static_kernels(forward_fn, config)
+                    if nested_qfa:
+                        from vllm_ascend.ops.a3_qfa_static_warmup import prepare_qfa_quant_static_ops
+
+                        prepare_qfa_quant_static_ops(self.vllm_config, config, desc.num_tokens, desc.num_reqs)
+                        forward_fn(mode)
+                    else:
+                        prepare_static_kernels(forward_fn, config)
                     logger.debug(
                         "Static kernel warmup finished: manager=%s, descriptor=%s",
                         manager_name,

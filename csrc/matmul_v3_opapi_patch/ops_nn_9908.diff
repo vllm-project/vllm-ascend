@@ -1,0 +1,66 @@
+diff --git a/matmul/common/op_host/op_api/batch_matmul_util.cpp b/matmul/common/op_host/op_api/batch_matmul_util.cpp
+index 7c6620b55cc2a20b8e2ccd5c5d9c13138f28536b..0be9b9965890b738032bfa5afeac6f72519225d0 100644
+--- a/matmul/common/op_host/op_api/batch_matmul_util.cpp
++++ b/matmul/common/op_host/op_api/batch_matmul_util.cpp
+@@ -221,7 +221,7 @@ static bool CheckAscendCScenario(
+         return true;
+     }
+     auto npuArch = op::GetCurrentPlatformInfo().GetCurNpuArch();
+-    if (IsNpuArch3510Series()) {
++    if (IsAlwaysUseMatMulV3()) {
+         return true;
+     }
+     if ((npuArch != NpuArch::DAV_2201) ||
+diff --git a/matmul/common/op_host/op_api/cube_util.h b/matmul/common/op_host/op_api/cube_util.h
+index d5702ab9e13c21ffe3f5c90d902fd47d69ede844..a9778da977c91b67e3b1b1747153f2bd739c7ae8 100644
+--- a/matmul/common/op_host/op_api/cube_util.h
++++ b/matmul/common/op_host/op_api/cube_util.h
+@@ -54,6 +54,17 @@ inline bool IsNpuArch3510Series() {
+     return (npuArch == NpuArch::DAV_3510);
+ }
+
++inline bool IsSocAscend910_93()
++{
++    return op::GetCurrentPlatformInfo().GetSocVersion() == op::SocVersion::ASCEND910_93;
++}
++
++// 这些平台上 MatMulV2 全量切到 MatMulV3，不再走 shape 白名单
++inline bool IsAlwaysUseMatMulV3()
++{
++    return IsNpuArch3510Series() || IsSocAscend910_93();
++}
++
+ // 检查针对x芯片，cube算子是否支持FP32
+ inline bool IsCubeSupportFp32() {
+     auto npuArch = op::GetCurrentPlatformInfo().GetCurNpuArch();
+diff --git a/matmul/common/op_host/op_api/matmul_util.cpp b/matmul/common/op_host/op_api/matmul_util.cpp
+index a64b05b2afb662d0c0ad79593a6360b039a2104c..414ac73038f3b7c57f1609d3ceb226e3f86d4311 100644
+--- a/matmul/common/op_host/op_api/matmul_util.cpp
++++ b/matmul/common/op_host/op_api/matmul_util.cpp
+@@ -401,7 +401,7 @@ static bool CheckAscendCScenario(
+         OP_LOGI("Not mat_mul_v3 case for unsupported npu arch or unsupported Format.");
+         return false;
+     }
+-    bool alwaysUseV3 = IsNpuArch3510Series();
++    bool alwaysUseV3 = IsAlwaysUseMatMulV3();
+     return (
+         alwaysUseV3 ||
+         Ops::NN::MmCheckHitV3Shape(
+@@ -524,7 +524,7 @@ static const aclTensor* GetMatMulOp(const aclTensor* x1, const aclTensor* x2, co
+         (CheckMMV3NzNzNdSupport(mmOpInfo) && CheckSupportInfoFormatNzNzNd(mmOpInfo)) || matmul16In32OutForA2) {
+         OP_LOGI("Hit matmul_v3 scenario.");
+
+-        if ((enable16In32Out && IsNpuArch3510Series())) {
++        if ((enable16In32Out && IsAlwaysUseMatMulV3())) {
+             const aclTensor* mmOut =
+                 l0op::MatMulV3NdFp162Fp32(x1, x2, bias, transposeX1, transposeX2, offsetX, opImplModeEnum, executor);
+             return mmOut;
+@@ -1903,7 +1903,7 @@ bool IsSplitk(const TensorInfo* self, const TensorInfo* mat2)
+ bool IsFormatSupportNd(const aclTensor* self, const aclTensor* mat2)
+ {
+     auto npuArch = op::GetCurrentPlatformInfo().GetCurNpuArch();
+-    if (IsNpuArch3510Series()) {
++    if (IsAlwaysUseMatMulV3()) {
+         return true;
+     }
+     if (npuArch != NpuArch::DAV_2201) {

@@ -22,7 +22,7 @@ from vllm.platforms import current_platform
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 
-from ..utils import super_kernel_scope, use_updatable_graph, weak_ref_tensors
+from ..utils import super_kernel_enabled_for_kv_role, super_kernel_scope, use_updatable_graph, weak_ref_tensors
 from .updatable_graph import (
     ContextSource,
     SharedSource,
@@ -113,7 +113,9 @@ class ACLGraphWrapper:
         assert self.runtime_mode != CUDAGraphMode.NONE
 
         self.compilation_config = vllm_config.compilation_config
-        self.enable_super_kernel = get_ascend_config().ascend_compilation_config.enable_super_kernel
+        self.enable_super_kernel = super_kernel_enabled_for_kv_role(
+            get_ascend_config().ascend_compilation_config.enable_super_kernel
+        )
 
         self.first_run_finished = False
         self.is_debugging_mode = envs.VLLM_LOGGING_LEVEL == "DEBUG"

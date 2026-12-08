@@ -24,9 +24,18 @@ import torch
 from vllm.config import VllmConfig
 from vllm.distributed import tensor_model_parallel_all_gather
 from vllm.distributed.parallel_state import get_pp_group
-from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import QwenGatedDeltaNetAttention as _GDNBaseCls
-from vllm.model_executor.models.qwen3_5 import Qwen3_5DecoderLayer, Qwen3_5ForCausalLM, Qwen3_5MoeForCausalLM
-from vllm.model_executor.models.qwen3_next import Qwen3NextAttention, Qwen3NextSparseMoeBlock
+from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
+    QwenGatedDeltaNetAttention as _GDNBaseCls,
+)
+from vllm.model_executor.models.qwen3_5 import (
+    Qwen3_5DecoderLayer,
+    Qwen3_5ForCausalLM,
+    Qwen3_5MoeForCausalLM,
+)
+from vllm.model_executor.models.qwen3_next import (
+    Qwen3NextAttention,
+    Qwen3NextSparseMoeBlock,
+)
 
 try:
     from vllm.model_executor.models.qwen3_5_mtp import Qwen3_5MultiTokenPredictor
@@ -36,15 +45,29 @@ except ImportError:
     IntermediateTensors = None
 from vllm.model_executor.models.qwen3_next import Qwen3NextForCausalLM
 
-from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention, initialize_packed_conv_weight
-from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter
+from vllm_ascend.attention.gdn import (
+    AscendGatedDeltaNetAttention,
+    initialize_packed_conv_weight,
+)
+from vllm_ascend.device.hardware_profile import (
+    HardwareCapability,
+    get_current_hardware_profile,
+)
+from vllm_ascend.models.common.ops.sequence_parallel import (
+    sp_all_gather,
+    sp_reduce_scatter,
+)
 from vllm_ascend.models.qwen_gdn_recoverssm import (
     _uses_gdn_recoverssm,
     gdn_mamba_state_dtype_from_config,
     gdn_mamba_state_shape_from_config,
 )
 from vllm_ascend.ops.gdn_checkpoint import initialize_gdn_checkpoints
+from vllm_ascend.ops.rope_cache_index import rope_cache_index
+from vllm_ascend.ops.scalar_add import scalar_add
+from vllm_ascend.ops.sigmoid import sigmoid
+from vllm_ascend.ops.static_cast import static_cast
+from vllm_ascend.ops.tensor_mul import tensor_mul
 
 _GDN_PATCH_TARGET = _GDNBaseCls
 _GDN_ORIGINAL_INIT = _GDN_PATCH_TARGET.__init__
@@ -137,16 +160,17 @@ class AscendQwen3NextAttention(Qwen3NextAttention):
             # MRV2 MTP uses 1D text positions; the fused kernel reads three planes.
             if positions.ndim == 1:
                 positions = positions.unsqueeze(0).expand(3, -1)
-            cos_sin = self.rotary_emb.cos_sin_cache[positions]
+            # AscendC row gather replaces the ACLNN Index cache lookup.
+            cos_sin = rope_cache_index(self.rotary_emb.cos_sin_cache, positions)
             if cos_sin.device != qkv.device:
                 cos_sin = cos_sin.to(qkv.device)
             if cos_sin.dtype != qkv.dtype:
-                cos_sin = cos_sin.to(qkv.dtype)
+                cos_sin = static_cast(cos_sin, qkv.dtype)
 
             q, k, v, gate = torch.ops.vllm.triton_split_qkv_rmsnorm_mrope(
                 qkv=qkv,
-                q_weight=1.0 + self.q_norm.weight,
-                k_weight=1.0 + self.k_norm.weight,
+                q_weight=scalar_add(self.q_norm.weight, 1.0),
+                k_weight=scalar_add(self.k_norm.weight, 1.0),
                 cos_sin=cos_sin,
                 num_q_heads=self.num_heads,
                 num_kv_heads=self.num_kv_heads,
@@ -176,8 +200,8 @@ class AscendQwen3NextAttention(Qwen3NextAttention):
         attn_output = self.attn(q, k, v)
 
         if self.attn_output_gate:
-            gate = torch.sigmoid(gate)
-            attn_output = attn_output * gate
+            gate = sigmoid(gate)
+            attn_output = tensor_mul(attn_output, gate)
 
         out, _ = self.o_proj(attn_output)
         if output is not None:
@@ -248,9 +272,9 @@ class AscendQwen3_5DecoderLayer(Qwen3_5DecoderLayer):
 
         if self.layer_scale:
             if len(hidden_states.shape) == 2:
-                hidden_states = hidden_states * (self.attn_layer_scale.to(hidden_states.dtype)[0] + 1)
+                hidden_states = hidden_states * scalar_add(self.attn_layer_scale.to(hidden_states.dtype)[0], 1.0)
             else:
-                hidden_states = hidden_states * (self.attn_layer_scale.to(hidden_states.dtype) + 1)
+                hidden_states = hidden_states * scalar_add(self.attn_layer_scale.to(hidden_states.dtype), 1.0)
 
         if use_sp:
             hidden_states = sp_reduce_scatter(hidden_states)
@@ -270,12 +294,12 @@ class AscendQwen3_5DecoderLayer(Qwen3_5DecoderLayer):
 
         if self.layer_scale:
             if len(hidden_states.shape) == 2:
-                hidden_states = hidden_states * (self.ffn_layer_scale.to(hidden_states.dtype)[0] + 1)
+                hidden_states = hidden_states * scalar_add(self.ffn_layer_scale.to(hidden_states.dtype)[0], 1.0)
             else:
                 assert len(hidden_states.shape) == len(self.ffn_layer_scale.shape), (
                     f"shape must be the same {len(hidden_states.shape)}, {len(self.ffn_layer_scale.shape)}"
                 )
-                hidden_states = hidden_states * (self.ffn_layer_scale.to(hidden_states.dtype) + 1)
+                hidden_states = hidden_states * scalar_add(self.ffn_layer_scale.to(hidden_states.dtype), 1.0)
 
         return hidden_states, residual
 

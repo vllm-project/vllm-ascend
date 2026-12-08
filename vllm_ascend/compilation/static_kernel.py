@@ -21,7 +21,6 @@ logger = logging.getLogger(__name__)
 STATIC_KERNEL_BLACKLIST = (
     "TopKV2",  # minimax-m3 910C
     "GenericBlockSparseAttention",  # minimax-m3 910C
-    "QuantBatchMatmulV3",  # glm5.2 910C
     "TransposeQuantBatchMatMul",  # dsv4 950
     "QuantLightningIndexer",  # glm5.2 950
     "PoolKeyIndexer",  # glm5.3-flash
