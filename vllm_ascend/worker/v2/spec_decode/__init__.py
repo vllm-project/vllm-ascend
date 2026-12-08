@@ -28,6 +28,14 @@ from vllm.utils.import_utils import resolve_obj_by_qualname
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.states import RequestState
 
+
+def requires_producer_draft_dp_agreement(config: VllmConfig) -> bool:
+    """Use draft configuration so PP stages without a local drafter agree too."""
+    spec = getattr(config, "speculative_config", None)
+    draft = getattr(spec, "draft_model_config", None)
+    return getattr(getattr(draft, "hf_config", None), "model_type", None) == "qwen4_exp_mtp"
+
+
 _NGRAM_SPECULATOR_QUALNAME = "vllm.v1.worker.gpu.spec_decode.ngram.speculator.NgramGPUSpeculator"
 
 _UPSTREAM_TO_ASCEND_SPECULATOR: dict[str, str] = {
