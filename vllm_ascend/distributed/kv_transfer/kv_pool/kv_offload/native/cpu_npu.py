@@ -33,10 +33,21 @@ from vllm_ascend.utils import vllm_version_is
 # module (not `from`, which the broken-import scanner would annotate on one lane).
 if vllm_version_is("0.34.0"):
     import vllm.v1.kv_offload.cpu.gpu_worker as _cpu_offload_worker
+
+    compute_sub_block_ptrs = _cpu_offload_worker.compute_sub_block_ptrs
 else:
     import vllm.v1.kv_offload.cpu.worker as _cpu_offload_worker
 
-compute_sub_block_ptrs = _cpu_offload_worker.compute_sub_block_ptrs
+    def compute_sub_block_ptrs(block_ids, blocks_per_chunk, output, tensor, skip_count=0):
+        # vLLM main describes tensor rows with TensorRows instead of a Tensor.
+        return _cpu_offload_worker.compute_sub_block_ptrs(
+            block_ids,
+            blocks_per_chunk,
+            output,
+            _cpu_offload_worker.TensorRows.of(tensor),
+            skip_count,
+        )
+
 
 if TYPE_CHECKING:
     from vllm.v1.kv_offload.base import DevicePointers
