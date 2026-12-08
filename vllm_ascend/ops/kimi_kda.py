@@ -17,7 +17,6 @@ from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
 )
-from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
 from vllm.model_executor.layers.quantization.modelopt import ModelOptMixedPrecisionConfig
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.utils import replace_parameter
@@ -113,8 +112,6 @@ class _KDAAlignedBFGLinearMethod(AscendUnquantizedLinearMethod):
 class _KDAFusedBFGLinear(MergedColumnParallelLinear):
     """Pack beta, an offline-composed F projection, and the output gate."""
 
-    quant_method: QuantizeMethodBase
-
     def __init__(
         self,
         hidden_size: int,
@@ -153,11 +150,8 @@ class _KDAFusedBFGLinear(MergedColumnParallelLinear):
             )
         if self.tp_size != tp_size:
             raise ValueError(f"KDA fused BFG TP mismatch: layer={self.tp_size}, attention={tp_size}")
-        if (
-            type(self.quant_method) is AscendUnquantizedLinearMethod
-            and self.weight.dtype == torch.bfloat16
-            and get_ascend_config().weight_nz_mode != 0
-        ):
+        # The mixed projection path already requires FLOAT gate shards.
+        if self.weight.dtype == torch.bfloat16 and get_ascend_config().weight_nz_mode != 0:
             self.quant_method = _KDAAlignedBFGLinearMethod(self.weight.shape[0])
         local_projection_size = projection_size // tp_size
         self.f_a_weight = nn.Parameter(
