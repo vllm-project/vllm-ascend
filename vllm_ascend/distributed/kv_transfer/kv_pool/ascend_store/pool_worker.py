@@ -708,6 +708,25 @@ class BaseKVPoolWorker(ABC):
         self.group_cache_entry_segments[group_id] = group_cache_entry_segments
         self.group_num_layers[group_id] = len(layer_names_by_physical)
 
+    def _include_registration_range(
+        self, regions: dict[int, tuple[int, int]], cache: torch.Tensor, address: int, size: int
+    ) -> None:
+        start, end = address, address + size
+        alignment = getattr(type(self.m_store), "direct_registration_alignment", None)
+        if self._transfer_layout is not None and isinstance(alignment, int):
+            # The transport registers whole pages. PyTorch storage bounds establish
+            # ownership, including when several layer views share one allocation.
+            owner = cache.untyped_storage()
+            storage_key = owner.data_ptr()
+            start -= start % alignment
+            end += (-end) % alignment
+            if size <= 0 or start < storage_key or end > storage_key + owner.nbytes():
+                raise ValueError("Aligned HiSparse registration exceeds the owning cache storage")
+        else:
+            storage_key = self._get_storage_key(cache)
+        old_start, old_end = regions.get(storage_key, (start, end))
+        regions[storage_key] = (min(old_start, start), max(old_end, end))
+
     def _align_kv_ptrs(self, registered_regions: dict[int, tuple[int, int]]):
         """
         In hybrid scenario, where a KVCacheTensor is shared by multiple layers,
@@ -719,6 +738,12 @@ class BaseKVPoolWorker(ABC):
         if not self.use_hybrid:
             return
         alignment = DEVICE_BUFFER_ALIGNMENT
+        if (
+            self._transfer_layout is not None
+            and getattr(type(self.m_store), "direct_registration_alignment", None) == alignment
+        ):
+            # _include_registration_range already aligned both ends within the owning storage.
+            return
         for storage_key in registered_regions:
             if self._transfer_layout is not None and storage_key in self._transfer_layout.host_storage_base_ptrs:
                 continue
@@ -844,14 +869,7 @@ class BaseKVPoolWorker(ABC):
                 if not isinstance(region_len, int):
                     region_len = 0
                 self.kv_caches_base_addr.append(base_addr)
-                storage_key = self._get_storage_key(cache)
-                start = base_addr
-                end = base_addr + region_len
-                if storage_key in registered_regions:
-                    old_start, old_end = registered_regions[storage_key]
-                    registered_regions[storage_key] = (min(old_start, start), max(old_end, end))
-                else:
-                    registered_regions[storage_key] = (start, end)
+                self._include_registration_range(registered_regions, cache, base_addr, region_len)
 
         self._align_kv_ptrs(registered_regions)
 

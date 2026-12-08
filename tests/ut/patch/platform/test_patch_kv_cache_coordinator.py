@@ -162,7 +162,7 @@ def _make_coordinator(
     # get_kv_cache_config_from_groups builder in real engine startup.
     kv_cache_config.kv_transfer_config = kv_transfer_config
     coordinator_options: dict[str, Any] = (
-        {"use_eagle": use_eagle}
+        {"use_eagle": use_eagle, "pcp_world_size": 1}
         if vllm_version_is("0.34.0")
         else {"max_in_flight_tokens": 4096, "num_hash_lookahead_tokens": int(use_eagle)}
     )
@@ -172,7 +172,6 @@ def _make_coordinator(
         enable_caching=True,
         enable_kv_cache_events=False,
         dcp_world_size=1,
-        pcp_world_size=1,
         hash_block_size=HASH_BLOCK_SIZE,
         scheduler_block_size=HASH_BLOCK_SIZE,
         **coordinator_options,
@@ -273,13 +272,14 @@ def test_lookahead_hash_preserves_hybrid_mtp_hit(num_pages):
     init_none_hash(sha256)
     config = _hybrid_config(retention_interval=0)
     config.num_blocks = 16
+    core_options: dict[str, Any] = {}
     if vllm_version_is("0.34.0"):
         config.kv_cache_groups = [
             KVCacheGroupSpec(["target", "draft"], FA_SPEC, is_eagle_group=True),
             KVCacheGroupSpec(["state"], replace(MAMBA_SPEC, block_size=HASH_BLOCK_SIZE)),
         ]
+        core_options = {"use_eagle": False, "pcp_world_size": 1}
     config.kv_transfer_config = _kv_transfer_config(is_kv_producer=True, is_kv_consumer=True)
-    core_options: dict[str, Any] = {"use_eagle": False} if vllm_version_is("0.34.0") else {}
     coordinator = AscendHybridKVCacheCoordinator(
         config,
         max_model_len=1024,
@@ -287,7 +287,6 @@ def test_lookahead_hash_preserves_hybrid_mtp_hit(num_pages):
         enable_caching=True,
         enable_kv_cache_events=False,
         dcp_world_size=1,
-        pcp_world_size=1,
         scheduler_block_size=HASH_BLOCK_SIZE,
         hash_block_size=HASH_BLOCK_SIZE,
         num_hash_lookahead_tokens=1,

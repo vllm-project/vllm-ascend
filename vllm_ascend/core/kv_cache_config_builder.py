@@ -16,7 +16,6 @@ from dataclasses import dataclass, field, fields, replace
 from vllm.config import VllmConfig
 from vllm.v1.core.kv_cache_planning import (
     DefaultKVCacheConfigBuilder,
-    may_override_num_blocks,
     unify_hybrid_kv_cache_specs,
 )
 from vllm.v1.core.kv_cache_planning import (
@@ -41,6 +40,7 @@ from vllm_ascend.core.kv_cache_compat import (
     get_group_layer_layouts,
     legacy_group_view,
 )
+from vllm_ascend.core.kv_cache_interface import may_override_num_blocks
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
     get_cache_reuse_policy,
     get_layerwise_offload_config,
@@ -224,10 +224,10 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
 
     def get_kv_cache_config_from_groups(self, vllm_config, kv_cache_groups, num_blocks) -> KVCacheConfig:
         host_pool_plan: AbstractContextManager[None] = nullcontext()
-        if vllm_config.attention_config.hisparse_config is not None:
+        attention = getattr(vllm_config, "attention_config", None)
+        if getattr(attention, "hisparse_config", None) is not None:
             from vllm_ascend.hisparse.host_pool import plan_shared_host_pool
 
-            # TODO: Support a shared HiSparse Host pool across TP ranks with AscendStore.
             host_pool_plan = plan_shared_host_pool(vllm_config.kv_transfer_config)
         with host_pool_plan:
             if vllm_version_is("0.34.0"):

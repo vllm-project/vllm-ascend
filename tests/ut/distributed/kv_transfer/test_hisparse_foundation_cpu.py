@@ -13,6 +13,7 @@ from types import SimpleNamespace as NS
 import pytest
 import torch
 
+from tests.ut.kvpp_utils import make_layer_cache_configs
 from tests.ut.model_executor.warmup.helpers import make_mock_vllm_config, make_registry
 
 pytest.importorskip("vllm.v1.hisparse.backend")
@@ -29,7 +30,6 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.attention import sfa_hisparse
 from vllm_ascend.attention.indexer import AscendHiSparseIndexerBackend
 from vllm_ascend.attention.sfa_hisparse import (
@@ -38,7 +38,7 @@ from vllm_ascend.attention.sfa_hisparse import (
     finish_hisparse_kv_update,
 )
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
-from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts, get_group_layout
+from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts, get_group_layout, register_all_kvcache_specs
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec, register_ascend_kv_cache_specs
 from vllm_ascend.hisparse import cache_ops as hisparse_ops
 from vllm_ascend.hisparse import host_pool
@@ -59,9 +59,9 @@ from vllm_ascend.utils import vllm_version_is
 
 if vllm_version_is("0.34.0"):
     from vllm.v1 import kv_cache_spec_registry
-    from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
     from vllm.v1.kv_cache_interface import HiSparseHotSpec, HiSparseResidentSpec
 else:
+    from vllm.v1.core.kv_cache_planning import _get_kv_cache_bytes_per_block
     from vllm.v1.kv_cache_interface import HiSparseHotPageSpec as HiSparseHotSpec
     from vllm.v1.kv_cache_interface import HiSparsePageSpec as HiSparseResidentSpec
 
@@ -707,7 +707,7 @@ def test_c8_subpage_alignment_rules(indexer_spec):
         dtype=torch.float8_e4m3fn,
         cache_role=SparseCacheRole.SPARSE,
     )
-    hot_args = {"blocks_per_request": 1} if vllm_version_is("0.34.0") else {}
+    hot_options = {"blocks_per_request": 1} if vllm_version_is("0.34.0") else {}
     specs: dict[str, KVCacheSpec] = {
         "c8_indexer": c8_indexer,
         "non_sparse": replace(base_mla, cache_role=SparseCacheRole.INDEXER),
@@ -721,8 +721,8 @@ def test_c8_subpage_alignment_rules(indexer_spec):
         "resident_128": HiSparseResidentSpec(block_size=128, page_size=128 * C8_ROW_BYTES),
         "resident_24": HiSparseResidentSpec(block_size=24, page_size=24 * C8_ROW_BYTES),
         "resident_8": HiSparseResidentSpec(block_size=8, page_size=8 * C8_ROW_BYTES),
-        "hot_64": HiSparseHotSpec(block_size=64, page_size=64 * C8_ROW_BYTES, **hot_args),
-        "hot_8": HiSparseHotSpec(block_size=8, page_size=8 * C8_ROW_BYTES, **hot_args),
+        "hot_64": HiSparseHotSpec(block_size=64, page_size=64 * C8_ROW_BYTES, **hot_options),
+        "hot_8": HiSparseHotSpec(block_size=8, page_size=8 * C8_ROW_BYTES, **hot_options),
     }
     result = align_hisparse_indexer_specs(specs, packed_row_bytes=C8_ROW_BYTES)
     assert result["c8_indexer"].get_block_stride_alignment() == 128
@@ -798,6 +798,7 @@ def test_resolve_ascend_hisparse_specs_syncs_aligned_layer_configs(monkeypatch, 
 def registered_kv_cache_specs():
     """Register Core and Ascend KVCacheSpecs and restore global registries on exit."""
     if not vllm_version_is("0.34.0"):
+        # The main planner uses the manager in each layer config.
         yield
         return
     spec_registry = dict(kv_cache_spec_registry._REGISTRY_KVCACHESPEC_LIST)
@@ -876,25 +877,30 @@ def _plan_hisparse_c8_allocation(monkeypatch, *, block_size: int, num_layers: in
     backend = NS(get_supported_kernel_block_sizes=lambda _spec=None: [block_size])
     attn_layers = {name: NS(get_attn_backend=lambda: backend) for name in raw_specs}
 
+    available_memory = 64 * 1024 * 1024
+    host_budget = 64 * num_layers * block_size * C8_ROW_BYTES
     if vllm_version_is("0.34.0"):
         resolved = resolve_hisparse_specs(vllm_config, raw_specs, attn_layers)
         aligned = align_hisparse_indexer_specs(resolved, packed_row_bytes=C8_ROW_BYTES)
         groups = get_hisparse_kv_cache_groups(vllm_config, aligned)
+        assert groups is not None
+        kv_cache_config = get_hisparse_kv_cache_config(
+            vllm_config, groups, available_memory=available_memory, host_budget=host_budget
+        )
     else:
-        configs = resolve_hisparse_specs(vllm_config, make_layer_cache_configs(raw_specs), attn_layers)
+        layer_configs = resolve_hisparse_specs(vllm_config, make_layer_cache_configs(raw_specs), attn_layers)
         aligned = align_hisparse_indexer_specs(
-            {name: config.spec for name, config in configs.items()}, packed_row_bytes=C8_ROW_BYTES
+            {name: config.spec for name, config in layer_configs.items()}, packed_row_bytes=C8_ROW_BYTES
         )
         groups = get_hisparse_kv_cache_groups(
-            vllm_config, {name: replace(config, spec=aligned[name]) for name, config in configs.items()}
+            vllm_config, {name: replace(config, spec=aligned[name]) for name, config in layer_configs.items()}
         )
-    assert groups is not None
-    kv_cache_config = get_hisparse_kv_cache_config(
-        vllm_config,
-        groups,
-        available_memory=64 * 1024 * 1024,
-        host_budget=64 * num_layers * block_size * C8_ROW_BYTES,
-    )
+        assert groups is not None
+        layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
+        bytes_per_block = _get_kv_cache_bytes_per_block([group for group in groups if not group.host_resident], layout)
+        kv_cache_config = get_hisparse_kv_cache_config(
+            vllm_config, groups, num_blocks=available_memory // bytes_per_block, host_budget=host_budget
+        )
     return aligned, groups, kv_cache_config
 
 
@@ -906,15 +912,19 @@ def test_c8_subpage_alignment_planner_allocation_chain(monkeypatch):
         )
         assert aligned["layer_0.attn"].block_stride_alignment == MultipleOf(16)
         (source_group,) = [g for g in groups if g.host_resident]
-        group_specs = [get_group_layout(group) for group in groups]
-        resident_specs = [spec for spec in group_specs if type(spec) is HiSparseResidentSpec]
-        hot_specs = [spec for spec in group_specs if isinstance(spec, HiSparseHotSpec)]
+        hot_specs = [spec for g in groups if isinstance(spec := get_group_layout(g), HiSparseHotSpec)]
+        resident_specs = [
+            spec
+            for g in groups
+            if isinstance(spec := get_group_layout(g), HiSparseResidentSpec | HiSparseHotSpec)
+            and not isinstance(spec, HiSparseHotSpec)
+        ]
         assert resident_specs and all(spec.block_stride_alignment is None for spec in resident_specs)
         assert hot_specs
 
-        source_layouts = get_group_layer_layouts(source_group)
-        assert sum(spec.page_size_bytes for spec in source_layouts.values()) == num_layers * 128 * C8_ROW_BYTES
-        assert all(spec.page_size_bytes == 128 * C8_ROW_BYTES for spec in source_layouts.values())
+        source_specs = get_group_layer_layouts(source_group).values()
+        assert sum(spec.page_size_bytes for spec in source_specs) == num_layers * 128 * C8_ROW_BYTES
+        assert all(spec.page_size_bytes == 128 * C8_ROW_BYTES for spec in source_specs)
         (host_tensor,) = [t for t in kv_cache_config.kv_cache_tensors if t.host_resident]
         assert host_tensor.block_stride == 128 * C8_ROW_BYTES
 
@@ -942,9 +952,13 @@ def test_c8_subpage_alignment_planner_allocation_chain(monkeypatch):
         monkeypatch, block_size=24, num_layers=22, use_c8_indexer=False
     )
     assert aligned["layer_0.attn"].block_stride_alignment is None
-    group_specs = [get_group_layout(group) for group in groups]
-    resident_specs = [spec for spec in group_specs if type(spec) is HiSparseResidentSpec]
-    hot_specs = [spec for spec in group_specs if isinstance(spec, HiSparseHotSpec)]
+    hot_specs = [spec for g in groups if isinstance(spec := get_group_layout(g), HiSparseHotSpec)]
+    resident_specs = [
+        spec
+        for g in groups
+        if isinstance(spec := get_group_layout(g), HiSparseResidentSpec | HiSparseHotSpec)
+        and not isinstance(spec, HiSparseHotSpec)
+    ]
     assert resident_specs and all(spec.block_stride_alignment is None for spec in resident_specs)
     hot_spec = hot_specs[0]
     assert hot_spec.block_stride_alignment is None
