@@ -135,6 +135,78 @@ for the metrics to check after startup.
 The Mooncake storage backend for AscendStore is deferred pending a fix for
 [PUT timeout data corruption](https://github.com/kvcache-ai/Mooncake/issues/4491).
 
+#### Qualifying direct Mooncake Store transfers over MemFabric
+
+The `mooncake_memfabric` backend registers the CPU address of HiSparse's
+mapped Host Source and the device address of the NPU Indexer with the Store.
+The Store reads and writes the tensors directly through its own TENT engine.
+The private HiSparse mapping stays live through Store teardown. The pool
+worker registers complete 2 MiB ranges only when they fit in the underlying
+tensor storage. Transfers retain their original addresses and byte lengths.
+The live HiSparse connector retains the PUT timeout admission check above.
+
+Run the following check on a dedicated two-host pool with Ascend devices,
+the MemFabric Offload and Trans APIs, and a Mooncake build with TENT and
+MemFabric support. Use the same TENT settings on the remote holder and
+test client. Set `MF_STORE_PROTOCOL` to the transport supported by both
+endpoints (`device_rdma` or `device_urma`).
+
+Use MemFabric Trans for the existing HiSparse allocations. If your Mooncake
+build supports GVA, leave `transports.memfabric.gva.enabled` unset or false.
+GVA publishes whole buffers allocated by its own context.
+
+Mooncake reads the TENT configuration and selects the transport. The example
+below routes both Host Source and Indexer transfers exclusively through MemFabric.
+
+```bash
+export MC_USE_TENT=1 MF_STORE_PROTOCOL=device_rdma MC_STORE_MEMCPY=0
+unset MC_FORCE_TCP
+export MC_TENT_CONF='{"transports":{"memfabric":{"enable":true}},"policy":[{"name":"default_memory","segment_type":"memory","transports":["memfabric"]}]}'
+```
+
+Start a dedicated master and metadata service as described in [KV Cache
+Pool](kv_cache_pool_ascend_store.md). On the remote host, select the NPU
+before starting the Store client and contribute a DDR segment. For example,
+run the following holder with `METADATA_SERVER` and `MASTER_SERVER` set to
+the endpoints from the client configuration:
+
+```python
+import os
+from threading import Event
+
+import torch
+import torch_npu
+from mooncake.store import MooncakeDistributedStore
+from vllm.utils.network_utils import get_ip
+
+torch.npu.set_device(0)
+store = MooncakeDistributedStore()
+rc = store.setup(get_ip(), os.environ["METADATA_SERVER"], 1 << 30, 0,
+                 "ascend", "", os.environ["MASTER_SERVER"])
+if rc != 0:
+    raise RuntimeError(f"Remote holder setup failed: {rc}")
+try:
+    Event().wait()
+finally:
+    store.close()
+```
+
+On the test host, set `MOONCAKE_CONFIG_PATH` to a Mooncake JSON file with
+the same master and metadata endpoints, `protocol="ascend"`,
+`global_segment_size=0`, and `preferred_segment=false`. From the repository
+root run:
+
+```bash
+python benchmarks/qualify_hisparse_memfabric.py --isolated-test-pool --device 0
+```
+
+The check uses one A5 C8 Host Source object and one scattered Indexer object.
+It reads both into distinct offsets, compares every byte, and removes its
+private keys on success. Check the transport logs on both hosts for the
+MemFabric installation and selected data protocol. Discard the isolated
+pool after an unconfirmed operation. This check exercises transfer
+correctness. Serving throughput and token latency require a model run.
+
 If the Hub revision resolver is unavailable, pin the checkpoint commit when sharing
 a persistent pool. Use a versioned directory when replacing local weights.
 
