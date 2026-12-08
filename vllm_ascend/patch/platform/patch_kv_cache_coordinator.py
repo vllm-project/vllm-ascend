@@ -39,6 +39,11 @@ from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
 _orig_get_kv_cache_coordinator = vllm.v1.core.kv_cache_coordinator.get_kv_cache_coordinator
 
 
+def _supports_detached_checkpoint(spec: KVCacheSpec) -> bool:
+    # The Ascend GDN builder binds physical page IDs supplied by the scheduler.
+    return isinstance(spec, MambaSpec) and spec.mamba_type.name == "GDN_ATTN" and spec.num_prefill_checkpoint_blocks > 0
+
+
 def _skips_eagle_block_drop(kv_transfer_config) -> bool:
     """Whether the EAGLE last-block drop must be suppressed on this process.
 
@@ -256,6 +261,16 @@ class AscendHybridKVCacheCoordinator(HybridKVCacheCoordinator):
         # of typical ~2K prompts, pinning P-side prefix hits to 0.
         kv_transfer_config = getattr(kv_cache_config, "kv_transfer_config", None)
         self.skips_eagle_block_drop = _skips_eagle_block_drop(kv_transfer_config)
+        if (
+            kv_transfer_config is None
+            and self.enable_partial_hash_hits
+            and any(_supports_detached_checkpoint(manager.kv_cache_spec) for manager in self.single_type_managers)
+        ):
+            # Standalone lookup already bypasses the EAGLE block drop.
+            # Full attention and GDN must publish the same resume boundary.
+            for manager in self.single_type_managers:
+                if isinstance(manager.kv_cache_spec, FullAttentionSpec):
+                    manager.use_eagle = False
         # Keep Mamba checkpoint writes on the same boundary as prefill split
         # and cache lookup. Only roles using EAGLE replay need the block drop.
         if use_eagle and not self.skips_eagle_block_drop:

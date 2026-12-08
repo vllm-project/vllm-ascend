@@ -16,6 +16,7 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, fields
 
 import numpy as np
@@ -66,6 +67,22 @@ class AscendInputBuffers(InputBuffers):
         self.dummy_num_tokens: int | None = None
 
 
+def align_mamba_prefill_checkpoints(
+    checkpoints: Mapping[int, Mapping[str, tuple[int, int]]] | None,
+    req_ids: Sequence[str],
+) -> dict[int, dict[int, tuple[int, int]]] | None:
+    """Map scheduler prefill checkpoints from `req_id` to batch row index."""
+    if not checkpoints:
+        return None
+    req_id_to_row = {req_id: row for row, req_id in enumerate(req_ids)}
+    aligned: dict[int, dict[int, tuple[int, int]]] = {}
+    for group_id, group_ckpts in checkpoints.items():
+        row_ckpts = {req_id_to_row[req_id]: ckpt for req_id, ckpt in group_ckpts.items() if req_id in req_id_to_row}
+        if row_ckpts:
+            aligned[group_id] = row_ckpts
+    return aligned or None
+
+
 @dataclass
 class AscendInputBatch(InputBatch):
     """Input batch for Ascend NPUs."""
@@ -78,6 +95,7 @@ class AscendInputBatch(InputBatch):
     # attn_state is used to build attention metadata.
     attn_state: AscendAttentionState | None = None
     is_dummy: bool = False
+    mamba_prefill_checkpoints: dict[int, dict[int, tuple[int, int]]] | None = None
 
     @classmethod
     def make_dummy(

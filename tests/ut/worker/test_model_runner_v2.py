@@ -100,6 +100,60 @@ def _make_runner(*args, **kwargs):
 
 
 @pytest.mark.parametrize(
+    ("piecewise_available", "expected_mode", "expected_dispatch"),
+    [
+        (True, CUDAGraphMode.FULL_AND_PIECEWISE, CUDAGraphMode.PIECEWISE),
+        (False, CUDAGraphMode.FULL_DECODE_ONLY, CUDAGraphMode.NONE),
+    ],
+)
+def test_gdn_partial_prefix_checkpoint_graph_dispatch(
+    piecewise_available, expected_mode, expected_dispatch, monkeypatch
+):
+    from vllm.config import CompilationConfig
+    from vllm.v1.worker.gpu import cudagraph_utils
+
+    from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionMetadataBuilder
+
+    runner = _make_runner()
+    runner.decode_query_len = 1
+    runner.req_states = SimpleNamespace(
+        req_id_to_index={"req": 0},
+        prefill_len=SimpleNamespace(np=np.array([2048])),
+        num_computed_prefill_tokens=np.array([1792]),
+    )
+    output = SimpleNamespace(
+        num_scheduled_tokens={"req": 256},
+        total_num_scheduled_tokens=256,
+        scheduled_spec_decode_tokens={},
+        mamba_prefill_checkpoints={0: {"req": (128, 7)}},
+    )
+    state, uniform = runner.gather_batch_req_state(output, False)
+    assert state.has_prefill and not state.decode_graph_eligible
+    assert uniform is None
+
+    config = CompilationConfig(cudagraph_mode=CUDAGraphMode.FULL, max_cudagraph_capture_size=256)
+    config.splitting_ops = list(config._attention_ops)
+    config.prefill_cudagraph_capture_token_sizes = [256]
+    config.decode_cudagraph_capture_request_sizes = [256]
+    runner.vllm_config.compilation_config = config
+    runner.vllm_config.scheduler_config = SimpleNamespace(max_num_seqs=256)
+    runner.vllm_config.parallel_config.tensor_parallel_size = 1
+    runner.vllm_config.cache_config = SimpleNamespace(use_kda_recoverssm=False)
+    runner.vllm_config.uniform_decode_query_len = 1
+    support = AscendGDNAttentionMetadataBuilder.get_cudagraph_support(runner.vllm_config, None)
+    mode = config.resolve_cudagraph_mode_and_sizes(support, "GDN", piecewise_capture_available=piecewise_available)
+    assert mode == expected_mode
+
+    # Exercise the capture-size lookup on CPU without recording a device graph.
+    monkeypatch.setattr(cudagraph_utils, "get_pp_group", lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True))
+    monkeypatch.setattr(cudagraph_utils.current_platform, "get_global_graph_pool", lambda: None)
+    graphs = cudagraph_utils.CudaGraphManager(runner.vllm_config, torch.device("cpu"), mode, {1: 256})
+    graphs._graphs_captured = True
+    assert graphs.dispatch(1, state.num_tokens, uniform, 0, max_query_len=256).cg_mode == expected_dispatch
+    assert graphs.dispatch(256, 256, 1, 0, max_query_len=1).cg_mode == CUDAGraphMode.FULL
+
+
+@pytest.mark.parametrize(
     ("dummy", "profile", "fail"),
     [
         (False, False, False),

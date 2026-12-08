@@ -19,6 +19,7 @@ import pytest
 import vllm.v1.core.sched.scheduler as scheduler_module
 
 import vllm_ascend.patch.platform.patch_mamba_block_aligned_split as mod
+from vllm_ascend.core.kv_cache.mamba_prefill_checkpoint_manager import MambaPrefillCheckpointPlan
 from vllm_ascend.patch.platform.patch_mamba_block_aligned_split import (
     _mamba_block_aligned_split,
     _original_mamba_block_aligned_split,
@@ -50,6 +51,7 @@ def _scheduler(
                 hf_text_config=SimpleNamespace(**indexer_config),
             ),
         ),
+        kv_cache_manager=SimpleNamespace(),
         cache_config=SimpleNamespace(block_size=384),
         block_size=128,
         use_eagle=True,
@@ -75,6 +77,60 @@ def _request(
         num_tokens=num_tokens,
         shared_prefix_boundary=0,
     )
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "expected_end"),
+    [(1280, 2048, 2048), (1792, 2048, 2048), (1280, 2304, 2304), (1280, 2400, 2304), (1280, 2500, 2304)],
+)
+def test_partial_hit_caches_only_materialized_block_end(start, end, expected_end):
+    import torch
+    from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+    from vllm.v1.core.block_pool import BlockPool
+    from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+    from vllm.v1.kv_cache_interface import MambaSpec
+
+    scheduler = _scheduler(is_kv_consumer=None)
+    scheduler.cache_config.block_size = scheduler.block_size = 1152
+    scheduler.hash_block_size = 128
+    scheduler.mamba_partial_cache_hit = scheduler.mamba_has_prefill_checkpoint_blocks = True
+    scheduler.mamba_prefill_checkpoint_alignment = 64
+    spec = MambaSpec(
+        block_size=1152,
+        shapes=((8,),),
+        dtypes=(torch.float32,),
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+        mamba_cache_mode="align",
+        num_prefill_checkpoint_blocks=1,
+        prefill_checkpoint_alignment=64,
+    )
+    pool = BlockPool(16, enable_caching=True, hash_block_size=128)
+    group = MambaManager(spec, pool, enable_caching=True, kv_cache_group_id=0, scheduler_block_size=1152)
+    plans: dict[str, MambaPrefillCheckpointPlan] = {}
+    scheduler.kv_cache_manager = SimpleNamespace(
+        coordinator=SimpleNamespace(single_type_managers=[group]),
+        block_pool=pool,
+        _mamba_prefill_checkpoint_plans=plans,
+    )
+    request = _request(num_computed_tokens=0, num_prompt_tokens=end, num_tokens=end)
+    request.request_id = "req"
+    request.has_encoder_inputs = False
+    request.block_hashes = [i.to_bytes(32, "little") for i in range(end // 128)]
+    hit = pool.get_new_blocks(1)[0]
+    pool.cache_partial_block(request, hit, start, 0, spec.block_size)
+    count = _mamba_block_aligned_split(scheduler, request, end - start, start)
+    scheduled_end = start + count
+    group.add_local_computed_blocks("req", [pool.null_block, hit], start, 0)
+    group.allocate_new_blocks("req", scheduled_end, scheduled_end)
+    group.cache_blocks(request, scheduled_end, replay_boundaries=[])
+    if end >= 2304:
+        # The full-block hash must address the state written at this chunk's end.
+        running_block = group.req_to_blocks["req"][(scheduled_end - 1) // spec.block_size]
+        assert pool.get_cached_block(request.block_hashes[2304 // 128 - 1], [0]) == [running_block]
+    assert scheduled_end == expected_end
+    assert ("req" in plans) == (end <= 2304)
+    if start == 1792:
+        assert plans["req"].checkpoint_position - start == 128
 
 
 def test_pd_consumer_preserves_complete_speculative_window():
