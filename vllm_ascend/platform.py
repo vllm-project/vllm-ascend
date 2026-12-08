@@ -1578,24 +1578,14 @@ def _check_ascend_config(vllm_config: VllmConfig, ascend_config) -> None:
 
     # PrefixWindowScheduler: static dual-threshold prefix window
     # (additional_config.prefix_recompute_window; disabled by default).
-    # Applied LAST so another specialized scheduler cannot silently override it;
-    # combining the window with one is rejected explicitly instead.
+    # Registered after dyntra_lb/profiling/batch_job in this selection function;
+    # because later code could still override scheduler_cls, coexistence is
+    # rejected explicitly (ValueError) rather than relying on order.
     prefix_window_config = getattr(ascend_config, "prefix_recompute_window", None)
     if (prefix_window_config is not None
             and getattr(prefix_window_config, "enabled", False)):
-        _sched_conflicts = []
-        if scheduler_config.dyntra_lb_config.enabled:
-            _sched_conflicts.append("dyntra_lb_config")
-        if scheduler_config.recompute_scheduler_enable:
-            _sched_conflicts.append("recompute_scheduler_enable")
-        if scheduler_config.profiling_chunk_config.enabled:
-            _sched_conflicts.append("profiling_chunk_config")
-        if scheduler_config.batch_job_sched_config.enabled:
-            _sched_conflicts.append("batch_job_sched_config")
-        if _sched_conflicts:
-            raise ValueError(
-                "prefix_recompute_window cannot be combined with other "
-                "specialized schedulers: " + ", ".join(_sched_conflicts))
+        _validate_prefix_window_compatibility(
+            ascend_config.scheduler_config, vllm_config)
         # Single registration path: build through the config class (mirrors the
         # RecomputeSchedulerConfig pattern); scheduler_cls names live in one place.
         from vllm_ascend.core.prefix_window_scheduler import (
@@ -2675,3 +2665,33 @@ def _validate_draft_decode_context_parallel_config(vllm_config: VllmConfig) -> N
             "num_speculative_tokens_per_batch_size from "
             "--speculative-config."
         )
+
+
+def _validate_prefix_window_compatibility(scheduler_extension_config, vllm_config) -> None:
+    """Explicitly reject combining prefix_recompute_window with other specialized
+    schedulers. Field ownership differs between vLLM-side and vllm-ascend-side
+    SchedulerConfig (e.g. profiling_chunk_config lives on the vLLM one), so every
+    check uses getattr and either side may own the field; never raises NameError
+    regardless of the calling function's locals."""
+    conflicts = []
+    if getattr(scheduler_extension_config, "recompute_scheduler_enable", False):
+        conflicts.append("recompute_scheduler_enable")
+    if getattr(getattr(scheduler_extension_config, "dyntra_lb_config", None),
+               "enabled", False):
+        conflicts.append("dyntra_lb_config")
+    if getattr(getattr(scheduler_extension_config, "batch_job_sched_config", None),
+               "enabled", False):
+        conflicts.append("batch_job_sched_config")
+    if getattr(getattr(scheduler_extension_config, "short_request_first_config", None),
+               "enabled", False):
+        conflicts.append("short_request_first_config")
+    if getattr(scheduler_extension_config, "enable_balance_scheduling", False):
+        conflicts.append("enable_balance_scheduling")
+    # profiling_chunk_config deliberately NOT in the guard: that field churns
+    # across versions (present on older bases, removed on newer main) and can
+    # therefore never be a portable conflict source.
+    if conflicts:
+        raise ValueError(
+            "prefix_recompute_window cannot be combined with other "
+            "specialized schedulers: " + ", ".join(conflicts))
+

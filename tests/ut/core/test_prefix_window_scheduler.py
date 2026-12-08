@@ -299,3 +299,86 @@ def test_proxy_delegates_connector_attributes():
     proxy = _WindowedConnector(inner, TAU1, TAU2)
     assert proxy.role == "kv_producer"
     assert proxy._inner is inner
+
+
+# ---------------------------------------------------------------- P0-k config validator
+def test_config_validator_rejects_invalid_window():
+    """enabled: reject tau1<0/tau2<0 and tau1>=tau2; disabled: pass through."""
+    from vllm_ascend.ascend_config import PrefixRecomputeWindowConfig
+
+    with pytest.raises(ValueError):
+        PrefixRecomputeWindowConfig(enabled=True, tau1=5, tau2=3)
+    with pytest.raises(ValueError):
+        PrefixRecomputeWindowConfig(enabled=True, tau1=-1, tau2=100)
+    with pytest.raises(ValueError):
+        PrefixRecomputeWindowConfig(enabled=True, tau1=0, tau2=100)
+    # disabled: values pass through unvalidated (documented behavior)
+    ok = PrefixRecomputeWindowConfig(enabled=False, tau1=5, tau2=3)
+    assert ok.tau1 == 5 and ok.tau2 == 3
+    good = PrefixRecomputeWindowConfig(enabled=True, tau1=1024, tau2=23296)
+    assert good.tau1 == 1024 and good.tau2 == 23296
+
+
+# ---------------------------------------------------------------- P0-l platform guard
+def test_conflict_guard_rejects_combinations():
+    """The platform conflict check: rejects combining the window with another
+    specialized scheduler; must never NameError regardless of the surrounding
+    function's locals (fields are owned by different config sides)."""
+    from types import SimpleNamespace
+
+    from vllm_ascend.platform import _validate_prefix_window_compatibility
+
+    asc = SimpleNamespace(
+        recompute_scheduler_enable=False,
+        enable_balance_scheduling=False,
+        dyntra_lb_config=SimpleNamespace(enabled=False),
+        batch_job_sched_config=SimpleNamespace(enabled=False),
+        short_request_first_config=SimpleNamespace(enabled=False))
+    vllm = SimpleNamespace(scheduler_config=SimpleNamespace())
+    _validate_prefix_window_compatibility(asc, vllm)  # no conflict -> no raise
+
+    for trigger, reset in (
+        (lambda: setattr(asc, "recompute_scheduler_enable", True),
+         lambda: setattr(asc, "recompute_scheduler_enable", False)),
+        (lambda: setattr(asc.dyntra_lb_config, "enabled", True),
+         lambda: setattr(asc.dyntra_lb_config, "enabled", False)),
+        (lambda: setattr(asc.batch_job_sched_config, "enabled", True),
+         lambda: setattr(asc.batch_job_sched_config, "enabled", False)),
+        (lambda: setattr(asc.short_request_first_config, "enabled", True),
+         lambda: setattr(asc.short_request_first_config, "enabled", False)),
+        (lambda: setattr(asc, "enable_balance_scheduling", True),
+         lambda: setattr(asc, "enable_balance_scheduling", False)),
+    ):
+        trigger()
+        with pytest.raises(ValueError):
+            _validate_prefix_window_compatibility(asc, vllm)
+        reset()
+
+
+# ---------------------------------------------------------------- P0-m config wiring
+def test_ascend_config_parses_prefix_window_from_additional_config():
+    """Init path: additional_config.prefix_recompute_window lands on the ascend
+    config the platform block reads (registration half of the window)."""
+    from unittest.mock import MagicMock, patch
+
+    from vllm.config import VllmConfig
+    from vllm_ascend.ascend_config import (
+        clear_ascend_config,
+        init_ascend_config,
+    )
+
+    with patch("vllm.config.VllmConfig.__post_init__", MagicMock()),             patch("vllm.config.device.DeviceConfig.__post_init__", MagicMock()),             patch("vllm_ascend.platform._fix_incompatible_config"):
+        clear_ascend_config()
+        vllm_config = VllmConfig()
+        vllm_config.model_config = MagicMock()
+        vllm_config.additional_config = {
+            "prefix_recompute_window": {
+                "enabled": True, "tau1": 1024, "tau2": 23296},
+            "refresh": True,
+        }
+        ascend_config = init_ascend_config(vllm_config)
+        assert ascend_config.prefix_recompute_window.enabled is True
+        assert ascend_config.prefix_recompute_window.tau1 == 1024
+        assert ascend_config.prefix_recompute_window.tau2 == 23296
+        clear_ascend_config()
+
