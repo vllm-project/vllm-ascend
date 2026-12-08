@@ -1,0 +1,12 @@
+pr: 25114
+entries:
+  - category: feature
+    text: >-
+      Added LPLB routing-time load balancing for MoE experts that have
+      replicas on several ranks: instead of binding every token to one
+      replica statically, each step splits token flow across the current
+      replicas so a hot replica no longer saturates its rank while its
+      duplicates sit idle. Off by default; enable with `enable_lplb` under
+      `eplb_config` (requires a redundant placement via `--enable-eplb` or a
+      static placement snapshot; not compatible with DP attention). Ten
+      `lplb_*` tuning keys are documented in the additional-config reference.
