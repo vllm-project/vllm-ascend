@@ -419,6 +419,7 @@ def build_attn_metadata(
     copy_sfa_restore_tails: bool = False,
     draft_layer_names: set[str] | None = None,
     common_metadata_callback=None,
+    pre_step_metadata_callback: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Build attention metadata for Ascend NPUs."""
     if skip_ring_state_update is None:
@@ -675,6 +676,8 @@ def build_attn_metadata(
         from vllm_ascend.models.deepseek_v41.flashmla_kv.batch_swa import flush_swa_groups
 
         flush_swa_groups(flashmla_swa_groups)
+    if pre_step_metadata_callback is not None:
+        pre_step_metadata_callback(attn_metadata)
     if step_metadata_builders:
         rows = min(num_actual_tokens, int(query_start_loc_cpu[num_actual_reqs]))
         prepared_metadata_ids: set[int] = set()
