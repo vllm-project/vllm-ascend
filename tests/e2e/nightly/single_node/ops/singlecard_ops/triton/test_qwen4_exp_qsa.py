@@ -20,11 +20,12 @@ requires_a3 = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A3
 
 
 @pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend A5 FP8")
-@pytest.mark.parametrize("tokens", [2047, 2048])
-def test_qsa_indexer_fp8_rounding(tokens):
+@pytest.mark.parametrize(("tokens", "heads"), [(1023, 1), (256, 4), (257, 4)])
+def test_qsa_indexer_fp8_rounding(tokens, heads):
+    # These shapes cover both sides of the 1024-row boundary and partial tiles.
     # 57 / (84 / 448) is exactly halfway between two E4M3 values.
     # Multiplying by the rounded reciprocal of 448 changes the tie to 0x79.
-    x = torch.randn((tokens, 1, 128), dtype=torch.bfloat16, generator=torch.Generator().manual_seed(293))
+    x = torch.randn((tokens, heads, 128), dtype=torch.bfloat16, generator=torch.Generator().manual_seed(293))
     x[:2].zero_()
     x[0, 0, :2] = torch.tensor([84, 57])
     scales = x.float().abs().amax(dim=-1, keepdim=True) / 448.0

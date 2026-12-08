@@ -26,10 +26,13 @@ and [GBSA input preparation](qwen4_exp_qsa_dispatch.md).
 
 For each row and head, compute `s = max(abs(float32(x))) / 448`, using
 `s = 1` for an all-zero vector. Return `E4M3(x / s)` and `s`. The wrapper
-launches one program per vector below 2,048 tokens and tiles 32 vectors per
-program from 2,048 tokens onward. Empty input returns empty outputs.
+selects the tile size from the total number of independent rows, `N * H`.
+One Triton kernel processes 8 rows per program below 1,024 rows and 32 rows
+per program otherwise. On Ascend 950, smaller tiles reduce padding for short
+decode batches, while larger tiles reduce the number of programs for long
+prefills. The last tile masks unused rows. Empty inputs skip the launch.
 
-Both kernels correct the FP32 quotient using the remainder computed by a
+The kernel corrects the FP32 quotient using the remainder computed by a
 fused multiply-add. This matters at E4M3 rounding boundaries. For a row
 starting with 84 and 57 and otherwise zero, the scale is exactly 0.1875
 and the second code is `0x7a`. Multiplying by a rounded reciprocal of 448

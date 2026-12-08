@@ -15,10 +15,11 @@ _FUSED_MROPE_SECTIONS = (11, 11, 10)
 _E4M3_MAX = 448.0
 _MXFP8_K_SCALES_PER_HEAD = MXFP8_HEAD_DIM // MXFP8_GROUP_SIZE
 
-# Keep one program per row for short inputs. For long prefills, batch
-# token/head rows per program to reduce the number of programs launched.
-_INDEXER_TILE_MIN_TOKENS = 2048
-_INDEXER_ROWS_PER_TILE = 32
+# Each index head contributes one independent row. Small tiles limit padding
+# on short decode batches, while larger tiles reduce program count on prefill.
+_INDEXER_SMALL_TILE_ROWS = 8
+_INDEXER_LARGE_TILE_ROWS = 32
+_INDEXER_LARGE_TILE_THRESHOLD = 1024
 
 
 @triton.jit
@@ -613,29 +614,7 @@ def _qsa_indexer_div(x, divisor):
 
 
 @triton.jit
-def _quantize_qsa_indexer_rows_kernel(
-    x,
-    y,
-    s,
-    heads: tl.constexpr,
-    step0: tl.constexpr,
-    step1: tl.constexpr,
-    step2: tl.constexpr,
-    HEAD_DIM: tl.constexpr = _FUSED_INDEX_HEAD_DIM,
-    FP8_MAX: tl.constexpr = _E4M3_MAX,
-):
-    group = tl.program_id(0)
-    col = tl.arange(0, HEAD_DIM)
-    v = tl.load(x + (group // heads * step0 + group % heads * step1) + col * step2).to(tl.float32)
-    scale = _qsa_indexer_div(tl.max(tl.abs(v), 0), FP8_MAX)
-    scale = tl.where(scale == 0.0, 1.0, scale)
-    fp8 = _qsa_indexer_div(v, scale).to(tl.float8e4nv)
-    tl.store(y + group * HEAD_DIM + col, fp8.to(tl.uint8, bitcast=True))
-    tl.store(s + group, scale)
-
-
-@triton.jit
-def _quantize_qsa_indexer_tile(
+def _quantize_qsa_indexer_kernel(
     x,
     y,
     scales,
@@ -665,13 +644,12 @@ def quantize_qsa_indexer_rows(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tens
     n, heads, _ = x.shape
     codes = torch.empty(x.shape, dtype=torch.uint8, device=x.device)
     scale = torch.empty((n, heads, 1), dtype=torch.float32, device=x.device)
-    if n >= _INDEXER_TILE_MIN_TOKENS:
-        rows = n * heads
-        _quantize_qsa_indexer_tile[(triton.cdiv(rows, _INDEXER_ROWS_PER_TILE),)](
-            x, codes, scale, rows, heads, *x.stride(), ROWS=_INDEXER_ROWS_PER_TILE, num_warps=1
+    rows = n * heads
+    if rows:
+        tile_rows = _INDEXER_SMALL_TILE_ROWS if rows < _INDEXER_LARGE_TILE_THRESHOLD else _INDEXER_LARGE_TILE_ROWS
+        _quantize_qsa_indexer_kernel[(triton.cdiv(rows, tile_rows),)](
+            x, codes, scale, rows, heads, *x.stride(), ROWS=tile_rows, num_warps=1
         )
-    elif n:
-        _quantize_qsa_indexer_rows_kernel[(n * heads,)](x, codes, scale, heads, *x.stride(), num_warps=1)
     return codes.view(torch.float8_e4m3fn), scale
 
 
