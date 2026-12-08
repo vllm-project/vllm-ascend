@@ -349,8 +349,6 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                 and self.routed_output_transform is None
                 and self.routed_scaling_factor != 1.0
                 and fused_output.dtype in (torch.bfloat16, torch.float32)
-                and fused_output.dtype == shared_output.dtype
-                and fused_output.device == shared_output.device
                 and fused_output.shape == shared_output.shape
                 and fused_output.numel() > 0
                 and fused_output.is_contiguous()
