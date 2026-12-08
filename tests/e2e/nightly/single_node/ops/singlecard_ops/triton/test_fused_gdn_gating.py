@@ -61,7 +61,7 @@ def test_fused_gdn_gating_310p_parity_precision():
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
 )
 @pytest.mark.parametrize("num_tokens", [0, 1, 16, 64, 2048])
-@pytest.mark.parametrize("num_heads", [1, 4, 8, 24, 32, 48])
+@pytest.mark.parametrize("num_heads", [1, 4, 8, 24, 32, 48, 128])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
 def test_fused_gdn_gating_non_contiguous_and_shapes(num_tokens: int, num_heads: int, dtype: torch.dtype):
     init_device_properties_triton()
@@ -127,3 +127,35 @@ def test_fused_gdn_gating_npu_graph_replay():
     ref_g, ref_beta = fused_gdn_gating_pytorch(A_log=A_log, a=a_buf, b=b_buf, dt_bias=dt_bias)
     torch.testing.assert_close(g_out.cpu(), ref_g.cpu(), rtol=1e-2, atol=1e-2)
     torch.testing.assert_close(beta_out.float().cpu(), ref_beta.float().cpu(), rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+)
+@pytest.mark.parametrize("beta", [0.5, 1.0, 2.0])
+def test_fused_gdn_gating_negative_softplus_tail(beta: float):
+    init_device_properties_triton()
+    device = "npu"
+
+    # Exercises deep negative softplus tails (including a + bias = -20 with A_log = 20,
+    # where naive log(1 + exp(-20)) rounds to 0 while log1p(exp(-20)) * -exp(20) == -1).
+    a = torch.tensor(
+        [[-40.0, -30.0, -25.0, -20.0, -18.0, -15.0, -10.0, -5.0, -1.0, 0.0, 1.0, 10.0, 19.9, 20.0, 20.1, 50.0]],
+        dtype=torch.float32,
+        device=device,
+    )
+    A_log = torch.tensor(
+        [20.0, 20.0, 20.0, 20.0, 18.0, 15.0, 10.0, 5.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        dtype=torch.float32,
+        device=device,
+    )
+    dt_bias = torch.zeros_like(A_log)
+    b = torch.linspace(-10.0, 10.0, a.shape[1], dtype=torch.float32, device=device).unsqueeze(0)
+
+    tri_g, tri_beta = fused_gdn_gating_patch(A_log=A_log, a=a, b=b, dt_bias=dt_bias, beta=beta, threshold=20.0)
+    ref_g, ref_beta = fused_gdn_gating_pytorch(A_log=A_log, a=a, b=b, dt_bias=dt_bias, beta=beta, threshold=20.0)
+
+    torch.testing.assert_close(tri_g.cpu(), ref_g.cpu(), rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(tri_beta.cpu(), ref_beta.cpu(), rtol=1e-5, atol=1e-5)
+    if beta == 1.0:
+        assert torch.isclose(tri_g[0, 0, 3].cpu(), torch.tensor(-1.0), rtol=1e-5, atol=1e-5)

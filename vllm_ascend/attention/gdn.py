@@ -553,8 +553,6 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             z, _ = self.in_proj_z(hidden_states)
             z = z.reshape(z.size(0), -1, self.head_v_dim)
             b, a = self._split_ba_for_tp(ba)
-            b = b.contiguous()
-            a = a.contiguous()
         else:
             if not self.gqa_interleaved_layout:
                 mixed_qkvz, _ = self.in_proj_qkvz(hidden_states)
@@ -578,8 +576,6 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     mixed_qkv, z = mixed_qkvz.split([qkv_size, z_size], dim=-1)
                     z = z.reshape(z.size(0), -1, self.head_v_dim)
                     b, a = self._split_ba_for_tp(ba)
-                    b = b.contiguous()
-                    a = a.contiguous()
             else:
                 projected_states_qkvz, _ = self.in_proj_qkvz(hidden_states)
                 projected_states_ba, _ = self.in_proj_ba(hidden_states)
@@ -935,7 +931,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 )
         else:
             if fuse_recurrent:
-                g, beta = a.unsqueeze(0), b.unsqueeze(0)
+                g, beta = a.contiguous().unsqueeze(0), b.contiguous().unsqueeze(0)
             else:
                 g, beta = DeviceOperator.fused_gdn_gating(self.A_log, a, b, self.dt_bias)
             if is_mixed_batch:
@@ -1073,8 +1069,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             if fuse_recurrent:
                 g_non_spec, beta_non_spec = DeviceOperator.fused_gdn_gating(
                     self.A_log,
-                    g_non_spec.squeeze(0).contiguous(),
-                    beta_non_spec.squeeze(0).contiguous(),
+                    g_non_spec.squeeze(0),
+                    beta_non_spec.squeeze(0),
                     self.dt_bias,
                 )
 
@@ -1131,7 +1127,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 # g = -exp(A_log) * softplus(a + dt_bias), computed above.
                 beta_fla = beta_non_spec
                 if get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32):
-                    beta_fla = b.unsqueeze(0)
+                    beta_fla = b.contiguous().unsqueeze(0)
                     if has_spec_decode:
                         beta_fla = beta_fla.index_select(1, non_spec_token_indx)
                     if split_non_spec:

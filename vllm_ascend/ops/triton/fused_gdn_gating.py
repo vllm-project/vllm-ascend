@@ -5,7 +5,7 @@
 import torch
 from vllm.triton_utils import tl, triton
 
-from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
+from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
 
 UNIFIED_BUFFER_SIZE = 1572864
 
@@ -42,6 +42,7 @@ def fused_gdn_gating_kernel(
 ):
     i_b, i_s = tl.program_id(0), tl.program_id(1)
     COL_ITER = tl.cdiv(NUM_HEADS, BLK_HEADS)
+    inv_beta = 1.0 / beta
 
     for col_idx in range(0, COL_ITER):
         head_off = col_idx * BLK_HEADS + tl.arange(0, BLK_HEADS)
@@ -62,7 +63,14 @@ def fused_gdn_gating_kernel(
             blk_b = tl.load(b + off_b, mask=mask, other=0.0).to(tl.float32)
 
             x = blk_a + blk_bias[None, :]
-            softplus_x = tl.where(beta * x <= threshold, (1.0 / beta) * tl.log(1.0 + tl.exp(beta * x)), x)
+            bx = beta * x
+            # Compensated log1p(exp(bx)) preserves the negative softplus tail in FP32
+            # (where 1 + exp(bx) rounds to 1 for bx <= -17 and cann libdevice.log1p
+            # lowers to log(1 + u), which drops g to 0 when paired with large A_log).
+            exp_bx = tl.exp(bx)
+            one_plus = 1.0 + exp_bx
+            log1p_exp = tl.where(one_plus == 1.0, exp_bx, tl.log(one_plus) * (exp_bx / (one_plus - 1.0)))
+            softplus_x = tl.where(bx <= threshold, inv_beta * log1p_exp, x)
 
             blk_g = neg_exp_A[None, :] * softplus_x
             tl.store(g + off_out, blk_g.to(g.dtype.element_ty), mask=mask)
@@ -80,6 +88,10 @@ def fused_gdn_gating_patch(
     beta: float = 1.0,
     threshold: float = 20.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    # Non-unit inner head strides force elementwise gather in triton-ascend
+    # (15x slower and prone to UB overflow on widened head tiles), so materialize
+    # contiguous copies only when stride(-1) != 1 while keeping row-strided
+    # views (such as ba.chunk(2, dim=-1)) zero-copy via stride_a_row/stride_b_row.
     if a.stride(-1) != 1:
         a = a.contiguous()
     if b.stride(-1) != 1:
@@ -97,11 +109,13 @@ def fused_gdn_gating_patch(
     if batch == 0 or num_heads == 0:
         return g, beta_output
 
+    init_device_properties_triton()
     num_cores = get_vectorcore_num()
 
     BLK_HEADS = max(16, min(128, triton.next_power_of_2(num_heads)))
-
-    BLK_BATCHES = 64
+    # Cap BLK_BATCHES * BLK_HEADS <= 4096 (16 KiB per FP32 tile) so the
+    # compensated log1p intermediates stay inside 192 KiB VectorCore UB at H>=128.
+    BLK_BATCHES = 32 if BLK_HEADS >= 128 else 64
     progs = min(num_cores, triton.cdiv(batch, BLK_BATCHES))
     ROW_ITER = triton.cdiv(triton.cdiv(batch, BLK_BATCHES), progs)
 
