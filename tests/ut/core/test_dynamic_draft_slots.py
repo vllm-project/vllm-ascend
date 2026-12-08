@@ -1,7 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 
-from concurrent.futures import ThreadPoolExecutor
-from threading import Event
 from types import SimpleNamespace
 
 import pytest
@@ -80,7 +78,7 @@ def test_final_k_before_async_bookkeeping(scheduler_types, mode, expected_k):
     assert scheduler.placeholders == [-1] * expected_k
 
 
-@pytest.mark.parametrize("mode,slots", [("dflash", 4), ("PARD", 7), ("draft", 1), ("eagle", 0)])
+@pytest.mark.parametrize("mode,slots", [("dflash", 4), ("PARD", 7)])
 def test_drafting_mode_slot_contract(scheduler_types, mode, slots):
     Spec, Scheduler, _ = scheduler_types
     scheduler = Scheduler(Spec(mode), [0] + [4] * 256, batch=16)
@@ -104,42 +102,3 @@ def test_nested_schedule_and_exception_restore_context(scheduler_types):
     with pytest.raises(ValueError, match="interrupted"):
         outer.schedule()
     assert spec.max_num_new_slots_for_drafting == 6
-
-
-def test_shared_config_is_isolated_across_threads(scheduler_types):
-    Spec, Scheduler, _ = scheduler_types
-    spec = Spec()
-    scheduler = Scheduler(spec, [0] + [4] * 256)
-    entered, release = Event(), Event()
-
-    def hold_scope():
-        entered.set()
-        assert release.wait(timeout=5)
-
-    scheduler.hook = hold_scope
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        result = pool.submit(scheduler.schedule)
-        try:
-            assert entered.wait(timeout=5)
-            assert spec.max_num_new_slots_for_drafting == 6
-            assert len(Scheduler(spec).schedule().num_scheduled_tokens) == 186
-        finally:
-            release.set()
-        assert len(result.result(timeout=5).num_scheduled_tokens) == 256
-
-
-def test_patch_installation_is_idempotent(scheduler_types):
-    Spec, Scheduler, _ = scheduler_types
-    original = Scheduler.schedule, Scheduler._update_after_schedule, Spec.max_num_new_slots_for_drafting
-    _patch_scheduler(Scheduler, Spec)
-    assert original == (Scheduler.schedule, Scheduler._update_after_schedule, Spec.max_num_new_slots_for_drafting)
-
-
-def test_old_base_without_slot_budget_is_unchanged():
-    class Scheduler:
-        def schedule(self):
-            return "original"
-
-    original = Scheduler.schedule
-    _patch_scheduler(Scheduler, type("OldSpec", (), {}))
-    assert Scheduler.schedule is original

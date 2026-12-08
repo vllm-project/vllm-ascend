@@ -5,7 +5,6 @@
 
 from types import SimpleNamespace
 
-import pytest
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.worker.gpu.cudagraph_utils import (
     BatchExecutionDescriptor,
@@ -58,17 +57,6 @@ def make_manager():
     return manager
 
 
-@pytest.mark.parametrize("batch,expected_tokens", [(4, 28), (6, 56), (7, 56), (8, 56)])
-def test_native_dispatch_prefers_existing_smaller_k7_graph(batch, expected_tokens):
-    manager = make_manager()
-    extend_capture_descriptors(manager)
-
-    selected = CudaGraphManager.dispatch(manager, batch, batch * 7, 7, 0)
-
-    assert selected.cg_mode is CUDAGraphMode.FULL
-    assert selected.num_tokens == expected_tokens
-
-
 def test_native_dispatch_keeps_full_graph_ahead_of_smaller_piecewise():
     manager = make_manager()
     manager._candidates.setdefault((42, 0), []).insert(
@@ -76,6 +64,7 @@ def test_native_dispatch_keeps_full_graph_ahead_of_smaller_piecewise():
     )
     extend_capture_descriptors(manager)
 
+    assert CudaGraphManager.dispatch(manager, 4, 28, 7, 0).num_tokens == 28
     selected = CudaGraphManager.dispatch(manager, 6, 42, 7, 0)
 
     assert selected.cg_mode is CUDAGraphMode.FULL

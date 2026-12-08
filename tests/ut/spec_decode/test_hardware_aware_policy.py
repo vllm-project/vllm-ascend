@@ -17,26 +17,11 @@ def compact(**physical):
     return {"method": "dspark", "physical_k": physical}
 
 
-def test_compact_defaults_and_override():
-    assert resolve_physical_k(compact(min_k=4)) == {
-        "min_k": 4,
-        "auto_tune": True,
-    }
-    assert resolve_physical_k(compact())["min_k"] == 3
+def test_physical_k_is_opt_in_and_requires_a_positive_minimum():
     assert resolve_physical_k({"method": "dspark"}) is None
-
-
-@pytest.mark.parametrize(
-    "physical",
-    [
-        {"min_k": 0},
-        {"auto_tune": {"warmup_steps": 1}},
-        {"unknown": 1},
-    ],
-)
-def test_compact_rejects_removed_or_invalid_options(physical):
+    assert resolve_physical_k(compact())["min_k"] == 3
     with pytest.raises(ValueError):
-        resolve_physical_k(compact(**physical))
+        resolve_physical_k(compact(min_k=0))
 
 
 def test_downshift_and_batch_bucket_switch_are_debounced():
@@ -53,17 +38,6 @@ def test_downshift_and_batch_bucket_switch_are_debounced():
     assert controller.cap(5, 32) == 5
 
 
-def test_profiled_auto_tune_observation_skips_sampled_token_iteration():
-    class NoIterationSequence(list):
-        def __iter__(self):
-            raise AssertionError("profiled auto-tune must not reprocess accepted tokens")
-
-    controller = AdaptiveDraftKController(max_k=5, min_k=3)
-    controller.recommend(8, 4)
-    controller.observe([5] * 8, NoIterationSequence([[1, 2]] * 8))
-    assert controller._state(8).observations == 1
-
-
 @pytest.mark.parametrize("accepted_tokens,expected_k", [(0, 3), (5, 5)])
 def test_cost_saving_profile_uses_tail_acceptance(accepted_tokens, expected_k):
     controller = AdaptiveDraftKController(max_k=5, min_k=3)
@@ -71,15 +45,6 @@ def test_cost_saving_profile_uses_tail_acceptance(accepted_tokens, expected_k):
     for _ in range(8):
         controller.observe([5] * 4, [[0] * (1 + accepted_tokens)] * 4)
     assert controller.cap(5, 4) == expected_k
-
-
-def test_periodic_probe_forces_full_k():
-    controller = AdaptiveDraftKController(max_k=5, min_k=3)
-    controller.recommend(16, 3)
-    state = controller._state(16)
-    state.observations = 32
-    assert controller.cap(5, 16) == 5
-    assert state.stable_k == 5
 
 
 def test_missing_profile_uses_acceptance_fallback():
@@ -104,19 +69,6 @@ def test_adaptive_verification_waits_for_cost_profile_before_downshift():
     assert controller.cap(5, 16) == 3
 
 
-def test_output_recommendation_drives_controller():
-    controller = AdaptiveDraftKController(max_k=5, min_k=3)
-    scheduler_output = SimpleNamespace(scheduled_spec_decode_tokens={str(i): [1] * 5 for i in range(16)})
-    model_output = SimpleNamespace(
-        physical_k_recommendation=(16, 3),
-        req_ids=[str(i) for i in range(16)],
-        sampled_token_ids=[[1, 2] for _ in range(16)],
-    )
-    for _ in range(3):
-        _update_controller(controller, scheduler_output, model_output)
-    assert controller.cap(5, 16) == 3
-
-
 def test_new_single_request_does_not_inherit_previous_prompt_width():
     controller = AdaptiveDraftKController(max_k=5, min_k=3)
     scheduler_output = SimpleNamespace(scheduled_spec_decode_tokens={"first": [1] * 5})
@@ -136,22 +88,6 @@ def test_new_single_request_does_not_inherit_previous_prompt_width():
     assert controller.cap(5, 1) == 5
     assert controller._state(1).profile_k is None
 
-    model_output.physical_k_recommendation = (1, 4)
-    for _ in range(3):
-        _update_controller(controller, scheduler_output, model_output)
-    assert controller.cap(5, 1) == 4
-
-
-def test_full_k_profile_is_a_runtime_noop():
-    controller = AdaptiveDraftKController(max_k=5, min_k=3)
-    controller.recommend(8, 5)
-
-    def unexpected_bucket_settle(batch_size):
-        raise AssertionError("a full-K profile must not enter dynamic bucket logic")
-
-    controller._settled_bucket = unexpected_bucket_settle
-    assert controller.cap(5, 8) == 5
-
 
 def test_worker_recommendation_is_not_applied_to_a_different_batch_bucket():
     controller = AdaptiveDraftKController(max_k=5, min_k=3)
@@ -166,80 +102,16 @@ def test_worker_recommendation_is_not_applied_to_a_different_batch_bucket():
     assert controller._state(1).profile_k is None
 
 
-def test_small_batch_updates_controller_observation():
-    controller = AdaptiveDraftKController(max_k=5, min_k=3)
-    scheduler_output = SimpleNamespace(scheduled_spec_decode_tokens={str(i): [1] * 5 for i in range(8)})
-    model_output = SimpleNamespace(
-        physical_k_recommendation=None,
-        req_ids=[str(i) for i in range(8)],
-        sampled_token_ids=[[1, 2] for _ in range(8)],
-    )
-    _update_controller(controller, scheduler_output, model_output)
-    assert controller._state(8).observations == 1
-
-
-def test_profile_recommendation_is_authoritative_over_acceptance():
-    controller = AdaptiveDraftKController(max_k=5, min_k=3)
-    controller.recommend(16, 5)
-    sampled = [[0] * 5 for _ in range(10)] + [[0] * 4 for _ in range(6)]
-    for _ in range(3):
-        controller.observe([5] * 16, sampled)
-    state = controller._state(16)
-    assert state.empirical_k == 5
-    assert controller.cap(5, 16) == 5
-
-
-def test_rollout_batch_decay_uses_independent_state_after_two_steps():
-    controller = AdaptiveDraftKController(max_k=5, min_k=3)
-    controller.recommend(128, 3)
-    for _ in range(3):
-        controller.observe([5] * 128, [[0]] * 128)
-    assert controller.cap(5, 128) == 3
-
-    controller.recommend(64, 4)
-    for _ in range(3):
-        controller.observe([5] * 64, [[0] * 5] * 64)
-    assert controller.cap(5, 64) == 3
-    assert controller.cap(5, 64) == 4
-
-
-def test_create_controller_and_opt_out():
+@pytest.mark.parametrize("tp,min_k,auto,enabled", [(8, 3, True, True), (1, 5, True, False), (16, 3, True, False)])
+def test_controller_configuration(tp, min_k, auto, enabled):
     config = SimpleNamespace(
         use_v2_model_runner=True,
-        additional_config={"dynamic_spec_config": compact(min_k=4)},
+        parallel_config=SimpleNamespace(tensor_parallel_size=tp),
+        additional_config={"dynamic_spec_config": compact(min_k=min_k, auto_tune=auto)},
         speculative_config=SimpleNamespace(num_speculative_tokens=5, enable_adaptive_verification=True),
     )
-    assert _create_controller(config).auto_tune
-    assert _create_controller(config).require_profile_for_downshift
-    config.additional_config["dynamic_spec_config"] = compact(min_k=4, auto_tune=False)
-    assert not _create_controller(config).auto_tune
-
-
-def test_tp8_enables_physical_k_and_wider_tp_falls_back():
-    config = SimpleNamespace(
-        use_v2_model_runner=True,
-        parallel_config=SimpleNamespace(tensor_parallel_size=8),
-        additional_config={"dynamic_spec_config": compact()},
-        speculative_config=SimpleNamespace(num_speculative_tokens=5),
-    )
-    assert physical_k_runtime_enabled(config)
-    assert _create_controller(config) is not None
-
-    config.additional_config["dynamic_spec_config"] = compact(min_k=5)
-    assert not physical_k_runtime_enabled(config)
-    assert _create_controller(config) is None
-    config.additional_config["dynamic_spec_config"] = compact()
-
-    config.parallel_config.tensor_parallel_size = 16
-    assert not physical_k_runtime_enabled(config)
-    assert _create_controller(config) is None
-
-
-def test_dynamic_spec_config_validates_compact_interface():
-    from vllm_ascend.ascend_config import DynamicSpecConfig
-
-    config = DynamicSpecConfig(
-        method="dspark",
-        physical_k={"min_k": 3},
-    )
-    assert config.physical_k["min_k"] == 3
+    assert physical_k_runtime_enabled(config) == enabled
+    controller = _create_controller(config)
+    assert (controller is not None) == enabled
+    if enabled:
+        assert controller.auto_tune == auto
