@@ -8,10 +8,13 @@ import contextlib
 import hashlib
 import json
 import os
+import queue
 import socket
 import sys
 import tarfile
+import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -57,6 +60,7 @@ SECRET_ACC_MAX_TOKENS = 32
 # Shared with runtime.py so both waits stay inside the nightly job budget.
 READY_TIMEOUT_SECONDS = int(os.environ.get("KV_POOL_PD_READY_TIMEOUT_S", "3600"))
 PROXY_READY_TIMEOUT_SECONDS = int(os.environ.get("KV_POOL_PD_PROXY_READY_TIMEOUT_S", "600"))
+STOP_TIMEOUT_SECONDS = int(os.environ.get("KV_POOL_PD_STOP_TIMEOUT_S", "600"))
 REQUEST_TIMEOUT_SECONDS = int(os.environ.get("KV_POOL_PD_REQUEST_TIMEOUT_S", "1800"))
 # Per-run engine/proxy logs, archived under LOG_PREFIX for CI collection.
 LOG_ROOT = Path(os.environ.get("KV_POOL_PD_LOG_DIR", "/tmp/kv_pool_pd_logs"))
@@ -228,8 +232,14 @@ class _ControlChannel:
         self._stream.write((json.dumps(payload) + "\n").encode())
         self._stream.flush()
 
-    def recv(self) -> dict[str, Any]:
-        line = self._stream.readline()
+    def recv(self, timeout: float | None = None) -> dict[str, Any]:
+        if timeout is not None:
+            self._socket.settimeout(timeout)
+        try:
+            line = self._stream.readline()
+        finally:
+            if timeout is not None:
+                self._socket.settimeout(None)
         if not line:
             raise ConnectionError("PD control channel closed by the peer")
         message = json.loads(line)
@@ -303,8 +313,18 @@ class _ControlServer:
         for node_index in sorted(self.channels):
             self.channels[node_index].send(payload)
 
-    def wait_all(self, event: str) -> dict[int, dict[str, Any]]:
-        messages = {node_index: self.channels[node_index].recv() for node_index in sorted(self.channels)}
+    def wait_all(self, event: str, timeout: float | None = None) -> dict[int, dict[str, Any]]:
+        """Collect one event per follower, bounded by a single overall deadline."""
+        deadline = None if timeout is None else time.monotonic() + timeout
+        messages: dict[int, dict[str, Any]] = {}
+        for node_index in sorted(self.channels):
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is not None and remaining <= 0:
+                raise TimeoutError(f"node {node_index} did not reply {event!r} in {timeout}s")
+            try:
+                messages[node_index] = self.channels[node_index].recv(timeout=remaining)
+            except TimeoutError as exc:
+                raise TimeoutError(f"node {node_index} did not reply {event!r} in {timeout}s") from exc
         for node_index, message in messages.items():
             if message.get("event") != event:
                 raise RuntimeError(f"node {node_index} replied {message!r}, expected {event!r}")
@@ -432,6 +452,42 @@ class _AffinityProxyLauncher(ExternalDPProxyLauncher):
 # --- PD legs ----------------------------------------------------------------
 
 
+def _wait_leg_ready(
+    control: _ControlServer,
+    ranks: list[RankInfo],
+    manager: ExternalDPServerManager,
+) -> None:
+    """Wait for follower ready and rank health together so either failure is immediate."""
+    outcomes: queue.Queue[tuple[str, Exception | None]] = queue.Queue()
+
+    def _report(label: str, wait: Callable[[], Any]) -> None:
+        try:
+            wait()
+        except Exception as exc:  # re-raised on the driver thread with its own traceback
+            outcomes.put((label, exc))
+        else:
+            outcomes.put((label, None))
+
+    waits: tuple[tuple[str, Callable[[], Any]], ...] = (
+        ("follower nodes", lambda: control.wait_all("ready", timeout=READY_TIMEOUT_SECONDS)),
+        (
+            "external DP ranks",
+            lambda: wait_ranks_ready(
+                ranks,
+                timeout=READY_TIMEOUT_SECONDS,
+                rank_processes=manager.rank_processes,
+                startup_diagnostics=True,
+            ),
+        ),
+    )
+    for label, wait in waits:
+        threading.Thread(target=_report, args=(label, wait), name=f"kv_pool_pd_{label}", daemon=True).start()
+    for _ in waits:
+        label, error = outcomes.get()
+        if error is not None:
+            raise RuntimeError(f"leg readiness failed while waiting for {label}") from error
+
+
 @contextlib.contextmanager
 def _driver_leg(
     base: ExternalDPConfig,
@@ -462,9 +518,8 @@ def _driver_leg(
                 extra_envs=pool_manager.server_envs,
                 startup_diagnostics=True,
                 kill_process_group=True,
-            ):
-                wait_ranks_ready(ranks, timeout=READY_TIMEOUT_SECONDS, startup_diagnostics=True)
-                control.wait_all("ready")
+            ) as manager:
+                _wait_leg_ready(control, ranks, manager)
                 # The proxy owns the PD handshake; the watch never talks to a rank.
                 with _AffinityProxyLauncher(
                     config=config,
@@ -497,7 +552,7 @@ def _driver_leg(
         teardown_error: Exception | None = None
         try:
             control.broadcast({"cmd": "stop"})
-            control.wait_all("stopped")
+            control.wait_all("stopped", timeout=STOP_TIMEOUT_SECONDS)
         except Exception as exc:  # noqa: BLE001 - keep the body error as the diagnosis
             teardown_error = exc
         with contextlib.suppress(Exception):
@@ -541,9 +596,14 @@ def _run_follower_legs(
                             extra_envs=pool_manager.server_envs,
                             startup_diagnostics=True,
                             kill_process_group=True,
-                        ),
+                        ) as manager,
                     ):
-                        wait_ranks_ready(ranks, timeout=READY_TIMEOUT_SECONDS, startup_diagnostics=True)
+                        wait_ranks_ready(
+                            ranks,
+                            timeout=READY_TIMEOUT_SECONDS,
+                            rank_processes=manager.rank_processes,
+                            startup_diagnostics=True,
+                        )
                         channel.send({"event": "ready"})
                         stop = channel.recv()
                         if stop.get("cmd") != "stop":
@@ -557,6 +617,12 @@ def _run_follower_legs(
                 return
             else:
                 raise RuntimeError(f"unknown control command: {command!r}")
+    except Exception as exc:
+        # Report the failure before the channel closes so the driver fails fast
+        # instead of polling unready ranks until its own timeout.
+        with contextlib.suppress(Exception):
+            channel.send({"event": "error", "error": f"node {node_index} leg failed: {exc}"})
+        raise
     finally:
         channel.close()
 

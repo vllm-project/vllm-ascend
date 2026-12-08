@@ -632,7 +632,7 @@ jobs:
         if: ${{ steps.stream_logs.outcome == 'success' && inputs.request_id == '' }}
         env:
           TEST_NAME: ${{ inputs.name || inputs.config_file_path }}
-          TEST_PATH: ${{ inputs.config_file_path }}
+          TEST_PATH: ${{ inputs.config_file_path || inputs.tests }}
           CONFIG_BASE_PATH: ${{ inputs.config_base_path }}
           RUN_LINK: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
