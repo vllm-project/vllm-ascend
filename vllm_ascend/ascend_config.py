@@ -2023,7 +2023,15 @@ class SparseKVOffloadConfig:
             return
 
         if is_950():
-            raise ValueError("Sparse KV offload is not supported on 950PR&950DT Products")
+            if self.use_fused_overlap:
+                raise ValueError("A5 sparse KV offload requires LIM + Copy-SFA; set use_fused_overlap=false")
+            attention_config = getattr(vllm_config, "attention_config", None)
+            indexer_dtype = getattr(attention_config, "indexer_kv_dtype", "auto")
+            if indexer_dtype not in ("auto", "bf16"):
+                raise ValueError(
+                    "A5 sparse KV offload currently requires a BF16 indexer cache; "
+                    "set attention_config.indexer_kv_dtype='bf16'"
+                )
 
         kv_transfer_config = vllm_config.kv_transfer_config
         if kv_transfer_config is not None and kv_transfer_config.has_connector("PreemptOffloadConnector"):
