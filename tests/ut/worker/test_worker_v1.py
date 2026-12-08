@@ -849,22 +849,19 @@ class TestNPUWorker(TestBase):
         worker.vllm_config = SimpleNamespace(engram_config=SimpleNamespace(cpu_offload=True))
 
         with (
-            patch(
-                "vllm_ascend.worker.worker.current_platform.device_id_to_physical_device_id",
-                return_value=5,
-            ),
+            patch("vllm_ascend.worker.worker.current_platform.device_id_to_physical_device_id", return_value=5),
             patch("vllm_ascend.worker.worker.bind_cpus") as mock_bind_cpus,
         ):
             worker._bind_cpus(early=True)
             worker._bind_cpus()
+            mock_bind_cpus.assert_called_once_with(1, npu_id=5, migrate_memory=False, early=True)
+            mock_bind_cpus.return_value.apply_bindings.assert_called_once_with(migrate_memory=False)
 
-        self.assertEqual(
-            mock_bind_cpus.call_args_list,
-            [
-                unittest.mock.call(1, npu_id=5, migrate_memory=False, early=True),
-                unittest.mock.call(1, npu_id=5, migrate_memory=False, early=False),
-            ],
-        )
+            mock_bind_cpus.reset_mock()
+            mock_bind_cpus.return_value = None
+            worker._bind_cpus(early=True)
+            worker._bind_cpus()
+            self.assertEqual(mock_bind_cpus.call_count, 2)
 
     def test_memory_utilization_resolves_default_and_preserves_explicit_budget(self):
         from vllm_ascend.worker.worker import NPUWorker

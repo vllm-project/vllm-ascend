@@ -668,7 +668,14 @@ class CpuAlloc:
             libnuma.set_mempolicy.restype = ctypes.c_long
             mask = ctypes.c_ulong(1 << numa_node)
             rc = int(libnuma.set_mempolicy(MPOL_PREFERRED, ctypes.byref(mask), MAX_MEMPOLICY_NODES))
-            logger.info("[mempolicy] NUMA [%s] MPOL_PREFERRED (rc=%s)", numa_node, rc)
+            if rc < 0:
+                logger.warning(
+                    "[mempolicy] set_mempolicy failed for NUMA [%s] (errno=%s)",
+                    numa_node,
+                    ctypes.get_errno(),
+                )
+            else:
+                logger.info("[mempolicy] NUMA [%s] MPOL_PREFERRED (rc=%s)", numa_node, rc)
         except (OSError, AttributeError):
             logger.info("libnuma.so.1 is not available, skipping NUMA mempolicy binding.")
 
@@ -713,10 +720,30 @@ class CpuAlloc:
         )
 
     def bind_threads(self) -> None:
-        if self._uses_cluster_cpu_topology() or is_x86_cpu():
+        if is_x86_cpu():
+            self.restrict_worker_threads(self.assign_main[self.current_npu])
+            return
+        if self._uses_cluster_cpu_topology():
             self.bind_ascend_950_threads()
             return
         self._bind_default_threads()
+
+    @staticmethod
+    def restrict_worker_threads(cpus: list[int]) -> None:
+        """Keep runtime thread pins where they overlap the worker's CPU pool."""
+        target = set(cpus)
+        if not target:
+            return
+        for thread in psutil.Process().threads():
+            try:
+                current = os.sched_getaffinity(thread.id)
+                if not current.issubset(target):
+                    os.sched_setaffinity(thread.id, current & target or target)
+            except ProcessLookupError:
+                # Threads may exit between enumeration and either syscall.
+                continue
+            except OSError as exc:
+                logger.warning("Could not apply CPU affinity to thread %s: %s", thread.id, exc)
 
     def _bind_default_threads(self) -> None:
         thread_message, _ = execute_command(["ps", "-Te"])
@@ -831,6 +858,9 @@ class CpuAlloc:
             return
         self.allocate()
         self.print_plan()
+        self.apply_bindings(migrate_memory=migrate_memory)
+
+    def apply_bindings(self, *, migrate_memory: bool) -> None:
         self.bind_threads()
         if migrate_memory:
             self.bind_memory(str(psutil.Process().pid), self.current_npu)
@@ -839,7 +869,8 @@ class CpuAlloc:
         self.bind_npu_irq()
 
 
-def bind_cpus(rank_id: int, npu_id: int, *, migrate_memory: bool = True, early: bool = False) -> None:
+def bind_cpus(rank_id: int, npu_id: int, *, migrate_memory: bool = True, early: bool = False) -> CpuAlloc | None:
+    """Return the resolved early plan for the worker to reapply after warmup."""
     if early and not is_x86_cpu():
         return
     if not (is_arm_cpu() or is_x86_cpu()):
@@ -847,3 +878,4 @@ def bind_cpus(rank_id: int, npu_id: int, *, migrate_memory: bool = True, early: 
         return
     binder = CpuAlloc(rank_id, npu_id=npu_id)
     binder.run_all(migrate_memory=migrate_memory)
+    return binder if early and binder.assign_main else None

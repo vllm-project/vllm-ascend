@@ -668,13 +668,19 @@ class NPUWorker(GPUWorker):
 
         return device
 
+    _early_cpu_binding = None
+
     def _bind_cpus(self, *, early: bool = False) -> None:
         engram_config = getattr(self.vllm_config, "engram_config", None)
+        migrate_memory = not (engram_config is not None and engram_config.cpu_offload)
         try:
-            bind_cpus(
+            if not early and self._early_cpu_binding is not None:
+                self._early_cpu_binding.apply_bindings(migrate_memory=migrate_memory)
+                return
+            self._early_cpu_binding = bind_cpus(
                 self.local_rank,
                 npu_id=current_platform.device_id_to_physical_device_id(self.local_rank),
-                migrate_memory=not (engram_config is not None and engram_config.cpu_offload),
+                migrate_memory=migrate_memory,
                 early=early,
             )
         except Exception as e:

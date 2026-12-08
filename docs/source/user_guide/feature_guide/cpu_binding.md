@@ -1,14 +1,14 @@
 # CPU Binding
 
 **Starting from vllm-ascend v0.18.0rc1, CPU binding is enabled by default on
-ARM-based Ascend servers.**
+ARM-based Ascend servers.** CPU binding is also enabled by default on x86_64 hosts.
 
 **You usually do not need to configure it manually.** Set `enable_cpu_binding`
 only when you want to disable it or make the default explicit.
 
 ## Benefits of CPU Binding
 
-CPU Binding improves **host-side scheduling** for multi-socket ARM servers with
+CPU Binding improves **host-side scheduling** for multi-socket servers with
 Ascend NPUs. It is designed to solve three common host-side inference performance issues:
 
 - **Lower cross-NUMA traffic.** Worker processes stay closer to the CPU and
@@ -82,13 +82,21 @@ sudo yum install -y util-linux numactl procps-ng
 sudo dnf install -y util-linux numactl procps-ng
 ```
 
-**Without `numactl` / `migratepages`, vLLM Ascend skips only memory migration.**
+**On ARM, without `migratepages`, vLLM Ascend skips memory migration.**
 The worker process and runtime threads are still pinned, but pages already
 placed on remote NUMA nodes are not migrated, which **can reduce locality and
 degrade latency or throughput.**
 
 For optimal locality, use a cpuset that is evenly distributed across NUMA
 nodes. Unbalanced cpusets may reduce the locality benefit of CPU binding.
+
+On x86_64 Linux, each worker uses the CPUs in both its initial allowed CPU list
+and its NPU's topology affinity. Workers attached to the same NUMA node can
+share CPUs. Binding runs before model loading and again after warmup using the
+same CPU pool. Threads already pinned within that pool retain their affinity.
+When memory binding is enabled, the worker uses `libnuma.so.1` to request
+`MPOL_PREFERRED` for subsequent allocations. If the CPU lists do not overlap
+or topology affinity is unavailable, the worker skips binding.
 
 On 950PR&950DT Products, CPU binding uses NPU-to-CPU affinity from `npu-smi info -t topo`
 to select the worker's affinity NUMA node. Each worker main process is pinned to
@@ -138,7 +146,7 @@ sudo systemctl start irqbalance
 
 | Message | Meaning | Action |
 | --- | --- | --- |
-| `CPU binding skipped: non-ARM CPU detected.` | CPU binding only runs on ARM. | No action needed on x86_64. |
+| `Skipping x86_64 host NUMA binding: no allowed CPUs` | The NPU topology affinity is missing or has no CPUs in the worker’s allowed list. | Compare `npu-smi info -t topo` with `Cpus_allowed_list` in the worker’s `/proc/<pid>/status`. |
 | `Can not get running npu info.` | No running NPU was found, or `ASCEND_RT_VISIBLE_DEVICES` filtered all NPUs. | Check visible NPU IDs and `npu-smi info`. |
 | `Insufficient CPUs for binding...` | Fewer CPUs are available than the role split requires. Devices with IRQ binding need at least 5 CPUs per logical NPU. 950PR&950DT Products needs one full cluster per worker. | Expand the cpuset or reduce visible NPUs. |
 | `NPU topo affinity not found...` | Topology affinity is unavailable. | On 950PR&950DT Products, worker CPU binding is skipped. On other topo-affinity devices, vLLM Ascend falls back to `global_slice`. Check `npu-smi info -t topo` when topology affinity is expected. |

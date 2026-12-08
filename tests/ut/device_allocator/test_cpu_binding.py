@@ -589,10 +589,6 @@ class TestCpuBindingSupplemental(unittest.TestCase):
         device_type_patcher.start()
         self.addCleanup(device_type_patcher.stop)
 
-        arm_patcher = patch("vllm_ascend.cpu_binding.is_arm_cpu", return_value=True)
-        arm_patcher.start()
-        self.addCleanup(arm_patcher.stop)
-
         x86_patcher = patch("vllm_ascend.cpu_binding.is_x86_cpu", return_value=False)
         x86_patcher.start()
         self.addCleanup(x86_patcher.stop)
@@ -1324,21 +1320,16 @@ class TestBindingSwitch(unittest.TestCase):
 
     @patch("vllm_ascend.cpu_binding.platform.machine")
     def test_is_x86_cpu(self, mock_machine):
-        mock_machine.return_value = "x86_64"
-        self.assertTrue(is_x86_cpu())
-        mock_machine.return_value = "AMD64"
-        self.assertTrue(is_x86_cpu())
-        mock_machine.return_value = "aarch64"
-        self.assertFalse(is_x86_cpu())
+        for arch, expected in (("x86_64", True), ("AMD64", True), ("aarch64", False)):
+            mock_machine.return_value = arch
+            self.assertEqual(is_x86_cpu(), expected)
 
     @patch("vllm_ascend.cpu_binding.CpuAlloc")
     @patch("vllm_ascend.cpu_binding.is_x86_cpu", return_value=True)
     @patch("vllm_ascend.cpu_binding.is_arm_cpu", return_value=False)
     def test_bind_cpus_runs_on_x86(self, _mock_is_arm_cpu, _mock_is_x86_cpu, mock_cpu_alloc):
-        bind_cpus(1, npu_id=3, migrate_memory=False)
-        bind_cpus(1, npu_id=3, migrate_memory=True, early=True)
-
-        self.assertEqual(mock_cpu_alloc.call_args_list, [call(1, npu_id=3), call(1, npu_id=3)])
+        self.assertIsNone(bind_cpus(1, npu_id=3, migrate_memory=False))
+        self.assertIs(bind_cpus(1, npu_id=3, early=True), mock_cpu_alloc.return_value)
         self.assertEqual(
             mock_cpu_alloc.return_value.run_all.call_args_list,
             [call(migrate_memory=False), call(migrate_memory=True)],
@@ -1357,81 +1348,65 @@ class TestBindingSwitch(unittest.TestCase):
 
 
 class TestX86HostNumaBinding(unittest.TestCase):
-    def test_x86_run_all_binds_numa_pool_and_mempolicy_and_skips_irq(self):
-        cpu_alloc = make_cpu_alloc(rank_id=2)
-        cpu_alloc.current_npu = 5
-        cpu_alloc.device_info.allowed_cpus = [0, 1, 2, 5]
-        cpu_alloc.device_info.npu_affinity = {0: [0, 1, 4], 5: [2, 3, 5]}
+    def test_x86_two_pass_binding_preserves_runtime_pins(self):
+        allocator = make_cpu_alloc(rank_id=2)
+        allocator.current_npu = 5
+        allocator.device_info.allowed_cpus = [0, 1, 2, 5]
+        allocator.device_info.npu_affinity = {0: [0, 1, 4], 5: [2, 3, 5]}
+        masks = {999: {0, 1, 2, 5}}
+        proc = SimpleNamespace(pid=999, threads=lambda: [SimpleNamespace(id=tid) for tid in masks])
         mock_libnuma = MagicMock()
         mock_libnuma.set_mempolicy.return_value = 0
 
         with (
+            patch("vllm_ascend.cpu_binding.CpuAlloc", return_value=allocator),
             patch("vllm_ascend.cpu_binding.is_x86_cpu", return_value=True),
-            patch(
-                "vllm_ascend.cpu_binding.execute_command",
-                side_effect=[("0 0\n1 0\n2 1\n5 1", 0), ("", 0)],
-            ) as mock_exec,
-            patch("vllm_ascend.cpu_binding.psutil.Process", return_value=SimpleNamespace(pid=999)),
+            patch("vllm_ascend.cpu_binding.execute_command", return_value=("0 0\n1 0\n2 1\n5 1", 0)),
+            patch("vllm_ascend.cpu_binding.psutil.Process", return_value=proc),
+            patch("vllm_ascend.cpu_binding.os.sched_getaffinity", side_effect=masks.__getitem__, create=True),
+            patch("vllm_ascend.cpu_binding.os.sched_setaffinity", side_effect=masks.__setitem__, create=True),
             patch("vllm_ascend.cpu_binding.ctypes.CDLL", return_value=mock_libnuma),
             patch("vllm_ascend.cpu_binding.os.access") as mock_access,
         ):
-            cpu_alloc.run_all()
+            plan = bind_cpus(2, npu_id=5, early=True)
+            self.assertEqual(allocator.assign_main, {5: [2, 5]})
+            self.assertEqual(masks[999], {2, 5})
+            mode, mask_ref, maxnode = mock_libnuma.set_mempolicy.call_args.args
+            self.assertEqual(
+                (mode, ctypes.cast(mask_ref, ctypes.POINTER(ctypes.c_ulong)).contents.value, maxnode), (1, 2, 64)
+            )
+            mock_access.assert_not_called()
 
-        self.assertEqual(cpu_alloc.assign_main, {5: [2, 5]})
-        self.assertEqual(cpu_alloc.assign_acl, {5: []})
-        self.assertEqual(cpu_alloc.assign_rel, {5: []})
-        self.assertEqual(
-            mock_exec.call_args_list,
-            [call(["lscpu", "-e=CPU,NODE"]), call(["taskset", "-acp", "2,5", "999"])],
-        )
-        mode, mask_ref, maxnode = mock_libnuma.set_mempolicy.call_args.args
-        self.assertEqual((mode, maxnode), (1, 64))
-        self.assertEqual(ctypes.cast(mask_ref, ctypes.POINTER(ctypes.c_ulong)).contents.value, 1 << 1)
-        mock_access.assert_not_called()
+            masks.update({999: {2}, 1001: {5}, 1002: {0}, 1003: {0, 5}})
+            allocator.device_info.allowed_cpus = [2]
+            plan.apply_bindings(migrate_memory=False)
+            self.assertEqual(masks, {999: {2}, 1001: {5}, 1002: {2, 5}, 1003: {5}})
+            self.assertEqual(mock_libnuma.set_mempolicy.call_count, 1)
 
-    def test_x86_run_all_skips_mempolicy_when_disabled(self):
-        cpu_alloc = make_cpu_alloc()
-        cpu_alloc.device_info.allowed_cpus = [0, 1]
-        cpu_alloc.device_info.npu_affinity = {0: [0, 1]}
-
-        with (
-            patch("vllm_ascend.cpu_binding.is_x86_cpu", return_value=True),
-            patch("vllm_ascend.cpu_binding.execute_command", side_effect=[("0 0\n1 0", 0), ("", 0)]) as mock_exec,
-            patch("vllm_ascend.cpu_binding.psutil.Process", return_value=SimpleNamespace(pid=201)),
-            patch("vllm_ascend.cpu_binding.ctypes.CDLL") as mock_cdll,
-        ):
-            cpu_alloc.run_all(migrate_memory=False)
-
-        self.assertEqual(
-            mock_exec.call_args_list,
-            [call(["lscpu", "-e=CPU,NODE"]), call(["taskset", "-acp", "0,1", "201"])],
-        )
-        mock_cdll.assert_not_called()
-
-    def test_x86_run_all_degrades_gracefully(self):
-        cpu_alloc = make_cpu_alloc()
-        cpu_alloc.device_info.allowed_cpus = [0, 1]
-        cpu_alloc.device_info.npu_affinity = {0: [0, 1]}
-        with (
-            patch("vllm_ascend.cpu_binding.is_x86_cpu", return_value=True),
-            patch("vllm_ascend.cpu_binding.execute_command", side_effect=[("0 0\n1 0", 0), ("", 0)]) as mock_exec,
-            patch("vllm_ascend.cpu_binding.psutil.Process", return_value=SimpleNamespace(pid=301)),
-            patch("vllm_ascend.cpu_binding.ctypes.CDLL", side_effect=OSError("libnuma missing")),
-        ):
-            cpu_alloc.run_all()
-        self.assertEqual(len(mock_exec.call_args_list), 2)
-
+    def test_x86_degrades_gracefully(self):
         disjoint = make_cpu_alloc()
         disjoint.device_info.allowed_cpus = [2]
         disjoint.device_info.npu_affinity = {0: [0, 1]}
         with (
             patch("vllm_ascend.cpu_binding.is_x86_cpu", return_value=True),
-            patch("vllm_ascend.cpu_binding.execute_command", return_value=("0 0\n1 0\n2 1", 0)) as mock_exec,
+            patch("vllm_ascend.cpu_binding.execute_command", return_value=("0 0\n1 0\n2 1", 0)),
             patch("vllm_ascend.cpu_binding.ctypes.CDLL") as mock_cdll,
         ):
             disjoint.run_all()
-        mock_exec.assert_called_once_with(["lscpu", "-e=CPU,NODE"])
         mock_cdll.assert_not_called()
+
+        with patch("vllm_ascend.cpu_binding.ctypes.CDLL", side_effect=OSError("libnuma missing")):
+            CpuAlloc._set_preferred_mempolicy(0)
+
+        failed_libnuma = MagicMock()
+        failed_libnuma.set_mempolicy.return_value = -1
+        with (
+            patch("vllm_ascend.cpu_binding.ctypes.CDLL", return_value=failed_libnuma),
+            patch("vllm_ascend.cpu_binding.ctypes.get_errno", return_value=22),
+            patch("vllm_ascend.cpu_binding.logger.warning") as mock_warn,
+        ):
+            CpuAlloc._set_preferred_mempolicy(1)
+        mock_warn.assert_called_once_with("[mempolicy] set_mempolicy failed for NUMA [%s] (errno=%s)", 1, 22)
 
 
 if __name__ == "__main__":
