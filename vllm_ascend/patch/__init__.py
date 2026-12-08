@@ -1198,11 +1198,11 @@
 # ** File: worker/patch_v2_static_kernel.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 # Targets: CudaGraphManager.capture and BreakableCUDAGraphCapture._end_segment.
-# Why: vLLM v0.34.0 lacks the graph warmup hook. Segment optimization still needs a patch.
+# Why: Ascend prepares static kernels at graph warmup and optimizes completed segments.
 # How: wrap the existing warmup input factory and optimize completed graph segments.
 # Related PR: https://github.com/vllm-project/vllm/pull/70190
-# TODO: When upgrading to vLLM v0.35 and dropping v0.34.0 support, remove _wrap_capture
-#       and its registration. Override _warmup_for_capture in AscendGraphManagerMixin.
+# Future Plan: replace _wrap_capture and its registration with an override of
+#       _warmup_for_capture in AscendGraphManagerMixin. Both pinned revisions expose the hook.
 #       Call prepare_static_kernels(forward_fn, config) when enable_static_kernel is true
 #       and enable_npugraph_ex is false. Otherwise call super()._warmup_for_capture(forward_fn).
 #       Keep _wrap_end_segment until upstream provides a segment-finalization hook.
