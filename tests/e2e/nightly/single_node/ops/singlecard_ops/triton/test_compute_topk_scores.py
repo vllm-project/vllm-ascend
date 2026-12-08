@@ -113,7 +113,6 @@ def _is_ascend_score_fn(obj: object) -> bool:
 
 
 def test_compute_topk_scores_bindings():
-    importlib.import_module("vllm_ascend.patch.worker.patch_triton")
     for module_name in (
         "vllm.v1.worker.gpu.sample.sampler",
         "vllm.v1.worker.gpu.sample.prompt_logprob",
@@ -195,7 +194,6 @@ def test_custom_duplicate_candidates():
 def test_large_token_scores(num_logprobs, custom, logits_mode):
     """Large candidates stream across blocks through the actual sampler binding."""
     init_device_properties_triton()
-    importlib.import_module("vllm_ascend.patch.worker.patch_triton")
     score_fn = importlib.import_module("vllm.v1.worker.gpu.sample.sampler").compute_topk_scores
     assert _is_ascend_score_fn(score_fn)
     torch.manual_seed(42)
