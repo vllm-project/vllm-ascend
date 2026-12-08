@@ -1,0 +1,11 @@
+# Release note fragment for PR 24105.
+pr: 24105
+entries:
+  - category: performance
+    text: >-
+      Categorical sampling now runs in a single fused Triton kernel on
+      A2/A3/A5 when the decode batch fits one token per vector core,
+      collapsing the two-kernel prepare/sample pair into one launch and
+      removing intermediate workspace allocations from the sampling path.
+      The gain is most visible in high-concurrency, long-context serving. 
+      Set `VLLM_ASCEND_FUSED_SAMPLE=0` to restore the previous two-kernel behavior.
