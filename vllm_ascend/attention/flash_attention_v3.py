@@ -59,10 +59,6 @@ def _uses_hnd_kv_cache(config: VllmConfig | None = None) -> bool:
 
 
 class AscendFlashAttentionBackend(AttentionBackend):
-    @classmethod
-    def supports_pcp(cls) -> bool:
-        return True
-
     accept_output_buffer = True
     # FA3 consumes contiguous K and V component planes within each layer's byte slice.
     uses_contiguous_cache_components: ClassVar[bool] = True
@@ -129,14 +125,15 @@ class AscendFlashAttentionBackend(AttentionBackend):
 @dataclass
 class AscendFlashAttentionMetadata(AttentionMetadata):
     num_actual_tokens: int
+    num_input_tokens: int
+    num_decode_tokens: int
     query_start_loc: torch.Tensor
     seq_lens: torch.Tensor
     block_tables: torch.Tensor
     slot_mapping: torch.Tensor
     max_query_len: int
     causal: bool
-    num_input_tokens: int
-    num_decode_tokens: int
+    uses_pcp_sharded_layout: bool = False
 
     # spec -> tiling tensor consumed by each layer's forward. In graph mode this
     # aliases the builder's cache dictionary for the current graph_key; eager
@@ -332,21 +329,21 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
                 scheduler_metadata[spec] = buffer[: tiling.numel()].copy_(tiling)
             else:
                 scheduler_metadata[spec] = tiling
+        is_pcp_sharded = uses_pcp_sharded_layout(common, self.use_pcp)
         num_decode_tokens = 0
-        slots = common.slot_mapping[: common.num_actual_tokens]
-        if uses_pcp_sharded_layout(common, self.use_pcp):
-            slots = common.slot_mapping
+        if is_pcp_sharded:
             _, _, num_decode_tokens, _ = split_decodes_and_prefills(
                 common, decode_threshold=self.reorder_batch_threshold, treat_short_extends_as_decodes=False
             )
         return AscendFlashAttentionMetadata(
             num_actual_tokens=common.num_actual_tokens,
+            num_input_tokens=num_input_tokens,
+            num_decode_tokens=num_decode_tokens,
             query_start_loc=query_start_loc,
             seq_lens=seq_lens,
             block_tables=block_tables,
-            slot_mapping=slots,
-            num_input_tokens=num_input_tokens,
-            num_decode_tokens=num_decode_tokens,
+            slot_mapping=common.slot_mapping if is_pcp_sharded else common.slot_mapping[: common.num_actual_tokens],
+            uses_pcp_sharded_layout=is_pcp_sharded,
             max_query_len=max_query_len,
             causal=common.causal,
             scheduler_metadata=scheduler_metadata,
@@ -366,6 +363,8 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
 
 
 class AscendFlashAttentionImpl(AttentionImpl[AscendFlashAttentionMetadata]):
+    supports_pcp: ClassVar[bool] = True
+
     def __init__(
         self,
         num_heads: int,
@@ -475,20 +474,19 @@ class AscendFlashAttentionImpl(AttentionImpl[AscendFlashAttentionMetadata]):
         if attn_metadata is None:
             return output.fill_(0)
         if key is not None and value is not None:
-            slots = attn_metadata.slot_mapping
-            num_input_tokens = attn_metadata.num_input_tokens
-            # Only a sharded PCP step carries slots for more than one rank.
-            if slots.numel() > num_input_tokens:
-                (key, value), slots = _gather_prefill_cache_inputs(
+            slot_mapping = attn_metadata.slot_mapping
+            if attn_metadata.uses_pcp_sharded_layout:
+                num_input_tokens = attn_metadata.num_input_tokens
+                (key, value), slot_mapping = _gather_prefill_cache_inputs(
                     (key[:num_input_tokens], value[:num_input_tokens]),
-                    slots,
+                    slot_mapping,
                     get_pcp_num_replicated_tokens(
                         attn_metadata.num_decode_tokens, self.vllm_config.parallel_config.pcp_shard_decode_requests
                     ),
                 )
             else:
                 key, value = key[: attn_metadata.num_actual_tokens], value[: attn_metadata.num_actual_tokens]
-            self.do_kv_cache_update(layer, key, value, kv_cache, slots)
+            self.do_kv_cache_update(layer, key, value, kv_cache, slot_mapping)
         scheduler_key = (
             self.num_heads,
             self.num_kv_heads,
