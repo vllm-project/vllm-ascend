@@ -3,7 +3,7 @@
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 #
-"""Unified LightningIndexerV2 adapter for Qwen3.8 QSA (BF16, A5 FP8 E4M3, A2/A3 INT8)."""
+"""Unified LightningIndexerV2 adapter for Qwen3.8 QSA (BF16 and A5 FP8 E4M3)."""
 
 from __future__ import annotations
 
@@ -61,25 +61,6 @@ class QSAIndexerMetadataProtocol(Protocol):
     seq_lens: torch.Tensor
 
 
-def qsa_select_paged_tokens_int8_v2(
-    query: torch.Tensor,
-    compressed_key_cache: torch.Tensor,
-    attn_metadata: QSAIndexerMetadataProtocol,
-    token_topk: int,
-    compress_ratio: int,
-    out: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Select QSA groups with A2/A3 dynamic INT8 QuantLightningIndexerV2 (`quant_mode=2`)."""
-    del query, compressed_key_cache, attn_metadata, token_topk, compress_ratio, out
-    # TODO(A2/A3): Fill INT8 QLI-v2 query padding/quantization (`prepare_qli_query` to
-    # 32/64 heads) and `torch.ops._C_ascend.npu_quant_lightning_indexer_v2` dispatch:
-    # - A3: request-batched causal decode (`mask_mode=3`),
-    #   consuming pre-built `qsa_lightning_v2_metadata` and `qsa_c8_qli_inputs`
-    # - A2: per-row TND explicit visibility (`prepare_qli_metadata_inputs`, `mask_mode=0`)
-    # See #22278 and #23497.
-    raise NotImplementedError("TODO(A2/A3): INT8 QuantLightningIndexerV2 selection is pending implementation.")
-
-
 def qsa_select_paged_tokens_lightning_v2(
     query: torch.Tensor,
     compressed_key_cache: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
@@ -90,21 +71,7 @@ def qsa_select_paged_tokens_lightning_v2(
     *,
     indexer_format: QSAIndexerFormat | None = None,
 ) -> torch.Tensor:
-    """Select QSA groups with native request-batched LightningIndexerV2.
-
-    Supports unified format/hardware dispatch:
-    - BF16 (A2/A3/A5): `cann_ops_transformer.lightning_indexer`
-    - FP8 E4M3 (A5): `cann_ops_transformer.quant_lightning_indexer` (`quant_mode=1`, FP32 per-token scales)
-    - INT8 Dynamic (A2/A3): routes to `qsa_select_paged_tokens_int8_v2` (TODO)
-    """
-    if indexer_format is QSAIndexerFormat.INT8_DYNAMIC or (
-        isinstance(compressed_key_cache, torch.Tensor) and compressed_key_cache.dtype == torch.int8
-    ):
-        assert isinstance(compressed_key_cache, torch.Tensor)
-        return qsa_select_paged_tokens_int8_v2(
-            query, compressed_key_cache, attn_metadata, token_topk, compress_ratio, out
-        )
-
+    """Select QSA groups with BF16 LightningIndexerV2 or FP8 QuantLightningIndexerV2."""
     # CANN checks even singleton-axis strides strictly. Cache views may have
     # an arbitrary stride on the size-one head axis; normalize metadata only,
     # preserving storage, storage offset and the physical stride between pages.

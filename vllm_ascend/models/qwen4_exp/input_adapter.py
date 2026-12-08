@@ -20,7 +20,6 @@ from vllm_ascend.ops.gbsa import GBSAQuantMode, generic_block_sparse_attention_m
 
 from .c8_formats import QSAIndexerFormat, QSAKVCacheFormat, layer_kv_format
 from .gbsa import GBSA_COMPRESS_RATIO, GBSA_PAGE_SIZE
-from .int8_c8_backend import prepare_int8_qli_schedule
 
 
 def _tensor_storage_signature(tensor: torch.Tensor) -> tuple[object, ...]:
@@ -43,8 +42,6 @@ def _layer_indexer_format(layer: Any) -> QSAIndexerFormat:
     dtype = getattr(compressed_cache, "dtype", None)
     if dtype == torch.uint8:
         return QSAIndexerFormat.FP8_E4M3
-    if dtype == torch.int8 or getattr(layer.indexer, "c8_enabled", False):
-        return QSAIndexerFormat.INT8_DYNAMIC
     return QSAIndexerFormat.BF16
 
 
@@ -250,7 +247,6 @@ class Qwen4ExpPreparedInputAdapter:
             self._prepare_lightning(
                 layer,
                 compressed,
-                full_graph=full_graph,
                 prepared_this_step=prepared_this_step,
             )
             # Mixed Prefill/Decode dispatch slices GBSA rows dynamically.  Keep
@@ -288,20 +284,9 @@ class Qwen4ExpPreparedInputAdapter:
         layer: Any,
         metadata: Any,
         *,
-        full_graph: bool = True,
         prepared_this_step: dict[tuple[object, ...], Any],
     ) -> None:
         indexer_format = _layer_indexer_format(layer)
-        if indexer_format is QSAIndexerFormat.INT8_DYNAMIC:
-            prepare_int8_qli_schedule(
-                layer,
-                metadata,
-                full_graph=full_graph,
-                prepared_this_step=prepared_this_step,
-                persist_metadata=self._persistent_metadata,
-            )
-            return
-
         rows = metadata.num_actual_tokens
         requests = metadata.seq_lens.shape[0]
         lengths = metadata.seq_lens[:requests]
@@ -383,8 +368,6 @@ class Qwen4ExpPreparedInputAdapter:
         max_groups = int(layer.indexer.token_topk // layer.indexer.compress_ratio)
         num_kv_heads = int(layer.num_kv_heads)
         is_mxfp8 = kv_format is QSAKVCacheFormat.MXFP8_C8
-        if kv_format is QSAKVCacheFormat.INT8_C8:
-            raise NotImplementedError("A2/A3 INT8 GBSA metadata preparation is pending implementation.")
         field = "qsa_mxfp8_gbsa_metadata" if is_mxfp8 else "qsa_gbsa_metadata"
         quant_mode = int(GBSAQuantMode.MXFP8) if is_mxfp8 else 0
 

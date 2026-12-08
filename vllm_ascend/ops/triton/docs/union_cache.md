@@ -52,7 +52,6 @@ tokens. Let `P` count physical pages, `R` requests, `C` block-table columns,
 | `cache` | Input | Four tensors | E4M3 K/V `[P, 128, 1, D]`, uint8 K scales `[P, 128, 1, D/32]` and V scales `[P, 2, 1, 2D]` |
 | `current_kv` | Input | Two BF16 tensors `[N, 1, D]` | Current K/V before cache quantization. Row and channel strides may differ between tensors. |
 | `pages`, `destinations`, `restore_indices` | Input | Contiguous integer vectors | Mapping from the planner. The bounded single-request path also permits padded entries. |
-| `v_scale` | Attribute | None on A5 | Reserved for INT8 |
 | Returned K/V | Output | Two contiguous BF16 tensors `[max(M, 1), 128, 1, D]` | Temporary storage owned by this call |
 
 For channel `d`, restore K by multiplying the E4M3 payload by the E8M0
@@ -65,9 +64,9 @@ returns a single zero page for each output.
 
 ## Constraints
 
-- Each TP rank has one KV head with `D = 192` or `256`. K and V share the
+- Each TP rank has one KV head with `D = 256`. K and V share the
   same page stride and each page is internally contiguous. Scale regions are
-  contiguous. D192 masks the final 64 lanes of a 256-channel tile.
+  contiguous.
 - The planner can use request pages when `N * G >= 16384` and either the
   table has at most 4,096 entries or the CPU bound covers at most 32,768
   active logical pages. A dense request plan can also select this path
@@ -84,7 +83,7 @@ returns a single zero page for each output.
 These Ascend-specific kernels let the existing BF16 Union operator consume
 selected pages from a compressed cache. The model owns layout reuse and
 dispatch. See the [Triton implementation](../qwen4_exp/union_cache.py),
-[page planner](../../../models/qwen4_exp/union_layout.py) and [JIT analysis](qwen4_exp_jit.md).
+[page planner](../../../models/qwen4_exp/union_layout.py) and [JIT analysis in PR #24381](https://github.com/vllm-project/vllm-ascend/pull/24381).
 
 ## Test cases
 
@@ -97,8 +96,8 @@ pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp
 ```
 
 The reference constructs the expected BF16 pages directly and overlays
-current tokens by logical position. The cases use exactly representable
-history values and unit scales. They require exact page IDs and visible K/V,
+current tokens by logical position. The overlay test varies K scales by page,
+token and 32-channel group, and V scales by page and channel. It checks exact page IDs and visible K/V,
 including shared page zero, mixed pages, empty history and padded bounds.
 The shared-prefix case also requires identical BF16 attention results for
 the compact table and an independently constructed table of distinct pages.

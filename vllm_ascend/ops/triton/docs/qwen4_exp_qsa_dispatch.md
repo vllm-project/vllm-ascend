@@ -56,7 +56,7 @@ Only the first `sparse_count[head, row]` output indices may be consumed. Entries
 - Residual-token positions and effective visible lengths are runtime data.
 - KV length, visible length, row count, tensor strides, and request IDs are runtime values. Backend type/alignment specialization still applies; packing sequence-length stride 1 versus a strided view can select distinct bounded variants.
 - `TABLE_BLOCK` is the bounded power-of-two capacity of the configured block table.
-- `REQUEST_LAYOUT` and `SAVED_ROW_LENGTHS` specialize the output writes. See the [JIT analysis](qwen4_exp_jit.md).
+- `REQUEST_LAYOUT` and `SAVED_ROW_LENGTHS` specialize the output writes. See the [JIT analysis in PR #24381](https://github.com/vllm-project/vllm-ascend/pull/24381).
 - Triton-Ascend 3.6.0.post2 only requires power-of-two `tl.arange` ranges in SIMT mode. The A3 HACC lowering used here accepts and emits the fixed 515-lane QSA packing range; a real-NPU compile/run test and TTIR are retained with validation evidence.
 
 PCP full-graph execution uses standard GBSA with its padded metadata.

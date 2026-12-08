@@ -29,6 +29,12 @@ For each row and head, compute `s = max(abs(float32(x))) / 448`, using
 launches one program per vector below 2,048 tokens and tiles 32 vectors per
 program from 2,048 tokens onward. Empty input returns empty outputs.
 
+Both kernels correct the FP32 quotient using the remainder computed by a
+fused multiply-add. This matters at E4M3 rounding boundaries. For a row
+starting with 84 and 57 and otherwise zero, the scale is exactly 0.1875
+and the second code is `0x7a`. Multiplying by a rounded reciprocal of 448
+can change that code to `0x79`.
+
 The compressed index key needs 132 bytes per state for one KV head. A packed
 page holds all 128-byte code vectors followed by all four-byte FP32 scales.
 The scale region requires four-byte alignment. The indexer also accepts
@@ -54,8 +60,7 @@ For the first `min(N, S)` rows, slot `s` addresses page `s // 128` and token
 `s % 128`. The kernel skips slots outside `[0, 128 * P)`. Valid destinations
 must be unique within the launch. Other slots keep their previous contents.
 The fused store requires A5, Triton and `D = 256`. When the wrapper returns
-False, the model issues separate K-scale, K and V stores. This also covers
-the supported `D = 192` geometry.
+False for an incompatible layout, the model issues separate K-scale, K and V stores.
 
 ## Constraints
 
@@ -72,7 +77,7 @@ for one kernel page.
 An E8M0 byte `b` represents `2 ** (b - 127)` for `0 <= b <= 254`. Byte
 255 denotes NaN. During V calibration loading, QSA rejects 255 and maps
 zero-absmax channels encoded as byte 0 to unit scale (127) before computing
-reciprocals. For example, D256 uses 2,048 K-scale bytes and 1,024
+reciprocals. D256 uses 2,048 K-scale bytes and 1,024
 V-scale bytes per page, in addition to 32,768 bytes each for K and V.
 The decode query is dynamically quantized with the same grouping as K.
 
@@ -88,16 +93,17 @@ which can change on graph replay with fixed tensor geometry.
 These Ascend kernels implement the Qwen4 Exp indexer and cache contracts.
 The model handles quantization and dispatch for the main K/V cache, and
 Triton fuses the three cache writes for D256. See the [model caller](../../../models/qwen4_exp/qsa.py),
-[allocator](../../../models/qwen4_exp/cache_config.py) and [JIT analysis](qwen4_exp_jit.md).
+[allocator](../../../models/qwen4_exp/cache_config.py) and [JIT analysis in PR #24381](https://github.com/vllm-project/vllm-ascend/pull/24381).
 
 ## Test cases
 
 From the repository root, run the layout and scale lifecycle tests. The last
-command requires an A5 device and checks a captured cache write after reload.
+two commands require A5 and check FP8 rounding and graph replay after reload.
 
 ```bash
 pytest -q tests/ut/models/qwen4_exp/test_unified_c8_framework.py
 pytest -q tests/ut/models/qwen4_exp/test_gbsa_adapter.py
+pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_qsa.py -k indexer_fp8_rounding
 pytest -q tests/e2e/pull_request/one_card/aclgraph/test_qsa_v_scale_reload_a5.py
 ```
 

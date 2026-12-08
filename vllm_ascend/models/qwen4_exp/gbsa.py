@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Adapt the generic CANN GBSA operator to Qwen4Exp QSA semantics (BF16 / MXFP8 / INT8)."""
+"""Adapt the generic CANN GBSA operator to Qwen4Exp QSA semantics (BF16 / MXFP8)."""
 
 import torch
 
@@ -13,6 +13,7 @@ from vllm_ascend.ops.triton.qwen4_exp.gbsa_input_preparation import prepare_qsa_
 GBSA_COMPRESS_RATIO = 4
 GBSA_RESIDUAL_TOKENS = GBSA_COMPRESS_RATIO - 1
 GBSA_PAGE_SIZE = 128
+MXFP8_HEAD_DIM = 256
 
 
 def resolve_qsa_kv_layout(key_cache: torch.Tensor) -> tuple[int, str]:
@@ -54,8 +55,8 @@ def qsa_gbsa_attention(
     num_kv_heads = key_cache.shape[2]
     is_mxfp8 = q_scale is not None
     if q_scale is not None:
-        if query.dtype != torch.float8_e4m3fn or query.shape[-1] not in (192, 256):
-            raise ValueError("QSA MXFP8 GBSA requires FP8 E4M3 Q/K/V and D192 or D256")
+        if query.dtype != torch.float8_e4m3fn or query.shape[-1] != MXFP8_HEAD_DIM:
+            raise ValueError(f"QSA MXFP8 GBSA requires FP8 E4M3 Q/K/V and head_dim={MXFP8_HEAD_DIM}")
         if k_scale is None or v_scale is None:
             raise ValueError("QSA MXFP8 GBSA requires Q/K/V scales")
         expected_shapes = (

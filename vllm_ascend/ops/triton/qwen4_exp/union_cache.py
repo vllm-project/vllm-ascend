@@ -242,10 +242,8 @@ def compact_current_destinations(num_pages, slots, page_map):
     return torch.where(valid_slot & (page >= 0), page * 128 + slot.remainder(128), -1)
 
 
-def materialize_prepared_pages(cache, current_kv, pages, destinations, *, v_scale=None, restore_indices=None):
-    """Restore selected C8 pages (MXFP8 on A5; INT8 on A2/A3) to BF16 and overlay fresh rows."""
-    if cache[0].dtype == torch.int8:
-        return materialize_int8_union_pages(cache, current_kv, pages, destinations, v_scale=v_scale)
+def materialize_prepared_pages(cache, current_kv, pages, destinations, *, restore_indices=None):
+    """Restore selected MXFP8 pages to BF16 and overlay fresh rows."""
     k, v, ks, vs = cache
     current_k, current_v = current_kv
     n = pages.numel()
@@ -290,14 +288,3 @@ def materialize_prepared_pages(cache, current_kv, pages, destinations, *, v_scal
         out_k = current_k.new_zeros(shape)
         out_v = current_v.new_zeros(shape)
     return out_k, out_v
-
-
-def materialize_int8_union_pages(cache, current_kv, pages, destinations, *, v_scale=None):
-    """Dequantize selected A2/A3 INT8 history pages to BF16 and overlay fresh BF16 rows."""
-    del cache, current_kv, pages, destinations, v_scale
-    # TODO(A2/A3): Implement Triton INT8 -> BF16 Union page restoration kernel
-    # (`_restore_int8_pages` + `_scatter_int8_current_rows`, see #23497) for P-node
-    # prefill disaggregation when Union GBSA does not consume INT8 C8 directly.
-    raise NotImplementedError(
-        "TODO(A2/A3): INT8 C8 Union prefill page materialization is pending implementation on A2/A3."
-    )

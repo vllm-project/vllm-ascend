@@ -428,9 +428,7 @@ def can_fuse_qsa_compress_norm_store(
     """
     if raw_keys.dtype != torch.bfloat16:
         return False
-    # TODO(A2/A3): Extend `compressed_cache` check to accept 132-byte `torch.int8`
-    # indexer pages (`(1, _FUSED_INDEX_HEAD_DIM + INT8_C8_SCALE_BYTES)`) once
-    # `_compress_qsa_groups_kernel(..., FUSE_C8_STORE=True)` is filled in.
+    # TODO(A2/A3): Validate the INT8 indexer layout here when adding fused INT8 stores.
     return (
         raw_keys.ndim == 3
         and raw_keys.shape[1:] == (1, _FUSED_INDEX_HEAD_DIM)
@@ -597,6 +595,15 @@ def qsa_compress_groups_with_ratio(
 
 
 @triton.jit
+def _qsa_indexer_div(x, divisor):
+    # A5 vector division can miss an FP32 rounding boundary even with div_rn.
+    # Recover the remainder with one rounding before the final FP8 cast.
+    quotient = tl.div_rn(x, divisor)
+    remainder = tl.fma(-quotient, divisor, x)
+    return quotient + tl.div_rn(remainder, divisor)
+
+
+@triton.jit
 def _quantize_qsa_indexer_rows_kernel(
     x,
     y,
@@ -609,9 +616,9 @@ def _quantize_qsa_indexer_rows_kernel(
     group = tl.program_id(0)
     col = tl.arange(0, 128)
     v = tl.load(x + (group // heads * step0 + group % heads * step1) + col * step2).to(tl.float32)
-    scale = tl.max(tl.abs(v), 0) * (1.0 / 448.0)
+    scale = _qsa_indexer_div(tl.max(tl.abs(v), 0), 448.0)
     scale = tl.where(scale == 0.0, 1.0, scale)
-    fp8 = tl.div_rn(v, scale).to(tl.float8e4nv)
+    fp8 = _qsa_indexer_div(v, scale).to(tl.float8e4nv)
     tl.store(y + group * 128 + col, fp8.to(tl.uint8, bitcast=True))
     tl.store(s + group, scale)
 
@@ -633,9 +640,9 @@ def _quantize_qsa_indexer_tile(
     offset = row // heads * token_stride + row % heads * head_stride
     valid = row < rows
     values = tl.load(x + offset[:, None] + col[None, :] * col_stride, valid[:, None], other=0).to(tl.float32)
-    scale = tl.max(tl.abs(values), 1) * (1.0 / 448.0)
+    scale = _qsa_indexer_div(tl.max(tl.abs(values), 1), 448.0)
     scale = tl.where(scale == 0.0, 1.0, scale)
-    codes = tl.div_rn(values, scale[:, None]).to(tl.float8e4nv)
+    codes = _qsa_indexer_div(values, scale[:, None]).to(tl.float8e4nv)
     tl.store(y + row[:, None] * 128 + col[None, :], codes.to(tl.uint8, bitcast=True), valid[:, None])
     tl.store(scales + row, scale, valid)
 

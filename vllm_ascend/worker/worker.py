@@ -438,15 +438,17 @@ class NPUWorker(GPUWorker):
                 drain()
 
     def wake_up(self, tags: list[str] | None = None) -> None:
+        from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+
         # Weights stay resident across a KV-only release/wake, so FRACTAL_NZ
         # weights are unaffected and only weight-bearing wakes reject NZ.
         wake_weights = tags is None or "weights" in tags
         if wake_weights:
             self._check_nz_disabled()
         self.sleep_mode_backend.resume(tags)
+        if wake_weights and isinstance(self.model_runner, NPUModelRunner):
+            self.model_runner.restore_c8_mxfp_scale_weights()
         if tags is None or "kv_cache" in tags:
-            from vllm_ascend.worker.v2.model_runner import NPUModelRunner
-
             if isinstance(self.model_runner, NPUModelRunner):
                 self.model_runner.restore_c8_mxfp_v_scale_caches()
             self._kv_cache_suspended = False

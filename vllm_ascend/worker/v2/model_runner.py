@@ -725,14 +725,14 @@ class NPUModelRunner(GPUModelRunner):
             shared_pages = isinstance(getattr(layer, "impl", None), AscendC8MXFPAttentionBackendImpl)
             if shared_pages:
                 scale, value_scale_cache = layer.v_cache_scale, layer.kv_cache[3]
-                fill_mxfp_v_scale_cache(scale, value_scale_cache)
             else:
-                # Dedicated scale storage only needs reload and wake-up handling.
                 getter = getattr(type(layer), "get_mxfp_v_scale_cache_entry", None)
                 entry = getter(layer) if getter is not None else None
                 if entry is None:
                     continue
                 scale, value_scale_cache, refresh_scale = entry
+            # MRV2 can assign layer.kv_cache directly, bypassing the layer's bind hook.
+            fill_mxfp_v_scale_cache(scale, value_scale_cache)
             assert value_scale_cache.shape[0] % num_blocks == 0
             kernel_blocks_per_page = value_scale_cache.shape[0] // num_blocks
             # Keep a host copy so kv_cache wake-up does not read weights-pool
@@ -748,20 +748,28 @@ class NPUModelRunner(GPUModelRunner):
                 )
             )
 
-    def refresh_c8_mxfp_v_scale_cpu_copies(self, *, kv_resident: bool = False) -> None:
-        """Refresh host copies and resident dedicated scale banks after weight reload/update.
+    def restore_c8_mxfp_scale_weights(self) -> None:
+        # Seed discarded parameters before a partial update. This lets the layer
+        # distinguish an omitted scale from a valid, even entirely zero, calibration.
+        for entry in self._c8_mxfp_v_scale_caches:
+            if entry.refresh_scale is not None:
+                entry.value_scale.copy_(entry.value_scale_cpu)
 
-        Skip overwriting a snapshot if the live parameter contains zeros (e.g. a
-        level-2 discarded page untouched by a partial update or a checkpoint
-        without v_cache_scale); sanitized E8M0 scales never contain 0.
-        """
+    def refresh_c8_mxfp_v_scale_cpu_copies(self, *, kv_resident: bool = False) -> None:
+        """Refresh host copies and resident dedicated scale banks after weight reload/update."""
         for entry in self._c8_mxfp_v_scale_caches:
             refreshed = entry.value_scale.detach().to(device="cpu", copy=True)
-            if bool((refreshed != 0).all()):
-                # Kernel-format updates can bypass the layer post-load hook.
-                if entry.refresh_scale is not None and not torch.equal(refreshed, entry.value_scale_cpu):
-                    entry.refresh_scale(kv_resident)
-                entry.value_scale_cpu = refreshed
+            if torch.equal(refreshed, entry.value_scale_cpu):
+                continue
+            if entry.refresh_scale is not None:
+                # Direct updates bypass post-load normalization. Snapshot the
+                # normalized bytes used by both the reciprocal and the cache.
+                entry.refresh_scale(kv_resident)
+                refreshed.copy_(entry.value_scale)
+            elif not bool((refreshed != 0).all()):
+                # Dense scales may still be discarded after a partial update.
+                continue
+            entry.value_scale_cpu = refreshed
 
     def restore_c8_mxfp_v_scale_caches(self) -> None:
         """Refill C8_MXFP static V scale caches after KV cache memory is remapped."""

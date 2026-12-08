@@ -9,10 +9,28 @@ from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.models.qwen4_exp.gbsa import qsa_gbsa_attention
 from vllm_ascend.ops.triton.qwen4_exp.gbsa_input_preparation import prepare_qsa_gbsa_inputs
-from vllm_ascend.ops.triton.qwen4_exp.qsa import pack_qsa_group_indices_npu
+from vllm_ascend.ops.triton.qwen4_exp.qsa import pack_qsa_group_indices_npu, quantize_qsa_indexer_rows
 
 pytestmark = pytest.mark.skipif(not HAS_TRITON, reason="Triton is not available")
 requires_a3 = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A3, reason="Requires Ascend A3")
+
+
+@pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend A5 FP8")
+@pytest.mark.parametrize("tokens", [2047, 2048])
+def test_qsa_indexer_fp8_rounding(tokens):
+    # 57 / (84 / 448) is exactly halfway between two E4M3 values.
+    # Multiplying by the rounded reciprocal of 448 changes the tie to 0x79.
+    x = torch.randn((tokens, 1, 128), dtype=torch.bfloat16, generator=torch.Generator().manual_seed(293))
+    x[:2].zero_()
+    x[0, 0, :2] = torch.tensor([84, 57])
+    scales = x.float().abs().amax(dim=-1, keepdim=True) / 448.0
+    scales.masked_fill_(scales == 0, 1.0)
+    expected = (x.float() / scales).to(torch.float8_e4m3fn).view(torch.uint8)
+    assert expected[0, 0, 1] == 0x7A
+
+    codes, actual_scales = quantize_qsa_indexer_rows(x.npu())
+    torch.testing.assert_close(actual_scales.cpu(), scales, rtol=0, atol=0)
+    torch.testing.assert_close(codes.view(torch.uint8).cpu(), expected, rtol=0, atol=0)
 
 
 @requires_a3
@@ -215,24 +233,37 @@ def test_qwen4_exp_gbsa_npugraph_replays_updated_input() -> None:
     _assert_gbsa_close(captured_output, expected_replay)
 
 
-@pytest.mark.parametrize("current_visible", (2050, 2051, 2052))
+@pytest.mark.parametrize("packed", [False, True])
 @torch.inference_mode()
-def test_qsa_gbsa_preparation_reuses_saved_mtp_tail(current_visible: int) -> None:
-    groups = torch.arange(512, dtype=torch.int32, device="npu").unsqueeze(0)
-    saved_tail = torch.tensor([[2048, 2049, -1]], dtype=torch.int32, device="npu")
-    compact = torch.cat((groups, saved_tail), dim=1)
-    positions = torch.tensor([current_visible - 1], dtype=torch.int64, device="npu")
-    lengths = torch.tensor([current_visible], dtype=torch.int32, device="npu")
-    token_to_req = torch.tensor([0], dtype=torch.int32, device="npu")
-    block_table = torch.arange(17, dtype=torch.int32, device="npu").unsqueeze(0)
+def test_qsa_gbsa_preparation_reuses_saved_mtp_tail(packed: bool) -> None:
+    # One query per request. Live lengths advance while the saved selection stays fixed.
+    groups = torch.arange(512, dtype=torch.int32)
+    compact = torch.cat((groups, torch.tensor([2048, 2049, -1], dtype=torch.int32))).repeat(3, 1).npu()
+    lengths = torch.tensor([2050, 2051, 2052], dtype=torch.int32, device="npu")
+    token_to_req = torch.arange(3, dtype=torch.int32, device="npu")
+    table = torch.arange(51, dtype=torch.int32).reshape(3, 17)
+    block_table = table.npu()
+    offsets = torch.arange(4, dtype=torch.int64, device="npu") if packed else None
 
-    sparse, counts, visible, _, _ = prepare_qsa_gbsa_inputs(
-        compact, positions, lengths, token_to_req, block_table, num_kv_heads=1
+    sparse, counts, visible, cu_query, row_table = prepare_qsa_gbsa_inputs(
+        compact,
+        lengths.long() - 1,
+        lengths,
+        token_to_req,
+        block_table,
+        num_kv_heads=1,
+        query_start_loc=offsets,
+        saved_row_lengths=packed,
     )
 
-    torch.testing.assert_close(sparse[0, 0, :512].cpu(), torch.arange(512, dtype=torch.int32), rtol=0, atol=0)
-    torch.testing.assert_close(counts.cpu(), torch.tensor([[512]], dtype=torch.int32), rtol=0, atol=0)
-    torch.testing.assert_close(visible.cpu(), torch.tensor([2050], dtype=torch.int32), rtol=0, atol=0)
+    torch.testing.assert_close(sparse[0].cpu(), groups.expand(3, -1))
+    assert counts.tolist() == [[512, 512, 512]]
+    assert visible.tolist() == [2050, 2050, 2050]
+    assert lengths.tolist() == [2050, 2051, 2052]
+    assert cu_query.tolist() == [0, 1, 2, 3]
+    torch.testing.assert_close(row_table.cpu(), table)
+    if packed:
+        assert cu_query is offsets and row_table is block_table
 
 
 @pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend A5 GBSA")

@@ -59,13 +59,20 @@ def test_union_history_overlay(table, history, queries, bound, expected_pages, e
     assert layout.pages.tolist() == expected_pages
     assert layout.restore_indices.tolist() == expected_restore
 
-    # E4M3 0x38 and 0x40 encode 1 and 2. E8M0 127 is a unit scale.
+    # Build the BF16 reference in logical channel order before packing E8M0 scales.
     shape = (num_pages, 128, 1, dim)
+    page = torch.arange(num_pages)
+    key = (page + 1).view(-1, 1, 1, 1).float()
+    value = -key
+    k_exp = (page[:, None, None] + torch.arange(128)[:, None] + torch.arange(dim // 32)) % 11 - 5
+    v_exp = (page[:, None] + torch.arange(dim)) % 13 - 6
+    ref_k = key * torch.exp2(k_exp.float()).repeat_interleave(32, dim=-1).unsqueeze(2)
+    ref_v = (value * torch.exp2(v_exp.float())[:, None, None, :]).expand(shape)
     cache = (
-        torch.full(shape, 0x38, dtype=torch.uint8, device=device),
-        torch.full(shape, 0x40, dtype=torch.uint8, device=device),
-        torch.full((num_pages, 128, dim // 32), 127, dtype=torch.uint8, device=device),
-        torch.full((num_pages, 4 * dim), 127, dtype=torch.uint8, device=device),
+        key.expand(shape).to(torch.float8_e4m3fn).contiguous().view(torch.uint8).to(device),
+        value.expand(shape).to(torch.float8_e4m3fn).contiguous().view(torch.uint8).to(device),
+        (k_exp + 127).to(device=device, dtype=torch.uint8),
+        (v_exp + 127).repeat_interleave(2, dim=-1).repeat(1, 2).to(device=device, dtype=torch.uint8),
     )
     current_k = torch.full((len(slots), 1, dim), 3, dtype=torch.bfloat16, device=device)
     current_v = torch.full_like(current_k, 4)
@@ -73,10 +80,12 @@ def test_union_history_overlay(table, history, queries, bound, expected_pages, e
         cache, (current_k, current_v), layout.pages, layout.current_destinations, restore_indices=layout.restore_indices
     )
     assert out_k.shape == out_v.shape == (len(expected_pages), 128, 1, dim)
-    for row, prefix, length in zip(layout.block_table.cpu(), history, lengths):
-        for output, old, fresh in ((out_k, 1, 3), (out_v, 2, 4)):
-            actual = output.cpu()[row.long()].flatten(0, 1)[:length]
-            assert (actual[:prefix] == old).all()
+    for output, reference, fresh in ((out_k, ref_k, 3), (out_v, ref_v, 4)):
+        restored = output.cpu()
+        for source, row, prefix, length in zip(table, layout.block_table.cpu(), history, lengths):
+            actual = restored[row.long()].flatten(0, 1)[:length]
+            expected = reference[source].flatten(0, 1)[:prefix].bfloat16()
+            torch.testing.assert_close(actual[:prefix], expected, rtol=0, atol=0)
             assert (actual[prefix:] == fresh).all()
 
 
