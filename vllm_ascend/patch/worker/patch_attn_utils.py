@@ -9,10 +9,7 @@ from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
 from vllm.v1.attention.backend import CommonAttentionMetadata
 
 from vllm_ascend.attention.indexer import AscendHiSparseIndexerBackend, AscendSFAIndexerBackend
-from vllm_ascend.patch.worker.patch_bind_kv_cache import (
-    bind_kv_cache,
-    bind_kv_cache_to_layers,
-)
+from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.utils import prepare_ascend_kernel_block_sizes
 from vllm_ascend.worker.v2.attn_utils import (
@@ -100,13 +97,6 @@ vllm.v1.worker.gpu.attn_utils.prepare_kernel_block_sizes = prepare_ascend_kernel
 # vLLM main (#53781) routes init_kv_cache through bind_kv_cache_to_layers,
 # which Ascend overrides with direct raw-allocation binding.
 vllm.v1.worker.gpu.attn_utils.bind_kv_cache_to_layers = bind_kv_cache_to_layers
-
-# ``vllm.v1.worker.utils`` is the binding source for the 310P V2 model runner
-# (``vllm_ascend/_310p/worker/v2/model_runner.py``, which imports
-# ``bind_kv_cache`` by name from it). Installing the shared Ascend
-# implementations here keeps it working without a runner-specific patch package.
-v1_worker_utils.bind_kv_cache = bind_kv_cache
-v1_worker_utils.bind_kv_cache_to_layers = bind_kv_cache_to_layers
 
 if vllm_version_is("0.34.0"):
     vllm.v1.worker.gpu.model_runner.get_kv_cache_spec = get_kv_cache_spec
