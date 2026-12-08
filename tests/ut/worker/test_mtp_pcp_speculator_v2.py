@@ -507,7 +507,8 @@ def test_non_pcp_propose_handles_target_graph_padding(mode, query_ends):
 @pytest.mark.parametrize("pcp_enabled", [False, True])
 @pytest.mark.parametrize("mismatch", ["tokens", "uniform"])
 @pytest.mark.parametrize("dummy_run", [False, True])
-def test_propose_renegotiates_pcp_draft_dp_sync(pcp_enabled, mismatch, dummy_run) -> None:
+@pytest.mark.parametrize("skip_drafts", [False, True])
+def test_propose_renegotiates_pcp_draft_dp_sync(pcp_enabled, mismatch, dummy_run, skip_drafts) -> None:
     speculator = object.__new__(AscendMTPSpeculator)
     speculator.enable_adaptive_verification = False
     speculator.speculative_config = SimpleNamespace(enforce_eager=False)
@@ -521,6 +522,7 @@ def test_propose_renegotiates_pcp_draft_dp_sync(pcp_enabled, mismatch, dummy_run
         eager=True,
         num_reqs=16,
         max_query_len=None,
+        skip_drafts=skip_drafts,
     )
 
     def parent_propose(*args, **kwargs):
@@ -545,6 +547,7 @@ def test_propose_renegotiates_pcp_draft_dp_sync(pcp_enabled, mismatch, dummy_run
         patch.object(MTPSpeculator, "propose", side_effect=parent_propose) as parent,
     ):
         speculator.propose(input_batch, attn_metadata, *[MagicMock() for _ in range(9)], dp_sync, dummy_run=dummy_run)
+    assert parent.call_args.kwargs["num_speculative_tokens"] == (0 if dummy_run and skip_drafts else None)
     assert parent.call_args.args[0] is input_batch
     assert parent.call_args.args[11] is (None if pcp_enabled else dp_sync)
     assert speculator.input_batch is input_batch

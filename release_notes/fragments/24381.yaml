@@ -1,7 +1,0 @@
-pr: 24381
-entries:
-  - category: feature
-    text: >-
-      Qwen3.8-Flash-Next supports MXFP8 KV caching on Ascend 950 with
-      `--kv-cache-dtype mxfp8`. Use `--kv-cache-dtype-skip-layers 48` to
-      keep the MTP cache in BF16. Prefill-only producers use BF16 Union.

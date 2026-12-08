@@ -300,6 +300,10 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         """
         self.input_batch = input_batch
         self._eplb_dummy_run = dummy_run
+        # Upstream dummy runs omit K. Match the real ranks after their DP vote.
+        # K=0 still runs draft prefill to populate history KV for later chunks.
+        if dummy_run and getattr(dp_sync_state, "skip_drafts", False):
+            num_speculative_tokens = 0
         # PCP can change the draft prefill token layout and uniform decode
         # shape. Negotiate its DP agreement instead of reusing the target's.
         sync_state = None if self.pcp_manager is not None else dp_sync_state
