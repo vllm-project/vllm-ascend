@@ -14,21 +14,6 @@
 constexpr uint32_t PING_PONG_STAGES = 2;
 constexpr uint32_t BYTE_SIZE_16_BIT = 2;
 
-template <typename T>
-CATLASS_DEVICE T AlignUp(T a, T b) {
-    return (b == 0) ? 0 : (a + b - 1) / b * b;
-}
-
-template <typename T>
-CATLASS_DEVICE T Min(T a, T b) {
-    return (a > b) ? b : a;
-}
-
-template <typename T>
-CATLASS_DEVICE T Max(T a, T b) {
-    return (a > b) ? a : b;
-}
-
 namespace Catlass::Gemm::Block {
 
 
@@ -71,7 +56,6 @@ struct BlockSchedulerGdnFwdO {
 
     bool isRunning;
     bool processNewTask {true};
-    bool firstLoop {true};
     bool lastLoop {false};
     GDNFwdOOffsets offsets[PING_PONG_STAGES];
     int32_t currStage{PING_PONG_STAGES - 1};
@@ -190,79 +174,12 @@ struct BlockSchedulerGdnFwdOCube : public BlockSchedulerGdnFwdO {
     }
 
     CATLASS_DEVICE
-    bool NeedProcessCube1() {
-        return true;
-    }
-
-    CATLASS_DEVICE
     GDNFwdOOffsets& GetCube1Offsets() {
         return offsets[(currStage - 1) % PING_PONG_STAGES];
     }
 
     CATLASS_DEVICE
-    GemmCoord GetCube1Shape() {
-        GDNFwdOOffsets& cube1Offsets = GetCube1Offsets();
-        return GemmCoord{cube1Offsets.blockTokens, cube1Offsets.blockTokens, kHeadDim};
-    }
-
-    CATLASS_DEVICE
-    bool NeedProcessCube23() {
-        if (unlikely(firstLoop)) {
-            firstLoop = false;
-            return false;
-        }
-        return true;
-    }
-
-    CATLASS_DEVICE
     GDNFwdOOffsets& GetCube23Offsets() {
-        return offsets[(currStage - 2) % PING_PONG_STAGES];
-    }
-
-    CATLASS_DEVICE
-    GemmCoord GetCube2Shape() {
-        GDNFwdOOffsets& cube2Offsets = GetCube23Offsets();
-        return GemmCoord{kHeadDim, cube2Offsets.vTileDim, cube2Offsets.blockTokens};
-    }
-
-    CATLASS_DEVICE
-    GemmCoord GetCube3Shape() {
-        GDNFwdOOffsets& cube2Offsets = GetCube23Offsets();
-        return GemmCoord{kHeadDim, cube2Offsets.vTileDim, cube2Offsets.blockTokens};
-    }
-
-};
-
-struct BlockSchedulerGdnFwdOVec : public BlockSchedulerGdnFwdO {
-    CATLASS_DEVICE
-    BlockSchedulerGdnFwdOVec() {}
-
-    CATLASS_DEVICE
-    void Init(GM_ADDR cu_seqlens, GM_ADDR chunk_offsets, GM_ADDR tiling) {
-        BlockSchedulerGdnFwdO::Init(cu_seqlens, chunk_offsets, tiling, AscendC::GetBlockIdx() / AscendC::GetSubBlockNum(), AscendC::GetBlockNum());
-    }
-
-    CATLASS_DEVICE
-    bool NeedProcessVec1() {
-        return isRunning;
-    }
-
-    CATLASS_DEVICE
-    bool NeedProcessVec2() {
-        if (unlikely(firstLoop)) {
-            firstLoop = false;
-            return false;
-        }
-        return true;
-    }
-
-    CATLASS_DEVICE
-    GDNFwdOOffsets& GetVec1Offsets() {
-        return offsets[(currStage - 1) % PING_PONG_STAGES];
-    }
-    
-    CATLASS_DEVICE
-    GDNFwdOOffsets& GetVec2Offsets() {
         return offsets[(currStage - 2) % PING_PONG_STAGES];
     }
 

@@ -11,9 +11,7 @@
 // MUST be pack(1). The host serializer (register/tilingdata_base.h::FieldHandler) lays
 // fields out with no alignment padding at all, so any padding here shifts every field
 // after it. With pack(8) the uint64 workspaceOffset below lands at offset 96 instead of
-// 92 and all four TCubeTiling structs at 104 instead of 100, giving bogus GM staging
-// pointers and garbage matmul tiling ("The DDR address of the MTE instruction is out of
-// range" on 310P).
+// 92 and mmAttn at offset 104 instead of 100.
 #pragma pack(push, 1)
 struct alignas(8) ChunkGatedDeltaRuleComputeWyTilingData {
     int64_t batch;
@@ -31,9 +29,6 @@ struct alignas(8) ChunkGatedDeltaRuleComputeWyTilingData {
     uint32_t usedCoreNum;
     uint64_t workspaceOffset;
     TCubeTiling mmAttn;
-    TCubeTiling mmSquare;
-    TCubeTiling mmApplyU;
-    TCubeTiling mmApplyW;
 };
 #pragma pack(pop)
 

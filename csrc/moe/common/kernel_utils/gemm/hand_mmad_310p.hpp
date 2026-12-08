@@ -36,30 +36,6 @@ static constexpr uint32_t HM_FRAC = 256;   // elements per 16x16 fractal (fp16)
 
 CATLASS_DEVICE constexpr uint32_t HmRoundUp16(uint32_t v) { return (v + 15) / 16 * 16; }
 
-/// Issue-only GM->L1 Nd2Nz load (MTE2), the same descriptor HandMmad's own
-/// GM->L1 stage would build. No fences: the caller owns the MTE2 handoff, so a
-/// batch of these can be issued early and the whole stream hidden under the
-/// previous body's compute.  nValue/dValue follow Nd2NzParams: nValue rows of
-/// dValue elements, GM row stride ld, landing as zN of the stored matrix.
-template <class ArchTag>
-CATLASS_DEVICE void HmLoadGmToL1(
-    Catlass::Arch::Resource<ArchTag> &res,
-    AscendC::GlobalTensor<half> const &gm, uint32_t ld,
-    uint32_t nValue, uint32_t dValue, uint32_t l1Off)
-{
-    auto l1 = res.l1Buf.template GetBufferByByte<half>(l1Off);
-    AscendC::Nd2NzParams p;
-    p.ndNum = 1;
-    p.nValue = nValue;
-    p.dValue = dValue;
-    p.srcNdMatrixStride = 0;
-    p.srcDValue = ld;
-    p.dstNzC0Stride = HmRoundUp16(nValue);
-    p.dstNzNStride = 1;
-    p.dstNzMatrixStride = 0;
-    AscendC::DataCopy(l1, gm, p);
-}
-
 /// One tile of C = A @ B, landing in L0C[l0cOff] and then staged to UB[ubStageOff]
 /// in NZ order. All offsets are bytes.
 ///

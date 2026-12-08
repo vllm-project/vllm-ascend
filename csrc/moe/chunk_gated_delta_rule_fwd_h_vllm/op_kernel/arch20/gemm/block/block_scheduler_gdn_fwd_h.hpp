@@ -17,18 +17,8 @@ using namespace Catlass;
 constexpr uint32_t PING_PONG_STAGES = 2;
 
 template <typename T>
-CATLASS_DEVICE T AlignUp(T a, T b) {
-    return (b == 0) ? 0 : (a + b - 1) / b * b;
-}
-
-template <typename T>
 CATLASS_DEVICE T Min(T a, T b) {
     return (a > b) ? b : a;
-}
-
-template <typename T>
-CATLASS_DEVICE T Max(T a, T b) {
-    return (a > b) ? a : b;
 }
 
 namespace Catlass::Gemm::Block {
@@ -293,17 +283,6 @@ struct BlockSchedulerGdnFwdHCube : public BlockSchedulerGdnFwdH {
     CATLASS_DEVICE
     void Init(GM_ADDR cu_seqlens, GM_ADDR chunk_indices, GM_ADDR tiling, GM_ADDR user) {
         BlockSchedulerGdnFwdH::Init(cu_seqlens, chunk_indices, tiling, user, AscendC::GetBlockIdx(), AscendC::GetBlockNum());
-    }
-
-};
-
-struct BlockSchedulerGdnFwdHVec : public BlockSchedulerGdnFwdH {
-    CATLASS_DEVICE
-    BlockSchedulerGdnFwdHVec() {}
-
-    CATLASS_DEVICE
-    void Init(GM_ADDR cu_seqlens, GM_ADDR chunk_indices, GM_ADDR tiling, GM_ADDR user) {
-        BlockSchedulerGdnFwdH::Init(cu_seqlens, chunk_indices, tiling, user, AscendC::GetBlockIdx() / AscendC::GetSubBlockNum(), AscendC::GetBlockNum());
     }
 
 };

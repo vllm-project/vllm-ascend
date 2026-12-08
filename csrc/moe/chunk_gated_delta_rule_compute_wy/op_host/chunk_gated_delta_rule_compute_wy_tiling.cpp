@@ -1,6 +1,5 @@
 #include "chunk_gated_delta_rule_compute_wy_tiling.h"
 
-#include <algorithm>
 #include <register/op_impl_registry.h>
 #include <tiling/tiling_api.h>
 
@@ -18,37 +17,29 @@ static constexpr int64_t FIXED_CHUNK = 64;
 // 310P dav_m200 UB is 192KB. K=V=128 fits since the kernel solves W and U in two
 // passes with a single fp32 RHS resident (~178KB peak); see compute_wy_kernel.h.
 static constexpr int64_t MAX_HEAD_DIM = 128;
-// 32KB: the matmul lib stages VECCALC operands through this workspace; a
-// 128-wide apply needs 16KB for B alone. 8KB (a prior shrink) silently
-// overruns at head dim 128 and emits NaN — K=64 fit exactly and stayed green,
-// which hid the breakage for a day.
+// Local workspace used by the library Gram matmul.
 static constexpr uint32_t LOCAL_WORKSPACE_BYTES = 32 * 1024;
-// Per-core GM staging for Cube inputs: A_half(64*MAX_HEAD_DIM) + B_half(64*MAX_HEAD_DIM).
+// Keep the existing per-core GM workspace layout.
 static constexpr uint32_t STAGING_A_BYTES = FIXED_CHUNK * MAX_HEAD_DIM * sizeof(uint16_t);
 static constexpr uint32_t STAGING_B_BYTES = FIXED_CHUNK * MAX_HEAD_DIM * sizeof(uint16_t);
 // A_half + B_half staging + fp32 A-snapshot slot for the two-pass solve.
 static constexpr uint32_t SNAP_BYTES = FIXED_CHUNK * FIXED_CHUNK * sizeof(float);
 static constexpr uint32_t PER_CORE_STAGING_BYTES = STAGING_A_BYTES + STAGING_B_BYTES + SNAP_BYTES;
 
-static ge::graphStatus FillCubeTiling(gert::TilingContext *context, int64_t m, int64_t n, int64_t k, bool bTranspose,
-                                      TCubeTiling &out, bool abFromUb = false)
+static ge::graphStatus FillGramTiling(gert::TilingContext *context, TCubeTiling &out)
 {
     auto ascendcPlatform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
     matmul_tiling::MatmulApiTiling mm(ascendcPlatform);
-    const auto abPos = abFromUb ? matmul_tiling::TPosition::VECCALC : matmul_tiling::TPosition::GM;
-    mm.SetAType(abPos, matmul_tiling::CubeFormat::ND, matmul_tiling::DataType::DT_FLOAT16,
-                false);
-    mm.SetBType(abPos, matmul_tiling::CubeFormat::ND, matmul_tiling::DataType::DT_FLOAT16,
-                bTranspose);
+    mm.SetAType(matmul_tiling::TPosition::VECCALC, matmul_tiling::CubeFormat::ND,
+                matmul_tiling::DataType::DT_FLOAT16, false);
+    mm.SetBType(matmul_tiling::TPosition::VECCALC, matmul_tiling::CubeFormat::ND,
+                matmul_tiling::DataType::DT_FLOAT16, true);
     mm.SetCType(matmul_tiling::TPosition::VECCALC, matmul_tiling::CubeFormat::ND,
                 matmul_tiling::DataType::DT_FLOAT);
     mm.SetBias(false);
-    mm.SetOrgShape(m, n, k);
-    // Cap the tiled block at the 64-wide chunk: on 310P a cube base dim of 128 is
-    // mis-driven by this kernel (baseN=128 -> wrong results, baseK=128 -> aicore timeout).
-    // OrgShape keeps the real sizes so strides are right; the kernel re-sets
-    // SetOrgShape/SetSingleShape at runtime and the matmul iterates internally.
-    mm.SetShape(std::min<int64_t>(m, FIXED_CHUNK), std::min<int64_t>(n, FIXED_CHUNK), std::min<int64_t>(k, FIXED_CHUNK));
+    // GemmATransB slices the inner dimension into blocks of at most 64.
+    mm.SetOrgShape(FIXED_CHUNK, FIXED_CHUNK, FIXED_CHUNK);
+    mm.SetShape(FIXED_CHUNK, FIXED_CHUNK, FIXED_CHUNK);
     mm.SetBufferSpace(-1, -1, -1);
     mm.SetFixSplit(FIXED_CHUNK, FIXED_CHUNK, FIXED_CHUNK);
     if (mm.GetTiling(out) == -1) {
@@ -107,28 +98,7 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleComputeWy(gert::TilingContext *context
     }
     context->SetBlockDim(usedCoreNum);
 
-    // All cube work runs as <=64-wide tiles: the kernel slices K and N itself and
-    // re-sets OrgShape/SingleShape per call. Tilings generated at any dim above 64
-    // wedge MatmulImpl::Init on the device (bisected: Init alone hangs at K=128),
-    // so every tiling is generated for the 64^3 tile.
-    // mmAttn: kBeta[64,<=64] @ K[64,<=64]^T -> [64,64], K-slices accumulated in UB.
-    if (FillCubeTiling(context, FIXED_CHUNK, FIXED_CHUNK, FIXED_CHUNK, /*bTranspose=*/true, tiling.mmAttn,
-                       /*abFromUb=*/true) != ge::GRAPH_SUCCESS) {
-        return ge::GRAPH_FAILED;
-    }
-    // mmSquare: P[64,64] @ P[64,64] -> [64,64]
-    if (FillCubeTiling(context, FIXED_CHUNK, FIXED_CHUNK, FIXED_CHUNK, /*bTranspose=*/false, tiling.mmSquare) !=
-        ge::GRAPH_SUCCESS) {
-        return ge::GRAPH_FAILED;
-    }
-    // mmApplyU / mmApplyW: P/T[64,64] @ R[64,<=64] column slices, operands fed
-    // straight from UB (no GM staging round-trip).
-    if (FillCubeTiling(context, FIXED_CHUNK, FIXED_CHUNK, FIXED_CHUNK, /*bTranspose=*/false, tiling.mmApplyU,
-                       /*abFromUb=*/true) != ge::GRAPH_SUCCESS) {
-        return ge::GRAPH_FAILED;
-    }
-    if (FillCubeTiling(context, FIXED_CHUNK, FIXED_CHUNK, FIXED_CHUNK, /*bTranspose=*/false, tiling.mmApplyW,
-                       /*abFromUb=*/true) != ge::GRAPH_SUCCESS) {
+    if (FillGramTiling(context, tiling.mmAttn) != ge::GRAPH_SUCCESS) {
         return ge::GRAPH_FAILED;
     }
 

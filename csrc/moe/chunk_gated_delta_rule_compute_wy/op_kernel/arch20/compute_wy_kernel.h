@@ -110,9 +110,7 @@ class KernelComputeWy {
     const uint32_t localWsBytes = localWorkspaceSize_ == 0 ? (32 * 1024) : localWorkspaceSize_;
     pipe_->InitBuffer(mmLocalWsBuf_, localWsBytes);
     microMm_.Init(pipe_);
-    cubeGemm_.Init(&tiling->mmAttn, &tiling->mmSquare, &tiling->mmApplyU, &tiling->mmApplyW, pipe_,
-                   mmLocalWsBuf_.Get<uint8_t>(), localWsBytes, workspace, tiling->workspaceOffset,
-                   perCoreWorkspaceBytes_, usedCoreNum_, kHeadDim_, vHeadDim_);
+    cubeGemm_.Init(&tiling->mmAttn, pipe_, mmLocalWsBuf_.Get<uint8_t>());
 
     uint32_t maxAlign = (alignK_ > alignV_ ? alignK_ : alignV_);
     if (maxAlign < FIXED_CHUNK_SIZE) {
@@ -319,10 +317,6 @@ class KernelComputeWy {
     }
     PipeBarrier<PIPE_V>();
   }
-  __aicore__ inline void LoadKChunk(uint32_t b, uint32_t kHeadIdx, uint32_t tokenStart, LocalTensor<half> kHalf) const {
-    LoadBthdChunk(kGm_, kHalf, b, tokenStart, kHeadIdx, kNumHead_, kHeadDim_, alignK_);
-    SyncEvent<HardEvent::MTE2_V>(HardEvent::MTE2_V);
-  }
   __aicore__ inline void StoreQKKernel(uint32_t b, uint32_t kHeadIdx, uint32_t tokenStart,
                                        LocalTensor<half> qHalf) const {
     LoadBthdChunk(qGm_, qHalf, b, tokenStart, kHeadIdx, kNumHead_, kHeadDim_, alignK_);
@@ -425,18 +419,6 @@ class KernelComputeWy {
     }
     PipeBarrier<PIPE_V>();
   }
-  __aicore__ inline void CastFloatRowsToHalf(LocalTensor<half> dst, const LocalTensor<float> src, uint32_t rows,
-                                             uint32_t cols, uint32_t srcLda) {
-    if (srcLda == cols) {
-      Cast(dst, src, RoundMode::CAST_NONE, rows * cols);
-      PipeBarrier<PIPE_V>();
-      return;
-    }
-    for (uint32_t row = 0; row < rows; ++row) {
-      Cast(dst[row * cols], src[row * srcLda], RoundMode::CAST_NONE, cols);
-    }
-    PipeBarrier<PIPE_V>();
-  }
 
   __aicore__ inline bool NeedsFp32ForwardSubstitution(const LocalTensor<float> a,
                                                       LocalTensor<float> absScratch,
@@ -492,53 +474,6 @@ class KernelComputeWy {
     ReduceSum(reduceScratch, scratch, work, ATTEN_ELEMS);
     SyncEvent<HardEvent::V_S>(HardEvent::V_S);
     return reduceScratch.GetValue(0);
-  }
-
-  // Exact in-place solve R = (I-A)^-1 R for ANY ||A|| (fp32 coefficients).
-  // Blocked forward substitution: rows in 4 blocks of 16. Off-diagonal updates
-  // R_b += A[b,<b] @ R_<b run on the cube against the already-solved prefix
-  // (fp16 operands, fp32 accumulate — same precision class as the RHS itself);
-  // only the 16x16 diagonal blocks stay on the serial scalar path, cutting the
-  // per-RHS scalar issues from 2016 to 480.
-  __aicore__ inline void Fp32ForwardSubstitution(const LocalTensor<float> a, LocalTensor<float> r, uint32_t dim,
-                                                 uint32_t lda, LocalTensor<half> aHalf, LocalTensor<half> bHalf,
-                                                 LocalTensor<float> cScratch) {
-    constexpr uint32_t BLK = 16;
-    SyncEvent<HardEvent::V_S>(HardEvent::V_S);
-    for (uint32_t b0 = 0; b0 < FIXED_CHUNK_SIZE; b0 += BLK) {
-      if (b0 > 0) {
-        // Cast the A block [16, b0] (lda 64) and the solved prefix rows [b0, dim]
-        // (lda) to half, then R_b += A_blk @ R_prefix on the cube.
-        Cast(aHalf, a[b0 * FIXED_CHUNK_SIZE], RoundMode::CAST_NONE, static_cast<uint64_t>(b0), BLK,
-             {1, 1, static_cast<uint8_t>(b0 * sizeof(half) / 32 == 0 ? 1 : b0 * sizeof(half) / 32),
-              static_cast<uint8_t>(FIXED_CHUNK_SIZE * sizeof(float) / 32)});
-        PipeBarrier<PIPE_V>();
-        CastFloatRowsToHalfSized(bHalf, r, b0, dim, lda);
-        SyncEvent<HardEvent::V_MTE3>(HardEvent::V_MTE3);
-        cubeGemm_.ApplyGeneric(cScratch, aHalf, bHalf, BLK, dim, b0);
-        // R_b += C
-        const BinaryRepeatParams arp{1, 1, 1, static_cast<uint8_t>(lda * sizeof(float) / 32),
-                                     static_cast<uint8_t>(lda * sizeof(float) / 32),
-                                     static_cast<uint8_t>(dim * sizeof(float) / 32)};
-        Add(r[b0 * lda], r[b0 * lda], cScratch, static_cast<uint64_t>(dim > 64 ? 64 : dim), BLK, arp);
-        if (dim > 64) {
-          Add(r[b0 * lda + 64], r[b0 * lda + 64], cScratch[64], static_cast<uint64_t>(dim - 64), BLK, arp);
-        }
-        PipeBarrier<PIPE_V>();
-        SyncEvent<HardEvent::V_S>(HardEvent::V_S);
-      }
-      for (uint32_t row = b0 + 1; row < b0 + BLK; ++row) {
-        const uint32_t aRowOffset = row * FIXED_CHUNK_SIZE;
-        const uint32_t rRowOffset = row * lda;
-        for (uint32_t col = b0; col < row; ++col) {
-          const float coefficient = a.GetValue(aRowOffset + col);
-          // No per-Axpy barrier: the V queue executes in order, and every
-          // dependency in this chain is V-to-V.
-          Axpy(r[rRowOffset], r[col * lda], coefficient, static_cast<int32_t>(dim));
-        }
-      }
-      SyncEvent<HardEvent::V_S>(HardEvent::V_S);
-    }
   }
 
   // Rows-limited compact cast: dst[rows, cols] (lda cols) <- src[rows, srcLda].
@@ -599,7 +534,7 @@ class KernelComputeWy {
 
   // Materialises T = (I−A)⁻¹ = Π(I + A^{2^k}) once via doubling ON T:
   //   T ← I; per round: T ← T + P·T, P ← P². All 64×64, all fp32-accumulated.
-  // Afterwards each RHS solve is ONE matmul per 64-wide slice (GemmApplyReplace),
+  // Afterwards each RHS solve is ONE matmul per 64-wide slice,
   // instead of re-running the whole chain per RHS as the two-pass solve did.
   // Layout (no new buffers): T fp32 lives in tOut (tmpBuf); the C scratch for the
   // T-build applies is halfLocal reinterpreted as float (K half is dead by now);
@@ -716,70 +651,6 @@ class KernelComputeWy {
     return (total >= 0.0f && total < 1.0e30f) ? reduce.GetValue(0) : 1.0e30f;
   }
 
-  __aicore__ inline void IrResidual(LocalTensor<float> a, LocalTensor<float> x,
-                                    LocalTensor<float> original, uint32_t column) {
-    LocalTensor<float> residual = tmpBuf_.Get<float>();
-    LocalTensor<float> cubeScratch = storeBuf_.Get<half>().ReinterpretCast<float>();
-    LocalTensor<float> splitScratch = halfBuf_.Get<half>().ReinterpretCast<float>();
-    LocalTensor<half> splitHalf = qHalfBuf_.Get<half>();
-    // All input operands are fully staged before MmNz2 writes its aliased C.
-    IrNdToNz(cubeScratch, a, 64);
-    IrNdToNz(residual, x, 128, column);
-    microMm_.MmNz2(cubeScratch, cubeScratch, residual, splitHalf, splitScratch);
-    IrNzToNd(residual, cubeScratch);
-    // r = b - x + A*x. Cube multiplication uses hi/lo split operands with
-    // FP32 accumulation; lo*lo is omitted. This is not exact FP32 residual
-    // arithmetic, and requires independent numerical tests on all inputs.
-    const BinaryRepeatParams rp{1, 1, 1, 8, 8, 16};
-    Sub(residual, residual, x[column], static_cast<uint64_t>(64), 64, rp);
-    PipeBarrier<PIPE_V>();
-    Add(residual, residual, original[column], static_cast<uint64_t>(64), 64, rp);
-    PipeBarrier<PIPE_V>();
-  }
-
-  __aicore__ inline bool IrSolve(LocalTensor<float> a, LocalTensor<float> rhs) {
-    LocalTensor<float> original = mmLocalWsBuf_.Get<uint8_t>().ReinterpretCast<float>();
-    LocalTensor<float> residual = tmpBuf_.Get<float>();
-    LocalTensor<float> cNz = storeBuf_.Get<half>().ReinterpretCast<float>();
-    LocalTensor<float> correction = halfBuf_.Get<half>().ReinterpretCast<float>();
-    LocalTensor<half> halfFeed = halfBuf_.Get<half>();
-    LocalTensor<half> inverse = qHalfBuf_.Get<half>()[ATTEN_ELEMS];
-    Adds(original, rhs, 0.0f, 64 * 128);
-    PipeBarrier<PIPE_V>();
-    for (uint32_t column = 0; column < 128; column += 64) {
-      CastFloatRowsToHalfSized(halfFeed, original[column], 64, 64, 128);
-      microMm_.MmANz(rhs[column], inverse, halfFeed, cNz, 64, 128);
-    }
-    for (uint32_t iteration = 0; iteration < 1; ++iteration) {
-      for (uint32_t column = 0; column < 128; column += 64) {
-        IrResidual(a, rhs, original, column);
-        Cast(halfFeed, residual, RoundMode::CAST_NONE, ATTEN_ELEMS);
-        PipeBarrier<PIPE_V>();
-        microMm_.MmANz(correction, inverse, halfFeed, cNz, 64, 64);
-        Add(rhs[column], rhs[column], correction, static_cast<uint64_t>(64), 64,
-            {1, 1, 1, 16, 16, 8});
-        PipeBarrier<PIPE_V>();
-      }
-    }
-    // Conservative empirical convergence gate. Small backward residual alone
-    // is NOT a proof of forward accuracy for ill-conditioned systems; the
-    // standalone golden/real-input suite remains mandatory for this candidate.
-    float maxResidual = 0.0f;
-    float maxSolution = 0.0f;
-    for (uint32_t column = 0; column < 128; column += 64) {
-      IrResidual(a, rhs, original, column);
-      const float rMax = IrMaxAbs(residual);
-      if (rMax > maxResidual) maxResidual = rMax;
-      Muls(residual, rhs[column], 1.0f, static_cast<uint64_t>(64), 64, {1, 1, 8, 16});
-      PipeBarrier<PIPE_V>();
-      const float xMax = IrMaxAbs(residual);
-      if (xMax > maxSolution) maxSolution = xMax;
-    }
-    return maxSolution < 1.0e29f && maxResidual < 1.0e29f &&
-           (maxResidual == 0.0f || maxResidual * irInverseNorm_ <=
-            5.0e-4f * maxSolution * (1.0f - irDefectNorm_));
-  }
-
   // Alternative rounding correction: retain FP32 T, split both T and RHS
   // into hi/lo half operands, accumulate three products in FP32. No repeated
   // residual matmuls. Finite/range checks are not accuracy certification:
@@ -824,7 +695,6 @@ class KernelComputeWy {
     // forward-error screen does NOT replace external per-chunk cosine tests.
     NeedsFp32ForwardSubstitution(cScratch, scratch, expGBuf_.Get<float>(), negABuf_.Get<float>());
     irInverseNorm_ = gateMaxRowSum_;
-    irDefectNorm_ = 0.0f;  // final screen uses ||T_fp32||inf directly
     if (!(irInverseNorm_ < 60000.0f)) return false;
     IrNdToNz(scratch, cScratch, 64);
     // A is dead after the FP32 inverse. Keep T in its16KB buffer, freeing
@@ -1163,7 +1033,7 @@ class KernelComputeWy {
   bool valid_{false};
   // Max |row sum| of A from the last gate check; NaN when the data was NaN.
   float gateMaxRowSum_{0.0f};
-  float irInverseNorm_{0.0f}, irDefectNorm_{0.0f};
+  float irInverseNorm_{0.0f};
   uint32_t batch_{0}, seqlen_{0}, kNumHead_{0}, vNumHead_{0}, kHeadDim_{0}, vHeadDim_{0};
   uint32_t chunkSize_{0}, numChunks_{0}, headGroups_{0}, alignK_{0}, alignV_{0}, chunkKElems_{0}, chunkVElems_{0};
   uint32_t maxAlign_{0};
