@@ -148,7 +148,7 @@ def load_quant_flashmla_context_rows(latent, rope, block_table, seq_lens, seq_of
 
 def store_quant_flashmla_rows(latent, rope, cache, slots):
     if cache[0].ndim == 5:
-        scatter_mxfp_pa_nz_kv_cache(latent, rope, *cache, slots)
+        scatter_mxfp_pa_nz_kv_cache(latent, rope, cache[0], cache[1], slots)
     else:
         DeviceOperator.reshape_and_cache(
             key=latent, value=rope, key_cache=cache[0], value_cache=cache[1], slot_mapping=slots
