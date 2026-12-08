@@ -9,18 +9,21 @@ from vllm_ascend.models.hy_v4_flash import attention, compressed_indexer, indexp
 from vllm_ascend.models.hy_v4_flash.indexpool_ops import pooled_keys, select_pool_candidates
 
 
-@pytest.mark.parametrize("rank", [0, 1])
-def test_tp2_indexer_scores_local_rows_at_their_causal_boundary(monkeypatch, rank):
-    group = SimpleNamespace(world_size=2, rank_in_group=rank, device_group=object())
+@pytest.mark.parametrize("tp_size,rank", [(2, 0), (2, 1), (4, 0), (4, 1), (4, 2), (4, 3)])
+@pytest.mark.parametrize("quantized", [False, True])
+def test_prefill_indexer_scores_local_rows_at_their_causal_boundary(monkeypatch, tp_size, rank, quantized):
+    group = SimpleNamespace(world_size=tp_size, rank_in_group=rank, device_group=object())
     monkeypatch.setattr(compressed_indexer, "get_tp_group", lambda: group)
     monkeypatch.setattr(torch.npu, "current_stream", lambda device: None)
-    rows, first_visible = 2048, 32784
+    rows, first_visible = (4096 if quantized else 2048), 32784
     query = torch.arange(rows).to(torch.bfloat16)
     weights = torch.arange(rows)
     ids = torch.arange(rows, dtype=torch.int32)[:, None].expand(-1, compressed_indexer.BUDGET)
-    shard = slice(rank * 1024, (rank + 1) * 1024)
+    shard_rows = rows // tp_size
+    shard = slice(rank * shard_rows, (rank + 1) * shard_rows)
 
-    def score(q, w, pool, visible, stream):
+    def score(q, w, pool, visible, stream, ratio=compressed_indexer.RATIO, budget=compressed_indexer.BUDGET):
+        assert ratio == compressed_indexer.RATIO and budget == compressed_indexer.BUDGET
         assert torch.equal(q, query[shard]) and torch.equal(w, weights[shard])
         assert visible == first_visible + shard.stop - 16
         return ids[shard], (visible - 1) // compressed_indexer.RATIO, None
@@ -35,12 +38,47 @@ def test_tp2_indexer_scores_local_rows_at_their_causal_boundary(monkeypatch, ran
         return group_ids
 
     tp_device_group = group.device_group
-    monkeypatch.setattr(compressed_indexer, "_score_chunk", score)
+    score_name = "_score_c8_chunk" if quantized else "_score_chunk"
+    select = compressed_indexer.select_many_c8 if quantized else compressed_indexer.select_many
+    monkeypatch.setattr(compressed_indexer, score_name, score)
     monkeypatch.setattr(compressed_indexer.dist, "all_gather_into_tensor", gather)
     monkeypatch.setattr(compressed_indexer, "merge_group_rows", merge)
-    assert torch.equal(
-        compressed_indexer.select_many(query, weights, None, first_visible, tail=None, tp_shard=True), ids
-    )
+    assert torch.equal(select(query, weights, None, first_visible, tail=None, tp_shard=True), ids)
+
+
+@pytest.mark.parametrize(
+    "tp_size,has_group,rows,first_visible",
+    [
+        (1, True, 4096, 32784),
+        (8, True, 4096, 32784),
+        (4, False, 4096, 32784),
+        (4, True, 2048, 32784),
+        (4, True, 4112, 32784),
+        (4, True, 4096, 8208),
+    ],
+)
+def test_prefill_lic8_keeps_local_scoring_when_tp_sharding_is_unavailable(
+    monkeypatch, tp_size, has_group, rows, first_visible
+):
+    group = SimpleNamespace(world_size=tp_size, rank_in_group=0, device_group=object() if has_group else None)
+    monkeypatch.setattr(compressed_indexer, "get_tp_group", lambda: group)
+    monkeypatch.setattr(torch.npu, "current_stream", lambda device: None)
+    query, weights = torch.empty(rows), torch.empty(rows)
+    ids = torch.zeros(rows, compressed_indexer.BUDGET, dtype=torch.int32)
+
+    def score(q, w, pool, visible, stream, ratio=compressed_indexer.RATIO, budget=compressed_indexer.BUDGET):
+        assert ratio == compressed_indexer.RATIO and budget == compressed_indexer.BUDGET
+        assert q is query and w is weights
+        assert visible == first_visible + rows - 16
+        return ids, (visible - 1) // compressed_indexer.RATIO, None
+
+    def unexpected_gather(*args, **kwargs):
+        pytest.fail("rank-local LIC8 must not start a collective")
+
+    monkeypatch.setattr(compressed_indexer, "_score_c8_chunk", score)
+    monkeypatch.setattr(compressed_indexer.dist, "all_gather_into_tensor", unexpected_gather)
+    monkeypatch.setattr(compressed_indexer, "merge_group_rows", lambda selected, *a, **kw: selected)
+    assert compressed_indexer.select_many_c8(query, weights, None, first_visible, tail=None, tp_shard=True) is ids
 
 
 def test_decode_pool_keys_keep_position_encoding(monkeypatch):

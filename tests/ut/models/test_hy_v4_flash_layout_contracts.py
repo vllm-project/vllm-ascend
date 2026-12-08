@@ -110,6 +110,7 @@ def test_pd_sliding_decode_defaults_to_cann_and_masks_inactive_queries(monkeypat
     layer.use_fp8_cache = True
     layer.share_swa_c8_reads = False
     layer.indexer = None
+    layer.decode_index_scales = None
     layer.window = window
     layer.max_model_len = 4096
     layer.local_heads = heads
@@ -226,7 +227,8 @@ def test_compact_decode_tiles_keep_request_page_tables_and_output_order(monkeypa
 
 
 @pytest.mark.parametrize("batch", [1, 2, 3, 4, 5, 7, 8, 9, 16, 17, 32, 64, 128])
-def test_sparse_verification_keeps_c8_batched_for_both_indexpool_routes(monkeypatch, batch):
+@pytest.mark.parametrize("quantized,ratio,budget", [(False, 4, 511), (True, 4, 511), (True, 8, 255)])
+def test_sparse_verification_keeps_c8_batched_for_both_indexpool_routes(monkeypatch, batch, quantized, ratio, budget):
     from vllm_ascend.models.hy_v4_flash import indexpool_ops
 
     queries = 6
@@ -236,8 +238,15 @@ def test_sparse_verification_keeps_c8_batched_for_both_indexpool_routes(monkeypa
     cache = SimpleNamespace(device=SimpleNamespace(type="npu"), shape=(1, 1000))
     request_tiles = []
     single_requests = []
+    page_scales = object() if quantized else None
+    paged_state = object()
 
-    def select(q, weights, pages, page_table, visible, max_groups):
+    expected_geometry = ratio, budget
+
+    def select(q, weights, pages, page_table, visible, max_groups, *, ratio, budget, scales=None, selection_state=None):
+        assert scales is page_scales
+        assert selection_state is (paged_state if quantized else None)
+        assert (ratio, budget) == expected_geometry
         size = page_table.shape[0]
         request_tiles.append(size)
         assert torch.equal(q.view(size, queries)[:, 0], page_table.flatten() * queries)
@@ -251,6 +260,10 @@ def test_sparse_verification_keeps_c8_batched_for_both_indexpool_routes(monkeypa
         assert visible.shape == (queries,)
         return q
 
+    def select_generic(q, weights, pool, visible, compress_ratio, history_budget):
+        assert (compress_ratio, history_budget) == expected_geometry
+        return select_one(q.long(), weights, pool, visible, None, fuse_postprocess=False)
+
     def compact(layer, q, kv, page_table, block_size, selected):
         assert selected.shape == (batch, queries, 1)
         torch.testing.assert_close(selected.view(-1, 1), rows)
@@ -261,7 +274,12 @@ def test_sparse_verification_keeps_c8_batched_for_both_indexpool_routes(monkeypa
         native_decode_attention=True,
         use_fp8_cache=True,
         share_swa_c8_reads=False,
-        indexer=SimpleNamespace(ratio=4, budget=511, num_heads=16, encode_queries=lambda *args, **kwargs: (rows, rows)),
+        indexer=SimpleNamespace(
+            ratio=ratio,
+            budget=budget,
+            num_heads=16,
+            encode_queries=lambda *args, **kwargs: (rows, rows),
+        ),
         window=512,
         max_model_len=8192,
         local_heads=32,
@@ -270,12 +288,15 @@ def test_sparse_verification_keeps_c8_batched_for_both_indexpool_routes(monkeypa
         decode_data_fusions=True,
         incremental_index_pool=True,
         decode_index_pages=object(),
+        decode_index_scales=page_scales,
         ops=attention_backend.triton_ops,
         _short_indexpool_capture=False,
     )
     monkeypatch.setattr(attention_backend, "_update_decode_pool", lambda *args: None)
     monkeypatch.setattr(attention_backend, "_compact_c8_context", compact)
     monkeypatch.setattr(indexpool_ops, "select_pages", select)
+    monkeypatch.setattr(attention_backend, "sparse_candidates", select_generic)
+    monkeypatch.setattr(indexpool_ops, "prepare_paged_indexpool_selection", lambda *a, **kw: paged_state)
     monkeypatch.setattr(attention_backend, "_read_decode_pool", lambda layer, cache, table, *args: table)
     monkeypatch.setattr(attention_backend, "prepare_indexpool_selection", lambda *args: None)
     monkeypatch.setattr(attention_backend, "native_indexpool_select", select_one)
@@ -290,6 +311,71 @@ def test_sparse_verification_keeps_c8_batched_for_both_indexpool_routes(monkeypa
         assert not request_tiles
         assert single_requests == list(range(batch))
     assert torch.equal(out, rows)
+
+
+@pytest.mark.parametrize("incremental_pool", [False, True])
+def test_eager_decode_fallback_uses_configured_candidate_geometry(monkeypatch, incremental_pool):
+    ratio, budget, heads, sequence_length, query_rows = 8, 2, 3, 27, 4
+    block_size = 64 if incremental_pool else 60
+    pool = torch.arange(1, 4, dtype=torch.bfloat16)[:, None].expand(-1, 128)
+    query = torch.ones(query_rows, 1, 1)
+    weights = torch.ones(query_rows, heads)
+    index_query = torch.ones(query_rows, heads, 128, dtype=torch.bfloat16)
+    width = (budget + 1) * ratio
+    snapshot = torch.empty(query_rows, width, dtype=torch.int64)
+    table = torch.tensor([0], dtype=torch.int32)
+    read_paths = []
+
+    def copy_pool_keys(cache, block_table, keys, first_group, actual_block_size, compress_ratio, *, write, end_group):
+        read_paths.append("pooled")
+        assert (first_group, actual_block_size, compress_ratio, write, end_group) == (0, block_size, ratio, False, None)
+        keys.copy_(pool)
+
+    def read_index_rows(cache, block_table, actual_block_size, history, position_ndim):
+        read_paths.append("raw")
+        assert (actual_block_size, position_ndim) == (block_size, 2)
+        torch.testing.assert_close(history, torch.arange(sequence_length // ratio * ratio))
+        return pool, history
+
+    def encode_keys(raw, positions, *, full_graph):
+        assert not full_graph
+        assert positions.numel() == 24
+        return raw
+
+    def must_not_select_with_fixed_geometry(*args, **kwargs):
+        pytest.fail("Nondefault geometry was passed to the fixed-shape native IndexPool")
+
+    layer = SimpleNamespace(
+        indexer=SimpleNamespace(ratio=ratio, budget=budget, num_heads=heads, encode_keys=encode_keys),
+        incremental_index_pool=incremental_pool,
+        decode_index_scales=None,
+        decode_data_fusions=True,
+        ops=SimpleNamespace(copy_pool_keys=copy_pool_keys),
+        topk_snapshot=snapshot,
+        use_fp8_cache=False,
+        fuse_c8_qk=False,
+        learnable_sink_param=None,
+        scale=1.0,
+        _read_index_rows=read_index_rows,
+        _gather_attention_rows=lambda *args, **kwargs: None,
+        _fia_length_provider=lambda *args: None,
+    )
+    meta = SimpleNamespace(query_start_loc=[0, query_rows], block_table=table.unsqueeze(0))
+    monkeypatch.setattr(attention_backend, "native_indexpool_select", must_not_select_with_fixed_geometry)
+    monkeypatch.setattr(attention_backend, "native_mla_context", lambda query, *args, **kwargs: query)
+    monkeypatch.setattr(attention_backend, "_head_bmm", lambda context, weights: context)
+    out = torch.empty_like(query)
+    attention_backend._attend_decode_request(
+        layer, meta, 0, sequence_length, torch.empty(0), block_size, query, None, out, index_query, weights, 2
+    )
+    assert read_paths == ["pooled" if incremental_pool else "raw"]
+    torch.testing.assert_close(out, query)
+    torch.testing.assert_close(snapshot[0], torch.arange(width))
+    for row in range(1, query_rows):
+        visible = sequence_length - query_rows + row
+        expected = torch.full((width,), -1)
+        expected[: visible - ratio + 1] = torch.arange(ratio, visible + 1)
+        torch.testing.assert_close(snapshot[row], expected)
 
 
 @pytest.mark.parametrize("dtype", [torch.uint8, torch.bfloat16])

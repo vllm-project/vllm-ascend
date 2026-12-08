@@ -183,6 +183,7 @@ def test_full_swa_shared_read_preserves_windows_and_ignores_padding_pages():
     attention.latent_dim = 512
     attention.scale = width**-0.5
     attention.indexer = None
+    attention.decode_index_scales = None
     attention.use_fp8_cache = True
     attention.use_pd_decode = False
     attention.use_cann_prefill = False

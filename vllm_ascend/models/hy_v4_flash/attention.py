@@ -3,6 +3,7 @@
 """Ascend MLA and IndexPool with cache pages owned by the vLLM scheduler."""
 
 import os
+from functools import lru_cache
 
 import torch
 import torch_npu
@@ -65,12 +66,28 @@ from .attention_ops import (
 )
 from .cache import cache_slots, gather_paged_field, supports_paged_cache_copy, write_packed_cache_rows
 from .compressed_indexer import FlashIndexPool as FlashIndexPool
-from .config import PACKED_CACHE_FORMAT, is_decode_consumer, uses_eager_prefill_fusions, uses_prefill_ops
+from .config import (
+    PACKED_CACHE_FORMAT,
+    has_cann_prefill_operators,
+    is_decode_consumer,
+    uses_eager_prefill_fusions,
+    uses_prefill_ops,
+)
 from .indexpool_ops import INDEX_DIM
 
 logger = init_logger_ascend(__name__)
 
 MAX_NATIVE_PREFILL_ROTARY_ROWS = 16384
+
+
+@lru_cache(maxsize=8)
+def _prefill_index_projection_stream(device):
+    return torch.npu.Stream(device=device)
+
+
+@lru_cache(maxsize=8)
+def _prefill_output_gate_stream(device):
+    return torch.npu.Stream(device=device)
 
 
 class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
@@ -87,6 +104,7 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
         self.native_decode_attention = not reuse_target and uses_decode_fusions(vllm_config)
         self.decode_data_fusions = self.native_decode_attention and HAS_TRITON
         self.decode_index_pages = None
+        self.decode_index_scales = None
         self.ops = triton_ops.PrefillAttentionOps if self.use_cann_prefill else triton_ops
         self.layer_name = f"{prefix}.attn"
         self.is_window_layer = config.layer_types[layer_idx] == SLIDING_ATTENTION
@@ -103,7 +121,8 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
         self.kv_width = self.latent_dim + self.rope_dim
         self.use_fp8_cache = vllm_config.cache_config.cache_dtype == "fp8"
         has_fused_ops = self.use_cann_prefill or HAS_TRITON
-        use_a5_c8 = has_fused_ops and self.use_fp8_cache and get_ascend_device_type() is AscendDeviceType.A5
+        is_a5 = get_ascend_device_type() is AscendDeviceType.A5
+        use_a5_c8 = has_fused_ops and self.use_fp8_cache and is_a5
         parallel = vllm_config.parallel_config
         tp2_pipeline_li = (
             parallel.tensor_parallel_size == 2
@@ -126,6 +145,31 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
         self.fuse_c8_write = use_a5_c8
         self.fuse_c8_qk = use_a5_c8 and not reuse_target and (self.latent_dim, self.rope_dim) == (512, 64)
         self.fuse_c8_prefill_window = self.use_cann_prefill and self.fuse_c8_qk
+        index_ratio = config.compressed_indexer_compress_ratio
+        index_budget = config.compressed_indexer_group_topk - 1
+        c8_index_geometry = (
+            0 < index_ratio <= 128 and (index_ratio & (index_ratio - 1)) == 0
+            and 0 < index_budget <= 2048
+        )
+        self.use_c8_prefill_li = (
+            self.use_cann_prefill
+            and is_a5
+            and not self.is_window_layer
+            and c8_index_geometry
+            # IndexPool projections and its complete key history are replicated
+            # across TP ranks. The main attention's local head count is separate.
+            and (parallel.tensor_parallel_size == 1 or parallel.prefill_context_parallel_size == 1)
+            and vllm_config.attention_config.indexer_kv_dtype in ("fp8", "fp8_e4m3")
+            and has_cann_prefill_operators("quant_lightning_indexer", "quant_lightning_indexer_metadata")
+        )
+        self.use_expanded_window_prefill = (
+            self.fuse_c8_prefill_window
+            and self.is_window_layer
+            and vllm_config.model_config.enforce_eager
+            and self.window == 512
+            and (self.local_heads, self.nope_dim, self.rope_dim, self.v_dim) == (64, 192, 64, 256)
+            and has_cann_prefill_operators("flash_attn", "flash_attn_metadata")
+        )
         self.fuse_prefill_causal_prefix = self.use_cann_prefill and uses_eager_prefill_fusions(vllm_config)
         self.fuse_indexpool_select = use_a5_c8 and not reuse_target
         self.share_swa_c8_reads = use_a5_c8
@@ -204,6 +248,7 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
         )
         # Absorbed MLA reads this projection's weight directly, as in DSV4.1 wo_a.
         self.kv_b_proj.skip_weight_nz_conversion = True
+        self._expanded_window_kv_projection = None
         self.register_buffer("_decode_key_projection", None, persistent=False)
         self.register_buffer("_decode_value_projection", None, persistent=False)
         self.linear_gate = ColumnParallelLinear(
@@ -247,6 +292,23 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
                 use_eager_fp8_encoding=(self.use_cann_prefill and use_a5_c8 and vllm_config.model_config.enforce_eager),
             )
         )
+        requested_decode_li = (
+            self.use_pd_decode
+            and self.indexer is not None
+            and vllm_config.attention_config.indexer_kv_dtype in ("fp8", "fp8_e4m3")
+        )
+        self.use_c8_decode_li = (
+            requested_decode_li
+            and is_a5
+            and self.native_decode_attention
+            and HAS_TRITON
+            and self.incremental_index_pool
+            and parallel.prefill_context_parallel_size == parallel.decode_context_parallel_size == 1
+            and c8_index_geometry
+            and has_cann_prefill_operators("quant_lightning_indexer", "quant_lightning_indexer_metadata")
+        )
+        if requested_decode_li and not self.use_c8_decode_li:
+            logger.info_once("HYV4 Flash Decode LIC8 requires the A5 IndexPool geometry, CP=1 and CANN QLI V2.")
         self.learnable_sink_param = make_attention_sink(self.local_heads, torch.float32)
         self.post_proj_norm = (
             RMSNorm(hidden, config.rms_norm_eps)
@@ -451,25 +513,24 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
             kv_c, k_pe = kv.split((self.latent_dim, self.rope_dim), -1)
             q_nope, q_pe = q.split((self.nope_dim, self.rope_dim), dim=-1)
         kv_c = self.kv_a_layernorm(kv_c)
-        from .rope import pack_decode_rotary_inputs
-
-        rotary_inputs = (
-            pack_decode_rotary_inputs(q_pe, k_pe)
-            if getattr(self, "decode_data_fusions", False) and graph_decode and torch.npu.is_current_stream_capturing()
-            else None
-        )
-        if rotary_inputs is None:
-            rotary_inputs = q_pe.reshape(q.shape[0], -1).contiguous(), k_pe.contiguous()
-        q_pe, k_pe = self._rotate_qk(positions, *rotary_inputs)
+        q_pe, k_pe = self._rotate_qk(positions, q_pe.reshape(q.shape[0], -1).contiguous(), k_pe.contiguous())
         q_pe = q_pe.reshape(-1, self.local_heads, self.rope_dim)
         out_shape = (q.shape[0], self.local_heads * self.v_dim)
         out = hidden_states.new_empty(out_shape) if full_prefill else hidden_states.new_zeros(out_shape)
         fuse_gate = self.fuse_attn_output_gate and graph_decode and self._can_fuse_output_gate(out)
-        overlap_gate = self.overlap_attn_output_gate and graph_decode and not self.sequence_parallel_output
+        prefill_overlap = self.use_cann_prefill and full_prefill and q.shape[0] >= 2048
+        overlap_gate = (
+            self.overlap_attn_output_gate and (graph_decode or prefill_overlap) and not self.sequence_parallel_output
+        )
         if overlap_gate:
-            logger.info_once("HYV4 Flash overlaps the output gate projection with paged decode attention.")
-            main_stream = torch.npu.current_stream()
-            gate_stream = attention_calculation_stream()
+            if prefill_overlap:
+                logger.info_once("HYV4 Prefill overlaps the output gate projection with paged attention.")
+            else:
+                logger.info_once("HYV4 Flash overlaps the output gate projection with paged decode attention.")
+            main_stream = torch.npu.current_stream(hidden_states.device)
+            gate_stream = (
+                _prefill_output_gate_stream(hidden_states.device) if prefill_overlap else attention_calculation_stream()
+            )
             gate_stream.wait_stream(main_stream)
             with npu_stream_switch(gate_stream, enabled=True):
                 hidden_states.record_stream(gate_stream)
@@ -778,14 +839,24 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
         offset = 0
         for request, first_token, _, _, rows in segments:
             count = rows // ratio
+            group_keys = pooled[offset : offset + count]
+            table = meta.block_table[request]
+            first_group = first_token // ratio
+            # The eager Prefill replay seeds all received pages afterwards.
+            sidecar = (
+                {"c8_pages": (self.decode_index_pages, self.decode_index_scales)}
+                if self.decode_index_scales is not None and meta.prefill_reqs and not meta.prefill_reqs[request]
+                else {}
+            )
             self.ops.copy_pool_keys(
                 cache,
-                meta.block_table[request],
-                pooled[offset : offset + count],
-                first_token // ratio,
+                table,
+                group_keys,
+                first_group,
                 block_size,
                 ratio,
                 write=True,
+                **sidecar,
             )
             offset += count
 
@@ -897,6 +968,11 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
         if not (self.use_pd_decode or self.use_cann_prefill) or self.kv_b_proj.weight.device.type != "npu":
             return
         wk, wv = self._kv_b_weights()
+        if self.use_expanded_window_prefill and wk.dtype == wv.dtype == torch.bfloat16:
+            # Project straight into the FlashAttn K and V layouts. The final
+            # 64 K channels are filled with the position features at runtime.
+            key_weight = torch.nn.functional.pad(wk, (0, 0, 0, self.rope_dim))
+            self._expanded_window_kv_projection = (key_weight.flatten(0, 1), wv.contiguous().flatten(0, 1))
         wv = wv.transpose(1, 2)
         if self._decode_key_projection is None:
             self._decode_key_projection = wk.contiguous()
