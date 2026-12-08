@@ -456,7 +456,12 @@ class AscendModelState(DefaultModelState):
             else:
                 self.model.embed_input_ids(empty_ids)
                 inputs_embeds = self.inputs_embeds
-            return inputs_embeds[: input_batch.num_tokens_after_padding].zero_()
+            return torch.zeros(
+                input_batch.num_tokens_after_padding,
+                inputs_embeds.shape[-1],
+                dtype=inputs_embeds.dtype,
+                device=inputs_embeds.device,
+            )
         return super().prepare_inputs_embeds(scheduled_encoder_inputs, input_batch, req_states)
 
     def preprocess_state(

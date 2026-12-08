@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import threading
 
-import vllm.v1.kv_offload.tiering.base as tiering_base
 from typing_extensions import override
 from vllm.logger import logger
 from vllm.v1.kv_offload.base import CanonicalKVCaches, OffloadingManager, OffloadingWorker
@@ -127,6 +126,8 @@ class NPUTieringOffloadingSpec(_NPUWorkerMixin, _TieringOffloadingSpec):
             # view) instead of the bare view, and requires that shared lock on
             # the composing manager so tiers can call back under it.
             if not vllm_version_is("0.34.0"):
+                import vllm.v1.kv_offload.tiering.base as tiering_base
+
                 tier_parent = tiering_base.ParentContext(  # type: ignore[attr-defined]
                     lock=threading.Lock(),
                     kv_view=primary_tier.get_kv_memoryview(),
