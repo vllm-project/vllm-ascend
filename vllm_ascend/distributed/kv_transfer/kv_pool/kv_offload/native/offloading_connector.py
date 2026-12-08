@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import math
+from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import replace
 
@@ -96,12 +97,12 @@ def _make_int8_block_view(
     )
 
 
-def _canonicalize_split_cache(
+def _canonicalize_cache_components(
     cache_parts: Sequence[torch.Tensor],
     num_blocks: int,
     unpadded_page_size_bytes: int,
 ) -> tuple[tuple[torch.Tensor, int], ...]:
-    """Canonicalize separate K/V, scale, or recurrent-state tensors."""
+    """Build zero-copy offload views from cache components."""
     parts = tuple(cache_parts)
     if not parts or any(not isinstance(part, torch.Tensor) for part in parts):
         raise TypeError("An Ascend KV cache must contain one or more tensors")
@@ -143,6 +144,60 @@ def _canonicalize_split_cache(
 
     bytes_per_physical_block = sum(size for _, size in selected)
     factor = unpadded_page_size_bytes // bytes_per_physical_block
+
+    def _prepare_kernel_block_views(
+        components: tuple[tuple[torch.Tensor, int], ...], blocks_per_page: int
+    ) -> tuple[tuple[tuple[torch.Tensor, int], ...], int]:
+        """Use a whole row when it is dense, or keep strided components separate."""
+        required_blocks = num_blocks * blocks_per_page
+        ranges_by_storage: dict[tuple[torch.device, int], list[tuple[int, int, int]]] = defaultdict(list)
+        has_gaps = False
+        for part, part_bytes in components:
+            if part.ndim == 0 or part.shape[0] < required_blocks:
+                return components, blocks_per_page
+            element_size = part.element_size()
+            stride_bytes = part.stride(0) * element_size
+            if stride_bytes < part_bytes:
+                return components, blocks_per_page
+            has_gaps |= stride_bytes > part_bytes
+            storage = (part.device, part.untyped_storage().data_ptr())
+            start = part.storage_offset() * element_size
+            ranges_by_storage[storage].append((start, start + part_bytes, stride_bytes))
+
+        if not has_gaps:
+            return components, blocks_per_page
+
+        # Shared components must fit into one repeating, non-overlapping kernel row.
+        for ranges in ranges_by_storage.values():
+            ranges.sort()
+            first_start, _, row_stride = ranges[0]
+            previous_end = first_start
+            for start, end, stride_bytes in ranges:
+                if stride_bytes != row_stride or start < previous_end or end > first_start + row_stride:
+                    return components, blocks_per_page
+                previous_end = end
+
+        if len(ranges_by_storage) == 1 and required_blocks > 0:
+            ranges = next(iter(ranges_by_storage.values()))
+            first_start, _, row_stride = ranges[0]
+            # Disjoint component payloads that fill the stride leave no padding.
+            if row_stride == bytes_per_physical_block and all(part[0].is_contiguous() for part, _ in components):
+                first_part = components[0][0]
+                raw = torch.empty(0, dtype=torch.int8, device=first_part.device).set_(first_part.untyped_storage())
+                row_view = torch.as_strided(raw, (required_blocks, row_stride), (row_stride, 1), first_start)
+                return ((row_view, row_stride),), blocks_per_page
+
+        # Select the same kernel block from every manager page, e.g. K0, K7, K14.
+        slices = tuple(
+            (part[kernel_index::blocks_per_page], part_bytes)
+            for kernel_index in range(blocks_per_page)
+            for part, part_bytes in components
+        )
+        return slices, 1
+
+    if factor > 1:
+        selected, factor = _prepare_kernel_block_views(selected, factor)
+
     return tuple(
         (
             _make_int8_block_view(
@@ -280,7 +335,7 @@ class AscendOffloadingConnectorWorker(OffloadingConnectorWorker):
 
                             layer = self.vllm_config.compilation_config.static_forward_context[layer_name]
                             layer_cache = hisparse_indexer_transfer_views(layer_cache, layer)
-                        views = _canonicalize_split_cache(
+                        views = _canonicalize_cache_components(
                             layer_cache,
                             num_blocks,
                             layer_spec.unpadded_page_size_bytes,
@@ -312,7 +367,7 @@ class AscendOffloadingConnectorWorker(OffloadingConnectorWorker):
                             f"tensors={unpadded_page_size_bytes}, "
                             f"spec={expected_page_size_bytes}"
                         )
-                    for view, copy_size_bytes in _canonicalize_split_cache(
+                    for view, copy_size_bytes in _canonicalize_cache_components(
                         layer_cache,
                         num_blocks,
                         unpadded_page_size_bytes,
