@@ -27,10 +27,8 @@ The patch ``0001-fix-mtp-prefix-cache-hit-hybrid-pd`` makes three changes to
    unchanged. The scheduler-side behavior itself is exercised in
    ``test_patch_mamba_block_aligned_split``.
 
-These exercises run CPU-only: the heavy ``__init__`` is exercised with a
-lightweight BlockPool/manager factory, lookup tests build the coordinator
-with ``__new__`` and drive it through recording fake managers, and the
-scheduler wrapper is exercised against one-off scheduler double classes.
+The lookahead regression exercises the real block pool and cache managers on
+CPU. The role-specific tests use lightweight doubles to record drop decisions.
 """
 
 from dataclasses import replace
@@ -39,7 +37,12 @@ from typing import Any
 
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
+from vllm import SamplingParams
+from vllm.utils.hashing import sha256
+from vllm.v1.core import single_type_kv_cache_manager
+from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec, MambaSpec
+from vllm.v1.request import Request
 
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.patch.platform import patch_kv_cache_coordinator as mod
@@ -81,21 +84,23 @@ class _FakeBlockPool:
 
 
 class _FakeFAManager:
-    def __init__(self):
+    def __init__(self, block_size: int):
+        self.block_size = block_size
         self.use_eagle = False
 
 
 class _FakeMambaManager:
-    def __init__(self):
+    def __init__(self, block_size: int):
+        self.block_size = block_size
         self.use_eagle = False
         self.drop_eagle_checkpoint_block = False
 
 
-def _fake_manager_factory(**kwargs):
-    spec = kwargs["kv_cache_spec"]
-    if isinstance(spec, MambaSpec):
-        return _FakeMambaManager()
-    return _FakeFAManager()
+def _fake_manager_factory(*, kv_cache_spec: KVCacheSpec, dcp_world_size: int, **_kwargs: object):
+    block_size = kv_cache_spec.block_size * (dcp_world_size if kv_cache_spec.dcp_sharded else 1)
+    if isinstance(kv_cache_spec, MambaSpec):
+        return _FakeMambaManager(block_size)
+    return _FakeFAManager(block_size)
 
 
 def _hybrid_config(
@@ -157,7 +162,7 @@ def _make_coordinator(
     # get_kv_cache_config_from_groups builder in real engine startup.
     kv_cache_config.kv_transfer_config = kv_transfer_config
     coordinator_options: dict[str, Any] = (
-        {"use_eagle": use_eagle}
+        {"use_eagle": use_eagle, "pcp_world_size": 1}
         if vllm_version_is("0.34.0")
         else {"max_in_flight_tokens": 4096, "num_hash_lookahead_tokens": int(use_eagle)}
     )
@@ -167,7 +172,6 @@ def _make_coordinator(
         enable_caching=True,
         enable_kv_cache_events=False,
         dcp_world_size=1,
-        pcp_world_size=1,
         hash_block_size=HASH_BLOCK_SIZE,
         scheduler_block_size=HASH_BLOCK_SIZE,
         **coordinator_options,
@@ -178,6 +182,30 @@ def _make_coordinator(
 def test_coordinator_uses_resolved_retention_interval(monkeypatch, retention_interval):
     coordinator = _make_coordinator(monkeypatch, use_eagle=False, retention_interval=retention_interval)
     assert coordinator.retention_interval == retention_interval
+
+
+@pytest.mark.skipif(not vllm_version_is("0.34.0"), reason="Tests the vLLM 0.34.0 Ascend coordinator")
+@pytest.mark.parametrize("dcp_world_size", [1, 4])
+def test_group_block_sizes_reflect_replicated_draft_geometry(dcp_world_size):
+    target = replace(FA_SPEC, block_size=16)
+    draft = replace(target, is_draft=True, dcp_sharded=False)
+    kv_cache_config = KVCacheConfig(
+        num_blocks=16,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(["target"], target),
+            KVCacheGroupSpec(["draft"], draft),
+        ],
+    )
+    coordinator = mod.get_kv_cache_coordinator(
+        kv_cache_config,
+        max_model_len=1024,
+        dcp_world_size=dcp_world_size,
+        hash_block_size=16,
+        scheduler_block_size=16 * dcp_world_size,
+    )
+
+    assert coordinator.group_block_sizes == (16 * dcp_world_size, 16)
 
 
 # ---------------------------------------------------------------------------
@@ -234,6 +262,56 @@ def _kv_transfer_config(*, is_kv_producer: bool, is_kv_consumer: bool):
         is_kv_producer=is_kv_producer,
         is_kv_consumer=is_kv_consumer,
     )
+
+
+@pytest.mark.parametrize("num_pages", [1, 5])
+def test_lookahead_hash_preserves_hybrid_mtp_hit(num_pages):
+    register = getattr(single_type_kv_cache_manager, "register_all_kvcache_specs", None)
+    if register is not None:
+        register(None)
+    init_none_hash(sha256)
+    config = _hybrid_config(retention_interval=0)
+    config.num_blocks = 16
+    if vllm_version_is("0.34.0"):
+        config.kv_cache_groups = [
+            KVCacheGroupSpec(["target", "draft"], FA_SPEC, is_eagle_group=True),
+            KVCacheGroupSpec(["state"], replace(MAMBA_SPEC, block_size=HASH_BLOCK_SIZE)),
+        ]
+    config.kv_transfer_config = _kv_transfer_config(is_kv_producer=True, is_kv_consumer=True)
+    core_options: dict[str, Any] = {"use_eagle": False} if vllm_version_is("0.34.0") else {}
+    coordinator = AscendHybridKVCacheCoordinator(
+        config,
+        max_model_len=1024,
+        max_in_flight_tokens=1024,
+        enable_caching=True,
+        enable_kv_cache_events=False,
+        dcp_world_size=1,
+        pcp_world_size=1,
+        scheduler_block_size=HASH_BLOCK_SIZE,
+        hash_block_size=HASH_BLOCK_SIZE,
+        num_hash_lookahead_tokens=1,
+        **core_options,
+    )
+    prefix_len = num_pages * HASH_BLOCK_SIZE
+    request = Request(
+        request_id="warm",
+        prompt_token_ids=list(range(prefix_len + 2)),
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        block_hasher=get_request_block_hasher(HASH_BLOCK_SIZE, sha256, 1),
+    )
+    coordinator.allocate_new_blocks(request.request_id, prefix_len, prefix_len)
+    coordinator.cache_blocks(request, prefix_len)
+    if vllm_version_is("0.34.0"):
+        coordinator.free(request.request_id)
+    else:
+        coordinator.free(request)
+
+    # Sparse Mamba retention leaves the replay checkpoint at the last full page.
+    max_hit = request.num_prompt_tokens - 1
+    assert coordinator.find_longest_cache_hit(request.block_hashes, max_hit)[1] == prefix_len
+    _, group_hits = coordinator.find_longest_cache_hit_per_group(request.block_hashes, max_hit)
+    assert group_hits == (prefix_len, prefix_len)
 
 
 def test_coordinator_reads_producer_tag(monkeypatch):

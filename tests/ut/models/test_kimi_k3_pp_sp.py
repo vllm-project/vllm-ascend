@@ -792,6 +792,7 @@ def test_host_positions_after_rejection_or_chunk(
                 "postprocess_sampled",
                 "postprocess_num_computed_tokens",
                 "_update_seq_lens_cpu",
+                "_sync_num_computed_tokens",
             }
         },
     )
