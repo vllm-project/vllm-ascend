@@ -166,61 +166,61 @@ a3-560t:
   single_node:
     test_config:
       - name: singlecard-ops-a3
-        os: linux-aarch64-a3-800i-8
+        os: linux-aarch64-a3-800i-karc-fed-8
         tests: tests/e2e/nightly/single_node/ops/singlecard_ops/
       - name: mr-v2-mtp-logprobs-a3
-        os: linux-aarch64-a3-800i-2
+        os: linux-aarch64-a3-800i-karc-fed-2
         tests: tests/e2e/nightly/single_node/model_runner_v2/test_mtp_logprobs.py
       - name: Qwen3.8-Flash-Next-w4a8-A3
-        os: linux-aarch64-a3-800i-16
+        os: linux-aarch64-a3-800i-karc-fed-16
         config_file_path: Qwen3.8-Flash-Next-w4a8-A3.yaml
         config_base_path: tests/SIT/cases/models/configs/Qwen
       - name: Qwen3.8-27B-w8a8-A3
-        os: linux-aarch64-a3-800i-2
+        os: linux-aarch64-a3-800i-karc-fed-2
         config_file_path: Qwen3.8-27B-w8a8-A3.yaml
         config_base_path: tests/SIT/cases/models/configs/Qwen/
       - name: MiniMax-M3-W8A8-A3-EAGLE3
-        os: linux-aarch64-a3-800i-16
+        os: linux-aarch64-a3-800i-karc-fed-16
         config_file_path: MiniMax-M3-W8A8-A3-EAGLE3.yaml
         config_base_path: tests/SIT/cases/models/configs/MiniMax
       - name: qwen_3_6_27b_w8a8_A3
-        os: linux-aarch64-a3-800i-16
+        os: linux-aarch64-a3-800i-karc-fed-16
         config_file_path: qwen_3_6_27b_w8a8_A3.yaml
         config_base_path: tests/SIT/cases/models/configs/Qwen
       - name: DeepSeek-V4-Flash-W8A8-A3
-        os: linux-aarch64-a3-800i-16
+        os: linux-aarch64-a3-800i-karc-fed-16
         config_file_path: DeepSeek-V4-Flash-W8A8-A3.yaml
         config_base_path: tests/SIT/cases/models/configs/DeepSeek
       - name: DeepSeek-V4-Flash-W8A8-A3-MRV2
-        os: linux-aarch64-a3-800i-16
+        os: linux-aarch64-a3-800i-karc-fed-16
         config_file_path: DeepSeek-V4-Flash-W8A8-A3-MRV2.yaml
         config_base_path: tests/SIT/cases/models/configs/DeepSeek
       - name: MiniMax-M3-BF16-A3
-        os: linux-aarch64-a3-800i-16
+        os: linux-aarch64-a3-800i-karc-fed-16
         config_file_path: MiniMax-M3-BF16-A3.yaml
         config_base_path: tests/SIT/cases/models/configs/MiniMax
       - name: glm-5.2-W4A8C8-DSpark-PCP
-        os: linux-aarch64-a3-800i-16
+        os: linux-aarch64-a3-800i-karc-fed-16
         config_file_path: glm-5.2-W4A8C8-DSpark-PCP.yaml
         config_base_path: tests/SIT/cases/features/context_parallel
       - name: DeepSeek-V4.1-Flash-W8A8-DSpark-PCP
-        os: linux-aarch64-a3-800i-16
+        os: linux-aarch64-a3-800i-karc-fed-16
         config_file_path: DeepSeek-V4.1-Flash-W8A8-DSpark-PCP.yaml
         config_base_path: tests/SIT/cases/features/context_parallel
       - name: Qwen3.5-397B-A17B-w8a8-mtp
-        os: linux-aarch64-a3-800i-16
+        os: linux-aarch64-a3-800i-karc-fed-16
         config_file_path: Qwen3.5-397B-A17B-W8A8-mtp-A3.yaml
         config_base_path: tests/SIT/cases/models/configs/Qwen
       - name: acceptance_rate_deepseekv4-flash-w8a8-mtp
-        os: linux-aarch64-a3-800i-8
+        os: linux-aarch64-a3-800i-karc-fed-8
         config_file_path: acceptance_rate_deepseekv4-flash-w8a8-mtp.yaml
         config_base_path: tests/SIT/cases/models/configs/DeepSeek
       - name: glm-5.2-w4a8c8-sfa-dcp
-        os: linux-aarch64-a3-800i-16
+        os: linux-aarch64-a3-800i-karc-fed-16
         config_file_path: GLM-5.2-W4A8C8-SFA-DCP.yaml
         config_base_path: tests/SIT/cases/models/configs/GLM
       - name: DeepSeek-V4-Flash-w8a8-sleep-wakeup
-        os: linux-aarch64-a3-800i-16
+        os: linux-aarch64-a3-800i-karc-fed-16
         config_file_path: DeepSeek-V4-Flash-w8a8-sleep-wakeup.yaml
         config_base_path: tests/SIT/cases/models/configs/DeepSeek
   multi_card:
