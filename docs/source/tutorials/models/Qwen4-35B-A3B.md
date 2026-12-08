@@ -316,6 +316,21 @@ Before starting:
     generated response. The server uses the checkpoint's native Qwen4 tokenizer
     and chat renderer. Send text and image requests to `/v1/chat/completions`.
 
+    To allow concurrent requests and use the model's default context limit,
+    start with host-offloaded PLE and keep the checkpoint's native weight format:
+
+    ```bash
+    ASCEND_RT_VISIBLE_DEVICES=0 vllm serve "$MODEL_DIR" --trust-remote-code \
+        --additional-config '{"fp8_mode":"native","enable_fused_mc2":0}'
+    ```
+
+    The default `fp8_mode=mxfp8` converts the checkpoint weights to MXFP8.
+    Select `native` to retain the original block-FP8 weights. On 950DT systems
+    whose GBSA operator rejects 256-wide heads, batched QSA gathers each
+    request's selected keys and values and calls fused attention. The installed
+    operator is checked once before graph capture. The KV cache budget and
+    available device memory determine how many context tokens can be served.
+
 **Service Verification:**
 
 Wait for model loading and graph capture to complete, then check the service from the serving host. Use port `8000` for A2 series, `18440` for A3 series, or `8062` for 950DT:

@@ -910,3 +910,27 @@ def test_native_fp8_fia_profile(monkeypatch, arch, quant, fp8_mode, soc, seqs, d
     if expected:
         target.hf_text_config.indexer_compress_ratio = 8
         assert not qsa._use_native_fp8_fia(config, spec, SimpleNamespace(type="npu"))
+
+
+@pytest.mark.parametrize(
+    "error,expected",
+    [(None, False), ("headDim currently only supports 128, but got 256", True), ("unrelated operator failure", False)],
+)
+def test_950dt_gbsa_probe_only_selects_known_head_width_error(monkeypatch, error, expected):
+    from vllm_ascend.models.qwen4_exp import gbsa_capabilities as module
+
+    calls = []
+
+    def metadata(*args, **kwargs):
+        calls.append(args[4])
+        if error:
+            raise RuntimeError(error)
+
+    monkeypatch.setattr(module, "generic_block_sparse_attention_metadata", metadata)
+    module.gbsa_rejects_256.cache_clear()
+    try:
+        for _ in range(2):
+            assert module.gbsa_rejects_256(torch.device("cpu"), 16, 2) is expected
+        assert calls == [256]
+    finally:
+        module.gbsa_rejects_256.cache_clear()

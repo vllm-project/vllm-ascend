@@ -52,10 +52,12 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa import (
     qsa_compress_groups_with_ratio,
     qsa_store_cache_rows,
 )
+from vllm_ascend.ops.triton.qwen4_exp.selected_fia import selected_fia
 
 from .attention_dispatch import build_qsa_request_plan, dispatch_qsa_attention
 from .fp8_fia import fused_qsa
 from .gbsa import GBSA_PAGE_SIZE, qsa_gbsa_attention
+from .gbsa_capabilities import gbsa_rejects_256
 from .lightning_indexer import QSAIndexerMetadataProtocol, qsa_select_paged_tokens_lightning_v2
 from .topk_buffer import share_topk_buffer
 
@@ -565,9 +567,23 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         value_cache = canonicalize_singleton_dim_strides(value_cache)
         packed_width = layer.indexer.token_topk // layer.indexer.compress_ratio + layer.indexer.compress_ratio - 1
         compact_indices = selected_indices[:, :packed_width]
+        if getattr(attn_metadata, "qsa_use_selected_fia", False):
+            logger.info_once("Qwen4 QSA is using selected-token FIA for 256-wide heads on Ascend 950DT.")
+            selected_fia(
+                query[:num_tokens],
+                key_cache,
+                value_cache,
+                compact_indices,
+                attn_metadata.block_table,
+                token_to_req[:num_tokens],
+                logical_positions[:num_tokens],
+                seq_lens,
+                output[:num_tokens],
+            )
+            return output
         fia_capacity = getattr(attn_metadata, "qsa_fia_capacity", None)
         if fia_capacity is not None:
-            logger.info_once("Qwen4 native block FP8 is using paged FIA on Ascend 950DT.")
+            logger.info_once("Qwen4 QSA is using single-request paged FIA on Ascend 950DT.")
             fused_qsa(
                 query[:num_tokens],
                 key_cache,
@@ -646,8 +662,8 @@ def qsa_metadata_build_scope(*, full_graph: bool) -> Iterator[None]:
         _qsa_full_graph_replay.reset(token)
 
 
-def _use_native_fp8_fia(vllm_config: VllmConfig, spec: AttentionSpec, device: torch.device) -> bool:
-    """Select the validated 950DT profile once, before any graph capture."""
+def _is_single_card_fp8_qsa(vllm_config: VllmConfig, spec: AttentionSpec, device: torch.device) -> bool:
+    """Check target architecture, quantization, cache geometry and parallelism."""
     if (
         device.type != "npu"
         or spec.head_size != 256
@@ -668,16 +684,26 @@ def _use_native_fp8_fia(vllm_config: VllmConfig, spec: AttentionSpec, device: to
         and quant.get("weight_block_size") == [128, 128]
         and getattr(target.hf_text_config, "indexer_compress_ratio", None) == 4
         and target.dtype == torch.bfloat16
-        and target.max_model_len <= 4096
-        and vllm_config.scheduler_config.max_num_seqs == 1
         and parallel.tensor_parallel_size == parallel.pipeline_parallel_size == parallel.data_parallel_size == 1
         and parallel.prefill_context_parallel_size == parallel.decode_context_parallel_size == 1
         and vllm_config.kv_transfer_config is None
     ):
         return False
+    return torch.npu.get_device_name(device).split("_")[0] == "Ascend950DT"
+
+
+def _use_native_fp8_fia(vllm_config: VllmConfig, spec: AttentionSpec, device: torch.device) -> bool:
     from vllm_ascend.ascend_config import get_ascend_config
 
-    return get_ascend_config().fp8_mode == "native" and torch.npu.get_device_name(device).split("_")[0] == "Ascend950DT"
+    if not _is_single_card_fp8_qsa(vllm_config, spec, device):
+        return False
+    draft = vllm_config.speculative_config
+    target = (draft.target_model_config if draft else None) or vllm_config.model_config
+    return (
+        target.max_model_len <= 4096
+        and vllm_config.scheduler_config.max_num_seqs == 1
+        and get_ascend_config().fp8_mode == "native"
+    )
 
 
 class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
@@ -685,10 +711,20 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
 
     _use_fp8_fia = False
+    _use_selected_fia = False
 
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self._use_fp8_fia = _use_native_fp8_fia(vllm_config, kv_cache_spec, device)
+        self._use_selected_fia = (
+            not self._use_fp8_fia
+            and _is_single_card_fp8_qsa(vllm_config, kv_cache_spec, device)
+            and gbsa_rejects_256(
+                device,
+                vllm_config.model_config.get_num_attention_heads(vllm_config.parallel_config),
+                kv_cache_spec.num_kv_heads,
+            )
+        )
 
     def prepare_step_metadata(
         self,
@@ -765,6 +801,18 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
             num_write_tokens = batch.num_tokens_after_padding if full_pcp_graph else batch.num_tokens
             metadata.slot_mapping = pcp_context.global_slot_mappings[group, :num_write_tokens]
         metadata.qsa_request_plan = None
+        if self._use_selected_fia:
+            if (
+                not for_capture
+                and not full_graph_mode
+                and metadata.block_table.shape[0] == 1
+                and metadata.num_actual_tokens > 4
+                and 0 < common_attn_metadata.max_seq_len <= 4096
+            ):
+                metadata.qsa_fia_capacity = common_attn_metadata.max_seq_len
+            else:
+                metadata.qsa_use_selected_fia = True
+            return metadata
         if self._use_fp8_fia and metadata.block_table.shape[0] == 1:
             # Draft steps can enter capture without the target runner's graph flag.
             # Keep all decode and MTP row buffers independent of the warmup length.
