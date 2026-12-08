@@ -87,6 +87,10 @@ env_variables: dict[str, Callable[[], Any]] = {
     # (safe for Ascend 910B/A3). Set to a positive value to override when
     # auto-detection is unavailable or for debugging UB overflow issues.
     "VLLM_ASCEND_ROPE_UB_SIZE_KB": lambda: int(os.getenv("VLLM_ASCEND_ROPE_UB_SIZE_KB") or 0),
+    # Opt-in: fuse GLM-5.3-Flash KPool key/gate normalization, pooling, and
+    # cache writes into a pure vector-core AscendC kernel on Ascend 910C.
+    # Default: 0 (disabled). Valid values: 0 or 1.
+    "VLLM_ASCEND_INDEXER_KPOOL_DIRECT": lambda: _strict_binary_env("VLLM_ASCEND_INDEXER_KPOOL_DIRECT", "0"),
 }
 
 # end-env-vars-definition
