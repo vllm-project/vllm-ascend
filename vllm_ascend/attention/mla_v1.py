@@ -29,6 +29,7 @@ from vllm.v1.attention.backends.utils import PAD_SLOT_ID  # type: ignore
 from vllm.v1.attention.ops.pcp import _gather_prefill_cache_inputs  # type: ignore[import-not-found]
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode, MLAAttentionSpec
+from vllm.v1.worker.workspace import current_workspace_manager
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
@@ -1199,6 +1200,8 @@ class AscendMLAImpl(MLAAttentionImpl):
         self.use_pcp = self.vllm_config.parallel_config.prefill_context_parallel_size > 1
         self.use_dcp = self.vllm_config.parallel_config.decode_context_parallel_size > 1
         self.is_pcp_decode_sharded = self.vllm_config.parallel_config.pcp_shard_decode_requests
+        # NoPE/RoPE staging pages and local slot indices for sharded PCP decode.
+        # Layers reuse this scratch in execution order and keep separate history KV caches.
         self._pcp_decode_workspace = None
         self.kv_a_proj_with_mqa = kwargs.get("kv_a_proj_with_mqa")
         self.kv_a_layernorm = kwargs.get("kv_a_layernorm")
@@ -1573,22 +1576,30 @@ class AscendMLAImpl(MLAAttentionImpl):
             and cache_spec.head_size == self.kv_lora_rank + self.qk_rope_head_dim
         ):
             self._prepare_prolog_v3_weights()
-            if self._pcp_decode_workspace is None:
-                capacity = max(
-                    config.scheduler_config.max_num_batched_tokens,
-                    max(config.compilation_config.cudagraph_capture_sizes or [0]),
-                )
-                page = AscendMLABackend.get_supported_kernel_block_sizes()[0]
-                shape = (cdiv(capacity, page), page, 1)
-                device = self.W_UV.device
-                self._pcp_decode_workspace = (
-                    torch.empty((*shape, self.kv_lora_rank), dtype=self.dtype, device=device),
-                    torch.empty((*shape, self.qk_rope_head_dim), dtype=self.dtype, device=device),
-                    torch.arange(capacity, dtype=torch.int64, device=device),
-                )
+            self._pcp_decode_workspace = self._get_pcp_decode_workspace()
             return
         if supports_strided_mla_cache(config, attn_module, cache_spec):
             self._prepare_prolog_v3_weights()
+
+    def _get_pcp_decode_workspace(self):
+        config = self.vllm_config
+        capacity = max(
+            config.scheduler_config.max_num_batched_tokens,
+            max(config.compilation_config.cudagraph_capture_sizes or [0]),
+        )
+        page = AscendMLABackend.get_supported_kernel_block_sizes()[0]
+        device = self.W_UV.device
+        key = ("ascend_mla_pcp_decode", device, self.dtype, capacity, page, self.kv_lora_rank, self.qk_rope_head_dim)
+
+        def allocate():
+            shape = (cdiv(capacity, page), page, 1)
+            return (
+                torch.empty((*shape, self.kv_lora_rank), dtype=self.dtype, device=device),
+                torch.empty((*shape, self.qk_rope_head_dim), dtype=self.dtype, device=device),
+                torch.arange(capacity, dtype=torch.int64, device=device),
+            )
+
+        return current_workspace_manager().get_persistent_resource(key, allocate)
 
     def _load_fa_quant_scales(self):
         layer = self.vllm_config.compilation_config.static_forward_context[self.layer_name]

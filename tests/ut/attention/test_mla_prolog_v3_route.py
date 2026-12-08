@@ -13,6 +13,7 @@ from vllm.model_executor.layers.attention import MLAAttention
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.offloader.base import NoopOffloader
 from vllm.model_executor.offloader.prefetch import PrefetchOffloader
+from vllm.v1.worker.workspace import WorkspaceManager
 
 import vllm_ascend.attention.mla_v1 as mla_v1
 from vllm_ascend.attention.context_parallel.mla_cp import AscendMlaDCPImpl
@@ -118,9 +119,9 @@ def test_pcp_decode_and_prompt_rows_share_one_history_publication(
     assert kwargs["slot_mapping"] is metadata.slot_mapping
 
 
-def _make_impl() -> AscendMLAImpl:
+def _make_impl(layer_index=0) -> AscendMLAImpl:
     impl = AscendMLAImpl.__new__(AscendMLAImpl)
-    impl.layer_name = "model.layers.0.self_attn.attn"
+    impl.layer_name = f"model.layers.{layer_index}.self_attn.attn"
     impl.use_flashmla = False
     impl.use_quant_flashmla = False
     impl._is_k3_dspark_draft = False
@@ -214,10 +215,10 @@ def _construct_impl(pcp_size: int, dcp_size: int) -> AscendMLAImpl:
         )
 
 
-def _make_post_load_impl(monkeypatch, impl_type=AscendMLAImpl):
+def _make_post_load_impl(monkeypatch, impl_type=AscendMLAImpl, *, layer_index=0):
     """Run the actual weight hook with small, already loaded projections."""
     impl = impl_type.__new__(impl_type)
-    impl.__dict__.update(_make_impl().__dict__)
+    impl.__dict__.update(_make_impl(layer_index).__dict__)
     impl.num_heads = impl.num_heads_padded = 2
     impl.head_padding = 0
     impl.mlapo_num_heads = 2
@@ -333,16 +334,28 @@ def test_post_load_prepares_sliding_window_prolog_weights(monkeypatch):
     assert impl._prolog_v3_weights is not None
 
 
+@pytest.fixture
+def make_pcp_layer(monkeypatch):
+    manager = WorkspaceManager(torch.device("cpu"))
+    monkeypatch.setattr(mla_v1, "current_workspace_manager", lambda: manager)
+
+    def make_layer(layer_index):
+        impl = _make_post_load_impl(monkeypatch, layer_index=layer_index)
+        impl.use_pcp = impl.is_pcp_decode_sharded = True
+        impl.vllm_config.compilation_config.cudagraph_capture_sizes = [8]
+        impl.vllm_config.parallel_config.prefill_context_parallel_size = 2
+        impl.vllm_config.parallel_config.decode_context_parallel_size = 1
+        return impl
+
+    return make_layer
+
+
 @pytest.mark.parametrize("support_fp8_attention", [False, True])
 @pytest.mark.parametrize("is_draft_model", [False, True], ids=["target", "draft"])
-def test_pcp_static_w8a8_prepares_decode_writer_for_target_only(monkeypatch, support_fp8_attention, is_draft_model):
-    impl = _make_post_load_impl(monkeypatch)
-    impl.use_pcp = impl.is_pcp_decode_sharded = True
+def test_pcp_static_w8a8_prepares_decode_writer_for_target_only(make_pcp_layer, support_fp8_attention, is_draft_model):
+    impl = make_pcp_layer(0)
     impl.support_fp8_attention = support_fp8_attention
     impl.is_draft_model = is_draft_model
-    impl.vllm_config.compilation_config.cudagraph_capture_sizes = [8]
-    impl.vllm_config.parallel_config.prefill_context_parallel_size = 2
-    impl.vllm_config.parallel_config.decode_context_parallel_size = 1
 
     impl.process_weights_after_loading(torch.bfloat16)
 
@@ -352,6 +365,22 @@ def test_pcp_static_w8a8_prepares_decode_writer_for_target_only(monkeypatch, sup
     else:
         assert impl._prolog_v3_weights["quant_type"] is AscendW8A8LinearMethod
         assert impl._pcp_decode_workspace is not None
+
+
+def test_pcp_layers_share_workspace_by_capacity(make_pcp_layer):
+    first, second, larger = (make_pcp_layer(i) for i in range(3))
+    larger.vllm_config.compilation_config.cudagraph_capture_sizes = [32]
+    first.process_weights_after_loading(torch.bfloat16)
+    larger.process_weights_after_loading(torch.bfloat16)
+    workspace = first._pcp_decode_workspace
+    assert workspace[2].numel() == 16
+    assert larger._pcp_decode_workspace[2].numel() == 32
+    assert all(a.data_ptr() != b.data_ptr() for a, b in zip(workspace, larger._pcp_decode_workspace))
+
+    mla_v1.current_workspace_manager().lock()
+    second.process_weights_after_loading(torch.bfloat16)
+    first.process_weights_after_loading(torch.bfloat16)
+    assert second._pcp_decode_workspace is first._pcp_decode_workspace is workspace
 
 
 @pytest.mark.parametrize("free_source_weights", [False, True])
