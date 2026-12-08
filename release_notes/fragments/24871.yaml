@@ -1,8 +1,0 @@
-pr: 24871
-entries:
-  - category: performance
-    text: >-
-      MiniMax-M3 Union prefill reuses fused TopK selections across layers
-      and, on 950DT Products with FP8 KV caches, produces FP8 main queries directly,
-      avoiding repeated selection preparation and query conversion launches.
-      No additional configuration is required.
