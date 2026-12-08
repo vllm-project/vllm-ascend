@@ -517,6 +517,7 @@ setup(
     # CMake stages the complete native package only for a matching target.
     packages=find_packages(exclude=("docs", "examples", "tests*", "csrc", "vllm_ascend.third_party.deep_gemm*")),
     package_data={
+        "vllm_ascend": ["libvllm_ascend_kimi_mm_reducescatter.so"],
         "vllm_ascend.observability.ms_metrics": ["config/*.yaml"],
     },
     python_requires=">=3.10",

@@ -237,6 +237,43 @@ else()
   )
 endif()
 
+# The independent O projection operator needs the Ascend 950 Direct-UB IPC API.
+if(SOC_VERSION MATCHES "ascend950" AND EXISTS "${ASCEND_HOME_PATH}/bin/bisheng")
+  include(CheckCXXSourceCompiles)
+  set(CMAKE_REQUIRED_INCLUDES "${ASCEND_HOME_PATH}/include")
+  set(CMAKE_REQUIRED_LIBRARIES ascendcl)
+  set(CMAKE_REQUIRED_LINK_OPTIONS "-L${ASCEND_HOME_PATH}/lib64")
+  check_cxx_source_compiles("
+    #include <acl/acl_rt.h>
+    int main() {
+      char key[256] = {};
+      int32_t pid = 0;
+      void* imported = nullptr;
+      return aclrtIpcMemGetExportKey(nullptr, 0, key, sizeof(key), ACL_RT_IPC_MEM_EXPORT_FLAG_DISABLE_PID_VALIDATION)
+          + aclrtIpcMemSetAttr(key, ACL_RT_IPC_MEM_ATTR_ACCESS_LINK, 3)
+          + aclrtDeviceGetBareTgid(&pid)
+          + aclrtIpcMemSetImportPid(key, &pid, 1)
+          + aclrtIpcMemImportByKey(&imported, key, ACL_RT_IPC_MEM_IMPORT_FLAG_ENABLE_PEER_ACCESS)
+          + aclrtIpcMemClose(key);
+    }
+  " HAVE_OPROJ_DIRECT_UB_IPC)
+  unset(CMAKE_REQUIRED_INCLUDES)
+  unset(CMAKE_REQUIRED_LIBRARIES)
+  unset(CMAKE_REQUIRED_LINK_OPTIONS)
+  if(HAVE_OPROJ_DIRECT_UB_IPC)
+    include(csrc/ops/kimi_mm_reducescatter/kernels.cmake)
+    set(CMAKE_REQUIRED_INCLUDES "${ASCEND_HOME_PATH}/include")
+    check_cxx_source_compiles("
+      #include <hccl/hccl_comm.h>
+      int main() { return static_cast<int>(HCCL_OP_EXPANSION_MODE_CCU_SCHED_ONLY); }
+    " HAVE_KIMI_HCCL_CCU_SCHED_ONLY)
+    unset(CMAKE_REQUIRED_INCLUDES)
+    if(HAVE_KIMI_HCCL_CCU_SCHED_ONLY)
+      target_compile_definitions(vllm_ascend_kimi_mm_reducescatter PRIVATE HAVE_KIMI_HCCL_CCU_SCHED_ONLY)
+    endif()
+  endif()
+endif()
+
 target_link_options(vllm_ascend_C PRIVATE "-Wl,-rpath,$ORIGIN:$ORIGIN/lib:$ORIGIN/_cann_ops_custom/vendors/custom_transformer/op_api/lib")
 
 # A3 shared host Engram uses the optional CANN Fabric-handle API.
