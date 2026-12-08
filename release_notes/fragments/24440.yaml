@@ -1,0 +1,4 @@
+pr: 24440
+entries:
+  - category: bugfix
+    text: Fixed failed AscendStore KV reads after Decode writeback for GLM-5.3 with Prefill PP2 and Decode PP1.
