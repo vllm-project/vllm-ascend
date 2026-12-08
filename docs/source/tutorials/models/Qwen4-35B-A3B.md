@@ -331,6 +331,21 @@ Before starting:
     operator is checked once before graph capture. The KV cache budget and
     available device memory determine how many context tokens can be served.
 
+    For a 32,768-token context and up to eight active requests on one 950DT,
+    the following profile keeps FP8 PLE on the NPU and enables three-token MTP:
+
+    ```bash
+    ASCEND_RT_VISIBLE_DEVICES=0 vllm serve "$MODEL_DIR" \
+        --config examples/online_serving/qwen4-35b-a3b-fp8-950dt-32k.yaml
+    ```
+
+    The context limit includes the generated response. The scheduler processes
+    up to 4,096 tokens per step. On systems with 128-wide GBSA, a single
+    prefill whose KV length fits in 4,096 tokens can reuse one paged KV gather
+    across its query rows. Longer contexts and mixed requests use the
+    selected-token implementation. Decode graphs read live lengths and page
+    tables on replay.
+
 **Service Verification:**
 
 Wait for model loading and graph capture to complete, then check the service from the serving host. Use port `8000` for A2 series, `18440` for A3 series, or `8062` for 950DT:
