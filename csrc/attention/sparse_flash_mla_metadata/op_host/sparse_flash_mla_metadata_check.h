@@ -27,7 +27,7 @@ extern "C" {
 
 namespace {
 
-static constexpr const char *SMLA_ACLNN_OP_NAME = "aclnnSparseFlashMlaMetadata";
+static constexpr const char *SMLA_ACLNN_OP_NAME = "aclnnSparseFlashMlaVllmMetadata";
 
 enum class SparseModeSmla : uint8_t {
     DEFAULT_MASK = 0,

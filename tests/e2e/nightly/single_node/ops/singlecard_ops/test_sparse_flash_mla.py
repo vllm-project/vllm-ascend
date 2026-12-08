@@ -5,9 +5,64 @@ import pytest
 import torch
 import torch_npu  # noqa: F401
 
+from vllm_ascend.attention.sparse_flash_mla import sharedkv_flash_mla, sharedkv_flash_mla_metadata
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.utils import enable_custom_op
+
+
+@pytest.mark.parametrize("explicit_indices", [False, True], ids=["causal", "dspark"])
+def test_cann_sharedkv_swa_with_custom_ops_loaded(explicit_indices):
+    if get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3):
+        pytest.skip("A2/A3 shared-KV path")
+    assert enable_custom_op()
+    num_heads, head_dim, page_size = 16, 512, 128
+    query = torch.zeros((2, num_heads, head_dim), dtype=torch.bfloat16, device="npu")
+    kv = torch.ones((1, page_size, 1, head_dim), dtype=query.dtype, device=query.device)
+    common = dict(
+        cu_seqlens_q=torch.tensor([0, 2], dtype=torch.int32, device=query.device),
+        seqused_kv=torch.tensor([2], dtype=torch.int32, device=query.device),
+        cmp_ratio=1,
+        ori_mask_mode=0 if explicit_indices else 4,
+        cmp_mask_mode=3,
+        ori_win_left=page_size - 1,
+        ori_win_right=0,
+        layout_q="TND",
+    )
+    meta_args, main_args = {}, {}
+    if explicit_indices:
+        indices = torch.full((2, 1, page_size), -1, dtype=torch.int32, device=query.device)
+        indices[:, :, :2] = torch.arange(2, dtype=torch.int32, device=query.device)
+        common["ori_topk_length"] = torch.full((2, 1), 2, dtype=torch.int32, device=query.device)
+        meta_args["ori_topk"] = page_size
+        main_args["ori_sparse_indices"] = indices
+    plan = sharedkv_flash_mla_metadata(
+        num_heads_q=num_heads,
+        num_heads_kv=1,
+        head_dim=head_dim,
+        batch_size=1,
+        max_seqlen_q=2,
+        max_seqlen_kv=2,
+        has_ori_kv=True,
+        has_cmp_kv=False,
+        **common,
+        **meta_args,
+    )
+    output, _ = sharedkv_flash_mla(
+        query,
+        ori_kv=kv,
+        ori_block_table=torch.zeros((1, 1), dtype=torch.int32, device=query.device),
+        sinks=torch.zeros(num_heads, device=query.device),
+        softmax_scale=head_dim**-0.5,
+        metadata=plan,
+        **common,
+        **main_args,
+    )
+    # With zero scores and a zero sink, n visible unit values give n / (n + 1).
+    expected = torch.full_like(query, 2 / 3)
+    if not explicit_indices:
+        expected[0].fill_(0.5)
+    torch.testing.assert_close(output, expected)
 
 
 def test_band_visible_lengths_require_one_row_per_query():

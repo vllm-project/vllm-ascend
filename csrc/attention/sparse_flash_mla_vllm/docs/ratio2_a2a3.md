@@ -2,7 +2,7 @@
 
 ## 1. 范围与结果
 
-本次为前向 SparseFlashMlaVllm 的 CSA 增加压缩倍率 1 和 2，配套修改 SparseFlashMlaMetadata。A2/A3 HCA 保持仅支持 128 的原有逻辑。950 的倍率范围不变；不涉及梯度算子、压缩算子或上游索引器的实现。
+本次为前向 SparseFlashMlaVllm 的 CSA 增加压缩倍率 1 和 2，配套修改 SparseFlashMlaVllmMetadata。A2/A3 HCA 保持仅支持 128 的原有逻辑。950 的倍率范围不变；不涉及梯度算子、压缩算子或上游索引器的实现。
 
 | A2/A3 模式 | 修改前 | 修改后 |
 | --- | --- | --- |

@@ -246,11 +246,7 @@ def _has_weight_scale(linear) -> bool:
 
 
 def _dsa_swa_only_cmp_ratio(compress_ratio: int, vllm_config: VllmConfig) -> int:
-    """Return SparseFlashMLA cmp_ratio.
-
-    ops-transformer SparseFlashMLA only accepts 1/4/128 (default 1 when only
-    ori_kv is used). 0 is not a legal compression ratio.
-    """
+    """Use the toolkit's SWA compression ratio (1) for both SparseFlashMla operators."""
     if is_a5_bf16_kv_enabled(vllm_config) and compress_ratio <= 1:
         return 1
     return max(compress_ratio, 1)

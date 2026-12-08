@@ -24,9 +24,9 @@
 
 using namespace op;
 namespace l0op {
-OP_TYPE_REGISTER(SparseFlashMlaMetadata);
+OP_TYPE_REGISTER(SparseFlashMlaVllmMetadata);
 
-const aclTensor *SparseFlashMlaMetadata(
+const aclTensor *SparseFlashMlaVllmMetadata(
     const aclTensor *cuSeqlensQOptional, const aclTensor *cuSeqlensOriKvOptional,
     const aclTensor *cuSeqlensCmpKvOptional, const aclTensor *sequsedQOptional, const aclTensor *sequsedOriKvOptional,
     const aclTensor *sequsedCmpKvOptional, const aclTensor *cmpResidualKvOptional,
@@ -37,16 +37,16 @@ const aclTensor *SparseFlashMlaMetadata(
     const char *layoutKvOptional, bool hasOriKv, bool hasCmpKv, const char *socVersion, int64_t aicCoreNum,
     int64_t aivCoreNum, bool isBatchConsistency, const aclTensor *metaData, aclOpExecutor *executor)
 {
-    L0_DFX(SparseFlashMlaMetadata, cuSeqlensQOptional, cuSeqlensOriKvOptional, cuSeqlensCmpKvOptional,
+    L0_DFX(SparseFlashMlaVllmMetadata, cuSeqlensQOptional, cuSeqlensOriKvOptional, cuSeqlensCmpKvOptional,
            sequsedQOptional, sequsedOriKvOptional, sequsedCmpKvOptional, cmpResidualKvOptional, oriTopkLengthOptional,
            cmpTopkLengthOptional, numHeadsQ, numHeadsKv, headDim, batchSize, maxSeqlenQ, maxSeqlenOriKv, maxSeqlenCmpKv,
            oriTopk, cmpTopk, cmpRatio, oriMaskMode, cmpMaskMode, oriWinLeft, oriWinRight, layoutQOptional,
            layoutKvOptional, hasOriKv, hasCmpKv, socVersion, aicCoreNum, aivCoreNum, isBatchConsistency, metaData);
 
-    static internal::AicpuTaskSpace space("SparseFlashMlaMetadata");
+    static internal::AicpuTaskSpace space("SparseFlashMlaVllmMetadata");
 
     auto ret = ADD_TO_LAUNCHER_LIST_AICPU(
-        SparseFlashMlaMetadata,
+        SparseFlashMlaVllmMetadata,
         OP_ATTR_NAMES({"num_heads_q", "num_heads_kv", "head_dim", "batch_size", "max_seqlen_q", "max_seqlen_ori_kv",
                        "max_seqlen_cmp_kv", "ori_topk", "cmp_topk", "cmp_ratio", "ori_mask_mode", "cmp_mask_mode",
                        "ori_win_left", "ori_win_right", "layout_q", "layout_kv", "has_ori_kv", "has_cmp_kv",
@@ -59,7 +59,7 @@ const aclTensor *SparseFlashMlaMetadata(
                 cmpRatio, oriMaskMode, cmpMaskMode, oriWinLeft, oriWinRight, layoutQOptional, layoutKvOptional,
                 hasOriKv, hasCmpKv, socVersion, aicCoreNum, aivCoreNum, isBatchConsistency));
     OP_CHECK(ret == ACL_SUCCESS,
-             OP_LOGE(ACLNN_ERR_INNER_NULLPTR, "SparseFlashMlaMetadata ADD_TO_LAUNCHER_LIST_AICPU failed."),
+             OP_LOGE(ACLNN_ERR_INNER_NULLPTR, "SparseFlashMlaVllmMetadata ADD_TO_LAUNCHER_LIST_AICPU failed."),
              return nullptr);
     return metaData;
 }

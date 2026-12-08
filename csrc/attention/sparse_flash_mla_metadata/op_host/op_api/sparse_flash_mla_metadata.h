@@ -14,7 +14,7 @@
 #include "opdev/op_executor.h"
 
 namespace l0op {
-const aclTensor *SparseFlashMlaMetadata(const aclTensor *cuSeqlensQOptional, const aclTensor *cuSeqlensOriKvOptional,
+const aclTensor *SparseFlashMlaVllmMetadata(const aclTensor *cuSeqlensQOptional, const aclTensor *cuSeqlensOriKvOptional,
                                         const aclTensor *cuSeqlensCmpKvOptional, const aclTensor *sequsedQOptional,
                                         const aclTensor *sequsedOriKvOptional, const aclTensor *sequsedCmpKvOptional,
                                         const aclTensor *cmpResidualKvOptional, const aclTensor *oriTopkLengthOptional,

@@ -1,4 +1,8 @@
-# SparseFlashMlaMetadata
+# SparseFlashMlaVllmMetadata
+
+CANN 的 PyTorch 绑定优先在自定义算子库中查找 ACLNN 符号。VA 专用 Metadata 通过
+`aclnnSparseFlashMlaVllmMetadata` 导出，Python 入口仍为 `torch.ops._C_ascend.npu_sparse_flash_mla_metadata`。
+使用 CANN 算子对的调用方使用工具包的 `aclnnSparseFlashMlaMetadata`。
 
 ## 产品支持情况
 
@@ -13,7 +17,7 @@
 
 ## 功能说明
 
-- 算子功能：`SparseFlashMlaMetadata`是`SparseFlashMlaVllm`算子的前置算子，用于后续Attention计算生成负载均衡的任务划分方案。本算子不执行实际的Attention计算，而是根据输入参数在AI CPU计算出每个AI Core应处理的Attention计算起止范围，从而最大化计算资源的利用率，避免各Core间负载不均衡的问题。
+- 算子功能：`SparseFlashMlaVllmMetadata`是`SparseFlashMlaVllm`算子的前置算子，用于后续Attention计算生成负载均衡的任务划分方案。本算子不执行实际的Attention计算，而是根据输入参数在AI CPU计算出每个AI Core应处理的Attention计算起止范围，从而最大化计算资源的利用率，避免各Core间负载不均衡的问题。
 
 - 场景简称：SWA（Sliding Window Attention）、CSA（Compressed Sparse Attention）、HCA（Heavily Compressed Attention）。
 
@@ -295,5 +299,5 @@
 
 | 调用方式  | 样例代码                                                     | 说明                                                         |
 | --------- | ------------------------------------------------------------ | ------------------------------------------------------------ |
-| aclnn API | [test_aclnn_sparse_flash_mla_metadata](./examples/test_aclnn_sparse_flash_mla_metadata.cpp) | 通过[aclnnSparseFlashMlaMetadata](./docs/aclnnSparseFlashMlaMetadata.md)调用SparseFlashMlaMetadata算子 |
+| aclnn API | [test_aclnn_sparse_flash_mla_metadata](./examples/test_aclnn_sparse_flash_mla_metadata.cpp) | 通过[aclnnSparseFlashMlaVllmMetadata](./docs/aclnnSparseFlashMlaMetadata.md)调用SparseFlashMlaVllmMetadata算子 |
 | PyTorch API | [test_torch_sparse_flash_mla_metadata](./examples/test_torch_sparse_flash_mla_metadata.py) | 通过[sparse_flash_mla_metadata](../../torch_extension/cann_ops_transformer/docs/zh/sparse_flash_mla.md)接口生成SparseFlashMlaVllm主算子使用的metadata |

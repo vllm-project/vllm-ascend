@@ -1631,7 +1631,7 @@ bool SparseFlashMlaMetadataCpuKernel::GenMetadata(SplitResult &splitRes)
 }
 
 namespace {
-static const char *kernelType = "SparseFlashMlaMetadata";
+static const char *kernelType = "SparseFlashMlaVllmMetadata";
 REGISTER_CPU_KERNEL(kernelType, SparseFlashMlaMetadataCpuKernel);
 } // namespace
 

@@ -24,7 +24,7 @@ def test_sharedkv_pair_uses_same_paged_lengths(ratio):
     with mock.patch(
         "vllm_ascend.attention.sparse_flash_mla._get_sparse_flash_mla_ops", return_value=(attention, metadata)
     ):
-        result = sharedkv_flash_mla_metadata(**args, seqused_q=torch.empty(0), max_seqlen_kv=261)
+        result = sharedkv_flash_mla_metadata(**args, has_cmp_kv=ratio > 1, seqused_q=torch.empty(0), max_seqlen_kv=261)
         sharedkv_flash_mla(torch.empty(0), **args, sinks=torch.ones(4), metadata=result)
     for call in (metadata.call_args, attention.call_args):
         kwargs = call.kwargs
@@ -36,6 +36,8 @@ def test_sharedkv_pair_uses_same_paged_lengths(ratio):
             torch.testing.assert_close(kwargs["cmp_residual_kv"], used % ratio)
         else:
             assert "seqused_cmp_kv" not in kwargs and "cmp_residual_kv" not in kwargs
+    assert metadata.call_args.kwargs["cmp_ratio"] == ratio
+    assert attention.call_args.kwargs["cmp_ratio"] == ratio
     assert attention.call_args.kwargs["metadata"] is plan
     assert attention.call_args.kwargs["topk_value_mode"] == 1
 
@@ -48,9 +50,11 @@ def test_sharedkv_dspark_keeps_logical_indices_and_lengths():
     with mock.patch(
         "vllm_ascend.attention.sparse_flash_mla._get_sparse_flash_mla_ops", return_value=(attention, metadata)
     ):
-        plan = sharedkv_flash_mla_metadata(**args, ori_topk=indices.shape[-1])
+        plan = sharedkv_flash_mla_metadata(**args, has_cmp_kv=False, ori_topk=indices.shape[-1])
         sharedkv_flash_mla(torch.empty(0), **args, ori_sparse_indices=indices, sinks=torch.ones(4), metadata=plan)
     assert metadata.call_args.kwargs["ori_topk"] == 3
+    assert metadata.call_args.kwargs["cmp_ratio"] == 1
+    assert attention.call_args.kwargs["cmp_ratio"] == 1
     assert attention.call_args.kwargs["ori_sparse_indices"] is indices
     for call in (metadata.call_args, attention.call_args):
         assert call.kwargs["ori_mask_mode"] == 0 and call.kwargs["ori_topk_length"] is lengths

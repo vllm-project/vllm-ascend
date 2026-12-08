@@ -146,7 +146,7 @@ arch35 在 `G>64` 时开启 `SPLIT_G`：一对 AIC 处理相同 query 的两部�
 
 ### 3.3 Metadata 决定实际任务区间
 
-调用链：`SparseFlashMlaMetadata → metadata Tensor → SparseFlashMlaVllm`。前置算子使用实际长度、窗口、稀疏容量等构建任务，主算子不能只凭 Q/KV shape 还原这些任务。
+调用链：`SparseFlashMlaVllmMetadata → metadata Tensor → SparseFlashMlaVllm`。前置算子使用实际长度、窗口、稀疏容量等构建任务，主算子不能只凭 Q/KV shape 还原这些任务。
 
 [Metadata 实现](../../sparse_flash_mla_metadata/op_kernel_aicpu/sparse_flash_mla_metadata_aicpu.cpp) 的 `BalanceSchedule` 依次执行：`CalcSplitInfo → CalcCostInfo → CalcSplitPlan → SplitFD → GenMetadata`。分配内部包含按 batch、按行、按 S2 block 分配的路径；使用 ori/cmp 成本及尾块信息，而非简单平均分 batch。必要时一行的 S2 工作跨多个核，产生 FD（Flash Decode）归约任务。
 
