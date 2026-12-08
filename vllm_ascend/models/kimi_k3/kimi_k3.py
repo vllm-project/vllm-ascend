@@ -516,6 +516,8 @@ def store_mla_draft_context_kv(
         attn = layer.self_attn
         if slots is not None:
             cache = attn.kv_cache
+            if isinstance(cache, (tuple, list)) and len(cache) == 1:
+                cache = cache[0]
             if isinstance(cache, torch.Tensor):
                 rank = attn.impl.kv_lora_rank
                 assert rank is not None

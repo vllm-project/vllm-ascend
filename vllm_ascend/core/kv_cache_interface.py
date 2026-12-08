@@ -283,7 +283,9 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
 
     @property
     def real_page_size_bytes(self) -> int:
-        if (
+        if self.state_content_bytes is not None:
+            content_bytes = self.state_content_bytes
+        elif (
             self.rope_dtype is not None
             and self.mla_cache_layout == "component_major"
             and self.kv_lora_rank is not None

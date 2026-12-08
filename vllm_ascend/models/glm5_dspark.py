@@ -163,6 +163,8 @@ class Glm5DSparkModel(nn.Module):
                 if slots.numel() != context_states.shape[0]:
                     raise ValueError("GLM MLA draft slot mapping must match context rows.")
                 kv_cache = attn.attn.kv_cache
+                if isinstance(kv_cache, (tuple, list)) and len(kv_cache) == 1:
+                    kv_cache = kv_cache[0]
                 if isinstance(kv_cache, torch.Tensor):
                     # Split fused KV into zero-copy NoPE/RoPE views for the context writer.
                     kv_cache = (kv_cache[..., : attn.kv_lora_rank], kv_cache[..., attn.kv_lora_rank :])

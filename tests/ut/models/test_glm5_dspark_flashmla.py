@@ -11,11 +11,16 @@ import torch
 from vllm_ascend.models import glm5_dspark
 
 
-@pytest.mark.parametrize("fused", [False, True])
+@pytest.mark.parametrize("cache_mode", ["split", "fused_tensor", "fused_tuple"])
 @pytest.mark.parametrize("use_prolog", [False, True])
-def test_context_writer_preserves_fused_cache_backing(fused, use_prolog):
+def test_context_writer_preserves_fused_cache_backing(cache_mode, use_prolog):
     backing = torch.zeros(2, 128, 1, 576)
-    cache = backing if fused else (backing[..., :512].contiguous(), backing[..., 512:].contiguous())
+    if cache_mode == "split":
+        cache = (backing[..., :512].contiguous(), backing[..., 512:].contiguous())
+    elif cache_mode == "fused_tensor":
+        cache = backing
+    else:
+        cache = (backing,)
     writer = MagicMock()
     prolog = MagicMock()
     projection = MagicMock(side_effect=lambda states: (torch.zeros(states.shape[0], 580), None))
@@ -49,7 +54,7 @@ def test_context_writer_preserves_fused_cache_backing(fused, use_prolog):
     assert isinstance(components, tuple)
     assert components[0].shape == (2, 128, 1, 512)
     assert components[1].shape == (2, 128, 1, 64)
-    if fused:
+    if cache_mode != "split":
         assert components[0].untyped_storage() is backing.untyped_storage()
         assert components[1].untyped_storage() is backing.untyped_storage()
         assert components[1].storage_offset() - components[0].storage_offset() == 512

@@ -152,15 +152,43 @@ def test_sfa_spec_uses_owner_decisions_and_backend_packing(monkeypatch, format_n
 def test_fa_quant_decision_stays_with_each_owner(monkeypatch, quantized):
     impl = AscendMLAImpl.__new__(AscendMLAImpl)
     impl.fa_quant_layer = quantized
+    impl.use_flashmla = False
     impl.head_size = 576
     impl.dtype = torch.int8
     layer = _make_owner(impl, AscendMLABackend)
     spec = _get_owner_spec(monkeypatch, layer)
-    assert spec.head_size == (640 if quantized else 576)
+    assert spec.head_size == 576
     assert spec.dtype == (torch.int8 if quantized else torch.bfloat16)
+    assert spec.rope_dtype == (torch.bfloat16 if quantized else None)
     assert spec.page_size_bytes == 128 * (640 if quantized else 1152)
     if quantized:
         assert spec.cache_dtype_str is None
+    customized = AscendMLABackend.customize_spec(spec)
+    assert customized.state_content_bytes == (640 if quantized else None)
+    assert customized.page_size_bytes == 128 * (640 if quantized else 1152)
+
+
+def test_quant_flashmla_spec_uses_576_fp8_bytes_after_customize_spec(monkeypatch):
+    impl = AscendMLAImpl.__new__(AscendMLAImpl)
+    impl.fa_quant_layer = True
+    impl.use_flashmla = True
+    impl.use_quant_flashmla = True
+    impl.head_size = 576
+    impl.dtype = torch.float8_e4m3fn
+    layer = _make_owner(impl, AscendMLABackend)
+    spec = _get_owner_spec(monkeypatch, layer)
+    assert spec.head_size == 576
+    assert spec.dtype == torch.float8_e4m3fn
+    assert spec.mla_cache_layout == "token_interleaved"
+    assert spec.rope_dtype is None
+    assert spec.state_content_bytes is None
+    assert spec.page_size_bytes == 128 * 576
+    customized = AscendMLABackend.customize_spec(spec)
+    assert customized.state_content_bytes is None
+    assert customized.page_size_bytes == 128 * 576
+    shapes, dtypes = AscendMLABackend.get_runtime_shapes_and_dtypes(customized, num_blocks=2)
+    assert shapes == ((2, 1, 128, 576),)
+    assert dtypes == (torch.float8_e4m3fn,)
 
 
 def test_sfa_owner_reuses_execution_width_without_customizing(monkeypatch):

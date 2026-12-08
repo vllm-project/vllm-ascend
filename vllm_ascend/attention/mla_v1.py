@@ -194,6 +194,22 @@ class AscendMLABackend(AttentionBackend):
     def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int]:
         return [128]
 
+    @classmethod
+    def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
+        if (
+            isinstance(spec, AscendMLAAttentionSpec)
+            and spec.mla_cache_layout == "component_major"
+            and spec.rope_dtype is not None
+            and spec.kv_lora_rank is not None
+            and spec.qk_rope_head_dim is not None
+        ):
+            content_bytes = (
+                spec.kv_lora_rank * get_dtype_size(spec.dtype)
+                + spec.qk_rope_head_dim * get_dtype_size(spec.rope_dtype)
+            )
+            return replace(spec, state_content_bytes=content_bytes)
+        return spec
+
 
 class AscendMLAAttention(MLAAttention):
     """Ascend ``MLAAttention`` layer.
@@ -280,6 +296,7 @@ class AscendMLAAttention(MLAAttention):
             getattr(self.impl, "fa_quant_layer", False)
             and not getattr(self.impl, "use_flashmla", False)
             and not (use_sfa_turboquant or use_sfa_c8)
+            and self.qk_rope_head_dim > 0
         ):
             candidate_rope_dtype = None
             if (is_draft or self.is_draft_layer) and draft_config is not None:
@@ -288,13 +305,8 @@ class AscendMLAAttention(MLAAttention):
                 candidate_rope_dtype = getattr(getattr(vllm_config, "model_config", None), "dtype", None)
             if candidate_rope_dtype is None:
                 candidate_rope_dtype = spec.dtype
-            split_bytes = (
-                self.kv_lora_rank * get_dtype_size(dtype)
-                + self.qk_rope_head_dim * get_dtype_size(candidate_rope_dtype)
-            )
-            if head_size * get_dtype_size(dtype) == split_bytes:
+            if candidate_rope_dtype != dtype:
                 rope_dtype = candidate_rope_dtype
-                values["state_content_bytes"] = split_bytes
 
         # Preserve upstream metadata and apply all owner fields together.
         # Reuse the physical packing selected by the execution implementation.
@@ -364,9 +376,9 @@ class AscendMLAAttention(MLAAttention):
             else:
                 dtype = self.impl.c8_cache_dtype
         elif use_fa_quant:
-            # FA quantization is selected per layer. The backend class hook
-            # must not reselect it from global configuration.
-            head_size = self.impl.head_size + self.qk_rope_head_dim
+            # FA quantization is selected per layer. Keep the logical head_size
+            # (kv_lora_rank + qk_rope_head_dim); split FIA mixed-dtype byte width
+            # is materialized via rope_dtype and state_content_bytes in customize_spec.
             dtype = self.impl.dtype
             cache_dtype_str = None
         elif use_sfa_hif8:

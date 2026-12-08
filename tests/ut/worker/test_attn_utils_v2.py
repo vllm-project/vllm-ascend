@@ -1380,6 +1380,7 @@ def test_k31_dspark_mla_cache_spec_uses_layer_dtype(
     torch.nn.Module.__init__(layer)
     layer.impl = SimpleNamespace(
         fa_quant_layer=quantized,
+        use_flashmla=quantized,
         enable_sparse_sfa_c8=False,
         enable_sparse_sfa_turboquant=False,
         dtype=torch.float8_e4m3fn if quantized else torch.bfloat16,

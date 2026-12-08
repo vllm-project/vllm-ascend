@@ -356,7 +356,14 @@ def _make_token_fused_cache() -> torch.Tensor:
     return torch.arange(2 * 2 * 1 * 3, dtype=torch.float32).reshape(2, 2, 1, 3)
 
 
-@pytest.mark.parametrize("cache_factory", [_make_component_major_strided_cache, _make_token_fused_cache])
+def _make_token_fused_tuple_cache() -> tuple[torch.Tensor]:
+    return (_make_token_fused_cache(),)
+
+
+@pytest.mark.parametrize(
+    "cache_factory",
+    [_make_component_major_strided_cache, _make_token_fused_cache, _make_token_fused_tuple_cache],
+)
 def test_k3_dspark_context_writer_routes_strided_caches_to_prolog_v3(monkeypatch, cache_factory):
     model = AscendK3DSparkModel.__new__(AscendK3DSparkModel)
     nn.Module.__init__(model)

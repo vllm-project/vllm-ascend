@@ -144,7 +144,9 @@ class AscendFlashAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
 
 
 class AscendFlashAttentionBackend(AscendAttentionBackend):
-    uses_contiguous_cache_components: ClassVar[bool] = True
+    @classmethod
+    def uses_contiguous_cache_components(cls, spec: AttentionSpec | None = None) -> bool:
+        return True
 
     @classmethod
     def get_runtime_shapes_and_dtypes(

@@ -22,7 +22,7 @@ from typing import Any
 import torch
 import torch_npu
 import vllm.envs as envs_vllm
-from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.config import VllmConfig, get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
@@ -64,6 +64,7 @@ from vllm_ascend.compilation.updatable_graph import (
 from vllm_ascend.core.kv_cache_compat import (
     CrossAttentionSpec,
     EncoderOnlyAttentionSpec,
+    FullAttentionSpec,
 )
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
@@ -83,6 +84,18 @@ class AscendAttentionBackend(AttentionBackend):
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
         return (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC)
+
+    @classmethod
+    def uses_contiguous_cache_components(cls, spec: AttentionSpec | None = None) -> bool:
+        if cls is not AscendAttentionBackend or type(spec) is not FullAttentionSpec:
+            return False
+        vllm_config = get_current_vllm_config_or_none()
+        return (
+            vllm_config is not None
+            and getattr(getattr(vllm_config, "model_config", None), "runner_type", None) != "pooling"
+            and spec.page_size_bytes == spec.real_page_size_bytes
+            and using_paged_attention(None, vllm_config, spec.head_size)
+        )
 
     @classmethod
     def get_runtime_shapes_and_dtypes(

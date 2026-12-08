@@ -917,15 +917,13 @@ class NPUWorker(GPUWorker):
         has_mamba = any(isinstance(spec, MambaSpec) for spec in per_layer_specs)
         model_runner = getattr(self, "model_runner", None)
         layout = self.vllm_config.cache_config.get_resolved_kv_cache_layout()
-        shares_attention_pool = False
-        # V2 is the only model runner; its KV-cache helpers apply unconditionally.
-        from vllm_ascend.worker.v2.attn_utils import can_share_full_and_sliding_kv_cache
-
-        shares_attention_pool = can_share_full_and_sliding_kv_cache(self.vllm_config, per_layer_specs)
+        text_model_type = getattr(getattr(self.model_config, "hf_text_config", None), "model_type", None)
+        outer_model_type = getattr(getattr(self.model_config, "hf_config", None), "model_type", None)
+        is_gemma4_model = text_model_type == "gemma4_text" or outer_model_type == "gemma4"
         # TODO: The Step-3.5/3.7 models will be sunset in the future. Once they
         # are, remove this is_step_model exemption: this line and the
         # `or is_step_model` budget gate below.
-        is_step_model = self.model_config.hf_text_config.model_type in (
+        is_step_model = text_model_type in (
             "step3p5",
             "step3p7",
             "step5",
@@ -934,7 +932,7 @@ class NPUWorker(GPUWorker):
         )
         if (
             has_attention
-            and (has_mamba or is_step_model or shares_attention_pool)
+            and (has_mamba or is_step_model or (is_gemma4_model and not getattr(layout, "is_block_outermost", False)))
             and layout.is_block_compact
             and getattr(model_runner, "supports_standardized_shared_kv_backing", False)
             and not getattr(model_runner, "use_sparse", False)
