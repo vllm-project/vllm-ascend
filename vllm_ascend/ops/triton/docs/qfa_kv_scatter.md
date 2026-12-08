@@ -58,7 +58,7 @@ All three arguments are required. The Python function returns `None` and updates
 
 ## Origin and Differences
 
-- **Origin**: Developed for the A3 QFA INT8 KV write path in `vllm_ascend/attention/attention_a3_qfa.py`. Modeled on `scatter_k_scales` in `vllm_ascend/ops/triton/mxfp_k_scale.py`; this is not a port of an upstream vLLM Triton operator.
+- **Origin**: Developed for the A3 QFA INT8 KV write path in `vllm_ascend/attention/attention_int8_gqa.py` (originally `attention_a3_qfa.py`, renamed with the scheme's move to the generic `int8` dtype). Modeled on `scatter_k_scales` in `vllm_ascend/ops/triton/mxfp_k_scale.py`; this is not a port of an upstream vLLM Triton operator.
 - **Differences**:
     - On NPU, the original IndexPut path on the strided 5-D packet views can materialize the whole per-layer pool per call and copy the strided view back, overwriting unrelated pages. The targeted kernels store only the addressed bytes.
     - Payload programs are mapped one per (token, head): the index math runs once per program and the loads/stores vectorize without a tail mask (the grid is exact); the K-descale row gets its own one-program-per-token kernel.
@@ -87,7 +87,7 @@ The suite covers:
 CPU dispatch tests live in the unit-test suite with a mocked kernel entry point:
 
 ```bash
-pytest -q tests/ut/attention/test_qfa_kv_scatter.py
+pytest -q tests/ut/ops/test_qfa_kv_scatter.py
 ```
 
 ## Example
@@ -98,7 +98,7 @@ This example uses the service geometry `D=256`, `H=2`, kernel block size 128, wi
 import torch
 import torch_npu  # noqa: F401
 
-from vllm_ascend.attention.attention_a3_qfa import qfa_int8_paged_cache_views
+from vllm_ascend.attention.attention_int8_gqa import qfa_int8_paged_cache_views
 from vllm_ascend.ops.triton.qfa_kv_scatter import scatter_kv_payload
 
 blocks, heads, dim, block_size = 4, 2, 256, 128
