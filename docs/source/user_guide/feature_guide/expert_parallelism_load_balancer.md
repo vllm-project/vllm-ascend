@@ -271,6 +271,34 @@ under ideal load balance.
 - It requires expert parallelism and a MoE model; `num_logical_experts` must be divisible by the expert-parallel size.
 - See [`enable_force_eplb`](../configuration/additional_config.md) for the full parameter reference.
 
+## Routing-Time Load Balancing (LPLB)
+
+EPLB balances placement: it decides *where* expert replicas live. LPLB
+(Layer-Parameter Load Balancer) balances *routing*: when an expert has
+replicas on several ranks, the default router binds each token to one replica
+statically, so one hot replica can saturate its rank while its duplicates sit
+idle. LPLB replaces that static binding with a per-step split computed from the
+live token distribution — an LP solve over the duplicated-expert edge graph
+minimizes the projected peak rank load, and each MoE layer redirects its token
+flow accordingly. The two mechanisms are orthogonal and compose: EPLB keeps
+rearranging placements, LPLB keeps the flow between the current replicas
+balanced.
+
+- Enable it under `eplb_config`:
+  `--additional-config '{"eplb_config":{"enable_lplb":true}}'` together with
+  `--enable-eplb` (or a static redundant placement via `expert_placement_path`).
+- Batches smaller than `lplb_min_tokens` tokens keep the static binding; the
+  solve does not pay off on tiny batches.
+- Pure TP/EP only: `data_parallel_size > 1` (DP attention) is rejected at
+  startup, because the per-layer count all-reduce requires every rank to enter
+  the collective in the same step.
+- The default solve runs on torch. The `lplb_use_npu_solve`,
+  `lplb_use_npu_count_map`, `lplb_use_fused_solve`, and `lplb_use_relief_solve`
+  keys select faster paths through an optional out-of-tree kernel extension and
+  degrade gracefully to the torch solvers when it is absent.
+- See the [`eplb_config` table](../configuration/additional_config.md) for the
+  full parameter reference.
+
 ## Tuning Suggestions
 
 The default STAIR policy already covers general workloads; change the
