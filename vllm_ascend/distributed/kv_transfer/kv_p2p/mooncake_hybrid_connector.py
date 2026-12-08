@@ -62,6 +62,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     split_if_not_byte_contiguous,
 )
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import (
+    MOONCAKE_RECEIVE_MAX_WORKERS,
     global_te,
 )
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
@@ -545,7 +546,7 @@ class KVCacheRecvingThread(threading.Thread):
         # use device 0 on their first NPU operation.
         kv_cache_device = first_kv_cache[0].device
         self.executor = ThreadPoolExecutor(
-            max_workers=32,
+            max_workers=MOONCAKE_RECEIVE_MAX_WORKERS,
             initializer=torch.npu.set_device,
             initargs=(kv_cache_device,),
         )

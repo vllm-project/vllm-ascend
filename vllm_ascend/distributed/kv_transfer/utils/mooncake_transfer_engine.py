@@ -11,6 +11,9 @@ from vllm.logger import logger
 
 from vllm_ascend.distributed.kv_transfer.utils.utils import validate_uint64_transfer_columns
 
+# Shared by V1/Hybrid receive executors during initialization and recovery.
+MOONCAKE_RECEIVE_MAX_WORKERS = 32
+
 
 def _resolve_batch_arrays_fn(engine: Any, method_name: str) -> Callable[..., int] | None:
     """Return Mooncake's array-transfer API when explicitly exposed and callable (>= v0.3.14)."""

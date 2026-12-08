@@ -74,6 +74,7 @@ def test_pd_recovery_rebinds_engine_and_endpoint(path, cls, producer, monkeypatc
         method.__globals__.update(
             helpers,
             ThreadPoolExecutor=ThreadPoolExecutor,
+            MOONCAKE_RECEIVE_MAX_WORKERS=2,
             torch=NS(npu=NS(set_device=lambda _: None)),
             KVCacheTaskTracker=Mock(),
             replace=replace,

@@ -42,7 +42,10 @@ from vllm_ascend.ascend_forward_context import (
 )
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.distributed.eplb.eplb_state import refresh_model_routing_tables
-from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
+from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import (
+    MOONCAKE_RECEIVE_MAX_WORKERS,
+    global_te,
+)
 from vllm_ascend.platform import NPUPlatform
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.sentinel.eplb_redistribute import (
@@ -106,7 +109,7 @@ def _restore_hybrid_transfers(self) -> None:
         self,
         recv,
         lambda: ThreadPoolExecutor(
-            max_workers=32,
+            max_workers=MOONCAKE_RECEIVE_MAX_WORKERS,
             initializer=torch.npu.set_device,
             initargs=(next(iter(recv.kv_caches.values()))[0].device,),
         ),
@@ -132,7 +135,7 @@ def _restore_v1_transfers(self) -> None:
         self,
         recv,
         lambda: ThreadPoolExecutor(
-            max_workers=32,
+            max_workers=MOONCAKE_RECEIVE_MAX_WORKERS,
             initializer=torch.npu.set_device,
             initargs=(next(iter(recv.kv_caches.values()))[0].device,),
         ),
