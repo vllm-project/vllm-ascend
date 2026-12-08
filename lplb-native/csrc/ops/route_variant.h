@@ -1,3 +1,0 @@
-#pragma once
-#define LPLB_STRUCTURED_GRAM 1
-#define LPLB_INLINE_WORKLOAD 1
