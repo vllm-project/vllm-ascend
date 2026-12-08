@@ -96,6 +96,7 @@ from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_
 from vllm_ascend.distributed.parallel_state import get_gproj_tp_group
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.models.glm5next.kda_input_projection_tp import KDAInputProjectionTPLayout
+from vllm_ascend.models.kimi_k3.shared_expert import _configure_shared_expert_mxfp8
 from vllm_ascend.ops.head_parallel import HeadParallelColumnLinear, HeadParallelRowLinear, get_head_sharded_state_shape
 from vllm_ascend.ops.kimi_kda import (
     AscendKimiK3DeltaAttention as AscendKimiK3DeltaAttentionBase,
@@ -419,6 +420,7 @@ class AscendKimiMoE(nn.Module):
                 activation_situ_beta=activation_situ_beta,
                 activation_situ_linear_beta=activation_situ_linear_beta,
             )
+            _configure_shared_expert_mxfp8(self.shared_experts)
         else:
             self.shared_experts = None
 
