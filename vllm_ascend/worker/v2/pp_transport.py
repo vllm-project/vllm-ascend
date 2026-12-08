@@ -66,6 +66,15 @@ _SPEC_PP_SUPPORT_BY_METHOD: Mapping[str, SpecPPSupport] = MappingProxyType(
             ),
             needs_aux_hidden_states=True,
         ),
+        "dflash": SpecPPSupport(
+            architectures=frozenset(
+                {
+                    "Qwen4ExpForCausalLM",
+                    "Qwen4ExpForConditionalGeneration",
+                }
+            ),
+            needs_aux_hidden_states=True,
+        ),
     }
 )
 

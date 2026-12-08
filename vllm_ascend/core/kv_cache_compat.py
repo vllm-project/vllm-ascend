@@ -84,6 +84,9 @@ else:
         sliding_window: int
         extra_retained_tokens: int = 0
         bounded_replay: bool = False
+        # Consumed by the V2 reshape draft-dtype path, not by role
+        # classification (which keys off the SlidingWindowSpec type).
+        is_draft: bool = field(default=False, compare=False)
 
         @property
         def num_retained_tokens(self) -> int:
@@ -384,6 +387,7 @@ if not vllm_version_is("0.34.0"):
                 sliding_window=params.sliding_window,
                 extra_retained_tokens=params.extra_retained_tokens,
                 bounded_replay=params.bounded_replay,
+                is_draft=config.is_draft,
             )
         if config.manager_cls is CircularBufferManager:
             return CircularBufferSpec(**layout)

@@ -14,10 +14,12 @@ from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
     LegacyMambaSpec,
+    SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.models.qwen4_exp.cache_config import (
+    DRAFT,
     GDN,
     HIDDEN,
     PLE,
@@ -28,6 +30,7 @@ from vllm_ascend.models.qwen4_exp.cache_config import (
     get_qwen4_exp_kv_cache_config,
     get_qwen4_exp_kv_cache_groups,
     get_qwen4_exp_pool_bytes_per_block,
+    is_qwen4_exp_kv_cache_groups,
     make_slab_view,
 )
 from vllm_ascend.platform import NPUPlatform
@@ -104,6 +107,49 @@ def _groups() -> list[KVCacheGroupSpec]:
         ),
         KVCacheGroupSpec(["model.ple"], ple),
         KVCacheGroupSpec(["model.cache_only_layers.0"], hidden),
+    ]
+
+
+def _draft_group() -> KVCacheGroupSpec:
+    # A DFlash2 draft layer is tagged is_draft and is pure sliding attention;
+    # it has no QSA raw/compressed ring partner.
+    return KVCacheGroupSpec(
+        ["model.layers.44.self_attn.attn"],
+        SlidingWindowSpec(
+            block_size=256,
+            num_kv_heads=1,
+            head_size=64,
+            dtype=torch.bfloat16,
+            sliding_window=2048,
+            is_draft=True,
+        ),
+    )
+
+
+def _many_qsa_groups(target_count: int = 10, draft_count: int = 5) -> list[KVCacheGroupSpec]:
+    sources = [f"model.layers.{index * 4 + 3}.self_attn" for index in range(target_count)]
+    main = FullAttentionSpec(block_size=256, num_kv_heads=1, head_size=64, head_size_v=64, dtype=torch.bfloat16)
+    raw = CircularBufferSpec(block_size=8, num_kv_heads=1, head_size=32, head_size_v=0, dtype=torch.bfloat16)
+    compressed = MLAAttentionSpec(
+        block_size=256, num_kv_heads=1, head_size=32, dtype=torch.bfloat16, tokens_per_state=4
+    )
+    gdn = MambaSpec(block_size=128, shapes=((64, 4), (128, 128)), dtypes=(torch.bfloat16, torch.bfloat16))
+    return [
+        KVCacheGroupSpec([f"{source}.attn" for source in sources], main),
+        KVCacheGroupSpec([f"{source}.indexer.raw_key_cache" for source in sources], raw),
+        KVCacheGroupSpec([f"{source}.indexer.compressed_key_cache" for source in sources], compressed),
+        KVCacheGroupSpec(["model.layers.0.linear_attn"], gdn),
+        KVCacheGroupSpec(
+            [f"model.draft.layers.{index}.self_attn.attn" for index in range(draft_count)],
+            SlidingWindowSpec(
+                block_size=256,
+                num_kv_heads=1,
+                head_size=64,
+                dtype=torch.bfloat16,
+                sliding_window=2048,
+                is_draft=True,
+            ),
+        ),
     ]
 
 
@@ -191,6 +237,87 @@ def test_block_packed_states_have_disjoint_components_and_aligned_kv_pages() -> 
     assert layout.owner("model.layers.0.linear_attn").role == GDN
     assert layout.owner("model.ple").role == PLE
     assert layout.owner("model.cache_only_layers.0").role == HIDDEN
+
+
+def test_draft_sliding_window_layers_use_a_private_bank() -> None:
+    groups = _groups() + [_draft_group()]
+    draft_name = "model.layers.44.self_attn.attn"
+    layout = build_qwen4_kv_cache_layout(groups, num_blocks=2)
+    assert layout is not None
+    draft_owner = layout.owner(draft_name)
+    assert draft_owner.role == DRAFT
+    shared_slot = layout.owner("model.layers.11.self_attn.attn").slot
+    assert draft_name not in layout.slot_shared_by(shared_slot)
+
+    draft_page_bytes = _draft_group().kv_cache_spec.page_size_bytes
+    assert get_qwen4_exp_pool_bytes_per_block(groups) == (
+        get_qwen4_exp_pool_bytes_per_block(_groups()) + draft_page_bytes
+    )
+
+    config = get_qwen4_exp_kv_cache_config(
+        SimpleNamespace(
+            cache_config=SimpleNamespace(
+                num_gpu_blocks_override=2,
+                prefix_cache_retention_interval=None,
+            )
+        ),
+        groups,
+        10**9,
+    )
+    assert config is not None
+    descriptor = next(tensor for tensor in config.kv_cache_tensors if tensor.layers == [draft_name])
+    assert descriptor.offset == 0
+    assert descriptor.layer_stride == descriptor.size == 2 * draft_page_bytes
+    assert descriptor.block_stride == draft_page_bytes
+
+
+def test_qsa_source_prefixes_are_normalized() -> None:
+    groups = _groups()
+    # Real checkpoints can register only some QSA owners with the
+    # language_model prefix; the source comparison must normalize them.
+    groups[1] = KVCacheGroupSpec(
+        [f"language_model.{name}" for name in groups[1].layer_names],
+        groups[1].kv_cache_spec,
+    )
+    assert build_qwen4_kv_cache_layout(groups, num_blocks=2) is not None
+
+
+def test_sliding_window_attn_owners_are_private_even_without_draft_tag() -> None:
+    base_groups = _many_qsa_groups(target_count=2, draft_count=0)
+    sliding_group = KVCacheGroupSpec(
+        ["model.layers.99.self_attn.attn"],
+        SlidingWindowSpec(
+            block_size=256,
+            num_kv_heads=1,
+            head_size=64,
+            dtype=torch.bfloat16,
+            sliding_window=2048,
+        ),
+    )
+    groups = base_groups + [sliding_group]
+    layout = build_qwen4_kv_cache_layout(groups, num_blocks=2)
+    assert layout is not None
+    assert layout.owner("model.layers.99.self_attn.attn").role == DRAFT
+    assert layout.slot_count == 2
+    # The sliding owner gets its own bank instead of a shared slot.
+    assert get_qwen4_exp_pool_bytes_per_block(groups) == (
+        get_qwen4_exp_pool_bytes_per_block(base_groups) + sliding_group.kv_cache_spec.page_size_bytes
+    )
+
+
+def test_is_qwen4_exp_kv_cache_groups_detects_qsa_layout() -> None:
+    assert is_qwen4_exp_kv_cache_groups(_groups())
+    assert not is_qwen4_exp_kv_cache_groups(_groups()[:1])
+
+
+def test_draft_layers_do_not_inflate_qsa_slot_count() -> None:
+    layout = build_qwen4_kv_cache_layout(_many_qsa_groups(), num_blocks=2)
+    assert layout is not None
+    assert layout.slot_count == 10
+    assert sum(owner.role == DRAFT for owner in layout.owners) == 5
+    shared_slot = layout.owner("model.layers.3.self_attn.attn").slot
+    draft_names = {owner.layer_name for owner in layout.owners if owner.role == DRAFT}
+    assert draft_names.isdisjoint(layout.slot_shared_by(shared_slot))
 
 
 def test_qwen4_cache_views_are_contiguous_and_advanced_index_is_bounded() -> None:
