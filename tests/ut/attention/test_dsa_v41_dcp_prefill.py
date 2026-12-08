@@ -121,3 +121,32 @@ def test_packed_read_layout_preserves_logical_page_order_and_chunk_history(windo
         for col in cols:
             assert plan.page_ids[plan.block_table[row, col]] == table[row, col]
     assert plan.block_table[2].count_nonzero() == 0
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_dcp_long_kv_reuse_is_scoped_to_source_write_and_last_consumer(monkeypatch, empty):
+    from vllm_ascend.attention import dsa_v41
+
+    layout = DCPReadLayout.build(torch.tensor([[1]]), torch.tensor([2]), 2, 1, 2)
+    if empty:
+        layout = layout.for_query_rows((), 0)
+    plane = SimpleNamespace(dcp_read_layout=layout, reuse_dcp_long_kv=True, dcp_long_kv_snapshot=None)
+    cache = torch.tensor([0, 10])
+    calls = []
+
+    class Pair:
+        def all_gather(self, local, dim):
+            calls.append(local.clone())
+            return torch.cat((local, local + 100), dim=dim)
+
+    monkeypatch.setattr(dsa_v41, "get_dcp_group", Pair)
+    impl = dsa_v41.AscendDSAV41Impl.__new__(dsa_v41.AscendDSAV41Impl)
+    impl.long_kv_source_prefix = "kv"
+    impl.last_dcp_consumer = 2
+    for value in (10, 20):
+        cache[1] = value
+        for layer in range(3):
+            impl.role = SimpleNamespace(layer_idx=layer, is_kv_source=layer == 0)
+            assert impl._read_dcp_long_kv(plane, cache).tolist() == [value, value + 100]
+        assert plane.dcp_long_kv_snapshot is None
+    assert len(calls) == 2

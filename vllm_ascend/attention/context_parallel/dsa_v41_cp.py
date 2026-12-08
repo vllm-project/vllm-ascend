@@ -602,6 +602,17 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
         # A5 packed sparse kernels can round differently when only physical page
         # order changes. Build a transient logical read view for eager producers.
         transfer = getattr(self.vllm_config, "kv_transfer_config", None)
+        if layout is not None and self._cache_kind == "long_kv":
+            # All ranks use the global mode, including ranks without a local query.
+            local_metadata.reuse_dcp_long_kv = (
+                has_prefill
+                and self._uses_a5_packed_cache
+                and transfer is not None
+                and transfer.is_kv_producer
+                and self.vllm_config.model_config.enforce_eager
+                and self.vllm_config.parallel_config.pipeline_parallel_size == 1
+                and not pcp_context.global_batch.is_dummy
+            )
         if (
             self._uses_a5_packed_cache
             and transfer is not None
