@@ -37,6 +37,7 @@ class QSAUnionPreparedBatch:
     seq_lens_cpu: torch.Tensor
     group_row_map: torch.Tensor | None
     max_query_length: int
+    fixed_kv_length: int | None
 
 
 @dataclass(frozen=True)
@@ -159,6 +160,7 @@ def prepare_qsa_union_batches(
         prepared.append(
             QSAUnionPreparedBatch(
                 visible_lengths=visible,
+                fixed_kv_length=int(seq_lens_cpu[0]) if len(request_indices) == 1 else None,
                 cu_q_cpu=cu_q_cpu,
                 seq_lens_cpu=seq_lens_cpu,
                 cu_q=cu_q,
