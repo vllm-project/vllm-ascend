@@ -338,9 +338,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
 
         return self._maybe_add_zero_expert_output(result)
 
-    def _maybe_fused_muls_add(
-        self, shared_output: torch.Tensor | None, fused_output: torch.Tensor
-    ) -> torch.Tensor:
+    def _maybe_fused_muls_add(self, shared_output: torch.Tensor | None, fused_output: torch.Tensor) -> torch.Tensor:
         """Combine expert outputs, using fused scale/add where supported."""
         if not self._megamoe_shared_expert_fused:
             if (
