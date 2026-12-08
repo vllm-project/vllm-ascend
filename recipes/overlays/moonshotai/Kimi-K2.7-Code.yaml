@@ -65,6 +65,8 @@ features:
 
 variants:
   ascend_w4a8:
+    # Both the W4A8 checkpoint and the DFlash draft are hosted on ModelScope.
+    hub: modelscope
     model_id: Eco-Tech/Kimi-K2.7-Code-w4a8
     precision: int4
     label: W4A8 (Ascend A2)
@@ -115,9 +117,6 @@ variants:
       HCCL_INTRA_ROCE_ENABLE: '1'
       ACL_OP_INIT_MODE: '1'
       PYTHONHASHSEED: '0'
-      # Both the W4A8 checkpoint and the DFlash draft are published on
-      # ModelScope; resolve model ids there instead of Hugging Face.
-      VLLM_USE_MODELSCOPE: 'true'
       # The Mooncake-backed KV tiers read this path on every engine. Export the
       # real path before launch; the runbook includes the shared config shape.
       MOONCAKE_CONFIG_PATH: "$MOONCAKE_CONFIG_PATH"
@@ -365,5 +364,5 @@ guide_sections:
     - [Kimi-K2.7-Code model card](https://huggingface.co/moonshotai/Kimi-K2.7-Code)
     - [Base recipe](https://github.com/vllm-project/vllm/blob/main/recipes/models/moonshotai/Kimi-K2.7-Code.yaml)
     - [W4A8 checkpoint](https://www.modelscope.cn/models/Eco-Tech/Kimi-K2.7-Code-w4a8)
-    - [DFlash draft](https://huggingface.co/z-lab/Kimi-K2.5-DFlash)
+    - [DFlash draft](https://modelscope.cn/models/z-lab/Kimi-K2.5-DFlash)
     - [Ascend Mooncake PD guide](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/features/pd_disaggregation_mooncake_multi_node.html)

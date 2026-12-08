@@ -27,15 +27,12 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.utils.torch_utils import direct_register_custom_op
-from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.attention.gdn_attn_builder import AscendGDNHostMetadataBackend, AscendGDNHostMetadataBuilder
 from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import record_attention_compute_start
 from vllm_ascend.distributed.parallel_state import get_qkv_iproj_tp_group
 from vllm_ascend.models.glm5next.kda_input_projection_tp import KDAInputProjectionTP
 from vllm_ascend.models.glm5next.ops.causal_conv1d import causal_conv1d
@@ -45,6 +42,20 @@ from vllm_ascend.ops.recurrent_pcp import prepare_recurrent_pcp_config
 from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
 
 if TYPE_CHECKING:
+    from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata as GDNAttentionMetadata
+
+    from vllm_ascend.attention.gdn_attn_builder import (
+        AscendGDNHostMetadataBackend as AscendGDNHostMetadataBackend,
+    )
+    from vllm_ascend.attention.gdn_attn_builder import (
+        AscendGDNHostMetadataBuilder as AscendGDNHostMetadataBuilder,
+    )
+    from vllm_ascend.models.glm5next.gdn_metadata import (
+        Glm5NextGDNHostMetadataBackend as Glm5NextGDNHostMetadataBackend,
+    )
+    from vllm_ascend.models.glm5next.gdn_metadata import (
+        Glm5NextGDNHostMetadataBuilder as Glm5NextGDNHostMetadataBuilder,
+    )
     from vllm_ascend.ops.kda_recoverssm_records import AscendKDARecords
 
 
@@ -104,29 +115,22 @@ class Glm5NextPCPMetadataMixin:
         return metadata
 
 
-class Glm5NextGDNHostMetadataBuilder(Glm5NextPCPMetadataMixin, AscendGDNHostMetadataBuilder):
-    def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
-        vllm_config = prepare_glm_pcp_config(vllm_config)
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        self._init_pcp_permutation(vllm_config, device, self.decode_cudagraph_max_bs)
+def __getattr__(name: str):
+    # vLLM's GDN backend imports FLA through the FlashInfer KDA checkpoint
+    # module. Defer the existing metadata exports until the caller needs them.
+    if name == "GDNAttentionMetadata":
+        from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 
-    def build(self, *args, **kwargs):
-        return self._attach_pcp_permutation(super().build(*args, **kwargs))
+        return GDNAttentionMetadata
+    if name in ("AscendGDNHostMetadataBackend", "AscendGDNHostMetadataBuilder"):
+        from vllm_ascend.attention import gdn_attn_builder
 
+        return getattr(gdn_attn_builder, name)
+    if name in ("Glm5NextGDNHostMetadataBackend", "Glm5NextGDNHostMetadataBuilder"):
+        from vllm_ascend.models.glm5next import gdn_metadata
 
-class Glm5NextGDNHostMetadataBackend(AscendGDNHostMetadataBackend):
-    @staticmethod
-    def get_builder_cls():
-        builder_cls = AscendGDNHostMetadataBackend.get_builder_cls()
-        if builder_cls is AscendGDNHostMetadataBuilder:
-            return Glm5NextGDNHostMetadataBuilder
-        return builder_cls
-
-    @classmethod
-    def supports_pcp(cls) -> bool:
-        # The GLM KDA layer gathers PCP tokens before its head-sharded
-        # recurrent update and restores the PCP-local output afterward.
-        return True
+        return getattr(gdn_metadata, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def get_kda_parallel_size(parallel_config: ParallelConfig) -> int:
@@ -338,6 +342,8 @@ def _fused_qkv_conv1d(
 
 
 class Glm5NextLinearAttention(GatedDeltaNetAttention):
+    # The cache planner sizes the physical pages shared by KDA and MLA.
+    defer_hybrid_cache_alignment = True
     use_contiguous_conv_indices = True
     use_shared_conv_output = True
     # Ascend RecoverSSM only implements the Triton commit path; the upstream
@@ -575,6 +581,8 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         default_weight_loader(param, loaded_weight.narrow(2, self.tp_rank * shard_size, shard_size))
 
     def get_attn_backend(self):
+        from vllm_ascend.models.glm5next.gdn_metadata import Glm5NextGDNHostMetadataBackend
+
         return Glm5NextGDNHostMetadataBackend
 
     def forward(
@@ -709,9 +717,10 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             # Profile/warmup dummy runs may omit mamba-family metadata.
             core_attn_out.zero_()
             return
+        from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+
         assert isinstance(attn_metadata_narrowed, GDNAttentionMetadata)
         wait_for_kv_layer_from_connector(self.prefix)
-        record_attention_compute_start()
         non_spec_query_start_loc = attn_metadata_narrowed.non_spec_query_start_loc
         non_spec_state_indices_tensor = attn_metadata_narrowed.non_spec_state_indices_tensor  # noqa: E501
         num_actual_tokens = attn_metadata_narrowed.num_actual_tokens
