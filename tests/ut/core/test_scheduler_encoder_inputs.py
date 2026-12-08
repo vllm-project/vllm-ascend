@@ -152,6 +152,27 @@ def _finish_prefill_chunk(scheduler: Scheduler, request: Request, scheduler_outp
     scheduler.update_from_output(scheduler_output, runner_output)
 
 
+@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="Prefill hold is a vLLM main scheduler option")
+@pytest.mark.parametrize("scheduler_cls", [DyntraLBScheduler, RecomputeScheduler, BalanceScheduler])
+def test_dp_prefill_hold_defers_waiting_prefill_and_records_the_step(scheduler_cls):
+    scheduler = _make_scheduler(scheduler_cls)
+    running = _image_request([], request_id="running")
+    scheduler.add_request(running)
+    first = scheduler.schedule()
+    scheduler.update_from_output(first, create_model_runner_output([running]))
+    assert running in scheduler.running and not running.is_prefill_chunk
+
+    scheduler.prefill_hold = MagicMock(hold=True)
+    waiting = _image_request([], request_id="waiting")
+    scheduler.add_request(waiting)
+
+    output = scheduler.schedule()
+
+    assert running.request_id in output.num_scheduled_tokens
+    assert waiting.request_id not in output.num_scheduled_tokens
+    scheduler.prefill_hold.on_scheduled.assert_called_once_with(output, scheduler.requests)
+
+
 @pytest.mark.parametrize("scheduler_cls", SCHEDULER_CLASSES)
 @pytest.mark.parametrize("path", ["waiting", "running"])
 @pytest.mark.parametrize(
