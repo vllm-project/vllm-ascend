@@ -4,10 +4,15 @@ entries:
     hardware: [A3]
     text: >-
       Added experimental Qwen3.6-27B DMTP speculative decoding on Ascend A3
-      (TP2) with the `Piggy12/Qwen3.6-27B-DMTP` draft model, `method: dmtp`,
-      and `num_speculative_tokens: 7`.
+      with the `Piggy12/Qwen3.6-27B-DMTP` draft model and `method: dmtp`.
       Draft proposals are greedy. Requests support greedy or random sampling
-      with standard verification. The tested BF16 checkpoint supports a
-      3,072-token context with synchronous scheduling and prefix caching disabled.
+      with standard verification. The tested BF16 baseline uses TP2, seven draft
+      tokens, text inputs, a 3,072-token context, synchronous scheduling and
+      disabled prefix caching. Ascend configuration checks now admit other TP
+      sizes, asynchronous scheduling, prefix caching and multimodal inputs for
+      experiments. Non-seven draft counts also require the companion vLLM change
+      documented in the speculative decoding guide. These relaxed checks do not
+      establish runtime support; eager prefix-cache reuse and three-token DMTP
+      drafting have known failures. Target and draft TP sizes must still match.
       Non-eager execution requires a compatible `flash_attn_npu_3`
       installation; otherwise, specify `--enforce-eager`.

@@ -41,17 +41,6 @@ def test_dmtp_checkpoint_cannot_fall_through_to_vanilla_dflash():
         validate_dmtp_engine_config(SimpleNamespace(speculative_config=spec))
 
 
-@pytest.mark.parametrize("count", [1, 6, 8])
-def test_rejects_mismatched_proposal_count(count):
-    spec = SimpleNamespace(
-        custom_method="dmtp",
-        draft_model_config=SimpleNamespace(architectures=["DFlash2T1ResidualDraftModel"]),
-        num_speculative_tokens=count,
-    )
-    with pytest.raises(ValueError, match="num_speculative_tokens=7"):
-        DMTPSpeculatorConfig.apply_options(spec)
-
-
 @pytest.fixture
 def dmtp_config():
     parallel = SimpleNamespace(
@@ -69,6 +58,7 @@ def dmtp_config():
         ),
     )
     draft = SimpleNamespace(
+        architectures=["DFlash2T1ResidualDraftModel"],
         max_model_len=3072,
         dtype=torch.bfloat16,
         quantization=None,
@@ -76,13 +66,25 @@ def dmtp_config():
             hidden_size=4096,
             num_hidden_layers=3,
             vocab_size=512,
-            dflash_config={"mtp_prefix_rank": 64, "target_layer_ids": [0, 12, 25]},
+            dflash_config={
+                "mtp_prefix_rank": 64,
+                "target_layer_ids": [0, 12, 25],
+                "block_size": 8,
+                "known_prefix_tokens": 2,
+                "mtp_t1_residual": True,
+                "mtp_t1_input_slot": 1,
+                "mtp_proposal_token_count": 1,
+                "dflash_proposal_token_count": 6,
+                "block_attention": "bidirectional",
+                "context_kv_boundary": "strictly_before_anchor",
+                "mtp_prefix_injection": "add_to_t1_input_embedding",
+            },
         ),
     )
     return SimpleNamespace(
         speculative_config=SimpleNamespace(
             custom_method="dmtp",
-            draft_parallel_config=parallel,
+            draft_parallel_config=SimpleNamespace(**vars(parallel)),
             target_model_config=target,
             draft_model_config=draft,
             draft_sample_method="greedy",
@@ -90,6 +92,8 @@ def dmtp_config():
             enable_adaptive_verification=False,
             kv_cache_dtype=None,
             num_speculative_tokens_per_batch_size=None,
+            num_speculative_tokens=7,
+            prefill_context_kv_only=False,
         ),
         model_config=SimpleNamespace(enforce_eager=True, max_model_len=3072, multimodal_config=None),
         scheduler_config=SimpleNamespace(async_scheduling=False),
@@ -109,6 +113,66 @@ def test_accepts_compatible_dmtp_checkpoint(dmtp_config):
         native_hidden_layer=31, draft_layer_context_windows=[3072, 4096, 8192], hidden_norm_zero_centered_gamma=False
     )
     validate_dmtp_engine_config(dmtp_config)
+
+
+@pytest.mark.parametrize("tp_size", [1, 2, 4, 8])
+def test_experimental_engine_options_are_not_rejected(dmtp_config, tp_size):
+    config = dmtp_config
+    config.parallel_config.tensor_parallel_size = tp_size
+    config.speculative_config.draft_parallel_config.tensor_parallel_size = tp_size
+    config.scheduler_config.async_scheduling = True
+    config.cache_config.enable_prefix_caching = True
+    config.model_config.multimodal_config = SimpleNamespace(language_model_only=False)
+    validate_dmtp_engine_config(config)
+
+
+@pytest.mark.parametrize("count", [1, 3, 7, 15])
+def test_experimental_proposal_count_with_paired_vllm(dmtp_config, count):
+    # Requires the companion vLLM guard-removal commit documented in the guide.
+    spec = dmtp_config.speculative_config
+    spec.num_speculative_tokens = count
+    DMTPSpeculatorConfig.apply_options(spec)
+    validate_dmtp_engine_config(dmtp_config)
+    assert DMTPSpeculatorConfig(spec).num_query_tokens == count + 1
+    assert spec.num_speculative_tokens == count
+
+
+@pytest.mark.parametrize(("target_tp", "draft_tp"), [(1, 2), (2, 1), (2, 4), (4, 2)])
+def test_rejects_mismatched_target_and_draft_tp(dmtp_config, target_tp, draft_tp):
+    dmtp_config.parallel_config.tensor_parallel_size = target_tp
+    dmtp_config.speculative_config.draft_parallel_config.tensor_parallel_size = draft_tp
+    with pytest.raises(ValueError, match="matching target and draft TP sizes"):
+        validate_dmtp_engine_config(dmtp_config)
+
+
+@pytest.mark.parametrize(
+    "parallelism",
+    ["pipeline_parallel_size", "data_parallel_size", "prefill_context_parallel_size", "decode_context_parallel_size"],
+)
+def test_rejects_unsupported_parallelism(dmtp_config, parallelism):
+    setattr(dmtp_config.parallel_config, parallelism, 2)
+    with pytest.raises(ValueError, match="PP/DP/PCP/DCP of 1"):
+        validate_dmtp_engine_config(dmtp_config)
+
+
+@pytest.mark.parametrize(
+    ("option", "value", "message"),
+    [
+        ("draft_sample_method", "probabilistic", "greedy"),
+        ("enable_adaptive_verification", True, "adaptive verification"),
+    ],
+)
+def test_keeps_upstream_sampling_requirements(dmtp_config, option, value, message):
+    spec = dmtp_config.speculative_config
+    setattr(spec, option, value)
+    with pytest.raises(ValueError, match=message):
+        DMTPSpeculatorConfig.apply_options(spec)
+
+
+def test_rejects_synthetic_verification(dmtp_config):
+    dmtp_config.speculative_config.rejection_sample_method = "synthetic"
+    with pytest.raises(ValueError, match="standard verification"):
+        validate_dmtp_engine_config(dmtp_config)
 
 
 @pytest.mark.parametrize(
@@ -177,7 +241,7 @@ def test_rejects_non_bf16_draft(dmtp_config):
         validate_dmtp_engine_config(dmtp_config)
 
 
-def test_non_eager_requires_fa3_and_keeps_scheduling_guards(dmtp_config, monkeypatch):
+def test_non_eager_requires_fa3_and_bf16_kv_cache(dmtp_config, monkeypatch):
     from vllm_ascend.worker.v2.spec_decode.dmtp import config as module
 
     config = dmtp_config
@@ -200,8 +264,7 @@ def test_non_eager_requires_fa3_and_keeps_scheduling_guards(dmtp_config, monkeyp
     config.speculative_config.kv_cache_dtype = None
     validate_dmtp_engine_config(config)
     config.scheduler_config.async_scheduling = True
-    with pytest.raises(ValueError, match="--no-async-scheduling"):
-        validate_dmtp_engine_config(config)
+    validate_dmtp_engine_config(config)
 
 
 def test_parent_defers_gpu_dmtp_until_ascend_request_state_is_ready(monkeypatch):
