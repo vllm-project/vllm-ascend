@@ -141,6 +141,16 @@ def test_layerwise_declines_finished_partial_tail():
     assert scheduler.register_finished_partial_tail(MagicMock(), ([1], [2]), [(1, 2, 64)]) is False
 
 
+def test_layerwise_readability_probes_all_keys_once_and_folds_variable_width_blocks():
+    scheduler = LayerwiseKVPoolScheduler.__new__(LayerwiseKVPoolScheduler)
+    probe = MagicMock(return_value=[True, True, False])
+    scheduler.store_scheduler = SimpleNamespace(batch_is_readable=probe)
+
+    assert scheduler._query_layerwise_block_hits([]) == []
+    assert scheduler._query_layerwise_block_hits([["a"], ["b", "c"]]) == [True, False]
+    probe.assert_called_once_with(["a", "b", "c"])
+
+
 @pytest.mark.parametrize("dspark", [False, True])
 def test_joint_prefix_keys_keep_target_keys_and_require_every_final_pp_draft_replica(dspark):
     scheduler = LayerwiseKVPoolScheduler.__new__(LayerwiseKVPoolScheduler)
@@ -152,7 +162,6 @@ def test_joint_prefix_keys_keep_target_keys_and_require_every_final_pp_draft_rep
     scheduler._finished_partial_tail_metas = {}
     scheduler.dspark_prefix_keys = DSparkPrefixKeys("draft-contract", pp_size=2, tp_size=4) if dspark else None
     scheduler.dspark_draft_only_group_ids = frozenset()
-    scheduler.layerwise_max_transfer_blocks = 0
 
     keys = scheduler._make_layerwise_hit_check_keys(0, "block-hash")
     scheduler.layerwise_keys.make_hit_check_keys.assert_called_once_with(0, "block-hash", 1)
@@ -178,7 +187,6 @@ def test_joint_prefix_draft_only_group_uses_companion_keys_without_losing_mixed_
     scheduler._finished_partial_tail_metas = {}
     scheduler.dspark_prefix_keys = DSparkPrefixKeys("draft-contract", pp_size=2, tp_size=4)
     scheduler.dspark_draft_only_group_ids = frozenset({3}) if draft_only else frozenset()
-    scheduler.layerwise_max_transfer_blocks = 0
 
     keys = scheduler._make_layerwise_hit_check_keys(3, "block-hash")
     draft_keys = scheduler.dspark_prefix_keys.make_hit_check_keys("block-hash")
@@ -213,7 +221,6 @@ def test_prefix_lookup_rechecks_after_save_and_eviction(mode):
     )
     scheduler.layerwise_offload = mode == "reuse"
     scheduler.dspark_draft_only_group_ids = frozenset({1})
-    scheduler.layerwise_max_transfer_blocks = 0
     scheduler.hash_block_size = 16
     scheduler.grouped_block_size = [16, 16]
     scheduler.use_layerwise = True
@@ -997,6 +1004,7 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
 
     def _make_config(self, kv_role="kv_producer", block_size=16, extra_config=None, num_layers=2):
         config = MagicMock()
+        config.num_hash_lookahead_tokens = 0
         config.kv_transfer_config.kv_role = kv_role
         config.kv_transfer_config.kv_connector_extra_config = extra_config or {}
         config.kv_transfer_config.get_from_extra_config.return_value = True
@@ -1867,6 +1875,7 @@ def test_abort_after_deferred_load_is_released_before_worker_dispatch(_):
     core.finished_recving_kv_req_ids = set()
     core.failed_recving_kv_req_ids = set()
     core._aborted_kv_loads = set()
+    core._kv_transfer_req_ids = set()
     core.aux_output_connector = core.ec_connector = None
     core._inflight_prefills = set()
     core._unreserve_parked = core._set_kv_fetch_stage = MagicMock()
