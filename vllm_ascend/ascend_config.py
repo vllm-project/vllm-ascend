@@ -1275,7 +1275,7 @@ class AscendConfig:
         if not hardware_profile.supports(HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION):
             raise NotImplementedError(
                 "enable_fused_mc2=3 (MegaMoe shared-expert fusion) is only supported on "
-                "A5 (MXFP) or A3 (INT8); the current hardware profile does not support it. "
+                "A5 (MXFP) or A2/A3 (arch22 INT8); the current hardware profile does not support it. "
                 "Set additional_config.enable_fused_mc2 to 0, 1, or 2."
             )
 
