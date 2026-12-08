@@ -1,7 +1,9 @@
 # Source: https://github.com/vllm-project/vllm/blob/main/recipes/models/moonshotai/Kimi-K2.7-Code.yaml
 # Ascend overlay validated on 2 prefill + 2 decode Atlas 800I A2 nodes.
 meta:
-  date_updated: 2026-11-21
+  date_updated: 2026-12-08
+  default_variant:
+    ascend_910b: ascend_w4a8
   hardware:
     ascend_910b: verified
 
