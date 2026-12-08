@@ -14,6 +14,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
 
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import uses_sfa_dspark_kv_transfer
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse import is_passive_hisparse_pd_store
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import has_hisparse_cache_layout
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     get_layerwise_reuse_layout,
@@ -45,13 +46,17 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
         if self._kv_transfer_config.kv_role != "kv_consumer":
             return super().supports_divergent_local_hybrid_hits
 
-        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import (
+            AscendStoreConnector,
+            _DecodeMemcacheCapacityConnector,
+        )
 
         # A lookup-disabled Decode store cannot be selected to supply missing hybrid state.
         providers = [
             child
             for child in self._connectors
-            if not (
+            if not isinstance(child, _DecodeMemcacheCapacityConnector)
+            and not (
                 isinstance(child, AscendStoreConnector)
                 and child.kv_role == "kv_consumer"
                 and child.connector_scheduler is not None
@@ -73,11 +78,18 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
         if any(transfer.has_connector(name) for name in ("MooncakeConnectorV2", "MooncakePullConnector")):
             MooncakeSFACompatibleConnector._uses_sparse_offload(vllm_config)
         has_hisparse = transfer.has_connector("HiSparseConnector")
+        passive_store = is_passive_hisparse_pd_store(transfer)
         children = super()._get_connector_classes_and_configs(vllm_config)
         for index, (connector_cls, config) in enumerate(children):
-            if connector_cls in (MooncakeConnectorV2, MooncakeSFACompatibleConnector):
-                assert config.kv_transfer_config is not None
-                child_transfer = config.kv_transfer_config
+            child_transfer = config.kv_transfer_config
+            assert child_transfer is not None
+            if passive_store and child_transfer.kv_connector == "AscendStoreConnector":
+                from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import (
+                    _DecodeMemcacheCapacityConnector,
+                )
+
+                children[index] = (_DecodeMemcacheCapacityConnector, config)
+            elif connector_cls in (MooncakeConnectorV2, MooncakeSFACompatibleConnector):
                 # An explicit Pull entry must retain ordinary Pull selection.
                 if child_transfer.kv_connector == "MooncakePullConnector":
                     continue
@@ -132,7 +144,7 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
         if "HiSparseConnector" in names and "MooncakeConnectorStoreV1" in names:
             raise ValueError("Use AscendStoreConnector when combining the pool with HiSparseConnector.")
         self._hisparse_store_shutdown_order: tuple[int, int] | None = None
-        if colocated_pair <= names:
+        if colocated_pair <= names and not is_passive_hisparse_pd_store(transfer):
             # Both children share the local Host Source and Indexer import path.
             # Reject other transfer topologies before creating any child.
             if transfer.kv_role != "kv_both" or any(child.get("kv_role") != "kv_both" for child in children):
