@@ -5,7 +5,7 @@
 import queue
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import wait as wait_futures
 from dataclasses import dataclass, field
@@ -16,6 +16,7 @@ import msgspec
 import numpy as np
 import numpy.typing as npt
 import torch
+from cachetools import LRUCache
 from vllm import envs
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorTransferResults
 from vllm.logger import logger
@@ -59,10 +60,9 @@ from vllm_ascend.distributed.kv_transfer.utils.utils import (
     validate_uint64_transfer_columns,
 )
 
-TRANSFER_PARTITION_CACHE_MAX_SIZE = 160_000
-
 # Rank tuples are (PP, PCP, TP), matching scheduler handshake keys.
 WorkerRank = tuple[int, int, int]
+TransferPartition = tuple[int, int, int]
 
 
 @dataclass
@@ -240,13 +240,14 @@ class LayerTransferBatch:
     remote_metadata: MooncakeTransferMetadataGroups
     requests: tuple[LayerTransferRequest, ...]
     event: Any
+    partition: TransferPartition
 
 
 @dataclass
 class RemoteReqInfo:
     transfer_params: dict[str, Any]
     metadata_future: Future | None  # Aborts before dispatch need only DONE routing.
-    required_layers: set[str] | None = None
+    required_layers: Mapping[str, TransferPartition] | None = None
     sent_tokens: dict[str, int] = field(default_factory=dict)
     pending_layers: set[str] = field(default_factory=set)
     completion: Future | None = None
@@ -297,10 +298,10 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             self._shared_layer_indices = {
                 name: stage_indices[layout.cache_layer_indices[name]] for name in layout.reused_cache_names
             }
-        self._remote_metadata: SizedDict = SizedDict(max_size=128)
-        self._transfer_partition_cache: SizedDict[
-            tuple[str, WorkerRank, str], tuple[MooncakeTransferMetadataGroups, tuple[int, int, int] | None]
-        ] = SizedDict(max_size=TRANSFER_PARTITION_CACHE_MAX_SIZE)
+        self._remote_metadata: LRUCache[tuple[str, str], Future] = LRUCache(maxsize=128)
+        self._transfer_partition_cache: LRUCache[
+            str, tuple[MooncakeTransferMetadataGroups, dict[WorkerRank, dict[str, TransferPartition]]]
+        ] = LRUCache(maxsize=self._remote_metadata.maxsize)
         self._sender_executor: ThreadPoolExecutor | None = None
         self._zmq_context: Context | None = None
 
@@ -565,23 +566,27 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                 remote_size = 1
         return local_size, remote_size
 
-    def _get_transfer_partition(
-        self, layer_name: str, remote: MooncakeTransferMetadataGroups, rank: WorkerRank
-    ) -> tuple[int, int, int] | None:
-        """Reuse partitions across requests while both peers' layouts stay fixed."""
-        key = (remote.engine_id, rank, layer_name)
-        cached = self._transfer_partition_cache.get(key)
-        if cached is not None and cached[0] is remote:
-            return cached[1]
-        partition = self._compute_transfer_partition(layer_name, remote, rank)
-        # Keep the snapshot with the result, including cached non-owner results.
-        # In-flight batches may still reference an older remote snapshot.
-        self._transfer_partition_cache[key] = (remote, partition)
-        return partition
+    def _get_transfer_partitions(
+        self, remote: MooncakeTransferMetadataGroups, rank: WorkerRank
+    ) -> Mapping[str, TransferPartition]:
+        """Build each rank's owned layers once per engine snapshot on the runner thread."""
+        cached = self._transfer_partition_cache.get(remote.engine_id)
+        if cached is None or cached[0] is not remote:
+            # Replace the entire entry so in-flight requests keep their old maps.
+            cached = (remote, {})
+            self._transfer_partition_cache[remote.engine_id] = cached
+        by_rank = cached[1]
+        if rank not in by_rank:
+            by_rank[rank] = {
+                name: partition
+                for name in self._layer_indices
+                if (partition := self._compute_transfer_partition(name, remote, rank)) is not None
+            }
+        return by_rank[rank]
 
     def _compute_transfer_partition(
         self, layer_name: str, remote: MooncakeTransferMetadataGroups, rank: WorkerRank
-    ) -> tuple[int, int, int] | None:
+    ) -> TransferPartition | None:
         """Return source/destination head offsets and count, or None for a non-owner."""
         local_index = self._layer_indices[layer_name]
         pp = remote.metadata_by_pp_rank[rank[0]]
@@ -858,9 +863,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
     ) -> tuple[npt.NDArray[np.uint64], npt.NDArray[np.uint64], npt.NDArray[np.uint64]]:
         ranges = []
         num_ranges = 0
-        partition = self._get_transfer_partition(batch.layer_name, batch.remote_metadata, batch.remote_rank)
-        assert partition is not None
-        local_offset, remote_offset, heads = partition
+        local_offset, remote_offset, heads = batch.partition
         whole = isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec)) or is_circular_kv_cache_spec(spec)
         local = self.transfer_metadata
         for req in batch.requests:
@@ -990,8 +993,8 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             if (unfinished := [future for future in futures if not future.done()])
         }
         batches: dict[
-            tuple[str, WorkerRank, str, int],
-            tuple[MooncakeTransferMetadataGroups, Any, list[LayerTransferRequest]],
+            tuple[str, WorkerRank, str, int, int],
+            tuple[MooncakeTransferMetadataGroups, Any, TransferPartition, list[LayerTransferRequest]],
         ] = {}
         # A free engine flushes every ready layer accumulated while it was busy.
         # The last layer and the step boundary bypass this submission gate.
@@ -1035,13 +1038,10 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                             raise ValueError("D worker endpoints do not match its topology")
                         state.expected_ranks = expected
                     if destination.required_layers is None:
-                        destination.required_layers = {
-                            name
-                            for name in self._layer_indices
-                            if self._get_transfer_partition(name, remote, rank) is not None
-                        }
+                        destination.required_layers = self._get_transfer_partitions(remote, rank)
                     for layer_name in state.layers_to_send:
-                        if layer_name not in destination.required_layers:
+                        partition = destination.required_layers.get(layer_name)
+                        if partition is None:
                             continue
                         if layer_name in destination.pending_layers:
                             deferred_layers.add(layer_name)
@@ -1049,11 +1049,11 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                         task = self._build_layer_transfer_request(request_id, state, destination, layer_name, remote)
                         if task is not None:
                             request, event = task
-                            key = (state.consumer_engine_id, rank, layer_name, id(event))
+                            key = (state.consumer_engine_id, rank, layer_name, id(event), id(remote))
                             entry = batches.get(key)
                             if entry is None:
-                                entry = batches[key] = (remote, event, [])
-                            entry[2].append(request)
+                                entry = batches[key] = (remote, event, partition, [])
+                            entry[3].append(request)
                             destination.pending_layers.add(layer_name)
                 except Exception as exc:
                     state.error = str(exc) or type(exc).__name__
@@ -1064,7 +1064,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                 state.layers_to_send = {name: None for name in state.layers_to_send if name in deferred_layers}
             else:
                 state.layers_to_send.clear()
-        for (engine_id, rank, layer_name, _), (remote, event, requests) in batches.items():
+        for (engine_id, rank, layer_name, _, _), (remote, event, partition, requests) in batches.items():
             # A later layer/destination may have failed while building this pass.
             active = []
             for req in requests:
@@ -1074,7 +1074,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                 else:
                     state.destinations[rank].pending_layers.remove(layer_name)
             if active:
-                batch = LayerTransferBatch(layer_name, rank, remote, tuple(active), event)
+                batch = LayerTransferBatch(layer_name, rank, remote, tuple(active), event, partition)
                 assert self._sender_executor is not None
                 future = self._sender_executor.submit(self._execute_layer_transfer, batch)
                 self._pending_sends.append((batch, future))

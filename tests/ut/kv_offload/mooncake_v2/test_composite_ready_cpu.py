@@ -127,7 +127,7 @@ def test_push_advertises_the_worker_layout(configuration):
             "threading": threading,
             "queue": queue,
             "SizedDict": Mock(),
-            "TRANSFER_PARTITION_CACHE_MAX_SIZE": 160_000,
+            "LRUCache": Mock(),
         },
         OWNER,
     )
@@ -165,7 +165,10 @@ def test_last_shared_hook_submits_writes_once():
     metadata_future = Mock()
     metadata_future.done.return_value = False
     destination = SimpleNamespace(
-        metadata_future=metadata_future, required_layers={shared, resident}, pending_layers=set(), completion=None
+        metadata_future=metadata_future,
+        required_layers=dict.fromkeys((shared, resident), (0, 0, 1)),
+        pending_layers=set(),
+        completion=None,
     )
     state = SimpleNamespace(
         available_layers={resident: (32, event)},
