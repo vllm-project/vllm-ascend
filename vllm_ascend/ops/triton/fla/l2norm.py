@@ -52,15 +52,21 @@ def l2norm_fwd(x: torch.Tensor, eps: float = 1e-6, output_dtype: torch.dtype | N
     if D > BD:
         raise RuntimeError(f"l2norm_fwd: This layer doesn't support feature dim >= 64KB, got {D}.")
 
+    # Keep one FP32 [MBLOCK, BD] tile within 32 KiB so concurrent live tiles
+    # (input, square, output), cast staging, masks, and double-buffering fit
+    # comfortably in the 192 KiB VectorCore UB on Atlas A2/A3.
     max_ub_rows = max(1, 32768 // (BD * 4))
     max_ub_rows = 1 << (max_ub_rows.bit_length() - 1)
-    if T <= 1024:
-        MBLOCK = min(32, max_ub_rows)
+    num_core = get_vectorcore_num()
+    small_mblock = min(32, max_ub_rows)
+    if x.shape[0] <= num_core * small_mblock:
+        # Single-wave tiled launch avoids dispatching idle vector cores and
+        # persistent loop overhead when all rows fit within one wave.
+        MBLOCK = small_mblock
         grid = (triton.cdiv(T, MBLOCK),)
         num_sub_blocks = 1
     else:
         MBLOCK = min(64, max_ub_rows)
-        num_core = get_vectorcore_num()
         main_bs = triton.cdiv(T, num_core)
         num_sub_blocks = triton.cdiv(main_bs, MBLOCK)
         grid = (num_core,)

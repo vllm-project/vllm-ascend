@@ -29,8 +29,11 @@ def _l2norm_ref(x: torch.Tensor, eps: float = 1e-6, output_dtype: torch.dtype | 
             (3, 1024, 4, 128, torch.float),
             (1, 16, 16, 128, torch.bfloat16),
             (2, 37, 8, 96, torch.float16),
+            (1, 96, 16, 128, torch.bfloat16),
+            (1, 100, 16, 128, torch.bfloat16),
             (1, 2048, 16, 128, torch.bfloat16),
             (1, 32, 4, 512, torch.bfloat16),
+            (1, 32, 4, 2048, torch.bfloat16),
         ]
     ],
 )

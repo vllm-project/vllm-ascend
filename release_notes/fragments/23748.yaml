@@ -1,0 +1,17 @@
+pr: 23748
+entries:
+  - category: bugfix
+    text: >-
+      Fixed silent numerical corruption in `l2norm_fwd` (`vllm_ascend/ops/triton/fla/l2norm.py`)
+      when callers pass non-contiguous 2D-flattenable input views (such as row-strided slices),
+      fixed Triton Unified Buffer overflow compilation errors on wide feature dimensions
+      (`D >= 512`), and guarded empty-tensor inputs, non-power-of-two column masking, and
+      explicit output dtype casting.
+    hardware: [A2, A3]
+  - category: performance
+    text: >-
+      Reduced small-batch `l2norm_fwd` latency on Atlas A2/A3 by dispatching a single-wave
+      tiled grid when `T <= num_vectorcore * min(32, max_ub_rows)` (up to 2.4x faster at
+      `T=16`, `D=128` BF16 in NPUGraph measurements on Ascend 910B2C) while retaining the
+      persistent vector-core grid for larger row counts.
+    hardware: [A2, A3]
