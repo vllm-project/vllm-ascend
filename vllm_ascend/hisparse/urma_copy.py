@@ -98,9 +98,8 @@ class Resources:
             ]
 
     def device_bank(self, stream, capacity):
-        # Every group waits for all three payloads on its producer stream
-        # before a later producer task on that stream can overwrite the bank.
-        # Distinct producers have distinct banks. Model graph replays are ordered.
+        # The capture records a release on the attention stream before
+        # another group can reuse the bank. Model graph replays are ordered.
         key = (sync._pointer(stream), capacity)
         if key not in self.device_banks:
             slots = _lane_capacity(capacity, sync.SHARDS)
@@ -174,10 +173,10 @@ def capture_device(ws, rows, topk, bindings, stream, build):
         raise RuntimeError("The producer differs from the stream that owns the descriptor bank")
     bank = ws.bank
     slots = _lane_capacity(rows * topk, len(streams))
+    ticket = sync.capture_device_waits(stream, bank)
     build(bank, slots)
     descriptor_ready = torch.npu.Event()
     descriptor_ready.record(stream)
-    ticket = sync.capture_device_waits(stream)
     ticket.descriptor_ready = descriptor_ready
     events = [[] for _ in bindings]
     for shard, lane in enumerate(streams):

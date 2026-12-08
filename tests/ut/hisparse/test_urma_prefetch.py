@@ -187,13 +187,14 @@ class CapturedCopyTest(unittest.TestCase):
     def test_join_covers_every_lane_for_each_consumer(self):
         from vllm_ascend.hisparse import urma_sync as fs
 
-        producer = NS(stream_id=1, device="npu:0", wait_event=lambda e: waits.append(e))
+        producer = NS(stream_id=1, device="npu:0")
+        compute = NS(stream_id=2, device="npu:0", wait_event=lambda e: waits.append(e))
         ticket = fs.LayerWaits(producer)
         waits = []
         ticket.payload_events = [[(layer, lane) for lane in range(8)] for layer in range(3)]
         with patch.object(fs, "capturing", return_value=True):
             for layer in range(3):
-                ticket.wait_layer(layer, producer)
+                ticket.wait_layer(layer, compute)
                 self.assertEqual(waits[layer * 8 :], ticket.payload_events[layer])
 
     def test_device_packets_need_no_host_replay_hook(self):
@@ -210,6 +211,13 @@ class CapturedCopyTest(unittest.TestCase):
             npu_stream=99,
             stream_id=99,
             index=99,
+            device=device,
+            wait_event=lambda event: trace.append(("reuse", event.stream)),
+        )
+        compute = NS(
+            npu_stream=100,
+            stream_id=100,
+            index=100,
             device=device,
             wait_event=lambda event: trace.append(("join", event.stream)),
         )
@@ -230,10 +238,16 @@ class CapturedCopyTest(unittest.TestCase):
             build = lambda memory, slots: trace.append(("build", memory.data_ptr(), slots))
             workspace = NS(payload=resources, bank=bank, bank_producer=99)
             ticket = cc.capture_device(workspace, 2, 8, [(arena,)] * 3, producer, build)
+            with self.assertRaisesRegex(RuntimeError, "before all follower waits"):
+                cc.capture_device(workspace, 2, 8, [(arena,)] * 3, producer, build)
             for layer in range(3):
-                ticket.wait_layer(layer, producer)
+                ticket.wait_layer(layer, compute)
+            first_group = list(trace)
+            second = cc.capture_device(workspace, 2, 8, [(arena,)] * 3, producer, build)
+            for layer in range(3):
+                second.wait_layer(layer, compute)
         self.assertIsNone(graph._arm_urma_replay)
-        self.assertEqual(graph._urma_device_waits, (ticket,))
+        self.assertEqual(graph._urma_device_waits, (ticket, second))
         self.assertEqual(ticket.descriptor_ready.stream, 99)
         fs.close_graph(graph)
         self.assertFalse(hasattr(graph, "_urma_device_waits"))
@@ -241,7 +255,11 @@ class CapturedCopyTest(unittest.TestCase):
         for lane in range(8):
             offset = 2 + 7 * lane
             self.assertEqual(trace[offset : offset + 7], [("ready", 99)] + [("copy",), ("record", lane)] * 3)
-        self.assertEqual(trace[-24:], [("join", lane) for lane in range(8)] * 3)
+        self.assertEqual(first_group[-25:-1], [("join", lane) for lane in range(8)] * 3)
+        self.assertEqual(
+            trace[len(first_group) - 1 : len(first_group) + 2],
+            [("record", 100), ("reuse", 100), ("build", bank.data_ptr(), 2)],
+        )
 
 
 if __name__ == "__main__":

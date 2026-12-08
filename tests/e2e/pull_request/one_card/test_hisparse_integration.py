@@ -43,6 +43,7 @@ def test_urma_prefetch_graph_refills_three_followers(descriptor_backend):
     from vllm.v1.hisparse.runtime import HiSparseHostPool
 
     from vllm_ascend.compilation.updatable_graph import UpdatableGraph
+    from vllm_ascend.hisparse.urma_group import shared_copy_stream
     from vllm_ascend.hisparse.urma_prefetch import prefetch_followers, prepare_prefetch, shutdown
     from vllm_ascend.hisparse.urma_sync import capture_scope
 
@@ -80,14 +81,8 @@ def test_urma_prefetch_graph_refills_three_followers(descriptor_backend):
         # Cross a 32-row warp boundary in the SIMT prefix scan.
         src = torch.zeros((33, 16), dtype=torch.int32, device=device)
         dst, counts = torch.zeros_like(src), torch.zeros(src.shape[0], dtype=torch.int32, device=device)
-        if descriptor_backend == "device":
-            # Core creates a generic stream, while the graph and ACL APIs
-            # need its torch_npu view.
-            copy_stream = torch.Stream(device=device)
-            with copy_stream:
-                stream = torch.npu.current_stream()
-        else:
-            copy_stream = stream = torch.npu.Stream(device=device)
+        stream = torch.npu.Stream(device=device)
+        copy_stream = shared_copy_stream(device)
         group = SimpleNamespace(shared_topk=SimpleNamespace(swap_host_physical_rows=src), copy_stream=copy_stream)
         runtimes = tuple(
             SimpleNamespace(
@@ -106,10 +101,13 @@ def test_urma_prefetch_graph_refills_three_followers(descriptor_backend):
         torch.npu.synchronize()
         graph = UpdatableGraph()
         with capture_scope(graph, require_arm_hook=True), torch.npu.graph(graph, stream=stream):
-            ticket = prefetch_followers(leader, tuple(followers), src, dst, counts, copy_stream)
-            leader.cache_ops.hisparse_gather_compact(leader.host_cache, leader.hot.cache, src, dst, counts)
+            copy_stream.wait_stream(stream)
+            with torch.npu.stream(copy_stream):
+                ticket = prefetch_followers(leader, tuple(followers), src, dst, counts, copy_stream)
+                leader.cache_ops.hisparse_gather_compact(leader.host_cache, leader.hot.cache, src, dst, counts)
+            stream.wait_stream(copy_stream)
             for index in range(len(followers)):
-                ticket.wait_layer(index, copy_stream)
+                ticket.wait_layer(index, stream)
         assert (graph._arm_urma_replay is not None) == (descriptor_backend == "host")
 
         # Reuse the captured addresses with full, partial and empty resolver plans.

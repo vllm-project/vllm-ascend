@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """Exercise the device-specific dispatch inside Core's real group staging loop."""
 
+from contextlib import nullcontext
 from types import MethodType, SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
@@ -59,7 +60,7 @@ def group_case(monkeypatch):
     metadata = SimpleNamespace(num_prefills=0, num_decode_tokens=4, num_actual_tokens=4, pcp_has_global_prefill=False)
     monkeypatch.setattr(urma_group, "get_forward_context", lambda: mode)
     monkeypatch.setattr(urma_group, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: True))
-    monkeypatch.setattr(urma_sync, "capturing", lambda: True)
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda: compute_stream), raising=False)
     monkeypatch.setattr(urma_group, "_cache_layout", lambda host, hot: (656, 4, 64, 2624))
     monkeypatch.setattr(urma_prefetch, "prepare_prefetch", Mock(return_value=object()))
     for cache in caches:
@@ -101,25 +102,25 @@ def group_case(monkeypatch):
     )
 
 
-def test_group_records_each_layer_on_core_copy_stream(group_case):
+def test_group_defers_payload_waits_to_follower_attention(group_case):
     case = group_case
     stream = case.group.copy_stream
-    case.dispatch.select_swap_in(case.cache, case.metadata)()
-    assert case.calls == [
-        ("resolve",),
-        ("publish", stream),
-        ("gather", 0),
-        ("ready", 0, stream),
-        ("wait", 0, stream),
-        ("ready", 1, stream),
-        ("wait", 1, stream),
-        ("ready", 2, stream),
-        ("wait", 2, stream),
-        ("ready", 3, stream),
-    ]
-    for member in case.cache.index_group_caches:
-        HiSparseRuntime.wait_for_staged_swap(member.runtime)
-        case.compute_stream.wait_event.assert_called_with(member.runtime._layer_ready_event)
+    with urma_sync.capture_scope(SimpleNamespace()):
+        case.dispatch.select_swap_in(case.cache, case.metadata)()
+        assert case.calls == [
+            ("resolve",),
+            ("publish", stream),
+            ("gather", 0),
+            ("ready", 0, stream),
+            ("ready", 1, stream),
+            ("ready", 2, stream),
+            ("ready", 3, stream),
+        ]
+        for member in case.cache.index_group_caches:
+            HiSparseRuntime.wait_for_staged_swap(member.runtime)
+            case.compute_stream.wait_event.assert_called_with(member.runtime._layer_ready_event)
+            urma_sync.wait_for_follower(member.runtime.cache_ops)
+        assert case.calls[-3:] == [("wait", layer, case.compute_stream) for layer in range(3)]
     # A standalone gather from the same binding has no active group ticket.
     case.group.followers[0]._swap_rows(slice(0, 1))
     assert case.calls[-1] == ("gather", 1)
@@ -140,7 +141,7 @@ def test_group_records_each_layer_on_core_copy_stream(group_case):
         "no_group",
     ],
 )
-def test_ineligible_batch_keeps_original_swap(group_case, condition, monkeypatch):
+def test_ineligible_batch_keeps_original_swap(group_case, condition):
     case = group_case
     if condition == "eager":
         case.mode.cudagraph_runtime_mode = CUDAGraphMode.NONE
@@ -148,8 +149,6 @@ def test_ineligible_batch_keeps_original_swap(group_case, condition, monkeypatch
         case.mode.cudagraph_runtime_mode = CUDAGraphMode.PIECEWISE
     elif condition == "warmup":
         case.group.leader.backend.is_current_stream_capturing = lambda: False
-    elif condition == "unarmed":
-        monkeypatch.setattr(urma_sync, "capturing", lambda: False)
     elif condition == "mixed":
         case.metadata.num_prefills = 1
     elif condition == "remote_prefill":
@@ -160,15 +159,20 @@ def test_ineligible_batch_keeps_original_swap(group_case, condition, monkeypatch
         case.group.followers.pop()
     elif condition == "stale_binding":
         case.group.followers[1].cache_ops.urma_group = None
-    else:
+    elif condition == "no_group":
         case.cache.prefetch_decode_group = False
-    assert case.dispatch.select_swap_in(case.cache, case.metadata) is case.cache.swap_in
+    scope = nullcontext() if condition == "unarmed" else urma_sync.capture_scope(SimpleNamespace())
+    with scope:
+        assert case.dispatch.select_swap_in(case.cache, case.metadata) is case.cache.swap_in
 
 
 def test_partial_group_capture_raises_and_resets_context(group_case):
     case = group_case
     case.cache.swap_in = lambda: case.group.leader._swap_rows(slice(0, 4))
-    with pytest.raises(RuntimeError, match="before all URMA follower waits"):
+    with (
+        urma_sync.capture_scope(SimpleNamespace()),
+        pytest.raises(RuntimeError, match="before all followers were staged"),
+    ):
         case.dispatch.select_swap_in(case.cache, case.metadata)()
     case.group.followers[0]._swap_rows(slice(0, 4))
     assert case.calls[-1] == ("gather", 1)
@@ -181,7 +185,64 @@ def test_foreign_arena_cannot_join_the_group(group_case):
     urma_group.bind_urma_group(follower, ops)
     follower.cache_ops = ops
     assert ops.urma_group is None
-    assert case.dispatch.select_swap_in(case.cache, case.metadata) is case.cache.swap_in
+    with urma_sync.capture_scope(SimpleNamespace()):
+        assert case.dispatch.select_swap_in(case.cache, case.metadata) is case.cache.swap_in
+
+
+def test_index_groups_reuse_a_single_stream_outside_the_default_pool(monkeypatch):
+    from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
+
+    logical = torch.empty((32, 128), dtype=torch.int32)
+    builder = SimpleNamespace(logical_topk_indices=logical, max_decode_rows=32, current_group=None)
+    allocate = Mock()
+    calls = []
+
+    class ComputeStream:
+        stream_id = 2
+
+        @property
+        def npu_stream(self):
+            calls.append("submit queued record")
+            return 2
+
+    class Stream:
+        stream_id = 1
+
+        def __init__(self, **kwargs):
+            self.device = kwargs["device"]
+            allocate(**kwargs)
+
+        def wait_event(self, event):
+            calls.append(("wait", event))
+
+    monkeypatch.setattr(torch, "Stream", Mock(side_effect=AssertionError("default stream allocated")))
+    monkeypatch.setattr(torch, "Event", Mock(side_effect=object))
+    monkeypatch.setattr(
+        torch,
+        "npu",
+        SimpleNamespace(Stream=Stream, current_stream=lambda _: ComputeStream()),
+        raising=False,
+    )
+    monkeypatch.setattr(HiSparseMLAIndexGroup, "register_layer", Mock(return_value=0))
+    urma_group.shared_copy_stream.cache_clear()
+    try:
+        producer = urma_group.shared_copy_stream(logical.device)
+        ready = object()
+        producer.wait_event(ready)
+        assert calls == ["submit queued record", ("wait", ready)]
+        for _ in range(19):
+            group, _ = urma_group.register_urma_index_layer(
+                builder, True, None, row_width=656, kv_cache_dtype="fp8_ds_mla"
+            )
+            assert group.side_stream is producer
+            assert group.physical_topk_indices.shape == (33, 128)
+            follower_group, _ = urma_group.register_urma_index_layer(
+                builder, False, None, row_width=656, kv_cache_dtype="fp8_ds_mla"
+            )
+            assert follower_group is group
+        allocate.assert_called_once_with(device=logical.device, is_sync_launch=1)
+    finally:
+        urma_group.shared_copy_stream.cache_clear()
 
 
 def test_unsupported_hardware_does_not_prepare_transport(group_case, monkeypatch):

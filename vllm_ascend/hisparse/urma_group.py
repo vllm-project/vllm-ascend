@@ -4,7 +4,7 @@
 
 from contextvars import ContextVar
 from dataclasses import dataclass
-from functools import partial
+from functools import cache, partial
 from typing import Any
 
 import torch
@@ -40,6 +40,46 @@ def bind_urma_group(runtime, ops) -> None:
         leader_ops = group.leader.cache_ops
         if pool is getattr(leader_ops.host_mapping, "_urma_pool", None):
             ops.urma_group = leader_ops.urma_group
+
+
+@cache
+def shared_copy_stream(device: torch.device):
+    from .urma_sync import _pointer
+
+    class ProducerStream(torch.npu.Stream):
+        def wait_event(self, event):
+            # SyncLaunch waits bypass the task queue. Submit any event
+            # recorded by Core on the current compute stream first.
+            current = torch.npu.current_stream(self.device)
+            if current.stream_id != self.stream_id:
+                _pointer(current)
+            super().wait_event(event)
+
+    # One per NPU, from torch_npu's separate SyncLaunch pool. Normal
+    # Shared Experts and the priority URMA lanes use other pools.
+    return ProducerStream(device=device, is_sync_launch=1)
+
+
+def register_urma_index_layer(builder, has_indexer, vllm_config, *, row_width, kv_cache_dtype):
+    """Construct the same Core index group with an independently pooled producer."""
+    from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
+
+    group = builder.current_group
+    if has_indexer or group is None:
+        # Core reserves one extra row in the physical index/count buffers.
+        logical = builder.logical_topk_indices
+        rows = builder.max_decode_rows + 1
+        group = HiSparseMLAIndexGroup(
+            logical_topk_indices=logical,
+            physical_topk_indices=logical.new_empty((rows, logical.shape[1])),
+            valid_topk_counts=logical.new_empty((rows,), dtype=torch.int32),
+            side_stream=shared_copy_stream(logical.device),
+            logical_topk_ready=torch.Event(),
+            physical_topk_ready=torch.Event(),
+            has_indexer=has_indexer,
+        )
+        builder.current_group = group
+    return group, group.register_layer(vllm_config, row_width=row_width, kv_cache_dtype=kv_cache_dtype)
 
 
 @dataclass
@@ -99,13 +139,15 @@ class UrmaGroup:
         try:
             result = cache.swap_in(*args, **kwargs)
             if capture.ticket is not None and capture.next_follower != len(capture.followers):
-                raise RuntimeError("Core finished the HiSparse group before all URMA follower waits were recorded")
+                raise RuntimeError("Core finished the HiSparse group before all followers were staged")
             return result
         finally:
             self._capture.reset(token)
 
     def gather_follower(self, ops, source_rows, destination_rows, counts) -> bool:
-        """Publish before Core gathers the leader, then replace each follower gather with its own wait."""
+        """Publish before the leader gather and defer follower waits until attention."""
+        from .urma_sync import defer_follower_wait
+
         capture = self._capture.get()
         if capture is None:
             return False
@@ -120,6 +162,6 @@ class UrmaGroup:
         index = capture.next_follower
         if capture.ticket is None or index >= len(capture.followers) or ops is not capture.followers[index].cache_ops:
             raise RuntimeError("Unexpected compact gather order while recording HiSparse URMA follower waits")
-        capture.ticket.wait_layer(index, stream)
+        defer_follower_wait(ops, capture.ticket, index)
         capture.next_follower += 1
         return True

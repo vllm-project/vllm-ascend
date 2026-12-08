@@ -137,10 +137,12 @@ Set `"hisparse_urma_descriptor_backend":"device"` in the same additional
 configuration to generate all three followers' descriptors in one Ascend C
 SIMT launch. The default `"host"` uses the Host plan mailbox and descriptor
 workers. In the device mode, each valid refill row produces one descriptor.
-The eight lanes consume the packets after a device event, and each follower
-keeps its original completion waits. The device backend supports up to 1024
-decode rows in the resolver workspace. It needs a SIMT-capable CANN build and
-the same eight-lane MemFabric SDK as the Host descriptor backend.
+The eight lanes consume the packets after a device event. With either backend,
+each follower's attention stream waits for that layer's eight payload events.
+The HiSparse decode groups share one producer stream per NPU from the separate
+SyncLaunch stream pool. The device backend supports up to 1024 decode rows in
+the resolver workspace. It needs a SIMT-capable CANN build and the same
+eight-lane MemFabric SDK as the Host descriptor backend.
 
 Measure decode performance on the target deployment. Compare the Host and
 device descriptor backends with the same model, tensor parallel size, graph mode,
