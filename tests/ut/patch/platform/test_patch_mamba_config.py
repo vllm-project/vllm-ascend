@@ -99,6 +99,7 @@ def _config(
             mamba_cache_mode=mamba_cache_mode,
             enable_prefix_caching=prefix_caching,
             mamba_block_size=None,
+            prefix_cache_retention_interval=0,
         ),
         model_config=SimpleNamespace(max_model_len=4096, hf_config=SimpleNamespace(model_type="dummy")),
     )
@@ -277,7 +278,10 @@ def test_kimi_k31_platform_alignment_preserves_native_pages(tp_size, mamba_cache
             return (torch.bfloat16, torch.float32)
 
     model_cls = KimiGeometry
-    backend = SimpleNamespace(get_supported_kernel_block_sizes=lambda: [128])
+    backend = SimpleNamespace(
+        get_supported_kernel_block_sizes=lambda: [128],
+        customize_spec=lambda spec: spec,
+    )
     if cache_dtype in ("int8", "fp8"):
         expected_block_size, token_bytes = 12288 // tp_size, 656
     elif cache_dtype == "turboquant_4bit_nc":

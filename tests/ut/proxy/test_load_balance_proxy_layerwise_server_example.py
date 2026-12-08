@@ -40,6 +40,10 @@ MOCK_BACKEND_SCRIPT = Path(__file__).resolve().parent / "test_load_balance_proxy
 MOCK_PREFILL_PORT = _worker_port(19101)
 MOCK_DECODE_PORT = _worker_port(19102)
 PROXY_PORT = _worker_port(19181)
+# Default layerwise proxy worker count; the proxy reserves PROXY_PORT through
+# PROXY_PORT + PROXY_WORKERS, so every reservation must be released on teardown.
+PROXY_WORKERS = 4
+PROXY_PORTS = tuple(range(PROXY_PORT, PROXY_PORT + PROXY_WORKERS + 1))
 
 
 def _tail(path: Path, lines: int = 40) -> str:
@@ -54,7 +58,7 @@ def _tail(path: Path, lines: int = 40) -> str:
 @pytest.fixture(scope="module")
 def layerwise_proxy_server():
     """Start mock backends + the layerwise proxy, yield proxy URL, teardown."""
-    for port in (MOCK_PREFILL_PORT, MOCK_DECODE_PORT, PROXY_PORT):
+    for port in (MOCK_PREFILL_PORT, MOCK_DECODE_PORT, *PROXY_PORTS):
         _kill_port(port)
     time.sleep(1)
 
@@ -84,6 +88,8 @@ def layerwise_proxy_server():
                         "127.0.0.1",
                         "--port",
                         str(PROXY_PORT),
+                        "--workers",
+                        str(PROXY_WORKERS),
                         "--prefiller-hosts",
                         "127.0.0.1",
                         "--prefiller-ports",
@@ -112,6 +118,10 @@ def layerwise_proxy_server():
             with contextlib.suppress(Exception):
                 p.kill()
         time.sleep(1)
+        # Uvicorn workers run in their own sessions, so the process-group kill
+        # above can miss them; reclaim every reserved proxy port explicitly.
+        for port in PROXY_PORTS:
+            _kill_port(port)
 
 
 @pytest.mark.parametrize(

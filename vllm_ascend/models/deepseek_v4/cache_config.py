@@ -257,6 +257,8 @@ def get_deepseek_v4_cache_layout(
     ordinary_slots = max((len(layers) for b in bucketed for layers in b.values()), default=0)
     num_layer_tuples = ordinary_slots + len(mtp_layer_names)
 
+    # Upstream main dropped `get_uniform_page_size`; MTP layers must share one
+    # page size, so it is derived from the specs directly.
     assert len(mtp_page_sizes) <= 1, "DeepSeek V4 MTP layers must have a uniform page size"
     return DeepseekV4CacheLayout(
         page_sizes=tuple(sorted_page_sizes),

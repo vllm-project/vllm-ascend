@@ -111,6 +111,7 @@ def _probabilistic_rejection_kernel(
     USE_ENTROPY_VERIFY: tl.constexpr,
     POSTERIOR_THRESHOLD: tl.constexpr,
     POSTERIOR_ALPHA: tl.constexpr,
+    draft_temp_ptr,
 ):
     req_idx = tl.program_id(0)
     # Cast to int64 before pointer arithmetic: triton-ascend computes
@@ -122,6 +123,7 @@ def _probabilistic_rejection_kernel(
     num_tokens = end_idx - start_idx
     seed = tl.load(seed_ptr + req_state_idx)  # noqa: F841
     temp = tl.load(temp_ptr + req_state_idx).to(tl.float32)
+    draft_temp = tl.load(draft_temp_ptr + req_state_idx).to(tl.float32)
 
     rejected_step = tl.full((), 0, tl.int64)
     target_lse = 0.0
@@ -242,7 +244,7 @@ def _probabilistic_rejection_kernel(
                         + draft_sampled
                     ).to(tl.float32)
                     # Match the temperature-scaled block statistics.
-                    draft_logit = draft_logit / temp
+                    draft_logit = draft_logit / tl.where(draft_temp != 0.0, draft_temp, 1.0)
                     draft_lse = _compute_global_lse(
                         draft_local_max_ptr,
                         draft_local_max_stride,
@@ -352,6 +354,9 @@ def rejection_sample(
     # vLLM #65100 hints that masked vocab blocks may be skipped. The NPU
     # resampler keeps its full residual scan, which preserves the same result.
     skip_masked_vocab_blocks: bool = False,
+    # vLLM main added a separate draft temperature for draft proposals; the
+    # release lane has no such argument and always uses the target temperature.
+    draft_temperature: torch.Tensor | None = None,
     # NPU-only entropy-verify knobs (#19460), kept in the tail so a
     # keyword-only ``[grid]`` relaunch would still bind every upstream
     # argument to its positional slot; plain calls bind by name and do
@@ -394,6 +399,8 @@ def rejection_sample(
         assert synthetic_conditional_rates is None, (
             "Block verification is incompatible with synthetic acceptance rates."
         )
+    if draft_temperature is None:
+        draft_temperature = temperature
 
     if use_entropy_verify is None:
         config = get_ascend_config().rejection_sampler_config
@@ -409,6 +416,7 @@ def rejection_sample(
     num_reqs = cu_num_logits.shape[0] - 1
     num_logits, vocab_size = target_logits.shape
     has_draft_logits = draft_logits is not None
+    release_lane = vllm_version_is("0.34.0")
     draft_vocab_size = vocab_size
 
     # Both upstream kernels detect bonus rows using the total logit count.
@@ -421,12 +429,15 @@ def rejection_sample(
         draft_logits = target_logits.new_empty(1, 1, 1)
     else:
         draft_vocab_size = draft_logits.size(-1)
-        if vllm_version_is("0.34.0"):
+        if release_lane:
             vocab_size = min(vocab_size, draft_vocab_size)
         else:
             assert draft_vocab_size <= vocab_size
     # vLLM #61152 adds the draft width to each upstream kernel launch.
-    draft_vocab_args = () if vllm_version_is("0.34.0") else (draft_vocab_size,)
+    draft_vocab_args = () if release_lane else (draft_vocab_size,)
+    # vLLM main added a separate draft temperature pointer to these kernels;
+    # the release kernels still take only the target temperature.
+    draft_temp_kwargs = {} if release_lane else {"draft_temp_ptr": draft_temperature}
 
     # Compute the block-level logits stats, such as target argmax
     # (for greedy requests), and target max + softmax exponential
@@ -464,6 +475,7 @@ def rejection_sample(
         stats_num_logits,
         BLOCK_SIZE=VOCAB_BLOCK_SIZE,
         HAS_DRAFT_LOGITS=has_draft_logits,
+        **draft_temp_kwargs,
         # TODO: Remove this workaround after the Triton Ascend AutoBlockify
         # bug for max-with-index reductions is fixed.
         has_auto_blockify_blacklist_op=True,
@@ -517,6 +529,7 @@ def rejection_sample(
             vocab_num_blocks,
             PADDED_VOCAB_NUM_BLOCKS=padded_vocab_num_blocks,
             HAS_DRAFT_LOGITS=has_draft_logits,
+            **draft_temp_kwargs,
             num_warps=1,
         )
         if has_draft_logits:
@@ -550,6 +563,7 @@ def rejection_sample(
                     vocab_num_blocks,
                     BLOCK_SIZE=VOCAB_BLOCK_SIZE,
                     PADDED_VOCAB_NUM_BLOCKS=padded_vocab_num_blocks,
+                    **draft_temp_kwargs,
                 )
         else:
             local_residual_mass = None
@@ -603,6 +617,7 @@ def rejection_sample(
         USE_ENTROPY_VERIFY=use_entropy_verify,
         POSTERIOR_THRESHOLD=posterior_threshold if use_entropy_verify else 1.0,
         POSTERIOR_ALPHA=posterior_alpha if use_entropy_verify else 0.0,
+        draft_temp_ptr=draft_temperature,
         num_warps=1,
     )
 
@@ -623,5 +638,6 @@ def rejection_sample(
         has_draft_logits=has_draft_logits,
         cumulative_log_p=cumulative_log_p,
         use_block_verification=use_block_verification,
+        draft_temperature=draft_temperature,
     )
     return sampled, num_sampled
