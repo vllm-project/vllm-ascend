@@ -14,6 +14,7 @@ from vllm.v1.kv_offload.cpu import spec as cpu_spec
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec as _CPUOffloadingSpec
 from vllm.v1.kv_offload.tiering import spec as tiering_spec
+from vllm.v1.kv_offload.tiering.base import SecondaryTierManager
 from vllm.v1.kv_offload.tiering.spec import (
     TieringOffloadingSpec as _TieringOffloadingSpec,
 )
@@ -108,7 +109,7 @@ class NPUTieringOffloadingSpec(_NPUWorkerMixin, _TieringOffloadingSpec):
 
         scheduler_mmap = None
         primary_tier = None
-        secondary_tiers = []
+        secondary_tiers: list[SecondaryTierManager] = []
         try:
             scheduler_mmap = self._create_shared_region(rank=None)
             self._scheduler_mmap = scheduler_mmap
