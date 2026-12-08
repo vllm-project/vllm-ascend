@@ -359,9 +359,9 @@ def test_swa_is_final_chunk_only_and_pcp_replicated(worker, trimmed):
     spec.is_circular = False
     worker.kv_cache_specs = [spec]
     worker.pcp_size = 2
-    assert worker._get_transfer_partition("model.layers.0.attn", remote_metadata(), (0, 0, 0)) == (0, 0, 2)
+    assert worker._compute_transfer_partition("model.layers.0.attn", remote_metadata(), (0, 0, 0)) == (0, 0, 2)
     worker.pcp_rank = 1
-    assert worker._get_transfer_partition("model.layers.0.attn", remote_metadata(), (0, 0, 0)) is None
+    assert worker._compute_transfer_partition("model.layers.0.attn", remote_metadata(), (0, 0, 0)) is None
     worker.pcp_rank = 0
     first = source_meta()
     final = source_meta(4, 4)
@@ -387,19 +387,19 @@ def test_tp_head_slices_and_replicas(worker, monkeypatch):
     monkeypatch.setattr(worker, "_compute_transfer_partition", compute)
     remote = remote_metadata(tp_size=2, heads=1)
     for _ in range(2):
-        assert worker._get_transfer_partition("model.layers.0.attn", remote, (0, 0, 1)) == (1, 0, 1)
+        assert worker._get_transfer_partitions(remote, (0, 0, 1)).get("model.layers.0.attn") == (1, 0, 1)
     assert compute.call_count == 1
-    assert worker._get_transfer_partition("model.layers.0.attn", remote, (0, 0, 0)) == (0, 0, 1)
+    assert worker._get_transfer_partitions(remote, (0, 0, 0))["model.layers.0.attn"] == (0, 0, 1)
     assert compute.call_count == 2
     worker.tp_size = 4
     worker.transfer_metadata.block_shapes[0][0] = (1, 4, 2)
     worker.tp_rank = 2
     remote = remote_metadata(tp_size=2, heads=1)
     for _ in range(2):
-        assert worker._get_transfer_partition("model.layers.0.attn", remote, (0, 0, 1)) is None
+        assert worker._get_transfer_partitions(remote, (0, 0, 1)).get("model.layers.0.attn") is None
     assert compute.call_count == 3
     worker.tp_rank = 3
-    assert worker._get_transfer_partition("model.layers.0.attn", remote_metadata(tp_size=2, heads=1), (0, 0, 1)) == (
+    assert worker._get_transfer_partitions(remote_metadata(tp_size=2, heads=1), (0, 0, 1))["model.layers.0.attn"] == (
         0,
         0,
         1,
@@ -407,12 +407,35 @@ def test_tp_head_slices_and_replicas(worker, monkeypatch):
     assert compute.call_count == 4
 
 
+def test_partition_lru_evicts_whole_engines_and_replaces_snapshots(worker):
+    worker._transfer_partition_cache = push_worker.LRUCache(maxsize=2)
+    first = remote_metadata(tp_size=2, heads=1)
+    second = replace(first, engine_id="second")
+    third = replace(first, engine_id="third")
+    rank0, rank1 = (0, 0, 0), (0, 0, 1)
+    get = worker._get_transfer_partitions
+    old_rank0 = get(first, rank0)
+    old_rank1 = get(first, rank1)
+    cold_rank0 = get(second, rank0)
+    cold_rank1 = get(second, rank1)
+    assert get(first, rank0) is old_rank0
+    get(third, rank0)
+    assert get(first, rank1) is old_rank1
+    assert get(second, rank0) is not cold_rank0
+    assert get(second, rank1) is not cold_rank1
+
+    refreshed = remote_metadata()
+    assert get(refreshed, rank0)["model.layers.0.attn"] == (0, 0, 2)
+    assert old_rank0["model.layers.0.attn"] == (0, 0, 1)
+    assert old_rank1["model.layers.0.attn"] == (1, 0, 1)
+
+
 def test_mamba_flattens_pcp_tp(worker):
     worker.kv_cache_specs = [Mock(spec=push_worker.MambaSpec, tp_replicated=False)]
     worker.pcp_size = 2
     worker.pcp_rank = 1
-    assert worker._get_transfer_partition("model.layers.0.attn", remote_metadata(tp_size=2), (0, 0, 1)) is not None
-    assert worker._get_transfer_partition("model.layers.0.attn", remote_metadata(tp_size=2), (0, 0, 0)) is None
+    assert worker._compute_transfer_partition("model.layers.0.attn", remote_metadata(tp_size=2), (0, 0, 1)) is not None
+    assert worker._compute_transfer_partition("model.layers.0.attn", remote_metadata(tp_size=2), (0, 0, 0)) is None
 
 
 def test_non_owner_sends_done_without_write(worker):
@@ -673,13 +696,13 @@ def test_done_batch_does_not_wait_for_unrelated_writes(worker, write_error):
         requests = []
         for name in names:
             params = dict(destination_message(), request_id=name)
-            dest = push_worker.RemoteReqInfo(params, None, required_layers={"layer"})
+            dest = push_worker.RemoteReqInfo(params, None, required_layers={"layer": (0, 0, 1)})
             state = push_worker.SendReqInfo(name, destinations={(0, 0, 0): dest})
             if name == "a":
                 state.error = "request aborted"
             worker._reqs_send_state[name] = state
             requests.append(push_worker.LayerTransferRequest(name, ids, ids, 0, 8))
-        batch = push_worker.LayerTransferBatch("layer", (0, 0, 0), remote_metadata(), tuple(requests), None)
+        batch = push_worker.LayerTransferBatch("layer", (0, 0, 0), remote_metadata(), tuple(requests), None, (0, 0, 1))
         worker._pending_sends.append((batch, future))
     try:
         worker._send_completions()
@@ -738,6 +761,14 @@ def test_discovery_failure_reports_failure_and_next_request_retries(worker, monk
 
 
 def test_head_split_copies_correct_bytes(worker, monkeypatch):
+    runner = threading.current_thread()
+    get_partitions = worker._get_transfer_partitions
+
+    def runner_partitions(remote, rank):
+        assert threading.current_thread() is runner
+        return get_partitions(remote, rank)
+
+    monkeypatch.setattr(worker, "_get_transfer_partitions", runner_partitions)
     source = ctypes.create_string_buffer(bytes(range(96)))
     destination = ctypes.create_string_buffer(b"\xff" * 64)
     worker.transfer_metadata.kv_caches_base_addr[0][0] = ctypes.addressof(source)
@@ -1465,7 +1496,6 @@ def test_layer_transfer_vector_addresses(mode):
     pp.block_shapes[:] = [[(2, 4, 2), (2, 4, 4)]]
     pp.metadata_by_pcp_rank[0].metadata_by_tp_rank[0].kv_caches_base_addr[:] = [[2**63 + 3000, 2**63 + 4000]]
     offsets = (0, 0, 1) if mode == "whole" else (1, 1, 1)
-    worker._get_transfer_partition = Mock(return_value=offsets)
     event = Mock()
     write = Mock(side_effect=lambda *args: event.synchronize.assert_called_once_with() or 0)
     worker.engine = SimpleNamespace(batch_transfer_sync_write=write)
@@ -1483,7 +1513,7 @@ def test_layer_transfer_vector_addresses(mode):
             replace(requests[0], remote_block_ids=np.array([7], dtype=np.uint64)),
             replace(requests[1], remote_block_ids=np.array([4, 2], dtype=np.uint64)),
         )
-    batch = push_worker.LayerTransferBatch(name, (0, 0, 0), remote, requests, event)
+    batch = push_worker.LayerTransferBatch(name, (0, 0, 0), remote, requests, event, offsets)
     error = worker._execute_layer_transfer(batch)
     if mode == "mismatch":
         assert error is not None
@@ -1632,6 +1662,7 @@ def test_build_attention_transfer_arrays_rejects_slice_length_mismatch(worker):
         remote,
         (push_worker.LayerTransferRequest("d-2", (1,), (10,), 0, 4),),
         Event(),
+        (0, 0, 2),
     )
     with pytest.raises(ValueError, match="P/D cache slice lengths differ"):
         worker._build_attention_transfer_arrays(bad_len, 0, 0, pp, tp_worker, worker.kv_cache_specs[0])
@@ -1677,6 +1708,7 @@ def test_mamba_layer_transfer_uses_write_arrays(worker, monkeypatch):
             ),
         ),
         event,
+        (0, 0, 1),
     )
     assert worker._execute_layer_transfer(batch) is None
     write_list.assert_not_called()
@@ -1784,7 +1816,7 @@ def test_push_byte_ranges_preserve_padding(
                 remote_block_ids=request.remote_block_ids + 30,
             ),
         )
-    batch = push_worker.LayerTransferBatch("model.layers.0.attn", (0, 0, 0), remote, requests, event)
+    batch = push_worker.LayerTransferBatch("model.layers.0.attn", (0, 0, 0), remote, requests, event, (0, 0, 2))
     assert worker._execute_layer_transfer(batch) is None
     src, dst, lengths = write.call_args.args[1:]
     indices = [0, 3] if len(expected) == 2 else [0, 1, 2, 3]
@@ -2001,8 +2033,9 @@ def test_swa_suffix_alignment_matches_full_tables(
 
     if isinstance(spec, push_worker.SlidingWindowMLASpec):
         # MLA transfers the complete latent page, independent of TP head slicing.
-        assert worker._get_transfer_partition(layer, remote, (0, 0, 0)) == (0, 0, 1)
-        batch = push_worker.LayerTransferBatch(layer, (0, 0, 0), remote, (request,), event)
+        partition = worker._get_transfer_partitions(remote, (0, 0, 0))[layer]
+        assert partition == (0, 0, 1)
+        batch = push_worker.LayerTransferBatch(layer, (0, 0, 0), remote, (request,), event, partition)
         assert worker._execute_layer_transfer(batch) is None
         worker.engine.batch_transfer_sync_write.assert_called_once_with(
             "127.0.0.1:2",
