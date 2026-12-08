@@ -1,4 +1,0 @@
-pr: 25183
-entries:
-  - category: performance
-    text: Qwen4Exp inference on Ascend reuses request metadata across compatible GDN cache groups when QSA is active, reducing per-step metadata preparation.
