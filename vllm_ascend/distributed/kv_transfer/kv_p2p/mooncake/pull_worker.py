@@ -101,8 +101,6 @@ class MooncakePullRecvingThread(threading.Thread):
         self.block_size_scales = local_metadata.block_size_scales
 
         self.use_mla = self.model_config.is_deepseek_mla
-        hf_text_config = self.model_config.hf_text_config
-        self.num_key_value_heads = getattr(hf_text_config, "num_key_value_heads", 0)
         speculative_config = vllm_config.speculative_config
         self.num_speculative_tokens = speculative_config.num_speculative_tokens if speculative_config is not None else 0
 
