@@ -1,0 +1,11 @@
+pr: 25168
+entries:
+  - category: feature
+    text: >-
+      Added targeted AscendC operators for Qwen3.5 quantization, indexing and
+      gating on Ascend A3, allowing supported decode paths to participate in
+      static compilation and SuperKernel fusion. Source users must build the
+      custom operator packages and bindings, restart workers, and regenerate
+      compilation caches as described in the operator usage guide.
+    model: Qwen3.5
+    hardware: [A3]

@@ -1360,7 +1360,7 @@ def has_rope(vllm_config: VllmConfig):
 
 def super_kernel_enabled_for_kv_role(enabled: bool) -> bool:
     """Prefill's piecewise graphs cannot optimize SuperKernel placeholders."""
-    if not enabled or os.environ.get("VLLM_SKIP_SUPER_KERNEL_SCOPE") == "1":
+    if not enabled:
         return False
     # vLLM worker spawning does not preserve the API process environment.
     # The Ascend init config is published in each worker and survives outside

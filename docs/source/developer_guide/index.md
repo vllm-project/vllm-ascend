@@ -29,6 +29,7 @@ Explore the design documents covering patch architecture, CPU binding, model run
 
 ## Performance and Debug
 
+- **[AscendC operators for Qwen3.5 SuperKernel](ascendc_superkernel_operators.md)** — Build, install, use and verify the A3 operator adapters
 - **[Performance Benchmark](performance_and_debug/performance_benchmark.md)** — Benchmarking guide
 - **[Optimization and Tuning](performance_and_debug/optimization_and_tuning.md)** — Performance optimization
 - **[Service Profiling Guide](performance_and_debug/service_profiling_guide.md)** — Service profiling
