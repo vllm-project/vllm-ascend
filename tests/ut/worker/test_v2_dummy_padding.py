@@ -120,7 +120,7 @@ def test_capture_without_dummy_scope_keeps_existing_layout(buffers):
 
 
 def test_dummy_batch_uses_upstream_active_rows_and_preserves_padding(buffers):
-    uniform_kwargs = {} if vllm_version_is("0.34.0") else {"uniform_token_count": 2}
+    uniform_kwargs = {} if vllm_version_is("0.35.0rc0") else {"uniform_token_count": 2}
     with patch("vllm_ascend.worker.v2.input_batch.update_cos_sin"):
         batch = AscendInputBatch.make_dummy(4, 7, buffers, **uniform_kwargs)
 
