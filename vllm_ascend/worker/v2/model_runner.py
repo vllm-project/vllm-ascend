@@ -139,7 +139,6 @@ from vllm_ascend.worker.v2.attn_utils import (
     _get_layer_kv_cache_specs,
     build_attn_state,
     initialize_kernel_block_table_buffers,
-    ring_state_update_skipped,
     skip_ring_state_update,
 )
 
@@ -151,7 +150,7 @@ from vllm_ascend.worker.v2.kv_connector import MambaCopyKVConnector, needs_mamba
 from vllm_ascend.worker.v2.kvpp import KVPPRuntime
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.pp_transport import resolve_spec_pp_support
-from vllm_ascend.worker.v2.spec_decode import init_speculator, requires_producer_draft_dp_agreement
+from vllm_ascend.worker.v2.spec_decode import init_speculator
 from vllm_ascend.worker.v2.states import AscendRequestState
 from vllm_ascend.worker.v2.utils import (
     AscendV2KVBlockZeroer,
@@ -905,14 +904,6 @@ class NPUModelRunner(GPUModelRunner):
         skip_dp_metadata_sync = should_skip_allreduce_across_dp_group(self.vllm_config) and not requires_lmhead_dp_sync(
             self.vllm_config
         )
-        transfer = getattr(self.vllm_config, "kv_transfer_config", None)
-        producer = getattr(transfer, "kv_role", None) == "kv_producer"
-        if producer and requires_producer_draft_dp_agreement(self.vllm_config):
-            # The local-only shortcut cannot establish agreement about draft
-            # collectives. All ranks must participate, including busy peers.
-            skip_dp_metadata_sync = False
-            if dummy_run and not is_profile and ring_state_update_skipped():
-                scheduler_output.skip_drafts = True
         dp_coordination_context = skip_dp_coordination() if skip_dp_metadata_sync else nullcontext()
         profile_kwargs = {"randomize_inputs": randomize_inputs}
         forward_failed = True

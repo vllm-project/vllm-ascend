@@ -504,11 +504,10 @@ def test_non_pcp_propose_handles_target_graph_padding(mode, query_ends):
         assert draft is target
 
 
-@pytest.mark.parametrize("mismatch", [None, "tokens", "uniform"], ids=["no-pcp", "tokens", "uniform"])
+@pytest.mark.parametrize("pcp_enabled", [False, True])
+@pytest.mark.parametrize("mismatch", ["tokens", "uniform"])
 @pytest.mark.parametrize("dummy_run", [False, True])
-@pytest.mark.parametrize("skip_drafts", [False, True])
-def test_propose_renegotiates_pcp_draft_dp_sync(mismatch, dummy_run, skip_drafts) -> None:
-    pcp_enabled = mismatch is not None
+def test_propose_renegotiates_pcp_draft_dp_sync(pcp_enabled, mismatch, dummy_run) -> None:
     speculator = object.__new__(AscendMTPSpeculator)
     speculator.enable_adaptive_verification = False
     speculator.speculative_config = SimpleNamespace(enforce_eager=False)
@@ -522,7 +521,6 @@ def test_propose_renegotiates_pcp_draft_dp_sync(mismatch, dummy_run, skip_drafts
         eager=True,
         num_reqs=16,
         max_query_len=None,
-        skip_drafts=skip_drafts,
     )
 
     def parent_propose(*args, **kwargs):
@@ -532,8 +530,8 @@ def test_propose_renegotiates_pcp_draft_dp_sync(mismatch, dummy_run, skip_drafts
             dispatch_cg_and_sync_dp(
                 None,
                 16,
-                128 if mismatch == "tokens" else 64,
-                None if mismatch == "uniform" else 4,
+                128 if pcp_enabled and mismatch == "tokens" else 64,
+                None if pcp_enabled and mismatch == "uniform" else 4,
                 dp_size=2,
                 dp_rank=0,
                 need_eager=True,
@@ -547,7 +545,6 @@ def test_propose_renegotiates_pcp_draft_dp_sync(mismatch, dummy_run, skip_drafts
         patch.object(MTPSpeculator, "propose", side_effect=parent_propose) as parent,
     ):
         speculator.propose(input_batch, attn_metadata, *[MagicMock() for _ in range(9)], dp_sync, dummy_run=dummy_run)
-    assert parent.call_args.kwargs["num_speculative_tokens"] == (0 if dummy_run and skip_drafts else None)
     assert parent.call_args.args[0] is input_batch
     assert parent.call_args.args[11] is (None if pcp_enabled else dp_sync)
     assert speculator.input_batch is input_batch
