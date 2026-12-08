@@ -232,6 +232,7 @@ def _inject_device_ub_qos(extra_config: dict[str, Any] | None) -> None:
 
 class MemcacheBackend(Backend):
     layerwise_data_plane = "gva"
+    supports_early_tail_save = True
 
     @classmethod
     def bind_layerwise_keys(

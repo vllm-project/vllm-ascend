@@ -11,10 +11,10 @@ from vllm.utils.network_utils import make_zmq_socket
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.common.compat import is_vllm_034
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import StoreLookupResult, TailKeyBoundary
-from vllm_ascend.utils import vllm_version_is
 
-if vllm_version_is("0.34.0"):
+if is_vllm_034():
     from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.protocol import (  # type: ignore[import-not-found]
         LOOKUP_MSG,
         RESET_MSG,

@@ -24,6 +24,7 @@ import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
 
 # isort: split
 import torch
+from vllm.v1 import kv_cache_interface as kvi
 
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
@@ -31,6 +32,7 @@ from vllm_ascend.core.kv_cache_compat import (
     LegacyMambaSpec,
     UniformTypeKVCacheSpecs,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.common.compat import is_vllm_034
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
     LayerPoolKey,
     masked_block_runs,
@@ -51,23 +53,38 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     infer_cache_transfer_granularity,
     infer_dcp_mismatch_info,
     infer_group_block_sizes,
+    infer_group_cache_families,
     uses_hybrid_kv_cache,
 )
 
 
 class TestCacheLayoutHelpers(unittest.TestCase):
+    @unittest.skipIf(is_vllm_034(), "Only native KVCacheGroup plans carry unprojected layouts")
+    def test_cache_family_uses_unprojected_layouts(self):
+        local_spec = SimpleNamespace(compress_ratio=1)
+        remote_spec = SimpleNamespace(compress_ratio=4)
+        for layers in ({"layer.0": local_spec}, {}):
+            with self.subTest(layers=layers):
+                group = kvi.KVCacheGroup(
+                    kv_cache_specs=layers,
+                    manager_config=SimpleNamespace(),
+                    block_size=16,
+                    unprojected_specs=(local_spec, remote_spec),
+                )
+                self.assertEqual(infer_group_cache_families([group], None), ["mixed"])
+
     def test_engine_transfer_config_uses_planner_then_core_context_then_child(self):
         child, engine, planner = object(), object(), object()
         config = SimpleNamespace(kv_transfer_config=child)
         current = SimpleNamespace(kv_transfer_config=engine)
         with patch(
-            "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata.get_current_vllm_config_or_none",
+            "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.topology.get_current_vllm_config_or_none",
             return_value=current,
         ):
             self.assertIs(get_engine_transfer_config(config, SimpleNamespace(kv_transfer_config=planner)), planner)
             self.assertIs(get_engine_transfer_config(config, SimpleNamespace()), engine)
         with patch(
-            "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata.get_current_vllm_config_or_none",
+            "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.topology.get_current_vllm_config_or_none",
             return_value=None,
         ):
             self.assertIs(get_engine_transfer_config(config, None), child)

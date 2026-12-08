@@ -38,6 +38,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     backend_map,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import DEVICE_BUFFER_ALIGNMENT, BufferDescriptor
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.common.compat import is_vllm_034
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import (
     AscendStoreCoordinator,
     ExternalCachedBlockPool,
@@ -89,7 +90,6 @@ from vllm_ascend.distributed.utils import (
     get_decode_context_model_parallel_rank,
     get_decode_context_model_parallel_world_size,
 )
-from vllm_ascend.utils import vllm_version_is
 
 SAVE_BATCH_FAILURE_POLL_INTERVAL_S = 1.0
 DRAIN_QUEUED_SAVES_TIMEOUT_S = 60.0
@@ -232,7 +232,7 @@ class BaseKVPoolWorker(ABC):
         self.use_mamba = self._uses_mamba_kv_cache(self.use_hybrid, kv_cache_config)
         speculative_config = getattr(vllm_config, "speculative_config", None)
         self.use_eagle = False
-        if vllm_version_is("0.34.0"):
+        if is_vllm_034():
             use_eagle_fn = getattr(speculative_config, "use_eagle", None)
             self.use_eagle = use_eagle_fn() is True if callable(use_eagle_fn) else False
         self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
@@ -1711,7 +1711,7 @@ class KVPoolWorker(BaseKVPoolWorker):
                 time.perf_counter() - load_get_start,
                 len(key_list_c),
             )
-            if (self.backend_name == "memcache" or self.enable_partial_hash_hits) and (
+            if (self.m_store.strict_get_results is True or self.enable_partial_hash_hits) and (
                 ret is None or len(ret) != len(key_list_c) or any(r != 0 for r in ret)
             ):
                 self._record_failed_request(request)
@@ -1922,7 +1922,9 @@ class KVPoolWorker(BaseKVPoolWorker):
             time.perf_counter() - load_get_start,
             len(keys_c),
         )
-        if self.backend_name == "memcache" and (ret is None or len(ret) != len(keys_c) or any(r != 0 for r in ret)):
+        if self.m_store.strict_get_results is True and (
+            ret is None or len(ret) != len(keys_c) or any(r != 0 for r in ret)
+        ):
             return False
         if ret is not None and any(r != 0 for r in ret):
             missing_block_ids = record_failed_blocks(block_ids_c, ret)

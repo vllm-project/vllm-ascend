@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, ClassVar
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.single_type_kv_cache_manager import HiSparseResidentManager
 
-from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.common.compat import is_vllm_034
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -66,7 +66,7 @@ class AscendStoreHiSparseResidentManager(HiSparseResidentManager):
         )
 
 
-if TYPE_CHECKING or not vllm_version_is("0.34.0"):
+if TYPE_CHECKING or not is_vllm_034():
     from vllm.v1.kv_cache_interface import HiSparsePageSpec
 
     @dataclass(frozen=True, kw_only=True)
