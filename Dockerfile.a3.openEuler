@@ -353,12 +353,21 @@ RUN set -e; \
         echo "--- 真实编译错误（排除 ld.lld 级联噪音，取前 5 条）---"; \
         grep -n -iE 'error:|fatal error|undefined reference|CMake Error|Killed' "$LOG" \
             | grep -v 'ld\.lld' | head -n 5 | cut -c1-400 || true; \
-        echo "--- 生成/内置 DequantSituQuantTilingData 定位 ---"; \
-        KF=$(find /vllm-workspace/vllm-ascend/csrc/build -name 'kernel_tiling.h' -path '*dequant_situ_quant*' 2>/dev/null | head -n 1); \
-        echo "KF=${KF:-<none>}"; \
-        if [ -n "$KF" ]; then sed -n '1,25p' "$KF" | cut -c1-200 || true; fi; \
-        echo "--- CANN opp 内置同名算子 ---"; \
-        find /usr/local/Ascend -maxdepth 9 -iname '*dequant_situ_quant*' 2>/dev/null | head -n 4 || true; \
+        echo "--- 出错算子统计（按 op 目录聚合）---"; \
+        grep -iE ': error:' "$LOG" | grep -v 'ld\.lld' \
+            | sed -nE 's#.*/src/([^/]+)/.*#\1#p' | sort | uniq -c | sort -rn | head -n 10 || true; \
+        echo "--- 生成的 tiling 头文件 ---"; \
+        find /vllm-workspace/vllm-ascend/csrc/build -name 'kernel_tiling.h' 2>/dev/null | head -n 6 || true; \
+        find /vllm-workspace/vllm-ascend/csrc/build -name '*_tiling_data.h' 2>/dev/null | head -n 6 || true; \
+        echo "--- 生成的编译脚本 ---"; \
+        ls /vllm-workspace/vllm-ascend/csrc/build/binary/ascend910_93/gen/ 2>/dev/null | head -n 8 || true; \
+        S=$(ls /vllm-workspace/vllm-ascend/csrc/build/binary/ascend910_93/gen/*add_rms_norm_bias*.sh 2>/dev/null | head -n 1); \
+        echo "SCRIPT=${S:-<none>}"; \
+        if [ -n "$S" ]; then head -n 40 "$S" | cut -c1-200 || true; fi; \
+        echo "--- CANN tiling 相关 ---"; \
+        AH="${ASCEND_HOME_PATH:-/usr/local/Ascend/cann-9.2.1}"; \
+        ls -d "$AH"/aarch64-linux/tikcpp/ascendc_kernel_cmake 2>/dev/null || echo "<no ascendc_kernel_cmake>"; \
+        find "$AH" -name 'kernel_tiling.h' 2>/dev/null | head -n 6 || true; \
         exit 1; \
     fi; \
     python3 -m pip cache purge || true; \
