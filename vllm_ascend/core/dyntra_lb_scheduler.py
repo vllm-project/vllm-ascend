@@ -35,7 +35,7 @@ from vllm_ascend.core.encoder_cache import (
     plan_encoder_inputs,
     release_skipped_encoder_cache_hits,
 )
-from vllm_ascend.core.scheduler_output import make_cached_request_data
+from vllm_ascend.core.scheduler_output import make_cached_request_data, take_step_cache_operations
 from vllm_ascend.utils import scheduler_collects_stats, vllm_version_is
 
 if not vllm_version_is("0.34.0"):
@@ -1250,23 +1250,7 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                 boundary_state_offloads=boundary_state_offloads,
             )
 
-        pending_kv_cache_block_copies = None
-        take_kv_cache_block_copies = getattr(self.kv_cache_manager, "take_kv_cache_block_copies", None)
-        if callable(take_kv_cache_block_copies):
-            kv_cache_block_copies, cow_retained_blocks = take_kv_cache_block_copies()
-            if kv_cache_block_copies:
-                # The copies run with this step's execution; the first non-empty
-                # step at or after it gets seq `sched_step_seq + 1` (0-token steps
-                # do not advance the seq), and its completion implies the copies
-                # have run.
-                self._free_cow_retained_blocks(cow_retained_blocks, self.sched_step_seq + 1)
-            pending_kv_cache_block_copies = kv_cache_block_copies or None
-
-        if not vllm_version_is("0.34.0"):
-            checkpoints, checkpoint_blocks = self.kv_cache_manager.take_mamba_prefill_checkpoints()
-            if checkpoint_blocks:
-                self._free_cow_retained_blocks(checkpoint_blocks, self.sched_step_seq + 1)
-            schedule_metadata["mamba_prefill_checkpoints"] = checkpoints or None
+        schedule_metadata.update(take_step_cache_operations(self))
 
         # Dynamic speculative decoding: compute optimal K
         num_spec_tokens_to_schedule = self.num_spec_tokens
@@ -1300,8 +1284,6 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
             new_block_ids_to_zero=self._get_new_block_ids_to_zero(),
             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
         )
-        if self._scheduler_output_supports("kv_cache_block_copies"):
-            scheduler_output_kwargs["kv_cache_block_copies"] = pending_kv_cache_block_copies
         if self._scheduler_output_supports("kv_connector_block_state"):
             scheduler_output_kwargs["kv_connector_block_state"] = kv_connector_block_state
         if self._scheduler_output_supports("has_sync_kv_loads"):

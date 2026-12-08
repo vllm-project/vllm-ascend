@@ -12,6 +12,7 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake.metadata import ECMoonca
 from vllm.distributed.ec_transfer.ec_connector.mooncake.state import SchedulerTransferTable
 from vllm.multimodal.inputs import MultiModalFeatureSpec, MultiModalKwargsItem, PlaceholderRange
 from vllm.v1.core.encoder_cache_manager import EncoderCacheManager, EncoderDecoderCacheManager
+from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.request import Request, RequestStatus
@@ -350,6 +351,29 @@ def test_clipped_speculative_padding_schedules_one_token(scheduler_cls):
     assert align.call_args.args[:2] == (request, 4)
     assert output.num_scheduled_tokens == {request.request_id: 1}
     assert request.request_id not in output.scheduled_spec_decode_tokens
+
+
+@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="Detached prefill checkpoints are a main feature")
+@pytest.mark.parametrize("scheduler_cls", [BalanceScheduler, DyntraLBScheduler, RecomputeScheduler])
+def test_cache_copies_and_checkpoints_share_one_step_fence(scheduler_cls):
+    scheduler = _make_scheduler(scheduler_cls)
+    request = _image_request([])
+    scheduler.add_request(request)
+    fence = scheduler.sched_step_seq + 1
+    manager = scheduler.kv_cache_manager
+    copies = [KVCacheBlockCopy(1, 2)]
+    checkpoints = {0: {request.request_id: (3, 4)}}
+    copy_blocks = [object(), object()]
+    checkpoint_blocks = [object()]
+    with (
+        patch.object(manager, "take_kv_cache_block_copies", return_value=(copies, copy_blocks)),
+        patch.object(manager, "take_mamba_prefill_checkpoints", return_value=(checkpoints, checkpoint_blocks)),
+        patch.object(scheduler, "_free_cow_retained_blocks") as free,
+    ):
+        output = scheduler.schedule()
+    assert output.kv_cache_block_copies == copies
+    assert output.mamba_prefill_checkpoints == checkpoints
+    free.assert_called_once_with(copy_blocks + checkpoint_blocks, fence)
 
 
 def _capture_encoder_refs_before_update(scheduler, request, captured):

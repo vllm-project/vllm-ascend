@@ -82,7 +82,7 @@ from vllm_ascend.core.encoder_cache import (
     plan_encoder_inputs,
     release_skipped_encoder_cache_hits,
 )
-from vllm_ascend.core.scheduler_output import make_cached_request_data
+from vllm_ascend.core.scheduler_output import make_cached_request_data, take_step_cache_operations
 from vllm_ascend.utils import scheduler_collects_stats, vllm_version_is
 
 if not vllm_version_is("0.34.0"):
@@ -919,10 +919,7 @@ class BalanceScheduler(Scheduler):
         )
 
         if not vllm_version_is("0.34.0"):
-            checkpoints, checkpoint_blocks = self.kv_cache_manager.take_mamba_prefill_checkpoints()
-            if checkpoint_blocks:
-                self._free_cow_retained_blocks(checkpoint_blocks, self.sched_step_seq + 1)
-            schedule_metadata["mamba_prefill_checkpoints"] = checkpoints or None
+            schedule_metadata.update(take_step_cache_operations(self))
 
         # Dynamic speculative decoding: compute optimal K
         num_spec_tokens_to_schedule = self.num_spec_tokens
