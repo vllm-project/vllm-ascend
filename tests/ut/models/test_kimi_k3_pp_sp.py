@@ -13,7 +13,9 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
+from typing import Any
 
+import numpy as np
 import pytest
 import torch
 from torch import nn
@@ -737,10 +739,11 @@ def test_host_positions_after_rejection_or_chunk(
             events.append("copy")
             self.num_computed_tokens_cpu.copy_(self.req_states.num_computed_tokens.gpu)
 
-    namespace = {
+    namespace: dict[str, Any] = {
         "BaseStateRunner": BaseStateRunner,
         "MambaHybridModelState": type("MambaHybridModelState", (), {}),
         "contextmanager": contextmanager,
+        "np": np,
     }
     load_definitions("vllm_ascend/utils.py", {"is_deepseek_v41"}, namespace)
     load_definitions(
@@ -778,7 +781,8 @@ def test_host_positions_after_rejection_or_chunk(
     )
     runner.num_computed_tokens_cpu = torch.tensor([35])
     runner.num_computed_tokens_event = SimpleNamespace(synchronize=lambda: events.append("wait"))
-    runner.input_buffers = SimpleNamespace(seq_lens_cpu=torch.zeros(1, dtype=torch.int64))
+    seq_lens_cpu = torch.zeros(1, dtype=torch.int64)
+    runner.input_buffers = SimpleNamespace(seq_lens_cpu=seq_lens_cpu, seq_lens_np=seq_lens_cpu.numpy())
     if prefill_chunk:
         runner.postprocess_num_computed_tokens(SimpleNamespace())
         expected_position = 27
@@ -786,7 +790,12 @@ def test_host_positions_after_rejection_or_chunk(
         runner.postprocess_sampled(None, None, None, None)
         expected_position = 11
     scheduler = SimpleNamespace(num_scheduled_tokens={"r": 4}, scheduled_cached_reqs=SimpleNamespace(req_ids=["r"]))
-    runner._update_seq_lens_cpu(scheduler, ["r"])
+    batch_req_state = SimpleNamespace(
+        req_ids=["r"],
+        idx_mapping_np=np.array([runner.req_states.req_id_to_index["r"]], dtype=np.intp),
+        num_scheduled_tokens=np.array([scheduler.num_scheduled_tokens["r"]], dtype=np.int32),
+    )
+    runner._update_seq_lens_cpu(scheduler, batch_req_state)
     needs_sync = owns_speculator or runner.sync_spec_pp_cpu_counts
     copies_count = runner.sync_spec_pp_cpu_counts if prefill_chunk else needs_sync
     if prefill_chunk:
