@@ -61,7 +61,7 @@ from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import (
     AscendW8A8MXFP8DynamicLinearMethod,
 )
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
-from vllm_ascend.utils import npu_stream_switch
+from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, is_internal_npu_format, npu_stream_switch
 
 _PACKED_CONV_WEIGHT_NAME = "ascend_conv1d_weight"
 _F_PROJ_SHARD_ID = 1
@@ -90,6 +90,7 @@ class _KDAAlignedBFGLinearMethod(AscendUnquantizedLinearMethod):
     def __init__(self, local_output_size: int) -> None:
         super().__init__()
         self.local_output_size = local_output_size
+        self.output_padding = -local_output_size % _BF16_NZ_OUT_ALIGNMENT
 
     def process_weights_after_loading(self, layer: nn.Module) -> None:
         # Append zeros after G to preserve all local checkpoint offsets.
@@ -97,10 +98,16 @@ class _KDAAlignedBFGLinearMethod(AscendUnquantizedLinearMethod):
         if padding:
             layer.weight.data = nn.functional.pad(layer.weight.data, (0, 0, 0, padding))
         super().process_weights_after_loading(layer)
+        weight = layer.weight.data
+        # Global mode 1 leaves BF16 weights in ND. Enable NZ locally for BFG.
+        if weight.device.type == "npu" and not is_internal_npu_format(weight):
+            layer.weight.data = torch_npu.npu_format_cast(weight, ACL_FORMAT_FRACTAL_NZ)
 
     def apply(self, layer: nn.Module, x: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
         output = super().apply(layer, x, bias)
-        return output[..., : self.local_output_size]
+        if self.output_padding:
+            return output[..., : self.local_output_size]
+        return output
 
 
 class _KDAFusedBFGLinear(MergedColumnParallelLinear):
@@ -146,14 +153,12 @@ class _KDAFusedBFGLinear(MergedColumnParallelLinear):
             )
         if self.tp_size != tp_size:
             raise ValueError(f"KDA fused BFG TP mismatch: layer={self.tp_size}, attention={tp_size}")
-        local_output_size = self.weight.shape[0]
         if (
             type(self.quant_method) is AscendUnquantizedLinearMethod
             and self.weight.dtype == torch.bfloat16
-            and local_output_size % _BF16_NZ_OUT_ALIGNMENT
-            and get_ascend_config().weight_nz_mode == 2
+            and get_ascend_config().weight_nz_mode != 0
         ):
-            self.quant_method = _KDAAlignedBFGLinearMethod(local_output_size)
+            self.quant_method = _KDAAlignedBFGLinearMethod(self.weight.shape[0])
         local_projection_size = projection_size // tp_size
         self.f_a_weight = nn.Parameter(
             self.weight.new_empty((head_dim, hidden_size)),
