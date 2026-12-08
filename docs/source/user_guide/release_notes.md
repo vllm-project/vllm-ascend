@@ -2,7 +2,7 @@
 
 ## v0.30.0.post2 - 2026.12.08
 
-This is the first post release of vLLM Ascend v0.30.0. It includes the bug fixes, hardware enablement, dependency updates, and documentation updates merged into the v0.30.0 release branch after the v0.30.0 tag. vLLM stays at v0.30.0; CANN 9.2.1, torch_npu 2.10.0.post7, and Triton Ascend 3.6.0.post2 are unchanged, while the KV Pool dependencies move to 1.3.1 and `ml_dtypes` is now declared. Please follow the [official documentation](https://docs.vllm.ai/projects/ascend/en/v0.30.0/) to get started.
+This is the second post release of vLLM Ascend v0.30.0, re-issued after v0.30.0.post1 was withdrawn. It includes the bug fixes, hardware enablement, dependency updates, and documentation updates merged into the v0.30.0 release branch after the v0.30.0 tag. vLLM stays at v0.30.0; CANN 9.2.1, torch_npu 2.10.0.post7, and Triton Ascend 3.6.0.post2 are unchanged, while the KV Pool dependencies move to 1.3.1 and `ml_dtypes` is now declared. Please follow the [official documentation](https://docs.vllm.ai/projects/ascend/en/v0.30.0/) to get started.
 
 ### Highlights
 
