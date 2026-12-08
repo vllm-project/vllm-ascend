@@ -1,0 +1,10 @@
+pr: 25176
+entries:
+  - category: bugfix
+    text: Gemma 4 can now run with prefill/decode disaggregation over MooncakeConnectorV2 (set VLLM_KV_CACHE_LAYOUT=LBHNC, TP4 or higher); decode instances no longer crash at start on transformers 5.x or fail KV registration and graph capture.
+    model: Gemma4
+    hardware: [A2, A3]
+  - category: feature
+    text: B1 paged verify (b1_paged_verify_config) is now also selected when a KV connector is configured, so P/D decode instances can run Gemma 4 MTP in FULL_DECODE_ONLY graphs.
+    model: Gemma4
+    hardware: [A2, A3]
