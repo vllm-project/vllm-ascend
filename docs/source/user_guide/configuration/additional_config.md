@@ -80,14 +80,6 @@ The following table lists additional configuration options available in vLLM Asc
 
 The details of each configuration option are as follows:
 
-<span id="weight_nz_mode"></span>**weight_nz_mode**
-
-On Ascend A3, mode `2` uses NZ for the BF16 weights of Kimi K3's fused KDA
-B/F/G projection and attention output projections. For the TP16 B/F/G
-projection with 1542 local output channels, the runtime weight is zero-padded to
-1552 channels and the output is sliced back to 1542. Kimi K3 runs the output
-projection and ReduceScatter separately when mode `2` is enabled.
-
 <span id="expert_offload_config"></span>**expert_offload_config**
 
 Single-device expert offload keeps part of the MoE expert weights in CPU memory

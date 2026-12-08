@@ -1,6 +1,0 @@
-pr: 24883
-entries:
-  - category: performance
-    text: >-
-      Kimi KDA on Ascend A3 can use BF16 NZ weights for the BFG projection at TP16 when setting `weight_nz_mode` to `2` in `--additional-config`.
-    hardware: [A3]
