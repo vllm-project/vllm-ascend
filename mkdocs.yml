@@ -358,6 +358,7 @@ nav:
     - Design Documents:
         - developer_guide/Design_Documents/index.md
         - developer_guide/Design_Documents/triton_jit_warmup.md
+        - developer_guide/Design_Documents/tilelang_jit_warmup.md
         - developer_guide/Design_Documents/persistent_csrc_build_cache.md
         - developer_guide/Design_Documents/patch.md
         - developer_guide/Design_Documents/cpu_binding.md
@@ -384,6 +385,7 @@ nav:
         - developer_guide/performance_and_debug/index.md
         - developer_guide/performance_and_debug/performance_benchmark.md
         - developer_guide/performance_and_debug/optimization_and_tuning.md
+        - developer_guide/performance_and_debug/kv_cache_pool_troubleshooting.md
         - developer_guide/performance_and_debug/service_profiling_guide.md
         - developer_guide/performance_and_debug/msprobe_guide.md
   - Community:

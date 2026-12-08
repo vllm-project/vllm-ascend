@@ -195,11 +195,19 @@
 #       Override verify_parallel_config to accept DP > 1 or PCP > 1 and keep
 #       the elastic-EP restrictions. Skip this patch when vLLM does not provide
 #       EngramConfig.
+#   2. `vllm.config.vllm.VllmConfig._resolve_and_verify_engram_config`
+#    Why:
+#       Ascend's unified additional_config.engram_config must be resolved before
+#       upstream applies defaults, validates Engram, and computes config hashes.
+#    How:
+#       Normalize generic fields and embedded/standalone pool settings into the
+#       existing typed configs, then call the upstream resolver unchanged.
 #    Related PR (if no, explain why):
 #       No, Ascend-specific PCP topology support.
 #    Future Plan:
 #       Remove this patch once upstream natively supports Engram PCP, including
 #       DP x PCP groups and parallel validation.
+#       Remove the input adapter when upstream accepts the unified configuration.
 #
 # ** 7. File: platform/patch_eplb.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1292,10 +1300,14 @@
 # ** File: worker/patch_v2_static_kernel.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 # Targets: CudaGraphManager.capture and BreakableCUDAGraphCapture._end_segment.
-# Why: upstream has no device callback for capture warmup or segment optimization.
+# Why: vLLM v0.34.0 lacks the graph warmup hook. Segment optimization still needs a patch.
 # How: wrap the existing warmup input factory and optimize completed graph segments.
-# Related PR: none; the device extension points are still a local design proposal.
-# Future Plan: remove when upstream exposes device warmup and segment-finalization hooks.
+# Related PR: https://github.com/vllm-project/vllm/pull/70190
+# TODO: When upgrading to vLLM v0.35 and dropping v0.34.0 support, remove _wrap_capture
+#       and its registration. Override _warmup_for_capture in AscendGraphManagerMixin.
+#       Call prepare_static_kernels(forward_fn, config) when enable_static_kernel is true
+#       and enable_npugraph_ex is false. Otherwise call super()._warmup_for_capture(forward_fn).
+#       Keep _wrap_end_segment until upstream provides a segment-finalization hook.
 #
 # ** 35. File: platform/patch_parallel_config.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

@@ -17,6 +17,7 @@
 """Allow Engram host table sharing across PCP replicas."""
 
 import importlib.util
+from functools import wraps
 
 # Older vLLM builds have no Engram config to patch.
 if importlib.util.find_spec("vllm.config.engram") is not None:
@@ -37,3 +38,17 @@ if importlib.util.find_spec("vllm.config.engram") is not None:
             raise ValueError("Engram embedding_across_dp is not supported with elastic EP yet.")
 
     EngramConfig.verify_parallel_config = verify_parallel_config
+
+    from vllm.config import VllmConfig
+
+    from vllm_ascend.ascend_config import normalize_engram_config
+
+    _resolve_engram_config = VllmConfig._resolve_and_verify_engram_config
+
+    @wraps(_resolve_engram_config)
+    def resolve_engram_config(self):
+        normalize_engram_config(self)
+        return _resolve_engram_config(self)
+
+    # Remove this adapter when upstream accepts the unified Engram input.
+    VllmConfig._resolve_and_verify_engram_config = resolve_engram_config

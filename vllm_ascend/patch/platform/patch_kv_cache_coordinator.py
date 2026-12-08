@@ -207,6 +207,7 @@ class AscendHybridKVCacheCoordinator(HybridKVCacheCoordinator):
             )
             for i, kv_cache_group in enumerate(self.kv_cache_config.kv_cache_groups)
         )
+        self.group_block_sizes = tuple(manager.block_size for manager in self.single_type_managers)
         # hash_block_size: the block size used to compute block hashes.
         # The actual block size usually equals hash_block_size, but in cases where
         # different KV cache groups have different block sizes, the actual block size
@@ -313,7 +314,7 @@ class AscendHybridKVCacheCoordinator(HybridKVCacheCoordinator):
                 continue
             manager_cls = self.single_type_managers[i].__class__
             spec = _manager_spec(g.kv_cache_spec)
-            use_eagle = i in self.eagle_group_ids
+            use_eagle = i in self.drop_eagle_group_ids
 
             # Try to find an existing group with the same spec
             for idx, group in enumerate(self.attention_groups):
@@ -635,7 +636,6 @@ def _get_native_kv_cache_coordinator(
     enable_caching,
     enable_kv_cache_events,
     dcp_world_size,
-    pcp_world_size,
     scheduler_block_size,
     hash_block_size,
     metrics_collector=None,
@@ -651,7 +651,6 @@ def _get_native_kv_cache_coordinator(
         enable_caching and has_cacheable_groups,
         enable_kv_cache_events,
         dcp_world_size,
-        pcp_world_size,
         scheduler_block_size,
         hash_block_size,
         metrics_collector,
