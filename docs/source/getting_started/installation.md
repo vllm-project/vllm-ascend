@@ -154,6 +154,17 @@ Go to [Quick Start > Inference](quick_start.md#quick-start-inference) and run a 
 
 ## Additional guides {: #installation-more }
 
+### Kimi operators on Ascend 950
+
+Install the matching `flashinfer_ascend950` wheel with its `catlass-dsl` extra
+to make the Kimi W13, FP8 indexer prologue and fused causal Conv1D available.
+vLLM selects the operators automatically for supported calls. The packaged
+indexer and Conv1D require contiguous caches. Page-strided caches use the
+existing vLLM Ascend operators.
+
+Add the wheel's `flashinfer_causal_conv1d_update_fused` vendor directory to
+`ASCEND_CUSTOM_OPP_PATH` before launching vLLM, preserving the existing paths.
+
 ### CPU-only build verification {: #installation-cpu-build }
 
 Use this workflow on the **main branch** to check Python package construction and editable installation without an NPU. It skips native extensions and custom kernels, so it does not require CANN, an Ascend driver, PyTorch, TorchNPU, or vLLM. It does not provide CPU inference or an environment for running the unit tests.
