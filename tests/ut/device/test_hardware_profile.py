@@ -81,6 +81,7 @@ _EXPECTED_CAPABILITIES = {
         HardwareCapability.RMS_NORM_DYNAMIC_QUANT,
         HardwareCapability.CANN_MEGAMOE,
         HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION,
+        HardwareCapability.KDA_RECOVERSSM_BLOCK_VERIFY,
         HardwareCapability.MC2_FULLMESH_V2_COMM,
         HardwareCapability.MM_REDUCE_SCATTER_BF16,
         HardwareCapability.RMS_NORM_CAST,
