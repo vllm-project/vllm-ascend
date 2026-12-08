@@ -163,3 +163,27 @@ def test_dflash2_aux_outputs_keep_hidden_width_with_hc_sequence_parallel(monkeyp
 def test_text_and_multimodal_architectures_provide_eagle3_protocol():
     assert supports_eagle3(qwen4_exp.AscendQwen4ExpForCausalLM)
     assert supports_eagle3(qwen4_exp.AscendQwen4ExpForConditionalGeneration)
+
+
+def test_dflash2_aux_gathers_multi_hidden_for_mtp_buffer_with_hc_sequence_parallel(monkeypatch):
+    model = _model(monkeypatch, (1,))
+    model.use_hc_sequence_parallel = True
+    model._mtp_hidden_buffer = torch.zeros(2, 32)
+    # sp_shard halves the token dim; sp_all_gather restores it.
+    monkeypatch.setattr(qwen4_exp.upstream_model, "sp_shard", lambda hidden: hidden[:1])
+    monkeypatch.setattr(
+        qwen4_exp.upstream_model,
+        "sp_all_gather",
+        lambda hidden: torch.cat((hidden, hidden), dim=0),
+    )
+
+    sample_hidden, aux_hidden = _forward(model)
+
+    # Without gathering multi_hidden in the aux branch, the buffer copy would
+    # only write the sharded half of the tokens.
+    assert sample_hidden.shape == (2, 8)
+    assert model._mtp_hidden_buffer.shape == (2, 32)
+    torch.testing.assert_close(model._mtp_hidden_buffer, torch.ones(2, 32))
+    assert len(aux_hidden) == 1
+    assert aux_hidden[0].shape == (2, 8)
+    torch.testing.assert_close(aux_hidden[0], torch.ones(2, 8))

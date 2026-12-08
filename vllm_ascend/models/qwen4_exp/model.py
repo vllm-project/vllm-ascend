@@ -291,12 +291,27 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         else:
             multi_hidden, sample_hidden_states, _ = final_mixer.combine_and_mix(hidden_states, block_output, injection)
         if self.use_hc_sequence_parallel:
+            hidden_size = self.config.hidden_size
             if aux_hidden_states:
-                hidden_size = self.config.hidden_size
-                packed_hidden_states = torch.cat([sample_hidden_states, *aux_hidden_states], dim=-1)
-                packed_hidden_states = upstream_model.sp_all_gather(packed_hidden_states)[:full_num_tokens]
-                split_sizes = [hidden_size] * (1 + len(aux_hidden_states))
-                sample_hidden_states, *aux_hidden_states = packed_hidden_states.split(split_sizes, dim=-1)
+                if self._mtp_hidden_buffer is not None:
+                    # multi_hidden is still sharded here; pack and gather it with
+                    # the states consumed after the sequence-parallel boundary so
+                    # the MTP buffer copy below receives the full token dim.
+                    packed_hidden_states = torch.cat(
+                        [sample_hidden_states, multi_hidden, *aux_hidden_states], dim=-1
+                    )
+                    packed_hidden_states = upstream_model.sp_all_gather(packed_hidden_states)[:full_num_tokens]
+                    split_sizes = [hidden_size, self.config.hc_count * hidden_size] + [hidden_size] * len(
+                        aux_hidden_states
+                    )
+                    sample_hidden_states, multi_hidden, *aux_hidden_states = packed_hidden_states.split(
+                        split_sizes, dim=-1
+                    )
+                else:
+                    packed_hidden_states = torch.cat([sample_hidden_states, *aux_hidden_states], dim=-1)
+                    packed_hidden_states = upstream_model.sp_all_gather(packed_hidden_states)[:full_num_tokens]
+                    split_sizes = [hidden_size] * (1 + len(aux_hidden_states))
+                    sample_hidden_states, *aux_hidden_states = packed_hidden_states.split(split_sizes, dim=-1)
                 sample_hidden_states = sample_hidden_states.contiguous()
             elif self._mtp_hidden_buffer is not None:
                 hidden_size = self.config.hidden_size
