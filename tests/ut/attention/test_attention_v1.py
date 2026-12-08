@@ -185,6 +185,40 @@ class TestAscendAttentionBackend(TestBase):
                 result = AscendAttentionBackend.get_kv_cache_shape(10, 20, 30, 40)
             self.assertEqual(result, (2, 10, 30, 20, 40))
 
+    def test_get_kv_cache_shape_keeps_paged_attention_large_head_token_major(self):
+        # Hybrid models (e.g. Gemma 4) mix FIA layers with 512-dim layers that
+        # A2/A3 route to PagedAttention, which only reads the token-major cache.
+        large_head = FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE
+        for device_type in (AscendDeviceType.A2, AscendDeviceType.A3):
+            with (
+                self.subTest(device=device_type),
+                patch.object(attn_module.envs_vllm, "VLLM_KV_CACHE_LAYOUT", "LBHNC"),
+                patch.object(
+                    attn_module, "get_current_hardware_profile", return_value=get_hardware_profile(device_type)
+                ),
+            ):
+                self.assertEqual(
+                    AscendAttentionBackend.get_kv_cache_shape(10, 128, 1, large_head),
+                    (2, 10, 128, 1, large_head),
+                )
+                self.assertEqual(AscendAttentionBackend.get_kv_cache_shape(10, 128, 4, 256), (2, 10, 4, 128, 256))
+
+    def test_get_kv_cache_shape_large_head_stays_head_major_without_paged_attention(self):
+        large_head = FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE
+        with (
+            patch.object(attn_module.envs_vllm, "VLLM_KV_CACHE_LAYOUT", "HND"),
+            patch.object(
+                attn_module, "get_current_hardware_profile", return_value=get_hardware_profile(AscendDeviceType.A5)
+            ),
+        ):
+            result = AscendAttentionBackend.get_kv_cache_shape(10, 128, 1, large_head)
+        self.assertEqual(result, (2, 10, 1, 128, large_head))
+
+    def test_get_kv_cache_shape_large_head_default_layout_is_token_major(self):
+        with patch.object(attn_module.envs_vllm, "VLLM_KV_CACHE_LAYOUT", None):
+            result = AscendAttentionBackend.get_kv_cache_shape(10, 128, 1, FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE)
+        self.assertEqual(result, (2, 10, 128, 1, FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE))
+
     def test_swap_blocks(self):
         src_kv_cache = [torch.zeros((10, 20)), torch.zeros((10, 20))]
         dst_kv_cache = [torch.zeros((10, 20)), torch.zeros((10, 20))]
@@ -616,6 +650,29 @@ class TestAscendAttentionBackendImpl(TestBase):
 
         self.assertEqual(impl.kv_cache_layout, "HND")
         self.assertTrue(impl.use_bnsd_kv_cache)
+
+    def test_hnd_layout_keeps_paged_attention_large_head_token_major(self):
+        with (
+            patch.object(attn_module.envs_vllm, "VLLM_KV_CACHE_LAYOUT", "LBHNC"),
+            patch.object(
+                attn_module, "get_current_hardware_profile", return_value=get_hardware_profile(AscendDeviceType.A2)
+            ),
+        ):
+            impl = AscendAttentionBackendImpl(
+                num_heads=8,
+                head_size=FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE,
+                scale=1.0,
+                num_kv_heads=1,
+                alibi_slopes=None,
+                sliding_window=None,
+                kv_cache_dtype="float16",
+                logits_soft_cap=None,
+                attn_type=self.attention_type.DECODER,
+                kv_sharing_target_layer_name=None,
+            )
+
+        self.assertEqual(impl.kv_cache_layout, "LBHNC")
+        self.assertFalse(impl.use_bnsd_kv_cache)
 
     def test_hnd_reshape_and_cache_passes_bnsd_to_device_operator(self):
         self.impl.use_bnsd_kv_cache = True
