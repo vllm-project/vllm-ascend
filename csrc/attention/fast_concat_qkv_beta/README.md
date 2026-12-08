@@ -30,19 +30,22 @@ directly, skipping four BF16 elements between rows. The host adapter makes
 contiguous inputs for other strided layouts. A zero row count returns an empty
 result.
 
-Other two-dimensional row packing paths on Ascend 950 can reuse this operator
+Other two-dimensional row packing paths on Atlas A3 and Ascend 950 can reuse this operator
 when both inputs have the same number of rows and meet the dtype, device and
 width requirements above.
 
 ## Build and dispatch
 
-The Ascend 950 branch of `csrc/build_aclnn.sh` includes this operator. The package build
+The Atlas A3 (`ascend910_93`) and Ascend 950 branches of `csrc/build_aclnn.sh`
+include this operator. The package build
 compiles the kernel in `op_kernel/` and its shape and tiling rules in `op_host/`.
 The Torch adapter passes the current AIV budget to ACLNN. The host tiling uses
 the minimum of the row count, the platform AIV count and this budget. The
 `[384, 4608]` and `[384, 12]` input pair selects a BS12 tiling key for either
 compact or padded beta rows. Other supported shapes use the generic tiling
-keys.
+keys. The A3 kernel binds its input and output queues to the same UB tile.
+Atlas A3 also accepts six logical beta columns in compact rows or in a view
+with stride `(16, 1)`.
 
 ## Validation
 

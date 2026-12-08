@@ -208,8 +208,11 @@ set(VLLM_ASCEND_C_COMMON_LIBS
   opapi
 )
 
-if(SOC_VERSION MATCHES "ascend950")
+if(SOC_VERSION MATCHES "^ascend(950|910_93)")
   target_compile_definitions(vllm_ascend_C PRIVATE VLLM_ASCEND_ACLNN_FAST_CONCAT)
+endif()
+if(SOC_VERSION MATCHES "^ascend910_93")
+  target_compile_definitions(vllm_ascend_C PRIVATE VLLM_ASCEND_FAST_CONCAT_A3)
 endif()
 
 if(SOC_VERSION MATCHES "ascend310p.*|ascend950")

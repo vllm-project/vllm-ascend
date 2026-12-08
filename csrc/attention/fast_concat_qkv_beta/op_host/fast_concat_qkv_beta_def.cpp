@@ -12,7 +12,7 @@ public:
         this->Output("output").ParamType(REQUIRED).DataType({ge::DT_BF16})
             .Format({ge::FORMAT_ND}).UnknownShapeFormat({ge::FORMAT_ND});
         this->Attr("aiv_limit").AttrType(REQUIRED).Int(0);
-        this->AICore().AddConfig("ascend950");
+        this->AICore().AddConfig("ascend950").AddConfig("ascend910_93");
     }
 };
 OP_ADD(FastConcatQkvBeta);

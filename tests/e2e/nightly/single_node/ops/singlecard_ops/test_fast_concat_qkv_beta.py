@@ -7,7 +7,9 @@ import torch
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 
-pytestmark = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Ascend 950 operator")
+pytestmark = pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A3, AscendDeviceType.A5), reason="Ascend A3 and A5 operator"
+)
 
 
 @pytest.mark.parametrize("rows,q_width,b_width", [(0, 4608, 12), (17, 32, 14), (384, 4608, 12), (513, 7168, 512)])
