@@ -200,7 +200,7 @@ class TestMooncakeOffload(unittest.TestCase):
             previous = end - 16
             request = self.request(end, previous=previous, last=end == 48)
             request.block_ids_by_group = [[1, 2, 3, 4], [5, 6, 7, 8]]
-            request.block_ids_by_group_np = [np.asarray(ids) for ids in request.block_ids_by_group]
+            request.transfer.block_ids_by_group_np = [np.asarray(ids) for ids in request.block_ids_by_group]
             request.num_prompt_tokens = 48
             meta = self.make_metadata()
             meta.add_request(request)
@@ -304,7 +304,7 @@ class TestMooncakeOffload(unittest.TestCase):
         external.can_save = False
         external.load_spec.layerwise_previous_step = False
         external.block_ids_by_group = [[5, 6, 7, 8]]
-        external.block_ids_by_group_np = [np.asarray(external.block_ids_by_group[0])]
+        external.transfer.block_ids_by_group_np = [np.asarray(external.block_ids_by_group[0])]
         metadata = self.make_metadata()
         metadata.add_request(running)
         metadata.add_request(external)
@@ -338,7 +338,7 @@ class TestMooncakeOffload(unittest.TestCase):
             )
             request.num_prompt_tokens = 16395
             request.block_ids_by_group = [list(range(1, count + 1)), list(range(count + 1, 2 * count + 1))]
-            request.block_ids_by_group_np = [np.asarray(ids) for ids in request.block_ids_by_group]
+            request.transfer.block_ids_by_group_np = [np.asarray(ids) for ids in request.block_ids_by_group]
             metadata = self.make_metadata()
             metadata.add_request(request)
             worker.prepare_layerwise_step(metadata)
@@ -369,7 +369,7 @@ class TestMooncakeOffload(unittest.TestCase):
             request = self.request(end, previous=previous)
             request.num_prompt_tokens = 64
             request.block_ids_by_group = [[1, 2, 3, 4], [5, 6, 7, 8]]
-            request.block_ids_by_group_np = [np.asarray(ids) for ids in request.block_ids_by_group]
+            request.transfer.block_ids_by_group_np = [np.asarray(ids) for ids in request.block_ids_by_group]
             metadata = self.make_metadata()
             metadata.add_request(request)
             worker.prepare_layerwise_step(metadata)
@@ -562,11 +562,13 @@ def test_offload_save_tasks_follow_opened_keys_instead_of_public_mask():
     worker.use_block_key_layerwise = worker.layerwise_offload = True
     request = SimpleNamespace(
         can_save=True,
-        save_key_block_offset=3,
-        save_block_keys=["offload_v1:incarnation:768:3", None],
-        save_last_block_key="offload_v1:incarnation:768:5",
         partial_block_index=5,
-        store_masks=[[False] * 6],
+        transfer=SimpleNamespace(
+            save_key_block_offset=3,
+            save_block_keys=["offload_v1:incarnation:768:3", None],
+            save_last_block_key="offload_v1:incarnation:768:5",
+            store_masks=[[False] * 6],
+        ),
     )
     worker._process_save_for_layer_batch([request], 0)
     [task] = worker.layer_save_tasks[0]
@@ -628,7 +630,7 @@ def test_transfer_suffix_snapshots_match_next_step_keys(endpoint, size, hash_lag
         save_start_token=0,
         can_save=True,
         block_ids_by_group=[list(range(1, total + 1))],
-        store_masks=None,
+        transfer=SimpleNamespace(store_masks=None),
         req_id="request",
         layerwise_request_id="incarnation",
         load_spec=SimpleNamespace(
@@ -640,7 +642,9 @@ def test_transfer_suffix_snapshots_match_next_step_keys(endpoint, size, hash_lag
         ),
     )
     snapshots: dict[int, block_key_offload.BlockKeySnapshot] = {}
-    saved = block_key_offload._save_entries(worker, request, SimpleNamespace(), 0, hashes, snapshots, "incarnation")
+    saved = block_key_offload._save_entries(
+        worker, request, SimpleNamespace(transfer=SimpleNamespace()), 0, hashes, snapshots, "incarnation"
+    )
     worker._block_key_snapshots = {request.req_id: {0: snapshots}}
     expected = [(key, total - 1 if slot is None else slot) for key, slot in saved]
     # Hashes arriving on the next scheduler step must not change which
