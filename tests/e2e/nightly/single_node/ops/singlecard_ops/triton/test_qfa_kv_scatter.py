@@ -179,9 +179,15 @@ def test_scatter_grid_stride_large_batch():
 
 
 @ASCEND_ONLY
-@pytest.mark.parametrize("heads", [1, 2])
+@pytest.mark.parametrize("heads", [8])
 def test_token_counts_reuse_compilation(heads, monkeypatch):
-    """Changing token counts must preserve bytes and reuse the compiled kernels."""
+    """Changing token counts must preserve bytes and reuse the compiled kernels.
+
+    heads=8 deliberately sits outside the parity matrix (1/2/4), so both
+    kernels start cold and the first scatter must compile exactly the two of
+    them; the count then staying flat across token counts is a real reuse
+    claim rather than a vacuous 0 == 0.
+    """
     blocks, max_tokens = 8, 257
     raw = torch.full((blocks * _pitch(heads),), 13, dtype=torch.int8, device="npu")
     views = _views_on(raw, heads, blocks)
@@ -215,6 +221,8 @@ def test_token_counts_reuse_compilation(heads, monkeypatch):
         torch.testing.assert_close(raw.cpu(), expected, rtol=0, atol=0)
         if first_count is None:
             first_count = len(compile_events)
+            # Cold cache: exactly one payload and one descale compile.
+            assert first_count == 2
         assert len(compile_events) == first_count
 
 
