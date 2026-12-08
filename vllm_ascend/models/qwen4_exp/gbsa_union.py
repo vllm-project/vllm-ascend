@@ -152,6 +152,9 @@ def _run_union_gbsa(
         max_seqlen_kv=block_table.shape[1] * GBSA_PAGE_SIZE,
         **common,
     )
+    # A native superset alone does not guarantee the Python wrapper accepts out.
+    supports_out = "out" in (getattr(union_ops.generic_block_sparse_attention, "__kwdefaults__", None) or {})
+    output_args = {"out": output} if supports_out and output.is_contiguous() else {}
     result, _ = union_ops.generic_block_sparse_attention(
         query.contiguous(),
         key_cache,
@@ -164,9 +167,11 @@ def _run_union_gbsa(
         attn_mask=exact,
         softmax_scale=query.shape[-1] ** -0.5,
         return_softmax_lse=False,
+        **output_args,
         **common,
     )
-    output.copy_(result)
+    if result is not output:
+        output.copy_(result)
     return output
 
 

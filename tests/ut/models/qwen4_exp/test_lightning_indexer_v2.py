@@ -33,8 +33,8 @@ def selector(monkeypatch):
 
     def fake_pack(groups, positions, lengths, mapping, ratio, topk, out):
         # Check buffer wiring; real packing arithmetic is covered on NPU.
-        out.fill_(-1)
         out[positions >= 0] = 7
+        out[positions < 0] = -1
 
     packing = ModuleType("vllm_ascend.ops.triton.qwen4_exp.qsa")
     packing.__dict__.update(pack_qsa_group_indices_npu=Mock(side_effect=fake_pack))
@@ -53,7 +53,9 @@ def selector(monkeypatch):
         )
 
     preparation.__dict__.update(prepare_qsa_lightning_v2_inputs=Mock(side_effect=reference_prepare))
-    for module in (upstream, packing, utilities, preparation):
+    capabilities = ModuleType("vllm_ascend.models.qwen4_exp.capabilities")
+    capabilities.__dict__.update(use_qsa_hotpath=Mock(return_value=True))
+    for module in (upstream, packing, utilities, preparation, capabilities):
         monkeypatch.setitem(sys.modules, module.__name__, module)
     source = Path(__file__).resolve().parents[4] / "vllm_ascend/models/qwen4_exp/lightning_indexer.py"
     spec = importlib.util.spec_from_file_location("qsa_liv2_contract", source)
@@ -77,8 +79,24 @@ def _inputs():
         ),
         token_topk=2048,
         compress_ratio=4,
-        out=torch.full((6, 2051), 99, dtype=torch.int32),
+        out=torch.full((6, 515), 99, dtype=torch.int32),
     )
+
+
+def test_non_a3_preserves_wide_output_fallback(selector, monkeypatch):
+    module, _, packing, _ = selector
+    monkeypatch.setattr(module, "use_qsa_hotpath", lambda: False)
+    inputs = _inputs()
+    inputs["out"] = torch.full((6, 2051), 99, dtype=torch.int32)
+
+    result = module.qsa_select_paged_tokens_lightning_v2(**inputs)
+
+    assert result is inputs["out"]
+    assert torch.all(result[:4, :515] == 7)
+    assert torch.all(result[4:, :515] == -1)
+    assert torch.all(result[:, 515:] == -1)
+    pack_out = packing.pack_qsa_group_indices_npu.call_args.args[6]
+    assert pack_out.shape == (6, 515)
 
 
 @pytest.mark.parametrize("prepared", [False, True])
@@ -109,12 +127,17 @@ def test_padded_bounds_preserve_output_and_metadata(selector, monkeypatch, rows,
         layer = AscendQwen4ExpQSAAttention()
         adapter = adapter_cls([layer])
         inputs["attn_metadata"].num_actual_tokens = rows
-        adapter._prepare_lightning(layer, inputs["attn_metadata"], prepared_this_step={})
+        adapter._prepare_lightning(
+            layer,
+            inputs["attn_metadata"],
+            full_graph=False,
+            prepared_this_step={},
+        )
     result = module.qsa_select_paged_tokens_lightning_v2(**inputs)
     assert result is inputs["out"]
-    assert torch.all(result[:4, :515] == 7)
-    assert torch.all(result[:4, 515:] == -1)
-    assert torch.all(result[4:] == -1)
+    assert torch.all(result[: min(rows, 4)] == 7)
+    assert torch.all(result[4:rows] == -1)
+    assert torch.all(result[rows:] == 99)
     bindings.lightning_indexer_v2_metadata.assert_called_once()
     metadata = (
         inputs["attn_metadata"].qsa_lightning_v2_metadata
@@ -152,13 +175,13 @@ def test_padded_bounds_preserve_output_and_metadata(selector, monkeypatch, rows,
     packing.pack_qsa_group_indices_npu.assert_called_once()
 
 
-def test_empty_query_clears_output_without_launch(selector):
+def test_empty_query_preserves_output_without_launch(selector):
     module, bindings, packing, _ = selector
     inputs = _inputs()
     inputs["query"] = inputs["query"][:0]
     result = module.qsa_select_paged_tokens_lightning_v2(**inputs)
     assert result is inputs["out"]
-    assert torch.all(result == -1)
+    assert torch.all(result == 99)
     bindings.lightning_indexer_v2.assert_not_called()
     bindings.lightning_indexer_v2_metadata.assert_not_called()
     packing.pack_qsa_group_indices_npu.assert_not_called()
@@ -180,3 +203,30 @@ def test_further_trimmed_query_regenerates_prepared_schedule(selector):
         bindings.lightning_indexer_v2_metadata.call_args.kwargs["cu_seqlens_q"],
         torch.tensor([0, 2, 4, 4], dtype=torch.int32),
     )
+
+
+def test_cross_layer_prepared_inputs_are_reused(selector):
+    module, bindings, _, _ = selector
+    inputs = _inputs()
+    metadata = inputs["attn_metadata"]
+    metadata.qsa_num_live_tokens = inputs["query"].shape[0]
+    metadata.qsa_lightning_v2_metadata = torch.empty(1024, dtype=torch.int32)
+    metadata.qsa_compressed_lengths = torch.tensor([8, 8, 0], dtype=torch.int32)
+    metadata.qsa_residual_lengths = torch.tensor([1, 2, 0], dtype=torch.int32)
+    metadata.qsa_cu_seqlens_q = torch.tensor([0, 2, 4, 6], dtype=torch.int32)
+    metadata.qsa_score_weights = torch.full((8, 4), 0.125, dtype=torch.float32)
+    inputs["out"].fill_(123)
+
+    module.qsa_select_paged_tokens_lightning_v2(**inputs)
+
+    bindings.lightning_indexer_v2_metadata.assert_not_called()
+    _, kwargs = bindings.lightning_indexer_v2.call_args
+    assert kwargs["metadata"] is metadata.qsa_lightning_v2_metadata
+    assert kwargs["seqused_k"].data_ptr() == metadata.qsa_compressed_lengths.data_ptr()
+    assert kwargs["cmp_residual_k"].data_ptr() == metadata.qsa_residual_lengths.data_ptr()
+    assert kwargs["cu_seqlens_q"].data_ptr() == metadata.qsa_cu_seqlens_q.data_ptr()
+    args = bindings.lightning_indexer_v2.call_args.args
+    assert args[2].data_ptr() == metadata.qsa_score_weights.data_ptr()
+    # Prepared metadata/weights are reusable, but the selection output is not:
+    # packing leaves row-dependent unused columns untouched.
+    assert not torch.any(inputs["out"] == 123)
