@@ -36,7 +36,7 @@ from vllm.platforms import current_platform
 
 from vllm_ascend.attention.context_parallel.dsa_v41_cp import get_v41_cp_classes
 from vllm_ascend.attention.dsa_v1 import AscendDSAImpl, OProjBufferPool
-from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheBackend, scatter_cache_sk
+from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheBackend, DeepseekV41CacheLayer, scatter_cache_sk
 from vllm_ascend.core.kv_cache_interface import AscendSlidingWindowMLASpec
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.models.common.ops.sequence_parallel import (
@@ -47,6 +47,7 @@ from vllm_ascend.models.common.ops.sequence_parallel import (
 from vllm_ascend.models.deepseek_v4.dspark import _duplicate_context_wkv_weights
 from vllm_ascend.models.deepseek_v41.model import (
     AscendDeepseekV41SWACache,
+    DecoderMHCState,
     DeepseekV41Attention,
     DeepseekV41DecoderLayer,
     DeepseekV41LayerRole,
@@ -137,6 +138,11 @@ class DeepseekV41DSparkAttention(DeepseekV41SWAAttention):
         )
         self.v41_layer_name = f"{prefix}.v41_attn"
         context = kwargs["vllm_config"].compilation_config.static_forward_context
+        self.kv_transfer_cache_names = tuple(
+            name
+            for name, cache in context.items()
+            if name.startswith(f"{prefix}.") and isinstance(cache, DeepseekV41CacheLayer)
+        )
         context[self.v41_layer_name] = self
 
     forward = DeepseekV41Attention.forward
@@ -208,16 +214,17 @@ class DeepseekV41DSparkModel(torch.nn.Module):
         )
 
         # V4.1 keeps the checkpoint quantization contract on the composite
-        # config.  Its DSpark main projection is FP8 in the release checkpoint,
-        # so constructing a BF16 linear drops the scale parameter and makes the
-        # draft loader fail on ``main_proj.scale``.
+        # config.  Release checkpoints mark main_proj FP8, and ModelSlim
+        # ascend_v1 checkpoints might mark it W8A8_MXFP8.  A BF16 linear drops the
+        # scale parameter and makes the draft loader fail on main_proj.scale.
         checkpoint_config = getattr(draft_model_config, "hf_config", None)
         model_quant_config = getattr(checkpoint_config, "quantization_config", None)
+        quant_method = None if model_quant_config is None else model_quant_config.get("quant_method")
+        if quant_method is None and vllm_config.quant_config is not None:
+            quant_method = vllm_config.quant_config.get_name()
         main_proj_quant_config = (
             vllm_config.quant_config
-            if DeviceOperator.get_dsv41_packed_cache_ops() is not None
-            and model_quant_config is not None
-            and model_quant_config.get("quant_method") == "fp8"
+            if DeviceOperator.get_dsv41_packed_cache_ops() is not None and quant_method in ("fp8", "ascend")
             else None
         )
         self.main_proj = ColumnParallelLinear(
@@ -226,7 +233,8 @@ class DeepseekV41DSparkModel(torch.nn.Module):
             bias=False,
             return_bias=False,
             quant_config=main_proj_quant_config,
-            prefix=maybe_prefix(prefix, f"layers.{self.mtp_start_layer_idx}.main_proj"),
+            # Match the checkpoint name so per-layer quant descriptions resolve.
+            prefix="mtp.0.main_proj",
             gather_output=True,
         )
         self.main_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -261,7 +269,7 @@ class DeepseekV41DSparkModel(torch.nn.Module):
             # device-routed writer.  The draft proposer already supplies linear
             # physical slots, so keep them in that form for the native kernel.
             attn.packed_cache_ops.write_attention_cache(
-                cache.kv_cache[0],
+                cache.kv_cache,
                 slot_mapping,
                 values,
                 kind="win",
@@ -274,10 +282,10 @@ class DeepseekV41DSparkModel(torch.nn.Module):
                 torch.int32
             )
             slot_mapping.masked_fill_(~valid.unsqueeze(-1), -1)
-        scatter_cache_sk(cache.kv_cache[0], slot_mapping, values)
+        scatter_cache_sk(cache.kv_cache, slot_mapping, values)
 
     def forward(self, input_ids: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
-        hidden_states = self.embed_tokens(input_ids).unsqueeze(-2).repeat(1, self.hc_mult, 1)
+        hidden_states = self.embed_tokens(input_ids)
         full_num_tokens = positions.shape[0]
         if self.use_sequence_parallel_moe:
             if envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available():
@@ -288,17 +296,17 @@ class DeepseekV41DSparkModel(torch.nn.Module):
                 )
             hidden_states = sp_shard(hidden_states)
             input_ids = sp_shard(input_ids)
+        hidden_states = hidden_states.unsqueeze(-2).repeat(1, self.hc_mult, 1)
         pre_mix = hidden_states.new_zeros(hidden_states.shape[0], self.hc_mult, dtype=torch.float32)
         pre_mix[:, 0] = 1.0
         last_layer = None
-        for layer in self.layers.values():
+        mhc_state = DecoderMHCState()
+        layers = tuple(self.layers.values())
+        for idx, layer in enumerate(layers):
             last_layer = layer
+            next_layer = layers[idx + 1] if idx + 1 < len(layers) else None
             hidden_states, pre_mix = layer(
-                positions,
-                hidden_states,
-                pre_mix,
-                llama_4_scaling=None,
-                input_ids=input_ids,
+                positions, hidden_states, pre_mix, None, input_ids=input_ids, next_layer=next_layer, mhc_state=mhc_state
             )
         assert last_layer is not None, "Hyper-connection collapse requires at least one decoder layer"
         hidden_states = last_layer.hc_collapse(hidden_states, pre_mix)

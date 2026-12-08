@@ -31,7 +31,9 @@ import torch
 import torch.nn.functional as F
 import torch_npu
 from torch import nn
-from transformers import DeepseekV2Config, DeepseekV3Config
+
+# DeepseekV4Config is provided by Transformers on both supported versions.
+from transformers import DeepseekV2Config, DeepseekV3Config, DeepseekV4Config
 from vllm.config import CacheConfig, VllmConfig
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
@@ -52,13 +54,8 @@ from vllm_ascend.utils import (
 )
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, wait_for_device_metadata
 
-# vLLM #61392 switched DeepseekV4Config to the upstream Transformers class on
-# main; the v0.32.0 lane still ships it under
-# `vllm.transformers_utils.configs.deepseek_v4`.
-if vllm_version_is("0.32.0"):
-    from vllm.transformers_utils.configs.deepseek_v4 import DeepseekV4Config  # type: ignore[import-not-found]
-else:
-    from transformers import DeepseekV4Config
+if not vllm_version_is("0.34.0"):
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 
 
 def hadamard_linear(x: torch.Tensor, hadamard: torch.Tensor) -> tuple[torch.Tensor, tuple[int, ...], int]:
@@ -144,16 +141,19 @@ class AscendDeepseekV4IndexerCache(DeepseekV4IndexerCache):
     ):
         super().__init__(head_dim, dtype, prefix, cache_config, compress_ratio)
 
+    if not vllm_version_is("0.34.0"):
+
+        def get_kv_cache_config(self, vllm_config: VllmConfig):
+            spec = self.get_kv_cache_spec(vllm_config)
+            return FullAttentionManager.layer_config(spec)
+
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
         from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
         from vllm_ascend.models.layer.attention.layer import DSV4_BLOCK_SIZES
 
-        storage_block_size = DSV4_BLOCK_SIZES[vllm_config.cache_config.block_size][0][0]
-        # vLLM #51718 replaced MLAAttentionSpec.compress_ratio with
-        # AttentionSpec.tokens_per_state on main.
-        ratio_kwargs = {"tokens_per_state": self.compress_ratio}
+        num_states = DSV4_BLOCK_SIZES[vllm_config.cache_config.block_size][0][0]
         return AscendMLAAttentionSpec(
-            block_size=storage_block_size * self.compress_ratio,
+            block_size=num_states * self.compress_ratio,
             num_kv_heads=1,
             head_size=self.head_dim,
             dtype=self.dtype,
@@ -163,7 +163,7 @@ class AscendDeepseekV4IndexerCache(DeepseekV4IndexerCache):
             scale_dtype=torch.float
             if get_current_hardware_profile().supports(HardwareCapability.DSV4_COMPRESSED_CACHE)
             else torch.float16,
-            **ratio_kwargs,
+            tokens_per_state=self.compress_ratio,
         )
 
     def forward(self): ...
@@ -454,6 +454,7 @@ class DeepseekV4Indexer(nn.Module):
         if self.skip_topk:
             topk_indices = self._get_cached_topk_indices(num_tokens)
         elif aux_stream is not None:
+            torch.npu.super_kernel_scope_begin(None)
             indexer_q = self._cv_compute_query_and_update_cache_multistream(
                 hidden_states,
                 qr,
@@ -476,6 +477,7 @@ class DeepseekV4Indexer(nn.Module):
                     compress_slot_mapping,
                 ),
             )
+            torch.npu.super_kernel_scope_end(None)
         else:
             topk_indices = self._select_topk_serial(
                 hidden_states,
@@ -549,8 +551,8 @@ class DeepseekV4Indexer(nn.Module):
 
         # Aux: kv_quant + scatter_k_cache (parallel with main matmul + rope)
         if kv is not None:
+            aux_stream.wait_event(e_kv_ready)
             with npu_stream_switch(aux_stream, enabled=True):
-                torch.npu.current_stream().wait_event(e_kv_ready)
                 kv, kv_scale = self.ops.quantize_key_and_update_cache(
                     kv,
                     indexer_k_cache,
@@ -596,8 +598,8 @@ class DeepseekV4Indexer(nn.Module):
         # and scale_cache in one fused operation, so Part3 is skipped
         # (kv_scale is None on A5 from indexer_quant_scatter_part1).
         if kv is not None and kv_scale is not None:
+            aux_stream.wait_event(e_rope_done)
             with npu_stream_switch(aux_stream, enabled=True):
-                torch.npu.current_stream().wait_event(e_rope_done)
                 self.ops.update_scale_cache(
                     kv_scale,
                     indexer_scale_cache,
@@ -630,8 +632,8 @@ class DeepseekV4Indexer(nn.Module):
         """Overlap Indexer selection inputs with caller-provided main-stream work."""
         main_stream = torch.npu.current_stream()
         weights_proj_start = main_stream.record_event()
+        aux_stream.wait_event(weights_proj_start)
         with npu_stream_switch(aux_stream, enabled=True):
-            torch.npu.current_stream().wait_event(weights_proj_start)
             weights_proj_output = self.weights_proj(hidden_states)
             weights_proj_done = torch.npu.current_stream().record_event()
 

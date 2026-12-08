@@ -1,5 +1,215 @@
 # Release Notes
 
+## v0.34.0rc1 - 2026.12.03
+
+This is the first release candidate of vLLM Ascend v0.34.0, aligned with upstream vLLM v0.34.0. This model-focused release brings performance and serving improvements for **DeepSeek-V4.1-Flash** on A2, A3, and 950DT products, and adds support for **Kimi-K3.1-Pro** on A3 and 950DT products. It also improves context parallelism, speculative decoding, quantized communication, and KV Cache Pool reliability. Please follow the [official documentation](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/) to get started.
+
+The table below describes the model and hardware scope of this release. Features are hardware- and deployment-specific; follow the linked model guide for checkpoint selection and supported combinations.
+
+| Model | Hardware | Release Scope |
+| --- | --- | --- |
+| [DeepSeek-V4.1-Flash](../tutorials/models/DeepSeek-V4.1-Flash.md) | A2 Products, A3 Products, 950DT Products | W4A8 / W8A8 on A2/A3 and MXFP on 950DT; DSpark speculative decoding (including adaptive verification), up to 1M-token context, SWA bounded replay, shared host Engram tables, colocated serving, P/D disaggregation, and KV Cache Pool. |
+| [Kimi-K3.1-Pro](../tutorials/models/Kimi-K3.1-Pro.md) | A3 Products, 950DT Products | W4A8 on A3 and W4A8-MXFP on 950DT; DSpark speculative decoding, P/D disaggregation, up to 1M-token context, and KV Cache Pool. |
+
+### Highlights
+
+- **DeepSeek-V4.1-Flash:** Improved serving throughput and memory efficiency across A2, A3, and 950DT (see the [DeepSeek-V4.1-Flash guide](../tutorials/models/DeepSeek-V4.1-Flash.md)): shared host Engram tables (`shared_engram` in `--additional-config`, see [A3](feature_guide/shared_engram.md) and [A2/950DT](feature_guide/shared_engram_rdma.md) guides) cut host Engram memory by up to ~75% across P/D instances in 4-node A3 3P1D deployments; MegaMoE shared-expert fusion (`enable_fused_mc2=3`) with INT8 NZ weight reuse lifts A3 W4A8 steady-state decode throughput by up to ~13% and lowers TPOT; DSpark adaptive verification (`"enable_adaptive_verification": true` in `--speculative-config`, see [Speculative Decoding](feature_guide/speculative_decoding.md)) dynamically tunes draft depth per request without accuracy loss; and Prefill layerwise KV offloading (`use_layerwise` and `layerwise_num_shared_buffers` in `kv_connector_extra_config`, see [Layerwise KV Offloading](feature_guide/layerwise_and_sparse_kv_cache_offloading.md)) lowers per-block Prefill HBM usage. [#21137](https://github.com/vllm-project/vllm-ascend/pull/21137) [#19528](https://github.com/vllm-project/vllm-ascend/pull/19528) [#20612](https://github.com/vllm-project/vllm-ascend/pull/20612) [#22024](https://github.com/vllm-project/vllm-ascend/pull/22024) [#22128](https://github.com/vllm-project/vllm-ascend/pull/22128) [#23642](https://github.com/vllm-project/vllm-ascend/pull/23642)
+- **Kimi-K3.1-Pro:** Added [Kimi-K3.1-Pro](../tutorials/models/Kimi-K3.1-Pro.md) support with W4A8 on A3 and W4A8-MXFP on 950DT, enabling DSpark speculative decoding, up to 1M-token P/D serving, and KV Cache Pool. Fine-grained projection and shared-expert TP (`finegrained_tp_config` in `--additional-config`, see [Fine-Grained TP](feature_guide/Fine_grained_TP.md)) shards selected weights across DP ranks on TP=1 decode nodes, substantially reducing per-NPU weight memory and improving high-concurrency 950DT EP64 decode throughput (+18.9%) and TPOT (-21.0% vs. DCP8 at 512 concurrency). PCP short-prefill and MegaMoE buffer optimizations save ~7.68 GiB per NPU on 950DT PCP8/DCP8 workloads to expand batch capacity and improve TTFT, alongside combined PCP/DCP, 950DT C8 QuantFlashMLA, and DFlash2 MLA draft support for DSpark. [#20878](https://github.com/vllm-project/vllm-ascend/pull/20878) [#22181](https://github.com/vllm-project/vllm-ascend/pull/22181) [#22115](https://github.com/vllm-project/vllm-ascend/pull/22115) [#21675](https://github.com/vllm-project/vllm-ascend/pull/21675) [#22983](https://github.com/vllm-project/vllm-ascend/pull/22983) [#21624](https://github.com/vllm-project/vllm-ascend/pull/21624)
+- **Model recipes:** Published official deployment recipes for [DeepSeek-V4.1-Flash](../tutorials/models/DeepSeek-V4.1-Flash.md) and [Kimi-K3.1-Pro](../tutorials/models/Kimi-K3.1-Pro.md) on [vLLM Recipes](https://recipes.vllm.ai) alongside this release, providing validated launch commands and tuned hardware configurations for faster out-of-the-box deployment.
+- **Speculative decoding:** Added experimental RecoverSSM for Qwen GDN and Kimi KDA speculative decoding (`--use-replayssm`, using Mamba cache mode `align` with prefix caching; see [Speculative Decoding](feature_guide/speculative_decoding.md)), enabling accurate recurrent-state verification and rollback across speculative steps without duplicating full state snapshots. [#22045](https://github.com/vllm-project/vllm-ascend/pull/22045) [#21549](https://github.com/vllm-project/vllm-ascend/pull/21549) [#21941](https://github.com/vllm-project/vllm-ascend/pull/21941)
+- **KV Cache and Transfer:** Enabled per-request completion for Mooncake V2 Pull transfers by default (`pull_transfer_mode="request"` in `kv_connector_extra_config`, see [P/D Disaggregation](../tutorials/features/pd_disaggregation_mooncake_multi_node.md)), eliminating batch head-of-line blocking so each request begins decoding as soon as its own KV cache arrives (set `"batch"` to restore legacy behavior). [#20903](https://github.com/vllm-project/vllm-ascend/pull/20903)
+- **Quantization and MoE:** Extended MegaMoE (`enable_fused_mc2=2/3` in `--additional-config`) to Atlas A2 and enabled A3 W8A8/W4A8 shared-expert fusion (`enable_fused_mc2=3`) with single-allocation INT8 NZ weight reuse, achieving up to 1.6x–1.8x end-to-end throughput on A3 W8A8 P/D benchmarks while freeing NPU memory for KV cache. Extended quantized all-reduce (`quantized_all_reduce_config.enable=true` in `--additional-config`, see [Additional Configuration](configuration/additional_config.md)) to 950DT with MXFP8 (default) and INT8 to reduce collective communication volume on large BF16 payloads. [#22902](https://github.com/vllm-project/vllm-ascend/pull/22902) [#22207](https://github.com/vllm-project/vllm-ascend/pull/22207) [#22128](https://github.com/vllm-project/vllm-ascend/pull/22128) [#23642](https://github.com/vllm-project/vllm-ascend/pull/23642) [#21508](https://github.com/vllm-project/vllm-ascend/pull/21508)
+- **Memory offloading:** Added experimental HiSparse host-backed KV offloading for sparse MLA/SFA on 950DT and A2/A3 (`hisparse_config` in `--attention-config` with `HiSparseConnector`, see [HiSparse Guide](feature_guide/hisparse.md)) to expand long-context capacity beyond HBM. Added lossless exact MoE expert offloading on a single 950PR/950DT device (`expert_offload_config.enabled=true` and `num_device_experts` in `--additional-config`, see [Additional Configuration](configuration/additional_config.md)), enabling single-card serving of MoE models whose full expert weights exceed NPU memory. [#20926](https://github.com/vllm-project/vllm-ascend/pull/20926) [#22062](https://github.com/vllm-project/vllm-ascend/pull/22062) [#18604](https://github.com/vllm-project/vllm-ascend/pull/18604)
+- **Model loading:** Added BigTensorLoader snapshot fast-restore (`--load-format bigtensorloader` with `--model-loader-extra-config '{"fast_restore": true, "checkpoint_path": "<dir>"}'`), caching per-rank post-processed device weights and restoring them via mmap and batched H2D to skip safetensors parsing, quantization repacking, and NZ conversion on restart (2x–7.7x faster `load_model` on Ascend 910 with identical outputs). [#16734](https://github.com/vllm-project/vllm-ascend/pull/16734)
+
+### Features
+
+- Added experimental prefill context parallelism (PCP) for Qwen3.8-Flash-Next to process long prompts across multiple NPUs. [#21693](https://github.com/vllm-project/vllm-ascend/pull/21693)
+- Added opt-in sharing of DeepSeek-V4.1 host Engram tables across serving instances (`shared_engram` in `--additional-config`, see [A3](feature_guide/shared_engram.md) and [A2/950DT](feature_guide/shared_engram_rdma.md) guides) to reduce duplicate host-memory use, added vision encoder ACL graphs, and added experimental pipeline parallelism with custom layer partitions. [#19528](https://github.com/vllm-project/vllm-ascend/pull/19528) [#20612](https://github.com/vllm-project/vllm-ascend/pull/20612) [#21519](https://github.com/vllm-project/vllm-ascend/pull/21519) [#19284](https://github.com/vllm-project/vllm-ascend/pull/19284)
+- Expanded Kimi MLA DSpark speculative decoding to support combined PCP and DCP execution, A3 device-side MLA tiling, and DFlash2 MLA draft checkpoints. Extended fine-grained tensor parallelism to Kimi-K3.1 projection and shared-expert weights (`qkv_iproj_tensor_parallel_size`, `gproj_tensor_parallel_size`, and `shared_expert_tensor_parallel_size` under `finegrained_tp_config`; see [Fine-Grained TP](feature_guide/Fine_grained_TP.md)) to reduce per-device weight memory, and added QuantFlashMLA decode for C8 DSpark drafts on 950DT. [#22181](https://github.com/vllm-project/vllm-ascend/pull/22181) [#23221](https://github.com/vllm-project/vllm-ascend/pull/23221) [#21675](https://github.com/vllm-project/vllm-ascend/pull/21675) [#21624](https://github.com/vllm-project/vllm-ascend/pull/21624) [#22115](https://github.com/vllm-project/vllm-ascend/pull/22115)
+- Expanded LM-head tensor parallelism compatibility to include probabilistic draft sampling (MTP, EAGLE, Gemma4 MTP, DFlash, and DSpark) and DSpark adaptive verification. [#21209](https://github.com/vllm-project/vllm-ascend/pull/21209) [#21585](https://github.com/vllm-project/vllm-ascend/pull/21585)
+- Expanded EPLB with static expert placement (`eplb_config.mode="static"`), automatic optimal placement export (`eplb_config.expert_placement_path` in `--additional-config`), and Model Runner V2 monitoring metrics (see [EPLB Guide](feature_guide/expert_parallelism_load_balancer.md)). [#22895](https://github.com/vllm-project/vllm-ascend/pull/22895) [#21260](https://github.com/vllm-project/vllm-ascend/pull/21260) [#22248](https://github.com/vllm-project/vllm-ascend/pull/22248)
+- Extended MooncakeConnectorV2 to support layerwise Push transfers, cross-layer KV sharing, and heartbeat-based KV retention (`kv_lease_duration` in `kv_connector_extra_config`, see [P/D Disaggregation](../tutorials/features/pd_disaggregation_mooncake_multi_node.md)) in P/D deployments. [#21690](https://github.com/vllm-project/vllm-ascend/pull/21690) [#21425](https://github.com/vllm-project/vllm-ascend/pull/21425) [#22157](https://github.com/vllm-project/vllm-ascend/pull/22157)
+- Expanded MooncakePushConnector to support DCP for MLA KV transfers and Prefill-side KVPP. [#21622](https://github.com/vllm-project/vllm-ascend/pull/21622) [#21805](https://github.com/vllm-project/vllm-ascend/pull/21805)
+- Expanded KV Cache Pool with finer-grained prefix reuse, DCP and PCP+KVPP support for Mooncake layerwise pooling, and Memcache KVPP across PP and PCP. Added layerwise Prefill KV offloading for Qwen3.8-Flash-Next, and added layerwise KV offloading and pooling for DeepSeek-V4.1 through Memcache and Mooncake. [#21167](https://github.com/vllm-project/vllm-ascend/pull/21167) [#20949](https://github.com/vllm-project/vllm-ascend/pull/20949) [#21949](https://github.com/vllm-project/vllm-ascend/pull/21949) [#22988](https://github.com/vllm-project/vllm-ascend/pull/22988) [#22024](https://github.com/vllm-project/vllm-ascend/pull/22024) [#21254](https://github.com/vllm-project/vllm-ascend/pull/21254) [#23638](https://github.com/vllm-project/vllm-ascend/pull/23638) [#24185](https://github.com/vllm-project/vllm-ascend/pull/24185)
+- Added experimental HiSparse KV offloading (`hisparse_config` in `--attention-config` with `HiSparseConnector`, see [HiSparse Guide](feature_guide/hisparse.md)) with PCP support, AscendStore KV Cache Pool integration, and P/D disaggregation via Mooncake MemFabric Pull and layerwise Push. [#20926](https://github.com/vllm-project/vllm-ascend/pull/20926) [#22062](https://github.com/vllm-project/vllm-ascend/pull/22062) [#21892](https://github.com/vllm-project/vllm-ascend/pull/21892) [#21924](https://github.com/vllm-project/vllm-ascend/pull/21924) [#23422](https://github.com/vllm-project/vllm-ascend/pull/23422) [#22109](https://github.com/vllm-project/vllm-ascend/pull/22109) [#24282](https://github.com/vllm-project/vllm-ascend/pull/24282)
+- Expanded graph execution for static kernels and SuperKernel: enabled static and SuperKernel compilation under the default `PIECEWISE` cudagraph mode (improving short-input cold prefill TTFT by 5%–10% on DeepSeek-series MoE models) and added warmup-time static-kernel compilation for Breakable ACLGraph (see [Graph Mode Guide](feature_guide/graph_mode.md)). [#21921](https://github.com/vllm-project/vllm-ascend/pull/21921) [#21373](https://github.com/vllm-project/vllm-ascend/pull/21373)
+
+### Performance
+
+- **DeepSeek-V4.1-Flash:** Accelerated A3 and 950DT prefill and decode with MegaMoE shared-expert fusion (`enable_fused_mc2=3`) and INT8 NZ weight reuse, A2/A3 SparseFlashMLA KV address caching, A3 `wo_a` NZ weight layout (`weight_nz_mode=2`) and hyper-connection kernel optimizations, and updated A3/950DT P/D parallel, `lm_head` TP, and EPLB tuning configurations (see the [DeepSeek-V4.1-Flash guide](../tutorials/models/DeepSeek-V4.1-Flash.md)). Improved PCP and long-context prefill efficiency by reducing redundant KV compression, duplicate MXFP8 indexer quantization, and peak eager-prefill NPU memory usage on 950DT; accelerated A3 Engram gating and hash routing; and lowered DSpark decode metadata overhead and unused device-memory reservations. [#22207](https://github.com/vllm-project/vllm-ascend/pull/22207) [#22128](https://github.com/vllm-project/vllm-ascend/pull/22128) [#23642](https://github.com/vllm-project/vllm-ascend/pull/23642) [#22161](https://github.com/vllm-project/vllm-ascend/pull/22161) [#22165](https://github.com/vllm-project/vllm-ascend/pull/22165) [#22673](https://github.com/vllm-project/vllm-ascend/pull/22673) [#24209](https://github.com/vllm-project/vllm-ascend/pull/24209) [#23365](https://github.com/vllm-project/vllm-ascend/pull/23365) [#20374](https://github.com/vllm-project/vllm-ascend/pull/20374) [#20508](https://github.com/vllm-project/vllm-ascend/pull/20508) [#21830](https://github.com/vllm-project/vllm-ascend/pull/21830) [#22592](https://github.com/vllm-project/vllm-ascend/pull/22592) [#21442](https://github.com/vllm-project/vllm-ascend/pull/21442) [#21452](https://github.com/vllm-project/vllm-ascend/pull/21452) [#22485](https://github.com/vllm-project/vllm-ascend/pull/22485) [#23110](https://github.com/vllm-project/vllm-ascend/pull/23110) [#23389](https://github.com/vllm-project/vllm-ascend/pull/23389)
+- **Kimi-K3.1-Pro:** Reduced PCP short-prefill replication and MegaMoE buffer reservations to improve prefill memory efficiency, TTFT, and throughput on 950DT PCP8/DCP8 workloads, and moved image patch normalization to NPU for faster multimodal preprocessing. Improved high-concurrency decode throughput and latency with fine-grained TP (`finegrained_tp_config`, see [Fine-Grained TP](feature_guide/Fine_grained_TP.md)), enabled asynchronous FlashMLA decode on 950DT and device-side MLA tiling on A3 for compatible DSpark drafts, fused C8 QuantFlashMLA draft preprocessing and A3 W4A8 MoE SiTU quantization, removed redundant decode-operator work, and accelerated 950DT KDA RecoverSSM (`--use-replayssm`) state commits. [#22983](https://github.com/vllm-project/vllm-ascend/pull/22983) [#21601](https://github.com/vllm-project/vllm-ascend/pull/21601) [#21624](https://github.com/vllm-project/vllm-ascend/pull/21624) [#21542](https://github.com/vllm-project/vllm-ascend/pull/21542) [#23221](https://github.com/vllm-project/vllm-ascend/pull/23221) [#23015](https://github.com/vllm-project/vllm-ascend/pull/23015) [#21885](https://github.com/vllm-project/vllm-ascend/pull/21885) [#22346](https://github.com/vllm-project/vllm-ascend/pull/22346) [#22516](https://github.com/vllm-project/vllm-ascend/pull/22516)
+- **MoE and EPLB:** Skipped graph-padding rows in MC2/FusedMC2 MoE dispatch by default (`VLLM_MOE_SKIP_PADDING`, set `0` to disable), fused gating with EPLB expert mapping on A3 and 950DT (improving A3 DeepSeek-V4.1-Flash W4A8 throughput by ~1.2%–2.8%), quantized W8A8 activations before PCP AllGather, and optimized asynchronous EPLB expert mapping and load recording (raising DeepSeek-V4.1-Flash W8A8 A3 output throughput by +7.36%; see [EPLB Guide](feature_guide/expert_parallelism_load_balancer.md)). [#20242](https://github.com/vllm-project/vllm-ascend/pull/20242) [#21587](https://github.com/vllm-project/vllm-ascend/pull/21587) [#22911](https://github.com/vllm-project/vllm-ascend/pull/22911) [#22230](https://github.com/vllm-project/vllm-ascend/pull/22230) [#23316](https://github.com/vllm-project/vllm-ascend/pull/23316)
+- **KV Cache Pool:** Started next-layer prefetch earlier after a layer's load completes and reduced scheduler CPU overhead for long-context Mooncake P/D requests (automatic, no configuration change required). [#23107](https://github.com/vllm-project/vllm-ascend/pull/23107) [#22167](https://github.com/vllm-project/vllm-ascend/pull/22167)
+- **Sparse attention:** Reduced sparse-attention indexing overhead by limiting KV-cache scanning to candidate blocks, and accelerated sparse candidate sorting, trimming, and address preparation. [#21394](https://github.com/vllm-project/vllm-ascend/pull/21394) [#21584](https://github.com/vllm-project/vllm-ascend/pull/21584) [#22316](https://github.com/vllm-project/vllm-ascend/pull/22316)
+
+### Dependencies
+
+- **Upstream vLLM**: v0.34.0.
+- **CANN**: 9.3.0_20261128161700 (pre-installed in the v0.34.0rc1 release images and CANN base images `swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261128161700-*`).
+- **PyTorch / TorchNPU**: 2.10.0 / 2.10.0.post7.
+- **Triton Ascend**: 3.6.0.post2.
+- **mooncake-transfer-engine-npu**: 0.3.14.post1.
+- **flash-linear-attention-npu**: 26.11.0.dev20261126 (install `flash-linear-attention-npu-{a2,a3,a5}==26.11.0.dev20261126` from the Ascend nightly PyPI index `https://repo.huaweicloud.com/ascend/repos/pypi/nightly`).
+- **flash-attn-npu**: 0.6.0.
+- **memfabric-hybrid / memcache-hybrid**: 1.3.1 / 1.3.1.
+- **ray**: >= 2.47.1, <= 2.48.0.
+- **Python**: 3.12 (release image base).
+
+For complete installation commands and package index URLs, see the [Installation Guide](../getting_started/installation.md).
+
+### Deprecation and Configuration Changes
+
+- **Upcoming model deprecations**: The following models will be removed from the actively maintained model set in v0.34.0. Their CI and nightly test coverage will no longer be maintained, and the latest `main` branch will no longer receive model-specific compatibility fixes or feature maintenance. Earlier releases and release candidates that include these models remain available for deployment and custom development:
+    - Qwen3-30B-A3B
+    - Qwen3-32B
+    - Qwen3-235B-A22B
+    - Qwen3.5-27B
+    - Qwen3.5-122B-A10B
+    - Kimi-K2.6
+    - Kimi-K2.7-Code
+    - GLM-5.1
+- Model Runner V1 has been removed; Model Runner V2 is now the only runner. Setting `VLLM_USE_V2_MODEL_RUNNER=0`, `rejection_sampler_config.enable_block_verify` (use `enable_entropy_verify` instead), `additional_config.draft_window_size`, or V1-only speculative methods (`suffix`, `custom_class`, EAGLE `parallel_drafting`) now fails at startup (see [Additional Configuration](configuration/additional_config.md) and [Speculative Decoding](feature_guide/speculative_decoding.md)). [#20097](https://github.com/vllm-project/vllm-ascend/pull/20097) [#22307](https://github.com/vllm-project/vllm-ascend/pull/22307)
+- Dynamic chunk size CPP and its `scheduler_config.profiling_chunk_config` (and legacy top-level `profiling_chunk_config`) option in `--additional-config` have been removed, following the deprecation in v0.32.0 (see [Additional Configuration](configuration/additional_config.md)). [#21310](https://github.com/vllm-project/vllm-ascend/pull/21310)
+- DCP support for GQA/MQA target models has been removed, following the deprecation in v0.32.0. Set `decode_context_parallel_size=1` for GQA/MQA targets; MLA/SFA DCP remains supported (see [Context Parallel Guide](feature_guide/context_parallel.md)). [#21737](https://github.com/vllm-project/vllm-ascend/pull/21737)
+- The legacy `SimpleCPUOffloadConnector` has been removed. Use `OffloadingConnector` for CPU KV offloading and unset `VLLM_USE_SIMPLE_KV_OFFLOAD` if enabled (see [KV Cache CPU Offload Guide](feature_guide/kv_cache_cpu_offload.md)). [#21276](https://github.com/vllm-project/vllm-ascend/pull/21276)
+- AscendStore replaces `consumer_is_to_load` with `enable_lookup` (disabled by default on Decode) and `consumer_is_to_put` with `save_decode_cache` in `kv_connector_extra_config`; the legacy keys now raise an error (see [KV Cache Pool (Ascend Store)](feature_guide/kv_cache_pool_ascend_store.md)). [#22713](https://github.com/vllm-project/vllm-ascend/pull/22713)
+- `quantized_all_reduce_config.min_numel` in `--additional-config` now defaults to `null` instead of `16777216`, selecting per-TP A2 INT8 thresholds (16 MiB at TP=2, 32 MiB at TP=4, 60 MiB at TP=8; lowering A2 TP=8 TTFT by 1.9%–4.7% above the 60 MiB gate) while `mxfp8` keeps its 32 MiB default. An explicit `min_numel` overrides the default and is required when forcing `int8` on 950DT (see [Additional Configuration](configuration/additional_config.md)). [#22085](https://github.com/vllm-project/vllm-ascend/pull/22085)
+- The `disable_padded_drafter_batch` speculative-decoding option has been removed. Delete it from existing `--speculative-config` settings (see [Speculative Decoding](feature_guide/speculative_decoding.md)). [#22198](https://github.com/vllm-project/vllm-ascend/pull/22198)
+- Ascend hybrid caches and AscendStore now apply `--prefix-cache-retention-interval`. Set it to `None` to preserve the previous dense cache-retention behavior; if omitted, the upstream default of `0` applies (see [KV Cache Pool (Ascend Store)](feature_guide/kv_cache_pool_ascend_store.md)). [#21229](https://github.com/vllm-project/vllm-ascend/pull/21229) [#18776](https://github.com/vllm-project/vllm-ascend/pull/18776)
+- `MooncakeConnectorV1` now rejects `kv_role="kv_both"` at startup. Use `kv_producer` on Prefill and `kv_consumer` on Decode (see [P/D Disaggregation](../tutorials/features/pd_disaggregation_mooncake_multi_node.md)). [#21138](https://github.com/vllm-project/vllm-ascend/pull/21138)
+- Mooncake V2 Pull now uses heartbeat renewal to retain KV cache instead of a fixed 480-second timeout. The new `kv_lease_duration` option in `kv_connector_extra_config` defaults to `120` seconds and must match on Prefill and Decode. Use this option instead of `VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT` for Pull KV retention, and upgrade Prefill before Decode (see [P/D Disaggregation](../tutorials/features/pd_disaggregation_mooncake_multi_node.md)). [#21425](https://github.com/vllm-project/vllm-ascend/pull/21425)
+- Mooncake V2 Pull now defaults to `pull_transfer_mode="request"` in `kv_connector_extra_config`, allowing each request to proceed once its own KV transfer completes. Set `pull_transfer_mode="batch"` to restore the previous behavior of waiting for all transfers in a batch to complete (see [P/D Disaggregation](../tutorials/features/pd_disaggregation_mooncake_multi_node.md)). [#20903](https://github.com/vllm-project/vllm-ascend/pull/20903)
+- P/D disaggregation and KV pooling now preserve environment QoS settings when `kv_connector_extra_config.qos_priority` is omitted; set it to `1` to retain the previous implicit P/D priority (values `0`–`7` are accepted; see [P/D Disaggregation](../tutorials/features/pd_disaggregation_mooncake_multi_node.md) and [KV Cache Pool (Ascend Store)](feature_guide/kv_cache_pool_ascend_store.md)). [#22334](https://github.com/vllm-project/vllm-ascend/pull/22334)
+- `mega_moe_max_tokens` in `--additional-config` now defaults to `0`, allowing MegaMoE to calculate its buffer capacity automatically. Explicit positive values still override the default; ordinary MC2 retains its `65536` fallback (see [Additional Configuration](configuration/additional_config.md)). [#18053](https://github.com/vllm-project/vllm-ascend/pull/18053)
+- MiniMax-M2 no longer sets `HCCL_OP_EXPANSION_MODE=AIV` automatically. Set it explicitly when using ACL graph capture. [#22056](https://github.com/vllm-project/vllm-ascend/pull/22056)
+- Added `sparse_kv_offload_config.store_port_base` in `--additional-config` to avoid port conflicts between sparse KV offload services (DP group `i` binds `store_port_base + i`; default remains `8500`; see [Additional Configuration](configuration/additional_config.md)). [#21769](https://github.com/vllm-project/vllm-ascend/pull/21769)
+- When upgrading affected KV Cache Pool deployments using PP, PCP, or shared DCP, update all cache readers and writers together and use an empty pool or a fresh cache namespace (see [KV Cache Pool (Ascend Store)](feature_guide/kv_cache_pool_ascend_store.md)). [#22216](https://github.com/vllm-project/vllm-ascend/pull/22216) [#20856](https://github.com/vllm-project/vllm-ascend/pull/20856)
+
+### Documentation
+
+- Added DeepSeek-V4.1-Flash deployment recipes for A2 and 950DT, updated A3/950DT P/D, proxy, and Memcache KV Cache Pool examples, and added shared host Engram deployment guides. [#21852](https://github.com/vllm-project/vllm-ascend/pull/21852) [#22575](https://github.com/vllm-project/vllm-ascend/pull/22575) [#22727](https://github.com/vllm-project/vllm-ascend/pull/22727) [#23365](https://github.com/vllm-project/vllm-ascend/pull/23365) [#23625](https://github.com/vllm-project/vllm-ascend/pull/23625) [#23670](https://github.com/vllm-project/vllm-ascend/pull/23670) [#24209](https://github.com/vllm-project/vllm-ascend/pull/24209) [#19528](https://github.com/vllm-project/vllm-ascend/pull/19528) [#20612](https://github.com/vllm-project/vllm-ascend/pull/20612)
+- Added MiniMax-M3.1-Flash deployment recipes for A3 and 950DT. Updated A3 P/D and KV Cache Pool serving settings and corrected multi-node network setup instructions. [#22617](https://github.com/vllm-project/vllm-ascend/pull/22617) [#22701](https://github.com/vllm-project/vllm-ascend/pull/22701) [#22739](https://github.com/vllm-project/vllm-ascend/pull/22739)
+- Expanded the Step-5-Preview deployment guide for 950DT with P/D serving, KV Cache Pool, text and image request examples, and accuracy and performance evaluation instructions. [#22975](https://github.com/vllm-project/vllm-ascend/pull/22975)
+- Expanded Qwen3.8-Flash-Next guidance for image input, long-context serving, and KV Cache Pool on A3 and 950DT. Added deployment recipes for A2/A3/950DT and updated P/D examples, runtime requirements, and layerwise KV offloading guidance. [#21692](https://github.com/vllm-project/vllm-ascend/pull/21692) [#21774](https://github.com/vllm-project/vllm-ascend/pull/21774) [#21856](https://github.com/vllm-project/vllm-ascend/pull/21856) [#22454](https://github.com/vllm-project/vllm-ascend/pull/22454) [#23392](https://github.com/vllm-project/vllm-ascend/pull/23392) [#21367](https://github.com/vllm-project/vllm-ascend/pull/21367) [#20949](https://github.com/vllm-project/vllm-ascend/pull/20949)
+- Added the Kimi-K3.1-Pro deployment guide and corrected Kimi-K3.1-Pro image-input configuration, DSpark terminology, and KV Cache Pool capacity descriptions. [#20988](https://github.com/vllm-project/vllm-ascend/pull/20988) [#20878](https://github.com/vllm-project/vllm-ascend/pull/20878) [#22733](https://github.com/vllm-project/vllm-ascend/pull/22733)
+- Added Qwen GDN and Kimi KDA RecoverSSM usage documentation, covering speculative decoding, prefix caching, and Mooncake P/D deployment requirements. [#23006](https://github.com/vllm-project/vllm-ascend/pull/23006) [#21549](https://github.com/vllm-project/vllm-ascend/pull/21549)
+- Added HiSparse KV offloading usage documentation, covering deployment configuration, PCP support, and KV Cache Pool integration. Expanded CPU KV offloading guidance with shared-memory pinning instructions. [#20926](https://github.com/vllm-project/vllm-ascend/pull/20926) [#22062](https://github.com/vllm-project/vllm-ascend/pull/22062) [#21892](https://github.com/vllm-project/vllm-ascend/pull/21892) [#21924](https://github.com/vllm-project/vllm-ascend/pull/21924) [#21101](https://github.com/vllm-project/vllm-ascend/pull/21101)
+- Expanded graph-mode guidance for static-kernel compilation during graph warmup and PIECEWISE execution. [#21373](https://github.com/vllm-project/vllm-ascend/pull/21373) [#21921](https://github.com/vllm-project/vllm-ascend/pull/21921)
+- Added NPU device-selection and Ascend Docker Runtime setup guidance. Expanded Mooncake P/D instructions for network interface selection, 950DT communication configuration, KV retention and transfer settings, and Decode health checks. [#21723](https://github.com/vllm-project/vllm-ascend/pull/21723) [#21712](https://github.com/vllm-project/vllm-ascend/pull/21712) [#23136](https://github.com/vllm-project/vllm-ascend/pull/23136) [#22936](https://github.com/vllm-project/vllm-ascend/pull/22936) [#23021](https://github.com/vllm-project/vllm-ascend/pull/23021) [#21425](https://github.com/vllm-project/vllm-ascend/pull/21425) [#20903](https://github.com/vllm-project/vllm-ascend/pull/20903) [#22557](https://github.com/vllm-project/vllm-ascend/pull/22557)
+- Added Triton operator contribution, Ascend JIT warmup, and dependency version maintenance guides. [#21201](https://github.com/vllm-project/vllm-ascend/pull/21201) [#21136](https://github.com/vllm-project/vllm-ascend/pull/21136)
+
+### Stability and Bug Fixes
+
+- Fixed DeepSeek-V4.1-Flash startup and draft-loading failures involving A2 sparse-indexer builds, Engram, PP, and MXFP8 DSpark. Corrected generation errors, MegaMoE capacity errors, and premature stopping with SWA bounded replay, prefix-cache reuse, layerwise KV pooling, and DSpark speculative decoding. [#23800](https://github.com/vllm-project/vllm-ascend/pull/23800) [#22521](https://github.com/vllm-project/vllm-ascend/pull/22521) [#22823](https://github.com/vllm-project/vllm-ascend/pull/22823) [#21953](https://github.com/vllm-project/vllm-ascend/pull/21953) [#21623](https://github.com/vllm-project/vllm-ascend/pull/21623) [#23017](https://github.com/vllm-project/vllm-ascend/pull/23017) [#21952](https://github.com/vllm-project/vllm-ascend/pull/21952) [#22453](https://github.com/vllm-project/vllm-ascend/pull/22453) [#23776](https://github.com/vllm-project/vllm-ascend/pull/23776) [#22420](https://github.com/vllm-project/vllm-ascend/pull/22420) [#23643](https://github.com/vllm-project/vllm-ascend/pull/23643) [#23193](https://github.com/vllm-project/vllm-ascend/pull/23193) [#23540](https://github.com/vllm-project/vllm-ascend/pull/23540) [#22122](https://github.com/vllm-project/vllm-ascend/pull/22122)
+- Fixed Kimi-K3.1-Pro external prefix-cache misses with DSpark and layerwise AscendStore pooling, shrinking-batch QuantFlashMLA graph replay failures, missing last-stage input embeddings for shared-embedding drafts, and mixed-precision MLA output gate loading. [#22855](https://github.com/vllm-project/vllm-ascend/pull/22855) [#23015](https://github.com/vllm-project/vllm-ascend/pull/23015) [#21675](https://github.com/vllm-project/vllm-ascend/pull/21675) [#21387](https://github.com/vllm-project/vllm-ascend/pull/21387)
+- Fixed Qwen3.8-Flash-Next generation errors during recurrent-state updates and decode graph replay, and MTP crashes with long-context settings. [#22201](https://github.com/vllm-project/vllm-ascend/pull/22201) [#23192](https://github.com/vllm-project/vllm-ascend/pull/23192) [#21362](https://github.com/vllm-project/vllm-ascend/pull/21362)
+- Fixed speculative decoding failures involving draft weight loading, silent QuaRot alignment skips, block-rejection sampling bias, fine-grained LM-head TP, graph padding, and idle DP ranks, plus EAGLE3 prefill stalls with PP and EP. [#17095](https://github.com/vllm-project/vllm-ascend/pull/17095) [#21333](https://github.com/vllm-project/vllm-ascend/pull/21333) [#23439](https://github.com/vllm-project/vllm-ascend/pull/23439) [#23102](https://github.com/vllm-project/vllm-ascend/pull/23102) [#22074](https://github.com/vllm-project/vllm-ascend/pull/22074) [#22156](https://github.com/vllm-project/vllm-ascend/pull/22156) [#22350](https://github.com/vllm-project/vllm-ascend/pull/22350) [#22231](https://github.com/vllm-project/vllm-ascend/pull/22231) [#22752](https://github.com/vllm-project/vllm-ascend/pull/22752)
+- Fixed incorrect outputs after Mooncake/Memcache prefix restores, PCP/DCP hybrid prefix restoration, stale sliding-window cache saves, FP8 indexer writes in large shared cache views, and cross-request cache reuse and PCP padding in sparse KV offloading. [#22488](https://github.com/vllm-project/vllm-ascend/pull/22488) [#23195](https://github.com/vllm-project/vllm-ascend/pull/23195) [#23873](https://github.com/vllm-project/vllm-ascend/pull/23873) [#20810](https://github.com/vllm-project/vllm-ascend/pull/20810) [#20853](https://github.com/vllm-project/vllm-ascend/pull/20853) [#23179](https://github.com/vllm-project/vllm-ascend/pull/23179) [#23774](https://github.com/vllm-project/vllm-ascend/pull/23774) [#20914](https://github.com/vllm-project/vllm-ascend/pull/20914) [#23442](https://github.com/vllm-project/vllm-ascend/pull/23442) [#24187](https://github.com/vllm-project/vllm-ascend/pull/24187)
+- Fixed KV Cache Pool startup hangs, C8-MXFP/Mamba initialization failures, missed or unreadable layerwise prefixes, and incomplete cross-stage cache transfers and cache-availability notifications. [#22216](https://github.com/vllm-project/vllm-ascend/pull/22216) [#22394](https://github.com/vllm-project/vllm-ascend/pull/22394) [#21575](https://github.com/vllm-project/vllm-ascend/pull/21575) [#22514](https://github.com/vllm-project/vllm-ascend/pull/22514) [#20538](https://github.com/vllm-project/vllm-ascend/pull/20538) [#23067](https://github.com/vllm-project/vllm-ascend/pull/23067) [#21683](https://github.com/vllm-project/vllm-ascend/pull/21683) [#22834](https://github.com/vllm-project/vllm-ascend/pull/22834)
+- Fixed Mooncake KV routing and cache conversion with DCP/PP and MultiConnector, incorrect sliding-window continuations, and dropped streaming responses in the P/D proxy. [#22599](https://github.com/vllm-project/vllm-ascend/pull/22599) [#18476](https://github.com/vllm-project/vllm-ascend/pull/18476) [#21690](https://github.com/vllm-project/vllm-ascend/pull/21690) [#22270](https://github.com/vllm-project/vllm-ascend/pull/22270) [#22787](https://github.com/vllm-project/vllm-ascend/pull/22787)
+- Fixed async prefill stalls after long prefix-cache hits, multimodal startup and request failures, and fine-grained embedding TP hangs with idle DP ranks. [#21107](https://github.com/vllm-project/vllm-ascend/pull/21107) [#22530](https://github.com/vllm-project/vllm-ascend/pull/22530) [#22206](https://github.com/vllm-project/vllm-ascend/pull/22206) [#22542](https://github.com/vllm-project/vllm-ascend/pull/22542) [#22200](https://github.com/vllm-project/vllm-ascend/pull/22200)
+- Fixed MiniMax-M3 vision-encoder compilation and SparseFlashMLA metadata failures. Corrected batch-invariant initialization, ACL graph capture, and RMSNorm execution. [#19129](https://github.com/vllm-project/vllm-ascend/pull/19129) [#21588](https://github.com/vllm-project/vllm-ascend/pull/21588) [#22383](https://github.com/vllm-project/vllm-ascend/pull/22383) [#21527](https://github.com/vllm-project/vllm-ascend/pull/21527) [#21176](https://github.com/vllm-project/vllm-ascend/pull/21176) [#21057](https://github.com/vllm-project/vllm-ascend/pull/21057)
+- Fixed W4A8-MXFP loading under TP, quantized MoE router-gate startup failures, and EPLB transfers of NZ-formatted quantized weights. [#21399](https://github.com/vllm-project/vllm-ascend/pull/21399) [#23230](https://github.com/vllm-project/vllm-ascend/pull/23230) [#21316](https://github.com/vllm-project/vllm-ascend/pull/21316)
+- Fixed PCP/DP device assignment, unintended NPU initialization outside `--device-ids`, worker health check NPU card mapping, operator loading for non-root users, and API server log-directory handling. [#23428](https://github.com/vllm-project/vllm-ascend/pull/23428) [#22495](https://github.com/vllm-project/vllm-ascend/pull/22495) [#23272](https://github.com/vllm-project/vllm-ascend/pull/23272) [#21887](https://github.com/vllm-project/vllm-ascend/pull/21887) [#22482](https://github.com/vllm-project/vllm-ascend/pull/22482)
+
+## v0.32.0rc1 - 2026.11.10
+
+This is the first release candidate of vLLM Ascend v0.32.0, aligned with upstream vLLM v0.32.0. This release introduces support for **MiniMax-M3.1-Flash** and **Qwen3.8-Flash-Next**, and adds optimizations for **DeepSeek V4.1-Flash** and **GLM-5.3-Flash**. It also improves context parallelism, speculative decoding, and KV Cache management. The hardware and deployment scope below summarizes the configurations documented in each model guide; it does not claim validation for other model and hardware combinations. Please follow the [official documentation](https://docs.vllm.ai/projects/ascend/en/v0.32.0rc/) to get started.
+
+| Model | Hardware | Supported Features |
+| --- | --- | --- |
+| MiniMax-M3.1-Flash | A3 Products, 950DT Products | W8A8 on A3 and MXFP8 on 950DT; text, image, and video inference; DSpark speculative decoding; single-node and multi-node P/D deployment; KV Cache Pool and text-only 1M-context deployment on A3. |
+| Qwen3.8-Flash-Next | A2 Products, A3 Products, 950DT Products | W8A8 with MTP speculative decoding; W4A8/W4A8-MXFP deployment configurations; QSA and GDN attention; multimodal inference, function calling, and reasoning parsing; single-node TP8, colocated serving, P/D disaggregation, and MemCache-based KV Cache Pool deployment guides. |
+| DeepSeek-V4.1-Flash | A2 Products, A3 Products, 950DT Products | W8A8 with DSpark speculative decoding and SWA bounded replay; single-node and multi-node deployments, including P/D disaggregation and KV Cache Pool integration. |
+| GLM-5.3-Flash | A2 Products, A3 Products, 950DT Products | W8A8 on A2/A3 and W8A8-MXFP8 on 950DT; text, image, and video inference; MTP speculative decoding; single-node and multi-node P/D deployment with KV Cache Pool support. |
+
+### Highlights
+
+- **MiniMax-M3.1-Flash:** Added support for MiniMax-M3.1-Flash on A3 and 950DT, including W8A8/MXFP8 deployment configurations, single-node and P/D disaggregated inference, native DSpark speculative decoding, and optional FlashAttention-3 execution on A3. Improved MXFP8 MoE quantization correctness, reasoning behavior, and multimodal execution stability. [#19723](https://github.com/vllm-project/vllm-ascend/pull/19723) [#20067](https://github.com/vllm-project/vllm-ascend/pull/20067) [#20691](https://github.com/vllm-project/vllm-ascend/pull/20691) [#20120](https://github.com/vllm-project/vllm-ascend/pull/20120) [#20468](https://github.com/vllm-project/vllm-ascend/pull/20468) [#20445](https://github.com/vllm-project/vllm-ascend/pull/20445) [#20935](https://github.com/vllm-project/vllm-ascend/pull/20935)
+- **Qwen3.8-Flash-Next:** Enabled pipeline and sequence parallelism with correct stage-local QSA/GDN/PLE cache management; optimized long-context prefill attention and reduced CPU synchronization overhead; added PLE embedding sharding and INT8 quantization support; and fixed MTP draft execution and MegaMoE communication issues. [#20443](https://github.com/vllm-project/vllm-ascend/pull/20443) [#20467](https://github.com/vllm-project/vllm-ascend/pull/20467) [#20444](https://github.com/vllm-project/vllm-ascend/pull/20444) [#20516](https://github.com/vllm-project/vllm-ascend/pull/20516) [#20548](https://github.com/vllm-project/vllm-ascend/pull/20548) [#20597](https://github.com/vllm-project/vllm-ascend/pull/20597) [#20502](https://github.com/vllm-project/vllm-ascend/pull/20502)
+- **GLM-5.3-Flash:** Improved PCP correctness and compatibility with `torch.compile`, including fixes for KPool query alignment, decode replication, and packed KV-cache layouts. Enabled static-kernel compilation, optimized KDA RecoverSSM state updates, and added optional FP8 KeyPool Lightning Indexer cache support. [#20473](https://github.com/vllm-project/vllm-ascend/pull/20473) [#20513](https://github.com/vllm-project/vllm-ascend/pull/20513) [#20503](https://github.com/vllm-project/vllm-ascend/pull/20503) [#20524](https://github.com/vllm-project/vllm-ascend/pull/20524) [#20447](https://github.com/vllm-project/vllm-ascend/pull/20447)
+- **DeepSeek-V4.1-Flash:** Added Ascend 950DT model execution support, enhanced encoder/decoder SWA bounded replay, and enabled `torch.compile` for the model backbone. On A3, optimized QuantLightningIndexer (QLI) Top-K merging and vector operations to reduce sorting, data movement, and workspace overhead. [#17927](https://github.com/vllm-project/vllm-ascend/pull/17927) [#18081](https://github.com/vllm-project/vllm-ascend/pull/18081) [#17496](https://github.com/vllm-project/vllm-ascend/pull/17496) [#17742](https://github.com/vllm-project/vllm-ascend/pull/17742) [#18936](https://github.com/vllm-project/vllm-ascend/pull/18936) [#20441](https://github.com/vllm-project/vllm-ascend/pull/20441)
+- **Attention kernels:** Optimized INT8 Quantized Sparse Flash Attention (QSFA) on A2/A3 by eliminating redundant no-RoPE computation, improving sparse KV gathering and address caching, and reducing data movement overhead. Improved SFA correctness and performance on A2/A3 and 950DT by initializing padded TND output rows directly in the kernel and removing redundant per-layer output masking. [#20584](https://github.com/vllm-project/vllm-ascend/pull/20584) [#20578](https://github.com/vllm-project/vllm-ascend/pull/20578)
+- **KV Cache and Transfer:** Improved the correctness and reliability of layerwise MLA KV-cache transfers by synchronizing external KV loading with attention execution and enabling subsequent layer prefetching. Added optional FP8 Lightning Indexer key-cache support for GLM-5.3-Flash CANN KeyPool on 950DT to reduce cache memory consumption. [#20477](https://github.com/vllm-project/vllm-ascend/pull/20477) [#20447](https://github.com/vllm-project/vllm-ascend/pull/20447)
+- **Quantization and MoE:** Added ModelSlim W4A8 dynamic Linear support with INT4 weights and per-token INT8 activation quantization. Improved quantized inference correctness by fixing MXFP packed-store tail masking. Extended MegaMoE support for Qwen3.8-Flash-Next on 950DT with 2560-dimensional hidden states, corrected communication routing for unquantized MTP drafts, and unified MegaMoE configuration validation across A3 and 950DT. [#20507](https://github.com/vllm-project/vllm-ascend/pull/20507) [#20540](https://github.com/vllm-project/vllm-ascend/pull/20540) [#20502](https://github.com/vllm-project/vllm-ascend/pull/20502) [#20506](https://github.com/vllm-project/vllm-ascend/pull/20506)
+
+### Features
+
+- Made Model Runner V2 the default execution path for supported Ascend configurations and expanded compatibility with encoder-only, encoder-decoder, pooling, and hybrid-encoder models. [#17681](https://github.com/vllm-project/vllm-ascend/pull/17681) [#19159](https://github.com/vllm-project/vllm-ascend/pull/19159) [#18995](https://github.com/vllm-project/vllm-ascend/pull/18995) [#20710](https://github.com/vllm-project/vllm-ascend/pull/20710)
+- Expanded Model Runner V2 speculative decoding with draft-model execution, block verification, N-gram NPU acceleration, MultiModuleMTPSpeculator support, and Gemma4 MTP compatibility. [#19364](https://github.com/vllm-project/vllm-ascend/pull/19364) [#19138](https://github.com/vllm-project/vllm-ascend/pull/19138) [#18061](https://github.com/vllm-project/vllm-ascend/pull/18061) [#19296](https://github.com/vllm-project/vllm-ascend/pull/19296) [#17492](https://github.com/vllm-project/vllm-ascend/pull/17492)
+- Extended DeepSeek-V4.1-Flash context parallelism with SWA bounded replay across PCP and DP configurations, reducing redundant decoder replay computation during long-context prefill. [#19321](https://github.com/vllm-project/vllm-ascend/pull/19321) [#20210](https://github.com/vllm-project/vllm-ascend/pull/20210)
+- Added GLM-5.3-Flash KDA RecoverSSM support with recurrent-state verification and recovery, and extended compatibility with prefix caching, PCP, and AscendStore cache reuse. [#20128](https://github.com/vllm-project/vllm-ascend/pull/20128) [#20131](https://github.com/vllm-project/vllm-ascend/pull/20131) [#20369](https://github.com/vllm-project/vllm-ascend/pull/20369) [#21059](https://github.com/vllm-project/vllm-ascend/pull/21059)
+- Enabled torch.compile for the GLM-5.3-Flash backbone and MTP draft model, improving compatibility with compiled and graph-based inference execution. [#19076](https://github.com/vllm-project/vllm-ascend/pull/19076)
+- Expanded Qwen3.8-Flash-Next with pipeline and sequence parallelism, PLE embedding sharding, INT8 quantization, and optional CPU offloading to improve distributed inference and memory efficiency. [#20443](https://github.com/vllm-project/vllm-ascend/pull/20443) [#20516](https://github.com/vllm-project/vllm-ascend/pull/20516) [#20548](https://github.com/vllm-project/vllm-ascend/pull/20548) [#20560](https://github.com/vllm-project/vllm-ascend/pull/20560)
+- Added Ascend-optimized Triton PLE convolution paths for Qwen3.8-Flash-Next prefill, decode, and speculative execution, and optimized QSA indexing and attention preprocessing. [#20344](https://github.com/vllm-project/vllm-ascend/pull/20344) [#20642](https://github.com/vllm-project/vllm-ascend/pull/20642) [#21104](https://github.com/vllm-project/vllm-ascend/pull/21104) [#20499](https://github.com/vllm-project/vllm-ascend/pull/20499) [#20699](https://github.com/vllm-project/vllm-ascend/pull/20699)
+- Expanded Mooncake layerwise KV-cache transfer with component-aware cache handling, improving compatibility with hybrid attention, recurrent states, and distributed Prefill-Decode configurations. [#20625](https://github.com/vllm-project/vllm-ascend/pull/20625)
+- Extended AscendStore KV Cache Pool with Qwen3.8 hybrid-cache pooling, GLM RecoverSSM prefix reuse, and optional Mooncake SSD-to-DRAM prefetching. [#20261](https://github.com/vllm-project/vllm-ascend/pull/20261) [#21059](https://github.com/vllm-project/vllm-ascend/pull/21059) [#19472](https://github.com/vllm-project/vllm-ascend/pull/19472)
+- Added optional Prefill session affinity to improve prefix-cache reuse across multi-turn requests in distributed deployments. [#19708](https://github.com/vllm-project/vllm-ascend/pull/19708)
+- Expanded quantization and expert load balancing support with ModelSlim W4A8 Dynamic Linear and EPLB compatibility for W4A8-MXFP and W8A8-MXFP8 MoE models. [#20507](https://github.com/vllm-project/vllm-ascend/pull/20507) [#20713](https://github.com/vllm-project/vllm-ascend/pull/20713) [#20847](https://github.com/vllm-project/vllm-ascend/pull/20847)
+- Expanded MiniMax speculative decoding with native DSpark draft support for MiniMax-M3.1-Flash and FlashAttention execution for compatible MiniMax-M3 draft configurations on Ascend 950DT. [#20691](https://github.com/vllm-project/vllm-ascend/pull/20691) [#19537](https://github.com/vllm-project/vllm-ascend/pull/19537)
+
+### Performance
+
+- Improved Qwen3.8-Flash-Next long-context prefill performance by automatically selecting the appropriate attention kernel based on context length, reducing unnecessary computation. [#20467](https://github.com/vllm-project/vllm-ascend/pull/20467)
+- Reduced Qwen3.8-Flash-Next CPU-NPU synchronization overhead by eliminating unnecessary token-count transfers and CPU-side updates in supported Model Runner V2 configurations. [#20444](https://github.com/vllm-project/vllm-ascend/pull/20444)
+- Optimized Model Runner V2 UVA buffer management to reduce CPU tracking overhead and improve asynchronous memory transfers, accelerating request preparation for long prompts. [#20542](https://github.com/vllm-project/vllm-ascend/pull/20542)
+- Optimized DeepSeek-V4.1-Flash QuantLightningIndexer (QLI) on A2/A3 by reducing redundant Top-K sorting, merging, and data movement to improve sparse attention indexing efficiency. [#20441](https://github.com/vllm-project/vllm-ascend/pull/20441)
+- Improved INT8 Quantized Sparse Flash Attention (QSFA) performance on A2/A3 by eliminating unnecessary no-RoPE computation and optimizing sparse KV-cache access and data preparation. [#20584](https://github.com/vllm-project/vllm-ascend/pull/20584)
+- Improved GLM-5.3-Flash attention correctness and performance on A2/A3 and 950DT by initializing padded outputs directly in the kernel and eliminating redundant output masking. [#20578](https://github.com/vllm-project/vllm-ascend/pull/20578)
+- Optimized GLM-5.3-Flash KDA RecoverSSM state updates on 950DT by reducing memory-write overhead and improving recurrent-state processing efficiency. [#20524](https://github.com/vllm-project/vllm-ascend/pull/20524)
+
+### Dependencies
+
+- **Upstream vLLM**: v0.32.0.
+- **CANN**: 9.2.1.
+- **PyTorch / TorchNPU**: 2.10.0 / 2.10.0.post7.
+- **Triton Ascend**: 3.6.0.post2 for A2, A3, and Ascend 950; Triton Ascend is not supported on Atlas 300I DUO.
+- **mooncake-transfer-engine-npu**: 0.3.14.rc1.
+- **flash-linear-attention-npu**: v26.9.1-release.
+- **memfabric-hybrid / memcache-hybrid**: 1.3.0 / 1.3.0.
+- **ray**: >= 2.47.1, <= 2.48.0.
+- **Python**: 3.12 (release image base).
+
+### Deprecation and Configuration Changes
+
+- Model Runner V2 is now the default when `VLLM_USE_V2_MODEL_RUNNER` is unset, with automatic fallback to Model Runner V1 for unsupported configurations. Users can explicitly select Model Runner V1 or V2 by setting `VLLM_USE_V2_MODEL_RUNNER=0` or `VLLM_USE_V2_MODEL_RUNNER=1`, respectively. [#17681](https://github.com/vllm-project/vllm-ascend/pull/17681)
+- Added optional CPU offloading for Qwen3.8-Flash-Next PLE embedding tables through `--engram-config` to reduce NPU memory usage. Offloading is disabled by default, with automatic fallback to private host memory when cross-node sharing is unavailable. [#20560](https://github.com/vllm-project/vllm-ascend/pull/20560)
+- Added optional FP8 and INT8 pooled-indexer KV-cache configurations for GLM-5.3-Flash through `attention_config.indexer_kv_dtype`, while retaining BF16 as the default. FP8 is supported on 950DT, while INT8 is restricted to A3. [#20447](https://github.com/vllm-project/vllm-ascend/pull/20447) [#20601](https://github.com/vllm-project/vllm-ascend/pull/20601)
+- Dynamic chunk size Chunked Pipeline Parallelism (CPP) is deprecated as of v0.32.0 and has entered the sunset process. In modern sparse and linear attention models, dynamic chunking provides negligible benefit while introducing significant scheduling and profiling maintenance overhead. See [RFC #21304](https://github.com/vllm-project/vllm-ascend/issues/21304) for details and migration guidance.
+- Decode Context Parallelism (DCP) for GQA models is deprecated as of v0.32.0 and has entered the sunset process. GQA models naturally shard KV heads across TP ranks and rarely require multi-node KV sharding; in speculative decoding, GQA draft models maintain native TP sharding without requiring DCP. See [RFC #21305](https://github.com/vllm-project/vllm-ascend/issues/21305) for details.
+
+### Documentation
+
+- Added MiniMax-M3.1-Flash deployment guide and support matrix for A3, and Ascend 950DT products, covering W8A8/MXFP8 weights, DSpark speculative decoding, single-node serving, and P/D deployment. [#19723](https://github.com/vllm-project/vllm-ascend/pull/19723)
+- Updated DeepSeek V4.1-Flash A2 deployment guidance and removed obsolete MTP deployment examples from the DeepSeek V4-Flash tutorial, retaining the supported DSpark serving configurations. [#20292](https://github.com/vllm-project/vllm-ascend/pull/20292) [#20323](https://github.com/vllm-project/vllm-ascend/pull/20323)
+- Added GLM KDA RecoverSSM usage documentation, including A3/950DT configurations, execution-mode limitations, and Mooncake P/D requirements, and updated prefix-caching guidance. Corrected GLM deployment examples for expert parallelism, proxy configuration, and P/D serving. [#20134](https://github.com/vllm-project/vllm-ascend/pull/20134) [#20369](https://github.com/vllm-project/vllm-ascend/pull/20369) [#20183](https://github.com/vllm-project/vllm-ascend/pull/20183)
+- Refined Qwen3.5-397B-A17B deployment guidance with corrected MTP checkpoint names, Docker shared-memory settings, and evaluation instructions. Improved AISBench accuracy-evaluation documentation for Qwen3.5-27B and Qwen3.6-27B. [#20283](https://github.com/vllm-project/vllm-ascend/pull/20283) [#20170](https://github.com/vllm-project/vllm-ascend/pull/20170)
+- Corrected Kimi K3 mixed and P/D deployment configurations, including explicit Model Runner V2 selection and Ascend 950DT memory-utilization settings. [#20379](https://github.com/vllm-project/vllm-ascend/pull/20379)
+- Fixed the Qwen3-30B-A3B tutorial's serving command to use the valid `--served-model-name` option. [#20874](https://github.com/vllm-project/vllm-ascend/pull/20874)
+
+### Stability and Bug Fixes
+
+- Fixed Model Runner V2 speculative decoding issues involving GLM-5.3-Flash, Gemma4, hybrid KV Cache, and PCP graph execution, improving compatibility and execution reliability. [#18931](https://github.com/vllm-project/vllm-ascend/pull/18931) [#19264](https://github.com/vllm-project/vllm-ascend/pull/19264) [#19165](https://github.com/vllm-project/vllm-ascend/pull/19165) [#19192](https://github.com/vllm-project/vllm-ascend/pull/19192)
+- Fixed Model Runner V2 KV Cache initialization failures when handling hybrid cache structures containing non-Tensor components. [#19598](https://github.com/vllm-project/vllm-ascend/pull/19598)
+- Fixed GLM-5.3-Flash PCP execution and compiled prefill issues, improving correctness in distributed attention and mixed prefill/decode workloads. [#20513](https://github.com/vllm-project/vllm-ascend/pull/20513) [#20473](https://github.com/vllm-project/vllm-ascend/pull/20473)
+- Fixed GLM-5.3-Flash RecoverSSM state synchronization and EPLB initialization issues, improving reliability for distributed inference and quantized MoE execution. [#20735](https://github.com/vllm-project/vllm-ascend/pull/20735) [#20720](https://github.com/vllm-project/vllm-ascend/pull/20720)
+- Improved Mooncake and KVPP layerwise KV-cache transfer reliability by fixing loading synchronization, stale transfer plans, physical-block tracking, and segmented data transfers. [#19484](https://github.com/vllm-project/vllm-ascend/pull/19484) [#19785](https://github.com/vllm-project/vllm-ascend/pull/19785) [#19070](https://github.com/vllm-project/vllm-ascend/pull/19070) [#19273](https://github.com/vllm-project/vllm-ascend/pull/19273) [#20477](https://github.com/vllm-project/vllm-ascend/pull/20477)
+- Improved KV Cache Pool and Mooncake recovery by fixing request preemption handling, transfer-engine initialization failures, scheduler hangs, and incomplete request cleanup. [#19693](https://github.com/vllm-project/vllm-ascend/pull/19693) [#19086](https://github.com/vllm-project/vllm-ascend/pull/19086) [#18017](https://github.com/vllm-project/vllm-ascend/pull/18017) [#20605](https://github.com/vllm-project/vllm-ascend/pull/20605)
+- Fixed DeepSeek-V4.1-Flash MLA metadata preparation and quantized projection weight-loading issues, improving compatibility with asynchronous attention execution and MXFP8/INT8 configurations. [#20518](https://github.com/vllm-project/vllm-ascend/pull/20518) [#20689](https://github.com/vllm-project/vllm-ascend/pull/20689)
+- Fixed MLA prefill correctness issues involving RoPE padding and KV-cache reads, and prevented C8 quantization-scale corruption during KV-cache transfers. [#18798](https://github.com/vllm-project/vllm-ascend/pull/18798) [#19064](https://github.com/vllm-project/vllm-ascend/pull/19064)
+- Fixed compilation and graph initialization issues involving BF16 SwiGLU, GBSA static-kernel selection, and cached graph loading, improving compatibility with Triton Ascend 3.6.0. [#19519](https://github.com/vllm-project/vllm-ascend/pull/19519) [#19317](https://github.com/vllm-project/vllm-ascend/pull/19317) [#19177](https://github.com/vllm-project/vllm-ascend/pull/19177)
+- Fixed attention kernel execution issues involving QSFA static kernels, non-Triton RoPE compatibility, and Qwen PLE prefill compilation on supported Ascend hardware. [#20662](https://github.com/vllm-project/vllm-ascend/pull/20662) [#20770](https://github.com/vllm-project/vllm-ascend/pull/20770) [#20680](https://github.com/vllm-project/vllm-ascend/pull/20680)
+- Fixed shared KV Cache memory allocation and Mamba prefix-cache consistency issues across Step-3.5/3.7, GLM-Next, and hybrid recurrent-attention models. [#19558](https://github.com/vllm-project/vllm-ascend/pull/19558) [#19457](https://github.com/vllm-project/vllm-ascend/pull/19457) [#20942](https://github.com/vllm-project/vllm-ascend/pull/20942)
+- Improved MoE and EPLB stability by fixing expert-weight transfers, routing consistency, worker initialization, and communication selection under pipeline parallelism. [#18425](https://github.com/vllm-project/vllm-ascend/pull/18425) [#18502](https://github.com/vllm-project/vllm-ascend/pull/18502) [#18878](https://github.com/vllm-project/vllm-ascend/pull/18878) [#19073](https://github.com/vllm-project/vllm-ascend/pull/19073) [#20711](https://github.com/vllm-project/vllm-ascend/pull/20711) [#20490](https://github.com/vllm-project/vllm-ascend/pull/20490)
+- Fixed MegaMoE configuration validation and MiniMax FlashAttention-3 initialization issues, improving compatibility and startup reliability across supported Ascend configurations. [#20506](https://github.com/vllm-project/vllm-ascend/pull/20506) [#20935](https://github.com/vllm-project/vllm-ascend/pull/20935)
+
+### Known Issues
+
+- In v0.32.0rc1, Qwen2-Audio-7B-Instruct fails to initialize because CANN/OPP has no supported `Conv2D` kernel for its audio processing path. [#21487](https://github.com/vllm-project/vllm-ascend/issues/21487)
+- In A3 pooling P/D deployments with GLM-5.3-Flash W8A8, prolonged stress tests may hit a RecoverSSM speculative metadata staging error that terminates the D-node EngineCore and stalls the service; the root cause is unconfirmed. [#21486](https://github.com/vllm-project/vllm-ascend/issues/21486)
+- On 950DT, D-node throughput for GLM-5.3-Flash pooling P/D workloads with multiple prefixes can be up to approximately 50% lower than in v0.30.0; the root cause is under investigation. [#21485](https://github.com/vllm-project/vllm-ascend/issues/21485)
+
 ## v0.30.0 - 2026.10.29
 
 This is the stable release of vLLM Ascend v0.30.0, built on the v0.29 release line and aligned with upstream vLLM v0.30.0 via the main2main pipeline. Building on v0.30.0rc1, this release integrates FlashMLA decode with DCP and DSpark, extends KV Pool layerwise pooling and PCP speculative decoding, hardens EPLB for the new quantization formats, and fixes the stability issues across attention, MoE, KV transfer, and Model Runner V2 execution reported during the RC cycle. It still focuses on the flagship models: **DeepSeek V4.1**, **GLM-5.3**, **GLM-5.3-Flash**, **Qwen3.8-27B**, **DeepSeek V4-Flash/Pro**, **Kimi K3**. Model or hardware combinations outside the scope declared in v0.30.0 are not part of the release claims. Please follow the [official documentation](https://docs.vllm.ai/projects/ascend/en/v0.30.0/) to get started.
@@ -49,7 +259,7 @@ PR references marked with **†** were merged into the v0.30.0 release branch be
 - Preserved the GLM V1 SP token layout through PP and DSA-CP. [#18929](https://github.com/vllm-project/vllm-ascend/pull/18929) [#18671](https://github.com/vllm-project/vllm-ascend/pull/18671)
 - Reduced KV Pool lookup and reachable-mask overhead, cached layer-invariant masked block runs across layers, and skipped invisible KPool page-table loads. [#18837](https://github.com/vllm-project/vllm-ascend/pull/18837) [#18245](https://github.com/vllm-project/vllm-ascend/pull/18245) [#18576](https://github.com/vllm-project/vllm-ascend/pull/18576)
 - Used BF16 router GEMM with FP32 accumulation and fused shared W8A8 MXFP activation quantization in MoE. [#18820](https://github.com/vllm-project/vllm-ascend/pull/18820) [#18678](https://github.com/vllm-project/vllm-ascend/pull/18678)
-- Enabled fused MiniMax sparse prepare through 256K tokens and fused MiniMax-M3 A3 index TopK helpers. [#18660](https://github.com/vllm-project/vllm-ascend/pull/18660) [#18323](https://github.com/vllm-project/vllm-ascend/pull/18323)
+- Enabled fused MiniMax sparse prepare through 256k tokens and fused MiniMax-M3 A3 index TopK helpers. [#18660](https://github.com/vllm-project/vllm-ascend/pull/18660) [#18323](https://github.com/vllm-project/vllm-ascend/pull/18323)
 - Reduced QKV layout copies for FLA attention, and offloaded Qwen3.5-VL image preprocessing to the NPU. [#18727](https://github.com/vllm-project/vllm-ascend/pull/18727) [#18443](https://github.com/vllm-project/vllm-ascend/pull/18443)
 - Used activation exchange for PCP decode O projection in DSA, and optimized the hc_pre kernels. [#18537](https://github.com/vllm-project/vllm-ascend/pull/18537) [#18347](https://github.com/vllm-project/vllm-ascend/pull/18347)
 
@@ -58,7 +268,7 @@ PR references marked with **†** were merged into the v0.30.0 release branch be
 - **Upstream vLLM**: v0.30.0.
 - **CANN**: 9.2.1.
 - **PyTorch / torch_npu**: 2.10.0 / 2.10.0.post7.
-- **Triton Ascend**: 3.6.0.post2 for A2, A3, and Ascend 950; Triton Ascend is not supported on Atlas 300I DUO.
+- **Triton Ascend**: 3.6.0.post2 for A2, A3, and Ascend 950; Triton Ascend is not supported on Atlas 300I Duo.
 - **mooncake-transfer-engine-npu**: 0.3.14-rc1.
 - **flash-linear-attention-npu**: v26.9.1-release.
 - **memfabric-hybrid / memcache-hybrid**: 1.3.0 / 1.3.0.
@@ -76,7 +286,7 @@ PR references marked with **†** were merged into the v0.30.0 release branch be
 ### Documentation
 
 - Updated model deployment guides: GLM-5.3 and GLM-5.3-Flash deployment/evaluation and A2 PD configuration, DeepSeek-V4.1-Flash A2 PD and KV Cache Pool, DeepSeek V4 TurboQuant serving options and KV cache options, MiniMax-M3 deployment, tuning, and 1M PD deployment, Kimi-K3 guide migration, Gemma4 quantized deployment, and SigLIP2 tutorial paths. [#18275](https://github.com/vllm-project/vllm-ascend/pull/18275) [#18358](https://github.com/vllm-project/vllm-ascend/pull/18358) [#18829](https://github.com/vllm-project/vllm-ascend/pull/18829) [#18880](https://github.com/vllm-project/vllm-ascend/pull/18880) [#18588](https://github.com/vllm-project/vllm-ascend/pull/18588) [#18530](https://github.com/vllm-project/vllm-ascend/pull/18530) [#18430](https://github.com/vllm-project/vllm-ascend/pull/18430) [#18661](https://github.com/vllm-project/vllm-ascend/pull/18661) [#18574](https://github.com/vllm-project/vllm-ascend/pull/18574) [#18581](https://github.com/vllm-project/vllm-ascend/pull/18581) [#18453](https://github.com/vllm-project/vllm-ascend/pull/18453) [#19121](https://github.com/vllm-project/vllm-ascend/pull/19121) [#18463](https://github.com/vllm-project/vllm-ascend/pull/18463) [#18835](https://github.com/vllm-project/vllm-ascend/pull/18835) [#18690](https://github.com/vllm-project/vllm-ascend/pull/18690) [#18480](https://github.com/vllm-project/vllm-ascend/pull/18480)
-- Documented platform features: PCP execution and DCP integration, KVPP supported combinations, the Fine-grained TP guide, MooncakeConnectorV2 features and deployment, Mooncake timeout tuning, Atlas 850/850E/950 SuperPod PD configuration, Qwen3.5 batch invariance, TurboQuant context-parallelism limitation, hardware and redundant expert constraints, sparse KV offload, and DeepSeek V4.1 Memcache pooling. [#18856](https://github.com/vllm-project/vllm-ascend/pull/18856) [#18737](https://github.com/vllm-project/vllm-ascend/pull/18737) [#18702](https://github.com/vllm-project/vllm-ascend/pull/18702) [#18778](https://github.com/vllm-project/vllm-ascend/pull/18778) [#18409](https://github.com/vllm-project/vllm-ascend/pull/18409) [#18562](https://github.com/vllm-project/vllm-ascend/pull/18562) [#18455](https://github.com/vllm-project/vllm-ascend/pull/18455) [#18177](https://github.com/vllm-project/vllm-ascend/pull/18177) [#18570](https://github.com/vllm-project/vllm-ascend/pull/18570) [#18937](https://github.com/vllm-project/vllm-ascend/pull/18937) [#18888](https://github.com/vllm-project/vllm-ascend/pull/18888) [#19014](https://github.com/vllm-project/vllm-ascend/pull/19014) [#18342](https://github.com/vllm-project/vllm-ascend/pull/18342)
+- Documented platform features: PCP execution and DCP integration, KVPP supported combinations, the Fine-grained TP guide, MooncakeConnectorV2 features and deployment, Mooncake timeout tuning, 950PR&950DT Products PD configuration, Qwen3.5 batch invariance, TurboQuant context-parallelism limitation, hardware and redundant expert constraints, sparse KV offload, and DeepSeek V4.1 Memcache pooling. [#18856](https://github.com/vllm-project/vllm-ascend/pull/18856) [#18737](https://github.com/vllm-project/vllm-ascend/pull/18737) [#18702](https://github.com/vllm-project/vllm-ascend/pull/18702) [#18778](https://github.com/vllm-project/vllm-ascend/pull/18778) [#18409](https://github.com/vllm-project/vllm-ascend/pull/18409) [#18562](https://github.com/vllm-project/vllm-ascend/pull/18562) [#18455](https://github.com/vllm-project/vllm-ascend/pull/18455) [#18177](https://github.com/vllm-project/vllm-ascend/pull/18177) [#18570](https://github.com/vllm-project/vllm-ascend/pull/18570) [#18937](https://github.com/vllm-project/vllm-ascend/pull/18937) [#18888](https://github.com/vllm-project/vllm-ascend/pull/18888) [#19014](https://github.com/vllm-project/vllm-ascend/pull/19014) [#18342](https://github.com/vllm-project/vllm-ascend/pull/18342)
 - Clarified GLM-5 discontinuation and GLM-5.1 deployment examples, corrected the Ascend HDK and image versions, removed the jemalloc usage guidance, and updated documentation versions and translations. [#18553](https://github.com/vllm-project/vllm-ascend/pull/18553) [#18467](https://github.com/vllm-project/vllm-ascend/pull/18467) [#18380](https://github.com/vllm-project/vllm-ascend/pull/18380) [#18414](https://github.com/vllm-project/vllm-ascend/pull/18414) [#18681](https://github.com/vllm-project/vllm-ascend/pull/18681) [#18925](https://github.com/vllm-project/vllm-ascend/pull/18925) [#18563](https://github.com/vllm-project/vllm-ascend/pull/18563) [#18482](https://github.com/vllm-project/vllm-ascend/pull/18482) [#19018](https://github.com/vllm-project/vllm-ascend/pull/19018)
 
 ### Stability and Bug Fixes
@@ -94,8 +304,8 @@ PR references marked with **†** were merged into the v0.30.0 release branch be
 
 - We still use MRV1 by default in this version, and some models need to be switched to MRV2 for support. For specific information, please refer to the [model tutorial](https://docs.vllm.ai/projects/ascend/en/v0.30.0/tutorials/models/index.html). The main branch has been switched to use MRV2 by default.
 - Gemma-4-E4B-it model fail because of attention op issue. [#19559](https://github.com/vllm-project/vllm-ascend/issues/19559)
-- KV pooling with mooncake backend doesn't support SSD offload case on RoCE networking, because [kvcache-al/Mooncake#4756](https://github.com/kvcache-ai/Mooncake/pull/4756) was not merged into current Mooncake version. [#19707](https://github.com/vllm-project/vllm-ascend/issues/19707)
-- When layerwise KV pooling with mooncake backend and SSD offload + pipeline parallel, we can't hit kvcache on SSD because of [kvcache-al/Mooncake#3658](https://github.com/kvcache-ai/Mooncake/pull/3658), and the bugfix pr [kvcache-al/Mooncake#3916](https://github.com/kvcache-ai/Mooncake/pull/3916) was not merged into current Mooncake version. [#20151](https://github.com/vllm-project/vllm-ascend/issues/20151)
+- KV pooling with mooncake backend doesn't support SSD offload case on RoCE networking, because [kvcache-ai/Mooncake#4756](https://github.com/kvcache-ai/Mooncake/pull/4756) was not merged into current Mooncake version. [#19707](https://github.com/vllm-project/vllm-ascend/issues/19707)
+- When layerwise KV pooling with mooncake backend and SSD offload + pipeline parallel, we can't hit kvcache on SSD because of [kvcache-ai/Mooncake#3658](https://github.com/kvcache-ai/Mooncake/pull/3658), and the bugfix pr [kvcache-ai/Mooncake#3916](https://github.com/kvcache-ai/Mooncake/pull/3916) was not merged into current Mooncake version. [#20151](https://github.com/vllm-project/vllm-ascend/issues/20151)
 - When enabling structured output, GLM5.3 model's output can't be aligned with vLLM v0.30.0, because [vllm-project/vllm#56994](https://github.com/vllm-project/vllm/pull/56994) was not merged into vLLM v0.30.0, and it will be aligned with vLLM in the next version. [#20173](https://github.com/vllm-project/vllm-ascend/issues/20173)
 - Some w4 quantifications weights(published by Eco-Tech, like [GLM-5.3-w4a4c8-mxfp4](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-w4a4c8-mxfp4), [Qwen3.6-35B-A3B-w4a8-mxfp](https://www.modelscope.cn/models/Eco-Tech/Qwen3.6-35B-A3B-w4a8-mxfp)) are slightly lower than the accuracy reported in the paper on certain datasets. If these weights are to be used, please conduct accuracy verification and ensure that the accuracy is acceptable.
 
@@ -164,11 +374,11 @@ This is vLLM Ascend v0.30.0rc1, a model-focused release built on the v0.29 relea
 | DeepSeek V4.1 | Atlas 800I A3, Atlas 800I A2 | W8A8 serving; Model Runner V2 execution, TurboQuant INT4 KV cache, torch.compile, P/D deployment |
 | GLM-5.3 | Atlas 800I A3 (128GB x 8), Atlas 800I A2 | W8A8C8 multi-node serving; sparse SFA C8 packed KV cache, speculative decoding (DSpark) |
 | GLM-5.3-Flash | Atlas 800I A3 (128GB x 8), Atlas 800I A2 | W8A8 on A3/A2; P/D disaggregation and KV Cache Pool deployment |
-| Qwen3.8-27B | Atlas 800I A3, Atlas 800I A2, Atlas 300I DUO (W8A8-310P) | BF16 and W8A8; hybrid linear-attention serving with non-contiguous KV cache |
+| Qwen3.8-27B | Atlas 800I A3, Atlas 800I A2, Atlas 300I Duo (W8A8-310P) | BF16 and W8A8; hybrid linear-attention serving with non-contiguous KV cache |
 
 ### Performance
 
-- Added FLA NPU backend for GDN prefill and avoided AiCPU fallback for GDN boolean token sorting. [#16420](https://github.com/vllm-project/vllm-ascend/pull/16420) [#17219](https://github.com/vllm-project/vllm-ascend/pull/17219)
+- Added FLA NPU backend for GDN prefill and avoided AI CPU fallback for GDN boolean token sorting. [#16420](https://github.com/vllm-project/vllm-ascend/pull/16420) [#17219](https://github.com/vllm-project/vllm-ascend/pull/17219)
 - Reused transposed gate across GDN chunk forward kernels. [#17339](https://github.com/vllm-project/vllm-ascend/pull/17339)
 - Fused GLM-5.3-Flash KDA decode output writeback and optimized convolution state copies. [#17011](https://github.com/vllm-project/vllm-ascend/pull/17011) [#17010](https://github.com/vllm-project/vllm-ascend/pull/17010)
 - Generalized DCP output pack and combine. [#17387](https://github.com/vllm-project/vllm-ascend/pull/17387)
@@ -193,7 +403,7 @@ This is vLLM Ascend v0.30.0rc1, a model-focused release built on the v0.29 relea
 - Skipped unused device metadata copies for GDN fused prefill. [#16887](https://github.com/vllm-project/vllm-ascend/pull/16887)
 - Optimized DeepSeek-V4 VL embed_input_ids to remove per-step copies. [#16671](https://github.com/vllm-project/vllm-ascend/pull/16671)
 - Optimized the DeepSeek V4 TurboQuant framework path by sharing transform tensors, caching KV plans, and fusing scale correction and cache packing. [#18037](https://github.com/vllm-project/vllm-ascend/pull/18037)
-- Released dead W8A8 fp32 MoE scales under MegaMoe. [#17105](https://github.com/vllm-project/vllm-ascend/pull/17105)
+- Released dead W8A8 fp32 MoE scales under MegaMoE. [#17105](https://github.com/vllm-project/vllm-ascend/pull/17105)
 - Prepared Triton prefill state-copy plans for KDA and widened Mamba temporal postprocess state copies. [#17614](https://github.com/vllm-project/vllm-ascend/pull/17614) [#17260](https://github.com/vllm-project/vllm-ascend/pull/17260)
 - Used zero-block cat padding for shared-expert token pads and MoE prepare in place of per-layer `F.pad`. [#17577](https://github.com/vllm-project/vllm-ascend/pull/17577) [#16343](https://github.com/vllm-project/vllm-ascend/pull/16343)
 - Accepted optional group_index in the dequant_situ_quant BF16 path. [#17570](https://github.com/vllm-project/vllm-ascend/pull/17570)
@@ -286,7 +496,7 @@ This is vLLM Ascend v0.30.0rc1, a model-focused release built on the v0.29 relea
 - Avoided a current-config lookup in MiniMax-M3 MRV2 forward. [#17994](https://github.com/vllm-project/vllm-ascend/pull/17994)
 - Normalized GQA tuples and registered strided cache spans in KV cache. [#17934](https://github.com/vllm-project/vllm-ascend/pull/17934)
 - Aligned MLA DCP DSpark draft metadata. [#17580](https://github.com/vllm-project/vllm-ascend/pull/17580)
-- Dropped MRv1 routed-experts capture and kept MRV2 startable. [#17315](https://github.com/vllm-project/vllm-ascend/pull/17315)
+- Dropped MRV1 routed-experts capture and kept MRV2 startable. [#17315](https://github.com/vllm-project/vllm-ascend/pull/17315)
 - Marked tilingData as const in CompressorMetadataKernel. [#17463](https://github.com/vllm-project/vllm-ascend/pull/17463)
 - Avoided CPP validation when building PP=1 draft configs. [#17381](https://github.com/vllm-project/vllm-ascend/pull/17381)
 
@@ -328,7 +538,7 @@ This is the first post release of vLLM Ascend v0.23.0. It includes the fixes, de
 ### Bug Fixes
 
 - Fixed stale KV-cache writes during DP-aligned dummy runs by invalidating per-KV-group slot mappings before attention metadata construction. [#15362](https://github.com/vllm-project/vllm-ascend/pull/15362)
-- Fixed MTP overlay prefix-cache precision on Atlas 300I DUO and kept W8A8 MXFP8 transformed buffers stable across RL weight reloads in ACL Graph mode. [#14336](https://github.com/vllm-project/vllm-ascend/pull/14336) [#13905](https://github.com/vllm-project/vllm-ascend/pull/13905)
+- Fixed MTP overlay prefix-cache precision on Atlas 300I Duo and kept W8A8 MXFP8 transformed buffers stable across RL weight reloads in ACL Graph mode. [#14336](https://github.com/vllm-project/vllm-ascend/pull/14336) [#13905](https://github.com/vllm-project/vllm-ascend/pull/13905)
 
 ### Other Changes
 
@@ -338,7 +548,7 @@ This is the first post release of vLLM Ascend v0.23.0. It includes the fixes, de
 
 ## v0.26.0rc1 - 2026.09.03
 
-This is the first release candidate of v0.26.0 for vLLM Ascend, aligned with upstream vLLM v0.26.0. This release is a model‑restricted version. Fully validated models include Kimi K3, GLM‑5.2, DeepSeek V4 Flash 0731, DeepSeek V4 Pro 0813. Availability is not guaranteed for other models. For the full test report, see: [v0.26.0rc1 Test Conclusion](https://github.com/vllm-project/vllm-ascend/blob/releases/v0.26.0rc/tests/vllm_ascend_v0.26.0rc1_test_conclusion.md). Please follow the [official documentation](https://docs.vllm.ai/projects/ascend/en/v0.26.0rc1/) to get started.
+This is the first release candidate of v0.26.0 for vLLM Ascend, aligned with upstream vLLM v0.26.0. This release is a model-restricted version. Fully validated models include Kimi K3, GLM-5.2, DeepSeek V4 Flash 0731, DeepSeek V4 Pro 0813. Availability is not guaranteed for other models. For the full test report, see: [v0.26.0rc1 Test Conclusion](https://github.com/vllm-project/vllm-ascend/blob/releases/v0.26.0rc/tests/vllm_ascend_v0.26.0rc1_test_conclusion.md). Please follow the [official documentation](https://docs.vllm.ai/projects/ascend/en/v0.26.0rc1/) to get started.
 
 ### Highlights
 
@@ -357,13 +567,13 @@ This is the first release candidate of v0.26.0 for vLLM Ascend, aligned with ups
 - Added ShortRequestFirst scheduling and batch job aware scheduler. [#11576](https://github.com/vllm-project/vllm-ascend/pull/11576) [#12240](https://github.com/vllm-project/vllm-ascend/pull/12240) [#12719](https://github.com/vllm-project/vllm-ascend/pull/12719)
 - Added NZ static buffers for prefetch offload. [#11945](https://github.com/vllm-project/vllm-ascend/pull/11945)
 - Added update config and reload weights to NPU Worker. [#10126](https://github.com/vllm-project/vllm-ascend/pull/10126)
-- Added SFA C8 support: unified packed KV cache layout on A3, and DCP replicated indexer for sparse‑attention paths. [#11228](https://github.com/vllm-project/vllm-ascend/pull/11228) [#11870](https://github.com/vllm-project/vllm-ascend/pull/11870)
+- Added SFA C8 support: unified packed KV cache layout on A3, and DCP replicated indexer for sparse-attention paths. [#11228](https://github.com/vllm-project/vllm-ascend/pull/11228) [#11870](https://github.com/vllm-project/vllm-ascend/pull/11870)
 
 ### Hardware and Operator Support
 
 - Expanded Ascend 950 supports: MXFP quant for token dispatch, and CPU binding with topo clusters. [#11614](https://github.com/vllm-project/vllm-ascend/pull/11614) [#11717](https://github.com/vllm-project/vllm-ascend/pull/11717)
-- Expanded Atlas 300I DUO support: disabled npugraph_ex by default, added Qwen3.5-Dense documentation, and fixed 310P spec decoding accuracy. [#10874](https://github.com/vllm-project/vllm-ascend/pull/10874) [#12077](https://github.com/vllm-project/vllm-ascend/pull/12077) [#11918](https://github.com/vllm-project/vllm-ascend/pull/11918)
-- Added operator supports: KV quant sparse flash attention, and Triton SwiGLuStep kernel (replaced AscendC‑based fused_gdn_gating). [#11626](https://github.com/vllm-project/vllm-ascend/pull/11626) [#11467](https://github.com/vllm-project/vllm-ascend/pull/11467) [#12035](https://github.com/vllm-project/vllm-ascend/pull/12035)
+- Expanded Atlas 300I Duo support: disabled npugraph_ex by default, added Qwen3.5-Dense documentation, and fixed 310P spec decoding accuracy. [#10874](https://github.com/vllm-project/vllm-ascend/pull/10874) [#12077](https://github.com/vllm-project/vllm-ascend/pull/12077) [#11918](https://github.com/vllm-project/vllm-ascend/pull/11918)
+- Added operator supports: KV quant sparse flash attention, and Triton SwiGLuStep kernel (replaced AscendC-based fused_gdn_gating). [#11626](https://github.com/vllm-project/vllm-ascend/pull/11626) [#11467](https://github.com/vllm-project/vllm-ascend/pull/11467) [#12035](https://github.com/vllm-project/vllm-ascend/pull/12035)
 
 ### Performance
 
@@ -386,7 +596,7 @@ Unless stated otherwise, these optimizations are selected automatically for the 
 - **Python**: >= 3.10, < 3.13.
 - **CANN**: 9.1.0.
 - **PyTorch / torch_npu**: 2.10.0 / 2.10.0.post4.
-- **Triton Ascend**: 3.2.2 for A2, A3, and Ascend 950; Triton Ascend is not supported on Atlas 300I DUO.
+- **Triton Ascend**: 3.2.2 for A2, A3, and Ascend 950; Triton Ascend is not supported on Atlas 300I Duo.
 - **Mooncake**: 0.3.11.post1 in the release images.
 
 ### Deprecation and Breaking Changes
@@ -446,7 +656,7 @@ The following features are deprecated or subject to change:
 ### Known Issues
 
 - Kimi K3 DSpark speculative decoding has a low draft acceptance rate for long input sequences, reducing the expected performance benefit. [#15237](https://github.com/vllm-project/vllm-ascend/issues/15237)
-- DeepSeek-V4-Flash may show a performance regression for 128K-input/1K-output workloads when pooling is enabled, especially for single-prefix requests. [#15649](https://github.com/vllm-project/vllm-ascend/issues/15649)
+- DeepSeek-V4-Flash may show a performance regression for 128k-input/1k-output workloads when pooling is enabled, especially for single-prefix requests. [#15649](https://github.com/vllm-project/vllm-ascend/issues/15649)
 - Qwen3-32B W8A8/QuaRot may show a small performance regression in PD-disaggregated or pooling-enabled scenarios on v0.26.0rc. [#15295](https://github.com/vllm-project/vllm-ascend/issues/15295)
 - DeepSeek-V3.1 may hang or fail during PD-disaggregated serving and high-concurrency PD-mixed inference. These scenarios are outside the supported export-model scope. [#14911](https://github.com/vllm-project/vllm-ascend/issues/14911)
 - Qwen3-235B-A22B W8A8 and Qwen3-235B W4A8 may show lower performance than the baseline in some A3 PD-mixed aclgraph scenarios. [#15296](https://github.com/vllm-project/vllm-ascend/issues/15296)
@@ -454,8 +664,8 @@ The following features are deprecated or subject to change:
 - Qwen3.6-27B DFlash with mixed sliding-window and full attention requires the V2 model runner. [#15650](https://github.com/vllm-project/vllm-ascend/issues/15650)
 - DeepSeek-V3.2-W8A8 may show a partial performance regression in A3 single-node mixed deployment. [#15651](https://github.com/vllm-project/vllm-ascend/issues/15651)
 - DeepSeek-V4 sleep mode with `sleep_mode_extra_cleanup` may fail to recover after wakeup. Sleep mode is mainly intended for training scenarios. [#15648](https://github.com/vllm-project/vllm-ascend/issues/15648)
-- KV pooling may cause a small single-prefix performance regression in some long-context workloads, including DeepSeek-V4-Flash 128K-1K and Qwen3-32B A2 PD-mixed scenarios. Investigation is ongoing. [#15649](https://github.com/vllm-project/vllm-ascend/issues/15649) [#15295](https://github.com/vllm-project/vllm-ascend/issues/15295) [#12234](https://github.com/vllm-project/vllm-ascend/issues/12234)
-- MiniMax-M2.7 W8A8 shows a performance regression in the A3 single-node scenario. The 128K-input/1K-output double-node result also fell below the baseline threshold, but more samples are needed to determine whether it is a persistent regression or normal performance variation. [#15658](https://github.com/vllm-project/vllm-ascend/issues/15658)
+- KV pooling may cause a small single-prefix performance regression in some long-context workloads, including DeepSeek-V4-Flash 128k-1k and Qwen3-32B A2 PD-mixed scenarios. Investigation is ongoing. [#15649](https://github.com/vllm-project/vllm-ascend/issues/15649) [#15295](https://github.com/vllm-project/vllm-ascend/issues/15295) [#12234](https://github.com/vllm-project/vllm-ascend/issues/12234)
+- MiniMax-M2.7 W8A8 shows a performance regression in the A3 single-node scenario. The 128k-input/1k-output double-node result also fell below the baseline threshold, but more samples are needed to determine whether it is a persistent regression or normal performance variation. [#15658](https://github.com/vllm-project/vllm-ascend/issues/15658)
 
 ## v0.23.0 - 2026.08.16
 
@@ -466,7 +676,7 @@ PR references marked with **†** were merged into the v0.23.0 release branch af
 ### Highlights
 
 - **Ascend 950 and DeepSeek V4**: Added end-to-end DeepSeek V4 support on Ascend 950, including DSA attention, MTP, piecewise graph execution, distributed inference, sparse attention, CPU binding, and MXFP quantization and communication paths. [#9757](https://github.com/vllm-project/vllm-ascend/pull/9757) [#9935](https://github.com/vllm-project/vllm-ascend/pull/9935) [#10236](https://github.com/vllm-project/vllm-ascend/pull/10236) [#11014](https://github.com/vllm-project/vllm-ascend/pull/11014)
-- **Model and hardware coverage**: Expanded support and deployment guidance for GLM-5.2, GLM-4.7-Flash, Qwen3.5/Qwen3.6, Qwen3-ASR, Qwen3-Omni, Bailing MoE, Gemma4, Step3, and MiniMax 2.x models across A2, A3, Ascend 950, and Atlas 300I DUO. GLM-5.2 supports long-sequence inference up to 1M tokens on Atlas 800 A3. [#8657](https://github.com/vllm-project/vllm-ascend/pull/8657) [#9560](https://github.com/vllm-project/vllm-ascend/pull/9560) [#10441](https://github.com/vllm-project/vllm-ascend/pull/10441) [#10697](https://github.com/vllm-project/vllm-ascend/pull/10697) [#11091](https://github.com/vllm-project/vllm-ascend/pull/11091) [#11264](https://github.com/vllm-project/vllm-ascend/pull/11264) [#12115](https://github.com/vllm-project/vllm-ascend/pull/12115)
+- **Model and hardware coverage**: Expanded support and deployment guidance for GLM-5.2, GLM-4.7-Flash, Qwen3.5/Qwen3.6, Qwen3-ASR, Qwen3-Omni, Bailing MoE, Gemma4, Step3, and MiniMax 2.x models across A2, A3, Ascend 950, and Atlas 300I Duo. GLM-5.2 supports long-sequence inference up to 1M tokens on Atlas 800 A3. [#8657](https://github.com/vllm-project/vllm-ascend/pull/8657) [#9560](https://github.com/vllm-project/vllm-ascend/pull/9560) [#10441](https://github.com/vllm-project/vllm-ascend/pull/10441) [#10697](https://github.com/vllm-project/vllm-ascend/pull/10697) [#11091](https://github.com/vllm-project/vllm-ascend/pull/11091) [#11264](https://github.com/vllm-project/vllm-ascend/pull/11264) [#12115](https://github.com/vllm-project/vllm-ascend/pull/12115)
 - **Context parallelism and sparse attention**: Added SFA DCP with a replicated indexer, compact KV gather, C8 support, and device-side metadata paths for long-context and P/D-disaggregated deployments. [#9638](https://github.com/vllm-project/vllm-ascend/pull/9638) [#9809](https://github.com/vllm-project/vllm-ascend/pull/9809) [#11819](https://github.com/vllm-project/vllm-ascend/pull/11819) [#11871](https://github.com/vllm-project/vllm-ascend/pull/11871) [#11981](https://github.com/vllm-project/vllm-ascend/pull/11981)
 - **KV-cache lifecycle and offload**: Added hybrid/Mamba attention prefix caching; CPU and SSD offload in AscendStore that covers all backends. [#8743](https://github.com/vllm-project/vllm-ascend/pull/8743) [#9533](https://github.com/vllm-project/vllm-ascend/pull/9533) [#9731](https://github.com/vllm-project/vllm-ascend/pull/9731) [#10393](https://github.com/vllm-project/vllm-ascend/pull/10393)
 - **Graph and speculative execution**: Added `FULL_AND_PIECEWISE` graph mode, which is enabled by default and requires no manual configuration; DFlash `FULL_DECODE_ONLY`; zero-bubble async scheduling; P-Eagle and PARD; and expanded MTP/Eagle3 support. [#7640](https://github.com/vllm-project/vllm-ascend/pull/7640) [#8118](https://github.com/vllm-project/vllm-ascend/pull/8118) [#9572](https://github.com/vllm-project/vllm-ascend/pull/9572) [#10042](https://github.com/vllm-project/vllm-ascend/pull/10042) [#10566](https://github.com/vllm-project/vllm-ascend/pull/10566)
@@ -482,7 +692,7 @@ PR references marked with **†** were merged into the v0.23.0 release branch af
 ### Hardware and Operator Support
 
 - Added and optimized recurrent GDN, causal Conv1D, sparse-attention, LightningIndexer, compressor, and fused quantization operators. [#7798](https://github.com/vllm-project/vllm-ascend/pull/7798) [#7926](https://github.com/vllm-project/vllm-ascend/pull/7926) [#9382](https://github.com/vllm-project/vllm-ascend/pull/9382) [#9491](https://github.com/vllm-project/vllm-ascend/pull/9491) [#9825](https://github.com/vllm-project/vllm-ascend/pull/9825) [#10730](https://github.com/vllm-project/vllm-ascend/pull/10730)
-- Expanded Atlas 300I DUO support for Qwen3.5, Qwen3.6, Qwen3-ASR, Qwen3-VL, quantized MoE paths, MTP, and graph execution. [#7674](https://github.com/vllm-project/vllm-ascend/pull/7674) [#7725](https://github.com/vllm-project/vllm-ascend/pull/7725) [#10309](https://github.com/vllm-project/vllm-ascend/pull/10309) [#12115](https://github.com/vllm-project/vllm-ascend/pull/12115) [#13262](https://github.com/vllm-project/vllm-ascend/pull/13262)†
+- Expanded Atlas 300I Duo support for Qwen3.5, Qwen3.6, Qwen3-ASR, Qwen3-VL, quantized MoE paths, MTP, and graph execution. [#7674](https://github.com/vllm-project/vllm-ascend/pull/7674) [#7725](https://github.com/vllm-project/vllm-ascend/pull/7725) [#10309](https://github.com/vllm-project/vllm-ascend/pull/10309) [#12115](https://github.com/vllm-project/vllm-ascend/pull/12115) [#13262](https://github.com/vllm-project/vllm-ascend/pull/13262)†
 - Added Python 3.12 support and moved release images to Python 3.12. [#9558](https://github.com/vllm-project/vllm-ascend/pull/9558)
 
 ### Performance
@@ -534,9 +744,9 @@ Unless stated otherwise, these optimizations are selected automatically for the 
 ### Stability and Bug Fixes
 
 - Fixed GDN state and graph-dispatch accuracy regressions across P/D, PCP, MTP, and DCP, including one-token stateful prefill handling. [#11195](https://github.com/vllm-project/vllm-ascend/pull/11195) [#11893](https://github.com/vllm-project/vllm-ascend/pull/11893) [#12027](https://github.com/vllm-project/vllm-ascend/pull/12027) [#12255](https://github.com/vllm-project/vllm-ascend/pull/12255)†
-- Fixed Qwen3.5/Qwen3.6 speculative-decoding accuracy, Mamba prefix-cache corruption, block-table overflow, and Atlas 300I DUO graph failures. [#11337](https://github.com/vllm-project/vllm-ascend/pull/11337) [#11408](https://github.com/vllm-project/vllm-ascend/pull/11408) [#11353](https://github.com/vllm-project/vllm-ascend/pull/11353) [#11659](https://github.com/vllm-project/vllm-ascend/pull/11659) [#11920](https://github.com/vllm-project/vllm-ascend/pull/11920) [#12038](https://github.com/vllm-project/vllm-ascend/pull/12038)
+- Fixed Qwen3.5/Qwen3.6 speculative-decoding accuracy, Mamba prefix-cache corruption, block-table overflow, and Atlas 300I Duo graph failures. [#11337](https://github.com/vllm-project/vllm-ascend/pull/11337) [#11408](https://github.com/vllm-project/vllm-ascend/pull/11408) [#11353](https://github.com/vllm-project/vllm-ascend/pull/11353) [#11659](https://github.com/vllm-project/vllm-ascend/pull/11659) [#11920](https://github.com/vllm-project/vllm-ascend/pull/11920) [#12038](https://github.com/vllm-project/vllm-ascend/pull/12038)
 - Fixed GLM-5.1 IndexCache weight loading and a GLM-4.7-Flash first-request `IndexError` with MTP and layerwise Memcache. [#11363](https://github.com/vllm-project/vllm-ascend/pull/11363) [#11829](https://github.com/vllm-project/vllm-ascend/pull/11829)
-- Fixed Qwen MoE routing overflow and shared-expert gate failures, Qwen3-Omni ModelSlim W8A8 checkpoint loading, and Qwen3-VL rotary-embedding copy races on Atlas 300I DUO. [#11391](https://github.com/vllm-project/vllm-ascend/pull/11391) [#11730](https://github.com/vllm-project/vllm-ascend/pull/11730) [#12321](https://github.com/vllm-project/vllm-ascend/pull/12321) [#11679](https://github.com/vllm-project/vllm-ascend/pull/11679) [#12132](https://github.com/vllm-project/vllm-ascend/pull/12132)
+- Fixed Qwen MoE routing overflow and shared-expert gate failures, Qwen3-Omni ModelSlim W8A8 checkpoint loading, and Qwen3-VL rotary-embedding copy races on Atlas 300I Duo. [#11391](https://github.com/vllm-project/vllm-ascend/pull/11391) [#11730](https://github.com/vllm-project/vllm-ascend/pull/11730) [#12321](https://github.com/vllm-project/vllm-ascend/pull/12321) [#11679](https://github.com/vllm-project/vllm-ascend/pull/11679) [#12132](https://github.com/vllm-project/vllm-ascend/pull/12132)
 - Fixed the DeepSeek-R1-0528 W8A8 shared-expert no-clamp accuracy path and malformed streamed tool calls or TP8+EP startup for MiniMax-M2/M2.5. [#11775](https://github.com/vllm-project/vllm-ascend/pull/11775) [#11505](https://github.com/vllm-project/vllm-ascend/pull/11505)
 - Fixed DeepSeek V4 MXFP routing precision, W4A16MXFP communication accuracy, and eager draft compilation configuration isolation. [#11663](https://github.com/vllm-project/vllm-ascend/pull/11663) [#11718](https://github.com/vllm-project/vllm-ascend/pull/11718) [#12587](https://github.com/vllm-project/vllm-ascend/pull/12587)† [#12722](https://github.com/vllm-project/vllm-ascend/pull/12722)†
 - Fixed KV-transfer ordering and TP-shard consistency, Mooncake grouping, AscendStore hash/lease/lookup handling, and layerwise KV Pool failures. [#11887](https://github.com/vllm-project/vllm-ascend/pull/11887) [#12252](https://github.com/vllm-project/vllm-ascend/pull/12252) [#12371](https://github.com/vllm-project/vllm-ascend/pull/12371)† [#12797](https://github.com/vllm-project/vllm-ascend/pull/12797)† [#12819](https://github.com/vllm-project/vllm-ascend/pull/12819)†
@@ -546,7 +756,7 @@ Unless stated otherwise, these optimizations are selected automatically for the 
 - Fixed invalid-GVA handling for layerwise KV Pool transfers. [#12643](https://github.com/vllm-project/vllm-ascend/pull/12643)†
 - Fixed A5 BF16 `mm_reduce_scatter` communication-mode selection and restricted FP8 quantization detection to A5 devices. [#12826](https://github.com/vllm-project/vllm-ascend/pull/12826)† [#12895](https://github.com/vllm-project/vllm-ascend/pull/12895)†
 - Packed SFA DSA-CP KV tensors into one all-gather to correct and streamline the communication path. [#12867](https://github.com/vllm-project/vllm-ascend/pull/12867)†
-- Disabled unsupported `npugraph_ex` compilation automatically on Atlas 300I DUO and fixed low-level rotary and sparse-attention tiling/metadata issues. [#12366](https://github.com/vllm-project/vllm-ascend/pull/12366)† [#12446](https://github.com/vllm-project/vllm-ascend/pull/12446)† [#12841](https://github.com/vllm-project/vllm-ascend/pull/12841)†
+- Disabled unsupported `npugraph_ex` compilation automatically on Atlas 300I Duo and fixed low-level rotary and sparse-attention tiling/metadata issues. [#12366](https://github.com/vllm-project/vllm-ascend/pull/12366)† [#12446](https://github.com/vllm-project/vllm-ascend/pull/12446)† [#12841](https://github.com/vllm-project/vllm-ascend/pull/12841)†
 - Fixed `npu_dequant_swiglu_quant` precision for small token shapes and propagated `return_lse` to QuantSFA operators. [#12913](https://github.com/vllm-project/vllm-ascend/pull/12913)† [#13197](https://github.com/vllm-project/vllm-ascend/pull/13197)†
 - Removed unnecessary Memcache lazy initialization and hardened AscendStore transfers by restoring synchronous saves, reporting asynchronous load failures to the scheduler, and using grouped block sizes in transfer threads. [#13028](https://github.com/vllm-project/vllm-ascend/pull/13028)† [#13024](https://github.com/vllm-project/vllm-ascend/pull/13024)† [#13099](https://github.com/vllm-project/vllm-ascend/pull/13099)† [#13110](https://github.com/vllm-project/vllm-ascend/pull/13110)†
 - Removed `-Werror` from custom-operator CMake builds so compiler warnings do not fail release builds. [#13095](https://github.com/vllm-project/vllm-ascend/pull/13095)†
@@ -555,9 +765,9 @@ Unless stated otherwise, these optimizations are selected automatically for the 
 
 - **Upstream vLLM**: v0.23.0.
 - **Python**: >= 3.10, < 3.13.
-- **CANN**: 9.1.0 for A2, A3, and Ascend 950; refer to the Atlas 300I DUO installation guide for its platform-specific CANN package. [#13421](https://github.com/vllm-project/vllm-ascend/pull/13421)†
+- **CANN**: 9.1.0 for A2, A3, and Ascend 950; refer to the Atlas 300I Duo installation guide for its platform-specific CANN package. [#13421](https://github.com/vllm-project/vllm-ascend/pull/13421)†
 - **PyTorch / torch_npu**: 2.10.0 / 2.10.0.post4.
-- **Triton Ascend**: 3.2.2 for A2, A3, and Ascend 950; Triton Ascend is not supported on Atlas 300I DUO.
+- **Triton Ascend**: 3.2.2 for A2, A3, and Ascend 950; Triton Ascend is not supported on Atlas 300I Duo.
 - **Mooncake**: 0.3.11.post1 in the release images.
 
 ### Deprecation and Configuration Changes
@@ -596,7 +806,7 @@ The following features and optimizations are planned for deprecation in a future
 - For P/D-disaggregated serving of models using Sparse Flash Attention (SFA), including DeepSeek-V3.2, GLM-5.1, and GLM-5.2, DCP must be enabled on both prefiller and decoder nodes or disabled on both. Asymmetric DCP configuration can cause accuracy issues. [#14322](https://github.com/vllm-project/vllm-ascend/pull/14322)†
 - On Ascend 950, context parallelism is not supported with SFA; context-parallel MLA and GQA paths are experimental. [#13303](https://github.com/vllm-project/vllm-ascend/pull/13303)†
 - In v0.23.0, combining GLM-5.2 DCP with Sparse Flash Attention C8 (`enable_sparse_sfa_c8`) has known issues, including performance degradation, and is not recommended. [#14011](https://github.com/vllm-project/vllm-ascend/pull/14011)†
-- On Atlas 300I DUO or Atlas 200I Pro (310P), Qwen3.5-2B-W8A8 GSM8K accuracy can fluctuate by more than 1% compared with the floating-point model. [#14335](https://github.com/vllm-project/vllm-ascend/issues/14335)
+- On Atlas 300I Duo or Atlas 200I Pro (310P), Qwen3.5-2B-W8A8 GSM8K accuracy can fluctuate by more than 1% compared with the floating-point model. [#14335](https://github.com/vllm-project/vllm-ascend/issues/14335)
 - DeepSeek V4 on A2 or A3 can experience 1-2 second TPOT spikes under high concurrency when varying input shapes trigger Triton kernel recompilation. [#14324](https://github.com/vllm-project/vllm-ascend/issues/14324)
 - DeepSeek V4 Flash and GLM-5.1 SWE benchmark results can vary because of intermittent evaluation failures, including container crashes, timeouts, dependency-download failures, and agent nondeterminism. [#14326](https://github.com/vllm-project/vllm-ascend/issues/14326)
 - DeepSeek-V3.1 large-EP deployments have a reported 3%-5% performance gap from the target performance. [#14327](https://github.com/vllm-project/vllm-ascend/issues/14327)
@@ -761,7 +971,7 @@ We're excited to announce the release of v0.21.0rc1 for vLLM Ascend. This is the
 - Added W4A8 MXFP4 quantization support for Ascend 950. [#8265](https://github.com/vllm-project/vllm-ascend/pull/8265)
 - Added MXFP8 FlashCommV3 support on Ascend 950. [#9671](https://github.com/vllm-project/vllm-ascend/pull/9671)
 - Added NZ layout support for W4A8 MoE compressed tensors and C8 quantization (GQA). [#9625](https://github.com/vllm-project/vllm-ascend/pull/9625) [#9721](https://github.com/vllm-project/vllm-ascend/pull/9721)
-- Added Mooncake Connector hybrid PCP/DCP support for QWen3.5. [#9809](https://github.com/vllm-project/vllm-ascend/pull/9809)
+- Added Mooncake Connector hybrid PCP/DCP support for Qwen3.5. [#9809](https://github.com/vllm-project/vllm-ascend/pull/9809)
 - Added D2D NetLoader weight loading for draft models in speculative decoding. [#9893](https://github.com/vllm-project/vllm-ascend/pull/9893)
 - Added Mooncake Connector hybrid attention support. [#8850](https://github.com/vllm-project/vllm-ascend/pull/8850)
 - Added Mooncake KV pool usage optimization. [#7820](https://github.com/vllm-project/vllm-ascend/pull/7820)
@@ -987,7 +1197,7 @@ We're excited to announce the release of v0.18.0 for vLLM Ascend. This is the of
     - Added addrmsnorm support for 300I DUO. [#6704](https://github.com/vllm-project/vllm-ascend/pull/6704)
     - Fix ngram graph replay accuracy error on 310P. [#7134](https://github.com/vllm-project/vllm-ascend/pull/7134)
 - **Custom Operators**: Added multiple custom operators including:
-    - Added AscendC casual_conv1d_fn operator for Qwen3-Next. [#6661](https://github.com/vllm-project/vllm-ascend/pull/6661)
+    - Added AscendC causal_conv1d_fn operator for Qwen3-Next. [#6661](https://github.com/vllm-project/vllm-ascend/pull/6661)
     - Added Ascend Ops recurrent_gated_delta_rule operator. [#6725](https://github.com/vllm-project/vllm-ascend/pull/6725)
     - Added GMM custom operator for MoE models. [#7010](https://github.com/vllm-project/vllm-ascend/pull/7010)
     - Optimize split_qkv_rmsnorm_rope operator. [#6827](https://github.com/vllm-project/vllm-ascend/pull/6827)
@@ -1053,7 +1263,7 @@ We're excited to announce the release of v0.18.0 for vLLM Ascend. This is the of
 - Fixed pooling code issues and updated usage guide. [#6126](https://github.com/vllm-project/vllm-ascend/pull/6126)
 - NPUWorker Profiler now supports profile_prefix for better profiling experience. [#6968](https://github.com/vllm-project/vllm-ascend/pull/6968)
 
-### Known Issue
+### Known Issues
 
 - Currently, `VLLM_ASCEND_ENABLE_FUSED_MC2` is not recommended for multi-DP and large number of tokens case(`kv_producer` or `kv_both`), this case may create large number of padded tokens across dp, which will be routed to certain experts, and make certain ranks receive tokens overload, resulting accuracy and performance issues. [#8320](https://github.com/vllm-project/vllm-ascend/issues/8320)
 - Currently, EPLB cannot support `minimax_m2` model and W4A8 quantization. [#8341](https://github.com/vllm-project/vllm-ascend/issues/8341)
@@ -1062,7 +1272,7 @@ We're excited to announce the release of v0.18.0 for vLLM Ascend. This is the of
 - Qwen3.x now has accuracy issue with PD disaggregation case. [#8421](https://github.com/vllm-project/vllm-ascend/issues/8421)
 - Currently, there is a known issue on x86 arch, and this issue has been resolved with CANN 9.0.0, if you want to deploy vllm-ascend on x86, please upgrade CANN version manually. [#7993](https://github.com/vllm-project/vllm-ascend/issues/7993)
 - P/D proxy may leak resources on recomputed retry and mask metaserver errors after. [#8852](https://github.com/vllm-project/vllm-ascend/issues/8852)
-- When deploying GLM5 and Deepseek V3.2 separately via PD architecture, there is a probabilistic issue of empty output or garbled characters. [#8853](https://github.com/vllm-project/vllm-ascend/issues/8853)
+- When deployingGLM-5 and DeepSeek V3.2 separately via PD architecture, there is a probabilistic issue of empty output or garbled characters. [#8853](https://github.com/vllm-project/vllm-ascend/issues/8853)
 - For GLM 5/5.1 under PD separation which D node setup with TP16 DP2 parallelism, the GPQA accuracy fell short of the standard. [#8844](https://github.com/vllm-project/vllm-ascend/issues/8844)
 
 ## v0.19.1rc1 - 2026.04.30
@@ -1093,7 +1303,7 @@ Please follow the [official doc](https://docs.vllm.ai/projects/ascend/en/latest)
 - **Minitron-8B-Base Support**: Verified and supported nvidia/Minitron-8B-Base model ([#8157](https://github.com/vllm-project/vllm-ascend/pull/8157))
 - **Bailing Model Support**: Full support for Bailing MoE model with linear adaptation and ModelSlim quantization configuration ([#8657](https://github.com/vllm-project/vllm-ascend/pull/8657), [#8709](https://github.com/vllm-project/vllm-ascend/pull/8709))
 - **Qwen3.5 MoE Flash Comm**: Support Flash Comm for Qwen3.5 MoE models ([#7486](https://github.com/vllm-project/vllm-ascend/pull/7486))
-- **Initial MoE Support for MRv2**: Add initial MoE models support for Model Runner V2 ([#7922](https://github.com/vllm-project/vllm-ascend/pull/7922))
+- **Initial MoE Support for MRV2**: Add initial MoE models support for Model Runner V2 ([#7922](https://github.com/vllm-project/vllm-ascend/pull/7922))
 - **Xlite Backend Expansion**:
     - XLite GLM-4.7 support ([#7935](https://github.com/vllm-project/vllm-ascend/pull/7935))
     - Support Qwen3VLMoeForConditionalGeneration in xlite backend ([#8046](https://github.com/vllm-project/vllm-ascend/pull/8046))
@@ -1241,7 +1451,7 @@ Please follow the [official doc](https://docs.vllm.ai/projects/ascend/en/latest)
 - w8a8 dispatch ffn combine bias param adapt ([#8342](https://github.com/vllm-project/vllm-ascend/pull/8342))
 - Fix quant_bias missing in w8a8_static for GLM-5 with flashcomm1 ([#8220](https://github.com/vllm-project/vllm-ascend/pull/8220))
 - Fix DSA-CP PD role gating for deepseek v3.2 ([#8290](https://github.com/vllm-project/vllm-ascend/pull/8290))
-- Require piecewise cudagraph for layerwise AscendStorConnector ([#8283](https://github.com/vllm-project/vllm-ascend/pull/8283))
+- Require piecewise cudagraph for layerwise AscendStoreConnector ([#8283](https://github.com/vllm-project/vllm-ascend/pull/8283))
 - Fix remote KV waiting promotion in patch balance scheduler ([#8279](https://github.com/vllm-project/vllm-ascend/pull/8279))
 - Enforce C locale for CPU binding subprocess parsing ([#8251](https://github.com/vllm-project/vllm-ascend/pull/8251))
 - Add wait_for_kv_layer_from_connector in mlapo branch SFA ([#8195](https://github.com/vllm-project/vllm-ascend/pull/8195))
@@ -1300,7 +1510,7 @@ This is the first release candidate of v0.18.0 for vLLM Ascend. Please follow th
 - Fixed DeepSeek v3.1 C8 when overlaying MTP with full decode and full graph modes. [#7571](https://github.com/vllm-project/vllm-ascend/pull/7571)
 - Fixed quantization config key mapping in `AscendModelSlimConfig` by switching from reverse mapping to forward mapping. [#7716](https://github.com/vllm-project/vllm-ascend/pull/7716)
 
-### Known Issue
+### Known Issues
 
 - When running DeepSeek-R1 W8A8 with MTP and KV Pool enabled under high concurrency, a `ValueError: Counters can only be incremented by non-negative amounts` may occur. [#7489](https://github.com/vllm-project/vllm-ascend/issues/7489)
 - triton-ascend may fail to compile with a g++ internal compiler error (Segmentation fault). Workaround: update to `triton-ascend==3.2.0.dev20260322` and clear the Triton cache (`rm -rf ~/.triton/cache/*`). [#7782](https://github.com/vllm-project/vllm-ascend/issues/7782)
@@ -1354,7 +1564,7 @@ This is the first release candidate of v0.17.0 for vLLM Ascend. Please follow th
 - Fix Qwen3.5 model by replacing torch_npu.npu_recurrent_gated_delta_rule by fused_recurrent_gated_delta_rule. [#7109](https://github.com/vllm-project/vllm-ascend/pull/7109)
 - Fix the bug when running Qwen3-Reranker-0.6B with LoRA. [#7156](https://github.com/vllm-project/vllm-ascend/pull/7156)
 
-### Known Issue
+### Known Issues
 
 - GLM5 requires transformers==5.2.0, and this will be resolved by [vllm-project/vllm#30566](https://github.com/vllm-project/vllm/pull/30566), will not be included in v0.17.0.
 - There is a precision issue with Qwen3-Next due to the changed tp weight split method. Will fix it in next release.
@@ -1383,7 +1593,7 @@ This is the first release candidate of v0.16.0 for vLLM Ascend. Please follow th
 ### Hardware and Operator Support
 
 - 310P now supports w8a8sc quantization method. [#7075](https://github.com/vllm-project/vllm-ascend/pull/7075)
-- Added AscendC casual_conv1d_fn operator for Qwen3-Next. [#6661](https://github.com/vllm-project/vllm-ascend/pull/6661)
+- Added AscendC causal_conv1d_fn operator for Qwen3-Next. [#6661](https://github.com/vllm-project/vllm-ascend/pull/6661)
 - Added Ascend Ops recurrent_gated_delta_rule operator. [#6725](https://github.com/vllm-project/vllm-ascend/pull/6725)
 - Added GMM custom operator for MoE models. [#7010](https://github.com/vllm-project/vllm-ascend/pull/7010)
 
@@ -1446,7 +1656,7 @@ This is the first release candidate of v0.16.0 for vLLM Ascend. Please follow th
     - Fix CPU binding logic. [#6889](https://github.com/vllm-project/vllm-ascend/pull/6889)
     - Fix Eagle full graph shape capture. [#6846](https://github.com/vllm-project/vllm-ascend/pull/6846)
 
-### Known Issue
+### Known Issues
 
 - Currently, for DeepSeek v3.2, PCP & DCP do not yet work with FlashComm1 feature, which may cause serve errors or other unknown errors.
 - In 4-node A3 PD disaggregation deployment with DeepSeek V3.2, the P-Node may hang when benchmarking in high concurrency scenario, e.g., 2k/2k tokens with 512 concurrent requests.
@@ -1516,7 +1726,7 @@ This is the first release candidate of v0.15.0 for vLLM Ascend. Please follow th
 ### Documentation
 
 - Added AI-assisted model-adaptation workflow documentation for vllm-ascend. [#6731](https://github.com/vllm-project/vllm-ascend/pull/6731)
-- Added vLLM Ascend development guidelines (AGETNS.md). [#6797](https://github.com/vllm-project/vllm-ascend/pull/6797)
+- Added vLLM Ascend development guidelines (AGENTS.md). [#6797](https://github.com/vllm-project/vllm-ascend/pull/6797)
 - Added GLM5 tutorial documentation. [#6709](https://github.com/vllm-project/vllm-ascend/pull/6709) [#6717](https://github.com/vllm-project/vllm-ascend/pull/6717)
 - Added Memcache Usage Guide. [#6476](https://github.com/vllm-project/vllm-ascend/pull/6476)
 - Added request forwarding documentation. [#6780](https://github.com/vllm-project/vllm-ascend/pull/6780)
@@ -1566,7 +1776,7 @@ This is the final release of v0.13.0 for vLLM Ascend. Please follow the [officia
 - **Eagle Speculative Decoding**: Eagle spec decode now works with full graph mode and is more stable. [#5118](https://github.com/vllm-project/vllm-ascend/pull/5118) [#4893](https://github.com/vllm-project/vllm-ascend/pull/4893) [#5804](https://github.com/vllm-project/vllm-ascend/pull/5804)
 - **PD Disaggregation**: Set ADXL engine as default backend for disaggregated prefill with improved performance and stability. Added support for KV NZ feature for DeepSeek decode node. [#3761](https://github.com/vllm-project/vllm-ascend/pull/3761) [#3950](https://github.com/vllm-project/vllm-ascend/pull/3950) [#5008](https://github.com/vllm-project/vllm-ascend/pull/5008) [#3072](https://github.com/vllm-project/vllm-ascend/pull/3072)
 - **KV Pool & Mooncake**: Enhanced KV pool with Mooncake connector support for PCP/DCP, multiple input suffixes, and improved performance of Layerwise Connector. [#3690](https://github.com/vllm-project/vllm-ascend/pull/3690) [#3752](https://github.com/vllm-project/vllm-ascend/pull/3752) [#3849](https://github.com/vllm-project/vllm-ascend/pull/3849) [#4183](https://github.com/vllm-project/vllm-ascend/pull/4183) [#5303](https://github.com/vllm-project/vllm-ascend/pull/5303)
-- **EPLB (Elastic Prefill Load Balancing)**: [Experimental]EPLB is now more stable with many bug fixes. Mix placement now works. [#6086](https://github.com/vllm-project/vllm-ascend/pull/6086)
+- **EPLB (Expert Parallelism Load Balance)**: [Experimental]EPLB is now more stable with many bug fixes. Mix placement now works. [#6086](https://github.com/vllm-project/vllm-ascend/pull/6086)
 - **Full Decode Only Mode**: Added support for Qwen3-Next and DeepSeekv32 in full_decode_only mode with bug fixes. [#3949](https://github.com/vllm-project/vllm-ascend/pull/3949) [#3986](https://github.com/vllm-project/vllm-ascend/pull/3986) [#3763](https://github.com/vllm-project/vllm-ascend/pull/3763)
 - **Model Runner V2**: [Experimental]Added basic support for Model Runner V2, the next generation of vLLM. It will be used by default in future releases. [#5210](https://github.com/vllm-project/vllm-ascend/pull/5210)
 
@@ -1646,7 +1856,7 @@ Many custom ops and triton kernels were added in this release to speed up model 
 - **GLM4.6 MTP**: GLM4.6 now supports MTP with full graph. [#5460](https://github.com/vllm-project/vllm-ascend/pull/5460)
 - **Fine-grained Shared Expert Overlap**: Support fine-grained shared expert overlap. [#5962](https://github.com/vllm-project/vllm-ascend/pull/5962)
 
-### Known Issue
+### Known Issues
 
 - Due to the upgrade of `transformers` package, some models quantization weight, such as `qwen2.5vl`, `gemma3`, `minimax`, may not work. We'll fix it in the next post release. [#6302](https://github.com/vllm-project/vllm-ascend/issues/6302)
 - The performance of `Qwen3-32B` will not be good with 128k input case, it's suggested to enable pcp&dcp feature for this case. This will be improved in the next CANN release.
@@ -1675,7 +1885,7 @@ This is the first release candidate of v0.14.0 for vLLM Ascend. Please follow th
 - The performance of Qwen3-next has been improved. [#5664](https://github.com/vllm-project/vllm-ascend/pull/5664) [#5984](https://github.com/vllm-project/vllm-ascend/pull/5984) [#5765](https://github.com/vllm-project/vllm-ascend/pull/5765)
 - The CPU bind logic and performance has been improved. [#5555](https://github.com/vllm-project/vllm-ascend/pull/5555)
 - Merge Q/K split to simplify AscendApplyRotaryEmb for better performance. [#5799](https://github.com/vllm-project/vllm-ascend/pull/5799)
-- Add Matmul Allreduce Rmsnorm fusion Pass. It's disabled by default. Set `fuse_allreduce_rms=True` in `--additional_config` to enable it. [#5034](https://github.com/vllm-project/vllm-ascend/pull/5034)
+- Add Matmul Allreduce Rmsnorm fusion Pass. It's disabled by default. Set `fuse_allreduce_rms=True` in `--additional-config` to enable it. [#5034](https://github.com/vllm-project/vllm-ascend/pull/5034)
 - Optimize rope embedding with triton kernel for huge performance gain. [#5918](https://github.com/vllm-project/vllm-ascend/pull/5918)
 - support advanced apply_top_k_top_p without top_k constraint. [#6098](https://github.com/vllm-project/vllm-ascend/pull/6098)
 - Parallelize Q/K/V padding in AscendMMEncoderAttention for better performance. [#6204](https://github.com/vllm-project/vllm-ascend/pull/6204)
@@ -1786,7 +1996,7 @@ Some general performance improvement:
 - Remove the transpose step after attention and switch to transpose_batchmatmul [#5390](https://github.com/vllm-project/vllm-ascend/pull/5390)
 - To optimize the performance in small batch size scenario, an attention operator with flash decoding function is offered, please refer to item 22 in [Public FAQs](https://docs.vllm.ai/projects/ascend/en/latest/faqs.html) to enable it.
 
-### Other
+### Others
 
 - OOM error on VL models is fixed now. We're keeping observing it, if you hit OOM problem again, please submit an issue. [#5136](https://github.com/vllm-project/vllm-ascend/pull/5136)
 - Fixed an accuracy bug of Qwen3-Next-MTP when batched inferring. [#4932](https://github.com/vllm-project/vllm-ascend/pull/4932)
@@ -1824,9 +2034,9 @@ We're excited to announce the release of v0.11.0 for vLLM Ascend. This is the of
 - Improved the performance of sample. [#4153](https://github.com/vllm-project/vllm-ascend/pull/4153)
 - Eagle3 is back now. [#4721](https://github.com/vllm-project/vllm-ascend/pull/4721)
 
-### Other
+### Others
 
-- Improved the performance for kimi-k2.  [#4555](https://github.com/vllm-project/vllm-ascend/pull/4555)
+- Improved the performance for kimi-k2. [#4555](https://github.com/vllm-project/vllm-ascend/pull/4555)
 - Fixed a quantization bug for deepseek3.2-exp. [#4797](https://github.com/vllm-project/vllm-ascend/pull/4797)
 - Fixed qwen3-vl-moe bug under high concurrency. [#4658](https://github.com/vllm-project/vllm-ascend/pull/4658)
 - Fixed an accuracy bug for Prefill Decode disaggregation case. [#4437](https://github.com/vllm-project/vllm-ascend/pull/4437)
@@ -1842,7 +2052,7 @@ We're excited to announce the release of v0.11.0 for vLLM Ascend. This is the of
 ### Upgrade notice
 
 - TorchNPU is upgraded to 2.7.1.post1. Please note that the package is pushed to [pypi mirror](https://mirrors.huaweicloud.com/artifactory/ascend-local/repos/pypi/torch-npu/). So it's hard to add it to auto dependence. Please install it by yourself.
-- CANN is upgraded to 8.3.rc2.
+- CANN is upgraded to 8.3.RC2.
 
 ### Known Issues
 
@@ -1873,7 +2083,7 @@ This is the first release candidate of v0.12.0 for vLLM Ascend. We landed lots o
 - Pooling model, such as bge, reranker, etc. are supported now
 - Official doc has been improved. we refactored the tutorial to make it more clear. The user guide and developer guide is more complete now. We'll keep improving it.
 
-### Other
+### Others
 
 - [Experimental] Mooncake layerwise connector is supported now.
 - [Experimental] [KV cache pool](https://docs.vllm.ai/projects/ascend/en/latest/developer_guide/Design_Documents/KV_Cache_Pool_Guide.html) feature is added
@@ -1899,7 +2109,6 @@ This is the first release candidate of v0.12.0 for vLLM Ascend. We landed lots o
 - DeepSeek 3.2 doesn't work with chat template. It because that vLLM v0.12.0 doesn't support it. We'll support in the next v0.13.0rc1 version.
 - DeepSeek 3.2 doesn't work with high concurrency in some case. We'll fix it in next release. [#4996](https://github.com/vllm-project/vllm-ascend/issues/4996)
 - We notice that bf16/fp16 model doesn't perform well. This is mainly because `VLLM_ASCEND_ENABLE_NZ` is enabled by default. Please set `VLLM_ASCEND_ENABLE_NZ=0` to disable it. We'll add the auto detection mechanism in next release.
-- speculative decode method `suffix` doesn't work. We'll fix it in next release. You can pick this commit to fix the issue: [#5010](https://github.com/vllm-project/vllm-ascend/issues/5010)
 
 ## v0.11.0rc3 - 2025.12.03
 
@@ -1911,7 +2120,7 @@ This is the third release candidate of v0.11.0 for vLLM Ascend. For quality reas
 - Disable NZ weight loader to speed up dense model. Please note that this is a temporary solution. If you find the performance becomes bad, please let us know. We'll keep improving it. [#4495](https://github.com/vllm-project/vllm-ascend/pull/4495)
 - mooncake is installed in official docker image now. You can use it directly in container now. [#4506](https://github.com/vllm-project/vllm-ascend/pull/4506)
 
-### Other
+### Others
 
 - Fix an OOM issue for moe models. [#4367](https://github.com/vllm-project/vllm-ascend/pull/4367)
 - Fix hang issue of multimodal model when running with DP>1 [#4393](https://github.com/vllm-project/vllm-ascend/pull/4393)
@@ -1936,7 +2145,7 @@ This is the second release candidate of v0.11.0 for vLLM Ascend. In this release
 - Kimi k2 with quantization works now. [#4190](https://github.com/vllm-project/vllm-ascend/pull/4190)
 - Fix a bug for qwen3-next. It's more stable now. [#4025](https://github.com/vllm-project/vllm-ascend/pull/4025)
 
-### Other
+### Others
 
 - Fix an issue for full decode only mode. Full graph mode is more stable now. [#4106](https://github.com/vllm-project/vllm-ascend/pull/4106) [#4282](https://github.com/vllm-project/vllm-ascend/pull/4282)
 - Fix a allgather ops bug for DeepSeek V3 series models. [#3711](https://github.com/vllm-project/vllm-ascend/pull/3711)
@@ -1949,7 +2158,7 @@ This is the second release candidate of v0.11.0 for vLLM Ascend. In this release
 
 ### Known Issues
 
-- Ray + EP doesn't work, if you run vLLM Ascend with ray, please disable expert parallelism. [#4123](https://github.com/vllm-project/vllm-ascend/issues/4123)
+- Ray + EP doesn't work, if you run vLLM Ascend with ray, please disable expert parallelism.
 - `response_format` parameter is not supported yet. We'll support it soon. [#4175](https://github.com/vllm-project/vllm-ascend/issues/4175)
 - cpu bind feature doesn't work for multi instance case(Such as multi DP on one node). We'll fix it in the next release.
 
@@ -1972,7 +2181,7 @@ v0.11.0 will be the next official release version of vLLM Ascend. We'll release 
 - [Experimental] Graph mode `FULL_DECODE_ONLY` is supported now! And `FULL` will be landing in the next few weeks. [#2128](https://github.com/vllm-project/vllm-ascend/pull/2128)
 - Pooling models, such as bge-m3, are supported now. [#3171](https://github.com/vllm-project/vllm-ascend/pull/3171)
 
-### Other
+### Others
 
 - Refactor the MOE module to make it clearer and easier to understand and the performance has improved in both quantitative and non-quantitative scenarios.
 - Refactor model register module to make it easier to maintain. We'll remove this module in Q4 2025. [#3004](https://github.com/vllm-project/vllm-ascend/pull/3004)
@@ -1980,7 +2189,7 @@ v0.11.0 will be the next official release version of vLLM Ascend. We'll release 
 - LLMDatadist KV Connector is deprecated. We'll remove it in Q1 2026.
 - Refactor the linear module to support features flashcomm1 and flashcomm2 in paper [flashcomm](https://arxiv.org/pdf/2412.04964) [#3004](https://github.com/vllm-project/vllm-ascend/pull/3004) [#3334](https://github.com/vllm-project/vllm-ascend/pull/3334)
 
-### Known issue
+### Known issues
 
 - The memory may be leaked and the service may be stuck after long time serving. This is a bug from TorchNPU, we'll upgrade and fix it soon.
 - The accuracy of qwen2.5 VL is not very good. This is a bug caused by CANN, we will fix it soon.
@@ -2024,7 +2233,7 @@ This is the 1st release candidate of v0.10.2 for vLLM Ascend. Please follow the 
 
 ### Core
 
-- Aclgraph now works with Ray backend. [#2589](https://github.com/vllm-project/vllm-ascend/pull/2589)
+- ACLGraph now works with Ray backend. [#2589](https://github.com/vllm-project/vllm-ascend/pull/2589)
 - MTP now works with the token > 1. [#2708](https://github.com/vllm-project/vllm-ascend/pull/2708)
 - Qwen2.5 VL now works with quantization. [#2778](https://github.com/vllm-project/vllm-ascend/pull/2778)
 - Improved the performance with async scheduler enabled. [#2783](https://github.com/vllm-project/vllm-ascend/pull/2783)
@@ -2047,7 +2256,7 @@ This is the 1st release candidate of v0.10.2 for vLLM Ascend. Please follow the 
 - The performance of Qwen3 MoE model is improved with rope ops update. [#2571](https://github.com/vllm-project/vllm-ascend/pull/2571)
 - Fix the weight load error for RLHF case. [#2756](https://github.com/vllm-project/vllm-ascend/pull/2756)
 - Add warm_up_atb step to speed up the inference. [#2823](https://github.com/vllm-project/vllm-ascend/pull/2823)
-- Fixed the aclgraph steam error for moe model. [#2827](https://github.com/vllm-project/vllm-ascend/pull/2827)
+- Fixed the aclgraph stream error for moe model. [#2827](https://github.com/vllm-project/vllm-ascend/pull/2827)
 
 ### Known Issues
 
@@ -2072,7 +2281,7 @@ This is the 1st release candidate of v0.10.1 for vLLM Ascend. Please follow the 
 - openEuler is upgraded to 24.03. [#2631](https://github.com/vllm-project/vllm-ascend/pull/2631)
 - Added custom lmhead tensor parallel to achieve reduced memory consumption and improved TPOT performance. [#2309](https://github.com/vllm-project/vllm-ascend/pull/2309)
 - Qwen3 MoE/Qwen2.5 support torchair graph now. [#2403](https://github.com/vllm-project/vllm-ascend/pull/2403)
-- Support Sliding Window Attention with AscendSceduler, thus fixing Gemma3 accuracy issue. [#2528](https://github.com/vllm-project/vllm-ascend/pull/2528)
+- Support Sliding Window Attention with AscendScheduler, thus fixing Gemma3 accuracy issue. [#2528](https://github.com/vllm-project/vllm-ascend/pull/2528)
 
 ### Others
 
@@ -2080,7 +2289,7 @@ This is the 1st release candidate of v0.10.1 for vLLM Ascend. Please follow the 
     - Updated the graph capture size calculation, somehow alleviated the problem that NPU stream not enough in some scenarios. [#2511](https://github.com/vllm-project/vllm-ascend/pull/2511)
     - Fixed bugs and refactor cached mask generation logic. [#2442](https://github.com/vllm-project/vllm-ascend/pull/2442)
     - Fixed the nz format does not work in quantization scenarios. [#2549](https://github.com/vllm-project/vllm-ascend/pull/2549)
-    - Fixed the accuracy issue on Qwen series caused by enabling `enable_shared_pert_dp` by default. [#2457](https://github.com/vllm-project/vllm-ascend/pull/2457)
+    - Fixed the accuracy issue on Qwen series caused by enabling `enable_shared_expert_dp` by default. [#2457](https://github.com/vllm-project/vllm-ascend/pull/2457)
     - Fixed the accuracy issue on models whose rope dim is not equal to head dim, e.g., GLM4.5. [#2601](https://github.com/vllm-project/vllm-ascend/pull/2601)
 - Performance improved through a lot of prs:
     - Removed torch.cat and replaced it with List[0]. [#2153](https://github.com/vllm-project/vllm-ascend/pull/2153)
@@ -2095,7 +2304,7 @@ This is the 1st release candidate of v0.10.1 for vLLM Ascend. Please follow the 
     - Refactor on CI. [#2276](https://github.com/vllm-project/vllm-ascend/pull/2276)
 - Parameters changes:
     - Added `lmhead_tensor_parallel_size` in `additional_config`, set it to enable lmhead tensor parallel. [#2309](https://github.com/vllm-project/vllm-ascend/pull/2309)
-    - Some unused environment variables `HCCN_PATH`, `PROMPT_DEVICE_ID`, `DECODE_DEVICE_ID`, `LLMDATADIST_COMM_PORT` and `LLMDATADIST_SYNC_CACHE_WAIT_TIME`  are removed. [#2448](https://github.com/vllm-project/vllm-ascend/pull/2448)
+    - Some unused environment variables `HCCN_PATH`, `PROMPT_DEVICE_ID`, `DECODE_DEVICE_ID`, `LLMDATADIST_COMM_PORT` and `LLMDATADIST_SYNC_CACHE_WAIT_TIME` are removed. [#2448](https://github.com/vllm-project/vllm-ascend/pull/2448)
     - Environment variable `VLLM_LLMDD_RPC_PORT` is renamed to `VLLM_ASCEND_LLMDD_RPC_PORT` now. [#2450](https://github.com/vllm-project/vllm-ascend/pull/2450)
     - Added `VLLM_ASCEND_ENABLE_MLP_OPTIMIZE` in environment variables, Whether to enable mlp optimize when tensor parallel is enabled. This feature provides better performance in eager mode. [#2120](https://github.com/vllm-project/vllm-ascend/pull/2120)
     - Removed `MOE_ALL2ALL_BUFFER` and `VLLM_ASCEND_ENABLE_MOE_ALL2ALL_SEQ` in environment variables. [#2612](https://github.com/vllm-project/vllm-ascend/pull/2612)
@@ -2132,7 +2341,7 @@ Please note that this release note will list all the important changes from last
 The following notes are especially for reference when upgrading from last final release (v0.7.3):
 
 - V0 Engine is not supported from this release. Please always set `VLLM_USE_V1=1` to use V1 engine with vLLM Ascend.
-- Mindie Turbo is not needed with this release. And the old version of Mindie Turbo is not compatible. Please do not install it. Currently all the function and enhancement is included in vLLM Ascend already. We'll consider adding it back in the future if needed.
+- MindIE Turbo is not needed with this release. And the old version of Mindie Turbo is not compatible. Please do not install it. Currently all the function and enhancement is included in vLLM Ascend already. We'll consider adding it back in the future if needed.
 - TorchNPU is upgraded to 2.5.1.post1. CANN is upgraded to 8.2.RC1. Don't forget to upgrade them.
 
 ### Core
@@ -2257,9 +2466,9 @@ This is the 2nd release candidate of v0.9.1 for vLLM Ascend. Please follow the [
 
 ### Model Improvement
 
-- DeepSeek DeepSeek DBO support and improvement: [#1285](https://github.com/vllm-project/vllm-ascend/pull/1285) [#1291](https://github.com/vllm-project/vllm-ascend/pull/1291) [#1328](https://github.com/vllm-project/vllm-ascend/pull/1328) [#1420](https://github.com/vllm-project/vllm-ascend/pull/1420) [#1445](https://github.com/vllm-project/vllm-ascend/pull/1445) [#1589](https://github.com/vllm-project/vllm-ascend/pull/1589) [#1759](https://github.com/vllm-project/vllm-ascend/pull/1759) [#1827](https://github.com/vllm-project/vllm-ascend/pull/1827) [#2093](https://github.com/vllm-project/vllm-ascend/pull/2093)
+- DeepSeek DBO support and improvement: [#1285](https://github.com/vllm-project/vllm-ascend/pull/1285) [#1291](https://github.com/vllm-project/vllm-ascend/pull/1291) [#1328](https://github.com/vllm-project/vllm-ascend/pull/1328) [#1420](https://github.com/vllm-project/vllm-ascend/pull/1420) [#1445](https://github.com/vllm-project/vllm-ascend/pull/1445) [#1589](https://github.com/vllm-project/vllm-ascend/pull/1589) [#1759](https://github.com/vllm-project/vllm-ascend/pull/1759) [#1827](https://github.com/vllm-project/vllm-ascend/pull/1827) [#2093](https://github.com/vllm-project/vllm-ascend/pull/2093)
 - DeepSeek MTP improvement and bugfix: [#1214](https://github.com/vllm-project/vllm-ascend/pull/1214) [#943](https://github.com/vllm-project/vllm-ascend/pull/943) [#1584](https://github.com/vllm-project/vllm-ascend/pull/1584) [#1473](https://github.com/vllm-project/vllm-ascend/pull/1473) [#1294](https://github.com/vllm-project/vllm-ascend/pull/1294) [#1632](https://github.com/vllm-project/vllm-ascend/pull/1632) [#1694](https://github.com/vllm-project/vllm-ascend/pull/1694) [#1840](https://github.com/vllm-project/vllm-ascend/pull/1840) [#2076](https://github.com/vllm-project/vllm-ascend/pull/2076) [#1990](https://github.com/vllm-project/vllm-ascend/pull/1990) [#2019](https://github.com/vllm-project/vllm-ascend/pull/2019)
-- Qwen3 MoE support improvement and bugfix around graph mode and DP:  [#1940](https://github.com/vllm-project/vllm-ascend/pull/1940) [#2006](https://github.com/vllm-project/vllm-ascend/pull/2006) [#1832](https://github.com/vllm-project/vllm-ascend/pull/1832)
+- Qwen3 MoE support improvement and bugfix around graph mode and DP: [#1940](https://github.com/vllm-project/vllm-ascend/pull/1940) [#2006](https://github.com/vllm-project/vllm-ascend/pull/2006) [#1832](https://github.com/vllm-project/vllm-ascend/pull/1832)
 - Qwen3 performance improvement around rmsnorm/rope/mlp ops: [#1545](https://github.com/vllm-project/vllm-ascend/pull/1545) [#1719](https://github.com/vllm-project/vllm-ascend/pull/1719) [#1726](https://github.com/vllm-project/vllm-ascend/pull/1726) [#1782](https://github.com/vllm-project/vllm-ascend/pull/1782) [#1745](https://github.com/vllm-project/vllm-ascend/pull/1745)
 - DeepSeek MLA chunked prefill/graph mode/multistream improvement and bugfix: [#1240](https://github.com/vllm-project/vllm-ascend/pull/1240) [#933](https://github.com/vllm-project/vllm-ascend/pull/933) [#1135](https://github.com/vllm-project/vllm-ascend/pull/1135) [#1311](https://github.com/vllm-project/vllm-ascend/pull/1311) [#1750](https://github.com/vllm-project/vllm-ascend/pull/1750) [#1872](https://github.com/vllm-project/vllm-ascend/pull/1872) [#2170](https://github.com/vllm-project/vllm-ascend/pull/2170) [#1551](https://github.com/vllm-project/vllm-ascend/pull/1551)
 - Qwen2.5 VL improvement via mrope/padding mechanism improvement: [#1261](https://github.com/vllm-project/vllm-ascend/pull/1261) [#1705](https://github.com/vllm-project/vllm-ascend/pull/1705) [#1929](https://github.com/vllm-project/vllm-ascend/pull/1929) [#2007](https://github.com/vllm-project/vllm-ascend/pull/2007)
@@ -2301,10 +2510,10 @@ This is the 2nd release candidate of v0.9.1 for vLLM Ascend. Please follow the [
 
 ### Core
 
-- Upgraded CANN to 8.2.rc1 in [#2036](https://github.com/vllm-project/vllm-ascend/pull/2036)
+- Upgraded CANN to 8.2.RC1 in [#2036](https://github.com/vllm-project/vllm-ascend/pull/2036)
 - Upgraded TorchNPU to 2.5.1.post1 in [#2135](https://github.com/vllm-project/vllm-ascend/pull/2135)
 - Upgraded python to 3.11 in [#2136](https://github.com/vllm-project/vllm-ascend/pull/2136)
-- Disabled quantization in mindie_turbo  in [#1749](https://github.com/vllm-project/vllm-ascend/pull/1749)
+- Disabled quantization in mindie_turbo in [#1749](https://github.com/vllm-project/vllm-ascend/pull/1749)
 - Fixed v0 spec decode in [#1323](https://github.com/vllm-project/vllm-ascend/pull/1323)
 - Enabled `ACL_OP_INIT_MODE=1` directly only when using V0 spec decode in [#1271](https://github.com/vllm-project/vllm-ascend/pull/1271)
 - Refactoring forward_context and model_runner_v1 in [#1422](https://github.com/vllm-project/vllm-ascend/pull/1422)
@@ -2319,16 +2528,16 @@ This is the 2nd release candidate of v0.9.1 for vLLM Ascend. Please follow the [
 - Added chunk mc2 for prefill in [#1703](https://github.com/vllm-project/vllm-ascend/pull/1703)
 - Fixed mc2 op GroupCoordinator bug in [#1711](https://github.com/vllm-project/vllm-ascend/pull/1711)
 - Fixed the failure to recognize the actual type of quantization in [#1721](https://github.com/vllm-project/vllm-ascend/pull/1721)
-- Fixed DeepSeek bug when tp_size == 1  in [#1755](https://github.com/vllm-project/vllm-ascend/pull/1755)
+- Fixed DeepSeek bug when tp_size == 1 in [#1755](https://github.com/vllm-project/vllm-ascend/pull/1755)
 - Added support for delay-free blocks in prefill nodes in [#1691](https://github.com/vllm-project/vllm-ascend/pull/1691)
 - MoE alltoallv communication optimization for unquantized RL training & alltoallv support dpo in [#1547](https://github.com/vllm-project/vllm-ascend/pull/1547)
 - Adapted dispatchV2 interface in [#1822](https://github.com/vllm-project/vllm-ascend/pull/1822)
 - Fixed disaggregate prefill hang issue in long output in [#1807](https://github.com/vllm-project/vllm-ascend/pull/1807)
 - Fixed flashcomm_v1 when engine v0 in [#1859](https://github.com/vllm-project/vllm-ascend/pull/1859)
-- ep_group is not equal to word_size in some cases in [#1862](https://github.com/vllm-project/vllm-ascend/pull/1862).
+- ep_group is not equal to world_size in some cases in [#1862](https://github.com/vllm-project/vllm-ascend/pull/1862).
 - Fixed wheel glibc version incompatibility in [#1808](https://github.com/vllm-project/vllm-ascend/pull/1808).
 - Fixed mc2 process group to resolve self.cpu_group is None in [#1831](https://github.com/vllm-project/vllm-ascend/pull/1831).
-- Pin vllm version to v0.9.1 to make mypy check passed  in [#1904](https://github.com/vllm-project/vllm-ascend/pull/1904).
+- Pin vllm version to v0.9.1 to make mypy check passed in [#1904](https://github.com/vllm-project/vllm-ascend/pull/1904).
 - Applied npu_moe_gating_top_k_softmax for moe to improve perf in [#1902](https://github.com/vllm-project/vllm-ascend/pull/1902).
 - Fixed bug in path_decorator when engine v0 in [#1919](https://github.com/vllm-project/vllm-ascend/pull/1919).
 - Avoid performing cpu all_reduce in disaggregated-prefill scenario in [#1644](https://github.com/vllm-project/vllm-ascend/pull/1644).
@@ -2348,14 +2557,14 @@ This is the 2nd release candidate of v0.9.1 for vLLM Ascend. Please follow the [
 - Add Referer header for CANN package download url. [#1192](https://github.com/vllm-project/vllm-ascend/pull/1192)
 - Add reinstall instructions doc [#1370](https://github.com/vllm-project/vllm-ascend/pull/1370)
 - Update Disaggregate prefill README [#1379](https://github.com/vllm-project/vllm-ascend/pull/1379)
-- Disaggregate prefill for kv cache register style  [#1296](https://github.com/vllm-project/vllm-ascend/pull/1296)
+- Disaggregate prefill for kv cache register style [#1296](https://github.com/vllm-project/vllm-ascend/pull/1296)
 - Fix errors and non-standard parts in examples/disaggregate_prefill_v1/README.md in [#1965](https://github.com/vllm-project/vllm-ascend/pull/1965)
 
 ### Known Issues
 
 - Full graph mode support are not yet available for specific hardware types with full_cuda_graphenable. [#2182](https://github.com/vllm-project/vllm-ascend/issues/2182)
 - Qwen3 MoE aclgraph mode with tp failed when enable ep due to bincount error [#2226](https://github.com/vllm-project/vllm-ascend/issues/2226)
-- As mentioned in the v0.9.1rc1 release note, Atlas 300I series support will NOT be included.
+- As mentioned in the v0.9.1rc1 release note, Atlas 300I series support was NOT included in v0.9.1 final release. This restriction has been lifted in v0.9.2rc1 with improved performance and W8A8 quantization support.
 
 ## v0.9.2rc1 - 2025.07.11
 
@@ -2365,7 +2574,7 @@ This is the 1st release candidate of v0.9.2 for vLLM Ascend. Please follow the [
 
 - Pooling model works with V1 engine now. You can take a try with Qwen3 embedding model [#1359](https://github.com/vllm-project/vllm-ascend/pull/1359).
 - The performance on Atlas 300I series has been improved. [#1591](https://github.com/vllm-project/vllm-ascend/pull/1591)
-- aclgraph mode works with Moe models now. Currently, only Qwen3 Moe is well tested. [#1381](https://github.com/vllm-project/vllm-ascend/pull/1381)
+- aclgraph mode works with MoE models now. Currently, only Qwen3 MoE is well tested. [#1381](https://github.com/vllm-project/vllm-ascend/pull/1381)
 
 ### Core
 
@@ -2481,7 +2690,7 @@ This is the 1st release candidate of v0.9.0 for vllm-ascend. Please follow the [
 ### Core
 
 - The performance of multi-step scheduler has been improved. Thanks for the contribution from China Merchants Bank. [#814](https://github.com/vllm-project/vllm-ascend/pull/814)
-- LoRA,Multi-LoRA and Dynamic Serving are supported for V1 Engine now. Thanks for the contribution from China Merchants Bank. [#893](https://github.com/vllm-project/vllm-ascend/pull/893)
+- LoRA, Multi-LoRA and Dynamic Serving are supported for V1 Engine now. Thanks for the contribution from China Merchants Bank. [#893](https://github.com/vllm-project/vllm-ascend/pull/893)
 - Prefix cache and chunked prefill feature works now [#782](https://github.com/vllm-project/vllm-ascend/pull/782) [#844](https://github.com/vllm-project/vllm-ascend/pull/844)
 - Spec decode and MTP features work with V1 Engine now. [#874](https://github.com/vllm-project/vllm-ascend/pull/874) [#890](https://github.com/vllm-project/vllm-ascend/pull/890)
 - DP feature works with DeepSeek now. [#1012](https://github.com/vllm-project/vllm-ascend/pull/1012)
@@ -2502,23 +2711,23 @@ This is the 1st release candidate of v0.9.0 for vllm-ascend. Please follow the [
 - From this release, binary wheel package will be released as well. [#775](https://github.com/vllm-project/vllm-ascend/pull/775)
 - The contributor doc site is [added](https://docs.vllm.ai/projects/ascend/en/latest/community/contributors.html)
 
-### Known Issue
+### Known Issues
 
 - In some case, vLLM process may be crashed with aclgraph enabled. We're working this issue and it'll be fixed in the next release.
 - Multi node data-parallel doesn't work with this release. This is a known issue in vllm and has been fixed on main branch. [#18981](https://github.com/vllm-project/vllm/pull/18981)
 
 ## v0.7.3.post1 - 2025.05.29
 
-This is the first post release of 0.7.3. Please follow the [official doc](https://docs.vllm.ai/projects/ascend/en/v0.7.3) to start the journey. It includes the following changes:
+This is the first post release of v0.7.3. Please follow the [official doc](https://docs.vllm.ai/projects/ascend/en/v0.7.3) to start the journey. It includes the following changes:
 
 ### Highlights
 
-- Qwen3 and Qwen3MOE is supported now. The performance and accuracy of Qwen3 is well tested. You can try it now. Mindie Turbo is recommended to improve the performance of Qwen3. [#903](https://github.com/vllm-project/vllm-ascend/pull/903) [#915](https://github.com/vllm-project/vllm-ascend/pull/915)
+- Qwen3 and Qwen3MOE is supported now. The performance and accuracy of Qwen3 is well tested. You can try it now. MindIE Turbo is recommended to improve the performance of Qwen3. [#903](https://github.com/vllm-project/vllm-ascend/pull/903) [#915](https://github.com/vllm-project/vllm-ascend/pull/915)
 - Added a new performance guide. The guide aims to help users to improve vllm-ascend performance on system level. It includes OS configuration, library optimization, deploy guide and so on. [#878](https://github.com/vllm-project/vllm-ascend/pull/878) [Doc Link](https://docs.vllm.ai/projects/ascend/en/v0.7.3/developer_guide/performance/optimization_and_tuning.html)
 
 ### Bug Fixes
 
-- Qwen2.5-VL  works for RLHF scenarios now. [#928](https://github.com/vllm-project/vllm-ascend/pull/928)
+- Qwen2.5-VL works for RLHF scenarios now. [#928](https://github.com/vllm-project/vllm-ascend/pull/928)
 - Users can launch the model from online weights now. e.g. from huggingface or modelscope directly [#858](https://github.com/vllm-project/vllm-ascend/pull/858) [#918](https://github.com/vllm-project/vllm-ascend/pull/918)
 - The meaningless log info `UserWorkspaceSize0` has been cleaned. [#911](https://github.com/vllm-project/vllm-ascend/pull/911)
 - The log level for `Failed to import vllm_ascend_C` has been changed to `warning` instead of `error`. [#956](https://github.com/vllm-project/vllm-ascend/pull/956)
@@ -2544,7 +2753,7 @@ We are excited to announce the release of 0.7.3 for vllm-ascend. This is the fir
 
 ### Core
 
-- LoRA、Multi-LoRA And Dynamic Serving is supported now. The performance will be improved in the next release. Please follow the official doc for more usage information. Thanks for the contribution from China Merchants Bank. [#700](https://github.com/vllm-project/vllm-ascend/pull/700)
+- LoRA, Multi-LoRA And Dynamic Serving is supported now. The performance will be improved in the next release. Please follow the official doc for more usage information. Thanks for the contribution from China Merchants Bank. [#700](https://github.com/vllm-project/vllm-ascend/pull/700)
 
 ### Models
 
@@ -2566,7 +2775,7 @@ This is the 1st release candidate of v0.8.5 for vllm-ascend. Please follow the [
 
 - Upgrade CANN version to 8.1.RC1 to support chunked prefill and automatic prefix caching (`--enable_prefix_caching`) when V1 is enabled [#747](https://github.com/vllm-project/vllm-ascend/pull/747)
 - Optimize Qwen2 VL and Qwen 2.5 VL [#701](https://github.com/vllm-project/vllm-ascend/pull/701)
-- Improve Deepseek V3 eager mode and graph mode performance, now you can use --additional_config={'enable_graph_mode': True} to enable graph mode. [#598](https://github.com/vllm-project/vllm-ascend/pull/598) [#719](https://github.com/vllm-project/vllm-ascend/pull/719)
+- Improve Deepseek V3 eager mode and graph mode performance, now you can use --additional-config={'enable_graph_mode': True} to enable graph mode. [#598](https://github.com/vllm-project/vllm-ascend/pull/598) [#719](https://github.com/vllm-project/vllm-ascend/pull/719)
 
 ### Core
 
@@ -2592,7 +2801,7 @@ This is the second release candidate of v0.8.4 for vllm-ascend. Please follow th
 
 - Qwen3 and Qwen3MOE is supported now. Please follow the [official doc](https://github.com/vllm-project/vllm-ascend/blob/v0.8.4rc2/docs/source/tutorials/single_npu.md) to run the quick demo. [#709](https://github.com/vllm-project/vllm-ascend/pull/709)
 - Ascend W8A8 quantization method is supported now. Please take the [official doc](https://github.com/vllm-project/vllm-ascend/blob/v0.8.4rc2/docs/source/tutorials/multi_npu_quantization.md) for example. Any [feedback](https://github.com/vllm-project/vllm-ascend/issues/619) is welcome. [#580](https://github.com/vllm-project/vllm-ascend/pull/580)
-- DeepSeek V3/R1 works with DP, TP and MTP now. Please note that it's still in experimental status. Let us know if you hit any problem. [#429](https://github.com/vllm-project/vllm-ascend/pull/429) [#585](https://github.com/vllm-project/vllm-ascend/pull/585)  [#626](https://github.com/vllm-project/vllm-ascend/pull/626) [#636](https://github.com/vllm-project/vllm-ascend/pull/636) [#671](https://github.com/vllm-project/vllm-ascend/pull/671)
+- DeepSeek V3/R1 works with DP, TP and MTP now. Please note that it's still in experimental status. Let us know if you hit any problem. [#429](https://github.com/vllm-project/vllm-ascend/pull/429) [#585](https://github.com/vllm-project/vllm-ascend/pull/585) [#626](https://github.com/vllm-project/vllm-ascend/pull/626) [#636](https://github.com/vllm-project/vllm-ascend/pull/636) [#671](https://github.com/vllm-project/vllm-ascend/pull/671)
 
 ### Core
 
@@ -2614,7 +2823,7 @@ This is the first release candidate of v0.8.4 for vllm-ascend. Please follow the
 ### Highlights
 
 - vLLM V1 engine experimental support is included in this version. You can visit [official guide](https://docs.vllm.ai/en/v0.8.4/getting_started/v1_user_guide.html) to get more detail. By default, vLLM will fallback to V0 if V1 doesn't work, please set `VLLM_USE_V1=1` environment if you want to use V1 forcibly.
-- LoRA、Multi-LoRA And Dynamic Serving is supported now. The performance will be improved in the next release. Please follow the [official doc](https://docs.vllm.ai/en/v0.8.4/features/lora.html) for more usage information. Thanks for the contribution from China Merchants Bank. [#521](https://github.com/vllm-project/vllm-ascend/pull/521).
+- LoRA, Multi-LoRA And Dynamic Serving is supported now. The performance will be improved in the next release. Please follow the [official doc](https://docs.vllm.ai/en/v0.8.4/features/lora.html) for more usage information. Thanks for the contribution from China Merchants Bank. [#521](https://github.com/vllm-project/vllm-ascend/pull/521).
 - Sleep Mode feature is supported. Currently it only works on V0 engine. V1 engine support will come soon. [#513](https://github.com/vllm-project/vllm-ascend/pull/513)
 
 ### Core
@@ -2639,7 +2848,7 @@ This is 2nd release candidate of v0.7.3 for vllm-ascend. Please follow the [offi
 
 ### Highlights
 
-- Add Ascend Custom Ops framework. Developers now can write customs ops using AscendC. An example ops `rotary_embedding` is added. More tutorials will come soon. The Custom Ops compilation is disabled by default when installing vllm-ascend. Set `COMPILE_CUSTOM_KERNELS=1` to enable it.  [#371](https://github.com/vllm-project/vllm-ascend/pull/371)
+- Add Ascend Custom Ops framework. Developers now can write customs ops using AscendC. An example ops `rotary_embedding` is added. More tutorials will come soon. The Custom Ops compilation is disabled by default when installing vllm-ascend. Set `COMPILE_CUSTOM_KERNELS=1` to enable it. [#371](https://github.com/vllm-project/vllm-ascend/pull/371)
 - V1 engine is basically supported in this release. The full support will be done in 0.8.X release. If you hit any issue or have any requirement of V1 engine. Please tell us [this issue](https://github.com/vllm-project/vllm-ascend/issues/414). [#376](https://github.com/vllm-project/vllm-ascend/pull/376)
 - Prefix cache feature works now. You can set `enable_prefix_caching=True` to enable it. [#282](https://github.com/vllm-project/vllm-ascend/pull/282)
 
@@ -2721,4 +2930,4 @@ Please follow the [official doc](https://docs.vllm.ai/projects/ascend/en/v0.7.1)
 
 - This release relies on an unreleased torch_npu version. It has been installed within official container image already. Please [install](https://github.com/vllm-project/vllm-ascend/blob/v0.7.1rc1/docs/source/installation.md) it manually if you are using non-container environment.
 - There are logs like `No platform detected, vLLM is running on UnspecifiedPlatform` or `Failed to import from vllm._C with ModuleNotFoundError("No module named 'vllm._C'")` shown when running vllm-ascend. It actually doesn't affect any functionality and performance. You can just ignore it. And it has been fixed in this [PR](https://github.com/vllm-project/vllm/pull/12432) which will be included in v0.7.3 soon.
-- There are logs like `# CPU blocks: 35064, # CPU blocks: 2730` shown when running vllm-ascend which should be `# NPU blocks:` . It actually doesn't affect any functionality and performance. You can just ignore it. And it has been fixed in this [PR](https://github.com/vllm-project/vllm/pull/13378) which will be included in v0.7.3 soon.
+- There are logs like `# CPU blocks: 35064, # CPU blocks: 2730` shown when running vllm-ascend which should be `# NPU blocks:`. It actually doesn't affect any functionality and performance. You can just ignore it. And it has been fixed in this [PR](https://github.com/vllm-project/vllm/pull/13378) which will be included in v0.7.3 soon.

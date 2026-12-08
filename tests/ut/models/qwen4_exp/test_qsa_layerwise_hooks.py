@@ -7,7 +7,6 @@ from types import SimpleNamespace
 import torch
 
 from vllm_ascend.models.qwen4_exp import qsa
-from vllm_ascend.utils import vllm_version_is
 
 
 def test_qsa_restores_before_updates_and_opens_prefetch_after_updates(monkeypatch):
@@ -39,10 +38,11 @@ def test_qsa_restores_before_updates_and_opens_prefetch_after_updates(monkeypatc
         def __call__(self, *args, **kwargs):
             order.append("indexer_update")
             selected = torch.zeros(2, self.output_width, dtype=torch.int32)
-            return selected if vllm_version_is("0.32.0") else (selected, None)
+            return selected, None
 
     owner = SimpleNamespace(
         layer_name="main",
+        hisparse_cache=None,
         kv_cache=(torch.zeros(1), torch.zeros(1)),
         indexer=Indexer(),
         topk_indices_buffer=torch.zeros(2, 4, dtype=torch.int32),

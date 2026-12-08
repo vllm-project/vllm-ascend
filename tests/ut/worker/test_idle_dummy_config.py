@@ -18,14 +18,20 @@ def test_idle_dummy_batch_scopes_and_restores_config(fails):
     def dummy(num_tokens, **kwargs):
         assert get_current_vllm_config() is config
         assert num_tokens == 2
-        assert kwargs == {"uniform_decode": True, "skip_gdn_state_update": True}
+        # The idle dummy forward keeps the EPLB record gate alive so the
+        # tokens its experts execute for the busy ranks reach the window.
+        assert kwargs == {
+            "uniform_decode": True,
+            "skip_gdn_state_update": True,
+            "keep_eplb_recording": True,
+        }
         if fails:
             raise RuntimeError("dummy failed")
 
     worker = SimpleNamespace(
         vllm_config=config,
         log_memory_stats=Mock(),
-        model_runner=SimpleNamespace(uniform_decode_query_len=2, _dummy_run=dummy),
+        model_runner=SimpleNamespace(uniform_decode_query_len=2, decode_query_len=2, _dummy_run=dummy),
     )
     with set_current_vllm_config(outer_config):
         if fails:

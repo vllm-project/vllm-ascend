@@ -43,6 +43,7 @@ from vllm.config import (
 from vllm.distributed import (
     get_ep_group,
     get_pp_group,
+    get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
 )
 from vllm.forward_context import get_forward_context, is_forward_context_available
@@ -87,16 +88,20 @@ from vllm.model_executor.models.utils import (
     make_empty_intermediate_tensors_factory,
     make_layers,
     maybe_prefix,
+    spec_decode_needs_target_embed,
 )
 from vllm.sequence import IntermediateTensors
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
     KVCacheSpec,
     get_kv_quant_mode,
 )
 
+from vllm_ascend.core.kv_cache_compat import (
+    FullAttentionSpec,
+)
+from vllm_ascend.core.kv_cache_interface import AscendMiniMaxM3Int8CacheSpec
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_all_gather,
@@ -116,18 +121,22 @@ from vllm_ascend.models.minimax_m3.msa_m3 import (
     _register_m3_sparse_packed_modules,
     _use_fused_qkv_indexer,
 )
-from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
-from vllm_ascend.worker.v2.pp_transport import (
-    PPTransportDataType,
-    add_pp_transport_tensors,
-    get_pp_transport_tensors,
-)
+from vllm_ascend.models.minimax_m3.ops.msa_m3_npu import _quantize_index_int8
+from vllm_ascend.ops.mmrs import SequenceParallelMMReduceScatterOp
+from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type, vllm_version_is
 from vllm_ascend.worker.v2.pp_transport import (
     make_empty_intermediate_tensors as make_pp_empty_intermediate_tensors,
 )
 
+if not vllm_version_is("0.34.0"):
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+
 _FP8_E4M3_MAX = 448.0
 _MAX_FUSED_QKNORM_ROPE_CACHE_INSERT_TOKENS = 262144
+# Prefill batches fuse the O-projection MM + ReduceScatter only inside this
+# token-count range; other batches stay on the plain MM + ReduceScatter path.
+_MMRS_MIN_TOKENS = 256
+_MMRS_MAX_TOKENS = 16384
 
 
 def _resolve_layer_kv_cache_dtype(
@@ -352,11 +361,56 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         compilation_config.static_forward_context[self.layer_name] = self
         self.kv_cache = torch.tensor([])
 
+        if self.kv_cache_torch_dtype == torch.int8:
+            self.int8_v_scale = nn.Parameter(
+                torch.empty(self.num_kv_heads, self.head_dim, dtype=torch.float32), requires_grad=False
+            )
+            self.int8_v_scale.weight_loader = self._load_int8_v_scale
+            self.register_buffer("int8_p_scale", torch.full((1,), 127.0, dtype=torch.float32), persistent=False)
+
+    def _load_int8_v_scale(self, param: nn.Parameter, weight: torch.Tensor) -> None:
+        # Match the V projection's replicated or sharded KV-head assignment.
+        start = get_tensor_model_parallel_rank() // self.qkv_proj.num_kv_head_replicas * self.num_kv_heads
+        scales = weight.reshape(self.total_num_kv_heads, self.head_dim)
+        default_weight_loader(param, scales.narrow(0, start, self.num_kv_heads))
+
+    def _quantize_kv_int8(
+        self,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        k_scale_cache: torch.Tensor,
+        slots: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        key_int8, scale = torch_npu.npu_dynamic_quant(key.reshape(-1, self.head_dim).contiguous())
+        # GBSA stores scales in [block, head, token] order.
+        block_size = k_scale_cache.shape[2]
+        page_stride = k_scale_cache.stride(0)
+        head_offsets = torch.arange(self.num_kv_heads, device=slots.device) * block_size
+        scale_slots = slots[:, None] + (slots[:, None] // block_size * (page_stride - block_size) + head_offsets)
+        # Index a flat alias of the physical storage without writing the gaps between scale pages.
+        scale_span = (k_scale_cache.shape[0] - 1) * page_stride + self.num_kv_heads * block_size
+        torch.ops._C_ascend.npu_scatter_nd_update_sk(
+            k_scale_cache.as_strided((scale_span, 1), (1, 1)),
+            scale_slots.reshape(-1, 1),
+            scale.reshape(-1, 1),
+        )
+        value_int8 = (value / self.int8_v_scale.to(value.dtype)).round().clamp(-127, 127).to(torch.int8)
+        return key_int8.view_as(key), value_int8
+
     def get_attn_backend(self) -> type[AscendMiniMaxM3SparseBackend]:
         return self.attn_backend
 
+    if not vllm_version_is("0.34.0"):
+
+        def get_kv_cache_config(self, vllm_config: VllmConfig):
+            spec = self.get_kv_cache_spec(vllm_config)
+            if spec is None:
+                return None
+            return FullAttentionManager.layer_config(spec)
+
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec | None:
-        return FullAttentionSpec(
+        spec_cls = AscendMiniMaxM3Int8CacheSpec if self.kv_cache_torch_dtype == torch.int8 else FullAttentionSpec
+        return spec_cls(
             block_size=vllm_config.cache_config.block_size,
             num_kv_heads=self.num_kv_heads,
             head_size=self.head_dim,
@@ -381,28 +435,26 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
 
         from vllm_ascend.device.device_op import DeviceOperator
 
-        key_cache, value_cache = self.kv_cache
+        key_cache, value_cache = self.kv_cache[:2]
         num_tokens = main_meta.num_actual_tokens
         k_insert = key[:num_tokens].view(-1, self.num_kv_heads, self.head_dim)
         v_insert = value[:num_tokens].view(-1, self.num_kv_heads, self.head_dim)
-        k_insert = _cast_for_cache(k_insert, key_cache)
-        v_insert = _cast_for_cache(v_insert, value_cache)
-        DeviceOperator.reshape_and_cache(
-            k_insert,
-            v_insert,
-            key_cache,
-            value_cache,
-            main_meta.slot_mapping[:num_tokens],
-        )
+        slots = main_meta.slot_mapping[:num_tokens]
+        if key_cache.dtype == torch.int8:
+            k_insert, v_insert = self._quantize_kv_int8(k_insert, v_insert, self.kv_cache[2], slots)
+        else:
+            k_insert = _cast_for_cache(k_insert, key_cache)
+            v_insert = _cast_for_cache(v_insert, value_cache)
+        DeviceOperator.reshape_and_cache(k_insert, v_insert, key_cache, value_cache, slots)
 
-        idx_cache = self.indexer.index_cache.kv_cache
-        if isinstance(idx_cache, (tuple, list)):
-            idx_cache = idx_cache[0]
-        _scatter_index_cache(
-            idx_cache,
-            index_key[:num_tokens],
-            index_meta.slot_mapping[:num_tokens],
-        )
+        idx_caches = self.indexer.index_cache.kv_cache
+        idx_cache = idx_caches[0] if isinstance(idx_caches, (tuple, list)) else idx_caches
+        idx_key = index_key[:num_tokens]
+        idx_slots = index_meta.slot_mapping[:num_tokens]
+        if idx_cache.dtype == torch.int8:
+            idx_key, idx_scale = _quantize_index_int8(idx_key.reshape(-1, idx_cache.shape[-1]))
+            _scatter_index_cache(idx_caches[1], idx_scale.reshape(-1, 1), idx_slots)
+        _scatter_index_cache(idx_cache, idx_key, idx_slots)
 
     def _sparse_prepare(
         self,
@@ -487,6 +539,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         return (
             HAS_TRITON
             and hidden_states.shape[0] <= _MAX_FUSED_QKNORM_ROPE_CACHE_INSERT_TOKENS
+            and self.kv_cache_torch_dtype != torch.int8
             and hidden_states.device.type == "npu"
             and hidden_states.dtype == torch.bfloat16
             and positions.ndim == 1
@@ -590,7 +643,11 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
 def _sparse_attention_layer_ids(config: PretrainedConfig) -> set[int]:
     cfg = getattr(config, "sparse_attention_config", None)
     if not cfg:
-        return set()
+        return {
+            i
+            for i, layer_type in enumerate(getattr(config, "layer_types", None) or ())
+            if layer_type == "minimax_m3_sparse"
+        }
     freq = cfg.get("sparse_attention_freq")
     if freq is None:
         return set()
@@ -700,7 +757,9 @@ class MiniMaxM3MLP(nn.Module):
             reduce_results=False if is_sequence_parallel else reduce_results,
             prefix=f"{prefix}.down_proj",
         )
-        if hidden_act == "swigluoai":
+        # Transformers uses silu for the pointwise fallback. The model's
+        # gate/up projection still uses the SwiGLU-OAI clamp and scale.
+        if hidden_act == "swigluoai" or (hidden_act == "silu" and getattr(config, "mlp_layer_types", None) is not None):
             use_mx_quant = (
                 get_ascend_device_type() == AscendDeviceType.A5
                 and _is_w8a8_mxfp8_linear(self.gate_up_proj)
@@ -984,20 +1043,17 @@ class MiniMaxM3DecoderLayer(nn.Module):
         # rest of sglang -- ``OperationsStrategy``, ``LayerScatterModes``,
         # ``LayerCommunicator``, ``gpt_oss``, ``falcon_h1`` etc all access
         # ``layer.is_layer_sparse``.
-        self.is_layer_sparse = moe_layer_freq[layer_idx] != 0 if moe_layer_freq is not None else True
+        mlp_layer_types = getattr(config, "mlp_layer_types", None)
+        if mlp_layer_types is not None:
+            self.is_layer_sparse = mlp_layer_types[layer_idx] == "sparse"
+        else:
+            self.is_layer_sparse = moe_layer_freq is None or moe_layer_freq[layer_idx] != 0
         # Keep both dense and MoE layers sequence-sharded. Dense MLPs gather
         # around their TP-sharded weights; MoE layers use the SP-aware runner.
         # Pipeline stages close the SP region before handing tensors onward.
         self.use_sequence_parallel = parallel_config.use_sequence_parallel_moe
 
         sparse_attention_config = getattr(config, "sparse_attention_config", None)
-
-        if sparse_attention_config is not None:
-            is_sparse_attention_layer = layer_idx in _sparse_attention_layer_ids(config)
-            disable_index_value = sparse_attention_config["sparse_disable_index_value"][layer_idx] == 1
-        else:
-            is_sparse_attention_layer = False
-            disable_index_value = False
 
         attn_kwargs = dict(
             hidden_size=self.hidden_size,
@@ -1014,7 +1070,19 @@ class MiniMaxM3DecoderLayer(nn.Module):
             prefix=f"{prefix}.self_attn",
             reduce_results=not self.use_sequence_parallel,
         )
-        if is_sparse_attention_layer:
+        if layer_idx in _sparse_attention_layer_ids(config):
+            if not sparse_attention_config:
+                sparse_attention_config = {
+                    "sparse_num_index_heads": config.index_n_heads,
+                    "sparse_index_dim": config.index_head_dim,
+                    "sparse_topk_blocks": config.index_topk_blocks,
+                    "sparse_block_size": config.index_block_size,
+                    "sparse_local_block": config.index_local_blocks,
+                }
+                # The Transformers schema only supports index Q/K projections.
+                disable_index_value = True
+            else:
+                disable_index_value = sparse_attention_config["sparse_disable_index_value"][layer_idx] == 1
             self.self_attn = MiniMaxM3SparseAttention(
                 **attn_kwargs,
                 sparse_cfg=sparse_attention_config,
@@ -1022,6 +1090,19 @@ class MiniMaxM3DecoderLayer(nn.Module):
             )
         else:
             self.self_attn = MiniMaxM3Attention(**attn_kwargs)
+
+        # With sequence parallelism, transfer the post-attention ReduceScatter
+        # to the O-projection: fused MMRS when possible, plain MM +
+        # ReduceScatter otherwise; both paths return the SP token shard, so
+        # no external ReduceScatter is needed here. Without SP the
+        # O-projection keeps its plain GEMM forward.
+        if self.use_sequence_parallel:
+            self.self_attn.o_proj.custom_op = SequenceParallelMMReduceScatterOp(
+                self.self_attn.o_proj,
+                attention_layer_name=f"{prefix}.self_attn.attn",
+                min_tokens=_MMRS_MIN_TOKENS,
+                max_tokens=_MMRS_MAX_TOKENS,
+            )
 
         if self.is_layer_sparse:
             self.block_sparse_moe = MiniMaxM3MoE(
@@ -1090,7 +1171,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
 
         # Fully Connected
         if self.use_sequence_parallel:
-            hidden_states = sp_reduce_scatter(hidden_states)
+            # `sp_reduce_scatter` has been included in `SequenceParallelMMReduceScatterOp`
             if not input_is_sequence_parallel:
                 residual = sp_shard(residual)
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
@@ -1126,7 +1207,7 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
 
         self.vocab_size = text_config.vocab_size
         self.num_hidden_layers = text_config.num_hidden_layers
-        if get_pp_group().is_first_rank:
+        if get_pp_group().is_first_rank or spec_decode_needs_target_embed(vllm_config):
             self.embed_tokens = VocabParallelEmbedding(
                 text_config.vocab_size,
                 text_config.hidden_size,
@@ -1175,16 +1256,21 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
             else:
                 hidden_states = self.embed_input_ids(input_ids)
             residual = None
+            remote_aux_hidden_states: list[torch.Tensor] = []
             aux_hidden_states: list[torch.Tensor] = []
             self._maybe_add_hidden_state(aux_hidden_states, 0, hidden_states, residual)
         else:
             assert intermediate_tensors is not None
             hidden_states = intermediate_tensors["hidden_states"]
             residual = intermediate_tensors["residual"]
-            aux_hidden_states = get_pp_transport_tensors(
-                intermediate_tensors,
-                PPTransportDataType.AUX_HIDDEN_STATES,
-            )
+            # v0.34.0 relays earlier stages' aux slots through the PP tensors;
+            # vLLM main instead merges them in the runner, so this returns [].
+            # Only this stage's own captures are packed into the outgoing
+            # payload: re-packing the relayed slots would duplicate them and
+            # shift the local slot keys.
+            remote_aux_hidden_states = self.collect_remote_aux_hidden_states(intermediate_tensors)
+            # Annotated in the first-rank branch above; mypy flags a redefinition.
+            aux_hidden_states = []
 
         hidden_states_are_sp = False
         sp_forward_context = None
@@ -1231,15 +1317,16 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
                 hidden_states = sp_all_gather(hidden_states)[: positions.shape[0]]
                 residual = sp_all_gather(residual)[: positions.shape[0]]
             intermediate_tensors = IntermediateTensors({"hidden_states": hidden_states, "residual": residual})
-            return add_pp_transport_tensors(
-                intermediate_tensors,
-                PPTransportDataType.AUX_HIDDEN_STATES,
-                aux_hidden_states,
+            return IntermediateTensors(
+                {**intermediate_tensors.tensors, **self.pack_local_aux_hidden_states(aux_hidden_states)}
             )
         hidden_states, _ = self.norm(hidden_states, residual)
         if hidden_states_are_sp:
             hidden_states = sp_all_gather(hidden_states)[: positions.shape[0]]
 
+        # Order the states by global layer position: everything relayed by the
+        # upstream stages comes before this stage's own captures.
+        aux_hidden_states = remote_aux_hidden_states + aux_hidden_states
         if len(aux_hidden_states) > 0:
             return hidden_states, aux_hidden_states
 
@@ -1315,6 +1402,16 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
             if spec_layer is not None:
                 mark_skipped("spec_decode")
                 continue  # skip spec decode layers for main model
+
+            if name.endswith(".fa_v.scale"):
+                name = name.removesuffix(".fa_v.scale").removesuffix(".mla_attn.mla_attn") + ".int8_v_scale"
+                if name in params_dict:
+                    param = params_dict[name]
+                    param.weight_loader(param, loaded_weight)
+                    mark_loaded(name)
+                else:
+                    mark_skipped("nonlocal_or_non_int8_v_scale")
+                continue
 
             # Sparse layers fold index_q/index_k into fused qkv_proj (handled below).
             # Other index_* weights (e.g. index_v/index_o) load explicitly here.

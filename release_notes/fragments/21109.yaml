@@ -2,8 +2,7 @@ pr: 21109
 entries:
   - category: feature
     text: >-
-      AscendStore now reports async-loadable requests through the connector
-      `may_load_async` hook, so the upstream `--max-num-inflight-kv-loads` cap
-      applies to KV-pool async loads: hit requests can start loading while the
-      running batch is full, and the number of loads holding KV blocks is
-      bounded. Requires a vLLM build containing vllm-project/vllm#65319.
+      With AscendStore bulk asynchronous loading and pool lookup enabled,
+      set `--max-num-inflight-kv-loads N` to start loading cached prefixes
+      while the running batch is full. At most N requests can hold KV blocks
+      for these loads before entering the running batch.

@@ -13,24 +13,23 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""KV dump queue / claim / D2H orchestration mixin for RuntimeGuardProcessor."""
+"""KV dump queue / local stash / D2H orchestration mixin for RuntimeGuardProcessor."""
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import defaultdict, deque
 from pathlib import Path
 from typing import Any
 
-from vllm.distributed.parallel_state import get_tp_group
-
 from vllm_ascend.logger import init_logger_ascend
-from vllm_ascend.observability.runtime_config.dist import sync_task_bus
 from vllm_ascend.observability.runtime_guard.dump import (
     REQUEST_FINISHED_AT_DUMP_KEY,
     KvCacheReader,
-    block_ids_for_request,
+    group0_pages,
     kv_dump_wave_dirname,
     parse_dump_arm_wave,
+    request_manager_blocks,
+    write_kv_dump_request_info,
     write_kv_dump_skipped,
 )
 from vllm_ascend.observability.runtime_guard.rank_gate import (
@@ -39,9 +38,42 @@ from vllm_ascend.observability.runtime_guard.rank_gate import (
     should_dump_kv_on_rank,
     should_run_wave_sync_on_rank,
 )
-from vllm_ascend.observability.runtime_guard.state import RequestGuardStore
+from vllm_ascend.observability.runtime_guard.state import MANUAL_TRIGGER_TYPE, RequestGuardStore
 
 logger = init_logger_ascend(__name__)
+
+# Cross-drain memory for dump arms (bounded; eviction only loses protection
+# for very old arms — refunds land in the same drain or the next one).
+_SETTLED_DUMP_ARMS_MAX = 1024
+# Heavy-save fallback: when the ActionQueue stays full, split a batch into
+# chunks of this many shards so at most one chunk is lost, not the whole batch.
+_DUMP_SAVE_CHUNK_SHARDS = 32
+
+
+def _settle_dump_arm(proc: Any, arm_id: str) -> None:
+    """Record that ``arm_id`` resolved in a drain (snapshots produced or refunded).
+
+    ``_run_kv_dumps`` bookkeeping is per-call; jobs of one arm may split across
+    two drains (deferred / manual paths). Without a cross-drain record the
+    refund loop would refund the same consumed unit twice, or refund an arm
+    whose earlier batch already produced snapshots. Best-effort for plain test
+    doubles without the attributes: single-drain semantics.
+    """
+    settled = getattr(proc, "_settled_dump_arms", None)
+    order = getattr(proc, "_settled_dump_arms_order", None)
+    if settled is None or order is None:
+        return
+    if arm_id in settled:
+        return
+    while len(order) >= _SETTLED_DUMP_ARMS_MAX:
+        settled.discard(order.popleft())
+    settled.add(arm_id)
+    order.append(arm_id)
+
+
+def _dump_arm_already_settled(proc: Any, arm_id: str) -> bool:
+    settled = getattr(proc, "_settled_dump_arms", None)
+    return bool(settled is not None and arm_id in settled)
 
 
 class RuntimeGuardDumpMixin:
@@ -51,9 +83,13 @@ class RuntimeGuardDumpMixin:
     runner: Any
     runtime_config: Any
     quota: Any
+    wave_tracker: Any
     action_executor: Any
     _deferred_kv_dump_jobs: list[dict[str, Any]]
     _kv_dump_jobs: list[dict[str, Any]]
+    # Cross-drain dump-arm settlement (see ``_settle_dump_arm``).
+    _settled_dump_arms: set[str]
+    _settled_dump_arms_order: deque[str]
 
     # Defined on RuntimeGuardReportMixin / RuntimeGuardProcessor.
     _maybe_fire_manual_local: Any
@@ -90,13 +126,16 @@ class RuntimeGuardDumpMixin:
         return True
 
     def _refund_dropped_dump_arms(self, jobs: list[dict[str, Any]]) -> None:
-        """TP0: give back one quota unit per dropped arm that never D2H'd.
+        """TP0: give back one quota unit per arm dropped before a dump tree exists.
 
         One arm = one ``try_consume`` at ``DumpKvAction.prepare`` time (all jobs
-        of an arm share ``arm_id``); mirrors the end-of-wave refund in
-        ``_run_kv_dumps`` for arms that produced no snapshot. Quota lives on
-        the arming rank (action leader = last-PP TP0), so other ranks must not
-        refund. Also releases ``dump_jobs`` pins for dropped reqs.
+        of an arm share ``arm_id``). Used when jobs are discarded before drain
+        (hot-disable / bus failure) so no dump directory was created. Once a
+        drain produces at least one KV snapshot (or a partial D2H),
+        ``_run_kv_dumps`` keeps the consume; a drain that only creates the dump
+        tree or a skip marker (``produced == 0``) refunds the unit. Quota lives
+        on the arming rank (action leader = last-PP TP0), so other ranks must
+        not refund. Also releases ``dump_jobs`` pins for dropped reqs.
         """
         from vllm_ascend.observability.runtime_guard.state import RequestGuardStore
 
@@ -130,14 +169,16 @@ class RuntimeGuardDumpMixin:
         self._kv_dump_jobs.clear()
         self._refund_dropped_dump_arms(jobs)
 
-    def end_of_wave_sync(self, *, allow_manual_dump: bool = True) -> None:
-        """End-of-wave: drain async merged bus, then deferred D2H + manual dump.
+    def end_of_wave(self, *, has_scheduled_tokens: bool = True) -> None:
+        """End-of-wave: drain async merged bus (if needed), then deferred D2H.
 
-        Async last-PP TP path: wave-head only submitted the due broadcast;
-        collectives finish here (ideally already done during forward). Sync /
-        file paths have nothing inflight — drain is a no-op. Non-last PP
-        returns immediately (same gate as ``sync_for_step``).
-        ``allow_manual_dump``: False on dummy / no-sample (do not burn manual_dump).
+        Async last-PP TP path: wave-head submitted the due broadcast to overlap
+        forward. Sampled waves usually already drained in
+        :meth:`RuntimeGuardProcessor.run_sample_phase` (before connector
+        ``post_forward`` / SFA TP Gloo). This call is then a no-op for the bus
+        and only runs deferred D2H + manual dump. No-sample / early-return
+        waves still drain here. Non-last PP returns immediately.
+        ``has_scheduled_tokens``: False on dummy / no-sample (do not burn manual_dump).
         """
         if not should_run_wave_sync_on_rank():
             return
@@ -155,57 +196,23 @@ class RuntimeGuardDumpMixin:
         self._deferred_kv_dump_jobs.clear()
         if deferred and should_dump_kv_on_rank():
             self._run_kv_dumps(deferred)
-        self._maybe_fire_manual_local(allow_manual_dump=allow_manual_dump)
+        self._maybe_fire_manual_local(has_scheduled_tokens=has_scheduled_tokens)
 
-    def _claim_dump_jobs_to_deferred_via_tp(self) -> None:
-        """File/PP>1: move pending auto jobs through TP bus into deferred D2H.
+    def _stash_local_dump_jobs_to_deferred(self) -> None:
+        """Move local ``_kv_dump_jobs`` into deferred D2H (no TP collective).
 
-        When dump is inactive, all dump ranks observe the same
-        ``dump_enabled()`` gate and skip the TP due-vector all_reduce (stray
-        local jobs are dropped — refunding their arms: quota was consumed at
-        arm time). While dump is active, an empty local queue on non-TP0 must
-        still join the bus — only TP0 enqueues — so an empty due-AR remains
-        required for lockstep.
+        last-PP × TP>1 delivers jobs on the merged due bus dump lane. This
+        path is only for ``tp_size<=1`` / missing TP group wave-heads: take
+        the local queue and stash it for ``end_of_wave``. When dump is
+        inactive, stray local jobs are dropped with a per-arm refund.
         """
-        if not should_dump_kv_on_rank():
-            self._drop_pending_dump_jobs()
-            return
-        # Shared config gate (identical on every rank after sync): skip TP bus.
-        if not self.runtime_config.dump_enabled():
+        if not should_dump_kv_on_rank() or not self.runtime_config.dump_enabled():
             self._drop_pending_dump_jobs()
             return
         payload = list(self._kv_dump_jobs)
         self._kv_dump_jobs.clear()
-        try:
-            tp_group = get_tp_group()
-        except Exception:
-            if payload:
-                self._deferred_kv_dump_jobs.extend(payload)
-            return
-        tp_size = int(getattr(tp_group, "world_size", 1) or 1)
-        if tp_size <= 1:
-            if payload:
-                self._deferred_kv_dump_jobs.extend(payload)
-            return
-        try:
-            rank = int(tp_group.rank_in_group)
-        except Exception:
-            rank = 0
-
-        try:
-            jobs = sync_task_bus(
-                tp_group,
-                due_local=bool(rank == 0 and payload),
-                payload=payload if rank == 0 else None,
-                src=0,
-            )
-        except Exception:
-            # Bus failure: payload dropped with no D2H — refund before the
-            # caller's soft-fail swallows the exception.
-            self._refund_dropped_dump_arms(payload)
-            raise
-        if jobs:
-            self._deferred_kv_dump_jobs.extend(list(jobs))
+        if payload:
+            self._deferred_kv_dump_jobs.extend(payload)
 
     def _run_kv_dumps(self, jobs: list[dict[str, Any]]) -> None:
         reader = self.action_executor._kv_reader
@@ -219,10 +226,13 @@ class RuntimeGuardDumpMixin:
         except Exception:
             is_tp0 = True
         # One prepare may queue N jobs after a single try_consume (arm_id).
-        # Refund once per arm if that arm produced no D2H snapshot. Later async
-        # torch.save failure does not refund (see ops docs).
+        # ``ok`` means at least one KV snapshot was produced (keep quota). Empty
+        # outcomes (no_tensors / empty_block_ids / unverified pages) refund so
+        # auto_max_times is not burned without a usable dump. Partial D2H
+        # (produced>0 then failure) keeps the unit. Later async torch.save
+        # failure also does not refund (see ops docs).
         arms: dict[str, dict[str, bool]] = defaultdict(lambda: {"debited": False, "ok": False})
-        seen_req: set[str] = set()
+        seen: set[tuple[str, int | None]] = set()
         drained_ids: list[str] = []
         try:
             for job in jobs:
@@ -234,12 +244,14 @@ class RuntimeGuardDumpMixin:
                     continue
                 # One finish per queued pin (dedupe only skips duplicate D2H).
                 drained_ids.append(req_id)
-                if req_id in seen_req:
-                    continue
-                seen_req.add(req_id)
-                incident_type = str(job.get("incident_type") or "unknown")
                 wave_i = parse_dump_arm_wave(job.get("wave"))
+                dump_key = (req_id, wave_i)
+                if dump_key in seen:
+                    continue
+                seen.add(dump_key)
+                incident_type = str(job.get("incident_type") or "unknown")
                 wave_dir = kv_dump_wave_dirname(wave_i)
+                out_dir = dump_root / incident_type / req_id / wave_dir / rank_tag
 
                 def _skip(
                     reason: str,
@@ -249,6 +261,7 @@ class RuntimeGuardDumpMixin:
                     _incident_type: str = incident_type,
                     _wave_i: int | None = wave_i,
                 ) -> None:
+                    # Evidence marker only — does not keep auto dump quota.
                     write_kv_dump_skipped(
                         dump_root,
                         req_id=_req_id,
@@ -260,15 +273,20 @@ class RuntimeGuardDumpMixin:
                         detail=detail,
                     )
 
-                # Armed jobs always attempt D2H (①). Prefer frozen arm-time
-                # block_ids; fall back to live tables. Stamp finished caveat.
+                # Copy the armed pages only while this rank can still associate
+                # them with the same logical blocks of the same request.
                 finished_at = bool(job.get(REQUEST_FINISHED_AT_DUMP_KEY)) or store.is_request_finished(req_id)
-                armed_bids = job.get("block_ids")
-                if isinstance(armed_bids, list) and armed_bids:
-                    block_ids = [int(x) for x in armed_bids]
-                else:
-                    block_ids = list(block_ids_for_request(self.runner, req_id, None))
-                if not block_ids:
+                rows = job.get("manager_block_ids_by_group") or []
+                table_wave = job.get("dump_block_table_wave")
+                table_end_wave = job.get("dump_block_table_end_wave")
+                live_rows = request_manager_blocks(self.runner, req_id)
+                # Manual dumps can run locally or arm before prefill allocates pages.
+                if incident_type == MANUAL_TRIGGER_TYPE and not any(rows):
+                    rows = live_rows
+                    # The runner thread reads these rows at the end of this wave.
+                    table_wave = self.wave_tracker.current_wave()
+                    table_end_wave = None
+                if not any(rows):
                     logger.warning(
                         "[runtime_guard dump_kv] skip empty local block_ids req_id=%s rank=%s",
                         req_id,
@@ -276,17 +294,89 @@ class RuntimeGuardDumpMixin:
                     )
                     _skip("empty_block_ids")
                     continue
-                out_dir = dump_root / incident_type / req_id / wave_dir / rank_tag
+                # Copy-time verification (#23802): saved rows must still be a
+                # prefix of the request's live rows, else the pages belong to
+                # another request. Empty outcome -> refund (arms policy above).
+                if any(
+                    saved and (gid >= len(live_rows) or live_rows[gid][: len(saved)] != saved)
+                    for gid, saved in enumerate(rows)
+                ):
+                    _skip("request_blocks_unverified")
+                    continue
+                try:
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                except OSError as exc:
+                    logger.warning(
+                        "[runtime_guard dump_kv] mkdir failed req_id=%s dir=%s: %s",
+                        req_id,
+                        out_dir,
+                        exc,
+                    )
+                    _skip("mkdir_failed", detail={"error": f"{type(exc).__name__}: {exc}"})
+                    continue
                 produced = 0
+                # Batch this drain's snapshots into ONE heavy save job (plus
+                # produced-vs-written reconciliation). One heavy submit per
+                # shard (188 per rank) overflowed the bounded ActionQueue
+                # (maxsize 64) and the overflow was silently dropped, losing
+                # .pt shards while the rank log still claimed tensors=188.
+                batch: list = []
+
+                # Bind the loop variables as defaults (B023): the closures
+                # can run later via the async submit queue, when the loop has
+                # already moved on to another request. The lambdas also bind
+                # this iteration's _flush instance so deferred calls cannot
+                # resolve a later job's closure.
+                def _flush(shards: list, *, _req_id: str = req_id, _rank_tag: str = rank_tag) -> None:
+                    if not shards:
+                        return
+                    written = KvCacheReader.write_snapshots(shards)
+                    if len(written) != len(shards):
+                        logger.error(
+                            "[runtime_guard dump_kv] shard loss req_id=%s rank=%s: produced=%d written=%d",
+                            _req_id,
+                            _rank_tag,
+                            len(shards),
+                            len(written),
+                        )
+
+                def _enqueue(shards: list, *, _req_id: str = req_id, _rank_tag: str = rank_tag) -> bool:
+                    if not shards:
+                        return True
+                    if submit is None:
+                        _flush(shards)
+                        return True
+                    if submit(lambda s=shards, f=_flush: f(s)):
+                        return True
+                    # Queue full: degrade to bounded chunks so at most a chunk
+                    # is lost instead of the whole batch.
+                    queued_any = False
+                    for i in range(0, len(shards), _DUMP_SAVE_CHUNK_SHARDS):
+                        chunk = shards[i : i + _DUMP_SAVE_CHUNK_SHARDS]
+                        if submit(lambda c=chunk, f=_flush: f(c)):
+                            queued_any = True
+                        else:
+                            logger.error(
+                                "[runtime_guard dump_kv] batch enqueue failed req_id=%s rank=%s: %d shards lost",
+                                _req_id,
+                                _rank_tag,
+                                len(chunk),
+                            )
+                    return queued_any
+
                 try:
                     for snap in reader.iter_request_snapshots(
                         req_id=req_id,
-                        block_ids=block_ids,
+                        manager_block_ids_by_group=rows,
                         out_dir=out_dir,
                     ):
                         produced += 1
                         # Stamp incident meta for async save failure markers.
                         snap.payload.setdefault("incident_type", incident_type)
+                        snap.payload["dump_copy_wave"] = self.wave_tracker.current_wave()
+                        snap.payload["dump_block_table_wave"] = table_wave
+                        if table_end_wave is not None:
+                            snap.payload["dump_block_table_end_wave"] = table_end_wave
                         if wave_i is not None:
                             snap.payload.setdefault("dump_arm_wave", wave_i)
                         snap.payload.setdefault("dump_root", str(dump_root))
@@ -301,18 +391,29 @@ class RuntimeGuardDumpMixin:
                             ):
                                 if key in job_detail:
                                     snap.payload.setdefault(key, job_detail[key])
-                        if submit is not None:
-                            submit(lambda s=snap: KvCacheReader.write_snapshots([s]))
-                        else:
-                            KvCacheReader.write_snapshots([snap])
+                        batch.append(snap)
                 except Exception as exc:
+                    # Partial capture: persist whatever the drain produced.
+                    try:
+                        _enqueue(batch)
+                    except Exception:
+                        logger.exception(
+                            "[runtime_guard dump_kv] partial batch enqueue failed req_id=%s rank=%s",
+                            req_id,
+                            rank_tag,
+                        )
                     logger.exception(
                         "[runtime_guard dump_kv] dump failed req_id=%s rank=%s",
                         req_id,
                         rank_tag,
                     )
+                    if produced > 0:
+                        # Partial capture — keep the auto_max_times unit.
+                        arms[arm_id]["ok"] = True
+                        _settle_dump_arm(self, arm_id)
                     _skip("d2h_failed", detail={"error": f"{type(exc).__name__}: {exc}"})
                     continue
+                _enqueue(batch)
                 if produced == 0:
                     logger.warning(
                         "[runtime_guard dump_kv] no tensors req_id=%s rank=%s",
@@ -322,6 +423,54 @@ class RuntimeGuardDumpMixin:
                     _skip("no_tensors")
                     continue
                 arms[arm_id]["ok"] = True
+                _settle_dump_arm(self, arm_id)
+                if is_tp0:
+                    # Drain-side request_info write: the local manual fire path
+                    # (_maybe_fire_manual_local) bypasses dump_kv action commit,
+                    # so manual dumps never produced request_info.json. Write it
+                    # from the copy-time-verified rows the shards were actually
+                    # dumped from (TP0 only, synchronous like the skip markers).
+                    # Skip when the arm-time commit already produced its richer
+                    # copy (queue/bcast paths) so it is not clobbered.
+                    if not (out_dir.parent / "request_info.json").exists():
+                        try:
+                            rc = self.runtime_config
+                            save_sensitive = bool(rc.report_save_sensitive_info())
+                            decode_ids = bool(rc.report_decode_token_ids())
+                            max_prompt_ids = int(rc.report_max_prompt_token_ids())
+                            max_output_ids = int(rc.report_max_output_token_ids())
+                            # Match the arm-time writer and the .pt shards:
+                            # block_ids are group-0 kernel pages (the manager
+                            # row expanded by blocks_per_kv_block), not
+                            # scheduler ids, or offline alignment mixes the
+                            # two id spaces when R > 1.
+                            pages = group0_pages(self.runner, rows)
+                            write_kv_dump_request_info(
+                                dump_root,
+                                req_id=req_id,
+                                incident_type=incident_type,
+                                detail={
+                                    **(job.get("detail") or {}),
+                                    "block_ids": pages,
+                                },
+                                rank_tag=rank_tag,
+                                wave=wave_i,
+                                block_ids=(pages if rows else None),
+                                manager_block_ids_by_group=rows,
+                                dump_block_table_wave=table_wave,
+                                dump_block_table_end_wave=table_end_wave,
+                                save_sensitive_info=save_sensitive,
+                                decode_token_ids=decode_ids,
+                                max_prompt_token_ids=max_prompt_ids,
+                                max_output_token_ids=max_output_ids,
+                                request_finished_at_dump=finished_at,
+                            )
+                        except Exception:
+                            logger.exception(
+                                "[runtime_guard dump_kv] request_info write failed req_id=%s wave=%s",
+                                req_id,
+                                wave_i,
+                            )
                 logger.info(
                     "[runtime_guard dump_kv] dumped req_id=%s wave=%s rank=%s tensors=%d "
                     "dir=%s request_finished_at_dump=%s",
@@ -333,9 +482,22 @@ class RuntimeGuardDumpMixin:
                     finished_at,
                 )
             if is_tp0:
-                for meta in arms.values():
-                    if meta["debited"] and not meta["ok"]:
-                        quota.refund(consume_quota=True)
+                refunded = 0
+                for arm_id, meta in arms.items():
+                    if not meta["debited"] or meta["ok"]:
+                        continue
+                    # Split batches: an earlier drain already dumped or
+                    # refunded this arm — never refund one unit twice.
+                    if _dump_arm_already_settled(self, arm_id):
+                        continue
+                    quota.refund(consume_quota=True)
+                    _settle_dump_arm(self, arm_id)
+                    refunded += 1
+                if refunded:
+                    logger.info(
+                        "[runtime_guard dump_kv] refunded %d dump arm(s) with no KV snapshots",
+                        refunded,
+                    )
         finally:
             # Unpin even when D2H skipped/failed (pins were taken on TP0 queue;
             # non-TP0 ranks that never queued are no-ops — dump_jobs stays 0).

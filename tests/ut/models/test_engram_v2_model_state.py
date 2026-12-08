@@ -9,6 +9,7 @@ import pytest
 import torch
 from vllm.config import CUDAGraphMode
 
+from vllm_ascend.device import device_config
 from vllm_ascend.models.deepseek_v41 import model as model_mod
 from vllm_ascend.models.deepseek_v41.engram import model_state as state_mod
 from vllm_ascend.ops.triton import engram_lookback
@@ -56,6 +57,9 @@ def runtime(monkeypatch):
     monkeypatch.setattr(torch.Tensor, "record_stream", lambda tensor, stream: calls.append(("retain", stream.name)))
     monkeypatch.setattr(model_mod, "is_forward_context_available", lambda: context_available[0])
     monkeypatch.setattr(model_mod, "get_forward_context", lambda: context)
+    monkeypatch.setattr(
+        model_mod, "get_pp_group", lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True, world_size=1)
+    )
     return calls, context, aux, context_available
 
 
@@ -264,6 +268,7 @@ def test_forward_only_waits_external_events_on_full_runs(runtime, monkeypatch, m
             return hidden[:, 0]
 
     model.layers = [Layer(1), Layer(2)]
+    model.start_layer, model.end_layer = 0, len(model.layers)
     model.forward(
         torch.arange(4),
         torch.arange(4),
@@ -290,6 +295,7 @@ def make_state(model, monkeypatch):
     state.rope_state = None
     state.supports_mm_inputs = False
     state.prompt_embeds_state = None
+    state.decoder_replay_state = None
     state.model = model
     state.lookback_token_ids = torch.full((4, 2), -1, dtype=torch.int32)
     state._cg_mode = CUDAGraphMode.FULL
@@ -563,8 +569,15 @@ def test_graph_producer_device_count_masks_padding_and_idle_ranks(runtime, monke
     assert state.call_args.args[3].tolist() == [not value for value in expected]
 
 
-def test_graph_producer_capability_excludes_slot_cache_and_collectives(runtime, monkeypatch):
+@pytest.mark.parametrize("device_type", ["A2", "A3", "A5"])
+def test_graph_producer_capability_excludes_slot_cache_and_collectives(runtime, monkeypatch, device_type):
+    monkeypatch.setattr(
+        device_config,
+        "get_device_config",
+        lambda: device_config.DeviceConfig(_device_type=getattr(device_config.AscendDeviceType, device_type)),
+    )
     model = make_model()
+    model.engram_offload_pool = None
     model.use_sequence_parallel = False
     model.engram_hash = SimpleNamespace(use_slot_cache=False)
     group = SimpleNamespace(world_size=1)
@@ -572,6 +585,9 @@ def test_graph_producer_capability_excludes_slot_cache_and_collectives(runtime, 
     for layer in model.layers:
         layer.engram.embed_tokens.dp_size = layer.engram.embed_tokens.tp_size = 1
     assert model.can_capture_engram_producer()
+    model._engram_remote_reader = object()
+    assert not model.can_capture_engram_producer()
+    model._engram_remote_reader = None
     for owner, field, disabled_value in (
         (model, "has_engram", False),
         (model, "_engram_overlap_enabled", False),
@@ -585,6 +601,16 @@ def test_graph_producer_capability_excludes_slot_cache_and_collectives(runtime, 
         setattr(owner, field, disabled_value)
         assert not model.can_capture_engram_producer(), field
         setattr(owner, field, old)
+    model.engram_offload_pool = object()
+    model.layers[1].engram.embed_tokens.tp_size = 4
+    assert model.can_capture_engram_producer()
+    model.engram_offload_pool = None
+    for layer in model.layers:
+        layer.engram.embed_tokens.tp_size = 4
+        layer.engram.embed_tokens._codes_uva = object()
+    assert not model.can_capture_engram_producer()
+    model.layers[1].engram.embed_tokens._codes_uva = None
+    assert not model.can_capture_engram_producer()
 
 
 def test_mask_wait_is_delayed_past_early_layer_compute(runtime):
@@ -610,6 +636,7 @@ def test_mask_wait_is_delayed_past_early_layer_compute(runtime):
             return hidden[:, 0]
 
     model.layers = [Layer(0), Layer(1), Layer(2)]
+    model.start_layer, model.end_layer = 0, len(model.layers)
     model.forward(
         torch.arange(4),
         torch.arange(4),
