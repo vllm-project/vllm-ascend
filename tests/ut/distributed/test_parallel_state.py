@@ -1,3 +1,4 @@
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -41,6 +42,61 @@ def mock_distributed():
         mock_group.return_value.local_rank = 0
         mock_group.return_value.device_group = MagicMock()
         yield
+
+
+@pytest.mark.parametrize(
+    ("pp_size", "backend", "env_buffer_size"),
+    [(1, "hccl", None), (2, "gloo", None), (2, "hccl", None), (2, "hccl", "64"), (2, "hccl", "512")],
+)
+def test_pp_broadcast_group_lifecycle(mock_distributed, monkeypatch, pp_size, backend, env_buffer_size):
+    if env_buffer_size is None:
+        monkeypatch.delenv("HCCL_BUFFSIZE", raising=False)
+    else:
+        monkeypatch.setenv("HCCL_BUFFSIZE", env_buffer_size)
+    config = SimpleNamespace(
+        kvpp_config=SimpleNamespace(size=1),
+        pd_tp_ratio=1,
+        pd_head_ratio=1,
+        finegrained_tp_config=FinegrainedTPConfig(),
+    )
+    group = object()
+    ranks = [[0, 2], [1, 3]]
+    timeout = timedelta(seconds=30)
+    monkeypatch.setattr(parallel_state, "get_ascend_config", lambda: config)
+    monkeypatch.setattr(parallel_state.torch.distributed, "get_backend", lambda _: backend)
+    monkeypatch.setattr(parallel_state.vllm_parallel_state, "get_pp_group", lambda: SimpleNamespace(group_ranks=ranks))
+    monkeypatch.setattr(parallel_state, "get_distributed_timeout_or_none", lambda: timeout)
+    monkeypatch.setattr("vllm_ascend.utils.calculate_dp_buffer_size", lambda: 50)
+    with (
+        patch.object(parallel_state, "init_model_parallel_group"),
+        patch.object(
+            parallel_state.torch.distributed, "new_subgroups_by_enumeration", return_value=(group, [])
+        ) as create,
+        patch.object(parallel_state.torch.distributed, "destroy_process_group") as destroy,
+    ):
+        parallel = ParallelConfig(tensor_parallel_size=2, data_parallel_size=1, pipeline_parallel_size=pp_size)
+        try:
+            assert parallel_state.get_pp_broadcast_group() is None
+            init_ascend_model_parallel(parallel)
+            init_ascend_model_parallel(parallel)  # Repeated initialization reuses the group.
+            if pp_size > 1 and backend == "hccl":
+                options = create.call_args.kwargs["pg_options"]
+                create.assert_called_once_with(
+                    ranks, timeout=timeout, backend="hccl", pg_options=options, group_desc="pp_broadcast"
+                )
+                assert options.hccl_config == {"group_name": "pp_broadcast", "hccl_buffer_size": 200}
+                assert parallel_state.get_pp_broadcast_group() is group
+            else:
+                create.assert_not_called()
+                assert parallel_state.get_pp_broadcast_group() is None
+        finally:
+            destroy_ascend_model_parallel()
+        destroy_ascend_model_parallel()  # Repeated teardown does not destroy twice.
+        if pp_size > 1 and backend == "hccl":
+            destroy.assert_called_once_with(group)
+        else:
+            destroy.assert_not_called()
+        assert parallel_state.get_pp_broadcast_group() is None
 
 
 @pytest.mark.parametrize("otp_size", [0, 1, 2])
@@ -214,6 +270,16 @@ def test_kvpp_group_stays_inside_pipeline_stage(monkeypatch, size, pcp_size):
     monkeypatch.setattr(parallel_state.torch.distributed, "is_initialized", lambda: True)
     monkeypatch.setattr(parallel_state.torch.distributed, "get_world_size", lambda: 8)
     monkeypatch.setattr(parallel_state.torch.distributed, "get_backend", lambda _: "hccl")
+    monkeypatch.setattr(
+        parallel_state.vllm_parallel_state,
+        "get_pp_group",
+        lambda: SimpleNamespace(group_ranks=[[i, i + 4] for i in range(4)]),
+    )
+    monkeypatch.setattr(
+        parallel_state.torch.distributed, "new_subgroups_by_enumeration", lambda *a, **kw: (object(), [])
+    )
+    monkeypatch.setattr(parallel_state.torch.distributed, "destroy_process_group", MagicMock())
+    monkeypatch.setattr(parallel_state, "create_hccl_pg_options", MagicMock())
     monkeypatch.setattr(parallel_state, "get_world_group", lambda: SimpleNamespace(local_rank=4, device_group=object()))
     monkeypatch.setattr(parallel_state, "get_ascend_config", lambda: config)
     monkeypatch.setattr(parallel_state, "init_model_parallel_group", init_group)

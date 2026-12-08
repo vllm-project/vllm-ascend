@@ -8,8 +8,10 @@ from vllm.distributed.parallel_state import (
     get_world_group,
     init_model_parallel_group,
 )
+from vllm.distributed.utils import get_distributed_timeout_or_none
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.utils import create_hccl_pg_options
 
 if TYPE_CHECKING:
     from vllm.config import EngramConfig
@@ -29,6 +31,7 @@ _GPROJ_TP: GroupCoordinator | None = None
 _P_TP: GroupCoordinator | None = None
 
 _KVPP: GroupCoordinator | None = None
+_PP_BROADCAST: torch.distributed.ProcessGroup | None = None
 
 
 class ReplicatedGroup:
@@ -74,6 +77,18 @@ def init_ascend_model_parallel(
     global_dp_size = parallel_config.data_parallel_size
     global_pp_size = parallel_config.pipeline_parallel_size
     global_pcp_size = parallel_config.prefill_context_parallel_size
+
+    global _PP_BROADCAST
+    assert _PP_BROADCAST is None, "PP broadcast group is already initialized"
+    if global_pp_size > 1 and backend == "hccl":
+        _PP_BROADCAST, _ = torch.distributed.new_subgroups_by_enumeration(
+            vllm_parallel_state.get_pp_group().group_ranks,
+            timeout=get_distributed_timeout_or_none(),
+            backend="hccl",
+            pg_options=create_hccl_pg_options("pp_broadcast"),
+            group_desc="pp_broadcast",
+        )
+        assert _PP_BROADCAST is not None
 
     # The layout of all ranks: ExternalDP * EP
     # ExternalDP is the data parallel group that is not part of the model,
@@ -300,7 +315,20 @@ def get_kvpp_group() -> GroupCoordinator:
     return _KVPP
 
 
+def get_pp_broadcast_group() -> torch.distributed.ProcessGroup | None:
+    """Borrow the PP broadcast group owned by Ascend model-parallel state.
+
+    Returns None when PP is disabled or the backend is not HCCL.
+    """
+    return _PP_BROADCAST
+
+
 def destroy_ascend_model_parallel():
+    global _PP_BROADCAST
+    if _PP_BROADCAST is not None:
+        torch.distributed.destroy_process_group(_PP_BROADCAST)
+    _PP_BROADCAST = None
+
     global _KVPP
     if _KVPP:
         _KVPP.destroy()

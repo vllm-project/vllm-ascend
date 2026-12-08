@@ -32,8 +32,6 @@ from vllm.compilation.cuda_graph import CUDAGraphWrapper
 from vllm.config import VllmConfig
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
-from vllm.distributed.parallel_state import get_pp_group
-from vllm.distributed.utils import get_distributed_timeout_or_none
 from vllm.logger import logger
 from vllm.model_executor.offloader.base import set_offloader
 from vllm.sequence import IntermediateTensors
@@ -106,6 +104,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     init_sparse_kv_offload_manager,
     make_d2h_plan_launch_hook,
 )
+from vllm_ascend.distributed.parallel_state import get_pp_broadcast_group
 from vllm_ascend.hisparse.host_mirror import HostMirrorConnector, overlap_target_host_mirror
 from vllm_ascend.hisparse.pcp import adapt_pcp_hisparse_connector
 from vllm_ascend.model_executor.offloader import create_offloader
@@ -119,7 +118,6 @@ from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProces
 from vllm_ascend.ops.rotary_embedding import set_cos_and_sin, update_cos_sin
 from vllm_ascend.platform import QWEN_FA3_TARGETS
 from vllm_ascend.utils import (
-    create_hccl_pg_options,
     enable_sfa_dcp_sharded_indexer,
     get_mamba_cache_mode,
     get_pcp_profile_num_tokens,
@@ -215,18 +213,7 @@ class NPUModelRunner(GPUModelRunner):
         parallel_config = vllm_config.parallel_config
 
         spec_pp_support = resolve_spec_pp_support(vllm_config)
-        pp_broadcast_group = None
-        if parallel_config.pipeline_parallel_size > 1:
-            pp_group = get_pp_group()
-            if torch.distributed.get_backend(pp_group.device_group) == "hccl":
-                pp_broadcast_group, _ = torch.distributed.new_subgroups_by_enumeration(
-                    pp_group.group_ranks,
-                    timeout=get_distributed_timeout_or_none(),
-                    backend="hccl",
-                    pg_options=create_hccl_pg_options("pp_broadcast"),
-                    group_desc="pp_broadcast",
-                )
-                assert pp_broadcast_group is not None
+        pp_broadcast_group = get_pp_broadcast_group()
         with torch_cuda_wrapper():
             if pp_broadcast_group is None or vllm_version_is("0.34.0"):
                 super().__init__(vllm_config, device)
