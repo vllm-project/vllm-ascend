@@ -28,7 +28,7 @@ from vllm_ascend.observability.runtime_guard.native_pattern import rules
 
 class TestPatternRuleLimits(unittest.TestCase):
     def test_unsupported_packaged_rules_fail_at_load(self):
-        original = Path(rules.__file__).with_name("pattern.json").read_text(encoding="utf-8")
+        original = (Path(rules.__file__).parent / "resources" / "pattern.json").read_text(encoding="utf-8")
         cases = (
             ("feature_windows", "wrep_long", 4096, "wrep_long"),
             ("feature_windows", "sdup", 17, "sdup"),

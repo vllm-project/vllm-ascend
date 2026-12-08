@@ -119,7 +119,7 @@ warning. Other valid settings still apply. Remove those keys and explicitly
 enable token_repeat to select pattern detection.
 
 Alert thresholds, short on-call titles, and long rule ids live in packaged
-`native_pattern/pattern.json` (loaded once at detector init; not a
+`native_pattern/resources/pattern.json` (loaded once at detector init; not a
 `runtime_config` hot-reload field). Feature share windows and the feature-rule
 list are also JSON-driven. Hot-reload still applies when
 `runtime_config_hot_reload` is on (enable/disable and `think_end`).

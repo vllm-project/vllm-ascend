@@ -26,7 +26,7 @@ from typing import Any
 
 import numpy as np
 
-_CONFIG_PATH = Path(__file__).resolve().parent / "pattern.json"
+_CONFIG_PATH = Path(__file__).resolve().parent / "resources" / "pattern.json"
 _OP_GE = 0
 _OP_LE = 1
 _MAX_ATOMS = 4

@@ -448,12 +448,12 @@ msgstr "`token_repeat` 使用固定的基于 pattern 的规则集，在 64 个�
 
 msgid ""
 "Alert thresholds, short on-call titles, and long rule ids live in packaged\n"
-"`native_pattern/pattern.json` (loaded once at detector init; not a\n"
+"`native_pattern/resources/pattern.json` (loaded once at detector init; not a\n"
 "`runtime_config` hot-reload field). Feature share windows and the feature-rule\n"
 "list are also JSON-driven. Hot-reload still applies when\n"
 "`runtime_config_hot_reload` is on (enable/disable and `think_end`)."
 msgstr ""
-"告警阈值、短 on-call title 与长 rule id 在打包的 `native_pattern/pattern.json` 中（检测器初始化时加载一次；不是 `runtime_config` 热更新字段）。特征占比窗口与 feature-rule 列表也由 JSON 驱动。开启 `runtime_config_hot_reload` 时仍支持热更新（启用/禁用与 `think_end`）。"
+"告警阈值、短 on-call title 与长 rule id 在打包的 `native_pattern/resources/pattern.json` 中（检测器初始化时加载一次；不是 `runtime_config` 热更新字段）。特征占比窗口与 feature-rule 列表也由 JSON 驱动。开启 `runtime_config_hot_reload` 时仍支持热更新（启用/禁用与 `think_end`）。"
 
 msgid ""
 "Incident `detail` carries a short on-call `reason` (JSON `title`) and a long\n"
