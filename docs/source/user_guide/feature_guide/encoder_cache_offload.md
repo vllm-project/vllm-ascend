@@ -49,8 +49,10 @@ The mmap lives under `/dev/shm`; workers sharing it each register their own
 virtual mapping with CANN.
 
 Use `ec_both` for this local offload configuration. Ascend does not support
-NIXL/P2P transfer through this connector. Omit `ec_enable_nixl` entirely:
-including the key raises an error even when its value is `false`.
+P2P transfer through this connector. Leave `ec_enable_p2p` disabled. When it
+is absent, the legacy `ec_enable_nixl` key is used instead. Explicit `false`
+values are accepted; enabling the effective setting raises an error before
+transport setup.
 
 ### Cache and transfer behavior
 
@@ -103,7 +105,7 @@ vllm serve <model-path> \
 ```
 
 `ec_cpu_bytes` has the same meaning as for `ECCPUConnector`. Use `ec_both` and
-omit `ec_enable_nixl` here as well. `secondary_tiers` accepts at most one tier,
+keep P2P disabled as described above. `secondary_tiers` accepts at most one tier,
 whose type must be `fs`. Omitting it or providing an empty list leaves only
 the CPU cache enabled.
 
@@ -134,8 +136,13 @@ Requests can start asynchronous filesystem prefetch when they enter the queue.
 A CPU miss that hits the filesystem restores the entry to CPU, then loads it
 onto the NPU. While an asynchronous lookup or submitted read is pending, the
 request can be deferred without blocking the scheduler on file I/O. If the
-entry is absent, or a promotion cannot proceed, normal cache-miss handling
-allows the encoder to compute it again.
+entry is absent, or promotion returns an allocation failure, normal cache-miss
+handling allows the encoder to compute it again.
+
+The usable CPU budget must fit the largest individual encoder-cache entry,
+including full-block padding. If the CPU budget is reduced after a restart, an
+existing filesystem entry may exceed the entire CPU tier; the current upstream
+allocator raises in this case before recomputation fallback is reached.
 
 Filesystem entries can survive an engine restart when the same cache directory
 and compatible cache identity are used. Identity includes the model,

@@ -65,11 +65,32 @@ def test_tiering_worker_role_uses_existing_ascend_worker(monkeypatch, connector_
 
 
 @pytest.mark.parametrize("kind", ["cpu", "tiering"])
-@pytest.mark.parametrize("value", [True, False])
-def test_offload_rejects_nixl_key(connector_class, kind, value):
+@pytest.mark.parametrize(
+    ("extra", "enabled"),
+    [
+        ({"ec_enable_nixl": False}, False),
+        ({"ec_enable_p2p": True}, True),
+        ({"ec_enable_nixl": True}, True),
+        ({"ec_enable_p2p": False, "ec_enable_nixl": True}, False),
+        ({"ec_enable_p2p": True, "ec_enable_nixl": False}, True),
+        ({"ec_enable_nixl": "false"}, False),
+        ({"ec_enable_p2p": " YeS "}, True),
+        ({"ec_enable_p2p": "0"}, False),
+    ],
+)
+def test_offload_validates_effective_p2p_setting(monkeypatch, connector_class, kind, extra, enabled):
     connector = connector_class(kind)
-    with pytest.raises(ValueError, match="does not support ec_enable_nixl"):
-        connector(tiering_config({"ec_enable_nixl": value}), ECConnectorRole.SCHEDULER)
+    config = tiering_config(extra)
+    worker_factory = Mock(return_value=object())
+    monkeypatch.setattr(connector, "_make_worker", worker_factory)
+    if enabled:
+        with pytest.raises(ValueError, match="does not support P2P transfers"):
+            connector(config, ECConnectorRole.WORKER)
+        worker_factory.assert_not_called()
+    else:
+        instance = connector(config, ECConnectorRole.WORKER)
+        worker_factory.assert_called_once_with(config)
+        assert instance.connector_worker is worker_factory.return_value
 
 
 @pytest.mark.parametrize("kind", ["cpu", "tiering"])
