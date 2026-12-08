@@ -31,6 +31,11 @@ _HIXL_MEMORY_ALIGNMENT = 2 * 1024 * 1024
 _HIXL_MAX_REGISTERED_REGIONS = 4000
 _TRANSFER_TIMEOUT_SECONDS = 300
 _STATUS_POLL_SECONDS = 0.0005
+# Disable the HIXL relay buffer pool (default "4:8"): EPLB transfers large
+# registered expert-weight blocks, which gain nothing from the relay path and
+# only pay extra registration and teardown for the pool segments. Requires the
+# same value on all engines, so it must be a fixed module-level option.
+_HIXL_INIT_OPTIONS = {"BufferPool": "0:0"}
 
 _ExpertMetadata = dict[tuple[int, int], tuple[tuple[int, ...], int]]
 
@@ -270,7 +275,7 @@ class _HixlSession:
             self._check_status(status, "get ACL context")
             self._engine = self._hixl.Hixl()
             local_engine = join_host_port(get_ip(), get_open_port())
-            self._check_status(self._engine.initialize(local_engine, {}), "initialize")
+            self._check_status(self._engine.initialize(local_engine, _HIXL_INIT_OPTIONS), "initialize")
 
         self._initializing = True
         for communicator in communicators.values():
