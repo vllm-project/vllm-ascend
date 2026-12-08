@@ -365,6 +365,7 @@ class TestCaMem(PytestBase):
 
     def test_cpu_backup_npu_register_and_sleep_wake_roundtrip(self, _npu_camem_allocator, monkeypatch):
         ops = self._real_ascend_ops
+        assert ops is not None
         monkeypatch.setattr(camem_module.torch, "ops", SimpleNamespace(_C_ascend=ops))
 
         # Arbitrary, non-page-multiple sizes and an aligned mmap address.
@@ -466,7 +467,7 @@ class TestCaMem(PytestBase):
 
     @patch("vllm_ascend.device_allocator.camem.torch.npu.synchronize")
     def test_python_free_callback_releases_cpu_backup(self, _mock_sync, monkeypatch):
-        released = []
+        released: list[torch.Tensor] = []
         monkeypatch.setattr(CaMemAllocator, "_release_cpu_backup", staticmethod(released.append))
 
         allocator = object.__new__(CaMemAllocator)
