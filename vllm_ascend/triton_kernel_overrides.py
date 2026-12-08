@@ -124,7 +124,7 @@ logger = init_logger_ascend(__name__)
 # Keep the selected definition in the table inspected by E2E and the dispatcher.
 _TOP_K_TOP_P_TARGET = (
     "vllm.v1.sample.ops.topk_topp_triton.apply_top_k_top_p_triton"
-    if vllm_version_is("0.35.0rc0")
+    if vllm_version_is("0.35.0")
     else "vllm.v1.sample.ops.topk_topp_sampler.apply_top_k_top_p"
 )
 
