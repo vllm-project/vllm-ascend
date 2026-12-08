@@ -50,7 +50,7 @@ from vllm_ascend.core.kv_cache_interface import (
 )
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
-from vllm_ascend.ops.cann_qli import get_cann_qli_ops, needs_plain_qli_compat
+from vllm_ascend.ops.cann_qli import get_cann_qli_ops
 from vllm_ascend.ops.rope_dsv4 import (
     get_cos_and_sin_dsa,
     get_full_cos_and_sin_dsa_for_layer,
@@ -1836,7 +1836,13 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
                         cmp_ratio=req.compress_ratio,
                     )
 
-                if needs_plain_qli_compat(num_heads, req.compress_ratio):
+                # Ordinary A3 QLI keeps the local V2 metadata and kernel as a pair.
+                # A candidate source can share a cache ratio with an earlier ordinary source.
+                index_sources = _config_value(text_config, "index_source_layer_ids", ()) or ()
+                has_ordinary_source = not emits_candidates or any(
+                    layer < candidate_source and int(ratios[layer]) == req.compress_ratio for layer in index_sources
+                )
+                if has_ordinary_source:
                     local_metadata = self._qli_local_metadata
                     assert local_metadata is not None
 
@@ -1851,8 +1857,8 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
                         DeviceMetadataStage.INDEXER,
                         build_local_metadata,
                     )
-                    if not emits_candidates:
-                        return
+                if not emits_candidates:
+                    return
 
                 def build_qli_metadata() -> None:
                     _, qli_metadata = get_cann_qli_ops()

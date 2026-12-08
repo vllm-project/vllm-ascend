@@ -21,7 +21,7 @@ from vllm_ascend.models.deepseek_v41.cache_config import (
     make_index_cache_spec,
     uses_a5_packed_cache,
 )
-from vllm_ascend.ops.cann_qli import get_cann_qli_ops, get_cann_qsli_ops, needs_plain_qli_compat
+from vllm_ascend.ops.cann_qli import get_cann_qli_ops, get_cann_qsli_ops
 from vllm_ascend.ops.triton.fold_indexer_cache import fold_indexer_cache_rows
 from vllm_ascend.ops.triton.prepare_indexer_indices import (
     prepare_indexer_indices,
@@ -356,7 +356,21 @@ class DeepseekV41Indexer(nn.Module):
                 candidate_block_size=candidate_block_size,
                 **common,
             )
-        elif not is_candidate_source and needs_plain_qli_compat(quantized_query.shape[1], self.compress_ratio):
+        elif is_candidate_source:
+            qli, _ = get_cann_qli_ops()
+            op_metadata = source_metadata.qli_metadata
+            wait_for_device_metadata(DeviceMetadataStage.INDEXER, id(op_metadata))
+            selected, _, candidates, lengths = qli(
+                *indexer_inputs,
+                block_table=source_metadata.block_table,
+                metadata=op_metadata,
+                candidate_topk_blocks=candidate_topk_blocks,
+                candidate_block_size=candidate_block_size,
+                **common,
+            )
+            if candidate_lengths is not None:
+                candidate_lengths.copy_(lengths)
+        else:
             op_metadata = source_metadata.qli_local_metadata
             wait_for_device_metadata(DeviceMetadataStage.INDEXER, id(op_metadata))
             selected, _ = torch.ops._C_ascend.npu_quant_lightning_indexer_v2(
@@ -365,23 +379,6 @@ class DeepseekV41Indexer(nn.Module):
                 metadata=op_metadata,
                 **common,
             )
-        else:
-            qli, _ = get_cann_qli_ops()
-            op_metadata = source_metadata.qli_metadata
-            wait_for_device_metadata(DeviceMetadataStage.INDEXER, id(op_metadata))
-            result = qli(
-                *indexer_inputs,
-                block_table=source_metadata.block_table,
-                metadata=op_metadata,
-                candidate_topk_blocks=candidate_topk_blocks if is_candidate_source else -1,
-                candidate_block_size=candidate_block_size if is_candidate_source else -1,
-                **common,
-            )
-            selected = result[0]
-            if is_candidate_source:
-                candidates = result[2]
-                if candidate_lengths is not None:
-                    candidate_lengths.copy_(result[3])
 
         selected = prepare_indexer_indices(
             selected.squeeze(1),
