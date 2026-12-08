@@ -221,7 +221,6 @@ def test_minimax_routing_uses_explicit_model_config(selection, monkeypatch, tag)
         "use_mla",
         "use_compress",
         "has_sink",
-        "use_pcp",
         "use_dcp",
         "use_mm_prefix",
         "use_per_head_quant_scales",
@@ -229,7 +228,6 @@ def test_minimax_routing_uses_explicit_model_config(selection, monkeypatch, tag)
         "use_adaptive_verification",
         "use_rswa",
         "pipeline_parallel_size",
-        "prefill_context_parallel_size",
         "decode_context_parallel_size",
     ],
 )
@@ -295,6 +293,10 @@ def fa3(monkeypatch):
         "envs_vllm": NS(VLLM_KV_CACHE_LAYOUT="NHD"),
         "DeviceOperator": NS(reshape_and_cache=Mock()),
         "notify_kv_cache_written": Mock(),
+        "uses_pcp_sharded_layout": lambda common, enabled: enabled and common.pcp_context is not None,
+        "split_decodes_and_prefills": Mock(return_value=(1, 1, 1, 2)),
+        "get_pcp_num_replicated_tokens": lambda tokens, sharded: 0 if sharded else tokens,
+        "_gather_prefill_cache_inputs": Mock(),
     }
 
     @contextmanager
@@ -330,6 +332,47 @@ def fa3(monkeypatch):
     return Proxy()
 
 
+@pytest.mark.parametrize("sharded, replicated", [(False, 1), (True, 0)])
+def test_fa3_pcp_gathers_padded_kv_and_keeps_local_queries(fa3, sharded, replicated):
+    builder = object.__new__(fa3.AscendFlashAttentionMetadataBuilder)
+    builder.parallel_config = NS(prefill_context_parallel_size=2, pcp_shard_decode_requests=sharded)
+    builder.reorder_batch_threshold = 1
+    builder.capture_sizes, builder.capture_query_len = set(), None
+    builder.scheduler_specs = {(4, 1, 128, torch.bfloat16, 0.1, 0.0, None)}
+    builder.block_size = 128
+    offsets = torch.tensor([0, 1, 3], dtype=torch.int32)
+    slots = torch.tensor([5, 10, 11, -1, -1, 20, 21, -1])
+    common = NS(
+        num_reqs=2,
+        num_actual_tokens=3,
+        num_input_tokens=4,
+        max_query_len=2,
+        pcp_context=object(),
+        query_start_loc=offsets,
+        query_start_loc_cpu=offsets,
+        seq_lens=torch.tensor([6, 12]),
+        block_table_tensor=torch.tensor([[0], [1]]),
+        slot_mapping=slots,
+        causal=True,
+    )
+    fa3.get_scheduler_metadata.return_value = torch.zeros(8, dtype=torch.uint8)
+    metadata = builder.build(0, common)
+    assert metadata.slot_mapping is slots
+    assert metadata.query_start_loc.data_ptr() == offsets.data_ptr()
+    query = torch.ones(4, 4, 128, dtype=torch.bfloat16)
+    gathered = torch.ones(8 - replicated, 1, 128, dtype=torch.bfloat16)
+    fa3._gather_prefill_cache_inputs.return_value = ((gathered, gathered), slots[replicated:])
+    fa3.flash_attn_with_kvcache.return_value = query
+    impl = fa3.AscendFlashAttentionImpl(4, 128, 0.1, num_kv_heads=1)
+    layer = NS(layer_name="draft", _k_scale_float=1.0, _v_scale_float=1.0)
+    cache = torch.zeros(2, 1, 128, 1, 128, dtype=torch.bfloat16)
+    impl.forward(layer, query, query[:, :1], query[:, :1], cache, metadata, torch.empty_like(query))
+    inputs, mapping, prefix = fa3._gather_prefill_cache_inputs.call_args.args
+    assert inputs[0].shape[0] == 4 and mapping is slots and prefix == replicated
+    assert fa3.DeviceOperator.reshape_and_cache.call_args.kwargs["key"] is gathered
+    assert fa3.flash_attn_with_kvcache.call_args.args[0] is query
+
+
 def test_cache_write_precedes_attention_and_transfer_completion(fa3):
     events = []
     fa3.DeviceOperator.reshape_and_cache.side_effect = lambda **kw: events.append("cache")
@@ -351,6 +394,7 @@ def test_cache_write_precedes_attention_and_transfer_completion(fa3):
     fa3.flash_attn_with_kvcache.side_effect = record_attention
     impl = fa3.AscendFlashAttentionImpl(4, 128, 0.1, num_kv_heads=1, sliding_window=8)
     metadata = NS(
+        pcp_local_num_input_tokens=None,
         num_actual_tokens=2,
         slot_mapping=torch.arange(2),
         seq_lens=torch.tensor([3]),
@@ -493,6 +537,7 @@ def _check_cache_layout(fa3, monkeypatch, layout, heads, layout_source, runtime_
         connector_layout.assert_called_once_with(config)
     if draft_kv_dtype is not None:
         assert draft_config.cache_config.kv_cache_layout is None
+    config.parallel_config = NS(prefill_context_parallel_size=1)
     config.scheduler_config = NS(max_num_seqs=2)
     config.compilation_config = NS(
         cudagraph_capture_sizes=[], cudagraph_mode=None, static_forward_context={"draft": NS(impl=impl)}
@@ -538,6 +583,7 @@ def _check_cache_layout(fa3, monkeypatch, layout, heads, layout_source, runtime_
     fa3.DeviceOperator.reshape_and_cache.side_effect = write_cache
     fa3.flash_attn_with_kvcache.side_effect = attention
     metadata = NS(
+        pcp_local_num_input_tokens=None,
         num_actual_tokens=2,
         slot_mapping=slots,
         seq_lens=torch.tensor([4, 2]),
@@ -598,6 +644,7 @@ def test_graph_fusion_pass_registration(monkeypatch, method, enabled):
 
 def test_prefill_bounds_causal_storage_and_oversized_tiling(fa3):
     builder = object.__new__(fa3.AscendFlashAttentionMetadataBuilder)
+    builder.parallel_config = NS(prefill_context_parallel_size=1)
     builder.capture_sizes, builder.capture_query_len = {16}, 8
     builder.max_num_reqs, builder.block_size = 2, 128
     spec = (4, 1, 128, torch.bfloat16, 0.1, 0.0, None)
@@ -638,6 +685,7 @@ def test_prefill_bounds_causal_storage_and_oversized_tiling(fa3):
 @pytest.mark.parametrize("softcap", [0.0, 30.0])
 def test_minimax_fa3_scheduler_api(fa3, causal, padded, softcap):
     builder = object.__new__(fa3.AscendFlashAttentionMetadataBuilder)
+    builder.parallel_config = NS(prefill_context_parallel_size=1)
     builder.device = torch.device("cpu")
     builder.capture_sizes = set()
     builder.capture_query_len = None
@@ -694,6 +742,7 @@ def test_minimax_fa3_scheduler_api(fa3, causal, padded, softcap):
 
 def test_fa3_draft_capture_registers_actual_token_bucket(fa3):
     builder = object.__new__(fa3.AscendFlashAttentionMetadataBuilder)
+    builder.parallel_config = NS(prefill_context_parallel_size=1)
     builder.device = torch.device("cpu")
     # DSpark uses seven query tokens; four requests capture 28 tokens even
     # though the target's configured token buckets do not include 28.
@@ -733,6 +782,7 @@ def test_fa3_draft_capture_registers_actual_token_bucket(fa3):
 
 def test_minimax_fa3_graph_metadata_keeps_storage_across_batch_sizes(fa3):
     builder = object.__new__(fa3.AscendFlashAttentionMetadataBuilder)
+    builder.parallel_config = NS(prefill_context_parallel_size=1)
     builder.device = torch.device("cpu")
     builder.capture_sizes = {16, 24}
     builder.capture_query_len = 8
@@ -805,6 +855,7 @@ def test_scheduler_warmup_precedes_metadata_builder(
         speculative_config=NS(method=method, enforce_eager=eager) if method else None,
         model_config=NS(dtype=torch.float16),
         cache_config=NS(block_size=block_size),
+        parallel_config=NS(prefill_context_parallel_size=1),
         scheduler_config=NS(max_num_seqs=4),
         compilation_config=NS(
             cudagraph_capture_sizes=[],

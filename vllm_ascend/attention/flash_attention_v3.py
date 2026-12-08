@@ -24,9 +24,17 @@ from vllm.v1.attention.backend import (
     AttentionMetadataBuilder,
     AttentionType,
 )
+from vllm.v1.attention.ops.pcp import _gather_prefill_cache_inputs
 from vllm.v1.kv_cache_interface import AttentionSpec
 
-from vllm_ascend.attention.utils import AscendCommonAttentionMetadata, KVCacheRuntimeShapes, notify_kv_cache_written
+from vllm_ascend.attention.context_parallel.common_cp import get_pcp_num_replicated_tokens
+from vllm_ascend.attention.utils import (
+    AscendCommonAttentionMetadata,
+    KVCacheRuntimeShapes,
+    notify_kv_cache_written,
+    split_decodes_and_prefills,
+    uses_pcp_sharded_layout,
+)
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 
@@ -51,6 +59,10 @@ def _uses_hnd_kv_cache(config: VllmConfig | None = None) -> bool:
 
 
 class AscendFlashAttentionBackend(AttentionBackend):
+    @classmethod
+    def supports_pcp(cls) -> bool:
+        return True
+
     accept_output_buffer = True
     # FA3 consumes contiguous K and V component planes within each layer's byte slice.
     uses_contiguous_cache_components: ClassVar[bool] = True
@@ -123,6 +135,8 @@ class AscendFlashAttentionMetadata(AttentionMetadata):
     slot_mapping: torch.Tensor
     max_query_len: int
     causal: bool
+    pcp_local_num_input_tokens: int | None = None
+    num_replicated_tokens: int = 0
 
     # spec -> tiling tensor consumed by each layer's forward. In graph mode this
     # aliases the builder's cache dictionary for the current graph_key; eager
@@ -187,6 +201,10 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
         device: torch.device,
     ):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        self.parallel_config = vllm_config.parallel_config
+        if self.parallel_config.prefill_context_parallel_size > 1:
+            spec = vllm_config.speculative_config
+            self.reorder_batch_threshold = 1 + (spec.num_speculative_tokens if spec else 0)
         self.device = device
         self.max_num_reqs = vllm_config.scheduler_config.max_num_seqs
         self.capture_sizes = set(vllm_config.compilation_config.cudagraph_capture_sizes or [])
@@ -315,12 +333,26 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
                 scheduler_metadata[spec] = buffer[: tiling.numel()].copy_(tiling)
             else:
                 scheduler_metadata[spec] = tiling
+        local_tokens = None
+        replicated = 0
+        slots = common.slot_mapping[: common.num_actual_tokens]
+        if uses_pcp_sharded_layout(common, self.parallel_config.prefill_context_parallel_size > 1):
+            slots = common.slot_mapping
+            local_tokens, remainder = divmod(slots.numel(), self.parallel_config.prefill_context_parallel_size)
+            if remainder or local_tokens < common.num_actual_tokens:
+                raise ValueError("Invalid PCP slot mapping for the rank-local FA3 batch")
+            _, _, decode_tokens, _ = split_decodes_and_prefills(
+                common, decode_threshold=self.reorder_batch_threshold, treat_short_extends_as_decodes=False
+            )
+            replicated = get_pcp_num_replicated_tokens(decode_tokens, self.parallel_config.pcp_shard_decode_requests)
         return AscendFlashAttentionMetadata(
             num_actual_tokens=common.num_actual_tokens,
             query_start_loc=query_start_loc,
             seq_lens=seq_lens,
             block_tables=block_tables,
-            slot_mapping=common.slot_mapping[: common.num_actual_tokens],
+            slot_mapping=slots,
+            pcp_local_num_input_tokens=local_tokens,
+            num_replicated_tokens=replicated,
             max_query_len=max_query_len,
             causal=common.causal,
             scheduler_metadata=scheduler_metadata,
@@ -449,14 +481,15 @@ class AscendFlashAttentionImpl(AttentionImpl[AscendFlashAttentionMetadata]):
         if attn_metadata is None:
             return output.fill_(0)
         if key is not None and value is not None:
-            num_tokens = attn_metadata.num_actual_tokens
-            self.do_kv_cache_update(
-                layer,
-                key[:num_tokens],
-                value[:num_tokens],
-                kv_cache,
-                attn_metadata.slot_mapping[:num_tokens],
-            )
+            local_tokens = attn_metadata.pcp_local_num_input_tokens
+            slots = attn_metadata.slot_mapping
+            if local_tokens is not None:
+                (key, value), slots = _gather_prefill_cache_inputs(
+                    (key[:local_tokens], value[:local_tokens]), slots, attn_metadata.num_replicated_tokens
+                )
+            else:
+                key, value = key[: attn_metadata.num_actual_tokens], value[: attn_metadata.num_actual_tokens]
+            self.do_kv_cache_update(layer, key, value, kv_cache, slots)
         scheduler_key = (
             self.num_heads,
             self.num_kv_heads,
