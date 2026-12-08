@@ -812,6 +812,14 @@ class AscendQSAStateMetadataBuilder(QSAIndexerMetadataBuilder):
     """Refresh draft QSA metadata with Ascend tensor operations."""
 
     supports_draft_decode_metadata_update = False
+    _draft_row_indices: torch.Tensor | None = None
+
+    def configure_draft_decode_metadata_update(self, enabled: bool) -> None:
+        if enabled and self._draft_row_indices is None:
+            # Single-query decode has at most one token and one compression
+            # work item per request. Allocate before any draft graph capture.
+            self._draft_row_indices = torch.arange(self.request_capacity, dtype=torch.int32, device=self.device)
+        self.supports_draft_decode_metadata_update = enabled
 
     def build(
         self,
@@ -833,7 +841,9 @@ class AscendQSAStateMetadataBuilder(QSAIndexerMetadataBuilder):
         assert metadata.max_query_len == 1
         assert num_tokens <= metadata.seq_lens.numel()
         live_tokens = metadata.query_start_loc[-1]
-        rows = torch.arange(num_tokens, dtype=torch.int32, device=self.device)
+        row_indices = self._draft_row_indices
+        assert row_indices is not None
+        rows = row_indices[:num_tokens]
         live = rows < live_tokens
         metadata.token_to_req.copy_(torch.where(live, rows, 0))
         positions = metadata.logical_positions
@@ -862,9 +872,7 @@ class AscendQSAStateMetadataBuilder(QSAIndexerMetadataBuilder):
             metadata.slot_mapping.masked_fill_(runner_slots[:num_tokens] < 0, PAD_SLOT_ID)
             work = metadata.k_work_metadata
             # A single query gets one work item even if it only saves the raw suffix.
-            work_rows = rows
-            if work.shape[0] != num_tokens:
-                work_rows = torch.arange(work.shape[0], dtype=torch.int32, device=self.device)
+            work_rows = row_indices[: work.shape[0]]
             active = work_rows < live_tokens
             work[:, 0].copy_(torch.where(active, work_rows, -1))
             work[:, 1].copy_(torch.where(active, 0, -1))

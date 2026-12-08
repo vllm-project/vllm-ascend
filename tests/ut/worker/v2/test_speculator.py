@@ -947,6 +947,8 @@ def test_enable_qsa_draft_metadata_update(monkeypatch, fallback):
         lambda: SimpleNamespace(sparse_kv_offload_config=SimpleNamespace(enabled=fallback == "offload")),
     )
     builder = object.__new__(qsa.AscendQSAStateMetadataBuilder)
+    builder.request_capacity = 4
+    builder.device = torch.device("cpu")
     main_group = AttentionGroup(qsa.AscendQSABackend, ["main"], None, 0)
     main_group.metadata_builders = [object.__new__(qsa.AscendQSAMetadataBuilder)]
     indexer_group = AttentionGroup(qsa.AscendQSAIndexerBackend, ["indexer"], None, 1)
@@ -962,6 +964,14 @@ def test_enable_qsa_draft_metadata_update(monkeypatch, fallback):
     assert speculator._use_qsa_draft_metadata_update is (fallback is None)
     assert builder.supports_draft_decode_metadata_update is (fallback is None)
     assert qsa.AscendQSAStateMetadataBuilder.supports_draft_decode_metadata_update is False
+    if fallback is None:
+        rows = builder._draft_row_indices
+        assert rows is not None
+        torch.testing.assert_close(rows, torch.arange(4, dtype=torch.int32))
+        speculator._configure_decode_metadata_update()
+        assert builder._draft_row_indices is rows
+    else:
+        assert builder._draft_row_indices is None
 
 
 @pytest.mark.parametrize("qsa_in_place", [False, True])

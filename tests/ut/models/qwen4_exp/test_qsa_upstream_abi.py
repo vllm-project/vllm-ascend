@@ -2,7 +2,7 @@
 
 from types import SimpleNamespace
 from typing import cast
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -438,7 +438,8 @@ def cpu_token_to_req(monkeypatch):
 
 
 @pytest.mark.parametrize("cache", ["ring", "compressed", "uncompressed"])
-def test_qsa_draft_refresh_matches_rebuilding(cpu_token_to_req, cache):
+@pytest.mark.parametrize("num_tokens", [1, 4])
+def test_qsa_draft_refresh_matches_rebuilding(cpu_token_to_req, cache, num_tokens):
     device = torch.device("cpu")
     cache_args = dict(block_size=8, num_kv_heads=1, head_size=128, dtype=torch.bfloat16)
     if cache == "ring":
@@ -451,9 +452,9 @@ def test_qsa_draft_refresh_matches_rebuilding(cpu_token_to_req, cache):
         parallel_config=ParallelConfig(),
     )
     builder = qsa.AscendQSAIndexerBackend.get_builder_cls()(spec, ["indexer"], config, device)
-    builder.supports_draft_decode_metadata_update = True
+    builder.configure_draft_decode_metadata_update(True)
     reference = qsa.QSAIndexerMetadataBuilder(spec, ["indexer"], config, device)
-    starts = torch.arange(5, dtype=torch.int32)
+    starts = torch.arange(5, dtype=torch.int32).clamp_max_(num_tokens)
     lengths = torch.tensor([7, 8, 15, 16], dtype=torch.int32)
     slots = torch.arange(4, dtype=torch.int64)
     table = torch.arange(1, 17, dtype=torch.int32).view(4, 4)
@@ -464,7 +465,7 @@ def test_qsa_draft_refresh_matches_rebuilding(cpu_token_to_req, cache):
             query_start_loc_cpu=starts.clone(),
             seq_lens=lengths,
             num_reqs=4,
-            num_actual_tokens=4,
+            num_actual_tokens=num_tokens,
             max_query_len=1,
             max_seq_len=32,
             block_table_tensor=table,
@@ -472,6 +473,8 @@ def test_qsa_draft_refresh_matches_rebuilding(cpu_token_to_req, cache):
         )
 
     metadata = builder.build(0, common_metadata())
+    if cache == "compressed" and num_tokens == 1:
+        assert metadata.k_work_metadata.shape[0] > num_tokens
     fields = ("token_to_req", "logical_positions", "visible_blocks", "slot_mapping", "k_work_metadata")
     pointers = [getattr(metadata, name).data_ptr() for name in fields]
     # Reuse the captured shape for fewer and then more live requests. Cross
@@ -482,10 +485,11 @@ def test_qsa_draft_refresh_matches_rebuilding(cpu_token_to_req, cache):
         (3, [9, 12, 16, 0], [10, 20, 30, -1]),
         (4, [12, 16, 20, 24], [11, 22, 33, 44]),
     ):
-        starts.copy_(torch.arange(5, dtype=torch.int32).clamp_max_(live_reqs))
+        starts.copy_(torch.arange(5, dtype=torch.int32).clamp_max_(min(live_reqs, num_tokens)))
         lengths.copy_(torch.tensor(seq_lens, dtype=torch.int32))
         slots.copy_(torch.tensor(new_slots, dtype=torch.int64))
-        builder.update_draft_decode_metadata(metadata)
+        with patch.object(torch, "arange", side_effect=AssertionError("draft updates must reuse row indices")):
+            builder.update_draft_decode_metadata(metadata)
         rebuilt = reference.build(0, common_metadata())
         for name, pointer in zip(fields, pointers, strict=True):
             actual = getattr(metadata, name)

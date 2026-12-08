@@ -237,7 +237,7 @@ def test_qsa_draft_indexer_metadata_graph_replay(compressed):
         parallel_config=ParallelConfig(),
     )
     builder = AscendQSAStateMetadataBuilder(spec, ["indexer"], config, device)
-    builder.supports_draft_decode_metadata_update = True
+    builder.configure_draft_decode_metadata_update(True)
     reference = QSAIndexerMetadataBuilder(spec, ["indexer"], config, device)
     starts = torch.arange(4, dtype=torch.int32)
     metadata = CommonAttentionMetadata(

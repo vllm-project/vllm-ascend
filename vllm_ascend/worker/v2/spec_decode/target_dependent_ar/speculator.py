@@ -437,7 +437,7 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         )
         # Only the selected drafter sees packed single-query decode rows.
         for builder in indexer_builders:
-            builder.supports_draft_decode_metadata_update = use_qsa_update
+            builder.configure_draft_decode_metadata_update(use_qsa_update)
 
         super()._configure_decode_metadata_update()
         self._use_qsa_draft_metadata_update = use_qsa_update and self.supports_decode_metadata_update
