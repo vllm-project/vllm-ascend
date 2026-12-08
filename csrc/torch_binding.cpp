@@ -755,6 +755,89 @@ std::tuple<at::Tensor, at::Tensor> npu_gemma_rms_norm(
     return std::tuple<at::Tensor, at::Tensor>(y, rstd);
 }
 
+#ifdef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS
+static uint32_t get_dcp_pack_output_lse_core_num(aclDeviceInfo info_type, uint32_t fallback)
+{
+    int32_t device_id = 0;
+    if (aclrtGetDevice(&device_id) != ACL_SUCCESS) {
+        device_id = 0;
+    }
+    int64_t core_num = 0;
+    if (aclGetDeviceCapability(device_id, info_type, &core_num) != ACL_SUCCESS || core_num <= 0) {
+        return fallback;
+    }
+    return static_cast<uint32_t>(core_num);
+}
+
+at::Tensor dcp_pack_output_lse(
+    const at::Tensor &partial_output,
+    const at::Tensor &softmax_lse,
+    int64_t dcp_size,
+    const c10::optional<at::Tensor> &softmax_sum,
+    const c10::optional<at::Tensor> &output_mask)
+{
+    TORCH_CHECK(partial_output.scalar_type() == torch::kBFloat16, "dcp_pack_output_lse requires bfloat16 output");
+    TORCH_CHECK(partial_output.dim() == 3, "partial_output must be 3D [tokens, heads, head_dim]");
+    TORCH_CHECK(partial_output.stride(2) == 1, "partial_output must be contiguous in head_dim");
+    TORCH_CHECK(softmax_lse.scalar_type() == torch::kFloat32, "softmax_lse must be float32");
+    TORCH_CHECK(softmax_lse.dim() == 2 || (softmax_lse.dim() == 3 && softmax_lse.size(2) == 1),
+                "softmax_lse must be [tokens, heads] or [tokens, heads, 1]");
+    const int64_t num_tokens = partial_output.size(0);
+    const int64_t num_heads = partial_output.size(1);
+    const int64_t head_dim = partial_output.size(2);
+    TORCH_CHECK(dcp_size > 0 && (num_heads % dcp_size == 0), "num_heads must be divisible by dcp_size");
+    TORCH_CHECK(head_dim > 0 && head_dim <= 1024 && (head_dim % 16 == 0),
+                "head_dim must be a positive multiple of 16 and <= 1024");
+    TORCH_CHECK(softmax_lse.size(0) == num_tokens && softmax_lse.size(1) == num_heads,
+                "softmax_lse shape mismatch");
+
+    const uint32_t from_stats = softmax_sum.has_value() ? 1u : 0u;
+    const uint32_t has_mask = output_mask.has_value() ? 1u : 0u;
+    at::Tensor sum_t = from_stats ? *softmax_sum : softmax_lse;
+    at::Tensor mask_t;
+    if (from_stats) {
+        TORCH_CHECK(sum_t.scalar_type() == torch::kFloat32, "softmax_sum must be float32");
+        TORCH_CHECK(sum_t.dim() == softmax_lse.dim() && sum_t.size(0) == num_tokens && sum_t.size(1) == num_heads,
+                    "softmax_sum shape mismatch");
+    }
+    if (has_mask) {
+        mask_t = *output_mask;
+        TORCH_CHECK(mask_t.scalar_type() == torch::kBool && mask_t.dim() == 1 && mask_t.size(0) == num_tokens &&
+                        mask_t.is_contiguous(),
+                    "output_mask must be contiguous bool [tokens]");
+    }
+
+    const int64_t local_heads = num_heads / dcp_size;
+    at::Tensor send = at::empty({dcp_size, local_heads, num_tokens, head_dim + 4}, partial_output.options());
+    if (num_tokens == 0 || num_heads == 0) {
+        return send;
+    }
+
+    const uint64_t out_st = static_cast<uint64_t>(partial_output.stride(0));
+    const uint64_t out_sh = static_cast<uint64_t>(partial_output.stride(1));
+    const uint64_t lse_st = static_cast<uint64_t>(softmax_lse.stride(0));
+    const uint64_t lse_sh = static_cast<uint64_t>(softmax_lse.stride(1));
+    const uint64_t sum_st = static_cast<uint64_t>(sum_t.stride(0));
+    const uint64_t sum_sh = static_cast<uint64_t>(sum_t.stride(1));
+
+    aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
+    at_npu::native::OpCommand cmd;
+    cmd.Name("dcp_pack_output_lse");
+    cmd.SetCustomHandler([partial_output, softmax_lse, sum_t, mask_t, send, stream, num_tokens, num_heads, head_dim,
+                          out_st, out_sh, lse_st, lse_sh, sum_st, sum_sh, from_stats, has_mask]() -> int {
+        uint32_t aiv = get_dcp_pack_output_lse_core_num(ACL_DEVICE_INFO_VECTOR_CORE_NUM, 48u);
+        void *mask_ptr = has_mask ? mask_t.data_ptr() : send.data_ptr();
+        dcp_pack_output_lse_bf16_impl(
+            stream, partial_output.data_ptr(), softmax_lse.data_ptr(), sum_t.data_ptr(), mask_ptr, send.data_ptr(),
+            static_cast<uint32_t>(num_tokens), static_cast<uint32_t>(num_heads), static_cast<uint32_t>(head_dim),
+            out_st, out_sh, lse_st, lse_sh, sum_st, sum_sh, from_stats, has_mask, aiv);
+        return 0;
+    });
+    cmd.Run();
+    return send;
+}
+#endif
+
 void transpose_kv_cache_by_block(
     const at::TensorList &kCache,
     const at::TensorList &vCache,
@@ -3065,6 +3148,11 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "sgmv_expand(Tensor x, Tensor weight, Tensor lora_indices, Tensor seq_len, Tensor(a!) y,"
         "            int slice_offset, int slice_size) -> ()");
     ops.impl("sgmv_expand", torch::kPrivateUse1, &vllm_ascend::sgmv_expand);
+
+    ops.def(
+        "dcp_pack_output_lse(Tensor partial_output, Tensor softmax_lse, int dcp_size,"
+        "                    Tensor? softmax_sum=None, Tensor? output_mask=None) -> Tensor");
+    ops.impl("dcp_pack_output_lse", torch::kPrivateUse1, &vllm_ascend::dcp_pack_output_lse);
 
     ops.def("swap_blocks(Tensor! x, Tensor! y, Tensor z) -> ()");
     ops.impl("swap_blocks", torch::kPrivateUse1, &vllm_ascend::swap_blocks);

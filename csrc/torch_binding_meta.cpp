@@ -1740,6 +1740,26 @@ std::tuple<at::Tensor, at::Tensor> gmm_swiglu_oai_mx_quant_meta(
     return {output, scale.view(at::ScalarType::Float8_e8m0fnu)};
 }
 
+#ifdef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS
+at::Tensor dcp_pack_output_lse_meta(
+    const at::Tensor &partial_output,
+    const at::Tensor &softmax_lse,
+    int64_t dcp_size,
+    const c10::optional<at::Tensor> &softmax_sum,
+    const c10::optional<at::Tensor> &output_mask)
+{
+    (void)softmax_lse;
+    (void)softmax_sum;
+    (void)output_mask;
+    const c10::SymInt num_tokens = partial_output.sym_size(0);
+    const c10::SymInt num_heads = partial_output.sym_size(1);
+    const c10::SymInt head_dim = partial_output.sym_size(2);
+    return at::empty_symint(
+        c10::SymDimVector{c10::SymInt(dcp_size), num_heads / dcp_size, num_tokens, head_dim + 4},
+        partial_output.options());
+}
+#endif
+
 } // namespace meta
 } // namespace vllm_ascend
 
@@ -1795,6 +1815,7 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("device_print_tensor", &vllm_ascend::meta::device_print_tensor_meta);
 #ifdef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS
     // Direct kernel meta implementations
+    ops.impl("dcp_pack_output_lse", &vllm_ascend::meta::dcp_pack_output_lse_meta);
     ops.impl("bgmv_shrink", &vllm_ascend::meta::bgmv_shrink_meta);
     ops.impl("bgmv_expand", &vllm_ascend::meta::bgmv_expand_meta);
     ops.impl("sgmv_shrink", &vllm_ascend::meta::sgmv_shrink_meta);
