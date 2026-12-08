@@ -13,6 +13,7 @@ from __future__ import annotations
 import importlib.util
 from typing import Any
 
+from vllm.config import ModelConfig
 from vllm.config import vllm as vllm_config
 from vllm.logger import logger
 from vllm.model_executor.models.config import MODELS_CONFIG_MAP, VerifyAndUpdateConfig
@@ -46,10 +47,9 @@ if _Qwen4ExpConfig is not None:
 def _build_qwen4_moe_verifier(base_verifier: type[Any]) -> type[Any]:
     class Qwen4MoeModelConfig(base_verifier):  # type: ignore[misc, valid-type]
         @classmethod
-        def verify_and_update_config(cls, vllm_cfg: Any) -> None:
-            super().verify_and_update_config(vllm_cfg)
-            model_cfg = getattr(vllm_cfg, "model_config", None)
-            if model_cfg is not None and getattr(model_cfg, "tokenizer_mode", None) == "auto":
+        def verify_and_update_model_config(cls, model_cfg: ModelConfig) -> None:
+            super().verify_and_update_model_config(model_cfg)
+            if model_cfg.tokenizer_mode == "auto":
                 model_cfg.tokenizer_mode = _QWEN4_FRONTEND_MODE
                 logger.info(
                     "Defaulting to tokenizer_mode=%r for %s",

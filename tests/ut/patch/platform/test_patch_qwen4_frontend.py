@@ -6,8 +6,9 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from transformers import PreTrainedTokenizerBase
@@ -15,11 +16,13 @@ from vllm.config import vllm as vllm_config
 from vllm.config.model import ModelConfig
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
+from vllm.entrypoints.pooling.base.io_processor import PoolingIOProcessor
 from vllm.exceptions import VLLMValidationError
 from vllm.model_executor.models.config import MODELS_CONFIG_MAP, VerifyAndUpdateConfig
 from vllm.parser.parser_manager import ParserManager
 from vllm.reasoning import ReasoningParserManager
 from vllm.renderers import ChatParams
+from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.renderers.registry import RENDERER_REGISTRY
 from vllm.tokenizers.hf import CachedHfTokenizer, ThreadSafeHFTokenizerMixin
 from vllm.tokenizers.registry import TokenizerRegistry
@@ -96,6 +99,7 @@ class GenericHFTokenizer:
 @dataclass
 class _MockModelConfig:
     runner_type: str = "generate"
+    max_model_len: int = 1024
     is_multimodal_model: bool = False
     supports_multimodal_inputs: bool = False
     multimodal_config: Any = None
@@ -109,7 +113,9 @@ class _MockModelConfig:
 @dataclass
 class _MockVllmConfig:
     model_config: _MockModelConfig = field(default_factory=_MockModelConfig)
-    parallel_config: Any = field(default_factory=lambda: type("P", (), {"data_parallel_size": 1, "_api_process_rank": 0})())
+    parallel_config: Any = field(
+        default_factory=lambda: type("P", (), {"data_parallel_size": 1, "_api_process_rank": 0})()
+    )
 
 
 def _make_renderer(tokenizer: Any) -> Qwen4Renderer:
@@ -148,17 +154,19 @@ def test_qwen4_config_patch_verifier_and_narrow_guards(monkeypatch, initial_mode
 
     class DummyExpVerifier(VerifyAndUpdateConfig):
         @classmethod
-        def verify_and_update_config(cls, vllm_cfg: Any) -> None:
-            called.append(vllm_cfg)
+        def verify_and_update_model_config(cls, model_cfg: ModelConfig) -> None:
+            called.append(model_cfg)
 
     monkeypatch.setitem(MODELS_CONFIG_MAP, "Qwen4ExpForConditionalGeneration", DummyExpVerifier)
     monkeypatch.delitem(MODELS_CONFIG_MAP, "Qwen4MoeForConditionalGeneration", raising=False)
     patch_qwen4_config.apply_qwen4_config_patch()
 
     assert not getattr(ModelConfig.__post_init__, "_vllm_ascend_qwen4_frontend_patched", False)
-    fake_cfg = type("V", (), {"model_config": type("M", (), {"tokenizer_mode": initial_mode})()})()
-    MODELS_CONFIG_MAP["Qwen4MoeForConditionalGeneration"].verify_and_update_config(fake_cfg)
-    assert called == [fake_cfg] and fake_cfg.model_config.tokenizer_mode == expected_mode
+    model_cfg = object.__new__(ModelConfig)
+    model_cfg._architecture = "Qwen4MoeForConditionalGeneration"
+    model_cfg.tokenizer_mode = initial_mode
+    model_cfg._try_verify_and_update_model_config()
+    assert called == [model_cfg] and model_cfg.tokenizer_mode == expected_mode
 
     monkeypatch.setattr(patch_qwen4_config, "_Qwen4ExpConfig", None)
     monkeypatch.delitem(MODELS_CONFIG_MAP, "Qwen4ExpForConditionalGeneration", raising=False)
@@ -170,11 +178,50 @@ def test_qwen4_config_patch_verifier_and_narrow_guards(monkeypatch, initial_mode
 
 
 @pytest.mark.parametrize(
+    "key", ["tokenize", "padding", "max_length", "tokenizer_kwargs", "return_dict", "return_tensors"]
+)
+def test_qwen4_rejects_server_owned_request_kwargs(key):
+    renderer = _make_renderer(StubTokenizer())
+    serving = SimpleNamespace(renderer=renderer)
+    request = ChatCompletionRequest(messages=[{"role": "user", "content": "hi"}], chat_template_kwargs={key: False})
+    with pytest.raises(VLLMValidationError, match=f"server-owned tokenizer options: {key}") as error:
+        asyncio.run(OnlineRenderer.preprocess_chat(serving, request, request.messages, None, "auto", None))
+    assert error.value.parameter == "chat_template_kwargs"
+    with pytest.raises(VLLMValidationError, match=f"server-owned tokenizer options: {key}"):
+        PoolingIOProcessor._validate_chat_template(serving, None, request.chat_template_kwargs, False)
+
+
+def test_qwen4_online_validation_preserves_server_defaults_and_other_renderers():
+    renderer = _make_renderer(StubTokenizer())
+    renderer.render_chat_async = AsyncMock(return_value=([[]], [{}]))
+    serving = SimpleNamespace(
+        renderer=renderer, model_config=renderer.model_config, trust_request_mm_kwargs=False, reasoning_effort_map=None
+    )
+    request = ChatCompletionRequest(
+        messages=[{"role": "user", "content": "hi"}], chat_template_kwargs={"thinking": False}
+    )
+    asyncio.run(
+        OnlineRenderer.preprocess_chat(serving, request, request.messages, None, "auto", {"return_dict": False})
+    )
+    params = renderer.render_chat_async.await_args.args[1]
+    assert params.chat_template_kwargs["thinking"] is False
+    assert params.chat_template_kwargs["return_dict"] is False
+
+    PoolingIOProcessor._validate_chat_template(
+        SimpleNamespace(renderer=object()), None, {"return_tensors": "pt"}, False
+    )
+
+
+@pytest.mark.parametrize(
     ("tok_cls", "chat_kwargs", "expected"),
     [
         (
             StubTokenizer,
-            {"tools": [{"type": "function", "function": {"name": "s"}}], "tokenize": False, "continue_final_message": False},
+            {
+                "tools": [{"type": "function", "function": {"name": "s"}}],
+                "tokenize": False,
+                "continue_final_message": False,
+            },
             {"tokenize": True, "return_dict": False, "tools": [{"type": "function", "function": {"name": "s"}}]},
         ),
         (
@@ -284,7 +331,9 @@ def test_sync_and_async_render_keep_native_tool_parts_and_coerce_bad_args() -> N
     ],
 )
 def test_qwen4_parser_thinking_controls(chat_kwargs: dict[str, Any], thinking: bool) -> None:
-    parser_cls = ParserManager.get_parser(tool_parser_name="qwen4", reasoning_parser_name="qwen4", enable_auto_tools=True)
+    parser_cls = ParserManager.get_parser(
+        tool_parser_name="qwen4", reasoning_parser_name="qwen4", enable_auto_tools=True
+    )
     assert parser_cls is not None
     parser = parser_cls(_make_mock_tokenizer(), chat_template_kwargs=chat_kwargs)
     reasoning, content, _ = parser.parse("ab", _make_req(), model_output_token_ids=[ord("a"), ord("b")])
@@ -292,7 +341,9 @@ def test_qwen4_parser_thinking_controls(chat_kwargs: dict[str, Any], thinking: b
 
 
 def test_qwen4_parser_control_tokens_standalone_and_spacing() -> None:
-    parser_cls = ParserManager.get_parser(tool_parser_name="qwen4", reasoning_parser_name="qwen4", enable_auto_tools=True)
+    parser_cls = ParserManager.get_parser(
+        tool_parser_name="qwen4", reasoning_parser_name="qwen4", enable_auto_tools=True
+    )
     assert parser_cls is not None
     call = "<function=f>\n<parameter=a>\n1\n</parameter>\n</function>\n"
     req = _make_req(tools=[MagicMock()])
@@ -302,7 +353,9 @@ def test_qwen4_parser_control_tokens_standalone_and_spacing() -> None:
         p = parser_cls(_make_mock_tokenizer(), chat_template_kwargs={"thinking": False})
         content, names = "", []
         for i, tid in enumerate(ids):
-            delta = p.parse_delta(tok_text.get(tid, chr(tid)), [tid], req, prompt_token_ids=[1], finished=i == len(ids) - 1)
+            delta = p.parse_delta(
+                tok_text.get(tid, chr(tid)), [tid], req, prompt_token_ids=[1], finished=i == len(ids) - 1
+            )
             if delta:
                 content += delta.content or ""
                 names += [c.function.name for c in delta.tool_calls or [] if c.function and c.function.name]
@@ -344,11 +397,15 @@ def test_qwen4_parser_control_tokens_standalone_and_spacing() -> None:
 def test_render_delegates_normalize_for_jinja_when_supported_upstream(monkeypatch) -> None:
     captured: list[tuple[bool, bool]] = []
 
-    def fake_sync(messages, model_config, content_format, media_io_kwargs=None, mm_processor_kwargs=None, normalize_for_jinja=True):
+    def fake_sync(
+        messages, model_config, content_format, media_io_kwargs=None, mm_processor_kwargs=None, normalize_for_jinja=True
+    ):
         captured.append((True, normalize_for_jinja))
         return ([{"role": "user", "content": [{"type": "text", "text": "hi"}]}], {"image": ["img"]}, {"image": ["u1"]})
 
-    async def fake_async(messages, model_config, content_format, media_io_kwargs=None, mm_processor_kwargs=None, normalize_for_jinja=True):
+    async def fake_async(
+        messages, model_config, content_format, media_io_kwargs=None, mm_processor_kwargs=None, normalize_for_jinja=True
+    ):
         captured.append((False, normalize_for_jinja))
         return ([{"role": "user", "content": [{"type": "text", "text": "hi"}]}], {"image": ["img"]}, {"image": ["u1"]})
 
@@ -358,9 +415,13 @@ def test_render_delegates_normalize_for_jinja_when_supported_upstream(monkeypatc
     renderer = _make_renderer(StubTokenizer())
     _, sync_prompt = renderer.render_messages([{"role": "user", "content": "hi"}], ChatParams())
     _, async_prompt = asyncio.run(renderer.render_messages_async([{"role": "user", "content": "hi"}], ChatParams()))
-    assert sync_prompt == async_prompt == {
-        "prompt_token_ids": [7, 8, 9],
-        "multi_modal_data": {"image": ["img"]},
-        "multi_modal_uuids": {"image": ["u1"]},
-    }
+    assert (
+        sync_prompt
+        == async_prompt
+        == {
+            "prompt_token_ids": [7, 8, 9],
+            "multi_modal_data": {"image": ["img"]},
+            "multi_modal_uuids": {"image": ["u1"]},
+        }
+    )
     assert captured == [(True, False), (False, False)]

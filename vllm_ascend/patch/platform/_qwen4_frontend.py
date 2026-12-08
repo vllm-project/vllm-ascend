@@ -42,8 +42,12 @@ try:
     from vllm.renderers.base import HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS
     from vllm.renderers.hf import BaseHfRenderer as _BaseQwen4Renderer
 except ImportError:
-    HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS = None  # type: ignore[assignment]
+    # Older pins merge request and server kwargs without a validation hook.
     from vllm.renderers.base import BaseRenderer as _BaseQwen4Renderer  # type: ignore[assignment]
+
+    HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS = frozenset(
+        {"tokenize", "padding", "max_length", "tokenizer_kwargs", "return_dict", "return_tensors"}
+    )
 
 try:
     from vllm.renderers.chat_utils.chat_message import (
@@ -240,8 +244,7 @@ async def _parse_qwen4_messages_async(
 class Qwen4Renderer(_BaseQwen4Renderer[HfTokenizer]):  # type: ignore[misc]
     """Render prompts with the checkpoint's native Qwen4 chat encoder."""
 
-    if HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS is not None:
-        _server_owned_chat_template_kwargs = HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS
+    _server_owned_chat_template_kwargs = HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS
 
     def __init__(self, config: VllmConfig, tokenizer: HfTokenizer | None) -> None:
         super().__init__(config, tokenizer)
@@ -324,6 +327,47 @@ class Qwen4Renderer(_BaseQwen4Renderer[HfTokenizer]):  # type: ignore[misc]
         if mm_uuids is not None:
             prompt["multi_modal_uuids"] = mm_uuids
         return conversation, prompt
+
+
+def _backport_qwen4_request_validation() -> None:
+    """Validate raw HTTP request kwargs before vLLM adds tokenizer defaults."""
+    # Load the legacy entry points only when the native validation hook is absent.
+    from vllm.entrypoints.pooling.base.io_processor import PoolingIOProcessor
+    from vllm.renderers.online_renderer import OnlineRenderer
+
+    def _validate_qwen4_request_kwargs(renderer: Any, kwargs: dict[str, Any] | None) -> None:
+        if isinstance(renderer, Qwen4Renderer) and kwargs:
+            reserved = renderer._server_owned_chat_template_kwargs.intersection(kwargs)
+            if reserved:
+                raise VLLMValidationError(
+                    f"chat_template_kwargs contains server-owned tokenizer options: {', '.join(sorted(reserved))}.",
+                    parameter="chat_template_kwargs",
+                )
+
+    preprocess_chat = OnlineRenderer.preprocess_chat
+    validate_pooling_chat_template = PoolingIOProcessor._validate_chat_template
+
+    @functools.wraps(preprocess_chat)
+    async def _preprocess_qwen4_chat(self, request, *args, **kwargs):
+        _validate_qwen4_request_kwargs(self.renderer, getattr(request, "chat_template_kwargs", None))
+        return await preprocess_chat(self, request, *args, **kwargs)
+
+    @functools.wraps(validate_pooling_chat_template)
+    def _validate_qwen4_pooling_chat_template(
+        self, request_chat_template, chat_template_kwargs, trust_request_chat_template
+    ):
+        result = validate_pooling_chat_template(
+            self, request_chat_template, chat_template_kwargs, trust_request_chat_template
+        )
+        _validate_qwen4_request_kwargs(self.renderer, chat_template_kwargs)
+        return result
+
+    OnlineRenderer.preprocess_chat = _preprocess_qwen4_chat
+    PoolingIOProcessor._validate_chat_template = _validate_qwen4_pooling_chat_template
+
+
+if not hasattr(_BaseQwen4Renderer, "validate_request_chat_template_kwargs"):
+    _backport_qwen4_request_validation()
 
 
 @functools.cache

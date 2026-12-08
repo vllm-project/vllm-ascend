@@ -1485,6 +1485,7 @@
 #   4. `vllm.config.engram._NGRAM_LAYER_FIELDS` (`"Qwen4MoeForConditionalGeneration"`)
 #   5. `TokenizerRegistry`, `RENDERER_REGISTRY`, `ReasoningParserManager`,
 #      `ToolParserManager` (`"qwen4"`, backed by `platform/_qwen4_frontend.py`)
+#   6. `OnlineRenderer.preprocess_chat` and `PoolingIOProcessor._validate_chat_template`
 #    Why:
 #       Released Qwen4 MoE checkpoints use `qwen4_moe` config types,
 #       `Qwen4MoeForConditionalGeneration`, and native Qwen4 chat/parser rules
@@ -1494,9 +1495,11 @@
 #       checks without overriding upstream entries: normalize `qwen4_moe` to
 #       `Qwen4ExpConfig`, register a `Qwen4MoeForConditionalGeneration` verifier
 #       that reuses the Qwen4Exp verifier and defaults `tokenizer_mode="auto"`
-#       to `"qwen4"`, add breakable CUDA graph membership, register
+#       to `"qwen4"` during ModelConfig construction, add breakable CUDA graph membership, register
 #       `ple_layer_ids` in `_NGRAM_LAYER_FIELDS`, and lazily register the
 #       `"qwen4"` frontend components backed by `platform/_qwen4_frontend.py`.
+#       On pins without request validation, reject server-owned tokenizer
+#       kwargs before the Qwen4 online and pooling paths merge their defaults.
 #    Related PR:
 #       https://github.com/vllm-project/vllm/pull/71659
 #    Future Plan:
