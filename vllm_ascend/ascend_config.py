@@ -801,6 +801,7 @@ class AscendConfig:
 
     # ---- A-family (envs fallback): default = envs module value, before-validator injects ----
     enable_fused_mc2: int = 0
+    megamoe_backend: Literal["cann", "deepgemm_w4a4"] = "cann"
     # Derived from enable_fused_mc2=3: MegaMoE runs the shared expert inside
     # the operator instead of the separate shared-expert forward. enable_fused_mc2=2
     # keeps the shared expert separate. Internal flag, not user-settable.
@@ -1203,7 +1204,37 @@ class AscendConfig:
             )
         if vc.parallel_config.enable_fault_tolerance and is_950():
             logger.warning_once("[FT] Fault-tolerant scale-down is not supported on Ascend 950 (A5).")
+        self._validate_megamoe_backend(vc)
         return self
+
+    def _validate_megamoe_backend(self, vllm_config: VllmConfig) -> None:
+        if self.megamoe_backend == "cann":
+            return
+        if not is_950() or not self._megamoe_supported or not self.enable_fused_mc2:
+            raise ValueError("deepgemm_w4a4 requires Ascend 950 and enable_fused_mc2=2 or 3")
+        parallel = vllm_config.parallel_config
+        if (
+            not vllm_config.model_config.enforce_eager
+            or parallel.tensor_parallel_size != 1
+            or parallel.data_parallel_size != 1
+            or parallel.pipeline_parallel_size != 1
+            or parallel.prefill_context_parallel_size <= 1
+            or parallel.prefill_context_parallel_size > 64
+            or parallel.decode_context_parallel_size != 1
+            or not parallel.enable_expert_parallel
+            or parallel.enable_eplb
+            or vllm_config.lora_config is not None
+        ):
+            raise ValueError("deepgemm_w4a4 requires eager TP1/DP1/PP1/DCP1, 1<PCP<=64, EP and no EPLB/LoRA")
+        kv = vllm_config.kv_transfer_config
+        if kv is None or kv.kv_role != "kv_producer":
+            raise ValueError("deepgemm_w4a4 is experimental and limited to prefill-only kv_producer nodes")
+        if importlib.util.find_spec("deep_gemm") is None:
+            raise ValueError("deepgemm_w4a4 requires the optional DeepGEMM-Ascend package")
+        logger.warning_once(
+            "deepgemm_w4a4 is an experimental fused backend requiring the packed-FP4 DeepGEMM extension. "
+            "Upstream-port NPU validation remains pending."
+        )
 
     @property
     def uses_packed_sfa_main_cache(self) -> bool:

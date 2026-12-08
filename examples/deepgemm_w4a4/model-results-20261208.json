@@ -1,0 +1,478 @@
+{
+  "checkpoint": "GLM-5.3-w4a4c8-mxfp4",
+  "runtime": {
+    "vllm_commit": "62d4bc3c7e33b1b6c906e233e6af2d3506c482ca",
+    "ascend_runtime_head": "170602f591494878fbf83ebafe47104cc42f227d",
+    "build_change": "SYRK call-shape compatibility overload",
+    "torch": "2.13.0+cpu",
+    "torch_npu": "2.13.0.post1",
+    "cann": "9.3.0.P257"
+  },
+  "configuration": {
+    "hardware": "2 hosts, 8 Ascend 950DT devices each",
+    "prefill": "1 host, PCP8/EP8/TP1/DP1, eager, fused MC2 mode 3",
+    "decode": "1 host, DP8/EP8/TP1, unchanged process, MTP5",
+    "input_tokens": 16384,
+    "output_tokens": 10,
+    "temperature": 0,
+    "prefix_caching": false,
+    "registered_prefill_token_capacity": 3923,
+    "effective_cpu_binding": "disabled for both: npu-smi unavailable in container",
+    "prefill_max_batched_tokens": 16384,
+    "prefill_max_num_seqs": 500
+  },
+  "method": "Precondition all three concurrency levels after every P startup; then two measured rounds per backend in CANN/fused/fused/CANN order. Decoder remains alive. Aggregate throughput from total tokens / sum of round wall times, and average request latency across both rounds.",
+  "latency_definitions": {
+    "ttft": "request start to first nonempty streamed text chunk",
+    "e2e": "request start to response stream completion"
+  },
+  "measured_variants": {
+    "cann": [
+      "cann-r2",
+      "cann-r4"
+    ],
+    "fused": [
+      "fused-r2",
+      "fused-r3"
+    ]
+  },
+  "memory_gib": {
+    "prefill_weights_both": 61.78,
+    "cann_available_kv": 18.78,
+    "fused_available_kv": 16.89
+  },
+  "limitations": [
+    "One 1P1D workload with EP8 prefill, not EP16 serving or 6P2D.",
+    "Two rounds are repeatability evidence, not a confidence interval.",
+    "Short performance-prompt output agreement is not a model accuracy benchmark.",
+    "No whole-model device profile; kernel-level profiles are reported separately."
+  ],
+  "results": [
+    {
+      "concurrency": 1,
+      "cann": {
+        "requests": 12,
+        "ttft_mean_s": 0.8513703167482163,
+        "e2e_mean_s": 0.930925478663994,
+        "output_tokens_per_second": 10.725602048024097,
+        "request_per_second": 1.0725602048024097,
+        "rounds": [
+          {
+            "variant": "cann-r2",
+            "concurrency": 1,
+            "requests": 6,
+            "input_tokens": 16384,
+            "output_tokens": 10,
+            "wall_s": 5.553366046995507,
+            "output_tokens_per_second": 10.804258082800308,
+            "request_per_second": 1.0804258082800309,
+            "tpot_definition": "(end_of_response - first_nonempty_text_chunk) / 9",
+            "metrics": {
+              "ttft_s": {
+                "mean": 0.8449114049969163,
+                "median": 0.8465245789993787,
+                "p90": 0.8577314959984506
+              },
+              "e2e_s": {
+                "mean": 0.9240502021639259,
+                "median": 0.923197653995885,
+                "p90": 0.9445021160063334
+              },
+              "tpot_s": {
+                "mean": 0.008793199685223279,
+                "median": 0.008567115055888684,
+                "p90": 0.009820828110807471
+              }
+            }
+          },
+          {
+            "variant": "cann-r4",
+            "concurrency": 1,
+            "requests": 6,
+            "input_tokens": 16384,
+            "output_tokens": 10,
+            "wall_s": 5.634817092999583,
+            "output_tokens_per_second": 10.648082982949175,
+            "request_per_second": 1.0648082982949174,
+            "tpot_definition": "(end_of_response - first_nonempty_text_chunk) / 9",
+            "metrics": {
+              "ttft_s": {
+                "mean": 0.8578292284995163,
+                "median": 0.8597866635027458,
+                "p90": 0.8777325769915478
+              },
+              "e2e_s": {
+                "mean": 0.9378007551640621,
+                "median": 0.9394775079999818,
+                "p90": 0.9635236069880193
+              },
+              "tpot_s": {
+                "mean": 0.008885725184949546,
+                "median": 0.008729433055527301,
+                "p90": 0.009532336666274609
+              }
+            }
+          }
+        ]
+      },
+      "fused": {
+        "requests": 12,
+        "ttft_mean_s": 0.8690918920850285,
+        "e2e_mean_s": 0.9464545858342414,
+        "output_tokens_per_second": 10.550232729326837,
+        "request_per_second": 1.0550232729326836,
+        "rounds": [
+          {
+            "variant": "fused-r2",
+            "concurrency": 1,
+            "requests": 6,
+            "input_tokens": 16384,
+            "output_tokens": 10,
+            "wall_s": 5.690522716002306,
+            "output_tokens_per_second": 10.543846847544275,
+            "request_per_second": 1.0543846847544276,
+            "tpot_definition": "(end_of_response - first_nonempty_text_chunk) / 9",
+            "metrics": {
+              "ttft_s": {
+                "mean": 0.8716035433341555,
+                "median": 0.8781528910039924,
+                "p90": 0.8840739070001291
+              },
+              "e2e_s": {
+                "mean": 0.9470770324987825,
+                "median": 0.953036555001745,
+                "p90": 0.9618148360023042
+              },
+              "tpot_s": {
+                "mean": 0.008385943240514112,
+                "median": 0.008401882388473798,
+                "p90": 0.00868661222274467
+              }
+            }
+          },
+          {
+            "variant": "fused-r3",
+            "concurrency": 1,
+            "requests": 6,
+            "input_tokens": 16384,
+            "output_tokens": 10,
+            "wall_s": 5.683633956999984,
+            "output_tokens_per_second": 10.556626351016815,
+            "request_per_second": 1.0556626351016816,
+            "tpot_definition": "(end_of_response - first_nonempty_text_chunk) / 9",
+            "metrics": {
+              "ttft_s": {
+                "mean": 0.8665802408359013,
+                "median": 0.8681655315012904,
+                "p90": 0.877004763999139
+              },
+              "e2e_s": {
+                "mean": 0.9458321391697003,
+                "median": 0.94582492250629,
+                "p90": 0.9686570150079206
+              },
+              "tpot_s": {
+                "mean": 0.008805766481533216,
+                "median": 0.00863867400039453,
+                "p90": 0.010325833666785102
+              }
+            }
+          }
+        ]
+      },
+      "change_pct": {
+        "ttft_mean_s": 2.0815354949769826,
+        "e2e_mean_s": 1.6681364433739354,
+        "output_tokens_per_second": -1.6350533789342592
+      },
+      "short_output_agreement": {
+        "matched": 12,
+        "compared": 12
+      }
+    },
+    {
+      "concurrency": 8,
+      "cann": {
+        "requests": 48,
+        "ttft_mean_s": 4.688902125021438,
+        "e2e_mean_s": 4.768551217500014,
+        "output_tokens_per_second": 14.352061556725118,
+        "request_per_second": 1.4352061556725118,
+        "rounds": [
+          {
+            "variant": "cann-r2",
+            "concurrency": 8,
+            "requests": 24,
+            "input_tokens": 16384,
+            "output_tokens": 10,
+            "wall_s": 16.715224273997592,
+            "output_tokens_per_second": 14.358168102676728,
+            "request_per_second": 1.435816810267673,
+            "tpot_definition": "(end_of_response - first_nonempty_text_chunk) / 9",
+            "metrics": {
+              "ttft_s": {
+                "mean": 4.688965109543157,
+                "median": 5.3980424590045,
+                "p90": 5.429567521001445
+              },
+              "e2e_s": {
+                "mean": 4.7677809494998655,
+                "median": 5.473043916506867,
+                "p90": 5.505554995994316
+              },
+              "tpot_s": {
+                "mean": 0.008757315550745395,
+                "median": 0.008738822555137126,
+                "p90": 0.009513119777289426
+              }
+            }
+          },
+          {
+            "variant": "cann-r4",
+            "concurrency": 8,
+            "requests": 24,
+            "input_tokens": 16384,
+            "output_tokens": 10,
+            "wall_s": 16.729448332989705,
+            "output_tokens_per_second": 14.345960202807824,
+            "request_per_second": 1.4345960202807824,
+            "tpot_definition": "(end_of_response - first_nonempty_text_chunk) / 9",
+            "metrics": {
+              "ttft_s": {
+                "mean": 4.688839140499719,
+                "median": 5.409149030507251,
+                "p90": 5.437976522007375
+              },
+              "e2e_s": {
+                "mean": 4.7693214855001616,
+                "median": 5.486670291502378,
+                "p90": 5.5217530590016395
+              },
+              "tpot_s": {
+                "mean": 0.008942482777826997,
+                "median": 0.008392322555462468,
+                "p90": 0.01045575811036138
+              }
+            }
+          }
+        ]
+      },
+      "fused": {
+        "requests": 48,
+        "ttft_mean_s": 4.8049849923536385,
+        "e2e_mean_s": 4.879358428270582,
+        "output_tokens_per_second": 14.018012510648642,
+        "request_per_second": 1.4018012510648643,
+        "rounds": [
+          {
+            "variant": "fused-r2",
+            "concurrency": 8,
+            "requests": 24,
+            "input_tokens": 16384,
+            "output_tokens": 10,
+            "wall_s": 17.123999122006353,
+            "output_tokens_per_second": 14.01541767726277,
+            "request_per_second": 1.4015417677262771,
+            "tpot_definition": "(end_of_response - first_nonempty_text_chunk) / 9",
+            "metrics": {
+              "ttft_s": {
+                "mean": 4.8038720670004595,
+                "median": 5.5352992655098205,
+                "p90": 5.569471533992328
+              },
+              "e2e_s": {
+                "mean": 4.881041650583332,
+                "median": 5.611217998004577,
+                "p90": 5.652698721998604
+              },
+              "tpot_s": {
+                "mean": 0.008574398175874699,
+                "median": 0.008510790333578672,
+                "p90": 0.008923367110482004
+              }
+            }
+          },
+          {
+            "variant": "fused-r3",
+            "concurrency": 8,
+            "requests": 24,
+            "input_tokens": 16384,
+            "output_tokens": 10,
+            "wall_s": 17.11765957500029,
+            "output_tokens_per_second": 14.020608305034362,
+            "request_per_second": 1.402060830503436,
+            "tpot_definition": "(end_of_response - first_nonempty_text_chunk) / 9",
+            "metrics": {
+              "ttft_s": {
+                "mean": 4.8060979177068175,
+                "median": 5.541084052994847,
+                "p90": 5.576984953993815
+              },
+              "e2e_s": {
+                "mean": 4.877675205957833,
+                "median": 5.612911440497555,
+                "p90": 5.647374724998372
+              },
+              "tpot_s": {
+                "mean": 0.007953032027890676,
+                "median": 0.007992918111590875,
+                "p90": 0.008320478554297652
+              }
+            }
+          }
+        ]
+      },
+      "change_pct": {
+        "ttft_mean_s": 2.475693973494275,
+        "e2e_mean_s": 2.323708097417909,
+        "output_tokens_per_second": -2.3275335376466977
+      },
+      "short_output_agreement": {
+        "matched": 48,
+        "compared": 48
+      }
+    },
+    {
+      "concurrency": 32,
+      "cann": {
+        "requests": 192,
+        "ttft_mean_s": 18.424132936015667,
+        "e2e_mean_s": 18.498525118458094,
+        "output_tokens_per_second": 14.504628446771658,
+        "request_per_second": 1.4504628446771657,
+        "rounds": [
+          {
+            "variant": "cann-r2",
+            "concurrency": 32,
+            "requests": 96,
+            "input_tokens": 16384,
+            "output_tokens": 10,
+            "wall_s": 66.17279570100072,
+            "output_tokens_per_second": 14.507472290240294,
+            "request_per_second": 1.4507472290240293,
+            "tpot_definition": "(end_of_response - first_nonempty_text_chunk) / 9",
+            "metrics": {
+              "ttft_s": {
+                "mean": 18.421670256354144,
+                "median": 21.883691586001078,
+                "p90": 21.921454405004624
+              },
+              "e2e_s": {
+                "mean": 18.49523813411467,
+                "median": 21.956436497996037,
+                "p90": 21.99450971999613
+              },
+              "tpot_s": {
+                "mean": 0.008174208640058269,
+                "median": 0.008049001833165271,
+                "p90": 0.008588620666867226
+              }
+            }
+          },
+          {
+            "variant": "cann-r4",
+            "concurrency": 32,
+            "requests": 96,
+            "input_tokens": 16384,
+            "output_tokens": 10,
+            "wall_s": 66.19874397999956,
+            "output_tokens_per_second": 14.501785718019697,
+            "request_per_second": 1.4501785718019695,
+            "tpot_definition": "(end_of_response - first_nonempty_text_chunk) / 9",
+            "metrics": {
+              "ttft_s": {
+                "mean": 18.42659561567719,
+                "median": 21.890148584498093,
+                "p90": 21.934348555005272
+              },
+              "e2e_s": {
+                "mean": 18.501812102801523,
+                "median": 21.96745293449203,
+                "p90": 22.009762077999767
+              },
+              "tpot_s": {
+                "mean": 0.008357387458259095,
+                "median": 0.008341548555310711,
+                "p90": 0.008925512222857732
+              }
+            }
+          }
+        ]
+      },
+      "fused": {
+        "requests": 192,
+        "ttft_mean_s": 18.852741563645697,
+        "e2e_mean_s": 18.927169628806798,
+        "output_tokens_per_second": 14.180029055140338,
+        "request_per_second": 1.4180029055140337,
+        "rounds": [
+          {
+            "variant": "fused-r2",
+            "concurrency": 32,
+            "requests": 96,
+            "input_tokens": 16384,
+            "output_tokens": 10,
+            "wall_s": 67.72112599598768,
+            "output_tokens_per_second": 14.175783197356727,
+            "request_per_second": 1.4175783197356728,
+            "tpot_definition": "(end_of_response - first_nonempty_text_chunk) / 9",
+            "metrics": {
+              "ttft_s": {
+                "mean": 18.855375935052052,
+                "median": 22.387449993497285,
+                "p90": 22.42932100800681
+              },
+              "e2e_s": {
+                "mean": 18.930197722196834,
+                "median": 22.462598734993662,
+                "p90": 22.50159999000607
+              },
+              "tpot_s": {
+                "mean": 0.008313531904975578,
+                "median": 0.008171103277062584,
+                "p90": 0.00902018388862618
+              }
+            }
+          },
+          {
+            "variant": "fused-r3",
+            "concurrency": 32,
+            "requests": 96,
+            "input_tokens": 16384,
+            "output_tokens": 10,
+            "wall_s": 67.68057117500575,
+            "output_tokens_per_second": 14.184277457080997,
+            "request_per_second": 1.4184277457080996,
+            "tpot_definition": "(end_of_response - first_nonempty_text_chunk) / 9",
+            "metrics": {
+              "ttft_s": {
+                "mean": 18.850107192239346,
+                "median": 22.395598762501322,
+                "p90": 22.43577707800432
+              },
+              "e2e_s": {
+                "mean": 18.924141535416766,
+                "median": 22.46938282400515,
+                "p90": 22.51222822300042
+              },
+              "tpot_s": {
+                "mean": 0.008226038130824573,
+                "median": 0.00817864427760166,
+                "p90": 0.008598400111724105
+              }
+            }
+          }
+        ]
+      },
+      "change_pct": {
+        "ttft_mean_s": 2.326343546904086,
+        "e2e_mean_s": 2.317182086700509,
+        "output_tokens_per_second": -2.2379021484246753
+      },
+      "short_output_agreement": {
+        "matched": 192,
+        "compared": 192
+      }
+    }
+  ]
+}
