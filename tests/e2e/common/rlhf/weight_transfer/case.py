@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any
@@ -22,10 +22,17 @@ from tests.e2e.common.rlhf.weight_transfer.checkpoint_adapters import (
     minimax_m3_checkpoint_name,
     qwen3_draft_parameters,
 )
+from tests.e2e.common.rlhf.weight_transfer.kimi_k31 import checkpoint_shapes as kimi_k31_checkpoint_shapes
 
 if TYPE_CHECKING:
     import torch
     from vllm.distributed.weight_transfer.base import WeightSource
+
+
+DEFAULT_PROMPTS = (
+    "The capital of France is",
+    "Explain why the sky is blue in one sentence:",
+)
 
 
 @dataclass(frozen=True)
@@ -52,10 +59,7 @@ class WeightUpdateModelCase:
     extra_server_args: tuple[str, ...] = ()
     # None preserves the existing single-file startup checkpoint.
     checkpoint_shard_size_bytes: int | None = None
-    prompts: tuple[str | tuple[int, ...], ...] = (
-        "The capital of France is",
-        "Explain why the sky is blue in one sentence:",
-    )
+    prompts: tuple[str | tuple[int, ...], ...] = DEFAULT_PROMPTS
     extra_param_builder: Callable[[Any], list[tuple[str, tuple[int, ...], Any]]] | None = None
     image_prompt: bool = False
     # One representative model covers both backends and packing modes.
@@ -67,6 +71,11 @@ class WeightUpdateModelCase:
     instead of being reported as a transfer regression; the reason is attached to
     the case so the report says which prerequisite is missing.
     """
+
+    # A case can supply its final BF16 checkpoint names and shapes directly.
+    checkpoint_shape_builder: Callable[[Any], Iterable[tuple[str, tuple[int, ...]]]] | None = None
+    required_checkpoint_files: tuple[str, ...] = ()
+    max_model_len: int = 1024
 
     def server_args(self) -> list[str]:
         # Run the worker out-of-process. With a single-process executor the
@@ -304,6 +313,67 @@ GLM51_CASE = WeightUpdateModelCase(
 GLM_CASES = (GLM51_CASE,)
 
 
+KIMI_K31_CASE = WeightUpdateModelCase(
+    id="kimi-k3.1-pro-kda-dsa",
+    model="moonshotai/Kimi-K3.1-Pro",
+    checkpoint_shape_builder=kimi_k31_checkpoint_shapes,
+    required_checkpoint_files=(
+        "configuration_kimi_k3.py",
+        "generation_config.json",
+        "preprocessor_config.json",
+        "kimi_k3_processor.py",
+        "kimi_k3_vision_processing.py",
+        "media_utils.py",
+        "tokenizer_config.json",
+        "tokenization_kimi.py",
+        "encoding_k3.py",
+        "tiktoken.model",
+    ),
+    # Exceed the DSA indexer's 2048-token selection budget.
+    prompts=(*DEFAULT_PROMPTS, tuple(range(1000, 1000 + 2112))),
+    max_model_len=2304,
+    meta_config_attribute="text_config",
+    hf_overrides={
+        "quantization_config": None,
+        "text_config": {
+            "quantization_config": None,
+            "num_hidden_layers": 4,
+            "num_experts": 8,
+            "num_experts_per_token": 4,
+            "attn_res_block_size": 2,
+            "linear_attn_config": {
+                "kda_layers": [1, 2, 3],
+                "full_attn_layers": [4],
+                "num_heads": 96,
+                "head_dim": 128,
+                "short_conv_kernel_size": 4,
+                "use_full_rank_gate": True,
+                "gate_lower_bound": -5.0,
+            },
+            "dsa_config": {
+                "dsa_layers": [4],
+                "index_topk": 2048,
+                "index_head_dim": 128,
+                "index_num_heads": 32,
+                "index_rope_dim": 0,
+                "index_k_norm_type": "layernorm",
+                "index_topk_freq": 1,
+                "index_skip_topk_offset": 1,
+            },
+        },
+    },
+    extra_server_args=(
+        "--language-model-only",
+        "--no-enable-prefix-caching",
+        "--max-num-seqs",
+        "1",
+        # Leave room for the sparse-attention graph workspace on 950DT.
+        "--kv-cache-memory-bytes",
+        str(256 * 2**20),
+    ),
+)
+
+
 # Bound KV allocation to leave room for the sparse-attention graph workspace.
 MINIMAX_M3_KV_CACHE_BYTES = 128 * 2**20
 
@@ -383,7 +453,15 @@ PACKED_LANE_SKIP_REASON = (
 )
 
 
-MODEL_CASES = (*QWEN_CASES, *DEEPSEEK_CASES, *DEEPSEEK_V41_CASES, *GLM_CASES, MINIMAX_M3_CASE, MINIMAX_M31_FLASH_CASE)
+MODEL_CASES = (
+    *QWEN_CASES,
+    *DEEPSEEK_CASES,
+    *DEEPSEEK_V41_CASES,
+    *GLM_CASES,
+    KIMI_K31_CASE,
+    MINIMAX_M3_CASE,
+    MINIMAX_M31_FLASH_CASE,
+)
 
 
 @dataclass(frozen=True)
