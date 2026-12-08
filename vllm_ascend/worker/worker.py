@@ -96,7 +96,7 @@ from vllm_ascend.core.kv_cache_placement import (
     create_kvpp_cache_allocation_plan,
     register_kvpp_draft_layers,
 )
-from vllm_ascend.cpu_binding import bind_cpus
+from vllm_ascend.cpu_binding import CpuAlloc, bind_cpus
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.device_allocator.camem import CaMemAllocator
@@ -700,7 +700,7 @@ class NPUWorker(GPUWorker):
 
         return device
 
-    _early_cpu_binding = None
+    _early_cpu_binding: CpuAlloc | None = None
 
     def _bind_cpus(self, *, early: bool = False) -> None:
         engram_config = getattr(self.vllm_config, "engram_config", None)
