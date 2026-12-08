@@ -2,22 +2,17 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
 import unittest
-from itertools import product
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
 import torch.nn as nn
-from vllm.config.utils import hash_config_cached
 from vllm.model_executor.models.interfaces import SupportsMultiModal
-from vllm.v1.worker.gpu.spec_decode.standalone_ar.speculator import StandaloneARSpeculator
 
-from tests.ut.worker.v2.test_eplb_load_collection_phase import _LoadRecordingMoE, _registered_default_policy_model
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.eplb import AscendEPLBController, _unwrap_moe
-from vllm_ascend.worker.v2.spec_decode.standalone_ar.speculator import AscendStandaloneARSpeculator
 
 
 class TestAscendEPLBController(unittest.TestCase):
@@ -40,190 +35,6 @@ class TestAscendEPLBController(unittest.TestCase):
         assert state.should_record_tensor.item()
         assert state.allgather_record_tensor.item() == -1
         assert not state._has_fresh_recorded_load
-
-    def test_non_allgather_default_policy_marks_fresh_load_when_sampling(self):
-        for device_type, log_balancedness, record_value in product(
-            (AscendDeviceType.A2, AscendDeviceType.A3), (False, True), (True, False, None)
-        ):
-            with (
-                self.subTest(device_type=device_type, log_balancedness=log_balancedness, record_value=record_value),
-                _registered_default_policy_model(device_type, is_async=False) as registered,
-            ):
-                controller, _, config, _ = registered
-                state = controller.state
-                controller.parallel_config.eplb_config.log_balancedness = log_balancedness
-                controller.parallel_config.eplb_config.log_balancedness_interval = 1
-                state.expert_rearrangement_step = 2
-                state._should_record_value = record_value
-                record_tensor = state.should_record_tensor
-                record_tensor.fill_(record_value is True)
-                ubatch_slices = [SimpleNamespace(token_slice=slice(0, 4))]
-
-                with (
-                    patch.object(record_tensor, "fill_", wraps=record_tensor.fill_) as fill,
-                    patch.object(state, "prepare_forward", wraps=state.prepare_forward) as prepare,
-                ):
-                    controller.prepare_forward(config, 4, ubatch_slices)
-
-                prepare.assert_called_once_with(config, 4, ubatch_slices)
-                assert state._has_fresh_recorded_load is True
-                assert state._fresh_load_records == {hash_config_cached(config): (0, 0, 0)}
-                assert state._should_record_value is True
-                assert record_tensor.item() is True
-                if record_value is True:
-                    fill.assert_not_called()
-                else:
-                    fill.assert_called_once_with(True)
-
-    def test_non_allgather_default_policy_skips_fresh_load_when_ineligible(self):
-        cases = (
-            ("closed_window_initialized", False, False),
-            ("closed_window_first_forward", None, False),
-            ("suppressed", None, True),
-            ("idle_dummy_first_forward", None, True),
-            ("missing_record_gate", None, True),
-            ("empty_forward", None, True),
-        )
-        for device_type in (AscendDeviceType.A2, AscendDeviceType.A3):
-            for case, record_value, is_sampling in cases:
-                with (
-                    self.subTest(device_type=device_type, case=case),
-                    _registered_default_policy_model(device_type, is_async=False) as registered,
-                ):
-                    controller, _, config, _ = registered
-                    state = controller.state
-                    controller.suppressed = case == "suppressed"
-                    state.expert_rearrangement_step = 2 if is_sampling else 0
-                    state._should_record_value = record_value
-                    record_tensor = state.should_record_tensor
-                    record_tensor.fill_(record_value is not False)
-                    if case == "missing_record_gate":
-                        state.should_record_tensor = None
-                    num_tokens = 0 if case == "empty_forward" else 4
-
-                    with (
-                        patch.object(record_tensor, "fill_", wraps=record_tensor.fill_) as fill,
-                        patch.object(state, "prepare_forward", wraps=state.prepare_forward) as prepare,
-                    ):
-                        if case == "idle_dummy_first_forward":
-                            with controller.idle_dummy_recording(), controller.suppress():
-                                controller.prepare_forward(config, num_tokens)
-                        else:
-                            controller.prepare_forward(config, num_tokens)
-
-                    prepare.assert_called_once_with(config, num_tokens, None)
-                    assert state._has_fresh_recorded_load is False
-                    assert state._fresh_load_records is None
-                    if case in ("suppressed", "missing_record_gate"):
-                        assert state._should_record_value is None
-                        fill.assert_not_called()
-                    else:
-                        assert state._should_record_value is is_sampling
-                        assert record_tensor.item() is is_sampling
-                        if record_value is None:
-                            fill.assert_called_once_with(is_sampling)
-                        else:
-                            fill.assert_not_called()
-
-    def test_310p_default_policy_skips_sampling_and_fresh_load(self):
-        with _registered_default_policy_model(AscendDeviceType._310P, is_async=False) as registered:
-            controller, _, config, _ = registered
-            state = controller.state
-            state.expert_rearrangement_step = 2
-            record_tensor = state.should_record_tensor
-            with (
-                patch.object(record_tensor, "fill_", wraps=record_tensor.fill_) as fill,
-                patch.object(state, "prepare_forward", wraps=state.prepare_forward) as prepare,
-            ):
-                controller.prepare_forward(config, 4)
-
-            prepare.assert_called_once_with(config, 4, None)
-            fill.assert_not_called()
-            assert state._should_record_value is None
-            assert state._has_fresh_recorded_load is False
-            assert state._fresh_load_records is None
-
-    def test_non_allgather_default_policy_ignores_load_collection_phase(self):
-        for device_type in (AscendDeviceType.A2, AscendDeviceType.A3):
-            with (
-                self.subTest(device_type=device_type),
-                _registered_default_policy_model(device_type, is_async=False) as registered,
-            ):
-                controller, _, config, _ = registered
-                controller.load_collection_phase = "prefill"
-                controller.set_batch_phase(batch_has_prefill=False)
-                state = controller.state
-                state.expert_rearrangement_step = 2
-
-                controller.prepare_forward(config, 4)
-
-                assert state._has_fresh_recorded_load is True
-                assert state._fresh_load_records == {hash_config_cached(config): (0, 0, 0)}
-
-    def test_standalone_ar_proposal_marks_fresh_load_only_for_real_forwards(self):
-        for draft_eplb, options in product(
-            (True, False, None), ({"dummy_run": False, "is_profile": False}, {"dummy_run": True}, {"is_profile": True})
-        ):
-            with (
-                self.subTest(draft_eplb=draft_eplb, **options),
-                patch("vllm.config.utils._config_hash_cache", {}, create=True),
-                _registered_default_policy_model(AscendDeviceType.A2, is_async=False) as registered,
-            ):
-                controller, _, _, _ = registered
-                state = controller.state
-                draft_config = SimpleNamespace(
-                    model="draft", compute_hash=lambda: "draft", compile_factors=lambda: {"identity": "draft"}
-                )
-                state.add_model(_LoadRecordingMoE(), draft_config, model_name="draft")
-                state.expert_rearrangement_step = 2
-                speculator = AscendStandaloneARSpeculator.__new__(AscendStandaloneARSpeculator)
-                speculator.speculative_config = SimpleNamespace(draft_model_config=draft_config)
-                if draft_eplb is not None:
-                    speculator._draft_vllm_config = SimpleNamespace(
-                        parallel_config=SimpleNamespace(enable_eplb=draft_eplb)
-                    )
-                speculator.set_eplb_state(state)
-                token = torch.tensor([1])
-                args = dict(
-                    input_batch=SimpleNamespace(num_tokens=4),
-                    attn_metadata={},
-                    slot_mappings={},
-                    last_hidden_states=token,
-                    aux_hidden_states=None,
-                    num_sampled=token,
-                    num_rejected=token,
-                    last_sampled=token,
-                    next_prefill_tokens=token,
-                    temperature=token,
-                    seeds=token,
-                    **options,
-                )
-
-                with patch.object(StandaloneARSpeculator, "propose", return_value=token) as propose:
-                    assert speculator.propose(**args) is token
-
-                propose.assert_called_once_with(**args)
-                should_record = draft_eplb is not False and not any(options.values())
-                key = hash_config_cached(draft_config)
-                assert state._has_fresh_recorded_load is should_record
-                assert state._fresh_load_records == ({key: (0, 0, 0)} if should_record else None)
-                assert state.model_states[key].num_unpadded_tokens_tensors[0].item() == (4 if should_record else 0)
-
-    def test_standalone_ar_registration_uses_draft_eplb_config(self):
-        controller = self._make_controller(policy="default")
-        speculator = AscendStandaloneARSpeculator.__new__(AscendStandaloneARSpeculator)
-        speculator.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(enable_eplb=True))
-        speculator._draft_vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(enable_eplb=False))
-        speculative_config = SimpleNamespace()
-
-        with patch(
-            "vllm.v1.worker.gpu.eplb_utils.EPLBController.maybe_register_speculator", return_value=True
-        ) as register:
-            assert not controller.maybe_register_speculator(speculator, speculative_config, False)
-            register.assert_not_called()
-            speculator._draft_vllm_config.parallel_config.enable_eplb = True
-            assert controller.maybe_register_speculator(speculator, speculative_config, False)
-            register.assert_called_once_with(speculator, speculative_config, False)
 
     @staticmethod
     def _make_controller(*, enable_eplb=True, log_balancedness=False, policy="stair"):

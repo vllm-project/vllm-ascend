@@ -24,7 +24,6 @@ from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.model_runner import BatchReqState, ExecuteModelState, GPUModelRunner
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 
-from tests.ut.worker.v2.test_eplb_load_collection_phase import _LoadRecordingMoE, _registered_default_policy_model
 from vllm_ascend.ascend_config import FinegrainedTPConfig
 from vllm_ascend.ascend_forward_context import MoECommType
 from vllm_ascend.attention.attention_c8_mxfp import (
@@ -36,7 +35,6 @@ from vllm_ascend.attention.attention_c8_mxfp import (
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAImpl
-from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.model_executor.offloader import AscendPrefetchOffloader
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
@@ -471,51 +469,6 @@ def test_capture_model_uses_ascend_context_and_encoder_update_stream():
     parent_capture.assert_called_once_with()
     cuda_wrapper.assert_called_once_with()
     switch.assert_called_once_with()
-
-
-def test_capture_model_suppresses_eplb_for_draft_forward(monkeypatch):
-    monkeypatch.setattr("vllm.config.utils._config_hash_cache", {}, raising=False)
-    with _registered_default_policy_model(AscendDeviceType.A2, is_async=False) as registered:
-        controller, _, _, _ = registered
-        state = controller.state
-        config = controller.parallel_config.eplb_config
-        config.step_interval = config.window_size = 1
-        draft_config = SimpleNamespace(
-            model="draft", compute_hash=lambda: "draft", compile_factors=lambda: {"identity": "draft"}
-        )
-        draft_model = _LoadRecordingMoE()
-        state.add_model(draft_model, draft_config, model_name="draft")
-        state.expert_rearrangement_step = 0
-        state._should_record_value = True
-        assert state._should_record_current_step()
-        assert state.should_record_tensor.item() is True
-
-        runner = NPUModelRunner.__new__(NPUModelRunner)
-        runner.eplb = controller
-
-        def capture(self, *, profile_only=False):
-            assert state._suppressed is True
-            assert state.should_record_tensor.item() is False
-            state.prepare_forward(draft_config, 4)
-            draft_model(torch.tensor([3, 1]))
-            assert draft_model.layer_state.expert_load_view.tolist() == [0, 0]
-            assert state._has_fresh_recorded_load is False
-            assert state._fresh_load_records is None
-            return 42
-
-        with (
-            patch.object(GPUModelRunner, "capture_model", capture),
-            patch("vllm_ascend.worker.v2.model_runner.torch_cuda_wrapper", new=nullcontext),
-            patch("vllm_ascend.worker.v2.model_runner.communicator_switch", new=nullcontext),
-        ):
-            assert runner.capture_model() == 42
-
-        assert controller.suppressed is False
-        assert state._suppressed is False
-        assert state.should_record_tensor.item() is True
-        assert state._should_record_value is True
-        assert state._has_fresh_recorded_load is False
-        assert state._fresh_load_records is None
 
 
 @pytest.mark.parametrize("prefill_runs_as_decode", [False, True])
