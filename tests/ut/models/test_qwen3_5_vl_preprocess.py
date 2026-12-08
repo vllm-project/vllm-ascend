@@ -17,11 +17,11 @@ import pytest
 import torch
 from PIL import Image
 from vllm.model_executor.layers.fusion.mm_input_norm import IdentityInputNorm
-from vllm.model_executor.models import qwen3_vl as upstream_qwen3_vl
 from vllm.model_executor.models.qwen3_vl import (
     Qwen3_VisionTransformer,
     Qwen3VLMultiModalProcessor,
 )
+from vllm.multimodal.processing.processor import apply_token_matches
 
 from vllm_ascend.models import qwen3_5_vl
 from vllm_ascend.models.qwen3_5_vl import (
@@ -168,78 +168,54 @@ def test_field_config_follows_emitted_keys(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_evs_replaces_complete_video_placeholder(monkeypatch):
+@pytest.mark.parametrize("enable_evs", [True, False], ids=["evs", "stock"])
+def test_evs_replaces_complete_video_placeholder(monkeypatch, enable_evs):
     """EVS frame wrappers must replace, not nest inside, Qwen3.5's wrapper."""
     vision_start, video_pad, vision_end = 10, 11, 12
-    evs_replacement = [
-        vision_start,
-        101,
-        102,
-        vision_end,
-        vision_start,
-        201,
-        vision_end,
-    ]
     proc = object.__new__(AscendQwen3_5VLProcessor)
     hf_config = SimpleNamespace(
         vision_start_token_id=vision_start,
         video_token_id=video_pad,
         vision_end_token_id=vision_end,
-        vision_config=SimpleNamespace(spatial_merge_size=1),
     )
-
-    def call_hf_processor(_processor, data, _kwargs):
-        if "videos" in data:
-            return {
-                "input_ids": [[vision_start, video_pad, vision_end]],
-                "video_grid_thw": torch.tensor([[2, 1, 1]]),
-                "pixel_values_videos": torch.zeros(2, 1),
-            }
-        return {"input_ids": [[1, vision_start, video_pad, vision_end, 2]]}
-
     proc.info = SimpleNamespace(
         ctx=SimpleNamespace(
-            get_mm_config=lambda: SimpleNamespace(get_video_pruning_spec=lambda: ("evs", 0.75)),
-            call_hf_processor=call_hf_processor,
-            get_hf_processor_kwargs=lambda _hf_proc, _kwargs, scope=None: {},
+            get_mm_config=lambda: SimpleNamespace(get_video_pruning_spec=lambda: ("evs", 0.75) if enable_evs else None),
         ),
-        _merge_and_resolve_mm_processor_kwargs=lambda kwargs: dict(kwargs),
-        _get_video_second_idx=lambda **kwargs: [0.0, 1.0],
         get_hf_config=lambda: hf_config,
-        get_hf_processor=lambda **kwargs: SimpleNamespace(
-            video_processor=SimpleNamespace(
-                patch_size=2,
-                merge_size=2,
-                temporal_patch_size=2,
-                fps=2,
-                min_frames=1,
-                max_frames=32,
-                size={"shortest_edge": 224, "longest_edge": 16384},
-            ),
+        get_hf_processor=lambda **kwargs: SimpleNamespace(image_token_id=13),
+        get_image_processor=lambda **kwargs: SimpleNamespace(merge_size=1),
+        get_tokenizer=lambda: SimpleNamespace(
+            encode=lambda text, **kwargs: [{"<0.0 seconds>": 101, "<1.0 seconds>": 201}[text]]
         ),
-        get_tokenizer=lambda: object(),
     )
-    proc._get_hf_mm_inputs = lambda mm_items, hf_kwargs: (
-        {"videos": [(object(), {"do_sample_frames": False})]},
-        hf_kwargs,
-        {},
-    )
-    proc._get_per_video_kwargs = lambda hf_kwargs, num_videos=None: {}
-    proc._finalize_hf_mm_data = lambda hf_data, hf_kwargs, passthrough, processed: processed
-    monkeypatch.setattr(upstream_qwen3_vl, "VideoMetadata", lambda **kwargs: kwargs)
-    monkeypatch.setattr(upstream_qwen3_vl, "compute_retained_tokens_count", lambda **kwargs: 2)
     monkeypatch.setattr(
         Qwen3VLMultiModalProcessor,
-        "get_video_repl",
-        staticmethod(lambda **kwargs: SimpleNamespace(full=evs_replacement)),
+        "_expands_only_video_token",
+        staticmethod(lambda _: True),
     )
+    out_mm_kwargs = {
+        "video": [
+            {
+                "video_grid_thw": SimpleNamespace(data=torch.tensor([2, 1, 2])),
+                "timestamps": SimpleNamespace(data=[0.0, 1.0]),
+            }
+        ],
+    }
 
-    output = proc._apply_hf_processor_main(object(), {})
-    (expanded_ids,) = output["input_ids"]
-
-    assert expanded_ids == [1, *evs_replacement, 2]
-    assert expanded_ids.count(vision_start) == 2
-    assert expanded_ids.count(vision_end) == 2
+    # The raw video preprocessing flow differs across vLLM versions, but
+    # both expose the prompt update that selects the replacement target.
+    (video_update,) = (
+        update.resolve(0) for update in proc._get_prompt_updates(None, {}, out_mm_kwargs) if update.modality == "video"
+    )
+    if enable_evs:
+        prompt = [1, vision_start, video_pad, vision_end, 2]
+        assert video_update.target == [vision_start, video_pad, vision_end]
+        expected = [1, 101, vision_start, video_pad, video_pad, vision_end, 201, vision_start, vision_end, 2]
+        expanded_ids, _ = apply_token_matches(prompt, {"video": [[video_update]]})
+        assert expanded_ids == expected
+    else:
+        assert video_update.target == [video_pad]
 
 
 # ---------------------------------------------------------------------------
