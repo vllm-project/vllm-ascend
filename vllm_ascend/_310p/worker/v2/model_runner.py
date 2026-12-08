@@ -36,7 +36,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.kv_connector import get_kv_connector
 from vllm.v1.worker.gpu.model_runner import BatchReqState, sort_batch_req_ids
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
-from vllm.v1.worker.utils import bind_kv_cache, copy_kv_cache_blocks_inplace
+from vllm.v1.worker.utils import copy_kv_cache_blocks_inplace
 
 from vllm_ascend._310p.attention.attention_v1 import AscendAttentionBackend310
 from vllm_ascend._310p.kv_cache_sharing import get_310p_shared_cache_slots
@@ -61,6 +61,7 @@ from vllm_ascend.core.kv_cache_compat import (
 )
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.ops.rotary_embedding import update_cos_sin
+from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 from vllm_ascend.utils import (
     ACL_FORMAT_FRACTAL_NZ,
     get_kv_cache_tensor_layers,
@@ -885,11 +886,10 @@ class NPUModelRunner310V2(NPUModelRunner):
         allocation_context = kv_cache_allocation_context or nullcontext()
         with allocation_context:
             kv_caches_dict = self._allocate_kv_cache_tensors(kv_cache_config, shared_layers)
-        self.kv_caches: list[Any] = []
-        bind_kv_cache(
+        self.kv_caches: list[Any] = list(kv_caches_dict.values())
+        bind_kv_cache_to_layers(
             kv_caches_dict,
             self.compilation_config.static_forward_context,
-            self.kv_caches,
         )
         if kv_cache_config.needs_kv_cache_zeroing:
             self._init_kv_zero_meta()

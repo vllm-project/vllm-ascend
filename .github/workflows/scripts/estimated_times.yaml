@@ -9,7 +9,7 @@
 # do not trigger the full CI suite.
 
 estimated_times:
-  tests/e2e/pull_request/one_card/test_tilelang_a5.py: 180
+  tests/e2e/pull_request/one_card/test_tilelang_integration.py: 180
   tests/e2e/pull_request/one_card/test_dsv41_adaptive_graph.py: 60
   tests/e2e/pull_request/one_card/test_sparse_kv_offload_lifecycle.py: 600
   tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_ple_host_lookup.py: 30
@@ -122,6 +122,7 @@ estimated_times:
   tests/e2e/pull_request/two_card/model_runner_v2/test_qwen3_6_dflash.py: 360
   tests/e2e/pull_request/two_card/model_runner_v2/test_qwen3_6_dspark.py: 510
   tests/e2e/pull_request/two_card/model_runner_v2/test_qwen3_6_mtp.py: 1050
+  tests/e2e/pull_request/two_card/model_runner_v2/test_qwen3_8_dspine.py: 450
   tests/e2e/pull_request/two_card/model_runner_v2/test_qwen3_8_lilicorr.py: 500
   tests/e2e/pull_request/two_card/model_runner_v2/test_qwen3_8b_dspark_batch_sharded.py: 240
   tests/e2e/pull_request/two_card/model_runner_v2/test_spec_decode_data_parallel.py: 350
@@ -140,6 +141,7 @@ estimated_times:
   tests/e2e/pull_request/two_card/test_prefix_caching.py: 360
   tests/e2e/pull_request/two_card/test_qwen3_30b_a3b.py: 220
   tests/e2e/pull_request/two_card/model_runner_v2/test_mamba_hybrid.py: 670
+  tests/e2e/pull_request/two_card/model_runner_v2/test_mamba_prefix_cache_hit.py: 450
   tests/e2e/pull_request/two_card/test_qwen3_5_35b_a3b_w8a8.py: 310
   tests/e2e/pull_request/two_card/test_qwen3_6_27b_fia.py: 820
   tests/e2e/pull_request/two_card/test_qwen3_moe_eplb.py: 390

@@ -195,11 +195,14 @@ def test_kimi_hybrid_pd_preserves_explicit_kernel_interleave(block_size, interle
 def test_kimi_resolves_interleave_after_backend_sizing(cache_dtype, connector):
     import vllm_ascend.core.kv_cache_dtype_handlers  # noqa: F401
 
+    cache_config = CacheConfig()
+    # This test starts after Ascend's cache dtype registration and validation.
+    cache_config.cache_dtype = cache_dtype
     config = SimpleNamespace(
         model_config=SimpleNamespace(
             architecture="KimiK31ForConditionalGeneration", hf_config=SimpleNamespace(model_type="kimi_k31")
         ),
-        cache_config=CacheConfig(cache_dtype=cache_dtype),
+        cache_config=cache_config,
         parallel_config=SimpleNamespace(
             decode_context_parallel_size=8,
             cp_kv_cache_interleave_size=1,
@@ -883,6 +886,38 @@ class TestNPUPlatform(TestBase):
 
         self.assertIsNone(vllm_config.parallel_config.eplb_config.communicator)
 
+    def test_validate_eplb_config_forces_phase_all_with_data_parallel(self):
+        vllm_config = self.mock_vllm_config()
+        vllm_config.parallel_config.enable_eplb = True
+        vllm_config.parallel_config.data_parallel_size = 4
+        vllm_config.additional_config = {"eplb_config": {"load_collection_phase": "prefill"}}
+
+        with (
+            patch.dict("os.environ", {}, clear=True),
+            patch("vllm_ascend.platform.logger.warning_once") as warning,
+        ):
+            _validate_eplb_config(vllm_config)
+
+        self.assertEqual(vllm_config.additional_config["eplb_config"]["load_collection_phase"], "all")
+        warning.assert_called_once()
+        rendered_warning = warning.call_args.args[0] % warning.call_args.args[1:]
+        self.assertIn("load_collection_phase", rendered_warning)
+        self.assertIn("data_parallel_size", rendered_warning)
+
+    def test_validate_eplb_config_keeps_phase_with_single_data_parallel_rank(self):
+        vllm_config = self.mock_vllm_config()
+        vllm_config.parallel_config.enable_eplb = True
+        vllm_config.additional_config = {"eplb_config": {"load_collection_phase": "prefill"}}
+
+        with (
+            patch.dict("os.environ", {}, clear=True),
+            patch("vllm_ascend.platform.logger.warning_once") as warning,
+        ):
+            _validate_eplb_config(vllm_config)
+
+        self.assertEqual(vllm_config.additional_config["eplb_config"]["load_collection_phase"], "prefill")
+        warning.assert_not_called()
+
     def test_validate_eplb_config_allows_v2_stair_config(self):
         vllm_config = self.mock_vllm_config()
         vllm_config.parallel_config.enable_eplb = True
@@ -1353,7 +1388,9 @@ class TestNPUPlatform(TestBase):
                     sp_min_token_num=None,
                 )
                 setattr(pass_config, enabled_option, True)
-                vllm_config = SimpleNamespace(compilation_config=SimpleNamespace(pass_config=pass_config))
+                vllm_config = SimpleNamespace(
+                    compilation_config=SimpleNamespace(pass_config=pass_config, custom_ops=[]),
+                )
 
                 with patch("vllm_ascend.platform._get_reduced_cg_cap", return_value=None):
                     self.platform.apply_config_platform_defaults(vllm_config)

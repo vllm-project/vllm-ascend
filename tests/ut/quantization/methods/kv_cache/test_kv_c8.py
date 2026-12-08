@@ -351,6 +351,53 @@ class TestAscendFAQuantAttentionMethodProcessWeights(unittest.TestCase):
         self.assertEqual(layer.quant_kscale.shape, (1, 4))
         self.assertEqual(layer.quant_kscale.dtype, torch.float32)
 
+    def test_process_weights_reuses_parameters_and_derived_tensors_on_reload(self):
+        for fp8_attn in (False, True):
+            with self.subTest(fp8_attn=fp8_attn):
+                layer = nn.Module()
+                layer.fa_k = nn.Module()
+                layer.fa_k.scale = nn.Parameter(torch.tensor([[2.0]], dtype=torch.float16), requires_grad=False)
+                layer.fa_k.offset = nn.Parameter(torch.tensor([[1]], dtype=torch.int8), requires_grad=False)
+                self.method.kv_lora_rank = 4
+                profile = Mock(supports=Mock(return_value=fp8_attn))
+
+                with patch(
+                    "vllm_ascend.quantization.methods.kv_cache.kv_c8.get_current_hardware_profile",
+                    return_value=profile,
+                ):
+                    self.method.process_weights_after_loading(layer)
+                    param_names = ("fak_descale_float", "fak_descale", "fak_offset")
+                    derived_names = ("fak_descale_reciprocal", "quant_kscale")
+                    orig_params = {name: getattr(layer, name) for name in param_names}
+                    orig_ptrs = {name: getattr(layer, name).data_ptr() for name in (*param_names, *derived_names)}
+
+                    named_params = dict(layer.named_parameters())
+                    for name in param_names:
+                        self.assertIsInstance(orig_params[name], nn.Parameter, name)
+                        self.assertIn(name, named_params)
+                    for name in derived_names:
+                        self.assertNotIsInstance(getattr(layer, name), nn.Parameter, name)
+                        self.assertNotIn(name, named_params)
+                    self.assertNotEqual(orig_ptrs["fak_descale"], layer.fa_k.scale.data_ptr())
+
+                    layer.fa_k.scale.data.fill_(4.0)
+                    layer.fa_k.offset.data.fill_(3)
+                    self.method.process_weights_after_loading(layer)
+
+                for name in param_names:
+                    self.assertIs(getattr(layer, name), orig_params[name], name)
+                    self.assertEqual(getattr(layer, name).data_ptr(), orig_ptrs[name], name)
+                for name in derived_names:
+                    self.assertEqual(getattr(layer, name).data_ptr(), orig_ptrs[name], name)
+                torch.testing.assert_close(layer.fak_descale_float.data, torch.tensor([4.0], dtype=torch.float32))
+                torch.testing.assert_close(layer.fak_descale.data, torch.tensor([4.0], dtype=torch.float16))
+                torch.testing.assert_close(layer.fak_offset.data, torch.tensor([3.0], dtype=torch.float16))
+                expected_recip_dtype = torch.float32 if fp8_attn else torch.float16
+                torch.testing.assert_close(
+                    layer.fak_descale_reciprocal, torch.tensor([0.25], dtype=expected_recip_dtype)
+                )
+                torch.testing.assert_close(layer.quant_kscale, torch.full((1, 4), 0.25, dtype=torch.float32))
+
 
 class TestIntegration(unittest.TestCase):
     """Integration tests for the complete kv_c8 functionality"""

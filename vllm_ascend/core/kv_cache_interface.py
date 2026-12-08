@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import inspect
+from abc import ABC, abstractmethod
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from typing import Any
@@ -39,6 +40,12 @@ class AlignedKVCacheTensor(KVCacheTensor):
 
     logical_size: int
     alignment: int
+
+
+def may_override_num_blocks(vllm_config: VllmConfig, num_blocks: int) -> int:
+    """Apply the configured override when an Ascend caller starts from bytes."""
+    override = vllm_config.cache_config.num_gpu_blocks_override
+    return num_blocks if override is None else override
 
 
 def get_kv_cache_compression_ratio(kv_cache_spec: KVCacheSpec) -> int:
@@ -356,6 +363,34 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
 
 
 @dataclass(frozen=True, kw_only=True)
+class AscendPackedAttentionSpec(FullAttentionSpec, ABC):
+    """Attention with multiple components in each kernel cache page."""
+
+    @abstractmethod
+    def get_packed_cache_layout(
+        self, kernel_block_size: int
+    ) -> tuple[tuple[tuple[int, ...], ...], tuple[torch.dtype, ...]]:
+        """Return the in-page component shapes and dtypes in storage order."""
+
+
+@dataclass(frozen=True, kw_only=True)
+class AscendMiniMaxM3Int8CacheSpec(AscendPackedAttentionSpec):
+    """INT8 K/V with one FP32 GBSA K scale per token and head."""
+
+    @property
+    def state_content_size_bytes(self) -> int:
+        return super().state_content_size_bytes + get_dtype_size(torch.float32)
+
+    def get_packed_cache_layout(
+        self, kernel_block_size: int
+    ) -> tuple[tuple[tuple[int, ...], ...], tuple[torch.dtype, ...]]:
+        kv_shape = (kernel_block_size, self.num_kv_heads, self.head_size)
+        # The singleton scale lane gives Mooncake the usual HND block axes.
+        scale_shape = (self.num_kv_heads, kernel_block_size, 1)
+        return (kv_shape, kv_shape, scale_shape), (self.dtype, self.dtype, torch.float32)
+
+
+@dataclass(frozen=True, kw_only=True)
 class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
     """KV cache spec for SFA indexer K/scale cache.
 
@@ -592,6 +627,11 @@ def register_ascend_kv_cache_specs() -> None:
 
     KVCacheSpecRegistry.register(
         kvcache_spec_cls=AscendMLAAttentionSpec,
+        manager_class=FullAttentionManager,
+        uniform_type_base_spec=FullAttentionSpec,
+    )
+    KVCacheSpecRegistry.register(
+        kvcache_spec_cls=AscendMiniMaxM3Int8CacheSpec,
         manager_class=FullAttentionManager,
         uniform_type_base_spec=FullAttentionSpec,
     )
