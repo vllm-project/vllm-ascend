@@ -35,6 +35,7 @@ def _is_compatible_norm_tensor(tensor: torch.Tensor, device: torch.device, head_
 def _supports_norm(norm: torch.nn.Module, device: torch.device, head_dim: int) -> bool:
     return (
         type(norm) in (RMSNorm, AscendRMSNorm)
+        and norm.has_weight
         and norm.pass_weight
         and norm.variance_size_override is None
         and _is_compatible_norm_tensor(norm.weight, device, head_dim)
@@ -50,15 +51,17 @@ def prepare_qknorm_rope_fusion(attention: torch.nn.Module) -> QKNormRoPEFusionSt
 
     if not getattr(attention, "qk_norm", True):
         return None
-    # Qwen3 constructs both projection widths as multiples of head_dim.
     head_dim = attention.head_dim
-    if head_dim != 128 or attention.q_size <= 0:
+    q_size, kv_size = attention.q_size, attention.kv_size
+    if head_dim != 128 or q_size <= 0 or kv_size <= 0:
+        return None
+    if q_size % head_dim or kv_size % head_dim:
         return None
 
     rotary_emb = attention.rotary_emb
     if type(rotary_emb) not in (AscendRotaryEmbedding, AscendYaRNRotaryEmbedding):
         return None
-    if not rotary_emb.is_neox_style:
+    if not rotary_emb.is_neox_style or rotary_emb.head_size != head_dim:
         return None
     if rotary_emb.use_mtp:
         vllm_config = get_current_vllm_config_or_none()
@@ -81,18 +84,14 @@ def prepare_qknorm_rope_fusion(attention: torch.nn.Module) -> QKNormRoPEFusionSt
 
     q_bias = q_norm.bias if getattr(q_norm, "bias_loaded", False) else None
     k_bias = k_norm.bias if getattr(k_norm, "bias_loaded", False) else None
-    if q_bias is None and k_bias is None:
-        return QKNormRoPEFusionState(device, eps, use_bias=False)
-
-    # The kernel uses one flag for both biases.
-    if (
-        q_bias is None
-        or k_bias is None
-        or not _is_compatible_norm_tensor(q_bias, device, head_dim)
-        or not _is_compatible_norm_tensor(k_bias, device, head_dim)
-    ):
+    if (q_bias is None) != (k_bias is None):
         return None
-    return QKNormRoPEFusionState(device, eps, use_bias=True)
+    if q_bias is not None and k_bias is not None:
+        if not _is_compatible_norm_tensor(q_bias, device, head_dim) or not _is_compatible_norm_tensor(
+            k_bias, device, head_dim
+        ):
+            return None
+    return QKNormRoPEFusionState(device, eps, q_bias is not None)
 
 
 def maybe_fused_qknorm_rope(
