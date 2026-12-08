@@ -8,6 +8,7 @@ weights, and both Ascend paths produce final injection weights.
 """
 
 from functools import lru_cache, wraps
+from typing import Callable
 
 import torch
 import torch.nn.functional as F
@@ -315,7 +316,10 @@ class AscendTextGatedResidual(GatedResidual):
         # Graph padding can leave fewer live block rows; combine_final handles
         # that case with masked loads, followed by the existing mix path.
         if self._can_mix_textgr_nz(hidden_states) and prev_block_output.shape[0] == hidden_states.shape[0]:
-            combine_norm = _hc_combine_final_norm_segmented if hidden_states.shape[0] >= 80 else _hc_combine_final_norm
+            combine_norm: Callable[
+                [torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor, float, int],
+                tuple[torch.Tensor, torch.Tensor],
+            ] = _hc_combine_final_norm_segmented if hidden_states.shape[0] >= 80 else _hc_combine_final_norm
             combined, normalized = combine_norm(
                 hidden_states,
                 prev_block_output,
@@ -341,9 +345,10 @@ def prepare_model_textgr_weights(model: torch.nn.Module) -> None:
         if isinstance(module, AscendTextGatedResidual):
             module.prepare_textgr_weights()
             if module.prepare_textgr_nz_weights():
+                nz_down, nz_up = module._textgr_nz_down, module._textgr_nz_up
+                if nz_down is None or nz_up is None:
+                    raise RuntimeError("TextGR NZ preparation succeeded without both weights")
                 nz_modules += 1
-                nz_bytes += sum(
-                    weight.untyped_storage().nbytes() for weight in (module._textgr_nz_down, module._textgr_nz_up)
-                )
+                nz_bytes += sum(weight.untyped_storage().nbytes() for weight in (nz_down, nz_up))
     if nz_modules:
         logger.info("Prepared TextGR FRACTAL_NZ copies for %d modules (%d bytes)", nz_modules, nz_bytes)

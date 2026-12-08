@@ -190,3 +190,37 @@ def test_partial_block_rows_use_supported_combine_fallback(rows):
     layer.combine.assert_called_once_with(residual, block, None)
     layer.mix.assert_called_once_with(combined)
     unsupported.assert_not_called()
+
+
+@pytest.mark.parametrize("missing", [None, "down", "up"])
+def test_prepare_model_textgr_requires_complete_successful_nz_pair(missing):
+    path = Path(__file__).resolve().parents[3] / "vllm_ascend/models/qwen4_exp/hc_fused.py"
+    node = next(
+        n
+        for n in ast.parse(path.read_text(encoding="utf-8")).body
+        if isinstance(n, ast.FunctionDef) and n.name == "prepare_model_textgr_weights"
+    )
+
+    class PreparedTextGR(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self._textgr_nz_down = None if missing == "down" else torch.empty(16, 32, dtype=torch.bfloat16)
+            self._textgr_nz_up = None if missing == "up" else torch.empty(32, 16, dtype=torch.bfloat16)
+
+        def prepare_textgr_weights(self):
+            pass
+
+        def prepare_textgr_nz_weights(self):
+            return True
+
+    logger = Mock()
+    scope = {"torch": torch, "AscendTextGatedResidual": PreparedTextGR, "logger": logger}
+    exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), scope)
+    model = PreparedTextGR()
+    if missing is not None:
+        with pytest.raises(RuntimeError, match="without both weights"):
+            scope[node.name](model)
+        logger.info.assert_not_called()
+    else:
+        scope[node.name](model)
+        assert logger.info.call_args.args[1:] == (1, 2048)
