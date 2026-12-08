@@ -854,11 +854,23 @@ class NPUModelRunner(GPUModelRunner):
         # Dummy GDN forwards can overwrite reserved block zero in the shared
         # hybrid cache. Paged attention can load NaNs from masked tiles even though
         # those tokens cannot contribute to attention.
-        for groups in getattr(self.speculator, "attn_groups", ()):
+        block_tables = getattr(self, "block_tables", None)
+        sliding_window_reach = getattr(block_tables, "_sliding_window_reach", None)
+        block_sizes = getattr(block_tables, "block_sizes", None)
+        kernel_block_sizes = getattr(self, "kernel_block_sizes", None)
+        kv_caches = getattr(self, "kv_caches_by_layer", None)
+        if not sliding_window_reach or not block_sizes or not kernel_block_sizes or kv_caches is None:
+            return
+
+        group_count = min(len(sliding_window_reach), len(block_sizes), len(kernel_block_sizes))
+        speculator = getattr(self, "speculator", None)
+        for groups in getattr(speculator, "attn_groups", ()):
             for group in groups:
                 group_id = group.kv_cache_group_id
                 if (
-                    not self.block_tables._sliding_window_reach[group_id]
+                    not 0 <= group_id < group_count
+                    or not sliding_window_reach[group_id]
+                    or kernel_block_sizes[group_id] <= 0
                     or (
                         group.backend is not AscendAttentionBackend
                         and group.backend.full_cls_name()
@@ -866,10 +878,10 @@ class NPUModelRunner(GPUModelRunner):
                     )
                 ):
                     continue
-                # One manager block can span several physical FIA pages.
-                page_count = self.block_tables.block_sizes[group_id] // self.kernel_block_sizes[group_id]
+                # One manager block can span several physical kernel pages.
+                page_count = block_sizes[group_id] // kernel_block_sizes[group_id]
                 for layer_name in group.layer_names:
-                    cache = self.kv_caches_by_layer[layer_name]
+                    cache = kv_caches.get(layer_name)
                     if isinstance(cache, (tuple, list)):
                         for component in cache[:2]:
                             if component.is_floating_point():
