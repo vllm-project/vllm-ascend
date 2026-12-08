@@ -347,10 +347,12 @@ class TestPlannerRelief(unittest.TestCase):
         热点边专家的 token 在两个实例间守恒且双侧都有落点（整数移半对大 gap
         必然劈分）。"""
         hot_expert = int(self.tables.edge_expert[0])
+        others = torch.randint(0, self.n_logical - 1, (256, 6))
+        others[others >= hot_expert] += 1  # 随机段避开热点专家，热点计数恰 128*6
         topk_ids = torch.cat(
             [
                 torch.full((128, 6), hot_expert, dtype=torch.int64),
-                torch.randint(0, self.n_logical, (256, 6)),
+                others,
             ]
         )
         out = self.planner.redirect(0, topk_ids, need_all_reduce=False, ep_group=None)
@@ -390,11 +392,10 @@ class TestPlannerRelief(unittest.TestCase):
 
 class TestReliefConfig(unittest.TestCase):
     def test_relief_passes_must_be_positive(self):
-        with mock.patch.dict(os.environ, {"DYNAMIC_EPLB": "true"}):
-            with self.assertRaises(ValueError):
-                EplbConfig(dynamic_eplb=True, enable_lplb=True, lplb_relief_passes=0)
-            config = EplbConfig(dynamic_eplb=True, enable_lplb=True, lplb_relief_passes=3)
-            self.assertEqual(config.lplb_relief_passes, 3)
+        with self.assertRaises(ValueError):
+            EplbConfig(mode="dynamic", enable_lplb=True, lplb_relief_passes=0)
+        config = EplbConfig(mode="dynamic", enable_lplb=True, lplb_relief_passes=3)
+        self.assertEqual(config.lplb_relief_passes, 3)
 
 
 if __name__ == "__main__":

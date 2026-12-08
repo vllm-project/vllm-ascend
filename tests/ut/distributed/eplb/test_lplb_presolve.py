@@ -3,9 +3,9 @@
 
 覆盖（#2 优化的四条正确性契约，2026-11-16）：
 1. 等价性：注入 presolved 的 update_layer_tables 产物与主进程全量路径
-   逐张量 bit 一致（含 ratio_static）。
+   逐张量 bit 一致。
 2. 跨进程确定性：8 个独立进程（模拟 8 rank worker，单线程）同输入预解，
-   ratio_static bit 一致——各 rank 独立预解不一致会导致分流表跨 rank
+   产物 bit 一致——各 rank 独立预解不一致会导致分流表跨 rank
    分歧，属数据正确性问题而非性能问题。
 3. IPC round-trip：预解成品过 pickle（multiprocessing.Queue）后不变。
 4. 兜底：畸形输入返回 None 不抛（worker 崩溃会挂死引擎）；
@@ -104,7 +104,7 @@ def test_presolve_equivalence_with_full_path():
 def _worker_presolve(gmap, l2p, heat, q, iters):
     torch.set_num_threads(1)
     r = presolve_layer(gmap, l2p, heat, iters)
-    q.put(None if r is None else r["tables"].ratio_static)
+    q.put(None if r is None else (r["tables"].edge_expert, r["tables"].phy_copy))
 
 
 def test_presolve_determinism_across_processes():
@@ -126,7 +126,9 @@ def test_presolve_determinism_across_processes():
         assert p.exitcode == 0
     assert all(r is not None for r in results)
     for r in results[1:]:
-        assert torch.equal(results[0], r), "跨进程预解结果不一致"
+        assert len(r) == len(results[0])
+        for a, b in zip(results[0], r):
+            assert torch.equal(a, b), "跨进程预解结果不一致"
 
 
 def test_presolve_ipc_roundtrip():
@@ -189,9 +191,9 @@ def test_planner_guard_rejects_mismatched_presolve():
     assert 0 in planner.tables and planner.tables[0].n_edges > 0
     # 错位：行数不符 → 守卫拒绝 → 回退全量重建，结果仍应与直接构建一致
     planner2 = LplbPlanner(_fake_config())
-    bad_map = gmap.clone()[:4]
+    bad_map = gmap.clone()[:4]  # 4 rank：守卫拒绝预解成品，回退全量重建
     planner2.update_layer_tables(
-        0, bad_map, l2p.clone()[:17], heat.clone(),
+        0, bad_map, l2p.clone(), heat.clone(),
         presolved={"tables": pre["tables"], "n_dropped": 0, "n_total": 0},
     )
     assert 0 in planner2.tables
@@ -217,7 +219,7 @@ def test_worker_layout_end_to_end():
     )
     assert pre is not None, "修复后端到端预解必须成功"
     t = pre["tables"]
-    assert t.ratio_static is None or t.ratio_static.shape[0] == t.n_edges
+    assert t.replica_start[-1] == t.replica_phy.numel()  # CSR 覆盖一致
 
 
 @pytest.mark.parametrize("seed", [1, 2, 3])

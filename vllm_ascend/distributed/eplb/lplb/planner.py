@@ -100,19 +100,8 @@ class LplbPlanner:
         self._rebuild_host_ms = 0.0
         self._rebuild_host_max = 0.0
         self._rebuild_hit = 0
-        # 表重建代数（分流比快照按此对齐放置版本）+ 分流比落盘路径
-        # （观测旁路：stats 线程 60s 采样，空串=关）
+        # 表重建代数（放置版本号，metrics 暴露）
         self._rebuild_epoch = 0
-        self._ratio_dump_path = os.environ.get("LPLB_ASCEND_RATIO_DUMP", "")
-        # 运行期门控文件（验证专用，免重启 A/B）：LPLB_ASCEND_GATE_FILE=<path> 后，
-        # 文件内容为 "0" 时全层回退 log2phy；1s 缓存，缺文件/读失败视为开（生产默认不设）
-        self.gate_file: str = os.environ.get("LPLB_ASCEND_GATE_FILE", "")
-        self._gate_cache: tuple[float, bool] = (0.0, True)
-        # 运行期模式文件（验证专用，三臂 ABA 免重启）：LPLB_ASCEND_MODE_FILE=<path>
-        # 内容 "static" = 静态表模式（跳过逐步 solve/AR，用重建时预解的
-        # ratio_static），"live"/缺省 = 逐步求解
-        self.mode_file: str = os.environ.get("LPLB_ASCEND_MODE_FILE", "")
-        self._mode_cache: tuple[float, str] = (0.0, "live")
         # 2026-11-21：自适应触发（skew 门控/复核缓存/设备 flag）整体移除，
         # 回到原始语义——每层每步无条件 count→solve→map（历史链见
         # f60b547bb/04e51c86d/6c0e12d06，回退时一并摘除）。
@@ -161,8 +150,24 @@ class LplbPlanner:
         if self._route_solver == "relief":
             if self._relief_passes < 1:
                 raise ValueError("Relief requires positive pass count")
-            from lplb_npu.relief_plan import load_relief
-            load_relief()
+            try:
+                from lplb_npu.relief_plan import load_relief
+                load_relief()
+            except Exception:
+                if self.fail_fast:
+                    raise RuntimeError(
+                        "[lplb] fail_fast=true but the lplb_npu extension is "
+                        "unavailable: LPLB_ROUTE_SOLVER=relief requires it"
+                    ) from None
+                # Native route entry points are all gated on _has_unified_route /
+                # device==npu, so a missing extension only means redirect falls
+                # back to the torch solvers. Relief truth-bookkeeping (l2p_full /
+                # slots_per_rank contracts) stays enforced either way.
+                logger.warning(
+                    "[lplb] LPLB_ROUTE_SOLVER=relief but the lplb_npu extension "
+                    "is unavailable; the native route stays disabled and redirect "
+                    "falls back to the torch solvers"
+                )
         self._relief_calls = 0
         self.pruned_replica_groups = 0  # K>max_dup 被子集选择的组数（12-06，替代降级静态）
         # 负载感知剪枝信号（12-06，sim_ksubset 定量：轮转 53.1 vs 负载贪心
@@ -278,56 +283,24 @@ class LplbPlanner:
         self._log_stats_once()
 
     def _stats_logger_loop(self) -> None:
-        """后台慢循环：1s 刷门控文件缓存 + 到点写汇总日志。
+        """后台慢循环：到点写汇总日志。
 
-        门控文件的磁盘读全部收在本线程（每秒一次）——2026-11-10 trace 归因：
-        门控文件在 NFS 上时，高负载下单次 open 可阻塞秒级，绝不允许落在
-        forward 高频路径上。stats 的设备同步/日志写同理只阻塞本线程；
-        门控关闭时跳过设备读数（无 LPLB 活动，计数器无意义）。
+        stats 的设备同步/日志写只阻塞本线程，绝不落在 forward 关键路径上
+        （2026-11-10 trace 归因：单点可停 ~1.6s/rank）。
         """
         next_stat = time.monotonic() + _STAT_LOG_INTERVAL_S
         while True:
             time.sleep(1.0)
             try:
-                self._poll_gate_file()
-                self._poll_mode_file()
                 now = time.monotonic()
                 if now < next_stat:
                     continue
                 next_stat = now + _STAT_LOG_INTERVAL_S
                 self._last_stat_log = now
-                if not self._gate_open():
-                    continue
                 self._log_stats_once()
             except Exception:
-                # stats/门控轮询是观测旁路，任何异常都不能影响服务
+                # stats 轮询是观测旁路，任何异常都不能影响服务
                 logger.warning("[lplb] stats logger iteration failed", exc_info=True)
-
-    def _poll_gate_file(self) -> None:
-        """读门控文件并刷新内存缓存（仅后台线程调用）。"""
-        if not self.gate_file:
-            return
-        try:
-            with open(self.gate_file) as f:
-                state = f.read().strip() != "0"
-        except Exception:
-            state = True  # 缺文件/读失败视为开（与初始化默认一致）
-        self._gate_cache = (time.monotonic(), state)
-
-    def _poll_mode_file(self) -> None:
-        """读模式文件并刷新内存缓存（仅后台线程调用；与门控文件同容错语义）。"""
-        if not self.mode_file:
-            return
-        try:
-            with open(self.mode_file) as f:
-                mode = f.read().strip()
-        except Exception:
-            mode = "live"  # 缺文件/读失败按逐步求解
-        self._mode_cache = (time.monotonic(), mode if mode in ("live", "static") else "live")
-
-    def _static_active(self) -> bool:
-        """静态表模式是否生效（读内存缓存，高频路径零文件 IO）。"""
-        return False  # This dedicated installation cannot activate static routing.
 
     def _log_stats_once(self) -> None:
         """读计数器并写一行汇总日志。覆盖：门控拒绝原因分布（LPLB 为何不触发）、
@@ -374,43 +347,6 @@ class LplbPlanner:
                 ts["map"] / self._time_n,
                 ts["total"] / self._time_n,
             )
-        self._dump_ratio_once()
-
-    def _dump_ratio_once(self) -> None:
-        """分流比快照落盘（观测旁路，仅 stats 线程调用，60s 一次）。
-
-        每层记录边子集的原件分流比 ratio_to_orig（冗余侧 = 1 - ratio_to_orig）。
-        读的是 map 持久缓冲的最近一步值（live 模式逐步求解 → 采样为瞬时快照；
-        static 模式为预解常量）。D2H 与文件写在后台线程，不碰 forward 路径。
-        """
-        path = self._ratio_dump_path
-        if not path:
-            return
-        snap = {
-            "ts": time.time(),
-            "rebuild_epoch": self._rebuild_epoch,
-            "count_calls": self.count_calls,
-            "layers": {},
-        }
-        for layer_id in sorted(self._map_bufs):
-            t = self.tables.get(layer_id)
-            if t is None:
-                continue
-            edges = t.edge_expert.cpu().tolist()
-            ratio = self._map_bufs[layer_id]["ratio"].detach().float().cpu().tolist()
-            snap["layers"][str(layer_id)] = {
-                "n_edges": int(t.n_edges),
-                "edge_expert": edges,
-                "ratio_to_orig": [ratio[e] for e in edges],
-            }
-        try:
-            d = os.path.dirname(path)
-            if d:
-                os.makedirs(d, exist_ok=True)
-            with open(path, "a") as f:
-                f.write(json.dumps(snap, ensure_ascii=False) + "\n")
-        except Exception:
-            logger.warning("[lplb] ratio dump 写入失败（不影响服务）", exc_info=True)
 
     def metrics(self) -> dict[str, float]:
         """读取监控指标（含 host 同步，仅供打点/日志低频调用）。"""
@@ -723,7 +659,6 @@ class LplbPlanner:
                 relief_max_dup=self._relief_max_dup,
                 l2p_full=l2p_full,
             )
-            # This installation serves live ratios only. LayerTables defaults ratio_static to None.
         if tables.n_edges == 0 and not (
             self._route_solver == "relief" and tables.n_replica_groups > 0
         ):
@@ -823,17 +758,6 @@ class LplbPlanner:
             if self._route_solver == "relief" else "",
         )
 
-    def _gate_open(self) -> bool:
-        """运行期门控：只读内存缓存，返回后台线程最近一次刷新的结果。
-
-        forward 高频路径绝不做文件 IO（2026-11-10 trace 归因：NFS 上门控
-        文件读取在高负载时可阻塞秒级，曾落在 moe_forward 关键路径上）。
-        缓存由 _stats_logger_loop 每秒刷新，翻转延迟 ≤~1s（与原语义一致）。
-        """
-        if not self.gate_file:
-            return True
-        return self._gate_cache[1]
-
     # ---------------- 高频：redirect ----------------
 
     def redirect(
@@ -889,7 +813,7 @@ class LplbPlanner:
         if tables is None:
             return None
         generic = self._generic_plans.get(layer_id)
-        if (generic is not None and not self.debug and not self._static_active()
+        if (generic is not None and not self.debug
                 and topk_ids.numel() > 0):
             if need_all_reduce:
                 from lplb_npu.generic_route import direct_ids
@@ -908,14 +832,12 @@ class LplbPlanner:
             self._generic_route_calls += 1
             self.solve_count += 1
             self.avail_fail_count += (~avail).long()
-            if self._ratio_dump_path:
-                self._ensure_map_bufs(layer_id, tables, topk_ids.device)["ratio"].copy_(ratio)
             return out
         relief_multi = (
             self._relief_plans.get(layer_id) if self._route_solver == "relief" else None
         )
         if (relief_multi is not None and self.use_fused_solve and not self.debug
-                and not self._static_active() and topk_ids.dtype == torch.int32
+                and topk_ids.dtype == torch.int32
                 and topk_ids.is_contiguous() and 0 < topk_ids.numel() <= 2147483647 // 499
                 and self._n_sms == 24):
             # relief_multi（12-01 任意放置）：count(route_prepare) → 求解+分流
@@ -936,13 +858,10 @@ class LplbPlanner:
             self._relief_calls += 1
             self._npu_solve_calls += 1
             self._native_route_calls += 1
-            if self._ratio_dump_path:
-                # per-replica 证据链（q[e,k] 表）尚未接（§2.6 第二段），先跳过
-                pass
             return out
         route_tables = self._native_route_tables.get(layer_id)
         if (route_tables is not None and self.use_fused_solve and not self.debug
-                and not self._static_active() and topk_ids.dtype == torch.int32
+                and topk_ids.dtype == torch.int32
                 and topk_ids.is_contiguous() and 0 < topk_ids.numel() <= 2147483647 // 499
                 and self._n_sms == 24):
             args = (*route_tables[:-1], self._npu_avail, self._refine_from, route_tables[-1])
@@ -955,11 +874,6 @@ class LplbPlanner:
             self.count_calls += 1
             self._npu_solve_calls += 1
             self._native_route_calls += 1
-            if self._ratio_dump_path:
-                view = self.npu_views[layer_id]
-                edges = ow[self.npu_map_views[layer_id].ow_idx]
-                ratio = self._ensure_map_bufs(layer_id, tables, topk_ids.device)["ratio"]
-                ratio[tables.edge_expert] = torch.where(view.flip, 1.0 - edges, edges)
             return out
         flat = topk_ids.reshape(-1).to(torch.int64)
         if flat.numel() == 0:
@@ -977,9 +891,6 @@ class LplbPlanner:
                 and _KERNEL_GEOMETRY[tables.ep_size]["n_logical"] != self._segmented_width):
             # Special modes that bypass route must not launch a differently sized legacy kernel.
             view = map_view = None
-        # 静态表模式：分流比例来自重建时预解的 ratio_static（周期热度），
-        # map 只需本地计数——跳过热度 AR（静态比例与逐步热度无关）
-        use_static = self._static_active() and tables.ratio_static is not None
         fake_flat: torch.Tensor | None = None
         matrix: torch.Tensor | None = None
         if map_view is not None:
@@ -998,7 +909,7 @@ class LplbPlanner:
         self.count_calls += 1
         w_hist = hist
         t_ar0 = self._tick()  # count 段结束 / AR 段开始（AR 未执行时两段间隔 ≈ 判断开销）
-        if need_all_reduce and not use_static:
+        if need_all_reduce:
             w_hist = self._ar_buffer[: hist.numel()].copy_(hist)
             # ep_group 是 vllm GroupCoordinator(Patch)，torch.distributed 只接受
             # 底层已注册的 ProcessGroup（device_group，HCCL）
@@ -1010,21 +921,18 @@ class LplbPlanner:
         t1 = self._tick()
 
         # ② solve（§4.2）：LP 输出每条边流向原件的比例
-        # 静态表模式直接取预解比例；逐步模式走 NPU 内核（视图可映射时），
-        # 契约拒绝等异常落 torch 兜底；融合档一次调用直接产出 o_weight
-        # （视图空间比例），不再落 ratio/ratio_edges 中间张量
+        # 逐步模式走 NPU 内核（视图可映射时），契约拒绝等异常落 torch 兜底；
+        # 融合档一次调用直接产出 o_weight（视图空间比例），不再落
+        # ratio/ratio_edges 中间张量
         fused = (
             self.use_fused_solve
             and not self.use_relief_solve  # relief 臂不产 o_weight 缓冲，互斥
             and not self.debug
-            and not use_static
             and view is not None
             and map_view is not None
         )
         ratio_edges: torch.Tensor | None = None
-        if use_static:
-            ratio_edges = tables.ratio_static
-        elif self.use_relief_solve:
+        if self.use_relief_solve:
             # Relief：整数逐边移半，直接吃 w_hist 整数计数（不归一化，与
             # LP 臂的 w/w.max() 不同——整数算法无尺度不变需求）
             ratio_edges = self._solve_relief(layer_id, tables, w_hist)
@@ -1488,8 +1396,6 @@ def lplb_redirect(layer, topk_ids: torch.Tensor, in_profile_run: bool) -> torch.
     reason = None
     if in_profile_run:
         reason = "profile_run"
-    elif not planner._gate_open():
-        reason = "gate_file"
     elif topk_ids.shape[0] < planner.min_tokens:
         reason = "min_tokens"
     elif _is_graph_capturing():

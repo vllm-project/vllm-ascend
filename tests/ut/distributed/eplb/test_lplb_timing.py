@@ -120,40 +120,5 @@ class TestDebugSegmentSplit(_TimingBase):
         self.assertEqual(p._host_n, 1)
 
 
-class TestRatioDump(_TimingBase):
-    """分流比快照落盘：字段完整性、值域、重建代数对齐。"""
-
-    def test_dump_fields_and_values(self):
-        import json
-        import os
-        import tempfile
-
-        p = self._make_planner(debug=False)
-        self.assertEqual(p._rebuild_epoch, 1)  # build 时 update_layer_tables 已 +1
-        p.redirect(0, self._batch(), False, None)
-        with tempfile.TemporaryDirectory() as td:
-            path = os.path.join(td, "ratio.jsonl")
-            p._ratio_dump_path = path
-            p._dump_ratio_once()
-            rows = [json.loads(l) for l in open(path)]
-            self.assertEqual(len(rows), 1)
-            r = rows[0]
-            self.assertEqual(r["rebuild_epoch"], 1)
-            self.assertIn("0", r["layers"])
-            lay = r["layers"]["0"]
-            self.assertEqual(len(lay["ratio_to_orig"]), lay["n_edges"])
-            self.assertEqual(len(lay["edge_expert"]), lay["n_edges"])
-            self.assertTrue(all(0.0 <= v <= 1.0 for v in lay["ratio_to_orig"]))
-
-    def test_epoch_advances_on_rebuild(self):
-        p = self._make_planner(debug=False)
-        global_map, log2phy = _small_placement()
-        p.update_layer_tables(0, global_map, log2phy)
-        self.assertEqual(p._rebuild_epoch, 2)
-        # 空路径 = 关（无异常即可）
-        p._ratio_dump_path = ""
-        p._dump_ratio_once()
-
-
 if __name__ == "__main__":
     unittest.main()

@@ -67,9 +67,6 @@ class LayerTables:
     max_k: int  # 全层最大副本数
     n_replica_groups: int  # ≥2 副本的专家数（组数）
     n_out_of_scope_relief: int  # K>relief_max_dup 的专家数（relief 臂出域口径）
-    # 静态表模式（LPLB_MODE_FILE=static）：重建放置时用周期热度预解的边比例
-    # [E] float32；redirect 跳过逐步 solve/AR，只做 count+map。None=未预解
-    ratio_static: torch.Tensor | None = None
 
     @property
     def nc(self) -> int:

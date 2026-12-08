@@ -8,7 +8,7 @@ heat D2H + to_device，每层 ~20ms host 停顿 × 26 层 ≈ 0.5s/周期，
 
 本模块把 CPU 部分（reduce/build/LP 预解）挪到 EPLB worker 子进程
 （pack_update_info 处 heat/log2phy/global_map 本就已备齐），
-成品 LayerTables（CPU 张量，含 ratio_static）随既有 IPC 链路回传，
+成品 LayerTables（CPU 张量）随既有 IPC 链路回传，
 主进程只做 build_npu_view/build_map_view + to_device。
 
 契约：
@@ -86,7 +86,7 @@ def presolve_layer(
         dikin_iters: Dikin 迭代数（planner 同源配置）。
 
     Returns:
-        {"tables": LayerTables(CPU, ratio_static 已填或 None),
+        {"tables": LayerTables(CPU),
          "n_dropped": int, "n_total": int}；失败返回 None。
     """
     try:
@@ -122,7 +122,6 @@ def presolve_layer(
             slots_per_rank_of(global_expert_map),
             relief_max_dup=relief_max_dup,
         )
-        # This installation serves live ratios only. LayerTables defaults ratio_static to None.
         return {
             "tables": tables,
             "n_dropped": int(n_dropped),

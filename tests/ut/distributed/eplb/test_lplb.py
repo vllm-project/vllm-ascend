@@ -480,59 +480,6 @@ class TestRedirect(unittest.TestCase):
         self.assertIn("gate_reject", m)
 
 
-class TestStaticMode(unittest.TestCase):
-    """静态表模式（LPLB_ASCEND_MODE_FILE=static）。
-
-    重建放置时用周期热度预解 ratio_static；redirect 跳过逐步 solve，
-    与"同分布批"的逐步求解输出逐位一致。
-    （2026-11-21：自适应触发门控已整体移除，相关用例随之删除。）"""
-
-    def setUp(self):
-        torch.manual_seed(20261117)  # 固定随机批，消除顺序依赖
-        global_map, log2phy = _small_case()
-        self.planner = LplbPlanner(
-            SimpleNamespace(
-                lplb_min_tokens=0,
-                lplb_dikin_iters=5,
-                lplb_debug=False,
-                lplb_use_npu_solve=False,
-                lplb_use_npu_count_map=False,
-                lplb_refine_from=1,
-            )
-        )
-        layer = SimpleNamespace(
-            global_expert_map=global_map,
-            log2phy=log2phy.clone(),
-            get_log2phy_map=lambda: log2phy.clone(),
-        )
-        self.planner.build_all_layers([layer])
-        # 周期热度：e0/e2 为入域热专家（与放置的边一致）；带热度重建以预解静态表
-        self.heat = torch.ones(8)
-        self.heat[0] = 50.0
-        self.heat[2] = 30.0
-        self.planner.update_layer_tables(0, global_map, log2phy.clone(), heat=self.heat)
-
-    def _batch_proportional_to_heat(self) -> torch.Tensor:
-        flat = torch.repeat_interleave(torch.arange(8), self.heat.long())
-        return flat[torch.randperm(flat.numel())].reshape(-1, 1).expand(-1, 2).contiguous()
-
-    def test_static_ratio_precomputed_and_used(self):
-        self.assertIsNotNone(self.tables_ratio_static())
-        topk = self._batch_proportional_to_heat()
-        out_live = self.planner.redirect(0, topk, False, None)
-        self.assertIsNotNone(out_live)
-        solves_live = int(self.planner.solve_count.item())
-        # 切静态模式：同批输出一致且不再逐步求解
-        self.planner.mode_file = "/tmp/_lplb_mode_ut"
-        self.planner._mode_cache = (0.0, "static")
-        out_static = self.planner.redirect(0, topk, False, None)
-        self.assertTrue(torch.equal(out_live, out_static))
-        self.assertEqual(int(self.planner.solve_count.item()), solves_live)
-
-    def tables_ratio_static(self):
-        return self.planner.tables[0].ratio_static
-
-
 if __name__ == "__main__":
     unittest.main()
 
