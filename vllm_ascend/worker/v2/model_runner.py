@@ -171,6 +171,11 @@ class NPUModelRunner(GPUModelRunner):
     # This step's batch, kept reachable for postprocess_sampled: upstream
     # sample_tokens clears execute_model_state before calling it.
     _sample_input_batch: AscendInputBatch | None = None
+    # The same state's output rows, stashed for the eager query
+    # compaction of tree steps whose target did not replay its FULL
+    # graph.
+    _sample_hidden_states: torch.Tensor | None = None
+    _sample_aux_hidden_states: list[torch.Tensor] | None = None
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         # Ascend-specific configurations
@@ -434,8 +439,14 @@ class NPUModelRunner(GPUModelRunner):
         state = self.execute_model_state
         self._lmhead_pad_size = self._get_lmhead_pad_size(state) if state is not None and lmhead_tp_enable() else None
         self._sample_input_batch = state.input_batch if state is not None else None
+        self._sample_hidden_states = state.hidden_states if state is not None else None
+        self._sample_aux_hidden_states = (
+            state.aux_hidden_states if state is not None else None
+        )
         output = super().sample_tokens(grammar_output)
         self._sample_input_batch = None
+        self._sample_hidden_states = None
+        self._sample_aux_hidden_states = None
         self._lmhead_pad_size = None
         if (
             self.tree_shape is not None

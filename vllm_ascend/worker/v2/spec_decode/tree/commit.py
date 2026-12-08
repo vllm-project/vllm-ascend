@@ -6,8 +6,8 @@ compaction, ⑥ recurrent-state bookkeeping and ① query-row compaction in a
 single launch, here at postprocess_sampled time: before post_update
 increments num_computed (⑦ reads the pre-increment prefix) and before the
 next propose consumes the compacted rows. ① runs on the target FULL graph's
-persistent output rows; tree steps whose target ran without that graph are
-not supported.
+persistent output rows; a tree step whose target ran without that graph
+compacts the step's own output rows eagerly instead.
 """
 
 import math
@@ -49,7 +49,31 @@ class TreeCommitCoordinator:
         # postprocess_state call becomes a no-op.
         self.model_state._tree_step_committed = True
         fold = input_batch is not None and self._target_replayed(input_batch)
+        if not fold and input_batch is not None:
+            self._compact_queries_eager(input_batch, acceptance)
         self._launch(idx_mapping, acceptance, num_rejected, input_batch, fold)
+
+    def _compact_queries_eager(self, input_batch, acceptance: TreeAcceptance) -> bool:
+        """① for a tree step whose target did not replay its FULL graph.
+
+        The next propose reads the step's own output rows (the runner
+        stashes them around sample_tokens), not the graph manager's
+        persistent buffers, so the fused kernel's query tables do not
+        apply: compact the stashed tensors in place, as the pre-fusion
+        operator did.
+        """
+        hidden = self.runner._sample_hidden_states
+        aux = self.runner._sample_aux_hidden_states
+        if hidden is None:
+            return False
+        tensors = [hidden, *aux] if aux else [hidden]
+        return _compact_accepted_query_rows(
+            tensors,
+            input_batch.query_start_loc,
+            acceptance.path_node_ids,
+            acceptance.active,
+            input_batch.positions,
+        )
 
     def _target_replayed(self, input_batch) -> bool:
         desc = input_batch.tree_target_graph_desc
@@ -287,3 +311,62 @@ def _build_query_tables(tensors):
         ),
         "max_row": max(t.shape[1] for t in tensors),
     }
+
+
+def _compact_accepted_query_rows(
+    tensors: list[torch.Tensor],
+    query_start_loc: torch.Tensor,
+    path_node_ids: torch.Tensor,
+    active: torch.Tensor,
+    query_positions: torch.Tensor,
+) -> bool:
+    """Move accepted-path query rows onto each request's prefix, in place.
+
+    The pre-fusion ① semantics, for steps whose output rows are not the
+    FULL graph manager's persistent buffers: every source row is
+    gathered before any destination store, moves stay inside each
+    request's query interval, and the accepted rows' positions become
+    root_pos + 1..k so the drafter reads a contiguous accepted prefix.
+    Rejected rows keep their packed positions and content.
+    """
+    num_reqs, spec_len = path_node_ids.shape
+    if num_reqs == 0 or not tensors or tensors[0].shape[0] == 0:
+        return False
+    device = path_node_ids.device
+    node = path_node_ids.to(dtype=torch.long)
+    qsl = query_start_loc[:num_reqs].to(dtype=torch.long)
+    root = torch.zeros((num_reqs, 1), dtype=torch.long, device=device)
+    dst_off = torch.arange(spec_len + 1, dtype=torch.long, device=device)
+    dst_off = dst_off.unsqueeze(0).expand(num_reqs, -1)
+    src_off = torch.cat([root, node.clamp(min=0)], dim=1)
+    valid = torch.cat(
+        [torch.ones((num_reqs, 1), dtype=torch.bool, device=device), node >= 0], dim=1
+    )
+    valid = valid & active.unsqueeze(1)
+    src_off = torch.where(valid, src_off, dst_off)
+    src_idx = qsl.unsqueeze(1) + src_off
+    dst_idx = qsl.unsqueeze(1) + dst_off
+    last = tensors[0].shape[0] - 1
+    end = query_start_loc[1 : num_reqs + 1].to(dtype=torch.long).unsqueeze(1)
+    q = qsl.unsqueeze(1)
+    in_bound = (
+        (src_idx >= q)
+        & (src_idx < end)
+        & (dst_idx >= q)
+        & (dst_idx < end)
+        & (src_idx <= last)
+        & (dst_idx <= last)
+    )
+    valid = valid & in_bound
+    src_flat = src_idx.clamp(0, last).reshape(-1)
+    dst_flat = torch.where(valid, dst_idx, -1).reshape(-1)
+    mask = dst_flat >= 0
+    safe_dst = dst_flat.clamp(min=0)
+    base = query_positions[qsl.clamp(min=0, max=last)]
+    positions = (base.unsqueeze(1) + dst_off.to(query_positions.dtype)).reshape(-1)
+    for tensor in tensors:
+        moved = tensor.index_select(0, src_flat)
+        tensor[safe_dst[mask]] = moved[mask]
+    query_positions[safe_dst[mask]] = positions[mask]
+    return True
+
