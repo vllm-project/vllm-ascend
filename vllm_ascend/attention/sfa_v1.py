@@ -115,7 +115,6 @@ def _apply_rank_local_sfa_gate(attn_output: torch.Tensor, gate: torch.Tensor) ->
         or attn_output.device.type != "npu"
         or attn_output.dtype != torch.bfloat16
         or gate.dtype != attn_output.dtype
-        or attn_output.ndim != 2
         or gate.shape != attn_output.shape
         or attn_output.numel() == 0
     ):
@@ -1982,18 +1981,19 @@ class AscendSFAImpl(MLAAttentionImpl):
         output.copy_(self.o_proj(attn_output)[0][: output.shape[0]])
 
     def _try_fused_post_sfa_gate(
-        self, attn_output: torch.Tensor, output: torch.Tensor, capacity: int | None, finish_gate
+        self,
+        attn_output: torch.Tensor,
+        output: torch.Tensor,
+        o_proj: OProjRowParallelOp,
+        capacity: int,
+        finish_gate: Callable[[], torch.Tensor],
     ) -> bool:
         post_gate = getattr(torch.ops._C_ascend, "mega_post_sfa_gate", None)
-        o_proj = getattr(self.o_proj, "custom_op", None)
         finish_gate_raw = getattr(finish_gate, "raw", None)
         if (
             post_gate is None
-            or not isinstance(o_proj, OProjRowParallelOp)
             or not o_proj.input_is_parallel
             or finish_gate_raw is None
-            or capacity is None
-            or attn_output.ndim != 2
             or attn_output.dtype != torch.bfloat16
             or attn_output.device.type != "npu"
             or attn_output.shape[0] > capacity
@@ -2011,9 +2011,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         ):
             return False
 
-        send_buf = post_gate(
-            attn_output.contiguous(), gate.contiguous(), rows, gate_tp, chunk_size, gate_capacity, capacity
-        )
+        send_buf = post_gate(attn_output, gate, rows, gate_tp, chunk_size, gate_capacity, capacity)
         projected, _ = o_proj.apply_from_send_buf(send_buf, capacity)
         output.copy_(projected[: output.shape[0]])
         return True
@@ -2175,8 +2173,10 @@ class AscendSFAImpl(MLAAttentionImpl):
             assert self.turboquant is not None
             # Build the transform tensors outside graph capture.
             self.turboquant._initialize(hidden_states.device)
+        custom_o_proj = getattr(self.o_proj, "custom_op", None)
+        o_proj = custom_o_proj if isinstance(custom_o_proj, OProjRowParallelOp) else None
         o_capacity = None
-        if isinstance(getattr(self.o_proj, "custom_op", None), OProjRowParallelOp):
+        if o_proj is not None:
             o_capacity = hidden_states.shape[0]
             dp_tokens = _EXTRA_CTX.max_tokens_across_dp
             if dp_tokens is not None:
@@ -2381,25 +2381,26 @@ class AscendSFAImpl(MLAAttentionImpl):
             attn_output = hidden_states.new_zeros((ql_nope.shape[0], self.local_num_heads * self.v_head_dim))
         dst = output[:num_input_tokens]
         if gate_hidden_states is not None:
-            if self._try_fused_post_sfa_gate(attn_output, dst, o_capacity, finish_gate):
-                maybe_save_kv_layer_to_connector(layer_name, list(kv_cache))
-                return output
-            assert self.g_proj is not None
             if finish_gate is not None:
+                if o_proj is not None:
+                    assert o_capacity is not None
+                    if self._try_fused_post_sfa_gate(attn_output, dst, o_proj, o_capacity, finish_gate):
+                        maybe_save_kv_layer_to_connector(layer_name, list(kv_cache))
+                        return output
                 gate = finish_gate().flatten(1)[: attn_output.shape[0]]
-            else:
-                gate = self.g_proj(gate_hidden_states.contiguous())[0]
-            use_rank_local_gate = (
-                finish_gate is None
-                and o_capacity is None
-                and getattr(self, "_use_rank_local_fused_gate", False)
-                and has_local_query
-                and attn_metadata.attn_state in (AscendAttentionState.DecodeOnly, AscendAttentionState.SpecDecoding)
-            )
-            if use_rank_local_gate:
-                attn_output = _apply_rank_local_sfa_gate(attn_output, gate)
-            else:
                 flash_attention_gate(attn_output, gate)
+            else:
+                assert self.g_proj is not None
+                gate = self.g_proj(gate_hidden_states.contiguous())[0]
+                if (
+                    o_proj is None
+                    and self._use_rank_local_fused_gate
+                    and has_local_query
+                    and attn_metadata.attn_state in (AscendAttentionState.DecodeOnly, AscendAttentionState.SpecDecoding)
+                ):
+                    attn_output = _apply_rank_local_sfa_gate(attn_output, gate)
+                else:
+                    flash_attention_gate(attn_output, gate)
         if o_capacity is not None:
             self._project_finegrained_o(attn_output, dst, o_capacity)
         elif not (
