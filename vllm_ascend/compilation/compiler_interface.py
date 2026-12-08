@@ -27,7 +27,6 @@ from threading import Lock
 from types import ModuleType
 from typing import Any, cast
 
-import regex as re
 import torch
 import torch.fx as fx
 import torch_npu
@@ -289,7 +288,9 @@ def npugraph_ex_compile(
         import npugraph_ex as nge
 
         cache_path = (
-            os.path.join(cache_dir, f"{key}_{_artifact_signature(example_inputs)}") if (cache_dir and key) else None
+            os.path.join(cache_dir, f"{key}_aot_v1_{_artifact_signature(example_inputs)}")
+            if (cache_dir and key)
+            else None
         )
         torch.npu.set_compile_mode(jit_compile=False)
         config = nge.CompilerConfig()
@@ -410,42 +411,16 @@ class AscendCompiler(CompilerInterface):
 
     def load(self, handle, graph, example_inputs, graph_index, compile_range):
         key, path = handle
-        # Validate and replay the same snapshot even if another compile
-        # replaces the file while this process is loading it.
+        # Previous cache paths may contain auxiliary graph code. Resolve only
+        # artifacts published by the top-level AOT writer.
         py_code = None
         if path:
-            signed_path = os.path.join(os.path.dirname(path), f"{key}_{_artifact_signature(example_inputs)}")
-            # A cache miss may have written a signed artifact even though the
-            # persistent handle still points at the legacy bare-key path.
-            paths = (signed_path, path) if os.path.basename(path) == key else (signed_path,)
-            for path in paths:
-                try:
-                    with open(path, encoding="utf-8") as cache_file:
-                        py_code = cache_file.read()
-                except FileNotFoundError:
-                    continue
-                except (OSError, UnicodeError) as error:
-                    logger.warning("Failed to read npugraph_ex cache for key %s: %s; recompiling", key, error)
-                break
-
-        if py_code:
-            signature_match = re.search(r"(arg\d+_1(?:\s*,\s*arg\d+_1)*\s*,?)\s*=\s*args", py_code)
-            if signature_match is None:
-                logger.debug(
-                    "npugraph_ex cache signature pattern not found for key %s; skipping arity validation",
-                    key,
-                )
-            else:
-                cached_arity = len(re.findall(r"arg\d+_1", signature_match.group(1)))
-                if cached_arity != len(example_inputs):
-                    logger.warning(
-                        "npugraph_ex cache entry for key %s has a mismatched kernel signature "
-                        "(cached %d args vs %d graph inputs); ignoring it and recompiling",
-                        key,
-                        cached_arity,
-                        len(example_inputs),
-                    )
-                    py_code = None
+            path = os.path.join(os.path.dirname(path), f"{key}_aot_v1_{_artifact_signature(example_inputs)}")
+            try:
+                with open(path, encoding="utf-8") as cache_file:
+                    py_code = cache_file.read()
+            except FileNotFoundError:
+                pass
 
         # Cache file may be absent when the graph was skipped at save time (e.g. it
         # contained Triton kernels whose kernel_side_table indices are process-local

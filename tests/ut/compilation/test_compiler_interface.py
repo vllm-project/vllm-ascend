@@ -164,24 +164,13 @@ def test_artifact_signature_ignores_dynamic_shape_values():
     assert _artifact_signature(first) == _artifact_signature(second)
 
 
-def test_legacy_handle_replays_the_validated_signed_artifact(tmp_path, monkeypatch):
+def test_legacy_handle_resolves_the_current_artifact(tmp_path, monkeypatch):
     inputs = [torch.zeros(1, dtype=torch.float16)]
     legacy_path = tmp_path / "subgraph_0"
     legacy_path.write_text("arg0_1, arg1_1 = args", encoding="utf-8")
-    signed_path = tmp_path / f"subgraph_0_{_artifact_signature(inputs)}"
+    signed_path = tmp_path / f"subgraph_0_aot_v1_{_artifact_signature(inputs)}"
     signed_code = "arg0_1, = args\n# signed snapshot"
     signed_path.write_text(signed_code, encoding="utf-8")
-    # Replace the file after the loader reads it but before it replays the code.
-    import regex
-
-    search = regex.search
-
-    def search_then_replace(pattern, code):
-        match = search(pattern, code)
-        signed_path.write_text("arg0_1, arg1_1 = args", encoding="utf-8")
-        return match
-
-    monkeypatch.setattr(regex, "search", search_then_replace)
     backend = ModuleType("npugraph_ex.npu_fx_compiler")
     backend._CompiledFxArtifacts = SimpleNamespace
     backend._CompiledFxGraph = SimpleNamespace(load_artifacts=lambda artifacts: lambda: artifacts.py_code)
