@@ -35,7 +35,9 @@ from vllm_ascend.core.kv_cache_compat import (
 )
 from vllm_ascend.core.kv_cache_placement import map_kvpp_layers_to_owners
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
+    DEFAULT_POOL_BACKEND,
     backend_map,
+    normalize_backend_name,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import DEVICE_BUFFER_ALIGNMENT, BufferDescriptor
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import (
@@ -230,8 +232,8 @@ class BaseKVPoolWorker(ABC):
         self._retired_store_req_ids: set[str] = set()
         self.save_decode_cache = extra_config.get("save_decode_cache", False)
         self.can_put = self.kv_role in ("kv_producer", "kv_both") or self.save_decode_cache
-        self.backend = extra_config.get("backend", "mooncake")
-        self.backend_name = self.backend.lower()
+        self.backend = extra_config.get("backend", DEFAULT_POOL_BACKEND)
+        self.backend_name = normalize_backend_name(self.backend)
         kv_cache_groups = kv_cache_config.kv_cache_groups if kv_cache_config is not None else None
         self.use_hybrid = self._compute_use_hybrid(vllm_config, kv_cache_groups)
         self._attention_saved_layers: set[int] = set()
@@ -427,8 +429,14 @@ class BaseKVPoolWorker(ABC):
         self.token_database.cache_coordinator = self.cache_coordinator
 
     def _init_backend(self, parallel_config, extra_config) -> None:
-        backend = backend_map.get(self.backend.lower())
-        assert backend is not None
+        # Normalize before lookup so a mixed-case or padded name reaches the
+        # same clear error every other consumer of the `backend` key reports.
+        # An `assert` here was a no-op under `python -O` and raised
+        # AssertionError instead of a configuration error otherwise.
+        backend_key = normalize_backend_name(self.backend)
+        backend = backend_map.get(backend_key)
+        if backend is None:
+            raise ValueError(f"KV pool backend {backend_key!r} is not registered")
         backend_path = backend.get("path")
         backend_name = backend.get("name")
         assert backend_path is not None and backend_name is not None

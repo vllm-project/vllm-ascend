@@ -1,0 +1,10 @@
+pr: 24061
+entries:
+  - category: bugfix
+    text: >-
+      AscendStoreKVConnector now reads the backend option the same way in every
+      code path, so mixed-case or whitespace-padded values resolve consistently.
+      An unknown backend fails with a ValueError that lists the supported
+      backends instead of an AssertionError, and reset_cache() no longer skips
+      when the configured value is padded.
+    hardware: [A2, A3]
