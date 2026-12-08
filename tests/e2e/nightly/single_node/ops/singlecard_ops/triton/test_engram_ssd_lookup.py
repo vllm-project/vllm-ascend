@@ -9,7 +9,7 @@ import torch
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.deepseek_v41.engram.npu import HostUvaBuffer, gather_dequantize_host_uva
-from vllm_ascend.models.deepseek_v41.engram.ssd.engine import SSDFillEngine, SSDReadError, SSDInputError, plan_row_extents
+from vllm_ascend.models.deepseek_v41.engram.ssd.engine import SSDFillEngine, SSDReadError, SSDInputError
 from vllm_ascend.models.deepseek_v41.engram.ssd.planes import SSDPlanes
 
 
@@ -50,15 +50,6 @@ def test_ssd_fill_uva_output(tmp_path, dtype):
         assert engine.stats()["rows"] == len(ids)
         np.testing.assert_array_equal(codes_np[slots], codes[ids])
         np.testing.assert_array_equal(scales_np[slots], scales[ids].view(np.uint8))
-        # Extent I/O must use the same native row stride and scale bytes.
-        codes_np.fill(0)
-        scales_np.fill(0)
-        extents, scatters, _ = plan_row_extents(ids, slots, row_bytes=row_bytes)
-        result = engine.read_extents(extents, scatters, codes_np, scales_np)
-        assert result["rows"] == len(ids)
-        assert engine.stats()["ge_events"] == len(extents)
-        np.testing.assert_array_equal(codes_np[slots], codes[ids])
-        np.testing.assert_array_equal(scales_np[slots], scales[ids].view(np.uint8))
         # Use the unchanged DDR UVA API: typed planes determine the encoding.
         lookup = torch.tensor([[99, 4, 7, 99], [99, 1, 9, 99], [99, 2, -1, 99]], device="npu")
         out = torch.full((9, 256), 42, device="npu", dtype=torch.bfloat16)
@@ -75,8 +66,6 @@ def test_ssd_fill_uva_output(tmp_path, dtype):
             engine.fill(np.array([17], np.uint64), np.array([0], np.int32), codes_np, scales_np)
         with pytest.raises(SSDInputError):
             engine.fill(ids, slots, codes_np, np.zeros((32, 16), np.uint8))
-        with pytest.raises(SSDInputError):
-            engine.read_extents(extents, scatters, codes_np, np.zeros((32, 16), np.uint8))
 
 
 def test_ddr_mxfp8_e8m0_default_is_preserved():
@@ -115,9 +104,4 @@ def test_dual_disk_native_layout(tmp_path, row_bytes):
     with SSDFillEngine([str(p) for p in paths], layer_rows=[17, 17], layer_bases=[0, 4096],
                        threads_per_disk=1, qd=4, row_bytes=row_bytes) as engine:
         assert engine.fill(ids, slots, codes, scales)["rows"] == len(ids)
-        np.testing.assert_array_equal(np.concatenate((codes, scales), axis=1), gold)
-        codes.fill(0)
-        scales.fill(0)
-        extents, scatters, _ = plan_row_extents(ids, slots, base1=4096, dual=True, row_bytes=row_bytes)
-        assert engine.read_extents(extents, scatters, codes, scales)["rows"] == len(ids)
         np.testing.assert_array_equal(np.concatenate((codes, scales), axis=1), gold)

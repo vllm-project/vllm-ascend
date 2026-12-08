@@ -272,34 +272,8 @@ class AscendDeepseekV41ForCausalLM(
     def retire_engram_lookups(self, *, reset_events=False):
         self.language_model.retire_engram_lookups(reset_events=reset_events)
 
-    def prepare_engram_inputs(
-        self,
-        input_ids,
-        positions,
-        padded_tokens=None,
-        lookback_token_ids=None,
-        query_start_loc=None,
-        slot_mapping=None,
-        block_table=None,
-        *,
-        token_indices=None,
-        force_dummy=False,
-        cg_mode=None,
-        **prefill_options,
-    ):
-        return self.language_model.prepare_engram_inputs(
-            input_ids,
-            positions,
-            padded_tokens,
-            lookback_token_ids,
-            query_start_loc,
-            slot_mapping,
-            block_table,
-            token_indices=token_indices,
-            force_dummy=force_dummy,
-            cg_mode=cg_mode,
-            **prefill_options,
-        )
+    def prepare_engram_inputs(self, *args, **kwargs):
+        return self.language_model.prepare_engram_inputs(*args, **kwargs)
 
     @property
     def decoder_replay_layers(self):
@@ -309,6 +283,10 @@ class AscendDeepseekV41ForCausalLM(
     def token_lookback_depth(self) -> int:
         """What the runner sizes the prompt lookback buffer from."""
         return self.language_model.token_lookback_depth
+
+    @property
+    def engram_ssd_early_inputs(self) -> bool:
+        return self.language_model.engram_ssd_early_inputs
 
     @property
     def engram_prefill_lookahead(self) -> bool:

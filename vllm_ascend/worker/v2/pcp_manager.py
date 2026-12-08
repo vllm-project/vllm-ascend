@@ -811,6 +811,12 @@ class AscendPCPManager(PCPManager):
             hidden_restore_idx=hidden_restore_idx,
         )
 
+    def engram_local_token_indices(self, input_batch: AscendInputBatch) -> torch.Tensor:
+        # Only real local rows have a global hash. Graph and PCP tail padding
+        # is appended after index_select by the Engram output producer.
+        assert self._local_gather_idx is not None
+        return self._local_gather_idx[: input_batch.num_tokens]
+
     def prefill_lookahead_layout(self, num_tokens: int) -> tuple[tuple[slice, ...], int]:
         # Compute a singleton eager layout without changing the live PCP mapping.
         lengths = np.array([num_tokens], dtype=np.int32)
@@ -819,7 +825,7 @@ class AscendPCPManager(PCPManager):
         segments = self._get_rank_segments(self.pcp_rank, lengths, prefilling, boundaries)
         return (
             tuple(segment.global_batch_slice for segment in segments),
-            self.get_num_tokens_for_dispatch(lengths, prefilling),
+            super().get_num_tokens_for_dispatch(lengths, prefilling),
         )
 
     def build_attention_context(
@@ -879,7 +885,7 @@ class AscendPCPManager(PCPManager):
             local_num_tokens=local_batch.num_tokens_after_padding,
             _kernel_block_table_groups=self._kernel_block_table_groups,
             local_to_global_req_indices=local_to_global_req_indices,
-            local_token_indices=self._local_gather_idx[: local_batch.num_tokens],
+            local_token_indices=self.engram_local_token_indices(local_batch),
             global_block_tables=self._block_tables.gather_block_tables(
                 global_batch.idx_mapping,
                 global_batch.num_reqs_after_padding,

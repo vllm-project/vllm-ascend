@@ -558,9 +558,8 @@ def test_shared_uva_uses_one_python_shared_memory_segment(monkeypatch, leader_ra
     attached = threading.Barrier(2)
     names: list[str] = []
     monkeypatch.setattr(npu, "_host_library", lambda: _fake_host_library(1 << 40))
-    monkeypatch.setattr(npu.dist, "get_global_rank", lambda group, rank: leader_rank)
-    monkeypatch.setattr(npu.dist, "barrier", lambda group: attached.wait(timeout=10))
-    monkeypatch.setattr(npu.dist, "all_gather_object", lambda errors, error, group: None)
+    monkeypatch.setattr(torch.distributed, "get_global_rank", lambda group, rank: leader_rank)
+    monkeypatch.setattr(torch.distributed, "all_gather_object", lambda errors, error, group: attached.wait(timeout=10))
 
     def broadcast(payload, src, group):
         assert src == leader_rank
@@ -571,7 +570,7 @@ def test_shared_uva_uses_one_python_shared_memory_segment(monkeypatch, leader_ra
             names.append(payload[0])
             name_ready.set()
 
-    monkeypatch.setattr(npu.dist, "broadcast_object_list", broadcast)
+    monkeypatch.setattr(torch.distributed, "broadcast_object_list", broadcast)
 
     def create(rank):
         group = SimpleNamespace(cpu_group=None, rank_in_group=rank, world_size=2)

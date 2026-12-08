@@ -231,7 +231,7 @@ class NPUWorker(GPUWorker):
         # init ascend config and soc version
         ascend_config = init_ascend_config(vllm_config)
         if ascend_config.engram_ssd.enabled:
-            from vllm_ascend.models.deepseek_v41.engram.ssd.distributed import ProtocolEpoch
+            from vllm_ascend.engram_ssd_activation import ProtocolEpoch
 
             ProtocolEpoch.reset()
         from vllm_ascend.logger import configure_ascend_file_logging
@@ -1468,7 +1468,7 @@ class NPUWorker(GPUWorker):
         Called on every DP worker by the parent process after ALL engine
         cores finish warmup, before READY; never self-timed inside a worker.
         """
-        from vllm_ascend.models.deepseek_v41.engram.ssd.distributed import ProtocolEpoch
+        from vllm_ascend.engram_ssd_activation import ProtocolEpoch
 
         active_epoch = ProtocolEpoch.activate(epoch)
         logger.info("Engram SSD DP protocol activated (epoch=%d)", active_epoch)

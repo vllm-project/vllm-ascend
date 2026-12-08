@@ -11,7 +11,7 @@ from __future__ import annotations
 import typing
 from collections.abc import Callable, Iterable
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from itertools import islice
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -25,10 +25,11 @@ from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CUDAGraphMode, ParallelConfig, VllmConfig, get_current_vllm_config
 from vllm.distributed import (
+    get_engram_dp_group,
     get_engram_dp_size,
     get_ep_group,
     get_pp_group,
-    get_engram_dp_group,
+    get_pcp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_gather,
@@ -1617,169 +1618,61 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
         return self.embed_tokens(input_ids)
 
     def _init_engram_ssd(self, vllm_config: VllmConfig, rollback: ExitStack) -> None:
-        config = self.config
-        ssd_cfg = get_ascend_config().engram_ssd
-        assert self.engram_layout is not None
-        if len(config.engram_layer_ids) != 2:
-            raise ValueError("engram_ssd currently requires exactly 2 engram layers")
+        from vllm_ascend.engram_ssd_activation import ProtocolEpoch
+        from vllm_ascend.model_loader.engram_ssd_budget import shared_bank_rows
+        from vllm_ascend.model_loader.engram_ssd_prepare import validate_deployment
+        from .engram.ssd.embedding import AscendSSDEngramEmbedding
+        from .engram.ssd.manifest import SSDManifest
+        from .engram.ssd.unified_runtime import UnifiedEngramSSDRuntime
+
         if vllm_config.load_config.load_format != "ascend_engram_ssd":
-            raise ValueError(
-                "engram_ssd requires --load-format ascend_engram_ssd so the "
-                "table tensors stay on disk")
-        from vllm_ascend.models.deepseek_v41.engram.ssd.cache import SSDRowCache
-        from vllm_ascend.models.deepseek_v41.engram.ssd.embedding import (
-            AscendSSDEngramEmbedding,
-        )
-        from vllm_ascend.models.deepseek_v41.engram.ssd.engine import SSDFillEngine
-        from vllm_ascend.models.deepseek_v41.engram.ssd.manifest import (
-            SSDManifest,
-        )
-        from vllm_ascend.models.deepseek_v41.engram.ssd.runtime import (
-            EngramSSDRuntime,
-        )
-
-        tp_size = get_tensor_model_parallel_world_size()
-        tp_rank = get_tensor_model_parallel_rank()
-        layer_code_dtypes = {}
-        for layer_id in config.engram_layer_ids:
-            dtype = engram_storage_dtype(self.engram_weight_root, layer_id)
-            if dtype == torch.int8:
-                layer_code_dtypes[int(layer_id)] = "I8"
-            elif dtype == torch.float8_e4m3fn:
-                if not get_current_hardware_profile().supports(HardwareCapability.ENGRAM_MXFP8):
-                    raise ValueError("FP8 Engram SSD tables require native MXFP8 hardware support")
-                layer_code_dtypes[int(layer_id)] = "F8_E4M3"
-            else:
+            raise ValueError("engram_ssd requires --load-format ascend_engram_ssd so the table tensors stay on disk")
+        layers, sizes, columns = validate_deployment(vllm_config, vllm_config.engram_config)
+        cfg = get_ascend_config().engram_ssd
+        expected = {}
+        for layer, rows in zip(layers, sizes):
+            dtype = engram_storage_dtype(self.engram_weight_root, layer)
+            if dtype not in (torch.int8, torch.float8_e4m3fn):
                 raise ValueError(f"Engram SSD requires INT8 or FP8 E4M3 codes, got {dtype}")
-        model_layout = {
-            "version": ssd_cfg.artifact_version,
-            "layers": {
-                int(layer_id): {
-                    "rows": int(rows),
-                    "codes_dtype": layer_code_dtypes[int(layer_id)],
-                    "codes_dim": int(config.engram_head_dim),
-                    "scale_dtype": "F8_E8M0",
-                }
-                for layer_id, rows in zip(config.engram_layer_ids,
-                                          config.engram_num_embeddings)
-            },
-        }
-        manifest = SSDManifest.load(ssd_cfg.manifest, model_layout, ssd_cfg.table_paths)
-        row_bytes = manifest.row_bytes
-        codes_dtype = torch.int8 if row_bytes == 288 else torch.float8_e4m3fn
-        if not ssd_cfg.resource_estimate(row_bytes)["within_budget"]:
-            raise ValueError("Engram SSD native row layout exceeds total_host_budget_bytes")
-        n_hash_cols = (config.engram_max_ngram_size - 1) * config.engram_n_heads
-        if n_hash_cols % tp_size:
-            raise ValueError(
-                f"engram_ssd requires uniform column shards: {n_hash_cols} "
-                f"columns over TP{tp_size}")
-        part_cols = n_hash_cols // tp_size
-        max_tokens = max(
-            vllm_config.scheduler_config.max_num_batched_tokens,
-            vllm_config.compilation_config.max_cudagraph_capture_size or 0,
-        )
-        # The sharing group uses one cache and fill engine on its leader.
-        dp_group = None
-        protocol = None
-        shared_planes = None
-        shared_engine = None
-        shared_cache = None
-        expected_group_size = (vllm_config.parallel_config.data_parallel_size
-                               * vllm_config.parallel_config.prefill_context_parallel_size)
-        if get_engram_dp_size() != expected_group_size:
-            raise ValueError("engram_ssd requires the full DP*PCP group on one node")
-        eager = vllm_config.model_config.enforce_eager
-        ssd_cfg = ssd_cfg.resolve_overlap(
-            layerwise_supported=(
-                (eager or vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY)
-                and tp_size == 1
-                and get_pp_group().world_size == 1
-                and expected_group_size > 1
-                and max_tokens * 2 * part_cols * expected_group_size <= ssd_cfg.capacity(row_bytes)
-                and sorted(config.engram_layer_ids) == list(config.engram_layer_ids)
-            ),
-            lookahead_supported=(
-                eager
-                and vllm_config.parallel_config.data_parallel_size == 1
-                and vllm_config.parallel_config.decode_context_parallel_size == 1
-            ),
-        )
-        layerwise = ssd_cfg.layerwise_overlap
-        self._engram_layerwise_decode_graph = layerwise and not eager
-        if get_engram_dp_size() > 1:
-            from vllm_ascend.models.deepseek_v41.engram.ssd.distributed import (
-                LAYERED_DECODE_INLINE_ROWS,
-                EngramSSDProtocol,
-                LeaderCacheHooks,
-                ProtocolEpoch,
-            )
-            from vllm_ascend.models.deepseek_v41.engram.ssd.planes import SSDPlanes
-
-            dp_group = get_engram_dp_group()
-            if dp_group is None or dp_group.world_size <= 1:
-                raise ValueError(
-                    "engram_ssd with DP>1 requires a node-local engram DP group")
-            # aclrtHostRegisterV2 需要设备上下文已初始化
-            torch.zeros(1, device=torch.device("npu", torch.npu.current_device()))
-            shared_planes = SSDPlanes(ssd_cfg.capacity(row_bytes), torch.device(
-                "npu", torch.npu.current_device()), group=dp_group, codes_dtype=codes_dtype)
-            rollback.callback(shared_planes.close)
-            if dp_group.rank_in_group == 0:
-                cpu_base = ssd_cfg.io_cpu_list[0] if ssd_cfg.io_cpu_list else -1
-                shared_engine = SSDFillEngine(
-                    ssd_cfg.table_paths,
-                    layer_rows=[sp.logical_rows for sp in manifest.specs],
-                    layer_bases=[sp.packed_global_base for sp in manifest.specs],
-                    threads_per_disk=ssd_cfg.threads_per_disk,
-                    qd=ssd_cfg.queue_depth,
-                    io_nr=ssd_cfg.io_setup_events,
-                    cpu_base=cpu_base, row_bytes=row_bytes)
-                rollback.callback(shared_engine.close)
-                rebuild = ssd_cfg.rebuild_threshold or None
-                shared_cache = SSDRowCache(
-                    ssd_cfg.capacity(row_bytes),
-                    row_limit=max(manifest.total_logical_rows,
-                                  manifest.specs[-1].packed_global_base
-                                  + manifest.specs[-1].logical_rows),
-                    rebuild_threshold=rebuild)
-                rollback.callback(shared_cache.close)
-            hooks = None
-            if shared_cache is not None:
-                codes_np, scales_np = shared_planes.numpy_views()
-                hooks = LeaderCacheHooks(shared_cache, shared_engine,
-                                         codes_np, scales_np)
-            # The background thread can issue a collective during model forward.
-            # Keep its ordering independent of the ordinary DP CPU group.
-            cpu_group = (torch.distributed.new_group(ranks=dp_group.ranks, backend="gloo",
-                                                     use_local_synchronization=True)
-                         if layerwise else None)
-            protocol = EngramSSDProtocol(
-                dp_group, epoch_fn=ProtocolEpoch.current,
-                timeout_s=300.0, leader_hooks=hooks, cpu_group=cpu_group,
-                layered_inline_rows=(LAYERED_DECODE_INLINE_ROWS
-                                     if self._engram_layerwise_decode_graph else 0))
-        self.engram_ssd_runtime = EngramSSDRuntime(
-            ssd_cfg, manifest,
-            device=torch.device("npu", torch.npu.current_device()),
-            num_layers=len(config.engram_layer_ids),
-            total_hash_cols=n_hash_cols,
-            col_start=tp_rank * part_cols,
-            col_count=part_cols,
-            max_tokens=max_tokens,
-            tp_size=tp_size,
-            planes=shared_planes, engine=shared_engine,
-            cache=shared_cache, protocol=protocol,
+            if dtype == torch.float8_e4m3fn and not get_current_hardware_profile().supports(HardwareCapability.ENGRAM_MXFP8):
+                raise ValueError("FP8 Engram SSD tables require native MXFP8 hardware support")
+            expected[layer] = {"rows": rows, "codes_dtype": "I8" if dtype == torch.int8 else "F8_E4M3",
+                               "codes_dim": self.config.engram_head_dim, "scale_dtype": "F8_E8M0"}
+        manifest = SSDManifest.load(cfg.manifest, {"version": cfg.artifact_version, "layers": expected}, cfg.table_paths)
+        tp_size = get_tensor_model_parallel_world_size()
+        if columns % tp_size:
+            raise ValueError(f"Engram SSD hash columns {columns} do not divide the active TP group of {tp_size}")
+        part_cols = columns // tp_size
+        tp_rank = get_tensor_model_parallel_rank()
+        parallel = vllm_config.parallel_config
+        pcp_size = parallel.prefill_context_parallel_size
+        dp_local = parallel.data_parallel_size_local
+        dp_rank = parallel.data_parallel_rank_local
+        if dp_rank is None:
+            dp_rank = parallel.data_parallel_rank % dp_local
+        pcp_rank = get_pcp_group().rank_in_group if pcp_size > 1 else 0
+        can_prefetch = tp_size == 1 and parallel.decode_context_parallel_size == 1
+        if cfg.prefill_lookahead and not can_prefetch:
+            raise ValueError("Engram SSD next-chunk prefetch requires TP=PP=DCP=1")
+        cfg = replace(cfg, prefill_lookahead=can_prefetch and cfg.prefill_lookahead is not False)
+        demand_rows, prefetch_rows = shared_bank_rows(vllm_config, columns, cfg.prefill_lookahead)
+        peers = dp_local * pcp_size
+        self._engram_layerwise_decode_graph = tp_size == 1 and not vllm_config.model_config.enforce_eager
+        self.engram_ssd_runtime = UnifiedEngramSSDRuntime(
+            cfg, manifest, device=torch.device("npu", torch.npu.current_device()),
+            num_layers=len(layers), total_hash_cols=columns, col_start=tp_rank * part_cols,
+            col_count=part_cols, max_tokens=demand_rows // part_cols, tp_size=tp_size,
+            prefill_max_tokens=prefetch_rows // part_cols,
+            local_rank=(dp_rank * pcp_size + pcp_rank) * tp_size + tp_rank, local_world_size=peers * tp_size,
+            group=get_engram_dp_group(), epoch_fn=ProtocolEpoch.current if peers > 1 else None,
         )
         rollback.callback(self.engram_ssd_runtime.close)
-        for slot, (layer_id, rows) in enumerate(
-                zip(config.engram_layer_ids, config.engram_num_embeddings)):
-            head_sizes = tuple(size for order in self.engram_layout.primes[slot]
-                               for size in order)
-            self.layers[layer_id].engram.embed_tokens = AscendSSDEngramEmbedding(
-                rows, config.engram_head_dim, head_sizes, slot,
-                tp_size=tp_size, head_start=tp_rank * part_cols,
-                part_n_hash_cols=part_cols)
+        for slot, (layer, rows) in enumerate(zip(layers, sizes)):
+            head_sizes = tuple(size for order in self.engram_layout.primes[slot] for size in order)
+            self.layers[layer].engram.embed_tokens = AscendSSDEngramEmbedding(
+                rows, self.config.engram_head_dim, head_sizes, slot, tp_size=tp_size,
+                head_start=tp_rank * part_cols, part_n_hash_cols=part_cols,
+            )
 
     def prepare_engram(
         self,
@@ -1798,7 +1691,6 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
         mask_output_buffer=None,
         mask_ready_event=None,
         valid_token_count=None,
-        retire_after_gather=False,
         skip_layerwise=False,
     ):
         """Hash on device with upstream NgramHashState, then look up head shards.
@@ -1836,7 +1728,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
         # history update (upstream's dummy_hashes branch). Sharing has no
         # per-step collectives, so it opts out.
         participates = hashing or (
-            self.engram_hash is not None and not self.engram_dp_shared_memory and get_engram_dp_size() > 1
+            self.engram_ssd_runtime is None and self.engram_hash is not None
+            and not self.engram_dp_shared_memory and get_engram_dp_size() > 1
         )
         hashes = None
         mask = torch.empty(0, dtype=torch.bool, device=device)
@@ -1859,7 +1752,9 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                 # FULL replay has a static token bucket. Request padding and
                 # idle DP steps must not read real table entries. This device
                 # count changes on replay; never specialize on capture dummy.
-                dead = dead | (torch.arange(input_ids.shape[0], device=device) >= valid_token_count)
+                invalid = torch.arange(input_ids.shape[0], device=device) >= valid_token_count
+                input_ids = input_ids.masked_fill(invalid, 0)
+                dead = dead | invalid
             # Publish the keep mask before hashing and table communication.
             mask = ~dead
             if token_indices is not None:
@@ -1890,45 +1785,22 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
         lookups = {}
         layer_ids = self.local_engram_layer_ids
         tables = [self.layers[layer_id].engram.embed_tokens for layer_id in layer_ids]
-        if self.engram_ssd_runtime is not None:
-            # Prepare SSD rows outside the graph, with the same output shape as DDR.
-            layerwise_options = {"skip_layerwise": True} if skip_layerwise else {}
-            if hashes is None:
-                # dummy/idle 无 hash: 不触发 SSD IO, 输出固定零。
-                # DP 共享模式且协议已激活: 以空行加入本轮(P0-P4),
-                # 使 busy 对端的行轮次可完成(§10: idle rank 每步参加)。
-                rt = self.engram_ssd_runtime
-                if (rt.protocol is not None and rt.protocol.epoch_fn() >= 1
-                        and not torch.npu.is_current_stream_capturing()):
-                    rt.prepare_idle(**layerwise_options)
-                for layer_id in config.engram_layer_ids:
-                    if output_buffers is None:
-                        lookups[layer_id] = torch.empty(
-                            (0, tables[0].n_hash_cols * tables[0].dim),
-                            dtype=torch.bfloat16, device=device)
-                    else:
-                        output_buffers[layer_id][:output_tokens].zero_()
-                        lookups[layer_id] = output_buffers[layer_id]
-                    if ready_events is not None:
-                        ready_events[layer_id].record(torch.npu.current_stream())
-                if layered and mask_ready_event is not None:
-                    # On an idle rank this event also covers zeroing its lookup buffers.
-                    mask_ready_event.record(torch.npu.current_stream())
-                return lookups, mask if mask_output_buffer is None else mask_output_buffer
-            rt = self.engram_ssd_runtime
-            token_mask = mask if mask_output_buffer is None else None
-            if layered:
+        rt = self.engram_ssd_runtime
+        if rt is not None and hashes is not None:
+            if rt.layerwise_active:
                 kwargs = {"output_buffers": output_buffers}
                 if output_buffers is not None:
                     for target in output_buffers.values():
                         target[hashes.shape[0]:output_tokens].zero_()
                 if ready_events is not None:
                     kwargs["graph_ready_events"] = ready_events
-                if retire_after_gather:
-                    kwargs["retire_after_gather"] = True
-                prepared = rt.prepare(hashes, token_mask, **kwargs)
+                prepared = rt.prepare(hashes, mask, **kwargs)
+                if skip_layerwise or output_buffers is None:
+                    # Direct callers and PIECEWISE replay have no layer waits.
+                    for layer in layer_ids:
+                        rt.consume_layer(layer)
             else:
-                prepared = rt.prepare(hashes, token_mask, **layerwise_options)
+                prepared = rt.prepare(hashes, mask)
             for layer_id in config.engram_layer_ids:
                 out = prepared.layer_outputs[layer_id]     # [T, part_cols, dim]
                 if get_tensor_model_parallel_world_size() > 1:
@@ -1938,7 +1810,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                     lookups[layer_id] = rows
                 else:
                     target = output_buffers[layer_id]
-                    if not layered:
+                    if not rt.layerwise_active:
                         target[: rows.shape[0]].copy_(rows)
                         target[rows.shape[0]:output_tokens].zero_()
                     lookups[layer_id] = target
@@ -1995,6 +1867,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                     # Rows include DP AllToAll, TP head gather and padding.
                     ready_events[layer_id].record(torch.npu.current_stream())
         else:
+            if rt is not None:
+                rt.prepare_idle()
             for layer_id, table in zip(layer_ids, tables):
                 if output_buffers is None:
                     lookups[layer_id] = torch.empty(
@@ -2007,6 +1881,9 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                     lookups[layer_id] = output_buffers[layer_id]
                 if ready_events is not None:
                     ready_events[layer_id].record(torch.npu.current_stream())
+            if layered and mask_ready_event is not None:
+                # On an idle SSD rank the mask event also covers clearing the lookup buffers.
+                mask_ready_event.record(torch.npu.current_stream())
         return lookups, mask if mask_output_buffer is None else mask_output_buffer
 
     def _can_overlap_engram_preparation(self) -> bool:
@@ -2104,19 +1981,25 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
 
     def retire_engram_lookups(self, *, reset_events=False):
         """Join preparation before input reuse, including skipped consumers."""
-        if self.engram_ssd_runtime is not None:
-            # gather 完成确认后释放租约; 失败(消费者状态不明)由 runtime poison。
-            self.engram_ssd_runtime.finish_execution(failed=reset_events)
-        if self.has_engram:
-            main = torch.npu.current_stream()
-            if self._engram_prepare_stream is not None:
-                main.wait_stream(self._engram_prepare_stream)
-            if reset_events:
-                # A failed forward may skip a captured wait/reset. Clear old
-                # records after joining, before the next producer reuses them.
-                for mask_ready, events in self._engram_graph_events.values():
-                    for event in (mask_ready, *events.values()):
-                        event.reset(main)
+        try:
+            if self.engram_ssd_runtime is not None:
+                self.engram_ssd_runtime.finish_execution(failed=reset_events)
+        except BaseException:
+            # An async producer can report its first failure at retirement
+            # after a partial FULL replay. Clear any unconsumed external signal.
+            reset_events = True
+            raise
+        finally:
+            if self.has_engram:
+                main = torch.npu.current_stream()
+                if self._engram_prepare_stream is not None and (reset_events or self.engram_ssd_runtime is None):
+                    # Unified SSD fences demand gathers and speculative input
+                    # reads itself. Leave the next chunk's SSD reads in flight.
+                    main.wait_stream(self._engram_prepare_stream)
+                if reset_events:
+                    for mask_ready, events in self._engram_graph_events.values():
+                        for event in (mask_ready, *events.values()):
+                            event.reset(main)
 
     def _get_engram_input_buffers(self):
         """Persistent capacity-sized lookup/mask buffers shared by all runs."""
@@ -2138,6 +2021,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                 },
                 torch.zeros(capacity, dtype=torch.bool, device=device),
             )
+            if getattr(self.engram_ssd_runtime, "layerwise_active", False):
+                self.engram_ssd_runtime.bind_outputs(*self._engram_input_buffers)
         return self._engram_input_buffers
 
     def _get_engram_external_events(self, key, *, prime):
@@ -2159,7 +2044,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
             # steps record after writing the same buffers.
             for event in (events[0], *events[1].values()):
                 event.record(torch.npu.current_stream())
-        return events
+        mask, layers = events
+        return {"engram_mask_ready_event": mask, "engram_pending": layers, "engram_graph_events": True}
 
     def prime_engram_v2_graph_inputs(self, padded_tokens):
         """Capture-time binding for the V2 runner (outside any forward context).
@@ -2174,11 +2060,10 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
         buffers, mask_buffer = self._get_engram_input_buffers()
         result: dict[str, Any] = {"engram_lookups": buffers, "engram_mask": mask_buffer}
         layerwise_graph = getattr(self, "_engram_layerwise_decode_graph", False)
-        if self._engram_overlap_enabled or layerwise_graph or getattr(self.engram_ssd_runtime, "layerwise_overlap", False):
+        if (self.engram_ssd_runtime is None and self._engram_overlap_enabled) or layerwise_graph:
             # A captured wait can consume a stale priming signal on the first
             # replay. SSD records its ExternalEvents only when data is ready.
-            mask_ready, events = self._get_engram_external_events(padded_tokens, prime=not layerwise_graph)
-            result.update(engram_pending=events, engram_mask_ready_event=mask_ready, engram_graph_events=True)
+            result.update(self._get_engram_external_events(padded_tokens, prime=not layerwise_graph))
         return result
 
     def prepare_engram_inputs(
@@ -2196,25 +2081,19 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
         cg_mode=None,
         prefill_key=None,
         prefill_next=None,
+        valid_token_count=None,
     ):
-        """Prepare fixed rows on main or publish them from one auxiliary stream.
+        """Prepare rank-local SSD work early and context-dependent lookups at model entry.
 
-        Dispatch keys off the forward context: the V1 runner calls this inside
-        the forward, so capture (already done by
-        ``prepare_engram_graph_inputs``) and the overlap check read the
-        context. The V2 state defers lookup until the forward context exists and
-        passes ``cg_mode`` explicitly: FULL steps reuse bucket-keyed ExternalEvents,
-        NONE steps get per-step plain events, unknown/other modes stay
-        synchronous because compiled regions must not trace stream control
-        ops. ``slot_mapping``/``block_table`` stay ``None`` under the V2
-        runner, whose hashing is slotless.
+        FULL reuses capture-bucket events. Eager execution waits per layer, while
+        compiled modes without recorded events complete the lookup synchronously.
         """
         runtime = getattr(self, "engram_ssd_runtime", None)
         if getattr(runtime, "prefill_lookahead", False):
-            prefetched = runtime.take_prefill(prefill_key)
+            prefetched = runtime.take_prefill(prefill_key, wants_prefetch=prefill_next is not None)
             if prefetched is not None:
                 self._queue_engram_prefill(prefill_next, positions.device)
-                return prefetched
+                return dict(prefetched, engram_eager_waits=True)
         graph_inputs = self.prepare_engram_graph_inputs(padded_tokens, prime=False)
         if not graph_inputs["engram_lookups"]:
             return graph_inputs
@@ -2222,35 +2101,24 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
         output_tokens = num_tokens if padded_tokens is None else padded_tokens
         if not num_tokens <= output_tokens <= self._engram_max_tokens:
             raise ValueError("Engram token count exceeds the output buffer capacity")
-        if cg_mode is None and is_forward_context_available():
-            # V1: the context decided above (capture registered ExternalEvents
-            # under the batch descriptor).
-            overlap = self._can_overlap_engram_preparation()
+        supports_waits = cg_mode in (CUDAGraphMode.NONE, CUDAGraphMode.FULL)
+        skip_layerwise = runtime is not None and not supports_waits
+        layered = supports_waits and getattr(runtime, "layerwise_active", False)
+        if runtime is None:
+            # V1 derives the mode from the current forward context. V2 passes it explicitly.
+            overlap = (self._can_overlap_engram_preparation() if cg_mode is None and is_forward_context_available()
+                       else supports_waits and self._engram_overlap_enabled)
         else:
-            # V2 passes the step mode explicitly and retains capture bucket
-            # event keys after entering the forward context. None
-            # means unknown, which stays synchronous.
-            overlap = cg_mode in (CUDAGraphMode.NONE, CUDAGraphMode.FULL) and self._engram_overlap_enabled
-        # Non-FULL steps can enter the compiled model without graph events.
-        skip_layerwise = (getattr(self, "_engram_layerwise_decode_graph", False)
-                          and cg_mode != CUDAGraphMode.FULL)
-        overlap = overlap and not skip_layerwise
-        layered = not skip_layerwise and getattr(runtime, "layerwise_active", False)
-        layerwise_full = cg_mode == CUDAGraphMode.FULL and getattr(runtime, "layerwise_overlap", False)
-        if cg_mode == CUDAGraphMode.FULL and (overlap or layerwise_full):
-            # The capture and every replay must refer to the same events.
+            overlap = layered
+        if cg_mode == CUDAGraphMode.FULL and (overlap or getattr(runtime, "layerwise_overlap", False)):
             overlap = True
-            mask_ready, events = self._get_engram_external_events(output_tokens, prime=False)
-            graph_inputs.update(engram_pending=events, engram_mask_ready_event=mask_ready, engram_graph_events=True)
-        if layered and "engram_pending" not in graph_inputs:
-            overlap = True
-            # Eager consumes the eventual per-layer events through Python.
-            graph_inputs["engram_mask_ready_event"] = torch.npu.Event()
+            graph_inputs.update(self._get_engram_external_events(output_tokens, prime=False))
         elif overlap and "engram_pending" not in graph_inputs:
-            graph_inputs.update(
-                engram_pending={layer: torch.npu.Event() for layer in self.local_engram_layer_ids},
-                engram_mask_ready_event=torch.npu.Event(),
-            )
+            graph_inputs["engram_mask_ready_event"] = torch.npu.Event()
+            if layered:
+                graph_inputs["engram_eager_waits"] = True
+            else:
+                graph_inputs["engram_pending"] = {layer: torch.npu.Event() for layer in self.local_engram_layer_ids}
         prepare = partial(
             self.prepare_engram,
             input_ids,
@@ -2261,13 +2129,13 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
             block_table,
             token_indices=token_indices,
             force_dummy=force_dummy,
+            valid_token_count=valid_token_count,
             output_buffers=graph_inputs["engram_lookups"],
             ready_events=graph_inputs.get("engram_pending"),
             output_tokens=output_tokens,
             mask_output_buffer=graph_inputs["engram_mask"],
             mask_ready_event=graph_inputs.get("engram_mask_ready_event"),
-            **({"retire_after_gather": True} if prefill_next is not None else {}),
-            **({"skip_layerwise": True} if skip_layerwise else {}),
+            skip_layerwise=skip_layerwise,
         )
         if not overlap:
             prepare()
@@ -2289,6 +2157,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                 slot_mapping,
                 block_table,
                 token_indices,
+                valid_token_count,
             ):
                 if isinstance(tensor, torch.Tensor) and tensor.device.type == "npu":
                     tensor.record_stream(stream)
@@ -2319,7 +2188,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
         try:
             with torch.inference_mode(), torch.npu.device(device), torch.npu.stream(stream):
                 stream.wait_event(inputs_ready)
-                _, _, start, end = chunk.key
+                _, _, start, end, _ = chunk.key
                 history = chunk.token_history
                 inputs = history[start:end]
                 positions = torch.arange(start, end, dtype=torch.int64, device=device)
@@ -2358,8 +2227,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
         if self._can_overlap_engram_preparation() and is_forward_context_available():
             context = get_forward_context()
             if context.cudagraph_runtime_mode == CUDAGraphMode.FULL:
-                mask_ready, events = self._get_engram_external_events(context.batch_descriptor, prime=prime)
-                result.update(engram_pending=events, engram_mask_ready_event=mask_ready, engram_graph_events=True)
+                result.update(self._get_engram_external_events(context.batch_descriptor, prime=prime))
         return result
 
     def forward(
@@ -2375,6 +2243,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
         lookback_token_ids=None,
         engram_mask_ready_event=None,
         engram_graph_capturing=False,
+        engram_eager_waits=False,
     ):
         use_sequence_parallel = getattr(self, "use_sequence_parallel", False)
         pp_group = get_pp_group()
@@ -2473,11 +2342,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                 # Graph captures keep lookup buffers at static capacity; the
                 # model's actual token dimension remains scheduler-dynamic.
                 # SP can copy rows, so shard only after this table is ready.
-                rt = getattr(self, "engram_ssd_runtime", None)
-                if (not getattr(self, "_engram_layerwise_decode_graph", False)
-                        and not engram_graph_events
-                        and getattr(rt, "layerwise_active", False)):
-                    rt.consume_layer(layer.layer_idx)
+                if engram_eager_waits:
+                    self.engram_ssd_runtime.consume_layer(layer.layer_idx)
                 lookup = lookups[layer.layer_idx]
                 if use_sequence_parallel:
                     lookup = sp_shard(lookup)
@@ -2643,34 +2509,8 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
     _DEFERRED_WEIGHT_MARKERS: tuple[str, ...] = ()
     _DEFERRED_WEIGHT_PREFIXES = ("aligner.", "vision.", "image_", "mtp.")
 
-    def prepare_engram_inputs(
-        self,
-        input_ids,
-        positions,
-        padded_tokens=None,
-        lookback_token_ids=None,
-        query_start_loc=None,
-        slot_mapping=None,
-        block_table=None,
-        *,
-        token_indices=None,
-        force_dummy=False,
-        cg_mode=None,
-        **prefill_options,
-    ):
-        return self.model.prepare_engram_inputs(
-            input_ids,
-            positions,
-            padded_tokens,
-            lookback_token_ids,
-            query_start_loc,
-            slot_mapping,
-            block_table,
-            token_indices=token_indices,
-            force_dummy=force_dummy,
-            cg_mode=cg_mode,
-            **prefill_options,
-        )
+    def prepare_engram_inputs(self, *args, **kwargs):
+        return self.model.prepare_engram_inputs(*args, **kwargs)
 
     def prepare_engram_graph_inputs(self, padded_tokens=None):
         return self.model.prepare_engram_graph_inputs(padded_tokens)
@@ -2680,6 +2520,10 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
 
     def retire_engram_lookups(self, *, reset_events=False):
         self.model.retire_engram_lookups(reset_events=reset_events)
+
+    @property
+    def engram_ssd_early_inputs(self) -> bool:
+        return self.model.engram_ssd_runtime is not None
 
     @property
     def engram_prefill_lookahead(self) -> bool:
@@ -2707,6 +2551,7 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
         engram_graph_events=False,
         lookback_token_ids=None,
         engram_mask_ready_event=None,
+        engram_eager_waits=False,
         engram_query_start_loc=None,
         engram_valid_token_count=None,
     ):
@@ -2728,10 +2573,12 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
             engram_graph_events
             and getattr(self.model, "_engram_layerwise_decode_graph", False)
             and torch.npu.is_current_stream_capturing()
+            and (not is_forward_context_available()
+                 or get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.PIECEWISE)
         )
         # The AOT backbone was compiled during warmup without stream waits.
         # Record these waits with the actual FULL graph.
-        backbone_forward = self.model.forward if engram_graph_capturing else self.model
+        backbone_forward = self.model.forward if engram_graph_capturing or engram_eager_waits else self.model
         return backbone_forward(
             input_ids,
             positions,
@@ -2744,6 +2591,7 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
             lookback_token_ids=lookback_token_ids,
             engram_mask_ready_event=engram_mask_ready_event,
             engram_graph_capturing=engram_graph_capturing,
+            engram_eager_waits=engram_eager_waits,
         )
 
     @property

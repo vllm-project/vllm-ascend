@@ -568,7 +568,7 @@ Validate correctness, quality and performance on the deployment hardware before 
 
 ## Engram SSD offload
 
-For a local DeepSeek V4.1 safetensors checkpoint with two INT8 Engram tables, add
+For a local DeepSeek V4.1 safetensors checkpoint with two INT8 or FP8 Engram tables, add
 `engram_ssd.path` to the service's existing additional configuration:
 
 ```bash
@@ -584,27 +584,82 @@ with the same checkpoint and directory reuse the completed artifact. Changing
 TP, PCP or cache size does not repack it. Keep the input and generated files
 unchanged during serving.
 
+In path mode the launcher resolves the packed file's backing block devices and
+NUMA nodes, then orders CPUs within the launcher's affinity mask, giving
+distinct physical cores priority. When sysfs provides no device locality it
+uses the allowed CPU topology. Calibration compares storage-local affinity and
+affinity spread across NUMA nodes when both placements are available.
+
+Each TP position has one host DDR cache and one SSD reader pool shared by its
+local DP and PCP ranks. Every participant publishes its per-layer requests,
+including an empty request from an idle rank. The reader waits for all
+participants, fills the missing rows and publishes completion. Each rank then
+gathers its own embeddings. A single rank follows the same protocol.
+
+On the first launch for a packed table, layout and workload, the launcher
+measures a single-layer fill in each TP group, running groups concurrently.
+The Prefill size uses the PCP-local chunk bound. Decode uses complete sequences
+at the configured speculative depth within the scheduler's sequence and token
+limits. Both include the group's DP and PCP participants and its share of the
+hash columns. These sizes describe launch capacities. Observed batch sizes can
+be smaller.
+
+The launcher times three samples per candidate and workload shape. It selects
+the lowest median Decode fill time among candidates whose Prefill median is
+within 25% of the fastest Prefill result. If no complete Decode sequence fits,
+it selects the fastest Prefill candidate. It stores the topology, row counts,
+timings and selected settings under
+`<path>/io-calibration/<fingerprint>.json`. A sibling lock serializes first
+starts for the same fingerprint. Matching launches reuse the selection.
+Changing calibration inputs can generate another record for the same table.
+
+The default whole-node budget is 20,000,000,000 bytes. To change it, set
+`engram_ssd.host_memory_bytes`. The launcher divides the budget across TP groups and
+sizes each group from the packed row width, its participants, scheduler and
+graph capacities, lookahead settings, and selected reader configuration.
+The budget covers resident rows, spill and forced-read scratch, directory
+and publication buffers, pinned inputs and slot IDs on every participant,
+per-rank planning arrays, merged requests, direct-read buffers and AIO rings.
+All remaining capacity goes to resident rows in multiples of 64 across the two
+layers' shards. The startup log reports slots, resident payload bytes, percentage
+of the group budget and the memory used by each component. The percentage
+measures the share of the host budget devoted to resident row values.
+
 | Option in `engram_ssd` | Default | Use |
 | --- | --- | --- |
-| `host_memory_bytes` | 32,000,000,000 | Whole-service DDR budget for the Engram cache. The budget is divided among TP ranks. DP and PCP peers share each TP rank's cache on the same node. About five eighths of each share is row payload. The rest covers the directory, metadata, I/O buffers and rebuild peak. |
-| `threads_per_disk` | 8 | SSD read workers per disk in path mode. |
-| `queue_depth` | 1024 | Maximum outstanding reads per worker. |
-| `io_setup_events` | 1280 | AIO event capacity requested per worker. |
-| `io_cpu_list` | Empty | Optional consecutive CPU IDs for read workers. By default, workers use the inherited CPU affinity. |
-| `layerwise_overlap` | Automatic | Allow each Engram layer to begin its UVA gather as soon as its SSD fill completes. Enabled for eager or `FULL_DECODE_ONLY` with TP1, PP1, ordered layers and enough shared DP or PCP cache slots for the full group's batch. Set to `false` to disable. |
-| `prefill_lookahead` | Automatic | Prefetch the next chunk of a single prompt while the current chunk runs. Enabled with layerwise overlap in eager mode with TP1, DP1, DCP1 and PCP greater than one. Changed batch boundaries fall back to demand lookup. Set to `false` to disable. |
+| `cache_mode` | `"shared_wait_all"` | Optional compatibility field. The shared cache uses the wait-all protocol. |
+| `force_full_read` | `false` | Benchmark mode. Read every valid row occurrence from SSD in input order, including hits and duplicates. Directory lookup, deduplication, slot assignment, layer publication and prefill lookahead still run. Masked positions issue zero reads. |
+| `host_memory_bytes` | 20,000,000,000 | Whole-node host cache budget in decimal bytes for path mode. Each TP position receives an equal share. |
+| `threads_per_disk` | Calibrated in path mode | Persistent reader threads per disk in each reader pool. Set this to fix the thread count across candidates. |
+| `queue_depth` | Calibrated in path mode | Maximum outstanding reads per reader. An explicit value fixes the depth across candidates. |
+| `io_setup_events` | At least 256 in path mode | AIO event slots per reader. When omitted, path mode raises this to cover the chosen queue depth. An explicit value must cover an explicit queue depth. |
+| `io_cpu_list` | Automatic in path mode | Node-wide distinct CPU IDs in reader-pool, disk and thread order. Pools follow TP position order. An explicit empty list inherits process affinity. |
+| `layerwise_overlap` | Automatic | TP1 publishes each layer independently. Omit the option for automatic topology selection. Explicit `true` requires TP1. |
+| `prefill_lookahead` | Automatic | On supported TP1 eager prompt steps, prefetch an eligible next chunk into the second bank. Set to `false` to disable this optimization. |
 
-`host_memory_bytes` covers the Engram cache's host allocations. Leave additional
-DDR for the rest of the service and check the container memory limit. The
-path interface configures CPU offload and enables shared host memory for
-DP or PCP groups. Use PP1, DCP1, and a single node for the group. TP must
-divide the number of Engram hash columns. EPLB, elastic EP, sleep mode,
-microbatching and `shared_engram` are incompatible with this backend.
+Setting all three of `threads_per_disk`, `queue_depth` and `io_cpu_list`
+bypasses calibration. The explicit manifest interface retains its defaults of
+two threads, queue depth 128, 256 AIO event slots, and inherited CPU affinity.
 
-For an existing packed table, the explicit configuration accepts
-`enabled: true`, `manifest`, `artifact_version`, `table_paths` and
-`total_host_budget_bytes` (per TP owner), with `cache_payload_bytes` as
-part of that budget. Select `--load-format ascend_engram_ssd` and set
-`engram_config.cpu_offload=true`. Set `engram_config.dp_shared_memory=true`
-when using a DP or PCP group. Use either these explicit fields or the
-path interface.
+Leave additional DDR for the model process, pinned allocator, libraries and
+operating system. The runtime rejects configurations exceeding 500,000,000 bytes per worker
+for its Engram device outputs and staging tensors. Model weights and KV cache
+have their own capacity settings. The SSD
+configuration supports PP1, DCP1 and a single host. TP must divide the Engram
+hash columns. Disable EPLB, elastic EP, sleep mode, microbatching and
+`shared_engram` for SSD offload.
+
+To reuse an existing packed table, select `--load-format ascend_engram_ssd` and
+`--engram-config '{"cpu_offload":true,"dp_shared_memory":false}'`. In
+`engram_ssd`, set `enabled`, `manifest`, `artifact_version`, `table_paths` and
+`total_host_budget_bytes`. The optional `cache_payload_bytes` and required
+`total_host_budget_bytes` apply to all DP/PCP participants at one TP
+position. The optional `cache_payload_bytes` caps the combined resident and
+scratch plane payload. By default the group sizes its resident cache from the
+remaining host budget. A single path
+names the complete table. In a two-disk setup the second path names the exact
+second-layer slice. Path-mode and explicit artifact options are mutually exclusive.
+
+Launch scripts that pin I/O workers must supply a CPU slice for every reader
+pool or omit the list. Remove `cache_mode: private`, `layerwise_overlap: false`, a nonzero
+`rebuild_threshold`, and experimental forced-read settings when migrating.

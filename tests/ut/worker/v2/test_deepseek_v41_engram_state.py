@@ -226,3 +226,78 @@ def test_full_graph_replay_metadata_is_padded_and_inactive_without_replay(monkey
     assert state._replay_start.gpu.shape == (8,)
     assert torch.count_nonzero(state._replay_start.gpu) == 0
     assert captured["model_specific_attn_metadata"] is None
+
+
+@pytest.mark.parametrize("mode", [CUDAGraphMode.NONE, CUDAGraphMode.FULL])
+def test_ssd_starts_once_with_real_global_inputs_and_local_rows(state, mode, monkeypatch):
+    state.model.engram_ssd_early_inputs = True
+    global_batch = batch()
+    # Sampled and speculative tokens in the target input buffer can differ
+    # from the persistent request history at the same positions.
+    global_batch.input_ids[:3] = torch.tensor([41, 43, 47])
+    global_batch.num_admitted_draft_tokens = torch.tensor([1])
+    local = SimpleNamespace(num_tokens_after_padding=4, is_dummy=False)
+    local_rows = torch.tensor([2, 0])
+    state.pcp_manager = SimpleNamespace(global_batch=global_batch, engram_local_token_indices=lambda _: local_rows)
+    reqs = SimpleNamespace(
+        all_token_ids=SimpleNamespace(gpu=torch.arange(32).reshape(4, 8)),
+        num_computed_tokens=SimpleNamespace(gpu=torch.tensor([5, 0, 2, 0])),
+    )
+    launch = Mock()
+    kernel = Mock()
+    kernel.__getitem__ = Mock(return_value=launch)
+    monkeypatch.setattr(engram_lookback, "_gather_lookback_kernel", kernel)
+    monkeypatch.setattr(deepseek_v41, "triton", SimpleNamespace(next_power_of_2=lambda n: 4))
+
+    state.start_ssd_inputs(local, reqs, mode)
+    prepared = state.model.prepare_engram_inputs.call_args.kwargs
+    assert prepared["input_ids"].tolist() == [41, 43, 47]
+    assert prepared["query_start_loc"].tolist() == [0, 1, 3]
+    assert prepared["valid_token_count"].tolist() == [3]
+    assert prepared["token_indices"] is local_rows
+    assert prepared["padded_tokens"] == 4
+    assert prepared["cg_mode"] == mode
+    assert launch.call_args.args[1] is global_batch.idx_mapping
+    assert launch.call_args.args[2] is reqs.num_computed_tokens.gpu
+    inputs = state.prepare_engram_inputs(local, reqs)
+    assert inputs["engram_lookups"] is state.model.buffers_for_graph["engram_lookups"]
+    state.model(**inputs)
+    state.prepare_engram()
+    state.model.prepare_engram_inputs.assert_called_once()
+
+
+def test_prefill_lookahead_key_validates_shape_and_phase(state):
+    state._cg_mode = CUDAGraphMode.NONE
+    request = SimpleNamespace(
+        num_reqs=1, num_draft_tokens=0, is_prefilling_np=[True], idx_mapping_np=[2],
+        num_computed_tokens_np=[0], num_computed_prefill_tokens_np=[0],
+        num_scheduled_tokens=[3], req_ids=["p"], prefill_runs_as_decode_np=[False],
+    )
+    reqs = SimpleNamespace(
+        all_token_ids=SimpleNamespace(gpu=torch.arange(32).reshape(4, 8)),
+        prompt_len=SimpleNamespace(np=[0, 0, 7, 0]),
+    )
+    key, nxt = state._plan_prefill_lookahead(request, reqs, False, 3)
+    assert key == ("p", 0, 0, 3, 3)
+    assert nxt.key == ("p", 0, 3, 6, 3)
+    assert nxt.segments == (slice(0, 3),)
+    request.num_computed_tokens_np = request.num_computed_prefill_tokens_np = [3]
+    padded_key, _ = state._plan_prefill_lookahead(request, reqs, False, 8)
+    assert padded_key != nxt.key
+    request.prefill_runs_as_decode_np = [True]
+    assert state._plan_prefill_lookahead(request, reqs, False, 3) == (None, None)
+    request.prefill_runs_as_decode_np = [False]
+    request.num_draft_tokens = 2
+    assert state._plan_prefill_lookahead(request, reqs, False, 3) == (None, None)
+
+
+def test_early_ssd_dummy_uses_local_empty_history(state):
+    state.model.engram_ssd_early_inputs = True
+    state.pcp_manager = Mock()
+    state.pcp_manager.engram_local_token_indices.side_effect = AssertionError("dummy has no PCP permutation")
+    idle = batch()
+    idle.is_dummy = True
+    state.start_ssd_inputs(idle, None, CUDAGraphMode.NONE)
+    assert state.model.prepare_engram_inputs.call_args.kwargs["force_dummy"]
+    assert state.model.prepare_engram_inputs.call_args.kwargs["token_indices"] is None
+    assert state.prepare_engram_inputs(idle, None)["engram_lookups"] is state.model.buffers_for_graph["engram_lookups"]

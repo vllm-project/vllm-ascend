@@ -1,890 +1,458 @@
-/*
- * Engram SSD miss fill with Linux native AIO.
- *
- * A batch succeeds when every exact-length completion has been validated and
- * its row copied into the destination planes. On failure, drain pending
- * requests before returning. A batch generation disambiguates late events.
- */
-
+/* SPDX-License-Identifier: Apache-2.0 */
+/* Persistent O_DIRECT readers for the packed Engram rows. Each worker has its
+ * own open file description, AIO context, and aligned queue of staging buffers. */
 #define _GNU_SOURCE
+#include "ssd_fill.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/aio_abi.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <stdint.h>
-#include <stdarg.h>
-#include <unistd.h>
-#include <fcntl.h>
-#include <pthread.h>
-#include <time.h>
-#include <errno.h>
-#include <linux/aio_abi.h>
 #include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
 
-/* ---------- ABI 常量与错误码 ---------- */
-
-#define SSDF_BLK 4096
-#define SSDF_BMAX 16384          /* 最大 extent(prefill 合并读, 4K 对齐) */
-#define SSDF_BUFSZ SSDF_BMAX     /* 槽缓冲: 统一按最大 extent 分配 */
-#define SSDF_STRADDLE 8192       /* 跨块行精确读宽(2 块), 不随 BUFSZ 变化 */
-#define SSDF_ROW_BYTES 288
-#define SSDF_SLOT_SHIFT 21       /* aio_data 低 21 位 = buffer slot(QD 至 2M) */
-#define SSDF_MAX_INTERVALS 4     /* 有效逻辑行区间数 */
-#define SSDF_DRAIN_TIMEOUT_MS 200
-#define SSDF_STALL_POISON_MS 120000   /* 无进展 120s → poison */
-
-#define SSDF_OK 0
-#define SSDF_ERR_ARG 1          /* 参数非法(调用方) */
-#define SSDF_ERR_RANGE 2        /* id/slot 越界 */
-#define SSDF_ERR_IO 3           /* read 失败/短读/提交失败 */
-#define SSDF_ERR_DRAIN 4        /* 无法排空 → poison */
-#define SSDF_ERR_CLOSED 5
-#define SSDF_ERR_SETUP 6
-#define SSDF_ERR_POISON 7
+enum { BLOCK = 4096, BUFFER = 2 * BLOCK, CODE_BYTES = 256, SLOT_BITS = 21, MAX_LAYERS = 4 };
+enum { OK, BAD_ARG, RANGE, IO_ERROR, DRAIN_ERROR, CLOSED, SETUP, POISONED };
+enum { ROWS, REAPS, EVENTS, FAILS, STALE, PARTIAL, AGAIN, INTR, POISON, RESERVED, N_STATS };
 
 typedef struct {
-    int32_t code;
-    char detail[256];
-} ssdf_error;
-
-/* prefill 合并读(04 §8.4): Extent=一次对齐读, Scatter=extent 内行→槽位散写 */
-typedef struct {
-    int64_t offset;          /* 4KiB 对齐 extent 起点(首位避免填充) */
-    int32_t file_index;      /* dual: 0/1; 单盘必须 0 */
-    int32_t length;          /* 4096 的倍数, <= SSDF_BMAX */
-    int32_t scatter_begin;   /* scatter 数组起始下标 */
-    int32_t scatter_count;
-} ssdf_extent;
+    int64_t value[N_STATS];
+    double extract_ms, submit_ms;
+} Stats;
 
 typedef struct {
-    int32_t rel_offset;      /* extent 内行偏移(rel+288<=length) */
-    int32_t target_slot;     /* DDR 槽位 */
-} ssdf_scatter;
+    const uint64_t *ids;
+    const int32_t *slots;
+    uint8_t *codes, *scales;
+    int64_t n;
+    int mixed;  /* Mixed split-file batch only: skip rows belonging to the other file. */
+} Batch;
 
-_Static_assert(sizeof(ssdf_extent) == 24, "extent layout");
-_Static_assert(sizeof(ssdf_scatter) == 8, "scatter layout");
+typedef struct Pool Pool;
+typedef struct {
+    Pool *pool;
+    pthread_t thread;
+    int index, fd;
+    aio_context_t ctx;
+    struct iocb *iocbs, **pending;
+    struct io_event *events;
+    int *available;
+    int64_t *positions;
+    uint8_t *buffers;
+    uint64_t sequence;
+    Stats stats;
+} Worker;
 
-static void ssdf_set_err(ssdf_error *e, int32_t code, const char *fmt, ...) {
-    if (!e) return;
-    e->code = code;
-    va_list ap; va_start(ap, fmt);
-    vsnprintf(e->detail, sizeof(e->detail), fmt, ap);
-    va_end(ap);
+struct Pool {
+    pthread_mutex_t mutex;
+    pthread_cond_t go, done;
+    Worker *workers;
+    int threads, started, qd, width, running, stop;
+    uint64_t generation, file_base, file_end;
+    Batch batch;
+};
+
+typedef struct {
+    Pool pools[2];
+    int files, layers, poisoned;
+    uint64_t intervals[MAX_LAYERS * 2];
+    pthread_mutex_t mutex;  /* Serialize batches and snapshots of their statistics. */
+    Stats stats;
+} Reader;
+
+static int error(ssdf_error *err, int code, const char *format, ...) {
+    if (err) {
+        err->code = code;
+        va_list args;
+        va_start(args, format);
+        vsnprintf(err->detail, sizeof(err->detail), format, args);
+        va_end(args);
+    }
+    return code;
 }
 
 static double now_ms(void) {
-    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
-    return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000.0 + t.tv_nsec / 1e6;
 }
 
-static long sys_io_setup(unsigned nr, aio_context_t *c) {
-    return syscall(__NR_io_setup, nr, c);
+static void destroy_context(Worker *w) {
+    if (w->ctx) {
+        /* io_destroy waits for outstanding kernel writes to the staging slab. */
+        while (syscall(__NR_io_destroy, w->ctx) < 0 && errno == EINTR) {}
+        w->ctx = 0;
+    }
 }
 
-static long sys_io_submit(aio_context_t c, long nr, struct iocb **b) {
-    return syscall(__NR_io_submit, c, nr, b);
+static void read_rows(Worker *w) {
+    Pool *p = w->pool;
+    const Batch *b = &p->batch;
+    const int64_t chunk = b->n / p->threads + (b->n % p->threads != 0);
+    int64_t next = chunk * w->index;
+    const int64_t end = next + chunk < b->n ? next + chunk : b->n;
+    Stats *stats = &w->stats;
+    memset(stats, 0, sizeof(*stats));
+    if (next >= end) return;
+    int free_count = p->qd, head = 0, pending = 0, inflight = 0, failed = 0;
+    for (int i = 0; i < p->qd; ++i) w->available[i] = i;
+    double progress = now_ms();
+    while ((!failed && (next < end || pending)) || inflight) {
+        if (!pending && !failed) {
+            head = 0;
+            while (free_count && next < end) {
+                int64_t pos = next++;
+                uint64_t id = b->ids[pos];
+                if (b->mixed && (id < p->file_base || id >= p->file_end)) continue;
+                uint64_t offset = (id - p->file_base) * p->width;
+                int slot = w->available[--free_count];
+                struct iocb *io = &w->iocbs[slot];
+                io->aio_offset = (int64_t)(offset & ~(uint64_t)(BLOCK - 1));
+                io->aio_nbytes = offset % BLOCK + p->width > BLOCK ? BUFFER : BLOCK;
+                io->aio_data = (++w->sequence << SLOT_BITS) | (unsigned)slot;
+                w->positions[slot] = pos;
+                w->pending[pending++] = io;
+            }
+        }
+        if (pending && !failed) {
+            double start = now_ms();
+            long n = syscall(__NR_io_submit, w->ctx, pending, w->pending + head);
+            int saved_errno = errno;
+            stats->submit_ms += now_ms() - start;
+            if (n > 0) {
+                if (n < pending) ++stats->value[PARTIAL];
+                head += (int)n;
+                pending -= (int)n;
+                inflight += (int)n;
+                progress = now_ms();
+            } else if (n == 0 || saved_errno == EAGAIN) {
+                ++stats->value[AGAIN];
+            } else if (saved_errno == EINTR) {
+                ++stats->value[INTR];
+            } else {
+                failed = 1;
+            }
+        }
+        if (inflight) {
+            struct timespec timeout = {0, 200000000};
+            long n = syscall(__NR_io_getevents, w->ctx, 1L, (long)inflight, w->events, &timeout);
+            ++stats->value[REAPS];
+            if (n < 0 && errno != EINTR) goto poison;
+            if (n < 0) ++stats->value[INTR];
+            if (n > 0) stats->value[EVENTS] += n;
+            double start = now_ms();
+            for (long i = 0; i < n; ++i) {
+                struct io_event *event = &w->events[i];
+                unsigned slot = event->data & ((1U << SLOT_BITS) - 1);
+                if (slot >= (unsigned)p->qd || event->data != w->iocbs[slot].aio_data) {
+                    ++stats->value[STALE];
+                    continue;
+                }
+                struct iocb *io = &w->iocbs[slot];
+                if (event->res == (int64_t)io->aio_nbytes && !event->res2) {
+                    int64_t pos = w->positions[slot];
+                    size_t dest = (size_t)b->slots[pos], scale_bytes = p->width - CODE_BYTES;
+                    size_t offset = ((b->ids[pos] - p->file_base) * p->width) % BLOCK;
+                    const uint8_t *row = w->buffers + (size_t)slot * BUFFER + offset;
+                    memcpy(b->codes + dest * CODE_BYTES, row, CODE_BYTES);
+                    memcpy(b->scales + dest * scale_bytes, row + CODE_BYTES, scale_bytes);
+                    ++stats->value[ROWS];
+                } else {
+                    failed = 1;
+                }
+                io->aio_data = 0;
+                w->available[free_count++] = (int)slot;
+                --inflight;
+                progress = start;
+            }
+            stats->extract_ms += now_ms() - start;
+        } else if (pending && !failed) {
+            struct timespec backoff = {0, 100000};
+            nanosleep(&backoff, NULL);
+        }
+        if (now_ms() - progress > 120000) goto poison;
+    }
+    return;
+
+poison:
+    destroy_context(w);
+    stats->value[POISON] = 1;
 }
 
-static long sys_io_getevents(aio_context_t c, long mn, long mx,
-                             struct io_event *e, struct timespec *t) {
-    return syscall(__NR_io_getevents, c, mn, mx, e, t);
-}
-
-static long sys_io_destroy(aio_context_t c) { return syscall(__NR_io_destroy, c); }
-
-/* ---------- 请求与 worker ---------- */
-
-enum { REQ_IDLE = 0, REQ_SUBMITTED = 1, REQ_DONE = 2, REQ_FAILED = 3 };
-
-typedef struct {
-    int64_t k;            /* 批内请求下标 */
-    uint64_t gen;
-    uint32_t expected;    /* 期望字节数: 4096 或 8192 */
-    uint32_t row_off;     /* 行在块内偏移 */
-    int32_t target;       /* DDR 槽位 */
-    int32_t state;
-} ssdf_req;
-
-typedef struct Handle Handle;
-
-typedef struct {
-    int fd, qd, row_bytes, scale_bytes;
-    aio_context_t ctx;
-    int ctx_ready;
-    struct iocb *iocbs; struct iocb **pp; struct io_event *evs;
-    char *bufs; int *free_slots; ssdf_req *reqs;
-    int nfree;
-    /* 每批字段(fill 持 mu 写入后 broadcast) */
-    const uint64_t *ids; const int32_t *slots;
-    long begin, end;
-    uint8_t *codes, *scales;
-    /* read_extents 批字段 */
-    const ssdf_extent *ext; const ssdf_scatter *sct;
-    const int *ext_index;   /* 本 worker 处理的 extent 下标表 */
-    int ext_n;
-    int batch_kind;         /* 0=逐行 fill, 1=extent 合并读 */
-    /* 每批统计 */
-    long fails, ge_calls, ge_events, stale, partial_submits, eagain, eintr, cancelled;
-    long hard_errno;
-    int poisoned;
-    double extract_ms, submit_ms;
-} Worker;
-
-struct Handle {
-    pthread_mutex_t mu;            /* 保护 gen/jobs_left/shutdown 与批字段发布 */
-    pthread_cond_t go, done;
-    pthread_mutex_t fill_mu;       /* fill/close 串行化 */
-    int nthreads, jobs_left, shutdown, closed, poisoned;
-    uint64_t gen;                  /* 单调批代号, 从 1 开始 */
-    Worker *w; pthread_t *th;
-    int nthreads_started;
-    int fd_owned;
-    long fails, ge_calls, ge_events, stale, partial_submits, eagain, eintr;
-    long rows_total;
-    double extract_ms, submit_ms;
-    Handle *other;                 /* dual: 另一层 */
-    uint64_t base1;                /* dual: 第二文件全局行基址 */
-    uint64_t rows1, rows2;
-    uint64_t iv[2 * SSDF_MAX_INTERVALS];
-    int n_iv;
-    int row_bytes;
-};
-
-typedef struct { Worker *w; Handle *h; } WArg;
-
-static void worker_process(Worker *w, Handle *h, uint64_t gen);
-static void worker_process_extents(Worker *w, Handle *h, uint64_t gen);
-static void restore_free_from(Worker *w, struct iocb **pp, int beg, int m);
-void *worker_loop_main(void *arg);
-
-/* ---------- 打开/释放 ---------- */
-
-static void handle_free(Handle *h) {
-    if (!h) return;
-    if (h->w) {
-        for (int i = 0; i < h->nthreads; i++) {
-            Worker *w = &h->w[i];
-            if (w->ctx_ready) { sys_io_destroy(w->ctx); w->ctx_ready = 0; }
-            free(w->iocbs); free(w->pp); free(w->evs); free(w->bufs);
-            free(w->free_slots); free(w->reqs);
-        }
-        free(h->w); h->w = NULL;
+static void *worker_main(void *arg) {
+    Worker *w = arg;
+    Pool *p = w->pool;
+    uint64_t seen = 0;
+    pthread_mutex_lock(&p->mutex);
+    while (!p->stop) {
+        while (!p->stop && p->generation == seen) pthread_cond_wait(&p->go, &p->mutex);
+        if (p->stop) break;
+        seen = p->generation;
+        pthread_mutex_unlock(&p->mutex);
+        read_rows(w);
+        pthread_mutex_lock(&p->mutex);
+        if (!--p->running) pthread_cond_signal(&p->done);
     }
-    free(h->th); h->th = NULL;
-    if (h->fd_owned >= 0) { close(h->fd_owned); h->fd_owned = -1; }
-    pthread_mutex_destroy(&h->mu); pthread_mutex_destroy(&h->fill_mu);
-    pthread_cond_destroy(&h->go); pthread_cond_destroy(&h->done);
-    free(h);
-}
-
-static void *ssdf_open_iv(const char *path, int threads, int qd, int io_nr, int cpubase,
-                          const uint64_t *iv, int n_iv, int row_bytes, ssdf_error *err) {
-    if (!path || threads <= 0 || qd <= 0 || qd >= (1 << SSDF_SLOT_SHIFT) ||
-        io_nr <= 0 || n_iv <= 0 || n_iv > SSDF_MAX_INTERVALS ||
-        (row_bytes != 264 && row_bytes != SSDF_ROW_BYTES)) {
-        ssdf_set_err(err, SSDF_ERR_ARG, "bad open args: threads=%d qd=%d io_nr=%d n_iv=%d",
-                     threads, qd, io_nr, n_iv);
-        return NULL;
-    }
-    for (int i = 0; i < n_iv; i++)
-        if (iv[2 * i + 1] > UINT64_MAX / (uint64_t)row_bytes) {   /* 空区间(lo==hi)允许 */
-            ssdf_set_err(err, SSDF_ERR_ARG, "bad interval %d", i);
-            return NULL;
-        }
-    int fd = open(path, O_RDONLY | O_DIRECT);
-    if (fd < 0) {
-        ssdf_set_err(err, SSDF_ERR_SETUP, "open(%s) O_DIRECT failed: %s", path, strerror(errno));
-        return NULL;
-    }
-    Handle *h = calloc(1, sizeof(Handle));
-    if (!h) { close(fd); ssdf_set_err(err, SSDF_ERR_SETUP, "oom handle"); return NULL; }
-    h->fd_owned = fd;
-    h->nthreads = threads;
-    h->row_bytes = row_bytes;
-    pthread_mutex_init(&h->mu, NULL); pthread_mutex_init(&h->fill_mu, NULL);
-    pthread_cond_init(&h->go, NULL); pthread_cond_init(&h->done, NULL);
-    h->n_iv = n_iv;
-    memcpy(h->iv, iv, sizeof(uint64_t) * 2 * (size_t)n_iv);
-    h->w = calloc((size_t)threads, sizeof(Worker));
-    h->th = calloc((size_t)threads, sizeof(pthread_t));
-    if (!h->w || !h->th) { handle_free(h); ssdf_set_err(err, SSDF_ERR_SETUP, "oom workers"); return NULL; }
-
-    /* 同步 ready: 资源与 io_setup 全部在调用线程完成, 任一失败立即 unwind(无线程残留) */
-    for (int i = 0; i < threads; i++) {
-        Worker *w = &h->w[i];
-        w->fd = fd; w->qd = qd;
-        w->row_bytes = row_bytes; w->scale_bytes = row_bytes - 256;
-        w->iocbs = calloc((size_t)qd, sizeof(struct iocb));
-        w->pp = calloc((size_t)qd, sizeof(struct iocb *));
-        w->evs = calloc((size_t)qd, sizeof(struct io_event));
-        w->free_slots = calloc((size_t)qd, sizeof(int));
-        w->reqs = calloc((size_t)qd, sizeof(ssdf_req));
-        if (posix_memalign((void **)&w->bufs, SSDF_BLK, (size_t)qd * SSDF_BUFSZ) != 0) w->bufs = NULL;
-        if (!w->iocbs || !w->pp || !w->evs || !w->free_slots || !w->reqs || !w->bufs) {
-            ssdf_set_err(err, SSDF_ERR_SETUP, "worker %d alloc failed", i);
-            handle_free(h);
-            return NULL;
-        }
-        memset(w->bufs, 0xEE, (size_t)qd * SSDF_BUFSZ);
-        memset(&w->ctx, 0, sizeof(w->ctx));
-        if (sys_io_setup((unsigned)io_nr, &w->ctx) != 0) {
-            ssdf_set_err(err, SSDF_ERR_SETUP, "worker %d io_setup(%d) failed: %s",
-                         i, io_nr, strerror(errno));
-            handle_free(h);
-            return NULL;
-        }
-        w->ctx_ready = 1;
-    }
-    for (int i = 0; i < threads; i++) {
-        WArg *wa = malloc(sizeof(WArg));
-        if (!wa) { ssdf_set_err(err, SSDF_ERR_SETUP, "oom warg"); goto fail_threads; }
-        wa->w = &h->w[i]; wa->h = h;
-        if (pthread_create(&h->th[i], NULL, worker_loop_main, wa) != 0) {
-            free(wa);
-            ssdf_set_err(err, SSDF_ERR_SETUP, "pthread_create %d failed: %s", i, strerror(errno));
-            goto fail_threads;
-        }
-        h->nthreads_started++;
-        if (cpubase >= 0) {
-            cpu_set_t s; CPU_ZERO(&s); CPU_SET(cpubase + i, &s);
-            pthread_setaffinity_np(h->th[i], sizeof(s), &s);
-        }
-    }
-    return h;
-
-fail_threads:
-    pthread_mutex_lock(&h->mu);
-    h->shutdown = 1; h->gen++;
-    pthread_cond_broadcast(&h->go);
-    pthread_mutex_unlock(&h->mu);
-    for (int i = 0; i < h->nthreads_started; i++) pthread_join(h->th[i], NULL);
-    handle_free(h);
+    pthread_mutex_unlock(&p->mutex);
     return NULL;
 }
 
-/* ---------- worker 主循环 ---------- */
-
-void *worker_loop_main(void *arg) {
-    WArg *wa = (WArg *)arg;
-    Worker *w = wa->w; Handle *h = wa->h;
-    free(wa);
-    uint64_t mygen = 0;
-    pthread_mutex_lock(&h->mu);
-    for (;;) {
-        while (!h->shutdown && h->gen == mygen) pthread_cond_wait(&h->go, &h->mu);
-        if (h->shutdown) break;
-        mygen = h->gen;
-        pthread_mutex_unlock(&h->mu);
-        if (w->batch_kind == 1)
-            worker_process_extents(w, h, mygen);
-        else
-            worker_process(w, h, mygen);
-        pthread_mutex_lock(&h->mu);
-        h->fails += w->fails; w->fails = 0;
-        h->ge_calls += w->ge_calls; w->ge_calls = 0;
-        h->ge_events += w->ge_events; w->ge_events = 0;
-        h->stale += w->stale; w->stale = 0;
-        h->partial_submits += w->partial_submits; w->partial_submits = 0;
-        h->eagain += w->eagain; w->eagain = 0;
-        h->eintr += w->eintr; w->eintr = 0;
-        h->extract_ms += w->extract_ms; w->extract_ms = 0;
-        h->submit_ms += w->submit_ms; w->submit_ms = 0;
-        if (w->poisoned) h->poisoned = 1;
-        if (--h->jobs_left == 0) pthread_cond_signal(&h->done);
+static void close_pool(Pool *p) {
+    pthread_mutex_lock(&p->mutex);
+    p->stop = 1;
+    pthread_cond_broadcast(&p->go);
+    pthread_mutex_unlock(&p->mutex);
+    for (int i = 0; i < p->started; ++i) pthread_join(p->workers[i].thread, NULL);
+    for (int i = 0; p->workers && i < p->threads; ++i) {
+        Worker *w = &p->workers[i];
+        destroy_context(w);
+        if (w->fd >= 0) close(w->fd);
+        free(w->buffers);
+        free(w->iocbs);
+        free(w->pending);
+        free(w->events);
+        free(w->available);
+        free(w->positions);
     }
-    pthread_mutex_unlock(&h->mu);
-    return NULL;   /* io_destroy 与缓冲释放由 close 完成 */
+    free(p->workers);
+    pthread_cond_destroy(&p->done);
+    pthread_cond_destroy(&p->go);
+    pthread_mutex_destroy(&p->mutex);
 }
 
-/* ---------- 提交/完成核心 ---------- */
-
-static void build_iocb(Worker *w, int bslot, int64_t k, uint64_t gen) {
-    uint64_t off = w->ids[k] * (uint64_t)w->row_bytes;      /* id 已由 fill 校验 */
-    uint64_t blk = off / SSDF_BLK * SSDF_BLK;
-    uint32_t len = (off + w->row_bytes <= blk + SSDF_BLK) ? SSDF_BLK : SSDF_STRADDLE;
-    ssdf_req *r = &w->reqs[bslot];
-    r->k = k; r->gen = gen; r->expected = len; r->row_off = (uint32_t)(off % SSDF_BLK);
-    r->target = w->slots[k]; r->state = REQ_IDLE;
-    struct iocb *io = &w->iocbs[bslot];
-    memset(io, 0, sizeof(*io));
-    io->aio_data = (gen << SSDF_SLOT_SHIFT) | (uint64_t)bslot;
-    io->aio_lio_opcode = IOCB_CMD_PREAD;
-    io->aio_fildes = w->fd;
-    io->aio_buf = (uint64_t)(w->bufs + (size_t)bslot * SSDF_BUFSZ);
-    io->aio_nbytes = len;
-    io->aio_offset = (int64_t)blk;
+static int pin_worker(Worker *w, int cpu) {
+    if (cpu < 0 || cpu >= CPU_SETSIZE) return EINVAL;
+    cpu_set_t mask;
+    CPU_ZERO(&mask);
+    CPU_SET(cpu, &mask);
+    return pthread_setaffinity_np(w->thread, sizeof(mask), &mask);
 }
 
-static int bslot_of(struct iocb *io) {
-    return (int)(io->aio_data & ((1ULL << SSDF_SLOT_SHIFT) - 1));
-}
-
-/* 回滚 pp[beg..m): 未被内核接受, 槽位归还, 请求回 IDLE */
-static void restore_free_from(Worker *w, struct iocb **pp, int beg, int m) {
-    for (int i = beg; i < m; i++) {
-        int bslot = bslot_of(pp[i]);
-        w->reqs[bslot].state = REQ_IDLE;
-        w->free_slots[w->nfree++] = bslot;
+static int open_pool(Pool *p, const char *path, int threads, int qd, int io_nr, int cpu, int width) {
+    pthread_mutex_init(&p->mutex, NULL);
+    pthread_cond_init(&p->go, NULL);
+    pthread_cond_init(&p->done, NULL);
+    p->threads = threads;
+    p->qd = qd;
+    p->width = width;
+    p->workers = calloc(threads, sizeof(Worker));
+    if (!p->workers) return ENOMEM;
+    for (int i = 0; i < threads; ++i) p->workers[i].fd = -1;
+    char inode_path[64];
+    for (int i = 0; i < threads; ++i) {
+        Worker *w = &p->workers[i];
+        w->pool = p;
+        w->index = i;
+        /* Reopen the same inode even if its packed pathname is replaced. */
+        w->fd = open(i ? inode_path : path, O_DIRECT | O_RDONLY | O_CLOEXEC);
+        if (w->fd < 0) return errno;
+        if (!i) snprintf(inode_path, sizeof(inode_path), "/proc/self/fd/%d", w->fd);
+        w->iocbs = calloc(qd, sizeof(*w->iocbs));
+        w->pending = calloc(qd, sizeof(*w->pending));
+        w->events = calloc(qd, sizeof(*w->events));
+        w->available = calloc(qd, sizeof(*w->available));
+        w->positions = calloc(qd, sizeof(*w->positions));
+        if (!w->iocbs || !w->pending || !w->events || !w->available || !w->positions ||
+            posix_memalign((void **)&w->buffers, BLOCK, (size_t)qd * BUFFER)) return ENOMEM;
+        memset(w->buffers, 0, (size_t)qd * BUFFER);
+        for (int j = 0; j < qd; ++j) {
+            w->iocbs[j].aio_lio_opcode = IOCB_CMD_PREAD;
+            w->iocbs[j].aio_fildes = w->fd;
+            w->iocbs[j].aio_buf = (uintptr_t)(w->buffers + (size_t)j * BUFFER);
+        }
+        if (syscall(__NR_io_setup, (unsigned)io_nr, &w->ctx) < 0) return errno;
+        int rc = pthread_create(&w->thread, NULL, worker_main, w);
+        if (rc) return rc;
+        ++p->started;
+        if (cpu >= 0 && (rc = pin_worker(w, cpu + i))) return rc;
     }
-}
-
-static void worker_process(Worker *w, Handle *h, uint64_t gen) {
-    (void)h;
-    const long total = w->end - w->begin;
-    if (total <= 0) return;
-    w->fails = 0; w->ge_calls = 0; w->ge_events = 0; w->stale = 0;
-    w->partial_submits = 0; w->eagain = 0; w->eintr = 0; w->cancelled = 0;
-    w->hard_errno = 0; w->extract_ms = 0; w->submit_ms = 0;
-    w->nfree = 0;
-    for (int s = 0; s < w->qd; s++) { w->free_slots[w->nfree++] = s; w->reqs[s].state = REQ_IDLE; }
-
-    long next = w->begin;          /* 下一个未尝试提交的请求 */
-    long done_cnt = 0;             /* 已到达终态的请求数 */
-    int batch_failed = 0;
-    double last_progress = now_ms();
-    struct timespec ts = { SSDF_DRAIN_TIMEOUT_MS / 1000,
-                           (SSDF_DRAIN_TIMEOUT_MS % 1000) * 1000000L };
-
-    while (done_cnt < total) {
-        /* 1) 尽量提交 pending; 失败后不再提交新请求 */
-        if (!batch_failed && w->nfree > 0 && next < w->end) {
-            int m = 0;
-            while (w->nfree > 0 && next < w->end) {
-                int bslot = w->free_slots[--w->nfree];
-                build_iocb(w, bslot, next, gen);
-                w->pp[m++] = &w->iocbs[bslot];
-                next++;
-            }
-            double t0 = now_ms();
-            long sret = sys_io_submit(w->ctx, m, w->pp);
-            w->submit_ms += now_ms() - t0;
-            if (sret < 0) {
-                if (errno == EINTR) { w->eintr++; next -= m; restore_free_from(w, w->pp, 0, m); continue; }
-                if (errno == EAGAIN) { w->eagain++; next -= m; restore_free_from(w, w->pp, 0, m); goto reap; }
-                w->hard_errno = errno; batch_failed = 1;
-                next -= m; restore_free_from(w, w->pp, 0, m);
-            } else {
-                if (sret < m) w->partial_submits++;
-                /* 前缀 [0,sret) 已在飞: 标记 SUBMITTED; 其余回滚待补 */
-                for (long i = 0; i < sret; i++)
-                    w->reqs[bslot_of(w->pp[i])].state = REQ_SUBMITTED;
-                if (sret < m) { next -= (m - sret); restore_free_from(w, w->pp, (int)sret, m); }
-                last_progress = now_ms();
-            }
-        }
-        /* 2) 失败批: 取消全部未提交请求(无在飞, 无需归还) */
-        if (batch_failed) {
-            while (next < w->end) {
-                w->cancelled++; w->fails++;
-                next++; done_cnt++;
-                last_progress = now_ms();
-            }
-        }
-        /* 3) 全部终态则结束 */
-        if (done_cnt >= total) break;
-reap:
-        /* 4) 排空在飞 completion */
-        {
-            long n = sys_io_getevents(w->ctx, 1, w->qd, w->evs, &ts);
-            w->ge_calls++;
-            if (n > 0) { w->ge_events += n; last_progress = now_ms(); }
-            if (n < 0) {
-                if (errno == EINTR) { w->eintr++; continue; }
-                w->hard_errno = errno; w->poisoned = 1;
-                break;   /* 无法继续排空 → poison, fill 报错并封禁句柄 */
-            }
-            for (long i = 0; i < n; i++) {
-                struct io_event *ev = &w->evs[i];
-                uint64_t egen = ev->data >> SSDF_SLOT_SHIFT;
-                int bslot = (int)(ev->data & ((1ULL << SSDF_SLOT_SHIFT) - 1));
-                if (egen != gen || bslot >= w->qd || w->reqs[bslot].state != REQ_SUBMITTED) {
-                    w->stale++;          /* 旧代/异常事件: 丢弃, 不动 free list */
-                    continue;
-                }
-                ssdf_req *r = &w->reqs[bslot];
-                double te = now_ms();
-                if (ev->res == (long)r->expected && ev->res2 == 0) {
-                    const char *row = w->bufs + (size_t)bslot * SSDF_BUFSZ + r->row_off;
-                    memcpy(w->codes + (size_t)r->target * 256, row, 256);
-                    memcpy(w->scales + (size_t)r->target * w->scale_bytes, row + 256, w->scale_bytes);
-                    r->state = REQ_DONE;
-                } else {
-                    r->state = REQ_FAILED;
-                    w->fails++;          /* 短读/IO 错误: 整批失败 */
-                    batch_failed = 1;
-                }
-                w->extract_ms += now_ms() - te;
-                w->free_slots[w->nfree++] = bslot;
-                done_cnt++;
-            }
-            if (now_ms() - last_progress > SSDF_STALL_POISON_MS) {
-                w->poisoned = 1;
-                break;
-            }
-        }
-    }
-}
-
-/* ---------- prefill 合并读(04 §8.4) ----------
- * 每个 extent 一次对齐读; 完成后按 scatter 表散写行到槽位。
- * 与逐行路径共用: gen 校验、严格 res==expected、部分提交补齐、失败排空。
- */
-static void build_extent_iocb(Worker *w, int bslot, int k, uint64_t gen) {
-    const ssdf_extent *e = &w->ext[k];
-    ssdf_req *r = &w->reqs[bslot];
-    r->k = k; r->gen = gen; r->expected = (uint32_t)e->length;
-    r->row_off = 0; r->target = -1; r->state = REQ_IDLE;
-    struct iocb *io = &w->iocbs[bslot];
-    memset(io, 0, sizeof(*io));
-    io->aio_data = (gen << SSDF_SLOT_SHIFT) | (uint64_t)bslot;
-    io->aio_lio_opcode = IOCB_CMD_PREAD;
-    io->aio_fildes = w->fd;
-    io->aio_buf = (uint64_t)(w->bufs + (size_t)bslot * SSDF_BUFSZ);
-    io->aio_nbytes = (uint32_t)e->length;
-    io->aio_offset = e->offset;
-}
-
-static void worker_process_extents(Worker *w, Handle *h, uint64_t gen) {
-    (void)h;
-    const int total = w->ext_n;
-    if (total <= 0) return;
-    w->fails = 0; w->ge_calls = 0; w->ge_events = 0; w->stale = 0;
-    w->partial_submits = 0; w->eagain = 0; w->eintr = 0; w->cancelled = 0;
-    w->hard_errno = 0; w->extract_ms = 0; w->submit_ms = 0;
-    w->nfree = 0;
-    for (int s2 = 0; s2 < w->qd; s2++) { w->free_slots[w->nfree++] = s2; w->reqs[s2].state = REQ_IDLE; }
-
-    long next = 0, done_cnt = 0;
-    int batch_failed = 0;
-    double last_progress = now_ms();
-    struct timespec ts = { SSDF_DRAIN_TIMEOUT_MS / 1000,
-                           (SSDF_DRAIN_TIMEOUT_MS % 1000) * 1000000L };
-
-    while (done_cnt < total) {
-        if (!batch_failed && w->nfree > 0 && next < total) {
-            int m = 0;
-            while (w->nfree > 0 && next < total) {
-                int bslot = w->free_slots[--w->nfree];
-                build_extent_iocb(w, bslot, w->ext_index[next], gen);
-                w->pp[m++] = &w->iocbs[bslot];
-                next++;
-            }
-            double t0 = now_ms();
-            long sret = sys_io_submit(w->ctx, m, w->pp);
-            w->submit_ms += now_ms() - t0;
-            if (sret < 0) {
-                if (errno == EINTR) { w->eintr++; next -= m; restore_free_from(w, w->pp, 0, m); continue; }
-                if (errno == EAGAIN) { w->eagain++; next -= m; restore_free_from(w, w->pp, 0, m); goto reap2; }
-                w->hard_errno = errno; batch_failed = 1;
-                next -= m; restore_free_from(w, w->pp, 0, m);
-            } else {
-                if (sret < m) w->partial_submits++;
-                for (long i = 0; i < sret; i++)
-                    w->reqs[bslot_of(w->pp[i])].state = REQ_SUBMITTED;
-                if (sret < m) { next -= (m - sret); restore_free_from(w, w->pp, (int)sret, m); }
-                last_progress = now_ms();
-            }
-        }
-        if (batch_failed) {
-            while (next < total) { w->cancelled++; w->fails++; next++; done_cnt++; last_progress = now_ms(); }
-        }
-        if (done_cnt >= total) break;
-reap2:
-        {
-            long n = sys_io_getevents(w->ctx, 1, w->qd, w->evs, &ts);
-            w->ge_calls++;
-            if (n > 0) { w->ge_events += n; last_progress = now_ms(); }
-            if (n < 0) {
-                if (errno == EINTR) { w->eintr++; continue; }
-                w->hard_errno = errno; w->poisoned = 1;
-                break;
-            }
-            for (long i = 0; i < n; i++) {
-                struct io_event *ev = &w->evs[i];
-                uint64_t egen = ev->data >> SSDF_SLOT_SHIFT;
-                int bslot = (int)(ev->data & ((1ULL << SSDF_SLOT_SHIFT) - 1));
-                if (egen != gen || bslot >= w->qd || w->reqs[bslot].state != REQ_SUBMITTED) {
-                    w->stale++;
-                    continue;
-                }
-                ssdf_req *r = &w->reqs[bslot];
-                double te = now_ms();
-                if (ev->res == (long)r->expected && ev->res2 == 0) {
-                    const ssdf_extent *e = &w->ext[r->k];
-                    const char *base = w->bufs + (size_t)bslot * SSDF_BUFSZ;
-                    for (int32_t j = 0; j < e->scatter_count; j++) {
-                        const ssdf_scatter *sc = &w->sct[e->scatter_begin + j];
-                        const char *row = base + sc->rel_offset;
-                        memcpy(w->codes + (size_t)sc->target_slot * 256, row, 256);
-                        memcpy(w->scales + (size_t)sc->target_slot * w->scale_bytes, row + 256, w->scale_bytes);
-                    }
-                    r->state = REQ_DONE;
-                } else {
-                    r->state = REQ_FAILED;
-                    w->fails++;
-                    batch_failed = 1;
-                }
-                w->extract_ms += now_ms() - te;
-                w->free_slots[w->nfree++] = bslot;
-                done_cnt++;
-            }
-            if (now_ms() - last_progress > SSDF_STALL_POISON_MS) {
-                w->poisoned = 1;
-                break;
-            }
-        }
-    }
-}
-
-static void arm_extents(Handle *h, const ssdf_extent *ext, const ssdf_scatter *sct,
-                        int n, const int *idx, uint8_t *codes, uint8_t *scales) {
-    pthread_mutex_lock(&h->mu);
-    h->fails = 0; h->ge_calls = 0; h->ge_events = 0; h->stale = 0;
-    h->partial_submits = 0; h->eagain = 0; h->eintr = 0;
-    h->rows_total = n; h->extract_ms = 0; h->submit_ms = 0;
-    h->jobs_left = h->nthreads;
-    /* extent 均分到 worker; 空片也参与计数 */
-    long per = (n + h->nthreads - 1) / h->nthreads;
-    for (int i = 0; i < h->nthreads; i++) {
-        Worker *w = &h->w[i];
-        w->ext = ext; w->sct = sct; w->codes = codes; w->scales = scales;
-        w->begin = (long)i * per;
-        w->end = ((long)i + 1) * per > n ? n : ((long)i + 1) * per;
-        if (w->end < w->begin) w->end = w->begin;
-        w->ext_index = idx + w->begin;
-        w->ext_n = (int)(w->end - w->begin);
-        w->batch_kind = 1;
-    }
-    h->gen++;
-    pthread_cond_broadcast(&h->go);
-    pthread_mutex_unlock(&h->mu);
-}
-
-/* ---------- fill ---------- */
-
-static int id_in_intervals(Handle *h, uint64_t id) {
-    for (int i = 0; i < h->n_iv; i++)
-        if (id >= h->iv[2 * i] && id < h->iv[2 * i + 1]) return 1;
     return 0;
 }
 
-static void arm(Handle *h, const uint64_t *ids, const int32_t *slots, int64_t n,
-                uint8_t *codes, uint8_t *scales) {
-    pthread_mutex_lock(&h->mu);
-    h->fails = 0; h->ge_calls = 0; h->ge_events = 0; h->stale = 0;
-    h->partial_submits = 0; h->eagain = 0; h->eintr = 0;
-    h->rows_total = n; h->extract_ms = 0; h->submit_ms = 0;
-    h->jobs_left = h->nthreads;
-    long per = (n + h->nthreads - 1) / h->nthreads;
-    for (int i = 0; i < h->nthreads; i++) {
-        Worker *w = &h->w[i];
-        w->ids = ids; w->slots = slots; w->codes = codes; w->scales = scales;
-        w->begin = (long)i * per;
-        w->end = ((long)i + 1) * per > n ? n : ((long)i + 1) * per;
-        if (w->end < w->begin) w->end = w->begin;
-        w->batch_kind = 0;
-    }
-    h->gen++;
-    pthread_cond_broadcast(&h->go);
-    pthread_mutex_unlock(&h->mu);
+void ssdf_close(void *handle) {
+    Reader *r = handle;
+    if (!r) return;
+    pthread_mutex_lock(&r->mutex);
+    for (int i = 0; i < r->files; ++i) close_pool(&r->pools[i]);
+    pthread_mutex_unlock(&r->mutex);
+    pthread_mutex_destroy(&r->mutex);
+    free(r);
 }
 
-static void wait_done(Handle *h) {
-    pthread_mutex_lock(&h->mu);
-    while (h->jobs_left > 0) pthread_cond_wait(&h->done, &h->mu);
-    pthread_mutex_unlock(&h->mu);
-}
-
-int ssdf_read_extents(void *hv, const ssdf_extent *ext, int64_t n_ext,
-                      const ssdf_scatter *sct, int64_t n_sct,
-                      uint8_t *codes, uint8_t *scales, int64_t capacity,
-                      double *wall_ms, ssdf_error *err) {
-    Handle *h = (Handle *)hv;
-    if (!h) { ssdf_set_err(err, SSDF_ERR_ARG, "null handle"); return SSDF_ERR_ARG; }
-    if (n_ext < 0 || n_sct < 0) { ssdf_set_err(err, SSDF_ERR_ARG, "negative counts"); return SSDF_ERR_ARG; }
-    if (n_ext == 0) {
-        if (wall_ms) *wall_ms = 0;
-        return SSDF_OK;
-    }
-    if (!ext || !sct || !codes || !scales || capacity <= 0) {
-        ssdf_set_err(err, SSDF_ERR_ARG, "null pointers or capacity");
-        return SSDF_ERR_ARG;
-    }
-    pthread_mutex_lock(&h->fill_mu);
-    if (h->closed) { pthread_mutex_unlock(&h->fill_mu); ssdf_set_err(err, SSDF_ERR_CLOSED, "closed"); return SSDF_ERR_CLOSED; }
-    if (h->poisoned) { pthread_mutex_unlock(&h->fill_mu); ssdf_set_err(err, SSDF_ERR_POISON, "poisoned"); return SSDF_ERR_POISON; }
-    /* 校验: 对齐/长度/散写范围/文件索引/槽位 */
-    for (int64_t i = 0; i < n_ext; i++) {
-        const ssdf_extent *e = &ext[i];
-        if (e->offset < 0 || (e->offset % SSDF_BLK) != 0 ||
-            e->length <= 0 || (e->length % SSDF_BLK) != 0 || e->length > SSDF_BMAX) {
-            pthread_mutex_unlock(&h->fill_mu);
-            ssdf_set_err(err, SSDF_ERR_RANGE, "extent[%lld] not 4K-aligned/<=16K", (long long)i);
-            return SSDF_ERR_RANGE;
-        }
-        if (e->scatter_begin < 0 || e->scatter_count < 0 ||
-            (int64_t)e->scatter_begin + e->scatter_count > n_sct) {
-            pthread_mutex_unlock(&h->fill_mu);
-            ssdf_set_err(err, SSDF_ERR_RANGE, "extent[%lld] scatter range oob", (long long)i);
-            return SSDF_ERR_RANGE;
-        }
-        if (!h->other && e->file_index != 0) {
-            pthread_mutex_unlock(&h->fill_mu);
-            ssdf_set_err(err, SSDF_ERR_RANGE, "extent[%lld] file_index!=0 on single-disk", (long long)i);
-            return SSDF_ERR_RANGE;
-        }
-        if (h->other && e->file_index != 0 && e->file_index != 1) {
-            pthread_mutex_unlock(&h->fill_mu);
-            ssdf_set_err(err, SSDF_ERR_RANGE, "extent[%lld] bad file_index", (long long)i);
-            return SSDF_ERR_RANGE;
-        }
-        for (int32_t j = 0; j < e->scatter_count; j++) {
-            const ssdf_scatter *sc = &sct[e->scatter_begin + j];
-            if (sc->rel_offset < 0 || (int64_t)sc->rel_offset + h->row_bytes > e->length ||
-                sc->target_slot < 0 || (uint64_t)sc->target_slot >= (uint64_t)capacity) {
-                pthread_mutex_unlock(&h->fill_mu);
-                ssdf_set_err(err, SSDF_ERR_RANGE, "extent[%lld] scatter[%d] oob", (long long)i, j);
-                return SSDF_ERR_RANGE;
-            }
-        }
-    }
-    double t0 = now_ms();
-    if (h->other) {
-        /* dual: 按 file_index 拆分(下标表), 两侧独立 arm/wait */
-        int *idx = malloc(sizeof(int) * (size_t)n_ext);
-        if (!idx) { pthread_mutex_unlock(&h->fill_mu); ssdf_set_err(err, SSDF_ERR_ARG, "oom idx"); return SSDF_ERR_ARG; }
-        int64_t na = 0;
-        for (int64_t i = 0; i < n_ext; i++) if (ext[i].file_index == 0) idx[na++] = (int)i;
-        /* 两侧各自连续下标表(arm_extents 按 begin 切片) */
-        int *idxb = malloc(sizeof(int) * (size_t)(n_ext - na > 0 ? n_ext - na : 1));
-        if (!idxb) { free(idx); pthread_mutex_unlock(&h->fill_mu); ssdf_set_err(err, SSDF_ERR_ARG, "oom idxb"); return SSDF_ERR_ARG; }
-        int64_t nb = 0;
-        for (int64_t i = 0; i < n_ext; i++) if (ext[i].file_index == 1) idxb[nb++] = (int)i;
-        if (na) arm_extents(h, ext, sct, (int)na, idx, codes, scales);
-        if (nb) arm_extents(h->other, ext, sct, (int)nb, idxb, codes, scales);
-        if (na) wait_done(h);
-        if (nb) wait_done(h->other);
-        free(idx); free(idxb);
-        long f = h->fails + (nb ? h->other->fails : 0);
-        int pois = h->poisoned || (nb ? h->other->poisoned : 0);
-        if (wall_ms) *wall_ms = now_ms() - t0;
-        if (pois) { pthread_mutex_unlock(&h->fill_mu); ssdf_set_err(err, SSDF_ERR_DRAIN, "engine poisoned"); return SSDF_ERR_DRAIN; }
-        if (f != 0) { pthread_mutex_unlock(&h->fill_mu); ssdf_set_err(err, SSDF_ERR_IO, "read_extents failed: %lld extents", (long long)f); return SSDF_ERR_IO; }
-        pthread_mutex_unlock(&h->fill_mu);
-        return SSDF_OK;
-    }
-    /* 单盘: 全部 extent 顺序下标 */
-    int *idx = malloc(sizeof(int) * (size_t)n_ext);
-    if (!idx) { pthread_mutex_unlock(&h->fill_mu); ssdf_set_err(err, SSDF_ERR_ARG, "oom idx"); return SSDF_ERR_ARG; }
-    for (int64_t i = 0; i < n_ext; i++) idx[i] = (int)i;
-    arm_extents(h, ext, sct, (int)n_ext, idx, codes, scales);
-    wait_done(h);
-    long f = h->fails;
-    int pois = h->poisoned;
-    free(idx);
-    if (wall_ms) *wall_ms = now_ms() - t0;
-    pthread_mutex_unlock(&h->fill_mu);
-    if (pois) { ssdf_set_err(err, SSDF_ERR_DRAIN, "engine poisoned"); return SSDF_ERR_DRAIN; }
-    if (f != 0) { ssdf_set_err(err, SSDF_ERR_IO, "read_extents failed: %lld extents", (long long)f); return SSDF_ERR_IO; }
-    return SSDF_OK;
-}
-
-int ssdf_fill(void *hv, const uint64_t *ids, const int32_t *slots, int64_t n,
-              uint8_t *codes, uint8_t *scales, int64_t capacity,
-              double *wall_ms, ssdf_error *err) {
-    Handle *h = (Handle *)hv;
-    if (!h) { ssdf_set_err(err, SSDF_ERR_ARG, "null handle"); return SSDF_ERR_ARG; }
-    pthread_mutex_lock(&h->fill_mu);
-    if (h->closed) {
-        pthread_mutex_unlock(&h->fill_mu);
-        ssdf_set_err(err, SSDF_ERR_CLOSED, "engine closed");
-        return SSDF_ERR_CLOSED;
-    }
-    if (h->poisoned) {
-        pthread_mutex_unlock(&h->fill_mu);
-        ssdf_set_err(err, SSDF_ERR_POISON, "engine poisoned");
-        return SSDF_ERR_POISON;
-    }
-    if (n == 0) {
-        pthread_mutex_unlock(&h->fill_mu);
-        if (wall_ms) *wall_ms = 0;
-        return SSDF_OK;
-    }
-    if (!ids || !slots || !codes || !scales || capacity <= 0) {
-        pthread_mutex_unlock(&h->fill_mu);
-        ssdf_set_err(err, SSDF_ERR_ARG, "null pointers or capacity=%lld", (long long)capacity);
-        return SSDF_ERR_ARG;
-    }
-    for (int64_t i = 0; i < n; i++) {
-        if (!id_in_intervals(h, ids[i])) {
-            pthread_mutex_unlock(&h->fill_mu);
-            ssdf_set_err(err, SSDF_ERR_RANGE, "id[%lld]=%llu out of logical range",
-                         (long long)i, (unsigned long long)ids[i]);
-            return SSDF_ERR_RANGE;
-        }
-        if (slots[i] < 0 || (uint64_t)slots[i] >= (uint64_t)capacity) {
-            pthread_mutex_unlock(&h->fill_mu);
-            ssdf_set_err(err, SSDF_ERR_RANGE, "slot[%lld]=%d out of [0,%lld)",
-                         (long long)i, slots[i], (long long)capacity);
-            return SSDF_ERR_RANGE;
-        }
-    }
-    double t0 = now_ms();
-    if (h->other) {
-        /* dual: 按 base1 分派; B 侧转局部 id */
-        int64_t na = 0;
-        for (int64_t i = 0; i < n; i++) if (ids[i] < h->base1) na++;
-        int64_t nb = n - na;
-        uint64_t *ai = NULL, *bi = NULL; int32_t *as_ = NULL, *bs = NULL;
-        if (na > 0) {
-            ai = malloc((size_t)na * 8); as_ = malloc((size_t)na * 4);
-        }
-        if (nb > 0) {
-            bi = malloc((size_t)nb * 8); bs = malloc((size_t)nb * 4);
-        }
-        if ((na > 0 && (!ai || !as_)) || (nb > 0 && (!bi || !bs))) {
-            free(ai); free(as_); free(bi); free(bs);
-            pthread_mutex_unlock(&h->fill_mu);
-            ssdf_set_err(err, SSDF_ERR_ARG, "oom dual split");
-            return SSDF_ERR_ARG;
-        }
-        int64_t ia = 0, ib = 0;
-        for (int64_t i = 0; i < n; i++) {
-            if (ids[i] < h->base1) { ai[ia] = ids[i]; as_[ia] = slots[i]; ia++; }
-            else { bi[ib] = ids[i] - h->base1; bs[ib] = slots[i]; ib++; }
-        }
-        if (na) arm(h, ai, as_, na, codes, scales);
-        if (nb) arm(h->other, bi, bs, nb, codes, scales);
-        if (na) wait_done(h);
-        if (nb) wait_done(h->other);
-        long f = h->fails + (nb ? h->other->fails : 0);
-        int pois = h->poisoned || (nb ? h->other->poisoned : 0);
-        free(ai); free(as_); free(bi); free(bs);
-        if (wall_ms) *wall_ms = now_ms() - t0;
-        if (pois) {
-            pthread_mutex_unlock(&h->fill_mu);
-            ssdf_set_err(err, SSDF_ERR_DRAIN, "engine poisoned");
-            return SSDF_ERR_DRAIN;
-        }
-        if (f != 0) {
-            pthread_mutex_unlock(&h->fill_mu);
-            ssdf_set_err(err, SSDF_ERR_IO, "fill failed: %ld/%lld rows (short-read/io error)",
-                         f, (long long)n);
-            return SSDF_ERR_IO;
-        }
-        pthread_mutex_unlock(&h->fill_mu);
-        return SSDF_OK;
-    }
-    arm(h, ids, slots, n, codes, scales);
-    wait_done(h);
-    long f = h->fails;
-    int pois = h->poisoned;
-    if (wall_ms) *wall_ms = now_ms() - t0;
-    pthread_mutex_unlock(&h->fill_mu);
-    if (pois) {
-        ssdf_set_err(err, SSDF_ERR_DRAIN, "engine poisoned (hard_errno=%ld)", h->w[0].hard_errno);
-        return SSDF_ERR_DRAIN;
-    }
-    if (f != 0) {
-        ssdf_set_err(err, SSDF_ERR_IO, "fill failed: %ld/%lld rows (short-read/io error)",
-                     f, (long long)n);
-        return SSDF_ERR_IO;
-    }
-    return SSDF_OK;
-}
-
-/* ---------- open(单盘/dual) ---------- */
-
-void *ssdf_open(const char *path, int threads, int qd, int io_nr, int cpubase,
-                const uint64_t *iv, int n_iv, ssdf_error *err) {
-    return ssdf_open_iv(path, threads, qd, io_nr, cpubase, iv, n_iv, SSDF_ROW_BYTES, err);
-}
-
-void *ssdf_open_dual_layout(const char *pa, const char *pb, uint64_t base1, uint64_t rows1, uint64_t rows2,
-                     int threads, int qd, int io_nr, int cpuA, int cpuB, int row_bytes, ssdf_error *err) {
-    uint64_t iv_a[4] = {0, rows1, base1, base1 + rows2};
-    ssdf_error e1;
-    Handle *a = ssdf_open_iv(pa, threads, qd, io_nr, cpuA, iv_a, 2, row_bytes, &e1);
-    if (!a) {
-        ssdf_set_err(err, SSDF_ERR_SETUP, "dual first open failed: %s", e1.detail);
+void *ssdf_open_files(const char **paths, int files, const uint64_t *iv, int layers, int threads,
+                      int qd, int io_nr, const int32_t *cpu, int width, ssdf_error *err) {
+    if (!paths || !cpu || !iv || layers <= 0 || layers > MAX_LAYERS ||
+        (files != 1 && !(files == 2 && layers == 2)) || threads <= 0 ||
+        qd <= 0 || qd >= (1 << SLOT_BITS) || io_nr <= 0 || (width != 264 && width != 288)) {
+        error(err, BAD_ARG, "invalid reader layout or queue dimensions");
         return NULL;
     }
-    uint64_t iv_b[2] = {0, rows2};
-    ssdf_error e2;
-    Handle *b = ssdf_open_iv(pb, threads, qd, io_nr, cpuB, iv_b, 1, row_bytes, &e2);
-    if (!b) {
-        /* 第二盘失败: 完整回收第一盘(线程 join + 资源释放) */
-        pthread_mutex_lock(&a->mu);
-        a->shutdown = 1; a->gen++;
-        pthread_cond_broadcast(&a->go);
-        pthread_mutex_unlock(&a->mu);
-        for (int i = 0; i < a->nthreads_started; i++) pthread_join(a->th[i], NULL);
-        handle_free(a);
-        ssdf_set_err(err, SSDF_ERR_SETUP, "dual second open failed, first unwound: %s", e2.detail);
-        return NULL;
+    for (int i = 0; i < layers; ++i) {
+        if (iv[2*i] > iv[2*i+1] || iv[2*i+1] > INT64_MAX / (uint64_t)width ||
+            (i && iv[2*i] < iv[2*i-1])) {
+            error(err, BAD_ARG, "invalid packed interval %d", i);
+            return NULL;
+        }
     }
-    a->other = b; a->base1 = base1; a->rows1 = rows1; a->rows2 = rows2;
-    return a;
+    Reader *r = calloc(1, sizeof(*r));
+    if (!r) { error(err, SETUP, "cannot allocate reader"); return NULL; }
+    pthread_mutex_init(&r->mutex, NULL);
+    r->layers = layers;
+    memcpy(r->intervals, iv, 2 * layers * sizeof(*iv));
+    for (int f = 0; f < files; ++f) {
+        Pool *p = &r->pools[f];
+        p->file_base = f == 0 ? 0 : iv[2*f];  /* First file is packed, second is a layer slice. */
+        p->file_end = iv[files == 1 ? 2*layers-1 : 2*f+1];
+        ++r->files;
+        int rc = open_pool(p, paths[f], threads, qd, io_nr, cpu[f], width);
+        if (rc) {
+            error(err, SETUP, "open SSD reader for %s: %s", paths[f], strerror(rc));
+            ssdf_close(r);
+            return NULL;
+        }
+    }
+    return r;
 }
 
-/* Layout-aware entry points retain the original INT8 ABI for existing callers. */
-void *ssdf_open_layout(const char *path, int threads, int qd, int io_nr, int cpubase,
-                      const uint64_t *iv, int n_iv, int row_bytes, ssdf_error *err) {
-    return ssdf_open_iv(path, threads, qd, io_nr, cpubase, iv, n_iv, row_bytes, err);
+int ssdf_bind_workers(void *handle, const int32_t *cpus, int count) {
+    Reader *r = handle;
+    if (!r || !cpus || count != r->files * r->pools[0].threads) return EINVAL;
+    for (int f = 0; f < r->files; ++f)
+        for (int i = 0; i < r->pools[f].threads; ++i) {
+            int rc = pin_worker(&r->pools[f].workers[i], *cpus++);
+            if (rc) return rc;
+        }
+    return 0;
 }
 
-void *ssdf_open_dual(const char *pa, const char *pb, uint64_t base1, uint64_t rows1, uint64_t rows2,
-                     int threads, int qd, int io_nr, int cpuA, int cpuB, ssdf_error *err) {
-    return ssdf_open_dual_layout(pa, pb, base1, rows1, rows2, threads, qd, io_nr,
-                                cpuA, cpuB, SSDF_ROW_BYTES, err);
+static int run_batch(Reader *r, int layer, const uint64_t *ids, const int32_t *slots,
+                     int64_t n, uint8_t *codes, uint8_t *scales, int64_t capacity,
+                     double *wall_ms, ssdf_error *err) {
+    if (r->poisoned) return error(err, POISONED, "reader poisoned after AIO drain failure");
+    if (n < 0 || (n && (!ids || !slots || !codes || !scales || capacity <= 0)))
+        return error(err, BAD_ARG, "invalid row batch or destination planes");
+    unsigned files = 0;
+    for (int64_t i = 0; i < n; ++i) {
+        int k = layer < 0 ? 0 : layer;
+        if (layer < 0)
+            while (k < r->layers && ids[i] >= r->intervals[2*k+1]) ++k;
+        if (k >= r->layers || ids[i] < r->intervals[2*k] || ids[i] >= r->intervals[2*k+1])
+            return error(err, RANGE, "row[%lld]=%llu outside packed interval", (long long)i,
+                         (unsigned long long)ids[i]);
+        if (slots[i] < 0 || slots[i] >= capacity)
+            return error(err, RANGE, "destination slot[%lld]=%d out of range", (long long)i, slots[i]);
+        files |= 1U << (r->files == 1 ? 0 : k);
+    }
+    double start = now_ms();
+    memset(&r->stats, 0, sizeof(r->stats));
+    Batch batch = {ids, slots, codes, scales, n, files == 3};
+    for (int f = 0; f < r->files; ++f) {
+        if (!(files & (1U << f))) continue;
+        Pool *p = &r->pools[f];
+        pthread_mutex_lock(&p->mutex);
+        p->batch = batch;
+        p->running = p->threads;
+        ++p->generation;
+        pthread_cond_broadcast(&p->go);
+        pthread_mutex_unlock(&p->mutex);
+    }
+    for (int f = 0; f < r->files; ++f) {
+        if (!(files & (1U << f))) continue;
+        Pool *p = &r->pools[f];
+        pthread_mutex_lock(&p->mutex);
+        while (p->running) pthread_cond_wait(&p->done, &p->mutex);
+        for (int i = 0; i < p->threads; ++i) {
+            const Stats *s = &p->workers[i].stats;
+            for (int j = 0; j < N_STATS; ++j) r->stats.value[j] += s->value[j];
+            r->stats.extract_ms += s->extract_ms;
+            r->stats.submit_ms += s->submit_ms;
+        }
+        pthread_mutex_unlock(&p->mutex);
+    }
+    if (wall_ms) *wall_ms = now_ms() - start;
+    r->stats.value[FAILS] = n - r->stats.value[ROWS];
+    r->stats.value[ROWS] = n;
+    if (r->stats.value[POISON]) {
+        r->poisoned = 1;
+        return error(err, DRAIN_ERROR, "unable to drain AIO queue");
+    }
+    if (r->stats.value[FAILS])
+        return error(err, IO_ERROR, "short read or I/O failure for %lld of %lld rows",
+                     (long long)r->stats.value[FAILS], (long long)n);
+    return OK;
 }
 
-/* ---------- close(幂等, 含 dual 另一盘) ---------- */
-
-static void close_one(Handle *h) {
-    pthread_mutex_lock(&h->fill_mu);
-    if (h->closed) { pthread_mutex_unlock(&h->fill_mu); return; }
-    h->closed = 1;
-    pthread_mutex_unlock(&h->fill_mu);
-    pthread_mutex_lock(&h->mu);
-    h->shutdown = 1; h->gen++;
-    pthread_cond_broadcast(&h->go);
-    pthread_mutex_unlock(&h->mu);
-    for (int i = 0; i < h->nthreads_started; i++) pthread_join(h->th[i], NULL);
-    handle_free(h);   /* fill_mu 随 handle 一起销毁; 此后外部不得再触碰句柄 */
+int ssdf_fill_layer(void *handle, int layer, const uint64_t *ids, const int32_t *slots,
+                    int64_t n, uint8_t *codes, uint8_t *scales, int64_t capacity,
+                    double *wall_ms, ssdf_error *err) {
+    Reader *r = handle;
+    if (!r || layer < 0 || layer >= r->layers) return error(err, BAD_ARG, "invalid reader layer %d", layer);
+    pthread_mutex_lock(&r->mutex);
+    int rc = run_batch(r, layer, ids, slots, n, codes, scales, capacity, wall_ms, err);
+    pthread_mutex_unlock(&r->mutex);
+    return rc;
 }
 
-void ssdf_close(void *hv) {
-    Handle *h = (Handle *)hv;
-    if (!h) return;
-    Handle *b = h->other;
-    h->other = NULL;
-    if (b) close_one(b);
-    close_one(h);
+int ssdf_fill(void *handle, const uint64_t *ids, const int32_t *slots, int64_t n,
+              uint8_t *codes, uint8_t *scales, int64_t capacity, double *wall_ms, ssdf_error *err) {
+    Reader *r = handle;
+    if (!r) return error(err, BAD_ARG, "missing reader");
+    pthread_mutex_lock(&r->mutex);
+    int rc = run_batch(r, -1, ids, slots, n, codes, scales, capacity, wall_ms, err);
+    pthread_mutex_unlock(&r->mutex);
+    return rc;
 }
 
-/* ---------- stats ---------- */
-
-void ssdf_stats(void *hv, int64_t *out, int64_t n_out) {
-    Handle *h = (Handle *)hv;
-    if (!h || !out || n_out <= 0) return;
-    pthread_mutex_lock(&h->mu);
-    int64_t v[10] = {h->rows_total, h->ge_calls, h->ge_events, h->fails, h->stale,
-                     h->partial_submits, h->eagain, h->eintr, h->poisoned, 0};
-    int64_t n = n_out < 10 ? n_out : 10;
-    memcpy(out, v, sizeof(int64_t) * (size_t)n);
-    pthread_mutex_unlock(&h->mu);
+void ssdf_stats(void *handle, int64_t *counts, int64_t n) {
+    Reader *r = handle;
+    if (!r) return;
+    pthread_mutex_lock(&r->mutex);
+    if (counts && n > 0) memcpy(counts, r->stats.value, (n > N_STATS ? N_STATS : n) * sizeof(*counts));
+    pthread_mutex_unlock(&r->mutex);
 }
 
-void ssdf_stats_ms(void *hv, double *out, int64_t n_out) {
-    Handle *h = (Handle *)hv;
-    if (!h || !out || n_out <= 0) return;
-    pthread_mutex_lock(&h->mu);
-    double v[2] = {h->extract_ms, h->submit_ms};
-    int64_t n = n_out < 2 ? n_out : 2;
-    memcpy(out, v, sizeof(double) * (size_t)n);
-    pthread_mutex_unlock(&h->mu);
+void ssdf_stats_ms(void *handle, double *times, int64_t n) {
+    Reader *r = handle;
+    if (!r) return;
+    pthread_mutex_lock(&r->mutex);
+    if (times && n > 0) times[0] = r->stats.extract_ms;
+    if (times && n > 1) times[1] = r->stats.submit_ms;
+    pthread_mutex_unlock(&r->mutex);
 }
 
-void ssdf_version(char *buf, int64_t buflen) {
-    snprintf(buf, (size_t)buflen, "ssd_fill reliable v2 (gen-guarded, strict-res)");
+/* Keep the row-only native constructors used by standalone readers. */
+void *ssdf_open_layout(const char *path, int threads, int qd, int io_nr, int cpu,
+                       const uint64_t *iv, int layers, int width, ssdf_error *err) {
+    return ssdf_open_files(&path, 1, iv, layers, threads, qd, io_nr, &cpu, width, err);
+}
+
+void *ssdf_open(const char *path, int threads, int qd, int io_nr, int cpu,
+                const uint64_t *iv, int layers, ssdf_error *err) {
+    return ssdf_open_layout(path, threads, qd, io_nr, cpu, iv, layers, 288, err);
+}
+
+void *ssdf_open_dual_layout(const char *a, const char *b, uint64_t base, uint64_t rows_a, uint64_t rows_b,
+                            int threads, int qd, int io_nr, int cpu_a, int cpu_b, int width, ssdf_error *err) {
+    const char *paths[] = {a, b};
+    const uint64_t iv[] = {0, rows_a, base, base + rows_b};
+    const int32_t cpus[] = {cpu_a, cpu_b};
+    return ssdf_open_files(paths, 2, iv, 2, threads, qd, io_nr, cpus, width, err);
+}
+
+void *ssdf_open_dual(const char *a, const char *b, uint64_t base, uint64_t rows_a, uint64_t rows_b,
+                     int threads, int qd, int io_nr, int cpu_a, int cpu_b, ssdf_error *err) {
+    return ssdf_open_dual_layout(a, b, base, rows_a, rows_b, threads, qd, io_nr, cpu_a, cpu_b, 288, err);
+}
+
+int ssdf_independent_worker_opens(void *handle) {
+    return handle ? 0 : EINVAL;  /* Independent from construction. */
+}
+
+void ssdf_version(char *buf, int64_t bytes) {
+    if (buf && bytes > 0) snprintf(buf, (size_t)bytes, "ssd_fill row reader v3");
 }

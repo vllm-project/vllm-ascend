@@ -24,7 +24,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from statistics import NormalDist
-from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal
 from urllib.parse import urlparse
 
 from pydantic import ConfigDict, Field, TypeAdapter, field_validator, model_validator
@@ -89,122 +89,80 @@ def validate_additional_config_bool(value: Any, path: str) -> bool:
         raise ValueError(f"{path} must be a boolean, got {value!r}.") from exc
 
 
-_ROW_BYTES_ENGRAM_SSD = 288
-_SLOT_META_BYTES_ENGRAM_SSD = 12
-_IO_SLOT_BYTES_ENGRAM_SSD = 16 * 1024  # SSDF_BUFSZ in the native reader
-
-
 @config
-class EngramSSDConfig:
-    """``additional_config["engram_ssd"]``: Engram SSD offload (default off).
-
-    ``cache_payload_bytes`` is the per-TP-shared-group payload budget for
-    BOTH layers combined (decimal bytes; no GB/GiB mixing). Directory, slot
-    metadata, rebuild peak and IO buffers are accounted separately in
-    :meth:`resource_estimate` and must fit ``total_host_budget_bytes``.
-    """
+class EngramSSDSettings:
+    """Validated settings shared by the path launcher and resolved workers."""
 
     enabled: bool = False
     manifest: str = ""
-    # manifest 的 artifact identity(version 串), 启动时精确匹配, 见 ssd/manifest.py
     artifact_version: str = ""
     table_paths: list[str] = dataclasses.field(default_factory=list)
-    cache_payload_bytes: int = 20_000_000_000
-    threads_per_disk: int = 16
-    queue_depth: int = 1024
-    # AIO event capacity per worker, independent of the submission queue depth.
-    io_setup_events: int = 1280
-    # 空 = 部署层必须显式给同 NUMA 的可用 CPU; 无法唯一确定时拒绝启动。
+    # Explicit budgets retain their historical scope across DP/PCP peers at one TP position.
+    cache_payload_bytes: Annotated[int | None, Field(gt=0)] = None
+    total_host_budget_bytes: Annotated[int, Field(ge=0)] = 0
+    threads_per_disk: Annotated[int, Field(ge=1, le=64)] = 2
+    queue_depth: Annotated[int, Field(ge=1, lt=1 << 20)] = 128
+    io_setup_events: int = 256
     io_cpu_list: list[int] = dataclasses.field(default_factory=list)
-    # 每 owner(同 TP 位 DP 组 leader)的宿主内存上限; 0 = 必须由部署明确给出。
-    total_host_budget_bytes: int = 0
-    # 行缓存目录重建阈值(tombstone 数); 0 = capacity/4 起步值, 按实测调。
     rebuild_threshold: int = 0
-    # One total budget for post-warmup rendezvous, worker RPC and global ack.
-    protocol_activation_timeout_s: int = 1800
+    protocol_activation_timeout_s: Annotated[int, Field(gt=0)] = 1800
     layerwise_overlap: bool | None = None
     prefill_lookahead: bool | None = None
+    force_full_read: bool = False
+    # Accept the historical selector at input without storing it in the runtime configuration.
+    cache_mode: dataclasses.InitVar[Literal["shared_wait_all"]] = "shared_wait_all"
 
     @model_validator(mode="after")
     def _validate_engram_ssd(self):
-        if self.prefill_lookahead and (not self.enabled or self.layerwise_overlap is False):
-            raise ValueError("Engram SSD prefill_lookahead requires enabled layerwise_overlap")
-        if self.protocol_activation_timeout_s <= 0:
-            raise ValueError("protocol_activation_timeout_s must be positive")
-        if self.cache_payload_bytes <= 0:
-            raise ValueError("cache_payload_bytes must be positive (decimal bytes)")
-        if not (1 <= self.threads_per_disk <= 64):
-            raise ValueError("threads_per_disk must be in [1, 64]")
-        if not (1 <= self.queue_depth < (1 << 20)):
-            raise ValueError("queue_depth must be in [1, 2^20)")
-        if self.io_setup_events < 1:
-            raise ValueError("io_setup_events must be >= 1")
-        if self.total_host_budget_bytes < 0:
-            raise ValueError("total_host_budget_bytes must be non-negative")
+        if self.force_full_read and not self.enabled:
+            raise ValueError("Engram SSD force_full_read requires enabled SSD offload")
+        if self.prefill_lookahead and not self.enabled:
+            raise ValueError("Engram SSD prefill_lookahead requires enabled SSD offload")
+        if self.io_setup_events < self.queue_depth:
+            raise ValueError("io_setup_events must be at least queue_depth")
+        if any(cpu < 0 for cpu in self.io_cpu_list) or len(set(self.io_cpu_list)) != len(self.io_cpu_list):
+            raise ValueError("io_cpu_list must contain distinct nonnegative CPU IDs")
         if not self.enabled:
             return self
-        if not self.manifest:
-            raise ValueError("engram_ssd.enabled requires manifest path")
-        if not self.artifact_version:
-            raise ValueError("engram_ssd.enabled requires artifact_version "
-                             "(the packed manifest's identity string)")
-        if len(self.table_paths) not in (1, 2):
-            raise ValueError("table_paths must name 1 full packed file or 2 "
-                             "files (second = exact L14 slice)")
+        if self.layerwise_overlap is False:
+            raise ValueError("Engram SSD publishes each layer independently; remove layerwise_overlap=false")
+        if self.rebuild_threshold:
+            raise ValueError("Engram SSD uses a fixed directory; remove rebuild_threshold")
         if self.total_host_budget_bytes == 0:
-            raise ValueError("engram_ssd requires an explicit "
-                             "total_host_budget_bytes per owner")
-        if len(self.table_paths) == 2 and not self.io_cpu_list:
-            raise ValueError("dual-disk mode requires an explicit io_cpu_list")
+            raise ValueError("engram_ssd requires an explicit total_host_budget_bytes per TP position")
         return self
 
-    def resolve_overlap(
-        self, *, layerwise_supported: bool, lookahead_supported: bool
-    ) -> EngramSSDConfig:
-        """Resolve omitted options after the model establishes its parallel topology."""
-        if self.layerwise_overlap and not layerwise_supported:
-            raise ValueError(
-                "layerwise Engram SSD requires eager or FULL_DECODE_ONLY in MRV2, "
-                "TP1/PP1, ordered layers, and shared slots for a full DP/PCP batch"
-            )
-        layerwise = layerwise_supported and self.layerwise_overlap is not False
-        lookahead_supported = layerwise and lookahead_supported
-        if self.prefill_lookahead and not lookahead_supported:
-            raise ValueError("Engram SSD prefill_lookahead requires layerwise overlap, eager execution, DP1 and DCP1")
-        return dataclasses.replace(
-            self,
-            layerwise_overlap=layerwise,
-            prefill_lookahead=lookahead_supported and self.prefill_lookahead is not False,
-        )
+    def io_cpus_for_rank(self, local_rank: int, local_world_size: int) -> list[int]:
+        """Select the CPU slice for one TP group's SSD reader pool."""
+        if not 0 <= local_rank < local_world_size:
+            raise ValueError(f"Invalid SSD local rank {local_rank} for {local_world_size} workers")
+        if not self.io_cpu_list:
+            return []
+        count = (len(self.table_paths) or 1) * self.threads_per_disk
+        required = count * local_world_size
+        if len(self.io_cpu_list) < required:
+            raise ValueError(f"io_cpu_list needs at least {required} CPU IDs for {local_world_size} workers")
+        return self.io_cpu_list[local_rank * count : (local_rank + 1) * count]
 
-    def capacity(self, row_bytes: int = _ROW_BYTES_ENGRAM_SSD) -> int:
-        """两层共享的载荷槽位数。"""
-        if row_bytes not in (264, 288):
-            raise ValueError(f"Unsupported Engram SSD row size: {row_bytes}")
-        return self.cache_payload_bytes // row_bytes
+    def shared_layout(self, row_bytes: int, *, participants: int, rank_query_rows: int, prefetch_query_rows: int):
+        from vllm_ascend.model_loader.engram_ssd_budget import shared_cache_layout
 
-    def resource_estimate(self, row_bytes: int = _ROW_BYTES_ENGRAM_SSD) -> dict:
-        """常驻与峰值内存账本(bytes, 每 TP 共享组一份; 共享平面只计物理一份)。"""
-        cap = self.capacity(row_bytes)
-        buckets = 8
-        while buckets < cap * 3 // 2 + 1:
-            buckets *= 2
-        payload = cap * row_bytes
-        directory = buckets * 8
-        slot_meta = cap * _SLOT_META_BYTES_ENGRAM_SSD
-        rebuild_peak = directory
-        disks = max(1, len(self.table_paths))
-        io_buffers = disks * self.threads_per_disk * self.queue_depth * _IO_SLOT_BYTES_ENGRAM_SSD
-        resident = payload + directory + slot_meta + io_buffers
-        return {
-            "capacity": cap, "payload_bytes": payload, "directory_bytes": directory,
-            "directory_buckets": buckets, "slot_meta_bytes": slot_meta,
-            "rebuild_peak_bytes": rebuild_peak, "io_buffer_bytes": io_buffers,
-            "decode_resident_bytes": resident, "peak_bytes": resident + rebuild_peak,
-            "budget_bytes": self.total_host_budget_bytes,
-            "within_budget": (resident + rebuild_peak) <= self.total_host_budget_bytes
-            if self.total_host_budget_bytes else None,
-        }
+        return shared_cache_layout(self, row_bytes, participants=participants, rank_query_rows=rank_query_rows,
+                                   prefetch_query_rows=prefetch_query_rows)
+
+
+@config
+class EngramSSDConfig(EngramSSDSettings):
+    """Worker configuration requires a completed packed artifact."""
+
+    @model_validator(mode="after")
+    def _require_artifact(self):
+        if self.enabled:
+            if not self.manifest or not self.artifact_version:
+                raise ValueError("engram_ssd.enabled requires manifest path and artifact_version")
+            if len(self.table_paths) not in (1, 2):
+                raise ValueError("table_paths must name one full packed file or two files (second = exact L14 slice)")
+        return self
 
 
 @config(config=ConfigDict(frozen=True))
@@ -1015,46 +973,25 @@ class AscendConfig:
     # pydantic after-validator).
     def _validate_engram_ssd_cross_config(self, vc, engram_config) -> list[str]:
         """Collect unsupported SSD deployment settings before starting workers."""
-        problems: list[str] = []
+        from vllm_ascend.model_loader.engram_ssd_budget import shared_bank_rows
+
+        from vllm_ascend.model_loader.engram_ssd_prepare import validate_deployment
+
         pc = vc.parallel_config
         if self.shared_engram is not None:
-            problems.append("engram_ssd is incompatible with shared_engram")
-        if pc.pipeline_parallel_size != 1:
-            problems.append("engram_ssd requires PP=1")
-        if (getattr(pc, "nnodes", 1) != 1
-                or getattr(pc, "data_parallel_size_local", pc.data_parallel_size) != pc.data_parallel_size):
-            problems.append("engram_ssd requires all DP/PCP workers on the same node")
-        if pc.enable_eplb or pc.enable_elastic_ep:
-            problems.append("engram_ssd is incompatible with EPLB and elastic EP")
-        if pc.use_ubatching:
-            problems.append("engram_ssd requires one batch at a time per worker")
-        if vc.model_config.enable_sleep_mode:
-            problems.append("engram_ssd is incompatible with sleep mode")
-        if engram_config is None:
-            problems.append("engram_ssd requires an engram_config")
-        else:
-            if not getattr(engram_config, "cpu_offload", False):
-                problems.append("engram_ssd requires engram cpu_offload=True")
-            if engram_config.embedding_across_dp or engram_config.use_thp or engram_config.disk_offload:
-                problems.append("engram_ssd requires embedding_across_dp, use_thp and disk_offload to be disabled")
-            dp_size = pc.data_parallel_size * pc.prefill_context_parallel_size
-            if dp_size > 1 and not getattr(engram_config, "dp_shared_memory", False):
-                problems.append("engram_ssd with DP*PCP>1 requires "
-                                "dp_shared_memory=True (leader-owned payload plane)")
-            disks = max(len(self.engram_ssd.table_paths), 1)
-            if (dp_size > 1 and self.engram_ssd.io_cpu_list
-                    and len(self.engram_ssd.io_cpu_list)
-                    < disks * self.engram_ssd.threads_per_disk):
-                problems.append(
-                    f"DP mode needs >= {disks * self.engram_ssd.threads_per_disk} "
-                    f"io CPUs for {disks} disk(s), "
-                    f"got {len(self.engram_ssd.io_cpu_list)}")
-        est = self.engram_ssd.resource_estimate()
-        if est["within_budget"] is False:
-            problems.append(
-                f"engram_ssd peak estimate {est['peak_bytes']} exceeds "
-                f"total_host_budget_bytes {self.engram_ssd.total_host_budget_bytes}")
-        return problems
+            return ["engram_ssd is incompatible with shared_engram"]
+        try:
+            _, _, columns = validate_deployment(vc, engram_config)
+        except ValueError as exc:
+            return [str(exc)]
+        if self.engram_ssd.layerwise_overlap and pc.tensor_parallel_size != 1:
+            return ["explicit Engram SSD layerwise_overlap requires TP=1; omit it for sharded TP lookup"]
+        peers = pc.data_parallel_size * pc.prefill_context_parallel_size
+        self.engram_ssd.io_cpus_for_rank(0, pc.tensor_parallel_size)
+        query, prefetch = shared_bank_rows(vc, columns, self.engram_ssd.prefill_lookahead)
+        # The worker checks its packed row type again after loading the manifest.
+        self.engram_ssd.shared_layout(264, participants=peers, rank_query_rows=query, prefetch_query_rows=prefetch)
+        return []
 
     def derive_and_validate(self, vllm_config: VllmConfig) -> AscendConfig:
         from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
@@ -1096,6 +1033,7 @@ class AscendConfig:
         if (
             engram_config is not None
             and getattr(engram_config, "cpu_offload", False)
+            and not self.engram_ssd.enabled
             and not engram_config.dp_shared_memory
             and (vc.parallel_config.data_parallel_size > 1 or vc.parallel_config.prefill_context_parallel_size > 1)
         ):

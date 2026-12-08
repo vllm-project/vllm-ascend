@@ -705,3 +705,98 @@ def test_v2_full_lookup_uses_capture_bucket_events_inside_forward_context(runtim
     assert result["engram_pending"] is binding["engram_pending"]
     assert result["engram_mask_ready_event"] is binding["engram_mask_ready_event"]
     assert model.prepare_engram.call_args.kwargs["ready_events"] is binding["engram_pending"]
+
+
+@pytest.mark.parametrize("mode", [CUDAGraphMode.NONE, CUDAGraphMode.FULL])
+def test_ssd_layer_events_use_masked_pcp_rows_and_persistent_outputs(runtime, monkeypatch, mode):
+    calls, _, _, _ = runtime
+    model = make_model()
+    model._engram_overlap_enabled = False
+    model._engram_layerwise_decode_graph = True
+    model.engram_hash = Mock(use_slot_cache=False)
+    model.engram_hash.ensure_cache.return_value = True
+    all_hashes = torch.arange(5 * 2 * 4).reshape(5, 2, 4)
+    model.engram_hash.return_value = all_hashes
+    ssd = model.engram_ssd_runtime = Mock(layerwise_active=True, layerwise_overlap=True, prefill_lookahead=False)
+    monkeypatch.setattr(model_mod, "get_tensor_model_parallel_world_size", lambda: 1)
+    graph = model.prime_engram_v2_graph_inputs(6)
+    buffers = graph["engram_lookups"]
+    ssd.bind_outputs.assert_called_once_with(buffers, graph["engram_mask"])
+    ssd.prepare.return_value = SimpleNamespace(
+        layer_outputs={layer: rows[:3].view(3, 4, 2) for layer, rows in buffers.items()}
+    )
+    for rows in buffers.values():
+        rows.fill_(7)
+    ids = torch.tensor([3, 999, 5, 6, -1])
+    rows = torch.tensor([3, 4, 1])
+    result = model.prepare_engram_inputs(
+        ids, torch.arange(5), 6, torch.zeros(2, 2, dtype=torch.int32),
+        torch.tensor([0, 2, 4]), token_indices=rows, cg_mode=mode, valid_token_count=torch.tensor([4]),
+    )
+    args = ssd.prepare.call_args
+    assert args.args[0].tolist() == all_hashes.index_select(0, rows).tolist()
+    assert args.args[1].tolist() == [True, False, False]
+    assert model.engram_hash.call_args.args[0].tolist() == [3, 999, 5, 6, 0]
+    assert result["engram_mask"][:6].tolist() == [True, False, False, False, False, False]
+    assert result["engram_lookups"] is buffers and args.kwargs["output_buffers"] is buffers
+    for rows_out in buffers.values():
+        assert torch.count_nonzero(rows_out[3:6]) == 0
+    if mode == CUDAGraphMode.FULL:
+        assert args.kwargs["graph_ready_events"] is graph["engram_pending"]
+        assert result["engram_mask_ready_event"] is graph["engram_mask_ready_event"]
+    else:
+        assert "graph_ready_events" not in args.kwargs
+        assert result["engram_eager_waits"] is True
+
+
+def test_ssd_failure_at_retirement_clears_partial_graph_events(runtime):
+    calls, _, aux, _ = runtime
+    model = make_model()
+    model._engram_prepare_stream = aux
+    model._engram_layerwise_decode_graph = True
+    ssd = model.engram_ssd_runtime = Mock(layerwise_active=True)
+    graph = model.prime_engram_v2_graph_inputs(4)
+    ssd.finish_execution.side_effect = RuntimeError("producer failed")
+    with pytest.raises(RuntimeError, match="producer failed"):
+        model.retire_engram_lookups()
+    assert calls == [
+        ("join", "aux"),
+        ("reset", graph["engram_mask_ready_event"], "main"),
+        *(("reset", event, "main") for event in graph["engram_pending"].values()),
+    ]
+
+
+@pytest.mark.parametrize("layerwise,skip", [(True, False), (True, True), (False, False)])
+@pytest.mark.parametrize("bound", [True, False])
+def test_idle_ssd_publishes_empty_rows_and_layer_events(runtime, layerwise, skip, bound):
+    calls, *_ = runtime
+    model = make_model()
+    model.engram_hash = Mock()
+    ssd = model.engram_ssd_runtime = Mock(layerwise_active=layerwise)
+    layers = model.config.engram_layer_ids
+    targets = {layer: torch.full((5, 8), 7, dtype=torch.bfloat16) for layer in layers} if bound else None
+    mask = torch.ones(5, dtype=torch.bool) if bound else None
+    events = {layer: torch.npu.Event() for layer in layers}
+    mask_event = torch.npu.Event()
+    outputs, keep = model.prepare_engram(
+        torch.tensor([1]), torch.tensor([0]), force_dummy=True, output_buffers=targets, ready_events=events,
+        output_tokens=3, mask_output_buffer=mask, mask_ready_event=mask_event, skip_layerwise=skip,
+    )
+    ssd.prepare_idle.assert_called_once_with()
+    ssd.prepare.assert_not_called()
+    for layer in layers:
+        if bound:
+            assert outputs[layer] is targets[layer]
+            assert not targets[layer][:3].any() and (targets[layer][3:] == 7).all()
+        else:
+            assert outputs[layer].shape == (0, 8)
+    if bound:
+        assert keep is mask and not mask[:3].any() and mask[3:].all()
+    else:
+        assert keep.numel() == 0
+    expected = list(events.values())
+    if layerwise and not skip:
+        expected.append(mask_event)
+    else:
+        expected.insert(0, mask_event)
+    assert [entry[1] for entry in calls if entry[0] == "record"] == expected

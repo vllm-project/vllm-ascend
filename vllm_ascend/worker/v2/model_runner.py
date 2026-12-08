@@ -1320,6 +1320,10 @@ class NPUModelRunner(GPUModelRunner):
         if self.pcp_manager is not None:
             input_batch = self.pcp_manager.partition_batch(input_batch, batch_desc)
 
+        start_ssd = getattr(self.model_state, "start_ssd_inputs", None)
+        if start_ssd is not None:
+            start_ssd(input_batch, self.req_states, batch_desc.cg_mode)
+
         # For mla/sfa, update cos/sin. Here is for execute_model.
         update_cos_sin(input_batch.positions)
 

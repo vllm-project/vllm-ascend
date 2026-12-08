@@ -12,6 +12,7 @@ import os
 import shutil
 import struct
 import time
+from functools import cache
 from pathlib import Path
 
 import numpy as np
@@ -87,14 +88,14 @@ def _sources(model, layers):
     indexes = sorted(model.glob("*.safetensors.index.json"))
     if len(indexes) > 1:
         raise ValueError("Ambiguous safetensors indexes in checkpoint")
-    headers = {}
+    header = cache(_header)
+    identity = cache(_file_identity)
     if indexes:
         mapping = json.loads(indexes[0].read_text())["weight_map"]
     else:
         mapping = {}
         for path in sorted(model.glob("*.safetensors")):
-            headers[path] = _header(path)
-            for key in headers[path][0]:
+            for key in header(path)[0]:
                 if key == "__metadata__":
                     continue
                 if key in mapping:
@@ -112,9 +113,7 @@ def _sources(model, layers):
             if len(keys) != 1:
                 raise ValueError(f"Expected exactly one checkpoint tensor {suffix}")
             path = (model / mapping[keys[0]]).resolve(strict=True)
-            if path not in headers:
-                headers[path] = _header(path)
-            head, offset, digest = headers[path]
+            head, offset, digest = header(path)
             tensor = head[keys[0]]
             if rows <= 0 or tensor.get("shape") != [rows, width] or tensor.get("dtype") not in dtypes:
                 raise ValueError(f"Unsupported Engram tensor dtype/shape: {keys[0]} {tensor}")
@@ -123,7 +122,7 @@ def _sources(model, layers):
             if begin < 0 or end - begin != rows * width * itemsize or offset + end > path.stat().st_size:
                 raise ValueError(f"Invalid tensor offsets: {keys[0]}")
             entry[part] = tensor
-            entry[part + "_file"] = _file_identity(path)
+            entry[part + "_file"] = identity(path)
             entry[part + "_offset"] = offset + begin
             entry[part + "_header_hash"] = digest
         result.append(entry)
@@ -179,23 +178,20 @@ def _write_table(path, sources, bases, file_bytes):
     return digest.hexdigest()
 
 
-def _reusable(manifest, table, version, sources, bases, file_bytes):
+def _table_identity(table):
+    st = table.stat()
+    return dict(file_bytes=st.st_size, table_inode=st.st_ino, table_mtime_ns=st.st_mtime_ns,
+                table_ctime_ns=st.st_ctime_ns, table_sample_hash=_sample_hash(table))
+
+
+def _reusable(manifest, table, expected):
     try:
-        meta = json.loads(manifest.read_text())
-        st = table.stat()
-        return (
-            meta["complete"] is True
-            and meta["version"] == version
-            and meta["sources"] == sources
-            and meta["layer_row_bases"] == bases
-            and meta["format"] == _format_version(sources)
-            and meta["file_bytes"] == st.st_size == file_bytes
-            and meta["table_mtime_ns"] == st.st_mtime_ns
-            and meta["table_ctime_ns"] == st.st_ctime_ns
-            and meta["table_inode"] == st.st_ino
-            and meta["table_sample_hash"] == _sample_hash(table)
-        )
-    except (OSError, ValueError, KeyError, TypeError):
+        saved = json.loads(manifest.read_text())
+        actual = _table_identity(table)
+        return actual["file_bytes"] == expected["file_bytes"] and all(
+            saved.get(k) == v for k, v in (expected | actual).items()
+        ) and saved["complete"] is True
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return False
 
 
@@ -207,73 +203,54 @@ def _sync_directory(path):
         os.close(fd)
 
 
-def prepare_artifact(model: str | Path, directory: str | Path, layers: dict[int, int]) -> dict:
-    """Return resolved legacy fields, generating only absent/invalid managed data.
+def write_json_atomic(path, payload):
+    """Publish under the caller's artifact or calibration lock, including directory durability."""
+    tmp = path.with_suffix(path.suffix + ".incomplete")
+    try:
+        with tmp.open("w") as fp:
+            json.dump(payload, fp, indent=2, allow_nan=False)
+            fp.flush()
+            os.fsync(fp.fileno())
+        os.replace(tmp, path)
+        _sync_directory(path.parent)
+    finally:
+        tmp.unlink(missing_ok=True)
 
-    Fast reuse checks source headers, filesystem identity and bounded samples,
-    not all checkpoint bytes. Treat checkpoint files as immutable while serving.
-    Sampling also catches changes in sampled regions on coarse-timestamp filesystems.
-    """
-    sources = _sources(model, layers)
-    identity = dict(format=_format_version(sources), sources=sources)
-    version = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
-    bases = []
-    total_rows = 0
-    for src in sources:
-        bases.append(total_rows)
-        total_rows += (src["rows"] + TILE_ROWS - 1) // TILE_ROWS * TILE_ROWS
-    file_bytes = total_rows * _packed_row_bytes(sources)
+
+def prepare_artifact(model: str | Path, directory: str | Path, layers: dict[int, int]) -> dict:
+    """Reuse or atomically pack the checkpoint identified by its headers and file samples."""
     root = Path(directory).expanduser().resolve()
     root.mkdir(parents=True, exist_ok=True)
-    target = root / version
-    manifest, table = target / "manifest.json", target / "table.bin"
-    result = dict(manifest=str(manifest), artifact_version=version, table_paths=[str(table)])
     with (root / ".prepare.lock").open("a+b") as lock:
-        logger.info("Checking Engram SSD artifacts in %s (waiting for preparation lock if needed)", root)
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        # The checkpoint might have changed while another launcher held the lock.
-        if _sources(model, layers) != sources:
-            raise ValueError("Checkpoint changed while waiting to prepare Engram SSD; restart initialization")
-        if _reusable(manifest, table, version, sources, bases, file_bytes):
-            logger.info("Reusing complete Engram SSD table: %s; no conversion required", table)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        sources = _sources(model, layers)
+        identity = dict(format=_format_version(sources), sources=sources)
+        version = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+        bases, total = [], 0
+        for src in sources:
+            bases.append(total)
+            total += (src["rows"] + TILE_ROWS - 1) // TILE_ROWS * TILE_ROWS
+        size = total * _packed_row_bytes(sources)
+        meta = dict(identity, version=version, complete=True, layer_row_bases=bases, file_bytes=size)
+        target = root / version
+        manifest, table = target / "manifest.json", target / "table.bin"
+        result = dict(manifest=str(manifest), artifact_version=version, table_paths=[str(table)])
+        if _reusable(manifest, table, meta):
+            logger.info("Reusing complete Engram SSD table: %s", table)
             return result
         target.mkdir(exist_ok=True)
-        temporary = target / "table.bin.incomplete"
-        meta_tmp = target / "manifest.json.incomplete"
-        # Only these two private incomplete files are reclaimed under our lock.
-        temporary.unlink(missing_ok=True)
-        meta_tmp.unlink(missing_ok=True)
-        if shutil.disk_usage(root).free < file_bytes + SPACE_MARGIN_BYTES:
-            raise OSError(f"Insufficient SSD space in {root}: need {file_bytes + SPACE_MARGIN_BYTES} free bytes")
-        logger.info("Preparing Engram SSD table from %s: %d bytes -> %s", model, file_bytes, table)
+        tmp = target / "table.bin.incomplete"
+        tmp.unlink(missing_ok=True)
+        if shutil.disk_usage(root).free < size + SPACE_MARGIN_BYTES:
+            raise OSError(f"Insufficient SSD space in {root}: need {size + SPACE_MARGIN_BYTES} free bytes")
+        logger.info("Preparing Engram SSD table from %s: %d bytes -> %s", model, size, table)
         try:
-            checksum = _write_table(temporary, sources, bases, file_bytes)
+            checksum = _write_table(tmp, sources, bases, size)
             if _sources(model, layers) != sources:
                 raise ValueError("Checkpoint changed during Engram SSD preparation; result discarded")
-            os.replace(temporary, table)
-            table_stat = table.stat()
-            meta = dict(
-                complete=True,
-                version=version,
-                format=_format_version(sources),
-                sources=sources,
-                layer_row_bases=bases,
-                file_bytes=file_bytes,
-                sha256=checksum,
-                table_mtime_ns=table_stat.st_mtime_ns,
-                table_ctime_ns=table_stat.st_ctime_ns,
-                table_inode=table_stat.st_ino,
-                table_sample_hash=_sample_hash(table),
-            )
-            with meta_tmp.open("w") as stream:
-                json.dump(meta, stream, indent=2)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(meta_tmp, manifest)
-            _sync_directory(target)
+            os.replace(tmp, table)
+            write_json_atomic(manifest, meta | _table_identity(table) | {"sha256": checksum})
             _sync_directory(root)
         finally:
-            temporary.unlink(missing_ok=True)
-            meta_tmp.unlink(missing_ok=True)
-        logger.info("Engram SSD preparation complete: %s", table)
-    return result
+            tmp.unlink(missing_ok=True)
+        return result
