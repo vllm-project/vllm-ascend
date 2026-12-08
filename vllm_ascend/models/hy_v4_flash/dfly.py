@@ -298,8 +298,7 @@ class DFlyAttention(AscendHYV4FlashAttention):
         query_kv = self._pack_kv(kv_c, k_pe).reshape(batch, width, -1)
         flat_query_kv = query_kv.flatten(0, 1)
         share_history = (
-            source.use_pd_decode
-            and is_950()
+            is_950()
             and query.device.type == "npu"
             and self.use_fp8_cache
             and cache.dtype == torch.uint8
@@ -311,8 +310,8 @@ class DFlyAttention(AscendHYV4FlashAttention):
             selected = indices[first:last]
             tokens = slice(first * width, last * width)
             if share_history:
-                # build_reuse_indices repeats history across the query axis;
-                # only the causal tail changes. Keep that history shared in KV.
+                # Draft metadata shares history across queries in both deployment
+                # modes. Only the causal tail changes for each query.
                 history = selected[:, 0, :-width].clamp_min(0)
                 history_rows = self._gather(cache, block_table[first:last], block_size, history, slice(C8_ROW_BYTES))
                 rows = torch.cat((history_rows, query_kv[first:last]), dim=1)
