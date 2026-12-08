@@ -3,7 +3,6 @@
 """Kimi-only weight preparation for the shared expert's first projection."""
 
 import torch.nn.functional as F
-import torch_npu
 from vllm.model_executor.layers.linear import ColumnParallelLinear
 
 from vllm_ascend.device.hardware_profile import WeightFormat, get_current_hardware_profile
@@ -60,21 +59,6 @@ class _KimiSharedGateUpMXFP8LinearMethod(AscendW8A8MXFP8DynamicLinearMethod):
         layer.weight.data = layer._mxfp8_weight_buf.transpose(0, 1)
         layer.weight_scale.data = layer._mxfp8_scale_buf.transpose(0, 1)
         layer._mxfp8_transformed = True
-
-    def restore_weights_for_rl_loading(self, layer):
-        if not getattr(layer, "_mxfp8_shared_nk_nz_layout", False):
-            return super().restore_weights_for_rl_loading(layer)
-        if not getattr(layer, "_mxfp8_transformed", False):
-            return
-
-        orig_scale_shape = layer._mxfp8_original_shapes["weight_scale"]
-        # Give the loader separate ND storage; preserve captured NZ buffers.
-        layer.weight.data = torch_npu.npu_format_cast(layer._mxfp8_weight_buf, 2, **mxfp8_nz().cast_kwargs())
-        layer.weight_scale.data = layer._mxfp8_scale_buf.reshape(orig_scale_shape[0], -1)[
-            :, : orig_scale_shape[1]
-        ].clone()
-        layer._mxfp8_shared_nk_nz_layout = False
-        layer._mxfp8_transformed = False
 
 
 def _configure_shared_expert_mxfp8(shared_expert):

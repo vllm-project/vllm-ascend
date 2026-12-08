@@ -186,12 +186,11 @@ def test_installation_preserves_unsupported_or_specialized_methods(runtime, case
 
 
 @pytest.mark.parametrize("k", [128, 160, 256])
-def test_nk_views_reach_inherited_qmm_and_survive_repeated_reloads(runtime, k):
+def test_nk_views_reach_inherited_qmm(runtime, k):
     shared = make_shared(runtime, k=k)
     runtime.scope["_configure_shared_expert_mxfp8"](shared)
     layer = shared.gate_up_proj
     adapter = layer.quant_method
-    method = adapter.quant_method
     expected_weight = layer.weight.detach().clone()
     expected_scale = layer.weight_scale.detach().clone()
     adapter.process_weights_after_loading(layer)
@@ -214,32 +213,9 @@ def test_nk_views_reach_inherited_qmm_and_survive_repeated_reloads(runtime, k):
     assert runtime.npu.npu_quant_matmul.call_args.args[2] is layer.weight_scale
     runtime.npu.npu_format_cast.assert_called_once()  # No hot-path conversion.
 
-    for _ in range(3):
-        torch.testing.assert_close(captured_weight.float(), expected_weight.T.float(), rtol=0, atol=0)
-        padded = F.pad(expected_scale, (0, expected_scale.shape[1] % 2))
-        torch.testing.assert_close(captured_scale, padded.reshape(128, -1, 2).transpose(0, 1))
-        method.restore_weights_for_rl_loading(layer)
-        method.restore_weights_for_rl_loading(layer)
-        assert layer.weight.is_contiguous() and layer.weight_scale.is_contiguous()
-        assert layer.weight.data_ptr() != captured_weight.data_ptr()
-        assert layer.weight_scale.data_ptr() != captured_scale.data_ptr()
-        torch.testing.assert_close(layer.weight.float(), expected_weight.float(), rtol=0, atol=0)
-        torch.testing.assert_close(layer.weight_scale, expected_scale)
-        expected_weight = torch.randn_like(expected_weight.float()).to(torch.float8_e4m3fn)
-        expected_scale = torch.randint(0, 255, expected_scale.shape, dtype=torch.uint8)
-        previous_captured_weight = captured_weight.float().clone()
-        layer.weight.data.copy_(expected_weight)
-        layer.weight_scale.data.copy_(expected_scale)
-        torch.testing.assert_close(captured_weight.float(), previous_captured_weight, rtol=0, atol=0)
-        adapter.process_weights_after_loading(layer)
-        assert layer.weight.data_ptr() == captured_weight.data_ptr()
-        assert layer.weight_scale.data_ptr() == captured_scale.data_ptr()
-        assert layer.weight.stride() == captured_weight.stride()
-        assert layer.weight_scale.stride() == captured_scale.stride()
     torch.testing.assert_close(captured_weight.float(), expected_weight.T.float(), rtol=0, atol=0)
     padded = F.pad(expected_scale, (0, expected_scale.shape[1] % 2))
     torch.testing.assert_close(captured_scale, padded.reshape(128, -1, 2).transpose(0, 1))
-    assert [call.args[1] for call in runtime.npu.npu_format_cast.call_args_list] == [29, 2, 29, 2, 29, 2, 29]
 
 
 @pytest.mark.parametrize(
@@ -261,13 +237,10 @@ def test_ineligible_layout_delegates_to_parent(runtime, case):
         runtime.config.weight_nz_mode = 0
     elif case.startswith("_") or case == "skip_weight_nz_conversion":
         setattr(layer, case, True)
-    weight, scale = layer.weight.detach().clone(), layer.weight_scale.detach().clone()
+    weight = layer.weight.detach().clone()
     method = layer.quant_method.quant_method
     method.process_weights_after_loading(layer)
     assert not layer._mxfp8_shared_nk_nz_layout
     assert layer.weight.is_contiguous() and layer.weight_scale.is_contiguous()
     expected_weight = weight.T.unsqueeze(0) if case == "_single_group_gmm_nz" else weight.T
     torch.testing.assert_close(layer.weight.float(), expected_weight.float(), rtol=0, atol=0)
-    method.restore_weights_for_rl_loading(layer)
-    torch.testing.assert_close(layer.weight.float(), weight.float(), rtol=0, atol=0)
-    torch.testing.assert_close(layer.weight_scale, scale)
