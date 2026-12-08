@@ -54,8 +54,9 @@ def _patched_logger(monkeypatch):
 
 
 def _saw_window(lg):
+    calls = list(lg.info.call_args_list) + list(lg.debug.call_args_list)
     return any("prefix_window: force recompute" in str(c.args[0])
-               for c in lg.info.call_args_list)
+               for c in calls)
 
 
 # ---------------------------------------------------------------- P0-a
@@ -250,3 +251,34 @@ def test_async_variant_is_async_scheduler():
     from vllm.v1.core.sched.async_scheduler import AsyncScheduler
     assert issubclass(AsyncPrefixWindowScheduler, AsyncScheduler)
     assert issubclass(AsyncPrefixWindowScheduler, PrefixWindowScheduler)
+
+# ---------------------------------------------------------------- P0-h semantic
+@pytest.mark.parametrize(
+    "local_tokens, ext, expected",
+    [
+        (30000, 2048, 0),     # 总长按旧口径会 LOAD；按 ext 应 RECOMPUTE
+        (1536, 512, 512),     # 总长按旧口径会 RECOMPUTE；按 ext 应 LOAD
+        (1024, 1024, 1024),   # ext == tau1，边界 LOAD
+        (1024, 1025, 0),      # ext 刚进入窗口，RECOMPUTE
+        (30000, 23296, 23296),# ext == tau2，边界 LOAD
+    ],
+)
+def test_window_uses_incremental_external_tokens_only(monkeypatch, local_tokens, ext, expected):
+    """决策输入只取 connector 的增量外部命中 ext，不含本地 prefix-cache 命中。"""
+    from types import SimpleNamespace
+
+    inner = MagicMock()
+    inner.get_num_new_matched_tokens.return_value = (ext, False)
+    request = SimpleNamespace(
+        request_id="r",
+        num_computed_tokens=local_tokens,
+    )
+    proxy = _WindowedConnector(inner, TAU1, TAU2)
+    assert proxy.get_num_new_matched_tokens(request, 0) == (expected, False)
+
+# ---------------------------------------------------------------- P0-i async guard
+def test_async_scheduler_does_not_shadow_schedule():
+    """If upstream AsyncScheduler ever adds its own schedule(), warn here
+    instead of silently losing the window (the async path must call super())."""
+    from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+    assert "schedule" not in AsyncScheduler.__dict__

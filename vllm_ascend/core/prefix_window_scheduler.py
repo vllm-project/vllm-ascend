@@ -14,6 +14,11 @@ specific vLLM version, and nothing outside ``schedule()`` ever sees the proxy
 
 Config: additional_config.prefix_recompute_window = {enabled, tau1, tau2};
 disabled by default -> the stock Scheduler path is used unchanged.
+
+Decision input: the connector's INCREMENTAL external hit token count (``ext``)
+returned by ``get_num_new_matched_tokens``; local prefix-cache hits are NOT
+included. This matches upstream vLLM PR #69843 and the calibration experiments
+(they coincide when the local prefix cache is disabled).
 """
 from __future__ import annotations
 
@@ -72,13 +77,12 @@ class _WindowedConnector(KVConnectorBase_V1):
             request, num_computed_tokens)
         if ext is None:
             return None, load_async
-        h = (request.num_computed_tokens + int(num_computed_tokens)
-             + int(ext))
-        if ext > 0 and self._tau1 < h < self._tau2:
+        ext = int(ext)
+        if ext > 0 and self._tau1 < ext < self._tau2:
             logger.info(
-                "prefix_window: force recompute req=%s H=%d window=(%d,%d)",
-                request.request_id, h, self._tau1, self._tau2)
-            return 0, False
+                "prefix_window: force recompute req=%s ext=%d window=(%d,%d)",
+                request.request_id, ext, self._tau1, self._tau2)
+            return 0, False                  # force recompute: no external load
         return ext, load_async
 
     # ---- abstract methods of KVConnectorBase_V1, explicit delegation ----
