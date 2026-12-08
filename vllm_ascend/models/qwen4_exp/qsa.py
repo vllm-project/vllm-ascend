@@ -635,7 +635,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         seq_lens: torch.Tensor,
         current_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        """Dispatch prefill with a request plan (Union) and decode through format-selected GBSA."""
+        """Run Union for planned prefill batches and format-specific GBSA otherwise."""
         num_tokens = attn_metadata.num_actual_tokens
         output.zero_()
         if num_tokens == 0:
@@ -656,6 +656,8 @@ class AscendQSAImpl(AttentionImplBase[Any]):
                     raise ValueError("C8 Union prefill requires current K/V")
                 layout_kwargs: dict[str, Any] = {
                     "step_layouts": getattr(attn_metadata, "qsa_step_union_layouts", None),
+                    "packed_prefill": getattr(attn_metadata, "qsa_packed_prefill", False),
+                    "single_seq_len_bound": getattr(attn_metadata, "qsa_single_seq_len_bound", None),
                 }
                 active_table_cols = getattr(attn_metadata, "qsa_step_union_active_cols", 0)
                 if active_table_cols:
@@ -677,7 +679,12 @@ class AscendQSAImpl(AttentionImplBase[Any]):
                 table, request_plan = layout.block_table, layout.request_plan
                 v_scale = layer.fa_v.scale if kv_format is QSAKVCacheFormat.INT8_C8 else None
                 key_cache, value_cache = materialize_prepared_pages(
-                    kv_cache, current_kv, layout.pages, layout.current_destinations, v_scale=v_scale
+                    kv_cache,
+                    current_kv,
+                    layout.pages,
+                    layout.current_destinations,
+                    v_scale=v_scale,
+                    restore_indices=layout.restore_indices,
                 )
                 logger.info_once("QSA Union prefill uses step-local BF16 pages from the C8 cache.")
             return dispatch_qsa_attention(
@@ -919,6 +926,8 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
             metadata.qsa_request_plan,
             dense,
             step_layouts=step,
+            packed_prefill=getattr(metadata, "qsa_packed_prefill", False),
+            single_seq_len_bound=getattr(metadata, "qsa_single_seq_len_bound", None),
             active_table_cols=cols,
             superset_page_budget_ok=bounded,
         )
@@ -993,16 +1002,26 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
                     metadata.qsa_step_union_active_cols = active_cols
                 if superset_ok:
                     metadata.qsa_step_union_superset_ok = True
+            plan = metadata.qsa_request_plan
+            # Only complete prefill suffixes can replace every current row.
+            # PCP and mixed batches retain the general restore path.
             if (
                 pcp_context is None
+                and n > 0
                 and n == metadata.block_table.shape[0]
-                and len(metadata.qsa_request_plan.requests) == n
-                and not metadata.qsa_request_plan.decode_spans
+                and len(plan.requests) == n
+                and not plan.decode_spans
+                and plan.requests[0].query_start == 0
+                and plan.requests[-1].query_end == metadata.num_actual_tokens
                 and lengths_bound is not None
                 and lengths_bound.device.type == "cpu"
-                and fits_dense_page_budget(n, metadata.num_actual_tokens, int(lengths_bound[:n].sum()))
             ):
-                metadata.qsa_dense_page_layouts = {}
+                total_bound = int(lengths_bound[:n].sum())
+                metadata.qsa_packed_prefill = True
+                if n == 1:
+                    metadata.qsa_single_seq_len_bound = total_bound
+                if fits_dense_page_budget(n, metadata.num_actual_tokens, total_bound):
+                    metadata.qsa_dense_page_layouts = {}
         elif (
             any(phases.tolist())
             and isinstance(self.kv_cache_spec, QSAInt8C8Spec)
@@ -1333,15 +1352,25 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         super().process_weights_after_loading()
         kv_format = layer_kv_format(self)
         if kv_format is QSAKVCacheFormat.MXFP8_C8:
-            scale = self.attn.v_cache_scale
-            if bool((scale == 255).any()):
-                raise ValueError("QSA MXFP8 requires loaded finite static E8M0 fa_v.scale for every KV channel")
-            normalize_mxfp_v_scale(scale)
-            self.register_buffer(
-                "v_cache_scale_reciprocal",
-                torch.exp2(127 - scale.float()).to(self._qsa_model_dtype),
-                persistent=False,
-            )
+            self._refresh_mxfp_v_scale(kv_resident=False)
+
+    def _refresh_mxfp_v_scale(self, kv_resident: bool) -> None:
+        scale = self.attn.v_cache_scale
+        if bool((scale == 255).any()):
+            raise ValueError("QSA MXFP8 requires loaded finite static E8M0 fa_v.scale for every KV channel")
+        normalize_mxfp_v_scale(scale)
+        reciprocal = torch.exp2(127 - scale.float()).to(self._qsa_model_dtype)
+        if hasattr(self, "v_cache_scale_reciprocal"):
+            # Captured decode graphs retain the original quantizer input address.
+            self.v_cache_scale_reciprocal.copy_(reciprocal)
+        else:
+            self.register_buffer("v_cache_scale_reciprocal", reciprocal, persistent=False)
+        if kv_resident:
+            self._fill_v_scale_pages(self.kv_cache[3])
+
+    def _fill_v_scale_pages(self, pages: torch.Tensor) -> None:
+        scale = self.attn.v_cache_scale.view(1, 1, self.num_kv_heads, self.head_dim, 1)
+        pages.unflatten(-1, (self.head_dim, 2)).copy_(scale)
 
     def get_kv_cache_config(self, vllm_config: VllmConfig):
         if layer_kv_format(self) is QSAKVCacheFormat.BF16:
@@ -1377,7 +1406,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         if layer_kv_format(self) is not QSAKVCacheFormat.MXFP8_C8:
             return None
         cache = self.kv_cache[3].unflatten(-1, (self.head_dim // 16, 16, 2))
-        return self.attn.v_cache_scale, cache.permute(0, 2, 3, 1, 4, 5)
+        return self.attn.v_cache_scale, cache.permute(0, 2, 3, 1, 4, 5), self._refresh_mxfp_v_scale
 
     def _main_fused_norm_rope_eligible(
         self,
@@ -1434,8 +1463,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         if layer_kv_format(self) is QSAKVCacheFormat.MXFP8_C8:
             if len(kv_cache) != 4:
                 raise ValueError("QSA MXFP8 requires K/V and two scale caches")
-            scale = self.attn.v_cache_scale.view(1, 1, self.num_kv_heads, self.head_dim, 1)
-            kv_cache[3].unflatten(-1, (self.head_dim, 2)).copy_(scale)
+            self._fill_v_scale_pages(kv_cache[3])
         self.kv_cache = kv_cache
 
     def _run_qsa(

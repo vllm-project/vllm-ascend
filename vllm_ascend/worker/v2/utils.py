@@ -127,6 +127,7 @@ class C8VScaleCacheEntry:
     value_scale_cache: torch.Tensor
     kernel_blocks_per_page: int
     value_scale_cpu: torch.Tensor
+    refresh_scale: Callable[[bool], None] | None = None
 
 
 class C8KVBlockZeroer:

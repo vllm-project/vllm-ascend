@@ -704,6 +704,7 @@ class NPUModelRunner(GPUModelRunner):
         if num_blocks <= 0:
             return
         for layer in self.compilation_config.static_forward_context.values():
+            refresh_scale = None
             if isinstance(getattr(layer, "impl", None), AscendC8MXFPAttentionBackendImpl):
                 scale, value_scale_cache = layer.v_cache_scale, layer.kv_cache[3]
                 fill_mxfp_v_scale_cache(scale, value_scale_cache)
@@ -713,7 +714,7 @@ class NPUModelRunner(GPUModelRunner):
                 entry = getter(layer) if getter is not None else None
                 if entry is None:
                     continue
-                scale, value_scale_cache = entry
+                scale, value_scale_cache, refresh_scale = entry
             assert value_scale_cache.shape[0] % num_blocks == 0
             kernel_blocks_per_page = value_scale_cache.shape[0] // num_blocks
             # Keep a host copy so kv_cache wake-up does not read weights-pool
@@ -724,11 +725,12 @@ class NPUModelRunner(GPUModelRunner):
                     value_scale_cache=value_scale_cache,
                     kernel_blocks_per_page=kernel_blocks_per_page,
                     value_scale_cpu=scale.detach().to(device="cpu", copy=True),
+                    refresh_scale=refresh_scale,
                 )
             )
 
-    def refresh_c8_mxfp_v_scale_cpu_copies(self) -> None:
-        """Refresh host CPU copies of static V scales after weight reload/update.
+    def refresh_c8_mxfp_v_scale_cpu_copies(self, *, kv_resident: bool = False) -> None:
+        """Refresh host copies and resident dedicated scale banks after weight reload/update.
 
         Skip overwriting a snapshot if the live parameter contains zeros (e.g. a
         level-2 discarded page untouched by a partial update or a checkpoint
@@ -737,6 +739,9 @@ class NPUModelRunner(GPUModelRunner):
         for entry in self._c8_mxfp_v_scale_caches:
             refreshed = entry.value_scale.detach().to(device="cpu", copy=True)
             if bool((refreshed != 0).all()):
+                # Kernel-format updates can bypass the layer post-load hook.
+                if entry.refresh_scale is not None and not torch.equal(refreshed, entry.value_scale_cpu):
+                    entry.refresh_scale(kv_resident)
                 entry.value_scale_cpu = refreshed
 
     def restore_c8_mxfp_v_scale_caches(self) -> None:
