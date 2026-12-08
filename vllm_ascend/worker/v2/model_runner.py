@@ -123,7 +123,6 @@ from vllm_ascend.utils import (
     enable_sfa_dcp_sharded_indexer,
     get_mamba_cache_mode,
     get_pcp_profile_num_tokens,
-    is_c8_mxfp_kv_quant,
     is_deepseek_v41,
     lmhead_tp_enable,
     lmhead_tp_max_num_logits,
@@ -516,11 +515,10 @@ class NPUModelRunner(GPUModelRunner):
             cache_dtype=self.cache_config.cache_dtype,
             excluded_cache_components=excluded_cache_components,
         )
-        c8_v_scale_caches = getattr(self, "_c8_mxfp_v_scale_caches", None)
-        if is_c8_mxfp_kv_quant(self.vllm_config) or c8_v_scale_caches:
+        entries = getattr(self, "_c8_mxfp_v_scale_caches", None)
+        if entries:
             # The zeroer skips the static V scales (4th tuple component); the
             # wrapper restores them on pages reassigned from Mamba.
-            entries = self._c8_mxfp_v_scale_caches if c8_v_scale_caches is None else c8_v_scale_caches
             self.kv_block_zeroer = C8KVBlockZeroer(  # type: ignore[assignment]
                 self.kv_block_zeroer, entries, fill_mxfp_v_scale_cache
             )
@@ -705,6 +703,10 @@ class NPUModelRunner(GPUModelRunner):
         if num_blocks <= 0:
             return
         for layer in self.compilation_config.static_forward_context.values():
+            # KV-sharing consumers alias their owner's pages. Only the owner
+            # supplies the calibration used to restore those pages.
+            if getattr(layer, "kv_sharing_target_layer_name", None):
+                continue
             refresh_scale = None
             if isinstance(getattr(layer, "impl", None), AscendC8MXFPAttentionBackendImpl):
                 scale, value_scale_cache = layer.v_cache_scale, layer.kv_cache[3]

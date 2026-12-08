@@ -87,6 +87,12 @@ direct_register_custom_op(
 )
 
 
+def _is_prequantized_input(x: object) -> bool:
+    return isinstance(x, PreparedLinearInput) or (
+        isinstance(x, tuple) and len(x) == 2 and isinstance(x[0], torch.Tensor) and isinstance(x[1], torch.Tensor)
+    )
+
+
 def _should_keep_nd_for_compatibility_weight(weight: torch.Tensor) -> bool:
     return (
         get_current_hardware_profile().weight_layout_policy is WeightLayoutPolicy.FORCE_NZ
@@ -336,7 +342,7 @@ class AscendMergedColumnParallelLinear(MergedColumnParallelLinear):
         if self.custom_op is not None:
             return self.custom_op.apply(input_)
 
-        if isinstance(input_, (tuple, PreparedLinearInput)):
+        if _is_prequantized_input(input_):
             return apply_prequantized_column(self, input_)
 
         return super().forward(input_)
@@ -428,7 +434,7 @@ class AscendRowParallelLinear(RowParallelLinear):
         if self.custom_op is not None:
             return self.custom_op.apply(input_)
 
-        if isinstance(input_, (tuple, PreparedLinearInput)):
+        if _is_prequantized_input(input_):
             return apply_prequantized_row(self, input_)
 
         return super().forward(input_)
@@ -584,7 +590,7 @@ class AscendColumnParallelLinear(ColumnParallelLinear):
         if self.custom_op is not None:
             return self.custom_op.apply(input_)
 
-        if isinstance(input_, (tuple, PreparedLinearInput)):
+        if _is_prequantized_input(input_):
             return apply_prequantized_column(self, input_)
 
         return super().forward(input_)

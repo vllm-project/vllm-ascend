@@ -11,7 +11,7 @@ Architecture Overview:
   * ``BF16`` (fallback / skipped draft layers)
   * ``MXFP8_C8`` (Ascend A5: dynamic MXFP8 Q/K + calibrated per-channel E8M0 V,
     with separate ``qsa_k_scale`` / ``qsa_v_scale`` slab regions)
-  * ``INT8_C8`` (Ascend A2 / A3 shared format: dynamic INT8 Q/K with FP32 scales
+  * ``INT8_C8`` (reserved for future Ascend A2 / A3 support, dynamic INT8 Q/K with FP32 scales
     packed per 128-token page + calibrated per-channel FP32 V scales)
 - Layer 3 (Hardware Operator Dispatch): ``HardwareProfile`` capabilities select
   chip-specific GBSA / QLI / cache-store kernels and alignment rules.

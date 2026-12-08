@@ -727,17 +727,19 @@ class NPUPlatform(Platform):
 
         return AscendMLAPrefillBackend
 
-    @classmethod
-    def _validate_explicit_mxfp_block_size(cls, vllm_config: VllmConfig) -> None:
+    @staticmethod
+    def _validate_explicit_mxfp_block_size(vllm_config: VllmConfig) -> None:
         """MXFP8 layers can bind backends outside the attention selector. Validate
         explicit sizes here before upstream skips selection or aligns hybrid pages.
         """
-        from vllm.config.vllm import set_current_vllm_config
+        from vllm.config.vllm import get_layers_from_vllm_config, set_current_vllm_config
+        from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 
         block_size = vllm_config.cache_config.block_size
         with set_current_vllm_config(vllm_config):
-            for backend in cls._find_non_ssm_backends(vllm_config):
-                if not backend.supports_block_size(block_size):
+            layers = get_layers_from_vllm_config(vllm_config, AttentionLayerBase)
+            for backend in dict.fromkeys(layer.get_attn_backend() for layer in layers.values()):
+                if not backend.is_ssm() and not backend.supports_block_size(block_size):
                     raise ValueError(
                         f"{backend.__name__} does not support --block-size {block_size}. "
                         f"Supported kernel block sizes: {backend.get_supported_kernel_block_sizes()}."
@@ -775,7 +777,7 @@ class NPUPlatform(Platform):
         if _get_deepseek_v4_variant(model_config) == "V4.1":
             return
 
-        if cache_config.user_specified_block_size and is_c8_mxfp_kv_quant(vllm_config):
+        if getattr(cache_config, "user_specified_block_size", False) and is_c8_mxfp_kv_quant(vllm_config):
             cls._validate_explicit_mxfp_block_size(vllm_config)
 
         super().update_block_size_for_backend(vllm_config)

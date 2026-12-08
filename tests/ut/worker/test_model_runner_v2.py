@@ -2226,6 +2226,26 @@ def test_fill_c8_mxfp_v_scale_caches_fills_and_registers():
     assert not hasattr(runner, "kv_block_zeroer")
 
 
+def test_fill_c8_mxfp_v_scale_caches_registers_only_page_owners():
+    shape = mxfp_v_scale_cache_shape(2, 128, 2, 64)
+    backing = torch.zeros((2, *shape), dtype=torch.uint8)
+    first, second, alias = (_c8_mxfp_layer() for _ in range(3))
+    first.kv_cache = (None, None, None, backing[0])
+    second.kv_cache = (None, None, None, backing[1])
+    alias.kv_sharing_target_layer_name = "first"
+    alias.kv_cache = first.kv_cache
+    alias.v_cache_scale.fill_(42)
+    runner = _c8_mxfp_runner({"first": first, "alias": alias, "second": second})
+
+    runner._fill_c8_mxfp_v_scale_caches()
+
+    entries = runner._c8_mxfp_v_scale_caches
+    assert len(entries) == 2
+    assert entries[0].value_scale is first.v_cache_scale
+    assert entries[1].value_scale is second.v_cache_scale
+    assert torch.equal(backing[0], backing[1])
+
+
 def test_fill_c8_mxfp_v_scale_caches_skips_non_c8_layers():
     layer = SimpleNamespace(impl=object(), kv_cache=(MagicMock(), MagicMock()))
     runner = _c8_mxfp_runner({"plain": layer})

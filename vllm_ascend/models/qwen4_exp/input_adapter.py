@@ -254,20 +254,7 @@ class Qwen4ExpPreparedInputAdapter:
                 prepared_this_step=prepared_this_step,
             )
             kv_format = layer_kv_format(layer)
-            if kv_format is QSAKVCacheFormat.INT8_C8:
-                if (
-                    getattr(main, "c8_prefill_kv_length", None) is None
-                    and getattr(main, "qsa_request_plan", None) is None
-                ):
-                    self._prepare_gbsa(
-                        layer,
-                        main,
-                        raw,
-                        full_graph=full_graph,
-                        kv_format=kv_format,
-                        prepared_this_step=prepared_this_step,
-                    )
-            elif getattr(main, "qsa_request_plan", None) is None:
+            if getattr(main, "qsa_request_plan", None) is None:
                 self._prepare_gbsa(
                     layer,
                     main,
@@ -397,7 +384,6 @@ class Qwen4ExpPreparedInputAdapter:
             # Sharded PCP can leave a rank without local query rows.
             main.qsa_gbsa_metadata = None
             main.qsa_mxfp8_gbsa_metadata = None
-            main.qsa_c8_gbsa_metadata = None
             return
         requests = int(raw.seq_lens.shape[0])
         token_to_req = raw.token_to_req[:rows]
@@ -405,11 +391,10 @@ class Qwen4ExpPreparedInputAdapter:
         max_groups = int(layer.indexer.token_topk // layer.indexer.compress_ratio)
         num_kv_heads = int(layer.num_kv_heads)
         is_mxfp8 = kv_format is QSAKVCacheFormat.MXFP8_C8
-        is_int8 = kv_format is QSAKVCacheFormat.INT8_C8
-        field = "qsa_mxfp8_gbsa_metadata" if is_mxfp8 else "qsa_c8_gbsa_metadata" if is_int8 else "qsa_gbsa_metadata"
-        quant_mode = (
-            int(GBSAQuantMode.MXFP8) if is_mxfp8 else int(GBSAQuantMode.INT8_QK_DYNAMIC_V_STATIC) if is_int8 else 0
-        )
+        if kv_format is QSAKVCacheFormat.INT8_C8:
+            raise NotImplementedError("A2/A3 INT8 GBSA metadata preparation is pending implementation.")
+        field = "qsa_mxfp8_gbsa_metadata" if is_mxfp8 else "qsa_gbsa_metadata"
+        quant_mode = int(GBSAQuantMode.MXFP8) if is_mxfp8 else 0
 
         graph_offsets = getattr(main, "qsa_graph_query_offsets", None)
         graph_cu_q: torch.Tensor | None = None
@@ -439,7 +424,7 @@ class Qwen4ExpPreparedInputAdapter:
             main.qsa_request_cu_q = None
         cu_q: torch.Tensor | None = getattr(main, "qsa_request_cu_q", None)
         request_layout = cu_q is not None
-        if (is_mxfp8 or is_int8) and getattr(layer.indexer, "skip_topk", False):
+        if is_mxfp8 and getattr(layer.indexer, "skip_topk", False):
             # The saved LI-v2 selection determines the draft step's schedule.
             # Populate persistent offsets before leaving the prepared path.
             if graph_cu_q is not None and graph_offsets is not None and not fixed_width:
@@ -463,12 +448,7 @@ class Qwen4ExpPreparedInputAdapter:
         )
         prepared = prepared_this_step.get(signature)
         if prepared is not None:
-            if is_int8 and isinstance(prepared, tuple):
-                setattr(main, field, prepared[0])
-                main.qsa_c8_used_q = prepared[1]
-                main.qsa_c8_has_visible = prepared[2]
-            else:
-                setattr(main, field, prepared)
+            setattr(main, field, prepared)
             return
         if graph_cu_q is not None and graph_offsets is not None and not fixed_width:
             graph_cu_q.copy_(graph_offsets)
@@ -494,9 +474,7 @@ class Qwen4ExpPreparedInputAdapter:
             kv_lengths = raw.seq_lens
         # FULL graph slots can reserve more queries than a padded request has KV.
         # Keep storage offsets for indexing and pass the usable causal span separately.
-        used_q = (
-            torch.minimum(cu_q.diff().to(torch.int32), kv_lengths) if (is_mxfp8 or is_int8) and request_layout else None
-        )
+        used_q = torch.minimum(cu_q.diff().to(torch.int32), kv_lengths) if is_mxfp8 and request_layout else None
         common = dict(
             seqused_q=used_q,
             cu_seqlens_q=cu_q,
@@ -526,22 +504,7 @@ class Qwen4ExpPreparedInputAdapter:
             generated if request_layout and graph_cu_q is None else self._persistent_metadata(signature, generated)
         )
         setattr(main, field, prepared)
-        if is_int8:
-            persist_aux = not (request_layout and graph_cu_q is None)
-            cached_used_q = (
-                self._persistent_metadata((*signature, "used_q"), used_q)
-                if persist_aux and used_q is not None
-                else used_q
-            )
-            has_visible = (visible > 0).view(-1, 1, 1)
-            cached_has_visible = (
-                self._persistent_metadata((*signature, "has_visible"), has_visible) if persist_aux else has_visible
-            )
-            main.qsa_c8_used_q = cached_used_q
-            main.qsa_c8_has_visible = cached_has_visible
-            prepared_this_step[signature] = (prepared, cached_used_q, cached_has_visible)
-        else:
-            prepared_this_step[signature] = prepared
+        prepared_this_step[signature] = prepared
 
 
 __all__ = ["Qwen4ExpPreparedInputAdapter"]

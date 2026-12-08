@@ -703,13 +703,6 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         if kv_format is QSAKVCacheFormat.INT8_C8:
             if len(kv_cache) != 3:
                 raise ValueError("QSA INT8 C8 cache requires K, V and K scales")
-            reuse_selection = getattr(layer.indexer, "skip_topk", False)
-            prepared_metadata = None if reuse_selection else getattr(attn_metadata, "qsa_c8_gbsa_metadata", None)
-            cu_q = getattr(attn_metadata, "qsa_request_cu_q", None) if prepared_metadata is not None else None
-            used_q = getattr(attn_metadata, "qsa_c8_used_q", None) if prepared_metadata is not None else None
-            has_visible = getattr(attn_metadata, "qsa_c8_has_visible", None) if prepared_metadata is not None else None
-            if has_visible is not None and has_visible.shape[0] != num_tokens:
-                has_visible = None
             return qsa_int8_c8_attention(
                 query[:num_tokens],
                 key_cache,
@@ -724,11 +717,6 @@ class AscendQSAImpl(AttentionImplBase[Any]):
                 layer.c8_p_scale,
                 key_scales=kv_cache[2],
                 prefill_kv_length=getattr(attn_metadata, "c8_prefill_kv_length", None),
-                prepared_metadata=prepared_metadata,
-                query_start_loc=cu_q,
-                max_query_len=max(getattr(attn_metadata, "max_query_len", 1), 1) if cu_q is not None else 1,
-                used_q=used_q,
-                has_visible=has_visible,
             )
 
         scales: dict[str, torch.Tensor] = {}
