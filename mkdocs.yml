@@ -275,6 +275,7 @@ nav:
         - tutorials/models/Qwen2.5-Math-RM-72B.md
         - tutorials/models/InternVL3.5.md
         - tutorials/models/Dots3-Note.md
+        - tutorials/models/test_l2_validation.md
     - Feature Tutorials:
         - tutorials/features/index.md
         - tutorials/features/pd_colocated_mooncake_multi_instance.md
@@ -342,6 +343,7 @@ nav:
         - user_guide/feature_guide/batch_job_aware_scheduler.md
         - user_guide/feature_guide/dyntra_lb.md
         - user_guide/feature_guide/rl.md
+        - user_guide/feature_guide/test_l2_validation.md
     - user_guide/release_notes.md
   - Developer Guide:
     - developer_guide/index.md
