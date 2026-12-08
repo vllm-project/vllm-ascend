@@ -706,10 +706,13 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             return None
         k_cache, scales = self.k_cache.kv_cache
         slots = metadata.slot_mapping
+        cache_pages = k_cache.size(0)
+        flashinfer_pages = 4096
         if (
-            k_cache.shape != (4096, 128, 1, 128)
+            cache_pages < flashinfer_pages
+            or k_cache.shape[1:] != (128, 1, 128)
             or k_cache.dtype != torch.float8_e4m3fn
-            or scales.shape != (4096, 128, 1, 1)
+            or scales.shape != (cache_pages, 128, 1, 1)
             or scales.dtype != torch.float32
             or slots.numel() != tokens
             or slots.dtype not in (torch.int32, torch.int64)
@@ -731,8 +734,8 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 self.k_norm.weight,
                 self.k_norm.bias,
                 self.q_hadamard,
-                as_byte_view(k_cache),
-                scales,
+                as_byte_view(k_cache[:flashinfer_pages]),
+                scales[:flashinfer_pages],
                 slots.view(-1).to(torch.int32),
                 backend="catlass_dsl",
             )
@@ -2055,8 +2058,13 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             )
 
         num_decode_tokens = 0
-        if is_pcp_sharded or self.use_dcp:
-            # PCP's gather and native DCP's fused store need the decode boundary.
+        flashinfer_eager_decode = (
+            not self.use_pcp
+            and self.vllm_config.attention_config.indexer_kv_dtype == "fp8"
+            and flashinfer_kimi_enabled(self.vllm_config, require_eager=True)
+        )
+        if is_pcp_sharded or self.use_dcp or flashinfer_eager_decode:
+            # PCP gather, native DCP store and the eager FlashInfer prologue need the decode boundary.
             _, _, num_decode_tokens, _ = split_decodes_and_prefills(
                 common_attn_metadata,
                 decode_threshold=self.decode_threshold,
