@@ -1,0 +1,4 @@
+pr: 25091
+entries:
+  - category: bugfix
+    text: Fixed Engram and PLE CPU offload failing at startup with aclrtHostRegisterV2 error 107000 on HDK 26.2 and later by registering host UVA memory with MAPPED only. No configuration change is required.
