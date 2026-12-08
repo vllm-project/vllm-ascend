@@ -357,6 +357,7 @@ def test_fa3_pcp_gathers_padded_kv_and_keeps_local_queries(fa3, sharded, replica
     )
     fa3.get_scheduler_metadata.return_value = torch.zeros(8, dtype=torch.uint8)
     metadata = builder.build(0, common)
+    assert metadata.num_input_tokens == 4 and metadata.num_decode_tokens == 1
     assert metadata.slot_mapping is slots
     assert metadata.query_start_loc.data_ptr() == offsets.data_ptr()
     query = torch.ones(4, 4, 128, dtype=torch.bfloat16)
@@ -364,6 +365,7 @@ def test_fa3_pcp_gathers_padded_kv_and_keeps_local_queries(fa3, sharded, replica
     fa3._gather_prefill_cache_inputs.return_value = ((gathered, gathered), slots[replicated:])
     fa3.flash_attn_with_kvcache.return_value = query
     impl = fa3.AscendFlashAttentionImpl(4, 128, 0.1, num_kv_heads=1)
+    impl.vllm_config = NS(parallel_config=builder.parallel_config, cache_config=NS())
     layer = NS(layer_name="draft", _k_scale_float=1.0, _v_scale_float=1.0)
     cache = torch.zeros(2, 1, 128, 1, 128, dtype=torch.bfloat16)
     impl.forward(layer, query, query[:, :1], query[:, :1], cache, metadata, torch.empty_like(query))
@@ -371,6 +373,15 @@ def test_fa3_pcp_gathers_padded_kv_and_keeps_local_queries(fa3, sharded, replica
     assert inputs[0].shape[0] == 4 and mapping is slots and prefix == replicated
     assert fa3.DeviceOperator.reshape_and_cache.call_args.kwargs["key"] is gathered
     assert fa3.flash_attn_with_kvcache.call_args.args[0] is query
+
+    # A replicated draft on the same worker keeps a local, padded mapping.
+    common.pcp_context = None
+    common.slot_mapping = slots[:4]
+    local = builder.build(0, common)
+    fa3._gather_prefill_cache_inputs.reset_mock()
+    impl.forward(layer, query, query[:, :1], query[:, :1], cache, local, torch.empty_like(query))
+    fa3._gather_prefill_cache_inputs.assert_not_called()
+    assert fa3.DeviceOperator.reshape_and_cache.call_args.kwargs["key"].shape[0] == 3
 
 
 def test_cache_write_precedes_attention_and_transfer_completion(fa3):
@@ -394,7 +405,7 @@ def test_cache_write_precedes_attention_and_transfer_completion(fa3):
     fa3.flash_attn_with_kvcache.side_effect = record_attention
     impl = fa3.AscendFlashAttentionImpl(4, 128, 0.1, num_kv_heads=1, sliding_window=8)
     metadata = NS(
-        pcp_local_num_input_tokens=None,
+        num_input_tokens=2,
         num_actual_tokens=2,
         slot_mapping=torch.arange(2),
         seq_lens=torch.tensor([3]),
@@ -583,7 +594,7 @@ def _check_cache_layout(fa3, monkeypatch, layout, heads, layout_source, runtime_
     fa3.DeviceOperator.reshape_and_cache.side_effect = write_cache
     fa3.flash_attn_with_kvcache.side_effect = attention
     metadata = NS(
-        pcp_local_num_input_tokens=None,
+        num_input_tokens=2,
         num_actual_tokens=2,
         slot_mapping=slots,
         seq_lens=torch.tensor([4, 2]),

@@ -135,8 +135,8 @@ class AscendFlashAttentionMetadata(AttentionMetadata):
     slot_mapping: torch.Tensor
     max_query_len: int
     causal: bool
-    pcp_local_num_input_tokens: int | None = None
-    num_replicated_tokens: int = 0
+    num_input_tokens: int
+    num_decode_tokens: int
 
     # spec -> tiling tensor consumed by each layer's forward. In graph mode this
     # aliases the builder's cache dictionary for the current graph_key; eager
@@ -333,26 +333,21 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
                 scheduler_metadata[spec] = buffer[: tiling.numel()].copy_(tiling)
             else:
                 scheduler_metadata[spec] = tiling
-        local_tokens = None
-        replicated = 0
+        num_decode_tokens = 0
         slots = common.slot_mapping[: common.num_actual_tokens]
         if uses_pcp_sharded_layout(common, self.parallel_config.prefill_context_parallel_size > 1):
             slots = common.slot_mapping
-            local_tokens, remainder = divmod(slots.numel(), self.parallel_config.prefill_context_parallel_size)
-            if remainder or local_tokens < common.num_actual_tokens:
-                raise ValueError("Invalid PCP slot mapping for the rank-local FA3 batch")
-            _, _, decode_tokens, _ = split_decodes_and_prefills(
+            _, _, num_decode_tokens, _ = split_decodes_and_prefills(
                 common, decode_threshold=self.reorder_batch_threshold, treat_short_extends_as_decodes=False
             )
-            replicated = get_pcp_num_replicated_tokens(decode_tokens, self.parallel_config.pcp_shard_decode_requests)
         return AscendFlashAttentionMetadata(
             num_actual_tokens=common.num_actual_tokens,
             query_start_loc=query_start_loc,
             seq_lens=seq_lens,
             block_tables=block_tables,
             slot_mapping=slots,
-            pcp_local_num_input_tokens=local_tokens,
-            num_replicated_tokens=replicated,
+            num_input_tokens=num_input_tokens,
+            num_decode_tokens=num_decode_tokens,
             max_query_len=max_query_len,
             causal=common.causal,
             scheduler_metadata=scheduler_metadata,
@@ -481,11 +476,16 @@ class AscendFlashAttentionImpl(AttentionImpl[AscendFlashAttentionMetadata]):
         if attn_metadata is None:
             return output.fill_(0)
         if key is not None and value is not None:
-            local_tokens = attn_metadata.pcp_local_num_input_tokens
             slots = attn_metadata.slot_mapping
-            if local_tokens is not None:
+            num_input_tokens = attn_metadata.num_input_tokens
+            # Only a sharded PCP step carries slots for more than one rank.
+            if slots.numel() > num_input_tokens:
                 (key, value), slots = _gather_prefill_cache_inputs(
-                    (key[:local_tokens], value[:local_tokens]), slots, attn_metadata.num_replicated_tokens
+                    (key[:num_input_tokens], value[:num_input_tokens]),
+                    slots,
+                    get_pcp_num_replicated_tokens(
+                        attn_metadata.num_decode_tokens, self.vllm_config.parallel_config.pcp_shard_decode_requests
+                    ),
                 )
             else:
                 key, value = key[: attn_metadata.num_actual_tokens], value[: attn_metadata.num_actual_tokens]
