@@ -410,6 +410,36 @@ class TestSharedPCPMetadata:
         if expect_local and expect_native:
             assert metadata.qli_metadata.data_ptr() != metadata.qli_local_metadata.data_ptr()
 
+    def test_native_qli_metadata_uses_compact_cumulative_query_lengths(self, builders, monkeypatch):
+        template = builders(world=1, max_seqs=4, specialized=True, ratio=1)["index_k"]
+        builder = dsa_v41.AscendDSAV41IndexerMetadataBuilder(
+            template.kv_cache_spec, template.layer_names, template.vllm_config, torch.device("cpu")
+        )
+        builder._supports_device_ops = True
+        builder._uses_a5_packed_cache = False
+        builder._device_metadata_enabled = False
+        config = builder.vllm_config.model_config.hf_text_config
+        config.index_n_heads = 32
+        config.index_head_dim = 128
+        config.compress_ratios = [1]
+        config.index_source_layer_ids = [0]
+        config.candidate_source_layer_id = 0
+        config.candidate_topk_blocks = 64
+        config.candidate_block_size = 8
+        native = Mock(return_value=torch.ones(dsa_v41.V41_METADATA_BUFFER_SIZE, dtype=torch.int32))
+        monkeypatch.setattr(dsa_v41, "get_cann_qli_ops", lambda: (None, native))
+
+        common = _batch(2, 0, "prefill").local
+        offsets = common.query_start_loc[: common.num_reqs + 1].int()
+        padded_offsets = torch.cat((offsets, offsets.new_tensor([-7])))[: offsets.numel()]
+        common = common.replace(query_start_loc=padded_offsets)
+        builder.build(0, common, update_cache=False)
+
+        native.assert_called_once()
+        native_offsets = native.call_args.kwargs["cu_seqlens_q"]
+        torch.testing.assert_close(native_offsets, offsets)
+        assert native_offsets.untyped_storage().nbytes() == offsets.numel() * offsets.element_size()
+
     def test_direct_build_without_batch_cache(self, builders):
         builder = builders(specialized=True)["swa"]
         batch = _batch(2, 0, "prefill")

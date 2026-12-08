@@ -1862,9 +1862,13 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
 
                 def build_qli_metadata() -> None:
                     _, qli_metadata = get_cann_qli_ops()
+                    native_kwargs = metadata_kwargs()
+                    # The native metadata kernel derives the batch size from
+                    # the cumulative offsets' storage, which may have padding.
+                    native_kwargs["cu_seqlens_q"] = native_kwargs["cu_seqlens_q"].clone()
                     value = qli_metadata(
                         *args,
-                        **metadata_kwargs(),
+                        **native_kwargs,
                         candidate_topk_blocks=candidate_blocks,
                         candidate_block_size=candidate_block_size,
                     )
