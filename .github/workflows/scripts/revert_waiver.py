@@ -33,6 +33,10 @@ WAIVABLE_GITHUB_PATHS = frozenset(
         ".github/workflows/configs/weekly_config.yaml",
         ".github/workflows/scripts/test_config.yaml",
         ".github/workflows/scripts/estimated_times.yaml",
+        ".github/workflows/scripts/runner_label.json",
+        ".github/workflows/scripts/csrc_cache_targets.json",
+        ".github/workflows/scripts/upstream_config.yaml",
+        ".github/workflows/scripts/main2main_tests.json",
     }
 )
 
@@ -76,12 +80,16 @@ def label_actor_has_write_access(repo_url: str, token: str, event: dict) -> bool
 
 
 def is_protected_github_path(path: str) -> bool:
+    """Return True only for .github/ paths that carry pipeline logic.
+
+    Pure-runtime data files listed in WAIVABLE_GITHUB_PATHS are not protected.
+    """
     normalized = path.casefold()
-    return (normalized == ".github" or normalized.startswith(".github/")) and path not in WAIVABLE_GITHUB_PATHS
+    return (normalized == ".github" or normalized.startswith(".github/")) and normalized not in WAIVABLE_GITHUB_PATHS
 
 
 def inspect_pr_paths(pr_url: str, token: str, pr: dict) -> tuple[dict, bool]:
-    """Return the current PR and whether its diff touches a protected .github path."""
+    """Return the current PR and whether its verified diff touches protected .github logic."""
     changed_files = pr["changed_files"]
     if not 0 < changed_files < FILE_LIST_LIMIT:
         raise ValueError("The complete PR file list is unavailable.")
@@ -119,12 +127,12 @@ def check_waiver(*, confirm: bool = False) -> int:
     token = os.environ["GH_TOKEN"]
     try:
         pr = read_api(pr_url, token)
-        if not (
-            pr["state"] == "open"
-            and pr["head"]["sha"] == expected_head
-            and "[revert]" in pr["title"].casefold()
-            and skip_ci_label(pr)
-        ):
+        title_lower = pr["title"].casefold()
+        # Accept both the vLLM-style "[Revert] ..." prefix and GitHub's auto-
+        # generated 'Revert "..."' title. GitHub Community PRs commonly use the
+        # latter form and otherwise cannot trigger the waiver job.
+        is_revert_title = ("[revert]" in title_lower) or title_lower.startswith('revert "')
+        if not (pr["state"] == "open" and pr["head"]["sha"] == expected_head and is_revert_title and skip_ci_label(pr)):
             raise ValueError("The PR no longer meets the waiver conditions.")
 
         label_event = active_label_event(repo_url, token, pr_number)

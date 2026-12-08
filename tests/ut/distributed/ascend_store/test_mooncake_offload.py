@@ -595,9 +595,11 @@ def test_layerwise_prefill_keeps_checkpoint_for_partial_tail(monkeypatch, offloa
         original_block_size=128,
         kv_cache_group_families=(),
         hash_block_size=128,
+        num_hash_lookahead_tokens=0,
     )
     tracker = SimpleNamespace(prefill_end_tokens=1030, token_len=target)
-    meta = pool_scheduler.BaseKVPoolScheduler._build_req_meta(scheduler, tracker, [], None, [0] * 1030, False)
+    request = SimpleNamespace(block_hashes=[], all_token_ids=[0] * 1030)
+    meta = pool_scheduler.BaseKVPoolScheduler._build_req_meta(scheduler, tracker, request, None, [0] * 1030, False)
     assert meta.is_last_chunk is is_last_chunk
 
 
