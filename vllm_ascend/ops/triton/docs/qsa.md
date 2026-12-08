@@ -40,7 +40,7 @@ page holds all 128-byte code vectors followed by all four-byte FP32 scales.
 The scale region requires four-byte alignment. The indexer also accepts
 separate code and scale views. See [indexer cache views](../../../models/qwen4_exp/lightning_indexer.py).
 
-### `try_store_qsa_mxfp8_kv(key, value, scale, key_cache, value_cache, scale_cache, slots)`
+### `store_qsa_mxfp8_kv(key, value, scale, key_cache, value_cache, scale_cache, slots)`
 
 The caller dynamically quantizes K in groups of 32 channels and quantizes V
 with the reciprocal of the checkpoint's per-channel scale. The Triton kernel
@@ -51,16 +51,15 @@ pages and `D` is the head dimension. Each TP rank owns one KV head.
 | --- | --- | --- | --- |
 | `key`, `value` | Input | E4M3 `[N, 1, D]` each | Contiguous |
 | `scale` | Input | E8M0 bytes (uint8) `[N, 1, D/32]` | Contiguous dynamic K scales |
-| `slots` | Input | Integer `[S]` | Unit stride, physical token IDs |
+| `slots` | Input | Integer `[S]` | Physical token IDs, made contiguous before launch |
 | `key_cache`, `value_cache` | In-place output | E4M3 `[P, 128, 1, D]` each | Contiguous within a page. Each tensor supplies its own page stride. |
 | `scale_cache` | In-place output | uint8 `[P, 128, 1, D/32]` | Contiguous K scale region |
-| Return | Output | Python bool | True when the fused path handles the update, including an empty update |
 
 For the first `min(N, S)` rows, slot `s` addresses page `s // 128` and token
 `s % 128`. The kernel skips slots outside `[0, 128 * P)`. Valid destinations
 must be unique within the launch. Other slots keep their previous contents.
-The fused store requires A5, Triton and `D = 256`. When the wrapper returns
-False for an incompatible layout, the model issues separate K-scale, K and V stores.
+QSA MXFP8 requires A5, Triton and `D = 256`. The wrapper rejects incompatible
+cache layouts before launch and skips the launch for an empty update.
 
 ## Constraints
 
@@ -98,12 +97,12 @@ Triton fuses the three cache writes for D256. See the [model caller](../../../mo
 ## Test cases
 
 From the repository root, run the layout and scale lifecycle tests. The last
-two commands require A5 and check FP8 rounding and graph replay after reload.
+two commands require A5 and check FP8 rounding, paged writes and graph replay after reload.
 
 ```bash
 pytest -q tests/ut/models/qwen4_exp/test_unified_c8_framework.py
 pytest -q tests/ut/models/qwen4_exp/test_gbsa_adapter.py
-pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_qsa.py -k indexer_fp8_rounding
+pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_qsa.py -k "indexer_fp8_rounding or mxfp8_store"
 pytest -q tests/e2e/pull_request/one_card/aclgraph/test_qsa_v_scale_reload_a5.py
 ```
 

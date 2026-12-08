@@ -55,7 +55,7 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa import (
     can_fuse_qsa_compress_norm_store,
     qsa_compress_groups_with_ratio,
     qsa_store_cache_rows,
-    try_store_qsa_mxfp8_kv,
+    store_qsa_mxfp8_kv,
 )
 from vllm_ascend.ops.triton.qwen4_exp.union_cache import materialize_prepared_pages
 from vllm_ascend.quantization.methods.kv_cache.mxfp_c8 import _quant_weight_loader, normalize_mxfp_v_scale
@@ -589,11 +589,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
                 value.flatten(1), layer.v_cache_scale_reciprocal, None, torch.float8_e4m3fn, -1, False
             ).view_as(value)
             key_scale = key_scale.view(torch.uint8).flatten(-2)
-            if try_store_qsa_mxfp8_kv(key, value, key_scale, key_cache, value_cache, kv_cache[2], slot_mapping):
-                return
-            _store_qsa_cache_rows(kv_cache[2], slot_mapping, key_scale)
-            _store_qsa_cache_rows(key_cache, slot_mapping, key)
-            _store_qsa_cache_rows(value_cache, slot_mapping, value)
+            store_qsa_mxfp8_kv(key, value, key_scale, key_cache, value_cache, kv_cache[2], slot_mapping)
             return
         _store_qsa_cache_rows(key_cache, slot_mapping, key)
         _store_qsa_cache_rows(value_cache, slot_mapping, value)

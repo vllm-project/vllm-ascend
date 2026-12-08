@@ -9,7 +9,11 @@ from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.models.qwen4_exp.gbsa import qsa_gbsa_attention
 from vllm_ascend.ops.triton.qwen4_exp.gbsa_input_preparation import prepare_qsa_gbsa_inputs
-from vllm_ascend.ops.triton.qwen4_exp.qsa import pack_qsa_group_indices_npu, quantize_qsa_indexer_rows
+from vllm_ascend.ops.triton.qwen4_exp.qsa import (
+    pack_qsa_group_indices_npu,
+    quantize_qsa_indexer_rows,
+    store_qsa_mxfp8_kv,
+)
 
 pytestmark = pytest.mark.skipif(not HAS_TRITON, reason="Triton is not available")
 requires_a3 = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A3, reason="Requires Ascend A3")
@@ -31,6 +35,27 @@ def test_qsa_indexer_fp8_rounding(tokens):
     codes, actual_scales = quantize_qsa_indexer_rows(x.npu())
     torch.testing.assert_close(actual_scales.cpu(), scales, rtol=0, atol=0)
     torch.testing.assert_close(codes.view(torch.uint8).cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend A5 FP8")
+def test_qsa_mxfp8_store_across_pages():
+    # Different page strides expose accidental writes into padding or the adjacent page.
+    rows = [torch.randint(1, 255, (4, 1, width), dtype=torch.uint8) for width in (256, 256, 8)]
+    caches = [
+        torch.zeros((2, size, 1, width), dtype=torch.uint8, device="npu")
+        for size, width in ((129, 256), (130, 256), (128, 8))
+    ]
+    key, value, scale = (row.npu() for row in rows)
+    k_cache, v_cache, scales = caches
+    fp8 = torch.float8_e4m3fn
+    slots = torch.tensor([127, -1, 256, 128], device="npu")
+    store_qsa_mxfp8_kv(
+        key.view(fp8), value.view(fp8), scale, k_cache[:, :128].view(fp8), v_cache[:, :128].view(fp8), scales, slots
+    )
+    for cache, row in zip(caches, rows):
+        expected = torch.zeros(cache.shape, dtype=torch.uint8)
+        expected[0, 127], expected[1, 0] = row[0], row[3]
+        assert torch.equal(cache.cpu(), expected)
 
 
 @requires_a3

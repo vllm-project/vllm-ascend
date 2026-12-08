@@ -688,7 +688,7 @@ def _store_qsa_mxfp8_kv_kernel(
     tl.store(scale_cache + slot * 8 + scale_dims, tl.load(scale + row * 8 + scale_dims, valid, 0), valid)
 
 
-def try_store_qsa_mxfp8_kv(
+def store_qsa_mxfp8_kv(
     key: torch.Tensor,
     value: torch.Tensor,
     scale: torch.Tensor,
@@ -696,10 +696,10 @@ def try_store_qsa_mxfp8_kv(
     value_cache: torch.Tensor,
     scale_cache: torch.Tensor,
     slots: torch.Tensor,
-) -> bool:
+) -> None:
     """Store quantized K, V and K scales in one launch for page-internally contiguous single-head caches."""
     if key.device.type != "npu" or not HAS_TRITON:
-        return False
+        raise RuntimeError("QSA MXFP8 cache writes require NPU and Triton")
     if (
         key.ndim != 3
         or key.shape[1:] != (1, 256)
@@ -708,14 +708,12 @@ def try_store_qsa_mxfp8_kv(
         or key_cache.ndim != 4
         or key_cache.shape[1:] != (128, 1, 256)
         or any(t.stride(1) != 256 or t.stride(3) != 1 for t in (key_cache, value_cache))
-        or slots.ndim != 1
-        or slots.stride(0) != 1
         or value_cache.shape != key_cache.shape
         or scale_cache.shape != (*key_cache.shape[:2], 1, 8)
         or not all(t.is_contiguous() for t in (key, value, scale, scale_cache))
     ):
-        return False
-    slots = slots.reshape(-1)
+        raise ValueError("QSA MXFP8 requires one D256 KV head, packed 128-token pages and contiguous K scales")
+    slots = slots.reshape(-1).contiguous()
     updates = min(slots.numel(), key.shape[0])
     if updates:
         _store_qsa_mxfp8_kv_kernel[(updates,)](
@@ -731,7 +729,6 @@ def try_store_qsa_mxfp8_kv(
             value_cache.stride(0),
             num_warps=1,
         )
-    return True
 
 
 __all__ = [
@@ -740,5 +737,5 @@ __all__ = [
     "qsa_compress_groups_with_ratio",
     "qsa_store_cache_rows",
     "quantize_qsa_indexer_rows",
-    "try_store_qsa_mxfp8_kv",
+    "store_qsa_mxfp8_kv",
 ]
