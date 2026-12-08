@@ -21,6 +21,8 @@ from tests.e2e.common.multi_node.utils import (
 logger = logging.getLogger(__name__)
 
 ROUTING_DISAGGREGATED_PREFILL = "disaggregated_prefill"
+PROXY_BACKEND_TOY = "toy_proxy"
+PROXY_BACKEND_MOTOR = "motor"
 PROXY_SCRIPT_BY_ROUTING_TYPE = {
     ROUTING_DISAGGREGATED_PREFILL: "examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py",
 }
@@ -38,6 +40,8 @@ class RoutingConfig:
     proxy_port: int
     proxy_script: str
     groups: dict[str, list[int]]
+    backend: str = PROXY_BACKEND_TOY
+    dispatch_mode: str = "cpcd"
 
 
 @dataclass(frozen=True)
@@ -294,6 +298,14 @@ class ExternalDPConfigLoader:
         proxy_script = routing.get("proxy_script", PROXY_SCRIPT_BY_ROUTING_TYPE[routing_type])
         if not isinstance(proxy_script, str) or not proxy_script.strip():
             raise ValueError("routing.proxy_script must be a non-empty string")
+        backend = routing.get("backend", PROXY_BACKEND_TOY)
+        if backend not in (PROXY_BACKEND_TOY, PROXY_BACKEND_MOTOR):
+            raise ValueError(f"Unsupported routing.backend: {backend}")
+        if backend == PROXY_BACKEND_MOTOR and "proxy_script" in routing:
+            raise ValueError("routing.proxy_script is only supported by the toy proxy")
+        dispatch_mode = routing.get("dispatch_mode", "cpcd")
+        if dispatch_mode not in ("cpcd", "cdp"):
+            raise ValueError(f"Unsupported routing.dispatch_mode: {dispatch_mode}")
         return RoutingConfig(
             type=routing_type,
             proxy_node_index=proxy_node_index,
@@ -303,6 +315,8 @@ class ExternalDPConfigLoader:
             groups={
                 str(name): [int(index) for index in indices] for name, indices in routing.get("groups", {}).items()
             },
+            backend=backend,
+            dispatch_mode=dispatch_mode,
         )
 
     @staticmethod
