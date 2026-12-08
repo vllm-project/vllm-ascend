@@ -97,7 +97,7 @@ def test_pd_sliding_decode_defaults_to_cann_and_masks_inactive_queries(monkeypat
     monkeypatch.setattr(attention_backend, "get_forward_context", lambda: SimpleNamespace(additional_kwargs={}))
     calls = []
 
-    def compact(query, packed, selected, sink, scale, **kwargs):
+    def compact(query, packed, selected, sink, scale):
         calls.append(selected.clone())
         assert packed.shape == (3 * queries, window, C8_ROW_BYTES)
         return torch.ones(3 * queries, heads, 512, dtype=torch.bfloat16)
@@ -205,7 +205,7 @@ def test_compact_decode_tiles_keep_request_page_tables_and_output_order(monkeypa
     cache[:, 0] = torch.arange(cache.shape[0]).to(torch.uint8)
     observed = []
 
-    def compact(q, packed, selected, sink, scale, **kwargs):
+    def compact(q, packed, selected, sink, scale):
         observed.append(q.shape[0] // queries)
         return torch.stack((q.flatten(), packed[:, -1, 0], selected[:, -1]), dim=1)
 
@@ -225,8 +225,8 @@ def test_compact_decode_tiles_keep_request_page_tables_and_output_order(monkeypa
     assert max(observed) <= 8
 
 
-@pytest.mark.parametrize("batch", [1, 3, 8, 9, 16, 17, 32, 64, 128])
-def test_sparse_verification_dispatches_tiles_through_forward(monkeypatch, batch):
+@pytest.mark.parametrize("batch", [1, 2, 3, 4, 5, 7, 8, 9, 16, 17, 32, 64, 128])
+def test_sparse_verification_keeps_c8_batched_for_both_indexpool_routes(monkeypatch, batch):
     from vllm_ascend.models.hy_v4_flash import indexpool_ops
 
     queries = 6
@@ -235,15 +235,24 @@ def test_sparse_verification_dispatches_tiles_through_forward(monkeypatch, batch
     meta = SimpleNamespace(decode_seq_lens=torch.full((batch,), 5120), slot_mapping=rows.flatten(), block_table=table)
     cache = SimpleNamespace(device=SimpleNamespace(type="npu"), shape=(1, 1000))
     request_tiles = []
+    single_requests = []
 
-    def select(q, weights, pages, page_table, visible, max_groups, **kwargs):
+    def select(q, weights, pages, page_table, visible, max_groups):
         size = page_table.shape[0]
         request_tiles.append(size)
         assert torch.equal(q.view(size, queries)[:, 0], page_table.flatten() * queries)
         assert visible.shape == (size, queries)
         return q.view(size, queries, 1)
 
-    def compact(layer, q, kv, page_table, block_size, selected, prepared_metadata=None, **kwargs):
+    def select_one(q, weights, pool, visible, state, *, fuse_postprocess):
+        single_requests.append(pool.item())
+        assert q.shape == (queries, 1)
+        assert q[0, 0] == pool[0] * queries
+        assert visible.shape == (queries,)
+        return q
+
+    def compact(layer, q, kv, page_table, block_size, selected):
+        assert selected.shape == (batch, queries, 1)
         torch.testing.assert_close(selected.view(-1, 1), rows)
         return selected.view(-1, 1)
 
@@ -258,6 +267,7 @@ def test_sparse_verification_dispatches_tiles_through_forward(monkeypatch, batch
         local_heads=32,
         topk_snapshot=None,
         fuse_indexpool_select=True,
+        decode_data_fusions=True,
         incremental_index_pool=True,
         decode_index_pages=object(),
         ops=attention_backend.triton_ops,
@@ -266,11 +276,19 @@ def test_sparse_verification_dispatches_tiles_through_forward(monkeypatch, batch
     monkeypatch.setattr(attention_backend, "_update_decode_pool", lambda *args: None)
     monkeypatch.setattr(attention_backend, "_compact_c8_context", compact)
     monkeypatch.setattr(indexpool_ops, "select_pages", select)
+    monkeypatch.setattr(attention_backend, "_read_decode_pool", lambda layer, cache, table, *args: table)
+    monkeypatch.setattr(attention_backend, "prepare_indexpool_selection", lambda *args: None)
+    monkeypatch.setattr(attention_backend, "native_indexpool_select", select_one)
     monkeypatch.setattr(attention_backend, "_head_bmm", lambda context, weight: context)
     out = torch.empty_like(rows)
     query = torch.zeros(batch * queries, 1, 576)
     attention_backend._forward_decode_graph(layer, meta, cache, 64, rows, rows, rows.T, query, None, out)
-    assert request_tiles == [min(8, batch - start) for start in range(0, batch, 8)]
+    if batch in (2, 4, 8):
+        assert request_tiles == [batch]
+        assert not single_requests
+    else:
+        assert not request_tiles
+        assert single_requests == list(range(batch))
     assert torch.equal(out, rows)
 
 

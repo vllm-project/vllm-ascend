@@ -986,7 +986,8 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
     if batch_sparse:
         logger.info_once("HYV4 Flash batches sparse Decode attention across requests.")
     batched_selected = None
-    if use_paged_pool and layer.use_pd_decode and layer.ops is triton_ops:
+    if use_paged_pool and layer.use_pd_decode and layer.ops is triton_ops and batch_size in (2, 4, 8):
+        logger.info_once("HY4_CHECK_ROUTE paged select for 2/4/8")
         logger.info_once("HYV4 Flash batches Decode IndexPool selection across requests.")
         if batch_size == 8:
             logger.info_once("HYV4 Flash batches Decode IndexPool selection for eight requests.")
@@ -1039,6 +1040,50 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
             batched_selected = select_pool_candidates(
                 scores.flatten(0, 1), logical.flatten(), max_groups, ratio, budget
             ).view(batch_size, num_queries, -1)
+    if batch_sparse and batched_selected is None:
+        logger.info_once("HY4_CHECK_ROUTE BSND select for remaining sizes")
+        per_request = []
+        for request in range(batch_size):
+            start = request * num_queries
+            stop = start + num_queries
+            table = meta.block_table[request]
+            visible = logical[request]
+            _update_decode_pool(layer, cache, table, block_size, seq_lens[request], num_queries, positions.ndim)
+            ratio = layer.indexer.ratio
+            pool = _read_decode_pool(layer, cache, table, block_size, seq_lens[request], positions.ndim)
+            selection_key = (
+                "indexpool_selection",
+                request,
+                num_queries,
+                pool.shape[0],
+            )
+            selection_state = geometry.get(selection_key)
+            if selection_state is None:
+                selection_state = prepare_indexpool_selection(visible, num_queries, pool.shape[0])
+                geometry[selection_key] = selection_state
+            selected = native_indexpool_select(
+                index_query[start:stop],
+                index_weight[start:stop],
+                pool,
+                visible,
+                selection_state,
+                fuse_postprocess=layer.decode_data_fusions,
+            )
+            candidate_key = ("dense_candidates", selected.shape[-1])
+            dense = geometry.get(candidate_key)
+            if dense is None:
+                dense = _dense_decode_candidates(logical.flatten(), selected.shape[-1]).view(
+                    batch_size, num_queries, -1
+                )
+                geometry[candidate_key] = dense
+            mask_key = ("sparse_candidate_rows", ratio, layer.indexer.budget)
+            sparse_rows = geometry.get(mask_key)
+            if sparse_rows is None:
+                sparse_rows = logical // ratio > layer.indexer.budget
+                geometry[mask_key] = sparse_rows
+            selected = torch.where(sparse_rows[request, :, None], selected, dense[request])
+            per_request.append(selected)
+        batched_selected = torch.stack(per_request)
     if batch_sparse:
         logger.info_once("HYV4 Flash gathers sparse Decode C8 cache rows for the whole rank with CANN.")
         selected = batched_selected
