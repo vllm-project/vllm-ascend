@@ -36,6 +36,8 @@ def bgmv_shrink(
     lora_indices_tensor: torch.Tensor,
     scaling: float = 1.0,
 ):
+    # Native kernels derive row addresses from the width and do not accept strides.
+    inputs = inputs.contiguous()
     return torch.ops._C_ascend.bgmv_shrink(
         inputs,
         lora_a_weights,
@@ -90,6 +92,8 @@ def sgmv_shrink(
     token_nums: int,
     scaling: float,
 ):
+    # Fused projection splits can retain the parent tensor's larger row stride.
+    inputs = inputs.contiguous()
     return torch.ops._C_ascend.sgmv_shrink(
         inputs, lora_a_weights, lora_indices_tensor, seq_len_tensor, output_tensor, scaling
     )
@@ -137,6 +141,26 @@ def sgmv_expand_slice(
         inputs, lora_b_weights, lora_indices_tensor, seq_len_tensor, output_tensor, slice_offset, slice_size
     )
     return output_tensor
+
+
+def expand_slice(
+    output: torch.Tensor,
+    inputs: torch.Tensor,
+    weights: torch.Tensor,
+    indices: torch.Tensor,
+    offset: int,
+    width: int,
+    add_inputs: bool,
+) -> None:
+    """Expand narrow LoRA outputs in float32, preserving inactive adapter rows."""
+    weights = weights.view(weights.shape[0], -1, weights.shape[-1])
+    inputs = inputs.float()
+    target = output[:, offset : offset + width]
+    # Keep each B factor shared across tokens and the slot loop static for graphs.
+    for slot in range(weights.shape[0]):
+        delta = inputs @ weights[slot].float().T
+        result = target + delta if add_inputs else delta
+        target.copy_(torch.where(indices[:, None] == slot, result, target))
 
 
 _LORA_TRITON_RANKS = (8, 16, 32, 64)

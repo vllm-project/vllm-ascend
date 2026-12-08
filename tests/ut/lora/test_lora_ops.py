@@ -16,6 +16,7 @@
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import pytest
 import torch
 
 from vllm_ascend.lora import lora_ops
@@ -35,6 +36,37 @@ def test_bgmv_shrink_forwards_scale_in_kernel_order() -> None:
     with _patch_c_ascend(bgmv_shrink=shrink):
         assert lora_ops.bgmv_shrink(inputs, weights, output, indices, scaling=0.5) == "shrink"
     shrink.assert_called_once_with(inputs, weights, indices, output, 0.5)
+
+
+@pytest.mark.parametrize("operation", ["bgmv_shrink", "sgmv_shrink"])
+def test_native_shrink_packs_strided_projection_input(operation: str) -> None:
+    num_tokens, rank, width = 3, 8, 128
+    # KDA f_a keeps the six-way projection's row stride after splitting.
+    backing = torch.arange(num_tokens * 1796, dtype=torch.float32).reshape(num_tokens, 1796)
+    inputs = backing[:, 1540:1668]
+    assert inputs.stride() == (1796, 1)
+    assert not inputs.is_contiguous()
+    expected = inputs.clone()
+    weights = torch.ones(2, rank, width)
+    output = torch.zeros(num_tokens, rank)
+    shrink = Mock()
+
+    with _patch_c_ascend(**{operation: shrink}):
+        if operation == "bgmv_shrink":
+            indices = torch.zeros(num_tokens, dtype=torch.long)
+            lora_ops.bgmv_shrink(inputs, weights, output, indices)
+        else:
+            indices = torch.zeros(1, dtype=torch.long)
+            seq_lengths = torch.tensor([num_tokens])
+            seq_starts = torch.tensor([0])
+            lora_ops.sgmv_shrink(
+                inputs, weights, output, seq_starts, seq_lengths, indices, 1, num_tokens, num_tokens, 1.0
+            )
+
+    shrink.assert_called_once()
+    native_inputs = shrink.call_args.args[0]
+    assert native_inputs.is_contiguous()
+    torch.testing.assert_close(native_inputs, expected, rtol=0, atol=0)
 
 
 def test_bgmv_expand_uses_full_output_width_and_drops_add_inputs() -> None:
