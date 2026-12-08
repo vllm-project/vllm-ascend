@@ -609,7 +609,7 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
             # Mixed eager batches retain the original prefill slot slice.
             if not self.num_prefills:
                 self.slot_mapping = flash.slots
-        return self.metadata_cls(
+        metadata = self.metadata_cls(
             num_actual_tokens=self.num_actual_tokens,
             num_input_tokens=common.num_input_tokens,
             num_decodes=self.num_decodes,
@@ -626,6 +626,9 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
             causal=common.causal,
             external_flashmla=flash,
         )
+        if uses_pcp_sharded_layout(common, self.use_pcp):
+            self._finalize_pcp_metadata(metadata, common.slot_mapping, common.positions)
+        return metadata
 
     @staticmethod
     def determine_chunked_prefill_workspace_size(vllm_config: VllmConfig) -> int:
@@ -792,19 +795,14 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
             seq_lens_cpu=self.seq_lens,
         )
         if pcp_shard_slot_mapping is not None:
-            self._finalize_pcp_metadata(metadata, pcp_shard_slot_mapping)
-            if self.is_pcp_decode_sharded:
-                # Decode rows lead the local positions, so a decode-only batch
-                # can refresh the graph-stable RoPE buffer that decode uses.
-                metadata.pcp_cos, metadata.pcp_sin = get_cos_and_sin_mla(
-                    common_attn_metadata.positions.long(), use_cache=self.num_prefills == 0
-                )
+            self._finalize_pcp_metadata(metadata, pcp_shard_slot_mapping, common_attn_metadata.positions)
         return metadata
 
     def _finalize_pcp_metadata(
         self,
         metadata: AscendMLAMetadata,
         expanded_slot_mapping: torch.Tensor,
+        positions: torch.Tensor,
     ) -> None:
         if expanded_slot_mapping.numel() % self.pcp_size != 0:
             raise RuntimeError(
@@ -821,6 +819,10 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
 
         metadata.uses_pcp_sharded_layout = True
         metadata.slot_mapping = expanded_slot_mapping
+        if self.is_pcp_decode_sharded:
+            # Decode rows lead the local positions, so a decode-only batch
+            # can refresh the graph-stable RoPE buffer that decode uses.
+            metadata.pcp_cos, metadata.pcp_sin = get_cos_and_sin_mla(positions.long(), use_cache=self.num_prefills == 0)
         if metadata.num_prefills > 0:
             prefill_metadata = metadata.prefill
             assert prefill_metadata is not None

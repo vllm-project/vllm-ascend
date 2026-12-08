@@ -93,7 +93,7 @@ def supports_a3_mla(
     if spec is None:
         return False
     if spec.method == "dflash":
-        if not dflash_draft_window or impl.use_dcp or not supports_a3_mla_window():
+        if not dflash_draft_window or impl.use_pcp or impl.use_dcp or not supports_a3_mla_window():
             return False
     elif spec.method != "dspark":
         return False
@@ -105,7 +105,7 @@ def supports_a3_mla(
     # normalize empty local rows before merging their LSE contributions.
     if impl.use_dcp and not getattr(impl, "supports_split_query_dcp", False):
         return False
-    if impl.use_pcp or cfg.parallel_config.pipeline_parallel_size != 1:
+    if cfg.parallel_config.pipeline_parallel_size != 1:
         return False
     # The caller shares A5's component-major cache transfer gate. Keep this
     # provider boundary independent of vLLM's cache/connector imports.
