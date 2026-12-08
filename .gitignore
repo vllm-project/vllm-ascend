@@ -105,6 +105,8 @@ docs/_build/
 # PyBuilder
 .pybuilder/
 target/
+# Keep IPC weight-transfer target tests under version control.
+!/tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/
 
 # Jupyter Notebook
 .ipynb_checkpoints

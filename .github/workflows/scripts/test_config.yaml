@@ -65,9 +65,9 @@ curated_tests:
 # of paying for a runner slot that executes nothing. Move the file back into
 # rotation once the underlying issue is fixed, and remove it from this list.
 skip_tests:
-  # Pending native validation: DeepSeek draft IPC (MTP and DSpark).
-  - tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/test_deepseek_draft_ipc.py
-  # Disabled after #20205; avoid scheduling a wholly skipped draft HCCL module.
+  # Enable with the module after native TP2 IPC MTP/DSpark validation.
+  - tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/draft/test_deepseek_ipc.py
+  # Main's #23831 skip; #23930 replaces it with an HDK >= 26.0.rc3 gate.
   - tests/e2e/pull_request/two_card/rlhf/weight_transfer/hccl/test_deepseek_hccl.py
   # Temporarily skipped: intermittent output mismatch with MRV2 + PP; investigating.
   - tests/e2e/pull_request/four_card/model_runner_v2/test_kvpp_pp.py
@@ -127,7 +127,7 @@ accuracy_tests:
 runner_mapping:
   # Step5's IndexerRegionScore implementation requires Ascend 950.
   # TP2 uses two devices on the smallest available A5 runner.
-  tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/test_step5_ipc\.py$:
+  tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/test_step5_ipc\.py$:
     default: a5-4
   # CANN V2 QLI selection and graph replay require A5.
   tests/e2e/pull_request/one_card/aclgraph/test_qli_metadata_a5\.py$:
