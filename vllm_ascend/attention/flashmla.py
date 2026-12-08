@@ -45,6 +45,13 @@ FLASHMLA_KV_LAYOUT = "PA_BBND"
 FLASHMLA_MAX_BATCH_SIZE = 65535
 
 
+def split_flashmla_cache(cache: torch.Tensor, latent_dim: int, *, quantized: bool) -> tuple[torch.Tensor, torch.Tensor]:
+    """Expose NoPE and RoPE slices without changing physical page strides."""
+    if quantized and cache.ndim == 5 and cache.dtype == torch.float8_e4m3fn and cache.shape[1:] == (1, 18, 128, 32):
+        return cache[:, :, : latent_dim // 32], cache[:, :, latent_dim // 32 :]
+    return cache[..., :latent_dim], cache[..., latent_dim:]
+
+
 def target_attn_groups_without_draft_flashmla(
     attn_groups: list[list["AttentionGroup"]], draft_layer_names: set[str]
 ) -> list[list["AttentionGroup"]]:

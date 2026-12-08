@@ -41,6 +41,7 @@ from vllm.models.kimi_k3.nvidia.dspark_mla import (
     K3DSparkModel as UpstreamK3DSparkModel,
 )
 
+from vllm_ascend.attention.flashmla import split_flashmla_cache
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.models.kimi_k3.kimi_k3 import (
     AscendKimiMLAAttention,
@@ -321,8 +322,7 @@ class AscendK3DSparkModel(UpstreamK3DSparkModel):
                 ):
                     packed_kv = torch.matmul(context_states, self._ctx_kv_w_kn_nz)
                     for layer, cache, kv in zip(self.layers, raw_caches, packed_kv.split(576, dim=-1)):
-                        # Split the admitted FP8 page layout into latent and rotary views.
-                        cache_views = cache.split((16, 2), dim=2) if cache.ndim == 5 else cache.split((512, 64), dim=-1)
+                        cache_views = split_flashmla_cache(cache, 512, quantized=True)
                         layer.self_attn.impl.exec_kv_prefill(
                             kv.contiguous(),
                             cos,
