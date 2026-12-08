@@ -106,9 +106,6 @@ class Qwen4KVCacheLayout:
     def slot_shared_by(self, slot: int) -> list[str]:
         return [owner.layer_name for owner in self.owners if owner.role not in (HIDDEN, PLE) and owner.slot == slot]
 
-    def region_name_for_owner(self, layer_name: str) -> str:
-        return _REGION_BY_ROLE[self.owner(layer_name).role]
-
 
 def _classify_spec(layer_name: str, spec: KVCacheSpec) -> str | None:
     if isinstance(spec, HiddenStateCacheSpec):
@@ -761,9 +758,7 @@ def allocate_qwen4_kv_cache(
 def reshape_qwen4_kv_cache_layer(
     qwen4_cache_layout: Qwen4KVCacheLayout,
     layer_name: str,
-    kv_cache_spec: KVCacheSpec,
     raw_slab: torch.Tensor | tuple[torch.Tensor, ...],
-    kv_cache_config: KVCacheConfig,
     selected_kernel_block_size: int,
     kernel_block_size: int,
     *,
@@ -775,6 +770,8 @@ def reshape_qwen4_kv_cache_layer(
     ``HiddenStateCacheSpec`` view builder.
     """
     owner = qwen4_cache_layout.owner(layer_name)
+    kv_cache_spec = owner.spec
+    num_blocks = qwen4_cache_layout.num_blocks
     if not isinstance(raw_slab, torch.Tensor):
         raise ValueError(f"Qwen4 hybrid cache for {layer_name} must use one raw tensor.")
     slot_offset = owner.slot * qwen4_cache_layout.slot_backing_size
@@ -788,7 +785,7 @@ def reshape_qwen4_kv_cache_layer(
         return make_qsa_kernel_page_cache(
             raw_slab,
             dtype=kv_cache_spec.dtype,
-            num_blocks=kv_cache_config.num_blocks,
+            num_blocks=num_blocks,
             manager_block_size=kv_cache_spec.block_size,
             kernel_block_size=kernel_block_size,
             num_kv_heads=kv_cache_spec.num_kv_heads,
@@ -815,7 +812,7 @@ def reshape_qwen4_kv_cache_layer(
             raise ValueError(
                 f"{layer_name} Qwen4 hybrid page mismatch: view={expected_page_bytes}, region={region.page_size_bytes}."
             )
-        num_view_blocks = kv_cache_config.num_blocks
+        num_view_blocks = num_blocks
         if owner.role == QSA_COMPRESSED:
             # Match MRV2's virtual block table and builder spec:
             # each kernel page owns selected_kernel_block_size / ratio keys.
@@ -839,7 +836,7 @@ def reshape_qwen4_kv_cache_layer(
             make_slab_view(
                 raw_slab,
                 dtype=kv_cache_spec.dtypes[0],
-                num_blocks=kv_cache_config.num_blocks,
+                num_blocks=num_blocks,
                 item_shape=tuple(kv_cache_spec.shapes[0]),
                 storage_offset=0,
             )
@@ -856,7 +853,7 @@ def reshape_qwen4_kv_cache_layer(
             make_slab_view(
                 raw_slab,
                 dtype=dtype,
-                num_blocks=kv_cache_config.num_blocks,
+                num_blocks=num_blocks,
                 item_shape=tuple(shape),
                 storage_offset=slot_offset + qwen4_cache_layout.region(region_name).offset,
                 block_stride=qwen4_cache_layout.region(region_name).block_stride,

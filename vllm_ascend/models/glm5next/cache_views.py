@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Pooled-cache physical views for GLM-Next."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 
 import torch
 from vllm.utils.torch_utils import get_dtype_size
@@ -211,11 +211,9 @@ def reshape_glm5next_kv_cache_layer(
 
 def can_use_glm_unified_kv_cache(
     kv_cache_config,
-    attn_groups,
-    kernel_block_sizes,
+    runtime_cache_groups: Iterable[tuple],
     *,
     uses_specialized_allocator: Callable[[], bool],
-    runtime_cache_groups,
     c8_mxfp_enabled: Callable[[], bool],
     fa_quant_enabled: Callable[[], bool],
 ) -> bool:
@@ -232,5 +230,5 @@ def can_use_glm_unified_kv_cache(
                 and all(strides.get(name) == g.kv_cache_spec.page_size_bytes for name in g.layer_names)
             )
         )
-        for g, _ in runtime_cache_groups(attn_groups, kernel_block_sizes)
+        for g, _ in runtime_cache_groups
     )

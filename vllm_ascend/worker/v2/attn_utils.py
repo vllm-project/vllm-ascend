@@ -89,17 +89,17 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 )
 from vllm_ascend.models.common.kv_cache_isolation import (
     ModelAttnMetadataStepContext,
-    ModelTensorAllocationState,
     allocate_shared_attention_kv_cache,  # noqa: F401
+    allocate_step_kv_cache_tensor,
     build_model_reshape_layout,
     build_turboquant_formatted_slot_mappings,
     can_share_full_and_sliding_kv_cache,  # noqa: F401
+    init_step_kv_cache_backings,
     is_excluded_from_hybrid_attention_alignment,
     requires_model_hybrid_backing,
     try_allocate_kpool_tail_kv_cache_tensor,
     try_allocate_model_kv_cache,
     try_allocate_model_slab_kv_cache,
-    try_allocate_step_kv_cache_tensor,
     try_reshape_model_kv_cache_after_hidden_state,
     try_reshape_model_kv_cache_before_attention_spec,
     try_reshape_model_kv_cache_before_generic,
@@ -950,7 +950,7 @@ def _allocate_kv_cache(
 
     # Hybrid groups share one backing; descriptors carry per-layer offsets.
     hybrid_backing: torch.Tensor | None = None
-    model_tensor_alloc_state = ModelTensorAllocationState.from_vllm_config(vllm_config)
+    step_backings = init_step_kv_cache_backings(vllm_config)
     if use_hybrid_layout or requires_model_hybrid_backing(vllm_config):
         hybrid_backing = allocate_fn(kv_cache_config.kv_cache_tensors[0].size)
 
@@ -992,16 +992,17 @@ def _allocate_kv_cache(
                 kv_cache_raw_tensors[layer_name] = hybrid_backing[start:end]
             continue
 
-        step_allocated = try_allocate_step_kv_cache_tensor(
-            model_tensor_alloc_state,
-            kv_cache_tensor,
-            shared_names,
-            layer_kv_cache_spec,
-            kv_cache_config,
-            allocate_fn,
-        )
-        if step_allocated is not None:
-            kv_cache_raw_tensors.update(step_allocated)
+        if step_backings is not None:
+            kv_cache_raw_tensors.update(
+                allocate_step_kv_cache_tensor(
+                    kv_cache_tensor,
+                    shared_names,
+                    layer_kv_cache_spec,
+                    kv_cache_config,
+                    step_backings,
+                    allocate_fn,
+                )
+            )
             continue
 
         if hybrid_backing is not None:
@@ -1458,10 +1459,8 @@ def allocate_kv_cache_main(
     if uses_gated_unified_kv_cache(
         vllm_config,
         kv_cache_config,
-        attn_groups,
-        kernel_block_sizes,
+        _runtime_cache_groups(attn_groups, kernel_block_sizes),
         uses_specialized_allocator=lambda: _uses_specialized_kv_allocator(vllm_config, kv_cache_config, attn_groups),
-        runtime_cache_groups=_runtime_cache_groups,
         c8_mxfp_enabled=lambda: is_c8_mxfp_kv_quant(vllm_config),
         fa_quant_enabled=lambda: enable_fa_quant(vllm_config),
     ):
@@ -1564,9 +1563,7 @@ def _reshape_kv_cache_v2(
             model_view = try_reshape_model_kv_cache_before_generic(
                 model_reshape_layout,
                 layer_name,
-                kv_cache_spec,
                 kv_cache_raw_tensors[layer_name],
-                kv_cache_config,
                 selected_kernel_block_size,
                 kernel_block_size,
                 has_layerwise_reuse=has_layerwise_reuse,

@@ -19,7 +19,7 @@ import torch
 import vllm.models.qwen4_exp.common.qsa_indexer as qsa_indexer  # type: ignore[import-not-found]
 from vllm.config import VllmConfig
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadataBuilder
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec, KVCacheTensor, KVQuantMode
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec, KVQuantMode
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.attention.dsa_attn_kv_plan import get_dsa_attn_kv_plan
@@ -49,7 +49,7 @@ from vllm_ascend.models.qwen4_exp.cache_config import (
     allocate_qwen4_kv_cache as try_allocate_model_slab_kv_cache,  # noqa: F401
 )
 from vllm_ascend.models.step5.cache_config import (
-    allocate_step_kv_cache_tensor,
+    allocate_step_kv_cache_tensor,  # noqa: F401
     is_step5_aux_layer,
     is_step_model_config,
     reshape_step5_aux_kv_cache,
@@ -94,11 +94,9 @@ def uses_unconditional_unified_kv_cache(vllm_config: VllmConfig) -> bool:
 def uses_gated_unified_kv_cache(
     vllm_config: VllmConfig,
     kv_cache_config: KVCacheConfig,
-    attn_groups: Sequence[AttentionGroup],
-    kernel_block_sizes: Sequence[int],
+    runtime_cache_groups: Iterable[tuple[AttentionGroup, int]],
     *,
     uses_specialized_allocator: Callable[[], bool],
-    runtime_cache_groups: Callable[[Sequence[AttentionGroup], Sequence[int]], Iterable[tuple[AttentionGroup, int]]],
     c8_mxfp_enabled: Callable[[], bool],
     fa_quant_enabled: Callable[[], bool],
 ) -> bool:
@@ -107,10 +105,8 @@ def uses_gated_unified_kv_cache(
         return False
     return can_use_glm_unified_kv_cache(
         kv_cache_config,
-        attn_groups,
-        kernel_block_sizes,
+        runtime_cache_groups,
         uses_specialized_allocator=uses_specialized_allocator,
-        runtime_cache_groups=runtime_cache_groups,
         c8_mxfp_enabled=c8_mxfp_enabled,
         fa_quant_enabled=fa_quant_enabled,
     )
@@ -235,37 +231,9 @@ def try_allocate_model_kv_cache(
     return None
 
 
-@dataclass
-class ModelTensorAllocationState:
-    """Per-call state shared across KVCacheTensor entries during allocation."""
-
-    is_step_model: bool = False
-    step_backings: dict[int, torch.Tensor] = field(default_factory=dict)
-
-    @classmethod
-    def from_vllm_config(cls, vllm_config: VllmConfig) -> ModelTensorAllocationState:
-        return cls(is_step_model=is_step_model_config(vllm_config))
-
-
-def try_allocate_step_kv_cache_tensor(
-    alloc_state: ModelTensorAllocationState,
-    kv_cache_tensor: KVCacheTensor,
-    shared_names: list[str],
-    layer_kv_cache_spec: dict[str, KVCacheSpec],
-    kv_cache_config: KVCacheConfig,
-    allocate_fn: Callable[[int], torch.Tensor],
-) -> dict[str, torch.Tensor] | None:
-    """Allocate per-page-size shared backings for Step3.5/3.7/5 models."""
-    if alloc_state.is_step_model:
-        return allocate_step_kv_cache_tensor(
-            kv_cache_tensor,
-            shared_names,
-            layer_kv_cache_spec,
-            kv_cache_config,
-            alloc_state.step_backings,
-            allocate_fn,
-        )
-    return None
+def init_step_kv_cache_backings(vllm_config: VllmConfig) -> dict[int, torch.Tensor] | None:
+    """Initialize per-size backing cache for Step3.5/3.7/5 models, or ``None``."""
+    return {} if is_step_model_config(vllm_config) else None
 
 
 def build_model_reshape_layout(kv_cache_config: KVCacheConfig) -> Qwen4KVCacheLayout | None:
@@ -279,9 +247,7 @@ def build_model_reshape_layout(kv_cache_config: KVCacheConfig) -> Qwen4KVCacheLa
 def try_reshape_model_kv_cache_before_generic(
     model_reshape_layout: Qwen4KVCacheLayout | None,
     layer_name: str,
-    kv_cache_spec: KVCacheSpec,
     raw_cache: Any,
-    kv_cache_config: KVCacheConfig,
     selected_kernel_block_size: int,
     kernel_block_size: int,
     *,
@@ -292,9 +258,7 @@ def try_reshape_model_kv_cache_before_generic(
         return reshape_qwen4_kv_cache_layer(
             model_reshape_layout,
             layer_name,
-            kv_cache_spec,
             raw_cache,
-            kv_cache_config,
             selected_kernel_block_size,
             kernel_block_size,
             has_layerwise_reuse=has_layerwise_reuse,
