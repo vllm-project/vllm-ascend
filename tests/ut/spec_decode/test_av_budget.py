@@ -18,7 +18,9 @@ def test_budget_tolerance_requires_more_expected_output():
     assert select_av_budget(np.ones(5), scores, 0.01) == 1
 
 
-def test_manager_keeps_native_default_and_uses_only_scheduled_candidates():
+def test_manager_keeps_native_default_and_uses_only_scheduled_candidates(monkeypatch):
+    group = SimpleNamespace(broadcast_object=lambda budget, src: budget)
+    monkeypatch.setattr("vllm_ascend.worker.v2.spec_decode.av_budget.get_tp_group", lambda: group)
     manager = SimpleNamespace(
         get_num_tokens=lambda scheduled, drafts: 2,
         num_speculative_steps=2,

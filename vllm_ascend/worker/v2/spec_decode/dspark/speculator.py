@@ -55,6 +55,11 @@ from vllm_ascend.worker.v2.spec_decode.draft_metadata import (
     active_draft_request_count,
     draft_metadata_request_count,
 )
+from vllm_ascend.worker.v2.spec_decode.hardware_aware import (
+    PhysicalKDSparkMixin,
+    initialize_dspark_physical_k,
+    physical_k_scope,
+)
 from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSamplingMixin
 from vllm_ascend.worker.v2.spec_decode.pcp_utils import (
     build_dspark_draft_config,
@@ -299,7 +304,6 @@ class AscendDSparkSpeculator(PhysicalKDSparkMixin, LmheadTPDraftSamplingMixin, D
         assert self.input_batch is not None
         num_reqs = active_draft_request_count(self)
         assert 0 <= num_reqs <= num_reqs_padded, "draft requests exceed graph capacity"
-        num_tokens_padded = num_reqs_padded * self.num_query_per_req
         # GQA and MLA supply both values inside _build_attn_metadata.
         seq_lens_cpu, is_prefilling = None, None
         if self.attn_architecture not in ("GQA", "MLA"):
@@ -497,6 +501,7 @@ class AscendDSparkSpeculator(PhysicalKDSparkMixin, LmheadTPDraftSamplingMixin, D
             num_draft_reqs = min(num_draft_reqs, sync_state.num_reqs)
         is_prefilling = torch.from_numpy(self.input_batch.is_prefilling_np)
         with (
+            physical_k_scope(self, input_batch),
             draft_metadata_request_count(self, num_draft_reqs),
             build_attn_metadata_wrapper(),
             build_attn_metadata_factory(

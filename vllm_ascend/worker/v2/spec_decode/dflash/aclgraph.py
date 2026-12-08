@@ -30,6 +30,11 @@ from vllm_ascend.worker.v2.aclgraph_utils import (
     collect_sorted_captured_token_sizes,
     model_capture_wrapper,
 )
+from vllm_ascend.worker.v2.spec_decode.hardware_aware import (
+    extend_capture_descriptors,
+    physical_k_capture_scope,
+    v2_varlen_physical_k_enabled,
+)
 from vllm_ascend.worker.v2.utils import communicator_switch
 
 
@@ -87,6 +92,16 @@ class DFlashAclGraphManager(AscendGraphManagerMixin, DFlashCudaGraphManager):
         one the installed vLLM expects.
         """
         prepare_kwargs: dict[str, Any] = {"prepare_forward": prepare_forward}
+        if self._v2_varlen_physical_k and prepare_forward is not None:
+            # Context KV staging and metadata updates use the descriptor's
+            # physical width, just like the draft forward captured after them.
+            draft_forward = forward_fn
+
+            def forward_fn(num_reqs, num_tokens, attn_metadata, *args):
+                prepare_forward(num_reqs, attn_metadata)
+                return draft_forward(num_reqs, num_tokens, attn_metadata, *args)
+
+            prepare_kwargs["prepare_forward"] = lambda *_: None
         with (
             physical_k_capture_scope(self, forward_fn) as forward_with_runtime_width,
             communicator_switch(),

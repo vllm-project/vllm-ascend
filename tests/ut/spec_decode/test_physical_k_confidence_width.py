@@ -20,6 +20,9 @@ class DeviceArray:
     def __init__(self, values):
         self.values = np.array(values, dtype=np.float64)
 
+    def __getitem__(self, key):
+        return native_av.torch.from_numpy(self.values[key])
+
     def __setitem__(self, key, values):
         self.values[key] = values
 
@@ -58,7 +61,7 @@ def record_native(manager, values, batch):
     # Execute the actual pinned native record method, including its global
     # confidence-table copy and stale-index flip, without a device context.
     with (
-        patch.object(native_av.torch.cuda, "current_stream", return_value=None),
+        patch.object(native_av.torch.accelerator, "current_stream", return_value=None),
         patch.object(native_av, "stream", lambda *args: nullcontext()),
     ):
         native_av.AdaptiveVerificationManager.record_confidences(manager, values, batch)
@@ -80,13 +83,14 @@ def make_manager():
         _stale_confidences=[Buffer(), Buffer()],
         _copy_events=[Event(), Event()],
         _copy_stream=NS(wait_stream=lambda stream: None),
-        _pending_resets=[],
+        _pending_resets=[[], []],
         _confidence_probs=DeviceArray(np.ones((2, 7))),
         cost_tables=(np.ones(3), np.ones(128)),
         batches_to_profile=lambda sizes: [],
         set_initial_cost_curves=lambda samples: None,
         get_num_tokens=lambda per_req, drafts: sum(per_req.values()),
     )
+    manager.add_request = MethodType(native_av.AdaptiveVerificationManager.add_request, manager)
     manager.record_confidences = MethodType(record_native, manager)
     manager = configure_physical_k_profiling(manager, config())
     manager._physical_k_draft_costs = {k: {1: 1.0 if k == 3 else 10.0, 2: 1.0 if k == 3 else 10.0} for k in range(3, 8)}
@@ -169,7 +173,7 @@ def test_recycled_request_slot_does_not_inherit_old_full_width_labels():
     record(manager, 7)
     assert get(manager, 7) == (1, 3)
     manager.req_states.req_id_to_index["new"] = 0
-    manager._pending_resets.append(0)
+    manager.add_request(0)
     record(manager, 7)
     assert get(manager, 7, request="new") is None
     record(manager, 7)

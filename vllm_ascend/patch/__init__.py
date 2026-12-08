@@ -1477,3 +1477,21 @@
 #       to it and remove this guard. Verify preserved bytes and owner/follower
 #       initialization, including when dummy_weight_value is also set.
 #
+#
+# ** File: worker/patch_adaptive_verification.py**
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. Adaptive-verification budget assignment and H2D copies.
+#    Why:
+#       The upstream adaptive-verification draft-budget allocator is wrapped by
+#       `torch.compile`, whose compiled path is not supported on Ascend. Its
+#       non-blocking temporary H2D copies are not safely ordered before the
+#       dependent allocator/cumsum on the current NPU stack.
+#    How:
+#       Use the original eager allocator and synchronous copies while reusing
+#       the upstream `reallocate_drafts` implementation.
+#    Related PR (if no, explain why):
+#       https://github.com/vllm-project/vllm/pull/47808
+#    Future Plan:
+#       Remove this patch when both compiled allocation and ordered async H2D
+#       copies are supported on Ascend.
+#

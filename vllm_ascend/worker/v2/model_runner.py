@@ -208,6 +208,7 @@ class NPUModelRunner(GPUModelRunner):
         # Adaptive verification uses this flag to apply FIA-specific query
         # boundary and sequence length padding during FULL graph execution.
         self.use_fia = False
+        self._av_dsa_uses_cpu_length_bounds = False
         self._target_uses_flashmla = False
         # #56492: inherited dummy runs inspect this even on non-VMM platforms.
         self.extensible_kv_cache = None
@@ -322,6 +323,11 @@ class NPUModelRunner(GPUModelRunner):
             # synthetic-request padding path.
             # TODO: Remove this slice once the FIA synthetic-request padding path is retired.
             self.input_buffers.query_start_loc = self.input_buffers.query_start_loc[: self.max_num_reqs + 1]
+
+        # The upstream manager may predate the Ascend state replacements.
+        if getattr(self, "adaptive_verification", None) is not None:
+            self.adaptive_verification.req_states = self.req_states
+            self.adaptive_verification.query_start_loc = self.input_buffers.query_start_loc
 
         # Pinned D2H staging for corrected device state after spec rejection.
         # The authoritative host state is the shared NumPy/torch RequestState view.
@@ -452,6 +458,16 @@ class NPUModelRunner(GPUModelRunner):
         output = super().sample_tokens(grammar_output)
         d2h_record_source_ready(self)
         self._lmhead_pad_size = None
+        manager = getattr(self, "adaptive_verification", None)
+        if manager is not None:
+            recommendation = getattr(manager, "_physical_k_recommendation", None)
+            manager._physical_k_recommendation = None
+            cost_saving_k = getattr(manager, "_physical_k_cost_saving", None)
+            manager._physical_k_cost_saving = None
+            output_container = getattr(output, "model_runner_output", output)
+            if output_container is not None and recommendation is not None:
+                output_container.physical_k_recommendation = recommendation
+                output_container.physical_k_cost_saving = cost_saving_k
         # Close the per-step msprobe dump cycle on the normal last-PP-rank
         # path (v1 parity: v1 finalizes at the end of sample_tokens).
         self._finalize_dump_data()
@@ -596,7 +612,12 @@ class NPUModelRunner(GPUModelRunner):
         allocation_config = kv_cache_config
         if is_hisparse_ascendstore_enabled(self.vllm_config, kv_cache_config):
             allocation_config = aligned_hisparse_allocation_config(kv_cache_config)
-        with graph_manager_wrapper(self):
+        with (
+            graph_manager_wrapper(self),
+            adaptive_verification_gate_wrapper(
+                vllm_model_runner, self.compilation_config.cudagraph_mode, self.vllm_config
+            ),
+        ):
             self._initialize_kv_cache_upstream(allocation_config, kv_cache_allocation_context)
             # PCP owns the local-row capacity; FIA may append one padding
             # request for either target or draft metadata.
@@ -1134,7 +1155,7 @@ class NPUModelRunner(GPUModelRunner):
         adaptive_verification_active = (
             adaptive_verification_manager is not None and num_draft_tokens_per_req is not None
         )
-        num_scheduled_tokens_upper_bound = num_scheduled_tokens_np
+        num_scheduled_tokens_upper_bound = num_scheduled_tokens_np.copy()
         num_admitted_draft_tokens = None
         if adaptive_verification_active:
             num_scheduled_tokens_np, cu_num_logits_np = adaptive_verification_manager.compact_batch(

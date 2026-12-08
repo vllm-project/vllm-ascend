@@ -15,6 +15,13 @@ from vllm_ascend.worker.v2.spec_decode.physical_k_profile import (
 )
 
 
+@pytest.fixture(autouse=True)
+def single_rank_budget_group(monkeypatch):
+    group = SimpleNamespace(broadcast_object=lambda budget, src: budget)
+    monkeypatch.setattr("vllm.v1.worker.gpu.spec_decode.adaptive_verification.get_tp_group", lambda: group)
+    monkeypatch.setattr("vllm_ascend.worker.v2.spec_decode.av_budget.get_tp_group", lambda: group)
+
+
 class FakeManager:
     num_speculative_steps = 4
 

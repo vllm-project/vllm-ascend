@@ -25,13 +25,20 @@ def make_manager():
     manager = SimpleNamespace(
         compilation_config=SimpleNamespace(
             cudagraph_capture_sizes=[1, 2, 4, 8, 16, 32, 64, 112, 128, 224, 256],
+            prefill_cudagraph_capture_token_sizes=[],
+            decode_cudagraph_capture_request_sizes=[1, 2, 4, 8, 16, 32],
+            max_decode_cudagraph_capture_tokens=256,
             max_cudagraph_capture_size=256,
         ),
         max_num_reqs=64,
+        decode_request_sizes=None,
+        decode_max_reqs={7: 64},
+        _decode_descs={},
         decode_query_len=7,
         cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
         varlen_decode=False,
         vllm_config=SimpleNamespace(
+            model_config=SimpleNamespace(max_model_len=8192),
             speculative_config=speculative_config,
             additional_config={
                 "dynamic_spec_config": {
@@ -64,7 +71,7 @@ def test_native_dispatch_prefers_existing_smaller_k7_graph(batch, expected_token
 
 def test_native_dispatch_keeps_full_graph_ahead_of_smaller_piecewise():
     manager = make_manager()
-    manager._candidates[(42, 0)].insert(
+    manager._candidates.setdefault((42, 0), []).insert(
         0, BatchExecutionDescriptor(cg_mode=CUDAGraphMode.PIECEWISE, num_tokens=42, num_reqs=None)
     )
     extend_capture_descriptors(manager)

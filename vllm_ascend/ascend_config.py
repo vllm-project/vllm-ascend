@@ -36,6 +36,7 @@ from vllm_ascend.config_utils import config
 from vllm_ascend.device.device_config import get_ascend_device_type, is_950
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.expert_transfer.expert_offload_config import validate_expert_offload_config
+from vllm_ascend.dynamic_spec import resolve_physical_k
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -586,6 +587,45 @@ class ExpertOffloadConfig:
 
 
 @config
+class DynamicSpecConfig:
+    """
+    Configuration Object for dynamic_spec_config from additional_config
+    """
+
+    # Dynamic speculative-length methods. "dspark" relies on the DSpark
+    # confidence head; models without such a head need another method.
+    SUPPORTED_METHODS: ClassVar[tuple[str, ...]] = ("dspark", "dflash")
+
+    # None disables the dynamic speculative-length path.
+    method: str | None = None
+    # Parameters consumed by the selected upstream dynamic method.
+    method_params: dict[str, Any] = dataclasses.field(default_factory=dict)
+    # An object opts into V2 physical K. Maximum K comes from
+    # speculative_config; online auto-tuning defaults to enabled.
+    physical_k: dict[str, Any] | None = None
+
+    @model_validator(mode="after")
+    def _validate(self):
+        if self.method is not None and self.method not in self.SUPPORTED_METHODS:
+            raise ValueError(
+                f"dynamic_spec_config.method must be one of {self.SUPPORTED_METHODS} or None, got {self.method!r}"
+            )
+        if not isinstance(self.method_params, dict):
+            raise TypeError(
+                "dynamic_spec_config.method_params must be a dict, "
+                f"got {type(self.method_params).__name__}: "
+                f"{self.method_params}"
+            )
+        resolve_physical_k(
+            {
+                "method": self.method,
+                "physical_k": self.physical_k,
+            }
+        )
+        return self
+
+
+@config
 class AscendConfig:
     """Configuration Object for additional_config from vllm.configs.
 
@@ -823,6 +863,7 @@ class AscendConfig:
     xlite_graph_config: XliteGraphConfig = dataclasses.field(default_factory=lambda: XliteGraphConfig())
     finegrained_tp_config: FinegrainedTPConfig = dataclasses.field(default_factory=lambda: FinegrainedTPConfig())
     scheduler_config: SchedulerConfig = dataclasses.field(default_factory=lambda: SchedulerConfig())
+    dynamic_spec_config: DynamicSpecConfig = dataclasses.field(default_factory=DynamicSpecConfig)
     # Still factory-injected: construction depends on vllm_config.
     sparse_kv_offload_config: Any = dataclasses.field(kw_only=True)
     kvpp_config: KVPPConfig = dataclasses.field(default_factory=KVPPConfig, kw_only=True)

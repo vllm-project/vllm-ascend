@@ -30,8 +30,6 @@ from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import AscendDFlash2Sp
 from vllm_ascend.worker.v2.spec_decode.dspark.speculator import AscendDSparkSpeculator
 from vllm_ascend.worker.v2.spec_decode.mtp.speculator import AscendMTPSpeculator
 
-_NATIVE_TORCH_SUM = torch.sum
-
 
 @pytest.mark.parametrize(
     "builder_cls",

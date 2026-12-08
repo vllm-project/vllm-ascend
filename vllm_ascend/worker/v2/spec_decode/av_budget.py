@@ -6,6 +6,7 @@
 from types import MethodType
 
 import numpy as np
+from vllm.distributed.parallel_state import get_tp_group
 
 
 def select_av_budget(expected_output: np.ndarray, scores: np.ndarray, tolerance: float) -> int:
@@ -43,6 +44,7 @@ def _get_num_tokens(manager, num_tokens_per_req, draft_tokens) -> int:
     draft_cost, verify_cost = manager.cost_tables
     costs = draft_cost[num_reqs] + verify_cost[total_non_draft : total_non_draft + limit + 1]
     budget = select_av_budget(expected, expected / costs, manager._ascend_av_score_tolerance)
+    budget = get_tp_group().broadcast_object(budget, src=0)
     manager._batch_budget = (
         {r: int(n) for r, n in zip(req_ids, drafts, strict=True)},
         {r: int(n) for r, n in zip(req_ids, non_draft, strict=True)},

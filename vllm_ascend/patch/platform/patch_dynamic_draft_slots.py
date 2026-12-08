@@ -30,6 +30,10 @@ def _patch_scheduler(scheduler_cls: type, speculative_cls: type) -> None:
     slot_property = getattr(speculative_cls, "max_num_new_slots_for_drafting", None)
     if not isinstance(slot_property, property) or slot_property.fget is None:
         return  # Older vLLM bases do not have this input-slot budget.
+    # Newer vLLM stores a fixed extra-slot count on the speculator config.
+    # Its block drafters already use zero slots at every scheduled width.
+    if not hasattr(speculative_cls, "use_dflash") or not hasattr(speculative_cls, "uses_draft_model"):
+        return
     original_slots = slot_property.fget
     original_after = scheduler_cls._update_after_schedule
     current_plan: ContextVar[_DraftPlan | None] = ContextVar("ascend_dynamic_draft_slots", default=None)

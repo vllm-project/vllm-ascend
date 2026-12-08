@@ -156,7 +156,7 @@ def test_dflash_writes_only_active_prefix():
         draft_logits=None,
         draft_tokens=torch.full((2, 5), -1, dtype=torch.int64),
         _run_model=lambda *args: torch.zeros((8, 1)),
-        sample_draft=lambda *args: torch.arange(8, dtype=torch.int64),
+        sample_draft=lambda *args, **kwargs: torch.arange(8, dtype=torch.int64),
     )
     AscendDFlashSpeculator._generate_draft(
         speculator,

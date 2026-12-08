@@ -28,6 +28,11 @@ from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.aclgraph_utils import _get_graph_update_backend
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata_factory, build_attn_metadata_wrapper
 from vllm_ascend.worker.v2.spec_decode.draft_metadata import active_draft_request_count, draft_metadata_request_count
+from vllm_ascend.worker.v2.spec_decode.hardware_aware import (
+    PhysicalKDFlashMixin,
+    initialize_physical_k_buffers,
+    physical_k_scope,
+)
 from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSamplingMixin
 from vllm_ascend.worker.v2.spec_decode.pcp_utils import prepare_replicated_draft_profile_inputs
 
@@ -142,7 +147,7 @@ def _prepare_dflash_inputs_with_block_stride(
     )
 
 
-class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
+class AscendDFlashSpeculator(PhysicalKDFlashMixin, LmheadTPDraftSamplingMixin, DFlashSpeculator):
     use_a3_mla_sink: bool = False
     _windowed_fia_layers: tuple[str, ...] = ()
     _windowed_flashmla_builders: tuple[FlashMLAMetadataBuilder, ...] = ()
@@ -166,11 +171,11 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
             model.post_process(self.vllm_config)
         return model
 
-    def build_draft_attn_metadatas(self, num_reqs_padded, seq_lens_cpu_upper_bound):
+    def build_draft_attn_metadatas(self, num_reqs_padded, seq_lens_cpu_upper_bound, num_tokens_padded=None):
         assert self.input_batch is not None
         num_reqs = active_draft_request_count(self)
         assert 0 <= num_reqs <= num_reqs_padded, "draft requests exceed graph capacity"
-        num_tokens_padded = num_reqs_padded * self.num_query_per_req
+        num_tokens_padded = num_tokens_padded or (num_reqs_padded * self.num_query_per_req)
         # Core delegates the uniform build to the same _build_attn_metadata hook used in eager mode.
         batch_desc = BatchExecutionDescriptor(
             cg_mode=CUDAGraphMode.FULL, num_tokens=num_tokens_padded, num_reqs=num_reqs_padded
@@ -456,7 +461,11 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
         num_draft_reqs = input_batch.num_reqs
         if dummy_run and sync_state is not None:
             num_draft_reqs = min(num_draft_reqs, sync_state.num_reqs)
-        with draft_metadata_request_count(self, num_draft_reqs), build_attn_metadata_wrapper():
+        with (
+            physical_k_scope(self, input_batch),
+            draft_metadata_request_count(self, num_draft_reqs),
+            build_attn_metadata_wrapper(),
+        ):
             draft_tokens = super().propose(
                 input_batch,
                 attn_metadata,

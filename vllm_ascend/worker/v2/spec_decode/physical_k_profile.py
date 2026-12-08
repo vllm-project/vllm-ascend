@@ -178,6 +178,20 @@ def configure_physical_k_profiling(manager: Any, vllm_config: Any):
     manager._physical_k_single_request_id = None
     manager._physical_k_score_new_request = False
 
+    # vLLM's multi-buffer manager resets each stale snapshot independently.
+    # Invalidate width tags at admission, before the slot can be scored again.
+    per_buffer_resets = bool(manager._pending_resets and isinstance(manager._pending_resets[0], list))
+    if per_buffer_resets:
+        original_add_request = manager.add_request
+
+        def add_request(self, req_idx):
+            original_add_request(req_idx)
+            self._physical_k_global_confidence_widths[req_idx] = 0
+            for widths in self._physical_k_confidence_widths:
+                widths[req_idx] = 0
+
+        manager.add_request = MethodType(add_request, manager)
+
     def batches_to_profile(self, capture_sizes) -> Iterator[dict[str, int]]:
         base = list(original_batches(capture_sizes))
         covered = _extend_profile_batches(
@@ -269,7 +283,7 @@ def configure_physical_k_profiling(manager: Any, vllm_config: Any):
         # Native record flips the readable index before writing the current
         # snapshot. Tag its write buffer, without adding a copy or event wait.
         write_idx = self._stale_idx
-        if self._pending_resets:
+        if not per_buffer_resets and self._pending_resets:
             self._physical_k_global_confidence_widths[self._pending_resets] = 0
             for widths in self._physical_k_confidence_widths:
                 widths[self._pending_resets] = 0

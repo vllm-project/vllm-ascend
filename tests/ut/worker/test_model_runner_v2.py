@@ -2066,6 +2066,31 @@ def test_prepare_inputs_refreshes_captured_padding_storage(monkeypatch, enabled)
         assert not buffers.positions[valid:padded].count_nonzero()
 
 
+@pytest.mark.parametrize(
+    ("full_cg", "has_prefill", "supports_bounds", "expected"),
+    [
+        (True, False, True, [3, 4]),
+        (True, True, True, [2, 3]),
+        (False, False, True, [2, 3]),
+        (True, False, False, [2, 3]),
+    ],
+)
+def test_av_dsa_decode_keeps_cpu_length_bounds(full_cg, has_prefill, supports_bounds, expected):
+    runner, scheduler_output, state, desc = _prepare_inputs_runner(full_cg=full_cg)
+    runner.adaptive_verification = object()
+    runner._av_dsa_uses_cpu_length_bounds = supports_bounds
+    state.has_prefill = has_prefill
+    if not has_prefill:
+        state.is_prefilling_np.fill(False)
+        state.num_computed_prefill_tokens_np[:] = state.prefill_len_np
+    runner.input_buffers.seq_lens[:2] = torch.tensor([2, 3])
+
+    _run_prepare_inputs(runner, scheduler_output, state, desc)
+
+    assert runner.input_buffers.seq_lens_cpu[:2].tolist() == expected
+    assert runner.input_buffers.seq_lens[:2].tolist() == [2, 3]
+
+
 @pytest.mark.parametrize("num_spec_tokens", [0, 1, 5])
 @pytest.mark.parametrize("full_cg", [False, True])
 def test_pd_tail_input_survives_upstream_decode_graph_classification(num_spec_tokens, full_cg):

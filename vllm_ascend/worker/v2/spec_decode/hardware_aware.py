@@ -359,12 +359,13 @@ class PhysicalKDFlashMixin:
         sample_hidden_states = last_hidden_states[self.sample_indices[:num_sample]]
         draft_tokens = self.sample_draft(
             sample_hidden_states,
-            self.sample_pos[:num_sample] - 2,
+            self.sample_pos[:num_sample] - 1,
             self.sample_idx_mapping[:num_sample],
             self.temperature,
             self.seeds,
             self.sample_col[:num_sample],
             self.draft_logits,
+            num_steps=num_steps,
         )
         draft_tokens = draft_tokens.view(num_reqs, num_steps)
         # ``draft_tokens[:, :num_steps]`` is a strided view when physical K
@@ -399,7 +400,9 @@ def extend_capture_descriptors(self) -> None:
     decode_mode = self.cudagraph_mode.decode_mode()
     if decode_mode == CUDAGraphMode.NONE:
         return
-    capture_sizes = sorted(self.compilation_config.cudagraph_capture_sizes or [])
+    capture_sizes = sorted(self.compilation_config.cudagraph_capture_sizes or {
+        desc.num_tokens for desc in self._capture_descs.get(decode_mode, ())
+    })
     if not capture_sizes:
         return
 
@@ -409,6 +412,9 @@ def extend_capture_descriptors(self) -> None:
         return
     sample_from_anchor = _sample_from_anchor(self)
     max_capture_size = self.compilation_config.max_cudagraph_capture_size or (1 << 60)
+    decode_limit = getattr(self.compilation_config, "max_decode_cudagraph_capture_tokens", None)
+    if decode_limit:
+        max_capture_size = min(max_capture_size, decode_limit)
     max_decode_tokens = self.max_num_reqs * self.decode_query_len
 
     capture_descs = self._capture_descs.setdefault(decode_mode, [])
@@ -465,6 +471,17 @@ def extend_capture_descriptors(self) -> None:
         key=lambda item: item.num_tokens,
         reverse=True,
     )
+    # Newer vLLM dispatches uniform decode through a separate request-count
+    # table before consulting token-keyed candidates. Rebuild that table
+    # from the retained graphs so it cannot select a discarded descriptor.
+    if hasattr(self, "_decode_descs"):
+        self._decode_descs.clear()
+        for desc in sorted(kept_descs, key=lambda item: item.num_tokens):
+            if desc.uniform_token_count is None:
+                continue
+            key = (desc.uniform_token_count, desc.num_active_loras, desc.num_ubatches)
+            table = self._decode_descs.setdefault(key, [])
+            table.extend([desc] * (desc.num_reqs + 1 - len(table)))
     for candidates in self._candidates.values():
         candidates[:] = list(
             dict.fromkeys(desc for desc in candidates if desc.cg_mode != decode_mode or desc in kept_descs)
@@ -689,7 +706,10 @@ def adaptive_verification_gate_wrapper(
         except ValueError as exc:
             # Only the ALWAYS requirement is relaxed on Ascend; any other
             # validation failure must keep failing loudly.
-            if "AttentionCGSupport.ALWAYS" not in str(exc):
+            message = str(exc)
+            if "AttentionCGSupport.ALWAYS" not in message and not message.startswith(
+                "Adaptive verification replays decode cudagraphs whose per-request query lengths vary"
+            ):
                 raise
             logger.warning(
                 "Relaxing the adaptive-verification AttentionCGSupport.ALWAYS "
@@ -702,11 +722,18 @@ def adaptive_verification_gate_wrapper(
         # the ALWAYS gate rejected Ascend, instantiate the same upstream class
         # once, then configure either instance for PIECEWISE profiling.
         if manager is None:
+            host_copy_options = {}
+            if "copy_admitted_drafts_to_host" in factory_kwargs:
+                host_copy_options = {
+                    "copy_admitted_drafts_to_host": factory_kwargs["copy_admitted_drafts_to_host"],
+                    "max_concurrent_batches": vllm_config.max_concurrent_batches,
+                }
             manager = AdaptiveVerificationManager(
                 req_states,
                 query_start_loc,
                 num_bonus_tokens,
                 max_total_logits=max_total_logits,
+                **host_copy_options,
             )
         logger.info("Using the upstream adaptive-verification manager with Ascend PIECEWISE cost profiling.")
         return configure_physical_k_profiling(
