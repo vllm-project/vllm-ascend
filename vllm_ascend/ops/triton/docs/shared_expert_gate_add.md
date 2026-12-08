@@ -29,7 +29,6 @@ Correctness reference and test:
 Run on NPU with `pytest -q` and the test path above. No performance result
 is claimed until matched single-operator and model profiling is collected.
 
-
 ## Replicated shared-expert token shards
 
 `shared_expert_gate_add_shard(shared, gate, routed, routed_row_offset)` accepts
@@ -60,7 +59,6 @@ BF16/FP32 and 128/2560/10240 features. CPU runner tests cover every communicatio
 mode, reduction guard and rejected weight-sharded layouts. Operator timing and
 end-to-end profiling evidence are recorded separately in the experiment report.
 
-
 ### A5 rollout boundary
 
 Only A5 enables the new replicated-token-shard runner policy. A2/A3 keep their
@@ -71,7 +69,6 @@ A5 local/SP/TP1 model calls now use the matrix implementation with row offset ze
 to preserve intermediate rounding. A2/A3 retain their original model dispatch. CPU tests
 cover A2/A3/A5 policy decisions across all communication modes. A5 numerical
 coverage includes FP16, BF16 and FP32; A2/A3 hardware is not claimed as tested.
-
 
 ### Small-row intermediate-rounding regression
 
@@ -86,7 +83,6 @@ Regression tests require exact BF16 results at short-row boundaries and graph
 replay, and compare all 65280 finite BF16 sigmoid inputs with the native operation.
 The direct model-caller tests cover both local/SP and TP1 layouts. These targeted
 tests complement the full model GPQA comparison; they do not replace it.
-
 
 ### Runtime reduction after opaque fusion
 

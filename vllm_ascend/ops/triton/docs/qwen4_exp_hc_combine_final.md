@@ -13,7 +13,6 @@
   4. Empty row batches return the empty output without launching a kernel. CPU callers use the Torch reference fallback; the NPU path uses the registered `PrivateUse1` custom op.
 - **Supported modes**: Atlas A3 and A5 are validated by operator tests and integrated Qwen4Exp runs. Atlas A2 and 950PR/950DT have not been independently validated for this path.
 
-
 ### Row-pair and fused-norm variants
 
 - `_hc_combine_final_rowpair`: Automatically selected on the validated A2/A3/A5 Qwen4Exp path when `rows >= 16`, `rows % 2 == 0`, `hc_count <= 8`, `group_dim <= 4096`, and inputs are contiguous, processing two adjacent rows per program to amortize scalar addressing.
