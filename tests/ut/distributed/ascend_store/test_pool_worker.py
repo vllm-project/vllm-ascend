@@ -3416,105 +3416,6 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
             self.assertEqual(worker.layer_save_tasks[layer_id], [save_marker])
             self.assertEqual(worker.layer_load_tasks[layer_id], [load_marker])
 
-    def test_mooncake_boundary_sender_owns_only_the_staged_sessions(self):
-        from threading import Lock
-
-        worker = object.__new__(LayerwiseKVPoolWorker)
-        worker._put_started_keys = {"regular", "staged"}
-        worker._put_started_keys_lock = Lock()
-        worker._boundary_put_keys = set()
-        worker._boundary_put_keys_lock = Lock()
-        task = MagicMock()
-        task.shared_block_data.block_keys = ["staged"]
-
-        worker._move_boundary_put_keys([task])
-
-        assert worker._put_started_keys == {"regular"}
-        assert worker._boundary_put_keys == {"staged"}
-
-    def test_mooncake_overlapping_save_waits_for_boundary_session(self):
-        from threading import Lock
-
-        worker = object.__new__(LayerwiseKVPoolWorker)
-        worker._boundary_put_keys = {"staged"}
-        worker._boundary_put_keys_lock = Lock()
-        worker._finish_gva_boundary_snapshot = MagicMock()
-        worker.m_store = MagicMock()
-        worker.m_store.requires_exists_before_put = True
-        calls = []
-        worker._finish_gva_boundary_snapshot.side_effect = lambda **_: calls.append("wait")
-        worker._probe_pool_missing_keys = MagicMock(side_effect=lambda *_: calls.append("probe") or [])
-        worker._filter_pool_existing_keys(["other"])
-        worker._filter_pool_existing_keys(["staged", "other"])
-
-        assert calls == ["probe", "wait", "probe"]
-        worker._finish_gva_boundary_snapshot.assert_called_once_with(wait=True)
-
-    def test_gva_snapshot_retains_source_pins_until_sender_completion(self):
-        from threading import Event
-
-        worker = object.__new__(LayerwiseKVPoolWorker)
-        done = Event()
-        worker._gva_boundary_pending = (done, [4, 7])
-        worker.current_layer = 2
-        worker._completed_boundary_saves = {}
-        worker._boundary_sender = MagicMock()
-        worker._gva_boundary_keys = {"staged"}
-
-        assert worker.build_connector_worker_meta() is None
-        done.set()
-        assert worker.build_connector_worker_meta().completed_events == {4: 1, 7: 1}
-        assert worker.build_connector_worker_meta() is None
-        assert worker._gva_boundary_pending is None
-        assert worker._gva_boundary_keys == set()
-
-    def test_gva_snapshot_fences_a_colliding_key_before_probing_store(self):
-        worker = object.__new__(LayerwiseKVPoolWorker)
-        worker._gva_boundary_keys = {"staged"}
-        worker._finish_gva_boundary_snapshot = MagicMock()
-        worker.m_store = MagicMock()
-        order = []
-        worker._finish_gva_boundary_snapshot.side_effect = lambda **_: order.append("fence")
-        worker._probe_pool_missing_keys = MagicMock(side_effect=lambda *_: order.append("query") or [])
-        worker._pool_keys_missing(["other"])
-        assert order == ["query"]
-        worker._pool_keys_missing(["staged", "other"])
-        assert order == ["query", "fence", "query"]
-        worker._finish_gva_boundary_snapshot.assert_called_once_with(wait=True)
-
-    def test_gva_sender_waits_for_snapshot_and_copies_its_address(self):
-        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import (
-            KVCacheStoreLayerSendingThread,
-        )
-        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
-            LayerBatchReqMeta,
-        )
-
-        sender = object.__new__(KVCacheStoreLayerSendingThread)
-        sender.save_disabled = MagicMock()
-        sender.save_disabled.is_set.return_value = False
-        sender.sync_save_events = [MagicMock()]
-        sender.group_builders = [MagicMock()]
-        sender.group_builders[0].build_addrs.return_value = LayerBatchReqMeta(
-            [], 0, addr_array=np.asarray([101]), size_array=np.asarray([16]), gvas_array=np.asarray([1001])
-        )
-        sender.max_transfer_blocks, sender.max_transfer_bytes = 128, 0
-        sender.write_results = {}
-        order = []
-        sender._batch_copy = MagicMock(side_effect=lambda *_: order.append("copy") or 0)
-        task = LayerTransferTask(
-            0,
-            [],
-            shared_block_data=SharedBlockData(np.asarray([1]), np.asarray([1001]), [], []),
-            snapshot_src_addrs=np.asarray([202]),
-            snapshot_wait=lambda: order.append("snapshot ready"),
-        )
-
-        assert sender._copy_gva_layers([task])
-        assert order == ["snapshot ready", "copy"]
-        assert sender._batch_copy.call_args.args[1].tolist() == [202]
-        sender.sync_save_events[0].synchronize.assert_not_called()
-
     def test_gva_boundary_batch_copies_all_layers_before_publishing(self):
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import (
             KVCacheStoreLayerSendingThread,
@@ -3533,8 +3434,6 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
         worker._completed_boundary_saves = {}
         worker._save_disabled = MagicMock()
         worker._save_disabled.is_set.return_value = False
-        worker._attention_saved_layers = set()
-        worker._wait_for_final_layer_save = MagicMock()
         layer_groups = [[(0, 0)], [(1, 0)], [(0, 1)]]
         worker._groups_for_layerwise_transfer = lambda layer_id: layer_groups[layer_id]
         worker._alloc_boundary_saves = MagicMock(
@@ -3563,6 +3462,13 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
         sender.max_transfer_bytes = 0
         sender.write_results = {}
         order = []
+        worker.wait_for_previous_save = MagicMock(side_effect=lambda: order.append("drain ordinary writes"))
+
+        def drain_boundary(_num_layers):
+            assert worker.build_connector_worker_meta() is None
+            order.append("drain boundary writes")
+
+        worker._wait_for_final_layer_save = MagicMock(side_effect=drain_boundary)
 
         def copy(gvas, addrs, sizes, *_limits):
             order.append("copy")
@@ -3588,7 +3494,7 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
         worker.kv_send_thread = SimpleNamespace(add_request=MagicMock(side_effect=add))
         worker.save_boundary_states(SimpleNamespace(requests=[SimpleNamespace(event_id=4)]))
 
-        assert order == ["copy", "publish"]
+        assert order == ["drain ordinary writes", "copy", "publish", "drain boundary writes"]
         worker.kv_send_thread.add_request.assert_called_once()
         worker.sync_save_events[0].record.assert_called_once()
         worker.sync_save_events[0].synchronize.assert_called_once()

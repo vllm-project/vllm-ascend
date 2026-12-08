@@ -439,7 +439,7 @@ def test_core_boundary_offload_is_not_positional_recurrent_table(partial_hits):
     scheduler._request_trackers = {"r": SimpleNamespace(prefill_end_tokens=12, num_prompt_tokens=12, token_len=12)}
     scheduler._unfinished_requests = {"r": (SimpleNamespace(block_hashes=[b"a", b"b", b"c"]), None)}
     scheduler._finished_partial_tail_metas = {}
-    scheduler._partial_tail_non_mamba_puts = lambda req: []
+    scheduler._partial_tail_non_mamba_puts = lambda req, block_ids=None: []
     tables = {"r": ([1], [2])}
     state = KVConnectorBlockState(
         req_ids={"r"}, resolve_block_ids=tables.__getitem__, boundary_state_offloads={"r": [(1, 9, 8)]}

@@ -20,7 +20,6 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
 )
 
-from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
     get_attention_load_gate,
     reset_attention_load_gate,
@@ -34,7 +33,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base impor
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.session_tracker import (
     LayerwiseSessionTracker,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import BufferDescriptor
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.dspark_prefix_cache import (
     DSparkPrefixCache,
     DSparkPrefixKeys,
@@ -55,10 +53,8 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
     has_shared_kv_sources,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
-    LayerBatchReqMeta,
     LayerBlockRange,
     LayerLoadTask,
-    LayerRangeReqMeta,
     LayerTransferTask,
     SharedBlockData,
     get_partial_block_index,
@@ -81,7 +77,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     is_kv_save_role,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import BaseKVPoolWorker
-from vllm_ascend.ops.triton.batch_memcpy import batch_memcpy_kernel
 
 if TYPE_CHECKING:
     from .planes.block_key_offload import BlockKeySnapshot
@@ -104,13 +99,6 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self._current_layerwise_request_ids: set[str] = set()
         self._current_layerwise_last_chunk_req_ids: set[str] = set()
         self._completed_boundary_saves: dict[int, int] = {}
-        self._gva_boundary_workspace: torch.Tensor | None = None
-        self._boundary_sender: KVCacheStoreLayerSendingThread | None = None
-        self._boundary_sender_unavailable = False
-        self._gva_boundary_keys: set[str] = set()
-        self._boundary_put_keys: set[str] = set()
-        self._boundary_put_keys_lock = threading.Lock()
-        self._gva_boundary_pending: tuple[threading.Event, list[int]] | None = None
         # (tag, req_id, group_id, start_block, end_block) -> runs, cleared per
         # step in process_layer_data(). masked_block_runs inputs are
         # layer-invariant, so only the first layer pays the O(blocks) scan.
@@ -487,13 +475,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
     def shutdown(self) -> None:
         if self._closed:
             return
-        boundary_sender = getattr(self, "_boundary_sender", None)
-        if boundary_sender is not None:
-            with suppress(RuntimeError):
-                self._finish_gva_boundary_snapshot(wait=True)
-        threads = [
-            thread for thread in (self.kv_send_thread, self.kv_recv_thread, boundary_sender) if thread is not None
-        ]
+        threads = [thread for thread in (self.kv_send_thread, self.kv_recv_thread) if thread is not None]
         for thread in threads:
             thread.stop()
         for thread in threads:
@@ -878,12 +860,6 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         """
         if not keys:
             return []
-        owned = getattr(self, "_boundary_put_keys", None)
-        if owned is not None:
-            with self._boundary_put_keys_lock:
-                collision = not owned.isdisjoint(keys)
-            if collision:
-                self._finish_gva_boundary_snapshot(wait=True)
         if not getattr(self.m_store, "requires_exists_before_put", True):
             return keys
         exists = getattr(self.m_store, "exists", None)
@@ -1105,8 +1081,6 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         """
         if not keys:
             return set()
-        if not getattr(self, "_gva_boundary_keys", set()).isdisjoint(keys):
-            self._finish_gva_boundary_snapshot(wait=True)
         unique_keys = list(dict.fromkeys(keys))
         return set(self._probe_pool_missing_keys(unique_keys, self.m_store.batch_is_exist, "Pool"))
 
@@ -1989,296 +1963,29 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         if not requests:
             return
 
-        self._finish_gva_boundary_snapshot(wait=True)
         if not self._save_disabled.is_set():
             assert self.kv_send_thread is not None and self.sync_save_events is not None
-            if getattr(self, "backend_name", None) == "memcache" and self._try_batch_boundary_put(requests):
-                return
+            # Boundary tasks reuse the ordinary sender and its per-layer
+            # events. Drain before recording them again for the checkpoint.
+            self.wait_for_previous_save()
             shared = self._alloc_boundary_saves(requests)
-            all_tasks = self._boundary_save_tasks(shared)
-            if all_tasks:
-                if self.use_block_key_layerwise:
-                    all_tasks = self._combine_boundary_range_tasks(all_tasks)
-                    if len(all_tasks) == 1:
-                        boundary_tasks = all_tasks[0][1]
-                        if all(task.final_group_layer for task in boundary_tasks) and self._stage_boundary_snapshot(
-                            boundary_tasks, requests
-                        ):
-                            return
-                if self.use_layerwise_transfer:
-                    # The boundary is available after forward. GVA copies can
-                    # share an event and use the existing bounded transfer.
-                    boundary_tasks = [task for _, tasks in all_tasks for task in tasks]
-                    boundary_tasks[-1].write_finish_keys.extend(
-                        key for group in shared.values() for key in group.save_keys
-                    )
-                    if self._stage_boundary_snapshot(boundary_tasks, requests):
-                        return
-                    all_tasks = [(boundary_tasks[0].layer_id, boundary_tasks)]
-                # The fallback shares the ordinary sender and its layer
-                # events. Let it consume the existing recordings first.
-                self.wait_for_previous_save()
-                for layer_id, tasks in all_tasks:
-                    self.sync_save_events[layer_id].record()
-                    self.kv_send_thread.add_request(tasks)
+            tasks_by_layer = self._boundary_save_tasks(shared)
+            if tasks_by_layer and self.use_layerwise_transfer:
+                # Publish the GVA keys only after all layer copies complete.
+                tasks = [task for _, layer_tasks in tasks_by_layer for task in layer_tasks]
+                tasks[-1].write_finish_keys.extend(key for group in shared.values() for key in group.save_keys)
+                tasks_by_layer = [(tasks[0].layer_id, tasks)]
+            for layer_id, tasks in tasks_by_layer:
+                self.sync_save_events[layer_id].record()
+                self.kv_send_thread.add_request(tasks)
+            if tasks_by_layer:
                 self._wait_for_final_layer_save(self.num_layers)
 
         for request in requests:
             assert request.event_id is not None
             self._completed_boundary_saves[request.event_id] = 1
 
-    def _try_batch_boundary_put(self, requests: list[ReqMeta]) -> bool:
-        if self.layerwise_offload or self.current_layer <= 0:
-            return False
-        # Mooncake uses the layerwise PUT session below so allocations and
-        # range writes follow the same lifecycle as ordinary layerwise saves.
-        if not self.use_layerwise_transfer:
-            return False
-        groups = self._collect_boundary_save_blocks(requests)
-        if not groups:
-            return False
-        # A whole PUT must own every byte of its object. Keep GVA range
-        # writes when DCP shards share the allocation or it has padding.
-        if any(self._global_group_alloc_size(group) != sum(self.group_block_len[group]) for group in groups):
-            return False
-        keys = [key for blocks in groups.values() for key in blocks]
-        missing = self._pool_keys_missing(keys)
-        shared: dict[int, SharedBlockData] = {}
-        for group_id, blocks in groups.items():
-            keys = [key for key in blocks if key in missing]
-            if keys:
-                shared[group_id] = SharedBlockData(
-                    block_ids_arr=np.asarray([blocks[key] for key in keys], dtype=np.int64),
-                    block_gvas_arr=None,
-                    req_ids=[],
-                    is_last_chunks=[],
-                    block_keys=keys,
-                )
-        if not shared:
-            return False
-        layers = self._combine_boundary_range_tasks(self._boundary_save_tasks(shared))
-        if len(layers) != 1 or not all(task.final_group_layer for task in layers[0][1]):
-            return False
-        for task in layers[0][1]:
-            task.use_key_major_ranges = True
-        return self._stage_boundary_snapshot(layers[0][1], requests, whole_keys=True)
-
-    def _combine_boundary_range_tasks(
-        self, layers: list[tuple[int, list[LayerTransferTask]]]
-    ) -> list[tuple[int, list[LayerTransferTask]]]:
-        """Copy each fully available block-key object in one bounded batch."""
-        by_group: dict[int, list[LayerTransferTask]] = {}
-        for _, tasks in layers:
-            for task in tasks:
-                by_group.setdefault(task.group_id, []).append(task)
-        for group_id, tasks in by_group.items():
-            if [task.layer_idx_in_group for task in tasks] != list(range(self.group_num_layers[group_id])):
-                return layers
-
-        # The entire boundary is ready after forward on the same compute stream.
-        first_layer = layers[0][0]
-        combined = []
-        for tasks in by_group.values():
-            task = tasks[0]
-            task.layer_id = first_layer
-            task.contiguous_group_layers = len(tasks)
-            task.final_group_layer = True
-            combined.append(task)
-        return [(first_layer, combined)]
-
-    def _stage_boundary_snapshot(
-        self, tasks: list[LayerTransferTask], requests: list[ReqMeta], *, whole_keys: bool = False
-    ) -> bool:
-        # Finish-only steps and unsupported devices use the normal sender.
-        # The snapshot must be recorded on the same model stream as its source.
-        if (
-            getattr(self, "current_layer", 0) <= 0
-            or self.backend_name not in ("memcache", "mooncake")
-            or self.layerwise_offload
-            or not get_current_hardware_profile().supports(HardwareCapability.TRITON_BATCH_MEMCPY)
-        ):
-            return False
-        sender = self.kv_send_thread
-        assert isinstance(sender, KVCacheStoreLayerSendingThread)
-        rows: list[LayerBatchReqMeta | LayerRangeReqMeta] = []
-        direct_groups = self.group_uses_align_state if whole_keys else ()
-        source_batches = []
-        size_batches = []
-        for task in tasks:
-            assert task.shared_block_data is not None
-            builder = sender.group_builders[task.group_id] if sender.group_builders else sender.layer_batch_builder
-            row = builder.build_addrs(
-                task.shared_block_data, task.layer_idx_in_group, contiguous_group_layers=task.contiguous_group_layers
-            )
-            if isinstance(row, LayerRangeReqMeta):
-                if not (direct_groups and direct_groups[task.group_id]):
-                    source_batches.append(
-                        np.asarray([addr for buffers in row.all_buffers for addr in buffers], dtype=np.int64)
-                    )
-                    size_batches.append(np.asarray([size for sizes in row.all_sizes for size in sizes], dtype=np.int64))
-            else:
-                assert isinstance(row, LayerBatchReqMeta)
-                source_batches.append(row.addr_array)
-                size_batches.append(row.size_array)
-            rows.append(row)
-        snapshot_sender = self._get_boundary_sender(sender)
-        if snapshot_sender is None:
-            return False
-        packed = self._pack_staged_boundary_spans(source_batches, size_batches)
-        if packed is None:
-            return False
-        ready = torch.npu.Event()
-        ready.record()
-        done = threading.Event()
-
-        offset = 0
-        for task, row in zip(tasks, rows, strict=True):
-            if isinstance(row, LayerRangeReqMeta):
-                if direct_groups and direct_groups[task.group_id]:
-                    # Core gives the exact committed/copy-on-write aligned
-                    # state, or a finished tail that was never advanced.
-                    # Its connector pin survives until this sender completes.
-                    task.snapshot_range_addrs = row.all_buffers
-                    logger.info_once(
-                        "%s native PUT from a pinned aligned checkpoint enabled",
-                        self.backend_name,
-                        scope="process",
-                    )
-                    continue
-                group_addrs = []
-                for buffers in row.all_buffers:
-                    end = offset + len(buffers)
-                    group_addrs.append(packed[offset:end].tolist())
-                    offset = end
-                task.snapshot_range_addrs = group_addrs
-            else:
-                end = offset + len(row.addr_array)
-                task.snapshot_src_addrs = packed[offset:end]
-                offset = end
-        assert offset == len(packed)
-        tasks[0].snapshot_wait = ready.synchronize
-        tasks[0].snapshot_done = done
-        event_ids = [request.event_id for request in requests if request.event_id is not None]
-        assert len(event_ids) == len(requests) and self._gva_boundary_pending is None
-        tasks[0].snapshot_whole_keys = whole_keys
-        if self.use_block_key_layerwise:
-            self._move_boundary_put_keys(tasks)
-        else:
-            self._gva_boundary_keys = {
-                key
-                for task in tasks
-                if (shared := task.shared_block_data) is not None
-                for key in ((shared.block_keys or []) if whole_keys else shared.save_keys)
-            }
-        self._gva_boundary_pending = (done, event_ids)
-        snapshot_sender.add_request(tasks)
-        return True
-
-    def _pack_staged_boundary_spans(
-        self, source_batches: list[np.ndarray], size_batches: list[np.ndarray]
-    ) -> np.ndarray | None:
-        if not size_batches:
-            return np.empty(0, dtype=np.int64)
-        sizes = np.concatenate(size_batches)
-        if len(sizes) == 0 or len(sizes) > 65535 or (sizes <= 0).any():
-            return None
-        strides = (sizes + 511) // 512 * 512
-        total = int(strides.sum())
-        workspace_mib = 1152 if self.use_block_key_layerwise else 768
-        workspace_bytes = workspace_mib * 1024 * 1024
-        if total > workspace_bytes:
-            return None
-        if self._gva_boundary_workspace is None:
-            if torch.npu.mem_get_info()[0] < workspace_bytes + 128 * 1024 * 1024:
-                return None
-            try:
-                workspace = torch.empty(workspace_bytes, device="npu", dtype=torch.uint8)
-            except torch.OutOfMemoryError:
-                return None
-            self.m_store.ensure_initialized()
-            self.m_store.register_buffer([BufferDescriptor(address=workspace.data_ptr(), size_bytes=workspace_bytes)])
-            self._gva_boundary_workspace = workspace
-            logger.info("%s boundary snapshot staging enabled (%d bytes)", self.backend_name, workspace_bytes)
-        workspace = self._gva_boundary_workspace
-        assert workspace is not None
-        packed = workspace.data_ptr() + np.concatenate((np.zeros(1, dtype=np.int64), strides.cumsum()[:-1]))
-        source = torch.as_tensor(np.concatenate(source_batches), device=workspace.device)
-        dst = torch.as_tensor(packed, device=workspace.device)
-        lengths = torch.as_tensor(sizes, device=workspace.device)
-        batch_memcpy_kernel[(len(sizes),)](source, dst, lengths, BLOCK_SIZE=8192)
-        return packed
-
-    def _move_boundary_put_keys(self, tasks: list[LayerTransferTask]) -> None:
-        keys: set[str] = set()
-        for task in tasks:
-            shared = task.shared_block_data
-            assert shared is not None and shared.block_keys is not None
-            keys.update(shared.block_keys)
-        with self._put_started_keys_lock, self._boundary_put_keys_lock:
-            assert not self._boundary_put_keys and keys.issubset(self._put_started_keys)
-            self._put_started_keys.difference_update(keys)
-            self._boundary_put_keys.update(keys)
-
-    def _get_boundary_sender(self, current: KVCacheStoreLayerSendingThread) -> KVCacheStoreLayerSendingThread | None:
-        if self._boundary_sender_unavailable:
-            return None
-        if self._boundary_sender is not None:
-            return self._boundary_sender
-        assert self.layer_save_finished_events is not None and self.sync_save_events is not None
-        ready = threading.Event()
-        sender = KVCacheStoreLayerSendingThread(
-            m_store=self.m_store,
-            token_database=self.token_database,
-            block_size=self.block_size,
-            tp_rank=self.tp_rank,
-            dcp_size=self.dcp_size,
-            page_size_bytes=self.page_size_bytes,
-            ready_event=ready,
-            num_layers=self.num_layers,
-            layer_save_finished_events=self.layer_save_finished_events,
-            sync_save_events=self.sync_save_events,
-            group_builders=current.group_builders,
-            put_started_keys=self._boundary_put_keys if self.use_block_key_layerwise else None,
-            put_started_keys_lock=self._boundary_put_keys_lock if self.use_block_key_layerwise else None,
-            session_tracker=self._layerwise_session_tracker if self.use_block_key_layerwise else None,
-            raise_on_transfer_failure=current.raise_on_transfer_failure,
-            invalid_block_ids=self._invalid_block_ids,
-            invalid_block_ids_lock=self._invalid_block_ids_lock,
-        )
-        sender.name = f"{self.backend_name.capitalize()}BoundarySnapshotSender"
-        sender.save_disabled = self._save_disabled
-        sender.start()
-        if not ready.wait(timeout=10):
-            sender.stop()
-            sender.join(timeout=10)
-            self._boundary_sender_unavailable = True
-            return None
-        self._boundary_sender = sender
-        logger.info("%s dedicated boundary snapshot sender ready", self.backend_name.capitalize())
-        return sender
-
-    def _finish_gva_boundary_snapshot(self, wait: bool) -> None:
-        pending = getattr(self, "_gva_boundary_pending", None)
-        if pending is None:
-            return
-        done, ids = pending
-        sender = getattr(self, "_boundary_sender", None) or self.kv_send_thread
-        assert sender is not None
-        sender.raise_if_failed()
-        if wait:
-            while not done.wait(timeout=0.1):
-                sender.raise_if_failed()
-                if not sender.is_alive():
-                    raise RuntimeError("Boundary snapshot sender stopped before completion")
-        elif not done.is_set():
-            return
-        sender.raise_if_failed()
-        self._completed_boundary_saves.update(dict.fromkeys(ids, 1))
-        self._gva_boundary_pending = None
-        self._gva_boundary_keys.clear()
-
     def build_connector_worker_meta(self) -> AscendStoreKVConnectorWorkerMetadata | None:
-        self._finish_gva_boundary_snapshot(wait=getattr(self, "current_layer", 0) == 0)
         if not self._completed_boundary_saves:
             return None
         completed, self._completed_boundary_saves = self._completed_boundary_saves, {}

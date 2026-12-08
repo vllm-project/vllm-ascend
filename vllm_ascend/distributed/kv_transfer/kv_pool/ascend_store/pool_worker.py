@@ -59,8 +59,8 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_trans
     _circular_shift,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
-    get_layerwise_reuse_layout,
     get_physical_layer_index,
+    supports_layerwise_partial_hits,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     AscendConnectorMetadata,
@@ -246,15 +246,8 @@ class BaseKVPoolWorker(ABC):
             assert group_block_size % self.hash_block_size == 0, "block_size must be divisible by hash_block_size"
         self.block_size = self.grouped_block_size[0]
         self.lcm_block_size = math.lcm(*(self.grouped_block_size[i] for i in self.cacheable_group_ids))
-        reuse_layout = get_layerwise_reuse_layout(kv_cache_config) if self.use_layerwise else None
         self.enable_partial_hash_hits = (
-            (
-                not self.use_layerwise
-                or (
-                    self.backend_name in {"memcache", "mooncake"}
-                    and (reuse_layout is None or not reuse_layout.has_layer_reuse)
-                )
-            )
+            (not self.use_layerwise or supports_layerwise_partial_hits(self.backend_name, kv_cache_config))
             and not has_hisparse_cache_layout(kv_cache_config)
             and kv_cache_config.cache_hit_alignment_tokens < self.lcm_block_size
         )

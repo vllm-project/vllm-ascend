@@ -84,15 +84,7 @@ class LayerwiseKVPoolScheduler(BoundaryKVPoolScheduler):
             raise ValueError("AscendStore private KV state requires Mooncake block-key or non-layerwise transfer")
 
     def _supports_boundary_saves(self) -> bool:
-        return (
-            self.enable_partial_hash_hits
-            and (self.use_layerwise_transfer or self.use_block_key_layerwise)
-            and self.cache_coordinator is not None
-        )
-
-    def retain_blocks_for_save(self, req_meta: ReqMeta) -> None:
-        if self._supports_boundary_saves():
-            super().retain_blocks_for_save(req_meta)
+        return not self.layerwise_offload and self.enable_partial_hash_hits and self.cache_coordinator is not None
 
     def register_finished_partial_tail(
         self,
@@ -164,7 +156,7 @@ class LayerwiseKVPoolScheduler(BoundaryKVPoolScheduler):
 
     def _lookup_external_hit_tokens(self, request: Request, num_computed_tokens: int) -> StoreLookupResult | None:
         num_prompt_tokens = len(request.prompt_token_ids)
-        if not self.layerwise_offload and self._supports_boundary_saves():
+        if self._supports_boundary_saves():
             self._get_or_create_request_tracker(request.request_id)
             return self._lookup_partial_layerwise(request, num_prompt_tokens, num_computed_tokens)
         prompt_token_len = self._max_pool_prefix_tokens(num_prompt_tokens)
@@ -186,21 +178,16 @@ class LayerwiseKVPoolScheduler(BoundaryKVPoolScheduler):
 
         raise RuntimeError(f"Unsupported layerwise data plane: {self.layerwise_data_plane!r}")
 
-    def _lookup_partial_layerwise(
-        self, request: Request, token_len: int, num_computed_tokens: int
-    ) -> StoreLookupResult:
+    def _lookup_partial_layerwise(self, request: Request, token_len: int, hbm_hit_tokens: int) -> StoreLookupResult:
         coordinator = self.cache_coordinator
         assert coordinator is not None
         hashes = request.block_hashes[: token_len // self.hash_block_size]
-        hbm_hit_tokens = 0 if self.layerwise_offload else num_computed_tokens
+        remote_hashes = hashes[hbm_hit_tokens // self.hash_block_size :]
         groups = coordinator.cacheable_group_ids
         if self.use_block_key_layerwise:
             # Keep the block-key backend's group-local RPC batches.
-            batches = [[(group, value) for value in hashes] for group in groups]
+            batches = [[(group, value) for value in remote_hashes] for group in groups]
         else:
-            # The coordinator already accounts for the aligned HBM prefix.
-            # Only a key after it can extend the external hit.
-            remote_hashes = hashes[hbm_hit_tokens // self.hash_block_size :]
             batches = [[(group, value) for group in groups for value in remote_hashes]]
         present = set()
         for candidates in batches:

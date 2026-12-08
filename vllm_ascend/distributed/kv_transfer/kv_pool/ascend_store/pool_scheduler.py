@@ -1,5 +1,6 @@
 import math
 from abc import ABC, abstractmethod
+from collections.abc import Sequence
 from typing import Any
 
 from vllm.config import VllmConfig
@@ -29,7 +30,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import has_hisparse_cache_layout
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.in_flight_save_blocks import InFlightSaveBlockTracker
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
-    get_layerwise_reuse_backing_bytes,
+    supports_layerwise_partial_hits,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key import LookupKeyClient
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
@@ -141,13 +142,7 @@ class BaseKVPoolScheduler(ABC):
         self._block_size = self.grouped_block_size[0]
         self.lcm_block_size = math.lcm(*(self.grouped_block_size[i] for i in self.cacheable_group_ids))
         self.enable_partial_hash_hits = (
-            (
-                not self.use_layerwise
-                or (
-                    self.backend_name in {"memcache", "mooncake"}
-                    and get_layerwise_reuse_backing_bytes(kv_cache_config) is None
-                )
-            )
+            (not self.use_layerwise or supports_layerwise_partial_hits(self.backend_name, kv_cache_config))
             and not has_hisparse_cache_layout(kv_cache_config)
             and kv_cache_config.cache_hit_alignment_tokens < self.lcm_block_size
         )
@@ -230,9 +225,7 @@ class BaseKVPoolScheduler(ABC):
 
     def _build_cache_coordinator(self) -> AscendStoreCoordinator | None:
         """Build the hybrid cache-hit/mask coordinator (mirrors the worker)."""
-        layerwise_partial = (
-            self.use_layerwise and self.backend_name in {"memcache", "mooncake"} and self.enable_partial_hash_hits
-        )
+        layerwise_partial = self.use_layerwise and self.enable_partial_hash_hits
         if self.kv_cache_config is None or not (self.use_hybrid or layerwise_partial):
             return None
         return AscendStoreCoordinator(
@@ -785,16 +778,27 @@ class BaseKVPoolScheduler(ABC):
             return meta
 
         state = getattr(scheduler_output, "kv_connector_block_state", None)
-        if state is not None and state.boundary_state_offloads and self.can_put and self._supports_boundary_saves():
+        if state is not None and state.boundary_state_offloads and self.can_put:
             self._handle_boundary_state_offloads(state.boundary_state_offloads, meta)
-        self._apply_current_save_block_ids(meta, scheduler_output)
+        if not self.use_layerwise:
+            self._apply_current_save_block_ids(meta, scheduler_output)
         # Finish-time sources were pinned before request cleanup and do not
         # require a current block table.
         for req_meta in self._finished_partial_tail_metas.values():
             meta.add_request(req_meta)
         self._finished_partial_tail_metas.clear()
         for req_meta in meta.requests:
-            self.retain_blocks_for_save(req_meta)
+            if not self.use_layerwise:
+                self.retain_blocks_for_save(req_meta)
+            elif (
+                req_meta.can_save
+                and req_meta.event_id is None
+                and (req_meta.boundary_puts or req_meta.publish_partial_tail)
+            ):
+                assert state is not None, "Current block tables are required for boundary saves"
+                block_ids = state.get_block_ids(req_meta.req_id)
+                assert block_ids is not None, f"Missing Core save block table: {req_meta.req_id}"
+                self.retain_blocks_for_save(req_meta, block_ids_by_group=block_ids)
         return meta
 
     def _supports_boundary_saves(self) -> bool:
@@ -847,7 +851,9 @@ class BaseKVPoolScheduler(ABC):
             assert block_ids is not None, f"Missing Core save block table: {req_meta.req_id}"
             req_meta.block_ids_by_group = [list(group) for group in block_ids]
 
-    def retain_blocks_for_save(self, req_meta: ReqMeta) -> None:
+    def retain_blocks_for_save(
+        self, req_meta: ReqMeta, *, block_ids_by_group: Sequence[Sequence[int]] | None = None
+    ) -> None:
         """Bulk transfers override this hook to retain their save sources."""
         return None
 
@@ -923,27 +929,15 @@ class BoundaryKVPoolScheduler(BaseKVPoolScheduler):
         kv_cache_config: KVCacheConfig | None = None,
     ) -> None:
         super().__init__(vllm_config, use_layerwise, kv_cache_config)
-        self._failed_external_load_req_ids: set[str] = set()
         self._in_flight_save_blocks = InFlightSaveBlockTracker(
-            vllm_config.parallel_config.world_size, self.swa_group_ids
+            vllm_config.parallel_config.world_size, None if use_layerwise else self.swa_group_ids
         )
 
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
-        if connector_output.failed_recving and has_hisparse_cache_layout(self.kv_cache_config):
-            for request_id in self._async_loading_req_ids & connector_output.failed_recving:
-                request_and_blocks = self._unfinished_requests.get(request_id)
-                if request_and_blocks is not None and not request_and_blocks[0].is_finished():
-                    self._failed_external_load_req_ids.add(request_id)
         super().update_connector_output(connector_output)
         meta = connector_output.kv_connector_worker_meta
         if isinstance(meta, AscendStoreKVConnectorWorkerMetadata) and self._block_pool is not None:
             self._in_flight_save_blocks.complete(meta.completed_events, self._block_pool)
-
-    def request_finished_all_groups(
-        self, request: Request, block_ids: tuple[list[int], ...]
-    ) -> tuple[bool, dict[str, Any] | None]:
-        self._failed_external_load_req_ids.discard(request.request_id)
-        return super().request_finished_all_groups(request, block_ids)
 
     def has_pending_push_work(self) -> bool:
         return self._in_flight_save_blocks.has_pending_work()
@@ -959,17 +953,21 @@ class BoundaryKVPoolScheduler(BaseKVPoolScheduler):
             return False
         return super().reset_store()
 
-    def retain_blocks_for_save(self, req_meta: ReqMeta) -> None:
-        """Retain checkpoint sources and live SWA blocks for the bulk save."""
+    def retain_blocks_for_save(
+        self, req_meta: ReqMeta, *, block_ids_by_group: Sequence[Sequence[int]] | None = None
+    ) -> None:
+        """Pin exact checkpoint sources and, for bulk, live SWA blocks."""
         if req_meta.can_save and req_meta.event_id is None and self.cache_coordinator is not None:
-            if tail := self._partial_tail_non_mamba_puts(req_meta):
+            if tail := self._partial_tail_non_mamba_puts(req_meta, block_ids_by_group):
                 req_meta.boundary_puts = [*tail, *(req_meta.boundary_puts or [])]
         self._in_flight_save_blocks.retain(
             req_meta,
             self._block_pool,
         )
 
-    def _partial_tail_non_mamba_puts(self, req_meta: ReqMeta) -> list[BoundaryPut]:
+    def _partial_tail_non_mamba_puts(
+        self, req_meta: ReqMeta, block_ids_by_group: Sequence[Sequence[int]] | None = None
+    ) -> list[BoundaryPut]:
         """Locate the non-Mamba blocks a partial-tail save publishes.
 
         A later request resumes at the prompt's Mamba checkpoint (``boundary``)
@@ -1022,6 +1020,8 @@ class BoundaryKVPoolScheduler(BaseKVPoolScheduler):
             return []
         start = boundary // coord.lcm_block_size * coord.lcm_block_size
         puts: list[BoundaryPut] = []
+        if block_ids_by_group is None:
+            block_ids_by_group = req_meta.block_ids_by_group
         # Ascend keeps original group IDs; exclude non-cacheable groups here
         # rather than renumbering the block tables as Mooncake Store does.
         for group_id in self.cacheable_group_ids:
@@ -1031,7 +1031,7 @@ class BoundaryKVPoolScheduler(BaseKVPoolScheduler):
             if proof_end > completed or proof_end // hash_block_size > num_hashes:
                 continue
             block_size = self.grouped_block_size[group_id]
-            group_blocks = req_meta.block_ids_by_group[group_id]
+            group_blocks = block_ids_by_group[group_id]
             for block_idx in range(start // block_size, cdiv(proof_end, block_size)):
                 if block_idx >= len(group_blocks):
                     break
@@ -1093,6 +1093,26 @@ class BoundaryKVPoolScheduler(BaseKVPoolScheduler):
 
 class KVPoolScheduler(BoundaryKVPoolScheduler):
     """Scheduler for bulk KV pool transfers."""
+
+    def __init__(
+        self, vllm_config: VllmConfig, use_layerwise: bool, kv_cache_config: KVCacheConfig | None = None
+    ) -> None:
+        super().__init__(vllm_config, use_layerwise, kv_cache_config)
+        self._failed_external_load_req_ids: set[str] = set()
+
+    def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
+        if connector_output.failed_recving and has_hisparse_cache_layout(self.kv_cache_config):
+            for request_id in self._async_loading_req_ids & connector_output.failed_recving:
+                request_and_blocks = self._unfinished_requests.get(request_id)
+                if request_and_blocks is not None and not request_and_blocks[0].is_finished():
+                    self._failed_external_load_req_ids.add(request_id)
+        super().update_connector_output(connector_output)
+
+    def request_finished_all_groups(
+        self, request: Request, block_ids: tuple[list[int], ...]
+    ) -> tuple[bool, dict[str, Any] | None]:
+        self._failed_external_load_req_ids.discard(request.request_id)
+        return super().request_finished_all_groups(request, block_ids)
 
     def _lookup_external_hit_tokens(self, request: Request, num_computed_tokens: int) -> StoreLookupResult | None:
         # Core may reschedule the request with zero computed tokens after an
