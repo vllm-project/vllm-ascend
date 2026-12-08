@@ -3,11 +3,12 @@
 """Bind shared-slab views while retaining Core HiSparse allocation."""
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
 import torch
+from vllm.config import VllmConfig
 from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec, MLAAttentionSpec, SparseCacheRole
 
@@ -26,6 +27,40 @@ else:
 
 # Ascend PA_BSND requires block_size >= 16 and divisible by 16.
 PA_BLOCK_ALIGNMENT = 16
+
+
+def is_hisparse_c8_source_spec(spec: KVCacheSpec) -> bool:
+    """Whether ``spec`` is a C8 row-packed HiSparse MLA source spec."""
+    from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
+
+    return (
+        type(spec) is MLAAttentionSpec
+        and spec.cache_role is SparseCacheRole.SPARSE
+        and spec.head_size == C8_ROW_BYTES
+        and spec.dtype in (torch.int8, torch.float8_e4m3fn)
+    )
+
+
+def _align_c8_sparse_mla_spec(spec: MLAAttentionSpec, packed_row_bytes: int) -> MLAAttentionSpec:
+    """Declare 16-row C8 PA_BSND sub-page alignment on 16-divisible sparse MLA blocks."""
+    if spec.block_size < PA_BLOCK_ALIGNMENT or spec.block_size % PA_BLOCK_ALIGNMENT != 0:
+        return spec
+    existing = spec.block_stride_alignment
+    if existing in (None, 1) or isinstance(existing, MultipleOf):
+        base = existing.base if isinstance(existing, MultipleOf) else 1
+        target = MultipleOf(math.lcm(base, PA_BLOCK_ALIGNMENT))
+        return replace(spec, block_stride_alignment=target) if target != existing else spec
+    target_bytes = math.lcm(spec.get_block_stride_alignment(), PA_BLOCK_ALIGNMENT * packed_row_bytes)
+    return replace(spec, block_stride_alignment=target_bytes) if target_bytes != existing else spec
+
+
+def customize_hisparse_source_spec(spec: MLAAttentionSpec) -> MLAAttentionSpec:
+    """Declare sub-page/row stride alignment so customize_attention_spec skips MultipleOf(128)."""
+    if is_hisparse_c8_source_spec(spec):
+        spec = _align_c8_sparse_mla_spec(spec, spec.head_size)
+    if spec.block_stride_alignment is None:
+        return replace(spec, block_stride_alignment=1)
+    return spec
 
 
 def _align_hisparse_slab_views(kv_cache_config: KVCacheConfig, kv_caches: dict[str, Any]) -> list[AlignedKVCacheTensor]:
@@ -120,22 +155,42 @@ def align_hisparse_indexer_specs(
             packed_row_bytes is not None
             and isinstance(spec, MLAAttentionSpec)
             and spec.cache_role is SparseCacheRole.SPARSE
-            and spec.block_size >= PA_BLOCK_ALIGNMENT
-            and spec.block_size % PA_BLOCK_ALIGNMENT == 0
         ):
-            # Declare 16-row C8 PA_BSND sub-page alignment on sparse MLA specs
-            # so Core propagates it when deriving the hot-cache pages.
-            existing = spec.block_stride_alignment
-            if existing is None or isinstance(existing, MultipleOf):
-                target = MultipleOf(math.lcm(existing.base if existing is not None else 1, PA_BLOCK_ALIGNMENT))
-                if target != existing:
-                    updates["block_stride_alignment"] = target
-            else:
-                alignment = math.lcm(alignment, PA_BLOCK_ALIGNMENT * packed_row_bytes)
+            aligned[name] = _align_c8_sparse_mla_spec(spec, packed_row_bytes)
+            continue
         if alignment != current:
             updates["block_stride_alignment"] = alignment
         aligned[name] = replace(spec, **updates) if updates else spec
     return aligned
+
+
+def resolve_ascend_hisparse_specs(
+    vllm_config: VllmConfig,
+    kv_cache_spec: dict[str, KVCacheSpec],
+    attn_layers: Mapping[str, Any],
+    configs: dict[str, Any] | None = None,
+) -> tuple[dict[str, KVCacheSpec], dict[str, Any]]:
+    """Resolve HiSparse specs and apply Ascend indexer/packed-row alignment."""
+    from vllm.v1.hisparse.binding import resolve_hisparse_specs
+
+    from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
+
+    packed_row_bytes = (
+        C8_ROW_BYTES if any(is_hisparse_c8_source_spec(spec) for spec in kv_cache_spec.values()) else None
+    )
+    resolved_configs = configs or {}
+    if vllm_version_is("0.34.0"):
+        resolved_specs = resolve_hisparse_specs(vllm_config, kv_cache_spec, attn_layers)
+        return align_hisparse_indexer_specs(resolved_specs, packed_row_bytes=packed_row_bytes), resolved_configs
+    resolved_configs = resolve_hisparse_specs(
+        vllm_config,
+        {name: replace(resolved_configs[name], spec=spec) for name, spec in kv_cache_spec.items()},
+        attn_layers,
+    )
+    resolved_specs = {name: config.spec for name, config in resolved_configs.items()}
+    aligned_specs = align_hisparse_indexer_specs(resolved_specs, packed_row_bytes=packed_row_bytes)
+    resolved_configs = {name: replace(config, spec=aligned_specs[name]) for name, config in resolved_configs.items()}
+    return aligned_specs, resolved_configs
 
 
 def get_hisparse_indexer_specs(

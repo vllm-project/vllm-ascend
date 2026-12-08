@@ -1,0 +1,4 @@
+pr: 24632
+entries:
+  - category: bugfix
+    text: Fix invalid DeepSeek-V4.1 candidate block IDs on 36-Cube-core Ascend 950 devices by using the CANN QLI kernel and its matching metadata API.
