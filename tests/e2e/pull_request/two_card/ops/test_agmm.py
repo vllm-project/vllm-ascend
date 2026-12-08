@@ -83,12 +83,10 @@ def _run_agmm(rank, world_size, port, weight_format, shape):
             ),
         )
         key = "model.layers.3.self_attn.attn"
-        context = SimpleNamespace(attn_metadata={key: SimpleNamespace(num_prefills=1, num_decodes=0)})
         with (
             patch("vllm_ascend.ops.linear_op.get_tp_group", return_value=group),
             patch.object(agmm, "get_current_vllm_config", return_value=config),
             patch.object(agmm, "is_forward_context_available", return_value=True),
-            patch.object(agmm, "get_forward_context", return_value=context),
             patch.object(agmm, "sp_all_gather", side_effect=AssertionError("unexpected unfused AG")),
         ):
             projection = agmm.SequenceParallelW8A8AllGatherMMOp(layer, key)
@@ -100,9 +98,7 @@ def _run_agmm(rank, world_size, port, weight_format, shape):
 
 
 @pytest.mark.parametrize("weight_format", [ACL_FORMAT_FRACTAL_ND, ACL_FORMAT_FRACTAL_NZ], ids=["ND", "NZ"])
-@pytest.mark.parametrize(
-    "shape", [(9, 256, 256), (129, 5120, 7168)], ids=["padding", "qkv"]
-)
+@pytest.mark.parametrize("shape", [(9, 256, 256), (129, 5120, 7168)], ids=["padding", "qkv"])
 def test_int8_agmm_matches_gather_then_quant_matmul(weight_format, shape):
     if not get_current_hardware_profile().supports(HardwareCapability.ALL_GATHER_MM_INT8):
         pytest.skip("INT8 AGMM requires A2/A3")

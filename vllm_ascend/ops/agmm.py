@@ -5,7 +5,7 @@
 import torch
 import torch_npu
 from vllm.config import get_current_vllm_config
-from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.forward_context import is_forward_context_available
 from vllm.logger import logger
 
 from vllm_ascend.device.device_op import DeviceOperator
@@ -26,19 +26,21 @@ class SequenceParallelW8A8AllGatherMMOp(CustomColumnParallelOp):
     weight and per-channel scale. The model installs this op only on full-
     attention QKV and trims padding after projection. FFN uses plain AllGather.
 
-    Like the existing W8A8 MMRS path, fusion is restricted to pure prefill.
-    Decode, mixed batches and dummy/graph warmup use the original quantized
-    projection after a plain AllGather. No FULL-graph support is implied.
+    The model supplies a minimum global M (the gathered, padded row count).
+    Dispatch depends on tensor shapes, including during graph capture, so a
+    captured graph replays the same path. Small batches gather before the
+    original quantized projection, regardless of their scheduling phase.
     """
 
-    SUPPORTED_TP_SIZES = (2, 4, 8)
+    SUPPORTED_TP_SIZES = (2, 4)
     MIN_K = 256
     MAX_K = 65535
 
-    def __init__(self, layer, attention_layer_name: str):
+    def __init__(self, layer, attention_layer_name: str, *, min_tokens: int = 1):
         super().__init__(layer)
         self.update_attrs()
         self.attention_layer_name = attention_layer_name
+        self.min_tokens = min_tokens
         self._static_reason = self._find_static_reason()
         self.hcom = None
         if self._static_reason is None:
@@ -74,7 +76,7 @@ class SequenceParallelW8A8AllGatherMMOp(CustomColumnParallelOp):
         if self.bias is not None:
             return "only bias-free projections are supported"
         if self.tp_size not in self.SUPPORTED_TP_SIZES:
-            return "requires TP size 2, 4 or 8"
+            return "requires TP size 2 or 4"
         if not self._int8_interface_available():
             return "the torch_npu AGMM interface does not expose INT8 scale parameters"
         if not get_current_hardware_profile().supports(HardwareCapability.ALL_GATHER_MM_INT8):
@@ -92,12 +94,9 @@ class SequenceParallelW8A8AllGatherMMOp(CustomColumnParallelOp):
     def _can_fuse(self, x: torch.Tensor) -> bool:
         if self._static_reason is not None or not is_forward_context_available():
             return False
-        metadata = get_forward_context().attn_metadata
-        if isinstance(metadata, dict):
-            metadata = metadata.get(self.attention_layer_name)
-        if metadata is None or getattr(metadata, "num_prefills", 0) <= 0 or getattr(metadata, "num_decodes", None) != 0:
-            return False
         if x.ndim != 2 or x.dtype not in (torch.bfloat16, torch.float16) or x.shape[0] == 0:
+            return False
+        if x.shape[0] * self.tp_size < self.min_tokens:
             return False
         if not self.MIN_K <= x.shape[1] < self.MAX_K:
             return False

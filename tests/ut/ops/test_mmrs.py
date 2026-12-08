@@ -216,7 +216,7 @@ def int8_harness(harness):
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-@pytest.mark.parametrize("tp_size,tokens", [(2, 3), (4, 8), (8, 9)])
+@pytest.mark.parametrize("tp_size,tokens", [(2, 3), (4, 8)])
 @pytest.mark.parametrize("weight_format", [mmrs.ACL_FORMAT_FRACTAL_ND, ACL_FORMAT_FRACTAL_NZ])
 def test_int8_fusion_preserves_padded_shards_and_output_dtype(int8_harness, dtype, tp_size, tokens, weight_format):
     h = int8_harness
@@ -240,6 +240,17 @@ def test_int8_fusion_preserves_padded_shards_and_output_dtype(int8_harness, dtyp
     if tokens % tp_size:
         assert torch.count_nonzero(args[0][tokens:]) == 0
         assert torch.all(kwargs["x1_scale"][tokens:] == 1)
+
+
+def test_int8_tp8_uses_original_quantized_projection(int8_harness):
+    h = int8_harness
+    h.group.world_size = 8
+    op = mmrs.SequenceParallelW8A8MMReduceScatterOp(h.layer, ATTENTION_LAYER_NAME)
+    assert not op.enabled
+    x = torch.ones(9, 256, dtype=torch.bfloat16)
+    torch.testing.assert_close(op.run(x), h.scatter(h.projection(h.layer, x, None)))
+    h.fused.assert_not_called()
+    h.reduce_scatter.assert_called_once()
 
 
 def test_int8_prepared_input_reuses_activation_quantization(int8_harness):
@@ -313,14 +324,34 @@ def test_int8_fusion_reads_reloaded_weight_and_scale(int8_harness):
 
 
 @pytest.mark.parametrize("prefills,decodes", [(0, 2), (1, 1)])
-def test_int8_decode_and_mixed_batches_keep_quantized_fallback(int8_harness, prefills, decodes):
+def test_int8_small_m_decode_and_mixed_batches_keep_quantized_fallback(int8_harness, prefills, decodes):
     h = int8_harness
     h.metadata.num_prefills, h.metadata.num_decodes = prefills, decodes
+    h.op.min_tokens = 4
     x = torch.ones(3, 256, dtype=torch.bfloat16)
     torch.testing.assert_close(h.op.run(x), h.scatter(h.projection(h.layer, x, None)))
     h.fused.assert_not_called()
     h.layer.quant_method.apply.assert_called_once_with(h.layer, x, None)
     h.reduce_scatter.assert_called_once()
+
+
+@pytest.mark.parametrize("phase", ["prefill", "decode", "mixed", "capture"])
+def test_int8_m_gate_uses_rows_before_reduce_scatter_in_every_phase(int8_harness, phase):
+    h = int8_harness
+    if phase == "decode":
+        h.metadata.num_prefills, h.metadata.num_decodes = 0, 3
+    elif phase == "mixed":
+        h.metadata.num_decodes = 1
+    elif phase == "capture":
+        h.context.attn_metadata = None
+    op = mmrs.SequenceParallelW8A8MMReduceScatterOp(h.layer, ATTENTION_LAYER_NAME, min_tokens=3)
+    x = torch.ones(3, 256, dtype=torch.bfloat16)
+    torch.testing.assert_close(op.run(x), h.scatter(h.projection(h.layer, x, None)))
+    h.fused.assert_called_once()
+    h.reduce_scatter.assert_not_called()
+    # The three unpadded rows control dispatch; padding to TP2 cannot meet M=4.
+    op.min_tokens = 4
+    assert not op._can_fuse(x)
 
 
 @pytest.mark.parametrize("case", ["static", "fp8", "weight_shape", "weight_scale", "unsupported_format"])

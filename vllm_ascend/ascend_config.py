@@ -133,7 +133,7 @@ class AscendCompilationConfig:
     fuse_qknorm_rope: bool = True
     fuse_muls_add: bool = True
     # Independent of upstream PassConfig: newer vLLM versions removed its
-    # fuse_gemm_comms field. Also controls eligible eager prefill projections.
+    # fuse_gemm_comms field. Operand M gates fusion, also in eager mode.
     fuse_quantized_mm_reduce_scatter: bool = False
     # Full-attention QKV only; independently selectable from output MMRS.
     fuse_quantized_all_gather_mm: bool = False

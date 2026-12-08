@@ -428,10 +428,13 @@ class TestDenseW8A8MMRS:
         assert isinstance(layer.mlp.down_proj.custom_op, cls)
         key = ".linear_attn" if layer_type == "linear_attention" else ".self_attn.attn"
         assert [call.args[1] for call in install.call_args_list] == [key, key]
+        assert all(
+            call.kwargs == {"min_tokens": patch_qwen3_5.DENSE_W8A8_FUSION_MIN_TOKENS} for call in install.call_args_list
+        )
         assert projection.reduce_results is layer.mlp.down_proj.reduce_results is False
 
     @pytest.mark.parametrize(
-        "gate", ["switch", "hardware", "layer_scale", "quantization", "custom_op", "lora", "pcp", "dcp"]
+        "gate", ["switch", "hardware", "layer_scale", "quantization", "custom_op", "lora", "pcp", "dcp", "tp8"]
     )
     def test_installation_keeps_existing_paths_when_ineligible(self, gate):
         layer = _make_layer()
@@ -447,6 +450,8 @@ class TestDenseW8A8MMRS:
             config.parallel_config.prefill_context_parallel_size = 2
         elif gate == "dcp":
             config.parallel_config.decode_context_parallel_size = 2
+        elif gate == "tp8":
+            config.parallel_config.tensor_parallel_size = 8
         cls = patch_qwen3_5.SequenceParallelW8A8MMReduceScatterOp
         profile = SimpleNamespace(supports=lambda capability: gate != "hardware")
         with (
@@ -536,14 +541,18 @@ class TestDenseW8A8AGMM:
         assert layer.mlp.gate_up_proj.custom_op is None
         if layer_type == "full_attention":
             assert isinstance(layer.self_attn.qkv_proj.custom_op, cls)
-            install.assert_called_once_with(layer.self_attn.qkv_proj, "model.layers.3.self_attn.attn")
+            install.assert_called_once_with(
+                layer.self_attn.qkv_proj,
+                "model.layers.3.self_attn.attn",
+                min_tokens=patch_qwen3_5.DENSE_W8A8_FUSION_MIN_TOKENS,
+            )
         else:
             assert layer.linear_attn.in_proj_qkvz.custom_op is None
             assert layer.linear_attn.in_proj_ba.custom_op is None
             install.assert_not_called()
 
     @pytest.mark.parametrize(
-        "gate", ["switch", "hardware", "lora", "pcp", "dcp", "custom", "gather_output", "disable_tp", "quant"]
+        "gate", ["switch", "hardware", "lora", "pcp", "dcp", "custom", "gather_output", "disable_tp", "quant", "tp8"]
     )
     def test_installation_guards(self, gate):
         layer = _make_layer()
@@ -563,6 +572,8 @@ class TestDenseW8A8AGMM:
         config.lora_config = object() if gate == "lora" else None
         config.parallel_config.prefill_context_parallel_size = 2 if gate == "pcp" else 1
         config.parallel_config.decode_context_parallel_size = 2 if gate == "dcp" else 1
+        if gate == "tp8":
+            config.parallel_config.tensor_parallel_size = 8
         cls = patch_qwen3_5.SequenceParallelW8A8AllGatherMMOp
         with (
             patch.object(

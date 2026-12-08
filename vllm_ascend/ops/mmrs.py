@@ -48,6 +48,7 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
     MIN_K = 256
     MAX_K = 65535
     HARDWARE_CAPABILITY = HardwareCapability.MM_REDUCE_SCATTER_BF16
+    PREFILL_ONLY = True
 
     def __init__(self, layer, attention_layer_name: str, *, min_tokens: int = 1, max_tokens: int | None = None):
         super().__init__(layer)
@@ -74,16 +75,16 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
         if layer.bias is not None:
             return "only bias-free projections are supported"
         if self.tp_size not in self.SUPPORTED_TP_SIZES:
-            return "requires TP size 2, 4 or 8"
+            return f"requires TP size in {self.SUPPORTED_TP_SIZES}"
         if not callable(getattr(torch_npu, "npu_mm_reduce_scatter_base", None)):
             return "requires the torch_npu fused MM+ReduceScatter interface"
         if reason := self._find_linear_reason():
             return reason
         config = get_current_vllm_config()
-        # Pure decode nodes (PD-disaggregated kv_consumer) never see a
-        # prefill batch, so the fused path could never fire.
+        # The BF16 path requires prefill, so a pure decode node cannot use it.
+        # Quantized projections instead use the model-supplied M limit.
         transfer = config.kv_transfer_config
-        if transfer is not None and transfer.is_kv_consumer and not transfer.is_kv_producer:
+        if self.PREFILL_ONLY and transfer is not None and transfer.is_kv_consumer and not transfer.is_kv_producer:
             return "a pure decode node never runs a prefill batch"
         if config.lora_config is not None:
             return "LoRA owns the projection weights"
@@ -138,7 +139,7 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
     def apply_into(self, input_: torch.Tensor, output: torch.Tensor) -> torch.Tensor:
         """Write the sharded projection directly into the caller-owned buffer.
 
-        Uses the fused MM+ReduceScatter path for eligible pure-prefill batches,
+        Uses the fused MM+ReduceScatter path for eligible batches,
         and writes ``dist.reduce_scatter_tensor`` straight into ``output`` for
         aligned decode/mixed batches when no custom reduce-scatter is installed
         to avoid an intermediate shard copy.
@@ -172,13 +173,16 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
             return False
         if not is_forward_context_available():
             return False
-        metadata = get_forward_context().attn_metadata
-        if isinstance(metadata, dict):
-            metadata = metadata.get(self.attention_layer_name)
-        # Missing metadata includes dummy/profile runs. Decode and mixed
-        # batches stay on the existing path, including FULL_DECODE_ONLY capture.
-        if metadata is None or getattr(metadata, "num_prefills", 0) <= 0 or getattr(metadata, "num_decodes", None) != 0:
-            return False
+        if self.PREFILL_ONLY:
+            metadata = get_forward_context().attn_metadata
+            if isinstance(metadata, dict):
+                metadata = metadata.get(self.attention_layer_name)
+            if (
+                metadata is None
+                or getattr(metadata, "num_prefills", 0) <= 0
+                or getattr(metadata, "num_decodes", None) != 0
+            ):
+                return False
         if not self._input_supported(x):
             return False
         tensor = x.quantized if isinstance(x, PreparedLinearInput) else x
@@ -254,7 +258,10 @@ class SequenceParallelW8A8MMReduceScatterOp(SequenceParallelMMReduceScatterOp):
     bias/offset handling through the fallback.
     """
 
+    SUPPORTED_TP_SIZES = (2, 4)
     HARDWARE_CAPABILITY = HardwareCapability.MM_REDUCE_SCATTER_INT8
+    # Model-supplied M limits also apply to dummy/profile and graph capture.
+    PREFILL_ONLY = False
 
     @staticmethod
     def supports_quant_method(method) -> bool:

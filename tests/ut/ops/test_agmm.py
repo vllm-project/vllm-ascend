@@ -70,7 +70,7 @@ def harness():
         patch.object(agmm, "get_current_vllm_config", return_value=config),
         patch.object(agmm, "get_current_hardware_profile", return_value=SimpleNamespace(supports=lambda cap: True)),
         patch.object(agmm, "is_forward_context_available", return_value=True) as available,
-        patch.object(agmm, "get_forward_context", return_value=context),
+        patch("vllm.forward_context.get_forward_context", return_value=context),
         patch.object(agmm.SequenceParallelW8A8AllGatherMMOp, "_int8_interface_available", return_value=True),
         patch.object(agmm.torch_npu, "get_npu_format", return_value=agmm.ACL_FORMAT_FRACTAL_ND, create=True) as fmt,
         patch.object(agmm.torch_npu, "npu_dynamic_quant", side_effect=quantize, create=True),
@@ -83,7 +83,7 @@ def harness():
         yield h
 
 
-@pytest.mark.parametrize("tp_size", [2, 4, 8])
+@pytest.mark.parametrize("tp_size", [2, 4])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("weight_format", [agmm.ACL_FORMAT_FRACTAL_ND, agmm.ACL_FORMAT_FRACTAL_NZ])
 def test_fusion_matches_gather_then_quantized_projection(harness, tp_size, dtype, weight_format):
@@ -105,9 +105,22 @@ def test_fusion_matches_gather_then_quantized_projection(harness, tp_size, dtype
     h.layer.quant_method.apply.assert_not_called()
 
 
-@pytest.mark.parametrize("case", ["decode", "mixed", "missing", "dummy", "old_api"])
+def test_tp8_uses_original_quantized_projection(harness):
+    h = harness
+    h.group.world_size = 8
+    h.inputs = [torch.randn(3, 256).to(torch.bfloat16) for _ in range(8)]
+    op = agmm.SequenceParallelW8A8AllGatherMMOp(h.layer, KEY)
+    assert op._static_reason == "requires TP size 2 or 4"
+    actual, _ = op.apply(h.inputs[0])
+    torch.testing.assert_close(actual, h.projection(h.layer, torch.cat(h.inputs), None))
+    h.fused.assert_not_called()
+    h.gather.assert_called_once()
+
+
+@pytest.mark.parametrize("case", ["prefill", "decode", "mixed", "missing", "dummy", "old_api"])
 def test_fallback_preserves_original_quant_method_and_one_gather(harness, case):
     h = harness
+    h.op.min_tokens = 7  # Three local rows at TP2 give global M=6.
     if case == "decode":
         h.metadata.num_prefills, h.metadata.num_decodes = 0, 3
     elif case == "mixed":
@@ -116,7 +129,7 @@ def test_fallback_preserves_original_quant_method_and_one_gather(harness, case):
         h.context.attn_metadata = {}
     elif case == "dummy":
         h.available.return_value = False
-    else:
+    elif case == "old_api":
         h.op._static_reason = "old API"
     actual, _ = h.op.apply(h.inputs[0])
     torch.testing.assert_close(actual, h.projection(h.layer, torch.cat(h.inputs), None))
@@ -124,6 +137,27 @@ def test_fallback_preserves_original_quant_method_and_one_gather(harness, case):
     h.gather.assert_called_once_with(h.inputs[0])
     h.layer.quant_method.apply.assert_called_once()
     torch.testing.assert_close(h.layer.quant_method.apply.call_args.args[1], torch.cat(h.inputs))
+
+
+@pytest.mark.parametrize("phase", ["prefill", "decode", "mixed", "capture"])
+@pytest.mark.parametrize("tp_size", [2, 4])
+def test_m_gate_uses_gathered_rows_independently_of_phase(harness, phase, tp_size):
+    h = harness
+    h.group.world_size = tp_size
+    h.inputs = [torch.randn(3, 256).to(torch.bfloat16) for _ in range(tp_size)]
+    if phase == "decode":
+        h.metadata.num_prefills, h.metadata.num_decodes = 0, 3
+    elif phase == "mixed":
+        h.metadata.num_decodes = 1
+    elif phase == "capture":
+        h.context.attn_metadata = None
+    op = agmm.SequenceParallelW8A8AllGatherMMOp(h.layer, KEY, min_tokens=3 * tp_size)
+    actual, _ = op.apply(h.inputs[0])
+    torch.testing.assert_close(actual, h.projection(h.layer, torch.cat(h.inputs), None))
+    h.fused.assert_called_once()
+    h.gather.assert_not_called()
+    op.min_tokens += 1
+    assert not op._can_fuse(h.inputs[0])
 
 
 @pytest.mark.parametrize("case", ["shape", "scale_shape", "scale_dtype", "format", "empty", "small_k", "dtype"])

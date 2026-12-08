@@ -75,6 +75,10 @@ def _flashcomm_switch_enabled(vllm_config) -> bool:
 # Qwen3.6-27B and Qwen3.8-27B dense checkpoints (model_type "qwen3_5_text").
 DENSE_SP_MODEL_TYPES = ("qwen3_5_text",)
 
+# Global operand rows, including SP padding. Scoped to the 27B dense W8A8
+# integration; the same gate covers QKV, FFN down and full-attention output.
+DENSE_W8A8_FUSION_MIN_TOKENS = 2048
+
 
 def enable_dense_sp(vllm_config=None) -> bool:
     """Dense-model sequence parallelism for the Qwen3.5 dense family.
@@ -338,7 +342,8 @@ def _install_dense_w8a8_agmm(layer, vllm_config: VllmConfig, prefix: str) -> Non
         return
     parallel_config = vllm_config.parallel_config
     if (
-        getattr(parallel_config, "prefill_context_parallel_size", 1) != 1
+        parallel_config.tensor_parallel_size not in SequenceParallelW8A8AllGatherMMOp.SUPPORTED_TP_SIZES
+        or getattr(parallel_config, "prefill_context_parallel_size", 1) != 1
         or getattr(parallel_config, "decode_context_parallel_size", 1) != 1
     ):
         return
@@ -350,7 +355,9 @@ def _install_dense_w8a8_agmm(layer, vllm_config: VllmConfig, prefix: str) -> Non
     ):
         return
     if SequenceParallelW8A8AllGatherMMOp.supports_quant_method(getattr(projection, "quant_method", None)):
-        projection.custom_op = SequenceParallelW8A8AllGatherMMOp(projection, f"{prefix}.self_attn.attn")
+        projection.custom_op = SequenceParallelW8A8AllGatherMMOp(
+            projection, f"{prefix}.self_attn.attn", min_tokens=DENSE_W8A8_FUSION_MIN_TOKENS
+        )
 
 
 def _install_dense_w8a8_mmrs(layer, vllm_config: VllmConfig, prefix: str) -> None:
@@ -368,7 +375,8 @@ def _install_dense_w8a8_mmrs(layer, vllm_config: VllmConfig, prefix: str) -> Non
         return
     parallel_config = vllm_config.parallel_config
     if (
-        getattr(parallel_config, "prefill_context_parallel_size", 1) != 1
+        parallel_config.tensor_parallel_size not in SequenceParallelW8A8MMReduceScatterOp.SUPPORTED_TP_SIZES
+        or getattr(parallel_config, "prefill_context_parallel_size", 1) != 1
         or getattr(parallel_config, "decode_context_parallel_size", 1) != 1
     ):
         return
@@ -386,7 +394,9 @@ def _install_dense_w8a8_mmrs(layer, vllm_config: VllmConfig, prefix: str) -> Non
             continue
         if not SequenceParallelW8A8MMReduceScatterOp.supports_quant_method(getattr(projection, "quant_method", None)):
             continue
-        projection.custom_op = SequenceParallelW8A8MMReduceScatterOp(projection, attention_layer_name)
+        projection.custom_op = SequenceParallelW8A8MMReduceScatterOp(
+            projection, attention_layer_name, min_tokens=DENSE_W8A8_FUSION_MIN_TOKENS
+        )
 
 
 if Qwen3_5MultiTokenPredictor is not None:

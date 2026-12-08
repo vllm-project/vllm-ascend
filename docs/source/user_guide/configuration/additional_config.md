@@ -177,8 +177,8 @@ Design / ops (analysis branch): `docs/source/developer_guide/Design_Documents/ru
 | `fuse_norm_quant`  | bool | `True` | Whether to enable fuse_norm_quant pass. |
 | `fuse_qknorm_rope` | bool | `True` | Whether to enable fuse_qknorm_rope pass. If Triton is not in the environment, set it to False. |
 | `fuse_muls_add` | bool | `True` | Whether to enable fuse_muls_add pass.|
-| `fuse_quantized_mm_reduce_scatter` | bool | `False` | Fuse dynamic INT8 projections with ReduceScatter for dense Qwen3.5-family pure prefill on A2/A3 with TP=2/4/8 and FlashComm SP. Decode and unsupported inputs use the unfused path. Independent of upstream `PassConfig` and valid in eager mode. |
-| `fuse_quantized_all_gather_mm` | bool | `False` | Fuse AllGather with dynamic INT8 full-attention QKV projections only, for dense Qwen3.5-family pure prefill on A2/A3 with TP=2/4/8 and FlashComm SP. Independent of `fuse_quantized_mm_reduce_scatter` for separate profiling. Decode, mixed batches and unsupported inputs use AllGather followed by the original quantized projection. FFN gate/up and GDN input projections keep plain AllGather. |
+| `fuse_quantized_mm_reduce_scatter` | bool | `False` | Fuse dynamic INT8 projections with ReduceScatter for dense Qwen3.5-family models on A2/A3 with TP=2/4 and FlashComm SP. The 27B integration uses M>=2048 before ReduceScatter, independent of prefill/decode phase and also during graph capture. TP8, smaller M and unsupported inputs keep the unfused path. Independent of upstream `PassConfig` and valid in eager mode. |
+| `fuse_quantized_all_gather_mm` | bool | `False` | Fuse AllGather with dynamic INT8 full-attention QKV projections only, for dense Qwen3.5-family models on A2/A3 with TP=2/4 and FlashComm SP. The 27B integration requires gathered, padded M>=2048; smaller M, TP8 and unsupported inputs use AllGather followed by the original quantized projection. Independent of `fuse_quantized_mm_reduce_scatter`. FFN gate/up and GDN input projections keep plain AllGather. |
 
 **ascend_warmup_config**
 
