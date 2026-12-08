@@ -438,6 +438,42 @@ def test_v41_rms_norm_cast_preserves_rounded_routing_input(dtype):
     norm.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("hc_mult", "hidden_size", "sinkhorn_iters", "enabled"),
+    [(4, 5120, 1, True), (2, 5120, 1, False), (4, 4096, 1, False), (4, 5120, 0, False)],
+)
+def test_v41_hc_post_pre_norm_requires_supported_checkpoint(monkeypatch, hc_mult, hidden_size, sinkhorn_iters, enabled):
+    config = SimpleNamespace(
+        hc_mult=hc_mult,
+        hidden_size=hidden_size,
+        hc_sinkhorn_iters=sinkhorn_iters,
+        hc_eps=1e-6,
+        rms_norm_eps=1e-6,
+        rope_parameters={"original_max_position_embeddings": 4096},
+    )
+    runtime = SimpleNamespace(
+        cache_config=None,
+        quant_config=None,
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1, use_sequence_parallel_moe=False),
+        speculative_config=None,
+    )
+    monkeypatch.setattr(DeepseekV41DecoderLayer, "attention_cls", lambda *_args, **_kwargs: torch.nn.Identity())
+    monkeypatch.setattr(deepseek_v41_module, "DeepseekV41MoE", lambda **_: torch.nn.Identity())
+    monkeypatch.setattr(deepseek_v41_module, "RMSNorm", lambda *_args, **_kwargs: torch.nn.Identity())
+    monkeypatch.setattr(deepseek_v41_module, "supports_deepgemm_mega_mhc", lambda: False)
+    monkeypatch.setattr(deepseek_v41_module, "_engram_enabled_for_runtime", lambda *_: False)
+    monkeypatch.setattr(deepseek_v41_module, "enable_custom_op", lambda: True)
+    profile = SimpleNamespace(supports=lambda _: True)
+    monkeypatch.setattr(deepseek_v41_module, "get_current_hardware_profile", lambda: profile)
+    ascend_config = SimpleNamespace(ascend_compilation_config=SimpleNamespace(fuse_mhc=True))
+    monkeypatch.setattr(deepseek_v41_module, "get_ascend_config", lambda: ascend_config)
+    monkeypatch.setattr(torch.ops._C_ascend, "npu_hc_post_pre_norm", MagicMock(), raising=False)
+
+    layer = DeepseekV41DecoderLayer(runtime, "model.layers.0", config=config)
+
+    assert layer.use_hc_post_pre_norm is enabled
+
+
 @pytest.mark.parametrize("use_sequence_parallel", [False, True])
 @pytest.mark.parametrize("draft_layer", [False, True])
 def test_v41_forward_uses_fused_attention_to_ffn_boundary(monkeypatch, use_sequence_parallel, draft_layer):
@@ -513,7 +549,7 @@ def test_v41_forward_uses_fused_attention_to_ffn_boundary(monkeypatch, use_seque
     layer.hc_post.assert_called_once_with(moe_output, new_residual, ffn_post, ffn_comb)
 
 
-@pytest.mark.parametrize("num_tokens", [36, 37])
+@pytest.mark.parametrize("num_tokens", [0, 36, 37])
 @pytest.mark.parametrize(
     ("route", "limited"),
     [
@@ -568,7 +604,7 @@ def test_v41_dspark_cross_layer_token_limit(monkeypatch, num_tokens, route, limi
     ) as fused:
         prepared = layer._try_fuse_attention_input(x, residual, MHCMixes(pre=pre_mix, post=post, comb=comb))
 
-    if limited and num_tokens > 36:
+    if num_tokens == 0 or (limited and num_tokens > 36):
         assert prepared is None
         fused.assert_not_called()
     else:
