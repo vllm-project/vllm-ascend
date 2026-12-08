@@ -8,3 +8,9 @@ entries:
       hisparse_urma_prefetch_streams (default 8). Set
       hisparse_urma_descriptor_backend to device to build copy descriptors on
       the NPU.
+  - category: performance
+    text: >-
+      Eligible FP8 C8 HiSparse FULL decode groups on Ascend 950 can fuse the
+      leader's Host KV refill and sparse attention while prefetching follower
+      KV over URMA. Set enable_hisparse_urma_leader_fusion to true alongside
+      enable_hisparse_urma_prefetch to enable the fused leader.
