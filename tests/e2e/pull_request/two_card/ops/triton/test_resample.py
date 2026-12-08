@@ -13,7 +13,7 @@ import torch_npu  # noqa: F401
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.ops.triton.spec_decode.resample import resample
+from vllm_ascend.ops.triton.spec_decode.resample import _RESAMPLE_BLOCK_SIZE, resample
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.spec_decode.rejection_sampler_utils import rejection_sample
@@ -1090,3 +1090,219 @@ def test_entropy_verify_uses_unscaled_recovery():
     assert selected.sum() > num_reqs // 4
     assert (sampled[selected, 0] == 1).all()
     _assert_distribution(sampled[selected, 1], torch.tensor([0.0, 0.4, 0.6, 0.0]))
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.parametrize("has_draft_logits", [False, True])
+@torch.inference_mode()
+def test_mixed_multiblock_persistent_workers(has_draft_logits):
+    """Multi-block mixed batch forces persistent workers across greedy and random tasks."""
+    vocab_size = 17 * _RESAMPLE_BLOCK_SIZE + 1  # 18 blocks (< PADDED_NUM_BLOCKS=32); 8 * 18 = 144 > vectorcore_num
+    lengths = [2] * 8
+    # Include non-unit temperatures (0.5, 1.5) to cover draft_logits / temperature scaling in mixed batches.
+    temps = [0.0, 0.0, 1.0, 0.5, 0.0, 1.5, 0.0, 1.0]
+    rejected_steps = [0, 1, 1, 0, 1, 0, 0, 1]
+    expected_tokens = [
+        77,
+        17 * _RESAMPLE_BLOCK_SIZE,
+        15 * _RESAMPLE_BLOCK_SIZE + 3,
+        12 * _RESAMPLE_BLOCK_SIZE + 7,
+        9 * _RESAMPLE_BLOCK_SIZE + 5,
+        6 * _RESAMPLE_BLOCK_SIZE + 11,
+        88,
+        3 * _RESAMPLE_BLOCK_SIZE + 9,
+    ]
+
+    target_logits = torch.full((16, vocab_size), float("-inf"), dtype=torch.bfloat16, device=DEVICE)
+    draft_sampled = torch.zeros(16, dtype=torch.int32, device=DEVICE)
+    draft_logits = (
+        torch.full((8, 1, vocab_size), float("-inf"), dtype=torch.bfloat16, device=DEVICE) if has_draft_logits else None
+    )
+    target_lse = torch.zeros(8, dtype=torch.float32, device=DEVICE)
+    draft_lse = torch.zeros(8, dtype=torch.float32, device=DEVICE)
+
+    for req_idx, (step, tok) in enumerate(zip(rejected_steps, expected_tokens)):
+        row = req_idx * 2 + step
+        if temps[req_idx] == 0.0 and step == 0:
+            # Greedy non-bonus must keep the verification token untouched.
+            target_logits[row, 0] = 5.0
+        elif temps[req_idx] > 0.0 and step == 0:
+            rejected_tok = tok - 1
+            draft_sampled[row + 1] = rejected_tok
+            target_logits[row, rejected_tok] = 0.0
+            target_logits[row, tok] = 0.0
+            target_lse[req_idx] = torch.log(torch.tensor(2.0, device=DEVICE))
+            if draft_logits is not None:
+                raw_draft_logit = 1.5 * temps[req_idx]
+                draft_logits[req_idx, 0, rejected_tok] = raw_draft_logit
+                draft_lse[req_idx] = raw_draft_logit / temps[req_idx]
+        else:
+            target_logits[row, tok] = 4.0
+
+    sampled = torch.full((8, 2), -1, dtype=torch.int64, device=DEVICE)
+    sampled[0, 0] = expected_tokens[0]
+    sampled[6, 0] = expected_tokens[6]
+    num_sampled = torch.tensor(rejected_steps, dtype=torch.int32, device=DEVICE)
+    temperature, seed = _request_state_tensors(list(range(8)), temps)
+
+    resample(
+        sampled=sampled,
+        num_sampled=num_sampled,
+        target_logits=target_logits,
+        target_rejected_logsumexp=target_lse,
+        draft_logits=draft_logits,
+        draft_rejected_logsumexp=draft_lse,
+        cu_num_logits=_cu_num_logits(lengths),
+        expanded_idx_mapping=_expanded_mapping(lengths),
+        draft_sampled=draft_sampled,
+        temperature=temperature,
+        seed=seed,
+        pos=_position_tensor(16),
+        has_draft_logits=has_draft_logits,
+    )
+    torch.npu.synchronize()
+
+    assert num_sampled.cpu().tolist() == [s + 1 for s in rejected_steps]
+    for req_idx, (step, tok) in enumerate(zip(rejected_steps, expected_tokens)):
+        assert int(sampled[req_idx, step].item()) == tok
+        if step == 0:
+            assert int(sampled[req_idx, 1].item()) == -1
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.parametrize("has_draft_logits", [False, True])
+@torch.inference_mode()
+def test_invalid_draft_token_greedy_and_random_non_bonus(has_draft_logits):
+    """Negative draft_sampled placeholder preserves greedy result and uses target softmax for random."""
+    vocab_size = 2 * _RESAMPLE_BLOCK_SIZE + 1
+    lengths = [2, 2]
+    target_logits = torch.full((4, vocab_size), float("-inf"), dtype=torch.float32, device=DEVICE)
+    target_logits[0, 5] = 10.0  # greedy row must keep pre-existing sampled[0, 0]
+    target_logits[2, 1500] = 3.0  # random row with draft_sampled=-1 falls back to target softmax
+    draft_logits = (
+        torch.full((2, 1, vocab_size), float("-inf"), dtype=torch.float32, device=DEVICE) if has_draft_logits else None
+    )
+
+    draft_sampled = torch.full((4,), -1, dtype=torch.int32, device=DEVICE)
+    sampled = torch.full((2, 2), -1, dtype=torch.int64, device=DEVICE)
+    sampled[0, 0] = 42
+    num_sampled = torch.zeros(2, dtype=torch.int32, device=DEVICE)
+    temperature, seed = _request_state_tensors([0, 1], [0.0, 1.0])
+
+    resample(
+        sampled=sampled,
+        num_sampled=num_sampled,
+        target_logits=target_logits,
+        target_rejected_logsumexp=torch.zeros(2, dtype=torch.float32, device=DEVICE),
+        draft_logits=draft_logits,
+        draft_rejected_logsumexp=torch.zeros(2, dtype=torch.float32, device=DEVICE),
+        cu_num_logits=_cu_num_logits(lengths),
+        expanded_idx_mapping=_expanded_mapping(lengths),
+        draft_sampled=draft_sampled,
+        temperature=temperature,
+        seed=seed,
+        pos=_position_tensor(4),
+        has_draft_logits=has_draft_logits,
+    )
+    torch.npu.synchronize()
+
+    assert num_sampled.cpu().tolist() == [1, 1]
+    assert int(sampled[0, 0].item()) == 42
+    assert int(sampled[0, 1].item()) == -1
+    assert int(sampled[1, 0].item()) == 1500
+    assert int(sampled[1, 1].item()) == -1
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@torch.inference_mode()
+def test_greedy_bonus_multiblock_all_neginf_nan_and_ties(dtype):
+    """Multi-block greedy bonus handles all--inf, all-NaN, partial-NaN, and cross-block max ties safely."""
+    vocab_size = 2 * _RESAMPLE_BLOCK_SIZE + 1  # 3 blocks (< PADDED_NUM_BLOCKS=4)
+    lengths = [1, 1, 1, 1]
+    target_logits = torch.full((4, vocab_size), float("-inf"), dtype=dtype, device=DEVICE)
+    # Row 0: all -inf (must select in-bounds token without OOB read on local_argmax)
+    # Row 1: full NaN block 0 (guarantees local_max[1, 0] == NaN), finite maximum in block 2 (tail block)
+    target_logits[1, :_RESAMPLE_BLOCK_SIZE] = float("nan")
+    target_logits[1, vocab_size - 1] = 2.5
+    # Row 2: equal max in block 0 and block 1 (tl.argmax tie-breaks to lowest block)
+    target_logits[2, 33] = 4.0
+    target_logits[2, _RESAMPLE_BLOCK_SIZE + 5] = 4.0
+    # Row 3: all NaN across every block (exercises NaN->-inf sanitization and block-0 clamp)
+    target_logits[3, :] = float("nan")
+
+    sampled = torch.full((4, 1), -1, dtype=torch.int64, device=DEVICE)
+    num_sampled = torch.zeros(4, dtype=torch.int32, device=DEVICE)
+    temperature, seed = _request_state_tensors([0, 1, 2, 3], [0.0, 0.0, 0.0, 0.0])
+
+    resample(
+        sampled=sampled,
+        num_sampled=num_sampled,
+        target_logits=target_logits,
+        target_rejected_logsumexp=torch.zeros(4, dtype=torch.float32, device=DEVICE),
+        draft_logits=None,
+        draft_rejected_logsumexp=torch.zeros(4, dtype=torch.float32, device=DEVICE),
+        cu_num_logits=_cu_num_logits(lengths),
+        expanded_idx_mapping=_expanded_mapping(lengths),
+        draft_sampled=torch.zeros(4, dtype=torch.int32, device=DEVICE),
+        temperature=temperature,
+        seed=seed,
+        pos=_position_tensor(4),
+        has_draft_logits=False,
+    )
+    torch.npu.synchronize()
+
+    assert num_sampled.cpu().tolist() == [1, 1, 1, 1]
+    assert 0 <= int(sampled[0, 0].item()) < vocab_size
+    assert int(sampled[1, 0].item()) == vocab_size - 1
+    assert int(sampled[2, 0].item()) == 33
+    assert 0 <= int(sampled[3, 0].item()) < vocab_size
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@torch.inference_mode()
+def test_greedy_bonus_business_vocab_matches_pytorch_argmax(dtype):
+    """Dense business-shape greedy bonus matches PyTorch argmax bit-exactly."""
+    torch.manual_seed(0)
+    num_reqs = 8
+    vocab_size = 151936
+    lengths = [1] * num_reqs
+    target_logits = torch.randn((num_reqs, vocab_size), dtype=dtype, device=DEVICE)
+    expected = target_logits.float().argmax(dim=-1)
+
+    sampled = torch.full((num_reqs, 1), -1, dtype=torch.int64, device=DEVICE)
+    num_sampled = torch.zeros(num_reqs, dtype=torch.int32, device=DEVICE)
+    temperature, seed = _request_state_tensors(list(range(num_reqs)), [0.0] * num_reqs)
+
+    resample(
+        sampled=sampled,
+        num_sampled=num_sampled,
+        target_logits=target_logits,
+        target_rejected_logsumexp=torch.zeros(num_reqs, dtype=torch.float32, device=DEVICE),
+        draft_logits=None,
+        draft_rejected_logsumexp=torch.zeros(num_reqs, dtype=torch.float32, device=DEVICE),
+        cu_num_logits=_cu_num_logits(lengths),
+        expanded_idx_mapping=_expanded_mapping(lengths),
+        draft_sampled=torch.zeros(num_reqs, dtype=torch.int32, device=DEVICE),
+        temperature=temperature,
+        seed=seed,
+        pos=_position_tensor(num_reqs),
+        has_draft_logits=False,
+    )
+    torch.npu.synchronize()
+
+    assert num_sampled.cpu().tolist() == [1] * num_reqs
+    assert torch.equal(sampled[:, 0], expected)
