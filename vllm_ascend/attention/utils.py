@@ -491,8 +491,6 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
     # into its per-group tensors. ``None`` when the step is not PCP-partitioned.
     pcp_context: "AscendPCPAttentionContext | None" = None
     pcp_cache_group_idx: int | None = None
-    # Host request boundaries may differ from device boundaries on this step.
-    has_adaptive_draft_tokens: bool = False
 
     # TODO: Remove it when vLLM no longer uses this function.
     def unpadded(self, num_actual_tokens: int, num_actual_reqs: int) -> "AscendCommonAttentionMetadata":
@@ -549,7 +547,6 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
             req_topk_buffer_stable_prefixes=_slice_reqs(self.req_topk_buffer_stable_prefixes),
             copy_sfa_draft_index=self.copy_sfa_draft_index,
             offload_dummy=self.offload_dummy,
-            has_adaptive_draft_tokens=self.has_adaptive_draft_tokens,
             replay_start=_slice_reqs(self.replay_start),
             req_ids_tensor=_slice_reqs(self.req_ids_tensor),
             token_to_req=(self.token_to_req[:num_actual_tokens] if self.token_to_req is not None else None),
@@ -818,9 +815,12 @@ def _select_seq_lens(
     if speculative_config is not None:
         # vLLM #63373 moved this capability off the deprecated legacy field.
         parallel_drafting = speculative_config.speculator_config.parallel_drafting
-        # PARD / DFlash (and DSpark on other models) keep the NPU seq_lens;
-        # only DSpark on the GLM5.2 family keeps the CPU mirror above.
-        if parallel_drafting and not (speculative_config.use_dspark() and _is_glm_model(model_config)):
+        # GLM5Next DSpark's CPU mirror can still include rejected tokens.
+        if parallel_drafting and not (
+            speculative_config.use_dspark()
+            and _is_glm_model(model_config)
+            and model_config.hf_text_config.model_type not in ("glm5_next", "glm5_next_text")
+        ):
             seq_lens = common_attn_metadata.seq_lens
     return seq_lens
 

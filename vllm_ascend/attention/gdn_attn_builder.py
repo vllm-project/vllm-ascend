@@ -188,9 +188,6 @@ class GDNSpecDecodeMetadata:
     use_upstream_conv: bool = False
     # V2 keeps the same full-table layout during capture and short-query replay.
     use_native_2d_state_indices: bool = False
-    # In mixed GLM verification, all verification requests may precede prefill.
-    # The group boundary stays fixed when drafts move between those requests.
-    spec_tokens_are_prefix: bool = False
 
 
 def _build_actual_seq_lengths(
@@ -1356,15 +1353,6 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             attn_metadata, non_spec_chunked_prefill_metadata, non_spec_conv1d_cache_indices
         )
         self._attach_spec_decode_metadata(attn_metadata)
-        if (
-            getattr(m, "has_adaptive_draft_tokens", False)
-            and num_prefills > 0
-            and num_spec_decodes > 0
-            and spec_sequence_masks_cpu is not None
-        ):
-            attn_metadata.spec_decode_metadata.spec_tokens_are_prefix = bool(
-                spec_sequence_masks_cpu[:num_spec_decodes].all()
-            )
         self._attach_non_spec_decode_metadata(attn_metadata, non_spec_conv1d_cache_indices)
         # NPU gathers must use device indices, avoiding host-mask transfers on
         # every cache group. These request-level results remain shared on update.

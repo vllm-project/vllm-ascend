@@ -901,6 +901,7 @@ class NPUPlatform(Platform):
 
         _validate_target_dcp_config(vllm_config)
         _validate_deepseek_v41_adaptive_config(vllm_config)
+        _validate_glm_adaptive_config(vllm_config)
         _validate_draft_decode_context_parallel_config(vllm_config)
         _validate_parallel_config(vllm_config)
         _validate_engram_config(vllm_config)
@@ -2662,6 +2663,25 @@ def _validate_deepseek_v41_adaptive_config(vllm_config: VllmConfig) -> None:
     if pcp_size > 1 or dcp_size > 1:
         raise ValueError(
             "DeepSeek V4.1 adaptive verification on Ascend does not support "
+            f"context parallelism (PCP={pcp_size}, DCP={dcp_size}). "
+            "Set --prefill-context-parallel-size 1 and --decode-context-parallel-size 1, "
+            "or set enable_adaptive_verification=false in --speculative-config."
+        )
+
+
+def _validate_glm_adaptive_config(vllm_config: VllmConfig) -> None:
+    spec = vllm_config.speculative_config
+    if spec is None or not spec.enable_adaptive_verification:
+        return
+    text_config = getattr(vllm_config.model_config, "hf_text_config", None)
+    if getattr(text_config, "model_type", None) not in ("glm5_next", "glm5_next_text"):
+        return
+    parallel = vllm_config.parallel_config
+    pcp_size = parallel.prefill_context_parallel_size
+    dcp_size = parallel.decode_context_parallel_size
+    if pcp_size > 1 or dcp_size > 1:
+        raise ValueError(
+            "GLM adaptive verification on Ascend does not support "
             f"context parallelism (PCP={pcp_size}, DCP={dcp_size}). "
             "Set --prefill-context-parallel-size 1 and --decode-context-parallel-size 1, "
             "or set enable_adaptive_verification=false in --speculative-config."
