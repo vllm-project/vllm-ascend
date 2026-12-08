@@ -147,7 +147,7 @@ def _leg(use_pool: bool, case_name: str):
     {
         "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
         "PYTHONHASHSEED": "0",
-        # The single-node 950DT pod has no usable out-of-frame CLOS plane, so
+        # The single-node 950DT pod has no usable out-of-frame scale-out plane, so
         # select the in-board full-mesh path for the Mooncake store.
         "ASCEND_GLOBAL_RESOURCE_CONFIG": '{"comm_resource_config.link_priority":"PEER2PEER"}',
         "ASCEND_LOCAL_COMM_RES": '{"version":"1.3"}',

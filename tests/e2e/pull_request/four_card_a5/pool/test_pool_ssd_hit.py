@@ -227,7 +227,7 @@ def _assert_ssd_evidence(before: dict[str, float], after: dict[str, float]) -> N
         "OMP_NUM_THREADS": "10",
         "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
         # HYBM full mesh over the eight on-board dies instead of the
-        # PEER2NET/CLOS plane, which the A5 CI hosts do not expose.
+        # PEER2NET/scale-out plane, which the A5 CI hosts do not expose.
         "TEST_MF_TRANSPORT_FULL_MESH": "1",
     },
 )

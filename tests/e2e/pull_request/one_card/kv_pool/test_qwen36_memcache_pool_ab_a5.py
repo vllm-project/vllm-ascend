@@ -122,7 +122,7 @@ def _leg(use_pool: bool, case_name: str):
         "PYTHONHASHSEED": "0",
         "ASCEND_LOCAL_COMM_RES": '{"version":"1.3"}',
         # The single-node 950 pod exposes only the in-board mesh; HYBM must
-        # select that full-mesh path instead of the out-of-frame CLOS plane.
+        # select that full-mesh path instead of the out-of-frame scale-out plane.
         "TEST_MF_TRANSPORT_FULL_MESH": "1",
         "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
     },

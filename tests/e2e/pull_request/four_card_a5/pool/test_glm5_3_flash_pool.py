@@ -9,7 +9,7 @@ Verified on 8x Ascend950DT (2026-12-04):
   has no usable out-of-frame port, so the in-board full mesh is selected with
   ``TEST_MF_TRANSPORT_FULL_MESH=1``;
 - mooncake pool with ``use_layerwise=False`` and ``True``; HIXL would select
-  the out-of-frame CLOS port by default, so the in-board FM port is selected
+  the out-of-frame scale-out port by default, so the in-board FM port is selected
   with ``comm_resource_config.link_priority=PEER2PEER``.
 
 Hit assertions are lower bounds (at least one whole block served from the
@@ -155,7 +155,7 @@ def _pool_runner(backend: str, use_layerwise: bool):
             # skipping. The gate inherits TEST_MF_TRANSPORT_FULL_MESH here.
             ensure_memcache_transfer("device_urma", TENSOR_PARALLEL_SIZE)
         # mooncake needs no urma_admin topology gate: PEER2PEER deliberately
-        # avoids the out-of-frame CLOS topology that urma_admin cannot report.
+        # avoids the out-of-frame scale-out topology that urma_admin cannot report.
         manager = stack.enter_context(_build_manager(backend, case_name))
         stack.enter_context(patch.dict(os.environ, manager.server_envs))
         yield stack.enter_context(VllmRunner(MODEL, **_runner_kwargs(backend, use_layerwise)))
