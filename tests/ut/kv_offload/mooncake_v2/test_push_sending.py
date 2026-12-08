@@ -413,7 +413,7 @@ def test_engine_caches_retain_more_than_128_decode_replicas(worker):
     remotes = [replace(template, engine_id=f"decode_dp{rank}") for rank in range(1024)]
     first = worker._get_transfer_partitions(remotes[0], (0, 0, 0))
     for remote in remotes:
-        future = Future()
+        future: Future[MooncakeTransferMetadataGroups] = Future()
         future.set_result(remote)
         worker._remote_metadata[remote.engine_id, "tcp://peer"] = future
         worker._get_transfer_partitions(remote, (0, 0, 0))
