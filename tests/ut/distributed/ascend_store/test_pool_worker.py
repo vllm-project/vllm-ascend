@@ -6006,12 +6006,12 @@ def test_review_save_start_preserves_saved_and_pool_prefix(
     elif path == "gva":
         worker._data_plane._alloc_gvas_for_save([request])
         assert request.can_save
-        assert request.save_keys == expected_keys
-        assert request.block_gvas_by_group_np[0][:first_block].tolist() == [0] * first_block
+        assert request.transfer.save_keys == expected_keys
+        assert request.transfer.block_gvas_by_group_np[0][:first_block].tolist() == [0] * first_block
     else:
         BlockKeyDataPlane(worker)._prepare_single_put_session(request)
-        assert request.save_key_block_offset == first_block
-        assert request.save_block_keys == expected_keys
+        assert request.transfer.save_key_block_offset == first_block
+        assert request.transfer.save_block_keys == expected_keys
 
 
 if __name__ == "__main__":
