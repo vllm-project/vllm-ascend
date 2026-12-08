@@ -7,6 +7,8 @@ from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import Mock
 
+import numpy as np
+import numpy.typing as npt
 import pytest
 import torch
 
@@ -150,7 +152,9 @@ def test_a5_mxfp8_scale_regions_and_mooncake_views(monkeypatch, head_dim) -> Non
         page_bytes = src[0].numel() * src.element_size()
         assert shape[0] == 1
         stride = src.stride(0) * src.element_size()
-        local, remote, lengths = [], [], []
+        local: list[npt.NDArray[np.uint64]] = []
+        remote: list[npt.NDArray[np.uint64]] = []
+        lengths: list[npt.NDArray[np.uint64]] = []
         MooncakePullRecvingThread._append_block_transfer_addresses(
             MooncakePullRecvingThread._prepare_block_transfer_ranges([4, 5], [0, 1], coalesce=stride == page_bytes),
             dst.data_ptr(),
