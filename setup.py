@@ -282,6 +282,8 @@ class cmake_build_ext(build_ext):
         install_path = os.path.join(ROOT_DIR, self.build_lib)
         if isinstance(self.distribution.get_command_obj("develop"), develop):
             install_path = os.path.join(ROOT_DIR, "vllm_ascend")
+        package_dir = os.path.abspath(os.path.join(self.build_lib, "vllm_ascend"))
+        cmake_args += [f"-DVLLM_ASCEND_PACKAGE_DIR={package_dir}"]
         # add CMAKE_INSTALL_PATH
         cmake_args += [f"-DCMAKE_INSTALL_PREFIX={install_path}"]
 
@@ -401,7 +403,9 @@ class cmake_build_ext(build_ext):
         if isinstance(self.distribution.get_command_obj("develop"), develop):
             import shutil
 
-            for root, _, files in os.walk(self.build_temp):
+            for root, dirs, files in os.walk(self.build_temp):
+                if root == self.build_temp and "deepgemm_C" in dirs:
+                    dirs.remove("deepgemm_C")  # Vendored extensions retain their package path.
                 for file in files:
                     if not file.endswith(".so"):
                         continue
@@ -420,6 +424,14 @@ class cmake_build_ext(build_ext):
                 shutil.rmtree(dst_cann_ops_custom)
             shutil.copytree(src_cann_ops_custom, dst_cann_ops_custom)
             print(f"Copy: {src_cann_ops_custom} -> {dst_cann_ops_custom}")
+
+    def copy_extensions_to_source(self):
+        super().copy_extensions_to_source()
+        if build_deepgemm:
+            import shutil
+
+            package = os.path.join("vllm_ascend", "third_party", "deep_gemm")
+            shutil.copytree(os.path.join(self.build_lib, package), os.path.join(ROOT_DIR, package), dirs_exist_ok=True)
 
     def run(self):
         if envs.COMPILE_CUSTOM_KERNELS:
@@ -464,6 +476,14 @@ _RARE_FEED_NATIVE_EXT = Extension(
 )
 
 ext_modules: list[Extension] = [_RARE_FEED_NATIVE_EXT]
+build_deepgemm = (
+    envs.COMPILE_CUSTOM_KERNELS
+    and hardware.device_type_from_soc_version(envs.SOC_VERSION) == hardware.AscendDeviceType.A5
+)
+native_build_requires = []
+if build_deepgemm:
+    with open(os.path.join(ROOT_DIR, "tools", "deepgemm", "requirements-build.txt"), encoding="utf-8") as requirements:
+        native_build_requires = requirements.read().splitlines()
 if envs.COMPILE_CUSTOM_KERNELS:
     ext_modules.append(CMakeExtension(name="vllm_ascend.vllm_ascend_C"))
 
@@ -538,7 +558,8 @@ setup(
         "Topic :: Scientific/Engineering :: Artificial Intelligence",
         "Topic :: Scientific/Engineering :: Information Analysis",
     ],
-    packages=find_packages(exclude=("docs", "examples", "tests*", "csrc")),
+    # CMake stages the complete native package only for a matching target.
+    packages=find_packages(exclude=("docs", "examples", "tests*", "csrc", "vllm_ascend.third_party.deep_gemm*")),
     package_data={
         "vllm_ascend.observability.ms_metrics": ["config/*.yaml"],
         "vllm_ascend.observability.runtime_guard.detector.rare": [
@@ -549,9 +570,10 @@ setup(
     },
     python_requires=">=3.10",
     install_requires=get_requirements(),
+    setup_requires=native_build_requires,
     ext_modules=ext_modules,
     cmdclass=cmdclass,
-    extras_require={},
+    extras_require={"deepgemm": ["tilelang==0.1.15"]},
     entry_points={
         "vllm.platform_plugins": ["ascend = vllm_ascend:register"],
         "vllm.general_plugins": [

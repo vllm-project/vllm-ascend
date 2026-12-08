@@ -22,13 +22,15 @@ from vllm.v1.attention.backend import MLAAttentionImpl
 from vllm.v1.attention.backends.utils import CommonAttentionMetadata
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
-    CrossAttentionSpec,
-    FullAttentionSpec,
     KVCacheSpec,
     MLAAttentionSpec,
-    SlidingWindowMLASpec,
 )
 
+from vllm_ascend.core.kv_cache_compat import (
+    CrossAttentionSpec,
+    FullAttentionSpec,
+    SlidingWindowMLASpec,
+)
 from vllm_ascend.core.kv_cache_interface import get_kv_cache_compression_ratio, supports_component_major_mla_pd
 from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device_type
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
@@ -216,7 +218,6 @@ def get_quant_flashmla_ops() -> tuple[Callable, Callable] | None:
 class PreprocessType(enum.Enum):
     NATIVE = "native"
     PROLOG_V3 = "prolog_v3"
-    MLAPO = "mlapo"
 
 
 def mark_fused_preprocess_weights(impl: MLAAttentionImpl) -> None:
@@ -767,32 +768,6 @@ def get_sparse_flash_mla_plan_buffer_size(device: torch.device) -> int:
         + SPARSE_FLASH_MLA_PLAN_ENTRIES_PER_AIV * properties.vector_core_num
     )
     return round_up(entries, SPARSE_FLASH_MLA_PLAN_ALIGNMENT)
-
-
-def trans_rope_weight(weight, rope_dim):
-    if rope_dim == 0:
-        return weight.contiguous()
-    nope_part = weight[..., :-rope_dim, :]
-    rope_part = weight[..., -rope_dim:, :]
-    reordered_rope_part = torch.cat((rope_part[..., ::2, :], rope_part[..., 1::2, :]), dim=-2)
-    return torch.cat((nope_part, reordered_rope_part), dim=-2).contiguous()
-
-
-def transdata(nd_mat, block_size: tuple = (16, 16)):
-    r = round_up(nd_mat.shape[0], block_size[0])
-    c = round_up(nd_mat.shape[1], block_size[1])
-    r_pad = r - nd_mat.shape[0]
-    c_pad = c - nd_mat.shape[1]
-    nd_mat = F.pad(nd_mat, (0, r_pad, 0, c_pad))
-    nz_mat = torch.permute(
-        torch.reshape(
-            nd_mat,
-            (r // block_size[0], block_size[0], c // block_size[1], block_size[1]),
-        ),
-        [2, 0, 1, 3],
-    )
-    nz_mat = torch.reshape(nz_mat, (nz_mat.shape[0], nz_mat.shape[1] * nz_mat.shape[2], nz_mat.shape[3]))
-    return nz_mat
 
 
 def enabling_mlapo(vllm_config: VllmConfig) -> bool:

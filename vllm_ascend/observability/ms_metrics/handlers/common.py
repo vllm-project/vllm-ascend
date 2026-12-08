@@ -36,7 +36,29 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 
-from ms_service_metric.provider_api import MetricType, get_metric_recorder  # type: ignore[import-not-found]
+try:
+    from ms_service_metric.provider_api import MetricType, get_metric_recorder  # type: ignore[import-not-found]
+
+    PROVIDER_AVAILABLE = True
+except ImportError:
+    # ms_service_metric is optional: vLLM Ascend runs inference without it.
+    # Degrade here rather than raising, because CPython never caches a failed
+    # import. A call site that imports a handler module per step would
+    # otherwise re-walk sys.meta_path and raise on every single step.
+    class _AbsentMetricType:
+        """Stand-in for the members handlers reference at import time."""
+
+        COUNTER = "counter"
+        GAUGE = "gauge"
+        HISTOGRAM = "histogram"
+
+    MetricType = _AbsentMetricType  # type: ignore[misc,assignment]
+    PROVIDER_AVAILABLE = False
+
+    def get_metric_recorder():  # type: ignore[misc]
+        """Return no recorder so every recording path stays dark."""
+        return None
+
 
 from vllm_ascend.observability.ms_metrics.level import (
     METRIC_LEVEL_BASIC,
@@ -50,6 +72,7 @@ __all__ = [
     "METRIC_LEVEL_DETAIL",
     "MetricSpec",
     "MetricType",
+    "PROVIDER_AVAILABLE",
     "get_metric_level",
     "invoke_original",
     "metric_enabled",
@@ -78,8 +101,12 @@ class MetricSpec:
 
 
 def metric_enabled(spec: MetricSpec) -> bool:
-    """Return whether ``spec`` should be sampled at the active level."""
-    return spec.level <= get_metric_level()
+    """Return whether ``spec`` should be sampled at the active level.
+
+    Also false without the provider, so handlers skip their host-side work
+    instead of recording into a recorder that cannot exist.
+    """
+    return PROVIDER_AVAILABLE and spec.level <= get_metric_level()
 
 
 def register_metrics(
