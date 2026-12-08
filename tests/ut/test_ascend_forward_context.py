@@ -17,6 +17,8 @@ from vllm_ascend.quantization.quant_type import QuantType
 @pytest.fixture(autouse=True)
 def reset_mc2_tokens_capacity(monkeypatch):
     monkeypatch.setattr(afc, "_mc2_tokens_capacity", None)
+    monkeypatch.setattr(afc, "_mc2_rank_tokens_capacity", None)
+    monkeypatch.setattr(afc, "_reserved_mc2_mask", None)
     monkeypatch.setattr(
         afc,
         "get_ascend_config",
@@ -56,6 +58,7 @@ def _make_vllm_config(
     )
     parallel_config = SimpleNamespace(
         enable_expert_parallel=enable_expert_parallel,
+        use_sequence_parallel_moe=False,
         world_size_across_dp=world_size,
         pipeline_parallel_size=pipeline_parallel_size,
         tensor_parallel_size=tensor_parallel_size,
@@ -103,6 +106,28 @@ def _patch_select_moe_comm_method_deps(
         "get_ascend_config",
         lambda: SimpleNamespace(enable_fused_mc2=enable_fused_mc2),
     )
+
+
+@pytest.mark.parametrize(
+    ("device_type", "use_megamoe", "expected_dtype"),
+    [
+        (AscendDeviceType.A2, True, torch.bool),
+        (AscendDeviceType.A3, True, torch.int8),
+        (AscendDeviceType.A3, False, torch.bool),
+        (AscendDeviceType.A5, True, torch.bool),
+        (AscendDeviceType._310P, True, torch.bool),
+    ],
+)
+def test_set_mc2_mask_uses_megamoe_abi_dtype(monkeypatch, device_type, use_megamoe, expected_dtype):
+    vllm_config = _make_vllm_config(max_num_batched_tokens=8)
+    monkeypatch.setattr(afc, "is_moe_model", lambda _: True)
+    monkeypatch.setattr(afc, "use_cann_megamoe", lambda _: use_megamoe)
+    monkeypatch.setattr(afc, "get_ascend_device_type", lambda: device_type)
+    afc.set_mc2_mask(vllm_config, "cpu")
+    mask = afc.get_mc2_mask()
+    assert mask is not None
+    assert mask.dtype == expected_dtype
+    assert mask.shape == (8,)
 
 
 def test_deepseek_v4_forward_passes_input_ids_to_layers(monkeypatch):
@@ -161,6 +186,43 @@ def test_set_mc2_tokens_capacity_without_cudagraph_aligns_per_tp_rank():
     afc.set_mc2_tokens_capacity(vllm_config, max_num_reqs=200, uniform_decode_query_len=3)
 
     assert afc.get_mc2_tokens_capacity() == 600
+
+
+@pytest.mark.parametrize("mega_moe", [False, True])
+@pytest.mark.parametrize("pp_size", [1, 2])
+@pytest.mark.parametrize("pcp_size", [1, 2])
+@pytest.mark.parametrize("sequence_parallel", [False, True])
+def test_mc2_rank_capacity_covers_pp_local_rows(monkeypatch, mega_moe, pp_size, pcp_size, sequence_parallel):
+    monkeypatch.setattr(afc, "use_cann_megamoe", lambda _: mega_moe)
+    config = _make_vllm_config(tensor_parallel_size=2, pipeline_parallel_size=pp_size)
+    config.parallel_config.use_sequence_parallel_moe = sequence_parallel
+    config.parallel_config.prefill_context_parallel_size = pcp_size
+    expected = 2240 if mega_moe and (pp_size > 1 or pcp_size > 1 or not sequence_parallel) else 1120
+    assert afc.get_mc2_rank_tokens_capacity(config, 2240) == expected
+
+
+def test_megamoe_rank_capacity_frozen_before_local_draft_config(monkeypatch):
+    monkeypatch.setattr(afc, "use_cann_megamoe", lambda _: True)
+    monkeypatch.setattr(afc, "get_pcp_profile_num_tokens", lambda *_: 2240)
+    monkeypatch.setattr(
+        afc,
+        "get_ascend_config",
+        lambda: SimpleNamespace(enable_prefill_mc2=True, enable_fused_mc2=1),
+    )
+    target = _make_vllm_config(tensor_parallel_size=2, pipeline_parallel_size=2)
+    target.parallel_config.use_sequence_parallel_moe = True
+    afc.set_mc2_tokens_capacity(target, max_num_reqs=48, uniform_decode_query_len=4)
+    draft = _make_vllm_config(tensor_parallel_size=2, pipeline_parallel_size=1)
+    draft.parallel_config.use_sequence_parallel_moe = True
+    assert afc.get_mc2_rank_tokens_capacity(target, 2240) == 2240
+    assert afc.get_mc2_rank_tokens_capacity(draft, 2240) == 2240
+
+
+def test_non_sp_megamoe_rank_capacity_keeps_operator_limit(monkeypatch):
+    monkeypatch.setattr(afc, "use_cann_megamoe", lambda _: True)
+    config = _make_vllm_config(tensor_parallel_size=8)
+    config.parallel_config.use_sequence_parallel_moe = False
+    assert afc.get_mc2_rank_tokens_capacity(config, 131072) == 16384
 
 
 def test_set_mc2_tokens_capacity_with_cudagraph_uses_capture_size_and_aligns(monkeypatch):
