@@ -106,6 +106,8 @@ class HardwareCapability(Enum):
     ENGRAM_ROTATED_GATE = auto()
     # Decode native FP8 codes and E8M0 group scales in Engram table lookups.
     ENGRAM_MXFP8 = auto()
+    # Enable the DeepGEMM MegaMHC integration on supported devices.
+    DEEPGEMM_MEGA_MHC = auto()
     # Node-local shared INT8 Engram tables can use the A3 Host VMM backend.
     ENGRAM_LOCAL_HOST_VMM = auto()
     # Enable dynamic-MX norm fusion and the associated ``wo_a`` weight-layout contract.
@@ -545,6 +547,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.DSV41_PACKED_CACHE,
                     HardwareCapability.ENGRAM_UNROTATED_GATE,
                     HardwareCapability.ENGRAM_MXFP8,
+                    HardwareCapability.DEEPGEMM_MEGA_MHC,
                     HardwareCapability.DYNAMIC_MX_QUANT_FUSION,
                     HardwareCapability.DYNAMIC_MX_QUANT_SCALE_ALG_ONE,
                     HardwareCapability.FLA_GDN_PREFILL,

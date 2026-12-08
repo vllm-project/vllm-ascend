@@ -6,7 +6,10 @@ from functools import cache
 from importlib import import_module
 from types import ModuleType
 
+import torch
 from vllm.logger import logger
+
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
 
 @cache
@@ -24,7 +27,10 @@ def _get_deepgemm() -> ModuleType | None:
 
 
 def supports_deepgemm_mega_mhc() -> bool:
-    return _get_deepgemm() is not None
+    if not get_current_hardware_profile().supports(HardwareCapability.DEEPGEMM_MEGA_MHC):
+        return False
+    properties = torch.npu.get_device_properties(torch.npu.current_device())
+    return getattr(properties, "cube_core_num", None) == 32 and _get_deepgemm() is not None
 
 
 def load_deepgemm() -> ModuleType:

@@ -11,7 +11,7 @@ from vllm_ascend.third_party.deepgemm import supports_deepgemm_mega_mhc
 
 def test_bf16_mega_mhc_shifted_mix():
     if not supports_deepgemm_mega_mhc():
-        pytest.skip("The optional DeepGEMM-Ascend package with MegaMHC is unavailable")
+        pytest.skip("MegaMHC requires Ascend 950 with 32 Cube cores and the optional DeepGEMM-Ascend package")
 
     # Distinct post and delayed-pre mixes make interchanged arguments observable.
     generator = torch.Generator().manual_seed(41)

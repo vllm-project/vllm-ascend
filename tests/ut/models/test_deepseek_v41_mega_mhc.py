@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -114,13 +114,46 @@ def clear_deepgemm_cache():
     deepgemm._get_deepgemm.cache_clear()
 
 
-def test_external_megamhc_package_is_loaded_once(clear_deepgemm_cache):
-    module = ModuleType("deep_gemm")
-    module.mega_mhc = MagicMock()
+@pytest.fixture
+def a5_npu():
+    with (
+        patch.object(deepgemm, "get_current_hardware_profile") as profile,
+        patch.object(torch, "npu", create=True) as npu,
+    ):
+        profile.return_value.supports.return_value = True
+        npu.current_device.return_value = 3
+        npu.get_device_properties.return_value = SimpleNamespace(cube_core_num=32)
+        yield npu
+
+
+def test_external_megamhc_package_is_loaded_once(clear_deepgemm_cache, a5_npu):
+    module = SimpleNamespace(mega_mhc=MagicMock())
     with patch.object(deepgemm, "import_module", return_value=module) as load:
         assert deepgemm.supports_deepgemm_mega_mhc()
         assert deepgemm.load_deepgemm() is module
     load.assert_called_once_with("deep_gemm")
+    a5_npu.get_device_properties.assert_called_once_with(3)
+
+
+def test_megamhc_skips_non_a5_before_query_or_import():
+    with (
+        patch.object(deepgemm, "get_current_hardware_profile") as profile,
+        patch.object(torch, "npu", create=True) as npu,
+        patch.object(deepgemm, "import_module") as load,
+    ):
+        profile.return_value.supports.return_value = False
+        assert not deepgemm.supports_deepgemm_mega_mhc()
+    profile.return_value.supports.assert_called_once_with(deepgemm.HardwareCapability.DEEPGEMM_MEGA_MHC)
+    npu.get_device_properties.assert_not_called()
+    load.assert_not_called()
+
+
+@pytest.mark.parametrize("properties", [SimpleNamespace(cube_core_num=24), SimpleNamespace()])
+def test_megamhc_skips_incompatible_a5_before_import(clear_deepgemm_cache, a5_npu, properties):
+    a5_npu.get_device_properties.return_value = properties
+    with patch.object(deepgemm, "import_module") as load:
+        assert not deepgemm.supports_deepgemm_mega_mhc()
+    load.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -133,7 +166,7 @@ def test_external_megamhc_package_is_loaded_once(clear_deepgemm_cache):
         RuntimeError("extension initialization failed"),
     ],
 )
-def test_megamhc_unavailable_when_package_import_fails(clear_deepgemm_cache, error):
+def test_megamhc_unavailable_when_package_import_fails(clear_deepgemm_cache, a5_npu, error):
     with patch.object(deepgemm, "import_module", side_effect=error) as load:
         assert not deepgemm.supports_deepgemm_mega_mhc()
         with pytest.raises(RuntimeError, match="requires an installed DeepGEMM-Ascend package"):
@@ -141,6 +174,6 @@ def test_megamhc_unavailable_when_package_import_fails(clear_deepgemm_cache, err
     load.assert_called_once_with("deep_gemm")
 
 
-def test_megamhc_unavailable_when_package_lacks_kernel(clear_deepgemm_cache):
+def test_megamhc_unavailable_when_package_lacks_kernel(clear_deepgemm_cache, a5_npu):
     with patch.object(deepgemm, "import_module", return_value=ModuleType("deep_gemm")):
         assert not deepgemm.supports_deepgemm_mega_mhc()

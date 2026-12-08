@@ -1,7 +1,0 @@
-pr: 24151
-entries:
-  - category: feature
-    text: >-
-      Eligible DeepSeek V4.1 target and DSpark draft layers automatically fuse
-      hyper-connections and RMSNorm when the separately installed DeepGEMM-Ascend
-      package provides MegaMHC. Other installations use the standard path.
