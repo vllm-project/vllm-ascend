@@ -215,28 +215,35 @@ class NPUModelRunner(GPUModelRunner):
         parallel_config = vllm_config.parallel_config
 
         spec_pp_support = resolve_spec_pp_support(vllm_config)
+        pp_broadcast_group = None
+        if parallel_config.pipeline_parallel_size > 1:
+            pp_group = get_pp_group()
+            if torch.distributed.get_backend(pp_group.device_group) == "hccl":
+                pp_broadcast_group, _ = torch.distributed.new_subgroups_by_enumeration(
+                    pp_group.group_ranks,
+                    timeout=get_distributed_timeout_or_none(),
+                    backend="hccl",
+                    pg_options=create_hccl_pg_options("pp_broadcast"),
+                    group_desc="pp_broadcast",
+                )
+                assert pp_broadcast_group is not None
         with torch_cuda_wrapper():
-            super().__init__(vllm_config, device)
+            if pp_broadcast_group is None or vllm_version_is("0.34.0"):
+                super().__init__(vllm_config, device)
+            else:
+                super().__init__(vllm_config, device, pp_broadcast_group=pp_broadcast_group)
             offload_config = vllm_config.offload_config
             # FIXME: Enable NZ weight prefetch in graph mode once ND-to-NZ copies
             # support ACL Graph capture. These copies can currently invoke ACLop,
             # which torch_npu rejects during capture.
             if self.model_config.enforce_eager and offload_config.offload_backend == "prefetch":
                 set_offloader(create_offloader(offload_config))
-        if self.use_pp:
+        # v0.34.0 predates the upstream broadcast-group constructor argument.
+        if vllm_version_is("0.34.0") and pp_broadcast_group is not None:
             assert self.pp_handler is not None
             old_broadcast_group = self.pp_handler.broadcast_group
-            if torch.distributed.get_backend(old_broadcast_group) == "hccl":
-                broadcast_group, _ = torch.distributed.new_subgroups_by_enumeration(
-                    get_pp_group().group_ranks,
-                    timeout=get_distributed_timeout_or_none(),
-                    backend="hccl",
-                    pg_options=create_hccl_pg_options("pp_broadcast"),
-                    group_desc="pp_broadcast",
-                )
-                assert broadcast_group is not None
-                self.pp_handler.broadcast_group = broadcast_group
-                torch.distributed.destroy_process_group(old_broadcast_group)
+            self.pp_handler.broadcast_group = pp_broadcast_group
+            torch.distributed.destroy_process_group(old_broadcast_group)
         # These FIA models need post-rejection host counts on every PP stage.
         # TODO: Remove this extra PP sync when FIA and its metadata builders
         # use device lengths instead of exact CPU lengths.

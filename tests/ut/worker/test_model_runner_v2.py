@@ -1448,7 +1448,8 @@ def test_init_selects_prefetch_offloader(enforce_eager, offload_backend, use_asc
         pytest.param(True, "hccl", "512", id="hccl-large-buffer"),
     ],
 )
-def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_size):
+@pytest.mark.parametrize("legacy", [False, True], ids=["upstream-api", "v0.34"])
+def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_size, legacy):
     if env_buffer_size is None:
         monkeypatch.delenv("HCCL_BUFFSIZE", raising=False)
     else:
@@ -1473,11 +1474,20 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
     pp_handler = SimpleNamespace(broadcast_group=old_group)
     group_ranks = [[0, 2], [1, 3]]
     timeout = timedelta(seconds=30)
+    pp_device_group = object()
 
-    def parent_init(self, cfg, dev):
+    def parent_init(self, cfg, dev, **kwargs):
+        expected_group = new_group if use_pp and backend_name == "hccl" else None
+        assert kwargs == ({"pp_broadcast_group": expected_group} if expected_group is not None and not legacy else {})
+        if expected_group is not None:
+            new_subgroups.assert_called_once()
         _parent_init(self, cfg, dev, use_pp=use_pp)
         if use_pp:
             self.pp_handler = pp_handler
+            if not legacy:
+                # Current upstream handlers expose broadcasts, not broadcast_group.
+                del pp_handler.broadcast_group
+                pp_handler.broadcasts = {"sampled": SimpleNamespace(group=kwargs.get("pp_broadcast_group"))}
 
     def destroy_old_group(group):
         assert group is old_group
@@ -1492,8 +1502,10 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
     monkeypatch.setattr(torch.distributed, "destroy_process_group", destroy_group)
     monkeypatch.setattr(torch.distributed, "broadcast", broadcast)
     monkeypatch.setattr(
-        "vllm_ascend.worker.v2.model_runner.get_pp_group", lambda: SimpleNamespace(group_ranks=group_ranks)
+        "vllm_ascend.worker.v2.model_runner.get_pp_group",
+        lambda: SimpleNamespace(group_ranks=group_ranks, device_group=pp_device_group),
     )
+    monkeypatch.setattr("vllm_ascend.worker.v2.model_runner.vllm_version_is", lambda version: legacy)
     monkeypatch.setattr("vllm_ascend.worker.v2.model_runner.get_distributed_timeout_or_none", lambda: timeout)
     monkeypatch.setattr("vllm_ascend.utils.calculate_dp_buffer_size", lambda: 50)
 
@@ -1537,14 +1549,19 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
             group_ranks, timeout=timeout, backend="hccl", pg_options=options, group_desc="pp_broadcast"
         )
         assert options.hccl_config == {"group_name": "pp_broadcast", "hccl_buffer_size": 200}
-        destroy_group.assert_called_once_with(old_group)
-        assert runner.pp_handler.broadcast_group is new_group
+        if legacy:
+            destroy_group.assert_called_once_with(old_group)
+            assert runner.pp_handler.broadcast_group is new_group
+        else:
+            destroy_group.assert_not_called()
+            assert runner.pp_handler.broadcasts["sampled"].group is new_group
     else:
         new_subgroups.assert_not_called()
         destroy_group.assert_not_called()
-        assert pp_handler.broadcast_group is old_group
+        if legacy or not use_pp:
+            assert pp_handler.broadcast_group is old_group
     if use_pp:
-        get_backend.assert_called_once_with(old_group)
+        get_backend.assert_called_once_with(pp_device_group)
         assert runner.pp_handler is pp_handler
     else:
         get_backend.assert_not_called()
@@ -1586,6 +1603,7 @@ def test_init_spec_pp_full_graph_and_speculator(method):
             parent_init,
         ),
         patch("torch.distributed.get_backend", return_value="gloo"),
+        patch("vllm_ascend.worker.v2.model_runner.get_pp_group", return_value=SimpleNamespace(device_group=object())),
         patch("vllm_ascend.worker.v2.model_runner.AscendEPLBController", return_value="eplb") as eplb_cls,
         patch("vllm_ascend.worker.v2.model_runner.init_speculator", return_value=speculator) as speculator_factory,
         patch("vllm_ascend.worker.v2.model_runner.AscendRequestState", return_value="req") as request_state_cls,
