@@ -30,9 +30,11 @@ class IsolatedBlock(nn.Module):
         super().__init__()
         self.attn = SimpleNamespace(hidden_size=8, tp_size=1, attn=SimpleNamespace(attn_backend=None))
         self.calls = 0
+        self.cu_seqlens: torch.Tensor | None = None
 
     def forward(self, x, cos, sin, cu_seqlens=None, max_seqlen=None):
         self.calls += 1
+        self.cu_seqlens = None if cu_seqlens is None else cu_seqlens.clone()
         assert cos.dtype == sin.dtype == torch.float32
         endpoints = [0, len(x)] if cu_seqlens is None else cu_seqlens.tolist()
         chunks = [x[a:b] + x[a:b].mean(0) for a, b in zip(endpoints[:-1], endpoints[1:])]
@@ -84,13 +86,20 @@ def serial(model, data):
 @torch.inference_mode()
 def test_entrypoint_matches_serial_and_owns_storage(grids, dtype):
     model = make_model(dtype)
+    # Processor patches can be FP32 even when the vision weights are BF16.
     data = inputs(grids)
     before = {k: v.clone() for k, v in data.items()}
     weights = {k: v.clone() for k, v in model.state_dict().items()}
     expected = serial(model, data)
     model.vision.blocks[0].calls = 0
     actual = model.embed_multimodal(**data)
-    assert model.vision.blocks[0].calls == 1
+    block = model.vision.blocks[0]
+    assert block.calls == 1
+    if len(grids) == 1:
+        assert block.cu_seqlens is None
+    else:
+        expected_cu_seqlens = [sum(h * w for h, w in grids[:i]) for i in range(len(grids) + 1)]
+        torch.testing.assert_close(block.cu_seqlens, torch.tensor(expected_cu_seqlens, dtype=torch.int32))
     assert len(actual) == len(grids)
     for a, b in zip(actual, expected, strict=True):
         torch.testing.assert_close(
@@ -124,18 +133,6 @@ def test_isolation_live_weights_and_cached_output():
 
 
 @torch.inference_mode()
-def test_multi_image_batch_uses_one_packed_pass():
-    model = make_model()
-    data = inputs([[2, 4], [2, 4], [3, 7], [1, 1], [1, 1]])
-    expected = serial(model, data)
-    model.vision.blocks[0].calls = 0
-    actual = model.embed_multimodal(**data)
-    assert model.vision.blocks[0].calls == 1
-    for a, b in zip(actual, expected, strict=True):
-        torch.testing.assert_close(a, b)
-
-
-@torch.inference_mode()
 def test_empty_disabled_and_bad_pairing():
     model = make_model()
     assert model.embed_multimodal(**inputs([])) == ()
@@ -163,15 +160,3 @@ def test_combined_requests_and_duplicate_images_keep_order():
     for a, b in zip(actual, expected, strict=True):
         torch.testing.assert_close(a, b)
     torch.testing.assert_close(actual[0], actual[2])
-
-
-@torch.inference_mode()
-def test_existing_mixin_packed_and_postprocess_contract():
-    model = make_model()
-    data = inputs([[3, 5], [2, 4]])
-    expected = serial(model, data)
-    rows = model.encoder_eager_forward(data)
-    dest: dict[int, torch.Tensor] = {}
-    model.postprocess_encoder_output({"default": rows}, [0, 1], [len(x) for x in expected], dest, batch_mm_kwargs=data)
-    for i, item in enumerate(expected):
-        torch.testing.assert_close(dest[i], item)

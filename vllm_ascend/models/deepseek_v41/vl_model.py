@@ -205,6 +205,8 @@ class AscendDeepseekV41ForCausalLM(
             h, w = grids[0]
             image_rows = (self._encode_image(patches.to(self.aligner.w1.weight.dtype), h, w),)
         else:
+            # Upstream encode_images() gates packing on FLASH_ATTN, but Ascend
+            # can report TORCH_SDPA while its custom FIA op supports cu_seqlens.
             # Reuse the graph mixin's eager packed forward for the whole batch.
             r = self.aligner.downsample_ratio
             row_sizes = [-(-h // r) * -(-w // r) for h, w in grids]
@@ -212,8 +214,8 @@ class AscendDeepseekV41ForCausalLM(
 
         embeds: list[torch.Tensor] = []
         span_offset = 0
-        for image_embeds, (_, (h, w)) in zip(image_rows, image_grids, strict=True):
-            span_len = h * (w + 1) + 2
+        for image_embeds, (_, (llm_h, llm_w)) in zip(image_rows, image_grids, strict=True):
+            span_len = llm_h * (llm_w + 1) + 2
             # Each cache item owns its storage, independently of the packed batch.
             embeds.append(self._build_image_span(image_embeds, types[span_offset : span_offset + span_len]))
             span_offset += span_len
