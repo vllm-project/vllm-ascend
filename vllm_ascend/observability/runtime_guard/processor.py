@@ -469,7 +469,8 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
             # Invalid optional resources must not pin finished Store rows forever.
             logger.exception("[runtime_guard] terminal token-repeat detect failed; cleaning finished requests")
         # Tail alerts may arm dump jobs, which now pin the request as usual.
-        reapable = [rid for rid in store.list_reapable(current_wave=wave) if rid in reapable]
+        candidates = set(reapable)
+        reapable = [rid for rid in store.list_reapable(current_wave=wave) if rid in candidates]
         store.clear_many(reapable, detectors=self.detectors)
         self.wave_tracker.discard_many(reapable)
 

@@ -67,13 +67,14 @@ struct Ngrams {
   static constexpr uint64_t HASH_BASE = 0x100000001B3ULL;
   std::unordered_map<uint64_t, PositionQueue> positions;
   std::deque<std::pair<int64_t, uint64_t>> history;
-  // A3, A5, P, N, all kept for independent feature comparison.
-  std::array<Ring, 4> counts{Ring(cumulative_capacity(NGRAM_WINDOW)), Ring(cumulative_capacity(NGRAM_WINDOW)),
-                             Ring(cumulative_capacity(NGRAM_WINDOW)), Ring(cumulative_capacity(NGRAM_WINDOW))};
-  explicit Ngrams(int size) : ng(size) {
+  // A3, A5, P, N. The 4-gram uses A3/A5/N and the 8-gram uses P.
+  std::array<Ring, 4> counts;
+  explicit Ngrams(int size) : ng(size), counts{
+    Ring(size == 4 ? cumulative_capacity(NGRAM_WINDOW) : 0), Ring(size == 4 ? cumulative_capacity(NGRAM_WINDOW) : 0),
+    Ring(size == 8 ? cumulative_capacity(NGRAM_WINDOW) : 0), Ring(size == 4 ? cumulative_capacity(NGRAM_WINDOW) : 0)} {
     for (int i = 1; i < ng; ++i) outgoing_weight *= HASH_BASE;
     positions.reserve(H + BLOCK);
-    for (auto& r : counts) r.push(0);
+    for (auto& r : counts) if (!r.a.empty()) r.push(0);
   }
   void push(int32_t id, int64_t answer) {
     if (m >= (int64_t(1) << 24)) throw std::length_error("pattern position limit 2^24");
@@ -103,10 +104,13 @@ struct Ngrams {
       q.push_back(m);
       history.emplace_back(m, key);
     }
-    counts[0].add(count >= 3);
-    counts[1].add(count >= 5);
-    counts[2].add(count >= 2 && std::abs(d2 - 2 * d1) <= (d1 >> 3));
-    counts[3].add(count == 0);
+    if (ng == 4) {
+      counts[0].add(count >= 3);
+      counts[1].add(count >= 5);
+      counts[3].add(count == 0);
+    } else {
+      counts[2].add(count >= 2 && std::abs(d2 - 2 * d1) <= (d1 >> 3));
+    }
     ++m;
   }
 };
@@ -191,8 +195,7 @@ struct State {
   bool done = false;
   bool failed = false;  // A partially computed block must never be reused.
   Ngrams n4{4}, n8{8};
-  Ring raw{RAW_KEEP}, sep{cumulative_capacity(SEP_WINDOW)}, chars{cumulative_capacity(SEP_WINDOW)},
-      ws{cumulative_capacity(SEP_WINDOW)};
+  Ring raw{RAW_KEEP}, sep{cumulative_capacity(SEP_WINDOW)};
   Ring repeat{cumulative_capacity(REPEAT_WINDOW)}, marker{cumulative_capacity(MARKER_WINDOW)},
       duplicate{cumulative_capacity(DUP_WINDOW)};
   std::vector<uint8_t> seen;
@@ -204,7 +207,7 @@ struct State {
   std::vector<int> streak;
   explicit State(std::shared_ptr<const Tables> tab)
       : tables(std::move(tab)), seen(tables->norm_id_span / 8 + 1, 0), streak(tables->rules.num_rules(), 0) {
-    for (auto r : {&sep, &chars, &ws, &repeat, &marker, &duplicate}) r->push(0);
+    for (auto r : {&sep, &repeat, &marker, &duplicate}) r->push(0);
     signature.fill(UINT64_MAX);
   }
   void close_sentence() {
@@ -272,8 +275,6 @@ struct State {
       if (tables->sentence_end[id]) close_sentence();
       raw.push(id);
       sep.add(norm == -1);
-      chars.add(ch);
-      ws.add(tables->ws[id]);
       marker.add(tables->marker[id]);
       if (rc < 0) {
         run_char = -1;
