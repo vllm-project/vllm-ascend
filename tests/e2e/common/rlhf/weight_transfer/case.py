@@ -115,7 +115,8 @@ STEP5_CASE = WeightUpdateModelCase(
             "num_attention_groups_full_attention": 2,
             "num_attention_groups_sliding_attention": 2,
             "attention_other_setting": {"num_attention_heads": 32, "num_attention_groups": 2},
-            "sparse_config": {"sparse_indexer_num_heads": 8, "num_provider_groups": 2},
+            # Keep one past region so the indexer must rank candidates on the image request.
+            "sparse_config": {"sparse_indexer_num_heads": 8, "num_provider_groups": 2, "topk": 1},
         },
         "vision_config": {"layers": 2},
     },

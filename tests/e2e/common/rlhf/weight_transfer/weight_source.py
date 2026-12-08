@@ -887,36 +887,26 @@ def _step5_meta_layout(backbone_dir: Path, reduced_config: dict) -> list[tuple[s
     return [(name, tuple(t.shape), str(t.dtype).removeprefix("torch.")) for name, t in sorted(state.items())]
 
 
-def prepare_step5_assets(directory: Path, case: WeightUpdateModelCase) -> None:
-    """Prepare the reduced assets and enumerate full checkpoint tensors once for both trainers."""
-    _copy_checkpoint_assets(_resolve_checkpoint_asset_dir(case.model), directory)
-    config_path = directory / "config.json"
-    config = json.loads(config_path.read_text())
-    _update_checkpoint_config(config, case.hf_overrides)
-    config_path.write_text(json.dumps(config))
-
-    backbone = directory / "inference"
-    backbone.mkdir()
-    # Fetch the sibling modules imported by the official BF16 backbone.
-    for name in ("model.py", "vision_encoder.py", "kernel.py"):
-        path = f"{case.model}/resolve/master/inference/{name}"
-        (backbone / name).write_bytes(_checkpoint_http_get(path, endpoints=["https://modelscope.cn/models"]))
-    # Import the backbone in a fresh interpreter, without modifying the trainers' import paths.
-    with ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("spawn")) as pool:
-        specs = pool.submit(_step5_meta_layout, backbone, config).result()
-    (backbone / "tensor_specs.json").write_text(json.dumps(specs))
-
-
 class Step5WeightSource(WeightSource):
     """Generate identical CPU-sampled weights for startup loading and IPC."""
 
     seed = FIXED_WEIGHT_SEED
 
     def __init__(self, case: WeightUpdateModelCase, device: torch.device) -> None:
+        from modelscope import snapshot_download
+
         self.case_id = case.id
         self.device = device
-        self.asset_dir = Path(case.model)
-        metadata = json.loads((self.asset_dir / "inference" / "tensor_specs.json").read_text())
+        # Resolve tokenizer, config and the BF16 reference implementation from the same snapshot.
+        backbone_files = ["inference/model.py", "inference/vision_encoder.py", "inference/kernel.py"]
+        self.asset_dir = Path(
+            snapshot_download(case.model, allow_file_pattern=[*CHECKPOINT_ASSET_PATTERNS, *backbone_files])
+        )
+        self.config = json.loads((self.asset_dir / "config.json").read_text())
+        _update_checkpoint_config(self.config, case.hf_overrides)
+        # Isolate the reference implementation's absolute sibling imports from the trainer.
+        with ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("spawn")) as pool:
+            metadata = pool.submit(_step5_meta_layout, self.asset_dir / "inference", self.config).result()
         self.specs = [TensorSpec(name, getattr(torch, dtype), tuple(shape)) for name, shape, dtype in metadata]
 
     @cached_property
@@ -952,6 +942,7 @@ class Step5WeightSource(WeightSource):
         target = Path(directory)
         target.mkdir(parents=True, exist_ok=True)
         _copy_checkpoint_assets(self.asset_dir, target)
+        (target / "config.json").write_text(json.dumps(self.config))
         _write_sharded_safetensors(target, self._cpu_tensors(), shard_limit=256 << 20)
 
 
