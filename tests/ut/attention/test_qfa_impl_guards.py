@@ -2,13 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """Startup guard coverage for the QFA INT8 backend (review findings)."""
 
+from dataclasses import dataclass
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
 
-from vllm_ascend.attention.attention_int8_gqa import AscendQFA3Int8Impl
+from vllm_ascend.attention.attention_int8_gqa import AscendQFA3Int8Impl, qfa_int8_cache_spec
 from vllm_ascend.quantization.methods.kv_cache.kv_c8 import AscendQFAKVCacheAttentionMethod
 
 PROFILE_PATCH = "vllm_ascend.attention.attention_int8_gqa.get_current_hardware_profile"
@@ -62,6 +63,39 @@ def test_rejects_unsupported_device():
         pytest.raises(NotImplementedError, match="A2/A3 hardware"),
     ):
         _impl_with(_config())._validate_supported_config()
+
+
+@dataclass
+class _Spec:
+    num_kv_heads: int
+    block_size: int
+    head_size: int
+    dtype: torch.dtype = torch.bfloat16
+    state_content_bytes: int = 0
+
+
+def test_cache_spec_pow2_geometry_passes():
+    spec = qfa_int8_cache_spec(_Spec(num_kv_heads=4, block_size=128, head_size=256))
+    assert spec.dtype == torch.int8
+    assert spec.state_content_bytes > 0
+
+
+def test_cache_spec_rejects_non_pow2_heads_at_planning():
+    with pytest.raises(ValueError, match="power-of-two"):
+        qfa_int8_cache_spec(_Spec(num_kv_heads=6, block_size=128, head_size=256))
+
+
+def test_cache_spec_rejects_non_pow2_head_size_at_planning():
+    # D192 is six 32-byte fragments: the packet planner used to accept it and
+    # the scatter wrappers rejected it only at the first cache write (review
+    # finding); planning now fails fast.
+    with pytest.raises(ValueError, match="power-of-two"):
+        qfa_int8_cache_spec(_Spec(num_kv_heads=4, block_size=128, head_size=192))
+
+
+def test_cache_spec_rejects_head_size_not_a_multiple_of_32():
+    with pytest.raises(ValueError, match="multiple-of-32"):
+        qfa_int8_cache_spec(_Spec(num_kv_heads=4, block_size=128, head_size=130))
 
 
 class _Layer(torch.nn.Module):

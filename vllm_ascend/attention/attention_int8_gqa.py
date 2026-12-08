@@ -37,6 +37,7 @@ from vllm_ascend.attention.attention_v1 import (
 )
 from vllm_ascend.attention.utils import notify_kv_cache_written
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.ops.triton.qfa_kv_scatter import _is_pow2
 from vllm_ascend.worker.utils import make_page_strided_cache_view
 
 if TYPE_CHECKING:
@@ -79,7 +80,22 @@ def qfa_int8_cache_spec(spec: "FullAttentionSpec") -> "FullAttentionSpec":
     Mirrors mxfp_cache_spec: keep the real D and the scheduler block size,
     raise ``state_content_bytes`` so the packet's extra FP32 section is
     accounted for in page_size_bytes.
+
+    The packet geometry is validated here, at planning time, so unsupported
+    shapes fail at startup instead of at the first cache write: the head
+    size must be a multiple of the 32-byte lane width (the packet layout),
+    and the KV head count and fragment count (head_size // 32) must be
+    powers of two -- the latter comes from the scatter kernels' ``tl.arange``
+    ranges, not from the attention operator itself.
     """
+    num_frags = spec.head_size // 32
+    if spec.head_size % 32 or not (_is_pow2(spec.num_kv_heads) and _is_pow2(num_frags)):
+        raise ValueError(
+            "QFA INT8 requires a multiple-of-32 head size (the packet's 32-byte "
+            "lanes) and power-of-two KV head and fragment counts (head_size // 32, "
+            "from the scatter kernels' tl.arange ranges, not the attention operator): "
+            f"got heads={spec.num_kv_heads}, head_size={spec.head_size}."
+        )
     packet_bytes = qfa_int8_page_size_bytes(spec.num_kv_heads, spec.block_size, spec.head_size)
     content_bytes = packet_bytes // (spec.block_size * spec.num_kv_heads)
     return replace(spec, dtype=torch.int8, state_content_bytes=content_bytes)
