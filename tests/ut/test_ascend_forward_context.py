@@ -424,6 +424,21 @@ def test_select_moe_comm_method_a2_decode_only_gate(monkeypatch, is_decode_batch
     assert afc.select_moe_comm_method(4097, vllm_config, is_decode_batch=is_decode_batch) == expected
 
 
+def test_use_cann_megamoe_for_batch_ignores_local_signal_under_dp(monkeypatch):
+    # DP ranks may run different batch types in the same step, while the EP
+    # collective needs a single decision: under DP the rank-local signal is
+    # ignored and the DP-synchronised token count is used instead.
+    monkeypatch.setattr(afc, "use_cann_megamoe", lambda _: True)
+    monkeypatch.setattr(afc, "is_mega_moe_decode_only", lambda: True, raising=False)
+    vllm_config = _make_vllm_config(max_num_seqs=256)
+    vllm_config.parallel_config.data_parallel_size = 2
+
+    # Local rank reports decode, but the DP-max batch is prefill-sized.
+    assert afc.use_cann_megamoe_for_batch(4097, vllm_config, is_decode_batch=True) is False
+    # Local rank reports prefill, but every DP rank stays within the decode bound.
+    assert afc.use_cann_megamoe_for_batch(200, vllm_config, is_decode_batch=False) is True
+
+
 @pytest.mark.parametrize(
     ("num_tokens", "ep_world_size", "expected"),
     [
