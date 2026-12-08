@@ -163,8 +163,9 @@ def test_fa_quant_decision_stays_with_each_owner(monkeypatch, quantized):
     impl.dtype = torch.int8
     layer = _make_owner(impl, AscendMLABackend)
     spec = _get_owner_spec(monkeypatch, layer)
-    assert spec.head_size == (640 if quantized else 576)
+    assert spec.head_size == 576
     assert spec.dtype == (torch.int8 if quantized else torch.bfloat16)
+    assert spec.state_content_bytes == (640 if quantized else None)
     assert spec.page_size_bytes == 128 * (640 if quantized else 1152)
     if quantized:
         assert spec.cache_dtype_str is None
@@ -192,6 +193,9 @@ def test_quantized_draft_spec_uses_its_own_rope_dtype(monkeypatch):
 
     assert spec.dtype == torch.float8_e4m3fn
     assert spec.rope_dtype == torch.float16
+    assert spec.head_size == 576
+    assert spec.state_content_bytes == 640
+    assert spec.page_size_bytes == 128 * 640
 
 
 def test_quant_flashmla_keeps_one_storage_dtype(monkeypatch):

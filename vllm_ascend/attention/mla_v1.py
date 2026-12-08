@@ -298,6 +298,10 @@ class AscendMLAAttention(MLAAttention):
             if (is_draft or self.is_draft_layer) and draft_config is not None:
                 model_config = draft_config
             rope_dtype = model_config.dtype
+            head_size = self.kv_lora_rank + self.qk_rope_head_dim
+            values["state_content_bytes"] = (
+                self.kv_lora_rank * get_dtype_size(dtype) + self.qk_rope_head_dim * get_dtype_size(rope_dtype)
+            )
 
         # Preserve upstream metadata and apply all owner fields together.
         # Reuse the physical packing selected by the execution implementation.

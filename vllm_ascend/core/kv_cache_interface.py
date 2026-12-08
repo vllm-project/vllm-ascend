@@ -276,11 +276,10 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
 
     @property
     def real_page_size_bytes(self) -> int:
-        return (
-            self.num_states
-            * self.num_kv_heads
-            * (self.head_size * get_dtype_size(self.dtype) + self.scale_dim * get_dtype_size(self.scale_dtype))
-        )
+        content_bytes = self.head_size * get_dtype_size(self.dtype)
+        if self.rope_dtype is not None and self.state_content_bytes is not None:
+            content_bytes = self.state_content_bytes
+        return self.num_states * self.num_kv_heads * (content_bytes + self.scale_dim * get_dtype_size(self.scale_dtype))
 
     @property
     def unpadded_page_size_bytes(self) -> int:
