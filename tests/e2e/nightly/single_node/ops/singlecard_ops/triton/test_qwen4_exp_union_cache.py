@@ -100,8 +100,19 @@ def test_shared_prefix_union_matches_distinct_page_reference():
     indices[:, 511] = (positions + 1) // 4 - 1
     prepared = prepare_qsa_union_batches(plan, positions + 1, lengths, table)
     layout = prepare_union_layout(
-        pool, slots, indices, positions, lengths, owners, table, prepared, None,
-        step_layouts={}, active_table_cols=128, superset_page_budget_ok=True, packed_prefill=True,
+        pool,
+        slots,
+        indices,
+        positions,
+        lengths,
+        owners,
+        table,
+        prepared,
+        None,
+        step_layouts={},
+        active_table_cols=128,
+        superset_page_budget_ok=True,
+        packed_prefill=True,
     )
     assert layout.pages.numel() == 188
     assert layout.restore_indices.numel() == 172
@@ -126,10 +137,26 @@ def test_shared_prefix_union_matches_distinct_page_reference():
     query = torch.randn(rows, 12, dim, dtype=torch.bfloat16).npu()
     reference_plan = prepare_qsa_union_batches(plan, positions + 1, lengths, reference_table)
     expected_output = dispatch_qsa_attention(
-        query, reference[0].npu(), reference[1].npu(), indices, reference_table,
-        owners, positions, lengths, torch.empty_like(query), reference_plan,
+        query,
+        reference[0].npu(),
+        reference[1].npu(),
+        indices,
+        reference_table,
+        owners,
+        positions,
+        lengths,
+        torch.empty_like(query),
+        reference_plan,
     )
     actual_output = dispatch_qsa_attention(
-        query, *actual, indices, layout.block_table, owners, positions, lengths, torch.empty_like(query), layout.request_plan
+        query,
+        *actual,
+        indices,
+        layout.block_table,
+        owners,
+        positions,
+        lengths,
+        torch.empty_like(query),
+        layout.request_plan,
     )
     torch.testing.assert_close(actual_output, expected_output, rtol=0, atol=0)

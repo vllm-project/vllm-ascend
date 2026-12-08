@@ -834,8 +834,8 @@ def test_packed_qsa_dispatch_consumes_prepared_request_metadata(monkeypatch):
         slot_mapping=torch.arange(5),
         is_prefilling=torch.zeros(2, dtype=torch.bool),
     )
-    builder = qsa.AscendQSAMetadataBuilder.__new__(qsa.AscendQSAMetadataBuilder)
-    builder.kv_cache_spec = None
+    config = SimpleNamespace(attention_config=SimpleNamespace(hisparse_config=None))
+    builder = qsa.AscendQSAMetadataBuilder(None, ["main"], config, torch.device("cpu"))
     main = builder.build(0, common)
     raw = SimpleNamespace(
         token_to_req=torch.tensor([0, 0, 0, 1, 1]),

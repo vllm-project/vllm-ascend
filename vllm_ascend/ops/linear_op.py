@@ -42,7 +42,11 @@ import torch
 import torch.distributed as dist
 import torch_npu
 from torch.nn.parameter import Parameter
-from vllm.distributed import split_tensor_along_last_dim, tensor_model_parallel_all_gather, tensor_model_parallel_all_reduce
+from vllm.distributed import (
+    split_tensor_along_last_dim,
+    tensor_model_parallel_all_gather,
+    tensor_model_parallel_all_reduce,
+)
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import logger
@@ -61,7 +65,6 @@ from vllm_ascend.utils import (
     shared_expert_dp_enabled,
     shared_expert_tp_enable,
 )
-
 
 PrequantizedInput = tuple[torch.Tensor, torch.Tensor] | PreparedLinearInput
 
