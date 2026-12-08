@@ -70,6 +70,18 @@ def test_reset_keeps_previous_prefetch_gate(fake_npu):
     assert not current_gate.wait(timeout=0)
 
 
+def test_reset_reuses_existing_prefetch_gate(fake_npu):
+    load_gate = attention_fence.AttentionLoadGate()
+    assert attention_fence.reset_attention_load_gate(load_gate) is load_gate
+
+    load_gate.record()
+    attention_fence.record_attention_load_kv()
+
+    assert attention_fence.get_attention_load_gate() is load_gate
+    assert load_gate.wait(timeout=0)
+    assert len(fake_npu) == 1
+
+
 @pytest.mark.parametrize("route", ["unrelated", "direct", "multi_connector"])
 def test_connector_wait_opens_only_ascend_store_prefetch_gate(route):
     source = Path(__file__).resolve().parents[3] / "vllm_ascend/attention/utils.py"

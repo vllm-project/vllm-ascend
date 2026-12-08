@@ -20,6 +20,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.session_tr
     LayerwiseSessionTracker,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import KVTransferThread
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.load_completion import abort_npu_load_protocol
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
     LayerBatchReqMeta,
     LayerBlockRange,
@@ -824,7 +825,7 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         dcp_size: int,
         page_size_bytes: int,
         ready_event: threading.Event,
-        layer_load_finished_events: list[threading.Event],
+        layer_load_finished_events: list[threading.Event] | None,
         layer_save_finished_events: list[threading.Event],
         sync_save_events: list[torch.npu.Event],
         num_layers: int,
@@ -857,6 +858,7 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         self._load_session_lock = load_session_lock or threading.Lock()
         self._active_load_indices: set[int] | None = None
         self._group_load_indices: dict[int, tuple[SharedBlockData, set[int] | None]] = {}
+        self._async_load_error: Exception | None = None
         self.group_builders: list[LayerBatchBuilder] | None = group_builders
         if group_builders is not None:
             self.layer_batch_builder = group_builders[0]
@@ -962,6 +964,7 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         return True
 
     def _handle_range_layer_task(self, data: LayerLoadTask) -> None:
+        assert self.layer_load_finished_events is not None
         layer_id = data.layer_id
         try:
             if data.compute_boundary is not None:
@@ -1006,6 +1009,9 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
     def _handle_request(  # type: ignore[override]
         self, data: LayerLoadTask
     ):
+        if data.completion is not None:
+            self._handle_npu_load_request(data)
+            return
         if data.transfer_tasks and data.transfer_tasks[0].use_key_major_ranges:
             self._handle_range_layer_task(data)
             return
@@ -1017,8 +1023,48 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
             self._fatal_error = exc
             raise
         finally:
+            assert self.layer_load_finished_events is not None
             self.layer_load_finished_events[data.layer_id].set()
             self.request_queue.task_done()
+
+    def _handle_npu_load_request(self, data: LayerLoadTask) -> None:
+        """Complete a dense GVA load without a model-thread completion wait.
+
+        Ordinary GET failures use the existing invalid-block/recompute policy.
+        Unexpected GET exceptions are surfaced at the step fence, after
+        releasing every queued consumer. Keep this thread alive to service
+        their waits. Event protocol errors instead terminate the worker.
+        Hybrid state and reused buffers must retain their fail-before-compute
+        path and never submit tasks with this completion protocol.
+        """
+        try:
+            assert data.completion is not None
+            assert data.load_gate is not None
+            try:
+                if not self._copy_gva_layers(data):
+                    self.load_disabled.set()
+                    self._mark_failed_requests([br.request for task in data.transfer_tasks for br in task.block_ranges])
+            except Exception as exc:
+                self._async_load_error = self._async_load_error or exc
+                self.load_disabled.set()
+                self.save_disabled.set()
+                self._mark_invalid_transfer_task_blocks(data.transfer_tasks)
+                self._mark_failed_requests([br.request for task in data.transfer_tasks for br in task.block_ranges])
+                logger.exception("Layerwise GET failed; releasing dense consumers before reporting the step error")
+            data.completion.record()
+            # ExternalEvent is a reusable signal, not a completion counter.
+            # Do not let the next record overtake this wait's automatic reset.
+            self._wait_for_event(data.load_gate)
+        except Exception:
+            # In particular, record/acknowledgement failures cannot use the
+            # deferred GET-error path: consumers may already wait on the NPU.
+            abort_npu_load_protocol("producer record/acknowledgement wait")
+        finally:
+            self.request_queue.task_done()
+
+    def raise_if_async_load_failed(self) -> None:
+        if self._async_load_error is not None:
+            raise RuntimeError("Layerwise asynchronous GET failed") from self._async_load_error
 
     def _copy_gva_layers(self, data: LayerLoadTask) -> bool:
         # Layerwise threads only run when the worker-side
@@ -1037,7 +1083,7 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         if len(transfer_tasks) == 0:
             if self.external_slot_release_waiter is not None:
                 self.external_slot_release_waiter(layer_id)
-            assert not self.layer_load_finished_events[layer_id].is_set()
+            assert self.layer_load_finished_events is None or not self.layer_load_finished_events[layer_id].is_set()
             logger.debug("Layer load event set: layer %d", layer_id)
             return True
 
@@ -1062,11 +1108,13 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         if not task_metas:
             if self.external_slot_release_waiter is not None:
                 self.external_slot_release_waiter(layer_id)
-            assert not self.layer_load_finished_events[layer_id].is_set()
+            assert self.layer_load_finished_events is None or not self.layer_load_finished_events[layer_id].is_set()
             logger.debug("Layer load event set: layer %d", layer_id)
             return True
 
-        if load_gate is not None:
+        # Completion tasks use their gate after GET, when the compute stream
+        # has consumed the signal. Waiting here would form a circular wait.
+        if load_gate is not None and data.completion is None:
             if not self._wait_for_event(load_gate):
                 return False
 
@@ -1105,7 +1153,9 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
             for req_id in all_req_ids:
                 if req_id in last_chunk_req_ids:
                     self.set_finished_request(req_id)
-        assert not self.layer_load_finished_events[layer_id].is_set(), f"thread: {layer_id} load failed "
+        assert self.layer_load_finished_events is None or not self.layer_load_finished_events[layer_id].is_set(), (
+            f"thread: {layer_id} load failed "
+        )
         logger.debug("Layer load event set: layer %d", layer_id)
         # transfer_tasks aliases KVPoolWorker.layer_load_tasks[layer_id]. Do
         # not mutate the worker-owned list from this asynchronous thread. The
