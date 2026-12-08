@@ -1,6 +1,8 @@
 # Source: https://github.com/vllm-project/vllm/blob/52a65d7b19e9e3ad86bf1e3b6954e4e11eeec7da/recipes/models/Qwen/Qwen3.6-35B-A3B.yaml
 # Extracted with vllm-project/recipes@b08ad73889f9e33319d8ac9c887dec6a0975c55d.
 meta:
+  default_variant:
+    ascend_910b: ascend_w8a8_a2
   date_updated: 2026-11-20
   hardware:
     ascend_910b: verified
