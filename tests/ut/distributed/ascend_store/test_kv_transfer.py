@@ -2141,3 +2141,40 @@ def test_bulk_get_validates_every_location_before_issuing_reads():
             store, ["valid", "invalid"], [[100], [200]], [[8], [8]], memory_locations=[MemoryLocation.DEVICE, "host"]
         )
     store.get.assert_not_called()
+
+
+@pytest.mark.parametrize("host_group", [False, True])
+def test_consumer_get_splits_sparse_group_by_actual_pp_owners(host_group):
+    db = ChunkedTokenDatabase([KeyMetadata("m", 0, 0, 0)], [16], [12, 13, 13, 10])
+    db.set_group_buffers(
+        {0: [1000, 2000, 3000]},
+        {0: [16, 32, 48]},
+        group_layer_cache_entry_offsets={0: [0, 1, 3]},
+        group_physical_layer_indices={0: [3, 38]},
+    )
+    store = MagicMock(spec=MemcacheBackend)
+    store.get.return_value = [0, 0]
+    thread = KVCacheStoreRecvingThread(
+        store,
+        db,
+        16,
+        tp_rank=0,
+        host_memory_group_ids=frozenset({0}) if host_group else frozenset(),
+    )
+    thread.worker = SimpleNamespace(kv_role="kv_consumer", tp_mismatch=False)
+    request = ReqMeta(
+        req_id="pp-consumer",
+        token_len_chunk=16,
+        block_ids=[0],
+        block_hashes=[b"h0"],
+        load_spec=LoadSpec(0, 16, can_load=True, token_len=16),
+    )
+    thread.request_queue.put(request)
+    thread._handle_request(request)
+    keys, addresses, sizes = store.get.call_args.args
+    assert len(keys) == 2
+    assert "@pp_rank:0" in keys[0] and "@pp_rank:3" in keys[1]
+    assert addresses == [[1000], [2000, 3000]]
+    assert sizes == [[16], [32, 48]]
+    assert thread.request_queue.unfinished_tasks == 0
+    assert thread._invalid_block_ids == set()

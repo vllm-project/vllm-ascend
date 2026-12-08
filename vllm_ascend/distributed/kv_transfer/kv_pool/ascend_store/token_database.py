@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Sequence
 from itertools import compress
-from typing import Any
+from typing import Any, NamedTuple
 
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_utils import BlockHash, BlockHashList
@@ -16,6 +16,18 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
     block_hash_to_str,
     get_block_hashes,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pp_partition import (
+    PPTransferAddresses,
+    cache_entry_layer_ids,
+    layer_pp_rank,
+    replace_pp_rank,
+)
+
+
+class _FullBlockLayout(NamedTuple):
+    descriptors: tuple[tuple[int, int], ...]
+    sizes: tuple[int, ...]
+    layer_ids: tuple[int, ...] | None
 
 
 class ChunkedTokenDatabase:
@@ -36,6 +48,8 @@ class ChunkedTokenDatabase:
         self.group_block_stride: dict[int, list[int]] = {}
         self.group_layer_cache_entry_offsets: dict[int, list[int]] = {}
         self.group_cache_entry_segments: dict[int, list[tuple[int, int]]] = {}
+        self.group_physical_layer_indices: dict[int, list[int]] = {}
+        self._entry_layer_indices: dict[int, tuple[int, ...]] = {}
         self.group_cache_families: dict[str, dict[int, str]] = {
             "kv": {},
             "state": {},
@@ -50,7 +64,7 @@ class ChunkedTokenDatabase:
         self.cache_coordinator: Any | None = None
         # Whole-block layout snapshot published by set_group_buffers; transfer
         # threads read it without locks and keep the old view on re-register.
-        self._full_block_layouts: dict[int, tuple[tuple[tuple[int, int], ...], tuple[int, ...]]] = {}
+        self._full_block_layouts: dict[int, _FullBlockLayout] = {}
 
     def _get_key_prefix(
         self,
@@ -156,6 +170,7 @@ class ChunkedTokenDatabase:
         group_num_layers: dict[int, int] | None = None,
         group_layer_cache_entry_offsets: dict[int, list[int]] | None = None,
         group_cache_entry_segments: dict[int, list[tuple[int, int]]] | None = None,
+        group_physical_layer_indices: dict[int, list[int]] | None = None,
     ) -> None:
         if cache_role == "state":
             # Keep the interface for future explicit state groups, but this
@@ -164,7 +179,10 @@ class ChunkedTokenDatabase:
         else:
             strides_by_group = group_block_stride or {}
             segments_by_group = group_cache_entry_segments or {}
-            layouts: dict[int, tuple[tuple[tuple[int, int], ...], tuple[int, ...]]] = {}
+            layouts: dict[int, _FullBlockLayout] = {}
+            entry_layers = {}
+            physical_layers = group_physical_layer_indices or {}
+            offsets_by_group = group_layer_cache_entry_offsets or {}
             for group_id, addresses in group_kv_caches_base_addr.items():
                 if group_id not in group_block_len:
                     continue
@@ -174,6 +192,13 @@ class ChunkedTokenDatabase:
                 group_block_size = self.get_block_size(group_id)
                 descriptors: list[tuple[int, int]] = []
                 sizes: list[int] = []
+                owners: list[int] = []
+                if group_id in physical_layers:
+                    entry_layers[group_id] = cache_entry_layer_ids(
+                        physical_layers[group_id],
+                        offsets_by_group[group_id],
+                        len(addresses),
+                    )
                 if lengths:
                     for index, base_addr in enumerate(addresses):
                         segment_index, segment_count = segments[index] if segments else (0, 1)
@@ -185,13 +210,21 @@ class ChunkedTokenDatabase:
                         overlap = min(segment_tokens, group_block_size - segment_start)
                         descriptors.append((base_addr, strides[entry]))
                         sizes.append(lengths[entry] * overlap // segment_tokens)
-                layouts[group_id] = (tuple(descriptors), tuple(sizes))
+                        if group_id in entry_layers:
+                            owners.append(entry_layers[group_id][index])
+                layouts[group_id] = _FullBlockLayout(
+                    tuple(descriptors),
+                    tuple(sizes),
+                    tuple(owners) if group_id in entry_layers else None,
+                )
 
             self.group_kv_caches_base_addr = group_kv_caches_base_addr
             self.group_block_len = group_block_len
             self.group_block_stride = strides_by_group
             self.group_layer_cache_entry_offsets = group_layer_cache_entry_offsets or {}
             self.group_cache_entry_segments = segments_by_group
+            self.group_physical_layer_indices = physical_layers
+            self._entry_layer_indices = entry_layers
             # Publish the completed snapshot once. Transfer threads only read it.
             self._full_block_layouts = layouts
         if group_cache_families is not None:
@@ -227,14 +260,19 @@ class ChunkedTokenDatabase:
         start_in_block = start - block_start
         end_in_block = end - block_start
         if start_in_block == 0 and end_in_block == group_block_size:
-            descriptors, sizes = self._full_block_layouts[kv_cache_group_id]
-            return [base + block_id * stride for base, stride in descriptors], list(sizes), block_id
+            layout = self._full_block_layouts[kv_cache_group_id]
+            addresses = [base + block_id * stride for base, stride in layout.descriptors]
+            if layout.layer_ids is not None:
+                addresses = PPTransferAddresses(addresses, layout.layer_ids)
+            return addresses, list(layout.sizes), block_id
 
         group_addrs, group_block_len, group_block_stride = self._get_group_buffers(kv_cache_group_id, cache_role)
         length = len(group_block_len)
         if length == 0:
             return addr_list, size_list, block_id
         segments = self.group_cache_entry_segments.get(kv_cache_group_id)
+        layer_ids = self._entry_layer_indices.get(kv_cache_group_id)
+        selected_layers = []
         for index, base_addr in enumerate(group_addrs):
             segment_index, segment_count = segments[index] if segments else (0, 1)
             segment_tokens = group_block_size // segment_count
@@ -250,6 +288,10 @@ class ChunkedTokenDatabase:
             addr = base_addr + block_id * block_stride + byte_start
             addr_list.append(addr)
             size_list.append(byte_end - byte_start)
+            if layer_ids is not None:
+                selected_layers.append(layer_ids[index])
+        if layer_ids is not None:
+            addr_list = PPTransferAddresses(addr_list, selected_layers)
         return addr_list, size_list, block_id
 
     def prepare_value_layer(
@@ -464,6 +506,42 @@ class ChunkedTokenDatabase:
         if self.partitions is None or len(self.partitions) == 1:
             return key, addr, size
 
+        if len(key) != len(addr) or len(key) != len(size):
+            raise ValueError("Pool keys, addresses and sizes must have matching batch lengths")
+        physical_layers = self.group_physical_layer_indices.get(kv_cache_group_id)
+        if cache_role == "kv" and physical_layers is not None:
+            new_key, new_addr, new_size = [], [], []
+            for pool_key, addresses, sizes in zip(key, addr, size):
+                if len(addresses) != len(sizes):
+                    raise ValueError("Pool address and byte-size counts must match")
+                owners = getattr(addresses, "layer_ids", None)
+                if not addresses:
+                    # Lookup expansion uses empty descriptor lists, but must
+                    # ask only ranks that actually own this global cache group.
+                    ranks = sorted({layer_pp_rank(layer, self.partitions) for layer in physical_layers})
+                    for rank in ranks:
+                        new_key.append(replace_pp_rank(pool_key, rank))
+                        new_addr.append([])
+                        new_size.append([])
+                    continue
+                if owners is None:
+                    layout = self._full_block_layouts[kv_cache_group_id]
+                    if len(addresses) != len(layout.descriptors):
+                        raise ValueError("Partial PP transfers must retain physical descriptor ownership")
+                    owners = layout.layer_ids
+                if owners is None or len(owners) != len(addresses):
+                    raise ValueError("Missing PP cache descriptor ownership")
+                stage_entries: dict[int, list[int]] = {}
+                for index, layer in enumerate(owners):
+                    stage_entries.setdefault(layer_pp_rank(layer, self.partitions), []).append(index)
+                for rank, indices in sorted(stage_entries.items()):
+                    new_key.append(replace_pp_rank(pool_key, rank))
+                    new_addr.append([addresses[index] for index in indices])
+                    new_size.append([sizes[index] for index in indices])
+            return new_key, new_addr, new_size
+
+        if len(set(self.partitions)) > 1:
+            raise ValueError("Nonuniform PP requires actual cache-group layer ownership metadata")
         new_key = []
         new_addr = []
         new_size = []

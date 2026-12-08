@@ -13,12 +13,16 @@ from vllm.distributed.kv_events import BlockStored
 from vllm.logger import logger
 from vllm.v1.core.kv_cache_utils import maybe_convert_block_hash
 
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import AttentionLoadGate
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
+    AttentionLoadGate,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
     Backend,
     require_aligned_batch_results,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import MemoryLocation
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
+    MemoryLocation,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import ReqMeta
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
     block_hash_to_str,
@@ -1229,14 +1233,26 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
                         kv_cache_group_id=group_id,
                         block_id=block_id,
                     )
-                    key_list.append(key)
-                    addr_list.append(addr)
-                    size_list.append(size)
-                    block_id_list.append(block_id)
+                    partitions = getattr(self.token_database, "partitions", None)
+                    if (
+                        getattr(self.worker, "kv_role", None) == "kv_consumer"
+                        and partitions is not None
+                        and len(partitions) > 1
+                    ):
+                        chunk_keys, chunk_addrs, chunk_sizes = self._decode_adaptor_prefill_pp(
+                            [key], [addr], [size], kv_cache_group_id=group_id
+                        )
+                    else:
+                        chunk_keys, chunk_addrs, chunk_sizes = [key], [addr], [size]
+                    key_list.extend(chunk_keys)
+                    addr_list.extend(chunk_addrs)
+                    size_list.extend(chunk_sizes)
+                    block_id_list.extend([block_id] * len(chunk_keys))
                     if memory_locations is not None:
-                        memory_locations.append(
+                        location = (
                             MemoryLocation.HOST if group_id in self.host_memory_group_ids else MemoryLocation.DEVICE
                         )
+                        memory_locations.extend([location] * len(chunk_keys))
             if not key_list:
                 self.set_finished_request(req_id)
                 return

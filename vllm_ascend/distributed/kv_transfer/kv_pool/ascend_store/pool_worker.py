@@ -36,7 +36,10 @@ from vllm_ascend.core.kv_cache_placement import map_kvpp_layers_to_owners
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     backend_map,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import DEVICE_BUFFER_ALIGNMENT, BufferDescriptor
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
+    DEVICE_BUFFER_ALIGNMENT,
+    BufferDescriptor,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import (
     get_group_cache_family,
     get_sharded_mamba_group_ids,
@@ -86,6 +89,11 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
     block_hash_to_bytes,
     block_hash_to_str,
     get_block_hashes,
+)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pp_partition import (
+    layer_pp_rank,
+    pp_pool_namespace,
+    resolve_pp_partitions,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.token_database import (
     ChunkedTokenDatabase,
@@ -374,27 +382,31 @@ class BaseKVPoolWorker(ABC):
 
     def _init_metadata(self, model_config, vllm_config, extra_config) -> None:
         partitions = None
-        if self.kv_role == "kv_consumer" and self.can_put:
-            num_hidden_layers = model_config.hf_text_config.num_hidden_layers
-            partition_list_str = extra_config.get("prefill_pp_layer_partition", None)
-            prefill_pp_size = int(extra_config.get("prefill_pp_size", 1))
-
-            if partition_list_str is not None:
-                try:
-                    partitions = [int(layer) for layer in partition_list_str.split(",")]
-                except ValueError as err:
-                    raise ValueError("Invalid partition string: {}".format(partition_list_str)) from err
-                if len(partitions) != prefill_pp_size:
-                    raise ValueError(f"{len(partitions)=} does not match {prefill_pp_size=}.")
-                if sum(partitions) != num_hidden_layers:
-                    raise ValueError(f"{sum(partitions)=} does not match {num_hidden_layers=}.")
-            else:
-                layers_per_partition = num_hidden_layers // prefill_pp_size
-                partitions = [layers_per_partition for _ in range(prefill_pp_size)]
-
-                if remaining_layers := num_hidden_layers % prefill_pp_size:
-                    for i in range(2, remaining_layers + 2):
-                        partitions[-i] += 1
+        local_pp_size = getattr(self, "pp_size", 1)
+        pool_partitions = None
+        num_hidden_layers = getattr(self, "total_layers", None)
+        if self.kv_role == "kv_consumer":
+            prefill_pp_size = int(extra_config.get("prefill_pp_size", local_pp_size))
+            partition_string = extra_config.get("prefill_pp_layer_partition")
+            if partition_string is None and prefill_pp_size == local_pp_size and local_pp_size > 1:
+                partition_string = envs.VLLM_PP_LAYER_PARTITION
+            if prefill_pp_size > 1 or partition_string is not None:
+                pool_partitions = resolve_pp_partitions(
+                    num_hidden_layers
+                    if isinstance(num_hidden_layers, int)
+                    else model_config.hf_text_config.num_hidden_layers,
+                    prefill_pp_size,
+                    partition_string,
+                )
+                partitions = list(pool_partitions)
+        elif local_pp_size > 1:
+            pool_partitions = resolve_pp_partitions(
+                num_hidden_layers
+                if isinstance(num_hidden_layers, int)
+                else model_config.hf_text_config.num_hidden_layers,
+                local_pp_size,
+                envs.VLLM_PP_LAYER_PARTITION,
+            )
 
         pool_key_namespace = build_pool_key_namespace(
             vllm_config,
@@ -403,6 +415,7 @@ class BaseKVPoolWorker(ABC):
             self.cache_transfer_granularity,
             group_sharding=self._hisparse_pcp_group_sharding(),
         )
+        pool_key_namespace = pp_pool_namespace(pool_key_namespace, pool_partitions)
         self.metadata: list[KeyMetadata] = []
         for group_id in range(self.num_kv_cache_groups):
             # the mamba kv_heads is not same with the full attention, can't share the cache data
@@ -421,7 +434,10 @@ class BaseKVPoolWorker(ABC):
             )
 
         self.token_database = ChunkedTokenDatabase(
-            self.metadata, self.grouped_block_size, partitions, hash_block_size=self.hash_block_size
+            self.metadata,
+            self.grouped_block_size,
+            partitions,
+            hash_block_size=self.hash_block_size,
         )
         self.cache_coordinator = self._build_cache_coordinator()
         self.token_database.cache_coordinator = self.cache_coordinator
@@ -673,10 +689,12 @@ class BaseKVPoolWorker(ABC):
         group_block_strides: list[int] = []
         group_cache_entry_segments: list[tuple[int, int]] = []
         layer_names_by_physical: dict[int, list[str]] = {}
+        global_physical_indices: dict[int, int] = {}
         num_blocks = self._get_host_num_blocks(layer_names[0]) if layer_names else None
         for layer_name in layer_names:
-            phys = self._extract_physical_layer_index(layer_name)
-            phys = self._global_to_local_layer.get(phys, phys)
+            global_phys = self._extract_physical_layer_index(layer_name)
+            phys = self._global_to_local_layer.get(global_phys, global_phys)
+            global_physical_indices[phys] = global_phys
             layer_names_by_physical.setdefault(phys, []).append(layer_name)
 
         layer_cache_entry_offsets = [0]
@@ -695,7 +713,11 @@ class BaseKVPoolWorker(ABC):
                     else [self._get_cache_transfer_segments(cache, num_blocks=num_blocks) for cache in caches]
                 )
                 for segments in cache_segments:
-                    for segment_index, (base_addr, block_len, block_stride) in enumerate(segments):
+                    for segment_index, (
+                        base_addr,
+                        block_len,
+                        block_stride,
+                    ) in enumerate(segments):
                         group_cache_entry_segments.append((segment_index, len(segments)))
                         group_addrs.append(base_addr)
                         group_block_lens.append(block_len)
@@ -713,6 +735,9 @@ class BaseKVPoolWorker(ABC):
         self.group_block_len[group_id] = group_block_lens
         self.group_block_stride[group_id] = group_block_strides
         self.group_layer_cache_entry_offsets[group_id] = layer_cache_entry_offsets
+        self.group_physical_layer_indices[group_id] = [
+            global_physical_indices[phys] for phys in sorted(layer_names_by_physical)
+        ]
         self.group_cache_entry_segments[group_id] = group_cache_entry_segments
         self.group_num_layers[group_id] = len(layer_names_by_physical)
 
@@ -846,6 +871,7 @@ class BaseKVPoolWorker(ABC):
         self.group_block_len: dict[int, list[int]] = {}
         self.group_block_stride: dict[int, list[int]] = {}
         self.group_layer_cache_entry_offsets: dict[int, list[int]] = {}
+        self.group_physical_layer_indices: dict[int, list[int]] = {}
         self.group_cache_entry_segments: dict[int, list[tuple[int, int]]] = {}
         self.kv_caches = kv_caches
         if self.use_kvpp:
@@ -919,6 +945,7 @@ class BaseKVPoolWorker(ABC):
             group_num_layers=self.group_num_layers,
             group_layer_cache_entry_offsets=self.group_layer_cache_entry_offsets,
             group_cache_entry_segments=self.group_cache_entry_segments,
+            group_physical_layer_indices=self.group_physical_layer_indices,
         )
 
         if self.tp_mismatch:
@@ -1210,6 +1237,12 @@ class BaseKVPoolWorker(ABC):
         # Keep each rank shard's block/layer keys contiguous to match
         # lookup_scheduler()'s [rank_shard][block] result slicing.
         pp_ranks = self._group_pp_ranks[group_id] if self._group_pp_ranks is not None else range(self.pp_size)
+        partitions = getattr(self.token_database, "partitions", None)
+        if self.kv_role == "kv_consumer" and partitions is not None and len(partitions) > 1:
+            layers = self.token_database.group_physical_layer_indices.get(group_id)
+            if layers is None:
+                raise ValueError("Prefill-PP lookup requires physical cache-group ownership")
+            pp_ranks = sorted({layer_pp_rank(layer, partitions) for layer in layers})
         for pp_rank in pp_ranks:
             for dcp_rank in range(self.dcp_size):
                 for head_or_tp_rank in range(num_head_or_tp_ranks):
