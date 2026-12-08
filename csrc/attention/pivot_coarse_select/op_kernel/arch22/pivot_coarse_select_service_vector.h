@@ -34,6 +34,36 @@ constexpr uint32_t EVENTID_V_TO_MTE2_PONG = 1;
 constexpr uint32_t EVENTID_V_TO_MTE2_TMPUB = 2;
 // Use a separate DMA event for the tile staged while the main buffers are merging.
 constexpr uint32_t EVENTID_V_TO_MTE2_LOOKAHEAD = EVENT_ID3;
+// The VECOUT scratch is a single-slot TBuf driven by explicit events: IDs 6 and 7
+// are free in this kernel (the V_MTE2 ring uses 0-3, the cube side 2/3/5). The
+// V_MTE3 wait stays immediate; the MTE3_V hand-back is armed after a copy-out and
+// consumed by the next producer or by FreeEventID, so the copy-out DMA overlaps
+// the surrounding vector work with at most one flag outstanding per ID.
+constexpr uint32_t EVENTID_OUT_V_TO_MTE3 = EVENT_ID6;
+constexpr uint32_t EVENTID_OUT_MTE3_TO_V = EVENT_ID7;
+
+// V finished writing UB -> MTE3 may read it.
+__aicore__ inline void SyncOutVToMte3()
+{
+    SetFlag<HardEvent::V_MTE3>(EVENTID_OUT_V_TO_MTE3);
+    WaitFlag<HardEvent::V_MTE3>(EVENTID_OUT_V_TO_MTE3);
+}
+
+// Hand the buffer to MTE3 after a copy-out and defer the matching wait; the flag is
+// consumed by the next producer of the buffer or by FreeEventID.
+__aicore__ inline void ArmOutMte3ToV(bool &pending)
+{
+    SetFlag<HardEvent::MTE3_V>(EVENTID_OUT_MTE3_TO_V);
+    pending = true;
+}
+
+__aicore__ inline void WaitOutMte3ToV(bool &pending)
+{
+    if (pending) {
+        WaitFlag<HardEvent::MTE3_V>(EVENTID_OUT_MTE3_TO_V);
+        pending = false;
+    }
+}
 
 // 主模板：Q_T必选，W_T可选（默认void），无论W_T传什么，默认weightsType=Q_T
 template<typename Q_T, typename W_T = void>
@@ -95,8 +125,11 @@ protected:
 
 private:
     // ================================Local Buffer区====================================
-    // queue
-    TQue<QuePosition::VECOUT, 1> outQueue_;
+    // Single-slot UB scratch for the stacked sort and copy-out path. Synchronization
+    // is explicit (SyncOutVToMte3 / ArmOutMte3ToV / WaitOutMte3ToV) instead of a
+    // depth-1 TQue, which keeps the event IDs compile-time constants.
+    TBuf<TPosition::VECCALC> outBuf_;
+    bool outMte3Pending_ = false;
 
     // tmp buff for vector
     TBuf<TPosition::VECCALC> sortOutBuf_;
@@ -135,6 +168,19 @@ private:
     LocalTensor<float> globalTopkUb_;
     LocalTensor<float> SortedBasicBlock_;
 
+    // UB views cached as members after InitBuffer; their addresses are fixed, so
+    // reusing them in hot loops is equivalent to calling .Get<T>() on each access.
+    LocalTensor<float> reduceOutUb_;
+    LocalTensor<float> brcUb_;
+    LocalTensor<int64_t> paramUb_;
+    LocalTensor<float> sortedTileUb_;   // Backed by a TBuf only when batchWideMerge is set.
+    LocalTensor<float> lookaheadUb_;    // Backed by a TBuf only when scoreSlots > NATIVE_SCORE_SLOTS.
+    // The four LD-phase UB views are re-allocated and re-cached in InitLDBuffers after pipe->Reset().
+    LocalTensor<float> ldToBeMrgUb_;
+    LocalTensor<float> ldTmpUb_;
+    LocalTensor<float> ldOutValueUb_;
+    LocalTensor<uint32_t> ldOutIdxUb_;
+
     int32_t blockId_ = -1;
     // para for vector
     int32_t groupInner_ = 0;
@@ -164,7 +210,7 @@ __aicore__ inline void PivotCoarseSelectServiceVector<LIT>::InitBuffers(TPipe *p
     outNeedBufSize = reduceCacheSize > outNeedBufSize ? reduceCacheSize : outNeedBufSize;
     virTopK = constInfo_.isSparseCountOver2K ? constInfo_.sparseCount : BASE_TOPK;
 
-    pipe->InitBuffer(outQueue_, 1, outNeedBufSize);                                            // 32KB  extract
+    pipe->InitBuffer(outBuf_, outNeedBufSize);                                                 // 32KB  extract
     // 68KB 在搬运cube核计算得到的结果和weight时，分成两块34KB，用于db；在mrgsort时，用作临时UB
     pipe->InitBuffer(tmpBuf_, (groupInner_ * s2BaseSize_ + s2BaseSize_) * 2 * sizeof(float));
     pipe->InitBuffer(sortOutBuf_, CeilDiv(s1BaseSize_, 2) * virTopK * 2 * sizeof(float));    // 64KB
@@ -186,6 +232,16 @@ __aicore__ inline void PivotCoarseSelectServiceVector<LIT>::InitBuffers(TPipe *p
     tmpUb_ = tmpBuf_.Get<float>();
     globalTopkIndice_ = indexBuf_.Get<int32_t>();
     globalTopkUb_ = sortOutBuf_.Get<float>();
+    // Cache the UB views used by the hot loops once the buffers exist.
+    reduceOutUb_ = reduceOutBuf_.Get<float>();
+    brcUb_ = brcBuf_.Get<float>();
+    paramUb_ = paramBuf_.Get<int64_t>();
+    if (constInfo_.batchWideMerge) {
+        sortedTileUb_ = sortedTileBuf_.Get<float>();
+    }
+    if (constInfo_.scoreSlots > NATIVE_SCORE_SLOTS) {
+        lookaheadUb_ = lookaheadBuf_.Get<float>();
+    }
     if (!constInfo_.isSparseCountOver2K) {
         SortedBasicBlock_ = globalTopkUb_[virTopK * 2 * 2];
     }
@@ -200,15 +256,16 @@ __aicore__ inline void PivotCoarseSelectServiceVector<LIT>::InitBuffers(TPipe *p
     // step3. 初始化vec1ParamGm，是否进行LD的标志位设为-1(needFd=-1)
     // vec1ResIn32Gm = [aic, 2, s1BaseSize_, 16] int32
     // ws清零 [needFd, s2AcSeq, s2Start, s2End, isS2End, bn2idx, s1Idx, ......]
-    LocalTensor<float> tmpBuff = outQueue_.AllocTensor<float>();
+    LocalTensor<float> tmpBuff = outBuf_.Get<float>();
     Duplicate(tmpBuff.template ReinterpretCast<int32_t>(), -1, 2 * (s1BaseSize_ / 2) * paramNum_ * 2);
-    outQueue_.EnQue<float>(tmpBuff);
-    tmpBuff = outQueue_.DeQue<float>();
+    SyncOutVToMte3();
     int64_t wsInfoOffset = (blockId_ / 2) * s1BaseSize_ * 2 * paramNum_ +      // 2个AIV共同地址偏移
                            (blockId_ % 2) * (s1BaseSize_ / 2) * 2 * paramNum_; // 每个AIV的地址偏移，S1方向
     DataCopyPad(vec1ParamGm[wsInfoOffset], tmpBuff.template ReinterpretCast<int64_t>(),
                 {1, static_cast<uint16_t>((s1BaseSize_ / 2) * 2 * paramNum_ * sizeof(int64_t)), 0, 0});
-    outQueue_.FreeTensor(tmpBuff);
+    // Drain in InitBuffers so early-return paths that skip FreeEventID never leak a pending flag.
+    ArmOutMte3ToV(outMte3Pending_);
+    WaitOutMte3ToV(outMte3Pending_);
 }
 
 template <typename LIT>
@@ -219,6 +276,11 @@ __aicore__ inline void PivotCoarseSelectServiceVector<LIT>::InitLDBuffers(TPipe 
     pipe->InitBuffer(ldTmpBuf_, 2 * BASE_TOPK * mrgListNum_ * sizeof(float));     // 2：value + index
     pipe->InitBuffer(ldOutValueBuf_, BASE_TOPK * sizeof(float));
     pipe->InitBuffer(ldOutIdxBuf_, BASE_TOPK * sizeof(int32_t));
+    // pipe->Reset() reallocates UB, so the views must be refreshed here.
+    ldToBeMrgUb_ = ldToBeMrgBuf_.Get<float>();
+    ldTmpUb_ = ldTmpBuf_.Get<float>();
+    ldOutValueUb_ = ldOutValueBuf_.Get<float>();
+    ldOutIdxUb_ = ldOutIdxBuf_.Get<uint32_t>();
 }
 
 template <typename LIT>
@@ -269,6 +331,7 @@ __aicore__ inline void PivotCoarseSelectServiceVector<LIT>::AllocEventID()
 template <typename LIT>
 __aicore__ inline void PivotCoarseSelectServiceVector<LIT>::FreeEventID()
 {
+    WaitOutMte3ToV(outMte3Pending_);
     WaitFlag<HardEvent::V_MTE2>(EVENTID_V_TO_MTE2_PING);
     WaitFlag<HardEvent::V_MTE2>(EVENTID_V_TO_MTE2_PONG);
     WaitFlag<HardEvent::V_MTE2>(EVENTID_V_TO_MTE2_TMPUB);
@@ -281,13 +344,13 @@ template <typename LIT>
 __aicore__ inline void PivotCoarseSelectServiceVector<LIT>::CleanInvalidOutput(int64_t invalidS1offset)
 {
     // init -1 and copy to output
-    LocalTensor<float> valueULocal = outQueue_.AllocTensor<float>();
+    LocalTensor<float> valueULocal = outBuf_.Get<float>();
     LocalTensor<int32_t> idxULocal1 = valueULocal.template ReinterpretCast<int32_t>();
+    WaitOutMte3ToV(outMte3Pending_);
     Duplicate(idxULocal1, constInfo_.INVALID_IDX, constInfo_.sparseCount);
-    outQueue_.EnQue<float>(valueULocal);
-    valueULocal = outQueue_.DeQue<float>();
+    SyncOutVToMte3();
     PivotCoarseSelectVec::CopyOut(indiceOutGm[invalidS1offset], idxULocal1, constInfo_.sparseCount);
-    outQueue_.FreeTensor(valueULocal);
+    ArmOutMte3ToV(outMte3Pending_);
 
     if (constInfo_.returnValue) {
         uint16_t negInf = 0;
@@ -296,14 +359,15 @@ __aicore__ inline void PivotCoarseSelectServiceVector<LIT>::CleanInvalidOutput(i
         } else {
             negInf = 0xFF80;
         }
-        LocalTensor<uint16_t> valueULocal = outQueue_.AllocTensor<uint16_t>();
+        LocalTensor<uint16_t> valueULocal = outBuf_.Get<uint16_t>();
+        // The buffer is rewritten here after the idx copy-out; wait for that DMA first.
+        WaitOutMte3ToV(outMte3Pending_);
         Duplicate(valueULocal, negInf, constInfo_.sparseCount);
-        outQueue_.EnQue<uint16_t>(valueULocal);
-        valueULocal = outQueue_.DeQue<uint16_t>();
+        SyncOutVToMte3();
         GlobalTensor<uint16_t> valueOutGmTmp;
         valueOutGmTmp.SetGlobalBuffer((__gm__ uint16_t *)valueOutGm.GetPhyAddr());
         PivotCoarseSelectVec::CopyOut(valueOutGmTmp[invalidS1offset], valueULocal, constInfo_.sparseCount);
-        outQueue_.FreeTensor(valueULocal);
+        ArmOutMte3ToV(outMte3Pending_);
     }
 }
 
@@ -314,7 +378,9 @@ __aicore__ inline void PivotCoarseSelectServiceVector<LIT>::LoadScaleTile(int32_
 {
     const int32_t count = Min(groupInner_, gSize_ - headTile * groupInner_);
     const int32_t slot = LOOKAHEAD ? EVENTID_V_TO_MTE2_LOOKAHEAD : headTile % 2;
-    auto tile = LOOKAHEAD ? lookaheadBuf_.Get<float>() :
+    // lookaheadUb_ exists only when scoreSlots > NATIVE_SCORE_SLOTS, and the LOOKAHEAD
+    // branch is instantiated only by the paired-rows path, which guarantees that condition.
+    auto tile = LOOKAHEAD ? lookaheadUb_ :
         tmpUb_[slot * (groupInner_ * s2BaseSize_ + s2BaseSize_)];
     auto weight = tile[count * s2BaseSize_].template ReinterpretCast<W_T>();
     if constexpr (!IsSameType<W_T, float>::value) {
@@ -346,7 +412,7 @@ __aicore__ inline void PivotCoarseSelectServiceVector<LIT>::AccumulateWideTile(
     const LocalTensor<float> &scores, const LocalTensor<uint32_t> &ids,
     LocalTensor<float> &sortScratch, bool lastTile)
 {
-    auto tileRuns = sortedTileBuf_.Get<float>();
+    auto tileRuns = sortedTileUb_;
     const uint32_t tilePairs = s2BaseSize_ * PivotCoarseSelectVec::VALUE_AND_INDEX_NUM;
     Sort<float, true>(tileRuns[pendingTiles_ * tilePairs], scores, ids, sortScratch, s2BaseSize_ / SORT_ELEMENTS_PER_REPEAT);
     PipeBarrier<PIPE_V>();
@@ -445,8 +511,10 @@ __aicore__ inline bool PivotCoarseSelectServiceVector<LIT>::ProcessVec(const Piv
         // attenMask true场景
         cuRealAcSeq = info.actS2Size - (info.actS1Size - cuS1BeginIdxPerAiv);
     }
-    LocalTensor<float> reduceOutBuff = reduceOutBuf_.Get<float>();
-    LocalTensor<float> brcBuf = brcBuf_.Get<float>();
+    LocalTensor<float> reduceOutBuff = reduceOutUb_;
+    LocalTensor<float> brcBuf = brcUb_;
+    // The outBuf_ view is invariant across the S1 loop, so hoist it out of the loop.
+    LocalTensor<float> outBufUb = outBuf_.Get<float>();
     // LD输出S1方向偏移，保证2个Vector输出的内容连续
     uint32_t ldS1Offset = (blockId_ % 2 == 0) ? s1BaseSize_ / 2 - cuS1ProcNumPerAiv : 0;
     for (int innerS1Idx = 0; innerS1Idx < cuS1ProcNumPerAiv; innerS1Idx++) {
@@ -465,7 +533,9 @@ __aicore__ inline bool PivotCoarseSelectServiceVector<LIT>::ProcessVec(const Piv
             int32_t mmUbStride = (cuS2LenVecAlign - info.actualSingleProcessSInnerSizeAlign) / B32_BLOCK_ALIGN_NUM;
             LocalTensor<float> reduceOutInner = reduceOutBuff[s2BaseSize_];
             PipeBarrier<PIPE_V>();
-            LocalTensor<float> reduceCacheBuf = outQueue_.AllocTensor<float>();
+            // V is about to reuse the copy-out buffer; finish any outstanding MTE3 read.
+            WaitOutMte3ToV(outMte3Pending_);
+            LocalTensor<float> reduceCacheBuf = outBufUb;
             if (constInfo_.isSparseCountOver2K) {
                 WaitFlag<HardEvent::V_MTE2>(EVENTID_V_TO_MTE2_TMPUB);
             }
@@ -479,7 +549,7 @@ __aicore__ inline bool PivotCoarseSelectServiceVector<LIT>::ProcessVec(const Piv
                 const int32_t count = Min(groupInner_, gSize_ - headTile * groupInner_);
                 const bool useLookahead = PREFETCH_SCORES && prefetched && headTile == 0;
                 const int32_t slot = useLookahead ? EVENTID_V_TO_MTE2_LOOKAHEAD : headTile % 2;
-                auto tile = useLookahead ? lookaheadBuf_.Get<float>() :
+                auto tile = useLookahead ? lookaheadUb_ :
                     tmpUb_[slot * (groupInner_ * s2BaseSize_ + s2BaseSize_)];
                 auto fp32Weight = tile[count * s2BaseSize_];
                 auto weight = fp32Weight.template ReinterpretCast<W_T>();
@@ -516,7 +586,6 @@ __aicore__ inline bool PivotCoarseSelectServiceVector<LIT>::ProcessVec(const Piv
             int32_t gRedCnt = groupInner_ > gSize_ ? gSize_ : groupInner_;
             bool isS2End = cuBaseS2Idx + s2BaseSize_ >= cuRealAcSeq;
             PivotCoarseSelectVec::DoReduce(reduceCacheBuf[REDUCE_BANK_CONFLICT_NUM], reduceOutInner, gRedCnt, s2BaseSize_);
-            outQueue_.FreeTensor(reduceCacheBuf);
 
             const bool fullWideTile = fastWide && cuS2Len == s2BaseSize_;
             auto sortScoreUb = fullWideTile ? reduceOutInner : reduceOutBuff;
@@ -535,7 +604,7 @@ __aicore__ inline bool PivotCoarseSelectServiceVector<LIT>::ProcessVec(const Piv
             Adds(sortIndiceUbInt, globalTopkIndice_, static_cast<int32_t>(cuBaseS2Idx), cuS2Len);
             PipeBarrier<PIPE_V>();
 
-            LocalTensor<float> tmpSortBuf = outQueue_.AllocTensor<float>();
+            LocalTensor<float> tmpSortBuf = outBufUb;
             if (constInfo_.batchWideMerge) {
                 AccumulateWideTile(sortScoreUb, sortIndiceUbInt.template ReinterpretCast<uint32_t>(),
                     tmpSortBuf, isS2End || (info.splitS2Aiv ? info.isLastAivLoop : info.isLastS2InnerLoop));
@@ -580,7 +649,6 @@ __aicore__ inline bool PivotCoarseSelectServiceVector<LIT>::ProcessVec(const Piv
             }
 
             PipeBarrier<PIPE_V>();
-            outQueue_.FreeTensor(tmpSortBuf);
 
             if constexpr (STORE_PARTIAL) {
                 continue;
@@ -597,7 +665,9 @@ __aicore__ inline bool PivotCoarseSelectServiceVector<LIT>::ProcessVec(const Piv
                                 : constInfo_.sparseCount / 2;
                 int64_t copyNum = (constInfo_.sparseCount <= SPARSE_COUNT_4K) ? 1 : 2;
                 for (int64_t i = 0; i < copyNum; i++) {
-                    LocalTensor<float> outValueUb = outQueue_.AllocTensor<float>();
+                    // The next Extract overwrites the buffer; wait for the previous copy-out.
+                    WaitOutMte3ToV(outMte3Pending_);
+                    LocalTensor<float> outValueUb = outBufUb;
                     LocalTensor<uint32_t> outIdxUb = outValueUb[offset].template ReinterpretCast<uint32_t>();
                     Extract(outValueUb, outIdxUb,
                      globalTopkUb_[innerS1Idx * virTopK * 2 + 2 * i * offset], (offset /32));
@@ -609,8 +679,7 @@ __aicore__ inline bool PivotCoarseSelectServiceVector<LIT>::ProcessVec(const Piv
                     }
 
                     LocalTensor<int32_t> idxULocal1 = outValueUb[offset].template ReinterpretCast<int32_t>();
-                    outQueue_.EnQue<float>(outValueUb);
-                    outValueUb = outQueue_.DeQue<float>();
+                    SyncOutVToMte3();
 
                     PivotCoarseSelectVec::CopyOut(indiceOutGm[info.indiceOutOffset + cuS1Idx *
                                                          constInfo_.sparseCount + i * offset],
@@ -620,7 +689,8 @@ __aicore__ inline bool PivotCoarseSelectServiceVector<LIT>::ProcessVec(const Piv
                                                             constInfo_.sparseCount + i * offset],
                                              valueULocal1, copyLen);
                     }
-                    outQueue_.FreeTensor(outValueUb);
+                    // Defer the hand-back; the next Extract or the final FreeEventID waits.
+                    ArmOutMte3ToV(outMte3Pending_);
                 }
             } else if (needCopyWsGm) {
                 // vec1Res Gm = [aic, s1BaseSize_, 2, 2, topkOut_] float32
@@ -635,7 +705,7 @@ __aicore__ inline bool PivotCoarseSelectServiceVector<LIT>::ProcessVec(const Piv
                                        (blockId_ % 2) * (s1BaseSize_ / 2) * 2 * paramNum_ + // 每个AIV的地址偏移，S1方向
                                        (ldS1Offset + innerS1Idx) * 2 * paramNum_;
 
-                LocalTensor<int64_t> tmpiBuff = paramBuf_.Get<int64_t>();
+                LocalTensor<int64_t> tmpiBuff = paramUb_;
                 SetWaitFlag<HardEvent::MTE3_S>(HardEvent::MTE3_S);
                 tmpiBuff.SetValue(LD_STATUS, LD_SLOT_READY);
                 tmpiBuff.SetValue(1, static_cast<int64_t>(cuRealAcSeq));
@@ -730,9 +800,9 @@ __aicore__ inline void PivotCoarseSelectServiceVector<LIT>::MergePairedPartials(
 {
     const uint32_t entries = virTopK * PivotCoarseSelectVec::VALUE_AND_INDEX_NUM;
     const uint32_t chunkEntries = BASE_TOPK * PivotCoarseSelectVec::VALUE_AND_INDEX_NUM;
-    auto accumulator = ldToBeMrgBuf_.Get<float>();
+    auto accumulator = ldToBeMrgUb_;
     auto incoming = accumulator[entries];
-    auto scratch = ldTmpBuf_.Get<float>();
+    auto scratch = ldTmpUb_;
     DataCopy(accumulator, vec1ResGm[(2ULL * firstCore + lane) * entries], entries);
     SetWaitFlag<HardEvent::MTE2_V>(HardEvent::MTE2_V);
     for (uint32_t core = firstCore + 1; core < firstCore + count; ++core) {
@@ -744,7 +814,7 @@ __aicore__ inline void PivotCoarseSelectServiceVector<LIT>::MergePairedPartials(
             SetWaitFlag<HardEvent::V_MTE2>(HardEvent::V_MTE2);
         }
     }
-    auto out = ldOutIdxBuf_.Get<uint32_t>();
+    auto out = ldOutIdxUb_;
     for (uint32_t part = 0; part < entries; part += chunkEntries) {
         PivotCoarseSelectVec::ExtractIndex(out, accumulator[part].template ReinterpretCast<uint32_t>(), BASE_TOPK);
         SetWaitFlag<HardEvent::V_MTE3>(HardEvent::V_MTE3);
@@ -793,12 +863,14 @@ __aicore__ inline void PivotCoarseSelectServiceVector<LIT>::MergeLocalWidePeer(
     const uint32_t pairsPerList = virTopK * PivotCoarseSelectVec::VALUE_AND_INDEX_NUM;
     const uint32_t tilePairs = BASE_TOPK * PivotCoarseSelectVec::VALUE_AND_INDEX_NUM;
     const uint64_t peerOffset = static_cast<uint64_t>(aiv1Slot) * pairsPerList;
-    LocalTensor<float> incoming = outQueue_.AllocTensor<float>();
+    LocalTensor<float> incoming = outBuf_.Get<float>();
     LocalTensor<float> mergeScratch = constInfo_.isSparseCountOver2K ? tmpUb_ : globalTopkUb_[pairsPerList];
 
     if (constInfo_.isSparseCountOver2K) {
         WaitFlag<HardEvent::V_MTE2>(EVENTID_V_TO_MTE2_TMPUB);
     }
+    // MTE2 is about to overwrite the copy-out buffer; finish any outstanding MTE3 read.
+    WaitOutMte3ToV(outMte3Pending_);
     for (uint32_t chunk = 0; chunk < pairsPerList; chunk += tilePairs) {
         SetFlag<HardEvent::V_MTE2>(EVENT_ID4);
         WaitFlag<HardEvent::V_MTE2>(EVENT_ID4);
@@ -815,9 +887,8 @@ __aicore__ inline void PivotCoarseSelectServiceVector<LIT>::MergeLocalWidePeer(
     if (constInfo_.isSparseCountOver2K) {
         SetFlag<HardEvent::V_MTE2>(EVENTID_V_TO_MTE2_TMPUB);
     }
-    outQueue_.FreeTensor(incoming);
 
-    LocalTensor<int64_t> tmpiBuff = paramBuf_.Get<int64_t>();
+    LocalTensor<int64_t> tmpiBuff = paramUb_;
     SetWaitFlag<HardEvent::MTE3_S>(HardEvent::MTE3_S);
     tmpiBuff.SetValue(LD_STATUS, LD_SLOT_READY);
     tmpiBuff.SetValue(LD_ROW_END, static_cast<int64_t>(isRowEnd ? 1 : 0));
@@ -880,9 +951,9 @@ __aicore__ inline void PivotCoarseSelectServiceVector<LIT>::ProcessWideSplitLD()
 
     const uint32_t pairsPerList = virTopK * PivotCoarseSelectVec::VALUE_AND_INDEX_NUM;
     const uint32_t tilePairs = BASE_TOPK * PivotCoarseSelectVec::VALUE_AND_INDEX_NUM;
-    auto accumulator = ldToBeMrgBuf_.Get<float>();
+    auto accumulator = ldToBeMrgUb_;
     auto incoming = accumulator[pairsPerList];
-    auto scratch = ldTmpBuf_.Get<float>();
+    auto scratch = ldTmpUb_;
 
     const uint32_t mid = (partialCount + 1U) / 2U;
     if (partialCount == 1U) {
@@ -937,7 +1008,7 @@ __aicore__ inline void PivotCoarseSelectServiceVector<LIT>::ProcessWideSplitLD()
         }
     }
 
-    auto out = ldOutIdxBuf_.Get<uint32_t>();
+    auto out = ldOutIdxUb_;
     for (uint32_t chunk = 0; chunk < pairsPerList; chunk += tilePairs) {
         PivotCoarseSelectVec::ExtractIndex(out, accumulator[chunk].template ReinterpretCast<uint32_t>(), BASE_TOPK);
         SetWaitFlag<HardEvent::V_MTE3>(HardEvent::V_MTE3);
@@ -966,8 +1037,8 @@ __aicore__ inline void PivotCoarseSelectServiceVector<LIT>::ProcessLD()
     int64_t valueOffset = 0;
     int64_t outOffset = 0;
 
-    LocalTensor<float> curValueIdxUb = ldToBeMrgBuf_.Get<float>();
-    LocalTensor<float> tmpUb = ldTmpBuf_.Get<float>();
+    LocalTensor<float> curValueIdxUb = ldToBeMrgUb_;
+    LocalTensor<float> tmpUb = ldTmpUb_;
 
     // S2开头信息
     // 开始必然没有头规约，因此从尾规约开始处理，while循环读取下一个核的头规约
@@ -1094,8 +1165,8 @@ __aicore__ inline void PivotCoarseSelectServiceVector<LIT>::ProcessLD()
         }
 
         // 搬出
-        LocalTensor<float> outValueUb = ldOutValueBuf_.Get<float>();
-        LocalTensor<uint32_t> outIdxUb = ldOutIdxBuf_.Get<uint32_t>();
+        LocalTensor<float> outValueUb = ldOutValueUb_;
+        LocalTensor<uint32_t> outIdxUb = ldOutIdxUb_;
         if (!constInfo_.returnValue) {
             Extract(outValueUb, outIdxUb, curValueIdxUb, (BASE_TOPK / 32));
             LocalTensor<int32_t> idxULocal1 = outIdxUb.template ReinterpretCast<int32_t>();
