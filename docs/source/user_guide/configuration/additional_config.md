@@ -57,6 +57,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `pa_shape_list`                     | list | `[]`    | The custom shape list of page attention ops.                                                              |
 | `enable_kv_nz`                      | bool | `False` | Whether to enable KV cache NZ layout. This option only takes effect on models using MLA (e.g., DeepSeek).                                      |
 | `kv_pool_range_debug`               | bool | `False` | Emit JSON audit logs for KV pool whole-key operations, per-layer ranges, and commits. Use instead of the legacy `VLLM_ASCEND_KVPOOL_RANGE_DEBUG` environment variable; keep disabled during normal operation to avoid per-layer logging overhead. |
+| `memcache_key_format` | str | `"legacy"` | MemCache object key format. Set to `"compact-deterministic-v1"` to automatically compact supported AscendStore keys. See [MemCache object key formats](#memcache-object-key-formats). |
 | `mc2_comm_alg`                      | str  | `""`    | Set dispatch/combine op's `comm_alg` param, only supports `""/"fullmesh"/"hierarchy"/"fullmesh_v2"`. `"hierarchy"` is supported by A2/A3/A5, and `"fullmesh_v2"` is only supported by A3 now. For `"hierarchy"`, keep fused MC2 disabled (the default). |
 | `enable_prefill_mc2`                | bool | `False` | Whether to reserve mc2_token_capacity for prefill batches. When enabled, `max_num_batched_tokens` is used to calculate the mc2_token_capacity instead of the decode-only capacity. In this scenario, the recommended maximum value of `max_num_batched_tokens` is `tp_size * 512`. This is a temporary switch; once MC2 operators are complete for all scenarios, this switch will be removed and MC2 will be enabled by default. |
 | `mega_moe_max_tokens`               | int  | `65536` | Reference per-rank token capacity after dispatch in the fused MC2/MegaMoe path. It is passed as `dispatch_ffn_combine`'s `max_output_size` and CANN MegaMoe buffer's `max_recv_token_num`. If a rank's actual MoE load exceeds this value, precision degradation may occur. The absolute safe upper bound is `num_max_tokens_per_rank * int(self.token_dispatcher.ep_world_size) * min(num_topk, expert_per_rank)`, but using it directly can consume very large device memory. Tune this value based on actual expert load distribution. |
@@ -366,6 +367,45 @@ Setting the legacy `enable_block_verify` flag to `true` fails at startup. To use
 | `enable_entropy_verify` | bool  | `False` | Whether to enable entropy verify mode. Entropy verify adjusts the acceptance threshold based on the entropy of the target distribution — higher entropy (uncertain) tokens get a lower threshold (easier to accept), while lower entropy (confident) tokens get a stricter threshold. |
 | `posterior_threshold`   | float | `0.95`  | Upper bound for the entropy-adjusted acceptance threshold. Must be in (0, 1]. The effective threshold is `min(exp(-entropy * posterior_alpha), posterior_threshold)`. |
 | `posterior_alpha`       | float | `0.4`   | Scaling factor for entropy in the threshold computation. Must be >= 0. Higher values make the threshold more sensitive to entropy — high-entropy tokens become much easier to accept, improving performance but reducing precision. |
+
+### MemCache object key formats
+
+The default `memcache_key_format: "legacy"` preserves existing object names. To
+reduce MemCache metadata size without maintaining a template-to-ID mapping on
+every scheduler and worker, set the following option on every AscendStore
+participant that shares a pool:
+
+```json
+{
+  "memcache_key_format": "compact-deterministic-v1"
+}
+```
+
+The codec recognizes ordinary full-block keys and MemCache-GVA layerwise full
+keys after their final model, group, rank, PP, layout, PCP, and DCP fields have
+been written. It derives a 16-byte shard fingerprint from a versioned,
+domain-separated SHA-256 hash of the complete physical key template. The wire
+key is `~` followed by unpadded Base64URL of that fingerprint and the full
+32-byte block digest (65 ASCII bytes). Independent processes and restarted
+instances derive the same fingerprint without registration RPCs or a
+block-indexed logical-to-wire key cache.
+
+Partial keys, DSpark dual-digest keys, noncanonical hashes, and unknown key
+formats remain unchanged. A fingerprint collision observed by one codec
+instance fails instead of aliasing two templates. Detection is neither shared
+between codec instances nor pool-wide; deployments that require an explicit
+uniqueness guarantee rather than a 128-bit fingerprint should retain the legacy
+format.
+
+Switch every reader and writer together. Existing legacy objects do not match
+compact lookups, so enabling the option requires a cache warm-up and may
+temporarily leave objects in both formats until eviction. Returning to `legacy`
+addresses the original object names again. Native MemCache event consumers
+that parse model names or hexadecimal hashes from object names must continue
+using `legacy` until they support the compact representation. This change
+applies only to MemCache backends constructed through the AscendStore scheduler
+and worker paths; directly constructed EC MemCache connectors continue using
+legacy keys.
 
 **scheduler_config.short_request_first_config**
 
