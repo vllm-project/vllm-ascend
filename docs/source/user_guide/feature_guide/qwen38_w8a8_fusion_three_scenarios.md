@@ -111,6 +111,44 @@
 使用 2K/4K/8K 输入、128/512/1024 输出并持续补入请求。两者的绝对吞吐分别保留。
 只放开 mixed 的结果也单列，因为它与同时放开 mixed/decode 的策略不同。
 
+### Decode 退化：已确认的图结构差异
+
+2026-12-08 对原始归档中的基线、PR 组合、mixed-only 组合及全相位组合重新核对，
+覆盖每模式两 rank、2/8/32 共 6 张 Full 图。以下是每张图的算子数，
+debug dump 仅用于确认结构，不将其时间轴字段当作实际 kernel profiling 耗时。
+
+| 操作 | 基线 / PR 组合 decode 回退 | 实验全相位组合 |
+| --- | --- | --- |
+| Cast | 5 | 101 |
+| DynamicQuant | 208 | 208 |
+| QuantBatchMatmulV3 | 208 | 112 |
+| AllGatherMatmulV2 | 0 | 16 |
+| MatmulReduceScatterV2 | 0 | 80 |
+| 独立 AllGather/ReduceScatter 等 AI CPU 通信任务 | 258 | 162 |
+
+当前 AGMM 和 MMRS 封装都在每次调用时执行 `layer.weight_scale.float()`，
+为融合接口准备 FP32 scale。两者共 96 个投影，与图中新增的 96 个 Cast 对应。
+本轮关闭 torch.compile，Full 图保留这些转换，后续每个 decode replay 都会执行。
+原 `npu_quant_matmul` 路径直接传入已加载的 scale。实际运行源码在权重加载后已有
+`weight_scale_fp32` 副本，但本封装选择读取当前 scale，保证权重更新可见，并未复用它。
+这确认了接入层增加了额外工作；尚未通过消融测量它对总退化的贡献。
+
+同时，融合把原 QuantBatchMatmulV3 + HCCL 的实现换成 AIV 通算融合 kernel。
+decode 每步实际 token 行数为 8/32，量级上与数千 token 的 prefill 不同。
+例如本模型 TP2 FFN down 每 rank 的 INT8 权重为 8704×5120，约 42.5 MiB；
+M=32 时完整 BF16 投影输出为 32×5120×2，约 320 KiB。
+这些是张量大小，不是实测 HBM/链路流量；它们说明需要检验小 M 下的 GEMM 效率、
+转换和内部流水开销能否抵消通信重叠收益，不能仅凭“通算融合”推定加速。
+
+历史单独启用的 C32 纯 decode ITL 中，MMRS 相对基线 A 增加约 14.6%，AGMM 约 4.3%，
+因此应优先定位 MMRS 路径。当前仍缺少同条件的 scale 预转换消融及真实 NPU profiler
+时间线，不能把全部 14%–19% 退化归因于 Cast，也不能据此断言是 AIV 通信本身慢。
+复查时 `199.203.1.2` 的全部设备均被其他服务使用，未启动实验或改动现有服务。
+
+下一步定位用相同 Full Decode 配置比较原路径、当前融合、使用加载期 FP32 scale 的融合，
+分别记录 Cast、融合 kernel 和未融合 GEMM/通信的实际耗时；复用 scale 的实验需要保持
+权重加载和更新时的刷新语义。该实验尚未执行，生产源码没有修改。
+
 ### 历史独立算子：重新提取纯 decode 窗口
 
 此前分别放开 MMRS、AGMM 和组合的 Full Decode 实验保留原始数据。现在从其输出时间戳重新提取共同稳定窗口，不再把原完整批次吞吐称为纯 decode。
