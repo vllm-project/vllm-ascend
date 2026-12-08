@@ -93,6 +93,16 @@ def can_skip_qwen_cpu_length_sync(runner: Any) -> bool:
             AscendGDNFusedAttentionBackend: (AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder),
             PleShortConvAttentionBackend: (PleShortConvAttentionMetadataBuilder,),
         }
+        if getattr(getattr(runner, "cache_config", None), "use_replayssm", False):
+            from vllm_ascend.attention.gdn_recoverssm_metadata import (
+                AscendGDNRecoverSSMAttentionBackend,
+                AscendGDNRecoverSSMMetadataBuilder,
+            )
+            from vllm_ascend.models.qwen4_exp.ple import AscendPLEBackend, AscendPLEMetadataBuilder
+
+            allowed_builders[AscendGDNRecoverSSMAttentionBackend] = (AscendGDNRecoverSSMMetadataBuilder,)
+            allowed_builders[AscendPLEBackend] = (AscendPLEMetadataBuilder,)
+            allowed_builders[PleShortConvAttentionBackend] += (AscendPLEMetadataBuilder,)
         target_pairs = tuple(
             (group.backend, type(group.get_metadata_builder(0)))
             for cache_groups in runner.attn_groups

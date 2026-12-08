@@ -35,6 +35,7 @@ from vllm.v1.worker.gpu.model_states.mamba_hybrid import (
     MambaHybridAttnMetadata,
     MambaHybridModelState,
 )
+from vllm.v1.worker.gpu.model_states.recoverssm import RecoverSSMState
 from vllm.v1.worker.mamba_utils import (
     MambaSpecDecodeGPUContext,
     get_mamba_groups,
@@ -51,6 +52,13 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionMetadataBuilder
+from vllm_ascend.attention.gdn_recoverssm_execution import (
+    AscendGDNRecoverSSMState,
+    GDNCommitGraphRunner,
+    capture_gdn_recovery_graphs,
+    reserve_gdn_recovery_memory,
+    uses_tilelang_gdn_recovery,
+)
 from vllm_ascend.utils import model_uses_kimi_kda, model_uses_kpool_indexer
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
@@ -126,6 +134,7 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
 
     # Annotated locally because mypy (``--follow-imports skip``) does not
     # analyze the upstream base class body where these are defined.
+    recoverssm: RecoverSSMState | None
     _mamba_ctx: MambaSpecDecodeGPUContext | None
     _mamba_state_copy_funcs: Any
 
@@ -141,6 +150,8 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         if not vllm_version_is("0.34.0"):
             self._mamba_spec: MambaSpec | None = None
             self._mamba_group_ids: list[int] = []
+        if self.recoverssm is not None and uses_tilelang_gdn_recovery(self.vllm_config):
+            self.recoverssm = AscendGDNRecoverSSMState(GDNCommitGraphRunner(self.max_num_reqs))
         self._layerwise_mamba_copy: _LayerwiseMambaCopyState | None = None
         self._layer_state_ranges: dict[str, tuple[int, int]] | None = None
         self._pending_bulk_copy: tuple[MambaSpecDecodeGPUContext, int, torch.Tensor] | None = None
@@ -153,6 +164,20 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
                 if isinstance(layer.kv_cache, torch.Tensor):
                     layer.bind_kv_cache(layer.kv_cache)
         super().initialize_kv_cache(kv_cache_config, block_tables)
+
+    def reserve_extra_graph_memory(self, worker: Any, available_bytes: int) -> int:
+        if isinstance(self.recoverssm, AscendGDNRecoverSSMState):
+            return reserve_gdn_recovery_memory(worker, available_bytes)
+        return available_bytes
+
+    def capture_extra_graphs(self, runner: Any) -> int:
+        if isinstance(self.recoverssm, AscendGDNRecoverSSMState):
+            return capture_gdn_recovery_graphs(runner)
+        return 0
+
+    def close_extra_graphs(self) -> None:
+        if isinstance(self.recoverssm, AscendGDNRecoverSSMState):
+            self.recoverssm.runner.close()
 
     def _get_aligned_state_index_views(self, indices: torch.Tensor) -> tuple[torch.Tensor, ...]:
         # The gather refreshes values in fixed storage. Reuse only row views;
