@@ -326,7 +326,7 @@ class TestMRv2Mtp310(TestBase):
             if step == 1:
                 # Model the padded IDs that could otherwise survive from an earlier step.
                 speculator.input_buffers.input_ids[num_reqs:].fill_(999)
-                return torch.tensor([101, 102], dtype=torch.int32), first_hidden_states
+                return torch.tensor([101, 102], dtype=torch.int64), first_hidden_states
             self.assertEqual(step, 2)
             self.assertEqual(speculator.input_buffers.input_ids.tolist(), [101, 102, 0, 0])
             torch.testing.assert_close(speculator.hidden_states, first_hidden_states)
@@ -340,15 +340,19 @@ class TestMRv2Mtp310(TestBase):
             num_reqs=num_padded,
         )
 
-        AscendMTPSpeculator310._multi_step_decode(
-            speculator,
-            num_reqs=num_reqs,
-            skip_attn=False,
-            batch_desc=batch_desc,
-            num_tokens_across_dp=None,
-            seq_lens_cpu_upper_bound=torch.tensor([10, 12, 0, 0], dtype=torch.int32),
-            num_speculative_steps=3,
-        )
+        with patch(
+            "vllm_ascend._310p.worker.v2.spec_utils.copy_prefix_310p",
+            side_effect=lambda dest, values, offsets: dest.index_copy_(0, offsets[: values.numel()], values),
+        ):
+            AscendMTPSpeculator310._multi_step_decode(
+                speculator,
+                num_reqs=num_reqs,
+                skip_attn=False,
+                batch_desc=batch_desc,
+                num_tokens_across_dp=None,
+                seq_lens_cpu_upper_bound=torch.tensor([10, 12, 0, 0], dtype=torch.int32),
+                num_speculative_steps=3,
+            )
 
         self.assertEqual(speculator.decode_cudagraph_manager.run_fullgraph.call_count, 2)
         speculator._generate_draft.assert_not_called()
