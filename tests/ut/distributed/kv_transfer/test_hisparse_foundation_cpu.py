@@ -768,7 +768,6 @@ def test_resolve_ascend_hisparse_specs_syncs_aligned_layer_configs(monkeypatch, 
         "src": _LayerCfg(spec=c8_source, tag="src"),
         "idx": _LayerCfg(spec=c8_indexer, tag="idx"),
     }
-    monkeypatch.setattr(ascend_binding, "vllm_version_is", lambda _ver: False)
     monkeypatch.setattr(
         core_hisparse_binding,
         "resolve_hisparse_specs",
