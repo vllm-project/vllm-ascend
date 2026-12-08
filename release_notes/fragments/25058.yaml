@@ -1,0 +1,7 @@
+pr: 25058
+entries:
+  - category: bugfix
+    text: >-
+      Fixed MLA draft startup failures on A5 when native BF16 or FP16 projection
+      weights use NZ storage with additional_config.weight_nz_mode=2.
+    hardware: [A5]
