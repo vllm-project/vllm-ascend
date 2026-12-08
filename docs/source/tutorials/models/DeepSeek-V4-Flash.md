@@ -845,7 +845,7 @@ The following sections describe multi-node PD separation deployment on Atlas 800
                 --seed 1024 \
                 --served-model-name dsv4 \
                 --max-model-len 512000 \
-                --max-num-batched-tokens 16384 \
+                --max-num-batched-tokens 8192 \
                 --max-num-seqs 16 \
                 --no-disable-hybrid-kv-cache-manager \
                 --model-loader-extra-config='{"enable_multithread_load": true, "num_threads": 128}' \
@@ -1678,7 +1678,7 @@ This section provides PD separation deployment examples with a KV Cache Pool for
             --seed 1024 \
             --served-model-name dsv4 \
             --max-model-len 512000 \
-            --max-num-batched-tokens 16384 \
+            --max-num-batched-tokens 8192 \
             --max-num-seqs 16 \
             --no-disable-hybrid-kv-cache-manager \
             --model-loader-extra-config='{"enable_multithread_load": true, "num_threads": 128}' \
@@ -2451,7 +2451,7 @@ For complete startup commands and parameter descriptions, please refer to the de
 
 | Scenario | Configuration | NPUs | TP | DP | Max Num Seqs | Max Num Batched Tokens | Max Model Len | PCP |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Short Sequence | Prefill Pool | 16 (1 A3 node) | 1 | 2 | 16 | 16384 | 512000 | PCP=8 |
+| Short Sequence | Prefill Pool | 16 (1 A3 node) | 1 | 2 | 16 | 8192 | 512000 | PCP=8 |
 | Short Sequence | Decode Pool | 16 (1 A3 node) | 1 | 16 | 60 | 480 | 512000 | PCP=1 |
 | Long Context (~1M Input, Reference) | Prefill Pool | 16 (1 A3 node) | 8 | 2 | 16 | 4096 | 1048576 | PCP=1 |
 | Long Context (~1M Input, Reference) | Decode Pool | 16 (1 A3 node) | 1 | 16 | 60 | 480 | 1048576 | PCP=1 |
