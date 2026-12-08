@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import importlib
+from importlib.util import find_spec
 
 import pytest
 from vllm.distributed.ec_transfer.ec_connector.factory import ECConnectorFactory
@@ -64,7 +65,7 @@ def test_nested_import_error_is_not_swallowed(monkeypatch, isolated_registry):
 
 
 def test_tiering_registration_is_lazy_and_repeatable(monkeypatch, isolated_registry):
-    if "ECTieringConnector" not in isolated_registry:
+    if find_spec("vllm.distributed.ec_transfer.ec_connector.tiering") is None:
         pytest.skip("Paired vLLM does not provide ECTieringConnector")
     imported = []
     real_import = importlib.import_module

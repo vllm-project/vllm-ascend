@@ -2,12 +2,12 @@
 # This file is a part of the vllm-ascend project.
 # SPDX-License-Identifier: Apache-2.0
 
+from importlib.util import find_spec
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorRole
-from vllm.distributed.ec_transfer.ec_connector.factory import ECConnectorFactory
 
 from vllm_ascend.distributed.ec_transfer.ec_connector.cpu.connector import (
     AscendECCPUConnector,
@@ -19,7 +19,7 @@ def connector_class():
     def resolve(kind):
         if kind == "cpu":
             return AscendECCPUConnector
-        if "ECTieringConnector" not in ECConnectorFactory._registry:
+        if find_spec("vllm.distributed.ec_transfer.ec_connector.tiering") is None:
             pytest.skip("Paired vLLM does not provide ECTieringConnector")
         from vllm_ascend.distributed.ec_transfer.ec_connector.tiering.connector import AscendECTieringConnector
 
