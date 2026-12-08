@@ -139,13 +139,18 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
         if cudagraph_mode is None and args:
             cudagraph_mode = args[0]
         full_graph = cudagraph_mode == CUDAGraphMode.FULL
-        # Piecewise capture also builds metadata in NONE mode, but uses a dummy batch.
-        use_triton = (
-            self._use_triton_indexer_metadata and cudagraph_mode == CUDAGraphMode.NONE and not input_batch.is_dummy
+        # FULL padding inserts dummy query boundaries. The Torch builder
+        # uses the live CPU boundaries to keep those rows unmapped.
+        use_triton_indexer = (
+            self._use_triton_indexer_metadata
+            and cudagraph_mode in (CUDAGraphMode.NONE, CUDAGraphMode.FULL)
+            and not input_batch.is_dummy
+            and not kwargs.get("for_capture", False)
+            and (not full_graph or input_batch.num_tokens == input_batch.num_tokens_after_padding)
         )
         with (
             qsa_metadata_build_scope(full_graph=full_graph),
-            use_triton_qsa_indexer_metadata(use_triton and not kwargs.get("for_capture", False)),
+            use_triton_qsa_indexer_metadata(use_triton_indexer),
         ):
             metadata = super().prepare_attn(input_batch, *args, **kwargs)
         self.qsa_prepared_input_adapter.prepare_attention_metadata(metadata, full_graph=full_graph)

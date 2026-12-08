@@ -459,12 +459,14 @@ def test_qwen_model_state_scopes_indexer_metadata_to_runtime_mode(monkeypatch):
         return {}
 
     monkeypatch.setattr(AscendMambaHybridModelState, "prepare_attn", build)
-    batch = SimpleNamespace(is_dummy=False)
+    batch = SimpleNamespace(is_dummy=False, num_tokens=2, num_tokens_after_padding=2)
+    padded_batch = SimpleNamespace(is_dummy=False, num_tokens=3, num_tokens_after_padding=4)
     state.prepare_attn(batch, CUDAGraphMode.FULL)
-    state.prepare_attn(batch, cudagraph_mode=CUDAGraphMode.NONE, for_capture=True)
-    state.prepare_attn(SimpleNamespace(is_dummy=True), CUDAGraphMode.NONE)
+    state.prepare_attn(padded_batch, CUDAGraphMode.FULL)
+    state.prepare_attn(batch, cudagraph_mode=CUDAGraphMode.FULL, for_capture=True)
+    state.prepare_attn(SimpleNamespace(is_dummy=True), CUDAGraphMode.FULL)
     state.prepare_attn(batch, cudagraph_mode=CUDAGraphMode.NONE)
-    assert observed == [(True, False), (False, False), (False, False), (False, True)]
+    assert observed == [(True, True), (True, False), (True, False), (True, False), (False, True)]
     assert not qsa._qsa_full_graph_replay.get()
     assert not qsa._use_triton_indexer_metadata.get()
     assert [call.kwargs["full_graph"] for call in adapter.prepare_attention_metadata.call_args_list] == [

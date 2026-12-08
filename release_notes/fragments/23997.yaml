@@ -1,4 +1,4 @@
 pr: 23997
 entries:
   - category: performance
-    text: Qwen3.8-Flash-Next HiSparse can skip residency resolution for fully resident eager decode. Eager single-token decode builds QSA indexer metadata with one Triton launch per cache group.
+    text: Qwen3.8-Flash-Next HiSparse can skip residency resolution for fully resident eager decode. Unpadded single-token decode builds QSA indexer metadata with one Triton launch per cache group.
