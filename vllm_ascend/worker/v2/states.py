@@ -21,6 +21,7 @@ import torch
 from vllm.v1.worker.gpu.states import RequestState
 
 from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.worker.v2.spec_decode.tree.layout import TreeLayout
 from vllm_ascend.worker.v2.spec_decode.tree.shape import TreeShape
 
 
@@ -52,6 +53,7 @@ class AscendRequestState(RequestState):
         # Sharing storage keeps both APIs coherent without duplicate writes.
         self.num_computed_tokens_cpu: torch.Tensor = torch.from_numpy(self.num_computed_tokens_np)
 
+        self.tree_layout: TreeLayout | None = None
         if tree_shape is not None:
             max_nodes = tree_shape.draft_node_budget
             self.draft_tokens: torch.Tensor = torch.zeros(
@@ -60,51 +62,20 @@ class AscendRequestState(RequestState):
                 dtype=self.draft_tokens.dtype,
                 device=device,
             )
-            self.tree_depths: torch.Tensor = torch.zeros(
-                self.max_num_reqs,
-                max_nodes,
-                dtype=torch.int32,
-                device=device,
-            )
-            self.tree_parents: torch.Tensor = torch.zeros(
-                self.max_num_reqs,
-                max_nodes,
-                dtype=torch.int32,
-                device=device,
-            )
-            self.tree_num_nodes: torch.Tensor = torch.zeros(
-                self.max_num_reqs,
-                dtype=torch.int32,
-                device=device,
-            )
-            self.tree_visibility: torch.Tensor = torch.zeros(
-                self.max_num_reqs,
-                max_nodes,
-                max_nodes,
-                dtype=torch.bool,
-                device=device,
-            )
-            self.tree_first_child: torch.Tensor = torch.full(
-                (self.max_num_reqs, max_nodes + 1),
-                -1,
-                dtype=torch.int32,
-                device=device,
-            )
-            self.tree_next_sibling: torch.Tensor = torch.full(
-                (self.max_num_reqs, max_nodes + 1),
-                -1,
-                dtype=torch.int32,
-                device=device,
+            node_shape = (self.max_num_reqs, max_nodes)
+            link_shape = (self.max_num_reqs, max_nodes + 1)
+            self.tree_layout = TreeLayout(
+                tokens=self.draft_tokens,
+                depths=torch.zeros(node_shape, dtype=torch.int32, device=device),
+                parents=torch.zeros(node_shape, dtype=torch.int32, device=device),
+                num_nodes=torch.zeros(self.max_num_reqs, dtype=torch.int32, device=device),
+                visibility=torch.zeros((self.max_num_reqs, max_nodes, max_nodes), dtype=torch.bool, device=device),
+                first_child=torch.full(link_shape, -1, dtype=torch.int32, device=device),
+                next_sibling=torch.full(link_shape, -1, dtype=torch.int32, device=device),
             )
 
     def add_request(self, req_id, *args, **kwargs):
         result = super().add_request(req_id, *args, **kwargs)
-        if hasattr(self, "tree_num_nodes"):
-            idx = self.req_id_to_index[req_id]
-            self.tree_num_nodes[idx] = 0
-            self.tree_depths[idx].zero_()
-            self.tree_parents[idx].fill_(-1)
-            self.tree_visibility[idx].zero_()
-            self.tree_first_child[idx].fill_(-1)
-            self.tree_next_sibling[idx].fill_(-1)
+        if self.tree_layout is not None:
+            self.tree_layout.reset(self.req_id_to_index[req_id])
         return result

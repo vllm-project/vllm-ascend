@@ -44,8 +44,8 @@ from vllm_ascend.ops.triton.fla.utils import (
 from vllm_ascend.ops.triton.mamba.gdn_prepare import prepare_gdn
 
 if TYPE_CHECKING:
-    from vllm_ascend.worker.v2.spec_decode.tree.shared_metadata import SharedGDNTreeMetadata
     from vllm_ascend.worker.v2.spec_decode.tree.state_rollback import (
+        SharedGDNTreeMetadata,
         TreeVerifyPlan,
         TreeVerifyPlanBuffers,
     )

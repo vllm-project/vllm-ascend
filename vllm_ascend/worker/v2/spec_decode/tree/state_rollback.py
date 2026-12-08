@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """GDN state rollback for draft-tree speculative decoding.
 
 ``tree_spec_config`` verifies a draft *tree*: the target model runs
@@ -15,11 +16,9 @@ instead of the linear MTP chain:
 * after sampling, the next step resumes from the verifier's accepted endpoint.
   The model state converts this zero-based node ID into a one-based state cursor.
 
-The number of slots (``1 + budget``) is what
-``vllm_ascend.worker.v2.attn_utils.get_kv_cache_spec`` widens ``MambaSpec`` to and
-what ``AscendGDNAttentionMetadataBuilder`` sizes its spec buffers by. It is
-larger than the chain width (``1 + num_speculative_tokens``), hence the state
-memory and per-step state traffic grow with the tree width.
+The number of slots (``1 + budget``) is the target width used by
+:func:`widen_mamba_spec_for_tree` and by ``AscendGDNAttentionMetadataBuilder``
+when sizing its verification buffers.
 
 Only the Qwen GDN path (``MambaAttentionBackendEnum.GDN_ATTN``) is wired up so
 far; :func:`validate_tree_state_slots` rejects a draft tree on any other state
@@ -33,13 +32,25 @@ through its ``init_state_indices`` input. Node ``t`` therefore loads
 its parent's page and writes its own, both indexed by the same slot table.
 """
 
-from dataclasses import dataclass
+import math
+from dataclasses import dataclass, field, replace
+from functools import cached_property
+from typing import TYPE_CHECKING
 
 import torch
+from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
+from vllm.utils.torch_utils import get_dtype_size
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+    from vllm.v1.kv_cache_interface import MambaSpec
+
+    from vllm_ascend.ops.triton.spec_decode.tree.gdn_tree_pages import GDNTreePageBatch
 
 # Keep the existing graph layouts: direct verification for small trees and
 # fixed-width indexed verification for wider trees.
 GDN_TREE_DIRECT_VERIFY_MAX_SLOTS = 16
+_TREE_KERNEL_BLOCK_SIZE = 128
 
 
 def tree_state_slot_count(vllm_config) -> int | None:
@@ -114,6 +125,48 @@ def tree_conv_width(
             f"{tuple(conv_state_shape)} with num_speculative_tokens={num_spec}."
         )
     return width
+
+
+def _align_tree_mamba_page_size(page_size: int, spec: "MambaSpec", vllm_config: "VllmConfig") -> int:
+    """Round a tree-expanded GDN page to the attention kernel block stride.
+
+    The Ascend CUSTOM attention path uses 128-token kernel blocks. The
+    scheduler block may contain several such kernel blocks (for Qwen3.8 it is
+    896 tokens, i.e. seven blocks), and the combined Attention view divides
+    every padded page by that count. Tree-only GDN columns are appended after
+    the platform has selected the scheduler block, so round the expanded page
+    here before it is shared with the Attention cache.
+    """
+    scheduler_block_size = getattr(getattr(vllm_config, "cache_config", None), "block_size", None)
+    if not isinstance(scheduler_block_size, int) or scheduler_block_size <= 0:
+        scheduler_block_size = _TREE_KERNEL_BLOCK_SIZE
+    num_kernel_blocks = max(1, scheduler_block_size // _TREE_KERNEL_BLOCK_SIZE)
+    alignment_bytes = math.lcm(num_kernel_blocks * get_dtype_size(spec.dtypes[0]), 4)
+    return math.ceil(page_size / alignment_bytes) * alignment_bytes
+
+
+def widen_mamba_spec_for_tree(spec: "MambaSpec", vllm_config: "VllmConfig") -> "MambaSpec":
+    """Reserve recurrent state pages and convolution columns for tree verification."""
+    slots = tree_state_slot_count(vllm_config)
+    if slots is None:
+        return spec
+    validate_tree_state_slots(slots, spec.mamba_type)
+    num_spec = vllm_config.speculative_config.num_speculative_tokens
+    if slots > spec.num_speculative_blocks + 1:
+        spec = replace(spec, num_speculative_blocks=slots - 1)
+    conv_shape = tuple(spec.shapes[0])
+    width = tree_conv_width(spec.mamba_type, conv_shape, num_spec)
+    extra_columns = slots - num_spec
+    if width is None or extra_columns <= 0:
+        return spec
+    conv_dim = max(conv_shape)
+    expected_columns = width - 1 + slots
+    conv_shape = (conv_dim, expected_columns) if is_conv_state_dim_first() else (expected_columns, conv_dim)
+    expanded = replace(spec, shapes=(conv_shape, *spec.shapes[1:]), page_size_padded=None)
+    # New conv columns can occupy padding already reserved for shared attention
+    # pages. Charge only the bytes beyond that floor, then align the block stride.
+    page_size = max(spec.page_size_bytes, expanded.page_size_bytes)
+    return replace(expanded, page_size_padded=_align_tree_mamba_page_size(page_size, expanded, vllm_config))
 
 
 def compute_tree_init_state_indices(
@@ -512,3 +565,139 @@ def compute_tree_verify_plan(
         out_indices=torch.where(active, token_indices, scratch_indices),
         actual_seq_lengths=actual_seq_lengths,
     )
+
+
+@dataclass(frozen=True)
+class SharedGDNTreeMetadata:
+    """Logical metadata for complete uniform verification rows, before physical page binding.
+
+    A model state's prepare_attn owns this object for one step. Builders bind
+    their own page tables, then retain their existing graph-stable copy targets.
+    """
+
+    slots: int
+    conv_width: int
+    init_state_columns: torch.Tensor
+    conv_window_rows: torch.Tensor
+    conv_prefix_src: torch.Tensor
+    request_id: str | tuple[str, ...] | None = None
+    page_batch: "GDNTreePageBatch | None" = field(default=None, repr=False, compare=False)
+    _written_graph_inputs: set[int] = field(default_factory=set, init=False, repr=False, compare=False)
+
+    @classmethod
+    def create(
+        cls,
+        parents: torch.Tensor,
+        num_nodes: torch.Tensor,
+        depths: torch.Tensor,
+        num_accepted_tokens: torch.Tensor,
+        prev_path_node_ids: torch.Tensor,
+        prev_num_sampled: torch.Tensor,
+        conv_width: int,
+        *,
+        request_id: str | tuple[str, ...] | None = None,
+        use_fused_topology: bool = False,
+        page_batch: "GDNTreePageBatch | None" = None,
+    ) -> "SharedGDNTreeMetadata":
+        if parents.ndim != 2 or not parents.shape[0] or not parents.shape[1]:
+            raise ValueError("Shared GDN tree metadata requires rootless parents [rows, budget].")
+        rows = parents.shape[0]
+        if depths.shape != parents.shape:
+            raise ValueError("TreeLayout depths must have the same shape as parents.")
+        if any(tensor.shape != (rows,) for tensor in (num_nodes, num_accepted_tokens, prev_num_sampled)):
+            raise ValueError("Shared GDN tree counts must have shape [rows].")
+        if prev_path_node_ids.ndim != 2 or prev_path_node_ids.shape[0] != rows:
+            raise ValueError("The previous accepted path must have shape [rows, path_capacity].")
+        if conv_width < 1:
+            raise ValueError("The GDN convolution width must be positive.")
+
+        slots = parents.shape[1] + 1
+        device = parents.device
+        if (
+            use_fused_topology
+            and device.type == "npu"
+            and slots <= 64
+            and 2 <= conv_width <= 5
+            and prev_path_node_ids.shape[1] >= slots - 1
+            and all(
+                t.device == device and t.dtype in (torch.int32, torch.int64)
+                for t in (parents, num_nodes, depths, num_accepted_tokens, prev_path_node_ids, prev_num_sampled)
+            )
+        ):
+            from vllm_ascend.ops.triton.spec_decode.tree.gdn_tree_topology import build_gdn_tree_state_and_conv_indices
+
+            init_state_columns, conv_window_rows, conv_prefix_source_rows = build_gdn_tree_state_and_conv_indices(
+                parents, num_nodes, depths, num_accepted_tokens, prev_path_node_ids, prev_num_sampled, conv_width
+            )
+            return cls(
+                slots,
+                conv_width,
+                init_state_columns,
+                conv_window_rows,
+                conv_prefix_source_rows,
+                request_id=request_id,
+                page_batch=page_batch,
+            )
+        chain_parents = torch.arange(slots - 1, device=device, dtype=torch.long)
+        parent_columns = torch.where(num_nodes[:, None] > 0, parents.to(torch.long), chain_parents[None, :])
+        root_column = (num_accepted_tokens.to(torch.long) - 1).clamp(min=0).unsqueeze(1)
+        init_state_columns = torch.cat((root_column, parent_columns), dim=1)
+        return cls(
+            slots=slots,
+            page_batch=page_batch,
+            conv_width=conv_width,
+            request_id=request_id,
+            init_state_columns=init_state_columns,
+            conv_window_rows=compute_tree_conv_rows(
+                parents,
+                num_nodes,
+                conv_width,
+                rows * (conv_width - 1),
+                tree_depths=depths,
+            ),
+            conv_prefix_src=compute_tree_prefix_source(prev_path_node_ids, prev_num_sampled, conv_width),
+        )
+
+    @property
+    def rows(self) -> int:
+        return self.init_state_columns.shape[0]
+
+    def _check_state_table(self, state_indices: torch.Tensor) -> None:
+        if state_indices.shape != (self.rows, self.slots):
+            raise ValueError(
+                f"Expected a complete state table [{self.rows}, {self.slots}], got {tuple(state_indices.shape)}."
+            )
+        if state_indices.device != self.init_state_columns.device:
+            raise ValueError("Shared GDN topology and group state pages must be on the same device.")
+
+    def bind_init_state_indices(self, state_indices: torch.Tensor) -> torch.Tensor:
+        """Resolve shared logical parents against this group's physical pages."""
+        self._check_state_table(state_indices)
+        return state_indices.gather(1, self.init_state_columns).to(torch.int32)
+
+    @cached_property
+    def _verify_geometry(self) -> tuple[torch.Tensor, torch.Tensor]:
+        device = self.init_state_columns.device
+        token_indices = torch.arange(self.rows * self.slots, dtype=torch.long, device=device)
+        actual_seq_lengths = torch.zeros(self.rows + 1, dtype=torch.int32, device=device)
+        actual_seq_lengths[1:].fill_(self.slots)
+        return token_indices, actual_seq_lengths
+
+    def bind_plan(
+        self,
+        state_indices: torch.Tensor,
+        init_state_indices: torch.Tensor,
+    ) -> TreeVerifyPlan:
+        """Bind complete rows in token order to this group's physical pages."""
+        self._check_state_table(state_indices)
+        self._check_state_table(init_state_indices)
+        token_indices, actual_seq_lengths = self._verify_geometry
+        return TreeVerifyPlan(
+            rows=self.rows,
+            slots=self.slots,
+            token_indices=token_indices,
+            state_indices=state_indices.reshape(-1),
+            init_state_indices=init_state_indices.reshape(-1),
+            out_indices=token_indices,
+            actual_seq_lengths=actual_seq_lengths,
+        )

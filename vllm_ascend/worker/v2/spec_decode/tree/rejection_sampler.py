@@ -1,14 +1,17 @@
+from typing import TYPE_CHECKING
+
 import numpy as np
 import torch
-from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.metrics.logits import get_num_nans
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
 
 from vllm_ascend.ops.triton.sample.categorical_sample import categorical_sample
 from vllm_ascend.ops.triton.spec_decode.tree.greedy_reject import verify_tree_greedy
-from vllm_ascend.worker.v2.spec_decode.tree.acceptance import TreeAcceptance
-from vllm_ascend.worker.v2.spec_decode.tree.layout import TreeLayout
+from vllm_ascend.worker.v2.spec_decode.tree.layout import TreeAcceptance
+
+if TYPE_CHECKING:
+    from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 
 
 class TreeRejectionSampler(RejectionSampler):
@@ -40,19 +43,12 @@ class TreeRejectionSampler(RejectionSampler):
     def __call__(
         self,
         logits: torch.Tensor,
-        input_batch: InputBatch,
+        input_batch: "AscendInputBatch",
         draft_logits: torch.Tensor | None = None,
         invalid_drafts: torch.Tensor | None = None,
     ) -> SamplerOutput:
-        tree = TreeLayout(
-            tokens=input_batch.tree_tokens,
-            depths=input_batch.tree_depths,
-            parents=input_batch.tree_parents,
-            num_nodes=input_batch.tree_num_nodes,
-            visibility=input_batch.tree_visibility,
-            first_child=input_batch.tree_first_child,
-            next_sibling=input_batch.tree_next_sibling,
-        )
+        tree = input_batch.tree_layout
+        assert tree is not None
         num_nans = get_num_nans(logits) if self.sampler.compute_nans else None
         num_reqs = input_batch.num_reqs
         self._ensure_bufs(num_reqs)

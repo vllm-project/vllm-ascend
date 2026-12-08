@@ -18,9 +18,10 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.triton_utils import tl, triton
 from vllm.v1.kv_cache_interface import CircularBufferSpec, MambaSpec
 
-from vllm_ascend.worker.v2.spec_decode.tree.acceptance import TreeAcceptance
+from vllm_ascend.worker.v2.spec_decode.tree.layout import TreeAcceptance
 
 if TYPE_CHECKING:
+    from vllm_ascend.worker.v2.input_batch import AscendInputBatch
     from vllm_ascend.worker.v2.model_states.tree_mamba_hybrid import AscendTreeMambaHybridModelState
 
 _TRITON_DTYPE = {
@@ -40,33 +41,40 @@ class TreeCommitCoordinator:
         self._kv_tables = None
         self._query_tables = None
 
-    def commit(self, idx_mapping, acceptance: TreeAcceptance, *, num_rejected) -> None:
-        # The v2 runner publishes this step's batch around sample_tokens;
-        # postprocess paths outside it (PP deferred outputs) carry no batch,
-        # so only ⑦ and ⑥ run there.
-        input_batch = self.runner._sample_input_batch
+    def commit(
+        self,
+        idx_mapping,
+        acceptance: TreeAcceptance,
+        *,
+        num_rejected,
+        input_batch: "AscendInputBatch | None" = None,
+        hidden_states: torch.Tensor | None = None,
+        aux_hidden_states: list[torch.Tensor] | None = None,
+    ) -> None:
+        # Deferred PP outputs carry no batch, so only ⑦ and ⑥ run there.
         # ⑥ of this step's tree rows runs inside the fused kernel; the
         # postprocess_state call becomes a no-op.
         self.model_state._tree_step_committed = True
         fold = input_batch is not None and self._target_replayed(input_batch)
         if not fold and input_batch is not None:
-            self._compact_queries_eager(input_batch, acceptance)
+            self._compact_queries_eager(input_batch, acceptance, hidden_states, aux_hidden_states)
         self._launch(idx_mapping, acceptance, num_rejected, input_batch, fold)
 
-    def _compact_queries_eager(self, input_batch, acceptance: TreeAcceptance) -> bool:
+    def _compact_queries_eager(
+        self,
+        input_batch: "AscendInputBatch",
+        acceptance: TreeAcceptance,
+        hidden_states: torch.Tensor | None,
+        aux_hidden_states: list[torch.Tensor] | None,
+    ) -> bool:
         """① for a tree step whose target did not replay its FULL graph.
 
-        The next propose reads the step's own output rows (the runner
-        stashes them around sample_tokens), not the graph manager's
-        persistent buffers, so the fused kernel's query tables do not
-        apply: compact the stashed tensors in place, as the pre-fusion
-        operator did.
+        The next proposal reads the step's own output rows. Compact these
+        tensors in place before the proposal consumes them.
         """
-        hidden = self.runner._sample_hidden_states
-        aux = self.runner._sample_aux_hidden_states
-        if hidden is None:
+        if hidden_states is None:
             return False
-        tensors = [hidden, *aux] if aux else [hidden]
+        tensors = [hidden_states, *aux_hidden_states] if aux_hidden_states else [hidden_states]
         return _compact_accepted_query_rows(
             tensors,
             input_batch.query_start_loc,

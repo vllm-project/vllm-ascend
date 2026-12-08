@@ -1,5 +1,11 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
 import copy
-from typing import Any
+from collections import defaultdict
+from collections.abc import Hashable, Iterable
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch import nn
@@ -7,15 +13,18 @@ from vllm.config import VllmConfig
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.logger import init_logger
 from vllm.v1.worker.gpu.input_batch import InputBatch
+from vllm.v1.worker.gpu.spec_decode.utils import DraftTokensHandler
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.worker.v2.spec_decode.dflash.speculator import (
     AscendDFlashSpeculator,
 )
 from vllm_ascend.worker.v2.spec_decode.tree.layout import TreeLayout
-from vllm_ascend.worker.v2.spec_decode.tree.mega_tree_builder import DFlash2MegaTreeBuilder
-from vllm_ascend.worker.v2.spec_decode.tree.metrics import TreeGraphStats
 from vllm_ascend.worker.v2.spec_decode.tree.shape import TreeShape
+
+if TYPE_CHECKING:
+    from vllm_ascend.models.qwen3_dflash2 import DFlash2Qwen3ForCausalLM
+    from vllm_ascend.worker.v2.states import AscendRequestState
 
 logger = init_logger("vllm." + __name__)
 
@@ -288,3 +297,129 @@ class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
             first_child=self.tree_first_child[:num_reqs, : budget + 1],
             next_sibling=self.tree_next_sibling[:num_reqs, : budget + 1],
         )
+
+
+class DFlash2MegaTreeBuilder:
+    """Project the DFlash2 hidden states and construct a tree on device."""
+
+    def __init__(self, model: "DFlash2Qwen3ForCausalLM") -> None:
+        selector = model.model.candidate_selector
+        self.predecessor_codebook = selector.predecessor_codebook
+        self.successor_codebook = selector.successor_codebook
+        self.hidden_projection = selector.hidden_projection
+        for book in (self.predecessor_codebook, self.successor_codebook):
+            if (
+                book.device.type != "npu"
+                or book.ndim != 2
+                or book.shape[-1] != 256
+                or book.dtype != torch.bfloat16
+                or not book.is_contiguous()
+            ):
+                raise ValueError("MegaTree requires contiguous rank-256 BF16 codebooks on Ascend")
+
+    def build(
+        self,
+        candidate_ids: torch.Tensor,
+        unary_logits: torch.Tensor,
+        draft_hidden: torch.Tensor,
+        root_token_ids: torch.Tensor,
+        out: TreeLayout,
+    ) -> TreeLayout:
+        from vllm_ascend.ops.triton.spec_decode.tree.mega_tree import build_dflash2_tree
+
+        # Ascend's unquantized GEMM expects a matrix during graph capture.
+        projected = self.hidden_projection(draft_hidden.flatten(0, 1)).view(*draft_hidden.shape[:-1], -1)
+        return build_dflash2_tree(
+            candidate_ids.contiguous(),
+            unary_logits.contiguous(),
+            projected.contiguous(),
+            root_token_ids.contiguous(),
+            self.predecessor_codebook,
+            self.successor_codebook,
+            out,
+        )
+
+
+class TreeDraftTokensHandler(DraftTokensHandler):
+    """Publish the full tree budget from device request state."""
+
+    def __init__(self, device: torch.device, req_states: "AscendRequestState") -> None:
+        super().__init__(device)
+        self.req_states = req_states
+
+    def set_draft_tokens(self, input_batch: InputBatch, draft_tokens: torch.Tensor) -> None:
+        if draft_tokens.shape[1] == 0:
+            # Preserve the upstream skip_drafts contract instead of publishing
+            # the previous tree's selected nodes at the output-length boundary.
+            super().set_draft_tokens(input_batch, draft_tokens)
+            return
+        # MRV2 passes only K columns after #57053. The completed tree proposal
+        # is already in request state, where storage retains its B-column width.
+        tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
+        super().set_draft_tokens(input_batch, tokens)
+
+
+@dataclass
+class _GraphPhaseStats:
+    captures: int = 0
+    replays: int = 0
+    cache_hits: int = 0
+    cache_misses: int = 0
+    workspaces: dict[Hashable, int] = field(default_factory=dict)
+
+
+class TreeGraphStats:
+    """One runner-owned counter set, updated only outside graph execution.
+
+    Callers use a fixed phase name and one workspace key per retained gear.
+    No per-step samples or tensor values are retained. Workspace bytes describe
+    explicitly owned tensor storage, not allocator peaks or graph-pool usage.
+    Capture/replay counts record successful submissions, not synchronized
+    device completions. Performance timing belongs to an external profiler.
+    """
+
+    def __init__(self) -> None:
+        self._phases: dict[str, _GraphPhaseStats] = defaultdict(_GraphPhaseStats)
+
+    def record_lookup(self, phase: str, hit: bool) -> None:
+        stats = self._phases[phase]
+        if hit:
+            stats.cache_hits += 1
+        else:
+            stats.cache_misses += 1
+
+    def record_capture(self, phase: str) -> None:
+        self._phases[phase].captures += 1
+
+    def record_replay(self, phase: str) -> None:
+        self._phases[phase].replays += 1
+
+    def set_workspace_bytes(self, phase: str, key: Hashable, nbytes: int) -> None:
+        """Replace one gear's retained-storage accounting using host metadata."""
+        if nbytes < 0:
+            raise ValueError("Workspace size cannot be negative")
+        self._phases[phase].workspaces[key] = nbytes
+
+    @staticmethod
+    def tensor_bytes(tensors: "Iterable[torch.Tensor]") -> int:
+        """Count allocated storage once for explicitly provided tensor aliases."""
+        storage_bytes = {}
+        for tensor in tensors:
+            storage = tensor.untyped_storage()
+            key = (str(tensor.device), storage.data_ptr())
+            storage_bytes[key] = storage.nbytes()
+        return sum(storage_bytes.values())
+
+    def snapshot(self) -> dict[str, dict[str, int]]:
+        """Return host counters and aggregate retained bytes, without graph keys."""
+        result = {}
+        for phase, stats in self._phases.items():
+            result[phase] = {
+                "captures": stats.captures,
+                "replays": stats.replays,
+                "cache_hits": stats.cache_hits,
+                "cache_misses": stats.cache_misses,
+                "workspace_gears": len(stats.workspaces),
+                "workspace_bytes": sum(stats.workspaces.values()),
+            }
+        return result

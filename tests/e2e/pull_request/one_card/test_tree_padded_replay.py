@@ -8,19 +8,18 @@ import torch_npu
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
-from vllm.v1.kv_cache_interface import MambaSpec
+from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
 
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.ops.gdn_attn_builder import AscendGDNAttentionMetadataBuilder
 from vllm_ascend.ops.gdn_tree_triton import npu_recurrent_gated_delta_rule_tree_triton
 from vllm_ascend.ops.triton.spec_decode.tree.tree_conv import tree_causal_conv1d_triton
 from vllm_ascend.worker.v2.model_states.tree_mamba_hybrid import AscendTreeMambaHybridModelState
-from vllm_ascend.worker.v2.spec_decode.tree.acceptance import TreeAcceptance
 from vllm_ascend.worker.v2.spec_decode.tree.commit import TreeCommitCoordinator
-from vllm_ascend.worker.v2.spec_decode.tree.kv_compaction import TreeKVCacheCompactor
-from vllm_ascend.worker.v2.spec_decode.tree.metrics import TreeGraphStats
+from vllm_ascend.worker.v2.spec_decode.tree.layout import TreeAcceptance
 
 _DRAFT_DEPTH = 15
+_PATH_BUFFER_WIDTH = 16  # Power-of-two backing width for the fused commit kernel.
 _LIVE_ROWS = 2
 _GRAPH_ROWS = 3
 _TREE_WIDTH = 4  # Root and three sibling candidates.
@@ -135,29 +134,40 @@ def test_padded_full_decode_tree_commit_survives_cross_request_slot_reuse():
     model_state._use_replayssm_trackers = False
     model_state.recoverssm = None
     model_state.num_accepted_tokens_gpu = torch.ones(_GRAPH_ROWS, dtype=torch.int32, device=device)
-    computed = torch.zeros(_LIVE_ROWS, dtype=torch.int32, device=device)
-    block_table = torch.zeros((_LIVE_ROWS, 2 + width), dtype=torch.int32, device=device)
+    prev_path = torch.zeros((_GRAPH_ROWS, _PATH_BUFFER_WIDTH), dtype=torch.int32, device=device)
+    prev_sampled = torch.zeros(_GRAPH_ROWS, dtype=torch.int32, device=device)
+    model_state._tree_buffers = lambda _: (prev_path, prev_sampled)
+    computed = torch.zeros(_GRAPH_ROWS, dtype=torch.int32, device=device)
+    block_table = torch.zeros((_GRAPH_ROWS, 2 + width), dtype=torch.int32, device=device)
     keys = torch.zeros((16, 1, _HEAD_DIM), dtype=dtype, device=device)
     values = torch.zeros_like(keys)
-    gathers = tuple(cache.new_empty((_LIVE_ROWS * _DRAFT_DEPTH, _HEAD_DIM)) for cache in (keys, values))
     # One token per physical KV page lets the test force exact reuse.
-    bound_groups = [((keys, values), block_table, 1, gathers)]
+    config.compilation_config.static_forward_context = {"attention": SimpleNamespace(kv_cache=(keys, values))}
+    kv_cache_group = SimpleNamespace(
+        layer_names=["attention"],
+        kv_cache_spec=FullAttentionSpec(block_size=1, num_kv_heads=1, head_size=_HEAD_DIM, dtype=dtype),
+    )
+    # The fixture supplies graph-backed outputs and the persistent path buffers.
+    positions = torch.zeros(tokens_per_replay, dtype=torch.int64, device=device)
     runner = SimpleNamespace(
-        device=device,
         num_speculative_steps=_DRAFT_DEPTH,
-        max_num_reqs=_LIVE_ROWS,
         max_model_len=block_table.shape[1],
         compilation_config=config.compilation_config,
-        model_config=config.model_config,
         req_states=SimpleNamespace(num_computed_tokens=SimpleNamespace(gpu=computed)),
-        speculator=SimpleNamespace(
-            tree_graph_stats=TreeGraphStats(),
-            tree_shape=SimpleNamespace(target_verification_width=width),
+        speculator=SimpleNamespace(draft_attn_layer_names=()),
+        kv_cache_config=SimpleNamespace(kv_cache_groups=[kv_cache_group]),
+        block_tables=SimpleNamespace(
+            block_tables=[SimpleNamespace(gpu=block_table)],
+            kernel_block_sizes=[1],
         ),
+        cudagraph_manager=SimpleNamespace(hidden_states=None, aux_hidden_states=[]),
     )
-    runner.tree_kv_compact = TreeKVCacheCompactor(runner, bind_groups=lambda *_: bound_groups)
-    runner.tree_kv_compact.capture([_LIVE_ROWS])
-    assert _LIVE_ROWS in runner.tree_kv_compact._graphs
+    input_batch = SimpleNamespace(
+        tree_target_graph_desc=SimpleNamespace(cg_mode=CUDAGraphMode.FULL),
+        query_start_loc=None,
+        positions=positions,
+        num_tokens=tokens_per_replay,
+    )
     committer = TreeCommitCoordinator(runner, model_state)
 
     conv_state = torch.zeros((16, *conv_shape), dtype=dtype, device=device)
@@ -222,15 +232,18 @@ def test_padded_full_decode_tree_commit_survives_cross_request_slot_reuse():
         )
     ):
         prefix = 2 * step
-        block_table.copy_(torch.tensor(kv_pages, dtype=torch.int32))
+        block_table[:_LIVE_ROWS].copy_(torch.tensor(kv_pages, dtype=torch.int32))
         computed.fill_(prefix)
         state_pages = torch.tensor([*gdn_pages, [0] * width], dtype=torch.int32, device=device)
         # Only the physical page tables change. The graph keeps its metadata addresses.
-        slot_table = block_table[:, prefix : prefix + width]
+        slot_table = block_table[:_LIVE_ROWS, prefix : prefix + width]
         kv_slots.copy_(slot_table.reshape(-1, 1))
         token_ids = torch.cat((next_tokens[:, None], torch.tensor(candidates)), dim=1)
         x.copy_(embedding[token_ids.flatten()])
         spec = _padded_metadata(builder, state_pages, kv_slots, model_state, prefix)
+        input_batch.query_start_loc = spec.spec_causal_conv1d.query_start_loc
+        positions.fill_(-1)
+        positions[::width] = prefix
         metadata_addresses = tuple(
             tensor.data_ptr()
             for tensor in (
@@ -248,6 +261,7 @@ def test_padded_full_decode_tree_commit_survives_cross_request_slot_reuse():
             torch.npu.synchronize()
             with torch.npu.graph(graph):
                 output = verify(spec)
+            runner.cudagraph_manager.hidden_states = output.view(tokens_per_replay, _HEAD_DIM)
             conv_state.zero_()
             state.zero_()
             keys.zero_()
@@ -266,15 +280,18 @@ def test_padded_full_decode_tree_commit_survives_cross_request_slot_reuse():
             assert not torch.equal(values[_REUSED_PAGE], values[4])
             assert not torch.equal(state[_REUSED_PAGE], state[4])
 
-        last_node = torch.tensor(accepted, dtype=torch.int32, device=device)
-        path = torch.full((_LIVE_ROWS, _DRAFT_DEPTH), -1, dtype=torch.int32, device=device)
+        last_node = torch.tensor(accepted, dtype=torch.int64, device=device)
+        path = torch.full((_LIVE_ROWS, _DRAFT_DEPTH), -1, dtype=torch.int64, device=device)
         path[:, 0] = last_node
-        sampled = torch.full_like(last_node, 2)
+        sampled = torch.full_like(last_node, 2, dtype=torch.int32)
         acceptance = TreeAcceptance(path, sampled, last_node, torch.ones_like(last_node, dtype=torch.bool))
-        committer.commit(idx_mapping, acceptance, num_rejected=width - sampled)
+        committer.commit(idx_mapping, acceptance, num_rejected=width - sampled, input_batch=input_batch)
         model_state.postprocess_state(idx_mapping, sampled)
         cursor = model_state.num_accepted_tokens_gpu[:_LIVE_ROWS].cpu()
         assert cursor.tolist() == [node + 1 for node in accepted]
+        assert prev_sampled.cpu().tolist() == [2, 2, 0]
+        torch.testing.assert_close(prev_path[:_LIVE_ROWS, :_DRAFT_DEPTH].cpu(), path.cpu().to(torch.int32))
+        assert positions.view(_LIVE_ROWS, width).cpu().tolist() == [[prefix, prefix + 1, -1, -1]] * _LIVE_ROWS
 
         for request, node in enumerate(accepted):
             # Independent linear decode forced through the root and accepted sibling.
@@ -298,8 +315,8 @@ def test_padded_full_decode_tree_commit_survives_cross_request_slot_reuse():
             expected_state = torch.zeros((1, _HEAD_DIM, _HEAD_DIM))
             expected_state[0, :, 0] = linear_state[request]
             torch.testing.assert_close(state[page].cpu(), expected_state, rtol=0, atol=0)
-            next_token = _greedy_token(actual_k, actual_v, output[request * width + node, 0].cpu())
+            accepted_output = output[request * width + 1, 0].cpu()
+            torch.testing.assert_close(accepted_output, linear_state[request].to(dtype), rtol=0, atol=0)
+            next_token = _greedy_token(actual_k, actual_v, accepted_output)
             assert next_token == _greedy_token(expected_k, expected_v, linear_state[request])
             next_tokens[request] = next_token
-
-    assert model_state.tree_graph_stats.snapshot()["post"]["replays"] == 2
