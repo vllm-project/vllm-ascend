@@ -53,9 +53,15 @@ class TestKVPoolWorkerConstruction(unittest.TestCase):
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import BaseKVPoolWorker
 
         config, cache = MagicMock(), MagicMock()
+
+        def initialize_base(worker, *_args, **_kwargs):
+            worker.use_block_key_layerwise = False
+            worker._extra_config = {}
+            worker.tp_size = 1
+
         with (
             patch.object(LayerwiseKVPoolWorker, "enable_kv_events", False, create=True),
-            patch.object(BaseKVPoolWorker, "__init__", autospec=True, return_value=None) as initialize,
+            patch.object(BaseKVPoolWorker, "__init__", autospec=True, side_effect=initialize_base) as initialize,
             patch.object(LayerwiseKVPoolWorker, "_init_layerwise_config") as configure,
         ):
             worker = LayerwiseKVPoolWorker(config, True, cache)

@@ -80,7 +80,12 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
         if worker.layerwise_offload:
             from .block_key_offload import prepare_offload_sessions
 
-            return prepare_offload_sessions(worker, requests, worker._snapshot_batch_id)
+            try:
+                return prepare_offload_sessions(worker, requests, worker._snapshot_batch_id)
+            except Exception:
+                worker._layer_load_aborted.set()
+                self.finish_sessions()
+                raise
         if worker.block_key_hybrid:
             return self._prepare_hybrid_sessions(requests)
         self._prepare_single_group_sessions(requests)
@@ -88,10 +93,12 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
 
     def finish_sessions(self) -> None:
         worker = self._worker
-        if worker._layer_load_aborted.is_set() or worker.layerwise_offload:
+        if worker._layer_load_aborted.is_set():
             req_ids = worker._current_layerwise_request_ids.copy()
             worker._release_layerwise_requests_for_retry(req_ids)
         else:
+            # Readers renew the keys needed by the next chunk at GET start.
+            # Keep ownership until the request's final Prefill load completes.
             req_ids = worker._current_layerwise_last_chunk_req_ids.copy()
             worker._release_layerwise_requests_terminal(req_ids)
         worker._current_layerwise_request_ids.difference_update(req_ids)

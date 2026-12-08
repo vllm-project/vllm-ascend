@@ -156,6 +156,7 @@ class SharedBlockData:
     block_keys: list[str] | None = None
     save_keys: list[str] = field(default_factory=list)
     load_keys: list[str] = field(default_factory=list)
+    range_tokens: dict[int, int] = field(default_factory=dict)
 
 
 @dataclass

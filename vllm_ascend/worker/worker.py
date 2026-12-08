@@ -54,6 +54,7 @@ from vllm.distributed.parallel_state import get_pp_group, get_tp_group, get_worl
 from vllm.logger import logger
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
+from vllm.utils.gc_utils import freeze_gc_heap
 from vllm.utils.mem_constants import GiB_bytes
 from vllm.utils.mem_utils import MemorySnapshot, format_gib, memory_profiling
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
@@ -105,10 +106,13 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import DEVI
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
     get_layerwise_ascend_store_config,
     get_layerwise_gva_config,
+    get_layerwise_offload_config,
+    is_mooncake_dsa_prefill_reuse,
     plan_layerwise_cache_reuse,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     apply_layerwise_kv_cache_plan,
+    get_layerwise_reuse_layout,
 )
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager import (
     plan_sparse_kv_offload_memory,
@@ -1192,6 +1196,14 @@ class NPUWorker(GPUWorker):
         # Reset the seed to ensure that the random state is not affected by
         # the model initialization and profiling.
         set_random_seed(self.model_config.seed)
+        extra_config = get_layerwise_offload_config(self.vllm_config.kv_transfer_config)
+        if (
+            extra_config is not None
+            and is_mooncake_dsa_prefill_reuse(self.vllm_config, extra_config)
+            and get_layerwise_reuse_layout(getattr(self.model_runner, "kv_cache_config", None)) is not None
+        ):
+            # Keep warmed-up objects out of cyclic collections during Store GET.
+            freeze_gc_heap()
         return CompilationTimes(
             language_model=self.vllm_config.compilation_config.compilation_time,
             # `encoder_compilation_time` was added after v0.19.1 (vLLM #39240); fall

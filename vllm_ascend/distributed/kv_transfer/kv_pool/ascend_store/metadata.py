@@ -1116,6 +1116,8 @@ class ReqMeta:
     boundary_puts: list[BoundaryPut] | None = None
     completed_token_len: int | None = None
     publish_partial_tail: bool = False
+    # Token counts for request-private Mooncake transfer rows.
+    range_tokens: dict[str, int] | None = None
 
     def __init__(
         self,
@@ -1188,6 +1190,7 @@ class ReqMeta:
         self.boundary_puts = boundary_puts
         self.completed_token_len = completed_token_len
         self.publish_partial_tail = publish_partial_tail
+        self.range_tokens = None
         self.last_block_gva = last_block_gva
         self.partial_block_index = partial_block_index
         self.block_ids_np = block_ids_np
