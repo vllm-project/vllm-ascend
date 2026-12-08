@@ -20,6 +20,7 @@ import torch
 import torch.distributed as dist
 from safetensors import safe_open
 from torch import nn
+from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
@@ -632,7 +633,8 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         return out[:, : self.n_hash_cols]
 
     @staticmethod
-    def wait_lookup(done, external: bool = False) -> None:
+    @eager_break_during_capture
+    def wait_lookup(done: torch.npu.Event, external: bool = False) -> None:
         """Make the current stream wait for an asynchronous table lookup."""
         stream = torch.npu.current_stream()
         if external:

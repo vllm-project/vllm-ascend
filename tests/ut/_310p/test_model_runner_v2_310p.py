@@ -75,22 +75,47 @@ def _make_vllm_config(**overrides):
     return config
 
 
-def test_runner_binds_materialized_kv_cache() -> None:
-    from vllm.v1.worker import utils as worker_utils
+def test_runner_binds_materialized_kv_cache(monkeypatch) -> None:
+    from vllm_ascend.patch.worker import patch_attn_utils, patch_bind_kv_cache
 
-    from vllm_ascend.patch.worker import patch_attn_utils
+    attn_name = "model.layers.0.self_attn"
+    mamba_name = "model.layers.1.linear_attn"
+    attn_cache = (torch.zeros(2, 4), torch.zeros(2, 4))
+    mamba_cache = [torch.zeros(2, 4), torch.zeros(2, 4)]
+    caches = {attn_name: attn_cache, mamba_name: mamba_cache}
+    layers = {
+        attn_name: SimpleNamespace(kv_cache=None),
+        mamba_name: SimpleNamespace(kv_cache=None),
+    }
 
-    names = ["model.layers.2.self_attn", "model.layers.0.self_attn"]
-    caches = {name: (torch.zeros(2, 4), torch.zeros(2, 4)) for name in names}
-    layers = {name: SimpleNamespace(kv_cache=None) for name in names}
-    runner_caches: list[tuple[torch.Tensor, torch.Tensor]] = []
+    assert model_runner_module.bind_kv_cache_to_layers is patch_bind_kv_cache.bind_kv_cache_to_layers
+    assert model_runner_module.bind_kv_cache_to_layers is patch_attn_utils.bind_kv_cache_to_layers
+    assert not hasattr(model_runner_module, "bind_kv_cache")
 
-    assert model_runner_module.bind_kv_cache is worker_utils.bind_kv_cache
-    assert model_runner_module.bind_kv_cache is patch_attn_utils.bind_kv_cache
-    model_runner_module.bind_kv_cache(caches, layers, runner_caches)
+    runner = MagicMock()
+    runner.device = torch.device("cpu")
+    runner.max_model_len = 512
+    runner.speculator = None
+    runner.compilation_config.static_forward_context = layers
+    runner._allocate_kv_cache_tensors.return_value = caches
+    kv_cache_config = SimpleNamespace(
+        kv_cache_groups=[SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=256), uses_slot_mapping=True)],
+        needs_kv_cache_zeroing=False,
+    )
 
-    assert runner_caches[0] is caches[names[1]]
-    assert runner_caches[1] is caches[names[0]]
+    monkeypatch.setattr(model_runner_module, "init_attn_backend", Mock(return_value=([], MagicMock(), [128])))
+    monkeypatch.setattr(model_runner_module, "Ascend310PBlockTables", Mock())
+    monkeypatch.setattr(model_runner_module, "initialize_mamba_ssu_backend", Mock())
+    monkeypatch.setattr(model_runner_module, "ModelAclGraphManager310", Mock())
+    monkeypatch.setattr(model_runner_module, "check_attention_cp_compatibility", Mock())
+    monkeypatch.setattr(model_runner_module, "get_shared_kv_cache_layers", Mock(return_value={}))
+    monkeypatch.setattr(model_runner_module, "get_kv_connector", Mock())
+
+    NPUModelRunner310V2.initialize_kv_cache(runner, kv_cache_config)
+
+    assert runner.kv_caches == [attn_cache, mamba_cache]
+    assert runner.kv_caches[0] is attn_cache
+    assert runner.kv_caches[1] is mamba_cache
     assert all(layers[name].kv_cache is cache for name, cache in caches.items())
 
 
@@ -1395,7 +1420,7 @@ def test_initialize_kv_cache_marks_310p_target_and_draft_groups(monkeypatch) -> 
     monkeypatch.setattr(model_runner_module, "ModelAclGraphManager310", Mock())
     monkeypatch.setattr(model_runner_module, "check_attention_cp_compatibility", Mock())
     monkeypatch.setattr(model_runner_module, "get_shared_kv_cache_layers", Mock(return_value={}))
-    monkeypatch.setattr(model_runner_module, "bind_kv_cache", Mock())
+    monkeypatch.setattr(model_runner_module, "bind_kv_cache_to_layers", Mock())
     monkeypatch.setattr(model_runner_module, "get_kv_connector", Mock())
 
     NPUModelRunner310V2.initialize_kv_cache(runner, kv_cache_config)
