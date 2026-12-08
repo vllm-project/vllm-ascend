@@ -39,7 +39,9 @@ from tests.e2e.pull_request.kv_pool_watch import (
 
 MODEL = os.environ.get(
     "GLM_5_3_FLASH_MODEL_PATH",
-    "/home/weight/GLM-5.3-Flash-w8a8-mxfp8/dir",
+    # The 9-layer W8A8-MXFP8 checkpoint shipped in the A5 image (same one the
+    # PD case uses); the full checkpoint lives outside CI.
+    "/root/.cache/modelscope/hub/models/vllm-ascend/GLM-5___3-Flash-W8A8-MXFP8-9L-MTP1",
 )
 
 
@@ -47,6 +49,11 @@ def _model_available() -> bool:
     """Local checkpoint paths must exist; registry ids are resolved by HF."""
     return not MODEL.startswith("/") or os.path.exists(MODEL)
 
+
+if not _model_available():
+    # Announce the gate so the CI runner reports a skipped target as an
+    # environment block instead of a green job that never executed a test.
+    print(f"[model_gate] GLM-5.3-Flash weights not found at {MODEL}", flush=True)
 
 pytestmark = pytest.mark.skipif(not _model_available(), reason=f"GLM-5.3-Flash weights not found at {MODEL}")
 
