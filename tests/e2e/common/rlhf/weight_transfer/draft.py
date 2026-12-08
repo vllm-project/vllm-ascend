@@ -214,6 +214,7 @@ def run_draft_weight_transfer(
             before, references["initial"], original_runtime = collect_draft_observation(
                 server, case, tensor_parallel_size=tensor_parallel_size, capture_graphs=not enforce_eager
             )
+            (tmp_path / "initial-reference.json").write_text(json.dumps(references["initial"], indent=2))
             if not enforce_eager:
                 (tmp_path / "initial-graph-execution.json").write_text(
                     json.dumps(original_runtime["graph_execution"], indent=2)
@@ -230,6 +231,15 @@ def run_draft_weight_transfer(
                 parameter_digests(snapshot)["draft"] != reference["draft"]
                 for snapshot, reference in zip(before, references["draft-1"]["parameters"])
             ), "Draft payload is not observable on one or more workers"
+            # Different parameters alone cannot expose stale weights used by a
+            # captured graph when both payloads happen to propose the same tokens.
+            for rank in range(tensor_parallel_size):
+                assert any(
+                    initial[rank] != updated[rank]
+                    for initial, updated in zip(
+                        references["initial"]["draft_outputs"], references["draft-1"]["draft_outputs"]
+                    )
+                ), f"Worker {rank}: D0 and D1 produce identical draft proposals"
 
             for update_round, (role, source, reference_name) in enumerate(updates, start=1):
                 print(f"[trainer] {speculative_case.id}: {role} update round={update_round}", flush=True)

@@ -307,6 +307,9 @@ def _draft_ipc_transfer_context(server, updates, *, speculative_case):
                 if process.is_alive():
                     process.terminate()
                 process.join(timeout=CONTROL_TIMEOUT)
+                if process.is_alive():
+                    process.kill()
+                    process.join(timeout=CONTROL_TIMEOUT)
             if dist.is_initialized():
                 dist.destroy_process_group()
 
