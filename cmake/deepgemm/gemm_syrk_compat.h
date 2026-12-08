@@ -7,7 +7,7 @@
 #include <type_traits>
 
 // The CANN headers expose either the original SYRK workspace query or a
-// version with an extra cube math type. DeepGEMM uses the original call shape.
+// version with an extra cube math type. Accept both DeepGEMM call shapes.
 template <typename Query>
 inline aclnnStatus vllm_deepgemm_gemm_syrk_workspace(Query query, const aclTensor* self, aclTensor* out,
                                                      const aclScalar* alpha, const aclScalar* beta, bool transpose,
@@ -20,6 +20,16 @@ inline aclnnStatus vllm_deepgemm_gemm_syrk_workspace(Query query, const aclTenso
   } else {
     return query(self, out, alpha, beta, transpose, fill_mode, workspace_size, executor);
   }
+}
+
+// A DeepGEMM checkout already adapted to the newer SDK supplies the precision
+// argument itself. Forward it without injecting a second argument.
+template <typename Query>
+inline aclnnStatus vllm_deepgemm_gemm_syrk_workspace(Query query, const aclTensor* self, aclTensor* out,
+                                                     const aclScalar* alpha, const aclScalar* beta, bool transpose,
+                                                     const char* fill_mode, int8_t cube_math_type,
+                                                     uint64_t* workspace_size, aclOpExecutor** executor) {
+  return query(self, out, alpha, beta, transpose, fill_mode, cube_math_type, workspace_size, executor);
 }
 
 #define aclnnGemmSyrkGetWorkspaceSize(...) \

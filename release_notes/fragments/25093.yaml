@@ -5,5 +5,4 @@ entries:
       Added an opt-in experimental fused W4A4 MegaMoE backend for Ascend 950
       prefill-only serving through `megamoe_backend=deepgemm_w4a4`
       in additional config, requiring the packed-FP4 DeepGEMM-Ascend extension.
-      CANN remains the default. Hardware correctness and performance validation
-      of this experimental backend are pending.
+      CANN remains the default.
